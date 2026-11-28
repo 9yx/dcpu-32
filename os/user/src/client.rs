@@ -238,6 +238,11 @@ pub fn open_mode(path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn openat(dirfd: i32, path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
+    path_at(OPENAT, dirfd, path, flags, mode).map(|fd| fd as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
     begin_path(STAT_BEGIN, path, 0, 0)?;
     chunks(STAT_PATH, path)?;
@@ -247,6 +252,16 @@ pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn fstat(fd: i32) -> Result<crate::stat::Stat, u32> {
     stat_result(FSTAT, fd)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fstatat(dirfd: i32, path: &[u8], flags: u32) -> Result<crate::stat::Stat, u32> {
+    if flags & !crate::AT_SYMLINK_NOFOLLOW != 0 {
+        return Err(crate::EINVAL);
+    }
+    begin_path(STAT_BEGIN, path, 0, 0)?;
+    chunks(STAT_PATH, path)?;
+    stat_result(FSTATAT_FETCH | (flags << 16), dirfd)
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -273,28 +288,78 @@ pub fn rmdir(path: &[u8]) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn mkdirat(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
+    path_at(MKDIRAT, dirfd, path, mode, 0).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn unlinkat(dirfd: i32, path: &[u8], flags: u32) -> Result<(), u32> {
+    path_at(UNLINKAT, dirfd, path, flags, 0).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn path_at(op: u32, dirfd: i32, path: &[u8], first: u32, second: u32) -> Result<usize, u32> {
+    check_path(path)?;
+    let mut request = [0; AT_PATH_HEADER + PATH_MAX - 1];
+    let len = AT_PATH_HEADER + path.len();
+    request[..4].copy_from_slice(&first.to_le_bytes());
+    request[4..AT_PATH_HEADER].copy_from_slice(&second.to_le_bytes());
+    request[AT_PATH_HEADER..len].copy_from_slice(path);
+    crate::transport::call_read_buffer(op, dirfd as u32, &request[..len])
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn rename(old: &[u8], new: &[u8]) -> Result<(), u32> {
-    path_pair(RENAME, old, new)
+    path_pair(RENAME, old, new, None)
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub fn link(old: &[u8], new: &[u8]) -> Result<(), u32> {
-    path_pair(LINK, old, new)
+    path_pair(LINK, old, new, None)
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn path_pair(op: u32, old: &[u8], new: &[u8]) -> Result<(), u32> {
+pub fn renameat(oldfd: i32, old: &[u8], newfd: i32, new: &[u8]) -> Result<(), u32> {
+    path_pair(RENAMEAT, old, new, Some([oldfd as u32, newfd as u32, 0]))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn linkat(oldfd: i32, old: &[u8], newfd: i32, new: &[u8], flags: u32) -> Result<(), u32> {
+    path_pair(LINKAT, old, new, Some([oldfd as u32, newfd as u32, flags]))
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn check_path(path: &[u8]) -> Result<(), u32> {
+    if path.is_empty() {
+        Err(crate::ENOENT)
+    } else if path.len() >= PATH_MAX {
+        Err(crate::ENAMETOOLONG)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn path_pair(op: u32, old: &[u8], new: &[u8], anchors: Option<[u32; 3]>) -> Result<(), u32> {
     if old.is_empty() || new.is_empty() {
         return Err(crate::ENOENT);
     }
     if old.len() >= PATH_MAX || new.len() >= PATH_MAX {
         return Err(crate::ENAMETOOLONG);
     }
-    let mut paths = [0; 2 * (PATH_MAX - 1)];
-    let len = old.len() + new.len();
-    paths[..old.len()].copy_from_slice(old);
-    paths[old.len()..len].copy_from_slice(new);
-    match crate::transport::call_read_buffer(op, old.len() as u32, &paths[..len])? {
+    let mut request = [0; AT_PAIR_HEADER + 2 * (PATH_MAX - 1)];
+    let mut start = 0;
+    if let Some(anchors) = anchors {
+        for word in anchors {
+            request[start..start + 4].copy_from_slice(&word.to_le_bytes());
+            start += 4;
+        }
+    }
+    let split = start + old.len();
+    let len = split + new.len();
+    request[start..split].copy_from_slice(old);
+    request[split..len].copy_from_slice(new);
+    match crate::transport::call_read_buffer(op, old.len() as u32, &request[..len])? {
         0 => Ok(()),
         _ => Err(EIO),
     }

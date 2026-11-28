@@ -119,11 +119,7 @@ impl Pathname {
         if size > self.data.len() {
             return Err(ENAMETOOLONG);
         }
-        let allowed = O_ACCMODE | O_APPEND | O_CLOEXEC | O_CLOFORK | O_CREAT
-            | O_DIRECTORY | O_EXCL | O_NONBLOCK | O_TRUNC;
-        if flags & !allowed != 0 || flags & O_ACCMODE == O_ACCMODE {
-            return Err(EINVAL);
-        }
+        validate_open_flags(flags)?;
         self.flags = flags;
         self.mode = mode;
         self.operation = operation;
@@ -166,6 +162,22 @@ impl Pathname {
     pub(crate) fn ends_in_dot(&self) -> bool {
         ends_in_dot(&self.data[..self.size])
     }
+
+    pub(crate) fn is_absolute(&self) -> Result<bool, u32> {
+        if self.size == 0 || self.received != self.size {
+            return Err(EINVAL);
+        }
+        Ok(self.data[0] == b'/')
+    }
+}
+
+pub(crate) fn validate_open_flags(flags: u32) -> Result<(), u32> {
+    let allowed = O_ACCMODE | O_APPEND | O_CLOEXEC | O_CLOFORK | O_CREAT
+        | O_DIRECTORY | O_EXCL | O_NONBLOCK | O_TRUNC;
+    if flags & !allowed != 0 || flags & O_ACCMODE == O_ACCMODE {
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 pub(crate) fn ends_in_dot(path: &[u8]) -> bool {
@@ -196,7 +208,7 @@ fn existing<D: BlockDevice>(fs: &mut FileSystem<'_, D>, name: &[u8], directory: 
     if directory && !node.is_directory() { Err(ENOTDIR) } else { Ok(node) }
 }
 
-fn lookup<D: BlockDevice, T>(
+pub(crate) fn lookup<D: BlockDevice, T>(
     fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, path: &[u8],
     leaf: impl FnOnce(&mut FileSystem<'_, D>, &[u8], bool) -> Result<T, u32>,
 ) -> Result<(T, AbsolutePath), u32> {

@@ -3,10 +3,11 @@
 
 use dcpu32_os_abi::{CALL_READ_BUFFER, IO_BUFFER_MAX, SERVER_PID};
 use dcpu32_user::{
-    chdir, close, dup, exit, fchdir, fcntl, fork, fstat, ftruncate, getcwd, link, lseek, mkdir, open,
-    open_mode, read, read_dir, rename, rmdir, stat, unlink, waitpid, write, EBADF, EBUSY, EEXIST,
-    EFBIG, EMFILE, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM, EXDEV,
-    F_GETFL, F_SETFL, O_APPEND,
+    chdir, close, dup, exit, fchdir, fcntl, fork, fstat, fstatat, ftruncate, getcwd, link, linkat,
+    lseek, mkdir, mkdirat, open, open_mode, openat, read, read_dir, rename, renameat, rmdir, stat,
+    unlink, unlinkat, waitpid, write, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW,
+    AT_SYMLINK_NOFOLLOW, EBADF, EBUSY, EEXIST, EFBIG, EMFILE, ENAMETOOLONG, ENOENT, ENOSPC,
+    ENOTDIR, ENOTEMPTY, EPERM, EXDEV, F_GETFL, F_SETFL, O_APPEND,
     O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use dcpu32_user::{dirent::{DirEntry, DT_DIR}, stat::{S_IFDIR, S_IFREG}};
@@ -327,12 +328,79 @@ fn check_directory_capacity() {
     rmdir(&parent).unwrap();
 }
 
+fn check_at(root: i32) {
+    const OPENAT_OP: u32 = 42;
+    const EINVAL: u32 = 22;
+    chdir(b"/").unwrap();
+    mkdirat(root, b"left", 0o750).unwrap();
+    mkdirat(-1, b"/tmp/right", 0o750).unwrap();
+    let left = openat(-1, b"/tmp/left", O_RDONLY | O_DIRECTORY, 0).unwrap();
+    let right = openat(root, b"right", O_RDONLY | O_DIRECTORY, 0).unwrap();
+    mkdirat(left, b"sub", 0o755).unwrap();
+    let file = openat(left, b"sub/data", O_CREAT | O_EXCL | O_RDWR, 0o640).unwrap();
+    write(file, b"abc").unwrap();
+    assert_eq!(fstatat(-1, b"sub/data", 0), Err(EBADF));
+    assert_eq!(fstatat(file, b"data", 0), Err(ENOTDIR));
+    assert_eq!(fstatat(left, b"sub/data", AT_REMOVEDIR), Err(EINVAL));
+    assert_eq!(fstatat(left, b"sub/data", AT_SYMLINK_NOFOLLOW), fstat(file));
+    assert_eq!(fstatat(-1, b"/tmp/left/sub/data", 0), fstat(file));
+    assert_eq!(openat(-1, b"", O_RDONLY, 0), Err(ENOENT));
+
+    // Both ordinary IPC and the wrong grant direction must fail before O_CREAT.
+    let input = b"B\0\0\0\0\0\0\0forged";
+    for call in [1, dcpu32_os_abi::CALL_WRITE_BUFFER] {
+        let reply = unsafe {
+            dcpu32_guest::syscall(
+                call, SERVER_PID, [OPENAT_OP, left as u32, input.as_ptr() as u32, input.len() as u32],
+            )
+        };
+        assert_eq!(reply.words[0], EINVAL);
+    }
+    assert_eq!(fstatat(left, b"forged", 0), Err(ENOENT));
+
+    renameat(root, b"left", -1, b"/tmp/moved").unwrap();
+    assert_eq!(fstatat(left, b"sub/data", 0), fstat(file));
+    let reopened = openat(left, b"sub/data", O_RDONLY, 0).unwrap();
+    let mut bytes = [0; 3];
+    assert_eq!(read(reopened, &mut bytes), Ok(3));
+    assert_eq!(&bytes, b"abc");
+    close(reopened).unwrap();
+    assert_eq!(renameat(left, b"sub/data", -1, b"bad"), Err(EBADF));
+    assert_eq!(fstatat(left, b"sub/data", 0), fstat(file));
+    renameat(left, b"sub/data", right, b"renamed").unwrap();
+    assert_eq!(fstatat(left, b"sub/data", 0), Err(ENOENT));
+    assert_eq!(fstatat(right, b"renamed", 0), fstat(file));
+    assert_eq!(linkat(right, b"renamed", left, b"alias", AT_REMOVEDIR), Err(EINVAL));
+    linkat(right, b"renamed", left, b"alias", AT_SYMLINK_FOLLOW).unwrap();
+    assert_eq!(fstat(file).unwrap().st_nlink, 2);
+    assert_eq!(fstatat(AT_FDCWD, b"tmp/moved/alias", 0), fstat(file));
+    assert_eq!(unlinkat(left, b"alias", AT_SYMLINK_NOFOLLOW), Err(EINVAL));
+    unlinkat(left, b"alias", 0).unwrap();
+    unlinkat(right, b"renamed", 0).unwrap();
+    assert_eq!(fstat(file).unwrap().st_nlink, 0);
+    close(file).unwrap();
+
+    unlinkat(left, b"sub", AT_REMOVEDIR).unwrap();
+    unlinkat(root, b"moved", AT_REMOVEDIR).unwrap();
+    mkdirat(root, b"moved", 0o755).unwrap();
+    assert_eq!(fstat(left).unwrap().st_nlink, 0);
+    assert_eq!(openat(left, b"new", O_CREAT | O_RDWR, 0o640), Err(ENOENT));
+    assert_eq!(fstatat(left, b"/tmp/moved", 0), stat(b"/tmp/moved"));
+    assert_eq!(getcwd(&mut [0; 2]).unwrap(), b"/");
+    close(left).unwrap();
+    close(right).unwrap();
+    unlinkat(root, b"moved", AT_REMOVEDIR).unwrap();
+    unlinkat(root, b"right", AT_REMOVEDIR).unwrap();
+    fchdir(root).unwrap();
+}
+
 fn run() -> i32 {
     const WRITE_FILE_BUFFER: u32 = 32;
     check_mount();
     let dir = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(fchdir(dir), Ok(()));
     assert_eq!(getcwd(&mut [0; 5]).unwrap(), b"/tmp");
+    check_at(dir);
     check_directories();
     check_directory_capacity();
     check_names();

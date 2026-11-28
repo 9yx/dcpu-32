@@ -51,6 +51,8 @@ extern "C" {
 int stat(const char *path, struct stat *output);
 int fstat(int fd, struct stat *output);
 int mkdir(const char *path, mode_t mode);
+int mkdirat(int dirfd, const char *path, mode_t mode);
+int fstatat(int dirfd, const char *path, struct stat *output, int flags);
 #ifdef __cplusplus
 }
 #endif

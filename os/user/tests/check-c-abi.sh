@@ -53,6 +53,15 @@ int check_file_names(const char *path, const char *alias, const char *new_path) 
 int check_tmp_directory(const char *path) {
     return mkdir(path, 0750) == 0 && rmdir(path) == 0;
 }
+int check_at(int dir, struct stat *info) {
+    return mkdirat(dir, "sub", 0700) == 0 &&
+           openat(dir, "sub/file", O_CREAT | O_RDWR, (mode_t)0610) >= 0 &&
+           fstatat(dir, "sub/file", info, AT_SYMLINK_NOFOLLOW) == 0 &&
+           renameat(dir, "sub/file", dir, "moved") == 0 &&
+           linkat(dir, "moved", dir, "alias", AT_SYMLINK_FOLLOW) == 0 &&
+           unlinkat(dir, "alias", 0) == 0 &&
+           unlinkat(AT_FDCWD, "/tmp/base/sub", AT_REMOVEDIR) == 0;
+}
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");

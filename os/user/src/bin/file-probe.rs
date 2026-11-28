@@ -102,11 +102,15 @@ fn check_metadata(fd: i32, path: &[u8]) {
 fn check_directory(path: &[u8], file: i32) {
     use dcpu32_os_abi::SERVER_PID;
     use dcpu32_user::dirent::{DirEntry, DT_DIR, DT_FORCE_TYPE, DT_REG};
-    use dcpu32_user::{chdir, exit, fchdir, fork, fstat, getcwd, read_dir, stat, waitpid, O_DIRECTORY};
+    use dcpu32_user::{
+        chdir, exit, fchdir, fork, fstat, fstatat, getcwd, mkdirat, openat, read_dir, stat, waitpid,
+        O_DIRECTORY,
+    };
     const GETDENTS_OP: u32 = 27;
     const ENOTDIR: u32 = 20;
     const EISDIR: u32 = 21;
     const EINVAL: u32 = 22;
+    const EROFS: u32 = 30;
 
     let mut entries = [DirEntry::EMPTY; 4];
     assert_eq!(read_dir(file, &mut entries, 0), Err(ENOTDIR));
@@ -115,6 +119,11 @@ fn check_directory(path: &[u8], file: i32) {
     assert_eq!(open(path, O_RDONLY | O_DIRECTORY), Err(ENOTDIR));
     let dir = open(b"/docs/", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(fstat(dir), stat(b"/docs"));
+    let relative_file = openat(dir, b"first-note.txt", O_RDONLY, 0).unwrap();
+    assert_eq!(fstat(relative_file), fstat(file));
+    assert_eq!(fstatat(dir, b"first-note.txt", 0), fstat(file));
+    close(relative_file).unwrap();
+    assert_eq!(mkdirat(dir, b"new", 0o755), Err(EROFS));
     assert_eq!(read(dir, &mut [0; 1]), Err(EISDIR));
     assert_eq!(read(dir, &mut [0; 16]), Err(EISDIR));
     assert_eq!(read_dir(dir, &mut entries[..0], 0), Err(EINVAL));

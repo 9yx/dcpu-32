@@ -55,14 +55,18 @@ mod transport;
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
-    chdir, close, dup, dup2, dup3, execve, fchdir, fcntl, fork, fstat, ftruncate, getcwd, getpid,
-    link, lseek, mkdir, open, open_mode, pipe, pipe2, read, read_dir, rename, rmdir, stat,
-    tcgetattr, tcsetattr, unlink, write,
+    chdir, close, dup, dup2, dup3, execve, fchdir, fcntl, fork, fstat, fstatat, ftruncate, getcwd,
+    getpid, link, linkat, lseek, mkdir, mkdirat, open, open_mode, openat, pipe, pipe2, read, read_dir,
+    rename, renameat, rmdir, stat, tcgetattr, tcsetattr, unlink, unlinkat, write,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;
 /// Maximum input pathname size, including the final NUL.
 pub const PATH_MAX: usize = protocol::PATH_MAX;
+pub const AT_FDCWD: i32 = -100;
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+pub const AT_REMOVEDIR: u32 = 0x200;
+pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
 pub const O_CLOEXEC: u32 = 0x80000;
 pub const O_CLOFORK: u32 = 0x1000000;
 pub const O_NONBLOCK: u32 = 0x800;

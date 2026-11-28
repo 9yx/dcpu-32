@@ -10,9 +10,9 @@ use crate::{
     stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
-    EBADF, EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE,
-    O_ACCMODE, O_CREAT, O_RDONLY,
-    O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
+    AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
+    ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE,
+    O_ACCMODE, O_CREAT, O_RDONLY, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 
@@ -119,7 +119,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // Creation may recycle an unnamed inode. Pending executable reads
         // and working directories hold references outside the fd table.
         let operation = request[0] & 0xffff;
-        let process_pins = if operation == MKDIR_PATH
+        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | OPENAT)
             || (operation == OPEN_CHUNK && self.processes[slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().fold(0, |pins, process| {
@@ -272,7 +272,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             READ => return self.read(fd, count, put, get),
             READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
             WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => self.write_buffer(caller, fd, hi as usize),
-            op @ (RENAME | LINK) if header == op => {
+            op @ (OPENAT | MKDIRAT | UNLINKAT) if header == op => {
+                self.operate_at(caller, op, fd as i32, hi as usize)
+            }
+            op @ (RENAME | LINK | RENAMEAT | LINKAT) if header == op => {
                 self.mutate_paths(caller, op, fd as usize, hi as usize).map(|()| 0)
             }
             GETDENTS => self.getdents(caller, fd, hi as usize, count as u32),
@@ -307,17 +310,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     self.chunk(caller, op, fd as usize, &bytes[..count])
                 }
             }
-            STAT_FETCH | FSTAT if hi as usize == STAT_BYTES => {
-                let metadata = if header == FSTAT {
-                    self.fstat(fd)
-                } else if self.pathname.is_for(STAT_PATH) && header == STAT_FETCH {
-                    self.pathname.take(self.cwd, self.fs).map(|(file, _)| self.fs.stat(file))
-                } else {
-                    Err(EINVAL)
+            op @ (STAT_FETCH | FSTAT | FSTATAT_FETCH) if hi as usize == STAT_BYTES => {
+                let metadata = match op {
+                    FSTAT if header == op => self.fstat(fd),
+                    STAT_FETCH if header == op => self.stat_at(AT_FDCWD, 0),
+                    FSTATAT_FETCH => self.stat_at(fd as i32, count as u32),
+                    _ => Err(EINVAL),
                 };
                 metadata.and_then(|value| (self.copy_caller)(caller, value.bytes())).map(|()| 0)
             }
-            STAT_FETCH | FSTAT => Err(EINVAL),
+            STAT_FETCH | FSTAT | FSTATAT_FETCH => Err(EINVAL),
             GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
             FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
             FTRUNCATE if header == FTRUNCATE => {
@@ -403,27 +405,112 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
     }
 
+    fn stat_at(&mut self, dirfd: i32, flags: u32) -> Result<Stat, u32> {
+        if !self.pathname.is_for(STAT_PATH) {
+            return Err(EINVAL);
+        }
+        let base = if flags & !AT_SYMLINK_NOFOLLOW == 0 {
+            self.pathname.is_absolute().and_then(|absolute| self.path_base(dirfd, absolute))
+        } else {
+            Err(EINVAL)
+        };
+        let base = match base {
+            Ok(base) => base,
+            Err(errno) => {
+                *self.pathname = Pathname::new();
+                return Err(errno);
+            }
+        };
+        self.pathname.take(&base, self.fs).map(|(file, _)| self.fs.stat(file))
+    }
+
+    fn operate_at(&mut self, caller: u32, op: u32, dirfd: i32, total: usize) -> Result<u32, u32> {
+        let mut message = [0; AT_PATH_HEADER + PATH_MAX - 1];
+        if total == AT_PATH_HEADER {
+            return Err(ENOENT);
+        }
+        let input = message.get_mut(..total).ok_or(ENAMETOOLONG)?;
+        if input.len() < AT_PATH_HEADER {
+            return Err(EINVAL);
+        }
+        (self.copy_input)(caller, input)?;
+        let first = u32::from_le_bytes(input[..4].try_into().unwrap());
+        let second = u32::from_le_bytes(input[4..AT_PATH_HEADER].try_into().unwrap());
+        let path = &input[AT_PATH_HEADER..];
+        if path.contains(&0) || (op != OPENAT && second != 0) {
+            return Err(EINVAL);
+        }
+        let base = self.path_base(dirfd, path.starts_with(b"/"))?;
+        match op {
+            OPENAT => {
+                pathname::validate_open_flags(first)?;
+                self.descriptors.open(first, self.files, |files| {
+                    pathname::lookup(self.fs, &base, path, |fs, name, directory| {
+                        fs.open(name, directory, first, second, || {
+                            files.tmp_pins() | self.process_pins
+                        })
+                    }).map(|(node, _)| node)
+                })
+            }
+            MKDIRAT => {
+                pathname::lookup(self.fs, &base, path, |fs, name, _| {
+                    fs.mkdir(name, first, || self.files.tmp_pins() | self.process_pins)
+                })?;
+                Ok(0)
+            }
+            UNLINKAT if first & !AT_REMOVEDIR == 0 => {
+                let remove_dir = first == AT_REMOVEDIR;
+                if remove_dir && pathname::ends_in_dot(path) {
+                    return Err(EINVAL);
+                }
+                let (node, path) = pathname::resolve(self.fs, &base, path)?;
+                self.fs.remove(node, path.member(), remove_dir).map(|()| 0)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
     fn mutate_paths(&mut self, caller: u32, op: u32, first: usize, total: usize) -> Result<(), u32> {
-        let second = total.checked_sub(first).ok_or(EINVAL)?;
+        let at = matches!(op, RENAMEAT | LINKAT);
+        let prefix = if at { AT_PAIR_HEADER } else { 0 };
+        let paths_len = total.checked_sub(prefix).ok_or(EINVAL)?;
+        let second = paths_len.checked_sub(first).ok_or(EINVAL)?;
         if first == 0 || second == 0 {
             return Err(ENOENT);
         }
         if first >= PATH_MAX || second >= PATH_MAX {
             return Err(ENAMETOOLONG);
         }
-        let paths = self.scratch.get_mut(..total).ok_or(ENOSYS)?;
-        (self.copy_input)(caller, paths)?;
+        let mut message = [0; AT_PAIR_HEADER + 2 * (PATH_MAX - 1)];
+        let input = &mut message[..total];
+        (self.copy_input)(caller, input)?;
+        let (oldfd, newfd) = if at {
+            let oldfd = i32::from_le_bytes(input[..4].try_into().unwrap());
+            let newfd = i32::from_le_bytes(input[4..8].try_into().unwrap());
+            let flags = u32::from_le_bytes(input[8..AT_PAIR_HEADER].try_into().unwrap());
+            let allowed = if op == LINKAT { AT_SYMLINK_FOLLOW } else { 0 };
+            if flags & !allowed != 0 {
+                return Err(EINVAL);
+            }
+            (oldfd, newfd)
+        } else {
+            (AT_FDCWD, AT_FDCWD)
+        };
+        let paths = &input[prefix..];
         if paths.contains(&0) {
             return Err(EINVAL);
         }
         let (old, new) = paths.split_at(first);
-        if op == RENAME && [old, new].into_iter().any(pathname::ends_in_dot) {
+        let rename = matches!(op, RENAME | RENAMEAT);
+        if rename && [old, new].into_iter().any(pathname::ends_in_dot) {
             return Err(EINVAL);
         }
-        let (source, old_path) = pathname::resolve(self.fs, self.cwd, old)?;
-        let missing = if op == RENAME && !source.is_directory() { ENOTDIR } else { ENOENT };
-        let (target, new_path) = pathname::resolve_target(self.fs, self.cwd, new, missing)?;
-        if op == RENAME {
+        let old_base = self.path_base(oldfd, old.starts_with(b"/"))?;
+        let (source, old_path) = pathname::resolve(self.fs, &old_base, old)?;
+        let new_base = self.path_base(newfd, new.starts_with(b"/"))?;
+        let missing = if rename && !source.is_directory() { ENOTDIR } else { ENOENT };
+        let (target, new_path) = pathname::resolve_target(self.fs, &new_base, new, missing)?;
+        if rename {
             self.fs.rename(source, old_path.member(), target, new_path.member())
         } else {
             self.fs.link(source, target, new_path.member())
@@ -445,6 +532,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {
+        *self.cwd = self.directory_at_fd(fd)?;
+        Ok(())
+    }
+
+    fn path_base(&mut self, dirfd: i32, absolute: bool) -> Result<WorkingDirectory, u32> {
+        if absolute || dirfd == AT_FDCWD {
+            Ok(*self.cwd)
+        } else {
+            self.directory_at_fd(dirfd as u32)
+        }
+    }
+
+    fn directory_at_fd(&mut self, fd: u32) -> Result<WorkingDirectory, u32> {
         let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
             return Err(ENOTDIR);
         };
@@ -452,15 +552,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if !file.is_directory() {
             return Err(ENOTDIR);
         }
-        *self.cwd = match file {
-            Node::Tmp(node) => WorkingDirectory::Temporary(node),
+        match file {
+            Node::Tmp(node) => Ok(WorkingDirectory::Temporary(node)),
             Node::Archive(_) => {
                 let mut member = [0; MEMBER_PATH_MAX];
                 let path = self.fs.directory_path(file, &mut member)?;
-                WorkingDirectory::Archive(AbsolutePath::from_member(path))
+                Ok(WorkingDirectory::Archive(AbsolutePath::from_member(path)))
             }
-        };
-        Ok(())
+        }
     }
 
     fn getcwd(&mut self, caller: u32, size: usize) -> Result<u32, u32> {

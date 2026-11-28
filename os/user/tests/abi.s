@@ -345,6 +345,59 @@ _start:
     LDW A, [SP+84]
     LI B, 0x41e8 ; S_IFDIR | 0750
     BNE A, B, fail
+    LI A, 3
+    LA B, relative_sub
+    LI C, 0x1c0 ; 0700
+    CALL mkdirat
+    BNE A, ZERO, fail
+    LI A, 3
+    LA B, relative_file
+    LI C, 0xc2 ; O_CREAT | O_EXCL | O_RDWR
+    LI X, 0x188 ; 0610
+    CALL openat
+    LI B, 4
+    BNE A, B, fail
+    LI A, 3
+    LA B, relative_file
+    ADDI C, SP, 80
+    LI X, 0x100 ; AT_SYMLINK_NOFOLLOW
+    CALL fstatat
+    BNE A, ZERO, fail
+    LDW A, [SP+84]
+    LI B, 0x8188 ; S_IFREG | 0610
+    BNE A, B, fail
+    LI A, 3
+    LA B, relative_file
+    LI C, 3
+    LA X, relative_moved
+    CALL renameat
+    BNE A, ZERO, fail
+    LI A, 3
+    LA B, relative_moved
+    LI C, 3
+    LA X, relative_alias
+    LI Y, 0x400 ; AT_SYMLINK_FOLLOW
+    STW Y, [SP+16]
+    CALL linkat
+    BNE A, ZERO, fail
+    LI A, 3
+    LA B, relative_alias
+    SET C, ZERO
+    CALL unlinkat
+    BNE A, ZERO, fail
+    LI A, 3
+    LA B, relative_moved
+    SET C, ZERO
+    CALL unlinkat
+    BNE A, ZERO, fail
+    LI A, 3
+    LA B, relative_sub
+    LI C, 0x200 ; AT_REMOVEDIR
+    CALL unlinkat
+    BNE A, ZERO, fail
+    LI A, 4
+    CALL close
+    BNE A, ZERO, fail
     LA A, temp_directory
     CALL rmdir
     BNE A, ZERO, fail
@@ -416,3 +469,11 @@ temp_renamed:
     .asciz "/tmp/c-renamed"
 temp_directory:
     .asciz "/tmp/c-directory"
+relative_sub:
+    .asciz "sub"
+relative_file:
+    .asciz "sub/file"
+relative_moved:
+    .asciz "moved"
+relative_alias:
+    .asciz "alias"

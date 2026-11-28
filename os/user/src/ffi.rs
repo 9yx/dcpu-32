@@ -163,6 +163,17 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut args: ...) 
 }
 
 /// # Safety
+/// The pathname points to a readable C string. O_CREAT requires a mode argument.
+#[no_mangle]
+pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+    let flags = flags as u32;
+    let mode = if flags & crate::O_CREAT != 0 { unsafe { args.next_arg::<u32>() } } else { 0 };
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::openat(dirfd, path, flags, mode));
+    result.unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+/// # Safety
 /// The pathname points to a readable C string.
 #[no_mangle]
 pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
@@ -284,6 +295,24 @@ pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
 }
 
 /// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: u32) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::mkdirat(dirfd, path, mode));
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::unlinkat(dirfd, path, flags as u32));
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+/// # Safety
 /// Both paths point to readable C strings.
 #[no_mangle]
 pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int {
@@ -295,6 +324,22 @@ pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int
 #[no_mangle]
 pub unsafe extern "C" fn link(old: *const c_char, new: *const c_char) -> c_int {
     unsafe { with_path_pair(old, new, crate::link) }
+}
+
+/// # Safety
+/// Both paths point to readable C strings.
+#[no_mangle]
+pub unsafe extern "C" fn renameat(oldfd: c_int, old: *const c_char, newfd: c_int, new: *const c_char) -> c_int {
+    unsafe { with_path_pair(old, new, |old, new| crate::renameat(oldfd, old, newfd, new)) }
+}
+
+/// # Safety
+/// Both paths point to readable C strings.
+#[no_mangle]
+pub unsafe extern "C" fn linkat(
+    oldfd: c_int, old: *const c_char, newfd: c_int, new: *const c_char, flags: c_int,
+) -> c_int {
+    unsafe { with_path_pair(old, new, |old, new| crate::linkat(oldfd, old, newfd, new, flags as u32)) }
 }
 
 unsafe fn with_path_pair(
@@ -312,11 +357,20 @@ unsafe fn with_path_pair(
 /// The path is a readable C string. A non-null output points to a writable Stat.
 #[no_mangle]
 pub unsafe extern "C" fn stat(path: *const core::ffi::c_char, output: *mut crate::stat::Stat) -> c_int {
+    unsafe { fstatat(crate::AT_FDCWD, path, output, 0) }
+}
+
+/// # Safety
+/// The path is a readable C string. A non-null output points to a writable Stat.
+#[no_mangle]
+pub unsafe extern "C" fn fstatat(
+    dirfd: c_int, path: *const c_char, output: *mut crate::stat::Stat, flags: c_int,
+) -> c_int {
     if output.is_null() {
         return failure(EFAULT) as c_int;
     }
-    let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
-        .and_then(crate::stat);
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::fstatat(dirfd, path, flags as u32));
     match result {
         Ok(value) => {
             unsafe { output.write(value) };

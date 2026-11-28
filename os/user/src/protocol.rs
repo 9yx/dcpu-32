@@ -64,6 +64,18 @@ pub(crate) const MKDIR_BEGIN: u32 = 38;
 pub(crate) const MKDIR_PATH: u32 = 39;
 pub(crate) const RMDIR_BEGIN: u32 = 40;
 pub(crate) const RMDIR_PATH: u32 = 41;
+// For single *at paths C holds dirfd. The input grant starts with two
+// words (flags/mode for openat, mode/zero for mkdirat, flags/zero for unlinkat).
+pub(crate) const OPENAT: u32 = 42;
+pub(crate) const MKDIRAT: u32 = 43;
+pub(crate) const UNLINKAT: u32 = 44;
+// Like STAT_FETCH, with dirfd in C and flags in B[31:16].
+pub(crate) const FSTATAT_FETCH: u32 = 45;
+// Like RENAME/LINK, with oldfd, newfd and flags before the paths.
+pub(crate) const RENAMEAT: u32 = 46;
+pub(crate) const LINKAT: u32 = 47;
+pub(crate) const AT_PATH_HEADER: usize = 8;
+pub(crate) const AT_PAIR_HEADER: usize = 12;
 pub(crate) const INLINE: usize = 8;
 // A full ustar member path (256 bytes), a leading slash and a final NUL.
 pub(crate) const PATH_MAX: usize = 258;

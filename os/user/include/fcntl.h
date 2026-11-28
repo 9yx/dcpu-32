@@ -14,6 +14,11 @@
 #define O_RDWR 2
 #define O_ACCMODE 3
 
+#define AT_FDCWD (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR 0x200
+#define AT_SYMLINK_FOLLOW 0x400
+
 #define FD_CLOEXEC 1
 #define FD_CLOFORK 2
 #define F_DUPFD 0
@@ -28,6 +33,7 @@
 extern "C" {
 #endif
 int open(const char *path, int flags, ...);
+int openat(int dirfd, const char *path, int flags, ...);
 int fcntl(int fd, int cmd, ...);
 #ifdef __cplusplus
 }
