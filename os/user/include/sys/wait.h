@@ -4,6 +4,8 @@
 #include <sys/types.h>
 
 #define WNOHANG 1
+#define WUNTRACED 2
+#define WCONTINUED 4
 #define WIFEXITED(status) (((status) & 0xff) == 0)
 #define WEXITSTATUS(status) (((status) >> 8) & 0xff)
 static inline int __dcpu_wifsignaled(int status) {
@@ -12,6 +14,9 @@ static inline int __dcpu_wifsignaled(int status) {
 }
 #define WIFSIGNALED(status) __dcpu_wifsignaled(status)
 #define WTERMSIG(status) ((status) & 0x7f)
+#define WIFSTOPPED(status) (((status) & 0xff) == 0x7f)
+#define WSTOPSIG(status) (((status) >> 8) & 0xff)
+#define WIFCONTINUED(status) ((status) == 0xffff)
 
 #ifdef __cplusplus
 extern "C" {

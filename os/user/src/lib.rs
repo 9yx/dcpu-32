@@ -134,4 +134,4 @@ macro_rules! entry {
     };
 }
 
-pub use dcpu32_os_abi::WNOHANG;
+pub use dcpu32_os_abi::{WCONTINUED, WNOHANG, WUNTRACED};

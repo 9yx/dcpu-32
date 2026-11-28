@@ -25,6 +25,8 @@ typedef int sig_atomic_t;
 #define SIGPIPE 13
 #define SIGALRM 14
 #define SIGTERM 15
+#define SIGSTOP 16
+#define SIGCONT 17
 
 #define SIG_DFL ((void (*)(int))0)
 #define SIG_IGN ((void (*)(int))1)

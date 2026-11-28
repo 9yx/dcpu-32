@@ -39,6 +39,8 @@ pub const GETPPID: u32 = 18;
 pub const CALL_EXCHANGE_BUFFER: u32 = 25;
 pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;
+pub const WUNTRACED: u32 = 2;
+pub const WCONTINUED: u32 = 4;
 pub const EXEC_ARG_MAX: usize = 4096;
 pub const EXEC_IMAGE_MAX: usize = 128 * 1024;
 

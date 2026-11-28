@@ -2,9 +2,9 @@
 #![no_main]
 
 use core::ptr::addr_of_mut;
-use dcpu32_os_abi::WNOHANG;
+use dcpu32_os_abi::{WCONTINUED, WNOHANG, WUNTRACED};
 use dcpu32_user::signal::{
-    kill, raise, sigaction, signal_bit, sigpending, sigprocmask, SigAction, SIGKILL, SIGUSR1,
+    kill, raise, sigaction, signal_bit, sigpending, sigprocmask, SigAction, SIGCONT, SIGKILL, SIGSTOP, SIGUSR1,
     SIGUSR2, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
 use dcpu32_user::{
@@ -109,6 +109,44 @@ fn check_kill() {
     close(resume).unwrap();
 }
 
+fn check_stop_continue() {
+    let stopped = (SIGSTOP << 8) | 0x7f;
+    let bit = signal_bit(SIGCONT).unwrap();
+    let (input, output) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(output).unwrap();
+        let stop_bit = signal_bit(SIGSTOP).unwrap();
+        assert_eq!(sigaction(SIGSTOP, Some(SigAction::IGNORE)).err(), Some(22));
+        assert_eq!(sigprocmask(SIG_BLOCK, Some(bit | stop_bit)), Ok(0));
+        assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(bit));
+        raise(SIGSTOP).unwrap();
+        assert_eq!(sigpending(), Ok(bit));
+        sigprocmask(SIG_UNBLOCK, Some(bit)).unwrap();
+        assert_eq!(sigpending(), Ok(0));
+        assert_eq!(read(input, &mut [0]), Ok(1));
+        sigaction(SIGCONT, Some(SigAction::IGNORE)).unwrap();
+        // Continue is still effective with an ignored disposition.
+        raise(SIGSTOP).unwrap();
+        raise(SIGSTOP).unwrap();
+        exit(91);
+    }
+    close(input).unwrap();
+    assert_eq!(waitpid(child, WUNTRACED), Ok((child, stopped)));
+    kill(child, SIGSTOP).unwrap();
+    assert_eq!(waitpid(child, WUNTRACED | WNOHANG), Ok((0, 0)));
+    kill(child, SIGCONT).unwrap();
+    assert_eq!(waitpid(child, WCONTINUED), Ok((child, 0xffff)));
+    assert_eq!(waitpid(child, WCONTINUED | WNOHANG), Ok((0, 0)));
+    assert_eq!(write(output, b"x"), Ok(1));
+    assert_eq!(waitpid(child, WUNTRACED), Ok((child, stopped)));
+    kill(child, SIGCONT).unwrap();
+    assert_eq!(waitpid(child, WUNTRACED), Ok((child, stopped)));
+    kill(child, SIGKILL).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, SIGKILL)));
+    close(output).unwrap();
+}
+
 fn check_groups() {
     const ECHILD: u32 = 10;
     assert_eq!((getpgrp(), getsid(0), getppid()), (Ok(1), Ok(1), Ok(0)));
@@ -191,6 +229,7 @@ fn run() -> i32 {
     check_groups();
     check_signals();
     check_kill();
+    check_stop_continue();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))
 }

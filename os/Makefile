@@ -72,6 +72,8 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	python3 tests/multi-client.py "$(EMU)" "$(OUT)/multi-client.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/fork-probe" "$(BINS)/posix-server" "$(OUT)/fork.bin"
 	python3 tests/fork.py "$(EMU)" "$(OUT)/fork.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/fork-probe" "$(BINS)/posix-server-9p" "$(OUT)/fork-9p.bin" --archive "$(BINS)/archive-server"
+	python3 tests/fork.py "$(EMU)" "$(OUT)/fork-9p.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/exec-probe" "$(BINS)/posix-server" "$(OUT)/exec.bin"
 	python3 tests/exec.py "$(EMU)" "$(OUT)/exec.bin" "$(BINS)/exec-target"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/pipe-probe" "$(BINS)/posix-server" "$(OUT)/pipe.bin"

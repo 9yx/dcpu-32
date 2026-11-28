@@ -7,6 +7,8 @@ const STACK_ALIGNMENT: u32 = 16;
 const ARGUMENT_HOME_BYTES: u32 = 16;
 const NESTING: usize = 8;
 const EINTR: u32 = 4;
+const KILL_BIT: u32 = 1 << (SIGKILL - 1);
+const CONT_BIT: u32 = 1 << (SIGCONT - 1);
 
 #[derive(Clone, Copy)]
 pub(super) enum InterruptedCall {
@@ -85,6 +87,7 @@ impl Signals {
             }
         }
         self.depth = 0;
+        self.discard_default_continue();
     }
 
     fn action(&mut self, number: i32, [handler, mask, flags, trampoline]: [u32; 4]) -> Result<[u32; 4], u32> {
@@ -94,14 +97,14 @@ impl Signals {
         if handler == SIG_QUERY {
             return Ok(previous);
         }
-        if number == SIGKILL || flags & !(SA_NODEFER | SA_RESETHAND | SA_RESTART) != 0 {
+        if matches!(number, SIGKILL | SIGSTOP) || flags & !(SA_NODEFER | SA_RESETHAND | SA_RESTART) != 0 {
             return Err(EINVAL);
         }
         if handler > SIG_IGN && (handler & 3 != 0 || trampoline == 0 || trampoline & 3 != 0) {
             return Err(EINVAL);
         }
         *slot = Action { handler, mask: mask & BLOCKABLE_SIGNALS, flags, trampoline };
-        if handler == SIG_IGN {
+        if handler == SIG_IGN || (number == SIGCONT && handler == SIG_DFL) {
             self.pending &= !bit;
         }
         Ok(previous)
@@ -117,6 +120,7 @@ impl Signals {
                 SIG_SETMASK => mask,
                 _ => return Err(EINVAL),
             };
+            self.discard_default_continue();
         }
         Ok(previous)
     }
@@ -125,14 +129,24 @@ impl Signals {
         let bit = signal_bit(number).ok_or(EINVAL)?;
         if self.actions[number as usize - 1].handler != SIG_IGN {
             self.pending |= bit;
+            if number == SIGCONT {
+                self.discard_default_continue();
+            }
         }
         Ok(())
+    }
+
+    fn discard_default_continue(&mut self) {
+        if self.mask & CONT_BIT == 0 && self.actions[SIGCONT as usize - 1].handler == SIG_DFL {
+            self.pending &= !CONT_BIT;
+        }
     }
 
     fn restore(&mut self) -> Result<Context, u32> {
         self.depth = self.depth.checked_sub(1).ok_or(EINVAL)?;
         let saved = self.frames[self.depth];
         self.mask = saved.mask;
+        self.discard_default_continue();
         Ok(saved.context)
     }
 
@@ -145,7 +159,11 @@ impl Signals {
         if ready == 0 {
             return Ok(());
         }
-        let index = ready.trailing_zeros() as usize;
+        let index = if ready & KILL_BIT != 0 {
+            (SIGKILL - 1) as usize
+        } else {
+            ready.trailing_zeros() as usize
+        };
         let bit = 1 << index;
         self.pending &= !bit;
         let action = self.actions[index];
@@ -220,16 +238,17 @@ impl Kernel {
         let source = &self.tasks[caller];
         let target = WaitTarget::new(pid, source);
         let user_ids = source.user_ids;
+        let session = source.membership;
         let mut result = Err(ESRCH);
         for slot in 0..self.tasks.len() {
             if self.is_service(slot) {
                 continue;
             }
-            let task = &mut self.tasks[slot];
+            let task = &self.tasks[slot];
             if !listed(task) || !target.matches(task) {
                 continue;
             }
-            if !user_ids.can_signal(task.user_ids) {
+            if !(number == SIGCONT && session.same_session(task.membership)) && !user_ids.can_signal(task.user_ids) {
                 if result.is_err() {
                     result = Err(EPERM);
                 }
@@ -237,17 +256,7 @@ impl Kernel {
             }
             result = Ok(());
             if number != 0 && task.alive() {
-                task.signals.raise(number).expect("validated signal");
-                if task.signals.deliverable() != 0 {
-                    match task.state {
-                        State::WaitingChild(_) => {
-                            task.interrupted = InterruptedCall::Wait;
-                            task.state = State::Ready;
-                        }
-                        State::DeferredReply => self.deferred_interrupts |= 1 << slot,
-                        _ => (),
-                    }
-                }
+                self.queue_signal(slot, number).expect("validated signal");
             }
         }
         if self.deferred_interrupts != 0 {
@@ -259,13 +268,44 @@ impl Kernel {
         }
     }
 
+    pub(super) fn queue_signal(&mut self, slot: usize, number: i32) -> Result<(), u32> {
+        match number {
+            SIGSTOP => {
+                let signals = &mut self.tasks[slot].signals;
+                signals.pending &= !CONT_BIT;
+                if signals.pending & KILL_BIT == 0 {
+                    self.set_stopped(slot, true);
+                }
+                return Ok(());
+            }
+            SIGCONT => self.set_stopped(slot, false),
+            // A stopped process can be killed without a continue report.
+            SIGKILL => self.tasks[slot].stopped = false,
+            _ => (),
+        }
+        let task = &mut self.tasks[slot];
+        task.signals.raise(number)?;
+        if !task.stopped && task.signals.deliverable() != 0 {
+            match task.state {
+                State::WaitingChild(..) => {
+                    task.interrupted = InterruptedCall::Wait;
+                    task.state = State::Ready;
+                }
+                State::DeferredReply => self.deferred_interrupts |= 1 << slot,
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn signal_call(&mut self, op: u32, number: u32, words: [u32; 4]) {
-        let task = &mut self.tasks[self.current];
+        let current = self.current;
+        let task = &mut self.tasks[current];
         let result = match op {
             SIGACTION => task.signals.action(number as i32, words),
             SIGMASK => task.signals.set_mask(number, words[0], words[1]).map(|old| [old, 0, 0, 0]),
             SIGPENDING => Ok([task.signals.pending & task.signals.mask, 0, 0, 0]),
-            SIGRAISE => task.signals.raise(number as i32).map(|()| [0; 4]),
+            SIGRAISE => self.queue_signal(current, number as i32).map(|()| [0; 4]),
             SIGRETURN => match task.signals.restore() {
                 Ok(context) => {
                     task.frame = context;
@@ -275,19 +315,22 @@ impl Kernel {
             },
             _ => unreachable!(),
         };
+        let task = &mut self.tasks[current];
         match result {
             Ok(words) => task.frame.complete(0, 0, words),
             Err(errno) => task.error(errno),
         }
     }
 
-    pub(super) fn deliver_user_signal(&mut self) {
+    pub(super) fn deliver_user_signal(&mut self) -> bool {
         let task = &mut self.tasks[self.current];
-        if task.state == State::Ready && task.signals.pending != 0 {
+        if task.signals.pending != 0 {
             let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
             if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted) {
                 self.terminate(signal);
+                return false;
             }
         }
+        true
     }
 }

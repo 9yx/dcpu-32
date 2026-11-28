@@ -1,7 +1,8 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL};
-use dcpu32_os_abi::{GETPGID, GETPPID, GETSID, SETPGID, SETSID, WNOHANG};
+use dcpu32_os_abi::signal::SIGSTOP;
+use dcpu32_os_abi::{GETPGID, GETPPID, GETSID, SETPGID, SETSID, WCONTINUED, WNOHANG, WUNTRACED};
 
 const EPERM: u32 = 1;
 const ESRCH: u32 = 3;
@@ -16,6 +17,10 @@ pub(super) struct Membership {
 impl Membership {
     pub(super) const fn new(leader: u32) -> Self {
         Self { group: leader, session: leader }
+    }
+
+    pub(super) fn same_session(self, other: Self) -> bool {
+        self.session == other.session
     }
 }
 
@@ -41,6 +46,22 @@ impl WaitTarget {
             Self::All => true,
             Self::Process(pid) => task.pid == pid,
             Self::Group(group) => task.membership.group == group,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum JobChange {
+    Stopped,
+    Continued,
+}
+
+impl JobChange {
+    fn status(self, options: u32) -> Option<u32> {
+        match self {
+            Self::Stopped if options & WUNTRACED != 0 => Some((SIGSTOP as u32) << 8 | 0x7f),
+            Self::Continued if options & WCONTINUED != 0 => Some(0xffff),
+            _ => None,
         }
     }
 }
@@ -124,9 +145,29 @@ impl Kernel {
         }
     }
 
+    pub(super) fn set_stopped(&mut self, slot: usize, stopped: bool) {
+        let task = &mut self.tasks[slot];
+        if task.stopped == stopped {
+            return;
+        }
+        task.stopped = stopped;
+        let change = if stopped { JobChange::Stopped } else { JobChange::Continued };
+        task.job_change = Some(change);
+        let Some(parent) = self.process_slot(self.tasks[slot].parent) else { return; };
+        let State::WaitingChild(want, options) = self.tasks[parent].state else { return; };
+        if let Some(status) = change.status(options).filter(|_| want.matches(&self.tasks[slot])) {
+            self.report_job_change(parent, slot, status);
+        }
+    }
+
+    fn report_job_change(&mut self, parent: usize, child: usize, status: u32) {
+        self.tasks[child].job_change = None;
+        self.finish_wait(parent, self.tasks[child].pid, status);
+    }
+
     pub(super) fn waitpid(&mut self, pid: i32, options: u32) {
         let parent = self.current;
-        if options & !WNOHANG != 0 {
+        if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
             self.tasks[parent].error(EINVAL);
             return;
         }
@@ -141,6 +182,10 @@ impl Kernel {
                 self.reap(parent, slot, status);
                 return;
             }
+            if let Some(status) = child.job_change.and_then(|change| change.status(options)) {
+                self.report_job_change(parent, slot, status);
+                return;
+            }
             children = true;
         }
         if !children {
@@ -148,13 +193,13 @@ impl Kernel {
         } else if options & WNOHANG != 0 {
             self.tasks[parent].frame.complete(0, 0, [0; 4]);
         } else {
-            self.tasks[parent].state = State::WaitingChild(want);
+            self.tasks[parent].state = State::WaitingChild(want, options);
         }
     }
 
     fn check_waiting_parent(&mut self, pid: u32) {
         let Some(slot) = self.process_slot(pid) else { return; };
-        let State::WaitingChild(want @ WaitTarget::Group(_)) = self.tasks[slot].state else { return; };
+        let State::WaitingChild(want @ WaitTarget::Group(_), _) = self.tasks[slot].state else { return; };
         if !self.tasks.iter().any(|child| child.parent == pid && listed(child) && want.matches(child)) {
             self.tasks[slot].error(ECHILD);
         }

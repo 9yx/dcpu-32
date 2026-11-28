@@ -96,6 +96,9 @@ _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");
 _Static_assert(WTERMSIG(11) == 11 && !WIFEXITED(11), "signal termination");
+_Static_assert(WIFSTOPPED((SIGSTOP << 8) | 0x7f)
+               && WSTOPSIG((SIGSTOP << 8) | 0x7f) == SIGSTOP, "job stop status");
+_Static_assert(WIFCONTINUED(0xffff) && !WIFSTOPPED(0xffff), "job continue status");
 pid_t check_process(int *status) {
     return waitpid(fork(), status, WNOHANG);
 }
