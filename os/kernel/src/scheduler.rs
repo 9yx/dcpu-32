@@ -10,7 +10,7 @@ use dcpu32_os_abi::{
     task_slot, BootTask, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
     EVENT_UART, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
-    SERVER_SLOT as SERVER, SETPGID, SETSID, WAITPID,
+    SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_FOREGROUND, TTY_INTERRUPT, WAITPID,
 };
 
 mod process;
@@ -194,6 +194,7 @@ pub struct Kernel {
     pending_count: usize,
     exited: [u32; MAX_TASKS],
     deferred_interrupts: u32,
+    foreground_group: u32,
     // The POSIX task can wait for the archive while it owns an app's call.
     reply_owner: [Option<usize>; MAX_TASKS],
     archive: bool,
@@ -209,6 +210,7 @@ impl Kernel {
             pending_count: 0,
             exited: [0; MAX_TASKS],
             deferred_interrupts: 0,
+            foreground_group: 1,
             reply_owner: [None; MAX_TASKS],
             archive: false,
             prepared: None,
@@ -738,6 +740,8 @@ impl Kernel {
                 self.reply(frame.regs[A], words, Some(signal));
             }
             (REPLY_UIDS, SERVER) => self.reply_with_uids(frame.regs[A], frame.payload()),
+            (TTY_FOREGROUND, SERVER) => self.terminal_foreground(frame.regs[B]),
+            (TTY_INTERRUPT, SERVER) => self.terminal_interrupt(),
             (DEFER_REPLY, SERVER) => self.defer_reply(),
             (CANCEL_DEFERRED, SERVER) => self.cancel_deferred(frame.regs[A]),
             (4, SERVER) if self.reply_owner[SERVER].is_some() => {
@@ -1366,6 +1370,27 @@ mod tests {
             run(&mut k, slot, 0, 42, [0; 4]);
             assert_eq!(k.tasks[CLIENT].frame.payload(), [child, 42 << 8, 0, 0]);
         }
+    }
+
+    #[test]
+    fn only_the_posix_service_can_change_or_interrupt_the_console_group() {
+        let mut k = boot();
+        let (_, child) = fork(&mut k, CLIENT);
+        run(&mut k, CLIENT, SETPGID, child, [0; 4]);
+        run(&mut k, CLIENT, TTY_FOREGROUND, 1, [child, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        run(&mut k, CLIENT, TTY_INTERRUPT, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        run(&mut k, SERVER, TTY_FOREGROUND, 1, [child, 0, 0, 0]);
+        assert_eq!(k.tasks[SERVER].frame.regs[EX], u32::MAX);
+        run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, TTY_FOREGROUND, child, [child, 0, 0, 0]);
+        assert_eq!(k.tasks[SERVER].frame.regs[EX], u32::MAX);
+        assert_eq!(k.foreground_group, 1);
+        run(&mut k, SERVER, TTY_FOREGROUND, 1, [child, 0, 0, 0]);
+        assert_eq!(k.tasks[SERVER].frame.regs[EX], 0);
+        assert_eq!(k.foreground_group, child);
     }
 
     #[test]

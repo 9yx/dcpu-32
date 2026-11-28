@@ -102,6 +102,8 @@ pub(crate) const FCHOWN: u32 = 65;
 // C is the executable fd, Y is the argument blob size. The kernel retains
 // the caller's argument address in X for the read-buffer grant.
 pub(crate) const FEXECVE: u32 = 66;
+pub(crate) const TCGETPGRP: u32 = 67;
+pub(crate) const TCSETPGRP: u32 = 68;
 const _: () = assert!(dcpu32_os_abi::EXEC_ARG_MAX <= dcpu32_os_abi::IO_BUFFER_MAX);
 pub(crate) const AT_PATH_HEADER: usize = 8;
 pub(crate) const AT_PAIR_HEADER: usize = 12;

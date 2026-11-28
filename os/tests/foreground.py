@@ -1,0 +1,89 @@
+"""Check UART interrupt delivery without a reader, plus shell prompt recovery."""
+import os
+from pathlib import Path
+import pty
+import select
+import subprocess
+import sys
+import tempfile
+import termios
+
+
+emulator, jobs, shell = sys.argv[1:]
+
+
+def run(mode, image, budget, *args):
+    return subprocess.run(
+        [emulator, mode, image, str(budget), "--ram-mib", "16", *args],
+        capture_output=True,
+    )
+
+
+def rx(step, data):
+    return "".join(f"{step} rx {byte}\n" for byte in data)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    events = Path(tmp) / "uart.events"
+    start = 1_250_000
+    quantum = 5_000
+
+    def ticks(lower, upper):
+        return "".join(f"{step} tick 10000\n" for step in range(lower, upper, quantum))
+
+    before = ticks(quantum, start)
+    events.write_text(before)
+    probe = run("run", jobs, start, "--events", str(events))
+    assert probe.stdout == b"foreground ready\n" and b"Running " in probe.stderr, probe
+    events.write_text(before + rx(start, b"old\n\x03new\n") + ticks(start, 3_000_000))
+    for cache in ([], ["--no-cache"]):
+        result = run("run", jobs, 3_000_000, "--events", str(events), *cache)
+        assert result.returncode == 0 and b"Halted " in result.stderr, result
+        assert result.stdout == b"foreground ready\nnew\nconsole: stopped\n", result
+
+    prefix = rx(0, b"discard")
+    events.write_text(prefix)
+    trace = run("trace", shell, 500_000, "--events", str(events)).stdout.splitlines()
+    assert trace and trace[-1].split()[1:4] == [b"1", b"0", b"1"], "shell did not wait"
+    step = len(trace)
+    interrupted = prefix + rx(step, b"\x03")
+    events.write_text(interrupted)
+    trace = run("trace", shell, 500_000, "--events", str(events)).stdout.splitlines()
+    assert len(trace) > step and trace[-1].split()[1:4] == [b"1", b"0", b"1"]
+    events.write_text(interrupted + rx(len(trace), b"exit 0\n"))
+    result = run("run", shell, 500_000, "--events", str(events))
+    assert result.returncode == 0, result
+    assert result.stdout == b"$ discard\n$ exit 0\nconsole: stopped\n", result
+
+def wait_for_text(fd, text):
+    data = b""
+    while text not in data:
+        ready, _, _ = select.select([fd], [], [], 5)
+        assert ready, (text, data)
+        data += os.read(fd, 1024)
+    return data
+
+
+master, slave = pty.openpty()
+settings = termios.tcgetattr(slave)
+try:
+    command = [emulator, "run", shell, "3000000", "--ram-mib", "16", "--console"]
+    with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=subprocess.PIPE) as running:
+        try:
+            wait_for_text(master, b"$ ")
+            os.write(master, b"discard")
+            wait_for_text(master, b"discard")
+            os.write(master, b"\x03")
+            wait_for_text(master, b"$ ")
+            os.write(master, b"exit 0\n")
+            assert running.wait(timeout=5) == 0, running.stderr.read()
+            assert termios.tcgetattr(slave) == settings, "host terminal settings leaked"
+        finally:
+            if running.poll() is None:
+                running.kill()
+                running.wait()
+finally:
+    os.close(slave)
+    os.close(master)
+
+print("VINTR reached both foreground workers without a reader and the shell recovered from Ctrl+C")

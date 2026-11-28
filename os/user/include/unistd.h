@@ -26,6 +26,8 @@ pid_t getpgrp(void);
 int setpgid(pid_t pid, pid_t group);
 pid_t getsid(pid_t pid);
 pid_t setsid(void);
+pid_t tcgetpgrp(int fd);
+int tcsetpgrp(int fd, pid_t group);
 uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);

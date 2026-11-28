@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#[cfg(unix)]
+mod console;
 use dcpu32::assembler::assemble;
 use dcpu32::board::{Board, FileDisk};
 use dcpu32::cpu::{RunState, Step};
@@ -165,6 +167,12 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
         let disk = FileDisk::open(path, ro).map_err(|e| e.to_string())?;
         m.bus.attach_disk(Box::new(disk))?;
     }
+    #[cfg(unix)]
+    let _console_mode = if opts.console {
+        console::ConsoleMode::enter().map_err(|err| err.to_string())?
+    } else {
+        None
+    };
     let rx = opts.console.then(terminal_input);
     let mut last_tick = Instant::now();
     let mut out = io::BufWriter::new(io::stdout().lock());

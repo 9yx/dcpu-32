@@ -57,6 +57,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
+    foreground: fn(u32, u32) -> Result<u32, u32>,
     scratch: &'a mut [u8],
     terminal: Terminal,
     fs: FileSystem<'a, D>,
@@ -86,6 +87,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             exec_caller,
             copy_caller: |_, _| Err(ENOSYS),
             copy_input: |_, _| Err(ENOSYS),
+            foreground: |_, _| Err(ENOSYS),
             scratch,
             processes: [const { ProcessFiles::new() }; MAX_TASKS],
             files: OpenFiles::new(),
@@ -105,6 +107,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_input_copy(mut self, copy: fn(u32, &mut [u8]) -> Result<(), u32>) -> Self {
         self.copy_input = copy;
+        self
+    }
+
+    pub const fn with_terminal_foreground(mut self, foreground: fn(u32, u32) -> Result<u32, u32>) -> Self {
+        self.foreground = foreground;
         self
     }
 
@@ -207,6 +214,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             exec_caller: self.exec_caller,
             copy_caller: self.copy_caller,
             copy_input: self.copy_input,
+            foreground: self.foreground,
             scratch: self.scratch,
             terminal: &mut self.terminal,
             fs: &mut self.fs,
@@ -251,6 +259,19 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     #[inline]
     pub fn waits_for_terminal(&self) -> bool {
         self.terminal_waiters != 0
+    }
+
+    #[inline]
+    pub fn monitors_terminal_interrupts(&self) -> bool {
+        self.terminal.monitors_interrupts()
+    }
+
+    pub fn poll_terminal(&mut self, get: impl FnMut() -> Result<Option<u8>, u32>) -> Result<(), u32> {
+        self.terminal.poll_input(get)
+    }
+
+    pub fn take_terminal_interrupt(&mut self) -> bool {
+        self.terminal.take_interrupt()
     }
 
     pub fn next_terminal_reply(
@@ -349,6 +370,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
+    foreground: fn(u32, u32) -> Result<u32, u32>,
     scratch: &'a mut [u8],
     terminal: &'a mut Terminal,
     fs: &'a mut FileSystem<'ram, D>,
@@ -480,6 +502,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 return [0, flags, chars, 0];
             }
             TCSETATTR => self.set_attrs(fd, count as u32, lo, hi, get),
+            TCGETPGRP | TCSETPGRP => self.check_terminal(fd).and_then(|()| {
+                if header == TCGETPGRP {
+                    (self.foreground)(caller, 0)
+                } else if header == TCSETPGRP && lo != 0 {
+                    (self.foreground)(caller, lo)
+                } else {
+                    Err(EINVAL)
+                }
+            }),
             _ => Err(ENOSYS),
         };
         if result.is_err()
@@ -993,7 +1024,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             TCSANOW | TCSADRAIN => (),
             TCSAFLUSH => {
                 while get(false)?.is_some() {}
-                self.terminal.discard();
+                self.terminal.flush_input();
             }
             _ => return Err(EINVAL),
         }

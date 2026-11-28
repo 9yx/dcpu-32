@@ -1,12 +1,14 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL};
-use dcpu32_os_abi::signal::SIGSTOP;
+use dcpu32_os_abi::signal::{SIGINT, SIGSTOP};
 use dcpu32_os_abi::{GETPGID, GETPPID, GETSID, SETPGID, SETSID, WCONTINUED, WNOHANG, WUNTRACED};
 
 const EPERM: u32 = 1;
 const ESRCH: u32 = 3;
 const EACCES: u32 = 13;
+const ENOTTY: u32 = 25;
+const CONSOLE_SESSION: u32 = 1;
 
 #[derive(Clone, Copy)]
 pub(super) struct Membership {
@@ -143,6 +145,42 @@ impl Kernel {
             Ok(value) => self.tasks[self.current].frame.complete(0, 0, [value, 0, 0, 0]),
             Err(errno) => self.tasks[self.current].error(errno),
         }
+    }
+
+    pub(super) fn terminal_foreground(&mut self, group: u32) {
+        let Some(slot) = self.transaction_owner() else { return; };
+        let session = self.tasks[slot].membership.session;
+        let result = if session != CONSOLE_SESSION || !self.tasks[0].alive() {
+            Err(ENOTTY)
+        } else if group == 0 {
+            Ok(self.foreground_group)
+        } else if group > i32::MAX as u32 {
+            Err(EINVAL)
+        } else if !self.group_members(group).any(|task| task.membership.session == session) {
+            Err(EPERM)
+        } else {
+            self.foreground_group = group;
+            Ok(0)
+        };
+        match result {
+            Ok(value) => self.tasks[self.current].frame.complete(0, 0, [value, 0, 0, 0]),
+            Err(errno) => self.tasks[self.current].error(errno),
+        }
+    }
+
+    pub(super) fn terminal_interrupt(&mut self) {
+        if self.tasks[0].alive() {
+            for slot in 0..self.tasks.len() {
+                let task = &self.tasks[slot];
+                if !self.is_service(slot) && task.alive()
+                    && task.membership.session == CONSOLE_SESSION
+                    && task.membership.group == self.foreground_group
+                {
+                    self.queue_signal(slot, SIGINT).expect("valid console signal");
+                }
+            }
+        }
+        self.tasks[self.current].frame.complete(0, 0, [0; 4]);
     }
 
     pub(super) fn set_stopped(&mut self, slot: usize, stopped: bool) {

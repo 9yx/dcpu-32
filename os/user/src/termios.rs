@@ -3,6 +3,8 @@ pub const ICRNL: u32 = 1;
 pub const ICANON: u32 = 1;
 pub const ECHO: u32 = 2;
 pub const ECHOE: u32 = 4;
+pub const ISIG: u32 = 8;
+pub const NOFLSH: u32 = 16;
 
 pub const TCSANOW: u32 = 0;
 pub const TCSADRAIN: u32 = 1;
@@ -14,7 +16,9 @@ pub const VKILL: usize = 2;
 pub const VEOL: usize = 3;
 pub const VMIN: usize = 4;
 pub const VTIME: usize = 5;
-pub const NCCS: usize = 6;
+pub const VINTR: usize = 6;
+pub const NCCS: usize = 7;
+const LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,23 +35,23 @@ impl Termios {
         c_iflag: ICRNL,
         c_oflag: 0,
         c_cflag: 0,
-        c_lflag: ICANON | ECHO | ECHOE,
-        c_cc: [4, 0x7f, 0x15, 0, 1, 0],
+        c_lflag: ICANON | ECHO | ECHOE | ISIG,
+        c_cc: [4, 0x7f, 0x15, 0, 1, 0, 3],
     };
 
     pub(crate) fn encode(self) -> (u32, u32) {
-        let [eof, erase, kill, eol, _, _] = self.c_cc;
+        let [eof, erase, kill, eol, _, _, intr] = self.c_cc;
         let input = self.c_iflag & ICRNL;
-        let local = self.c_lflag & (ICANON | ECHO | ECHOE);
-        (input | (local << 16), u32::from_le_bytes([eof, erase, kill, eol]))
+        let local = self.c_lflag & LOCAL_FLAGS;
+        (input | (u32::from(intr) << 8) | (local << 16), u32::from_le_bytes([eof, erase, kill, eol]))
     }
 
     pub(crate) fn decode(flags: u32, chars: u32) -> Self {
         let [eof, erase, kill, eol] = chars.to_le_bytes();
         Self {
             c_iflag: flags & ICRNL,
-            c_lflag: (flags >> 16) & (ICANON | ECHO | ECHOE),
-            c_cc: [eof, erase, kill, eol, 1, 0],
+            c_lflag: (flags >> 16) & LOCAL_FLAGS,
+            c_cc: [eof, erase, kill, eol, 1, 0, (flags >> 8) as u8],
             ..Self::INITIAL
         }
     }

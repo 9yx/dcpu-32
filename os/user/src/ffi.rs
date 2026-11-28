@@ -759,6 +759,16 @@ pub unsafe extern "C" fn fstat(fd: c_int, output: *mut crate::stat::Stat) -> c_i
     }
 }
 
+#[no_mangle]
+pub extern "C" fn tcgetpgrp(fd: c_int) -> c_int {
+    crate::tcgetpgrp(fd).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+#[no_mangle]
+pub extern "C" fn tcsetpgrp(fd: c_int, group: c_int) -> c_int {
+    status_result(crate::tcsetpgrp(fd, group))
+}
+
 /// # Safety
 /// `attrs` points to writable, aligned storage for a `Termios`.
 #[no_mangle]

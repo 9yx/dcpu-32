@@ -39,6 +39,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "foreground-probe"
+path = "src/bin/foreground-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "archive-posix-probe"
 path = "src/bin/archive-posix-probe.rs"
 test = false

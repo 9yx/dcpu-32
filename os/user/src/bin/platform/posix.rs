@@ -3,7 +3,7 @@
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller,
     receive_event_with_uart, reply, reply_with_signal, reply_with_uids, server::Server, signal::SIGPIPE,
-    Message, ServerEvent, EPIPE,
+    terminal_foreground, terminal_interrupt, Message, ServerEvent, EPIPE,
 };
 
 fn put(byte: u8) {
@@ -16,21 +16,8 @@ fn get() -> Result<Option<u8>, u32> {
     Ok((word != u32::MAX).then_some(word as u8))
 }
 
-fn receive(watch_uart: bool) -> Option<ServerEvent> {
-    let enable = 0xffff_200c as *mut u32;
-    if watch_uart {
-        // RX is a level source. A byte queued before enable still raises it.
-        unsafe {
-            (0xffff_2010 as *mut u32).write_volatile(1);
-            enable.write_volatile(1);
-        }
-    }
-    let event = receive_event_with_uart(watch_uart);
-    if watch_uart {
-        unsafe { enable.write_volatile(0) };
-    }
-    event
-}
+const UART_ENABLE: *mut u32 = 0xffff_200c as *mut u32;
+const UART_ACK: *mut u32 = 0xffff_2010 as *mut u32;
 
 pub const fn service<'a, D: BlockDevice>(
     disk: D,
@@ -40,6 +27,7 @@ pub const fn service<'a, D: BlockDevice>(
     Server::with_process_ops(disk, fork_caller, exec_caller, scratch)
         .with_buffer_copy(copy_to_caller)
         .with_input_copy(copy_from_caller)
+        .with_terminal_foreground(terminal_foreground)
         .with_tmpfs(tmpfs)
 }
 
@@ -52,7 +40,23 @@ fn reply_to_client(caller: u32, words: Message) -> bool {
 }
 
 pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
-    while let Some(event) = receive(server.waits_for_terminal()) {
+    let mut enabled = false;
+    loop {
+        let watch_uart = server.waits_for_terminal() || server.monitors_terminal_interrupts();
+        if watch_uart != enabled {
+            enabled = watch_uart;
+            // The kernel masks the board IRQ whenever this service is runnable.
+            unsafe { UART_ENABLE.write_volatile(u32::from(enabled)) };
+        }
+        let Some(event) = receive_event_with_uart(watch_uart) else { break; };
+        if server.monitors_terminal_interrupts() {
+            if server.poll_terminal(get).is_err() {
+                return 1;
+            }
+            if server.take_terminal_interrupt() && !terminal_interrupt() {
+                return 1;
+            }
+        }
         match event {
             ServerEvent::Call(caller, request) => {
                 let sent = match server.request(caller, request, put, |_| get()) {
@@ -72,10 +76,15 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
                     return 1;
                 }
             }
-            ServerEvent::Uart => (),
+            ServerEvent::Uart => unsafe { UART_ACK.write_volatile(1) },
         }
+        if server.take_terminal_interrupt() && !terminal_interrupt() {
+            return 1;
+        }
+        let monitor = server.monitors_terminal_interrupts();
         while server.waits_for_terminal() {
-            let Some((caller, words)) = server.next_terminal_reply(put, get) else {
+            let get_unbuffered = || if monitor { Ok(None) } else { get() };
+            let Some((caller, words)) = server.next_terminal_reply(put, get_unbuffered) else {
                 break;
             };
             if !reply_to_client(caller, words) {
@@ -87,6 +96,9 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
                 return 1;
             }
         }
+    }
+    if enabled {
+        unsafe { UART_ENABLE.write_volatile(0) };
     }
     for &byte in b"console: stopped\n" {
         put(byte);

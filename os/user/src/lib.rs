@@ -42,7 +42,7 @@ pub const EXDEV: u32 = 18;
 pub const ENOENT: u32 = 2;
 const EISDIR: u32 = 21;
 pub const ENOTDIR: u32 = 20;
-const ENOTTY: u32 = 25;
+pub const ENOTTY: u32 = 25;
 pub const EFBIG: u32 = 27;
 pub const ENOSPC: u32 = 28;
 const ESPIPE: u32 = 29;
@@ -66,7 +66,7 @@ pub use client::{
     fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, getcwd, getegid, geteuid, getgid,
     getgroups, getpid, getuid, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, open, open_mode,
     openat, pipe, pipe2, read, read_dir, readlink, readlinkat, rename, renameat, rmdir, setegid,
-    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcgetattr, tcsetattr, umask, unlink,
+    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, umask, unlink,
     unlinkat, write,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
@@ -116,7 +116,7 @@ pub use transport::{
     cancel_deferred,
     copy_from_caller, copy_to_caller, defer_reply, exchange_archive, exec_caller, exit, fork_caller, getpgid, getpgrp,
     getppid, getsid, receive, receive_event, receive_event_with_uart, reply, reply_with_signal, reply_with_uids, setpgid, setsid, wait_for_uart,
-    waitpid, ServerEvent,
+    terminal_foreground, terminal_interrupt, waitpid, ServerEvent,
 };
 
 #[macro_export]

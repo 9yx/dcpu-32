@@ -3,9 +3,10 @@ use super::directory::{self, Directories};
 use super::redirection::{self, SavedDescriptors};
 use super::{syntax::{MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, write_all}, startup::Startup};
+use dcpu32_user::signal::{sigaction, SigAction, SIGINT};
 use dcpu32_user::{
     close, dup2, execve, exit, fcntl, fork, open, pipe, read, tcgetattr, waitpid,
-    CWD_MAX, EACCES, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
+    CWD_MAX, EACCES, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
 };
 
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
@@ -50,6 +51,8 @@ pub fn run(start: &Startup<'_>) -> i32 {
     };
     i32::from(status)
 }
+
+extern "C" fn interrupt_prompt(_: i32) {}
 
 fn usage() -> i32 {
     diagnostic(NAME, b"", b"usage: sh [-i|-s] | sh file | sh -c command");
@@ -100,7 +103,10 @@ impl Shell<'_> {
     fn stream(&mut self, fd: i32, prompt: bool) -> u8 {
         let mut line = [0; MAX_LINE];
         let mut byte = [0];
-        loop {
+        if prompt && sigaction(SIGINT, Some(SigAction::handler(interrupt_prompt, 0, 0))).is_err() {
+            return 1;
+        }
+        'command: loop {
             if prompt {
                 let _ = write_all(2, b"$ ");
             }
@@ -118,6 +124,11 @@ impl Shell<'_> {
                         }
                         None => overflow = true,
                     },
+                    Err(EINTR) if prompt => {
+                        self.status = 128 + SIGINT as u8;
+                        let _ = write_all(2, b"\n");
+                        continue 'command;
+                    }
                     Err(_) => {
                         diagnostic(NAME, b"", b"cannot read commands");
                         return 1;
@@ -175,7 +186,7 @@ impl Shell<'_> {
                 return if redirected.is_ok() { name == b"exit" } else { !interactive && is_special_builtin(name) };
             }
         }
-        self.status = self.pipeline(&pipeline);
+        self.status = self.pipeline(&pipeline, interactive);
         false
     }
 
@@ -206,7 +217,7 @@ impl Shell<'_> {
         }
     }
 
-    fn pipeline(&mut self, pipeline: &Pipeline) -> u8 {
+    fn pipeline(&mut self, pipeline: &Pipeline, interactive: bool) -> u8 {
         let n = pipeline.len();
         let mut endpoints = [(0, 0); MAX_STAGES - 1];
         for i in 0..n - 1 {
@@ -226,7 +237,12 @@ impl Shell<'_> {
         // descriptors lets an already-started reader see EOF.
         for stage in (0..n).rev() {
             match fork() {
-                Ok(0) => self.child(pipeline, pipes, stage),
+                Ok(0) => {
+                    if interactive && sigaction(SIGINT, Some(SigAction::DEFAULT)).is_err() {
+                        exit(1);
+                    }
+                    self.child(pipeline, pipes, stage);
+                }
                 Ok(pid) => pids[stage] = pid,
                 Err(_) => {
                     diagnostic(NAME, b"", b"cannot create process");
@@ -241,10 +257,14 @@ impl Shell<'_> {
             if pid == 0 {
                 continue;
             }
-            match waitpid(pid, 0) {
-                Ok((_, code)) if i + 1 == n => status = child_status(code),
-                Ok(_) => (),
-                Err(_) => failed = true,
+            loop {
+                match waitpid(pid, 0) {
+                    Ok((_, code)) if i + 1 == n => status = child_status(code),
+                    Ok(_) => (),
+                    Err(EINTR) => continue,
+                    Err(_) => failed = true,
+                }
+                break;
             }
         }
         if failed { 1 } else { status }

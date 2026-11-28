@@ -185,6 +185,16 @@ fn read_inline(fd: i32, len: usize, mut copy: impl FnMut(usize, &[u8])) -> Resul
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn tcgetpgrp(fd: i32) -> Result<i32, u32> {
+    call([TCGETPGRP, fd as u32, 0, 0]).map(|group| group as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn tcsetpgrp(fd: i32, group: i32) -> Result<(), u32> {
+    call([TCSETPGRP, fd as u32, group as u32, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn tcgetattr(fd: i32) -> Result<crate::termios::Termios, u32> {
     let [_, flags, chars, _] = call_words([TCGETATTR, fd as u32, 0, 0])?;
     Ok(crate::termios::Termios::decode(flags, chars))

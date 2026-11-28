@@ -4,7 +4,7 @@ use dcpu32_os_abi::{
     ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
     COPY_TO_CALLER, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
-    EVENT_UART, IO_BUFFER_MAX, RECEIVE_UART, WAITPID,
+    EVENT_UART, IO_BUFFER_MAX, RECEIVE_UART, TTY_FOREGROUND, TTY_INTERRUPT, WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -122,6 +122,15 @@ pub fn defer_reply(caller: u32) -> bool {
 /// Confirm that the server discarded a deferred call.
 pub fn cancel_deferred(caller: u32) -> bool {
     invoke(CANCEL_DEFERRED, caller, [0; 4]).status == 0
+}
+
+pub fn terminal_foreground(caller: u32, group: u32) -> Result<u32, u32> {
+    let response = invoke(TTY_FOREGROUND, caller, [group, 0, 0, 0]);
+    if response.status == 0 { Ok(response.words[0]) } else { Err(response.words[0]) }
+}
+
+pub fn terminal_interrupt() -> bool {
+    invoke(TTY_INTERRUPT, 0, [0; 4]).status == 0
 }
 
 pub fn reply(caller: u32, words: Message) -> bool {
