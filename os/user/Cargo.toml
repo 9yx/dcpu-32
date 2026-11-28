@@ -58,3 +58,9 @@ name = "multi-probe"
 path = "src/bin/multi-probe.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "fork-probe"
+path = "src/bin/fork-probe.rs"
+test = false
+bench = false

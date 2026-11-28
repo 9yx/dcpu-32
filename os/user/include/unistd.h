@@ -16,6 +16,8 @@ extern "C" {
 ssize_t write(int fd, const void *buf, size_t count);
 ssize_t read(int fd, void *buf, size_t count);
 pid_t getpid(void);
+pid_t fork(void);
+void _exit(int status);
 int close(int fd);
 int dup(int fd);
 int dup2(int fd, int target);

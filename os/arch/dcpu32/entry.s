@@ -49,8 +49,8 @@ trap_entry:
     CALL kernel_trap
     ADDI SP,SP,96
 
-; Contexts use distinct, immutable roots below 16 MiB. Root page number
-; is a unique ASID for the lifetime of this boot image.
+; Contexts use distinct roots below 256 MiB. Root page number
+; is the ASID; fork invalidates it before a slot is reused.
 dispatch:
     BEQ A,ZERO,idle
     SET TP,A
@@ -92,3 +92,16 @@ idle:
     JMP dispatch
 stop:
     HALT
+
+; A reaped child's root page can be reused for its successor. Flush that
+; ASID's instruction/data translations before the scheduler publishes it.
+.globl invalidate_child_asid
+.type invalidate_child_asid,@function
+invalidate_child_asid:
+    CSRR C,ASID
+    ADDI B,ZERO,12
+    SHR A,A,B
+    CSRW ASID,A
+    TLBI
+    CSRW ASID,C
+    RET

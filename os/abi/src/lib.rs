@@ -10,9 +10,17 @@ pub const BOOT_TASKS: u32 = 0x1000;
 /// The words are PTBR, initial EPC and initial USP in that order.
 pub type BootTask = [u32; 3];
 pub const BOOT_TASK_COUNT: u32 = BOOT_TASKS + (MAX_TASKS * core::mem::size_of::<BootTask>()) as u32;
+pub const BOOT_FREE_RAM: u32 = BOOT_TASK_COUNT + 4;
 
-/// Boot process IDs are one-based and reserved for the life of the image.
+pub const FORK_CALLER: u32 = 5;
+pub const WAITPID: u32 = 6;
+pub const WNOHANG: u32 = 1;
+
+/// Boot PIDs are one-based. Each reuse adds MAX_TASKS, preserving the slot.
+/// Access checks must compare the complete PID against the current owner.
 pub fn task_slot(pid: u32) -> Option<usize> {
-    let slot = pid.checked_sub(1)? as usize;
-    (slot < MAX_TASKS).then_some(slot)
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    Some((pid - 1) as usize % MAX_TASKS)
 }

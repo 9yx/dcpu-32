@@ -7,6 +7,31 @@ _start:
     CALL getpid
     LI B, 1
     BNE A, B, fail
+    ; Independently call fork/waitpid using C ABI registers and stack storage.
+    CALL fork
+    BEQ A, ZERO, child
+    LI B, -1
+    BEQ A, B, fail
+    SET I, A
+    ADDI B, SP, 16
+    SET C, ZERO
+    CALL waitpid
+    BNE A, I, fail
+    LDW A, [SP+16]
+    LI B, 18176
+    BNE A, B, fail
+    ADDI A, SP, 16
+    CALL wait
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW C, [A]
+    LI B, 10
+    BNE C, B, fail
+    LDW A, [SP+16]
+    LI B, 18176
+    BNE A, B, fail
+
     SET A, ZERO
     ADDI B, SP, 20
     CALL tcgetattr
@@ -97,6 +122,9 @@ _start:
     BNE A, B, fail
     SET A, ZERO
     JMP done
+child:
+    LI A, 71
+    CALL _exit
 fail:
     LI A, 1
 done:

@@ -1,8 +1,8 @@
 use crate::{archive::File, EBADF, EMFILE};
+use dcpu32_os_abi::MAX_TASKS;
 
 const OPEN_MAX: usize = 32;
 
-/// Each descriptor refers to an open file description.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenFile {
     ConsoleInput,
@@ -14,12 +14,43 @@ pub(crate) enum OpenFile {
 pub(crate) struct RegularFile {
     pub(crate) file: File,
     pub(crate) offset: u64,
+    refs: usize,
 }
 
-/// The boot client's descriptor slots. A duplicate keeps the same open file.
+/// One open file description per open, shared by dup and fork. At most one
+/// distinct description can be referenced per descriptor across all tasks.
+pub(crate) struct OpenFiles([Option<RegularFile>; OPEN_MAX * MAX_TASKS]);
+
+impl OpenFiles {
+    pub(crate) const fn new() -> Self {
+        Self([None; OPEN_MAX * MAX_TASKS])
+    }
+
+    pub(crate) fn regular(&mut self, index: usize) -> &mut RegularFile {
+        self.0[index].as_mut().expect("open regular description")
+    }
+
+    fn retain(&mut self, file: OpenFile) {
+        if let OpenFile::Regular(index) = file {
+            self.regular(index).refs += 1;
+        }
+    }
+
+    fn release(&mut self, file: OpenFile) {
+        if let OpenFile::Regular(index) = file {
+            let regular = self.regular(index);
+            regular.refs -= 1;
+            if regular.refs == 0 {
+                self.0[index] = None;
+            }
+        }
+    }
+}
+
+/// Per-process descriptor numbers. Copying a reference requires retaining its
+/// open description, so the table deliberately has no Clone or Copy impl.
 pub(crate) struct Descriptors {
     slots: [Option<OpenFile>; OPEN_MAX],
-    regular: [Option<RegularFile>; OPEN_MAX],
 }
 
 impl Descriptors {
@@ -28,57 +59,60 @@ impl Descriptors {
         slots[0] = Some(OpenFile::ConsoleInput);
         slots[1] = Some(OpenFile::ConsoleOutput);
         slots[2] = Some(OpenFile::ConsoleOutput);
-        Self { slots, regular: [None; OPEN_MAX] }
+        Self { slots }
+    }
+
+    pub(crate) fn inherited(&self, files: &mut OpenFiles) -> Self {
+        for file in self.slots.iter().flatten() {
+            files.retain(*file);
+        }
+        Self { slots: self.slots }
+    }
+
+    pub(crate) fn close_all(&mut self, files: &mut OpenFiles) {
+        for slot in &mut self.slots {
+            if let Some(file) = slot.take() {
+                files.release(file);
+            }
+        }
     }
 
     pub(crate) fn get(&self, fd: u32) -> Result<OpenFile, u32> {
         self.slots.get(fd as usize).copied().flatten().ok_or(EBADF)
     }
 
-    pub(crate) fn close(&mut self, fd: u32) -> Result<u32, u32> {
+    pub(crate) fn close(&mut self, fd: u32, files: &mut OpenFiles) -> Result<u32, u32> {
         let file = self.get(fd)?;
         self.slots[fd as usize] = None;
-        self.release(file);
+        files.release(file);
         Ok(0)
     }
 
-    pub(crate) fn dup(&mut self, fd: u32) -> Result<u32, u32> {
-        let file = self.get(fd)?;
-        let first_free = self.free_slot()?;
-        self.slots[first_free] = Some(file);
-        Ok(first_free as u32)
+    pub(crate) fn dup(&mut self, fd: u32, files: &mut OpenFiles) -> Result<u32, u32> {
+        self.get(fd)?;
+        let target = self.free_slot()? as u32;
+        self.dup2(fd, target, files)
     }
 
-    pub(crate) fn dup2(&mut self, fd: u32, target: u32) -> Result<u32, u32> {
+    pub(crate) fn dup2(&mut self, fd: u32, target: u32, files: &mut OpenFiles) -> Result<u32, u32> {
         let file = self.get(fd)?;
         let slot = self.slots.get_mut(target as usize).ok_or(EBADF)?;
+        files.retain(file);
         if let Some(previous) = slot.replace(file) {
-            self.release(previous);
+            files.release(previous);
         }
         Ok(target)
     }
 
-    pub(crate) fn open(&mut self, file: File) -> Result<u32, u32> {
+    pub(crate) fn open(&mut self, file: File, files: &mut OpenFiles) -> Result<u32, u32> {
         let fd = self.free_slot()?;
-        let index = self.regular.iter().position(Option::is_none).ok_or(EMFILE)?;
-        self.regular[index] = Some(RegularFile { file, offset: 0 });
+        let index = files.0.iter().position(Option::is_none).ok_or(EMFILE)?;
+        files.0[index] = Some(RegularFile { file, offset: 0, refs: 1 });
         self.slots[fd] = Some(OpenFile::Regular(index));
         Ok(fd as u32)
     }
 
-    pub(crate) fn regular(&mut self, index: usize) -> &mut RegularFile {
-        self.regular[index].as_mut().expect("open regular description")
-    }
-
     fn free_slot(&self) -> Result<usize, u32> {
         self.slots.iter().position(Option::is_none).ok_or(EMFILE)
-    }
-
-    fn release(&mut self, file: OpenFile) {
-        if let OpenFile::Regular(index) = file {
-            if !self.slots.contains(&Some(file)) {
-                self.regular[index] = None;
-            }
-        }
     }
 }

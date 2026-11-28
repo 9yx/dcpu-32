@@ -87,6 +87,11 @@ pub fn tcsetattr(fd: i32, action: u32, attrs: &crate::termios::Termios) -> Resul
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn fork() -> Result<i32, u32> {
+    call([FORK, 0, 0, 0]).map(|pid| pid as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn getpid() -> Result<u32, u32> {
     call([GETPID, 0, 0, 0])
 }

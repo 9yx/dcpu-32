@@ -334,6 +334,50 @@ mod tests {
     }
 
     #[test]
+    fn fork_shares_open_descriptions_but_not_descriptors_or_pathnames() {
+        use crate::{protocol::*, server::Server, EBADF, EINVAL, SEEK_CUR};
+
+        let mut server = Server::with_disk(image(), |pid| match pid {
+            1 => Ok(3),
+            3 => Ok(4),
+            // Model a kernel reusing slot 3 after the old child has left.
+            4 => Ok(3 + dcpu32_os_abi::MAX_TASKS as u32),
+            _ => Err(11),
+        });
+        let mut call = |pid, message| server.dispatch(pid, message, |_| panic!(), |_| panic!());
+        let path = [
+            [OPEN_BEGIN | 9 << 16, 0, 0, 0],
+            [OPEN_CHUNK | 8 << 16, 0, u32::from_le_bytes(*b"hell"), u32::from_le_bytes(*b"o.tx")],
+            [OPEN_CHUNK | 1 << 16, 8, u32::from(b't'), 0],
+        ];
+        for message in path {
+            assert_eq!(call(1, message)[0], 0);
+        }
+        assert_eq!(call(1, [DUP, 3, 0, 0]), [0, 4, 0, 0]);
+        assert_eq!(call(1, path[0])[0], 0);
+        assert_eq!(call(1, [FORK, 0, 0, 0]), [0, 3, 0, 0]);
+        assert_eq!(call(3, path[1])[0], EINVAL);
+        assert_eq!(call(1, path[1])[0], 0);
+        assert_eq!(call(1, path[2]), [0, 5, 0, 0]);
+
+        assert_eq!(call(3, [READ | 2 << 16, 3, 0, 0])[2], 0x0100);
+        assert_eq!(call(3, [CLOSE, 3, 0, 0])[0], 0);
+        assert_eq!(call(3, [READ | 1 << 16, 3, 0, 0])[0], EBADF);
+        assert_eq!(call(1, [LSEEK | SEEK_CUR << 16, 3, 0, 0])[1], 2);
+        assert_eq!(call(1, [READ | 1 << 16, 3, 0, 0])[2], 2);
+        assert_eq!(call(3, [READ | 1 << 16, 4, 0, 0])[2], 3);
+        assert_eq!(call(1, [READ | 1 << 16, 5, 0, 0])[2], 0);
+
+        assert_eq!(call(3, [FORK, 0, 0, 0])[1], 4);
+        assert_eq!(call(4, [CLOSE, 4, 0, 0])[0], 0);
+        let child = call(4, [FORK, 0, 0, 0])[1];
+        assert_eq!(child, 3 + dcpu32_os_abi::MAX_TASKS as u32);
+        assert_eq!(call(child, [READ | 1 << 16, 4, 0, 0])[0], EBADF);
+        assert_eq!(call(3, [GETPID, 0, 0, 0])[0], EINVAL);
+        assert_eq!(call(1, [READ | 1 << 16, 3, 0, 0])[2], 4);
+    }
+
+    #[test]
     fn read_after_device_error_returns_prefix() {
         struct Failing {
             inner: Memory,

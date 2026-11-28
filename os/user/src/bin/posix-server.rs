@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_user::{receive, reply, server::Server, wait_for_uart};
+use dcpu32_user::{fork_caller, receive, reply, server::Server, wait_for_uart};
 
 #[path = "posix-server/disk.rs"]
 mod disk;
@@ -37,7 +37,7 @@ fn get(block: bool) -> Result<Option<u8>, u32> {
 }
 
 fn run() -> i32 {
-    let mut server = Server::with_disk(disk::PioDisk);
+    let mut server = Server::with_disk(disk::PioDisk, fork_caller);
     while let Some((caller, request)) = receive() {
         if !reply(caller, server.dispatch(caller, request, put, get)) {
             return 1;

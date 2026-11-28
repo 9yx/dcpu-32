@@ -32,3 +32,5 @@ check: run
 	python3 tests/file-io.py "$(EMU)" "$(OUT)/file-io.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/multi-probe" "$(BINS)/posix-server" "$(OUT)/multi-client.bin" "$(BINS)/multi-probe"
 	python3 tests/multi-client.py "$(EMU)" "$(OUT)/multi-client.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/fork-probe" "$(BINS)/posix-server" "$(OUT)/fork.bin"
+	python3 tests/fork.py "$(EMU)" "$(OUT)/fork.bin"

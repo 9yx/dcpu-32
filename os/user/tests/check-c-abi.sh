@@ -19,10 +19,16 @@ trap 'rm -rf "$tmp"' EXIT
 #include <termios.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/wait.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
+_Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");
+_Static_assert(WTERMSIG(11) == 11 && !WIFEXITED(11), "signal termination");
+pid_t check_process(int *status) {
+    return waitpid(fork(), status, WNOHANG);
+}
 int check(void) {
     struct termios attrs;
     int fd = dup(STDOUT_FILENO);
@@ -42,6 +48,6 @@ LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=
 "$out/release/os-image" "$out/$target/release/microkernel" "$tmp/probe" \
     "$out/$target/release/posix-server" "$tmp/image.bin"
 printf '0 rx 255\n' > "$tmp/events"
-"$root/target/release/dcpu32" run "$tmp/image.bin" 500000 --ram-mib 16 --events "$tmp/events" > "$tmp/out" 2> "$tmp/status"
+"$root/target/release/dcpu32" run "$tmp/image.bin" 1500000 --ram-mib 16 --events "$tmp/events" > "$tmp/out" 2> "$tmp/status"
 printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
 grep -q 'Halted ' "$tmp/status"

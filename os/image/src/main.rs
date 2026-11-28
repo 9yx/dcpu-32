@@ -6,7 +6,7 @@ use dcpu32_adapters::{
     user::PROGRAM_BASE,
 };
 use dcpu32_application::boot::{populate, BootMemory, Region};
-use dcpu32_os_abi::{BootTask, BOOT_TASKS, BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT};
+use dcpu32_os_abi::{BootTask, BOOT_FREE_RAM, BOOT_TASKS, BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT};
 use std::{env, fs, process::ExitCode};
 
 const MIN_RAM: u32 = 16 << 20;
@@ -90,6 +90,7 @@ fn build_with_clients(
         free = next;
     }
     board.load_ram(BOOT_TASK_COUNT, &(count as u32).to_le_bytes())?;
+    board.load_ram(BOOT_FREE_RAM, &free.to_le_bytes())?;
     let mut image = board.into_ram();
     image.truncate(free as usize);
     Ok(image)
@@ -160,6 +161,8 @@ mod tests {
         let server = example(PROGRAM_BASE, b"uart", PAGE);
         let image = build_with_clients(&kernel, &client, &server, &[client.clone()]).unwrap();
         assert!(image.len() < MIN_RAM as usize);
+        assert_eq!(word(&image, BOOT_FREE_RAM) as usize, image.len());
+        assert_eq!(word(&image, BOOT_FREE_RAM) % PAGE, 0);
         assert_eq!(
             &image[PROGRAM_BASE as usize..PROGRAM_BASE as usize + 4],
             b"boot"

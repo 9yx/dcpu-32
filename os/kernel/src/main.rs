@@ -3,15 +3,19 @@
 #![cfg_attr(not(test), no_main)]
 
 mod interrupts;
+mod memory;
 mod scheduler;
 
 use core::ptr;
-use dcpu32_os_abi::{BootTask, BOOT_TASKS, BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT};
+use dcpu32_os_abi::{BootTask, BOOT_FREE_RAM, BOOT_TASKS, BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT};
+use memory::ForkMemory;
 use scheduler::{Context, Kernel};
 
 // Single CPU. Boot and trap glue enter K with interrupts disabled. No reference
 // to this object survives a return to user mode.
 static mut KERNEL: Kernel = Kernel::new();
+static mut FORK_MEMORY: ForkMemory = ForkMemory::new();
+const BOARD_RAM_BYTES: *const u32 = 0xffff_0004 as *const u32;
 
 #[no_mangle]
 pub unsafe extern "C" fn kernel_boot() -> *mut Context {
@@ -20,6 +24,10 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
         return ptr::null_mut();
     }
     let entries = unsafe { ptr::read_volatile(BOOT_TASKS as *const [BootTask; MAX_TASKS]) };
+    let first_free = unsafe { ptr::read_volatile(BOOT_FREE_RAM as *const u32) };
+    let ram_bytes = unsafe { BOARD_RAM_BYTES.read_volatile() };
+    let memory = unsafe { &mut *ptr::addr_of_mut!(FORK_MEMORY) };
+    memory.configure(first_free, ram_bytes);
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     kernel.start(&entries[..count]);
     kernel.selected()
@@ -34,7 +42,8 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
     if cause == interrupts::EXTERNAL_IRQ {
         interrupts::service(kernel);
     }
-    kernel.trap(frame, cause);
+    let memory = unsafe { &mut *ptr::addr_of_mut!(FORK_MEMORY) };
+    kernel.trap(frame, cause, |parent, slot| memory.clone_process(parent, slot));
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }

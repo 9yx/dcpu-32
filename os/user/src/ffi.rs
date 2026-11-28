@@ -147,3 +147,35 @@ pub unsafe extern "C" fn tcsetattr(
         Err(errno) => failure(errno as c_int) as c_int,
     }
 }
+
+#[no_mangle]
+pub extern "C" fn fork() -> c_int {
+    crate::fork().unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+/// # Safety
+/// A non-null status points to writable, aligned storage for an int.
+#[no_mangle]
+pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int {
+    match crate::waitpid(pid, options as u32) {
+        Ok((child, encoded)) => {
+            if child > 0 && !status.is_null() {
+                unsafe { status.write(encoded) };
+            }
+            child
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// A non-null status points to writable, aligned storage for an int.
+#[no_mangle]
+pub unsafe extern "C" fn wait(status: *mut c_int) -> c_int {
+    unsafe { waitpid(-1, status, 0) }
+}
+
+#[no_mangle]
+pub extern "C" fn _exit(status: c_int) -> ! {
+    crate::exit(status)
+}

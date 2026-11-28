@@ -1,0 +1,35 @@
+"""Run fork and waitpid through boot, IPC, the MMU and a real virtual disk."""
+import io
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+emulator, image = sys.argv[1:]
+with tempfile.TemporaryDirectory() as tmp:
+    volume = Path(tmp) / "files.ustar"
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        entry = tarfile.TarInfo("fork-data")
+        entry.size = 2
+        archive.addfile(entry, io.BytesIO(b"AB"))
+
+    common = [image, "3000000", "--ram-mib", "16", "--disk-ro", str(volume)]
+    # Before input the child sleeps on the terminal and the parent sleeps in
+    # waitpid. Capture the exact WFI boundary without making time assumptions.
+    with subprocess.Popen([emulator, "trace", *common], stdout=subprocess.PIPE) as machine:
+        count = 0
+        for final in machine.stdout:
+            count += 1
+        assert machine.wait() == 0
+    assert count and final.split()[1:4] == [b"1", b"0", b"1"], "expected blocked parent and child"
+
+    events = Path(tmp) / "input.events"
+    events.write_text(f"{count} rx 10\n")
+    for cache in ([], ["--no-cache"]):
+        result = subprocess.run([emulator, "run", *common, "--events", str(events), *cache],
+                                capture_output=True)
+        assert result.returncode == 0, result
+        assert result.stdout == b"\nfork and waitpid ok\nconsole: stopped\n", result
+        assert b"Halted " in result.stderr, result
+print("fork/waitpid passed with separate memory, shared offsets, PID reuse and fault status")

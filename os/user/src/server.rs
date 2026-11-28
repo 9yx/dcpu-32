@@ -1,6 +1,6 @@
 use crate::{
     archive::{Archive, BlockDevice, NoDisk},
-    descriptors::{Descriptors, OpenFile},
+    descriptors::{Descriptors, OpenFile, OpenFiles},
     pathname::Pathname,
     protocol::*,
     terminal::Terminal,
@@ -12,6 +12,7 @@ use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 const ENOSYS: u32 = 38;
 
 struct ProcessFiles {
+    pid: u32,
     descriptors: Descriptors,
     pathname: Pathname,
 }
@@ -19,6 +20,7 @@ struct ProcessFiles {
 impl ProcessFiles {
     const fn new() -> Self {
         Self {
+            pid: 0,
             descriptors: Descriptors::new(),
             pathname: Pathname::new(),
         }
@@ -29,20 +31,24 @@ impl ProcessFiles {
 /// requests belong to that process. Terminal attributes belong to the device.
 pub struct Server<D: BlockDevice = NoDisk> {
     processes: [ProcessFiles; MAX_TASKS],
+    files: OpenFiles,
+    fork_caller: fn(u32) -> Result<u32, u32>,
     terminal: Terminal,
     archive: Archive<D>,
 }
 
 impl Server<NoDisk> {
     pub const fn new() -> Self {
-        Self::with_disk(NoDisk)
+        Self::with_disk(NoDisk, |_| Err(ENOSYS))
     }
 }
 
 impl<D: BlockDevice> Server<D> {
-    pub const fn with_disk(disk: D) -> Self {
+    pub const fn with_disk(disk: D, fork_caller: fn(u32) -> Result<u32, u32>) -> Self {
         Self {
             processes: [const { ProcessFiles::new() }; MAX_TASKS],
+            files: OpenFiles::new(),
+            fork_caller,
             terminal: Terminal::new(),
             archive: Archive::new(disk),
         }
@@ -61,7 +67,22 @@ impl<D: BlockDevice> Server<D> {
             return [EINVAL, 0, 0, 0];
         };
         let process = &mut self.processes[slot];
+        // Boot tasks have the first PID in their slot; later generations can
+        // only enter service after fork has installed their inherited table.
+        if process.pid == 0 && caller == slot as u32 + 1 {
+            process.pid = caller;
+        }
+        if process.pid != caller {
+            return [EINVAL, 0, 0, 0];
+        }
+        if request[0] == FORK {
+            return match self.fork(slot, caller) {
+                Ok(child) => [0, child, 0, 0],
+                Err(errno) => [errno, 0, 0, 0],
+            };
+        }
         let mut request_context = Request {
+            files: &mut self.files,
             descriptors: &mut process.descriptors,
             pathname: &mut process.pathname,
             terminal: &mut self.terminal,
@@ -69,10 +90,24 @@ impl<D: BlockDevice> Server<D> {
         };
         request_context.dispatch(caller, request, put, get)
     }
+
+    fn fork(&mut self, parent: usize, caller: u32) -> Result<u32, u32> {
+        let child = (self.fork_caller)(caller)?;
+        let slot = task_slot(child).ok_or(EINVAL)?;
+        if slot == SERVER_SLOT || slot == parent || child <= self.processes[slot].pid {
+            return Err(EINVAL);
+        }
+        let descriptors = self.processes[parent].descriptors.inherited(&mut self.files);
+        let old = &mut self.processes[slot];
+        old.descriptors.close_all(&mut self.files);
+        *old = ProcessFiles { pid: child, descriptors, pathname: Pathname::new() };
+        Ok(child)
+    }
 }
 
 /// A request can modify only its caller's file table and shared devices.
 struct Request<'a, D: BlockDevice> {
+    files: &'a mut OpenFiles,
     descriptors: &'a mut Descriptors,
     pathname: &'a mut Pathname,
     terminal: &'a mut Terminal,
@@ -106,9 +141,9 @@ impl<D: BlockDevice> Request<'_, D> {
                 Ok(count as u32)
             }),
             GETPID => Ok(caller),
-            CLOSE => self.descriptors.close(fd),
-            DUP => self.descriptors.dup(fd),
-            DUP2 => self.descriptors.dup2(fd, lo),
+            CLOSE => self.descriptors.close(fd, self.files),
+            DUP => self.descriptors.dup(fd, self.files),
+            DUP2 => self.descriptors.dup2(fd, lo, self.files),
             READ => return self.read(fd, count, put, get),
             OPEN_BEGIN => self.pathname.begin(count, fd),
             OPEN_CHUNK if (1..=INLINE).contains(&count) => {
@@ -117,7 +152,7 @@ impl<D: BlockDevice> Request<'_, D> {
                 bytes[4..].copy_from_slice(&hi.to_le_bytes());
                 self.pathname.append(fd as usize, &bytes[..count], self.archive)
                     .and_then(|file| match file {
-                        Some(file) => self.descriptors.open(file),
+                        Some(file) => self.descriptors.open(file, self.files),
                         None => Ok(0),
                     })
             }
@@ -160,7 +195,7 @@ impl<D: BlockDevice> Request<'_, D> {
             OpenFile::ConsoleInput => self.terminal.read(output, put, get).map(|count| count as u32),
             OpenFile::ConsoleOutput => Err(EBADF),
             OpenFile::Regular(index) => {
-                let regular = self.descriptors.regular(index);
+                let regular = self.files.regular(index);
                 let read = self.archive.read(regular.file, regular.offset, output)?;
                 regular.offset += read as u64;
                 Ok(read as u32 | READ_REGULAR)
@@ -181,7 +216,7 @@ impl<D: BlockDevice> Request<'_, D> {
         let OpenFile::Regular(index) = self.descriptors.get(fd)? else {
             return Err(ESPIPE);
         };
-        let file = self.descriptors.regular(index);
+        let file = self.files.regular(index);
         let base = match whence {
             SEEK_SET => 0,
             SEEK_CUR => file.offset,

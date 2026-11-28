@@ -15,6 +15,7 @@ pub(crate) const TCSETATTR: u32 = 8;
 pub(crate) const OPEN_BEGIN: u32 = 9;
 pub(crate) const OPEN_CHUNK: u32 = 10;
 pub(crate) const LSEEK: u32 = 11;
+pub(crate) const FORK: u32 = 12;
 pub(crate) const INLINE: usize = 8;
 pub(crate) const PATH_MAX: usize = 256;
 // A complete regular-file chunk may be followed by another request. Terminal

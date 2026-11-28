@@ -31,7 +31,7 @@ mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
-pub use client::{close, dup, dup2, getpid, lseek, open, read, tcgetattr, tcsetattr, write};
+pub use client::{close, dup, dup2, fork, getpid, lseek, open, read, tcgetattr, tcsetattr, write};
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
@@ -39,7 +39,7 @@ pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
 pub const SEEK_END: u32 = 2;
 #[cfg(target_arch = "dcpu32")]
-pub use transport::{exit, receive, reply, wait_for_uart};
+pub use transport::{exit, fork_caller, receive, reply, wait_for_uart, waitpid};
 
 #[macro_export]
 macro_rules! entry {
@@ -55,3 +55,5 @@ macro_rules! entry {
         }
     };
 }
+
+pub use dcpu32_os_abi::WNOHANG;

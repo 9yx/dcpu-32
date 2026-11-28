@@ -1,5 +1,5 @@
 use crate::{Message, EIO};
-use dcpu32_os_abi::SERVER_PID;
+use dcpu32_os_abi::{FORK_CALLER, SERVER_PID, WAITPID};
 
 // Message words are immediate integers; no address crosses the boundary.
 fn invoke(op: u32, endpoint: u32, words: Message) -> dcpu32_guest::Reply {
@@ -41,5 +41,25 @@ pub fn exit(status: i32) -> ! {
     invoke(0, status as u32, [0; 4]);
     loop {
         core::hint::spin_loop()
+    }
+}
+
+/// Private server operation. The kernel authenticates the current IPC caller.
+pub fn fork_caller(caller: u32) -> Result<u32, u32> {
+    let reply = invoke(FORK_CALLER, caller, [0; 4]);
+    if reply.status == 0 {
+        Ok(reply.words[0])
+    } else {
+        Err(reply.words[0])
+    }
+}
+
+/// Return the reaped PID and its encoded status. WNOHANG can return (0, 0).
+pub fn waitpid(pid: i32, options: u32) -> Result<(i32, i32), u32> {
+    let reply = invoke(WAITPID, pid as u32, [options, 0, 0, 0]);
+    if reply.status == 0 {
+        Ok((reply.words[0] as i32, reply.words[1] as i32))
+    } else {
+        Err(reply.words[0])
     }
 }
