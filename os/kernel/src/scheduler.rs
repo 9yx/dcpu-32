@@ -9,7 +9,7 @@ use dcpu32_os_abi::signal::{
 use dcpu32_os_abi::{
     task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
-    EVENT_DEADLINE, EVENT_TTY_RECHECK, EVENT_UART, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS,
+    EVENT_DEADLINE, EVENT_TTY_RECHECK, EVENT_UART, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, MAX_TASKS,
     RECEIVE_DEADLINE, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
     SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
@@ -728,6 +728,15 @@ impl Kernel {
         }
     }
 
+    fn exchange_with_posix(&mut self, caller: usize) {
+        let [_, request, start, capacity] = self.tasks[caller].frame.payload();
+        if request == 0 || request > capacity {
+            self.tasks[caller].error(EINVAL);
+        } else {
+            self.call_buffer(SERVER, caller, start, capacity);
+        }
+    }
+
     fn copy_client_buffer(
         &mut self, to_client: bool, mut transfer: impl FnMut(BufferCopy) -> Result<(), u32>,
     ) {
@@ -796,11 +805,15 @@ impl Kernel {
                 self.call_buffer(SERVER, caller, start, len);
             }
             (CALL_EXCHANGE_BUFFER, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
-                let [_, request, start, capacity] = frame.payload();
-                if request == 0 || request > capacity {
-                    self.tasks[caller].error(EINVAL);
-                } else {
-                    self.call_buffer(SERVER, caller, start, capacity);
+                self.exchange_with_posix(caller);
+            }
+            (MASKED_EXCHANGE_BUFFER, caller) if !self.is_service(caller) => {
+                self.tasks[caller].frame.regs[EX] = CALL_EXCHANGE_BUFFER;
+                self.tasks[caller].frame.regs[A] = SERVER_PID;
+                self.exchange_with_posix(caller);
+                // The scheduler cannot run the receiver before the mask is installed.
+                if matches!(self.tasks[caller].state, State::Sending | State::AwaitingReply) {
+                    self.mask_exchange(caller, frame.regs[A]);
                 }
             }
             (CALL_EXCHANGE_BUFFER, caller) => {
@@ -1062,6 +1075,32 @@ mod tests {
         }
         run(&mut kernel, SERVER, 3, owner, [0, 64, 0, 0]);
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0, 64, 0, 0]);
+    }
+
+    #[test]
+    fn signal_retracts_a_masked_exchange_before_the_server_accepts_it() {
+        use dcpu32_os_abi::signal::{signal_bit, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGUSR1, SIGUSR2};
+
+        let mut k = boot();
+        let first = signal_bit(SIGUSR1).unwrap();
+        let second = signal_bit(SIGUSR2).unwrap();
+        run(&mut k, CLIENT, SIGMASK, SIG_BLOCK, [first, 1, 0, 0]);
+        run(&mut k, CLIENT, SIGACTION, SIGUSR1 as u32, [0x500000, 0, SA_RESTART, 0x500004]);
+        run(&mut k, CLIENT, MASKED_EXCHANGE_BUFFER, second, [74, 8, 0x60000, 8]);
+        assert_eq!(k.tasks[CLIENT].state, State::Sending);
+        assert_eq!(k.pending_count, 1);
+        k.queue_signal(CLIENT, SIGUSR1).unwrap();
+        assert_eq!(k.pending_count, 0);
+        assert!(k.tasks[CLIENT].runnable());
+        k.rotate();
+        assert!(!k.selected().is_null());
+        assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
+        run(&mut k, CLIENT, SIGMASK, SIG_SETMASK, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], first | second);
+        run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], 4);
+        run(&mut k, CLIENT, SIGMASK, SIG_SETMASK, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], first);
     }
 
     #[test]

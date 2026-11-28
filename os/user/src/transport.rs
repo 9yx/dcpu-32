@@ -4,7 +4,7 @@ use dcpu32_os_abi::{
     ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
     COPY_TO_CALLER, DEFER_INTERRUPTIBLE, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
-    EVENT_DEADLINE, EVENT_TTY_RECHECK, EVENT_UART, IO_BUFFER_MAX, RECEIVE_DEADLINE, RECEIVE_UART, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
+    EVENT_DEADLINE, EVENT_TTY_RECHECK, EVENT_UART, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, RECEIVE_DEADLINE, RECEIVE_UART, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -43,6 +43,16 @@ pub(crate) fn call_read_buffer(op: u32, arg: u32, bytes: &[u8]) -> Result<usize,
 pub(crate) fn call_exchange_buffer(op: u32, buffer: &mut [u8], request: usize) -> Result<usize, u32> {
     let reply = invoke(
         CALL_EXCHANGE_BUFFER, SERVER_PID,
+        [op, request as u32, buffer.as_mut_ptr() as u32, buffer.len() as u32],
+    );
+    call_result(reply).map(|words| words[1] as usize)
+}
+
+pub(crate) fn masked_exchange(
+    op: u32, buffer: &mut [u8], request: usize, mask: u32,
+) -> Result<usize, u32> {
+    let reply = invoke(
+        MASKED_EXCHANGE_BUFFER, mask,
         [op, request as u32, buffer.as_mut_ptr() as u32, buffer.len() as u32],
     );
     call_result(reply).map(|words| words[1] as usize)

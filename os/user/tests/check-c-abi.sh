@@ -143,7 +143,10 @@ _Static_assert(sizeof(sigset_t) == 4 && sizeof(struct sigaction) == 12, "signal 
 _Static_assert(sizeof(struct pollfd) == 8 && sizeof(nfds_t) == 4, "poll ABI");
 int check_poll(void) {
     struct pollfd file = { .fd = 1, .events = POLLOUT };
-    return poll(&file, 1, 0) == 1 && file.revents == POLLOUT;
+    const struct timespec timeout = {0, 0};
+    const sigset_t mask = 0;
+    return poll(&file, 1, 0) == 1 && file.revents == POLLOUT &&
+           ppoll(&file, 1, &timeout, &mask) == 1 && file.revents == POLLOUT;
 }
 unsigned check_alarm(void) {
     alarm(60);

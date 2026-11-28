@@ -116,6 +116,22 @@ _start:
     LDW A, [SP+36]
     LI B, 0x00040004
     BNE A, B, fail
+    STW ZERO, [SP+40] ; timespec seconds, nanoseconds and padding
+    STW ZERO, [SP+44]
+    STW ZERO, [SP+48]
+    STW ZERO, [SP+52]
+    LI A, 512
+    STW A, [SP+56] ; temporary blocked SIGUSR1
+    ADDI A, SP, 32
+    LI B, 1
+    ADDI C, SP, 40
+    ADDI X, SP, 56
+    CALL ppoll
+    LI B, 1
+    BNE A, B, fail
+    LDW A, [SP+36]
+    LI B, 0x00040004
+    BNE A, B, fail
     LI A, 512 ; signal mask containing SIGUSR1
     STW A, [SP+32]
     STW ZERO, [SP+36]

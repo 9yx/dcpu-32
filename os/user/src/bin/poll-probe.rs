@@ -1,11 +1,12 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use dcpu32_user::{
     close, exit, fork, getpid, open, pipe, pipe2, read, tcgetattr, tcsetattr, waitpid, write, EAGAIN, EINTR, O_NONBLOCK, O_RDONLY, PIPE_BUF,
-    poll::{poll, PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM},
-    signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1},
+    poll::{poll, ppoll, PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM},
+    signal::{kill, raise, sigaction, signal_bit, sigprocmask, SigAction,
+             SA_RESTART, SIG_SETMASK, SIGUSR1, SIGUSR2},
     termios::{ECHO, ISIG, TCSANOW},
     time::{monotonic_micros, nanosleep, Timespec},
 };
@@ -15,6 +16,64 @@ static SIGNAL_SEEN: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn signal_received(_: i32) {
     SIGNAL_SEEN.store(true, Relaxed);
+}
+
+static HANDLER_MASK: AtomicU32 = AtomicU32::new(u32::MAX);
+
+extern "C" fn record_mask(_: i32) {
+    HANDLER_MASK.store(sigprocmask(SIG_SETMASK, None).unwrap(), Relaxed);
+}
+
+fn check_ppoll() {
+    const EINVAL: u32 = 22;
+    let first = signal_bit(SIGUSR1).unwrap();
+    let second = signal_bit(SIGUSR2).unwrap();
+    let original = sigprocmask(SIG_SETMASK, Some(first)).unwrap();
+    sigaction(SIGUSR1, Some(SigAction::handler(record_mask, 0, 0))).unwrap();
+
+    // A previously pending signal competes with an already writable descriptor.
+    raise(SIGUSR1).unwrap();
+    let mut fds = [PollFd::new(1, POLLOUT)];
+    assert_eq!(ppoll(&mut fds, Some(Timespec::new(0, 0)), Some(second)), Err(EINTR));
+    assert_eq!(HANDLER_MASK.load(Relaxed), first | second);
+    assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(first));
+
+    assert_eq!(ppoll(&mut fds, None, Some(second)), Ok(1));
+    assert_eq!(fds[0].revents, POLLOUT);
+    assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(first));
+    assert_eq!(ppoll(&mut fds, Some(Timespec::new(0, 1_000_000_000)), Some(second)), Err(EINVAL));
+    assert_eq!(ppoll(&mut fds, Some(Timespec::new(-1, 0)), Some(second)), Err(EINVAL));
+
+    let start = monotonic_micros().unwrap();
+    assert_eq!(ppoll(&mut [], Some(Timespec::new(0, 1)), Some(second)), Ok(0));
+    assert!(monotonic_micros().unwrap() > start);
+    assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(first));
+
+    let parent = getpid().unwrap() as i32;
+    sigaction(SIGUSR1, Some(SigAction::handler(record_mask, 0, SA_RESTART))).unwrap();
+    for masked_during_wait in [false, true] {
+        let before = if masked_during_wait { 0 } else { first };
+        sigprocmask(SIG_SETMASK, Some(before)).unwrap();
+        HANDLER_MASK.store(u32::MAX, Relaxed);
+        let child = fork().unwrap();
+        if child == 0 {
+            nanosleep(Timespec::new(0, 20_000_000), None).unwrap();
+            kill(parent, SIGUSR1).unwrap();
+            exit(0);
+        }
+        let timeout = Some(Timespec::new(0, 150_000_000));
+        if masked_during_wait {
+            // A signal blocked by the temporary mask remains pending until restoration.
+            assert_eq!(ppoll(&mut [], timeout, Some(first | second)), Ok(0));
+            assert_eq!(HANDLER_MASK.load(Relaxed), first);
+        } else {
+            assert_eq!(ppoll(&mut [], timeout, Some(second)), Err(EINTR));
+            assert_eq!(HANDLER_MASK.load(Relaxed), first | second);
+        }
+        assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(before));
+        assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    }
+    sigprocmask(SIG_SETMASK, Some(original)).unwrap();
 }
 
 fn run() -> i32 {
@@ -95,6 +154,8 @@ fn run() -> i32 {
     assert_eq!(poll(&mut [], -1), Err(EINTR));
     assert!(SIGNAL_SEEN.load(Relaxed));
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
+
+    check_ppoll();
 
     let mut tty = tcgetattr(0).unwrap();
     tty.c_lflag &= !(ECHO | ISIG);

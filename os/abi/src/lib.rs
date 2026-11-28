@@ -66,6 +66,8 @@ pub const CLOCK_REALTIME_US: u32 = 35;
 pub const CLOCK_SET_REALTIME_US: u32 = 36;
 /// A replaces the process's SIGALRM timer in seconds; B returns the previous time left.
 pub const ALARM: u32 = 39;
+/// Interruptible exchange with the POSIX service; A holds a temporary signal mask.
+pub const MASKED_EXCHANGE_BUFFER: u32 = 40;
 pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;

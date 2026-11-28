@@ -80,12 +80,13 @@ pub(super) struct Signals {
     depth: usize,
     mask: u32,
     pending: u32,
+    exchange_mask: Option<u32>,
 }
 
 impl Signals {
     pub(super) const EMPTY: Self = Self {
         actions: [Action::DEFAULT; SIGNALS], frames: [Saved::EMPTY; NESTING],
-        depth: 0, mask: 0, pending: 0,
+        depth: 0, mask: 0, pending: 0, exchange_mask: None,
     };
 
     pub(super) fn forked(mut self, root: u32) -> Self {
@@ -94,6 +95,7 @@ impl Signals {
             frame.context.root = root;
         }
         self.pending = 0;
+        self.exchange_mask = None;
         self
     }
 
@@ -134,16 +136,20 @@ impl Signals {
     fn set_mask(&mut self, how: u32, mask: u32, update: u32) -> Result<u32, u32> {
         let previous = self.mask;
         if update != 0 {
-            let mask = mask & BLOCKABLE_SIGNALS;
-            self.mask = match how {
+            let updated = match how {
                 SIG_BLOCK => previous | mask,
                 SIG_UNBLOCK => previous & !mask,
                 SIG_SETMASK => mask,
                 _ => return Err(EINVAL),
             };
-            self.discard_unblocked_defaults();
+            self.replace_mask(updated);
         }
         Ok(previous)
+    }
+
+    fn replace_mask(&mut self, mask: u32) {
+        self.mask = mask & BLOCKABLE_SIGNALS;
+        self.discard_unblocked_defaults();
     }
 
     pub(super) fn raise(&mut self, number: i32) -> Result<(), u32> {
@@ -193,8 +199,7 @@ impl Signals {
     fn restore(&mut self) -> Result<Context, u32> {
         self.depth = self.depth.checked_sub(1).ok_or(EINVAL)?;
         let saved = self.frames[self.depth];
-        self.mask = saved.mask;
-        self.discard_unblocked_defaults();
+        self.replace_mask(saved.mask);
         Ok(saved.context)
     }
 
@@ -392,6 +397,12 @@ impl Kernel {
         let task = &mut self.tasks[slot];
         if !task.stopped && task.signals.deliverable() != 0 {
             match task.state {
+                State::Sending if task.signals.exchange_mask.is_some() => {
+                    let index = self.pending[..self.pending_count].iter().position(|&queued| queued == slot)
+                        .expect("sending task is queued");
+                    self.remove_pending(index);
+                    self.tasks[slot].error(RESTART_DEFERRED);
+                }
                 State::WaitingChild(..) => {
                     task.interrupted = InterruptedCall::Wait;
                     task.state = State::Ready;
@@ -436,8 +447,7 @@ impl Kernel {
         match replace {
             0 => (),
             1 => {
-                task.signals.mask = mask & BLOCKABLE_SIGNALS;
-                task.signals.discard_unblocked_defaults();
+                task.signals.replace_mask(mask);
             }
             _ => return task.error(EINVAL),
         }
@@ -454,8 +464,34 @@ impl Kernel {
         }
     }
 
+    pub(super) fn mask_exchange(&mut self, slot: usize, mask: u32) {
+        let signals = &mut self.tasks[slot].signals;
+        signals.exchange_mask = Some(signals.mask);
+        signals.replace_mask(mask);
+        self.interrupt_for_signal(slot);
+    }
+
     pub(super) fn deliver_user_signal(&mut self) -> bool {
         let slot = self.current;
+        let exchange_mask = if self.tasks[slot].signals.exchange_mask.is_some() {
+            if self.apply_default_stop(slot) {
+                return false;
+            }
+            let task = &mut self.tasks[slot];
+            let original = task.signals.exchange_mask.take().unwrap();
+            if task.signals.deliverable() != 0 {
+                // If readiness and a caught signal coincide, report the interruption.
+                task.interrupted = InterruptedCall::Deferred { restart: false };
+                Some(original)
+            } else {
+                // Any signal made deliverable by restoration is outside the wait.
+                task.signals.replace_mask(original);
+                task.interrupted = InterruptedCall::None;
+                None
+            }
+        } else {
+            None
+        };
         let pending = self.tasks[slot].signals.pending;
         if pending == 0 {
             // SIGCONT can discard the pending stop after the retry was queued.
@@ -464,7 +500,7 @@ impl Kernel {
             }
             return true;
         }
-        if pending & JOB_STOP_BITS != 0 && self.apply_default_stop(slot) {
+        if pending & JOB_STOP_BITS != 0 && exchange_mask.is_none() && self.apply_default_stop(slot) {
             return false;
         }
         let task = &mut self.tasks[slot];
@@ -481,7 +517,7 @@ impl Kernel {
                 }
                 None
             }
-            _ => None,
+            _ => exchange_mask,
         };
         let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
         if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted, saved_mask) {

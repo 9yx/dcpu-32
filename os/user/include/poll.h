@@ -1,6 +1,9 @@
 #ifndef DCPU32_POLL_H
 #define DCPU32_POLL_H
 
+#include <signal.h>
+#include <time.h>
+
 typedef unsigned nfds_t;
 
 struct pollfd {
@@ -21,5 +24,6 @@ struct pollfd {
 #define POLLWRBAND 0x200
 
 int poll(struct pollfd fds[], nfds_t nfds, int timeout);
+int ppoll(struct pollfd fds[], nfds_t nfds, const struct timespec *timeout, const sigset_t *mask);
 
 #endif

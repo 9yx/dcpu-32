@@ -100,7 +100,7 @@ pub fn clock_nanosleep(
     Err(error)
 }
 
-fn to_micros(time: Timespec, round_up: bool) -> Result<u64, u32> {
+pub(crate) fn to_micros(time: Timespec, round_up: bool) -> Result<u64, u32> {
     if time.tv_sec < 0 || !(0..1_000_000_000).contains(&time.tv_nsec) {
         return Err(EINVAL);
     }

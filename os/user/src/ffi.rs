@@ -175,6 +175,25 @@ pub extern "C" fn kill(pid: c_int, number: c_int) -> c_int {
 /// and writable revents fields.
 #[no_mangle]
 pub unsafe extern "C" fn poll(fds: *mut crate::poll::PollFd, count: c_uint, timeout: c_int) -> c_int {
+    unsafe { poll_entries(fds, count, |entries| crate::poll::poll(entries, timeout)) }
+}
+
+/// # Safety
+/// The descriptor array follows poll's contract. Non-null timeout and mask are readable.
+#[no_mangle]
+pub unsafe extern "C" fn ppoll(
+    fds: *mut crate::poll::PollFd, count: c_uint, timeout: *const crate::time::Timespec,
+    mask: *const crate::signal::SigSet,
+) -> c_int {
+    let timeout = (!timeout.is_null()).then(|| unsafe { timeout.read() });
+    let mask = (!mask.is_null()).then(|| unsafe { mask.read() });
+    unsafe { poll_entries(fds, count, |entries| crate::poll::ppoll(entries, timeout, mask)) }
+}
+
+unsafe fn poll_entries(
+    fds: *mut crate::poll::PollFd, count: c_uint,
+    wait: impl FnOnce(&mut [crate::poll::PollFd]) -> Result<usize, u32>,
+) -> c_int {
     if count as usize > crate::descriptors::OPEN_MAX {
         return failure(EINVAL as c_int) as c_int;
     }
@@ -190,7 +209,7 @@ pub unsafe extern "C" fn poll(fds: *mut crate::poll::PollFd, count: c_uint, time
         let events = if fd < 0 { 0 } else { unsafe { ptr::addr_of!((*source).events).read() } };
         *entry = PollFd::new(fd, events);
     }
-    match crate::poll::poll(entries, timeout) {
+    match wait(entries) {
         Ok(ready) => {
             for (index, entry) in entries.iter().enumerate() {
                 unsafe { ptr::addr_of_mut!((*fds.add(index)).revents).write(entry.revents) };
