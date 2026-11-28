@@ -33,6 +33,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "tmpfs-9p-server"
+path = "src/bin/tmpfs-9p-server.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "archive-ipc-probe"
 path = "src/bin/archive-ipc-probe.rs"
 test = false

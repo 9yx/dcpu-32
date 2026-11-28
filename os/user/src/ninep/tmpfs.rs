@@ -1,0 +1,286 @@
+//! Writable export of the same inode store used by the local POSIX tmpfs.
+
+use super::{
+    wire::{ACCESS_MODE, OPEN_LARGEFILE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_WRITE_ONLY},
+    Create, DirectoryEntry, Qid, Tree,
+};
+use crate::{
+    credentials::{AccessSubject, FileAccess, EXECUTE, READ, WRITE},
+    dirent::{DT_DIR, DT_LNK, DT_REG},
+    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_ISGID},
+    tmpfs::{TmpFs, TmpNode},
+    EACCES, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, EOVERFLOW, EPERM,
+    O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_TRUNC,
+};
+
+/// The endpoint owner supplies the authenticated identity before any attach.
+/// A wire request cannot acquire the rights of another user.
+pub struct TmpExport<'a> {
+    fs: TmpFs<'a>,
+    subject: AccessSubject<'a>,
+    uid: u32,
+    gid: u32,
+    references: [u8; u32::BITS as usize],
+}
+
+#[derive(Clone, Copy)]
+pub struct ExportNode(TmpNode);
+
+impl<'a> TmpExport<'a> {
+    pub const fn new(ram: &'a mut [u8], uid: u32, gid: u32, groups: &'a [u32]) -> Self {
+        Self {
+            fs: TmpFs::new(ram),
+            subject: AccessSubject::new(uid, gid, groups),
+            uid,
+            gid,
+            references: [0; u32::BITS as usize],
+        }
+    }
+
+    fn directory(&self, node: TmpNode) -> Result<FileAccess, u32> {
+        if !node.is_directory() {
+            return Err(ENOTDIR);
+        }
+        let access = self.fs.access(node);
+        self.subject.permits(access, EXECUTE)?;
+        Ok(access)
+    }
+
+    fn rights(flags: u32) -> Result<u32, u32> {
+        const SUPPORTED: u32 = ACCESS_MODE | OPEN_LARGEFILE | O_APPEND | O_CLOEXEC | O_DIRECTORY
+            | O_NOFOLLOW | O_NONBLOCK | O_TRUNC;
+        if flags & !SUPPORTED != 0 {
+            return Err(EINVAL);
+        }
+        match flags & ACCESS_MODE {
+            OPEN_READ_ONLY if flags & O_TRUNC == 0 => Ok(READ),
+            OPEN_WRITE_ONLY => Ok(WRITE),
+            OPEN_READ_WRITE => Ok(READ | WRITE),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn store(&mut self, node: TmpNode, offset: u64, input: &[u8], append: bool) -> Result<usize, u32> {
+        if node.is_directory() {
+            return Err(EISDIR);
+        }
+        self.fs.write(node, offset, input, append).map(|(count, _)| count)
+    }
+
+    fn live(references: &[u8]) -> u32 {
+        references.iter().enumerate().fold(0, |mask, (index, &count)| {
+            mask | (u32::from(count != 0) << index)
+        })
+    }
+}
+
+impl Tree for TmpExport<'_> {
+    type Node = ExportNode;
+
+    fn attach(&mut self, _user: &[u8], uid: u32, export: &[u8]) -> Result<ExportNode, u32> {
+        if uid != self.uid {
+            return Err(EACCES);
+        }
+        if !export.is_empty() {
+            return Err(ENOENT);
+        }
+        Ok(ExportNode(TmpNode::ROOT))
+    }
+
+    fn walk(&mut self, ExportNode(parent): ExportNode, name: &[u8]) -> Result<ExportNode, u32> {
+        self.directory(parent)?;
+        self.fs.walk(parent, name).map(ExportNode)
+    }
+
+    fn qid(&self, ExportNode(node): ExportNode) -> Qid {
+        let info = self.fs.stat(node);
+        let kind = match info.st_mode & S_IFMT {
+            S_IFDIR => DT_DIR,
+            S_IFLNK => DT_LNK,
+            _ => DT_REG,
+        };
+        Qid::from_dirent(kind, info.st_ino)
+    }
+
+    fn stat(&self, ExportNode(node): ExportNode) -> Stat {
+        self.fs.stat(node)
+    }
+
+    fn read_link(&mut self, ExportNode(node): ExportNode, output: &mut [u8]) -> Result<usize, u32> {
+        if !self.fs.is_symlink(node) {
+            return Err(EINVAL);
+        }
+        if self.fs.stat(node).st_size as u64 > output.len() as u64 {
+            return Err(EOVERFLOW);
+        }
+        Ok(self.fs.read(node, 0, output))
+    }
+
+    fn open(&mut self, ExportNode(node): ExportNode, flags: u32) -> Result<(), u32> {
+        let rights = Self::rights(flags)?;
+        if self.fs.is_symlink(node) {
+            return Err(ELOOP);
+        }
+        if node.is_directory() && rights & WRITE != 0 {
+            return Err(EISDIR);
+        }
+        if !node.is_directory() && flags & O_DIRECTORY != 0 {
+            return Err(ENOTDIR);
+        }
+        self.subject.permits(self.fs.access(node), rights)?;
+        if flags & O_TRUNC != 0 {
+            self.fs.resize(node, 0)?;
+        }
+        Ok(())
+    }
+
+    fn create(&mut self, ExportNode(parent): ExportNode, request: Create<'_>) -> Result<ExportNode, u32> {
+        let directory = request.flags.is_none();
+        let parent_access = self.directory(parent)?;
+        let expected_type = if directory { S_IFDIR } else { S_IFREG };
+        let file_type = request.mode & S_IFMT;
+        if file_type != 0 && file_type != expected_type {
+            return Err(EINVAL);
+        }
+        let gid = if request.gid == u32::MAX { self.gid } else { request.gid };
+        if !self.subject.privileged() && !self.subject.in_group(gid) {
+            return Err(EPERM);
+        }
+        let flags = request.flags.unwrap_or(0);
+        if !directory {
+            Self::rights(flags & !(O_CREAT | O_EXCL))?;
+            if flags & O_DIRECTORY != 0 {
+                return Err(EINVAL);
+            }
+        }
+        match self.fs.walk(parent, request.name) {
+            Ok(_) if directory || flags & O_EXCL != 0 => return Err(EEXIST),
+            Ok(node) if node.is_directory() => return Err(EISDIR),
+            Ok(node) => {
+                self.open(ExportNode(node), flags & !(O_CREAT | O_EXCL))?;
+                return Ok(ExportNode(node));
+            }
+            Err(ENOENT) => (),
+            Err(errno) => return Err(errno),
+        }
+        self.subject.permits_entry_change(parent_access, None)?;
+        let inherit_group = parent_access.mode & S_ISGID != 0;
+        let mut access = FileAccess {
+            mode: request.mode & if directory { 0o1777 } else { 0o777 },
+            uid: self.uid,
+            gid: if inherit_group { parent_access.gid } else { gid },
+        };
+        if directory && (inherit_group || (request.mode & S_ISGID != 0 && self.subject.in_group(access.gid))) {
+            access.mode |= S_ISGID;
+        }
+        self.fs.create_at(parent, request.name, access, directory, || Self::live(&self.references))
+            .map(ExportNode)
+    }
+
+    fn unlink(&mut self, ExportNode(parent): ExportNode, name: &[u8], remove_dir: bool) -> Result<(), u32> {
+        let access = self.directory(parent)?;
+        let entry = self.fs.walk(parent, name)?;
+        self.subject.permits_entry_change(access, Some(self.fs.access(entry)))?;
+        self.fs.unlink_at(parent, name, remove_dir)
+    }
+
+    fn read(&mut self, ExportNode(node): ExportNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+        if node.is_directory() {
+            return Err(EISDIR);
+        }
+        Ok(self.fs.read(node, offset, output))
+    }
+
+    fn write(&mut self, ExportNode(node): ExportNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
+        self.store(node, offset, input, false)
+    }
+
+    fn append(&mut self, ExportNode(node): ExportNode, input: &[u8]) -> Result<usize, u32> {
+        self.store(node, 0, input, true)
+    }
+
+    fn visit_directory(
+        &mut self,
+        ExportNode(node): ExportNode,
+        offset: u64,
+        mut visit: impl FnMut(DirectoryEntry<'_>) -> bool,
+    ) -> Result<(), u32> {
+        let root = self.fs.stat(TmpNode::ROOT).st_ino;
+        self.fs.visit_dir(node, offset, root, |inode, next, kind, name| {
+            visit(DirectoryEntry { qid: Qid::from_dirent(kind, inode), next, kind, name })
+        }).map(|_| ())
+    }
+
+    fn retain(&mut self, ExportNode(node): ExportNode) {
+        if node != TmpNode::ROOT {
+            self.references[node.pin().trailing_zeros() as usize] += 1;
+        }
+    }
+
+    fn release(&mut self, ExportNode(node): ExportNode) {
+        if node != TmpNode::ROOT {
+            self.references[node.pin().trailing_zeros() as usize] -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+    use super::*;
+    use crate::{ninep::{Client, Fid, Session, Walk}, EBADF, ENOSPC};
+
+    fn walk(client: &mut Client<'_, impl FnMut(&mut [u8], usize) -> Result<usize, u32>>, root: Fid, names: &[&[u8]]) -> Fid {
+        let Walk::Complete { fid, .. } = client.walk(root, names).unwrap() else { panic!("partial walk"); };
+        fid
+    }
+
+    #[test]
+    fn malformed_write_and_deleted_fids_preserve_data_and_allocation() {
+        // A one-file store makes premature reuse and pin leaks observable.
+        let mut ram = [0; 64 * 1024];
+        let mut session = Session::new(TmpExport::new(&mut ram, 1000, 100, &[]), 512);
+        let mut frame = [0; 512];
+        let mut reply = [0; 512];
+        let corrupt = Cell::new(false);
+        let mut client = Client::new(&mut frame, |buffer: &mut [u8], size| {
+            if buffer[4] == 118 && corrupt.get() {
+                // Data starts at byte 23. Make the advertised count larger
+                // while leaving the frame length and actual bytes intact.
+                assert_eq!(size, 27);
+                assert_eq!(&buffer[11..23], &[0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0]);
+                assert_eq!(&buffer[23..27], b"stop");
+                buffer[19] = 5;
+            }
+            let count = session.handle(&buffer[..size], &mut reply).unwrap();
+            buffer[..count].copy_from_slice(&reply[..count]);
+            Ok(count)
+        });
+        assert_eq!(client.negotiate(), Ok(512));
+        let (root, _) = client.attach(1000, b"guest", b"").unwrap();
+        let new = walk(&mut client, root, &[]);
+        let file = client.create(new, b"item", OPEN_READ_WRITE | O_EXCL, 0o600, 100).unwrap();
+        assert_eq!(client.write(file, 0, b"live"), Ok(4));
+        corrupt.set(true);
+        assert_eq!(client.write(file, 0, b"stop"), Err(EINVAL));
+        corrupt.set(false);
+        let unopened = walk(&mut client, root, &[b"item"]);
+        let spare = walk(&mut client, root, &[]);
+        client.unlink(root, b"item", 0).unwrap();
+        assert_eq!(client.create(spare, b"item", OPEN_READ_WRITE | O_EXCL, 0o600, 100), Err(ENOSPC));
+        let mut contents = [0; 4];
+        assert_eq!(client.read(file, 0, &mut contents), Ok(4));
+        assert_eq!(&contents, b"live");
+        client.clunk(file.fid).unwrap();
+        assert_eq!(client.create(spare, b"item", OPEN_READ_WRITE | O_EXCL, 0o600, 100), Err(ENOSPC));
+        assert_eq!(client.getattr(unopened, 4).unwrap().0, file.qid);
+
+        client.negotiate().unwrap();
+        assert_eq!(client.getattr(unopened, 4), Err(EBADF));
+        let (root, _) = client.attach(1000, b"guest", b"").unwrap();
+        let new = walk(&mut client, root, &[]);
+        let fresh = client.create(new, b"item", OPEN_READ_WRITE | O_EXCL, 0o600, 100).unwrap();
+        assert_ne!(file.qid.path, fresh.qid.path);
+        assert_eq!(client.read(fresh, 0, &mut contents), Ok(0));
+    }
+}

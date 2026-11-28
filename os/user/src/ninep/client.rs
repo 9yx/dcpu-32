@@ -180,16 +180,80 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
 
     /// Flags use the Linux bit values defined by 9P2000.L.
     pub fn open(&mut self, fid: Fid, flags: u32) -> Result<Opened, u32> {
-        let mut reply = self.request(wire::TLOPEN, |out| {
+        let reply = self.request(wire::TLOPEN, |out| {
             out.u32(fid.0)?;
             out.u32(flags)
         })?;
+        Self::opened(fid, reply)
+    }
+
+    /// Create a regular file and bind the creation directory fid to it.
+    pub fn create(&mut self, fid: Fid, name: &[u8], flags: u32, mode: u32, gid: u32) -> Result<Opened, u32> {
+        let reply = self.request(wire::TLCREATE, |out| {
+            out.u32(fid.0)?;
+            out.string(name)?;
+            out.u32(flags)?;
+            out.u32(mode)?;
+            out.u32(gid)
+        })?;
+        Self::opened(fid, reply)
+    }
+
+    pub fn mkdir(&mut self, fid: Fid, name: &[u8], mode: u32, gid: u32) -> Result<Qid, u32> {
+        let mut reply = self.request(wire::TMKDIR, |out| {
+            out.u32(fid.0)?;
+            out.string(name)?;
+            out.u32(mode)?;
+            out.u32(gid)
+        })?;
+        let qid = Qid::decode(&mut reply).ok_or(EPROTO)?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok(qid)
+    }
+
+    pub fn unlink(&mut self, directory: Fid, name: &[u8], flags: u32) -> Result<(), u32> {
+        let reply = self.request(wire::TUNLINKAT, |out| {
+            out.u32(directory.0)?;
+            out.string(name)?;
+            out.u32(flags)
+        })?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok(())
+    }
+
+    fn opened(fid: Fid, mut reply: Reader<'_>) -> Result<Opened, u32> {
         let qid = Qid::decode(&mut reply).ok_or(EPROTO)?;
         let iounit = reply.u32().ok_or(EPROTO)?;
         if !reply.done() {
             return Err(EPROTO);
         }
         Ok(Opened { fid, qid, iounit })
+    }
+
+    /// Send one write, bounded by the negotiated msize and iounit.
+    pub fn write(&mut self, file: Opened, offset: u64, input: &[u8]) -> Result<usize, u32> {
+        if self.msize == 0 {
+            return Err(EPROTO);
+        }
+        let count = input.len().min(Self::limit(self.msize, wire::WRITE_HEADER, file.iounit));
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut reply = self.request(wire::TWRITE, |out| {
+            out.u32(file.fid.0)?;
+            out.u64(offset)?;
+            out.u32(count as u32)?;
+            out.bytes(&input[..count])
+        })?;
+        let written = reply.u32().ok_or(EPROTO)? as usize;
+        if written > count || !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok(written)
     }
 
     /// One transfer. A short result is allowed by the negotiated msize,
@@ -239,12 +303,12 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     }
 
     pub(super) fn transfer_limit(&self, file: Opened) -> usize {
-        let cap = self.msize.saturating_sub(READ_HEADER);
-        if file.iounit == 0 {
-            cap
-        } else {
-            cap.min(file.iounit as usize)
-        }
+        Self::limit(self.msize, READ_HEADER, file.iounit)
+    }
+
+    fn limit(msize: usize, header: usize, iounit: u32) -> usize {
+        let cap = msize.saturating_sub(header);
+        if iounit == 0 { cap } else { cap.min(iounit as usize) }
     }
 
     pub fn clunk(&mut self, fid: Fid) -> Result<(), u32> {

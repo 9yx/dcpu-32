@@ -122,11 +122,7 @@ impl Credentials {
     }
 
     pub(crate) fn permits_entry_change(&self, parent: FileAccess, entry: Option<FileAccess>) -> Result<(), u32> {
-        self.effective().permits(parent, WRITE)?;
-        if parent.mode & S_ISVTX != 0 && !self.owns(parent) && entry.is_some_and(|file| !self.owns(file)) {
-            return Err(EPERM);
-        }
-        Ok(())
+        self.effective().permits_entry_change(parent, entry)
     }
 
     pub(crate) fn ownership(&self, file: FileAccess, uid: u32, gid: u32) -> Result<(u32, u32), u32> {
@@ -183,7 +179,17 @@ impl AccessSubject<'_> {
         self.uid == 0
     }
 
-    fn in_group(self, gid: u32) -> bool {
+    pub(crate) fn permits_entry_change(self, parent: FileAccess, entry: Option<FileAccess>) -> Result<(), u32> {
+        self.permits(parent, WRITE)?;
+        if !self.privileged() && parent.mode & S_ISVTX != 0 && self.uid != parent.uid
+            && entry.is_some_and(|file| self.uid != file.uid)
+        {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn in_group(self, gid: u32) -> bool {
         self.gid == gid || self.groups.contains(&gid)
     }
 

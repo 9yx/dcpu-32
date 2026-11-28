@@ -1,0 +1,39 @@
+//! Local IPC entry adapter for a 9P session.
+use dcpu32_os_abi::IO_BUFFER_MAX;
+use dcpu32_user::{
+    copy_from_caller, copy_to_caller, ninep::{Session, Tree, MIN_MSIZE}, receive, reply, EIO,
+};
+
+const EINVAL: u32 = 22;
+
+pub fn serve(tree: impl Tree) -> i32 {
+    let mut session = Session::new(tree, IO_BUFFER_MAX as u32);
+    let mut input = [0; IO_BUFFER_MAX];
+    let mut output = [0; IO_BUFFER_MAX];
+    while let Some((caller, [request, _, _, capacity])) = receive() {
+        let (request, capacity) = (request as usize, capacity as usize);
+        let result = input.get_mut(..request)
+            .filter(|_| request <= capacity && (MIN_MSIZE..=IO_BUFFER_MAX).contains(&capacity))
+            .ok_or(EINVAL)
+            .and_then(|input| copy_from_caller(caller, input))
+            .and_then(|()| {
+                session
+                    .handle(&input[..request], &mut output)
+                    .map_err(|_| EIO)
+            })
+            .and_then(|size| {
+                if size > capacity {
+                    return Err(EIO);
+                }
+                copy_to_caller(caller, &output[..size]).map(|()| size as u32)
+            });
+        let words = match result {
+            Ok(size) => [0, size, 0, 0],
+            Err(errno) => [errno, 0, 0, 0],
+        };
+        if !reply(caller, words) {
+            return 1;
+        }
+    }
+    0
+}

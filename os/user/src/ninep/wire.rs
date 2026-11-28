@@ -1,22 +1,33 @@
 //! Framing and scalar encoding shared by 9P endpoints.
 
 pub(super) const HEADER: usize = 7;
+pub(super) const WRITE_HEADER: usize = HEADER + 4 + 8 + 4;
+pub(super) const ACCESS_MODE: u32 = 3;
+pub(super) const OPEN_READ_ONLY: u32 = 0;
+pub(super) const OPEN_WRITE_ONLY: u32 = 1;
+pub(super) const OPEN_READ_WRITE: u32 = 2;
+pub(super) const OPEN_LARGEFILE: u32 = 0x8000;
 pub(super) const VERSION: &[u8] = b"9P2000.L";
 pub(super) const NOTAG: u16 = u16::MAX;
 pub(super) const NOFID: u32 = u32::MAX;
 
 pub(super) const TLOPEN: u8 = 12;
+pub(super) const TLCREATE: u8 = 14;
 pub(super) const TREADLINK: u8 = 22;
 pub(super) const TGETATTR: u8 = 24;
 pub(super) const TREADDIR: u8 = 40;
+pub(super) const TMKDIR: u8 = 72;
+pub(super) const TUNLINKAT: u8 = 76;
 pub(super) const TVERSION: u8 = 100;
 pub(super) const TATTACH: u8 = 104;
 pub(super) const TFLUSH: u8 = 108;
 pub(super) const TWALK: u8 = 110;
 pub(super) const TREAD: u8 = 116;
+pub(super) const TWRITE: u8 = 118;
 pub(super) const TCLUNK: u8 = 120;
 pub(super) const RLERROR: u8 = 7;
-pub(super) const MIN_MSIZE: usize = 24;
+/// Minimum negotiated frame size, including the full Rlopen/Rlcreate reply.
+pub const MIN_MSIZE: usize = 24;
 pub(super) const MAX_WALK: usize = 16;
 pub(super) const EPROTO: u32 = 71;
 
@@ -60,6 +71,15 @@ impl<'a> DirectoryEntry<'a> {
 
 impl Qid {
     pub(super) const SIZE: usize = 13;
+
+    pub(super) fn from_dirent(kind: u8, path: u64) -> Self {
+        let kind = match kind {
+            crate::dirent::DT_DIR => 0x80,
+            crate::dirent::DT_LNK => 0x02,
+            _ => 0,
+        };
+        Self { kind, version: 0, path }
+    }
 
     pub(super) fn encode(self, out: &mut [u8]) {
         out[0] = self.kind;

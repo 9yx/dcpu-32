@@ -5,10 +5,12 @@ mod attributes;
 mod client;
 mod mount;
 mod server;
+mod tmpfs;
 mod wire;
 
 pub use archive::ArchiveExport;
 pub use client::{Client, DirectoryBatch, Fid, Opened, Walk};
 pub use mount::ArchiveMount;
-pub use server::{HandleError, Session, Tree};
-pub use wire::{DirectoryEntry, Qid};
+pub use server::{Create, HandleError, Session, Tree};
+pub use tmpfs::TmpExport;
+pub use wire::{DirectoryEntry, Qid, MIN_MSIZE};

@@ -10,9 +10,7 @@ use crate::{
     O_NOFOLLOW, O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY,
 };
 
-const QTDIR: u8 = 0x80;
-const QTSYMLINK: u8 = 0x02;
-const O_LARGEFILE: u32 = 0x8000;
+use super::wire::OPEN_LARGEFILE;
 
 /// The construction site provides the authenticated UID, GID and groups.
 /// The wire attach may select the root of this export using an empty aname.
@@ -82,7 +80,7 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
         } else {
             DT_REG
         };
-        qid(kind, file.inode())
+        Qid::from_dirent(kind, file.inode())
     }
 
     fn stat(&self, ArchiveNode(file): ArchiveNode) -> Stat {
@@ -104,7 +102,7 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
         if flags & (O_CREAT | O_WRONLY | O_RDWR | O_TRUNC) != 0 {
             return Err(EROFS);
         }
-        if flags & !(O_LARGEFILE | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK) != 0 {
+        if flags & !(OPEN_LARGEFILE | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK) != 0 {
             return Err(EINVAL);
         }
         if file.is_symlink() {
@@ -134,7 +132,7 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
         self.archive
             .visit_directory(dir, offset, |inode, next, kind, name| {
                 if visit(DirectoryEntry {
-                    qid: qid(kind, inode),
+                    qid: Qid::from_dirent(kind, inode),
                     next,
                     kind,
                     name,
@@ -145,18 +143,5 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
                 }
             })?;
         Ok(())
-    }
-}
-
-fn qid(kind: u8, path: u64) -> Qid {
-    let kind = match kind {
-        DT_DIR => QTDIR,
-        DT_LNK => QTSYMLINK,
-        _ => 0,
-    };
-    Qid {
-        kind,
-        version: 0,
-        path,
     }
 }
