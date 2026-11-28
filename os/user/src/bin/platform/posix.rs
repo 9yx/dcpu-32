@@ -2,7 +2,7 @@
 
 use dcpu32_user::{
     archive::BlockDevice, copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller,
-    receive_event, reply, reply_with_signal, server::Server, signal::SIGPIPE, wait_for_uart,
+    receive_event, reply, reply_with_signal, reply_with_uids, server::Server, signal::SIGPIPE, wait_for_uart,
     Message, ServerEvent, EPIPE,
 };
 
@@ -58,7 +58,10 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
         match event {
             ServerEvent::Call(caller, request) => {
                 let sent = match server.request(caller, request, put, get) {
-                    Some(words) => reply_to_client(caller, words),
+                    Some(words) => match server.reply_user_ids(caller, request, words) {
+                        Some(ids) => reply_with_uids(caller, ids),
+                        None => reply_to_client(caller, words),
+                    },
                     None => defer_reply(caller),
                 };
                 if !sent {

@@ -27,10 +27,10 @@ pub(super) enum WaitTarget {
 }
 
 impl WaitTarget {
-    fn new(pid: i32, caller_group: u32) -> Self {
+    pub(super) fn new(pid: i32, caller: &Task) -> Self {
         match pid {
             -1 => Self::All,
-            0 => Self::Group(caller_group),
+            0 => Self::Group(caller.membership.group),
             pid if pid > 0 => Self::Process(pid as u32),
             pid => Self::Group(pid.unsigned_abs()),
         }
@@ -45,7 +45,7 @@ impl WaitTarget {
     }
 }
 
-fn listed(task: &Task) -> bool {
+pub(super) fn listed(task: &Task) -> bool {
     !matches!(task.state, State::Dead | State::ForkPending)
 }
 
@@ -131,7 +131,7 @@ impl Kernel {
             return;
         }
         let task = &self.tasks[parent];
-        let want = WaitTarget::new(pid, task.membership.group);
+        let want = WaitTarget::new(pid, task);
         let mut children = false;
         for (slot, child) in self.tasks.iter().enumerate() {
             if child.parent != task.pid || !listed(child) || !want.matches(child) {

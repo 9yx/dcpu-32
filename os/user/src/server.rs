@@ -128,6 +128,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         reply
     }
 
+    /// Snapshot to publish before a successful credential-changing call resumes.
+    pub fn reply_user_ids(&self, caller: u32, request: Message, reply: Message) -> Option<[u32; 3]> {
+        if reply[0] != 0 || !matches!(request[0] & 0xffff, SETUID | SETEUID | EXEC_ARGS | FEXECVE) {
+            return None;
+        }
+        let process = &self.processes[task_slot(caller)?];
+        (process.pid == caller).then(|| process.credentials.user_ids())
+    }
+
     fn dispatch_request(
         &mut self, caller: u32, request: Message, put: impl FnMut(u8),
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,

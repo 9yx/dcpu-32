@@ -4,12 +4,12 @@
 use core::ptr::addr_of_mut;
 use dcpu32_os_abi::WNOHANG;
 use dcpu32_user::signal::{
-    raise, sigaction, signal_bit, sigpending, sigprocmask, SigAction, SIGKILL, SIGUSR1,
+    kill, raise, sigaction, signal_bit, sigpending, sigprocmask, SigAction, SIGKILL, SIGUSR1,
     SIGUSR2, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
 use dcpu32_user::{
     close, exit, fork, getpgid, getpgrp, getpid, getppid, getsid, open, pipe, read, setpgid,
-    setsid, waitpid, write, EBADF, EPERM, ESRCH, O_RDONLY,
+    seteuid, setsid, setuid, waitpid, write, EBADF, EPERM, ESRCH, O_RDONLY,
 };
 
 dcpu32_user::entry!(run);
@@ -70,6 +70,43 @@ fn check_signals() {
         exit(99);
     }
     assert_eq!(waitpid(child, 0), Ok((child, SIGKILL)));
+}
+
+fn check_kill() {
+    let (ready, announce) = pipe().unwrap();
+    let (release, resume) = pipe().unwrap();
+    let bit = signal_bit(SIGUSR1).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(ready).unwrap();
+        close(resume).unwrap();
+        seteuid(1000).unwrap();
+        assert_eq!(kill(1, 0), Ok(())); // The sender's real UID still matches.
+        seteuid(0).unwrap();
+        setuid(1000).unwrap();
+        assert_eq!(kill(1, 0), Err(EPERM));
+        assert_eq!(kill(0, 0), Ok(()));
+        assert_eq!(kill(-1, 0), Ok(()));
+        sigprocmask(SIG_BLOCK, Some(bit)).unwrap();
+        assert_eq!(write(announce, b"x"), Ok(1));
+        assert_eq!(read(release, &mut [0; 1]), Ok(1));
+        assert_eq!(sigpending(), Ok(bit));
+        exit(34);
+    }
+    close(announce).unwrap();
+    close(release).unwrap();
+    assert_eq!(read(ready, &mut [0; 1]), Ok(1));
+    setpgid(child, 0).unwrap();
+    assert_eq!(kill(child, 0), Ok(()));
+    assert_eq!(kill(child, -1), Err(22));
+    assert_eq!(kill(2, 0), Err(ESRCH));
+    assert_eq!(kill(-child, SIGUSR1), Ok(()));
+    assert_eq!(sigpending(), Ok(0));
+    assert_eq!(write(resume, b"x"), Ok(1));
+    assert_eq!(waitpid(child, 0), Ok((child, 34 << 8)));
+    assert_eq!(kill(child, 0), Err(ESRCH));
+    close(ready).unwrap();
+    close(resume).unwrap();
 }
 
 fn check_groups() {
@@ -153,6 +190,7 @@ fn run() -> i32 {
     assert_eq!(waitpid(-1, WNOHANG), Err(ECHILD));
     check_groups();
     check_signals();
+    check_kill();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))
 }

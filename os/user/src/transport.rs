@@ -118,6 +118,11 @@ pub fn reply_with_signal(caller: u32, mut words: Message, signal: i32) -> bool {
     invoke(dcpu32_os_abi::signal::REPLY_SIGNAL, caller, words).status == 0
 }
 
+/// Complete an authenticated POSIX call and publish its signal permission IDs.
+pub fn reply_with_uids(caller: u32, [real, effective, saved]: [u32; 3]) -> bool {
+    invoke(dcpu32_os_abi::signal::REPLY_UIDS, caller, [real, effective, saved, 0]).status == 0
+}
+
 pub fn exit(status: i32) -> ! {
     invoke(0, status as u32, [0; 4]);
     loop {

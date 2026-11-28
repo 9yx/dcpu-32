@@ -115,7 +115,7 @@ _Static_assert(sizeof(sigset_t) == 4 && sizeof(struct sigaction) == 12, "signal 
 int check_signals(void (*handler)(int)) {
     struct sigaction action = {handler, 0, SA_RESTART};
     sigset_t set;
-    return sigemptyset(&set) == 0 && sigaddset(&set, SIGUSR1) == 0 &&
+    return kill(getpid(), 0) == 0 && sigemptyset(&set) == 0 && sigaddset(&set, SIGUSR1) == 0 &&
            sigprocmask(SIG_BLOCK, &set, 0) == 0 && sigaction(SIGUSR1, &action, 0) == 0 &&
            raise(SIGUSR1) == 0 && sigpending(&set) == 0 && sigismember(&set, SIGUSR1) == 1;
 }

@@ -1,6 +1,6 @@
-//! Process-local signal actions and masks.
+//! POSIX signal delivery, actions and masks.
 use crate::{transport::invoke, EINVAL};
-use dcpu32_os_abi::signal::{SIGNAL_MASK, SIGACTION, SIGMASK, SIGPENDING};
+use dcpu32_os_abi::signal::{KILL, SIGNAL_MASK, SIGACTION, SIGMASK, SIGPENDING};
 pub use dcpu32_os_abi::signal::{
     signal_bit, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIGABRT, SIGALRM, SIGBUS, SIGFPE, SIGHUP,
     SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGTERM, SIGTRAP, SIGUSR1, SIGUSR2,
@@ -63,6 +63,11 @@ pub fn sigprocmask(how: u32, set: Option<SigSet>) -> Result<SigSet, u32> {
 
 pub fn sigpending() -> Result<SigSet, u32> {
     trap(SIGPENDING, 0, [0; 4]).map(|words| words[0])
+}
+
+/// Signal a process or process group. Signal zero checks access.
+pub fn kill(pid: i32, signal: i32) -> Result<(), u32> {
+    trap(KILL, pid as u32, [signal as u32, 0, 0, 0]).map(|_| ())
 }
 
 pub fn raise(signal: i32) -> Result<(), u32> {

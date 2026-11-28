@@ -28,6 +28,7 @@ pub const EACCES: u32 = 13;
 pub const EBUSY: u32 = 16;
 pub const EPERM: u32 = 1;
 pub const ESRCH: u32 = 3;
+pub const EINTR: u32 = 4;
 pub const EBADF: u32 = 9;
 pub const EAGAIN: u32 = 11;
 pub const EMFILE: u32 = 24;
@@ -113,7 +114,7 @@ pub const SEEK_END: u32 = 2;
 #[cfg(target_arch = "dcpu32")]
 pub use transport::{
     copy_from_caller, copy_to_caller, defer_reply, exchange_archive, exec_caller, exit, fork_caller, getpgid, getpgrp,
-    getppid, getsid, receive, receive_event, reply, reply_with_signal, setpgid, setsid, wait_for_uart,
+    getppid, getsid, receive, receive_event, reply, reply_with_signal, reply_with_uids, setpgid, setsid, wait_for_uart,
     waitpid, ServerEvent,
 };
 

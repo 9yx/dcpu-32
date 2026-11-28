@@ -5,6 +5,8 @@ pub const SIGPENDING: u32 = 21;
 pub const SIGRAISE: u32 = 22;
 pub const SIGRETURN: u32 = 23;
 pub const REPLY_SIGNAL: u32 = 24;
+pub const KILL: u32 = 26;
+pub const REPLY_UIDS: u32 = 27;
 
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;

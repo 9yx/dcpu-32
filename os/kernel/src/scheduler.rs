@@ -2,7 +2,7 @@
 //! A pending call occupies its caller's saved registers until the receiver
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
-use dcpu32_os_abi::signal::{REPLY_SIGNAL, SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGRETURN};
+use dcpu32_os_abi::signal::{KILL, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGRETURN};
 use dcpu32_os_abi::{
     task_slot, BootTask, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
@@ -13,7 +13,7 @@ use dcpu32_os_abi::{
 mod process;
 mod signal;
 use process::{Membership, WaitTarget};
-use signal::Signals;
+use signal::{Signals, UserIds};
 
 #[cfg(test)]
 const CLIENT: usize = 0;
@@ -92,6 +92,8 @@ struct Task {
     membership: Membership,
     executed: bool,
     signals: Signals,
+    user_ids: UserIds,
+    interrupted_wait: bool,
 }
 
 impl Task {
@@ -103,6 +105,8 @@ impl Task {
         membership: Membership::new(0),
         executed: false,
         signals: Signals::EMPTY,
+        user_ids: UserIds::ROOT,
+        interrupted_wait: false,
     };
 
     fn fail(&mut self) {
@@ -209,7 +213,7 @@ impl Kernel {
                     1
                 }),
                 executed: false,
-                signals: Signals::EMPTY,
+                ..Task::EMPTY
             };
             task.frame.regs[SP] = sp;
         }
@@ -443,6 +447,8 @@ impl Kernel {
             membership: self.tasks[parent].membership,
             executed: false,
             signals: self.tasks[parent].signals.forked(frame.root),
+            user_ids: self.tasks[parent].user_ids,
+            interrupted_wait: false,
         };
         self.prepared = Some(Prepared::Fork(slot));
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
@@ -574,6 +580,21 @@ impl Kernel {
         self.tasks[server].frame.complete(0, 0, [0; 4]);
     }
 
+    fn reply_with_uids(&mut self, pid: u32, [real, effective, saved, reserved]: [u32; 4]) {
+        let Some(slot) = self.reply_owner[SERVER].filter(|&slot| {
+            self.tasks[slot].pid == pid && self.tasks[slot].state == State::AwaitingReply
+        }) else {
+            self.tasks[SERVER].error(EINVAL);
+            return;
+        };
+        if reserved != 0 || matches!(self.prepared, Some(Prepared::Fork(_))) {
+            self.tasks[SERVER].error(EINVAL);
+            return;
+        }
+        self.tasks[slot].user_ids = UserIds { real, effective, saved };
+        self.reply(pid, [0; 4], None);
+    }
+
     fn defer_reply(&mut self) {
         if let Some(slot) = self.transaction_owner() {
             self.reply_owner[SERVER] = None;
@@ -666,6 +687,7 @@ impl Kernel {
                 let signal = core::mem::take(&mut words[3]) as i32;
                 self.reply(frame.regs[A], words, Some(signal));
             }
+            (REPLY_UIDS, SERVER) => self.reply_with_uids(frame.regs[A], frame.payload()),
             (DEFER_REPLY, SERVER) => self.defer_reply(),
             (4, SERVER) if self.reply_owner[SERVER].is_some() => {
                 self.tasks[SERVER].state = State::WaitingForUart;
@@ -679,6 +701,7 @@ impl Kernel {
             (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if !self.is_service(caller) => {
                 self.process_call(op, frame.regs[A], frame.regs[B]);
             }
+            (KILL, caller) if !self.is_service(caller) => self.kill(frame.regs[A] as i32, frame.regs[B] as i32),
             (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGRAISE | SIGRETURN), caller) if !self.is_service(caller) => {
                 self.signal_call(op, frame.regs[A], frame.payload());
             }
@@ -1122,6 +1145,81 @@ mod tests {
         run(kernel, SERVER, 3, pid, [0, child, 0, 0]);
         assert_eq!(kernel.tasks[slot].state, State::Ready);
         (slot, child)
+    }
+
+    #[test]
+    fn kill_checks_the_published_credentials_and_process_generation() {
+        let mut k = boot_four_with_archive(true);
+        let sender = CLIENT;
+        let target = 3;
+        let target_pid = k.tasks[target].pid;
+        let sender_pid = k.tasks[sender].pid;
+
+        run(&mut k, sender, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, target, REPLY_UIDS, sender_pid, [1, 1, 1, 0]);
+        assert_eq!(k.tasks[target].frame.regs[EX], u32::MAX);
+        run(&mut k, SERVER, REPLY_UIDS, target_pid, [1, 1, 1, 0]);
+        assert_eq!(k.tasks[SERVER].frame.regs[EX], u32::MAX);
+        assert_eq!(k.tasks[sender].state, State::AwaitingReply);
+        run(&mut k, SERVER, REPLY_UIDS, sender_pid, [1000, 2000, 1000, 0]);
+
+        let (slot, child) = fork(&mut k, sender);
+        run(&mut k, slot, KILL, target_pid, [0; 4]);
+        assert_eq!(k.tasks[slot].frame.payload()[0], EPERM);
+        run(&mut k, slot, KILL, ARCHIVE_PID, [0; 4]);
+        assert_eq!(k.tasks[slot].frame.payload()[0], ESRCH);
+
+        run(&mut k, target, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, REPLY_UIDS, target_pid, [3000, 2000, 3000, 0]);
+        run(&mut k, slot, KILL, target_pid, [0; 4]);
+        assert_eq!(k.tasks[slot].frame.payload()[0], EPERM);
+
+        run(&mut k, target, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, REPLY_UIDS, target_pid, [3000, 3000, 2000, 0]);
+        run(&mut k, slot, KILL, target_pid, [0; 4]);
+        assert_eq!(k.tasks[slot].frame.regs[EX], 0);
+        run(&mut k, slot, 0, 42, [0; 4]);
+        run(&mut k, sender, KILL, child, [0; 4]);
+        assert_eq!(k.tasks[sender].frame.regs[EX], 0);
+        run(&mut k, sender, WAITPID, child, [0; 4]);
+        run(&mut k, sender, KILL, child, [0; 4]);
+        assert_eq!(k.tasks[sender].frame.payload()[0], ESRCH);
+    }
+
+    #[test]
+    fn kill_wakes_waitpid_and_sigreturn_uses_the_interrupted_action() {
+        use dcpu32_os_abi::signal::{signal_bit, SA_RESTART, SIGUSR1, SIG_BLOCK, SIG_IGN};
+
+        for flags in [0, SA_RESTART] {
+            let mut k = boot();
+            let (slot, child) = fork(&mut k, CLIENT);
+            run(&mut k, CLIENT, SIGACTION, SIGUSR1 as u32, [0x500000, 0, flags, 0x500004]);
+            run(&mut k, CLIENT, SIGACTION, 1, [SIG_IGN, 0, 0, 0]);
+            run(&mut k, CLIENT, SIGMASK, SIG_BLOCK, [signal_bit(2).unwrap(), 1, 0, 0]);
+            let trap_pc = k.tasks[CLIENT].frame.pc;
+            run(&mut k, CLIENT, WAITPID, child, [0; 4]);
+            for signal in [1, 2] {
+                run(&mut k, slot, KILL, 1, [signal, 0, 0, 0]);
+                assert_eq!(k.tasks[CLIENT].state, State::WaitingChild(WaitTarget::Process(child)));
+            }
+            run(&mut k, slot, KILL, 1, [SIGUSR1 as u32, 0, 0, 0]);
+            k.current = CLIENT;
+            assert!(!k.selected().is_null());
+            assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
+            run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
+            let frame = k.tasks[CLIENT].frame;
+            if flags == SA_RESTART {
+                assert_eq!((frame.pc, frame.regs[EX], frame.regs[A]), (trap_pc, WAITPID, child));
+            } else {
+                assert_eq!((frame.pc, frame.regs[EX], frame.regs[B]), (trap_pc + 4, u32::MAX, 4));
+            }
+            run(&mut k, CLIENT, WAITPID, child, [0; 4]);
+            run(&mut k, slot, 0, 42, [0; 4]);
+            assert_eq!(k.tasks[CLIENT].frame.payload(), [child, 42 << 8, 0, 0]);
+        }
     }
 
     #[test]

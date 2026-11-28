@@ -1,6 +1,8 @@
 #ifndef _DCPU32_SIGNAL_H
 #define _DCPU32_SIGNAL_H
 
+#include <sys/types.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -40,6 +42,7 @@ struct sigaction {
     int sa_flags;
 };
 
+int kill(pid_t pid, int signal);
 int raise(int signal);
 void (*signal(int number, void (*handler)(int)))(int);
 int sigaction(int signal, const struct sigaction *action, struct sigaction *previous);

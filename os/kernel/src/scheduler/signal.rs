@@ -1,11 +1,29 @@
 //! Signal dispositions and delivery at the boundary of user execution.
-use super::{Context, Kernel, State, A, EINVAL, SP};
+use super::{process::listed, Context, Kernel, State, WaitTarget, A, EINVAL, EPERM, ESRCH, SP};
 use dcpu32_os_abi::signal::*;
 
 const LINK: usize = 14;
 const STACK_ALIGNMENT: u32 = 16;
 const ARGUMENT_HOME_BYTES: u32 = 16;
 const NESTING: usize = 8;
+const EINTR: u32 = 4;
+
+#[derive(Clone, Copy)]
+pub(super) struct UserIds {
+    pub(super) real: u32,
+    pub(super) effective: u32,
+    pub(super) saved: u32,
+}
+
+impl UserIds {
+    pub(super) const ROOT: Self = Self { real: 0, effective: 0, saved: 0 };
+
+    fn can_signal(self, target: Self) -> bool {
+        self.effective == 0
+            || [target.real, target.saved].contains(&self.real)
+            || [target.real, target.saved].contains(&self.effective)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Action {
@@ -111,7 +129,7 @@ impl Signals {
         Ok(saved.context)
     }
 
-    fn deliver(&mut self, user: &mut Context) -> Result<(), u32> {
+    fn deliver(&mut self, user: &mut Context, interrupted_wait: bool) -> Result<(), u32> {
         let ready = self.pending & !self.mask;
         if ready == 0 {
             return Ok(());
@@ -122,6 +140,14 @@ impl Signals {
         let action = self.actions[index];
         if action.handler == SIG_DFL {
             return Err(index as u32 + 1);
+        }
+        if interrupted_wait {
+            if action.flags & SA_RESTART != 0 {
+                // The trap saved the PC immediately after the four-byte syscall.
+                user.pc = user.pc.wrapping_sub(4);
+            } else {
+                user.complete(u32::MAX, 0, [EINTR, 0, 0, 0]);
+            }
         }
         let stack = (user.regs[SP] & !(STACK_ALIGNMENT - 1))
             .checked_sub(ARGUMENT_HOME_BYTES).ok_or(SIGSEGV as u32)?;
@@ -156,7 +182,7 @@ mod tests {
         signals.raise(SIGUSR1).unwrap();
         let mut context = Context { pc: 0x1010, root: 0x4000, ..Context::EMPTY };
         context.regs[SP] = 0x9100;
-        signals.deliver(&mut context).unwrap();
+        signals.deliver(&mut context, false).unwrap();
         assert_eq!((context.pc, context.regs[A], context.regs[SP]), (0x2000, SIGUSR1 as u32, 0x90f0));
         assert_eq!(context.regs[LINK], 0x3000);
         assert_eq!(signals.mask, signal | other);
@@ -170,6 +196,47 @@ mod tests {
 }
 
 impl Kernel {
+    pub(super) fn kill(&mut self, pid: i32, number: i32) {
+        let caller = self.current;
+        if number != 0 && signal_bit(number).is_none() {
+            self.tasks[caller].error(EINVAL);
+            return;
+        }
+        let source = &self.tasks[caller];
+        let target = WaitTarget::new(pid, source);
+        let user_ids = source.user_ids;
+        let mut result = Err(ESRCH);
+        for slot in 0..self.tasks.len() {
+            if self.is_service(slot) {
+                continue;
+            }
+            let task = &mut self.tasks[slot];
+            if !listed(task) || !target.matches(task) {
+                continue;
+            }
+            if !user_ids.can_signal(task.user_ids) {
+                if result.is_err() {
+                    result = Err(EPERM);
+                }
+                continue;
+            }
+            result = Ok(());
+            if number != 0 && task.alive() {
+                task.signals.raise(number).expect("validated signal");
+                if matches!(task.state, State::WaitingChild(_))
+                    && task.signals.pending & !task.signals.mask != 0
+                {
+                    task.interrupted_wait = true;
+                    task.state = State::Ready;
+                }
+            }
+        }
+        match result {
+            Ok(()) => self.tasks[caller].frame.complete(0, 0, [0; 4]),
+            Err(errno) => self.tasks[caller].error(errno),
+        }
+    }
+
     pub(super) fn signal_call(&mut self, op: u32, number: u32, words: [u32; 4]) {
         let task = &mut self.tasks[self.current];
         let result = match op {
@@ -195,7 +262,8 @@ impl Kernel {
     pub(super) fn deliver_user_signal(&mut self) {
         let task = &mut self.tasks[self.current];
         if task.state == State::Ready && task.signals.pending != 0 {
-            if let Err(signal) = task.signals.deliver(&mut task.frame) {
+            let interrupted_wait = core::mem::take(&mut task.interrupted_wait);
+            if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted_wait) {
                 self.terminate(signal);
             }
         }

@@ -130,6 +130,11 @@ fn status_result(result: Result<(), u32>) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn kill(pid: c_int, number: c_int) -> c_int {
+    status_result(crate::signal::kill(pid, number))
+}
+
+#[no_mangle]
 pub extern "C" fn raise(number: c_int) -> c_int {
     status_result(crate::signal::raise(number))
 }

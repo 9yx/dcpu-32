@@ -62,6 +62,10 @@ impl Credentials {
         groups: [0; NGROUPS_MAX], group_count: 0,
     };
 
+    pub(crate) fn user_ids(&self) -> [u32; 3] {
+        [self.user.real, self.user.effective, self.user.saved]
+    }
+
     pub(crate) fn privileged(&self) -> bool {
         self.user.effective == 0
     }
