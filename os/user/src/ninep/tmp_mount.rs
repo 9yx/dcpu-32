@@ -4,6 +4,7 @@ use crate::{
     credentials::FileAccess,
     dirent::DIRENT_BYTES,
     filesystem::TemporaryPort,
+    pathname::AbsolutePath,
     stat::Stat,
     tmpfs::{TmpNode, FILES, NODES},
     AT_REMOVEDIR, EBADF, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOSPC, EOVERFLOW,
@@ -22,14 +23,65 @@ struct InodeFids {
     io: Option<Opened>,
 }
 
+#[derive(Clone, Copy)]
+struct Name {
+    path: AbsolutePath,
+    node: TmpNode,
+}
+
+// Resetting the length discards the cache without clearing each large entry.
+struct Cache<T, const N: usize> {
+    entries: [Option<T>; N],
+    len: usize,
+    next: usize,
+}
+
+impl<T: Copy, const N: usize> Cache<T, N> {
+    const fn new() -> Self {
+        Self { entries: [None; N], len: 0, next: 0 }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &T> {
+        self.entries[..self.len].iter().flatten()
+    }
+
+    fn put(&mut self, value: T) {
+        self.entries[self.next] = Some(value);
+        self.len = self.len.max(self.next + 1);
+        self.next = (self.next + 1) % N;
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+}
+
 pub(super) struct TmpMount {
     root: Option<InodeFids>,
     inodes: [Option<InodeFids>; NODES],
+    names: Cache<Name, 8>,
+    attributes: Cache<(TmpNode, Stat), 4>,
 }
 
 impl TmpMount {
     pub(super) const fn new() -> Self {
-        Self { root: None, inodes: [None; NODES] }
+        Self {
+            root: None, inodes: [None; NODES],
+            names: Cache::new(),
+            attributes: Cache::new(),
+        }
+    }
+
+    fn remember(&mut self, path: &[u8], node: TmpNode) {
+        if !self.names.entries().any(|name| name.path.member() == path) {
+            self.names.put(Name { path: AbsolutePath::from_member(path), node });
+        }
+    }
+
+    fn forget_namespace(&mut self) {
+        self.names.clear();
+        self.attributes.clear();
     }
 
     fn entry(&mut self, node: TmpNode) -> &mut Option<InodeFids> {
@@ -180,7 +232,23 @@ impl ArchiveMount<'_> {
 }
 
 impl TemporaryPort for ArchiveMount<'_> {
+    fn begin_request(&mut self) {
+        if let Some(tmp) = self.tmp.as_mut() {
+            tmp.attributes.clear();
+        }
+    }
+
     fn find(&mut self, path: &[u8]) -> Result<TmpNode, u32> {
+        let tmp = self.tmp.as_ref().ok_or(EIO)?;
+        let cached = tmp.names.entries().find(|name| name.path.member() == path).map(|name| name.node);
+        if let Some(node) = cached {
+            // The POSIX endpoint is the only mutator. A cached name still
+            // requires a reply from the server in this request.
+            if TemporaryPort::stat(self, node)?.st_nlink != 0 {
+                return Ok(node);
+            }
+            self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        }
         let root = self.tmp_root()?.anchor;
         let (anchor, qid) = self.walk_from(root, path)?;
         let result = (|| {
@@ -190,12 +258,16 @@ impl TemporaryPort for ArchiveMount<'_> {
                 .map(TmpNode).ok_or(EPROTO)
         })();
         let _ = self.client.clunk(anchor);
+        if let Ok(node) = result {
+            self.tmp.as_mut().ok_or(EIO)?.remember(path, node);
+        }
         result
     }
 
     fn create(
         &mut self, path: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
     ) -> Result<TmpNode, u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         let slot = self.reserve_tmp(directory, live)?;
         self.resolve_parent(path, |mount, parent, name| {
             let io = if directory {
@@ -218,6 +290,7 @@ impl TemporaryPort for ArchiveMount<'_> {
     fn symlink(
         &mut self, path: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         let slot = self.reserve_tmp(false, live)?;
         self.resolve_parent(path, |mount, parent, name| {
             mount.client.symlink(parent, name, target, access.gid)?;
@@ -226,26 +299,34 @@ impl TemporaryPort for ArchiveMount<'_> {
     }
 
     fn unlink(&mut self, path: &[u8], directory: bool) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         self.resolve_parent(path, |mount, parent, name| {
             mount.client.unlink(parent, name, if directory { AT_REMOVEDIR } else { 0 })
         })
     }
 
     fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         let target = self.fids(target)?.anchor;
         self.resolve_parent(path, |mount, parent, name| mount.client.link(parent, target, name))
     }
 
     fn rename(&mut self, old: &[u8], new: &[u8], _max_path: usize) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         self.resolve_parent(old, |mount, old, from| {
             mount.resolve_parent(new, |mount, new, to| mount.client.rename_at(old, from, new, to))
         })
     }
 
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32> {
+        let tmp = self.tmp.as_ref().ok_or(EIO)?;
+        if let Some((_, stat)) = tmp.attributes.entries().find(|(cached, _)| *cached == node) {
+            return Ok(*stat);
+        }
         let anchor = self.fids(node)?.anchor;
         let (_, mut stat) = self.client.getattr(anchor, DEVICE)?;
         stat.st_ino &= !TMP_QID;
+        self.tmp.as_mut().ok_or(EIO)?.attributes.put((node, stat));
         Ok(stat)
     }
 
@@ -262,16 +343,19 @@ impl TemporaryPort for ArchiveMount<'_> {
     }
 
     fn chmod(&mut self, node: TmpNode, mode: u32) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
         let anchor = self.fids(node)?.anchor;
         self.client.setattr(anchor, SetAttributes { mode: Some(mode), ..SetAttributes::default() })
     }
 
     fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
         let anchor = self.fids(node)?.anchor;
         self.client.setattr(anchor, SetAttributes { uid: Some(uid), gid: Some(gid), ..SetAttributes::default() })
     }
 
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
         let anchor = self.fids(node)?.anchor;
         self.client.setattr(anchor, SetAttributes { size: Some(length), ..SetAttributes::default() })
     }
@@ -289,6 +373,7 @@ impl TemporaryPort for ArchiveMount<'_> {
         // Only this POSIX service can mutate the export, and its request
         // runs to completion. F_SETFL can change O_APPEND per description.
         let start = if append { TemporaryPort::stat(self, node)?.st_size as u64 } else { offset };
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
         let mut written = 0;
         while written < input.len() {
             let position = start.checked_add(written as u64).ok_or(EOVERFLOW)?;
@@ -305,6 +390,19 @@ impl TemporaryPort for ArchiveMount<'_> {
     fn directory_path<'b>(
         &mut self, node: TmpNode, mount: &[u8], output: &'b mut [u8],
     ) -> Result<&'b [u8], u32> {
+        let cache = &self.tmp.as_ref().ok_or(EIO)?.names;
+        let known = cache.entries().find(|name| name.node == node).map(|name| name.path);
+        if let Some(cached) = known {
+            if TemporaryPort::stat(self, node)?.st_nlink != 0 {
+                let path = cached.c_string();
+                let length = mount.len() + path.len() - 1;
+                let dest = output.get_mut(..length).ok_or(ENAMETOOLONG)?;
+                dest[..mount.len()].copy_from_slice(mount);
+                dest[mount.len()..].copy_from_slice(&path[..path.len() - 1]);
+                return Ok(dest);
+            }
+            self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        }
         let root = self.tmp_root()?.qid;
         let entry = self.fids(node)?;
         let mut anchor = entry.anchor;
@@ -339,7 +437,11 @@ impl TemporaryPort for ArchiveMount<'_> {
         if anchor != entry.anchor {
             let _ = self.client.clunk(anchor);
         }
-        result.map(|start| &output[start..])
+        let path = &output[result?..];
+        if let Some(member) = path.get(mount.len() + 1..) {
+            self.tmp.as_mut().ok_or(EIO)?.remember(member, node);
+        }
+        Ok(path)
     }
 
     fn read_dir(&mut self, node: TmpNode, cursor: u64, output: &mut [u8], parent: u64) -> Result<(usize, u64), u32> {
@@ -351,5 +453,55 @@ impl TemporaryPort for ArchiveMount<'_> {
             entry[..8].copy_from_slice(&inode.to_le_bytes());
         }
         Ok((count, next))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::{archive::NoDisk, ninep::{BootExports, Session}, ESRCH};
+    use core::cell::{Cell, RefCell};
+
+    std::thread_local! {
+        static SERVER: RefCell<Session<BootExports<'static, NoDisk>>> = const {
+            RefCell::new(Session::with_capacity(BootExports::new(NoDisk, &mut []), 512, 96))
+        };
+        static DEAD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn exchange(frame: &mut [u8], size: usize) -> Result<usize, u32> {
+        if DEAD.get() {
+            return Err(ESRCH);
+        }
+        let mut reply = [0; 512];
+        let count = SERVER.with_borrow_mut(|server| {
+            server.handle(&frame[..size], &mut reply).unwrap()
+        });
+        frame[..count].copy_from_slice(&reply[..count]);
+        Ok(count)
+    }
+
+    #[test]
+    fn names_follow_rename_and_require_live_attributes_on_each_request() {
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let dir = mount.create(b"old", FileAccess::root(0o755), true, &|| 0).unwrap();
+        mount.begin_request();
+        assert_eq!(mount.find(b"old"), Ok(dir));
+        assert_eq!(mount.stat(dir).unwrap().st_mode & 0o777, 0o755);
+        mount.chmod(dir, 0o700).unwrap();
+        assert_eq!(mount.stat(dir).unwrap().st_mode & 0o777, 0o700);
+        mount.begin_request();
+        mount.rename(b"old", b"new", PATH_MAX).unwrap();
+        assert_eq!(mount.find(b"old"), Err(ENOENT));
+        assert_eq!(mount.find(b"new"), Ok(dir));
+        let mut path = [0; PATH_MAX];
+        assert_eq!(mount.directory_path(dir, b"tmp", &mut path).unwrap(), b"tmp/new");
+
+        mount.begin_request();
+        DEAD.set(true);
+        assert_eq!(mount.find(b"new"), Err(ESRCH));
+        assert_eq!(mount.directory_path(dir, b"tmp", &mut path), Err(ESRCH));
     }
 }

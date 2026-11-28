@@ -146,6 +146,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         put: impl FnMut(u8),
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
+        self.fs.begin_request();
         let reply = self.dispatch_request(caller, request, put, get);
         self.fs.close_released(self.files.take_closed_archive());
         reply

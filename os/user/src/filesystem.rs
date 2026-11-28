@@ -54,6 +54,7 @@ pub trait ArchivePort {
 /// The POSIX namespace owns permissions and open offsets. This port owns
 /// inode identity, directory mutations, and file bytes.
 pub trait TemporaryPort {
+    fn begin_request(&mut self) {}
     fn find(&mut self, path: &[u8]) -> Result<TmpNode, u32>;
     fn create(
         &mut self, path: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
@@ -186,6 +187,12 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             tmp
         } else {
             &mut self.tmp
+        }
+    }
+
+    pub(crate) fn begin_request(&mut self) {
+        if let Some(tmp) = self.remote.as_deref_mut().and_then(ArchivePort::temporary) {
+            tmp.begin_request();
         }
     }
 
