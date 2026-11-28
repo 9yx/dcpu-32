@@ -6,7 +6,16 @@ use dcpu32_user::{execve, exit, fork, read, waitpid, ENOENT};
 
 dcpu32_programs::entry!(run);
 
-fn run(_: &Startup<'_>) -> i32 {
+fn run(start: &Startup<'_>) -> i32 {
+    if start.operands().next() == Some(b"--cwd-environment") {
+        for entry in start.environment() {
+            if entry.starts_with(b"PWD=") || entry.starts_with(b"OLDPWD=") {
+                write_all(1, entry).unwrap();
+                write_all(1, b"\n").unwrap();
+            }
+        }
+        return 0;
+    }
     let child = fork().unwrap();
     if child == 0 {
         let mut program = [0; 1024];
@@ -15,7 +24,7 @@ fn run(_: &Startup<'_>) -> i32 {
             Err(ENOENT) => &[b"sh", b"/script"],
             Err(_) => exit(125),
         };
-        let _ = execve(b"/bin/sh", argv, &[b"PATH=/tools:/bin"]);
+        let _ = execve(b"/bin/sh", argv, &[b"PATH=/tools:/bin", b"HOME=/tools", b"CDPATH=/", b"PWD=/stale"]);
         exit(126);
     }
     let (pid, status) = waitpid(child, 0).unwrap();

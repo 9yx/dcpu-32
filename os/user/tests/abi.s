@@ -241,6 +241,40 @@ _start:
     LDW A, [SP+208]
     LI B, 46
     BNE A, B, fail
+    LA A, child_directory
+    CALL chdir
+    BNE A, ZERO, fail
+    ADDI A, SP, 192
+    LI B, 4
+    CALL getcwd
+    BNE A, ZERO, fail
+    CALL __dcpu_errno_location
+    LDW C, [A]
+    LI B, 34
+    BNE C, B, fail
+    ADDI A, SP, 192
+    LI B, 5
+    CALL getcwd
+    ADDI B, SP, 192
+    BNE A, B, fail
+    LDW A, [SP+192]
+    LI B, 0x6275732f
+    BNE A, B, fail
+    LDBU A, [SP+196]
+    BNE A, ZERO, fail
+    LI A, 3
+    CALL fchdir
+    BNE A, ZERO, fail
+    ADDI A, SP, 192
+    LI B, 2
+    CALL getcwd
+    ADDI B, SP, 192
+    BNE A, B, fail
+    LDBU A, [SP+192]
+    LI B, 47
+    BNE A, B, fail
+    LDBU A, [SP+193]
+    BNE A, ZERO, fail
     LI A, 3
     CALL close
     BNE A, ZERO, fail
@@ -293,3 +327,5 @@ regular_file:
     .asciz "/data"
 root_directory:
     .asciz "/"
+child_directory:
+    .asciz "./sub"

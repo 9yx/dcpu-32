@@ -1,15 +1,15 @@
 use crate::{
-    archive::{Archive, BlockDevice, NoDisk},
+    archive::{Archive, BlockDevice, NoDisk, MEMBER_PATH_MAX},
     descriptors::{Descriptors, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE},
     exec::ExecTransfer,
-    pathname::Pathname,
+    pathname::{AbsolutePath, Pathname},
     pipe::End,
     protocol::*,
     stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
-    EBADF, EINVAL, ENOTDIR, ENOTTY, EOVERFLOW, ESPIPE, O_DIRECTORY, SEEK_CUR, SEEK_END, SEEK_SET,
+    EBADF, EINVAL, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE, O_DIRECTORY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 
@@ -21,6 +21,7 @@ const ENOSYS: u32 = 38;
 struct ProcessFiles {
     pid: u32,
     descriptors: Descriptors,
+    cwd: AbsolutePath,
     pathname: Pathname,
     exec: ExecTransfer,
     pipe: PipeState,
@@ -31,6 +32,7 @@ impl ProcessFiles {
         Self {
             pid: 0,
             descriptors: Descriptors::new(),
+            cwd: AbsolutePath::ROOT,
             pathname: Pathname::new(),
             exec: ExecTransfer::new(),
             pipe: PipeState::new(),
@@ -123,6 +125,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let mut request_context = Request {
             files: &mut self.files,
             descriptors: &mut process.descriptors,
+            cwd: &mut process.cwd,
             pathname: &mut process.pathname,
             exec: &mut process.exec,
             exec_caller: self.exec_caller,
@@ -147,6 +150,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let process = &mut self.processes[slot];
             if process.pid == pid {
                 process.descriptors.close_all(&mut self.files);
+                process.cwd = AbsolutePath::ROOT;
                 process.pathname = Pathname::new();
                 process.exec.reset();
                 process.pipe.reset();
@@ -173,10 +177,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return Err(EINVAL);
         }
         let descriptors = self.processes[parent].descriptors.inherited(&mut self.files);
+        let cwd = self.processes[parent].cwd;
         let old = &mut self.processes[slot];
         old.descriptors.close_all(&mut self.files);
         old.pid = child;
         old.descriptors = descriptors;
+        old.cwd = cwd;
         old.pathname = Pathname::new();
         old.exec.reset();
         old.pipe.reset();
@@ -188,6 +194,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 struct Request<'a, D: BlockDevice> {
     files: &'a mut OpenFiles,
     descriptors: &'a mut Descriptors,
+    cwd: &'a mut AbsolutePath,
     pathname: &'a mut Pathname,
     exec: &'a mut ExecTransfer,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
@@ -234,19 +241,20 @@ impl<D: BlockDevice> Request<'_, D> {
             GETDENTS => self.getdents(caller, fd, hi as usize, count as u32),
             OPEN_BEGIN => {
                 self.exec.reset();
-                self.pathname.begin(count, fd, false)
+                self.pathname.begin(OPEN_CHUNK, count, fd)
             }
-            STAT_BEGIN => {
+            op @ (STAT_BEGIN | CHDIR_BEGIN) => {
                 self.exec.reset();
-                self.pathname.begin(count, crate::O_RDONLY, true)
+                let chunk = if op == STAT_BEGIN { STAT_PATH } else { CHDIR_PATH };
+                self.pathname.begin(chunk, count, crate::O_RDONLY)
             }
             EXEC_BEGIN => {
                 self.exec.reset();
-                self.pathname.begin(count, crate::O_RDONLY, false)
+                self.pathname.begin(EXEC_PATH, count, crate::O_RDONLY)
                     .and_then(|_| self.exec.begin(fd as usize))
                     .map(|_| 0)
             }
-            op @ (OPEN_CHUNK | EXEC_PATH | EXEC_ARGS | STAT_PATH) => {
+            op @ (OPEN_CHUNK | EXEC_PATH | EXEC_ARGS | STAT_PATH | CHDIR_PATH) => {
                 let mut bytes = [0; INLINE];
                 bytes[..4].copy_from_slice(&lo.to_le_bytes());
                 bytes[4..].copy_from_slice(&hi.to_le_bytes());
@@ -259,14 +267,16 @@ impl<D: BlockDevice> Request<'_, D> {
             STAT_FETCH | FSTAT if hi as usize == STAT_BYTES => {
                 let metadata = if header == FSTAT {
                     self.fstat(fd)
-                } else if self.pathname.metadata && header == STAT_FETCH {
-                    self.pathname.take(self.archive).map(|file| file.stat())
+                } else if self.pathname.is_for(STAT_PATH) && header == STAT_FETCH {
+                    self.pathname.take(self.cwd, self.archive).map(|(file, _)| file.stat())
                 } else {
                     Err(EINVAL)
                 };
                 metadata.and_then(|value| (self.copy_caller)(caller, value.bytes())).map(|()| 0)
             }
             STAT_FETCH | FSTAT => Err(EINVAL),
+            GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
+            FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
             LSEEK => {
                 let offset = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 return match self.seek(fd, offset, count as u32) {
@@ -284,7 +294,9 @@ impl<D: BlockDevice> Request<'_, D> {
             TCSETATTR => self.set_attrs(fd, count as u32, lo, hi, get),
             _ => Err(ENOSYS),
         };
-        if result.is_err() && matches!(header & 0xffff, EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | OPEN_CHUNK | STAT_PATH) {
+        if result.is_err()
+            && matches!(header & 0xffff, EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | OPEN_CHUNK | STAT_PATH | CHDIR_PATH)
+        {
             self.exec.reset();
             *self.pathname = Pathname::new();
         }
@@ -295,11 +307,6 @@ impl<D: BlockDevice> Request<'_, D> {
     }
 
     fn chunk(&mut self, caller: u32, op: u32, offset: usize, bytes: &[u8]) -> Result<u32, u32> {
-        if (op == STAT_PATH) != self.pathname.metadata
-            || matches!(op, EXEC_PATH | EXEC_ARGS) != self.exec.active()
-        {
-            return Err(EINVAL);
-        }
         if op == EXEC_ARGS {
             let prepared = self.exec.append(offset, bytes, self.archive, self.scratch, |elf, args| {
                 (self.exec_caller)(caller, elf, args)
@@ -310,17 +317,46 @@ impl<D: BlockDevice> Request<'_, D> {
             }
             return Ok(0);
         }
+        if !self.pathname.is_for(op) {
+            return Err(EINVAL);
+        }
         if !self.pathname.append(offset, bytes)? || op == STAT_PATH {
             return Ok(0);
         }
-        let file = self.pathname.take(self.archive)?;
-        if op == EXEC_PATH {
-            self.exec.set_file(file.regular()?).map(|_| 0)
-        } else if self.pathname.flags & O_DIRECTORY != 0 && !file.is_directory() {
-            Err(ENOTDIR)
-        } else {
-            self.descriptors.open(file, self.pathname.flags, self.files)
+        let (file, path) = self.pathname.take(self.cwd, self.archive)?;
+        match op {
+            EXEC_PATH => self.exec.set_file(file.regular()?).map(|_| 0),
+            CHDIR_PATH if file.is_directory() => {
+                *self.cwd = path;
+                Ok(0)
+            }
+            CHDIR_PATH => Err(ENOTDIR),
+            _ if self.pathname.flags & O_DIRECTORY != 0 && !file.is_directory() => Err(ENOTDIR),
+            _ => self.descriptors.open(file, self.pathname.flags, self.files),
         }
+    }
+
+    fn fchdir(&mut self, fd: u32) -> Result<(), u32> {
+        let OpenFile::Disk(index) = self.descriptors.get(fd)? else {
+            return Err(ENOTDIR);
+        };
+        let file = self.files.disk(index).file;
+        let mut member = [0; MEMBER_PATH_MAX];
+        let path = self.archive.directory_path(file, &mut member)?;
+        *self.cwd = AbsolutePath::from_member(path);
+        Ok(())
+    }
+
+    fn getcwd(&self, caller: u32, size: usize) -> Result<u32, u32> {
+        if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
+            return Err(EINVAL);
+        }
+        let bytes = self.cwd.c_string();
+        if size < bytes.len() {
+            return Err(ERANGE);
+        }
+        (self.copy_caller)(caller, bytes)?;
+        Ok(bytes.len() as u32)
     }
 
     fn fstat(&mut self, fd: u32) -> Result<Stat, u32> {
@@ -551,6 +587,18 @@ mod tests {
             assert_eq!(call(pid, [CLOSE, 1, 0, 0]), [0; 4]);
             assert_eq!(call(pid, [DUP, 2, 0, 0]), [0, 1, 0, 0]);
         }
+    }
+
+    #[test]
+    fn pathname_chunks_cannot_be_reused_as_a_different_operation() {
+        let mut server = Server::new();
+        let mut call = |message| server.dispatch(1, message, |_| panic!(), |_| panic!());
+        let root = u32::from(b'/');
+        assert_eq!(call([OPEN_BEGIN | 1 << 16, 0, 0, 0]), [0; 4]);
+        assert_eq!(call([CHDIR_PATH | 1 << 16, 0, root, 0])[0], EINVAL);
+        assert_eq!(call([OPEN_CHUNK | 1 << 16, 0, root, 0])[0], EINVAL);
+        assert_eq!(call([CHDIR_BEGIN | 1 << 16, 0, 0, 0]), [0; 4]);
+        assert_eq!(call([CHDIR_PATH | 1 << 16, 0, root, 0]), [0; 4]);
     }
 
     #[test]

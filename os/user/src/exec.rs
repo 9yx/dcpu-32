@@ -72,10 +72,6 @@ impl ExecTransfer {
         Ok(())
     }
 
-    pub(crate) fn active(&self) -> bool {
-        self.size != 0
-    }
-
     pub(crate) fn set_file(&mut self, file: File) -> Result<(), u32> {
         if !file.executable() {
             return Err(EACCES);

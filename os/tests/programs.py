@@ -73,7 +73,9 @@ with tempfile.TemporaryDirectory() as directory:
         print(re.search(rb"Halted steps=\d+ retired=\d+", result.stderr)[0].decode())
         print(f"whole emulator run: {duration:.3f} s, {8 / duration:.3f} MiB/s")
     else:
-        files = {"sample": b"one two\nlast", "empty": b"", "data file": b"abcdefg\n" * 1600}
+        programs["tools/check-cwd"] = (args.bins / "programs-probe").read_bytes()
+        files = {"sample": b"one two\nlast", "empty": b"", "data file": b"abcdefg\n" * 1600,
+                 "tools/note": b"hello"}
         cases = [
             ("script", b"""
 # The stream exceeds the pipe capacity and traverses two pipes.
@@ -92,6 +94,27 @@ exit $?
             ("command", b"/sample\nexit $?", b"sh: /sample: cannot execute\nshell status 126\n"),
             ("command", b"cat | | wc\nwc -l /sample",
              b"sh: syntax error\nshell status 2\n"),
+            ("script", b"""
+pwd
+cd tools
+pwd -P
+./count -c note
+check-cwd --cwd-environment
+cd missing/..
+pwd
+cd / | :
+pwd | /bin/wc -l
+pwd
+cd -
+pwd
+cd
+pwd
+cd ../..
+pwd
+exit $?
+""", b"/\n/tools\n/tools\n5 note\nPWD=/tools\nOLDPWD=/\n"
+     b"cd: missing/..: cannot change directory\n/tools\n1\n/tools\n"
+     b"/\n/\n/tools\n/\nshell status 0\n"),
         ]
         for entry, command, expected in cases:
             disk(volume, programs, files | {entry: command})
@@ -103,4 +126,4 @@ exit $?
             events.write_text("".join(f"0 rx {byte}\n" for byte in b"wc -l /sample\nexit\n"))
             expect(run(args.shell_image, volume, 4_000_000, "--events", events),
                    b"$ wc -l /sample\n1 /sample\n$ exit\n")
-        print("native sh, cat and wc passed with PATH, quotes, redirection, pipelines and exit status")
+        print("native sh, cat and wc passed with PATH, cwd, quotes, redirection, pipelines and exit status")

@@ -43,8 +43,15 @@ pub(crate) const STAT_FETCH: u32 = 25;
 pub(crate) const FSTAT: u32 = 26;
 // GETDENTS uses the READ_BUFFER grant, with directory flags in B[31:16].
 pub(crate) const GETDENTS: u32 = 27;
+// CHDIR uses the staged path layout. FCHDIR takes the fd in C.
+// GETCWD uses a write-buffer grant and returns the length including NUL.
+pub(crate) const CHDIR_BEGIN: u32 = 28;
+pub(crate) const CHDIR_PATH: u32 = 29;
+pub(crate) const GETCWD: u32 = 30;
+pub(crate) const FCHDIR: u32 = 31;
 pub(crate) const INLINE: usize = 8;
-pub(crate) const PATH_MAX: usize = 256;
+// A full ustar member path (256 bytes), a leading slash and a final NUL.
+pub(crate) const PATH_MAX: usize = 258;
 // A complete regular-file chunk may be followed by another request. Terminal
 // reads preserve the user's short-read boundary even when the chunk is full.
 pub(crate) const READ_REGULAR: u32 = 1 << 31;

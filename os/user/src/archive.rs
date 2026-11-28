@@ -4,13 +4,13 @@
 use crate::{
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_REG},
     stat::{Stat, Timespec, S_IFDIR, S_IFMT, S_IFREG},
-    EIO, EISDIR, ENOENT, ENOTSUP,
+    EIO, EISDIR, ENOENT, ENOTDIR, ENOTSUP,
 };
 
 const SECTOR: usize = 512;
 const NAME_MAX: usize = 100;
 const PREFIX_MAX: usize = 155;
-const MEMBER_PATH_MAX: usize = PREFIX_MAX + 1 + NAME_MAX;
+pub(crate) const MEMBER_PATH_MAX: usize = PREFIX_MAX + 1 + NAME_MAX;
 const MAGIC: &[u8; 6] = b"ustar\0";
 const VERSION: &[u8; 2] = b"00";
 const TYPE_REGULAR: u8 = b'0';
@@ -180,11 +180,7 @@ impl<D: BlockDevice> Archive<D> {
             return Ok((0, end));
         }
         let mut directory = [0; MEMBER_PATH_MAX];
-        let directory = if dir.start == 0 {
-            &directory[..0]
-        } else {
-            Header::parse(self.sector(dir.start - 1)?)?.path(&mut directory)
-        };
+        let directory = self.directory_path(dir, &mut directory)?;
         let mut member = [0; MEMBER_PATH_MAX];
         let mut written = 0;
         while output.len() - written >= DIRENT_BYTES && cookie < end {
@@ -238,6 +234,19 @@ impl<D: BlockDevice> Archive<D> {
             written += DIRENT_BYTES;
         }
         Ok((written, cookie))
+    }
+
+    pub(crate) fn directory_path<'a>(
+        &mut self, dir: File, output: &'a mut [u8; MEMBER_PATH_MAX],
+    ) -> Result<&'a [u8], u32> {
+        if !dir.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if dir.start == 0 {
+            Ok(&output[..0])
+        } else {
+            Ok(Header::parse(self.sector(dir.start - 1)?)?.path(output))
+        }
     }
 
     fn sector(&mut self, lba: u32) -> Result<&[u8; SECTOR], u32> {

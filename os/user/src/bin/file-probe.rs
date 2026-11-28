@@ -102,7 +102,7 @@ fn check_metadata(fd: i32, path: &[u8]) {
 fn check_directory(path: &[u8], file: i32) {
     use dcpu32_os_abi::SERVER_PID;
     use dcpu32_user::dirent::{DirEntry, DT_DIR, DT_FORCE_TYPE, DT_REG};
-    use dcpu32_user::{exit, fork, fstat, read_dir, stat, waitpid, O_DIRECTORY};
+    use dcpu32_user::{chdir, exit, fchdir, fork, fstat, getcwd, read_dir, stat, waitpid, O_DIRECTORY};
     const GETDENTS_OP: u32 = 27;
     const ENOTDIR: u32 = 20;
     const EISDIR: u32 = 21;
@@ -131,15 +131,21 @@ fn check_directory(path: &[u8], file: i32) {
     assert_eq!(entries[0].d_ino, fstat(dir).unwrap().st_ino);
     assert_eq!(entries[0].d_type, DT_DIR);
 
+    check_working_directory(dir, file);
     let alias = dup(dir).unwrap();
     let child = fork().unwrap();
     if child == 0 {
+        let mut cwd = [0; 32];
+        assert_eq!(getcwd(&mut cwd).unwrap(), b"/docs");
+        assert_eq!(chdir(b"child"), Ok(()));
+        assert_eq!(getcwd(&mut cwd).unwrap(), b"/docs/child");
         assert_eq!(read_dir(alias, &mut entries[..1], 0), Ok(1));
         assert_eq!(entries[0].name(), b"..");
         assert_eq!(entries[0].d_ino, stat(b"/").unwrap().st_ino);
         exit(0);
     }
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(getcwd(&mut [0; 6]).unwrap(), b"/docs");
     let saved = lseek(alias, 0, SEEK_CUR).unwrap();
     assert_eq!(read_dir(dir, &mut entries, 0), Ok(2));
     assert_eq!(entries[0].name(), b"first-note.txt");
@@ -170,6 +176,36 @@ fn check_directory(path: &[u8], file: i32) {
     close(independent).unwrap();
     close(alias).unwrap();
     close(dir).unwrap();
+    let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(fchdir(root), Ok(()));
+    close(root).unwrap();
+    assert_eq!(getcwd(&mut [0; 2]).unwrap(), b"/");
+}
+
+fn check_working_directory(dir: i32, file: i32) {
+    use dcpu32_user::{chdir, fchdir, fstat, getcwd, stat, ENAMETOOLONG, ENOENT, ERANGE};
+    const ENOTDIR: u32 = 20;
+    assert_eq!(getcwd(&mut []), Err(22));
+    assert_eq!(getcwd(&mut [0; 1]), Err(ERANGE));
+    assert_eq!(getcwd(&mut [0; 2]).unwrap(), b"/");
+    assert_eq!(chdir(b"//docs//./child/../"), Ok(()));
+    let mut cwd = [0xff; 6];
+    assert_eq!(getcwd(&mut cwd).unwrap(), b"/docs");
+    assert_eq!(&cwd, b"/docs\0");
+    assert_eq!(getcwd(&mut [0; 5]), Err(ERANGE));
+    assert_eq!(chdir(b"missing/.."), Err(ENOENT));
+    assert_eq!(chdir(b"first-note.txt/.."), Err(ENOTDIR));
+    assert_eq!(chdir(&[b'x'; 255]), Err(ENAMETOOLONG));
+    assert_eq!(fchdir(-1), Err(EBADF));
+    assert_eq!(fchdir(file), Err(ENOTDIR));
+    assert_eq!(getcwd(&mut cwd).unwrap(), b"/docs");
+    assert_eq!(stat(b"first-note.txt"), fstat(file));
+    let relative = open(b"./first-note.txt", O_RDONLY).unwrap();
+    assert_eq!(fstat(relative), fstat(file));
+    close(relative).unwrap();
+    assert_eq!(chdir(b".."), Ok(()));
+    assert_eq!(fchdir(dir), Ok(()));
+    assert_eq!(getcwd(&mut cwd).unwrap(), b"/docs");
 }
 
 fn run() -> i32 {

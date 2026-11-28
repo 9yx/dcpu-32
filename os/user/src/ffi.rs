@@ -1,6 +1,6 @@
 //! DCPU32 ILP32 C ABI. Rust clients can use the slice-based safe wrappers.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use core::slice;
 
@@ -160,6 +160,38 @@ pub unsafe extern "C" fn open(path: *const core::ffi::c_char, flags: c_int) -> c
     let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
         .and_then(|bytes| crate::open(bytes, flags as u32));
     result.unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
+    let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(crate::chdir);
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+#[no_mangle]
+pub extern "C" fn fchdir(fd: c_int) -> c_int {
+    crate::fchdir(fd).map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+/// # Safety
+/// A nonzero size requires writable storage for that many bytes.
+#[no_mangle]
+pub unsafe extern "C" fn getcwd(buffer: *mut c_char, len: usize) -> *mut c_char {
+    let result = if len != 0 && buffer.is_null() {
+        Err(EFAULT as u32)
+    } else {
+        unsafe { crate::client::getcwd_into(buffer.cast(), len) }
+    };
+    match result {
+        Ok(_) => buffer,
+        Err(errno) => {
+            failure(errno as c_int);
+            ptr::null_mut()
+        }
+    }
 }
 
 /// The caller owns a readable C string through its NUL or the scan limit.

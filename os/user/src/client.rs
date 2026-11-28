@@ -221,19 +221,13 @@ pub fn fcntl(fd: i32, command: u32, arg: u32) -> Result<i32, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn open(path: &[u8], flags: u32) -> Result<i32, u32> {
-    if path.len() >= PATH_MAX {
-        return Err(crate::ENAMETOOLONG);
-    }
-    call([OPEN_BEGIN | ((path.len() as u32) << 16), flags, 0, 0])?;
+    begin_path(OPEN_BEGIN, path, flags)?;
     chunks(OPEN_CHUNK, path).map(|fd| fd as i32)
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
-    if path.len() >= PATH_MAX {
-        return Err(crate::ENAMETOOLONG);
-    }
-    call([STAT_BEGIN | ((path.len() as u32) << 16), 0, 0, 0])?;
+    begin_path(STAT_BEGIN, path, 0)?;
     chunks(STAT_PATH, path)?;
     stat_result(STAT_FETCH, 0)
 }
@@ -241,6 +235,47 @@ pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn fstat(fd: i32) -> Result<crate::stat::Stat, u32> {
     stat_result(FSTAT, fd)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn chdir(path: &[u8]) -> Result<(), u32> {
+    begin_path(CHDIR_BEGIN, path, 0)?;
+    chunks(CHDIR_PATH, path).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fchdir(fd: i32) -> Result<(), u32> {
+    call([FCHDIR, fd as u32, 0, 0]).map(|_| ())
+}
+
+/// Writes the absolute pathname with a final NUL and returns the pathname
+/// bytes excluding that NUL.
+#[cfg(target_arch = "dcpu32")]
+pub fn getcwd(output: &mut [u8]) -> Result<&[u8], u32> {
+    let len = unsafe { getcwd_into(output.as_mut_ptr(), output.len()) }?;
+    Ok(&output[..len - 1])
+}
+
+/// The destination must remain writable for the duration of the call.
+#[cfg(target_arch = "dcpu32")]
+pub(crate) unsafe fn getcwd_into(buffer: *mut u8, len: usize) -> Result<usize, u32> {
+    if len == 0 {
+        return Err(crate::EINVAL);
+    }
+    let size = len.min(crate::CWD_MAX);
+    let count = unsafe { crate::transport::call_buffer(GETCWD, 0, buffer, size) }?;
+    if !(2..=size).contains(&count) {
+        return Err(EIO);
+    }
+    Ok(count)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn begin_path(op: u32, path: &[u8], arg: u32) -> Result<(), u32> {
+    if path.len() >= PATH_MAX {
+        return Err(crate::ENAMETOOLONG);
+    }
+    call([op | ((path.len() as u32) << 16), arg, 0, 0]).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -289,10 +324,7 @@ pub fn execve(
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn exec_encoded(path: &[u8], args: &[u8]) -> Result<core::convert::Infallible, u32> {
-    if path.len() >= PATH_MAX {
-        return Err(crate::ENAMETOOLONG);
-    }
-    call([EXEC_BEGIN | ((path.len() as u32) << 16), args.len() as u32, 0, 0])?;
+    begin_path(EXEC_BEGIN, path, args.len() as u32)?;
     chunks(EXEC_PATH, path)?;
     chunks(EXEC_ARGS, args)?;
     // On success the kernel returns to the new entry point. A normal success

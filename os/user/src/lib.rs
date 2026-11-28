@@ -32,7 +32,8 @@ pub const ENOTDIR: u32 = 20;
 const ENOTTY: u32 = 25;
 const ESPIPE: u32 = 29;
 const EROFS: u32 = 30;
-const ENAMETOOLONG: u32 = 36;
+pub const ERANGE: u32 = 34;
+pub const ENAMETOOLONG: u32 = 36;
 const EOVERFLOW: u32 = 75;
 const ENOTSUP: u32 = 95;
 
@@ -44,9 +45,13 @@ mod transport;
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
-    close, dup, dup2, dup3, execve, fcntl, fork, fstat, getpid, lseek, open, pipe, pipe2, read, stat,
-    read_dir, tcgetattr, tcsetattr, write,
+    chdir, close, dup, dup2, dup3, execve, fchdir, fcntl, fork, fstat, getcwd, getpid, lseek, open,
+    pipe, pipe2, read, read_dir, stat, tcgetattr, tcsetattr, write,
 };
+/// Buffer size sufficient for any current directory, including the final NUL.
+pub const CWD_MAX: usize = PATH_MAX;
+/// Maximum input pathname size, including the final NUL.
+pub const PATH_MAX: usize = protocol::PATH_MAX;
 pub const O_CLOEXEC: u32 = 0x80000;
 pub const O_CLOFORK: u32 = 0x1000000;
 pub const O_NONBLOCK: u32 = 0x800;

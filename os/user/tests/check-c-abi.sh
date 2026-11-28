@@ -37,6 +37,9 @@ _Static_assert(sizeof(struct posix_dent) == 272 &&
 ssize_t check_directory(int fd, struct posix_dent *entry) {
     return posix_getdents(fd, entry, sizeof(*entry), DT_FORCE_TYPE);
 }
+char *check_working_directory(int fd, char *buf, size_t size) {
+    return chdir("/sub") == 0 && fchdir(fd) == 0 ? getcwd(buf, size) : 0;
+}
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");
@@ -71,7 +74,8 @@ LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=
     "$out/$target/release/posix-server" "$tmp/image.bin"
 printf '0 rx 255\n' > "$tmp/events"
 printf 'ABCDEFGH12345678Z' > "$tmp/data"
-tar --format=ustar -C "$tmp" -cf "$tmp/volume.ustar" data
+mkdir "$tmp/sub"
+tar --format=ustar -C "$tmp" -cf "$tmp/volume.ustar" data sub
 "$root/target/release/dcpu32" run "$tmp/image.bin" 1500000 --ram-mib 16 --events "$tmp/events" \
     --disk-ro "$tmp/volume.ustar" > "$tmp/out" 2> "$tmp/status"
 printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"

@@ -11,8 +11,12 @@ with tempfile.TemporaryDirectory() as tmp:
     volume = Path(tmp) / "exec.ustar"
     program = Path(executable).read_bytes()
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        directory = tarfile.TarInfo("programs")
+        directory.type = tarfile.DIRTYPE
+        directory.mode = 0o755
+        archive.addfile(directory)
         for name, data, mode in (
-            ("target-program", program, 0o755),
+            ("programs/target-program", program, 0o755),
             ("noexec", program, 0o644),
             ("malformed", b"not a valid binary", 0o755),
             ("exec-data", b"ABCD", 0o644),
@@ -32,4 +36,4 @@ with tempfile.TemporaryDirectory() as tmp:
                                  b"exec preserved PID and file state\n"
                                  b"console: stopped\n"), result
         assert b"Halted " in result.stderr, result
-print("execve passed with argv/envp, preserved PID, offsets and pipe, CLOEXEC and failed load rollback")
+print("execve passed with argv/envp, preserved PID, cwd, offsets and pipe, CLOEXEC and failed load rollback")

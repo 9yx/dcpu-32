@@ -1,9 +1,10 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
+use super::directory::{self, Directories};
 use super::{syntax::{MAX_ARGS, MAX_STAGES}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{
     close, dup2, execve, exit, fork, open, pipe, read, tcgetattr, waitpid,
-    EACCES, ENOENT, ENOTDIR, O_CLOEXEC, O_RDONLY,
+    CWD_MAX, EACCES, ENOENT, ENOTDIR, O_CLOEXEC, O_RDONLY, PATH_MAX,
 };
 
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
@@ -23,7 +24,10 @@ pub fn run(start: &Startup<'_>) -> i32 {
         env[len] = DEFAULT_PATH;
         len += 1;
     }
-    let mut shell = Shell { env: &env[..len], path: path.unwrap_or(&DEFAULT_PATH[5..]), status: 0 };
+    let mut shell = Shell {
+        env: &env[..len], path: path.unwrap_or(&DEFAULT_PATH[5..]), status: 0,
+        directories: Directories::new(),
+    };
     let mut args = start.operands();
     let status = match args.next() {
         Some(b"-c") => {
@@ -54,6 +58,7 @@ struct Shell<'a> {
     env: &'a [&'a [u8]],
     path: &'a [u8],
     status: u8,
+    directories: Directories,
 }
 
 impl Shell<'_> {
@@ -143,7 +148,7 @@ impl Shell<'_> {
         }
         if pipeline.len() == 1 {
             let mut args = pipeline.args(0);
-            if let Some(name @ (b":" | b"exit")) = args.next() {
+            if let Some(name) = args.next().filter(|name| is_builtin(name)) {
                 if let Some(path) = pipeline.input(0) {
                     if open(path, O_RDONLY).and_then(close).is_err() {
                         diagnostic(NAME, path, b"cannot open input");
@@ -151,7 +156,7 @@ impl Shell<'_> {
                         return false;
                     }
                 }
-                self.status = builtin(name, args, self.status);
+                self.status = self.builtin(name, args);
                 return name == b"exit";
             }
         }
@@ -159,7 +164,17 @@ impl Shell<'_> {
         false
     }
 
-    fn pipeline(&self, pipeline: &Pipeline) -> u8 {
+    fn builtin<'a>(&mut self, name: &[u8], args: impl Iterator<Item = &'a [u8]>) -> u8 {
+        match name {
+            b"cd" => self.directories.cd(args, self.env),
+            b"pwd" => directory::pwd(args),
+            b":" => 0,
+            b"exit" => exit_status(args, self.status),
+            _ => unreachable!(),
+        }
+    }
+
+    fn pipeline(&mut self, pipeline: &Pipeline) -> u8 {
         let n = pipeline.len();
         let mut endpoints = [(0, 0); MAX_STAGES - 1];
         for i in 0..n - 1 {
@@ -203,7 +218,7 @@ impl Shell<'_> {
         if failed { 1 } else { status }
     }
 
-    fn child(&self, pipeline: &Pipeline, pipes: &[Pipe], stage: usize) -> ! {
+    fn child(&mut self, pipeline: &Pipeline, pipes: &[Pipe], stage: usize) -> ! {
         let input = stage.checked_sub(1).map(|i| pipes[i].0);
         let output = pipes.get(stage).map(|pipe| pipe.1);
         if input.is_some_and(|fd| dup2(fd, 0).is_err()) || output.is_some_and(|fd| dup2(fd, 1).is_err()) {
@@ -219,8 +234,8 @@ impl Shell<'_> {
         }
         let mut args = pipeline.args(stage);
         let command = args.next().expect("nonempty stage");
-        if matches!(command, b":" | b"exit") {
-            exit(i32::from(builtin(command, args, self.status)));
+        if is_builtin(command) {
+            exit(i32::from(self.builtin(command, args)));
         }
         let mut argv = [&b""[..]; MAX_ARGS];
         let len = 1 + args.len();
@@ -237,13 +252,16 @@ impl Shell<'_> {
         if name.is_empty() {
             return 127;
         }
+        let mut pwd = [0; CWD_MAX + b"PWD=".len()];
+        let mut environment = [&[][..]; 128];
+        let env = self.directories.environment(self.env, &mut pwd, &mut environment);
         if name.contains(&b'/') {
-            return match exec_error(name, args, self.env) {
+            return match exec_error(name, args, env) {
                 ENOENT | ENOTDIR => 127,
                 _ => 126,
             };
         }
-        let mut candidate = [0; 256];
+        let mut candidate = [0; PATH_MAX];
         let mut status = 127;
         for dir in self.path.split(|&byte| byte == b':') {
             let separator = usize::from(!dir.is_empty() && !dir.ends_with(b"/"));
@@ -257,7 +275,7 @@ impl Shell<'_> {
                 candidate[dir.len()] = b'/';
             }
             candidate[dir.len() + separator..len].copy_from_slice(name);
-            match exec_error(&candidate[..len], args, self.env) {
+            match exec_error(&candidate[..len], args, env) {
                 ENOENT | ENOTDIR => (),
                 EACCES => status = 126,
                 _ => return 126,
@@ -302,10 +320,11 @@ fn child_status(status: i32) -> u8 {
     }
 }
 
-fn builtin<'a>(name: &[u8], mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {
-    if name == b":" {
-        return 0;
-    }
+fn is_builtin(name: &[u8]) -> bool {
+    matches!(name, b":" | b"exit" | b"cd" | b"pwd")
+}
+
+fn exit_status<'a>(mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {
     let Some(number) = args.next() else {
         return previous;
     };
