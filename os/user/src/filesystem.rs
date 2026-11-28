@@ -1,7 +1,7 @@
 //! Namespace and file operations shared by the POSIX requests.
 use crate::{
     archive::{Archive, BlockDevice, File, MEMBER_PATH_MAX},
-    credentials::{Credentials, FileAccess, EXECUTE, READ, WRITE},
+    credentials::{AccessSubject, Credentials, FileAccess, EXECUTE, READ, WRITE},
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
     pathname::Resolved,
     stat::Stat,
@@ -103,7 +103,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if writable && node.is_directory() {
             return Err(EISDIR);
         }
-        self.require_access(credentials, node, rights)?;
+        self.require_access(credentials.effective(), node, rights)?;
         match node {
             Node::Archive(_) if writable => return Err(EROFS),
             Node::Tmp(node) if truncate => self.tmp.resize(node, 0)?,
@@ -219,8 +219,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn require_access(&self, credentials: &Credentials, node: Node, rights: u32) -> Result<(), u32> {
-        credentials.permits(self.access(node), rights)
+    pub(crate) fn require_access(&self, subject: AccessSubject<'_>, node: Node, rights: u32) -> Result<(), u32> {
+        subject.permits(self.access(node), rights)
+    }
+
+    pub(crate) fn probe_access(&self, subject: AccessSubject<'_>, node: Node, rights: u32) -> Result<(), u32> {
+        if rights & WRITE != 0 && matches!(node, Node::Archive(_)) {
+            return Err(EROFS);
+        }
+        self.require_access(subject, node, rights)
     }
 
     fn change_entry(&self, credentials: &Credentials, parent: Node, entry: Option<Node>) -> Result<(), u32> {
@@ -236,6 +243,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             return Err(EPERM);
         }
         self.tmp.chmod(node, mode);
+        Ok(())
+    }
+
+    pub(crate) fn chown(
+        &mut self, node: Node, credentials: &Credentials, uid: u32, gid: u32,
+    ) -> Result<(), u32> {
+        let Node::Tmp(node) = node else { return Err(EROFS); };
+        let (uid, gid) = credentials.ownership(self.tmp.access(node), uid, gid)?;
+        self.tmp.chown(node, uid, gid);
         Ok(())
     }
 

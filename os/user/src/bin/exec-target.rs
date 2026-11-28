@@ -4,7 +4,7 @@
 use core::{ffi::CStr, panic::PanicInfo, ptr::addr_of_mut};
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::{
-    execve, exit, fcntl, getcwd, getegid, geteuid, getgid, getpid, getuid, read, setegid, write,
+    execve, exit, fcntl, getcwd, getegid, geteuid, getgid, getgroups, getpid, getuid, read, setegid, write,
     EBADF, FD_CLOFORK, F_GETFD,
 };
 
@@ -18,6 +18,9 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     assert_eq!(unsafe { block.argv.add(args.len()).read() }, core::ptr::null());
     assert_eq!(getpid(), Ok(3));
     assert_eq!((getuid(), geteuid(), getgid(), getegid()), (Ok(0), Ok(1001), Ok(42), Ok(43)));
+    let mut groups = [0; 2];
+    assert_eq!(getgroups(&mut groups), Ok(2));
+    assert_eq!(groups, [44, 45]);
     setegid(42).unwrap();
     setegid(43).unwrap();
     assert_eq!(getcwd(&mut [0; 10]).unwrap(), b"/programs");

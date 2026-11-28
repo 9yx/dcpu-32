@@ -13,6 +13,10 @@ extern "C" {
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
 ssize_t write(int fd, const void *buf, size_t count);
 ssize_t read(int fd, void *buf, size_t count);
 pid_t getpid(void);
@@ -20,10 +24,17 @@ uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);
 gid_t getegid(void);
+int getgroups(int capacity, gid_t groups[]);
 int setuid(uid_t uid);
 int seteuid(uid_t uid);
 int setgid(gid_t gid);
 int setegid(gid_t gid);
+int access(const char *path, int mode);
+int faccessat(int dirfd, const char *path, int mode, int flags);
+int chown(const char *path, uid_t owner, gid_t group);
+int lchown(const char *path, uid_t owner, gid_t group);
+int fchown(int fd, uid_t owner, gid_t group);
+int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags);
 pid_t fork(void);
 int execve(const char *path, char *const argv[], char *const envp[]);
 void _exit(int status);

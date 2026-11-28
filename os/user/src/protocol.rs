@@ -91,6 +91,14 @@ pub(crate) const SETEGID: u32 = 57;
 pub(crate) const UMASK: u32 = 58;
 pub(crate) const CHMODAT: u32 = 59;
 pub(crate) const FCHMOD: u32 = 60;
+// Group lists use a kernel buffer grant of Y bytes, or no grant at size zero.
+pub(crate) const GETGROUPS: u32 = 61;
+pub(crate) const SETGROUPS: u32 = 62;
+// FACCESSAT carries mode and flags in the existing *at grant. FCHOWNAT
+// uses the same grant for uid and gid, with flags in B[31:16].
+pub(crate) const FACCESSAT: u32 = 63;
+pub(crate) const FCHOWNAT: u32 = 64;
+pub(crate) const FCHOWN: u32 = 65;
 pub(crate) const AT_PATH_HEADER: usize = 8;
 pub(crate) const AT_PAIR_HEADER: usize = 12;
 pub(crate) const INLINE: usize = 8;

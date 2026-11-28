@@ -2,7 +2,7 @@
 //! retry starts with a new pathname.
 use crate::{
     archive::{BlockDevice, File, MEMBER_PATH_MAX},
-    credentials::{Credentials, EXECUTE},
+    credentials::{AccessSubject, Credentials, EXECUTE},
     filesystem::{FileSystem, Node},
     protocol::PATH_MAX,
     tmpfs::TmpNode,
@@ -167,7 +167,7 @@ impl Pathname {
         if size == 0 || self.received != size {
             return Err(EINVAL);
         }
-        lookup(fs, base, credentials, &self.data[..size], final_link)
+        lookup(fs, base, credentials.effective(), &self.data[..size], final_link)
     }
 
     pub(crate) fn ends_in_dot(&self) -> bool {
@@ -238,7 +238,7 @@ impl Resolved {
 const SYMLOOP_MAX: usize = 40;
 
 pub(crate) fn lookup<D: BlockDevice>(
-    fs: &mut FileSystem<'_, D>, base: &SearchBase, credentials: &Credentials,
+    fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>,
     path: &[u8], final_link: FinalLink,
 ) -> Result<Resolved, u32> {
     if path.is_empty() {
@@ -266,8 +266,8 @@ pub(crate) fn lookup<D: BlockDevice>(
                 node: Some(parent), path: normalized, directory: true, parent,
             });
         }
-        if !search_authorized && !credentials.privileged() {
-            fs.require_access(credentials, parent, EXECUTE)?;
+        if !search_authorized && !subject.privileged() {
+            fs.require_access(subject, parent, EXECUTE)?;
         }
         let mut end = start;
         while end < input.len() && input[end] != b'/' {

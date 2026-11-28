@@ -18,6 +18,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <unistd.h>
 #include <termios.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <stdio.h>
 #include <dirent.h>
 #include <errno.h>
@@ -80,6 +81,14 @@ int check_identity(int dir, uid_t uid, gid_t gid) {
            getgid() == gid && getegid() == gid &&
            getuid() == uid && geteuid() == uid &&
            open("/tmp", O_SEARCH) >= 0;
+}
+int check_ownership(int fd, int dir, const char *path, uid_t uid, gid_t gid) {
+    gid_t groups[2] = {gid, 0};
+    return setgroups(1, groups) == 0 && getgroups(2, groups) == 1 &&
+           access(path, F_OK) == 0 && faccessat(dir, path, R_OK, AT_EACCESS) == 0 &&
+           chown(path, uid, gid) == 0 && lchown(path, uid, gid) == 0 &&
+           fchown(fd, (uid_t)-1, gid) == 0 &&
+           fchownat(dir, path, uid, gid, AT_SYMLINK_NOFOLLOW) == 0;
 }
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");

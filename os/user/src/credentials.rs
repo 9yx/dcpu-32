@@ -1,5 +1,5 @@
 //! Process identity and POSIX mode-bit decisions, independent of IPC.
-use crate::{stat::{S_IFDIR, S_IFMT, S_ISVTX}, EACCES, EINVAL, EPERM};
+use crate::{stat::{S_IFDIR, S_IFMT, S_ISVTX}, EACCES, EINVAL, EPERM, NGROUPS_MAX};
 
 pub(crate) const EXECUTE: u32 = 1;
 pub(crate) const WRITE: u32 = 2;
@@ -49,10 +49,15 @@ pub(crate) struct Credentials {
     pub(crate) user: Identity,
     pub(crate) group: Identity,
     pub(crate) mask: u32,
+    groups: [u32; NGROUPS_MAX],
+    group_count: usize,
 }
 
 impl Credentials {
-    pub(crate) const BOOT: Self = Self { user: Identity::ROOT, group: Identity::ROOT, mask: 0 };
+    pub(crate) const BOOT: Self = Self {
+        user: Identity::ROOT, group: Identity::ROOT, mask: 0,
+        groups: [0; NGROUPS_MAX], group_count: 0,
+    };
 
     pub(crate) fn privileged(&self) -> bool {
         self.user.effective == 0
@@ -73,21 +78,28 @@ impl Credentials {
         self.group.saved = self.group.effective;
     }
 
-    pub(crate) fn permits(&self, file: FileAccess, rights: u32) -> Result<(), u32> {
-        if self.privileged() {
-            if rights & EXECUTE == 0 || file.mode & S_IFMT == S_IFDIR || file.mode & 0o111 != 0 {
-                return Ok(());
-            }
-            return Err(EACCES);
+    pub(crate) fn supplementary_groups(&self) -> &[u32] {
+        &self.groups[..self.group_count]
+    }
+
+    pub(crate) fn set_groups(&mut self, groups: &[u32]) -> Result<(), u32> {
+        if !self.privileged() {
+            return Err(EPERM);
         }
-        let shift = if self.user.effective == file.uid {
-            6
-        } else if self.group.effective == file.gid {
-            3
-        } else {
-            0
-        };
-        if (file.mode >> shift) & rights == rights { Ok(()) } else { Err(EACCES) }
+        if groups.len() > NGROUPS_MAX || groups.contains(&u32::MAX) {
+            return Err(EINVAL);
+        }
+        self.groups[..groups.len()].copy_from_slice(groups);
+        self.group_count = groups.len();
+        Ok(())
+    }
+
+    pub(crate) fn effective(&self) -> AccessSubject<'_> {
+        AccessSubject { uid: self.user.effective, gid: self.group.effective, groups: self.supplementary_groups() }
+    }
+
+    pub(crate) fn real(&self) -> AccessSubject<'_> {
+        AccessSubject { uid: self.user.real, gid: self.group.real, groups: self.supplementary_groups() }
     }
 
     pub(crate) fn owns(&self, file: FileAccess) -> bool {
@@ -95,11 +107,22 @@ impl Credentials {
     }
 
     pub(crate) fn permits_entry_change(&self, parent: FileAccess, entry: Option<FileAccess>) -> Result<(), u32> {
-        self.permits(parent, WRITE)?;
+        self.effective().permits(parent, WRITE)?;
         if parent.mode & S_ISVTX != 0 && !self.owns(parent) && entry.is_some_and(|file| !self.owns(file)) {
             return Err(EPERM);
         }
         Ok(())
+    }
+
+    pub(crate) fn ownership(&self, file: FileAccess, uid: u32, gid: u32) -> Result<(u32, u32), u32> {
+        let new_uid = if uid == u32::MAX { file.uid } else { uid };
+        let new_gid = if gid == u32::MAX { file.gid } else { gid };
+        if !self.privileged() && (!self.owns(file) || new_uid != file.uid
+            || (gid != u32::MAX && !self.effective().in_group(gid)))
+        {
+            return Err(EPERM);
+        }
+        Ok((new_uid, new_gid))
     }
 
     pub(crate) fn creation_access(&self, mode: u32, directory: bool) -> FileAccess {
@@ -107,6 +130,34 @@ impl Credentials {
         FileAccess {
             mode: mode & allowed & !self.mask, uid: self.user.effective, gid: self.group.effective,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AccessSubject<'a> {
+    uid: u32,
+    gid: u32,
+    groups: &'a [u32],
+}
+
+impl AccessSubject<'_> {
+    pub(crate) fn privileged(self) -> bool {
+        self.uid == 0
+    }
+
+    fn in_group(self, gid: u32) -> bool {
+        self.gid == gid || self.groups.contains(&gid)
+    }
+
+    pub(crate) fn permits(self, file: FileAccess, rights: u32) -> Result<(), u32> {
+        if self.privileged() {
+            if rights & EXECUTE == 0 || file.mode & S_IFMT == S_IFDIR || file.mode & 0o111 != 0 {
+                return Ok(());
+            }
+            return Err(EACCES);
+        }
+        let shift = if self.uid == file.uid { 6 } else if self.in_group(file.gid) { 3 } else { 0 };
+        if (file.mode >> shift) & rights == rights { Ok(()) } else { Err(EACCES) }
     }
 }
 
@@ -119,13 +170,31 @@ mod tests {
     fn mode_bits_choose_one_class_and_root_still_needs_an_execute_bit() {
         let mut credentials = Credentials::BOOT;
         let file = FileAccess { mode: S_IFREG | 0o046, uid: 12, gid: 34 };
-        assert_eq!(credentials.permits(file, EXECUTE), Err(EACCES));
-        assert_eq!(credentials.permits(FileAccess::root(S_IFDIR), EXECUTE), Ok(()));
+        assert_eq!(credentials.effective().permits(file, EXECUTE), Err(EACCES));
+        assert_eq!(credentials.effective().permits(FileAccess::root(S_IFDIR), EXECUTE), Ok(()));
         credentials.set_group(34, false).unwrap();
         credentials.set_user(12, false).unwrap();
-        assert_eq!(credentials.permits(file, READ), Err(EACCES));
-        assert_eq!(credentials.permits(FileAccess { uid: 56, ..file }, READ), Ok(()));
-        assert_eq!(credentials.permits(FileAccess { uid: 56, ..file }, WRITE), Err(EACCES));
-        assert_eq!(credentials.permits(FileAccess { uid: 56, gid: 78, ..file }, WRITE), Ok(()));
+        assert_eq!(credentials.effective().permits(file, READ), Err(EACCES));
+        assert_eq!(credentials.effective().permits(FileAccess { uid: 56, ..file }, READ), Ok(()));
+        assert_eq!(credentials.effective().permits(FileAccess { uid: 56, ..file }, WRITE), Err(EACCES));
+        assert_eq!(credentials.effective().permits(FileAccess { uid: 56, gid: 78, ..file }, WRITE), Ok(()));
+    }
+
+    #[test]
+    fn real_and_effective_group_views_share_supplementary_membership() {
+        let mut credentials = Credentials::BOOT;
+        credentials.set_group(12, false).unwrap();
+        credentials.set_group(34, true).unwrap();
+        credentials.set_groups(&[45]).unwrap();
+        credentials.set_user(56, false).unwrap();
+        let file = FileAccess { mode: S_IFREG | 0o040, uid: 1, gid: 12 };
+        assert_eq!(credentials.real().permits(file, READ), Ok(()));
+        assert_eq!(credentials.effective().permits(file, READ), Err(EACCES));
+        let file = FileAccess { gid: 34, ..file };
+        assert_eq!(credentials.real().permits(file, READ), Err(EACCES));
+        assert_eq!(credentials.effective().permits(file, READ), Ok(()));
+        let file = FileAccess { gid: 45, ..file };
+        assert_eq!(credentials.real().permits(file, READ), Ok(()));
+        assert_eq!(credentials.effective().permits(file, READ), Ok(()));
     }
 }

@@ -465,21 +465,41 @@ fn check_symlinks(root: i32) {
 
 fn check_permissions(root: i32) {
     use dcpu32_user::{
-        chmod, fchmod, fchmodat, getegid, geteuid, getgid, getuid, setegid, seteuid, setgid, setuid,
-        symlinkat, umask, EACCES, O_ACCMODE, O_SEARCH,
+        access, chmod, chown, faccessat, fchmod, fchmodat, fchown, fchownat, getegid, geteuid,
+        getgid, getgroups, getuid, lchown, lstat, setegid, seteuid, setgid, setgroups, setuid,
+        symlinkat, umask, AT_EACCESS, EACCES, F_OK, O_ACCMODE, O_SEARCH, R_OK, W_OK,
     };
+    const EINVAL: u32 = 22;
+    const EROFS: u32 = 30;
+    const KEEP: u32 = u32::MAX;
+    const SUPPLEMENTARY: [u32; 2] = [40, 51];
 
     assert_eq!((getuid(), geteuid(), getgid(), getegid()), (Ok(0), Ok(0), Ok(0), Ok(0)));
+    assert_eq!(getgroups(&mut []), Ok(0));
+    setgroups(&SUPPLEMENTARY).unwrap();
+    assert_eq!(setgroups(&[44, u32::MAX]), Err(EINVAL));
+    assert_eq!(getgroups(&mut [777]), Err(EINVAL));
+    assert_eq!(access(b"/", W_OK), Err(EROFS));
     let private = open_mode(b"private", O_CREAT | O_RDWR, 0o600).unwrap();
     setegid(22).unwrap();
     close(open_mode(b"shared", O_CREAT | O_RDWR, 0o640).unwrap()).unwrap();
     setegid(0).unwrap();
+    let group_file = open_mode(b"group-only", O_CREAT | O_RDWR, 0o040).unwrap();
+    fchown(group_file, KEEP, 40).unwrap();
+    close(group_file).unwrap();
     mkdir(b"gated", 0o755).unwrap();
     let normal = open(b"gated", O_RDONLY | O_DIRECTORY).unwrap();
     let search = open(b"gated", O_SEARCH).unwrap();
     assert_eq!(fcntl(search, F_GETFL, 0).unwrap() as u32 & O_ACCMODE, O_SEARCH);
     close(openat(normal, b"file", O_CREAT | O_RDWR, 0o644).unwrap()).unwrap();
     symlinkat(b"file", normal, b"alias").unwrap();
+    lchown(b"gated/alias", 1234, 51).unwrap();
+    fchownat(normal, b"alias", KEEP, 40, AT_SYMLINK_NOFOLLOW).unwrap();
+    chown(b"gated/alias", KEEP, 51).unwrap();
+    let alias = lstat(b"gated/alias").unwrap();
+    assert_eq!((alias.st_uid, alias.st_gid), (1234, 40));
+    let file = stat(b"gated/file").unwrap();
+    assert_eq!((file.st_uid, file.st_gid), (0, 51));
     fchmodat(root, b"gated", 0o700, 0).unwrap();
     mkdir(b"public", 0o1777).unwrap();
     close(open_mode(b"public/member", O_CREAT | O_RDWR, 0o666).unwrap()).unwrap();
@@ -492,17 +512,31 @@ fn check_permissions(root: i32) {
         setgid(22).unwrap();
         seteuid(1234).unwrap();
         assert_eq!((getuid(), geteuid(), getgid(), getegid()), (Ok(0), Ok(1234), Ok(22), Ok(22)));
+        assert_eq!(access(b"gated/file", F_OK), Ok(()));
+        assert_eq!(faccessat(root, b"gated/file", F_OK, AT_EACCESS), Err(EACCES));
+        assert_eq!(access(b"private", R_OK), Ok(()));
+        assert_eq!(faccessat(root, b"private", R_OK, AT_EACCESS), Err(EACCES));
         seteuid(0).unwrap();
         setuid(1234).unwrap();
         assert_eq!((getuid(), geteuid()), (Ok(1234), Ok(1234)));
         assert_eq!(setuid(0), Err(EPERM));
         assert_eq!(seteuid(0), Err(EPERM));
         assert_eq!(setegid(0), Err(EPERM));
+        assert_eq!(setgroups(&[]), Err(EPERM));
+        let mut groups = [777; 3];
+        assert_eq!(getgroups(&mut groups[..1]), Err(EINVAL));
+        assert_eq!(groups, [777; 3]);
+        assert_eq!(getgroups(&mut groups), Ok(2));
+        assert_eq!(groups, [40, 51, 777]);
         assert_eq!(open(b"private", O_RDONLY), Err(EACCES));
         assert_eq!(fchmod(private, 0o777), Err(EPERM));
+        assert_eq!(fchown(private, KEEP, 40), Err(EPERM));
         assert_eq!(write(private, b"ok"), Ok(2));
         close(open(b"shared", O_RDONLY).unwrap()).unwrap();
         assert_eq!(open(b"shared", O_RDWR), Err(EACCES));
+        assert_eq!(access(b"group-only", R_OK), Ok(()));
+        close(open(b"group-only", O_RDONLY).unwrap()).unwrap();
+        assert_eq!(access(b"group-only", W_OK), Err(EACCES));
 
         assert_eq!(stat(b"gated/file"), Err(EACCES));
         assert_eq!(stat(b"gated/.."), Err(EACCES));
@@ -511,6 +545,8 @@ fn check_permissions(root: i32) {
         assert_eq!(open(b"shared", O_SEARCH), Err(ENOTDIR));
         assert_eq!(fchdir(normal), Err(EACCES));
         assert_eq!(fstatat(normal, b"file", 0), Err(EACCES));
+        assert_eq!(faccessat(normal, b"file", R_OK, 0), Err(EACCES));
+        assert_eq!(faccessat(search, b"file", R_OK, 0), Ok(()));
         assert_eq!(fstatat(search, b"alias", 0), fstatat(search, b"file", 0));
         assert!(fstatat(search, b"file", 0).is_ok());
         assert_eq!(read_dir(search, &mut [DirEntry::EMPTY; 1], 0), Err(EBADF));
@@ -525,6 +561,14 @@ fn check_permissions(root: i32) {
         let own = open_mode(b"own", O_CREAT | O_EXCL | O_RDWR, 0o777).unwrap();
         let info = fstat(own).unwrap();
         assert_eq!((info.st_mode, info.st_uid, info.st_gid), (S_IFREG | 0o750, 1234, 22));
+        fchown(own, KEEP, 51).unwrap();
+        assert_eq!(fstat(own).unwrap().st_gid, 51);
+        fchown(own, KEEP, 22).unwrap();
+        assert_eq!(fstat(own).unwrap().st_gid, 22);
+        let info = fstat(own).unwrap();
+        assert_eq!(fchown(own, 1235, 22), Err(EPERM));
+        assert_eq!(fchown(own, KEEP, 0), Err(EPERM));
+        assert_eq!(fstat(own), Ok(info));
         assert_eq!(rename(b"own", b"read-only/moved"), Err(EACCES));
         assert_eq!(rename(b"own", b"public/member"), Err(EPERM));
         chmod(b"own", 0).unwrap();
@@ -543,6 +587,11 @@ fn check_permissions(root: i32) {
     }
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
     assert_eq!((geteuid(), getegid(), umask(0)), (Ok(0), Ok(0), Ok(0o027)));
+    let mut groups = [0; 2];
+    assert_eq!(getgroups(&mut groups), Ok(2));
+    assert_eq!(groups, SUPPLEMENTARY);
+    setgroups(&[]).unwrap();
+    assert_eq!(getgroups(&mut []), Ok(0));
     lseek(private, 0, SEEK_SET).unwrap();
     let mut bytes = [0; 2];
     assert_eq!(read(private, &mut bytes), Ok(2));
@@ -550,7 +599,7 @@ fn check_permissions(root: i32) {
     for fd in [private, normal, search] {
         close(fd).unwrap();
     }
-    for path in [b"private" as &[u8], b"shared", b"gated/file", b"gated/alias", b"public/member"] {
+    for path in [b"private" as &[u8], b"shared", b"group-only", b"gated/file", b"gated/alias", b"public/member"] {
         unlink(path).unwrap();
     }
     for path in [b"gated" as &[u8], b"public", b"read-only"] {

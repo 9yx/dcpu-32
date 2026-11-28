@@ -11,9 +11,10 @@ use crate::{
     stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
-    AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
-    ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE,
-    O_ACCMODE, O_CREAT, O_RDONLY, O_SEARCH, SEEK_CUR, SEEK_END, SEEK_SET,
+    AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
+    ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, EPERM, ERANGE, ESPIPE,
+    NGROUPS_MAX, O_ACCMODE, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
+    W_OK, X_OK,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 
@@ -275,6 +276,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             GETEUID => Ok(self.credentials.user.effective),
             GETGID => Ok(self.credentials.group.real),
             GETEGID => Ok(self.credentials.group.effective),
+            GETGROUPS if header == GETGROUPS => self.getgroups(caller, hi as usize),
+            SETGROUPS if header == SETGROUPS => self.setgroups(caller, hi as usize).map(|()| 0),
             op @ (SETUID | SETEUID) if header == op => {
                 self.credentials.set_user(fd, op == SETEUID).map(|()| 0)
             }
@@ -290,8 +293,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             READ => return self.read(fd, count, put, get),
             READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
             WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => self.write_buffer(caller, fd, hi as usize),
-            op @ (OPENAT | MKDIRAT | UNLINKAT | CHMODAT) if header == op => {
-                self.operate_at(caller, op, fd as i32, hi as usize)
+            op @ (OPENAT | MKDIRAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT)
+                if header == op || op == FCHOWNAT =>
+            {
+                self.operate_at(caller, header, fd as i32, hi as usize)
             }
             op @ (RENAME | LINK | RENAMEAT | LINKAT | SYMLINKAT) if header == op => {
                 self.mutate_paths(caller, op, fd as usize, hi as usize).map(|()| 0)
@@ -344,6 +349,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
             FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
             FCHMOD if header == FCHMOD => self.fchmod(fd, lo).map(|()| 0),
+            FCHOWN if header == FCHOWN => self.fchown(fd, lo, hi).map(|()| 0),
             FTRUNCATE if header == FTRUNCATE => {
                 let length = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 self.ftruncate(fd, length).map(|()| 0)
@@ -428,7 +434,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if !file.is_directory() {
                     return Err(ENOTDIR);
                 }
-                self.fs.require_access(self.credentials, file, EXECUTE)?;
+                self.fs.require_access(self.credentials.effective(), file, EXECUTE)?;
                 *self.cwd = WorkingDirectory::at(file, found.path);
                 Ok(0)
             }
@@ -473,7 +479,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.pathname.take(&base, self.fs, self.credentials, final_link)?.existing()
     }
 
-    fn operate_at(&mut self, caller: u32, op: u32, dirfd: i32, total: usize) -> Result<u32, u32> {
+    fn operate_at(&mut self, caller: u32, header: u32, dirfd: i32, total: usize) -> Result<u32, u32> {
+        let op = header & 0xffff;
         let mut message = [0; AT_PATH_HEADER + PATH_MAX - 1];
         if total == AT_PATH_HEADER {
             return Err(ENOENT);
@@ -486,22 +493,23 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let first = u32::from_le_bytes(input[..4].try_into().unwrap());
         let second = u32::from_le_bytes(input[4..AT_PATH_HEADER].try_into().unwrap());
         let path = &input[AT_PATH_HEADER..];
-        if path.contains(&0) || (!matches!(op, OPENAT | CHMODAT) && second != 0) {
+        if path.contains(&0) || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT) && second != 0) {
             return Err(EINVAL);
         }
         let base = self.path_base(dirfd, path.starts_with(b"/"))?;
+        let subject = self.credentials.effective();
         match op {
             OPENAT => {
                 pathname::validate_open_flags(first)?;
                 self.descriptors.open(first, self.files, |files| {
-                    let found = pathname::lookup(self.fs, &base, self.credentials, path, FinalLink::for_open(first))?;
+                    let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::for_open(first))?;
                     self.fs.open(found, self.credentials, first, second, || {
                         files.tmp_pins() | self.process_pins
                     })
                 })
             }
             MKDIRAT => {
-                let found = pathname::lookup(self.fs, &base, self.credentials, path, FinalLink::Entry)?;
+                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
                 self.fs.mkdir(found, self.credentials, first, || {
                     self.files.tmp_pins() | self.process_pins
                 })?;
@@ -512,16 +520,26 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if remove_dir && pathname::ends_in_dot(path) {
                     return Err(EINVAL);
                 }
-                let found = pathname::lookup(self.fs, &base, self.credentials, path, FinalLink::Entry)?;
+                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
                 self.fs.remove(found, self.credentials, remove_dir).map(|()| 0)
             }
             CHMODAT if second & !AT_SYMLINK_NOFOLLOW == 0 => {
                 let policy = if second == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
-                let node = pathname::lookup(self.fs, &base, self.credentials, path, policy)?.existing()?;
+                let node = pathname::lookup(self.fs, &base, subject, path, policy)?.existing()?;
                 if self.fs.is_symlink(node) {
                     return Err(crate::ENOTSUP);
                 }
                 self.fs.chmod(node, self.credentials, first).map(|()| 0)
+            }
+            FCHOWNAT if (header >> 16) & !AT_SYMLINK_NOFOLLOW == 0 => {
+                let policy = if header == op { FinalLink::Follow } else { FinalLink::NoFollow };
+                let node = pathname::lookup(self.fs, &base, subject, path, policy)?.existing()?;
+                self.fs.chown(node, self.credentials, first, second).map(|()| 0)
+            }
+            FACCESSAT if first & !(R_OK | W_OK | X_OK) == 0 && second & !AT_EACCESS == 0 => {
+                let subject = if second == 0 { self.credentials.real() } else { subject };
+                let node = pathname::lookup(self.fs, &base, subject, path, FinalLink::Follow)?.existing()?;
+                self.fs.probe_access(subject, node, first).map(|()| 0)
             }
             _ => Err(EINVAL),
         }
@@ -560,7 +578,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let (old, new) = paths.split_at(first);
         if op == SYMLINKAT {
             let base = self.path_base(newfd, new.starts_with(b"/"))?;
-            let target = pathname::lookup(self.fs, &base, self.credentials, new, FinalLink::Entry)?;
+            let target = pathname::lookup(self.fs, &base, self.credentials.effective(), new, FinalLink::Entry)?;
             if target.directory {
                 target.node.ok_or(ENOENT).and_then(|node| {
                     if node.is_directory() { Ok(()) } else { Err(ENOTDIR) }
@@ -576,11 +594,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let old_base = self.path_base(oldfd, old.starts_with(b"/"))?;
         let final_link = if flags == AT_SYMLINK_FOLLOW { FinalLink::Follow } else { FinalLink::Entry };
-        let source = pathname::lookup(self.fs, &old_base, self.credentials, old, final_link)?;
+        let source = pathname::lookup(self.fs, &old_base, self.credentials.effective(), old, final_link)?;
         let source_node = source.existing()?;
         let new_base = self.path_base(newfd, new.starts_with(b"/"))?;
         let missing = if rename && !source_node.is_directory() { ENOTDIR } else { ENOENT };
-        let target = pathname::lookup(self.fs, &new_base, self.credentials, new, FinalLink::Entry)?;
+        let target = pathname::lookup(self.fs, &new_base, self.credentials.effective(), new, FinalLink::Entry)?;
         if target.directory {
             match target.node {
                 Some(node) if node.is_directory() => (),
@@ -612,7 +630,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {
         let base = self.directory_at_fd(fd)?;
         if !base.search_authorized {
-            self.fs.require_access(self.credentials, base.directory.node(), EXECUTE)?;
+            self.fs.require_access(self.credentials.effective(), base.directory.node(), EXECUTE)?;
         }
         *self.cwd = base.directory;
         Ok(())
@@ -648,10 +666,55 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn fchmod(&mut self, fd: u32, mode: u32) -> Result<(), u32> {
-        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
-            return Err(crate::ENOTSUP);
-        };
-        self.fs.chmod(self.files.file(index).node, self.credentials, mode)
+        let node = self.filesystem_node(fd)?;
+        self.fs.chmod(node, self.credentials, mode)
+    }
+
+    fn fchown(&mut self, fd: u32, uid: u32, gid: u32) -> Result<(), u32> {
+        let node = self.filesystem_node(fd)?;
+        self.fs.chown(node, self.credentials, uid, gid)
+    }
+
+    fn filesystem_node(&mut self, fd: u32) -> Result<Node, u32> {
+        match self.descriptors.get(fd)? {
+            OpenFile::Filesystem(index) => Ok(self.files.file(index).node),
+            _ => Err(crate::ENOTSUP),
+        }
+    }
+
+    fn getgroups(&self, caller: u32, capacity: usize) -> Result<u32, u32> {
+        let groups = self.credentials.supplementary_groups();
+        if capacity != 0 {
+            if !capacity.is_multiple_of(4) || capacity / 4 < groups.len() {
+                return Err(EINVAL);
+            }
+            if !groups.is_empty() {
+                let mut bytes = [0; NGROUPS_MAX * 4];
+                for (word, id) in bytes.chunks_exact_mut(4).zip(groups) {
+                    word.copy_from_slice(&id.to_le_bytes());
+                }
+                (self.copy_caller)(caller, &bytes[..groups.len() * 4])?;
+            }
+        }
+        Ok(groups.len() as u32)
+    }
+
+    fn setgroups(&mut self, caller: u32, size: usize) -> Result<(), u32> {
+        if !self.credentials.privileged() {
+            return Err(EPERM);
+        }
+        if !size.is_multiple_of(4) || size > NGROUPS_MAX * 4 {
+            return Err(EINVAL);
+        }
+        let mut groups = [0; NGROUPS_MAX];
+        let mut bytes = [0; NGROUPS_MAX * 4];
+        if size != 0 {
+            (self.copy_input)(caller, &mut bytes[..size])?;
+            for (id, word) in groups.iter_mut().zip(bytes[..size].chunks_exact(4)) {
+                *id = u32::from_le_bytes(word.try_into().unwrap());
+            }
+        }
+        self.credentials.set_groups(&groups[..size / 4])
     }
 
     fn getcwd(&mut self, caller: u32, size: usize) -> Result<u32, u32> {

@@ -84,7 +84,7 @@ impl ExecTransfer {
         if file.is_directory() {
             return Err(EISDIR);
         }
-        fs.require_access(credentials, file, EXECUTE)?;
+        fs.require_access(credentials.effective(), file, EXECUTE)?;
         if fs.stat(file).st_size > EXEC_IMAGE_MAX as i64 {
             return Err(ENOEXEC);
         }
@@ -123,7 +123,7 @@ impl ExecTransfer {
         {
             return Err(EINVAL);
         }
-        fs.require_access(credentials, file, EXECUTE)?;
+        fs.require_access(credentials.effective(), file, EXECUTE)?;
         let size = fs.stat(file).st_size as usize;
         let elf = image.get_mut(..size).ok_or(ENOEXEC)?;
         if fs.read(file, 0, elf)? != elf.len() {

@@ -3,7 +3,7 @@
 
 use core::ptr::addr_of_mut;
 use dcpu32_user::{
-    chdir, close, dup2, execve, exit, fcntl, fork, open, pipe, read, setegid, seteuid, setgid,
+    chdir, close, dup2, execve, exit, fcntl, fork, open, pipe, read, setegid, seteuid, setgid, setgroups,
     waitpid, write, FD_CLOEXEC, FD_CLOFORK, F_SETFD, O_RDONLY,
 };
 
@@ -37,6 +37,7 @@ fn run() -> i32 {
         assert_eq!(execve(b"/noexec", &[], &[]), Err(EACCES));
         setgid(42).unwrap();
         setegid(43).unwrap();
+        setgroups(&[44, 45]).unwrap();
         seteuid(1001).unwrap();
         assert_eq!(execve(b"/owner-exec", &[], &[]), Err(EACCES));
         assert_eq!(execve(b"/malformed", &[], &[]), Err(ENOEXEC));

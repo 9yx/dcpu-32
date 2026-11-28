@@ -57,11 +57,12 @@ mod transport;
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
-    chdir, chmod, close, dup, dup2, dup3, execve, fchdir, fchmod, fchmodat, fcntl, fork, fstat,
-    fstatat, ftruncate, getcwd, getegid, geteuid, getgid, getpid, getuid, link, linkat, lseek, lstat,
-    mkdir, mkdirat, open, open_mode, openat, pipe, pipe2, read, read_dir, readlink, readlinkat,
-    rename, renameat, rmdir, setegid, seteuid, setgid, setuid, stat, symlink, symlinkat, tcgetattr,
-    tcsetattr, umask, unlink, unlinkat, write,
+    access, chdir, chmod, chown, close, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
+    fchown, fchownat, fcntl, fork, fstat, fstatat, ftruncate, getcwd, getegid, geteuid, getgid,
+    getgroups, getpid, getuid, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, open, open_mode,
+    openat, pipe, pipe2, read, read_dir, readlink, readlinkat, rename, renameat, rmdir, setegid,
+    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcgetattr, tcsetattr, umask, unlink,
+    unlinkat, write,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;
@@ -71,6 +72,13 @@ pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 pub const AT_REMOVEDIR: u32 = 0x200;
 pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
+pub const AT_EACCESS: u32 = 0x800;
+pub const F_OK: u32 = 0;
+pub const X_OK: u32 = credentials::EXECUTE;
+pub const W_OK: u32 = credentials::WRITE;
+pub const R_OK: u32 = credentials::READ;
+/// Maximum number of supplementary groups per process.
+pub const NGROUPS_MAX: usize = 8;
 pub const O_CLOEXEC: u32 = 0x80000;
 pub const O_CLOFORK: u32 = 0x1000000;
 pub const O_NONBLOCK: u32 = 0x800;

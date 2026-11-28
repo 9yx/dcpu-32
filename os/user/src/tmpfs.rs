@@ -253,10 +253,20 @@ impl<'a> TmpFs<'a> {
         self.inode(node).access
     }
 
+    fn inode_mut(&mut self, node: TmpNode) -> &mut Inode {
+        if node == TmpNode::ROOT { &mut self.root } else { &mut self.nodes[node.0] }
+    }
+
     pub(crate) fn chmod(&mut self, node: TmpNode, mode: u32) {
-        let file = if node == TmpNode::ROOT { &mut self.root } else { &mut self.nodes[node.0] };
+        let file = self.inode_mut(node);
         let mask = if node.is_directory() { 0o1777 } else { 0o777 };
         file.access.mode = (file.access.mode & S_IFMT) | (mode & mask);
+    }
+
+    pub(crate) fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) {
+        let file = self.inode_mut(node);
+        file.access.uid = uid;
+        file.access.gid = gid;
     }
 
     pub(crate) fn stat(&self, node: TmpNode) -> Stat {

@@ -135,6 +135,37 @@ pub extern "C" fn setegid(gid: u32) -> c_int {
     status_result(crate::setegid(gid))
 }
 
+/// # Safety
+/// A positive capacity requires that many writable group IDs.
+#[no_mangle]
+pub unsafe extern "C" fn getgroups(capacity: c_int, groups: *mut u32) -> c_int {
+    if capacity < 0 {
+        return failure(EINVAL as c_int) as c_int;
+    }
+    if capacity != 0 && groups.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let result = unsafe { crate::client::getgroups_into(groups, capacity as usize) };
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |count| count as c_int)
+}
+
+/// # Safety
+/// A positive count requires that many readable group IDs.
+#[no_mangle]
+pub unsafe extern "C" fn setgroups(count: usize, groups: *const u32) -> c_int {
+    if count > crate::NGROUPS_MAX {
+        return failure(EINVAL as c_int) as c_int;
+    }
+    let groups = if count == 0 {
+        &[]
+    } else if groups.is_null() {
+        return failure(EFAULT) as c_int;
+    } else {
+        unsafe { slice::from_raw_parts(groups, count) }
+    };
+    status_result(crate::setgroups(groups))
+}
+
 #[no_mangle]
 pub extern "C" fn umask(mask: u32) -> u32 {
     id_result(crate::umask(mask))
@@ -158,6 +189,52 @@ pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
 pub unsafe extern "C" fn fchmodat(dirfd: c_int, path: *const c_char, mode: u32, flags: c_int) -> c_int {
     let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
         .and_then(|path| crate::fchmodat(dirfd, path, mode, flags as u32));
+    status_result(result)
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
+    unsafe { faccessat(crate::AT_FDCWD, path, mode, 0) }
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::faccessat(dirfd, path, mode as u32, flags as u32));
+    status_result(result)
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn chown(path: *const c_char, owner: u32, group: u32) -> c_int {
+    unsafe { fchownat(crate::AT_FDCWD, path, owner, group, 0) }
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn lchown(path: *const c_char, owner: u32, group: u32) -> c_int {
+    unsafe { fchownat(crate::AT_FDCWD, path, owner, group, crate::AT_SYMLINK_NOFOLLOW as c_int) }
+}
+
+#[no_mangle]
+pub extern "C" fn fchown(fd: c_int, owner: u32, group: u32) -> c_int {
+    status_result(crate::fchown(fd, owner, group))
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn fchownat(
+    dirfd: c_int, path: *const c_char, owner: u32, group: u32, flags: c_int,
+) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::fchownat(dirfd, path, owner, group, flags as u32));
     status_result(result)
 }
 

@@ -27,6 +27,29 @@ _start:
     CALL umask
     LI B, 0x3f
     BNE A, B, fail
+    LI A, 12
+    STW A, [SP+24]
+    LI A, 34
+    STW A, [SP+28]
+    LI A, 2
+    ADDI B, SP, 24
+    CALL setgroups
+    BNE A, ZERO, fail
+    LI A, 2
+    ADDI B, SP, 56
+    CALL getgroups
+    LI B, 2
+    BNE A, B, fail
+    LDW A, [SP+56]
+    LI B, 12
+    BNE A, B, fail
+    LDW A, [SP+60]
+    LI B, 34
+    BNE A, B, fail
+    SET A, ZERO
+    SET B, ZERO
+    CALL setgroups
+    BNE A, ZERO, fail
     ; Independently call fork/waitpid using C ABI registers and stack storage.
     CALL fork
     BEQ A, ZERO, child
@@ -420,6 +443,20 @@ _start:
     BNE A, ZERO, fail
     LI A, 3
     LA B, relative_symbol
+    LI C, 1234
+    LI X, 45
+    LI Y, 0x100 ; AT_SYMLINK_NOFOLLOW
+    STW Y, [SP+16]
+    CALL fchownat
+    BNE A, ZERO, fail
+    LI A, 3
+    LA B, relative_symbol
+    LI C, 4 ; R_OK
+    LI X, 0x800 ; AT_EACCESS
+    CALL faccessat
+    BNE A, ZERO, fail
+    LI A, 3
+    LA B, relative_symbol
     ADDI C, SP, 64
     LI X, 4
     CALL readlinkat
@@ -434,6 +471,12 @@ _start:
     BNE A, ZERO, fail
     LDW A, [SP+84]
     LI B, 0xa1ff ; S_IFLNK | 0777
+    BNE A, B, fail
+    LDW A, [SP+100]
+    LI B, 1234
+    BNE A, B, fail
+    LDW A, [SP+104]
+    LI B, 45
     BNE A, B, fail
     LA A, temp_symbol
     CALL unlink

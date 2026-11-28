@@ -230,6 +230,36 @@ pub fn setegid(gid: u32) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn getgroups(groups: &mut [u32]) -> Result<usize, u32> {
+    unsafe { getgroups_into(groups.as_mut_ptr(), groups.len()) }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) unsafe fn getgroups_into(groups: *mut u32, capacity: usize) -> Result<usize, u32> {
+    if capacity == 0 {
+        return Ok(call([GETGROUPS, 0, 0, 0])? as usize);
+    }
+    let limit = capacity.min(crate::NGROUPS_MAX);
+    let count = unsafe { crate::transport::call_buffer(GETGROUPS, 0, groups.cast(), limit * 4) }?;
+    if count > limit { Err(EIO) } else { Ok(count) }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn setgroups(groups: &[u32]) -> Result<(), u32> {
+    if groups.len() > crate::NGROUPS_MAX {
+        return Err(crate::EINVAL);
+    }
+    if groups.is_empty() {
+        return call([SETGROUPS, 0, 0, 0]).map(|_| ());
+    }
+    let mut bytes = [0; crate::NGROUPS_MAX * 4];
+    for (word, id) in bytes.chunks_exact_mut(4).zip(groups) {
+        word.copy_from_slice(&id.to_le_bytes());
+    }
+    crate::transport::call_read_buffer(SETGROUPS, 0, &bytes[..groups.len() * 4]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn umask(mask: u32) -> Result<u32, u32> {
     call([UMASK, mask, 0, 0])
 }
@@ -247,6 +277,39 @@ pub fn fchmod(fd: i32, mode: u32) -> Result<(), u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn fchmodat(dirfd: i32, path: &[u8], mode: u32, flags: u32) -> Result<(), u32> {
     path_at(CHMODAT, dirfd, path, mode, flags).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn access(path: &[u8], mode: u32) -> Result<(), u32> {
+    faccessat(crate::AT_FDCWD, path, mode, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn faccessat(dirfd: i32, path: &[u8], mode: u32, flags: u32) -> Result<(), u32> {
+    path_at(FACCESSAT, dirfd, path, mode, flags).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn chown(path: &[u8], uid: u32, gid: u32) -> Result<(), u32> {
+    fchownat(crate::AT_FDCWD, path, uid, gid, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn lchown(path: &[u8], uid: u32, gid: u32) -> Result<(), u32> {
+    fchownat(crate::AT_FDCWD, path, uid, gid, crate::AT_SYMLINK_NOFOLLOW)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fchown(fd: i32, uid: u32, gid: u32) -> Result<(), u32> {
+    call([FCHOWN, fd as u32, uid, gid]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fchownat(dirfd: i32, path: &[u8], uid: u32, gid: u32, flags: u32) -> Result<(), u32> {
+    if flags & !crate::AT_SYMLINK_NOFOLLOW != 0 {
+        return Err(crate::EINVAL);
+    }
+    path_at(FCHOWNAT | (flags << 16), dirfd, path, uid, gid).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]
