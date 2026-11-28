@@ -7,12 +7,16 @@ pub mod signal;
 pub const MAX_TASKS: usize = 8;
 pub const SERVER_SLOT: usize = 1;
 pub const SERVER_PID: u32 = SERVER_SLOT as u32 + 1;
+pub const ARCHIVE_SLOT: usize = 2;
+pub const ARCHIVE_PID: u32 = ARCHIVE_SLOT as u32 + 1;
 
 pub const BOOT_TASKS: u32 = 0x1000;
 /// The words are PTBR, initial EPC and initial USP in that order.
 pub type BootTask = [u32; 3];
 pub const BOOT_TASK_COUNT: u32 = BOOT_TASKS + (MAX_TASKS * core::mem::size_of::<BootTask>()) as u32;
 pub const BOOT_FREE_RAM: u32 = BOOT_TASK_COUNT + 4;
+pub const BOOT_SERVICES: u32 = BOOT_FREE_RAM + 4;
+pub const BOOT_ARCHIVE: u32 = 1;
 
 pub const FORK_CALLER: u32 = 5;
 pub const WAITPID: u32 = 6;
@@ -28,6 +32,7 @@ pub const SETPGID: u32 = 15;
 pub const GETSID: u32 = 16;
 pub const SETSID: u32 = 17;
 pub const GETPPID: u32 = 18;
+pub const CALL_EXCHANGE_BUFFER: u32 = 25;
 pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;
 pub const EXEC_ARG_MAX: usize = 4096;

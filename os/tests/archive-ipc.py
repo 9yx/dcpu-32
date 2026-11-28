@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Boot init, a POSIX-slot probe, and the isolated archive service."""
+from io import BytesIO
+from pathlib import Path
+from subprocess import run
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+
+emulator, image = sys.argv[1:]
+with TemporaryDirectory() as directory:
+    disk = Path(directory) / "files.ustar"
+    for data in (b"9P through an isolated guest\n", b"same clients and different bytes\n"):
+        with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as archive:
+            entry = tarfile.TarInfo("data")
+            entry.size = len(data)
+            archive.addfile(entry, BytesIO(data))
+        result = run(
+            [emulator, "run", image, "2000000", "--ram-mib", "16", "--disk-ro", str(disk)],
+            capture_output=True, check=True,
+        )
+        assert result.stdout == data + b"microkernel: init\nEBADF ok\narchive IPC stopped\n", result
+print("9P IPC read two disk fixtures with an outstanding POSIX call")

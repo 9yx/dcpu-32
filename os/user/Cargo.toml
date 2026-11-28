@@ -20,6 +20,18 @@ path = "src/bin/posix-server.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "archive-server"
+path = "src/bin/archive-server.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "archive-ipc-probe"
+path = "src/bin/archive-ipc-probe.rs"
+test = false
+bench = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("dcpu32"))'] }
 

@@ -7,7 +7,10 @@ mod memory;
 mod scheduler;
 
 use core::ptr;
-use dcpu32_os_abi::{BootTask, BOOT_FREE_RAM, BOOT_TASKS, BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT};
+use dcpu32_os_abi::{
+    BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_SERVICES, BOOT_TASKS,
+    BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT,
+};
 use memory::ForkMemory;
 use scheduler::{Context, Kernel};
 
@@ -24,12 +27,17 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
         return ptr::null_mut();
     }
     let entries = unsafe { ptr::read_volatile(BOOT_TASKS as *const [BootTask; MAX_TASKS]) };
+    let services = unsafe { ptr::read_volatile(BOOT_SERVICES as *const u32) };
+    let archive = services & BOOT_ARCHIVE != 0;
+    if services & !BOOT_ARCHIVE != 0 || (archive && count <= ARCHIVE_SLOT) {
+        return ptr::null_mut();
+    }
     let first_free = unsafe { ptr::read_volatile(BOOT_FREE_RAM as *const u32) };
     let ram_bytes = unsafe { BOARD_RAM_BYTES.read_volatile() };
     let memory = unsafe { &mut *ptr::addr_of_mut!(FORK_MEMORY) };
     memory.configure(first_free, ram_bytes);
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
-    kernel.start(&entries[..count]);
+    kernel.start(&entries[..count], archive);
     kernel.selected()
 }
 

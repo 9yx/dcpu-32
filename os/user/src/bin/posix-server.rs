@@ -6,7 +6,7 @@ use dcpu32_user::{
     reply_with_signal, server::Server, signal::SIGPIPE, wait_for_uart, Message, ServerEvent, EPIPE, TMPFS_BYTES,
 };
 
-#[path = "posix-server/disk.rs"]
+#[path = "platform/disk.rs"]
 mod disk;
 
 dcpu32_user::entry!(run);

@@ -1,8 +1,9 @@
-use crate::{Message, EIO};
+use crate::{Message, EINVAL, EIO};
 use dcpu32_os_abi::{
-    CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY,
+    ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
+    COPY_TO_CALLER, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
-    WAITPID,
+    IO_BUFFER_MAX, WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -36,6 +37,23 @@ pub(crate) fn call_read_buffer(op: u32, arg: u32, bytes: &[u8]) -> Result<usize,
         CALL_READ_BUFFER, SERVER_PID, [op, arg, bytes.as_ptr() as u32, bytes.len() as u32],
     );
     call_result(reply).map(|words| words[1] as usize)
+}
+
+/// Submit the request prefix and replace it with a reply in the same buffer.
+/// The boot image grants this call to the POSIX service.
+pub fn exchange_archive(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
+    if request == 0 || request > buffer.len() || buffer.len() > IO_BUFFER_MAX {
+        return Err(EINVAL);
+    }
+    let reply = invoke(
+        CALL_EXCHANGE_BUFFER, ARCHIVE_PID,
+        [request as u32, 0, buffer.as_mut_ptr() as u32, buffer.len() as u32],
+    );
+    let size = call_result(reply)?[1] as usize;
+    if size == 0 || size > buffer.len() {
+        return Err(EIO);
+    }
+    Ok(size)
 }
 
 /// This buffer remains borrowed until the kernel returns from the copy.

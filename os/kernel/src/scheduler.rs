@@ -4,9 +4,10 @@
 use core::ptr;
 use dcpu32_os_abi::signal::{REPLY_SIGNAL, SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGRETURN};
 use dcpu32_os_abi::{
-    task_slot, BootTask, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER,
-    DEFER_REPLY, EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS,
-    RECEIVE_EVENT, SERVER_PID, SERVER_SLOT as SERVER, SETPGID, SETSID, WAITPID,
+    task_slot, BootTask, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
+    CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
+    GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, SERVER_PID,
+    SERVER_SLOT as SERVER, SETPGID, SETSID, WAITPID,
 };
 
 mod process;
@@ -18,12 +19,15 @@ use signal::Signals;
 const CLIENT: usize = 0;
 const A: usize = 0;
 const B: usize = 1;
+const C: usize = 2;
 const EX: usize = 11;
 const SP: usize = 15;
 #[cfg(test)]
 const ANY_CHILD: u32 = u32::MAX;
 #[cfg(test)]
 use dcpu32_os_abi::WNOHANG;
+const EPERM: u32 = 1;
+const ESRCH: u32 = 3;
 const ECHILD: u32 = 10;
 const EAGAIN: u32 = 11;
 const EFAULT: u32 = 14;
@@ -166,7 +170,9 @@ pub struct Kernel {
     pending: [usize; MAX_TASKS],
     pending_count: usize,
     exited: [u32; MAX_TASKS],
-    reply_owner: Option<usize>,
+    // The POSIX task can wait for the archive while it owns an app's call.
+    reply_owner: [Option<usize>; MAX_TASKS],
+    archive: bool,
     prepared: Option<Prepared>,
 }
 
@@ -178,13 +184,15 @@ impl Kernel {
             pending: [0; MAX_TASKS],
             pending_count: 0,
             exited: [0; MAX_TASKS],
-            reply_owner: None,
+            reply_owner: [None; MAX_TASKS],
+            archive: false,
             prepared: None,
         }
     }
 
-    pub fn start(&mut self, entries: &[BootTask]) {
+    pub fn start(&mut self, entries: &[BootTask], archive: bool) {
         *self = Self::new();
+        self.archive = archive;
         for (slot, (task, &[root, pc, sp])) in self.tasks.iter_mut().zip(entries).enumerate() {
             *task = Task {
                 frame: Context {
@@ -195,7 +203,11 @@ impl Kernel {
                 state: State::Ready,
                 pid: slot as u32 + 1,
                 parent: 0,
-                membership: Membership::new(if slot == SERVER { SERVER_PID } else { 1 }),
+                membership: Membership::new(if slot == SERVER || (archive && slot == ARCHIVE_SLOT) {
+                    slot as u32 + 1
+                } else {
+                    1
+                }),
                 executed: false,
                 signals: Signals::EMPTY,
             };
@@ -258,11 +270,17 @@ impl Kernel {
         }
     }
 
-    fn clients_alive(&self) -> bool {
-        self.tasks
-            .iter()
-            .enumerate()
-            .any(|(slot, task)| slot != SERVER && task.alive())
+    fn is_service(&self, slot: usize) -> bool {
+        slot == SERVER || (self.archive && slot == ARCHIVE_SLOT)
+    }
+
+    fn clients_alive(&self, endpoint: usize) -> bool {
+        if endpoint == SERVER {
+            self.tasks.iter().enumerate()
+                .any(|(slot, task)| !self.is_service(slot) && task.alive())
+        } else {
+            self.tasks[SERVER].alive()
+        }
     }
 
     fn terminate(&mut self, status: u32) {
@@ -295,23 +313,51 @@ impl Kernel {
             self.tasks[dead].release();
         }
 
-        if dead == SERVER {
-            self.reply_owner = None;
-            self.pending_count = 0;
+        if dead == SERVER || self.reply_owner[SERVER] == Some(dead) {
             if let Some(Prepared::Fork(slot)) = self.prepared.take() {
                 self.tasks[slot].release();
             }
+        }
+        if dead == SERVER {
             for task in &mut self.tasks {
-                if matches!(task.state, State::Sending | State::AwaitingReply | State::DeferredReply) {
+                if task.state == State::DeferredReply {
                     task.fail();
                 }
             }
-        } else {
+        } else if !self.is_service(dead) {
             self.exited[dead] = pid;
-            match self.tasks[SERVER].state {
-                State::Receiving(true) => self.receive(true),
-                State::Receiving(false) if !self.clients_alive() => self.tasks[SERVER].fail(),
-                _ => (),
+        }
+
+        self.close_calls(dead, pid);
+        if self.tasks[SERVER].state == State::Receiving(true) && !self.is_service(dead) {
+            self.receive(SERVER, true);
+        }
+        if self.tasks[SERVER].state == State::Receiving(false) && !self.clients_alive(SERVER) {
+            self.tasks[SERVER].fail();
+        }
+        if self.archive && dead == SERVER
+            && self.tasks[ARCHIVE_SLOT].state == State::Receiving(false)
+        {
+            self.tasks[ARCHIVE_SLOT].fail();
+        }
+    }
+
+    fn close_calls(&mut self, dead: usize, pid: u32) {
+        if let Some(caller) = self.reply_owner[dead].take() {
+            self.tasks[caller].error(if dead == SERVER { 0 } else { ESRCH });
+        }
+        for owner in &mut self.reply_owner {
+            if *owner == Some(dead) {
+                *owner = None;
+            }
+        }
+        for index in (0..self.pending_count).rev() {
+            let caller = self.pending[index];
+            if caller == dead || self.tasks[caller].frame.regs[A] == pid {
+                self.remove_pending(index);
+                if caller != dead {
+                    self.tasks[caller].error(if dead == SERVER { 0 } else { ESRCH });
+                }
             }
         }
     }
@@ -324,13 +370,15 @@ impl Kernel {
     }
 
     fn transaction_owner(&mut self) -> Option<usize> {
-        let owner = self
-            .reply_owner
-            .filter(|&slot| self.tasks[slot].pid == self.tasks[SERVER].frame.regs[A]);
+        let server = self.current;
+        let owner = self.reply_owner[server].filter(|&slot| {
+            self.tasks[slot].state == State::AwaitingReply
+                && self.tasks[slot].pid == self.tasks[server].frame.regs[A]
+        });
         if owner.is_none() {
-            self.tasks[SERVER].error(EINVAL);
-        } else if self.prepared.is_some() {
-            self.tasks[SERVER].error(EAGAIN);
+            self.tasks[server].error(EINVAL);
+        } else if server == SERVER && self.prepared.is_some() {
+            self.tasks[server].error(EAGAIN);
             return None;
         }
         owner
@@ -364,9 +412,10 @@ impl Kernel {
         let Some(parent) = self.transaction_owner() else {
             return;
         };
-        // Slots 0 and 1 retain the fixed identities of init and its endpoint.
-        let free = self.tasks.iter().enumerate().skip(2).find(|(_, task)| {
-            task.state == State::Dead && task.pid <= i32::MAX as u32 - MAX_TASKS as u32
+        // Init and boot services retain their reserved slots.
+        let free = self.tasks.iter().enumerate().skip(2).find(|(slot, task)| {
+            !self.is_service(*slot) && task.state == State::Dead
+                && task.pid <= i32::MAX as u32 - MAX_TASKS as u32
         });
         let Some((slot, old)) = free else {
             self.tasks[SERVER].error(EAGAIN);
@@ -399,25 +448,25 @@ impl Kernel {
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
     }
 
-    fn deliver(&mut self, caller: usize) {
+    fn deliver(&mut self, server: usize, caller: usize) {
         let frame = &self.tasks[caller].frame;
         let mut words = frame.payload();
-        if matches!(frame.regs[EX], CALL_WRITE_BUFFER | CALL_READ_BUFFER) {
+        if matches!(frame.regs[EX], CALL_WRITE_BUFFER | CALL_READ_BUFFER | CALL_EXCHANGE_BUFFER) {
             // Retain the address exclusively in the blocked client's frame.
             words[2] = 0;
         }
-        self.tasks[SERVER]
+        self.tasks[server]
             .frame
             .complete(0, self.tasks[caller].pid, words);
-        self.tasks[SERVER].state = State::Ready;
+        self.tasks[server].state = State::Ready;
         self.tasks[caller].state = State::AwaitingReply;
-        self.reply_owner = Some(caller);
+        self.reply_owner[server] = Some(caller);
     }
 
-    fn call(&mut self, caller: usize) {
-        match self.tasks[SERVER].state {
-            State::Dead => self.tasks[caller].fail(),
-            State::Receiving(_) => self.deliver(caller),
+    fn call(&mut self, server: usize, caller: usize) {
+        match self.tasks[server].state {
+            State::Dead => self.tasks[caller].error(if server == SERVER { 0 } else { ESRCH }),
+            State::Receiving(_) => self.deliver(server, caller),
             _ => {
                 // Each queued caller is asleep, so it cannot enqueue twice.
                 self.pending[self.pending_count] = caller;
@@ -427,45 +476,63 @@ impl Kernel {
         }
     }
 
-    fn receive(&mut self, events: bool) {
-        if self.reply_owner.is_some() {
-            self.tasks[SERVER].fail();
+    fn remove_pending(&mut self, index: usize) {
+        self.pending.copy_within(index + 1..self.pending_count, index);
+        self.pending_count -= 1;
+    }
+
+    fn receive(&mut self, server: usize, events: bool) {
+        if self.reply_owner[server].is_some() {
+            self.tasks[server].fail();
             return;
         }
         if events {
             if let Some(pid) = self.exited.iter_mut().find(|pid| **pid != 0) {
                 // Endpoint zero is reserved for events from the kernel.
-                self.tasks[SERVER].frame.complete(0, 0, [core::mem::take(pid), 0, 0, 0]);
-                self.tasks[SERVER].state = State::Ready;
+                self.tasks[server].frame.complete(0, 0, [core::mem::take(pid), 0, 0, 0]);
+                self.tasks[server].state = State::Ready;
                 return;
             }
         }
-        if self.pending_count != 0 {
-            let caller = self.pending[0];
-            self.pending.copy_within(1..self.pending_count, 0);
-            self.pending_count -= 1;
-            self.deliver(caller);
-        } else if self.clients_alive() {
-            self.tasks[SERVER].state = State::Receiving(events);
+        let pid = self.tasks[server].pid;
+        if let Some(index) = self.pending[..self.pending_count]
+            .iter()
+            .position(|&caller| self.tasks[caller].frame.regs[A] == pid)
+        {
+            let caller = self.pending[index];
+            self.remove_pending(index);
+            self.deliver(server, caller);
+        } else if self.clients_alive(server) {
+            self.tasks[server].state = State::Receiving(events);
         } else {
-            self.tasks[SERVER].fail();
+            self.tasks[server].fail();
         }
     }
 
     fn reply(&mut self, pid: u32, mut words: [u32; 4], signal: Option<i32>) {
+        let server = self.current;
         let Some(slot) = task_slot(pid).filter(|&slot| self.tasks[slot].pid == pid)
         else {
-            self.tasks[SERVER].fail();
+            self.tasks[server].fail();
             return;
         };
-        let deferred = self.tasks[slot].state == State::DeferredReply;
-        if !deferred && self.reply_owner != Some(slot) {
-            self.tasks[SERVER].fail();
+        let deferred = server == SERVER && self.tasks[slot].state == State::DeferredReply;
+        let client = &self.tasks[slot];
+        if !deferred
+            && (self.reply_owner[server] != Some(slot) || client.state != State::AwaitingReply)
+        {
+            self.tasks[server].fail();
+            return;
+        }
+        if server != SERVER && words[0] == 0
+            && (client.frame.regs[EX] != 0 || words[1] != client.frame.regs[C])
+        {
+            self.tasks[server].error(EINVAL);
             return;
         }
         if let Some(signal) = signal {
             if let Err(errno) = self.tasks[slot].signals.raise(signal) {
-                self.tasks[SERVER].error(errno);
+                self.tasks[server].error(errno);
                 return;
             }
         }
@@ -475,8 +542,9 @@ impl Kernel {
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
             return;
         }
-        self.reply_owner = None;
-        match self.prepared.take() {
+        self.reply_owner[server] = None;
+        let prepared = if server == SERVER { self.prepared.take() } else { None };
+        match prepared {
             Some(Prepared::Fork(child)) => {
                 if words[0] == 0 && words[1] == self.tasks[child].pid {
                     self.tasks[child].state = State::Ready;
@@ -500,27 +568,27 @@ impl Kernel {
                 self.tasks[slot].executed = true;
                 self.tasks[slot].signals.exec();
             }
-            _ => self.tasks[slot].frame.complete(0, SERVER_PID, words),
+            _ => self.tasks[slot].frame.complete(0, self.tasks[server].pid, words),
         }
         self.tasks[slot].state = State::Ready;
-        self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+        self.tasks[server].frame.complete(0, 0, [0; 4]);
     }
 
     fn defer_reply(&mut self) {
         if let Some(slot) = self.transaction_owner() {
-            self.reply_owner = None;
+            self.reply_owner[SERVER] = None;
             self.tasks[slot].state = State::DeferredReply;
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
         }
     }
 
-    fn call_buffer(&mut self, caller: usize, start: u32, len: u32) {
+    fn call_buffer(&mut self, server: usize, caller: usize, start: u32, len: u32) {
         if len == 0 || len as usize > IO_BUFFER_MAX {
             self.tasks[caller].error(EINVAL);
         } else if start.checked_add(len - 1).is_none() {
             self.tasks[caller].error(EFAULT);
         } else {
-            self.call(caller);
+            self.call(server, caller);
         }
     }
 
@@ -530,13 +598,15 @@ impl Kernel {
         let Some(caller) = self.transaction_owner() else {
             return;
         };
-        let server = &self.tasks[SERVER].frame;
+        let endpoint = self.current;
+        let server = &self.tasks[endpoint].frame;
         let client = &self.tasks[caller].frame;
         let [server_addr, len, _, _] = server.payload();
-        let [_, _, client_addr, capacity] = client.payload();
+        let [request_len, _, client_addr, capacity] = client.payload();
         let call = if to_client { CALL_WRITE_BUFFER } else { CALL_READ_BUFFER };
-        if client.regs[EX] != call || len == 0 || len > capacity {
-            self.tasks[SERVER].error(EINVAL);
+        let exchange_read = !to_client && client.regs[EX] == CALL_EXCHANGE_BUFFER && len == request_len;
+        if (!exchange_read && client.regs[EX] != call) || len == 0 || len > capacity {
+            self.tasks[endpoint].error(EINVAL);
             return;
         }
         let server_window = (server.root, server_addr);
@@ -548,11 +618,15 @@ impl Kernel {
         };
         match transfer(BufferCopy { source_root, source, destination_root, destination, len }) {
             Ok(()) => {
-                // Consume the grant once. The ordinary reply still owns the call.
-                self.tasks[caller].frame.regs[EX] = 0;
-                self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+                // Each successful copy uses one direction of the grant.
+                let caller = &mut self.tasks[caller].frame;
+                caller.regs[EX] = if exchange_read { CALL_WRITE_BUFFER } else { 0 };
+                if to_client && endpoint != SERVER {
+                    caller.regs[C] = len;
+                }
+                self.tasks[endpoint].frame.complete(0, 0, [0; 4]);
             }
-            Err(errno) => self.tasks[SERVER].error(errno),
+            Err(errno) => self.tasks[endpoint].error(errno),
         }
     }
 
@@ -565,33 +639,47 @@ impl Kernel {
         let frame = self.tasks[self.current].frame;
         match (frame.regs[EX], self.current) {
             (0, _) => self.terminate((frame.regs[A] & 255) << 8),
-            (1, caller) if caller != SERVER && frame.regs[A] == SERVER_PID => self.call(caller),
-            (CALL_WRITE_BUFFER | CALL_READ_BUFFER, caller) if caller != SERVER && frame.regs[A] == SERVER_PID => {
-                let [_, _, start, len] = frame.payload();
-                self.call_buffer(caller, start, len);
+            (1, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
+                self.call(SERVER, caller)
             }
-            (2, SERVER) => self.receive(false),
-            (RECEIVE_EVENT, SERVER) => self.receive(true),
-            (3, SERVER) => self.reply(frame.regs[A], frame.payload(), None),
+            (CALL_WRITE_BUFFER | CALL_READ_BUFFER, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
+                let [_, _, start, len] = frame.payload();
+                self.call_buffer(SERVER, caller, start, len);
+            }
+            (CALL_EXCHANGE_BUFFER, caller) => {
+                let [request, _, start, capacity] = frame.payload();
+                if caller != SERVER || frame.regs[A] != ARCHIVE_PID {
+                    self.tasks[caller].error(EPERM);
+                } else if !self.archive {
+                    self.tasks[caller].error(ESRCH);
+                } else if request == 0 || request > capacity {
+                    self.tasks[caller].error(EINVAL);
+                } else {
+                    self.call_buffer(ARCHIVE_SLOT, caller, start, capacity);
+                }
+            }
+            (2, receiver) if self.is_service(receiver) => self.receive(receiver, false),
+            (RECEIVE_EVENT, SERVER) => self.receive(SERVER, true),
+            (3, receiver) if self.is_service(receiver) => self.reply(frame.regs[A], frame.payload(), None),
             (REPLY_SIGNAL, SERVER) => {
                 let mut words = frame.payload();
                 let signal = core::mem::take(&mut words[3]) as i32;
                 self.reply(frame.regs[A], words, Some(signal));
             }
             (DEFER_REPLY, SERVER) => self.defer_reply(),
-            (4, SERVER) if self.reply_owner.is_some() => {
+            (4, SERVER) if self.reply_owner[SERVER].is_some() => {
                 self.tasks[SERVER].state = State::WaitingForUart;
             }
             (FORK_CALLER, SERVER) => self.fork_caller(copy),
             (EXEC_CALLER, SERVER) => self.exec_caller(exec),
-            (op @ (COPY_TO_CALLER | COPY_FROM_CALLER), SERVER) => {
+            (op @ (COPY_TO_CALLER | COPY_FROM_CALLER), server) if self.is_service(server) => {
                 self.copy_client_buffer(op == COPY_TO_CALLER, transfer)
             }
-            (WAITPID, caller) if caller != SERVER => self.waitpid(frame.regs[A] as i32, frame.regs[B]),
-            (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if caller != SERVER => {
+            (WAITPID, caller) if !self.is_service(caller) => self.waitpid(frame.regs[A] as i32, frame.regs[B]),
+            (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if !self.is_service(caller) => {
                 self.process_call(op, frame.regs[A], frame.regs[B]);
             }
-            (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGRAISE | SIGRETURN), caller) if caller != SERVER => {
+            (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGRAISE | SIGRETURN), caller) if !self.is_service(caller) => {
                 self.signal_call(op, frame.regs[A], frame.payload());
             }
             _ => self.tasks[self.current].fail(),
@@ -604,7 +692,7 @@ mod tests {
 
     fn boot() -> Kernel {
         let mut kernel = Kernel::new();
-        kernel.start(&[[0x2000, 0x400000, 0x7000], [0x3000, 0x400000, 0x8000]]);
+        kernel.start(&[[0x2000, 0x400000, 0x7000], [0x3000, 0x400000, 0x8000]], false);
         kernel
     }
 
@@ -622,14 +710,99 @@ mod tests {
     }
 
     fn boot_four() -> Kernel {
+        boot_four_with_archive(false)
+    }
+
+    fn boot_four_with_archive(archive: bool) -> Kernel {
         let mut kernel = boot();
         kernel.start(&[
             [0x2000, 0x400000, 0x7000],
             [0x3000, 0x400000, 0x8000],
             [0x4000, 0x400000, 0x9000],
             [0x5000, 0x400000, 0xa000],
-        ]);
+        ], archive);
         kernel
+    }
+
+    #[test]
+    fn archive_exchange_keeps_outer_reply_and_hides_its_grant() {
+        let mut kernel = boot_four_with_archive(true);
+        let exchange = [17, 0, 0x60000, 128];
+        run(&mut kernel, CLIENT, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, exchange);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EPERM);
+        run(&mut kernel, CLIENT, CALL_WRITE_BUFFER, SERVER_PID, [42, 5, 0x50000, 16]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, 3, 1, SERVER_PID, [4; 4]);
+        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, exchange);
+        run(&mut kernel, ARCHIVE_SLOT, 2, 0, [0; 4]);
+        assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload(), [17, 0, 0, 128]);
+        assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.regs[A], SERVER_PID);
+        assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
+        assert_eq!(kernel.reply_owner[ARCHIVE_SLOT], Some(SERVER));
+
+        for (op, pid, words) in [
+            (COPY_TO_CALLER, 1, [0x70000, 1, 0, 0]),
+            (COPY_TO_CALLER, SERVER_PID, [0x70000, 1, 0, 0]),
+            (COPY_FROM_CALLER, SERVER_PID, [0x70000, 18, 0, 0]),
+            (3, 1, [0; 4]),
+        ] {
+            run(&mut kernel, ARCHIVE_SLOT, op, pid, words);
+            assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.regs[EX], u32::MAX);
+        }
+
+        for (op, expected) in [
+            (COPY_FROM_CALLER, BufferCopy {
+                source_root: 0x3000, source: 0x60000, destination_root: 0x4000, destination: 0x70000, len: 17,
+            }),
+            (COPY_TO_CALLER, BufferCopy {
+                source_root: 0x4000, source: 0x70000, destination_root: 0x3000, destination: 0x60000, len: 64,
+            }),
+        ] {
+            kernel.current = ARCHIVE_SLOT;
+            let mut frame = kernel.tasks[ARCHIVE_SLOT].frame;
+            frame.complete(op, SERVER_PID, [0x70000, expected.len, 0, 0]);
+            kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |copy| {
+                assert_eq!(copy, expected);
+                Ok(())
+            });
+            assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.regs[EX], 0);
+            run(&mut kernel, ARCHIVE_SLOT, op, SERVER_PID, [0x70000, expected.len, 0, 0]);
+            assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.regs[EX], u32::MAX);
+        }
+        run(&mut kernel, ARCHIVE_SLOT, 3, SERVER_PID, [0, 65, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].state, State::AwaitingReply);
+        run(&mut kernel, ARCHIVE_SLOT, 3, SERVER_PID, [0, 64, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, 64, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].state, State::AwaitingReply);
+        run(&mut kernel, SERVER, 3, 1, [0; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[A], 4);
+    }
+
+    #[test]
+    fn archive_death_releases_only_its_queued_or_delivered_call() {
+        for delivered in [false, true] {
+            let mut kernel = boot_four_with_archive(true);
+            run(&mut kernel, CLIENT, 1, SERVER_PID, [1; 4]);
+            run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+            run(&mut kernel, 3, 1, SERVER_PID, [4; 4]);
+            let exchange = [20, 0, 0x8000, 64];
+            run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, exchange);
+            if delivered {
+                run(&mut kernel, ARCHIVE_SLOT, 2, 0, [0; 4]);
+            }
+            run(&mut kernel, ARCHIVE_SLOT, 0, 0, [0; 4]);
+            assert_eq!(kernel.tasks[SERVER].state, State::Ready);
+            assert_eq!(kernel.tasks[SERVER].frame.payload()[0], ESRCH);
+            assert_eq!(kernel.tasks[CLIENT].state, State::AwaitingReply);
+            run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, exchange);
+            assert_eq!(kernel.tasks[SERVER].frame.payload()[0], ESRCH);
+            run(&mut kernel, SERVER, 3, 1, [0; 4]);
+            run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+            assert_eq!(kernel.tasks[SERVER].frame.regs[A], 4);
+            run(&mut kernel, SERVER, FORK_CALLER, 4, [0; 4]);
+            assert_eq!(kernel.tasks[SERVER].frame.payload()[0], 5);
+        }
     }
 
     #[test]
@@ -666,7 +839,7 @@ mod tests {
         assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
         syscall(&mut kernel, 3, 3, [0; 4]); // cannot reply to a queued client
         assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
-        assert_eq!(kernel.reply_owner, Some(0));
+        assert_eq!(kernel.reply_owner[SERVER], Some(0));
         syscall(&mut kernel, 3, 1, [1; 4]);
 
         for pid in [3, 4] {
@@ -678,7 +851,7 @@ mod tests {
             syscall(&mut kernel, 3, pid, [pid; 4]);
         }
         assert_eq!(kernel.pending_count, 0);
-        assert_eq!(kernel.reply_owner, None);
+        assert_eq!(kernel.reply_owner[SERVER], None);
     }
 
     #[test]
@@ -703,10 +876,10 @@ mod tests {
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         run(&mut kernel, SERVER, DEFER_REPLY, 3, [0; 4]);
         assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
-        assert_eq!(kernel.reply_owner, Some(CLIENT));
+        assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
         run(&mut kernel, SERVER, DEFER_REPLY, 1, [0; 4]);
         assert_eq!(kernel.tasks[CLIENT].state, State::DeferredReply);
-        assert_eq!(kernel.reply_owner, None);
+        assert_eq!(kernel.reply_owner[SERVER], None);
 
         run(&mut kernel, 2, 1, SERVER_PID, [3; 4]);
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
@@ -716,7 +889,7 @@ mod tests {
         run(&mut kernel, SERVER, 3, 1, [7; 4]);
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [7; 4]);
         assert_eq!(kernel.tasks[CLIENT].state, State::Ready);
-        assert_eq!(kernel.reply_owner, Some(2));
+        assert_eq!(kernel.reply_owner[SERVER], Some(2));
         run(&mut kernel, SERVER, DEFER_REPLY, 3, [0; 4]);
         run(&mut kernel, SERVER, 0, 0, [0; 4]);
         assert_eq!(kernel.tasks[2].state, State::Ready);
@@ -731,7 +904,7 @@ mod tests {
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         assert_eq!(kernel.tasks[SERVER].frame.regs[A], 0);
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [3, 0, 0, 0]);
-        assert_eq!(kernel.reply_owner, None);
+        assert_eq!(kernel.reply_owner[SERVER], None);
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         assert_eq!(kernel.tasks[SERVER].frame.regs[A], 1);
         run(&mut kernel, SERVER, 3, 1, [0; 4]);

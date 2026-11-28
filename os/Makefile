@@ -42,6 +42,8 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin
 	cargo test --locked --target-dir "$(OUT)" --workspace
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
 	python3 tests/boot.py "$(EMU)" "$(OUT)/system.bin" "$(OUT)/isolation.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/archive-ipc-probe" "$(OUT)/archive-ipc.bin" --archive "$(BINS)/archive-server"
+	python3 tests/archive-ipc.py "$(EMU)" "$(OUT)/archive-ipc.bin"
 	python3 tests/preemption.py "$(EMU)" "$(OUT)/system.bin"
 	LLVM_CONFIG="$(LLVM_CONFIG)" GUEST_RUSTC="$(GUEST_RUSTC)" OUT="$(OUT)" user/tests/check-c-abi.sh
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/read-probe" "$(BINS)/posix-server" "$(OUT)/console-read.bin"

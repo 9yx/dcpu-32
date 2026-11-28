@@ -1,6 +1,6 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
-use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL, SERVER};
+use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL};
 use dcpu32_os_abi::{GETPGID, GETPPID, GETSID, SETPGID, SETSID, WNOHANG};
 
 const EPERM: u32 = 1;
@@ -52,7 +52,7 @@ fn listed(task: &Task) -> bool {
 impl Kernel {
     fn process_slot(&self, pid: u32) -> Option<usize> {
         task_slot(pid).filter(|&slot| {
-            slot != SERVER && self.tasks[slot].pid == pid && listed(&self.tasks[slot])
+            !self.is_service(slot) && self.tasks[slot].pid == pid && listed(&self.tasks[slot])
         })
     }
 

@@ -1,4 +1,4 @@
-//! DCPU-32 PIO adapter. The board completes each sector transfer synchronously.
+//! DCPU-32 PIO block adapter. The board completes sector transfers synchronously.
 use dcpu32_user::archive::BlockDevice;
 
 const DISK: usize = 0xffff_3000;

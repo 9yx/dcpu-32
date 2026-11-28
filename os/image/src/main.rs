@@ -6,7 +6,10 @@ use dcpu32_adapters::{
     user::PROGRAM_BASE,
 };
 use dcpu32_application::boot::{populate, BootMemory, Region};
-use dcpu32_os_abi::{BootTask, BOOT_FREE_RAM, BOOT_TASKS, BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT};
+use dcpu32_os_abi::{
+    BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_SERVICES, BOOT_TASKS,
+    BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT,
+};
 use std::{env, fs, process::ExitCode};
 
 const MIN_RAM: u32 = 16 << 20;
@@ -23,22 +26,24 @@ fn layout<'a>(file: &'a [u8]) -> Result<Layout<'a>, String> {
 
 #[cfg(test)]
 fn build(kernel: &[u8], client: &[u8], server: &[u8]) -> Result<Vec<u8>, String> {
-    build_with_clients(kernel, client, server, &[])
+    build_with_clients(kernel, client, server, None, &[])
 }
 
 fn build_with_clients(
     kernel: &[u8],
     client: &[u8],
     server: &[u8],
+    archive: Option<&[u8]>,
     extra_clients: &[Vec<u8>],
 ) -> Result<Vec<u8>, String> {
-    let count = extra_clients.len() + 2;
+    let count = extra_clients.len() + 2 + usize::from(archive.is_some());
     if count > MAX_TASKS {
-        return Err(format!("image supports at most {} client programs", MAX_TASKS - 1));
+        return Err(format!("image supports at most {MAX_TASKS} boot tasks"));
     }
     let kernel = layout(kernel).map_err(|e| format!("kernel: {e}"))?;
     let client = layout(client).map_err(|e| format!("client: {e}"))?;
     let server = layout(server).map_err(|e| format!("server: {e}"))?;
+    let isolated_archive = archive.is_some();
     let mut high_water = PROGRAM_BASE;
     for segment in kernel.segments() {
         // The reset trampoline, descriptors and kernel trap stack live below
@@ -64,11 +69,17 @@ fn build_with_clients(
     let extra = extra_clients.iter().map(|file| layout(file));
     for (slot, process) in [Ok(client), Ok(server)]
         .into_iter()
+        .chain(archive.map(layout))
         .chain(extra)
         .enumerate()
     {
         let process = process.map_err(|error| format!("task {}: {error}", slot + 1))?;
-        let devices: &[_] = if slot == SERVER_SLOT { &[UART, DISK] } else { &[] };
+        let devices: &[_] = match (slot, isolated_archive) {
+            (SERVER_SLOT, false) => &[UART, DISK],
+            (SERVER_SLOT, true) => &[UART],
+            (ARCHIVE_SLOT, true) => &[DISK],
+            _ => &[],
+        };
         let code = process.segments().iter().map(|s| Region {
             address: s.va,
             size: s.mem_len,
@@ -91,6 +102,8 @@ fn build_with_clients(
     }
     board.load_ram(BOOT_TASK_COUNT, &(count as u32).to_le_bytes())?;
     board.load_ram(BOOT_FREE_RAM, &free.to_le_bytes())?;
+    let services = if isolated_archive { BOOT_ARCHIVE } else { 0 };
+    board.load_ram(BOOT_SERVICES, &services.to_le_bytes())?;
     let mut image = board.into_ram();
     image.truncate(free as usize);
     Ok(image)
@@ -99,14 +112,19 @@ fn build_with_clients(
 fn run() -> Result<(), String> {
     let paths: Vec<_> = env::args_os().skip(1).collect();
     let [kernel, client, server, output, additional @ ..] = paths.as_slice() else {
-        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin [CLIENT.elf ...]".into());
+        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin [--archive ARCHIVE.elf] [CLIENT.elf ...]".into());
     };
-    if additional.len() + 2 > MAX_TASKS {
-        return Err(format!("image supports at most {} client programs", MAX_TASKS - 1));
-    }
     let read = |path| fs::read(path).map_err(|e| format!("{path:?}: {e}"));
+    let (archive, additional) = match additional {
+        [flag, archive, clients @ ..] if flag == "--archive" => (Some(read(archive)?), clients),
+        [flag] if flag == "--archive" => return Err("--archive requires an ELF path".into()),
+        clients => (None, clients),
+    };
+    if additional.len() + 2 + usize::from(archive.is_some()) > MAX_TASKS {
+        return Err(format!("image supports at most {MAX_TASKS} boot tasks"));
+    }
     let additional = additional.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-    let image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, &additional)?;
+    let image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, archive.as_deref(), &additional)?;
     fs::write(output, image).map_err(|e| format!("{output:?}: {e}"))
 }
 
@@ -159,7 +177,7 @@ mod tests {
         let kernel = example(PROGRAM_BASE, b"boot", PAGE);
         let client = example(PROGRAM_BASE, b"user", PAGE * 2);
         let server = example(PROGRAM_BASE, b"uart", PAGE);
-        let image = build_with_clients(&kernel, &client, &server, &[client.clone()]).unwrap();
+        let image = build_with_clients(&kernel, &client, &server, None, &[client.clone()]).unwrap();
         assert!(image.len() < MIN_RAM as usize);
         assert_eq!(word(&image, BOOT_FREE_RAM) as usize, image.len());
         assert_eq!(word(&image, BOOT_FREE_RAM) % PAGE, 0);
@@ -198,6 +216,18 @@ mod tests {
             assert_eq!(word(&image, BOOT_TASKS + slot + 8), USER_STACK);
             assert_eq!(pte(&image, root, BOOT_TASKS), 0);
             assert_eq!(pte(&image, root, 0x300000), 0);
+        }
+    }
+
+    #[test]
+    fn archive_profile_moves_disk_to_its_service_task() {
+        let elf = example(PROGRAM_BASE, b"test", PAGE);
+        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), &[elf.clone()]).unwrap();
+        assert_eq!(word(&image, BOOT_SERVICES), BOOT_ARCHIVE);
+        assert_eq!(word(&image, BOOT_TASK_COUNT), 4);
+        for (slot, devices) in [(0, (0, 0)), (1, (UART | 0x17, 0)), (2, (0, DISK | 0x17)), (3, (0, 0))] {
+            let root = word(&image, BOOT_TASKS + 12 * slot);
+            assert_eq!((pte(&image, root, UART), pte(&image, root, DISK)), devices);
         }
     }
 
