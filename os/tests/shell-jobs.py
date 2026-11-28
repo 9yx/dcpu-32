@@ -313,6 +313,25 @@ def loop_input(master):
     assert b"\r\n/\r\n$ " in completed, completed
 
 
+def case_input(master):
+    os.write(master, b"case x in\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"x) pwd\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"esac\n")
+    selected = prompt(master)
+    assert b"\r\n/\r\n$ " in selected, selected
+
+    os.write(master, b"case x in\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"x) pwd >/tmp/case-cancelled;;\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"\x03")
+    prompt(master)
+    absent = command_at_prompt(master, b"cat /tmp/case-cancelled")
+    assert b"cat: /tmp/case-cancelled:" in absent, absent
+
+
 def background_script_input(master):
     os.write(master, b"sh -s\n")
     receive(master, lambda data: b"sh -s\r\n" in data)
@@ -363,6 +382,7 @@ def run(image, archive, check_fork_failure):
                 multiline_input(master)
                 conditional_input(master)
                 loop_input(master)
+                case_input(master)
                 background_script_input(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
@@ -431,4 +451,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input, if and loop interruption passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input, if, loop interruption and case passed")

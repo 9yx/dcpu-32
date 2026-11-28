@@ -151,6 +151,11 @@ exit 0; missing
              b"2 /tmp/37\nshell status 0\n"),
             ("command", b"pwd; if :; then pwd; else cat | ; fi\n",
              b"sh: syntax error\nshell status 2\n"),
+            ("command", b"pwd; case y in y) pwd;; n) cat | ;; esac\n",
+             b"sh: syntax error\nshell status 2\n"),
+            ("command", b"case y in y) pwd;;\n",
+             b"sh: syntax error: unexpected end of input\nshell status 2\n"),
+            ("command", b"case y in y) exit 48;; esac; pwd\n", b"shell status 48\n"),
             ("command", b"pwd; while test ''; do cat | ; done\n",
              b"sh: syntax error\nshell status 2\n"),
             ("command", b"until :; do pwd\n",
@@ -338,7 +343,38 @@ while :; do break | cat; break & wait $!; pwd; break; done
 while :; do cat; break; done </sample | wc -c
 while :; do :; break; done >/tmp/loop & wait $!; wc -c /tmp/loop
 """
-            disk(volume, programs, files | {"predicates": predicates, "branches": branches, "loops": loops},
+            patterns = br"""
+case $! in '') pwd;; esac
+case abc9 in xx|ab?[[:digit:]]) pwd;; *) missing;; esac
+case foobar in f*o*b?r) pwd;; esac
+case 'literal*' in literal\*) pwd;; *) missing;; esac
+case * in '*') pwd;; esac
+case '[' in [) pwd;; esac
+case ] in []]) pwd;; esac
+case - in [a\-z]) pwd;; esac
+case z in [!0-9]) pwd;; esac
+case esac in x|esac) pwd;; esac
+case esac in (esac) pwd;; esac
+case title in
+    title) cd /tools; test '' ;&
+    not-matching) test "$?" -eq 1 && pwd ;;
+    *) missing ;;
+esac
+pwd
+case x in x) test '' ;& y) ;; esac
+test "$?" -eq 0 && pwd
+case no-match in unmatched) missing;; esac && pwd
+case empty in esac && pwd
+sh -c 'exit 37'
+case $? in 37) pwd; esac
+case x in x) cd /; pwd;; esac >/tmp/case-result
+cat /tmp/case-result
+case x in x) cat /sample;; esac | wc -c
+while :; do case y in y) break;; esac; missing; done
+case a in a) if :; then while :; do case b in b) cat /sample | wc -c;; esac; break; done; fi esac
+"""
+            disk(volume, programs, files | {"predicates": predicates, "branches": branches,
+                                            "loops": loops, "patterns": patterns},
                  links=(("sample-link", "sample"), ("dangling", "missing")), private=b"secret")
             events = temp / "uart.events"
             commands = b"sh /predicates\nexit\n"
@@ -362,4 +398,11 @@ while :; do :; break; done >/tmp/loop & wait $!; wc -c /tmp/loop
             for image in shell_images:
                 expect(run(image, volume, 90_000_000, "--events", events), expected)
             print("POSIX loops passed with body status, nested break and continue, pipeline and background isolation")
+            commands = b"sh /patterns\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /patterns\n" + b"/\n" * 11 + b"/tools\n" * 6
+                        + b"/\n12\n12\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 90_000_000, "--events", events), expected)
+            print("POSIX case passed with quoted patterns, status, fall-through, nesting and pipelines")
         print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

@@ -4,7 +4,7 @@ use super::directory::{self, Directories};
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::redirection::{self, SavedDescriptors};
-use super::{syntax::{CommandList, Compound, Link, LoopLists, MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
+use super::{syntax::{CaseArms, CommandList, Compound, Link, LoopLists, MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
@@ -295,6 +295,7 @@ impl Shell<'_> {
                 self.loop_depth -= 1;
                 return result;
             }
+            Compound::Case(case) => return self.run_case(case, interactive),
         };
         while let Some(branch) = branches.next()? {
             if let Some(condition) = branch.condition {
@@ -309,6 +310,29 @@ impl Shell<'_> {
             return self.run_list(branch.consequent, interactive);
         }
         self.status = 0;
+        Ok(Flow::Continue)
+    }
+
+    #[inline(never)]
+    fn run_case(&mut self, mut case: CaseArms<'_>, interactive: bool) -> Result<Flow, Error> {
+        let mut selected = case.select(self.status, self.last_background)?;
+        let mut result = 0;
+        while let Some(arm) = selected {
+            result = if arm.body.is_empty() {
+                0
+            } else {
+                let flow = self.run_list(arm.body, interactive)?;
+                if flow != Flow::Continue {
+                    return Ok(flow);
+                }
+                self.status
+            };
+            if !arm.fall_through {
+                break;
+            }
+            selected = case.next()?;
+        }
+        self.status = result;
         Ok(Flow::Continue)
     }
 

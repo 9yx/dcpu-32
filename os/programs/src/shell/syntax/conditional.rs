@@ -1,5 +1,5 @@
 //! Grammar and source ranges for conditional commands and loops.
-use super::{skip_layout, Error, Pipeline};
+use super::{case::CaseArms, skip_layout, word_break, Error, Link, Pipeline};
 
 pub(super) const MAX_COMPOUND_DEPTH: u8 = 4;
 
@@ -14,11 +14,14 @@ pub(super) enum Keyword {
     Until,
     Do,
     Done,
+    Case,
+    In,
+    Esac,
 }
 
 impl Keyword {
     pub(super) fn opens_compound(self) -> bool {
-        matches!(self, Self::If | Self::While | Self::Until)
+        matches!(self, Self::If | Self::While | Self::Until | Self::Case)
     }
 
     // The caller has already positioned the lexer at the start of a word.
@@ -26,15 +29,13 @@ impl Keyword {
         let tail = &line[at..];
         let len = match tail.first()? {
             b'i' | b'f' => 2,
-            b't' | b'e' => 4,
+            b't' | b'e' | b'c' => 4,
             b'w' | b'u' => 5,
             b'd' if tail.starts_with(b"done") => 4,
             b'd' => 2,
             _ => return None,
         };
-        if tail.get(len).is_some_and(|byte| !matches!(
-            byte, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')'
-        )) {
+        if tail.get(len).is_some_and(|&byte| !word_break(byte) && !matches!(byte, b'(' | b')')) {
             return None;
         }
         let keyword = match tail.get(..len)? {
@@ -47,6 +48,9 @@ impl Keyword {
             b"until" => Self::Until,
             b"do" => Self::Do,
             b"done" => Self::Done,
+            b"case" => Self::Case,
+            b"in" => Self::In,
+            b"esac" => Self::Esac,
             _ => return None,
         };
         Some((keyword, at + len))
@@ -70,6 +74,7 @@ pub(in crate::shell) struct LoopLists<'a> {
 pub(in crate::shell) enum Compound<'a> {
     If(IfBranches<'a>),
     Loop(LoopLists<'a>),
+    Case(CaseArms<'a>),
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
@@ -80,6 +85,7 @@ impl<'a> Compound<'a> {
         match word {
             Keyword::If => Ok(Self::If(IfBranches::new(lists))),
             Keyword::While | Keyword::Until => Ok(Self::Loop(lists.loop_lists(word)?)),
+            Keyword::Case => Ok(Self::Case(CaseArms::new(lists)?)),
             _ => Err(Error::Syntax),
         }
     }
@@ -96,6 +102,11 @@ pub(super) fn end(line: &[u8], word: Keyword, at: usize, depth: u8) -> Result<us
         Keyword::While | Keyword::Until => {
             lists.loop_lists(word)?;
             Ok(lists.at)
+        }
+        Keyword::Case => {
+            let mut case = CaseArms::new(lists)?;
+            while case.next()?.is_some() {}
+            Ok(case.end())
         }
         _ => Err(Error::Syntax),
     }
@@ -131,10 +142,23 @@ impl<'a> IfBranches<'a> {
     }
 }
 
-struct Lists<'a> {
-    line: &'a [u8],
-    at: usize,
+pub(super) struct Lists<'a> {
+    pub(super) line: &'a [u8],
+    pub(super) at: usize,
     depth: u8,
+}
+
+pub(super) enum ListEnd {
+    Word(Keyword),
+    Arm { fall_through: bool },
+}
+
+fn terminator(line: &[u8]) -> Option<ListEnd> {
+    match line {
+        [b';', b';', ..] => Some(ListEnd::Arm { fall_through: false }),
+        [b';', b'&', ..] => Some(ListEnd::Arm { fall_through: true }),
+        _ => None,
+    }
 }
 
 impl<'a> Lists<'a> {
@@ -145,26 +169,53 @@ impl<'a> Lists<'a> {
     }
 
     fn take(&mut self, stops: &[Keyword]) -> Result<(&'a [u8], Keyword), Error> {
+        let (source, end) = self.scan(stops, false)?;
+        let ListEnd::Word(word) = end else { unreachable!() };
+        Ok((source, word))
+    }
+
+    pub(super) fn arm(&mut self) -> Result<(&'a [u8], ListEnd), Error> {
+        self.scan(&[Keyword::Esac], true)
+    }
+
+    fn scan(&mut self, stops: &[Keyword], case_arm: bool) -> Result<(&'a [u8], ListEnd), Error> {
         let start = self.at;
         let mut has_command = false;
-        let mut needs_command = true;
+        let mut needs_command = false;
         loop {
             self.at = skip_layout(self.line, self.at, true);
             if self.at == self.line.len() {
                 return Err(Error::Incomplete);
             }
-            if let Some((word, end)) = Keyword::at(self.line, self.at) {
-                if !word.opens_compound() {
-                    if !has_command || needs_command || !stops.contains(&word) {
+            let tail = &self.line[self.at..];
+            if case_arm {
+                if let Some(end) = terminator(tail) {
+                    if needs_command {
                         return Err(Error::Syntax);
                     }
-                    let list = &self.line[start..self.at];
+                    let list = &self.line[start..if has_command { self.at } else { start }];
+                    self.at += 2;
+                    return Ok((list, end));
+                }
+            }
+            if let Some((word, end)) = Keyword::at(self.line, self.at) {
+                if !word.opens_compound() {
+                    if (!has_command && !case_arm) || needs_command || !stops.contains(&word) {
+                        return Err(Error::Syntax);
+                    }
+                    let list = &self.line[start..if has_command { self.at } else { start }];
                     self.at = end;
-                    return Ok((list, word));
+                    return Ok((list, ListEnd::Word(word)));
                 }
             }
 
-            let boundary = Pipeline::validated_boundary(&self.line[self.at..], self.depth)?;
+            let boundary = Pipeline::validated_boundary(tail, self.depth)?;
+            if case_arm && boundary.link == Link::Sequence {
+                if let Some(end) = terminator(&tail[boundary.end..]) {
+                    self.at += boundary.end + 2;
+                    return Ok((&self.line[start..self.at - 2], end));
+                }
+            }
             self.at += boundary.next;
             has_command = true;
             needs_command = boundary.link.conditional();

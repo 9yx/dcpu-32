@@ -1,5 +1,10 @@
 //! The shell parser is independent of process and file descriptor operations.
+mod case;
 mod conditional;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod pattern;
+#[cfg(target_arch = "dcpu32")]
+pub(super) use case::CaseArms;
 
 use conditional::{Keyword, MAX_COMPOUND_DEPTH};
 #[cfg(any(target_arch = "dcpu32", test))]
@@ -415,6 +420,10 @@ struct Lexer<'a> {
     last_background: Option<i32>,
 }
 
+fn word_break(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>')
+}
+
 fn skip_layout(line: &[u8], mut at: usize, linebreak: bool) -> usize {
     loop {
         match line.get(at) {
@@ -473,6 +482,12 @@ impl Lexer<'_> {
             Some(operator @ (b'<' | b'>')) => return self.redirect(operator, fd),
             _ => (),
         }
+        self.word::<false>(data, None)
+    }
+
+    fn word<const CASE: bool>(
+        &mut self, data: &mut [u8], mut quoted_bits: Option<&mut [u8]>,
+    ) -> Result<Token, Error> {
         let start = self.used;
         let mut quote = 0;
         let mut quoted = false;
@@ -480,9 +495,11 @@ impl Lexer<'_> {
             if byte == 0 {
                 return Err(Error::Syntax);
             }
-            if quote == 0 && matches!(byte, b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>') {
+            if quote == 0 && (word_break(byte) || (CASE && matches!(byte, b'(' | b')'))) {
                 break;
             }
+            let first_output = self.used;
+            let literal = CASE && (quote != 0 || byte == b'\\');
             self.at += 1;
             match byte {
                 b'\'' | b'"' if quote == 0 => {
@@ -516,13 +533,20 @@ impl Lexer<'_> {
                     }
                 }
                 b'`' if quote != b'\'' => return Err(Error::Unsupported),
-                b'(' | b')' | b'*' | b'?' if quote == 0 => return Err(Error::Unsupported),
+                b'(' | b')' | b'*' | b'?' if quote == 0 && !CASE => return Err(Error::Unsupported),
                 // A lone '[' is an ordinary shell word, including the test
                 // command name. Bracket patterns still require globbing.
-                b'[' if quote == 0 && !matches!(self.peek(),
+                b'[' if quote == 0 && !CASE && !matches!(self.peek(),
                     None | Some(b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>'))
                     && self.line.get(self.at..) != Some(b"\\".as_slice()) => return Err(Error::Unsupported),
                 _ => self.push(data, byte)?,
+            }
+            if literal {
+                if let Some(bits) = quoted_bits.as_deref_mut() {
+                    for at in first_output..self.used {
+                        bits[at / 8] |= 1 << (at % 8);
+                    }
+                }
             }
         }
         if quote != 0 {
@@ -743,6 +767,27 @@ mod tests {
         assert_eq!(parse_list(b"until :; do done").err(), Some(Error::Syntax));
         assert_eq!(parse_list(b"while : &&\ndo pwd; done").err(), Some(Error::Syntax));
         assert_eq!(parse_list(b"while :; do if :; then pwd; done").err(), Some(Error::Syntax));
+    }
+
+    #[test]
+    fn case_selects_an_arm_and_keeps_layout_and_fall_through_separate() {
+        let source = br#"case 'a*' in (nope|a"*") pwd ;& never) :; esac >out | wc"#;
+        let pipeline = Pipeline::parse(source, 0).unwrap();
+        let Compound::Case(mut case) = Compound::parse(pipeline.compound(0, source).unwrap()).unwrap()
+            else { panic!("expected case stage"); };
+        let arm = case.select(0, None).unwrap().unwrap();
+        assert_eq!(arm.body.trim_ascii(), b"pwd");
+        assert!(arm.fall_through);
+        let arm = case.next().unwrap().unwrap();
+        assert_eq!(arm.body.trim_ascii(), b":;");
+        assert!(!arm.fall_through);
+        assert!(case.next().unwrap().is_none());
+        assert_eq!(pipeline.redirections(0).next().unwrap().operand, b"out");
+        assert!(parse_list(b"case x\nin\nx) :\nesac").is_ok());
+        assert_eq!(parse_list(b"case x in x) :;;").err(), Some(Error::Incomplete));
+        assert_eq!(parse_list(b"case x in x|\ny) :;; esac").err(), Some(Error::Syntax));
+        assert_eq!(parse_list(b"case x in x) : && ;; esac").err(), Some(Error::Syntax));
+        assert_eq!(parse_list(b"pwd;;").err(), Some(Error::Syntax));
     }
 
     #[test]
