@@ -12,6 +12,8 @@ mod directory;
 #[cfg(target_arch = "dcpu32")]
 mod foreground;
 #[cfg(any(target_arch = "dcpu32", test))]
+mod getopts;
+#[cfg(any(target_arch = "dcpu32", test))]
 #[cfg_attr(not(target_arch = "dcpu32"), allow(dead_code))]
 mod jobs;
 #[cfg(target_arch = "dcpu32")]

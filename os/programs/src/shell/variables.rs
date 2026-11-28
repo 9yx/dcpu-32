@@ -22,6 +22,13 @@ const EXPORTED: u8 = 2;
 const READONLY: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OptionCursor {
+    Next,
+    Within(usize),
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WriteError {
     Readonly,
     Limit,
@@ -68,6 +75,7 @@ pub(super) struct Edits {
     entries: [Entry; ENTRIES],
     count: usize,
     used: usize,
+    option_cursor: OptionCursor,
 }
 
 impl Edits {
@@ -77,6 +85,7 @@ impl Edits {
             entries: [Entry { start: 0, key_end: 0, end: 0, flags: 0 }; ENTRIES],
             count: 0,
             used: 0,
+            option_cursor: OptionCursor::Next,
         }
     }
 
@@ -154,6 +163,9 @@ impl Edits {
         };
         self.count += 1;
         self.used = end;
+        if name == b"OPTIND" {
+            self.option_cursor = OptionCursor::Next;
+        }
         Ok(())
     }
 }
@@ -203,6 +215,12 @@ impl<'a> View<'a> {
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn option_cursor(self) -> OptionCursor {
+        self.temporary.filter(|edits| edits.get(b"OPTIND").is_some()).or(self.edited)
+            .map_or(OptionCursor::Next, |edits| edits.option_cursor)
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
     pub(super) fn readonly_names(self) -> impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)> + 'a {
         self.records().filter(|var| var.readonly()).map(|var| (var.name(), var.value()))
     }
@@ -243,6 +261,7 @@ impl Bindings<'_> {
     #[cfg(any(target_arch = "dcpu32", test))]
     pub(super) fn child(&mut self) -> Option<Variables<'_>> {
         let Self::Write { base, edits } = self else { return None; };
+        let cursor = base.with(edits).option_cursor();
         for variable in base.edited.into_iter().flat_map(Edits::entries) {
             if edits.get(variable.name()).is_none()
                 && edits.store(variable.name(), variable.value(), variable.flags).is_err()
@@ -250,6 +269,7 @@ impl Bindings<'_> {
                 return None;
             }
         }
+        edits.option_cursor = cursor;
         Some(Variables { inherited: base.inherited, edited: &mut **edits })
     }
 
@@ -285,6 +305,7 @@ impl<'a> Variables<'a> {
     pub(super) fn new(inherited: &'a [&'a [u8]], edited: &'a mut Edits) -> Self {
         let mut vars = Self { inherited, edited };
         let _ = vars.assign(b"IFS", DEFAULT_IFS, false);
+        let _ = vars.assign(b"OPTIND", b"1", false);
         vars
     }
 
@@ -342,9 +363,60 @@ impl<'a> Variables<'a> {
         } else {
             if let Some(index) = self.edited.index(name) {
                 self.edited.remove(index);
+                if name == b"OPTIND" {
+                    self.edited.option_cursor = OptionCursor::Next;
+                }
             }
             Ok(())
         }
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn set_options<'b>(
+        &mut self, name: &'b [u8], option: &[u8], argument: Option<&[u8]>, index: &[u8], cursor: OptionCursor,
+    ) -> Result<(), (&'b [u8], WriteError)> {
+        let mut writes = [(b"OPTIND".as_slice(), Some(index)), (b"OPTARG", argument), (name, Some(option))];
+        // An output variable with the same name as a control variable is
+        // written last, without reserving space for the same name twice.
+        let count = match name {
+            b"OPTIND" => {
+                writes[0].1 = Some(option);
+                2
+            }
+            b"OPTARG" => {
+                writes[1].1 = Some(option);
+                2
+            }
+            _ => 3,
+        };
+        let view = self.view();
+        let mut flags = [0; 3];
+        let mut sizes = [(b"".as_slice(), 0); 3];
+        for (i, &(name, value)) in writes[..count].iter().enumerate() {
+            if view.is_readonly(name) {
+                return Err((name, WriteError::Readonly));
+            }
+            if value.is_some() && view.get(name).is_some_and(Variable::exported) {
+                flags[i] = EXPORTED;
+            }
+            sizes[i] = (name, name.len() + value.map_or(0, |value| 1 + value.len()));
+        }
+        if !self.edited.available(&sizes[..count]) {
+            return Err((name, WriteError::Limit));
+        }
+        // Clear the old entries first so shrinking writes release their space.
+        for &(name, _) in &writes[..count] {
+            if let Some(i) = self.edited.index(name) {
+                self.edited.remove(i);
+            }
+        }
+        for (i, &(name, value)) in writes[..count].iter().enumerate() {
+            self.edited.store(name, value, flags[i]).map_err(|error| (name, error))?;
+        }
+        if writes[0].0 != name {
+            self.edited.option_cursor = cursor;
+        }
+        Ok(())
     }
 
     #[cfg(target_arch = "dcpu32")]
@@ -374,6 +446,23 @@ impl<'a> Variables<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optind_assignment_resets_a_cluster_and_option_writes_are_atomic() {
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(&[], &mut edited);
+        vars.set_options(b"OPT", b"a", Some(b"old"), b"1", OptionCursor::Within(2)).unwrap();
+        let mut temporary = Edits::new();
+        let mut bindings = vars.writable(Some(&mut temporary));
+        assert_eq!(bindings.child().unwrap().view().option_cursor(), OptionCursor::Within(2));
+        vars.assign(b"OPTIND", b"1", false).unwrap();
+        assert_eq!(vars.view().option_cursor(), OptionCursor::Next);
+        vars.make_readonly(b"OPT", None).unwrap();
+        assert_eq!(vars.set_options(b"OPT", b"b", None, b"2", OptionCursor::Next),
+            Err((b"OPT".as_slice(), WriteError::Readonly)));
+        assert_eq!(vars.view().value(b"OPTIND"), Some(b"1".as_slice()));
+        assert_eq!(vars.view().value(b"OPTARG"), Some(b"old".as_slice()));
+    }
 
     #[test]
     fn readonly_survives_export_temporary_bindings_and_child_merge() {

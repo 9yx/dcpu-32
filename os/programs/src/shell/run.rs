@@ -782,6 +782,7 @@ impl Shell<'_> {
                 }
                 status
             }
+            b"getopts" => super::getopts::run(args, self.parameters.view(), &mut self.variables, temporary, self.name),
             b"test" | b"[" => crate::test_command::run(name, args),
             b"exit" => exit_status(b"exit", args, self.status),
             b"break" | b"continue" => return self.loop_control(name, args),
@@ -1304,7 +1305,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"read" | b"test" | b"[")
+    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"read" | b"getopts" | b"test" | b"[")
         || is_special_builtin(name)
 }
 

@@ -702,6 +702,66 @@ check-cwd --arguments "$?"
 (unset FIXED; pwd)
 check-cwd --arguments "$?"
 """
+            getopts_main = br"""
+check-cwd --arguments "$OPTIND"
+report() { check-cwd --arguments "$1" "$OPTION" "$OPTIND" "${OPTARG-unset}"; }
+set -- -abvalue -c '' -- -a tail
+while getopts ab:c: OPTION; do report "$?"; done
+getopts ab:c: OPTION
+report "$?"
+shift "$((OPTIND - 1))"
+check-cwd --arguments "$@"
+
+OPTIND=1
+getopts o: OPTION -o -- operand
+report "$?"
+getopts o: OPTION -o -- operand
+report "$?"
+
+set -- -ab
+OPTIND=1
+getopts ab OPTION
+report "$?"
+OPTIND=1
+getopts ab OPTION
+report "$?"
+(getopts ab OPTION; report "$?")
+CAPTURE=$(getopts ab OPTION; check-cwd --arguments "$OPTION")
+check-cwd --arguments "$CAPTURE" "$OPTION" "$OPTIND"
+getopts ab OPTION
+report "$?"
+
+OPTIND=1
+parse() { getopts ab OPTION -ab; }
+parse
+report "$?"
+getopts ab OPTION -ab
+report "$?"
+
+OPTIND=1
+getopts :ab: OPTION -x -b
+report "$?"
+getopts :ab: OPTION -x -b
+report "$?"
+OPTIND=1
+getopts ab: OPTION -x -b
+report "$?"
+getopts ab: OPTION -x -b
+report "$?"
+
+OPTIND=1
+getopts a OPTION - -a
+report "$?"
+readonly LOCKED=old
+OPTIND=1
+getopts a LOCKED -a
+check-cwd --arguments "$?" "$OPTIND" "$LOCKED"
+(readonly OPTARG=immutable; getopts a OPTION -a; check-cwd --arguments "$?" "$OPTIND" "$OPTARG")
+getopts b: OPTION -bactual
+report "$?"
+check-cwd --environment OPTIND OPTARG
+OPTIND=9 sh -c 'check-cwd --arguments "$OPTIND"'
+"""
             functions = br"""
 set -- caller 'tail word'
 STATE=initial
@@ -1334,6 +1394,27 @@ exit 0
             for image in shell_images:
                 expect(run(image, readonly_volume, 155_000_000, "--events", events), expected)
             print("POSIX readonly passed with declaration replay, protected writes and execution scope")
+            getopts_volume = temp / "getopts.ustar"
+            getopts_programs = {name: programs[name] for name in ("bin/sh", "bin/check-cwd")}
+            disk(getopts_volume, getopts_programs, {"getopts-main": getopts_main})
+            commands = b"sh /getopts-main\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /getopts-main\n[1]\n"
+                        b"[0]\n[a]\n[1]\n[unset]\n[0]\n[b]\n[2]\n[value]\n[0]\n[c]\n[4]\n[]\n"
+                        b"[1]\n[?]\n[5]\n[unset]\n[-a]\n[tail]\n"
+                        b"[0]\n[o]\n[3]\n[--]\n[1]\n[?]\n[3]\n[unset]\n"
+                        b"[0]\n[a]\n[1]\n[unset]\n[0]\n[a]\n[1]\n[unset]\n"
+                        b"[0]\n[b]\n[2]\n[unset]\n[[b]]\n[a]\n[1]\n[0]\n[b]\n[2]\n[unset]\n"
+                        b"[0]\n[a]\n[1]\n[unset]\n[0]\n[b]\n[2]\n[unset]\n"
+                        b"[0]\n[?]\n[2]\n[x]\n[0]\n[:]\n[3]\n[b]\n"
+                        b"/getopts-main: x: illegal option\n[0]\n[?]\n[2]\n[unset]\n"
+                        b"/getopts-main: b: option requires an argument\n[0]\n[?]\n[3]\n[unset]\n"
+                        b"[1]\n[?]\n[1]\n[unset]\ngetopts: LOCKED: readonly variable\n[2]\n[1]\n[old]\n"
+                        b"getopts: OPTARG: readonly variable\n[2]\n[1]\n[immutable]\n"
+                        b"[0]\n[b]\n[2]\n[actual]\nOPTIND=<unset>\nOPTARG=<unset>\n[1]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, getopts_volume, 155_000_000, "--events", events), expected)
+            print("POSIX getopts passed with clusters, reset, diagnostics, readonly and subshell scope")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
