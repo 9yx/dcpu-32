@@ -276,6 +276,114 @@ unsafe fn select_sets(
     }
 }
 
+#[no_mangle]
+pub extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int {
+    match crate::socket::socket(domain, kind, protocol) {
+        Ok(fd) => fd,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+unsafe fn unix_address(
+    address: *const c_void, length: c_uint,
+) -> Result<crate::socket::UnixAddress, u32> {
+    use crate::socket::{UnixAddress, ADDRESS_BYTES, AF_UNIX, UNIX_PATH_MAX};
+
+    if address.is_null() {
+        return Err(EFAULT as u32);
+    }
+    if !(2..=ADDRESS_BYTES).contains(&(length as usize)) {
+        return Err(crate::EINVAL);
+    }
+    let address = address.cast::<u8>();
+    let family = unsafe { u16::from_le_bytes([address.read(), address.add(1).read()]) };
+    if family != AF_UNIX as u16 {
+        return Err(crate::EAFNOSUPPORT);
+    }
+    let mut path = [0; UNIX_PATH_MAX];
+    for (index, byte) in path[..length as usize - 2].iter_mut().enumerate() {
+        *byte = unsafe { address.add(index + 2).read() };
+        if *byte == 0 {
+            return UnixAddress::new(&path[..index]);
+        }
+    }
+    Err(crate::EINVAL)
+}
+
+/// # Safety
+/// The address contains a readable family and NUL-terminated pathname.
+#[no_mangle]
+pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
+    status_result(unsafe { unix_address(address, length) }
+        .and_then(|address| crate::socket::bind(fd, &address)))
+}
+
+/// # Safety
+/// The address contains a readable family and NUL-terminated pathname.
+#[no_mangle]
+pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
+    status_result(unsafe { unix_address(address, length) }
+        .and_then(|address| crate::socket::connect(fd, &address)))
+}
+
+#[no_mangle]
+pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
+    status_result(crate::socket::listen(fd, backlog))
+}
+
+unsafe fn output_address(
+    address: *mut c_void, length: *mut c_uint, result: &crate::socket::UnixAddress,
+) {
+    let bytes = result.bytes();
+    let capacity = unsafe { length.read() } as usize;
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), address.cast(), bytes.len().min(capacity));
+        length.write(bytes.len() as c_uint);
+    }
+}
+
+/// # Safety
+/// With a non-null address, length points to its readable capacity and is writable.
+#[no_mangle]
+pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_uint) -> c_int {
+    if !address.is_null() && length.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::socket::accept(fd) {
+        Ok((accepted, peer)) => {
+            if !address.is_null() {
+                unsafe { output_address(address, length, &peer) };
+            }
+            accepted
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+unsafe fn get_socket_address(
+    fd: c_int, address: *mut c_void, length: *mut c_uint,
+    get: fn(c_int) -> Result<crate::socket::UnixAddress, u32>,
+) -> c_int {
+    if address.is_null() || length.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(get(fd).map(|result| unsafe { output_address(address, length, &result) }))
+}
+
+/// # Safety
+/// Address is writable through the capacity supplied by the writable length.
+#[no_mangle]
+pub unsafe extern "C" fn getsockname(fd: c_int, address: *mut c_void, length: *mut c_uint) -> c_int {
+    unsafe { get_socket_address(fd, address, length, crate::socket::getsockname) }
+}
+
+/// # Safety
+/// Address is writable through the capacity supplied by the writable length.
+#[no_mangle]
+pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *mut c_uint) -> c_int {
+    unsafe { get_socket_address(fd, address, length, crate::socket::getpeername) }
+}
+
 /// # Safety
 /// A non-null fds points to two writable C integers.
 #[no_mangle]

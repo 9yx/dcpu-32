@@ -1,7 +1,7 @@
 use crate::{
     filesystem::Node,
     pipe::{End, Pipes},
-    socket::{SHUT_RD, SHUT_RDWR, SHUT_WR}, EBADF, EINVAL, EMFILE, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
+    socket::{UnixAddress, SHUT_RD, SHUT_RDWR, SHUT_WR, SOMAXCONN}, EAGAIN, EBADF, ECONNREFUSED, EINVAL, EISCONN, EMFILE, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
     O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -14,19 +14,37 @@ pub(crate) enum OpenFile {
     Console(usize, End),
     Filesystem(usize),
     Pipe(usize, End),
-    Socket { input: usize, output: usize },
+    Socket(usize),
 }
 
-impl OpenFile {
-    pub(crate) fn queue(self, direction: End) -> Option<usize> {
-        match self {
-            Self::Pipe(index, end) if end == direction => Some(index),
-            Self::Socket { input, output } => Some(match direction {
-                End::Read => input,
-                End::Write => output,
-            }),
-            _ => None,
+const SOCKETS: usize = OPEN_MAX;
+
+#[derive(Clone, Copy)]
+pub(crate) struct LocalSocket {
+    pub(crate) queues: Option<(usize, usize)>,
+    pub(crate) binding: Option<(u64, UnixAddress)>,
+    pub(crate) peer: UnixAddress,
+    nonblocking: bool,
+    refs: usize,
+    backlog: u8,
+    pending: [u8; SOMAXCONN],
+    count: u8,
+}
+
+impl LocalSocket {
+    fn new(nonblocking: bool, queues: Option<(usize, usize)>) -> Self {
+        Self {
+            queues, binding: None, peer: UnixAddress::UNNAMED, nonblocking, refs: 1,
+            backlog: 0, pending: [0; SOMAXCONN], count: 0,
         }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.count != 0
+    }
+
+    pub(crate) fn address(&self) -> UnixAddress {
+        self.binding.map_or(UnixAddress::UNNAMED, |(_, address)| address)
     }
 }
 
@@ -57,6 +75,7 @@ pub(crate) struct OpenFiles {
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
     console: [[bool; 2]; MAX_TASKS],
+    sockets: [Option<LocalSocket>; SOCKETS],
     pub(crate) pipes: Pipes,
 }
 
@@ -66,6 +85,7 @@ impl OpenFiles {
             file: [None; OPEN_MAX * MAX_TASKS],
             released_archive: 0,
             console: [[false; 2]; MAX_TASKS],
+            sockets: [None; SOCKETS],
             pipes: Pipes::new(),
         }
     }
@@ -74,6 +94,23 @@ impl OpenFiles {
         self.file[index]
             .as_mut()
             .expect("open file description")
+    }
+
+    pub(crate) fn socket(&mut self, index: usize) -> &mut LocalSocket {
+        self.sockets[index].as_mut().expect("open socket")
+    }
+
+    pub(crate) fn queue(&mut self, file: OpenFile, direction: End) -> Option<usize> {
+        match file {
+            OpenFile::Pipe(index, end) if end == direction => Some(index),
+            OpenFile::Socket(index) => self.socket(index).queues.map(|(input, output)| {
+                match direction {
+                    End::Read => input,
+                    End::Write => output,
+                }
+            }),
+            _ => None,
+        }
     }
 
     pub(crate) fn tmp_pins(&self) -> u32 {
@@ -89,7 +126,7 @@ impl OpenFiles {
             OpenFile::Filesystem(index) => &mut self.file(index).nonblocking,
             OpenFile::Console(index, end) => &mut self.console[index][end as usize],
             OpenFile::Pipe(index, end) => self.pipes.get(index).nonblocking(end),
-            OpenFile::Socket { input, .. } => self.pipes.get(input).nonblocking(End::Read),
+            OpenFile::Socket(index) => &mut self.socket(index).nonblocking,
         }
     }
 
@@ -101,10 +138,7 @@ impl OpenFiles {
         match file {
             OpenFile::Filesystem(index) => self.file(index).refs += 1,
             OpenFile::Pipe(index, end) => self.pipes.retain(index, end),
-            OpenFile::Socket { input, output } => {
-                self.pipes.retain(input, End::Read);
-                self.pipes.retain(output, End::Write);
-            }
+            OpenFile::Socket(index) => self.socket(index).refs += 1,
             _ => (),
         }
     }
@@ -123,9 +157,19 @@ impl OpenFiles {
                 }
             }
             OpenFile::Pipe(index, end) => self.pipes.release(index, end),
-            OpenFile::Socket { input, output } => {
-                self.pipes.release(input, End::Read);
-                self.pipes.release(output, End::Write);
+            OpenFile::Socket(index) => {
+                let socket = self.socket(index);
+                socket.refs -= 1;
+                if socket.refs == 0 {
+                    let socket = self.sockets[index].take().unwrap();
+                    for &pending in &socket.pending[..usize::from(socket.count)] {
+                        self.release(OpenFile::Socket(usize::from(pending)));
+                    }
+                    if let Some((input, output)) = socket.queues {
+                        self.pipes.release(input, End::Read);
+                        self.pipes.release(output, End::Write);
+                    }
+                }
             }
             _ => (),
         }
@@ -262,7 +306,7 @@ impl Descriptors {
                 let status = match file {
                     OpenFile::Filesystem(index) => files.file(index).flags,
                     OpenFile::Console(_, End::Write) | OpenFile::Pipe(_, End::Write) => O_WRONLY,
-                    OpenFile::Socket { .. } => O_RDWR,
+                    OpenFile::Socket(_) => O_RDWR,
                     _ => O_RDONLY,
                 };
                 Ok(status
@@ -275,8 +319,11 @@ impl Descriptors {
             F_SETFL => {
                 let nonblocking = arg & O_NONBLOCK != 0;
                 *files.status(file) = nonblocking;
-                if let OpenFile::Socket { output, .. } = file {
-                    *files.pipes.get(output).nonblocking(End::Write) = nonblocking;
+                if let OpenFile::Socket(index) = file {
+                    if let Some((input, output)) = files.socket(index).queues {
+                        *files.pipes.get(input).nonblocking(End::Read) = nonblocking;
+                        *files.pipes.get(output).nonblocking(End::Write) = nonblocking;
+                    }
                 }
                 if let OpenFile::Filesystem(index) = file {
                     let description = files.file(index);
@@ -328,26 +375,118 @@ impl Descriptors {
         Ok((read as u32, write as u32))
     }
 
+    pub(crate) fn socket(&mut self, flags: u32, files: &mut OpenFiles) -> Result<u32, u32> {
+        let fd = self.free_slot_from(0)?;
+        let index = files.sockets.iter().position(Option::is_none).ok_or(crate::ENFILE)?;
+        files.sockets[index] = Some(LocalSocket::new(flags & O_NONBLOCK != 0, None));
+        self.slots[fd] = Some(OpenFile::Socket(index));
+        self.flags[fd] = fd_flags(flags);
+        Ok(fd as u32)
+    }
+
+    pub(crate) fn socket_index(&self, fd: u32) -> Result<usize, u32> {
+        match self.get(fd)? {
+            OpenFile::Socket(index) => Ok(index),
+            _ => Err(ENOTSOCK),
+        }
+    }
+
+    pub(crate) fn listen(&self, fd: u32, backlog: i32, files: &mut OpenFiles) -> Result<u32, u32> {
+        let socket = files.socket(self.socket_index(fd)?);
+        if socket.binding.is_none() || socket.queues.is_some() {
+            return Err(EINVAL);
+        }
+        socket.backlog = backlog.clamp(1, SOMAXCONN as i32) as u8;
+        Ok(0)
+    }
+
+    pub(crate) fn connect(&self, index: usize, inode: u64, files: &mut OpenFiles) -> Result<u32, u32> {
+        let socket = *files.socket(index);
+        if socket.queues.is_some() {
+            return Err(EISCONN);
+        }
+        if socket.backlog != 0 {
+            return Err(EINVAL);
+        }
+        let listener = files.sockets.iter().position(|entry| entry.is_some_and(|socket| {
+            socket.backlog != 0 && socket.binding.is_some_and(|(bound, _)| bound == inode)
+        })).ok_or(ECONNREFUSED)?;
+        let acceptor = files.socket(listener);
+        if acceptor.count >= acceptor.backlog {
+            return Err(EAGAIN);
+        }
+        let address = acceptor.address();
+        let accepted = files.sockets.iter().position(Option::is_none).ok_or(crate::ENFILE)?;
+        let (input, output) = files.pipes.create_pair(false)?;
+        *files.pipes.get(input).nonblocking(End::Read) = socket.nonblocking;
+        *files.pipes.get(output).nonblocking(End::Write) = socket.nonblocking;
+        let client = files.socket(index);
+        client.queues = Some((input, output));
+        client.peer = address;
+        let mut server = LocalSocket::new(false, Some((output, input)));
+        server.binding = Some((inode, address));
+        server.peer = socket.address();
+        files.sockets[accepted] = Some(server);
+        let acceptor = files.socket(listener);
+        acceptor.pending[usize::from(acceptor.count)] = accepted as u8;
+        acceptor.count += 1;
+        Ok(0)
+    }
+
+    pub(crate) fn accept(
+        &mut self, fd: u32, files: &mut OpenFiles, copy: impl FnOnce(&[u8]) -> Result<(), u32>,
+    ) -> Option<Result<(u32, u32), u32>> {
+        let listener = match self.socket_index(fd) {
+            Ok(index) => index,
+            Err(errno) => return Some(Err(errno)),
+        };
+        let socket = files.socket(listener);
+        if socket.backlog == 0 {
+            return Some(Err(EINVAL));
+        }
+        if !socket.has_pending() {
+            return socket.nonblocking.then_some(Err(EAGAIN));
+        }
+        let accepted = usize::from(socket.pending[0]);
+        let result = (|| {
+            let fd = self.free_slot_from(0)?;
+            let address = files.socket(accepted).peer;
+            copy(address.bytes())?;
+            let socket = files.socket(listener);
+            socket.pending.copy_within(1..usize::from(socket.count), 0);
+            socket.count -= 1;
+            self.slots[fd] = Some(OpenFile::Socket(accepted));
+            self.flags[fd] = 0;
+            Ok((fd as u32, address.bytes().len() as u32))
+        })();
+        Some(result)
+    }
+
     pub(crate) fn socket_pair(
         &mut self, flags: u32, files: &mut OpenFiles,
     ) -> Result<(u32, u32), u32> {
         let first = self.free_slot_from(0)?;
         let second = self.free_slot_from(first + 1)?;
-        let (input, output) = files.pipes.create_pair(flags & O_NONBLOCK != 0)?;
-        self.slots[first] = Some(OpenFile::Socket { input, output });
-        self.slots[second] = Some(OpenFile::Socket { input: output, output: input });
+        let mut available = files.sockets.iter().enumerate().filter(|(_, slot)| slot.is_none());
+        let first_socket = available.next().ok_or(crate::ENFILE)?.0;
+        let second_socket = available.next().ok_or(crate::ENFILE)?.0;
+        let nonblocking = flags & O_NONBLOCK != 0;
+        let (input, output) = files.pipes.create_pair(nonblocking)?;
+        files.sockets[first_socket] = Some(LocalSocket::new(nonblocking, Some((input, output))));
+        files.sockets[second_socket] = Some(LocalSocket::new(nonblocking, Some((output, input))));
+        self.slots[first] = Some(OpenFile::Socket(first_socket));
+        self.slots[second] = Some(OpenFile::Socket(second_socket));
         self.flags[first] = fd_flags(flags);
         self.flags[second] = self.flags[first];
         Ok((first as u32, second as u32))
     }
 
     pub(crate) fn shutdown(&self, fd: u32, how: i32, files: &mut OpenFiles) -> Result<u32, u32> {
-        let OpenFile::Socket { input, output } = self.get(fd)? else {
-            return Err(ENOTSOCK);
-        };
+        let index = self.socket_index(fd)?;
         if !matches!(how, SHUT_RD | SHUT_WR | SHUT_RDWR) {
             return Err(EINVAL);
         }
+        let (input, output) = files.socket(index).queues.ok_or(ENOTCONN)?;
         if !files.pipes.peer_connected(input, output) {
             return Err(ENOTCONN);
         }

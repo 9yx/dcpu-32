@@ -8,9 +8,9 @@ use crate::{
     archive::MEMBER_PATH_MAX,
     credentials::{AccessSubject, FileAccess, EXECUTE, READ, WRITE},
     dirent::{DT_DIR, DT_LNK, DT_REG},
-    stat::{Stat, TimeUpdate, Timespec, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_ISGID},
+    stat::{Stat, TimeUpdate, Timespec, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, S_ISGID},
     tmpfs::{TmpFs, TmpNode},
-    EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTSUP, EOVERFLOW, EPERM,
+    EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTSUP, ENXIO, EOVERFLOW, EPERM,
     O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_TRUNC,
 };
 
@@ -156,6 +156,9 @@ impl Tree for TmpExport<'_> {
             return Err(ENOTDIR);
         }
         self.subject.permits(self.fs.access(node), rights)?;
+        if self.fs.access(node).mode & S_IFMT == S_IFSOCK {
+            return Err(ENXIO);
+        }
         if flags & O_TRUNC != 0 {
             self.fs.resize(node, 0, self.fs.now()?)?;
         }
@@ -191,6 +194,17 @@ impl Tree for TmpExport<'_> {
         }
         self.subject.permits_entry_change(parent_access, None)?;
         self.fs.create_at(parent, request.name, access, directory, || Self::live(&self.references))
+            .map(ExportNode)
+    }
+
+    fn mknod_socket(
+        &mut self, ExportNode(parent): ExportNode, name: &[u8], mode: u32, gid: u32,
+    ) -> Result<ExportNode, u32> {
+        let parent_access = self.directory(parent)?;
+        self.subject.permits_entry_change(parent_access, None)?;
+        let access = self.creation_access(parent_access, mode, false, gid)?;
+        self.fs.entry_path_len(parent, name, MAX_RELATIVE_PATH)?;
+        self.fs.create_socket_at(parent, name, access, || Self::live(&self.references))
             .map(ExportNode)
     }
 

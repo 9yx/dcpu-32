@@ -39,6 +39,7 @@ pub const ENFILE: u32 = 23;
 pub const EPIPE: u32 = 32;
 pub use pipe::PIPE_BUF;
 pub const EIO: u32 = 5;
+pub const ENXIO: u32 = 6;
 const EINVAL: u32 = 22;
 pub const EEXIST: u32 = 17;
 pub const EXDEV: u32 = 18;
@@ -61,7 +62,10 @@ pub const EPROTONOSUPPORT: u32 = 93;
 pub const EOPNOTSUPP: u32 = 95;
 const ENOTSUP: u32 = EOPNOTSUPP;
 pub const EAFNOSUPPORT: u32 = 97;
+pub const EADDRINUSE: u32 = 98;
+pub const EISCONN: u32 = 106;
 pub const ENOTCONN: u32 = 107;
+pub const ECONNREFUSED: u32 = 111;
 
 #[cfg(any(target_arch = "dcpu32", test))]
 mod client;

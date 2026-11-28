@@ -11,6 +11,7 @@
 #define DT_REG 8
 #define DT_LNK 10
 #define DT_SOCK 12
+#define DT_SOCK 12
 #define DT_MQ 16
 #define DT_SEM 17
 #define DT_SHM 18

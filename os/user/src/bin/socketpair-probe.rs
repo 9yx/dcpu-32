@@ -18,6 +18,9 @@ use dcpu32_user::{
     FD_CLOEXEC, FD_CLOFORK, F_GETFD, F_GETFL, F_SETFL, O_NONBLOCK, O_RDWR, SEEK_SET,
 };
 
+#[path = "probes/unix_socket.rs"]
+mod unix_socket;
+
 dcpu32_user::entry!(run);
 static BROKEN_PIPE: AtomicBool = AtomicBool::new(false);
 
@@ -220,6 +223,7 @@ fn run() -> i32 {
     assert_eq!(fcntl(a, F_GETFD, 0), Ok(FD_CLOFORK as i32));
     close(a).unwrap();
     close(b).unwrap();
-    write(1, b"socketpair ok\n").unwrap();
+    unix_socket::run();
+    write(1, b"socketpair and Unix sockets ok\n").unwrap();
     0
 }

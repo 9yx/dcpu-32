@@ -225,6 +225,20 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Ok(())
     }
 
+    pub fn mknod_socket(&mut self, directory: Fid, name: &[u8], mode: u32, gid: u32) -> Result<Qid, u32> {
+        let mut reply = self.request(wire::TMKNOD, |out| {
+            out.u32(directory.0)?;
+            out.string(name)?;
+            out.u32(crate::stat::S_IFSOCK | mode)?;
+            out.u32(0)?;
+            out.u32(0)?;
+            out.u32(gid)
+        })?;
+        let qid = Qid::decode(&mut reply).ok_or(EPROTO)?;
+        Self::empty(reply)?;
+        Ok(qid)
+    }
+
     pub fn symlink(&mut self, directory: Fid, name: &[u8], target: &[u8], gid: u32) -> Result<Qid, u32> {
         let mut reply = self.request(wire::TSYMLINK, |out| {
             out.u32(directory.0)?;

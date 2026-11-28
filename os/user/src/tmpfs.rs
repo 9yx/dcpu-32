@@ -2,8 +2,8 @@
 //! and its entry point supplies the bounded RAM backing.
 use crate::{
     credentials::FileAccess,
-    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
-    stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
+    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG, DT_SOCK},
+    stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
 
@@ -213,6 +213,22 @@ impl<'a> TmpFs<'a> {
         self.next_inode = next;
         self.nodes[index] = Inode { allocated: true, access, number, times: [now; 3], ..Inode::EMPTY };
         self.insert_entry(entry, parent, name, node, now);
+        Ok(node)
+    }
+
+    pub(crate) fn create_socket(
+        &mut self, path: &[u8], access: FileAccess, live: impl FnOnce() -> u32,
+    ) -> Result<u64, u32> {
+        let (parent, name) = self.parent_name(path)?;
+        let node = self.create_socket_at(parent, name, access, live)?;
+        Ok(self.inode(node).number)
+    }
+
+    pub(crate) fn create_socket_at(
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: impl FnOnce() -> u32,
+    ) -> Result<TmpNode, u32> {
+        let node = self.create_at(parent, name, access, false, live)?;
+        self.inode_mut(node).access.mode = (access.mode & !S_IFMT) | S_IFSOCK;
         Ok(node)
     }
 
@@ -563,14 +579,14 @@ impl<'a> TmpFs<'a> {
                         cursor += 1;
                         continue;
                     }
-                    let kind = if entry.node.is_directory() {
-                        DT_DIR
-                    } else if self.is_symlink(entry.node) {
-                        DT_LNK
-                    } else {
-                        DT_REG
+                    let inode = self.inode(entry.node);
+                    let kind = match inode.access.mode & S_IFMT {
+                        S_IFDIR => DT_DIR,
+                        S_IFLNK => DT_LNK,
+                        S_IFSOCK => DT_SOCK,
+                        _ => DT_REG,
                     };
-                    (self.inode(entry.node).number, kind, &entry.name[..entry.len])
+                    (inode.number, kind, &entry.name[..entry.len])
                 }
             };
             if !visit(inode, cursor + 1, kind, name) {

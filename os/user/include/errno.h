@@ -15,6 +15,7 @@ int *__dcpu_errno_location(void);
 #define ESRCH 3
 #define EINTR 4
 #define EIO 5
+#define ENXIO 6
 #define E2BIG 7
 #define ENOEXEC 8
 #define EBADF 9
@@ -49,6 +50,9 @@ int *__dcpu_errno_location(void);
 #define ENOTSUP 95
 #define EOPNOTSUPP ENOTSUP
 #define EAFNOSUPPORT 97
+#define EADDRINUSE 98
+#define EISCONN 106
 #define ENOTCONN 107
+#define ECONNREFUSED 111
 
 #endif

@@ -145,8 +145,15 @@ impl<D: BlockDevice> Server<'_, D> {
                         POLLOUT | if terminal_events & POLLERR != 0 { READ_EVENTS } else { terminal_events }
                     }
                     Ok(OpenFile::Console(_, End::Read)) => terminal_events,
-                    Ok(OpenFile::Socket { input, output }) => {
-                        let events = self.files.pipes.socket_events(input, output);
+                    Ok(OpenFile::Socket(index)) => {
+                        let socket = self.files.socket(index);
+                        let events = if socket.has_pending() {
+                            READ_EVENTS
+                        } else if let Some((input, output)) = socket.queues {
+                            self.files.pipes.socket_events(input, output)
+                        } else {
+                            0
+                        };
                         // A broken stream write immediately reports its error in select().
                         events | if select && events & POLLERR != 0 { POLLOUT } else { 0 }
                     }

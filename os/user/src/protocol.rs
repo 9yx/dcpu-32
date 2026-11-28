@@ -123,6 +123,13 @@ pub(crate) const SHUTDOWN: u32 = 76;
 // Socket-only buffer operations use the upper 16 bits for message flags.
 pub(crate) const SOCKET_SEND: u32 = 77;
 pub(crate) const SOCKET_RECV: u32 = 78;
+pub(crate) const SOCKET: u32 = 79;
+pub(crate) const SOCKET_BIND: u32 = 80;
+pub(crate) const SOCKET_NAME: u32 = 81;
+pub(crate) const SOCKET_LISTEN: u32 = 82;
+pub(crate) const SOCKET_CONNECT: u32 = 83;
+pub(crate) const SOCKET_ACCEPT: u32 = 84;
+pub(crate) const SOCKET_PEER: u32 = 85;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.
 pub(crate) const NO_SIGPIPE: u32 = 1;
 pub(crate) const TIMES_HEADER: usize = 24;

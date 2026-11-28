@@ -25,12 +25,18 @@ fn call_result(reply: dcpu32_guest::Reply) -> Result<Message, u32> {
 }
 
 pub(crate) unsafe fn call_buffer(op: u32, fd: i32, buffer: *mut u8, len: usize) -> Result<usize, u32> {
+    unsafe { call_buffer_words(op, fd, buffer, len) }.map(|words| words[1] as usize)
+}
+
+pub(crate) unsafe fn call_buffer_words(
+    op: u32, fd: i32, buffer: *mut u8, len: usize,
+) -> Result<Message, u32> {
     let reply = invoke(
         CALL_WRITE_BUFFER,
         SERVER_PID,
         [op, fd as u32, buffer as u32, len as u32],
     );
-    call_result(reply).map(|words| words[1] as usize)
+    call_result(reply)
 }
 
 pub(crate) fn call_read_buffer(op: u32, arg: u32, bytes: &[u8]) -> Result<usize, u32> {

@@ -13,6 +13,7 @@ pub(super) const NOFID: u32 = u32::MAX;
 
 pub(super) const TLOPEN: u8 = 12;
 pub(super) const TLCREATE: u8 = 14;
+pub(super) const TMKNOD: u8 = 18;
 pub(super) const TSYMLINK: u8 = 16;
 pub(super) const TREADLINK: u8 = 22;
 pub(super) const TGETATTR: u8 = 24;

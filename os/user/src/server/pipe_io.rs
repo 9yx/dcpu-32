@@ -4,8 +4,8 @@ use crate::{
     descriptors::{Descriptors, OpenFile, OpenFiles},
     pipe::{End, Pipes, PIPE_BUF},
     protocol::*,
-    socket::{pair_flags, MSG_NOSIGNAL, MSG_PEEK},
-    EAGAIN, EBADF, EINVAL, ENOTSOCK, EOPNOTSUPP, EPIPE,
+    socket::{stream_flags, MSG_NOSIGNAL, MSG_PEEK},
+    EAGAIN, EBADF, EINVAL, ENOTCONN, ENOTSOCK, EOPNOTSUPP, EPIPE,
 };
 use dcpu32_os_abi::IO_BUFFER_MAX;
 
@@ -160,20 +160,29 @@ impl PipeState {
             self.write.begin(0, 0, false);
         }
         let file = descriptors.get(fd);
-        let stream = matches!(file, Ok(OpenFile::Socket { .. }));
+        let stream = matches!(file, Ok(OpenFile::Socket(_)));
+        let queues = match file {
+            Ok(OpenFile::Socket(index)) if matches!(
+                op, READ | WRITE | READ_BUFFER | WRITE_FILE_BUFFER | SOCKET_RECV | SOCKET_SEND
+            ) => match files.socket(index).queues {
+                Some(queues) => Some(queues),
+                None => return PipeRequest::Reply([ENOTCONN, 0, 0, 0]),
+            },
+            _ => None,
+        };
         let reply = match op {
             PIPE => return match descriptors.pipe(fd, files) {
                 Ok((read, write)) => PipeRequest::Reply([0, read, write, 0]),
                 Err(errno) => PipeRequest::Reply([errno, 0, 0, 0]),
             },
-            SOCKETPAIR if header == SOCKETPAIR => return match pair_flags(fd as i32, lo as i32, hi as i32)
+            SOCKETPAIR if header == SOCKETPAIR => return match stream_flags(fd as i32, lo as i32, hi as i32)
                 .and_then(|flags| descriptors.socket_pair(flags, files))
             {
                 Ok((first, second)) => PipeRequest::Reply([0, first, second, 0]),
                 Err(errno) => PipeRequest::Reply([errno, 0, 0, 0]),
             },
             READ_BUFFER | SOCKET_RECV if header == READ_BUFFER || op == SOCKET_RECV => {
-                let Ok(OpenFile::Socket { input, .. }) = file else {
+                let Some((input, _)) = queues else {
                     return if op == SOCKET_RECV { not_socket(file) } else { PipeRequest::Other };
                 };
                 if (count as i32) & !MSG_PEEK != 0 {
@@ -189,7 +198,7 @@ impl PipeState {
                 return PipeRequest::Io(PipeIo::ReadBuffer { index: input, count: hi as usize, peek });
             }
             WRITE_FILE_BUFFER | SOCKET_SEND if header == WRITE_FILE_BUFFER || op == SOCKET_SEND => {
-                let Ok(OpenFile::Socket { output, .. }) = file else {
+                let Some((_, output)) = queues else {
                     return if op == SOCKET_SEND { not_socket(file) } else { PipeRequest::Other };
                 };
                 if (count as i32) & !MSG_NOSIGNAL != 0 {
@@ -209,14 +218,14 @@ impl PipeState {
                     index: output, count: size, large: false, stream, no_signal,
                 });
             }
-            READ | PIPE_READ_MORE => match file.ok().and_then(|file| file.queue(End::Read)) {
+            READ | PIPE_READ_MORE => match file.ok().and_then(|file| files.queue(file, End::Read)) {
                 Some(index) if count <= INLINE => {
                     return PipeRequest::Io(PipeIo::Read { index, count, wait: op == READ });
                 }
                 _ if op == READ => return PipeRequest::Other,
                 _ => Err(EINVAL),
             },
-            WRITE => match file.ok().and_then(|file| file.queue(End::Write)) {
+            WRITE => match file.ok().and_then(|file| files.queue(file, End::Write)) {
                 Some(index) if count <= INLINE => {
                     let bytes = [lo.to_le_bytes(), hi.to_le_bytes()];
                     self.write.bytes[..INLINE].copy_from_slice(bytes.as_flattened());

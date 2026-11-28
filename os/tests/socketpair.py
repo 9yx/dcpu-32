@@ -1,4 +1,4 @@
-"""Exercise paired local stream sockets on DCPU-32 in both boot profiles."""
+"""Exercise anonymous and named local stream sockets in both boot profiles."""
 import subprocess
 import sys
 
@@ -9,5 +9,5 @@ for image in images:
         stdin=subprocess.DEVNULL, capture_output=True, timeout=16,
     )
     assert result.returncode == 0, result
-    assert result.stdout == b"socketpair ok\nconsole: stopped\n", result
-print("POSIX socketpair, shutdown, send and recv passed with bulk I/O, message flags and descriptor sharing")
+    assert result.stdout == b"socketpair and Unix sockets ok\nconsole: stopped\n", result
+print("POSIX stream sockets passed with bulk I/O, descriptor sharing and pathname binding")

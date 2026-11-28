@@ -7,6 +7,7 @@ use crate::{
     filesystem::{FileSystem, Node},
     pathname::{self, AbsolutePath, FinalLink, Pathname, Resolved, SearchBase, WorkingDirectory},
     pipe::End,
+    socket::{stream_flags, UnixAddress, ADDRESS_BYTES},
     protocol::*,
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFSOCK},
     terminal::Terminal,
@@ -41,6 +42,7 @@ struct ProcessFiles {
     exec: ExecTransfer,
     pipe: PipeState,
     poll: PollRequest,
+    accept: Option<(u32, usize)>,
 }
 
 impl ProcessFiles {
@@ -54,6 +56,7 @@ impl ProcessFiles {
             exec: ExecTransfer::new(),
             pipe: PipeState::new(),
             poll: PollRequest::new(),
+            accept: None,
         }
     }
 }
@@ -198,7 +201,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // Creation may recycle an unnamed inode. Pending executable reads
         // and working directories hold references outside the fd table.
         let operation = request[0] & 0xffff;
-        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | OPENAT | SYMLINKAT)
+        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | OPENAT | SYMLINKAT | SOCKET_BIND)
             || (operation == OPEN_CHUNK && self.processes[slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().fold(0, |pins, process| {
@@ -229,6 +232,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let copy_input = self.copy_input;
         let copy_output = self.copy_caller;
+        if request[0] == SOCKET_ACCEPT {
+            let args = (request[1], request[3] as usize);
+            let reply = Self::accept_socket(process, &mut self.files, args, copy_output);
+            if reply.is_none() {
+                process.accept = Some(args);
+                self.pending_io |= 1 << slot;
+            }
+            return reply;
+        }
         match process.pipe.prepare(request, &mut process.descriptors, &mut self.files, |bytes| {
             copy_input(caller, bytes)
         }) {
@@ -310,6 +322,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.pathname = Pathname::new();
                 process.exec.reset();
                 process.pipe.reset();
+                process.accept = None;
                 self.pending_io &= !(1 << slot);
                 self.terminal_waiters &= !(1 << slot);
                 self.clear_poll(slot);
@@ -328,6 +341,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.terminal_waiters &= !(1 << slot);
         self.pending_io &= !(1 << slot);
         terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
+            || self.processes[slot].accept.take().is_some()
     }
 
     #[inline]
@@ -398,7 +412,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let mut bytes = [0; INLINE];
         let output = &mut bytes[..count];
         let result = file.and_then(|file| match file {
-            OpenFile::Console(..) | OpenFile::Pipe(..) | OpenFile::Socket { .. } => Err(EBADF),
+            OpenFile::Console(..) | OpenFile::Pipe(..) | OpenFile::Socket(_) => Err(EBADF),
             OpenFile::Filesystem(index) => {
                 let description = self.files.file(index);
                 if !description.can_read() {
@@ -415,6 +429,21 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
     }
 
+    fn accept_socket(
+        process: &mut ProcessFiles, files: &mut OpenFiles, (fd, size): (u32, usize),
+        copy: fn(u32, &[u8]) -> Result<(), u32>,
+    ) -> Option<Message> {
+        let result = process.descriptors.accept(fd, files, |address| {
+            let count = size.min(address.len());
+            if count == 0 { Ok(()) } else { copy(process.pid, &address[..count]) }
+        })?;
+        match result {
+            Ok((fd, len)) => Some([0, fd, len, 0]),
+            Err(crate::EAGAIN) if process.accept.is_some() => None,
+            Err(errno) => Some([errno, 0, 0, 0]),
+        }
+    }
+
     pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {
         if self.pending_io == 0 {
             return None;
@@ -427,9 +456,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             let process = &mut self.processes[slot];
             let caller = process.pid;
-            if let Some(reply) = process.pipe.resume(&mut self.files.pipes, self.scratch, |bytes| {
-                copy_output(caller, bytes)
-            }) {
+            let reply = if let Some(args) = process.accept {
+                Self::accept_socket(process, &mut self.files, args, copy_output)
+            } else {
+                process.pipe.resume(&mut self.files.pipes, self.scratch, |bytes| {
+                    copy_output(caller, bytes)
+                })
+            };
+            if let Some(reply) = reply {
+                process.accept = None;
                 self.pending_io &= !(1 << slot);
                 self.next_pending = (slot + 1) % MAX_TASKS;
                 return Some((caller, reply));
@@ -456,6 +491,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.pathname = Pathname::new();
         old.exec.reset();
         old.pipe.reset();
+        old.accept = None;
         self.pending_io &= !(1 << slot);
         self.clear_poll(slot);
         Ok(child)
@@ -527,6 +563,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             UMASK if header == UMASK => Ok(core::mem::replace(&mut self.credentials.mask, fd & 0o777)),
             CLOSE => self.descriptors.close(fd, self.files),
+            SOCKET if header == SOCKET => stream_flags(fd as i32, lo as i32, hi as i32)
+                .and_then(|flags| self.descriptors.socket(flags, self.files)),
+            SOCKET_BIND if header == SOCKET_BIND => self.bind_socket(caller, fd, hi as usize).map(|()| 0),
+            SOCKET_LISTEN if header == SOCKET_LISTEN => self.descriptors.listen(fd, lo as i32, self.files),
+            SOCKET_CONNECT if header == SOCKET_CONNECT => self.connect_socket(caller, fd, hi as usize),
+            SOCKET_NAME | SOCKET_PEER if header == (header & 0xffff) => {
+                self.socket_name(caller, fd, hi as usize, header == SOCKET_PEER)
+            }
             SHUTDOWN if header == SHUTDOWN => self.descriptors.shutdown(fd, lo as i32, self.files),
             DUP => self.descriptors.dup(fd, self.files),
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
@@ -1045,11 +1089,67 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(bytes.len() as u32)
     }
 
+    fn bind_socket(&mut self, caller: u32, fd: u32, size: usize) -> Result<(), u32> {
+        let index = self.descriptors.socket_index(fd)?;
+        let socket = self.files.socket(index);
+        if socket.binding.is_some() || socket.queues.is_some() {
+            return Err(EINVAL);
+        }
+        let address = self.socket_address(caller, size)?;
+        let path = address.path().ok_or(EINVAL)?;
+        let found = pathname::lookup(
+            self.fs, &self.cwd.relative(), self.credentials.effective(), path, FinalLink::Entry,
+        )?;
+        let inode = self.fs.bind_socket(found, self.credentials, || {
+            self.files.tmp_pins() | self.process_pins
+        })?;
+        self.files.socket(index).binding = Some((inode, address));
+        Ok(())
+    }
+
+    fn socket_address(&self, caller: u32, size: usize) -> Result<UnixAddress, u32> {
+        let mut address = [0; ADDRESS_BYTES];
+        let bytes = address.get_mut(..size).filter(|bytes| bytes.len() > 2).ok_or(EINVAL)?;
+        (self.copy_input)(caller, bytes)?;
+        UnixAddress::decode(bytes)
+    }
+
+    fn connect_socket(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
+        let index = self.descriptors.socket_index(fd)?;
+        if self.files.socket(index).queues.is_some() {
+            return Err(crate::EISCONN);
+        }
+        let address = self.socket_address(caller, size)?;
+        let found = pathname::lookup(
+            self.fs, &self.cwd.relative(), self.credentials.effective(),
+            address.path().ok_or(EINVAL)?, FinalLink::Follow,
+        )?;
+        let inode = self.fs.connect_socket(found, self.credentials)?;
+        self.descriptors.connect(index, inode, self.files)
+    }
+
+    fn socket_name(&mut self, caller: u32, fd: u32, size: usize, peer: bool) -> Result<u32, u32> {
+        let index = self.descriptors.socket_index(fd)?;
+        let socket = self.files.socket(index);
+        let address = if peer {
+            socket.queues.ok_or(crate::ENOTCONN)?;
+            socket.peer
+        } else {
+            socket.address()
+        };
+        let bytes = address.bytes();
+        let count = bytes.len().min(size);
+        if count != 0 {
+            (self.copy_caller)(caller, &bytes[..count])?;
+        }
+        Ok(bytes.len() as u32)
+    }
+
     fn fstat(&mut self, fd: u32) -> Result<Stat, u32> {
         Ok(match self.descriptors.get(fd)? {
             OpenFile::Filesystem(index) => self.fs.stat(self.files.file(index).node)?,
             OpenFile::Pipe(index, _) => Stat::device(3, index as u64 + 1, S_IFIFO | 0o600),
-            OpenFile::Socket { input, .. } => Stat::device(4, input as u64 + 1, S_IFSOCK | 0o600),
+            OpenFile::Socket(index) => Stat::device(5, index as u64 + 1, S_IFSOCK | 0o600),
             OpenFile::Console(..) => {
                 let mut tty = Stat::device(2, 1, S_IFCHR | 0o600);
                 tty.st_rdev = 1;
@@ -1068,7 +1168,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OpenFile::Console(_, end) | OpenFile::Pipe(_, end) => {
                 if (end == End::Write) == writing { Err(ESPIPE) } else { Err(EBADF) }
             }
-            OpenFile::Socket { .. } => Err(ESPIPE),
+            OpenFile::Socket(_) => Err(ESPIPE),
         }
     }
 
@@ -1207,7 +1307,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn check_terminal(&self, fd: u32) -> Result<(), u32> {
         match self.descriptors.get(fd)? {
-            OpenFile::Filesystem(_) | OpenFile::Pipe(..) | OpenFile::Socket { .. } => Err(ENOTTY),
+            OpenFile::Filesystem(_) | OpenFile::Pipe(..) | OpenFile::Socket(_) => Err(ENOTTY),
             _ => Ok(()),
         }
     }

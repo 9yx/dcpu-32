@@ -4,9 +4,9 @@ use crate::{
     credentials::{AccessSubject, Credentials, FileAccess, EXECUTE, READ, WRITE},
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
     pathname::Resolved,
-    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT},
+    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFSOCK},
     tmpfs::{TmpFs, TmpNode},
-    EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, EPERM, EROFS, EXDEV,
+    EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENXIO, EPERM, EROFS, EXDEV,
     O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_SEARCH,
     O_TRUNC, O_WRONLY,
 };
@@ -59,6 +59,9 @@ pub trait TemporaryPort {
     fn create(
         &mut self, path: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
     ) -> Result<TmpNode, u32>;
+    fn create_socket(
+        &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    ) -> Result<u64, u32>;
     fn symlink(
         &mut self, path: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32>;
@@ -87,6 +90,12 @@ impl TemporaryPort for TmpFs<'_> {
         &mut self, path: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
     ) -> Result<TmpNode, u32> {
         TmpFs::create(self, path, access, directory, live)
+    }
+
+    fn create_socket(
+        &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    ) -> Result<u64, u32> {
+        TmpFs::create_socket(self, path, access, live)
     }
 
     fn symlink(
@@ -277,7 +286,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if (writable || access == O_EXEC) && node.is_directory() {
             return Err(EISDIR);
         }
-        self.require_access(credentials.effective(), node, rights)?;
+        let metadata = self.access(node)?;
+        credentials.effective().permits(metadata, rights)?;
+        if metadata.mode & S_IFMT == S_IFSOCK {
+            return Err(ENXIO);
+        }
         match node {
             Node::Archive(_) | Node::Remote(..) if writable => return Err(EROFS),
             Node::Remote(..) | Node::Archive(_) if self.remote.is_some() => {
@@ -293,6 +306,38 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let stat = self.stat(node)?;
         let handle = self.remote.as_deref_mut().ok_or(EBADF)?.open(path, stat, node.is_directory())?;
         Ok(Node::Remote(stat, Some(handle)))
+    }
+
+    pub(crate) fn bind_socket(
+        &mut self, found: Resolved, credentials: &Credentials, live: impl Fn() -> u32,
+    ) -> Result<u64, u32> {
+        if found.node.is_some() {
+            return Err(EADDRINUSE);
+        }
+        if found.directory {
+            return Err(ENOENT);
+        }
+        let name = found.path.member().strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
+        self.change_entry(credentials, found.parent, None)?;
+        let access = credentials.creation_access(0o777, false, self.access(found.parent)?);
+        self.temp().create_socket(name, access, &live).map_err(|errno| {
+            if errno == EEXIST { EADDRINUSE } else { errno }
+        })
+    }
+
+    pub(crate) fn connect_socket(
+        &mut self, found: Resolved, credentials: &Credentials,
+    ) -> Result<u64, u32> {
+        let Node::Tmp(node) = found.existing()? else {
+            return Err(ECONNREFUSED);
+        };
+        let stat = self.temp().stat(node)?;
+        if stat.st_mode & S_IFMT != S_IFSOCK {
+            return Err(ECONNREFUSED);
+        }
+        let access = FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid };
+        credentials.effective().permits(access, WRITE)?;
+        Ok(stat.st_ino)
     }
 
     pub(crate) fn mkdir(

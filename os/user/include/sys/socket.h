@@ -19,11 +19,27 @@
 #define MSG_EOR 0x0080
 #define MSG_WAITALL 0x0100
 #define MSG_NOSIGNAL 0x4000
+#define SOMAXCONN 8
+
+typedef unsigned short sa_family_t;
+typedef unsigned int socklen_t;
+
+struct sockaddr {
+    sa_family_t sa_family;
+    char sa_data[14];
+};
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+int socket(int domain, int type, int protocol);
+int bind(int socket, const struct sockaddr *address, socklen_t length);
+int connect(int socket, const struct sockaddr *address, socklen_t length);
+int listen(int socket, int backlog);
+int accept(int socket, struct sockaddr *address, socklen_t *length);
+int getsockname(int socket, struct sockaddr *address, socklen_t *length);
+int getpeername(int socket, struct sockaddr *address, socklen_t *length);
 int socketpair(int domain, int type, int protocol, int fds[2]);
 ssize_t send(int socket, const void *buffer, size_t length, int flags);
 ssize_t recv(int socket, void *buffer, size_t length, int flags);

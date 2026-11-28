@@ -287,6 +287,18 @@ impl TemporaryPort for ArchiveMount<'_> {
         })
     }
 
+    fn create_socket(
+        &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    ) -> Result<u64, u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(false, live)?;
+        self.resolve_parent(path, |mount, parent, name| {
+            let qid = mount.client.mknod_socket(parent, name, access.mode, access.gid)?;
+            mount.publish(slot, parent, name, access, None)?;
+            Ok(qid.path & !TMP_QID)
+        })
+    }
+
     fn symlink(
         &mut self, path: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32> {
