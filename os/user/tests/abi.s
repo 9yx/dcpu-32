@@ -7,6 +7,23 @@ _start:
     CALL getpid
     LI B, 1
     BNE A, B, fail
+    CALL getppid
+    BNE A, ZERO, fail
+    CALL getpgrp
+    LI B, 1
+    BNE A, B, fail
+    SET A, ZERO
+    CALL getsid
+    LI B, 1
+    BNE A, B, fail
+    SET A, ZERO
+    SET B, ZERO
+    CALL setpgid
+    LI B, -1
+    BNE A, B, fail
+    CALL setsid
+    LI B, -1
+    BNE A, B, fail
     CALL getuid
     BNE A, ZERO, fail
     CALL getegid
@@ -58,6 +75,7 @@ _start:
     SET I, A
     ADDI B, SP, 16
     SET C, ZERO
+    SET A, ZERO ; Wait for any child in the caller's group.
     CALL waitpid
     BNE A, I, fail
     LDW A, [SP+16]

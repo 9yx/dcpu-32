@@ -4,7 +4,7 @@
 use core::ptr::addr_of_mut;
 use dcpu32_user::{
     chdir, close, dup2, execve, exit, fchmod, fchown, fcntl, fexecve, fork, fstat, ftruncate, getegid,
-    geteuid, lseek, open, open_mode, pipe, read, setegid, setgid, setgroups, setuid, unlink, waitpid,
+    geteuid, lseek, open, open_mode, pipe, read, setegid, setgid, setgroups, setpgid, setuid, unlink, waitpid,
     write, EACCES, EBADF, ENOENT, ENOEXEC, FD_CLOEXEC, FD_CLOFORK, F_GETFD, F_GETFL, F_SETFD,
     O_ACCMODE, O_CLOEXEC, O_CREAT, O_EXCL, O_EXEC, O_RDONLY, O_WRONLY, SEEK_SET,
 };
@@ -113,6 +113,7 @@ fn run() -> i32 {
     assert_eq!(&stream[..used], b"exec argv and envp ok\n");
     assert_eq!(write(1, &stream[..used]), Ok(used));
     close(input).unwrap();
+    assert_eq!(setpgid(child, 0), Err(EACCES));
     assert_eq!(waitpid(child, 0), Ok((child, 37 << 8)));
     close(executable).unwrap();
     assert_eq!(read(regular, &mut byte), Ok(1));

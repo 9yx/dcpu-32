@@ -87,6 +87,40 @@ pub extern "C" fn getpid() -> c_int {
     }
 }
 
+fn pid_result(result: Result<i32, u32>) -> c_int {
+    result.unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+#[no_mangle]
+pub extern "C" fn getppid() -> c_int {
+    pid_result(crate::getppid())
+}
+
+#[no_mangle]
+pub extern "C" fn getpgid(pid: c_int) -> c_int {
+    pid_result(crate::getpgid(pid))
+}
+
+#[no_mangle]
+pub extern "C" fn getpgrp() -> c_int {
+    pid_result(crate::getpgrp())
+}
+
+#[no_mangle]
+pub extern "C" fn setpgid(pid: c_int, group: c_int) -> c_int {
+    status_result(crate::setpgid(pid, group))
+}
+
+#[no_mangle]
+pub extern "C" fn getsid(pid: c_int) -> c_int {
+    pid_result(crate::getsid(pid))
+}
+
+#[no_mangle]
+pub extern "C" fn setsid() -> c_int {
+    pid_result(crate::setsid())
+}
+
 fn id_result(result: Result<u32, u32>) -> u32 {
     result.unwrap_or_else(|errno| failure(errno as c_int) as u32)
 }

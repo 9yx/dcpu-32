@@ -4,9 +4,12 @@
 use core::ptr;
 use dcpu32_os_abi::{
     task_slot, BootTask, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER,
-    DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
-    IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, SERVER_PID, SERVER_SLOT as SERVER, WAITPID, WNOHANG,
+    DEFER_REPLY, EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS,
+    RECEIVE_EVENT, SERVER_PID, SERVER_SLOT as SERVER, SETPGID, SETSID, WAITPID,
 };
+
+mod process;
+use process::{Membership, WaitTarget};
 
 #[cfg(test)]
 const CLIENT: usize = 0;
@@ -14,7 +17,10 @@ const A: usize = 0;
 const B: usize = 1;
 const EX: usize = 11;
 const SP: usize = 15;
+#[cfg(test)]
 const ANY_CHILD: u32 = u32::MAX;
+#[cfg(test)]
+use dcpu32_os_abi::WNOHANG;
 const ECHILD: u32 = 10;
 const EAGAIN: u32 = 11;
 const EFAULT: u32 = 14;
@@ -64,7 +70,7 @@ enum State {
     AwaitingReply,
     DeferredReply,
     WaitingForUart,
-    WaitingChild(u32),
+    WaitingChild(WaitTarget),
     ForkPending,
     Zombie(u32),
     Dead,
@@ -76,6 +82,8 @@ struct Task {
     state: State,
     pid: u32,
     parent: u32,
+    membership: Membership,
+    executed: bool,
 }
 
 impl Task {
@@ -84,6 +92,8 @@ impl Task {
         state: State::Dead,
         pid: 0,
         parent: 0,
+        membership: Membership::new(0),
+        executed: false,
     };
 
     fn fail(&mut self) {
@@ -180,6 +190,8 @@ impl Kernel {
                 state: State::Ready,
                 pid: slot as u32 + 1,
                 parent: 0,
+                membership: Membership::new(if slot == SERVER { SERVER_PID } else { 1 }),
+                executed: false,
             };
             task.frame.regs[SP] = sp;
         }
@@ -266,7 +278,7 @@ impl Kernel {
             task_slot(parent).filter(|&i| self.tasks[i].pid == parent && self.tasks[i].alive())
         {
             self.tasks[dead].state = State::Zombie(status);
-            if matches!(self.tasks[slot].state, State::WaitingChild(want) if want == ANY_CHILD || want == pid)
+            if matches!(self.tasks[slot].state, State::WaitingChild(want) if want.matches(&self.tasks[dead]))
             {
                 self.reap(slot, dead, status);
             }
@@ -300,35 +312,6 @@ impl Kernel {
         self.tasks[child].release();
         self.tasks[parent].frame.complete(0, 0, [pid, status, 0, 0]);
         self.tasks[parent].state = State::Ready;
-    }
-
-    fn waitpid(&mut self, want: u32, options: u32) {
-        let parent = self.current;
-        if options & !WNOHANG != 0 || (want != ANY_CHILD && (want == 0 || want > i32::MAX as u32)) {
-            self.tasks[parent].error(EINVAL);
-            return;
-        }
-        let mut children = false;
-        for (slot, task) in self.tasks.iter().enumerate() {
-            if task.parent != self.tasks[parent].pid
-                || (want != ANY_CHILD && want != task.pid)
-                || matches!(task.state, State::Dead | State::ForkPending)
-            {
-                continue;
-            }
-            if let State::Zombie(status) = task.state {
-                self.reap(parent, slot, status);
-                return;
-            }
-            children = true;
-        }
-        if !children {
-            self.tasks[parent].error(ECHILD);
-        } else if options & WNOHANG != 0 {
-            self.tasks[parent].frame.complete(0, 0, [0; 4]);
-        } else {
-            self.tasks[parent].state = State::WaitingChild(want);
-        }
     }
 
     fn transaction_owner(&mut self) -> Option<usize> {
@@ -399,6 +382,8 @@ impl Kernel {
             parent: self.tasks[parent].pid,
             frame,
             state: State::ForkPending,
+            membership: self.tasks[parent].membership,
+            executed: false,
         };
         self.prepared = Some(Prepared::Fork(slot));
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
@@ -495,6 +480,7 @@ impl Kernel {
                 frame.regs[A] = image.start_block;
                 frame.regs[SP] = image.sp;
                 self.tasks[slot].frame = frame;
+                self.tasks[slot].executed = true;
             }
             _ => self.tasks[slot].frame.complete(0, SERVER_PID, words),
         }
@@ -578,7 +564,10 @@ impl Kernel {
             (op @ (COPY_TO_CALLER | COPY_FROM_CALLER), SERVER) => {
                 self.copy_client_buffer(op == COPY_TO_CALLER, transfer)
             }
-            (WAITPID, caller) if caller != SERVER => self.waitpid(frame.regs[A], frame.regs[B]),
+            (WAITPID, caller) if caller != SERVER => self.waitpid(frame.regs[A] as i32, frame.regs[B]),
+            (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if caller != SERVER => {
+                self.process_call(op, frame.regs[A], frame.regs[B]);
+            }
             _ => self.tasks[self.current].fail(),
         }
     }
@@ -925,7 +914,7 @@ mod tests {
         run(&mut k, CLIENT, WAITPID, child, [WNOHANG, 0, 0, 0]);
         assert_eq!(k.tasks[CLIENT].frame.payload(), [0; 4]);
         run(&mut k, CLIENT, WAITPID, child, [0; 4]);
-        assert_eq!(k.tasks[CLIENT].state, State::WaitingChild(child));
+        assert_eq!(k.tasks[CLIENT].state, State::WaitingChild(WaitTarget::Process(child)));
         run(&mut k, slot, 0, 0x12a, [0; 4]);
         assert_eq!(k.tasks[CLIENT].state, State::Ready);
         assert_eq!(k.tasks[CLIENT].frame.payload(), [child, 42 << 8, 0, 0]);
@@ -1010,6 +999,34 @@ mod tests {
     }
 
     #[test]
+    fn group_wait_tracks_members_after_the_group_leader_exits() {
+        let mut k = boot();
+        let (leader, pgid) = fork(&mut k, CLIENT);
+        let (member, member_pid) = fork(&mut k, CLIENT);
+        let group_selector = (-(pgid as i32)) as u32;
+        run(&mut k, CLIENT, SETPGID, pgid, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], 0);
+        run(&mut k, CLIENT, SETPGID, member_pid, [pgid, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], 0);
+        run(&mut k, leader, 0, 19, [0; 4]);
+        run(&mut k, CLIENT, WAITPID, group_selector, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [pgid, 19 << 8, 0, 0]);
+        run(&mut k, CLIENT, GETPGID, member_pid, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [pgid, 0, 0, 0]);
+        run(&mut k, CLIENT, WAITPID, group_selector, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].state, State::WaitingChild(WaitTarget::Group(pgid)));
+        run(&mut k, member, SETSID, 0, [0; 4]);
+        assert_eq!(k.tasks[member].frame.payload(), [member_pid, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].state, State::Ready);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [ECHILD, 0, 0, 0]);
+        run(&mut k, CLIENT, SETPGID, member_pid, [1, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [1, 0, 0, 0]); // EPERM
+        run(&mut k, member, 0, 0, [0; 4]);
+        run(&mut k, CLIENT, WAITPID, (-(member_pid as i32)) as u32, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [member_pid, 0, 0, 0]);
+    }
+
+    #[test]
     fn no_task_slots_and_invalid_wait_arguments() {
         let mut k = boot();
         for _ in 2..MAX_TASKS {
@@ -1020,10 +1037,10 @@ mod tests {
         run(&mut k, SERVER, FORK_CALLER, 1, [0; 4]);
         assert_eq!(k.tasks[SERVER].frame.regs[B], EAGAIN);
         run(&mut k, SERVER, 3, 1, [EAGAIN, 0, 0, 0]);
-        for (pid, options) in [(0, 0), (u32::MAX - 1, 0), (ANY_CHILD, 2)] {
-            run(&mut k, CLIENT, WAITPID, pid, [options, 0, 0, 0]);
-            assert_eq!(k.tasks[CLIENT].frame.regs[B], EINVAL);
-        }
+        run(&mut k, CLIENT, WAITPID, ANY_CHILD, [2, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[B], EINVAL);
+        run(&mut k, CLIENT, WAITPID, i32::MIN as u32, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[B], ECHILD);
     }
 
     const NEW_IMAGE: ExecImage = ExecImage {

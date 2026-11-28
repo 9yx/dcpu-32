@@ -105,6 +105,11 @@ int check_fexec(char *const argv[], char *const envp[]) {
     int fd = open("/program", O_EXEC | O_CLOEXEC);
     return fd < 0 ? -1 : fexecve(fd, argv, envp);
 }
+pid_t check_process_group(pid_t child) {
+    pid_t group = getpgid(child);
+    return group == getpgrp() && getppid() >= 0 && setpgid(child, group) == 0
+        ? getsid(child) : setsid();
+}
 int check(void) {
     struct termios attrs;
     int fds[2];

@@ -1,8 +1,8 @@
 use crate::{Message, EIO};
 use dcpu32_os_abi::{
     CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY,
-    EXEC_CALLER, FORK_CALLER, RECEIVE_EVENT,
-    SERVER_PID, WAITPID,
+    EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
+    WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -121,6 +121,38 @@ pub fn waitpid(pid: i32, options: u32) -> Result<(i32, i32), u32> {
     }
 }
 
+fn process_call(op: u32, pid: i32, group: i32) -> Result<i32, u32> {
+    let reply = invoke(op, pid as u32, [group as u32, 0, 0, 0]);
+    if reply.status == 0 {
+        Ok(reply.words[0] as i32)
+    } else {
+        Err(reply.words[0])
+    }
+}
+
+pub fn getppid() -> Result<i32, u32> {
+    process_call(GETPPID, 0, 0)
+}
+
+pub fn getpgid(pid: i32) -> Result<i32, u32> {
+    process_call(GETPGID, pid, 0)
+}
+
+pub fn getpgrp() -> Result<i32, u32> {
+    getpgid(0)
+}
+
+pub fn setpgid(pid: i32, group: i32) -> Result<(), u32> {
+    process_call(SETPGID, pid, group).map(|_| ())
+}
+
+pub fn getsid(pid: i32) -> Result<i32, u32> {
+    process_call(GETSID, pid, 0)
+}
+
+pub fn setsid() -> Result<i32, u32> {
+    process_call(SETSID, 0, 0)
+}
 
 /// Prepare the replacement from server-owned memory. The kernel copies the
 /// ELF and arguments before returning, then commits on the server reply.

@@ -3,11 +3,50 @@
 
 use core::ptr::addr_of_mut;
 use dcpu32_os_abi::WNOHANG;
-use dcpu32_user::{close, exit, fork, getpid, open, read, waitpid, write, EBADF, O_RDONLY};
+use dcpu32_user::{
+    close, exit, fork, getpgid, getpgrp, getpid, getppid, getsid, open, pipe, read, setpgid,
+    setsid, waitpid, write, EBADF, EPERM, ESRCH, O_RDONLY,
+};
 
 dcpu32_user::entry!(run);
 
 static mut PRIVATE: u32 = 0;
+
+fn check_groups() {
+    const ECHILD: u32 = 10;
+    assert_eq!((getpgrp(), getsid(0), getppid()), (Ok(1), Ok(1), Ok(0)));
+    assert_eq!(setsid(), Err(EPERM));
+    let (input, output) = pipe().unwrap();
+    let group = fork().unwrap();
+    if group == 0 {
+        close(output).unwrap();
+        assert_eq!(read(input, &mut [0; 1]), Ok(1));
+        assert_eq!(getppid(), Ok(1));
+        assert_eq!(getpgrp(), Ok(getpid().unwrap() as i32));
+        assert_eq!(getsid(0), Ok(1));
+        assert_eq!(setsid(), Err(EPERM));
+        exit(31);
+    }
+    close(input).unwrap();
+    assert_eq!(setpgid(group, 0), Ok(()));
+    assert_eq!(getpgid(group), Ok(group));
+    assert_eq!(waitpid(0, WNOHANG), Err(ECHILD));
+    assert_eq!(waitpid(-group, WNOHANG), Ok((0, 0)));
+    assert_eq!(write(output, b"x"), Ok(1));
+    close(output).unwrap();
+    assert_eq!(waitpid(-group, 0), Ok((group, 31 << 8)));
+    assert_eq!(getpgid(group), Err(ESRCH));
+
+    let session = fork().unwrap();
+    if session == 0 {
+        let pid = getpid().unwrap() as i32;
+        assert_eq!(setsid(), Ok(pid));
+        assert_eq!((getpgid(0), getsid(0)), (Ok(pid), Ok(pid)));
+        assert_eq!(setpgid(0, 1), Err(EPERM));
+        exit(32);
+    }
+    assert_eq!(waitpid(session, 0), Ok((session, 32 << 8)));
+}
 
 fn run() -> i32 {
     const ECHILD: u32 = 10;
@@ -19,6 +58,7 @@ fn run() -> i32 {
     let mut byte = [0];
     let child = fork().unwrap();
     if child == 0 {
+        assert_eq!((getpgrp(), getsid(0), getppid()), (Ok(1), Ok(1), Ok(1)));
         assert_eq!(unsafe { private.read_volatile() }, 0x28);
         unsafe { private.write_volatile(0x73) };
         assert_eq!(write(1, b"closed"), Err(EBADF));
@@ -30,8 +70,8 @@ fn run() -> i32 {
         exit(42);
     }
 
-    assert_eq!(waitpid(child, WNOHANG), Ok((0, 0)));
-    assert_eq!(waitpid(child, 0), Ok((child, 42 << 8)));
+    assert_eq!(waitpid(0, WNOHANG), Ok((0, 0)));
+    assert_eq!(waitpid(0, 0), Ok((child, 42 << 8)));
     assert_eq!(unsafe { private.read_volatile() }, 0x28);
     assert_eq!(waitpid(child, 0), Err(ECHILD));
     assert_eq!(read(file, &mut byte), Ok(1));
@@ -51,6 +91,7 @@ fn run() -> i32 {
     assert_eq!(waitpid(child, WNOHANG), Err(ECHILD));
     assert_eq!(waitpid(-1, 0), Ok((second, 11)));
     assert_eq!(waitpid(-1, WNOHANG), Err(ECHILD));
+    check_groups();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))
 }
