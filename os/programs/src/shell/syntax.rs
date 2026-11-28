@@ -73,6 +73,7 @@ struct Stage {
     first_redirect: usize,
     end_redirect: usize,
     compound: (u16, u16),
+    function: (u16, u16),
     source: (u16, u16),
     #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
     first_assignment: usize,
@@ -81,7 +82,7 @@ struct Stage {
 }
 
 impl Stage {
-    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0), source: (0, 0), first_assignment: 0, end_assignment: 0, capture_status: None };
+    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0), function: (0, 0), source: (0, 0), first_assignment: 0, end_assignment: 0, capture_status: None };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,7 +342,22 @@ impl Pipeline {
                 if bang_at(line, lexer.at) {
                     return Err(Error::Syntax);
                 }
-                if let Some((keyword, after_word)) = Keyword::at(line, lexer.at) {
+                let mut keyword = Keyword::at(line, lexer.at);
+                if keyword.is_none() {
+                    let start = lexer.at;
+                    if let Some((name_end, after_header)) = function_header(line, start)? {
+                        stage.function = (start as u16, name_end as u16);
+                        lexer.at = here::layout(lexer.expansion.here, line, after_header)?;
+                        if lexer.at == line.len() {
+                            return Err(Error::Incomplete);
+                        }
+                        keyword = Keyword::at(line, lexer.at);
+                        if keyword.is_none() {
+                            return Err(Error::Syntax);
+                        }
+                    }
+                }
+                if let Some((keyword, after_word)) = keyword {
                     if !keyword.opens_compound() {
                         return Err(Error::Syntax);
                     }
@@ -380,7 +396,7 @@ impl Pipeline {
             } else {
                 let quoted = (!lexer.expansion.checking && !lexer.expansion.noglob)
                     .then_some(self.quoted.as_mut_slice());
-                lexer.next(&mut self.text, Some(&mut self.words[args..]), quoted)?
+                lexer.next_token(&mut self.text, Some(&mut self.words[args..]), quoted, stage.function.1 != 0)?
             };
             match token {
                 Token::Words(_) | Token::Absent if compound => return Err(Error::Syntax),
@@ -404,7 +420,7 @@ impl Pipeline {
                         let key = here.register(line, at, delimiter.get(&self.text), literal, kind == RedirectKind::HereDocumentTabs)?;
                         (delimiter, Some(key))
                     } else {
-                        let Token::Word(operand) = lexer.next(&mut self.text, None, None)? else {
+                        let Token::Word(operand) = lexer.next_token(&mut self.text, None, None, stage.function.1 != 0)? else {
                             return Err(Error::Syntax);
                         };
                         (operand, None)
@@ -440,6 +456,7 @@ impl Pipeline {
                                 first: args, end: args,
                                 first_redirect: stage.end_redirect, end_redirect: stage.end_redirect,
                                 compound: (0, 0),
+                                function: (0, 0),
                                 source: (lexer.at as u16, 0),
                                 first_assignment: stage.end_assignment,
                                 end_assignment: stage.end_assignment,
@@ -510,6 +527,16 @@ impl Pipeline {
     pub(super) fn compound<'a>(&self, index: usize, source: &'a [u8]) -> Option<&'a [u8]> {
         let (start, end) = self.stages[index].compound;
         (end != 0).then(|| &source[usize::from(start)..usize::from(end)])
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn function<'a>(&self, index: usize, source: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        let stage = self.stages[index];
+        let (name, name_end) = stage.function;
+        (name_end != 0).then(|| (
+            &source[usize::from(name)..usize::from(name_end)],
+            &source[usize::from(stage.compound.0)..usize::from(stage.source.1)],
+        ))
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
@@ -635,6 +662,21 @@ fn assignment_name(source: &[u8]) -> Option<usize> {
     (len != 0 && source.get(len) == Some(&b'=')).then_some(len)
 }
 
+fn function_header(line: &[u8], start: usize) -> Result<Option<(usize, usize)>, Error> {
+    let len = line[start..].iter().enumerate().take_while(|&(at, &byte)| name_byte(byte, at == 0)).count();
+    let end = start + len;
+    let open = skip_layout(line, end, false);
+    if len == 0 || line.get(open) != Some(&b'(') {
+        return Ok(None);
+    }
+    let close = skip_layout(line, open + 1, false);
+    match line.get(close) {
+        Some(b')') => Ok(Some((end, close + 1))),
+        Some(_) => Err(Error::Syntax),
+        None => Err(Error::Incomplete),
+    }
+}
+
 #[inline(never)]
 #[cfg(target_arch = "dcpu32")]
 pub(super) fn expand_here(
@@ -691,6 +733,19 @@ fn comment_end(line: &[u8], at: usize) -> usize {
 impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     fn new(line: &'line [u8], at: usize, expansion: &'borrow mut Expansion<'env>, depth: u8) -> Self {
         Self { line, at, used: 0, grammar_depth: expansion.command_depth + depth, expansion }
+    }
+
+    fn next_token(
+        &mut self, data: &mut [u8], arguments: Option<&mut [Word]>, quoted: Option<&mut [u8]>, defer: bool,
+    ) -> Result<Token, Error> {
+        if !defer {
+            return self.next(data, arguments, quoted);
+        }
+        let checking = self.expansion.checking;
+        self.expansion.checking = true;
+        let result = self.next(data, arguments, quoted);
+        self.expansion.checking = checking;
+        result
     }
 
     fn next(
@@ -1036,6 +1091,19 @@ mod tests {
         assert_eq!(Pipeline::parse(b"a << b", 0).err(), Some(Error::Unsupported));
         assert_eq!(Pipeline::parse(b"a 10>file", 0).err(), Some(Error::Limit));
         assert!(Pipeline::parse(b"\t # comment", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn function_definitions_have_a_literal_name_and_deferred_body() {
+        let source = br#"work ( ) { echo "$1"; } >"${missing:?call only}""#;
+        let parsed = Pipeline::parse(source, 0).unwrap();
+        assert_eq!(parsed.function(0, source), Some((b"work".as_slice(), &source[9..])));
+        assert!(parsed.args(0).next().is_none());
+        assert_eq!(parse_list(b"work()"), Err(Error::Incomplete));
+        assert_eq!(parse_list(b"work()\n{ :; }"), Ok(()));
+        for invalid in [b"'work'() { :; }".as_slice(), b"work() echo no", b"work(x) { :; }"] {
+            assert_eq!(parse_list(invalid), Err(Error::Syntax));
+        }
     }
 
     #[test]

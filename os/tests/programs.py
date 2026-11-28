@@ -581,6 +581,80 @@ check-cwd --arguments "$?"
 . /dot-level-one
 check-cwd --arguments "$?"
 """
+            functions = br"""
+set -- caller 'tail word'
+STATE=initial
+worker() {
+    check-cwd --arguments "$0" "$#" "$1" "$2" "$STATE"
+    set -- replaced
+    STATE=changed
+    return 17
+    exit 99
+}
+STATE=assigned worker alpha 'two words'
+check-cwd --arguments "$?" "$#" "$1" "$2" "$STATE"
+outer ()
+if :; then
+    inner "$1"
+    check-cwd --arguments "$?" "$1"
+    return 23
+fi
+inner() { return "$1"; }
+outer 11
+check-cwd --arguments "$?"
+out() { check-cwd --arguments "$1"; } >"${OUTPUT:?at call}"
+OUTPUT=/tmp/fout
+test -e "$OUTPUT" && exit 99
+out data
+cat "$OUTPUT"
+show() { cat; } <<'ONE'; cat <<TWO
+$STATE
+ONE
+sibling $STATE
+TWO
+unset -f out
+show
+show_inside() {
+    cat <<END
+hello $1
+END
+}
+show_inside inside
+change() { change() { check-cwd --arguments new; }; check-cwd --arguments old; }
+hold() { :; }
+change
+change
+hold
+pwd() { check-cwd --arguments override; }
+pwd
+unset -f pwd
+pwd
+STATE() { check-cwd --arguments "$STATE"; }
+unset -v STATE
+STATE
+unset -f STATE
+STATE=parent
+subfunc() ( STATE=child; return 29 )
+subfunc
+check-cwd --arguments "$?" "$STATE"
+emit() { check-cwd --arguments "$1"; STATE=child; }
+emit piped | cat
+CAPTURE=$(emit captured)
+check-cwd --arguments "$CAPTURE" "$STATE"
+. /function-source
+from_source answer
+check-cwd --arguments "$?"
+recurse() { test "$1" -eq 0 && return; recurse "$(($1 - 1))"; }
+recurse 3
+check-cwd --arguments "$?"
+recurse 4
+check-cwd --arguments "$?"
+doc_recurse() { test "$1" -eq 0 && return; doc_recurse "$(($1 - 1))"; } <<'UNUSED'
+text
+UNUSED
+doc_recurse 3
+check-cwd --arguments "$?"
+"""
             heredocs = br"""
 VALUE='two words'
 cat <<END
@@ -913,6 +987,8 @@ exit 0
                                             "pipeline-status": pipeline_status,
                                             "dot-main": dot_main, "sources/profile": dot_profile,
                                             "dot-errors": dot_errors,
+                                            "functions": functions,
+                                            "function-source": b"from_source() { check-cwd --arguments \"$1\"; . /dot-level-four; return; }\n",
                                             "sources/nested": b"INNER=inside\nreturn 23\nexit 99\n",
                                             "sources/isolated": b"DOT_VALUE=child\n: \n",
                                             "dot-empty": b"# << comment\n\n",
@@ -1066,6 +1142,19 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 130_000_000, "--events", events), expected)
             print("POSIX dot and return passed with PATH search, shared state, redirections and nested sources")
+            commands = (b"sh /functions\nsh -c 'return() { :; }; pwd'\n"
+                        b"check-cwd --arguments \"$?\"\nexit\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /functions\n[/functions]\n[2]\n[alpha]\n[two words]\n[assigned]\n"
+                        b"[17]\n[2]\n[caller]\n[tail word]\n[changed]\n[11]\n[11]\n[23]\n"
+                        b"[data]\nsibling changed\n$STATE\nhello inside\n[old]\n[new]\n[override]\n/\n[]\n"
+                        b"[29]\n[parent]\n[piped]\n[[captured]]\n[parent]\n[answer]\n[24]\n[0]\n"
+                        b"sh: recurse: function nesting limit exceeded\n[2]\n[0]\n"
+                        b"$ sh -c 'return() { :; }; pwd'\nsh: return: special built-in cannot be redefined\n"
+                        b"$ check-cwd --arguments \"$?\"\n[2]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 180_000_000, "--events", events), expected)
+            print("POSIX shell functions passed with positionals, deferred redirections, return and subshells")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

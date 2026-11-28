@@ -54,6 +54,7 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub variables: &'a mut Bindings<'env>,
     pub command_depth: u8,
     pub source_depth: u8,
+    pub function_depth: u8,
     pub execution_depth: u8,
 }
 
@@ -80,6 +81,7 @@ pub(super) struct Expansion<'a> {
     pub here: Option<Here<'a>>,
     pub command_depth: u8,
     pub source_depth: u8,
+    pub function_depth: u8,
     pub execution_depth: u8,
 }
 
@@ -89,7 +91,8 @@ impl<'a> Expansion<'a> {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, checking: false,
             variables: Bindings::Read(View::EMPTY), parameter_error: None, user_home: None,
-            capture: None, capture_status: None, command_depth: 0, source_depth: 0, execution_depth: 0, here: None,
+            capture: None, capture_status: None, command_depth: 0, source_depth: 0,
+            function_depth: 0, execution_depth: 0, here: None,
         }
     }
 
@@ -109,6 +112,7 @@ impl<'a> Expansion<'a> {
             name: self.name, pid: self.pid, values: self.values,
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, pipefail: self.pipefail,
             variables: &mut self.variables, command_depth: self.command_depth, source_depth: self.source_depth,
+            function_depth: self.function_depth,
             execution_depth: self.execution_depth,
         };
         capture.run(context, source, output)
@@ -170,13 +174,43 @@ pub(super) fn decimal(mut value: u32, buffer: &mut [u8; 10]) -> &[u8] {
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
-pub(super) struct Positionals<'a> {
-    initial: Values<'a>,
+pub(super) struct PositionBuffer {
     text: [u8; MAX_LINE],
     bounds: [(u16, u16); MAX_ARGS],
     stored: bool,
     first: usize,
     len: usize,
+}
+
+#[cfg(any(target_arch = "dcpu32", test))]
+impl PositionBuffer {
+    pub(super) const fn new() -> Self {
+        Self { text: [0; MAX_LINE], bounds: [(0, 0); MAX_ARGS], stored: false, first: 0, len: 0 }
+    }
+
+    pub(super) fn load<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> bool {
+        let mut used = 0;
+        let mut count = 0;
+        for arg in args {
+            let end = used + arg.len();
+            let Some(output) = self.text.get_mut(used..end) else { return false; };
+            let Some(bound) = self.bounds.get_mut(count) else { return false; };
+            output.copy_from_slice(arg);
+            *bound = (used as u16, end as u16);
+            used = end;
+            count += 1;
+        }
+        self.stored = true;
+        self.first = 0;
+        self.len = count;
+        true
+    }
+}
+
+#[cfg(any(target_arch = "dcpu32", test))]
+pub(super) struct Positionals<'a> {
+    initial: Values<'a>,
+    buffer: PositionBuffer,
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
@@ -187,48 +221,65 @@ impl<'a> Positionals<'a> {
 
     pub(super) fn inherited(initial: Values<'a>) -> Self {
         Self {
-            initial, text: [0; MAX_LINE], bounds: [(0, 0); MAX_ARGS],
-            stored: false, first: 0, len: initial.len(),
+            initial, buffer: PositionBuffer { len: initial.len(), ..PositionBuffer::new() },
         }
     }
 
     pub(super) fn view(&self) -> Values<'_> {
-        if self.stored {
-            Values::Buffered { text: &self.text, bounds: &self.bounds[self.first..self.len] }
+        let buffer = &self.buffer;
+        if buffer.stored {
+            Values::Buffered { text: &buffer.text, bounds: &buffer.bounds[buffer.first..buffer.len] }
         } else {
-            self.initial.suffix(self.first)
+            self.initial.suffix(buffer.first)
         }
     }
 
     pub(super) fn shift(&mut self, count: usize) -> bool {
-        if count > self.len - self.first {
+        if count > self.buffer.len - self.buffer.first {
             return false;
         }
-        self.first += count;
+        self.buffer.first += count;
         true
     }
 
     pub(super) fn replace<'b>(&mut self, args: impl Iterator<Item = &'b [u8]>) -> bool {
-        let mut replacement = Self::new(&[]);
-        let mut used = 0;
-        for arg in args {
-            let end = used + arg.len();
-            let Some(output) = replacement.text.get_mut(used..end) else { return false; };
-            let Some(bound) = replacement.bounds.get_mut(replacement.len) else { return false; };
-            output.copy_from_slice(arg);
-            *bound = (used as u16, end as u16);
-            used = end;
-            replacement.len += 1;
+        let mut replacement = PositionBuffer::new();
+        if !replacement.load(args) {
+            return false;
         }
-        replacement.stored = true;
-        *self = replacement;
+        self.buffer = replacement;
         true
+    }
+
+    #[inline(never)]
+    pub(super) fn swap_buffer(&mut self, spare: &mut PositionBuffer) {
+        core::mem::swap(&mut self.buffer, spare);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn function_parameters_restore_shifted_initial_and_owned_arguments() {
+        let mut parameters = Positionals::new(&[b"zero", b"caller"]);
+        assert!(parameters.shift(1));
+        let mut frame = PositionBuffer::new();
+        assert!(frame.load([b"function".as_slice()].into_iter()));
+        parameters.swap_buffer(&mut frame);
+        assert_eq!(parameters.view().get(0), Some(b"function".as_slice()));
+        assert!(parameters.replace([b"new".as_slice()].into_iter()));
+        parameters.swap_buffer(&mut frame);
+        assert_eq!(parameters.view().get(0), Some(b"caller".as_slice()));
+
+        assert!(parameters.replace([b"owned".as_slice()].into_iter()));
+        assert!(frame.load(core::iter::empty()));
+        parameters.swap_buffer(&mut frame);
+        assert_eq!(parameters.view().len(), 0);
+        parameters.swap_buffer(&mut frame);
+        assert_eq!(parameters.view().get(0), Some(b"owned".as_slice()));
+    }
 
     #[test]
     fn shifting_and_replacing_leave_zero_and_empty_values_distinct() {

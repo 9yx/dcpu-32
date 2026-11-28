@@ -156,6 +156,34 @@ impl<'a> Here<'a> {
             bytes: entry.body?.get(self.documents.source), literal: entry.literal, tabs: entry.tabs,
         })
     }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(in crate::shell) fn append_function_documents(
+        self, command: &[u8], output: &mut [u8],
+    ) -> Result<usize, Error> {
+        let start = self.offset(command);
+        let end = start + command.len();
+        let registry = self.documents.registry.borrow();
+        let mut written = 0;
+        for entry in &registry.entries[..registry.count] {
+            if !(start..end).contains(&usize::from(entry.key)) {
+                continue;
+            }
+            let body = entry.body.ok_or(Error::Incomplete)?;
+            if usize::from(body.start) < end {
+                continue;
+            }
+            if written == 0 {
+                *output.first_mut().ok_or(Error::Limit)? = b'\n';
+                written = 1;
+            }
+            let raw = &self.documents.source[usize::from(body.start)..usize::from(entry.next)];
+            let next = written + raw.len();
+            output.get_mut(written..next).ok_or(Error::Limit)?.copy_from_slice(raw);
+            written = next;
+        }
+        Ok(written)
+    }
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]

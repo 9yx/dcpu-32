@@ -1,6 +1,7 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
 mod substitution;
 mod source;
+mod functions;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{accounts, directory, pathname};
 use super::foreground::{self, Launch, Terminal};
@@ -19,12 +20,14 @@ use dcpu32_user::{
 const MAX_ENTRY_ARGS: usize = 128;
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
 const NAME: &[u8] = b"sh";
-// A sourced input can reopen grammar nesting inside a live compound frame.
-const MAX_SOURCED_EXECUTION_DEPTH: u8 = MAX_COMPOUND_DEPTH + 1;
+// A function or sourced input can reopen grammar nesting in a live frame.
+const MAX_NESTED_EXECUTION_DEPTH: u8 = MAX_COMPOUND_DEPTH + 1;
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 struct ShellStorage {
     jobs: RefCell<Jobs>,
+    functions: RefCell<functions::Functions>,
+    function_frames: [RefCell<functions::FunctionFrame>; functions::MAX_FUNCTION_DEPTH],
     for_items: [RefCell<ForItems>; MAX_COMPOUND_DEPTH as usize],
 }
 
@@ -35,6 +38,8 @@ unsafe impl Sync for ShellStorage {}
 
 static STORAGE: ShellStorage = ShellStorage {
     jobs: RefCell::new(Jobs::new()),
+    functions: RefCell::new(functions::Functions::new()),
+    function_frames: [const { RefCell::new(functions::FunctionFrame::new()) }; functions::MAX_FUNCTION_DEPTH],
     for_items: [const { RefCell::new(ForItems::new()) }; MAX_COMPOUND_DEPTH as usize],
 };
 type Pipe = (i32, i32);
@@ -171,6 +176,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         parameters: Positionals::new(&initial[..count]),
         command_depth: 0,
         source_depth: 0,
+        function_depth: 0,
         execution_depth: 0,
     };
     let status = match invocation {
@@ -210,6 +216,7 @@ struct Shell<'a> {
     parameters: Positionals<'a>,
     command_depth: u8,
     source_depth: u8,
+    function_depth: u8,
     execution_depth: u8,
 }
 
@@ -231,6 +238,7 @@ impl Shell<'_> {
             capture: if evaluate { Some(self.jobs) } else { None }, capture_status: None,
             command_depth: self.command_depth, here,
             source_depth: self.source_depth,
+            function_depth: self.function_depth,
             execution_depth: self.execution_depth,
         }
     }
@@ -358,7 +366,7 @@ impl Shell<'_> {
     }
 
     fn line(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
-        if !interactive || self.source_depth != 0 {
+        if !interactive || self.source_depth != 0 || self.function_depth != 0 {
             foreground::refresh(&mut self.jobs);
         }
         if line.windows(2).any(|pair| pair == b"<<") {
@@ -434,7 +442,7 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_compound(&mut self, source: &[u8], interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
-        if self.source_depth != 0 && self.execution_depth >= MAX_SOURCED_EXECUTION_DEPTH {
+        if (self.source_depth != 0 || self.function_depth != 0) && self.execution_depth >= MAX_NESTED_EXECUTION_DEPTH {
             return Err(Error::Limit);
         }
         self.execution_depth += 1;
@@ -651,13 +659,21 @@ impl Shell<'_> {
             return Flow::Continue;
         }
         if pipeline.len() == 1 && !background {
+            if let Some((name, body)) = pipeline.function(0, line) {
+                let flow = self.define_function(name, body, here, interactive);
+                if pipeline.is_negated() && flow == Flow::Continue {
+                    self.status = u8::from(self.status == 0);
+                }
+                return flow;
+            }
             let compound = pipeline.compound(0, line).filter(|source| !Compound::requires_subshell(source));
             let mut args = pipeline.args(0);
             let command = args.next();
-            let builtin = command.filter(|name| is_builtin(name));
+            let function = command.filter(|name| !is_special_builtin(name) && functions::defined(name));
+            let builtin = command.filter(|name| function.is_none() && is_builtin(name));
             let assignments = pipeline.assignments(0, line);
             let has_assignments = assignments.len() != 0;
-            if compound.is_some() || builtin.is_some() || (command.is_none() && has_assignments) {
+            if compound.is_some() || function.is_some() || builtin.is_some() || (command.is_none() && has_assignments) {
                 let mut saved = SavedDescriptors::new();
                 let redirected = redirection::apply(pipeline.redirects(0), self.noclobber,
                     |fd| saved.save(fd), |fd, key| self.install_document(fd, key, here));
@@ -676,7 +692,9 @@ impl Shell<'_> {
                             self.temporary_builtin(name, args, terminal, assignments, here)
                         } else {
                             self.assign(assignments, false, here).map(|capture_status| {
-                                if let Some(name) = builtin {
+                                if let Some(name) = function {
+                                    self.invoke_function(name, args, terminal, interactive)
+                                } else if let Some(name) = builtin {
                                     self.builtin(name, args, terminal, None, interactive)
                                 } else {
                                     self.status = capture_status.or(document_status).or(pipeline.capture_status(0)).unwrap_or(0);
@@ -734,7 +752,7 @@ impl Shell<'_> {
             b"pwd" => directory::pwd(args),
             b":" => 0,
             b"." => return self.dot(args, terminal, interactive),
-            b"return" => return self.return_from_source(args, interactive),
+            b"return" => return self.return_from_call(args, interactive),
             b"read" => {
                 let status = super::read::run(args, &mut self.variables, temporary, self.interactive);
                 if status == 128 + SIGINT as u8 && self.interrupted() {
@@ -861,6 +879,8 @@ impl Shell<'_> {
             if !valid_name(name) || (!functions && !self.variables.unset(name)) {
                 diagnostic(b"unset", name, b"invalid name or variable limit");
                 status = 1;
+            } else if functions {
+                STORAGE.functions.borrow_mut().remove(name);
             }
         }
         status
@@ -1143,6 +1163,10 @@ impl Shell<'_> {
     }
 
     fn child_stage(&mut self, pipeline: &Pipeline, line: &[u8], stage: usize, here: Option<Here<'_>>) -> ! {
+        if let Some((name, body)) = pipeline.function(stage, line) {
+            self.define_function(name, body, here, false);
+            exit(i32::from(self.status));
+        }
         let document_status = match redirection::apply(pipeline.redirects(stage), self.noclobber,
             |_| Ok(()), |fd, key| self.install_document(fd, key, here))
         {
@@ -1162,8 +1186,9 @@ impl Shell<'_> {
         }
         let mut args = pipeline.args(stage);
         let command = args.next();
+        let function = command.is_some_and(|name| !is_special_builtin(name) && functions::defined(name));
         let capture_status = match self.assign(
-            pipeline.assignments(stage, line), command.is_some_and(|name| !is_special_builtin(name)), here,
+            pipeline.assignments(stage, line), !function && command.is_some_and(|name| !is_special_builtin(name)), here,
         ) {
             Ok(status) => status,
             Err(error) => {
@@ -1174,6 +1199,11 @@ impl Shell<'_> {
         let Some(command) = command else {
             exit(i32::from(capture_status.or(document_status).or(pipeline.capture_status(stage)).unwrap_or(0)));
         };
+        if function {
+            self.enter_job_subshell();
+            self.invoke_function(command, args, None, false);
+            exit(i32::from(self.status));
+        }
         if is_builtin(command) {
             if command == b"." {
                 self.enter_job_subshell();

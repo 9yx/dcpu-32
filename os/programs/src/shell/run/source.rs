@@ -5,7 +5,7 @@ use dcpu32_user::{
 };
 use dcpu32_user::stat::{S_IFDIR, S_IFMT};
 use super::{diagnostic, exit_status, CommandInput, Flow, Shell, Terminal, DEFAULT_PATH, REDIRECT_FDS};
-use super::MAX_SOURCED_EXECUTION_DEPTH;
+use super::MAX_NESTED_EXECUTION_DEPTH;
 
 const MAX_SOURCE_DEPTH: u8 = 4;
 
@@ -96,7 +96,7 @@ impl Shell<'_> {
             self.status = 2;
             return if interactive { Flow::Continue } else { Flow::Exit };
         };
-        if self.source_depth >= MAX_SOURCE_DEPTH || self.execution_depth >= MAX_SOURCED_EXECUTION_DEPTH {
+        if self.source_depth >= MAX_SOURCE_DEPTH || self.execution_depth >= MAX_NESTED_EXECUTION_DEPTH {
             diagnostic(b".", file, b"source nesting limit exceeded");
             self.status = 2;
             return if interactive { Flow::Continue } else { Flow::Exit };
@@ -127,11 +127,11 @@ impl Shell<'_> {
         }
     }
 
-    pub(super) fn return_from_source<'a>(
+    pub(super) fn return_from_call<'a>(
         &mut self, args: impl Iterator<Item = &'a [u8]>, interactive: bool,
     ) -> Flow {
-        if self.source_depth == 0 {
-            diagnostic(b"return", b"", b"outside a sourced file");
+        if self.source_depth == 0 && self.function_depth == 0 {
+            diagnostic(b"return", b"", b"outside a function or sourced file");
             self.status = 2;
             return if interactive { Flow::Continue } else { Flow::Exit };
         }
