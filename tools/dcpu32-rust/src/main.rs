@@ -1,6 +1,7 @@
-//! Outer build driver. LLVM produces a static RV32IM intermediate through Cargo.
+//! Guest build driver for the native LLVM target and the Cargo RV32IM bridge.
 mod image;
 mod lower;
+mod native_link;
 
 use std::{
     env, fs,
@@ -9,7 +10,7 @@ use std::{
 };
 
 const TARGET: &str = "riscv32im-unknown-none-elf";
-const USAGE: &str = "dcpu32-rust build --manifest-path APP/Cargo.toml --bin NAME --output APP.elf [--target-dir DIR]\n       dcpu32-rust translate INPUT.elf OUTPUT.elf";
+const USAGE: &str = "dcpu32-rust build --manifest-path APP/Cargo.toml --bin NAME --output APP.elf [--target-dir DIR]\n       dcpu32-rust translate INPUT.elf OUTPUT.elf\n       dcpu32-rust link OUTPUT.elf INPUT.o...";
 
 fn translate(input: &Path, output: &Path) -> Result<(), String> {
     let bytes = fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
@@ -92,6 +93,12 @@ fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let result = match args.as_slice() {
         [cmd, tail @ ..] if cmd == "build" => build(tail),
+        [cmd, output, inputs @ ..] if cmd == "link" && !inputs.is_empty() => inputs
+            .iter()
+            .map(|p| fs::read(p).map_err(|e| format!("{p}: {e}")))
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|objects| native_link::link(&objects, "_start"))
+            .and_then(|bytes| fs::write(output, bytes).map_err(|e| format!("{output}: {e}"))),
         [cmd, input, output] if cmd == "translate" => {
             translate(Path::new(input), Path::new(output))
         }

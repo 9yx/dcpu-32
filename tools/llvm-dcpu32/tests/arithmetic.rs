@@ -1,0 +1,29 @@
+#![no_std]
+
+// Six word-sized arguments force the last two across the stack ABI.
+#[no_mangle]
+pub extern "C" fn rust_mix(x: u32, y: u32, bias: u32, sub: u32, count: u32, extra: u32) -> u32 {
+    x.wrapping_mul(31)
+        .wrapping_add(y ^ (y >> 9))
+        .rotate_left(7)
+        .wrapping_add(bias)
+        .wrapping_sub(sub)
+        .wrapping_add((count & 31) << 2)
+        .wrapping_add(extra >> 20)
+}
+
+#[no_mangle]
+pub extern "C" fn rust_predicates(x: u32, y: u32) -> u32 {
+    let a = x as i32;
+    let b = y as i32;
+    (x == y) as u32
+        | (((x != y) as u32) << 1)
+        | (((x < y) as u32) << 2)
+        | (((x <= y) as u32) << 3)
+        | (((x > y) as u32) << 4)
+        | (((x >= y) as u32) << 5)
+        | (((a < b) as u32) << 6)
+        | (((a <= b) as u32) << 7)
+        | (((a > b) as u32) << 8)
+        | (((a >= b) as u32) << 9)
+}
