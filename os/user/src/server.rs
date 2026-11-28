@@ -7,7 +7,7 @@ use crate::{
     filesystem::{FileSystem, Node},
     pathname::{self, AbsolutePath, FinalLink, Pathname, Resolved, SearchBase, WorkingDirectory},
     pipe::End,
-    socket::{stream_flags, UnixAddress, ADDRESS_BYTES},
+    socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOL_SOCKET, SO_ERROR},
     protocol::*,
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFSOCK},
     terminal::Terminal,
@@ -33,6 +33,12 @@ pub fn signals_broken_pipe(words: Message) -> bool {
     words[0] == crate::EPIPE && words[2] != NO_SIGPIPE
 }
 
+#[derive(Clone, Copy)]
+enum SocketWait {
+    Accept(u32, usize),
+    Connect(usize),
+}
+
 struct ProcessFiles {
     pid: u32,
     descriptors: Descriptors,
@@ -42,7 +48,7 @@ struct ProcessFiles {
     exec: ExecTransfer,
     pipe: PipeState,
     poll: PollRequest,
-    accept: Option<(u32, usize)>,
+    socket_wait: Option<SocketWait>,
 }
 
 impl ProcessFiles {
@@ -56,7 +62,7 @@ impl ProcessFiles {
             exec: ExecTransfer::new(),
             pipe: PipeState::new(),
             poll: PollRequest::new(),
-            accept: None,
+            socket_wait: None,
         }
     }
 }
@@ -236,7 +242,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let args = (request[1], request[3] as usize);
             let reply = Self::accept_socket(process, &mut self.files, args, copy_output);
             if reply.is_none() {
-                process.accept = Some(args);
+                process.socket_wait = Some(SocketWait::Accept(args.0, args.1));
                 self.pending_io |= 1 << slot;
             }
             return reply;
@@ -302,6 +308,28 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal: &mut self.terminal,
             fs: &mut self.fs,
         };
+        if matches!(request[0], SOCKET_CONNECT | SOCKET_CONNECT_WAIT) {
+            let [operation, fd, _, size] = request;
+            let result = if operation == SOCKET_CONNECT {
+                request_context.connect_socket(caller, fd, size as usize, self.poll_clock)
+            } else {
+                request_context.descriptors.socket_index(fd).and_then(|index| {
+                    match request_context.files.connect_result(index) {
+                        Some(result) => result.map(|()| None),
+                        None => Ok(Some(index)),
+                    }
+                })
+            };
+            return match result {
+                Ok(Some(index)) => {
+                    process.socket_wait = Some(SocketWait::Connect(index));
+                    self.pending_io |= 1 << slot;
+                    None
+                }
+                Ok(None) => Some([0; 4]),
+                Err(errno) => Some([errno, 0, 0, 0]),
+            };
+        }
         Some(request_context.dispatch(caller, request, put, get))
     }
 
@@ -322,7 +350,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.pathname = Pathname::new();
                 process.exec.reset();
                 process.pipe.reset();
-                process.accept = None;
+                process.socket_wait = None;
                 self.pending_io &= !(1 << slot);
                 self.terminal_waiters &= !(1 << slot);
                 self.clear_poll(slot);
@@ -331,7 +359,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.fs.close_released(self.files.take_closed_archive());
     }
 
-    /// Discard a blocked I/O operation before acknowledging the kernel event.
+    /// Detach a blocked IPC call before acknowledging the kernel event.
     pub fn cancel_io(&mut self, pid: u32) -> bool {
         let Some(slot) = task_slot(pid).filter(|&slot| self.processes[slot].pid == pid)
         else {
@@ -341,7 +369,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.terminal_waiters &= !(1 << slot);
         self.pending_io &= !(1 << slot);
         terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
-            || self.processes[slot].accept.take().is_some()
+            // POSIX connect keeps its attempt after the calling process receives EINTR.
+            || self.processes[slot].socket_wait.take().is_some()
     }
 
     #[inline]
@@ -439,12 +468,17 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         })?;
         match result {
             Ok((fd, len)) => Some([0, fd, len, 0]),
-            Err(crate::EAGAIN) if process.accept.is_some() => None,
+            Err(crate::EAGAIN) if process.socket_wait.is_some() => None,
             Err(errno) => Some([errno, 0, 0, 0]),
         }
     }
 
+    pub fn io_deadline(&self) -> Option<u64> {
+        self.poll_deadline().into_iter().chain(self.files.connect_deadline()).min()
+    }
+
     pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {
+        self.files.advance_connects(self.poll_clock);
         if self.pending_io == 0 {
             return None;
         }
@@ -456,15 +490,19 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             let process = &mut self.processes[slot];
             let caller = process.pid;
-            let reply = if let Some(args) = process.accept {
-                Self::accept_socket(process, &mut self.files, args, copy_output)
-            } else {
-                process.pipe.resume(&mut self.files.pipes, self.scratch, |bytes| {
+            let reply = match process.socket_wait {
+                Some(SocketWait::Accept(fd, size)) => {
+                    Self::accept_socket(process, &mut self.files, (fd, size), copy_output)
+                }
+                Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
+                    [result.err().unwrap_or(0), 0, 0, 0]
+                }),
+                None => process.pipe.resume(&mut self.files.pipes, self.scratch, |bytes| {
                     copy_output(caller, bytes)
-                })
+                }),
             };
             if let Some(reply) = reply {
-                process.accept = None;
+                process.socket_wait = None;
                 self.pending_io &= !(1 << slot);
                 self.next_pending = (slot + 1) % MAX_TASKS;
                 return Some((caller, reply));
@@ -491,7 +529,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.pathname = Pathname::new();
         old.exec.reset();
         old.pipe.reset();
-        old.accept = None;
+        old.socket_wait = None;
         self.pending_io &= !(1 << slot);
         self.clear_poll(slot);
         Ok(child)
@@ -567,7 +605,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 .and_then(|flags| self.descriptors.socket(flags, self.files)),
             SOCKET_BIND if header == SOCKET_BIND => self.bind_socket(caller, fd, hi as usize).map(|()| 0),
             SOCKET_LISTEN if header == SOCKET_LISTEN => self.descriptors.listen(fd, lo as i32, self.files),
-            SOCKET_CONNECT if header == SOCKET_CONNECT => self.connect_socket(caller, fd, hi as usize),
+            SOCKET_GETOPT if header == SOCKET_GETOPT => self.socket_option(fd, lo as i32, hi as i32),
             SOCKET_NAME | SOCKET_PEER if header == (header & 0xffff) => {
                 self.socket_name(caller, fd, hi as usize, header == SOCKET_PEER)
             }
@@ -1091,6 +1129,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn bind_socket(&mut self, caller: u32, fd: u32, size: usize) -> Result<(), u32> {
         let index = self.descriptors.socket_index(fd)?;
+        if self.files.connecting(index) {
+            return Err(EINVAL);
+        }
         let socket = self.files.socket(index);
         if socket.binding.is_some() || socket.queues.is_some() {
             return Err(EINVAL);
@@ -1114,18 +1155,26 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         UnixAddress::decode(bytes)
     }
 
-    fn connect_socket(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
+    fn connect_socket(
+        &mut self, caller: u32, fd: u32, size: usize, clock: fn() -> Result<u64, u32>,
+    ) -> Result<Option<usize>, u32> {
         let index = self.descriptors.socket_index(fd)?;
-        if self.files.socket(index).queues.is_some() {
-            return Err(crate::EISCONN);
-        }
+        self.files.check_connect(index)?;
         let address = self.socket_address(caller, size)?;
         let found = pathname::lookup(
             self.fs, &self.cwd.relative(), self.credentials.effective(),
             address.path().ok_or(EINVAL)?, FinalLink::Follow,
         )?;
         let inode = self.fs.connect_socket(found, self.credentials)?;
-        self.descriptors.connect(index, inode, self.files)
+        self.files.start_connect(index, inode, clock).map(|wait| wait.then_some(index))
+    }
+
+    fn socket_option(&mut self, fd: u32, level: i32, option: i32) -> Result<u32, u32> {
+        let index = self.descriptors.socket_index(fd)?;
+        if (level, option) != (SOL_SOCKET, SO_ERROR) {
+            return Err(crate::ENOPROTOOPT);
+        }
+        Ok(self.files.socket(index).take_error())
     }
 
     fn socket_name(&mut self, caller: u32, fd: u32, size: usize, peer: bool) -> Result<u32, u32> {

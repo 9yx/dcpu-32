@@ -7,13 +7,13 @@ use crate::{
     client::restart_deferred,
     protocol::{
         READ_PIPE, SHUTDOWN, SOCKET, SOCKETPAIR, SOCKET_ACCEPT, SOCKET_BIND, SOCKET_CONNECT,
-        SOCKET_LISTEN, SOCKET_NAME, SOCKET_PEER, SOCKET_RECV, SOCKET_SEND,
+        SOCKET_CONNECT_WAIT, SOCKET_GETOPT, SOCKET_LISTEN, SOCKET_NAME, SOCKET_PEER, SOCKET_RECV, SOCKET_SEND,
     },
     transport::{call, call_buffer, call_buffer_words, call_read_buffer, call_words},
     EIO, EOPNOTSUPP,
 };
 #[cfg(target_arch = "dcpu32")]
-use dcpu32_os_abi::IO_BUFFER_MAX;
+use dcpu32_os_abi::{signal::RESTART_DEFERRED, IO_BUFFER_MAX};
 
 pub const AF_UNIX: i32 = 1;
 pub const AF_LOCAL: i32 = AF_UNIX;
@@ -32,6 +32,8 @@ pub const MSG_EOR: i32 = 0x0080;
 pub const MSG_WAITALL: i32 = 0x0100;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
 
+pub const SOL_SOCKET: i32 = 1;
+pub const SO_ERROR: i32 = 4;
 pub const SOMAXCONN: usize = 8;
 pub const UNIX_PATH_MAX: usize = 108;
 pub(crate) const ADDRESS_BYTES: usize = 2 + UNIX_PATH_MAX;
@@ -135,7 +137,17 @@ pub fn listen(fd: i32, backlog: i32) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn connect(fd: i32, address: &UnixAddress) -> Result<(), u32> {
-    call_read_buffer(SOCKET_CONNECT, fd as u32, address.bytes()).map(|_| ())
+    match call_read_buffer(SOCKET_CONNECT, fd as u32, address.bytes()) {
+        Err(RESTART_DEFERRED) => restart_deferred(|| call([SOCKET_CONNECT_WAIT, fd as u32, 0, 0]))
+            .map(|_| ()),
+        result => result.map(|_| ()),
+    }
+}
+
+/// Read and clear the asynchronous error with `SOL_SOCKET, SO_ERROR`.
+#[cfg(target_arch = "dcpu32")]
+pub fn getsockopt(fd: i32, level: i32, option: i32) -> Result<i32, u32> {
+    call([SOCKET_GETOPT, fd as u32, level as u32, option as u32]).map(|value| value as i32)
 }
 
 #[cfg(target_arch = "dcpu32")]

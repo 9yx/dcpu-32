@@ -58,6 +58,7 @@ pub const ELOOP: u32 = 40;
 const EOVERFLOW: u32 = 75;
 pub const ENOTSOCK: u32 = 88;
 pub const EPROTOTYPE: u32 = 91;
+pub const ENOPROTOOPT: u32 = 92;
 pub const EPROTONOSUPPORT: u32 = 93;
 pub const EOPNOTSUPP: u32 = 95;
 const ENOTSUP: u32 = EOPNOTSUPP;
@@ -65,7 +66,10 @@ pub const EAFNOSUPPORT: u32 = 97;
 pub const EADDRINUSE: u32 = 98;
 pub const EISCONN: u32 = 106;
 pub const ENOTCONN: u32 = 107;
+pub const ETIMEDOUT: u32 = 110;
 pub const ECONNREFUSED: u32 = 111;
+pub const EALREADY: u32 = 114;
+pub const EINPROGRESS: u32 = 115;
 
 #[cfg(any(target_arch = "dcpu32", test))]
 mod client;

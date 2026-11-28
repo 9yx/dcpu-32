@@ -130,6 +130,8 @@ pub(crate) const SOCKET_LISTEN: u32 = 82;
 pub(crate) const SOCKET_CONNECT: u32 = 83;
 pub(crate) const SOCKET_ACCEPT: u32 = 84;
 pub(crate) const SOCKET_PEER: u32 = 85;
+pub(crate) const SOCKET_GETOPT: u32 = 86;
+pub(crate) const SOCKET_CONNECT_WAIT: u32 = 87;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.
 pub(crate) const NO_SIGPIPE: u32 = 1;
 pub(crate) const TIMES_HEADER: usize = 24;

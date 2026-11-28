@@ -52,7 +52,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
             // The kernel masks the board IRQ whenever this service is runnable.
             unsafe { UART_ENABLE.write_volatile(u32::from(enabled)) };
         }
-        let Some(event) = receive_event_until(watch_uart, server.poll_deadline()) else { break; };
+        let Some(event) = receive_event_until(watch_uart, server.io_deadline()) else { break; };
         if watch_uart {
             if server.poll_terminal(get).is_err() {
                 return 1;

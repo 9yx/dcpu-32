@@ -385,6 +385,27 @@ pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *m
 }
 
 /// # Safety
+/// The value buffer is writable up to its supplied capacity. Length is readable and writable.
+#[no_mangle]
+pub unsafe extern "C" fn getsockopt(
+    fd: c_int, level: c_int, option: c_int, value: *mut c_void, length: *mut c_uint,
+) -> c_int {
+    if value.is_null() || length.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(crate::socket::getsockopt(fd, level, option).map(|result| {
+        let bytes = result.to_ne_bytes();
+        let capacity = unsafe { length.read() } as usize;
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast(), capacity.min(bytes.len()));
+            if capacity >= bytes.len() {
+                length.write(bytes.len() as c_uint);
+            }
+        }
+    }))
+}
+
+/// # Safety
 /// A non-null fds points to two writable C integers.
 #[no_mangle]
 pub unsafe extern "C" fn socketpair(

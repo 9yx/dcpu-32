@@ -20,6 +20,8 @@
 #define MSG_WAITALL 0x0100
 #define MSG_NOSIGNAL 0x4000
 #define SOMAXCONN 8
+#define SOL_SOCKET 1
+#define SO_ERROR 4
 
 typedef unsigned short sa_family_t;
 typedef unsigned int socklen_t;
@@ -40,6 +42,7 @@ int listen(int socket, int backlog);
 int accept(int socket, struct sockaddr *address, socklen_t *length);
 int getsockname(int socket, struct sockaddr *address, socklen_t *length);
 int getpeername(int socket, struct sockaddr *address, socklen_t *length);
+int getsockopt(int socket, int level, int option, void *value, socklen_t *length);
 int socketpair(int domain, int type, int protocol, int fds[2]);
 ssize_t send(int socket, const void *buffer, size_t length, int flags);
 ssize_t recv(int socket, void *buffer, size_t length, int flags);

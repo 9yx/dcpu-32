@@ -10,4 +10,4 @@ for image in images:
     )
     assert result.returncode == 0, result
     assert result.stdout == b"socketpair and Unix sockets ok\nconsole: stopped\n", result
-print("POSIX stream sockets passed with bulk I/O, descriptor sharing and pathname binding")
+print("POSIX stream sockets passed with bulk I/O, pathname binding, connect deadlines and interruptible completion")

@@ -147,7 +147,9 @@ impl<D: BlockDevice> Server<'_, D> {
                     Ok(OpenFile::Console(_, End::Read)) => terminal_events,
                     Ok(OpenFile::Socket(index)) => {
                         let socket = self.files.socket(index);
-                        let events = if socket.has_pending() {
+                        let events = if socket.has_error() {
+                            POLLOUT | POLLERR
+                        } else if socket.has_pending() {
                             READ_EVENTS
                         } else if let Some((input, output)) = socket.queues {
                             self.files.pipes.socket_events(input, output)

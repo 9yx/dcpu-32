@@ -46,6 +46,7 @@ int *__dcpu_errno_location(void);
 #define EOVERFLOW 75
 #define ENOTSOCK 88
 #define EPROTOTYPE 91
+#define ENOPROTOOPT 92
 #define EPROTONOSUPPORT 93
 #define ENOTSUP 95
 #define EOPNOTSUPP ENOTSUP
@@ -53,6 +54,9 @@ int *__dcpu_errno_location(void);
 #define EADDRINUSE 98
 #define EISCONN 106
 #define ENOTCONN 107
+#define ETIMEDOUT 110
 #define ECONNREFUSED 111
+#define EALREADY 114
+#define EINPROGRESS 115
 
 #endif
