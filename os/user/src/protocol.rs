@@ -49,6 +49,8 @@ pub(crate) const CHDIR_BEGIN: u32 = 28;
 pub(crate) const CHDIR_PATH: u32 = 29;
 pub(crate) const GETCWD: u32 = 30;
 pub(crate) const FCHDIR: u32 = 31;
+// WRITE_FILE_BUFFER uses a read-only grant on the blocked caller's bytes.
+pub(crate) const WRITE_FILE_BUFFER: u32 = 32;
 pub(crate) const INLINE: usize = 8;
 // A full ustar member path (256 bytes), a leading slash and a final NUL.
 pub(crate) const PATH_MAX: usize = 258;

@@ -54,6 +54,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "tmpfs-probe"
+path = "src/bin/tmpfs-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "multi-probe"
 path = "src/bin/multi-probe.rs"
 test = false

@@ -1,10 +1,11 @@
 //! Per-process pathname transfer. Lookup consumes the staged path, so a
 //! retry starts with a new pathname.
 use crate::{
-    archive::{Archive, BlockDevice, File},
+    archive::BlockDevice,
+    filesystem::{FileSystem, Node},
     protocol::PATH_MAX,
-    EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, O_CLOEXEC, O_CLOFORK, O_DIRECTORY, O_NONBLOCK,
-    O_RDONLY, O_RDWR, O_WRONLY,
+    EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_TRUNC,
 };
 
 #[derive(Clone, Copy)]
@@ -65,15 +66,16 @@ pub(crate) struct Pathname {
     size: usize,
     received: usize,
     pub(crate) flags: u32,
+    pub(crate) mode: u32,
     operation: u32,
 }
 
 impl Pathname {
     pub(crate) const fn new() -> Self {
-        Self { data: [0; PATH_MAX - 1], size: 0, received: 0, flags: 0, operation: 0 }
+        Self { data: [0; PATH_MAX - 1], size: 0, received: 0, flags: 0, mode: 0, operation: 0 }
     }
 
-    pub(crate) fn begin(&mut self, operation: u32, size: usize, flags: u32) -> Result<u32, u32> {
+    pub(crate) fn begin(&mut self, operation: u32, size: usize, flags: u32, mode: u32) -> Result<u32, u32> {
         self.size = 0;
         self.received = 0;
         if size == 0 {
@@ -82,12 +84,13 @@ impl Pathname {
         if size > self.data.len() {
             return Err(ENAMETOOLONG);
         }
-        match flags & !(O_CLOEXEC | O_CLOFORK | O_DIRECTORY | O_NONBLOCK) {
-            O_RDONLY => (),
-            O_WRONLY | O_RDWR => return Err(EROFS),
-            _ => return Err(EINVAL),
+        let allowed = O_ACCMODE | O_APPEND | O_CLOEXEC | O_CLOFORK | O_CREAT
+            | O_DIRECTORY | O_EXCL | O_NONBLOCK | O_TRUNC;
+        if flags & !allowed != 0 || flags & O_ACCMODE == O_ACCMODE {
+            return Err(EINVAL);
         }
         self.flags = flags;
+        self.mode = mode;
         self.operation = operation;
         self.size = size;
         Ok(0)
@@ -109,19 +112,27 @@ impl Pathname {
     }
 
     pub(crate) fn take<D: BlockDevice>(
-        &mut self, cwd: &AbsolutePath, archive: &mut Archive<D>,
-    ) -> Result<(File, AbsolutePath), u32> {
+        &mut self, cwd: &AbsolutePath, fs: &mut FileSystem<'_, D>,
+    ) -> Result<(Node, AbsolutePath), u32> {
+        self.take_with(cwd, fs, |fs, name, _| fs.entry(name))
+    }
+
+    pub(crate) fn take_with<D: BlockDevice>(
+        &mut self, cwd: &AbsolutePath, fs: &mut FileSystem<'_, D>,
+        leaf: impl FnOnce(&mut FileSystem<'_, D>, &[u8], bool) -> Result<Node, u32>,
+    ) -> Result<(Node, AbsolutePath), u32> {
         let size = core::mem::take(&mut self.size);
         if size == 0 || self.received != size {
             return Err(EINVAL);
         }
-        lookup(archive, cwd, &self.data[..size])
+        lookup(fs, cwd, &self.data[..size], leaf)
     }
 }
 
 fn lookup<D: BlockDevice>(
-    archive: &mut Archive<D>, cwd: &AbsolutePath, path: &[u8],
-) -> Result<(File, AbsolutePath), u32> {
+    fs: &mut FileSystem<'_, D>, cwd: &AbsolutePath, path: &[u8],
+    leaf: impl FnOnce(&mut FileSystem<'_, D>, &[u8], bool) -> Result<Node, u32>,
+) -> Result<(Node, AbsolutePath), u32> {
     let mut normalized = if path.starts_with(b"/") { AbsolutePath::ROOT } else { *cwd };
     let mut parts = path.split(|&byte| byte == b'/').filter(|part| !part.is_empty()).peekable();
     while let Some(part) = parts.next() {
@@ -134,16 +145,18 @@ fn lookup<D: BlockDevice>(
             _ => (),
         }
         normalized.push(part)?;
-        let entry = archive.entry(normalized.member())?;
-        let last = parts.peek().is_none();
-        if (!last || path.ends_with(b"/")) && !entry.is_directory() {
-            return Err(ENOTDIR);
-        }
-        if last {
+        if parts.peek().is_none() {
+            let directory = path.ends_with(b"/");
+            let entry = leaf(fs, normalized.member(), directory)?;
+            if directory && !entry.is_directory() {
+                return Err(ENOTDIR);
+            }
             return Ok((entry, normalized));
         }
+        if !fs.entry(normalized.member())?.is_directory() {
+            return Err(ENOTDIR);
+        }
     }
-    let member = normalized.member();
-    let entry = if member.is_empty() { File::ROOT } else { archive.entry(member)? };
+    let entry = leaf(fs, normalized.member(), true)?;
     Ok((entry, normalized))
 }

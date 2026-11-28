@@ -3,7 +3,8 @@
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
 use dcpu32_os_abi::{
-    task_slot, BootTask, CALL_WRITE_BUFFER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
+    task_slot, BootTask, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER,
+    DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
     IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, SERVER_PID, SERVER_SLOT as SERVER, WAITPID, WNOHANG,
 };
 
@@ -406,7 +407,7 @@ impl Kernel {
     fn deliver(&mut self, caller: usize) {
         let frame = &self.tasks[caller].frame;
         let mut words = frame.payload();
-        if frame.regs[EX] == CALL_WRITE_BUFFER {
+        if matches!(frame.regs[EX], CALL_WRITE_BUFFER | CALL_READ_BUFFER) {
             // Retain the address exclusively in the blocked client's frame.
             words[2] = 0;
         }
@@ -509,7 +510,7 @@ impl Kernel {
         }
     }
 
-    fn call_write_buffer(&mut self, caller: usize, start: u32, len: u32) {
+    fn call_buffer(&mut self, caller: usize, start: u32, len: u32) {
         if len == 0 || len as usize > IO_BUFFER_MAX {
             self.tasks[caller].error(EINVAL);
         } else if start.checked_add(len - 1).is_none() {
@@ -519,25 +520,29 @@ impl Kernel {
         }
     }
 
-    fn copy_to_caller(&mut self, mut transfer: impl FnMut(BufferCopy) -> Result<(), u32>) {
+    fn copy_client_buffer(
+        &mut self, to_client: bool, mut transfer: impl FnMut(BufferCopy) -> Result<(), u32>,
+    ) {
         let Some(caller) = self.transaction_owner() else {
             return;
         };
         let server = &self.tasks[SERVER].frame;
         let client = &self.tasks[caller].frame;
-        let [source, len, _, _] = server.payload();
-        let [_, _, destination, capacity] = client.payload();
-        if client.regs[EX] != CALL_WRITE_BUFFER || len == 0 || len > capacity {
+        let [server_addr, len, _, _] = server.payload();
+        let [_, _, client_addr, capacity] = client.payload();
+        let call = if to_client { CALL_WRITE_BUFFER } else { CALL_READ_BUFFER };
+        if client.regs[EX] != call || len == 0 || len > capacity {
             self.tasks[SERVER].error(EINVAL);
             return;
         }
-        match transfer(BufferCopy {
-            source_root: server.root,
-            source,
-            destination_root: client.root,
-            destination,
-            len,
-        }) {
+        let server_window = (server.root, server_addr);
+        let client_window = (client.root, client_addr);
+        let ((source_root, source), (destination_root, destination)) = if to_client {
+            (server_window, client_window)
+        } else {
+            (client_window, server_window)
+        };
+        match transfer(BufferCopy { source_root, source, destination_root, destination, len }) {
             Ok(()) => {
                 // Consume the grant once. The ordinary reply still owns the call.
                 self.tasks[caller].frame.regs[EX] = 0;
@@ -557,9 +562,9 @@ impl Kernel {
         match (frame.regs[EX], self.current) {
             (0, _) => self.terminate((frame.regs[A] & 255) << 8),
             (1, caller) if caller != SERVER && frame.regs[A] == SERVER_PID => self.call(caller),
-            (CALL_WRITE_BUFFER, caller) if caller != SERVER && frame.regs[A] == SERVER_PID => {
+            (CALL_WRITE_BUFFER | CALL_READ_BUFFER, caller) if caller != SERVER && frame.regs[A] == SERVER_PID => {
                 let [_, _, start, len] = frame.payload();
-                self.call_write_buffer(caller, start, len);
+                self.call_buffer(caller, start, len);
             }
             (2, SERVER) => self.receive(false),
             (RECEIVE_EVENT, SERVER) => self.receive(true),
@@ -570,7 +575,9 @@ impl Kernel {
             }
             (FORK_CALLER, SERVER) => self.fork_caller(copy),
             (EXEC_CALLER, SERVER) => self.exec_caller(exec),
-            (COPY_TO_CALLER, SERVER) => self.copy_to_caller(transfer),
+            (op @ (COPY_TO_CALLER | COPY_FROM_CALLER), SERVER) => {
+                self.copy_client_buffer(op == COPY_TO_CALLER, transfer)
+            }
             (WAITPID, caller) if caller != SERVER => self.waitpid(frame.regs[A], frame.regs[B]),
             _ => self.tasks[self.current].fail(),
         }
@@ -747,6 +754,36 @@ mod tests {
         run(&mut kernel, CLIENT, 1, SERVER_PID, [42, 5, 0x50000, 128]);
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         run(&mut kernel, SERVER, COPY_TO_CALLER, 1, [0x60000, 1, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+    }
+
+    #[test]
+    fn read_buffer_only_copies_from_the_blocked_client_and_consumes_the_grant() {
+        let mut kernel = boot_four();
+        run(&mut kernel, CLIENT, CALL_READ_BUFFER, SERVER_PID, [42, 5, 0x50000, 128]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [42, 5, 0, 128]);
+        run(&mut kernel, SERVER, COPY_TO_CALLER, 1, [0x60000, 128, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        run(&mut kernel, SERVER, COPY_FROM_CALLER, 3, [0x60000, 128, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
+        run(&mut kernel, SERVER, COPY_FROM_CALLER, 1, [0x60000, 129, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        kernel.current = SERVER;
+        let mut frame = kernel.tasks[SERVER].frame;
+        frame.complete(COPY_FROM_CALLER, 1, [0x60000, 128, 0, 0]);
+        kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |copy| {
+            assert_eq!(copy, BufferCopy {
+                source_root: 0x2000,
+                source: 0x50000,
+                destination_root: 0x3000,
+                destination: 0x60000,
+                len: 128,
+            });
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut kernel, SERVER, COPY_FROM_CALLER, 1, [0x60000, 1, 0, 0]);
         assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
     }
 

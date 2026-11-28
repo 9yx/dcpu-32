@@ -152,13 +152,13 @@ pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_in
 }
 
 /// # Safety
-/// The pathname points to a readable C string.
+/// The pathname points to a readable C string. O_CREAT requires a mode argument.
 #[no_mangle]
-pub unsafe extern "C" fn open(path: *const core::ffi::c_char, flags: c_int) -> c_int {
-    // O_CREAT is unavailable on the read-only volume. The optional C mode
-    // argument is never consumed.
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+    let flags = flags as u32;
+    let mode = if flags & crate::O_CREAT != 0 { unsafe { args.next_arg::<u32>() } } else { 0 };
     let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
-        .and_then(|bytes| crate::open(bytes, flags as u32));
+        .and_then(|bytes| crate::open_mode(bytes, flags, mode));
     result.unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }
 

@@ -1,7 +1,9 @@
 //! Staging for execve. Only the trusted server passes pointers to the kernel.
 //! Clients send path and arguments as independent inline IPC chunks.
-use crate::archive::{Archive, BlockDevice, File};
-use crate::{E2BIG, EACCES, EINVAL, EIO, ENOEXEC};
+use crate::{
+    archive::BlockDevice, filesystem::{FileSystem, Node},
+    E2BIG, EACCES, EINVAL, EIO, EISDIR, ENOEXEC,
+};
 use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX};
 
 pub(crate) const MAX_STRINGS: usize = 128;
@@ -46,7 +48,7 @@ pub(crate) struct ExecTransfer {
     bytes: [u8; EXEC_ARG_MAX],
     size: usize,
     received: usize,
-    file: Option<File>,
+    file: Option<Node>,
 }
 
 impl ExecTransfer {
@@ -72,11 +74,15 @@ impl ExecTransfer {
         Ok(())
     }
 
-    pub(crate) fn set_file(&mut self, file: File) -> Result<(), u32> {
-        if !file.executable() {
+    pub(crate) fn set_file<D: BlockDevice>(&mut self, file: Node, fs: &FileSystem<'_, D>) -> Result<(), u32> {
+        if file.is_directory() {
+            return Err(EISDIR);
+        }
+        let stat = fs.stat(file);
+        if stat.st_mode & 0o111 == 0 {
             return Err(EACCES);
         }
-        if file.size > EXEC_IMAGE_MAX as u64 {
+        if stat.st_size > EXEC_IMAGE_MAX as i64 {
             return Err(ENOEXEC);
         }
         self.file = Some(file);
@@ -88,7 +94,7 @@ impl ExecTransfer {
         &mut self,
         offset: usize,
         chunk: &[u8],
-        archive: &mut Archive<D>,
+        fs: &mut FileSystem<'_, D>,
         image: &mut [u8],
         prepare: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
     ) -> Result<bool, u32> {
@@ -113,8 +119,9 @@ impl ExecTransfer {
         {
             return Err(EINVAL);
         }
-        let elf = image.get_mut(..file.size as usize).ok_or(ENOEXEC)?;
-        if archive.read(file, 0, elf)? != elf.len() {
+        let size = fs.stat(file).st_size as usize;
+        let elf = image.get_mut(..size).ok_or(ENOEXEC)?;
+        if fs.read(file, 0, elf)? != elf.len() {
             return Err(EIO);
         }
         prepare(elf, args)?;

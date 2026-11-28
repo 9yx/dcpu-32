@@ -40,6 +40,9 @@ ssize_t check_directory(int fd, struct posix_dent *entry) {
 char *check_working_directory(int fd, char *buf, size_t size) {
     return chdir("/sub") == 0 && fchdir(fd) == 0 ? getcwd(buf, size) : 0;
 }
+int check_writable_file(void) {
+    return open("/tmp/c-file", O_CREAT | O_EXCL | O_RDWR, (mode_t)0640);
+}
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");

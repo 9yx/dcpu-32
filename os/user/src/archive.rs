@@ -61,12 +61,12 @@ impl File {
         self.mode & S_IFMT == S_IFDIR
     }
 
-    pub(crate) fn regular(self) -> Result<Self, u32> {
-        if self.is_directory() { Err(EISDIR) } else { Ok(self) }
+    pub(crate) fn is_root(self) -> bool {
+        self.start == 0
     }
 
-    pub(crate) fn executable(self) -> bool {
-        !self.is_directory() && self.mode & 0o111 != 0
+    pub(crate) fn regular(self) -> Result<Self, u32> {
+        if self.is_directory() { Err(EISDIR) } else { Ok(self) }
     }
 
     pub(crate) fn stat(self) -> Stat {
@@ -166,10 +166,14 @@ impl<D: BlockDevice> Archive<D> {
         Ok(done)
     }
 
+    pub(crate) fn directory_end(&self) -> u64 {
+        u64::from(self.device.capacity()) + 2
+    }
+
     /// Cookies 0 and 1 identify "." and ".."; later cookies are header
     /// sector numbers plus two. The caller commits the cookie on delivery.
     pub(crate) fn read_dir(
-        &mut self, dir: File, mut cookie: u64, output: &mut [u8],
+        &mut self, dir: File, mut cookie: u64, output: &mut [u8], include: impl Fn(&[u8]) -> bool,
     ) -> Result<(usize, u64), u32> {
         let capacity = self.device.capacity();
         let end = u64::from(capacity) + 2;
@@ -224,7 +228,7 @@ impl<D: BlockDevice> Archive<D> {
                         };
                         name
                     };
-                    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+                    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || !include(name) {
                         continue;
                     }
                     (u64::from(lba) + 2, kind, name)

@@ -278,6 +278,30 @@ _start:
     LI A, 3
     CALL close
     BNE A, ZERO, fail
+    LA A, temp_file
+    LI B, 0xc2 ; O_CREAT | O_EXCL | O_RDWR
+    LI C, 0x1a0 ; 0640
+    CALL open
+    LI B, 3
+    BNE A, B, fail
+    LA B, passed
+    LI C, 9
+    CALL write
+    LI B, 9
+    BNE A, B, fail
+    LI A, 3
+    ADDI B, SP, 80
+    CALL fstat
+    BNE A, ZERO, fail
+    LDW A, [SP+84]
+    LI B, 0x81a0 ; S_IFREG | 0640
+    BNE A, B, fail
+    LDW A, [SP+112]
+    LI B, 9
+    BNE A, B, fail
+    LI A, 3
+    CALL close
+    BNE A, ZERO, fail
     LI A, 1
     CALL dup
     LI B, 3
@@ -329,3 +353,5 @@ root_directory:
     .asciz "/"
 child_directory:
     .asciz "./sub"
+temp_file:
+    .asciz "/tmp/c-file"

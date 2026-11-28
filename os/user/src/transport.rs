@@ -1,6 +1,7 @@
 use crate::{Message, EIO};
 use dcpu32_os_abi::{
-    CALL_WRITE_BUFFER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER, RECEIVE_EVENT,
+    CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY,
+    EXEC_CALLER, FORK_CALLER, RECEIVE_EVENT,
     SERVER_PID, WAITPID,
 };
 
@@ -30,9 +31,25 @@ pub(crate) unsafe fn call_buffer(op: u32, fd: i32, buffer: *mut u8, len: usize) 
     call_result(reply).map(|words| words[1] as usize)
 }
 
+pub(crate) fn call_read_buffer(op: u32, fd: i32, bytes: &[u8]) -> Result<usize, u32> {
+    let reply = invoke(
+        CALL_READ_BUFFER, SERVER_PID, [op, fd as u32, bytes.as_ptr() as u32, bytes.len() as u32],
+    );
+    call_result(reply).map(|words| words[1] as usize)
+}
+
 /// This buffer remains borrowed until the kernel returns from the copy.
 pub fn copy_to_caller(caller: u32, bytes: &[u8]) -> Result<(), u32> {
     let reply = invoke(COPY_TO_CALLER, caller, [bytes.as_ptr() as u32, bytes.len() as u32, 0, 0]);
+    if reply.status == 0 {
+        Ok(())
+    } else {
+        Err(reply.words[0])
+    }
+}
+
+pub fn copy_from_caller(caller: u32, bytes: &mut [u8]) -> Result<(), u32> {
+    let reply = invoke(COPY_FROM_CALLER, caller, [bytes.as_mut_ptr() as u32, bytes.len() as u32, 0, 0]);
     if reply.status == 0 {
         Ok(())
     } else {

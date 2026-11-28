@@ -2,8 +2,8 @@
 #![no_main]
 
 use dcpu32_user::{
-    copy_to_caller, defer_reply, exec_caller, fork_caller, receive_event, reply, server::Server, wait_for_uart,
-    ServerEvent,
+    copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller, receive_event, reply,
+    server::Server, wait_for_uart, ServerEvent, TMPFS_BYTES,
 };
 
 #[path = "posix-server/disk.rs"]
@@ -42,9 +42,12 @@ fn get(block: bool) -> Result<Option<u8>, u32> {
 // This single-threaded server reuses the scratch buffer for regular reads
 // and ELF staging. It also keeps per-process arguments outside the stack.
 static mut SCRATCH: [u8; dcpu32_os_abi::EXEC_IMAGE_MAX] = [0; dcpu32_os_abi::EXEC_IMAGE_MAX];
+static mut TMPFS: [u8; TMPFS_BYTES] = [0; TMPFS_BYTES];
 static mut SERVER: Server<'static, disk::PioDisk> = Server::with_process_ops(
     disk::PioDisk, fork_caller, exec_caller, unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) },
-).with_buffer_copy(copy_to_caller);
+).with_buffer_copy(copy_to_caller)
+    .with_input_copy(copy_from_caller)
+    .with_tmpfs(unsafe { &mut *core::ptr::addr_of_mut!(TMPFS) });
 
 fn run() -> i32 {
     let server = unsafe { &mut *core::ptr::addr_of_mut!(SERVER) };

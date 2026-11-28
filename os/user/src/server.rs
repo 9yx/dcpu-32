@@ -1,15 +1,17 @@
 use crate::{
-    archive::{Archive, BlockDevice, NoDisk, MEMBER_PATH_MAX},
-    descriptors::{Descriptors, OpenFile, OpenFiles},
+    archive::{BlockDevice, NoDisk, MEMBER_PATH_MAX},
+    descriptors::{Descriptors, FileDescription, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE},
     exec::ExecTransfer,
+    filesystem::FileSystem,
     pathname::{AbsolutePath, Pathname},
     pipe::End,
     protocol::*,
     stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
-    EBADF, EINVAL, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE, O_DIRECTORY, SEEK_CUR, SEEK_END, SEEK_SET,
+    EBADF, EINVAL, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE, O_ACCMODE, O_RDONLY,
+    O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 
@@ -48,9 +50,10 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     fork_caller: fn(u32) -> Result<u32, u32>,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
+    copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     scratch: &'a mut [u8],
     terminal: Terminal,
-    archive: Archive<D>,
+    fs: FileSystem<'a, D>,
     next_pending: usize,
 }
 
@@ -74,18 +77,29 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         Self {
             exec_caller,
             copy_caller: |_, _| Err(ENOSYS),
+            copy_input: |_, _| Err(ENOSYS),
             scratch,
             processes: [const { ProcessFiles::new() }; MAX_TASKS],
             files: OpenFiles::new(),
             fork_caller,
             terminal: Terminal::new(),
-            archive: Archive::new(disk),
+            fs: FileSystem::new(disk),
             next_pending: 0,
         }
     }
 
     pub const fn with_buffer_copy(mut self, copy: fn(u32, &[u8]) -> Result<(), u32>) -> Self {
         self.copy_caller = copy;
+        self
+    }
+
+    pub const fn with_input_copy(mut self, copy: fn(u32, &mut [u8]) -> Result<(), u32>) -> Self {
+        self.copy_input = copy;
+        self
+    }
+
+    pub const fn with_tmpfs(mut self, ram: &'a mut [u8]) -> Self {
+        self.fs.set_tmpfs(ram);
         self
     }
 
@@ -130,9 +144,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             exec: &mut process.exec,
             exec_caller: self.exec_caller,
             copy_caller: self.copy_caller,
+            copy_input: self.copy_input,
             scratch: self.scratch,
             terminal: &mut self.terminal,
-            archive: &mut self.archive,
+            fs: &mut self.fs,
         };
         Some(request_context.dispatch(caller, request, put, get))
     }
@@ -191,7 +206,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 }
 
 /// A request can modify only its caller's file table and shared devices.
-struct Request<'a, D: BlockDevice> {
+struct Request<'a, 'ram, D: BlockDevice> {
     files: &'a mut OpenFiles,
     descriptors: &'a mut Descriptors,
     cwd: &'a mut AbsolutePath,
@@ -199,12 +214,13 @@ struct Request<'a, D: BlockDevice> {
     exec: &'a mut ExecTransfer,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
+    copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     scratch: &'a mut [u8],
     terminal: &'a mut Terminal,
-    archive: &'a mut Archive<D>,
+    fs: &'a mut FileSystem<'ram, D>,
 }
 
-impl<D: BlockDevice> Request<'_, D> {
+impl<D: BlockDevice> Request<'_, '_, D> {
     fn dispatch(
         &mut self,
         caller: u32,
@@ -219,16 +235,18 @@ impl<D: BlockDevice> Request<'_, D> {
                 if count > INLINE {
                     return Err(EINVAL);
                 }
+                let bytes = [lo.to_le_bytes(), hi.to_le_bytes()];
+                let input = &bytes.as_flattened()[..count];
                 match file {
                     OpenFile::Console(_, End::Write) => {
-                        let bytes = [lo.to_le_bytes(), hi.to_le_bytes()];
-                        for i in 0..count {
-                            put(bytes[i / 4][i % 4]);
+                        for &byte in input {
+                            put(byte);
                         }
+                        Ok(count as u32)
                     }
-                    _ => return Err(EBADF),
+                    OpenFile::Filesystem(index) => Self::write_file(self.fs, self.files.file(index), input),
+                    _ => Err(EBADF),
                 }
-                Ok(count as u32)
             }),
             GETPID => Ok(caller),
             CLOSE => self.descriptors.close(fd, self.files),
@@ -238,19 +256,20 @@ impl<D: BlockDevice> Request<'_, D> {
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
             READ => return self.read(fd, count, put, get),
             READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
+            WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => self.write_buffer(caller, fd, hi as usize),
             GETDENTS => self.getdents(caller, fd, hi as usize, count as u32),
             OPEN_BEGIN => {
                 self.exec.reset();
-                self.pathname.begin(OPEN_CHUNK, count, fd)
+                self.pathname.begin(OPEN_CHUNK, count, fd, lo)
             }
             op @ (STAT_BEGIN | CHDIR_BEGIN) => {
                 self.exec.reset();
                 let chunk = if op == STAT_BEGIN { STAT_PATH } else { CHDIR_PATH };
-                self.pathname.begin(chunk, count, crate::O_RDONLY)
+                self.pathname.begin(chunk, count, O_RDONLY, 0)
             }
             EXEC_BEGIN => {
                 self.exec.reset();
-                self.pathname.begin(EXEC_PATH, count, crate::O_RDONLY)
+                self.pathname.begin(EXEC_PATH, count, O_RDONLY, 0)
                     .and_then(|_| self.exec.begin(fd as usize))
                     .map(|_| 0)
             }
@@ -268,7 +287,7 @@ impl<D: BlockDevice> Request<'_, D> {
                 let metadata = if header == FSTAT {
                     self.fstat(fd)
                 } else if self.pathname.is_for(STAT_PATH) && header == STAT_FETCH {
-                    self.pathname.take(self.cwd, self.archive).map(|(file, _)| file.stat())
+                    self.pathname.take(self.cwd, self.fs).map(|(file, _)| self.fs.stat(file))
                 } else {
                     Err(EINVAL)
                 };
@@ -308,7 +327,7 @@ impl<D: BlockDevice> Request<'_, D> {
 
     fn chunk(&mut self, caller: u32, op: u32, offset: usize, bytes: &[u8]) -> Result<u32, u32> {
         if op == EXEC_ARGS {
-            let prepared = self.exec.append(offset, bytes, self.archive, self.scratch, |elf, args| {
+            let prepared = self.exec.append(offset, bytes, self.fs, self.scratch, |elf, args| {
                 (self.exec_caller)(caller, elf, args)
             })?;
             if prepared {
@@ -323,26 +342,34 @@ impl<D: BlockDevice> Request<'_, D> {
         if !self.pathname.append(offset, bytes)? || op == STAT_PATH {
             return Ok(0);
         }
-        let (file, path) = self.pathname.take(self.cwd, self.archive)?;
+        if op == OPEN_CHUNK {
+            let flags = self.pathname.flags;
+            let mode = self.pathname.mode;
+            return self.descriptors.open(flags, self.files, || {
+                self.pathname.take_with(self.cwd, self.fs, |fs, name, directory| {
+                    fs.open(name, directory, flags, mode)
+                }).map(|(file, _)| file)
+            });
+        }
+        let (file, path) = self.pathname.take(self.cwd, self.fs)?;
         match op {
-            EXEC_PATH => self.exec.set_file(file.regular()?).map(|_| 0),
+            EXEC_PATH => self.exec.set_file(file, self.fs).map(|_| 0),
             CHDIR_PATH if file.is_directory() => {
                 *self.cwd = path;
                 Ok(0)
             }
             CHDIR_PATH => Err(ENOTDIR),
-            _ if self.pathname.flags & O_DIRECTORY != 0 && !file.is_directory() => Err(ENOTDIR),
-            _ => self.descriptors.open(file, self.pathname.flags, self.files),
+            _ => Err(EINVAL),
         }
     }
 
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {
-        let OpenFile::Disk(index) = self.descriptors.get(fd)? else {
+        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
             return Err(ENOTDIR);
         };
-        let file = self.files.disk(index).file;
+        let file = self.files.file(index).node;
         let mut member = [0; MEMBER_PATH_MAX];
-        let path = self.archive.directory_path(file, &mut member)?;
+        let path = self.fs.directory_path(file, &mut member)?;
         *self.cwd = AbsolutePath::from_member(path);
         Ok(())
     }
@@ -361,7 +388,7 @@ impl<D: BlockDevice> Request<'_, D> {
 
     fn fstat(&mut self, fd: u32) -> Result<Stat, u32> {
         Ok(match self.descriptors.get(fd)? {
-            OpenFile::Disk(index) => self.files.disk(index).file.stat(),
+            OpenFile::Filesystem(index) => self.fs.stat(self.files.file(index).node),
             OpenFile::Pipe(index, _) => Stat::device(3, index as u64 + 1, S_IFIFO | 0o600),
             OpenFile::Console(..) => {
                 let mut tty = Stat::device(2, 1, S_IFCHR | 0o600);
@@ -373,7 +400,7 @@ impl<D: BlockDevice> Request<'_, D> {
 
     fn read_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
         let index = match self.descriptors.get(fd)? {
-            OpenFile::Disk(index) => index,
+            OpenFile::Filesystem(index) => index,
             OpenFile::Console(_, End::Read) | OpenFile::Pipe(_, End::Read) => return Err(crate::ENOTSUP),
             _ => return Err(EBADF),
         };
@@ -381,34 +408,62 @@ impl<D: BlockDevice> Request<'_, D> {
             return Err(EINVAL);
         }
         let buffer = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
-        let disk = self.files.disk(index);
-        let count = self.archive.read(disk.file, disk.offset, buffer)?;
+        let description = self.files.file(index);
+        if description.flags & O_ACCMODE == O_WRONLY {
+            return Err(EBADF);
+        }
+        let count = self.fs.read(description.node, description.offset, buffer)?;
         if count != 0 {
             (self.copy_caller)(caller, &buffer[..count])?;
-            disk.offset += count as u64;
+            description.offset += count as u64;
         }
+        Ok(count as u32)
+    }
+
+    fn write_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
+        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+            return Err(crate::ENOTSUP);
+        };
+        let description = self.files.file(index);
+        if description.flags & O_ACCMODE == O_RDONLY {
+            return Err(EBADF);
+        }
+        if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
+            return Err(EINVAL);
+        }
+        let buffer = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
+        (self.copy_input)(caller, buffer)?;
+        Self::write_file(self.fs, description, buffer)
+    }
+
+    fn write_file(fs: &mut FileSystem<'_, D>, description: &mut FileDescription, bytes: &[u8]) -> Result<u32, u32> {
+        if description.flags & O_ACCMODE == O_RDONLY {
+            return Err(EBADF);
+        }
+        let (count, next) = fs.write(description.node, description.offset, description.flags, bytes)?;
+        description.offset = next;
         Ok(count as u32)
     }
 
     fn getdents(&mut self, caller: u32, fd: u32, size: usize, flags: u32) -> Result<u32, u32> {
         let index = match self.descriptors.get(fd)? {
-            OpenFile::Disk(index) => index,
+            OpenFile::Filesystem(index) => index,
             OpenFile::Console(_, End::Write) | OpenFile::Pipe(_, End::Write) => return Err(EBADF),
             _ => return Err(ENOTDIR),
         };
-        let disk = self.files.disk(index);
-        if !disk.file.is_directory() {
+        let description = self.files.file(index);
+        if !description.node.is_directory() {
             return Err(ENOTDIR);
         }
         if flags & !DT_FORCE_TYPE != 0 || !(DIRENT_BYTES..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
             return Err(EINVAL);
         }
         let buffer = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
-        let (count, next) = self.archive.read_dir(disk.file, disk.offset, buffer)?;
+        let (count, next) = self.fs.read_dir(description.node, description.offset, buffer)?;
         if count != 0 {
             (self.copy_caller)(caller, &buffer[..count])?;
         }
-        disk.offset = next;
+        description.offset = next;
         Ok(count as u32)
     }
 
@@ -429,10 +484,13 @@ impl<D: BlockDevice> Request<'_, D> {
                 .read(output, self.files.is_nonblocking(file), put, get)
                 .map(|count| count as u32),
             OpenFile::Console(_, End::Write) | OpenFile::Pipe(..) => Err(EBADF),
-            OpenFile::Disk(index) => {
-                let disk = self.files.disk(index);
-                let read = self.archive.read(disk.file, disk.offset, output)?;
-                disk.offset += read as u64;
+            OpenFile::Filesystem(index) => {
+                let description = self.files.file(index);
+                if description.flags & O_ACCMODE == O_WRONLY {
+                    return Err(EBADF);
+                }
+                let read = self.fs.read(description.node, description.offset, output)?;
+                description.offset += read as u64;
                 Ok(read as u32 | READ_REGULAR)
             }
         });
@@ -443,17 +501,17 @@ impl<D: BlockDevice> Request<'_, D> {
     }
 
     fn seek(&mut self, fd: u32, offset: i64, whence: u32) -> Result<i64, u32> {
-        let OpenFile::Disk(index) = self.descriptors.get(fd)? else {
+        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
             return Err(ESPIPE);
         };
-        let file = self.files.disk(index);
-        if file.file.is_directory() && !(whence == SEEK_SET || (whence == SEEK_CUR && offset == 0)) {
+        let file = self.files.file(index);
+        if file.node.is_directory() && !(whence == SEEK_SET || (whence == SEEK_CUR && offset == 0)) {
             return Err(EINVAL);
         }
         let base = match whence {
             SEEK_SET => 0,
             SEEK_CUR => file.offset,
-            SEEK_END => file.file.size,
+            SEEK_END => self.fs.stat(file.node).st_size as u64,
             _ => return Err(EINVAL),
         };
         let base = i64::try_from(base).map_err(|_| EOVERFLOW)?;
@@ -467,7 +525,7 @@ impl<D: BlockDevice> Request<'_, D> {
 
     fn check_terminal(&self, fd: u32) -> Result<(), u32> {
         match self.descriptors.get(fd)? {
-            OpenFile::Disk(_) | OpenFile::Pipe(..) => Err(ENOTTY),
+            OpenFile::Filesystem(_) | OpenFile::Pipe(..) => Err(ENOTTY),
             _ => Ok(()),
         }
     }

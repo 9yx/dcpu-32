@@ -7,6 +7,7 @@ pub mod archive;
 mod descriptors;
 pub mod dirent;
 mod exec;
+mod filesystem;
 mod pathname;
 mod pipe;
 mod protocol;
@@ -14,6 +15,8 @@ pub mod stat;
 pub mod server;
 mod terminal;
 pub mod termios;
+mod tmpfs;
+pub use tmpfs::TMPFS_BYTES;
 pub use protocol::Message;
 pub const E2BIG: u32 = 7;
 pub const ENOEXEC: u32 = 8;
@@ -26,10 +29,13 @@ pub const EPIPE: u32 = 32;
 pub use pipe::PIPE_BUF;
 const EIO: u32 = 5;
 const EINVAL: u32 = 22;
+pub const EEXIST: u32 = 17;
 pub const ENOENT: u32 = 2;
 const EISDIR: u32 = 21;
 pub const ENOTDIR: u32 = 20;
 const ENOTTY: u32 = 25;
+pub const EFBIG: u32 = 27;
+pub const ENOSPC: u32 = 28;
 const ESPIPE: u32 = 29;
 const EROFS: u32 = 30;
 pub const ERANGE: u32 = 34;
@@ -46,7 +52,7 @@ pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
     chdir, close, dup, dup2, dup3, execve, fchdir, fcntl, fork, fstat, getcwd, getpid, lseek, open,
-    pipe, pipe2, read, read_dir, stat, tcgetattr, tcsetattr, write,
+    open_mode, pipe, pipe2, read, read_dir, stat, tcgetattr, tcsetattr, write,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;
@@ -56,6 +62,10 @@ pub const O_CLOEXEC: u32 = 0x80000;
 pub const O_CLOFORK: u32 = 0x1000000;
 pub const O_NONBLOCK: u32 = 0x800;
 pub const O_DIRECTORY: u32 = 0x10000;
+pub const O_CREAT: u32 = 0x40;
+pub const O_EXCL: u32 = 0x80;
+pub const O_TRUNC: u32 = 0x200;
+pub const O_APPEND: u32 = 0x400;
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
@@ -74,7 +84,7 @@ pub const SEEK_CUR: u32 = 1;
 pub const SEEK_END: u32 = 2;
 #[cfg(target_arch = "dcpu32")]
 pub use transport::{
-    copy_to_caller, defer_reply, exec_caller, exit, fork_caller, receive, receive_event, reply,
+    copy_from_caller, copy_to_caller, defer_reply, exec_caller, exit, fork_caller, receive, receive_event, reply,
     wait_for_uart, waitpid, ServerEvent,
 };
 

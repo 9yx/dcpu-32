@@ -1,8 +1,9 @@
 use crate::{
-    archive::File,
+    filesystem::Node,
     pipe::{End, Pipes},
     EBADF, EINVAL, EMFILE, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
-    F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_CLOEXEC, O_CLOFORK, O_NONBLOCK, O_RDONLY, O_WRONLY,
+    F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
+    O_NONBLOCK, O_RDONLY, O_WRONLY,
 };
 use dcpu32_os_abi::MAX_TASKS;
 
@@ -11,14 +12,15 @@ const OPEN_MAX: usize = 32;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenFile {
     Console(usize, End),
-    Disk(usize),
+    Filesystem(usize),
     Pipe(usize, End),
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct DiskFile {
-    pub(crate) file: File,
+pub(crate) struct FileDescription {
+    pub(crate) node: Node,
     pub(crate) offset: u64,
+    pub(crate) flags: u32,
     nonblocking: bool,
     refs: usize,
 }
@@ -26,7 +28,7 @@ pub(crate) struct DiskFile {
 /// One open file description per open, shared by dup and fork. At most one
 /// distinct description can be referenced per descriptor across all tasks.
 pub(crate) struct OpenFiles {
-    disk: [Option<DiskFile>; OPEN_MAX * MAX_TASKS],
+    file: [Option<FileDescription>; OPEN_MAX * MAX_TASKS],
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
     console: [[bool; 2]; MAX_TASKS],
@@ -36,21 +38,21 @@ pub(crate) struct OpenFiles {
 impl OpenFiles {
     pub(crate) const fn new() -> Self {
         Self {
-            disk: [None; OPEN_MAX * MAX_TASKS],
+            file: [None; OPEN_MAX * MAX_TASKS],
             console: [[false; 2]; MAX_TASKS],
             pipes: Pipes::new(),
         }
     }
 
-    pub(crate) fn disk(&mut self, index: usize) -> &mut DiskFile {
-        self.disk[index]
+    pub(crate) fn file(&mut self, index: usize) -> &mut FileDescription {
+        self.file[index]
             .as_mut()
-            .expect("open disk description")
+            .expect("open file description")
     }
 
     fn status(&mut self, file: OpenFile) -> &mut bool {
         match file {
-            OpenFile::Disk(index) => &mut self.disk(index).nonblocking,
+            OpenFile::Filesystem(index) => &mut self.file(index).nonblocking,
             OpenFile::Console(index, end) => &mut self.console[index][end as usize],
             OpenFile::Pipe(index, end) => self.pipes.get(index).nonblocking(end),
         }
@@ -62,7 +64,7 @@ impl OpenFiles {
 
     fn retain(&mut self, file: OpenFile) {
         match file {
-            OpenFile::Disk(index) => self.disk(index).refs += 1,
+            OpenFile::Filesystem(index) => self.file(index).refs += 1,
             OpenFile::Pipe(index, end) => self.pipes.retain(index, end),
             _ => (),
         }
@@ -70,11 +72,11 @@ impl OpenFiles {
 
     fn release(&mut self, file: OpenFile) {
         match file {
-            OpenFile::Disk(index) => {
-                let disk = self.disk(index);
-                disk.refs -= 1;
-                if disk.refs == 0 {
-                    self.disk[index] = None;
+            OpenFile::Filesystem(index) => {
+                let description = self.file(index);
+                description.refs -= 1;
+                if description.refs == 0 {
+                    self.file[index] = None;
                 }
             }
             OpenFile::Pipe(index, end) => self.pipes.release(index, end),
@@ -210,11 +212,12 @@ impl Descriptors {
                 Ok(0)
             }
             F_GETFL => {
-                let access = match file {
+                let status = match file {
+                    OpenFile::Filesystem(index) => files.file(index).flags,
                     OpenFile::Console(_, End::Write) | OpenFile::Pipe(_, End::Write) => O_WRONLY,
                     _ => O_RDONLY,
                 };
-                Ok(access
+                Ok(status
                     | if files.is_nonblocking(file) {
                         O_NONBLOCK
                     } else {
@@ -223,6 +226,10 @@ impl Descriptors {
             }
             F_SETFL => {
                 *files.status(file) = arg & O_NONBLOCK != 0;
+                if let OpenFile::Filesystem(index) = file {
+                    let description = files.file(index);
+                    description.flags = (description.flags & !O_APPEND) | (arg & O_APPEND);
+                }
                 Ok(0)
             }
             _ => Err(EINVAL),
@@ -231,23 +238,24 @@ impl Descriptors {
 
     pub(crate) fn open(
         &mut self,
-        file: File,
         flags: u32,
         files: &mut OpenFiles,
+        open: impl FnOnce() -> Result<Node, u32>,
     ) -> Result<u32, u32> {
         let fd = self.free_slot_from(0)?;
         let index = files
-            .disk
+            .file
             .iter()
             .position(Option::is_none)
             .ok_or(EMFILE)?;
-        files.disk[index] = Some(DiskFile {
-            file,
+        files.file[index] = Some(FileDescription {
+            node: open()?,
             offset: 0,
+            flags: flags & (O_ACCMODE | O_APPEND),
             nonblocking: flags & O_NONBLOCK != 0,
             refs: 1,
         });
-        self.slots[fd] = Some(OpenFile::Disk(index));
+        self.slots[fd] = Some(OpenFile::Filesystem(index));
         self.flags[fd] = fd_flags(flags);
         Ok(fd as u32)
     }

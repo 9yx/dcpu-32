@@ -32,6 +32,13 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
     if bytes.len() <= INLINE {
         return write_with(fd, bytes, call);
     }
+    let input = &bytes[..bytes.len().min(dcpu32_os_abi::IO_BUFFER_MAX)];
+    match crate::transport::call_read_buffer(WRITE_FILE_BUFFER, fd, input) {
+        Ok(count) if count <= input.len() => return Ok(count),
+        Ok(_) => return Err(EIO),
+        Err(crate::ENOTSUP) => (),
+        Err(errno) => return Err(errno),
+    }
     let block = crate::PIPE_BUF;
     let large = u32::from(bytes.len() > block);
     let begin = |n: usize| call([PIPE_WRITE_BEGIN | ((n as u32) << 16), fd as u32, large, 0]);
@@ -221,13 +228,18 @@ pub fn fcntl(fd: i32, command: u32, arg: u32) -> Result<i32, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn open(path: &[u8], flags: u32) -> Result<i32, u32> {
-    begin_path(OPEN_BEGIN, path, flags)?;
+    open_mode(path, flags, 0o666)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn open_mode(path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
+    begin_path(OPEN_BEGIN, path, flags, mode)?;
     chunks(OPEN_CHUNK, path).map(|fd| fd as i32)
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
-    begin_path(STAT_BEGIN, path, 0)?;
+    begin_path(STAT_BEGIN, path, 0, 0)?;
     chunks(STAT_PATH, path)?;
     stat_result(STAT_FETCH, 0)
 }
@@ -239,7 +251,7 @@ pub fn fstat(fd: i32) -> Result<crate::stat::Stat, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn chdir(path: &[u8]) -> Result<(), u32> {
-    begin_path(CHDIR_BEGIN, path, 0)?;
+    begin_path(CHDIR_BEGIN, path, 0, 0)?;
     chunks(CHDIR_PATH, path).map(|_| ())
 }
 
@@ -271,11 +283,11 @@ pub(crate) unsafe fn getcwd_into(buffer: *mut u8, len: usize) -> Result<usize, u
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn begin_path(op: u32, path: &[u8], arg: u32) -> Result<(), u32> {
+fn begin_path(op: u32, path: &[u8], arg: u32, extra: u32) -> Result<(), u32> {
     if path.len() >= PATH_MAX {
         return Err(crate::ENAMETOOLONG);
     }
-    call([op | ((path.len() as u32) << 16), arg, 0, 0]).map(|_| ())
+    call([op | ((path.len() as u32) << 16), arg, extra, 0]).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -324,7 +336,7 @@ pub fn execve(
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn exec_encoded(path: &[u8], args: &[u8]) -> Result<core::convert::Infallible, u32> {
-    begin_path(EXEC_BEGIN, path, args.len() as u32)?;
+    begin_path(EXEC_BEGIN, path, args.len() as u32, 0)?;
     chunks(EXEC_PATH, path)?;
     chunks(EXEC_ARGS, args)?;
     // On success the kernel returns to the new entry point. A normal success
