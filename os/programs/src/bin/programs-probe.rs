@@ -29,6 +29,17 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         return 0;
     }
+    if option == Some(b"--file-mode") {
+        let path = start.operands().nth(1).unwrap();
+        let mode = dcpu32_user::stat(path).unwrap().st_mode;
+        write_all(1, &[
+            b'0' + ((mode >> 6) & 7) as u8,
+            b'0' + ((mode >> 3) & 7) as u8,
+            b'0' + (mode & 7) as u8,
+            b'\n',
+        ]).unwrap();
+        return 0;
+    }
     if option == Some(b"--effective-test") {
         use dcpu32_user::{access, seteuid, R_OK};
         seteuid(1000).unwrap();

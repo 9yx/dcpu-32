@@ -1415,6 +1415,38 @@ exit 0
             for image in shell_images:
                 expect(run(image, getopts_volume, 155_000_000, "--events", events), expected)
             print("POSIX getopts passed with clusters, reset, diagnostics, readonly and subshell scope")
+            umask_main = br"""
+umask 027
+umask
+umask -S
+saved=$(umask -S)
+umask a=rx,ug+w
+umask
+umask "$saved"
+(umask 077; umask)
+sh -c umask
+umask
+touch /tmp/masked
+check-cwd --file-mode /tmp/masked
+umask a+r,g+q
+check-cwd --arguments "$?"
+umask
+umask -- -w
+umask -S
+umask -S 000
+touch /tmp/unmasked
+check-cwd --file-mode /tmp/unmasked
+"""
+            umask_volume = temp / "umask.ustar"
+            umask_programs = {name: programs[name] for name in ("bin/sh", "bin/touch", "bin/check-cwd")}
+            disk(umask_volume, umask_programs, {"umask-main": umask_main})
+            commands = b"sh /umask-main\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /umask-main\n0027\nu=rwx,g=rx,o=\n0002\n0077\n0027\n0027\n640\n"
+                        b"umask: a+r,g+q: invalid mask\n[2]\n0027\nu=rx,g=rx,o=\n666\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, umask_volume, 155_000_000, "--events", events), expected)
+            print("POSIX umask passed with operand round-trip, subshell scope, inheritance and file creation")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
