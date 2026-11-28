@@ -2,7 +2,10 @@
 
 use super::{
     attributes,
-    wire::{self, Frame, Qid, EPROTO, HEADER, MAX_WALK, MIN_MSIZE, NOFID, NOTAG, VERSION},
+    wire::{
+        self, DirectoryEntry, Frame, Qid, Writer, EPROTO, HEADER, MAX_WALK, MIN_MSIZE, NOFID,
+        NOTAG, VERSION,
+    },
 };
 use crate::stat::Stat;
 use crate::{EBADF, EINVAL, EIO, EMFILE, EOVERFLOW};
@@ -22,6 +25,12 @@ pub trait Tree {
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32>;
     fn open(&mut self, node: Self::Node, flags: u32) -> Result<(), u32>;
     fn read(&mut self, node: Self::Node, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
+    fn visit_directory(
+        &mut self,
+        node: Self::Node,
+        offset: u64,
+        visit: impl FnMut(DirectoryEntry<'_>) -> bool,
+    ) -> Result<(), u32>;
 }
 
 #[derive(Clone, Copy)]
@@ -186,7 +195,7 @@ impl<T: Tree> Session<T> {
                 payload[..2].copy_from_slice(&(size as u16).to_le_bytes());
                 2 + size
             }
-            wire::TREAD => {
+            wire::TREAD | wire::TREADDIR => {
                 let fid = body.u32().ok_or(EINVAL)?;
                 let offset = body.u64().ok_or(EINVAL)?;
                 let count = body.u32().ok_or(EINVAL)? as usize;
@@ -198,9 +207,21 @@ impl<T: Tree> Session<T> {
                     return Err(EBADF);
                 }
                 let count = count.min(payload.len() - 4);
-                let read = self
-                    .tree
-                    .read(entry.node, offset, &mut payload[4..4 + count])?;
+                let data = &mut payload[4..4 + count];
+                let read = if kind == wire::TREADDIR {
+                    let mut writer = Writer::new(data);
+                    let mut full = false;
+                    self.tree.visit_directory(entry.node, offset, |item| {
+                        full = item.write(&mut writer).is_none();
+                        !full
+                    })?;
+                    if full && writer.len() == 0 && count != 0 {
+                        return Err(EOVERFLOW);
+                    }
+                    writer.len()
+                } else {
+                    self.tree.read(entry.node, offset, data)?
+                };
                 if read > count {
                     return Err(EIO);
                 }

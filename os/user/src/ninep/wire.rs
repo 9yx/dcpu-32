@@ -8,6 +8,7 @@ pub(super) const NOFID: u32 = u32::MAX;
 pub(super) const TLOPEN: u8 = 12;
 pub(super) const TREADLINK: u8 = 22;
 pub(super) const TGETATTR: u8 = 24;
+pub(super) const TREADDIR: u8 = 40;
 pub(super) const TVERSION: u8 = 100;
 pub(super) const TATTACH: u8 = 104;
 pub(super) const TFLUSH: u8 = 108;
@@ -25,6 +26,36 @@ pub struct Qid {
     pub kind: u8,
     pub version: u32,
     pub path: u64,
+}
+
+/// A directory entry with the server's continuation cookie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry<'a> {
+    pub qid: Qid,
+    pub next: u64,
+    pub kind: u8,
+    pub name: &'a [u8],
+}
+
+impl<'a> DirectoryEntry<'a> {
+    pub(super) fn from_wire(body: &mut Reader<'a>) -> Option<Self> {
+        Some(Self {
+            qid: Qid::decode(body)?,
+            next: body.u64()?,
+            kind: body.take(1)?[0],
+            name: body.string()?,
+        })
+    }
+
+    pub(super) fn write(self, output: &mut Writer<'_>) -> Option<()> {
+        let length = u16::try_from(self.name.len()).ok()?;
+        let record = output.reserve(Qid::SIZE + 8 + 1 + 2 + usize::from(length))?;
+        let mut record = Writer::new(record);
+        self.qid.encode(record.reserve(Qid::SIZE)?);
+        record.u64(self.next)?;
+        record.bytes(&[self.kind])?;
+        record.string(self.name)
+    }
 }
 
 impl Qid {
@@ -70,6 +101,10 @@ impl<'a> Frame<'a> {
 pub(super) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
     pub fn take(&mut self, len: usize) -> Option<&'a [u8]> {
         let (head, tail) = self.0.split_at_checked(len)?;
         self.0 = tail;

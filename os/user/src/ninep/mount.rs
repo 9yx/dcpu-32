@@ -6,10 +6,11 @@ use super::{
 };
 use crate::{
     archive::MEMBER_PATH_MAX,
+    dirent::{DirEntry, DIRENT_BYTES},
     pathname::AbsolutePath,
     server::{ArchivePort, RemoteHandle},
     stat::Stat,
-    EBADF, EMFILE, ENOENT, O_RDONLY,
+    EBADF, EMFILE, ENOENT, EOVERFLOW, O_RDONLY,
 };
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
@@ -138,7 +139,70 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         let file = self.file(handle)?.file;
-        self.client.read(file, offset, output)
+        let limit = self.client.transfer_limit(file);
+        let mut done = 0;
+        while done < output.len() {
+            let chunk = (output.len() - done).min(limit);
+            let position = offset.checked_add(done as u64).ok_or(EOVERFLOW)?;
+            let count = match self
+                .client
+                .read(file, position, &mut output[done..done + chunk])
+            {
+                Ok(count) => count,
+                Err(_) if done != 0 => return Ok(done),
+                Err(errno) => return Err(errno),
+            };
+            done += count;
+            if count < chunk || count == 0 {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    fn read_dir(
+        &mut self,
+        handle: RemoteHandle,
+        mut cursor: u64,
+        output: &mut [u8],
+        hide: Option<&[u8]>,
+    ) -> Result<(usize, u64, bool), u32> {
+        let file = self.file(handle)?.file;
+        let mut written = 0;
+        while output.len() - written >= DIRENT_BYTES {
+            let mut page = self.client.read_directory(file, cursor, usize::MAX)?;
+            let mut seen = false;
+            while let Some(record) = page.next_entry()? {
+                seen = true;
+                let name = record.name;
+                if record.next == cursor
+                    || name.is_empty()
+                    || name.len() > 255
+                    || name.contains(&b'/')
+                    || name.contains(&0)
+                {
+                    return Err(EPROTO);
+                }
+                cursor = record.next;
+                if hide == Some(name) {
+                    continue;
+                }
+                DirEntry::encode(
+                    &mut output[written..written + DIRENT_BYTES],
+                    record.qid.path,
+                    record.kind,
+                    name,
+                );
+                written += DIRENT_BYTES;
+                if output.len() - written < DIRENT_BYTES {
+                    return Ok((written, cursor, false));
+                }
+            }
+            if !seen {
+                return Ok((written, cursor, true));
+            }
+        }
+        Ok((written, cursor, false))
     }
 
     fn directory<'b>(

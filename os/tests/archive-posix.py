@@ -31,7 +31,7 @@ with TemporaryDirectory() as directory:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"/bin/cat /alias\nexit $?\n"))
     for data in (b"abc and the first disk\n", b"abc and the second disk\n"):
         with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as archive:
-            for name, mode in (("bin", 0o755), ("locked", 0o700)):
+            for name, mode in (("bin", 0o755), ("locked", 0o700), ("tmp", 0o755)):
                 entry = tarfile.TarInfo(name)
                 entry.type = tarfile.DIRTYPE
                 entry.mode = mode

@@ -3,13 +3,36 @@
 #![no_main]
 
 use dcpu32_user::{
-    close, dup, exit, fchdir, fork, fstat, open, read, setuid, stat, waitpid, write, EACCES,
+    close,
+    dirent::{DirEntry, DT_DIR},
+    dup, exit, fchdir, fork, fstat, open, read, read_dir, setuid, stat, waitpid, write, EACCES,
     O_DIRECTORY, O_RDONLY,
 };
 
 dcpu32_user::entry!(run);
 
 fn run() -> i32 {
+    let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
+    let overlay = stat(b"/tmp").unwrap().st_ino;
+    let mut entries = [DirEntry::EMPTY; 1];
+    for name in [
+        b".".as_slice(),
+        b"..",
+        b"bin",
+        b"locked",
+        b"data",
+        b"alias",
+        b"tmp",
+    ] {
+        assert_eq!(read_dir(root, &mut entries, 0), Ok(1));
+        assert_eq!(entries[0].name(), name);
+        if name == b"tmp" {
+            assert_eq!((entries[0].d_ino, entries[0].d_type), (overlay, DT_DIR));
+        }
+    }
+    assert_eq!(read_dir(root, &mut entries, 0), Ok(0));
+    close(root).unwrap();
+
     for _ in 0..24 {
         let fd = open(b"/alias", O_RDONLY).unwrap();
         assert_eq!(fstat(fd), stat(b"/data"));

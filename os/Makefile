@@ -62,6 +62,8 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	python3 tests/terminal.py "$(EMU)" "$(OUT)/terminal.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/file-probe" "$(BINS)/posix-server" "$(OUT)/file-io.bin"
 	python3 tests/file-io.py "$(EMU)" "$(OUT)/file-io.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/file-probe" "$(BINS)/posix-server-9p" "$(OUT)/file-io-9p.bin" --archive "$(BINS)/archive-server"
+	python3 tests/file-io.py "$(EMU)" "$(OUT)/file-io-9p.bin" 30000000
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/tmpfs-probe" "$(BINS)/posix-server" "$(OUT)/tmpfs.bin"
 	python3 tests/tmpfs.py "$(EMU)" "$(OUT)/tmpfs.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/multi-probe" "$(BINS)/posix-server" "$(OUT)/multi-client.bin" "$(BINS)/multi-probe"

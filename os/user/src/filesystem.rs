@@ -6,7 +6,7 @@ use crate::{
     pathname::Resolved,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT},
     tmpfs::{TmpFs, TmpNode},
-    EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTSUP, EPERM, EROFS, EXDEV,
+    EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, EPERM, EROFS, EXDEV,
     O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_SEARCH,
     O_TRUNC, O_WRONLY,
 };
@@ -39,6 +39,10 @@ pub trait ArchivePort {
     fn read_link(&mut self, path: &[u8], output: &mut [u8]) -> Result<usize, u32>;
     fn open(&mut self, path: &[u8], stat: Stat, directory: bool) -> Result<RemoteHandle, u32>;
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
+    /// Returns bytes written, the continuation cookie, and whether EOF was observed.
+    fn read_dir(
+        &mut self, handle: RemoteHandle, offset: u64, output: &mut [u8], hide: Option<&[u8]>,
+    ) -> Result<(usize, u64, bool), u32>;
     fn directory<'b>(&self, handle: RemoteHandle, output: &'b mut [u8; MEMBER_PATH_MAX]) -> Result<&'b [u8], u32>;
     fn close(&mut self, handle: RemoteHandle);
 }
@@ -397,23 +401,33 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn read_dir(
         &mut self, node: Node, cursor: u64, output: &mut [u8],
     ) -> Result<(usize, u64), u32> {
-        match node {
-            Node::Archive(file) if file.is_root() => {
-                if cursor == ROOT_END {
-                    return Ok((0, ROOT_END));
-                }
-                let (count, next) = self.archive.read_dir(file, cursor, output, |name| name != TMP_MOUNT)?;
-                if next != self.archive.directory_end() || output.len() - count < DIRENT_BYTES {
-                    return Ok((count, next));
-                }
-                let inode = self.tmp.stat(TmpNode::ROOT).st_ino;
-                DirEntry::encode(&mut output[count..count + DIRENT_BYTES], inode, DT_DIR, TMP_MOUNT);
-                Ok((count + DIRENT_BYTES, ROOT_END))
+        let root = match node {
+            Node::Archive(file) => file.is_root(),
+            Node::Remote(stat, _) => stat.st_ino == File::ROOT.inode(),
+            Node::Tmp(_) => false,
+        };
+        if root && cursor == ROOT_END {
+            return Ok((0, ROOT_END));
+        }
+        let (count, next, at_end) = match node {
+            Node::Archive(file) => {
+                let (count, next) = self.archive.read_dir(file, cursor, output, |name| !root || name != TMP_MOUNT)?;
+                (count, next, next == self.archive.directory_end())
             }
-            Node::Archive(file) => self.archive.read_dir(file, cursor, output, |_| true),
-            Node::Remote(..) => Err(ENOTSUP),
-            Node::Tmp(node) if node.is_directory() => self.tmp.read_dir(node, cursor, output, File::ROOT.stat().st_ino),
-            Node::Tmp(_) => Err(ENOTDIR),
+            Node::Remote(_, Some(handle)) => self.remote.as_deref_mut().ok_or(EBADF)?
+                .read_dir(handle, cursor, output, root.then_some(TMP_MOUNT))?,
+            Node::Remote(_, None) => return Err(EBADF),
+            Node::Tmp(node) if node.is_directory() => {
+                return self.tmp.read_dir(node, cursor, output, File::ROOT.inode());
+            }
+            Node::Tmp(_) => return Err(ENOTDIR),
+        };
+        if root && at_end && output.len() - count >= DIRENT_BYTES {
+            let inode = self.tmp.stat(TmpNode::ROOT).st_ino;
+            DirEntry::encode(&mut output[count..count + DIRENT_BYTES], inode, DT_DIR, TMP_MOUNT);
+            Ok((count + DIRENT_BYTES, ROOT_END))
+        } else {
+            Ok((count, next))
         }
     }
 }

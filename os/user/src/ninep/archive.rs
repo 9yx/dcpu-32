@@ -1,9 +1,10 @@
 //! Read-only implementation of the 9P export port using the existing parser.
 
-use super::{Qid, Tree};
+use super::{DirectoryEntry, Qid, Tree};
 use crate::{
-    archive::{Archive, BlockDevice, File, MEMBER_PATH_MAX},
+    archive::{Archive, BlockDevice, DirectoryVisit, File, MEMBER_PATH_MAX},
     credentials::{AccessSubject, EXECUTE, READ},
+    dirent::{DT_DIR, DT_LNK, DT_REG},
     stat::Stat,
     EACCES, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EOVERFLOW, EROFS, O_CREAT, O_DIRECTORY,
     O_NOFOLLOW, O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY,
@@ -75,17 +76,13 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
 
     fn qid(&self, ArchiveNode(file): ArchiveNode) -> Qid {
         let kind = if file.is_directory() {
-            QTDIR
+            DT_DIR
         } else if file.is_symlink() {
-            QTSYMLINK
+            DT_LNK
         } else {
-            0
+            DT_REG
         };
-        Qid {
-            kind,
-            version: 0,
-            path: file.inode(),
-        }
+        qid(kind, file.inode())
     }
 
     fn stat(&self, ArchiveNode(file): ArchiveNode) -> Stat {
@@ -126,5 +123,40 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
         output: &mut [u8],
     ) -> Result<usize, u32> {
         self.archive.read(file, offset, output)
+    }
+
+    fn visit_directory(
+        &mut self,
+        ArchiveNode(dir): ArchiveNode,
+        offset: u64,
+        mut visit: impl FnMut(DirectoryEntry<'_>) -> bool,
+    ) -> Result<(), u32> {
+        self.archive
+            .visit_directory(dir, offset, |inode, next, kind, name| {
+                if visit(DirectoryEntry {
+                    qid: qid(kind, inode),
+                    next,
+                    kind,
+                    name,
+                }) {
+                    DirectoryVisit::Continue
+                } else {
+                    DirectoryVisit::StopBefore
+                }
+            })?;
+        Ok(())
+    }
+}
+
+fn qid(kind: u8, path: u64) -> Qid {
+    let kind = match kind {
+        DT_DIR => QTDIR,
+        DT_LNK => QTSYMLINK,
+        _ => 0,
+    };
+    Qid {
+        kind,
+        version: 0,
+        path,
     }
 }

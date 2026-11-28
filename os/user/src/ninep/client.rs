@@ -3,8 +3,8 @@
 use super::{
     attributes,
     wire::{
-        self, Frame, Qid, Reader, Writer, EPROTO, HEADER, MAX_WALK, MIN_MSIZE, NOFID, NOTAG,
-        VERSION,
+        self, DirectoryEntry, Frame, Qid, Reader, Writer, EPROTO, HEADER, MAX_WALK, MIN_MSIZE,
+        NOFID, NOTAG, VERSION,
     },
 };
 use crate::{stat::Stat, EINVAL, EMFILE, EOVERFLOW, ERANGE};
@@ -55,6 +55,19 @@ pub struct Opened {
     pub fid: Fid,
     pub qid: Qid,
     iounit: u32,
+}
+
+pub struct DirectoryBatch<'a>(Reader<'a>);
+
+impl<'a> DirectoryBatch<'a> {
+    pub fn next_entry(&mut self) -> Result<Option<DirectoryEntry<'a>>, u32> {
+        if self.0.done() {
+            return Ok(None);
+        }
+        DirectoryEntry::from_wire(&mut self.0)
+            .map(Some)
+            .ok_or(EPROTO)
+    }
 }
 
 /// The transport replaces the specified request prefix with a reply. A
@@ -182,17 +195,37 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     /// One transfer. A short result is allowed by the negotiated msize,
     /// server iounit, end of file or a partial read on the server.
     pub fn read(&mut self, file: Opened, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+        let data = self.read_packet(wire::TREAD, file, offset, output.len())?;
+        output[..data.len()].copy_from_slice(data);
+        Ok(data.len())
+    }
+
+    /// Fetch one page starting at the supplied continuation cookie.
+    pub fn read_directory(
+        &mut self,
+        file: Opened,
+        offset: u64,
+        limit: usize,
+    ) -> Result<DirectoryBatch<'_>, u32> {
+        self.read_packet(wire::TREADDIR, file, offset, limit)
+            .map(|data| DirectoryBatch(Reader::new(data)))
+    }
+
+    fn read_packet(
+        &mut self,
+        kind: u8,
+        file: Opened,
+        offset: u64,
+        requested: usize,
+    ) -> Result<&[u8], u32> {
         if self.msize == 0 {
             return Err(EPROTO);
         }
-        let mut cap = output.len().min(self.msize - READ_HEADER);
-        if file.iounit != 0 {
-            cap = cap.min(file.iounit as usize);
-        }
+        let cap = requested.min(self.transfer_limit(file));
         if cap == 0 {
-            return Ok(0);
+            return Ok(&[]);
         }
-        let mut reply = self.request(wire::TREAD, |out| {
+        let mut reply = self.request(kind, |out| {
             out.u32(file.fid.0)?;
             out.u64(offset)?;
             out.u32(cap as u32)
@@ -202,8 +235,16 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         if count > cap || !reply.done() {
             return Err(EPROTO);
         }
-        output[..count].copy_from_slice(data);
-        Ok(count)
+        Ok(data)
+    }
+
+    pub(super) fn transfer_limit(&self, file: Opened) -> usize {
+        let cap = self.msize.saturating_sub(READ_HEADER);
+        if file.iounit == 0 {
+            cap
+        } else {
+            cap.min(file.iounit as usize)
+        }
     }
 
     pub fn clunk(&mut self, fid: Fid) -> Result<(), u32> {

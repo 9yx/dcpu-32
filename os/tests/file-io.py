@@ -6,7 +6,8 @@ import sys
 import tarfile
 import tempfile
 
-emulator, image = sys.argv[1:]
+emulator, image, *budget = sys.argv[1:]
+steps = budget[0] if budget else "6000000"
 with tempfile.TemporaryDirectory() as tmp:
     volume = Path(tmp) / "volume.ustar"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
@@ -40,7 +41,7 @@ with tempfile.TemporaryDirectory() as tmp:
     broken.write_bytes(contents)
     for flags in ([], ["--no-cache"]):
         for disk, expected in ((None, b"no volume"), (volume, b"file I/O ok"), (broken, b"volume error")):
-            command = [emulator, "run", image, "6000000", "--ram-mib", "16", *flags]
+            command = [emulator, "run", image, steps, "--ram-mib", "16", *flags]
             if disk is not None:
                 command.extend(("--disk-ro", str(disk)))
             result = subprocess.run(command, capture_output=True)

@@ -108,6 +108,12 @@ pub(crate) struct Archive<D: BlockDevice> {
     cached: Option<u32>,
 }
 
+pub(crate) enum DirectoryVisit {
+    Continue,
+    StopBefore,
+    StopAfter,
+}
+
 impl<D: BlockDevice> Archive<D> {
     pub(crate) const fn new(device: D) -> Self {
         Self {
@@ -200,21 +206,44 @@ impl<D: BlockDevice> Archive<D> {
     /// Cookies 0 and 1 identify "." and ".."; later cookies are header
     /// sector numbers plus two. The caller commits the cookie on delivery.
     pub(crate) fn read_dir(
-        &mut self, dir: File, mut cookie: u64, output: &mut [u8], include: impl Fn(&[u8]) -> bool,
+        &mut self, dir: File, cookie: u64, output: &mut [u8], include: impl Fn(&[u8]) -> bool,
     ) -> Result<(usize, u64), u32> {
+        let mut written = 0;
+        let next = self.visit_directory(dir, cookie, |inode, _, kind, name| {
+            if !include(name) {
+                return DirectoryVisit::Continue;
+            }
+            let Some(entry) = output.get_mut(written..written + DIRENT_BYTES) else {
+                return DirectoryVisit::StopBefore;
+            };
+            DirEntry::encode(entry, inode, kind, name);
+            written += DIRENT_BYTES;
+            if output.len() - written < DIRENT_BYTES {
+                DirectoryVisit::StopAfter
+            } else {
+                DirectoryVisit::Continue
+            }
+        })?;
+        Ok((written, next))
+    }
+
+    pub(crate) fn visit_directory(
+        &mut self, dir: File, mut cookie: u64,
+        mut visit: impl FnMut(u64, u64, u8, &[u8]) -> DirectoryVisit,
+    ) -> Result<u64, u32> {
         let capacity = self.device.capacity();
         let end = u64::from(capacity) + 2;
         if cookie > end {
             return Err(ENOENT);
         }
         if cookie == end {
-            return Ok((0, end));
+            return Ok(end);
         }
         let mut directory = [0; MEMBER_PATH_MAX];
         let directory = self.directory_path(dir, &mut directory)?;
         let mut member = [0; MEMBER_PATH_MAX];
-        let mut written = 0;
-        while output.len() - written >= DIRENT_BYTES && cookie < end {
+        while cookie < end {
+            let before = cookie;
             let (inode, kind, name): (_, _, &[u8]) = match cookie {
                 0 => {
                     cookie = 1;
@@ -256,16 +285,19 @@ impl<D: BlockDevice> Archive<D> {
                         };
                         name
                     };
-                    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || !include(name) {
+                    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
                         continue;
                     }
                     (u64::from(lba) + 2, kind, name)
                 }
             };
-            DirEntry::encode(&mut output[written..written + DIRENT_BYTES], inode, kind, name);
-            written += DIRENT_BYTES;
+            match visit(inode, cookie, kind, name) {
+                DirectoryVisit::Continue => (),
+                DirectoryVisit::StopBefore => return Ok(before),
+                DirectoryVisit::StopAfter => return Ok(cookie),
+            }
         }
-        Ok((written, cookie))
+        Ok(cookie)
     }
 
     pub(crate) fn directory_path<'a>(
@@ -576,6 +608,18 @@ mod tests {
             &exchange(&mut session, 120, 9, &[&file])[..7], b"\x07\0\0\0\x79\x09\0",
         );
         assert_eq!(exchange(&mut session, 116, 10, read_fields)[4], 7);
+
+        let opened = exchange(&mut session, 12, 21, &[&root, &[0; 4]]);
+        assert_eq!(opened[4], 13);
+        // The reply fits "." but is one byte short of fitting ".." as well.
+        let page = exchange(&mut session, 40, 22, &[&root, &[0; 8], &50u32.to_le_bytes()]);
+        assert_eq!(&page[..11], b"\x24\0\0\0\x29\x16\0\x19\0\0\0");
+        assert_eq!(&page[24..36], b"\x01\0\0\0\0\0\0\0\x04\x01\0.");
+        let next = exchange(&mut session, 40, 23, &[&root, &page[24..32], &50u32.to_le_bytes()]);
+        assert_eq!(&next[..11], b"\x25\0\0\0\x29\x17\0\x1a\0\0\0");
+        assert_eq!(&next[24..37], b"\x02\0\0\0\0\0\0\0\x04\x02\0..");
+        let too_short = exchange(&mut session, 40, 24, &[&root, &[0; 8], &24u32.to_le_bytes()]);
+        assert_eq!((too_short[4], too_short[7]), (7, crate::EOVERFLOW as u8));
 
         let mut output = [0; 128];
         assert_eq!(
