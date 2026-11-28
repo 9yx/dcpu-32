@@ -9,6 +9,7 @@ mod descriptors;
 pub mod dirent;
 mod exec;
 mod filesystem;
+pub mod ninep;
 mod pathname;
 mod pipe;
 mod protocol;

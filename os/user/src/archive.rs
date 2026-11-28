@@ -96,7 +96,7 @@ impl File {
         result
     }
 
-    fn inode(self) -> u64 {
+    pub(crate) fn inode(self) -> u64 {
         u64::from(self.start) + 1
     }
 }
@@ -508,6 +508,86 @@ mod tests {
         device.sectors[5 * SECTOR..5 * SECTOR + 3].copy_from_slice(b"abc");
         device.sectors[6 * SECTOR..7 * SECTOR].copy_from_slice(&header(b"link", b"", 0, b'2'));
         device
+    }
+
+    #[test]
+    fn ninep_session_serves_archive_and_enforces_fid_lifetime() {
+        use crate::ninep::{ArchiveExport, HandleError, Session, Tree};
+        use crate::{EACCES, EBADF};
+
+        fn exchange<T: Tree>(
+            session: &mut Session<T>, kind: u8, tag: u16, fields: &[&[u8]],
+        ) -> [u8; 128] {
+            let mut input = [0; 128];
+            let mut end = 7;
+            for field in fields {
+                input[end..end + field.len()].copy_from_slice(field);
+                end += field.len();
+            }
+            input[..4].copy_from_slice(&(end as u32).to_le_bytes());
+            input[4] = kind;
+            input[5..7].copy_from_slice(&tag.to_le_bytes());
+            let mut output = [0; 128];
+            let len = session.handle(&input[..end], &mut output).unwrap();
+            assert_eq!(u32::from_le_bytes(output[..4].try_into().unwrap()) as usize, len);
+            assert_eq!(&output[5..7], &tag.to_le_bytes());
+            output
+        }
+
+        let mut disk = image();
+        disk.sectors[3 * SECTOR..4 * SECTOR]
+            .copy_from_slice(&header_mode(b"dir/", b"", 0, TYPE_DIRECTORY, b"0000700\0"));
+        let mut session = Session::new(ArchiveExport::new(disk, 1000, 1000, &[]), 128);
+        let version: &[&[u8]] = &[&256u32.to_le_bytes(), b"\x08\0", b"9P2000.L"];
+        assert_eq!(
+            &exchange(&mut session, 100, 65535, version)[..21],
+            b"\x15\0\0\0\x65\xff\xff\x80\0\0\0\x08\x009P2000.L",
+        );
+
+        let root = 10u32.to_le_bytes();
+        let file = 11u32.to_le_bytes();
+        let nofid = u32::MAX.to_le_bytes();
+        let attach = exchange(&mut session, 104, 1, &[&root, &nofid, b"\0\0\0\0", &[0; 4]]);
+        assert_eq!(attach[4], 7);
+        assert_eq!(&attach[7..11], &EACCES.to_le_bytes());
+        let uid = 1000u32.to_le_bytes();
+        let attach = exchange(&mut session, 104, 2, &[&root, &nofid, b"\0\0\0\0", &uid]);
+        assert_eq!(&attach[4..20], b"\x69\x02\0\x80\0\0\0\0\x01\0\0\0\0\0\0\0");
+
+        let partial = exchange(
+            &mut session, 110, 3, &[&root, &file, b"\x02\0\x03\x00dir\x06\x00nested"],
+        );
+        assert_eq!((partial[4], partial[7], partial[9]), (111, 1, 0x80));
+        let no_file = exchange(&mut session, 12, 4, &[&file, &[0; 4]]);
+        assert_eq!(no_file[4], 7);
+        assert_eq!(&no_file[7..11], &EBADF.to_le_bytes());
+
+        let walk = exchange(&mut session, 110, 5, &[&root, &file, b"\x01\0\x09\x00hello.txt"]);
+        assert_eq!((walk[4], walk[7], walk[9]), (111, 1, 0));
+        let read_fields: &[&[u8]] = &[&file, &511u64.to_le_bytes(), &200u32.to_le_bytes()];
+        let unopened = exchange(&mut session, 116, 6, read_fields);
+        assert_eq!((unopened[4], unopened[7]), (7, EBADF as u8));
+        let open = exchange(&mut session, 12, 7, &[&file, &[0; 4]]);
+        assert_eq!(&open[7..20], &walk[9..22]);
+        let read = exchange(&mut session, 116, 8, read_fields);
+        assert_eq!(read[4], 117);
+        assert_eq!(&read[7..15], b"\x75\0\0\0\xff\0\x01\x02");
+        assert_eq!(
+            &exchange(&mut session, 120, 9, &[&file])[..7], b"\x07\0\0\0\x79\x09\0",
+        );
+        assert_eq!(exchange(&mut session, 116, 10, read_fields)[4], 7);
+
+        let mut output = [0; 128];
+        assert_eq!(
+            session.handle(b"\x08\0\0\0\x78\x0a\0", &mut output),
+            Err(HandleError::InvalidFrame),
+        );
+        let unknown = exchange(&mut session, 100, 65535, &[&64u32.to_le_bytes(), b"\x06\0", b"9P2000"]);
+        assert_eq!(&unknown[7..20], b"\x40\0\0\0\x07\0unknown");
+        assert_eq!(exchange(&mut session, 120, 11, &[&root])[4], 7);
+        assert_eq!(exchange(&mut session, 100, 65535, version)[4], 101);
+        assert_eq!(exchange(&mut session, 120, 12, &[&root])[7], EBADF as u8);
+        assert_eq!(&exchange(&mut session, 108, 13, &[&8u16.to_le_bytes()])[..7], b"\x07\0\0\0\x6d\x0d\0");
     }
 
     #[test]

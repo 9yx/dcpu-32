@@ -171,6 +171,10 @@ pub(crate) struct AccessSubject<'a> {
 }
 
 impl AccessSubject<'_> {
+    pub(crate) const fn new(uid: u32, gid: u32, groups: &[u32]) -> AccessSubject<'_> {
+        AccessSubject { uid, gid, groups }
+    }
+
     pub(crate) fn privileged(self) -> bool {
         self.uid == 0
     }

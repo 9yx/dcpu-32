@@ -1,0 +1,94 @@
+//! Framing and scalar encoding shared by 9P endpoints.
+
+pub(super) const HEADER: usize = 7;
+pub(super) const VERSION: &[u8] = b"9P2000.L";
+pub(super) const NOTAG: u16 = u16::MAX;
+pub(super) const NOFID: u32 = u32::MAX;
+
+pub(super) const TLOPEN: u8 = 12;
+pub(super) const TVERSION: u8 = 100;
+pub(super) const TATTACH: u8 = 104;
+pub(super) const TFLUSH: u8 = 108;
+pub(super) const TWALK: u8 = 110;
+pub(super) const TREAD: u8 = 116;
+pub(super) const TCLUNK: u8 = 120;
+pub(super) const RLERROR: u8 = 7;
+
+/// Object identity as published by the export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qid {
+    pub kind: u8,
+    pub version: u32,
+    pub path: u64,
+}
+
+impl Qid {
+    pub(super) const SIZE: usize = 13;
+
+    pub(super) fn encode(self, out: &mut [u8]) {
+        out[0] = self.kind;
+        out[1..5].copy_from_slice(&self.version.to_le_bytes());
+        out[5..13].copy_from_slice(&self.path.to_le_bytes());
+    }
+}
+
+pub(super) struct Frame<'a> {
+    pub kind: u8,
+    pub tag: u16,
+    pub body: Reader<'a>,
+}
+
+impl<'a> Frame<'a> {
+    pub fn decode(bytes: &'a [u8]) -> Option<Self> {
+        let mut reader = Reader(bytes);
+        if reader.u32()? as usize != bytes.len() {
+            return None;
+        }
+        let kind = reader.take(1)?[0];
+        let tag = reader.u16()?;
+        Some(Self {
+            kind,
+            tag,
+            body: reader,
+        })
+    }
+}
+
+pub(super) struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.0.split_at_checked(len)?;
+        self.0 = tail;
+        Some(head)
+    }
+
+    pub fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    pub fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    pub fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    pub fn string(&mut self) -> Option<&'a [u8]> {
+        let len = self.u16()?;
+        self.take(usize::from(len))
+    }
+
+    pub fn done(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+pub(super) fn header(out: &mut [u8], kind: u8, tag: u16, body_len: usize) -> usize {
+    let len = HEADER + body_len;
+    out[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    out[4] = kind;
+    out[5..HEADER].copy_from_slice(&tag.to_le_bytes());
+    len
+}
