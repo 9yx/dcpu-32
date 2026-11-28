@@ -5,7 +5,7 @@ use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, SavedDescriptors};
-use super::variables::{split_assignment, valid_name, Edits, Variables};
+use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables};
 use super::{syntax::{CaseArms, CommandList, Compound, ForItems, ForLoop, Link, LoopLists, MAX_ARGS, MAX_COMPOUND_DEPTH, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
@@ -183,13 +183,18 @@ struct Shell<'a> {
 }
 
 impl Shell<'_> {
-    fn expansion(&self) -> Expansion<'_> {
+    fn expansion<'s>(&'s mut self, evaluate: bool, edits: Option<&'s mut Edits>) -> Expansion<'s> {
+        let variables = if evaluate {
+            self.variables.writable(edits)
+        } else {
+            Bindings::Read(self.variables.view())
+        };
         Expansion {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.parameters.view(),
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, checking: false,
-            variables: self.variables.view(),
-            parameter_error: Some(|name, message| diagnostic(NAME, name, message)),
+            variables,
+            parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
         }
     }
 
@@ -320,8 +325,7 @@ impl Shell<'_> {
             foreground::refresh(&mut self.jobs);
         }
         let mut pipeline = Pipeline::empty();
-        let expansion = Expansion { parameter_error: None, ..self.expansion() };
-        match pipeline.load_prefix(line, expansion) {
+        match pipeline.load_prefix(line, &mut self.expansion(false, None)) {
             Ok(boundary) if boundary.ends_line(line) => {
                 if !self.noglob {
                     pipeline.expand_paths(pathname::lookup)?;
@@ -329,7 +333,7 @@ impl Shell<'_> {
                 return Ok(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
                     == Flow::Exit);
             }
-            // The list structure determines whether the error belongs to this shell.
+            // Find the execution scope before reporting errors or writing variables.
             Ok(_) | Err(Error::Parameter) => (),
             Err(error) => return Err(error),
         }
@@ -401,7 +405,7 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_case(&mut self, mut case: CaseArms<'_>, interactive: bool) -> Result<Flow, Error> {
-        let mut selected = case.select(self.expansion())?;
+        let mut selected = case.select(&mut self.expansion(true, None))?;
         let mut result = 0;
         while let Some(arm) = selected {
             result = if arm.body.is_empty() {
@@ -463,7 +467,8 @@ impl Shell<'_> {
     fn run_for(&mut self, spec: ForLoop<'_>, interactive: bool) -> Result<Flow, Error> {
         let mut items = FOR_SNAPSHOTS.0.iter().find_map(|slot| slot.try_borrow_mut().ok())
             .ok_or(Error::Limit)?;
-        items.load(spec.words, self.expansion(), (!self.noglob).then_some(pathname::lookup))?;
+        let lookup = (!self.noglob).then_some(pathname::lookup as super::syntax::PathLookup);
+        items.load(spec.words, &mut self.expansion(true, None), lookup)?;
         let mut result = 0;
         for value in items.values() {
             if interactive && self.interrupted() {
@@ -502,16 +507,15 @@ impl Shell<'_> {
     #[inline(never)]
     fn run_clause(&mut self, command: &[u8], background: bool, interactive: bool) -> Result<Flow, Error> {
         let mut pipeline = Pipeline::empty();
-        let expansion = Expansion { parameter_error: None, ..self.expansion() };
-        match pipeline.load_single(command, expansion) {
+        match pipeline.load_single(command, &mut self.expansion(false, None)) {
             Ok(()) => (),
             Err(Error::Parameter) => {
                 // Find the original stage boundaries without evaluating any words.
-                pipeline.load_single(command, Expansion::syntax())?;
+                pipeline.load_single(command, &mut Expansion::syntax())?;
                 if background || pipeline.len() > 1 {
                     return Ok(self.launch_pipeline(Work::Unexpanded(&pipeline), command, background, interactive));
                 }
-                pipeline.load_single(command, self.expansion())?;
+                pipeline.load_single(command, &mut self.expansion(true, None))?;
             }
             Err(error) => return Err(error),
         }
@@ -674,7 +678,7 @@ impl Shell<'_> {
         }
         let mut buffer = [0; MAX_LINE];
         for word in words {
-            let (name, value, _) = super::syntax::assignment(word, self.expansion(), &mut buffer)?;
+            let (name, value, _) = super::syntax::assignment(word, &mut self.expansion(true, None), &mut buffer)?;
             if !self.variables.assign(name, value, export) {
                 return Err(Error::Limit);
             }
@@ -690,8 +694,8 @@ impl Shell<'_> {
         let mut edits = Edits::new();
         let mut buffer = [0; MAX_LINE];
         for word in assignments {
-            let expansion = Expansion { variables: self.variables.view().with(&edits), ..self.expansion() };
-            let (name, value, _) = super::syntax::assignment(word, expansion, &mut buffer)?;
+            let mut expansion = self.expansion(true, Some(&mut edits));
+            let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;
             if !edits.set(name, Some(value), true) {
                 return Err(Error::Limit);
             }
@@ -1007,7 +1011,7 @@ impl Shell<'_> {
     #[inline(never)]
     fn expand_child_stage(&mut self, source: &[u8]) -> ! {
         let mut pipeline = Pipeline::empty();
-        let result = pipeline.load_single(source, self.expansion()).and_then(|()| {
+        let result = pipeline.load_single(source, &mut self.expansion(true, None)).and_then(|()| {
             if self.noglob { Ok(()) } else { pipeline.expand_paths(pathname::lookup) }
         });
         if let Err(error) = result {

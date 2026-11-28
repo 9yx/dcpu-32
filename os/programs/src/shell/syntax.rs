@@ -245,12 +245,12 @@ impl Pipeline {
         line: &[u8], status: u8, last_background: Option<i32>,
     ) -> Result<Self, Error> {
         let mut pipeline = Self::empty();
-        pipeline.load_single(line, Expansion::new(status, last_background))?;
+        pipeline.load_single(line, &mut Expansion::new(status, last_background))?;
         Ok(pipeline)
     }
 
     pub(super) fn load_single(
-        &mut self, line: &[u8], expansion: Expansion<'_>,
+        &mut self, line: &[u8], expansion: &mut Expansion<'_>,
     ) -> Result<(), Error> {
         let boundary = self.load_prefix(line, expansion).map_err(|error| {
             match error {
@@ -270,24 +270,24 @@ impl Pipeline {
         line: &[u8], status: u8, last_background: Option<i32>,
     ) -> Result<(Self, Boundary), Error> {
         let mut pipeline = Self::empty();
-        let boundary = pipeline.load_prefix(line, Expansion::new(status, last_background))?;
+        let boundary = pipeline.load_prefix(line, &mut Expansion::new(status, last_background))?;
         Ok((pipeline, boundary))
     }
 
     pub(super) fn load_prefix(
-        &mut self, line: &[u8], expansion: Expansion<'_>,
+        &mut self, line: &[u8], expansion: &mut Expansion<'_>,
     ) -> Result<Boundary, Error> {
         self.parse_prefix_depth(line, expansion, 0)
     }
 
     #[inline(never)]
     fn validated_boundary(line: &[u8], depth: u8) -> Result<Boundary, Error> {
-        Self::empty().parse_prefix_depth(line, Expansion::syntax(), depth)
+        Self::empty().parse_prefix_depth(line, &mut Expansion::syntax(), depth)
     }
 
     #[inline(never)]
     fn parse_prefix_depth(
-        &mut self, line: &[u8], expansion: Expansion<'_>, depth: u8,
+        &mut self, line: &[u8], expansion: &mut Expansion<'_>, depth: u8,
     ) -> Result<Boundary, Error> {
         if line.len() > MAX_LINE {
             return Err(Error::Limit);
@@ -339,7 +339,8 @@ impl Pipeline {
                 // The enclosing list validates and consumes the delimiter.
                 Token::Boundary(Link::End, lexer.at)
             } else {
-                let quoted = (!expansion.checking && !expansion.noglob).then_some(self.quoted.as_mut_slice());
+                let quoted = (!lexer.expansion.checking && !lexer.expansion.noglob)
+                    .then_some(self.quoted.as_mut_slice());
                 lexer.next(&mut self.text, Some(&mut self.words[args..]), quoted)?
             };
             match token {
@@ -508,11 +509,11 @@ enum Token {
     Redirect { fd: i32, kind: RedirectKind },
 }
 
-struct Lexer<'a> {
-    line: &'a [u8],
+struct Lexer<'line, 'borrow, 'env> {
+    line: &'line [u8],
     at: usize,
     used: usize,
-    expansion: Expansion<'a>,
+    expansion: &'borrow mut Expansion<'env>,
 }
 
 #[derive(Clone, Copy)]
@@ -568,11 +569,11 @@ fn assignment_name(source: &[u8]) -> Option<usize> {
 #[inline(never)]
 fn checked_assignment(source: &[u8]) -> Result<usize, Error> {
     let mut output = [0; MAX_LINE];
-    assignment(source, Expansion::syntax(), &mut output).map(|(_, _, end)| end)
+    assignment(source, &mut Expansion::syntax(), &mut output).map(|(_, _, end)| end)
 }
 
 pub(super) fn assignment<'a, 'b>(
-    source: &'a [u8], expansion: Expansion<'_>, output: &'b mut [u8],
+    source: &'a [u8], expansion: &mut Expansion<'_>, output: &'b mut [u8],
 ) -> Result<(&'a [u8], &'b [u8], usize), Error> {
     let end = assignment_name(source).ok_or(Error::Syntax)?;
     let mut lexer = Lexer { line: source, at: end + 1, used: 0, expansion };
@@ -600,7 +601,7 @@ fn comment_end(line: &[u8], at: usize) -> usize {
         .map_or(line.len(), |count| at + count)
 }
 
-impl Lexer<'_> {
+impl Lexer<'_, '_, '_> {
     fn next(
         &mut self, data: &mut [u8], arguments: Option<&mut [Word]>, quoted: Option<&mut [u8]>,
     ) -> Result<Token, Error> {
@@ -715,9 +716,9 @@ impl Lexer<'_> {
                         || (mode.replacement && escaped == b'}')
                     {
                         self.at += 1;
-                        self.push(data, escaped)?;
+                        Self::push(data, &mut self.used, escaped)?;
                     } else {
-                        self.push(data, byte)?;
+                        Self::push(data, &mut self.used, byte)?;
                     }
                 }
                 b'$' if quote != b'\'' => {
@@ -730,8 +731,9 @@ impl Lexer<'_> {
                     inherited_content |= !empty_at;
                 }
                 b'`' if quote != b'\'' => return Err(Error::Unsupported),
-                _ if split => self.value(data, fields, core::slice::from_ref(&byte), true)?,
-                _ => self.push(data, byte)?,
+                _ if split => Self::value(data, &mut self.used, fields,
+                    core::slice::from_ref(&byte), self.expansion.ifs(true))?,
+                _ => Self::push(data, &mut self.used, byte)?,
             }
             if self.used != first_output {
                 quote_content |= quote != 0;
@@ -775,9 +777,9 @@ impl Lexer<'_> {
         self.line.get(self.at).copied()
     }
 
-    fn push(&mut self, data: &mut [u8], byte: u8) -> Result<(), Error> {
-        *data.get_mut(self.used).ok_or(Error::Limit)? = byte;
-        self.used += 1;
+    fn push(data: &mut [u8], used: &mut usize, byte: u8) -> Result<(), Error> {
+        *data.get_mut(*used).ok_or(Error::Limit)? = byte;
+        *used += 1;
         Ok(())
     }
 
@@ -800,7 +802,7 @@ impl Lexer<'_> {
             if fields.whitespace {
                 fields.flush(self.used)?;
             }
-            self.push(data, b'$')?;
+            Self::push(data, &mut self.used, b'$')?;
             return Ok(false);
         }
         self.at += len;
@@ -810,8 +812,9 @@ impl Lexer<'_> {
     fn parameter_value(
         &mut self, parameter: &[u8], data: &mut [u8], fields: &mut Fields<'_>, quoted: bool,
     ) -> Result<bool, Error> {
-        let expansion = self.expansion;
+        let expansion = &*self.expansion;
         let split = !quoted && fields.arguments.is_some();
+        let ifs = expansion.ifs(split);
         match parameter {
             b"@" | b"*" => {
                 let separate = fields.arguments.is_some() && (!quoted || parameter == b"@");
@@ -822,12 +825,12 @@ impl Lexer<'_> {
                     if index != 0 {
                         if separate {
                             fields.flush(self.used)?;
-                        } else if let Some(separator) = expansion.variables.ifs().first() {
-                            self.value(data, fields, core::slice::from_ref(separator), split)?;
+                        } else if let Some(separator) = expansion.ifs(true).first() {
+                            Self::value(data, &mut self.used, fields, core::slice::from_ref(separator), ifs)?;
                         }
                     }
                     let word = expansion.values.get(index).unwrap();
-                    self.value(data, fields, word, split)?;
+                    Self::value(data, &mut self.used, fields, word, ifs)?;
                     if quoted && separate {
                         fields.keep_empty = true;
                     }
@@ -836,7 +839,7 @@ impl Lexer<'_> {
             _ => {
                 let mut buffer = [0; 10];
                 if let Some(value) = expansion.scalar(parameter, &mut buffer) {
-                    self.value(data, fields, value, split)?;
+                    Self::value(data, &mut self.used, fields, value, ifs)?;
                 }
             }
         }
@@ -844,22 +847,21 @@ impl Lexer<'_> {
     }
 
     fn value(
-        &mut self, data: &mut [u8], fields: &mut Fields<'_>, value: &[u8], split: bool,
+        data: &mut [u8], used: &mut usize, fields: &mut Fields<'_>, value: &[u8], ifs: &[u8],
     ) -> Result<(), Error> {
-        let ifs = if split { self.expansion.variables.ifs() } else { &[] };
         for &byte in value {
             if ifs.contains(&byte) {
                 if matches!(byte, b' ' | b'\t' | b'\n') {
                     fields.whitespace = true;
                 } else {
                     fields.keep_empty = true;
-                    fields.flush(self.used)?;
+                    fields.flush(*used)?;
                 }
             } else {
                 if fields.whitespace {
-                    fields.flush(self.used)?;
+                    fields.flush(*used)?;
                 }
-                self.push(data, byte)?;
+                Self::push(data, used, byte)?;
             }
         }
         Ok(())
@@ -869,6 +871,7 @@ impl Lexer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::variables::Bindings;
 
     fn parse_list(line: &[u8]) -> Result<(), Error> {
         CommandList::new(line).validate()
@@ -1023,7 +1026,7 @@ mod tests {
         let pipeline = Pipeline::parse(source, 0).unwrap();
         let Compound::Case(mut case) = Compound::parse(pipeline.compound(0, source).unwrap()).unwrap()
             else { panic!("expected case stage"); };
-        let arm = case.select(Expansion::new(0, None)).unwrap().unwrap();
+        let arm = case.select(&mut Expansion::new(0, None)).unwrap().unwrap();
         assert_eq!(arm.body.trim_ascii(), b"pwd");
         assert!(arm.fall_through);
         let arm = case.next().unwrap().unwrap();
@@ -1042,16 +1045,16 @@ mod tests {
     fn positional_expansion_preserves_quoted_fields_and_splits_default_ifs() {
         use super::super::parameters::Values;
         let values: &[&[u8]] = &[b"", b"a b", b"c", b""];
-        let context = Expansion { values: Values::Initial(values), ..Expansion::new(0, None) };
+        let mut context = Expansion { values: Values::Initial(values), ..Expansion::new(0, None) };
         let mut pipeline = Pipeline::empty();
-        pipeline.load_single(br#"prog pre"$@"post "$*" $@ "${02}" $31"#, context).unwrap();
+        pipeline.load_single(br#"prog pre"$@"post "$*" $@ "${02}" $31"#, &mut context).unwrap();
         assert!(pipeline.args(0).eq([
             b"prog".as_slice(), b"pre", b"a b", b"c", b"post", b" a b c ", b"a", b"b", b"c", b"a b", b"c1",
         ]));
-        pipeline.load_single(br#"prog "$@" ""$@ pre"${@}"post "$*" "$9" $9"#, Expansion::new(0, None)).unwrap();
+        pipeline.load_single(br#"prog "$@" ""$@ pre"${@}"post "$*" "$9" $9"#, &mut Expansion::new(0, None)).unwrap();
         assert!(pipeline.args(0).eq([b"prog".as_slice(), b"", b"prepost", b"", b""]));
         pipeline.load_single(br#"prog ${#} "$-" "$$" "$1" >"$2""#,
-            Expansion { noclobber: true, interactive: true, pid: 75, ..context }).unwrap();
+            &mut Expansion { noclobber: true, interactive: true, pid: 75, ..context }).unwrap();
         assert!(pipeline.args(0).eq([b"prog".as_slice(), b"4", b"Ci", b"75", b""]));
         assert_eq!(pipeline.input(0), None);
         assert_eq!(pipeline.redirections(0).next().unwrap().operand, b"a b");
@@ -1073,13 +1076,13 @@ mod tests {
             assert!(vars.assign(name, value, false));
         }
         let parameters: &[&[u8]] = &[b"".as_slice(); 10];
-        let context = Expansion {
-            variables: vars.view(), values: Values::Initial(parameters), ..Expansion::new(42, None)
+        let mut context = Expansion {
+            variables: Bindings::Read(vars.view()), values: Values::Initial(parameters), ..Expansion::new(42, None)
         };
         let mut pipeline = Pipeline::empty();
         pipeline.load_single(
             br#"prog "${#FILE}" "${FILE#*/}" "${FILE##*/}" "${FILE%.*}" "${FILE%%.*}" "${#10}" "${#?}" "${#UNSET}""#,
-            context,
+            &mut context,
         ).unwrap();
         assert!(pipeline.args(0).eq([
             b"prog".as_slice(), b"20", b"one/two/file.tar.gz", b"file.tar.gz", b"/one/two/file.tar",
@@ -1087,13 +1090,13 @@ mod tests {
         ]));
         pipeline.load_single(
             br#"prog "${STAR#*}" "${STAR#"*"}" "${STAR##*}" "${BRACE#*\}}" "${BRACE#'a}'}" "${BRACE#}" "${ITEM#${PREFIX%?}}" ${FIELDS#*:}"#,
-            context,
+            &mut context,
         ).unwrap();
         assert!(pipeline.args(0).eq([
             b"prog".as_slice(), b"*head", b"head", b"", b"b", b"b", b"a}b", b"value", b"a", b"", b"b",
         ]));
         assert!(matches!(
-            pipeline.load_prefix(b"prog ${ITEM#${PREFIX%?}", context),
+            pipeline.load_prefix(b"prog ${ITEM#${PREFIX%?}", &mut context),
             Err(Error::Incomplete),
         ));
     }
@@ -1106,19 +1109,19 @@ mod tests {
         assert!(vars.assign(b"EMPTY", b"", false));
         assert!(vars.assign(b"IFS", b" ,", false));
         let values: &[&[u8]] = &[b"", b"two words"];
-        let context = Expansion { variables: vars.view(), values: Values::Initial(values),
+        let mut context = Expansion { variables: Bindings::Read(vars.view()), values: Values::Initial(values),
             ..Expansion::new(0, None) };
         let mut pipeline = Pipeline::empty();
         pipeline.load_single(
             br#"prog "${U-f}" "${EMPTY-f}" "${EMPTY:-f}" "${SET:-f}" "${U+other}" "${EMPTY+other}" "${EMPTY:+other}" "${2:+other}" "${1-word}" "${1:-word}""#,
-            context,
+            &mut context,
         ).unwrap();
         assert!(pipeline.args(0).eq([
             b"prog".as_slice(), b"f", b"", b"f", b"green", b"", b"other", b"", b"other", b"", b"word",
         ]));
         pipeline.load_single(
             br#"prog "${SET:-$(printf '%s' '}')}" "${U:+$((1+2))}" "x${U:-${SET}}y" "${U:-a\}b}" pre${U:-left , right}post ${U:-"keep,as one"} ${U:-''} "${U:-$@}""#,
-            context,
+            &mut context,
         ).unwrap();
         assert!(pipeline.args(0).eq([
             b"prog".as_slice(), b"green", b"", b"xgreeny", b"a}b", b"preleft", b"rightpost",
@@ -1126,14 +1129,32 @@ mod tests {
         ]));
         pipeline.load_single(
             br#"prog before ${U:-${V:-"$@"}} after"#,
-            Expansion::new(0, None),
+            &mut Expansion::new(0, None),
         ).unwrap();
         assert!(pipeline.args(0).eq([b"prog".as_slice(), b"before", b"after"]));
         assert!(matches!(
-            pipeline.load_prefix(br#"prog ${SET:-${U:-foo}"#, context),
+            pipeline.load_prefix(br#"prog ${SET:-${U:-foo}"#, &mut context),
             Err(Error::Incomplete),
         ));
-        assert_eq!(pipeline.load_single(b"prog ${U:-$(echo nope)}", context), Err(Error::Unsupported));
+        assert_eq!(pipeline.load_single(b"prog ${U:-$(echo nope)}", &mut context), Err(Error::Unsupported));
+    }
+
+    #[test]
+    fn default_assignments_store_unsplit_values_and_update_later_expansions() {
+        use super::super::variables::Variables;
+        let mut vars = Variables::new(&[]);
+        assert!(vars.assign(b"IFS", b":", false));
+        let mut context = Expansion {
+            variables: vars.writable(None),
+            ..Expansion::new(0, None)
+        };
+        let mut pipeline = Pipeline::empty();
+        pipeline.load_single(
+            br#"prog ${U:="a:b"} "$U" "${X:=left ${Y:=right}}" "$Y" ${Z=""} "${Z+set}""#,
+            &mut context,
+        ).unwrap();
+        assert!(pipeline.args(0).eq([b"prog".as_slice(), b"a", b"b", b"a:b", b"left right", b"right", b"set"]));
+        assert_eq!(vars.view().value(b"Z"), Some(b"".as_slice()));
     }
 
     #[test]
@@ -1143,8 +1164,8 @@ mod tests {
         assert!(vars.assign(b"VALUE", b"red", false));
         assert!(vars.assign(b"EMPTY", b"", false));
         assert!(vars.assign(b"IFS", b": ", false));
-        let context = Expansion {
-            variables: vars.view(),
+        let mut context = Expansion {
+            variables: Bindings::Read(vars.view()),
             parameter_error: Some(|name, message| {
                 assert_eq!(name, b"MISSING");
                 assert_eq!(message, b"missing: red *");
@@ -1152,14 +1173,14 @@ mod tests {
             ..Expansion::new(0, None)
         };
         let mut pipeline = Pipeline::empty();
-        pipeline.load_single(br#"prog "${EMPTY?unexpected}" ${VALUE:?$(unsupported)}"#, context).unwrap();
+        pipeline.load_single(br#"prog "${EMPTY?unexpected}" ${VALUE:?$(unsupported)}"#, &mut context).unwrap();
         assert!(pipeline.args(0).eq([b"prog".as_slice(), b"", b"red"]));
         assert_eq!(
-            pipeline.load_single(br#"prog ${MISSING:?missing: ${VALUE} "*"}"#, context),
+            pipeline.load_single(br#"prog ${MISSING:?missing: ${VALUE} "*"}"#, &mut context),
             Err(Error::Parameter),
         );
         let source = br#"prog 'a | b' | prog "${MISSING:?\}}" "#;
-        pipeline.load_single(source, Expansion::syntax()).unwrap();
+        pipeline.load_single(source, &mut Expansion::syntax()).unwrap();
         assert_eq!(pipeline.stage_source(0, source).trim_ascii(), br#"prog 'a | b'"#);
         assert_eq!(pipeline.stage_source(1, source).trim_ascii(), br#"prog "${MISSING:?\}}""#);
     }
@@ -1170,22 +1191,22 @@ mod tests {
         let mut vars = Variables::new(&[]);
         assert!(vars.assign(b"M", b" a , ,b , ", false));
         assert!(vars.assign(b"IFS", b" ,", false));
-        let context = Expansion { variables: vars.view(), ..Expansion::new(0, None) };
+        let mut context = Expansion { variables: Bindings::Read(vars.view()), ..Expansion::new(0, None) };
         let mut pipeline = Pipeline::empty();
         let text = br#"A=$M B="a b" export NAME=$M"$A" C=plain"#;
-        pipeline.load_single(text, context).unwrap();
+        pipeline.load_single(text, &mut context).unwrap();
         assert!(pipeline.assignments(0, text).eq([b"A=$M".as_slice(), br#"B="a b""#]));
         assert!(pipeline.args(0).eq([b"export".as_slice(), b"NAME= a , ,b , ", b"C=plain"]));
-        pipeline.load_single(b"prog $M pre${M}post", context).unwrap();
+        pipeline.load_single(b"prog $M pre${M}post", &mut context).unwrap();
         assert!(pipeline.args(0).eq([
             b"prog".as_slice(), b"a", b"", b"b", b"pre", b"a", b"", b"b", b"post",
         ]));
         let text = b"A=literal* B=$M 2>/errors | C=next";
-        pipeline.load_single(text, context).unwrap();
+        pipeline.load_single(text, &mut context).unwrap();
         assert!(pipeline.args(0).next().is_none());
         assert!(pipeline.assignments(1, text).eq([b"C=next".as_slice()]));
         let mut output = [0; MAX_LINE];
-        let (_, value, _) = assignment(b"B=$M", context, &mut output).unwrap();
+        let (_, value, _) = assignment(b"B=$M", &mut context, &mut output).unwrap();
         assert_eq!(value, b" a , ,b , ");
     }
 
@@ -1200,10 +1221,10 @@ mod tests {
         assert_eq!(spec.name, b"item");
         assert_eq!(spec.body.trim_ascii(), b"pwd");
         let mut items = ForItems::new();
-        let context = Expansion {
+        let mut context = Expansion {
             values: Values::Initial(&[b"two words", b""]), ..Expansion::new(0, None)
         };
-        items.load(spec.words, context, None).unwrap();
+        items.load(spec.words, &mut context, None).unwrap();
         assert!(items.values().eq([b"one".as_slice(), b"", b"two words", b""]));
         assert_eq!(pipeline.redirections(0).next().unwrap().operand, b"output");
         assert!(parse_list(b"for item do :; done").is_ok());
@@ -1214,10 +1235,10 @@ mod tests {
         assert_eq!(parse_list(b"for 'item' in words; do :; done").err(), Some(Error::Syntax));
         assert_eq!(parse_list(b"for item in a | b; do :; done").err(), Some(Error::Syntax));
         let values = [&b""[..]; 128];
-        let context = Expansion { values: Values::Initial(&values), ..context };
-        items.load(None, context, None).unwrap();
+        let mut context = Expansion { values: Values::Initial(&values), ..context };
+        items.load(None, &mut context, None).unwrap();
         assert_eq!(items.values().count(), 128);
-        items.load(Some(br#""$@""#), context, None).unwrap();
+        items.load(Some(br#""$@""#), &mut context, None).unwrap();
         assert_eq!(items.values().count(), 128);
     }
 

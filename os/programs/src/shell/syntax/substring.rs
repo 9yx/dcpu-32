@@ -17,7 +17,7 @@ pub(super) fn parameter_len(bytes: &[u8], braced: bool) -> usize {
     }
 }
 
-impl Lexer<'_> {
+impl Lexer<'_, '_, '_> {
     pub(super) fn braced_parameter(
         &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>,
         fields: &mut Fields<'_>, quoted: bool, depth: u8,
@@ -36,7 +36,7 @@ impl Lexer<'_> {
                     _ => self.expansion.scalar(key, &mut value_buffer).map_or(0, <[u8]>::len),
                 };
                 let value = decimal(length as u32, &mut value_buffer);
-                self.value(data, fields, value, split)?;
+                Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;
                 return Ok(false);
             }
         }
@@ -72,10 +72,10 @@ impl Lexer<'_> {
                 let value = self.expansion.scalar(key, &mut value_buffer).unwrap_or_default();
                 let value = pattern.remove(value, operator == b'#', longest);
                 self.used = start;
-                self.value(data, fields, value, split)?;
+                Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;
                 Ok(false)
             }
-            Some(b'-' | b'+' | b'?' | b':') if len != 0 => {
+            Some(b'-' | b'+' | b'?' | b'=' | b':') if len != 0 => {
                 self.default_parameter(key, data, quoted_bits, fields, quoted, depth)
             }
             Some(b'}') => Err(Error::Syntax),

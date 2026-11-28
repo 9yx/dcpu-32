@@ -205,6 +205,28 @@ impl<'a> View<'a> {
     }
 }
 
+pub(super) enum Bindings<'a> {
+    Read(View<'a>),
+    Write { base: View<'a>, edits: &'a mut Edits },
+}
+
+impl Bindings<'_> {
+    pub(super) fn view(&self) -> View<'_> {
+        match self {
+            Self::Read(view) => *view,
+            Self::Write { base, edits } => base.with(edits),
+        }
+    }
+
+    pub(super) fn assign(&mut self, name: &[u8], value: &[u8]) -> bool {
+        let exported = self.view().get(name).is_some_and(Variable::exported);
+        match self {
+            Self::Write { edits, .. } => edits.set(name, Some(value), exported),
+            Self::Read(_) => false,
+        }
+    }
+}
+
 pub(super) struct Variables<'a> {
     inherited: &'a [&'a [u8]],
     edited: Edits,
@@ -219,6 +241,15 @@ impl<'a> Variables<'a> {
 
     pub(super) fn view(&self) -> View<'_> {
         View { inherited: self.inherited, edited: Some(&self.edited), temporary: None }
+    }
+
+    pub(super) fn writable<'b>(&'b mut self, temporary: Option<&'b mut Edits>) -> Bindings<'b> {
+        if let Some(edits) = temporary {
+            Bindings::Write { base: self.view(), edits }
+        } else {
+            let base = View { inherited: self.inherited, ..View::EMPTY };
+            Bindings::Write { base, edits: &mut self.edited }
+        }
     }
 
     pub(super) fn assign(&mut self, name: &[u8], value: &[u8], export: bool) -> bool {

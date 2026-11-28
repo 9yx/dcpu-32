@@ -79,7 +79,7 @@ impl<'a> CaseArms<'a> {
     #[cfg(any(target_arch = "dcpu32", test))]
     #[inline(never)]
     pub(in crate::shell) fn select(
-        &mut self, expansion: Expansion<'_>,
+        &mut self, expansion: &mut Expansion<'_>,
     ) -> Result<Option<CaseArm<'a>>, Error> {
         let mut subject = [0; MAX_LINE];
         let (_, length) = decode(self.subject, 0, expansion, &mut subject, None)?;
@@ -107,11 +107,11 @@ impl<'a> CaseArms<'a> {
 #[inline(never)]
 fn scan_word(line: &[u8], at: usize) -> Result<usize, Error> {
     let mut bytes = [0; MAX_LINE];
-    decode(line, at, Expansion::syntax(), &mut bytes, None).map(|(end, _)| end)
+    decode(line, at, &mut Expansion::syntax(), &mut bytes, None).map(|(end, _)| end)
 }
 
 fn decode(
-    line: &[u8], at: usize, expansion: Expansion<'_>,
+    line: &[u8], at: usize, expansion: &mut Expansion<'_>,
     output: &mut [u8], quoted: Option<&mut [u8]>,
 ) -> Result<(usize, usize), Error> {
     if line.get(at).is_none_or(|&byte| word_break(byte) || byte == b'#') {

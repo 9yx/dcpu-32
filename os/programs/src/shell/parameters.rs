@@ -1,5 +1,5 @@
-//! Positional parameter storage and a read-only view for word expansion.
-use super::variables::View;
+//! Positional parameter storage and the environment for word expansion.
+use super::variables::{Bindings, View};
 #[cfg(any(target_arch = "dcpu32", test))]
 use super::syntax::{MAX_ARGS, MAX_LINE};
 
@@ -31,7 +31,6 @@ impl<'a> Values<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Expansion<'a> {
     pub status: u8,
     pub last_background: Option<i32>,
@@ -43,7 +42,7 @@ pub(super) struct Expansion<'a> {
     pub noglob: bool,
     pub checking: bool,
     pub parameter_error: Option<fn(&[u8], &[u8])>,
-    pub variables: View<'a>,
+    pub variables: Bindings<'a>,
 }
 
 impl<'a> Expansion<'a> {
@@ -51,7 +50,7 @@ impl<'a> Expansion<'a> {
         Self {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, checking: false,
-            variables: View::EMPTY, parameter_error: None,
+            variables: Bindings::Read(View::EMPTY), parameter_error: None,
         }
     }
 
@@ -59,7 +58,7 @@ impl<'a> Expansion<'a> {
         Self { values: Values::Initial(&[b"1"]), checking: true, ..Self::new(0, Some(1)) }
     }
 
-    pub(super) fn positional(self, number: usize) -> Option<&'a [u8]> {
+    pub(super) fn positional(&self, number: usize) -> Option<&'a [u8]> {
         if number == 0 {
             Some(self.name)
         } else if self.checking {
@@ -69,10 +68,11 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    pub(super) fn scalar<'b>(self, name: &[u8], buffer: &'b mut [u8; 10]) -> Option<&'b [u8]>
-    where
-        'a: 'b,
-    {
+    pub(super) fn ifs(&self, split: bool) -> &[u8] {
+        if split { self.variables.view().ifs() } else { &[] }
+    }
+
+    pub(super) fn scalar<'b>(&'b self, name: &[u8], buffer: &'b mut [u8; 10]) -> Option<&'b [u8]> {
         let number = match name {
             b"?" => u32::from(self.status),
             b"!" => self.last_background? as u32,
@@ -95,7 +95,7 @@ impl<'a> Expansion<'a> {
                 return self.positional(index);
             }
             _ if self.checking => return Some(b"1"),
-            _ => return self.variables.value(name),
+            _ => return self.variables.view().value(name),
         };
         Some(decimal(number, buffer))
     }

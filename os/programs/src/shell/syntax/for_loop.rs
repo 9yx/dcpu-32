@@ -61,7 +61,7 @@ fn checked_word(line: &[u8], at: usize) -> Result<usize, Error> {
         return Err(Error::Syntax);
     }
     let mut output = [0; MAX_LINE];
-    let mut lexer = Lexer { line, at, used: 0, expansion: Expansion::syntax() };
+    let mut lexer = Lexer { line, at, used: 0, expansion: &mut Expansion::syntax() };
     lexer.word(&mut output, None, None)?;
     Ok(lexer.at)
 }
@@ -101,7 +101,7 @@ impl ForItems {
     // own named and positional parameters without changing the stored items.
     #[inline(never)]
     pub(in crate::shell) fn load(
-        &mut self, words: Option<&[u8]>, expansion: Expansion<'_>, lookup: Option<PathLookup>,
+        &mut self, words: Option<&[u8]>, expansion: &mut Expansion<'_>, lookup: Option<PathLookup>,
     ) -> Result<(), Error> {
         self.len = 0;
         if let Some(line) = words {

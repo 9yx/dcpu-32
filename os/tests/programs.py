@@ -488,6 +488,31 @@ STR='*suffix'
 OUT=${STR#${U:-"*"}}
 case "$OUT" in suffix) check-cwd --arguments "$OUT";; esac
 """
+            parameter_assign = br"""
+EMPTY=
+SET=kept
+check-cwd --arguments "${NEW=left right}" "$NEW" "${EMPTY=ignored}" "${EMPTY:=filled}" "${SET:=$(unsupported)}"
+OUT="${OUTER:=before ${INNER:=inside}}"
+check-cwd --arguments "$OUT" "$OUTER" "$INNER" "${EMPTY}" "${NULL=}" "${NULL+defined}"
+IFS=:
+check-cwd --arguments ${PAIR:="p:q"} "$PAIR"
+unset IFS
+cat <"${INPUT:=/default-data}"
+check-cwd --arguments ${FILES:="/default-*"} "$FILES" "$INPUT"
+export SHARE
+: "${SHARE:=exported}"
+check-cwd --environment SHARE
+VALUE= NEXT="${VALUE:=child}" check-cwd --environment VALUE NEXT
+IFS= EXTRA="${IFS:=:}" read -r ONE TWO </default-data
+check-cwd --arguments "${VALUE-unset}" "${NEXT-unset}" "${IFS-unset}" "${EXTRA-unset}" "$ONE" "$TWO"
+case "${SUBJECT:=match}" in "${PATTERN:=match}") check-cwd --arguments "$SUBJECT" "$PATTERN";; esac
+for item in "${ITEM:=one}" "$ITEM"; do check-cwd --arguments "$item"; done
+test '' && : "${SKIP:=unreachable}"
+( : "${GROUPED:=group}"; check-cwd --arguments "$GROUPED" )
+: "${PIPEVAR:=left}" | check-cwd --arguments "${PIPEVAR:=right}" "$PIPEVAR"
+: "${BACK:=child}" & wait "$!"
+check-cwd --arguments "${SKIP-unset}" "${GROUPED-unset}" "${PIPEVAR-unset}" "${BACK-unset}"
+"""
             parameter_error = br"""
 EMPTY=
 VALUE=payload
@@ -675,6 +700,7 @@ exit 0
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables, "substring": substring, "defaults": defaults,
+                                            "parameter-assign": parameter_assign, "default-data": b"one:two\n",
                                             "parameter-error": parameter_error, "parameter-empty": parameter_empty,
                                             "export-check": export_check, "for-cases": for_cases,
                                             "groups": groups, "read-cases": read_cases,
@@ -777,6 +803,28 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 95_000_000, "--events", events), expected)
             print("POSIX default and alternative expansions passed with lazy operands, quotes, IFS and positional fields")
+            commands = (b"sh /parameter-assign\n"
+                        b"check-cwd --arguments \"$?\"\n"
+                        b"check-cwd --arguments \"${8:=invalid}\"\n"
+                        b"check-cwd --arguments \"$?\"\n"
+                        b": \"${KEEP:=first}\" \"${FAILED:?missing}\" \"${LATE:=unreachable}\"\n"
+                        b"check-cwd --arguments \"$?\" \"$KEEP\" \"${LATE-unset}\"\nexit\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /parameter-assign\n[left right]\n[left right]\n[]\n[filled]\n[kept]\n"
+                        b"[before inside]\n[before inside]\n[inside]\n[filled]\n[]\n[defined]\n"
+                        b"[p]\n[q]\n[p:q]\none:two\n[/default-data]\n[/default-*]\n[/default-data]\n"
+                        b"SHARE=exported\nVALUE=child\nNEXT=child\n"
+                        b"[unset]\n[unset]\n[unset]\n[unset]\n[one]\n[two]\n"
+                        b"[match]\n[match]\n[one]\n[one]\n[group]\n[right]\n[right]\n"
+                        b"[unset]\n[unset]\n[unset]\n[unset]\n"
+                        b"$ check-cwd --arguments \"$?\"\n[0]\n"
+                        b"$ check-cwd --arguments \"${8:=invalid}\"\nsh: 8: cannot assign to this parameter\n"
+                        b"$ check-cwd --arguments \"$?\"\n[2]\n"
+                        b"$ : \"${KEEP:=first}\" \"${FAILED:?missing}\" \"${LATE:=unreachable}\"\nsh: FAILED: missing\n"
+                        b"$ check-cwd --arguments \"$?\" \"$KEEP\" \"${LATE-unset}\"\n[2]\n[first]\n[unset]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 170_000_000, "--events", events), expected)
+            print("POSIX default assignments passed with nested expansion, export, IFS and process scope")
             commands = (b"sh /parameter-error\ncheck-cwd --arguments \"$?\"\n"
                         b"sh /parameter-empty\ncheck-cwd --arguments \"$?\"\n"
                         b"check-cwd --arguments \"${MISSING:?interactive}\"\n"

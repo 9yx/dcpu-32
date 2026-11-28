@@ -1,10 +1,12 @@
-//! Lazy words for default values, alternatives and parameter errors.
+//! Lazy words for default values, assignments, alternatives and parameter errors.
 use super::{
     substring::{parameter_len, MAX_NESTING},
-    Error, Fields, Lexer, WordMode,
+    valid_name, Error, Fields, Lexer, WordMode,
 };
 
-impl Lexer<'_> {
+use crate::shell::variables::Bindings;
+
+impl Lexer<'_, '_, '_> {
     pub(super) fn default_parameter(
         &mut self, key: &[u8], data: &mut [u8], quoted_bits: Option<&mut [u8]>,
         fields: &mut Fields<'_>, quoted: bool, depth: u8,
@@ -15,7 +17,7 @@ impl Lexer<'_> {
         let test_empty = self.peek() == Some(b':');
         self.at += usize::from(test_empty);
         let operator = match self.peek() {
-            Some(operator @ (b'-' | b'+' | b'?')) => operator,
+            Some(operator @ (b'-' | b'+' | b'?' | b'=')) => operator,
             _ if !self.line[self.at..].contains(&b'}') => return Err(Error::Incomplete),
             _ => return Err(Error::Unsupported),
         };
@@ -33,7 +35,7 @@ impl Lexer<'_> {
         if self.expansion.checking || available != alternative {
             self.skip_replacement(b'}', quoted, depth)?;
             if self.expansion.checking {
-                self.push(data, b'1')?;
+                Self::push(data, &mut self.used, b'1')?;
             } else if !alternative {
                 return self.parameter_value(key, data, fields, quoted);
             }
@@ -41,6 +43,24 @@ impl Lexer<'_> {
         }
 
         let mode = WordMode { depth, inherited_quote: quoted, replacement: true };
+        if operator == b'=' {
+            if matches!(self.expansion.variables, Bindings::Read(_)) || !valid_name(key) {
+                self.skip_replacement(b'}', quoted, depth)?;
+                if let Some(report) = self.expansion.parameter_error {
+                    report(key, b"cannot assign to this parameter");
+                }
+                return Err(Error::Parameter);
+            }
+            let start = self.used;
+            self.word_until(data, None, None, mode)?;
+            self.finish_replacement()?;
+            if !self.expansion.variables.assign(key, &data[start..self.used]) {
+                return Err(Error::Limit);
+            }
+            // Substitute the assigned value under the enclosing word's quoting.
+            self.used = start;
+            return self.parameter_value(key, data, fields, quoted);
+        }
         if operator == b'?' {
             let Some(report) = self.expansion.parameter_error else {
                 self.skip_replacement(b'}', quoted, depth)?;
