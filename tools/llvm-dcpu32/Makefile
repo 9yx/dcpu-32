@@ -34,5 +34,6 @@ $(BUILD)/libDCPU32.so: $(OBJ)
 check: all
 	cargo build --manifest-path ../../Cargo.toml --locked --release -p dcpu32 -p dcpu32-rust
 	LLVM_CONFIG="$(LLVM_CONFIG)" DCPU32_PLUGIN="$(abspath $(BUILD))/libDCPU32.so" tests/check.sh
+	LLVM_CONFIG="$(LLVM_CONFIG)" DCPU32_PLUGIN="$(abspath $(BUILD))/libDCPU32.so" python3 ../../scripts/check-rust-guest.py
 	LLVM_CONFIG="$(LLVM_CONFIG)" DCPU32_PLUGIN="$(abspath $(BUILD))/libDCPU32.so" python3 tests/abi/run.py
 	LLVM_CONFIG="$(LLVM_CONFIG)" DCPU32_PLUGIN="$(abspath $(BUILD))/libDCPU32.so" python3 tests/machine/check.py

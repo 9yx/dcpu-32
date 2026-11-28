@@ -12,14 +12,14 @@
 export LLVM_CONFIG=llvm-config-23
 make -C tools/llvm-dcpu32 -j4
 cargo build --release --locked -p dcpu32 -p dcpu32-rust
-tools/llvm-dcpu32/build-rust.sh guest/hello/src/main.rs /tmp/hello-native.elf
+target/release/dcpu32-rust build --manifest-path guest/hello/Cargo.toml --bin hello --output /tmp/hello-native.elf
 target/release/dcpu32 asm examples/handler.s /tmp/handler.bin
 target/release/dcpu32 run /tmp/handler.bin 100000 --user /tmp/hello-native.elf --arg --upper --arg rust
 ```
 
-Гость печатает `hello: RUST` с переводом строки. Для собственного приложения передайте корневой `.rs` своего `no_std`-бинарника. Доступны `dcpu32_guest::entry!`, аргументы процесса и службы учебного супервизора. Скрипт компилирует приложение и SDK, подбирает используемые определения из LLVM bitcode библиотеки `core`, запускает `llc` и линкует результат с нативным шлюзом `SYS` и базовыми операциями над памятью. [Исходник примера](../guest/hello/src/main.rs) · [Сборка на Rust](../tools/llvm-dcpu32/build-rust.sh) · [Runtime](../tools/llvm-dcpu32/runtime.s)
+Гость печатает `hello: RUST` с переводом строки. Для собственного проекта укажите Cargo-манифест и имя бинарника. Cargo собирает зависимости и `core` с полным LTO. LLD передаёт программе сборки связанный LLVM bitcode. Драйвер запускает `llc` и линкует его результат с нативным шлюзом `SYS` и базовыми операциями над памятью. Для одиночного файла доступна обёртка `tools/llvm-dcpu32/build-rust.sh INPUT.rs OUTPUT.elf`. Она вызывает тот же драйвер. [Исходник примера](../guest/hello/src/main.rs) · [Сборка на Rust](../tools/llvm-dcpu32/build-rust.sh) · [Runtime](../tools/llvm-dcpu32/runtime.s)
 
-Стандартный `rustc` предоставляет 32-битный frontend-профиль RV32IM и видит `cfg(target_arch = "riscv32")`. На этапе генерации машинного кода используется DCPU-32. Выбирайте переносимый Rust и нативный шлюз SDK. RISC-V inline asm и платформенные интринсики требуют порта. На границах с ручным кодом используйте скаляры и явные указатели либо задавайте `byval`/`sret` в IR по ABI DCPU-32. Rust frontend уже мог преобразовать агрегат согласно своему исходному ABI. Скрипт принимает корень крейта с `core` и SDK. Для графа Cargo-зависимостей остаётся документированный путь `dcpu32-rust build`. [Сборка через Cargo](rust-apps.md)
+Стандартный `rustc` предоставляет 32-битный frontend-профиль RV32IM и видит `cfg(target_arch = "riscv32")`. На этапе генерации машинного кода используется DCPU-32. Выбирайте переносимый Rust и нативный шлюз SDK. RISC-V inline asm и платформенные интринсики требуют порта. На границах с ручным кодом используйте скаляры и явные указатели либо задавайте `byval`/`sret` в IR по ABI DCPU-32. Rust frontend уже мог преобразовать агрегат согласно своему исходному ABI. [Сборка через Cargo](rust-apps.md)
 
 ## Интерфейс LLVM
 

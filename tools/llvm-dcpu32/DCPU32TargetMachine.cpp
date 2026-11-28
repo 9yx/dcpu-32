@@ -17,6 +17,29 @@ DCPU32Subtarget::DCPU32Subtarget(const Triple &TT, StringRef CPU, StringRef FS,
   ParseSubtargetFeatures(CPU, CPU, FS);
 }
 
+void DCPU32Subtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
+  // LLVM has no built-in runtime table for this private triple. Name the
+  // standard routines the guest may supply at static link time.
+  using namespace RTLIB;
+  for (auto Impl : {impl_memcpy,        impl_memmove,       impl_memset,
+                    impl___divdi3,      impl___udivdi3,     impl___moddi3,
+                    impl___umoddi3,     impl___addsf3,      impl___adddf3,
+                    impl___subsf3,      impl___subdf3,      impl___mulsf3,
+                    impl___muldf3,      impl___divsf3,      impl___divdf3,
+                    impl___eqsf2,       impl___eqdf2,       impl___nesf2,
+                    impl___nedf2,       impl___ltsf2,       impl___ltdf2,
+                    impl___lesf2,       impl___ledf2,       impl___gtsf2,
+                    impl___gtdf2,       impl___gesf2,       impl___gedf2,
+                    impl___unordsf2,    impl___unorddf2,    impl___extendsfdf2,
+                    impl___truncdfsf2,  impl___floatsisf,   impl___floatsidf,
+                    impl___floatdisf,   impl___floatdidf,   impl___floatunsisf,
+                    impl___floatunsidf, impl___floatundisf, impl___floatundidf,
+                    impl___fixsfsi,     impl___fixdfsi,     impl___fixsfdi,
+                    impl___fixdfdi,     impl___fixunssfsi,  impl___fixunsdfsi,
+                    impl___fixunssfdi,  impl___fixunsdfdi})
+    Info.setLibcallImpl(RuntimeLibcallsInfo::getLibcallFromImpl(Impl), Impl);
+}
+
 DCPU32TargetMachine::DCPU32TargetMachine(const Target &T, const Triple &TT,
                                          StringRef CPU, StringRef FS,
                                          const TargetOptions &Options,

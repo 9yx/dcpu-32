@@ -13,6 +13,10 @@ def check(tool_dir, tmp):
     image, kernel = tmp / "hello.elf", tmp / "handler.bin"
     subprocess.run([compiler, "build", "--manifest-path", ROOT / "guest/hello/Cargo.toml",
                     "--bin", "hello", "--output", image, "--target-dir", tmp / "build"], check=True)
+    cargo_artifact = tmp / "build/riscv32im-unknown-none-elf/release/hello"
+    with cargo_artifact.open("rb") as source:
+        if source.read(4) != b"BC\xc0\xde":
+            raise SystemExit("expected linked LLVM bitcode as input to DCPU32 code generation")
     subprocess.run([machine, "asm", ROOT / "examples/handler.s", kernel], check=True)
     cases = [
         ([], b"hello:\n"),

@@ -3,6 +3,3 @@ license.workspace = true
 name = "dcpu32-guest"
 version = "0.1.0"
 edition = "2021"
-
-[features]
-native-llvm = []

@@ -31,10 +31,12 @@ target/release/dcpu32 run /tmp/handler.dcpu 100 --user /tmp/argv.elf --arg Q
 
 ### Приложение на Rust
 
-Для гостевых приложений используется стабильный Rust с компонентом `riscv32im-unknown-none-elf`. Промежуточный ELF обрабатывается при сборке. Эмулятор загружает готовый статический ELF с инструкциями DCPU-32.
+Для гостевых приложений используется стабильный Rust с компонентом `riscv32im-unknown-none-elf`. Cargo объединяет приложение и зависимости в LLVM bitcode, а backend LLVM 23.1.6 генерирует инструкции DCPU-32. Эмулятор загружает готовый статический ELF с инструкциями DCPU-32.
 
 ```sh
 rustup target add riscv32im-unknown-none-elf
+export LLVM_CONFIG=llvm-config-23
+make -C tools/llvm-dcpu32 -j4
 cargo build --release --workspace --locked
 target/release/dcpu32-rust build --manifest-path guest/hello/Cargo.toml --bin hello --output /tmp/hello.elf
 target/release/dcpu32 asm examples/handler.s /tmp/handler.dcpu
@@ -74,7 +76,7 @@ cargo test --workspace --locked
 cargo build --workspace --release --locked
 (cd verification && lake build)
 python3 scripts/conformance.py
-python3 scripts/check-rust-guest.py
+make -C tools/llvm-dcpu32 check
 cargo bench --bench performance
 ```
 

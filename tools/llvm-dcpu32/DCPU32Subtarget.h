@@ -16,6 +16,7 @@ class DCPU32Subtarget final : public DCPU32GenSubtargetInfo {
 
 public:
   DCPU32Subtarget(const Triple &, StringRef, StringRef, const TargetMachine &);
+  void initLibcallLoweringInfo(LibcallLoweringInfo &) const override;
   void ParseSubtargetFeatures(StringRef, StringRef, StringRef);
   const SelectionDAGTargetInfo *getSelectionDAGInfo() const override {
     return &DAGInfo;

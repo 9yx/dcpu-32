@@ -70,39 +70,11 @@ pub struct Reply {
     pub words: [u32; 4],
 }
 
-/// Invokes a kernel-specific service using the six DCPU-32 ABI registers.
-/// The staging compiler's ECALL lowers to one guest SYS at the boundary.
-///
-/// # Safety
-/// The service may access guest memory. The caller must satisfy its
-/// pointer, extent, lifetime and aliasing requirements for all message words.
-#[cfg(all(target_arch = "riscv32", not(feature = "native-llvm")))]
-#[inline]
-pub unsafe fn syscall(service: u32, endpoint: u32, words: [u32; 4]) -> Reply {
-    let [mut b, mut c, mut x, mut y] = words;
-    let mut a = endpoint;
-    let mut ex = service;
-    // No nomem/readonly option: shared memory is observable by the service.
-    unsafe {
-        core::arch::asm!(
-            "ecall",
-            inout("a0") a, inout("a1") b, inout("a2") c,
-            inout("a3") x, inout("a4") y, inout("a7") ex,
-            options(nostack)
-        );
-    }
-    Reply {
-        status: ex as i32,
-        endpoint: a,
-        words: [b, c, x, y],
-    }
-}
-
 /// Invoke SYS through the native DCPU32 assembly routine in the LLVM runtime.
 ///
 /// # Safety
 /// All guest pointers passed to the service must satisfy its ABI.
-#[cfg(all(target_arch = "riscv32", feature = "native-llvm"))]
+#[cfg(target_arch = "riscv32")]
 #[inline]
 pub unsafe fn syscall(service: u32, endpoint: u32, words: [u32; 4]) -> Reply {
     unsafe extern "C" {
@@ -139,9 +111,6 @@ pub mod dev {
         // Service 0 stops the development supervisor. Preserve the diverging
         // entry contract even when embedded under a different handler.
         loop {
-            #[cfg(not(feature = "native-llvm"))]
-            core::hint::spin_loop();
-            #[cfg(feature = "native-llvm")]
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         }
     }
