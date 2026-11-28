@@ -88,6 +88,13 @@ impl SavedDescriptors {
         Ok(())
     }
 
+    pub(super) fn original(&self, target: i32) -> i32 {
+        match self.0.get(target as usize).copied().flatten() {
+            Some(Saved::Open { copy, .. }) => copy,
+            _ => target,
+        }
+    }
+
     pub(super) fn restore(self) -> Result<(), u32> {
         let mut result = Ok(());
         for (target, saved) in self.0.into_iter().enumerate() {

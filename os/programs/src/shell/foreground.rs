@@ -1,10 +1,17 @@
 //! Coordinate foreground ownership with pipeline start in the shell adapter.
-use super::syntax::MAX_STAGES;
-use crate::io::write_all;
+use super::{jobs::{Job, Jobs}, syntax::MAX_STAGES};
+use crate::io::{diagnostic, number, write_all};
 use dcpu32_user::signal::{
-    sigpending, sigprocmask, signal_bit, SigSet, SIGINT, SIG_BLOCK, SIG_SETMASK,
+    kill, sigpending, sigprocmask, signal_bit, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP,
+    SIG_BLOCK, SIG_SETMASK,
 };
-use dcpu32_user::{close, getpgrp, pipe2, read, setpgid, tcgetpgrp, tcsetpgrp, EINTR, O_CLOEXEC};
+use dcpu32_user::{
+    close, getpgid, getpgrp, pipe2, read, setpgid, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, waitpid,
+    EINTR, O_CLOEXEC, WCONTINUED, WNOHANG, WUNTRACED,
+};
+use dcpu32_user::termios::{Termios, TCSADRAIN};
+
+const WAIT_CHANGES: u32 = WUNTRACED | WCONTINUED;
 
 #[derive(Clone, Copy)]
 pub(super) struct Terminal {
@@ -16,6 +23,26 @@ impl Terminal {
     pub(super) fn owned_by_shell(fd: i32) -> Option<Self> {
         let shell_group = getpgrp().ok()?;
         (tcgetpgrp(fd).ok()? == shell_group).then_some(Self { fd, shell_group })
+    }
+
+    pub(super) fn with_descriptor(self, original: impl FnOnce(i32) -> i32) -> Self {
+        Self { fd: original(self.fd), ..self }
+    }
+
+    pub(super) fn modes(self) -> Result<Termios, u32> {
+        tcgetattr(self.fd)
+    }
+
+    fn set_modes(self, modes: &Termios) -> Result<(), u32> {
+        tcsetattr(self.fd, TCSADRAIN, modes)
+    }
+
+    fn give_to(self, group: i32) -> Result<(), u32> {
+        tcsetpgrp(self.fd, group)
+    }
+
+    fn reclaim(self) -> Result<(), u32> {
+        self.give_to(self.shell_group)
     }
 }
 
@@ -65,7 +92,7 @@ impl Launch {
     }
 
     pub(super) fn release(&mut self, stages: usize) -> Result<(), u32> {
-        tcsetpgrp(self.terminal.fd, self.group)?;
+        self.terminal.give_to(self.group)?;
         self.handed_off = true;
         // A Ctrl+C delivered to the old group during setup aborts the launch.
         // A later one is already pending in the children of the new group.
@@ -85,10 +112,220 @@ impl Launch {
         let _ = sigprocmask(SIG_SETMASK, Some(self.previous_mask));
     }
 
+    pub(super) fn group(&self) -> i32 {
+        self.group
+    }
+
     pub(super) fn reclaim_terminal(&self) -> Result<(), u32> {
         if self.handed_off {
-            tcsetpgrp(self.terminal.fd, self.terminal.shell_group)?;
+            self.terminal.reclaim()?;
         }
         Ok(())
     }
+}
+
+pub(super) fn refresh(jobs: &mut Jobs) {
+    if jobs.entries().next().is_none() {
+        return;
+    }
+    loop {
+        match waitpid(-1, WAIT_CHANGES | WNOHANG) {
+            Ok((pid, status)) if pid != 0 => jobs.record(pid, status),
+            Err(EINTR) => continue,
+            _ => return,
+        }
+    }
+}
+
+pub(super) fn wait(
+    jobs: &mut Jobs,
+    mut job: Job,
+    terminal: Terminal,
+    shell_modes: Termios,
+    resumed: bool,
+) -> u8 {
+    // Wait for any direct child so a stage that has moved to a different
+    // process group still contributes to the result. Other jobs can change
+    // state while this pipeline has the terminal.
+    let failed = loop {
+        if job.status().is_some() {
+            break false;
+        }
+        let running = job.running();
+        let options = WAIT_CHANGES | if running { 0 } else { WNOHANG };
+        match waitpid(-1, options) {
+            Ok((0, _)) => break false,
+            Ok((pid, status)) => {
+                if !job.record(pid, status) {
+                    jobs.record(pid, status);
+                }
+            }
+            Err(EINTR) => continue,
+            Err(_) => break running,
+        }
+    };
+    let stopped = !job.running() && job.stop_signal().is_some();
+    if stopped {
+        job.modes = terminal.modes().ok();
+        if job.modes.is_none() {
+            diagnostic(b"sh", b"", b"cannot save job terminal modes");
+        }
+    }
+    let terminal_result = terminal.reclaim().and_then(|()| {
+        if stopped || resumed || failed {
+            terminal.set_modes(&shell_modes)
+        } else {
+            Ok(())
+        }
+    });
+    let status = if let Some(status) = job.status() {
+        status
+    } else if stopped {
+        let status = 128 + job.stop_signal().unwrap();
+        let id = jobs.retain(job);
+        let _ = report(jobs, jobs.get(id).unwrap(), Listing::Default, 2);
+        status
+    } else {
+        diagnostic(b"sh", b"", b"cannot wait for foreground job");
+        1
+    };
+    if terminal_result.is_err() {
+        diagnostic(b"sh", b"", b"cannot restore shell terminal");
+        return 1;
+    }
+    status
+}
+
+pub(super) fn resume<'a>(
+    jobs: &mut Jobs,
+    terminal: Option<Terminal>,
+    mut args: impl Iterator<Item = &'a [u8]>,
+) -> u8 {
+    let Some(terminal) = terminal else {
+        diagnostic(b"sh", b"fg", b"job control requires the foreground shell");
+        return 1;
+    };
+    let operand = match args.next() {
+        Some(b"--") => args.next(),
+        operand => operand,
+    };
+    if args.next().is_some() {
+        diagnostic(b"sh", b"fg", b"expected at most one job ID");
+        return 2;
+    }
+    refresh(jobs);
+    let selected = match operand {
+        Some(operand) => jobs.select(operand),
+        None => jobs.preferred(None),
+    };
+    let Some(mut job) = selected.and_then(|id| jobs.take(id)) else {
+        diagnostic(b"sh", b"fg", b"no such unique job");
+        return 1;
+    };
+    let start = (|| {
+        let shell_modes = terminal.modes()?;
+        write_all(1, job.command())?;
+        write_all(1, b"\n")?;
+        terminal.give_to(job.group)?;
+        let continue_job: Result<(), u32> = (|| {
+            if job.stop_signal().is_some() {
+                if let Some(modes) = job.modes {
+                    terminal.set_modes(&modes)?;
+                }
+                let group = job.group;
+                kill(-group, SIGCONT)?;
+                // Exit can replace a pending WCONTINUED notification. A
+                // direct child may have left the group before its stop.
+                job.resumed(|pid| getpgid(pid).map_or(true, |actual| actual == group));
+            }
+            Ok(())
+        })();
+        if continue_job.is_err() {
+            let _ = terminal.reclaim().and_then(|()| terminal.set_modes(&shell_modes));
+        }
+        continue_job.map(|()| shell_modes)
+    })();
+    match start {
+        Ok(shell_modes) => wait(jobs, job, terminal, shell_modes, true),
+        Err(_) => {
+            jobs.restore(job);
+            refresh(jobs);
+            diagnostic(b"sh", b"fg", b"cannot continue job in foreground");
+            1
+        }
+    }
+}
+
+pub(super) fn hang_up(jobs: &mut Jobs) {
+    refresh(jobs);
+    for job in jobs.entries() {
+        let _ = kill(-job.group, SIGHUP);
+        let _ = kill(-job.group, SIGCONT);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Listing {
+    Default,
+    Long,
+    Group,
+}
+
+pub(super) fn list<'a>(
+    jobs: &mut Jobs,
+    mut args: impl Iterator<Item = &'a [u8]>,
+) -> u8 {
+    let first = args.next();
+    let (listing, operand) = match first {
+        Some(b"-l") => (Listing::Long, args.next()),
+        Some(b"-p") => (Listing::Group, args.next()),
+        Some(b"--") => (Listing::Default, args.next()),
+        _ => (Listing::Default, first),
+    };
+    refresh(jobs);
+    let result = if let Some(operand) = operand {
+        core::iter::once(operand).chain(args).try_for_each(|operand| {
+            let Some(job) = jobs.select(operand).and_then(|id| jobs.get(id)) else {
+                diagnostic(b"sh", operand, b"no such unique job");
+                return Err(());
+            };
+            report(jobs, job, listing, 1).map_err(|_| ())
+        })
+    } else {
+        jobs.entries().try_for_each(|job| report(jobs, job, listing, 1)).map_err(|_| ())
+    };
+    u8::from(result.is_err())
+}
+
+fn report(jobs: &Jobs, job: &Job, listing: Listing, fd: i32) -> Result<(), u32> {
+    let mut digits = [0; 20];
+    if matches!(listing, Listing::Group) {
+        write_all(fd, number(job.group as u64, &mut digits))?;
+        return write_all(fd, b"\n");
+    }
+    let current = jobs.preferred(None);
+    let marker = if Some(job.id) == current {
+        b"] + "
+    } else if Some(job.id) == jobs.preferred(current) {
+        b"] - "
+    } else {
+        b"]   "
+    };
+    let state: &[u8] = if job.running() {
+        b"Running "
+    } else if job.stop_signal() == Some(SIGSTOP as u8) {
+        b"Stopped (SIGSTOP) "
+    } else {
+        b"Stopped "
+    };
+    write_all(fd, b"[")?;
+    write_all(fd, number(job.id as u64, &mut digits))?;
+    write_all(fd, marker)?;
+    if matches!(listing, Listing::Long) {
+        write_all(fd, number(job.group as u64, &mut digits))?;
+        write_all(fd, b" ")?;
+    }
+    write_all(fd, state)?;
+    write_all(fd, job.command())?;
+    write_all(fd, b"\n")
 }

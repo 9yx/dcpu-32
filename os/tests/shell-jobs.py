@@ -31,6 +31,52 @@ def prompt(master):
     return receive(master, lambda data: b"$ " in data)
 
 
+def command_at_prompt(master, command):
+    os.write(master, command + b"\n")
+    response = prompt(master)
+    assert command + b"\r\n" in response, response
+    return response
+
+
+def stop_and_resume(master):
+    command = b"job-probe stop-pipe | job-probe exit37"
+    os.write(master, command + b"\n")
+    partial = receive(master, lambda data: b"last stage armed\r\n" in data)
+    assert b"stopping with tty modes changed" in partial, partial
+    assert b"$ " not in partial, partial
+    assert not select.select([master], [], [], 0.05)[0], partial
+    os.write(master, b"\x03")
+    stopped = prompt(master)
+    assert b"[1] + Stopped (SIGSTOP) " + command in stopped, stopped
+
+    listed = command_at_prompt(master, b"jobs")
+    assert b"[1] + Stopped (SIGSTOP) " + command in listed, listed
+    process = command_at_prompt(master, b"jobs -p %1")
+    pgid = re.search(rb"\r\n([1-9][0-9]*)\r\n\$ ", process)
+    assert pgid, process
+    long_list = command_at_prompt(master, b"jobs -l %+")
+    assert b"[1] + " + pgid[1] + b" Stopped (SIGSTOP) " + command in long_list, long_list
+    empty_in_pipeline = command_at_prompt(master, b"jobs | cat")
+    assert b"Stopped" not in empty_in_pipeline, empty_in_pipeline
+
+    command_at_prompt(master, b"pwd >/tmp/saved-stdin")
+    resumed = command_at_prompt(master, b"fg %1 </tmp/saved-stdin")
+    assert command + b"\r\n" in resumed, resumed
+    assert b"resumed with saved tty modes" in resumed, resumed
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=37" in status, status
+    empty = command_at_prompt(master, b"jobs")
+    assert b"Stopped" not in empty, empty
+
+    command_at_prompt(master, b"job-probe stop")
+    process = command_at_prompt(master, b"jobs -p")
+    pgid = re.search(rb"\r\n([1-9][0-9]*)\r\n\$ ", process)
+    assert pgid, process
+    command_at_prompt(master, b"job-probe kill " + pgid[1])
+    finished = command_at_prompt(master, b"fg")
+    assert b"no such unique job" in finished, finished
+
+
 def run(image, archive, check_fork_failure):
     master, slave = pty.openpty()
     command = [
@@ -61,6 +107,7 @@ def run(image, archive, check_fork_failure):
                 os.write(master, b"job-probe $?\n")
                 status = prompt(master)
                 assert b"status=130" in status, status
+                stop_and_resume(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
             finally:
@@ -123,4 +170,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130 and partial-fork rollback passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback and stopped job resume passed")

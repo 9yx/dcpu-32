@@ -1,6 +1,7 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
 use super::directory::{self, Directories};
-use super::foreground::{Launch, Terminal};
+use super::foreground::{self, Launch, Terminal};
+use super::jobs::{Job, Jobs};
 use super::redirection::{self, SavedDescriptors};
 use super::{syntax::{MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, write_all}, startup::Startup};
@@ -32,6 +33,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         directories: Directories::new(),
         noclobber: false,
         terminal: None,
+        jobs: Jobs::new(),
     };
     let mut args = start.operands();
     let status = match args.next() {
@@ -51,6 +53,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         Some(file) => shell.file(file),
         None => shell.stream(0, tcgetattr(0).is_ok() && tcgetattr(2).is_ok()),
     };
+    foreground::hang_up(&mut shell.jobs);
     i32::from(status)
 }
 
@@ -68,6 +71,7 @@ struct Shell<'a> {
     directories: Directories,
     noclobber: bool,
     terminal: Option<Terminal>,
+    jobs: Jobs,
 }
 
 impl Shell<'_> {
@@ -114,6 +118,7 @@ impl Shell<'_> {
         }
         'command: loop {
             if prompt {
+                foreground::refresh(&mut self.jobs);
                 let _ = write_all(2, b"$ ");
             }
             let mut used = 0;
@@ -181,7 +186,10 @@ impl Shell<'_> {
                 let mut saved = SavedDescriptors::new();
                 let redirected = redirection::apply(pipeline.redirections(0), self.noclobber, |fd| saved.save(fd));
                 self.status = match redirected {
-                    Ok(()) => self.builtin(name, args),
+                    Ok(()) => {
+                        let terminal = self.terminal.map(|tty| tty.with_descriptor(|fd| saved.original(fd)));
+                        self.builtin(name, args, terminal)
+                    }
                     Err(_) => 1,
                 };
                 if saved.restore().is_err() {
@@ -192,17 +200,24 @@ impl Shell<'_> {
                 return if redirected.is_ok() { name == b"exit" } else { !interactive && is_special_builtin(name) };
             }
         }
-        self.status = self.pipeline(&pipeline, interactive);
+        self.status = self.pipeline(&pipeline, line, interactive);
         false
     }
 
-    fn builtin<'a>(&mut self, name: &[u8], args: impl Iterator<Item = &'a [u8]>) -> u8 {
+    fn builtin<'a>(
+        &mut self,
+        name: &[u8],
+        args: impl Iterator<Item = &'a [u8]>,
+        terminal: Option<Terminal>,
+    ) -> u8 {
         match name {
             b"cd" => self.directories.cd(args, self.env),
             b"pwd" => directory::pwd(args),
             b":" => 0,
             b"exit" => exit_status(args, self.status),
             b"set" => self.set_option(args),
+            b"jobs" => foreground::list(&mut self.jobs, args),
+            b"fg" => foreground::resume(&mut self.jobs, terminal, args),
             _ => unreachable!(),
         }
     }
@@ -223,7 +238,14 @@ impl Shell<'_> {
         }
     }
 
-    fn pipeline(&mut self, pipeline: &Pipeline, interactive: bool) -> u8 {
+    fn pipeline(&mut self, pipeline: &Pipeline, line: &[u8], interactive: bool) -> u8 {
+        let foreground = match self.terminal.map(|tty| tty.modes().map(|modes| (tty, modes))).transpose() {
+            Ok(foreground) => foreground,
+            Err(_) => {
+                diagnostic(NAME, b"", b"cannot save shell terminal modes");
+                return 1;
+            }
+        };
         let n = pipeline.len();
         let mut endpoints = [(0, 0); MAX_STAGES - 1];
         for i in 0..n - 1 {
@@ -289,6 +311,12 @@ impl Shell<'_> {
             }
             launch.close_gate();
         }
+        if let (Some((terminal, modes)), Some(launch)) = (foreground, &launch) {
+            if !failed {
+                let job = Job::new(launch.group(), &pids[..n], line);
+                return foreground::wait(&mut self.jobs, job, terminal, modes, false);
+            }
+        }
         let mut status = 1;
         for (i, &pid) in pids[..n].iter().enumerate() {
             if pid == 0 {
@@ -296,7 +324,7 @@ impl Shell<'_> {
             }
             loop {
                 match waitpid(pid, 0) {
-                    Ok((_, code)) if i + 1 == n => status = child_status(code),
+                    Ok((_, code)) if i + 1 == n => status = super::jobs::exit_status(code),
                     Ok(_) => (),
                     Err(EINTR) => continue,
                     Err(_) => failed = true,
@@ -335,7 +363,10 @@ impl Shell<'_> {
             exit(0);
         };
         if is_builtin(command) {
-            exit(i32::from(self.builtin(command, args)));
+            if command == b"jobs" {
+                self.jobs = Jobs::new();
+            }
+            exit(i32::from(self.builtin(command, args, None)));
         }
         let mut argv = [&b""[..]; MAX_ARGS];
         let len = 1 + args.len();
@@ -402,16 +433,8 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
     }
 }
 
-fn child_status(status: i32) -> u8 {
-    if status & 127 == 0 {
-        (status >> 8) as u8
-    } else {
-        128 + (status & 127) as u8
-    }
-}
-
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"cd" | b"pwd") || is_special_builtin(name)
+    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg") || is_special_builtin(name)
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {
