@@ -472,6 +472,22 @@ check-cwd --arguments ${FIELDS#*:}
 OUT=${FILE##*/}
 case $OUT in ${FILE##*/}) check-cwd --arguments "$OUT";; esac
 """
+            defaults = br"""
+EMPTY=
+SET=green
+unset U
+set -- '' 'two words'
+check-cwd --arguments "${U-f}" "${EMPTY-f}" "${EMPTY:-f}" "${SET:-f}" "${1-word}" "${1:-word}"
+check-cwd --arguments "${U+other}" "${EMPTY+other}" "${EMPTY:+other}" "${2:+other}"
+check-cwd --arguments "${SET:-$(printf '%s' '}')}" "${U:+$((1+2))}" "x${U:-${SET}}y" "${U:-a\}b}"
+IFS=' ,'
+check-cwd --arguments pre${U:-left , right}post ${U:-"keep,as one"} ${U:-''} "${U:-$@}"
+set --
+check-cwd --arguments before ${U:-${V:-"$@"}} after
+STR='*suffix'
+OUT=${STR#${U:-"*"}}
+case "$OUT" in suffix) check-cwd --arguments "$OUT";; esac
+"""
             export_check = b'check-cwd --environment QUOTE UNBOUND U\n'
             for_cases = br"""
 set -- first '' 'two words'
@@ -635,7 +651,7 @@ exit 0
 """
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
-                                            "parameter-stdin": stdin_script, "variables": variables, "substring": substring,
+                                            "parameter-stdin": stdin_script, "variables": variables, "substring": substring, "defaults": defaults,
                                             "export-check": export_check, "for-cases": for_cases,
                                             "groups": groups, "read-cases": read_cases,
                                             "glob-cases": glob_cases, "touch-ops": touch_ops, "date-ops": date_ops} | read_data | glob_files,
@@ -728,6 +744,15 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 80_000_000, "--events", events), expected)
             print("POSIX substring expansions passed with byte length, quoting, nested patterns and IFS")
+            commands = b"sh /defaults\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /defaults\n[f]\n[]\n[f]\n[green]\n[]\n[word]\n"
+                        b"[]\n[other]\n[]\n[other]\n[green]\n[]\n[xgreeny]\n[a}b]\n"
+                        b"[preleft]\n[rightpost]\n[keep,as one]\n[]\n[]\n[two words]\n"
+                        b"[before]\n[after]\n[suffix]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 95_000_000, "--events", events), expected)
+            print("POSIX default and alternative expansions passed with lazy operands, quotes, IFS and positional fields")
             commands = b"sh /for-cases\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             expected = (b"$ sh /for-cases\n[first]\n[]\n[two words]\n[1]\n[replaced]\n[two words]\n"

@@ -2,6 +2,7 @@
 mod case;
 use super::{parameters::Expansion, variables::{name_byte, valid_name}};
 mod conditional;
+mod defaults;
 mod for_loop;
 #[cfg(target_arch = "dcpu32")]
 pub(super) use for_loop::{ForItems, ForLoop};
@@ -504,6 +505,18 @@ struct Lexer<'a> {
     expansion: Expansion<'a>,
 }
 
+#[derive(Clone, Copy)]
+struct WordMode {
+    depth: u8,
+    // A replacement word inherits its enclosing double quotes.
+    inherited_quote: bool,
+    replacement: bool,
+}
+
+impl WordMode {
+    const TOKEN: Self = Self { depth: 0, inherited_quote: false, replacement: false };
+}
+
 struct Fields<'a> {
     arguments: Option<&'a mut [Word]>,
     count: usize,
@@ -628,34 +641,47 @@ impl Lexer<'_> {
     fn word(
         &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
     ) -> Result<Token, Error> {
-        self.word_until(data, quoted_bits, arguments, 0)
+        self.word_until(data, quoted_bits, arguments, WordMode::TOKEN)
+    }
+
+    fn word_until(
+        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
+        mode: WordMode,
+    ) -> Result<Token, Error> {
+        let mut fields = Fields { arguments, count: 0, start: self.used, keep_empty: false, whitespace: false };
+        self.append_word(data, quoted_bits, &mut fields, mode)?;
+        fields.finish(self.used)
     }
 
     #[inline(never)]
-    fn word_until(
-        &mut self, data: &mut [u8], mut quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
-        depth: u8,
-    ) -> Result<Token, Error> {
-        let mut fields = Fields { arguments, count: 0, start: self.used, keep_empty: false, whitespace: false };
+    fn append_word(
+        &mut self, data: &mut [u8], mut quoted_bits: Option<&mut [u8]>, fields: &mut Fields<'_>,
+        mode: WordMode,
+    ) -> Result<bool, Error> {
         let mut quote = 0;
         let mut quote_empty_at = false;
         let mut quote_content = false;
+        let mut inherited_empty_at = false;
+        let mut inherited_content = false;
         while let Some(byte) = self.peek() {
             if byte == 0 {
                 return Err(Error::Syntax);
             }
-            let end = if depth == 0 { word_break(byte) } else { byte == b'}' };
+            let end = if mode.depth == 0 { word_break(byte) } else { byte == b'}' };
             if quote == 0 && end {
                 break;
             }
-            if fields.whitespace && byte != b'$' {
+            let quoted = quote != 0 || mode.inherited_quote;
+            let opens_quote = quote == 0 && (byte == b'"' || (byte == b'\'' && !mode.inherited_quote));
+            let split = mode.replacement && !quoted && fields.arguments.is_some();
+            if fields.whitespace && byte != b'$' && (!split || opens_quote || byte == b'\\') {
                 fields.flush(self.used)?;
             }
             let first_output = self.used;
-            let literal = quote != 0 || byte == b'\\';
+            let literal = quoted || byte == b'\\';
             self.at += 1;
             match byte {
-                b'\'' | b'"' if quote == 0 => {
+                _ if opens_quote => {
                     quote = byte;
                     quote_empty_at = false;
                     quote_content = false;
@@ -664,6 +690,9 @@ impl Lexer<'_> {
                     quote = 0;
                     if !quote_empty_at || quote_content {
                         fields.keep_empty = true;
+                        inherited_content = true;
+                    } else {
+                        inherited_empty_at = true;
                     }
                 }
                 b'\\' if quote != b'\'' => {
@@ -672,7 +701,9 @@ impl Lexer<'_> {
                         self.at += 1;
                     } else if escaped == 0 {
                         return Err(Error::Syntax);
-                    } else if quote == 0 || matches!(escaped, b'"' | b'\\' | b'$' | b'`') {
+                    } else if !quoted || matches!(escaped, b'"' | b'\\' | b'$' | b'`')
+                        || (mode.replacement && escaped == b'}')
+                    {
                         self.at += 1;
                         self.push(data, escaped)?;
                     } else {
@@ -680,17 +711,21 @@ impl Lexer<'_> {
                     }
                 }
                 b'$' if quote != b'\'' => {
-                    let empty_at = self.parameter(data, &mut fields, quote != 0, depth)?;
+                    let empty_at = self.parameter(data, quoted_bits.as_deref_mut(), fields, quoted, mode.depth)?;
                     if quote != 0 {
                         quote_empty_at |= empty_at;
                         quote_content |= !empty_at;
                     }
+                    inherited_empty_at |= empty_at;
+                    inherited_content |= !empty_at;
                 }
                 b'`' if quote != b'\'' => return Err(Error::Unsupported),
+                _ if split => self.value(data, fields, core::slice::from_ref(&byte), true)?,
                 _ => self.push(data, byte)?,
             }
-            if quote != 0 && self.used != first_output {
-                quote_content = true;
+            if self.used != first_output {
+                quote_content |= quote != 0;
+                inherited_content = true;
             }
             if literal {
                 if let Some(bits) = quoted_bits.as_deref_mut() {
@@ -703,7 +738,7 @@ impl Lexer<'_> {
         if quote != 0 {
             return Err(Error::Incomplete);
         }
-        fields.finish(self.used)
+        Ok(inherited_empty_at && !inherited_content)
     }
 
     fn redirect(&mut self, operator: u8, fd: Option<i32>) -> Result<Token, Error> {
@@ -738,13 +773,14 @@ impl Lexer<'_> {
 
     // Returns true when a double-quoted @ expands to no fields.
     fn parameter(
-        &mut self, data: &mut [u8], fields: &mut Fields<'_>, quoted: bool, depth: u8,
+        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>,
+        fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
         if self.line[self.at..] == *b"\\" {
             return Err(Error::EscapedNewline);
         }
         match self.peek() {
-            Some(b'{') => return self.braced_parameter(data, fields, quoted, depth),
+            Some(b'{') => return self.braced_parameter(data, quoted_bits, fields, quoted, depth),
             Some(b'(') => return Err(Error::Unsupported),
             _ => (),
         }
@@ -1050,6 +1086,44 @@ mod tests {
             pipeline.load_prefix(b"prog ${ITEM#${PREFIX%?}", context),
             Err(Error::Incomplete),
         ));
+    }
+
+    #[test]
+    fn default_parameter_words_choose_lazily_and_keep_quoted_fields() {
+        use super::super::{parameters::Values, variables::Variables};
+        let mut vars = Variables::new(&[]);
+        assert!(vars.assign(b"SET", b"green", false));
+        assert!(vars.assign(b"EMPTY", b"", false));
+        assert!(vars.assign(b"IFS", b" ,", false));
+        let values: &[&[u8]] = &[b"", b"two words"];
+        let context = Expansion { variables: vars.view(), values: Values::Initial(values),
+            ..Expansion::new(0, None) };
+        let mut pipeline = Pipeline::empty();
+        pipeline.load_single(
+            br#"prog "${U-f}" "${EMPTY-f}" "${EMPTY:-f}" "${SET:-f}" "${U+other}" "${EMPTY+other}" "${EMPTY:+other}" "${2:+other}" "${1-word}" "${1:-word}""#,
+            context,
+        ).unwrap();
+        assert!(pipeline.args(0).eq([
+            b"prog".as_slice(), b"f", b"", b"f", b"green", b"", b"other", b"", b"other", b"", b"word",
+        ]));
+        pipeline.load_single(
+            br#"prog "${SET:-$(printf '%s' '}')}" "${U:+$((1+2))}" "x${U:-${SET}}y" "${U:-a\}b}" pre${U:-left , right}post ${U:-"keep,as one"} ${U:-''} "${U:-$@}""#,
+            context,
+        ).unwrap();
+        assert!(pipeline.args(0).eq([
+            b"prog".as_slice(), b"green", b"", b"xgreeny", b"a}b", b"preleft", b"rightpost",
+            b"keep,as one", b"", b"", b"two words",
+        ]));
+        pipeline.load_single(
+            br#"prog before ${U:-${V:-"$@"}} after"#,
+            Expansion::new(0, None),
+        ).unwrap();
+        assert!(pipeline.args(0).eq([b"prog".as_slice(), b"before", b"after"]));
+        assert!(matches!(
+            pipeline.load_prefix(br#"prog ${SET:-${U:-foo}"#, context),
+            Err(Error::Incomplete),
+        ));
+        assert_eq!(pipeline.load_single(b"prog ${U:-$(echo nope)}", context), Err(Error::Unsupported));
     }
 
     #[test]

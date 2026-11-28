@@ -1,10 +1,10 @@
 //! Braced parameter references, length and POSIX pattern removal.
 use super::{
-    name_byte, pattern::Pattern, Error, Fields, Lexer, QUOTE_BYTES,
+    name_byte, pattern::Pattern, Error, Fields, Lexer, WordMode, QUOTE_BYTES,
 };
 use crate::shell::parameters::decimal;
 
-const MAX_NESTING: u8 = 16;
+pub(super) const MAX_NESTING: u8 = 16;
 
 pub(super) fn parameter_len(bytes: &[u8], braced: bool) -> usize {
     match bytes.first().copied() {
@@ -19,7 +19,8 @@ pub(super) fn parameter_len(bytes: &[u8], braced: bool) -> usize {
 
 impl Lexer<'_> {
     pub(super) fn braced_parameter(
-        &mut self, data: &mut [u8], fields: &mut Fields<'_>, quoted: bool, depth: u8,
+        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>,
+        fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
         self.at += 1; // The opening brace.
         let tail = &self.line[self.at..];
@@ -62,7 +63,7 @@ impl Lexer<'_> {
                 let mut pattern_bits = [0; QUOTE_BYTES];
 
                 // Expand at the end of the output area, then reclaim that space.
-                self.word_until(data, Some(&mut pattern_bits), None, depth + 1)?;
+                self.word_until(data, Some(&mut pattern_bits), None, WordMode { depth: depth + 1, ..WordMode::TOKEN })?;
                 if self.peek() != Some(b'}') {
                     return Err(Error::Incomplete);
                 }
@@ -73,6 +74,9 @@ impl Lexer<'_> {
                 self.used = start;
                 self.value(data, fields, value, split)?;
                 Ok(false)
+            }
+            Some(b'-' | b'+' | b':') if len != 0 => {
+                self.default_parameter(key, data, quoted_bits, fields, quoted, depth)
             }
             Some(b'}') => Err(Error::Syntax),
             _ if !tail.contains(&b'}') => Err(Error::Incomplete),
