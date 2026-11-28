@@ -21,6 +21,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "posix-server-9p"
+path = "src/bin/posix-server-9p.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "archive-server"
 path = "src/bin/archive-server.rs"
 test = false
@@ -29,6 +35,12 @@ bench = false
 [[bin]]
 name = "archive-ipc-probe"
 path = "src/bin/archive-ipc-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "archive-posix-probe"
+path = "src/bin/archive-posix-probe.rs"
 test = false
 bench = false
 

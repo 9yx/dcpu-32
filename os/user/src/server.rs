@@ -5,7 +5,7 @@ use crate::{
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE},
     exec::ExecTransfer,
     filesystem::{FileSystem, Node},
-    pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
+    pathname::{self, AbsolutePath, FinalLink, Pathname, Resolved, SearchBase, WorkingDirectory},
     pipe::End,
     protocol::*,
     stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
@@ -17,6 +17,7 @@ use crate::{
     W_OK, X_OK,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
+pub use crate::filesystem::{ArchivePort, RemoteHandle};
 
 mod pipe_io;
 use pipe_io::{PipeRequest, PipeState};
@@ -108,6 +109,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
+    pub const fn with_archive(mut self, archive: &'a mut dyn ArchivePort) -> Self {
+        self.fs.set_archive(archive);
+        self
+    }
+
     /// Return a reply or defer the authenticated call until the pipe is ready.
     /// The UART adapter waits on the first byte and polls for further input.
     pub fn request(
@@ -115,6 +121,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         caller: u32,
         request: Message,
         put: impl FnMut(u8),
+        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+    ) -> Option<Message> {
+        let reply = self.dispatch_request(caller, request, put, get);
+        self.fs.close_released(self.files.take_closed_archive());
+        reply
+    }
+
+    fn dispatch_request(
+        &mut self, caller: u32, request: Message, put: impl FnMut(u8),
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
         let Some(slot) = task_slot(caller).filter(|&slot| slot != SERVER_SLOT) else {
@@ -190,6 +205,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.pipe.reset();
             }
         }
+        self.fs.close_released(self.files.take_closed_archive());
     }
 
     pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {
@@ -428,7 +444,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let final_link = if matches!(op, UNLINK_PATH | RMDIR_PATH) { FinalLink::Entry } else { FinalLink::Follow };
         let found = self.pathname.take(&self.cwd.relative(), self.fs, self.credentials, final_link)?;
         match op {
-            EXEC_PATH => self.exec.set_file(found.existing()?, self.fs, self.credentials).map(|_| 0),
+            EXEC_PATH => self.exec
+                .set_file(found.existing()?, found.path, self.fs, self.credentials).map(|_| 0),
             CHDIR_PATH => {
                 let file = found.existing()?;
                 if !file.is_directory() {
@@ -455,7 +472,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let args = self.exec.buffer(size)?;
         (self.copy_input)(caller, args)?;
         let identity = ExecTransfer::prepare_image(
-            file, args, self.fs, self.credentials, self.scratch,
+            file, None, args, self.fs, self.credentials, self.scratch,
             |elf, args| (self.exec_caller)(caller, elf, args),
         )?;
         self.commit_exec(identity);
@@ -474,22 +491,22 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             AT_SYMLINK_NOFOLLOW => FinalLink::NoFollow,
             _ => return Err(EINVAL),
         };
-        let file = self.take_at(dirfd, final_link)?;
+        let file = self.take_at(dirfd, final_link)?.existing()?;
         Ok(self.fs.stat(file))
     }
 
     fn readlink_at(&mut self, caller: u32, dirfd: i32, capacity: usize) -> Result<u32, u32> {
-        let file = self.take_at(dirfd, FinalLink::NoFollow)?;
+        let found = self.take_at(dirfd, FinalLink::NoFollow)?;
         let mut target = [0; PATH_MAX - 1];
         let limit = capacity.min(target.len());
-        let count = self.fs.read_link(file, &mut target[..limit])?;
+        let count = self.fs.read_link(found.existing()?, found.path.member(), &mut target[..limit])?;
         if count != 0 {
             (self.copy_caller)(caller, &target[..count])?;
         }
         Ok(count as u32)
     }
 
-    fn take_at(&mut self, dirfd: i32, final_link: FinalLink) -> Result<Node, u32> {
+    fn take_at(&mut self, dirfd: i32, final_link: FinalLink) -> Result<Resolved, u32> {
         if !self.pathname.is_for(STAT_PATH) {
             return Err(EINVAL);
         }
@@ -501,7 +518,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 return Err(errno);
             }
         };
-        self.pathname.take(&base, self.fs, self.credentials, final_link)?.existing()
+        self.pathname.take(&base, self.fs, self.credentials, final_link)
     }
 
     fn operate_at(&mut self, caller: u32, header: u32, dirfd: i32, total: usize) -> Result<u32, u32> {
@@ -681,7 +698,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let directory = match file {
             Node::Tmp(node) => WorkingDirectory::Temporary(node),
-            Node::Archive(_) => {
+            Node::Archive(_) | Node::Remote(..) => {
                 let mut member = [0; MEMBER_PATH_MAX];
                 let path = self.fs.directory_path(file, &mut member)?;
                 WorkingDirectory::at(file, AbsolutePath::from_member(path))

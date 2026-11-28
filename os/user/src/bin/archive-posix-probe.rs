@@ -1,0 +1,47 @@
+//! Exercise the ordinary POSIX ABI with an isolated 9P archive.
+#![no_std]
+#![no_main]
+
+use dcpu32_user::{
+    close, dup, exit, fchdir, fork, fstat, open, read, setuid, stat, waitpid, write, EACCES,
+    O_DIRECTORY, O_RDONLY,
+};
+
+dcpu32_user::entry!(run);
+
+fn run() -> i32 {
+    for _ in 0..24 {
+        let fd = open(b"/alias", O_RDONLY).unwrap();
+        assert_eq!(fstat(fd), stat(b"/data"));
+        close(fd).unwrap();
+    }
+
+    let fd = open(b"/data", O_RDONLY).unwrap();
+    let shared = dup(fd).unwrap();
+    let mut byte = [0; 1];
+    assert_eq!(read(fd, &mut byte), Ok(1));
+    assert_eq!(byte, *b"a");
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(read(shared, &mut byte), Ok(1));
+        assert_eq!(byte, *b"b");
+        exit(0);
+    }
+    close(fd).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(read(shared, &mut byte), Ok(1));
+    assert_eq!(byte, *b"c");
+    close(shared).unwrap();
+
+    let directory = open(b"/locked", O_RDONLY | O_DIRECTORY).unwrap();
+    fchdir(directory).unwrap();
+    close(directory).unwrap();
+    close(open(b"visible", O_RDONLY).unwrap()).unwrap();
+    setuid(1000).unwrap();
+    assert_eq!(open(b"visible", O_RDONLY), Err(EACCES));
+    assert_eq!(open(b"/locked/visible", O_RDONLY), Err(EACCES));
+    close(open(b"/alias", O_RDONLY).unwrap()).unwrap();
+
+    let result = b"POSIX over 9P ok\n";
+    i32::from(write(1, result) != Ok(result.len()))
+}

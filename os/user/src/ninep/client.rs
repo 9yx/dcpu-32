@@ -68,7 +68,7 @@ pub struct Client<'a, F> {
 }
 
 impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
-    pub fn new(buffer: &'a mut [u8], exchange: F) -> Self {
+    pub const fn new(buffer: &'a mut [u8], exchange: F) -> Self {
         Self {
             buffer,
             exchange,

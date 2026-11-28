@@ -2,7 +2,8 @@
 //! Clients send path and arguments as independent inline IPC chunks.
 use crate::{
     archive::BlockDevice, credentials::{Credentials, FileAccess, EXECUTE}, filesystem::{FileSystem, Node},
-    E2BIG, EINVAL, EIO, EISDIR, ENOEXEC,
+    pathname::AbsolutePath,
+    E2BIG, EINVAL, EISDIR, ENOEXEC,
 };
 use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX};
 
@@ -49,11 +50,12 @@ pub(crate) struct ExecTransfer {
     size: usize,
     received: usize,
     file: Option<Node>,
+    path: AbsolutePath,
 }
 
 impl ExecTransfer {
     pub(crate) const fn new() -> Self {
-        Self { bytes: [0; EXEC_ARG_MAX], size: 0, received: 0, file: None }
+        Self { bytes: [0; EXEC_ARG_MAX], size: 0, received: 0, file: None, path: AbsolutePath::ROOT }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -84,7 +86,7 @@ impl ExecTransfer {
     }
 
     pub(crate) fn set_file<D: BlockDevice>(
-        &mut self, file: Node, fs: &FileSystem<'_, D>, credentials: &Credentials,
+        &mut self, file: Node, path: AbsolutePath, fs: &FileSystem<'_, D>, credentials: &Credentials,
     ) -> Result<(), u32> {
         if file.is_directory() {
             return Err(EISDIR);
@@ -94,6 +96,7 @@ impl ExecTransfer {
             return Err(ENOEXEC);
         }
         self.file = Some(file);
+        self.path = path;
         Ok(())
     }
 
@@ -117,11 +120,12 @@ impl ExecTransfer {
         if end != self.size {
             return Ok(None);
         }
-        Self::prepare_image(file, &self.bytes[..end], fs, credentials, image, prepare).map(Some)
+        Self::prepare_image(file, Some(self.path.member()), &self.bytes[..end], fs, credentials, image, prepare)
+            .map(Some)
     }
 
     pub(crate) fn prepare_image<D: BlockDevice>(
-        file: Node, args: &[u8], fs: &mut FileSystem<'_, D>, credentials: &Credentials,
+        file: Node, path: Option<&[u8]>, args: &[u8], fs: &mut FileSystem<'_, D>, credentials: &Credentials,
         image: &mut [u8], prepare: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
     ) -> Result<FileAccess, u32> {
         let argc = u16::from_le_bytes([args[0], args[1]]) as usize;
@@ -137,9 +141,7 @@ impl ExecTransfer {
         fs.require_access(credentials.effective(), file, EXECUTE)?;
         let stat = fs.stat(file);
         let elf = image.get_mut(..stat.st_size as usize).ok_or(ENOEXEC)?;
-        if fs.read(file, 0, elf)? != elf.len() {
-            return Err(EIO);
-        }
+        fs.read_image(file, path, elf)?;
         prepare(elf, args)?;
         Ok(FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid })
     }

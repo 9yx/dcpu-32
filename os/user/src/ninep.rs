@@ -3,10 +3,12 @@
 mod archive;
 mod attributes;
 mod client;
+mod mount;
 mod server;
 mod wire;
 
 pub use archive::ArchiveExport;
 pub use client::{Client, Fid, Opened, Walk};
+pub use mount::ArchiveMount;
 pub use server::{HandleError, Session, Tree};
 pub use wire::Qid;

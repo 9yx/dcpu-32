@@ -13,23 +13,24 @@ use crate::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkingDirectory {
-    Archive(File, AbsolutePath),
+    Archive(Node, AbsolutePath),
     Temporary(TmpNode),
 }
 
 impl WorkingDirectory {
-    pub(crate) const ROOT: Self = Self::Archive(File::ROOT, AbsolutePath::ROOT);
+    pub(crate) const ROOT: Self = Self::Archive(Node::Archive(File::ROOT), AbsolutePath::ROOT);
 
     pub(crate) fn at(node: Node, path: AbsolutePath) -> Self {
         match node {
-            Node::Archive(file) => Self::Archive(file, path),
+            Node::Archive(_) => Self::Archive(node, path),
+            Node::Remote(stat, _) => Self::Archive(Node::Remote(stat, None), path),
             Node::Tmp(node) => Self::Temporary(node),
         }
     }
 
     pub(crate) fn node(&self) -> Node {
         match *self {
-            Self::Archive(file, _) => Node::Archive(file),
+            Self::Archive(node, _) => node,
             Self::Temporary(node) => Node::Tmp(node),
         }
     }
@@ -312,7 +313,7 @@ pub(crate) fn lookup<D: BlockDevice>(
                 return Err(ELOOP);
             }
             let mut target = [0; PATH_MAX - 1];
-            let size = fs.read_link(node, &mut target)?;
+            let size = fs.read_link(node, normalized.member(), &mut target)?;
             if size == 0 {
                 return Err(ENOENT);
             }

@@ -39,6 +39,7 @@ impl FileDescription {
 /// distinct description can be referenced per descriptor across all tasks.
 pub(crate) struct OpenFiles {
     file: [Option<FileDescription>; OPEN_MAX * MAX_TASKS],
+    released_archive: u32,
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
     console: [[bool; 2]; MAX_TASKS],
@@ -49,6 +50,7 @@ impl OpenFiles {
     pub(crate) const fn new() -> Self {
         Self {
             file: [None; OPEN_MAX * MAX_TASKS],
+            released_archive: 0,
             console: [[false; 2]; MAX_TASKS],
             pipes: Pipes::new(),
         }
@@ -62,6 +64,10 @@ impl OpenFiles {
 
     pub(crate) fn tmp_pins(&self) -> u32 {
         self.file.iter().flatten().fold(0, |pins, file| pins | file.node.tmp_pin())
+    }
+
+    pub(crate) fn take_closed_archive(&mut self) -> u32 {
+        core::mem::take(&mut self.released_archive)
     }
 
     fn status(&mut self, file: OpenFile) -> &mut bool {
@@ -90,7 +96,11 @@ impl OpenFiles {
                 let description = self.file(index);
                 description.refs -= 1;
                 if description.refs == 0 {
+                    let handle = description.node.remote_handle();
                     self.file[index] = None;
+                    if let Some(handle) = handle {
+                        self.released_archive |= 1 << handle.index();
+                    }
                 }
             }
             OpenFile::Pipe(index, end) => self.pipes.release(index, end),

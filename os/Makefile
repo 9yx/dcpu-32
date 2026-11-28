@@ -8,7 +8,7 @@ EMU := $(ROOT)/target/release/dcpu32
 GUEST = RUSTC="$(GUEST_RUSTC)" LLVM_CONFIG="$(LLVM_CONFIG)" cargo
 FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 
-.PHONY: image run check shell-image shell bench-wc
+.PHONY: image run check shell-image shell shell-9p bench-wc
 image:
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bins
 	$(GUEST) build $(FLAGS) -p dcpu32-programs --bins
@@ -31,6 +31,13 @@ shell: shell-image
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
 	"$(EMU)" run "$(OUT)/shell.bin" 100000000 --ram-mib 16 --console --disk-ro "$(OUT)/shell.ustar"
 
+$(OUT)/shell-9p.bin: image
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server"
+
+shell-9p: shell-image $(OUT)/shell-9p.bin
+	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
+	"$(EMU)" run "$(OUT)/shell-9p.bin" 100000000 --ram-mib 16 --console --disk-ro "$(OUT)/shell.ustar"
+
 $(OUT)/programs.bin: image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/programs-probe" "$(BINS)/posix-server" "$@"
 
@@ -38,12 +45,15 @@ bench-wc: $(OUT)/programs.bin
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
 	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --large
 
-check: run $(OUT)/programs.bin $(OUT)/shell.bin
+check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	cargo test --locked --target-dir "$(OUT)" --workspace
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
 	python3 tests/boot.py "$(EMU)" "$(OUT)/system.bin" "$(OUT)/isolation.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/archive-ipc-probe" "$(OUT)/archive-ipc.bin" --archive "$(BINS)/archive-server"
 	python3 tests/archive-ipc.py "$(EMU)" "$(OUT)/archive-ipc.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/archive-posix-probe" "$(BINS)/posix-server-9p" "$(OUT)/archive-posix.bin" --archive "$(BINS)/archive-server"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$(OUT)/archive-failed.bin" --archive "$(BINS)/init"
+	python3 tests/archive-posix.py "$(EMU)" "$(OUT)/shell-9p.bin" "$(OUT)/archive-posix.bin" "$(OUT)/archive-failed.bin" "$(BINS)/cat"
 	python3 tests/preemption.py "$(EMU)" "$(OUT)/system.bin"
 	LLVM_CONFIG="$(LLVM_CONFIG)" GUEST_RUSTC="$(GUEST_RUSTC)" OUT="$(OUT)" user/tests/check-c-abi.sh
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/read-probe" "$(BINS)/posix-server" "$(OUT)/console-read.bin"
