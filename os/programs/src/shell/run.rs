@@ -3,7 +3,7 @@ use super::directory::{self, Directories};
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::redirection::{self, SavedDescriptors};
-use super::{syntax::{MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
+use super::{syntax::{Clause, CommandList, Link, MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
@@ -14,6 +14,18 @@ use dcpu32_user::{
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
 const NAME: &[u8] = b"sh";
 type Pipe = (i32, i32);
+
+enum Work<'a> {
+    Pipeline(&'a Pipeline),
+    AndOr { chain: &'a [Clause], source: &'a [u8] },
+}
+
+#[derive(PartialEq, Eq)]
+enum Flow {
+    Continue,
+    NextLine,
+    Exit,
+}
 
 pub fn run(start: &Startup<'_>) -> i32 {
     let mut env = [&b""[..]; 128];
@@ -35,6 +47,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         terminal: None,
         jobs: Jobs::new(),
         last_background: None,
+        job_subshell: false,
     };
     let mut args = start.operands();
     let status = match args.next() {
@@ -74,6 +87,7 @@ struct Shell<'a> {
     terminal: Option<Terminal>,
     jobs: Jobs,
     last_background: Option<i32>,
+    job_subshell: bool,
 }
 
 impl Shell<'_> {
@@ -175,23 +189,85 @@ impl Shell<'_> {
         if !interactive {
             foreground::refresh(&mut self.jobs);
         }
-        let pipeline = match Pipeline::parse_with_background(line, self.status, self.last_background) {
-            Ok(pipeline) => pipeline,
-            Err(error) => {
-                let message = match error {
-                    Error::Syntax => b"syntax error".as_slice(),
-                    Error::Limit => b"command exceeds shell limits",
-                    Error::Unsupported => b"unsupported shell syntax",
-                };
-                diagnostic(NAME, b"", message);
-                self.status = 2;
-                return !interactive;
-            }
-        };
-        if pipeline.is_empty() {
-            return false;
+        let (pipeline, boundary) =
+            match Pipeline::parse_prefix(line, self.status, self.last_background) {
+                Ok(parsed) => parsed,
+                Err(error) => return self.parse_error(error, interactive),
+            };
+        if boundary.ends_line(line) {
+            return self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
+                == Flow::Exit;
         }
-        if pipeline.len() == 1 && !pipeline.is_background() {
+
+        self.run_list(line, interactive)
+    }
+
+    // Keep list parsing off the single-pipeline stack in the guest.
+    #[inline(never)]
+    fn run_list(&mut self, line: &[u8], interactive: bool) -> bool {
+        let list = match CommandList::parse(line) {
+            Ok(list) => list,
+            Err(error) => return self.parse_error(error, interactive),
+        };
+        let mut clauses = list.clauses();
+        while !clauses.is_empty() {
+            let last = clauses.iter().position(|clause| !clause.link.conditional()).unwrap();
+            let chain = &clauses[..=last];
+            let background = chain[last].link == Link::Background;
+            if background && last != 0 {
+                let command = chain[0].through(chain[last], line);
+                let work = Work::AndOr { chain, source: line };
+                self.status = self.launch(work, command, true, interactive).0;
+            } else {
+                match self.run_chain(chain, line, background, interactive) {
+                    Flow::Continue => (),
+                    Flow::NextLine => return false,
+                    Flow::Exit => return true,
+                }
+            }
+            clauses = &clauses[last + 1..];
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn run_chain(&mut self, chain: &[Clause], line: &[u8], background: bool, interactive: bool) -> Flow {
+        let mut previous = Link::End;
+        for clause in chain {
+            if previous.allows(self.status) {
+                let command = clause.text(line);
+                let pipeline = match Pipeline::parse_with_background(command, self.status, self.last_background) {
+                    Ok(pipeline) => pipeline,
+                    Err(error) => {
+                        return if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine };
+                    }
+                };
+                let flow = self.execute(&pipeline, command, background, interactive);
+                if flow != Flow::Continue {
+                    return flow;
+                }
+            }
+            previous = clause.link;
+        }
+        Flow::Continue
+    }
+
+    fn parse_error(&mut self, error: Error, interactive: bool) -> bool {
+        let message = match error {
+            Error::Syntax => b"syntax error".as_slice(),
+            Error::Limit => b"command exceeds shell limits",
+            Error::Unsupported => b"unsupported shell syntax",
+        };
+        diagnostic(NAME, b"", message);
+        self.status = 2;
+        !interactive
+    }
+
+    fn execute(&mut self, pipeline: &Pipeline, line: &[u8], background: bool, interactive: bool) -> Flow {
+        if pipeline.is_empty() {
+            return Flow::Continue;
+        }
+        if pipeline.len() == 1 && !background {
             let mut args = pipeline.args(0);
             if let Some(name) = args.next().filter(|name| is_builtin(name)) {
                 let mut saved = SavedDescriptors::new();
@@ -206,13 +282,19 @@ impl Shell<'_> {
                 if saved.restore().is_err() {
                     diagnostic(NAME, b"", b"cannot restore descriptors");
                     self.status = 1;
-                    return true;
+                    return Flow::Exit;
                 }
-                return if redirected.is_ok() { name == b"exit" } else { !interactive && is_special_builtin(name) };
+                let should_exit = if redirected.is_ok() {
+                    name == b"exit"
+                } else {
+                    !interactive && is_special_builtin(name)
+                };
+                return if should_exit { Flow::Exit } else { Flow::Continue };
             }
         }
-        self.status = self.pipeline(&pipeline, line, interactive);
-        false
+        let (status, stopped) = self.launch(Work::Pipeline(pipeline), line, background, interactive);
+        self.status = status;
+        if stopped { Flow::NextLine } else { Flow::Continue }
     }
 
     fn builtin<'a>(
@@ -251,17 +333,19 @@ impl Shell<'_> {
         }
     }
 
-    fn pipeline(&mut self, pipeline: &Pipeline, line: &[u8], interactive: bool) -> u8 {
-        let background = pipeline.is_background();
+    fn launch(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool) -> (u8, bool) {
         let foreground_terminal = self.terminal.filter(|_| !background);
         let foreground = match foreground_terminal.map(|tty| tty.modes().map(|modes| (tty, modes))).transpose() {
             Ok(foreground) => foreground,
             Err(_) => {
                 diagnostic(NAME, b"", b"cannot save shell terminal modes");
-                return 1;
+                return (1, false);
             }
         };
-        let n = pipeline.len();
+        let n = match work {
+            Work::Pipeline(pipeline) => pipeline.len(),
+            Work::AndOr { .. } => 1,
+        };
         let mut endpoints = [(0, 0); MAX_STAGES - 1];
         for i in 0..n - 1 {
             match pipe() {
@@ -269,7 +353,7 @@ impl Shell<'_> {
                 Err(_) => {
                     close_pipes(&endpoints[..i], false, false);
                     diagnostic(NAME, b"", b"cannot create pipe");
-                    return 1;
+                    return (1, false);
                 }
             }
         }
@@ -281,7 +365,7 @@ impl Shell<'_> {
             Err(_) => {
                 close_pipes(pipes, false, false);
                 diagnostic(NAME, b"", b"cannot prepare pipeline");
-                return 1;
+                return (1, false);
             }
         };
         let mut pids = [0; MAX_STAGES];
@@ -308,7 +392,10 @@ impl Shell<'_> {
                     if launch.as_ref().is_some_and(|launch| !launch.wait_in_child()) {
                         exit(1);
                     }
-                    self.child(pipeline, pipes, stage);
+                    match work {
+                        Work::Pipeline(pipeline) => self.child(pipeline, pipes, stage, background),
+                        Work::AndOr { chain, source } => self.and_or_child(chain, source),
+                    }
                 }
                 Ok(pid) => {
                     pids[stage] = pid;
@@ -344,7 +431,7 @@ impl Shell<'_> {
                 let pid = pids[n - 1];
                 self.last_background = Some(pid);
                 let group = self.terminal.map(|_| launch.as_ref().unwrap().group());
-                let job = Job::new(group, &pids[..n], pipeline.command(line));
+                let job = Job::new(group, &pids[..n], line.trim_ascii());
                 if group.is_some() {
                     foreground::announce(&mut self.jobs, job);
                 } else {
@@ -355,11 +442,15 @@ impl Shell<'_> {
                         let _ = write_all(2, b"\n");
                     }
                 }
-                return 0;
+                return (0, false);
             }
             if let (Some((terminal, modes)), Some(launch)) = (foreground, &launch) {
-                let job = Job::new(Some(launch.group()), &pids[..n], line);
+                let job = Job::new(Some(launch.group()), &pids[..n], line.trim_ascii());
                 return foreground::wait(&mut self.jobs, job, terminal, modes, false);
+            }
+            if self.job_subshell {
+                let job = Job::new(None, &pids[..n], line);
+                return (foreground::wait_in_subshell(&mut self.jobs, job), false);
             }
         }
         let mut status = 1;
@@ -380,19 +471,32 @@ impl Shell<'_> {
         if let Some(launch) = launch {
             if launch.reclaim_terminal().is_err() {
                 diagnostic(NAME, b"", b"cannot reclaim terminal");
-                return 1;
+                return (1, false);
             }
         }
-        if launch_interrupted {
+        let code = if launch_interrupted {
             128 + SIGINT as u8
         } else if failed {
             1
         } else {
             status
-        }
+        };
+        (code, false)
     }
 
-    fn child(&mut self, pipeline: &Pipeline, pipes: &[Pipe], stage: usize) -> ! {
+    #[inline(never)]
+    fn and_or_child(&mut self, chain: &[Clause], source: &[u8]) -> ! {
+        if self.terminal.is_none() && empty_input().is_err() {
+            diagnostic(NAME, b"", b"cannot replace background stdin");
+            exit(1);
+        }
+        self.job_subshell = self.terminal.take().is_some();
+        self.jobs.clear();
+        self.run_chain(chain, source, false, false);
+        exit(i32::from(self.status));
+    }
+
+    fn child(&mut self, pipeline: &Pipeline, pipes: &[Pipe], stage: usize, background: bool) -> ! {
         let input = stage.checked_sub(1).map(|i| pipes[i].0);
         let output = pipes.get(stage).map(|pipe| pipe.1);
         if input.is_some_and(|fd| dup2(fd, 0).is_err()) || output.is_some_and(|fd| dup2(fd, 1).is_err()) {
@@ -400,7 +504,7 @@ impl Shell<'_> {
             exit(1);
         }
         close_pipes(pipes, input.is_some(), output.is_some());
-        if stage == 0 && pipeline.is_background() && self.terminal.is_none() && empty_input().is_err() {
+        if stage == 0 && background && self.terminal.is_none() && empty_input().is_err() {
             diagnostic(NAME, b"", b"cannot replace background stdin");
             exit(1);
         }
@@ -413,7 +517,7 @@ impl Shell<'_> {
         };
         if is_builtin(command) {
             if matches!(command, b"jobs" | b"wait") {
-                self.jobs = Jobs::new();
+                self.jobs.clear();
             }
             exit(i32::from(self.builtin(command, args, None)));
         }

@@ -2,7 +2,7 @@
 use super::{jobs::{Job, Jobs, MAX_JOBS}, syntax::MAX_STAGES};
 use crate::io::{diagnostic, number, write_all};
 use dcpu32_user::signal::{
-    kill, sigpending, sigprocmask, signal_bit, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
+    kill, raise, sigpending, sigprocmask, signal_bit, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
     SIG_BLOCK, SIG_SETMASK,
 };
 use dcpu32_user::{
@@ -167,17 +167,11 @@ pub(super) fn announce(jobs: &mut Jobs, job: Job) {
         .and_then(|()| write_all(2, b"\n"));
 }
 
-pub(super) fn wait(
-    jobs: &mut Jobs,
-    mut job: Job,
-    terminal: Terminal,
-    shell_modes: Termios,
-    resumed: bool,
-) -> u8 {
+fn collect_pipeline(jobs: &mut Jobs, job: &mut Job) -> bool {
     // Wait for any direct child so a stage that has moved to a different
     // process group still contributes to the result. Other jobs can change
     // state while this pipeline has the terminal.
-    let failed = loop {
+    loop {
         if job.status().is_some() {
             break false;
         }
@@ -193,7 +187,36 @@ pub(super) fn wait(
             Err(EINTR) => continue,
             Err(_) => break running,
         }
-    };
+    }
+}
+
+pub(super) fn wait_in_subshell(jobs: &mut Jobs, mut job: Job) -> u8 {
+    loop {
+        if collect_pipeline(jobs, &mut job) {
+            return 1;
+        }
+        if let Some(code) = job.status() {
+            return code;
+        }
+        // A child can raise SIGSTOP without stopping the coordinator. Once
+        // all stages are quiescent, surface that stop to the parent shell.
+        let Some(signal) = job.stop_signal() else { return 1; };
+        if raise(i32::from(signal)).is_err() {
+            return 1;
+        }
+        let group = getpgrp().ok();
+        job.resumed(|pid| getpgid(pid).map_or(true, |actual| Some(actual) == group));
+    }
+}
+
+pub(super) fn wait(
+    jobs: &mut Jobs,
+    mut job: Job,
+    terminal: Terminal,
+    shell_modes: Termios,
+    resumed: bool,
+) -> (u8, bool) {
+    let failed = collect_pipeline(jobs, &mut job);
     let stopped = !job.running() && job.stop_signal().is_some();
     if stopped {
         job.modes = terminal.modes().ok();
@@ -223,9 +246,9 @@ pub(super) fn wait(
     };
     if terminal_result.is_err() {
         diagnostic(b"sh", b"", b"cannot restore shell terminal");
-        return 1;
+        return (1, stopped);
     }
-    status
+    (status, stopped)
 }
 
 pub(super) fn resume<'a>(
@@ -261,7 +284,7 @@ pub(super) fn resume<'a>(
         continue_job.map(|()| shell_modes)
     })();
     match start {
-        Ok(shell_modes) => wait(jobs, job, terminal, shell_modes, true),
+        Ok(shell_modes) => wait(jobs, job, terminal, shell_modes, true).0,
         Err(_) => {
             jobs.restore(job);
             refresh(jobs);

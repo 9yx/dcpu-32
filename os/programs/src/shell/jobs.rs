@@ -134,6 +134,12 @@ impl Jobs {
         Self { slots: [const { None }; MAX_JOBS], saved: [None; SAVED_STATUSES], order: 0 }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.slots.fill_with(|| None);
+        self.saved.fill(None);
+        self.order = 0;
+    }
+
     pub(super) fn entries(&self) -> impl Iterator<Item = &Job> {
         self.slots.iter().flatten().filter(|job| job.listed())
     }

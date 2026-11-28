@@ -114,6 +114,17 @@ wait $!
 wc -c /tmp/$?
 exit 0
 """, b"/\n2 /tmp/127\n2 /tmp/37\n2 /tmp/127\n2 /tmp/0\n2 /tmp/127\nshell status 0\n"),
+            ("script", b"""
+: || pwd >/tmp/guard && pwd
+missing && pwd >/tmp/guard || pwd
+set -C; pwd >/tmp/guard; cat /tmp/guard
+pwd | wc -c && pwd
+sh -c 'exit 148' || pwd
+sh -c 'exit 37'; pwd >/tmp/$?; wc -c /tmp/37
+cd /tools && pwd >/tmp/and-or & wait $!; pwd; cat /tmp/and-or
+sh -c 'exit 9' || sh -c 'exit 37' & wait $!; wc -c /tmp/$?
+exit 0; missing
+""", b"/\nsh: missing: not found\n/\n/\n2\n/\n/\n2 /tmp/37\n/\n/tools\n2 /tmp/37\nshell status 0\n"),
             ("command", b"cat | | wc\nwc -l /sample",
              b"sh: syntax error\nshell status 2\n"),
             ("script", b"""

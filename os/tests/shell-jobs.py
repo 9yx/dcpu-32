@@ -201,6 +201,40 @@ def wait_for_background(master):
     assert b"status=37" in status, status
 
 
+def command_lists(master):
+    bad = command_at_prompt(master, b"pwd >/tmp/bad-list; : || cat >")
+    assert b"syntax error" in bad, bad
+    assert b"cat: /tmp/bad-list:" in command_at_prompt(master, b"cat /tmp/bad-list")
+
+    line = b"cat || pwd >/tmp/or-tail; pwd >/tmp/seq-tail"
+    os.write(master, line + b"\n")
+    receive(master, lambda data: line + b"\r\n" in data)
+    os.write(master, b"ready for stop\n")
+    receive(master, lambda data: data.count(b"ready for stop\r\n") == 2)
+    os.write(master, b"\x1a")
+    stopped = prompt(master)
+    assert b"Stopped (SIGTSTP) cat" in stopped, stopped
+    os.write(master, b"fg\n")
+    receive(master, lambda data: b"cat\r\n" in data)
+    os.write(master, b"\x04")
+    prompt(master)
+    for file in (b"/tmp/or-tail", b"/tmp/seq-tail"):
+        missing = command_at_prompt(master, b"cat " + file)
+        assert b"cat: " + file in missing, missing
+
+    for command, signal in ((b"cat && pwd", b"SIGTTIN"), (b"job-probe self-stop && pwd", b"SIGSTOP")):
+        command_at_prompt(master, command + b" &")
+        wait_for_job(master, b"Stopped (" + signal + b") " + command)
+        os.write(master, b"fg\n")
+        selected = receive(master, lambda data: command + b"\r\n" in data)
+        if signal == b"SIGTTIN":
+            os.write(master, b"resumed list\n")
+            receive(master, lambda data: data.count(b"resumed list\r\n") == 2)
+            os.write(master, b"\x04")
+        finished = selected if b"$ " in selected else selected + prompt(master)
+        assert b"\r\n/\r\n" in finished, finished
+
+
 def background_script_input(master):
     os.write(master, b"sh -s\n")
     receive(master, lambda data: b"sh -s\r\n" in data)
@@ -247,6 +281,7 @@ def run(image, archive, check_fork_failure):
                 suspend_terminal_reader(master)
                 background_jobs(master)
                 wait_for_background(master)
+                command_lists(master)
                 background_script_input(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
@@ -315,4 +350,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg and wait passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait and command lists passed")

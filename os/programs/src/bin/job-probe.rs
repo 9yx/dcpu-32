@@ -12,6 +12,10 @@ use dcpu32_user::{getpgid, getpgrp, getppid, read, tcgetattr, tcgetpgrp, tcsetat
 dcpu32_programs::entry!(run);
 
 fn run(start: &Startup<'_>) -> i32 {
+    if start.operands().next() == Some(b"self-stop") {
+        raise(SIGSTOP).unwrap();
+        return 0;
+    }
     let group = getpgrp().unwrap();
     assert_ne!(getpgid(getppid().unwrap()), Ok(group));
     assert_eq!(tcgetpgrp(2), Ok(group));
