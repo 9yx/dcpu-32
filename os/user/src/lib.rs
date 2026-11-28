@@ -19,9 +19,9 @@ mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
-pub use client::{close, dup, dup2, getpid, write};
+pub use client::{close, dup, dup2, getpid, read, write};
 #[cfg(target_arch = "dcpu32")]
-pub use transport::{exit, receive, reply};
+pub use transport::{exit, receive, reply, wait_for_uart};
 
 #[macro_export]
 macro_rules! entry {

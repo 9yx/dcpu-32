@@ -33,3 +33,9 @@ name = "dcpu32c"
 path = "examples/libc.rs"
 crate-type = ["staticlib"]
 test = false
+
+[[bin]]
+name = "read-probe"
+path = "src/bin/read-probe.rs"
+test = false
+bench = false

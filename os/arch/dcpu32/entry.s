@@ -5,8 +5,7 @@ _start:
     LI SP, 0x310000
     LA A, trap_entry
     CSRW TVEC,A
-    ; The scheduler's quantum is 10 milliseconds. Only the timer can assert
-    ; the external IRQ line until another device driver is installed.
+    ; The scheduler's quantum is 10 milliseconds. The driver arms UART later.
     LI X, 0xffff1000
     LI A, 10000
     STW A,[X+8]
@@ -47,13 +46,6 @@ trap_entry:
     STW C,[SP+84]
     ADDI A,SP,16
     CSRR B,CAUSE
-    LI X, 0x80000000
-    BNE B,X,handle_trap
-    ; TIMER_CMD=1 acknowledges the expired quantum and arms the next one.
-    LI X, 0xffff1000
-    ADDI C,ZERO,1
-    STW C,[X+16]
-handle_trap:
     CALL kernel_trap
     ADDI SP,SP,96
 
@@ -88,4 +80,15 @@ dispatch:
     LDW TP,[TP+52]
     ERET
 idle:
+    ; WFI wakes on a pending board interrupt even with STATUS.IE clear.
+    LI X, 0xffff0000
+    LDW A,[X+12]
+    ANDI A,A,2
+    BEQ A,ZERO,stop
+    WFI
+    ADDI SP,SP,-16
+    CALL kernel_wake
+    ADDI SP,SP,16
+    JMP dispatch
+stop:
     HALT

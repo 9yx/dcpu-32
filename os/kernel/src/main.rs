@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), no_main)]
 
 mod scheduler;
+mod interrupts;
 
 use core::ptr;
 use scheduler::{Context, Kernel};
@@ -27,7 +28,22 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
 pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     let frame = unsafe { ptr::read(saved) };
+    let waiting = kernel.waiting_for_uart();
+    if cause == interrupts::EXTERNAL_IRQ {
+        interrupts::service(kernel);
+    }
     kernel.trap(frame, cause);
+    if waiting != kernel.waiting_for_uart() {
+        interrupts::uart_mask(kernel.waiting_for_uart());
+    }
+    kernel.selected()
+}
+
+/// Called after WFI with IE clear. There is no user frame to save.
+#[no_mangle]
+pub extern "C" fn kernel_wake() -> *mut Context {
+    let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
+    interrupts::service(kernel);
     kernel.selected()
 }
 

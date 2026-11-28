@@ -3,7 +3,7 @@
 .globl _start
 .type _start,@function
 _start:
-    ADDI SP, SP, -16
+    ADDI SP, SP, -32
     CALL getpid
     LI B, 1
     BNE A, B, fail
@@ -17,9 +17,26 @@ _start:
     LDW C, [A]
     LI B, 9
     BNE C, B, fail
+    ; A zero-length read on stdin succeeds even with no UART data.
+    SET A, ZERO
+    SET B, ZERO
+    SET C, ZERO
+    CALL read
+    BNE A, ZERO, fail
+    ; Read one actual byte through the C ABI into stack storage.
+    SET A, ZERO
+    ADDI B, SP, 16
+    LI C, 1
+    CALL read
+    LI B, 1
+    BNE A, B, fail
+    LDBU A, [SP+16]
+    LI B, 255
+    BNE A, B, fail
     LI A, 1
     CALL dup
-    BNE A, ZERO, fail
+    LI B, 3
+    BNE A, B, fail
     LI A, 1
     CALL close
     BNE A, ZERO, fail
@@ -29,12 +46,12 @@ _start:
     CALL write
     LI B, -1
     BNE A, B, fail
-    SET A, ZERO
+    LI A, 3
     LI B, 2
     CALL dup2
     LI B, 2
     BNE A, B, fail
-    SET A, ZERO
+    LI A, 3
     CALL close
     BNE A, ZERO, fail
     LI A, 2

@@ -20,7 +20,8 @@ trap 'rm -rf "$tmp"' EXIT
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 int check(void) {
     int fd = dup(STDOUT_FILENO);
-    return getpid() > 0 && dup2(fd, STDERR_FILENO) == STDERR_FILENO &&
+    return read(STDIN_FILENO, 0, 0) == 0 && getpid() > 0 &&
+           dup2(fd, STDERR_FILENO) == STDERR_FILENO &&
            close(fd) == 0 && write(STDERR_FILENO, "x", 1) == 1 && errno != EBADF;
 }
 C
@@ -32,6 +33,7 @@ LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=
     "$tmp/start.o" "$out/$target/release/examples/libdcpu32c.a"
 "$out/release/os-image" "$out/$target/release/microkernel" "$tmp/probe" \
     "$out/$target/release/posix-server" "$tmp/image.bin"
-"$root/target/release/dcpu32" run "$tmp/image.bin" 500000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+printf '0 rx 255\n' > "$tmp/events"
+"$root/target/release/dcpu32" run "$tmp/image.bin" 500000 --ram-mib 16 --events "$tmp/events" > "$tmp/out" 2> "$tmp/status"
 printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
 grep -q 'Halted ' "$tmp/status"

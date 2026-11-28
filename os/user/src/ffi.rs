@@ -45,6 +45,30 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: usize) -> isi
     }
 }
 
+/// # Safety
+/// A nonzero length requires writable storage for the requested bytes.
+#[no_mangle]
+pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize {
+    if len > isize::MAX as usize {
+        return failure(EINVAL as c_int);
+    }
+    if len != 0 && buf.is_null() {
+        return failure(EFAULT);
+    }
+    // C permits an uninitialized destination. Copy only the initialized result.
+    let mut bytes = [0; crate::protocol::INLINE];
+    let size = len.min(bytes.len());
+    match crate::read(fd, &mut bytes[..size]) {
+        Ok(done) => {
+            if done != 0 {
+                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast(), done) };
+            }
+            done as isize
+        }
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn getpid() -> c_int {
     match client_getpid() {

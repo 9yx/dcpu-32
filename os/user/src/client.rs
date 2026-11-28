@@ -1,6 +1,6 @@
 use crate::{protocol::*, EIO};
 #[cfg(target_arch = "dcpu32")]
-use crate::transport::call;
+use crate::transport::{call, call_words};
 
 fn write_with(
     fd: i32,
@@ -33,6 +33,20 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
+    let size = INLINE.min(bytes.len());
+    let [_, count, lo, hi] = call_words([READ | ((size as u32) << 16), fd as u32, 0, 0])?;
+    let count = count as usize;
+    if count > size {
+        return Err(EIO);
+    }
+    let words = [lo.to_le_bytes(), hi.to_le_bytes()];
+    for (i, dst) in bytes[..count].iter_mut().enumerate() {
+        *dst = words[i / 4][i % 4];
+    }
+    Ok(count)
+}
+#[cfg(target_arch = "dcpu32")]
 pub fn getpid() -> Result<u32, u32> {
     call([GETPID, 0, 0, 0])
 }
@@ -64,10 +78,15 @@ mod tests {
         let mut offset = 0;
         let mut server = Server::new();
         let mut call = |message| {
-            let [errno, count, ..] = server.dispatch(1, message, |b| {
-                output[offset] = b;
-                offset += 1;
-            });
+            let [errno, count, ..] = server.dispatch(
+                1,
+                message,
+                |b| {
+                    output[offset] = b;
+                    offset += 1;
+                },
+                |_| panic!(),
+            );
             if errno == 0 {
                 Ok(count)
             } else {

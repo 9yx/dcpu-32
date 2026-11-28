@@ -2,10 +2,11 @@ use crate::{EBADF, EMFILE};
 
 const OPEN_MAX: usize = 32;
 
-/// Both inherited output descriptors refer to the same write-only console.
+/// Each slot refers to an open console description with its access mode.
 #[derive(Clone, Copy)]
 pub(crate) enum OpenFile {
-    Console,
+    ConsoleInput,
+    ConsoleOutput,
 }
 
 /// The boot client's descriptor slots. A duplicate keeps the same open file.
@@ -14,8 +15,9 @@ pub(crate) struct Descriptors([Option<OpenFile>; OPEN_MAX]);
 impl Descriptors {
     pub(crate) const fn new() -> Self {
         let mut slots = [None; OPEN_MAX];
-        slots[1] = Some(OpenFile::Console);
-        slots[2] = Some(OpenFile::Console);
+        slots[0] = Some(OpenFile::ConsoleInput);
+        slots[1] = Some(OpenFile::ConsoleOutput);
+        slots[2] = Some(OpenFile::ConsoleOutput);
         Self(slots)
     }
 

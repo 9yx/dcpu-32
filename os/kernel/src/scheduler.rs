@@ -52,6 +52,7 @@ enum State {
     Sending,
     Receiving,
     AwaitingReply,
+    WaitingForUart,
     Dead,
 }
 
@@ -115,7 +116,7 @@ impl Kernel {
         self.tasks[this].frame = frame;
         match cause {
             1 => self.syscall(),
-            // Timer IRQ. The current task remains runnable with its saved PC.
+            // External IRQ. The current task remains runnable with its saved PC.
             0x8000_0000 => {}
             _ => self.terminate(),
         }
@@ -124,12 +125,23 @@ impl Kernel {
         }
     }
 
+    pub fn waiting_for_uart(&self) -> bool {
+        self.tasks[SERVER].state == State::WaitingForUart
+    }
+
+    pub fn uart_ready(&mut self) {
+        if self.waiting_for_uart() {
+            self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+            self.tasks[SERVER].state = State::Ready;
+        }
+    }
+
     fn terminate(&mut self) {
         self.tasks[self.current].state = State::Dead;
         let peer = &mut self.tasks[1 - self.current];
         if matches!(
             peer.state,
-            State::Sending | State::Receiving | State::AwaitingReply
+            State::Sending | State::Receiving | State::AwaitingReply | State::WaitingForUart
         ) {
             peer.fail();
         }
@@ -169,6 +181,9 @@ impl Kernel {
                     .complete(0, SERVER as u32 + 1, response);
                 self.tasks[CLIENT].state = State::Ready;
                 self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+            }
+            (4, SERVER) if self.tasks[CLIENT].state == State::AwaitingReply => {
+                self.tasks[SERVER].state = State::WaitingForUart;
             }
             _ => self.tasks[self.current].fail(),
         }
@@ -271,8 +286,10 @@ mod tests {
             (CLIENT, 1, 1),
             (CLIENT, 2, 0),
             (CLIENT, 3, 1),
+            (CLIENT, 4, 0),
             (SERVER, 1, 2),
             (SERVER, 3, 1),
+            (SERVER, 4, 0),
             (CLIENT, 99, 1),
         ] {
             let mut kernel = boot();

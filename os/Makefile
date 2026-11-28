@@ -24,3 +24,5 @@ check: run
 	python3 tests/boot.py "$(EMU)" "$(OUT)/system.bin" "$(OUT)/isolation.bin"
 	python3 tests/preemption.py "$(EMU)" "$(OUT)/system.bin"
 	LLVM_CONFIG="$(LLVM_CONFIG)" GUEST_RUSTC="$(GUEST_RUSTC)" OUT="$(OUT)" user/tests/check-c-abi.sh
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/read-probe" "$(BINS)/posix-server" "$(OUT)/console-read.bin"
+	python3 tests/console-read.py "$(EMU)" "$(OUT)/console-read.bin"
