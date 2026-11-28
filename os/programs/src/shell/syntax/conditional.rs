@@ -1,7 +1,7 @@
-//! Grammar and source ranges for the branches of a shell if command.
+//! Grammar and source ranges for conditional commands and loops.
 use super::{skip_layout, Error, Pipeline};
 
-pub(super) const MAX_IF_DEPTH: u8 = 4;
+pub(super) const MAX_COMPOUND_DEPTH: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Keyword {
@@ -10,15 +10,26 @@ pub(super) enum Keyword {
     Elif,
     Else,
     Fi,
+    While,
+    Until,
+    Do,
+    Done,
 }
 
 impl Keyword {
+    pub(super) fn opens_compound(self) -> bool {
+        matches!(self, Self::If | Self::While | Self::Until)
+    }
+
     // The caller has already positioned the lexer at the start of a word.
     pub(super) fn at(line: &[u8], at: usize) -> Option<(Self, usize)> {
         let tail = &line[at..];
         let len = match tail.first()? {
             b'i' | b'f' => 2,
             b't' | b'e' => 4,
+            b'w' | b'u' => 5,
+            b'd' if tail.starts_with(b"done") => 4,
+            b'd' => 2,
             _ => return None,
         };
         if tail.get(len).is_some_and(|byte| !matches!(
@@ -32,6 +43,10 @@ impl Keyword {
             b"elif" => Self::Elif,
             b"else" => Self::Else,
             b"fi" => Self::Fi,
+            b"while" => Self::While,
+            b"until" => Self::Until,
+            b"do" => Self::Do,
+            b"done" => Self::Done,
             _ => return None,
         };
         Some((keyword, at + len))
@@ -44,50 +59,92 @@ pub(in crate::shell) struct Branch<'a> {
     pub consequent: &'a [u8],
 }
 
+#[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+pub(in crate::shell) struct LoopLists<'a> {
+    pub condition: &'a [u8],
+    pub body: &'a [u8],
+    pub until: bool,
+}
+
+#[cfg(any(target_arch = "dcpu32", test))]
+pub(in crate::shell) enum Compound<'a> {
+    If(IfBranches<'a>),
+    Loop(LoopLists<'a>),
+}
+
+#[cfg(any(target_arch = "dcpu32", test))]
+impl<'a> Compound<'a> {
+    pub(in crate::shell) fn parse(source: &'a [u8]) -> Result<Self, Error> {
+        let (word, at) = Keyword::at(source, 0).ok_or(Error::Syntax)?;
+        let mut lists = Lists { line: source, at, depth: 1 };
+        match word {
+            Keyword::If => Ok(Self::If(IfBranches::new(lists))),
+            Keyword::While | Keyword::Until => Ok(Self::Loop(lists.loop_lists(word)?)),
+            _ => Err(Error::Syntax),
+        }
+    }
+}
+
+pub(super) fn end(line: &[u8], word: Keyword, at: usize, depth: u8) -> Result<usize, Error> {
+    let mut lists = Lists { line, at, depth };
+    match word {
+        Keyword::If => {
+            let mut branches = IfBranches::new(lists);
+            while branches.next()?.is_some() {}
+            Ok(branches.lists.at)
+        }
+        Keyword::While | Keyword::Until => {
+            lists.loop_lists(word)?;
+            Ok(lists.at)
+        }
+        _ => Err(Error::Syntax),
+    }
+}
+
 pub(in crate::shell) struct IfBranches<'a> {
-    line: &'a [u8],
-    at: usize,
+    lists: Lists<'a>,
     next: Keyword,
-    depth: u8,
 }
 
 impl<'a> IfBranches<'a> {
-    fn after_if(line: &'a [u8], at: usize, depth: u8) -> Self {
-        Self { line, at, next: Keyword::If, depth }
-    }
-
-    #[cfg(any(target_arch = "dcpu32", test))]
-    pub(in crate::shell) fn new(line: &'a [u8]) -> Self {
-        debug_assert_eq!(Keyword::at(line, 0), Some((Keyword::If, 2)));
-        Self::after_if(line, 2, 1)
-    }
-
-    pub(super) fn end(line: &'a [u8], after_if: usize, depth: u8) -> Result<usize, Error> {
-        let mut branches = Self::after_if(line, after_if, depth);
-        while branches.next()?.is_some() {}
-        Ok(branches.at)
+    fn new(lists: Lists<'a>) -> Self {
+        Self { lists, next: Keyword::If }
     }
 
     pub(in crate::shell) fn next(&mut self) -> Result<Option<Branch<'a>>, Error> {
         use Keyword::*;
         match self.next {
             If | Elif => {
-                let (condition, _) = self.list_until(&[Then])?;
-                let (consequent, next) = self.list_until(&[Elif, Else, Fi])?;
+                let (condition, _) = self.lists.take(&[Then])?;
+                let (consequent, next) = self.lists.take(&[Elif, Else, Fi])?;
                 self.next = next;
                 Ok(Some(Branch { condition: Some(condition), consequent }))
             }
             Else => {
-                let (consequent, next) = self.list_until(&[Fi])?;
+                let (consequent, next) = self.lists.take(&[Fi])?;
                 self.next = next;
                 Ok(Some(Branch { condition: None, consequent }))
             }
             Fi => Ok(None),
-            Then => unreachable!(),
+            _ => unreachable!(),
         }
     }
+}
 
-    fn list_until(&mut self, stops: &[Keyword]) -> Result<(&'a [u8], Keyword), Error> {
+struct Lists<'a> {
+    line: &'a [u8],
+    at: usize,
+    depth: u8,
+}
+
+impl<'a> Lists<'a> {
+    fn loop_lists(&mut self, word: Keyword) -> Result<LoopLists<'a>, Error> {
+        let (condition, _) = self.take(&[Keyword::Do])?;
+        let (body, _) = self.take(&[Keyword::Done])?;
+        Ok(LoopLists { condition, body, until: word == Keyword::Until })
+    }
+
+    fn take(&mut self, stops: &[Keyword]) -> Result<(&'a [u8], Keyword), Error> {
         let start = self.at;
         let mut has_command = false;
         let mut needs_command = true;
@@ -97,7 +154,7 @@ impl<'a> IfBranches<'a> {
                 return Err(Error::Incomplete);
             }
             if let Some((word, end)) = Keyword::at(self.line, self.at) {
-                if word != Keyword::If {
+                if !word.opens_compound() {
                     if !has_command || needs_command || !stops.contains(&word) {
                         return Err(Error::Syntax);
                     }

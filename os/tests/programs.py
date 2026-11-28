@@ -151,6 +151,13 @@ exit 0; missing
              b"2 /tmp/37\nshell status 0\n"),
             ("command", b"pwd; if :; then pwd; else cat | ; fi\n",
              b"sh: syntax error\nshell status 2\n"),
+            ("command", b"pwd; while test ''; do cat | ; done\n",
+             b"sh: syntax error\nshell status 2\n"),
+            ("command", b"until :; do pwd\n",
+             b"sh: syntax error: unexpected end of input\nshell status 2\n"),
+            ("command", b"while :; do exit 39; done; pwd\n", b"shell status 39\n"),
+            ("command", b"while :; do break 0; exit $?; done\n",
+             b"break: 0: expected one positive loop count\nshell status 2\n"),
             ("command", b"if :; then exit 43; fi; pwd\n", b"shell status 43\n"),
             ("command", b"if :; then pwd\n",
              b"sh: syntax error: unexpected end of input\nshell status 2\n"),
@@ -290,7 +297,48 @@ if :; then if :; then if :; then if :; then pwd; fi & wait $!; fi & wait $!; fi 
 if : & then wait $! && pwd; fi
 if :; then if :; then :; fi fi && pwd
 """
-            disk(volume, programs, files | {"predicates": predicates, "branches": branches},
+            loops = b"""
+while test . -ef /; do
+    cd /tools
+    test ''
+done
+test "$?" -eq 1 && pwd
+until test . -ef /; do cd /; pwd; done
+while test ''; do missing; done && pwd
+until :; do missing; done && pwd
+while test . -ef /; do
+    cd /tools
+    if :; then continue; fi
+    missing
+done
+pwd
+while test . -ef /tools; do
+    until test ''; do
+        cd /
+        continue 2
+        missing
+    done
+    missing
+done
+pwd
+while :; do
+    until test ''; do
+        if :; then while :; do cat /sample | wc -c; break 999999999999999999; done; fi
+        missing
+    done
+    missing
+done
+pwd
+while break; do missing; done && pwd
+while if test . -ef /; then cd /tools; continue; fi; test ''; do missing; done
+pwd
+while if test . -ef /tools; then cd /; else break; fi; do test ''; done
+test "$?" -eq 1 && pwd
+while :; do break | cat; break & wait $!; pwd; break; done
+while :; do cat; break; done </sample | wc -c
+while :; do :; break; done >/tmp/loop & wait $!; wc -c /tmp/loop
+"""
+            disk(volume, programs, files | {"predicates": predicates, "branches": branches, "loops": loops},
                  links=(("sample-link", "sample"), ("dangling", "missing")), private=b"secret")
             events = temp / "uart.events"
             commands = b"sh /predicates\nexit\n"
@@ -307,4 +355,11 @@ if :; then if :; then :; fi fi && pwd
             for image in shell_images:
                 expect(run(image, volume, 55_000_000, "--events", events), expected)
             print("POSIX if passed with skipped branches, nested lists, redirections, pipelines and background jobs")
+            commands = b"sh /loops\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /loops\n/tools\n/\n/\n/\n/tools\n/\n12\n/\n/\n/tools\n/\n/\n"
+                        b"12\n0 /tmp/loop\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 90_000_000, "--events", events), expected)
+            print("POSIX loops passed with body status, nested break and continue, pipeline and background isolation")
         print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

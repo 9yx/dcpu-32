@@ -10,7 +10,7 @@ const SAVED_STATUSES: usize = 25;
 enum Stage {
     Running,
     Stopped(u8),
-    Done(u8),
+    Done(u8, u8),
 }
 
 pub(super) struct Job {
@@ -51,13 +51,18 @@ impl Job {
         self.stages[stage] = match status {
             0xffff => Stage::Running,
             code if code & 0xff == 0x7f => Stage::Stopped((code >> 8) as u8),
-            code => Stage::Done(exit_status(code)),
+            code => Stage::Done(exit_status(code), (code & 0x7f) as u8),
         };
         true
     }
 
     pub(super) fn last_pid(&self) -> i32 {
         self.pids[self.len - 1]
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn terminated_by(&self, signal: u8) -> bool {
+        matches!(self.stages[self.len - 1], Stage::Done(_, observed) if observed == signal)
     }
 
     pub(super) fn running(&self) -> bool {
@@ -81,7 +86,7 @@ impl Job {
 
     fn last_status(&self) -> Option<u8> {
         match self.stages[self.len - 1] {
-            Stage::Done(code) => Some(code),
+            Stage::Done(code, _) => Some(code),
             _ => None,
         }
     }

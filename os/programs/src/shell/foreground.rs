@@ -218,6 +218,7 @@ pub(super) fn wait(
 ) -> (u8, bool) {
     let failed = collect_pipeline(jobs, &mut job);
     let stopped = !job.running() && job.stop_signal().is_some();
+    let interrupted = job.terminated_by(SIGINT as u8);
     if stopped {
         job.modes = terminal.modes().ok();
         if job.modes.is_none() {
@@ -246,23 +247,23 @@ pub(super) fn wait(
     };
     if terminal_result.is_err() {
         diagnostic(b"sh", b"", b"cannot restore shell terminal");
-        return (1, stopped);
+        return (1, stopped || interrupted);
     }
-    (status, stopped)
+    (status, stopped || interrupted)
 }
 
 pub(super) fn resume<'a>(
     jobs: &mut Jobs,
     terminal: Option<Terminal>,
     args: impl Iterator<Item = &'a [u8]>,
-) -> u8 {
+) -> (u8, bool) {
     let Some(terminal) = terminal else {
         diagnostic(b"sh", b"fg", b"job control requires the foreground shell");
-        return 1;
+        return (1, false);
     };
     let mut job = match take_job(jobs, b"fg", args) {
         Ok(job) => job,
-        Err(status) => return status,
+        Err(status) => return (status, false),
     };
     let start = (|| {
         let shell_modes = terminal.modes()?;
@@ -284,12 +285,12 @@ pub(super) fn resume<'a>(
         continue_job.map(|()| shell_modes)
     })();
     match start {
-        Ok(shell_modes) => wait(jobs, job, terminal, shell_modes, true).0,
+        Ok(shell_modes) => wait(jobs, job, terminal, shell_modes, true),
         Err(_) => {
             jobs.restore(job);
             refresh(jobs);
             diagnostic(b"sh", b"fg", b"cannot continue job in foreground");
-            1
+            (1, false)
         }
     }
 }

@@ -1,9 +1,11 @@
 //! The shell parser is independent of process and file descriptor operations.
 mod conditional;
 
-use conditional::{Keyword, MAX_IF_DEPTH};
+use conditional::{Keyword, MAX_COMPOUND_DEPTH};
 #[cfg(any(target_arch = "dcpu32", test))]
-pub(super) use conditional::IfBranches;
+pub(super) use conditional::Compound;
+#[cfg(target_arch = "dcpu32")]
+pub(super) use conditional::LoopLists;
 
 pub const MAX_LINE: usize = 1024;
 pub const MAX_STAGES: usize = 6;
@@ -271,22 +273,22 @@ impl Pipeline {
             lexer.at = skip_layout(line, lexer.at, !present);
             let compound = stage.compound.1 != 0;
             if !present {
-                if let Some((keyword, after_if)) = Keyword::at(line, lexer.at) {
-                    if keyword != Keyword::If {
+                if let Some((keyword, after_word)) = Keyword::at(line, lexer.at) {
+                    if !keyword.opens_compound() {
                         return Err(Error::Syntax);
                     }
-                    if depth == MAX_IF_DEPTH {
+                    if depth == MAX_COMPOUND_DEPTH {
                         return Err(Error::Limit);
                     }
                     let start = lexer.at;
-                    lexer.at = conditional::IfBranches::end(line, after_if, depth + 1)?;
+                    lexer.at = conditional::end(line, keyword, after_word, depth + 1)?;
                     stage.compound = (start as u16, lexer.at as u16);
                     present = true;
                     continue;
                 }
             }
             let token = if compound && depth != 0
-                && Keyword::at(line, lexer.at).is_some_and(|(word, _)| word != Keyword::If)
+                && Keyword::at(line, lexer.at).is_some_and(|(word, _)| !word.opens_compound())
             {
                 // A nested compound command can end just before its parent's reserved word.
                 Token::Boundary(Link::End, lexer.at)
@@ -691,7 +693,8 @@ mod tests {
         let pipeline = Pipeline::parse(source, 0).unwrap();
         assert_eq!(pipeline.len(), 2);
         assert_eq!(pipeline.redirections(0).next().unwrap().operand, b"out");
-        let mut branches = IfBranches::new(pipeline.compound(0, source).unwrap());
+        let Compound::If(mut branches) = Compound::parse(pipeline.compound(0, source).unwrap()).unwrap()
+            else { panic!("expected if stage"); };
         let first = branches.next().unwrap().unwrap();
         assert_eq!(first.condition.unwrap().trim_ascii(), b"test '';");
         assert_eq!(first.consequent.trim_ascii(), b"'fi';");
@@ -712,17 +715,34 @@ mod tests {
         assert_eq!(parse_list(b"if :; then :; fi cat").err(), Some(Error::Syntax));
         let mut nested = [0; MAX_LINE];
         let mut len = 0;
-        for _ in 0..=MAX_IF_DEPTH {
+        for _ in 0..=MAX_COMPOUND_DEPTH {
             nested[len..len + 11].copy_from_slice(b"if :; then ");
             len += 11;
         }
         nested[len] = b':';
         len += 1;
-        for _ in 0..=MAX_IF_DEPTH {
+        for _ in 0..=MAX_COMPOUND_DEPTH {
             nested[len..len + 4].copy_from_slice(b"; fi");
             len += 4;
         }
         assert_eq!(parse_list(&nested[..len]).err(), Some(Error::Limit));
+    }
+
+    #[test]
+    fn loops_share_compound_lists_and_leave_quoted_delimiters_as_words() {
+        let text = b"until test ''; do if :; then cat 'done'; fi done <input | wc";
+        let pipeline = Pipeline::parse(text, 0).unwrap();
+        let Compound::Loop(lists) = Compound::parse(pipeline.compound(0, text).unwrap()).unwrap()
+            else { panic!("expected loop stage"); };
+        assert!(lists.until);
+        assert_eq!(lists.condition.trim_ascii(), b"test '';");
+        assert_eq!(lists.body.trim_ascii(), b"if :; then cat 'done'; fi");
+        assert_eq!(pipeline.input(0), Some(b"input".as_slice()));
+        assert!(Pipeline::parse(b"'while' do done", 0).is_ok());
+        assert_eq!(parse_list(b"while :\ndo\npwd").err(), Some(Error::Incomplete));
+        assert_eq!(parse_list(b"until :; do done").err(), Some(Error::Syntax));
+        assert_eq!(parse_list(b"while : &&\ndo pwd; done").err(), Some(Error::Syntax));
+        assert_eq!(parse_list(b"while :; do if :; then pwd; done").err(), Some(Error::Syntax));
     }
 
     #[test]

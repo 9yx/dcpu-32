@@ -1,9 +1,10 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
+use core::sync::atomic::{AtomicBool, Ordering};
 use super::directory::{self, Directories};
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::redirection::{self, SavedDescriptors};
-use super::{syntax::{CommandList, IfBranches, Link, MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
+use super::{syntax::{CommandList, Compound, Link, LoopLists, MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
@@ -13,6 +14,7 @@ use dcpu32_user::{
 
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
 const NAME: &[u8] = b"sh";
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 type Pipe = (i32, i32);
 
 enum Work<'a> {
@@ -25,6 +27,8 @@ enum Flow {
     Continue,
     NextLine,
     Exit,
+    Break(u8),
+    Repeat(u8),
 }
 
 enum CommandInput<'a> {
@@ -67,6 +71,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         jobs: Jobs::new(),
         last_background: None,
         job_subshell: false,
+        loop_depth: 0,
     };
     let mut args = start.operands();
     let status = match args.next() {
@@ -90,7 +95,11 @@ pub fn run(start: &Startup<'_>) -> i32 {
     i32::from(status)
 }
 
-extern "C" fn interrupt_prompt(_: i32) {}
+extern "C" fn interrupt_prompt(signal: i32) {
+    if signal == SIGINT {
+        INTERRUPTED.store(true, Ordering::Relaxed);
+    }
+}
 
 fn usage() -> i32 {
     diagnostic(NAME, b"", b"usage: sh [-i|-s] | sh file | sh -c command");
@@ -107,6 +116,7 @@ struct Shell<'a> {
     jobs: Jobs,
     last_background: Option<i32>,
     job_subshell: bool,
+    loop_depth: u8,
 }
 
 impl Shell<'_> {
@@ -160,6 +170,7 @@ impl Shell<'_> {
             .unwrap_or(b"> ");
         'command: loop {
             if prompt {
+                INTERRUPTED.store(false, Ordering::Relaxed);
                 foreground::notify(&mut self.jobs);
                 let _ = write_all(2, b"$ ");
             }
@@ -178,6 +189,7 @@ impl Shell<'_> {
                             None => overflow = true,
                         },
                         Err(EINTR) if prompt => {
+                            INTERRUPTED.store(false, Ordering::Relaxed);
                             self.status = 128 + SIGINT as u8;
                             let _ = write_all(2, b"\n");
                             continue 'command;
@@ -188,6 +200,10 @@ impl Shell<'_> {
                         }
                     }
                 };
+                if prompt && self.interrupted() {
+                    let _ = write_all(2, b"\n");
+                    continue 'command;
+                }
                 let result = if overflow {
                     Err(Error::Limit)
                 } else {
@@ -270,8 +286,16 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn run_if(&mut self, source: &[u8], interactive: bool) -> Result<Flow, Error> {
-        let mut branches = IfBranches::new(source);
+    fn run_compound(&mut self, source: &[u8], interactive: bool) -> Result<Flow, Error> {
+        let mut branches = match Compound::parse(source)? {
+            Compound::If(branches) => branches,
+            Compound::Loop(lists) => {
+                self.loop_depth += 1;
+                let result = self.run_loop(lists, interactive);
+                self.loop_depth -= 1;
+                return result;
+            }
+        };
         while let Some(branch) = branches.next()? {
             if let Some(condition) = branch.condition {
                 let flow = self.run_list(condition, interactive)?;
@@ -285,6 +309,45 @@ impl Shell<'_> {
             return self.run_list(branch.consequent, interactive);
         }
         self.status = 0;
+        Ok(Flow::Continue)
+    }
+
+    fn interrupted(&mut self) -> bool {
+        if !INTERRUPTED.load(Ordering::Relaxed) {
+            return false;
+        }
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        self.status = 128 + SIGINT as u8;
+        true
+    }
+
+    #[inline(never)]
+    fn run_loop(&mut self, lists: LoopLists<'_>, interactive: bool) -> Result<Flow, Error> {
+        let mut last_body_status = 0;
+        loop {
+            if interactive && self.interrupted() {
+                return Ok(Flow::NextLine);
+            }
+            let mut flow = self.run_list(lists.condition, interactive)?;
+            if interactive && self.interrupted() {
+                return Ok(Flow::NextLine);
+            }
+            if flow == Flow::Continue {
+                if (self.status == 0) == lists.until {
+                    break;
+                }
+                flow = self.run_list(lists.body, interactive)?;
+                last_body_status = self.status;
+            }
+            match flow {
+                Flow::Continue | Flow::Repeat(1) => (),
+                Flow::Break(1) => break,
+                Flow::Break(count) => return Ok(Flow::Break(count - 1)),
+                Flow::Repeat(count) => return Ok(Flow::Repeat(count - 1)),
+                interrupted => return Ok(interrupted),
+            }
+        }
+        self.status = last_body_status;
         Ok(Flow::Continue)
     }
 
@@ -307,7 +370,11 @@ impl Shell<'_> {
     fn run_clause(&mut self, command: &[u8], background: bool, interactive: bool) -> Result<Flow, Error> {
         let mut pipeline = Pipeline::empty();
         pipeline.load_single(command, self.status, self.last_background)?;
-        Ok(self.execute(&pipeline, command, background, interactive))
+        let flow = self.execute(&pipeline, command, background, interactive);
+        if interactive && self.loop_depth != 0 && self.interrupted() {
+            return Ok(Flow::NextLine);
+        }
+        Ok(flow)
     }
 
     fn parse_error(&mut self, error: Error, interactive: bool) -> bool {
@@ -339,15 +406,12 @@ impl Shell<'_> {
                     let terminal = original.map(|tty| tty.with_descriptor(|fd| saved.original(fd)));
                     if let Some(source) = compound {
                         self.terminal = terminal;
-                        flow = self.run_if(source, interactive).unwrap_or_else(|error| {
+                        flow = self.run_compound(source, interactive).unwrap_or_else(|error| {
                             if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine }
                         });
                         self.terminal = original;
                     } else if let Some(name) = builtin {
-                        self.status = self.builtin(name, args, terminal);
-                        if name == b"exit" {
-                            flow = Flow::Exit;
-                        }
+                        flow = self.builtin(name, args, terminal);
                     }
                 } else {
                     self.status = 1;
@@ -363,9 +427,14 @@ impl Shell<'_> {
                 return flow;
             }
         }
-        let (status, stopped) = self.launch(Work::Pipeline(pipeline), line, background, interactive);
+        let (status, interrupted) = self.launch(Work::Pipeline(pipeline), line, background, interactive);
         self.status = status;
-        if stopped { Flow::NextLine } else { Flow::Continue }
+        if interrupted {
+            INTERRUPTED.store(false, Ordering::Relaxed);
+            Flow::NextLine
+        } else {
+            Flow::Continue
+        }
     }
 
     fn builtin<'a>(
@@ -373,19 +442,47 @@ impl Shell<'_> {
         name: &[u8],
         args: impl Iterator<Item = &'a [u8]>,
         terminal: Option<Terminal>,
-    ) -> u8 {
-        match name {
+    ) -> Flow {
+        self.status = match name {
             b"cd" => self.directories.cd(args, self.env),
             b"pwd" => directory::pwd(args),
             b":" => 0,
             b"test" | b"[" => crate::test_command::run(name, args),
             b"exit" => exit_status(args, self.status),
+            b"break" | b"continue" => return self.loop_control(name, args),
             b"set" => self.set_option(args),
             b"jobs" => foreground::list(&mut self.jobs, args),
-            b"fg" => foreground::resume(&mut self.jobs, terminal, args),
+            b"fg" => {
+                let (status, interrupted) = foreground::resume(&mut self.jobs, terminal, args);
+                self.status = status;
+                return if interrupted { Flow::NextLine } else { Flow::Continue };
+            }
             b"bg" => foreground::resume_background(&mut self.jobs, terminal, args, &mut self.last_background),
             b"wait" => super::wait::run(&mut self.jobs, args),
             _ => unreachable!(),
+        };
+        if name == b"exit" { Flow::Exit } else { Flow::Continue }
+    }
+
+    fn loop_control<'a>(&mut self, name: &[u8], mut args: impl Iterator<Item = &'a [u8]>) -> Flow {
+        let operand = args.next().unwrap_or(b"1");
+        let digits = operand.strip_prefix(b"+").unwrap_or(operand);
+        let count = digits.iter().try_fold(0u8, |count, &digit| {
+            digit.is_ascii_digit().then(|| count.saturating_mul(10).saturating_add(digit - b'0'))
+        });
+        let Some(count) = count.filter(|&count| count != 0 && args.next().is_none()) else {
+            diagnostic(name, operand, b"expected one positive loop count");
+            self.status = 2;
+            return Flow::Continue;
+        };
+        self.status = 0;
+        let count = count.min(self.loop_depth);
+        if count == 0 {
+            Flow::Continue
+        } else if name == b"break" {
+            Flow::Break(count)
+        } else {
+            Flow::Repeat(count)
         }
     }
 
@@ -553,7 +650,7 @@ impl Shell<'_> {
         } else {
             status
         };
-        (code, false)
+        (code, launch_interrupted)
     }
 
     #[inline(never)]
@@ -571,6 +668,7 @@ impl Shell<'_> {
 
     fn enter_job_subshell(&mut self) {
         self.job_subshell |= self.terminal.take().is_some();
+        self.loop_depth = 0;
         self.jobs.clear();
     }
 
@@ -593,7 +691,7 @@ impl Shell<'_> {
         }
         if let Some(source) = pipeline.compound(stage, line) {
             self.enter_job_subshell();
-            if let Err(error) = self.run_if(source, false) {
+            if let Err(error) = self.run_compound(source, false) {
                 self.parse_error(error, false);
             }
             exit(i32::from(self.status));
@@ -606,7 +704,9 @@ impl Shell<'_> {
             if matches!(command, b"jobs" | b"wait") {
                 self.jobs.clear();
             }
-            exit(i32::from(self.builtin(command, args, None)));
+            self.loop_depth = 0;
+            self.builtin(command, args, None);
+            exit(i32::from(self.status));
         }
         let mut argv = [&b""[..]; MAX_ARGS];
         let len = 1 + args.len();
@@ -692,7 +792,7 @@ fn is_builtin(name: &[u8]) -> bool {
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {
-    matches!(name, b":" | b"exit" | b"set")
+    matches!(name, b":" | b"exit" | b"set" | b"break" | b"continue")
 }
 
 fn exit_status<'a>(mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {

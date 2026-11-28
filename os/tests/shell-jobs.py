@@ -286,6 +286,33 @@ def conditional_input(master):
     assert b"\r\n/\r\n$ " in redirected, redirected
 
 
+def loop_input(master):
+    os.write(master, b"until test ''\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"do pwd; break\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"done\n")
+    selected = prompt(master)
+    assert b"\r\n/\r\n$ " in selected, selected
+
+    command = b"while :; do :; done"
+    os.write(master, command + b"\n")
+    receive(master, lambda data: command + b"\r\n" in data)
+    assert not select.select([master], [], [], 0.03)[0]
+    os.write(master, b"\x03")
+    prompt(master)
+    assert b"status=130" in command_at_prompt(master, b"job-probe $?")
+
+    os.write(master, b"while :; do job-probe; done\n")
+    receive(master, lambda data: group_report.search(data))
+    os.write(master, b"\x03")
+    prompt(master)
+    assert b"status=130" in command_at_prompt(master, b"job-probe $?")
+
+    completed = command_at_prompt(master, b"while :; do sh -c 'exit 130'; test $? -eq 130 && pwd; break; done")
+    assert b"\r\n/\r\n$ " in completed, completed
+
+
 def background_script_input(master):
     os.write(master, b"sh -s\n")
     receive(master, lambda data: b"sh -s\r\n" in data)
@@ -335,6 +362,7 @@ def run(image, archive, check_fork_failure):
                 command_lists(master)
                 multiline_input(master)
                 conditional_input(master)
+                loop_input(master)
                 background_script_input(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
@@ -403,4 +431,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input and if passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input, if and loop interruption passed")
