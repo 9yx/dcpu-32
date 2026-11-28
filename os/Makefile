@@ -66,6 +66,7 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	python3 tests/foreground.py "$(EMU)" "$(OUT)/foreground.bin" "$(OUT)/shell.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/foreground-probe" "$(BINS)/posix-server-9p" "$(OUT)/foreground-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/foreground.py "$(EMU)" "$(OUT)/foreground-9p.bin" "$(OUT)/shell-9p.bin"
+	python3 tests/shell-jobs.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/file-probe" "$(BINS)/posix-server" "$(OUT)/file-io.bin"
 	python3 tests/file-io.py "$(EMU)" "$(OUT)/file-io.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/file-probe" "$(BINS)/posix-server-9p" "$(OUT)/file-io-9p.bin" --archive "$(BINS)/archive-server"

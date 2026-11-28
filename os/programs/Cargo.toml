@@ -29,6 +29,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "job-probe"
+test = false
+bench = false
+
+[[bin]]
 name = "programs-probe"
 test = false
 bench = false

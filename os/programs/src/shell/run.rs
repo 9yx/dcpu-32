@@ -1,5 +1,6 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
 use super::directory::{self, Directories};
+use super::foreground::{Launch, Terminal};
 use super::redirection::{self, SavedDescriptors};
 use super::{syntax::{MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, write_all}, startup::Startup};
@@ -30,6 +31,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         env: &env[..len], path: path.unwrap_or(&DEFAULT_PATH[5..]), status: 0,
         directories: Directories::new(),
         noclobber: false,
+        terminal: None,
     };
     let mut args = start.operands();
     let status = match args.next() {
@@ -65,6 +67,7 @@ struct Shell<'a> {
     status: u8,
     directories: Directories,
     noclobber: bool,
+    terminal: Option<Terminal>,
 }
 
 impl Shell<'_> {
@@ -103,8 +106,11 @@ impl Shell<'_> {
     fn stream(&mut self, fd: i32, prompt: bool) -> u8 {
         let mut line = [0; MAX_LINE];
         let mut byte = [0];
-        if prompt && sigaction(SIGINT, Some(SigAction::handler(interrupt_prompt, 0, 0))).is_err() {
-            return 1;
+        if prompt {
+            if sigaction(SIGINT, Some(SigAction::handler(interrupt_prompt, 0, 0))).is_err() {
+                return 1;
+            }
+            self.terminal = Terminal::owned_by_shell(fd);
         }
         'command: loop {
             if prompt {
@@ -231,6 +237,14 @@ impl Shell<'_> {
             }
         }
         let pipes = &endpoints[..n - 1];
+        let mut launch = match self.terminal.map(Launch::new).transpose() {
+            Ok(launch) => launch,
+            Err(_) => {
+                close_pipes(pipes, false, false);
+                diagnostic(NAME, b"", b"cannot prepare foreground job");
+                return 1;
+            }
+        };
         let mut pids = [0; MAX_STAGES];
         let mut failed = false;
         // Start consumers first. If a later fork fails, closing the parent's
@@ -241,9 +255,19 @@ impl Shell<'_> {
                     if interactive && sigaction(SIGINT, Some(SigAction::DEFAULT)).is_err() {
                         exit(1);
                     }
+                    if launch.as_ref().is_some_and(|launch| !launch.wait_in_child()) {
+                        exit(1);
+                    }
                     self.child(pipeline, pipes, stage);
                 }
-                Ok(pid) => pids[stage] = pid,
+                Ok(pid) => {
+                    pids[stage] = pid;
+                    if launch.as_mut().is_some_and(|launch| launch.join(pid).is_err()) {
+                        diagnostic(NAME, b"", b"cannot group process");
+                        failed = true;
+                        break;
+                    }
+                }
                 Err(_) => {
                     diagnostic(NAME, b"", b"cannot create process");
                     failed = true;
@@ -252,6 +276,19 @@ impl Shell<'_> {
             }
         }
         close_pipes(pipes, false, false);
+        let mut launch_interrupted = false;
+        if let Some(launch) = &mut launch {
+            if !failed {
+                if let Err(errno) = launch.release(n) {
+                    launch_interrupted = errno == EINTR;
+                    if !launch_interrupted {
+                        diagnostic(NAME, b"", b"cannot start foreground job");
+                    }
+                    failed = true;
+                }
+            }
+            launch.close_gate();
+        }
         let mut status = 1;
         for (i, &pid) in pids[..n].iter().enumerate() {
             if pid == 0 {
@@ -267,7 +304,19 @@ impl Shell<'_> {
                 break;
             }
         }
-        if failed { 1 } else { status }
+        if let Some(launch) = launch {
+            if launch.reclaim_terminal().is_err() {
+                diagnostic(NAME, b"", b"cannot reclaim terminal");
+                return 1;
+            }
+        }
+        if launch_interrupted {
+            128 + SIGINT as u8
+        } else if failed {
+            1
+        } else {
+            status
+        }
     }
 
     fn child(&mut self, pipeline: &Pipeline, pipes: &[Pipe], stage: usize) -> ! {
