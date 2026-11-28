@@ -1,0 +1,9 @@
+[package]
+name = "dcpu32-application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "DCPU-32 execution and process boot use cases"
+
+[dependencies]
+dcpu32-domain.workspace = true

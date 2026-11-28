@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = ["crates/domain", "crates/application", "crates/adapters", "tools/dcpu32-rust"]
+default-members = [".", "crates/domain", "crates/application", "crates/adapters", "tools/dcpu32-rust"]
+exclude = ["guest"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+
+[workspace.dependencies]
+dcpu32-domain = { path = "crates/domain" }
+dcpu32-application = { path = "crates/application" }
+dcpu32-adapters = { path = "crates/adapters" }
+
+[package]
+name = "dcpu32"
+default-run = "dcpu32"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "DCPU-32 emulator, assembler and virtual platform"
+
+[dependencies]
+dcpu32-domain.workspace = true
+dcpu32-application.workspace = true
+dcpu32-adapters.workspace = true
+
+[profile.release]
+lto = "thin"
+
+[[bench]]
+name = "performance"
+harness = false
+path = "benches/performance.rs"

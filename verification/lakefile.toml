@@ -1,0 +1,10 @@
+name = "dcpu32"
+version = "1.0.0"
+defaultTargets = ["trace", "Dcpu"]
+
+[[lean_lib]]
+name = "Dcpu"
+
+[[lean_exe]]
+name = "trace"
+root = "Trace"
