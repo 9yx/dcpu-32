@@ -25,12 +25,20 @@ trap 'rm -rf "$tmp"' EXIT
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <time.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
 _Static_assert(sizeof(time_t) == 8 && sizeof(struct timespec) == 16, "stat timestamps");
 _Static_assert(sizeof(struct stat) == 104 &&
                __builtin_offsetof(struct stat, st_size) == 32 &&
                __builtin_offsetof(struct stat, st_mtim) == 72, "stat ABI");
+int check_clock(struct timespec *time) {
+    const struct timespec duration = {0, 5000};
+    return clock_getres(CLOCK_MONOTONIC, 0) == 0 &&
+           clock_gettime(CLOCK_MONOTONIC, time) == 0 &&
+           clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, time, 0) == 0 &&
+           nanosleep(&duration, 0) == 0;
+}
 int check_stat(const char *path, int fd, struct stat *info) {
     return stat(path, info) == 0 && S_ISREG(info->st_mode) && fstat(fd, info) == 0;
 }

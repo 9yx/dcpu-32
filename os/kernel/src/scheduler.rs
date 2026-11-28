@@ -13,6 +13,7 @@ use dcpu32_os_abi::{
     SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
+mod clock;
 mod process;
 mod signal;
 use process::{JobChange, Membership, WaitTarget};
@@ -81,6 +82,7 @@ enum State {
     DeferredReply,
     WaitingForUart,
     WaitingChild(WaitTarget, u32),
+    Sleeping,
     ForkPending,
     Zombie(u32),
     Dead,
@@ -197,6 +199,10 @@ pub struct Kernel {
     exited: [u32; MAX_TASKS],
     deferred_interrupts: u32,
     foreground_group: u32,
+    sleeping: u32,
+    sleep_remaining: [u64; MAX_TASKS],
+    clock_raw: u64,
+    clock_elapsed: u64,
     tty_recheck: bool,
     // The POSIX task can wait for the archive while it owns an app's call.
     reply_owner: [Option<usize>; MAX_TASKS],
@@ -214,6 +220,10 @@ impl Kernel {
             exited: [0; MAX_TASKS],
             deferred_interrupts: 0,
             foreground_group: 1,
+            sleeping: 0,
+            sleep_remaining: [0; MAX_TASKS],
+            clock_raw: 0,
+            clock_elapsed: 0,
             tty_recheck: false,
             reply_owner: [None; MAX_TASKS],
             archive: false,
@@ -790,6 +800,10 @@ impl Kernel {
             (op @ (COPY_TO_CALLER | COPY_FROM_CALLER), server) if self.is_service(server) => {
                 self.copy_client_buffer(op == COPY_TO_CALLER, transfer)
             }
+            (dcpu32_os_abi::CLOCK_MONOTONIC_US, caller) => self.clock_reply(caller),
+            (dcpu32_os_abi::CLOCK_SLEEP_US, caller) if !self.is_service(caller) => {
+                self.sleep(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
+            }
             (WAITPID, caller) if !self.is_service(caller) => self.waitpid(frame.regs[A] as i32, frame.regs[B]),
             (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if !self.is_service(caller) => {
                 self.process_call(op, frame.regs[A], frame.regs[B]);
@@ -838,6 +852,31 @@ mod tests {
             [0x5000, 0x400000, 0xa000],
         ], archive);
         kernel
+    }
+
+    #[test]
+    fn timed_waits_use_the_earliest_deadline_across_counter_wrap() {
+        use dcpu32_os_abi::{CLOCK_MONOTONIC_US, CLOCK_SLEEP_US};
+        let mut kernel = boot_four();
+        kernel.sample_clock(u64::MAX - 5);
+        run(&mut kernel, CLIENT, CLOCK_MONOTONIC_US, 0, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [u32::MAX - 5, u32::MAX, 0, 0]);
+
+        run(&mut kernel, CLIENT, CLOCK_SLEEP_US, 1, [0, 0, 0, 0]);
+        assert!(kernel.tasks[CLIENT].runnable());
+        run(&mut kernel, CLIENT, CLOCK_SLEEP_US, 0, [10, 0, 0, 0]);
+        run(&mut kernel, 2, CLOCK_SLEEP_US, 0, [20, 0, 0, 0]);
+        assert_eq!(kernel.timer_delay(), 10);
+        kernel.sample_clock(3);
+        assert_eq!(kernel.timer_delay(), 1);
+        assert!(!kernel.tasks[CLIENT].runnable());
+        kernel.sample_clock(4);
+        assert_eq!(kernel.timer_delay(), 10);
+        assert!(kernel.tasks[CLIENT].runnable());
+        assert!(!kernel.tasks[2].runnable());
+        kernel.sample_clock(14);
+        assert!(kernel.tasks[2].runnable());
+        assert!(!kernel.sleeping());
     }
 
     #[test]

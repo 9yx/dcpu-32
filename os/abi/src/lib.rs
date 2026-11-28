@@ -49,6 +49,11 @@ pub const TTY_INTERRUPT: u32 = 30;
 pub const TTY_READERS: u32 = 31;
 /// POSIX server only. A identifies the current caller and B selects SIGTTIN or SIGTTOU.
 pub const TTY_ACCESS: u32 = 32;
+/// Get elapsed microseconds in B (low) and C (high).
+pub const CLOCK_MONOTONIC_US: u32 = 33;
+/// A is 0 for a delay or 1 for an absolute deadline. B/C hold microseconds.
+/// EINTR replies carry the unexpired delay in C/X.
+pub const CLOCK_SLEEP_US: u32 = 34;
 pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;

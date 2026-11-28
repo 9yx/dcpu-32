@@ -4,6 +4,52 @@
 .type _start,@function
 _start:
     ADDI SP, SP, -464
+    LI A, 1 ; CLOCK_MONOTONIC
+    SET B, ZERO
+    CALL clock_getres
+    BNE A, ZERO, fail
+    LI A, 1
+    ADDI B, SP, 80
+    CALL clock_getres
+    BNE A, ZERO, fail
+    LDW A, [SP+80]
+    BNE A, ZERO, fail
+    LDW A, [SP+84]
+    BNE A, ZERO, fail
+    LDW A, [SP+88]
+    LI B, 1000
+    BNE A, B, fail
+    LI A, 1
+    ADDI B, SP, 80
+    CALL clock_gettime
+    BNE A, ZERO, fail
+    STW ZERO, [SP+80]
+    STW ZERO, [SP+84]
+    STW ZERO, [SP+88]
+    ADDI A, SP, 80
+    SET B, ZERO
+    CALL nanosleep
+    BNE A, ZERO, fail
+    LI A, 1
+    LI B, 1 ; TIMER_ABSTIME
+    ADDI C, SP, 80
+    SET X, ZERO
+    CALL clock_nanosleep
+    BNE A, ZERO, fail
+    CALL __dcpu_errno_location
+    LI B, 6
+    STW B, [A]
+    LI A, 1
+    LI B, 2 ; invalid flags
+    ADDI C, SP, 80
+    SET X, ZERO
+    CALL clock_nanosleep
+    LI B, 22 ; EINVAL
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 6
+    BNE A, B, fail
     CALL getpid
     LI B, 1
     BNE A, B, fail

@@ -869,3 +869,74 @@ pub unsafe extern "C" fn wait(status: *mut c_int) -> c_int {
 pub extern "C" fn _exit(status: c_int) -> ! {
     crate::exit(status)
 }
+
+/// # Safety
+/// A non-null result points to writable timespec storage.
+#[no_mangle]
+pub unsafe extern "C" fn clock_getres(clock: c_int, result: *mut crate::stat::Timespec) -> c_int {
+    match crate::time::clock_getres(clock) {
+        Ok(value) => {
+            if !result.is_null() {
+                unsafe { result.write(value) };
+            }
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// The result points to writable timespec storage.
+#[no_mangle]
+pub unsafe extern "C" fn clock_gettime(clock: c_int, result: *mut crate::stat::Timespec) -> c_int {
+    if result.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::time::clock_gettime(clock) {
+        Ok(value) => {
+            unsafe { result.write(value) };
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+unsafe fn sleep_timespec(
+    clock: c_int, flags: u32, request: *const crate::stat::Timespec, remaining: *mut crate::stat::Timespec,
+) -> Result<(), u32> {
+    if request.is_null() {
+        return Err(EFAULT as u32);
+    }
+    // Read the public fields before writing to a possibly aliased output.
+    let request = unsafe {
+        crate::stat::Timespec::new(
+            ptr::addr_of!((*request).tv_sec).read(),
+            ptr::addr_of!((*request).tv_nsec).read(),
+        )
+    };
+    let mut left = crate::stat::Timespec::default();
+    let result = crate::time::clock_nanosleep(clock, flags, request, Some(&mut left));
+    if result == Err(crate::EINTR) && flags == 0 && !remaining.is_null() {
+        unsafe { remaining.write(left) };
+    }
+    result
+}
+
+/// # Safety
+/// Request points to a readable timespec. Remaining may point to writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn nanosleep(request: *const crate::stat::Timespec, remaining: *mut crate::stat::Timespec) -> c_int {
+    match unsafe { sleep_timespec(crate::time::CLOCK_MONOTONIC, 0, request, remaining) } {
+        Ok(()) => 0,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// Request points to a readable timespec. Remaining may point to writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn clock_nanosleep(
+    clock: c_int, flags: c_int, request: *const crate::stat::Timespec, remaining: *mut crate::stat::Timespec,
+) -> c_int {
+    unsafe { sleep_timespec(clock, flags as u32, request, remaining) }.err().unwrap_or(0) as c_int
+}

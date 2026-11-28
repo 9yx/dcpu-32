@@ -81,9 +81,9 @@ dispatch:
     ERET
 idle:
     ; WFI wakes on a pending board interrupt even with STATUS.IE clear.
-    LI X, 0xffff0000
-    LDW A,[X+12]
-    ANDI A,A,2
+    ADDI SP,SP,-16
+    CALL kernel_can_wait
+    ADDI SP,SP,16
     BEQ A,ZERO,stop
     WFI
     ADDI SP,SP,-16

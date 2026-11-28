@@ -46,10 +46,16 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
 pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     let frame = unsafe { ptr::read(saved) };
+    let sleep_call = cause == 1 && frame.sleep_call();
     let waiting = kernel.waiting_for_uart();
-    if cause == interrupts::EXTERNAL_IRQ {
-        interrupts::service(kernel);
-    }
+    let timer_irq = if cause == interrupts::EXTERNAL_IRQ {
+        interrupts::service(kernel)
+    } else {
+        if kernel.sleeping() || (cause == 1 && frame.clock_call()) {
+            kernel.sample_clock(interrupts::now());
+        }
+        false
+    };
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
     // A trap requests at most one memory operation. Neither borrow escapes it.
     kernel.trap(
@@ -59,6 +65,9 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
         |request| unsafe { (&mut *memory).prepare_exec(request) },
         |request| unsafe { (&*memory).copy_to_caller(request) },
     );
+    if timer_irq || (sleep_call && kernel.sleeping()) {
+        interrupts::arm(kernel.timer_delay());
+    }
     let selected = kernel.selected();
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
@@ -66,13 +75,21 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
     selected
 }
 
+#[no_mangle]
+pub extern "C" fn kernel_can_wait() -> u32 {
+    let kernel = unsafe { &*ptr::addr_of!(KERNEL) };
+    u32::from(kernel.can_wait())
+}
+
 /// Called after WFI with IE clear. There is no user frame to save.
 #[no_mangle]
 pub extern "C" fn kernel_wake() -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     let waiting = kernel.waiting_for_uart();
-    interrupts::service(kernel);
-    let selected = kernel.selected();
+    if interrupts::service(kernel) {
+        interrupts::arm(kernel.timer_delay());
+    }
+    let selected = kernel.select_after_idle();
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }

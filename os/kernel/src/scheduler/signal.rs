@@ -367,6 +367,7 @@ impl Kernel {
                     task.interrupted = InterruptedCall::Wait;
                     task.state = State::Ready;
                 }
+                State::Sleeping => self.interrupt_sleep(slot),
                 State::DeferredReply => self.deferred_interrupts |= 1 << slot,
                 _ => (),
             }

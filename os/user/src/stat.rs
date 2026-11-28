@@ -22,6 +22,10 @@ pub struct Timespec {
 }
 
 impl Timespec {
+    pub const fn new(seconds: i64, nanoseconds: i32) -> Self {
+        Self { tv_sec: seconds, tv_nsec: nanoseconds, reserved: 0 }
+    }
+
     pub(crate) fn seconds(value: i64) -> Self {
         Self {
             tv_sec: value,

@@ -58,6 +58,9 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$(OUT)/archive-failed.bin" --archive "$(BINS)/init"
 	python3 tests/archive-posix.py "$(EMU)" "$(OUT)/shell-9p.bin" "$(OUT)/archive-posix.bin" "$(OUT)/archive-failed.bin" "$(BINS)/cat"
 	python3 tests/preemption.py "$(EMU)" "$(OUT)/system.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/clock-probe" "$(BINS)/posix-server" "$(OUT)/clock.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/clock-probe" "$(BINS)/posix-server-9p" "$(OUT)/clock-9p.bin" --archive "$(BINS)/archive-server"
+	python3 tests/clock.py "$(EMU)" "$(OUT)/clock.bin" "$(OUT)/clock-9p.bin"
 	LLVM_CONFIG="$(LLVM_CONFIG)" GUEST_RUSTC="$(GUEST_RUSTC)" OUT="$(OUT)" user/tests/check-c-abi.sh
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/read-probe" "$(BINS)/posix-server" "$(OUT)/console-read.bin"
 	python3 tests/console-read.py "$(EMU)" "$(OUT)/console-read.bin"

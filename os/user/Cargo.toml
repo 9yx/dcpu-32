@@ -124,3 +124,9 @@ name = "pipe-probe"
 path = "src/bin/pipe-probe.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "clock-probe"
+path = "src/bin/clock-probe.rs"
+test = false
+bench = false

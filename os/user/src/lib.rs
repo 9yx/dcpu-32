@@ -57,6 +57,8 @@ const ENOTSUP: u32 = 95;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod client;
 #[cfg(target_arch = "dcpu32")]
+pub mod time;
+#[cfg(target_arch = "dcpu32")]
 mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
