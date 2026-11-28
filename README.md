@@ -75,6 +75,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [src](src) | Сборка CLI из конкретных адаптеров и публичный фасад библиотеки |
 | [tools/dcpu32-rust](tools/dcpu32-rust) | Сборка Cargo-проекта и генерация машинного кода DCPU-32 |
 | [guest](guest) | Отдельный Cargo workspace с SDK и приложением `hello` |
+| [os/gdi](os/gdi/src) | 32-битные контексты, графические объекты и растеризация GDI в гостевых приложениях |
 | [verification](verification/README.md) | Исполняемая модель Lean и доказанные свойства |
 
 Направление зависимостей проверяет Cargo. Контракты портов и порядок загрузки описаны в [архитектуре эмулятора](docs/architecture.md).

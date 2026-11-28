@@ -22,6 +22,10 @@ name = "dcpu32-domain"
 version = "0.1.0"
 
 [[package]]
+name = "dcpu32-gdi"
+version = "0.1.0"
+
+[[package]]
 name = "dcpu32-guest"
 version = "0.1.0"
 

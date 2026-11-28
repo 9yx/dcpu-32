@@ -30,6 +30,7 @@ check(root, host_packages)
 check(root / "os", {
     "dcpu32-os-abi": set(),
     "dcpu32-microkernel": {"dcpu32-os-abi"},
+    "dcpu32-gdi": set(),
     "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi"},
     "dcpu32-programs": {"dcpu32-guest", "dcpu32-user"},
     "os-image": {"dcpu32-adapters", "dcpu32-application", "dcpu32-os-abi"},
