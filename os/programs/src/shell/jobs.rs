@@ -2,7 +2,7 @@
 use super::{syntax::MAX_STAGES, MAX_LINE};
 use dcpu32_user::termios::Termios;
 
-const MAX_JOBS: usize = 8;
+pub(super) const MAX_JOBS: usize = 8;
 
 #[derive(Clone, Copy)]
 enum Stage {
@@ -15,6 +15,7 @@ pub(super) struct Job {
     pub group: i32,
     pub id: usize,
     pub modes: Option<Termios>,
+    pub notice: bool,
     pids: [i32; MAX_STAGES],
     stages: [Stage; MAX_STAGES],
     len: usize,
@@ -26,7 +27,7 @@ pub(super) struct Job {
 impl Job {
     pub(super) fn new(group: i32, pids: &[i32], command: &[u8]) -> Self {
         let mut job = Self {
-            group, id: 0, modes: None, pids: [0; MAX_STAGES],
+            group, id: 0, modes: None, notice: false, pids: [0; MAX_STAGES],
             stages: [Stage::Running; MAX_STAGES], len: pids.len(),
             command: [0; MAX_LINE], command_len: command.len(), order: 0,
         };
@@ -49,6 +50,10 @@ impl Job {
             code => Stage::Done(exit_status(code)),
         };
         true
+    }
+
+    pub(super) fn last_pid(&self) -> i32 {
+        self.pids[self.len - 1]
     }
 
     pub(super) fn running(&self) -> bool {
@@ -106,9 +111,12 @@ impl Jobs {
 
     pub(super) fn retain(&mut self, mut job: Job) -> usize {
         if job.id == 0 {
-            // Every retained job owns a live child. The kernel has eight task
-            // slots in total, including the shell and the POSIX server.
-            job.id = 1 + self.slots.iter().position(Option::is_none).unwrap();
+            // The kernel has eight task slots including the shell and service.
+            // A finished job can still occupy a slot if a notice failed.
+            job.id = 1 + self.slots.iter().position(Option::is_none)
+                .or_else(|| self.slots.iter().position(|slot| {
+                    slot.as_ref().is_some_and(|job| job.status().is_some())
+                })).unwrap();
         }
         self.order += 1;
         job.order = self.order;
@@ -125,12 +133,29 @@ impl Jobs {
     pub(super) fn record(&mut self, pid: i32, status: i32) {
         for slot in &mut self.slots {
             if let Some(job) = slot {
+                let was_running = job.running();
                 if job.record(pid, status) {
-                    if job.status().is_some() {
-                        *slot = None;
+                    let running = job.running();
+                    if was_running != running || job.status().is_some() {
+                        job.notice = true;
+                        if !running && job.stop_signal().is_some() {
+                            self.order += 1;
+                            job.order = self.order;
+                        }
                     }
                     break;
                 }
+            }
+        }
+    }
+
+    pub(super) fn reported(&mut self, id: usize) {
+        let slot = &mut self.slots[id - 1];
+        if let Some(job) = slot {
+            if job.status().is_some() {
+                *slot = None;
+            } else {
+                job.notice = false;
             }
         }
     }
@@ -140,7 +165,7 @@ impl Jobs {
     }
 
     pub(super) fn preferred(&self, except: Option<usize>) -> Option<usize> {
-        self.entries().filter(|job| Some(job.id) != except)
+        self.entries().filter(|job| Some(job.id) != except && job.status().is_none())
             .max_by_key(|job| (!job.running(), job.order))
             .map(|job| job.id)
     }

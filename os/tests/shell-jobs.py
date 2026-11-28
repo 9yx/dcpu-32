@@ -1,4 +1,4 @@
-"""Exercise the interactive shell's foreground pipeline through a live terminal."""
+"""Exercise foreground and background jobs through a live terminal."""
 import os
 from pathlib import Path
 import pty
@@ -92,6 +92,13 @@ def suspend_terminal_reader(master):
     assert b"status=147" in status, status
     listed = command_at_prompt(master, b"jobs")
     assert b"[1] + Stopped (SIGTSTP) " + command in listed, listed
+    group = command_at_prompt(master, b"jobs -p")
+    pid = re.search(rb"\r\n([1-9][0-9]*)\r\n\$ ", group)
+    assert pid, group
+    command_at_prompt(master, b"bg")
+    wait_for_job(master, b"Stopped (SIGTTIN) " + command)
+    background_pid = command_at_prompt(master, b"job-probe $!")
+    assert b"status=" + pid[1] + b"\r\n" in background_pid, background_pid
     os.write(master, b"fg\n")
     receive(master, lambda data: command + b"\r\n" in data)
     os.write(master, b"after\n")
@@ -100,6 +107,69 @@ def suspend_terminal_reader(master):
     prompt(master)
     status = command_at_prompt(master, b"job-probe $?")
     assert b"status=130" in status, status
+
+
+def wait_for_job(master, state):
+    for _ in range(8):
+        result = command_at_prompt(master, b"jobs")
+        if state in result:
+            return result
+    raise AssertionError(result)
+
+
+def background_jobs(master):
+    command = b"cat | cat"
+    started = command_at_prompt(master, command + b" &")
+    pid = re.search(rb"\[1\] ([1-9][0-9]*)\r\n", started)
+    assert pid, started
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=0" in status, status
+    reported_pid = command_at_prompt(master, b"job-probe $!")
+    assert b"status=" + pid[1] + b"\r\n" in reported_pid, reported_pid
+    wait_for_job(master, b"Stopped (SIGTTIN) " + command)
+
+    child_bg = command_at_prompt(master, b"bg %1 | cat")
+    assert b"job control requires the foreground shell" in child_bg, child_bg
+    resumed = command_at_prompt(master, b"bg")
+    assert b"[1] " + command + b"\r\n" in resumed, resumed
+    wait_for_job(master, b"Stopped (SIGTTIN) " + command)
+
+    os.write(master, b"fg %1\n")
+    receive(master, lambda data: command + b"\r\n" in data)
+    os.write(master, b"from foreground\n")
+    receive(master, lambda data: data.count(b"from foreground\r\n") == 2)
+    os.write(master, b"\x03")
+    prompt(master)
+
+    started = command_at_prompt(master, b"exit 37 &")
+    completion = b"Done(37) exit 37"
+    if completion not in started:
+        wait_for_job(master, completion)
+    assert completion not in command_at_prompt(master, b"jobs")
+    assert b"\r\n/\r\n" in command_at_prompt(master, b"pwd")
+
+    command = b"cat | exit 37"
+    started = command_at_prompt(master, command + b" &")
+    assert b"Done(37)" not in started, started
+    wait_for_job(master, b"Stopped (SIGTTIN) " + command)
+    os.write(master, b"fg\n")
+    receive(master, lambda data: command + b"\r\n" in data)
+    os.write(master, b"\x04")
+    prompt(master)
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=37" in status, status
+
+
+def background_script_input(master):
+    os.write(master, b"sh -s\n")
+    receive(master, lambda data: b"sh -s\r\n" in data)
+    os.write(master, b"cat &\n")
+    receive(master, lambda data: b"cat &\r\n" in data)
+    os.write(master, b"pwd\nexit 23\n")
+    finished = prompt(master)
+    assert b"\r\n/\r\n" in finished, finished
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=23" in status, status
 
 
 def run(image, archive, check_fork_failure):
@@ -134,6 +204,8 @@ def run(image, archive, check_fork_failure):
                 assert b"status=130" in status, status
                 stop_and_resume(master)
                 suspend_terminal_reader(master)
+                background_jobs(master)
+                background_script_input(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
             finally:
@@ -192,7 +264,7 @@ with tempfile.TemporaryDirectory() as tmp:
         directory.type = tarfile.DIRTYPE
         directory.mode = 0o755
         disk.addfile(directory)
-        for name in ("cat", "job-probe"):
+        for name in ("cat", "job-probe", "sh"):
             binary = Path(binaries) / name
             entry = disk.gettarinfo(binary, arcname=f"bin/{name}")
             entry.mode = 0o755
@@ -201,4 +273,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume and Ctrl+Z for a blocked pipeline passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines and bg passed")

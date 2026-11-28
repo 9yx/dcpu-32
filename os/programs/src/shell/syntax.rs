@@ -73,10 +73,17 @@ pub struct Pipeline {
     redirects: [RedirectWord; MAX_REDIRECTIONS],
     stages: [Stage; MAX_STAGES],
     len: usize,
+    background_end: Option<usize>,
 }
 
 impl Pipeline {
     pub fn parse(line: &[u8], status: u8) -> Result<Self, Error> {
+        Self::parse_with_background(line, status, None)
+    }
+
+    pub(super) fn parse_with_background(
+        line: &[u8], status: u8, last_background: Option<i32>,
+    ) -> Result<Self, Error> {
         if line.len() > MAX_LINE {
             return Err(Error::Limit);
         }
@@ -86,8 +93,9 @@ impl Pipeline {
             redirects: [RedirectWord::EMPTY; MAX_REDIRECTIONS],
             stages: [Stage::EMPTY; MAX_STAGES],
             len: 0,
+            background_end: None,
         };
-        let mut lexer = Lexer { line, at: 0, used: 0, status };
+        let mut lexer = Lexer { line, at: 0, used: 0, status, last_background };
         let mut args = 0;
         let mut stage = Stage::EMPTY;
         loop {
@@ -97,6 +105,7 @@ impl Pipeline {
                     args += 1;
                     stage.end = args;
                 }
+                Token::Absent => (),
                 Token::Redirect { fd, kind } => {
                     let Token::Word(operand) = lexer.next(&mut pipeline.text, false)? else {
                         return Err(Error::Syntax);
@@ -105,7 +114,7 @@ impl Pipeline {
                         RedirectWord { fd, kind, operand };
                     stage.end_redirect += 1;
                 }
-                token @ (Token::Pipe | Token::End) => {
+                token @ (Token::Pipe | Token::Background(_) | Token::End) => {
                     if stage.first == stage.end && stage.first_redirect == stage.end_redirect {
                         if matches!(token, Token::End) && pipeline.len == 0 {
                             break;
@@ -114,13 +123,23 @@ impl Pipeline {
                     }
                     *pipeline.stages.get_mut(pipeline.len).ok_or(Error::Limit)? = stage;
                     pipeline.len += 1;
-                    if matches!(token, Token::End) {
-                        break;
+                    match token {
+                        Token::End => break,
+                        Token::Background(end) => {
+                            let tail = line[lexer.at..].trim_ascii_start();
+                            if !tail.is_empty() && !tail.starts_with(b"#") {
+                                return Err(Error::Unsupported);
+                            }
+                            pipeline.background_end = Some(end);
+                            break;
+                        }
+                        _ => {
+                            stage = Stage {
+                                first: args, end: args,
+                                first_redirect: stage.end_redirect, end_redirect: stage.end_redirect,
+                            };
+                        }
                     }
-                    stage = Stage {
-                        first: args, end: args,
-                        first_redirect: stage.end_redirect, end_redirect: stage.end_redirect,
-                    };
                 }
             }
         }
@@ -133,6 +152,15 @@ impl Pipeline {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    pub fn is_background(&self) -> bool {
+        self.background_end.is_some()
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn command<'a>(&self, line: &'a [u8]) -> &'a [u8] {
+        line[..self.background_end.unwrap_or(line.len())].trim_ascii()
     }
 
     pub fn args(&self, index: usize) -> impl ExactSizeIterator<Item = &[u8]> {
@@ -173,7 +201,9 @@ pub(super) fn descriptor_number(word: &[u8]) -> Option<i32> {
 
 enum Token {
     Word(Word),
+    Absent,
     Pipe,
+    Background(usize),
     Redirect { fd: i32, kind: RedirectKind },
     End,
 }
@@ -183,6 +213,7 @@ struct Lexer<'a> {
     at: usize,
     used: usize,
     status: u8,
+    last_background: Option<i32>,
 }
 
 impl Lexer<'_> {
@@ -208,21 +239,33 @@ impl Lexer<'_> {
                 }
                 return Ok(Token::Pipe);
             }
+            Some(b'&') => {
+                let end = self.at;
+                self.at += 1;
+                if self.peek() == Some(b'&') {
+                    return Err(Error::Unsupported);
+                }
+                return Ok(Token::Background(end));
+            }
             Some(operator @ (b'<' | b'>')) => return self.redirect(operator, fd),
             _ => (),
         }
         let start = self.used;
         let mut quote = 0;
+        let mut quoted = false;
         while let Some(byte) = self.peek() {
             if byte == 0 {
                 return Err(Error::Syntax);
             }
-            if quote == 0 && matches!(byte, b' ' | b'\t' | b'|' | b'<' | b'>') {
+            if quote == 0 && matches!(byte, b' ' | b'\t' | b'|' | b'&' | b'<' | b'>') {
                 break;
             }
             self.at += 1;
             match byte {
-                b'\'' | b'"' if quote == 0 => quote = byte,
+                b'\'' | b'"' if quote == 0 => {
+                    quote = byte;
+                    quoted = true;
+                }
                 b'\'' | b'"' if quote == byte => quote = 0,
                 b'\\' if quote != b'\'' => {
                     let escaped = self.peek().ok_or(Error::Syntax)?;
@@ -237,20 +280,25 @@ impl Lexer<'_> {
                     }
                 }
                 b'$' if quote != b'\'' => {
-                    if self.peek() != Some(b'?') {
-                        return Err(Error::Unsupported);
-                    }
+                    let parameter = self.peek();
                     self.at += 1;
-                    self.expand_status(data)?;
+                    match parameter {
+                        Some(b'?') => self.expand_status(data)?,
+                        Some(b'!') => self.expand_background(data)?,
+                        _ => return Err(Error::Unsupported),
+                    }
                 }
                 b'`' if quote != b'\'' => return Err(Error::Unsupported),
-                b';' | b'&' | b'(' | b')' | b'*' | b'?' | b'['
+                b';' | b'(' | b')' | b'*' | b'?' | b'['
                     if quote == 0 => return Err(Error::Unsupported),
                 _ => self.push(data, byte)?,
             }
         }
         if quote != 0 {
             return Err(Error::Syntax);
+        }
+        if self.used == start && !quoted {
+            return Ok(Token::Absent);
         }
         Ok(Token::Word(Word { start, end: self.used }))
     }
@@ -282,6 +330,25 @@ impl Lexer<'_> {
     fn push(&mut self, data: &mut [u8], byte: u8) -> Result<(), Error> {
         *data.get_mut(self.used).ok_or(Error::Limit)? = byte;
         self.used += 1;
+        Ok(())
+    }
+
+    fn expand_background(&mut self, data: &mut [u8]) -> Result<(), Error> {
+        let Some(pid) = self.last_background else { return Ok(()); };
+        let mut pid = pid as u32;
+        let mut digits = [0; 10];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (pid % 10) as u8;
+            pid /= 10;
+            if pid == 0 {
+                break;
+            }
+        }
+        for &digit in &digits[start..] {
+            self.push(data, digit)?;
+        }
         Ok(())
     }
 
@@ -328,6 +395,21 @@ mod tests {
         assert_eq!(Pipeline::parse(b"a << b", 0).err(), Some(Error::Unsupported));
         assert_eq!(Pipeline::parse(b"a 10>file", 0).err(), Some(Error::Limit));
         assert!(Pipeline::parse(b"\t # comment", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn background_marker_is_unquoted_and_last_and_pid_expands_as_a_word() {
+        let command = br#"cat '&' "$!" | wc 2>&1& # later"#;
+        let parsed = Pipeline::parse_with_background(command, 0, Some(2_147_483_647)).unwrap();
+        assert!(parsed.is_background());
+        assert!(parsed.args(0).eq([b"cat".as_slice(), b"&", b"2147483647"]));
+        let absent = Pipeline::parse(br#"echo $! "$!" x$!"#, 0).unwrap();
+        assert!(absent.args(0).eq([b"echo".as_slice(), b"", b"x"]));
+        assert!(!Pipeline::parse(br#"echo \&"#, 0).unwrap().is_background());
+        assert_eq!(Pipeline::parse(b"&", 0).err(), Some(Error::Syntax));
+        assert_eq!(Pipeline::parse(b"a | &", 0).err(), Some(Error::Syntax));
+        assert_eq!(Pipeline::parse(b"a & b", 0).err(), Some(Error::Unsupported));
+        assert_eq!(Pipeline::parse(b"a&&b", 0).err(), Some(Error::Unsupported));
     }
 
     #[test]

@@ -4,11 +4,11 @@ use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::redirection::{self, SavedDescriptors};
 use super::{syntax::{MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
-use crate::{io::{diagnostic, write_all}, startup::Startup};
-use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU};
+use crate::{io::{diagnostic, number, write_all}, startup::Startup};
+use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
     close, dup2, execve, exit, fcntl, fork, open, pipe, read, tcgetattr, waitpid,
-    CWD_MAX, EACCES, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
+    CWD_MAX, EACCES, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX, WNOHANG,
 };
 
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
@@ -34,6 +34,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         noclobber: false,
         terminal: None,
         jobs: Jobs::new(),
+        last_background: None,
     };
     let mut args = start.operands();
     let status = match args.next() {
@@ -72,6 +73,7 @@ struct Shell<'a> {
     noclobber: bool,
     terminal: Option<Terminal>,
     jobs: Jobs,
+    last_background: Option<i32>,
 }
 
 impl Shell<'_> {
@@ -124,7 +126,7 @@ impl Shell<'_> {
         }
         'command: loop {
             if prompt {
-                foreground::refresh(&mut self.jobs);
+                foreground::notify(&mut self.jobs);
                 let _ = write_all(2, b"$ ");
             }
             let mut used = 0;
@@ -170,7 +172,12 @@ impl Shell<'_> {
 
     // True means the shell itself should exit.
     fn line(&mut self, line: &[u8], interactive: bool) -> bool {
-        let pipeline = match Pipeline::parse(line, self.status) {
+        if self.terminal.is_none() && self.last_background.is_some() {
+            // Non-job-control children have no job numbers. Reclaim exited
+            // slots between commands without waiting for live background work.
+            while let Ok((1.., _)) = waitpid(-1, WNOHANG) {}
+        }
+        let pipeline = match Pipeline::parse_with_background(line, self.status, self.last_background) {
             Ok(pipeline) => pipeline,
             Err(error) => {
                 let message = match error {
@@ -186,7 +193,7 @@ impl Shell<'_> {
         if pipeline.is_empty() {
             return false;
         }
-        if pipeline.len() == 1 {
+        if pipeline.len() == 1 && !pipeline.is_background() {
             let mut args = pipeline.args(0);
             if let Some(name) = args.next().filter(|name| is_builtin(name)) {
                 let mut saved = SavedDescriptors::new();
@@ -224,6 +231,7 @@ impl Shell<'_> {
             b"set" => self.set_option(args),
             b"jobs" => foreground::list(&mut self.jobs, args),
             b"fg" => foreground::resume(&mut self.jobs, terminal, args),
+            b"bg" => foreground::resume_background(&mut self.jobs, terminal, args, &mut self.last_background),
             _ => unreachable!(),
         }
     }
@@ -245,7 +253,9 @@ impl Shell<'_> {
     }
 
     fn pipeline(&mut self, pipeline: &Pipeline, line: &[u8], interactive: bool) -> u8 {
-        let foreground = match self.terminal.map(|tty| tty.modes().map(|modes| (tty, modes))).transpose() {
+        let background = pipeline.is_background();
+        let foreground_terminal = self.terminal.filter(|_| !background);
+        let foreground = match foreground_terminal.map(|tty| tty.modes().map(|modes| (tty, modes))).transpose() {
             Ok(foreground) => foreground,
             Err(_) => {
                 diagnostic(NAME, b"", b"cannot save shell terminal modes");
@@ -265,11 +275,13 @@ impl Shell<'_> {
             }
         }
         let pipes = &endpoints[..n - 1];
-        let mut launch = match self.terminal.map(Launch::new).transpose() {
+        let mut launch = match (self.terminal.is_some() || background)
+            .then(|| Launch::new(self.terminal)).transpose()
+        {
             Ok(launch) => launch,
             Err(_) => {
                 close_pipes(pipes, false, false);
-                diagnostic(NAME, b"", b"cannot prepare foreground job");
+                diagnostic(NAME, b"", b"cannot prepare pipeline");
                 return 1;
             }
         };
@@ -280,10 +292,16 @@ impl Shell<'_> {
         for stage in (0..n).rev() {
             match fork() {
                 Ok(0) => {
-                    if interactive && sigaction(SIGINT, Some(SigAction::DEFAULT)).is_err() {
+                    if background && self.terminal.is_none() {
+                        if [SIGINT, SIGQUIT].into_iter()
+                            .any(|signal| sigaction(signal, Some(SigAction::IGNORE)).is_err())
+                        {
+                            exit(1);
+                        }
+                    } else if interactive && sigaction(SIGINT, Some(SigAction::DEFAULT)).is_err() {
                         exit(1);
                     }
-                    if launch.is_some() && [SIGTSTP, SIGTTIN, SIGTTOU].into_iter()
+                    if self.terminal.is_some() && [SIGTSTP, SIGTTIN, SIGTTOU].into_iter()
                         .any(|signal| sigaction(signal, Some(SigAction::DEFAULT)).is_err())
                     {
                         exit(1);
@@ -312,18 +330,31 @@ impl Shell<'_> {
         let mut launch_interrupted = false;
         if let Some(launch) = &mut launch {
             if !failed {
-                if let Err(errno) = launch.release(n) {
+                if let Err(errno) = launch.release(n, !background) {
                     launch_interrupted = errno == EINTR;
                     if !launch_interrupted {
-                        diagnostic(NAME, b"", b"cannot start foreground job");
+                        diagnostic(NAME, b"", b"cannot start pipeline");
                     }
                     failed = true;
                 }
             }
             launch.close_gate();
         }
-        if let (Some((terminal, modes)), Some(launch)) = (foreground, &launch) {
-            if !failed {
+        if !failed {
+            if background {
+                let pid = pids[n - 1];
+                self.last_background = Some(pid);
+                if self.terminal.is_some() {
+                    let job = Job::new(launch.as_ref().unwrap().group(), &pids[..n], pipeline.command(line));
+                    foreground::announce(&mut self.jobs, job);
+                } else if interactive {
+                    let mut digits = [0; 20];
+                    let _ = write_all(2, number(pid as u64, &mut digits));
+                    let _ = write_all(2, b"\n");
+                }
+                return 0;
+            }
+            if let (Some((terminal, modes)), Some(launch)) = (foreground, &launch) {
                 let job = Job::new(launch.group(), &pids[..n], line);
                 return foreground::wait(&mut self.jobs, job, terminal, modes, false);
             }
@@ -366,6 +397,10 @@ impl Shell<'_> {
             exit(1);
         }
         close_pipes(pipes, input.is_some(), output.is_some());
+        if stage == 0 && pipeline.is_background() && self.terminal.is_none() && empty_input().is_err() {
+            diagnostic(NAME, b"", b"cannot replace background stdin");
+            exit(1);
+        }
         if redirection::apply(pipeline.redirections(stage), self.noclobber, |_| Ok(())).is_err() {
             exit(1);
         }
@@ -434,6 +469,19 @@ fn exec_error(path: &[u8], argv: &[&[u8]], env: &[&[u8]]) -> u32 {
     }
 }
 
+fn empty_input() -> Result<(), u32> {
+    // A pipe without writers gives a private end-of-file descriptor.
+    // Explicit pipeline redirections are installed after this default.
+    let (reader, writer) = pipe()?;
+    close(writer)?;
+    if reader != 0 {
+        let redirected = dup2(reader, 0);
+        let _ = close(reader);
+        redirected?;
+    }
+    Ok(())
+}
+
 fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
     for &(input, output) in pipes {
         for fd in [input, output] {
@@ -445,7 +493,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg") || is_special_builtin(name)
+    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg") || is_special_builtin(name)
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {

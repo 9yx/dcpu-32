@@ -93,6 +93,8 @@ exit $?
             ("script", b"cat 'data file' | :\nexit $?\n",
              b"shell status 0\n"),
             ("command", b"/sample\nexit $?", b"sh: /sample: cannot execute\nshell status 126\n"),
+            ("script", b"cat &\ncd /tmp &\nexit 42 &\npwd\nexit $?\n",
+             b"/\nshell status 0\n"),
             ("command", b"cat | | wc\nwc -l /sample",
              b"sh: syntax error\nshell status 2\n"),
             ("script", b"""
