@@ -39,6 +39,12 @@ pub(crate) unsafe fn call_buffer_words(
     call_result(reply)
 }
 
+pub(crate) fn call_vector(
+    grant: u32, operation: u32, fd: i32, table: u32, count: u32,
+) -> Result<Message, u32> {
+    call_result(invoke(grant, SERVER_PID, [operation, fd as u32, table, count]))
+}
+
 pub(crate) fn call_read_buffer(op: u32, arg: u32, bytes: &[u8]) -> Result<usize, u32> {
     let reply = invoke(
         CALL_READ_BUFFER, SERVER_PID, [op, arg, bytes.as_ptr() as u32, bytes.len() as u32],

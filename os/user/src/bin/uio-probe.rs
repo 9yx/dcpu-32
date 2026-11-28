@@ -1,0 +1,191 @@
+//! Run the POSIX vector paths over RAM and the mounted 9P export.
+#![no_std]
+#![no_main]
+
+use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, SERVER_PID};
+use dcpu32_user::{
+    close, dup, exit, fcntl, fork, lseek, open_mode, pipe, read, readv, unlink, waitpid, write, writev,
+    ffi, tcgetattr, tcsetattr, termios::{ECHO, TCSANOW}, uio::{IoVec, IOV_MAX}, EAGAIN, EBADF, F_SETFL, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC,
+    PIPE_BUF, SEEK_CUR, SEEK_SET,
+};
+
+dcpu32_user::entry!(run);
+
+const EINVAL: u32 = 22;
+const EFAULT: u32 = 14;
+const READ_VECTOR: u32 = 88;
+const WRITE_VECTOR: u32 = 89;
+const FIRST: usize = IO_BUFFER_MAX + 183;
+const SECOND: usize = IO_BUFFER_MAX + 91;
+const RECORD: usize = FIRST + SECOND;
+
+fn run() -> i32 {
+    assert_eq!(writev(1, &[]), Err(EINVAL));
+    assert_eq!(readv(0, &mut []), Err(EINVAL));
+    assert_eq!(writev(1, &[b"" as &[u8]; IOV_MAX + 1]), Err(EINVAL));
+    assert_eq!(writev(-1, &[b""]), Err(EBADF));
+    file_vectors();
+    pipe_vectors();
+    large_pipe_vector();
+    let mut terminal = tcgetattr(0).unwrap();
+    terminal.c_lflag &= !ECHO;
+    tcsetattr(0, TCSANOW, &terminal).unwrap();
+    let mut first = [0; 2];
+    let mut second = [0; 9];
+    assert_eq!(readv(0, &mut [&mut first, &mut second]), Ok(4));
+    assert_eq!(&first, b"ab");
+    assert_eq!(&second[..3], b"c\n\0");
+    assert_eq!(writev(1, &[b"uio", b"", b" ok\n"]), Ok(7));
+    0
+}
+
+fn record(fd: i32, letter: u8) {
+    let first = [letter; FIRST];
+    let second = [letter; SECOND];
+    assert_eq!(writev(fd, &[&first, b"", &second]), Ok(RECORD));
+}
+
+fn read_record(fd: i32) -> u8 {
+    let mut first = [0; SECOND];
+    let mut second = [0; FIRST];
+    assert_eq!(readv(fd, &mut [&mut first, &mut [], &mut second]), Ok(RECORD));
+    let byte = first[0];
+    assert!(matches!(byte, b'A' | b'B'));
+    assert!(first.iter().chain(&second).all(|&item| item == byte));
+    byte
+}
+
+fn file_vectors() {
+    let name = b"/tmp/vector-file";
+    let file = open_mode(name, O_CREAT | O_RDWR | O_TRUNC, 0o600).unwrap();
+    let alias = dup(file).unwrap();
+    let (start, flush) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(flush).unwrap();
+        assert_eq!(read(start, &mut [0]), Ok(1));
+        close(start).unwrap();
+        record(alias, b'B');
+        exit(0);
+    }
+    close(start).unwrap();
+    assert_eq!(write(flush, b"x"), Ok(1));
+    close(flush).unwrap();
+    record(file, b'A');
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok((2 * RECORD) as i64));
+
+    assert_eq!(lseek(file, 0, SEEK_SET), Ok(0));
+    let (observe, report) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(observe).unwrap();
+        assert_eq!(write(report, &[read_record(alias)]), Ok(1));
+        exit(0);
+    }
+    close(report).unwrap();
+    let local = read_record(file);
+    let mut remote = [0];
+    assert_eq!(read(observe, &mut remote), Ok(1));
+    assert_ne!(local, remote[0]);
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(readv(alias, &mut [&mut [0; 4], &mut [0; 1]]), Ok(0));
+    assert_eq!(writev(alias, &[b"", b""]), Ok(0));
+    assert_eq!(lseek(file, 0, SEEK_CUR), Ok((2 * RECORD) as i64));
+    close(observe).unwrap();
+
+    invalid_ranges(file);
+    close(alias).unwrap();
+    close(file).unwrap();
+    unlink(name).unwrap();
+}
+
+fn raw_vector(call: u32, op: u32, fd: i32, entries: &[[u32; 2]]) -> [u32; 4] {
+    unsafe {
+        dcpu32_guest::syscall(call, SERVER_PID, [op, fd as u32, entries.as_ptr() as u32, entries.len() as u32])
+    }.words
+}
+
+fn invalid_ranges(fd: i32) {
+    let mut initial = [0xa5; IO_BUFFER_MAX];
+    let ptr = initial.as_mut_ptr() as u32;
+    let inaccessible = 0xffff_f000;
+    let invalid = [[ptr, 2], [inaccessible, 1]];
+    assert_eq!(lseek(fd, 0, SEEK_SET), Ok(0));
+    assert_eq!(raw_vector(CALL_WRITE_VECTOR, READ_VECTOR, fd, &invalid)[0], EFAULT);
+    assert_eq!(initial[..2], [0xa5; 2]);
+    assert_eq!(raw_vector(CALL_READ_VECTOR, WRITE_VECTOR, fd, &invalid)[0], EFAULT);
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(0));
+
+    let overflow = [[ptr, i32::MAX as u32], [ptr, 1]];
+    assert_eq!(raw_vector(CALL_READ_VECTOR, WRITE_VECTOR, fd, &overflow)[0], EINVAL);
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(0));
+
+    let partial = [[ptr, IO_BUFFER_MAX as u32], [inaccessible, 1]];
+    let reply = raw_vector(CALL_WRITE_VECTOR, READ_VECTOR, fd, &partial);
+    assert_eq!(reply[..2], [0, IO_BUFFER_MAX as u32]);
+    assert!(matches!(initial[0], b'A' | b'B'));
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(IO_BUFFER_MAX as i64));
+
+    let mut byte = 0;
+    let vectors = [
+        IoVec { iov_base: (&mut byte as *mut u8).cast(), iov_len: 1 },
+        IoVec { iov_base: core::ptr::null_mut(), iov_len: 0 },
+    ];
+    assert_eq!(unsafe { ffi::readv(fd, vectors.as_ptr(), 2) }, 1);
+    assert_eq!(byte, initial[0]);
+    assert_eq!(unsafe { ffi::writev(fd, vectors.as_ptr(), 2) }, 1);
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(IO_BUFFER_MAX as i64 + 2));
+}
+
+fn pipe_vectors() {
+    let (reader, writer) = pipe().unwrap();
+    fcntl(writer, F_SETFL, O_NONBLOCK).unwrap();
+    let prefix = [b'p'; IO_BUFFER_MAX - PIPE_BUF + 1];
+    assert_eq!(write(writer, &prefix), Ok(prefix.len()));
+    let first = [b'a'; PIPE_BUF / 2];
+    let second = [b'b'; PIPE_BUF / 2];
+    assert_eq!(writev(writer, &[&first, &second]), Err(EAGAIN));
+    let mut head = [0; 491];
+    let mut tail = [0; IO_BUFFER_MAX];
+    assert_eq!(readv(reader, &mut [&mut head, &mut tail]), Ok(prefix.len()));
+    assert_eq!(head, [b'p'; 491]);
+    let count = prefix.len() - head.len();
+    assert!(tail[..count].iter().all(|&byte| byte == b'p'));
+    assert_eq!(tail[count], 0);
+    assert_eq!(writev(writer, &[&first, &second]), Ok(PIPE_BUF));
+    let mut a = [0; PIPE_BUF / 2];
+    let mut b = [0; PIPE_BUF / 2];
+    assert_eq!(readv(reader, &mut [&mut a, &mut b]), Ok(PIPE_BUF));
+    assert_eq!(a, first);
+    assert_eq!(b, second);
+    close(writer).unwrap();
+    close(reader).unwrap();
+}
+
+fn large_pipe_vector() {
+    let (reader, writer) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(writer).unwrap();
+        let mut first = [0; 223];
+        let mut second = [0; 504];
+        let mut consumed = 0;
+        loop {
+            let count = readv(reader, &mut [&mut first, &mut second]).unwrap();
+            if count == 0 {
+                break;
+            }
+            for &byte in first.iter().chain(&second).take(count) {
+                assert_eq!(byte, if consumed < FIRST { b'x' } else { b'y' });
+                consumed += 1;
+            }
+        }
+        assert_eq!(consumed, RECORD);
+        exit(0);
+    }
+    close(reader).unwrap();
+    assert_eq!(writev(writer, &[&[b'x'; FIRST], &[b'y'; SECOND]]), Ok(RECORD));
+    close(writer).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+}

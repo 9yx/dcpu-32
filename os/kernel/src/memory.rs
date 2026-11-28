@@ -3,9 +3,9 @@
 #[path = "exec.rs"]
 mod exec;
 
-use crate::scheduler::{BufferCopy, ExecImage, ExecRequest};
+use crate::scheduler::{BufferCopy, BufferOperation, ExecImage, ExecRequest, VectorCopy};
 use core::{ops::Range, ptr};
-use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, MAX_TASKS};
+use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_VECTOR_MAX, MAX_TASKS};
 
 const PAGE: u32 = 4096;
 const _: () = assert!(IO_BUFFER_MAX <= PAGE as usize);
@@ -67,39 +67,66 @@ impl ForkMemory {
         Ok(image)
     }
 
-    pub fn copy_to_caller(&self, request: BufferCopy) -> Result<(), u32> {
-        // The supervisor enters with interrupts disabled. The kernel owns both
-        // mappings and they remain stable until the entire transfer completes.
-        unsafe { self.copy_to_caller_in(0, request) }
+    pub fn copy_ipc(&self, operation: BufferOperation<'_>) -> Result<(), u32> {
+        // The kernel owns both mappings and dispatches no other task during a copy.
+        let ram = Ram { base: 0, limit: self.limit };
+        match operation {
+            BufferOperation::Copy(request) => unsafe { self.copy_to_caller_in(0, request) },
+            BufferOperation::Describe { root, address, spans } => {
+                if address == 0 {
+                    return Err(EFAULT);
+                }
+                let mut bytes = [0; IO_VECTOR_MAX * 8];
+                ram.copy_user(root, address, &mut bytes[..spans.len() * 8])?;
+                for (span, entry) in spans.iter_mut().zip(bytes.chunks_exact(8)) {
+                    span.address = u32::from_le_bytes(entry[..4].try_into().unwrap());
+                    span.length = u32::from_le_bytes(entry[4..].try_into().unwrap());
+                }
+                Ok(())
+            }
+            BufferOperation::Vector(request) => unsafe { self.copy_vector_in(0, request) },
+        }
     }
 
     // Safety: base + each physical frame below limit is backed by board RAM.
     unsafe fn copy_to_caller_in(&self, base: usize, request: BufferCopy) -> Result<(), u32> {
-        let ram = Ram {
-            base,
-            limit: self.limit,
-        };
-        let source = ram.window(request.source_root, request.source, request.len, false)?;
-        let destination = ram.window(request.destination_root, request.destination, request.len, true)?;
-        // Byte copies require disjoint backing frames between processes.
-        let source_frames = [source.start & FRAME, source.tail];
-        let destination_frames = [destination.start & FRAME, destination.tail];
-        if source_frames.iter().any(|f| *f != 0 && destination_frames.contains(f)) {
+        let ram = Ram { base, limit: self.limit };
+        let plan = ram.copy_plan(request)?;
+        unsafe { plan.copy(&ram) };
+        Ok(())
+    }
+
+    // Safety: base + each physical frame below limit is backed by board RAM.
+    unsafe fn copy_vector_in(&self, base: usize, request: VectorCopy<'_>) -> Result<(), u32> {
+        let ram = Ram { base, limit: self.limit };
+        let mut offset = request.offset;
+        let mut done = 0;
+        let mut plans = [const { None }; IO_VECTOR_MAX];
+        for (span, plan) in request.spans.iter().zip(&mut plans) {
+            if offset >= span.length {
+                offset -= span.length;
+                continue;
+            }
+            let length = (span.length - offset).min(request.count - done);
+            let client = (request.client_root, span.address.checked_add(offset).ok_or(EFAULT)?);
+            let service = (request.service_root, request.service_address.checked_add(done).ok_or(EFAULT)?);
+            let (source, destination) = if request.to_client { (service, client) } else { (client, service) };
+            *plan = Some(ram.copy_plan(BufferCopy {
+                source_root: source.0, source: source.1,
+                destination_root: destination.0, destination: destination.1, len: length,
+            })?);
+            done += length;
+            if done == request.count {
+                break;
+            }
+            offset = 0;
+        }
+        if done != request.count {
             return Err(EFAULT);
         }
-        let mut done = 0;
-        while done < request.len {
-            let (from, available) = source.at(done, request.len);
-            let (to, space) = destination.at(done, request.len);
-            let n = available.min(space);
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    ram.word(from).cast::<u8>(),
-                    ram.word(to).cast::<u8>(),
-                    n as usize,
-                )
-            };
-            done += n;
+        // Resolve every window in the requested prefix before changing bytes.
+        for plan in plans.into_iter().flatten() {
+            unsafe { plan.copy(&ram) };
         }
         Ok(())
     }
@@ -251,7 +278,42 @@ impl Window {
     }
 }
 
+struct CopyPlan {
+    source: Window,
+    destination: Window,
+    len: u32,
+}
+
+impl CopyPlan {
+    unsafe fn copy(&self, ram: &Ram) {
+        let mut done = 0;
+        while done < self.len {
+            let (from, available) = self.source.at(done, self.len);
+            let (to, space) = self.destination.at(done, self.len);
+            let count = available.min(space);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    ram.word(from).cast::<u8>(), ram.word(to).cast::<u8>(), count as usize,
+                )
+            };
+            done += count;
+        }
+    }
+}
+
 impl Ram {
+    fn copy_plan(&self, request: BufferCopy) -> Result<CopyPlan, u32> {
+        let source = self.window(request.source_root, request.source, request.len, false)?;
+        let destination = self.window(request.destination_root, request.destination, request.len, true)?;
+        // Byte copies require disjoint backing frames between processes.
+        let source_frames = [source.start & FRAME, source.tail];
+        let destination_frames = [destination.start & FRAME, destination.tail];
+        if source_frames.iter().any(|f| *f != 0 && destination_frames.contains(f)) {
+            return Err(EFAULT);
+        }
+        Ok(CopyPlan { source, destination, len: request.len })
+    }
+
     fn word(&self, address: u32) -> *mut u32 {
         (self.base + address as usize) as *mut u32
     }

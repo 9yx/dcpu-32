@@ -58,13 +58,13 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
         false
     };
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
-    // A trap requests at most one memory operation. Neither borrow escapes it.
+    // Memory operations are synchronous. Neither borrow escapes the trap.
     kernel.trap(
         frame,
         cause,
         |parent, slot| unsafe { (&mut *memory).clone_process(parent, slot) },
         |request| unsafe { (&mut *memory).prepare_exec(request) },
-        |request| unsafe { (&*memory).copy_to_caller(request) },
+        |request| unsafe { (&*memory).copy_ipc(request) },
     );
     if timer_irq || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());

@@ -132,6 +132,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "uio-probe"
+path = "src/bin/uio-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "socketpair-probe"
 path = "src/bin/socketpair-probe.rs"
 test = false

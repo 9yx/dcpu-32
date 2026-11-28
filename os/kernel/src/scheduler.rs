@@ -7,7 +7,7 @@ use dcpu32_os_abi::signal::{
     SIGPENDING, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT,
 };
 use dcpu32_os_abi::{
-    task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
+    task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
     EVENT_DEADLINE, EVENT_TTY_RECHECK, EVENT_UART, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, MAX_TASKS,
     RECEIVE_DEADLINE, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
@@ -17,6 +17,9 @@ use dcpu32_os_abi::{
 mod clock;
 mod process;
 mod signal;
+mod vectors;
+pub use vectors::{BufferOperation, VectorCopy};
+use vectors::VectorGrant;
 use process::{JobChange, Membership, WaitTarget};
 use signal::{InterruptedCall, SignalWait, Signals, UserIds};
 
@@ -112,6 +115,7 @@ struct Task {
     signals: Signals,
     user_ids: UserIds,
     interrupted: InterruptedCall,
+    vector: VectorGrant,
 }
 
 impl Task {
@@ -128,6 +132,7 @@ impl Task {
         signals: Signals::EMPTY,
         user_ids: UserIds::ROOT,
         interrupted: InterruptedCall::None,
+        vector: VectorGrant::EMPTY,
     };
 
     fn fail(&mut self) {
@@ -287,7 +292,7 @@ impl Kernel {
         cause: u32,
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
         exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
-        transfer: impl FnMut(BufferCopy) -> Result<(), u32>,
+        transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         self.tasks[self.current].frame = frame;
         match cause {
@@ -501,6 +506,7 @@ impl Kernel {
             signals: self.tasks[parent].signals.forked(frame.root),
             user_ids: self.tasks[parent].user_ids,
             interrupted: InterruptedCall::None,
+            vector: VectorGrant::EMPTY,
         };
         self.prepared = Some(Prepared::Fork(slot));
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
@@ -738,7 +744,7 @@ impl Kernel {
     }
 
     fn copy_client_buffer(
-        &mut self, to_client: bool, mut transfer: impl FnMut(BufferCopy) -> Result<(), u32>,
+        &mut self, to_client: bool, mut transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let endpoint = self.current;
         let pid = self.tasks[endpoint].frame.regs[A];
@@ -759,6 +765,9 @@ impl Kernel {
         let server = &self.tasks[endpoint].frame;
         let client = &self.tasks[caller].frame;
         let [server_addr, len, _, _] = server.payload();
+        if endpoint == SERVER && matches!(client.regs[EX], CALL_READ_VECTOR | CALL_WRITE_VECTOR) {
+            return self.copy_vector(caller, to_client, server_addr, len, &mut transfer);
+        }
         let [first, second, client_addr, capacity] = client.payload();
         let request_len = if endpoint == SERVER { second } else { first };
         let call = if to_client { CALL_WRITE_BUFFER } else { CALL_READ_BUFFER };
@@ -774,7 +783,7 @@ impl Kernel {
         } else {
             (client_window, server_window)
         };
-        match transfer(BufferCopy { source_root, source, destination_root, destination, len }) {
+        match transfer(BufferOperation::Copy(BufferCopy { source_root, source, destination_root, destination, len })) {
             Ok(()) => {
                 // Each successful copy uses one direction of the grant.
                 let caller = &mut self.tasks[caller].frame;
@@ -792,7 +801,7 @@ impl Kernel {
         &mut self,
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
         exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
-        transfer: impl FnMut(BufferCopy) -> Result<(), u32>,
+        mut transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let frame = self.tasks[self.current].frame;
         match (frame.regs[EX], self.current) {
@@ -803,6 +812,9 @@ impl Kernel {
             (CALL_WRITE_BUFFER | CALL_READ_BUFFER, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 let [_, _, start, len] = frame.payload();
                 self.call_buffer(SERVER, caller, start, len);
+            }
+            (CALL_READ_VECTOR | CALL_WRITE_VECTOR, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
+                self.call_vector(caller, &mut transfer);
             }
             (CALL_EXCHANGE_BUFFER, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 self.exchange_with_posix(caller);
@@ -1065,7 +1077,8 @@ mod tests {
             kernel.current = SERVER;
             let mut frame = kernel.tasks[SERVER].frame;
             frame.complete(op, owner, [0x70000, expected.len, 0, 0]);
-            kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |copy| {
+            kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+                let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
                 assert_eq!(copy, expected);
                 Ok(())
             });
@@ -1118,7 +1131,8 @@ mod tests {
         k.current = SERVER;
         let mut frame = k.tasks[SERVER].frame;
         frame.complete(COPY_TO_CALLER, pid, [0x70000, 4, 0, 0]);
-        k.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |copy| {
+        k.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+                let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
             assert_eq!(copy, BufferCopy {
                 source_root: 0x3000, source: 0x70000, destination_root: 0x2000, destination: 0x60000, len: 4,
             });
@@ -1170,7 +1184,8 @@ mod tests {
             kernel.current = ARCHIVE_SLOT;
             let mut frame = kernel.tasks[ARCHIVE_SLOT].frame;
             frame.complete(op, SERVER_PID, [0x70000, expected.len, 0, 0]);
-            kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |copy| {
+            kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+                let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
                 assert_eq!(copy, expected);
                 Ok(())
             });
@@ -1464,7 +1479,8 @@ mod tests {
         kernel.current = SERVER;
         let mut frame = kernel.tasks[SERVER].frame;
         frame.complete(COPY_TO_CALLER, 1, [0x60000, 127, 0, 0]);
-        kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |copy| {
+        kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+                let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
             assert_eq!(copy, BufferCopy {
                 source_root: 0x3000,
                 source: 0x60000,
@@ -1502,7 +1518,8 @@ mod tests {
         kernel.current = SERVER;
         let mut frame = kernel.tasks[SERVER].frame;
         frame.complete(COPY_FROM_CALLER, 1, [0x60000, 128, 0, 0]);
-        kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |copy| {
+        kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+                let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
             assert_eq!(copy, BufferCopy {
                 source_root: 0x2000,
                 source: 0x50000,
@@ -2006,7 +2023,8 @@ mod tests {
         k.current = SERVER;
         let mut frame = k.tasks[SERVER].frame;
         frame.complete(COPY_TO_CALLER, child, [0x60000, 4, 0, 0]);
-        k.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |copy| {
+        k.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+                let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
             assert_eq!(copy.source, 0x60000);
             assert_eq!(copy.destination, 0x50000);
             assert_eq!(copy.len, 4);

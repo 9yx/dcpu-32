@@ -19,6 +19,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <termios.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -31,6 +32,12 @@ trap 'rm -rf "$tmp"' EXIT
 #include <time.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
+_Static_assert(sizeof(struct iovec) == 8 && __builtin_offsetof(struct iovec, iov_len) == 4,
+               "vector ABI");
+ssize_t check_vector(int fd, char *first, char *second) {
+    struct iovec iov[2] = {{first, 4}, {second, 8}};
+    return readv(fd, iov, 2) == 12 ? writev(fd, iov, 2) : -1;
+}
 _Static_assert(sizeof(time_t) == 8 && sizeof(struct timespec) == 16, "stat timestamps");
 _Static_assert(sizeof(struct stat) == 104 &&
                __builtin_offsetof(struct stat, st_size) == 32 &&

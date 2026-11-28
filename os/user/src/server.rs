@@ -614,12 +614,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
-            READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
+            READ_BUFFER => self.read_buffer(caller, fd, hi as usize, false),
+            READ_VECTOR if header == READ_VECTOR => self.read_buffer(caller, fd, hi as usize, true),
             PREAD_BUFFER if header == PREAD_BUFFER && fd as usize == PREAD_HEADER => {
                 self.pread_buffer(caller, hi as usize)
             }
             PWRITE_BUFFER if header == PWRITE_BUFFER => self.pwrite_buffer(caller, fd, hi as usize),
-            WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => self.write_buffer(caller, fd, hi as usize),
+            WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => {
+                self.write_buffer(caller, fd, hi as usize, false, &mut put)
+            }
+            WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, &mut put),
             op @ (OPENAT | MKDIRAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT)
                 if header == op || op == FCHOWNAT =>
             {
@@ -1259,42 +1263,96 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(count as u32)
     }
 
-    fn read_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
+    fn read_buffer(&mut self, caller: u32, fd: u32, size: usize, vector: bool) -> Result<u32, u32> {
         let index = match self.descriptors.get(fd)? {
             OpenFile::Filesystem(index) => index,
             OpenFile::Console(_, End::Read) | OpenFile::Pipe(_, End::Read) => return Err(crate::ENOTSUP),
             _ => return Err(EBADF),
         };
-        if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
-            return Err(EINVAL);
-        }
-        let buffer = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
         let description = self.files.file(index);
         if !description.can_read() {
             return Err(EBADF);
         }
-        let count = self.fs.read(description.node, description.offset, buffer)?;
-        if count != 0 {
-            (self.copy_caller)(caller, &buffer[..count])?;
-            description.offset += count as u64;
-        }
-        Ok(count as u32)
-    }
-
-    fn write_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
-        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
-            return Err(crate::ENOTSUP);
-        };
-        let description = self.files.file(index);
-        if !description.can_write() {
-            return Err(EBADF);
-        }
-        if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
+        let capacity = dcpu32_os_abi::IO_BUFFER_MAX;
+        if (!vector && !(1..=capacity).contains(&size)) || size > i32::MAX as usize {
             return Err(EINVAL);
         }
-        let buffer = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
-        (self.copy_input)(caller, buffer)?;
-        Self::write_file(self.fs, description, buffer)
+        let mut done = 0;
+        while done < size {
+            let chunk = (size - done).min(capacity);
+            let buffer = self.scratch.get_mut(..chunk).ok_or(ENOSYS)?;
+            let result = self.fs.read(description.node, description.offset, buffer).and_then(|count| {
+                if count != 0 {
+                    (self.copy_caller)(caller, &buffer[..count])?;
+                }
+                Ok(count)
+            });
+            match result {
+                Ok(count) => {
+                    description.offset += count as u64;
+                    done += count;
+                    if count < chunk {
+                        break;
+                    }
+                }
+                Err(_) if done != 0 => break,
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok(done as u32)
+    }
+
+    fn write_buffer(
+        &mut self, caller: u32, fd: u32, size: usize, vector: bool, put: &mut impl FnMut(u8),
+    ) -> Result<u32, u32> {
+        let descriptor = self.descriptors.get(fd)?;
+        let capacity = dcpu32_os_abi::IO_BUFFER_MAX;
+        if (!vector && !(1..=capacity).contains(&size)) || size > i32::MAX as usize {
+            return Err(EINVAL);
+        }
+        let result = match descriptor {
+            OpenFile::Filesystem(index) => {
+                if !self.files.file(index).can_write() {
+                    return Err(EBADF);
+                }
+                Some(index)
+            }
+            OpenFile::Console(_, End::Write) if vector => {
+                if size != 0 && self.terminal.attrs.c_lflag & TOSTOP != 0 {
+                    (self.terminal_access)(caller, SIGTTOU)?;
+                }
+                None
+            }
+            _ if vector => return Err(EBADF),
+            _ => return Err(crate::ENOTSUP),
+        };
+        let mut done = 0;
+        while done < size {
+            let chunk = (size - done).min(capacity);
+            let buffer = self.scratch.get_mut(..chunk).ok_or(ENOSYS)?;
+            let count = (self.copy_input)(caller, buffer).and_then(|()| {
+                if let Some(index) = result {
+                    Self::write_file(self.fs, self.files.file(index), buffer)
+                } else {
+                    for &byte in buffer.iter() {
+                        put(byte);
+                    }
+                    Ok(chunk as u32)
+                }
+            });
+            match count {
+                Ok(count) => {
+                    let count = count as usize;
+                    done += count;
+                    if count < chunk {
+                        break;
+                    }
+                }
+                Err(_) if done != 0 => break,
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok(done as u32)
     }
 
     fn write_file(fs: &mut FileSystem<'_, D>, description: &mut FileDescription, bytes: &[u8]) -> Result<u32, u32> {
