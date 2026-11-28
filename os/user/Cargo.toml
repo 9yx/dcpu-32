@@ -76,3 +76,9 @@ name = "exec-target"
 path = "src/bin/exec-target.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "pipe-probe"
+path = "src/bin/pipe-probe.rs"
+test = false
+bench = false

@@ -10,6 +10,9 @@ use crate::{
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 
+mod pipe_io;
+use pipe_io::{PipeRequest, PipeState};
+
 const ENOSYS: u32 = 38;
 
 struct ProcessFiles {
@@ -17,6 +20,7 @@ struct ProcessFiles {
     descriptors: Descriptors,
     pathname: Pathname,
     exec: ExecTransfer,
+    pipe: PipeState,
 }
 
 impl ProcessFiles {
@@ -26,6 +30,7 @@ impl ProcessFiles {
             descriptors: Descriptors::new(),
             pathname: Pathname::new(),
             exec: ExecTransfer::new(),
+            pipe: PipeState::new(),
         }
     }
 }
@@ -40,6 +45,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     image: &'a mut [u8],
     terminal: Terminal,
     archive: Archive<D>,
+    next_pending: usize,
 }
 
 impl Server<'static, NoDisk> {
@@ -67,20 +73,21 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             fork_caller,
             terminal: Terminal::new(),
             archive: Archive::new(disk),
+            next_pending: 0,
         }
     }
 
-    /// The UART adapter supplies the byte operations. The receive port blocks
-    /// on the first byte and polls for additional bytes in the same read.
-    pub fn dispatch(
+    /// Return a reply or defer the authenticated call until the pipe is ready.
+    /// The UART adapter waits on the first byte and polls for further input.
+    pub fn request(
         &mut self,
         caller: u32,
         request: Message,
         put: impl FnMut(u8),
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
-    ) -> Message {
+    ) -> Option<Message> {
         let Some(slot) = task_slot(caller).filter(|&slot| slot != SERVER_SLOT) else {
-            return [EINVAL, 0, 0, 0];
+            return Some([EINVAL, 0, 0, 0]);
         };
         let process = &mut self.processes[slot];
         // Boot tasks have the first PID in their slot; later generations can
@@ -89,13 +96,18 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             process.pid = caller;
         }
         if process.pid != caller {
-            return [EINVAL, 0, 0, 0];
+            return Some([EINVAL, 0, 0, 0]);
         }
         if request[0] == FORK {
-            return match self.fork(slot, caller) {
+            return Some(match self.fork(slot, caller) {
                 Ok(child) => [0, child, 0, 0],
                 Err(errno) => [errno, 0, 0, 0],
-            };
+            });
+        }
+        match process.pipe.prepare(request, &mut process.descriptors, &mut self.files) {
+            PipeRequest::Io(io) => return process.pipe.submit(&mut self.files.pipes, io),
+            PipeRequest::Reply(reply) => return Some(reply),
+            PipeRequest::Other => (),
         }
         let mut request_context = Request {
             files: &mut self.files,
@@ -107,7 +119,39 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal: &mut self.terminal,
             archive: &mut self.archive,
         };
-        request_context.dispatch(caller, request, put, get)
+        Some(request_context.dispatch(caller, request, put, get))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch(
+        &mut self, caller: u32, request: Message, put: impl FnMut(u8),
+        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+    ) -> Message {
+        self.request(caller, request, put, get).expect("immediate reply")
+    }
+
+    pub fn process_exited(&mut self, pid: u32) {
+        if let Some(slot) = task_slot(pid) {
+            let process = &mut self.processes[slot];
+            if process.pid == pid {
+                process.descriptors.close_all(&mut self.files);
+                process.pathname = Pathname::new();
+                process.exec.reset();
+                process.pipe.reset();
+            }
+        }
+    }
+
+    pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {
+        for i in 0..MAX_TASKS {
+            let slot = (self.next_pending + i) % MAX_TASKS;
+            let process = &mut self.processes[slot];
+            if let Some(reply) = process.pipe.resume(&mut self.files.pipes) {
+                self.next_pending = (slot + 1) % MAX_TASKS;
+                return Some((process.pid, reply));
+            }
+        }
+        None
     }
 
     fn fork(&mut self, parent: usize, caller: u32) -> Result<u32, u32> {
@@ -123,6 +167,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.descriptors = descriptors;
         old.pathname = Pathname::new();
         old.exec.reset();
+        old.pipe.reset();
         Ok(child)
     }
 }
@@ -161,7 +206,7 @@ impl<D: BlockDevice> Request<'_, D> {
                             put(bytes[i / 4][i % 4]);
                         }
                     }
-                    OpenFile::ConsoleInput | OpenFile::Regular(_) => return Err(EBADF),
+                    _ => return Err(EBADF),
                 }
                 Ok(count as u32)
             }),
@@ -252,7 +297,7 @@ impl<D: BlockDevice> Request<'_, D> {
         let output = &mut bytes[..count];
         let result = self.descriptors.get(fd).and_then(|file| match file {
             OpenFile::ConsoleInput => self.terminal.read(output, put, get).map(|count| count as u32),
-            OpenFile::ConsoleOutput => Err(EBADF),
+            OpenFile::ConsoleOutput | OpenFile::Pipe(..) => Err(EBADF),
             OpenFile::Regular(index) => {
                 let regular = self.files.regular(index);
                 let read = self.archive.read(regular.file, regular.offset, output)?;
@@ -261,12 +306,7 @@ impl<D: BlockDevice> Request<'_, D> {
             }
         });
         match result {
-            Ok(count) => [
-                0,
-                count,
-                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-                u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            ],
+            Ok(count) => read_reply(count, bytes),
             Err(errno) => [errno, 0, 0, 0],
         }
     }
@@ -293,7 +333,7 @@ impl<D: BlockDevice> Request<'_, D> {
 
     fn check_terminal(&self, fd: u32) -> Result<(), u32> {
         match self.descriptors.get(fd)? {
-            OpenFile::Regular(_) => Err(ENOTTY),
+            OpenFile::Regular(_) | OpenFile::Pipe(..) => Err(ENOTTY),
             _ => Ok(()),
         }
     }
@@ -320,10 +360,55 @@ impl<D: BlockDevice> Request<'_, D> {
     }
 }
 
+fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
+    let [a, b, c, d, e, f, g, h] = bytes;
+    [0, count, u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn pipe_reads_and_writes_defer_until_progress_or_last_endpoint_close() {
+        let mut server = Server::with_disk(NoDisk, |_| Ok(3));
+        let request = |server: &mut Server<'_, NoDisk>, pid, words| {
+            server.request(pid, words, |_| panic!(), |_| panic!())
+        };
+        assert_eq!(request(&mut server, 1, [PIPE, 0, 0, 0]), Some([0, 3, 4, 0]));
+        assert_eq!(request(&mut server, 1, [FORK, 0, 0, 0]), Some([0, 3, 0, 0]));
+        let read = [READ | 8 << 16, 3, 0, 0];
+        let write = [WRITE | 8 << 16, 4, 42, 0];
+        assert_eq!(request(&mut server, 1, [CLOSE, 4, 0, 0]), Some([0; 4]));
+        assert_eq!(request(&mut server, 3, [CLOSE, 3, 0, 0]), Some([0; 4]));
+        assert_eq!(request(&mut server, 1, read), None);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(request(&mut server, 3, write), Some([0, 8, 0, 0]));
+        assert_eq!(server.next_pipe_reply(), Some((1, [0, READ_PIPE | 8, 42, 0])));
+
+        for _ in 0..512 {
+            assert_eq!(request(&mut server, 3, write), Some([0, 8, 0, 0]));
+        }
+        assert_eq!(request(&mut server, 3, write), None);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(request(&mut server, 1, read), Some([0, READ_PIPE | 8, 42, 0]));
+        assert_eq!(server.next_pipe_reply(), Some((3, [0, 8, 0, 0])));
+        assert_eq!(request(&mut server, 3, write), None);
+        server.process_exited(1);
+        assert_eq!(server.next_pipe_reply(), Some((3, [crate::EPIPE, 0, 0, 0])));
+    }
+
+    #[test]
+    fn pipe_requires_two_free_descriptors_without_consuming_the_last_one() {
+        let mut server = Server::new();
+        let mut call = |words| server.dispatch(1, words, |_| panic!(), |_| panic!());
+        for fd in 3..31 {
+            assert_eq!(call([DUP, 2, 0, 0]), [0, fd, 0, 0]);
+        }
+        assert_eq!(call([PIPE, 0, 0, 0]), [EMFILE, 0, 0, 0]);
+        assert_eq!(call([DUP, 2, 0, 0]), [0, 31, 0, 0]);
+    }
 
     #[test]
     fn interleaved_path_requests_and_descriptors_are_process_local() {

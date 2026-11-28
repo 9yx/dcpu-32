@@ -110,6 +110,35 @@ _start:
     LDW C, [A]
     LI B, 29
     BNE C, B, fail
+    ; Read and write through the pair returned by the C pipe interface.
+    ADDI A, SP, 40
+    CALL pipe
+    BNE A, ZERO, fail
+    LDW A, [SP+44]
+    LI B, 4
+    BNE A, B, fail
+    LA B, passed
+    LI C, 1
+    CALL write
+    LI B, 1
+    BNE A, B, fail
+    LDW A, [SP+40]
+    LI B, 3
+    BNE A, B, fail
+    ADDI B, SP, 16
+    LI C, 1
+    CALL read
+    LI B, 1
+    BNE A, B, fail
+    LDBU A, [SP+16]
+    LI B, 67
+    BNE A, B, fail
+    LDW A, [SP+40]
+    CALL close
+    BNE A, ZERO, fail
+    LDW A, [SP+44]
+    CALL close
+    BNE A, ZERO, fail
     LI A, 1
     CALL dup
     LI B, 3

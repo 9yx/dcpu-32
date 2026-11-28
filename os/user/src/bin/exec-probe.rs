@@ -3,7 +3,7 @@
 
 use core::ptr::addr_of_mut;
 use dcpu32_user::{
-    execve, exit, fork, open, read, waitpid, write, O_CLOEXEC, O_RDONLY,
+    close, dup2, execve, exit, fork, open, pipe, read, waitpid, write, O_CLOEXEC, O_RDONLY,
 };
 
 dcpu32_user::entry!(run);
@@ -21,8 +21,12 @@ fn run() -> i32 {
     assert_eq!(read(regular, &mut byte), Ok(1));
     assert_eq!(&byte, b"A");
 
+    let (input, output) = pipe().unwrap();
     let child = fork().unwrap();
     if child == 0 {
+        close(input).unwrap();
+        assert_eq!(dup2(output, 1), Ok(1));
+        close(output).unwrap();
         let marker = addr_of_mut!(BEFORE_EXEC);
         unsafe { marker.write_volatile(29) };
         assert_eq!(execve(b"/missing", &[], &[]), Err(ENOENT));
@@ -40,6 +44,19 @@ fn run() -> i32 {
         exit(121);
     }
 
+    close(output).unwrap();
+    let mut stream = [0; 32];
+    let mut used = 0;
+    while used < stream.len() {
+        let n = read(input, &mut stream[used..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        used += n;
+    }
+    assert_eq!(&stream[..used], b"exec argv and envp ok\n");
+    assert_eq!(write(1, &stream[..used]), Ok(used));
+    close(input).unwrap();
     assert_eq!(waitpid(child, 0), Ok((child, 37 << 8)));
     assert_eq!(read(regular, &mut byte), Ok(1));
     assert_eq!(&byte, b"D");

@@ -22,8 +22,16 @@ pub(crate) const FORK: u32 = 12;
 pub(crate) const EXEC_BEGIN: u32 = 13;
 pub(crate) const EXEC_PATH: u32 = 14;
 pub(crate) const EXEC_ARGS: u32 = 15;
+pub(crate) const PIPE: u32 = 16;
+// BEGIN selects the write endpoint and size. CHUNK uses the same layout as
+// EXEC_ARGS. The final chunk commits the whole write (or waits for space).
+pub(crate) const PIPE_WRITE_BEGIN: u32 = 17;
+pub(crate) const PIPE_WRITE_CHUNK: u32 = 18;
+// Subsequent parts of one read return promptly if the pipe is now empty.
+pub(crate) const PIPE_READ_MORE: u32 = 19;
 pub(crate) const INLINE: usize = 8;
 pub(crate) const PATH_MAX: usize = 256;
 // A complete regular-file chunk may be followed by another request. Terminal
 // reads preserve the user's short-read boundary even when the chunk is full.
 pub(crate) const READ_REGULAR: u32 = 1 << 31;
+pub(crate) const READ_PIPE: u32 = 1 << 30;

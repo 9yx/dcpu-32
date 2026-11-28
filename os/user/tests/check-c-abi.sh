@@ -34,8 +34,10 @@ int check_exec(char *const argv[], char *const envp[]) {
 }
 int check(void) {
     struct termios attrs;
+    int fds[2];
     int fd = dup(STDOUT_FILENO);
-    return open("/missing", O_RDONLY | O_CLOEXEC) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&
+    return pipe(fds) == 0 &&
+           open("/missing", O_RDONLY | O_CLOEXEC) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&
            tcgetattr(STDIN_FILENO, &attrs) == 0 && tcsetattr(STDIN_FILENO, TCSANOW, &attrs) == 0 &&
            read(STDIN_FILENO, 0, 0) == 0 && getpid() > 0 &&
            dup2(fd, STDERR_FILENO) == STDERR_FILENO &&

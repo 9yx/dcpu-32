@@ -36,3 +36,5 @@ check: run
 	python3 tests/fork.py "$(EMU)" "$(OUT)/fork.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/exec-probe" "$(BINS)/posix-server" "$(OUT)/exec.bin"
 	python3 tests/exec.py "$(EMU)" "$(OUT)/exec.bin" "$(BINS)/exec-target"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/pipe-probe" "$(BINS)/posix-server" "$(OUT)/pipe.bin"
+	python3 tests/pipe.py "$(EMU)" "$(OUT)/pipe.bin"

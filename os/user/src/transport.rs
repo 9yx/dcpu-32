@@ -1,5 +1,5 @@
 use crate::{Message, EIO};
-use dcpu32_os_abi::{EXEC_CALLER, FORK_CALLER, SERVER_PID, WAITPID};
+use dcpu32_os_abi::{DEFER_REPLY, EXEC_CALLER, FORK_CALLER, RECEIVE_EVENT, SERVER_PID, WAITPID};
 
 // Client IPC uses immediate words. Only the private exec trap passes pointers
 // in the server address space and keeps their buffers borrowed until return.
@@ -32,6 +32,23 @@ pub fn wait_for_uart() -> Result<(), u32> {
 pub fn receive() -> Option<(u32, Message)> {
     let reply = invoke(2, 0, [0; 4]);
     (reply.status == 0).then_some((reply.endpoint, reply.words))
+}
+
+pub enum ServerEvent {
+    Call(u32, Message),
+    Exit(u32),
+}
+
+pub fn receive_event() -> Option<ServerEvent> {
+    let reply = invoke(RECEIVE_EVENT, 0, [0; 4]);
+    (reply.status == 0).then(|| match reply.endpoint {
+        0 => ServerEvent::Exit(reply.words[0]),
+        pid => ServerEvent::Call(pid, reply.words),
+    })
+}
+
+pub fn defer_reply(caller: u32) -> bool {
+    invoke(DEFER_REPLY, caller, [0; 4]).status == 0
 }
 
 pub fn reply(caller: u32, words: Message) -> bool {

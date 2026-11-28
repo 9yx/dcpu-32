@@ -1,0 +1,98 @@
+//! POSIX byte queues. A would-block result leaves the queue untouched.
+use crate::EPIPE;
+
+pub const PIPE_BUF: usize = 512;
+const CAPACITY: usize = 4096;
+const PIPES: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    Read,
+    Write,
+}
+
+pub(crate) struct Pipe {
+    data: [u8; CAPACITY],
+    head: usize,
+    len: usize,
+    readers: usize,
+    writers: usize,
+}
+
+impl Pipe {
+    const EMPTY: Self = Self {
+        data: [0; CAPACITY],
+        head: 0,
+        len: 0,
+        readers: 0,
+        writers: 0,
+    };
+
+    fn refs(&mut self, end: End) -> &mut usize {
+        match end {
+            End::Read => &mut self.readers,
+            End::Write => &mut self.writers,
+        }
+    }
+
+    pub(crate) fn read(&mut self, out: &mut [u8], wait: bool) -> Option<usize> {
+        if wait && !out.is_empty() && self.len == 0 && self.writers != 0 {
+            return None;
+        }
+        let n = out.len().min(self.len);
+        let first = n.min(CAPACITY - self.head);
+        out[..first].copy_from_slice(&self.data[self.head..self.head + first]);
+        out[first..n].copy_from_slice(&self.data[..n - first]);
+        self.head = (self.head + n) % CAPACITY;
+        self.len -= n;
+        Some(n)
+    }
+
+    pub(crate) fn write(&mut self, data: &[u8]) -> Option<Result<usize, u32>> {
+        if data.is_empty() {
+            return Some(Ok(0));
+        }
+        if self.readers == 0 {
+            return Some(Err(EPIPE));
+        }
+        if data.len() > CAPACITY - self.len {
+            return None;
+        }
+        let tail = (self.head + self.len) % CAPACITY;
+        let first = data.len().min(CAPACITY - tail);
+        self.data[tail..tail + first].copy_from_slice(&data[..first]);
+        self.data[..data.len() - first].copy_from_slice(&data[first..]);
+        self.len += data.len();
+        Some(Ok(data.len()))
+    }
+}
+
+pub(crate) struct Pipes([Pipe; PIPES]);
+
+impl Pipes {
+    pub(crate) const fn new() -> Self {
+        Self([const { Pipe::EMPTY }; PIPES])
+    }
+
+    pub(crate) fn create(&mut self) -> Result<usize, u32> {
+        let index = self.0.iter().position(|p| p.readers == 0 && p.writers == 0).ok_or(crate::ENFILE)?;
+        let pipe = &mut self.0[index];
+        pipe.head = 0;
+        pipe.len = 0;
+        pipe.readers = 1;
+        pipe.writers = 1;
+        Ok(index)
+    }
+
+    pub(crate) fn get(&mut self, index: usize) -> &mut Pipe {
+        &mut self.0[index]
+    }
+
+    pub(crate) fn retain(&mut self, index: usize, end: End) {
+        *self.get(index).refs(end) += 1;
+    }
+
+    pub(crate) fn release(&mut self, index: usize, end: End) {
+        *self.get(index).refs(end) -= 1;
+    }
+}

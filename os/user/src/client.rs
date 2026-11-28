@@ -29,7 +29,36 @@ fn write_with(
 
 #[cfg(target_arch = "dcpu32")]
 pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
-    write_with(fd, bytes, call)
+    if bytes.len() <= INLINE {
+        return write_with(fd, bytes, call);
+    }
+    let begin = |n: usize| call([PIPE_WRITE_BEGIN | ((n as u32) << 16), fd as u32, 0, 0]);
+    let block = crate::PIPE_BUF;
+    match begin(block.min(bytes.len()))? {
+        0 => return write_with(fd, bytes, call),
+        1 => (),
+        _ => return Err(EIO),
+    }
+    let mut written = 0;
+    for part in bytes.chunks(block) {
+        let result = if written == 0 {
+            chunks(PIPE_WRITE_CHUNK, part)
+        } else {
+            begin(part.len()).and_then(|kind| {
+                if kind != 1 {
+                    return Err(EIO);
+                }
+                chunks(PIPE_WRITE_CHUNK, part)
+            })
+        };
+        match result {
+            Ok(n) if n as usize == part.len() => written += n as usize,
+            _ if written != 0 => return Ok(written),
+            Ok(_) => return Err(EIO),
+            Err(errno) => return Err(errno),
+        }
+    }
+    Ok(written)
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -46,14 +75,15 @@ pub(crate) fn read_into(
     mut copy: impl FnMut(usize, &[u8]),
 ) -> Result<usize, u32> {
     let mut done = 0;
+    let mut operation = READ;
     loop {
         let size = INLINE.min(len - done);
-        let [_, result, lo, hi] = match call_words([READ | ((size as u32) << 16), fd as u32, 0, 0]) {
+        let [_, result, lo, hi] = match call_words([operation | ((size as u32) << 16), fd as u32, 0, 0]) {
             Ok(reply) => reply,
             Err(_) if done != 0 => return Ok(done),
             Err(errno) => return Err(errno),
         };
-        let count = (result & !READ_REGULAR) as usize;
+        let count = (result & !(READ_REGULAR | READ_PIPE)) as usize;
         if count > size {
             return if done == 0 { Err(EIO) } else { Ok(done) };
         }
@@ -64,8 +94,11 @@ pub(crate) fn read_into(
             copy(done, &data[..count]);
         }
         done += count;
-        if done == len || count != size || result & READ_REGULAR == 0 {
+        if done == len || count != size || result & (READ_REGULAR | READ_PIPE) == 0 {
             return Ok(done);
+        }
+        if result & READ_PIPE != 0 {
+            operation = PIPE_READ_MORE;
         }
     }
 }
@@ -99,6 +132,12 @@ pub fn getpid() -> Result<u32, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn close(fd: i32) -> Result<(), u32> {
     call([CLOSE, fd as u32, 0, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn pipe() -> Result<(i32, i32), u32> {
+    let [_, read, write, _] = call_words([PIPE, 0, 0, 0])?;
+    Ok((read as i32, write as i32))
 }
 
 #[cfg(target_arch = "dcpu32")]

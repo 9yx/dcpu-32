@@ -23,10 +23,12 @@ int *__dcpu_errno_location(void);
 #define ENOTDIR 20
 #define EISDIR 21
 #define EINVAL 22
+#define ENFILE 23
 #define EMFILE 24
 #define ENOTTY 25
 #define ESPIPE 29
 #define EROFS 30
+#define EPIPE 32
 #define ENAMETOOLONG 36
 #define ENOSYS 38
 #define EOVERFLOW 75

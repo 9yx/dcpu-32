@@ -20,6 +20,7 @@ pid_t fork(void);
 int execve(const char *path, char *const argv[], char *const envp[]);
 void _exit(int status);
 int close(int fd);
+int pipe(int fildes[2]);
 int dup(int fd);
 int dup2(int fd, int target);
 off_t lseek(int fd, off_t offset, int whence);

@@ -1,4 +1,4 @@
-use crate::{archive::File, EBADF, EMFILE};
+use crate::{archive::File, pipe::{End, Pipes}, EBADF, EMFILE};
 use dcpu32_os_abi::MAX_TASKS;
 
 const OPEN_MAX: usize = 32;
@@ -8,6 +8,7 @@ pub(crate) enum OpenFile {
     ConsoleInput,
     ConsoleOutput,
     Regular(usize),
+    Pipe(usize, End),
 }
 
 #[derive(Clone, Copy)]
@@ -19,30 +20,39 @@ pub(crate) struct RegularFile {
 
 /// One open file description per open, shared by dup and fork. At most one
 /// distinct description can be referenced per descriptor across all tasks.
-pub(crate) struct OpenFiles([Option<RegularFile>; OPEN_MAX * MAX_TASKS]);
+pub(crate) struct OpenFiles {
+    regular: [Option<RegularFile>; OPEN_MAX * MAX_TASKS],
+    pub(crate) pipes: Pipes,
+}
 
 impl OpenFiles {
     pub(crate) const fn new() -> Self {
-        Self([None; OPEN_MAX * MAX_TASKS])
+        Self { regular: [None; OPEN_MAX * MAX_TASKS], pipes: Pipes::new() }
     }
 
     pub(crate) fn regular(&mut self, index: usize) -> &mut RegularFile {
-        self.0[index].as_mut().expect("open regular description")
+        self.regular[index].as_mut().expect("open regular description")
     }
 
     fn retain(&mut self, file: OpenFile) {
-        if let OpenFile::Regular(index) = file {
-            self.regular(index).refs += 1;
+        match file {
+            OpenFile::Regular(index) => self.regular(index).refs += 1,
+            OpenFile::Pipe(index, end) => self.pipes.retain(index, end),
+            _ => (),
         }
     }
 
     fn release(&mut self, file: OpenFile) {
-        if let OpenFile::Regular(index) = file {
-            let regular = self.regular(index);
-            regular.refs -= 1;
-            if regular.refs == 0 {
-                self.0[index] = None;
+        match file {
+            OpenFile::Regular(index) => {
+                let regular = self.regular(index);
+                regular.refs -= 1;
+                if regular.refs == 0 {
+                    self.regular[index] = None;
+                }
             }
+            OpenFile::Pipe(index, end) => self.pipes.release(index, end),
+            _ => (),
         }
     }
 }
@@ -112,11 +122,22 @@ impl Descriptors {
 
     pub(crate) fn open(&mut self, file: File, cloexec: bool, files: &mut OpenFiles) -> Result<u32, u32> {
         let fd = self.free_slot()?;
-        let index = files.0.iter().position(Option::is_none).ok_or(EMFILE)?;
-        files.0[index] = Some(RegularFile { file, offset: 0, refs: 1 });
+        let index = files.regular.iter().position(Option::is_none).ok_or(EMFILE)?;
+        files.regular[index] = Some(RegularFile { file, offset: 0, refs: 1 });
         self.slots[fd] = Some(OpenFile::Regular(index));
         self.cloexec[fd] = cloexec;
         Ok(fd as u32)
+    }
+
+    pub(crate) fn pipe(&mut self, files: &mut OpenFiles) -> Result<(u32, u32), u32> {
+        let read = self.free_slot()?;
+        let write = read + 1 + self.slots[read + 1..].iter().position(Option::is_none).ok_or(EMFILE)?;
+        let index = files.pipes.create()?;
+        self.slots[read] = Some(OpenFile::Pipe(index, End::Read));
+        self.slots[write] = Some(OpenFile::Pipe(index, End::Write));
+        self.cloexec[read] = false;
+        self.cloexec[write] = false;
+        Ok((read as u32, write as u32))
     }
 
     pub(crate) fn close_on_exec(&mut self, files: &mut OpenFiles) {

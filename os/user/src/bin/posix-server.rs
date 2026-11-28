@@ -1,7 +1,10 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_user::{exec_caller, fork_caller, receive, reply, server::Server, wait_for_uart};
+use dcpu32_user::{
+    defer_reply, exec_caller, fork_caller, receive_event, reply, server::Server, wait_for_uart,
+    ServerEvent,
+};
 
 #[path = "posix-server/disk.rs"]
 mod disk;
@@ -45,9 +48,23 @@ static mut SERVER: Server<'static, disk::PioDisk> = Server::with_process_ops(
 
 fn run() -> i32 {
     let server = unsafe { &mut *core::ptr::addr_of_mut!(SERVER) };
-    while let Some((caller, request)) = receive() {
-        if !reply(caller, server.dispatch(caller, request, put, get)) {
-            return 1;
+    while let Some(event) = receive_event() {
+        match event {
+            ServerEvent::Call(caller, request) => {
+                let sent = match server.request(caller, request, put, get) {
+                    Some(words) => reply(caller, words),
+                    None => defer_reply(caller),
+                };
+                if !sent {
+                    return 1;
+                }
+            }
+            ServerEvent::Exit(pid) => server.process_exited(pid),
+        }
+        while let Some((caller, words)) = server.next_pipe_reply() {
+            if !reply(caller, words) {
+                return 1;
+            }
         }
     }
     for &byte in b"console: stopped\n" {

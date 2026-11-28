@@ -32,4 +32,4 @@ with tempfile.TemporaryDirectory() as tmp:
                                  b"exec preserved PID and file state\n"
                                  b"console: stopped\n"), result
         assert b"Halted " in result.stderr, result
-print("execve passed with argv/envp, preserved PID and offsets, CLOEXEC and failed load rollback")
+print("execve passed with argv/envp, preserved PID, offsets and pipe, CLOEXEC and failed load rollback")

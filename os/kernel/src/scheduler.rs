@@ -3,8 +3,8 @@
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
 use dcpu32_os_abi::{
-    task_slot, BootTask, EXEC_CALLER, FORK_CALLER, MAX_TASKS, SERVER_PID, SERVER_SLOT as SERVER,
-    WAITPID, WNOHANG,
+    task_slot, BootTask, DEFER_REPLY, EXEC_CALLER, FORK_CALLER, MAX_TASKS, RECEIVE_EVENT, SERVER_PID,
+    SERVER_SLOT as SERVER, WAITPID, WNOHANG,
 };
 
 #[cfg(test)]
@@ -58,8 +58,9 @@ impl Context {
 enum State {
     Ready,
     Sending,
-    Receiving,
+    Receiving(bool),
     AwaitingReply,
+    DeferredReply,
     WaitingForUart,
     WaitingChild(u32),
     ForkPending,
@@ -138,6 +139,7 @@ pub struct Kernel {
     current: usize,
     pending: [usize; MAX_TASKS],
     pending_count: usize,
+    exited: [u32; MAX_TASKS],
     reply_owner: Option<usize>,
     prepared: Option<Prepared>,
 }
@@ -149,6 +151,7 @@ impl Kernel {
             current: 0,
             pending: [0; MAX_TASKS],
             pending_count: 0,
+            exited: [0; MAX_TASKS],
             reply_owner: None,
             prepared: None,
         }
@@ -266,12 +269,17 @@ impl Kernel {
                 self.tasks[slot].release();
             }
             for task in &mut self.tasks {
-                if matches!(task.state, State::Sending | State::AwaitingReply) {
+                if matches!(task.state, State::Sending | State::AwaitingReply | State::DeferredReply) {
                     task.fail();
                 }
             }
-        } else if self.tasks[SERVER].state == State::Receiving && !self.clients_alive() {
-            self.tasks[SERVER].fail();
+        } else {
+            self.exited[dead] = pid;
+            match self.tasks[SERVER].state {
+                State::Receiving(true) => self.receive(true),
+                State::Receiving(false) if !self.clients_alive() => self.tasks[SERVER].fail(),
+                _ => (),
+            }
         }
     }
 
@@ -397,7 +405,7 @@ impl Kernel {
     fn call(&mut self, caller: usize) {
         match self.tasks[SERVER].state {
             State::Dead => self.tasks[caller].fail(),
-            State::Receiving => self.deliver(caller),
+            State::Receiving(_) => self.deliver(caller),
             _ => {
                 // Each queued caller is asleep, so it cannot enqueue twice.
                 self.pending[self.pending_count] = caller;
@@ -407,28 +415,47 @@ impl Kernel {
         }
     }
 
-    fn receive(&mut self) {
+    fn receive(&mut self, events: bool) {
         if self.reply_owner.is_some() {
             self.tasks[SERVER].fail();
-        } else if self.pending_count != 0 {
+            return;
+        }
+        if events {
+            if let Some(pid) = self.exited.iter_mut().find(|pid| **pid != 0) {
+                // Endpoint zero is reserved for events from the kernel.
+                self.tasks[SERVER].frame.complete(0, 0, [core::mem::take(pid), 0, 0, 0]);
+                self.tasks[SERVER].state = State::Ready;
+                return;
+            }
+        }
+        if self.pending_count != 0 {
             let caller = self.pending[0];
             self.pending.copy_within(1..self.pending_count, 0);
             self.pending_count -= 1;
             self.deliver(caller);
         } else if self.clients_alive() {
-            self.tasks[SERVER].state = State::Receiving;
+            self.tasks[SERVER].state = State::Receiving(events);
         } else {
             self.tasks[SERVER].fail();
         }
     }
 
     fn reply(&mut self, pid: u32, mut words: [u32; 4]) {
-        let Some(slot) = task_slot(pid)
-            .filter(|&slot| self.reply_owner == Some(slot) && self.tasks[slot].pid == pid)
+        let Some(slot) = task_slot(pid).filter(|&slot| self.tasks[slot].pid == pid)
         else {
             self.tasks[SERVER].fail();
             return;
         };
+        if self.tasks[slot].state == State::DeferredReply {
+            self.tasks[slot].frame.complete(0, SERVER_PID, words);
+            self.tasks[slot].state = State::Ready;
+            self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+            return;
+        }
+        if self.reply_owner != Some(slot) {
+            self.tasks[SERVER].fail();
+            return;
+        }
         self.reply_owner = None;
         match self.prepared.take() {
             Some(Prepared::Fork(child)) => {
@@ -458,6 +485,14 @@ impl Kernel {
         self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
     }
 
+    fn defer_reply(&mut self) {
+        if let Some(slot) = self.transaction_owner() {
+            self.reply_owner = None;
+            self.tasks[slot].state = State::DeferredReply;
+            self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+        }
+    }
+
     fn syscall(
         &mut self,
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
@@ -467,8 +502,10 @@ impl Kernel {
         match (frame.regs[EX], self.current) {
             (0, _) => self.terminate((frame.regs[A] & 255) << 8),
             (1, caller) if caller != SERVER && frame.regs[A] == SERVER_PID => self.call(caller),
-            (2, SERVER) => self.receive(),
+            (2, SERVER) => self.receive(false),
+            (RECEIVE_EVENT, SERVER) => self.receive(true),
             (3, SERVER) => self.reply(frame.regs[A], frame.payload()),
+            (DEFER_REPLY, SERVER) => self.defer_reply(),
             (4, SERVER) if self.reply_owner.is_some() => {
                 self.tasks[SERVER].state = State::WaitingForUart;
             }
@@ -559,6 +596,52 @@ mod tests {
     }
 
     #[test]
+    fn deferred_reply_survives_another_call_and_requires_the_exact_pid() {
+        let mut kernel = boot_four();
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [1; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, DEFER_REPLY, 3, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
+        assert_eq!(kernel.reply_owner, Some(CLIENT));
+        run(&mut kernel, SERVER, DEFER_REPLY, 1, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].state, State::DeferredReply);
+        assert_eq!(kernel.reply_owner, None);
+
+        run(&mut kernel, 2, 1, SERVER_PID, [3; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, 3, 1 + MAX_TASKS as u32, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
+        assert_eq!(kernel.tasks[CLIENT].state, State::DeferredReply);
+        run(&mut kernel, SERVER, 3, 1, [7; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [7; 4]);
+        assert_eq!(kernel.tasks[CLIENT].state, State::Ready);
+        assert_eq!(kernel.reply_owner, Some(2));
+        run(&mut kernel, SERVER, DEFER_REPLY, 3, [0; 4]);
+        run(&mut kernel, SERVER, 0, 0, [0; 4]);
+        assert_eq!(kernel.tasks[2].state, State::Ready);
+        assert_eq!(kernel.tasks[2].frame.regs[EX], u32::MAX);
+    }
+
+    #[test]
+    fn exit_notifications_bypass_queued_calls_and_wake_the_receiver() {
+        let mut kernel = boot_four();
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [1; 4]);
+        run(&mut kernel, 2, 0, 0, [0; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[A], 0);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [3, 0, 0, 0]);
+        assert_eq!(kernel.reply_owner, None);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[A], 1);
+        run(&mut kernel, SERVER, 3, 1, [0; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].state, State::Receiving(true));
+        run(&mut kernel, 3, 0, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].state, State::Ready);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [4, 0, 0, 0]);
+    }
+
+    #[test]
     fn call_reply_works_in_both_rendezvous_orders() {
         for server_first in [true, false] {
             let mut kernel = boot();
@@ -566,7 +649,7 @@ mod tests {
                 kernel.current = SERVER;
                 syscall(&mut kernel, 2, 99, [88; 4]);
                 assert_eq!(kernel.current, CLIENT);
-                assert_eq!(kernel.tasks[SERVER].state, State::Receiving);
+                assert_eq!(kernel.tasks[SERVER].state, State::Receiving(false));
             }
             syscall(&mut kernel, 1, 2, [1, 2, 3, 4]);
             assert_eq!(kernel.current, SERVER);

@@ -81,6 +81,25 @@ pub extern "C" fn close(fd: c_int) -> c_int {
     }
 }
 
+/// # Safety
+/// A non-null fds points to two writable C ints.
+#[no_mangle]
+pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
+    if fds.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::pipe() {
+        Ok((read, write)) => {
+            unsafe {
+                fds.write(read);
+                fds.add(1).write(write);
+            }
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn dup(fd: c_int) -> c_int {
     crate::dup(fd).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
