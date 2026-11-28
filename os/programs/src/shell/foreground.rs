@@ -11,7 +11,7 @@ use dcpu32_user::{
 };
 use dcpu32_user::termios::{Termios, TCSADRAIN};
 
-const WAIT_CHANGES: u32 = WUNTRACED | WCONTINUED;
+pub(super) const WAIT_CHANGES: u32 = WUNTRACED | WCONTINUED;
 
 #[derive(Clone, Copy)]
 pub(super) struct Terminal {
@@ -133,7 +133,7 @@ impl Launch {
 }
 
 pub(super) fn refresh(jobs: &mut Jobs) {
-    if jobs.entries().next().is_none() {
+    if !jobs.has_tracked_children() {
         return;
     }
     loop {
@@ -245,7 +245,7 @@ pub(super) fn resume<'a>(
         let shell_modes = terminal.modes()?;
         write_all(1, job.command())?;
         write_all(1, b"\n")?;
-        terminal.give_to(job.group)?;
+        terminal.give_to(job.group.unwrap())?;
         let continue_job: Result<(), u32> = (|| {
             if job.stop_signal().is_some() {
                 if let Some(modes) = job.modes {
@@ -272,7 +272,7 @@ pub(super) fn resume<'a>(
 }
 
 fn continue_group(job: &mut Job) -> Result<(), u32> {
-    let group = job.group;
+    let group = job.group.unwrap();
     kill(-group, SIGCONT)?;
     // Exit can replace a pending WCONTINUED notification. A direct child
     // may have left the group before its stop.
@@ -343,8 +343,9 @@ pub(super) fn resume_background<'a>(
 pub(super) fn hang_up(jobs: &mut Jobs) {
     refresh(jobs);
     for job in jobs.entries().filter(|job| job.stop_signal().is_some()) {
-        let _ = kill(-job.group, SIGHUP);
-        let _ = kill(-job.group, SIGCONT);
+        let group = job.group.unwrap();
+        let _ = kill(-group, SIGHUP);
+        let _ = kill(-group, SIGCONT);
     }
 }
 
@@ -393,7 +394,7 @@ fn print_job(jobs: &mut Jobs, id: usize, listing: Listing) -> Result<(), ()> {
 fn report(jobs: &Jobs, job: &Job, listing: Listing, fd: i32) -> Result<(), u32> {
     let mut digits = [0; 20];
     if matches!(listing, Listing::Group) {
-        write_all(fd, number(job.group as u64, &mut digits))?;
+        write_all(fd, number(job.group.unwrap() as u64, &mut digits))?;
         return write_all(fd, b"\n");
     }
     let current = jobs.preferred(None);
@@ -416,7 +417,7 @@ fn report(jobs: &Jobs, job: &Job, listing: Listing, fd: i32) -> Result<(), u32> 
     write_all(fd, number(job.id as u64, &mut digits))?;
     write_all(fd, marker)?;
     if matches!(listing, Listing::Long) {
-        write_all(fd, number(job.group as u64, &mut digits))?;
+        write_all(fd, number(job.group.unwrap() as u64, &mut digits))?;
         write_all(fd, b" ")?;
     }
     match job.status() {

@@ -8,7 +8,7 @@ use crate::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
     close, dup2, execve, exit, fcntl, fork, open, pipe, read, tcgetattr, waitpid,
-    CWD_MAX, EACCES, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX, WNOHANG,
+    CWD_MAX, EACCES, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
 };
 
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
@@ -172,10 +172,8 @@ impl Shell<'_> {
 
     // True means the shell itself should exit.
     fn line(&mut self, line: &[u8], interactive: bool) -> bool {
-        if self.terminal.is_none() && self.last_background.is_some() {
-            // Non-job-control children have no job numbers. Reclaim exited
-            // slots between commands without waiting for live background work.
-            while let Ok((1.., _)) = waitpid(-1, WNOHANG) {}
+        if !interactive {
+            foreground::refresh(&mut self.jobs);
         }
         let pipeline = match Pipeline::parse_with_background(line, self.status, self.last_background) {
             Ok(pipeline) => pipeline,
@@ -232,6 +230,7 @@ impl Shell<'_> {
             b"jobs" => foreground::list(&mut self.jobs, args),
             b"fg" => foreground::resume(&mut self.jobs, terminal, args),
             b"bg" => foreground::resume_background(&mut self.jobs, terminal, args, &mut self.last_background),
+            b"wait" => super::wait::run(&mut self.jobs, args),
             _ => unreachable!(),
         }
     }
@@ -344,18 +343,22 @@ impl Shell<'_> {
             if background {
                 let pid = pids[n - 1];
                 self.last_background = Some(pid);
-                if self.terminal.is_some() {
-                    let job = Job::new(launch.as_ref().unwrap().group(), &pids[..n], pipeline.command(line));
+                let group = self.terminal.map(|_| launch.as_ref().unwrap().group());
+                let job = Job::new(group, &pids[..n], pipeline.command(line));
+                if group.is_some() {
                     foreground::announce(&mut self.jobs, job);
-                } else if interactive {
-                    let mut digits = [0; 20];
-                    let _ = write_all(2, number(pid as u64, &mut digits));
-                    let _ = write_all(2, b"\n");
+                } else {
+                    self.jobs.retain(job);
+                    if interactive {
+                        let mut digits = [0; 20];
+                        let _ = write_all(2, number(pid as u64, &mut digits));
+                        let _ = write_all(2, b"\n");
+                    }
                 }
                 return 0;
             }
             if let (Some((terminal, modes)), Some(launch)) = (foreground, &launch) {
-                let job = Job::new(launch.group(), &pids[..n], line);
+                let job = Job::new(Some(launch.group()), &pids[..n], line);
                 return foreground::wait(&mut self.jobs, job, terminal, modes, false);
             }
         }
@@ -409,7 +412,7 @@ impl Shell<'_> {
             exit(0);
         };
         if is_builtin(command) {
-            if command == b"jobs" {
+            if matches!(command, b"jobs" | b"wait") {
                 self.jobs = Jobs::new();
             }
             exit(i32::from(self.builtin(command, args, None)));
@@ -493,7 +496,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg") || is_special_builtin(name)
+    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait") || is_special_builtin(name)
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {

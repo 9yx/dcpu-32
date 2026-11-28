@@ -95,6 +95,25 @@ exit $?
             ("command", b"/sample\nexit $?", b"sh: /sample: cannot execute\nshell status 126\n"),
             ("script", b"cat &\ncd /tmp &\nexit 42 &\npwd\nexit $?\n",
              b"/\nshell status 0\n"),
+            ("script", b"""
+pwd >/tmp/0
+pwd >/tmp/37
+pwd >/tmp/127
+exit 37 &
+pwd
+: | wait $!
+wc -c /tmp/$?
+wait 2147483647 $!
+wc -c /tmp/$?
+wait $!
+wc -c /tmp/$?
+exit 37 &
+wait
+wc -c /tmp/$?
+wait $!
+wc -c /tmp/$?
+exit 0
+""", b"/\n2 /tmp/127\n2 /tmp/37\n2 /tmp/127\n2 /tmp/0\n2 /tmp/127\nshell status 0\n"),
             ("command", b"cat | | wc\nwc -l /sample",
              b"sh: syntax error\nshell status 2\n"),
             ("script", b"""
