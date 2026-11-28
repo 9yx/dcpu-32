@@ -61,6 +61,8 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     terminal: Terminal,
     fs: FileSystem<'a, D>,
     next_pending: usize,
+    terminal_waiters: u32,
+    terminal_counts: [usize; MAX_TASKS],
 }
 
 impl Server<'static, NoDisk> {
@@ -91,6 +93,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal: Terminal::new(),
             fs: FileSystem::new(disk),
             next_pending: 0,
+            terminal_waiters: 0,
+            terminal_counts: [0; MAX_TASKS],
         }
     }
 
@@ -114,8 +118,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
-    /// Return a reply or defer the authenticated call until the pipe is ready.
-    /// The UART adapter waits on the first byte and polls for further input.
+    /// Reply to an authenticated call or defer it until device input is ready.
     pub fn request(
         &mut self,
         caller: u32,
@@ -139,7 +142,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     fn dispatch_request(
         &mut self, caller: u32, request: Message, put: impl FnMut(u8),
-        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+        mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
         let Some(slot) = task_slot(caller).filter(|&slot| slot != SERVER_SLOT) else {
             return Some([EINVAL, 0, 0, 0]);
@@ -177,6 +180,22 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             PipeRequest::Reply(reply) => return Some(reply),
             PipeRequest::Other => (),
         }
+        if operation == READ {
+            let count = (request[0] >> 16) as usize;
+            let file = process.descriptors.get(request[1]);
+            let Ok(console @ OpenFile::Console(_, End::Read)) = file else {
+                return Some(self.read_inline_file(file, count));
+            };
+            let reply = self.terminal_read(count, put, || get(false));
+            if reply.is_none() {
+                if self.files.is_nonblocking(console) {
+                    return Some([crate::EAGAIN, 0, 0, 0]);
+                }
+                self.terminal_waiters |= 1 << slot;
+                self.terminal_counts[slot] = count;
+            }
+            return reply;
+        }
         let mut request_context = Request {
             files: &mut self.files,
             descriptors: &mut process.descriptors,
@@ -212,16 +231,76 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.pathname = Pathname::new();
                 process.exec.reset();
                 process.pipe.reset();
+                self.terminal_waiters &= !(1 << slot);
             }
         }
         self.fs.close_released(self.files.take_closed_archive());
     }
 
-    /// Discard a blocked pipe operation before acknowledging the kernel event.
-    pub fn cancel_pipe(&mut self, pid: u32) -> bool {
-        task_slot(pid)
-            .map(|slot| &mut self.processes[slot])
-            .is_some_and(|process| process.pid == pid && process.pipe.cancel())
+    /// Discard a blocked I/O operation before acknowledging the kernel event.
+    pub fn cancel_io(&mut self, pid: u32) -> bool {
+        let Some(slot) = task_slot(pid).filter(|&slot| self.processes[slot].pid == pid)
+        else {
+            return false;
+        };
+        let terminal = self.terminal_waiters & (1 << slot) != 0;
+        self.terminal_waiters &= !(1 << slot);
+        terminal || self.processes[slot].pipe.cancel()
+    }
+
+    #[inline]
+    pub fn waits_for_terminal(&self) -> bool {
+        self.terminal_waiters != 0
+    }
+
+    pub fn next_terminal_reply(
+        &mut self, put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
+    ) -> Option<(u32, Message)> {
+        if !self.waits_for_terminal() {
+            return None;
+        }
+        let slot = self.terminal_waiters.trailing_zeros() as usize;
+        let reply = self.terminal_read(self.terminal_counts[slot], put, get)?;
+        self.terminal_waiters &= !(1 << slot);
+        Some((self.processes[slot].pid, reply))
+    }
+
+    fn terminal_read(
+        &mut self, count: usize, put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
+    ) -> Option<Message> {
+        let mut bytes = [0; INLINE];
+        let Some(output) = bytes.get_mut(..count) else {
+            return Some([EINVAL, 0, 0, 0]);
+        };
+        match self.terminal.read(output, put, get) {
+            Ok(Some(n)) => Some(read_reply(n as u32, bytes)),
+            Ok(None) => None,
+            Err(errno) => Some([errno, 0, 0, 0]),
+        }
+    }
+
+    fn read_inline_file(&mut self, file: Result<OpenFile, u32>, count: usize) -> Message {
+        if count > INLINE {
+            return [EINVAL, 0, 0, 0];
+        }
+        let mut bytes = [0; INLINE];
+        let output = &mut bytes[..count];
+        let result = file.and_then(|file| match file {
+            OpenFile::Console(..) | OpenFile::Pipe(..) => Err(EBADF),
+            OpenFile::Filesystem(index) => {
+                let description = self.files.file(index);
+                if !description.can_read() {
+                    return Err(EBADF);
+                }
+                let read = self.fs.read(description.node, description.offset, output)?;
+                description.offset += read as u64;
+                Ok(read as u32 | READ_REGULAR)
+            }
+        });
+        match result {
+            Ok(count) => read_reply(count, bytes),
+            Err(errno) => [errno, 0, 0, 0],
+        }
     }
 
     pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {
@@ -322,7 +401,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
-            READ => return self.read(fd, count, put, get),
             READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
             WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => self.write_buffer(caller, fd, hi as usize),
             op @ (OPENAT | MKDIRAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT)
@@ -872,39 +950,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(count as u32)
     }
 
-    fn read(
-        &mut self,
-        fd: u32,
-        count: usize,
-        put: impl FnMut(u8),
-        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
-    ) -> Message {
-        if count > INLINE {
-            return [EINVAL, 0, 0, 0];
-        }
-        let mut bytes = [0; INLINE];
-        let output = &mut bytes[..count];
-        let result = self.descriptors.get(fd).and_then(|file| match file {
-            file @ OpenFile::Console(_, End::Read) => self.terminal
-                .read(output, self.files.is_nonblocking(file), put, get)
-                .map(|count| count as u32),
-            OpenFile::Console(_, End::Write) | OpenFile::Pipe(..) => Err(EBADF),
-            OpenFile::Filesystem(index) => {
-                let description = self.files.file(index);
-                if !description.can_read() {
-                    return Err(EBADF);
-                }
-                let read = self.fs.read(description.node, description.offset, output)?;
-                description.offset += read as u64;
-                Ok(read as u32 | READ_REGULAR)
-            }
-        });
-        match result {
-            Ok(count) => read_reply(count, bytes),
-            Err(errno) => [errno, 0, 0, 0],
-        }
-    }
-
     fn seek(&mut self, fd: u32, offset: i64, whence: u32) -> Result<i64, u32> {
         let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
             return Err(ESPIPE);
@@ -994,6 +1039,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_terminal_read_can_resume_after_a_mode_change_without_input() {
+        let mut server = Server::new();
+        let mut pending = Some(b'x');
+        assert_eq!(server.request(1, [READ | 2 << 16, 0, 0, 0], |_| {}, |_| Ok(pending.take())), None);
+        assert!(server.waits_for_terminal());
+        let mut attrs = Termios::INITIAL;
+        attrs.c_lflag = 0;
+        let (flags, chars) = attrs.encode();
+        let change = [TCSETATTR | TCSANOW << 16, 0, flags, chars];
+        assert_eq!(server.dispatch(3, change, |_| panic!(), |_| panic!()), [0; 4]);
+        assert_eq!(
+            server.next_terminal_reply(|_| panic!(), || Ok(None)),
+            Some((1, read_reply(1, *b"x\0\0\0\0\0\0\0"))),
+        );
+        assert!(!server.waits_for_terminal());
+    }
+
+    #[test]
     fn pipe_reads_and_writes_defer_until_progress_or_last_endpoint_close() {
         let mut server = Server::with_disk(NoDisk, |_| Ok(3));
         let request = |server: &mut Server<'_, NoDisk>, pid, words| {
@@ -1011,9 +1074,9 @@ mod tests {
         assert_eq!(server.next_pipe_reply(), Some((1, [0, READ_PIPE | 8, 42, 0])));
 
         assert_eq!(request(&mut server, 1, read), None);
-        assert!(!server.cancel_pipe(1 + MAX_TASKS as u32));
-        assert!(server.cancel_pipe(1));
-        assert!(!server.cancel_pipe(1));
+        assert!(!server.cancel_io(1 + MAX_TASKS as u32));
+        assert!(server.cancel_io(1));
+        assert!(!server.cancel_io(1));
         assert_eq!(request(&mut server, 3, write), Some([0, 8, 0, 0]));
         assert_eq!(server.next_pipe_reply(), None);
         assert_eq!(request(&mut server, 1, read), Some([0, READ_PIPE | 8, 42, 0]));
@@ -1026,7 +1089,7 @@ mod tests {
         assert_eq!(request(&mut server, 1, read), Some([0, READ_PIPE | 8, 42, 0]));
         assert_eq!(server.next_pipe_reply(), Some((3, [0, 8, 0, 0])));
         assert_eq!(request(&mut server, 3, write), None);
-        assert!(server.cancel_pipe(3));
+        assert!(server.cancel_io(3));
         assert_eq!(request(&mut server, 1, read), Some([0, READ_PIPE | 8, 42, 0]));
         assert_eq!(server.next_pipe_reply(), None);
         assert_eq!(request(&mut server, 3, write), Some([0, 8, 0, 0]));
@@ -1138,7 +1201,7 @@ mod tests {
             [0, 0, chars, 0]
         );
         let reply = server.dispatch(1, [READ | 1 << 16, 0, 0, 0], |_| panic!(), |block| {
-            assert!(block);
+            assert!(!block);
             Ok(Some(b'X'))
         });
         assert_eq!(reply, [0, 1, u32::from(b'X'), 0]);
@@ -1187,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn read_blocks_only_for_the_first_byte_and_honors_descriptor_mode() {
+    fn raw_terminal_waits_for_the_first_byte_and_returns_the_available_prefix() {
         let mut server = Server::new();
         let mut read = |size: u32, fd| {
             server.dispatch(1, [READ | (size << 16), fd, 0, 0], |_| panic!(), |_| panic!())
@@ -1196,13 +1259,14 @@ mod tests {
         assert_eq!(read(1, 1), [EBADF, 0, 0, 0]);
         server.terminal.attrs.c_lflag = 0;
         server.terminal.attrs.c_iflag = 0;
-        let mut input = [(true, Some(0xff)), (false, Some(0)), (false, None)].into_iter();
-        let reply = server.dispatch(1, [READ | 8 << 16, 0, 0, 0], |_| panic!(), |block| {
-            let (expected, byte) = input.next().unwrap();
-            assert_eq!(block, expected);
-            Ok(byte)
-        });
-        assert_eq!(reply, [0, 2, 0xff, 0]);
+        let request = [READ | 8 << 16, 0, 0, 0];
+        assert_eq!(server.request(1, request, |_| panic!(), |block| {
+            assert!(!block);
+            Ok(None)
+        }), None);
+        let mut input = [Some(0xff), Some(0), None].into_iter();
+        let reply = server.next_terminal_reply(|_| panic!(), || Ok(input.next().unwrap()));
+        assert_eq!(reply, Some((1, [0, 2, 0xff, 0])));
         assert!(input.next().is_none());
     }
 }

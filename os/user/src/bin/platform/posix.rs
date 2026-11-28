@@ -2,7 +2,7 @@
 
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller,
-    receive_event, reply, reply_with_signal, reply_with_uids, server::Server, signal::SIGPIPE, wait_for_uart,
+    receive_event_with_uart, reply, reply_with_signal, reply_with_uids, server::Server, signal::SIGPIPE,
     Message, ServerEvent, EPIPE,
 };
 
@@ -11,27 +11,25 @@ fn put(byte: u8) {
     unsafe { (0xffff_2004 as *mut u32).write_volatile(u32::from(byte)) };
 }
 
-fn get(block: bool) -> Result<Option<u8>, u32> {
-    let data = 0xffff_2000 as *const u32;
+fn get() -> Result<Option<u8>, u32> {
+    let word = unsafe { (0xffff_2000 as *const u32).read_volatile() };
+    Ok((word != u32::MAX).then_some(word as u8))
+}
+
+fn receive(watch_uart: bool) -> Option<ServerEvent> {
     let enable = 0xffff_200c as *mut u32;
-    let ack = 0xffff_2010 as *mut u32;
-    loop {
-        let word = unsafe { data.read_volatile() };
-        if word != u32::MAX {
-            return Ok(Some(word as u8));
-        }
-        if !block {
-            return Ok(None);
-        }
-        // The kernel unmasks the board line only while this driver is waiting.
+    if watch_uart {
+        // RX is a level source. A byte queued before enable still raises it.
         unsafe {
-            ack.write_volatile(1);
+            (0xffff_2010 as *mut u32).write_volatile(1);
             enable.write_volatile(1);
         }
-        let notified = wait_for_uart();
-        unsafe { enable.write_volatile(0) };
-        notified?;
     }
+    let event = receive_event_with_uart(watch_uart);
+    if watch_uart {
+        unsafe { enable.write_volatile(0) };
+    }
+    event
 }
 
 pub const fn service<'a, D: BlockDevice>(
@@ -54,10 +52,10 @@ fn reply_to_client(caller: u32, words: Message) -> bool {
 }
 
 pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
-    while let Some(event) = receive_event() {
+    while let Some(event) = receive(server.waits_for_terminal()) {
         match event {
             ServerEvent::Call(caller, request) => {
-                let sent = match server.request(caller, request, put, get) {
+                let sent = match server.request(caller, request, put, |_| get()) {
                     Some(words) => match server.reply_user_ids(caller, request, words) {
                         Some(ids) => reply_with_uids(caller, ids),
                         None => reply_to_client(caller, words),
@@ -70,9 +68,18 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
             }
             ServerEvent::Exit(pid) => server.process_exited(pid),
             ServerEvent::Interrupt(pid) => {
-                if !server.cancel_pipe(pid) || !cancel_deferred(pid) {
+                if !server.cancel_io(pid) || !cancel_deferred(pid) {
                     return 1;
                 }
+            }
+            ServerEvent::Uart => (),
+        }
+        while server.waits_for_terminal() {
+            let Some((caller, words)) = server.next_terminal_reply(put, get) else {
+                break;
+            };
+            if !reply_to_client(caller, words) {
+                return 1;
             }
         }
         while let Some((caller, words)) = server.next_pipe_reply() {

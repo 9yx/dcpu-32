@@ -1,5 +1,5 @@
 //! Signal dispositions and delivery at the boundary of user execution.
-use super::{process::listed, Context, Kernel, State, WaitTarget, A, EINVAL, EPERM, ESRCH, SERVER, SP};
+use super::{process::listed, Context, Kernel, State, WaitTarget, A, EINVAL, EPERM, ESRCH, SP};
 use dcpu32_os_abi::signal::*;
 
 const LINK: usize = 14;
@@ -250,8 +250,8 @@ impl Kernel {
                 }
             }
         }
-        if self.deferred_interrupts != 0 && self.tasks[SERVER].state == State::Receiving(true) {
-            self.receive(SERVER, true);
+        if self.deferred_interrupts != 0 {
+            self.wake_posix_receiver();
         }
         match result {
             Ok(()) => self.tasks[caller].frame.complete(0, 0, [0; 4]),

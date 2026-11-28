@@ -23,6 +23,10 @@ pub const WAITPID: u32 = 6;
 pub const EXEC_CALLER: u32 = 7;
 pub const DEFER_REPLY: u32 = 8;
 pub const RECEIVE_EVENT: u32 = 9;
+/// Flag in B for RECEIVE_EVENT. Only arm UART while the receiver sleeps.
+pub const RECEIVE_UART: u32 = 1;
+/// Kernel event at endpoint zero, with this selector in C.
+pub const EVENT_UART: u32 = 2;
 pub const CALL_WRITE_BUFFER: u32 = 10;
 pub const COPY_TO_CALLER: u32 = 11;
 pub const CALL_READ_BUFFER: u32 = 12;

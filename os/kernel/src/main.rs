@@ -59,18 +59,24 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
         |request| unsafe { (&mut *memory).prepare_exec(request) },
         |request| unsafe { (&*memory).copy_to_caller(request) },
     );
+    let selected = kernel.selected();
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }
-    kernel.selected()
+    selected
 }
 
 /// Called after WFI with IE clear. There is no user frame to save.
 #[no_mangle]
 pub extern "C" fn kernel_wake() -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
+    let waiting = kernel.waiting_for_uart();
     interrupts::service(kernel);
-    kernel.selected()
+    let selected = kernel.selected();
+    if waiting != kernel.waiting_for_uart() {
+        interrupts::uart_mask(kernel.waiting_for_uart());
+    }
+    selected
 }
 
 #[cfg(not(test))]

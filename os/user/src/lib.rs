@@ -115,7 +115,7 @@ pub const SEEK_END: u32 = 2;
 pub use transport::{
     cancel_deferred,
     copy_from_caller, copy_to_caller, defer_reply, exchange_archive, exec_caller, exit, fork_caller, getpgid, getpgrp,
-    getppid, getsid, receive, receive_event, reply, reply_with_signal, reply_with_uids, setpgid, setsid, wait_for_uart,
+    getppid, getsid, receive, receive_event, receive_event_with_uart, reply, reply_with_signal, reply_with_uids, setpgid, setsid, wait_for_uart,
     waitpid, ServerEvent,
 };
 

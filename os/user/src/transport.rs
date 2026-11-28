@@ -4,7 +4,7 @@ use dcpu32_os_abi::{
     ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
     COPY_TO_CALLER, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
-    IO_BUFFER_MAX, WAITPID,
+    EVENT_UART, IO_BUFFER_MAX, RECEIVE_UART, WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -96,12 +96,20 @@ pub enum ServerEvent {
     Call(u32, Message),
     Exit(u32),
     Interrupt(u32),
+    Uart,
 }
 
 pub fn receive_event() -> Option<ServerEvent> {
-    let reply = invoke(RECEIVE_EVENT, 0, [0; 4]);
+    receive_event_with_uart(false)
+}
+
+/// Wait for IPC or a level interrupt when a terminal reader needs input.
+pub fn receive_event_with_uart(watch_uart: bool) -> Option<ServerEvent> {
+    let interest = if watch_uart { RECEIVE_UART } else { 0 };
+    let reply = invoke(RECEIVE_EVENT, 0, [interest, 0, 0, 0]);
     (reply.status == 0).then(|| match (reply.endpoint, reply.words[1]) {
         (0, EVENT_INTERRUPT) => ServerEvent::Interrupt(reply.words[0]),
+        (0, EVENT_UART) => ServerEvent::Uart,
         (0, _) => ServerEvent::Exit(reply.words[0]),
         (pid, _) => ServerEvent::Call(pid, reply.words),
     })

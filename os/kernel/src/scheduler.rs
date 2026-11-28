@@ -9,7 +9,7 @@ use dcpu32_os_abi::signal::{
 use dcpu32_os_abi::{
     task_slot, BootTask, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
-    GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, SERVER_PID,
+    EVENT_UART, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
     SERVER_SLOT as SERVER, SETPGID, SETSID, WAITPID,
 };
 
@@ -76,7 +76,7 @@ impl Context {
 enum State {
     Ready,
     Sending,
-    Receiving(bool),
+    Receiving(Receive),
     AwaitingReply,
     DeferredReply,
     WaitingForUart,
@@ -84,6 +84,13 @@ enum State {
     ForkPending,
     Zombie(u32),
     Dead,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Receive {
+    Plain,
+    Events,
+    EventsAndUart,
 }
 
 #[derive(Clone, Copy)]
@@ -266,16 +273,22 @@ impl Kernel {
     }
 
     pub fn waiting_for_uart(&self) -> bool {
-        self.tasks[SERVER].state == State::WaitingForUart
+        matches!(
+            self.tasks[SERVER].state,
+            State::WaitingForUart | State::Receiving(Receive::EventsAndUart)
+        )
     }
 
     pub fn uart_ready(&mut self) {
-        if self.waiting_for_uart() {
-            self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
-            self.tasks[SERVER].state = State::Ready;
-            if self.tasks[self.current].state != State::Ready {
-                self.rotate();
-            }
+        let event = match self.tasks[SERVER].state {
+            State::WaitingForUart => [0; 4],
+            State::Receiving(Receive::EventsAndUart) => [0, EVENT_UART, 0, 0],
+            _ => return,
+        };
+        self.tasks[SERVER].frame.complete(0, 0, event);
+        self.tasks[SERVER].state = State::Ready;
+        if self.tasks[self.current].state != State::Ready {
+            self.rotate();
         }
     }
 
@@ -339,14 +352,14 @@ impl Kernel {
         }
 
         self.close_calls(dead, pid);
-        if self.tasks[SERVER].state == State::Receiving(true) && !self.is_service(dead) {
-            self.receive(SERVER, true);
+        if !self.is_service(dead) {
+            self.wake_posix_receiver();
         }
-        if self.tasks[SERVER].state == State::Receiving(false) && !self.clients_alive(SERVER) {
+        if self.tasks[SERVER].state == State::Receiving(Receive::Plain) && !self.clients_alive(SERVER) {
             self.tasks[SERVER].fail();
         }
         if self.archive && dead == SERVER
-            && self.tasks[ARCHIVE_SLOT].state == State::Receiving(false)
+            && self.tasks[ARCHIVE_SLOT].state == State::Receiving(Receive::Plain)
         {
             self.tasks[ARCHIVE_SLOT].fail();
         }
@@ -493,12 +506,20 @@ impl Kernel {
         self.pending_count -= 1;
     }
 
-    fn receive(&mut self, server: usize, events: bool) {
+    fn wake_posix_receiver(&mut self) {
+        if let State::Receiving(mode @ (Receive::Events | Receive::EventsAndUart)) =
+            self.tasks[SERVER].state
+        {
+            self.receive(SERVER, mode);
+        }
+    }
+
+    fn receive(&mut self, server: usize, mode: Receive) {
         if self.reply_owner[server].is_some() {
             self.tasks[server].fail();
             return;
         }
-        if events {
+        if mode != Receive::Plain {
             if let Some(pid) = self.exited.iter_mut().find(|pid| **pid != 0) {
                 // Endpoint zero is reserved for events from the kernel.
                 self.tasks[server].frame.complete(0, 0, [core::mem::take(pid), 0, 0, 0]);
@@ -522,7 +543,7 @@ impl Kernel {
             self.remove_pending(index);
             self.deliver(server, caller);
         } else if self.clients_alive(server) {
-            self.tasks[server].state = State::Receiving(events);
+            self.tasks[server].state = State::Receiving(mode);
         } else {
             self.tasks[server].fail();
         }
@@ -712,8 +733,12 @@ impl Kernel {
                     self.call_buffer(ARCHIVE_SLOT, caller, start, capacity);
                 }
             }
-            (2, receiver) if self.is_service(receiver) => self.receive(receiver, false),
-            (RECEIVE_EVENT, SERVER) => self.receive(SERVER, true),
+            (2, receiver) if self.is_service(receiver) => self.receive(receiver, Receive::Plain),
+            (RECEIVE_EVENT, SERVER) => match frame.regs[B] {
+                0 => self.receive(SERVER, Receive::Events),
+                RECEIVE_UART => self.receive(SERVER, Receive::EventsAndUart),
+                _ => self.tasks[SERVER].error(EINVAL),
+            },
             (3, receiver) if self.is_service(receiver) => self.reply(frame.regs[A], frame.payload(), None),
             (REPLY_SIGNAL, SERVER) => {
                 let mut words = frame.payload();
@@ -863,6 +888,30 @@ mod tests {
     }
 
     #[test]
+    fn uart_interest_ends_when_ipc_or_uart_wakes_the_receiver() {
+        let mut k = boot_four();
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [RECEIVE_UART, 0, 0, 0]);
+        assert!(k.waiting_for_uart());
+        run(&mut k, CLIENT, 1, SERVER_PID, [7; 4]);
+        assert!(!k.waiting_for_uart());
+        k.uart_ready();
+        assert_eq!(k.tasks[SERVER].frame.regs[A], 1);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [7; 4]);
+        run(&mut k, SERVER, 3, 1, [0; 4]);
+
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [RECEIVE_UART, 0, 0, 0]);
+        assert!(k.waiting_for_uart());
+        k.uart_ready();
+        assert!(!k.waiting_for_uart());
+        assert_eq!(k.tasks[SERVER].frame.regs[A], 0);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [0, EVENT_UART, 0, 0]);
+
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        k.uart_ready();
+        assert_eq!(k.tasks[SERVER].state, State::Receiving(Receive::Events));
+    }
+
+    #[test]
     fn a_deferred_call_stays_asleep_until_cancellation_is_acknowledged() {
         use dcpu32_os_abi::signal::{RESTART_DEFERRED, SA_RESTART, SIGUSR1};
 
@@ -880,9 +929,10 @@ mod tests {
                 run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
             } else {
                 run(&mut k, SERVER, DEFER_REPLY, 1, [0; 4]);
-                run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
-                assert_eq!(k.tasks[SERVER].state, State::Receiving(true));
+                run(&mut k, SERVER, RECEIVE_EVENT, 0, [RECEIVE_UART, 0, 0, 0]);
+                assert!(k.waiting_for_uart());
                 run(&mut k, 3, KILL, 1, [signal, 0, 0, 0]);
+                assert!(!k.waiting_for_uart());
             }
             assert_eq!(k.tasks[SERVER].frame.regs[A], 0);
             assert_eq!(k.tasks[SERVER].frame.payload(), [1, EVENT_INTERRUPT, 0, 0]);
@@ -1036,7 +1086,7 @@ mod tests {
         assert_eq!(kernel.tasks[SERVER].frame.regs[A], 1);
         run(&mut kernel, SERVER, 3, 1, [0; 4]);
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
-        assert_eq!(kernel.tasks[SERVER].state, State::Receiving(true));
+        assert_eq!(kernel.tasks[SERVER].state, State::Receiving(Receive::Events));
         run(&mut kernel, 3, 0, 0, [0; 4]);
         assert_eq!(kernel.tasks[SERVER].state, State::Ready);
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [4, 0, 0, 0]);
@@ -1128,7 +1178,7 @@ mod tests {
                 kernel.current = SERVER;
                 syscall(&mut kernel, 2, 99, [88; 4]);
                 assert_eq!(kernel.current, CLIENT);
-                assert_eq!(kernel.tasks[SERVER].state, State::Receiving(false));
+                assert_eq!(kernel.tasks[SERVER].state, State::Receiving(Receive::Plain));
             }
             syscall(&mut kernel, 1, 2, [1, 2, 3, 4]);
             assert_eq!(kernel.current, SERVER);

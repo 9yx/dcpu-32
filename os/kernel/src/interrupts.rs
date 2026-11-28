@@ -19,7 +19,6 @@ pub fn service(kernel: &mut Kernel) {
         unsafe { TIMER_COMMAND.write_volatile(1) };
     }
     if pending & UART != 0 {
-        uart_mask(false);
         kernel.uart_ready();
     }
 }

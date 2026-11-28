@@ -1,5 +1,5 @@
-//! Terminal input discipline. The UART and wait-for-interrupt adapter supply bytes.
-use crate::{termios::*, EAGAIN, EIO};
+//! Terminal input discipline. The device adapter supplies available bytes.
+use crate::termios::*;
 
 const MAX_CANON: usize = 256;
 
@@ -31,18 +31,16 @@ impl Terminal {
     pub(crate) fn read(
         &mut self,
         output: &mut [u8],
-        nonblocking: bool,
         mut put: impl FnMut(u8),
-        mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
-    ) -> Result<usize, u32> {
+        mut get: impl FnMut() -> Result<Option<u8>, u32>,
+    ) -> Result<Option<usize>, u32> {
         if output.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
-        let no_input = if nonblocking { EAGAIN } else { EIO };
         if self.attrs.c_lflag & ICANON != 0 {
             while !self.ready {
-                let byte = self.map_input(get(!nonblocking)?.ok_or(no_input)?);
-                self.canonical_byte(byte, &mut put);
+                let Some(byte) = get()? else { return Ok(None); };
+                self.canonical_byte(self.map_input(byte), &mut put);
             }
         } else if self.length != 0 {
             // A mode change can leave an interrupted canonical line pending.
@@ -55,20 +53,20 @@ impl Terminal {
             if self.consumed == self.length {
                 self.discard();
             }
-            return Ok(count);
+            return Ok(Some(count));
         }
         for (i, dst) in output.iter_mut().enumerate() {
-            match get(i == 0 && !nonblocking) {
+            match get() {
                 Ok(Some(byte)) => {
                     *dst = self.map_input(byte);
                     self.echo(*dst, &mut put);
                 }
-                Ok(None) | Err(_) if i != 0 => return Ok(i),
-                Ok(None) => return Err(no_input),
+                Ok(None) | Err(_) if i != 0 => return Ok(Some(i)),
+                Ok(None) => return Ok(None),
                 Err(errno) => return Err(errno),
             }
         }
-        Ok(output.len())
+        Ok(Some(output.len()))
     }
 
     fn map_input(&self, byte: u8) -> u8 {
