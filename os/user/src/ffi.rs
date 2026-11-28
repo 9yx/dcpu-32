@@ -342,6 +342,44 @@ pub unsafe extern "C" fn linkat(
     unsafe { with_path_pair(old, new, |old, new| crate::linkat(oldfd, old, newfd, new, flags as u32)) }
 }
 
+/// # Safety
+/// Both arguments point to readable C strings.
+#[no_mangle]
+pub unsafe extern "C" fn symlink(target: *const c_char, path: *const c_char) -> c_int {
+    unsafe { symlinkat(target, crate::AT_FDCWD, path) }
+}
+
+/// # Safety
+/// The target and pathname point to readable C strings.
+#[no_mangle]
+pub unsafe extern "C" fn symlinkat(target: *const c_char, dirfd: c_int, path: *const c_char) -> c_int {
+    unsafe { with_path_pair(target, path, |target, path| crate::symlinkat(target, dirfd, path)) }
+}
+
+/// # Safety
+/// The pathname is a readable C string. A nonzero len requires writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn readlink(path: *const c_char, output: *mut c_char, len: usize) -> isize {
+    unsafe { readlinkat(crate::AT_FDCWD, path, output, len) }
+}
+
+/// # Safety
+/// The pathname is a readable C string. A nonzero len requires writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn readlinkat(
+    dirfd: c_int, path: *const c_char, output: *mut c_char, len: usize,
+) -> isize {
+    if len > isize::MAX as usize {
+        return failure(EINVAL as c_int);
+    }
+    if len != 0 && output.is_null() {
+        return failure(EFAULT);
+    }
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| unsafe { crate::client::readlink_into(dirfd, path, output.cast(), len) });
+    result.map_or_else(|errno| failure(errno as c_int), |count| count as isize)
+}
+
 unsafe fn with_path_pair(
     old: *const c_char, new: *const c_char, operation: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
 ) -> c_int {
@@ -358,6 +396,13 @@ unsafe fn with_path_pair(
 #[no_mangle]
 pub unsafe extern "C" fn stat(path: *const core::ffi::c_char, output: *mut crate::stat::Stat) -> c_int {
     unsafe { fstatat(crate::AT_FDCWD, path, output, 0) }
+}
+
+/// # Safety
+/// The path is a readable C string. A non-null output points to a writable Stat.
+#[no_mangle]
+pub unsafe extern "C" fn lstat(path: *const c_char, output: *mut crate::stat::Stat) -> c_int {
+    unsafe { fstatat(crate::AT_FDCWD, path, output, crate::AT_SYMLINK_NOFOLLOW as c_int) }
 }
 
 /// # Safety

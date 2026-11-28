@@ -28,17 +28,23 @@ with tempfile.TemporaryDirectory() as tmp:
         info = tarfile.TarInfo("bulk.bin")
         info.size = len(bulk)
         archive.addfile(info, io.BytesIO(bulk))
+        for path, target in (("shortcut", "docs"), ("tmp-link", "/tmp"),
+                             ("docs/child/note", "../first-note.txt")):
+            info = tarfile.TarInfo(path)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            archive.addfile(info)
     broken = Path(tmp) / "broken.ustar"
     contents = bytearray(volume.read_bytes())
     contents[0] ^= 1
     broken.write_bytes(contents)
     for flags in ([], ["--no-cache"]):
         for disk, expected in ((None, b"no volume"), (volume, b"file I/O ok"), (broken, b"volume error")):
-            command = [emulator, "run", image, "5000000", "--ram-mib", "16", *flags]
+            command = [emulator, "run", image, "6000000", "--ram-mib", "16", *flags]
             if disk is not None:
                 command.extend(("--disk-ro", str(disk)))
             result = subprocess.run(command, capture_output=True)
             assert result.returncode == 0, result
             assert result.stdout == expected + b"\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("ustar read, directory enumeration, and stat/fstat passed in both cache modes")
+print("ustar read, directory enumeration, symbolic links and stat/fstat passed in both cache modes")

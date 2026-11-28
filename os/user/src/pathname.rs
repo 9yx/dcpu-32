@@ -5,8 +5,8 @@ use crate::{
     filesystem::{FileSystem, Node},
     protocol::PATH_MAX,
     tmpfs::TmpNode,
-    EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
-    O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_TRUNC,
+    EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_TRUNC,
 };
 
 #[derive(Clone, Copy)]
@@ -143,20 +143,13 @@ impl Pathname {
     }
 
     pub(crate) fn take<D: BlockDevice>(
-        &mut self, cwd: &WorkingDirectory, fs: &mut FileSystem<'_, D>,
-    ) -> Result<(Node, AbsolutePath), u32> {
-        self.take_with(cwd, fs, existing)
-    }
-
-    pub(crate) fn take_with<D: BlockDevice, T>(
-        &mut self, cwd: &WorkingDirectory, fs: &mut FileSystem<'_, D>,
-        leaf: impl FnOnce(&mut FileSystem<'_, D>, &[u8], bool) -> Result<T, u32>,
-    ) -> Result<(T, AbsolutePath), u32> {
+        &mut self, cwd: &WorkingDirectory, fs: &mut FileSystem<'_, D>, final_link: FinalLink,
+    ) -> Result<Resolved, u32> {
         let size = core::mem::take(&mut self.size);
         if size == 0 || self.received != size {
             return Err(EINVAL);
         }
-        lookup(fs, cwd, &self.data[..size], leaf)
+        lookup(fs, cwd, &self.data[..size], final_link)
     }
 
     pub(crate) fn ends_in_dot(&self) -> bool {
@@ -173,7 +166,7 @@ impl Pathname {
 
 pub(crate) fn validate_open_flags(flags: u32) -> Result<(), u32> {
     let allowed = O_ACCMODE | O_APPEND | O_CLOEXEC | O_CLOFORK | O_CREAT
-        | O_DIRECTORY | O_EXCL | O_NONBLOCK | O_TRUNC;
+        | O_DIRECTORY | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_TRUNC;
     if flags & !allowed != 0 || flags & O_ACCMODE == O_ACCMODE {
         return Err(EINVAL);
     }
@@ -186,35 +179,76 @@ pub(crate) fn ends_in_dot(path: &[u8]) -> bool {
         .is_some_and(|component| matches!(component, b"." | b".."))
 }
 
-pub(crate) fn resolve<D: BlockDevice>(
-    fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, path: &[u8],
-) -> Result<(Node, AbsolutePath), u32> {
-    lookup(fs, cwd, path, existing)
+#[derive(Clone, Copy)]
+pub(crate) enum FinalLink {
+    Follow,
+    // Inspect the link itself unless the pathname requires a directory.
+    NoFollow,
+    // Namespace mutations act on the named entry, including with a slash.
+    Entry,
 }
 
-pub(crate) fn resolve_target<D: BlockDevice>(
-    fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, path: &[u8], missing_directory_error: u32,
-) -> Result<(Option<Node>, AbsolutePath), u32> {
-    lookup(fs, cwd, path, |fs, name, directory| match existing(fs, name, directory) {
-        Ok(node) => Ok(Some(node)),
-        Err(ENOENT) if !directory => Ok(None),
-        Err(ENOENT) => Err(missing_directory_error),
-        Err(errno) => Err(errno),
-    })
+impl FinalLink {
+    pub(crate) fn for_open(flags: u32) -> Self {
+        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+            Self::Entry
+        } else if flags & O_NOFOLLOW != 0 {
+            Self::NoFollow
+        } else {
+            Self::Follow
+        }
+    }
 }
 
-fn existing<D: BlockDevice>(fs: &mut FileSystem<'_, D>, name: &[u8], directory: bool) -> Result<Node, u32> {
-    let node = fs.entry(name)?;
-    if directory && !node.is_directory() { Err(ENOTDIR) } else { Ok(node) }
+pub(crate) struct Resolved {
+    pub(crate) path: AbsolutePath,
+    pub(crate) node: Option<Node>,
+    pub(crate) directory: bool,
 }
 
-pub(crate) fn lookup<D: BlockDevice, T>(
-    fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, path: &[u8],
-    leaf: impl FnOnce(&mut FileSystem<'_, D>, &[u8], bool) -> Result<T, u32>,
-) -> Result<(T, AbsolutePath), u32> {
+impl Resolved {
+    pub(crate) fn existing(self) -> Result<(Node, AbsolutePath), u32> {
+        let node = self.node.ok_or(ENOENT)?;
+        if self.directory && !node.is_directory() {
+            return Err(ENOTDIR);
+        }
+        Ok((node, self.path))
+    }
+}
+
+const SYMLOOP_MAX: usize = 40;
+
+pub(crate) fn lookup<D: BlockDevice>(
+    fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, path: &[u8], final_link: FinalLink,
+) -> Result<Resolved, u32> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
     let mut normalized = if path.starts_with(b"/") { AbsolutePath::ROOT } else { cwd.absolute(fs)? };
-    let mut parts = path.split(|&byte| byte == b'/').filter(|part| !part.is_empty()).peekable();
-    while let Some(part) = parts.next() {
+    let mut expanded = [0; PATH_MAX - 1];
+    let mut expanded_len = 0;
+    let mut followed = 0;
+    let mut start = 0;
+    loop {
+        let input = if followed == 0 { path } else { &expanded[..expanded_len] };
+        while start < input.len() && input[start] == b'/' {
+            start += 1;
+        }
+        if start == input.len() {
+            return Ok(Resolved {
+                node: Some(fs.entry(normalized.member())?), path: normalized, directory: true,
+            });
+        }
+        let mut end = start;
+        while end < input.len() && input[end] != b'/' {
+            end += 1;
+        }
+        let part = &input[start..end];
+        let mut next = end;
+        while next < input.len() && input[next] == b'/' {
+            next += 1;
+        }
+        start = next;
         match part {
             b"." => continue,
             b".." => {
@@ -224,14 +258,53 @@ pub(crate) fn lookup<D: BlockDevice, T>(
             _ => (),
         }
         normalized.push(part)?;
-        if parts.peek().is_none() {
-            let directory = path.ends_with(b"/");
-            return Ok((leaf(fs, normalized.member(), directory)?, normalized));
-        }
-        if !fs.entry(normalized.member())?.is_directory() {
+        let last = next == input.len();
+        let trailing = end != input.len();
+        let node = match fs.entry(normalized.member()) {
+            Ok(node) => node,
+            Err(ENOENT) if last => {
+                return Ok(Resolved { node: None, path: normalized, directory: trailing });
+            }
+            Err(errno) => return Err(errno),
+        };
+        let follow = !last || match final_link {
+            FinalLink::Follow => true,
+            FinalLink::NoFollow => trailing,
+            FinalLink::Entry => false,
+        };
+        if follow && fs.is_symlink(node) {
+            if followed == SYMLOOP_MAX {
+                return Err(ELOOP);
+            }
+            let mut target = [0; PATH_MAX - 1];
+            let size = fs.read_link(node, &mut target)?;
+            if size == 0 {
+                return Err(ENOENT);
+            }
+            let target = &target[..size];
+            let suffix = if target.iter().all(|&byte| byte == b'/') { next } else { end };
+            let new_len = size + input.len() - suffix;
+            if new_len > expanded.len() {
+                return Err(ENAMETOOLONG);
+            }
+            if followed == 0 {
+                expanded[size..new_len].copy_from_slice(&path[suffix..]);
+            } else {
+                expanded.copy_within(suffix..expanded_len, size);
+            }
+            expanded[..size].copy_from_slice(target);
+            expanded_len = new_len;
+            followed += 1;
+            start = 0;
+            if target.starts_with(b"/") {
+                normalized = AbsolutePath::ROOT;
+            } else {
+                normalized.parent();
+            }
+        } else if last {
+            return Ok(Resolved { node: Some(node), path: normalized, directory: trailing });
+        } else if !node.is_directory() {
             return Err(ENOTDIR);
         }
     }
-    let entry = leaf(fs, normalized.member(), true)?;
-    Ok((entry, normalized))
 }

@@ -394,6 +394,75 @@ fn check_at(root: i32) {
     fchdir(root).unwrap();
 }
 
+fn check_symlinks(root: i32) {
+    use dcpu32_user::{
+        dirent::DT_LNK, lstat, readlink, readlinkat, stat::S_IFLNK, symlink, symlinkat, ELOOP, O_NOFOLLOW,
+    };
+
+    mkdir(b"links", 0o755).unwrap();
+    let base = open(b"links", O_RDONLY | O_DIRECTORY).unwrap();
+    mkdirat(base, b"d", 0o755).unwrap();
+    symlinkat(b"d", base, b"door").unwrap();
+    assert_eq!(stat(b"links/door/.."), fstat(base));
+    assert_eq!(stat(b"links/door"), stat(b"links/d"));
+    let door = lstat(b"links/door").unwrap();
+    assert_eq!((door.st_mode, door.st_size), (S_IFLNK | 0o777, 1));
+    assert_eq!(fstatat(base, b"door/", AT_SYMLINK_NOFOLLOW), stat(b"links/d"));
+    assert_eq!(openat(base, b"door", O_RDONLY | O_NOFOLLOW, 0), Err(ELOOP));
+    close(openat(base, b"door/", O_RDONLY | O_NOFOLLOW, 0).unwrap()).unwrap();
+    chdir(b"links/door").unwrap();
+    assert_eq!(getcwd(&mut [0; 20]).unwrap(), b"/tmp/links/d");
+    fchdir(root).unwrap();
+    let mut entries = [DirEntry::EMPTY; 4];
+    assert_eq!(read_dir(base, &mut entries, 0), Ok(4));
+    assert!(entries.iter().any(|entry| {
+        entry.name() == b"door" && entry.d_type == DT_LNK && entry.d_ino == door.st_ino
+    }));
+
+    symlink(b"door/data", b"links/shortcut").unwrap();
+    let mut buffer = [0xff; 6];
+    assert_eq!(readlinkat(base, b"shortcut", &mut buffer[..4]), Ok(4));
+    assert_eq!(&buffer, b"door\xff\xff");
+    assert_eq!(stat(b"links/shortcut"), Err(ENOENT));
+    assert_eq!(open(b"links/shortcut", O_CREAT | O_EXCL | O_RDWR), Err(EEXIST));
+    let data = openat(base, b"shortcut", O_CREAT | O_RDWR, 0o640).unwrap();
+    assert_eq!(write(data, b"via symlink"), Ok(11));
+    assert_eq!(fstat(data), stat(b"links/d/data"));
+    assert_eq!(readlink(b"links/shortcut/", &mut buffer), Err(ENOTDIR));
+    assert_eq!(readlink(b"links/d/data", &mut buffer), Err(22));
+    assert_eq!(linkat(base, b"shortcut", base, b"copy", 0), Ok(()));
+    assert_eq!(lstat(b"links/shortcut"), lstat(b"links/copy"));
+    assert_eq!(linkat(base, b"shortcut", base, b"peer", AT_SYMLINK_FOLLOW), Ok(()));
+    assert_eq!(lstat(b"links/peer"), fstat(data));
+    close(data).unwrap();
+    assert_eq!(renameat(base, b"door/", base, b"bad"), Err(ENOTDIR));
+    assert_eq!(rmdir(b"links/door"), Err(ENOTDIR));
+    renameat(base, b"shortcut", base, b"moved").unwrap();
+    for path in [b"moved" as &[u8], b"copy", b"peer", b"door"] {
+        unlinkat(base, path, 0).unwrap();
+    }
+    assert!(stat(b"links/d/data").is_ok());
+
+    symlinkat(b"b", base, b"a").unwrap();
+    symlinkat(b"a", base, b"b").unwrap();
+    assert_eq!(stat(b"links/a"), Err(ELOOP));
+    assert_eq!(readlinkat(base, b"a", &mut buffer), Ok(1));
+    assert_eq!(buffer[0], b'b');
+    unlinkat(base, b"a", 0).unwrap();
+    unlinkat(base, b"b", 0).unwrap();
+    symlinkat(b"", base, b"empty").unwrap();
+    assert_eq!(readlinkat(base, b"empty", &mut buffer), Ok(0));
+    assert_eq!(stat(b"links/empty"), Err(ENOENT));
+    unlinkat(base, b"empty", 0).unwrap();
+    symlinkat(&[b'x'; 257], base, b"long").unwrap();
+    assert_eq!(stat(b"links/long/z"), Err(ENAMETOOLONG));
+    unlinkat(base, b"long", 0).unwrap();
+    close(base).unwrap();
+    unlink(b"links/d/data").unwrap();
+    rmdir(b"links/d").unwrap();
+    rmdir(b"links").unwrap();
+}
+
 fn run() -> i32 {
     const WRITE_FILE_BUFFER: u32 = 32;
     check_mount();
@@ -401,6 +470,7 @@ fn run() -> i32 {
     assert_eq!(fchdir(dir), Ok(()));
     assert_eq!(getcwd(&mut [0; 5]).unwrap(), b"/tmp");
     check_at(dir);
+    check_symlinks(dir);
     check_directories();
     check_directory_capacity();
     check_names();

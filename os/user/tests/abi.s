@@ -380,6 +380,31 @@ _start:
     STW Y, [SP+16]
     CALL linkat
     BNE A, ZERO, fail
+    LA A, relative_moved
+    LI B, 3
+    LA C, relative_symbol
+    CALL symlinkat
+    BNE A, ZERO, fail
+    LI A, 3
+    LA B, relative_symbol
+    ADDI C, SP, 64
+    LI X, 4
+    CALL readlinkat
+    LI B, 4
+    BNE A, B, fail
+    LDW A, [SP+64]
+    LI B, 0x65766f6d ; "move"
+    BNE A, B, fail
+    LA A, temp_symbol
+    ADDI B, SP, 80
+    CALL lstat
+    BNE A, ZERO, fail
+    LDW A, [SP+84]
+    LI B, 0xa1ff ; S_IFLNK | 0777
+    BNE A, B, fail
+    LA A, temp_symbol
+    CALL unlink
+    BNE A, ZERO, fail
     LI A, 3
     LA B, relative_alias
     SET C, ZERO
@@ -477,3 +502,7 @@ relative_moved:
     .asciz "moved"
 relative_alias:
     .asciz "alias"
+relative_symbol:
+    .asciz "symbol"
+temp_symbol:
+    .asciz "/tmp/c-directory/symbol"

@@ -4,7 +4,7 @@ use crate::{
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE},
     exec::ExecTransfer,
     filesystem::{FileSystem, Node},
-    pathname::{self, AbsolutePath, Pathname, WorkingDirectory},
+    pathname::{self, AbsolutePath, FinalLink, Pathname, WorkingDirectory},
     pipe::End,
     protocol::*,
     stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
@@ -119,7 +119,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // Creation may recycle an unnamed inode. Pending executable reads
         // and working directories hold references outside the fd table.
         let operation = request[0] & 0xffff;
-        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | OPENAT)
+        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | OPENAT | SYMLINKAT)
             || (operation == OPEN_CHUNK && self.processes[slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().fold(0, |pins, process| {
@@ -275,7 +275,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             op @ (OPENAT | MKDIRAT | UNLINKAT) if header == op => {
                 self.operate_at(caller, op, fd as i32, hi as usize)
             }
-            op @ (RENAME | LINK | RENAMEAT | LINKAT) if header == op => {
+            op @ (RENAME | LINK | RENAMEAT | LINKAT | SYMLINKAT) if header == op => {
                 self.mutate_paths(caller, op, fd as usize, hi as usize).map(|()| 0)
             }
             GETDENTS => self.getdents(caller, fd, hi as usize, count as u32),
@@ -320,6 +320,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 metadata.and_then(|value| (self.copy_caller)(caller, value.bytes())).map(|()| 0)
             }
             STAT_FETCH | FSTAT | FSTATAT_FETCH => Err(EINVAL),
+            READLINKAT_FETCH if header == READLINKAT_FETCH => {
+                self.readlink_at(caller, fd as i32, hi as usize)
+            }
             GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
             FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
             FTRUNCATE if header == FTRUNCATE => {
@@ -377,22 +380,25 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let flags = self.pathname.flags;
             let mode = self.pathname.mode;
             return self.descriptors.open(flags, self.files, |files| {
-                self.pathname.take_with(self.cwd, self.fs, |fs, name, directory| {
-                    fs.open(name, directory, flags, mode, || files.tmp_pins() | self.process_pins)
-                }).map(|(file, _)| file)
+                let found = self.pathname.take(self.cwd, self.fs, FinalLink::for_open(flags))?;
+                self.fs.open(found.path.member(), found.node, found.directory, flags, mode, || {
+                    files.tmp_pins() | self.process_pins
+                })
             });
         }
         if op == MKDIR_PATH {
             let mode = self.pathname.mode;
-            self.pathname.take_with(self.cwd, self.fs, |fs, name, _| {
-                fs.mkdir(name, mode, || self.files.tmp_pins() | self.process_pins)
+            let found = self.pathname.take(self.cwd, self.fs, FinalLink::Entry)?;
+            self.fs.mkdir(found.path.member(), found.node, mode, || {
+                self.files.tmp_pins() | self.process_pins
             })?;
             return Ok(0);
         }
         if op == RMDIR_PATH && self.pathname.ends_in_dot() {
             return Err(EINVAL);
         }
-        let (file, path) = self.pathname.take(self.cwd, self.fs)?;
+        let final_link = if matches!(op, UNLINK_PATH | RMDIR_PATH) { FinalLink::Entry } else { FinalLink::Follow };
+        let (file, path) = self.pathname.take(self.cwd, self.fs, final_link)?.existing()?;
         match op {
             EXEC_PATH => self.exec.set_file(file, self.fs).map(|_| 0),
             CHDIR_PATH if file.is_directory() => {
@@ -406,14 +412,31 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn stat_at(&mut self, dirfd: i32, flags: u32) -> Result<Stat, u32> {
+        let final_link = match flags {
+            0 => FinalLink::Follow,
+            AT_SYMLINK_NOFOLLOW => FinalLink::NoFollow,
+            _ => return Err(EINVAL),
+        };
+        let file = self.take_at(dirfd, final_link)?;
+        Ok(self.fs.stat(file))
+    }
+
+    fn readlink_at(&mut self, caller: u32, dirfd: i32, capacity: usize) -> Result<u32, u32> {
+        let file = self.take_at(dirfd, FinalLink::NoFollow)?;
+        let mut target = [0; PATH_MAX - 1];
+        let limit = capacity.min(target.len());
+        let count = self.fs.read_link(file, &mut target[..limit])?;
+        if count != 0 {
+            (self.copy_caller)(caller, &target[..count])?;
+        }
+        Ok(count as u32)
+    }
+
+    fn take_at(&mut self, dirfd: i32, final_link: FinalLink) -> Result<Node, u32> {
         if !self.pathname.is_for(STAT_PATH) {
             return Err(EINVAL);
         }
-        let base = if flags & !AT_SYMLINK_NOFOLLOW == 0 {
-            self.pathname.is_absolute().and_then(|absolute| self.path_base(dirfd, absolute))
-        } else {
-            Err(EINVAL)
-        };
+        let base = self.pathname.is_absolute().and_then(|absolute| self.path_base(dirfd, absolute));
         let base = match base {
             Ok(base) => base,
             Err(errno) => {
@@ -421,7 +444,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 return Err(errno);
             }
         };
-        self.pathname.take(&base, self.fs).map(|(file, _)| self.fs.stat(file))
+        self.pathname.take(&base, self.fs, final_link)?.existing().map(|(file, _)| file)
     }
 
     fn operate_at(&mut self, caller: u32, op: u32, dirfd: i32, total: usize) -> Result<u32, u32> {
@@ -445,16 +468,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OPENAT => {
                 pathname::validate_open_flags(first)?;
                 self.descriptors.open(first, self.files, |files| {
-                    pathname::lookup(self.fs, &base, path, |fs, name, directory| {
-                        fs.open(name, directory, first, second, || {
-                            files.tmp_pins() | self.process_pins
-                        })
-                    }).map(|(node, _)| node)
+                    let found = pathname::lookup(self.fs, &base, path, FinalLink::for_open(first))?;
+                    self.fs.open(found.path.member(), found.node, found.directory, first, second, || {
+                        files.tmp_pins() | self.process_pins
+                    })
                 })
             }
             MKDIRAT => {
-                pathname::lookup(self.fs, &base, path, |fs, name, _| {
-                    fs.mkdir(name, first, || self.files.tmp_pins() | self.process_pins)
+                let found = pathname::lookup(self.fs, &base, path, FinalLink::Entry)?;
+                self.fs.mkdir(found.path.member(), found.node, first, || {
+                    self.files.tmp_pins() | self.process_pins
                 })?;
                 Ok(0)
             }
@@ -463,7 +486,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if remove_dir && pathname::ends_in_dot(path) {
                     return Err(EINVAL);
                 }
-                let (node, path) = pathname::resolve(self.fs, &base, path)?;
+                let (node, path) = pathname::lookup(self.fs, &base, path, FinalLink::Entry)?.existing()?;
                 self.fs.remove(node, path.member(), remove_dir).map(|()| 0)
             }
             _ => Err(EINVAL),
@@ -471,11 +494,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn mutate_paths(&mut self, caller: u32, op: u32, first: usize, total: usize) -> Result<(), u32> {
-        let at = matches!(op, RENAMEAT | LINKAT);
+        let at = matches!(op, RENAMEAT | LINKAT | SYMLINKAT);
         let prefix = if at { AT_PAIR_HEADER } else { 0 };
         let paths_len = total.checked_sub(prefix).ok_or(EINVAL)?;
         let second = paths_len.checked_sub(first).ok_or(EINVAL)?;
-        if first == 0 || second == 0 {
+        if (op != SYMLINKAT && first == 0) || second == 0 {
             return Err(ENOENT);
         }
         if first >= PATH_MAX || second >= PATH_MAX {
@@ -484,7 +507,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let mut message = [0; AT_PAIR_HEADER + 2 * (PATH_MAX - 1)];
         let input = &mut message[..total];
         (self.copy_input)(caller, input)?;
-        let (oldfd, newfd) = if at {
+        let (oldfd, newfd, flags) = if at {
             let oldfd = i32::from_le_bytes(input[..4].try_into().unwrap());
             let newfd = i32::from_le_bytes(input[4..8].try_into().unwrap());
             let flags = u32::from_le_bytes(input[8..AT_PAIR_HEADER].try_into().unwrap());
@@ -492,28 +515,48 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             if flags & !allowed != 0 {
                 return Err(EINVAL);
             }
-            (oldfd, newfd)
+            (oldfd, newfd, flags)
         } else {
-            (AT_FDCWD, AT_FDCWD)
+            (AT_FDCWD, AT_FDCWD, 0)
         };
         let paths = &input[prefix..];
         if paths.contains(&0) {
             return Err(EINVAL);
         }
         let (old, new) = paths.split_at(first);
+        if op == SYMLINKAT {
+            let base = self.path_base(newfd, new.starts_with(b"/"))?;
+            let target = pathname::lookup(self.fs, &base, new, FinalLink::Entry)?;
+            if target.directory {
+                target.node.ok_or(ENOENT).and_then(|node| {
+                    if node.is_directory() { Ok(()) } else { Err(ENOTDIR) }
+                })?;
+            }
+            return self.fs.symlink(target.path.member(), target.node, old, || {
+                self.files.tmp_pins() | self.process_pins
+            });
+        }
         let rename = matches!(op, RENAME | RENAMEAT);
         if rename && [old, new].into_iter().any(pathname::ends_in_dot) {
             return Err(EINVAL);
         }
         let old_base = self.path_base(oldfd, old.starts_with(b"/"))?;
-        let (source, old_path) = pathname::resolve(self.fs, &old_base, old)?;
+        let final_link = if flags == AT_SYMLINK_FOLLOW { FinalLink::Follow } else { FinalLink::Entry };
+        let (source, old_path) = pathname::lookup(self.fs, &old_base, old, final_link)?.existing()?;
         let new_base = self.path_base(newfd, new.starts_with(b"/"))?;
         let missing = if rename && !source.is_directory() { ENOTDIR } else { ENOENT };
-        let (target, new_path) = pathname::resolve_target(self.fs, &new_base, new, missing)?;
+        let target = pathname::lookup(self.fs, &new_base, new, FinalLink::Entry)?;
+        if target.directory {
+            match target.node {
+                Some(node) if node.is_directory() => (),
+                Some(_) => return Err(ENOTDIR),
+                None => return Err(missing),
+            }
+        }
         if rename {
-            self.fs.rename(source, old_path.member(), target, new_path.member())
+            self.fs.rename(source, old_path.member(), target.node, target.path.member())
         } else {
-            self.fs.link(source, target, new_path.member())
+            self.fs.link(source, target.node, target.path.member())
         }
     }
 

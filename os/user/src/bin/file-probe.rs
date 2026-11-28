@@ -170,10 +170,21 @@ fn check_directory(path: &[u8], file: i32) {
     assert_eq!(entries[0].name(), b"first-note.txt");
 
     let nested = open(b"/docs/child", O_RDONLY).unwrap();
-    assert_eq!(read_dir(nested, &mut entries, 0), Ok(3));
+    assert_eq!(read_dir(nested, &mut entries, 0), Ok(4));
     assert_eq!(entries[1].name(), b"..");
     assert_eq!(entries[1].d_ino, fstat(dir).unwrap().st_ino);
     assert_eq!(entries[2].name(), &[b'x'; 95]);
+    let note = dcpu32_user::lstat(b"/docs/child/note").unwrap();
+    assert_eq!(entries[3].name(), b"note");
+    assert_eq!(entries[3].d_type, dcpu32_user::dirent::DT_LNK);
+    assert_eq!(entries[3].d_ino, note.st_ino);
+    assert_eq!(note.st_mode & dcpu32_user::stat::S_IFMT, dcpu32_user::stat::S_IFLNK);
+    assert_eq!(stat(b"/shortcut/child/note"), fstat(file));
+    assert_eq!(stat(b"/tmp-link"), stat(b"/tmp"));
+    let mut target = [0xff; 24];
+    let count = dcpu32_user::readlinkat(nested, b"note", &mut target).unwrap();
+    assert_eq!(&target[..count], b"../first-note.txt");
+    assert_eq!(target[count], 0xff);
     close(nested).unwrap();
 
     assert_eq!(lseek(alias, 0, SEEK_SET), Ok(0));

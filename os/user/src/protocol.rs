@@ -74,6 +74,10 @@ pub(crate) const FSTATAT_FETCH: u32 = 45;
 // Like RENAME/LINK, with oldfd, newfd and flags before the paths.
 pub(crate) const RENAMEAT: u32 = 46;
 pub(crate) const LINKAT: u32 = 47;
+// SYMLINKAT uses the pair grant, with target bytes first and newfd in the
+// second header word. READLINKAT_FETCH uses a staged path and output grant.
+pub(crate) const SYMLINKAT: u32 = 48;
+pub(crate) const READLINKAT_FETCH: u32 = 49;
 pub(crate) const AT_PATH_HEADER: usize = 8;
 pub(crate) const AT_PAIR_HEADER: usize = 12;
 pub(crate) const INLINE: usize = 8;

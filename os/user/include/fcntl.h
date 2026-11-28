@@ -5,6 +5,7 @@
 #define O_CLOFORK 0x1000000
 #define O_NONBLOCK 0x800
 #define O_DIRECTORY 0x10000
+#define O_NOFOLLOW 0x20000
 #define O_CREAT 0x40
 #define O_EXCL 0x80
 #define O_TRUNC 0x200

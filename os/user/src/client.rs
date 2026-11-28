@@ -244,8 +244,7 @@ pub fn openat(dirfd: i32, path: &[u8], flags: u32, mode: u32) -> Result<i32, u32
 
 #[cfg(target_arch = "dcpu32")]
 pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
-    begin_path(STAT_BEGIN, path, 0, 0)?;
-    chunks(STAT_PATH, path)?;
+    stage_inspection_path(path)?;
     stat_result(STAT_FETCH, 0)
 }
 
@@ -259,9 +258,43 @@ pub fn fstatat(dirfd: i32, path: &[u8], flags: u32) -> Result<crate::stat::Stat,
     if flags & !crate::AT_SYMLINK_NOFOLLOW != 0 {
         return Err(crate::EINVAL);
     }
-    begin_path(STAT_BEGIN, path, 0, 0)?;
-    chunks(STAT_PATH, path)?;
+    stage_inspection_path(path)?;
     stat_result(FSTATAT_FETCH | (flags << 16), dirfd)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn lstat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
+    fstatat(crate::AT_FDCWD, path, crate::AT_SYMLINK_NOFOLLOW)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn readlink(path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
+    readlinkat(crate::AT_FDCWD, path, output)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn readlinkat(dirfd: i32, path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
+    unsafe { readlink_into(dirfd, path, output.as_mut_ptr(), output.len()) }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) unsafe fn readlink_into(
+    dirfd: i32, path: &[u8], output: *mut u8, capacity: usize,
+) -> Result<usize, u32> {
+    stage_inspection_path(path)?;
+    let size = capacity.min(PATH_MAX - 1);
+    if size == 0 {
+        call([READLINKAT_FETCH, dirfd as u32, 0, 0])?;
+        return Ok(0);
+    }
+    let count = unsafe { crate::transport::call_buffer(READLINKAT_FETCH, dirfd, output, size) }?;
+    if count > size { Err(EIO) } else { Ok(count) }
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn stage_inspection_path(path: &[u8]) -> Result<(), u32> {
+    begin_path(STAT_BEGIN, path, 0, 0)?;
+    chunks(STAT_PATH, path).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -329,6 +362,16 @@ pub fn linkat(oldfd: i32, old: &[u8], newfd: i32, new: &[u8], flags: u32) -> Res
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn symlink(target: &[u8], path: &[u8]) -> Result<(), u32> {
+    symlinkat(target, crate::AT_FDCWD, path)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn symlinkat(target: &[u8], dirfd: i32, path: &[u8]) -> Result<(), u32> {
+    path_pair(SYMLINKAT, target, path, Some([0, dirfd as u32, 0]))
+}
+
+#[cfg(target_arch = "dcpu32")]
 fn check_path(path: &[u8]) -> Result<(), u32> {
     if path.is_empty() {
         Err(crate::ENOENT)
@@ -341,7 +384,7 @@ fn check_path(path: &[u8]) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 fn path_pair(op: u32, old: &[u8], new: &[u8], anchors: Option<[u32; 3]>) -> Result<(), u32> {
-    if old.is_empty() || new.is_empty() {
+    if (op != SYMLINKAT && old.is_empty()) || new.is_empty() {
         return Err(crate::ENOENT);
     }
     if old.len() >= PATH_MAX || new.len() >= PATH_MAX {

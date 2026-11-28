@@ -44,6 +44,7 @@ const EROFS: u32 = 30;
 pub const ERANGE: u32 = 34;
 pub const ENAMETOOLONG: u32 = 36;
 pub const ENOTEMPTY: u32 = 39;
+pub const ELOOP: u32 = 40;
 const EOVERFLOW: u32 = 75;
 const ENOTSUP: u32 = 95;
 
@@ -56,8 +57,9 @@ pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
     chdir, close, dup, dup2, dup3, execve, fchdir, fcntl, fork, fstat, fstatat, ftruncate, getcwd,
-    getpid, link, linkat, lseek, mkdir, mkdirat, open, open_mode, openat, pipe, pipe2, read, read_dir,
-    rename, renameat, rmdir, stat, tcgetattr, tcsetattr, unlink, unlinkat, write,
+    getpid, link, linkat, lseek, lstat, mkdir, mkdirat, open, open_mode, openat, pipe, pipe2, read,
+    read_dir, readlink, readlinkat, rename, renameat, rmdir, stat, symlink, symlinkat, tcgetattr,
+    tcsetattr, unlink, unlinkat, write,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;
@@ -71,6 +73,7 @@ pub const O_CLOEXEC: u32 = 0x80000;
 pub const O_CLOFORK: u32 = 0x1000000;
 pub const O_NONBLOCK: u32 = 0x800;
 pub const O_DIRECTORY: u32 = 0x10000;
+pub const O_NOFOLLOW: u32 = 0x20000;
 pub const O_CREAT: u32 = 0x40;
 pub const O_EXCL: u32 = 0x80;
 pub const O_TRUNC: u32 = 0x200;

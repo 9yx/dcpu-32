@@ -3,6 +3,7 @@
 pub const DT_UNKNOWN: u8 = 0;
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
 pub const DT_FORCE_TYPE: u32 = 1;
 
 #[derive(Clone, Copy)]

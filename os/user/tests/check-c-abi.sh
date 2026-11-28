@@ -62,6 +62,14 @@ int check_at(int dir, struct stat *info) {
            unlinkat(dir, "alias", 0) == 0 &&
            unlinkat(AT_FDCWD, "/tmp/base/sub", AT_REMOVEDIR) == 0;
 }
+int check_symlink(int dir, struct stat *info, char *buf, size_t len) {
+    return symlink("target", "/tmp/link") == 0 &&
+           symlinkat("target", dir, "link") == 0 &&
+           lstat("/tmp/link", info) == 0 && S_ISLNK(info->st_mode) &&
+           readlink("/tmp/link", buf, len) > 0 &&
+           readlinkat(dir, "link", buf, len) > 0 &&
+           openat(dir, "link", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP;
+}
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");

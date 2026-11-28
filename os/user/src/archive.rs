@@ -1,10 +1,10 @@
 //! Read-only POSIX ustar archive on a 512-byte sector block device.
 //!
-//! Links and special files yield `ENOTSUP` when requested by name.
+//! Hard links and special files yield `ENOTSUP` when requested by name.
 use crate::{
-    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_REG},
-    stat::{Stat, Timespec, S_IFDIR, S_IFMT, S_IFREG},
-    EIO, EISDIR, ENOENT, ENOTDIR, ENOTSUP,
+    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
+    stat::{Stat, Timespec, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
+    EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTSUP,
 };
 
 const SECTOR: usize = 512;
@@ -15,7 +15,9 @@ const MAGIC: &[u8; 6] = b"ustar\0";
 const VERSION: &[u8; 2] = b"00";
 const TYPE_REGULAR: u8 = b'0';
 const TYPE_REGULAR_OLD: u8 = 0;
+const TYPE_SYMLINK: u8 = b'2';
 const TYPE_DIRECTORY: u8 = b'5';
+const LINK_NAME: core::ops::Range<usize> = 157..257;
 const CHECKSUM_OFFSET: usize = 148;
 const CHECKSUM_LEN: usize = 8;
 const SIZE_OFFSET: usize = 124;
@@ -41,7 +43,7 @@ impl BlockDevice for NoDisk {
     }
 }
 
-/// A directory or regular file inside the archive.
+/// A named entry inside the archive.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct File {
     start: u32,
@@ -65,8 +67,18 @@ impl File {
         self.start == 0
     }
 
+    pub(crate) fn is_symlink(self) -> bool {
+        self.mode & S_IFMT == S_IFLNK
+    }
+
     pub(crate) fn regular(self) -> Result<Self, u32> {
-        if self.is_directory() { Err(EISDIR) } else { Ok(self) }
+        if self.is_directory() {
+            Err(EISDIR)
+        } else if self.is_symlink() {
+            Err(EINVAL)
+        } else {
+            Ok(self)
+        }
     }
 
     pub(crate) fn stat(self) -> Stat {
@@ -76,7 +88,9 @@ impl File {
         result.st_gid = self.gid;
         result.st_size = self.size as i64;
         result.st_blksize = SECTOR as i32;
-        result.st_blocks = self.size.div_ceil(SECTOR as u64) as i64;
+        if !self.is_symlink() {
+            result.st_blocks = self.size.div_ceil(SECTOR as u64) as i64;
+        }
         result.st_atim = time;
         result.st_mtim = time;
         result.st_ctim = time;
@@ -127,6 +141,7 @@ impl<D: BlockDevice> Archive<D> {
                 let (kind, size) = match entry.typeflag {
                     TYPE_DIRECTORY => (S_IFDIR, 0),
                     TYPE_REGULAR | TYPE_REGULAR_OLD => (S_IFREG, entry.size),
+                    TYPE_SYMLINK => (S_IFLNK, trim_nul(&header[LINK_NAME]).len() as u64),
                     _ => return Err(ENOTSUP),
                 };
                 return Ok(File {
@@ -140,6 +155,17 @@ impl<D: BlockDevice> Archive<D> {
             lba = next;
         }
         Err(ENOENT)
+    }
+
+    pub(crate) fn read_link(&mut self, file: File, output: &mut [u8]) -> Result<usize, u32> {
+        if !file.is_symlink() {
+            return Err(EINVAL);
+        }
+        let block = self.sector(file.start - 1)?;
+        let target = trim_nul(&block[LINK_NAME]);
+        let count = target.len().min(output.len());
+        output[..count].copy_from_slice(&target[..count]);
+        Ok(count)
     }
 
     /// Reads from `offset`, returning the number of bytes read. Bytes read
@@ -216,6 +242,7 @@ impl<D: BlockDevice> Archive<D> {
                     cookie = u64::from(next) + 2;
                     let kind = match header.typeflag {
                         TYPE_DIRECTORY => DT_DIR,
+                        TYPE_SYMLINK => DT_LNK,
                         TYPE_REGULAR | TYPE_REGULAR_OLD => DT_REG,
                         _ => continue,
                     };
@@ -498,7 +525,9 @@ mod tests {
         assert_eq!(archive.read(file, 700, &mut part), Ok(0));
         assert_eq!(archive.lookup(b"missing").err(), Some(ENOENT));
         assert_eq!(archive.lookup(b"dir").err(), Some(EISDIR));
-        assert_eq!(archive.lookup(b"link").err(), Some(ENOTSUP));
+        let link = archive.entry(b"link").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(archive.read_link(link, &mut [0; 1]), Ok(0));
         assert_eq!(archive.lookup(b"dir/nested").unwrap().size, 3);
         let mut nested = [0u8; 3];
         let nested_file = archive.lookup(b"dir/nested").unwrap();

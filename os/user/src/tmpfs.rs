@@ -1,8 +1,8 @@
 //! Volatile files and directories mounted under /tmp. The service owns the metadata,
 //! and its entry point supplies the bounded RAM backing.
 use crate::{
-    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_REG},
-    stat::{Stat, S_IFDIR, S_IFREG},
+    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
+    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
     EFBIG, EINVAL, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY,
 };
 
@@ -155,9 +155,29 @@ impl<'a> TmpFs<'a> {
             (reusable != 0).then(|| reusable.trailing_zeros() as usize - range.start)
         }).ok_or(ENOSPC)? + range.start;
         let node = TmpNode(index);
-        self.nodes[index] = Inode { allocated: true, mode: mode & 0o777, ..Inode::EMPTY };
+        let kind = if directory { S_IFDIR } else { S_IFREG };
+        self.nodes[index] = Inode { allocated: true, mode: kind | (mode & 0o777), ..Inode::EMPTY };
         self.insert_entry(entry, parent, name, node);
         Ok(node)
+    }
+
+    pub(crate) fn symlink(
+        &mut self, path: &[u8], target: &[u8], live: impl FnOnce() -> u32,
+    ) -> Result<(), u32> {
+        if target.len() > FILE_BYTES {
+            return Err(ENAMETOOLONG);
+        }
+        let node = self.create(path, 0o777, false, live)?;
+        let start = node.0 * FILE_BYTES;
+        self.ram[start..start + target.len()].copy_from_slice(target);
+        let inode = &mut self.nodes[node.0];
+        inode.size = target.len();
+        inode.mode = S_IFLNK | 0o777;
+        Ok(())
+    }
+
+    pub(crate) fn is_symlink(&self, node: TmpNode) -> bool {
+        !node.is_directory() && self.nodes[node.0].mode & S_IFMT == S_IFLNK
     }
 
     pub(crate) fn link(&mut self, node: TmpNode, path: &[u8]) -> Result<(), u32> {
@@ -231,7 +251,7 @@ impl<'a> TmpFs<'a> {
             } else { 0 };
             return stat;
         }
-        let mut stat = Stat::device(DEVICE, node.inode(), S_IFREG | file.mode);
+        let mut stat = Stat::device(DEVICE, node.inode(), file.mode);
         stat.st_nlink = file.links;
         stat.st_size = file.size as i64;
         stat.st_blocks = file.size.div_ceil(512) as i64;
@@ -334,7 +354,13 @@ impl<'a> TmpFs<'a> {
                         cursor += 1;
                         continue;
                     }
-                    let kind = if entry.node.is_directory() { DT_DIR } else { DT_REG };
+                    let kind = if entry.node.is_directory() {
+                        DT_DIR
+                    } else if self.is_symlink(entry.node) {
+                        DT_LNK
+                    } else {
+                        DT_REG
+                    };
                     (entry.node.inode(), kind, &entry.name[..entry.len])
                 }
             };

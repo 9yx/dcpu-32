@@ -4,7 +4,7 @@ use crate::{
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
     stat::Stat,
     tmpfs::{TmpFs, TmpNode},
-    EBUSY, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, EROFS, EXDEV,
+    EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, EPERM, EROFS, EXDEV,
     O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_TRUNC,
 };
 
@@ -61,7 +61,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn open(
-        &mut self, path: &[u8], directory: bool, flags: u32, mode: u32,
+        &mut self, path: &[u8], node: Option<Node>, directory: bool, flags: u32, mode: u32,
         live: impl FnOnce() -> u32,
     ) -> Result<Node, u32> {
         let create = flags & O_CREAT != 0;
@@ -71,15 +71,18 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY || (truncate && !writable) {
             return Err(EINVAL);
         }
-        let node = match self.entry(path) {
-            Ok(_) if create && flags & O_EXCL != 0 => return Err(EEXIST),
-            Ok(node) => node,
-            Err(ENOENT) if create && !directory => {
+        let node = match node {
+            Some(_) if create && flags & O_EXCL != 0 => return Err(EEXIST),
+            Some(node) => node,
+            None if create && !directory => {
                 let name = path.strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
                 Node::Tmp(self.tmp.create(name, mode, false, live)?)
             }
-            Err(errno) => return Err(errno),
+            None => return Err(ENOENT),
         };
+        if self.is_symlink(node) {
+            return Err(ELOOP);
+        }
         if directory && !node.is_directory() {
             return Err(ENOTDIR);
         }
@@ -94,14 +97,38 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(node)
     }
 
-    pub(crate) fn mkdir(&mut self, path: &[u8], mode: u32, live: impl FnOnce() -> u32) -> Result<(), u32> {
-        match self.entry(path) {
-            Ok(_) => Err(EEXIST),
-            Err(ENOENT) => {
-                let name = path.strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
-                self.tmp.create(name, mode, true, live).map(|_| ())
-            }
-            Err(errno) => Err(errno),
+    pub(crate) fn mkdir(
+        &mut self, path: &[u8], node: Option<Node>, mode: u32, live: impl FnOnce() -> u32,
+    ) -> Result<(), u32> {
+        if node.is_some() {
+            return Err(EEXIST);
+        }
+        let name = path.strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
+        self.tmp.create(name, mode, true, live).map(|_| ())
+    }
+
+    pub(crate) fn symlink(
+        &mut self, path: &[u8], node: Option<Node>, target: &[u8], live: impl FnOnce() -> u32,
+    ) -> Result<(), u32> {
+        if node.is_some() {
+            return Err(EEXIST);
+        }
+        let name = path.strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
+        self.tmp.symlink(name, target, live)
+    }
+
+    pub(crate) fn is_symlink(&self, node: Node) -> bool {
+        match node {
+            Node::Archive(file) => file.is_symlink(),
+            Node::Tmp(node) => self.tmp.is_symlink(node),
+        }
+    }
+
+    pub(crate) fn read_link(&mut self, node: Node, output: &mut [u8]) -> Result<usize, u32> {
+        match node {
+            Node::Archive(file) => self.archive.read_link(file, output),
+            Node::Tmp(node) if self.tmp.is_symlink(node) => Ok(self.tmp.read(node, 0, output)),
+            Node::Tmp(_) => Err(EINVAL),
         }
     }
 
