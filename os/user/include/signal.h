@@ -57,6 +57,7 @@ int sigaction(int signal, const struct sigaction *action, struct sigaction *prev
 int sigprocmask(int how, const sigset_t *set, sigset_t *previous);
 int sigpending(sigset_t *set);
 int sigsuspend(const sigset_t *mask);
+int sigwait(const sigset_t *set, int *number);
 int sigemptyset(sigset_t *set);
 int sigfillset(sigset_t *set);
 int sigaddset(sigset_t *set, int signal);

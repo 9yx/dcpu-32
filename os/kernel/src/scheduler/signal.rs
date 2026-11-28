@@ -1,5 +1,5 @@
 //! Signal dispositions and delivery at the boundary of user execution.
-use super::{process::listed, Context, Kernel, State, WaitTarget, A, EINVAL, EPERM, ESRCH, SP};
+use super::{process::listed, Context, Kernel, State, Task, WaitTarget, A, EINVAL, EPERM, ESRCH, SP};
 use dcpu32_os_abi::signal::*;
 
 const LINK: usize = 14;
@@ -10,6 +10,19 @@ const EINTR: u32 = 4;
 const KILL_BIT: u32 = 1 << (SIGKILL - 1);
 const CONT_BIT: u32 = 1 << (SIGCONT - 1);
 const CHILD_BIT: u32 = 1 << (SIGCHLD - 1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SignalWait {
+    Suspend(u32),
+    Accept(u32),
+}
+
+impl SignalWait {
+    pub(super) fn ready(self, signals: &Signals) -> bool {
+        signals.deliverable() != 0
+            || matches!(self, Self::Accept(set) if signals.pending & set != 0)
+    }
+}
 const JOB_STOPS: [i32; 3] = [SIGTSTP, SIGTTIN, SIGTTOU];
 const JOB_STOP_BITS: u32 = (1 << (SIGTSTP - 1)) | (1 << (SIGTTIN - 1)) | (1 << (SIGTTOU - 1));
 
@@ -91,10 +104,7 @@ impl Signals {
             }
         }
         self.depth = 0;
-        if self.child_action().handler == SIG_DFL {
-            self.clear_child_signal();
-        }
-        self.discard_default_continue();
+        self.discard_unblocked_defaults();
     }
 
     fn action(&mut self, number: i32, [handler, mask, flags, trampoline]: [u32; 4]) -> Result<[u32; 4], u32> {
@@ -131,7 +141,7 @@ impl Signals {
                 SIG_SETMASK => mask,
                 _ => return Err(EINVAL),
             };
-            self.discard_default_continue();
+            self.discard_unblocked_defaults();
         }
         Ok(previous)
     }
@@ -139,11 +149,10 @@ impl Signals {
     pub(super) fn raise(&mut self, number: i32) -> Result<(), u32> {
         let bit = signal_bit(number).ok_or(EINVAL)?;
         let handler = self.actions[number as usize - 1].handler;
-        if handler != SIG_IGN && (number != SIGCHLD || handler != SIG_DFL) {
+        if handler != SIG_IGN
+            && (handler != SIG_DFL || bit & (CONT_BIT | CHILD_BIT) == 0 || self.mask & bit != 0)
+        {
             self.pending |= bit;
-            if number == SIGCONT {
-                self.discard_default_continue();
-            }
         }
         Ok(())
     }
@@ -154,8 +163,8 @@ impl Signals {
 
     pub(super) fn child_notification(&mut self, job_change: bool) {
         let action = self.child_action();
-        if action.handler > SIG_IGN && (!job_change || action.flags & SA_NOCLDSTOP == 0) {
-            self.pending |= CHILD_BIT;
+        if !job_change || action.flags & SA_NOCLDSTOP == 0 {
+            self.raise(SIGCHLD).expect("valid child signal");
         }
     }
 
@@ -172,9 +181,12 @@ impl Signals {
         self.pending &= !CHILD_BIT;
     }
 
-    fn discard_default_continue(&mut self) {
+    fn discard_unblocked_defaults(&mut self) {
         if self.mask & CONT_BIT == 0 && self.actions[SIGCONT as usize - 1].handler == SIG_DFL {
             self.pending &= !CONT_BIT;
+        }
+        if self.mask & CHILD_BIT == 0 && self.child_action().handler == SIG_DFL {
+            self.clear_child_signal();
         }
     }
 
@@ -182,7 +194,7 @@ impl Signals {
         self.depth = self.depth.checked_sub(1).ok_or(EINVAL)?;
         let saved = self.frames[self.depth];
         self.mask = saved.mask;
-        self.discard_default_continue();
+        self.discard_unblocked_defaults();
         Ok(saved.context)
     }
 
@@ -269,6 +281,21 @@ mod tests {
         assert_eq!((resume.pc, resume.root, resume.regs[SP]), (0x1010, 0x7000, 0x9100));
         assert_eq!(child.mask, 0);
         assert_eq!(signals.restore().unwrap().root, 0x4000);
+    }
+}
+
+impl Task {
+    fn accept_pending_signal(&mut self, set: u32) -> bool {
+        let pending = self.signals.pending;
+        let accepted = pending & set;
+        if accepted == 0 || pending & KILL_BIT != 0 {
+            return false;
+        }
+        let index = accepted.trailing_zeros();
+        self.signals.pending &= !(1 << index);
+        self.frame.complete(0, 0, [index + 1, 0, 0, 0]);
+        self.state = State::Ready;
+        true
     }
 }
 
@@ -410,11 +437,21 @@ impl Kernel {
             0 => (),
             1 => {
                 task.signals.mask = mask & BLOCKABLE_SIGNALS;
-                task.signals.discard_default_continue();
+                task.signals.discard_unblocked_defaults();
             }
             _ => return task.error(EINVAL),
         }
-        task.state = State::WaitingSignal(old_mask);
+        task.state = State::WaitingSignal(SignalWait::Suspend(old_mask));
+    }
+
+    pub(super) fn wait_for_pending_signal(&mut self, slot: usize, set: u32) {
+        let task = &mut self.tasks[slot];
+        if set & !task.signals.mask != 0 {
+            return task.error(EINVAL);
+        }
+        if !task.accept_pending_signal(set) {
+            task.state = State::WaitingSignal(SignalWait::Accept(set));
+        }
     }
 
     pub(super) fn deliver_user_signal(&mut self) -> bool {
@@ -431,15 +468,20 @@ impl Kernel {
             return false;
         }
         let task = &mut self.tasks[slot];
-        let saved_mask = if let State::WaitingSignal(mask) = task.state {
-            // Discarding a default job stop can consume the last pending signal.
-            if task.signals.deliverable() == 0 {
-                return false;
+        let saved_mask = match task.state {
+            State::WaitingSignal(wait) if !wait.ready(&task.signals) => return false,
+            State::WaitingSignal(SignalWait::Suspend(mask)) => {
+                task.error(EINTR);
+                Some(mask)
             }
-            task.error(EINTR);
-            Some(mask)
-        } else {
-            None
+            State::WaitingSignal(SignalWait::Accept(set)) => {
+                if !task.accept_pending_signal(set) {
+                    // The runtime retries after an unrelated handler returns.
+                    task.error(EINTR);
+                }
+                None
+            }
+            _ => None,
         };
         let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
         if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted, saved_mask) {

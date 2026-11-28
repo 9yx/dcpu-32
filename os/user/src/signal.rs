@@ -1,12 +1,12 @@
 //! POSIX signal delivery, actions and masks.
-use crate::{transport::invoke, EINVAL};
+use crate::{transport::invoke, EINTR, EINVAL};
 use dcpu32_os_abi::signal::{KILL, SIGNAL_MASK, SIGACTION, SIGMASK, SIGPENDING};
 pub use dcpu32_os_abi::signal::{
     signal_bit, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIGABRT, SIGALRM, SIGBUS, SIGFPE, SIGHUP,
     SIGCHLD, SIGCONT, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2,
     SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
-use dcpu32_os_abi::signal::{SIGRAISE, SIGRETURN, SIGSUSPEND, SIG_DFL, SIG_IGN, SIG_QUERY};
+use dcpu32_os_abi::signal::{SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIG_DFL, SIG_IGN, SIG_QUERY};
 
 pub type SigSet = u32;
 
@@ -73,6 +73,16 @@ pub fn sigsuspend(set: SigSet) -> Result<(), u32> {
 /// Wait for a signal using the current mask.
 pub fn pause() -> Result<(), u32> {
     trap(SIGSUSPEND, 0, [0; 4]).map(|_| ())
+}
+
+/// Wait for and accept a blocked signal from the set without running its handler.
+pub fn sigwait(set: SigSet) -> Result<i32, u32> {
+    loop {
+        match trap(SIGWAIT, set, [0; 4]) {
+            Err(EINTR) => continue,
+            result => return result.map(|words| words[0] as i32),
+        }
+    }
 }
 
 /// Signal a process or process group. Signal zero checks access.

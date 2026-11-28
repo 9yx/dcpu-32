@@ -127,11 +127,33 @@ _start:
     LDW A, [SP+40]
     LI B, 512
     BNE A, B, fail
+    LI A, 10
+    CALL raise
+    BNE A, ZERO, fail
+    ADDI A, SP, 32
+    ADDI B, SP, 40
+    CALL sigwait
+    BNE A, ZERO, fail
+    LDW A, [SP+40]
+    LI B, 10
+    BNE A, B, fail
     LI A, 2
     ADDI B, SP, 36
     SET C, ZERO
     CALL sigprocmask
     BNE A, ZERO, fail
+    ADDI A, SP, 32
+    ADDI B, SP, 40
+    CALL sigwait
+    LI B, 22 ; EINVAL is the return value
+    BNE A, B, fail
+    LDW A, [SP+40]
+    LI B, 10 ; Error leaves the result intact
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 4 ; errno remains EINTR from sigsuspend
+    BNE A, B, fail
     LI A, 10 ; SIGUSR1
     LI B, 1 ; SIG_IGN
     CALL signal

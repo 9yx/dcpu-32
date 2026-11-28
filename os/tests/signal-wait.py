@@ -10,4 +10,4 @@ for image in images:
     )
     assert result.returncode == 0, result
     assert result.stdout == b"signal wait ok\nconsole: stopped\n", result
-print("POSIX sigsuspend and pause passed with pending signals, mask restoration and ignored signals")
+print("POSIX sigsuspend, pause and sigwait passed with synchronous acceptance and asynchronous delivery")

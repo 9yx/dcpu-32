@@ -140,7 +140,9 @@ pid_t check_process_group(pid_t child) {
 }
 _Static_assert(sizeof(sigset_t) == 4 && sizeof(struct sigaction) == 12, "signal ABI");
 int check_signal_wait(const sigset_t *mask) {
-    return sigsuspend(mask) == -1 && pause() == -1 && errno == EINTR;
+    int number;
+    return sigwait(mask, &number) == 0 && number > 0 &&
+           sigsuspend(mask) == -1 && pause() == -1 && errno == EINTR;
 }
 int check_signals(void (*handler)(int)) {
     struct sigaction action = {handler, 0, SA_RESTART};

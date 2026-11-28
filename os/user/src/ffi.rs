@@ -185,6 +185,22 @@ pub unsafe extern "C" fn sigsuspend(mask: *const u32) -> c_int {
     status_result(crate::signal::sigsuspend(unsafe { mask.read() }))
 }
 
+/// # Safety
+/// The set points to a readable sigset_t and number points to a writable int.
+#[no_mangle]
+pub unsafe extern "C" fn sigwait(set: *const u32, number: *mut c_int) -> c_int {
+    if set.is_null() || number.is_null() {
+        return EFAULT;
+    }
+    match crate::signal::sigwait(unsafe { set.read() }) {
+        Ok(signal) => {
+            unsafe { number.write(signal) };
+            0
+        }
+        Err(errno) => errno as c_int,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn raise(number: c_int) -> c_int {
     status_result(crate::signal::raise(number))
