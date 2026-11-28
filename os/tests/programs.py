@@ -488,6 +488,26 @@ STR='*suffix'
 OUT=${STR#${U:-"*"}}
 case "$OUT" in suffix) check-cwd --arguments "$OUT";; esac
 """
+            arithmetic_cases = br"""
+BASE=010
+set -- -2
+check-cwd --arguments "$((2 + 3 * 4))" "$((0x1f + BASE + $1))" "$((($BASE + 2) << 1))"
+check-cwd --arguments "$((total = subtotal = 5))" "$((total *= 4))" "$total" "$subtotal"
+check-cwd --arguments "$((1 || (total = 0) / 0))" "$((0 && bad))" "$((0 ? 1 / 0 : (total -= 2)))" "$total"
+check-cwd --arguments "$((1 + $((2 * 3)) + ${MISSING:-2}))" "$((0 && ${EXPANDED:=4}))" "$EXPANDED"
+check-cwd --arguments "$((-2147483648 >> 31))" "$((~2))" "$((2 *
+    (3 + 4)))"
+test '' && check-cwd --arguments "$((1 +))"
+check-cwd --arguments "${BASE:-$((1 +))}"
+( : "$((GROUPED = 6))"; check-cwd --arguments "$GROUPED" )
+: "$((PIPEVALUE = 7))" | check-cwd --arguments "$((PIPEVALUE = 8))" "$PIPEVALUE"
+: "$((BGVALUE = 9))" & wait "$!"
+check-cwd --arguments "${GROUPED-unset}" "${PIPEVALUE-unset}" "${BGVALUE-unset}"
+"""
+            arithmetic_error = br"""
+check-cwd --arguments "$((1 / 0))"
+check-cwd --arguments unreachable
+"""
             tilde_cases = br"""
 HOME='/glob/*/'
 check-cwd --arguments ~ ~/leaf '~' "~" \~ x~ ~"" ~"builder" ~builder\/quoted
@@ -719,6 +739,7 @@ exit 0
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables, "substring": substring, "defaults": defaults,
+                                            "arithmetic-cases": arithmetic_cases, "arithmetic-error": arithmetic_error,
                                             "tilde-cases": tilde_cases, "etc/passwd": passwd,
                                             "parameter-assign": parameter_assign, "default-data": b"one:two\n",
                                             "parameter-error": parameter_error, "parameter-empty": parameter_empty,
@@ -823,6 +844,21 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 95_000_000, "--events", events), expected)
             print("POSIX default and alternative expansions passed with lazy operands, quotes, IFS and positional fields")
+            commands = (b"sh /arithmetic-cases\nsh /arithmetic-error\n"
+                        b"check-cwd --arguments \"$?\"\n"
+                        b"ARITH_BAD=bad\ncheck-cwd --arguments \"$((ARITH_BAD + 1))\"\n"
+                        b"check-cwd --arguments \"$?\" live\nexit\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /arithmetic-cases\n[14]\n[37]\n[20]\n[5]\n[20]\n[20]\n[5]\n"
+                        b"[1]\n[0]\n[18]\n[18]\n[9]\n[0]\n[4]\n[-1]\n[-3]\n[14]\n[010]\n"
+                        b"[6]\n[8]\n[8]\n[unset]\n[unset]\n[unset]\n"
+                        b"$ sh /arithmetic-error\nsh: invalid arithmetic expression\n"
+                        b"$ check-cwd --arguments \"$?\"\n[2]\n"
+                        b"$ ARITH_BAD=bad\n$ check-cwd --arguments \"$((ARITH_BAD + 1))\"\n"
+                        b"sh: invalid arithmetic expression\n$ check-cwd --arguments \"$?\" live\n[2]\n[live]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 160_000_000, "--events", events), expected)
+            print("POSIX arithmetic substitution passed with nested expansion, short circuit and process scope")
             commands = b"sh /tilde-cases\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             expected = (b"$ sh /tilde-cases\n[/glob/*/]\n[/glob/*/leaf]\n[~]\n[~]\n"

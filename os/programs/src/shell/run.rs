@@ -535,6 +535,7 @@ impl Shell<'_> {
         let message = match error {
             Error::Parameter => return !interactive,
             Error::Syntax => b"syntax error".as_slice(),
+            Error::Arithmetic => b"invalid arithmetic expression",
             Error::Incomplete | Error::EscapedNewline => b"syntax error: unexpected end of input",
             Error::Limit => b"command exceeds shell limits",
             Error::Unsupported => b"unsupported shell syntax",

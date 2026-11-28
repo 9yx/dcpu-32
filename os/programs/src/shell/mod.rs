@@ -1,3 +1,4 @@
+mod arithmetic;
 mod parameters;
 #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
 mod variables;

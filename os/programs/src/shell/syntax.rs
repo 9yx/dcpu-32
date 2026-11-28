@@ -1,4 +1,5 @@
 //! The shell parser is independent of process and file descriptor operations.
+mod arithmetic;
 mod case;
 use super::{parameters::Expansion, variables::{name_byte, valid_name}};
 mod conditional;
@@ -36,6 +37,7 @@ pub(super) const REDIRECT_FDS: usize = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Syntax,
+    Arithmetic,
     Parameter,
     Limit,
     Unsupported,
@@ -826,6 +828,9 @@ impl Lexer<'_, '_, '_> {
         }
         match self.peek() {
             Some(b'{') => return self.braced_parameter(data, quoted_bits, fields, quoted, depth),
+            Some(b'(') if self.line[self.at..].starts_with(b"((") => {
+                return self.arithmetic(data, fields, quoted, depth);
+            }
             Some(b'(') => return Err(Error::Unsupported),
             _ => (),
         }

@@ -94,7 +94,7 @@ impl Lexer<'_, '_, '_> {
     }
 
     // Follow quoting and nested delimiters without expanding the operand.
-    fn skip_replacement(&mut self, close: u8, inherited_quote: bool, depth: u8) -> Result<(), Error> {
+    pub(super) fn skip_replacement(&mut self, close: u8, inherited_quote: bool, depth: u8) -> Result<(), Error> {
         if depth > MAX_NESTING {
             return Err(Error::Limit);
         }
@@ -121,6 +121,9 @@ impl Lexer<'_, '_, '_> {
                         let tail = &self.line[self.at..];
                         let trim = matches!(tail.get(parameter_len(tail, true)), Some(b'#' | b'%'));
                         self.skip_replacement(b'}', !trim && (quote != 0 || inherited_quote), depth + 1)?;
+                    }
+                    Some(b'(') if self.line[self.at..].starts_with(b"((") => {
+                        self.arithmetic_body(None, depth + 1)?;
                     }
                     Some(b'(') => {
                         self.at += 1;
