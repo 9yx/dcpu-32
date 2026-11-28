@@ -10,11 +10,20 @@ int *__dcpu_errno_location(void);
 #endif
 
 #define errno (*__dcpu_errno_location())
+#define ENOENT 2
 #define EIO 5
 #define EBADF 9
 #define EFAULT 14
+#define ENOTDIR 20
+#define EISDIR 21
 #define EINVAL 22
 #define EMFILE 24
+#define ENOTTY 25
+#define ESPIPE 29
+#define EROFS 30
+#define ENAMETOOLONG 36
 #define ENOSYS 38
+#define EOVERFLOW 75
+#define ENOTSUP 95
 
 #endif

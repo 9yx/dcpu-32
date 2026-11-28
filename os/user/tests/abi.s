@@ -47,6 +47,27 @@ _start:
     LDBU A, [SP+16]
     LI B, 255
     BNE A, B, fail
+    LA A, missing
+    SET B, ZERO
+    CALL open
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW C, [A]
+    LI B, 2
+    BNE C, B, fail
+    LI A, 1
+    SET C, ZERO
+    SET X, ZERO
+    STW ZERO, [SP+16]
+    CALL lseek
+    LI C, -1
+    BNE A, C, fail
+    BNE B, C, fail
+    CALL __dcpu_errno_location
+    LDW C, [A]
+    LI B, 29
+    BNE C, B, fail
     LI A, 1
     CALL dup
     LI B, 3
@@ -85,3 +106,5 @@ done:
 .section .rodata
 passed:
     .ascii "C ABI ok\n"
+missing:
+    .asciz "/missing"

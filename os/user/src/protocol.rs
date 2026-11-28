@@ -12,4 +12,11 @@ pub(crate) const DUP2: u32 = 5;
 pub(crate) const READ: u32 = 6;
 pub(crate) const TCGETATTR: u32 = 7;
 pub(crate) const TCSETATTR: u32 = 8;
+pub(crate) const OPEN_BEGIN: u32 = 9;
+pub(crate) const OPEN_CHUNK: u32 = 10;
+pub(crate) const LSEEK: u32 = 11;
 pub(crate) const INLINE: usize = 8;
+pub(crate) const PATH_MAX: usize = 256;
+// A complete regular-file chunk may be followed by another request. Terminal
+// reads preserve the user's short-read boundary even when the chunk is full.
+pub(crate) const READ_REGULAR: u32 = 1 << 31;

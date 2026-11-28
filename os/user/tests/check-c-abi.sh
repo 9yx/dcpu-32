@@ -17,14 +17,17 @@ trap 'rm -rf "$tmp"' EXIT
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
 #include <unistd.h>
 #include <termios.h>
+#include <fcntl.h>
 #include <errno.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
+_Static_assert(sizeof(off_t) == 8, "large file offsets");
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 int check(void) {
     struct termios attrs;
     int fd = dup(STDOUT_FILENO);
-    return tcgetattr(STDIN_FILENO, &attrs) == 0 && tcsetattr(STDIN_FILENO, TCSANOW, &attrs) == 0 &&
+    return open("/missing", O_RDONLY) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&
+           tcgetattr(STDIN_FILENO, &attrs) == 0 && tcsetattr(STDIN_FILENO, TCSANOW, &attrs) == 0 &&
            read(STDIN_FILENO, 0, 0) == 0 && getpid() > 0 &&
            dup2(fd, STDERR_FILENO) == STDERR_FILENO &&
            close(fd) == 0 && write(STDERR_FILENO, "x", 1) == 1 && errno != EBADF;

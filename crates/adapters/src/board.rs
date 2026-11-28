@@ -13,7 +13,7 @@ pub type Sector = [u8; SECTOR_SIZE];
 const BOARD: u32 = 0xffff_0000;
 const TIMER: u32 = 0xffff_1000;
 pub const UART: u32 = 0xffff_2000;
-const DISK: u32 = 0xffff_3000;
+pub const DISK: u32 = 0xffff_3000;
 
 /// Geometry is fixed at attachment. A failed write leaves the old sector intact.
 pub trait SectorStore {

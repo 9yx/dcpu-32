@@ -34,17 +34,40 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
-    let size = INLINE.min(bytes.len());
-    let [_, count, lo, hi] = call_words([READ | ((size as u32) << 16), fd as u32, 0, 0])?;
-    let count = count as usize;
-    if count > size {
-        return Err(EIO);
+    read_into(fd, bytes.len(), |start, part| {
+        bytes[start..start + part.len()].copy_from_slice(part);
+    })
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn read_into(
+    fd: i32,
+    len: usize,
+    mut copy: impl FnMut(usize, &[u8]),
+) -> Result<usize, u32> {
+    let mut done = 0;
+    loop {
+        let size = INLINE.min(len - done);
+        let [_, result, lo, hi] = match call_words([READ | ((size as u32) << 16), fd as u32, 0, 0]) {
+            Ok(reply) => reply,
+            Err(_) if done != 0 => return Ok(done),
+            Err(errno) => return Err(errno),
+        };
+        let count = (result & !READ_REGULAR) as usize;
+        if count > size {
+            return if done == 0 { Err(EIO) } else { Ok(done) };
+        }
+        if count != 0 {
+            let mut data = [0; INLINE];
+            data[..4].copy_from_slice(&lo.to_le_bytes());
+            data[4..].copy_from_slice(&hi.to_le_bytes());
+            copy(done, &data[..count]);
+        }
+        done += count;
+        if done == len || count != size || result & READ_REGULAR == 0 {
+            return Ok(done);
+        }
     }
-    let words = [lo.to_le_bytes(), hi.to_le_bytes()];
-    for (i, dst) in bytes[..count].iter_mut().enumerate() {
-        *dst = words[i / 4][i % 4];
-    }
-    Ok(count)
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -81,6 +104,40 @@ pub fn dup(fd: i32) -> Result<i32, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn dup2(fd: i32, target: i32) -> Result<i32, u32> {
     call([DUP2, fd as u32, target as u32, 0]).map(|fd| fd as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn open(path: &[u8], flags: u32) -> Result<i32, u32> {
+    if path.len() >= PATH_MAX {
+        return Err(crate::ENAMETOOLONG);
+    }
+    call([OPEN_BEGIN | ((path.len() as u32) << 16), flags, 0, 0])?;
+    let mut fd = 0;
+    for (index, chunk) in path.chunks(INLINE).enumerate() {
+        let mut data = [0; INLINE];
+        data[..chunk.len()].copy_from_slice(chunk);
+        fd = call([
+            OPEN_CHUNK | ((chunk.len() as u32) << 16),
+            (index * INLINE) as u32,
+            u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+            u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
+        ])?;
+    }
+    Ok(fd as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn lseek(fd: i32, offset: i64, whence: u32) -> Result<i64, u32> {
+    if whence > crate::SEEK_END {
+        return Err(crate::EINVAL);
+    }
+    let [_, lo, hi, _] = call_words([
+        LSEEK | (whence << 16),
+        fd as u32,
+        offset as u32,
+        (offset as u64 >> 32) as u32,
+    ])?;
+    Ok((u64::from(lo) | (u64::from(hi) << 32)) as i64)
 }
 
 #[cfg(test)]

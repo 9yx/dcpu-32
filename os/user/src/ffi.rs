@@ -55,16 +55,12 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize 
     if len != 0 && buf.is_null() {
         return failure(EFAULT);
     }
-    // C permits an uninitialized destination. Copy only the initialized result.
-    let mut bytes = [0; crate::protocol::INLINE];
-    let size = len.min(bytes.len());
-    match crate::read(fd, &mut bytes[..size]) {
-        Ok(done) => {
-            if done != 0 {
-                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast(), done) };
-            }
-            done as isize
-        }
+    // C permits an uninitialized destination. Copy only the initialized chunks.
+    let result = crate::client::read_into(fd, len, |start, bytes| unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>().add(start), bytes.len());
+    });
+    match result {
+        Ok(done) => done as isize,
         Err(errno) => failure(errno as c_int),
     }
 }
@@ -93,6 +89,30 @@ pub extern "C" fn dup(fd: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn dup2(fd: c_int, target: c_int) -> c_int {
     crate::dup2(fd, target).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn open(path: *const core::ffi::c_char, flags: c_int) -> c_int {
+    if path.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    // O_CREAT is unavailable on the read-only volume. The optional mode
+    // argument in the C prototype is never consumed by this ABI entry point.
+    for len in 0..crate::protocol::PATH_MAX {
+        if unsafe { path.add(len).read() } == 0 {
+            let bytes = unsafe { slice::from_raw_parts(path.cast::<u8>(), len) };
+            return crate::open(bytes, flags as u32)
+                .unwrap_or_else(|errno| failure(errno as c_int) as c_int);
+        }
+    }
+    failure(crate::ENAMETOOLONG as c_int) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
+    crate::lseek(fd, offset, whence as u32).unwrap_or_else(|errno| failure(errno as c_int) as i64)
 }
 
 /// # Safety

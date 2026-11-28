@@ -28,3 +28,5 @@ check: run
 	python3 tests/console-read.py "$(EMU)" "$(OUT)/console-read.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/terminal-probe" "$(BINS)/posix-server" "$(OUT)/terminal.bin"
 	python3 tests/terminal.py "$(EMU)" "$(OUT)/terminal.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/file-probe" "$(BINS)/posix-server" "$(OUT)/file-io.bin"
+	python3 tests/file-io.py "$(EMU)" "$(OUT)/file-io.bin"

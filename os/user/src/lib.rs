@@ -2,7 +2,9 @@
 
 //! User-side interfaces for the DCPU-32 microkernel.
 
+pub mod archive;
 mod descriptors;
+mod pathname;
 mod protocol;
 pub mod server;
 mod terminal;
@@ -12,6 +14,15 @@ pub const EBADF: u32 = 9;
 pub const EMFILE: u32 = 24;
 const EIO: u32 = 5;
 const EINVAL: u32 = 22;
+const ENOENT: u32 = 2;
+const EISDIR: u32 = 21;
+const ENOTDIR: u32 = 20;
+const ENOTTY: u32 = 25;
+const ESPIPE: u32 = 29;
+const EROFS: u32 = 30;
+const ENAMETOOLONG: u32 = 36;
+const EOVERFLOW: u32 = 75;
+const ENOTSUP: u32 = 95;
 
 #[cfg(any(target_arch = "dcpu32", test))]
 mod client;
@@ -20,7 +31,13 @@ mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
-pub use client::{close, dup, dup2, getpid, read, tcgetattr, tcsetattr, write};
+pub use client::{close, dup, dup2, getpid, lseek, open, read, tcgetattr, tcsetattr, write};
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const SEEK_SET: u32 = 0;
+pub const SEEK_CUR: u32 = 1;
+pub const SEEK_END: u32 = 2;
 #[cfg(target_arch = "dcpu32")]
 pub use transport::{exit, receive, reply, wait_for_uart};
 

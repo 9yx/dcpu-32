@@ -1,25 +1,37 @@
 use crate::{
+    archive::{Archive, BlockDevice, NoDisk},
     descriptors::{Descriptors, OpenFile},
+    pathname::Pathname,
     protocol::*,
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
-    EBADF, EINVAL,
+    EBADF, EINVAL, ENOTTY, EOVERFLOW, ESPIPE, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 
 const ENOSYS: u32 = 38;
 
 /// POSIX state for the single boot client. The kernel authenticates the
 /// caller and controls access to this server's endpoint.
-pub struct Server {
+pub struct Server<D: BlockDevice = NoDisk> {
     descriptors: Descriptors,
     terminal: Terminal,
+    archive: Archive<D>,
+    pathname: Pathname,
 }
 
-impl Server {
+impl Server<NoDisk> {
     pub const fn new() -> Self {
+        Self::with_disk(NoDisk)
+    }
+}
+
+impl<D: BlockDevice> Server<D> {
+    pub const fn with_disk(disk: D) -> Self {
         Self {
             descriptors: Descriptors::new(),
             terminal: Terminal::new(),
+            archive: Archive::new(disk),
+            pathname: Pathname::new(),
         }
     }
 
@@ -46,7 +58,7 @@ impl Server {
                             put(bytes[i / 4][i % 4]);
                         }
                     }
-                    OpenFile::ConsoleInput => return Err(EBADF),
+                    OpenFile::ConsoleInput | OpenFile::Regular(_) => return Err(EBADF),
                 }
                 Ok(count as u32)
             }),
@@ -55,8 +67,26 @@ impl Server {
             DUP => self.descriptors.dup(fd),
             DUP2 => self.descriptors.dup2(fd, lo),
             READ => return self.read(fd, count, put, get),
+            OPEN_BEGIN => self.pathname.begin(count, fd),
+            OPEN_CHUNK if (1..=INLINE).contains(&count) => {
+                let mut bytes = [0; INLINE];
+                bytes[..4].copy_from_slice(&lo.to_le_bytes());
+                bytes[4..].copy_from_slice(&hi.to_le_bytes());
+                self.pathname.append(fd as usize, &bytes[..count], &mut self.archive)
+                    .and_then(|file| match file {
+                        Some(file) => self.descriptors.open(file),
+                        None => Ok(0),
+                    })
+            }
+            LSEEK => {
+                let offset = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
+                return match self.seek(fd, offset, count as u32) {
+                    Ok(offset) => [0, offset as u32, (offset >> 32) as u32, 0],
+                    Err(errno) => [errno, 0, 0, 0],
+                };
+            }
             TCGETATTR => {
-                if let Err(errno) = self.descriptors.get(fd) {
+                if let Err(errno) = self.check_terminal(fd) {
                     return [errno, 0, 0, 0];
                 }
                 let (flags, chars) = self.terminal.attrs.encode();
@@ -78,21 +108,56 @@ impl Server {
         put: impl FnMut(u8),
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Message {
-        if !matches!(self.descriptors.get(fd), Ok(OpenFile::ConsoleInput)) {
-            return [EBADF, 0, 0, 0];
-        }
         if count > INLINE {
             return [EINVAL, 0, 0, 0];
         }
         let mut bytes = [0; INLINE];
-        match self.terminal.read(&mut bytes[..count], put, get) {
+        let output = &mut bytes[..count];
+        let result = self.descriptors.get(fd).and_then(|file| match file {
+            OpenFile::ConsoleInput => self.terminal.read(output, put, get).map(|count| count as u32),
+            OpenFile::ConsoleOutput => Err(EBADF),
+            OpenFile::Regular(index) => {
+                let regular = self.descriptors.regular(index);
+                let read = self.archive.read(regular.file, regular.offset, output)?;
+                regular.offset += read as u64;
+                Ok(read as u32 | READ_REGULAR)
+            }
+        });
+        match result {
             Ok(count) => [
                 0,
-                count as u32,
+                count,
                 u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
                 u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
             ],
             Err(errno) => [errno, 0, 0, 0],
+        }
+    }
+
+    fn seek(&mut self, fd: u32, offset: i64, whence: u32) -> Result<i64, u32> {
+        let OpenFile::Regular(index) = self.descriptors.get(fd)? else {
+            return Err(ESPIPE);
+        };
+        let file = self.descriptors.regular(index);
+        let base = match whence {
+            SEEK_SET => 0,
+            SEEK_CUR => file.offset,
+            SEEK_END => file.file.size,
+            _ => return Err(EINVAL),
+        };
+        let base = i64::try_from(base).map_err(|_| EOVERFLOW)?;
+        let next = base.checked_add(offset).ok_or(EOVERFLOW)?;
+        if next < 0 {
+            return Err(EINVAL);
+        }
+        file.offset = next as u64;
+        Ok(next)
+    }
+
+    fn check_terminal(&self, fd: u32) -> Result<(), u32> {
+        match self.descriptors.get(fd)? {
+            OpenFile::Regular(_) => Err(ENOTTY),
+            _ => Ok(()),
         }
     }
 
@@ -104,7 +169,7 @@ impl Server {
         chars: u32,
         mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<u32, u32> {
-        self.descriptors.get(fd)?;
+        self.check_terminal(fd)?;
         match action {
             TCSANOW | TCSADRAIN => (),
             TCSAFLUSH => {

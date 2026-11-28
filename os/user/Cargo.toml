@@ -45,3 +45,9 @@ name = "terminal-probe"
 path = "src/bin/terminal-probe.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "file-probe"
+path = "src/bin/file-probe.rs"
+test = false
+bench = false

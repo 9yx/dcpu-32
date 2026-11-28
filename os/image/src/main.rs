@@ -1,7 +1,7 @@
 //! Build the cold RAM image consumed directly by the DCPU-32 emulator.
 use dcpu32_adapters::{
     assembler,
-    board::{Board, UART},
+    board::{Board, DISK, UART},
     elf::{Image, Layout, LoadOptions},
     user::PROGRAM_BASE,
 };
@@ -47,7 +47,7 @@ fn build(kernel: &[u8], client: &[u8], server: &[u8]) -> Result<Vec<u8>, String>
     }
 
     let mut free = high_water.next_multiple_of(PAGE);
-    for (slot, (process, devices)) in [(client, &[][..]), (server, &[UART][..])]
+    for (slot, (process, devices)) in [(client, &[][..]), (server, &[UART, DISK][..])]
         .into_iter()
         .enumerate()
     {
@@ -162,6 +162,8 @@ mod tests {
         assert_ne!(stack1, stack2);
         assert_eq!(pte(&image, client_root, UART), 0);
         assert_eq!(pte(&image, server_root, UART), UART | 0x17);
+        assert_eq!(pte(&image, client_root, DISK), 0);
+        assert_eq!(pte(&image, server_root, DISK), DISK | 0x17);
         for (slot, root) in [(0, client_root), (12, server_root)] {
             assert_eq!(word(&image, BOOT_INFO + slot + 4), PROGRAM_BASE);
             assert_eq!(word(&image, BOOT_INFO + slot + 8), USER_STACK);

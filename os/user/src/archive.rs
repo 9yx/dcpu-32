@@ -1,0 +1,387 @@
+//! Read-only POSIX ustar archive on a 512-byte sector block device.
+//!
+//! Directory entries are used during lookup. Opening one yields `EISDIR`.
+//! Links and special files yield `ENOTSUP` when requested by name.
+use crate::{EIO, EISDIR, ENOENT, ENOTSUP};
+
+const SECTOR: usize = 512;
+const NAME_MAX: usize = 100;
+const PREFIX_MAX: usize = 155;
+const MAGIC: &[u8; 6] = b"ustar\0";
+const VERSION: &[u8; 2] = b"00";
+const TYPE_REGULAR: u8 = b'0';
+const TYPE_REGULAR_OLD: u8 = 0;
+const TYPE_DIRECTORY: u8 = b'5';
+const CHECKSUM_OFFSET: usize = 148;
+const CHECKSUM_LEN: usize = 8;
+const SIZE_OFFSET: usize = 124;
+const SIZE_LEN: usize = 12;
+const TYPE_OFFSET: usize = 156;
+
+/// A device addressed in 512-byte sectors.
+pub trait BlockDevice {
+    fn capacity(&self) -> u32;
+    fn read_sector(&mut self, lba: u32, block: &mut [u8; 512]) -> Result<(), u32>;
+}
+
+/// A device with no sectors. Named members are absent.
+pub struct NoDisk;
+
+impl BlockDevice for NoDisk {
+    fn capacity(&self) -> u32 {
+        0
+    }
+
+    fn read_sector(&mut self, _lba: u32, _block: &mut [u8; 512]) -> Result<(), u32> {
+        Err(EIO)
+    }
+}
+
+/// An open regular file inside the archive.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct File {
+    start: u32,
+    pub(crate) size: u64,
+}
+
+/// Read-only view of a ustar archive.
+pub(crate) struct Archive<D: BlockDevice> {
+    device: D,
+    cache: [u8; SECTOR],
+    cached: Option<u32>,
+}
+
+impl<D: BlockDevice> Archive<D> {
+    pub(crate) const fn new(device: D) -> Self {
+        Self {
+            device,
+            cache: [0; SECTOR],
+            cached: None,
+        }
+    }
+
+    /// Finds a regular file by its exact flat path.
+    pub(crate) fn lookup(&mut self, path: &[u8]) -> Result<File, u32> {
+        let mut lba = 0u32;
+        let capacity = self.device.capacity();
+        while lba < capacity {
+            let header = self.sector(lba)?;
+            if header.iter().all(|&byte| byte == 0) {
+                return Err(ENOENT);
+            }
+            let entry = Header::parse(header)?;
+            let next = entry.next_lba(lba)?;
+            if next > capacity {
+                return Err(EIO);
+            }
+            if entry.matches(path) {
+                return match entry.typeflag {
+                    TYPE_DIRECTORY => Err(EISDIR),
+                    TYPE_REGULAR | TYPE_REGULAR_OLD => Ok(File {
+                        start: lba + 1,
+                        size: entry.size,
+                    }),
+                    _ => Err(ENOTSUP),
+                };
+            }
+            lba = next;
+        }
+        Err(ENOENT)
+    }
+
+    /// Reads from `offset`, returning the number of bytes read. Bytes read
+    /// before a device error are reported in the returned length.
+    pub(crate) fn read(&mut self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize, u32> {
+        let mut position = offset;
+        let mut done = 0usize;
+        while done < buf.len() && position < file.size {
+            let sector = file.start + (position / SECTOR as u64) as u32;
+            let block = match self.sector(sector) {
+                Ok(block) => block,
+                Err(_) if done != 0 => return Ok(done),
+                Err(errno) => return Err(errno),
+            };
+            let in_sector = (position % SECTOR as u64) as usize;
+            let available = SECTOR - in_sector;
+            let remaining = (file.size - position).min(available as u64) as usize;
+            let count = remaining.min(buf.len() - done);
+            buf[done..done + count].copy_from_slice(&block[in_sector..in_sector + count]);
+            done += count;
+            position += count as u64;
+        }
+        Ok(done)
+    }
+
+    fn sector(&mut self, lba: u32) -> Result<&[u8; SECTOR], u32> {
+        if self.cached != Some(lba) {
+            self.cached = None;
+            self.device.read_sector(lba, &mut self.cache)?;
+            self.cached = Some(lba);
+        }
+        Ok(&self.cache)
+    }
+}
+
+struct Header {
+    name: [u8; NAME_MAX],
+    prefix: [u8; PREFIX_MAX],
+    size: u64,
+    typeflag: u8,
+}
+
+impl Header {
+    fn parse(block: &[u8; SECTOR]) -> Result<Self, u32> {
+        if &block[257..263] != MAGIC || &block[263..265] != VERSION {
+            return Err(EIO);
+        }
+        if !checksum_matches(block) {
+            return Err(EIO);
+        }
+        let mut name = [0u8; NAME_MAX];
+        name.copy_from_slice(&block[..NAME_MAX]);
+        let mut prefix = [0u8; PREFIX_MAX];
+        prefix.copy_from_slice(&block[345..345 + PREFIX_MAX]);
+        Ok(Self {
+            name,
+            prefix,
+            size: parse_octal(&block[SIZE_OFFSET..SIZE_OFFSET + SIZE_LEN])?,
+            typeflag: block[TYPE_OFFSET],
+        })
+    }
+
+    fn matches(&self, path: &[u8]) -> bool {
+        let mut name = trim_nul(&self.name);
+        if self.typeflag == TYPE_DIRECTORY {
+            name = name.strip_suffix(b"/").unwrap_or(name);
+        }
+        let prefix = archive_path(trim_nul(&self.prefix));
+        if prefix.is_empty() {
+            path == archive_path(name)
+        } else {
+            prefix.len() + 1 + name.len() == path.len()
+                && path.starts_with(prefix)
+                && path[prefix.len()] == b'/'
+                && &path[prefix.len() + 1..] == name
+        }
+    }
+
+    fn next_lba(&self, lba: u32) -> Result<u32, u32> {
+        let blocks = self.size.div_ceil(SECTOR as u64);
+        let next = (u64::from(lba) + 1).checked_add(blocks).ok_or(EIO)?;
+        if next > u64::from(u32::MAX) {
+            return Err(EIO);
+        }
+        Ok(next as u32)
+    }
+}
+
+fn archive_path(mut path: &[u8]) -> &[u8] {
+    while let Some(rest) = path.strip_prefix(b"./") {
+        path = rest;
+    }
+    path
+}
+
+fn trim_nul(field: &[u8]) -> &[u8] {
+    let end = field.iter().position(|&byte| byte == 0).unwrap_or(field.len());
+    &field[..end]
+}
+
+fn checksum_matches(block: &[u8; SECTOR]) -> bool {
+    let Ok(stored) = parse_octal(&block[CHECKSUM_OFFSET..CHECKSUM_OFFSET + CHECKSUM_LEN]) else {
+        return false;
+    };
+    let sum: u64 = block
+        .iter()
+        .enumerate()
+        .map(|(index, &byte)| {
+            if (CHECKSUM_OFFSET..CHECKSUM_OFFSET + CHECKSUM_LEN).contains(&index) {
+                u64::from(b' ')
+            } else {
+                u64::from(byte)
+            }
+        })
+        .sum();
+    sum == stored
+}
+
+/// Parses a NUL- or space-terminated octal field.
+fn parse_octal(field: &[u8]) -> Result<u64, u32> {
+    // Base-256 sizes are an extension outside the ustar format.
+    if field.first().is_some_and(|byte| byte & 0x80 != 0) {
+        return Err(ENOTSUP);
+    }
+    let mut value = 0u64;
+    let mut digits = 0usize;
+    let mut terminated = false;
+    for &byte in field {
+        match byte {
+            b'0'..=b'7' if !terminated => {
+                value = value
+                    .checked_mul(8)
+                    .and_then(|v| v.checked_add(u64::from(byte - b'0')))
+                    .ok_or(EIO)?;
+                digits += 1;
+            }
+            b' ' | 0 => {
+                if digits > 0 {
+                    terminated = true;
+                } else {
+                    break;
+                }
+            }
+            _ => return Err(EIO),
+        }
+    }
+    if terminated && field.last().is_some_and(|&byte| byte != 0 && byte != b' ') {
+        return Err(EIO);
+    }
+    if digits == 0 {
+        return Err(EIO);
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Memory {
+        sectors: [u8; 8 * SECTOR],
+        capacity: u32,
+    }
+
+    impl BlockDevice for Memory {
+        fn capacity(&self) -> u32 {
+            self.capacity
+        }
+
+        fn read_sector(&mut self, lba: u32, block: &mut [u8; 512]) -> Result<(), u32> {
+            if lba >= self.capacity {
+                return Err(EIO);
+            }
+            let start = lba as usize * SECTOR;
+            block.copy_from_slice(&self.sectors[start..start + SECTOR]);
+            Ok(())
+        }
+    }
+
+    fn header(name: &[u8], prefix: &[u8], size: usize, typeflag: u8) -> [u8; SECTOR] {
+        let mut block = [0u8; SECTOR];
+        block[..name.len()].copy_from_slice(name);
+        block[345..345 + prefix.len()].copy_from_slice(prefix);
+        block[100..108].copy_from_slice(b"0000644\0");
+        let size_field = format_octal(size as u64, SIZE_LEN);
+        block[SIZE_OFFSET..SIZE_OFFSET + SIZE_LEN].copy_from_slice(&size_field);
+        block[257..263].copy_from_slice(MAGIC);
+        block[263..265].copy_from_slice(VERSION);
+        block[TYPE_OFFSET] = typeflag;
+        block[CHECKSUM_OFFSET..CHECKSUM_OFFSET + CHECKSUM_LEN].copy_from_slice(b"        ");
+        let sum: u64 = block.iter().map(|&b| u64::from(b)).sum();
+        let field = format_octal(sum, CHECKSUM_LEN - 2);
+        block[CHECKSUM_OFFSET..CHECKSUM_OFFSET + CHECKSUM_LEN - 2].copy_from_slice(&field[..CHECKSUM_LEN - 2]);
+        block[CHECKSUM_OFFSET + CHECKSUM_LEN - 2] = 0;
+        block[CHECKSUM_OFFSET + CHECKSUM_LEN - 1] = b' ';
+        block
+    }
+
+    fn format_octal(value: u64, width: usize) -> [u8; SIZE_LEN] {
+        let mut field = [0u8; SIZE_LEN];
+        for index in (0..width).rev() {
+            field[index] = b'0' + (value >> ((width - 1 - index) * 3) & 7) as u8;
+        }
+        field
+    }
+
+    fn image() -> Memory {
+        let mut device = Memory {
+            sectors: [0; 8 * SECTOR],
+            capacity: 8,
+        };
+        device.sectors[..SECTOR].copy_from_slice(&header(b"hello.txt", b"", 700, TYPE_REGULAR));
+        for index in 0..700 {
+            device.sectors[SECTOR + index] = index as u8;
+        }
+        device.sectors[3 * SECTOR..4 * SECTOR].copy_from_slice(&header(b"./dir/", b"", 0, TYPE_DIRECTORY));
+        device.sectors[4 * SECTOR..5 * SECTOR].copy_from_slice(&header(b"nested", b"dir", 3, TYPE_REGULAR));
+        device.sectors[5 * SECTOR..5 * SECTOR + 3].copy_from_slice(b"abc");
+        device.sectors[6 * SECTOR..7 * SECTOR].copy_from_slice(&header(b"link", b"", 0, b'2'));
+        device
+    }
+
+    #[test]
+    fn lookup_and_spans() {
+        let mut archive = Archive::new(image());
+        let file = archive.lookup(b"hello.txt").unwrap();
+        assert_eq!(file.size, 700);
+        let mut buf = [0u8; 700];
+        assert_eq!(archive.read(file, 0, &mut buf), Ok(700));
+        for (index, byte) in buf.iter().enumerate() {
+            assert_eq!(*byte, index as u8);
+        }
+        let mut part = [0u8; 10];
+        assert_eq!(archive.read(file, 505, &mut part), Ok(10));
+        assert_eq!(part[0], 505u32 as u8);
+        assert_eq!(archive.read(file, 700, &mut part), Ok(0));
+        assert_eq!(archive.lookup(b"missing").err(), Some(ENOENT));
+        assert_eq!(archive.lookup(b"dir").err(), Some(EISDIR));
+        assert_eq!(archive.lookup(b"link").err(), Some(ENOTSUP));
+        assert_eq!(archive.lookup(b"dir/nested").unwrap().size, 3);
+        let mut nested = [0u8; 3];
+        let nested_file = archive.lookup(b"dir/nested").unwrap();
+        assert_eq!(archive.read(nested_file, 0, &mut nested), Ok(3));
+        assert_eq!(&nested, b"abc");
+    }
+
+    #[test]
+    fn read_after_device_error_returns_prefix() {
+        struct Failing {
+            inner: Memory,
+        }
+
+        impl BlockDevice for Failing {
+            fn capacity(&self) -> u32 {
+                self.inner.capacity()
+            }
+
+            fn read_sector(&mut self, lba: u32, block: &mut [u8; 512]) -> Result<(), u32> {
+                if lba == 2 {
+                    return Err(EIO);
+                }
+                self.inner.read_sector(lba, block)
+            }
+        }
+
+        let mut archive = Archive::new(Failing { inner: image() });
+        let file = archive.lookup(b"hello.txt").unwrap();
+        let mut buf = [0u8; 700];
+        assert_eq!(archive.read(file, 0, &mut buf), Ok(512));
+        assert_eq!(archive.read(file, 500, &mut buf), Ok(12));
+        let mut first = [0u8; 600];
+        assert_eq!(archive.read(file, 0, &mut first), Ok(512));
+        assert_eq!(first[0], 0);
+        assert_eq!(first[511], 255);
+    }
+
+    #[test]
+    fn rejects_bad_checksum_and_magic() {
+        let mut device = image();
+        device.sectors[0] ^= 1;
+        assert_eq!(Archive::new(device).lookup(b"hello.txt").err(), Some(EIO));
+        let mut device = image();
+        device.sectors[257] = b'x';
+        assert_eq!(Archive::new(device).lookup(b"hello.txt").err(), Some(EIO));
+    }
+
+    #[test]
+    fn rejects_a_member_extending_past_the_device() {
+        let mut device = image();
+        device.capacity = 2;
+        assert_eq!(Archive::new(device).lookup(b"hello.txt").err(), Some(EIO));
+    }
+
+    #[test]
+    fn empty_device_is_missing() {
+        assert_eq!(Archive::new(NoDisk).lookup(b"x").err(), Some(ENOENT));
+    }
+}

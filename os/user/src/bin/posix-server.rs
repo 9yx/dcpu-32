@@ -3,6 +3,9 @@
 
 use dcpu32_user::{receive, reply, server::Server, wait_for_uart};
 
+#[path = "posix-server/disk.rs"]
+mod disk;
+
 dcpu32_user::entry!(run);
 
 fn put(byte: u8) {
@@ -34,7 +37,7 @@ fn get(block: bool) -> Result<Option<u8>, u32> {
 }
 
 fn run() -> i32 {
-    let mut server = Server::new();
+    let mut server = Server::with_disk(disk::PioDisk);
     while let Some((caller, request)) = receive() {
         if !reply(caller, server.dispatch(caller, request, put, get)) {
             return 1;
