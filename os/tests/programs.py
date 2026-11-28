@@ -488,6 +488,58 @@ STR='*suffix'
 OUT=${STR#${U:-"*"}}
 case "$OUT" in suffix) check-cwd --arguments "$OUT";; esac
 """
+            heredocs = br"""
+VALUE='two words'
+cat <<END
+$VALUE "$VALUE" \$VALUE
+$(cat /capture-word) $((1 + 2))
+line\
+joined
+END
+cat <<'END'
+$VALUE ${ABSENT:?literal} $(missing) \
+END
+cat <<-TABS
+@TAB@@TAB@tabbed $VALUE
+@TAB@TABS
+cat <<ONE; cat <<TWO
+first
+ONE
+second
+TWO
+cat <<LEFT <<RIGHT
+ignored
+LEFT
+right
+RIGHT
+test '' && cat <<SKIP
+${ABSENT:?unreachable}
+SKIP
+if :; then cat <<'COND'
+inside
+COND
+fi
+IFS= read -r LINE <<READ
+read value
+READ
+check-cwd --arguments "$LINE"
+cat 3<<THREE <&3 | wc -c
+abc
+THREE
+check-cwd --arguments "$(cat <<INNER
+inside substitution
+INNER
+)"
+cat <<$DELIM
+$VALUE
+$DELIM
+VALUE=changed; cat <<DEFERRED
+$VALUE
+DEFERRED
+wc -c <<LONG
+@LONG@
+LONG
+""".replace(b"@TAB@", b"\t").replace(b"@LONG@", b"x" * 900)
             command_substitutions = br"""
 LOCAL=parent
 PARENT=$$
@@ -765,6 +817,7 @@ exit 0
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables, "substring": substring, "defaults": defaults,
+                                            "heredocs": heredocs, "missing-here": b"cat <<END\nmissing terminator\n",
                                             "command-substitutions": command_substitutions, "capture-error": capture_error,
                                             "capture-words": b"first word\nsecond\n\n", "capture-word": b"one\n",
                                             "capture-number": b"8\n", "capture-pattern": b"/glob/A*\n",
@@ -874,6 +927,18 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 95_000_000, "--events", events), expected)
             print("POSIX default and alternative expansions passed with lazy operands, quotes, IFS and positional fields")
+            commands = (b"sh /heredocs\nsh /missing-here\n"
+                        b"check-cwd --arguments \"$?\" live\nexit\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /heredocs\ntwo words \"two words\" $VALUE\none 3\nlinejoined\n"
+                        b"$VALUE ${ABSENT:?literal} $(missing) \\\n"
+                        b"tabbed two words\nfirst\nsecond\nright\ninside\n[read value]\n4\n"
+                        b"[inside substitution]\ntwo words\nchanged\n901\n"
+                        b"$ sh /missing-here\nsh: syntax error: unexpected end of input\n"
+                        b"$ check-cwd --arguments \"$?\" live\n[2]\n[live]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 155_000_000, "--events", events), expected)
+            print("POSIX here-documents passed with source ordering, quoting, tabs, pipelines and substitutions")
             commands = (b"sh /command-substitutions\nsh /capture-error\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

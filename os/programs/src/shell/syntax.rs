@@ -5,6 +5,10 @@ use super::{parameters::Expansion, variables::{name_byte, valid_name}};
 mod conditional;
 mod defaults;
 mod for_loop;
+mod here;
+pub(super) use here::Here;
+#[cfg(any(target_arch = "dcpu32", test))]
+pub(super) use here::Documents;
 #[cfg(target_arch = "dcpu32")]
 pub(super) use for_loop::{ForItems, ForLoop};
 mod pattern;
@@ -89,6 +93,8 @@ pub enum RedirectKind {
     ReadWrite,
     DuplicateInput,
     DuplicateOutput,
+    HereDocument,
+    HereDocumentTabs,
 }
 
 #[derive(Clone, Copy)]
@@ -96,10 +102,11 @@ struct RedirectWord {
     fd: i32,
     kind: RedirectKind,
     operand: Word,
+    document: Option<u16>,
 }
 
 impl RedirectWord {
-    const EMPTY: Self = Self { fd: 0, kind: RedirectKind::Input, operand: Word::EMPTY };
+    const EMPTY: Self = Self { fd: 0, kind: RedirectKind::Input, operand: Word::EMPTY, document: None };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,11 +150,19 @@ pub(super) struct Boundary {
 }
 
 impl Boundary {
-    pub(super) fn ends_line(&self, line: &[u8]) -> bool {
-        if self.link == Link::End {
-            return true;
+    pub(super) fn ends_line(&self, line: &[u8], here: Option<Here<'_>>) -> Result<bool, Error> {
+        if self.link.conditional() {
+            return Ok(false);
         }
-        !self.link.conditional() && skip_layout(line, self.next, true) == line.len()
+        let at = if self.link == Link::End { self.next } else { here::layout(here, line, self.next)? };
+        if at == line.len() {
+            if let Some(here) = here {
+                here.end(line, at)?;
+            }
+            Ok(true)
+        } else {
+            Ok(self.link == Link::End)
+        }
     }
 }
 
@@ -177,6 +192,7 @@ impl Clause {
 #[derive(Clone, Copy)]
 pub(super) struct CommandList<'a> {
     source: &'a [u8],
+    here: Option<Here<'a>>,
     at: usize,
     previous: Link,
     finished: bool,
@@ -184,8 +200,8 @@ pub(super) struct CommandList<'a> {
 
 #[cfg(any(target_arch = "dcpu32", test))]
 impl<'a> CommandList<'a> {
-    pub(super) fn new(source: &'a [u8]) -> Self {
-        Self { source, at: 0, previous: Link::End, finished: false }
+    pub(super) fn new(source: &'a [u8], here: Option<Here<'a>>) -> Self {
+        Self { source, here, at: 0, previous: Link::End, finished: false }
     }
 
     pub(super) fn validate(mut self) -> Result<(), Error> {
@@ -200,7 +216,7 @@ impl<'a> CommandList<'a> {
         let start = self.at;
         let tail = &self.source[start..];
         // Only selected clauses perform real expansions.
-        let boundary = Pipeline::validated_boundary(tail, 0, 0)?;
+        let boundary = Pipeline::validated_boundary(tail, 0, 0, self.here)?;
         if !boundary.present {
             if self.previous.conditional() {
                 return Err(Error::Incomplete);
@@ -210,7 +226,7 @@ impl<'a> CommandList<'a> {
         }
         self.at += boundary.next;
         self.previous = boundary.link;
-        self.finished = boundary.ends_line(tail);
+        self.finished = boundary.ends_line(tail, self.here)?;
         Ok(Some(Clause {
             start: start as u16,
             end: (start + boundary.end) as u16,
@@ -265,7 +281,7 @@ impl Pipeline {
                 error => error,
             }
         })?;
-        if boundary.link == Link::End || (boundary.link == Link::Background && boundary.ends_line(line)) {
+        if boundary.link == Link::End || (boundary.link == Link::Background && boundary.ends_line(line, expansion.here)?) {
             Ok(())
         } else {
             Err(Error::Unsupported)
@@ -288,8 +304,8 @@ impl Pipeline {
     }
 
     #[inline(never)]
-    fn validated_boundary(line: &[u8], depth: u8, command_depth: u8) -> Result<Boundary, Error> {
-        Self::empty().parse_prefix_depth(line, &mut Expansion::syntax_at(command_depth), depth)
+    fn validated_boundary(line: &[u8], depth: u8, command_depth: u8, here: Option<Here<'_>>) -> Result<Boundary, Error> {
+        Self::empty().parse_prefix_depth(line, &mut Expansion::syntax_at(command_depth, here), depth)
     }
 
     #[inline(never)]
@@ -307,7 +323,11 @@ impl Pipeline {
         let mut stage = Stage::EMPTY;
         let mut present = false;
         let boundary = loop {
-            lexer.at = skip_layout(line, lexer.at, !present);
+            lexer.at = if present {
+                skip_layout(line, lexer.at, false)
+            } else {
+                here::layout(lexer.expansion.here, line, lexer.at)?
+            };
             let compound = stage.compound.1 != 0;
             if !present {
                 if let Some((keyword, after_word)) = Keyword::at(line, lexer.at) {
@@ -318,7 +338,7 @@ impl Pipeline {
                         return Err(Error::Limit);
                     }
                     let start = lexer.at;
-                    lexer.at = conditional::end(line, keyword, after_word, depth + 1, lexer.expansion.command_depth)?;
+                    lexer.at = conditional::end(line, keyword, after_word, depth + 1, lexer.expansion.command_depth, lexer.expansion.here)?;
                     stage.compound = (start as u16, lexer.at as u16);
                     present = true;
                     continue;
@@ -328,7 +348,7 @@ impl Pipeline {
                 && assignment_name(&line[lexer.at..]).is_some()
             {
                 let start = lexer.at;
-                lexer.at = checked_assignment(&line[start..], lexer.grammar_depth)? + start;
+                lexer.at = checked_assignment(&line[start..], lexer.grammar_depth, lexer.expansion.here)? + start;
                 *self.assignments.get_mut(stage.end_assignment).ok_or(Error::Limit)? =
                     (start as u16, lexer.at as u16);
                 stage.end_assignment += 1;
@@ -366,11 +386,20 @@ impl Pipeline {
                 Token::Absent => present = true,
                 Token::Redirect { fd, kind } => {
                     lexer.at = skip_layout(line, lexer.at, false);
-                    let Token::Word(operand) = lexer.next(&mut self.text, None, None)? else {
-                        return Err(Error::Syntax);
+                    let (operand, document) = if matches!(kind, RedirectKind::HereDocument | RedirectKind::HereDocumentTabs) {
+                        let here = lexer.expansion.here.ok_or(Error::Unsupported)?;
+                        let at = lexer.at;
+                        let (delimiter, literal) = lexer.here_delimiter(&mut self.text)?;
+                        let key = here.register(line, at, delimiter.get(&self.text), literal, kind == RedirectKind::HereDocumentTabs)?;
+                        (delimiter, Some(key))
+                    } else {
+                        let Token::Word(operand) = lexer.next(&mut self.text, None, None)? else {
+                            return Err(Error::Syntax);
+                        };
+                        (operand, None)
                     };
                     *self.redirects.get_mut(stage.end_redirect).ok_or(Error::Limit)? =
-                        RedirectWord { fd, kind, operand };
+                        RedirectWord { fd, kind, operand, document };
                     stage.end_redirect += 1;
                     present = true;
                 }
@@ -493,12 +522,15 @@ impl Pipeline {
     }
 
     pub fn redirections(&self, index: usize) -> impl Iterator<Item = Redirection<'_>> {
+        self.redirects(index).map(|(redirect, _)| redirect)
+    }
+
+    pub(super) fn redirects(&self, index: usize) -> impl Iterator<Item = (Redirection<'_>, Option<u16>)> {
         let stage = self.stages[index];
-        self.redirects[stage.first_redirect..stage.end_redirect].iter().map(|redirect| Redirection {
-            fd: redirect.fd,
-            kind: redirect.kind,
-            operand: redirect.operand.get(&self.text),
-        })
+        self.redirects[stage.first_redirect..stage.end_redirect].iter().map(|redirect| (
+            Redirection { fd: redirect.fd, kind: redirect.kind, operand: redirect.operand.get(&self.text) },
+            redirect.document,
+        ))
     }
 }
 
@@ -585,9 +617,17 @@ fn assignment_name(source: &[u8]) -> Option<usize> {
 }
 
 #[inline(never)]
-fn checked_assignment(source: &[u8], depth: u8) -> Result<usize, Error> {
+#[cfg(target_arch = "dcpu32")]
+pub(super) fn expand_here(
+    body: &[u8], expansion: &mut Expansion<'_>, output: &mut [u8],
+) -> Result<usize, Error> {
+    Lexer::new(body, 0, expansion, 0).here_body(output)
+}
+
+#[inline(never)]
+fn checked_assignment(source: &[u8], depth: u8, here: Option<Here<'_>>) -> Result<usize, Error> {
     let mut output = [0; MAX_LINE];
-    assignment(source, &mut Expansion::syntax_at(depth), &mut output).map(|(_, _, end)| end)
+    assignment(source, &mut Expansion::syntax_at(depth, here), &mut output).map(|(_, _, end)| end)
 }
 
 pub(super) fn assignment<'a, 'b>(
@@ -644,13 +684,18 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
         }
         let end = self.at;
         match self.peek() {
-            None => return Ok(Token::Boundary(Link::End, end)),
+            None => {
+                if let Some(here) = self.expansion.here {
+                    here.end(self.line, end)?;
+                }
+                return Ok(Token::Boundary(Link::End, end));
+            }
             Some(b'#' | b'\n') => {
                 if self.peek() == Some(b'#') {
                     self.at = comment_end(self.line, self.at);
                 }
                 let link = if self.peek() == Some(b'\n') {
-                    self.at += 1;
+                    self.at = here::newline(self.expansion.here, self.line, self.at + 1)?;
                     Link::Sequence
                 } else {
                     Link::End
@@ -813,7 +858,11 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
         use RedirectKind::*;
         self.at += 1;
         let kind = match (operator, self.peek()) {
-            (b'<', Some(b'<')) => return Err(Error::Unsupported),
+            (b'<', Some(b'<')) if self.line.get(self.at + 1) == Some(&b'-') => {
+                self.at += 1;
+                HereDocumentTabs
+            }
+            (b'<', Some(b'<')) => HereDocument,
             (b'<', Some(b'&')) => DuplicateInput,
             (b'<', Some(b'>')) => ReadWrite,
             (b'>', Some(b'&')) => DuplicateOutput,
@@ -933,7 +982,7 @@ mod tests {
     use crate::shell::variables::{Bindings, Edits};
 
     fn parse_list(line: &[u8]) -> Result<(), Error> {
-        CommandList::new(line).validate()
+        CommandList::new(line, None).validate()
     }
 
     #[test]
@@ -984,7 +1033,7 @@ mod tests {
     #[test]
     fn command_list_preserves_pipeline_and_redirection_syntax() {
         let line = br#": || c 2>&1|d >&-&& e "&;" & wait $!; : # comment"#;
-        let mut list = CommandList::new(line);
+        let mut list = CommandList::new(line, None);
         let actual = core::iter::from_fn(|| list.next().unwrap())
             .map(|clause| (clause.text(line).trim_ascii(), clause.link));
         assert!(actual.eq([
@@ -1027,7 +1076,7 @@ mod tests {
         let pipeline = Pipeline::parse(source, 0).unwrap();
         assert_eq!(pipeline.len(), 2);
         assert_eq!(pipeline.redirections(0).next().unwrap().operand, b"out");
-        let Compound::If(mut branches) = Compound::parse(pipeline.compound(0, source).unwrap()).unwrap()
+        let Compound::If(mut branches) = Compound::parse(pipeline.compound(0, source).unwrap(), None).unwrap()
             else { panic!("expected if stage"); };
         let first = branches.next().unwrap().unwrap();
         assert_eq!(first.condition.unwrap().trim_ascii(), b"test '';");
@@ -1066,7 +1115,7 @@ mod tests {
     fn loops_share_compound_lists_and_leave_quoted_delimiters_as_words() {
         let text = b"until test ''; do if :; then cat 'done'; fi done <input | wc";
         let pipeline = Pipeline::parse(text, 0).unwrap();
-        let Compound::Loop(lists) = Compound::parse(pipeline.compound(0, text).unwrap()).unwrap()
+        let Compound::Loop(lists) = Compound::parse(pipeline.compound(0, text).unwrap(), None).unwrap()
             else { panic!("expected loop stage"); };
         assert!(lists.until);
         assert_eq!(lists.condition.trim_ascii(), b"test '';");
@@ -1083,7 +1132,7 @@ mod tests {
     fn case_selects_an_arm_and_keeps_layout_and_fall_through_separate() {
         let source = br#"case 'a*' in (nope|a"*") pwd ;& never) :; esac >out | wc"#;
         let pipeline = Pipeline::parse(source, 0).unwrap();
-        let Compound::Case(mut case) = Compound::parse(pipeline.compound(0, source).unwrap()).unwrap()
+        let Compound::Case(mut case) = Compound::parse(pipeline.compound(0, source).unwrap(), None).unwrap()
             else { panic!("expected case stage"); };
         let arm = case.select(&mut Expansion::new(0, None)).unwrap().unwrap();
         assert_eq!(arm.body.trim_ascii(), b"pwd");
@@ -1198,6 +1247,40 @@ mod tests {
             Err(Error::Incomplete),
         ));
         assert_eq!(pipeline.load_single(b"prog ${U:-$(echo nope)}", &mut context), Err(Error::Parameter));
+    }
+
+    #[test]
+    fn here_documents_stay_with_their_redirections_across_command_boundaries() {
+        let source = b"cat <<A; cat 3<<-'B' <&3\nfirst\nA\n\t$literal\n\tB\ncat";
+        let documents = Documents::new(source);
+        let here = Some(documents.root());
+        CommandList::new(source, here).validate().unwrap();
+        let mut list = CommandList::new(source, here);
+        let mut buffer = [0; MAX_LINE];
+        let mut pipeline = Pipeline::empty();
+        for (value, literal, fd) in [(b"first\n".as_slice(), false, 0), (b"$literal\n", true, 3)] {
+            let command = list.next().unwrap().unwrap().text(source);
+            pipeline.load_single(command, &mut Expansion::syntax_at(0, here)).unwrap();
+            let (redirect, key) = pipeline.redirects(0).next().unwrap();
+            assert_eq!(redirect.fd, fd);
+            let body = here.unwrap().body(key.unwrap()).unwrap();
+            assert_eq!(body.literal, literal);
+            let len = body.normalize(&mut buffer).unwrap();
+            assert_eq!(&buffer[..len], value);
+        }
+        assert_eq!(list.next().unwrap().unwrap().text(source), b"cat");
+        assert!(list.next().unwrap().is_none());
+        for (source, error) in [
+            (b"cat <<EOF\nnot yet".as_slice(), Error::Incomplete),
+            (b"cat <<A <<''\nA", Error::Incomplete),
+            (b"cat <<# comment", Error::Syntax),
+        ] {
+            let documents = Documents::new(source);
+            assert_eq!(CommandList::new(source, Some(documents.root())).validate(), Err(error));
+        }
+        let source = b"cat <<A <<''\nA\n";
+        let documents = Documents::new(source);
+        assert_eq!(CommandList::new(source, Some(documents.root())).validate(), Ok(()));
     }
 
     #[test]
@@ -1349,7 +1432,7 @@ mod tests {
         use for_loop::ForItems;
         let text = b"for item\nin one '' \"$@\"; do pwd\ndone >output";
         let pipeline = Pipeline::parse(text, 0).unwrap();
-        let Compound::For(spec) = Compound::parse(pipeline.compound(0, text).unwrap()).unwrap()
+        let Compound::For(spec) = Compound::parse(pipeline.compound(0, text).unwrap(), None).unwrap()
             else { panic!("expected for stage"); };
         assert_eq!(spec.name, b"item");
         assert_eq!(spec.body.trim_ascii(), b"pwd");
@@ -1380,10 +1463,10 @@ mod tests {
         let source = br#"(test ")") | { cat; } >output"#;
         let pipeline = Pipeline::parse(source, 0).unwrap();
         assert_eq!(pipeline.len(), 2);
-        let Compound::Group(body) = Compound::parse(pipeline.compound(0, source).unwrap()).unwrap()
+        let Compound::Group(body) = Compound::parse(pipeline.compound(0, source).unwrap(), None).unwrap()
             else { panic!("expected subshell stage"); };
         assert_eq!(body, br#"test ")""#);
-        let Compound::Group(body) = Compound::parse(pipeline.compound(1, source).unwrap()).unwrap()
+        let Compound::Group(body) = Compound::parse(pipeline.compound(1, source).unwrap(), None).unwrap()
             else { panic!("expected brace stage"); };
         assert_eq!(body.trim_ascii(), b"cat;");
         assert_eq!(pipeline.redirections(1).next().unwrap().operand, b"output");

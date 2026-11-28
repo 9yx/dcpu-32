@@ -1,30 +1,64 @@
 //! Apply parsed shell redirections through the guest descriptor API.
-use super::syntax::{descriptor_number, RedirectKind, Redirection, REDIRECT_FDS};
-use crate::io::diagnostic;
+use super::syntax::{descriptor_number, Error, RedirectKind, Redirection, REDIRECT_FDS};
+use crate::io::{diagnostic, write_all};
 use dcpu32_user::{
-    close, dup2, fcntl, open, EBADF, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD,
-    O_ACCMODE, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    close, dup2, fcntl, open, pipe, EBADF, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
+    O_ACCMODE, O_APPEND, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 
+pub(super) enum Failure {
+    Io,
+    Expansion(Error),
+}
+
 pub(super) fn apply<'a>(
-    redirects: impl Iterator<Item = Redirection<'a>>,
+    redirects: impl Iterator<Item = (Redirection<'a>, Option<u16>)>,
     noclobber: bool,
     mut save: impl FnMut(i32) -> Result<(), u32>,
-) -> Result<(), u32> {
-    for redirect in redirects {
-        let result = save(redirect.fd).and_then(|()| redirect.apply(noclobber));
-        if let Err(errno) = result {
-            let message = match redirect.kind {
-                RedirectKind::Input => b"cannot open input".as_slice(),
-                RedirectKind::ReadWrite => b"cannot open for reading and writing",
-                RedirectKind::DuplicateInput | RedirectKind::DuplicateOutput => b"cannot redirect descriptor",
-                _ => b"cannot open output",
-            };
-            diagnostic(b"sh", redirect.operand, message);
-            return Err(errno);
+    mut document: impl FnMut(i32, u16) -> Result<Option<u8>, Failure>,
+) -> Result<Option<u8>, Failure> {
+    let mut status = None;
+    for (redirect, key) in redirects {
+        let result = save(redirect.fd).map_err(|_| Failure::Io).and_then(|()| {
+            if let Some(key) = key {
+                document(redirect.fd, key)
+            } else {
+                redirect.apply(noclobber).map(|()| None).map_err(|_| Failure::Io)
+            }
+        });
+        match result {
+            Ok(last) => status = last.or(status),
+            Err(Failure::Expansion(error)) => return Err(Failure::Expansion(error)),
+            Err(Failure::Io) => {
+                let message = match redirect.kind {
+                    RedirectKind::Input => b"cannot open input".as_slice(),
+                    RedirectKind::ReadWrite => b"cannot open for reading and writing",
+                    RedirectKind::HereDocument | RedirectKind::HereDocumentTabs => b"cannot install here-document",
+                    RedirectKind::DuplicateInput | RedirectKind::DuplicateOutput => b"cannot redirect descriptor",
+                    _ => b"cannot open output",
+                };
+                diagnostic(b"sh", redirect.operand, message);
+                return Err(Failure::Io);
+            }
         }
     }
-    Ok(())
+    Ok(status)
+}
+
+// Feed the bounded document before installing its read end. Nonblocking
+// writes prevent a full pipe from stalling the interpreter before execution.
+pub(super) fn document(target: i32, bytes: &[u8]) -> Result<(), Failure> {
+    let (reader, writer) = pipe().map_err(|_| Failure::Io)?;
+    let written = fcntl(writer, F_SETFL, O_NONBLOCK).and_then(|_| write_all(writer, bytes));
+    if written.and(close(writer)).is_err() {
+        let _ = close(reader);
+        return Err(Failure::Io);
+    }
+    if reader == target {
+        return Ok(());
+    }
+    let installed = dup2(reader, target).map(|_| ());
+    installed.and(close(reader)).map_err(|_| Failure::Io)
 }
 
 impl Redirection<'_> {
@@ -36,6 +70,7 @@ impl Redirection<'_> {
             Output | Clobber => O_WRONLY | O_CREAT | O_TRUNC,
             Append => O_WRONLY | O_CREAT | O_APPEND,
             ReadWrite => O_RDWR | O_CREAT,
+            HereDocument | HereDocumentTabs => return Err(EBADF),
             DuplicateInput | DuplicateOutput => {
                 if self.operand == b"-" {
                     return close_if_open(self.fd);

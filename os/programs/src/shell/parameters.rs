@@ -1,5 +1,5 @@
 //! Positional parameter storage and the environment for word expansion.
-use super::{syntax::Error, variables::{Bindings, View}};
+use super::{syntax::{Error, Here}, variables::{Bindings, View}};
 #[cfg(any(target_arch = "dcpu32", test))]
 use super::syntax::{MAX_ARGS, MAX_LINE};
 
@@ -73,6 +73,7 @@ pub(super) struct Expansion<'a> {
     pub user_home: Option<HomeLookup>,
     pub capture: Option<&'a mut dyn CommandCapture>,
     pub capture_status: Option<u8>,
+    pub here: Option<Here<'a>>,
     pub command_depth: u8,
 }
 
@@ -82,17 +83,17 @@ impl<'a> Expansion<'a> {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, checking: false,
             variables: Bindings::Read(View::EMPTY), parameter_error: None, user_home: None,
-            capture: None, capture_status: None, command_depth: 0,
+            capture: None, capture_status: None, command_depth: 0, here: None,
         }
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
     pub(super) const fn syntax() -> Self {
-        Self::syntax_at(0)
+        Self::syntax_at(0, None)
     }
 
-    pub(super) const fn syntax_at(command_depth: u8) -> Self {
-        Self { values: Values::Initial(&[b"1"]), checking: true, command_depth, ..Self::new(0, Some(1)) }
+    pub(super) const fn syntax_at(command_depth: u8, here: Option<Here<'a>>) -> Self {
+        Self { values: Values::Initial(&[b"1"]), checking: true, command_depth, here, ..Self::new(0, Some(1)) }
     }
 
     pub(super) fn capture(&mut self, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error> {

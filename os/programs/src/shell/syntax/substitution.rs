@@ -8,9 +8,10 @@ impl<'line> Lexer<'line, '_, '_> {
         if self.grammar_depth >= MAX_GRAMMAR_DEPTH {
             return Err(Error::Limit);
         }
-        let (source, end) = conditional::substitution(self.line, self.at + 1, self.grammar_depth)?;
-        self.at = end;
-        Ok(source)
+        let start = self.at + 1;
+        self.at = conditional::substitution(self.line, start, self.grammar_depth, self.expansion.here)?;
+        let source = &self.line[start..self.at - 1];
+        Ok(if source.trim_ascii().is_empty() { &source[..0] } else { source })
     }
 
     #[inline(never)]

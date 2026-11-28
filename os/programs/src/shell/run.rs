@@ -5,9 +5,9 @@ use super::{accounts, directory, pathname};
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::parameters::{Expansion, Positionals};
-use super::redirection::{self, SavedDescriptors};
+use super::redirection::{self, Failure, SavedDescriptors};
 use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables};
-use super::{syntax::{CaseArms, CommandList, Compound, ForItems, ForLoop, Link, LoopLists, MAX_ARGS, MAX_COMPOUND_DEPTH, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
+use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_ARGS, MAX_COMPOUND_DEPTH, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
@@ -193,7 +193,7 @@ struct Shell<'a> {
 }
 
 impl Shell<'_> {
-    fn expansion<'s>(&'s mut self, evaluate: bool, edits: Option<&'s mut Edits>) -> Expansion<'s> {
+    fn expansion<'s>(&'s mut self, evaluate: bool, edits: Option<&'s mut Edits>, here: Option<Here<'s>>) -> Expansion<'s> {
         let variables = if evaluate {
             self.variables.writable(edits)
         } else {
@@ -207,7 +207,7 @@ impl Shell<'_> {
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
             user_home: Some(if evaluate { accounts::home } else { |_, _| Err(Error::Parameter) }),
             capture: if evaluate { Some(self.jobs) } else { None }, capture_status: None,
-            command_depth: self.command_depth,
+            command_depth: self.command_depth, here,
         }
     }
 
@@ -337,23 +337,34 @@ impl Shell<'_> {
         if !interactive {
             foreground::refresh(&mut self.jobs);
         }
+        if line.windows(2).any(|pair| pair == b"<<") {
+            return self.line_with_documents(line, interactive);
+        }
         if let Some(done) = self.single_line(line, interactive)? {
             return Ok(done);
         }
-        CommandList::new(line).validate()?;
-        self.run_list(line, interactive).map(|flow| flow == Flow::Exit)
+        CommandList::new(line, None).validate()?;
+        self.run_list(line, interactive, None).map(|flow| flow == Flow::Exit)
+    }
+
+    #[inline(never)]
+    fn line_with_documents(&mut self, line: &[u8], interactive: bool) -> Result<bool, Error> {
+        let documents = Documents::new(line);
+        let here = Some(documents.root());
+        CommandList::new(line, here).validate()?;
+        self.run_list(line, interactive, here).map(|flow| flow == Flow::Exit)
     }
 
     // Release the preview pipeline before evaluating any selected clauses.
     #[inline(never)]
     fn single_line(&mut self, line: &[u8], interactive: bool) -> Result<Option<bool>, Error> {
         let mut pipeline = Pipeline::empty();
-        match pipeline.load_prefix(line, &mut self.expansion(false, None)) {
-            Ok(boundary) if boundary.ends_line(line) => {
+        match pipeline.load_prefix(line, &mut self.expansion(false, None, None)) {
+            Ok(boundary) if boundary.ends_line(line, None)? => {
                 if !self.noglob {
                     pipeline.expand_paths(pathname::lookup)?;
                 }
-                Ok(Some(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
+                Ok(Some(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive, None)
                     == Flow::Exit))
             }
             // Find the execution scope before performing expansion effects.
@@ -364,8 +375,8 @@ impl Shell<'_> {
 
     // The complete list was checked by the outer parser before execution.
     #[inline(never)]
-    fn run_list(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
-        let mut list = CommandList::new(line);
+    fn run_list(&mut self, line: &[u8], interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
+        let mut list = CommandList::new(line, here);
         while let Some(first) = list.next()? {
             let mut last = first;
             while last.link.conditional() {
@@ -374,12 +385,12 @@ impl Shell<'_> {
             let command = first.through(last, line);
             let background = last.link == Link::Background;
             let flow = if !first.link.conditional() {
-                self.run_clause(command, background, interactive)?
+                self.run_clause(command, background, interactive, here)?
             } else if background {
-                self.status = self.launch(Work::AndOr(command), command, true, interactive).0;
+                self.status = self.launch(Work::AndOr(command), command, true, interactive, here).0;
                 Flow::Continue
             } else {
-                self.run_chain(command, interactive)?
+                self.run_chain(command, interactive, here)?
             };
             if flow != Flow::Continue {
                 return Ok(flow);
@@ -389,27 +400,27 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn run_compound(&mut self, source: &[u8], interactive: bool) -> Result<Flow, Error> {
-        let mut branches = match Compound::parse(source)? {
+    fn run_compound(&mut self, source: &[u8], interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
+        let mut branches = match Compound::parse(source, here)? {
             Compound::If(branches) => branches,
             Compound::Loop(lists) => {
                 self.loop_depth += 1;
-                let result = self.run_loop(lists, interactive);
+                let result = self.run_loop(lists, interactive, here);
                 self.loop_depth -= 1;
                 return result;
             }
-            Compound::Case(case) => return self.run_case(case, interactive),
-            Compound::Group(body) => return self.run_list(body, interactive),
+            Compound::Case(case) => return self.run_case(case, interactive, here),
+            Compound::Group(body) => return self.run_list(body, interactive, here),
             Compound::For(spec) => {
                 self.loop_depth += 1;
-                let result = self.run_for(spec, interactive);
+                let result = self.run_for(spec, interactive, here);
                 self.loop_depth -= 1;
                 return result;
             }
         };
         while let Some(branch) = branches.next()? {
             if let Some(condition) = branch.condition {
-                let flow = self.run_list(condition, interactive)?;
+                let flow = self.run_list(condition, interactive, here)?;
                 if flow != Flow::Continue {
                     return Ok(flow);
                 }
@@ -417,21 +428,21 @@ impl Shell<'_> {
                     continue;
                 }
             }
-            return self.run_list(branch.consequent, interactive);
+            return self.run_list(branch.consequent, interactive, here);
         }
         self.status = 0;
         Ok(Flow::Continue)
     }
 
     #[inline(never)]
-    fn run_case(&mut self, mut case: CaseArms<'_>, interactive: bool) -> Result<Flow, Error> {
-        let mut selected = case.select(&mut self.expansion(true, None))?;
+    fn run_case(&mut self, mut case: CaseArms<'_>, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
+        let mut selected = case.select(&mut self.expansion(true, None, here))?;
         let mut result = 0;
         while let Some(arm) = selected {
             result = if arm.body.is_empty() {
                 0
             } else {
-                let flow = self.run_list(arm.body, interactive)?;
+                let flow = self.run_list(arm.body, interactive, here)?;
                 if flow != Flow::Continue {
                     return Ok(flow);
                 }
@@ -456,13 +467,13 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn run_loop(&mut self, lists: LoopLists<'_>, interactive: bool) -> Result<Flow, Error> {
+    fn run_loop(&mut self, lists: LoopLists<'_>, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
         let mut last_body_status = 0;
         loop {
             if interactive && self.interrupted() {
                 return Ok(Flow::NextLine);
             }
-            let mut flow = self.run_list(lists.condition, interactive)?;
+            let mut flow = self.run_list(lists.condition, interactive, here)?;
             if interactive && self.interrupted() {
                 return Ok(Flow::NextLine);
             }
@@ -470,7 +481,7 @@ impl Shell<'_> {
                 if (self.status == 0) == lists.until {
                     break;
                 }
-                flow = self.run_list(lists.body, interactive)?;
+                flow = self.run_list(lists.body, interactive, here)?;
                 last_body_status = self.status;
             }
             match flow.next_iteration() {
@@ -484,11 +495,11 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn run_for(&mut self, spec: ForLoop<'_>, interactive: bool) -> Result<Flow, Error> {
+    fn run_for(&mut self, spec: ForLoop<'_>, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
         let mut items = STORAGE.for_items.iter().find_map(|slot| slot.try_borrow_mut().ok())
             .ok_or(Error::Limit)?;
         let lookup = (!self.noglob).then_some(pathname::lookup as super::syntax::PathLookup);
-        items.load(spec.words, &mut self.expansion(true, None), lookup)?;
+        items.load(spec.words, &mut self.expansion(true, None, here), lookup)?;
         let mut result = 0;
         for value in items.values() {
             if interactive && self.interrupted() {
@@ -497,7 +508,7 @@ impl Shell<'_> {
             if !self.variables.assign(spec.name, value, false) {
                 return Err(Error::Limit);
             }
-            let flow = self.run_list(spec.body, interactive)?;
+            let flow = self.run_list(spec.body, interactive, here)?;
             result = self.status;
             match flow.next_iteration() {
                 Ok(true) => (),
@@ -509,12 +520,12 @@ impl Shell<'_> {
         Ok(Flow::Continue)
     }
 
-    fn run_chain(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
+    fn run_chain(&mut self, line: &[u8], interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
         let mut previous = Link::End;
-        let mut list = CommandList::new(line);
+        let mut list = CommandList::new(line, here);
         while let Some(clause) = list.next()? {
             if previous.allows(self.status) {
-                let flow = self.run_clause(clause.text(line), false, interactive)?;
+                let flow = self.run_clause(clause.text(line), false, interactive, here)?;
                 if flow != Flow::Continue {
                     return Ok(flow);
                 }
@@ -525,28 +536,51 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn run_clause(&mut self, command: &[u8], background: bool, interactive: bool) -> Result<Flow, Error> {
+    fn run_clause(&mut self, command: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
         let mut pipeline = Pipeline::empty();
-        match pipeline.load_single(command, &mut self.expansion(false, None)) {
+        match pipeline.load_single(command, &mut self.expansion(false, None, here)) {
             Ok(()) => (),
             Err(Error::Parameter) => {
                 // Find the original stage boundaries without evaluating any words.
-                pipeline.load_single(command, &mut Expansion::syntax())?;
+                pipeline.load_single(command, &mut Expansion::syntax_at(0, here))?;
                 if background || pipeline.len() > 1 {
-                    return Ok(self.launch_pipeline(Work::Unexpanded(&pipeline), command, background, interactive));
+                    return Ok(self.launch_pipeline(Work::Unexpanded(&pipeline), command, background, interactive, here));
                 }
-                pipeline.load_single(command, &mut self.expansion(true, None))?;
+                pipeline.load_single(command, &mut self.expansion(true, None, here))?;
             }
             Err(error) => return Err(error),
         }
         if !self.noglob {
             pipeline.expand_paths(pathname::lookup)?;
         }
-        let flow = self.execute(&pipeline, command, background, interactive);
+        let flow = self.execute(&pipeline, command, background, interactive, here);
         if interactive && self.loop_depth != 0 && self.interrupted() {
             return Ok(Flow::NextLine);
         }
         Ok(flow)
+    }
+
+    #[inline(never)]
+    fn install_document(&mut self, fd: i32, key: u16, here: Option<Here<'_>>) -> Result<Option<u8>, Failure> {
+        let body = here.and_then(|here| here.body(key)).ok_or(Failure::Io)?;
+        let mut normalized = [0; MAX_LINE];
+        let len = body.normalize(&mut normalized).map_err(Failure::Expansion)?;
+        let source = &normalized[..len];
+        if body.literal {
+            redirection::document(fd, source)?;
+            return Ok(None);
+        }
+        self.install_expanded_document(fd, source)
+    }
+
+    #[inline(never)]
+    fn install_expanded_document(&mut self, fd: i32, source: &[u8]) -> Result<Option<u8>, Failure> {
+        let mut output = [0; MAX_LINE];
+        let documents = Documents::new(source);
+        let mut expansion = self.expansion(true, None, Some(documents.root()));
+        let len = syntax::expand_here(source, &mut expansion, &mut output).map_err(Failure::Expansion)?;
+        redirection::document(fd, &output[..len])?;
+        Ok(expansion.capture_status)
     }
 
     fn parse_error(&mut self, error: Error, interactive: bool) -> bool {
@@ -569,7 +603,7 @@ impl Shell<'_> {
         !interactive
     }
 
-    fn execute(&mut self, pipeline: &Pipeline, line: &[u8], background: bool, interactive: bool) -> Flow {
+    fn execute(&mut self, pipeline: &Pipeline, line: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> Flow {
         if pipeline.is_empty() {
             return Flow::Continue;
         }
@@ -582,26 +616,27 @@ impl Shell<'_> {
             let has_assignments = assignments.len() != 0;
             if compound.is_some() || builtin.is_some() || (command.is_none() && has_assignments) {
                 let mut saved = SavedDescriptors::new();
-                let redirected = redirection::apply(pipeline.redirections(0), self.noclobber, |fd| saved.save(fd));
+                let redirected = redirection::apply(pipeline.redirects(0), self.noclobber,
+                    |fd| saved.save(fd), |fd, key| self.install_document(fd, key, here));
                 let mut flow = Flow::Continue;
-                if redirected.is_ok() {
+                if let Ok(document_status) = redirected {
                     let original = self.terminal;
                     let terminal = original.map(|tty| tty.with_descriptor(|fd| saved.original(fd)));
                     if let Some(source) = compound {
                         self.terminal = terminal;
-                        flow = self.run_compound(source, interactive).unwrap_or_else(|error| {
+                        flow = self.run_compound(source, interactive, here).unwrap_or_else(|error| {
                             if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine }
                         });
                         self.terminal = original;
                     } else {
                         let result = if let Some(name) = builtin.filter(|name| has_assignments && !is_special_builtin(name)) {
-                            self.temporary_builtin(name, args, terminal, assignments)
+                            self.temporary_builtin(name, args, terminal, assignments, here)
                         } else {
-                            self.assign(assignments, false).map(|capture_status| {
+                            self.assign(assignments, false, here).map(|capture_status| {
                                 if let Some(name) = builtin {
                                     self.builtin(name, args, terminal, None)
                                 } else {
-                                    self.status = capture_status.or(pipeline.capture_status(0)).unwrap_or(0);
+                                    self.status = capture_status.or(document_status).or(pipeline.capture_status(0)).unwrap_or(0);
                                     Flow::Continue
                                 }
                             })
@@ -610,6 +645,8 @@ impl Shell<'_> {
                             if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine }
                         });
                     }
+                } else if let Err(Failure::Expansion(error)) = redirected {
+                    flow = if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine };
                 } else {
                     self.status = 1;
                     if !interactive && builtin.is_some_and(is_special_builtin) {
@@ -624,11 +661,11 @@ impl Shell<'_> {
                 return flow;
             }
         }
-        self.launch_pipeline(Work::Pipeline(pipeline), line, background, interactive)
+        self.launch_pipeline(Work::Pipeline(pipeline), line, background, interactive, here)
     }
 
-    fn launch_pipeline(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool) -> Flow {
-        let (status, interrupted) = self.launch(work, line, background, interactive);
+    fn launch_pipeline(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> Flow {
+        let (status, interrupted) = self.launch(work, line, background, interactive, here);
         self.status = status;
         if interrupted {
             INTERRUPTED.store(false, Ordering::Relaxed);
@@ -699,14 +736,14 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn assign<'a>(&mut self, words: impl ExactSizeIterator<Item = &'a [u8]>, export: bool) -> Result<Option<u8>, Error> {
+    fn assign<'a>(&mut self, words: impl ExactSizeIterator<Item = &'a [u8]>, export: bool, here: Option<Here<'_>>) -> Result<Option<u8>, Error> {
         if words.len() == 0 {
             return Ok(None);
         }
         let mut buffer = [0; MAX_LINE];
         let mut capture_status = None;
         for word in words {
-            let mut expansion = self.expansion(true, None);
+            let mut expansion = self.expansion(true, None, here);
             let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;
             capture_status = expansion.capture_status.or(capture_status);
             if !self.variables.assign(name, value, export) {
@@ -719,12 +756,12 @@ impl Shell<'_> {
     #[inline(never)]
     fn temporary_builtin<'a, 'b>(
         &mut self, name: &[u8], args: impl Iterator<Item = &'a [u8]>,
-        terminal: Option<Terminal>, assignments: impl Iterator<Item = &'b [u8]>,
+        terminal: Option<Terminal>, assignments: impl Iterator<Item = &'b [u8]>, here: Option<Here<'_>>,
     ) -> Result<Flow, Error> {
         let mut edits = Edits::new();
         let mut buffer = [0; MAX_LINE];
         for word in assignments {
-            let mut expansion = self.expansion(true, Some(&mut edits));
+            let mut expansion = self.expansion(true, Some(&mut edits), here);
             let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;
             if !edits.set(name, Some(value), true) {
                 return Err(Error::Limit);
@@ -845,7 +882,7 @@ impl Shell<'_> {
         1
     }
 
-    fn launch(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool) -> (u8, bool) {
+    fn launch(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> (u8, bool) {
         let foreground_terminal = self.terminal.filter(|_| !background);
         let foreground = match foreground_terminal.map(|tty| tty.modes().map(|modes| (tty, modes))).transpose() {
             Ok(foreground) => foreground,
@@ -906,9 +943,9 @@ impl Shell<'_> {
                     }
                     match work {
                         Work::Pipeline(pipeline) | Work::Unexpanded(pipeline) => self.child(
-                            pipeline, line, pipes, stage, background, matches!(work, Work::Unexpanded(_)),
+                            pipeline, line, pipes, stage, background, matches!(work, Work::Unexpanded(_)), here,
                         ),
-                        Work::AndOr(source) => self.and_or_child(source),
+                        Work::AndOr(source) => self.and_or_child(source, here),
                     }
                 }
                 Ok(pid) => {
@@ -999,13 +1036,13 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn and_or_child(&mut self, source: &[u8]) -> ! {
+    fn and_or_child(&mut self, source: &[u8], here: Option<Here<'_>>) -> ! {
         if self.terminal.is_none() && empty_input().is_err() {
             diagnostic(NAME, b"", b"cannot replace background stdin");
             exit(1);
         }
         self.enter_job_subshell();
-        if let Err(error) = self.run_chain(source, false) {
+        if let Err(error) = self.run_chain(source, false, here) {
             self.parse_error(error, false);
         }
         exit(i32::from(self.status));
@@ -1019,7 +1056,7 @@ impl Shell<'_> {
 
     fn child(
         &mut self, pipeline: &Pipeline, line: &[u8], pipes: &[Pipe], stage: usize,
-        background: bool, unexpanded: bool,
+        background: bool, unexpanded: bool, here: Option<Here<'_>>,
     ) -> ! {
         let input = stage.checked_sub(1).map(|i| pipes[i].0);
         let output = pipes.get(stage).map(|pipe| pipe.1);
@@ -1033,31 +1070,38 @@ impl Shell<'_> {
             exit(1);
         }
         if unexpanded {
-            self.expand_child_stage(pipeline.stage_source(stage, line));
+            self.expand_child_stage(pipeline.stage_source(stage, line), here);
         }
-        self.child_stage(pipeline, line, stage)
+        self.child_stage(pipeline, line, stage, here)
     }
 
     #[inline(never)]
-    fn expand_child_stage(&mut self, source: &[u8]) -> ! {
+    fn expand_child_stage(&mut self, source: &[u8], here: Option<Here<'_>>) -> ! {
         let mut pipeline = Pipeline::empty();
-        let result = pipeline.load_single(source, &mut self.expansion(true, None)).and_then(|()| {
+        let result = pipeline.load_single(source, &mut self.expansion(true, None, here)).and_then(|()| {
             if self.noglob { Ok(()) } else { pipeline.expand_paths(pathname::lookup) }
         });
         if let Err(error) = result {
             self.parse_error(error, false);
             exit(i32::from(self.status));
         }
-        self.child_stage(&pipeline, source, 0)
+        self.child_stage(&pipeline, source, 0, here)
     }
 
-    fn child_stage(&mut self, pipeline: &Pipeline, line: &[u8], stage: usize) -> ! {
-        if redirection::apply(pipeline.redirections(stage), self.noclobber, |_| Ok(())).is_err() {
-            exit(1);
-        }
+    fn child_stage(&mut self, pipeline: &Pipeline, line: &[u8], stage: usize, here: Option<Here<'_>>) -> ! {
+        let document_status = match redirection::apply(pipeline.redirects(stage), self.noclobber,
+            |_| Ok(()), |fd, key| self.install_document(fd, key, here))
+        {
+            Ok(status) => status,
+            Err(Failure::Io) => exit(1),
+            Err(Failure::Expansion(error)) => {
+                self.parse_error(error, false);
+                exit(i32::from(self.status));
+            }
+        };
         if let Some(source) = pipeline.compound(stage, line) {
             self.enter_job_subshell();
-            if let Err(error) = self.run_compound(source, false) {
+            if let Err(error) = self.run_compound(source, false, here) {
                 self.parse_error(error, false);
             }
             exit(i32::from(self.status));
@@ -1065,7 +1109,7 @@ impl Shell<'_> {
         let mut args = pipeline.args(stage);
         let command = args.next();
         let capture_status = match self.assign(
-            pipeline.assignments(stage, line), command.is_some_and(|name| !is_special_builtin(name)),
+            pipeline.assignments(stage, line), command.is_some_and(|name| !is_special_builtin(name)), here,
         ) {
             Ok(status) => status,
             Err(error) => {
@@ -1074,7 +1118,7 @@ impl Shell<'_> {
             }
         };
         let Some(command) = command else {
-            exit(i32::from(capture_status.or(pipeline.capture_status(stage)).unwrap_or(0)));
+            exit(i32::from(capture_status.or(document_status).or(pipeline.capture_status(stage)).unwrap_or(0)));
         };
         if is_builtin(command) {
             if matches!(command, b"jobs" | b"wait") {

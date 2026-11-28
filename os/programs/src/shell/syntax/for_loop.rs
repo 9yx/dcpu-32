@@ -2,7 +2,7 @@
 use super::{
     comment_end,
     conditional::{Keyword, Lists},
-    skip_layout, valid_name, word_break, Error, Expansion, Lexer, MAX_LINE,
+    here, skip_layout, valid_name, word_break, Error, Expansion, Here, Lexer, MAX_LINE,
 };
 #[cfg(any(target_arch = "dcpu32", test))]
 use super::{path_arguments, PathLookup, Token, Word};
@@ -24,16 +24,16 @@ impl<'a> ForLoop<'a> {
     pub(super) fn parse(lists: &mut Lists<'a>) -> Result<Self, Error> {
         let line = lists.line;
         let start = skip_layout(line, lists.at, false);
-        let name_end = checked_word(line, start, lists.grammar_depth())?;
+        let name_end = checked_word(line, start, lists.grammar_depth(), lists.here)?;
         let name = &line[start..name_end];
         if !valid_name(name) {
             return Err(Error::Syntax);
         }
 
-        let mut at = skip_layout(line, name_end, true);
+        let mut at = here::layout(lists.here, line, name_end)?;
         let words = if let Some((Keyword::In, after)) = Keyword::at(line, at) {
-            let (end, next) = checked_list(line, after, lists.grammar_depth())?;
-            at = skip_layout(line, next, true);
+            let (end, next) = checked_list(line, after, lists.grammar_depth(), lists.here)?;
+            at = here::layout(lists.here, line, next)?;
             Some(&line[after..end])
         } else {
             if line.get(at) == Some(&b';') {
@@ -41,7 +41,7 @@ impl<'a> ForLoop<'a> {
                 if at != skip_layout(line, name_end, false) {
                     return Err(Error::Syntax);
                 }
-                at = skip_layout(line, at + 1, true);
+                at = here::layout(lists.here, line, at + 1)?;
             }
             None
         };
@@ -56,31 +56,32 @@ impl<'a> ForLoop<'a> {
 }
 
 #[inline(never)]
-fn checked_word(line: &[u8], at: usize, depth: u8) -> Result<usize, Error> {
+fn checked_word(line: &[u8], at: usize, depth: u8, here: Option<Here<'_>>) -> Result<usize, Error> {
     if line.get(at).is_none_or(|&byte| word_break(byte) || byte == b'#') {
         return Err(Error::Syntax);
     }
     let mut output = [0; MAX_LINE];
-    let mut expansion = Expansion::syntax_at(depth);
+    let mut expansion = Expansion::syntax_at(depth, here);
     let mut lexer = Lexer::new(line, at, &mut expansion, 0);
     lexer.word(&mut output, None, None)?;
     Ok(lexer.at)
 }
 
-fn checked_list(line: &[u8], mut at: usize, depth: u8) -> Result<(usize, usize), Error> {
+fn checked_list(line: &[u8], mut at: usize, depth: u8, here: Option<Here<'_>>) -> Result<(usize, usize), Error> {
     loop {
         at = skip_layout(line, at, false);
         match line.get(at) {
-            Some(b'\n' | b';') => return Ok((at, at + 1)),
+            Some(b'\n') => return Ok((at, here::newline(here, line, at + 1)?)),
+            Some(b';') => return Ok((at, at + 1)),
             Some(b'#') => {
                 let newline = comment_end(line, at);
                 if newline == line.len() {
                     return Err(Error::Incomplete);
                 }
-                return Ok((at, newline + 1));
+                return Ok((at, here::newline(here, line, newline + 1)?));
             }
             None => return Err(Error::Incomplete),
-            _ => at = checked_word(line, at, depth)?,
+            _ => at = checked_word(line, at, depth, here)?,
         }
     }
 }

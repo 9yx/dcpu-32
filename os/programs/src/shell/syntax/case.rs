@@ -1,7 +1,7 @@
 //! Syntax and lazy arm selection for the case compound command.
 use super::{
     conditional::{Keyword, ListEnd, Lists},
-    skip_layout, word_break, Error, Expansion, Lexer, MAX_LINE,
+    here, skip_layout, word_break, Error, Expansion, Here, Lexer, MAX_LINE,
 };
 #[cfg(any(target_arch = "dcpu32", test))]
 use super::pattern;
@@ -23,8 +23,8 @@ pub(in crate::shell) struct CaseArms<'a> {
 impl<'a> CaseArms<'a> {
     pub(super) fn new(mut lists: Lists<'a>) -> Result<Self, Error> {
         let begin = skip_layout(lists.line, lists.at, false);
-        let end = scan_word(lists.line, begin, lists.grammar_depth())?;
-        let at = skip_layout(lists.line, end, true);
+        let end = scan_word(lists.line, begin, lists.grammar_depth(), lists.here)?;
+        let at = here::layout(lists.here, lists.line, end)?;
         let subject = &lists.line[begin..end];
         lists.at = match Keyword::at(lists.line, at) {
             Some((Keyword::In, next)) => next,
@@ -43,7 +43,7 @@ impl<'a> CaseArms<'a> {
             return Ok(None);
         }
         let line = self.lists.line;
-        let mut at = skip_layout(line, self.lists.at, true);
+        let mut at = here::layout(self.lists.here, line, self.lists.at)?;
         if let Some((Keyword::Esac, end)) = Keyword::at(line, at) {
             self.lists.at = end;
             self.finished = true;
@@ -57,7 +57,7 @@ impl<'a> CaseArms<'a> {
         }
         let begin = at;
         let patterns = loop {
-            at = skip_layout(line, scan_word(line, at, self.lists.grammar_depth())?, false);
+            at = skip_layout(line, scan_word(line, at, self.lists.grammar_depth(), self.lists.here)?, false);
             match line.get(at) {
                 Some(b')') => break &line[begin..at],
                 Some(b'|') => at = skip_layout(line, at + 1, false),
@@ -105,9 +105,9 @@ impl<'a> CaseArms<'a> {
 }
 
 #[inline(never)]
-fn scan_word(line: &[u8], at: usize, depth: u8) -> Result<usize, Error> {
+fn scan_word(line: &[u8], at: usize, depth: u8, here: Option<Here<'_>>) -> Result<usize, Error> {
     let mut bytes = [0; MAX_LINE];
-    decode(line, at, &mut Expansion::syntax_at(depth), &mut bytes, None).map(|(end, _)| end)
+    decode(line, at, &mut Expansion::syntax_at(depth, here), &mut bytes, None).map(|(end, _)| end)
 }
 
 fn decode(

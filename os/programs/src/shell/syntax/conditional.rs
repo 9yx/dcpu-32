@@ -1,5 +1,5 @@
 //! Grammar and source ranges for compound commands.
-use super::{case::CaseArms, for_loop::ForLoop, skip_layout, word_break, Error, Link, Pipeline};
+use super::{case::CaseArms, for_loop::ForLoop, here, word_break, Error, Here, Link, Pipeline};
 
 pub(in crate::shell) const MAX_COMPOUND_DEPTH: u8 = 4;
 
@@ -99,9 +99,9 @@ impl<'a> Compound<'a> {
         matches!(Keyword::at(source, 0), Some((Keyword::OpenParen, _)))
     }
 
-    pub(in crate::shell) fn parse(source: &'a [u8]) -> Result<Self, Error> {
+    pub(in crate::shell) fn parse(source: &'a [u8], here: Option<Here<'a>>) -> Result<Self, Error> {
         let (word, at) = Keyword::at(source, 0).ok_or(Error::Syntax)?;
-        let mut lists = Lists { line: source, at, depth: 1, command_depth: 0 };
+        let mut lists = Lists { line: source, at, depth: 1, command_depth: 0, here };
         match word {
             Keyword::If => Ok(Self::If(IfBranches::new(lists))),
             Keyword::While | Keyword::Until => Ok(Self::Loop(lists.loop_lists(word)?)),
@@ -113,18 +113,26 @@ impl<'a> Compound<'a> {
     }
 }
 
-pub(super) fn substitution(line: &[u8], at: usize, command_depth: u8) -> Result<(&[u8], usize), Error> {
-    let start = skip_layout(line, at, true);
+pub(super) fn substitution(
+    line: &[u8], at: usize, command_depth: u8, here: Option<Here<'_>>,
+) -> Result<usize, Error> {
+    let here = here.map(|here| here.nested(line, at));
+    let start = here::layout(here, line, at)?;
     if line.get(start) == Some(&b')') {
-        return Ok((&line[start..start], start + 1));
+        return Ok(start + 1);
     }
-    let mut lists = Lists { line, at, depth: 1, command_depth };
-    let source = lists.group(Keyword::OpenParen)?;
-    Ok((source, lists.at))
+    let mut lists = Lists { line, at, depth: 1, command_depth, here };
+    lists.group(Keyword::OpenParen)?;
+    if let Some(here) = here {
+        here.end(line, lists.at)?;
+    }
+    Ok(lists.at)
 }
 
-pub(super) fn end(line: &[u8], word: Keyword, at: usize, depth: u8, command_depth: u8) -> Result<usize, Error> {
-    let mut lists = Lists { line, at, depth, command_depth };
+pub(super) fn end(
+    line: &[u8], word: Keyword, at: usize, depth: u8, command_depth: u8, here: Option<Here<'_>>,
+) -> Result<usize, Error> {
+    let mut lists = Lists { line, at, depth, command_depth, here };
     match word {
         Keyword::If => {
             let mut branches = IfBranches::new(lists);
@@ -187,6 +195,7 @@ pub(super) struct Lists<'a> {
     pub(super) at: usize,
     depth: u8,
     command_depth: u8,
+    pub(super) here: Option<Here<'a>>,
 }
 
 pub(super) enum ListEnd {
@@ -233,7 +242,7 @@ impl<'a> Lists<'a> {
         let mut has_command = false;
         let mut needs_command = false;
         loop {
-            self.at = skip_layout(self.line, self.at, true);
+            self.at = here::layout(self.here, self.line, self.at)?;
             if self.at == self.line.len() {
                 return Err(Error::Incomplete);
             }
@@ -259,7 +268,7 @@ impl<'a> Lists<'a> {
                 }
             }
 
-            let boundary = Pipeline::validated_boundary(tail, self.depth, self.command_depth)?;
+            let boundary = Pipeline::validated_boundary(tail, self.depth, self.command_depth, self.here)?;
             if case_arm && boundary.link == Link::Sequence {
                 if let Some(end) = terminator(&tail[boundary.end..]) {
                     self.at += boundary.end + 2;
