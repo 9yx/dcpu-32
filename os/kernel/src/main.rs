@@ -2,14 +2,12 @@
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), no_main)]
 
-mod scheduler;
 mod interrupts;
+mod scheduler;
 
 use core::ptr;
+use dcpu32_os_abi::{BootTask, BOOT_TASKS, BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT};
 use scheduler::{Context, Kernel};
-
-/// The image builder installs two { PTBR, EPC, USP } triples here before reset.
-const BOOT_TASKS: *const [[u32; 3]; 2] = 0x1000 as *const _;
 
 // Single CPU. Boot and trap glue enter K with interrupts disabled. No reference
 // to this object survives a return to user mode.
@@ -17,9 +15,13 @@ static mut KERNEL: Kernel = Kernel::new();
 
 #[no_mangle]
 pub unsafe extern "C" fn kernel_boot() -> *mut Context {
-    let entries = unsafe { ptr::read_volatile(BOOT_TASKS) };
+    let count = unsafe { ptr::read_volatile(BOOT_TASK_COUNT as *const u32) } as usize;
+    if !(SERVER_SLOT + 1..=MAX_TASKS).contains(&count) {
+        return ptr::null_mut();
+    }
+    let entries = unsafe { ptr::read_volatile(BOOT_TASKS as *const [BootTask; MAX_TASKS]) };
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
-    kernel.start(entries);
+    kernel.start(&entries[..count]);
     kernel.selected()
 }
 

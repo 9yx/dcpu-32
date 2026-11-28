@@ -28,12 +28,20 @@ version = "0.1.0"
 [[package]]
 name = "dcpu32-microkernel"
 version = "0.1.0"
+dependencies = [
+ "dcpu32-os-abi",
+]
+
+[[package]]
+name = "dcpu32-os-abi"
+version = "0.1.0"
 
 [[package]]
 name = "dcpu32-user"
 version = "0.1.0"
 dependencies = [
  "dcpu32-guest",
+ "dcpu32-os-abi",
 ]
 
 [[package]]
@@ -42,4 +50,5 @@ version = "0.1.0"
 dependencies = [
  "dcpu32-adapters",
  "dcpu32-application",
+ "dcpu32-os-abi",
 ]

@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+dcpu32-os-abi = { path = "../abi" }
 dcpu32-guest = { path = "../../guest/sdk" }
 
 [[bin]]
@@ -49,5 +50,11 @@ bench = false
 [[bin]]
 name = "file-probe"
 path = "src/bin/file-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "multi-probe"
+path = "src/bin/multi-probe.rs"
 test = false
 bench = false

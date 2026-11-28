@@ -6,11 +6,11 @@ use dcpu32_adapters::{
     user::PROGRAM_BASE,
 };
 use dcpu32_application::boot::{populate, BootMemory, Region};
+use dcpu32_os_abi::{BootTask, BOOT_TASKS, BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT};
 use std::{env, fs, process::ExitCode};
 
 const MIN_RAM: u32 = 16 << 20;
 const PAGE: u32 = 4096;
-const BOOT_INFO: u32 = 0x1000;
 const USER_STACK: u32 = 0x8000_0000;
 
 fn layout<'a>(file: &'a [u8]) -> Result<Layout<'a>, String> {
@@ -21,7 +21,21 @@ fn layout<'a>(file: &'a [u8]) -> Result<Layout<'a>, String> {
         .map_err(|err| err.to_string())
 }
 
+#[cfg(test)]
 fn build(kernel: &[u8], client: &[u8], server: &[u8]) -> Result<Vec<u8>, String> {
+    build_with_clients(kernel, client, server, &[])
+}
+
+fn build_with_clients(
+    kernel: &[u8],
+    client: &[u8],
+    server: &[u8],
+    extra_clients: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    let count = extra_clients.len() + 2;
+    if count > MAX_TASKS {
+        return Err(format!("image supports at most {} client programs", MAX_TASKS - 1));
+    }
     let kernel = layout(kernel).map_err(|e| format!("kernel: {e}"))?;
     let client = layout(client).map_err(|e| format!("client: {e}"))?;
     let server = layout(server).map_err(|e| format!("server: {e}"))?;
@@ -47,10 +61,14 @@ fn build(kernel: &[u8], client: &[u8], server: &[u8]) -> Result<Vec<u8>, String>
     }
 
     let mut free = high_water.next_multiple_of(PAGE);
-    for (slot, (process, devices)) in [(client, &[][..]), (server, &[UART, DISK][..])]
+    let extra = extra_clients.iter().map(|file| layout(file));
+    for (slot, process) in [Ok(client), Ok(server)]
         .into_iter()
+        .chain(extra)
         .enumerate()
     {
+        let process = process.map_err(|error| format!("task {}: {error}", slot + 1))?;
+        let devices: &[_] = if slot == SERVER_SLOT { &[UART, DISK] } else { &[] };
         let code = process.segments().iter().map(|s| Region {
             address: s.va,
             size: s.mem_len,
@@ -64,15 +82,14 @@ fn build(kernel: &[u8], client: &[u8], server: &[u8]) -> Result<Vec<u8>, String>
             rights: 6,
         };
         let (root, next) = populate(&mut board, free, code.chain([stack]), devices)?;
-        let descriptor = BOOT_INFO + 12 * slot as u32;
-        for (i, word) in [root, process.entry(), process.stack_top()]
-            .into_iter()
-            .enumerate()
-        {
+        let descriptor = BOOT_TASKS + (core::mem::size_of::<BootTask>() * slot) as u32;
+        let task: BootTask = [root, process.entry(), process.stack_top()];
+        for (i, word) in task.into_iter().enumerate() {
             board.load_ram(descriptor + 4 * i as u32, &word.to_le_bytes())?;
         }
         free = next;
     }
+    board.load_ram(BOOT_TASK_COUNT, &(count as u32).to_le_bytes())?;
     let mut image = board.into_ram();
     image.truncate(free as usize);
     Ok(image)
@@ -80,11 +97,15 @@ fn build(kernel: &[u8], client: &[u8], server: &[u8]) -> Result<Vec<u8>, String>
 
 fn run() -> Result<(), String> {
     let paths: Vec<_> = env::args_os().skip(1).collect();
-    let [kernel, client, server, output] = paths.as_slice() else {
-        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin".into());
+    let [kernel, client, server, output, additional @ ..] = paths.as_slice() else {
+        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin [CLIENT.elf ...]".into());
     };
+    if additional.len() + 2 > MAX_TASKS {
+        return Err(format!("image supports at most {} client programs", MAX_TASKS - 1));
+    }
     let read = |path| fs::read(path).map_err(|e| format!("{path:?}: {e}"));
-    let image = build(&read(kernel)?, &read(client)?, &read(server)?)?;
+    let additional = additional.iter().map(read).collect::<Result<Vec<_>, _>>()?;
+    let image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, &additional)?;
     fs::write(output, image).map_err(|e| format!("{output:?}: {e}"))
 }
 
@@ -133,19 +154,22 @@ mod tests {
     }
 
     #[test]
-    fn private_images_and_stacks_with_server_uart_only() {
+    fn private_images_and_stacks_with_server_mmio_only() {
         let kernel = example(PROGRAM_BASE, b"boot", PAGE);
         let client = example(PROGRAM_BASE, b"user", PAGE * 2);
         let server = example(PROGRAM_BASE, b"uart", PAGE);
-        let image = build(&kernel, &client, &server).unwrap();
+        let image = build_with_clients(&kernel, &client, &server, &[client.clone()]).unwrap();
         assert!(image.len() < MIN_RAM as usize);
         assert_eq!(
             &image[PROGRAM_BASE as usize..PROGRAM_BASE as usize + 4],
             b"boot"
         );
-        let client_root = word(&image, BOOT_INFO);
-        let server_root = word(&image, BOOT_INFO + 12);
+        let client_root = word(&image, BOOT_TASKS);
+        let server_root = word(&image, BOOT_TASKS + 12);
+        let second_client = word(&image, BOOT_TASKS + 24);
+        assert_eq!(word(&image, BOOT_TASK_COUNT), 3);
         assert_ne!(client_root, server_root);
+        assert_ne!(client_root, second_client);
         let private = |address, root, rights, expected: &[u8]| {
             let page = pte(&image, root, address);
             assert_eq!(page & 0xfff, rights);
@@ -161,13 +185,15 @@ mod tests {
         let stack2 = private(USER_STACK - PAGE, server_root, 0x17, &[0; 8]);
         assert_ne!(stack1, stack2);
         assert_eq!(pte(&image, client_root, UART), 0);
+        assert_eq!(pte(&image, second_client, UART), 0);
         assert_eq!(pte(&image, server_root, UART), UART | 0x17);
         assert_eq!(pte(&image, client_root, DISK), 0);
+        assert_eq!(pte(&image, second_client, DISK), 0);
         assert_eq!(pte(&image, server_root, DISK), DISK | 0x17);
-        for (slot, root) in [(0, client_root), (12, server_root)] {
-            assert_eq!(word(&image, BOOT_INFO + slot + 4), PROGRAM_BASE);
-            assert_eq!(word(&image, BOOT_INFO + slot + 8), USER_STACK);
-            assert_eq!(pte(&image, root, BOOT_INFO), 0);
+        for (slot, root) in [(0, client_root), (12, server_root), (24, second_client)] {
+            assert_eq!(word(&image, BOOT_TASKS + slot + 4), PROGRAM_BASE);
+            assert_eq!(word(&image, BOOT_TASKS + slot + 8), USER_STACK);
+            assert_eq!(pte(&image, root, BOOT_TASKS), 0);
             assert_eq!(pte(&image, root, 0x300000), 0);
         }
     }

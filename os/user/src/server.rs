@@ -7,16 +7,30 @@ use crate::{
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
     EBADF, EINVAL, ENOTTY, EOVERFLOW, ESPIPE, SEEK_CUR, SEEK_END, SEEK_SET,
 };
+use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 
 const ENOSYS: u32 = 38;
 
-/// POSIX state for the single boot client. The kernel authenticates the
-/// caller and controls access to this server's endpoint.
-pub struct Server<D: BlockDevice = NoDisk> {
+struct ProcessFiles {
     descriptors: Descriptors,
+    pathname: Pathname,
+}
+
+impl ProcessFiles {
+    const fn new() -> Self {
+        Self {
+            descriptors: Descriptors::new(),
+            pathname: Pathname::new(),
+        }
+    }
+}
+
+/// The kernel authenticates the caller. Descriptors and incomplete pathname
+/// requests belong to that process. Terminal attributes belong to the device.
+pub struct Server<D: BlockDevice = NoDisk> {
+    processes: [ProcessFiles; MAX_TASKS],
     terminal: Terminal,
     archive: Archive<D>,
-    pathname: Pathname,
 }
 
 impl Server<NoDisk> {
@@ -28,16 +42,45 @@ impl Server<NoDisk> {
 impl<D: BlockDevice> Server<D> {
     pub const fn with_disk(disk: D) -> Self {
         Self {
-            descriptors: Descriptors::new(),
+            processes: [const { ProcessFiles::new() }; MAX_TASKS],
             terminal: Terminal::new(),
             archive: Archive::new(disk),
-            pathname: Pathname::new(),
         }
     }
 
     /// The UART adapter supplies the byte operations. The receive port blocks
     /// on the first byte and polls for additional bytes in the same read.
     pub fn dispatch(
+        &mut self,
+        caller: u32,
+        request: Message,
+        put: impl FnMut(u8),
+        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+    ) -> Message {
+        let Some(slot) = task_slot(caller).filter(|&slot| slot != SERVER_SLOT) else {
+            return [EINVAL, 0, 0, 0];
+        };
+        let process = &mut self.processes[slot];
+        let mut request_context = Request {
+            descriptors: &mut process.descriptors,
+            pathname: &mut process.pathname,
+            terminal: &mut self.terminal,
+            archive: &mut self.archive,
+        };
+        request_context.dispatch(caller, request, put, get)
+    }
+}
+
+/// A request can modify only its caller's file table and shared devices.
+struct Request<'a, D: BlockDevice> {
+    descriptors: &'a mut Descriptors,
+    pathname: &'a mut Pathname,
+    terminal: &'a mut Terminal,
+    archive: &'a mut Archive<D>,
+}
+
+impl<D: BlockDevice> Request<'_, D> {
+    fn dispatch(
         &mut self,
         caller: u32,
         request: Message,
@@ -72,7 +115,7 @@ impl<D: BlockDevice> Server<D> {
                 let mut bytes = [0; INLINE];
                 bytes[..4].copy_from_slice(&lo.to_le_bytes());
                 bytes[4..].copy_from_slice(&hi.to_le_bytes());
-                self.pathname.append(fd as usize, &bytes[..count], &mut self.archive)
+                self.pathname.append(fd as usize, &bytes[..count], self.archive)
                     .and_then(|file| match file {
                         Some(file) => self.descriptors.open(file),
                         None => Ok(0),
@@ -187,6 +230,25 @@ impl<D: BlockDevice> Server<D> {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn interleaved_path_requests_and_descriptors_are_process_local() {
+        let mut server = Server::new();
+        let mut call = |pid, message| server.dispatch(pid, message, |_| panic!(), |_| panic!());
+        let begin = [OPEN_BEGIN | 2 << 16, 0, 0, 0];
+        let first = [OPEN_CHUNK | 1 << 16, 0, u32::from(b'a'), 0];
+        let last = [OPEN_CHUNK | 1 << 16, 1, u32::from(b'b'), 0];
+        assert_eq!(call(1, begin), [0; 4]);
+        assert_eq!(call(1, first), [0; 4]);
+        assert_eq!(call(3, begin), [0; 4]);
+        assert_eq!(call(3, first), [0; 4]);
+        assert_eq!(call(1, last)[0], crate::ENOENT);
+        assert_eq!(call(3, last)[0], crate::ENOENT);
+        for pid in [1, 3] {
+            assert_eq!(call(pid, [CLOSE, 1, 0, 0]), [0; 4]);
+            assert_eq!(call(pid, [DUP, 2, 0, 0]), [0, 1, 0, 0]);
+        }
+    }
 
     #[test]
     fn flush_discards_both_the_pending_line_and_unread_device_bytes() {

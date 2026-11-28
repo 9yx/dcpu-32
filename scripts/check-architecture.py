@@ -28,7 +28,8 @@ def check(workspace, expected):
 
 check(root, host_packages)
 check(root / "os", {
-    "dcpu32-microkernel": set(),
-    "dcpu32-user": {"dcpu32-guest"},
-    "os-image": {"dcpu32-adapters", "dcpu32-application"},
+    "dcpu32-os-abi": set(),
+    "dcpu32-microkernel": {"dcpu32-os-abi"},
+    "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi"},
+    "os-image": {"dcpu32-adapters", "dcpu32-application", "dcpu32-os-abi"},
 })

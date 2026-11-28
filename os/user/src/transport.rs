@@ -1,4 +1,5 @@
 use crate::{Message, EIO};
+use dcpu32_os_abi::SERVER_PID;
 
 // Message words are immediate integers; no address crosses the boundary.
 fn invoke(op: u32, endpoint: u32, words: Message) -> dcpu32_guest::Reply {
@@ -6,7 +7,7 @@ fn invoke(op: u32, endpoint: u32, words: Message) -> dcpu32_guest::Reply {
 }
 
 pub(crate) fn call_words(words: Message) -> Result<Message, u32> {
-    let reply = invoke(1, 2, words);
+    let reply = invoke(1, SERVER_PID, words);
     if reply.status != 0 {
         Err(EIO)
     } else if reply.words[0] != 0 {

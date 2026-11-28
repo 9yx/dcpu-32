@@ -7,3 +7,6 @@ license = "MIT"
 [[bin]]
 name = "microkernel"
 path = "src/main.rs"
+
+[dependencies]
+dcpu32-os-abi = { path = "../abi" }
