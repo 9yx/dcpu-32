@@ -261,6 +261,18 @@ pub fn unlink(path: &[u8]) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn mkdir(path: &[u8], mode: u32) -> Result<(), u32> {
+    begin_path(MKDIR_BEGIN, path, 0, mode)?;
+    chunks(MKDIR_PATH, path).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn rmdir(path: &[u8]) -> Result<(), u32> {
+    begin_path(RMDIR_BEGIN, path, 0, 0)?;
+    chunks(RMDIR_PATH, path).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn rename(old: &[u8], new: &[u8]) -> Result<(), u32> {
     path_pair(RENAME, old, new)
 }

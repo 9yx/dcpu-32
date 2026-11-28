@@ -330,6 +330,33 @@ _start:
     LI A, 3
     CALL close
     BNE A, ZERO, fail
+    LA A, temp_directory
+    LI B, 0x1e8 ; 0750
+    CALL mkdir
+    BNE A, ZERO, fail
+    LA A, temp_directory
+    LI B, 0x10000 ; O_DIRECTORY
+    CALL open
+    LI B, 3
+    BNE A, B, fail
+    ADDI B, SP, 80
+    CALL fstat
+    BNE A, ZERO, fail
+    LDW A, [SP+84]
+    LI B, 0x41e8 ; S_IFDIR | 0750
+    BNE A, B, fail
+    LA A, temp_directory
+    CALL rmdir
+    BNE A, ZERO, fail
+    LI A, 3
+    ADDI B, SP, 80
+    CALL fstat
+    BNE A, ZERO, fail
+    LDW A, [SP+96]
+    BNE A, ZERO, fail
+    LI A, 3
+    CALL close
+    BNE A, ZERO, fail
     LI A, 1
     CALL dup
     LI B, 3
@@ -387,3 +414,5 @@ temp_alias:
     .asciz "/tmp/c-alias"
 temp_renamed:
     .asciz "/tmp/c-renamed"
+temp_directory:
+    .asciz "/tmp/c-directory"

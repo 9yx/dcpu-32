@@ -50,6 +50,9 @@ int check_file_lifetime(int fd, const char *path) {
 int check_file_names(const char *path, const char *alias, const char *new_path) {
     return link(path, alias) == 0 && rename(alias, new_path) == 0;
 }
+int check_tmp_directory(const char *path) {
+    return mkdir(path, 0750) == 0 && rmdir(path) == 0;
+}
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");

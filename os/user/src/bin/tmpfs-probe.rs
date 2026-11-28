@@ -3,12 +3,13 @@
 
 use dcpu32_os_abi::{CALL_READ_BUFFER, IO_BUFFER_MAX, SERVER_PID};
 use dcpu32_user::{
-    close, dup, exit, fchdir, fcntl, fork, fstat, ftruncate, getcwd, link, lseek, open, open_mode,
-    read, read_dir, rename, stat, unlink, waitpid, write, EBADF, EBUSY, EEXIST, EFBIG, EMFILE,
-    ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, EPERM, EXDEV, F_GETFL, F_SETFL, O_APPEND,
+    chdir, close, dup, exit, fchdir, fcntl, fork, fstat, ftruncate, getcwd, link, lseek, mkdir, open,
+    open_mode, read, read_dir, rename, rmdir, stat, unlink, waitpid, write, EBADF, EBUSY, EEXIST,
+    EFBIG, EMFILE, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM, EXDEV,
+    F_GETFL, F_SETFL, O_APPEND,
     O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
-use dcpu32_user::{dirent::{DirEntry, DT_DIR}, stat::S_IFREG};
+use dcpu32_user::{dirent::{DirEntry, DT_DIR}, stat::{S_IFDIR, S_IFREG}};
 
 dcpu32_user::entry!(run);
 
@@ -226,12 +227,114 @@ fn check_full_namespace() {
     close(fd).unwrap();
 }
 
+fn check_directories() {
+    assert_eq!(mkdir(b"missing/child", 0o755), Err(ENOENT));
+    assert_eq!(mkdir(b"/tmp", 0o755), Err(EEXIST));
+    mkdir(b"top/", 0o750).unwrap();
+    mkdir(b"top/inner", 0o755).unwrap();
+    mkdir(b"destination", 0o755).unwrap();
+    assert_eq!(stat(b"top").unwrap().st_mode, S_IFDIR | 0o750);
+    assert_eq!(stat(b"top").unwrap().st_nlink, 3);
+    assert_eq!(rmdir(b"top"), Err(ENOTEMPTY));
+    assert_eq!(unlink(b"top"), Err(EPERM));
+    assert_eq!(rmdir(b"top/."), Err(22));
+
+    let file = open(b"top/inner/file", O_CREAT | O_RDWR).unwrap();
+    assert_eq!(write(file, b"abc"), Ok(3));
+    close(file).unwrap();
+    let inner = open(b"top/inner", O_RDONLY | O_DIRECTORY).unwrap();
+    let inode = fstat(inner).unwrap().st_ino;
+    fchdir(inner).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(getcwd(&mut [0; 30]).unwrap(), b"/tmp/top/inner");
+        assert_eq!(rename(b"/tmp/top", b"/tmp/destination/moved"), Ok(()));
+        assert_eq!(getcwd(&mut [0; 30]).unwrap(), b"/tmp/destination/moved/inner");
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(getcwd(&mut [0; 30]).unwrap(), b"/tmp/destination/moved/inner");
+    assert_eq!(stat(b"/tmp/top"), Err(ENOENT));
+    assert_eq!(stat(b".").unwrap().st_ino, inode);
+    assert_eq!(stat(b"file").unwrap().st_size, 3);
+    assert_eq!(rmdir(b"file"), Err(ENOTDIR));
+    assert_eq!(rename(b"/tmp/destination", b"loop"), Err(22));
+    assert_eq!(rename(b"file", b"/tmp/destination"), Err(21));
+    assert_eq!(rename(b"/tmp/destination/moved", b"file"), Err(ENOTDIR));
+    mkdir(b"/tmp/empty", 0o755).unwrap();
+    assert_eq!(rename(b"/tmp/empty", b"/tmp/destination/moved"), Err(ENOTEMPTY));
+    mkdir(b"/tmp/victim", 0o755).unwrap();
+    let replaced = open(b"/tmp/victim", O_RDONLY | O_DIRECTORY).unwrap();
+    let replacement = stat(b"/tmp/empty").unwrap().st_ino;
+    rename(b"/tmp/empty", b"/tmp/victim").unwrap();
+    assert_eq!(stat(b"/tmp/victim").unwrap().st_ino, replacement);
+    assert_eq!(fstat(replaced).unwrap().st_nlink, 0);
+    close(replaced).unwrap();
+
+    assert_eq!(link(b"file", b"/tmp/alias-in-parent"), Ok(()));
+    assert_eq!(stat(b"file"), stat(b"/tmp/alias-in-parent"));
+    let mut entries = [DirEntry::EMPTY; 4];
+    assert_eq!(read_dir(inner, &mut entries, 0), Ok(3));
+    assert_eq!(entries[0].d_ino, inode);
+    assert_eq!(entries[1].d_ino, stat(b"..").unwrap().st_ino);
+    assert_eq!(entries[2].name(), b"file");
+    unlink(b"file").unwrap();
+    unlink(b"/tmp/alias-in-parent").unwrap();
+
+    let path = b"/tmp/destination/moved/inner";
+    rmdir(path).unwrap();
+    assert_eq!(getcwd(&mut [0; 30]), Err(ENOENT));
+    assert_eq!(fstat(inner).unwrap().st_nlink, 0);
+    assert_eq!(lseek(inner, 0, SEEK_SET), Ok(0));
+    assert_eq!(read_dir(inner, &mut entries, 0), Ok(0));
+    assert_eq!(mkdir(b"new", 0o755), Err(ENOENT));
+    mkdir(path, 0o755).unwrap();
+    assert_ne!(stat(path).unwrap().st_ino, inode);
+    fchdir(inner).unwrap();
+    assert_eq!(getcwd(&mut [0; 30]), Err(ENOENT));
+    close(inner).unwrap();
+    chdir(b"/tmp").unwrap();
+    for path in [path.as_slice(), b"destination/moved", b"destination", b"victim"] {
+        rmdir(path).unwrap();
+    }
+}
+
+fn check_directory_capacity() {
+    let label = |suffix: u8| [b'/', b't', b'm', b'p', b'/', suffix];
+    mkdir(b"retired", 0o755).unwrap();
+    chdir(b"retired").unwrap();
+    rmdir(b"/tmp/retired").unwrap();
+    for suffix in b'a'..=b'o' {
+        mkdir(&label(suffix), 0o755).unwrap();
+    }
+    assert_eq!(mkdir(b"/tmp/extra", 0o755), Err(ENOSPC));
+    chdir(b"/tmp").unwrap();
+    mkdir(b"extra", 0o755).unwrap();
+    for suffix in b'a'..=b'o' {
+        rmdir(&label(suffix)).unwrap();
+    }
+    rmdir(b"extra").unwrap();
+
+    let parent = [b'x'; 245];
+    let mut destination = [b'x'; 247];
+    destination[245..].copy_from_slice(b"/d");
+    mkdir(&parent, 0o755).unwrap();
+    mkdir(b"wide", 0o755).unwrap();
+    mkdir(b"wide/descendant", 0o755).unwrap();
+    assert_eq!(rename(b"wide", &destination), Err(ENAMETOOLONG));
+    rmdir(b"wide/descendant").unwrap();
+    rmdir(b"wide").unwrap();
+    rmdir(&parent).unwrap();
+}
+
 fn run() -> i32 {
     const WRITE_FILE_BUFFER: u32 = 32;
     check_mount();
     let dir = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(fchdir(dir), Ok(()));
     assert_eq!(getcwd(&mut [0; 5]).unwrap(), b"/tmp");
+    check_directories();
+    check_directory_capacity();
     check_names();
     check_full_namespace();
     let fd = open_mode(b"record", O_CREAT | O_EXCL | O_RDWR, 0o640).unwrap();

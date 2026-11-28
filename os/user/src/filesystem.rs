@@ -3,7 +3,7 @@ use crate::{
     archive::{Archive, BlockDevice, File, MEMBER_PATH_MAX},
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
     stat::Stat,
-    tmpfs::TmpFs,
+    tmpfs::{TmpFs, TmpNode},
     EBUSY, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, EROFS, EXDEV,
     O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_TRUNC,
 };
@@ -11,22 +11,20 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Node {
     Archive(File),
-    TmpRoot,
-    TmpFile(usize),
+    Tmp(TmpNode),
 }
 
 impl Node {
     pub(crate) fn is_directory(self) -> bool {
         match self {
             Self::Archive(file) => file.is_directory(),
-            Self::TmpRoot => true,
-            Self::TmpFile(_) => false,
+            Self::Tmp(node) => node.is_directory(),
         }
     }
 
     pub(crate) fn tmp_pin(self) -> u32 {
         match self {
-            Self::TmpFile(index) => 1u32 << index,
+            Self::Tmp(node) => node.pin(),
             _ => 0,
         }
     }
@@ -54,9 +52,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if path.is_empty() {
             Ok(Node::Archive(File::ROOT))
         } else if path == TMP_MOUNT {
-            Ok(Node::TmpRoot)
+            Ok(Node::Tmp(TmpNode::ROOT))
         } else if let Some(name) = path.strip_prefix(TMP_PREFIX) {
-            self.tmp.find(name).map(Node::TmpFile)
+            self.tmp.find(name).map(Node::Tmp)
         } else {
             self.archive.entry(path).map(Node::Archive)
         }
@@ -78,7 +76,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Ok(node) => node,
             Err(ENOENT) if create && !directory => {
                 let name = path.strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
-                Node::TmpFile(self.tmp.create(name, mode, live)?)
+                Node::Tmp(self.tmp.create(name, mode, false, live)?)
             }
             Err(errno) => return Err(errno),
         };
@@ -90,17 +88,32 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         match node {
             Node::Archive(_) if writable => return Err(EROFS),
-            Node::TmpFile(index) if truncate => self.tmp.resize(index, 0)?,
+            Node::Tmp(node) if truncate => self.tmp.resize(node, 0)?,
             _ => (),
         }
         Ok(node)
     }
 
-    pub(crate) fn unlink(&mut self, node: Node, path: &[u8]) -> Result<(), u32> {
+    pub(crate) fn mkdir(&mut self, path: &[u8], mode: u32, live: impl FnOnce() -> u32) -> Result<(), u32> {
+        match self.entry(path) {
+            Ok(_) => Err(EEXIST),
+            Err(ENOENT) => {
+                let name = path.strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
+                self.tmp.create(name, mode, true, live).map(|_| ())
+            }
+            Err(errno) => Err(errno),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, node: Node, path: &[u8], directory: bool) -> Result<(), u32> {
+        if directory && !node.is_directory() {
+            return Err(ENOTDIR);
+        }
         match node {
-            Node::TmpFile(_) => self.tmp.unlink(path.strip_prefix(TMP_PREFIX).ok_or(ENOENT)?),
-            Node::TmpRoot => Err(EBUSY),
-            Node::Archive(file) if file.is_directory() => Err(EPERM),
+            Node::Tmp(TmpNode::ROOT) => Err(EBUSY),
+            Node::Archive(file) if directory && file.is_root() => Err(EBUSY),
+            _ if !directory && node.is_directory() => Err(EPERM),
+            Node::Tmp(_) => self.tmp.unlink(path.strip_prefix(TMP_PREFIX).ok_or(ENOENT)?, directory),
             Node::Archive(_) => Err(EROFS),
         }
     }
@@ -113,7 +126,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             return Err(EPERM);
         }
         match (source, new_path.strip_prefix(TMP_PREFIX)) {
-            (Node::TmpFile(index), Some(name)) => self.tmp.link(index, name),
+            (Node::Tmp(node), Some(name)) => self.tmp.link(node, name),
             (Node::Archive(_), None) => Err(EROFS),
             _ => Err(EXDEV),
         }
@@ -122,15 +135,20 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn rename(
         &mut self, source: Node, old_path: &[u8], target: Option<Node>, new_path: &[u8],
     ) -> Result<(), u32> {
-        if target.is_some_and(Node::is_directory) && !source.is_directory() {
-            return Err(EISDIR);
+        if let Some(target) = target {
+            match (source.is_directory(), target.is_directory()) {
+                (false, true) => return Err(EISDIR),
+                (true, false) => return Err(ENOTDIR),
+                _ => (),
+            }
         }
-        if matches!(source, Node::TmpRoot) || matches!(target, Some(Node::TmpRoot)) {
+        if matches!(source, Node::Tmp(TmpNode::ROOT)) || matches!(target, Some(Node::Tmp(TmpNode::ROOT))) {
             return Err(EBUSY);
         }
         match (source, new_path.strip_prefix(TMP_PREFIX)) {
-            (Node::TmpFile(_), Some(name)) => {
-                self.tmp.rename(old_path.strip_prefix(TMP_PREFIX).ok_or(ENOENT)?, name)
+            (Node::Tmp(_), Some(name)) => {
+                let old = old_path.strip_prefix(TMP_PREFIX).ok_or(ENOENT)?;
+                self.tmp.rename(old, name, MEMBER_PATH_MAX - TMP_PREFIX.len())
             }
             (Node::Archive(_), None) if old_path == new_path => Ok(()),
             (Node::Archive(_), None) => Err(EROFS),
@@ -140,35 +158,37 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn resize(&mut self, node: Node, length: u64) -> Result<(), u32> {
         match node {
-            Node::TmpFile(index) => self.tmp.resize(index, length),
+            Node::Tmp(node) if !node.is_directory() => self.tmp.resize(node, length),
             Node::Archive(_) => Err(EROFS),
-            Node::TmpRoot => Err(EINVAL),
+            Node::Tmp(_) => Err(EINVAL),
         }
     }
 
     pub(crate) fn stat(&self, node: Node) -> Stat {
         match node {
             Node::Archive(file) => file.stat(),
-            Node::TmpRoot => TmpFs::root_stat(),
-            Node::TmpFile(index) => self.tmp.stat(index),
+            Node::Tmp(node) => self.tmp.stat(node),
         }
     }
 
     pub(crate) fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
             Node::Archive(file) => self.archive.read(file, offset, output),
-            Node::TmpRoot => Err(EISDIR),
-            Node::TmpFile(index) => Ok(self.tmp.read(index, offset, output)),
+            Node::Tmp(node) if node.is_directory() => Err(EISDIR),
+            Node::Tmp(node) => Ok(self.tmp.read(node, offset, output)),
         }
     }
 
     pub(crate) fn write(
         &mut self, node: Node, offset: u64, flags: u32, input: &[u8],
     ) -> Result<(usize, u64), u32> {
-        let Node::TmpFile(index) = node else {
+        let Node::Tmp(node) = node else {
             return Err(EROFS);
         };
-        self.tmp.write(index, offset, input, flags & O_APPEND != 0)
+        if node.is_directory() {
+            return Err(EISDIR);
+        }
+        self.tmp.write(node, offset, input, flags & O_APPEND != 0)
     }
 
     pub(crate) fn directory_path<'b>(
@@ -176,8 +196,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     ) -> Result<&'b [u8], u32> {
         match node {
             Node::Archive(file) => self.archive.directory_path(file, output),
-            Node::TmpRoot => Ok(TMP_MOUNT),
-            Node::TmpFile(_) => Err(ENOTDIR),
+            Node::Tmp(node) if node.is_directory() => self.tmp.directory_path(node, TMP_MOUNT, output),
+            Node::Tmp(_) => Err(ENOTDIR),
         }
     }
 
@@ -193,12 +213,13 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 if next != self.archive.directory_end() || output.len() - count < DIRENT_BYTES {
                     return Ok((count, next));
                 }
-                DirEntry::encode(&mut output[count..count + DIRENT_BYTES], TmpFs::root_stat().st_ino, DT_DIR, TMP_MOUNT);
+                let inode = self.tmp.stat(TmpNode::ROOT).st_ino;
+                DirEntry::encode(&mut output[count..count + DIRENT_BYTES], inode, DT_DIR, TMP_MOUNT);
                 Ok((count + DIRENT_BYTES, ROOT_END))
             }
             Node::Archive(file) => self.archive.read_dir(file, cursor, output, |_| true),
-            Node::TmpRoot => self.tmp.read_dir(cursor, output, File::ROOT.stat().st_ino),
-            Node::TmpFile(_) => Err(ENOTDIR),
+            Node::Tmp(node) if node.is_directory() => self.tmp.read_dir(node, cursor, output, File::ROOT.stat().st_ino),
+            Node::Tmp(_) => Err(ENOTDIR),
         }
     }
 }

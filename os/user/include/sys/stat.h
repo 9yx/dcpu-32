@@ -50,6 +50,7 @@ extern "C" {
 #endif
 int stat(const char *path, struct stat *output);
 int fstat(int fd, struct stat *output);
+int mkdir(const char *path, mode_t mode);
 #ifdef __cplusplus
 }
 #endif

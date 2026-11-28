@@ -266,6 +266,24 @@ pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
 }
 
 /// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn mkdir(path: *const c_char, mode: u32) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::mkdir(path, mode));
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(crate::rmdir);
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+/// # Safety
 /// Both paths point to readable C strings.
 #[no_mangle]
 pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int {

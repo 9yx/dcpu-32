@@ -1,12 +1,47 @@
 //! Per-process pathname transfer. Lookup consumes the staged path, so a
 //! retry starts with a new pathname.
 use crate::{
-    archive::BlockDevice,
+    archive::{BlockDevice, MEMBER_PATH_MAX},
     filesystem::{FileSystem, Node},
     protocol::PATH_MAX,
+    tmpfs::TmpNode,
     EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
     O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_TRUNC,
 };
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorkingDirectory {
+    Archive(AbsolutePath),
+    Temporary(TmpNode),
+}
+
+impl WorkingDirectory {
+    pub(crate) const ROOT: Self = Self::Archive(AbsolutePath::ROOT);
+
+    pub(crate) fn at(node: Node, path: AbsolutePath) -> Self {
+        match node {
+            Node::Archive(_) => Self::Archive(path),
+            Node::Tmp(node) => Self::Temporary(node),
+        }
+    }
+
+    pub(crate) fn absolute<D: BlockDevice>(self, fs: &mut FileSystem<'_, D>) -> Result<AbsolutePath, u32> {
+        match self {
+            Self::Archive(path) => Ok(path),
+            Self::Temporary(node) => {
+                let mut output = [0; MEMBER_PATH_MAX];
+                fs.directory_path(Node::Tmp(node), &mut output).map(AbsolutePath::from_member)
+            }
+        }
+    }
+
+    pub(crate) fn tmp_pin(self) -> u32 {
+        match self {
+            Self::Archive(_) => 0,
+            Self::Temporary(node) => node.pin(),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct AbsolutePath {
@@ -112,31 +147,41 @@ impl Pathname {
     }
 
     pub(crate) fn take<D: BlockDevice>(
-        &mut self, cwd: &AbsolutePath, fs: &mut FileSystem<'_, D>,
+        &mut self, cwd: &WorkingDirectory, fs: &mut FileSystem<'_, D>,
     ) -> Result<(Node, AbsolutePath), u32> {
         self.take_with(cwd, fs, existing)
     }
 
-    pub(crate) fn take_with<D: BlockDevice>(
-        &mut self, cwd: &AbsolutePath, fs: &mut FileSystem<'_, D>,
-        leaf: impl FnOnce(&mut FileSystem<'_, D>, &[u8], bool) -> Result<Node, u32>,
-    ) -> Result<(Node, AbsolutePath), u32> {
+    pub(crate) fn take_with<D: BlockDevice, T>(
+        &mut self, cwd: &WorkingDirectory, fs: &mut FileSystem<'_, D>,
+        leaf: impl FnOnce(&mut FileSystem<'_, D>, &[u8], bool) -> Result<T, u32>,
+    ) -> Result<(T, AbsolutePath), u32> {
         let size = core::mem::take(&mut self.size);
         if size == 0 || self.received != size {
             return Err(EINVAL);
         }
         lookup(fs, cwd, &self.data[..size], leaf)
     }
+
+    pub(crate) fn ends_in_dot(&self) -> bool {
+        ends_in_dot(&self.data[..self.size])
+    }
+}
+
+pub(crate) fn ends_in_dot(path: &[u8]) -> bool {
+    path.rsplit(|&byte| byte == b'/')
+        .find(|component| !component.is_empty())
+        .is_some_and(|component| matches!(component, b"." | b".."))
 }
 
 pub(crate) fn resolve<D: BlockDevice>(
-    fs: &mut FileSystem<'_, D>, cwd: &AbsolutePath, path: &[u8],
+    fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, path: &[u8],
 ) -> Result<(Node, AbsolutePath), u32> {
     lookup(fs, cwd, path, existing)
 }
 
 pub(crate) fn resolve_target<D: BlockDevice>(
-    fs: &mut FileSystem<'_, D>, cwd: &AbsolutePath, path: &[u8], missing_directory_error: u32,
+    fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, path: &[u8], missing_directory_error: u32,
 ) -> Result<(Option<Node>, AbsolutePath), u32> {
     lookup(fs, cwd, path, |fs, name, directory| match existing(fs, name, directory) {
         Ok(node) => Ok(Some(node)),
@@ -152,10 +197,10 @@ fn existing<D: BlockDevice>(fs: &mut FileSystem<'_, D>, name: &[u8], directory: 
 }
 
 fn lookup<D: BlockDevice, T>(
-    fs: &mut FileSystem<'_, D>, cwd: &AbsolutePath, path: &[u8],
+    fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, path: &[u8],
     leaf: impl FnOnce(&mut FileSystem<'_, D>, &[u8], bool) -> Result<T, u32>,
 ) -> Result<(T, AbsolutePath), u32> {
-    let mut normalized = if path.starts_with(b"/") { AbsolutePath::ROOT } else { *cwd };
+    let mut normalized = if path.starts_with(b"/") { AbsolutePath::ROOT } else { cwd.absolute(fs)? };
     let mut parts = path.split(|&byte| byte == b'/').filter(|part| !part.is_empty()).peekable();
     while let Some(part) = parts.next() {
         match part {

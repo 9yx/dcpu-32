@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_programs::{io::{input, number, write_all}, startup::Startup};
-use dcpu32_user::{execve, exit, fork, read, waitpid, ENOENT};
+use dcpu32_user::{chdir, execve, exit, fork, mkdir, read, rmdir, waitpid, ENOENT};
 
 dcpu32_programs::entry!(run);
 
@@ -20,7 +20,18 @@ fn run(start: &Startup<'_>) -> i32 {
     if child == 0 {
         let mut program = [0; 1024];
         let argv: &[&[u8]] = match input(b"/command", |fd| read(fd, &mut program)) {
-            Ok(n) => &[b"sh", b"-c", &program[..n]],
+            Ok(n) => {
+                let command = &program[..n];
+                let script = if let Some(script) = command.strip_prefix(b"@detached\n") {
+                    mkdir(b"/tmp/detached", 0o755).unwrap();
+                    chdir(b"/tmp/detached").unwrap();
+                    rmdir(b"/tmp/detached").unwrap();
+                    script
+                } else {
+                    command
+                };
+                &[b"sh", b"-c", script]
+            }
             Err(ENOENT) => &[b"sh", b"/script"],
             Err(_) => exit(125),
         };

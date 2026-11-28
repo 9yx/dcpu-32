@@ -59,6 +59,11 @@ pub(crate) const FTRUNCATE: u32 = 35;
 // path's length and Y is the total length; neither path has a terminator.
 pub(crate) const RENAME: u32 = 36;
 pub(crate) const LINK: u32 = 37;
+// MKDIR_BEGIN carries the requested mode in X. Both use staged paths.
+pub(crate) const MKDIR_BEGIN: u32 = 38;
+pub(crate) const MKDIR_PATH: u32 = 39;
+pub(crate) const RMDIR_BEGIN: u32 = 40;
+pub(crate) const RMDIR_PATH: u32 = 41;
 pub(crate) const INLINE: usize = 8;
 // A full ustar member path (256 bytes), a leading slash and a final NUL.
 pub(crate) const PATH_MAX: usize = 258;

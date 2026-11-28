@@ -28,6 +28,7 @@ int dup3(int fd, int target, int flags);
 off_t lseek(int fd, off_t offset, int whence);
 int ftruncate(int fd, off_t length);
 int unlink(const char *path);
+int rmdir(const char *path);
 int link(const char *old, const char *new);
 int chdir(const char *path);
 int fchdir(int fd);

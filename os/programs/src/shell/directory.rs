@@ -33,9 +33,13 @@ impl Directories {
             return 1;
         };
         let mut old = [0; CWD_MAX];
-        let Ok(old) = getcwd(&mut old) else {
-            diagnostic(b"cd", b"", b"cannot read working directory");
-            return 1;
+        let old = match getcwd(&mut old) {
+            Ok(path) => path,
+            Err(ENOENT) => &[],
+            Err(_) => {
+                diagnostic(b"cd", b"", b"cannot read working directory");
+                return 1;
+            }
         };
         let cdpath = if operand == Some(b"-") { None } else { value(env, b"CDPATH=") };
         let print = match change(path, cdpath) {

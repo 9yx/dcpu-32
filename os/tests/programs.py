@@ -159,6 +159,8 @@ exit $?
      b"sh: 9: cannot redirect descriptor\n/tools\n/tools\nshell status 0\n"),
             ("script", b": >/sample\npwd\n",
              b"sh: /sample: cannot open output\nshell status 1\n"),
+            ("command", b"@detached\ncd /tmp\npwd\nexit $?\n",
+             b"/tmp\nshell status 0\n"),
             ("script", b"""
 cd /tmp
 pwd >saved
