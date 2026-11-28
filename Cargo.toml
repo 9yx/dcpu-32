@@ -5,6 +5,7 @@ default-members = [".", "crates/domain", "crates/application", "crates/adapters"
 exclude = ["guest"]
 
 [workspace.package]
+license = "MIT"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
@@ -15,6 +16,7 @@ dcpu32-application = { path = "crates/application" }
 dcpu32-adapters = { path = "crates/adapters" }
 
 [package]
+license.workspace = true
 name = "dcpu32"
 default-run = "dcpu32"
 version.workspace = true
