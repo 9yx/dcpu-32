@@ -372,6 +372,42 @@ pub unsafe extern "C" fn fchmodat(dirfd: c_int, path: *const c_char, mode: u32, 
 }
 
 /// # Safety
+/// A non-null times points to two timespecs, with seconds initialized for explicit values.
+#[no_mangle]
+pub unsafe extern "C" fn futimens(fd: c_int, times: *const crate::stat::Timespec) -> c_int {
+    status_result(crate::futimens(fd, unsafe { read_file_times(times) }))
+}
+
+/// # Safety
+/// Path points to a C string and a non-null times points to two timespecs.
+/// Explicit values have both fields initialized.
+#[no_mangle]
+pub unsafe extern "C" fn utimensat(
+    dirfd: c_int, path: *const c_char, times: *const crate::stat::Timespec, flags: c_int,
+) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::utimensat(dirfd, path, unsafe { read_file_times(times) }, flags as u32));
+    status_result(result)
+}
+
+unsafe fn read_file_times(times: *const crate::stat::Timespec) -> Option<[crate::stat::Timespec; 2]> {
+    if times.is_null() {
+        return None;
+    }
+    Some([0, 1].map(|index| unsafe {
+        let time = times.add(index);
+        let nanos = ptr::addr_of!((*time).tv_nsec).read();
+        // POSIX ignores tv_sec for UTIME_NOW and UTIME_OMIT.
+        let seconds = if (0..1_000_000_000).contains(&nanos) {
+            ptr::addr_of!((*time).tv_sec).read()
+        } else {
+            0
+        };
+        crate::stat::Timespec::new(seconds, nanos)
+    }))
+}
+
+/// # Safety
 /// The pathname points to a readable C string.
 #[no_mangle]
 pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {

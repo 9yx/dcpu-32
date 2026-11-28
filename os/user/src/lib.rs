@@ -65,10 +65,10 @@ pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
     access, chdir, chmod, chown, close, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
-    fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, getcwd, getegid, geteuid, getgid,
+    fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, futimens, getcwd, getegid, geteuid, getgid,
     getgroups, getpid, getuid, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, open, open_mode,
     openat, pipe, pipe2, pread, pwrite, read, read_dir, readlink, readlinkat, rename, renameat, rmdir, setegid,
-    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, umask, unlink,
+    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, umask, unlink, utimensat,
     unlinkat, write,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.

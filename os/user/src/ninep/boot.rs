@@ -29,6 +29,11 @@ impl<'a, D: BlockDevice> BootExports<'a, D> {
             tmp: TmpExport::new(ram, 0, 0, &[]),
         }
     }
+
+    pub const fn with_clock(mut self, clock: fn() -> Result<crate::stat::Timespec, u32>) -> Self {
+        self.tmp = self.tmp.with_clock(clock);
+        self
+    }
 }
 
 macro_rules! visit {

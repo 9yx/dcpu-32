@@ -160,7 +160,7 @@ impl AccessSubject<'_> {
         self.uid == 0
     }
 
-    fn owns(self, file: FileAccess) -> bool {
+    pub(crate) fn owns(self, file: FileAccess) -> bool {
         self.privileged() || self.uid == file.uid
     }
 
@@ -185,6 +185,17 @@ impl AccessSubject<'_> {
             mode &= !S_ISGID;
         }
         Ok(mode)
+    }
+
+    pub(crate) fn change_times(self, file: FileAccess, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32> {
+        use crate::stat::TimeUpdate::{Now, Omit};
+        if times == [Omit; 2] || self.owns(file) {
+            Ok(())
+        } else if times == [Now; 2] {
+            self.permits(file, WRITE)
+        } else {
+            Err(EPERM)
+        }
     }
 
     pub(crate) fn permits_entry_change(self, parent: FileAccess, entry: Option<FileAccess>) -> Result<(), u32> {

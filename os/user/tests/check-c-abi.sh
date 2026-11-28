@@ -40,6 +40,13 @@ int check_clock(struct timespec *time) {
            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, time, 0) == 0 &&
            nanosleep(&duration, 0) == 0;
 }
+int check_file_times(int dir, int file, const char *path) {
+    struct timespec times[2];
+    times[0].tv_nsec = UTIME_OMIT;
+    times[1].tv_nsec = UTIME_NOW;
+    return futimens(file, 0) == 0 &&
+           utimensat(dir, path, times, AT_SYMLINK_NOFOLLOW) == 0;
+}
 int check_stat(const char *path, int fd, struct stat *info) {
     return stat(path, info) == 0 && S_ISREG(info->st_mode) && fstat(fd, info) == 0;
 }

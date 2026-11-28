@@ -8,7 +8,7 @@ use crate::{
     archive::MEMBER_PATH_MAX,
     credentials::{AccessSubject, FileAccess, EXECUTE, READ, WRITE},
     dirent::{DT_DIR, DT_LNK, DT_REG},
-    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_ISGID},
+    stat::{Stat, TimeUpdate, Timespec, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_ISGID},
     tmpfs::{TmpFs, TmpNode},
     EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTSUP, EOVERFLOW, EPERM,
     O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_TRUNC,
@@ -38,6 +38,11 @@ impl<'a> TmpExport<'a> {
             gid,
             references: [0; u32::BITS as usize],
         }
+    }
+
+    pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {
+        self.fs.set_clock(clock);
+        self
     }
 
     fn directory(&self, node: TmpNode) -> Result<FileAccess, u32> {
@@ -243,6 +248,15 @@ impl Tree for TmpExport<'_> {
         } else {
             None
         };
+        let set_times = request.times != [TimeUpdate::Omit; 2];
+        if set_times {
+            self.subject.change_times(access, request.times)?;
+        } else if request.ctime && owners.is_none() && mode.is_none() && request.size.is_none()
+            && !self.subject.owns(access)
+        {
+            return Err(EPERM);
+        }
+        let now = if set_times || request.ctime { Some(self.fs.now()?) } else { None };
         if let Some(size) = request.size {
             if access.mode & S_IFMT != S_IFREG {
                 return Err(EINVAL);
@@ -260,6 +274,9 @@ impl Tree for TmpExport<'_> {
         }
         if let Some(mode) = mode {
             self.fs.chmod(node, mode);
+        }
+        if let Some(now) = now {
+            self.fs.apply_times(node, request.times, now);
         }
         Ok(())
     }

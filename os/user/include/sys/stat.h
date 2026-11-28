@@ -54,6 +54,9 @@ struct stat {
 #define S_IWOTH 0002
 #define S_IXOTH 0001
 
+#define UTIME_NOW  ((1L << 30) - 1)
+#define UTIME_OMIT ((1L << 30) - 2)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -67,6 +70,8 @@ mode_t umask(mode_t mask);
 int chmod(const char *path, mode_t mode);
 int fchmod(int fd, mode_t mode);
 int fchmodat(int dirfd, const char *path, mode_t mode, int flags);
+int futimens(int fd, const struct timespec times[2]);
+int utimensat(int dirfd, const char *path, const struct timespec times[2], int flags);
 #ifdef __cplusplus
 }
 #endif

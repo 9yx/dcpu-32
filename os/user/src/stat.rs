@@ -12,6 +12,8 @@ pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
 pub const S_ISVTX: u32 = 0o1000;
 pub(crate) const SET_ID: u32 = S_ISUID | S_ISGID;
+pub const UTIME_NOW: i32 = (1 << 30) - 1;
+pub const UTIME_OMIT: i32 = (1 << 30) - 2;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -30,6 +32,33 @@ impl Timespec {
         Self {
             tv_sec: value,
             ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TimeUpdate {
+    #[default]
+    Omit,
+    Now,
+    Explicit(Timespec),
+}
+
+impl TimeUpdate {
+    pub(crate) fn from_timespec(time: Timespec) -> Result<Self, u32> {
+        match time.tv_nsec {
+            UTIME_NOW => Ok(Self::Now),
+            UTIME_OMIT => Ok(Self::Omit),
+            0..=999_999_999 => Ok(Self::Explicit(time)),
+            _ => Err(crate::EINVAL),
+        }
+    }
+
+    pub(crate) fn resolve(self, now: Timespec) -> Option<Timespec> {
+        match self {
+            Self::Omit => None,
+            Self::Now => Some(now),
+            Self::Explicit(time) => Some(time),
         }
     }
 }

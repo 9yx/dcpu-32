@@ -69,6 +69,7 @@ pub trait TemporaryPort {
     fn is_symlink(&mut self, node: TmpNode) -> bool;
     fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32>;
     fn chmod(&mut self, node: TmpNode, mode: u32) -> Result<(), u32>;
+    fn set_times(&mut self, node: TmpNode, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32>;
     fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) -> Result<(), u32>;
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32>;
     fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
@@ -111,6 +112,12 @@ impl TemporaryPort for TmpFs<'_> {
 
     fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) -> Result<(), u32> {
         TmpFs::chown(self, node, uid, gid);
+        Ok(())
+    }
+
+    fn set_times(&mut self, node: TmpNode, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32> {
+        let now = self.now()?;
+        self.apply_times(node, times, now);
         Ok(())
     }
 
@@ -176,6 +183,10 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) const fn set_tmpfs(&mut self, ram: &'a mut [u8]) {
         self.tmp = TmpFs::new(ram);
+    }
+
+    pub(crate) const fn set_clock(&mut self, clock: fn() -> Result<crate::stat::Timespec, u32>) {
+        self.tmp.set_clock(clock);
     }
 
     pub(crate) const fn set_archive(&mut self, remote: &'a mut dyn ArchivePort) {
@@ -424,6 +435,20 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let Node::Tmp(tmp) = node else { return Err(EROFS); };
         let (uid, gid) = credentials.ownership(self.access(node)?, uid, gid)?;
         self.temp().chown(tmp, uid, gid)
+    }
+
+    pub(crate) fn set_times(
+        &mut self, node: Node, credentials: &Credentials, times: [crate::stat::TimeUpdate; 2],
+    ) -> Result<(), u32> {
+        if times == [crate::stat::TimeUpdate::Omit; 2] {
+            return Ok(());
+        }
+        let Node::Tmp(tmp) = node else { return Err(EROFS); };
+        let subject = credentials.effective();
+        if !subject.privileged() {
+            subject.change_times(self.access(node)?, times)?;
+        }
+        self.temp().set_times(tmp, times)
     }
 
     pub(crate) fn resize(&mut self, node: Node, length: u64) -> Result<(), u32> {

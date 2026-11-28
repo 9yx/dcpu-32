@@ -3,7 +3,7 @@
 use crate::{
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
-    stat::{Stat, SET_ID, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
+    stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
     EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
 
@@ -38,10 +38,14 @@ struct Inode {
     number: u64,
     access: FileAccess,
     size: usize,
+    times: [Timespec; 3],
 }
 
 impl Inode {
-    const EMPTY: Self = Self { allocated: false, links: 0, number: 0, access: FileAccess::root(0), size: 0 };
+    const EMPTY: Self = Self {
+        allocated: false, links: 0, number: 0, access: FileAccess::root(0), size: 0,
+        times: [Timespec::new(0, 0); 3],
+    };
     const ROOT: Self = Self { number: 1, access: FileAccess::root(S_IFDIR | 0o777), ..Self::EMPTY };
 }
 
@@ -70,11 +74,15 @@ pub(crate) struct TmpFs<'a> {
     entries: [Entry; ENTRIES],
     next_inode: u64,
     ram: &'a mut [u8],
+    clock: fn() -> Result<Timespec, u32>,
 }
 
 impl<'a> TmpFs<'a> {
     pub(crate) const fn new(ram: &'a mut [u8]) -> Self {
-        Self { nodes: [Inode::EMPTY; NODES], root: Inode::ROOT, entries: [Entry::EMPTY; ENTRIES], next_inode: 2, ram }
+        Self {
+            nodes: [Inode::EMPTY; NODES], root: Inode::ROOT, entries: [Entry::EMPTY; ENTRIES],
+            next_inode: 2, ram, clock: || Ok(Timespec::new(0, 0)),
+        }
     }
 
     pub(crate) fn find(&self, path: &[u8]) -> Result<TmpNode, u32> {
@@ -356,11 +364,30 @@ impl<'a> TmpFs<'a> {
         file.access.gid = gid;
     }
 
+    pub(crate) const fn set_clock(&mut self, clock: fn() -> Result<Timespec, u32>) {
+        self.clock = clock;
+    }
+
+    pub(crate) fn now(&self) -> Result<Timespec, u32> {
+        (self.clock)()
+    }
+
+    pub(crate) fn apply_times(&mut self, node: TmpNode, times: [TimeUpdate; 2], now: Timespec) {
+        let file = self.inode_mut(node);
+        for (field, update) in file.times.iter_mut().zip(times) {
+            if let Some(value) = update.resolve(now) {
+                *field = value;
+            }
+        }
+        file.times[2] = now;
+    }
+
     pub(crate) fn stat(&self, node: TmpNode) -> Stat {
         let file = self.inode(node);
         let mut stat = Stat::device(DEVICE, file.number, file.access.mode);
         stat.st_uid = file.access.uid;
         stat.st_gid = file.access.gid;
+        [stat.st_atim, stat.st_mtim, stat.st_ctim] = file.times;
         if node.is_directory() {
             stat.st_nlink = if self.attached(node) {
                 2 + self.children(node).filter(|entry| entry.node.is_directory()).count() as u32

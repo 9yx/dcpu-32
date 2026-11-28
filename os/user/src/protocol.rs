@@ -110,6 +110,11 @@ pub(crate) const PREAD_BUFFER: u32 = 69;
 pub(crate) const PWRITE_BUFFER: u32 = 70;
 pub(crate) const PREAD_HEADER: usize = 16;
 pub(crate) const PWRITE_HEADER: usize = 8;
+// Signed seconds (8 bytes) and nanoseconds (4 bytes) per timestamp, atime first.
+// UTIMENSAT appends the pathname and carries flag bits in B[31:16].
+pub(crate) const UTIMENSAT: u32 = 71;
+pub(crate) const FUTIMENS: u32 = 72;
+pub(crate) const TIMES_HEADER: usize = 24;
 const _: () = assert!(dcpu32_os_abi::EXEC_ARG_MAX <= dcpu32_os_abi::IO_BUFFER_MAX);
 pub(crate) const AT_PATH_HEADER: usize = 8;
 pub(crate) const AT_PAIR_HEADER: usize = 12;

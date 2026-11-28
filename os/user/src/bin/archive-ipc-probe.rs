@@ -7,7 +7,7 @@ use dcpu32_user::{
     ninep::{Client, Fid, SetAttributes, Walk},
     receive, reply,
     server::Server,
-    stat::{S_IFLNK, S_IFMT, S_IFREG},
+    stat::{TimeUpdate, Timespec, S_IFLNK, S_IFMT, S_IFREG},
     AT_REMOVEDIR, EACCES, EBADF, EEXIST, EFBIG, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, EPERM,
     O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
@@ -162,6 +162,12 @@ fn write_tmp(client: &mut Connection<'_>, root: Fid) {
 }
 
 fn tmp_metadata(client: &mut Connection<'_>, root: Fid) {
+    // This session's user may write the 0777 export root owned by UID 0.
+    let attrs = SetAttributes { times: [TimeUpdate::Now; 2], ..SetAttributes::default() };
+    client.setattr(root, attrs).unwrap();
+    let explicit = TimeUpdate::Explicit(Timespec::new(1, 0));
+    let attrs = SetAttributes { times: [explicit, TimeUpdate::Omit], ..SetAttributes::default() };
+    assert_eq!(client.setattr(root, attrs), Err(EPERM));
     client.mkdir(root, b"a", 0o700, 100).unwrap();
     let b = client.mkdir(root, b"b", 0o700, 100).unwrap();
     let left = walked(client, root, &[b"a"]);
@@ -229,6 +235,19 @@ fn tmp_metadata(client: &mut Connection<'_>, root: Fid) {
     client.setattr(file.fid, attrs).unwrap();
     assert_eq!(client.getattr(current, 4).unwrap().1.st_size, 0);
     assert_eq!(client.read(alias, 0, &mut bytes), Ok(0));
+
+    let atime = Timespec::new(-7, 123_456_789);
+    let times = [TimeUpdate::Explicit(atime), TimeUpdate::Now];
+    client.setattr(file.fid, SetAttributes { times, ..SetAttributes::default() }).unwrap();
+    let (_, updated) = client.getattr(current, 4).unwrap();
+    assert_eq!(updated.st_atim, atime);
+    assert_eq!(updated.st_mtim, updated.st_ctim);
+    let invalid = TimeUpdate::Explicit(Timespec::new(1, -1));
+    let attrs = SetAttributes { mode: Some(0o600), times: [invalid, TimeUpdate::Omit], ..SetAttributes::default() };
+    assert_eq!(client.setattr(file.fid, attrs), Err(EINVAL));
+    let attrs = SetAttributes { size: Some(u64::MAX), times, ctime: true, ..SetAttributes::default() };
+    assert_eq!(client.setattr(file.fid, attrs), Err(EFBIG));
+    assert_eq!(client.getattr(current, 4).unwrap().1, updated);
 
     for fid in [current, victim.fid, alias.fid, file.fid, held, left, right] {
         client.clunk(fid).unwrap();

@@ -3,6 +3,7 @@
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller,
     receive_event_with_uart, reply, reply_with_signal, reply_with_uids, server::Server, signal::SIGPIPE,
+    time::{clock_gettime, CLOCK_REALTIME},
     terminal_access, terminal_foreground, terminal_readiness, terminal_signal, Message, ServerEvent, EPIPE,
 };
 
@@ -30,6 +31,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_access(terminal_access, terminal_readiness)
         .with_tmpfs(tmpfs)
+        .with_clock(|| clock_gettime(CLOCK_REALTIME))
 }
 
 fn reply_to_client(caller: u32, words: Message) -> bool {

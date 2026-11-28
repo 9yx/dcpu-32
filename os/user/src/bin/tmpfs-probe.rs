@@ -705,12 +705,79 @@ fn check_set_id_bits() {
     unlink(b"mode-check").unwrap();
 }
 
+fn check_file_times(root: i32) {
+    use dcpu32_user::{
+        fchmod, futimens, lstat, setuid, symlinkat, utimensat, EACCES,
+        stat::{Timespec, UTIME_NOW, UTIME_OMIT},
+        time::{clock_settime, CLOCK_REALTIME},
+    };
+    const EINVAL: u32 = 22;
+    const EROFS: u32 = 30;
+    let now = Timespec::new(1_700_000_123, 456_789_000);
+    clock_settime(CLOCK_REALTIME, now).unwrap();
+    let file = openat(root, b"timed", O_RDWR | O_CREAT | O_EXCL, 0o666).unwrap();
+    let private = openat(root, b"timed-private", O_RDWR | O_CREAT | O_EXCL, 0o600).unwrap();
+    fchmod(file, 0o666).unwrap();
+    let explicit = [Timespec::new(-13, 456_789_123), Timespec::new(4_400_000_123, 123)];
+    let omit = Timespec::new(i64::MIN, UTIME_OMIT);
+    let keep = Some([omit; 2]);
+    let update_now = Timespec::new(i64::MAX, UTIME_NOW);
+
+    assert_eq!(futimens(-1, None), Err(EBADF));
+    assert_eq!(utimensat(root, b"absent", keep, 0), Err(ENOENT));
+    assert_eq!(utimensat(-1, b"/", None, 0), Err(EROFS));
+    assert_eq!(utimensat(-1, b"/", keep, 0), Ok(()));
+    assert_eq!(utimensat(root, b"timed", None, AT_SYMLINK_FOLLOW), Err(EINVAL));
+    futimens(file, Some(explicit)).unwrap();
+    let before = fstat(file).unwrap();
+    assert_eq!([before.st_atim, before.st_mtim, before.st_ctim], [explicit[0], explicit[1], now]);
+    assert_eq!(
+        futimens(file, Some([Timespec::new(4, 0), Timespec::new(2, 1_000_000_000)])), Err(EINVAL),
+    );
+    assert_eq!(fstat(file), Ok(before));
+
+    symlinkat(b"timed", root, b"timed-link").unwrap();
+    utimensat(root, b"timed-link", Some([explicit[0], omit]), AT_SYMLINK_NOFOLLOW).unwrap();
+    assert_eq!(lstat(b"timed-link").unwrap().st_atim, explicit[0]);
+    assert_eq!(fstat(file), Ok(before));
+    utimensat(root, b"timed-link", Some([omit, update_now]), 0).unwrap();
+    assert_eq!(fstat(file).unwrap().st_mtim, now);
+
+    let later = Timespec::new(now.tv_sec + 1, 0);
+    clock_settime(CLOCK_REALTIME, later).unwrap();
+    futimens(file, keep).unwrap();
+    assert_eq!(fstat(file).unwrap().st_ctim, now);
+
+    let child = fork().unwrap();
+    if child == 0 {
+        setuid(1234).unwrap();
+        assert_eq!(futimens(file, Some(explicit)), Err(EPERM));
+        assert_eq!(futimens(file, Some([update_now, omit])), Err(EPERM));
+        assert_eq!(futimens(private, None), Err(EACCES));
+        assert_eq!(futimens(private, keep), Ok(()));
+        futimens(file, None).unwrap();
+        let info = fstat(file).unwrap();
+        assert_eq!([info.st_atim, info.st_mtim, info.st_ctim], [later; 3]);
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(private).unwrap();
+    unlinkat(root, b"timed-private", 0).unwrap();
+    unlinkat(root, b"timed-link", 0).unwrap();
+    unlinkat(root, b"timed", 0).unwrap();
+    futimens(file, Some(explicit)).unwrap();
+    let info = fstat(file).unwrap();
+    assert_eq!((info.st_nlink, info.st_mtim, info.st_ctim), (0, explicit[1], later));
+    close(file).unwrap();
+}
+
 fn run() -> i32 {
     const WRITE_FILE_BUFFER: u32 = 32;
     check_mount();
     let dir = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(fchdir(dir), Ok(()));
     assert_eq!(getcwd(&mut [0; 5]).unwrap(), b"/tmp");
+    check_file_times(dir);
     check_at(dir);
     check_symlinks(dir);
     check_permissions(dir);

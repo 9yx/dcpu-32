@@ -1,6 +1,6 @@
 use crate::{protocol::*, EIO};
 #[cfg(target_arch = "dcpu32")]
-use crate::transport::{call, call_words};
+use crate::{stat::{Timespec, UTIME_NOW}, transport::{call, call_words}};
 #[cfg(target_arch = "dcpu32")]
 use dcpu32_os_abi::signal::RESTART_DEFERRED;
 
@@ -365,6 +365,33 @@ pub fn fchmod(fd: i32, mode: u32) -> Result<(), u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn fchmodat(dirfd: i32, path: &[u8], mode: u32, flags: u32) -> Result<(), u32> {
     path_at(CHMODAT, dirfd, path, mode, flags).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn futimens(fd: i32, times: Option<[Timespec; 2]>) -> Result<(), u32> {
+    send_file_times(FUTIMENS, fd, b"", times)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn utimensat(dirfd: i32, path: &[u8], times: Option<[Timespec; 2]>, flags: u32) -> Result<(), u32> {
+    if flags & !crate::AT_SYMLINK_NOFOLLOW != 0 {
+        return Err(crate::EINVAL);
+    }
+    check_path(path)?;
+    send_file_times(UTIMENSAT | (flags << 16), dirfd, path, times)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn send_file_times(op: u32, fd: i32, path: &[u8], times: Option<[Timespec; 2]>) -> Result<(), u32> {
+    let mut request = [0; TIMES_HEADER + PATH_MAX - 1];
+    let times = times.unwrap_or([Timespec::new(0, UTIME_NOW); 2]);
+    for (wire, time) in request[..TIMES_HEADER].chunks_exact_mut(12).zip(times) {
+        wire[..8].copy_from_slice(&time.tv_sec.to_le_bytes());
+        wire[8..].copy_from_slice(&time.tv_nsec.to_le_bytes());
+    }
+    let total = TIMES_HEADER + path.len();
+    request[TIMES_HEADER..total].copy_from_slice(path);
+    crate::transport::call_read_buffer(op, fd as u32, &request[..total]).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]

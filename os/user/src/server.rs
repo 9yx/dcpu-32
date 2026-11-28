@@ -8,7 +8,7 @@ use crate::{
     pathname::{self, AbsolutePath, FinalLink, Pathname, Resolved, SearchBase, WorkingDirectory},
     pipe::End,
     protocol::*,
-    stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
+    stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW, TOSTOP},
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
@@ -130,6 +130,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_tmpfs(mut self, ram: &'a mut [u8]) -> Self {
         self.fs.set_tmpfs(ram);
+        self
+    }
+
+    pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {
+        self.fs.set_clock(clock);
         self
     }
 
@@ -479,6 +484,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             {
                 self.operate_at(caller, header, fd as i32, hi as usize)
             }
+            FUTIMENS | UTIMENSAT => self.file_times(caller, header, fd, hi as usize).map(|()| 0),
             op @ (RENAME | LINK | RENAMEAT | LINKAT | SYMLINKAT) if header == op => {
                 self.mutate_paths(caller, op, fd as usize, hi as usize).map(|()| 0)
             }
@@ -759,6 +765,40 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             _ => Err(EINVAL),
         }
+    }
+
+    fn file_times(&mut self, caller: u32, header: u32, fd: u32, length: usize) -> Result<(), u32> {
+        let op = header & 0xffff;
+        let flags = header >> 16;
+        if length < TIMES_HEADER || flags & !AT_SYMLINK_NOFOLLOW != 0
+            || (op == FUTIMENS && (length != TIMES_HEADER || flags != 0))
+        {
+            return Err(EINVAL);
+        }
+        let mut message = [0; TIMES_HEADER + PATH_MAX - 1];
+        let input = message.get_mut(..length).ok_or(ENAMETOOLONG)?;
+        (self.copy_input)(caller, input)?;
+        let (times, path) = input.split_at(TIMES_HEADER);
+        let mut updates = [TimeUpdate::Omit; 2];
+        for (update, wire) in updates.iter_mut().zip(times.chunks_exact(12)) {
+            let seconds = i64::from_le_bytes(wire[..8].try_into().unwrap());
+            let nanoseconds = i32::from_le_bytes(wire[8..].try_into().unwrap());
+            *update = TimeUpdate::from_timespec(Timespec::new(seconds, nanoseconds))?;
+        }
+        let node = if op == FUTIMENS {
+            self.filesystem_node(fd)?
+        } else {
+            if path.is_empty() {
+                return Err(ENOENT);
+            }
+            if path.contains(&0) {
+                return Err(EINVAL);
+            }
+            let base = self.path_base(fd as i32, path.starts_with(b"/"))?;
+            let policy = if flags == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
+            pathname::lookup(self.fs, &base, self.credentials.effective(), path, policy)?.existing()?
+        };
+        self.fs.set_times(node, self.credentials, updates)
     }
 
     fn mutate_paths(&mut self, caller: u32, op: u32, first: usize, total: usize) -> Result<(), u32> {

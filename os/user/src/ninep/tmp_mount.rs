@@ -185,7 +185,7 @@ impl ArchiveMount<'_> {
                     mode: slot.is_directory().then_some(access.mode),
                     uid: Some(access.uid),
                     gid: Some(access.gid),
-                    size: None,
+                    ..SetAttributes::default()
                 };
                 self.client.setattr(anchor, attrs)?;
                 *self.tmp.as_mut().ok_or(EIO)?.entry(slot) = Some(InodeFids { anchor, qid, io });
@@ -352,6 +352,12 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
         let anchor = self.fids(node)?.anchor;
         self.client.setattr(anchor, SetAttributes { uid: Some(uid), gid: Some(gid), ..SetAttributes::default() })
+    }
+
+    fn set_times(&mut self, node: TmpNode, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
+        let anchor = self.fids(node)?.anchor;
+        self.client.setattr(anchor, SetAttributes { times, ..SetAttributes::default() })
     }
 
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32> {

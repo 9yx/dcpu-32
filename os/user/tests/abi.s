@@ -558,6 +558,37 @@ _start:
     SET X, ZERO
     CALL fchmodat
     BNE A, ZERO, fail
+    LI A, -34
+    STW A, [SP+200]
+    LI A, -1
+    STW A, [SP+204]
+    LI A, 567891234
+    STW A, [SP+208]
+    LI B, 0x3ffffffe ; UTIME_OMIT
+    STW B, [SP+224]
+    LI A, 4
+    ADDI B, SP, 200
+    CALL futimens
+    BNE A, ZERO, fail
+    LI A, 4
+    ADDI B, SP, 80
+    CALL fstat
+    BNE A, ZERO, fail
+    LDW A, [SP+136]
+    LI B, -34
+    BNE A, B, fail
+    LDW A, [SP+140]
+    LI B, -1
+    BNE A, B, fail
+    LDW A, [SP+144]
+    LI B, 567891234
+    BNE A, B, fail
+    LI A, 3
+    LA B, relative_file
+    SET C, ZERO
+    SET X, ZERO
+    CALL utimensat
+    BNE A, ZERO, fail
     LI A, 4
     ADDI B, SP, 80
     CALL fstat
