@@ -73,8 +73,8 @@ impl Kernel {
             return Err(EINVAL);
         }
         let slot = self.process_id_slot(pid)?;
-        let caller = self.tasks[self.current];
-        let target = self.tasks[slot];
+        let caller = &self.tasks[self.current];
+        let target = &self.tasks[slot];
         if slot != self.current {
             if target.parent != caller.pid {
                 return Err(ESRCH);
@@ -92,19 +92,21 @@ impl Kernel {
         {
             return Err(EPERM);
         }
+        let parent = target.parent;
         self.tasks[slot].membership.group = group;
-        self.check_waiting_parent(target.parent);
+        self.check_waiting_parent(parent);
         Ok(0)
     }
 
     fn create_session(&mut self) -> Result<u32, u32> {
-        let task = self.tasks[self.current];
-        if self.group_members(task.pid).next().is_some() {
+        let pid = self.tasks[self.current].pid;
+        let parent = self.tasks[self.current].parent;
+        if self.group_members(pid).next().is_some() {
             return Err(EPERM);
         }
-        self.tasks[self.current].membership = Membership::new(task.pid);
-        self.check_waiting_parent(task.parent);
-        Ok(task.pid)
+        self.tasks[self.current].membership = Membership::new(pid);
+        self.check_waiting_parent(parent);
+        Ok(pid)
     }
 
     pub(super) fn process_call(&mut self, op: u32, pid: u32, group: u32) {
@@ -128,7 +130,7 @@ impl Kernel {
             self.tasks[parent].error(EINVAL);
             return;
         }
-        let task = self.tasks[parent];
+        let task = &self.tasks[parent];
         let want = WaitTarget::new(pid, task.membership.group);
         let mut children = false;
         for (slot, child) in self.tasks.iter().enumerate() {

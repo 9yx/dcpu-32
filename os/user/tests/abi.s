@@ -24,6 +24,13 @@ _start:
     CALL setsid
     LI B, -1
     BNE A, B, fail
+    LI A, 10 ; SIGUSR1
+    LI B, 1 ; SIG_IGN
+    CALL signal
+    BNE A, ZERO, fail
+    LI A, 10
+    CALL raise
+    BNE A, ZERO, fail
     CALL getuid
     BNE A, ZERO, fail
     CALL getegid

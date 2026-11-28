@@ -3,6 +3,10 @@
 
 use core::ptr::addr_of_mut;
 use dcpu32_os_abi::WNOHANG;
+use dcpu32_user::signal::{
+    raise, sigaction, signal_bit, sigpending, sigprocmask, SigAction, SIGKILL, SIGUSR1,
+    SIGUSR2, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
+};
 use dcpu32_user::{
     close, exit, fork, getpgid, getpgrp, getpid, getppid, getsid, open, pipe, read, setpgid,
     setsid, waitpid, write, EBADF, EPERM, ESRCH, O_RDONLY,
@@ -11,6 +15,62 @@ use dcpu32_user::{
 dcpu32_user::entry!(run);
 
 static mut PRIVATE: u32 = 0;
+static mut DELIVERIES: u32 = 0;
+static mut HANDLER_CHILD: i32 = -1;
+
+extern "C" fn count_signal(number: i32) {
+    assert_eq!(number, SIGUSR1);
+    let visits = addr_of_mut!(DELIVERIES);
+    let count = unsafe { visits.read_volatile() };
+    unsafe { visits.write_volatile(count + 1) };
+    if count == 0 {
+        let bit = signal_bit(number).unwrap();
+        assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(bit));
+        raise(number).unwrap();
+        assert_eq!(sigpending(), Ok(bit));
+    }
+}
+
+extern "C" fn fork_in_handler(number: i32) {
+    assert_eq!(number, SIGUSR2);
+    let pid = fork().unwrap();
+    unsafe { addr_of_mut!(HANDLER_CHILD).write_volatile(pid) };
+}
+
+fn check_signals() {
+    const EINVAL: u32 = 22;
+    let bit = signal_bit(SIGUSR1).unwrap();
+    assert!(sigaction(SIGUSR1, Some(SigAction::handler(count_signal, 0, 0))).unwrap().is_default());
+    assert_eq!(sigprocmask(SIG_BLOCK, Some(bit)), Ok(0));
+    raise(SIGUSR1).unwrap();
+    raise(SIGUSR1).unwrap();
+    assert_eq!(sigpending(), Ok(bit));
+    assert_eq!(unsafe { addr_of_mut!(DELIVERIES).read_volatile() }, 0);
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(bit));
+        assert_eq!(sigpending(), Ok(0));
+        exit(33);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 33 << 8)));
+    assert_eq!(sigprocmask(SIG_UNBLOCK, Some(bit)), Ok(bit));
+    assert_eq!(unsafe { addr_of_mut!(DELIVERIES).read_volatile() }, 2);
+    assert_eq!(sigpending(), Ok(0));
+    assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(0));
+    assert_eq!(sigaction(SIGKILL, Some(SigAction::IGNORE)).err(), Some(EINVAL));
+
+    sigaction(SIGUSR2, Some(SigAction::handler(fork_in_handler, 0, 0))).unwrap();
+    raise(SIGUSR2).unwrap();
+    let child = unsafe { addr_of_mut!(HANDLER_CHILD).read_volatile() };
+    assert!(child >= 0);
+    assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(0));
+    if child == 0 {
+        assert_eq!(getppid(), Ok(1));
+        raise(SIGKILL).unwrap();
+        exit(99);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, SIGKILL)));
+}
 
 fn check_groups() {
     const ECHILD: u32 = 10;
@@ -92,6 +152,7 @@ fn run() -> i32 {
     assert_eq!(waitpid(-1, 0), Ok((second, 11)));
     assert_eq!(waitpid(-1, WNOHANG), Err(ECHILD));
     check_groups();
+    check_signals();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))
 }

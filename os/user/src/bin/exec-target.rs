@@ -3,6 +3,9 @@
 
 use core::{ffi::CStr, panic::PanicInfo, ptr::addr_of_mut};
 use dcpu32_guest::{Args, StartBlock};
+use dcpu32_user::signal::{
+    sigaction, signal_bit, sigpending, sigprocmask, SigAction, SIGUSR1, SIGUSR2, SIG_SETMASK,
+};
 use dcpu32_user::{
     exit, fcntl, fexecve, fstat, getcwd, getegid, geteuid, getgid, getgroups, getpid, getuid, read,
     setegid, seteuid, write, EBADF, EPERM, FD_CLOEXEC, FD_CLOFORK, F_GETFD, F_SETFD,
@@ -23,6 +26,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
         _ => panic!(),
     };
     assert_eq!(getpid(), Ok(3));
+    assert!(sigaction(SIGUSR2, None).unwrap().is_ignored());
     assert_eq!((getuid(), geteuid(), getgid(), getegid()), (Ok(1001), Ok(uid), Ok(42), Ok(gid)));
     let mut groups = [0; 2];
     assert_eq!(getgroups(&mut groups), Ok(2));
@@ -41,6 +45,12 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     let mut byte = [0];
     assert_eq!(read(4, &mut byte), Err(EBADF));
     if stage == b"STAGE=one" {
+        let bit = signal_bit(SIGUSR1).unwrap();
+        assert!(sigaction(SIGUSR1, None).unwrap().is_default());
+        assert_eq!(sigpending(), Ok(bit));
+        assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(bit));
+        sigaction(SIGUSR1, Some(SigAction::IGNORE)).unwrap();
+        sigprocmask(SIG_SETMASK, Some(0)).unwrap();
         assert_eq!(args.len(), 3);
         assert_eq!(args.get(0), Some(&b"program name"[..]));
         assert_eq!(args.get(1), Some(&b""[..]));
@@ -56,6 +66,8 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     }
 
     assert_eq!(stage, b"STAGE=two");
+    assert!(sigaction(SIGUSR1, None).unwrap().is_ignored());
+    assert_eq!(sigpending(), Ok(0));
     assert_eq!(seteuid(2001), Err(EPERM));
     assert_eq!(setegid(2002), Err(EPERM));
     assert!(unsafe { block.envp.add(1).read() }.is_null());

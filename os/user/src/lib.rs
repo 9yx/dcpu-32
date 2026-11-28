@@ -14,6 +14,8 @@ mod pipe;
 mod protocol;
 pub mod stat;
 pub mod server;
+#[cfg(target_arch = "dcpu32")]
+pub mod signal;
 mod terminal;
 pub mod termios;
 mod tmpfs;

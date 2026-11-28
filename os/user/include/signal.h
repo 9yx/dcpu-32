@@ -1,0 +1,57 @@
+#ifndef _DCPU32_SIGNAL_H
+#define _DCPU32_SIGNAL_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef unsigned int sigset_t;
+typedef int sig_atomic_t;
+
+#define SIGHUP 1
+#define SIGINT 2
+#define SIGQUIT 3
+#define SIGILL 4
+#define SIGTRAP 5
+#define SIGABRT 6
+#define SIGBUS 7
+#define SIGFPE 8
+#define SIGKILL 9
+#define SIGUSR1 10
+#define SIGSEGV 11
+#define SIGUSR2 12
+#define SIGPIPE 13
+#define SIGALRM 14
+#define SIGTERM 15
+
+#define SIG_DFL ((void (*)(int))0)
+#define SIG_IGN ((void (*)(int))1)
+#define SIG_ERR ((void (*)(int))-1)
+#define SIG_BLOCK 0
+#define SIG_UNBLOCK 1
+#define SIG_SETMASK 2
+#define SA_NODEFER 1
+#define SA_RESETHAND 2
+#define SA_RESTART 4
+
+struct sigaction {
+    void (*sa_handler)(int);
+    sigset_t sa_mask;
+    int sa_flags;
+};
+
+int raise(int signal);
+void (*signal(int number, void (*handler)(int)))(int);
+int sigaction(int signal, const struct sigaction *action, struct sigaction *previous);
+int sigprocmask(int how, const sigset_t *set, sigset_t *previous);
+int sigpending(sigset_t *set);
+int sigemptyset(sigset_t *set);
+int sigfillset(sigset_t *set);
+int sigaddset(sigset_t *set, int signal);
+int sigdelset(sigset_t *set, int signal);
+int sigismember(const sigset_t *set, int signal);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

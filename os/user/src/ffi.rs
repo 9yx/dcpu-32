@@ -130,6 +130,110 @@ fn status_result(result: Result<(), u32>) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn raise(number: c_int) -> c_int {
+    status_result(crate::signal::raise(number))
+}
+
+#[no_mangle]
+pub extern "C" fn signal(number: c_int, handler: usize) -> usize {
+    let action = crate::signal::SigAction { handler, mask: 0, flags: crate::signal::SA_RESTART };
+    crate::signal::sigaction(number, Some(action))
+        .map_or_else(|errno| failure(errno as c_int) as usize, |old| old.handler)
+}
+
+/// # Safety
+/// Non-null action and previous pointers address readable and writable actions.
+#[no_mangle]
+pub unsafe extern "C" fn sigaction(
+    number: c_int, action: *const crate::signal::SigAction, previous: *mut crate::signal::SigAction,
+) -> c_int {
+    let action = (!action.is_null()).then(|| unsafe { action.read() });
+    status_result(crate::signal::sigaction(number, action).map(|old| {
+        if !previous.is_null() {
+            unsafe { previous.write(old) };
+        }
+    }))
+}
+
+/// # Safety
+/// Non-null set and previous pointers address readable and writable masks.
+#[no_mangle]
+pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u32, previous: *mut u32) -> c_int {
+    let set = (!set.is_null()).then(|| unsafe { set.read() });
+    status_result(crate::signal::sigprocmask(how as u32, set).map(|old| {
+        if !previous.is_null() {
+            unsafe { previous.write(old) };
+        }
+    }))
+}
+
+/// # Safety
+/// A non-null set points to a writable mask.
+#[no_mangle]
+pub unsafe extern "C" fn sigpending(set: *mut u32) -> c_int {
+    if set.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(crate::signal::sigpending().map(|pending| unsafe { set.write(pending) }))
+}
+
+/// # Safety
+/// A non-null set points to a writable mask.
+#[no_mangle]
+pub unsafe extern "C" fn sigemptyset(set: *mut u32) -> c_int {
+    if set.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    unsafe { set.write(0) };
+    0
+}
+
+/// # Safety
+/// A non-null set points to a writable mask.
+#[no_mangle]
+pub unsafe extern "C" fn sigfillset(set: *mut u32) -> c_int {
+    if set.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    unsafe { set.write(crate::signal::sigfillset()) };
+    0
+}
+
+/// # Safety
+/// A non-null set points to an initialized writable mask.
+#[no_mangle]
+pub unsafe extern "C" fn sigaddset(set: *mut u32, number: c_int) -> c_int {
+    unsafe { modify_sigset(set, number, |set, bit| set | bit) }
+}
+
+/// # Safety
+/// A non-null set points to an initialized writable mask.
+#[no_mangle]
+pub unsafe extern "C" fn sigdelset(set: *mut u32, number: c_int) -> c_int {
+    unsafe { modify_sigset(set, number, |set, bit| set & !bit) }
+}
+
+unsafe fn modify_sigset(set: *mut u32, number: c_int, modify: impl FnOnce(u32, u32) -> u32) -> c_int {
+    if set.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let Some(bit) = crate::signal::signal_bit(number) else { return failure(EINVAL as c_int) as c_int; };
+    unsafe { set.write(modify(set.read(), bit)) };
+    0
+}
+
+/// # Safety
+/// A non-null set points to an initialized readable mask.
+#[no_mangle]
+pub unsafe extern "C" fn sigismember(set: *const u32, number: c_int) -> c_int {
+    if set.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let Some(bit) = crate::signal::signal_bit(number) else { return failure(EINVAL as c_int) as c_int; };
+    c_int::from((unsafe { set.read() } & bit) != 0)
+}
+
+#[no_mangle]
 pub extern "C" fn getuid() -> u32 {
     id_result(crate::getuid())
 }

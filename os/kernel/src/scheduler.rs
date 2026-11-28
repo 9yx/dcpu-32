@@ -2,6 +2,7 @@
 //! A pending call occupies its caller's saved registers until the receiver
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
+use dcpu32_os_abi::signal::{SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGRETURN};
 use dcpu32_os_abi::{
     task_slot, BootTask, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER,
     DEFER_REPLY, EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS,
@@ -9,7 +10,9 @@ use dcpu32_os_abi::{
 };
 
 mod process;
+mod signal;
 use process::{Membership, WaitTarget};
+use signal::Signals;
 
 #[cfg(test)]
 const CLIENT: usize = 0;
@@ -84,6 +87,7 @@ struct Task {
     parent: u32,
     membership: Membership,
     executed: bool,
+    signals: Signals,
 }
 
 impl Task {
@@ -94,6 +98,7 @@ impl Task {
         parent: 0,
         membership: Membership::new(0),
         executed: false,
+        signals: Signals::EMPTY,
     };
 
     fn fail(&mut self) {
@@ -192,17 +197,21 @@ impl Kernel {
                 parent: 0,
                 membership: Membership::new(if slot == SERVER { SERVER_PID } else { 1 }),
                 executed: false,
+                signals: Signals::EMPTY,
             };
             task.frame.regs[SP] = sp;
         }
     }
 
     pub fn selected(&mut self) -> *mut Context {
-        if self.tasks[self.current].state == State::Ready {
-            &mut self.tasks[self.current].frame
-        } else {
-            ptr::null_mut()
+        while self.tasks[self.current].state == State::Ready {
+            self.deliver_user_signal();
+            if self.tasks[self.current].state == State::Ready {
+                return &mut self.tasks[self.current].frame;
+            }
+            self.rotate();
         }
+        ptr::null_mut()
     }
 
     pub fn trap(
@@ -384,6 +393,7 @@ impl Kernel {
             state: State::ForkPending,
             membership: self.tasks[parent].membership,
             executed: false,
+            signals: self.tasks[parent].signals.forked(frame.root),
         };
         self.prepared = Some(Prepared::Fork(slot));
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
@@ -481,6 +491,7 @@ impl Kernel {
                 frame.regs[SP] = image.sp;
                 self.tasks[slot].frame = frame;
                 self.tasks[slot].executed = true;
+                self.tasks[slot].signals.exec();
             }
             _ => self.tasks[slot].frame.complete(0, SERVER_PID, words),
         }
@@ -567,6 +578,9 @@ impl Kernel {
             (WAITPID, caller) if caller != SERVER => self.waitpid(frame.regs[A] as i32, frame.regs[B]),
             (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if caller != SERVER => {
                 self.process_call(op, frame.regs[A], frame.regs[B]);
+            }
+            (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGRAISE | SIGRETURN), caller) if caller != SERVER => {
+                self.signal_call(op, frame.regs[A], frame.payload());
             }
             _ => self.tasks[self.current].fail(),
         }

@@ -2,6 +2,7 @@
 #![no_main]
 
 use core::ptr::addr_of_mut;
+use dcpu32_user::signal::{raise, sigaction, signal_bit, sigprocmask, SigAction, SIGUSR1, SIGUSR2, SIG_BLOCK};
 use dcpu32_user::{
     chdir, close, dup2, execve, exit, fchmod, fchown, fcntl, fexecve, fork, fstat, ftruncate, getegid,
     geteuid, lseek, open, open_mode, pipe, read, setegid, setgid, setgroups, setpgid, setuid, unlink, waitpid,
@@ -12,6 +13,7 @@ use dcpu32_user::{
 dcpu32_user::entry!(run);
 
 static mut BEFORE_EXEC: u32 = 0;
+extern "C" fn before_exec_signal(_: i32) {}
 
 fn open_unlinked_program() -> i32 {
     const FEXECVE_OP: u32 = 66;
@@ -91,6 +93,10 @@ fn run() -> i32 {
         assert_eq!(unsafe { marker.read_volatile() }, 29);
         assert_eq!(read(marked, &mut byte), Ok(1));
         assert_eq!(&byte, b"A");
+        sigaction(SIGUSR1, Some(SigAction::handler(before_exec_signal, 0, 0))).unwrap();
+        sigaction(SIGUSR2, Some(SigAction::IGNORE)).unwrap();
+        sigprocmask(SIG_BLOCK, signal_bit(SIGUSR1)).unwrap();
+        raise(SIGUSR1).unwrap();
 
         let _ = execve(
             b"./target-program",

@@ -1,0 +1,40 @@
+//! Signal numbers, modes and trap ABI shared by the kernel and user runtime.
+pub const SIGACTION: u32 = 19;
+pub const SIGMASK: u32 = 20;
+pub const SIGPENDING: u32 = 21;
+pub const SIGRAISE: u32 = 22;
+pub const SIGRETURN: u32 = 23;
+
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+pub const SIGILL: i32 = 4;
+pub const SIGTRAP: i32 = 5;
+pub const SIGABRT: i32 = 6;
+pub const SIGBUS: i32 = 7;
+pub const SIGFPE: i32 = 8;
+pub const SIGKILL: i32 = 9;
+pub const SIGUSR1: i32 = 10;
+pub const SIGSEGV: i32 = 11;
+pub const SIGUSR2: i32 = 12;
+pub const SIGPIPE: i32 = 13;
+pub const SIGALRM: i32 = 14;
+pub const SIGTERM: i32 = 15;
+
+pub const SIG_DFL: u32 = 0;
+pub const SIG_IGN: u32 = 1;
+pub const SIG_QUERY: u32 = u32::MAX;
+pub const SIG_BLOCK: u32 = 0;
+pub const SIG_UNBLOCK: u32 = 1;
+pub const SIG_SETMASK: u32 = 2;
+pub const SA_NODEFER: u32 = 1;
+pub const SA_RESETHAND: u32 = 2;
+pub const SA_RESTART: u32 = 4;
+
+pub const SIGNALS: usize = SIGTERM as usize;
+pub const SIGNAL_MASK: u32 = (1 << SIGNALS) - 1;
+pub const BLOCKABLE_SIGNALS: u32 = SIGNAL_MASK & !(1 << (SIGKILL - 1));
+
+pub const fn signal_bit(signal: i32) -> Option<u32> {
+    if signal >= SIGHUP && signal <= SIGTERM { Some(1 << (signal - 1)) } else { None }
+}

@@ -6,7 +6,7 @@ use dcpu32_os_abi::{
 };
 
 // User pointers used by memory operations stay with the kernel.
-fn invoke(op: u32, endpoint: u32, words: Message) -> dcpu32_guest::Reply {
+pub(crate) fn invoke(op: u32, endpoint: u32, words: Message) -> dcpu32_guest::Reply {
     unsafe { dcpu32_guest::syscall(op, endpoint, words) }
 }
 
