@@ -5,7 +5,7 @@ use core::{ffi::CStr, panic::PanicInfo, ptr::{self, null}};
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::{
     self as os, execve, execvp, ffi, fork, spawn::posix_spawnp, waitpid,
-    E2BIG, EACCES, ENOENT, ENOEXEC,
+    E2BIG, EACCES, ENOENT, ENOEXEC, ENOMEM, O_EXEC,
 };
 
 const EINVAL: u32 = 22;
@@ -27,6 +27,14 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
                 assert_eq!(args.get(3), Some(&b"beyond registers"[..]));
                 assert_eq!(unsafe { CStr::from_ptr(block.envp.read()) }.to_bytes(), b"EXEC_MARK=explicit");
                 os::exit(73);
+            }
+            Some(b"large") => {
+                const DATA: usize = 0x800000;
+                const END: usize = DATA + 448 * 1024;
+                for (address, expected) in [(DATA, 0x52), (END - 1, 0x9a), (END, 0), (END + 8191, 0)] {
+                    assert_eq!(unsafe { (address as *const u8).read_volatile() }, expected);
+                }
+                os::exit(75);
             }
             _ => panic!(),
         }
@@ -79,6 +87,18 @@ fn parent() {
     });
     replace(71, || {
         let _ = execve(b"/bin/sh", &[b"sh", b"-c", b"check 'hello world'"], ENV);
+    });
+    let large_args: &[&[u8]] = &[b"probe", b"large"];
+    assert_eq!(execve(b"/bin/oversized", large_args, &[]), Err(ENOMEM));
+    let oversized = os::open(b"/bin/oversized", O_EXEC).unwrap();
+    assert_eq!(os::fexecve(oversized, large_args, &[]), Err(ENOMEM));
+    os::close(oversized).unwrap();
+    replace(75, || {
+        let _ = execve(b"/bin/large", large_args, &[]);
+    });
+    replace(75, || {
+        let fd = os::open(b"/bin/large", O_EXEC).unwrap();
+        let _ = os::fexecve(fd, large_args, &[]);
     });
     unsafe { c_exec() };
     assert_eq!(os::write(1, b"exec family ok\n"), Ok(15));

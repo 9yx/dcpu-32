@@ -14,7 +14,14 @@ const MAX_STRINGS: usize = 128;
 // The adapter allocates fresh zeroed pages and preserves existing contents
 // when adjacent segments with equal permissions occupy the same page.
 pub(super) trait AddressSpace {
-    fn region(&mut self, va: u32, size: u32, data: &[u8], pte_flags: u32) -> Result<(), u32>;
+    fn region(
+        &mut self,
+        va: u32,
+        size: u32,
+        initialized: u32,
+        pte_flags: u32,
+        read: impl FnMut(u32, &mut [u8]) -> Result<(), u32>,
+    ) -> Result<(), u32>;
 }
 
 fn half(bytes: &[u8], at: usize) -> u16 {
@@ -67,12 +74,23 @@ fn start_block(args: &[u8], output: &mut [u8]) -> Result<usize, u32> {
     Ok(text + used)
 }
 
-pub(super) fn load(file: &[u8], args: &[u8], dest: &mut impl AddressSpace) -> Result<u32, u32> {
+pub(super) fn load(
+    length: u32,
+    mut read: impl FnMut(u32, &mut [u8]) -> Result<(), u32>,
+    args: &[u8],
+    dest: &mut impl AddressSpace,
+) -> Result<u32, u32> {
+    let mut header = [0; 52];
+    let bytes = header.len().min(length as usize);
+    read(0, &mut header[..bytes])?;
     // Keep ELF files out of the command-interpreter fallback in execvp.
-    if !file.starts_with(b"\x7fELF") {
+    if !header[..bytes].starts_with(b"\x7fELF") {
         return Err(ENOEXEC);
     }
-    let h = file.get(..52).ok_or(EINVAL)?;
+    if bytes != header.len() {
+        return Err(EINVAL);
+    }
+    let h = &header;
     if &h[..9] != b"\x7fELF\x01\x01\x01\x00\x00"
         || half(h, 16) != 2
         || half(h, 18) != 0
@@ -90,7 +108,9 @@ pub(super) fn load(file: &[u8], args: &[u8], dest: &mut impl AddressSpace) -> Re
     }
     let start = word(h, 28);
     let end = start.checked_add(u32::from(count) * 32).ok_or(EINVAL)?;
-    let headers = file.get(start as usize..end as usize).ok_or(EINVAL)?;
+    if end > length {
+        return Err(EINVAL);
+    }
     let mut launch = [0u8; 24 + 8 * MAX_STRINGS + EXEC_ARG_MAX];
     let launch_size = start_block(args, &mut launch)?;
     let launch_end = STACK_TOP + (launch_size as u32).next_multiple_of(PAGE);
@@ -98,7 +118,10 @@ pub(super) fn load(file: &[u8], args: &[u8], dest: &mut impl AddressSpace) -> Re
     let mut previous_end: u32 = 0;
     let mut previous_flags = 0;
     let mut entry_found = false;
-    for header in headers.chunks_exact(32) {
+    let mut program_header = [0; 32];
+    for index in 0..u32::from(count) {
+        read(start + index * 32, &mut program_header)?;
+        let header = &program_header;
         match word(header, 0) {
             0 => continue, // PT_NULL
             1 => (),
@@ -121,9 +144,9 @@ pub(super) fn load(file: &[u8], args: &[u8], dest: &mut impl AddressSpace) -> Re
         }
         previous_va = va;
         let file_end = offset.checked_add(file_size).ok_or(EINVAL)?;
-        let data = file
-            .get(offset as usize..file_end as usize)
-            .ok_or(EINVAL)?;
+        if file_end > length {
+            return Err(EINVAL);
+        }
         if size == 0 {
             continue;
         }
@@ -142,13 +165,19 @@ pub(super) fn load(file: &[u8], args: &[u8], dest: &mut impl AddressSpace) -> Re
             entry_found = true;
         }
         let pte_flags = 0x11 | ((flags & 4) >> 1) | ((flags & 2) << 1) | ((flags & 1) << 3);
-        dest.region(va, size, data, pte_flags)?;
+        dest.region(va, size, file_size, pte_flags, |position, bytes| {
+            read(offset + position, bytes)
+        })?;
     }
     if !entry_found {
         return Err(EINVAL);
     }
-    dest.region(STACK_TOP - STACK_SIZE, STACK_SIZE, &[], 0x17)?;
-    dest.region(STACK_TOP, launch_size as u32, &launch[..launch_size], 0x17)?;
+    dest.region(STACK_TOP - STACK_SIZE, STACK_SIZE, 0, 0x17, |_, _| Ok(()))?;
+    dest.region(STACK_TOP, launch_size as u32, launch_size as u32, 0x17, |offset, bytes| {
+        let offset = offset as usize;
+        bytes.copy_from_slice(&launch[offset..offset + bytes.len()]);
+        Ok(())
+    })?;
     Ok(pc)
 }
 

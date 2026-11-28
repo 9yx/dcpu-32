@@ -13,6 +13,22 @@ script = (b'test "$0" = /scripts/check && test "$#" = 1 && '
 foreign = bytearray(Path(probe).read_bytes())
 struct.pack_into("<H", foreign, 18, 3)  # ELF e_machine = EM_386
 
+# Add an initialized segment that crosses the old file ceiling, followed by
+# two zero-filled pages. The probe reads the markers after exec.
+limit = 512 * 1024
+data_bytes = 448 * 1024
+offset = limit - data_bytes
+large = bytearray(Path(probe).read_bytes())
+assert len(large) <= offset
+table, = struct.unpack_from("<I", large, 28)
+count, = struct.unpack_from("<H", large, 44)
+assert table + (count + 1) * 32 <= 4096
+struct.pack_into("<H", large, 44, count + 1)
+struct.pack_into("<8I", large, table + count * 32, 1, offset, 0x800000, 0,
+                 data_bytes, data_bytes + 8192, 6, 4096)
+large.extend(bytes(limit - len(large)))
+large[offset], large[-1] = 0x52, 0x9a
+
 with tempfile.TemporaryDirectory() as tmp:
     volume = Path(tmp) / "exec-search.ustar"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
@@ -24,6 +40,8 @@ with tempfile.TemporaryDirectory() as tmp:
             ("bin/sh", Path(shell).read_bytes(), 0o755),
             ("bin/exec-search-probe", Path(probe).read_bytes(), 0o755),
             ("bin/foreign", foreign, 0o755),
+            ("bin/large", large, 0o755),
+            ("bin/oversized", large + b"x", 0o755),
             ("scripts/foreign", b"exit 99\n", 0o755),
             ("denied/check", b"exit 90\n", 0o644),
             ("scripts/check", script, 0o755),
@@ -35,10 +53,10 @@ with tempfile.TemporaryDirectory() as tmp:
 
     for image in images:
         result = subprocess.run(
-            [emulator, "run", image, "70000000", "--ram-mib", "16", "--disk-ro", str(volume)],
-            capture_output=True, timeout=30,
+            [emulator, "run", image, "110000000", "--ram-mib", "16", "--disk-ro", str(volume)],
+            capture_output=True, timeout=45,
         )
         assert result.returncode == 0, result
         assert result.stdout == b"exec family ok\nconsole: stopped\n", result
         assert b"Halted " in result.stderr, result
-print("POSIX exec family passed with native ELF, PATH, script fallback, ENOEXEC, and C argv/envp")
+print("POSIX exec family passed with 512 KiB ELF, PATH, script fallback, ENOEXEC, and C argv/envp")

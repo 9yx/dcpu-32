@@ -4,7 +4,7 @@
 mod exec;
 
 use crate::scheduler::{BufferCopy, BufferOperation, ExecImage, ExecRequest, VectorCopy};
-use core::{ops::Range, ptr};
+use core::{ops::Range, ptr, slice};
 use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_VECTOR_MAX, MAX_TASKS};
 
 const PAGE: u32 = 4096;
@@ -20,8 +20,6 @@ const ASID_LIMIT: u32 = PAGE * (1 << 16);
 pub struct ForkMemory {
     lower: u32,
     limit: u32,
-    // Kernel-owned staging area in BSS, reused by the single supervisor.
-    image: [u8; EXEC_IMAGE_MAX],
 }
 
 impl ForkMemory {
@@ -29,7 +27,6 @@ impl ForkMemory {
         Self {
             lower: 0,
             limit: 0,
-            image: [0; EXEC_IMAGE_MAX],
         }
     }
 
@@ -144,10 +141,9 @@ impl ForkMemory {
         } else {
             first
         };
-        let file = self
-            .image
-            .get_mut(..request.image_len as usize)
-            .ok_or(ENOMEM)?;
+        if request.image_len as usize > EXEC_IMAGE_MAX {
+            return Err(ENOMEM);
+        }
         let mut arg_bytes = [0; EXEC_ARG_MAX];
         let args = arg_bytes
             .get_mut(..request.args_len as usize)
@@ -156,15 +152,26 @@ impl ForkMemory {
             base,
             limit: self.limit,
         };
-        ram.copy_user(request.server_root, request.image, file)?;
-        ram.copy_user(request.server_root, request.args, args)?;
+        // Only the boot POSIX service can submit EXEC_CALLER. Its root,
+        // tables and readable frames must all be below the dynamic arenas.
+        // No task runs while this source is being read.
+        let source = Ram { base, limit: self.lower };
+        source.validate_read(request.server_root, request.image, request.image_len)?;
+        source.copy_user(request.server_root, request.args, args)?;
         let mut target = Destination {
             ram,
             root: arena.start,
             free: arena,
         };
         target.zero_page()?;
-        let pc = exec::load(file, args, &mut target)?;
+        let pc = exec::load(
+            request.image_len,
+            |offset, output| source.copy_user(
+                request.server_root, request.image.checked_add(offset).ok_or(EFAULT)?, output,
+            ),
+            args,
+            &mut target,
+        )?;
         Ok(ExecImage {
             root: target.root,
             pc,
@@ -363,6 +370,22 @@ impl Ram {
         })
     }
 
+    fn validate_read(&self, root: u32, va: u32, len: u32) -> Result<(), u32> {
+        let root = self.frame(root)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let last = va.checked_add(len - 1).ok_or(EFAULT)? & FRAME;
+        let mut page = va & FRAME;
+        loop {
+            self.user_frame(root, page, false)?;
+            if page == last {
+                return Ok(());
+            }
+            page += PAGE;
+        }
+    }
+
     fn copy_user(&self, root: u32, mut va: u32, mut output: &mut [u8]) -> Result<(), u32> {
         let root = self.frame(root)?;
         if !output.is_empty() {
@@ -429,16 +452,23 @@ impl exec::AddressSpace for Destination {
         &mut self,
         mut va: u32,
         mut size: u32,
-        mut data: &[u8],
+        initialized: u32,
         flags: u32,
+        mut read: impl FnMut(u32, &mut [u8]) -> Result<(), u32>,
     ) -> Result<(), u32> {
+        let mut copied = 0;
         while size > 0 {
             let offset = va & !FRAME;
             let pa = self.map(va, flags)? + offset;
             let chunk = size.min(PAGE - offset);
-            let n = data.len().min(chunk as usize);
-            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), self.ram.word(pa).cast::<u8>(), n) };
-            data = &data[n..];
+            let n = (initialized - copied).min(chunk);
+            if n != 0 {
+                // The frame is private to the destination arena. File reads
+                // use validated boot frames and launch data is on the kernel stack.
+                let bytes = unsafe { slice::from_raw_parts_mut(self.ram.word(pa).cast::<u8>(), n as usize) };
+                read(copied, bytes)?;
+                copied += n;
+            }
             va += chunk;
             size -= chunk;
         }
@@ -583,7 +613,10 @@ mod tests {
     fn exec_rejects_invalid_profile_entry_ranges_permissions_and_reservations() {
         struct Sink;
         impl exec::AddressSpace for Sink {
-            fn region(&mut self, _: u32, _: u32, _: &[u8], _: u32) -> Result<(), u32> {
+            fn region(
+                &mut self, _: u32, _: u32, _: u32, _: u32,
+                _: impl FnMut(u32, &mut [u8]) -> Result<(), u32>,
+            ) -> Result<(), u32> {
                 Ok(())
             }
         }
@@ -613,7 +646,16 @@ mod tests {
             let mut file = program();
             file[field..field + 4].copy_from_slice(&value.to_le_bytes());
             assert_eq!(
-                exec::load(&file, &[0; 4], &mut Sink),
+                exec::load(
+                    file.len() as u32,
+                    |offset, bytes| {
+                        let offset = offset as usize;
+                        bytes.copy_from_slice(&file[offset..offset + bytes.len()]);
+                        Ok(())
+                    },
+                    &[0; 4],
+                    &mut Sink,
+                ),
                 Err(if field == 0 { exec::ENOEXEC } else { EINVAL }),
                 "field {field}, value {value:x}"
             );
@@ -689,6 +731,11 @@ mod tests {
             unsafe { memory.prepare_exec_in(base, req) }.unwrap().root,
             first.root
         );
+        // The service cannot submit sources from the destination bank.
+        let destination = memory.arena(req.slot, 0).unwrap().start;
+        words[(2 * ENTRIES + 2) as usize] = destination | 0x13;
+        assert_eq!(unsafe { memory.prepare_exec_in(base, req) }, Err(EFAULT));
+
         // A server MMIO mapping or an execute-only page is never a readable file buffer.
         words[(2 * ENTRIES + 2) as usize] = 0xffff_2000 | 0x17;
         assert_eq!(unsafe { memory.prepare_exec_in(base, req) }, Err(EFAULT));

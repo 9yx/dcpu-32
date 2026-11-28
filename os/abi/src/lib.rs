@@ -78,7 +78,7 @@ pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;
 pub const WCONTINUED: u32 = 4;
 pub const EXEC_ARG_MAX: usize = 4096;
-pub const EXEC_IMAGE_MAX: usize = 128 * 1024;
+pub const EXEC_IMAGE_MAX: usize = 512 * 1024;
 
 /// Boot PIDs are one-based. Each reuse adds MAX_TASKS, preserving the slot.
 /// Access checks must compare the complete PID against the current owner.
