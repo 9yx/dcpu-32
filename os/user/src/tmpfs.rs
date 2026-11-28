@@ -3,7 +3,7 @@
 use crate::{
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
-    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
+    stat::{Stat, SET_ID, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
     EFBIG, EINVAL, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY,
 };
 
@@ -259,12 +259,14 @@ impl<'a> TmpFs<'a> {
 
     pub(crate) fn chmod(&mut self, node: TmpNode, mode: u32) {
         let file = self.inode_mut(node);
-        let mask = if node.is_directory() { 0o1777 } else { 0o777 };
-        file.access.mode = (file.access.mode & S_IFMT) | (mode & mask);
+        file.access.mode = (file.access.mode & S_IFMT) | mode;
     }
 
     pub(crate) fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) {
         let file = self.inode_mut(node);
+        if !node.is_directory() || file.access.uid != uid || file.access.gid != gid {
+            file.access.mode &= !SET_ID;
+        }
         file.access.uid = uid;
         file.access.gid = gid;
     }
@@ -323,6 +325,7 @@ impl<'a> TmpFs<'a> {
         let base = node.0 * FILE_BYTES;
         self.ram[base + file.size.min(length)..base + length].fill(0);
         file.size = length;
+        file.access.mode &= !SET_ID;
         Ok(())
     }
 
@@ -353,6 +356,7 @@ impl<'a> TmpFs<'a> {
         self.ram[base + file.size.min(start)..base + start].fill(0);
         self.ram[base + start..base + end].copy_from_slice(&bytes[..count]);
         file.size = file.size.max(end);
+        file.access.mode &= !SET_ID;
         Ok((count, end as u64))
     }
 

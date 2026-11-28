@@ -90,6 +90,7 @@ int check_ownership(int fd, int dir, const char *path, uid_t uid, gid_t gid) {
            fchown(fd, (uid_t)-1, gid) == 0 &&
            fchownat(dir, path, uid, gid, AT_SYMLINK_NOFOLLOW) == 0;
 }
+_Static_assert(S_ISUID == 04000 && S_ISGID == 02000, "set-ID mode ABI");
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");

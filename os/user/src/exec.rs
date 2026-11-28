@@ -1,7 +1,7 @@
 //! Staging for execve. Only the trusted server passes pointers to the kernel.
 //! Clients send path and arguments as independent inline IPC chunks.
 use crate::{
-    archive::BlockDevice, credentials::{Credentials, EXECUTE}, filesystem::{FileSystem, Node},
+    archive::BlockDevice, credentials::{Credentials, FileAccess, EXECUTE}, filesystem::{FileSystem, Node},
     E2BIG, EINVAL, EIO, EISDIR, ENOEXEC,
 };
 use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX};
@@ -92,7 +92,7 @@ impl ExecTransfer {
         Ok(())
     }
 
-    /// A true result means prepare succeeded and the reply can commit exec.
+    /// Returns the image's identity only after preparation succeeds.
     pub(crate) fn append<D: BlockDevice>(
         &mut self,
         offset: usize,
@@ -101,7 +101,7 @@ impl ExecTransfer {
         credentials: &Credentials,
         image: &mut [u8],
         prepare: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
-    ) -> Result<bool, u32> {
+    ) -> Result<Option<FileAccess>, u32> {
         let file = self.file.ok_or(EINVAL)?;
         if offset != self.received || chunk.len() > self.size - self.received {
             return Err(EINVAL);
@@ -110,7 +110,7 @@ impl ExecTransfer {
         self.bytes[offset..end].copy_from_slice(chunk);
         self.received = end;
         if end != self.size {
-            return Ok(false);
+            return Ok(None);
         }
         let args = &self.bytes[..end];
         let argc = u16::from_le_bytes([args[0], args[1]]) as usize;
@@ -124,13 +124,13 @@ impl ExecTransfer {
             return Err(EINVAL);
         }
         fs.require_access(credentials.effective(), file, EXECUTE)?;
-        let size = fs.stat(file).st_size as usize;
-        let elf = image.get_mut(..size).ok_or(ENOEXEC)?;
+        let stat = fs.stat(file);
+        let elf = image.get_mut(..stat.st_size as usize).ok_or(ENOEXEC)?;
         if fs.read(file, 0, elf)? != elf.len() {
             return Err(EIO);
         }
         prepare(elf, args)?;
-        Ok(true)
+        Ok(Some(FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid }))
     }
 }
 

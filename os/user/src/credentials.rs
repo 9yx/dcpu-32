@@ -1,5 +1,8 @@
 //! Process identity and POSIX mode-bit decisions, independent of IPC.
-use crate::{stat::{S_IFDIR, S_IFMT, S_ISVTX}, EACCES, EINVAL, EPERM, NGROUPS_MAX};
+use crate::{
+    stat::{S_IFDIR, S_IFMT, S_IFREG, S_ISGID, S_ISUID, S_ISVTX},
+    EACCES, EINVAL, EPERM, NGROUPS_MAX,
+};
 
 pub(crate) const EXECUTE: u32 = 1;
 pub(crate) const WRITE: u32 = 2;
@@ -73,7 +76,15 @@ impl Credentials {
         self.group.set(id, effective_only, privileged)
     }
 
-    pub(crate) fn after_exec(&mut self) {
+    pub(crate) fn after_exec(&mut self, file: FileAccess) {
+        if file.mode & S_IFMT == S_IFREG {
+            if file.mode & S_ISUID != 0 {
+                self.user.effective = file.uid;
+            }
+            if file.mode & S_ISGID != 0 {
+                self.group.effective = file.gid;
+            }
+        }
         self.user.saved = self.user.effective;
         self.group.saved = self.group.effective;
     }
@@ -125,10 +136,29 @@ impl Credentials {
         Ok((new_uid, new_gid))
     }
 
-    pub(crate) fn creation_access(&self, mode: u32, directory: bool) -> FileAccess {
+    pub(crate) fn change_mode(&self, file: FileAccess, mode: u32) -> Result<u32, u32> {
+        if !self.owns(file) {
+            return Err(EPERM);
+        }
+        let allowed = if file.mode & S_IFMT == S_IFDIR { 0o3777 } else { 0o6777 };
+        let mut mode = mode & allowed;
+        if !self.privileged() && !self.effective().in_group(file.gid) {
+            mode &= !S_ISGID;
+        }
+        Ok(mode)
+    }
+
+    pub(crate) fn creation_access(&self, mode: u32, directory: bool, parent: FileAccess) -> FileAccess {
+        let inherit_group = parent.mode & S_ISGID != 0;
         let allowed = if directory { 0o1777 } else { 0o777 };
+        let mut permissions = mode & allowed & !self.mask;
+        if directory && (inherit_group || mode & S_ISGID != 0) {
+            permissions |= S_ISGID;
+        }
         FileAccess {
-            mode: mode & allowed & !self.mask, uid: self.user.effective, gid: self.group.effective,
+            mode: permissions,
+            uid: self.user.effective,
+            gid: if inherit_group { parent.gid } else { self.group.effective },
         }
     }
 }
@@ -196,5 +226,22 @@ mod tests {
         let file = FileAccess { gid: 45, ..file };
         assert_eq!(credentials.real().permits(file, READ), Ok(()));
         assert_eq!(credentials.effective().permits(file, READ), Ok(()));
+    }
+
+    #[test]
+    fn set_id_modes_select_each_effective_id_and_save_the_result() {
+        let mut credentials = Credentials::BOOT;
+        credentials.set_group(12, false).unwrap();
+        credentials.set_user(13, false).unwrap();
+        let executable = FileAccess { mode: S_IFREG | S_ISUID | 0o755, uid: 31, gid: 32 };
+        credentials.after_exec(executable);
+        assert_eq!((credentials.user.effective, credentials.group.effective), (31, 12));
+        credentials.set_user(13, true).unwrap();
+        credentials.set_user(31, true).unwrap();
+        credentials.after_exec(FileAccess { mode: S_IFREG | S_ISGID | 0o755, ..executable });
+        assert_eq!((credentials.user.effective, credentials.group.effective), (31, 32));
+        assert_eq!((credentials.user.real, credentials.group.real), (13, 12));
+        credentials.set_group(12, true).unwrap();
+        credentials.set_group(32, true).unwrap();
     }
 }

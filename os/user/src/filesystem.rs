@@ -89,7 +89,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             None if create && !directory => {
                 let name = found.path.member().strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
                 self.change_entry(credentials, found.parent, None)?;
-                let access = credentials.creation_access(mode, false);
+                let access = credentials.creation_access(mode, false, self.access(found.parent));
                 return self.tmp.create(name, access, false, live).map(Node::Tmp);
             }
             None => return Err(ENOENT),
@@ -120,7 +120,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         let name = found.path.member().strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
         self.change_entry(credentials, found.parent, None)?;
-        self.tmp.create(name, credentials.creation_access(mode, true), true, live).map(|_| ())
+        let access = credentials.creation_access(mode, true, self.access(found.parent));
+        self.tmp.create(name, access, true, live).map(|_| ())
     }
 
     pub(crate) fn symlink(
@@ -131,7 +132,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         let name = found.path.member().strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
         self.change_entry(credentials, found.parent, None)?;
-        self.tmp.symlink(name, target, credentials.creation_access(0o777, false), live)
+        let access = credentials.creation_access(0o777, false, self.access(found.parent));
+        self.tmp.symlink(name, target, access, live)
     }
 
     pub(crate) fn is_symlink(&self, node: Node) -> bool {
@@ -239,9 +241,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn chmod(&mut self, node: Node, credentials: &Credentials, mode: u32) -> Result<(), u32> {
         let Node::Tmp(node) = node else { return Err(EROFS); };
-        if !credentials.owns(self.tmp.access(node)) {
-            return Err(EPERM);
-        }
+        let mode = credentials.change_mode(self.tmp.access(node), mode)?;
         self.tmp.chmod(node, mode);
         Ok(())
     }

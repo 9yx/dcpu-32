@@ -1,4 +1,4 @@
-"""Replace one child twice using ELF files on a read-only DCPU-32 disk."""
+"""Replace one child using set-ID files on both guest filesystems."""
 import io
 from pathlib import Path
 import subprocess
@@ -15,16 +15,16 @@ with tempfile.TemporaryDirectory() as tmp:
         directory.type = tarfile.DIRTYPE
         directory.mode = 0o755
         archive.addfile(directory)
-        for name, data, mode in (
-            ("programs/target-program", program, 0o755),
-            ("noexec", program, 0o644),
-            ("owner-exec", program, 0o700),
-            ("malformed", b"not a valid binary", 0o755),
-            ("exec-data", b"ABCD", 0o644),
+        for name, data, mode, uid, gid in (
+            ("programs/target-program", program, 0o6755, 2001, 2002),
+            ("noexec", program, 0o644, 0, 0),
+            ("owner-exec", program, 0o700, 0, 0),
+            ("malformed", b"not a valid binary", 0o6755, 0, 0),
+            ("exec-data", b"ABCD", 0o644, 0, 0),
         ):
             entry = tarfile.TarInfo(name)
             entry.size = len(data)
-            entry.mode = mode
+            entry.mode, entry.uid, entry.gid = mode, uid, gid
             archive.addfile(entry, io.BytesIO(data))
 
     for cache in ([], ["--no-cache"]):
@@ -37,4 +37,4 @@ with tempfile.TemporaryDirectory() as tmp:
                                  b"exec preserved PID and file state\n"
                                  b"console: stopped\n"), result
         assert b"Halted " in result.stderr, result
-print("execve passed with argv/envp, credentials, PID, cwd, descriptors, CLOEXEC and failed load rollback")
+print("execve passed with set-ID on ustar and tmpfs, saved IDs, argv/envp, descriptors and failed load rollback")

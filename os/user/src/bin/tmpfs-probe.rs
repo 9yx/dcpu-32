@@ -473,6 +473,7 @@ fn check_permissions(root: i32) {
     const EROFS: u32 = 30;
     const KEEP: u32 = u32::MAX;
     const SUPPLEMENTARY: [u32; 2] = [40, 51];
+    use dcpu32_user::stat::{S_ISGID, S_ISUID};
 
     assert_eq!((getuid(), geteuid(), getgid(), getegid()), (Ok(0), Ok(0), Ok(0), Ok(0)));
     assert_eq!(getgroups(&mut []), Ok(0));
@@ -481,6 +482,13 @@ fn check_permissions(root: i32) {
     assert_eq!(getgroups(&mut [777]), Err(EINVAL));
     assert_eq!(access(b"/", W_OK), Err(EROFS));
     let private = open_mode(b"private", O_CREAT | O_RDWR, 0o600).unwrap();
+    fchmod(private, S_ISUID | S_ISGID | 0o700).unwrap();
+    let foreign = open_mode(b"foreign-group", O_CREAT | O_RDWR, 0o700).unwrap();
+    fchown(foreign, 1234, 77).unwrap();
+    close(foreign).unwrap();
+    mkdir(b"team", 0o777).unwrap();
+    chown(b"team", KEEP, 77).unwrap();
+    chmod(b"team", S_ISGID | 0o777).unwrap();
     setegid(22).unwrap();
     close(open_mode(b"shared", O_CREAT | O_RDWR, 0o640).unwrap()).unwrap();
     setegid(0).unwrap();
@@ -531,7 +539,19 @@ fn check_permissions(root: i32) {
         assert_eq!(open(b"private", O_RDONLY), Err(EACCES));
         assert_eq!(fchmod(private, 0o777), Err(EPERM));
         assert_eq!(fchown(private, KEEP, 40), Err(EPERM));
+        assert_eq!(fstat(private).unwrap().st_mode & (S_ISUID | S_ISGID), S_ISUID | S_ISGID);
         assert_eq!(write(private, b"ok"), Ok(2));
+        assert_eq!(fstat(private).unwrap().st_mode & (S_ISUID | S_ISGID), 0);
+        chmod(b"foreign-group", S_ISUID | S_ISGID | 0o755).unwrap();
+        assert_eq!(stat(b"foreign-group").unwrap().st_mode, S_IFREG | S_ISUID | 0o755);
+        mkdir(b"team/child", 0o777).unwrap();
+        let team = open_mode(b"team/child/file", O_CREAT | O_RDWR, 0o666).unwrap();
+        assert_eq!(fstat(team).unwrap().st_gid, 77);
+        let child_dir = stat(b"team/child").unwrap();
+        assert_eq!((child_dir.st_gid, child_dir.st_mode), (77, S_IFDIR | S_ISGID | 0o750));
+        close(team).unwrap();
+        unlink(b"team/child/file").unwrap();
+        rmdir(b"team/child").unwrap();
         close(open(b"shared", O_RDONLY).unwrap()).unwrap();
         assert_eq!(open(b"shared", O_RDWR), Err(EACCES));
         assert_eq!(access(b"group-only", R_OK), Ok(()));
@@ -599,12 +619,41 @@ fn check_permissions(root: i32) {
     for fd in [private, normal, search] {
         close(fd).unwrap();
     }
-    for path in [b"private" as &[u8], b"shared", b"group-only", b"gated/file", b"gated/alias", b"public/member"] {
+    for path in [
+        b"private" as &[u8], b"foreign-group", b"shared", b"group-only",
+        b"gated/file", b"gated/alias", b"public/member",
+    ] {
         unlink(path).unwrap();
     }
-    for path in [b"gated" as &[u8], b"public", b"read-only"] {
+    for path in [b"gated" as &[u8], b"public", b"read-only", b"team"] {
         rmdir(path).unwrap();
     }
+}
+
+fn check_set_id_bits() {
+    use dcpu32_user::{fchmod, fchown, stat::{S_ISGID, S_ISUID}};
+    const SET_ID: u32 = S_ISUID | S_ISGID;
+    let fd = open_mode(b"mode-check", O_CREAT | O_RDWR, 0o700).unwrap();
+    let mode = || fstat(fd).unwrap().st_mode & SET_ID;
+
+    fchmod(fd, SET_ID | 0o700).unwrap();
+    assert_eq!(write(fd, b""), Ok(0));
+    assert_eq!(ftruncate(fd, 65537), Err(EFBIG));
+    assert_eq!(mode(), SET_ID);
+    assert_eq!(write(fd, &[1; 16]), Ok(16));
+    assert_eq!(mode(), 0);
+
+    fchmod(fd, SET_ID | 0o700).unwrap();
+    ftruncate(fd, 8).unwrap();
+    assert_eq!(mode(), 0);
+    fchmod(fd, SET_ID | 0o700).unwrap();
+    close(open(b"mode-check", O_RDWR | O_TRUNC).unwrap()).unwrap();
+    assert_eq!(mode(), 0);
+    fchmod(fd, SET_ID | 0o700).unwrap();
+    fchown(fd, 100, 200).unwrap();
+    assert_eq!(mode(), 0);
+    close(fd).unwrap();
+    unlink(b"mode-check").unwrap();
 }
 
 fn run() -> i32 {
@@ -616,6 +665,7 @@ fn run() -> i32 {
     check_at(dir);
     check_symlinks(dir);
     check_permissions(dir);
+    check_set_id_bits();
     check_directories();
     check_directory_capacity();
     check_names();

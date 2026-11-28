@@ -4,8 +4,8 @@
 use core::{ffi::CStr, panic::PanicInfo, ptr::addr_of_mut};
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::{
-    execve, exit, fcntl, getcwd, getegid, geteuid, getgid, getgroups, getpid, getuid, read, setegid, write,
-    EBADF, FD_CLOFORK, F_GETFD,
+    execve, exit, fcntl, getcwd, getegid, geteuid, getgid, getgroups, getpid, getuid, read,
+    setegid, seteuid, write, EBADF, EPERM, FD_CLOFORK, F_GETFD,
 };
 
 static mut NEW_IMAGE_DATA: u32 = 0;
@@ -16,20 +16,28 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     let block = unsafe { &*block };
     let args = unsafe { Args::from_start(block) }.unwrap();
     assert_eq!(unsafe { block.argv.add(args.len()).read() }, core::ptr::null());
+    let stage = unsafe { CStr::from_ptr(block.envp.read()) }.to_bytes();
+    let (uid, gid) = match stage {
+        b"STAGE=one" => (2001, 2002),
+        b"STAGE=two" => (3001, 3002),
+        _ => panic!(),
+    };
     assert_eq!(getpid(), Ok(3));
-    assert_eq!((getuid(), geteuid(), getgid(), getegid()), (Ok(0), Ok(1001), Ok(42), Ok(43)));
+    assert_eq!((getuid(), geteuid(), getgid(), getegid()), (Ok(1001), Ok(uid), Ok(42), Ok(gid)));
     let mut groups = [0; 2];
     assert_eq!(getgroups(&mut groups), Ok(2));
     assert_eq!(groups, [44, 45]);
+    seteuid(1001).unwrap();
+    seteuid(uid).unwrap();
+    assert_eq!(seteuid(0), Err(EPERM));
     setegid(42).unwrap();
-    setegid(43).unwrap();
+    setegid(gid).unwrap();
     assert_eq!(getcwd(&mut [0; 10]).unwrap(), b"/programs");
     assert_eq!(fcntl(3, F_GETFD, 0), Ok(FD_CLOFORK as i32));
     let marker = addr_of_mut!(NEW_IMAGE_DATA);
     assert_eq!(unsafe { marker.read_volatile() }, 0);
     unsafe { marker.write_volatile(81) };
 
-    let stage = unsafe { CStr::from_ptr(block.envp.read()) }.to_bytes();
     let mut byte = [0];
     assert_eq!(read(4, &mut byte), Err(EBADF));
     if stage == b"STAGE=one" {
@@ -41,11 +49,13 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
         assert!(unsafe { block.envp.add(2).read() }.is_null());
         assert_eq!(read(3, &mut byte), Ok(1));
         assert_eq!(&byte, b"B");
-        let _ = execve(b"target-program", &[b"second"], &[b"STAGE=two"]);
+        let _ = execve(b"/tmp/saved-app", &[b"second"], &[b"STAGE=two"]);
         exit(122);
     }
 
     assert_eq!(stage, b"STAGE=two");
+    assert_eq!(seteuid(2001), Err(EPERM));
+    assert_eq!(setegid(2002), Err(EPERM));
     assert!(unsafe { block.envp.add(1).read() }.is_null());
     assert_eq!(args.len(), 1);
     assert_eq!(args.get(0), Some(&b"second"[..]));

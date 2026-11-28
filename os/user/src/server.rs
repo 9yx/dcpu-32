@@ -389,9 +389,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let prepared = self.exec.append(offset, bytes, self.fs, self.credentials, self.scratch, |elf, args| {
                 (self.exec_caller)(caller, elf, args)
             })?;
-            if prepared {
+            if let Some(file) = prepared {
                 self.descriptors.close_on_exec(self.files);
-                self.credentials.after_exec();
+                self.credentials.after_exec(file);
                 self.exec.reset();
             }
             return Ok(0);
@@ -1008,6 +1008,7 @@ mod tests {
 
     #[test]
     fn unlinked_executable_remains_pinned_until_the_image_is_prepared() {
+        use crate::stat::{S_ISGID, S_ISUID};
         use crate::ENOSPC;
         let mut ram = [0; 64 * 1024];
         let mut scratch = [0; 16];
@@ -1025,15 +1026,19 @@ mod tests {
         assert_eq!(call(1, open), [0; 4]);
         assert_eq!(call(1, path(OPEN_CHUNK, old)), [0, 3, 0, 0]);
         assert_eq!(call(1, [WRITE | 3 << 16, 3, u32::from_le_bytes(*b"old\0"), 0]), [0, 3, 0, 0]);
-        assert_eq!(call(1, [CLOSE, 3, 0, 0]), [0; 4]);
+        assert_eq!(call(1, [FCHMOD, 3, S_ISUID | S_ISGID | 0o755, 0]), [0; 4]);
 
+        assert_eq!(call(3, [SETUID, 123, 0, 0]), [0; 4]);
         assert_eq!(call(3, [EXEC_BEGIN | 8 << 16, 4, 0, 0]), [0; 4]);
         assert_eq!(call(3, path(EXEC_PATH, old)), [0; 4]);
+        assert_eq!(call(1, [FCHMOD, 3, 0o755, 0]), [0; 4]);
+        assert_eq!(call(1, [CLOSE, 3, 0, 0]), [0; 4]);
         assert_eq!(call(1, [UNLINK_BEGIN | 8 << 16, 0, 0, 0]), [0; 4]);
         assert_eq!(call(1, path(UNLINK_PATH, old)), [0; 4]);
         assert_eq!(call(1, open), [0; 4]);
         assert_eq!(call(1, path(OPEN_CHUNK, new))[0], ENOSPC);
         assert_eq!(call(3, [EXEC_ARGS | 4 << 16, 0, 0, 0]), [0; 4]);
+        assert_eq!(call(3, [GETEUID, 0, 0, 0]), [0, 123, 0, 0]);
         assert_eq!(call(1, open), [0; 4]);
         assert_eq!(call(1, path(OPEN_CHUNK, new)), [0, 3, 0, 0]);
     }

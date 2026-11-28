@@ -3,18 +3,37 @@
 
 use core::ptr::addr_of_mut;
 use dcpu32_user::{
-    chdir, close, dup2, execve, exit, fcntl, fork, open, pipe, read, setegid, seteuid, setgid, setgroups,
-    waitpid, write, FD_CLOEXEC, FD_CLOFORK, F_SETFD, O_RDONLY,
+    chdir, close, dup2, execve, exit, fchmod, fchown, fcntl, fork, getegid, geteuid, open, open_mode,
+    pipe, read, setegid, setgid, setgroups, setuid, unlink, waitpid, write, FD_CLOEXEC, FD_CLOFORK,
+    F_SETFD, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY,
 };
 
 dcpu32_user::entry!(run);
 
 static mut BEFORE_EXEC: u32 = 0;
 
+fn install_tmp_program() {
+    let source = open(b"/programs/target-program", O_RDONLY).unwrap();
+    let destination = open_mode(b"/tmp/saved-app", O_CREAT | O_EXCL | O_WRONLY, 0o600).unwrap();
+    let mut bytes = [0; 4096];
+    loop {
+        let count = read(source, &mut bytes).unwrap();
+        if count == 0 {
+            break;
+        }
+        assert_eq!(write(destination, &bytes[..count]), Ok(count));
+    }
+    fchown(destination, 3001, 3002).unwrap();
+    fchmod(destination, 0o6755).unwrap();
+    close(destination).unwrap();
+    close(source).unwrap();
+}
+
 fn run() -> i32 {
     const ENOENT: u32 = 2;
     const ENOEXEC: u32 = 8;
     const EACCES: u32 = 13;
+    install_tmp_program();
     let regular = open(b"/exec-data", O_RDONLY).unwrap();
     let marked = open(b"/exec-data", O_RDONLY).unwrap();
     assert_eq!(fcntl(marked, F_SETFD, FD_CLOEXEC), Ok(0));
@@ -38,9 +57,10 @@ fn run() -> i32 {
         setgid(42).unwrap();
         setegid(43).unwrap();
         setgroups(&[44, 45]).unwrap();
-        seteuid(1001).unwrap();
+        setuid(1001).unwrap();
         assert_eq!(execve(b"/owner-exec", &[], &[]), Err(EACCES));
         assert_eq!(execve(b"/malformed", &[], &[]), Err(ENOEXEC));
+        assert_eq!((geteuid(), getegid()), (Ok(1001), Ok(43)));
         assert_eq!(unsafe { marker.read_volatile() }, 29);
         assert_eq!(read(marked, &mut byte), Ok(1));
         assert_eq!(&byte, b"A");
@@ -67,6 +87,7 @@ fn run() -> i32 {
     assert_eq!(write(1, &stream[..used]), Ok(used));
     close(input).unwrap();
     assert_eq!(waitpid(child, 0), Ok((child, 37 << 8)));
+    unlink(b"/tmp/saved-app").unwrap();
     assert_eq!(read(regular, &mut byte), Ok(1));
     assert_eq!(&byte, b"D");
     assert_eq!(read(marked, &mut byte), Ok(1));
