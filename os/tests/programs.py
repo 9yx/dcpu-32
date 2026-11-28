@@ -10,16 +10,24 @@ import tempfile
 from time import perf_counter
 
 
-def disk(path, programs, files):
+def disk(path, programs, files, *, links=(), private=None):
     with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as archive:
         for directory in ("bin", "tools"):
             entry = tarfile.TarInfo(directory)
             entry.type = tarfile.DIRTYPE
+            entry.mode = 0o755
             archive.addfile(entry)
         for name, data in programs.items():
             add_file(archive, name, data, 0o755)
         for name, data in files.items():
             add_file(archive, name, data, 0o644)
+        if private is not None:
+            add_file(archive, "private", private, 0o600)
+        for name, target in links:
+            entry = tarfile.TarInfo(name)
+            entry.type = tarfile.SYMTYPE
+            entry.linkname = target
+            archive.addfile(entry)
 
 
 def add_file(archive, name, data, mode):
@@ -47,6 +55,7 @@ parser.add_argument("emulator")
 parser.add_argument("image")
 parser.add_argument("bins", type=Path)
 parser.add_argument("--shell-image")
+parser.add_argument("--shell-9p-image")
 parser.add_argument("--large", action="store_true")
 args = parser.parse_args()
 programs = {
@@ -74,6 +83,7 @@ with tempfile.TemporaryDirectory() as directory:
         print(f"whole emulator run: {duration:.3f} s, {8 / duration:.3f} MiB/s")
     else:
         programs["bin/unlink"] = (args.bins / "unlink").read_bytes()
+        programs["bin/test"] = programs["bin/["] = (args.bins / "test").read_bytes()
         programs["tools/check-cwd"] = (args.bins / "programs-probe").read_bytes()
         files = {"sample": b"one two\nlast", "empty": b"", "data file": b"abcdefg\n" * 1600,
                  "tools/note": b"hello", "line\nbreak": b"quoted\n",
@@ -230,4 +240,37 @@ exit $?
             expect(run(args.shell_image, volume, 12_000_000, "--events", events),
                    b"$ : >/sample\nsh: /sample: cannot open output\n$ pwd >/tmp/path\n"
                    b"$ cat /tmp/path\n/\n$ wc -l /sample\n1 /sample\n$ exit\n")
+        shell_images = [image for image in (args.shell_image, args.shell_9p_image) if image]
+        if shell_images:
+            predicates = b"""
+test -- && pwd
+[ ! = ! ] && pwd
+/bin/[ -n x ] && pwd
+test -000 -eq +0 && pwd
+/bin/test -10000000000000000000000000000 -gt -10000000000000000000000000001 && pwd
+test aa '<' ab && pwd
+test -d / && test -h /dangling && test ! -e /dangling && pwd
+test -f /sample-link && test /sample -ef /sample-link && pwd
+test /sample -nt /missing && test /missing -ot /sample && pwd
+test -s /sample && test ! -s /empty && pwd
+test -r /sample && test ! -w /sample && test -x /bin/test && pwd
+check-cwd --effective-test
+test "$?" -eq 1 && pwd
+test -t 0 && test ! -t 0 </sample && pwd
+/bin/[ -n x
+test "$?" -eq 2 && pwd
+test invalid -eq 0
+test "$?" -eq 2 && pwd
+"""
+            programs["bin/check-cwd"] = programs["tools/check-cwd"]
+            disk(volume, programs, files | {"predicates": predicates},
+                 links=(("sample-link", "sample"), ("dangling", "missing")), private=b"secret")
+            events = temp / "uart.events"
+            commands = b"sh /predicates\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /predicates\n" + b"/\n" * 13 + b"[: invalid expression\n/\n"
+                        + b"test: invalid expression\n/\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 45_000_000, "--events", events), expected)
+            print("POSIX test and [ passed with native ELF, effective permissions and file predicates")
         print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

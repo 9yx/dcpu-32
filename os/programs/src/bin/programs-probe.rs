@@ -7,7 +7,15 @@ use dcpu32_user::{chdir, execve, exit, fork, mkdir, read, rmdir, waitpid, ENOENT
 dcpu32_programs::entry!(run);
 
 fn run(start: &Startup<'_>) -> i32 {
-    if start.operands().next() == Some(b"--cwd-environment") {
+    let option = start.operands().next();
+    if option == Some(b"--effective-test") {
+        use dcpu32_user::{access, seteuid, R_OK};
+        seteuid(1000).unwrap();
+        assert_eq!(access(b"/private", R_OK), Ok(()));
+        let _ = execve(b"/bin/test", &[b"test", b"-r", b"/private"], &[]);
+        return 126;
+    }
+    if option == Some(b"--cwd-environment") {
         for entry in start.environment() {
             if entry.starts_with(b"PWD=") || entry.starts_with(b"OLDPWD=") {
                 write_all(1, entry).unwrap();

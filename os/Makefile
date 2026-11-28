@@ -25,7 +25,9 @@ $(OUT)/shell.bin: image
 shell-image: $(OUT)/shell.bin
 	install -d "$(OUT)/shell-root/bin"
 	install -m 755 "$(BINS)/sh" "$(BINS)/cat" "$(BINS)/wc" "$(BINS)/unlink" "$(OUT)/shell-root/bin"
-	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$(OUT)/shell.ustar" bin bin/sh bin/cat bin/wc bin/unlink
+	install -m 755 "$(BINS)/test" "$(OUT)/shell-root/bin/test"
+	install -m 755 "$(BINS)/test" "$(OUT)/shell-root/bin/["
+	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$(OUT)/shell.ustar" bin bin/sh bin/cat bin/wc bin/unlink bin/test "bin/["
 
 shell: shell-image
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
@@ -85,4 +87,4 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	python3 tests/pipe.py "$(EMU)" "$(OUT)/pipe.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/pipe-probe" "$(BINS)/posix-server-9p" "$(OUT)/pipe-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/pipe.py "$(EMU)" "$(OUT)/pipe-9p.bin"
-	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --shell-image "$(OUT)/shell.bin"
+	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --shell-image "$(OUT)/shell.bin" --shell-9p-image "$(OUT)/shell-9p.bin"

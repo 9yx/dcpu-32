@@ -344,6 +344,7 @@ impl Shell<'_> {
             b"cd" => self.directories.cd(args, self.env),
             b"pwd" => directory::pwd(args),
             b":" => 0,
+            b"test" | b"[" => crate::test_command::run(name, args),
             b"exit" => exit_status(args, self.status),
             b"set" => self.set_option(args),
             b"jobs" => foreground::list(&mut self.jobs, args),
@@ -637,7 +638,8 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait") || is_special_builtin(name)
+    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"test" | b"[")
+        || is_special_builtin(name)
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {

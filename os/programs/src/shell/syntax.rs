@@ -431,8 +431,12 @@ impl Lexer<'_> {
                     }
                 }
                 b'`' if quote != b'\'' => return Err(Error::Unsupported),
-                b'(' | b')' | b'*' | b'?' | b'['
-                    if quote == 0 => return Err(Error::Unsupported),
+                b'(' | b')' | b'*' | b'?' if quote == 0 => return Err(Error::Unsupported),
+                // A lone '[' is an ordinary shell word, including the test
+                // command name. Bracket patterns still require globbing.
+                b'[' if quote == 0 && !matches!(self.peek(),
+                    None | Some(b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>'))
+                    && self.line.get(self.at..) != Some(b"\\".as_slice()) => return Err(Error::Unsupported),
                 _ => self.push(data, byte)?,
             }
         }

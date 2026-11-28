@@ -2,6 +2,10 @@
 
 pub mod count;
 pub mod shell;
+pub mod test_expression;
+
+#[cfg(target_arch = "dcpu32")]
+pub mod test_command;
 
 #[cfg(target_arch = "dcpu32")]
 pub mod io;
