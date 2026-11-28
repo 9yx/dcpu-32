@@ -23,9 +23,17 @@ pub fn clock_getres(clock: i32) -> Result<Timespec, u32> {
 }
 
 pub fn clock_gettime(clock: i32) -> Result<Timespec, u32> {
+    clock_micros(clock).map(from_micros)
+}
+
+pub fn monotonic_micros() -> Result<u64, u32> {
+    clock_micros(CLOCK_MONOTONIC)
+}
+
+fn clock_micros(clock: i32) -> Result<u64, u32> {
     let reply = crate::transport::invoke(read_operation(clock)?, 0, [0; 4]);
     if reply.status == 0 {
-        Ok(from_micros(words_to_micros(reply.words[0], reply.words[1])))
+        Ok(words_to_micros(reply.words[0], reply.words[1]))
     } else {
         Err(errno(reply.words[0]))
     }

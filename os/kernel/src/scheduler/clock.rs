@@ -1,6 +1,9 @@
 //! Clock and deadline policy. The board adapter supplies the epoch and timer samples.
-use super::{Context, Kernel, State, EINVAL, EPERM, EX};
-use dcpu32_os_abi::{signal::SIGALRM, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US};
+use super::{Context, Kernel, Receive, State, B, EINVAL, EPERM, EX, SERVER};
+use dcpu32_os_abi::{
+    signal::SIGALRM, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
+    RECEIVE_DEADLINE, RECEIVE_EVENT,
+};
 
 const EINTR: u32 = 4;
 const MICROS_PER_SECOND: u64 = 1_000_000;
@@ -9,10 +12,15 @@ const QUANTUM_US: u32 = 10_000;
 impl Context {
     pub(crate) fn clock_call(&self) -> bool {
         matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM)
+            || self.timed_receive()
     }
 
     pub(crate) fn changes_timer(&self) -> bool {
-        matches!(self.regs[EX], CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM)
+        matches!(self.regs[EX], CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM) || self.timed_receive()
+    }
+
+    fn timed_receive(&self) -> bool {
+        self.regs[EX] == RECEIVE_EVENT && self.regs[B] & RECEIVE_DEADLINE != 0
     }
 }
 
@@ -26,7 +34,15 @@ impl Kernel {
     }
 
     pub fn has_deadlines(&self) -> bool {
-        self.sleeping | self.alarming != 0
+        self.sleeping | self.alarming != 0 || self.event_wait().is_some()
+    }
+
+    fn event_wait(&self) -> Option<Receive> {
+        match self.tasks[SERVER].state {
+            State::Receiving(mode @ (Receive::Events | Receive::EventsAndUart))
+                if self.event_deadline != 0 => Some(mode),
+            _ => None,
+        }
     }
 
     pub fn select_after_idle(&mut self) -> *mut Context {
@@ -64,6 +80,11 @@ impl Kernel {
                 }
             }
         }
+        if self.event_deadline <= self.clock_elapsed {
+            if let Some(mode) = self.event_wait() {
+                self.receive(SERVER, mode);
+            }
+        }
     }
 
     pub fn timer_delay(&self) -> u32 {
@@ -79,6 +100,9 @@ impl Kernel {
             let slot = alarms.trailing_zeros() as usize;
             alarms &= alarms - 1;
             delay = delay.min(self.alarm_time[slot]);
+        }
+        if self.event_wait().is_some() {
+            delay = delay.min(self.event_deadline.saturating_sub(self.clock_elapsed));
         }
         delay as u32
     }

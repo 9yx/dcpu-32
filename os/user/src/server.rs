@@ -21,6 +21,8 @@ use dcpu32_os_abi::signal::{RESTART_DEFERRED, SIGTTIN, SIGTTOU};
 pub use crate::filesystem::{ArchivePort, RemoteHandle};
 
 mod pipe_io;
+mod poll;
+use poll::PollRequest;
 use pipe_io::{PipeRequest, PipeState};
 
 const ENOSYS: u32 = 38;
@@ -33,6 +35,7 @@ struct ProcessFiles {
     pathname: Pathname,
     exec: ExecTransfer,
     pipe: PipeState,
+    poll: PollRequest,
 }
 
 impl ProcessFiles {
@@ -45,6 +48,7 @@ impl ProcessFiles {
             pathname: Pathname::new(),
             exec: ExecTransfer::new(),
             pipe: PipeState::new(),
+            poll: PollRequest::new(),
         }
     }
 }
@@ -67,6 +71,9 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     next_pending: usize,
     terminal_waiters: u32,
     terminal_counts: [usize; MAX_TASKS],
+    poll_waiters: u32,
+    terminal_pollers: u32,
+    poll_clock: fn() -> Result<u64, u32>,
 }
 
 impl Server<'static, NoDisk> {
@@ -102,6 +109,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             next_pending: 0,
             terminal_waiters: 0,
             terminal_counts: [0; MAX_TASKS],
+            poll_waiters: 0,
+            terminal_pollers: 0,
+            poll_clock: || Err(ENOSYS),
         }
     }
 
@@ -135,6 +145,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {
         self.fs.set_clock(clock);
+        self
+    }
+
+    pub const fn with_poll_clock(mut self, clock: fn() -> Result<u64, u32>) -> Self {
+        self.poll_clock = clock;
         self
     }
 
@@ -200,6 +215,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Ok(child) => [0, child, 0, 0],
                 Err(errno) => [errno, 0, 0, 0],
             });
+        }
+        if operation == POLL {
+            return self.begin_poll(slot, request[1] as usize, put, || get(false));
         }
         match process.pipe.prepare(request, &mut process.descriptors, &mut self.files) {
             PipeRequest::Io(io) => return process.pipe.submit(&mut self.files.pipes, io),
@@ -273,6 +291,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.exec.reset();
                 process.pipe.reset();
                 self.terminal_waiters &= !(1 << slot);
+                self.clear_poll(slot);
             }
         }
         self.fs.close_released(self.files.take_closed_archive());
@@ -286,7 +305,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         };
         let terminal = self.terminal_waiters & (1 << slot) != 0;
         self.terminal_waiters &= !(1 << slot);
-        terminal || self.processes[slot].pipe.cancel()
+        terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
     }
 
     #[inline]
@@ -295,6 +314,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     #[inline]
+    pub fn watches_terminal(&self) -> bool {
+        self.waits_for_terminal() || self.terminal_pollers != 0 || self.monitors_terminal_signals()
+    }
+
     pub fn monitors_terminal_signals(&self) -> bool {
         self.terminal.monitors_signals()
     }
@@ -400,6 +423,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.pathname = Pathname::new();
         old.exec.reset();
         old.pipe.reset();
+        self.clear_poll(slot);
         Ok(child)
     }
 }

@@ -126,6 +126,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "poll-probe"
+path = "src/bin/poll-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "clock-probe"
 path = "src/bin/clock-probe.rs"
 test = false

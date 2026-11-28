@@ -7,7 +7,7 @@ use crate::{
 };
 use dcpu32_os_abi::MAX_TASKS;
 
-const OPEN_MAX: usize = 32;
+pub(crate) const OPEN_MAX: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenFile {

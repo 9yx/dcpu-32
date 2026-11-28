@@ -1,5 +1,5 @@
 //! POSIX byte queues. A would-block result leaves the queue untouched.
-use crate::{EAGAIN, EPIPE};
+use crate::{poll::{POLLERR, POLLHUP, POLLOUT, READ_EVENTS}, EAGAIN, EPIPE};
 
 pub const PIPE_BUF: usize = 512;
 const CAPACITY: usize = 4096;
@@ -39,6 +39,16 @@ impl Pipe {
 
     pub(crate) fn nonblocking(&mut self, end: End) -> &mut bool {
         &mut self.nonblocking[end as usize]
+    }
+
+    pub(crate) fn poll_events(&self, end: End) -> i16 {
+        match end {
+            End::Read if self.writers == 0 => READ_EVENTS | POLLHUP,
+            End::Read if self.len != 0 => READ_EVENTS,
+            End::Write if self.readers == 0 => POLLOUT | POLLERR,
+            End::Write if self.len < CAPACITY => POLLOUT,
+            _ => 0,
+        }
     }
 
     pub(crate) fn read(&mut self, out: &mut [u8], wait: bool) -> Option<Result<usize, u32>> {

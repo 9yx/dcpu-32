@@ -16,6 +16,7 @@ trap 'rm -rf "$tmp"' EXIT
 "${CC:-cc}" -m32 -std=c11 -Wall -Werror -nostdinc -ffreestanding \
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
 #include <unistd.h>
+#include <poll.h>
 #include <termios.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -139,6 +140,11 @@ pid_t check_process_group(pid_t child) {
         ? getsid(child) : setsid();
 }
 _Static_assert(sizeof(sigset_t) == 4 && sizeof(struct sigaction) == 12, "signal ABI");
+_Static_assert(sizeof(struct pollfd) == 8 && sizeof(nfds_t) == 4, "poll ABI");
+int check_poll(void) {
+    struct pollfd file = { .fd = 1, .events = POLLOUT };
+    return poll(&file, 1, 0) == 1 && file.revents == POLLOUT;
+}
 unsigned check_alarm(void) {
     alarm(60);
     return alarm(0);

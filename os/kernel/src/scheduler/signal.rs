@@ -30,7 +30,7 @@ const JOB_STOP_BITS: u32 = (1 << (SIGTSTP - 1)) | (1 << (SIGTTIN - 1)) | (1 << (
 pub(super) enum InterruptedCall {
     None,
     Wait,
-    Deferred,
+    Deferred { restart: bool },
     Retried,
 }
 
@@ -231,7 +231,7 @@ impl Signals {
                 // The trap saved the PC immediately after the four-byte syscall.
                 user.pc = user.pc.wrapping_sub(4);
             }
-            InterruptedCall::Deferred | InterruptedCall::Retried if restart => (),
+            InterruptedCall::Deferred { restart: true } | InterruptedCall::Retried if restart => (),
             InterruptedCall::Retried => {
                 user.pc = user.pc.wrapping_add(4);
                 user.complete(u32::MAX, 0, [EINTR, 0, 0, 0]);
@@ -397,7 +397,7 @@ impl Kernel {
                     task.state = State::Ready;
                 }
                 State::Sleeping => self.interrupt_sleep(slot),
-                State::DeferredReply => self.deferred_interrupts |= 1 << slot,
+                State::DeferredReply { .. } => self.deferred_interrupts |= 1 << slot,
                 _ => (),
             }
         }

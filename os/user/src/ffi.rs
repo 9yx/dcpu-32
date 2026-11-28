@@ -170,6 +170,37 @@ pub extern "C" fn kill(pid: c_int, number: c_int) -> c_int {
     status_result(crate::signal::kill(pid, number))
 }
 
+/// # Safety
+/// A positive count requires that many pollfd entries with valid input fields
+/// and writable revents fields.
+#[no_mangle]
+pub unsafe extern "C" fn poll(fds: *mut crate::poll::PollFd, count: c_uint, timeout: c_int) -> c_int {
+    if count as usize > crate::descriptors::OPEN_MAX {
+        return failure(EINVAL as c_int) as c_int;
+    }
+    if count != 0 && fds.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    use crate::poll::PollFd;
+    let mut entries = [PollFd::new(-1, 0); crate::descriptors::OPEN_MAX];
+    let entries = &mut entries[..count as usize];
+    for (index, entry) in entries.iter_mut().enumerate() {
+        let source = unsafe { fds.add(index) };
+        let fd = unsafe { ptr::addr_of!((*source).fd).read() };
+        let events = if fd < 0 { 0 } else { unsafe { ptr::addr_of!((*source).events).read() } };
+        *entry = PollFd::new(fd, events);
+    }
+    match crate::poll::poll(entries, timeout) {
+        Ok(ready) => {
+            for (index, entry) in entries.iter().enumerate() {
+                unsafe { ptr::addr_of_mut!((*fds.add(index)).revents).write(entry.revents) };
+            }
+            ready as c_int
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn alarm(seconds: c_uint) -> c_uint {
     crate::time::alarm(seconds)

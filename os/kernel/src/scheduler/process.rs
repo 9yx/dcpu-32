@@ -120,7 +120,7 @@ impl Kernel {
         if self.tasks[slot].membership.group != group {
             self.tasks[slot].membership.group = group;
             self.check_waiting_parent(parent);
-            if self.tasks[slot].state == State::DeferredReply {
+            if matches!(self.tasks[slot].state, State::DeferredReply { .. }) {
                 self.recheck_terminal();
             }
         }
@@ -261,14 +261,14 @@ impl Kernel {
         for slot in 0..self.tasks.len() {
             let task = &self.tasks[slot];
             let bit = 1 << slot;
-            let pending = task.state == State::DeferredReply
+            let pending = matches!(task.state, State::DeferredReply { .. })
                 || self.reply_owner[SERVER] == Some(slot) && task.state == State::AwaitingReply;
             if !pending || task.stopped || self.deferred_interrupts & bit != 0 {
                 continue;
             }
             if !self.in_console_background(task.membership) {
                 ready |= bit;
-            } else if deferred & bit != 0 && task.state == State::DeferredReply
+            } else if deferred & bit != 0 && matches!(task.state, State::DeferredReply { .. })
                 && self.check_terminal_access(slot, SIGTTIN) == Err(EIO)
             {
                 denied |= bit;
@@ -300,7 +300,7 @@ impl Kernel {
         task.stopped = signal.is_some();
         let change = signal.map_or(JobChange::Continued, JobChange::Stopped);
         task.job_change = Some(change);
-        if signal.is_none() && task.state == State::DeferredReply {
+        if signal.is_none() && matches!(task.state, State::DeferredReply { .. }) {
             self.recheck_terminal();
         }
         let Some(parent) = self.process_slot(self.tasks[slot].parent)

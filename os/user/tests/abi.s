@@ -103,6 +103,19 @@ _start:
     CALL alarm
     LI B, 5
     BNE A, B, fail
+    LI A, 1 ; stdout
+    STW A, [SP+32]
+    LI A, 0xCAFE0004 ; revents sentinel and POLLOUT request
+    STW A, [SP+36]
+    ADDI A, SP, 32
+    LI B, 1
+    SET C, ZERO
+    CALL poll
+    LI B, 1
+    BNE A, B, fail
+    LDW A, [SP+36]
+    LI B, 0x00040004
+    BNE A, B, fail
     LI A, 512 ; signal mask containing SIGUSR1
     STW A, [SP+32]
     STW ZERO, [SP+36]

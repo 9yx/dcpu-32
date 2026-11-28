@@ -2,9 +2,9 @@ use crate::{Message, EINVAL, EIO};
 use dcpu32_os_abi::signal::{CANCEL_DEFERRED, EVENT_INTERRUPT};
 use dcpu32_os_abi::{
     ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
-    COPY_TO_CALLER, DEFER_REPLY,
+    COPY_TO_CALLER, DEFER_INTERRUPTIBLE, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
-    EVENT_TTY_RECHECK, EVENT_UART, IO_BUFFER_MAX, RECEIVE_UART, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
+    EVENT_DEADLINE, EVENT_TTY_RECHECK, EVENT_UART, IO_BUFFER_MAX, RECEIVE_DEADLINE, RECEIVE_UART, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -106,6 +106,7 @@ pub enum ServerEvent {
     Interrupt(u32),
     Uart,
     TerminalRecheck,
+    Deadline,
 }
 
 pub fn receive_event() -> Option<ServerEvent> {
@@ -114,12 +115,22 @@ pub fn receive_event() -> Option<ServerEvent> {
 
 /// Wait for IPC or a level interrupt when a terminal reader needs input.
 pub fn receive_event_with_uart(watch_uart: bool) -> Option<ServerEvent> {
-    let interest = if watch_uart { RECEIVE_UART } else { 0 };
-    let reply = invoke(RECEIVE_EVENT, 0, [interest, 0, 0, 0]);
+    receive_event_until(watch_uart, None)
+}
+
+/// Also wake at the absolute microsecond deadline when one is supplied.
+pub fn receive_event_until(watch_uart: bool, deadline: Option<u64>) -> Option<ServerEvent> {
+    let mut interest = if watch_uart { RECEIVE_UART } else { 0 };
+    if deadline.is_some() {
+        interest |= RECEIVE_DEADLINE;
+    }
+    let deadline = deadline.unwrap_or(0);
+    let reply = invoke(RECEIVE_EVENT, 0, [interest, deadline as u32, (deadline >> 32) as u32, 0]);
     (reply.status == 0).then(|| match (reply.endpoint, reply.words[1]) {
         (0, EVENT_INTERRUPT) => ServerEvent::Interrupt(reply.words[0]),
         (0, EVENT_UART) => ServerEvent::Uart,
         (0, EVENT_TTY_RECHECK) => ServerEvent::TerminalRecheck,
+        (0, EVENT_DEADLINE) => ServerEvent::Deadline,
         (0, _) => ServerEvent::Exit(reply.words[0]),
         (pid, _) => ServerEvent::Call(pid, reply.words),
     })
@@ -127,6 +138,11 @@ pub fn receive_event_with_uart(watch_uart: bool) -> Option<ServerEvent> {
 
 pub fn defer_reply(caller: u32) -> bool {
     invoke(DEFER_REPLY, caller, [0; 4]).status == 0
+}
+
+/// Defer an operation that returns EINTR even with a restarting handler.
+pub fn defer_interruptible_reply(caller: u32) -> bool {
+    invoke(DEFER_REPLY, caller, [DEFER_INTERRUPTIBLE, 0, 0, 0]).status == 0
 }
 
 /// Confirm that the server discarded a deferred call.
