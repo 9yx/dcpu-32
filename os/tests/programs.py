@@ -146,6 +146,14 @@ exit 0; missing
             ("command", b"pwd; : &&\n# still incomplete",
              b"sh: syntax error: unexpected end of input\nshell status 2\n"),
             ("command", b"pwd\\\n", b"/\nshell status 0\n"),
+            ("command", b"if test ''; then pwd; elif :; then sh -c 'exit 37'; fi\n"
+             b"pwd >/tmp/$?; wc -c /tmp/37",
+             b"2 /tmp/37\nshell status 0\n"),
+            ("command", b"pwd; if :; then pwd; else cat | ; fi\n",
+             b"sh: syntax error\nshell status 2\n"),
+            ("command", b"if :; then exit 43; fi; pwd\n", b"shell status 43\n"),
+            ("command", b"if :; then pwd\n",
+             b"sh: syntax error: unexpected end of input\nshell status 2\n"),
             ("command", b"pwd >\n/tmp/invalid",
              b"sh: syntax error\nshell status 2\n"),
             ("command", b"cat | | wc\nwc -l /sample",
@@ -263,7 +271,26 @@ test invalid -eq 0
 test "$?" -eq 2 && pwd
 """
             programs["bin/check-cwd"] = programs["tools/check-cwd"]
-            disk(volume, programs, files | {"predicates": predicates},
+            branches = b"""
+if test ''; then missing
+elif test "$?" -eq 1; then
+    if :; then cd /tools; fi
+else missing
+fi
+pwd
+if test ''; then missing; fi && pwd
+if :; then cat; fi </sample >/tmp/if-out
+wc -c /tmp/if-out
+if :; then cat /sample; fi | wc -c
+cat /sample | if :; then wc -c; fi
+if :; then cd /tmp; fi & wait $!
+pwd
+if if :; then :; fi then if :; then if :; then if :; then cat /sample | wc -c; fi fi fi fi
+if :; then if :; then if :; then if :; then pwd; fi & wait $!; fi & wait $!; fi & wait $!; fi
+if : & then wait $! && pwd; fi
+if :; then if :; then :; fi fi && pwd
+"""
+            disk(volume, programs, files | {"predicates": predicates, "branches": branches},
                  links=(("sample-link", "sample"), ("dangling", "missing")), private=b"secret")
             events = temp / "uart.events"
             commands = b"sh /predicates\nexit\n"
@@ -273,4 +300,11 @@ test "$?" -eq 2 && pwd
             for image in shell_images:
                 expect(run(image, volume, 45_000_000, "--events", events), expected)
             print("POSIX test and [ passed with native ELF, effective permissions and file predicates")
+            commands = b"sh /branches\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /branches\n/tools\n/tools\n12 /tmp/if-out\n12\n12\n/tools\n"
+                        b"12\n/tools\n/tools\n/tools\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 55_000_000, "--events", events), expected)
+            print("POSIX if passed with skipped branches, nested lists, redirections, pipelines and background jobs")
         print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

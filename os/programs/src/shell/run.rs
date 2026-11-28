@@ -3,7 +3,7 @@ use super::directory::{self, Directories};
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::redirection::{self, SavedDescriptors};
-use super::{syntax::{Clause, CommandList, Link, MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
+use super::{syntax::{CommandList, IfBranches, Link, MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
@@ -17,7 +17,7 @@ type Pipe = (i32, i32);
 
 enum Work<'a> {
     Pipeline(&'a Pipeline),
-    AndOr { chain: &'a [Clause], source: &'a [u8] },
+    AndOr(&'a [u8]),
 }
 
 #[derive(PartialEq, Eq)]
@@ -232,60 +232,82 @@ impl Shell<'_> {
         if !interactive {
             foreground::refresh(&mut self.jobs);
         }
-        let (pipeline, boundary) = Pipeline::parse_prefix(line, self.status, self.last_background)?;
+        let mut pipeline = Pipeline::empty();
+        let boundary = pipeline.load_prefix(line, self.status, self.last_background)?;
         if boundary.ends_line(line) {
             return Ok(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
                 == Flow::Exit);
         }
 
-        self.run_list(line, interactive)
+        CommandList::new(line).validate()?;
+        self.run_list(line, interactive).map(|flow| flow == Flow::Exit)
     }
 
-    // Keep list parsing off the single-pipeline stack in the guest.
+    // The complete list was checked by the outer parser before execution.
     #[inline(never)]
-    fn run_list(&mut self, line: &[u8], interactive: bool) -> Result<bool, Error> {
-        let list = CommandList::parse(line)?;
-        let mut clauses = list.clauses();
-        while !clauses.is_empty() {
-            let last = clauses.iter().position(|clause| !clause.link.conditional()).unwrap();
-            let chain = &clauses[..=last];
-            let background = chain[last].link == Link::Background;
-            if background && last != 0 {
-                let command = chain[0].through(chain[last], line);
-                let work = Work::AndOr { chain, source: line };
-                self.status = self.launch(work, command, true, interactive).0;
+    fn run_list(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
+        let mut list = CommandList::new(line);
+        while let Some(first) = list.next()? {
+            let mut last = first;
+            while last.link.conditional() {
+                last = list.next()?.ok_or(Error::Incomplete)?;
+            }
+            let command = first.through(last, line);
+            let background = last.link == Link::Background;
+            let flow = if !first.link.conditional() {
+                self.run_clause(command, background, interactive)?
+            } else if background {
+                self.status = self.launch(Work::AndOr(command), command, true, interactive).0;
+                Flow::Continue
             } else {
-                match self.run_chain(chain, line, background, interactive) {
-                    Flow::Continue => (),
-                    Flow::NextLine => return Ok(false),
-                    Flow::Exit => return Ok(true),
+                self.run_chain(command, interactive)?
+            };
+            if flow != Flow::Continue {
+                return Ok(flow);
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    #[inline(never)]
+    fn run_if(&mut self, source: &[u8], interactive: bool) -> Result<Flow, Error> {
+        let mut branches = IfBranches::new(source);
+        while let Some(branch) = branches.next()? {
+            if let Some(condition) = branch.condition {
+                let flow = self.run_list(condition, interactive)?;
+                if flow != Flow::Continue {
+                    return Ok(flow);
+                }
+                if self.status != 0 {
+                    continue;
                 }
             }
-            clauses = &clauses[last + 1..];
+            return self.run_list(branch.consequent, interactive);
         }
-        Ok(false)
+        self.status = 0;
+        Ok(Flow::Continue)
     }
 
-    #[inline(never)]
-    fn run_chain(&mut self, chain: &[Clause], line: &[u8], background: bool, interactive: bool) -> Flow {
+    fn run_chain(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
         let mut previous = Link::End;
-        for clause in chain {
+        let mut list = CommandList::new(line);
+        while let Some(clause) = list.next()? {
             if previous.allows(self.status) {
-                let command = clause.text(line);
-                let pipeline = match Pipeline::parse_with_background(command, self.status, self.last_background) {
-                    Ok(pipeline) => pipeline,
-                    Err(error) => {
-                        return if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine };
-                    }
-                };
-                let flow = self.execute(&pipeline, command, background, interactive);
+                let flow = self.run_clause(clause.text(line), false, interactive)?;
                 if flow != Flow::Continue {
-                    return flow;
+                    return Ok(flow);
                 }
             }
             previous = clause.link;
         }
-        Flow::Continue
+        Ok(Flow::Continue)
+    }
+
+    #[inline(never)]
+    fn run_clause(&mut self, command: &[u8], background: bool, interactive: bool) -> Result<Flow, Error> {
+        let mut pipeline = Pipeline::empty();
+        pipeline.load_single(command, self.status, self.last_background)?;
+        Ok(self.execute(&pipeline, command, background, interactive))
     }
 
     fn parse_error(&mut self, error: Error, interactive: bool) -> bool {
@@ -305,28 +327,40 @@ impl Shell<'_> {
             return Flow::Continue;
         }
         if pipeline.len() == 1 && !background {
+            let compound = pipeline.compound(0, line);
             let mut args = pipeline.args(0);
-            if let Some(name) = args.next().filter(|name| is_builtin(name)) {
+            let builtin = args.next().filter(|name| is_builtin(name));
+            if compound.is_some() || builtin.is_some() {
                 let mut saved = SavedDescriptors::new();
                 let redirected = redirection::apply(pipeline.redirections(0), self.noclobber, |fd| saved.save(fd));
-                self.status = match redirected {
-                    Ok(()) => {
-                        let terminal = self.terminal.map(|tty| tty.with_descriptor(|fd| saved.original(fd)));
-                        self.builtin(name, args, terminal)
+                let mut flow = Flow::Continue;
+                if redirected.is_ok() {
+                    let original = self.terminal;
+                    let terminal = original.map(|tty| tty.with_descriptor(|fd| saved.original(fd)));
+                    if let Some(source) = compound {
+                        self.terminal = terminal;
+                        flow = self.run_if(source, interactive).unwrap_or_else(|error| {
+                            if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine }
+                        });
+                        self.terminal = original;
+                    } else if let Some(name) = builtin {
+                        self.status = self.builtin(name, args, terminal);
+                        if name == b"exit" {
+                            flow = Flow::Exit;
+                        }
                     }
-                    Err(_) => 1,
-                };
+                } else {
+                    self.status = 1;
+                    if !interactive && builtin.is_some_and(is_special_builtin) {
+                        flow = Flow::Exit;
+                    }
+                }
                 if saved.restore().is_err() {
                     diagnostic(NAME, b"", b"cannot restore descriptors");
                     self.status = 1;
                     return Flow::Exit;
                 }
-                let should_exit = if redirected.is_ok() {
-                    name == b"exit"
-                } else {
-                    !interactive && is_special_builtin(name)
-                };
-                return if should_exit { Flow::Exit } else { Flow::Continue };
+                return flow;
             }
         }
         let (status, stopped) = self.launch(Work::Pipeline(pipeline), line, background, interactive);
@@ -382,7 +416,7 @@ impl Shell<'_> {
         };
         let n = match work {
             Work::Pipeline(pipeline) => pipeline.len(),
-            Work::AndOr { .. } => 1,
+            Work::AndOr(_) => 1,
         };
         let mut endpoints = [(0, 0); MAX_STAGES - 1];
         for i in 0..n - 1 {
@@ -431,8 +465,8 @@ impl Shell<'_> {
                         exit(1);
                     }
                     match work {
-                        Work::Pipeline(pipeline) => self.child(pipeline, pipes, stage, background),
-                        Work::AndOr { chain, source } => self.and_or_child(chain, source),
+                        Work::Pipeline(pipeline) => self.child(pipeline, line, pipes, stage, background),
+                        Work::AndOr(source) => self.and_or_child(source),
                     }
                 }
                 Ok(pid) => {
@@ -523,18 +557,26 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn and_or_child(&mut self, chain: &[Clause], source: &[u8]) -> ! {
+    fn and_or_child(&mut self, source: &[u8]) -> ! {
         if self.terminal.is_none() && empty_input().is_err() {
             diagnostic(NAME, b"", b"cannot replace background stdin");
             exit(1);
         }
-        self.job_subshell = self.terminal.take().is_some();
-        self.jobs.clear();
-        self.run_chain(chain, source, false, false);
+        self.enter_job_subshell();
+        if let Err(error) = self.run_chain(source, false) {
+            self.parse_error(error, false);
+        }
         exit(i32::from(self.status));
     }
 
-    fn child(&mut self, pipeline: &Pipeline, pipes: &[Pipe], stage: usize, background: bool) -> ! {
+    fn enter_job_subshell(&mut self) {
+        self.job_subshell |= self.terminal.take().is_some();
+        self.jobs.clear();
+    }
+
+    fn child(
+        &mut self, pipeline: &Pipeline, line: &[u8], pipes: &[Pipe], stage: usize, background: bool,
+    ) -> ! {
         let input = stage.checked_sub(1).map(|i| pipes[i].0);
         let output = pipes.get(stage).map(|pipe| pipe.1);
         if input.is_some_and(|fd| dup2(fd, 0).is_err()) || output.is_some_and(|fd| dup2(fd, 1).is_err()) {
@@ -548,6 +590,13 @@ impl Shell<'_> {
         }
         if redirection::apply(pipeline.redirections(stage), self.noclobber, |_| Ok(())).is_err() {
             exit(1);
+        }
+        if let Some(source) = pipeline.compound(stage, line) {
+            self.enter_job_subshell();
+            if let Err(error) = self.run_if(source, false) {
+                self.parse_error(error, false);
+            }
+            exit(i32::from(self.status));
         }
         let mut args = pipeline.args(stage);
         let Some(command) = args.next() else {

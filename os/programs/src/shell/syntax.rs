@@ -1,4 +1,10 @@
 //! The shell parser is independent of process and file descriptor operations.
+mod conditional;
+
+use conditional::{Keyword, MAX_IF_DEPTH};
+#[cfg(any(target_arch = "dcpu32", test))]
+pub(super) use conditional::IfBranches;
+
 pub const MAX_LINE: usize = 1024;
 pub const MAX_STAGES: usize = 6;
 pub(super) const MAX_ARGS: usize = 64;
@@ -34,10 +40,11 @@ struct Stage {
     end: usize,
     first_redirect: usize,
     end_redirect: usize,
+    compound: (u16, u16),
 }
 
 impl Stage {
-    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0 };
+    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +105,8 @@ pub(super) struct Boundary {
     pub end: usize,
     pub next: usize,
     pub link: Link,
+    #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+    present: bool,
 }
 
 impl Boundary {
@@ -105,8 +114,7 @@ impl Boundary {
         if self.link == Link::End {
             return true;
         }
-        let tail = line[self.next..].trim_ascii_start();
-        !self.link.conditional() && (tail.is_empty() || tail.starts_with(b"#"))
+        !self.link.conditional() && skip_layout(line, self.next, true) == line.len()
     }
 }
 
@@ -120,8 +128,6 @@ pub(super) struct Clause {
 
 #[cfg(any(target_arch = "dcpu32", test))]
 impl Clause {
-    const EMPTY: Self = Self { start: 0, end: 0, link: Link::End };
-
     pub(super) fn text(self, line: &[u8]) -> &[u8] {
         &line[self.start as usize..self.end as usize]
     }
@@ -132,50 +138,51 @@ impl Clause {
     }
 }
 
-// The shortest list has one byte per command and one per separator.
+// Walk the validated source instead of retaining a worst-case clause array
+// on the guest stack for each nested compound command.
 #[cfg(any(target_arch = "dcpu32", test))]
-const MAX_CLAUSES: usize = MAX_LINE.div_ceil(2);
-
-#[cfg(any(target_arch = "dcpu32", test))]
-pub(super) struct CommandList {
-    clauses: [Clause; MAX_CLAUSES],
-    len: usize,
+#[derive(Clone, Copy)]
+pub(super) struct CommandList<'a> {
+    source: &'a [u8],
+    at: usize,
+    previous: Link,
+    finished: bool,
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
-impl CommandList {
-    pub(super) fn parse(line: &[u8]) -> Result<Self, Error> {
-        if line.len() > MAX_LINE {
-            return Err(Error::Limit);
-        }
-        let mut list = Self { clauses: [Clause::EMPTY; MAX_CLAUSES], len: 0 };
-        let mut start = 0;
-        loop {
-            let tail = &line[start..];
-            // The structural pass uses non-empty placeholders. Real
-            // expansions belong to the command selected for execution.
-            let (pipeline, boundary) = Pipeline::parse_prefix(tail, 0, Some(1))?;
-            if pipeline.is_empty() {
-                if list.len != 0 {
-                    return Err(Error::Incomplete);
-                }
-                return Ok(list);
-            }
-            *list.clauses.get_mut(list.len).ok_or(Error::Limit)? = Clause {
-                start: start as u16,
-                end: (start + boundary.end) as u16,
-                link: boundary.link,
-            };
-            list.len += 1;
-            if boundary.ends_line(tail) {
-                return Ok(list);
-            }
-            start += boundary.next;
-        }
+impl<'a> CommandList<'a> {
+    pub(super) fn new(source: &'a [u8]) -> Self {
+        Self { source, at: 0, previous: Link::End, finished: false }
     }
 
-    pub(super) fn clauses(&self) -> &[Clause] {
-        &self.clauses[..self.len]
+    pub(super) fn validate(mut self) -> Result<(), Error> {
+        while self.next()?.is_some() {}
+        Ok(())
+    }
+
+    pub(super) fn next(&mut self) -> Result<Option<Clause>, Error> {
+        if self.finished {
+            return Ok(None);
+        }
+        let start = self.at;
+        let tail = &self.source[start..];
+        // Only selected clauses perform real expansions.
+        let boundary = Pipeline::validated_boundary(tail, 0)?;
+        if !boundary.present {
+            if self.previous.conditional() {
+                return Err(Error::Incomplete);
+            }
+            self.finished = true;
+            return Ok(None);
+        }
+        self.at += boundary.next;
+        self.previous = boundary.link;
+        self.finished = boundary.ends_line(tail);
+        Ok(Some(Clause {
+            start: start as u16,
+            end: (start + boundary.end) as u16,
+            link: boundary.link,
+        }))
     }
 }
 
@@ -189,6 +196,17 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    pub(super) const fn empty() -> Self {
+        Self {
+            text: [0; MAX_LINE],
+            words: [Word::EMPTY; MAX_ARGS],
+            redirects: [RedirectWord::EMPTY; MAX_REDIRECTIONS],
+            stages: [Stage::EMPTY; MAX_STAGES],
+            len: 0,
+            background_end: None,
+        }
+    }
+
     pub fn parse(line: &[u8], status: u8) -> Result<Self, Error> {
         Self::parse_with_background(line, status, None)
     }
@@ -196,61 +214,110 @@ impl Pipeline {
     pub(super) fn parse_with_background(
         line: &[u8], status: u8, last_background: Option<i32>,
     ) -> Result<Self, Error> {
-        let (pipeline, boundary) = Self::parse_prefix(line, status, last_background).map_err(|error| {
+        let mut pipeline = Self::empty();
+        pipeline.load_single(line, status, last_background)?;
+        Ok(pipeline)
+    }
+
+    pub(super) fn load_single(
+        &mut self, line: &[u8], status: u8, last_background: Option<i32>,
+    ) -> Result<(), Error> {
+        let boundary = self.load_prefix(line, status, last_background).map_err(|error| {
             match error {
                 Error::Incomplete | Error::EscapedNewline => Error::Syntax,
                 error => error,
             }
         })?;
         if boundary.link == Link::End || (boundary.link == Link::Background && boundary.ends_line(line)) {
-            Ok(pipeline)
+            Ok(())
         } else {
             Err(Error::Unsupported)
         }
     }
 
+    #[cfg(test)]
     pub(super) fn parse_prefix(
         line: &[u8], status: u8, last_background: Option<i32>,
     ) -> Result<(Self, Boundary), Error> {
+        let mut pipeline = Self::empty();
+        let boundary = pipeline.load_prefix(line, status, last_background)?;
+        Ok((pipeline, boundary))
+    }
+
+    pub(super) fn load_prefix(
+        &mut self, line: &[u8], status: u8, last_background: Option<i32>,
+    ) -> Result<Boundary, Error> {
+        self.parse_prefix_depth(line, status, last_background, 0)
+    }
+
+    #[inline(never)]
+    fn validated_boundary(line: &[u8], depth: u8) -> Result<Boundary, Error> {
+        Self::empty().parse_prefix_depth(line, 0, Some(1), depth)
+    }
+
+    #[inline(never)]
+    fn parse_prefix_depth(
+        &mut self, line: &[u8], status: u8, last_background: Option<i32>, depth: u8,
+    ) -> Result<Boundary, Error> {
         if line.len() > MAX_LINE {
             return Err(Error::Limit);
         }
-        let mut pipeline = Self {
-            text: [0; MAX_LINE],
-            words: [Word::EMPTY; MAX_ARGS],
-            redirects: [RedirectWord::EMPTY; MAX_REDIRECTIONS],
-            stages: [Stage::EMPTY; MAX_STAGES],
-            len: 0,
-            background_end: None,
-        };
+        self.len = 0;
         let mut lexer = Lexer { line, at: 0, used: 0, status, last_background };
         let mut args = 0;
         let mut stage = Stage::EMPTY;
         let mut present = false;
         let boundary = loop {
-            match lexer.next(&mut pipeline.text, true, !present)? {
+            lexer.at = skip_layout(line, lexer.at, !present);
+            let compound = stage.compound.1 != 0;
+            if !present {
+                if let Some((keyword, after_if)) = Keyword::at(line, lexer.at) {
+                    if keyword != Keyword::If {
+                        return Err(Error::Syntax);
+                    }
+                    if depth == MAX_IF_DEPTH {
+                        return Err(Error::Limit);
+                    }
+                    let start = lexer.at;
+                    lexer.at = conditional::IfBranches::end(line, after_if, depth + 1)?;
+                    stage.compound = (start as u16, lexer.at as u16);
+                    present = true;
+                    continue;
+                }
+            }
+            let token = if compound && depth != 0
+                && Keyword::at(line, lexer.at).is_some_and(|(word, _)| word != Keyword::If)
+            {
+                // A nested compound command can end just before its parent's reserved word.
+                Token::Boundary(Link::End, lexer.at)
+            } else {
+                lexer.next(&mut self.text, true)?
+            };
+            match token {
+                Token::Word(_) | Token::Absent if compound => return Err(Error::Syntax),
                 Token::Word(word) => {
-                    *pipeline.words.get_mut(args).ok_or(Error::Limit)? = word;
+                    *self.words.get_mut(args).ok_or(Error::Limit)? = word;
                     args += 1;
                     stage.end = args;
                     present = true;
                 }
                 Token::Absent => present = true,
                 Token::Redirect { fd, kind } => {
-                    let Token::Word(operand) = lexer.next(&mut pipeline.text, false, false)? else {
+                    lexer.at = skip_layout(line, lexer.at, false);
+                    let Token::Word(operand) = lexer.next(&mut self.text, false)? else {
                         return Err(Error::Syntax);
                     };
-                    *pipeline.redirects.get_mut(stage.end_redirect).ok_or(Error::Limit)? =
+                    *self.redirects.get_mut(stage.end_redirect).ok_or(Error::Limit)? =
                         RedirectWord { fd, kind, operand };
                     stage.end_redirect += 1;
                     present = true;
                 }
                 token @ (Token::Pipe | Token::Boundary(_, _)) => {
                     if present {
-                        *pipeline.stages.get_mut(pipeline.len).ok_or(Error::Limit)? = stage;
-                        pipeline.len += 1;
+                        *self.stages.get_mut(self.len).ok_or(Error::Limit)? = stage;
+                        self.len += 1;
                     } else if matches!(token, Token::Boundary(Link::End, _)) {
-                        if pipeline.len != 0 {
+                        if self.len != 0 {
                             return Err(Error::Incomplete);
                         }
                     } else {
@@ -258,13 +325,14 @@ impl Pipeline {
                     }
                     match token {
                         Token::Boundary(link, end) => {
-                            pipeline.background_end = (link == Link::Background).then_some(end);
-                            break Boundary { end, next: lexer.at, link };
+                            self.background_end = (link == Link::Background).then_some(end);
+                            break Boundary { end, next: lexer.at, link, present: self.len != 0 };
                         }
                         _ => {
                             stage = Stage {
                                 first: args, end: args,
                                 first_redirect: stage.end_redirect, end_redirect: stage.end_redirect,
+                                compound: (0, 0),
                             };
                             present = false;
                         }
@@ -272,7 +340,7 @@ impl Pipeline {
                 }
             }
         };
-        Ok((pipeline, boundary))
+        Ok(boundary)
     }
 
     pub fn len(&self) -> usize {
@@ -285,6 +353,12 @@ impl Pipeline {
 
     pub fn is_background(&self) -> bool {
         self.background_end.is_some()
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn compound<'a>(&self, index: usize, source: &'a [u8]) -> Option<&'a [u8]> {
+        let (start, end) = self.stages[index].compound;
+        (end != 0).then(|| &source[usize::from(start)..usize::from(end)])
     }
 
     pub fn args(&self, index: usize) -> impl ExactSizeIterator<Item = &[u8]> {
@@ -339,27 +413,24 @@ struct Lexer<'a> {
     last_background: Option<i32>,
 }
 
-impl Lexer<'_> {
-    fn next(
-        &mut self, data: &mut [u8], allow_fd_prefix: bool, allow_linebreak: bool,
-    ) -> Result<Token, Error> {
-        loop {
-            while matches!(self.peek(), Some(b' ' | b'\t')) {
-                self.at += 1;
-            }
-            if !allow_linebreak {
-                break;
-            }
-            if self.peek() == Some(b'#') {
-                while !matches!(self.peek(), None | Some(b'\n')) {
-                    self.at += 1;
-                }
-            }
-            if self.peek() != Some(b'\n') {
-                break;
-            }
-            self.at += 1;
+fn skip_layout(line: &[u8], mut at: usize, linebreak: bool) -> usize {
+    loop {
+        match line.get(at) {
+            Some(b' ' | b'\t') => at += 1,
+            Some(b'\n') if linebreak => at += 1,
+            Some(b'#') if linebreak => at = comment_end(line, at),
+            _ => return at,
         }
+    }
+}
+
+fn comment_end(line: &[u8], at: usize) -> usize {
+    line[at..].iter().position(|&byte| byte == b'\n')
+        .map_or(line.len(), |count| at + count)
+}
+
+impl Lexer<'_> {
+    fn next(&mut self, data: &mut [u8], allow_fd_prefix: bool) -> Result<Token, Error> {
         let mut fd = None;
         if allow_fd_prefix {
             let digits = self.line[self.at..].iter().take_while(|digit| digit.is_ascii_digit()).count();
@@ -371,7 +442,19 @@ impl Lexer<'_> {
         }
         let end = self.at;
         match self.peek() {
-            None | Some(b'#' | b'\n') => return Ok(Token::Boundary(Link::End, end)),
+            None => return Ok(Token::Boundary(Link::End, end)),
+            Some(b'#' | b'\n') => {
+                if self.peek() == Some(b'#') {
+                    self.at = comment_end(self.line, self.at);
+                }
+                let link = if self.peek() == Some(b'\n') {
+                    self.at += 1;
+                    Link::Sequence
+                } else {
+                    Link::End
+                };
+                return Ok(Token::Boundary(link, end));
+            }
             Some(b';') => {
                 self.at += 1;
                 return Ok(Token::Boundary(Link::Sequence, end));
@@ -513,6 +596,10 @@ impl Lexer<'_> {
 mod tests {
     use super::*;
 
+    fn parse_list(line: &[u8]) -> Result<(), Error> {
+        CommandList::new(line).validate()
+    }
+
     #[test]
     fn quoted_parts_and_input_are_preserved_without_spurious_arguments() {
         let p = Pipeline::parse(br#"cat 'two words' a\|b x"" z\# "" '"quoted"'|wc -l <'file name' # comment"#, 0).unwrap();
@@ -561,8 +648,8 @@ mod tests {
     #[test]
     fn command_list_preserves_pipeline_and_redirection_syntax() {
         let line = br#": || c 2>&1|d >&-&& e "&;" & wait $!; : # comment"#;
-        let list = CommandList::parse(line).unwrap();
-        let actual = list.clauses().iter()
+        let mut list = CommandList::new(line);
+        let actual = core::iter::from_fn(|| list.next().unwrap())
             .map(|clause| (clause.text(line).trim_ascii(), clause.link));
         assert!(actual.eq([
             (b":".as_slice(), Link::Or),
@@ -576,14 +663,14 @@ mod tests {
     #[test]
     fn lists_validate_all_clauses_and_allow_trailing_separators() {
         for line in [b";ls".as_slice(), b":;;ls", b":; : || cat >", b"a|&b"] {
-            assert_eq!(CommandList::parse(line).err(), Some(Error::Syntax));
+            assert_eq!(parse_list(line).err(), Some(Error::Syntax));
         }
-        assert_eq!(CommandList::parse(b": &&").err(), Some(Error::Incomplete));
-        assert_eq!(CommandList::parse(b": || # comment").err(), Some(Error::Incomplete));
-        assert!(CommandList::parse(b": && :;").is_ok());
-        assert!(CommandList::parse(b": & cat >$!").is_ok());
-        assert!(CommandList::parse(b": || cat >$!").is_ok());
-        assert!(CommandList::parse(b": & # comment").is_ok());
+        assert_eq!(parse_list(b": &&").err(), Some(Error::Incomplete));
+        assert_eq!(parse_list(b": || # comment").err(), Some(Error::Incomplete));
+        assert!(parse_list(b": && :;").is_ok());
+        assert!(parse_list(b": & cat >$!").is_ok());
+        assert!(parse_list(b": || cat >$!").is_ok());
+        assert!(parse_list(b": & # comment").is_ok());
     }
 
     #[test]
@@ -591,11 +678,51 @@ mod tests {
         let pipeline = Pipeline::parse(b"cat 'first\\\nsecond' \"line\nbreak\" | # comment\n\n wc -c", 0).unwrap();
         assert!(pipeline.args(0).eq([b"cat".as_slice(), b"first\\\nsecond", b"line\nbreak"]));
         assert!(pipeline.args(1).eq([b"wc".as_slice(), b"-c"]));
-        assert!(CommandList::parse(b": && # comment\\\n\n# another comment\n:").is_ok());
+        assert!(parse_list(b": && # comment\\\n\n# another comment\n:").is_ok());
         assert_eq!(Pipeline::parse_prefix(b"cat | # comment", 0, None).err(), Some(Error::Incomplete));
         assert_eq!(Pipeline::parse_prefix(b"cat 'unterminated", 0, None).err(), Some(Error::Incomplete));
         assert_eq!(Pipeline::parse_prefix(b"cat >\n", 0, None).err(), Some(Error::Syntax));
         assert_eq!(Pipeline::parse_prefix(b"cat $\\", 0, None).err(), Some(Error::EscapedNewline));
+    }
+
+    #[test]
+    fn if_branches_reserve_keywords_only_at_command_boundaries() {
+        let source = b"if test ''; then 'fi'; elif :; then if :; then pwd; fi fi >out | wc";
+        let pipeline = Pipeline::parse(source, 0).unwrap();
+        assert_eq!(pipeline.len(), 2);
+        assert_eq!(pipeline.redirections(0).next().unwrap().operand, b"out");
+        let mut branches = IfBranches::new(pipeline.compound(0, source).unwrap());
+        let first = branches.next().unwrap().unwrap();
+        assert_eq!(first.condition.unwrap().trim_ascii(), b"test '';");
+        assert_eq!(first.consequent.trim_ascii(), b"'fi';");
+        let second = branches.next().unwrap().unwrap();
+        assert_eq!(second.consequent.trim_ascii(), b"if :; then pwd; fi");
+        assert!(branches.next().unwrap().is_none());
+        for line in [b"cat if then elif else fi".as_slice(), b"'if' then", br"i\f then", b"ifname"] {
+            assert!(Pipeline::parse(line, 0).unwrap().compound(0, line).is_none());
+        }
+    }
+
+    #[test]
+    fn incomplete_and_malformed_if_are_distinct_before_any_execution() {
+        assert_eq!(parse_list(b":; if :; then pwd").err(), Some(Error::Incomplete));
+        assert_eq!(parse_list(b"if :; then\n# comment\nfi").err(), Some(Error::Syntax));
+        assert_eq!(parse_list(b"if : &&\nthen :; fi").err(), Some(Error::Syntax));
+        assert_eq!(parse_list(b"if :; then :; else :; elif :; then :; fi").err(), Some(Error::Syntax));
+        assert_eq!(parse_list(b"if :; then :; fi cat").err(), Some(Error::Syntax));
+        let mut nested = [0; MAX_LINE];
+        let mut len = 0;
+        for _ in 0..=MAX_IF_DEPTH {
+            nested[len..len + 11].copy_from_slice(b"if :; then ");
+            len += 11;
+        }
+        nested[len] = b':';
+        len += 1;
+        for _ in 0..=MAX_IF_DEPTH {
+            nested[len..len + 4].copy_from_slice(b"; fi");
+            len += 4;
+        }
+        assert_eq!(parse_list(&nested[..len]).err(), Some(Error::Limit));
     }
 
     #[test]

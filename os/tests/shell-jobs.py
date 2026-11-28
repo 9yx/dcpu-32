@@ -263,6 +263,29 @@ def multiline_input(master):
     prompt(master)
 
 
+def conditional_input(master):
+    os.write(master, b"if :; then\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"pwd >/tmp/if-cancelled\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"\x03")
+    prompt(master)
+    absent = command_at_prompt(master, b"cat /tmp/if-cancelled")
+    assert b"cat: /tmp/if-cancelled:" in absent, absent
+
+    os.write(master, b"if :\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"then pwd\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"fi\n")
+    selected = prompt(master)
+    assert b"\r\n/\r\n$ " in selected, selected
+
+    command_at_prompt(master, b"pwd >/tmp/if-input")
+    redirected = command_at_prompt(master, b"if :; then cat; fi </tmp/if-input")
+    assert b"\r\n/\r\n$ " in redirected, redirected
+
+
 def background_script_input(master):
     os.write(master, b"sh -s\n")
     receive(master, lambda data: b"sh -s\r\n" in data)
@@ -311,6 +334,7 @@ def run(image, archive, check_fork_failure):
                 wait_for_background(master)
                 command_lists(master)
                 multiline_input(master)
+                conditional_input(master)
                 background_script_input(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
@@ -379,4 +403,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists and multiline input passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input and if passed")
