@@ -5,7 +5,7 @@ use core::ptr::addr_of_mut;
 use dcpu32_os_abi::{WCONTINUED, WNOHANG, WUNTRACED};
 use dcpu32_user::signal::{
     kill, raise, sigaction, signal_bit, sigpending, sigprocmask, SigAction, SA_NOCLDSTOP,
-    SA_NOCLDWAIT, SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGUSR1,
+    SA_NOCLDWAIT, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGUSR1,
     SIGUSR2, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
 use dcpu32_user::{
@@ -149,6 +149,29 @@ fn check_stop_continue() {
     close(output).unwrap();
 }
 
+fn check_orphaned_job() {
+    let parent = fork().unwrap();
+    if parent == 0 {
+        let job = fork().unwrap();
+        if job == 0 {
+            setpgid(0, 0).unwrap();
+            let signals = signal_bit(SIGHUP).unwrap() | signal_bit(SIGCONT).unwrap();
+            sigprocmask(SIG_BLOCK, Some(signals)).unwrap();
+            raise(SIGSTOP).unwrap();
+            assert_eq!(getppid(), Ok(1));
+            assert_eq!(sigpending(), Ok(signals));
+            sigprocmask(SIG_UNBLOCK, Some(signals)).unwrap();
+            exit(99);
+        }
+        assert_eq!(waitpid(job, WUNTRACED), Ok((job, SIGSTOP << 8 | 0x7f)));
+        exit(32);
+    }
+    assert_eq!(waitpid(parent, 0), Ok((parent, 32 << 8)));
+    let (adopted, status) = waitpid(-1, 0).unwrap();
+    assert!(adopted > 1);
+    assert_eq!(status, SIGHUP);
+}
+
 extern "C" fn child_notice(number: i32) {
     assert_eq!(number, SIGCHLD);
     let visits = addr_of_mut!(CHILD_NOTICES);
@@ -265,6 +288,7 @@ fn run() -> i32 {
     check_signals();
     check_kill();
     check_stop_continue();
+    check_orphaned_job();
     check_child_signals();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))

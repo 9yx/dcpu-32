@@ -1,8 +1,8 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL, SERVER};
-use dcpu32_os_abi::signal::{RESTART_DEFERRED, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU};
-use dcpu32_os_abi::{GETPGID, GETPPID, GETSID, SETPGID, SETSID, WCONTINUED, WNOHANG, WUNTRACED};
+use dcpu32_os_abi::signal::{RESTART_DEFERRED, SIGCONT, SIGHUP, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU};
+use dcpu32_os_abi::{GETPGID, GETPPID, GETSID, MAX_TASKS, SETPGID, SETSID, WCONTINUED, WNOHANG, WUNTRACED};
 
 const EPERM: u32 = 1;
 const ESRCH: u32 = 3;
@@ -178,13 +178,36 @@ impl Kernel {
 
     pub(super) fn orphaned_group(&self, membership: Membership) -> bool {
         !self.group_members(membership.group).any(|task| {
-            task.alive() && self.process_slot(task.parent).is_some_and(|parent| {
+            // PID 1 may also be a shell. Its real children still link jobs;
+            // system adoption only changes the parent used for getppid/wait.
+            task.alive() && !task.adopted && self.process_slot(task.parent).is_some_and(|parent| {
                 let parent = &self.tasks[parent];
                 parent.alive()
                     && parent.membership.same_session(membership)
                     && parent.membership.group != membership.group
             })
         })
+    }
+
+    pub(super) fn linked_stopped_groups(&self) -> [Option<Membership>; MAX_TASKS] {
+        core::array::from_fn(|slot| {
+            let task = &self.tasks[slot];
+            (task.alive() && task.stopped && !self.orphaned_group(task.membership))
+                .then_some(task.membership)
+        })
+    }
+
+    pub(super) fn notify_orphaned_groups(&mut self, linked: [Option<Membership>; MAX_TASKS]) {
+        for membership in linked.into_iter().flatten() {
+            // A group may have more than one stopped member in the snapshot.
+            // Once notified, its members have continued, so it cannot match again.
+            if self.group_members(membership.group).any(|task| task.alive() && task.stopped)
+                && self.orphaned_group(membership)
+            {
+                self.signal_group(membership, SIGHUP);
+                self.signal_group(membership, SIGCONT);
+            }
+        }
     }
 
     fn in_console_background(&self, membership: Membership) -> bool {

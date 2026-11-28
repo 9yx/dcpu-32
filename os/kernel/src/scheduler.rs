@@ -100,6 +100,7 @@ struct Task {
     pid: u32,
     parent: u32,
     membership: Membership,
+    adopted: bool,
     executed: bool,
     // IPC and child waits continue to own their state during a job stop.
     stopped: bool,
@@ -116,6 +117,7 @@ impl Task {
         pid: 0,
         parent: 0,
         membership: Membership::new(0),
+        adopted: false,
         executed: false,
         stopped: false,
         job_change: None,
@@ -320,6 +322,7 @@ impl Kernel {
     fn terminate(&mut self, status: u32) {
         let dead = self.current;
         let pid = self.tasks[dead].pid;
+        let linked_jobs = self.linked_stopped_groups();
         let adopter = if dead != 0 && self.tasks[0].alive() {
             1
         } else {
@@ -331,6 +334,7 @@ impl Kernel {
                     task.release();
                 } else {
                     task.parent = adopter;
+                    task.adopted = true;
                 }
             }
         }
@@ -353,6 +357,7 @@ impl Kernel {
         }
 
         self.close_calls(dead, pid);
+        self.notify_orphaned_groups(linked_jobs);
         if !self.is_service(dead) {
             self.wake_posix_receiver();
         }
@@ -458,6 +463,7 @@ impl Kernel {
             frame,
             state: State::ForkPending,
             membership: self.tasks[parent].membership,
+            adopted: false,
             executed: false,
             stopped: false,
             job_change: None,
@@ -1763,6 +1769,56 @@ mod tests {
         assert_eq!(k.tasks[last].parent, 0);
         run(&mut k, last, 0, 0, [0; 4]);
         assert_eq!(k.tasks[last].state, State::Dead);
+    }
+
+    #[test]
+    fn last_linking_member_exit_notifies_the_entire_stopped_group() {
+        use dcpu32_os_abi::signal::{signal_bit, SIGCONT, SIGHUP, SIGSTOP, SIG_BLOCK};
+        use dcpu32_os_abi::{WCONTINUED, WUNTRACED};
+
+        let mut k = boot();
+        let (parent, _) = fork(&mut k, CLIENT);
+        let (leader, group) = fork(&mut k, parent);
+        run(&mut k, parent, SETPGID, group, [0; 4]);
+        let (inside, _) = fork(&mut k, leader);
+        let (outside, link) = fork(&mut k, CLIENT);
+        run(&mut k, CLIENT, SETPGID, link, [group, 0, 0, 0]);
+
+        let signals = signal_bit(SIGHUP).unwrap() | signal_bit(SIGCONT).unwrap();
+        for slot in [leader, inside] {
+            run(&mut k, slot, SIGMASK, SIG_BLOCK, [signals, 1, 0, 0]);
+        }
+        run(&mut k, leader, SIGRAISE, SIGSTOP as u32, [0; 4]);
+        run(&mut k, parent, WAITPID, group, [WUNTRACED, 0, 0, 0]);
+        run(&mut k, parent, 0, 0, [0; 4]);
+        assert_eq!(k.tasks[leader].parent, 1);
+        assert!(k.tasks[leader].stopped);
+        assert!(!k.orphaned_group(k.tasks[leader].membership));
+        run(&mut k, inside, SIGPENDING, 0, [0; 4]);
+        assert_eq!(k.tasks[inside].frame.payload()[0], 0);
+
+        run(&mut k, outside, 0, 0, [0; 4]);
+        assert!(k.orphaned_group(k.tasks[leader].membership));
+        assert!(!k.tasks[leader].stopped);
+        run(&mut k, CLIENT, WAITPID, group, [WCONTINUED, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [group, 0xffff, 0, 0]);
+        for slot in [leader, inside] {
+            run(&mut k, slot, SIGPENDING, 0, [0; 4]);
+            assert_eq!(k.tasks[slot].frame.payload()[0], signals);
+        }
+    }
+
+    #[test]
+    fn exit_does_not_continue_a_group_that_was_already_orphaned() {
+        use dcpu32_os_abi::signal::SIGSTOP;
+
+        let mut k = boot();
+        let (stopped, _) = fork(&mut k, CLIENT);
+        let (other, _) = fork(&mut k, CLIENT);
+        assert!(k.orphaned_group(k.tasks[stopped].membership));
+        run(&mut k, stopped, SIGRAISE, SIGSTOP as u32, [0; 4]);
+        run(&mut k, other, 0, 0, [0; 4]);
+        assert!(k.tasks[stopped].stopped);
     }
 
     #[test]
