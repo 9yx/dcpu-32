@@ -1,26 +1,46 @@
-//! POSIX elapsed-time interfaces for the board's microsecond clock.
+//! POSIX time interfaces for the board's microsecond clocks.
 pub use crate::stat::Timespec;
 use crate::{EINTR, EINVAL, EIO, EOVERFLOW};
-use dcpu32_os_abi::{CLOCK_MONOTONIC_US, CLOCK_SLEEP_US};
+use dcpu32_os_abi::{
+    CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
+};
 
 pub const CLOCK_MONOTONIC: i32 = 1;
 pub const CLOCK_REALTIME: i32 = 0;
 pub const TIMER_ABSTIME: u32 = 1;
 
-fn check_clock(clock: i32) -> Result<(), u32> {
-    if clock == CLOCK_MONOTONIC { Ok(()) } else { Err(EINVAL) }
+fn read_operation(clock: i32) -> Result<u32, u32> {
+    match clock {
+        CLOCK_MONOTONIC => Ok(CLOCK_MONOTONIC_US),
+        CLOCK_REALTIME => Ok(CLOCK_REALTIME_US),
+        _ => Err(EINVAL),
+    }
 }
 
 pub fn clock_getres(clock: i32) -> Result<Timespec, u32> {
-    check_clock(clock)?;
+    read_operation(clock)?;
     Ok(Timespec::new(0, 1000))
 }
 
 pub fn clock_gettime(clock: i32) -> Result<Timespec, u32> {
-    check_clock(clock)?;
-    let reply = crate::transport::invoke(CLOCK_MONOTONIC_US, 0, [0; 4]);
+    let reply = crate::transport::invoke(read_operation(clock)?, 0, [0; 4]);
     if reply.status == 0 {
         Ok(from_micros(words_to_micros(reply.words[0], reply.words[1])))
+    } else {
+        Err(errno(reply.words[0]))
+    }
+}
+
+pub fn clock_settime(clock: i32, time: Timespec) -> Result<(), u32> {
+    if clock != CLOCK_REALTIME {
+        return Err(EINVAL);
+    }
+    let micros = to_micros(time, false).map_err(|_| EINVAL)?;
+    let reply = crate::transport::invoke(
+        CLOCK_SET_REALTIME_US, 0, [micros as u32, (micros >> 32) as u32, 0, 0],
+    );
+    if reply.status == 0 {
+        Ok(())
     } else {
         Err(errno(reply.words[0]))
     }
@@ -33,15 +53,21 @@ pub fn nanosleep(request: Timespec, remaining: Option<&mut Timespec>) -> Result<
 pub fn clock_nanosleep(
     clock: i32, flags: u32, request: Timespec, remaining: Option<&mut Timespec>,
 ) -> Result<(), u32> {
-    check_clock(clock)?;
-    if flags & !TIMER_ABSTIME != 0 || request.tv_sec < 0 || !(0..1_000_000_000).contains(&request.tv_nsec) {
+    read_operation(clock)?;
+    if flags & !TIMER_ABSTIME != 0 {
         return Err(EINVAL);
     }
-    let nanos = request.tv_nsec as u32;
-    let micros = (request.tv_sec as u64).checked_mul(1_000_000)
-        .and_then(|s| s.checked_add(u64::from(nanos.div_ceil(1000))))
-        .ok_or(EOVERFLOW)?;
-    let reply = crate::transport::invoke(CLOCK_SLEEP_US, flags, [micros as u32, (micros >> 32) as u32, 0, 0]);
+    let micros = to_micros(request, true).map_err(|error| {
+        if flags == TIMER_ABSTIME { EINVAL } else { error }
+    })?;
+    let mode = match (clock, flags) {
+        (_, 0) => 0,
+        (CLOCK_REALTIME, _) => 2,
+        _ => 1,
+    };
+    let reply = crate::transport::invoke(
+        CLOCK_SLEEP_US, mode, [micros as u32, (micros >> 32) as u32, 0, 0],
+    );
     if reply.status == 0 {
         return Ok(());
     }
@@ -49,16 +75,27 @@ pub fn clock_nanosleep(
     if error == EINTR && flags == 0 {
         if let Some(output) = remaining {
             let left = words_to_micros(reply.words[1], reply.words[2]);
-            let fraction = nanos % 1000;
+            let fraction = request.tv_nsec % 1000;
             *output = if left != 0 && fraction != 0 {
                 let whole = from_micros(left - 1);
-                Timespec::new(whole.tv_sec, whole.tv_nsec + fraction as i32)
+                Timespec::new(whole.tv_sec, whole.tv_nsec + fraction)
             } else {
                 from_micros(left)
             };
         }
     }
     Err(error)
+}
+
+fn to_micros(time: Timespec, round_up: bool) -> Result<u64, u32> {
+    if time.tv_sec < 0 || !(0..1_000_000_000).contains(&time.tv_nsec) {
+        return Err(EINVAL);
+    }
+    let nanos = time.tv_nsec as u32;
+    let subsecond = if round_up { nanos.div_ceil(1000) } else { nanos / 1000 };
+    (time.tv_sec as u64).checked_mul(1_000_000)
+        .and_then(|seconds| seconds.checked_add(u64::from(subsecond)))
+        .ok_or(EOVERFLOW)
 }
 
 fn errno(value: u32) -> u32 {

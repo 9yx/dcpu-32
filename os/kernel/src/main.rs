@@ -38,6 +38,7 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
     memory.configure(first_free, ram_bytes);
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     kernel.start(&entries[..count], archive);
+    kernel.init_realtime(interrupts::realtime_epoch());
     kernel.selected()
 }
 
@@ -46,7 +47,7 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
 pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     let frame = unsafe { ptr::read(saved) };
-    let sleep_call = cause == 1 && frame.sleep_call();
+    let changes_timer = cause == 1 && frame.changes_timer();
     let waiting = kernel.waiting_for_uart();
     let timer_irq = if cause == interrupts::EXTERNAL_IRQ {
         interrupts::service(kernel)
@@ -65,7 +66,7 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
         |request| unsafe { (&mut *memory).prepare_exec(request) },
         |request| unsafe { (&*memory).copy_to_caller(request) },
     );
-    if timer_irq || (sleep_call && kernel.sleeping()) {
+    if timer_irq || (changes_timer && kernel.sleeping()) {
         interrupts::arm(kernel.timer_delay());
     }
     let selected = kernel.selected();

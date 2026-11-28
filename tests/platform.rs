@@ -44,7 +44,12 @@ fn boot_ram_and_bus_boundaries() {
 
 #[test]
 fn timer_snapshot_expiry_cancel_rearm_and_wrap() {
-    let mut b = board();
+    let epoch = 0x0123_4567_89ab_cdef;
+    let mut b = board().with_realtime_epoch(epoch);
+    assert_eq!(read(&mut b, TIMER + 24), epoch as u32);
+    assert_eq!(read(&mut b, TIMER + 28), (epoch >> 32) as u32);
+    assert!(b.read(TIMER + 24, Width::Word, Mode::User).is_err());
+    assert!(b.write(TIMER + 28, Width::Word, 0, Mode::Kernel).is_err());
     write(&mut b, IRQ + 12, 1);
     write(&mut b, TIMER + 8, 2);
     write(&mut b, TIMER + 16, 1);
@@ -78,6 +83,8 @@ fn timer_snapshot_expiry_cancel_rearm_and_wrap() {
     assert_eq!(b.pending(), 1);
     write(&mut b, TIMER + 16, 3);
     assert_eq!(b.pending(), 0);
+    assert_eq!(read(&mut b, TIMER + 24), epoch as u32);
+    assert_eq!(read(&mut b, TIMER + 28), (epoch >> 32) as u32);
 }
 
 #[test]

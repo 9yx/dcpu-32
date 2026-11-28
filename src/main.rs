@@ -10,12 +10,13 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const HELP: &str = "dcpu32 asm SOURCE IMAGE
 dcpu32 asm-elf SOURCE APPLICATION
 dcpu32 run IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--console] [--disk FILE | --disk-ro FILE]
 dcpu32 trace IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--disk FILE | --disk-ro FILE]
+Use --rtc-us UNIX_MICROSECONDS to fix the initial calendar clock for run or trace.
 Both run and trace accept --user APPLICATION [--arg VALUE] [--env NAME=VALUE]. In this mode IMAGE is the trap handler.
 dcpu32 elf-info APPLICATION
 Event rows: COMPLETED_STEPS tick MICROSECONDS or COMPLETED_STEPS rx BYTE (decimal)";
@@ -26,6 +27,7 @@ struct Options {
     cached: bool,
     ram: usize,
     console: bool,
+    rtc_us: Option<u64>,
     disk: Option<(PathBuf, bool)>,
     events: Option<PathBuf>,
     user: Option<PathBuf>,
@@ -41,6 +43,7 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
         cached: true,
         ram: 64 << 20,
         console: false,
+        rtc_us: None,
         disk: None,
         events: None,
         user: None,
@@ -59,6 +62,11 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
             "--env" => result.env.push(i.next().ok_or(HELP)?.clone()),
             "--no-cache" => result.cached = false,
             "--console" if !trace => result.console = true,
+            "--rtc-us" if result.rtc_us.is_none() => {
+                result.rtc_us = Some(
+                    i.next().ok_or(HELP)?.parse().map_err(|_| "invalid RTC epoch")?
+                );
+            }
             "--ram-mib" => {
                 let mib: usize = i
                     .next()
@@ -163,6 +171,14 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
     } else {
         Machine::new(Board::new(opts.ram, &kernel)?, opts.cached)
     };
+    let epoch = match opts.rtc_us {
+        Some(epoch) => epoch,
+        None if opts.console => SystemTime::UNIX_EPOCH.elapsed()
+            .map_err(|_| "host time precedes the Unix epoch")?
+            .as_micros().try_into().map_err(|_| "host time exceeds RTC range")?,
+        None => 0,
+    };
+    m.bus = m.bus.with_realtime_epoch(epoch);
     if let Some((path, ro)) = opts.disk {
         let disk = FileDisk::open(path, ro).map_err(|e| e.to_string())?;
         m.bus.attach_disk(Box::new(disk))?;

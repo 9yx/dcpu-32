@@ -901,19 +901,37 @@ pub unsafe extern "C" fn clock_gettime(clock: c_int, result: *mut crate::stat::T
     }
 }
 
+/// # Safety
+/// Time points to a readable timespec.
+#[no_mangle]
+pub unsafe extern "C" fn clock_settime(clock: c_int, time: *const crate::stat::Timespec) -> c_int {
+    if time.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let time = unsafe { read_timespec(time) };
+    match crate::time::clock_settime(clock, time) {
+        Ok(()) => 0,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+unsafe fn read_timespec(time: *const crate::stat::Timespec) -> crate::stat::Timespec {
+    // Read only the public fields. A C caller may leave the reserved word uninitialized.
+    unsafe {
+        crate::stat::Timespec::new(
+            ptr::addr_of!((*time).tv_sec).read(),
+            ptr::addr_of!((*time).tv_nsec).read(),
+        )
+    }
+}
+
 unsafe fn sleep_timespec(
     clock: c_int, flags: u32, request: *const crate::stat::Timespec, remaining: *mut crate::stat::Timespec,
 ) -> Result<(), u32> {
     if request.is_null() {
         return Err(EFAULT as u32);
     }
-    // Read the public fields before writing to a possibly aliased output.
-    let request = unsafe {
-        crate::stat::Timespec::new(
-            ptr::addr_of!((*request).tv_sec).read(),
-            ptr::addr_of!((*request).tv_nsec).read(),
-        )
-    };
+    let request = unsafe { read_timespec(request) };
     let mut left = crate::stat::Timespec::default();
     let result = crate::time::clock_nanosleep(clock, flags, request, Some(&mut left));
     if result == Err(crate::EINTR) && flags == 0 && !remaining.is_null() {

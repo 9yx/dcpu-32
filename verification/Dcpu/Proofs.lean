@@ -50,6 +50,15 @@ theorem kernel_mmio_private (s : State) (hu : s.kernel = false) (k : Access)
   have h : ¬ (0xffff2000 : Word) ≤ m.pa := UInt32.not_le.mpr controller
   simp [classify,hu,h]
 
+/-- Ticks advance the timer independently of the immutable Unix epoch. -/
+theorem realtime_epoch_registers (b : Board) (delta : UInt64) (value : Word) :
+    (b.input (.tick delta)).realtimeEpoch = b.realtimeEpoch ∧
+    b.readPort 0xffff1018 = some (b.realtimeEpoch.toUInt32, b) ∧
+    b.readPort 0xffff101c = some ((b.realtimeEpoch >>> 32).toUInt32, b) ∧
+    b.writePort 0xffff1018 value = none ∧
+    b.writePort 0xffff101c value = none :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 def precise (s t : State) : Prop :=
   t.regs = s.regs ∧ t.usp = s.usp ∧ t.ksp = s.ksp ∧ t.mem = s.mem ∧
   t.board = s.board ∧ t.asid = s.asid ∧ t.ptbr = s.ptbr

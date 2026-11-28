@@ -36,6 +36,7 @@ int check_clock(struct timespec *time) {
     const struct timespec duration = {0, 5000};
     return clock_getres(CLOCK_MONOTONIC, 0) == 0 &&
            clock_gettime(CLOCK_MONOTONIC, time) == 0 &&
+           clock_settime(CLOCK_REALTIME, &duration) == 0 &&
            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, time, 0) == 0 &&
            nanosleep(&duration, 0) == 0;
 }

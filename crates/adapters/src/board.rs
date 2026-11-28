@@ -29,6 +29,7 @@ pub trait SectorStore {
 #[derive(Default)]
 struct Timer {
     now: u64,
+    realtime_epoch: u64,
     snapshot_high: u32,
     delay: u64,
     remaining: u64, // zero when disarmed
@@ -56,6 +57,8 @@ impl Timer {
             8 => self.delay as u32,
             12 => (self.delay >> 32) as u32,
             20 => u32::from(self.remaining != 0) | (u32::from(self.pending) << 1),
+            24 => self.realtime_epoch as u32,
+            28 => (self.realtime_epoch >> 32) as u32,
             _ => return Err(BusError),
         })
     }
@@ -252,6 +255,12 @@ impl Board {
     }
 
     /// Install the medium during cold-start configuration, before running the CPU.
+    /// Set the Unix microseconds present on the timer's reset registers before execution.
+    pub fn with_realtime_epoch(mut self, unix_micros: u64) -> Self {
+        self.timer.realtime_epoch = unix_micros;
+        self
+    }
+
     pub fn attach_disk(&mut self, disk: Box<dyn SectorStore>) -> Result<(), String> {
         if self.disk.media.is_some() {
             return Err("disk slot already occupied".into());

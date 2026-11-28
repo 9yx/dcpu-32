@@ -200,7 +200,10 @@ pub struct Kernel {
     deferred_interrupts: u32,
     foreground_group: u32,
     sleeping: u32,
-    sleep_remaining: [u64; MAX_TASKS],
+    // Elapsed-time countdowns, or Unix deadlines for slots in realtime_sleeping.
+    sleep_time: [u64; MAX_TASKS],
+    realtime_sleeping: u32,
+    realtime: u64,
     clock_raw: u64,
     clock_elapsed: u64,
     tty_recheck: bool,
@@ -221,7 +224,9 @@ impl Kernel {
             deferred_interrupts: 0,
             foreground_group: 1,
             sleeping: 0,
-            sleep_remaining: [0; MAX_TASKS],
+            sleep_time: [0; MAX_TASKS],
+            realtime_sleeping: 0,
+            realtime: 0,
             clock_raw: 0,
             clock_elapsed: 0,
             tty_recheck: false,
@@ -800,7 +805,11 @@ impl Kernel {
             (op @ (COPY_TO_CALLER | COPY_FROM_CALLER), server) if self.is_service(server) => {
                 self.copy_client_buffer(op == COPY_TO_CALLER, transfer)
             }
-            (dcpu32_os_abi::CLOCK_MONOTONIC_US, caller) => self.clock_reply(caller),
+            (dcpu32_os_abi::CLOCK_MONOTONIC_US, caller) => self.clock_reply(caller, self.clock_elapsed),
+            (dcpu32_os_abi::CLOCK_REALTIME_US, caller) => self.clock_reply(caller, self.realtime),
+            (dcpu32_os_abi::CLOCK_SET_REALTIME_US, caller) => {
+                self.set_realtime(caller, frame.regs[B], frame.regs[C]);
+            }
             (dcpu32_os_abi::CLOCK_SLEEP_US, caller) if !self.is_service(caller) => {
                 self.sleep(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
             }
@@ -875,6 +884,41 @@ mod tests {
         assert!(kernel.tasks[CLIENT].runnable());
         assert!(!kernel.tasks[2].runnable());
         kernel.sample_clock(14);
+        assert!(kernel.tasks[2].runnable());
+        assert!(!kernel.sleeping());
+    }
+
+    #[test]
+    fn realtime_steps_recheck_only_absolute_realtime_waits() {
+        use dcpu32_os_abi::{CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US};
+        let mut kernel = boot_four();
+        kernel.init_realtime(1u64 << 32);
+        kernel.sample_clock(10);
+        run(&mut kernel, SERVER, CLOCK_REALTIME_US, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [10, 1, 0, 0]);
+        run(&mut kernel, CLIENT, CLOCK_SLEEP_US, 2, [100, 1, 0, 0]);
+        run(&mut kernel, 2, CLOCK_SLEEP_US, 0, [100, 0, 0, 0]);
+        run(&mut kernel, 3, CLOCK_SLEEP_US, 1, [100, 0, 0, 0]);
+
+        kernel.tasks[SERVER].user_ids.effective = 1000;
+        run(&mut kernel, SERVER, CLOCK_SET_REALTIME_US, 0, [100, 1, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EPERM);
+        assert_eq!(kernel.timer_delay(), 90);
+        kernel.tasks[SERVER].user_ids.effective = 0;
+
+        run(&mut kernel, SERVER, CLOCK_SET_REALTIME_US, 0, [0, 1, 0, 0]);
+        kernel.sample_clock(100);
+        assert!(kernel.tasks[3].runnable());
+        assert!(!kernel.tasks[CLIENT].runnable());
+        assert!(!kernel.tasks[2].runnable());
+        run(&mut kernel, SERVER, CLOCK_MONOTONIC_US, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [100, 0, 0, 0]);
+
+        run(&mut kernel, SERVER, CLOCK_SET_REALTIME_US, 0, [100, 1, 0, 0]);
+        assert!(kernel.tasks[CLIENT].runnable());
+        assert!(!kernel.tasks[2].runnable());
+        assert_eq!(kernel.timer_delay(), 10);
+        kernel.sample_clock(110);
         assert!(kernel.tasks[2].runnable());
         assert!(!kernel.sleeping());
     }

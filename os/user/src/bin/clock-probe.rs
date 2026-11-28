@@ -4,9 +4,10 @@
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use dcpu32_user::signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1};
 use dcpu32_user::time::{
-    clock_getres, clock_gettime, clock_nanosleep, nanosleep, Timespec, CLOCK_MONOTONIC, TIMER_ABSTIME,
+    clock_getres, clock_gettime, clock_nanosleep, clock_settime, nanosleep, Timespec,
+    CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME,
 };
-use dcpu32_user::{close, exit, fork, getpid, pipe, read, waitpid, write, EINTR};
+use dcpu32_user::{close, exit, fork, getpid, pipe, read, setuid, waitpid, write, EINTR, EPERM};
 
 dcpu32_user::entry!(run);
 
@@ -22,7 +23,35 @@ fn monotonic_nanos() -> i64 {
     time.tv_sec * 1_000_000_000 + i64::from(time.tv_nsec)
 }
 
+fn check_realtime() {
+    const UNIX_SECONDS: i64 = 1_700_000_000;
+    assert_eq!(clock_getres(CLOCK_REALTIME), Ok(Timespec::new(0, 1000)));
+    let boot = clock_gettime(CLOCK_REALTIME).unwrap();
+    assert!((UNIX_SECONDS..UNIX_SECONDS + 15).contains(&boot.tv_sec));
+    assert_eq!(clock_settime(CLOCK_MONOTONIC, boot), Err(EINVAL));
+
+    let (reader, writer) = pipe().unwrap();
+    let child = fork().unwrap();
+    let target = Timespec::new(UNIX_SECONDS + 3600, 0);
+    if child == 0 {
+        close(reader).unwrap();
+        assert_eq!(write(writer, b"x"), Ok(1));
+        clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, target, None).unwrap();
+        assert!(clock_gettime(CLOCK_REALTIME).unwrap().tv_sec >= target.tv_sec);
+        setuid(1000).unwrap();
+        assert_eq!(clock_settime(CLOCK_REALTIME, boot), Err(EPERM));
+        exit(0);
+    }
+    close(writer).unwrap();
+    assert_eq!(read(reader, &mut [0]), Ok(1));
+    close(reader).unwrap();
+    nanosleep(Timespec::new(0, 5_000_000), None).unwrap();
+    clock_settime(CLOCK_REALTIME, target).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+}
+
 fn run() -> i32 {
+    check_realtime();
     assert_eq!(clock_getres(CLOCK_MONOTONIC), Ok(Timespec::new(0, 1000)));
     assert_eq!(nanosleep(Timespec::new(0, 1_000_000_000), None), Err(EINVAL));
     let before = monotonic_nanos();

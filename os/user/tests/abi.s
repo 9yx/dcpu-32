@@ -50,6 +50,32 @@ _start:
     LDW A, [A]
     LI B, 6
     BNE A, B, fail
+    LI A, 0 ; CLOCK_REALTIME
+    ADDI B, SP, 80
+    CALL clock_gettime
+    BNE A, ZERO, fail
+    LDW A, [SP+80]
+    BNE A, ZERO, fail
+    LI A, 234
+    STW A, [SP+80]
+    STW ZERO, [SP+84]
+    LI A, 999
+    STW A, [SP+88]
+    SET A, ZERO
+    ADDI B, SP, 80
+    CALL clock_settime
+    BNE A, ZERO, fail
+    SET A, ZERO
+    ADDI B, SP, 80
+    CALL clock_gettime
+    BNE A, ZERO, fail
+    LDW A, [SP+80]
+    LI B, 234
+    BNE A, B, fail
+    LDW A, [SP+84]
+    BNE A, ZERO, fail
+    LDW A, [SP+88]
+    BNE A, ZERO, fail
     CALL getpid
     LI B, 1
     BNE A, B, fail
