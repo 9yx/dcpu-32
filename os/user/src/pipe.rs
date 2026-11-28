@@ -100,11 +100,14 @@ impl Pipe {
     }
 
     pub(crate) fn write(&mut self, data: &[u8], large: bool, stream: bool) -> Option<Result<usize, u32>> {
-        if data.is_empty() {
+        if data.is_empty() && !stream {
             return Some(Ok(0));
         }
         if self.read_closed() || self.write_closed() {
             return Some(Err(EPIPE));
+        }
+        if data.is_empty() {
+            return Some(Ok(0));
         }
         let space = CAPACITY - self.len;
         let nonblocking = self.nonblocking[End::Write as usize];

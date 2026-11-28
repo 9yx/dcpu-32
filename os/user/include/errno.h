@@ -47,6 +47,7 @@ int *__dcpu_errno_location(void);
 #define EPROTOTYPE 91
 #define EPROTONOSUPPORT 93
 #define ENOTSUP 95
+#define EOPNOTSUPP ENOTSUP
 #define EAFNOSUPPORT 97
 #define ENOTCONN 107
 

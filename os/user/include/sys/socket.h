@@ -1,6 +1,8 @@
 #ifndef _DCPU32_SYS_SOCKET_H
 #define _DCPU32_SYS_SOCKET_H
 
+#include <sys/types.h>
+
 #define AF_UNIX 1
 #define AF_LOCAL AF_UNIX
 #define SOCK_STREAM 1
@@ -12,12 +14,19 @@
 #define SHUT_RD 0
 #define SHUT_WR 1
 #define SHUT_RDWR 2
+#define MSG_OOB 0x0001
+#define MSG_PEEK 0x0002
+#define MSG_EOR 0x0080
+#define MSG_WAITALL 0x0100
+#define MSG_NOSIGNAL 0x4000
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 int socketpair(int domain, int type, int protocol, int fds[2]);
+ssize_t send(int socket, const void *buffer, size_t length, int flags);
+ssize_t recv(int socket, void *buffer, size_t length, int flags);
 int shutdown(int socket, int how);
 
 #ifdef __cplusplus

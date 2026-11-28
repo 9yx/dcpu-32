@@ -10,4 +10,4 @@ for image in images:
     )
     assert result.returncode == 0, result
     assert result.stdout == b"socketpair ok\nconsole: stopped\n", result
-print("POSIX socketpair and shutdown passed with duplex bulk I/O, readiness, signals and descriptor sharing")
+print("POSIX socketpair, shutdown, send and recv passed with bulk I/O, message flags and descriptor sharing")

@@ -8,12 +8,13 @@ use dcpu32_user::{
     select::{select, FdSet, Timeval},
     signal::{kill, sigaction, SigAction, SIGPIPE, SIGUSR1},
     socket::{
-        shutdown, socketpair, AF_UNIX, SHUT_RD, SHUT_WR, SOCK_CLOEXEC, SOCK_CLOFORK,
-        SOCK_DGRAM, SOCK_STREAM,
+        recv, send, shutdown, socketpair, AF_UNIX, MSG_EOR, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
+        MSG_WAITALL, SHUT_RD, SHUT_WR, SOCK_CLOEXEC, SOCK_CLOFORK, SOCK_DGRAM, SOCK_NONBLOCK,
+        SOCK_STREAM,
     },
     stat::{S_IFMT, S_IFSOCK},
     time::{nanosleep, Timespec},
-    EAFNOSUPPORT, EAGAIN, EBADF, EINTR, ENOTCONN, ENOTSOCK, EPIPE, EPROTONOSUPPORT, EPROTOTYPE,
+    EAFNOSUPPORT, EAGAIN, EBADF, EINTR, ENOTCONN, ENOTSOCK, EOPNOTSUPP, EPIPE, EPROTONOSUPPORT, EPROTOTYPE,
     FD_CLOEXEC, FD_CLOFORK, F_GETFD, F_GETFL, F_SETFL, O_NONBLOCK, O_RDWR, SEEK_SET,
 };
 
@@ -125,6 +126,77 @@ fn blocked_buffers() {
     close(a).unwrap();
 }
 
+fn message_flags() {
+    let (a, b) = socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+    let mut buffer = [0; 192];
+    assert_eq!(send(-1, b"x", 0), Err(EBADF));
+    assert_eq!(send(1, b"x", 0), Err(ENOTSOCK));
+    assert_eq!(recv(1, &mut buffer, 0), Err(ENOTSOCK));
+    assert_eq!(send(a, b"x", MSG_EOR), Err(EOPNOTSUPP));
+    assert_eq!(recv(b, &mut buffer, MSG_OOB), Err(EOPNOTSUPP));
+    assert_eq!(send(a, b"", 0), Ok(0));
+    assert_eq!(recv(b, &mut [], 0), Ok(0));
+    assert_eq!(recv(b, &mut buffer, MSG_WAITALL), Err(EAGAIN));
+
+    assert_eq!(send(a, b"peek at this message", 0), Ok(20));
+    assert_eq!(recv(b, &mut buffer, MSG_PEEK | MSG_WAITALL), Ok(20));
+    assert_eq!(&buffer[..20], b"peek at this message");
+    assert_eq!(recv(b, &mut buffer[..4], MSG_PEEK), Ok(4));
+    assert_eq!(&buffer[..4], b"peek");
+    assert_eq!(recv(b, &mut buffer, MSG_WAITALL), Ok(20));
+    assert_eq!(&buffer[..20], b"peek at this message");
+    assert_eq!(recv(b, &mut buffer, MSG_PEEK), Err(EAGAIN));
+
+    close(b).unwrap();
+    BROKEN_PIPE.store(false, Relaxed);
+    assert_eq!(send(a, b"", MSG_NOSIGNAL), Err(EPIPE));
+    assert_eq!(send(a, b"x", MSG_NOSIGNAL), Err(EPIPE));
+    assert!(!BROKEN_PIPE.load(Relaxed));
+    assert_eq!(send(a, b"x", 0), Err(EPIPE));
+    assert!(BROKEN_PIPE.load(Relaxed));
+    close(a).unwrap();
+}
+
+fn waitall_across_wakeups() {
+    let (a, b) = socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let parent = getpid().unwrap() as i32;
+    let child = fork().unwrap();
+    if child == 0 {
+        close(a).unwrap();
+        assert_eq!(send(b, &[b'A'; 4096], 0), Ok(4096));
+        delay();
+        assert_eq!(send(b, &[b'B'; 1024], 0), Ok(1024));
+        let mut ready = [0];
+        assert_eq!(recv(b, &mut ready, 0), Ok(1));
+        assert_eq!(ready, [b'1']);
+        delay();
+        assert_eq!(send(b, b"partial", 0), Ok(7));
+        delay();
+        kill(parent, SIGUSR1).unwrap();
+        assert_eq!(recv(b, &mut ready, 0), Ok(1));
+        assert_eq!(ready, [b'2']);
+        assert_eq!(send(b, b"end", 0), Ok(3));
+        shutdown(b, SHUT_WR).unwrap();
+        close(b).unwrap();
+        exit(0);
+    }
+    close(b).unwrap();
+    let mut large = [0; 5120];
+    assert_eq!(recv(a, &mut large, MSG_WAITALL), Ok(large.len()));
+    assert_eq!(&large[..4096], &[b'A'; 4096]);
+    assert_eq!(&large[4096..], &[b'B'; 1024]);
+    assert_eq!(send(a, b"1", 0), Ok(1));
+    let mut short = [0; 64];
+    assert_eq!(recv(a, &mut short, MSG_WAITALL), Ok(7));
+    assert_eq!(&short[..7], b"partial");
+    assert_eq!(send(a, b"2", 0), Ok(1));
+    assert_eq!(recv(a, &mut short, MSG_WAITALL), Ok(3));
+    assert_eq!(&short[..3], b"end");
+    assert_eq!(recv(a, &mut short, MSG_WAITALL), Ok(0));
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(a).unwrap();
+}
+
 fn run() -> i32 {
     assert_eq!(socketpair(999, SOCK_STREAM, 0), Err(EAFNOSUPPORT));
     assert_eq!(socketpair(AF_UNIX, SOCK_DGRAM, 0), Err(EPROTOTYPE));
@@ -134,6 +206,8 @@ fn run() -> i32 {
     sigaction(SIGUSR1, Some(SigAction::handler(ignore_for_interrupt_test, 0, 0))).unwrap();
     flags_and_half_close();
     blocked_buffers();
+    message_flags();
+    waitall_across_wakeups();
 
     let (a, b) = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOFORK, 0).unwrap();
     let child = fork().unwrap();

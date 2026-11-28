@@ -58,7 +58,8 @@ const EOVERFLOW: u32 = 75;
 pub const ENOTSOCK: u32 = 88;
 pub const EPROTOTYPE: u32 = 91;
 pub const EPROTONOSUPPORT: u32 = 93;
-const ENOTSUP: u32 = 95;
+pub const EOPNOTSUPP: u32 = 95;
+const ENOTSUP: u32 = EOPNOTSUPP;
 pub const EAFNOSUPPORT: u32 = 97;
 pub const ENOTCONN: u32 = 107;
 

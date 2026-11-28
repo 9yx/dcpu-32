@@ -297,6 +297,41 @@ pub unsafe extern "C" fn socketpair(
     }
 }
 
+/// # Safety
+/// A positive len requires initialized input bytes.
+#[no_mangle]
+pub unsafe extern "C" fn send(
+    fd: c_int, buffer: *const c_void, len: usize, flags: c_int,
+) -> isize {
+    let bytes = if len == 0 {
+        &[]
+    } else if buffer.is_null() {
+        return failure(EFAULT);
+    } else {
+        let count = len.min(dcpu32_os_abi::IO_BUFFER_MAX);
+        unsafe { slice::from_raw_parts(buffer.cast::<u8>(), count) }
+    };
+    match crate::socket::send(fd, bytes, flags) {
+        Ok(count) => count as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
+/// # Safety
+/// A positive len requires that many writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn recv(
+    fd: c_int, buffer: *mut c_void, len: usize, flags: c_int,
+) -> isize {
+    if len != 0 && buffer.is_null() {
+        return failure(EFAULT);
+    }
+    match unsafe { crate::socket::recv_into(fd, buffer.cast::<u8>(), len, flags) } {
+        Ok(count) => count as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     status_result(crate::socket::shutdown(fd, how))

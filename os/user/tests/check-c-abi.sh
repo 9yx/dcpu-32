@@ -155,7 +155,11 @@ _Static_assert(sizeof(struct timeval) == 16 &&
                __builtin_offsetof(struct timeval, tv_usec) == 8, "timeval ABI");
 int check_socketpair(void) {
     int pair[2] = {-1, -1};
+    char *const input = "x";
+    char output;
     return socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0 &&
+           send(pair[0], input, 1, MSG_NOSIGNAL) == 1 &&
+           recv(pair[1], &output, 1, MSG_PEEK) == 1 && output == 'x' &&
            shutdown(pair[0], SHUT_WR) == 0 && close(pair[0]) == 0 && close(pair[1]) == 0;
 }
 int check_select(void) {

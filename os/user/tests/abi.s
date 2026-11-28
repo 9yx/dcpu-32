@@ -165,6 +165,26 @@ _start:
     ADDI X, SP, 48
     CALL socketpair
     BNE A, ZERO, fail
+    LI A, 0x00434241
+    STW A, [SP+40]
+    LDW A, [SP+48]
+    ADDI B, SP, 40
+    LI C, 3
+    LI X, 0x4000 ; MSG_NOSIGNAL
+    CALL send
+    LI B, 3
+    BNE A, B, fail
+    STW ZERO, [SP+40]
+    LDW A, [SP+52]
+    ADDI B, SP, 40
+    LI C, 3
+    LI X, 2 ; MSG_PEEK
+    CALL recv
+    LI B, 3
+    BNE A, B, fail
+    LDW A, [SP+40]
+    LI B, 0x00434241
+    BNE A, B, fail
     LDW A, [SP+48]
     LI B, 1 ; SHUT_WR
     CALL shutdown

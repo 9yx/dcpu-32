@@ -4,8 +4,8 @@ use crate::{
     descriptors::{Descriptors, OpenFile, OpenFiles},
     pipe::{End, Pipes, PIPE_BUF},
     protocol::*,
-    socket::pair_flags,
-    EAGAIN, EBADF, EINVAL, EPIPE,
+    socket::{pair_flags, MSG_NOSIGNAL, MSG_PEEK},
+    EAGAIN, EBADF, EINVAL, ENOTSOCK, EOPNOTSUPP, EPIPE,
 };
 use dcpu32_os_abi::IO_BUFFER_MAX;
 
@@ -14,8 +14,8 @@ const ENOSYS: u32 = 38;
 #[derive(Clone, Copy)]
 pub(super) enum PipeIo {
     Read { index: usize, count: usize, wait: bool },
-    ReadBuffer { index: usize, count: usize },
-    Write { index: usize, count: usize, large: bool, stream: bool },
+    ReadBuffer { index: usize, count: usize, peek: bool },
+    Write { index: usize, count: usize, large: bool, stream: bool, no_signal: bool },
 }
 
 struct PipeWrite {
@@ -113,7 +113,7 @@ impl PipeState {
                     Err(errno) => [errno, 0, 0, 0],
                 })
             }
-            PipeIo::ReadBuffer { index, count } => {
+            PipeIo::ReadBuffer { index, count, peek } => {
                 let Some(buffer) = scratch.get_mut(..count) else {
                     return Some([ENOSYS, 0, 0, 0]);
                 };
@@ -124,19 +124,22 @@ impl PipeState {
                 };
                 if n != 0 {
                     match copy(&buffer[..n]) {
-                        Ok(()) => pipe.consume(n),
+                        Ok(()) if !peek => pipe.consume(n),
+                        Ok(()) => (),
                         Err(EAGAIN) => return None,
                         Err(errno) => return Some([errno, 0, 0, 0]),
                     }
                 }
                 Some([0, n as u32 | READ_PIPE, 0, 0])
             }
-            PipeIo::Write { index, count, large, stream } => {
+            PipeIo::Write { index, count, large, stream, no_signal } => {
                 let pipe = pipes.get(index);
                 let result = pipe.write(&self.write.bytes[..count], large, stream)?;
                 Some(match result {
                     Ok(n) => [0, n as u32, 0, 0],
-                    Err(EPIPE) if stream && pipe.local_write_shutdown() => [EPIPE, 0, NO_SIGPIPE, 0],
+                    Err(EPIPE) if no_signal || (stream && pipe.local_write_shutdown()) => {
+                        [EPIPE, 0, NO_SIGPIPE, 0]
+                    }
                     Err(errno) => [errno, 0, 0, 0],
                 })
             }
@@ -169,23 +172,42 @@ impl PipeState {
                 Ok((first, second)) => PipeRequest::Reply([0, first, second, 0]),
                 Err(errno) => PipeRequest::Reply([errno, 0, 0, 0]),
             },
-            READ_BUFFER if header == READ_BUFFER => {
-                let Ok(OpenFile::Socket { input, .. }) = file else { return PipeRequest::Other };
+            READ_BUFFER | SOCKET_RECV if header == READ_BUFFER || op == SOCKET_RECV => {
+                let Ok(OpenFile::Socket { input, .. }) = file else {
+                    return if op == SOCKET_RECV { not_socket(file) } else { PipeRequest::Other };
+                };
+                if (count as i32) & !MSG_PEEK != 0 {
+                    return PipeRequest::Reply([EOPNOTSUPP, 0, 0, 0]);
+                }
+                if hi == 0 && op == SOCKET_RECV {
+                    return PipeRequest::Reply([0; 4]);
+                }
                 if !(1..=IO_BUFFER_MAX).contains(&(hi as usize)) {
                     return PipeRequest::Reply([EINVAL, 0, 0, 0]);
                 }
-                return PipeRequest::Io(PipeIo::ReadBuffer { index: input, count: hi as usize });
+                let peek = count as i32 & MSG_PEEK != 0;
+                return PipeRequest::Io(PipeIo::ReadBuffer { index: input, count: hi as usize, peek });
             }
-            WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => {
-                let Ok(OpenFile::Socket { output, .. }) = file else { return PipeRequest::Other };
+            WRITE_FILE_BUFFER | SOCKET_SEND if header == WRITE_FILE_BUFFER || op == SOCKET_SEND => {
+                let Ok(OpenFile::Socket { output, .. }) = file else {
+                    return if op == SOCKET_SEND { not_socket(file) } else { PipeRequest::Other };
+                };
+                if (count as i32) & !MSG_NOSIGNAL != 0 {
+                    return PipeRequest::Reply([EOPNOTSUPP, 0, 0, 0]);
+                }
                 let size = hi as usize;
-                if !(1..=IO_BUFFER_MAX).contains(&size) {
+                if size > IO_BUFFER_MAX || (size == 0 && op != SOCKET_SEND) {
                     return PipeRequest::Reply([EINVAL, 0, 0, 0]);
                 }
-                if let Err(errno) = copy_input(&mut self.write.bytes[..size]) {
-                    return PipeRequest::Reply([errno, 0, 0, 0]);
+                if size != 0 {
+                    if let Err(errno) = copy_input(&mut self.write.bytes[..size]) {
+                        return PipeRequest::Reply([errno, 0, 0, 0]);
+                    }
                 }
-                return PipeRequest::Io(PipeIo::Write { index: output, count: size, large: false, stream });
+                let no_signal = count as i32 & MSG_NOSIGNAL != 0;
+                return PipeRequest::Io(PipeIo::Write {
+                    index: output, count: size, large: false, stream, no_signal,
+                });
             }
             READ | PIPE_READ_MORE => match file.ok().and_then(|file| file.queue(End::Read)) {
                 Some(index) if count <= INLINE => {
@@ -198,7 +220,7 @@ impl PipeState {
                 Some(index) if count <= INLINE => {
                     let bytes = [lo.to_le_bytes(), hi.to_le_bytes()];
                     self.write.bytes[..INLINE].copy_from_slice(bytes.as_flattened());
-                    return PipeRequest::Io(PipeIo::Write { index, count, large: false, stream });
+                    return PipeRequest::Io(PipeIo::Write { index, count, large: false, stream, no_signal: false });
                 }
                 _ => return PipeRequest::Other,
             },
@@ -219,7 +241,7 @@ impl PipeState {
                     let Ok(OpenFile::Pipe(index, End::Write)) = file else {
                         return PipeRequest::Reply([EBADF, 0, 0, 0]);
                     };
-                    return PipeRequest::Io(PipeIo::Write { index, count: size, large, stream: false });
+                    return PipeRequest::Io(PipeIo::Write { index, count: size, large, stream: false, no_signal: false });
                 }
                 Ok(false) => Ok(0),
                 Err(errno) => Err(errno),
@@ -234,6 +256,10 @@ impl PipeState {
     }
 }
 
+fn not_socket(file: Result<OpenFile, u32>) -> PipeRequest {
+    PipeRequest::Reply([file.err().unwrap_or(ENOTSOCK), 0, 0, 0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,7 +272,7 @@ mod tests {
         let mut state = PipeState::new();
         let mut scratch = [0; 32];
         let message = b"socket queue";
-        let io = PipeIo::ReadBuffer { index, count: scratch.len() };
+        let io = PipeIo::ReadBuffer { index, count: scratch.len(), peek: false };
 
         assert_eq!(state.submit(&mut pipes, io, &mut scratch, |_| unreachable!()), None);
         assert_eq!(pipes.get(index).write(message, false, true), Some(Ok(message.len())));

@@ -30,7 +30,7 @@ fn write_with(
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn restart_deferred<T>(mut attempt: impl FnMut() -> Result<T, u32>) -> Result<T, u32> {
+pub(crate) fn restart_deferred<T>(mut attempt: impl FnMut() -> Result<T, u32>) -> Result<T, u32> {
     loop {
         match attempt() {
             Err(RESTART_DEFERRED) => (),
