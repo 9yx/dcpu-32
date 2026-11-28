@@ -64,6 +64,7 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         status: context.status,
         noclobber: context.noclobber,
         noglob: context.noglob,
+        pipefail: context.pipefail,
         terminal: None,
         jobs,
         last_background: context.last_background,

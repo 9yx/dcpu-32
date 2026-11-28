@@ -13,6 +13,22 @@ enum Stage {
     Done(u8, u8),
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct PipelineStatus {
+    pub(super) pipefail: bool,
+    pub(super) negated: bool,
+}
+
+impl PipelineStatus {
+    pub(super) fn next_stage(self, previous: u8, status: u8) -> u8 {
+        if self.pipefail && status == 0 { previous } else { status }
+    }
+
+    pub(super) fn report(self, status: u8) -> u8 {
+        if self.negated { u8::from(status == 0) } else { status }
+    }
+}
+
 pub(super) struct Job {
     pub group: Option<i32>,
     pub id: usize,
@@ -22,6 +38,7 @@ pub(super) struct Job {
     pids: [i32; MAX_STAGES],
     stages: [Stage; MAX_STAGES],
     len: usize,
+    pipeline_status: PipelineStatus,
     command: [u8; MAX_LINE],
     command_len: usize,
     order: u64,
@@ -29,10 +46,11 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub(super) fn new(group: Option<i32>, pids: &[i32], command: &[u8]) -> Self {
+    pub(super) fn new(group: Option<i32>, pids: &[i32], command: &[u8], pipeline_status: PipelineStatus) -> Self {
         let mut job = Self {
             group, id: 0, modes: None, notice: false, known: true, pids: [0; MAX_STAGES],
             stages: [Stage::Running; MAX_STAGES], len: pids.len(),
+            pipeline_status,
             command: [0; MAX_LINE], command_len: command.len(), order: 0, known_since: 0,
         };
         job.pids[..pids.len()].copy_from_slice(pids);
@@ -96,7 +114,31 @@ impl Job {
     }
 
     pub(super) fn status(&self) -> Option<u8> {
-        self.last_status().filter(|_| !self.running() && self.stop_signal().is_none())
+        let last = self.last_status()?;
+        if self.running() || self.stop_signal().is_some() {
+            return None;
+        }
+        let policy = self.pipeline_status;
+        let status = if policy.pipefail && last == 0 {
+            self.stages[..self.len].iter().rev().find_map(|stage| match *stage {
+                Stage::Done(status, _) if status != 0 => Some(status),
+                _ => None,
+            }).unwrap_or(0)
+        } else {
+            last
+        };
+        Some(policy.report(status))
+    }
+
+    fn process_status(&self) -> Option<u8> {
+        // The PID associated with a background pipeline represents its
+        // result. With pipefail, a preceding stage can still change it.
+        let policy = self.pipeline_status;
+        if policy.pipefail {
+            self.status()
+        } else {
+            self.last_status().map(|status| policy.report(status))
+        }
     }
 }
 
@@ -249,7 +291,7 @@ impl Jobs {
         let Some(slot) = slot else { return WaitStatus::Unknown; };
         let job = slot.as_mut().unwrap();
         let code = match target {
-            WaitTarget::Process(_) => job.last_status(),
+            WaitTarget::Process(_) => job.process_status(),
             WaitTarget::Job(_) => job.status(),
         };
         let Some(code) = code else { return WaitStatus::Pending; };
@@ -310,12 +352,12 @@ impl Jobs {
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, Jobs, WaitStatus, WaitTarget};
+    use super::{Job, Jobs, PipelineStatus, WaitStatus, WaitTarget};
 
     #[test]
     fn consuming_last_pid_hides_the_job_but_keeps_its_other_stage_tracked() {
         let mut jobs = Jobs::new();
-        let id = jobs.retain(Job::new(Some(3), &[4, 3], b"cat | exit 37"));
+        let id = jobs.retain(Job::new(Some(3), &[4, 3], b"cat | exit 37", PipelineStatus::default()));
         jobs.record(3, 37 << 8);
         assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Pending);
         assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Complete(37));
@@ -329,7 +371,7 @@ mod tests {
     #[test]
     fn job_wait_consumes_the_last_stage_status_only_after_all_stages_exit() {
         let mut jobs = Jobs::new();
-        let id = jobs.retain(Job::new(Some(3), &[4, 3], b"cat | exit 37"));
+        let id = jobs.retain(Job::new(Some(3), &[4, 3], b"cat | exit 37", PipelineStatus::default()));
         jobs.record(3, 37 << 8);
         jobs.record(4, (19 << 8) | 0x7f);
         assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Pending);
@@ -339,16 +381,38 @@ mod tests {
     }
 
     #[test]
+    fn pipefail_waits_for_preceding_stages_and_uses_pipeline_order() {
+        let mut jobs = Jobs::new();
+        let policy = PipelineStatus { pipefail: true, negated: false };
+        let id = jobs.retain(Job::new(Some(3), &[5, 4, 3], b"a | b | c", policy));
+        jobs.record(3, 0);
+        jobs.record(4, 37 << 8);
+        assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Pending);
+        jobs.record(5, 42 << 8);
+        assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Complete(37));
+    }
+
+    #[test]
+    fn reported_pipeline_saves_its_negated_status_for_wait() {
+        let mut jobs = Jobs::new();
+        let policy = PipelineStatus { pipefail: true, negated: true };
+        jobs.retain(Job::new(None, &[4, 3], b"! a | b", policy));
+        jobs.record(3, 0);
+        jobs.record(4, 37 << 8);
+        assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Complete(0));
+    }
+
+    #[test]
     fn retention_is_by_launch_order_even_if_the_oldest_process_finishes_last() {
         let mut jobs = Jobs::new();
-        jobs.retain(Job::new(None, &[3], b"old"));
+        jobs.retain(Job::new(None, &[3], b"old", PipelineStatus::default()));
         for pid in 100..125 {
-            jobs.retain(Job::new(None, &[pid], b"child"));
+            jobs.retain(Job::new(None, &[pid], b"child", PipelineStatus::default()));
             jobs.record(pid, 37 << 8);
         }
         jobs.record(3, 0);
         assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Unknown);
-        jobs.retain(Job::new(None, &[125], b"newest"));
+        jobs.retain(Job::new(None, &[125], b"newest", PipelineStatus::default()));
         jobs.record(125, 42 << 8);
         assert_eq!(jobs.collect(WaitTarget::Process(100)), WaitStatus::Unknown);
         assert_eq!(jobs.collect(WaitTarget::Process(101)), WaitStatus::Complete(37));

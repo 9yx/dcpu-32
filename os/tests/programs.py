@@ -488,6 +488,54 @@ STR='*suffix'
 OUT=${STR#${U:-"*"}}
 case "$OUT" in suffix) check-cwd --arguments "$OUT";; esac
 """
+            pipeline_status = br"""
+(exit 4) | :
+DEFAULT=$?
+! : | :
+NEGATED=$?
+! (exit 4) | :
+NEGATED_DEFAULT=$?
+! VALUE=kept
+ASSIGNMENT=$?
+if ! test ''; then :; else exit 99; fi
+! : && exit 99
+! test '' || exit 99
+set -o pipefail
+(:) | :
+ALL_OK=$?
+! : | :
+NEGATED_ALL_OK=$?
+(exit 4) | (exit 7) | :
+RIGHTMOST=$?
+! (exit 4) | :
+NEGATED_FAILURE=$?
+! test "$(cat /capture-word)" = one | :
+NEGATED_EXPANSION=$?
+CAPTURE=$( (exit 12) | : )
+INHERITED=$?
+(exit 6) | set +o pipefail
+AT_START=$?
+(exit 9) | : &
+STARTED=$?
+PID=$!
+set +o pipefail
+wait "$PID"
+WAITED=$?
+! : &
+PID=$!
+wait "$PID"
+WAITED_NEGATED=$?
+! : && exit 99 &
+wait "$!"
+WAITED_CHAIN=$?
+(exit 4) | :
+DISABLED=$?
+sh -o pipefail -c '(exit 13) | :'
+OPTION=$?
+check-cwd --arguments "$DEFAULT" "$NEGATED" "$NEGATED_DEFAULT" "$VALUE" "$ASSIGNMENT"
+check-cwd --arguments "$ALL_OK" "$NEGATED_ALL_OK" "$RIGHTMOST" "$NEGATED_FAILURE" "$NEGATED_EXPANSION" "$INHERITED" "$AT_START"
+check-cwd --arguments "$STARTED" "$WAITED" "$WAITED_NEGATED" "$WAITED_CHAIN" "$DISABLED" "$OPTION"
+"""
             heredocs = br"""
 VALUE='two words'
 cat <<END
@@ -817,6 +865,7 @@ exit 0
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables, "substring": substring, "defaults": defaults,
+                                            "pipeline-status": pipeline_status,
                                             "heredocs": heredocs, "missing-here": b"cat <<END\nmissing terminator\n",
                                             "command-substitutions": command_substitutions, "capture-error": capture_error,
                                             "capture-words": b"first word\nsecond\n\n", "capture-word": b"one\n",
@@ -927,6 +976,17 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 95_000_000, "--events", events), expected)
             print("POSIX default and alternative expansions passed with lazy operands, quotes, IFS and positional fields")
+            commands = (b"sh /pipeline-status\nset -o pipefail\n"
+                        b"(exit 8) | :\ncheck-cwd --arguments \"$?\"\n"
+                        b"! (exit 9) | :\ncheck-cwd --arguments \"$?\"\nexit\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /pipeline-status\n[0]\n[1]\n[1]\n[kept]\n[1]\n"
+                        b"[0]\n[1]\n[7]\n[0]\n[1]\n[12]\n[6]\n[0]\n[9]\n[1]\n[1]\n[0]\n[13]\n"
+                        b"$ set -o pipefail\n$ (exit 8) | :\n$ check-cwd --arguments \"$?\"\n[8]\n"
+                        b"$ ! (exit 9) | :\n$ check-cwd --arguments \"$?\"\n[0]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 160_000_000, "--events", events), expected)
+            print("POSIX pipeline status passed with negation, pipefail, wait and subshell inheritance")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

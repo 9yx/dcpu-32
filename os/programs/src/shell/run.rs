@@ -3,7 +3,7 @@ mod substitution;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{accounts, directory, pathname};
 use super::foreground::{self, Launch, Terminal};
-use super::jobs::{Job, Jobs};
+use super::jobs::{Job, Jobs, PipelineStatus};
 use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, Failure, SavedDescriptors};
 use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables};
@@ -87,9 +87,17 @@ pub fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();
     let initial_name = start.name().unwrap_or(NAME);
     let mut noglob = false;
-    while let Some(flag @ (b"-f" | b"+f")) = args.peek().copied() {
+    let mut pipefail = false;
+    while let Some(flag @ (b"-f" | b"+f" | b"-o" | b"+o")) = args.peek().copied() {
         args.next();
-        noglob = flag == b"-f";
+        match flag {
+            b"-f" | b"+f" => noglob = flag == b"-f",
+            _ => match args.next() {
+                Some(b"pipefail") => pipefail = flag == b"-o",
+                Some(b"noglob") => noglob = flag == b"-o",
+                _ => return usage(),
+            },
+        }
     }
     let (invocation, name) = match args.next() {
         Some(b"-c") => {
@@ -144,6 +152,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         variables, status: 0,
         noclobber: false,
         noglob,
+        pipefail,
         terminal: None,
         jobs: &mut jobs,
         last_background: None,
@@ -171,7 +180,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-f] [-i] | sh -s [args] | sh file [args] | sh -c command [name [args]]");
+    diagnostic(NAME, b"", b"usage: sh [-f] [-o pipefail] [-i | -s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
@@ -180,6 +189,7 @@ struct Shell<'a> {
     status: u8,
     noclobber: bool,
     noglob: bool,
+    pipefail: bool,
     terminal: Option<Terminal>,
     jobs: &'a mut Jobs,
     last_background: Option<i32>,
@@ -202,7 +212,8 @@ impl Shell<'_> {
         Expansion {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.parameters.view(),
-            interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, checking: false,
+            interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
+            pipefail: self.pipefail, checking: false,
             variables,
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
             user_home: Some(if evaluate { accounts::home } else { |_, _| Err(Error::Parameter) }),
@@ -658,6 +669,9 @@ impl Shell<'_> {
                     self.status = 1;
                     return Flow::Exit;
                 }
+                if pipeline.is_negated() && flow == Flow::Continue {
+                    self.status = u8::from(self.status == 0);
+                }
                 return flow;
             }
         }
@@ -821,6 +835,7 @@ impl Shell<'_> {
         let mut args = args.peekable();
         let mut noclobber = self.noclobber;
         let mut noglob = self.noglob;
+        let mut pipefail = self.pipefail;
         let mut applied_option = false;
         let replace = loop {
             match args.peek().copied() {
@@ -841,6 +856,7 @@ impl Shell<'_> {
                     match args.next() {
                         Some(b"noclobber") => noclobber = flag == b"-o",
                         Some(b"noglob") => noglob = flag == b"-o",
+                        Some(b"pipefail") => pipefail = flag == b"-o",
                         _ => return self.set_usage(),
                     }
                 }
@@ -857,11 +873,12 @@ impl Shell<'_> {
         }
         self.noclobber = noclobber;
         self.noglob = noglob;
+        self.pipefail = pipefail;
         0
     }
 
     fn set_usage(&self) -> u8 {
-        diagnostic(NAME, b"set", b"expected positional parameters, noclobber or noglob option");
+        diagnostic(NAME, b"set", b"expected positional parameters, noclobber, noglob or pipefail option");
         2
     }
 
@@ -891,9 +908,12 @@ impl Shell<'_> {
                 return (1, false);
             }
         };
-        let n = match work {
-            Work::Pipeline(pipeline) | Work::Unexpanded(pipeline) => pipeline.len(),
-            Work::AndOr(_) => 1,
+        let (n, policy) = match work {
+            Work::Pipeline(pipeline) | Work::Unexpanded(pipeline) => (
+                pipeline.len(),
+                PipelineStatus { pipefail: self.pipefail, negated: pipeline.is_negated() },
+            ),
+            Work::AndOr(_) => (1, PipelineStatus::default()),
         };
         let mut endpoints = [(0, 0); MAX_STAGES - 1];
         for i in 0..n - 1 {
@@ -982,7 +1002,7 @@ impl Shell<'_> {
                 let pid = pids[n - 1];
                 self.last_background = Some(pid);
                 let group = self.terminal.map(|_| launch.as_ref().unwrap().group());
-                let job = Job::new(group, &pids[..n], line.trim_ascii());
+                let job = Job::new(group, &pids[..n], line.trim_ascii(), policy);
                 if group.is_some() {
                     foreground::announce(&mut self.jobs, job);
                 } else {
@@ -996,23 +1016,22 @@ impl Shell<'_> {
                 return (0, false);
             }
             if let (Some((terminal, modes)), Some(launch)) = (foreground, &launch) {
-                let job = Job::new(Some(launch.group()), &pids[..n], line.trim_ascii());
+                let job = Job::new(Some(launch.group()), &pids[..n], line.trim_ascii(), policy);
                 return foreground::wait(&mut self.jobs, job, terminal, modes, false);
             }
             if self.job_subshell {
-                let job = Job::new(None, &pids[..n], line);
+                let job = Job::new(None, &pids[..n], line, policy);
                 return (foreground::wait_in_subshell(&mut self.jobs, job), false);
             }
         }
-        let mut status = 1;
-        for (i, &pid) in pids[..n].iter().enumerate() {
+        let mut status = 0;
+        for &pid in &pids[..n] {
             if pid == 0 {
                 continue;
             }
             loop {
                 match waitpid(pid, 0) {
-                    Ok((_, code)) if i + 1 == n => status = super::jobs::exit_status(code),
-                    Ok(_) => (),
+                    Ok((_, code)) => status = policy.next_stage(status, super::jobs::exit_status(code)),
                     Err(EINTR) => continue,
                     Err(_) => failed = true,
                 }
@@ -1030,7 +1049,7 @@ impl Shell<'_> {
         } else if failed {
             1
         } else {
-            status
+            policy.report(status)
         };
         (code, launch_interrupted)
     }

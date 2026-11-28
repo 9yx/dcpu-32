@@ -76,6 +76,16 @@ def stop_and_resume(master):
     finished = command_at_prompt(master, b"fg")
     assert b"no such unique job" in finished, finished
 
+    command_at_prompt(master, b"set -o pipefail")
+    command = b"! (exit 37) | job-probe self-stop"
+    stopped = command_at_prompt(master, command)
+    assert b"Stopped (SIGSTOP) " + command in stopped, stopped
+    command_at_prompt(master, b"set +o pipefail")
+    resumed = command_at_prompt(master, b"fg")
+    assert command + b"\r\n" in resumed, resumed
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=0\r\n" in status, status
+
 
 def suspend_terminal_reader(master):
     command = b"cat | cat"

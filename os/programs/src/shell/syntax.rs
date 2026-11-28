@@ -244,6 +244,7 @@ pub struct Pipeline {
     stages: [Stage; MAX_STAGES],
     len: usize,
     background_end: Option<usize>,
+    negated: bool,
 }
 
 impl Pipeline {
@@ -257,6 +258,7 @@ impl Pipeline {
             stages: [Stage::EMPTY; MAX_STAGES],
             len: 0,
             background_end: None,
+            negated: false,
         }
     }
 
@@ -319,17 +321,26 @@ impl Pipeline {
         self.quoted.fill(0);
         expansion.capture_status = None;
         let mut lexer = Lexer::new(line, 0, expansion, depth);
+        lexer.at = here::layout(lexer.expansion.here, line, 0)?;
+        self.negated = bang_at(line, lexer.at);
+        lexer.at += usize::from(self.negated);
         let mut args = 0;
         let mut stage = Stage::EMPTY;
+        if self.negated {
+            stage.source.0 = lexer.at as u16;
+        }
         let mut present = false;
         let boundary = loop {
-            lexer.at = if present {
+            lexer.at = if present || (self.negated && self.len == 0) {
                 skip_layout(line, lexer.at, false)
             } else {
                 here::layout(lexer.expansion.here, line, lexer.at)?
             };
             let compound = stage.compound.1 != 0;
             if !present {
+                if bang_at(line, lexer.at) {
+                    return Err(Error::Syntax);
+                }
                 if let Some((keyword, after_word)) = Keyword::at(line, lexer.at) {
                     if !keyword.opens_compound() {
                         return Err(Error::Syntax);
@@ -413,6 +424,9 @@ impl Pipeline {
                         if self.len != 0 {
                             return Err(Error::Incomplete);
                         }
+                        if self.negated {
+                            return Err(Error::Syntax);
+                        }
                     } else {
                         return Err(Error::Syntax);
                     }
@@ -438,6 +452,11 @@ impl Pipeline {
             }
         };
         Ok(boundary)
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn is_negated(&self) -> bool {
+        self.negated
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
@@ -647,6 +666,10 @@ fn mark_quoted(bits: &mut [u8], positions: core::ops::Range<usize>) {
 
 fn word_break(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')')
+}
+
+fn bang_at(line: &[u8], at: usize) -> bool {
+    line.get(at) == Some(&b'!') && line.get(at + 1).is_none_or(|&byte| word_break(byte))
 }
 
 fn skip_layout(line: &[u8], mut at: usize, linebreak: bool) -> usize {
@@ -1013,6 +1036,23 @@ mod tests {
         assert_eq!(Pipeline::parse(b"a << b", 0).err(), Some(Error::Unsupported));
         assert_eq!(Pipeline::parse(b"a 10>file", 0).err(), Some(Error::Limit));
         assert!(Pipeline::parse(b"\t # comment", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn negation_is_reserved_only_at_the_start_of_a_pipeline() {
+        let line = b"! : ! | wc";
+        let parsed = Pipeline::parse(line, 0).unwrap();
+        assert!(parsed.is_negated());
+        assert!(parsed.args(0).eq([b":".as_slice(), b"!"]));
+        assert_eq!(parsed.stage_source(0, line), b" : ! ");
+        assert!(Pipeline::parse(b"! ( : )", 0).unwrap().is_negated());
+        for word in [b"'!'".as_slice(), b"\\!", b"!text", b"!#"] {
+            let parsed = Pipeline::parse(word, 0).unwrap();
+            assert!(!parsed.is_negated());
+        }
+        for invalid in [b"!".as_slice(), b"! ! :", b": | ! :", b"! # comment\n:"] {
+            assert_eq!(parse_list(invalid), Err(Error::Syntax));
+        }
     }
 
     #[test]

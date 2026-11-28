@@ -50,6 +50,7 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub interactive: bool,
     pub noclobber: bool,
     pub noglob: bool,
+    pub pipefail: bool,
     pub variables: &'a mut Bindings<'env>,
     pub command_depth: u8,
 }
@@ -67,6 +68,7 @@ pub(super) struct Expansion<'a> {
     pub interactive: bool,
     pub noclobber: bool,
     pub noglob: bool,
+    pub pipefail: bool,
     pub checking: bool,
     pub parameter_error: Option<fn(&[u8], &[u8])>,
     pub variables: Bindings<'a>,
@@ -81,7 +83,7 @@ impl<'a> Expansion<'a> {
     pub(super) const fn new(status: u8, last_background: Option<i32>) -> Self {
         Self {
             status, last_background, name: b"sh", pid: 0,
-            values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, checking: false,
+            values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, checking: false,
             variables: Bindings::Read(View::EMPTY), parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, here: None,
         }
@@ -101,7 +103,7 @@ impl<'a> Expansion<'a> {
         let context = CaptureContext {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.values,
-            interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
+            interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, pipefail: self.pipefail,
             variables: &mut self.variables, command_depth: self.command_depth,
         };
         capture.run(context, source, output)
