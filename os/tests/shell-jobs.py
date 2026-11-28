@@ -235,6 +235,34 @@ def command_lists(master):
         assert b"\r\n/\r\n" in finished, finished
 
 
+def multiline_input(master):
+    os.write(master, b"pwd |\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"wc -c\n")
+    counted = prompt(master)
+    assert b"\r\n2\r\n" in counted, counted
+
+    os.write(master, b"pwd >/tmp/cancelled; cat 'unfinished\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"\x03")
+    prompt(master)
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=130" in status, status
+    missing = command_at_prompt(master, b"cat /tmp/cancelled")
+    assert b"cat: /tmp/cancelled:" in missing, missing
+
+    os.write(master, b"sh -s\n")
+    receive(master, lambda data: b"sh -s\r\n" in data)
+    os.write(master, b"cat |\nwc -c\nDATA\n")
+    entered = receive(master, lambda data: b"DATA\r\n" in data)
+    assert b"> " not in entered, entered
+    os.write(master, b"\x04")
+    counted = receive(master, lambda data: b"\n5\r\n" in b"\n" + data)
+    assert b"$ " not in counted, counted
+    os.write(master, b"exit 0\n")
+    prompt(master)
+
+
 def background_script_input(master):
     os.write(master, b"sh -s\n")
     receive(master, lambda data: b"sh -s\r\n" in data)
@@ -282,6 +310,7 @@ def run(image, archive, check_fork_failure):
                 background_jobs(master)
                 wait_for_background(master)
                 command_lists(master)
+                multiline_input(master)
                 background_script_input(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
@@ -341,7 +370,7 @@ with tempfile.TemporaryDirectory() as tmp:
         directory.type = tarfile.DIRTYPE
         directory.mode = 0o755
         disk.addfile(directory)
-        for name in ("cat", "job-probe", "sh"):
+        for name in ("cat", "job-probe", "sh", "wc"):
             binary = Path(binaries) / name
             entry = disk.gettarinfo(binary, arcname=f"bin/{name}")
             entry.mode = 0o755
@@ -350,4 +379,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait and command lists passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists and multiline input passed")

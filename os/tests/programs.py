@@ -76,7 +76,8 @@ with tempfile.TemporaryDirectory() as directory:
         programs["bin/unlink"] = (args.bins / "unlink").read_bytes()
         programs["tools/check-cwd"] = (args.bins / "programs-probe").read_bytes()
         files = {"sample": b"one two\nlast", "empty": b"", "data file": b"abcdefg\n" * 1600,
-                 "tools/note": b"hello"}
+                 "tools/note": b"hello", "line\nbreak": b"quoted\n",
+                 "raw\\\nname": b"raw\n", "join": b"joined\n"}
         cases = [
             ("script", b"""
 # The stream exceeds the pipe capacity and traverses two pipes.
@@ -125,6 +126,18 @@ cd /tools && pwd >/tmp/and-or & wait $!; pwd; cat /tmp/and-or
 sh -c 'exit 9' || sh -c 'exit 37' & wait $!; wc -c /tmp/$?
 exit 0; missing
 """, b"/\nsh: missing: not found\n/\n/\n2\n/\n/\n2 /tmp/37\n/\n/tools\n2 /tmp/37\nshell status 0\n"),
+            ("script", b"pwd | # break\\\n\nwc -c\n"
+             b": && # keep reading\n# still reading\npwd\n"
+             b": |\\\n| missing\n"
+             b"sh -c 'exit 37'\npwd > /tmp/$\\\n?\nwc -c /tmp/37\n"
+             b"cat 'line\nbreak' \"line\nbreak\" 'raw\\\nname' \"jo\\\nin\"\n"
+             b"sh -c 'pwd &&\npwd'\n",
+             b"2\n/\n2 /tmp/37\nquoted\nquoted\nraw\njoined\n/\n/\nshell status 0\n"),
+            ("command", b"pwd; : &&\n# still incomplete",
+             b"sh: syntax error: unexpected end of input\nshell status 2\n"),
+            ("command", b"pwd\\\n", b"/\nshell status 0\n"),
+            ("command", b"pwd >\n/tmp/invalid",
+             b"sh: syntax error\nshell status 2\n"),
             ("command", b"cat | | wc\nwc -l /sample",
              b"sh: syntax error\nshell status 2\n"),
             ("script", b"""

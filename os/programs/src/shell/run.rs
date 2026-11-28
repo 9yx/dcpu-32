@@ -27,6 +27,25 @@ enum Flow {
     Exit,
 }
 
+enum CommandInput<'a> {
+    Bytes(core::slice::Iter<'a, u8>),
+    Descriptor(i32),
+}
+
+impl CommandInput<'_> {
+    fn byte(&mut self) -> Result<Option<u8>, u32> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes.next().copied()),
+            Self::Descriptor(fd) => {
+                // A foreground command may use the input immediately after
+                // its own terminator. Keep the underlying fd unbuffered.
+                let mut byte = [0];
+                read(*fd, &mut byte).map(|count| (count != 0).then_some(byte[0]))
+            }
+        }
+    }
+}
+
 pub fn run(start: &Startup<'_>) -> i32 {
     let mut env = [&b""[..]; 128];
     let mut len = 0;
@@ -115,17 +134,10 @@ impl Shell<'_> {
     }
 
     fn script(&mut self, script: &[u8]) -> u8 {
-        for line in script.split(|&byte| byte == b'\n') {
-            if self.line(line, false) {
-                break;
-            }
-        }
-        self.status
+        self.read_commands(CommandInput::Bytes(script.iter()), false)
     }
 
     fn stream(&mut self, fd: i32, prompt: bool) -> u8 {
-        let mut line = [0; MAX_LINE];
-        let mut byte = [0];
         if prompt {
             if sigaction(SIGINT, Some(SigAction::handler(interrupt_prompt, 0, 0))).is_err() {
                 return 1;
@@ -138,46 +150,77 @@ impl Shell<'_> {
                 return 1;
             }
         }
+        self.read_commands(CommandInput::Descriptor(fd), prompt)
+    }
+
+    #[inline(never)]
+    fn read_commands(&mut self, mut input: CommandInput<'_>, prompt: bool) -> u8 {
+        let mut command_line = [0; MAX_LINE];
+        let secondary_prompt = self.env.iter().find_map(|entry| entry.strip_prefix(b"PS2="))
+            .unwrap_or(b"> ");
         'command: loop {
             if prompt {
                 foreground::notify(&mut self.jobs);
                 let _ = write_all(2, b"$ ");
             }
             let mut used = 0;
-            let mut overflow = false;
-            let eof = loop {
-                // Do not consume a byte of inherited stdin needed by the next command.
-                match read(fd, &mut byte) {
-                    Ok(0) => break true,
-                    Ok(_) if byte[0] == b'\n' => break false,
-                    Ok(_) => match line.get_mut(used) {
-                        Some(dest) => {
-                            *dest = byte[0];
-                            used += 1;
+            loop {
+                let mut overflow = false;
+                let eof = loop {
+                    match input.byte() {
+                        Ok(None) => break true,
+                        Ok(Some(b'\n')) => break false,
+                        Ok(Some(byte)) => match command_line.get_mut(used) {
+                            Some(dest) => {
+                                *dest = byte;
+                                used += 1;
+                            }
+                            None => overflow = true,
+                        },
+                        Err(EINTR) if prompt => {
+                            self.status = 128 + SIGINT as u8;
+                            let _ = write_all(2, b"\n");
+                            continue 'command;
                         }
-                        None => overflow = true,
-                    },
-                    Err(EINTR) if prompt => {
-                        self.status = 128 + SIGINT as u8;
-                        let _ = write_all(2, b"\n");
-                        continue 'command;
+                        Err(_) => {
+                            diagnostic(NAME, b"", b"cannot read commands");
+                            return 1;
+                        }
                     }
-                    Err(_) => {
-                        diagnostic(NAME, b"", b"cannot read commands");
-                        return 1;
+                };
+                let result = if overflow {
+                    Err(Error::Limit)
+                } else {
+                    self.line(&command_line[..used], prompt)
+                };
+                match result {
+                    Ok(true) => break 'command,
+                    Ok(false) => (),
+                    Err(Error::EscapedNewline) if !eof => {
+                        used -= 1;
+                        if prompt {
+                            let _ = write_all(2, secondary_prompt);
+                        }
+                        continue;
+                    }
+                    Err(Error::Incomplete) if !eof && used < command_line.len() => {
+                        command_line[used] = b'\n';
+                        used += 1;
+                        if prompt {
+                            let _ = write_all(2, secondary_prompt);
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        let error = if error == Error::Incomplete && !eof { Error::Limit } else { error };
+                        if self.parse_error(error, prompt) {
+                            break 'command;
+                        }
                     }
                 }
-            };
-            if overflow {
-                diagnostic(NAME, b"", b"command line too long");
-                self.status = 2;
-                if !prompt {
-                    break;
+                if eof {
+                    break 'command;
                 }
-            } else if self.line(&line[..used], prompt) {
-                break;
-            }
-            if eof {
                 break;
             }
         }
@@ -185,18 +228,14 @@ impl Shell<'_> {
     }
 
     // True means the shell itself should exit.
-    fn line(&mut self, line: &[u8], interactive: bool) -> bool {
+    fn line(&mut self, line: &[u8], interactive: bool) -> Result<bool, Error> {
         if !interactive {
             foreground::refresh(&mut self.jobs);
         }
-        let (pipeline, boundary) =
-            match Pipeline::parse_prefix(line, self.status, self.last_background) {
-                Ok(parsed) => parsed,
-                Err(error) => return self.parse_error(error, interactive),
-            };
+        let (pipeline, boundary) = Pipeline::parse_prefix(line, self.status, self.last_background)?;
         if boundary.ends_line(line) {
-            return self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
-                == Flow::Exit;
+            return Ok(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
+                == Flow::Exit);
         }
 
         self.run_list(line, interactive)
@@ -204,11 +243,8 @@ impl Shell<'_> {
 
     // Keep list parsing off the single-pipeline stack in the guest.
     #[inline(never)]
-    fn run_list(&mut self, line: &[u8], interactive: bool) -> bool {
-        let list = match CommandList::parse(line) {
-            Ok(list) => list,
-            Err(error) => return self.parse_error(error, interactive),
-        };
+    fn run_list(&mut self, line: &[u8], interactive: bool) -> Result<bool, Error> {
+        let list = CommandList::parse(line)?;
         let mut clauses = list.clauses();
         while !clauses.is_empty() {
             let last = clauses.iter().position(|clause| !clause.link.conditional()).unwrap();
@@ -221,13 +257,13 @@ impl Shell<'_> {
             } else {
                 match self.run_chain(chain, line, background, interactive) {
                     Flow::Continue => (),
-                    Flow::NextLine => return false,
-                    Flow::Exit => return true,
+                    Flow::NextLine => return Ok(false),
+                    Flow::Exit => return Ok(true),
                 }
             }
             clauses = &clauses[last + 1..];
         }
-        false
+        Ok(false)
     }
 
     #[inline(never)]
@@ -255,6 +291,7 @@ impl Shell<'_> {
     fn parse_error(&mut self, error: Error, interactive: bool) -> bool {
         let message = match error {
             Error::Syntax => b"syntax error".as_slice(),
+            Error::Incomplete | Error::EscapedNewline => b"syntax error: unexpected end of input",
             Error::Limit => b"command exceeds shell limits",
             Error::Unsupported => b"unsupported shell syntax",
         };

@@ -10,6 +10,8 @@ pub enum Error {
     Syntax,
     Limit,
     Unsupported,
+    Incomplete,
+    EscapedNewline,
 }
 
 #[derive(Clone, Copy)]
@@ -155,7 +157,7 @@ impl CommandList {
             let (pipeline, boundary) = Pipeline::parse_prefix(tail, 0, Some(1))?;
             if pipeline.is_empty() {
                 if list.len != 0 {
-                    return Err(Error::Syntax);
+                    return Err(Error::Incomplete);
                 }
                 return Ok(list);
             }
@@ -194,7 +196,12 @@ impl Pipeline {
     pub(super) fn parse_with_background(
         line: &[u8], status: u8, last_background: Option<i32>,
     ) -> Result<Self, Error> {
-        let (pipeline, boundary) = Self::parse_prefix(line, status, last_background)?;
+        let (pipeline, boundary) = Self::parse_prefix(line, status, last_background).map_err(|error| {
+            match error {
+                Error::Incomplete | Error::EscapedNewline => Error::Syntax,
+                error => error,
+            }
+        })?;
         if boundary.link == Link::End || (boundary.link == Link::Background && boundary.ends_line(line)) {
             Ok(pipeline)
         } else {
@@ -221,7 +228,7 @@ impl Pipeline {
         let mut stage = Stage::EMPTY;
         let mut present = false;
         let boundary = loop {
-            match lexer.next(&mut pipeline.text, true)? {
+            match lexer.next(&mut pipeline.text, true, !present)? {
                 Token::Word(word) => {
                     *pipeline.words.get_mut(args).ok_or(Error::Limit)? = word;
                     args += 1;
@@ -230,7 +237,7 @@ impl Pipeline {
                 }
                 Token::Absent => present = true,
                 Token::Redirect { fd, kind } => {
-                    let Token::Word(operand) = lexer.next(&mut pipeline.text, false)? else {
+                    let Token::Word(operand) = lexer.next(&mut pipeline.text, false, false)? else {
                         return Err(Error::Syntax);
                     };
                     *pipeline.redirects.get_mut(stage.end_redirect).ok_or(Error::Limit)? =
@@ -242,7 +249,11 @@ impl Pipeline {
                     if present {
                         *pipeline.stages.get_mut(pipeline.len).ok_or(Error::Limit)? = stage;
                         pipeline.len += 1;
-                    } else if !matches!(token, Token::Boundary(Link::End, _)) || pipeline.len != 0 {
+                    } else if matches!(token, Token::Boundary(Link::End, _)) {
+                        if pipeline.len != 0 {
+                            return Err(Error::Incomplete);
+                        }
+                    } else {
                         return Err(Error::Syntax);
                     }
                     match token {
@@ -329,8 +340,24 @@ struct Lexer<'a> {
 }
 
 impl Lexer<'_> {
-    fn next(&mut self, data: &mut [u8], allow_fd_prefix: bool) -> Result<Token, Error> {
-        while matches!(self.peek(), Some(b' ' | b'\t')) {
+    fn next(
+        &mut self, data: &mut [u8], allow_fd_prefix: bool, allow_linebreak: bool,
+    ) -> Result<Token, Error> {
+        loop {
+            while matches!(self.peek(), Some(b' ' | b'\t')) {
+                self.at += 1;
+            }
+            if !allow_linebreak {
+                break;
+            }
+            if self.peek() == Some(b'#') {
+                while !matches!(self.peek(), None | Some(b'\n')) {
+                    self.at += 1;
+                }
+            }
+            if self.peek() != Some(b'\n') {
+                break;
+            }
             self.at += 1;
         }
         let mut fd = None;
@@ -344,7 +371,7 @@ impl Lexer<'_> {
         }
         let end = self.at;
         match self.peek() {
-            None | Some(b'#') => return Ok(Token::Boundary(Link::End, end)),
+            None | Some(b'#' | b'\n') => return Ok(Token::Boundary(Link::End, end)),
             Some(b';') => {
                 self.at += 1;
                 return Ok(Token::Boundary(Link::Sequence, end));
@@ -368,7 +395,7 @@ impl Lexer<'_> {
             if byte == 0 {
                 return Err(Error::Syntax);
             }
-            if quote == 0 && matches!(byte, b' ' | b'\t' | b'|' | b'&' | b';' | b'<' | b'>') {
+            if quote == 0 && matches!(byte, b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>') {
                 break;
             }
             self.at += 1;
@@ -379,11 +406,12 @@ impl Lexer<'_> {
                 }
                 b'\'' | b'"' if quote == byte => quote = 0,
                 b'\\' if quote != b'\'' => {
-                    let escaped = self.peek().ok_or(Error::Syntax)?;
-                    if escaped == 0 {
+                    let escaped = self.peek().ok_or(Error::EscapedNewline)?;
+                    if escaped == b'\n' {
+                        self.at += 1;
+                    } else if escaped == 0 {
                         return Err(Error::Syntax);
-                    }
-                    if quote == 0 || matches!(escaped, b'"' | b'\\' | b'$' | b'`') {
+                    } else if quote == 0 || matches!(escaped, b'"' | b'\\' | b'$' | b'`') {
                         self.at += 1;
                         self.push(data, escaped)?;
                     } else {
@@ -391,6 +419,9 @@ impl Lexer<'_> {
                     }
                 }
                 b'$' if quote != b'\'' => {
+                    if self.line[self.at..] == *b"\\" {
+                        return Err(Error::EscapedNewline);
+                    }
                     let parameter = self.peek();
                     self.at += 1;
                     match parameter {
@@ -406,7 +437,7 @@ impl Lexer<'_> {
             }
         }
         if quote != 0 {
-            return Err(Error::Syntax);
+            return Err(Error::Incomplete);
         }
         if self.used == start && !quoted {
             return Ok(Token::Absent);
@@ -540,13 +571,27 @@ mod tests {
 
     #[test]
     fn lists_validate_all_clauses_and_allow_trailing_separators() {
-        for line in [b";ls".as_slice(), b":;;ls", b": &&", b": || # comment", b":; : || cat >", b"a|&b"] {
+        for line in [b";ls".as_slice(), b":;;ls", b":; : || cat >", b"a|&b"] {
             assert_eq!(CommandList::parse(line).err(), Some(Error::Syntax));
         }
+        assert_eq!(CommandList::parse(b": &&").err(), Some(Error::Incomplete));
+        assert_eq!(CommandList::parse(b": || # comment").err(), Some(Error::Incomplete));
         assert!(CommandList::parse(b": && :;").is_ok());
         assert!(CommandList::parse(b": & cat >$!").is_ok());
         assert!(CommandList::parse(b": || cat >$!").is_ok());
         assert!(CommandList::parse(b": & # comment").is_ok());
+    }
+
+    #[test]
+    fn multiline_lexing_keeps_quoted_newlines_and_skips_operator_linebreaks() {
+        let pipeline = Pipeline::parse(b"cat 'first\\\nsecond' \"line\nbreak\" | # comment\n\n wc -c", 0).unwrap();
+        assert!(pipeline.args(0).eq([b"cat".as_slice(), b"first\\\nsecond", b"line\nbreak"]));
+        assert!(pipeline.args(1).eq([b"wc".as_slice(), b"-c"]));
+        assert!(CommandList::parse(b": && # comment\\\n\n# another comment\n:").is_ok());
+        assert_eq!(Pipeline::parse_prefix(b"cat | # comment", 0, None).err(), Some(Error::Incomplete));
+        assert_eq!(Pipeline::parse_prefix(b"cat 'unterminated", 0, None).err(), Some(Error::Incomplete));
+        assert_eq!(Pipeline::parse_prefix(b"cat >\n", 0, None).err(), Some(Error::Syntax));
+        assert_eq!(Pipeline::parse_prefix(b"cat $\\", 0, None).err(), Some(Error::EscapedNewline));
     }
 
     #[test]
