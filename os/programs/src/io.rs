@@ -1,7 +1,13 @@
 //! File descriptor I/O for guest entry points.
-use dcpu32_user::{close, open, write, O_RDONLY};
+use dcpu32_user::{close, open, read, write, O_RDONLY};
 
 const EIO: u32 = 5;
+
+pub fn read_byte(fd: i32) -> Result<Option<u8>, u32> {
+    // Leave subsequent bytes on the shared descriptor for the next reader.
+    let mut byte = [0];
+    read(fd, &mut byte).map(|count| (count != 0).then_some(byte[0]))
+}
 
 pub fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), u32> {
     while !bytes.is_empty() {

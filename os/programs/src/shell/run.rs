@@ -7,10 +7,10 @@ use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, SavedDescriptors};
 use super::variables::{split_assignment, valid_name, Edits, Variables};
 use super::{syntax::{CaseArms, CommandList, Compound, ForItems, ForLoop, Link, LoopLists, MAX_ARGS, MAX_COMPOUND_DEPTH, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
-use crate::{io::{diagnostic, number, write_all}, startup::Startup};
+use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
-    close, dup2, execve, exit, fcntl, fork, getcwd, getpid, open, pipe, read, tcgetattr, waitpid,
+    close, dup2, execve, exit, fcntl, fork, getcwd, getpid, open, pipe, tcgetattr, waitpid,
     CWD_MAX, EACCES, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
 };
 
@@ -65,12 +65,7 @@ impl CommandInput<'_> {
     fn byte(&mut self) -> Result<Option<u8>, u32> {
         match self {
             Self::Bytes(bytes) => Ok(bytes.next().copied()),
-            Self::Descriptor(fd) => {
-                // A foreground command may use the input immediately after
-                // its own terminator. Keep the underlying fd unbuffered.
-                let mut byte = [0];
-                read(*fd, &mut byte).map(|count| (count != 0).then_some(byte[0]))
-            }
+            Self::Descriptor(fd) => read_byte(*fd),
         }
     }
 }
@@ -586,6 +581,13 @@ impl Shell<'_> {
             b"cd" => directory::cd(args, &mut self.variables, temporary),
             b"pwd" => directory::pwd(args),
             b":" => 0,
+            b"read" => {
+                let status = super::read::run(args, &mut self.variables, temporary, self.interactive);
+                if status == 128 + SIGINT as u8 && self.interrupted() {
+                    return Flow::NextLine;
+                }
+                status
+            }
             b"test" | b"[" => crate::test_command::run(name, args),
             b"exit" => exit_status(args, self.status),
             b"break" | b"continue" => return self.loop_control(name, args),
@@ -1079,7 +1081,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"test" | b"[")
+    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"read" | b"test" | b"[")
         || is_special_builtin(name)
 }
 

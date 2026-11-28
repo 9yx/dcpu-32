@@ -357,6 +357,27 @@ def group_input(master):
     assert b"Stopped" not in command_at_prompt(master, b"jobs")
 
 
+def read_input(master):
+    os.write(master, b"PS2='more> ' read LINE\n")
+    receive(master, lambda data: b"read LINE\r\n" in data)
+    os.write(master, b"start\\\n")
+    receive(master, lambda data: data.endswith(b"more> "))
+    os.write(master, b"end\n")
+    prompt(master)
+    checked = command_at_prompt(master, b'test "$LINE" = startend && pwd')
+    assert b"\r\n/\r\n$ " in checked, checked
+
+    os.write(master, b"read LINE; pwd\n")
+    receive(master, lambda data: b"read LINE; pwd\r\n" in data)
+    os.write(master, b"\x03")
+    interrupted = prompt(master)
+    assert b"\r\n/\r\n" not in interrupted, interrupted
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=130" in status, status
+    checked = command_at_prompt(master, b'test "$LINE" = startend && pwd')
+    assert b"\r\n/\r\n$ " in checked, checked
+
+
 def background_script_input(master):
     os.write(master, b"sh -s\n")
     receive(master, lambda data: b"sh -s\r\n" in data)
@@ -410,6 +431,7 @@ def run(image, archive, check_fork_failure):
                 case_input(master)
                 for_input(master)
                 group_input(master)
+                read_input(master)
                 background_script_input(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
@@ -478,4 +500,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input, if, loop interruption, case, for and groups passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input, if, loop interruption, case, for, groups and read passed")
