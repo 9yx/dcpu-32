@@ -2,90 +2,53 @@
 use crate::io::{diagnostic, write_all};
 use dcpu32_user::{chdir, getcwd, CWD_MAX, ENAMETOOLONG, ENOENT, ENOTDIR, PATH_MAX};
 
-const PWD: &[u8] = b"PWD=";
-const OLDPWD: &[u8] = b"OLDPWD=";
+use super::variables::{Edits, Variables};
 
-pub(super) struct Directories {
-    previous: [u8; CWD_MAX + OLDPWD.len()],
-    previous_len: usize,
-}
-
-impl Directories {
-    pub(super) const fn new() -> Self {
-        Self { previous: [0; CWD_MAX + OLDPWD.len()], previous_len: 0 }
+pub(super) fn cd<'a>(
+    args: impl Iterator<Item = &'a [u8]>, variables: &mut Variables<'_>, temporary: Option<&Edits>,
+) -> u8 {
+    let Ok(operand) = operand(args) else {
+        diagnostic(b"cd", b"", b"usage: cd [-L|-P] [directory]");
+        return 2;
+    };
+    let view = variables.view();
+    let view = if let Some(edits) = temporary { view.with(edits) } else { view };
+    let path = match operand {
+        Some(b"-") => view.value(b"OLDPWD"),
+        Some(path) => Some(path),
+        None => view.value(b"HOME"),
+    };
+    let Some(path) = path.filter(|path| !path.is_empty()) else {
+        diagnostic(b"cd", b"", b"directory is unset or empty");
+        return 1;
+    };
+    if !variables.directory_space(CWD_MAX) {
+        diagnostic(b"cd", b"", b"no space for directory variables");
+        return 1;
     }
-
-    pub(super) fn cd<'a>(
-        &mut self, args: impl Iterator<Item = &'a [u8]>, env: &[&[u8]],
-    ) -> u8 {
-        let Ok(operand) = operand(args) else {
-            diagnostic(b"cd", b"", b"usage: cd [-L|-P] [directory]");
-            return 2;
-        };
-        let previous = self.previous().and_then(|entry| entry.strip_prefix(OLDPWD));
-        let path = match operand {
-            Some(b"-") => previous.or_else(|| value(env, OLDPWD)),
-            Some(path) => Some(path),
-            None => value(env, b"HOME="),
-        };
-        let Some(path) = path.filter(|path| !path.is_empty()) else {
-            diagnostic(b"cd", b"", b"directory is unset or empty");
+    let mut old = [0; CWD_MAX];
+    let old = match getcwd(&mut old) {
+        Ok(path) => path,
+        Err(ENOENT) => &[],
+        Err(_) => {
+            diagnostic(b"cd", b"", b"cannot read working directory");
             return 1;
-        };
-        let mut old = [0; CWD_MAX];
-        let old = match getcwd(&mut old) {
-            Ok(path) => path,
-            Err(ENOENT) => &[],
-            Err(_) => {
-                diagnostic(b"cd", b"", b"cannot read working directory");
-                return 1;
-            }
-        };
-        let cdpath = if operand == Some(b"-") { None } else { value(env, b"CDPATH=") };
-        let print = match change(path, cdpath) {
-            Ok(print) => print || operand == Some(b"-"),
-            Err(_) => {
-                diagnostic(b"cd", path, b"cannot change directory");
-                return 1;
-            }
-        };
-        self.previous_len = OLDPWD.len() + old.len();
-        self.previous[..OLDPWD.len()].copy_from_slice(OLDPWD);
-        self.previous[OLDPWD.len()..self.previous_len].copy_from_slice(old);
-        if print { print_directory(b"cd") } else { 0 }
-    }
-
-    fn previous(&self) -> Option<&[u8]> {
-        (self.previous_len != 0).then(|| &self.previous[..self.previous_len])
-    }
-
-    pub(super) fn environment<'a>(
-        &'a self, original: &[&'a [u8]], pwd: &'a mut [u8; CWD_MAX + PWD.len()],
-        output: &'a mut [&'a [u8]; 128],
-    ) -> &'a [&'a [u8]] {
-        pwd[..PWD.len()].copy_from_slice(PWD);
-        let len = getcwd(&mut pwd[PWD.len()..]).ok().map(<[u8]>::len);
-        let mut current = len.map(|len| &pwd[..PWD.len() + len]);
-        let mut previous = self.previous();
-        let mut used = 0;
-        for &entry in original {
-            output[used] = if entry.starts_with(PWD) {
-                current.take().unwrap_or(entry)
-            } else if entry.starts_with(OLDPWD) {
-                previous.take().unwrap_or(entry)
-            } else {
-                entry
-            };
-            used += 1;
         }
-        for entry in [current, previous].into_iter().flatten() {
-            if let Some(slot) = output.get_mut(used) {
-                *slot = entry;
-                used += 1;
-            }
+    };
+    let cdpath = if operand == Some(b"-") { None } else { view.value(b"CDPATH") };
+    let print = match change(path, cdpath) {
+        Ok(print) => print || operand == Some(b"-"),
+        Err(_) => {
+            diagnostic(b"cd", path, b"cannot change directory");
+            return 1;
         }
-        &output[..used]
-    }
+    };
+    // Capacity for both writes was checked before changing directories.
+    // Store a shrinking update first so it frees any space the other needs.
+    let mut current = [0; CWD_MAX];
+    let current = getcwd(&mut current).ok();
+    variables.update_directories(old, current);
+    if print { print_directory(b"cd") } else { 0 }
 }
 
 pub(super) fn pwd<'a>(args: impl Iterator<Item = &'a [u8]>) -> u8 {
@@ -110,10 +73,6 @@ fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<Option<&'a [u
         }
     }
     Ok(None)
-}
-
-fn value<'a>(env: &[&'a [u8]], prefix: &[u8]) -> Option<&'a [u8]> {
-    env.iter().find_map(|entry| entry.strip_prefix(prefix))
 }
 
 fn change(path: &[u8], cdpath: Option<&[u8]>) -> Result<bool, u32> {

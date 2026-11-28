@@ -1,4 +1,6 @@
 mod parameters;
+#[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+mod variables;
 mod syntax;
 pub use syntax::{Error, Pipeline, RedirectKind, Redirection, MAX_LINE};
 

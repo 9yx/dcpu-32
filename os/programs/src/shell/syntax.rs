@@ -1,6 +1,6 @@
 //! The shell parser is independent of process and file descriptor operations.
 mod case;
-use super::parameters::Expansion;
+use super::{parameters::Expansion, variables::{name_byte, valid_name}};
 mod conditional;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod pattern;
@@ -49,10 +49,13 @@ struct Stage {
     first_redirect: usize,
     end_redirect: usize,
     compound: (u16, u16),
+    #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+    first_assignment: usize,
+    end_assignment: usize,
 }
 
 impl Stage {
-    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0) };
+    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0), first_assignment: 0, end_assignment: 0 };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +201,7 @@ pub struct Pipeline {
     text: [u8; MAX_LINE],
     words: [Word; MAX_ARGS],
     redirects: [RedirectWord; MAX_REDIRECTIONS],
+    assignments: [(u16, u16); MAX_ARGS],
     stages: [Stage; MAX_STAGES],
     len: usize,
     background_end: Option<usize>,
@@ -209,6 +213,7 @@ impl Pipeline {
             text: [0; MAX_LINE],
             words: [Word::EMPTY; MAX_ARGS],
             redirects: [RedirectWord::EMPTY; MAX_REDIRECTIONS],
+            assignments: [(0, 0); MAX_ARGS],
             stages: [Stage::EMPTY; MAX_STAGES],
             len: 0,
             background_end: None,
@@ -293,7 +298,23 @@ impl Pipeline {
                     continue;
                 }
             }
-            let token = if compound && depth != 0
+            if !compound && stage.first == stage.end
+                && assignment_name(&line[lexer.at..]).is_some()
+            {
+                let start = lexer.at;
+                lexer.at = checked_assignment(&line[start..])? + start;
+                *self.assignments.get_mut(stage.end_assignment).ok_or(Error::Limit)? =
+                    (start as u16, lexer.at as u16);
+                stage.end_assignment += 1;
+                present = true;
+                continue;
+            }
+            let token = if !compound && stage.end != stage.first
+                && self.words[stage.first].get(&self.text) == b"export"
+                && assignment_name(&line[lexer.at..]).is_some()
+            {
+                lexer.word(&mut self.text, true, None, None)?
+            } else if compound && depth != 0
                 && Keyword::at(line, lexer.at).is_some_and(|(word, _)| !word.opens_compound())
             {
                 // A nested compound command can end just before its parent's reserved word.
@@ -303,7 +324,11 @@ impl Pipeline {
             };
             match token {
                 Token::Words(_) | Token::Absent if compound => return Err(Error::Syntax),
-                Token::Word(_) => unreachable!(),
+                Token::Word(word) => {
+                    *self.words.get_mut(args).ok_or(Error::Limit)? = word;
+                    args += 1;
+                    stage.end = args;
+                }
                 Token::Words(count) => {
                     args += count;
                     stage.end = args;
@@ -341,6 +366,8 @@ impl Pipeline {
                                 first: args, end: args,
                                 first_redirect: stage.end_redirect, end_redirect: stage.end_redirect,
                                 compound: (0, 0),
+                                first_assignment: stage.end_assignment,
+                                end_assignment: stage.end_assignment,
                             };
                             present = false;
                         }
@@ -367,6 +394,16 @@ impl Pipeline {
     pub(super) fn compound<'a>(&self, index: usize, source: &'a [u8]) -> Option<&'a [u8]> {
         let (start, end) = self.stages[index].compound;
         (end != 0).then(|| &source[usize::from(start)..usize::from(end)])
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn assignments<'a>(
+        &'a self, index: usize, source: &'a [u8],
+    ) -> impl ExactSizeIterator<Item = &'a [u8]> + 'a {
+        let stage = self.stages[index];
+        self.assignments[stage.first_assignment..stage.end_assignment].iter().map(move |&(start, end)| {
+            &source[usize::from(start)..usize::from(end)]
+        })
     }
 
     pub fn args(&self, index: usize) -> impl ExactSizeIterator<Item = &[u8]> {
@@ -426,6 +463,7 @@ struct Fields<'a> {
     count: usize,
     start: usize,
     keep_empty: bool,
+    whitespace: bool,
 }
 
 impl Fields<'_> {
@@ -437,6 +475,7 @@ impl Fields<'_> {
         }
         self.start = end;
         self.keep_empty = false;
+        self.whitespace = false;
         Ok(())
     }
 
@@ -450,6 +489,26 @@ impl Fields<'_> {
             Ok(Token::Absent)
         }
     }
+}
+
+fn assignment_name(source: &[u8]) -> Option<usize> {
+    let len = source.iter().enumerate().take_while(|&(at, &byte)| name_byte(byte, at == 0)).count();
+    (len != 0 && source.get(len) == Some(&b'=')).then_some(len)
+}
+
+#[inline(never)]
+fn checked_assignment(source: &[u8]) -> Result<usize, Error> {
+    let mut output = [0; MAX_LINE];
+    assignment(source, Expansion::syntax(), &mut output).map(|(_, _, end)| end)
+}
+
+pub(super) fn assignment<'a, 'b>(
+    source: &'a [u8], expansion: Expansion<'_>, output: &'b mut [u8],
+) -> Result<(&'a [u8], &'b [u8], usize), Error> {
+    let end = assignment_name(source).ok_or(Error::Syntax)?;
+    let mut lexer = Lexer { line: source, at: end + 1, used: 0, expansion };
+    lexer.word(output, true, None, None)?;
+    Ok((&source[..end], &output[..lexer.used], lexer.at))
 }
 
 fn word_break(byte: u8) -> bool {
@@ -514,13 +573,14 @@ impl Lexer<'_> {
             Some(operator @ (b'<' | b'>')) => return self.redirect(operator, fd),
             _ => (),
         }
-        self.word::<false>(data, None, arguments)
+        self.word(data, false, None, arguments)
     }
 
-    fn word<const CASE: bool>(
-        &mut self, data: &mut [u8], mut quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
+    #[inline(never)]
+    fn word(
+        &mut self, data: &mut [u8], case: bool, mut quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
     ) -> Result<Token, Error> {
-        let mut fields = Fields { arguments, count: 0, start: self.used, keep_empty: false };
+        let mut fields = Fields { arguments, count: 0, start: self.used, keep_empty: false, whitespace: false };
         let mut quote = 0;
         let mut quote_empty_at = false;
         let mut quote_content = false;
@@ -528,11 +588,14 @@ impl Lexer<'_> {
             if byte == 0 {
                 return Err(Error::Syntax);
             }
-            if quote == 0 && (word_break(byte) || (CASE && matches!(byte, b'(' | b')'))) {
+            if quote == 0 && (word_break(byte) || (case && matches!(byte, b'(' | b')'))) {
                 break;
             }
+            if fields.whitespace && byte != b'$' {
+                fields.flush(self.used)?;
+            }
             let first_output = self.used;
-            let literal = CASE && (quote != 0 || byte == b'\\');
+            let literal = case && (quote != 0 || byte == b'\\');
             self.at += 1;
             match byte {
                 b'\'' | b'"' if quote == 0 => {
@@ -567,10 +630,10 @@ impl Lexer<'_> {
                     }
                 }
                 b'`' if quote != b'\'' => return Err(Error::Unsupported),
-                b'(' | b')' | b'*' | b'?' if quote == 0 && !CASE => return Err(Error::Unsupported),
+                b'(' | b')' | b'*' | b'?' if quote == 0 && !case => return Err(Error::Unsupported),
                 // A lone '[' is an ordinary shell word, including the test
                 // command name. Bracket patterns still require globbing.
-                b'[' if quote == 0 && !CASE && !matches!(self.peek(),
+                b'[' if quote == 0 && !case && !matches!(self.peek(),
                     None | Some(b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>'))
                     && self.line.get(self.at..) != Some(b"\\".as_slice()) => return Err(Error::Unsupported),
                 _ => self.push(data, byte)?,
@@ -642,28 +705,40 @@ impl Lexer<'_> {
                 self.at += 1;
                 &self.line[start..self.at]
             }
-            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'(') => return Err(Error::Unsupported),
+            Some(byte) if name_byte(byte, true) => {
+                let start = self.at;
+                self.at += 1;
+                while self.peek().is_some_and(|byte| name_byte(byte, false)) {
+                    self.at += 1;
+                }
+                &self.line[start..self.at]
+            }
+            Some(b'(') => return Err(Error::Unsupported),
             _ => {
+                if fields.whitespace {
+                    fields.flush(self.used)?;
+                }
                 self.push(data, b'$')?;
                 return Ok(false);
             }
         };
         let expansion = self.expansion;
+        let split = !quoted && fields.arguments.is_some();
         match parameter {
-            b"?" => self.number(data, u32::from(expansion.status))?,
+            b"?" => self.number(data, fields, u32::from(expansion.status), split)?,
             b"!" => {
                 if let Some(pid) = expansion.last_background {
-                    self.number(data, pid as u32)?;
+                    self.number(data, fields, pid as u32, split)?;
                 }
             }
-            b"$" => self.number(data, expansion.pid)?,
-            b"#" => self.number(data, expansion.values.len() as u32)?,
+            b"$" => self.number(data, fields, expansion.pid, split)?,
+            b"#" => self.number(data, fields, expansion.values.len() as u32, split)?,
             b"-" => {
                 if expansion.noclobber {
-                    self.push(data, b'C')?;
+                    self.value(data, fields, b"C", split)?;
                 }
                 if expansion.interactive {
-                    self.push(data, b'i')?;
+                    self.value(data, fields, b"i", split)?;
                 }
             }
             b"@" | b"*" => {
@@ -675,12 +750,12 @@ impl Lexer<'_> {
                     if index != 0 {
                         if separate {
                             fields.flush(self.used)?;
-                        } else {
-                            self.push(data, b' ')?;
+                        } else if let Some(separator) = expansion.variables.ifs().first() {
+                            self.value(data, fields, core::slice::from_ref(separator), split)?;
                         }
                     }
                     let word = expansion.values.get(index).unwrap();
-                    self.value(data, fields, word, !quoted && separate)?;
+                    self.value(data, fields, word, split)?;
                     if quoted && separate {
                         fields.keep_empty = true;
                     }
@@ -692,7 +767,13 @@ impl Lexer<'_> {
                     value.saturating_mul(10).saturating_add(usize::from(digit - b'0'))
                 });
                 if let Some(value) = expansion.positional(index) {
-                    self.value(data, fields, value, !quoted && fields.arguments.is_some())?;
+                    self.value(data, fields, value, split)?;
+                }
+            }
+            name if valid_name(name) => {
+                let value = if expansion.checking { Some(b"1".as_slice()) } else { expansion.variables.value(name) };
+                if let Some(value) = value {
+                    self.value(data, fields, value, split)?;
                 }
             }
             _ => return Err(Error::Unsupported),
@@ -703,17 +784,28 @@ impl Lexer<'_> {
     fn value(
         &mut self, data: &mut [u8], fields: &mut Fields<'_>, value: &[u8], split: bool,
     ) -> Result<(), Error> {
+        let ifs = if split { self.expansion.variables.ifs() } else { &[] };
         for &byte in value {
-            if split && matches!(byte, b' ' | b'\t' | b'\n') {
-                fields.flush(self.used)?;
+            if ifs.contains(&byte) {
+                if matches!(byte, b' ' | b'\t' | b'\n') {
+                    fields.whitespace = true;
+                } else {
+                    fields.keep_empty = true;
+                    fields.flush(self.used)?;
+                }
             } else {
+                if fields.whitespace {
+                    fields.flush(self.used)?;
+                }
                 self.push(data, byte)?;
             }
         }
         Ok(())
     }
 
-    fn number(&mut self, data: &mut [u8], mut value: u32) -> Result<(), Error> {
+    fn number(
+        &mut self, data: &mut [u8], fields: &mut Fields<'_>, mut value: u32, split: bool,
+    ) -> Result<(), Error> {
         let mut digits = [0; 10];
         let mut start = digits.len();
         loop {
@@ -724,10 +816,7 @@ impl Lexer<'_> {
                 break;
             }
         }
-        for &digit in &digits[start..] {
-            self.push(data, digit)?;
-        }
-        Ok(())
+        self.value(data, fields, &digits[start..], split)
     }
 }
 
@@ -920,6 +1009,31 @@ mod tests {
         assert!(pipeline.args(0).eq([b"prog".as_slice(), b"4", b"Ci", b"75", b""]));
         assert_eq!(pipeline.input(0), None);
         assert_eq!(pipeline.redirections(0).next().unwrap().operand, b"a b");
+    }
+
+    #[test]
+    fn assignments_and_expanded_fields_keep_their_processing_context() {
+        use super::super::variables::Variables;
+        let mut vars = Variables::new(&[]);
+        assert!(vars.assign(b"M", b" a , ,b , ", false));
+        assert!(vars.assign(b"IFS", b" ,", false));
+        let context = Expansion { variables: vars.view(), ..Expansion::new(0, None) };
+        let mut pipeline = Pipeline::empty();
+        let text = br#"A=$M B="a b" export NAME=$M"$A" C=plain"#;
+        pipeline.load_single(text, context).unwrap();
+        assert!(pipeline.assignments(0, text).eq([b"A=$M".as_slice(), br#"B="a b""#]));
+        assert!(pipeline.args(0).eq([b"export".as_slice(), b"NAME= a , ,b , ", b"C=plain"]));
+        pipeline.load_single(b"prog $M pre${M}post", context).unwrap();
+        assert!(pipeline.args(0).eq([
+            b"prog".as_slice(), b"a", b"", b"b", b"pre", b"a", b"", b"b", b"post",
+        ]));
+        let text = b"A=literal* B=$M 2>/errors | C=next";
+        pipeline.load_single(text, context).unwrap();
+        assert!(pipeline.args(0).next().is_none());
+        assert!(pipeline.assignments(1, text).eq([b"C=next".as_slice()]));
+        let mut output = [0; MAX_LINE];
+        let (_, value, _) = assignment(b"B=$M", context, &mut output).unwrap();
+        assert_eq!(value, b" a , ,b , ");
     }
 
     #[test]

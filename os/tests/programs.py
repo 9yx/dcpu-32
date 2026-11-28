@@ -400,9 +400,56 @@ set -C new value
 check-cwd --arguments "$-" "$@"
 """
             stdin_script = b'check-cwd --arguments "$0" "$#" "$@"\n'
+            variables = br"""
+U='two words'
+A=$U B=$A
+check-cwd --arguments "$A" "$B"
+check-cwd --environment A U
+export A C=$A
+check-cwd --environment A C
+A=prefix check-cwd --arguments "$A"
+A=prefix check-cwd --environment A
+check-cwd --environment A
+D=special :
+D=background : & wait $!
+check-cwd --arguments "$D"
+check-cwd --environment D
+HOME=/
+HOME=/tools cd
+check-cwd --arguments "$HOME" "$PWD" "$OLDPWD"
+check-cwd --environment PWD OLDPWD
+cd /
+PATH=/tools count -c /sample
+test "$PATH" = /bin && pwd
+PATH=/tools
+count -c /sample
+PATH=/bin
+M=' a , ,b , '
+IFS=' ,'
+check-cwd --arguments $M
+set -- a b
+IFS=,
+check-cwd --arguments "$*" "$@"
+unset IFS
+check-cwd --arguments $C
+IFS=''
+check-cwd --arguments $C "$*"
+unset IFS
+unset -v A
+check-cwd --environment A
+export UNBOUND
+UNBOUND=late
+export QUOTE="a'b"
+export -p >/tmp/replay
+unset QUOTE UNBOUND
+cat /export-check >>/tmp/replay
+sh /tmp/replay
+"""
+            export_check = b'check-cwd --environment QUOTE UNBOUND U\n'
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
-                                            "parameter-stdin": stdin_script},
+                                            "parameter-stdin": stdin_script, "variables": variables,
+                                            "export-check": export_check},
                  links=(("sample-link", "sample"), ("dangling", "missing")), private=b"secret")
             events = temp / "uart.events"
             commands = b"sh /predicates\nexit\n"
@@ -445,4 +492,15 @@ check-cwd --arguments "$-" "$@"
             for image in shell_images:
                 expect(run(image, volume, 140_000_000, "--events", events), expected)
             print("POSIX positional parameters passed in script, command string, stdin, exec and subshell")
+            commands = b"sh /variables\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /variables\n[two words]\n[two words]\nA=<unset>\nU=<unset>\n"
+                        b"A=two words\nC=two words\n[two words]\nA=prefix\nA=two words\n"
+                        b"[special]\nD=<unset>\n[/]\n[/tools]\n[/]\nPWD=/tools\nOLDPWD=/\n"
+                        b"12 /sample\n/\n12 /sample\n[a]\n[]\n[b]\n[a,b]\n[a]\n[b]\n"
+                        b"[two]\n[words]\n[two words]\n[ab]\nA=<unset>\n"
+                        b"QUOTE=a'b\nUNBOUND=late\nU=<unset>\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 190_000_000, "--events", events), expected)
+            print("POSIX variables passed with assignments, scoped environments, export, unset and IFS")
         print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

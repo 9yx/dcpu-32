@@ -1,4 +1,5 @@
 //! Positional parameter storage and a read-only view for word expansion.
+use super::variables::View;
 #[cfg(any(target_arch = "dcpu32", test))]
 use super::syntax::{MAX_ARGS, MAX_LINE};
 
@@ -40,6 +41,7 @@ pub(super) struct Expansion<'a> {
     pub interactive: bool,
     pub noclobber: bool,
     pub checking: bool,
+    pub variables: View<'a>,
 }
 
 impl<'a> Expansion<'a> {
@@ -47,6 +49,7 @@ impl<'a> Expansion<'a> {
         Self {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, checking: false,
+            variables: View::EMPTY,
         }
     }
 

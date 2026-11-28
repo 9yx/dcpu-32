@@ -15,6 +15,18 @@ fn run(start: &Startup<'_>) -> i32 {
         let _ = execve(b"/bin/test", &[b"test", b"-r", b"/private"], &[]);
         return 126;
     }
+    if option == Some(b"--environment") {
+        for name in start.operands().skip(1) {
+            write_all(1, name).unwrap();
+            write_all(1, b"=").unwrap();
+            let value = start.environment().find_map(|entry| {
+                entry.strip_prefix(name)?.strip_prefix(b"=")
+            });
+            write_all(1, value.unwrap_or(b"<unset>")).unwrap();
+            write_all(1, b"\n").unwrap();
+        }
+        return 0;
+    }
     if option == Some(b"--arguments") {
         for arg in start.operands().skip(1) {
             write_all(1, b"[").unwrap();

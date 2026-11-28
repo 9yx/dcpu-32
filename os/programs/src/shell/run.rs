@@ -1,15 +1,16 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
 use core::sync::atomic::{AtomicBool, Ordering};
-use super::directory::{self, Directories};
+use super::directory;
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, SavedDescriptors};
+use super::variables::{split_assignment, valid_name, Edits, Variables};
 use super::{syntax::{CaseArms, CommandList, Compound, Link, LoopLists, MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
-    close, dup2, execve, exit, fcntl, fork, getpid, open, pipe, read, tcgetattr, waitpid,
+    close, dup2, execve, exit, fcntl, fork, getcwd, getpid, open, pipe, read, tcgetattr, waitpid,
     CWD_MAX, EACCES, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
 };
 
@@ -99,9 +100,16 @@ pub fn run(start: &Startup<'_>) -> i32 {
         env[len] = DEFAULT_PATH;
         len += 1;
     }
+    let mut variables = Variables::new(&env[..len]);
+    variables.mark(b"OLDPWD");
+    let mut cwd = [0; CWD_MAX];
+    if let Ok(current) = getcwd(&mut cwd) {
+        variables.assign(b"PWD", current, true);
+    } else {
+        variables.unset(b"PWD");
+    }
     let mut shell = Shell {
-        env: &env[..len], path: path.unwrap_or(&DEFAULT_PATH[5..]), status: 0,
-        directories: Directories::new(),
+        variables, status: 0,
         noclobber: false,
         terminal: None,
         jobs: Jobs::new(),
@@ -134,10 +142,8 @@ fn usage() -> i32 {
 }
 
 struct Shell<'a> {
-    env: &'a [&'a [u8]],
-    path: &'a [u8],
+    variables: Variables<'a>,
     status: u8,
-    directories: Directories,
     noclobber: bool,
     terminal: Option<Terminal>,
     jobs: Jobs,
@@ -156,6 +162,7 @@ impl Shell<'_> {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.parameters.view(),
             interactive: self.interactive, noclobber: self.noclobber, checking: false,
+            variables: self.variables.view(),
         }
     }
 
@@ -205,8 +212,6 @@ impl Shell<'_> {
     #[inline(never)]
     fn read_commands(&mut self, mut input: CommandInput<'_>, prompt: bool) -> u8 {
         let mut command_line = [0; MAX_LINE];
-        let secondary_prompt = self.env.iter().find_map(|entry| entry.strip_prefix(b"PS2="))
-            .unwrap_or(b"> ");
         'command: loop {
             if prompt {
                 INTERRUPTED.store(false, Ordering::Relaxed);
@@ -254,7 +259,7 @@ impl Shell<'_> {
                     Err(Error::EscapedNewline) if !eof => {
                         used -= 1;
                         if prompt {
-                            let _ = write_all(2, secondary_prompt);
+                            let _ = write_all(2, self.variables.view().value(b"PS2").unwrap_or(b"> "));
                         }
                         continue;
                     }
@@ -262,7 +267,7 @@ impl Shell<'_> {
                         command_line[used] = b'\n';
                         used += 1;
                         if prompt {
-                            let _ = write_all(2, secondary_prompt);
+                            let _ = write_all(2, self.variables.view().value(b"PS2").unwrap_or(b"> "));
                         }
                         continue;
                     }
@@ -459,8 +464,11 @@ impl Shell<'_> {
         if pipeline.len() == 1 && !background {
             let compound = pipeline.compound(0, line);
             let mut args = pipeline.args(0);
-            let builtin = args.next().filter(|name| is_builtin(name));
-            if compound.is_some() || builtin.is_some() {
+            let command = args.next();
+            let builtin = command.filter(|name| is_builtin(name));
+            let assignments = pipeline.assignments(0, line);
+            let has_assignments = assignments.len() != 0;
+            if compound.is_some() || builtin.is_some() || (command.is_none() && has_assignments) {
                 let mut saved = SavedDescriptors::new();
                 let redirected = redirection::apply(pipeline.redirections(0), self.noclobber, |fd| saved.save(fd));
                 let mut flow = Flow::Continue;
@@ -473,8 +481,22 @@ impl Shell<'_> {
                             if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine }
                         });
                         self.terminal = original;
-                    } else if let Some(name) = builtin {
-                        flow = self.builtin(name, args, terminal);
+                    } else {
+                        let result = if let Some(name) = builtin.filter(|name| has_assignments && !is_special_builtin(name)) {
+                            self.temporary_builtin(name, args, terminal, assignments)
+                        } else {
+                            self.assign(assignments, false).map(|()| {
+                                if let Some(name) = builtin {
+                                    self.builtin(name, args, terminal, None)
+                                } else {
+                                    self.status = 0;
+                                    Flow::Continue
+                                }
+                            })
+                        };
+                        flow = result.unwrap_or_else(|error| {
+                            if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine }
+                        });
                     }
                 } else {
                     self.status = 1;
@@ -505,9 +527,10 @@ impl Shell<'_> {
         name: &[u8],
         args: impl Iterator<Item = &'a [u8]>,
         terminal: Option<Terminal>,
+        temporary: Option<&Edits>,
     ) -> Flow {
         self.status = match name {
-            b"cd" => self.directories.cd(args, self.env),
+            b"cd" => directory::cd(args, &mut self.variables, temporary),
             b"pwd" => directory::pwd(args),
             b":" => 0,
             b"test" | b"[" => crate::test_command::run(name, args),
@@ -515,6 +538,8 @@ impl Shell<'_> {
             b"break" | b"continue" => return self.loop_control(name, args),
             b"set" => self.set_option(args),
             b"shift" => self.shift(args),
+            b"export" => self.export(args),
+            b"unset" => self.unset(args),
             b"jobs" => foreground::list(&mut self.jobs, args),
             b"fg" => {
                 let (status, interrupted) = foreground::resume(&mut self.jobs, terminal, args);
@@ -548,6 +573,85 @@ impl Shell<'_> {
         } else {
             Flow::Repeat(count)
         }
+    }
+
+    #[inline(never)]
+    fn assign<'a>(&mut self, words: impl ExactSizeIterator<Item = &'a [u8]>, export: bool) -> Result<(), Error> {
+        if words.len() == 0 {
+            return Ok(());
+        }
+        let mut buffer = [0; MAX_LINE];
+        for word in words {
+            let (name, value, _) = super::syntax::assignment(word, self.expansion(), &mut buffer)?;
+            if !self.variables.assign(name, value, export) {
+                return Err(Error::Limit);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn temporary_builtin<'a, 'b>(
+        &mut self, name: &[u8], args: impl Iterator<Item = &'a [u8]>,
+        terminal: Option<Terminal>, assignments: impl Iterator<Item = &'b [u8]>,
+    ) -> Result<Flow, Error> {
+        let mut edits = Edits::new();
+        let mut buffer = [0; MAX_LINE];
+        for word in assignments {
+            let expansion = Expansion { variables: self.variables.view().with(&edits), ..self.expansion() };
+            let (name, value, _) = super::syntax::assignment(word, expansion, &mut buffer)?;
+            if !edits.set(name, Some(value), true) {
+                return Err(Error::Limit);
+            }
+        }
+        Ok(self.builtin(name, args, terminal, Some(&edits)))
+    }
+
+    fn export<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> u8 {
+        let mut args = args.peekable();
+        if args.next_if_eq(&b"-p".as_slice()).is_some() || args.peek().is_none() {
+            if args.next().is_some() {
+                diagnostic(b"export", b"-p", b"unexpected operand");
+                return 2;
+            }
+            for (name, value) in self.variables.view().exported_names() {
+                if write_export(name, value).is_err() {
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        args.next_if_eq(&b"--".as_slice());
+        let mut status = 0;
+        for arg in args {
+            let changed = if let Some((name, value)) = split_assignment(arg) {
+                self.variables.assign(name, value, true)
+            } else {
+                valid_name(arg) && self.variables.mark(arg)
+            };
+            if !changed {
+                diagnostic(b"export", arg, b"invalid name or variable limit");
+                status = 1;
+            }
+        }
+        status
+    }
+
+    fn unset<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> u8 {
+        let mut args = args.peekable();
+        let functions = args.next_if_eq(&b"-f".as_slice()).is_some();
+        if !functions {
+            args.next_if_eq(&b"-v".as_slice());
+        }
+        args.next_if_eq(&b"--".as_slice());
+        let mut status = 0;
+        for name in args {
+            if !valid_name(name) || (!functions && !self.variables.unset(name)) {
+                diagnostic(b"unset", name, b"invalid name or variable limit");
+                status = 1;
+            }
+        }
+        status
     }
 
     fn set_option<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> u8 {
@@ -803,7 +907,14 @@ impl Shell<'_> {
             exit(i32::from(self.status));
         }
         let mut args = pipeline.args(stage);
-        let Some(command) = args.next() else {
+        let command = args.next();
+        if let Err(error) = self.assign(pipeline.assignments(stage, line),
+            command.is_some_and(|name| !is_special_builtin(name)))
+        {
+            self.parse_error(error, false);
+            exit(i32::from(self.status));
+        }
+        let Some(command) = command else {
             exit(0);
         };
         if is_builtin(command) {
@@ -811,7 +922,7 @@ impl Shell<'_> {
                 self.jobs.clear();
             }
             self.loop_depth = 0;
-            self.builtin(command, args, None);
+            self.builtin(command, args, None, None);
             exit(i32::from(self.status));
         }
         let mut argv = [&b""[..]; MAX_ARGS];
@@ -829,9 +940,15 @@ impl Shell<'_> {
         if name.is_empty() {
             return 127;
         }
-        let mut pwd = [0; CWD_MAX + b"PWD=".len()];
         let mut environment = [&[][..]; 128];
-        let env = self.directories.environment(self.env, &mut pwd, &mut environment);
+        let view = self.variables.view();
+        let mut count = 0;
+        for entry in view.environment() {
+            let Some(slot) = environment.get_mut(count) else { return 126; };
+            *slot = entry;
+            count += 1;
+        }
+        let env = &environment[..count];
         if name.contains(&b'/') {
             return match exec_error(name, args, env) {
                 ENOENT | ENOTDIR => 127,
@@ -840,7 +957,7 @@ impl Shell<'_> {
         }
         let mut candidate = [0; PATH_MAX];
         let mut status = 127;
-        for dir in self.path.split(|&byte| byte == b':') {
+        for dir in view.value(b"PATH").unwrap_or(&DEFAULT_PATH[5..]).split(|&byte| byte == b':') {
             let separator = usize::from(!dir.is_empty() && !dir.ends_with(b"/"));
             let len = dir.len() + separator + name.len();
             if len >= candidate.len() {
@@ -860,6 +977,22 @@ impl Shell<'_> {
         }
         status
     }
+}
+
+fn write_export(name: &[u8], value: Option<&[u8]>) -> Result<(), u32> {
+    write_all(1, b"export ")?;
+    write_all(1, name)?;
+    if let Some(value) = value {
+        write_all(1, b"='")?;
+        let mut parts = value.split(|&byte| byte == b'\'');
+        write_all(1, parts.next().unwrap())?;
+        for part in parts {
+            write_all(1, b"'\\''")?;
+            write_all(1, part)?;
+        }
+        write_all(1, b"'")?;
+    }
+    write_all(1, b"\n")
 }
 
 fn exec_error(path: &[u8], argv: &[&[u8]], env: &[&[u8]]) -> u32 {
@@ -898,7 +1031,7 @@ fn is_builtin(name: &[u8]) -> bool {
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {
-    matches!(name, b":" | b"exit" | b"set" | b"break" | b"continue" | b"shift")
+    matches!(name, b":" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"unset")
 }
 
 fn exit_status<'a>(mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {
