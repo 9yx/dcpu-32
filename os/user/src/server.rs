@@ -21,6 +21,7 @@ use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 use dcpu32_os_abi::signal::{RESTART_DEFERRED, SIGTTIN, SIGTTOU};
 pub use crate::filesystem::{ArchivePort, RemoteHandle};
 
+mod locks;
 mod pipe_io;
 mod poll;
 use poll::PollRequest;
@@ -49,6 +50,7 @@ struct ProcessFiles {
     pipe: PipeState,
     poll: PollRequest,
     socket_wait: Option<SocketWait>,
+    lock_wait: Option<crate::record_locks::Record>,
 }
 
 impl ProcessFiles {
@@ -63,6 +65,7 @@ impl ProcessFiles {
             pipe: PipeState::new(),
             poll: PollRequest::new(),
             socket_wait: None,
+            lock_wait: None,
         }
     }
 }
@@ -232,6 +235,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
+        if request[0] == FILE_LOCK {
+            return self.begin_lock(slot, request[1] as usize, request[3] as usize);
+        }
         if operation == POLL {
             let select = request[0] & POLL_SELECT != 0;
             return self.begin_poll(slot, request[1] as usize, select, put, || get(false));
@@ -351,6 +357,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.exec.reset();
                 process.pipe.reset();
                 process.socket_wait = None;
+                process.lock_wait = None;
                 self.pending_io &= !(1 << slot);
                 self.terminal_waiters &= !(1 << slot);
                 self.clear_poll(slot);
@@ -371,6 +378,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
             // POSIX connect keeps its attempt after the calling process receives EINTR.
             || self.processes[slot].socket_wait.take().is_some()
+            || self.processes[slot].lock_wait.take().is_some()
     }
 
     #[inline]
@@ -497,12 +505,16 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
                     [result.err().unwrap_or(0), 0, 0, 0]
                 }),
+                None if process.lock_wait.is_some() => locks::resume(
+                    &mut self.files.locks, process.lock_wait.unwrap(), || copy_output(caller, &[0]),
+                ),
                 None => process.pipe.resume(&mut self.files.pipes, self.scratch, |bytes| {
                     copy_output(caller, bytes)
                 }),
             };
             if let Some(reply) = reply {
                 process.socket_wait = None;
+                process.lock_wait = None;
                 self.pending_io &= !(1 << slot);
                 self.next_pending = (slot + 1) % MAX_TASKS;
                 return Some((caller, reply));
@@ -517,7 +529,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if slot == SERVER_SLOT || slot == parent || child <= self.processes[slot].pid {
             return Err(EINVAL);
         }
-        let descriptors = self.processes[parent].descriptors.inherited(&mut self.files);
+        let descriptors = self.processes[parent].descriptors.inherited(&mut self.files, child);
         let cwd = self.processes[parent].cwd;
         let credentials = self.processes[parent].credentials;
         let old = &mut self.processes[slot];
@@ -530,6 +542,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.exec.reset();
         old.pipe.reset();
         old.socket_wait = None;
+        old.lock_wait = None;
         self.pending_io &= !(1 << slot);
         self.clear_poll(slot);
         Ok(child)

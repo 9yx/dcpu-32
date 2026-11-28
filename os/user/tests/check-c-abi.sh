@@ -34,6 +34,12 @@ _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
 _Static_assert((O_SYNC & O_DSYNC) == 0, "sync status flags");
 int check_sync(int fd) { return fsync(fd) || fdatasync(fd); }
+_Static_assert(sizeof(struct flock) == 32 && __builtin_offsetof(struct flock, l_start) == 8 &&
+               __builtin_offsetof(struct flock, l_pid) == 24, "record lock ABI");
+int check_lock(int fd) {
+    struct flock lock = { F_WRLCK, SEEK_SET, 0, 4, 0 };
+    return fcntl(fd, F_OFD_SETLK, &lock) || lockf(fd, F_TEST, 4);
+}
 _Static_assert(sizeof(struct iovec) == 8 && __builtin_offsetof(struct iovec, iov_len) == 4,
                "vector ABI");
 ssize_t check_vector(int fd, char *first, char *second) {

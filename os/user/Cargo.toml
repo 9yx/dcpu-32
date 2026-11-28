@@ -132,6 +132,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "lock-probe"
+path = "src/bin/lock-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "sync-probe"
 path = "src/bin/sync-probe.rs"
 test = false

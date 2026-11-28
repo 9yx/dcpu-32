@@ -68,7 +68,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
                         Some(ids) => reply_with_uids(caller, ids),
                         None => reply_to_client(caller, words),
                     },
-                    None if server.has_pending_poll(caller) => defer_interruptible_reply(caller),
+                    None if server.has_interruptible_wait(caller) => defer_interruptible_reply(caller),
                     None => defer_reply(caller),
                 };
                 if !sent {

@@ -59,6 +59,11 @@ int dup2(int fd, int target);
 int dup3(int fd, int target, int flags);
 off_t lseek(int fd, off_t offset, int whence);
 int ftruncate(int fd, off_t length);
+#define F_ULOCK 0
+#define F_LOCK 1
+#define F_TLOCK 2
+#define F_TEST 3
+int lockf(int fd, int function, off_t length);
 int unlink(const char *path);
 int fsync(int fd);
 int fdatasync(int fd);

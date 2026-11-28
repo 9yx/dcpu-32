@@ -861,11 +861,42 @@ pub extern "C" fn dup3(fd: c_int, target: c_int, flags: c_int) -> c_int {
 }
 
 /// # Safety
-/// The set and duplicate commands require a third argument of type int.
+/// Status and duplicate setters require an int. Record-lock commands require
+/// a pointer to a flock with initialized input fields.
 #[no_mangle]
 pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_int {
     use crate::{F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK, F_SETFD, F_SETFL};
+    use crate::lock::{
+        fcntl_lock, Flock, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLK, F_SETLKW, F_UNLCK,
+    };
     let command = command as u32;
+    if matches!(command, F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) {
+        let argument = unsafe { args.next_arg::<*mut Flock>() };
+        if argument.is_null() {
+            return failure(EFAULT) as c_int;
+        }
+        let ofd = matches!(command, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
+        let mut lock = unsafe {
+            Flock {
+                l_type: ptr::addr_of!((*argument).l_type).read(),
+                l_whence: ptr::addr_of!((*argument).l_whence).read(),
+                l_start: ptr::addr_of!((*argument).l_start).read(),
+                l_len: ptr::addr_of!((*argument).l_len).read(),
+                l_pid: if ofd { ptr::addr_of!((*argument).l_pid).read() } else { 0 },
+            }
+        };
+        return status_result(fcntl_lock(fd, command, &mut lock).map(|()| {
+            if matches!(command, F_GETLK | F_OFD_GETLK) {
+                unsafe {
+                    if lock.l_type == F_UNLCK {
+                        ptr::addr_of_mut!((*argument).l_type).write(F_UNLCK);
+                    } else {
+                        argument.write(lock);
+                    }
+                }
+            }
+        }));
+    }
     let arg = match command {
         F_DUPFD | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK | F_SETFD | F_SETFL => {
             unsafe { args.next_arg::<c_int>() as u32 }
@@ -873,6 +904,11 @@ pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_in
         _ => 0,
     };
     crate::fcntl(fd, command, arg).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+#[no_mangle]
+pub extern "C" fn lockf(fd: c_int, function: c_int, length: i64) -> c_int {
+    status_result(crate::lock::lockf(fd, function, length))
 }
 
 /// # Safety

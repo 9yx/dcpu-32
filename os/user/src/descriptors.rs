@@ -9,6 +9,7 @@ use dcpu32_os_abi::MAX_TASKS;
 
 mod connect;
 use connect::ConnectQueue;
+use crate::record_locks::{Owner, RecordLocks};
 
 pub(crate) const OPEN_MAX: usize = 32;
 
@@ -91,6 +92,7 @@ pub(crate) struct OpenFiles {
     console: [[bool; 2]; MAX_TASKS],
     sockets: [Option<LocalSocket>; SOCKETS],
     connects: ConnectQueue,
+    pub(crate) locks: RecordLocks,
     pub(crate) pipes: Pipes,
 }
 
@@ -102,6 +104,7 @@ impl OpenFiles {
             console: [[false; 2]; MAX_TASKS],
             sockets: [None; SOCKETS],
             connects: ConnectQueue::new(),
+            locks: RecordLocks::new(),
             pipes: Pipes::new(),
         }
     }
@@ -159,11 +162,20 @@ impl OpenFiles {
         }
     }
 
-    fn release(&mut self, file: OpenFile) {
+    fn release(&mut self, file: OpenFile, pid: u32) {
         match file {
             OpenFile::Filesystem(index) => {
                 let description = self.file(index);
                 description.refs -= 1;
+                let description = *description;
+                if !self.locks.is_empty() {
+                    if let Some(file) = description.node.locking_file() {
+                        self.locks.clear(file, Owner::Process(pid));
+                        if description.refs == 0 {
+                            self.locks.clear(file, Owner::Description(index));
+                        }
+                    }
+                }
                 if description.refs == 0 {
                     let handle = description.node.remote_handle();
                     self.file[index] = None;
@@ -180,7 +192,7 @@ impl OpenFiles {
                     self.connects.close(index);
                     let socket = self.sockets[index].take().unwrap();
                     for &pending in &socket.pending[..usize::from(socket.count)] {
-                        self.release(OpenFile::Socket(usize::from(pending)));
+                        self.release(OpenFile::Socket(usize::from(pending)), pid);
                     }
                     if let Some((input, output)) = socket.queues {
                         self.pipes.release(input, End::Read);
@@ -198,6 +210,7 @@ impl OpenFiles {
 pub(crate) struct Descriptors {
     slots: [Option<OpenFile>; OPEN_MAX],
     flags: [u8; OPEN_MAX],
+    pid: u32,
 }
 
 impl Descriptors {
@@ -205,17 +218,19 @@ impl Descriptors {
         Self {
             slots: [None; OPEN_MAX],
             flags: [0; OPEN_MAX],
+            pid: 0,
         }
     }
 
     pub(crate) fn bind_console(&mut self, slot: usize) {
+        self.pid = slot as u32 + 1;
         self.slots[0] = Some(OpenFile::Console(slot, End::Read));
         self.slots[1] = Some(OpenFile::Console(slot, End::Write));
         self.slots[2] = self.slots[1];
     }
 
-    pub(crate) fn inherited(&self, files: &mut OpenFiles) -> Self {
-        let mut inherited = Self::new();
+    pub(crate) fn inherited(&self, files: &mut OpenFiles, pid: u32) -> Self {
+        let mut inherited = Self { pid, ..Self::new() };
         for (fd, file) in self.slots.iter().copied().enumerate() {
             if let Some(file) = file.filter(|_| u32::from(self.flags[fd]) & FD_CLOFORK == 0) {
                 files.retain(file);
@@ -229,7 +244,7 @@ impl Descriptors {
     pub(crate) fn close_all(&mut self, files: &mut OpenFiles) {
         for slot in &mut self.slots {
             if let Some(file) = slot.take() {
-                files.release(file);
+                files.release(file, self.pid);
             }
         }
         self.flags.fill(0);
@@ -243,7 +258,7 @@ impl Descriptors {
         let file = self.get(fd)?;
         self.slots[fd as usize] = None;
         self.flags[fd as usize] = 0;
-        files.release(file);
+        files.release(file, self.pid);
         Ok(0)
     }
 
@@ -297,7 +312,7 @@ impl Descriptors {
         self.flags[target as usize] = flags;
         files.retain(file);
         if let Some(previous) = slot.replace(file) {
-            files.release(previous);
+            files.release(previous, self.pid);
         }
         Ok(target)
     }

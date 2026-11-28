@@ -135,6 +135,7 @@ pub(crate) const SOCKET_GETOPT: u32 = 86;
 pub(crate) const SOCKET_CONNECT_WAIT: u32 = 87;
 pub(crate) const READ_VECTOR: u32 = 88;
 pub(crate) const WRITE_VECTOR: u32 = 89;
+pub(crate) const FILE_LOCK: u32 = 90;
 // A blocking pipe write completed a prefix of a vector larger than PIPE_BUF.
 pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.

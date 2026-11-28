@@ -2,9 +2,10 @@
 use crate::{
     archive::{Archive, BlockDevice, File, MEMBER_PATH_MAX},
     credentials::{AccessSubject, Credentials, FileAccess, EXECUTE, READ, WRITE},
+    record_locks::LockFile,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
     pathname::Resolved,
-    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFSOCK},
+    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     tmpfs::{TmpFs, TmpNode},
     EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENXIO, EPERM, EROFS, EXDEV,
     O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_SEARCH,
@@ -175,6 +176,22 @@ impl Node {
         match self {
             Self::Tmp(node) => node.pin(),
             _ => 0,
+        }
+    }
+
+    /// Identity is stable while any open description of this file is live.
+    pub(crate) fn locking_file(self) -> Option<LockFile> {
+        match self {
+            Self::Archive(file) if file.access.mode & S_IFMT == S_IFREG => {
+                Some(LockFile { namespace: 0, inode: file.inode() })
+            }
+            Self::Tmp(node) if !node.is_directory() => {
+                Some(LockFile { namespace: 1, inode: node.0 as u64 })
+            }
+            Self::Remote(stat, _) if stat.st_mode & S_IFMT == S_IFREG => {
+                Some(LockFile { namespace: 2 + u64::from(stat.st_dev), inode: stat.st_ino })
+            }
+            _ => None,
         }
     }
 
