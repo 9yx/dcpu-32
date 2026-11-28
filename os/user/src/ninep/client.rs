@@ -1,7 +1,7 @@
 //! Synchronous 9P2000.L client over an injected buffered transport.
 
 use super::{
-    attributes,
+    attributes::{self, SetAttributes},
     wire::{
         self, DirectoryEntry, Frame, Qid, Reader, Writer, EPROTO, HEADER, MAX_WALK, MIN_MSIZE,
         NOFID, NOTAG, VERSION,
@@ -223,6 +223,49 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
             return Err(EPROTO);
         }
         Ok(())
+    }
+
+    pub fn symlink(&mut self, directory: Fid, name: &[u8], target: &[u8], gid: u32) -> Result<Qid, u32> {
+        let mut reply = self.request(wire::TSYMLINK, |out| {
+            out.u32(directory.0)?;
+            out.string(name)?;
+            out.string(target)?;
+            out.u32(gid)
+        })?;
+        let qid = Qid::decode(&mut reply).ok_or(EPROTO)?;
+        Self::empty(reply)?;
+        Ok(qid)
+    }
+
+    pub fn link(&mut self, directory: Fid, target: Fid, name: &[u8]) -> Result<(), u32> {
+        let reply = self.request(wire::TLINK, |out| {
+            out.u32(directory.0)?;
+            out.u32(target.0)?;
+            out.string(name)
+        })?;
+        Self::empty(reply)
+    }
+
+    pub fn rename_at(&mut self, old_dir: Fid, old_name: &[u8], new_dir: Fid, new_name: &[u8]) -> Result<(), u32> {
+        let reply = self.request(wire::TRENAMEAT, |out| {
+            out.u32(old_dir.0)?;
+            out.string(old_name)?;
+            out.u32(new_dir.0)?;
+            out.string(new_name)
+        })?;
+        Self::empty(reply)
+    }
+
+    pub fn setattr(&mut self, fid: Fid, attributes: SetAttributes) -> Result<(), u32> {
+        let reply = self.request(wire::TSETATTR, |out| {
+            out.u32(fid.0)?;
+            attributes.encode(out)
+        })?;
+        Self::empty(reply)
+    }
+
+    fn empty(reply: Reader<'_>) -> Result<(), u32> {
+        if reply.done() { Ok(()) } else { Err(EPROTO) }
     }
 
     fn opened(fid: Fid, mut reply: Reader<'_>) -> Result<Opened, u32> {

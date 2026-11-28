@@ -9,6 +9,7 @@ mod tmpfs;
 mod wire;
 
 pub use archive::ArchiveExport;
+pub use attributes::SetAttributes;
 pub use client::{Client, DirectoryBatch, Fid, Opened, Walk};
 pub use mount::ArchiveMount;
 pub use server::{Create, HandleError, Session, Tree};

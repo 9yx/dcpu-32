@@ -2,14 +2,15 @@
 
 use super::{
     wire::{ACCESS_MODE, OPEN_LARGEFILE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_WRITE_ONLY},
-    Create, DirectoryEntry, Qid, Tree,
+    Create, DirectoryEntry, Qid, SetAttributes, Tree,
 };
 use crate::{
+    archive::MEMBER_PATH_MAX,
     credentials::{AccessSubject, FileAccess, EXECUTE, READ, WRITE},
     dirent::{DT_DIR, DT_LNK, DT_REG},
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_ISGID},
     tmpfs::{TmpFs, TmpNode},
-    EACCES, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, EOVERFLOW, EPERM,
+    EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTSUP, EOVERFLOW, EPERM,
     O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_TRUNC,
 };
 
@@ -25,6 +26,8 @@ pub struct TmpExport<'a> {
 
 #[derive(Clone, Copy)]
 pub struct ExportNode(TmpNode);
+
+const MAX_RELATIVE_PATH: usize = MEMBER_PATH_MAX - b"tmp/".len();
 
 impl<'a> TmpExport<'a> {
     pub const fn new(ram: &'a mut [u8], uid: u32, gid: u32, groups: &'a [u32]) -> Self {
@@ -43,6 +46,26 @@ impl<'a> TmpExport<'a> {
         }
         let access = self.fs.access(node);
         self.subject.permits(access, EXECUTE)?;
+        Ok(access)
+    }
+
+    fn creation_access(
+        &self, parent: FileAccess, mode: u32, directory: bool, gid: u32,
+    ) -> Result<FileAccess, u32> {
+        let gid = if gid == u32::MAX { self.gid } else { gid };
+        if !self.subject.privileged() && !self.subject.in_group(gid) {
+            return Err(EPERM);
+        }
+        let inherit_group = parent.mode & S_ISGID != 0;
+        let mut access = FileAccess {
+            mode: mode & if directory { 0o1777 } else { 0o777 },
+            uid: self.uid,
+            gid: if inherit_group { parent.gid } else { gid },
+        };
+        let may_set_group = self.subject.privileged() || self.subject.in_group(access.gid);
+        if directory && (inherit_group || (mode & S_ISGID != 0 && may_set_group)) {
+            access.mode |= S_ISGID;
+        }
         Ok(access)
     }
 
@@ -142,10 +165,8 @@ impl Tree for TmpExport<'_> {
         if file_type != 0 && file_type != expected_type {
             return Err(EINVAL);
         }
-        let gid = if request.gid == u32::MAX { self.gid } else { request.gid };
-        if !self.subject.privileged() && !self.subject.in_group(gid) {
-            return Err(EPERM);
-        }
+        let access = self.creation_access(parent_access, request.mode, directory, request.gid)?;
+        self.fs.entry_path_len(parent, request.name, MAX_RELATIVE_PATH)?;
         let flags = request.flags.unwrap_or(0);
         if !directory {
             Self::rights(flags & !(O_CREAT | O_EXCL))?;
@@ -164,17 +185,83 @@ impl Tree for TmpExport<'_> {
             Err(errno) => return Err(errno),
         }
         self.subject.permits_entry_change(parent_access, None)?;
-        let inherit_group = parent_access.mode & S_ISGID != 0;
-        let mut access = FileAccess {
-            mode: request.mode & if directory { 0o1777 } else { 0o777 },
-            uid: self.uid,
-            gid: if inherit_group { parent_access.gid } else { gid },
-        };
-        if directory && (inherit_group || (request.mode & S_ISGID != 0 && self.subject.in_group(access.gid))) {
-            access.mode |= S_ISGID;
-        }
         self.fs.create_at(parent, request.name, access, directory, || Self::live(&self.references))
             .map(ExportNode)
+    }
+
+    fn symlink(
+        &mut self, ExportNode(parent): ExportNode, name: &[u8], target: &[u8], gid: u32,
+    ) -> Result<ExportNode, u32> {
+        let access = self.directory(parent)?;
+        self.subject.permits_entry_change(access, None)?;
+        let link_access = self.creation_access(access, 0o777, false, gid)?;
+        self.fs.entry_path_len(parent, name, MAX_RELATIVE_PATH)?;
+        self.fs.symlink_at(parent, name, target, link_access, || Self::live(&self.references))
+            .map(ExportNode)
+    }
+
+    fn link(&mut self, ExportNode(parent): ExportNode, ExportNode(node): ExportNode, name: &[u8]) -> Result<(), u32> {
+        let access = self.directory(parent)?;
+        self.subject.permits_entry_change(access, None)?;
+        self.fs.entry_path_len(parent, name, MAX_RELATIVE_PATH)?;
+        self.fs.link_at(node, parent, name)
+    }
+
+    fn rename(
+        &mut self, (ExportNode(old), old_name): (ExportNode, &[u8]), (ExportNode(new), new_name): (ExportNode, &[u8]),
+    ) -> Result<(), u32> {
+        let old_access = self.directory(old)?;
+        let new_access = self.directory(new)?;
+        let source = self.fs.walk(old, old_name)?;
+        let target = match self.fs.walk(new, new_name) {
+            Ok(node) => Some(self.fs.access(node)),
+            Err(ENOENT) => None,
+            Err(errno) => return Err(errno),
+        };
+        self.subject.permits_entry_change(old_access, Some(self.fs.access(source)))?;
+        self.subject.permits_entry_change(new_access, target)?;
+        self.fs.rename_at((old, old_name), (new, new_name), MAX_RELATIVE_PATH)
+    }
+
+    fn setattr(
+        &mut self, ExportNode(node): ExportNode, request: SetAttributes, writable: Option<bool>,
+    ) -> Result<(), u32> {
+        let access = self.fs.access(node);
+        let owners = if request.uid.is_some() || request.gid.is_some() {
+            Some(self.subject.ownership(
+                access, request.uid.unwrap_or(u32::MAX), request.gid.unwrap_or(u32::MAX),
+            )?)
+        } else {
+            None
+        };
+        let mode = if let Some(mode) = request.mode {
+            if self.fs.is_symlink(node) {
+                return Err(ENOTSUP);
+            }
+            let access = FileAccess { gid: owners.map_or(access.gid, |(_, gid)| gid), ..access };
+            Some(self.subject.change_mode(access, mode)?)
+        } else {
+            None
+        };
+        if let Some(size) = request.size {
+            if access.mode & S_IFMT != S_IFREG {
+                return Err(EINVAL);
+            }
+            match writable {
+                Some(true) => (),
+                Some(false) => return Err(EBADF),
+                None => self.subject.permits(access, WRITE)?,
+            }
+            // A size failure must precede ownership or permission changes.
+            self.fs.resize(node, size)?;
+        }
+        if let Some((uid, gid)) = owners {
+            self.fs.chown(node, uid, gid);
+        }
+        if let Some(mode) = mode {
+            self.fs.chmod(node, mode);
+        }
+        Ok(())
     }
 
     fn unlink(&mut self, ExportNode(parent): ExportNode, name: &[u8], remove_dir: bool) -> Result<(), u32> {

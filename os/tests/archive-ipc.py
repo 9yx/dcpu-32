@@ -31,6 +31,7 @@ for image in writable_images:
         [emulator, "run", image, "9000000", "--ram-mib", "16"],
         capture_output=True, check=True,
     )
-    assert result.stdout == (b"9P tmpfs writes and fid lifetimes OK\n"
+    assert result.stdout == (b"9P tmpfs metadata, links and rename anchors OK\n"
+                             b"9P tmpfs writes and fid lifetimes OK\n"
                              b"microkernel: init\nEBADF ok\narchive IPC stopped\n"), result
-    print("9P IPC created, wrote, listed and unlinked files with authenticated mode checks")
+    print("9P IPC validated writable tmpfs, credentials, links, metadata and rename anchors")

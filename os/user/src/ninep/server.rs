@@ -1,7 +1,7 @@
 //! Synchronous 9P session and its export port.
 
 use super::{
-    attributes,
+    attributes::{self, SetAttributes},
     wire::{
         self, DirectoryEntry, Frame, Qid, Writer, EPROTO, HEADER, MAX_WALK, MIN_MSIZE, NOFID,
         NOTAG, VERSION,
@@ -46,6 +46,19 @@ pub trait Tree {
     }
     fn close(&mut self, _node: Self::Node) {}
     fn unlink(&mut self, _directory: Self::Node, _name: &[u8], _remove_dir: bool) -> Result<(), u32> {
+        Err(EROFS)
+    }
+    fn symlink(&mut self, _directory: Self::Node, _name: &[u8], _target: &[u8], _gid: u32) -> Result<Self::Node, u32> {
+        Err(EROFS)
+    }
+    fn link(&mut self, _directory: Self::Node, _target: Self::Node, _name: &[u8]) -> Result<(), u32> {
+        Err(EROFS)
+    }
+    fn rename(&mut self, _old: (Self::Node, &[u8]), _new: (Self::Node, &[u8])) -> Result<(), u32> {
+        Err(EROFS)
+    }
+    /// Some carries the established access mode of an open fid.
+    fn setattr(&mut self, _node: Self::Node, _request: SetAttributes, _writable: Option<bool>) -> Result<(), u32> {
         Err(EROFS)
     }
     // Mutable trees may keep objects alive for both opened and unopened fids.
@@ -237,6 +250,52 @@ impl<T: Tree> Session<T> {
                 }
                 let node = self.entry(fid)?.node;
                 self.tree.unlink(node, name, flags == AT_REMOVEDIR)?;
+                0
+            }
+            wire::TSYMLINK => {
+                let directory = body.u32().ok_or(EINVAL)?;
+                let name = body.string().filter(|name| valid_name(name)).ok_or(EINVAL)?;
+                let target = body.string().filter(|value| !value.contains(&0)).ok_or(EINVAL)?;
+                let gid = body.u32().ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let node = self.entry(directory)?.node;
+                let link = self.tree.symlink(node, name, target, gid)?;
+                self.tree.qid(link).encode(payload);
+                Qid::SIZE
+            }
+            wire::TLINK => {
+                let directory = body.u32().ok_or(EINVAL)?;
+                let target = body.u32().ok_or(EINVAL)?;
+                let name = body.string().filter(|name| valid_name(name)).ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let directory = self.entry(directory)?.node;
+                let target = self.entry(target)?.node;
+                self.tree.link(directory, target, name)?;
+                0
+            }
+            wire::TRENAMEAT => {
+                let old_dir = body.u32().ok_or(EINVAL)?;
+                let old_name = body.string().filter(|name| valid_name(name)).ok_or(EINVAL)?;
+                let new_dir = body.u32().ok_or(EINVAL)?;
+                let new_name = body.string().filter(|name| valid_name(name)).ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let old_dir = self.entry(old_dir)?.node;
+                let new_dir = self.entry(new_dir)?.node;
+                self.tree.rename((old_dir, old_name), (new_dir, new_name))?;
+                0
+            }
+            wire::TSETATTR => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                let request = SetAttributes::decode(body)?;
+                let entry = self.entry(fid)?;
+                let writable = entry.opened.map(|flags| flags & wire::ACCESS_MODE != wire::OPEN_READ_ONLY);
+                self.tree.setattr(entry.node, request, writable)?;
                 0
             }
             wire::TGETATTR => {

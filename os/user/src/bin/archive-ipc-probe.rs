@@ -4,11 +4,11 @@
 
 use dcpu32_user::{
     exchange_archive,
-    ninep::{Client, Fid, Walk},
+    ninep::{Client, Fid, SetAttributes, Walk},
     receive, reply,
     server::Server,
     stat::{S_IFLNK, S_IFMT, S_IFREG},
-    AT_REMOVEDIR, EACCES, EBADF, EEXIST, ENOENT, ENOTDIR, ENOTEMPTY, EPERM,
+    AT_REMOVEDIR, EACCES, EBADF, EEXIST, EFBIG, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, EPERM,
     O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 
@@ -154,8 +154,86 @@ fn write_tmp(client: &mut Connection<'_>, root: Fid) {
     client.unlink(parent, b"record", 0).unwrap();
     client.unlink(root, b"data", AT_REMOVEDIR).unwrap();
     client.clunk(parent).unwrap();
+    tmp_metadata(client, root);
     client.clunk(root).unwrap();
     for &byte in b"9P tmpfs writes and fid lifetimes OK\n" {
+        put(byte);
+    }
+}
+
+fn tmp_metadata(client: &mut Connection<'_>, root: Fid) {
+    client.mkdir(root, b"a", 0o700, 100).unwrap();
+    let b = client.mkdir(root, b"b", 0o700, 100).unwrap();
+    let left = walked(client, root, &[b"a"]);
+    let right = walked(client, root, &[b"b"]);
+    let child = client.mkdir(left, b"child", 0o700, 100).unwrap();
+    let held = walked(client, left, &[b"child"]);
+    client.rename_at(left, b"child", right, b"moved").unwrap();
+    assert_eq!(client.walk(left, &[b"child"]), Err(ENOENT));
+    assert_eq!(client.getattr(held, 4).unwrap().0, child);
+    let up = walked(client, held, &[b".."]);
+    assert_eq!(client.getattr(up, 4).unwrap().0, b);
+    client.clunk(up).unwrap();
+    assert_eq!(client.rename_at(root, b"b", held, b"cycle"), Err(EINVAL));
+
+    let file = walked(client, held, &[]);
+    let file = client.create(file, b"content", O_RDWR | O_EXCL, 0o660, 200).unwrap();
+    assert_eq!(client.write(file, 0, b"abcdef"), Ok(6));
+    assert_eq!(client.link(left, held, b"directory-link"), Err(EPERM));
+    client.link(left, file.fid, b"cache").unwrap();
+    assert_eq!(client.link(left, file.fid, b"cache"), Err(EEXIST));
+    let alias = walked(client, left, &[b"cache"]);
+    let (qid, info) = client.getattr(alias, 4).unwrap();
+    assert_eq!(qid, file.qid);
+    assert_eq!(info.st_nlink, 2);
+    let alias = client.open(alias, O_RDONLY).unwrap();
+
+    let link = client.symlink(held, b"alias", b"../moved/content", 100).unwrap();
+    let link_fid = walked(client, held, &[b"alias"]);
+    let (qid, info) = client.getattr(link_fid, 4).unwrap();
+    assert_eq!(qid, link);
+    assert_eq!(info.st_mode & S_IFMT, S_IFLNK);
+    let mut bytes = [0; 20];
+    assert_eq!(client.open(link_fid, O_RDONLY), Err(ELOOP));
+    let count = client.read_link(link_fid, &mut bytes).unwrap();
+    assert_eq!(&bytes[..count], b"../moved/content");
+    client.clunk(link_fid).unwrap();
+
+    let victim = walked(client, right, &[]);
+    let victim = client.create(victim, b"victim", O_RDWR | O_EXCL, 0o600, 100).unwrap();
+    assert_eq!(client.write(victim, 0, b"prior"), Ok(5));
+    client.rename_at(held, b"content", right, b"victim").unwrap();
+    let current = walked(client, right, &[b"victim"]);
+    assert_eq!(client.getattr(current, 4).unwrap().0, file.qid);
+    assert_eq!(client.getattr(victim.fid, 4).unwrap().1.st_nlink, 0);
+    assert_eq!(client.read(victim, 0, &mut bytes), Ok(5));
+    assert_eq!(&bytes[..5], b"prior");
+
+    let attrs = SetAttributes { mode: Some(0o600), size: Some(u64::MAX), ..SetAttributes::default() };
+    assert_eq!(client.setattr(file.fid, attrs), Err(EFBIG));
+    assert_eq!(client.getattr(current, 4).unwrap().1.st_mode & 0o777, 0o660);
+    let attrs = SetAttributes { mode: Some(0o700), uid: Some(0), ..SetAttributes::default() };
+    assert_eq!(client.setattr(file.fid, attrs), Err(EPERM));
+    let attrs = SetAttributes { size: Some(3), ..SetAttributes::default() };
+    assert_eq!(client.setattr(alias.fid, attrs), Err(EBADF));
+    let attrs = SetAttributes { mode: Some(0), gid: Some(100), ..attrs };
+    client.setattr(file.fid, attrs).unwrap();
+    let (_, info) = client.getattr(current, 4).unwrap();
+    assert_eq!((info.st_mode & 0o777, info.st_uid, info.st_gid, info.st_size), (0, 1000, 100, 3));
+    let attrs = SetAttributes { size: Some(5), ..SetAttributes::default() };
+    assert_eq!(client.setattr(current, attrs), Err(EACCES));
+    client.setattr(file.fid, attrs).unwrap();
+    assert_eq!(client.read(alias, 0, &mut bytes), Ok(5));
+    assert_eq!(&bytes[..5], b"abc\0\0");
+    let attrs = SetAttributes { size: Some(0), ..SetAttributes::default() };
+    client.setattr(file.fid, attrs).unwrap();
+    assert_eq!(client.getattr(current, 4).unwrap().1.st_size, 0);
+    assert_eq!(client.read(alias, 0, &mut bytes), Ok(0));
+
+    for fid in [current, victim.fid, alias.fid, file.fid, held, left, right] {
+        client.clunk(fid).unwrap();
+    }
+    for &byte in b"9P tmpfs metadata, links and rename anchors OK\n" {
         put(byte);
     }
 }

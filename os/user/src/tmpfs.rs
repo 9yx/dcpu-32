@@ -4,7 +4,7 @@ use crate::{
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
     stat::{Stat, SET_ID, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
-    EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY,
+    EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
 
 const FILES: usize = 16;
@@ -197,16 +197,24 @@ impl<'a> TmpFs<'a> {
     pub(crate) fn symlink(
         &mut self, path: &[u8], target: &[u8], access: FileAccess, live: impl FnOnce() -> u32,
     ) -> Result<(), u32> {
+        let (parent, name) = self.parent_name(path)?;
+        self.symlink_at(parent, name, target, access, live).map(|_| ())
+    }
+
+    pub(crate) fn symlink_at(
+        &mut self, parent: TmpNode, name: &[u8], target: &[u8],
+        access: FileAccess, live: impl FnOnce() -> u32,
+    ) -> Result<TmpNode, u32> {
         if target.len() > FILE_BYTES {
             return Err(ENAMETOOLONG);
         }
-        let node = self.create(path, access, false, live)?;
+        let node = self.create_at(parent, name, access, false, live)?;
         let start = node.0 * FILE_BYTES;
         self.ram[start..start + target.len()].copy_from_slice(target);
         let inode = &mut self.nodes[node.0];
         inode.size = target.len();
         inode.access.mode = S_IFLNK | 0o777;
-        Ok(())
+        Ok(node)
     }
 
     pub(crate) fn is_symlink(&self, node: TmpNode) -> bool {
@@ -215,24 +223,55 @@ impl<'a> TmpFs<'a> {
 
     pub(crate) fn link(&mut self, node: TmpNode, path: &[u8]) -> Result<(), u32> {
         let (parent, name) = self.parent_name(path)?;
+        self.link_at(node, parent, name)
+    }
+
+    pub(crate) fn link_at(&mut self, node: TmpNode, parent: TmpNode, name: &[u8]) -> Result<(), u32> {
+        if node.is_directory() {
+            return Err(EPERM);
+        }
+        if !parent.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if !self.attached(parent) || !self.attached(node) {
+            return Err(ENOENT);
+        }
+        if self.find_entry(parent, name).is_some() {
+            return Err(EEXIST);
+        }
         let entry = self.vacant_entry(name)?;
         self.insert_entry(entry, parent, name, node);
         Ok(())
     }
 
     pub(crate) fn rename(&mut self, old: &[u8], new: &[u8], max_path: usize) -> Result<(), u32> {
-        let (old_parent, old_name) = self.parent_name(old)?;
+        let old = self.parent_name(old)?;
+        let new = self.parent_name(new)?;
+        self.rename_at(old, new, max_path)
+    }
+
+    pub(crate) fn rename_at(
+        &mut self, (old_parent, old_name): (TmpNode, &[u8]), (new_parent, new_name): (TmpNode, &[u8]),
+        max_path: usize,
+    ) -> Result<(), u32> {
+        if !old_parent.is_directory() {
+            return Err(ENOTDIR);
+        }
         let source = self.find_entry(old_parent, old_name).ok_or(ENOENT)?;
-        let (new_parent, new_name) = self.parent_name(new)?;
-        Self::check_name(new_name)?;
+        let new_len = self.entry_path_len(new_parent, new_name, max_path)?;
         let node = self.entries[source].node;
         if node.is_directory() {
-            self.check_move(node, new_parent, new.len(), max_path)?;
+            self.check_move(node, new_parent, new_len, max_path)?;
         }
         if let Some(target) = self.find_entry(new_parent, new_name) {
             let replaced = self.entries[target].node;
             if node == replaced {
                 return Ok(());
+            }
+            match (node.is_directory(), replaced.is_directory()) {
+                (true, false) => return Err(ENOTDIR),
+                (false, true) => return Err(EISDIR),
+                _ => (),
             }
             if replaced.is_directory() && self.children(replaced).next().is_some() {
                 return Err(ENOTEMPTY);
@@ -242,6 +281,22 @@ impl<'a> TmpFs<'a> {
         self.entries[source].parent = new_parent;
         self.entries[source].set_name(new_name);
         Ok(())
+    }
+
+    pub(crate) fn entry_path_len(
+        &self, mut parent: TmpNode, name: &[u8], limit: usize,
+    ) -> Result<usize, u32> {
+        if !parent.is_directory() {
+            return Err(ENOTDIR);
+        }
+        Self::check_name(name)?;
+        let mut len = name.len();
+        while parent != TmpNode::ROOT {
+            let entry = self.directory_entry(parent)?;
+            len += entry.len + 1;
+            parent = entry.parent;
+        }
+        if len > limit { Err(ENAMETOOLONG) } else { Ok(len) }
     }
 
     fn check_move(&self, node: TmpNode, mut parent: TmpNode, new_len: usize, max_path: usize) -> Result<(), u32> {

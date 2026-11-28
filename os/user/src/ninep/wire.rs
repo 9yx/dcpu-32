@@ -13,10 +13,14 @@ pub(super) const NOFID: u32 = u32::MAX;
 
 pub(super) const TLOPEN: u8 = 12;
 pub(super) const TLCREATE: u8 = 14;
+pub(super) const TSYMLINK: u8 = 16;
 pub(super) const TREADLINK: u8 = 22;
 pub(super) const TGETATTR: u8 = 24;
+pub(super) const TSETATTR: u8 = 26;
 pub(super) const TREADDIR: u8 = 40;
+pub(super) const TLINK: u8 = 70;
 pub(super) const TMKDIR: u8 = 72;
+pub(super) const TRENAMEAT: u8 = 74;
 pub(super) const TUNLINKAT: u8 = 76;
 pub(super) const TVERSION: u8 = 100;
 pub(super) const TATTACH: u8 = 104;
