@@ -165,7 +165,8 @@ pub(super) enum WaitTarget {
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) enum WaitStatus {
-    Pending,
+    // A whole pipeline may need events from any direct child.
+    Pending(Option<i32>),
     Complete(u8),
     Unknown,
 }
@@ -290,11 +291,11 @@ impl Jobs {
         };
         let Some(slot) = slot else { return WaitStatus::Unknown; };
         let job = slot.as_mut().unwrap();
-        let code = match target {
-            WaitTarget::Process(_) => job.process_status(),
-            WaitTarget::Job(_) => job.status(),
+        let (code, pid) = match target {
+            WaitTarget::Process(pid) => (job.process_status(), (!job.pipeline_status.pipefail).then_some(pid)),
+            WaitTarget::Job(_) => (job.status(), None),
         };
-        let Some(code) = code else { return WaitStatus::Pending; };
+        let Some(code) = code else { return WaitStatus::Pending(pid); };
         if job.status().is_some() {
             *slot = None;
         } else {
@@ -358,8 +359,9 @@ mod tests {
     fn consuming_last_pid_hides_the_job_but_keeps_its_other_stage_tracked() {
         let mut jobs = Jobs::new();
         let id = jobs.retain(Job::new(Some(3), &[4, 3], b"cat | exit 37", PipelineStatus::default()));
+        assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Pending(Some(3)));
         jobs.record(3, 37 << 8);
-        assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Pending);
+        assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Pending(None));
         assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Complete(37));
         assert!(jobs.get(id).is_none());
         assert!(jobs.has_tracked_children());
@@ -374,7 +376,7 @@ mod tests {
         let id = jobs.retain(Job::new(Some(3), &[4, 3], b"cat | exit 37", PipelineStatus::default()));
         jobs.record(3, 37 << 8);
         jobs.record(4, (19 << 8) | 0x7f);
-        assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Pending);
+        assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Pending(None));
         jobs.record(4, 0);
         assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Complete(37));
         assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Unknown);
@@ -387,7 +389,7 @@ mod tests {
         let id = jobs.retain(Job::new(Some(3), &[5, 4, 3], b"a | b | c", policy));
         jobs.record(3, 0);
         jobs.record(4, 37 << 8);
-        assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Pending);
+        assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Pending(None));
         jobs.record(5, 42 << 8);
         assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Complete(37));
     }

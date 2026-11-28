@@ -44,12 +44,10 @@ pub(super) fn run<'a>(jobs: &mut Jobs, mut args: impl Iterator<Item = &'a [u8]>)
                     break;
                 }
                 WaitStatus::Unknown => break,
-                WaitStatus::Pending => {
-                    let (pid, options) = match target {
-                        WaitTarget::Process(pid) => (pid, 0),
-                        // Use direct children even if a stage changed groups.
-                        WaitTarget::Job(_) => (-1, WAIT_CHANGES),
-                    };
+                WaitStatus::Pending(child) => {
+                    // A partially reaped pipeline can still have other live
+                    // stages, including ones that changed process groups.
+                    let (pid, options) = child.map_or((-1, WAIT_CHANGES), |pid| (pid, 0));
                     if let Err(code) = receive(jobs, pid, options) {
                         return code;
                     }
