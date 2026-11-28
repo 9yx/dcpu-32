@@ -3,18 +3,22 @@
 
 use core::ptr::addr_of_mut;
 use dcpu32_user::{
-    chdir, close, dup2, execve, exit, fchmod, fchown, fcntl, fork, getegid, geteuid, open, open_mode,
-    pipe, read, setegid, setgid, setgroups, setuid, unlink, waitpid, write, FD_CLOEXEC, FD_CLOFORK,
-    F_SETFD, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY,
+    chdir, close, dup2, execve, exit, fchmod, fchown, fcntl, fexecve, fork, fstat, ftruncate, getegid,
+    geteuid, lseek, open, open_mode, pipe, read, setegid, setgid, setgroups, setuid, unlink, waitpid,
+    write, EACCES, EBADF, ENOENT, ENOEXEC, FD_CLOEXEC, FD_CLOFORK, F_GETFD, F_GETFL, F_SETFD,
+    O_ACCMODE, O_CLOEXEC, O_CREAT, O_EXCL, O_EXEC, O_RDONLY, O_WRONLY, SEEK_SET,
 };
 
 dcpu32_user::entry!(run);
 
 static mut BEFORE_EXEC: u32 = 0;
 
-fn install_tmp_program() {
+fn open_unlinked_program() -> i32 {
+    const FEXECVE_OP: u32 = 66;
+    const EINVAL: u32 = 22;
+    let path = b"/tmp/saved-app";
     let source = open(b"/programs/target-program", O_RDONLY).unwrap();
-    let destination = open_mode(b"/tmp/saved-app", O_CREAT | O_EXCL | O_WRONLY, 0o600).unwrap();
+    let destination = open_mode(path, O_CREAT | O_EXCL | O_WRONLY, 0o600).unwrap();
     let mut bytes = [0; 4096];
     loop {
         let count = read(source, &mut bytes).unwrap();
@@ -24,16 +28,29 @@ fn install_tmp_program() {
         assert_eq!(write(destination, &bytes[..count]), Ok(count));
     }
     fchown(destination, 3001, 3002).unwrap();
-    fchmod(destination, 0o6755).unwrap();
+    fchmod(destination, 0o6111).unwrap();
     close(destination).unwrap();
     close(source).unwrap();
+
+    let fd = open(path, O_EXEC | O_CLOEXEC).unwrap();
+    assert_eq!(fcntl(fd, F_GETFL, 0).unwrap() as u32 & O_ACCMODE, O_EXEC);
+    assert_eq!(read(fd, &mut [0; 16]), Err(EBADF));
+    assert_eq!(write(fd, b"no"), Err(EBADF));
+    assert_eq!(ftruncate(fd, 0), Err(EBADF));
+    let reply = unsafe { dcpu32_guest::syscall(1, dcpu32_os_abi::SERVER_PID, [FEXECVE_OP, fd as u32, 0, 4]) };
+    assert_eq!(reply.words[0], EINVAL);
+    fchmod(fd, 0o6600).unwrap();
+    assert_eq!(fexecve(fd, &[], &[]), Err(EACCES));
+    assert_eq!(fcntl(fd, F_GETFD, 0), Ok(FD_CLOEXEC as i32));
+    fchmod(fd, 0o6111).unwrap();
+    fcntl(fd, F_SETFD, 0).unwrap();
+    assert_eq!(lseek(fd, 123, SEEK_SET), Ok(123));
+    unlink(path).unwrap();
+    assert_eq!(fstat(fd).unwrap().st_nlink, 0);
+    fd
 }
 
 fn run() -> i32 {
-    const ENOENT: u32 = 2;
-    const ENOEXEC: u32 = 8;
-    const EACCES: u32 = 13;
-    install_tmp_program();
     let regular = open(b"/exec-data", O_RDONLY).unwrap();
     let marked = open(b"/exec-data", O_RDONLY).unwrap();
     assert_eq!(fcntl(marked, F_SETFD, FD_CLOEXEC), Ok(0));
@@ -41,6 +58,10 @@ fn run() -> i32 {
     let mut byte = [0];
     assert_eq!(read(regular, &mut byte), Ok(1));
     assert_eq!(&byte, b"A");
+    let executable = open_unlinked_program();
+    assert_eq!(executable, 5);
+    assert_eq!(fexecve(-1, &[], &[]), Err(EBADF));
+    assert_eq!(fexecve(1, &[], &[]), Err(EACCES));
 
     let (input, output) = pipe().unwrap();
     let child = fork().unwrap();
@@ -60,6 +81,12 @@ fn run() -> i32 {
         setuid(1001).unwrap();
         assert_eq!(execve(b"/owner-exec", &[], &[]), Err(EACCES));
         assert_eq!(execve(b"/malformed", &[], &[]), Err(ENOEXEC));
+        let malformed = open(b"/malformed", O_RDONLY).unwrap();
+        assert_eq!(fexecve(malformed, &[], &[]), Err(ENOEXEC));
+        close(malformed).unwrap();
+        assert_eq!(open(b"/exec-only", O_RDONLY), Err(EACCES));
+        let execute_only = open(b"/exec-only", O_EXEC).unwrap();
+        close(execute_only).unwrap();
         assert_eq!((geteuid(), getegid()), (Ok(1001), Ok(43)));
         assert_eq!(unsafe { marker.read_volatile() }, 29);
         assert_eq!(read(marked, &mut byte), Ok(1));
@@ -87,7 +114,7 @@ fn run() -> i32 {
     assert_eq!(write(1, &stream[..used]), Ok(used));
     close(input).unwrap();
     assert_eq!(waitpid(child, 0), Ok((child, 37 << 8)));
-    unlink(b"/tmp/saved-app").unwrap();
+    close(executable).unwrap();
     assert_eq!(read(regular, &mut byte), Ok(1));
     assert_eq!(&byte, b"D");
     assert_eq!(read(marked, &mut byte), Ok(1));

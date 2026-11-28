@@ -19,6 +19,7 @@ with tempfile.TemporaryDirectory() as tmp:
             ("programs/target-program", program, 0o6755, 2001, 2002),
             ("noexec", program, 0o644, 0, 0),
             ("owner-exec", program, 0o700, 0, 0),
+            ("exec-only", b"just mode bits", 0o111, 0, 0),
             ("malformed", b"not a valid binary", 0o6755, 0, 0),
             ("exec-data", b"ABCD", 0o644, 0, 0),
         ):
@@ -37,4 +38,4 @@ with tempfile.TemporaryDirectory() as tmp:
                                  b"exec preserved PID and file state\n"
                                  b"console: stopped\n"), result
         assert b"Halted " in result.stderr, result
-print("execve passed with set-ID on ustar and tmpfs, saved IDs, argv/envp, descriptors and failed load rollback")
+print("execve and fexecve passed with set-ID, unlinked ELF, O_EXEC, saved IDs, argv/envp and rollback")

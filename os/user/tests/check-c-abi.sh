@@ -101,6 +101,10 @@ pid_t check_process(int *status) {
 int check_exec(char *const argv[], char *const envp[]) {
     return execve("/program", argv, envp);
 }
+int check_fexec(char *const argv[], char *const envp[]) {
+    int fd = open("/program", O_EXEC | O_CLOEXEC);
+    return fd < 0 ? -1 : fexecve(fd, argv, envp);
+}
 int check(void) {
     struct termios attrs;
     int fds[2];

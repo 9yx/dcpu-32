@@ -607,13 +607,31 @@ pub fn execve(
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Result<core::convert::Infallible, u32> {
+    exec_with_args(argv, envp, |args| exec_encoded(path, args))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fexecve(
+    fd: i32,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<core::convert::Infallible, u32> {
+    exec_with_args(argv, envp, |args| fexec_encoded(fd, args))
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn exec_with_args(
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    execute: impl FnOnce(&[u8]) -> Result<core::convert::Infallible, u32>,
+) -> Result<core::convert::Infallible, u32> {
     let mut args = crate::exec::Arguments::new();
     for (group, strings) in [argv, envp].iter().enumerate() {
         for &string in *strings {
             args.push(group, string)?;
         }
     }
-    exec_encoded(path, args.encoded())
+    execute(args.encoded())
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -623,6 +641,12 @@ pub(crate) fn exec_encoded(path: &[u8], args: &[u8]) -> Result<core::convert::In
     chunks(EXEC_ARGS, args)?;
     // On success the kernel returns to the new entry point. A normal success
     // reply to this frame would violate the exec protocol.
+    Err(EIO)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn fexec_encoded(fd: i32, args: &[u8]) -> Result<core::convert::Infallible, u32> {
+    crate::transport::call_read_buffer(FEXECVE, fd as u32, args)?;
     Err(EIO)
 }
 

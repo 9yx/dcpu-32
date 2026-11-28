@@ -381,8 +381,32 @@ pub unsafe extern "C" fn execve(
     argv: *const *const core::ffi::c_char,
     envp: *const *const core::ffi::c_char,
 ) -> c_int {
+    match unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) } {
+        Ok(path) => unsafe {
+            exec_with_vectors(argv, envp, |args| crate::client::exec_encoded(path, args))
+        },
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// Both vectors are readable arrays ending in a null pointer. The strings
+/// and vectors must remain valid for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fexecve(
+    fd: c_int,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> c_int {
+    unsafe { exec_with_vectors(argv, envp, |args| crate::client::fexec_encoded(fd, args)) }
+}
+
+unsafe fn exec_with_vectors(
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    execute: impl FnOnce(&[u8]) -> Result<core::convert::Infallible, u32>,
+) -> c_int {
     let result = (|| {
-        let path = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }?;
         let mut args = crate::exec::Arguments::new();
         for (group, vector) in [argv, envp].into_iter().enumerate() {
             if vector.is_null() {
@@ -400,7 +424,7 @@ pub unsafe extern "C" fn execve(
                 args.push(group, bytes)?;
             }
         }
-        crate::client::exec_encoded(path, args.encoded())
+        execute(args.encoded())
     })();
     match result {
         Err(errno) => failure(errno as c_int) as c_int,

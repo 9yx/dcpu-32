@@ -7,7 +7,8 @@ use crate::{
     stat::Stat,
     tmpfs::{TmpFs, TmpNode},
     EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, EPERM, EROFS, EXDEV,
-    O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_SEARCH, O_TRUNC, O_WRONLY,
+    O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_SEARCH,
+    O_TRUNC, O_WRONLY,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -73,7 +74,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             O_RDONLY => READ,
             O_WRONLY => WRITE,
             O_RDWR => READ | WRITE,
-            O_SEARCH => EXECUTE,
+            O_SEARCH | O_EXEC => EXECUTE,
             _ => return Err(EINVAL),
         };
         let writable = rights & WRITE != 0;
@@ -100,7 +101,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if directory && !node.is_directory() {
             return Err(ENOTDIR);
         }
-        if writable && node.is_directory() {
+        if (writable || access == O_EXEC) && node.is_directory() {
             return Err(EISDIR);
         }
         self.require_access(credentials.effective(), node, rights)?;

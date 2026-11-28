@@ -78,6 +78,11 @@ impl ExecTransfer {
         Ok(())
     }
 
+    pub(crate) fn buffer(&mut self, size: usize) -> Result<&mut [u8], u32> {
+        self.begin(size)?;
+        Ok(&mut self.bytes[..size])
+    }
+
     pub(crate) fn set_file<D: BlockDevice>(
         &mut self, file: Node, fs: &FileSystem<'_, D>, credentials: &Credentials,
     ) -> Result<(), u32> {
@@ -112,7 +117,13 @@ impl ExecTransfer {
         if end != self.size {
             return Ok(None);
         }
-        let args = &self.bytes[..end];
+        Self::prepare_image(file, &self.bytes[..end], fs, credentials, image, prepare).map(Some)
+    }
+
+    pub(crate) fn prepare_image<D: BlockDevice>(
+        file: Node, args: &[u8], fs: &mut FileSystem<'_, D>, credentials: &Credentials,
+        image: &mut [u8], prepare: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
+    ) -> Result<FileAccess, u32> {
         let argc = u16::from_le_bytes([args[0], args[1]]) as usize;
         let envc = u16::from_le_bytes([args[2], args[3]]) as usize;
         if argc > MAX_STRINGS || envc > MAX_STRINGS {
@@ -130,7 +141,7 @@ impl ExecTransfer {
             return Err(EIO);
         }
         prepare(elf, args)?;
-        Ok(Some(FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid }))
+        Ok(FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid })
     }
 }
 

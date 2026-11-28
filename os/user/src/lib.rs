@@ -58,7 +58,7 @@ pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
     access, chdir, chmod, chown, close, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
-    fchown, fchownat, fcntl, fork, fstat, fstatat, ftruncate, getcwd, getegid, geteuid, getgid,
+    fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, getcwd, getegid, geteuid, getgid,
     getgroups, getpid, getuid, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, open, open_mode,
     openat, pipe, pipe2, read, read_dir, readlink, readlinkat, rename, renameat, rmdir, setegid,
     seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcgetattr, tcsetattr, umask, unlink,
@@ -85,6 +85,7 @@ pub const O_NONBLOCK: u32 = 0x800;
 pub const O_DIRECTORY: u32 = 0x10000;
 pub const O_NOFOLLOW: u32 = 0x20000;
 pub const O_SEARCH: u32 = 0x40000;
+pub const O_EXEC: u32 = 0x100000;
 pub const O_CREAT: u32 = 0x40;
 pub const O_EXCL: u32 = 0x80;
 pub const O_TRUNC: u32 = 0x200;
@@ -92,7 +93,7 @@ pub const O_APPEND: u32 = 0x400;
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
-pub const O_ACCMODE: u32 = 3 | O_SEARCH;
+pub const O_ACCMODE: u32 = 3 | O_SEARCH | O_EXEC;
 pub const FD_CLOEXEC: u32 = 1;
 pub const FD_CLOFORK: u32 = 2;
 pub const F_DUPFD: u32 = 0;

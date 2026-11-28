@@ -141,6 +141,16 @@ _start:
     LDW C, [A]
     LI B, 2
     BNE C, B, fail
+    LI A, -1
+    ADDI B, SP, 24
+    ADDI C, SP, 32
+    CALL fexecve
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW C, [A]
+    LI B, 9
+    BNE C, B, fail
     LI A, 1
     SET C, ZERO
     SET X, ZERO

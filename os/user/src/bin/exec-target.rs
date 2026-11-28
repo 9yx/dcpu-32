@@ -4,8 +4,8 @@
 use core::{ffi::CStr, panic::PanicInfo, ptr::addr_of_mut};
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::{
-    execve, exit, fcntl, getcwd, getegid, geteuid, getgid, getgroups, getpid, getuid, read,
-    setegid, seteuid, write, EBADF, EPERM, FD_CLOFORK, F_GETFD,
+    exit, fcntl, fexecve, fstat, getcwd, getegid, geteuid, getgid, getgroups, getpid, getuid, read,
+    setegid, seteuid, write, EBADF, EPERM, FD_CLOEXEC, FD_CLOFORK, F_GETFD, F_SETFD,
 };
 
 static mut NEW_IMAGE_DATA: u32 = 0;
@@ -49,7 +49,9 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
         assert!(unsafe { block.envp.add(2).read() }.is_null());
         assert_eq!(read(3, &mut byte), Ok(1));
         assert_eq!(&byte, b"B");
-        let _ = execve(b"/tmp/saved-app", &[b"second"], &[b"STAGE=two"]);
+        assert_eq!(fstat(5).unwrap().st_nlink, 0);
+        assert_eq!(fcntl(5, F_SETFD, FD_CLOEXEC), Ok(0));
+        let _ = fexecve(5, &[b"second", &[b'z'; 3072]], &[b"STAGE=two"]);
         exit(122);
     }
 
@@ -57,8 +59,10 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     assert_eq!(seteuid(2001), Err(EPERM));
     assert_eq!(setegid(2002), Err(EPERM));
     assert!(unsafe { block.envp.add(1).read() }.is_null());
-    assert_eq!(args.len(), 1);
+    assert_eq!(args.len(), 2);
     assert_eq!(args.get(0), Some(&b"second"[..]));
+    assert_eq!(args.get(1), Some(&[b'z'; 3072][..]));
+    assert_eq!(fstat(5), Err(EBADF));
     assert_eq!(read(3, &mut byte), Ok(1));
     assert_eq!(&byte, b"C");
     assert_eq!(write(1, b"exec argv and envp ok\n"), Ok(22));

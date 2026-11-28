@@ -1,6 +1,6 @@
 use crate::{
     archive::{BlockDevice, NoDisk, MEMBER_PATH_MAX},
-    credentials::{Credentials, EXECUTE},
+    credentials::{Credentials, FileAccess, EXECUTE},
     descriptors::{Descriptors, FileDescription, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE},
     exec::ExecTransfer,
@@ -323,6 +323,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     .and_then(|_| self.exec.begin(fd as usize))
                     .map(|_| 0)
             }
+            FEXECVE if header == FEXECVE => self.fexecve(caller, fd, hi as usize).map(|()| 0),
             op @ (OPEN_CHUNK | EXEC_PATH | EXEC_ARGS | STAT_PATH | CHDIR_PATH | UNLINK_PATH | MKDIR_PATH | RMDIR_PATH) => {
                 let mut bytes = [0; INLINE];
                 bytes[..4].copy_from_slice(&lo.to_le_bytes());
@@ -373,7 +374,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         };
         if result.is_err()
             && matches!(header & 0xffff,
-                EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | OPEN_CHUNK | STAT_PATH | CHDIR_PATH | UNLINK_PATH | MKDIR_PATH | RMDIR_PATH)
+                EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | FEXECVE | OPEN_CHUNK | STAT_PATH
+                    | CHDIR_PATH | UNLINK_PATH | MKDIR_PATH | RMDIR_PATH)
         {
             self.exec.reset();
             *self.pathname = Pathname::new();
@@ -390,9 +392,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 (self.exec_caller)(caller, elf, args)
             })?;
             if let Some(file) = prepared {
-                self.descriptors.close_on_exec(self.files);
-                self.credentials.after_exec(file);
-                self.exec.reset();
+                self.commit_exec(file);
             }
             return Ok(0);
         }
@@ -441,6 +441,31 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             UNLINK_PATH | RMDIR_PATH => self.fs.remove(found, self.credentials, op == RMDIR_PATH).map(|()| 0),
             _ => Err(EINVAL),
         }
+    }
+
+    fn fexecve(&mut self, caller: u32, fd: u32, size: usize) -> Result<(), u32> {
+        *self.pathname = Pathname::new();
+        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+            return Err(crate::EACCES);
+        };
+        let file = self.files.file(index).node;
+        if file.is_directory() {
+            return Err(crate::EACCES);
+        }
+        let args = self.exec.buffer(size)?;
+        (self.copy_input)(caller, args)?;
+        let identity = ExecTransfer::prepare_image(
+            file, args, self.fs, self.credentials, self.scratch,
+            |elf, args| (self.exec_caller)(caller, elf, args),
+        )?;
+        self.commit_exec(identity);
+        Ok(())
+    }
+
+    fn commit_exec(&mut self, file: FileAccess) {
+        self.descriptors.close_on_exec(self.files);
+        self.credentials.after_exec(file);
+        self.exec.reset();
     }
 
     fn stat_at(&mut self, dirfd: i32, flags: u32) -> Result<Stat, u32> {
