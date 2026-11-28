@@ -35,6 +35,7 @@ pub(super) const REDIRECT_FDS: usize = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Syntax,
+    Parameter,
     Limit,
     Unsupported,
     Incomplete,
@@ -62,13 +63,14 @@ struct Stage {
     first_redirect: usize,
     end_redirect: usize,
     compound: (u16, u16),
+    source: (u16, u16),
     #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
     first_assignment: usize,
     end_assignment: usize,
 }
 
 impl Stage {
-    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0), first_assignment: 0, end_assignment: 0 };
+    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0), source: (0, 0), first_assignment: 0, end_assignment: 0 };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,8 +365,9 @@ impl Pipeline {
                     stage.end_redirect += 1;
                     present = true;
                 }
-                token @ (Token::Pipe | Token::Boundary(_, _)) => {
+                token @ (Token::Pipe(end) | Token::Boundary(_, end)) => {
                     if present {
+                        stage.source.1 = end as u16;
                         *self.stages.get_mut(self.len).ok_or(Error::Limit)? = stage;
                         self.len += 1;
                     } else if matches!(token, Token::Boundary(Link::End, _)) {
@@ -384,6 +387,7 @@ impl Pipeline {
                                 first: args, end: args,
                                 first_redirect: stage.end_redirect, end_redirect: stage.end_redirect,
                                 compound: (0, 0),
+                                source: (lexer.at as u16, 0),
                                 first_assignment: stage.end_assignment,
                                 end_assignment: stage.end_assignment,
                             };
@@ -435,6 +439,12 @@ impl Pipeline {
 
     pub fn is_background(&self) -> bool {
         self.background_end.is_some()
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn stage_source<'a>(&self, index: usize, line: &'a [u8]) -> &'a [u8] {
+        let (start, end) = self.stages[index].source;
+        &line[usize::from(start)..usize::from(end)]
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
@@ -493,7 +503,7 @@ enum Token {
     Word(Word),
     Words(usize),
     Absent,
-    Pipe,
+    Pipe(usize),
     Boundary(Link, usize),
     Redirect { fd: i32, kind: RedirectKind },
 }
@@ -629,7 +639,7 @@ impl Lexer<'_> {
                     let link = if symbol == b'&' { Link::And } else { Link::Or };
                     return Ok(Token::Boundary(link, end));
                 }
-                return Ok(if symbol == b'|' { Token::Pipe } else { Token::Boundary(Link::Background, end) });
+                return Ok(if symbol == b'|' { Token::Pipe(end) } else { Token::Boundary(Link::Background, end) });
             }
             Some(operator @ (b'<' | b'>')) => return self.redirect(operator, fd),
             Some(b'(' | b')') => return Err(Error::Syntax),
@@ -1124,6 +1134,34 @@ mod tests {
             Err(Error::Incomplete),
         ));
         assert_eq!(pipeline.load_single(b"prog ${U:-$(echo nope)}", context), Err(Error::Unsupported));
+    }
+
+    #[test]
+    fn required_parameters_expand_only_the_selected_diagnostic() {
+        use super::super::variables::Variables;
+        let mut vars = Variables::new(&[]);
+        assert!(vars.assign(b"VALUE", b"red", false));
+        assert!(vars.assign(b"EMPTY", b"", false));
+        assert!(vars.assign(b"IFS", b": ", false));
+        let context = Expansion {
+            variables: vars.view(),
+            parameter_error: Some(|name, message| {
+                assert_eq!(name, b"MISSING");
+                assert_eq!(message, b"missing: red *");
+            }),
+            ..Expansion::new(0, None)
+        };
+        let mut pipeline = Pipeline::empty();
+        pipeline.load_single(br#"prog "${EMPTY?unexpected}" ${VALUE:?$(unsupported)}"#, context).unwrap();
+        assert!(pipeline.args(0).eq([b"prog".as_slice(), b"", b"red"]));
+        assert_eq!(
+            pipeline.load_single(br#"prog ${MISSING:?missing: ${VALUE} "*"}"#, context),
+            Err(Error::Parameter),
+        );
+        let source = br#"prog 'a | b' | prog "${MISSING:?\}}" "#;
+        pipeline.load_single(source, Expansion::syntax()).unwrap();
+        assert_eq!(pipeline.stage_source(0, source).trim_ascii(), br#"prog 'a | b'"#);
+        assert_eq!(pipeline.stage_source(1, source).trim_ascii(), br#"prog "${MISSING:?\}}""#);
     }
 
     #[test]

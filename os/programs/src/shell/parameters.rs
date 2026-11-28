@@ -42,6 +42,7 @@ pub(super) struct Expansion<'a> {
     pub noclobber: bool,
     pub noglob: bool,
     pub checking: bool,
+    pub parameter_error: Option<fn(&[u8], &[u8])>,
     pub variables: View<'a>,
 }
 
@@ -50,7 +51,7 @@ impl<'a> Expansion<'a> {
         Self {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, checking: false,
-            variables: View::EMPTY,
+            variables: View::EMPTY, parameter_error: None,
         }
     }
 

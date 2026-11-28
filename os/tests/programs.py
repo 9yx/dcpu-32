@@ -488,6 +488,29 @@ STR='*suffix'
 OUT=${STR#${U:-"*"}}
 case "$OUT" in suffix) check-cwd --arguments "$OUT";; esac
 """
+            parameter_error = br"""
+EMPTY=
+VALUE=payload
+test '' && check-cwd --arguments "${MISSING:?skipped}"
+check-cwd --arguments "${EMPTY?unexpected}" "${VALUE:?$(unsupported)}"
+check-cwd --arguments "${MISSING:?in pipeline}" | wc -c
+: | check-cwd --arguments "${MISSING:?last stage}"
+check-cwd --arguments "$?"
+check-cwd --arguments "${MISSING:?in background}" &
+wait "$!"
+check-cwd --arguments "$?"
+check-cwd --arguments "${MISSING:?in background list}" && check-cwd --arguments unreachable &
+wait "$!"
+check-cwd --arguments "$?"
+IFS=:
+check-cwd --arguments ${MISSING:?value:$VALUE has spaces}
+check-cwd --arguments unreachable
+"""
+            parameter_empty = br"""
+EMPTY=
+A=${EMPTY:?}
+check-cwd --arguments unreachable
+"""
             export_check = b'check-cwd --environment QUOTE UNBOUND U\n'
             for_cases = br"""
 set -- first '' 'two words'
@@ -652,6 +675,7 @@ exit 0
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables, "substring": substring, "defaults": defaults,
+                                            "parameter-error": parameter_error, "parameter-empty": parameter_empty,
                                             "export-check": export_check, "for-cases": for_cases,
                                             "groups": groups, "read-cases": read_cases,
                                             "glob-cases": glob_cases, "touch-ops": touch_ops, "date-ops": date_ops} | read_data | glob_files,
@@ -753,6 +777,22 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 95_000_000, "--events", events), expected)
             print("POSIX default and alternative expansions passed with lazy operands, quotes, IFS and positional fields")
+            commands = (b"sh /parameter-error\ncheck-cwd --arguments \"$?\"\n"
+                        b"sh /parameter-empty\ncheck-cwd --arguments \"$?\"\n"
+                        b"check-cwd --arguments \"${MISSING:?interactive}\"\n"
+                        b"check-cwd --arguments \"$?\" live\nexit\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /parameter-error\n[]\n[payload]\nsh: MISSING: in pipeline\n0\n"
+                        b"sh: MISSING: last stage\n[2]\nsh: MISSING: in background\n[2]\n"
+                        b"sh: MISSING: in background list\n[2]\nsh: MISSING: value:payload has spaces\n"
+                        b"$ check-cwd --arguments \"$?\"\n[2]\n"
+                        b"$ sh /parameter-empty\nsh: EMPTY: parameter is unset or null\n"
+                        b"$ check-cwd --arguments \"$?\"\n[2]\n"
+                        b"$ check-cwd --arguments \"${MISSING:?interactive}\"\n"
+                        b"sh: MISSING: interactive\n$ check-cwd --arguments \"$?\" live\n[2]\n[live]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 120_000_000, "--events", events), expected)
+            print("POSIX required parameters passed in script, interactive shell, pipelines and background jobs")
             commands = b"sh /for-cases\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             expected = (b"$ sh /for-cases\n[first]\n[]\n[two words]\n[1]\n[replaced]\n[two words]\n"

@@ -32,6 +32,7 @@ type Pipe = (i32, i32);
 
 enum Work<'a> {
     Pipeline(&'a Pipeline),
+    Unexpanded(&'a Pipeline),
     AndOr(&'a [u8]),
 }
 
@@ -188,6 +189,7 @@ impl Shell<'_> {
             name: self.name, pid: self.pid, values: self.parameters.view(),
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, checking: false,
             variables: self.variables.view(),
+            parameter_error: Some(|name, message| diagnostic(NAME, name, message)),
         }
     }
 
@@ -318,13 +320,18 @@ impl Shell<'_> {
             foreground::refresh(&mut self.jobs);
         }
         let mut pipeline = Pipeline::empty();
-        let boundary = pipeline.load_prefix(line, self.expansion())?;
-        if boundary.ends_line(line) {
-            if !self.noglob {
-                pipeline.expand_paths(pathname::lookup)?;
+        let expansion = Expansion { parameter_error: None, ..self.expansion() };
+        match pipeline.load_prefix(line, expansion) {
+            Ok(boundary) if boundary.ends_line(line) => {
+                if !self.noglob {
+                    pipeline.expand_paths(pathname::lookup)?;
+                }
+                return Ok(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
+                    == Flow::Exit);
             }
-            return Ok(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
-                == Flow::Exit);
+            // The list structure determines whether the error belongs to this shell.
+            Ok(_) | Err(Error::Parameter) => (),
+            Err(error) => return Err(error),
         }
 
         CommandList::new(line).validate()?;
@@ -495,7 +502,19 @@ impl Shell<'_> {
     #[inline(never)]
     fn run_clause(&mut self, command: &[u8], background: bool, interactive: bool) -> Result<Flow, Error> {
         let mut pipeline = Pipeline::empty();
-        pipeline.load_single(command, self.expansion())?;
+        let expansion = Expansion { parameter_error: None, ..self.expansion() };
+        match pipeline.load_single(command, expansion) {
+            Ok(()) => (),
+            Err(Error::Parameter) => {
+                // Find the original stage boundaries without evaluating any words.
+                pipeline.load_single(command, Expansion::syntax())?;
+                if background || pipeline.len() > 1 {
+                    return Ok(self.launch_pipeline(Work::Unexpanded(&pipeline), command, background, interactive));
+                }
+                pipeline.load_single(command, self.expansion())?;
+            }
+            Err(error) => return Err(error),
+        }
         if !self.noglob {
             pipeline.expand_paths(pathname::lookup)?;
         }
@@ -507,14 +526,15 @@ impl Shell<'_> {
     }
 
     fn parse_error(&mut self, error: Error, interactive: bool) -> bool {
+        self.status = 2;
         let message = match error {
+            Error::Parameter => return !interactive,
             Error::Syntax => b"syntax error".as_slice(),
             Error::Incomplete | Error::EscapedNewline => b"syntax error: unexpected end of input",
             Error::Limit => b"command exceeds shell limits",
             Error::Unsupported => b"unsupported shell syntax",
         };
         diagnostic(NAME, b"", message);
-        self.status = 2;
         !interactive
     }
 
@@ -573,7 +593,11 @@ impl Shell<'_> {
                 return flow;
             }
         }
-        let (status, interrupted) = self.launch(Work::Pipeline(pipeline), line, background, interactive);
+        self.launch_pipeline(Work::Pipeline(pipeline), line, background, interactive)
+    }
+
+    fn launch_pipeline(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool) -> Flow {
+        let (status, interrupted) = self.launch(work, line, background, interactive);
         self.status = status;
         if interrupted {
             INTERRUPTED.store(false, Ordering::Relaxed);
@@ -797,7 +821,7 @@ impl Shell<'_> {
             }
         };
         let n = match work {
-            Work::Pipeline(pipeline) => pipeline.len(),
+            Work::Pipeline(pipeline) | Work::Unexpanded(pipeline) => pipeline.len(),
             Work::AndOr(_) => 1,
         };
         let mut endpoints = [(0, 0); MAX_STAGES - 1];
@@ -847,7 +871,9 @@ impl Shell<'_> {
                         exit(1);
                     }
                     match work {
-                        Work::Pipeline(pipeline) => self.child(pipeline, line, pipes, stage, background),
+                        Work::Pipeline(pipeline) | Work::Unexpanded(pipeline) => self.child(
+                            pipeline, line, pipes, stage, background, matches!(work, Work::Unexpanded(_)),
+                        ),
                         Work::AndOr(source) => self.and_or_child(source),
                     }
                 }
@@ -958,7 +984,8 @@ impl Shell<'_> {
     }
 
     fn child(
-        &mut self, pipeline: &Pipeline, line: &[u8], pipes: &[Pipe], stage: usize, background: bool,
+        &mut self, pipeline: &Pipeline, line: &[u8], pipes: &[Pipe], stage: usize,
+        background: bool, unexpanded: bool,
     ) -> ! {
         let input = stage.checked_sub(1).map(|i| pipes[i].0);
         let output = pipes.get(stage).map(|pipe| pipe.1);
@@ -971,6 +998,26 @@ impl Shell<'_> {
             diagnostic(NAME, b"", b"cannot replace background stdin");
             exit(1);
         }
+        if unexpanded {
+            self.expand_child_stage(pipeline.stage_source(stage, line));
+        }
+        self.child_stage(pipeline, line, stage)
+    }
+
+    #[inline(never)]
+    fn expand_child_stage(&mut self, source: &[u8]) -> ! {
+        let mut pipeline = Pipeline::empty();
+        let result = pipeline.load_single(source, self.expansion()).and_then(|()| {
+            if self.noglob { Ok(()) } else { pipeline.expand_paths(pathname::lookup) }
+        });
+        if let Err(error) = result {
+            self.parse_error(error, false);
+            exit(i32::from(self.status));
+        }
+        self.child_stage(&pipeline, source, 0)
+    }
+
+    fn child_stage(&mut self, pipeline: &Pipeline, line: &[u8], stage: usize) -> ! {
         if redirection::apply(pipeline.redirections(stage), self.noclobber, |_| Ok(())).is_err() {
             exit(1);
         }

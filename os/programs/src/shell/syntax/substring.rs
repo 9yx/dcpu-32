@@ -75,7 +75,7 @@ impl Lexer<'_> {
                 self.value(data, fields, value, split)?;
                 Ok(false)
             }
-            Some(b'-' | b'+' | b':') if len != 0 => {
+            Some(b'-' | b'+' | b'?' | b':') if len != 0 => {
                 self.default_parameter(key, data, quoted_bits, fields, quoted, depth)
             }
             Some(b'}') => Err(Error::Syntax),

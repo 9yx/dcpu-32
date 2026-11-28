@@ -1,4 +1,4 @@
-//! Lazy replacement words for the default and alternative parameter operators.
+//! Lazy words for default values, alternatives and parameter errors.
 use super::{
     substring::{parameter_len, MAX_NESTING},
     Error, Fields, Lexer, WordMode,
@@ -14,9 +14,8 @@ impl Lexer<'_> {
         }
         let test_empty = self.peek() == Some(b':');
         self.at += usize::from(test_empty);
-        let alternative = match self.peek() {
-            Some(b'-') => false,
-            Some(b'+') => true,
+        let operator = match self.peek() {
+            Some(operator @ (b'-' | b'+' | b'?')) => operator,
             _ if !self.line[self.at..].contains(&b'}') => return Err(Error::Incomplete),
             _ => return Err(Error::Unsupported),
         };
@@ -30,6 +29,7 @@ impl Lexer<'_> {
         };
 
         let depth = depth + 1;
+        let alternative = operator == b'+';
         if self.expansion.checking || available != alternative {
             self.skip_replacement(b'}', quoted, depth)?;
             if self.expansion.checking {
@@ -41,12 +41,36 @@ impl Lexer<'_> {
         }
 
         let mode = WordMode { depth, inherited_quote: quoted, replacement: true };
+        if operator == b'?' {
+            let Some(report) = self.expansion.parameter_error else {
+                self.skip_replacement(b'}', quoted, depth)?;
+                return Err(Error::Parameter);
+            };
+            let start = self.used;
+            let omitted = self.peek() == Some(b'}');
+            self.word_until(data, None, None, mode)?;
+            self.finish_replacement()?;
+            let message: &[u8] = if !omitted {
+                &data[start..self.used]
+            } else if test_empty {
+                b"parameter is unset or null"
+            } else {
+                b"parameter is unset"
+            };
+            report(key, message);
+            return Err(Error::Parameter);
+        }
         let empty_at = self.append_word(data, quoted_bits, fields, mode)?;
+        self.finish_replacement()?;
+        Ok(empty_at)
+    }
+
+    fn finish_replacement(&mut self) -> Result<(), Error> {
         if self.peek() != Some(b'}') {
             return Err(Error::Incomplete);
         }
         self.at += 1;
-        Ok(empty_at)
+        Ok(())
     }
 
     // Follow quoting and nested delimiters without expanding the operand.
