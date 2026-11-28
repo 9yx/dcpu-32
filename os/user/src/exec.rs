@@ -86,13 +86,13 @@ impl ExecTransfer {
     }
 
     pub(crate) fn set_file<D: BlockDevice>(
-        &mut self, file: Node, path: AbsolutePath, fs: &FileSystem<'_, D>, credentials: &Credentials,
+        &mut self, file: Node, path: AbsolutePath, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
     ) -> Result<(), u32> {
         if file.is_directory() {
             return Err(EISDIR);
         }
         fs.require_access(credentials.effective(), file, EXECUTE)?;
-        if fs.stat(file).st_size > EXEC_IMAGE_MAX as i64 {
+        if fs.stat(file)?.st_size > EXEC_IMAGE_MAX as i64 {
             return Err(ENOEXEC);
         }
         self.file = Some(file);
@@ -139,7 +139,7 @@ impl ExecTransfer {
             return Err(EINVAL);
         }
         fs.require_access(credentials.effective(), file, EXECUTE)?;
-        let stat = fs.stat(file);
+        let stat = fs.stat(file)?;
         let elf = image.get_mut(..stat.st_size as usize).ok_or(ENOEXEC)?;
         fs.read_image(file, path, elf)?;
         prepare(elf, args)?;

@@ -9,7 +9,7 @@ pub(crate) const WRITE: u32 = 2;
 pub(crate) const READ: u32 = 4;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FileAccess {
+pub struct FileAccess {
     pub(crate) mode: u32,
     pub(crate) uid: u32,
     pub(crate) gid: u32,

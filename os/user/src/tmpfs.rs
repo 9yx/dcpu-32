@@ -7,8 +7,8 @@ use crate::{
     EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
 
-const FILES: usize = 16;
-const NODES: usize = FILES + 16;
+pub(crate) const FILES: usize = 16;
+pub(crate) const NODES: usize = FILES + 16;
 const _: () = assert!(NODES <= u32::BITS as usize);
 const FILE_BYTES: usize = 64 * 1024;
 pub const TMPFS_BYTES: usize = FILES * FILE_BYTES;
@@ -17,7 +17,7 @@ const NAME_BYTES: usize = 255;
 const DEVICE: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TmpNode(usize);
+pub struct TmpNode(pub(crate) usize);
 
 impl TmpNode {
     pub(crate) const ROOT: Self = Self(NODES);

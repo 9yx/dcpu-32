@@ -661,7 +661,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             _ => return Err(EINVAL),
         };
         let file = self.take_at(dirfd, final_link)?.existing()?;
-        Ok(self.fs.stat(file))
+        self.fs.stat(file)
     }
 
     fn readlink_at(&mut self, caller: u32, dirfd: i32, capacity: usize) -> Result<u32, u32> {
@@ -943,7 +943,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn fstat(&mut self, fd: u32) -> Result<Stat, u32> {
         Ok(match self.descriptors.get(fd)? {
-            OpenFile::Filesystem(index) => self.fs.stat(self.files.file(index).node),
+            OpenFile::Filesystem(index) => self.fs.stat(self.files.file(index).node)?,
             OpenFile::Pipe(index, _) => Stat::device(3, index as u64 + 1, S_IFIFO | 0o600),
             OpenFile::Console(..) => {
                 let mut tty = Stat::device(2, 1, S_IFCHR | 0o600);
@@ -1036,7 +1036,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let base = match whence {
             SEEK_SET => 0,
             SEEK_CUR => file.offset,
-            SEEK_END => self.fs.stat(file.node).st_size as u64,
+            SEEK_END => self.fs.stat(file.node)?.st_size as u64,
             _ => return Err(EINVAL),
         };
         let base = i64::try_from(base).map_err(|_| EOVERFLOW)?;

@@ -10,7 +10,8 @@ use super::{
 use crate::stat::Stat;
 use crate::{AT_REMOVEDIR, EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, EROFS, O_APPEND};
 
-const MAX_FIDS: usize = 16;
+const DEFAULT_FIDS: usize = 16;
+const MAX_FIDS: usize = 96;
 const ENOSYS: u32 = 38;
 
 /// Creation metadata supplied by the 9P client. The export checks authority.
@@ -94,15 +95,22 @@ pub struct Session<T: Tree> {
     transport_limit: u32,
     msize: Option<usize>,
     fids: [Option<Fid<T::Node>>; MAX_FIDS],
+    capacity: usize,
 }
 
 impl<T: Tree> Session<T> {
     pub const fn new(tree: T, transport_limit: u32) -> Self {
+        Self::with_capacity(tree, transport_limit, DEFAULT_FIDS)
+    }
+
+    pub const fn with_capacity(tree: T, transport_limit: u32, capacity: usize) -> Self {
+        assert!(capacity != 0 && capacity <= MAX_FIDS);
         Self {
             tree,
             transport_limit,
             msize: None,
             fids: [None; MAX_FIDS],
+            capacity,
         }
     }
 
@@ -144,7 +152,7 @@ impl<T: Tree> Session<T> {
                 return Err(EINVAL);
             }
             let msize = proposed.min(self.transport_limit);
-            for slot in 0..self.fids.len() {
+            for slot in 0..self.capacity {
                 self.unbind(slot);
             }
             self.msize = (version == VERSION).then_some(msize as usize);
@@ -454,7 +462,7 @@ impl<T: Tree> Session<T> {
     }
 
     fn find_fid(&self, number: u32) -> Option<usize> {
-        self.fids
+        self.fids[..self.capacity]
             .iter()
             .position(|entry| entry.is_some_and(|entry| entry.number == number))
     }
@@ -463,7 +471,7 @@ impl<T: Tree> Session<T> {
         if number == NOFID || self.find_fid(number).is_some() {
             return Err(EINVAL);
         }
-        self.fids.iter().position(Option::is_none).ok_or(EMFILE)
+        self.fids[..self.capacity].iter().position(Option::is_none).ok_or(EMFILE)
     }
 
     fn entry(&self, number: u32) -> Result<Fid<T::Node>, u32> {

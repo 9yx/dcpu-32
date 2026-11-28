@@ -6,8 +6,17 @@ use dcpu32_user::{
 
 const EINVAL: u32 = 22;
 
+#[allow(dead_code)]
 pub fn serve(tree: impl Tree) -> i32 {
-    let mut session = Session::new(tree, IO_BUFFER_MAX as u32);
+    run(Session::new(tree, IO_BUFFER_MAX as u32))
+}
+
+#[allow(dead_code)]
+pub fn serve_mounts(tree: impl Tree, capacity: usize) -> i32 {
+    run(Session::with_capacity(tree, IO_BUFFER_MAX as u32, capacity))
+}
+
+fn run<T: Tree>(mut session: Session<T>) -> i32 {
     let mut input = [0; IO_BUFFER_MAX];
     let mut output = [0; IO_BUFFER_MAX];
     while let Some((caller, [request, _, _, capacity])) = receive() {

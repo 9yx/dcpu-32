@@ -1,12 +1,13 @@
-//! Output adapter for the POSIX archive port. The isolated export is immutable.
+//! 9P adapter for the POSIX boot filesystem ports.
 
 use super::{
     wire::{EPROTO, MAX_WALK},
-    Client, Fid, Opened, Walk,
+    tmp_mount::TmpMount, Client, Fid, Opened, Qid, Walk,
 };
 use crate::{
     archive::MEMBER_PATH_MAX,
     dirent::{DirEntry, DIRENT_BYTES},
+    filesystem::TemporaryPort,
     pathname::AbsolutePath,
     server::{ArchivePort, RemoteHandle},
     stat::Stat,
@@ -24,7 +25,8 @@ struct OpenFile {
 }
 
 pub struct ArchiveMount<'a> {
-    client: Client<'a, Exchange>,
+    pub(super) client: Client<'a, Exchange>,
+    pub(super) tmp: Option<TmpMount>,
     root: Option<Fid>,
     files: [Option<OpenFile>; OPEN_FILES],
 }
@@ -34,11 +36,17 @@ impl<'a> ArchiveMount<'a> {
         Self {
             client: Client::new(frame, exchange),
             root: None,
+            tmp: None,
             files: [None; OPEN_FILES],
         }
     }
 
-    fn root(&mut self) -> Result<Fid, u32> {
+    pub const fn with_tmpfs(mut self) -> Self {
+        self.tmp = Some(TmpMount::new());
+        self
+    }
+
+    pub(super) fn root(&mut self) -> Result<Fid, u32> {
         if let Some(root) = self.root {
             return Ok(root);
         }
@@ -51,6 +59,10 @@ impl<'a> ArchiveMount<'a> {
 
     fn walk(&mut self, path: &[u8]) -> Result<Fid, u32> {
         let root = self.root()?;
+        self.walk_from(root, path).map(|(fid, _)| fid)
+    }
+
+    pub(super) fn walk_from(&mut self, root: Fid, path: &[u8]) -> Result<(Fid, Option<Qid>), u32> {
         let mut current = root;
         let mut components = path
             .split(|&byte| byte == b'/')
@@ -67,13 +79,14 @@ impl<'a> ArchiveMount<'a> {
             if current != root {
                 let _ = self.client.clunk(current);
             }
-            current = match result? {
-                Walk::Complete { fid, .. } => fid,
+            let (fid, qid) = match result? {
+                Walk::Complete { fid, qid } => (fid, qid),
                 Walk::Partial { .. } => return Err(ENOENT),
             };
             if components.peek().is_none() {
-                return Ok(current);
+                return Ok((fid, qid));
             }
+            current = fid;
         }
     }
 
@@ -138,7 +151,39 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
-        let file = self.file(handle)?.file;
+        self.read_open(self.file(handle)?.file, offset, output)
+    }
+
+    fn read_dir(
+        &mut self, handle: RemoteHandle, cursor: u64, output: &mut [u8], hide: Option<&[u8]>,
+    ) -> Result<(usize, u64, bool), u32> {
+        self.list_open(self.file(handle)?.file, cursor, output, hide)
+    }
+
+    fn temporary(&mut self) -> Option<&mut dyn TemporaryPort> {
+        if self.tmp.is_some() { Some(self) } else { None }
+    }
+
+    fn directory<'b>(
+        &self,
+        handle: RemoteHandle,
+        output: &'b mut [u8; MEMBER_PATH_MAX],
+    ) -> Result<&'b [u8], u32> {
+        let path = self.file(handle)?.directory.ok_or(crate::ENOTDIR)?;
+        let bytes = path.member();
+        output[..bytes.len()].copy_from_slice(bytes);
+        Ok(&output[..bytes.len()])
+    }
+
+    fn close(&mut self, handle: RemoteHandle) {
+        if let Some(file) = self.files[handle.index()].take() {
+            let _ = self.client.clunk(file.file.fid);
+        }
+    }
+}
+
+impl ArchiveMount<'_> {
+    pub(super) fn read_open(&mut self, file: Opened, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         let limit = self.client.transfer_limit(file);
         let mut done = 0;
         while done < output.len() {
@@ -160,14 +205,13 @@ impl ArchivePort for ArchiveMount<'_> {
         Ok(done)
     }
 
-    fn read_dir(
+    pub(super) fn list_open(
         &mut self,
-        handle: RemoteHandle,
+        file: Opened,
         mut cursor: u64,
         output: &mut [u8],
         hide: Option<&[u8]>,
     ) -> Result<(usize, u64, bool), u32> {
-        let file = self.file(handle)?.file;
         let mut written = 0;
         while output.len() - written >= DIRENT_BYTES {
             let mut page = self.client.read_directory(file, cursor, usize::MAX)?;
@@ -203,22 +247,5 @@ impl ArchivePort for ArchiveMount<'_> {
             }
         }
         Ok((written, cursor, false))
-    }
-
-    fn directory<'b>(
-        &self,
-        handle: RemoteHandle,
-        output: &'b mut [u8; MEMBER_PATH_MAX],
-    ) -> Result<&'b [u8], u32> {
-        let path = self.file(handle)?.directory.ok_or(crate::ENOTDIR)?;
-        let bytes = path.member();
-        output[..bytes.len()].copy_from_slice(bytes);
-        Ok(&output[..bytes.len()])
-    }
-
-    fn close(&mut self, handle: RemoteHandle) {
-        if let Some(file) = self.files[handle.index()].take() {
-            let _ = self.client.clunk(file.file.fid);
-        }
     }
 }
