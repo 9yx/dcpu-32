@@ -38,6 +38,26 @@ impl<'a> Pattern<'a> {
         })
     }
 
+    pub(super) fn remove<'b>(&self, value: &'b [u8], prefix: bool, longest: bool) -> &'b [u8] {
+        if !self.has_wildcard() {
+            return if prefix { value.strip_prefix(self.text) } else { value.strip_suffix(self.text) }
+                .unwrap_or(value);
+        }
+        for index in 0..=value.len() {
+            let len = if longest { value.len() - index } else { index };
+            let (matched, rest) = if prefix {
+                value.split_at(len)
+            } else {
+                let (rest, matched) = value.split_at(value.len() - len);
+                (matched, rest)
+            };
+            if self.matches(matched) {
+                return rest;
+            }
+        }
+        value
+    }
+
     fn special(&self, at: usize, byte: u8) -> bool {
         self.text.get(at) == Some(&byte) && self.unquoted(at)
     }

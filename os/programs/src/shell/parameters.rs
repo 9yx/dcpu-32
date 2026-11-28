@@ -67,6 +67,49 @@ impl<'a> Expansion<'a> {
             self.values.get(number - 1)
         }
     }
+
+    pub(super) fn scalar<'b>(self, name: &[u8], buffer: &'b mut [u8; 10]) -> Option<&'b [u8]>
+    where
+        'a: 'b,
+    {
+        let number = match name {
+            b"?" => u32::from(self.status),
+            b"!" => self.last_background? as u32,
+            b"$" => self.pid,
+            b"#" => self.values.len() as u32,
+            b"-" => {
+                let mut used = 0;
+                for (enabled, flag) in [(self.noclobber, b'C'), (self.noglob, b'f'), (self.interactive, b'i')] {
+                    if enabled {
+                        buffer[used] = flag;
+                        used += 1;
+                    }
+                }
+                return Some(&buffer[..used]);
+            }
+            digits if digits.iter().all(u8::is_ascii_digit) => {
+                let index = digits.iter().fold(0usize, |value, &digit| {
+                    value.saturating_mul(10).saturating_add(usize::from(digit - b'0'))
+                });
+                return self.positional(index);
+            }
+            _ if self.checking => return Some(b"1"),
+            _ => return self.variables.value(name),
+        };
+        Some(decimal(number, buffer))
+    }
+}
+
+pub(super) fn decimal(mut value: u32, buffer: &mut [u8; 10]) -> &[u8] {
+    let mut start = buffer.len();
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buffer[start..];
+        }
+    }
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]

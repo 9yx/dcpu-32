@@ -457,6 +457,21 @@ unset QUOTE UNBOUND
 cat /export-check >>/tmp/replay
 sh /tmp/replay
 """
+            substring = br"""
+FILE=/one/two/file.tar.gz
+STAR='*head'
+RBRACE='a}b'
+PREFIX='pre-*'
+ITEM=pre-value
+set -- first 'two words'
+check-cwd --arguments "${#FILE}" "${FILE#*/}" "${FILE##*/}" "${FILE%.*}" "${FILE%%.*}" "${#2}" "${#UNSET}"
+check-cwd --arguments "${STAR#*}" "${STAR#"*"}" "${STAR##*}" "${RBRACE#*\}}" "${ITEM#${PREFIX%?}}"
+FIELDS=prefix:a::b
+IFS=:
+check-cwd --arguments ${FIELDS#*:}
+OUT=${FILE##*/}
+case $OUT in ${FILE##*/}) check-cwd --arguments "$OUT";; esac
+"""
             export_check = b'check-cwd --environment QUOTE UNBOUND U\n'
             for_cases = br"""
 set -- first '' 'two words'
@@ -620,7 +635,7 @@ exit 0
 """
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
-                                            "parameter-stdin": stdin_script, "variables": variables,
+                                            "parameter-stdin": stdin_script, "variables": variables, "substring": substring,
                                             "export-check": export_check, "for-cases": for_cases,
                                             "groups": groups, "read-cases": read_cases,
                                             "glob-cases": glob_cases, "touch-ops": touch_ops, "date-ops": date_ops} | read_data | glob_files,
@@ -705,6 +720,14 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 190_000_000, "--events", events), expected)
             print("POSIX variables passed with assignments, scoped environments, export, unset and IFS")
+            commands = b"sh /substring\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /substring\n[20]\n[one/two/file.tar.gz]\n[file.tar.gz]\n"
+                        b"[/one/two/file.tar]\n[/one/two/file]\n[9]\n[0]\n"
+                        b"[*head]\n[head]\n[]\n[b]\n[value]\n[a]\n[]\n[b]\n[file.tar.gz]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 80_000_000, "--events", events), expected)
+            print("POSIX substring expansions passed with byte length, quoting, nested patterns and IFS")
             commands = b"sh /for-cases\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             expected = (b"$ sh /for-cases\n[first]\n[]\n[two words]\n[1]\n[replaced]\n[two words]\n"
