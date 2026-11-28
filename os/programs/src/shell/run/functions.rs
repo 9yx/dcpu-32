@@ -98,7 +98,7 @@ pub(super) fn defined(name: &[u8]) -> bool {
 impl Shell<'_> {
     #[inline(never)]
     pub(super) fn define_function(&mut self, name: &[u8], body: &[u8], here: Option<Here<'_>>, interactive: bool) -> Flow {
-        if is_special_builtin(name) || matches!(name, b"readonly" | b"times" | b"trap") {
+        if is_special_builtin(name) || matches!(name, b"times" | b"trap") {
             diagnostic(b"sh", name, b"special built-in cannot be redefined");
             self.status = 2;
             return if interactive { Flow::NextLine } else { Flow::Exit };

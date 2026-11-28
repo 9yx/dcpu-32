@@ -10,7 +10,7 @@ use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs, PipelineStatus};
 use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, Failure, SavedDescriptors};
-use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables};
+use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables, WriteError};
 use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_ARGS, MAX_COMPOUND_DEPTH, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
@@ -160,12 +160,12 @@ pub fn run(start: &Startup<'_>) -> i32 {
     }
     let mut edits = Edits::new();
     let mut variables = Variables::new(&env[..len], &mut edits);
-    variables.mark(b"OLDPWD");
+    let _ = variables.mark(b"OLDPWD");
     let mut cwd = [0; CWD_MAX];
     if let Ok(current) = getcwd(&mut cwd) {
-        variables.assign(b"PWD", current, true);
+        let _ = variables.assign(b"PWD", current, true);
     } else {
-        variables.unset(b"PWD");
+        let _ = variables.unset(b"PWD");
     }
     let mut jobs = STORAGE.jobs.borrow_mut();
     let mut shell = Shell {
@@ -575,9 +575,7 @@ impl Shell<'_> {
             if interactive && self.interrupted() {
                 return Ok(Flow::NextLine);
             }
-            if !self.variables.assign(spec.name, value, false) {
-                return Err(Error::Limit);
-            }
+            self.variables.assign(spec.name, value, false)?;
             let flow = self.run_list(spec.body, interactive, here)?;
             result = self.status;
             match flow.next_iteration() {
@@ -663,6 +661,7 @@ impl Shell<'_> {
             }
             Error::Capture => b"cannot capture command output".as_slice(),
             Error::Parameter => return !interactive,
+            Error::Readonly => b"readonly variable".as_slice(),
             Error::Syntax => b"syntax error".as_slice(),
             Error::Arithmetic => b"invalid arithmetic expression",
             Error::Incomplete | Error::EscapedNewline => b"syntax error: unexpected end of input",
@@ -742,6 +741,9 @@ impl Shell<'_> {
                 }
                 return flow;
             }
+            if assignments.filter_map(split_assignment).any(|(name, _)| self.variables.view().is_readonly(name)) {
+                return if self.parse_error(Error::Readonly, interactive) { Flow::Exit } else { Flow::NextLine };
+            }
         }
         self.launch_pipeline(Work::Pipeline(pipeline), line, background, interactive, here)
     }
@@ -785,8 +787,8 @@ impl Shell<'_> {
             b"break" | b"continue" => return self.loop_control(name, args),
             b"set" => self.set_option(args),
             b"shift" => self.shift(args),
-            b"export" => self.export(args),
-            b"unset" => self.unset(args),
+            b"export" | b"readonly" => return self.declare(name, args, interactive),
+            b"unset" => return self.unset(args, interactive),
             b"jobs" => foreground::list(&mut self.jobs, args),
             b"fg" => {
                 let (status, interrupted) = foreground::resume(&mut self.jobs, terminal, args);
@@ -833,9 +835,7 @@ impl Shell<'_> {
             let mut expansion = self.expansion(true, None, here);
             let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;
             capture_status = expansion.capture_status.or(capture_status);
-            if !self.variables.assign(name, value, export) {
-                return Err(Error::Limit);
-            }
+            self.variables.assign(name, value, export)?;
         }
         Ok(capture_status)
     }
@@ -850,44 +850,56 @@ impl Shell<'_> {
         for word in assignments {
             let mut expansion = self.expansion(true, Some(&mut edits), here);
             let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;
-            if !edits.set(name, Some(value), true) {
-                return Err(Error::Limit);
-            }
+            expansion.variables.assign(name, value, true)?;
         }
         Ok(self.builtin(name, args, terminal, Some(&edits), self.interactive))
     }
 
-    fn export<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> u8 {
+    fn declare<'a>(&mut self, command: &[u8], args: impl Iterator<Item = &'a [u8]>, interactive: bool) -> Flow {
+        let readonly = command == b"readonly";
         let mut args = args.peekable();
-        if args.next_if_eq(&b"-p".as_slice()).is_some() || args.peek().is_none() {
+        let listing = args.next_if_eq(&b"-p".as_slice()).is_some();
+        if listing {
+            args.next_if_eq(&b"--".as_slice());
+        }
+        if listing || args.peek().is_none() {
             if args.next().is_some() {
-                diagnostic(b"export", b"-p", b"unexpected operand");
-                return 2;
+                diagnostic(command, b"-p", b"unexpected operand");
+                return self.builtin_result(2, readonly && !interactive);
             }
-            for (name, value) in self.variables.view().exported_names() {
-                if write_export(name, value).is_err() {
-                    return 1;
-                }
-            }
-            return 0;
+            let view = self.variables.view();
+            let failed = if readonly {
+                view.readonly_names().any(|(name, value)| write_declaration(b"readonly ", name, value).is_err())
+            } else {
+                view.exported_names().any(|(name, value)| write_declaration(b"export ", name, value).is_err())
+            };
+            return self.builtin_result(u8::from(failed), failed && readonly && !interactive);
         }
         args.next_if_eq(&b"--".as_slice());
         let mut status = 0;
+        let mut readonly_error = false;
         for arg in args {
-            let changed = if let Some((name, value)) = split_assignment(arg) {
-                self.variables.assign(name, value, true)
-            } else {
-                valid_name(arg) && self.variables.mark(arg)
-            };
-            if !changed {
-                diagnostic(b"export", arg, b"invalid name or variable limit");
+            let (name, value) = split_assignment(arg).map_or((arg, None), |(name, value)| (name, Some(value)));
+            if !valid_name(name) {
+                diagnostic(command, arg, b"invalid variable name");
                 status = 1;
+                continue;
+            }
+            let result = match (readonly, value) {
+                (true, value) => self.variables.make_readonly(name, value),
+                (false, Some(value)) => self.variables.assign(name, value, true),
+                (false, None) => self.variables.mark(name),
+            };
+            if let Err(error) = result {
+                diagnostic(command, name, error.message());
+                status = 1;
+                readonly_error |= error == WriteError::Readonly;
             }
         }
-        status
+        self.builtin_result(status, status != 0 && !interactive && (readonly || readonly_error))
     }
 
-    fn unset<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> u8 {
+    fn unset<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, interactive: bool) -> Flow {
         let mut args = args.peekable();
         let functions = args.next_if_eq(&b"-f".as_slice()).is_some();
         if !functions {
@@ -895,15 +907,25 @@ impl Shell<'_> {
         }
         args.next_if_eq(&b"--".as_slice());
         let mut status = 0;
+        let mut readonly_error = false;
         for name in args {
-            if !valid_name(name) || (!functions && !self.variables.unset(name)) {
+            if !valid_name(name) {
                 diagnostic(b"unset", name, b"invalid name or variable limit");
                 status = 1;
             } else if functions {
                 STORAGE.functions.borrow_mut().remove(name);
+            } else if let Err(error) = self.variables.unset(name) {
+                diagnostic(b"unset", name, error.message());
+                status = 1;
+                readonly_error |= error == WriteError::Readonly;
             }
         }
-        status
+        self.builtin_result(status, readonly_error && !interactive)
+    }
+
+    fn builtin_result(&mut self, status: u8, stop: bool) -> Flow {
+        self.status = status;
+        if stop { Flow::Exit } else { Flow::Continue }
     }
 
     fn set_option<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> u8 {
@@ -1242,8 +1264,8 @@ impl Shell<'_> {
     }
 }
 
-fn write_export(name: &[u8], value: Option<&[u8]>) -> Result<(), u32> {
-    write_all(1, b"export ")?;
+fn write_declaration(prefix: &[u8], name: &[u8], value: Option<&[u8]>) -> Result<(), u32> {
+    write_all(1, prefix)?;
     write_all(1, name)?;
     if let Some(value) = value {
         write_all(1, b"='")?;
@@ -1287,7 +1309,7 @@ fn is_builtin(name: &[u8]) -> bool {
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {
-    matches!(name, b":" | b"." | b"eval" | b"exec" | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"unset")
+    matches!(name, b":" | b"." | b"eval" | b"exec" | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"readonly" | b"unset")
 }
 
 fn exit_status<'a>(name: &[u8], mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {

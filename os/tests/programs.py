@@ -664,6 +664,44 @@ pwd
 eval "$STEP"
 pwd
 """
+            readonly_main = br"""
+readonly FIXED='one two' UNSET EMPTY=''
+WORDS='left right'
+readonly TOKENS=$WORDS SINGLE="a'b"
+readonly FIXED
+export FIXED UNSET
+check-cwd --arguments "$FIXED" "${UNSET-unset}" "$EMPTY" "$TOKENS" "$SINGLE"
+check-cwd --environment FIXED UNSET EMPTY
+readonly -p -- >/tmp/readonly-list
+cat /tmp/readonly-list
+sh -c '. /tmp/readonly-list; check-cwd --arguments "$FIXED" "${UNSET-unset}" "$SINGLE"; FIXED=bad; pwd'
+check-cwd --arguments "$?"
+read -r FIXED <<DATA
+input
+DATA
+check-cwd --arguments "$?" "$FIXED"
+(readonly PWD; cd /tools; check-cwd --arguments "$?"; pwd)
+(FIXED=bad pwd; pwd)
+check-cwd --arguments "$?"
+(FIXED=bad /bin/check-cwd --arguments unreachable; pwd)
+check-cwd --arguments "$?"
+FIXED=bad check-cwd --arguments unreachable | cat
+check-cwd --arguments "$FIXED"
+CAPTURE=$(FIXED=bad; pwd)
+check-cwd --arguments "$?" "$CAPTURE"
+(: "$((FIXED=4))"; pwd)
+check-cwd --arguments "$?"
+(: "${UNSET:=bad}"; pwd)
+check-cwd --arguments "$?"
+(for FIXED in bad; do pwd; done; pwd)
+check-cwd --arguments "$?"
+(export FIXED=bad; pwd)
+check-cwd --arguments "$?"
+(readonly FIXED=bad; pwd)
+check-cwd --arguments "$?"
+(unset FIXED; pwd)
+check-cwd --arguments "$?"
+"""
             functions = br"""
 set -- caller 'tail word'
 STATE=initial
@@ -1274,6 +1312,28 @@ exit 0
             for image in shell_images:
                 expect(run(image, eval_volume, 155_000_000, "--events", events), expected)
             print("POSIX eval passed with preflight syntax, continuations, control flow and recursion limits")
+            readonly_volume = temp / "readonly.ustar"
+            readonly_programs = {name: programs[name] for name in ("bin/sh", "bin/cat", "bin/check-cwd")}
+            disk(readonly_volume, readonly_programs, {"readonly-main": readonly_main})
+            commands = (b"sh /readonly-main\nreadonly TOP=kept\neval 'TOP=bad; pwd'\n"
+                        b"check-cwd --arguments \"$?\" \"$TOP\"\nexit\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /readonly-main\n[one two]\n[unset]\n[]\n[left right]\n[a'b]\n"
+                        b"FIXED=one two\nUNSET=<unset>\nEMPTY=<unset>\n"
+                        b"readonly FIXED='one two'\nreadonly UNSET\nreadonly EMPTY=''\n"
+                        b"readonly TOKENS='left right'\nreadonly SINGLE='a'\\''b'\n"
+                        b"[one two]\n[unset]\n[a'b]\nsh: readonly variable\n[2]\n"
+                        b"read: FIXED: readonly variable\n[2]\n[one two]\n"
+                        b"cd: PWD: readonly variable\n[1]\n/\n"
+                        b"sh: readonly variable\n[2]\nsh: readonly variable\n[2]\n"
+                        b"sh: readonly variable\n[one two]\nsh: readonly variable\n[2]\n[]\n"
+                        b"sh: readonly variable\n[2]\nsh: readonly variable\n[2]\nsh: readonly variable\n[2]\n"
+                        b"export: FIXED: readonly variable\n[1]\nreadonly: FIXED: readonly variable\n[1]\n"
+                        b"unset: FIXED: readonly variable\n[1]\n$ readonly TOP=kept\n$ eval 'TOP=bad; pwd'\n"
+                        b"sh: readonly variable\n$ check-cwd --arguments \"$?\" \"$TOP\"\n[2]\n[kept]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, readonly_volume, 155_000_000, "--events", events), expected)
+            print("POSIX readonly passed with declaration replay, protected writes and execution scope")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

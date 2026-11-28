@@ -1,7 +1,7 @@
 //! The shell parser is independent of process and file descriptor operations.
 mod arithmetic;
 mod case;
-use super::{parameters::Expansion, variables::{name_byte, valid_name}};
+use super::{parameters::Expansion, variables::{name_byte, valid_name, WriteError}};
 mod conditional;
 mod defaults;
 mod for_loop;
@@ -46,10 +46,20 @@ pub enum Error {
     Capture,
     Interrupted,
     Parameter,
+    Readonly,
     Limit,
     Unsupported,
     Incomplete,
     EscapedNewline,
+}
+
+impl From<WriteError> for Error {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Readonly => Self::Readonly,
+            WriteError::Limit => Self::Limit,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -399,7 +409,7 @@ impl Pipeline {
                 continue;
             }
             let declaration = !compound && stage.end != stage.first
-                && self.words[stage.first].get(&self.text) == b"export";
+                && matches!(self.words[stage.first].get(&self.text), b"export" | b"readonly");
             let assignment = declaration.then(|| assignment_name(&line[lexer.at..])).flatten();
             let token = if let Some(name_len) = assignment {
                 lexer.declaration_assignment(&mut self.text, &mut self.quoted, name_len)?
@@ -1306,7 +1316,7 @@ mod tests {
             (b"FIELDS", b"prefix:a::b"),
             (b"IFS", b":"),
         ] {
-            assert!(vars.assign(name, value, false));
+            assert!(vars.assign(name, value, false).is_ok());
         }
         let parameters: &[&[u8]] = &[b"".as_slice(); 10];
         let mut context = Expansion {
@@ -1339,9 +1349,9 @@ mod tests {
         use super::super::{parameters::Values, variables::Variables};
         let mut edited = Edits::new();
         let mut vars = Variables::new(&[], &mut edited);
-        assert!(vars.assign(b"SET", b"green", false));
-        assert!(vars.assign(b"EMPTY", b"", false));
-        assert!(vars.assign(b"IFS", b" ,", false));
+        assert!(vars.assign(b"SET", b"green", false).is_ok());
+        assert!(vars.assign(b"EMPTY", b"", false).is_ok());
+        assert!(vars.assign(b"IFS", b" ,", false).is_ok());
         let values: &[&[u8]] = &[b"", b"two words"];
         let mut context = Expansion { variables: Bindings::Read(vars.view()), values: Values::Initial(values),
             ..Expansion::new(0, None) };
@@ -1443,7 +1453,7 @@ mod tests {
         use super::super::variables::Variables;
         let mut edited = Edits::new();
         let mut vars = Variables::new(&[], &mut edited);
-        assert!(vars.assign(b"HOME", b"/home space/*/", false));
+        assert!(vars.assign(b"HOME", b"/home space/*/", false).is_ok());
         let mut context = Expansion {
             variables: Bindings::Read(vars.view()),
             user_home: Some(|login, output| {
@@ -1481,7 +1491,7 @@ mod tests {
         use super::super::variables::Variables;
         let mut edited = Edits::new();
         let mut vars = Variables::new(&[], &mut edited);
-        assert!(vars.assign(b"IFS", b":", false));
+        assert!(vars.assign(b"IFS", b":", false).is_ok());
         let mut context = Expansion {
             variables: vars.writable(None),
             ..Expansion::new(0, None)
@@ -1500,9 +1510,9 @@ mod tests {
         use super::super::variables::Variables;
         let mut edited = Edits::new();
         let mut vars = Variables::new(&[], &mut edited);
-        assert!(vars.assign(b"VALUE", b"red", false));
-        assert!(vars.assign(b"EMPTY", b"", false));
-        assert!(vars.assign(b"IFS", b": ", false));
+        assert!(vars.assign(b"VALUE", b"red", false).is_ok());
+        assert!(vars.assign(b"EMPTY", b"", false).is_ok());
+        assert!(vars.assign(b"IFS", b": ", false).is_ok());
         let mut context = Expansion {
             variables: Bindings::Read(vars.view()),
             parameter_error: Some(|name, message| {
@@ -1529,8 +1539,8 @@ mod tests {
         use super::super::variables::Variables;
         let mut edited = Edits::new();
         let mut vars = Variables::new(&[], &mut edited);
-        assert!(vars.assign(b"M", b" a , ,b , ", false));
-        assert!(vars.assign(b"IFS", b" ,", false));
+        assert!(vars.assign(b"M", b" a , ,b , ", false).is_ok());
+        assert!(vars.assign(b"IFS", b" ,", false).is_ok());
         let mut context = Expansion { variables: Bindings::Read(vars.view()), ..Expansion::new(0, None) };
         let mut pipeline = Pipeline::empty();
         let text = br#"A=$M B="a b" export NAME=$M"$A" C=plain"#;

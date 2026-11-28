@@ -22,6 +22,10 @@ pub(super) fn cd<'a>(
         diagnostic(b"cd", b"", b"directory is unset or empty");
         return 1;
     };
+    if let Some(name) = [b"PWD".as_slice(), b"OLDPWD"].into_iter().find(|name| view.is_readonly(name)) {
+        diagnostic(b"cd", name, b"readonly variable");
+        return 1;
+    }
     if !variables.directory_space(CWD_MAX) {
         diagnostic(b"cd", b"", b"no space for directory variables");
         return 1;

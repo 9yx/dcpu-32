@@ -19,6 +19,23 @@ const BYTES: usize = 2048;
 const ENTRIES: usize = 48;
 const DEFINED: u8 = 1;
 const EXPORTED: u8 = 2;
+const READONLY: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteError {
+    Readonly,
+    Limit,
+}
+
+impl WriteError {
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn message(self) -> &'static [u8] {
+        match self {
+            Self::Readonly => b"readonly variable",
+            Self::Limit => b"variable limit exceeded",
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -43,6 +60,7 @@ impl<'a> Variable<'a> {
     }
 
     fn exported(self) -> bool { self.flags & EXPORTED != 0 }
+    fn readonly(self) -> bool { self.flags & READONLY != 0 }
 }
 
 pub(super) struct Edits {
@@ -113,10 +131,10 @@ impl Edits {
     }
 
     #[inline(never)]
-    pub(super) fn set(&mut self, name: &[u8], value: Option<&[u8]>, export: bool) -> bool {
+    fn store(&mut self, name: &[u8], value: Option<&[u8]>, attributes: u8) -> Result<(), WriteError> {
         let size = name.len() + value.map_or(0, |value| 1 + value.len());
         if !self.available(&[(name, size)]) {
-            return false;
+            return Err(WriteError::Limit);
         }
         if let Some(index) = self.index(name) {
             self.remove(index);
@@ -125,7 +143,7 @@ impl Edits {
         let key_end = start + name.len();
         let end = start + size;
         self.text[start..key_end].copy_from_slice(name);
-        let mut flags = if export { EXPORTED } else { 0 };
+        let mut flags = attributes & !DEFINED;
         if let Some(value) = value {
             flags |= DEFINED;
             self.text[key_end] = b'=';
@@ -136,7 +154,7 @@ impl Edits {
         };
         self.count += 1;
         self.used = end;
-        true
+        Ok(())
     }
 }
 
@@ -180,6 +198,15 @@ impl<'a> View<'a> {
         self.value(b"IFS").unwrap_or(DEFAULT_IFS)
     }
 
+    pub(super) fn is_readonly(self, name: &[u8]) -> bool {
+        self.get(name).is_some_and(Variable::readonly)
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn readonly_names(self) -> impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)> + 'a {
+        self.records().filter(|var| var.readonly()).map(|var| (var.name(), var.value()))
+    }
+
     pub(super) fn exported_names(self) -> impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)> + 'a {
         self.records().filter(|var| var.exported()).map(|var| (var.name(), var.value()))
     }
@@ -218,7 +245,7 @@ impl Bindings<'_> {
         let Self::Write { base, edits } = self else { return None; };
         for variable in base.edited.into_iter().flat_map(Edits::entries) {
             if edits.get(variable.name()).is_none()
-                && !edits.set(variable.name(), variable.value(), variable.exported())
+                && edits.store(variable.name(), variable.value(), variable.flags).is_err()
             {
                 return None;
             }
@@ -233,11 +260,18 @@ impl Bindings<'_> {
         }
     }
 
-    pub(super) fn assign(&mut self, name: &[u8], value: &[u8]) -> bool {
-        let exported = self.view().get(name).is_some_and(Variable::exported);
+    pub(super) fn assign(&mut self, name: &[u8], value: &[u8], export: bool) -> Result<(), WriteError> {
+        self.write(name, value, if export { EXPORTED } else { 0 })
+    }
+
+    fn write(&mut self, name: &[u8], value: &[u8], attributes: u8) -> Result<(), WriteError> {
+        let previous = self.view().get(name).map_or(0, |variable| variable.flags);
+        if previous & READONLY != 0 {
+            return Err(WriteError::Readonly);
+        }
         match self {
-            Self::Write { edits, .. } => edits.set(name, Some(value), exported),
-            Self::Read(_) => false,
+            Self::Write { edits, .. } => edits.store(name, Some(value), previous | attributes),
+            Self::Read(_) => Err(WriteError::Limit),
         }
     }
 }
@@ -250,7 +284,7 @@ pub(super) struct Variables<'a> {
 impl<'a> Variables<'a> {
     pub(super) fn new(inherited: &'a [&'a [u8]], edited: &'a mut Edits) -> Self {
         let mut vars = Self { inherited, edited };
-        vars.assign(b"IFS", DEFAULT_IFS, false);
+        let _ = vars.assign(b"IFS", DEFAULT_IFS, false);
         vars
     }
 
@@ -267,27 +301,49 @@ impl<'a> Variables<'a> {
         }
     }
 
-    pub(super) fn assign(&mut self, name: &[u8], value: &[u8], export: bool) -> bool {
-        let export = export || self.view().get(name).is_some_and(Variable::exported);
-        self.edited.set(name, Some(value), export)
+    pub(super) fn assign(&mut self, name: &[u8], value: &[u8], export: bool) -> Result<(), WriteError> {
+        self.writable(None).assign(name, value, export)
     }
 
-    pub(super) fn mark(&mut self, name: &[u8]) -> bool {
-        if let Some(index) = self.edited.index(name) {
-            self.edited.entries[index].flags |= EXPORTED;
-            return true;
+    pub(super) fn mark(&mut self, name: &[u8]) -> Result<(), WriteError> {
+        self.mark_attribute(name, EXPORTED)
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn make_readonly(&mut self, name: &[u8], value: Option<&[u8]>) -> Result<(), WriteError> {
+        if let Some(value) = value {
+            self.writable(None).write(name, value, READONLY)
+        } else {
+            self.mark_attribute(name, READONLY)
         }
-        self.view().get(name).is_some() || self.edited.set(name, None, true)
     }
 
-    pub(super) fn unset(&mut self, name: &[u8]) -> bool {
+    fn mark_attribute(&mut self, name: &[u8], attribute: u8) -> Result<(), WriteError> {
+        if let Some(index) = self.edited.index(name) {
+            self.edited.entries[index].flags |= attribute;
+            return Ok(());
+        }
+        let inherited = (View { inherited: self.inherited, ..View::EMPTY }).inherited_value(name);
+        if let Some(variable) = inherited {
+            if variable.flags & attribute != 0 {
+                return Ok(());
+            }
+            return self.edited.store(name, variable.value(), variable.flags | attribute);
+        }
+        self.edited.store(name, None, attribute)
+    }
+
+    pub(super) fn unset(&mut self, name: &[u8]) -> Result<(), WriteError> {
+        if self.view().is_readonly(name) {
+            return Err(WriteError::Readonly);
+        }
         if self.inherited.iter().any(|entry| entry.strip_prefix(name).is_some_and(|tail| tail.starts_with(b"="))) {
-            self.edited.set(name, None, false)
+            self.edited.store(name, None, 0)
         } else {
             if let Some(index) = self.edited.index(name) {
                 self.edited.remove(index);
             }
-            true
+            Ok(())
         }
     }
 
@@ -300,17 +356,17 @@ impl<'a> Variables<'a> {
     pub(super) fn update_directories(&mut self, old: &[u8], current: Option<&[u8]>) {
         let update_current = |this: &mut Self| {
             if let Some(path) = current {
-                this.assign(b"PWD", path, false);
+                let _ = this.assign(b"PWD", path, false);
             } else {
-                this.unset(b"PWD");
+                let _ = this.unset(b"PWD");
             }
         };
         if self.edited.available(&[(b"OLDPWD", 7 + old.len())]) {
-            self.assign(b"OLDPWD", old, false);
+            let _ = self.assign(b"OLDPWD", old, false);
             update_current(self);
         } else {
             update_current(self);
-            self.assign(b"OLDPWD", old, false);
+            let _ = self.assign(b"OLDPWD", old, false);
         }
     }
 }
@@ -320,29 +376,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn readonly_survives_export_temporary_bindings_and_child_merge() {
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(&[b"INHERITED=old"], &mut edited);
+        vars.make_readonly(b"INHERITED", None).unwrap();
+        vars.make_readonly(b"LOCAL", Some(b"fixed")).unwrap();
+        vars.make_readonly(b"UNSET", None).unwrap();
+        vars.mark(b"LOCAL").unwrap();
+        vars.mark(b"UNSET").unwrap();
+        assert_eq!(vars.assign(b"UNSET", b"value", false), Err(WriteError::Readonly));
+        assert_eq!(vars.unset(b"LOCAL"), Err(WriteError::Readonly));
+        assert_eq!(vars.view().readonly_names().count(), 3);
+        assert!(vars.view().environment().any(|entry| entry == b"INHERITED=old"));
+        assert!(vars.view().environment().any(|entry| entry == b"LOCAL=fixed"));
+        assert!(!vars.view().environment().any(|entry| entry.starts_with(b"UNSET=")));
+
+        let mut temporary = Edits::new();
+        let mut bindings = vars.writable(Some(&mut temporary));
+        assert_eq!(bindings.assign(b"LOCAL", b"shadowed", true), Err(WriteError::Readonly));
+        let mut child = bindings.child().unwrap();
+        assert_eq!(child.assign(b"INHERITED", b"child", false), Err(WriteError::Readonly));
+        assert_eq!(child.view().value(b"LOCAL"), Some(b"fixed".as_slice()));
+        assert_eq!(child.view().value(b"UNSET"), None);
+    }
+
+    #[test]
     fn edits_preserve_export_and_move_surviving_ranges() {
         let source: &[&[u8]] = &[b"A=one", b"IFS=:"];
         let mut edited = Edits::new();
         let mut vars = Variables::new(source, &mut edited);
         assert_eq!(vars.view().ifs(), DEFAULT_IFS);
-        assert!(vars.assign(b"B", b"hidden", false));
-        assert!(vars.assign(b"A", b"two", false));
-        assert!(vars.assign(b"B", b"", false));
-        assert!(vars.mark(b"C"));
-        assert!(vars.mark(b"B"));
-        assert!(vars.unset(b"A"));
+        assert!(vars.assign(b"B", b"hidden", false).is_ok());
+        assert!(vars.assign(b"A", b"two", false).is_ok());
+        assert!(vars.assign(b"B", b"", false).is_ok());
+        assert!(vars.mark(b"C").is_ok());
+        assert!(vars.mark(b"B").is_ok());
+        assert!(vars.unset(b"A").is_ok());
         assert!(!vars.view().exported_names().any(|(name, _)| name == b"A"));
         assert!(vars.view().environment().any(|value| value == b"B="));
-        assert!(vars.assign(b"C", b"three", false));
+        assert!(vars.assign(b"C", b"three", false).is_ok());
         let mut temporary = Edits::new();
-        assert!(temporary.set(b"B", Some(b"temp"), true));
+        assert!(temporary.store(b"B", Some(b"temp"), EXPORTED).is_ok());
         assert!(vars.view().with(&temporary).environment().any(|entry| entry == b"B=temp"));
         assert_eq!(vars.view().value(b"B"), Some(b"".as_slice()));
         let mut bindings = vars.writable(Some(&mut temporary));
         let mut child = bindings.child().unwrap();
         assert_eq!(child.view().value(b"B"), Some(b"temp".as_slice()));
         assert_eq!(child.view().value(b"A"), None);
-        assert!(child.assign(b"B", b"child", false));
+        assert!(child.assign(b"B", b"child", false).is_ok());
         assert!(child.view().environment().any(|entry| entry == b"B=child"));
         assert_eq!(vars.view().value(b"B"), Some(b"".as_slice()));
     }

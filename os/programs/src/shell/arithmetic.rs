@@ -154,9 +154,7 @@ impl<'text> Parser<'text, '_, '_> {
             Some(op) => op.apply(previous, rhs)?,
             None => rhs,
         };
-        if !self.variables.assign(name, signed_decimal(value, &mut [0; 11])) {
-            return Err(Error::Limit);
-        }
+        self.variables.assign(name, signed_decimal(value, &mut [0; 11]), false)?;
         Ok(value)
     }
 
@@ -293,7 +291,7 @@ mod tests {
     fn arithmetic_assignments_and_short_circuit_preserve_bindings() {
         let mut edited = Edits::new();
         let mut vars = Variables::new(&[], &mut edited);
-        assert!(vars.assign(b"bad", b"invalid+constant", false));
+        assert!(vars.assign(b"bad", b"invalid+constant", false).is_ok());
         let mut bindings = vars.writable(None);
         for (text, expected) in [
             (b"x = y = 7".as_slice(), 7),

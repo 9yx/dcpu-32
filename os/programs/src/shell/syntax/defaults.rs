@@ -54,9 +54,7 @@ impl Lexer<'_, '_, '_> {
             let start = self.used;
             self.word_until(data, None, None, mode)?;
             self.finish_replacement()?;
-            if !self.expansion.variables.assign(key, &data[start..self.used]) {
-                return Err(Error::Limit);
-            }
+            self.expansion.variables.assign(key, &data[start..self.used], false)?;
             // Substitute the assigned value under the enclosing word's quoting.
             self.used = start;
             return self.parameter_value(key, data, fields, quoted);

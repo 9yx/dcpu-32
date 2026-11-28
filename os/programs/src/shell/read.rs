@@ -152,8 +152,8 @@ pub(super) fn run<'a>(
         read_fields::split(bytes, &escaped, ifs, &mut fields[..count]);
     }
     for (&name, &(start, end)) in names[..count].iter().zip(&fields) {
-        if !variables.assign(name, &bytes[start..end], false) {
-            diagnostic(NAME, name, b"cannot assign shell variable");
+        if let Err(error) = variables.assign(name, &bytes[start..end], false) {
+            diagnostic(NAME, name, error.message());
             return 2;
         }
     }
