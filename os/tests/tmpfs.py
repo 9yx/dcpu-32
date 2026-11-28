@@ -25,4 +25,4 @@ with tempfile.TemporaryDirectory() as tmp:
             assert result.returncode == 0, result
             assert result.stdout == b"tmpfs ok\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("tmpfs creation, resize, unlink lifetime, atomic append and bounded IPC passed")
+print("tmpfs names, atomic replacement, link counts, open lifetime and buffered I/O passed")

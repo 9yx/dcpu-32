@@ -18,6 +18,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <unistd.h>
 #include <termios.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <dirent.h>
 #include <errno.h>
 #include <sys/wait.h>
@@ -45,6 +46,9 @@ int check_writable_file(void) {
 }
 int check_file_lifetime(int fd, const char *path) {
     return ftruncate(fd, (off_t)5) == 0 && unlink(path) == 0;
+}
+int check_file_names(const char *path, const char *alias, const char *new_path) {
+    return link(path, alias) == 0 && rename(alias, new_path) == 0;
 }
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");

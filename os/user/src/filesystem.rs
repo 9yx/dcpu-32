@@ -4,7 +4,7 @@ use crate::{
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
     stat::Stat,
     tmpfs::TmpFs,
-    EBUSY, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, EROFS,
+    EBUSY, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, EROFS, EXDEV,
     O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_TRUNC,
 };
 
@@ -38,6 +38,7 @@ pub(crate) struct FileSystem<'a, D: BlockDevice> {
 }
 
 const TMP_MOUNT: &[u8] = b"tmp";
+const TMP_PREFIX: &[u8] = b"tmp/";
 const ROOT_END: u64 = 1 << 33;
 
 impl<'a, D: BlockDevice> FileSystem<'a, D> {
@@ -54,7 +55,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Ok(Node::Archive(File::ROOT))
         } else if path == TMP_MOUNT {
             Ok(Node::TmpRoot)
-        } else if let Some(name) = path.strip_prefix(b"tmp/") {
+        } else if let Some(name) = path.strip_prefix(TMP_PREFIX) {
             self.tmp.find(name).map(Node::TmpFile)
         } else {
             self.archive.entry(path).map(Node::Archive)
@@ -76,7 +77,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Ok(_) if create && flags & O_EXCL != 0 => return Err(EEXIST),
             Ok(node) => node,
             Err(ENOENT) if create && !directory => {
-                let name = path.strip_prefix(b"tmp/").ok_or(EROFS)?;
+                let name = path.strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
                 Node::TmpFile(self.tmp.create(name, mode, live)?)
             }
             Err(errno) => return Err(errno),
@@ -95,15 +96,45 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(node)
     }
 
-    pub(crate) fn unlink(&mut self, node: Node) -> Result<(), u32> {
+    pub(crate) fn unlink(&mut self, node: Node, path: &[u8]) -> Result<(), u32> {
         match node {
-            Node::TmpFile(index) => {
-                self.tmp.unlink(index);
-                Ok(())
-            }
+            Node::TmpFile(_) => self.tmp.unlink(path.strip_prefix(TMP_PREFIX).ok_or(ENOENT)?),
             Node::TmpRoot => Err(EBUSY),
             Node::Archive(file) if file.is_directory() => Err(EPERM),
             Node::Archive(_) => Err(EROFS),
+        }
+    }
+
+    pub(crate) fn link(&mut self, source: Node, target: Option<Node>, new_path: &[u8]) -> Result<(), u32> {
+        if target.is_some() {
+            return Err(EEXIST);
+        }
+        if source.is_directory() {
+            return Err(EPERM);
+        }
+        match (source, new_path.strip_prefix(TMP_PREFIX)) {
+            (Node::TmpFile(index), Some(name)) => self.tmp.link(index, name),
+            (Node::Archive(_), None) => Err(EROFS),
+            _ => Err(EXDEV),
+        }
+    }
+
+    pub(crate) fn rename(
+        &mut self, source: Node, old_path: &[u8], target: Option<Node>, new_path: &[u8],
+    ) -> Result<(), u32> {
+        if target.is_some_and(Node::is_directory) && !source.is_directory() {
+            return Err(EISDIR);
+        }
+        if matches!(source, Node::TmpRoot) || matches!(target, Some(Node::TmpRoot)) {
+            return Err(EBUSY);
+        }
+        match (source, new_path.strip_prefix(TMP_PREFIX)) {
+            (Node::TmpFile(_), Some(name)) => {
+                self.tmp.rename(old_path.strip_prefix(TMP_PREFIX).ok_or(ENOENT)?, name)
+            }
+            (Node::Archive(_), None) if old_path == new_path => Ok(()),
+            (Node::Archive(_), None) => Err(EROFS),
+            _ => Err(EXDEV),
         }
     }
 

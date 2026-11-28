@@ -31,9 +31,9 @@ pub(crate) unsafe fn call_buffer(op: u32, fd: i32, buffer: *mut u8, len: usize) 
     call_result(reply).map(|words| words[1] as usize)
 }
 
-pub(crate) fn call_read_buffer(op: u32, fd: i32, bytes: &[u8]) -> Result<usize, u32> {
+pub(crate) fn call_read_buffer(op: u32, arg: u32, bytes: &[u8]) -> Result<usize, u32> {
     let reply = invoke(
-        CALL_READ_BUFFER, SERVER_PID, [op, fd as u32, bytes.as_ptr() as u32, bytes.len() as u32],
+        CALL_READ_BUFFER, SERVER_PID, [op, arg, bytes.as_ptr() as u32, bytes.len() as u32],
     );
     call_result(reply).map(|words| words[1] as usize)
 }

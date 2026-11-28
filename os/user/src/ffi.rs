@@ -266,6 +266,31 @@ pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
 }
 
 /// # Safety
+/// Both paths point to readable C strings.
+#[no_mangle]
+pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int {
+    unsafe { with_path_pair(old, new, crate::rename) }
+}
+
+/// # Safety
+/// Both paths point to readable C strings.
+#[no_mangle]
+pub unsafe extern "C" fn link(old: *const c_char, new: *const c_char) -> c_int {
+    unsafe { with_path_pair(old, new, crate::link) }
+}
+
+unsafe fn with_path_pair(
+    old: *const c_char, new: *const c_char, operation: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
+) -> c_int {
+    let result = (|| {
+        let old = unsafe { bounded_string(old, crate::PATH_MAX, crate::ENAMETOOLONG) }?;
+        let new = unsafe { bounded_string(new, crate::PATH_MAX, crate::ENAMETOOLONG) }?;
+        operation(old, new)
+    })();
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+/// # Safety
 /// The path is a readable C string. A non-null output points to a writable Stat.
 #[no_mangle]
 pub unsafe extern "C" fn stat(path: *const core::ffi::c_char, output: *mut crate::stat::Stat) -> c_int {

@@ -3,9 +3,9 @@
 
 use dcpu32_os_abi::{CALL_READ_BUFFER, IO_BUFFER_MAX, SERVER_PID};
 use dcpu32_user::{
-    close, dup, exit, fchdir, fcntl, fork, fstat, ftruncate, getcwd, lseek, open, open_mode, read,
-    read_dir, stat, unlink, waitpid, write, EBADF, EBUSY, EEXIST, EFBIG, EMFILE, ENOENT, ENOSPC,
-    ENOTDIR, EPERM, F_GETFL, F_SETFL, O_APPEND,
+    close, dup, exit, fchdir, fcntl, fork, fstat, ftruncate, getcwd, link, lseek, open, open_mode,
+    read, read_dir, rename, stat, unlink, waitpid, write, EBADF, EBUSY, EEXIST, EFBIG, EMFILE,
+    ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, EPERM, EXDEV, F_GETFL, F_SETFL, O_APPEND,
     O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use dcpu32_user::{dirent::{DirEntry, DT_DIR}, stat::S_IFREG};
@@ -132,12 +132,108 @@ fn check_unlink(dir: i32) {
     close(new).unwrap();
 }
 
+fn check_names() {
+    const RENAME_OP: u32 = 36;
+    const EFAULT: u32 = 14;
+    const EINVAL: u32 = 22;
+    let source = open(b"source", O_CREAT | O_EXCL | O_RDWR).unwrap();
+    let target = open(b"target", O_CREAT | O_EXCL | O_RDWR).unwrap();
+    assert_eq!(write(source, b"src"), Ok(3));
+    assert_eq!(write(target, b"old"), Ok(3));
+    let old_target = fstat(target).unwrap();
+
+    // A split that lies, an ordinary call without a grant and a range
+    // crossing into an unmapped page must all leave both names intact.
+    let pair = b"sourcetarget";
+    for (call, split, address, errno) in [
+        (CALL_READ_BUFFER, 13, pair.as_ptr() as u32, EINVAL),
+        (1, 6, pair.as_ptr() as u32, EINVAL),
+        (CALL_READ_BUFFER, 6, 0x7fff_fff8, EFAULT),
+    ] {
+        let reply = unsafe {
+            dcpu32_guest::syscall(call, SERVER_PID, [RENAME_OP, split, address, pair.len() as u32])
+        };
+        assert_eq!(reply.words[0], errno);
+        assert_eq!(stat(b"source"), fstat(source));
+        assert_eq!(stat(b"target"), Ok(old_target));
+    }
+    assert_eq!(rename(b"absent", b"target"), Err(ENOENT));
+    assert_eq!(rename(b"source", b"absent/child"), Err(ENOENT));
+    assert_eq!(rename(b"source", b"missing/"), Err(ENOTDIR));
+    assert_eq!(rename(b"source", b"../tmp/."), Err(EINVAL));
+    assert_eq!(rename(b"source", b"bad\0name"), Err(EINVAL));
+    assert_eq!(rename(b"source", b"/other"), Err(EXDEV));
+    assert_eq!(link(b"source", b"/other"), Err(EXDEV));
+    assert_eq!(link(b"/tmp", b"directory-link"), Err(EPERM));
+    assert_eq!(link(b"source", &[b'x'; 258]), Err(ENAMETOOLONG));
+    assert_eq!(stat(b"target"), Ok(old_target));
+
+    assert_eq!(link(b"source", b"alias"), Ok(()));
+    assert_eq!(link(b"source", b"alias"), Err(EEXIST));
+    assert_eq!(rename(b"source", b"alias"), Ok(()));
+    assert_eq!(stat(b"source"), stat(b"alias"));
+    assert_eq!(stat(b"alias").unwrap().st_nlink, 2);
+    assert_eq!(rename(b"./source", b"/tmp/target"), Ok(()));
+    assert_eq!(stat(b"source"), Err(ENOENT));
+    assert_eq!(stat(b"target"), fstat(source));
+    assert_eq!(stat(b"target"), stat(b"alias"));
+    assert_eq!(fstat(target).unwrap().st_nlink, 0);
+
+    let dir = open(b".", O_RDONLY | O_DIRECTORY).unwrap();
+    let mut entries = [DirEntry::EMPTY; 4];
+    assert_eq!(read_dir(dir, &mut entries, 0), Ok(4));
+    assert_eq!(entries[2].name(), b"target");
+    assert_eq!(entries[3].name(), b"alias");
+    assert_eq!(entries[2].d_ino, entries[3].d_ino);
+    assert_eq!(entries[2].d_ino, fstat(source).unwrap().st_ino);
+    close(dir).unwrap();
+
+    let mut bytes = [0; 3];
+    assert_eq!(lseek(target, 0, SEEK_SET), Ok(0));
+    assert_eq!(read(target, &mut bytes), Ok(3));
+    assert_eq!(&bytes, b"old");
+    let current = open(b"target", O_RDONLY).unwrap();
+    assert_eq!(read(current, &mut bytes), Ok(3));
+    assert_eq!(&bytes, b"src");
+    assert_eq!(unlink(b"alias"), Ok(()));
+    assert_eq!(fstat(source).unwrap().st_nlink, 1);
+    assert_eq!(unlink(b"target"), Ok(()));
+    assert_eq!(fstat(source).unwrap().st_nlink, 0);
+    for fd in [source, target, current] {
+        close(fd).unwrap();
+    }
+}
+
+fn check_full_namespace() {
+    let name = |index: u8| [b'l', b'a' + index / 26, b'a' + index % 26];
+    let fd = open(b"full", O_CREAT | O_EXCL | O_RDWR).unwrap();
+    for index in 0..31 {
+        assert_eq!(link(b"full", &name(index)), Ok(()));
+    }
+    assert_eq!(link(b"full", b"extra"), Err(ENOSPC));
+    assert_eq!(open(b"extra", O_CREAT | O_RDWR), Err(ENOSPC));
+    assert_eq!(stat(b"extra"), Err(ENOENT));
+    assert_eq!(fstat(fd).unwrap().st_nlink, 32);
+    assert_eq!(rename(b"full", b"renamed"), Ok(()));
+    assert_eq!(rename(b"renamed", &name(0)), Ok(()));
+    assert_eq!(stat(b"full"), Err(ENOENT));
+    assert_eq!(stat(b"renamed"), fstat(fd));
+    assert_eq!(fstat(fd).unwrap().st_nlink, 32);
+    for index in 0..31 {
+        unlink(&name(index)).unwrap();
+    }
+    unlink(b"renamed").unwrap();
+    close(fd).unwrap();
+}
+
 fn run() -> i32 {
     const WRITE_FILE_BUFFER: u32 = 32;
     check_mount();
     let dir = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(fchdir(dir), Ok(()));
     assert_eq!(getcwd(&mut [0; 5]).unwrap(), b"/tmp");
+    check_names();
+    check_full_namespace();
     let fd = open_mode(b"record", O_CREAT | O_EXCL | O_RDWR, 0o640).unwrap();
     assert_eq!(open(b"record", O_CREAT | O_EXCL | O_RDWR), Err(EEXIST));
     assert_eq!(open(b"missing/child", O_CREAT | O_RDWR), Err(ENOENT));

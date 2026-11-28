@@ -305,6 +305,17 @@ _start:
     CALL ftruncate
     BNE A, ZERO, fail
     LA A, temp_file
+    LA B, temp_alias
+    CALL link
+    BNE A, ZERO, fail
+    LA A, temp_file
+    LA B, temp_renamed
+    CALL rename
+    BNE A, ZERO, fail
+    LA A, temp_alias
+    CALL unlink
+    BNE A, ZERO, fail
+    LA A, temp_renamed
     CALL unlink
     BNE A, ZERO, fail
     LI A, 3
@@ -372,3 +383,7 @@ child_directory:
     .asciz "./sub"
 temp_file:
     .asciz "/tmp/c-file"
+temp_alias:
+    .asciz "/tmp/c-alias"
+temp_renamed:
+    .asciz "/tmp/c-renamed"

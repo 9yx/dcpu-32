@@ -4,13 +4,14 @@ use crate::{
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE},
     exec::ExecTransfer,
     filesystem::FileSystem,
-    pathname::{AbsolutePath, Pathname},
+    pathname::{self, AbsolutePath, Pathname},
     pipe::End,
     protocol::*,
     stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
-    EBADF, EINVAL, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE, O_ACCMODE, O_CREAT, O_RDONLY,
+    EBADF, EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE,
+    O_ACCMODE, O_CREAT, O_RDONLY,
     O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
@@ -268,6 +269,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             READ => return self.read(fd, count, put, get),
             READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
             WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => self.write_buffer(caller, fd, hi as usize),
+            op @ (RENAME | LINK) if header == op => {
+                self.mutate_paths(caller, op, fd as usize, hi as usize).map(|()| 0)
+            }
             GETDENTS => self.getdents(caller, fd, hi as usize, count as u32),
             OPEN_BEGIN => {
                 self.exec.reset();
@@ -379,8 +383,39 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 Ok(0)
             }
             CHDIR_PATH => Err(ENOTDIR),
-            UNLINK_PATH => self.fs.unlink(file).map(|()| 0),
+            UNLINK_PATH => self.fs.unlink(file, path.member()).map(|()| 0),
             _ => Err(EINVAL),
+        }
+    }
+
+    fn mutate_paths(&mut self, caller: u32, op: u32, first: usize, total: usize) -> Result<(), u32> {
+        let second = total.checked_sub(first).ok_or(EINVAL)?;
+        if first == 0 || second == 0 {
+            return Err(ENOENT);
+        }
+        if first >= PATH_MAX || second >= PATH_MAX {
+            return Err(ENAMETOOLONG);
+        }
+        let paths = self.scratch.get_mut(..total).ok_or(ENOSYS)?;
+        (self.copy_input)(caller, paths)?;
+        if paths.contains(&0) {
+            return Err(EINVAL);
+        }
+        let (old, new) = paths.split_at(first);
+        if op == RENAME && [old, new].into_iter().any(|path| {
+            path.rsplit(|&byte| byte == b'/')
+                .find(|component| !component.is_empty())
+                .is_some_and(|component| matches!(component, b"." | b".."))
+        }) {
+            return Err(EINVAL);
+        }
+        let (source, old_path) = pathname::resolve(self.fs, self.cwd, old)?;
+        let missing = if op == RENAME && !source.is_directory() { ENOTDIR } else { ENOENT };
+        let (target, new_path) = pathname::resolve_target(self.fs, self.cwd, new, missing)?;
+        if op == RENAME {
+            self.fs.rename(source, old_path.member(), target, new_path.member())
+        } else {
+            self.fs.link(source, target, new_path.member())
         }
     }
 

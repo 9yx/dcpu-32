@@ -32,7 +32,7 @@ impl AbsolutePath {
         &self.bytes[..=self.len]
     }
 
-    fn member(&self) -> &[u8] {
+    pub(crate) fn member(&self) -> &[u8] {
         &self.bytes[1..self.len]
     }
 
@@ -114,7 +114,7 @@ impl Pathname {
     pub(crate) fn take<D: BlockDevice>(
         &mut self, cwd: &AbsolutePath, fs: &mut FileSystem<'_, D>,
     ) -> Result<(Node, AbsolutePath), u32> {
-        self.take_with(cwd, fs, |fs, name, _| fs.entry(name))
+        self.take_with(cwd, fs, existing)
     }
 
     pub(crate) fn take_with<D: BlockDevice>(
@@ -129,10 +129,32 @@ impl Pathname {
     }
 }
 
-fn lookup<D: BlockDevice>(
+pub(crate) fn resolve<D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, cwd: &AbsolutePath, path: &[u8],
-    leaf: impl FnOnce(&mut FileSystem<'_, D>, &[u8], bool) -> Result<Node, u32>,
 ) -> Result<(Node, AbsolutePath), u32> {
+    lookup(fs, cwd, path, existing)
+}
+
+pub(crate) fn resolve_target<D: BlockDevice>(
+    fs: &mut FileSystem<'_, D>, cwd: &AbsolutePath, path: &[u8], missing_directory_error: u32,
+) -> Result<(Option<Node>, AbsolutePath), u32> {
+    lookup(fs, cwd, path, |fs, name, directory| match existing(fs, name, directory) {
+        Ok(node) => Ok(Some(node)),
+        Err(ENOENT) if !directory => Ok(None),
+        Err(ENOENT) => Err(missing_directory_error),
+        Err(errno) => Err(errno),
+    })
+}
+
+fn existing<D: BlockDevice>(fs: &mut FileSystem<'_, D>, name: &[u8], directory: bool) -> Result<Node, u32> {
+    let node = fs.entry(name)?;
+    if directory && !node.is_directory() { Err(ENOTDIR) } else { Ok(node) }
+}
+
+fn lookup<D: BlockDevice, T>(
+    fs: &mut FileSystem<'_, D>, cwd: &AbsolutePath, path: &[u8],
+    leaf: impl FnOnce(&mut FileSystem<'_, D>, &[u8], bool) -> Result<T, u32>,
+) -> Result<(T, AbsolutePath), u32> {
     let mut normalized = if path.starts_with(b"/") { AbsolutePath::ROOT } else { *cwd };
     let mut parts = path.split(|&byte| byte == b'/').filter(|part| !part.is_empty()).peekable();
     while let Some(part) = parts.next() {
@@ -147,11 +169,7 @@ fn lookup<D: BlockDevice>(
         normalized.push(part)?;
         if parts.peek().is_none() {
             let directory = path.ends_with(b"/");
-            let entry = leaf(fs, normalized.member(), directory)?;
-            if directory && !entry.is_directory() {
-                return Err(ENOTDIR);
-            }
-            return Ok((entry, normalized));
+            return Ok((leaf(fs, normalized.member(), directory)?, normalized));
         }
         if !fs.entry(normalized.member())?.is_directory() {
             return Err(ENOTDIR);

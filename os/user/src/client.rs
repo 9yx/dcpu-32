@@ -33,7 +33,7 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
         return write_with(fd, bytes, call);
     }
     let input = &bytes[..bytes.len().min(dcpu32_os_abi::IO_BUFFER_MAX)];
-    match crate::transport::call_read_buffer(WRITE_FILE_BUFFER, fd, input) {
+    match crate::transport::call_read_buffer(WRITE_FILE_BUFFER, fd as u32, input) {
         Ok(count) if count <= input.len() => return Ok(count),
         Ok(_) => return Err(EIO),
         Err(crate::ENOTSUP) => (),
@@ -258,6 +258,34 @@ pub fn ftruncate(fd: i32, length: i64) -> Result<(), u32> {
 pub fn unlink(path: &[u8]) -> Result<(), u32> {
     begin_path(UNLINK_BEGIN, path, 0, 0)?;
     chunks(UNLINK_PATH, path).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn rename(old: &[u8], new: &[u8]) -> Result<(), u32> {
+    path_pair(RENAME, old, new)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn link(old: &[u8], new: &[u8]) -> Result<(), u32> {
+    path_pair(LINK, old, new)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn path_pair(op: u32, old: &[u8], new: &[u8]) -> Result<(), u32> {
+    if old.is_empty() || new.is_empty() {
+        return Err(crate::ENOENT);
+    }
+    if old.len() >= PATH_MAX || new.len() >= PATH_MAX {
+        return Err(crate::ENAMETOOLONG);
+    }
+    let mut paths = [0; 2 * (PATH_MAX - 1)];
+    let len = old.len() + new.len();
+    paths[..old.len()].copy_from_slice(old);
+    paths[old.len()..len].copy_from_slice(new);
+    match crate::transport::call_read_buffer(op, old.len() as u32, &paths[..len])? {
+        0 => Ok(()),
+        _ => Err(EIO),
+    }
 }
 
 #[cfg(target_arch = "dcpu32")]

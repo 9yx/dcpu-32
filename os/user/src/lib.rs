@@ -32,6 +32,7 @@ pub use pipe::PIPE_BUF;
 const EIO: u32 = 5;
 const EINVAL: u32 = 22;
 pub const EEXIST: u32 = 17;
+pub const EXDEV: u32 = 18;
 pub const ENOENT: u32 = 2;
 const EISDIR: u32 = 21;
 pub const ENOTDIR: u32 = 20;
@@ -54,7 +55,8 @@ pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
     chdir, close, dup, dup2, dup3, execve, fchdir, fcntl, fork, fstat, ftruncate, getcwd, getpid,
-    lseek, open, open_mode, pipe, pipe2, read, read_dir, stat, tcgetattr, tcsetattr, unlink, write,
+    link, lseek, open, open_mode, pipe, pipe2, read, read_dir, rename, stat, tcgetattr, tcsetattr,
+    unlink, write,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;

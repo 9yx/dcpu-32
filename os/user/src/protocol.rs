@@ -55,6 +55,10 @@ pub(crate) const UNLINK_BEGIN: u32 = 33;
 pub(crate) const UNLINK_PATH: u32 = 34;
 // FTRUNCATE takes the fd in C and the signed 64-bit length in X/Y.
 pub(crate) const FTRUNCATE: u32 = 35;
+// Both paths are concatenated in a read-only caller grant. C is the first
+// path's length and Y is the total length; neither path has a terminator.
+pub(crate) const RENAME: u32 = 36;
+pub(crate) const LINK: u32 = 37;
 pub(crate) const INLINE: usize = 8;
 // A full ustar member path (256 bytes), a leading slash and a final NUL.
 pub(crate) const PATH_MAX: usize = 258;
