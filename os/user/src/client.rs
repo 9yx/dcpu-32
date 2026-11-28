@@ -547,6 +547,16 @@ pub fn ftruncate(fd: i32, length: i64) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn fsync(fd: i32) -> Result<(), u32> {
+    call([FSYNC, fd as u32, 0, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fdatasync(fd: i32) -> Result<(), u32> {
+    call([FSYNC, fd as u32, 1, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn unlink(path: &[u8]) -> Result<(), u32> {
     begin_path(UNLINK_BEGIN, path, 0, 0)?;
     chunks(UNLINK_PATH, path).map(|_| ())

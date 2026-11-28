@@ -90,7 +90,7 @@ pub use client::{
     getgroups, getpid, getuid, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, open, open_mode,
     openat, pipe, pipe2, pread, pwrite, read, read_dir, readlink, readlinkat, rename, renameat, rmdir, setegid,
     seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, umask, unlink, utimensat,
-    unlinkat, write,
+    unlinkat, write, fdatasync, fsync,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;
@@ -110,6 +110,8 @@ pub const NGROUPS_MAX: usize = 8;
 pub const O_CLOEXEC: u32 = 0x80000;
 pub const O_CLOFORK: u32 = 0x1000000;
 pub const O_NONBLOCK: u32 = 0x800;
+pub const O_DSYNC: u32 = 0x1000;
+pub const O_SYNC: u32 = 0x200000;
 pub const O_DIRECTORY: u32 = 0x10000;
 pub const O_NOFOLLOW: u32 = 0x20000;
 pub const O_SEARCH: u32 = 0x40000;

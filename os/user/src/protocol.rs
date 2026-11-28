@@ -114,6 +114,7 @@ pub(crate) const PWRITE_HEADER: usize = 8;
 // UTIMENSAT appends the pathname and carries flag bits in B[31:16].
 pub(crate) const UTIMENSAT: u32 = 71;
 pub(crate) const FUTIMENS: u32 = 72;
+pub(crate) const FSYNC: u32 = 73;
 // Exchange: monotonic deadline followed by fd/events entries, returns revents only.
 pub(crate) const POLL: u32 = 74;
 // Select mode uses the same wire data, returning only requested ready bits.

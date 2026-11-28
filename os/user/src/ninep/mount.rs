@@ -150,6 +150,11 @@ impl ArchivePort for ArchiveMount<'_> {
         Ok(RemoteHandle::new(slot))
     }
 
+    fn sync(&mut self, handle: RemoteHandle, data_only: bool) -> Result<(), u32> {
+        let file = self.file(handle)?.file;
+        self.client.sync(file, data_only)
+    }
+
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         self.read_open(self.file(handle)?.file, offset, output)
     }

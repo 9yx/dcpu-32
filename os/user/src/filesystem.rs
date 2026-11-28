@@ -7,8 +7,8 @@ use crate::{
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFSOCK},
     tmpfs::{TmpFs, TmpNode},
     EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENXIO, EPERM, EROFS, EXDEV,
-    O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_SEARCH,
-    O_TRUNC, O_WRONLY,
+    O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_SEARCH,
+    O_SYNC, O_TRUNC, O_WRONLY,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +38,9 @@ pub trait ArchivePort {
     fn stat(&mut self, path: &[u8]) -> Result<Stat, u32>;
     fn read_link(&mut self, path: &[u8], output: &mut [u8]) -> Result<usize, u32>;
     fn open(&mut self, path: &[u8], stat: Stat, directory: bool) -> Result<RemoteHandle, u32>;
+    fn sync(&mut self, _handle: RemoteHandle, _data_only: bool) -> Result<(), u32> {
+        Err(crate::ENOTSUP)
+    }
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
     /// Returns bytes written, the continuation cookie, and whether EOF was observed.
     fn read_dir(
@@ -75,6 +78,7 @@ pub trait TemporaryPort {
     fn set_times(&mut self, node: TmpNode, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32>;
     fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) -> Result<(), u32>;
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32>;
+    fn sync(&mut self, node: TmpNode, data_only: bool) -> Result<(), u32>;
     fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
     fn write(&mut self, node: TmpNode, offset: u64, input: &[u8], append: bool) -> Result<(usize, u64), u32>;
     fn directory_path<'b>(
@@ -136,6 +140,8 @@ impl TemporaryPort for TmpFs<'_> {
         let now = self.now()?;
         TmpFs::resize(self, node, length, now)
     }
+
+    fn sync(&mut self, _node: TmpNode, _data_only: bool) -> Result<(), u32> { Ok(()) }
 
     fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         TmpFs::read(self, node, offset, output)
@@ -507,6 +513,22 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Archive(_) | Node::Remote(..) => Err(EROFS),
             Node::Tmp(_) => Err(EINVAL),
         }
+    }
+
+    pub(crate) fn sync(&mut self, node: Node, data_only: bool) -> Result<(), u32> {
+        match node {
+            Node::Remote(_, Some(handle)) => self.remote.as_deref_mut().ok_or(EBADF)?.sync(handle, data_only),
+            Node::Remote(..) => Err(EINVAL),
+            Node::Archive(_) => Ok(()),
+            Node::Tmp(node) => self.temp().sync(node, data_only),
+        }
+    }
+
+    pub(crate) fn finish_write(&mut self, node: Node, flags: u32, count: usize) -> Result<(), u32> {
+        if count != 0 && flags & (O_DSYNC | O_SYNC) != 0 {
+            self.sync(node, flags & O_SYNC == 0)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn stat(&mut self, node: Node) -> Result<Stat, u32> {

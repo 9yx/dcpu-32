@@ -278,6 +278,14 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Self::empty(reply)
     }
 
+    pub fn sync(&mut self, file: Opened, data_only: bool) -> Result<(), u32> {
+        let reply = self.request(wire::TFSYNC, |out| {
+            out.u32(file.fid.0)?;
+            out.u32(u32::from(data_only))
+        })?;
+        Self::empty(reply)
+    }
+
     fn empty(reply: Reader<'_>) -> Result<(), u32> {
         if reply.done() { Ok(()) } else { Err(EPROTO) }
     }

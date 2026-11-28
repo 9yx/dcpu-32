@@ -378,6 +378,11 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.client.setattr(anchor, SetAttributes { size: Some(length), ..SetAttributes::default() })
     }
 
+    fn sync(&mut self, node: TmpNode, data_only: bool) -> Result<(), u32> {
+        let file = self.io(node)?;
+        self.client.sync(file, data_only)
+    }
+
     fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         let file = self.io(node)?;
         self.read_open(file, offset, output)
@@ -486,11 +491,25 @@ mod tests {
             RefCell::new(Session::with_capacity(BootExports::new(NoDisk, &mut []), 512, 96))
         };
         static DEAD: Cell<bool> = const { Cell::new(false) };
+        static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+        static WRITE_EVENTS: RefCell<std::vec::Vec<(u8, u32)>> = const {
+            RefCell::new(std::vec::Vec::new())
+        };
     }
 
     fn exchange(frame: &mut [u8], size: usize) -> Result<usize, u32> {
         if DEAD.get() {
             return Err(ESRCH);
+        }
+        let kind = frame[4];
+        if kind == super::super::wire::TWRITE {
+            WRITE_EVENTS.with_borrow_mut(|events| events.push((kind, 0)));
+        } else if kind == super::super::wire::TFSYNC {
+            let datasync = u32::from_le_bytes(frame[11..15].try_into().unwrap());
+            WRITE_EVENTS.with_borrow_mut(|events| events.push((kind, datasync)));
+            if FAIL_SYNC.get() {
+                return Err(EIO);
+            }
         }
         let mut reply = [0; 512];
         let count = SERVER.with_borrow_mut(|server| {
@@ -498,6 +517,57 @@ mod tests {
         });
         frame[..count].copy_from_slice(&reply[..count]);
         Ok(count)
+    }
+
+    #[test]
+    fn write_completion_syncs_once_and_reports_storage_failure() {
+        use crate::{
+            protocol::{FSYNC, LSEEK, OPEN_BEGIN, OPEN_CHUNK, WRITE, WRITE_VECTOR},
+            server::Server, O_CREAT, O_DSYNC, O_SYNC, SEEK_CUR,
+        };
+        use dcpu32_os_abi::IO_BUFFER_MAX;
+        use super::super::wire::{TFSYNC, TWRITE};
+
+        let storage = std::boxed::Box::leak(std::vec![0; 2 * 64 * 1024].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
+        let mut frame = [0; 512];
+        let mut scratch = [0; IO_BUFFER_MAX];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_archive(&mut mount)
+            .with_input_copy(|_, bytes| {
+                bytes.fill(b'x');
+                Ok(())
+            });
+        let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
+        let mut open_file = |name: u8, flags: u32| {
+            assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR | O_CREAT | flags, 0o600, 0]), [0; 4]);
+            let word = u32::from_le_bytes([b'/', name, 0, 0]);
+            let reply = call([OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"), word]);
+            assert_eq!(reply[0], 0);
+            reply[1]
+        };
+        let data = open_file(b'd', O_DSYNC);
+        let full = open_file(b'f', O_DSYNC | O_SYNC);
+        assert_eq!(call([WRITE, data, 0, 0]), [0; 4]);
+        assert!(WRITE_EVENTS.with_borrow(|events| events.is_empty()));
+        assert_eq!(call([WRITE | 2 << 16, data, 0, 0]), [0, 2, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0), (TFSYNC, 1)]);
+
+        let length = 4300;
+        assert_eq!(call([WRITE_VECTOR, full, 0, length]), [0, length, 0, 0]);
+        let events = WRITE_EVENTS.take();
+        let (last, writes) = events.split_last().unwrap();
+        assert_eq!(*last, (TFSYNC, 0));
+        assert!(writes.len() > 2 && writes.iter().all(|&(kind, _)| kind == TWRITE));
+
+        FAIL_SYNC.set(true);
+        assert_eq!(call([WRITE_VECTOR, full, 0, 20]), [EIO, 0, 0, 0]);
+        assert_eq!(call([LSEEK | SEEK_CUR << 16, full, 0, 0]), [0, length, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0), (TFSYNC, 0)]);
+        FAIL_SYNC.set(false);
+        assert_eq!(call([FSYNC, full, 1, 0]), [0; 4]);
+        assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 1)]);
     }
 
     #[test]

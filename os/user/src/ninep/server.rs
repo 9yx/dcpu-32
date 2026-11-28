@@ -45,6 +45,9 @@ pub trait Tree {
     fn append(&mut self, _node: Self::Node, _input: &[u8]) -> Result<usize, u32> {
         Err(EROFS)
     }
+    fn sync(&mut self, _node: Self::Node, _data_only: bool) -> Result<(), u32> {
+        Err(ENOSYS)
+    }
     fn close(&mut self, _node: Self::Node) {}
     fn unlink(&mut self, _directory: Self::Node, _name: &[u8], _remove_dir: bool) -> Result<(), u32> {
         Err(EROFS)
@@ -405,6 +408,19 @@ impl<T: Tree> Session<T> {
                 }
                 payload[..4].copy_from_slice(&(written as u32).to_le_bytes());
                 4
+            }
+            wire::TFSYNC => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                let data_only = body.u32().ok_or(EINVAL)?;
+                if data_only > 1 || !body.done() {
+                    return Err(EINVAL);
+                }
+                let entry = self.entry(fid)?;
+                if entry.opened.is_none() {
+                    return Err(EBADF);
+                }
+                self.tree.sync(entry.node, data_only != 0)?;
+                0
             }
             wire::TCLUNK => {
                 let fid = body.u32().ok_or(EINVAL)?;

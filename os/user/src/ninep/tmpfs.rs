@@ -130,6 +130,10 @@ impl Tree for TmpExport<'_> {
         Qid::from_dirent(kind, info.st_ino)
     }
 
+    fn sync(&mut self, _node: ExportNode, _data_only: bool) -> Result<(), u32> {
+        Ok(())
+    }
+
     fn stat(&self, ExportNode(node): ExportNode) -> Stat {
         self.fs.stat(node)
     }

@@ -83,6 +83,10 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
         Qid::from_dirent(kind, file.inode())
     }
 
+    fn sync(&mut self, _node: ArchiveNode, _data_only: bool) -> Result<(), u32> {
+        Ok(())
+    }
+
     fn stat(&self, ArchiveNode(file): ArchiveNode) -> Stat {
         file.stat()
     }

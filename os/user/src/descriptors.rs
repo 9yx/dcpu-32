@@ -3,7 +3,7 @@ use crate::{
     pipe::{End, Pipes},
     socket::{UnixAddress, SHUT_RD, SHUT_RDWR, SHUT_WR, SOMAXCONN}, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
-    O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
+    O_DSYNC, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_WRONLY,
 };
 use dcpu32_os_abi::MAX_TASKS;
 
@@ -368,7 +368,7 @@ impl Descriptors {
         files.file[index] = Some(FileDescription {
             node,
             offset: 0,
-            flags: flags & (O_ACCMODE | O_APPEND),
+            flags: flags & (O_ACCMODE | O_APPEND | O_DSYNC | O_SYNC),
             nonblocking: flags & O_NONBLOCK != 0,
             refs: 1,
         });

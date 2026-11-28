@@ -135,6 +135,10 @@ impl<D: BlockDevice> Tree for BootExports<'_, D> {
         visit!(self, node, setattr, request, writable)
     }
 
+    fn sync(&mut self, node: BootNode, data_only: bool) -> Result<(), u32> {
+        visit!(self, node, sync, data_only)
+    }
+
     fn close(&mut self, node: BootNode) {
         visit!(self, node, close)
     }

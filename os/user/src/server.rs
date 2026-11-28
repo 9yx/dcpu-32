@@ -614,6 +614,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
+            FSYNC if header == FSYNC && lo <= 1 && hi == 0 => self.fsync(fd, lo != 0).map(|()| 0),
             READ_BUFFER => self.read_buffer(caller, fd, hi as usize, false),
             READ_VECTOR if header == READ_VECTOR => self.read_buffer(caller, fd, hi as usize, true),
             PREAD_BUFFER if header == PREAD_BUFFER && fd as usize == PREAD_HEADER => {
@@ -1028,6 +1029,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.fs.resize(file.node, length)
     }
 
+    fn fsync(&mut self, fd: u32, data_only: bool) -> Result<(), u32> {
+        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+            return Err(EINVAL);
+        };
+        self.fs.sync(self.files.file(index).node, data_only)
+    }
+
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {
         let base = self.directory_at_fd(fd)?;
         if !base.search_authorized {
@@ -1260,6 +1268,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let (count, _) = self.fs.write(
             file.node, offset as u64, file.flags & !O_APPEND, &data[PWRITE_HEADER..],
         )?;
+        self.fs.finish_write(file.node, file.flags, count)?;
         Ok(count as u32)
     }
 
@@ -1312,10 +1321,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let result = match descriptor {
             OpenFile::Filesystem(index) => {
-                if !self.files.file(index).can_write() {
+                let file = *self.files.file(index);
+                if !file.can_write() {
                     return Err(EBADF);
                 }
-                Some(index)
+                Some((index, file))
             }
             OpenFile::Console(_, End::Write) if vector => {
                 if size != 0 && self.terminal.attrs.c_lflag & TOSTOP != 0 {
@@ -1326,13 +1336,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             _ if vector => return Err(EBADF),
             _ => return Err(crate::ENOTSUP),
         };
+        let mut offset = result.map_or(0, |(_, file)| file.offset);
         let mut done = 0;
         while done < size {
             let chunk = (size - done).min(capacity);
             let buffer = self.scratch.get_mut(..chunk).ok_or(ENOSYS)?;
             let count = (self.copy_input)(caller, buffer).and_then(|()| {
-                if let Some(index) = result {
-                    Self::write_file(self.fs, self.files.file(index), buffer)
+                if let Some((_, file)) = result {
+                    let (count, next) = self.fs.write(file.node, offset, file.flags, buffer)?;
+                    offset = next;
+                    Ok(count as u32)
                 } else {
                     for &byte in buffer.iter() {
                         put(byte);
@@ -1352,6 +1365,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 Err(errno) => return Err(errno),
             }
         }
+        if let Some((index, file)) = result {
+            self.fs.finish_write(file.node, file.flags, done)?;
+            self.files.file(index).offset = offset;
+        }
         Ok(done as u32)
     }
 
@@ -1360,6 +1377,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EBADF);
         }
         let (count, next) = fs.write(description.node, description.offset, description.flags, bytes)?;
+        fs.finish_write(description.node, description.flags, count)?;
         description.offset = next;
         Ok(count as u32)
     }

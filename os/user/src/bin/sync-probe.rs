@@ -1,0 +1,103 @@
+#![no_std]
+#![no_main]
+
+use dcpu32_guest::{Args, StartBlock};
+use dcpu32_user::{
+    close, dup, exit, fcntl, fdatasync, fork, fsync, lseek, open, open_mode, pipe, pwrite,
+    unlink, waitpid, write, writev, EBADF, F_GETFL, F_SETFL, O_APPEND, O_CREAT, O_DSYNC,
+    O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, SEEK_CUR,
+};
+
+const EINVAL: u32 = 22;
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
+    let args = unsafe { block.as_ref().and_then(|block| Args::from_start(block)) };
+    if let Some(mode) = args.as_ref().and_then(|args| args.get(1)) {
+        persistent(mode);
+    }
+    exit(run())
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    use core::fmt::Write;
+    struct Diagnostic;
+    impl Write for Diagnostic {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            write(2, text.as_bytes()).map(|_| ()).map_err(|_| core::fmt::Error)
+        }
+    }
+    let _ = writeln!(Diagnostic, "{info}");
+    exit(127)
+}
+
+fn run() -> i32 {
+    let path = b"/tmp/sync-test";
+    for flags in [O_SYNC, O_DSYNC, O_SYNC | O_DSYNC] {
+        let fd = open_mode(path, O_CREAT | O_RDWR | O_TRUNC | flags, 0o600).unwrap();
+        let alias = dup(fd).unwrap();
+        assert_eq!(fcntl(alias, F_GETFL, 0), Ok((O_RDWR | flags) as i32));
+        fcntl(alias, F_SETFL, O_APPEND | O_DSYNC | O_SYNC).unwrap();
+        assert_eq!(fcntl(fd, F_GETFL, 0), Ok((O_RDWR | O_APPEND | flags) as i32));
+
+        let child = fork().unwrap();
+        if child == 0 {
+            assert_eq!(fcntl(fd, F_GETFL, 0), Ok((O_RDWR | O_APPEND | flags) as i32));
+            assert_eq!(write(fd, b"child"), Ok(5));
+            exit(0);
+        }
+        assert_eq!(waitpid(child, 0), Ok((child, 0)));
+        assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(5));
+        assert_eq!(write(alias, &[b'b'; 512]), Ok(512));
+        assert_eq!(pwrite(fd, b"a", 0), Ok(1));
+        assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(517));
+        assert_eq!(writev(fd, &[&[b'c'; 4090], &[b'd'; 250]]), Ok(4340));
+        assert_eq!(fsync(alias), Ok(()));
+        assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(4857));
+
+        let reader = open(path, O_RDONLY).unwrap();
+        assert_eq!(fdatasync(reader), Ok(()));
+        for fd in [reader, alias, fd] {
+            close(fd).unwrap();
+        }
+        unlink(path).unwrap();
+    }
+    let (input, output) = pipe().unwrap();
+    assert_eq!(fsync(-1), Err(EBADF));
+    assert_eq!(fsync(input), Err(EINVAL));
+    assert_eq!(fdatasync(output), Err(EINVAL));
+    close(input).unwrap();
+    close(output).unwrap();
+    assert_eq!(write(1, b"sync ok\n"), Ok(8));
+    0
+}
+
+fn persistent(mode: &[u8]) -> ! {
+    let flags = match mode {
+        b"full" => O_SYNC | O_DSYNC,
+        b"data" => O_DSYNC,
+        b"plain" | b"fsync" | b"fdatasync" => 0,
+        _ => exit(2),
+    };
+    let fd = open_mode(b"/sync-check", O_CREAT | O_RDWR | flags, 0o600).unwrap();
+    let prefix = b"DCPU synchronous write payload\n";
+    if mode == b"full" {
+        let middle = [b'.'; 4300];
+        assert_eq!(writev(fd, &[prefix, &middle, b"end\n"]), Ok(prefix.len() + middle.len() + 4));
+    } else if mode == b"data" {
+        assert_eq!(pwrite(fd, prefix, 9), Ok(prefix.len()));
+    } else {
+        assert_eq!(write(fd, prefix), Ok(prefix.len()));
+        if mode == b"fsync" {
+            fsync(fd).unwrap();
+        } else if mode == b"fdatasync" {
+            fdatasync(fd).unwrap();
+        }
+    }
+    assert_eq!(write(1, b"write returned\n"), Ok(15));
+    // Hold the descriptor open while the host inspects its disk image.
+    loop {
+        let _ = dcpu32_user::signal::pause();
+    }
+}

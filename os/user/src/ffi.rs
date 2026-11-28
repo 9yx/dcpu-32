@@ -802,6 +802,16 @@ pub unsafe extern "C" fn fchownat(
 }
 
 #[no_mangle]
+pub extern "C" fn fsync(fd: c_int) -> c_int {
+    status_result(crate::fsync(fd))
+}
+
+#[no_mangle]
+pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    status_result(crate::fdatasync(fd))
+}
+
+#[no_mangle]
 pub extern "C" fn close(fd: c_int) -> c_int {
     match crate::close(fd) {
         Ok(()) => 0,
