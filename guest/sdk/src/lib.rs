@@ -74,7 +74,7 @@ pub struct Reply {
 ///
 /// # Safety
 /// All guest pointers passed to the service must satisfy its ABI.
-#[cfg(target_arch = "riscv32")]
+#[cfg(target_arch = "dcpu32")]
 #[inline]
 pub unsafe fn syscall(service: u32, endpoint: u32, words: [u32; 4]) -> Reply {
     unsafe extern "C" {
@@ -92,7 +92,7 @@ pub unsafe fn syscall(service: u32, endpoint: u32, words: [u32; 4]) -> Reply {
 }
 
 /// Services provided by examples/handler.s.
-#[cfg(target_arch = "riscv32")]
+#[cfg(target_arch = "dcpu32")]
 pub mod dev {
     /// Writes bytes synchronously; each service call consumes one byte.
     pub fn write(bytes: &[u8]) -> Result<(), i32> {
@@ -118,7 +118,7 @@ pub mod dev {
 
 /// Installs the ELF entry point and panic handler for the development supervisor.
 /// The user function has type `fn(&Args<'_>)`. Returning from it halts the guest.
-#[cfg(target_arch = "riscv32")]
+#[cfg(target_arch = "dcpu32")]
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {

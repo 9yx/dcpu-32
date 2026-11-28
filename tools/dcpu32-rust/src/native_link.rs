@@ -16,7 +16,11 @@
 //! The finished image is serialized and validated through
 //! `dcpu32::elf::{Segment, executable, Image, LoadOptions}`.
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+};
 
 use dcpu32::elf::{self, Image, LoadOptions, Segment};
 
@@ -46,14 +50,146 @@ const PF_R: u32 = 4;
 const PF_W: u32 = 2;
 const PF_X: u32 = 1;
 
-/// Link relocatable objects into a validated DCPU32-ELF1 executable.
-pub(crate) fn link(objects: &[Vec<u8>], entry: &str) -> Result<Vec<u8>, String> {
-    let mut parsed = Vec::new();
-    for (index, bytes) in objects.iter().enumerate() {
-        let object = Object::parse(bytes).map_err(|e| format!("object {index}: {e}"))?;
-        parsed.push(object);
+pub struct Input {
+    pub path: PathBuf,
+    pub whole_archive: bool,
+}
+
+impl Input {
+    pub fn file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            whole_archive: false,
+        }
     }
-    finish(&mut parsed, entry)
+}
+
+pub struct LinkOptions {
+    pub entry: String,
+    pub gc_sections: bool,
+    pub undefined: Vec<String>,
+    pub runtime: Option<PathBuf>,
+}
+
+impl Default for LinkOptions {
+    fn default() -> Self {
+        Self {
+            entry: "_start".into(),
+            gc_sections: false,
+            undefined: Vec::new(),
+            runtime: None,
+        }
+    }
+}
+
+struct Member {
+    object: Object,
+    eager: bool,
+}
+
+pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Result<(), String> {
+    let mut members = Vec::new();
+    for input in inputs {
+        let path = &input.path;
+        let file = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if file.starts_with(b"!<arch>\n") {
+            for (name, bytes) in
+                crate::archive::members(&file).map_err(|e| format!("{}: {e}", path.display()))?
+            {
+                let object =
+                    Object::parse(bytes).map_err(|e| format!("{}({name}): {e}", path.display()))?;
+                members.push(Member {
+                    object,
+                    eager: input.whole_archive,
+                });
+            }
+        } else {
+            let object = Object::parse(&file).map_err(|e| format!("{}: {e}", path.display()))?;
+            members.push(Member {
+                object,
+                eager: true,
+            });
+        }
+    }
+    if let Some(runtime) = &options.runtime {
+        let file = fs::read(runtime).map_err(|e| format!("{}: {e}", runtime.display()))?;
+        let mut object = Object::parse(&file).map_err(|e| format!("{}: {e}", runtime.display()))?;
+        // Application definitions and compiler_builtins take precedence over the
+        // syscall/memory fallback even if only one member of the runtime is needed.
+        for sym in &mut object.symbols {
+            if sym.bind == STB_GLOBAL && sym.shndx != SHN_UNDEF {
+                sym.bind = STB_WEAK;
+            }
+        }
+        members.push(Member {
+            object,
+            eager: false,
+        });
+    }
+    let mut objects = extract(members, options);
+    let mut signatures = HashSet::new();
+    for obj in &mut objects {
+        for (signature, indices) in &obj.groups {
+            if !signatures.insert(signature.as_str()) {
+                for &i in indices {
+                    obj.sections[i].live = false;
+                }
+            }
+        }
+    }
+    let definitions = resolve_globals(&objects)?;
+    collect_sections(&mut objects, options, &definitions)?;
+    let bytes = finish(&mut objects, &options.entry, &definitions)?;
+    fs::write(output, bytes).map_err(|e| format!("{}: {e}", output.display()))
+}
+
+fn extract(members: Vec<Member>, options: &LinkOptions) -> Vec<Object> {
+    // Like LLD, retain archive definitions for later references, including
+    // cycles across archives. Select members in deterministic input order.
+    let mut providers: HashMap<&str, usize> = HashMap::new();
+    for (i, member) in members.iter().enumerate().filter(|(_, m)| !m.eager) {
+        for sym in member.object.definitions() {
+            providers.entry(&sym.name).or_insert(i);
+        }
+    }
+    let mut loaded = vec![false; members.len()];
+    let mut defined = HashSet::new();
+    let mut needed = VecDeque::from([options.entry.as_str()]);
+    needed.extend(options.undefined.iter().map(String::as_str));
+    fn activate<'a>(
+        object: &'a Object,
+        needed: &mut VecDeque<&'a str>,
+        defined: &mut HashSet<&'a str>,
+    ) {
+        for sym in object.definitions() {
+            defined.insert(&sym.name);
+        }
+        needed.extend(
+            object
+                .symbols
+                .iter()
+                .filter(|s| s.bind == STB_GLOBAL && s.shndx == SHN_UNDEF)
+                .map(|s| s.name.as_str()),
+        );
+    }
+    for (i, _) in members.iter().enumerate().filter(|(_, m)| m.eager) {
+        activate(&members[i].object, &mut needed, &mut defined);
+        loaded[i] = true;
+    }
+    while let Some(name) = needed.pop_front() {
+        if !defined.contains(name) {
+            if let Some(&index) = providers.get(name) {
+                // Activating the provider also defines this exact name.
+                activate(&members[index].object, &mut needed, &mut defined);
+                loaded[index] = true;
+            }
+        }
+    }
+    members
+        .into_iter()
+        .zip(loaded)
+        .filter_map(|(m, selected)| selected.then_some(m.object))
+        .collect()
 }
 
 fn half(data: &[u8], at: usize) -> u16 {
@@ -121,9 +257,6 @@ fn classify(name: &str, flags: u32, ty: u32) -> Result<Kind, String> {
     if flags & (SHF_EXECINSTR | SHF_WRITE) == SHF_EXECINSTR | SHF_WRITE {
         return Err(format!("writable executable section {name}"));
     }
-    if flags & 0x200 != 0 {
-        return Err(format!("COMDAT section groups are unsupported: {name}"));
-    }
     if ty == SHT_NOBITS && flags & SHF_WRITE == 0 {
         return Err(format!("unsupported read-only NOBITS section {name}"));
     }
@@ -141,6 +274,9 @@ fn classify(name: &str, flags: u32, ty: u32) -> Result<Kind, String> {
 }
 
 struct Section {
+    live: bool,
+    retain: bool,
+    group: Option<usize>,
     addr: u32,
     name: String,
     kind: Kind,
@@ -167,6 +303,7 @@ struct Relocation {
 
 struct Object {
     sections: Vec<Section>,
+    groups: Vec<(String, Vec<usize>)>,
     /// Maps original ELF section index to index in `sections`, when allocatable.
     section_map: Vec<Option<usize>>,
     symbols: Vec<Symbol>,
@@ -174,6 +311,16 @@ struct Object {
 }
 
 impl Object {
+    fn defines(&self, sym: &Symbol) -> bool {
+        sym.bind != STB_LOCAL
+            && (sym.shndx == SHN_ABS
+                || self.section_map[sym.shndx as usize].is_some_and(|s| self.sections[s].live))
+    }
+
+    fn definitions(&self) -> impl Iterator<Item = &Symbol> {
+        self.symbols.iter().filter(|sym| self.defines(sym))
+    }
+
     fn parse(file: &[u8]) -> Result<Self, String> {
         let header = file.get(..52).ok_or("truncated ELF header")?;
         if &header[..9] != b"\x7fELF\x01\x01\x01\x00\x00" {
@@ -211,6 +358,7 @@ impl Object {
         let mut section_map = vec![None; shnum];
         let mut symtab = None;
         let mut rela_tables = Vec::new();
+        let mut group_tables = Vec::new();
         for index in 0..shnum {
             let [name, ty, flags, addr, offset, size, link, info, align, entsize] = raw(index);
             let name = c_string(names, name as usize, "section")?;
@@ -239,6 +387,9 @@ impl Object {
                     };
                     section_map[index] = Some(sections.len());
                     sections.push(Section {
+                        live: true,
+                        retain: flags & 0x200000 != 0,
+                        group: None,
                         kind: classify(&name, flags, ty)?,
                         size,
                         name,
@@ -261,6 +412,7 @@ impl Object {
                     }
                     rela_tables.push(index);
                 }
+                17 => group_tables.push(index), // SHT_GROUP
                 SHT_REL => return Err("REL relocations are unsupported; use RELA".into()),
                 _ if flags & SHF_ALLOC == 0 => {}
                 _ => {
@@ -327,6 +479,36 @@ impl Object {
             }
             symbols.push(symbol);
         }
+        let mut groups = Vec::new();
+        for index in group_tables {
+            let [_, _, _, _, offset, size, link, info, _, entsize] = raw(index);
+            if link as usize != symtab_index || size < 4 || size % 4 != 0 || entsize != 4 {
+                return Err("invalid ELF group table".into());
+            }
+            let data = region(file, offset, size)?;
+            if word(data, 0) != 1 {
+                return Err("unsupported ELF section group flags".into());
+            }
+            let signature = symbols
+                .get(info as usize)
+                .ok_or("invalid COMDAT signature")?
+                .name
+                .clone();
+            let mut items = Vec::new();
+            for member in data[4..].chunks_exact(4) {
+                let original = word(member, 0) as usize;
+                if let Some(section) = *section_map
+                    .get(original)
+                    .ok_or("invalid group section index")?
+                {
+                    if sections[section].group.replace(groups.len()).is_some() {
+                        return Err("section belongs to multiple groups".into());
+                    }
+                    items.push(section);
+                }
+            }
+            groups.push((signature, items));
+        }
         let mut relocations = Vec::new();
         for rela_index in rela_tables {
             let [name, _, _, _, offset, size, link, info, _, _] = raw(rela_index);
@@ -354,10 +536,103 @@ impl Object {
         Ok(Self {
             sections,
             section_map,
+            groups,
             symbols,
             relocations,
         })
     }
+}
+
+type Definitions = HashMap<String, (usize, usize)>;
+
+fn resolve_globals(objects: &[Object]) -> Result<Definitions, String> {
+    let mut defs = Definitions::new();
+    for (i, obj) in objects.iter().enumerate() {
+        for (j, sym) in obj
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| obj.defines(s))
+        {
+            if let Some(&(previous_obj, previous_sym)) = defs.get(&sym.name) {
+                if sym.bind == STB_WEAK {
+                    continue;
+                }
+                if objects[previous_obj].symbols[previous_sym].bind != STB_WEAK {
+                    return Err(format!("duplicate definition of {}", sym.name));
+                }
+            }
+            defs.insert(sym.name.clone(), (i, j));
+        }
+    }
+    Ok(defs)
+}
+
+/// Walk relocation edges from the entry, explicit -u roots and
+/// SHF_GNU_RETAIN sections. Rust emits one section per function.
+fn collect_sections(
+    objects: &mut [Object],
+    options: &LinkOptions,
+    defs: &Definitions,
+) -> Result<(), String> {
+    let section_of = |i: usize, s: &Symbol| {
+        if s.shndx == SHN_ABS {
+            return None;
+        }
+        objects[i].section_map[s.shndx as usize].map(|section| (i, section))
+    };
+    let mut queue = VecDeque::new();
+    for name in std::iter::once(&options.entry).chain(&options.undefined) {
+        let &(i, sym) = defs
+            .get(name.as_str())
+            .ok_or_else(|| format!("undefined root symbol {name}"))?;
+        queue.extend(section_of(i, &objects[i].symbols[sym]));
+    }
+    if !options.gc_sections {
+        return Ok(());
+    }
+    let mut visited: Vec<_> = objects
+        .iter()
+        .map(|o| vec![false; o.sections.len()])
+        .collect();
+    let mut edges = Vec::new();
+    for (i, obj) in objects.iter().enumerate() {
+        let mut by_section = vec![Vec::new(); obj.sections.len()];
+        for rel in &obj.relocations {
+            by_section[rel.target].push(rel.sym);
+        }
+        edges.push(by_section);
+        for (j, section) in obj.sections.iter().enumerate() {
+            if section.retain && section.live {
+                queue.push_back((i, j));
+            }
+        }
+    }
+    while let Some((i, j)) = queue.pop_front() {
+        let obj = &objects[i];
+        if std::mem::replace(&mut visited[i][j], true) || !obj.sections[j].live {
+            continue;
+        }
+        if let Some(group) = obj.sections[j].group {
+            queue.extend(obj.groups[group].1.iter().map(|&s| (i, s)));
+        }
+        for &index in &edges[i][j] {
+            let sym = &obj.symbols[index];
+            let target = if sym.bind == STB_LOCAL {
+                section_of(i, sym)
+            } else {
+                defs.get(sym.name.as_str())
+                    .and_then(|&(o, s)| section_of(o, &objects[o].symbols[s]))
+            };
+            queue.extend(target);
+        }
+    }
+    for (object, reached) in objects.iter_mut().zip(visited) {
+        for (sec, live) in object.sections.iter_mut().zip(reached) {
+            sec.live &= live;
+        }
+    }
+    Ok(())
 }
 
 struct Output {
@@ -391,7 +666,7 @@ fn patch(field: &mut [u8], kind: u32, value: u32, place: u32) -> Result<(), Stri
     Ok(())
 }
 
-fn finish(objects: &mut [Object], entry: &str) -> Result<Vec<u8>, String> {
+fn finish(objects: &mut [Object], entry: &str, defs: &Definitions) -> Result<Vec<u8>, String> {
     let mut cursor = BASE;
     let mut outputs = Vec::new();
     for flags in [PF_R | PF_X, PF_R, PF_R | PF_W] {
@@ -405,7 +680,7 @@ fn finish(objects: &mut [Object], entry: &str) -> Result<Vec<u8>, String> {
         // NOBITS occupies memory after the file-backed prefix of a PT_LOAD.
         for zero_fill in [false, true] {
             for sec in objects.iter_mut().flat_map(|o| &mut o.sections) {
-                if sec.kind.flags() != flags || (sec.kind == Kind::Bss) != zero_fill {
+                if !sec.live || sec.kind.flags() != flags || (sec.kind == Kind::Bss) != zero_fill {
                     continue;
                 }
                 let offset = align_up(output.size, sec.align)?;
@@ -429,7 +704,6 @@ fn finish(objects: &mut [Object], entry: &str) -> Result<Vec<u8>, String> {
 
     // Keep the winning global definition across objects. Locals are always
     // resolved against their own symbol table, including anonymous sections.
-    let mut globals = HashMap::<&str, (&Symbol, u32, bool)>::new();
     let address = |o: &Object, sym: &Symbol| -> Result<(u32, bool), String> {
         if sym.shndx == SHN_ABS {
             return Ok((sym.value, false));
@@ -437,6 +711,12 @@ fn finish(objects: &mut [Object], entry: &str) -> Result<Vec<u8>, String> {
         let i = o.section_map[sym.shndx as usize]
             .ok_or_else(|| format!("symbol {} has no loadable section", sym.name))?;
         let section = &o.sections[i];
+        if !section.live {
+            return Err(format!(
+                "symbol {} refers to discarded section {}",
+                sym.name, section.name
+            ));
+        }
         Ok((
             section
                 .addr
@@ -445,37 +725,27 @@ fn finish(objects: &mut [Object], entry: &str) -> Result<Vec<u8>, String> {
             section.kind == Kind::Text && sym.value < section.size,
         ))
     };
-    for object in objects.iter() {
-        for sym in &object.symbols {
-            if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF {
-                continue;
-            }
-            let (addr, executable) = address(object, sym)?;
-            if let Some((previous, _, _)) = globals.get(sym.name.as_str()) {
-                if sym.bind == STB_WEAK {
-                    continue;
-                }
-                if previous.bind != STB_WEAK {
-                    return Err(format!("duplicate definition of {}", sym.name));
-                }
-            }
-            globals.insert(&sym.name, (sym, addr, executable));
-        }
-    }
-    let &(_, start, executable) = globals
+    let &(entry_object, entry_symbol) = defs
         .get(entry)
         .ok_or_else(|| format!("undefined entry symbol {entry}"))?;
+    let (start, executable) = address(
+        &objects[entry_object],
+        &objects[entry_object].symbols[entry_symbol],
+    )?;
     if !executable {
         return Err(format!("entry {entry} is outside executable code"));
     }
 
     for object in objects.iter() {
         for reloc in &object.relocations {
+            if !object.sections[reloc.target].live {
+                continue;
+            }
             let sym = &object.symbols[reloc.sym];
             let addr = if sym.bind == STB_LOCAL {
                 address(object, sym)?.0
-            } else if let Some(&(_, addr, _)) = globals.get(sym.name.as_str()) {
-                addr
+            } else if let Some(&(o, s)) = defs.get(&sym.name) {
+                address(&objects[o], &objects[o].symbols[s])?.0
             } else if sym.bind == STB_WEAK {
                 0
             } else {
@@ -524,6 +794,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lazy_members_follow_transitive_references_including_backreferences() {
+        fn member(eager: bool, defined: &str, imports: &[(&str, u8)]) -> Member {
+            let symbol = |name: &str, bind, shndx| Symbol {
+                name: name.into(),
+                bind,
+                shndx,
+                value: 0,
+                size: 0,
+            };
+            let mut symbols = vec![symbol(defined, STB_GLOBAL, SHN_ABS)];
+            symbols.extend(
+                imports
+                    .iter()
+                    .map(|&(name, bind)| symbol(name, bind, SHN_UNDEF)),
+            );
+            Member {
+                eager,
+                object: Object {
+                    sections: vec![],
+                    groups: vec![],
+                    section_map: vec![None],
+                    symbols,
+                    relocations: vec![],
+                },
+            }
+        }
+        let inputs = vec![
+            member(
+                true,
+                "_start",
+                &[("core_fn", STB_GLOBAL), ("optional_hook", STB_WEAK)],
+            ),
+            member(false, "compiler_builtin", &[("core_fn", STB_GLOBAL)]),
+            member(false, "optional_hook", &[]),
+            member(false, "unrelated", &[("missing", STB_GLOBAL)]),
+            member(false, "core_fn", &[("compiler_builtin", STB_GLOBAL)]),
+        ];
+        let objects = extract(inputs, &LinkOptions::default());
+        let names: Vec<_> = objects
+            .iter()
+            .flat_map(Object::definitions)
+            .map(|sym| sym.name.as_str())
+            .collect();
+        assert_eq!(names, ["_start", "compiler_builtin", "core_fn"]);
+    }
+
+    #[test]
     fn signed_branches_use_next_pc_and_preserve_opcode() {
         for (kind, bits) in [(2, 26), (3, 18)] {
             let mut word = 0x9c00_0000u32.to_le_bytes();
@@ -537,9 +854,7 @@ mod tests {
     #[test]
     fn foreign_and_truncated_objects_are_rejected() {
         let executable = elf::executable(BASE, &[]).unwrap();
-        assert!(link(&[executable], "_start")
-            .unwrap_err()
-            .contains("ET_REL"));
-        assert!(link(&[vec![0; 16]], "_start").is_err());
+        assert!(Object::parse(&executable).err().unwrap().contains("ET_REL"));
+        assert!(Object::parse(&[0; 16]).is_err());
     }
 }

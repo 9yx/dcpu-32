@@ -1,4 +1,15 @@
 #![no_std]
+#![no_main]
+
+#[cfg(not(all(target_arch = "dcpu32", target_os = "none", target_pointer_width = "32",
+              target_endian = "little", target_has_atomic = "32")))]
+compile_error!("this guest requires the native DCPU32 Rust target");
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    unsafe extern "C" { fn abort() -> !; }
+    unsafe { abort() }
+}
 
 // Six word-sized arguments force the last two across the stack ABI.
 #[no_mangle]

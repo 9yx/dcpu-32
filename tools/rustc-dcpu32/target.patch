@@ -1,0 +1,264 @@
+--- a/compiler/rustc_span/src/symbol.rs
++++ b/compiler/rustc_span/src/symbol.rs
+@@ -788,6 +788,7 @@
+         custom_mir,
+         custom_test_frameworks,
+         d32,
++        dcpu32,
+         dead_code,
+         dead_code_pub_in_binary,
+         dealloc,
+--- a/compiler/rustc_target/src/asm/mod.rs
++++ b/compiler/rustc_target/src/asm/mod.rs
+@@ -281,7 +281,7 @@
+             Arch::M68k => Some(Self::M68k),
+             Arch::CSky => Some(Self::CSKY),
+             Arch::Xtensa => Some(Self::Xtensa),
+-            Arch::Other(_) => None,
++            Arch::Dcpu32 | Arch::Other(_) => None,
+         }
+     }
+ }
+--- /dev/null
++++ b/compiler/rustc_target/src/callconv/dcpu32.rs
+@@ -0,0 +1,38 @@
++use rustc_abi::TyAbiInterface;
++
++use crate::callconv::{ArgAbi, FnAbi};
++
++fn is_aggregate<'a, Ty, C>(cx: &C, arg: &ArgAbi<'a, Ty>) -> bool
++where
++    Ty: TyAbiInterface<'a, C> + Copy,
++{
++    let layout = arg.layout.peel_transparent_wrappers(cx);
++    // Even a one-field C structure uses an address. A transparent wrapper
++    // inherits its field's ABI, and a fieldless C enum is an integer.
++    layout.is_aggregate() || (layout.is_adt::<C>() && !layout.is_enum::<C>())
++}
++
++pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
++where
++    Ty: TyAbiInterface<'a, C> + Copy,
++{
++    if !fn_abi.ret.is_ignore() {
++        if is_aggregate(cx, &fn_abi.ret) {
++            fn_abi.ret.make_indirect();
++        } else {
++            fn_abi.ret.extend_integer_width_to(32);
++        }
++    }
++
++    for arg in fn_abi.args.iter_mut().filter(|arg| !arg.is_ignore()) {
++        if arg.layout.pass_indirectly_in_non_rustic_abis(cx) {
++            arg.make_indirect();
++        } else if is_aggregate(cx, arg) {
++            // LLVM's byval requests a caller-owned copy; DCPU32 passes its
++            // address in the next argument slot with the object's alignment.
++            arg.pass_by_stack_offset(None);
++        } else {
++            arg.extend_integer_width_to(32);
++        }
++    }
++}
+--- a/compiler/rustc_target/src/callconv/mod.rs
++++ b/compiler/rustc_target/src/callconv/mod.rs
+@@ -16,6 +16,7 @@
+ mod avr;
+ mod bpf;
+ mod csky;
++mod dcpu32;
+ mod hexagon;
+ mod loongarch;
+ mod m68k;
+@@ -781,6 +782,7 @@
+             Arch::LoongArch32 | Arch::LoongArch64 => loongarch::compute_abi_info(cx, self),
+             Arch::M68k => m68k::compute_abi_info(cx, self),
+             Arch::CSky => csky::compute_abi_info(cx, self),
++            Arch::Dcpu32 => dcpu32::compute_abi_info(cx, self),
+             Arch::Mips | Arch::Mips32r6 => mips::compute_abi_info(cx, self),
+             Arch::Mips64 | Arch::Mips64r6 => mips64::compute_abi_info(cx, self),
+             Arch::PowerPC => powerpc::compute_abi_info(cx, self),
+--- a/compiler/rustc_target/src/spec/mod.rs
++++ b/compiler/rustc_target/src/spec/mod.rs
+@@ -1537,6 +1537,8 @@
+     ("armv7a-nuttx-eabihf", armv7a_nuttx_eabihf),
+     ("thumbv7a-vex-v5", thumbv7a_vex_v5),
+ 
++    ("dcpu32-unknown-none-elf", dcpu32_unknown_none_elf),
++
+     ("msp430-none-elf", msp430_none_elf),
+ 
+     ("aarch64_be-unknown-hermit", aarch64_be_unknown_hermit),
+@@ -1762,6 +1764,7 @@
+         Avr = "avr",
+         Bpf = "bpf",
+         CSky = "csky",
++        Dcpu32 = "dcpu32",
+         Hexagon = "hexagon",
+         LoongArch32 = "loongarch32",
+         LoongArch64 = "loongarch64",
+@@ -1799,6 +1802,7 @@
+             Self::Avr => sym::avr,
+             Self::Bpf => sym::bpf,
+             Self::CSky => sym::csky,
++            Self::Dcpu32 => sym::dcpu32,
+             Self::Hexagon => sym::hexagon,
+             Self::LoongArch32 => sym::loongarch32,
+             Self::LoongArch64 => sym::loongarch64,
+@@ -1832,7 +1836,7 @@
+ 
+         match self {
+             AArch64 | RiscV32 | RiscV64 => true,
+-            AmdGpu | Arm | Arm64EC | Avr | Bpf | CSky | Hexagon | LoongArch32 | LoongArch64
++            AmdGpu | Arm | Arm64EC | Avr | Bpf | CSky | Dcpu32 | Hexagon | LoongArch32 | LoongArch64
+             | M68k | Mips | Mips32r6 | Mips64 | Mips64r6 | Msp430 | Nvptx64 | PowerPC
+             | PowerPC64 | S390x | Sparc | Sparc64 | SpirV | Wasm32 | Wasm64 | X86 | X86_64
+             | Xtensa | Other(_) => false,
+@@ -2116,7 +2120,7 @@
+             // - Check that calling c-variadic functions defined in Rust can be called from C.
+             // For most targets `tests/run-make/c-link-to-rust-va-list-fn` can be used here.
+             // For no_std targets a manual setup may be needed.
+-            Sparc | Avr | M68k | Msp430 => {
++            Sparc | Avr | Dcpu32 | M68k | Msp430 => {
+                 CVariadicStatus::Unstable { feature: sym::c_variadic_experimental_arch }
+             }
+ 
+@@ -3082,6 +3086,7 @@
+             Arch::CSky => (Architecture::Csky, None),
+             Arch::Arm64EC => (Architecture::Aarch64, Some(object::SubArchitecture::Arm64EC)),
+             Arch::AmdGpu
++            | Arch::Dcpu32
+             | Arch::Nvptx64
+             | Arch::SpirV
+             | Arch::Wasm32
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/dcpu32_unknown_none_elf.rs
+@@ -0,0 +1,30 @@
++use crate::spec::{
++    Arch, Cc, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target, TargetMetadata, TargetOptions,
++};
++
++pub(crate) fn target() -> Target {
++    Target {
++        llvm_target: "dcpu32-unknown-none-elf".into(),
++        metadata: TargetMetadata {
++            description: Some("DCPU-32 v1 bare metal and microkernel guests".into()),
++            tier: Some(3),
++            host_tools: Some(false),
++            std: Some(false),
++        },
++        pointer_width: 32,
++        data_layout: "e-m:e-p:32:32-i64:64-n32-S128".into(),
++        arch: Arch::Dcpu32,
++        options: TargetOptions {
++            cpu: "generic".into(),
++            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::No),
++            linker: Some("dcpu32-ld".into()),
++            max_atomic_width: Some(32),
++            atomic_cas: true,
++            panic_strategy: PanicStrategy::Abort,
++            relocation_model: RelocModel::Static,
++            emit_debug_gdb_scripts: false,
++            eh_frame_header: false,
++            ..Default::default()
++        },
++    }
++}
+--- a/compiler/rustc_target/src/target_features.rs
++++ b/compiler/rustc_target/src/target_features.rs
+@@ -1195,7 +1195,7 @@
+             Arch::M68k => M68K_FEATURES,
+             Arch::Avr => AVR_FEATURES,
+             Arch::Xtensa => XTENSA_FEATURES,
+-            Arch::AmdGpu | Arch::Msp430 | Arch::SpirV | Arch::Other(_) => &[],
++            Arch::AmdGpu | Arch::Dcpu32 | Arch::Msp430 | Arch::SpirV | Arch::Other(_) => &[],
+         }
+     }
+ 
+@@ -1231,7 +1231,7 @@
+             Arch::CSky => CSKY_FEATURES_FOR_CORRECT_FIXED_LENGTH_VECTOR_ABI,
+             // FIXME: for some tier3 targets, we are overly cautious and always give warnings
+             // when passing args in vector registers.
+-            Arch::Msp430 | Arch::SpirV | Arch::Xtensa | Arch::Other(_) => &[],
++            Arch::Dcpu32 | Arch::Msp430 | Arch::SpirV | Arch::Xtensa | Arch::Other(_) => &[],
+         }
+     }
+ 
+--- a/src/bootstrap/src/core/build_steps/compile.rs
++++ b/src/bootstrap/src/core/build_steps/compile.rs
+@@ -641,7 +641,7 @@
+ 
+     if builder.no_std(target) == Some(true) {
+         features += " compiler-builtins-mem";
+-        if !target.starts_with("bpf") {
++        if target.has_c_toolchain() && !target.starts_with("bpf") {
+             features.push_str(compiler_builtins_c_feature);
+         }
+ 
+--- a/src/bootstrap/src/core/builder/cargo.rs
++++ b/src/bootstrap/src/core/builder/cargo.rs
+@@ -435,7 +435,7 @@
+                     self.command.env("CC", cl).env("CXX", cl);
+                 }
+             }
+-        } else {
++        } else if target.has_c_toolchain() {
+             let ccache = builder.config.ccache.as_ref();
+             let ccacheify = |s: &Path| {
+                 let ccache = match ccache {
+--- a/src/bootstrap/src/core/config/target_selection.rs
++++ b/src/bootstrap/src/core/config/target_selection.rs
+@@ -72,6 +72,12 @@
+     // See src/bootstrap/synthetic_targets.rs
+     pub fn is_synthetic(&self) -> bool {
+         self.synthetic
++    }
++
++    /// The DCPU32 sysroot and compiler builtins are pure Rust. Its ELF linker
++    /// accepts object files directly, and cc-rs has no DCPU32 compiler driver.
++    pub fn has_c_toolchain(&self) -> bool {
++        &*self.triple != "dcpu32-unknown-none-elf"
+     }
+ 
+     pub fn is_msvc(&self) -> bool {
+--- a/src/bootstrap/src/core/sanity.rs
++++ b/src/bootstrap/src/core/sanity.rs
+@@ -35,7 +35,7 @@
+ /// Targets can be removed from this list during the usual release process bootstrap compiler bumps,
+ /// when the newly-bumped stage 0 compiler now knows about the formerly-missing targets.
+ const STAGE0_MISSING_TARGETS: &[&str] = &[
+-    // just a dummy comment so the list doesn't get onelined
++    "dcpu32-unknown-none-elf",
+ ];
+ 
+ /// Minimum version threshold for libstdc++ required when using prebuilt LLVM
+@@ -300,7 +300,7 @@
+             }
+         }
+ 
+-        if !skip_tools_checks {
++        if !skip_tools_checks && target.has_c_toolchain() {
+             cmd_finder.must_have(sess.cc(*target));
+             if let Some(ar) = sess.ar(*target) {
+                 cmd_finder.must_have(ar);
+--- a/src/bootstrap/src/core/session.rs
++++ b/src/bootstrap/src/core/session.rs
+@@ -1090,6 +1090,7 @@
+             Some(self.cxx[&target].path().into())
+         } else if !self.config.is_host_target(target)
+             && helpers::use_host_linker(target)
++            && target.has_c_toolchain()
+             && !target.is_msvc()
+         {
+             Some(self.cc(target))
+--- a/src/bootstrap/src/utils/cc_detect.rs
++++ b/src/bootstrap/src/utils/cc_detect.rs
+@@ -96,7 +96,7 @@
+         targets.insert(TargetSelection::from_user("wasm32-wasip2"));
+     }
+ 
+-    for target in targets {
++    for target in targets.into_iter().filter(TargetSelection::has_c_toolchain) {
+         fill_target_compiler(sess, target);
+     }
+ }

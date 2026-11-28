@@ -1,0 +1,151 @@
+use crate::{link_files, Input, LinkOptions};
+use std::{env, fs, path::PathBuf};
+
+// Rust's Unix response files use GNU quoting (backslash also quotes a newline).
+fn response_words(text: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut word = String::new();
+    let mut quoted = None;
+    let mut escaped = false;
+    let mut started = false;
+    for c in text.chars() {
+        if escaped {
+            word.push(c);
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+            started = true;
+        } else if quoted == Some(c) {
+            quoted = None;
+        } else if quoted.is_none() && (c == '\'' || c == '"') {
+            quoted = Some(c);
+            started = true;
+        } else if quoted.is_none() && c.is_whitespace() {
+            if started {
+                args.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else {
+            word.push(c);
+            started = true;
+        }
+    }
+    if escaped || quoted.is_some() {
+        return Err("unterminated quote or escape in response file".into());
+    }
+    if started {
+        args.push(word);
+    }
+    Ok(args)
+}
+
+fn expand(args: Vec<String>, depth: usize, out: &mut Vec<String>) -> Result<(), String> {
+    for arg in args {
+        if let Some(path) = arg.strip_prefix('@') {
+            if depth >= 16 {
+                return Err("nested linker response files exceed depth 16".into());
+            }
+            let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            expand(response_words(&text)?, depth + 1, out)?;
+        } else {
+            out.push(arg);
+        }
+    }
+    Ok(())
+}
+
+pub fn link_args(args: Vec<String>) -> Result<(), String> {
+    let mut expanded = Vec::new();
+    expand(args, 0, &mut expanded)?;
+    let mut args = expanded.into_iter();
+    let mut output = PathBuf::from("a.out");
+    let mut opts = LinkOptions::default();
+    let mut dirs = Vec::<PathBuf>::new();
+    let mut files = Vec::new();
+    let mut whole = false;
+    let mut groups = 0u32;
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("missing value after {arg}"))
+        };
+        match arg.as_str() {
+            "-o" | "--output" => output = value()?.into(),
+            "-e" | "--entry" => opts.entry = value()?,
+            "-u" | "--undefined" => opts.undefined.push(value()?),
+            "-L" | "--library-path" => dirs.push(value()?.into()),
+            "-l" | "--library" => files.push((value()?, true, whole)),
+            "--gc-sections" => opts.gc_sections = true,
+            "--no-gc-sections" => opts.gc_sections = false,
+            "--whole-archive" => whole = true,
+            "--no-whole-archive" => whole = false,
+            "--start-group" | "-(" => groups += 1,
+            "--end-group" | "-)" => {
+                groups = groups.checked_sub(1).ok_or("unmatched --end-group")?
+            }
+            "-flavor" if value()? == "gnu" => {}
+            "-z" => match value()?.as_str() {
+                // No dynamic loader, lazy bindings or executable stack in ELF1.
+                "noexecstack" | "norelro" | "now" | "text" => {}
+                other => return Err(format!("unsupported -z {other}")),
+            },
+            // GNU search/driver hints have no side effects for a static-only, stripped image.
+            "-Bstatic"
+            | "-Bdynamic"
+            | "-static"
+            | "--static"
+            | "--as-needed"
+            | "--no-as-needed"
+            | "--no-undefined"
+            | "--no-dynamic-linker"
+            | "--strip-debug"
+            | "--strip-all"
+            | "-s"
+            | "-S"
+            | "-O0"
+            | "-O1"
+            | "-O2"
+            | "-O3"
+            | "--build-id=none"
+            | "--fatal-warnings" => {}
+            _ if arg.starts_with("--entry=") => opts.entry = arg[8..].into(),
+            _ if arg.starts_with("--output=") => output = arg[9..].into(),
+            _ if arg.starts_with("--undefined=") => opts.undefined.push(arg[12..].to_owned()),
+            _ if arg.starts_with("-L") => dirs.push(arg[2..].into()),
+            _ if arg.starts_with("-l") => files.push((arg[2..].to_owned(), true, whole)),
+            _ if arg.starts_with('-') => return Err(format!("unsupported linker argument {arg}")),
+            _ => files.push((arg, false, whole)),
+        }
+    }
+    if groups != 0 {
+        return Err("unclosed --start-group".into());
+    }
+    let mut inputs = Vec::new();
+    for (name, library, whole) in files {
+        let path = if library {
+            let file = name
+                .strip_prefix(':')
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("lib{name}.a"));
+            dirs.iter()
+                .map(|d| d.join(&file))
+                .find(|p| p.is_file())
+                .ok_or_else(|| format!("static library {file} not found in -L paths"))?
+        } else {
+            name.into()
+        };
+        inputs.push(Input {
+            path,
+            whole_archive: whole,
+        });
+    }
+    opts.runtime = if let Some(path) = env::var_os("DCPU32_RUNTIME") {
+        Some(path.into())
+    } else {
+        let path = env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("dcpu32-runtime.o");
+        path.is_file().then_some(path)
+    };
+    link_files(&inputs, &opts, &output)
+}

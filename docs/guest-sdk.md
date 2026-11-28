@@ -4,13 +4,10 @@
 
 ## Собрать и запустить
 
-Хосту нужны LLVM 23.1.6, Cargo и Rust с установленной библиотекой `core` для frontend-профиля `riscv32im-unknown-none-elf`. Для управляемого rustup компилятора её устанавливает команда `rustup target add riscv32im-unknown-none-elf`. Проверенная версия гостевого компилятора — Rust 1.90.0. Драйвер вызывает `cargo` из PATH; `DCPU32_GUEST_CARGO` позволяет выбрать конкретный исполняемый файл Cargo. Выбранный Cargo должен находить соответствующий `rustc` с библиотекой указанной цели.
-
-Из корневого каталога проекта выполнить:
+Соберите проектный rustc со встроенной целью `dcpu32-unknown-none-elf` и её библиотекой `core`. Переменная `RUSTC` выбирает этот компилятор для Cargo. [Сборка toolchain](../tools/rustc-dcpu32/README.md)
 
 ```sh
-export LLVM_CONFIG=llvm-config-23
-make -C tools/llvm-dcpu32 -j4
+export RUSTC="$PWD/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"
 cargo build --release -p dcpu32 -p dcpu32-rust
 target/release/dcpu32-rust build --manifest-path guest/hello/Cargo.toml \
     --bin hello --output target/hello.elf --target-dir target/guest-build
@@ -19,7 +16,7 @@ target/release/dcpu32 run target/hello-handler.bin 3000000 \
     --user target/hello.elf --arg --upper --arg alpha --arg beta
 ```
 
-В UART поступают байты `hello: ALPHA BETA\n`. Без `--arg --upper` ответ равен `hello: alpha beta\n`. Без дополнительных аргументов программа печатает `hello:\n`. Путь к ELF передаётся в `argv[0]`. В `--manifest-path` указывается манифест **пакета с бинарником**, здесь `guest/hello/Cargo.toml`. Cargo собирает приложение и зависимости в LLVM bitcode. Драйвер генерирует машинный код через `llc -march=dcpu32` и компонует статический DCPU32-ELF1.
+В UART поступают байты `hello: ALPHA BETA\n`. Без `--arg --upper` ответ равен `hello: alpha beta\n`. Без дополнительных аргументов программа печатает `hello:\n`. Путь к ELF передаётся в `argv[0]`. В `--manifest-path` указывается манифест **пакета с бинарником**, здесь `guest/hello/Cargo.toml`. Cargo передаёт rustc цель `dcpu32-unknown-none-elf`. Нативный backend и линкер `dcpu32-ld` формируют исполняемый DCPU32-ELF1.
 
 ## Своё приложение
 

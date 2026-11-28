@@ -99,3 +99,13 @@ strlen:
 .Llen:
     SUB A, B, A
     RET
+
+; LLVM lowers a fatal trap to abort. Use a reserved opcode so the kernel
+; receives IllegalInstruction independently of its system-call numbering.
+.section .text.abort,"ax",@progbits
+.globl abort
+.type abort,@function
+abort:
+    .long 0xffffffff
+    JMP abort
+.size abort, .-abort

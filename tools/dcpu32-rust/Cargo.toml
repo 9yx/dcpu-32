@@ -2,6 +2,7 @@
 license.workspace = true
 name = "dcpu32-rust"
 version = "0.1.0"
+default-run = "dcpu32-rust"
 edition = "2021"
 rust-version = "1.89"
 description = "Ahead-of-time Rust application builder for DCPU32-ELF1"

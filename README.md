@@ -31,12 +31,10 @@ target/release/dcpu32 run /tmp/handler.dcpu 100 --user /tmp/argv.elf --arg Q
 
 ### Приложение на Rust
 
-Для гостевых приложений используется стабильный Rust с компонентом `riscv32im-unknown-none-elf`. Cargo объединяет приложение и зависимости в LLVM bitcode, а backend LLVM 23.1.6 генерирует инструкции DCPU-32. Эмулятор загружает готовый статический ELF с инструкциями DCPU-32.
+Гостевые приложения собирает rustc со встроенной целью `dcpu32-unknown-none-elf`. Сначала соберите [компилятор и гостевую библиотеку core](tools/rustc-dcpu32/README.md).
 
 ```sh
-rustup target add riscv32im-unknown-none-elf
-export LLVM_CONFIG=llvm-config-23
-make -C tools/llvm-dcpu32 -j4
+export RUSTC="$PWD/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"
 cargo build --release --workspace --locked
 target/release/dcpu32-rust build --manifest-path guest/hello/Cargo.toml --bin hello --output /tmp/hello.elf
 target/release/dcpu32 asm examples/handler.s /tmp/handler.dcpu

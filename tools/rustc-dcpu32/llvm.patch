@@ -1,0 +1,120 @@
+--- a/compiler/rustc_codegen_llvm/src/llvm_util.rs
++++ b/compiler/rustc_codegen_llvm/src/llvm_util.rs
+@@ -1,8 +1,8 @@
+ use std::collections::VecDeque;
+ use std::ffi::{CStr, CString};
+ use std::fmt::Write;
+-use std::path::Path;
+-use std::sync::Once;
++use std::path::{Path, PathBuf};
++use std::sync::{Once, OnceLock};
+ use std::{ptr, slice, str};
+ 
+ use libc::c_int;
+@@ -38,6 +38,40 @@
+             configure_llvm(sess);
+         });
+     }
++    if sess.target.llvm_target.as_ref() == "dcpu32-unknown-none-elf" {
++        load_dcpu32_backend(sess);
++    }
++}
++
++fn load_dcpu32_backend(sess: &EarlySession) {
++    // LLVM keeps pointers to the plugin's target, MC classes and passes
++    // for the lifetime of the process, including subsequent rustc sessions.
++    static BACKEND: OnceLock<libloading::Library> = OnceLock::new();
++    BACKEND.get_or_init(|| {
++        let (major, minor, patch) = get_version();
++        if (major, minor, patch) != (23, 1, 6) {
++            sess.dcx().fatal(format!("DCPU32 requires LLVM 23.1.6, found {major}.{minor}.{patch}"));
++        }
++        // This is a compiler component, so --sysroot for a guest library
++        // must not redirect loading of executable code into the compiler.
++        let path = match std::env::var_os("DCPU32_LLVM_PLUGIN") {
++            Some(path) => {
++                let path = PathBuf::from(path);
++                if !path.is_absolute() {
++                    sess.dcx().fatal("DCPU32_LLVM_PLUGIN must be an absolute path");
++                }
++                path
++            }
++            None => {
++                sess.opts.sysroot.default.join("lib").join(libloading::library_filename("DCPU32"))
++            }
++        };
++        // SAFETY: load the trusted backend installed alongside this compiler
++        // (or explicitly selected by the operator) before any codegen workers.
++        unsafe { libloading::Library::new(&path) }.unwrap_or_else(|err| {
++            sess.dcx().fatal(format!("could not load DCPU32 backend {}: {err}", path.display()))
++        })
++    });
+ }
+ 
+ fn require_inited() {
+@@ -396,6 +430,8 @@
+     let (major, _, _) = version;
+ 
+     cfg.has_reliable_f16 = match (target_arch, target_os) {
++        // The DCPU32 soft-float ABI provides binary32 and binary64.
++        (Arch::Dcpu32, _) => false,
+         // Unsupported <https://github.com/llvm/llvm-project/issues/94434> (fixed in llvm22)
+         (Arch::Arm64EC, _) if major < 22 => false,
+         // MinGW ABI bugs <https://gcc.gnu.org/bugzilla/show_bug.cgi?id=115054> resolved in GCC 16
+@@ -433,6 +469,8 @@
+     };
+ 
+     cfg.has_reliable_f128 = match (target_arch, target_os) {
++        // The DCPU32 soft-float ABI provides binary32 and binary64.
++        (Arch::Dcpu32, _) => false,
+         // Unsupported https://github.com/llvm/llvm-project/issues/121122
+         (Arch::AmdGpu, _) => false,
+         (Arch::Arm64EC, _) if major < 23 => false, // (fixed in llvm23)
+--- a/compiler/rustc_codegen_llvm/src/va_arg.rs
++++ b/compiler/rustc_codegen_llvm/src/va_arg.rs
+@@ -1280,10 +1280,10 @@
+         Arch::Bpf => bug!("bpf does not support c-variadic functions"),
+         Arch::SpirV => bug!("spirv does not support c-variadic functions"),
+ 
+-        Arch::Avr | Arch::M68k | Arch::Msp430 => {
++        Arch::Avr | Arch::Dcpu32 | Arch::M68k | Arch::Msp430 => {
+             std::assert_matches!(stability, CVariadicStatus::Unstable { .. });
+ 
+-            // Clang uses the LLVM implementation for these architectures.
++            // These architectures use the LLVM implementation of va_arg.
+             bx.va_arg(addr.immediate(), layout.llvm_type(bx.cx))
+         }
+ 
+--- a/compiler/rustc_llvm/llvm-wrapper/PassWrapper.cpp
++++ b/compiler/rustc_llvm/llvm-wrapper/PassWrapper.cpp
+@@ -89,12 +89,20 @@
+   timeTraceProfilerCleanup();
+ }
+ 
++// LLVM has no builtin ArchType for the out-of-tree DCPU32 target. Resolve
++// only its exact triple by the target's registered name, like llc -march.
++static const Target *lookupRustTarget(Triple &Trip, std::string &Error) {
++  if (Trip.str() == "dcpu32-unknown-none-elf")
++    return TargetRegistry::lookupTarget("dcpu32", Trip, Error);
++  return TargetRegistry::lookupTarget(Trip, Error);
++}
++
+ extern "C" MCSubtargetInfo *
+ LLVMRustCreateMCSubtargetInfo(const char *TripleStr, const char *CPU,
+                               const char *Features) {
+   std::string Error;
+   auto Trip = Triple(Triple::normalize(TripleStr));
+-  const llvm::Target *TheTarget = TargetRegistry::lookupTarget(Trip, Error);
++  const llvm::Target *TheTarget = lookupRustTarget(Trip, Error);
+   if (TheTarget == nullptr) {
+     LLVMRustSetLastError(Error.c_str());
+     return nullptr;
+@@ -372,7 +380,7 @@
+ 
+   std::string Error;
+   auto Trip = Triple(Triple::normalize(TripleStr));
+-  const llvm::Target *TheTarget = TargetRegistry::lookupTarget(Trip, Error);
++  const llvm::Target *TheTarget = lookupRustTarget(Trip, Error);
+   if (TheTarget == nullptr) {
+     LLVMRustSetLastError(Error.c_str());
+     return nullptr;

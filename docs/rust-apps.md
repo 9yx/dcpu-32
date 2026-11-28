@@ -1,14 +1,16 @@
 # Компиляция Rust для DCPU-32
 
-Команда `dcpu32-rust build --manifest-path APP/Cargo.toml --bin NAME --output APP.elf` собирает статическое приложение из Cargo-пакета. Гостевой SDK предоставляет точку входа, аргументы процесса и системные вызовы. [Первый запуск и пример Cargo-пакета](guest-sdk.md)
+Проектный rustc 1.100.0 распознаёт `dcpu32-unknown-none-elf` по имени. Приложения используют `#![no_std]`, `core` и при наличии аллокатора `alloc`, собранные для DCPU-32. Условие `#[cfg(target_arch = "dcpu32")]` действует и в приложении, и в его зависимостях. [Сборка компилятора и sysroot](../tools/rustc-dcpu32/README.md)
 
-1. Cargo и rustc собирают приложение вместе с его Rust-зависимостями и библиотекой `core`. Драйвер включает полный LTO и просит LLD выдать LLVM bitcode. Компонент Rust `riscv32im-unknown-none-elf` задаёт 32-битные типы и frontend-профиль. Во время условной компиляции `target_arch` имеет значение `riscv32`.
-2. `llc` из LLVM 23.1.6 загружает `libDCPU32.so`, распределяет регистры согласно ABI DCPU-32 и выпускает объект DCPU-32. `llvm-mc` собирает нативные процедуры работы с памятью и шлюз `SYS`. [Backend и его ограничения](llvm.md)
-3. Статический линкер разрешает ссылки между объектами, проверяет права сегментов и записывает исполняемый DCPU32-ELF1. Загрузчик запускает его в пользовательском режиме с указателем на стартовый блок в A. [ABI процесса](abi.md)
+```sh
+export RUSTC="$PWD/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"
+cargo build --release --target dcpu32-unknown-none-elf \
+    --manifest-path guest/hello/Cargo.toml --bin hello --target-dir target/guest
+```
 
-`--target-dir DIR` задаёт каталог артефактов Cargo. Файл `DIR/riscv32im-unknown-none-elf/release/NAME` содержит связанный bitcode; для эмулятора используйте файл из `--output`. Переменная `DCPU32_GUEST_CARGO` задаёт гостевой Cargo, `RUSTC` — совместимый с ним компилятор, `LLVM_CONFIG` — путь к llvm-config версии 23.1.6, `DCPU32_PLUGIN` — путь к собранному модулю LLVM.
+Исполняемый файл находится в `target/guest/dcpu32-unknown-none-elf/release/hello`. Чтобы получить копию по указанному пути, используйте `dcpu32-rust build --manifest-path APP/Cargo.toml --bin NAME --output APP.elf`. Rustc генерирует нативный код через LLVM 23.1.6, а `dcpu32-ld` разрешает ссылки между приложением, библиотеками и runtime. Статический ELF загружается в пользовательском режиме. [Соглашения ABI](abi.md) · [Пример с выводом и аргументами](guest-sdk.md)
 
-Для переносимых приложений используйте `no_std`, Rust-зависимости для bare metal и системные вызовы SDK. Для `alloc` требуется распределитель гостевой памяти. Службы процессов, файловой системы и сети предоставляет гостевая ОС. Соглашение между Rust и отдельно собранной процедурой задавайте по ABI DCPU-32.
+Хостовые build-скрипты и proc-macro Cargo исполняются на машине разработчика. Для прикладных файлов, процессов и сети нужны службы гостевой ОС. Базовый гостевой SDK предоставляет стартовый блок и системные вызовы демонстрационного ядра.
 
 ```sh
 make -C tools/llvm-dcpu32 check
