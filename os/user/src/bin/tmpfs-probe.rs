@@ -771,6 +771,75 @@ fn check_file_times(root: i32) {
     close(file).unwrap();
 }
 
+fn check_automatic_file_times(root: i32) {
+    use dcpu32_user::{
+        fchmod, lstat, pread, pwrite, readlink, symlinkat,
+        stat::Timespec, time::{clock_settime, CLOCK_REALTIME},
+    };
+    let clock = |second: i64| {
+        let now = Timespec::new(1_701_000_000 + second, 0);
+        clock_settime(CLOCK_REALTIME, now).unwrap();
+        now
+    };
+    let times = |info: dcpu32_user::stat::Stat| [info.st_atim, info.st_mtim, info.st_ctim];
+    let created = clock(1);
+    mkdirat(root, b"automatic", 0o755).unwrap();
+    let dir = openat(root, b"automatic", O_RDONLY | O_DIRECTORY, 0).unwrap();
+    assert_eq!(times(fstat(dir).unwrap()), [created; 3]);
+    let file = openat(dir, b"data", O_CREAT | O_RDWR | O_EXCL, 0o640).unwrap();
+    assert_eq!(times(fstat(file).unwrap()), [created; 3]);
+
+    let written = clock(2);
+    assert_eq!(pwrite(file, b"x", 0), Ok(1));
+    assert_eq!(times(fstat(file).unwrap()), [created, written, written]);
+
+    let accessed = clock(3);
+    assert_eq!(pread(file, &mut [], 0), Ok(0));
+    assert_eq!(write(file, b""), Ok(0));
+    assert_eq!(pwrite(file, b"x", 65_536), Err(EFBIG));
+    assert_eq!(times(fstat(file).unwrap()), [created, written, written]);
+    assert_eq!(pread(file, &mut [0], 4), Ok(0));
+    assert_eq!(times(fstat(file).unwrap()), [accessed, written, written]);
+
+    let changed = clock(4);
+    fchmod(file, 0o600).unwrap();
+    assert_eq!(times(fstat(file).unwrap()), [accessed, written, changed]);
+    let truncated = clock(5);
+    ftruncate(file, 1).unwrap();
+    assert_eq!(times(fstat(file).unwrap()), [accessed, truncated, truncated]);
+    let opened = clock(6);
+    close(openat(dir, b"data", O_WRONLY | O_TRUNC, 0).unwrap()).unwrap();
+    assert_eq!(times(fstat(file).unwrap()), [accessed, opened, opened]);
+
+    let linked = clock(7);
+    linkat(dir, b"data", dir, b"alias", 0).unwrap();
+    assert_eq!(times(fstat(dir).unwrap()), [created, linked, linked]);
+    assert_eq!(times(fstat(file).unwrap()), [accessed, opened, linked]);
+    let renamed = clock(8);
+    renameat(dir, b"alias", root, b"automatic-alias").unwrap();
+    assert_eq!(times(fstat(dir).unwrap()), [created, renamed, renamed]);
+    assert_eq!(fstat(root).unwrap().st_mtim, renamed);
+    let unlinked = clock(9);
+    unlinkat(root, b"automatic-alias", 0).unwrap();
+    assert_eq!(fstat(file).unwrap().st_ctim, unlinked);
+    assert_eq!(fstat(root).unwrap().st_mtim, unlinked);
+
+    let link_created = clock(10);
+    symlinkat(b"data", dir, b"sym").unwrap();
+    assert_eq!(times(lstat(b"automatic/sym").unwrap()), [link_created; 3]);
+    let dir_read = clock(11);
+    assert!(read_dir(dir, &mut [DirEntry::EMPTY], 0).unwrap() > 0);
+    assert_eq!(times(fstat(dir).unwrap()), [dir_read, link_created, link_created]);
+    assert_eq!(readlink(b"automatic/sym", &mut [0; 8]), Ok(4));
+    assert_eq!(times(lstat(b"automatic/sym").unwrap()), [dir_read, link_created, link_created]);
+
+    unlinkat(dir, b"sym", 0).unwrap();
+    unlinkat(dir, b"data", 0).unwrap();
+    close(file).unwrap();
+    close(dir).unwrap();
+    unlinkat(root, b"automatic", AT_REMOVEDIR).unwrap();
+}
+
 fn run() -> i32 {
     const WRITE_FILE_BUFFER: u32 = 32;
     check_mount();
@@ -778,6 +847,7 @@ fn run() -> i32 {
     assert_eq!(fchdir(dir), Ok(()));
     assert_eq!(getcwd(&mut [0; 5]).unwrap(), b"/tmp");
     check_file_times(dir);
+    check_automatic_file_times(dir);
     check_at(dir);
     check_symlinks(dir);
     check_permissions(dir);

@@ -141,7 +141,7 @@ impl Tree for TmpExport<'_> {
         if self.fs.stat(node).st_size as u64 > output.len() as u64 {
             return Err(EOVERFLOW);
         }
-        Ok(self.fs.read(node, 0, output))
+        self.fs.read(node, 0, output)
     }
 
     fn open(&mut self, ExportNode(node): ExportNode, flags: u32) -> Result<(), u32> {
@@ -157,7 +157,7 @@ impl Tree for TmpExport<'_> {
         }
         self.subject.permits(self.fs.access(node), rights)?;
         if flags & O_TRUNC != 0 {
-            self.fs.resize(node, 0)?;
+            self.fs.resize(node, 0, self.fs.now()?)?;
         }
         Ok(())
     }
@@ -256,8 +256,7 @@ impl Tree for TmpExport<'_> {
         {
             return Err(EPERM);
         }
-        let now = if set_times || request.ctime { Some(self.fs.now()?) } else { None };
-        if let Some(size) = request.size {
+        if request.size.is_some() {
             if access.mode & S_IFMT != S_IFREG {
                 return Err(EINVAL);
             }
@@ -266,16 +265,22 @@ impl Tree for TmpExport<'_> {
                 Some(false) => return Err(EBADF),
                 None => self.subject.permits(access, WRITE)?,
             }
+        }
+        if !set_times && !request.ctime && owners.is_none() && mode.is_none() && request.size.is_none() {
+            return Ok(());
+        }
+        let now = self.fs.now()?;
+        if let Some(size) = request.size {
             // A size failure must precede ownership or permission changes.
-            self.fs.resize(node, size)?;
+            self.fs.resize(node, size, now)?;
         }
         if let Some((uid, gid)) = owners {
-            self.fs.chown(node, uid, gid);
+            self.fs.chown(node, uid, gid, now);
         }
         if let Some(mode) = mode {
-            self.fs.chmod(node, mode);
+            self.fs.chmod(node, mode, now);
         }
-        if let Some(now) = now {
+        if set_times || request.ctime {
             self.fs.apply_times(node, request.times, now);
         }
         Ok(())
@@ -292,7 +297,7 @@ impl Tree for TmpExport<'_> {
         if node.is_directory() {
             return Err(EISDIR);
         }
-        Ok(self.fs.read(node, offset, output))
+        self.fs.read(node, offset, output)
     }
 
     fn write(&mut self, ExportNode(node): ExportNode, offset: u64, input: &[u8]) -> Result<usize, u32> {

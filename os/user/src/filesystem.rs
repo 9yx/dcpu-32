@@ -102,16 +102,18 @@ impl TemporaryPort for TmpFs<'_> {
     fn is_symlink(&mut self, node: TmpNode) -> bool { TmpFs::is_symlink(self, node) }
 
     fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32> {
-        if TmpFs::is_symlink(self, node) { Ok(TmpFs::read(self, node, 0, output)) } else { Err(EINVAL) }
+        if TmpFs::is_symlink(self, node) { TmpFs::read(self, node, 0, output) } else { Err(EINVAL) }
     }
 
     fn chmod(&mut self, node: TmpNode, mode: u32) -> Result<(), u32> {
-        TmpFs::chmod(self, node, mode);
+        let now = self.now()?;
+        TmpFs::chmod(self, node, mode, now);
         Ok(())
     }
 
     fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) -> Result<(), u32> {
-        TmpFs::chown(self, node, uid, gid);
+        let now = self.now()?;
+        TmpFs::chown(self, node, uid, gid, now);
         Ok(())
     }
 
@@ -121,10 +123,13 @@ impl TemporaryPort for TmpFs<'_> {
         Ok(())
     }
 
-    fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32> { TmpFs::resize(self, node, length) }
+    fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32> {
+        let now = self.now()?;
+        TmpFs::resize(self, node, length, now)
+    }
 
     fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
-        Ok(TmpFs::read(self, node, offset, output))
+        TmpFs::read(self, node, offset, output)
     }
 
     fn write(&mut self, node: TmpNode, offset: u64, input: &[u8], append: bool) -> Result<(usize, u64), u32> {
