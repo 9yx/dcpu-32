@@ -1,0 +1,83 @@
+//! Replace the current guest process with a non-built-in utility.
+use dcpu32_user::{execvp, ENOENT, ENOTDIR};
+use dcpu32_user::signal::{sigaction, SigAction, SIGTTIN, SIGTTOU};
+use super::{diagnostic, Flow, Shell, DEFAULT_PATH, MAX_ARGS, NAME};
+
+const TERMINAL_SIGNALS: [i32; 2] = [SIGTTIN, SIGTTOU];
+
+impl Shell<'_> {
+    #[inline(never)]
+    pub(super) fn replace_utility<'a>(&self, utility: &'a [u8], args: impl Iterator<Item = &'a [u8]>) -> u8 {
+        let mut argv = [&b""[..]; MAX_ARGS];
+        let mut len = 1;
+        argv[0] = utility;
+        for argument in args {
+            let Some(slot) = argv.get_mut(len) else { return 126; };
+            *slot = argument;
+            len += 1;
+        }
+        let mut environment = [&b""[..]; 128];
+        let mut count = 0;
+        let view = self.variables.view();
+        for entry in view.environment() {
+            let Some(slot) = environment.get_mut(count) else { return 126; };
+            *slot = entry;
+            count += 1;
+        }
+        let path = view.value(b"PATH").unwrap_or(&DEFAULT_PATH[5..]);
+        match execvp(utility, Some(path), &argv[..len], &environment[..count]) {
+            Err(ENOENT | ENOTDIR) => 127,
+            Err(_) => 126,
+            Ok(never) => match never {},
+        }
+    }
+
+    pub(super) fn exec_builtin<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, interactive: bool) -> Flow {
+        let mut args = args.peekable();
+        let explicit_operand = args.next_if_eq(&b"--".as_slice()).is_some();
+        let Some(utility) = args.next() else {
+            self.status = 0;
+            return Flow::Continue;
+        };
+        if !explicit_operand && utility.len() > 1 && utility.starts_with(b"-") {
+            diagnostic(b"exec", utility, b"invalid option");
+            self.status = 2;
+        } else {
+            self.status = self.exec_from_shell(utility, args, interactive);
+            report_failure(utility, self.status);
+        }
+        if interactive { Flow::Continue } else { Flow::Exit }
+    }
+
+    #[inline(never)]
+    fn exec_from_shell<'a>(&self, utility: &'a [u8], args: impl Iterator<Item = &'a [u8]>, interactive: bool) -> u8 {
+        if !interactive || self.terminal.is_none() {
+            return self.replace_utility(utility, args);
+        }
+        // A successful replacement keeps ignored dispositions. Undo the
+        // shell's internal job-control ignores before replacing its image.
+        let mut previous = [None; TERMINAL_SIGNALS.len()];
+        for (slot, signal) in previous.iter_mut().zip(TERMINAL_SIGNALS) {
+            let Ok(action) = sigaction(signal, Some(SigAction::DEFAULT)) else {
+                restore_signals(previous);
+                return 126;
+            };
+            *slot = Some(action);
+        }
+        let status = self.replace_utility(utility, args);
+        restore_signals(previous);
+        status
+    }
+}
+
+fn restore_signals(previous: [Option<SigAction>; TERMINAL_SIGNALS.len()]) {
+    for (signal, action) in TERMINAL_SIGNALS.into_iter().zip(previous) {
+        if let Some(action) = action {
+            let _ = sigaction(signal, Some(action));
+        }
+    }
+}
+
+pub(super) fn report_failure(utility: &[u8], status: u8) {
+    diagnostic(NAME, utility, if status == 127 { b"not found" } else { b"cannot execute" });
+}

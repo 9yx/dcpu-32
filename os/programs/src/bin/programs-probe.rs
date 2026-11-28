@@ -56,6 +56,30 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         return 0;
     }
+    if option == Some(b"--exec-state") {
+        use dcpu32_user::{
+            fcntl, getcwd, getpid, signal::{sigaction, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU},
+            EBADF, F_GETFD,
+        };
+        let mut args = start.operands().skip(1);
+        let expected: u32 = core::str::from_utf8(args.next().unwrap()).unwrap().parse().unwrap();
+        assert_eq!(getpid(), Ok(expected));
+        assert!(args.eq([b"two words".as_slice(), b""]));
+        assert_eq!(getcwd(&mut [0; 32]), Ok(b"/tools".as_slice()));
+        assert!(start.environment().any(|entry| entry == b"SENT=passed"));
+        assert!(start.environment().any(|entry| entry == b"OVER=prefix"));
+        assert!(!start.environment().any(|entry| entry.starts_with(b"LOCAL=")));
+        assert_eq!(fcntl(3, F_GETFD, 0), Ok(0));
+        assert_eq!(fcntl(10, F_GETFD, 0), Err(EBADF));
+        let mut data = [0; 32];
+        let count = read(3, &mut data).unwrap();
+        assert_eq!(&data[..count], b"guest input\n");
+        for signal in [SIGINT, SIGTSTP, SIGTTIN, SIGTTOU] {
+            assert!(sigaction(signal, None).unwrap().is_default());
+        }
+        write_all(1, b"exec state preserved\n").unwrap();
+        return 31;
+    }
     if option == Some(b"--cwd-environment") {
         for entry in start.environment() {
             if entry.starts_with(b"PWD=") || entry.starts_with(b"OLDPWD=") {

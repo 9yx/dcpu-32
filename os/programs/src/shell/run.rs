@@ -2,6 +2,7 @@
 mod substitution;
 mod source;
 mod functions;
+mod exec;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{accounts, directory, pathname};
 use super::foreground::{self, Launch, Terminal};
@@ -13,8 +14,8 @@ use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems,
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
-    close, dup2, execvp, exit, fork, getcwd, getpid, pipe, tcgetattr, waitpid,
-    CWD_MAX, EINTR, ENOENT, ENOTDIR,
+    close, dup2, exit, fork, getcwd, getpid, pipe, tcgetattr, waitpid,
+    CWD_MAX, EINTR,
 };
 
 const MAX_ENTRY_ARGS: usize = 128;
@@ -674,24 +675,23 @@ impl Shell<'_> {
             let assignments = pipeline.assignments(0, line);
             let has_assignments = assignments.len() != 0;
             if compound.is_some() || function.is_some() || builtin.is_some() || (command.is_none() && has_assignments) {
+                let keep_redirects = builtin == Some(b"exec");
                 let mut saved = SavedDescriptors::new();
                 let redirected = redirection::apply(pipeline.redirects(0), self.noclobber,
-                    |fd| saved.save(fd), |fd, key| self.install_document(fd, key, here));
+                    |fd| if keep_redirects { Ok(()) } else { saved.save(fd) },
+                    |fd, key| self.install_document(fd, key, here));
                 let mut flow = Flow::Continue;
                 if let Ok(document_status) = redirected {
-                    let original = self.terminal;
-                    let terminal = original.map(|tty| tty.with_descriptor(|fd| saved.original(fd)));
+                    let terminal = self.terminal;
                     if let Some(source) = compound {
-                        self.terminal = terminal;
                         flow = self.run_compound(source, interactive, here).unwrap_or_else(|error| {
                             if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine }
                         });
-                        self.terminal = original;
                     } else {
                         let result = if let Some(name) = builtin.filter(|name| has_assignments && !is_special_builtin(name)) {
                             self.temporary_builtin(name, args, terminal, assignments, here)
                         } else {
-                            self.assign(assignments, false, here).map(|capture_status| {
+                            self.assign(assignments, keep_redirects, here).map(|capture_status| {
                                 if let Some(name) = function {
                                     self.invoke_function(name, args, terminal, interactive)
                                 } else if let Some(name) = builtin {
@@ -714,7 +714,7 @@ impl Shell<'_> {
                         flow = Flow::Exit;
                     }
                 }
-                if saved.restore().is_err() {
+                if !keep_redirects && saved.restore().is_err() {
                     diagnostic(NAME, b"", b"cannot restore descriptors");
                     self.status = 1;
                     return Flow::Exit;
@@ -752,6 +752,7 @@ impl Shell<'_> {
             b"pwd" => directory::pwd(args),
             b":" => 0,
             b"." => return self.dot(args, terminal, interactive),
+            b"exec" => return self.exec_builtin(args, interactive),
             b"return" => return self.return_from_call(args, interactive),
             b"read" => {
                 let status = super::read::run(args, &mut self.variables, temporary, self.interactive);
@@ -1188,7 +1189,9 @@ impl Shell<'_> {
         let command = args.next();
         let function = command.is_some_and(|name| !is_special_builtin(name) && functions::defined(name));
         let capture_status = match self.assign(
-            pipeline.assignments(stage, line), !function && command.is_some_and(|name| !is_special_builtin(name)), here,
+            pipeline.assignments(stage, line),
+            !function && command.is_some_and(|name| name == b"exec" || !is_special_builtin(name)),
+            here,
         ) {
             Ok(status) => status,
             Err(error) => {
@@ -1214,32 +1217,9 @@ impl Shell<'_> {
             self.builtin(command, args, None, None, false);
             exit(i32::from(self.status));
         }
-        let mut argv = [&b""[..]; MAX_ARGS];
-        let len = 1 + args.len();
-        argv[0] = command;
-        for (dest, arg) in argv[1..len].iter_mut().zip(args) {
-            *dest = arg;
-        }
-        let status = self.exec(command, &argv[..len]);
-        diagnostic(NAME, command, if status == 127 { b"not found" } else { b"cannot execute" });
+        let status = self.replace_utility(command, args);
+        exec::report_failure(command, status);
         exit(i32::from(status))
-    }
-
-    fn exec(&self, name: &[u8], args: &[&[u8]]) -> u8 {
-        let mut environment = [&[][..]; 128];
-        let view = self.variables.view();
-        let mut count = 0;
-        for entry in view.environment() {
-            let Some(slot) = environment.get_mut(count) else { return 126; };
-            *slot = entry;
-            count += 1;
-        }
-        let path = view.value(b"PATH").unwrap_or(&DEFAULT_PATH[5..]);
-        match execvp(name, Some(path), args, &environment[..count]) {
-            Err(ENOENT | ENOTDIR) => 127,
-            Err(_) => 126,
-            Ok(never) => match never {},
-        }
     }
 }
 
@@ -1288,7 +1268,7 @@ fn is_builtin(name: &[u8]) -> bool {
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {
-    matches!(name, b":" | b"." | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"unset")
+    matches!(name, b":" | b"." | b"exec" | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"unset")
 }
 
 fn exit_status<'a>(name: &[u8], mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {

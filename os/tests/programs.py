@@ -581,6 +581,38 @@ check-cwd --arguments "$?"
 . /dot-level-one
 check-cwd --arguments "$?"
 """
+            exec_main = br"""
+exec 3</exec-payload
+cat <&3
+exec 3<&-
+{ read -r X <&3; } 2>/tmp/closed
+check-cwd --arguments "$?"
+exec 4>/tmp/exec-output
+pwd >&4
+exec 4>&-
+cat /tmp/exec-output
+exec 5<<END
+exec document
+END
+cat <&5
+exec 5<&-
+(exec check-cwd --arguments subshell)
+exec cat /exec-payload | wc -l
+sh -c 'cd /tools; LOCAL=hidden; export SENT=passed; OVER=prefix exec check-cwd --exec-state "$$" "two words" "" 3</exec-payload; exit 99'
+check-cwd --arguments "$?"
+sh -c 'exec -- /tools/exec-text payload; exit 99'
+check-cwd --arguments "$?"
+sh -c 'exec /exec-payload; exit 99'
+check-cwd --arguments "$?"
+sh -c 'exec missing-exec; exit 99'
+check-cwd --arguments "$?"
+"""
+            exec_commands = br"""cat /exec-payload
+cd /tools
+export SENT=passed
+LOCAL=hidden
+OVER=prefix exec check-cwd --exec-state "$$" 'two words' '' 3</exec-payload
+"""
             functions = br"""
 set -- caller 'tail word'
 STATE=initial
@@ -1155,6 +1187,25 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 180_000_000, "--events", events), expected)
             print("POSIX shell functions passed with positionals, deferred redirections, return and subshells")
+            exec_volume = temp / "exec.ustar"
+            exec_programs = {name: programs[name] for name in ("bin/sh", "bin/cat", "bin/wc", "bin/check-cwd")}
+            exec_programs["tools/exec-text"] = b'check-cwd --arguments "$1"\nexit 28\n'
+            disk(exec_volume, exec_programs, {"exec-main": exec_main, "exec-commands": exec_commands,
+                                              "exec-payload": b"guest input\n"})
+            commands = (b"sh /exec-main\nexec missing-exec 3</exec-payload\ncat <&3\n"
+                        b"exec 4>/tmp/partial 5</missing\npwd >&4\nexec 4>&-\ncat /tmp/partial\n"
+                        b"exec </exec-commands\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /exec-main\nguest input\n[1]\n/\nexec document\n[subshell]\n1\n"
+                        b"exec state preserved\n[31]\n[payload]\n[28]\n"
+                        b"sh: /exec-payload: cannot execute\n[126]\nsh: missing-exec: not found\n[127]\n"
+                        b"$ exec missing-exec 3</exec-payload\nsh: missing-exec: not found\n"
+                        b"$ cat <&3\nguest input\n$ exec 4>/tmp/partial 5</missing\nsh: /missing: cannot open input\n"
+                        b"$ pwd >&4\n$ exec 4>&-\n$ cat /tmp/partial\n/\n"
+                        b"$ exec </exec-commands\n$ guest input\n$ $ $ $ exec state preserved\n")
+            for image in shell_images:
+                expect(run(image, exec_volume, 155_000_000, "--events", events), expected)
+            print("POSIX exec passed with replacement PID, environment, descriptor lifetime and interactive failure")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

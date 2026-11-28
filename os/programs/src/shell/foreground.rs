@@ -1,13 +1,13 @@
 //! Coordinate foreground ownership with pipeline start in the shell adapter.
-use super::{jobs::{Job, Jobs, MAX_JOBS}, syntax::MAX_STAGES};
+use super::{jobs::{Job, Jobs, MAX_JOBS}, syntax::{MAX_STAGES, REDIRECT_FDS}};
 use crate::io::{diagnostic, number, write_all};
 use dcpu32_user::signal::{
     kill, raise, sigpending, sigprocmask, signal_bit, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
     SIG_BLOCK, SIG_SETMASK,
 };
 use dcpu32_user::{
-    close, getpgid, getpgrp, pipe2, read, setpgid, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, waitpid,
-    EINTR, O_CLOEXEC, WCONTINUED, WNOHANG, WUNTRACED,
+    close, fcntl, getpgid, getpgrp, pipe2, read, setpgid, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, waitpid,
+    EINTR, F_DUPFD_CLOEXEC, O_CLOEXEC, WCONTINUED, WNOHANG, WUNTRACED,
 };
 use dcpu32_user::termios::{Termios, TCSADRAIN};
 
@@ -22,11 +22,12 @@ pub(super) struct Terminal {
 impl Terminal {
     pub(super) fn owned_by_shell(fd: i32) -> Option<Self> {
         let shell_group = getpgrp().ok()?;
-        (tcgetpgrp(fd).ok()? == shell_group).then_some(Self { fd, shell_group })
-    }
-
-    pub(super) fn with_descriptor(self, original: impl FnOnce(i32) -> i32) -> Self {
-        Self { fd: original(self.fd), ..self }
+        if tcgetpgrp(fd).ok()? != shell_group {
+            return None;
+        }
+        // Job control keeps its terminal when a command redirects stdin.
+        let fd = fcntl(fd, F_DUPFD_CLOEXEC, REDIRECT_FDS as u32).ok()?;
+        Some(Self { fd, shell_group })
     }
 
     pub(super) fn modes(self) -> Result<Termios, u32> {
