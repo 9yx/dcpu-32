@@ -67,6 +67,62 @@ pub fn parse_compact(input: &[u8], timezone: &[u8], now: i64) -> Option<Timespec
     Some(Timespec::new(zone.to_utc(local)? + i64::from(seconds == 60), 0))
 }
 
+/// Convert the XSI date operand into the year-first form used by touch.
+pub fn parse_clock_setting(input: &[u8], timezone: &[u8], now: i64) -> Option<Timespec> {
+    if !matches!(input.len(), 8 | 10 | 12) {
+        return None;
+    }
+    let (clock, year) = input.split_at(8);
+    let mut compact = [0; 12];
+    compact[..year.len()].copy_from_slice(year);
+    compact[year.len()..input.len()].copy_from_slice(clock);
+    parse_compact(&compact[..input.len()], timezone, now)
+}
+
+pub struct LocalTime<'a> {
+    pub(crate) epoch: i64,
+    pub(crate) days: i64,
+    pub(crate) year: i64,
+    pub(crate) month: usize,
+    pub(crate) day: i64,
+    pub(crate) hour: i64,
+    pub(crate) minute: i64,
+    pub(crate) second: i64,
+    pub(crate) weekday: usize,
+    pub(crate) year_day: i64,
+    pub(crate) offset: i64,
+    pub(crate) zone: &'a str,
+}
+
+impl<'a> LocalTime<'a> {
+    pub fn new(epoch: i64, timezone: &'a [u8]) -> Option<Self> {
+        if !(-1..=1_000_000_000).contains(&year_at(epoch.div_euclid(DAY))) {
+            return None;
+        }
+        let zone = Zone::parse(timezone)?;
+        let (west, name) = zone.at(epoch);
+        let local = epoch - west;
+        let days = local.div_euclid(DAY);
+        let within = local.rem_euclid(DAY);
+        let (year, month, day) = civil_from_days(days);
+        Some(Self {
+            epoch, days, year, month: month as usize, day, hour: within / 3600,
+            minute: within % 3600 / 60, second: within % 60, weekday: (days + 4).rem_euclid(7) as usize,
+            year_day: days - days_from_civil(year, 1, 1), offset: -west, zone: name,
+        })
+    }
+
+    pub(crate) fn iso_weekday(&self) -> i64 {
+        if self.weekday == 0 { 7 } else { self.weekday as i64 }
+    }
+
+    pub(crate) fn iso_week(&self) -> (i64, i64) {
+        let thursday = self.days + 4 - self.iso_weekday();
+        let year = year_at(thursday);
+        (year, (thursday - days_from_civil(year, 1, 1)) / 7 + 1)
+    }
+}
+
 fn decimal(bytes: &[u8]) -> Option<i64> {
     if bytes.is_empty() {
         return None;
@@ -106,35 +162,43 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + 365 * within + within / 4 - within / 100 + day_of_year - 719_468
 }
 
-fn year_at(days: i64) -> i64 {
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
     let day = days.rem_euclid(146_097);
     let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
     let day_of_year = day - (365 * year + year / 4 - year / 100);
-    era * 400 + year + i64::from((5 * day_of_year + 2) / 153 >= 10)
+    let march_month = (5 * day_of_year + 2) / 153;
+    let month_day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 };
+    (era * 400 + year + i64::from(month <= 2), month, month_day)
 }
 
-struct Zone {
-    standard: i64,
-    daylight: Option<(i64, Rule, Rule)>,
+fn year_at(days: i64) -> i64 {
+    civil_from_days(days).0
 }
 
-impl Zone {
-    fn parse(mut input: &[u8]) -> Option<Self> {
-        if matches!(input, b"" | b"UTC" | b":UTC" | b"GMT" | b"Etc/UTC") {
-            return Some(Self { standard: 0, daylight: None });
+struct Zone<'a> {
+    standard: (i64, &'a str),
+    daylight: Option<(i64, &'a str, Rule, Rule)>,
+}
+
+impl<'a> Zone<'a> {
+    fn parse(mut input: &'a [u8]) -> Option<Self> {
+        if input == b"GMT" { return Some(Self { standard: (0, "GMT"), daylight: None }); }
+        if matches!(input, b"" | b"UTC" | b":UTC" | b"Etc/UTC") {
+            return Some(Self { standard: (0, "UTC"), daylight: None });
         }
-        abbreviation(&mut input)?;
-        let standard = clock_value(&mut input, 24)?;
+        let name = abbreviation(&mut input)?;
+        let standard = (clock_value(&mut input, 24)?, name);
         if input.is_empty() {
             return Some(Self { standard, daylight: None });
         }
-        abbreviation(&mut input)?;
+        let name = abbreviation(&mut input)?;
         let daylight = if matches!(input.first(), Some(b'+' | b'-' | b'0'..=b'9')) {
             clock_value(&mut input, 24)?
         } else {
-            standard - 3600
+            standard.0 - 3600
         };
         let (start, end) = if input.is_empty() {
             // Implementation default when a TZ names DST without supplying rules.
@@ -149,29 +213,33 @@ impl Zone {
             }
             (start, end)
         };
-        Some(Self { standard, daylight: Some((daylight, start, end)) })
+        Some(Self { standard, daylight: Some((daylight, name, start, end)) })
     }
 
     fn offset_at(&self, utc: i64) -> i64 {
-        let Some((daylight, start, end)) = self.daylight else { return self.standard };
+        self.at(utc).0
+    }
+
+    fn at(&self, utc: i64) -> (i64, &'a str) {
+        let Some((daylight, name, start, end)) = self.daylight else { return self.standard };
         let year = year_at(utc.div_euclid(DAY));
         let mut latest = (i64::MIN, false);
         // A rule time and its UTC offset may place it outside its nominal year.
         for year in year - 1..=year + 1 {
-            for transition in [(start.seconds(year) + self.standard, true), (end.seconds(year) + daylight, false)] {
+            for transition in [(start.seconds(year) + self.standard.0, true), (end.seconds(year) + daylight, false)] {
                 if transition.0 <= utc && transition > latest {
                     latest = transition;
                 }
             }
         }
-        if latest.1 { daylight } else { self.standard }
+        if latest.1 { (daylight, name) } else { self.standard }
     }
 
     fn to_utc(&self, local: i64) -> Option<i64> {
-        let standard = local + self.standard;
-        let Some((offset, _, _)) = self.daylight else { return Some(standard) };
+        let standard = local + self.standard.0;
+        let Some((offset, _, _, _)) = self.daylight else { return Some(standard) };
         let daylight = local + offset;
-        match (self.offset_at(standard) == self.standard, self.offset_at(daylight) == offset) {
+        match (self.offset_at(standard) == self.standard.0, self.offset_at(daylight) == offset) {
             (true, true) => Some(standard.min(daylight)),
             (true, false) => Some(standard),
             (false, true) => Some(daylight),
@@ -248,13 +316,17 @@ fn number(input: &mut &[u8]) -> Option<i64> {
     Some(value)
 }
 
-fn abbreviation(input: &mut &[u8]) -> Option<()> {
+fn abbreviation<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
     let quoted = take(input, b'<');
     let count = input.iter().take_while(|&&byte| {
         byte.is_ascii_alphabetic() || (quoted && (byte.is_ascii_digit() || matches!(byte, b'+' | b'-')))
     }).count();
-    *input = &input[count..];
-    (count >= 3 && (!quoted || take(input, b'>'))).then_some(())
+    let (name, rest) = input.split_at(count);
+    *input = rest;
+    if count < 3 || (quoted && !take(input, b'>')) {
+        return None;
+    }
+    core::str::from_utf8(name).ok()
 }
 
 fn clock_value(input: &mut &[u8], max_hour: i64) -> Option<i64> {

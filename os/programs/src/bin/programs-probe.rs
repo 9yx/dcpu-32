@@ -8,6 +8,11 @@ dcpu32_programs::entry!(run);
 
 fn run(start: &Startup<'_>) -> i32 {
     let option = start.operands().next();
+    if option == Some(b"--unprivileged-date") {
+        dcpu32_user::setuid(1000).unwrap();
+        execve(b"/bin/date", &[b"date", b"-u", b"010100002000"], &[]).unwrap();
+        return 126;
+    }
     if option == Some(b"--file-times") {
         let path = start.operands().nth(1).unwrap();
         let info = dcpu32_user::stat(path).unwrap();

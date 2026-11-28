@@ -84,6 +84,7 @@ with tempfile.TemporaryDirectory() as directory:
     else:
         programs["bin/unlink"] = (args.bins / "unlink").read_bytes()
         programs["bin/touch"] = (args.bins / "touch").read_bytes()
+        programs["bin/date"] = (args.bins / "date").read_bytes()
         programs["bin/test"] = programs["bin/["] = (args.bins / "test").read_bytes()
         programs["tools/check-cwd"] = (args.bins / "programs-probe").read_bytes()
         files = {"sample": b"one two\nlast", "empty": b"", "data file": b"abcdefg\n" * 1600,
@@ -602,12 +603,27 @@ touch /sample succeeded
 test "$?" -eq 1 && test -f succeeded && pwd
 exit 0
 """
+            date_ops = b"""
+date -u
+TZ=EST5 date '+%F %T %G-W%V-%u %z %Z'
+TZ=EST5 date 010100002021
+date -u +%T
+date -u 031007002024
+TZ=EST5EDT,M3.2.0,M11.1.0 date '+%F %T %z %Z'
+/tools/check-cwd --unprivileged-date
+test "$?" -eq 1 && pwd
+date -u +%s
+date -u +
+date -u 130100002024
+test "$?" -eq 1 && pwd
+exit 0
+"""
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables,
                                             "export-check": export_check, "for-cases": for_cases,
                                             "groups": groups, "read-cases": read_cases,
-                                            "glob-cases": glob_cases, "touch-ops": touch_ops} | read_data | glob_files,
+                                            "glob-cases": glob_cases, "touch-ops": touch_ops, "date-ops": date_ops} | read_data | glob_files,
                  directories=glob_directories, links=(("sample-link", "sample"), ("dangling", "missing"),
                                                      ("glob/broken-link", "missing"), ("glob/sym", "b"),
                                                      ("touch-link", "/tmp/reference"),
@@ -633,6 +649,18 @@ exit 0
                 expect(run(image, volume, 90_000_000, "--rtc-us", "1700000000000123", "--events", events),
                        expected)
             print("POSIX touch passed with RTC, reference and parsed times, symlinks and creation policy")
+            commands = b"sh /date-ops\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /date-ops\nFri Jan  1 00:00:00 UTC 2021\n"
+                        b"2020-12-31 19:00:00 2020-W53-4 -0500 EST\n"
+                        b"Fri Jan  1 00:00:00 EST 2021\n05:00:00\n"
+                        b"Sun Mar 10 07:00:00 UTC 2024\n2024-03-10 03:00:00 -0400 EDT\n"
+                        b"date: permission denied\n/\n1710054000\n\n"
+                        b"date: invalid date or timezone\n/\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 90_000_000, "--rtc-us", "1609459200000000", "--events", events),
+                       expected)
+            print("POSIX date passed with ISO week, timezone transitions and privileged clock setting")
             commands = b"sh /branches\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             expected = (b"$ sh /branches\n/tools\n/tools\n12 /tmp/if-out\n12\n12\n/tools\n"
