@@ -66,7 +66,7 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
         |request| unsafe { (&mut *memory).prepare_exec(request) },
         |request| unsafe { (&*memory).copy_to_caller(request) },
     );
-    if timer_irq || (changes_timer && kernel.sleeping()) {
+    if timer_irq || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());
     }
     let selected = kernel.selected();

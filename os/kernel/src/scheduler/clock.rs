@@ -1,17 +1,18 @@
-//! Clock and sleep policy. The board adapter supplies the epoch and timer samples.
+//! Clock and deadline policy. The board adapter supplies the epoch and timer samples.
 use super::{Context, Kernel, State, EINVAL, EPERM, EX};
-use dcpu32_os_abi::{CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US};
+use dcpu32_os_abi::{signal::SIGALRM, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US};
 
 const EINTR: u32 = 4;
+const MICROS_PER_SECOND: u64 = 1_000_000;
 const QUANTUM_US: u32 = 10_000;
 
 impl Context {
     pub(crate) fn clock_call(&self) -> bool {
-        matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US)
+        matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM)
     }
 
     pub(crate) fn changes_timer(&self) -> bool {
-        matches!(self.regs[EX], CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US)
+        matches!(self.regs[EX], CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM)
     }
 }
 
@@ -22,6 +23,10 @@ impl Kernel {
 
     pub fn sleeping(&self) -> bool {
         self.sleeping != 0
+    }
+
+    pub fn has_deadlines(&self) -> bool {
+        self.sleeping | self.alarming != 0
     }
 
     pub fn select_after_idle(&mut self) -> *mut Context {
@@ -46,6 +51,19 @@ impl Kernel {
                 self.finish_sleep(slot, 0, 0);
             }
         }
+        let mut alarms = self.alarming;
+        while alarms != 0 {
+            let slot = alarms.trailing_zeros() as usize;
+            alarms &= alarms - 1;
+            self.alarm_time[slot] = self.alarm_time[slot].saturating_sub(elapsed);
+            if self.alarm_time[slot] == 0 {
+                self.alarming &= !(1 << slot);
+                self.queue_signal(slot, SIGALRM).expect("valid alarm signal");
+                if self.deferred_interrupts != 0 {
+                    self.wake_posix_receiver();
+                }
+            }
+        }
     }
 
     pub fn timer_delay(&self) -> u32 {
@@ -55,6 +73,12 @@ impl Kernel {
             let slot = sleep.trailing_zeros() as usize;
             sleep &= sleep - 1;
             delay = delay.min(self.delay_for(slot));
+        }
+        let mut alarms = self.alarming;
+        while alarms != 0 {
+            let slot = alarms.trailing_zeros() as usize;
+            alarms &= alarms - 1;
+            delay = delay.min(self.alarm_time[slot]);
         }
         delay as u32
     }
@@ -79,6 +103,22 @@ impl Kernel {
         self.realtime = u64::from(lo) | (u64::from(hi) << 32);
         self.sample_clock(self.clock_raw);
         self.tasks[slot].frame.complete(0, 0, [0; 4]);
+    }
+
+    pub(super) fn set_alarm(&mut self, slot: usize, seconds: u32) {
+        let bit = 1 << slot;
+        let previous = if self.alarming & bit == 0 {
+            0
+        } else {
+            self.alarm_time[slot].div_ceil(MICROS_PER_SECOND) as u32
+        };
+        if seconds == 0 {
+            self.alarming &= !bit;
+        } else {
+            self.alarming |= bit;
+            self.alarm_time[slot] = u64::from(seconds) * MICROS_PER_SECOND;
+        }
+        self.tasks[slot].frame.complete(0, 0, [previous, 0, 0, 0]);
     }
 
     pub(super) fn sleep(&mut self, slot: usize, flags: u32, lo: u32, hi: u32) {

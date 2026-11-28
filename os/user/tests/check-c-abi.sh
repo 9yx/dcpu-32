@@ -139,6 +139,10 @@ pid_t check_process_group(pid_t child) {
         ? getsid(child) : setsid();
 }
 _Static_assert(sizeof(sigset_t) == 4 && sizeof(struct sigaction) == 12, "signal ABI");
+unsigned check_alarm(void) {
+    alarm(60);
+    return alarm(0);
+}
 int check_signal_wait(const sigset_t *mask) {
     int number;
     return sigwait(mask, &number) == 0 && number > 0 &&

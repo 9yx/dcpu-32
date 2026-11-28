@@ -2,9 +2,12 @@
 #![no_main]
 
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use dcpu32_user::signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1};
+use dcpu32_user::signal::{
+    kill, sigaction, signal_bit, sigprocmask, sigwait, SigAction,
+    SA_RESTART, SIGALRM, SIG_SETMASK, SIGUSR1,
+};
 use dcpu32_user::time::{
-    clock_getres, clock_gettime, clock_nanosleep, clock_settime, nanosleep, Timespec,
+    alarm, clock_getres, clock_gettime, clock_nanosleep, clock_settime, nanosleep, Timespec,
     CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME,
 };
 use dcpu32_user::{close, exit, fork, getpid, pipe, read, setuid, waitpid, write, EINTR, EPERM};
@@ -50,8 +53,37 @@ fn check_realtime() {
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
 }
 
+fn check_alarm() {
+    let bit = signal_bit(SIGALRM).unwrap();
+    let old = sigprocmask(SIG_SETMASK, Some(bit)).unwrap();
+    let before = monotonic_nanos();
+    assert_eq!(alarm(5), 0);
+    assert_eq!(alarm(1), 5);
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(alarm(0), 0);
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(sigwait(bit), Ok(SIGALRM));
+    assert!(monotonic_nanos() - before >= 1_000_000_000);
+    assert_eq!(alarm(0), 0);
+    sigprocmask(SIG_SETMASK, Some(old)).unwrap();
+
+    sigaction(SIGALRM, Some(SigAction::handler(record_signal, 0, 0))).unwrap();
+    SIGNAL_SEEN.store(false, Relaxed);
+    let (reader, writer) = pipe().unwrap();
+    assert_eq!(alarm(1), 0);
+    assert_eq!(read(reader, &mut [0]), Err(EINTR));
+    assert!(SIGNAL_SEEN.load(Relaxed));
+    close(reader).unwrap();
+    close(writer).unwrap();
+    SIGNAL_SEEN.store(false, Relaxed);
+}
+
 fn run() -> i32 {
     check_realtime();
+    check_alarm();
     assert_eq!(clock_getres(CLOCK_MONOTONIC), Ok(Timespec::new(0, 1000)));
     assert_eq!(nanosleep(Timespec::new(0, 1_000_000_000), None), Err(EINVAL));
     let before = monotonic_nanos();

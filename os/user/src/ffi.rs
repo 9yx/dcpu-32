@@ -1,6 +1,6 @@
 //! DCPU32 ILP32 C ABI. Rust clients can use the slice-based safe wrappers.
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
 use core::slice;
 
@@ -168,6 +168,11 @@ fn status_result(result: Result<(), u32>) -> c_int {
 #[no_mangle]
 pub extern "C" fn kill(pid: c_int, number: c_int) -> c_int {
     status_result(crate::signal::kill(pid, number))
+}
+
+#[no_mangle]
+pub extern "C" fn alarm(seconds: c_uint) -> c_uint {
+    crate::time::alarm(seconds)
 }
 
 #[no_mangle]

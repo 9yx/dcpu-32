@@ -66,6 +66,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     }
 
     assert_eq!(stage, b"STAGE=two");
+    assert!((1..=60).contains(&dcpu32_user::time::alarm(0)));
     assert!(sigaction(SIGUSR1, None).unwrap().is_ignored());
     assert_eq!(sigpending(), Ok(0));
     assert_eq!(seteuid(2001), Err(EPERM));

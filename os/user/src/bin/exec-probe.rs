@@ -97,6 +97,7 @@ fn run() -> i32 {
         sigaction(SIGUSR2, Some(SigAction::IGNORE)).unwrap();
         sigprocmask(SIG_BLOCK, signal_bit(SIGUSR1)).unwrap();
         raise(SIGUSR1).unwrap();
+        assert_eq!(dcpu32_user::time::alarm(60), 0);
 
         let _ = execve(
             b"./target-program",

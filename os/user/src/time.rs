@@ -2,7 +2,7 @@
 pub use crate::stat::Timespec;
 use crate::{EINTR, EINVAL, EIO, EOVERFLOW};
 use dcpu32_os_abi::{
-    CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
+    ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
 };
 
 pub const CLOCK_MONOTONIC: i32 = 1;
@@ -44,6 +44,11 @@ pub fn clock_settime(clock: i32, time: Timespec) -> Result<(), u32> {
     } else {
         Err(errno(reply.words[0]))
     }
+}
+
+/// Schedule SIGALRM after the given seconds, or cancel with zero.
+pub fn alarm(seconds: u32) -> u32 {
+    crate::transport::invoke(ALARM, seconds, [0; 4]).words[0]
 }
 
 pub fn nanosleep(request: Timespec, remaining: Option<&mut Timespec>) -> Result<(), u32> {

@@ -96,6 +96,13 @@ _start:
     CALL setsid
     LI B, -1
     BNE A, B, fail
+    LI A, 5
+    CALL alarm
+    BNE A, ZERO, fail
+    SET A, ZERO
+    CALL alarm
+    LI B, 5
+    BNE A, B, fail
     LI A, 512 ; signal mask containing SIGUSR1
     STW A, [SP+32]
     STW ZERO, [SP+36]

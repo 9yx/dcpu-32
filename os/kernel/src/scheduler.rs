@@ -7,7 +7,7 @@ use dcpu32_os_abi::signal::{
     SIGPENDING, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT,
 };
 use dcpu32_os_abi::{
-    task_slot, BootTask, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
+    task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
     EVENT_TTY_RECHECK, EVENT_UART, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
     SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
@@ -205,6 +205,8 @@ pub struct Kernel {
     // Elapsed-time countdowns, or Unix deadlines for slots in realtime_sleeping.
     sleep_time: [u64; MAX_TASKS],
     realtime_sleeping: u32,
+    alarming: u32,
+    alarm_time: [u64; MAX_TASKS],
     realtime: u64,
     clock_raw: u64,
     clock_elapsed: u64,
@@ -228,6 +230,8 @@ impl Kernel {
             sleeping: 0,
             sleep_time: [0; MAX_TASKS],
             realtime_sleeping: 0,
+            alarming: 0,
+            alarm_time: [0; MAX_TASKS],
             realtime: 0,
             clock_raw: 0,
             clock_elapsed: 0,
@@ -304,7 +308,7 @@ impl Kernel {
     }
 
     pub fn can_wait(&self) -> bool {
-        self.sleeping() || self.waiting_for_uart()
+        self.has_deadlines() || self.waiting_for_uart()
             || self.tasks.iter().any(|task| matches!(task.state, State::WaitingSignal(_)))
     }
 
@@ -343,6 +347,7 @@ impl Kernel {
 
     fn terminate(&mut self, status: u32) {
         let dead = self.current;
+        self.alarming &= !(1 << dead);
         let pid = self.tasks[dead].pid;
         let linked_jobs = self.linked_stopped_groups();
         let adopter = if dead != 0 && self.tasks[0].alive() {
@@ -820,6 +825,7 @@ impl Kernel {
             (dcpu32_os_abi::CLOCK_SLEEP_US, caller) if !self.is_service(caller) => {
                 self.sleep(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
             }
+            (ALARM, caller) if !self.is_service(caller) => self.set_alarm(caller, frame.regs[A]),
             (WAITPID, caller) if !self.is_service(caller) => self.waitpid(frame.regs[A] as i32, frame.regs[B]),
             (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if !self.is_service(caller) => {
                 self.process_call(op, frame.regs[A], frame.regs[B]);
@@ -899,6 +905,41 @@ mod tests {
         kernel.sample_clock(14);
         assert!(kernel.tasks[2].runnable());
         assert!(!kernel.sleeping());
+    }
+
+    #[test]
+    fn alarm_replaces_deadline_rounds_remaining_time_and_preserves_pending_signal() {
+        use dcpu32_os_abi::signal::{signal_bit, SIGALRM, SIG_BLOCK};
+
+        let mut k = boot();
+        let bit = signal_bit(SIGALRM).unwrap();
+        run(&mut k, CLIENT, SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        run(&mut k, CLIENT, ALARM, 2, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], 0);
+        assert!(k.has_deadlines());
+        k.sample_clock(1_200_000);
+        run(&mut k, CLIENT, ALARM, 1, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], 1);
+        run(&mut k, CLIENT, dcpu32_os_abi::CLOCK_SET_REALTIME_US, 0, [0, 8, 0, 0]);
+
+        k.sample_clock(2_199_999);
+        assert_eq!(k.timer_delay(), 1);
+        run(&mut k, CLIENT, SIGPENDING, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], 0);
+        k.sample_clock(2_200_000);
+        assert!(!k.has_deadlines());
+        run(&mut k, CLIENT, ALARM, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], 0);
+        run(&mut k, CLIENT, SIGWAIT, bit, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], SIGALRM as u32);
+
+        run(&mut k, CLIENT, ALARM, u32::MAX, [0; 4]);
+        run(&mut k, CLIENT, ALARM, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], u32::MAX);
+        assert!(!k.has_deadlines());
+        k.sample_clock(3_200_000);
+        run(&mut k, CLIENT, SIGPENDING, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], 0);
     }
 
     #[test]

@@ -58,6 +58,8 @@ pub const CLOCK_SLEEP_US: u32 = 34;
 pub const CLOCK_REALTIME_US: u32 = 35;
 /// Set the guest's Unix clock from B (low) and C (high). Requires effective UID 0.
 pub const CLOCK_SET_REALTIME_US: u32 = 36;
+/// A replaces the process's SIGALRM timer in seconds; B returns the previous time left.
+pub const ALARM: u32 = 39;
 pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;
