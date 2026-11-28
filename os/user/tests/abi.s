@@ -132,6 +132,33 @@ _start:
     LDW A, [SP+36]
     LI B, 0x00040004
     BNE A, B, fail
+    LI A, 2
+    STW A, [SP+32] ; stdout bit
+    SET B, ZERO
+    ADDI C, SP, 32
+    SET X, ZERO
+    ADDI Y, SP, 40 ; existing zeroed timeval
+    STW Y, [SP+16]
+    CALL select
+    LI B, 1
+    BNE A, B, fail
+    LDW A, [SP+32]
+    LI B, 2
+    BNE A, B, fail
+    LI A, 2
+    SET B, ZERO
+    ADDI C, SP, 32
+    SET X, ZERO
+    ADDI Y, SP, 40 ; zeroed timespec
+    STW Y, [SP+16]
+    ADDI Y, SP, 56 ; temporary mask
+    STW Y, [SP+20]
+    CALL pselect
+    LI B, 1
+    BNE A, B, fail
+    LDW A, [SP+32]
+    LI B, 2
+    BNE A, B, fail
     LI A, 512 ; signal mask containing SIGUSR1
     STW A, [SP+32]
     STW ZERO, [SP+36]

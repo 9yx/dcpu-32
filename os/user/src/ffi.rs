@@ -220,6 +220,62 @@ unsafe fn poll_entries(
     }
 }
 
+/// # Safety
+/// Every non-null set is readable and writable, and a non-null timeout is readable.
+#[no_mangle]
+pub unsafe extern "C" fn select(
+    nfds: c_int, read: *mut crate::select::FdSet, write: *mut crate::select::FdSet,
+    exceptions: *mut crate::select::FdSet, timeout: *mut crate::select::Timeval,
+) -> c_int {
+    let timeout = (!timeout.is_null()).then(|| unsafe { timeout.read() });
+    unsafe {
+        select_sets([read, write, exceptions], |read, write, exceptions| {
+            crate::select::select(nfds, read, write, exceptions, timeout)
+        })
+    }
+}
+
+/// # Safety
+/// Every non-null set is readable and writable. Non-null timeout and mask are readable.
+#[no_mangle]
+pub unsafe extern "C" fn pselect(
+    nfds: c_int, read: *mut crate::select::FdSet, write: *mut crate::select::FdSet,
+    exceptions: *mut crate::select::FdSet, timeout: *const crate::time::Timespec,
+    mask: *const crate::signal::SigSet,
+) -> c_int {
+    let timeout = (!timeout.is_null()).then(|| unsafe { timeout.read() });
+    let mask = (!mask.is_null()).then(|| unsafe { mask.read() });
+    unsafe {
+        select_sets([read, write, exceptions], |read, write, exceptions| {
+            crate::select::pselect(nfds, read, write, exceptions, timeout, mask)
+        })
+    }
+}
+
+unsafe fn select_sets(
+    pointers: [*mut crate::select::FdSet; 3],
+    wait: impl FnOnce(
+        Option<&mut crate::select::FdSet>,
+        Option<&mut crate::select::FdSet>,
+        Option<&mut crate::select::FdSet>,
+    ) -> Result<usize, u32>,
+) -> c_int {
+    let [mut read, mut write, mut exceptions] = pointers.map(|set| {
+        (!set.is_null()).then(|| unsafe { set.read() })
+    });
+    match wait(read.as_mut(), write.as_mut(), exceptions.as_mut()) {
+        Ok(count) => {
+            for (pointer, value) in pointers.into_iter().zip([read, write, exceptions]) {
+                if let Some(set) = value {
+                    unsafe { pointer.write(set) };
+                }
+            }
+            count as c_int
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn alarm(seconds: c_uint) -> c_uint {
     crate::time::alarm(seconds)

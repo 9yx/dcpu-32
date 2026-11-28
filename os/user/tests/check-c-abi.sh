@@ -17,6 +17,7 @@ trap 'rm -rf "$tmp"' EXIT
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
 #include <unistd.h>
 #include <poll.h>
+#include <sys/select.h>
 #include <termios.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -147,6 +148,20 @@ int check_poll(void) {
     const sigset_t mask = 0;
     return poll(&file, 1, 0) == 1 && file.revents == POLLOUT &&
            ppoll(&file, 1, &timeout, &mask) == 1 && file.revents == POLLOUT;
+}
+_Static_assert(sizeof(fd_set) == 4 && FD_SETSIZE == 32, "fd_set ABI");
+_Static_assert(sizeof(struct timeval) == 16 &&
+               __builtin_offsetof(struct timeval, tv_usec) == 8, "timeval ABI");
+int check_select(void) {
+    fd_set writes;
+    struct timeval delay = {0, 0};
+    const struct timespec timeout = {0, 0};
+    const sigset_t mask = SIG_BLOCK;
+    FD_ZERO(&writes);
+    FD_SET(1, &writes);
+    if (select(2, 0, &writes, 0, &delay) != 1 || !FD_ISSET(1, &writes)) return 0;
+    FD_CLR(1, &writes);
+    return pselect(2, 0, &writes, 0, &timeout, &mask) == 0 && !FD_ISSET(1, &writes);
 }
 unsigned check_alarm(void) {
     alarm(60);

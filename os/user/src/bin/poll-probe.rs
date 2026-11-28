@@ -3,10 +3,11 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use dcpu32_user::{
-    close, exit, fork, getpid, open, pipe, pipe2, read, tcgetattr, tcsetattr, waitpid, write, EAGAIN, EINTR, O_NONBLOCK, O_RDONLY, PIPE_BUF,
+    close, exit, fork, getpid, open, pipe, pipe2, read, tcgetattr, tcsetattr, waitpid, write, EAGAIN, EBADF, EINTR, O_NONBLOCK, O_RDONLY, PIPE_BUF,
     poll::{poll, ppoll, PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM},
     signal::{kill, raise, sigaction, signal_bit, sigprocmask, SigAction,
              SA_RESTART, SIG_SETMASK, SIGUSR1, SIGUSR2},
+    select::{pselect, select, FdSet, Timeval, FD_SETSIZE},
     termios::{ECHO, ISIG, TCSANOW},
     time::{monotonic_micros, nanosleep, Timespec},
 };
@@ -76,6 +77,66 @@ fn check_ppoll() {
     sigprocmask(SIG_SETMASK, Some(original)).unwrap();
 }
 
+fn check_select(file: i32) {
+    const EINVAL: u32 = 22;
+    let zero = Some(Timeval { tv_sec: 0, tv_usec: 0 });
+    let mut read_fds = FdSet::new();
+    read_fds.insert(file);
+    read_fds.insert((FD_SETSIZE - 1) as i32);
+    let mut write_fds = read_fds;
+    let mut error_fds = read_fds;
+
+    assert_eq!(
+        select(file + 1, Some(&mut read_fds), Some(&mut write_fds), Some(&mut error_fds), zero),
+        Ok(3),
+    );
+    for set in [read_fds, write_fds, error_fds] {
+        assert!(set.contains(file));
+        assert!(!set.contains((FD_SETSIZE - 1) as i32));
+    }
+    read_fds.insert((FD_SETSIZE - 1) as i32);
+    let saved = read_fds;
+    assert_eq!(
+        select(FD_SETSIZE as i32, Some(&mut read_fds), Some(&mut write_fds), None, zero),
+        Err(EBADF),
+    );
+    assert_eq!(read_fds, saved);
+    assert!(write_fds.contains(file));
+    assert_eq!(select(-1, None, None, None, zero), Err(EINVAL));
+    assert_eq!(select(FD_SETSIZE as i32 + 1, None, None, None, zero), Err(EINVAL));
+    assert_eq!(
+        select(file + 1, None, Some(&mut write_fds), None, Some(Timeval { tv_sec: 0, tv_usec: 1_000_000 })),
+        Err(EINVAL),
+    );
+    assert!(write_fds.contains(file));
+
+    let (reader, writer) = pipe().unwrap();
+    close(writer).unwrap();
+    let mut pipe_exception = FdSet::new();
+    pipe_exception.insert(reader);
+    let start = monotonic_micros().unwrap();
+    let timeout = Some(Timeval { tv_sec: 0, tv_usec: 20_000 });
+    assert_eq!(select(reader + 1, None, None, Some(&mut pipe_exception), timeout), Ok(0));
+    assert!(monotonic_micros().unwrap() - start >= 20_000);
+    assert_eq!(pipe_exception, FdSet::new());
+
+    let mut pipe_read = FdSet::new();
+    pipe_read.insert(reader);
+    assert_eq!(select(reader + 1, Some(&mut pipe_read), None, None, zero), Ok(1));
+    assert!(pipe_read.contains(reader));
+    close(reader).unwrap();
+
+    let usr1 = signal_bit(SIGUSR1).unwrap();
+    let initial_mask = sigprocmask(SIG_SETMASK, Some(usr1)).unwrap();
+    sigaction(SIGUSR1, Some(SigAction::handler(record_mask, 0, SA_RESTART))).unwrap();
+    raise(SIGUSR1).unwrap();
+    assert_eq!(pselect(file + 1, Some(&mut read_fds), None, None, None, Some(0)), Err(EINTR));
+    assert_eq!(HANDLER_MASK.load(Relaxed), usr1);
+    assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(usr1));
+    assert_eq!(read_fds, saved);
+    sigprocmask(SIG_SETMASK, Some(initial_mask)).unwrap();
+}
+
 fn run() -> i32 {
     let file = open(b"/data", O_RDONLY).unwrap();
     let mut list = [
@@ -87,6 +148,7 @@ fn run() -> i32 {
     assert_eq!(poll(&mut list, 0), Ok(3));
     assert_eq!(list.map(|item| item.revents), [0, POLLNVAL, POLLOUT, POLLIN | POLLRDNORM | POLLOUT]);
     assert_eq!((list[3].fd, list[3].events), (file, POLLIN | POLLRDNORM | POLLOUT));
+    check_select(file);
     assert_eq!(read(file, &mut [0]), Ok(1));
     close(file).unwrap();
 

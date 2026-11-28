@@ -38,4 +38,4 @@ with tempfile.TemporaryDirectory() as tmp:
             finally:
                 if process.poll() is None:
                     process.kill()
-print("POSIX poll and ppoll passed with file, pipe, console, timeout and signal masks")
+print("POSIX poll, ppoll, select and pselect passed with 9P files, pipes, console and signal masks")

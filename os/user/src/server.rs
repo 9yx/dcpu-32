@@ -217,7 +217,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             });
         }
         if operation == POLL {
-            return self.begin_poll(slot, request[1] as usize, put, || get(false));
+            let select = request[0] & POLL_SELECT != 0;
+            return self.begin_poll(slot, request[1] as usize, select, put, || get(false));
         }
         match process.pipe.prepare(request, &mut process.descriptors, &mut self.files) {
             PipeRequest::Io(io) => return process.pipe.submit(&mut self.files.pipes, io),

@@ -14,6 +14,7 @@ mod pathname;
 mod pipe;
 pub mod poll;
 mod protocol;
+pub mod select;
 pub mod stat;
 pub mod server;
 #[cfg(target_arch = "dcpu32")]

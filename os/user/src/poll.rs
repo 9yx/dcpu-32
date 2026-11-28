@@ -41,7 +41,7 @@ impl PollFd {
 #[cfg(target_arch = "dcpu32")]
 pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, u32> {
     let duration = (timeout_ms >= 0).then(|| timeout_ms as u64 * 1000);
-    wait(fds, duration, None)
+    wait(fds, duration, None, 0)
 }
 
 /// Wait with an optional relative timeout and a temporary signal mask.
@@ -49,15 +49,24 @@ pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, u32> {
 pub fn ppoll(
     fds: &mut [PollFd], timeout: Option<Timespec>, mask: Option<SigSet>,
 ) -> Result<usize, u32> {
+    timespec_wait(fds, timeout, mask, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn timespec_wait(
+    fds: &mut [PollFd], timeout: Option<Timespec>, mask: Option<SigSet>, flags: u32,
+) -> Result<usize, u32> {
     let duration = match timeout.map(|value| time::to_micros(value, true)).transpose() {
         Err(EOVERFLOW) => Some(u64::MAX),
         result => result?,
     };
-    wait(fds, duration, mask)
+    wait(fds, duration, mask, flags)
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn wait(fds: &mut [PollFd], duration: Option<u64>, mask: Option<SigSet>) -> Result<usize, u32> {
+fn wait(
+    fds: &mut [PollFd], duration: Option<u64>, mask: Option<SigSet>, flags: u32,
+) -> Result<usize, u32> {
     if fds.len() > OPEN_MAX {
         return Err(EINVAL);
     }
@@ -73,11 +82,12 @@ fn wait(fds: &mut [PollFd], duration: Option<u64>, mask: Option<SigSet>) -> Resu
         entry[..4].copy_from_slice(&item.fd.to_le_bytes());
         entry[4..6].copy_from_slice(&item.events.to_le_bytes());
     }
+    let operation = POLL | flags;
     let count = loop {
         let request = &mut wire[..length];
         let result = match mask {
-            Some(mask) => transport::masked_exchange(POLL, request, length, mask),
-            None => transport::call_exchange_buffer(POLL, request, length),
+            Some(mask) => transport::masked_exchange(operation, request, length, mask),
+            None => transport::call_exchange_buffer(operation, request, length),
         };
         match result {
             Err(RESTART_DEFERRED) => continue,

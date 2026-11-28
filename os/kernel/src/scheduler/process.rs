@@ -256,7 +256,7 @@ impl Kernel {
         }
     }
 
-    pub(super) fn terminal_readers(&mut self, deferred: u32) {
+    pub(super) fn terminal_readers(&mut self, waiters: u32) {
         let (mut ready, mut denied) = (0, 0);
         for slot in 0..self.tasks.len() {
             let task = &self.tasks[slot];
@@ -268,8 +268,7 @@ impl Kernel {
             }
             if !self.in_console_background(task.membership) {
                 ready |= bit;
-            } else if deferred & bit != 0 && matches!(task.state, State::DeferredReply { .. })
-                && self.check_terminal_access(slot, SIGTTIN) == Err(EIO)
+            } else if waiters & bit != 0 && self.check_terminal_access(slot, SIGTTIN) == Err(EIO)
             {
                 denied |= bit;
             }

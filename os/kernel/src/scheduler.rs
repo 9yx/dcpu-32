@@ -1851,6 +1851,22 @@ mod tests {
     }
 
     #[test]
+    fn terminal_readiness_reports_an_immediate_background_read_error() {
+        use dcpu32_os_abi::signal::{SIGTTIN, SIG_IGN};
+
+        let mut k = boot();
+        let (slot, child) = fork(&mut k, CLIENT);
+        run(&mut k, CLIENT, SETPGID, child, [0; 4]);
+        run(&mut k, slot, SIGACTION, SIGTTIN as u32, [SIG_IGN, 0, 0, 0]);
+        run(&mut k, slot, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(k.tasks[slot].state, State::AwaitingReply);
+
+        run(&mut k, SERVER, TTY_READERS, 0, [1 << slot, 0, 0, 0]);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [0, 1 << slot, 0, 0]);
+    }
+
+    #[test]
     fn terminal_stop_respects_masks_handlers_and_orphaned_groups() {
         use dcpu32_os_abi::signal::{signal_bit, SIGCONT, SIGTSTP, SIG_BLOCK, SIG_UNBLOCK};
 

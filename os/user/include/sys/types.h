@@ -6,6 +6,7 @@ typedef __PTRDIFF_TYPE__ ssize_t;
 typedef int pid_t;
 typedef long long off_t;
 typedef long long time_t;
+typedef long suseconds_t;
 typedef long long blkcnt_t;
 typedef int blksize_t;
 typedef unsigned long long ino_t;
