@@ -27,6 +27,8 @@ pub const RECEIVE_EVENT: u32 = 9;
 pub const RECEIVE_UART: u32 = 1;
 /// Kernel event at endpoint zero, with this selector in C.
 pub const EVENT_UART: u32 = 2;
+/// A resumed or regrouped process may have a pending console read.
+pub const EVENT_TTY_RECHECK: u32 = 3;
 pub const CALL_WRITE_BUFFER: u32 = 10;
 pub const COPY_TO_CALLER: u32 = 11;
 pub const CALL_READ_BUFFER: u32 = 12;
@@ -42,8 +44,11 @@ pub const TTY_FOREGROUND: u32 = 29;
 /// POSIX server only. Signal the console's foreground group. B is SIGINT,
 /// SIGTSTP, or zero (the original SIGINT request).
 pub const TTY_INTERRUPT: u32 = 30;
-/// POSIX server only. Return slots allowed to consume input for pending calls.
+/// POSIX server only. B lists deferred console readers to check for SIGTTIN.
+/// Return the readable slots in B and slots that must receive EIO in C.
 pub const TTY_READERS: u32 = 31;
+/// POSIX server only. A identifies the current caller and B selects SIGTTIN or SIGTTOU.
+pub const TTY_ACCESS: u32 = 32;
 pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;

@@ -3,14 +3,14 @@
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
 use dcpu32_os_abi::signal::{
-    CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
+    CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, RESTART_DEFERRED, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
     SIGPENDING, SIGRAISE, SIGRETURN,
 };
 use dcpu32_os_abi::{
     task_slot, BootTask, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
-    EVENT_UART, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
-    SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
+    EVENT_TTY_RECHECK, EVENT_UART, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
+    SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
 mod process;
@@ -195,6 +195,7 @@ pub struct Kernel {
     exited: [u32; MAX_TASKS],
     deferred_interrupts: u32,
     foreground_group: u32,
+    tty_recheck: bool,
     // The POSIX task can wait for the archive while it owns an app's call.
     reply_owner: [Option<usize>; MAX_TASKS],
     archive: bool,
@@ -211,6 +212,7 @@ impl Kernel {
             exited: [0; MAX_TASKS],
             deferred_interrupts: 0,
             foreground_group: 1,
+            tty_recheck: false,
             reply_owner: [None; MAX_TASKS],
             archive: false,
             prepared: None,
@@ -508,6 +510,11 @@ impl Kernel {
         }
     }
 
+    fn recheck_terminal(&mut self) {
+        self.tty_recheck = true;
+        self.wake_posix_receiver();
+    }
+
     fn receive(&mut self, server: usize, mode: Receive) {
         if self.reply_owner[server].is_some() {
             self.tasks[server].fail();
@@ -524,6 +531,11 @@ impl Kernel {
                 let slot = self.deferred_interrupts.trailing_zeros() as usize;
                 let pid = self.tasks[slot].pid;
                 self.tasks[server].frame.complete(0, 0, [pid, EVENT_INTERRUPT, 0, 0]);
+                self.tasks[server].state = State::Ready;
+                return;
+            }
+            if core::mem::take(&mut self.tty_recheck) {
+                self.tasks[server].frame.complete(0, 0, [0, EVENT_TTY_RECHECK, 0, 0]);
                 self.tasks[server].state = State::Ready;
                 return;
             }
@@ -580,6 +592,13 @@ impl Kernel {
         self.reply_owner[server] = None;
         let prepared = if server == SERVER { self.prepared.take() } else { None };
         match prepared {
+            None if server == SERVER && words[0] == RESTART_DEFERRED => {
+                // The server performed no operation. Retain the original
+                // request registers and re-execute the trap on continuation.
+                let task = &mut self.tasks[slot];
+                task.frame.pc = task.frame.pc.wrapping_sub(4);
+                task.interrupted = InterruptedCall::Retried;
+            }
             Some(Prepared::Fork(child)) => {
                 if words[0] == 0 && words[1] == self.tasks[child].pid {
                     self.tasks[child].state = State::Ready;
@@ -644,8 +663,12 @@ impl Kernel {
         // Only the server can acknowledge cancellation. It has already dropped
         // the pending I/O, so the client can run a handler or submit a new call.
         self.deferred_interrupts &= !(1 << slot);
-        self.tasks[slot].interrupted = InterruptedCall::Deferred;
-        self.tasks[slot].state = State::Ready;
+        let task = &mut self.tasks[slot];
+        // A SIGCONT may already have removed the signal that requested
+        // cancellation. No bytes were transferred, so default to retrying.
+        task.frame.complete(u32::MAX, 0, [RESTART_DEFERRED, 0, 0, 0]);
+        task.interrupted = InterruptedCall::Deferred;
+        task.state = State::Ready;
         self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
     }
 
@@ -740,7 +763,8 @@ impl Kernel {
             (REPLY_UIDS, SERVER) => self.reply_with_uids(frame.regs[A], frame.payload()),
             (TTY_FOREGROUND, SERVER) => self.terminal_foreground(frame.regs[B]),
             (TTY_INTERRUPT, SERVER) => self.terminal_interrupt(frame.regs[B]),
-            (TTY_READERS, SERVER) => self.terminal_readers(),
+            (TTY_READERS, SERVER) => self.terminal_readers(frame.regs[B]),
+            (TTY_ACCESS, SERVER) => self.terminal_access(frame.regs[B] as i32),
             (DEFER_REPLY, SERVER) => self.defer_reply(),
             (CANCEL_DEFERRED, SERVER) => self.cancel_deferred(frame.regs[A]),
             (4, SERVER) if self.reply_owner[SERVER].is_some() => {
@@ -975,6 +999,26 @@ mod tests {
         run(&mut k, SERVER, CANCEL_DEFERRED, 1, [0; 4]);
         assert_eq!(k.tasks[SERVER].frame.regs[EX], u32::MAX);
         assert_eq!(k.tasks[CLIENT].state, State::AwaitingReply);
+    }
+
+    #[test]
+    fn cancelled_deferred_call_retries_when_continue_discards_the_stop_signal() {
+        use dcpu32_os_abi::signal::{SIGCONT, SIGTTIN};
+
+        let mut k = boot();
+        let (slot, child) = fork(&mut k, CLIENT);
+        run(&mut k, slot, SIGACTION, SIGTTIN as u32, [0x500000, 0, 0, 0x500004]);
+        run(&mut k, slot, 1, SERVER_PID, [77, 0, 0, 0]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, DEFER_REPLY, child, [0; 4]);
+        run(&mut k, CLIENT, KILL, child, [SIGTTIN as u32, 0, 0, 0]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [child, EVENT_INTERRUPT, 0, 0]);
+        run(&mut k, CLIENT, KILL, child, [SIGCONT as u32, 0, 0, 0]);
+        run(&mut k, SERVER, CANCEL_DEFERRED, child, [0; 4]);
+        k.current = slot;
+        assert!(!k.selected().is_null());
+        assert_eq!(k.tasks[slot].frame.payload(), [RESTART_DEFERRED, 0, 0, 0]);
     }
 
     #[test]
@@ -1394,12 +1438,15 @@ mod tests {
 
     #[test]
     fn console_suspend_keeps_deferred_input_with_the_foreground_job() {
-        use dcpu32_os_abi::signal::{SIGCONT, SIGKILL, SIGTSTP};
+        use dcpu32_os_abi::signal::{SIGCONT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU, SIG_IGN};
         use dcpu32_os_abi::WUNTRACED;
 
         let mut k = boot();
         let (slot, child) = fork(&mut k, CLIENT);
         run(&mut k, CLIENT, SETPGID, child, [0; 4]);
+        run(&mut k, CLIENT, SIGACTION, SIGTTOU as u32, [SIG_IGN, 0, 0, 0]);
+        run(&mut k, CLIENT, TTY_ACCESS, child, [SIGTTIN as u32, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
         run(&mut k, CLIENT, TTY_READERS, 0, [0; 4]);
         assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
         run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
@@ -1428,13 +1475,18 @@ mod tests {
         run(&mut k, CLIENT, KILL, child, [SIGCONT as u32, 0, 0, 0]);
         assert_eq!(k.tasks[slot].state, State::DeferredReply);
         assert!(!k.tasks[slot].stopped);
-        run(&mut k, SERVER, TTY_READERS, 0, [0; 4]);
-        assert_eq!(k.tasks[SERVER].frame.payload()[0], 0);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.payload()[1], EVENT_TTY_RECHECK);
+        run(&mut k, SERVER, TTY_READERS, 0, [1 << slot, 0, 0, 0]);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [0; 4]);
+        run(&mut k, CLIENT, WAITPID, child, [WUNTRACED, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [child, (SIGTTIN as u32) << 8 | 0x7f, 0, 0]);
         run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
         run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         run(&mut k, SERVER, TTY_FOREGROUND, 1, [child, 0, 0, 0]);
         run(&mut k, SERVER, 3, 1, [0; 4]);
-        run(&mut k, SERVER, TTY_READERS, 0, [0; 4]);
+        run(&mut k, CLIENT, KILL, child, [SIGCONT as u32, 0, 0, 0]);
+        run(&mut k, SERVER, TTY_READERS, 0, [1 << slot, 0, 0, 0]);
         assert_eq!(k.tasks[SERVER].frame.payload()[0], 1 << slot);
     }
 

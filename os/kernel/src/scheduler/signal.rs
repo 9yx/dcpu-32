@@ -10,13 +10,15 @@ const EINTR: u32 = 4;
 const KILL_BIT: u32 = 1 << (SIGKILL - 1);
 const CONT_BIT: u32 = 1 << (SIGCONT - 1);
 const CHILD_BIT: u32 = 1 << (SIGCHLD - 1);
-const TSTP_BIT: u32 = 1 << (SIGTSTP - 1);
+const JOB_STOPS: [i32; 3] = [SIGTSTP, SIGTTIN, SIGTTOU];
+const JOB_STOP_BITS: u32 = (1 << (SIGTSTP - 1)) | (1 << (SIGTTIN - 1)) | (1 << (SIGTTOU - 1));
 
 #[derive(Clone, Copy)]
 pub(super) enum InterruptedCall {
     None,
     Wait,
     Deferred,
+    Retried,
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +186,10 @@ impl Signals {
         Ok(saved.context)
     }
 
+    pub(super) fn blocks_or_ignores(&self, signal: i32) -> bool {
+        self.mask & (1 << (signal - 1)) != 0 || self.actions[signal as usize - 1].handler == SIG_IGN
+    }
+
     pub(super) fn deliverable(&self) -> u32 {
         self.pending & !self.mask
     }
@@ -211,8 +217,10 @@ impl Signals {
                 // The trap saved the PC immediately after the four-byte syscall.
                 user.pc = user.pc.wrapping_sub(4);
             }
-            InterruptedCall::Deferred if restart => {
-                user.complete(u32::MAX, 0, [RESTART_DEFERRED, 0, 0, 0]);
+            InterruptedCall::Deferred | InterruptedCall::Retried if restart => (),
+            InterruptedCall::Retried => {
+                user.pc = user.pc.wrapping_add(4);
+                user.complete(u32::MAX, 0, [EINTR, 0, 0, 0]);
             }
             _ => user.complete(u32::MAX, 0, [EINTR, 0, 0, 0]),
         }
@@ -312,9 +320,9 @@ impl Kernel {
                 }
                 return Ok(());
             }
-            SIGTSTP => self.tasks[slot].signals.pending &= !CONT_BIT,
+            SIGTSTP | SIGTTIN | SIGTTOU => self.tasks[slot].signals.pending &= !CONT_BIT,
             SIGCONT => {
-                self.tasks[slot].signals.pending &= !TSTP_BIT;
+                self.tasks[slot].signals.pending &= !JOB_STOP_BITS;
                 self.set_stopped(slot, None);
             }
             // A stopped process can be killed without a continue report.
@@ -328,23 +336,27 @@ impl Kernel {
 
     fn apply_default_stop(&mut self, slot: usize) -> bool {
         let task = &self.tasks[slot];
-        if task.stopped
-            || task.signals.deliverable() & (TSTP_BIT | KILL_BIT) != TSTP_BIT
-            || task.signals.actions[SIGTSTP as usize - 1].handler != SIG_DFL
-        {
+        let ready = task.signals.deliverable();
+        if task.stopped || ready & JOB_STOP_BITS == 0 || ready & KILL_BIT != 0 {
             return false;
         }
-        let may_stop = !self.orphaned_group(task.membership);
-        self.tasks[slot].signals.pending &= !TSTP_BIT;
-        if may_stop {
-            self.set_stopped(slot, Some(SIGTSTP));
+        let mut defaults = JOB_STOPS.into_iter().filter(|&signal| {
+            ready & (1 << (signal - 1)) != 0 && task.signals.actions[signal as usize - 1].handler == SIG_DFL
+        });
+        let Some(signal) = defaults.next() else { return false; };
+        if self.orphaned_group(task.membership) {
+            let mask = defaults.fold(1 << (signal - 1), |bits, other| bits | (1 << (other - 1)));
+            self.tasks[slot].signals.pending &= !mask;
+            return false;
         }
-        may_stop
+        self.tasks[slot].signals.pending &= !(1 << (signal - 1));
+        self.set_stopped(slot, Some(signal));
+        true
     }
 
     pub(super) fn interrupt_for_signal(&mut self, slot: usize) {
         // A default stop leaves waitpid and deferred I/O attached. A caught
-        // SIGTSTP uses the normal signal interruption and restart rules.
+        // job-control signal uses the normal interruption and restart rules.
         if self.apply_default_stop(slot) {
             return;
         }
@@ -392,9 +404,13 @@ impl Kernel {
         let slot = self.current;
         let pending = self.tasks[slot].signals.pending;
         if pending == 0 {
+            // SIGCONT can discard the pending stop after the retry was queued.
+            if !matches!(self.tasks[slot].interrupted, InterruptedCall::None) {
+                self.tasks[slot].interrupted = InterruptedCall::None;
+            }
             return true;
         }
-        if pending & TSTP_BIT != 0 && self.apply_default_stop(slot) {
+        if pending & JOB_STOP_BITS != 0 && self.apply_default_stop(slot) {
             return false;
         }
         let task = &mut self.tasks[slot];

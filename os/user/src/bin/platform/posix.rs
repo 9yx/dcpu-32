@@ -3,7 +3,7 @@
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller,
     receive_event_with_uart, reply, reply_with_signal, reply_with_uids, server::Server, signal::SIGPIPE,
-    terminal_foreground, terminal_readers, terminal_signal, Message, ServerEvent, EPIPE,
+    terminal_access, terminal_foreground, terminal_readiness, terminal_signal, Message, ServerEvent, EPIPE,
 };
 
 fn put(byte: u8) {
@@ -28,7 +28,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_buffer_copy(copy_to_caller)
         .with_input_copy(copy_from_caller)
         .with_terminal_foreground(terminal_foreground)
-        .with_terminal_readers(terminal_readers)
+        .with_terminal_access(terminal_access, terminal_readiness)
         .with_tmpfs(tmpfs)
 }
 
@@ -78,6 +78,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
                 }
             }
             ServerEvent::Uart => unsafe { UART_ACK.write_volatile(1) },
+            ServerEvent::TerminalRecheck => (),
         }
         if !server.take_terminal_signal().is_none_or(terminal_signal) {
             return 1;

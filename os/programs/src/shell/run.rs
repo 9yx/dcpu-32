@@ -5,7 +5,7 @@ use super::jobs::{Job, Jobs};
 use super::redirection::{self, SavedDescriptors};
 use super::{syntax::{MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, write_all}, startup::Startup};
-use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGTSTP};
+use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
     close, dup2, execve, exit, fcntl, fork, open, pipe, read, tcgetattr, waitpid,
     CWD_MAX, EACCES, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
@@ -116,7 +116,8 @@ impl Shell<'_> {
             }
             self.terminal = Terminal::owned_by_shell(fd);
             if self.terminal.is_some()
-                && sigaction(SIGTSTP, Some(SigAction::handler(interrupt_prompt, 0, SA_RESTART))).is_err()
+                && (sigaction(SIGTSTP, Some(SigAction::handler(interrupt_prompt, 0, SA_RESTART))).is_err()
+                    || [SIGTTIN, SIGTTOU].into_iter().any(|signal| sigaction(signal, Some(SigAction::IGNORE)).is_err()))
             {
                 return 1;
             }
@@ -282,7 +283,9 @@ impl Shell<'_> {
                     if interactive && sigaction(SIGINT, Some(SigAction::DEFAULT)).is_err() {
                         exit(1);
                     }
-                    if launch.is_some() && sigaction(SIGTSTP, Some(SigAction::DEFAULT)).is_err() {
+                    if launch.is_some() && [SIGTSTP, SIGTTIN, SIGTTOU].into_iter()
+                        .any(|signal| sigaction(signal, Some(SigAction::DEFAULT)).is_err())
+                    {
                         exit(1);
                     }
                     if launch.as_ref().is_some_and(|launch| !launch.wait_in_child()) {

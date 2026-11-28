@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import subprocess
 import sys
@@ -25,7 +26,7 @@ def rx(step, data):
 
 with tempfile.TemporaryDirectory() as tmp:
     events = Path(tmp) / "uart.events"
-    start = 1_250_000
+    start = 2_500_000
     quantum = 5_000
 
     def ticks(lower, upper):
@@ -34,12 +35,22 @@ with tempfile.TemporaryDirectory() as tmp:
     before = ticks(quantum, start)
     events.write_text(before)
     probe = run("run", jobs, start, "--events", str(events))
-    assert probe.stdout == b"foreground ready\n" and b"Running " in probe.stderr, probe
-    events.write_text(before + rx(start, b"old\n\x03new\n") + ticks(start, 3_000_000))
+    prefix = b"free\nrestart\nignore\nblocked\nresumed\nforeground ready\n"
+    assert probe.stdout == prefix and b"Running " in probe.stderr, probe
+    limit = 4_000_000
+    signal = before + rx(start, b"old\n\x03")
+    events.write_text(signal + ticks(start, limit))
+    suspended = run("run", jobs, limit, "--events", str(events))
+    prefix += b"reader resumed\n"
+    assert suspended.stdout == prefix and b"Waiting " in suspended.stderr, suspended
+    input_step = int(re.search(rb"Waiting steps=(\d+)", suspended.stderr)[1])
+    finish = 5_000_000
+    events.write_text(signal + ticks(start, input_step) + rx(input_step, b"new\n")
+                      + ticks(input_step, finish))
     for cache in ([], ["--no-cache"]):
-        result = run("run", jobs, 3_000_000, "--events", str(events), *cache)
+        result = run("run", jobs, finish, "--events", str(events), *cache)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
-        assert result.stdout == b"foreground ready\nnew\nconsole: stopped\n", result
+        assert result.stdout == prefix + b"new\nconsole: stopped\n", result
 
     prefix = rx(0, b"discard")
     events.write_text(prefix)
@@ -86,4 +97,4 @@ finally:
     os.close(slave)
     os.close(master)
 
-print("VINTR reached both foreground workers without a reader and the shell recovered from Ctrl+C")
+print("Foreground SIGINT, background SIGTTIN/SIGTTOU, TOSTOP and shell prompt recovery passed")

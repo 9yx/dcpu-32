@@ -2,7 +2,7 @@
 use super::{jobs::{Job, Jobs}, syntax::MAX_STAGES};
 use crate::io::{diagnostic, number, write_all};
 use dcpu32_user::signal::{
-    kill, sigpending, sigprocmask, signal_bit, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP, SIGTSTP,
+    kill, sigpending, sigprocmask, signal_bit, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
     SIG_BLOCK, SIG_SETMASK,
 };
 use dcpu32_user::{
@@ -316,6 +316,8 @@ fn report(jobs: &Jobs, job: &Job, listing: Listing, fd: i32) -> Result<(), u32> 
         _ if job.running() => b"Running ",
         Some(SIGSTOP) => b"Stopped (SIGSTOP) ",
         Some(SIGTSTP) => b"Stopped (SIGTSTP) ",
+        Some(SIGTTIN) => b"Stopped (SIGTTIN) ",
+        Some(SIGTTOU) => b"Stopped (SIGTTOU) ",
         _ => b"Stopped ",
     };
     write_all(fd, b"[")?;

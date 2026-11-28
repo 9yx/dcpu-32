@@ -11,7 +11,7 @@ pub const REPLY_UIDS: u32 = 27;
 pub const CANCEL_DEFERRED: u32 = 28;
 /// Kernel event at endpoint zero, with the PID in B and this selector in C.
 pub const EVENT_INTERRUPT: u32 = 1;
-/// Private IPC result consumed by the I/O wrapper, never a POSIX errno.
+/// Private retry result for effect-free IPC, never a POSIX errno.
 pub const RESTART_DEFERRED: u32 = 512;
 
 pub const SIGHUP: i32 = 1;
@@ -33,6 +33,8 @@ pub const SIGSTOP: i32 = 16;
 pub const SIGCONT: i32 = 17;
 pub const SIGCHLD: i32 = 18;
 pub const SIGTSTP: i32 = 19;
+pub const SIGTTIN: i32 = 20;
+pub const SIGTTOU: i32 = 21;
 
 pub const SIG_DFL: u32 = 0;
 pub const SIG_IGN: u32 = 1;
@@ -46,7 +48,7 @@ pub const SA_RESTART: u32 = 4;
 pub const SA_NOCLDSTOP: u32 = 8;
 pub const SA_NOCLDWAIT: u32 = 16;
 
-pub const SIGNALS: usize = SIGTSTP as usize;
+pub const SIGNALS: usize = SIGTTOU as usize;
 pub const SIGNAL_MASK: u32 = (1 << SIGNALS) - 1;
 pub const BLOCKABLE_SIGNALS: u32 = SIGNAL_MASK & !((1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1)));
 

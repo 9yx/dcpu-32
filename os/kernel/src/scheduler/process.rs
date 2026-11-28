@@ -1,13 +1,14 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL, SERVER};
-use dcpu32_os_abi::signal::{SIGINT, SIGTSTP};
+use dcpu32_os_abi::signal::{RESTART_DEFERRED, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_os_abi::{GETPGID, GETPPID, GETSID, SETPGID, SETSID, WCONTINUED, WNOHANG, WUNTRACED};
 
 const EPERM: u32 = 1;
 const ESRCH: u32 = 3;
 const EACCES: u32 = 13;
 const ENOTTY: u32 = 25;
+const EIO: u32 = 5;
 const CONSOLE_SESSION: u32 = 1;
 
 #[derive(Clone, Copy)]
@@ -116,8 +117,13 @@ impl Kernel {
             return Err(EPERM);
         }
         let parent = target.parent;
-        self.tasks[slot].membership.group = group;
-        self.check_waiting_parent(parent);
+        if self.tasks[slot].membership.group != group {
+            self.tasks[slot].membership.group = group;
+            self.check_waiting_parent(parent);
+            if self.tasks[slot].state == State::DeferredReply {
+                self.recheck_terminal();
+            }
+        }
         Ok(0)
     }
 
@@ -159,8 +165,10 @@ impl Kernel {
         } else if !self.group_members(group).any(|task| task.membership.session == session) {
             Err(EPERM)
         } else {
-            self.foreground_group = group;
-            Ok(0)
+            self.check_terminal_access(slot, SIGTTOU).map(|()| {
+                self.foreground_group = group;
+                0
+            })
         };
         match result {
             Ok(value) => self.tasks[self.current].frame.complete(0, 0, [value, 0, 0, 0]),
@@ -179,19 +187,71 @@ impl Kernel {
         })
     }
 
-    pub(super) fn terminal_readers(&mut self) {
-        let mut mask = 0;
-        for (slot, task) in self.tasks.iter().enumerate() {
-            let pending = task.state == State::DeferredReply
-                || self.reply_owner[SERVER] == Some(slot) && task.state == State::AwaitingReply;
-            if pending && !task.stopped && self.deferred_interrupts & (1 << slot) == 0
-                && (task.membership.session != CONSOLE_SESSION
-                    || task.membership.group == self.foreground_group)
+    fn in_console_background(&self, membership: Membership) -> bool {
+        self.tasks[0].alive() && membership.session == CONSOLE_SESSION
+            && membership.group != self.foreground_group
+    }
+
+    fn signal_group(&mut self, membership: Membership, signal: i32) {
+        for slot in 0..self.tasks.len() {
+            let task = &self.tasks[slot];
+            if !self.is_service(slot) && task.alive()
+                && task.membership.same_session(membership) && task.membership.group == membership.group
             {
-                mask |= 1 << slot;
+                self.queue_signal(slot, signal).expect("valid console signal");
             }
         }
-        self.tasks[SERVER].frame.complete(0, 0, [mask, 0, 0, 0]);
+    }
+
+    fn check_terminal_access(&mut self, slot: usize, signal: i32) -> Result<(), u32> {
+        let task = &self.tasks[slot];
+        if signal == SIGTTIN && task.stopped {
+            return Err(RESTART_DEFERRED);
+        }
+        if !self.in_console_background(task.membership) {
+            return Ok(());
+        }
+        if task.signals.blocks_or_ignores(signal) {
+            return if signal == SIGTTIN { Err(EIO) } else { Ok(()) };
+        }
+        if self.orphaned_group(task.membership) {
+            return Err(EIO);
+        }
+        self.signal_group(task.membership, signal);
+        Err(RESTART_DEFERRED)
+    }
+
+    pub(super) fn terminal_access(&mut self, signal: i32) {
+        let Some(slot) = self.transaction_owner() else { return; };
+        let result = match signal {
+            SIGTTIN | SIGTTOU => self.check_terminal_access(slot, signal),
+            _ => Err(EINVAL),
+        };
+        match result {
+            Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [0; 4]),
+            Err(errno) => self.tasks[SERVER].error(errno),
+        }
+    }
+
+    pub(super) fn terminal_readers(&mut self, deferred: u32) {
+        let (mut ready, mut denied) = (0, 0);
+        for slot in 0..self.tasks.len() {
+            let task = &self.tasks[slot];
+            let bit = 1 << slot;
+            let pending = task.state == State::DeferredReply
+                || self.reply_owner[SERVER] == Some(slot) && task.state == State::AwaitingReply;
+            if !pending || task.stopped || self.deferred_interrupts & bit != 0 {
+                continue;
+            }
+            if !self.in_console_background(task.membership) {
+                ready |= bit;
+            } else if deferred & bit != 0 && task.state == State::DeferredReply
+                && self.check_terminal_access(slot, SIGTTIN) == Err(EIO)
+            {
+                denied |= bit;
+            }
+        }
+        self.tasks[SERVER].frame.complete(0, 0, [ready, denied, 0, 0]);
     }
 
     pub(super) fn terminal_interrupt(&mut self, signal: u32) {
@@ -204,15 +264,7 @@ impl Kernel {
             }
         };
         if self.tasks[0].alive() {
-            for slot in 0..self.tasks.len() {
-                let task = &self.tasks[slot];
-                if !self.is_service(slot) && task.alive()
-                    && task.membership.session == CONSOLE_SESSION
-                    && task.membership.group == self.foreground_group
-                {
-                    self.queue_signal(slot, signal).expect("valid console signal");
-                }
-            }
+            self.signal_group(Membership { session: CONSOLE_SESSION, group: self.foreground_group }, signal);
         }
         self.tasks[self.current].frame.complete(0, 0, [0; 4]);
     }
@@ -225,6 +277,9 @@ impl Kernel {
         task.stopped = signal.is_some();
         let change = signal.map_or(JobChange::Continued, JobChange::Stopped);
         task.job_change = Some(change);
+        if signal.is_none() && task.state == State::DeferredReply {
+            self.recheck_terminal();
+        }
         let Some(parent) = self.process_slot(self.tasks[slot].parent)
             .filter(|&parent| self.tasks[parent].alive())
         else {

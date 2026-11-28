@@ -10,6 +10,7 @@ typedef unsigned char cc_t;
 #define ECHOE 4U
 #define ISIG 8U
 #define NOFLSH 16U
+#define TOSTOP 64U
 
 #define TCSANOW 0
 #define TCSADRAIN 1

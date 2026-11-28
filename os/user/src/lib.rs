@@ -35,7 +35,7 @@ pub const EMFILE: u32 = 24;
 pub const ENFILE: u32 = 23;
 pub const EPIPE: u32 = 32;
 pub use pipe::PIPE_BUF;
-const EIO: u32 = 5;
+pub const EIO: u32 = 5;
 const EINVAL: u32 = 22;
 pub const EEXIST: u32 = 17;
 pub const EXDEV: u32 = 18;
@@ -116,7 +116,8 @@ pub use transport::{
     cancel_deferred,
     copy_from_caller, copy_to_caller, defer_reply, exchange_archive, exec_caller, exit, fork_caller, getpgid, getpgrp,
     getppid, getsid, receive, receive_event, receive_event_with_uart, reply, reply_with_signal, reply_with_uids, setpgid, setsid, wait_for_uart,
-    terminal_foreground, terminal_interrupt, terminal_readers, terminal_signal, waitpid, ServerEvent,
+    terminal_access, terminal_foreground, terminal_interrupt, terminal_readers, terminal_readiness,
+    terminal_signal, waitpid, ServerEvent,
 };
 
 #[macro_export]

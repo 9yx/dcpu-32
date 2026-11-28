@@ -4,7 +4,7 @@ use dcpu32_os_abi::{
     ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
     COPY_TO_CALLER, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
-    EVENT_UART, IO_BUFFER_MAX, RECEIVE_UART, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
+    EVENT_TTY_RECHECK, EVENT_UART, IO_BUFFER_MAX, RECEIVE_UART, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -97,6 +97,7 @@ pub enum ServerEvent {
     Exit(u32),
     Interrupt(u32),
     Uart,
+    TerminalRecheck,
 }
 
 pub fn receive_event() -> Option<ServerEvent> {
@@ -110,6 +111,7 @@ pub fn receive_event_with_uart(watch_uart: bool) -> Option<ServerEvent> {
     (reply.status == 0).then(|| match (reply.endpoint, reply.words[1]) {
         (0, EVENT_INTERRUPT) => ServerEvent::Interrupt(reply.words[0]),
         (0, EVENT_UART) => ServerEvent::Uart,
+        (0, EVENT_TTY_RECHECK) => ServerEvent::TerminalRecheck,
         (0, _) => ServerEvent::Exit(reply.words[0]),
         (pid, _) => ServerEvent::Call(pid, reply.words),
     })
@@ -138,8 +140,17 @@ pub fn terminal_signal(signal: i32) -> bool {
 }
 
 pub fn terminal_readers() -> u32 {
-    let response = invoke(TTY_READERS, 0, [0; 4]);
-    if response.status == 0 { response.words[0] } else { 0 }
+    terminal_readiness(0).0
+}
+
+pub fn terminal_readiness(waiters: u32) -> (u32, u32) {
+    let response = invoke(TTY_READERS, 0, [waiters, 0, 0, 0]);
+    if response.status == 0 { (response.words[0], response.words[1]) } else { (0, 0) }
+}
+
+pub fn terminal_access(caller: u32, signal: i32) -> Result<(), u32> {
+    let response = invoke(TTY_ACCESS, caller, [signal as u32, 0, 0, 0]);
+    if response.status == 0 { Ok(()) } else { Err(response.words[0]) }
 }
 
 pub fn reply(caller: u32, words: Message) -> bool {

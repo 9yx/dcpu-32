@@ -1,10 +1,14 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_user::signal::{kill, SIGINT, SIGKILL};
+use dcpu32_user::signal::{
+    kill, sigaction, sigprocmask, signal_bit, SigAction,
+    SA_RESTART, SIGCONT, SIGINT, SIGKILL, SIGTTIN, SIGTTOU, SIG_BLOCK, SIG_UNBLOCK,
+};
+use dcpu32_user::termios::{TCSAFLUSH, TCSANOW, TOSTOP};
 use dcpu32_user::{
-    close, exit, fork, getpgrp, getsid, pipe, read, setpgid, setsid, tcgetpgrp, tcsetpgrp, waitpid, write,
-    EBADF, ENOTTY, EPERM,
+    close, exit, fork, getpgrp, getsid, pipe, read, setpgid, setsid, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, waitpid, write,
+    EBADF, EINTR, EIO, ENOTTY, EPERM, WUNTRACED,
 };
 
 dcpu32_user::entry!(run);
@@ -38,6 +42,7 @@ fn run() -> i32 {
     assert_eq!(getsid(detached), Ok(detached));
     assert_eq!(tcsetpgrp(0, detached), Err(EPERM));
 
+    background_output(shell);
     let leader = fork().unwrap();
     if leader == 0 {
         spin();
@@ -58,8 +63,99 @@ fn run() -> i32 {
     tcsetpgrp(0, shell).unwrap();
     kill(detached, SIGKILL).unwrap();
     assert_eq!(waitpid(detached, 0), Ok((detached, SIGKILL)));
-    let mut line = [0; 8];
-    assert_eq!(read(0, &mut line), Ok(4));
-    assert_eq!(&line[..4], b"new\n");
+    background_reader();
     exit(0);
+}
+
+fn await_stop(pid: i32, signal: i32) {
+    assert_eq!(waitpid(pid, WUNTRACED), Ok((pid, signal << 8 | 0x7f)));
+}
+
+fn background_output(shell: i32) {
+    let initial = tcgetattr(0).unwrap();
+    assert_eq!(initial.c_lflag & TOSTOP, 0);
+    sigaction(SIGTTOU, Some(SigAction::IGNORE)).unwrap();
+    let settings = fork().unwrap();
+    if settings == 0 {
+        setpgid(0, 0).unwrap();
+        sigaction(SIGTTOU, Some(SigAction::DEFAULT)).unwrap();
+        assert_eq!(write(1, b"free\n"), Ok(5));
+        let mut attrs = initial;
+        attrs.c_lflag |= TOSTOP;
+        assert_eq!(tcsetattr(0, TCSAFLUSH, &attrs), Ok(()));
+        assert_eq!(tcgetattr(0), Ok(attrs));
+        exit(0);
+    }
+    await_stop(settings, SIGTTOU);
+    assert_eq!(tcgetattr(0), Ok(initial));
+    kill(settings, SIGCONT).unwrap();
+    await_stop(settings, SIGTTOU);
+    tcsetpgrp(0, settings).unwrap();
+    kill(settings, SIGCONT).unwrap();
+    assert_eq!(waitpid(settings, 0), Ok((settings, 0)));
+
+    sigaction(SIGTTOU, Some(SigAction::DEFAULT)).unwrap();
+    assert_eq!(write(1, b"denied"), Err(EIO));
+    assert_eq!(read(0, &mut [0]), Err(EIO));
+    assert_eq!(tcsetpgrp(0, shell), Err(EIO));
+    sigaction(SIGTTOU, Some(SigAction::IGNORE)).unwrap();
+    tcsetpgrp(0, shell).unwrap();
+
+    let writer = fork().unwrap();
+    if writer == 0 {
+        let group = setpgid(0, 0).and_then(|()| getpgrp()).unwrap();
+        sigaction(SIGTTOU, Some(SigAction::handler(on_ttou, 0, 0))).unwrap();
+        assert_eq!(write(1, b"denied"), Err(EINTR));
+        assert_eq!(tcsetpgrp(0, group), Err(EINTR));
+        sigaction(SIGTTOU, Some(SigAction::handler(ignore_on_ttou, 0, SA_RESTART))).unwrap();
+        assert_eq!(write(1, b"restart\n"), Ok(8));
+        assert_eq!(write(1, b"ignore\n"), Ok(7));
+        sigaction(SIGTTOU, Some(SigAction::DEFAULT)).unwrap();
+        let bit = signal_bit(SIGTTOU);
+        sigprocmask(SIG_BLOCK, bit).unwrap();
+        assert_eq!(write(1, b"blocked\n"), Ok(8));
+        sigprocmask(SIG_UNBLOCK, bit).unwrap();
+        assert_eq!(write(1, b"resumed\n"), Ok(8));
+        exit(0);
+    }
+    await_stop(writer, SIGTTOU);
+    tcsetpgrp(0, writer).unwrap();
+    kill(writer, SIGCONT).unwrap();
+    assert_eq!(waitpid(writer, 0), Ok((writer, 0)));
+    tcsetpgrp(0, shell).unwrap();
+    tcsetattr(0, TCSANOW, &initial).unwrap();
+}
+
+extern "C" fn on_ttou(signal: i32) {
+    assert_eq!(signal, SIGTTOU);
+}
+
+extern "C" fn ignore_on_ttou(signal: i32) {
+    assert_eq!(signal, SIGTTOU);
+    sigaction(SIGTTOU, Some(SigAction::IGNORE)).unwrap();
+}
+
+fn background_reader() {
+    let reader = fork().unwrap();
+    if reader == 0 {
+        setpgid(0, 0).unwrap();
+        sigaction(SIGTTIN, Some(SigAction::IGNORE)).unwrap();
+        assert_eq!(read(0, &mut [0]), Err(EIO));
+        sigaction(SIGTTIN, Some(SigAction::DEFAULT)).unwrap();
+        let bit = signal_bit(SIGTTIN);
+        sigprocmask(SIG_BLOCK, bit).unwrap();
+        assert_eq!(read(0, &mut [0]), Err(EIO));
+        sigprocmask(SIG_UNBLOCK, bit).unwrap();
+        let mut line = [0; 8];
+        assert_eq!(read(0, &mut line), Ok(4));
+        assert_eq!(&line[..4], b"new\n");
+        exit(0);
+    }
+    await_stop(reader, SIGTTIN);
+    kill(reader, SIGCONT).unwrap();
+    await_stop(reader, SIGTTIN);
+    assert_eq!(write(1, b"reader resumed\n"), Ok(15));
+    tcsetpgrp(0, reader).unwrap();
+    kill(reader, SIGCONT).unwrap();
+    assert_eq!(waitpid(reader, 0), Ok((reader, 0)));
 }
