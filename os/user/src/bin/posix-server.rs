@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_user::{receive, reply, server::dispatch};
+use dcpu32_user::{receive, reply, server::Server};
 
 dcpu32_user::entry!(run);
 
@@ -11,8 +11,9 @@ fn put(byte: u8) {
 }
 
 fn run() -> i32 {
+    let mut server = Server::new();
     while let Some((caller, request)) = receive() {
-        if !reply(caller, dispatch(caller, request, put)) {
+        if !reply(caller, server.dispatch(caller, request, put)) {
             return 1;
         }
     }

@@ -52,3 +52,21 @@ pub extern "C" fn getpid() -> c_int {
         Err(errno) => failure(errno as c_int) as c_int,
     }
 }
+
+#[no_mangle]
+pub extern "C" fn close(fd: c_int) -> c_int {
+    match crate::close(fd) {
+        Ok(()) => 0,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn dup(fd: c_int) -> c_int {
+    crate::dup(fd).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+#[no_mangle]
+pub extern "C" fn dup2(fd: c_int, target: c_int) -> c_int {
+    crate::dup2(fd, target).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}

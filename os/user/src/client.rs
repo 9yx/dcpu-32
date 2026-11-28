@@ -37,18 +37,34 @@ pub fn getpid() -> Result<u32, u32> {
     call([GETPID, 0, 0, 0])
 }
 
+#[cfg(target_arch = "dcpu32")]
+pub fn close(fd: i32) -> Result<(), u32> {
+    call([CLOSE, fd as u32, 0, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn dup(fd: i32) -> Result<i32, u32> {
+    call([DUP, fd as u32, 0, 0]).map(|fd| fd as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn dup2(fd: i32, target: i32) -> Result<i32, u32> {
+    call([DUP2, fd as u32, target as u32, 0]).map(|fd| fd as i32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{server::dispatch, EBADF};
+    use crate::{server::Server, EBADF};
 
     #[test]
     fn writes_binary_across_messages_and_validates_empty_fd() {
         let input = b"\0\x80\xffabcdefghijk";
         let mut output = [0; 14];
         let mut offset = 0;
+        let mut server = Server::new();
         let mut call = |message| {
-            let [errno, count, ..] = dispatch(1, message, |b| {
+            let [errno, count, ..] = server.dispatch(1, message, |b| {
                 output[offset] = b;
                 offset += 1;
             });

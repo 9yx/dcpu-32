@@ -11,6 +11,9 @@ extern "C" {
 #define STDERR_FILENO 2
 ssize_t write(int fd, const void *buf, size_t count);
 pid_t getpid(void);
+int close(int fd);
+int dup(int fd);
+int dup2(int fd, int target);
 
 #ifdef __cplusplus
 }

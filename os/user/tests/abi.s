@@ -18,6 +18,26 @@ _start:
     LI B, 9
     BNE C, B, fail
     LI A, 1
+    CALL dup
+    BNE A, ZERO, fail
+    LI A, 1
+    CALL close
+    BNE A, ZERO, fail
+    LI A, 1
+    SET B, ZERO
+    SET C, ZERO
+    CALL write
+    LI B, -1
+    BNE A, B, fail
+    SET A, ZERO
+    LI B, 2
+    CALL dup2
+    LI B, 2
+    BNE A, B, fail
+    SET A, ZERO
+    CALL close
+    BNE A, ZERO, fail
+    LI A, 2
     LA B, passed
     LI C, 9
     CALL write

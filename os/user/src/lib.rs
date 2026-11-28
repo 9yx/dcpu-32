@@ -2,10 +2,12 @@
 
 //! User-side interfaces for the DCPU-32 microkernel.
 
+mod descriptors;
 mod protocol;
 pub mod server;
 pub use protocol::Message;
 pub const EBADF: u32 = 9;
+pub const EMFILE: u32 = 24;
 #[cfg(any(target_arch = "dcpu32", test))]
 const EIO: u32 = 5;
 const EINVAL: u32 = 22;
@@ -17,7 +19,7 @@ mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
-pub use client::{getpid, write};
+pub use client::{close, dup, dup2, getpid, write};
 #[cfg(target_arch = "dcpu32")]
 pub use transport::{exit, receive, reply};
 

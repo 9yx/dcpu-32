@@ -19,7 +19,9 @@ trap 'rm -rf "$tmp"' EXIT
 #include <errno.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 int check(void) {
-    return getpid() > 0 && write(STDOUT_FILENO, "x", 1) == 1 && errno != EBADF;
+    int fd = dup(STDOUT_FILENO);
+    return getpid() > 0 && dup2(fd, STDERR_FILENO) == STDERR_FILENO &&
+           close(fd) == 0 && write(STDERR_FILENO, "x", 1) == 1 && errno != EBADF;
 }
 C
 RUSTC="$rustc" cargo build --manifest-path "$root/os/Cargo.toml" --release --locked \
