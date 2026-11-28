@@ -2,12 +2,16 @@
 mod case;
 use super::{parameters::Expansion, variables::{name_byte, valid_name}};
 mod conditional;
+mod for_loop;
+#[cfg(target_arch = "dcpu32")]
+pub(super) use for_loop::{ForItems, ForLoop};
 #[cfg(any(target_arch = "dcpu32", test))]
 mod pattern;
 #[cfg(target_arch = "dcpu32")]
 pub(super) use case::CaseArms;
 
-use conditional::{Keyword, MAX_COMPOUND_DEPTH};
+use conditional::Keyword;
+pub(super) use conditional::MAX_COMPOUND_DEPTH;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub(super) use conditional::Compound;
 #[cfg(target_arch = "dcpu32")]
@@ -30,15 +34,15 @@ pub enum Error {
 
 #[derive(Clone, Copy)]
 struct Word {
-    start: usize,
-    end: usize,
+    start: u16,
+    end: u16,
 }
 
 impl Word {
     const EMPTY: Self = Self { start: 0, end: 0 };
 
     fn get(self, text: &[u8]) -> &[u8] {
-        &text[self.start..self.end]
+        &text[usize::from(self.start)..usize::from(self.end)]
     }
 }
 
@@ -470,7 +474,7 @@ impl Fields<'_> {
     fn flush(&mut self, end: usize) -> Result<(), Error> {
         if self.keep_empty || end != self.start {
             let args = self.arguments.as_deref_mut().unwrap();
-            *args.get_mut(self.count).ok_or(Error::Limit)? = Word { start: self.start, end };
+            *args.get_mut(self.count).ok_or(Error::Limit)? = Word { start: self.start as u16, end: end as u16 };
             self.count += 1;
         }
         self.start = end;
@@ -484,7 +488,7 @@ impl Fields<'_> {
             self.flush(end)?;
             Ok(if self.count == 0 { Token::Absent } else { Token::Words(self.count) })
         } else if end != self.start || self.keep_empty {
-            Ok(Token::Word(Word { start: self.start, end }))
+            Ok(Token::Word(Word { start: self.start as u16, end: end as u16 }))
         } else {
             Ok(Token::Absent)
         }
@@ -1034,6 +1038,38 @@ mod tests {
         let mut output = [0; MAX_LINE];
         let (_, value, _) = assignment(b"B=$M", context, &mut output).unwrap();
         assert_eq!(value, b" a , ,b , ");
+    }
+
+    #[test]
+    fn for_header_and_expanded_items_follow_their_distinct_rules() {
+        use super::super::parameters::Values;
+        use for_loop::ForItems;
+        let text = b"for item\nin one '' \"$@\"; do pwd\ndone >output";
+        let pipeline = Pipeline::parse(text, 0).unwrap();
+        let Compound::For(spec) = Compound::parse(pipeline.compound(0, text).unwrap()).unwrap()
+            else { panic!("expected for stage"); };
+        assert_eq!(spec.name, b"item");
+        assert_eq!(spec.body.trim_ascii(), b"pwd");
+        let mut items = ForItems::new();
+        let context = Expansion {
+            values: Values::Initial(&[b"two words", b""]), ..Expansion::new(0, None)
+        };
+        items.load(spec.words, context).unwrap();
+        assert!(items.values().eq([b"one".as_slice(), b"", b"two words", b""]));
+        assert_eq!(pipeline.redirections(0).next().unwrap().operand, b"output");
+        assert!(parse_list(b"for item do :; done").is_ok());
+        assert!(parse_list(b"for item in ; do :; done").is_ok());
+        assert!(parse_list(b"for item in words # comment\ndo :; done").is_ok());
+        assert_eq!(parse_list(b"for item in words").err(), Some(Error::Incomplete));
+        assert_eq!(parse_list(b"for item\n; do :; done").err(), Some(Error::Syntax));
+        assert_eq!(parse_list(b"for 'item' in words; do :; done").err(), Some(Error::Syntax));
+        assert_eq!(parse_list(b"for item in a | b; do :; done").err(), Some(Error::Syntax));
+        let values = [&b""[..]; 128];
+        let context = Expansion { values: Values::Initial(&values), ..context };
+        items.load(None, context).unwrap();
+        assert_eq!(items.values().count(), 128);
+        items.load(Some(br#""$@""#), context).unwrap();
+        assert_eq!(items.values().count(), 128);
     }
 
     #[test]

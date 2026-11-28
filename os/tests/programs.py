@@ -151,6 +151,11 @@ exit 0; missing
              b"2 /tmp/37\nshell status 0\n"),
             ("command", b"pwd; if :; then pwd; else cat | ; fi\n",
              b"sh: syntax error\nshell status 2\n"),
+            ("command", b"pwd; for item in x; do cat | ; done\n",
+             b"sh: syntax error\nshell status 2\n"),
+            ("command", b"for item in x; do pwd\n",
+             b"sh: syntax error: unexpected end of input\nshell status 2\n"),
+            ("command", b"for item in x; do exit 49; done; pwd\n", b"shell status 49\n"),
             ("command", b"pwd; case y in y) pwd;; n) cat | ;; esac\n",
              b"sh: syntax error\nshell status 2\n"),
             ("command", b"case y in y) pwd;;\n",
@@ -446,10 +451,50 @@ cat /export-check >>/tmp/replay
 sh /tmp/replay
 """
             export_check = b'check-cwd --environment QUOTE UNBOUND U\n'
+            for_cases = br"""
+set -- first '' 'two words'
+for item do
+    check-cwd --arguments "$item"
+    set -- replaced
+done
+check-cwd --arguments "$#" "$1" "$item"
+LIST='a,b,,c'
+IFS=,
+for item in prefix $LIST "$@" "x y" ''; do
+    check-cwd --arguments "$item"
+    LIST=mutated
+    IFS=
+    set -- gone
+done
+unset IFS
+for item in; do missing; done && pwd
+for item in $NOT_SET; do missing; done && pwd
+test "$item" = '' && pwd
+for item in selected; do test ''; done
+test "$?" -eq 1 && pwd
+export ITEM
+for ITEM in exported; do check-cwd --environment ITEM; done
+for outer in a b; do
+    for inner in x y; do
+        check-cwd --arguments "$outer" "$inner"
+        continue 2
+    done
+    missing
+done
+for outer in outer; do for inner in inner; do break 2; done; missing; done
+for item in chosen; do check-cwd --arguments "$item"; done >/tmp/for
+cat /tmp/for
+for item in x y; do cat /sample; done | wc -c
+A=initial
+for item in child; do A=$item; done & wait $!
+test "$A" = initial && pwd
+for a in a; do for b in b; do for c in c; do for d in d; do cat /sample | wc -c; done; done; done; done
+for a in a; do for b in b; do for c in c; do for d in d; do pwd; done & wait $!; done; done; done
+"""
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables,
-                                            "export-check": export_check},
+                                            "export-check": export_check, "for-cases": for_cases},
                  links=(("sample-link", "sample"), ("dangling", "missing")), private=b"secret")
             events = temp / "uart.events"
             commands = b"sh /predicates\nexit\n"
@@ -503,4 +548,12 @@ sh /tmp/replay
             for image in shell_images:
                 expect(run(image, volume, 190_000_000, "--events", events), expected)
             print("POSIX variables passed with assignments, scoped environments, export, unset and IFS")
+            commands = b"sh /for-cases\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /for-cases\n[first]\n[]\n[two words]\n[1]\n[replaced]\n[two words]\n"
+                        b"[prefix]\n[a]\n[b]\n[]\n[c]\n[replaced]\n[x y]\n[]\n"
+                        b"/\n/\n/\n/\nITEM=exported\n[a]\n[x]\n[b]\n[x]\n[chosen]\n24\n/\n12\n/\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 170_000_000, "--events", events), expected)
+            print("POSIX for passed with frozen arguments, field splitting, loop control, pipelines and jobs")
         print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

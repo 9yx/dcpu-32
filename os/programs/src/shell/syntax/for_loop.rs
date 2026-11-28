@@ -1,0 +1,140 @@
+//! The for header and the expanded list of values used by its body.
+use super::{
+    comment_end,
+    conditional::{Keyword, Lists},
+    skip_layout, valid_name, word_break, Error, Expansion, Lexer, MAX_LINE,
+};
+#[cfg(any(target_arch = "dcpu32", test))]
+use super::{Token, Word};
+
+// The process-entry ABI admits 128 arguments and 4096 bytes of argv/envp.
+#[cfg(any(target_arch = "dcpu32", test))]
+const ITEM_COUNT: usize = 128;
+#[cfg(any(target_arch = "dcpu32", test))]
+const ITEM_BYTES: usize = 4096;
+
+#[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+pub(in crate::shell) struct ForLoop<'a> {
+    pub name: &'a [u8],
+    pub words: Option<&'a [u8]>,
+    pub body: &'a [u8],
+}
+
+impl<'a> ForLoop<'a> {
+    pub(super) fn parse(lists: &mut Lists<'a>) -> Result<Self, Error> {
+        let line = lists.line;
+        let start = skip_layout(line, lists.at, false);
+        let name_end = checked_word(line, start)?;
+        let name = &line[start..name_end];
+        if !valid_name(name) {
+            return Err(Error::Syntax);
+        }
+
+        let mut at = skip_layout(line, name_end, true);
+        let words = if let Some((Keyword::In, after)) = Keyword::at(line, at) {
+            let (end, next) = checked_list(line, after)?;
+            at = skip_layout(line, next, true);
+            Some(&line[after..end])
+        } else {
+            if line.get(at) == Some(&b';') {
+                // A semicolon may follow the name, but not a preceding line break.
+                if at != skip_layout(line, name_end, false) {
+                    return Err(Error::Syntax);
+                }
+                at = skip_layout(line, at + 1, true);
+            }
+            None
+        };
+        lists.at = match Keyword::at(line, at) {
+            Some((Keyword::Do, next)) => next,
+            _ if at == line.len() => return Err(Error::Incomplete),
+            _ => return Err(Error::Syntax),
+        };
+        let (body, _) = lists.take(&[Keyword::Done])?;
+        Ok(Self { name, words, body })
+    }
+}
+
+#[inline(never)]
+fn checked_word(line: &[u8], at: usize) -> Result<usize, Error> {
+    if line.get(at).is_none_or(|&byte| word_break(byte) || matches!(byte, b'#' | b'(' | b')')) {
+        return Err(Error::Syntax);
+    }
+    let mut output = [0; MAX_LINE];
+    let mut lexer = Lexer { line, at, used: 0, expansion: Expansion::syntax() };
+    lexer.word(&mut output, false, None, None)?;
+    Ok(lexer.at)
+}
+
+fn checked_list(line: &[u8], mut at: usize) -> Result<(usize, usize), Error> {
+    loop {
+        at = skip_layout(line, at, false);
+        match line.get(at) {
+            Some(b'\n' | b';') => return Ok((at, at + 1)),
+            Some(b'#') => {
+                let newline = comment_end(line, at);
+                if newline == line.len() {
+                    return Err(Error::Incomplete);
+                }
+                return Ok((at, newline + 1));
+            }
+            None => return Err(Error::Incomplete),
+            _ => at = checked_word(line, at)?,
+        }
+    }
+}
+
+#[cfg(any(target_arch = "dcpu32", test))]
+pub(in crate::shell) struct ForItems {
+    text: [u8; ITEM_BYTES],
+    fields: [Word; ITEM_COUNT],
+    len: usize,
+}
+
+#[cfg(any(target_arch = "dcpu32", test))]
+impl ForItems {
+    pub(in crate::shell) const fn new() -> Self {
+        Self { text: [0; ITEM_BYTES], fields: [Word::EMPTY; ITEM_COUNT], len: 0 }
+    }
+
+    // Expand before the first iteration so the body can freely replace its
+    // own named and positional parameters without changing the stored items.
+    #[inline(never)]
+    pub(in crate::shell) fn load(&mut self, words: Option<&[u8]>, expansion: Expansion<'_>) -> Result<(), Error> {
+        self.len = 0;
+        if let Some(line) = words {
+            let mut lexer = Lexer { line, at: 0, used: 0, expansion };
+            loop {
+                lexer.at = skip_layout(line, lexer.at, false);
+                if lexer.at == line.len() {
+                    break;
+                }
+                let start = lexer.at;
+                let fields = &mut self.fields[self.len..];
+                if let Token::Words(count) = lexer.word(&mut self.text, false, None, Some(fields))? {
+                    self.len += count;
+                }
+                if lexer.at == start {
+                    return Err(Error::Syntax);
+                }
+            }
+        } else {
+            let mut used = 0;
+            for index in 0..expansion.values.len() {
+                let value = expansion.values.get(index).unwrap();
+                let end = used + value.len();
+                let slot = self.text.get_mut(used..end).ok_or(Error::Limit)?;
+                let field = self.fields.get_mut(index).ok_or(Error::Limit)?;
+                slot.copy_from_slice(value);
+                *field = Word { start: used as u16, end: end as u16 };
+                used = end;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::shell) fn values(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.fields[..self.len].iter().map(|field| field.get(&self.text))
+    }
+}

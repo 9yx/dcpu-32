@@ -1,12 +1,12 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::directory;
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, SavedDescriptors};
 use super::variables::{split_assignment, valid_name, Edits, Variables};
-use super::{syntax::{CaseArms, CommandList, Compound, Link, LoopLists, MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
+use super::{syntax::{CaseArms, CommandList, Compound, ForItems, ForLoop, Link, LoopLists, MAX_ARGS, MAX_COMPOUND_DEPTH, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
@@ -17,6 +17,17 @@ use dcpu32_user::{
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
 const NAME: &[u8] = b"sh";
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+struct ForSnapshots([RefCell<ForItems>; MAX_COMPOUND_DEPTH as usize]);
+
+// A shell has one execution thread and its signal handlers do not use this
+// workspace. After fork the child has a private copy, including the borrow
+// state of any lists still in use by its inherited execution frames.
+unsafe impl Sync for ForSnapshots {}
+
+static FOR_SNAPSHOTS: ForSnapshots = ForSnapshots([
+    const { RefCell::new(ForItems::new()) }; MAX_COMPOUND_DEPTH as usize
+]);
 type Pipe = (i32, i32);
 
 enum Work<'a> {
@@ -31,6 +42,18 @@ enum Flow {
     Exit,
     Break(u8),
     Repeat(u8),
+}
+
+impl Flow {
+    fn next_iteration(self) -> Result<bool, Self> {
+        match self {
+            Self::Continue | Self::Repeat(1) => Ok(true),
+            Self::Break(1) => Ok(false),
+            Self::Break(count) => Err(Self::Break(count - 1)),
+            Self::Repeat(count) => Err(Self::Repeat(count - 1)),
+            interrupted => Err(interrupted),
+        }
+    }
 }
 
 enum CommandInput<'a> {
@@ -340,6 +363,12 @@ impl Shell<'_> {
                 return result;
             }
             Compound::Case(case) => return self.run_case(case, interactive),
+            Compound::For(spec) => {
+                self.loop_depth += 1;
+                let result = self.run_for(spec, interactive);
+                self.loop_depth -= 1;
+                return result;
+            }
         };
         while let Some(branch) = branches.next()? {
             if let Some(condition) = branch.condition {
@@ -407,15 +436,38 @@ impl Shell<'_> {
                 flow = self.run_list(lists.body, interactive)?;
                 last_body_status = self.status;
             }
-            match flow {
-                Flow::Continue | Flow::Repeat(1) => (),
-                Flow::Break(1) => break,
-                Flow::Break(count) => return Ok(Flow::Break(count - 1)),
-                Flow::Repeat(count) => return Ok(Flow::Repeat(count - 1)),
-                interrupted => return Ok(interrupted),
+            match flow.next_iteration() {
+                Ok(true) => (),
+                Ok(false) => break,
+                Err(interrupted) => return Ok(interrupted),
             }
         }
         self.status = last_body_status;
+        Ok(Flow::Continue)
+    }
+
+    #[inline(never)]
+    fn run_for(&mut self, spec: ForLoop<'_>, interactive: bool) -> Result<Flow, Error> {
+        let mut items = FOR_SNAPSHOTS.0.iter().find_map(|slot| slot.try_borrow_mut().ok())
+            .ok_or(Error::Limit)?;
+        items.load(spec.words, self.expansion())?;
+        let mut result = 0;
+        for value in items.values() {
+            if interactive && self.interrupted() {
+                return Ok(Flow::NextLine);
+            }
+            if !self.variables.assign(spec.name, value, false) {
+                return Err(Error::Limit);
+            }
+            let flow = self.run_list(spec.body, interactive)?;
+            result = self.status;
+            match flow.next_iteration() {
+                Ok(true) => (),
+                Ok(false) => break,
+                Err(interrupted) => return Ok(interrupted),
+            }
+        }
+        self.status = result;
         Ok(Flow::Continue)
     }
 

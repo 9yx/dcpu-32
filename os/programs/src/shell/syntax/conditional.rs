@@ -1,7 +1,7 @@
 //! Grammar and source ranges for conditional commands and loops.
-use super::{case::CaseArms, skip_layout, word_break, Error, Link, Pipeline};
+use super::{case::CaseArms, for_loop::ForLoop, skip_layout, word_break, Error, Link, Pipeline};
 
-pub(super) const MAX_COMPOUND_DEPTH: u8 = 4;
+pub(in crate::shell) const MAX_COMPOUND_DEPTH: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Keyword {
@@ -17,18 +17,21 @@ pub(super) enum Keyword {
     Case,
     In,
     Esac,
+    For,
 }
 
 impl Keyword {
     pub(super) fn opens_compound(self) -> bool {
-        matches!(self, Self::If | Self::While | Self::Until | Self::Case)
+        matches!(self, Self::If | Self::While | Self::Until | Self::Case | Self::For)
     }
 
     // The caller has already positioned the lexer at the start of a word.
     pub(super) fn at(line: &[u8], at: usize) -> Option<(Self, usize)> {
         let tail = &line[at..];
         let len = match tail.first()? {
-            b'i' | b'f' => 2,
+            b'i' => 2,
+            b'f' if tail.get(1) == Some(&b'i') => 2,
+            b'f' => 3,
             b't' | b'e' | b'c' => 4,
             b'w' | b'u' => 5,
             b'd' if tail.starts_with(b"done") => 4,
@@ -51,6 +54,7 @@ impl Keyword {
             b"case" => Self::Case,
             b"in" => Self::In,
             b"esac" => Self::Esac,
+            b"for" => Self::For,
             _ => return None,
         };
         Some((keyword, at + len))
@@ -75,6 +79,7 @@ pub(in crate::shell) enum Compound<'a> {
     If(IfBranches<'a>),
     Loop(LoopLists<'a>),
     Case(CaseArms<'a>),
+    For(ForLoop<'a>),
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
@@ -86,6 +91,7 @@ impl<'a> Compound<'a> {
             Keyword::If => Ok(Self::If(IfBranches::new(lists))),
             Keyword::While | Keyword::Until => Ok(Self::Loop(lists.loop_lists(word)?)),
             Keyword::Case => Ok(Self::Case(CaseArms::new(lists)?)),
+            Keyword::For => Ok(Self::For(ForLoop::parse(&mut lists)?)),
             _ => Err(Error::Syntax),
         }
     }
@@ -107,6 +113,10 @@ pub(super) fn end(line: &[u8], word: Keyword, at: usize, depth: u8) -> Result<us
             let mut case = CaseArms::new(lists)?;
             while case.next()?.is_some() {}
             Ok(case.end())
+        }
+        Keyword::For => {
+            ForLoop::parse(&mut lists)?;
+            Ok(lists.at)
         }
         _ => Err(Error::Syntax),
     }
@@ -168,7 +178,7 @@ impl<'a> Lists<'a> {
         Ok(LoopLists { condition, body, until: word == Keyword::Until })
     }
 
-    fn take(&mut self, stops: &[Keyword]) -> Result<(&'a [u8], Keyword), Error> {
+    pub(super) fn take(&mut self, stops: &[Keyword]) -> Result<(&'a [u8], Keyword), Error> {
         let (source, end) = self.scan(stops, false)?;
         let ListEnd::Word(word) = end else { unreachable!() };
         Ok((source, word))
