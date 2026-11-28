@@ -1,4 +1,5 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
+mod substitution;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{accounts, directory, pathname};
 use super::foreground::{self, Launch, Terminal};
@@ -14,20 +15,25 @@ use dcpu32_user::{
     CWD_MAX, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY,
 };
 
+const MAX_ENTRY_ARGS: usize = 128;
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
 const NAME: &[u8] = b"sh";
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-struct ForSnapshots([RefCell<ForItems>; MAX_COMPOUND_DEPTH as usize]);
+struct ShellStorage {
+    jobs: RefCell<Jobs>,
+    for_items: [RefCell<ForItems>; MAX_COMPOUND_DEPTH as usize],
+}
 
 // A shell has one execution thread and its signal handlers do not use this
-// workspace. After fork the child has a private copy, including the borrow
-// state of any lists still in use by its inherited execution frames.
-unsafe impl Sync for ForSnapshots {}
+// storage. After fork the child has a private copy, including the borrow
+// state of lists and the job table used by inherited execution frames.
+unsafe impl Sync for ShellStorage {}
 
-static FOR_SNAPSHOTS: ForSnapshots = ForSnapshots([
-    const { RefCell::new(ForItems::new()) }; MAX_COMPOUND_DEPTH as usize
-]);
+static STORAGE: ShellStorage = ShellStorage {
+    jobs: RefCell::new(Jobs::new()),
+    for_items: [const { RefCell::new(ForItems::new()) }; MAX_COMPOUND_DEPTH as usize],
+};
 type Pipe = (i32, i32);
 
 enum Work<'a> {
@@ -105,7 +111,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         None => (Invocation::Stdin(tcgetattr(0).is_ok() && tcgetattr(2).is_ok()), initial_name),
     };
     // The ELF process-entry ABI admits at most 128 argv entries.
-    let mut initial = [&[][..]; 128];
+    let mut initial = [&[][..]; MAX_ENTRY_ARGS];
     let mut count = 0;
     for arg in args {
         let Some(slot) = initial.get_mut(count) else { return usage(); };
@@ -124,7 +130,8 @@ pub fn run(start: &Startup<'_>) -> i32 {
         env[len] = DEFAULT_PATH;
         len += 1;
     }
-    let mut variables = Variables::new(&env[..len]);
+    let mut edits = Edits::new();
+    let mut variables = Variables::new(&env[..len], &mut edits);
     variables.mark(b"OLDPWD");
     let mut cwd = [0; CWD_MAX];
     if let Ok(current) = getcwd(&mut cwd) {
@@ -132,12 +139,13 @@ pub fn run(start: &Startup<'_>) -> i32 {
     } else {
         variables.unset(b"PWD");
     }
+    let mut jobs = STORAGE.jobs.borrow_mut();
     let mut shell = Shell {
         variables, status: 0,
         noclobber: false,
         noglob,
         terminal: None,
-        jobs: Jobs::new(),
+        jobs: &mut jobs,
         last_background: None,
         job_subshell: false,
         loop_depth: 0,
@@ -145,6 +153,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         pid: getpid().unwrap_or(0) as u32,
         interactive: matches!(invocation, Invocation::Stdin(true)),
         parameters: Positionals::new(&initial[..count]),
+        command_depth: 0,
     };
     let status = match invocation {
         Invocation::Script(script) => shell.script(script),
@@ -172,7 +181,7 @@ struct Shell<'a> {
     noclobber: bool,
     noglob: bool,
     terminal: Option<Terminal>,
-    jobs: Jobs,
+    jobs: &'a mut Jobs,
     last_background: Option<i32>,
     job_subshell: bool,
     loop_depth: u8,
@@ -180,6 +189,7 @@ struct Shell<'a> {
     pid: u32,
     interactive: bool,
     parameters: Positionals<'a>,
+    command_depth: u8,
 }
 
 impl Shell<'_> {
@@ -196,6 +206,8 @@ impl Shell<'_> {
             variables,
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
             user_home: Some(if evaluate { accounts::home } else { |_, _| Err(Error::Parameter) }),
+            capture: if evaluate { Some(self.jobs) } else { None }, capture_status: None,
+            command_depth: self.command_depth,
         }
     }
 
@@ -325,22 +337,29 @@ impl Shell<'_> {
         if !interactive {
             foreground::refresh(&mut self.jobs);
         }
+        if let Some(done) = self.single_line(line, interactive)? {
+            return Ok(done);
+        }
+        CommandList::new(line).validate()?;
+        self.run_list(line, interactive).map(|flow| flow == Flow::Exit)
+    }
+
+    // Release the preview pipeline before evaluating any selected clauses.
+    #[inline(never)]
+    fn single_line(&mut self, line: &[u8], interactive: bool) -> Result<Option<bool>, Error> {
         let mut pipeline = Pipeline::empty();
         match pipeline.load_prefix(line, &mut self.expansion(false, None)) {
             Ok(boundary) if boundary.ends_line(line) => {
                 if !self.noglob {
                     pipeline.expand_paths(pathname::lookup)?;
                 }
-                return Ok(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
-                    == Flow::Exit);
+                Ok(Some(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
+                    == Flow::Exit))
             }
             // Find the execution scope before performing expansion effects.
-            Ok(_) | Err(Error::Parameter) => (),
-            Err(error) => return Err(error),
+            Ok(_) | Err(Error::Parameter) => Ok(None),
+            Err(error) => Err(error),
         }
-
-        CommandList::new(line).validate()?;
-        self.run_list(line, interactive).map(|flow| flow == Flow::Exit)
     }
 
     // The complete list was checked by the outer parser before execution.
@@ -466,7 +485,7 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_for(&mut self, spec: ForLoop<'_>, interactive: bool) -> Result<Flow, Error> {
-        let mut items = FOR_SNAPSHOTS.0.iter().find_map(|slot| slot.try_borrow_mut().ok())
+        let mut items = STORAGE.for_items.iter().find_map(|slot| slot.try_borrow_mut().ok())
             .ok_or(Error::Limit)?;
         let lookup = (!self.noglob).then_some(pathname::lookup as super::syntax::PathLookup);
         items.load(spec.words, &mut self.expansion(true, None), lookup)?;
@@ -533,6 +552,12 @@ impl Shell<'_> {
     fn parse_error(&mut self, error: Error, interactive: bool) -> bool {
         self.status = 2;
         let message = match error {
+            Error::Interrupted => {
+                self.status = 128 + SIGINT as u8;
+                let _ = write_all(2, b"\n");
+                return !interactive;
+            }
+            Error::Capture => b"cannot capture command output".as_slice(),
             Error::Parameter => return !interactive,
             Error::Syntax => b"syntax error".as_slice(),
             Error::Arithmetic => b"invalid arithmetic expression",
@@ -572,11 +597,11 @@ impl Shell<'_> {
                         let result = if let Some(name) = builtin.filter(|name| has_assignments && !is_special_builtin(name)) {
                             self.temporary_builtin(name, args, terminal, assignments)
                         } else {
-                            self.assign(assignments, false).map(|()| {
+                            self.assign(assignments, false).map(|capture_status| {
                                 if let Some(name) = builtin {
                                     self.builtin(name, args, terminal, None)
                                 } else {
-                                    self.status = 0;
+                                    self.status = capture_status.or(pipeline.capture_status(0)).unwrap_or(0);
                                     Flow::Continue
                                 }
                             })
@@ -674,18 +699,21 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn assign<'a>(&mut self, words: impl ExactSizeIterator<Item = &'a [u8]>, export: bool) -> Result<(), Error> {
+    fn assign<'a>(&mut self, words: impl ExactSizeIterator<Item = &'a [u8]>, export: bool) -> Result<Option<u8>, Error> {
         if words.len() == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let mut buffer = [0; MAX_LINE];
+        let mut capture_status = None;
         for word in words {
-            let (name, value, _) = super::syntax::assignment(word, &mut self.expansion(true, None), &mut buffer)?;
+            let mut expansion = self.expansion(true, None);
+            let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;
+            capture_status = expansion.capture_status.or(capture_status);
             if !self.variables.assign(name, value, export) {
                 return Err(Error::Limit);
             }
         }
-        Ok(())
+        Ok(capture_status)
     }
 
     #[inline(never)]
@@ -1036,14 +1064,17 @@ impl Shell<'_> {
         }
         let mut args = pipeline.args(stage);
         let command = args.next();
-        if let Err(error) = self.assign(pipeline.assignments(stage, line),
-            command.is_some_and(|name| !is_special_builtin(name)))
-        {
-            self.parse_error(error, false);
-            exit(i32::from(self.status));
-        }
+        let capture_status = match self.assign(
+            pipeline.assignments(stage, line), command.is_some_and(|name| !is_special_builtin(name)),
+        ) {
+            Ok(status) => status,
+            Err(error) => {
+                self.parse_error(error, false);
+                exit(i32::from(self.status));
+            }
+        };
         let Some(command) = command else {
-            exit(0);
+            exit(i32::from(capture_status.or(pipeline.capture_status(stage)).unwrap_or(0)));
         };
         if is_builtin(command) {
             if matches!(command, b"jobs" | b"wait") {

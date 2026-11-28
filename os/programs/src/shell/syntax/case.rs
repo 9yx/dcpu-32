@@ -23,7 +23,7 @@ pub(in crate::shell) struct CaseArms<'a> {
 impl<'a> CaseArms<'a> {
     pub(super) fn new(mut lists: Lists<'a>) -> Result<Self, Error> {
         let begin = skip_layout(lists.line, lists.at, false);
-        let end = scan_word(lists.line, begin)?;
+        let end = scan_word(lists.line, begin, lists.grammar_depth())?;
         let at = skip_layout(lists.line, end, true);
         let subject = &lists.line[begin..end];
         lists.at = match Keyword::at(lists.line, at) {
@@ -57,7 +57,7 @@ impl<'a> CaseArms<'a> {
         }
         let begin = at;
         let patterns = loop {
-            at = skip_layout(line, scan_word(line, at)?, false);
+            at = skip_layout(line, scan_word(line, at, self.lists.grammar_depth())?, false);
             match line.get(at) {
                 Some(b')') => break &line[begin..at],
                 Some(b'|') => at = skip_layout(line, at + 1, false),
@@ -105,9 +105,9 @@ impl<'a> CaseArms<'a> {
 }
 
 #[inline(never)]
-fn scan_word(line: &[u8], at: usize) -> Result<usize, Error> {
+fn scan_word(line: &[u8], at: usize, depth: u8) -> Result<usize, Error> {
     let mut bytes = [0; MAX_LINE];
-    decode(line, at, &mut Expansion::syntax(), &mut bytes, None).map(|(end, _)| end)
+    decode(line, at, &mut Expansion::syntax_at(depth), &mut bytes, None).map(|(end, _)| end)
 }
 
 fn decode(
@@ -117,7 +117,7 @@ fn decode(
     if line.get(at).is_none_or(|&byte| word_break(byte) || byte == b'#') {
         return Err(Error::Syntax);
     }
-    let mut lexer = Lexer { line, at, used: 0, expansion };
+    let mut lexer = Lexer::new(line, at, expansion, 0);
     lexer.word(output, quoted, None)?;
     Ok((lexer.at, lexer.used))
 }

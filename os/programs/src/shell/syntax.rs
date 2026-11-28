@@ -9,6 +9,7 @@ mod for_loop;
 pub(super) use for_loop::{ForItems, ForLoop};
 mod pattern;
 mod substring;
+mod substitution;
 mod tilde;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod path_arguments;
@@ -38,6 +39,8 @@ pub(super) const REDIRECT_FDS: usize = 10;
 pub enum Error {
     Syntax,
     Arithmetic,
+    Capture,
+    Interrupted,
     Parameter,
     Limit,
     Unsupported,
@@ -70,10 +73,11 @@ struct Stage {
     #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
     first_assignment: usize,
     end_assignment: usize,
+    capture_status: Option<u8>,
 }
 
 impl Stage {
-    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0), source: (0, 0), first_assignment: 0, end_assignment: 0 };
+    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0), source: (0, 0), first_assignment: 0, end_assignment: 0, capture_status: None };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,7 +200,7 @@ impl<'a> CommandList<'a> {
         let start = self.at;
         let tail = &self.source[start..];
         // Only selected clauses perform real expansions.
-        let boundary = Pipeline::validated_boundary(tail, 0)?;
+        let boundary = Pipeline::validated_boundary(tail, 0, 0)?;
         if !boundary.present {
             if self.previous.conditional() {
                 return Err(Error::Incomplete);
@@ -284,8 +288,8 @@ impl Pipeline {
     }
 
     #[inline(never)]
-    fn validated_boundary(line: &[u8], depth: u8) -> Result<Boundary, Error> {
-        Self::empty().parse_prefix_depth(line, &mut Expansion::syntax(), depth)
+    fn validated_boundary(line: &[u8], depth: u8, command_depth: u8) -> Result<Boundary, Error> {
+        Self::empty().parse_prefix_depth(line, &mut Expansion::syntax_at(command_depth), depth)
     }
 
     #[inline(never)]
@@ -297,7 +301,8 @@ impl Pipeline {
         }
         self.len = 0;
         self.quoted.fill(0);
-        let mut lexer = Lexer { line, at: 0, used: 0, expansion };
+        expansion.capture_status = None;
+        let mut lexer = Lexer::new(line, 0, expansion, depth);
         let mut args = 0;
         let mut stage = Stage::EMPTY;
         let mut present = false;
@@ -309,11 +314,11 @@ impl Pipeline {
                     if !keyword.opens_compound() {
                         return Err(Error::Syntax);
                     }
-                    if depth == MAX_COMPOUND_DEPTH {
+                    if depth == MAX_COMPOUND_DEPTH || lexer.grammar_depth >= substitution::MAX_GRAMMAR_DEPTH {
                         return Err(Error::Limit);
                     }
                     let start = lexer.at;
-                    lexer.at = conditional::end(line, keyword, after_word, depth + 1)?;
+                    lexer.at = conditional::end(line, keyword, after_word, depth + 1, lexer.expansion.command_depth)?;
                     stage.compound = (start as u16, lexer.at as u16);
                     present = true;
                     continue;
@@ -323,7 +328,7 @@ impl Pipeline {
                 && assignment_name(&line[lexer.at..]).is_some()
             {
                 let start = lexer.at;
-                lexer.at = checked_assignment(&line[start..])? + start;
+                lexer.at = checked_assignment(&line[start..], lexer.grammar_depth)? + start;
                 *self.assignments.get_mut(stage.end_assignment).ok_or(Error::Limit)? =
                     (start as u16, lexer.at as u16);
                 stage.end_assignment += 1;
@@ -372,6 +377,7 @@ impl Pipeline {
                 token @ (Token::Pipe(end) | Token::Boundary(_, end)) => {
                     if present {
                         stage.source.1 = end as u16;
+                        stage.capture_status = lexer.expansion.capture_status.take();
                         *self.stages.get_mut(self.len).ok_or(Error::Limit)? = stage;
                         self.len += 1;
                     } else if matches!(token, Token::Boundary(Link::End, _)) {
@@ -394,6 +400,7 @@ impl Pipeline {
                                 source: (lexer.at as u16, 0),
                                 first_assignment: stage.end_assignment,
                                 end_assignment: stage.end_assignment,
+                                capture_status: None,
                             };
                             present = false;
                         }
@@ -467,6 +474,11 @@ impl Pipeline {
         })
     }
 
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn capture_status(&self, index: usize) -> Option<u8> {
+        self.stages[index].capture_status
+    }
+
     pub fn args(&self, index: usize) -> impl ExactSizeIterator<Item = &[u8]> {
         let stage = self.stages[index];
         self.words[stage.first..stage.end].iter().map(|word| word.get(&self.text))
@@ -516,6 +528,7 @@ struct Lexer<'line, 'borrow, 'env> {
     line: &'line [u8],
     at: usize,
     used: usize,
+    grammar_depth: u8,
     expansion: &'borrow mut Expansion<'env>,
 }
 
@@ -572,16 +585,16 @@ fn assignment_name(source: &[u8]) -> Option<usize> {
 }
 
 #[inline(never)]
-fn checked_assignment(source: &[u8]) -> Result<usize, Error> {
+fn checked_assignment(source: &[u8], depth: u8) -> Result<usize, Error> {
     let mut output = [0; MAX_LINE];
-    assignment(source, &mut Expansion::syntax(), &mut output).map(|(_, _, end)| end)
+    assignment(source, &mut Expansion::syntax_at(depth), &mut output).map(|(_, _, end)| end)
 }
 
 pub(super) fn assignment<'a, 'b>(
     source: &'a [u8], expansion: &mut Expansion<'_>, output: &'b mut [u8],
 ) -> Result<(&'a [u8], &'b [u8], usize), Error> {
     let end = assignment_name(source).ok_or(Error::Syntax)?;
-    let mut lexer = Lexer { line: source, at: end + 1, used: 0, expansion };
+    let mut lexer = Lexer::new(source, end + 1, expansion, 0);
     lexer.word_until(output, None, None, WordMode::ASSIGNMENT)?;
     Ok((&source[..end], &output[..lexer.used], lexer.at))
 }
@@ -612,7 +625,11 @@ fn comment_end(line: &[u8], at: usize) -> usize {
         .map_or(line.len(), |count| at + count)
 }
 
-impl Lexer<'_, '_, '_> {
+impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
+    fn new(line: &'line [u8], at: usize, expansion: &'borrow mut Expansion<'env>, depth: u8) -> Self {
+        Self { line, at, used: 0, grammar_depth: expansion.command_depth + depth, expansion }
+    }
+
     fn next(
         &mut self, data: &mut [u8], arguments: Option<&mut [Word]>, quoted: Option<&mut [u8]>,
     ) -> Result<Token, Error> {
@@ -767,7 +784,11 @@ impl Lexer<'_, '_, '_> {
                     inherited_empty_at |= empty_at;
                     inherited_content |= !empty_at;
                 }
-                b'`' if quote != b'\'' => return Err(Error::Unsupported),
+                b'`' if quote != b'\'' => {
+                    self.backquote(data, fields, quoted)?;
+                    quote_content |= quote != 0;
+                    inherited_content = true;
+                }
                 _ if split => Self::value(data, &mut self.used, fields,
                     core::slice::from_ref(&byte), self.expansion.ifs(true))?,
                 _ => Self::push(data, &mut self.used, byte)?,
@@ -831,7 +852,7 @@ impl Lexer<'_, '_, '_> {
             Some(b'(') if self.line[self.at..].starts_with(b"((") => {
                 return self.arithmetic(data, fields, quoted, depth);
             }
-            Some(b'(') => return Err(Error::Unsupported),
+            Some(b'(') => return self.command(data, fields, quoted),
             _ => (),
         }
         let start = self.at;
@@ -909,7 +930,7 @@ impl Lexer<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::variables::Bindings;
+    use crate::shell::variables::{Bindings, Edits};
 
     fn parse_list(line: &[u8]) -> Result<(), Error> {
         CommandList::new(line).validate()
@@ -1101,7 +1122,8 @@ mod tests {
     #[test]
     fn substring_expansion_honors_pattern_quoting_and_cardinality() {
         use super::super::{parameters::Values, variables::Variables};
-        let mut vars = Variables::new(&[]);
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(&[], &mut edited);
         for (name, value) in [
             (b"FILE".as_slice(), b"/one/two/file.tar.gz".as_slice()),
             (b"STAR", b"*head"),
@@ -1142,7 +1164,8 @@ mod tests {
     #[test]
     fn default_parameter_words_choose_lazily_and_keep_quoted_fields() {
         use super::super::{parameters::Values, variables::Variables};
-        let mut vars = Variables::new(&[]);
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(&[], &mut edited);
         assert!(vars.assign(b"SET", b"green", false));
         assert!(vars.assign(b"EMPTY", b"", false));
         assert!(vars.assign(b"IFS", b" ,", false));
@@ -1174,13 +1197,45 @@ mod tests {
             pipeline.load_prefix(br#"prog ${SET:-${U:-foo}"#, &mut context),
             Err(Error::Incomplete),
         ));
-        assert_eq!(pipeline.load_single(b"prog ${U:-$(echo nope)}", &mut context), Err(Error::Unsupported));
+        assert_eq!(pipeline.load_single(b"prog ${U:-$(echo nope)}", &mut context), Err(Error::Parameter));
+    }
+
+    #[test]
+    fn command_substitution_uses_shell_grammar_and_tracks_status() {
+        use crate::shell::parameters::{CaptureContext, CommandCapture};
+        struct Stub;
+        impl CommandCapture for Stub {
+            fn run(&mut self, _: CaptureContext<'_, '_>, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error> {
+                match source.trim_ascii() {
+                    b"case x in x) :;; esac" => {
+                        output[..3].copy_from_slice(b"a b");
+                        Ok((3, 7))
+                    }
+                    b"test $value" => {
+                        output[0] = b'q';
+                        Ok((1, 9))
+                    }
+                    _ => panic!("unexpected source: {source:?}"),
+                }
+            }
+        }
+        let mut stub = Stub;
+        let mut context = Expansion { capture: Some(&mut stub), ..Expansion::new(0, None) };
+        let mut pipeline = Pipeline::empty();
+        pipeline.load_single(br#"prog "$(case x in x) :;; esac)" "`test \$value`""#,
+                             &mut context).unwrap();
+        assert!(pipeline.args(0).eq([b"prog".as_slice(), b"a b", b"q"]));
+        assert_eq!(pipeline.stages[0].capture_status, Some(9));
+        assert_eq!(parse_list(b"prog $(case x in x) :;; esac"), Err(Error::Incomplete));
+        assert_eq!(parse_list(b"prog $(test (x))"), Err(Error::Syntax));
+        assert_eq!(parse_list(b"prog $(A=$(A=$(A=$(A=$(A=$(A=$(:)))))))"), Err(Error::Limit));
     }
 
     #[test]
     fn tilde_keeps_paths_literal_and_uses_assignment_boundaries() {
         use super::super::variables::Variables;
-        let mut vars = Variables::new(&[]);
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(&[], &mut edited);
         assert!(vars.assign(b"HOME", b"/home space/*/", false));
         let mut context = Expansion {
             variables: Bindings::Read(vars.view()),
@@ -1217,7 +1272,8 @@ mod tests {
     #[test]
     fn default_assignments_store_unsplit_values_and_update_later_expansions() {
         use super::super::variables::Variables;
-        let mut vars = Variables::new(&[]);
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(&[], &mut edited);
         assert!(vars.assign(b"IFS", b":", false));
         let mut context = Expansion {
             variables: vars.writable(None),
@@ -1235,7 +1291,8 @@ mod tests {
     #[test]
     fn required_parameters_expand_only_the_selected_diagnostic() {
         use super::super::variables::Variables;
-        let mut vars = Variables::new(&[]);
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(&[], &mut edited);
         assert!(vars.assign(b"VALUE", b"red", false));
         assert!(vars.assign(b"EMPTY", b"", false));
         assert!(vars.assign(b"IFS", b": ", false));
@@ -1263,7 +1320,8 @@ mod tests {
     #[test]
     fn assignments_and_expanded_fields_keep_their_processing_context() {
         use super::super::variables::Variables;
-        let mut vars = Variables::new(&[]);
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(&[], &mut edited);
         assert!(vars.assign(b"M", b" a , ,b , ", false));
         assert!(vars.assign(b"IFS", b" ,", false));
         let mut context = Expansion { variables: Bindings::Read(vars.view()), ..Expansion::new(0, None) };
@@ -1338,7 +1396,7 @@ mod tests {
         for line in [b"()".as_slice(), b"{ }", b"pwd)", b"(cat | )", b"{ (pwd; }", b"(pwd && )"] {
             assert_eq!(parse_list(line).err(), Some(Error::Syntax));
         }
-        assert_eq!(parse_list(b"cat $(pwd)").err(), Some(Error::Unsupported));
+        assert!(parse_list(b"cat $(pwd)").is_ok());
     }
 
     #[test]

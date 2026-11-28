@@ -71,20 +71,18 @@ impl Lexer<'_, '_, '_> {
                             Some(b'(') if self.line[self.at..].starts_with(b"((") => {
                                 self.arithmetic_body(None, depth + 1)?;
                             }
-                            Some(b'(') => {
-                                self.at += 1;
-                                self.skip_replacement(b')', false, depth + 1)?;
-                            }
+                            Some(b'(') => { self.command_source()?; }
                             _ => (),
                         }
                     }
                     continue;
                 }
                 b'`' => {
-                    if data.is_some() {
-                        return Err(Error::Unsupported);
+                    if let Some(buffer) = data.as_deref_mut() {
+                        self.backquote(buffer, &mut fields, true)?;
+                    } else {
+                        self.backquote_source(None, true)?;
                     }
-                    self.skip_replacement(b'`', false, depth + 1)?;
                     continue;
                 }
                 _ => (),

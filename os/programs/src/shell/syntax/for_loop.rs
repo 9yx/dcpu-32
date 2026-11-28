@@ -24,7 +24,7 @@ impl<'a> ForLoop<'a> {
     pub(super) fn parse(lists: &mut Lists<'a>) -> Result<Self, Error> {
         let line = lists.line;
         let start = skip_layout(line, lists.at, false);
-        let name_end = checked_word(line, start)?;
+        let name_end = checked_word(line, start, lists.grammar_depth())?;
         let name = &line[start..name_end];
         if !valid_name(name) {
             return Err(Error::Syntax);
@@ -32,7 +32,7 @@ impl<'a> ForLoop<'a> {
 
         let mut at = skip_layout(line, name_end, true);
         let words = if let Some((Keyword::In, after)) = Keyword::at(line, at) {
-            let (end, next) = checked_list(line, after)?;
+            let (end, next) = checked_list(line, after, lists.grammar_depth())?;
             at = skip_layout(line, next, true);
             Some(&line[after..end])
         } else {
@@ -56,17 +56,18 @@ impl<'a> ForLoop<'a> {
 }
 
 #[inline(never)]
-fn checked_word(line: &[u8], at: usize) -> Result<usize, Error> {
+fn checked_word(line: &[u8], at: usize, depth: u8) -> Result<usize, Error> {
     if line.get(at).is_none_or(|&byte| word_break(byte) || byte == b'#') {
         return Err(Error::Syntax);
     }
     let mut output = [0; MAX_LINE];
-    let mut lexer = Lexer { line, at, used: 0, expansion: &mut Expansion::syntax() };
+    let mut expansion = Expansion::syntax_at(depth);
+    let mut lexer = Lexer::new(line, at, &mut expansion, 0);
     lexer.word(&mut output, None, None)?;
     Ok(lexer.at)
 }
 
-fn checked_list(line: &[u8], mut at: usize) -> Result<(usize, usize), Error> {
+fn checked_list(line: &[u8], mut at: usize, depth: u8) -> Result<(usize, usize), Error> {
     loop {
         at = skip_layout(line, at, false);
         match line.get(at) {
@@ -79,7 +80,7 @@ fn checked_list(line: &[u8], mut at: usize) -> Result<(usize, usize), Error> {
                 return Ok((at, newline + 1));
             }
             None => return Err(Error::Incomplete),
-            _ => at = checked_word(line, at)?,
+            _ => at = checked_word(line, at, depth)?,
         }
     }
 }
@@ -106,7 +107,7 @@ impl ForItems {
         self.len = 0;
         if let Some(line) = words {
             let mut quoted = [0; ITEM_BYTES.div_ceil(8)];
-            let mut lexer = Lexer { line, at: 0, used: 0, expansion };
+            let mut lexer = Lexer::new(line, 0, expansion, 0);
             loop {
                 lexer.at = skip_layout(line, lexer.at, false);
                 if lexer.at == line.len() {

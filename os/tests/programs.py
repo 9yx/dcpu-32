@@ -488,6 +488,32 @@ STR='*suffix'
 OUT=${STR#${U:-"*"}}
 case "$OUT" in suffix) check-cwd --arguments "$OUT";; esac
 """
+            command_substitutions = br"""
+LOCAL=parent
+PARENT=$$
+set -- 'two words'
+check-cwd --arguments "$(cat /capture-words)" $(cat /capture-words) "$(cat /empty)"
+check-cwd --arguments "`cat /capture-word`" "$(case x in x) cat /capture-word;; esac)"
+check-cwd --arguments "$(cd /tools; pwd)" "$(check-cwd --arguments "$LOCAL" "$1")" "$(test "$$" -eq "$PARENT" && cat /capture-word)"
+check-cwd --arguments "$(LOCAL=child; check-cwd --arguments "$LOCAL")" "$LOCAL"
+check-cwd --arguments "$(check-cwd --arguments "$(cat /capture-word)")"
+check-cwd --arguments "`check-cwd --arguments \`cat /capture-word\``"
+check-cwd --arguments "$((1 + $(cat /capture-number)))" "$(cat /capture-newlines)"
+check-cwd --arguments "${LOCAL:-$(case x in x) missing;; esac)}" "$( )"
+check-cwd --arguments $(cat /capture-pattern) "$(cat /capture-pattern)"
+DEEP=$(X=$(Y=$(Z=$(pwd); check-cwd --arguments "$?" "$Z"); check-cwd --arguments "$?" "$Y"); check-cwd --arguments "$?" "$X")
+check-cwd --arguments "$?" "$DEEP"
+A=$(exit 5) B=$(exit 12)
+check-cwd --arguments "$?" "$A" "$B"
+$(exit 17)
+check-cwd --arguments "$?"
+: "$(exit 8)"
+check-cwd --arguments "$?"
+"""
+            capture_error = br"""
+VALUE=$(cat /capture-long)
+check-cwd --arguments unreachable
+"""
             arithmetic_cases = br"""
 BASE=010
 set -- -2
@@ -739,6 +765,10 @@ exit 0
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables, "substring": substring, "defaults": defaults,
+                                            "command-substitutions": command_substitutions, "capture-error": capture_error,
+                                            "capture-words": b"first word\nsecond\n\n", "capture-word": b"one\n",
+                                            "capture-number": b"8\n", "capture-pattern": b"/glob/A*\n",
+                                            "capture-newlines": b"x" + b"\n" * 5000, "capture-long": b"x" * 8192,
                                             "arithmetic-cases": arithmetic_cases, "arithmetic-error": arithmetic_error,
                                             "tilde-cases": tilde_cases, "etc/passwd": passwd,
                                             "parameter-assign": parameter_assign, "default-data": b"one:two\n",
@@ -844,6 +874,18 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 95_000_000, "--events", events), expected)
             print("POSIX default and alternative expansions passed with lazy operands, quotes, IFS and positional fields")
+            commands = (b"sh /command-substitutions\nsh /capture-error\n"
+                        b"check-cwd --arguments \"$?\" live\nexit\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /command-substitutions\n[first word\nsecond]\n[first]\n[word]\n[second]\n[]\n"
+                        b"[one]\n[one]\n[/tools]\n[[parent]\n[two words]]\n[one]\n"
+                        b"[[child]]\n[parent]\n[[one]]\n[[one]]\n[9]\n[x]\n[parent]\n[]\n"
+                        b"[/glob/A.txt]\n[/glob/A*]\n[0]\n[[0]\n[[0]\n[[0]\n[/]]]]\n[12]\n[]\n[]\n[17]\n[0]\n"
+                        b"$ sh /capture-error\nsh: command exceeds shell limits\n"
+                        b"$ check-cwd --arguments \"$?\" live\n[2]\n[live]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 200_000_000, "--events", events), expected)
+            print("POSIX command substitution passed with nested shell state, stdout, status and bounded pipes")
             commands = (b"sh /arithmetic-cases\nsh /arithmetic-error\n"
                         b"check-cwd --arguments \"$?\"\n"
                         b"ARITH_BAD=bad\ncheck-cwd --arguments \"$((ARITH_BAD + 1))\"\n"

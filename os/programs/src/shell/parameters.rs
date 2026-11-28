@@ -19,6 +19,14 @@ impl<'a> Values<'a> {
         }
     }
 
+    #[cfg(any(target_arch = "dcpu32", test))]
+    fn suffix(self, first: usize) -> Self {
+        match self {
+            Self::Initial(args) => Self::Initial(&args[first..]),
+            Self::Buffered { text, bounds } => Self::Buffered { text, bounds: &bounds[first..] },
+        }
+    }
+
     pub(super) fn get(self, index: usize) -> Option<&'a [u8]> {
         match self {
             Self::Initial(args) => args.get(index).copied(),
@@ -32,6 +40,23 @@ impl<'a> Values<'a> {
 }
 
 type HomeLookup = fn(&[u8], &mut [u8]) -> Result<Option<usize>, Error>;
+#[cfg_attr(not(target_arch = "dcpu32"), allow(dead_code))]
+pub(super) struct CaptureContext<'a, 'env> {
+    pub status: u8,
+    pub last_background: Option<i32>,
+    pub name: &'a [u8],
+    pub pid: u32,
+    pub values: Values<'a>,
+    pub interactive: bool,
+    pub noclobber: bool,
+    pub noglob: bool,
+    pub variables: &'a mut Bindings<'env>,
+    pub command_depth: u8,
+}
+
+pub(super) trait CommandCapture {
+    fn run(&mut self, context: CaptureContext<'_, '_>, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error>;
+}
 
 pub(super) struct Expansion<'a> {
     pub status: u8,
@@ -46,6 +71,9 @@ pub(super) struct Expansion<'a> {
     pub parameter_error: Option<fn(&[u8], &[u8])>,
     pub variables: Bindings<'a>,
     pub user_home: Option<HomeLookup>,
+    pub capture: Option<&'a mut dyn CommandCapture>,
+    pub capture_status: Option<u8>,
+    pub command_depth: u8,
 }
 
 impl<'a> Expansion<'a> {
@@ -54,11 +82,28 @@ impl<'a> Expansion<'a> {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, checking: false,
             variables: Bindings::Read(View::EMPTY), parameter_error: None, user_home: None,
+            capture: None, capture_status: None, command_depth: 0,
         }
     }
 
+    #[cfg(any(target_arch = "dcpu32", test))]
     pub(super) const fn syntax() -> Self {
-        Self { values: Values::Initial(&[b"1"]), checking: true, ..Self::new(0, Some(1)) }
+        Self::syntax_at(0)
+    }
+
+    pub(super) const fn syntax_at(command_depth: u8) -> Self {
+        Self { values: Values::Initial(&[b"1"]), checking: true, command_depth, ..Self::new(0, Some(1)) }
+    }
+
+    pub(super) fn capture(&mut self, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error> {
+        let capture = self.capture.as_deref_mut().ok_or(Error::Parameter)?;
+        let context = CaptureContext {
+            status: self.status, last_background: self.last_background,
+            name: self.name, pid: self.pid, values: self.values,
+            interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
+            variables: &mut self.variables, command_depth: self.command_depth,
+        };
+        capture.run(context, source, output)
     }
 
     pub(super) fn positional(&self, number: usize) -> Option<&'a [u8]> {
@@ -118,7 +163,7 @@ pub(super) fn decimal(mut value: u32, buffer: &mut [u8; 10]) -> &[u8] {
 
 #[cfg(any(target_arch = "dcpu32", test))]
 pub(super) struct Positionals<'a> {
-    initial: &'a [&'a [u8]],
+    initial: Values<'a>,
     text: [u8; MAX_LINE],
     bounds: [(u16, u16); MAX_ARGS],
     stored: bool,
@@ -129,6 +174,10 @@ pub(super) struct Positionals<'a> {
 #[cfg(any(target_arch = "dcpu32", test))]
 impl<'a> Positionals<'a> {
     pub(super) fn new(initial: &'a [&'a [u8]]) -> Self {
+        Self::inherited(Values::Initial(initial))
+    }
+
+    pub(super) fn inherited(initial: Values<'a>) -> Self {
         Self {
             initial, text: [0; MAX_LINE], bounds: [(0, 0); MAX_ARGS],
             stored: false, first: 0, len: initial.len(),
@@ -139,7 +188,7 @@ impl<'a> Positionals<'a> {
         if self.stored {
             Values::Buffered { text: &self.text, bounds: &self.bounds[self.first..self.len] }
         } else {
-            Values::Initial(&self.initial[self.first..])
+            self.initial.suffix(self.first)
         }
     }
 

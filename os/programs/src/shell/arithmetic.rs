@@ -266,11 +266,12 @@ pub(super) fn signed_decimal(value: i32, output: &mut [u8; 11]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::variables::Variables;
+    use crate::shell::variables::{Edits, Variables};
 
     #[test]
     fn arithmetic_precedence_and_integer_forms() {
-        let mut vars = Variables::new(&[]);
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(&[], &mut edited);
         let mut bindings = vars.writable(None);
         for (text, expected) in [
             (b"2 + 3 * 4 << 1".as_slice(), 28),
@@ -290,7 +291,8 @@ mod tests {
 
     #[test]
     fn arithmetic_assignments_and_short_circuit_preserve_bindings() {
-        let mut vars = Variables::new(&[]);
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(&[], &mut edited);
         assert!(vars.assign(b"bad", b"invalid+constant", false));
         let mut bindings = vars.writable(None);
         for (text, expected) in [

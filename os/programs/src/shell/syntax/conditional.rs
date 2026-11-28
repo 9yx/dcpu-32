@@ -101,7 +101,7 @@ impl<'a> Compound<'a> {
 
     pub(in crate::shell) fn parse(source: &'a [u8]) -> Result<Self, Error> {
         let (word, at) = Keyword::at(source, 0).ok_or(Error::Syntax)?;
-        let mut lists = Lists { line: source, at, depth: 1 };
+        let mut lists = Lists { line: source, at, depth: 1, command_depth: 0 };
         match word {
             Keyword::If => Ok(Self::If(IfBranches::new(lists))),
             Keyword::While | Keyword::Until => Ok(Self::Loop(lists.loop_lists(word)?)),
@@ -113,8 +113,18 @@ impl<'a> Compound<'a> {
     }
 }
 
-pub(super) fn end(line: &[u8], word: Keyword, at: usize, depth: u8) -> Result<usize, Error> {
-    let mut lists = Lists { line, at, depth };
+pub(super) fn substitution(line: &[u8], at: usize, command_depth: u8) -> Result<(&[u8], usize), Error> {
+    let start = skip_layout(line, at, true);
+    if line.get(start) == Some(&b')') {
+        return Ok((&line[start..start], start + 1));
+    }
+    let mut lists = Lists { line, at, depth: 1, command_depth };
+    let source = lists.group(Keyword::OpenParen)?;
+    Ok((source, lists.at))
+}
+
+pub(super) fn end(line: &[u8], word: Keyword, at: usize, depth: u8, command_depth: u8) -> Result<usize, Error> {
+    let mut lists = Lists { line, at, depth, command_depth };
     match word {
         Keyword::If => {
             let mut branches = IfBranches::new(lists);
@@ -176,6 +186,7 @@ pub(super) struct Lists<'a> {
     pub(super) line: &'a [u8],
     pub(super) at: usize,
     depth: u8,
+    command_depth: u8,
 }
 
 pub(super) enum ListEnd {
@@ -192,6 +203,10 @@ fn terminator(line: &[u8]) -> Option<ListEnd> {
 }
 
 impl<'a> Lists<'a> {
+    pub(super) fn grammar_depth(&self) -> u8 {
+        self.command_depth + self.depth
+    }
+
     fn group(&mut self, opening: Keyword) -> Result<&'a [u8], Error> {
         let close = if opening == Keyword::OpenParen { Keyword::CloseParen } else { Keyword::CloseBrace };
         self.take(&[close]).map(|(body, _)| body)
@@ -244,7 +259,7 @@ impl<'a> Lists<'a> {
                 }
             }
 
-            let boundary = Pipeline::validated_boundary(tail, self.depth)?;
+            let boundary = Pipeline::validated_boundary(tail, self.depth, self.command_depth)?;
             if case_arm && boundary.link == Link::Sequence {
                 if let Some(end) = terminator(&tail[boundary.end..]) {
                     self.at += boundary.end + 2;

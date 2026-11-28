@@ -125,17 +125,11 @@ impl Lexer<'_, '_, '_> {
                     Some(b'(') if self.line[self.at..].starts_with(b"((") => {
                         self.arithmetic_body(None, depth + 1)?;
                     }
-                    Some(b'(') => {
-                        self.at += 1;
-                        self.skip_replacement(b')', false, depth + 1)?;
-                    }
+                    Some(b'(') => { self.command_source()?; }
                     _ => (),
                 },
-                b'(' if close == b')' && quote == 0 => {
-                    self.skip_replacement(b')', false, depth + 1)?;
-                }
-                b'`' if close != b'`' && quote != b'\'' => {
-                    self.skip_replacement(b'`', false, depth + 1)?;
+                b'`' if quote != b'\'' => {
+                    self.backquote_source(None, quote != 0 || inherited_quote)?;
                 }
                 _ => (),
             }

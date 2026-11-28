@@ -211,6 +211,21 @@ pub(super) enum Bindings<'a> {
 }
 
 impl Bindings<'_> {
+    // Called in the forked child only. Reuse its private writable table,
+    // merging lower bindings only when a temporary assignment overlays them.
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn child(&mut self) -> Option<Variables<'_>> {
+        let Self::Write { base, edits } = self else { return None; };
+        for variable in base.edited.into_iter().flat_map(Edits::entries) {
+            if edits.get(variable.name()).is_none()
+                && !edits.set(variable.name(), variable.value(), variable.exported())
+            {
+                return None;
+            }
+        }
+        Some(Variables { inherited: base.inherited, edited: &mut **edits })
+    }
+
     pub(super) fn view(&self) -> View<'_> {
         match self {
             Self::Read(view) => *view,
@@ -229,18 +244,18 @@ impl Bindings<'_> {
 
 pub(super) struct Variables<'a> {
     inherited: &'a [&'a [u8]],
-    edited: Edits,
+    edited: &'a mut Edits,
 }
 
 impl<'a> Variables<'a> {
-    pub(super) fn new(inherited: &'a [&'a [u8]]) -> Self {
-        let mut vars = Self { inherited, edited: Edits::new() };
+    pub(super) fn new(inherited: &'a [&'a [u8]], edited: &'a mut Edits) -> Self {
+        let mut vars = Self { inherited, edited };
         vars.assign(b"IFS", DEFAULT_IFS, false);
         vars
     }
 
     pub(super) fn view(&self) -> View<'_> {
-        View { inherited: self.inherited, edited: Some(&self.edited), temporary: None }
+        View { inherited: self.inherited, edited: Some(&*self.edited), temporary: None }
     }
 
     pub(super) fn writable<'b>(&'b mut self, temporary: Option<&'b mut Edits>) -> Bindings<'b> {
@@ -248,7 +263,7 @@ impl<'a> Variables<'a> {
             Bindings::Write { base: self.view(), edits }
         } else {
             let base = View { inherited: self.inherited, ..View::EMPTY };
-            Bindings::Write { base, edits: &mut self.edited }
+            Bindings::Write { base, edits: &mut *self.edited }
         }
     }
 
@@ -307,7 +322,8 @@ mod tests {
     #[test]
     fn edits_preserve_export_and_move_surviving_ranges() {
         let source: &[&[u8]] = &[b"A=one", b"IFS=:"];
-        let mut vars = Variables::new(source);
+        let mut edited = Edits::new();
+        let mut vars = Variables::new(source, &mut edited);
         assert_eq!(vars.view().ifs(), DEFAULT_IFS);
         assert!(vars.assign(b"B", b"hidden", false));
         assert!(vars.assign(b"A", b"two", false));
@@ -321,6 +337,13 @@ mod tests {
         let mut temporary = Edits::new();
         assert!(temporary.set(b"B", Some(b"temp"), true));
         assert!(vars.view().with(&temporary).environment().any(|entry| entry == b"B=temp"));
+        assert_eq!(vars.view().value(b"B"), Some(b"".as_slice()));
+        let mut bindings = vars.writable(Some(&mut temporary));
+        let mut child = bindings.child().unwrap();
+        assert_eq!(child.view().value(b"B"), Some(b"temp".as_slice()));
+        assert_eq!(child.view().value(b"A"), None);
+        assert!(child.assign(b"B", b"child", false));
+        assert!(child.view().environment().any(|entry| entry == b"B=child"));
         assert_eq!(vars.view().value(b"B"), Some(b"".as_slice()));
     }
 }
