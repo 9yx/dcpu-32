@@ -406,6 +406,31 @@ _start:
     LDW C, [A]
     LI B, 9
     BNE C, B, fail
+
+    ; The pointer vectors for arguments 5 and 6 occupy stack slots 4 and 5.
+    ADDI A, SP, 64
+    CALL posix_spawnattr_init
+    BNE A, ZERO, fail
+    ADDI Y, SP, 24
+    STW Y, [SP+16]
+    ADDI Y, SP, 32
+    STW Y, [SP+20]
+    ADDI A, SP, 40
+    LA B, missing
+    SET C, ZERO
+    ADDI X, SP, 64
+    CALL posix_spawn
+    BNE A, ZERO, fail
+    LDW I, [SP+40]
+    SET A, I
+    ADDI B, SP, 16
+    SET C, ZERO
+    CALL waitpid
+    BNE A, I, fail
+    LDW A, [SP+16]
+    LI B, 32512 ; Child-side ENOENT yields wait status 127 << 8.
+    BNE A, B, fail
+
     LI A, 1
     SET C, ZERO
     SET X, ZERO

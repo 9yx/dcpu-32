@@ -165,3 +165,8 @@ bench = false
 name = "signal-wait-probe"
 test = false
 bench = false
+
+[[bin]]
+name = "spawn-probe"
+test = false
+bench = false

@@ -22,6 +22,8 @@ pub mod stat;
 pub mod server;
 #[cfg(target_arch = "dcpu32")]
 pub mod signal;
+#[cfg(target_arch = "dcpu32")]
+pub mod spawn;
 mod terminal;
 pub mod termios;
 mod tmpfs;

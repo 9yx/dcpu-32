@@ -25,6 +25,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <grp.h>
 #include <signal.h>
 #include <stdio.h>
+#include <spawn.h>
 #include <dirent.h>
 #include <errno.h>
 #include <sys/wait.h>
@@ -32,6 +33,18 @@ trap 'rm -rf "$tmp"' EXIT
 #include <time.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
+_Static_assert(sizeof(posix_spawnattr_t) == 16 && sizeof(posix_spawn_file_actions_t) == 4872 &&
+               _Alignof(posix_spawnattr_t) == 4 && _Alignof(posix_spawn_file_actions_t) == 4,
+               "spawn ABI");
+int check_spawn(pid_t *pid, char **argv) {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    return posix_spawn_file_actions_init(&actions) ||
+           posix_spawn_file_actions_addchdir(&actions, "/tmp") ||
+           posix_spawnattr_init(&attrs) ||
+           posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETSID) ||
+           posix_spawnp(pid, argv[0], &actions, &attrs, argv, environ);
+}
 _Static_assert((O_SYNC & O_DSYNC) == 0, "sync status flags");
 int check_sync(int fd) { return fsync(fd) || fdatasync(fd); }
 _Static_assert(sizeof(struct flock) == 32 && __builtin_offsetof(struct flock, l_start) == 8 &&

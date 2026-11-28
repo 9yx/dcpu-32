@@ -966,7 +966,7 @@ pub unsafe extern "C" fn getcwd(buffer: *mut c_char, len: usize) -> *mut c_char 
 }
 
 /// The caller owns a readable C string through its NUL or the scan limit.
-unsafe fn bounded_string<'a>(
+pub(crate) unsafe fn bounded_string<'a>(
     p: *const core::ffi::c_char, limit: usize, too_long: u32,
 ) -> Result<&'a [u8], u32> {
     if p.is_null() {
@@ -1015,30 +1015,35 @@ unsafe fn exec_with_vectors(
     envp: *const *const c_char,
     execute: impl FnOnce(&[u8]) -> Result<core::convert::Infallible, u32>,
 ) -> c_int {
-    let result = (|| {
-        let mut args = crate::exec::Arguments::new();
-        for (group, vector) in [argv, envp].into_iter().enumerate() {
-            if vector.is_null() {
-                return Err(EFAULT as u32);
-            }
-            for i in 0..=crate::exec::MAX_STRINGS {
-                let string = unsafe { vector.add(i).read() };
-                if string.is_null() {
-                    break;
-                }
-                if i == crate::exec::MAX_STRINGS {
-                    return Err(crate::E2BIG);
-                }
-                let bytes = unsafe { bounded_string(string, dcpu32_os_abi::EXEC_ARG_MAX, crate::E2BIG) }?;
-                args.push(group, bytes)?;
-            }
-        }
-        execute(args.encoded())
-    })();
-    match result {
+    match unsafe { encode_c_arguments(argv, envp) }.and_then(|mut args| execute(args.encoded())) {
         Err(errno) => failure(errno as c_int) as c_int,
         Ok(never) => match never {},
     }
+}
+
+/// Both vectors point to NUL-terminated arrays of C strings.
+pub(crate) unsafe fn encode_c_arguments(
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> Result<crate::exec::Arguments, u32> {
+    let mut args = crate::exec::Arguments::new();
+    for (group, vector) in [argv, envp].into_iter().enumerate() {
+        if vector.is_null() {
+            return Err(EFAULT as u32);
+        }
+        for i in 0..=crate::exec::MAX_STRINGS {
+            let string = unsafe { vector.add(i).read() };
+            if string.is_null() {
+                break;
+            }
+            if i == crate::exec::MAX_STRINGS {
+                return Err(crate::E2BIG);
+            }
+            let bytes = unsafe { bounded_string(string, dcpu32_os_abi::EXEC_ARG_MAX, crate::E2BIG) }?;
+            args.push(group, bytes)?;
+        }
+    }
+    Ok(args)
 }
 
 #[no_mangle]
