@@ -342,6 +342,21 @@ def for_input(master):
     assert b"\r\n/tmp\r\n/\r\n$ " in selected, selected
 
 
+def group_input(master):
+    os.write(master, b"(\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"pwd)\n")
+    selected = prompt(master)
+    assert b"\r\n/\r\n$ " in selected, selected
+
+    command = b"(job-probe self-stop; pwd)"
+    stopped = command_at_prompt(master, command)
+    assert b"Stopped (SIGSTOP) " + command in stopped, stopped
+    resumed = command_at_prompt(master, b"fg")
+    assert b"\r\n/\r\n$ " in resumed, resumed
+    assert b"Stopped" not in command_at_prompt(master, b"jobs")
+
+
 def background_script_input(master):
     os.write(master, b"sh -s\n")
     receive(master, lambda data: b"sh -s\r\n" in data)
@@ -394,6 +409,7 @@ def run(image, archive, check_fork_failure):
                 loop_input(master)
                 case_input(master)
                 for_input(master)
+                group_input(master)
                 background_script_input(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
@@ -462,4 +478,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input, if, loop interruption, case and for passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input, if, loop interruption, case, for and groups passed")

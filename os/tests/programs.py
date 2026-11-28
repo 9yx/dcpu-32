@@ -151,6 +151,11 @@ exit 0; missing
              b"2 /tmp/37\nshell status 0\n"),
             ("command", b"pwd; if :; then pwd; else cat | ; fi\n",
              b"sh: syntax error\nshell status 2\n"),
+            ("command", b"pwd; (pwd; cat | )\n",
+             b"sh: syntax error\nshell status 2\n"),
+            ("command", b"{ pwd\n",
+             b"sh: syntax error: unexpected end of input\nshell status 2\n"),
+            ("command", b"{ exit 45; }; pwd\n", b"shell status 45\n"),
             ("command", b"pwd; for item in x; do cat | ; done\n",
              b"sh: syntax error\nshell status 2\n"),
             ("command", b"for item in x; do pwd\n",
@@ -491,10 +496,30 @@ test "$A" = initial && pwd
 for a in a; do for b in b; do for c in c; do for d in d; do cat /sample | wc -c; done; done; done; done
 for a in a; do for b in b; do for c in c; do for d in d; do pwd; done & wait $!; done; done; done
 """
+            groups = br"""
+STATE=parent
+set -- one two
+{ STATE=brace; shift; cd /tools; }
+check-cwd --arguments "$STATE" "$1" "$PWD"
+(STATE=sub; set -- other; cd /; check-cwd --arguments "$STATE" "$1" "$PWD"; exit 46)
+test "$?" -eq 46 && pwd
+check-cwd --arguments "$STATE" "$1" "$PWD"
+{ pwd; } >/tmp/group
+cat /tmp/group
+(cat /sample) | { wc -c; }
+{ cat /sample; } | (wc -c)
+{ STATE=async; } & wait $!
+test "$STATE" = brace && pwd
+for item in a b; do (break); check-cwd --arguments "$item"; done
+for item in first second; do { check-cwd --arguments "$item"; break; }; missing; done
+case yes in yes) (pwd);; esac
+( { { { cat /sample | wc -c; }; }; } )
+"""
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables,
-                                            "export-check": export_check, "for-cases": for_cases},
+                                            "export-check": export_check, "for-cases": for_cases,
+                                            "groups": groups},
                  links=(("sample-link", "sample"), ("dangling", "missing")), private=b"secret")
             events = temp / "uart.events"
             commands = b"sh /predicates\nexit\n"
@@ -556,4 +581,12 @@ for a in a; do for b in b; do for c in c; do for d in d; do pwd; done & wait $!;
             for image in shell_images:
                 expect(run(image, volume, 170_000_000, "--events", events), expected)
             print("POSIX for passed with frozen arguments, field splitting, loop control, pipelines and jobs")
+            commands = b"sh /groups\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /groups\n[brace]\n[two]\n[/tools]\n[sub]\n[other]\n[/]\n"
+                        b"/tools\n[brace]\n[two]\n[/tools]\n/tools\n12\n12\n/tools\n"
+                        b"[a]\n[b]\n[first]\n/tools\n12\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 150_000_000, "--events", events), expected)
+            print("POSIX groups passed with shell state, subshell isolation, redirections and pipelines")
         print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

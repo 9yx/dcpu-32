@@ -1,4 +1,4 @@
-//! Grammar and source ranges for conditional commands and loops.
+//! Grammar and source ranges for compound commands.
 use super::{case::CaseArms, for_loop::ForLoop, skip_layout, word_break, Error, Link, Pipeline};
 
 pub(in crate::shell) const MAX_COMPOUND_DEPTH: u8 = 4;
@@ -18,17 +18,24 @@ pub(super) enum Keyword {
     In,
     Esac,
     For,
+    OpenBrace,
+    CloseBrace,
+    OpenParen,
+    CloseParen,
 }
 
 impl Keyword {
     pub(super) fn opens_compound(self) -> bool {
-        matches!(self, Self::If | Self::While | Self::Until | Self::Case | Self::For)
+        matches!(self, Self::If | Self::While | Self::Until | Self::Case | Self::For | Self::OpenBrace | Self::OpenParen)
     }
 
     // The caller has already positioned the lexer at the start of a word.
     pub(super) fn at(line: &[u8], at: usize) -> Option<(Self, usize)> {
         let tail = &line[at..];
         let len = match tail.first()? {
+            b'(' => return Some((Self::OpenParen, at + 1)),
+            b')' => return Some((Self::CloseParen, at + 1)),
+            b'{' | b'}' => 1,
             b'i' => 2,
             b'f' if tail.get(1) == Some(&b'i') => 2,
             b'f' => 3,
@@ -38,7 +45,7 @@ impl Keyword {
             b'd' => 2,
             _ => return None,
         };
-        if tail.get(len).is_some_and(|&byte| !word_break(byte) && !matches!(byte, b'(' | b')')) {
+        if tail.get(len).is_some_and(|&byte| !word_break(byte)) {
             return None;
         }
         let keyword = match tail.get(..len)? {
@@ -55,6 +62,8 @@ impl Keyword {
             b"in" => Self::In,
             b"esac" => Self::Esac,
             b"for" => Self::For,
+            b"{" => Self::OpenBrace,
+            b"}" => Self::CloseBrace,
             _ => return None,
         };
         Some((keyword, at + len))
@@ -80,10 +89,16 @@ pub(in crate::shell) enum Compound<'a> {
     Loop(LoopLists<'a>),
     Case(CaseArms<'a>),
     For(ForLoop<'a>),
+    Group(&'a [u8]),
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
 impl<'a> Compound<'a> {
+    #[cfg(target_arch = "dcpu32")]
+    pub(in crate::shell) fn requires_subshell(source: &[u8]) -> bool {
+        matches!(Keyword::at(source, 0), Some((Keyword::OpenParen, _)))
+    }
+
     pub(in crate::shell) fn parse(source: &'a [u8]) -> Result<Self, Error> {
         let (word, at) = Keyword::at(source, 0).ok_or(Error::Syntax)?;
         let mut lists = Lists { line: source, at, depth: 1 };
@@ -92,6 +107,7 @@ impl<'a> Compound<'a> {
             Keyword::While | Keyword::Until => Ok(Self::Loop(lists.loop_lists(word)?)),
             Keyword::Case => Ok(Self::Case(CaseArms::new(lists)?)),
             Keyword::For => Ok(Self::For(ForLoop::parse(&mut lists)?)),
+            Keyword::OpenBrace | Keyword::OpenParen => Ok(Self::Group(lists.group(word)?)),
             _ => Err(Error::Syntax),
         }
     }
@@ -116,6 +132,10 @@ pub(super) fn end(line: &[u8], word: Keyword, at: usize, depth: u8) -> Result<us
         }
         Keyword::For => {
             ForLoop::parse(&mut lists)?;
+            Ok(lists.at)
+        }
+        Keyword::OpenBrace | Keyword::OpenParen => {
+            lists.group(word)?;
             Ok(lists.at)
         }
         _ => Err(Error::Syntax),
@@ -172,6 +192,11 @@ fn terminator(line: &[u8]) -> Option<ListEnd> {
 }
 
 impl<'a> Lists<'a> {
+    fn group(&mut self, opening: Keyword) -> Result<&'a [u8], Error> {
+        let close = if opening == Keyword::OpenParen { Keyword::CloseParen } else { Keyword::CloseBrace };
+        self.take(&[close]).map(|(body, _)| body)
+    }
+
     fn loop_lists(&mut self, word: Keyword) -> Result<LoopLists<'a>, Error> {
         let (condition, _) = self.take(&[Keyword::Do])?;
         let (body, _) = self.take(&[Keyword::Done])?;

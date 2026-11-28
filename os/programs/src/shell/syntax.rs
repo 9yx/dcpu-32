@@ -318,10 +318,11 @@ impl Pipeline {
                 && assignment_name(&line[lexer.at..]).is_some()
             {
                 lexer.word(&mut self.text, true, None, None)?
-            } else if compound && depth != 0
-                && Keyword::at(line, lexer.at).is_some_and(|(word, _)| !word.opens_compound())
+            } else if depth != 0 && (lexer.peek() == Some(b')')
+                || (compound && Keyword::at(line, lexer.at).is_some_and(|(word, _)| !word.opens_compound())))
             {
-                // A nested compound command can end just before its parent's reserved word.
+                // A closing parenthesis delimits an ordinary command, too.
+                // The enclosing list validates and consumes the delimiter.
                 Token::Boundary(Link::End, lexer.at)
             } else {
                 lexer.next(&mut self.text, Some(&mut self.words[args..]))?
@@ -516,7 +517,7 @@ pub(super) fn assignment<'a, 'b>(
 }
 
 fn word_break(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>')
+    matches!(byte, b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')')
 }
 
 fn skip_layout(line: &[u8], mut at: usize, linebreak: bool) -> usize {
@@ -575,6 +576,7 @@ impl Lexer<'_> {
                 return Ok(if symbol == b'|' { Token::Pipe } else { Token::Boundary(Link::Background, end) });
             }
             Some(operator @ (b'<' | b'>')) => return self.redirect(operator, fd),
+            Some(b'(' | b')') => return Err(Error::Syntax),
             _ => (),
         }
         self.word(data, false, None, arguments)
@@ -592,7 +594,7 @@ impl Lexer<'_> {
             if byte == 0 {
                 return Err(Error::Syntax);
             }
-            if quote == 0 && (word_break(byte) || (case && matches!(byte, b'(' | b')'))) {
+            if quote == 0 && word_break(byte) {
                 break;
             }
             if fields.whitespace && byte != b'$' {
@@ -634,11 +636,10 @@ impl Lexer<'_> {
                     }
                 }
                 b'`' if quote != b'\'' => return Err(Error::Unsupported),
-                b'(' | b')' | b'*' | b'?' if quote == 0 && !case => return Err(Error::Unsupported),
+                b'*' | b'?' if quote == 0 && !case => return Err(Error::Unsupported),
                 // A lone '[' is an ordinary shell word, including the test
                 // command name. Bracket patterns still require globbing.
-                b'[' if quote == 0 && !case && !matches!(self.peek(),
-                    None | Some(b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>'))
+                b'[' if quote == 0 && !case && self.peek().is_some_and(|byte| !word_break(byte))
                     && self.line.get(self.at..) != Some(b"\\".as_slice()) => return Err(Error::Unsupported),
                 _ => self.push(data, byte)?,
             }
@@ -1070,6 +1071,30 @@ mod tests {
         assert_eq!(items.values().count(), 128);
         items.load(Some(br#""$@""#), context).unwrap();
         assert_eq!(items.values().count(), 128);
+    }
+
+    #[test]
+    fn braces_and_parentheses_use_different_delimiter_rules() {
+        let source = br#"(test ")") | { cat; } >output"#;
+        let pipeline = Pipeline::parse(source, 0).unwrap();
+        assert_eq!(pipeline.len(), 2);
+        let Compound::Group(body) = Compound::parse(pipeline.compound(0, source).unwrap()).unwrap()
+            else { panic!("expected subshell stage"); };
+        assert_eq!(body, br#"test ")""#);
+        let Compound::Group(body) = Compound::parse(pipeline.compound(1, source).unwrap()).unwrap()
+            else { panic!("expected brace stage"); };
+        assert_eq!(body.trim_ascii(), b"cat;");
+        assert_eq!(pipeline.redirections(1).next().unwrap().operand, b"output");
+        assert!(parse_list(b"{ if :; then :; fi }").is_ok());
+        assert!(parse_list(b"case yes in yes) (pwd);; esac").is_ok());
+        assert!(parse_list(b"(test [)").is_ok());
+        assert!(Pipeline::parse(b"cat {name} '}'", 0).unwrap().args(0).eq([b"cat".as_slice(), b"{name}", b"}"]));
+        assert_eq!(parse_list(b"{ pwd }").err(), Some(Error::Incomplete));
+        assert_eq!(parse_list(b"(pwd").err(), Some(Error::Incomplete));
+        for line in [b"()".as_slice(), b"{ }", b"pwd)", b"(cat | )", b"{ (pwd; }", b"(pwd && )"] {
+            assert_eq!(parse_list(line).err(), Some(Error::Syntax));
+        }
+        assert_eq!(parse_list(b"cat $(pwd)").err(), Some(Error::Unsupported));
     }
 
     #[test]

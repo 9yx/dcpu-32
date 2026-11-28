@@ -57,7 +57,7 @@ impl<'a> ForLoop<'a> {
 
 #[inline(never)]
 fn checked_word(line: &[u8], at: usize) -> Result<usize, Error> {
-    if line.get(at).is_none_or(|&byte| word_break(byte) || matches!(byte, b'#' | b'(' | b')')) {
+    if line.get(at).is_none_or(|&byte| word_break(byte) || byte == b'#') {
         return Err(Error::Syntax);
     }
     let mut output = [0; MAX_LINE];

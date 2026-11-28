@@ -363,6 +363,7 @@ impl Shell<'_> {
                 return result;
             }
             Compound::Case(case) => return self.run_case(case, interactive),
+            Compound::Group(body) => return self.run_list(body, interactive),
             Compound::For(spec) => {
                 self.loop_depth += 1;
                 let result = self.run_for(spec, interactive);
@@ -514,7 +515,7 @@ impl Shell<'_> {
             return Flow::Continue;
         }
         if pipeline.len() == 1 && !background {
-            let compound = pipeline.compound(0, line);
+            let compound = pipeline.compound(0, line).filter(|source| !Compound::requires_subshell(source));
             let mut args = pipeline.args(0);
             let command = args.next();
             let builtin = command.filter(|name| is_builtin(name));

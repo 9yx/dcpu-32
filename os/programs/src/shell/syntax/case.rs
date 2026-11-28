@@ -114,7 +114,7 @@ fn decode(
     line: &[u8], at: usize, expansion: Expansion<'_>,
     output: &mut [u8], quoted: Option<&mut [u8]>,
 ) -> Result<(usize, usize), Error> {
-    if line.get(at).is_none_or(|&byte| word_break(byte) || matches!(byte, b'(' | b')' | b'#')) {
+    if line.get(at).is_none_or(|&byte| word_break(byte) || byte == b'#') {
         return Err(Error::Syntax);
     }
     let mut lexer = Lexer { line, at, used: 0, expansion };
