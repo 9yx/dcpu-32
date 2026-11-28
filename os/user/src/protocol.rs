@@ -118,6 +118,10 @@ pub(crate) const FUTIMENS: u32 = 72;
 pub(crate) const POLL: u32 = 74;
 // Select mode uses the same wire data, returning only requested ready bits.
 pub(crate) const POLL_SELECT: u32 = 1 << 16;
+pub(crate) const SOCKETPAIR: u32 = 75;
+pub(crate) const SHUTDOWN: u32 = 76;
+// In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.
+pub(crate) const NO_SIGPIPE: u32 = 1;
 pub(crate) const TIMES_HEADER: usize = 24;
 const _: () = assert!(dcpu32_os_abi::EXEC_ARG_MAX <= dcpu32_os_abi::IO_BUFFER_MAX);
 pub(crate) const AT_PATH_HEADER: usize = 8;

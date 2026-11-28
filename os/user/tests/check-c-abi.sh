@@ -18,6 +18,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <unistd.h>
 #include <poll.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <termios.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -152,6 +153,11 @@ int check_poll(void) {
 _Static_assert(sizeof(fd_set) == 4 && FD_SETSIZE == 32, "fd_set ABI");
 _Static_assert(sizeof(struct timeval) == 16 &&
                __builtin_offsetof(struct timeval, tv_usec) == 8, "timeval ABI");
+int check_socketpair(void) {
+    int pair[2] = {-1, -1};
+    return socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0 &&
+           shutdown(pair[0], SHUT_WR) == 0 && close(pair[0]) == 0 && close(pair[1]) == 0;
+}
 int check_select(void) {
     fd_set writes;
     struct timeval delay = {0, 0};

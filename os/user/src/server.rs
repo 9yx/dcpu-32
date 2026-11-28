@@ -8,7 +8,7 @@ use crate::{
     pathname::{self, AbsolutePath, FinalLink, Pathname, Resolved, SearchBase, WorkingDirectory},
     pipe::End,
     protocol::*,
-    stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO},
+    stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFSOCK},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW, TOSTOP},
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
@@ -26,6 +26,11 @@ use poll::PollRequest;
 use pipe_io::{PipeRequest, PipeState};
 
 const ENOSYS: u32 = 38;
+
+/// Whether a reply should deliver SIGPIPE to its caller.
+pub fn signals_broken_pipe(words: Message) -> bool {
+    words[0] == crate::EPIPE && words[2] != NO_SIGPIPE
+}
 
 struct ProcessFiles {
     pid: u32,
@@ -69,6 +74,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     terminal: Terminal,
     fs: FileSystem<'a, D>,
     next_pending: usize,
+    pending_io: u32,
     terminal_waiters: u32,
     terminal_counts: [usize; MAX_TASKS],
     poll_waiters: u32,
@@ -107,6 +113,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal: Terminal::new(),
             fs: FileSystem::new(disk),
             next_pending: 0,
+            pending_io: 0,
             terminal_waiters: 0,
             terminal_counts: [0; MAX_TASKS],
             poll_waiters: 0,
@@ -220,8 +227,20 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let select = request[0] & POLL_SELECT != 0;
             return self.begin_poll(slot, request[1] as usize, select, put, || get(false));
         }
-        match process.pipe.prepare(request, &mut process.descriptors, &mut self.files) {
-            PipeRequest::Io(io) => return process.pipe.submit(&mut self.files.pipes, io),
+        let copy_input = self.copy_input;
+        let copy_output = self.copy_caller;
+        match process.pipe.prepare(request, &mut process.descriptors, &mut self.files, |bytes| {
+            copy_input(caller, bytes)
+        }) {
+            PipeRequest::Io(io) => {
+                let reply = process.pipe.submit(&mut self.files.pipes, io, self.scratch, |bytes| {
+                    copy_output(caller, bytes)
+                });
+                if reply.is_none() {
+                    self.pending_io |= 1 << slot;
+                }
+                return reply;
+            }
             PipeRequest::Reply(reply) => return Some(reply),
             PipeRequest::Other => (),
         }
@@ -291,6 +310,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.pathname = Pathname::new();
                 process.exec.reset();
                 process.pipe.reset();
+                self.pending_io &= !(1 << slot);
                 self.terminal_waiters &= !(1 << slot);
                 self.clear_poll(slot);
             }
@@ -306,6 +326,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         };
         let terminal = self.terminal_waiters & (1 << slot) != 0;
         self.terminal_waiters &= !(1 << slot);
+        self.pending_io &= !(1 << slot);
         terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
     }
 
@@ -377,7 +398,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let mut bytes = [0; INLINE];
         let output = &mut bytes[..count];
         let result = file.and_then(|file| match file {
-            OpenFile::Console(..) | OpenFile::Pipe(..) => Err(EBADF),
+            OpenFile::Console(..) | OpenFile::Pipe(..) | OpenFile::Socket { .. } => Err(EBADF),
             OpenFile::Filesystem(index) => {
                 let description = self.files.file(index);
                 if !description.can_read() {
@@ -395,12 +416,23 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {
+        if self.pending_io == 0 {
+            return None;
+        }
+        let copy_output = self.copy_caller;
         for i in 0..MAX_TASKS {
             let slot = (self.next_pending + i) % MAX_TASKS;
+            if self.pending_io & (1 << slot) == 0 {
+                continue;
+            }
             let process = &mut self.processes[slot];
-            if let Some(reply) = process.pipe.resume(&mut self.files.pipes) {
+            let caller = process.pid;
+            if let Some(reply) = process.pipe.resume(&mut self.files.pipes, self.scratch, |bytes| {
+                copy_output(caller, bytes)
+            }) {
+                self.pending_io &= !(1 << slot);
                 self.next_pending = (slot + 1) % MAX_TASKS;
-                return Some((process.pid, reply));
+                return Some((caller, reply));
             }
         }
         None
@@ -424,6 +456,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.pathname = Pathname::new();
         old.exec.reset();
         old.pipe.reset();
+        self.pending_io &= !(1 << slot);
         self.clear_poll(slot);
         Ok(child)
     }
@@ -494,6 +527,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             UMASK if header == UMASK => Ok(core::mem::replace(&mut self.credentials.mask, fd & 0o777)),
             CLOSE => self.descriptors.close(fd, self.files),
+            SHUTDOWN if header == SHUTDOWN => self.descriptors.shutdown(fd, lo as i32, self.files),
             DUP => self.descriptors.dup(fd, self.files),
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
@@ -1015,6 +1049,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(match self.descriptors.get(fd)? {
             OpenFile::Filesystem(index) => self.fs.stat(self.files.file(index).node)?,
             OpenFile::Pipe(index, _) => Stat::device(3, index as u64 + 1, S_IFIFO | 0o600),
+            OpenFile::Socket { input, .. } => Stat::device(4, input as u64 + 1, S_IFSOCK | 0o600),
             OpenFile::Console(..) => {
                 let mut tty = Stat::device(2, 1, S_IFCHR | 0o600);
                 tty.st_rdev = 1;
@@ -1033,6 +1068,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OpenFile::Console(_, end) | OpenFile::Pipe(_, end) => {
                 if (end == End::Write) == writing { Err(ESPIPE) } else { Err(EBADF) }
             }
+            OpenFile::Socket { .. } => Err(ESPIPE),
         }
     }
 
@@ -1171,7 +1207,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn check_terminal(&self, fd: u32) -> Result<(), u32> {
         match self.descriptors.get(fd)? {
-            OpenFile::Filesystem(_) | OpenFile::Pipe(..) => Err(ENOTTY),
+            OpenFile::Filesystem(_) | OpenFile::Pipe(..) | OpenFile::Socket { .. } => Err(ENOTTY),
             _ => Ok(()),
         }
     }

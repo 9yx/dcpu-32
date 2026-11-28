@@ -159,6 +159,22 @@ _start:
     LDW A, [SP+32]
     LI B, 2
     BNE A, B, fail
+    LI A, 1 ; AF_UNIX
+    LI B, 0x80001 ; SOCK_STREAM | SOCK_CLOEXEC
+    SET C, ZERO
+    ADDI X, SP, 48
+    CALL socketpair
+    BNE A, ZERO, fail
+    LDW A, [SP+48]
+    LI B, 1 ; SHUT_WR
+    CALL shutdown
+    BNE A, ZERO, fail
+    LDW A, [SP+48]
+    CALL close
+    BNE A, ZERO, fail
+    LDW A, [SP+52]
+    CALL close
+    BNE A, ZERO, fail
     LI A, 512 ; signal mask containing SIGUSR1
     STW A, [SP+32]
     STW ZERO, [SP+36]

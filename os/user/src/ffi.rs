@@ -276,6 +276,32 @@ unsafe fn select_sets(
     }
 }
 
+/// # Safety
+/// A non-null fds points to two writable C integers.
+#[no_mangle]
+pub unsafe extern "C" fn socketpair(
+    domain: c_int, kind: c_int, protocol: c_int, fds: *mut c_int,
+) -> c_int {
+    if fds.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::socket::socketpair(domain, kind, protocol) {
+        Ok((first, second)) => {
+            unsafe {
+                fds.write(first);
+                fds.add(1).write(second);
+            }
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
+    status_result(crate::socket::shutdown(fd, how))
+}
+
 #[no_mangle]
 pub extern "C" fn alarm(seconds: c_uint) -> c_uint {
     crate::time::alarm(seconds)

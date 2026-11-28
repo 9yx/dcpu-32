@@ -188,8 +188,14 @@ pub(crate) unsafe fn read_into(fd: i32, buffer: *mut u8, len: usize) -> Result<u
         let mut done = 0;
         loop {
             let size = (len - done).min(dcpu32_os_abi::IO_BUFFER_MAX);
-            let result = unsafe { crate::transport::call_buffer(READ_BUFFER, fd, buffer.wrapping_add(done), size) };
+            let result = restart_deferred(|| unsafe {
+                crate::transport::call_buffer(READ_BUFFER, fd, buffer.wrapping_add(done), size)
+            });
             let count = match result {
+                Ok(result) if result & READ_PIPE as usize != 0 => {
+                    let count = result & !(READ_PIPE as usize);
+                    return if count <= size { Ok(done + count) } else { Err(EIO) };
+                }
                 Ok(count) if count <= size => count,
                 Err(crate::ENOTSUP) if done == 0 => break,
                 _ if done != 0 => return Ok(done),

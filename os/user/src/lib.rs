@@ -15,6 +15,7 @@ mod pipe;
 pub mod poll;
 mod protocol;
 pub mod select;
+pub mod socket;
 pub mod stat;
 pub mod server;
 #[cfg(target_arch = "dcpu32")]
@@ -54,7 +55,12 @@ pub const ENAMETOOLONG: u32 = 36;
 pub const ENOTEMPTY: u32 = 39;
 pub const ELOOP: u32 = 40;
 const EOVERFLOW: u32 = 75;
+pub const ENOTSOCK: u32 = 88;
+pub const EPROTOTYPE: u32 = 91;
+pub const EPROTONOSUPPORT: u32 = 93;
 const ENOTSUP: u32 = 95;
+pub const EAFNOSUPPORT: u32 = 97;
+pub const ENOTCONN: u32 = 107;
 
 #[cfg(any(target_arch = "dcpu32", test))]
 mod client;

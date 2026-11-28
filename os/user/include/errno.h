@@ -43,6 +43,11 @@ int *__dcpu_errno_location(void);
 #define ENOTEMPTY 39
 #define ELOOP 40
 #define EOVERFLOW 75
+#define ENOTSOCK 88
+#define EPROTOTYPE 91
+#define EPROTONOSUPPORT 93
 #define ENOTSUP 95
+#define EAFNOSUPPORT 97
+#define ENOTCONN 107
 
 #endif

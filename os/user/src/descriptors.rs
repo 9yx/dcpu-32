@@ -1,7 +1,7 @@
 use crate::{
     filesystem::Node,
     pipe::{End, Pipes},
-    EBADF, EINVAL, EMFILE, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
+    socket::{SHUT_RD, SHUT_RDWR, SHUT_WR}, EBADF, EINVAL, EMFILE, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
     O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -14,6 +14,20 @@ pub(crate) enum OpenFile {
     Console(usize, End),
     Filesystem(usize),
     Pipe(usize, End),
+    Socket { input: usize, output: usize },
+}
+
+impl OpenFile {
+    pub(crate) fn queue(self, direction: End) -> Option<usize> {
+        match self {
+            Self::Pipe(index, end) if end == direction => Some(index),
+            Self::Socket { input, output } => Some(match direction {
+                End::Read => input,
+                End::Write => output,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +89,7 @@ impl OpenFiles {
             OpenFile::Filesystem(index) => &mut self.file(index).nonblocking,
             OpenFile::Console(index, end) => &mut self.console[index][end as usize],
             OpenFile::Pipe(index, end) => self.pipes.get(index).nonblocking(end),
+            OpenFile::Socket { input, .. } => self.pipes.get(input).nonblocking(End::Read),
         }
     }
 
@@ -86,6 +101,10 @@ impl OpenFiles {
         match file {
             OpenFile::Filesystem(index) => self.file(index).refs += 1,
             OpenFile::Pipe(index, end) => self.pipes.retain(index, end),
+            OpenFile::Socket { input, output } => {
+                self.pipes.retain(input, End::Read);
+                self.pipes.retain(output, End::Write);
+            }
             _ => (),
         }
     }
@@ -104,6 +123,10 @@ impl OpenFiles {
                 }
             }
             OpenFile::Pipe(index, end) => self.pipes.release(index, end),
+            OpenFile::Socket { input, output } => {
+                self.pipes.release(input, End::Read);
+                self.pipes.release(output, End::Write);
+            }
             _ => (),
         }
     }
@@ -239,6 +262,7 @@ impl Descriptors {
                 let status = match file {
                     OpenFile::Filesystem(index) => files.file(index).flags,
                     OpenFile::Console(_, End::Write) | OpenFile::Pipe(_, End::Write) => O_WRONLY,
+                    OpenFile::Socket { .. } => O_RDWR,
                     _ => O_RDONLY,
                 };
                 Ok(status
@@ -249,7 +273,11 @@ impl Descriptors {
                     })
             }
             F_SETFL => {
-                *files.status(file) = arg & O_NONBLOCK != 0;
+                let nonblocking = arg & O_NONBLOCK != 0;
+                *files.status(file) = nonblocking;
+                if let OpenFile::Socket { output, .. } = file {
+                    *files.pipes.get(output).nonblocking(End::Write) = nonblocking;
+                }
                 if let OpenFile::Filesystem(index) = file {
                     let description = files.file(index);
                     description.flags = (description.flags & !O_APPEND) | (arg & O_APPEND);
@@ -298,6 +326,38 @@ impl Descriptors {
         self.flags[read] = descriptor_flags;
         self.flags[write] = descriptor_flags;
         Ok((read as u32, write as u32))
+    }
+
+    pub(crate) fn socket_pair(
+        &mut self, flags: u32, files: &mut OpenFiles,
+    ) -> Result<(u32, u32), u32> {
+        let first = self.free_slot_from(0)?;
+        let second = self.free_slot_from(first + 1)?;
+        let (input, output) = files.pipes.create_pair(flags & O_NONBLOCK != 0)?;
+        self.slots[first] = Some(OpenFile::Socket { input, output });
+        self.slots[second] = Some(OpenFile::Socket { input: output, output: input });
+        self.flags[first] = fd_flags(flags);
+        self.flags[second] = self.flags[first];
+        Ok((first as u32, second as u32))
+    }
+
+    pub(crate) fn shutdown(&self, fd: u32, how: i32, files: &mut OpenFiles) -> Result<u32, u32> {
+        let OpenFile::Socket { input, output } = self.get(fd)? else {
+            return Err(ENOTSOCK);
+        };
+        if !matches!(how, SHUT_RD | SHUT_WR | SHUT_RDWR) {
+            return Err(EINVAL);
+        }
+        if !files.pipes.peer_connected(input, output) {
+            return Err(ENOTCONN);
+        }
+        if how != SHUT_WR {
+            files.pipes.get(input).shutdown(End::Read);
+        }
+        if how != SHUT_RD {
+            files.pipes.get(output).shutdown(End::Write);
+        }
+        Ok(0)
     }
 
     pub(crate) fn close_on_exec(&mut self, files: &mut OpenFiles) {

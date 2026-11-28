@@ -2,9 +2,9 @@
 
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
-    receive_event_until, reply, reply_with_signal, reply_with_uids, server::Server, signal::SIGPIPE,
+    receive_event_until, reply, reply_with_signal, reply_with_uids, server::{signals_broken_pipe, Server}, signal::SIGPIPE,
     time::{clock_gettime, monotonic_micros, CLOCK_REALTIME},
-    terminal_access, terminal_foreground, terminal_readiness, terminal_signal, Message, ServerEvent, EPIPE,
+    terminal_access, terminal_foreground, terminal_readiness, terminal_signal, Message, ServerEvent,
 };
 
 fn put(byte: u8) {
@@ -36,7 +36,7 @@ pub const fn service<'a, D: BlockDevice>(
 }
 
 fn reply_to_client(caller: u32, words: Message) -> bool {
-    if words[0] == EPIPE {
+    if signals_broken_pipe(words) {
         reply_with_signal(caller, words, SIGPIPE)
     } else {
         reply(caller, words)
