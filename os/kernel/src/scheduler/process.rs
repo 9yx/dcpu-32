@@ -1,7 +1,7 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
-use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL};
-use dcpu32_os_abi::signal::{SIGINT, SIGSTOP};
+use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL, SERVER};
+use dcpu32_os_abi::signal::{SIGINT, SIGTSTP};
 use dcpu32_os_abi::{GETPGID, GETPPID, GETSID, SETPGID, SETSID, WCONTINUED, WNOHANG, WUNTRACED};
 
 const EPERM: u32 = 1;
@@ -54,14 +54,14 @@ impl WaitTarget {
 
 #[derive(Clone, Copy)]
 pub(super) enum JobChange {
-    Stopped,
+    Stopped(i32),
     Continued,
 }
 
 impl JobChange {
     fn status(self, options: u32) -> Option<u32> {
         match self {
-            Self::Stopped if options & WUNTRACED != 0 => Some((SIGSTOP as u32) << 8 | 0x7f),
+            Self::Stopped(signal) if options & WUNTRACED != 0 => Some((signal as u32) << 8 | 0x7f),
             Self::Continued if options & WCONTINUED != 0 => Some(0xffff),
             _ => None,
         }
@@ -168,7 +168,41 @@ impl Kernel {
         }
     }
 
-    pub(super) fn terminal_interrupt(&mut self) {
+    pub(super) fn orphaned_group(&self, membership: Membership) -> bool {
+        !self.group_members(membership.group).any(|task| {
+            task.alive() && self.process_slot(task.parent).is_some_and(|parent| {
+                let parent = &self.tasks[parent];
+                parent.alive()
+                    && parent.membership.same_session(membership)
+                    && parent.membership.group != membership.group
+            })
+        })
+    }
+
+    pub(super) fn terminal_readers(&mut self) {
+        let mut mask = 0;
+        for (slot, task) in self.tasks.iter().enumerate() {
+            let pending = task.state == State::DeferredReply
+                || self.reply_owner[SERVER] == Some(slot) && task.state == State::AwaitingReply;
+            if pending && !task.stopped && self.deferred_interrupts & (1 << slot) == 0
+                && (task.membership.session != CONSOLE_SESSION
+                    || task.membership.group == self.foreground_group)
+            {
+                mask |= 1 << slot;
+            }
+        }
+        self.tasks[SERVER].frame.complete(0, 0, [mask, 0, 0, 0]);
+    }
+
+    pub(super) fn terminal_interrupt(&mut self, signal: u32) {
+        let signal = match signal as i32 {
+            0 | SIGINT => SIGINT,
+            SIGTSTP => SIGTSTP,
+            _ => {
+                self.tasks[self.current].error(EINVAL);
+                return;
+            }
+        };
         if self.tasks[0].alive() {
             for slot in 0..self.tasks.len() {
                 let task = &self.tasks[slot];
@@ -176,20 +210,20 @@ impl Kernel {
                     && task.membership.session == CONSOLE_SESSION
                     && task.membership.group == self.foreground_group
                 {
-                    self.queue_signal(slot, SIGINT).expect("valid console signal");
+                    self.queue_signal(slot, signal).expect("valid console signal");
                 }
             }
         }
         self.tasks[self.current].frame.complete(0, 0, [0; 4]);
     }
 
-    pub(super) fn set_stopped(&mut self, slot: usize, stopped: bool) {
+    pub(super) fn set_stopped(&mut self, slot: usize, signal: Option<i32>) {
         let task = &mut self.tasks[slot];
-        if task.stopped == stopped {
+        if task.stopped == signal.is_some() {
             return;
         }
-        task.stopped = stopped;
-        let change = if stopped { JobChange::Stopped } else { JobChange::Continued };
+        task.stopped = signal.is_some();
+        let change = signal.map_or(JobChange::Continued, JobChange::Stopped);
         task.job_change = Some(change);
         let Some(parent) = self.process_slot(self.tasks[slot].parent)
             .filter(|&parent| self.tasks[parent].alive())

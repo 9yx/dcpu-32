@@ -4,7 +4,7 @@ use dcpu32_os_abi::{
     ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
     COPY_TO_CALLER, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
-    EVENT_UART, IO_BUFFER_MAX, RECEIVE_UART, TTY_FOREGROUND, TTY_INTERRUPT, WAITPID,
+    EVENT_UART, IO_BUFFER_MAX, RECEIVE_UART, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -130,7 +130,16 @@ pub fn terminal_foreground(caller: u32, group: u32) -> Result<u32, u32> {
 }
 
 pub fn terminal_interrupt() -> bool {
-    invoke(TTY_INTERRUPT, 0, [0; 4]).status == 0
+    terminal_signal(dcpu32_os_abi::signal::SIGINT)
+}
+
+pub fn terminal_signal(signal: i32) -> bool {
+    invoke(TTY_INTERRUPT, 0, [signal as u32, 0, 0, 0]).status == 0
+}
+
+pub fn terminal_readers() -> u32 {
+    let response = invoke(TTY_READERS, 0, [0; 4]);
+    if response.status == 0 { response.words[0] } else { 0 }
 }
 
 pub fn reply(caller: u32, words: Message) -> bool {

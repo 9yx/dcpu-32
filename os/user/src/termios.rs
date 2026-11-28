@@ -17,7 +17,10 @@ pub const VEOL: usize = 3;
 pub const VMIN: usize = 4;
 pub const VTIME: usize = 5;
 pub const VINTR: usize = 6;
-pub const NCCS: usize = 7;
+pub const VSUSP: usize = 7;
+pub const NCCS: usize = 8;
+// Older clients leave this bit clear and do not change VSUSP.
+const HAS_VSUSP: u32 = 1 << 21;
 const LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH;
 
 #[repr(C)]
@@ -36,23 +39,40 @@ impl Termios {
         c_oflag: 0,
         c_cflag: 0,
         c_lflag: ICANON | ECHO | ECHOE | ISIG,
-        c_cc: [4, 0x7f, 0x15, 0, 1, 0, 3],
+        c_cc: [4, 0x7f, 0x15, 0, 1, 0, 3, 0x1a],
     };
 
     pub(crate) fn encode(self) -> (u32, u32) {
-        let [eof, erase, kill, eol, _, _, intr] = self.c_cc;
+        let [eof, erase, kill, eol, _, _, intr, susp] = self.c_cc;
         let input = self.c_iflag & ICRNL;
         let local = self.c_lflag & LOCAL_FLAGS;
-        (input | (u32::from(intr) << 8) | (local << 16), u32::from_le_bytes([eof, erase, kill, eol]))
+        let flags = input | (u32::from(intr) << 8) | (local << 16) | HAS_VSUSP | (u32::from(susp) << 24);
+        (flags, u32::from_le_bytes([eof, erase, kill, eol]))
     }
 
-    pub(crate) fn decode(flags: u32, chars: u32) -> Self {
+    pub(crate) fn decode(flags: u32, chars: u32, previous_suspend: u8) -> Self {
+        let susp = if flags & HAS_VSUSP != 0 { (flags >> 24) as u8 } else { previous_suspend };
         let [eof, erase, kill, eol] = chars.to_le_bytes();
         Self {
             c_iflag: flags & ICRNL,
             c_lflag: (flags >> 16) & LOCAL_FLAGS,
-            c_cc: [eof, erase, kill, eol, 1, 0, (flags >> 8) as u8],
+            c_cc: [eof, erase, kill, eol, 1, 0, (flags >> 8) as u8, susp],
             ..Self::INITIAL
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoded_suspend_distinguishes_legacy_settings_and_a_disabled_character() {
+        let mut attrs = Termios::INITIAL;
+        attrs.c_cc[VSUSP] = 0;
+        let (flags, chars) = attrs.encode();
+        assert_eq!(Termios::decode(flags, chars, b'!'), attrs);
+        let previous = Termios::decode(flags & !HAS_VSUSP, chars, b'!');
+        assert_eq!(previous.c_cc[VSUSP], b'!');
     }
 }

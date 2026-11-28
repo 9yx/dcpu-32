@@ -3,7 +3,7 @@
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller,
     receive_event_with_uart, reply, reply_with_signal, reply_with_uids, server::Server, signal::SIGPIPE,
-    terminal_foreground, terminal_interrupt, Message, ServerEvent, EPIPE,
+    terminal_foreground, terminal_readers, terminal_signal, Message, ServerEvent, EPIPE,
 };
 
 fn put(byte: u8) {
@@ -28,6 +28,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_buffer_copy(copy_to_caller)
         .with_input_copy(copy_from_caller)
         .with_terminal_foreground(terminal_foreground)
+        .with_terminal_readers(terminal_readers)
         .with_tmpfs(tmpfs)
 }
 
@@ -42,18 +43,18 @@ fn reply_to_client(caller: u32, words: Message) -> bool {
 pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
     let mut enabled = false;
     loop {
-        let watch_uart = server.waits_for_terminal() || server.monitors_terminal_interrupts();
+        let watch_uart = server.waits_for_terminal() || server.monitors_terminal_signals();
         if watch_uart != enabled {
             enabled = watch_uart;
             // The kernel masks the board IRQ whenever this service is runnable.
             unsafe { UART_ENABLE.write_volatile(u32::from(enabled)) };
         }
         let Some(event) = receive_event_with_uart(watch_uart) else { break; };
-        if server.monitors_terminal_interrupts() {
+        if watch_uart {
             if server.poll_terminal(get).is_err() {
                 return 1;
             }
-            if server.take_terminal_interrupt() && !terminal_interrupt() {
+            if !server.take_terminal_signal().is_none_or(terminal_signal) {
                 return 1;
             }
         }
@@ -78,10 +79,10 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
             }
             ServerEvent::Uart => unsafe { UART_ACK.write_volatile(1) },
         }
-        if server.take_terminal_interrupt() && !terminal_interrupt() {
+        if !server.take_terminal_signal().is_none_or(terminal_signal) {
             return 1;
         }
-        let monitor = server.monitors_terminal_interrupts();
+        let monitor = server.monitors_terminal_signals();
         while server.waits_for_terminal() {
             let get_unbuffered = || if monitor { Ok(None) } else { get() };
             let Some((caller, words)) = server.next_terminal_reply(put, get_unbuffered) else {

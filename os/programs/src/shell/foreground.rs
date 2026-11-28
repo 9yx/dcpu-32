@@ -2,7 +2,7 @@
 use super::{jobs::{Job, Jobs}, syntax::MAX_STAGES};
 use crate::io::{diagnostic, number, write_all};
 use dcpu32_user::signal::{
-    kill, sigpending, sigprocmask, signal_bit, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP,
+    kill, sigpending, sigprocmask, signal_bit, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP, SIGTSTP,
     SIG_BLOCK, SIG_SETMASK,
 };
 use dcpu32_user::{
@@ -57,7 +57,8 @@ pub(super) struct Launch {
 
 impl Launch {
     pub(super) fn new(terminal: Terminal) -> Result<Self, u32> {
-        let previous_mask = sigprocmask(SIG_BLOCK, signal_bit(SIGINT))?;
+        let launch_signals = signal_bit(SIGINT).unwrap() | signal_bit(SIGTSTP).unwrap();
+        let previous_mask = sigprocmask(SIG_BLOCK, Some(launch_signals))?;
         let (reader, writer) = match pipe2(O_CLOEXEC) {
             Ok(pipe) => pipe,
             Err(errno) => {
@@ -75,8 +76,8 @@ impl Launch {
         setpgid(pid, self.group)
     }
 
-    /// The child keeps SIGINT blocked until it has the default disposition
-    /// and the parent has released the complete foreground group.
+    /// The child keeps terminal signals blocked until it has their default
+    /// dispositions and the parent releases the complete foreground group.
     pub(super) fn wait_in_child(&self) -> bool {
         let _ = close(self.writer);
         let mut token = [0];
@@ -311,12 +312,11 @@ fn report(jobs: &Jobs, job: &Job, listing: Listing, fd: i32) -> Result<(), u32> 
     } else {
         b"]   "
     };
-    let state: &[u8] = if job.running() {
-        b"Running "
-    } else if job.stop_signal() == Some(SIGSTOP as u8) {
-        b"Stopped (SIGSTOP) "
-    } else {
-        b"Stopped "
+    let state: &[u8] = match job.stop_signal().map(i32::from) {
+        _ if job.running() => b"Running ",
+        Some(SIGSTOP) => b"Stopped (SIGSTOP) ",
+        Some(SIGTSTP) => b"Stopped (SIGTSTP) ",
+        _ => b"Stopped ",
     };
     write_all(fd, b"[")?;
     write_all(fd, number(job.id as u64, &mut digits))?;

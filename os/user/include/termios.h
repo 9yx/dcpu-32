@@ -22,7 +22,8 @@ typedef unsigned char cc_t;
 #define VMIN 4
 #define VTIME 5
 #define VINTR 6
-#define NCCS 7
+#define VSUSP 7
+#define NCCS 8
 
 struct termios {
     tcflag_t c_iflag;

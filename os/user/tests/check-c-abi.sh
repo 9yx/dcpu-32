@@ -96,8 +96,8 @@ _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");
 _Static_assert(WTERMSIG(11) == 11 && !WIFEXITED(11), "signal termination");
-_Static_assert(WIFSTOPPED((SIGSTOP << 8) | 0x7f)
-               && WSTOPSIG((SIGSTOP << 8) | 0x7f) == SIGSTOP, "job stop status");
+_Static_assert(WIFSTOPPED((SIGTSTP << 8) | 0x7f)
+               && WSTOPSIG((SIGTSTP << 8) | 0x7f) == SIGTSTP, "job stop status");
 _Static_assert(WIFCONTINUED(0xffff) && !WIFSTOPPED(0xffff), "job continue status");
 pid_t check_process(int *status) {
     return waitpid(fork(), status, WNOHANG);
@@ -136,7 +136,7 @@ int check(void) {
            fcntl(fds[0], F_GETFD) == FD_CLOFORK && fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
            dup3(fds[1], STDERR_FILENO, O_CLOEXEC) == STDERR_FILENO &&
            open("/missing", O_RDONLY | O_CLOEXEC) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&
-           tcgetattr(STDIN_FILENO, &attrs) == 0 && tcsetattr(STDIN_FILENO, TCSANOW, &attrs) == 0 &&
+           tcgetattr(STDIN_FILENO, &attrs) == 0 && attrs.c_cc[VSUSP] == 0x1a && tcsetattr(STDIN_FILENO, TCSANOW, &attrs) == 0 &&
            read(STDIN_FILENO, 0, 0) == 0 && getpid() > 0 &&
            dup2(fd, STDERR_FILENO) == STDERR_FILENO &&
            close(fd) == 0 && write(STDERR_FILENO, "x", 1) == 1 && errno != EBADF;

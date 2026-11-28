@@ -39,8 +39,11 @@ pub const GETPPID: u32 = 18;
 pub const CALL_EXCHANGE_BUFFER: u32 = 25;
 /// POSIX server only. A authenticates the caller, B is zero for get or the new PGID.
 pub const TTY_FOREGROUND: u32 = 29;
-/// POSIX server only. Signal the console's current foreground group with SIGINT.
+/// POSIX server only. Signal the console's foreground group. B is SIGINT,
+/// SIGTSTP, or zero (the original SIGINT request).
 pub const TTY_INTERRUPT: u32 = 30;
+/// POSIX server only. Return slots allowed to consume input for pending calls.
+pub const TTY_READERS: u32 = 31;
 pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;

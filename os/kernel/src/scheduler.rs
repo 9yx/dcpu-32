@@ -10,7 +10,7 @@ use dcpu32_os_abi::{
     task_slot, BootTask, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
     EVENT_UART, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
-    SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_FOREGROUND, TTY_INTERRUPT, WAITPID,
+    SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
 mod process;
@@ -628,9 +628,7 @@ impl Kernel {
         if let Some(slot) = self.transaction_owner() {
             self.reply_owner[SERVER] = None;
             self.tasks[slot].state = State::DeferredReply;
-            if !self.tasks[slot].stopped && self.tasks[slot].signals.deliverable() != 0 {
-                self.deferred_interrupts |= 1 << slot;
-            }
+            self.interrupt_for_signal(slot);
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
         }
     }
@@ -741,7 +739,8 @@ impl Kernel {
             }
             (REPLY_UIDS, SERVER) => self.reply_with_uids(frame.regs[A], frame.payload()),
             (TTY_FOREGROUND, SERVER) => self.terminal_foreground(frame.regs[B]),
-            (TTY_INTERRUPT, SERVER) => self.terminal_interrupt(),
+            (TTY_INTERRUPT, SERVER) => self.terminal_interrupt(frame.regs[B]),
+            (TTY_READERS, SERVER) => self.terminal_readers(),
             (DEFER_REPLY, SERVER) => self.defer_reply(),
             (CANCEL_DEFERRED, SERVER) => self.cancel_deferred(frame.regs[A]),
             (4, SERVER) if self.reply_owner[SERVER].is_some() => {
@@ -1391,6 +1390,89 @@ mod tests {
         run(&mut k, SERVER, TTY_FOREGROUND, 1, [child, 0, 0, 0]);
         assert_eq!(k.tasks[SERVER].frame.regs[EX], 0);
         assert_eq!(k.foreground_group, child);
+    }
+
+    #[test]
+    fn console_suspend_keeps_deferred_input_with_the_foreground_job() {
+        use dcpu32_os_abi::signal::{SIGCONT, SIGKILL, SIGTSTP};
+        use dcpu32_os_abi::WUNTRACED;
+
+        let mut k = boot();
+        let (slot, child) = fork(&mut k, CLIENT);
+        run(&mut k, CLIENT, SETPGID, child, [0; 4]);
+        run(&mut k, CLIENT, TTY_READERS, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, TTY_FOREGROUND, 1, [child, 0, 0, 0]);
+        run(&mut k, SERVER, 3, 1, [0; 4]);
+
+        run(&mut k, slot, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, TTY_READERS, 0, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.payload()[0], 1 << slot);
+        run(&mut k, SERVER, TTY_INTERRUPT, 0, [SIGKILL as u32, 0, 0, 0]);
+        assert_eq!(k.tasks[SERVER].frame.payload()[0], EINVAL);
+        run(&mut k, SERVER, TTY_INTERRUPT, 0, [SIGTSTP as u32, 0, 0, 0]);
+        run(&mut k, SERVER, DEFER_REPLY, child, [0; 4]);
+        assert!(k.tasks[slot].stopped);
+        assert_eq!(k.deferred_interrupts, 0);
+        run(&mut k, CLIENT, WAITPID, child, [WUNTRACED, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [child, (SIGTSTP as u32) << 8 | 0x7f, 0, 0]);
+
+        // Even after SIGCONT the old read cannot consume input while the shell owns the console.
+        run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, TTY_FOREGROUND, 1, [1, 0, 0, 0]);
+        run(&mut k, SERVER, 3, 1, [0; 4]);
+        run(&mut k, CLIENT, KILL, child, [SIGCONT as u32, 0, 0, 0]);
+        assert_eq!(k.tasks[slot].state, State::DeferredReply);
+        assert!(!k.tasks[slot].stopped);
+        run(&mut k, SERVER, TTY_READERS, 0, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.payload()[0], 0);
+        run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, TTY_FOREGROUND, 1, [child, 0, 0, 0]);
+        run(&mut k, SERVER, 3, 1, [0; 4]);
+        run(&mut k, SERVER, TTY_READERS, 0, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.payload()[0], 1 << slot);
+    }
+
+    #[test]
+    fn terminal_stop_respects_masks_handlers_and_orphaned_groups() {
+        use dcpu32_os_abi::signal::{signal_bit, SIGCONT, SIGTSTP, SIG_BLOCK, SIG_UNBLOCK};
+
+        let mut k = boot();
+        let (slot, child) = fork(&mut k, CLIENT);
+        let stop = signal_bit(SIGTSTP).unwrap();
+        let cont = signal_bit(SIGCONT).unwrap();
+        run(&mut k, slot, SIGRAISE, SIGTSTP as u32, [0; 4]);
+        assert!(!k.tasks[slot].stopped); // The parent's group is also the child's group.
+
+        run(&mut k, CLIENT, SETPGID, child, [0; 4]);
+        run(&mut k, slot, SIGMASK, SIG_BLOCK, [stop | cont, 1, 0, 0]);
+        run(&mut k, CLIENT, KILL, child, [SIGCONT as u32, 0, 0, 0]);
+        run(&mut k, CLIENT, KILL, child, [SIGTSTP as u32, 0, 0, 0]);
+        run(&mut k, slot, SIGPENDING, 0, [0; 4]);
+        assert_eq!(k.tasks[slot].frame.payload()[0], stop);
+        assert!(!k.tasks[slot].stopped);
+        run(&mut k, CLIENT, KILL, child, [SIGCONT as u32, 0, 0, 0]);
+        run(&mut k, slot, SIGPENDING, 0, [0; 4]);
+        assert_eq!(k.tasks[slot].frame.payload()[0], cont);
+        run(&mut k, CLIENT, KILL, child, [SIGTSTP as u32, 0, 0, 0]);
+        run(&mut k, slot, SIGMASK, SIG_UNBLOCK, [stop | cont, 1, 0, 0]);
+        k.current = slot;
+        let _ = k.selected();
+        assert!(k.tasks[slot].stopped);
+
+        run(&mut k, CLIENT, KILL, child, [SIGCONT as u32, 0, 0, 0]);
+        run(&mut k, slot, SIGACTION, SIGTSTP as u32, [0x500000, 0, 0, 0x500004]);
+        run(&mut k, slot, SIGRAISE, SIGTSTP as u32, [0; 4]);
+        k.current = slot;
+        assert!(!k.selected().is_null());
+        assert_eq!(k.tasks[slot].frame.pc, 0x500000);
+        assert_eq!(k.tasks[slot].frame.regs[A], SIGTSTP as u32);
+        assert!(!k.tasks[slot].stopped);
     }
 
     #[test]

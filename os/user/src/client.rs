@@ -196,8 +196,9 @@ pub fn tcsetpgrp(fd: i32, group: i32) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn tcgetattr(fd: i32) -> Result<crate::termios::Termios, u32> {
+    use crate::termios::{Termios, VSUSP};
     let [_, flags, chars, _] = call_words([TCGETATTR, fd as u32, 0, 0])?;
-    Ok(crate::termios::Termios::decode(flags, chars))
+    Ok(Termios::decode(flags, chars, Termios::INITIAL.c_cc[VSUSP]))
 }
 
 #[cfg(target_arch = "dcpu32")]

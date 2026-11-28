@@ -1,5 +1,6 @@
 //! Terminal input discipline. The device adapter supplies available bytes.
 use crate::termios::*;
+use dcpu32_os_abi::signal::{SIGINT, SIGTSTP};
 
 const MAX_CANON: usize = 256;
 const INPUT_BYTES: usize = 1024;
@@ -13,7 +14,7 @@ pub(crate) struct Terminal {
     queued: [u8; INPUT_BYTES],
     first: usize,
     count: usize,
-    interrupted: bool,
+    signal: Option<i32>,
 }
 
 impl Terminal {
@@ -27,7 +28,7 @@ impl Terminal {
             queued: [0; INPUT_BYTES],
             first: 0,
             count: 0,
-            interrupted: false,
+            signal: None,
         }
     }
 
@@ -43,31 +44,38 @@ impl Terminal {
     }
 
     #[inline]
-    pub(crate) fn monitors_interrupts(&self) -> bool {
-        self.attrs.c_lflag & ISIG != 0 && self.attrs.c_cc[VINTR] != 0
+    pub(crate) fn monitors_signals(&self) -> bool {
+        self.attrs.c_lflag & ISIG != 0 && (self.attrs.c_cc[VINTR] | self.attrs.c_cc[VSUSP]) != 0
     }
 
-    pub(crate) fn take_interrupt(&mut self) -> bool {
-        core::mem::take(&mut self.interrupted)
+    pub(crate) fn take_signal(&mut self) -> Option<i32> {
+        self.signal.take()
     }
 
-    fn is_interrupt(&mut self, byte: u8) -> bool {
-        if !self.monitors_interrupts() || byte != self.attrs.c_cc[VINTR] {
+    fn process_signal(&mut self, byte: u8) -> bool {
+        if byte == 0 || self.attrs.c_lflag & ISIG == 0 {
             return false;
         }
+        let signal = if byte == self.attrs.c_cc[VINTR] {
+            SIGINT
+        } else if byte == self.attrs.c_cc[VSUSP] {
+            SIGTSTP
+        } else {
+            return false;
+        };
         if self.attrs.c_lflag & NOFLSH == 0 {
             self.flush_input();
         }
-        self.interrupted = true;
+        self.signal = Some(signal);
         true
     }
 
-    /// Drain one hardware FIFO per iteration, leaving bytes after VINTR
-    /// for the next pass so the signal can be posted first.
+    /// Drain one hardware FIFO per iteration. Leave bytes after a signal
+    /// character for the next pass so the signal can be posted first.
     pub(crate) fn poll_input(&mut self, mut get: impl FnMut() -> Result<Option<u8>, u32>) -> Result<(), u32> {
         for _ in 0..256 {
             let Some(byte) = get()? else { break; };
-            if self.is_interrupt(byte) {
+            if self.process_signal(byte) {
                 break;
             }
             if self.count < INPUT_BYTES {
@@ -86,7 +94,7 @@ impl Terminal {
             return Ok(Some(byte));
         }
         let Some(byte) = get()? else { return Ok(None); };
-        if self.is_interrupt(byte) { Ok(None) } else { Ok(Some(byte)) }
+        if self.process_signal(byte) { Ok(None) } else { Ok(Some(byte)) }
     }
 
     pub(crate) fn read(
@@ -189,7 +197,7 @@ mod tests {
             }
             let mut bytes = b"old\n\x03new\n".iter().copied();
             tty.poll_input(|| Ok(bytes.next())).unwrap();
-            assert!(tty.take_interrupt());
+            assert_eq!(tty.take_signal(), Some(SIGINT));
             tty.poll_input(|| Ok(bytes.next())).unwrap();
             let mut line = [0; 8];
             assert_eq!(tty.read(&mut line, |_| {}, || Ok(None)), Ok(Some(4)));
@@ -202,6 +210,27 @@ mod tests {
     }
 
     #[test]
+    fn suspend_character_can_be_configured_or_disabled_without_icanon() {
+        let mut tty = Terminal::new();
+        tty.attrs.c_lflag = ISIG;
+        tty.attrs.c_cc[VINTR] = 0;
+        tty.attrs.c_cc[VSUSP] = b'!';
+        assert!(tty.monitors_signals());
+        let mut input = [0x1a, b'!'].into_iter();
+        let mut output = [0; 2];
+        assert_eq!(tty.read(&mut output, |_| {}, || Ok(input.next())), Ok(Some(1)));
+        assert_eq!(output[0], 0x1a);
+        assert_eq!(tty.take_signal(), Some(SIGTSTP));
+
+        tty.attrs.c_cc[VSUSP] = 0;
+        assert!(!tty.monitors_signals());
+        let mut input = [0, b'!'].into_iter();
+        assert_eq!(tty.read(&mut output, |_| {}, || Ok(input.next())), Ok(Some(2)));
+        assert_eq!(output, [0, b'!']);
+        assert_eq!(tty.take_signal(), None);
+    }
+
+    #[test]
     fn raw_input_uses_the_configured_interrupt_character() {
         let mut tty = Terminal::new();
         tty.attrs.c_lflag = ISIG;
@@ -210,12 +239,12 @@ mod tests {
         let mut data = [0; 2];
         assert_eq!(tty.read(&mut data, |_| {}, || Ok(bytes.next())), Ok(Some(1)));
         assert_eq!(data[0], 3);
-        assert!(tty.take_interrupt());
+        assert_eq!(tty.take_signal(), Some(SIGINT));
 
         tty.attrs.c_lflag = 0;
         let mut bytes = [3, b'!'].into_iter();
         assert_eq!(tty.read(&mut data, |_| {}, || Ok(bytes.next())), Ok(Some(2)));
         assert_eq!(data, [3, b'!']);
-        assert!(!tty.take_interrupt());
+        assert_eq!(tty.take_signal(), None);
     }
 }

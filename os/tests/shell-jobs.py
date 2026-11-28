@@ -77,6 +77,31 @@ def stop_and_resume(master):
     assert b"no such unique job" in finished, finished
 
 
+def suspend_terminal_reader(master):
+    command = b"cat | cat"
+    os.write(master, command + b"\n")
+    receive(master, lambda data: command + b"\r\n" in data)
+    # Both stages are live before the suspend. The first goes back to reading
+    # the console, while the second goes back to reading the pipe.
+    os.write(master, b"before\n")
+    receive(master, lambda data: data.count(b"before\r\n") == 2)
+    os.write(master, b"\x1a")
+    stopped = prompt(master)
+    assert b"[1] + Stopped (SIGTSTP) " + command in stopped, stopped
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=147" in status, status
+    listed = command_at_prompt(master, b"jobs")
+    assert b"[1] + Stopped (SIGTSTP) " + command in listed, listed
+    os.write(master, b"fg\n")
+    receive(master, lambda data: command + b"\r\n" in data)
+    os.write(master, b"after\n")
+    receive(master, lambda data: data.count(b"after\r\n") == 2)
+    os.write(master, b"\x03")
+    prompt(master)
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=130" in status, status
+
+
 def run(image, archive, check_fork_failure):
     master, slave = pty.openpty()
     command = [
@@ -108,6 +133,7 @@ def run(image, archive, check_fork_failure):
                 status = prompt(master)
                 assert b"status=130" in status, status
                 stop_and_resume(master)
+                suspend_terminal_reader(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
             finally:
@@ -153,6 +179,11 @@ def interrupt_during_launch(image, archive, events):
         assert b"Waiting " in result.stderr, result
         assert result.stdout == b"$ " + command + b"$ ", result
 
+    events.write_text(initial + uart_bytes(release, b"\x1a"))
+    stopped = subprocess.run([emulator, "run", *args], capture_output=True)
+    assert b"Waiting " in stopped.stderr, stopped
+    assert stopped.stdout == b"$ " + command + b"[1] + Stopped (SIGTSTP) " + command + b"$ ", stopped
+
 
 with tempfile.TemporaryDirectory() as tmp:
     archive = Path(tmp) / "job-tools.ustar"
@@ -170,4 +201,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback and stopped job resume passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume and Ctrl+Z for a blocked pipeline passed")

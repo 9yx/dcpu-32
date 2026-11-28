@@ -10,6 +10,7 @@ const EINTR: u32 = 4;
 const KILL_BIT: u32 = 1 << (SIGKILL - 1);
 const CONT_BIT: u32 = 1 << (SIGCONT - 1);
 const CHILD_BIT: u32 = 1 << (SIGCHLD - 1);
+const TSTP_BIT: u32 = 1 << (SIGTSTP - 1);
 
 #[derive(Clone, Copy)]
 pub(super) enum InterruptedCall {
@@ -307,11 +308,15 @@ impl Kernel {
                 let signals = &mut self.tasks[slot].signals;
                 signals.pending &= !CONT_BIT;
                 if signals.pending & KILL_BIT == 0 {
-                    self.set_stopped(slot, true);
+                    self.set_stopped(slot, Some(SIGSTOP));
                 }
                 return Ok(());
             }
-            SIGCONT => self.set_stopped(slot, false),
+            SIGTSTP => self.tasks[slot].signals.pending &= !CONT_BIT,
+            SIGCONT => {
+                self.tasks[slot].signals.pending &= !TSTP_BIT;
+                self.set_stopped(slot, None);
+            }
             // A stopped process can be killed without a continue report.
             SIGKILL => self.tasks[slot].stopped = false,
             _ => (),
@@ -321,7 +326,28 @@ impl Kernel {
         Ok(())
     }
 
+    fn apply_default_stop(&mut self, slot: usize) -> bool {
+        let task = &self.tasks[slot];
+        if task.stopped
+            || task.signals.deliverable() & (TSTP_BIT | KILL_BIT) != TSTP_BIT
+            || task.signals.actions[SIGTSTP as usize - 1].handler != SIG_DFL
+        {
+            return false;
+        }
+        let may_stop = !self.orphaned_group(task.membership);
+        self.tasks[slot].signals.pending &= !TSTP_BIT;
+        if may_stop {
+            self.set_stopped(slot, Some(SIGTSTP));
+        }
+        may_stop
+    }
+
     pub(super) fn interrupt_for_signal(&mut self, slot: usize) {
+        // A default stop leaves waitpid and deferred I/O attached. A caught
+        // SIGTSTP uses the normal signal interruption and restart rules.
+        if self.apply_default_stop(slot) {
+            return;
+        }
         let task = &mut self.tasks[slot];
         if !task.stopped && task.signals.deliverable() != 0 {
             match task.state {
@@ -363,13 +389,19 @@ impl Kernel {
     }
 
     pub(super) fn deliver_user_signal(&mut self) -> bool {
-        let task = &mut self.tasks[self.current];
-        if task.signals.pending != 0 {
-            let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
-            if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted) {
-                self.terminate(signal);
-                return false;
-            }
+        let slot = self.current;
+        let pending = self.tasks[slot].signals.pending;
+        if pending == 0 {
+            return true;
+        }
+        if pending & TSTP_BIT != 0 && self.apply_default_stop(slot) {
+            return false;
+        }
+        let task = &mut self.tasks[slot];
+        let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
+        if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted) {
+            self.terminate(signal);
+            return false;
         }
         true
     }

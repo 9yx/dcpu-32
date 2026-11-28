@@ -10,7 +10,7 @@ use crate::{
     protocol::*,
     stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
     terminal::Terminal,
-    termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
+    termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW, VSUSP},
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
     ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, EPERM, ERANGE, ESPIPE,
     NGROUPS_MAX, O_ACCMODE, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
@@ -58,6 +58,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
+    terminal_readers: fn() -> u32,
     scratch: &'a mut [u8],
     terminal: Terminal,
     fs: FileSystem<'a, D>,
@@ -88,6 +89,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             copy_caller: |_, _| Err(ENOSYS),
             copy_input: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
+            terminal_readers: || u32::MAX,
             scratch,
             processes: [const { ProcessFiles::new() }; MAX_TASKS],
             files: OpenFiles::new(),
@@ -112,6 +114,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_terminal_foreground(mut self, foreground: fn(u32, u32) -> Result<u32, u32>) -> Self {
         self.foreground = foreground;
+        self
+    }
+
+    pub const fn with_terminal_readers(mut self, readers: fn() -> u32) -> Self {
+        self.terminal_readers = readers;
         self
     }
 
@@ -193,7 +200,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let Ok(console @ OpenFile::Console(_, End::Read)) = file else {
                 return Some(self.read_inline_file(file, count));
             };
-            let reply = self.terminal_read(count, put, || get(false));
+            let reply = if count == 0 || count > INLINE || (self.terminal_readers)() & (1 << slot) != 0 {
+                self.terminal_read(count, put, || get(false))
+            } else {
+                None
+            };
             if reply.is_none() {
                 if self.files.is_nonblocking(console) {
                     return Some([crate::EAGAIN, 0, 0, 0]);
@@ -262,16 +273,16 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     #[inline]
-    pub fn monitors_terminal_interrupts(&self) -> bool {
-        self.terminal.monitors_interrupts()
+    pub fn monitors_terminal_signals(&self) -> bool {
+        self.terminal.monitors_signals()
     }
 
     pub fn poll_terminal(&mut self, get: impl FnMut() -> Result<Option<u8>, u32>) -> Result<(), u32> {
         self.terminal.poll_input(get)
     }
 
-    pub fn take_terminal_interrupt(&mut self) -> bool {
-        self.terminal.take_interrupt()
+    pub fn take_terminal_signal(&mut self) -> Option<i32> {
+        self.terminal.take_signal()
     }
 
     pub fn next_terminal_reply(
@@ -280,7 +291,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if !self.waits_for_terminal() {
             return None;
         }
-        let slot = self.terminal_waiters.trailing_zeros() as usize;
+        let eligible = self.terminal_waiters & (self.terminal_readers)();
+        if eligible == 0 {
+            return None;
+        }
+        let slot = eligible.trailing_zeros() as usize;
         let reply = self.terminal_read(self.terminal_counts[slot], put, get)?;
         self.terminal_waiters &= !(1 << slot);
         Some((self.processes[slot].pid, reply))
@@ -1028,7 +1043,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             _ => return Err(EINVAL),
         }
-        self.terminal.attrs = Termios::decode(flags, chars);
+        self.terminal.attrs = Termios::decode(flags, chars, self.terminal.attrs.c_cc[VSUSP]);
         Ok(0)
     }
 }
@@ -1227,9 +1242,14 @@ mod tests {
             },
         );
         assert_eq!(reply, [0; 4]);
+        let mut expected = Termios::INITIAL;
+        expected.c_iflag = 0;
+        expected.c_lflag = 0;
+        expected.c_cc[crate::termios::VINTR] = 0;
+        let (flags, _) = expected.encode();
         assert_eq!(
             server.dispatch(1, [TCGETATTR, 2, 0, 0], |_| panic!(), |_| panic!()),
-            [0, 0, chars, 0]
+            [0, flags, chars, 0]
         );
         let reply = server.dispatch(1, [READ | 1 << 16, 0, 0, 0], |_| panic!(), |block| {
             assert!(!block);
