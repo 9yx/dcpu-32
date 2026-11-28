@@ -300,6 +300,23 @@ _start:
     LI B, 9
     BNE A, B, fail
     LI A, 3
+    LI C, 5
+    SET X, ZERO
+    CALL ftruncate
+    BNE A, ZERO, fail
+    LA A, temp_file
+    CALL unlink
+    BNE A, ZERO, fail
+    LI A, 3
+    ADDI B, SP, 80
+    CALL fstat
+    BNE A, ZERO, fail
+    LDW A, [SP+112]
+    LI B, 5
+    BNE A, B, fail
+    LDW A, [SP+96]
+    BNE A, ZERO, fail
+    LI A, 3
     CALL close
     BNE A, ZERO, fail
     LI A, 1

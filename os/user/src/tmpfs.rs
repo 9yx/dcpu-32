@@ -7,6 +7,7 @@ use crate::{
 };
 
 const FILES: usize = 16;
+const _: () = assert!(FILES <= u32::BITS as usize);
 const FILE_BYTES: usize = 64 * 1024;
 pub const TMPFS_BYTES: usize = FILES * FILE_BYTES;
 const NAME_BYTES: usize = 255;
@@ -14,6 +15,7 @@ const DEVICE: u32 = 4;
 
 #[derive(Clone, Copy)]
 struct File {
+    allocated: bool,
     name: [u8; NAME_BYTES],
     name_len: usize,
     mode: u32,
@@ -21,7 +23,7 @@ struct File {
 }
 
 impl File {
-    const EMPTY: Self = Self { name: [0; NAME_BYTES], name_len: 0, mode: 0, size: 0 };
+    const EMPTY: Self = Self { allocated: false, name: [0; NAME_BYTES], name_len: 0, mode: 0, size: 0 };
 }
 
 pub(crate) struct TmpFs<'a> {
@@ -39,13 +41,23 @@ impl<'a> TmpFs<'a> {
             .ok_or(ENOENT)
     }
 
-    pub(crate) fn create(&mut self, name: &[u8], mode: u32) -> Result<usize, u32> {
+    pub(crate) fn create(&mut self, name: &[u8], mode: u32, live: impl FnOnce() -> u32) -> Result<usize, u32> {
         if name.is_empty() || name.len() > NAME_BYTES {
             return Err(crate::ENAMETOOLONG);
         }
-        let slots = FILES.min(self.ram.len() / FILE_BYTES);
-        let index = self.files[..slots].iter().position(|entry| entry.name_len == 0).ok_or(ENOSPC)?;
+        let slots = &self.files[..FILES.min(self.ram.len() / FILE_BYTES)];
+        let index = slots.iter().position(|entry| !entry.allocated).or_else(|| {
+            let unlinked = slots.iter().enumerate().filter(|(_, file)| file.name_len == 0)
+                .fold(0, |mask, (index, _)| mask | (1u32 << index));
+            if unlinked == 0 {
+                return None;
+            }
+            let reusable = unlinked & !live();
+            (reusable != 0).then(|| reusable.trailing_zeros() as usize)
+        }).ok_or(ENOSPC)?;
         let file = &mut self.files[index];
+        *file = File::EMPTY;
+        file.allocated = true;
         file.name[..name.len()].copy_from_slice(name);
         file.name_len = name.len();
         file.mode = mode & 0o777;
@@ -59,14 +71,27 @@ impl<'a> TmpFs<'a> {
     pub(crate) fn stat(&self, index: usize) -> Stat {
         let file = &self.files[index];
         let mut stat = Stat::device(DEVICE, index as u64 + 2, S_IFREG | file.mode);
+        stat.st_nlink = u32::from(file.name_len != 0);
         stat.st_size = file.size as i64;
         stat.st_blocks = file.size.div_ceil(512) as i64;
         stat.st_blksize = 4096;
         stat
     }
 
-    pub(crate) fn truncate(&mut self, index: usize) {
-        self.files[index].size = 0;
+    pub(crate) fn unlink(&mut self, index: usize) {
+        self.files[index].name_len = 0;
+    }
+
+    pub(crate) fn resize(&mut self, index: usize, length: u64) -> Result<(), u32> {
+        if length > FILE_BYTES as u64 {
+            return Err(EFBIG);
+        }
+        let length = length as usize;
+        let file = &mut self.files[index];
+        let base = index * FILE_BYTES;
+        self.ram[base + file.size.min(length)..base + length].fill(0);
+        file.size = length;
+        Ok(())
     }
 
     pub(crate) fn read(&self, index: usize, offset: u64, output: &mut [u8]) -> usize {

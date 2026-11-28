@@ -73,6 +73,7 @@ with tempfile.TemporaryDirectory() as directory:
         print(re.search(rb"Halted steps=\d+ retired=\d+", result.stderr)[0].decode())
         print(f"whole emulator run: {duration:.3f} s, {8 / duration:.3f} MiB/s")
     else:
+        programs["bin/unlink"] = (args.bins / "unlink").read_bytes()
         programs["tools/check-cwd"] = (args.bins / "programs-probe").read_bytes()
         files = {"sample": b"one two\nlast", "empty": b"", "data file": b"abcdefg\n" * 1600,
                  "tools/note": b"hello"}
@@ -158,6 +159,17 @@ exit $?
      b"sh: 9: cannot redirect descriptor\n/tools\n/tools\nshell status 0\n"),
             ("script", b": >/sample\npwd\n",
              b"sh: /sample: cannot open output\nshell status 1\n"),
+            ("script", b"""
+cd /tmp
+pwd >saved
+unlink saved
+set -C
+pwd >saved
+cat saved
+unlink saved
+unlink saved
+exit $?
+""", b"/tmp\nunlink: saved: file not found\nshell status 1\n"),
         ]
         for entry, command, expected in cases:
             disk(volume, programs, files | {entry: command})
@@ -171,4 +183,4 @@ exit $?
             expect(run(args.shell_image, volume, 12_000_000, "--events", events),
                    b"$ : >/sample\nsh: /sample: cannot open output\n$ pwd >/tmp/path\n"
                    b"$ cat /tmp/path\n/\n$ wc -l /sample\n1 /sample\n$ exit\n")
-        print("native sh, cat and wc passed with PATH, cwd, quotes, redirection, pipelines and exit status")
+        print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

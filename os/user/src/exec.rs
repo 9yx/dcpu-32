@@ -62,6 +62,10 @@ impl ExecTransfer {
         self.file = None;
     }
 
+    pub(crate) fn tmp_pin(&self) -> u32 {
+        self.file.map_or(0, Node::tmp_pin)
+    }
+
     pub(crate) fn begin(&mut self, size: usize) -> Result<(), u32> {
         self.reset();
         if size > EXEC_ARG_MAX {

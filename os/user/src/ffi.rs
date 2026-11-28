@@ -251,6 +251,20 @@ pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
     crate::lseek(fd, offset, whence as u32).unwrap_or_else(|errno| failure(errno as c_int) as i64)
 }
 
+#[no_mangle]
+pub extern "C" fn ftruncate(fd: c_int, length: i64) -> c_int {
+    crate::ftruncate(fd, length).map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(crate::unlink);
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
 /// # Safety
 /// The path is a readable C string. A non-null output points to a writable Stat.
 #[no_mangle]

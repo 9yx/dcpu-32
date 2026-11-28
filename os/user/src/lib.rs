@@ -21,6 +21,8 @@ pub use protocol::Message;
 pub const E2BIG: u32 = 7;
 pub const ENOEXEC: u32 = 8;
 pub const EACCES: u32 = 13;
+pub const EBUSY: u32 = 16;
+pub const EPERM: u32 = 1;
 pub const EBADF: u32 = 9;
 pub const EAGAIN: u32 = 11;
 pub const EMFILE: u32 = 24;
@@ -51,8 +53,8 @@ mod transport;
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
-    chdir, close, dup, dup2, dup3, execve, fchdir, fcntl, fork, fstat, getcwd, getpid, lseek, open,
-    open_mode, pipe, pipe2, read, read_dir, stat, tcgetattr, tcsetattr, write,
+    chdir, close, dup, dup2, dup3, execve, fchdir, fcntl, fork, fstat, ftruncate, getcwd, getpid,
+    lseek, open, open_mode, pipe, pipe2, read, read_dir, stat, tcgetattr, tcsetattr, unlink, write,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;

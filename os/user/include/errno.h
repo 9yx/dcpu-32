@@ -10,6 +10,7 @@ int *__dcpu_errno_location(void);
 #endif
 
 #define errno (*__dcpu_errno_location())
+#define EPERM 1
 #define ENOENT 2
 #define EIO 5
 #define E2BIG 7
@@ -20,6 +21,7 @@ int *__dcpu_errno_location(void);
 #define ENOMEM 12
 #define EACCES 13
 #define EFAULT 14
+#define EBUSY 16
 #define EEXIST 17
 #define ENOTDIR 20
 #define EISDIR 21

@@ -3,8 +3,9 @@
 
 use dcpu32_os_abi::{CALL_READ_BUFFER, IO_BUFFER_MAX, SERVER_PID};
 use dcpu32_user::{
-    close, dup, exit, fchdir, fcntl, fork, fstat, getcwd, lseek, open, open_mode, read, read_dir,
-    stat, waitpid, write, EBADF, EEXIST, EFBIG, EMFILE, ENOENT, ENOSPC, F_GETFL, F_SETFL, O_APPEND,
+    close, dup, exit, fchdir, fcntl, fork, fstat, ftruncate, getcwd, lseek, open, open_mode, read,
+    read_dir, stat, unlink, waitpid, write, EBADF, EBUSY, EEXIST, EFBIG, EMFILE, ENOENT, ENOSPC,
+    ENOTDIR, EPERM, F_GETFL, F_SETFL, O_APPEND,
     O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use dcpu32_user::{dirent::{DirEntry, DT_DIR}, stat::S_IFREG};
@@ -59,6 +60,78 @@ fn check_append(fd: i32) {
     }
 }
 
+fn check_resize(fd: i32) {
+    let offset = lseek(fd, 0, SEEK_CUR).unwrap();
+    let before = fstat(fd).unwrap();
+    assert_eq!(ftruncate(fd, -1), Err(22));
+    assert_eq!(ftruncate(fd, 1 << 40), Err(EFBIG));
+    assert_eq!(fstat(fd), Ok(before));
+
+    assert_eq!(ftruncate(fd, 8), Ok(()));
+    assert_eq!(fstat(fd).unwrap().st_size, 8);
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(offset));
+    assert_eq!(ftruncate(fd, 16), Ok(()));
+    assert_eq!(stat(b"record").unwrap().st_size, 16);
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(offset));
+    assert_eq!(lseek(fd, 4, SEEK_SET), Ok(4));
+    let mut bytes = [0xff; 12];
+    assert_eq!(read(fd, &mut bytes), Ok(12));
+    assert_eq!(&bytes[..4], &[0xa5; 4]);
+    assert_eq!(&bytes[4..], &[0; 8]);
+}
+
+fn check_unlink(dir: i32) {
+    assert_eq!(unlink(b"/tmp"), Err(EBUSY));
+    assert_eq!(unlink(b"/"), Err(EPERM));
+    assert_eq!(unlink(b"record/"), Err(ENOTDIR));
+    let old = open(b"record", O_RDWR).unwrap();
+    let alias = dup(old).unwrap();
+    let independent = open(b"record", O_RDONLY).unwrap();
+    let inode = fstat(old).unwrap().st_ino;
+    assert_eq!(write(old, b"old"), Ok(3));
+    assert_eq!(unlink(b"record"), Ok(()));
+    assert_eq!(unlink(b"record"), Err(ENOENT));
+    assert_eq!(stat(b"record"), Err(ENOENT));
+    assert_eq!(fstat(alias).unwrap().st_nlink, 0);
+    assert_eq!(open(b"record", O_CREAT | O_EXCL | O_RDWR), Err(ENOSPC));
+
+    assert_eq!(lseek(dir, 0, SEEK_SET), Ok(0));
+    let mut entries = [DirEntry::EMPTY; 4];
+    loop {
+        let count = read_dir(dir, &mut entries, 0).unwrap();
+        if count == 0 {
+            break;
+        }
+        assert!(entries[..count].iter().all(|entry| entry.name() != b"record"));
+    }
+
+    assert_eq!(unlink(b"a"), Ok(()));
+    let new = open(b"record", O_CREAT | O_EXCL | O_RDWR).unwrap();
+    let info = fstat(new).unwrap();
+    assert_eq!((info.st_nlink, info.st_size), (1, 0));
+    assert_ne!(info.st_ino, inode);
+    assert_eq!(write(new, b"new"), Ok(3));
+    assert_eq!(ftruncate(alias, 3), Ok(()));
+    close(old).unwrap();
+    close(alias).unwrap();
+    assert_eq!(open(b"fresh", O_CREAT | O_RDWR), Err(ENOSPC));
+    let mut bytes = [0; 4];
+    assert_eq!(read(independent, &mut bytes), Ok(3));
+    assert_eq!(&bytes[..3], b"old");
+    close(independent).unwrap();
+
+    let fresh = open(b"fresh", O_CREAT | O_RDWR).unwrap();
+    assert_eq!(fstat(fresh).unwrap().st_size, 0);
+    assert_eq!(ftruncate(fresh, 4), Ok(()));
+    assert_eq!(read(fresh, &mut bytes), Ok(4));
+    assert_eq!(bytes, [0; 4]);
+    assert_eq!(lseek(new, 0, SEEK_SET), Ok(0));
+    assert_eq!(read(new, &mut bytes), Ok(3));
+    assert_eq!(&bytes[..3], b"new");
+    close(fresh).unwrap();
+    close(new).unwrap();
+}
+
 fn run() -> i32 {
     const WRITE_FILE_BUFFER: u32 = 32;
     check_mount();
@@ -80,6 +153,7 @@ fn run() -> i32 {
     check_append(fd);
     let read_only = open(b"record", O_RDONLY).unwrap();
     assert_eq!(write(read_only, &[7; 16]), Err(EBADF));
+    assert_eq!(ftruncate(read_only, 0), Err(EBADF));
     close(read_only).unwrap();
 
     let mut aliases = [0; 27];
@@ -109,6 +183,7 @@ fn run() -> i32 {
     assert_eq!(write(truncate, b"x"), Err(EFBIG));
     assert_eq!(fstat(fd), stat(b"record"));
     assert_eq!(fstat(fd).unwrap().st_size, 65536);
+    check_resize(fd);
     close(truncate).unwrap();
     close(fd).unwrap();
 
@@ -116,11 +191,12 @@ fn run() -> i32 {
     assert_eq!(read_dir(dir, &mut entries, 0), Ok(3));
     assert_eq!(entries[2].name(), b"record");
     assert_eq!(entries[2].d_ino, stat(b"record").unwrap().st_ino);
-    close(dir).unwrap();
     for suffix in b'a'..=b'o' {
         close(open(&[suffix], O_CREAT | O_WRONLY).unwrap()).unwrap();
     }
     assert_eq!(open(b"extra", O_CREAT | O_WRONLY), Err(ENOSPC));
     assert_eq!(stat(b"extra"), Err(ENOENT));
+    check_unlink(dir);
+    close(dir).unwrap();
     i32::from(write(1, b"tmpfs ok\n") != Ok(9))
 }

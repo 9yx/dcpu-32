@@ -43,6 +43,9 @@ char *check_working_directory(int fd, char *buf, size_t size) {
 int check_writable_file(void) {
     return open("/tmp/c-file", O_CREAT | O_EXCL | O_RDWR, (mode_t)0640);
 }
+int check_file_lifetime(int fd, const char *path) {
+    return ftruncate(fd, (off_t)5) == 0 && unlink(path) == 0;
+}
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");

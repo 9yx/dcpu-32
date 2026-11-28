@@ -10,7 +10,7 @@ use crate::{
     stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
-    EBADF, EINVAL, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE, O_ACCMODE, O_RDONLY,
+    EBADF, EINVAL, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE, O_ACCMODE, O_CREAT, O_RDONLY,
     O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
@@ -115,6 +115,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let Some(slot) = task_slot(caller).filter(|&slot| slot != SERVER_SLOT) else {
             return Some([EINVAL, 0, 0, 0]);
         };
+        // OPEN may recycle an unnamed tmpfs file. Exec requests in other
+        // processes can still be preparing an image from that same file.
+        let exec_pins = if request[0] & 0xffff == OPEN_CHUNK
+            && self.processes[slot].pathname.flags & O_CREAT != 0
+        {
+            self.processes.iter().fold(0, |pins, process| pins | process.exec.tmp_pin())
+        } else {
+            0
+        };
         let process = &mut self.processes[slot];
         // Boot tasks have the first PID in their slot; later generations can
         // only enter service after fork has installed their inherited table.
@@ -142,6 +151,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             cwd: &mut process.cwd,
             pathname: &mut process.pathname,
             exec: &mut process.exec,
+            exec_pins,
             exec_caller: self.exec_caller,
             copy_caller: self.copy_caller,
             copy_input: self.copy_input,
@@ -212,6 +222,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     cwd: &'a mut AbsolutePath,
     pathname: &'a mut Pathname,
     exec: &'a mut ExecTransfer,
+    exec_pins: u32,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
@@ -262,9 +273,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.exec.reset();
                 self.pathname.begin(OPEN_CHUNK, count, fd, lo)
             }
-            op @ (STAT_BEGIN | CHDIR_BEGIN) => {
+            op @ (STAT_BEGIN | CHDIR_BEGIN | UNLINK_BEGIN) => {
                 self.exec.reset();
-                let chunk = if op == STAT_BEGIN { STAT_PATH } else { CHDIR_PATH };
+                let chunk = match op {
+                    STAT_BEGIN => STAT_PATH,
+                    CHDIR_BEGIN => CHDIR_PATH,
+                    _ => UNLINK_PATH,
+                };
                 self.pathname.begin(chunk, count, O_RDONLY, 0)
             }
             EXEC_BEGIN => {
@@ -273,7 +288,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     .and_then(|_| self.exec.begin(fd as usize))
                     .map(|_| 0)
             }
-            op @ (OPEN_CHUNK | EXEC_PATH | EXEC_ARGS | STAT_PATH | CHDIR_PATH) => {
+            op @ (OPEN_CHUNK | EXEC_PATH | EXEC_ARGS | STAT_PATH | CHDIR_PATH | UNLINK_PATH) => {
                 let mut bytes = [0; INLINE];
                 bytes[..4].copy_from_slice(&lo.to_le_bytes());
                 bytes[4..].copy_from_slice(&hi.to_le_bytes());
@@ -296,6 +311,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             STAT_FETCH | FSTAT => Err(EINVAL),
             GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
             FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
+            FTRUNCATE if header == FTRUNCATE => {
+                let length = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
+                self.ftruncate(fd, length).map(|()| 0)
+            }
             LSEEK => {
                 let offset = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 return match self.seek(fd, offset, count as u32) {
@@ -314,7 +333,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             _ => Err(ENOSYS),
         };
         if result.is_err()
-            && matches!(header & 0xffff, EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | OPEN_CHUNK | STAT_PATH | CHDIR_PATH)
+            && matches!(header & 0xffff,
+                EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | OPEN_CHUNK | STAT_PATH | CHDIR_PATH | UNLINK_PATH)
         {
             self.exec.reset();
             *self.pathname = Pathname::new();
@@ -345,9 +365,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if op == OPEN_CHUNK {
             let flags = self.pathname.flags;
             let mode = self.pathname.mode;
-            return self.descriptors.open(flags, self.files, || {
+            return self.descriptors.open(flags, self.files, |files| {
                 self.pathname.take_with(self.cwd, self.fs, |fs, name, directory| {
-                    fs.open(name, directory, flags, mode)
+                    fs.open(name, directory, flags, mode, || files.tmp_pins() | self.exec_pins)
                 }).map(|(file, _)| file)
             });
         }
@@ -359,8 +379,23 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 Ok(0)
             }
             CHDIR_PATH => Err(ENOTDIR),
+            UNLINK_PATH => self.fs.unlink(file).map(|()| 0),
             _ => Err(EINVAL),
         }
+    }
+
+    fn ftruncate(&mut self, fd: u32, length: i64) -> Result<(), u32> {
+        let index = match self.descriptors.get(fd)? {
+            OpenFile::Filesystem(index) => index,
+            OpenFile::Console(_, End::Read) | OpenFile::Pipe(_, End::Read) => return Err(EBADF),
+            _ => return Err(EINVAL),
+        };
+        let file = self.files.file(index);
+        if file.flags & O_ACCMODE == O_RDONLY {
+            return Err(EBADF);
+        }
+        let length = u64::try_from(length).map_err(|_| EINVAL)?;
+        self.fs.resize(file.node, length)
     }
 
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {
@@ -657,6 +692,38 @@ mod tests {
         assert_eq!(call([OPEN_CHUNK | 1 << 16, 0, root, 0])[0], EINVAL);
         assert_eq!(call([CHDIR_BEGIN | 1 << 16, 0, 0, 0]), [0; 4]);
         assert_eq!(call([CHDIR_PATH | 1 << 16, 0, root, 0]), [0; 4]);
+    }
+
+    #[test]
+    fn unlinked_executable_remains_pinned_until_the_image_is_prepared() {
+        use crate::ENOSPC;
+        let mut ram = [0; 64 * 1024];
+        let mut scratch = [0; 16];
+        let mut server = Server::with_process_ops(NoDisk, |_| panic!(), |caller, elf, args| {
+            assert_eq!(caller, 3);
+            assert_eq!(elf, b"old");
+            assert_eq!(args, &[0; 4]);
+            Ok(())
+        }, &mut scratch).with_tmpfs(&mut ram);
+        let mut call = |pid, message| server.dispatch(pid, message, |_| panic!(), |_| panic!());
+        let path = |op, suffix| [op | 8 << 16, 0, u32::from_le_bytes(*b"/tmp"), suffix];
+        let old = u32::from_le_bytes(*b"/old");
+        let new = u32::from_le_bytes(*b"/new");
+        let open = [OPEN_BEGIN | 8 << 16, O_CREAT | crate::O_WRONLY, 0o700, 0];
+        assert_eq!(call(1, open), [0; 4]);
+        assert_eq!(call(1, path(OPEN_CHUNK, old)), [0, 3, 0, 0]);
+        assert_eq!(call(1, [WRITE | 3 << 16, 3, u32::from_le_bytes(*b"old\0"), 0]), [0, 3, 0, 0]);
+        assert_eq!(call(1, [CLOSE, 3, 0, 0]), [0; 4]);
+
+        assert_eq!(call(3, [EXEC_BEGIN | 8 << 16, 4, 0, 0]), [0; 4]);
+        assert_eq!(call(3, path(EXEC_PATH, old)), [0; 4]);
+        assert_eq!(call(1, [UNLINK_BEGIN | 8 << 16, 0, 0, 0]), [0; 4]);
+        assert_eq!(call(1, path(UNLINK_PATH, old)), [0; 4]);
+        assert_eq!(call(1, open), [0; 4]);
+        assert_eq!(call(1, path(OPEN_CHUNK, new))[0], ENOSPC);
+        assert_eq!(call(3, [EXEC_ARGS | 4 << 16, 0, 0, 0]), [0; 4]);
+        assert_eq!(call(1, open), [0; 4]);
+        assert_eq!(call(1, path(OPEN_CHUNK, new)), [0, 3, 0, 0]);
     }
 
     #[test]

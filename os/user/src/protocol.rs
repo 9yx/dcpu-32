@@ -51,6 +51,10 @@ pub(crate) const GETCWD: u32 = 30;
 pub(crate) const FCHDIR: u32 = 31;
 // WRITE_FILE_BUFFER uses a read-only grant on the blocked caller's bytes.
 pub(crate) const WRITE_FILE_BUFFER: u32 = 32;
+pub(crate) const UNLINK_BEGIN: u32 = 33;
+pub(crate) const UNLINK_PATH: u32 = 34;
+// FTRUNCATE takes the fd in C and the signed 64-bit length in X/Y.
+pub(crate) const FTRUNCATE: u32 = 35;
 pub(crate) const INLINE: usize = 8;
 // A full ustar member path (256 bytes), a leading slash and a final NUL.
 pub(crate) const PATH_MAX: usize = 258;

@@ -24,8 +24,8 @@ $(OUT)/shell.bin: image
 
 shell-image: $(OUT)/shell.bin
 	install -d "$(OUT)/shell-root/bin"
-	install -m 755 "$(BINS)/sh" "$(BINS)/cat" "$(BINS)/wc" "$(OUT)/shell-root/bin"
-	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$(OUT)/shell.ustar" bin bin/sh bin/cat bin/wc
+	install -m 755 "$(BINS)/sh" "$(BINS)/cat" "$(BINS)/wc" "$(BINS)/unlink" "$(OUT)/shell-root/bin"
+	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$(OUT)/shell.ustar" bin bin/sh bin/cat bin/wc bin/unlink
 
 shell: shell-image
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32

@@ -26,6 +26,8 @@ int dup(int fd);
 int dup2(int fd, int target);
 int dup3(int fd, int target, int flags);
 off_t lseek(int fd, off_t offset, int whence);
+int ftruncate(int fd, off_t length);
+int unlink(const char *path);
 int chdir(const char *path);
 int fchdir(int fd);
 char *getcwd(char *buf, size_t size);

@@ -24,6 +24,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "unlink"
+test = false
+bench = false
+
+[[bin]]
 name = "programs-probe"
 test = false
 bench = false

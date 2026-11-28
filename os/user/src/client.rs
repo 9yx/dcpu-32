@@ -250,6 +250,17 @@ pub fn fstat(fd: i32) -> Result<crate::stat::Stat, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn ftruncate(fd: i32, length: i64) -> Result<(), u32> {
+    call([FTRUNCATE, fd as u32, length as u32, ((length as u64) >> 32) as u32]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn unlink(path: &[u8]) -> Result<(), u32> {
+    begin_path(UNLINK_BEGIN, path, 0, 0)?;
+    chunks(UNLINK_PATH, path).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn chdir(path: &[u8]) -> Result<(), u32> {
     begin_path(CHDIR_BEGIN, path, 0, 0)?;
     chunks(CHDIR_PATH, path).map(|_| ())

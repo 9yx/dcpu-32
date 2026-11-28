@@ -50,6 +50,10 @@ impl OpenFiles {
             .expect("open file description")
     }
 
+    pub(crate) fn tmp_pins(&self) -> u32 {
+        self.file.iter().flatten().fold(0, |pins, file| pins | file.node.tmp_pin())
+    }
+
     fn status(&mut self, file: OpenFile) -> &mut bool {
         match file {
             OpenFile::Filesystem(index) => &mut self.file(index).nonblocking,
@@ -240,7 +244,7 @@ impl Descriptors {
         &mut self,
         flags: u32,
         files: &mut OpenFiles,
-        open: impl FnOnce() -> Result<Node, u32>,
+        open: impl FnOnce(&OpenFiles) -> Result<Node, u32>,
     ) -> Result<u32, u32> {
         let fd = self.free_slot_from(0)?;
         let index = files
@@ -248,8 +252,9 @@ impl Descriptors {
             .iter()
             .position(Option::is_none)
             .ok_or(EMFILE)?;
+        let node = open(files)?;
         files.file[index] = Some(FileDescription {
-            node: open()?,
+            node,
             offset: 0,
             flags: flags & (O_ACCMODE | O_APPEND),
             nonblocking: flags & O_NONBLOCK != 0,
