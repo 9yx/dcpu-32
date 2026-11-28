@@ -236,6 +236,22 @@ impl<'a> CommandList<'a> {
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
+pub(super) fn validate_input(source: &[u8]) -> Result<(), Error> {
+    if source.windows(2).any(|pair| pair == b"<<") {
+        validate_input_documents(source)
+    } else {
+        CommandList::new(source, None).validate()
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+#[inline(never)]
+fn validate_input_documents(source: &[u8]) -> Result<(), Error> {
+    let documents = Documents::new(source);
+    CommandList::new(source, Some(documents.root())).validate()
+}
+
 pub struct Pipeline {
     text: [u8; MAX_LINE],
     quoted: [u8; QUOTE_BYTES],

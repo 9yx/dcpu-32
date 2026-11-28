@@ -613,6 +613,57 @@ export SENT=passed
 LOCAL=hidden
 OVER=prefix exec check-cwd --exec-state "$$" 'two words' '' 3</exec-payload
 """
+            eval_main = br"""
+set -- caller 'tail word'
+eval 'check-cwd --arguments "' '' 'spaced"'
+PREFIX=kept eval 'STATE=changed;' 'check-cwd --arguments "$PREFIX" "$STATE"'
+check-cwd --arguments "$PREFIX" "$STATE"
+(exit 13)
+eval 'check-cwd --arguments "$?"'
+eval 'test ""'
+check-cwd --arguments "$?"
+(exit 5)
+eval
+check-cwd --arguments "$?"
+(exit 5)
+eval '' ''
+check-cwd --arguments "$?"
+eval 'i\
+f :; then
+cat <<DOC
+$STATE
+DOC
+fi'
+eval 'IFS= read -r INPUT' <<DATA
+from stdin
+DATA
+check-cwd --arguments "$INPUT"
+worker() { eval 'set -- temporary; return 23'; exit 99; }
+worker called
+check-cwd --arguments "$?" "$1" "$2"
+for item in skip keep; do
+    eval 'test "$item" = skip && continue'
+    check-cwd --arguments "$item"
+    eval 'break'
+    exit 99
+done
+VALUE=$(eval 'check-cwd --arguments "$STATE"')
+check-cwd --arguments "$VALUE"
+N=5
+STEP='N=$((N - 1)); test "$N" -eq 0 || eval "$STEP" <<DOC
+ignored
+DOC'
+eval "$STEP"
+check-cwd --arguments "$?" "$N"
+"""
+            eval_bad = br"""eval 'pwd
+)'
+pwd
+"""
+            eval_depth = br"""STEP='eval "$STEP"'
+eval "$STEP"
+pwd
+"""
             functions = br"""
 set -- caller 'tail word'
 STATE=initial
@@ -1206,6 +1257,23 @@ exit 0
             for image in shell_images:
                 expect(run(image, exec_volume, 155_000_000, "--events", events), expected)
             print("POSIX exec passed with replacement PID, environment, descriptor lifetime and interactive failure")
+            eval_volume = temp / "eval.ustar"
+            eval_programs = {name: programs[name] for name in ("bin/sh", "bin/cat", "bin/check-cwd")}
+            disk(eval_volume, eval_programs, {"eval-main": eval_main, "eval-bad": eval_bad,
+                                              "eval-depth": eval_depth})
+            commands = (b"sh /eval-main\nsh /eval-bad\ncheck-cwd --arguments \"$?\"\n"
+                        b"sh /eval-depth\ncheck-cwd --arguments \"$?\"\n"
+                        b"STATE=clean\neval 'STATE=bad; )' || check-cwd --arguments \"$?\" \"$STATE\"\nexit\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /eval-main\n[  spaced]\n[kept]\n[changed]\n[kept]\n[changed]\n[13]\n"
+                        b"[1]\n[0]\n[0]\nchanged\n[from stdin]\n[23]\n[caller]\n[tail word]\n[keep]\n[[changed]]\n[0]\n[0]\n"
+                        b"$ sh /eval-bad\nsh: syntax error\n$ check-cwd --arguments \"$?\"\n[2]\n"
+                        b"$ sh /eval-depth\nsh: command exceeds shell limits\n$ check-cwd --arguments \"$?\"\n[2]\n"
+                        b"$ STATE=clean\n$ eval 'STATE=bad; )' || check-cwd --arguments \"$?\" \"$STATE\"\n"
+                        b"sh: syntax error\n[2]\n[clean]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, eval_volume, 155_000_000, "--events", events), expected)
+            print("POSIX eval passed with preflight syntax, continuations, control flow and recursion limits")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

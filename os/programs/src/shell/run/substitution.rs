@@ -11,7 +11,9 @@ impl CommandCapture for Jobs {
         if source.is_empty() {
             return Ok((0, 0));
         }
-        if (context.source_depth != 0 || context.function_depth != 0) && context.execution_depth >= MAX_NESTED_EXECUTION_DEPTH {
+        if (context.source_depth != 0 || context.function_depth != 0 || context.evaluating)
+            && context.execution_depth >= MAX_NESTED_EXECUTION_DEPTH
+        {
             return Err(Error::Limit);
         }
         let (reader, writer) = pipe().map_err(|_| Error::Capture)?;
@@ -80,6 +82,7 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         command_depth: context.command_depth + 1,
         source_depth: context.source_depth,
         function_depth: context.function_depth,
+        evaluating: context.evaluating,
         execution_depth: context.execution_depth + 1,
     };
     exit(i32::from(shell.script(source)))

@@ -55,6 +55,7 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub command_depth: u8,
     pub source_depth: u8,
     pub function_depth: u8,
+    pub evaluating: bool,
     pub execution_depth: u8,
 }
 
@@ -82,6 +83,7 @@ pub(super) struct Expansion<'a> {
     pub command_depth: u8,
     pub source_depth: u8,
     pub function_depth: u8,
+    pub evaluating: bool,
     pub execution_depth: u8,
 }
 
@@ -92,7 +94,7 @@ impl<'a> Expansion<'a> {
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, checking: false,
             variables: Bindings::Read(View::EMPTY), parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
-            function_depth: 0, execution_depth: 0, here: None,
+            function_depth: 0, evaluating: false, execution_depth: 0, here: None,
         }
     }
 
@@ -113,6 +115,7 @@ impl<'a> Expansion<'a> {
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, pipefail: self.pipefail,
             variables: &mut self.variables, command_depth: self.command_depth, source_depth: self.source_depth,
             function_depth: self.function_depth,
+            evaluating: self.evaluating,
             execution_depth: self.execution_depth,
         };
         capture.run(context, source, output)

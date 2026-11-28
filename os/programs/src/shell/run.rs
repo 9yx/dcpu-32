@@ -3,6 +3,7 @@ mod substitution;
 mod source;
 mod functions;
 mod exec;
+mod evaluate;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{accounts, directory, pathname};
 use super::foreground::{self, Launch, Terminal};
@@ -78,6 +79,12 @@ enum CommandInput<'a> {
     Bytes(core::slice::Iter<'a, u8>),
     Descriptor(i32),
     File(source::FileInput),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputPass {
+    Execute,
+    Validate,
 }
 
 impl CommandInput<'_> {
@@ -178,6 +185,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         command_depth: 0,
         source_depth: 0,
         function_depth: 0,
+        evaluating: false,
         execution_depth: 0,
     };
     let status = match invocation {
@@ -218,6 +226,7 @@ struct Shell<'a> {
     command_depth: u8,
     source_depth: u8,
     function_depth: u8,
+    evaluating: bool,
     execution_depth: u8,
 }
 
@@ -240,6 +249,7 @@ impl Shell<'_> {
             command_depth: self.command_depth, here,
             source_depth: self.source_depth,
             function_depth: self.function_depth,
+            evaluating: self.evaluating,
             execution_depth: self.execution_depth,
         }
     }
@@ -278,8 +288,12 @@ impl Shell<'_> {
         self.status
     }
 
+    fn read_commands(&mut self, input: CommandInput<'_>, prompt: bool, interactive: bool) -> Flow {
+        self.read_input(input, prompt, interactive, InputPass::Execute)
+    }
+
     #[inline(never)]
-    fn read_commands(&mut self, mut input: CommandInput<'_>, prompt: bool, interactive: bool) -> Flow {
+    fn read_input(&mut self, mut input: CommandInput<'_>, prompt: bool, interactive: bool, pass: InputPass) -> Flow {
         let mut command_line = [0; MAX_LINE];
         let mut executed = false;
         'command: loop {
@@ -325,6 +339,8 @@ impl Shell<'_> {
                 }
                 let result = if overflow {
                     Err(Error::Limit)
+                } else if pass == InputPass::Validate {
+                    syntax::validate_input(&command_line[..used]).map(|()| Flow::Continue)
                 } else {
                     self.line(&command_line[..used], interactive)
                 };
@@ -350,7 +366,7 @@ impl Shell<'_> {
                     }
                     Err(error) => {
                         let error = if error == Error::Incomplete && !eof { Error::Limit } else { error };
-                        if self.parse_error(error, interactive) {
+                        if self.parse_error(error, interactive) || pass == InputPass::Validate {
                             return Flow::Exit;
                         }
                         if !prompt {
@@ -367,7 +383,7 @@ impl Shell<'_> {
     }
 
     fn line(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
-        if !interactive || self.source_depth != 0 || self.function_depth != 0 {
+        if !interactive || self.source_depth != 0 || self.function_depth != 0 || self.evaluating {
             foreground::refresh(&mut self.jobs);
         }
         if line.windows(2).any(|pair| pair == b"<<") {
@@ -443,7 +459,9 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_compound(&mut self, source: &[u8], interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
-        if (self.source_depth != 0 || self.function_depth != 0) && self.execution_depth >= MAX_NESTED_EXECUTION_DEPTH {
+        if (self.source_depth != 0 || self.function_depth != 0 || self.evaluating)
+            && self.execution_depth >= MAX_NESTED_EXECUTION_DEPTH
+        {
             return Err(Error::Limit);
         }
         self.execution_depth += 1;
@@ -752,6 +770,7 @@ impl Shell<'_> {
             b"pwd" => directory::pwd(args),
             b":" => 0,
             b"." => return self.dot(args, terminal, interactive),
+            b"eval" => return self.eval(args, interactive),
             b"exec" => return self.exec_builtin(args, interactive),
             b"return" => return self.return_from_call(args, interactive),
             b"read" => {
@@ -1208,7 +1227,7 @@ impl Shell<'_> {
             exit(i32::from(self.status));
         }
         if is_builtin(command) {
-            if command == b"." {
+            if matches!(command, b"." | b"eval") {
                 self.enter_job_subshell();
             } else if matches!(command, b"jobs" | b"wait") {
                 self.jobs.clear();
@@ -1268,7 +1287,7 @@ fn is_builtin(name: &[u8]) -> bool {
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {
-    matches!(name, b":" | b"." | b"exec" | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"unset")
+    matches!(name, b":" | b"." | b"eval" | b"exec" | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"unset")
 }
 
 fn exit_status<'a>(name: &[u8], mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {
