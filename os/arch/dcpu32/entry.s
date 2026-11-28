@@ -103,5 +103,6 @@ invalidate_child_asid:
     SHR A,A,B
     CSRW ASID,A
     TLBI
+    FENCEI
     CSRW ASID,C
     RET

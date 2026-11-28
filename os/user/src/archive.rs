@@ -42,6 +42,7 @@ impl BlockDevice for NoDisk {
 pub(crate) struct File {
     start: u32,
     pub(crate) size: u64,
+    pub(crate) executable: bool,
 }
 
 /// Read-only view of a ustar archive.
@@ -80,6 +81,7 @@ impl<D: BlockDevice> Archive<D> {
                     TYPE_REGULAR | TYPE_REGULAR_OLD => Ok(File {
                         start: lba + 1,
                         size: entry.size,
+                        executable: entry.executable,
                     }),
                     _ => Err(ENOTSUP),
                 };
@@ -127,6 +129,7 @@ struct Header {
     prefix: [u8; PREFIX_MAX],
     size: u64,
     typeflag: u8,
+    executable: bool,
 }
 
 impl Header {
@@ -146,6 +149,7 @@ impl Header {
             prefix,
             size: parse_octal(&block[SIZE_OFFSET..SIZE_OFFSET + SIZE_LEN])?,
             typeflag: block[TYPE_OFFSET],
+            executable: parse_octal(&block[100..108])? & 0o111 != 0,
         })
     }
 
@@ -267,10 +271,14 @@ mod tests {
     }
 
     fn header(name: &[u8], prefix: &[u8], size: usize, typeflag: u8) -> [u8; SECTOR] {
+        header_mode(name, prefix, size, typeflag, b"0000644\0")
+    }
+
+    fn header_mode(name: &[u8], prefix: &[u8], size: usize, typeflag: u8, mode: &[u8; 8]) -> [u8; SECTOR] {
         let mut block = [0u8; SECTOR];
         block[..name.len()].copy_from_slice(name);
         block[345..345 + prefix.len()].copy_from_slice(prefix);
-        block[100..108].copy_from_slice(b"0000644\0");
+        block[100..108].copy_from_slice(mode);
         let size_field = format_octal(size as u64, SIZE_LEN);
         block[SIZE_OFFSET..SIZE_OFFSET + SIZE_LEN].copy_from_slice(&size_field);
         block[257..263].copy_from_slice(MAGIC);
@@ -375,6 +383,49 @@ mod tests {
         assert_eq!(call(child, [READ | 1 << 16, 4, 0, 0])[0], EBADF);
         assert_eq!(call(3, [GETPID, 0, 0, 0])[0], EINVAL);
         assert_eq!(call(1, [READ | 1 << 16, 3, 0, 0])[2], 4);
+    }
+
+    #[test]
+    fn exec_commits_only_marked_descriptors_after_kernel_acceptance() {
+        use crate::{protocol::*, server::Server, EACCES, EBADF, EINVAL, ENOEXEC, O_CLOEXEC};
+        let mut disk = image();
+        disk.sectors[4 * SECTOR..5 * SECTOR].copy_from_slice(&header_mode(
+            b"program", b"", 3, TYPE_REGULAR, b"0000100\0",
+        ));
+        let mut buffer = [0; 3];
+        let mut server = Server::with_process_ops(disk, |_| Ok(3), |caller, image, args| {
+            assert_eq!(caller, 1);
+            assert_eq!(image, b"abc");
+            if args == b"\x01\0\0\0x\0" { Ok(()) } else { Err(ENOEXEC) }
+        }, &mut buffer);
+        let mut call = |pid, msg| server.dispatch(pid, msg, |_| panic!(), |_| panic!());
+        let fid = [OPEN_BEGIN | 7 << 16, O_CLOEXEC, 0, 0];
+        let path = [OPEN_CHUNK | 7 << 16, 0, u32::from_le_bytes(*b"prog"), u32::from_le_bytes(*b"ram\0")];
+        assert_eq!(call(1, fid)[0], 0);
+        assert_eq!(call(1, path)[1], 3);
+        assert_eq!(call(1, [DUP2, 3, 3, 0])[1], 3);
+        assert_eq!(call(1, [DUP, 3, 0, 0])[1], 4);
+        assert_eq!(call(1, [FORK, 0, 0, 0])[1], 3);
+        let begin = [EXEC_BEGIN | 7 << 16, 6, 0, 0];
+        let name = [EXEC_PATH | 7 << 16, 0, path[2], path[3]];
+        let args = [EXEC_ARGS | 6 << 16, 0, 1, u32::from(b'x')];
+
+        // Non-executable files fail even if their contents fit the ELF buffer.
+        assert_eq!(call(1, [EXEC_BEGIN | 9 << 16, 4, 0, 0])[0], 0);
+        assert_eq!(call(1, [EXEC_PATH | 8 << 16, 0, u32::from_le_bytes(*b"hell"), u32::from_le_bytes(*b"o.tx")])[0], 0);
+        assert_eq!(call(1, [EXEC_PATH | 1 << 16, 8, u32::from(b't'), 0])[0], EACCES);
+        assert_eq!(call(1, args)[0], EINVAL);
+        for msg in [begin, name] { assert_eq!(call(1, msg)[0], 0); }
+        // A second PID cannot append to the original transfer.
+        assert_eq!(call(3, args)[0], EINVAL);
+        assert_eq!(call(1, [args[0], 0, 1, u32::from(b'y')])[0], ENOEXEC);
+        assert_eq!(call(1, [READ | 1 << 16, 3, 0, 0])[2], u32::from(b'a'));
+
+        for msg in [begin, name, args] { assert_eq!(call(1, msg)[0], 0); }
+        assert_eq!(call(1, [READ, 3, 0, 0])[0], EBADF);
+        assert_eq!(call(1, [READ | 1 << 16, 4, 0, 0])[2], u32::from(b'b'));
+        assert_eq!(call(3, [READ | 1 << 16, 3, 0, 0])[2], u32::from(b'c'));
+        assert_eq!(call(1, args)[0], EINVAL);
     }
 
     #[test]

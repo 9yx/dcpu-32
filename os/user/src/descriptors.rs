@@ -51,6 +51,7 @@ impl OpenFiles {
 /// open description, so the table deliberately has no Clone or Copy impl.
 pub(crate) struct Descriptors {
     slots: [Option<OpenFile>; OPEN_MAX],
+    cloexec: [bool; OPEN_MAX],
 }
 
 impl Descriptors {
@@ -59,14 +60,14 @@ impl Descriptors {
         slots[0] = Some(OpenFile::ConsoleInput);
         slots[1] = Some(OpenFile::ConsoleOutput);
         slots[2] = Some(OpenFile::ConsoleOutput);
-        Self { slots }
+        Self { slots, cloexec: [false; OPEN_MAX] }
     }
 
     pub(crate) fn inherited(&self, files: &mut OpenFiles) -> Self {
         for file in self.slots.iter().flatten() {
             files.retain(*file);
         }
-        Self { slots: self.slots }
+        Self { slots: self.slots, cloexec: self.cloexec }
     }
 
     pub(crate) fn close_all(&mut self, files: &mut OpenFiles) {
@@ -84,6 +85,7 @@ impl Descriptors {
     pub(crate) fn close(&mut self, fd: u32, files: &mut OpenFiles) -> Result<u32, u32> {
         let file = self.get(fd)?;
         self.slots[fd as usize] = None;
+        self.cloexec[fd as usize] = false;
         files.release(file);
         Ok(0)
     }
@@ -97,6 +99,10 @@ impl Descriptors {
     pub(crate) fn dup2(&mut self, fd: u32, target: u32, files: &mut OpenFiles) -> Result<u32, u32> {
         let file = self.get(fd)?;
         let slot = self.slots.get_mut(target as usize).ok_or(EBADF)?;
+        if target == fd {
+            return Ok(target);
+        }
+        self.cloexec[target as usize] = false;
         files.retain(file);
         if let Some(previous) = slot.replace(file) {
             files.release(previous);
@@ -104,12 +110,21 @@ impl Descriptors {
         Ok(target)
     }
 
-    pub(crate) fn open(&mut self, file: File, files: &mut OpenFiles) -> Result<u32, u32> {
+    pub(crate) fn open(&mut self, file: File, cloexec: bool, files: &mut OpenFiles) -> Result<u32, u32> {
         let fd = self.free_slot()?;
         let index = files.0.iter().position(Option::is_none).ok_or(EMFILE)?;
         files.0[index] = Some(RegularFile { file, offset: 0, refs: 1 });
         self.slots[fd] = Some(OpenFile::Regular(index));
+        self.cloexec[fd] = cloexec;
         Ok(fd as u32)
+    }
+
+    pub(crate) fn close_on_exec(&mut self, files: &mut OpenFiles) {
+        for fd in 0..OPEN_MAX {
+            if self.cloexec[fd] {
+                self.close(fd as u32, files).expect("marked descriptor is open");
+            }
+        }
     }
 
     fn free_slot(&self) -> Result<usize, u32> {

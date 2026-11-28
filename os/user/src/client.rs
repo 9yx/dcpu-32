@@ -117,18 +117,51 @@ pub fn open(path: &[u8], flags: u32) -> Result<i32, u32> {
         return Err(crate::ENAMETOOLONG);
     }
     call([OPEN_BEGIN | ((path.len() as u32) << 16), flags, 0, 0])?;
-    let mut fd = 0;
-    for (index, chunk) in path.chunks(INLINE).enumerate() {
+    chunks(OPEN_CHUNK, path).map(|fd| fd as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn chunks(op: u32, bytes: &[u8]) -> Result<u32, u32> {
+    let mut result = 0;
+    for (index, chunk) in bytes.chunks(INLINE).enumerate() {
         let mut data = [0; INLINE];
         data[..chunk.len()].copy_from_slice(chunk);
-        fd = call([
-            OPEN_CHUNK | ((chunk.len() as u32) << 16),
+        result = call([
+            op | ((chunk.len() as u32) << 16),
             (index * INLINE) as u32,
             u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
             u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
         ])?;
     }
-    Ok(fd as i32)
+    Ok(result)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn execve(
+    path: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<core::convert::Infallible, u32> {
+    let mut args = crate::exec::Arguments::new();
+    for (group, strings) in [argv, envp].iter().enumerate() {
+        for &string in *strings {
+            args.push(group, string)?;
+        }
+    }
+    exec_encoded(path, args.encoded())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn exec_encoded(path: &[u8], args: &[u8]) -> Result<core::convert::Infallible, u32> {
+    if path.len() >= PATH_MAX {
+        return Err(crate::ENAMETOOLONG);
+    }
+    call([EXEC_BEGIN | ((path.len() as u32) << 16), args.len() as u32, 0, 0])?;
+    chunks(EXEC_PATH, path)?;
+    chunks(EXEC_ARGS, args)?;
+    // On success the kernel returns to the new entry point. A normal success
+    // reply to this frame would violate the exec protocol.
+    Err(EIO)
 }
 
 #[cfg(target_arch = "dcpu32")]

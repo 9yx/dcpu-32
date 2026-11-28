@@ -1,6 +1,7 @@
 use crate::{
     archive::{Archive, BlockDevice, NoDisk},
     descriptors::{Descriptors, OpenFile, OpenFiles},
+    exec::ExecTransfer,
     pathname::Pathname,
     protocol::*,
     terminal::Terminal,
@@ -15,6 +16,7 @@ struct ProcessFiles {
     pid: u32,
     descriptors: Descriptors,
     pathname: Pathname,
+    exec: ExecTransfer,
 }
 
 impl ProcessFiles {
@@ -23,29 +25,43 @@ impl ProcessFiles {
             pid: 0,
             descriptors: Descriptors::new(),
             pathname: Pathname::new(),
+            exec: ExecTransfer::new(),
         }
     }
 }
 
 /// The kernel authenticates the caller. Descriptors and incomplete pathname
 /// requests belong to that process. Terminal attributes belong to the device.
-pub struct Server<D: BlockDevice = NoDisk> {
+pub struct Server<'a, D: BlockDevice = NoDisk> {
     processes: [ProcessFiles; MAX_TASKS],
     files: OpenFiles,
     fork_caller: fn(u32) -> Result<u32, u32>,
+    exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
+    image: &'a mut [u8],
     terminal: Terminal,
     archive: Archive<D>,
 }
 
-impl Server<NoDisk> {
+impl Server<'static, NoDisk> {
     pub const fn new() -> Self {
         Self::with_disk(NoDisk, |_| Err(ENOSYS))
     }
 }
 
-impl<D: BlockDevice> Server<D> {
+impl<'a, D: BlockDevice> Server<'a, D> {
     pub const fn with_disk(disk: D, fork_caller: fn(u32) -> Result<u32, u32>) -> Self {
+        Self::with_process_ops(disk, fork_caller, |_, _, _| Err(ENOSYS), &mut [])
+    }
+
+    pub const fn with_process_ops(
+        disk: D,
+        fork_caller: fn(u32) -> Result<u32, u32>,
+        exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
+        image: &'a mut [u8],
+    ) -> Self {
         Self {
+            exec_caller,
+            image,
             processes: [const { ProcessFiles::new() }; MAX_TASKS],
             files: OpenFiles::new(),
             fork_caller,
@@ -85,6 +101,9 @@ impl<D: BlockDevice> Server<D> {
             files: &mut self.files,
             descriptors: &mut process.descriptors,
             pathname: &mut process.pathname,
+            exec: &mut process.exec,
+            exec_caller: self.exec_caller,
+            image: self.image,
             terminal: &mut self.terminal,
             archive: &mut self.archive,
         };
@@ -100,7 +119,10 @@ impl<D: BlockDevice> Server<D> {
         let descriptors = self.processes[parent].descriptors.inherited(&mut self.files);
         let old = &mut self.processes[slot];
         old.descriptors.close_all(&mut self.files);
-        *old = ProcessFiles { pid: child, descriptors, pathname: Pathname::new() };
+        old.pid = child;
+        old.descriptors = descriptors;
+        old.pathname = Pathname::new();
+        old.exec.reset();
         Ok(child)
     }
 }
@@ -110,6 +132,9 @@ struct Request<'a, D: BlockDevice> {
     files: &'a mut OpenFiles,
     descriptors: &'a mut Descriptors,
     pathname: &'a mut Pathname,
+    exec: &'a mut ExecTransfer,
+    exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
+    image: &'a mut [u8],
     terminal: &'a mut Terminal,
     archive: &'a mut Archive<D>,
 }
@@ -145,16 +170,25 @@ impl<D: BlockDevice> Request<'_, D> {
             DUP => self.descriptors.dup(fd, self.files),
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             READ => return self.read(fd, count, put, get),
-            OPEN_BEGIN => self.pathname.begin(count, fd),
-            OPEN_CHUNK if (1..=INLINE).contains(&count) => {
+            OPEN_BEGIN => {
+                self.exec.reset();
+                self.pathname.begin(count, fd)
+            }
+            EXEC_BEGIN => {
+                self.exec.reset();
+                self.pathname.begin(count, crate::O_RDONLY)
+                    .and_then(|_| self.exec.begin(fd as usize))
+                    .map(|_| 0)
+            }
+            op @ (OPEN_CHUNK | EXEC_PATH | EXEC_ARGS) => {
                 let mut bytes = [0; INLINE];
                 bytes[..4].copy_from_slice(&lo.to_le_bytes());
                 bytes[4..].copy_from_slice(&hi.to_le_bytes());
-                self.pathname.append(fd as usize, &bytes[..count], self.archive)
-                    .and_then(|file| match file {
-                        Some(file) => self.descriptors.open(file, self.files),
-                        None => Ok(0),
-                    })
+                if count == 0 || count > INLINE {
+                    Err(EINVAL)
+                } else {
+                    self.chunk(caller, op, fd as usize, &bytes[..count])
+                }
             }
             LSEEK => {
                 let offset = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
@@ -173,9 +207,34 @@ impl<D: BlockDevice> Request<'_, D> {
             TCSETATTR => self.set_attrs(fd, count as u32, lo, hi, get),
             _ => Err(ENOSYS),
         };
+        if result.is_err() && matches!(header & 0xffff, EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | OPEN_CHUNK) {
+            self.exec.reset();
+            *self.pathname = Pathname::new();
+        }
         match result {
             Ok(value) => [0, value, 0, 0],
             Err(errno) => [errno, 0, 0, 0],
+        }
+    }
+
+    fn chunk(&mut self, caller: u32, op: u32, offset: usize, bytes: &[u8]) -> Result<u32, u32> {
+        if (op != OPEN_CHUNK) != self.exec.active() {
+            return Err(EINVAL);
+        }
+        if op == EXEC_ARGS {
+            let prepared = self.exec.append(offset, bytes, self.archive, self.image, |elf, args| {
+                (self.exec_caller)(caller, elf, args)
+            })?;
+            if prepared {
+                self.descriptors.close_on_exec(self.files);
+                self.exec.reset();
+            }
+            return Ok(0);
+        }
+        match self.pathname.append(offset, bytes, self.archive)? {
+            Some(file) if op == EXEC_PATH => self.exec.set_file(file).map(|_| 0),
+            Some(file) => self.descriptors.open(file, self.pathname.cloexec, self.files),
+            None => Ok(0),
         }
     }
 

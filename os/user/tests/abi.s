@@ -81,6 +81,23 @@ _start:
     LDW C, [A]
     LI B, 2
     BNE C, B, fail
+    ; C execve must walk two actual pointer vectors and preserve this process
+    ; on ENOENT. The vectors are null-terminated arrays of 32-bit pointers.
+    LA A, missing
+    STW A, [SP+24]
+    STW ZERO, [SP+28]
+    LA B, environment
+    STW B, [SP+32]
+    STW ZERO, [SP+36]
+    ADDI B, SP, 24
+    ADDI C, SP, 32
+    CALL execve
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW C, [A]
+    LI B, 2
+    BNE C, B, fail
     LI A, 1
     SET C, ZERO
     SET X, ZERO
@@ -136,3 +153,5 @@ passed:
     .ascii "C ABI ok\n"
 missing:
     .asciz "/missing"
+environment:
+    .asciz "KEY=value"

@@ -1,0 +1,151 @@
+//! Staging for execve. Only the trusted server passes pointers to the kernel.
+//! Clients send path and arguments as independent inline IPC chunks.
+use crate::archive::{Archive, BlockDevice, File};
+use crate::{E2BIG, EACCES, EINVAL, EIO, ENOEXEC};
+use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX};
+
+pub(crate) const MAX_STRINGS: usize = 128;
+
+#[cfg(any(target_arch = "dcpu32", test))]
+pub(crate) struct Arguments {
+    bytes: [u8; EXEC_ARG_MAX],
+    used: usize,
+    counts: [u16; 2],
+}
+
+#[cfg(any(target_arch = "dcpu32", test))]
+impl Arguments {
+    pub(crate) fn new() -> Self {
+        Self { bytes: [0; EXEC_ARG_MAX], used: 4, counts: [0; 2] }
+    }
+
+    pub(crate) fn push(&mut self, group: usize, string: &[u8]) -> Result<(), u32> {
+        if self.counts[group] as usize == MAX_STRINGS || string.len() >= self.bytes.len() - self.used {
+            return Err(E2BIG);
+        }
+        if string.contains(&0) {
+            return Err(EINVAL);
+        }
+        let end = self.used + string.len();
+        self.bytes[self.used..end].copy_from_slice(string);
+        self.bytes[end] = 0;
+        self.used = end + 1;
+        self.counts[group] += 1;
+        Ok(())
+    }
+
+    pub(crate) fn encoded(&mut self) -> &[u8] {
+        self.bytes[..2].copy_from_slice(&self.counts[0].to_le_bytes());
+        self.bytes[2..4].copy_from_slice(&self.counts[1].to_le_bytes());
+        &self.bytes[..self.used]
+    }
+}
+
+/// One transfer per live PID. A zero expected size marks an inactive request.
+pub(crate) struct ExecTransfer {
+    bytes: [u8; EXEC_ARG_MAX],
+    size: usize,
+    received: usize,
+    file: Option<File>,
+}
+
+impl ExecTransfer {
+    pub(crate) const fn new() -> Self {
+        Self { bytes: [0; EXEC_ARG_MAX], size: 0, received: 0, file: None }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.size = 0;
+        self.received = 0;
+        self.file = None;
+    }
+
+    pub(crate) fn begin(&mut self, size: usize) -> Result<(), u32> {
+        self.reset();
+        if size > EXEC_ARG_MAX {
+            return Err(E2BIG);
+        }
+        if size < 4 {
+            return Err(EINVAL);
+        }
+        self.size = size;
+        Ok(())
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.size != 0
+    }
+
+    pub(crate) fn set_file(&mut self, file: File) -> Result<(), u32> {
+        if !file.executable {
+            return Err(EACCES);
+        }
+        if file.size > EXEC_IMAGE_MAX as u64 {
+            return Err(ENOEXEC);
+        }
+        self.file = Some(file);
+        Ok(())
+    }
+
+    /// A true result means prepare succeeded and the reply can commit exec.
+    pub(crate) fn append<D: BlockDevice>(
+        &mut self,
+        offset: usize,
+        chunk: &[u8],
+        archive: &mut Archive<D>,
+        image: &mut [u8],
+        prepare: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
+    ) -> Result<bool, u32> {
+        let file = self.file.ok_or(EINVAL)?;
+        if offset != self.received || chunk.len() > self.size - self.received {
+            return Err(EINVAL);
+        }
+        let end = offset + chunk.len();
+        self.bytes[offset..end].copy_from_slice(chunk);
+        self.received = end;
+        if end != self.size {
+            return Ok(false);
+        }
+        let args = &self.bytes[..end];
+        let argc = u16::from_le_bytes([args[0], args[1]]) as usize;
+        let envc = u16::from_le_bytes([args[2], args[3]]) as usize;
+        if argc > MAX_STRINGS || envc > MAX_STRINGS {
+            return Err(E2BIG);
+        }
+        if (args.len() > 4 && args.last() != Some(&0))
+            || args[4..].iter().filter(|&&b| b == 0).count() != argc + envc
+        {
+            return Err(EINVAL);
+        }
+        let elf = image.get_mut(..file.size as usize).ok_or(ENOEXEC)?;
+        if archive.read(file, 0, elf)? != elf.len() {
+            return Err(EIO);
+        }
+        prepare(elf, args)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argument_counts_terminators_and_limits() {
+        let mut a = Arguments::new();
+        a.push(0, b"foo").unwrap();
+        a.push(0, b"").unwrap();
+        a.push(1, b"A=B").unwrap();
+        assert_eq!(a.encoded(), b"\x02\0\x01\0foo\0\0A=B\0");
+        assert_eq!(a.push(1, b"A\0B"), Err(EINVAL));
+        let mut full = Arguments::new();
+        full.push(0, &[1; EXEC_ARG_MAX - 5]).unwrap();
+        assert_eq!(full.encoded().len(), EXEC_ARG_MAX);
+        assert_eq!(full.push(1, b""), Err(E2BIG));
+        let mut many = Arguments::new();
+        for _ in 0..MAX_STRINGS {
+            many.push(1, b"").unwrap();
+        }
+        assert_eq!(many.push(1, b""), Err(E2BIG));
+    }
+}

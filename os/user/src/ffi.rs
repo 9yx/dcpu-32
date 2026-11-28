@@ -95,19 +95,63 @@ pub extern "C" fn dup2(fd: c_int, target: c_int) -> c_int {
 /// The pathname points to a readable C string.
 #[no_mangle]
 pub unsafe extern "C" fn open(path: *const core::ffi::c_char, flags: c_int) -> c_int {
-    if path.is_null() {
-        return failure(EFAULT) as c_int;
+    // O_CREAT is unavailable on the read-only volume. The optional C mode
+    // argument is never consumed.
+    let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|bytes| crate::open(bytes, flags as u32));
+    result.unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+/// The caller owns a readable C string through its NUL or the scan limit.
+unsafe fn bounded_string<'a>(
+    p: *const core::ffi::c_char, limit: usize, too_long: u32,
+) -> Result<&'a [u8], u32> {
+    if p.is_null() {
+        return Err(EFAULT as u32);
     }
-    // O_CREAT is unavailable on the read-only volume. The optional mode
-    // argument in the C prototype is never consumed by this ABI entry point.
-    for len in 0..crate::protocol::PATH_MAX {
-        if unsafe { path.add(len).read() } == 0 {
-            let bytes = unsafe { slice::from_raw_parts(path.cast::<u8>(), len) };
-            return crate::open(bytes, flags as u32)
-                .unwrap_or_else(|errno| failure(errno as c_int) as c_int);
+    for len in 0..limit {
+        if unsafe { p.add(len).read() } == 0 {
+            return Ok(unsafe { slice::from_raw_parts(p.cast::<u8>(), len) });
         }
     }
-    failure(crate::ENAMETOOLONG as c_int) as c_int
+    Err(too_long)
+}
+
+/// # Safety
+/// The path and each vector element are readable NUL-terminated C strings.
+/// Both vectors are readable arrays ending in a null pointer. All inputs
+/// must remain valid for this call. Success replaces the calling program.
+#[no_mangle]
+pub unsafe extern "C" fn execve(
+    path: *const core::ffi::c_char,
+    argv: *const *const core::ffi::c_char,
+    envp: *const *const core::ffi::c_char,
+) -> c_int {
+    let result = (|| {
+        let path = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }?;
+        let mut args = crate::exec::Arguments::new();
+        for (group, vector) in [argv, envp].into_iter().enumerate() {
+            if vector.is_null() {
+                return Err(EFAULT as u32);
+            }
+            for i in 0..=crate::exec::MAX_STRINGS {
+                let string = unsafe { vector.add(i).read() };
+                if string.is_null() {
+                    break;
+                }
+                if i == crate::exec::MAX_STRINGS {
+                    return Err(crate::E2BIG);
+                }
+                let bytes = unsafe { bounded_string(string, dcpu32_os_abi::EXEC_ARG_MAX, crate::E2BIG) }?;
+                args.push(group, bytes)?;
+            }
+        }
+        crate::client::exec_encoded(path, args.encoded())
+    })();
+    match result {
+        Err(errno) => failure(errno as c_int) as c_int,
+        Ok(never) => match never {},
+    }
 }
 
 #[no_mangle]

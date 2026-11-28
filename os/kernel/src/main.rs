@@ -42,8 +42,14 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
     if cause == interrupts::EXTERNAL_IRQ {
         interrupts::service(kernel);
     }
-    let memory = unsafe { &mut *ptr::addr_of_mut!(FORK_MEMORY) };
-    kernel.trap(frame, cause, |parent, slot| memory.clone_process(parent, slot));
+    let memory = ptr::addr_of_mut!(FORK_MEMORY);
+    // A trap requests at most one memory operation. Neither borrow escapes it.
+    kernel.trap(
+        frame,
+        cause,
+        |parent, slot| unsafe { (&mut *memory).clone_process(parent, slot) },
+        |request| unsafe { (&mut *memory).prepare_exec(request) },
+    );
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }

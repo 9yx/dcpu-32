@@ -64,3 +64,15 @@ name = "fork-probe"
 path = "src/bin/fork-probe.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "exec-probe"
+path = "src/bin/exec-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "exec-target"
+path = "src/bin/exec-target.rs"
+test = false
+bench = false

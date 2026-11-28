@@ -1,20 +1,21 @@
-//! Pathname transfer for the single boot client. The last chunk consumes the
+//! Per-process pathname transfer. The last chunk consumes the
 //! request, so a retry always starts with a new pathname.
 use crate::{
     archive::{Archive, BlockDevice, File},
     protocol::PATH_MAX,
-    EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, O_RDONLY, O_RDWR, O_WRONLY,
+    EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, O_CLOEXEC, O_RDONLY, O_RDWR, O_WRONLY,
 };
 
 pub(crate) struct Pathname {
     data: [u8; PATH_MAX - 1],
     size: usize,
     received: usize,
+    pub(crate) cloexec: bool,
 }
 
 impl Pathname {
     pub(crate) const fn new() -> Self {
-        Self { data: [0; PATH_MAX - 1], size: 0, received: 0 }
+        Self { data: [0; PATH_MAX - 1], size: 0, received: 0, cloexec: false }
     }
 
     pub(crate) fn begin(&mut self, size: usize, flags: u32) -> Result<u32, u32> {
@@ -26,7 +27,8 @@ impl Pathname {
         if size > self.data.len() {
             return Err(ENAMETOOLONG);
         }
-        match flags {
+        self.cloexec = flags & O_CLOEXEC != 0;
+        match flags & !O_CLOEXEC {
             O_RDONLY => (),
             O_WRONLY | O_RDWR => return Err(EROFS),
             _ => return Err(EINVAL),

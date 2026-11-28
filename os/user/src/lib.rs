@@ -4,12 +4,16 @@
 
 pub mod archive;
 mod descriptors;
+mod exec;
 mod pathname;
 mod protocol;
 pub mod server;
 mod terminal;
 pub mod termios;
 pub use protocol::Message;
+pub const E2BIG: u32 = 7;
+pub const ENOEXEC: u32 = 8;
+pub const EACCES: u32 = 13;
 pub const EBADF: u32 = 9;
 pub const EMFILE: u32 = 24;
 const EIO: u32 = 5;
@@ -31,7 +35,8 @@ mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
-pub use client::{close, dup, dup2, fork, getpid, lseek, open, read, tcgetattr, tcsetattr, write};
+pub use client::{close, dup, dup2, execve, fork, getpid, lseek, open, read, tcgetattr, tcsetattr, write};
+pub const O_CLOEXEC: u32 = 0x80000;
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
@@ -39,7 +44,7 @@ pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
 pub const SEEK_END: u32 = 2;
 #[cfg(target_arch = "dcpu32")]
-pub use transport::{exit, fork_caller, receive, reply, wait_for_uart, waitpid};
+pub use transport::{exec_caller, exit, fork_caller, receive, reply, wait_for_uart, waitpid};
 
 #[macro_export]
 macro_rules! entry {

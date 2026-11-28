@@ -1,7 +1,8 @@
 use crate::{Message, EIO};
-use dcpu32_os_abi::{FORK_CALLER, SERVER_PID, WAITPID};
+use dcpu32_os_abi::{EXEC_CALLER, FORK_CALLER, SERVER_PID, WAITPID};
 
-// Message words are immediate integers; no address crosses the boundary.
+// Client IPC uses immediate words. Only the private exec trap passes pointers
+// in the server address space and keeps their buffers borrowed until return.
 fn invoke(op: u32, endpoint: u32, words: Message) -> dcpu32_guest::Reply {
     unsafe { dcpu32_guest::syscall(op, endpoint, words) }
 }
@@ -59,6 +60,21 @@ pub fn waitpid(pid: i32, options: u32) -> Result<(i32, i32), u32> {
     let reply = invoke(WAITPID, pid as u32, [options, 0, 0, 0]);
     if reply.status == 0 {
         Ok((reply.words[0] as i32, reply.words[1] as i32))
+    } else {
+        Err(reply.words[0])
+    }
+}
+
+
+/// Prepare the replacement from server-owned memory. The kernel copies the
+/// ELF and arguments before returning, then commits on the server reply.
+pub fn exec_caller(caller: u32, image: &[u8], args: &[u8]) -> Result<(), u32> {
+    let reply = invoke(EXEC_CALLER, caller, [
+        image.as_ptr() as u32, image.len() as u32,
+        args.as_ptr() as u32, args.len() as u32,
+    ]);
+    if reply.status == 0 {
+        Ok(())
     } else {
         Err(reply.words[0])
     }

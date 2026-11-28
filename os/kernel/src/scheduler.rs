@@ -3,8 +3,8 @@
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
 use dcpu32_os_abi::{
-    task_slot, BootTask, FORK_CALLER, MAX_TASKS, SERVER_PID, SERVER_SLOT as SERVER, WAITPID,
-    WNOHANG,
+    task_slot, BootTask, EXEC_CALLER, FORK_CALLER, MAX_TASKS, SERVER_PID, SERVER_SLOT as SERVER,
+    WAITPID, WNOHANG,
 };
 
 #[cfg(test)]
@@ -108,13 +108,38 @@ impl Task {
     }
 }
 
+/// Image bytes and argument vectors are located in the server's address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecRequest {
+    pub old_root: u32,
+    pub slot: usize,
+    pub server_root: u32,
+    pub image: u32,
+    pub image_len: u32,
+    pub args: u32,
+    pub args_len: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecImage {
+    pub root: u32,
+    pub pc: u32,
+    pub sp: u32,
+    pub start_block: u32,
+}
+
+enum Prepared {
+    Fork(usize),
+    Exec(ExecImage),
+}
+
 pub struct Kernel {
     tasks: [Task; MAX_TASKS],
     current: usize,
     pending: [usize; MAX_TASKS],
     pending_count: usize,
     reply_owner: Option<usize>,
-    pending_child: Option<usize>,
+    prepared: Option<Prepared>,
 }
 
 impl Kernel {
@@ -125,7 +150,7 @@ impl Kernel {
             pending: [0; MAX_TASKS],
             pending_count: 0,
             reply_owner: None,
-            pending_child: None,
+            prepared: None,
         }
     }
 
@@ -159,10 +184,11 @@ impl Kernel {
         frame: Context,
         cause: u32,
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
+        exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
     ) {
         self.tasks[self.current].frame = frame;
         match cause {
-            1 => self.syscall(copy),
+            1 => self.syscall(copy, exec),
             // An externally interrupted task stays runnable with its saved PC.
             0x8000_0000 => {}
             2 | 3 => self.terminate(4), // SIGILL (illegal or privileged instruction)
@@ -236,7 +262,7 @@ impl Kernel {
         if dead == SERVER {
             self.reply_owner = None;
             self.pending_count = 0;
-            if let Some(slot) = self.pending_child.take() {
+            if let Some(Prepared::Fork(slot)) = self.prepared.take() {
                 self.tasks[slot].release();
             }
             for task in &mut self.tasks {
@@ -285,19 +311,47 @@ impl Kernel {
         }
     }
 
-    fn fork_caller(&mut self, mut copy: impl FnMut(u32, usize) -> Result<u32, u32>) {
-        let Some(parent) = self.reply_owner else {
+    fn transaction_owner(&mut self) -> Option<usize> {
+        let owner = self
+            .reply_owner
+            .filter(|&slot| self.tasks[slot].pid == self.tasks[SERVER].frame.regs[A]);
+        if owner.is_none() {
             self.tasks[SERVER].error(EINVAL);
+        } else if self.prepared.is_some() {
+            self.tasks[SERVER].error(EAGAIN);
+            return None;
+        }
+        owner
+    }
+
+    fn exec_caller(&mut self, mut load: impl FnMut(ExecRequest) -> Result<ExecImage, u32>) {
+        let Some(slot) = self.transaction_owner() else {
             return;
         };
-        if self.tasks[SERVER].frame.regs[A] != self.tasks[parent].pid {
-            self.tasks[SERVER].error(EINVAL);
-            return;
+        let server = &self.tasks[SERVER].frame;
+        let [image, image_len, args, args_len] = server.payload();
+        let request = ExecRequest {
+            old_root: self.tasks[slot].frame.root,
+            slot,
+            server_root: server.root,
+            image,
+            image_len,
+            args,
+            args_len,
+        };
+        match load(request) {
+            Ok(image) => {
+                self.prepared = Some(Prepared::Exec(image));
+                self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+            }
+            Err(errno) => self.tasks[SERVER].error(errno),
         }
-        if self.pending_child.is_some() {
-            self.tasks[SERVER].error(EAGAIN);
+    }
+
+    fn fork_caller(&mut self, mut copy: impl FnMut(u32, usize) -> Result<u32, u32>) {
+        let Some(parent) = self.transaction_owner() else {
             return;
-        }
+        };
         // Slots 0 and 1 retain the fixed identities of init and its endpoint.
         let free = self.tasks.iter().enumerate().skip(2).find(|(_, task)| {
             task.state == State::Dead && task.pid <= i32::MAX as u32 - MAX_TASKS as u32
@@ -326,7 +380,7 @@ impl Kernel {
             frame,
             state: State::ForkPending,
         };
-        self.pending_child = Some(slot);
+        self.prepared = Some(Prepared::Fork(slot));
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
     }
 
@@ -376,22 +430,39 @@ impl Kernel {
             return;
         };
         self.reply_owner = None;
-        if let Some(child) = self.pending_child.take() {
-            if words[0] == 0 && words[1] == self.tasks[child].pid {
-                self.tasks[child].state = State::Ready;
-            } else {
-                self.tasks[child].release();
-                if words[0] == 0 {
-                    words = [EINVAL, 0, 0, 0];
+        match self.prepared.take() {
+            Some(Prepared::Fork(child)) => {
+                if words[0] == 0 && words[1] == self.tasks[child].pid {
+                    self.tasks[child].state = State::Ready;
+                } else {
+                    self.tasks[child].release();
+                    if words[0] == 0 {
+                        words = [EINVAL, 0, 0, 0];
+                    }
                 }
+                self.tasks[slot].frame.complete(0, SERVER_PID, words);
             }
+            Some(Prepared::Exec(image)) if words[0] == 0 => {
+                let mut frame = Context {
+                    pc: image.pc,
+                    root: image.root,
+                    ..Context::EMPTY
+                };
+                frame.regs[A] = image.start_block;
+                frame.regs[SP] = image.sp;
+                self.tasks[slot].frame = frame;
+            }
+            _ => self.tasks[slot].frame.complete(0, SERVER_PID, words),
         }
-        self.tasks[slot].frame.complete(0, SERVER_PID, words);
         self.tasks[slot].state = State::Ready;
         self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
     }
 
-    fn syscall(&mut self, copy: impl FnMut(u32, usize) -> Result<u32, u32>) {
+    fn syscall(
+        &mut self,
+        copy: impl FnMut(u32, usize) -> Result<u32, u32>,
+        exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
+    ) {
         let frame = self.tasks[self.current].frame;
         match (frame.regs[EX], self.current) {
             (0, _) => self.terminate((frame.regs[A] & 255) << 8),
@@ -402,6 +473,7 @@ impl Kernel {
                 self.tasks[SERVER].state = State::WaitingForUart;
             }
             (FORK_CALLER, SERVER) => self.fork_caller(copy),
+            (EXEC_CALLER, SERVER) => self.exec_caller(exec),
             (WAITPID, caller) if caller != SERVER => self.waitpid(frame.regs[A], frame.regs[B]),
             _ => self.tasks[self.current].fail(),
         }
@@ -421,7 +493,12 @@ mod tests {
         let mut frame = kernel.tasks[kernel.current].frame;
         frame.complete(operation, address, words);
         frame.pc += 4;
-        kernel.trap(frame, 1, |_, slot| Ok((slot as u32 + 1) << 12));
+        kernel.trap(
+            frame,
+            1,
+            |_, slot| Ok((slot as u32 + 1) << 12),
+            |_| unreachable!(),
+        );
     }
 
     fn boot_four() -> Kernel {
@@ -527,7 +604,7 @@ mod tests {
         kernel.current = SERVER;
         syscall(&mut kernel, 2, 0, [0; 4]);
         let fault = kernel.tasks[CLIENT].frame;
-        kernel.trap(fault, 9, |_, _| unreachable!());
+        kernel.trap(fault, 9, |_, _| unreachable!(), |_| unreachable!());
         assert_eq!(kernel.current, SERVER);
         assert_eq!(kernel.tasks[CLIENT].state, State::Dead);
         assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
@@ -638,7 +715,12 @@ mod tests {
         assert_eq!(k.tasks[slot].state, State::AwaitingReply);
         run(&mut k, SERVER, 3, next, [0; 4]);
         k.current = slot;
-        k.trap(k.tasks[slot].frame, 9, |_, _| unreachable!());
+        k.trap(
+            k.tasks[slot].frame,
+            9,
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
         assert_eq!(k.tasks[slot].state, State::Zombie(11));
         run(&mut k, CLIENT, WAITPID, ANY_CHILD, [0; 4]);
         assert_eq!(k.tasks[CLIENT].frame.payload(), [next, 11, 0, 0]);
@@ -653,11 +735,16 @@ mod tests {
         k.current = SERVER;
         let mut frame = k.tasks[SERVER].frame;
         frame.complete(FORK_CALLER, 1, [0; 4]);
-        k.trap(frame, 1, |root, slot| {
-            assert_eq!((root, slot), (0x2000, 2));
-            Err(12)
-        });
-        assert_eq!(k.pending_child, None);
+        k.trap(
+            frame,
+            1,
+            |root, slot| {
+                assert_eq!((root, slot), (0x2000, 2));
+                Err(12)
+            },
+            |_| unreachable!(),
+        );
+        assert!(k.prepared.is_none());
         assert_eq!(k.tasks[SERVER].frame.regs[B], 12);
         run(&mut k, SERVER, FORK_CALLER, 1, [0; 4]);
         let first = k.tasks[SERVER].frame.regs[B];
@@ -705,6 +792,100 @@ mod tests {
         for (pid, options) in [(0, 0), (u32::MAX - 1, 0), (ANY_CHILD, 2)] {
             run(&mut k, CLIENT, WAITPID, pid, [options, 0, 0, 0]);
             assert_eq!(k.tasks[CLIENT].frame.regs[B], EINVAL);
+        }
+    }
+
+    const NEW_IMAGE: ExecImage = ExecImage {
+        root: 0x17000,
+        pc: 0x500000,
+        sp: 0x7fff_f000,
+        start_block: 0x7fff_f040,
+    };
+
+    fn exec(k: &mut Kernel, pid: u32, load: impl FnMut(ExecRequest) -> Result<ExecImage, u32>) {
+        k.current = SERVER;
+        let mut frame = k.tasks[SERVER].frame;
+        frame.complete(EXEC_CALLER, pid, [0x420000, 8192, 0x490000, 32]);
+        k.trap(frame, 1, |_, _| unreachable!(), load);
+    }
+
+    #[test]
+    fn exec_commits_fresh_entry_registers_after_authenticated_reply() {
+        let mut k = boot();
+        let (child, pid) = fork(&mut k, CLIENT);
+        let (grandchild, _) = fork(&mut k, child);
+        k.tasks[child].frame.regs[9] = 0xfeed;
+        run(&mut k, child, 1, SERVER_PID, [88; 4]);
+        run(&mut k, SERVER, 2, 0, [0; 4]);
+        let old = k.tasks[child].frame;
+        exec(&mut k, pid + MAX_TASKS as u32, |_| unreachable!());
+        assert_eq!(k.tasks[SERVER].frame.regs[B], EINVAL);
+        exec(&mut k, pid, |request| {
+            assert_eq!(
+                request,
+                ExecRequest {
+                    old_root: old.root,
+                    slot: child,
+                    server_root: 0x3000,
+                    image: 0x420000,
+                    image_len: 8192,
+                    args: 0x490000,
+                    args_len: 32,
+                }
+            );
+            Ok(NEW_IMAGE)
+        });
+        assert_eq!(k.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut k, SERVER, FORK_CALLER, pid, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.regs[B], EAGAIN);
+        exec(&mut k, pid, |_| unreachable!());
+        assert_eq!(k.tasks[SERVER].frame.regs[B], EAGAIN);
+        run(&mut k, SERVER, 3, pid + MAX_TASKS as u32, [0; 4]);
+        assert_eq!(k.tasks[child].state, State::AwaitingReply);
+        assert_eq!(k.tasks[child].frame.regs, old.regs);
+        run(&mut k, SERVER, 3, pid, [0; 4]);
+        let process = &k.tasks[child];
+        assert_eq!(
+            (process.pid, process.parent, process.state),
+            (pid, 1, State::Ready)
+        );
+        assert_eq!(k.tasks[grandchild].parent, pid);
+        assert_eq!(
+            (process.frame.pc, process.frame.root),
+            (NEW_IMAGE.pc, NEW_IMAGE.root)
+        );
+        let mut registers = [0; 16];
+        registers[A] = NEW_IMAGE.start_block;
+        registers[SP] = NEW_IMAGE.sp;
+        assert_eq!(process.frame.regs, registers);
+    }
+
+    #[test]
+    fn exec_load_failure_reply_error_and_server_death_preserve_old_memory_and_pc() {
+        for server_dies in [false, true] {
+            let mut k = boot();
+            run(&mut k, CLIENT, 1, SERVER_PID, [66; 4]);
+            run(&mut k, SERVER, 2, 0, [0; 4]);
+            let old = k.tasks[CLIENT].frame;
+            exec(&mut k, 1, |_| Err(8)); // ENOEXEC
+            assert!(k.prepared.is_none());
+            assert_eq!(k.tasks[SERVER].frame.regs[B], 8);
+            assert_eq!(k.tasks[CLIENT].frame.regs, old.regs);
+            exec(&mut k, 1, |_| Ok(NEW_IMAGE));
+            if server_dies {
+                run(&mut k, SERVER, 0, 0, [0; 4]);
+                assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
+            } else {
+                run(&mut k, SERVER, 3, 1, [7, 0, 0, 0]);
+                assert_eq!(k.tasks[CLIENT].frame.regs[B], 7);
+            }
+            assert!(k.prepared.is_none());
+            assert_eq!(k.tasks[CLIENT].state, State::Ready);
+            assert_eq!(
+                (k.tasks[CLIENT].frame.pc, k.tasks[CLIENT].frame.root),
+                (old.pc, old.root)
+            );
+            assert_eq!(k.tasks[CLIENT].frame.regs[SP], old.regs[SP]);
         }
     }
 }

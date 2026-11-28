@@ -14,7 +14,10 @@ pub const BOOT_FREE_RAM: u32 = BOOT_TASK_COUNT + 4;
 
 pub const FORK_CALLER: u32 = 5;
 pub const WAITPID: u32 = 6;
+pub const EXEC_CALLER: u32 = 7;
 pub const WNOHANG: u32 = 1;
+pub const EXEC_ARG_MAX: usize = 4096;
+pub const EXEC_IMAGE_MAX: usize = 128 * 1024;
 
 /// Boot PIDs are one-based. Each reuse adds MAX_TASKS, preserving the slot.
 /// Access checks must compare the complete PID against the current owner.

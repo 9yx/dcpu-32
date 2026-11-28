@@ -16,6 +16,12 @@ pub(crate) const OPEN_BEGIN: u32 = 9;
 pub(crate) const OPEN_CHUNK: u32 = 10;
 pub(crate) const LSEEK: u32 = 11;
 pub(crate) const FORK: u32 = 12;
+// EXEC_BEGIN carries path length in B[31:16] and total argument blob length
+// in C. EXEC_PATH and EXEC_ARGS use the OPEN_CHUNK layout. The final
+// EXEC_ARGS chunk prepares the replacement and the server reply commits it.
+pub(crate) const EXEC_BEGIN: u32 = 13;
+pub(crate) const EXEC_PATH: u32 = 14;
+pub(crate) const EXEC_ARGS: u32 = 15;
 pub(crate) const INLINE: usize = 8;
 pub(crate) const PATH_MAX: usize = 256;
 // A complete regular-file chunk may be followed by another request. Terminal

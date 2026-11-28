@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_user::{fork_caller, receive, reply, server::Server, wait_for_uart};
+use dcpu32_user::{exec_caller, fork_caller, receive, reply, server::Server, wait_for_uart};
 
 #[path = "posix-server/disk.rs"]
 mod disk;
@@ -36,8 +36,15 @@ fn get(block: bool) -> Result<Option<u8>, u32> {
     }
 }
 
+// Boot enters run once on a single thread. Both the image buffer and the
+// per-process argument buffers reside in static storage, outside its stack.
+static mut IMAGE: [u8; dcpu32_os_abi::EXEC_IMAGE_MAX] = [0; dcpu32_os_abi::EXEC_IMAGE_MAX];
+static mut SERVER: Server<'static, disk::PioDisk> = Server::with_process_ops(
+    disk::PioDisk, fork_caller, exec_caller, unsafe { &mut *core::ptr::addr_of_mut!(IMAGE) },
+);
+
 fn run() -> i32 {
-    let mut server = Server::with_disk(disk::PioDisk, fork_caller);
+    let server = unsafe { &mut *core::ptr::addr_of_mut!(SERVER) };
     while let Some((caller, request)) = receive() {
         if !reply(caller, server.dispatch(caller, request, put, get)) {
             return 1;

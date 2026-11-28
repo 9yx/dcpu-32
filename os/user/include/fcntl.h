@@ -1,6 +1,7 @@
 #ifndef _DCPU32_FCNTL_H
 #define _DCPU32_FCNTL_H
 
+#define O_CLOEXEC 0x80000
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2

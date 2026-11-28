@@ -29,10 +29,13 @@ _Static_assert(WTERMSIG(11) == 11 && !WIFEXITED(11), "signal termination");
 pid_t check_process(int *status) {
     return waitpid(fork(), status, WNOHANG);
 }
+int check_exec(char *const argv[], char *const envp[]) {
+    return execve("/program", argv, envp);
+}
 int check(void) {
     struct termios attrs;
     int fd = dup(STDOUT_FILENO);
-    return open("/missing", O_RDONLY) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&
+    return open("/missing", O_RDONLY | O_CLOEXEC) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&
            tcgetattr(STDIN_FILENO, &attrs) == 0 && tcsetattr(STDIN_FILENO, TCSANOW, &attrs) == 0 &&
            read(STDIN_FILENO, 0, 0) == 0 && getpid() > 0 &&
            dup2(fd, STDERR_FILENO) == STDERR_FILENO &&

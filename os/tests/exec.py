@@ -1,0 +1,35 @@
+"""Replace one child twice using ELF files on a read-only DCPU-32 disk."""
+import io
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+emulator, image, executable = sys.argv[1:]
+with tempfile.TemporaryDirectory() as tmp:
+    volume = Path(tmp) / "exec.ustar"
+    program = Path(executable).read_bytes()
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        for name, data, mode in (
+            ("target-program", program, 0o755),
+            ("noexec", program, 0o644),
+            ("malformed", b"not a valid binary", 0o755),
+            ("exec-data", b"ABCD", 0o644),
+        ):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            entry.mode = mode
+            archive.addfile(entry, io.BytesIO(data))
+
+    for cache in ([], ["--no-cache"]):
+        result = subprocess.run(
+            [emulator, "run", image, "12000000", "--ram-mib", "16", "--disk-ro", str(volume), *cache],
+            capture_output=True,
+        )
+        assert result.returncode == 0, result
+        assert result.stdout == (b"exec argv and envp ok\n"
+                                 b"exec preserved PID and file state\n"
+                                 b"console: stopped\n"), result
+        assert b"Halted " in result.stderr, result
+print("execve passed with argv/envp, preserved PID and offsets, CLOEXEC and failed load rollback")

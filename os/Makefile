@@ -34,3 +34,5 @@ check: run
 	python3 tests/multi-client.py "$(EMU)" "$(OUT)/multi-client.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/fork-probe" "$(BINS)/posix-server" "$(OUT)/fork.bin"
 	python3 tests/fork.py "$(EMU)" "$(OUT)/fork.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/exec-probe" "$(BINS)/posix-server" "$(OUT)/exec.bin"
+	python3 tests/exec.py "$(EMU)" "$(OUT)/exec.bin" "$(BINS)/exec-target"
