@@ -1,10 +1,11 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
 use super::directory::{self, Directories};
-use super::{syntax::{MAX_ARGS, MAX_STAGES}, Error, Pipeline, MAX_LINE};
+use super::redirection::{self, SavedDescriptors};
+use super::{syntax::{MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{
-    close, dup2, execve, exit, fork, open, pipe, read, tcgetattr, waitpid,
-    CWD_MAX, EACCES, ENOENT, ENOTDIR, O_CLOEXEC, O_RDONLY, PATH_MAX,
+    close, dup2, execve, exit, fcntl, fork, open, pipe, read, tcgetattr, waitpid,
+    CWD_MAX, EACCES, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
 };
 
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
@@ -27,6 +28,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
     let mut shell = Shell {
         env: &env[..len], path: path.unwrap_or(&DEFAULT_PATH[5..]), status: 0,
         directories: Directories::new(),
+        noclobber: false,
     };
     let mut args = start.operands();
     let status = match args.next() {
@@ -59,11 +61,21 @@ struct Shell<'a> {
     path: &'a [u8],
     status: u8,
     directories: Directories,
+    noclobber: bool,
 }
 
 impl Shell<'_> {
     fn file(&mut self, path: &[u8]) -> u8 {
-        match open(path, O_RDONLY | O_CLOEXEC) {
+        // Reserve the script fd above the descriptors visible to redirections.
+        let source = open(path, O_RDONLY | O_CLOEXEC).and_then(|fd| {
+            if fd >= REDIRECT_FDS as i32 {
+                return Ok(fd);
+            }
+            let script = fcntl(fd, F_DUPFD_CLOEXEC, REDIRECT_FDS as u32);
+            let _ = close(fd);
+            script
+        });
+        match source {
             Ok(fd) => {
                 let status = self.stream(fd, false);
                 let _ = close(fd);
@@ -149,15 +161,18 @@ impl Shell<'_> {
         if pipeline.len() == 1 {
             let mut args = pipeline.args(0);
             if let Some(name) = args.next().filter(|name| is_builtin(name)) {
-                if let Some(path) = pipeline.input(0) {
-                    if open(path, O_RDONLY).and_then(close).is_err() {
-                        diagnostic(NAME, path, b"cannot open input");
-                        self.status = 1;
-                        return false;
-                    }
+                let mut saved = SavedDescriptors::new();
+                let redirected = redirection::apply(pipeline.redirections(0), self.noclobber, |fd| saved.save(fd));
+                self.status = match redirected {
+                    Ok(()) => self.builtin(name, args),
+                    Err(_) => 1,
+                };
+                if saved.restore().is_err() {
+                    diagnostic(NAME, b"", b"cannot restore descriptors");
+                    self.status = 1;
+                    return true;
                 }
-                self.status = self.builtin(name, args);
-                return name == b"exit";
+                return if redirected.is_ok() { name == b"exit" } else { !interactive && is_special_builtin(name) };
             }
         }
         self.status = self.pipeline(&pipeline);
@@ -170,7 +185,24 @@ impl Shell<'_> {
             b"pwd" => directory::pwd(args),
             b":" => 0,
             b"exit" => exit_status(args, self.status),
+            b"set" => self.set_option(args),
             _ => unreachable!(),
+        }
+    }
+
+    fn set_option<'a>(&mut self, mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
+        let setting = match args.next() {
+            Some(b"-C") => Some(true),
+            Some(b"+C") => Some(false),
+            Some(option @ (b"-o" | b"+o")) if args.next() == Some(b"noclobber") => Some(option == b"-o"),
+            _ => None,
+        };
+        if let Some(value) = setting.filter(|_| args.next().is_none()) {
+            self.noclobber = value;
+            0
+        } else {
+            diagnostic(NAME, b"set", b"expected -C, +C, -o noclobber or +o noclobber");
+            2
         }
     }
 
@@ -226,14 +258,13 @@ impl Shell<'_> {
             exit(1);
         }
         close_pipes(pipes, input.is_some(), output.is_some());
-        if let Some(path) = pipeline.input(stage) {
-            if redirect_input(path).is_err() {
-                diagnostic(NAME, path, b"cannot open input");
-                exit(1);
-            }
+        if redirection::apply(pipeline.redirections(stage), self.noclobber, |_| Ok(())).is_err() {
+            exit(1);
         }
         let mut args = pipeline.args(stage);
-        let command = args.next().expect("nonempty stage");
+        let Some(command) = args.next() else {
+            exit(0);
+        };
         if is_builtin(command) {
             exit(i32::from(self.builtin(command, args)));
         }
@@ -302,16 +333,6 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
     }
 }
 
-fn redirect_input(path: &[u8]) -> Result<(), u32> {
-    let fd = open(path, O_RDONLY)?;
-    if fd == 0 {
-        return Ok(());
-    }
-    let result = dup2(fd, 0);
-    let closed = close(fd);
-    result.and(closed)
-}
-
 fn child_status(status: i32) -> u8 {
     if status & 127 == 0 {
         (status >> 8) as u8
@@ -321,7 +342,11 @@ fn child_status(status: i32) -> u8 {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b":" | b"exit" | b"cd" | b"pwd")
+    matches!(name, b"cd" | b"pwd") || is_special_builtin(name)
+}
+
+fn is_special_builtin(name: &[u8]) -> bool {
+    matches!(name, b":" | b"exit" | b"set")
 }
 
 fn exit_status<'a>(mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {

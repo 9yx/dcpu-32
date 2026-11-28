@@ -115,6 +115,49 @@ exit $?
 """, b"/\n/tools\n/tools\n5 note\nPWD=/tools\nOLDPWD=/\n"
      b"cd: missing/..: cannot change directory\n/tools\n1\n/tools\n"
      b"/\n/\n/tools\n/\nshell status 0\n"),
+            ("script", b"""
+pwd >/tmp/path
+pwd >>/tmp/path
+cat </tmp/path
+> /tmp/no-command
+wc -c /tmp/no-command
+wc -c 3</sample <&3
+wc -c 3<>/tmp/new <&3
+cat <&3
+cat /sample >/tmp/pipe | wc -c
+wc -c </tmp/pipe
+exit $?
+""", b"/\n/\n0 /tmp/no-command\n12\n0\nsh: 3: cannot redirect descriptor\n"
+     b"0\n12\nshell status 0\n"),
+            ("script", b"""
+missing >/tmp/combined 2>&1 | wc -l
+cat /tmp/combined
+missing 2>&1 >/tmp/empty | wc -l
+wc -c /tmp/empty
+exit $?
+""", b"0\nsh: missing: not found\n1\n0 /tmp/empty\nshell status 0\n"),
+            ("script", b"""
+pwd >/tmp/path
+set -C
+pwd >/tmp/path
+wc -c /tmp/path
+cd /tools >|/tmp/path
+pwd >|/tmp/path 2>/tmp/errors 1>&9
+pwd
+cat /tmp/errors
+wc -c /tmp/path
+pwd 9>/tmp/last 1>&9
+pwd >&9
+cat /tmp/last
+set +o noclobber
+pwd >/tmp/path
+cat /tmp/path
+exit $?
+""", b"sh: /tmp/path: cannot open output\n2 /tmp/path\n"
+     b"/tools\nsh: 9: cannot redirect descriptor\n0 /tmp/path\n"
+     b"sh: 9: cannot redirect descriptor\n/tools\n/tools\nshell status 0\n"),
+            ("script", b": >/sample\npwd\n",
+             b"sh: /sample: cannot open output\nshell status 1\n"),
         ]
         for entry, command, expected in cases:
             disk(volume, programs, files | {entry: command})
@@ -123,7 +166,9 @@ exit $?
         if args.shell_image:
             disk(volume, programs, files)
             events = temp / "uart.events"
-            events.write_text("".join(f"0 rx {byte}\n" for byte in b"wc -l /sample\nexit\n"))
-            expect(run(args.shell_image, volume, 4_000_000, "--events", events),
-                   b"$ wc -l /sample\n1 /sample\n$ exit\n")
+            commands = b": >/sample\npwd >/tmp/path\ncat /tmp/path\nwc -l /sample\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expect(run(args.shell_image, volume, 12_000_000, "--events", events),
+                   b"$ : >/sample\nsh: /sample: cannot open output\n$ pwd >/tmp/path\n"
+                   b"$ cat /tmp/path\n/\n$ wc -l /sample\n1 /sample\n$ exit\n")
         print("native sh, cat and wc passed with PATH, cwd, quotes, redirection, pipelines and exit status")

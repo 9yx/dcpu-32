@@ -2,6 +2,8 @@
 pub const MAX_LINE: usize = 1024;
 pub const MAX_STAGES: usize = 6;
 pub(super) const MAX_ARGS: usize = 64;
+const MAX_REDIRECTIONS: usize = 32;
+pub(super) const REDIRECT_FDS: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -28,16 +30,47 @@ impl Word {
 struct Stage {
     first: usize,
     end: usize,
-    input: Option<Word>,
+    first_redirect: usize,
+    end_redirect: usize,
 }
 
 impl Stage {
-    const EMPTY: Self = Self { first: 0, end: 0, input: None };
+    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0 };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectKind {
+    Input,
+    Output,
+    Clobber,
+    Append,
+    ReadWrite,
+    DuplicateInput,
+    DuplicateOutput,
+}
+
+#[derive(Clone, Copy)]
+struct RedirectWord {
+    fd: i32,
+    kind: RedirectKind,
+    operand: Word,
+}
+
+impl RedirectWord {
+    const EMPTY: Self = Self { fd: 0, kind: RedirectKind::Input, operand: Word::EMPTY };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Redirection<'a> {
+    pub fd: i32,
+    pub kind: RedirectKind,
+    pub operand: &'a [u8],
 }
 
 pub struct Pipeline {
     text: [u8; MAX_LINE],
     words: [Word; MAX_ARGS],
+    redirects: [RedirectWord; MAX_REDIRECTIONS],
     stages: [Stage; MAX_STAGES],
     len: usize,
 }
@@ -50,6 +83,7 @@ impl Pipeline {
         let mut pipeline = Self {
             text: [0; MAX_LINE],
             words: [Word::EMPTY; MAX_ARGS],
+            redirects: [RedirectWord::EMPTY; MAX_REDIRECTIONS],
             stages: [Stage::EMPTY; MAX_STAGES],
             len: 0,
         };
@@ -57,22 +91,23 @@ impl Pipeline {
         let mut args = 0;
         let mut stage = Stage::EMPTY;
         loop {
-            match lexer.next(&mut pipeline.text)? {
+            match lexer.next(&mut pipeline.text, true)? {
                 Token::Word(word) => {
                     *pipeline.words.get_mut(args).ok_or(Error::Limit)? = word;
                     args += 1;
                     stage.end = args;
                 }
-                Token::Input if stage.input.is_none() => {
-                    let Token::Word(path) = lexer.next(&mut pipeline.text)? else {
+                Token::Redirect { fd, kind } => {
+                    let Token::Word(operand) = lexer.next(&mut pipeline.text, false)? else {
                         return Err(Error::Syntax);
                     };
-                    stage.input = Some(path);
+                    *pipeline.redirects.get_mut(stage.end_redirect).ok_or(Error::Limit)? =
+                        RedirectWord { fd, kind, operand };
+                    stage.end_redirect += 1;
                 }
-                Token::Input => return Err(Error::Unsupported),
                 token @ (Token::Pipe | Token::End) => {
-                    if stage.first == stage.end {
-                        if matches!(token, Token::End) && pipeline.len == 0 && stage.input.is_none() {
+                    if stage.first == stage.end && stage.first_redirect == stage.end_redirect {
+                        if matches!(token, Token::End) && pipeline.len == 0 {
                             break;
                         }
                         return Err(Error::Syntax);
@@ -82,7 +117,10 @@ impl Pipeline {
                     if matches!(token, Token::End) {
                         break;
                     }
-                    stage = Stage { first: args, end: args, input: None };
+                    stage = Stage {
+                        first: args, end: args,
+                        first_redirect: stage.end_redirect, end_redirect: stage.end_redirect,
+                    };
                 }
             }
         }
@@ -102,15 +140,41 @@ impl Pipeline {
         self.words[stage.first..stage.end].iter().map(|word| word.get(&self.text))
     }
 
+    /// The first plain stdin redirect, if present. Use redirections to see
+    /// the full sequence, including changes to the same descriptor.
     pub fn input(&self, index: usize) -> Option<&[u8]> {
-        self.stages[index].input.map(|word| word.get(&self.text))
+        self.redirections(index)
+            .find(|redirect| redirect.fd == 0 && redirect.kind == RedirectKind::Input)
+            .map(|redirect| redirect.operand)
     }
+
+    pub fn redirections(&self, index: usize) -> impl Iterator<Item = Redirection<'_>> {
+        let stage = self.stages[index];
+        self.redirects[stage.first_redirect..stage.end_redirect].iter().map(|redirect| Redirection {
+            fd: redirect.fd,
+            kind: redirect.kind,
+            operand: redirect.operand.get(&self.text),
+        })
+    }
+}
+
+pub(super) fn descriptor_number(word: &[u8]) -> Option<i32> {
+    if word.is_empty() {
+        return None;
+    }
+    let fd = word.iter().try_fold(0i32, |value, &digit| {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        value.checked_mul(10)?.checked_add(i32::from(digit - b'0'))
+    })?;
+    (fd < REDIRECT_FDS as i32).then_some(fd)
 }
 
 enum Token {
     Word(Word),
     Pipe,
-    Input,
+    Redirect { fd: i32, kind: RedirectKind },
     End,
 }
 
@@ -122,9 +186,18 @@ struct Lexer<'a> {
 }
 
 impl Lexer<'_> {
-    fn next(&mut self, data: &mut [u8]) -> Result<Token, Error> {
+    fn next(&mut self, data: &mut [u8], allow_fd_prefix: bool) -> Result<Token, Error> {
         while matches!(self.peek(), Some(b' ' | b'\t')) {
             self.at += 1;
+        }
+        let mut fd = None;
+        if allow_fd_prefix {
+            let digits = self.line[self.at..].iter().take_while(|digit| digit.is_ascii_digit()).count();
+            let end = self.at + digits;
+            if digits != 0 && matches!(self.line.get(end), Some(b'<' | b'>')) {
+                fd = Some(descriptor_number(&self.line[self.at..end]).ok_or(Error::Limit)?);
+                self.at = end;
+            }
         }
         match self.peek() {
             None | Some(b'#') => return Ok(Token::End),
@@ -135,13 +208,7 @@ impl Lexer<'_> {
                 }
                 return Ok(Token::Pipe);
             }
-            Some(b'<') => {
-                self.at += 1;
-                if matches!(self.peek(), Some(b'<' | b'&' | b'>')) {
-                    return Err(Error::Unsupported);
-                }
-                return Ok(Token::Input);
-            }
+            Some(operator @ (b'<' | b'>')) => return self.redirect(operator, fd),
             _ => (),
         }
         let start = self.used;
@@ -150,7 +217,7 @@ impl Lexer<'_> {
             if byte == 0 {
                 return Err(Error::Syntax);
             }
-            if quote == 0 && matches!(byte, b' ' | b'\t' | b'|' | b'<') {
+            if quote == 0 && matches!(byte, b' ' | b'\t' | b'|' | b'<' | b'>') {
                 break;
             }
             self.at += 1;
@@ -177,7 +244,7 @@ impl Lexer<'_> {
                     self.expand_status(data)?;
                 }
                 b'`' if quote != b'\'' => return Err(Error::Unsupported),
-                b'>' | b';' | b'&' | b'(' | b')' | b'*' | b'?' | b'['
+                b';' | b'&' | b'(' | b')' | b'*' | b'?' | b'['
                     if quote == 0 => return Err(Error::Unsupported),
                 _ => self.push(data, byte)?,
             }
@@ -186,6 +253,26 @@ impl Lexer<'_> {
             return Err(Error::Syntax);
         }
         Ok(Token::Word(Word { start, end: self.used }))
+    }
+
+    fn redirect(&mut self, operator: u8, fd: Option<i32>) -> Result<Token, Error> {
+        use RedirectKind::*;
+        self.at += 1;
+        let kind = match (operator, self.peek()) {
+            (b'<', Some(b'<')) => return Err(Error::Unsupported),
+            (b'<', Some(b'&')) => DuplicateInput,
+            (b'<', Some(b'>')) => ReadWrite,
+            (b'>', Some(b'&')) => DuplicateOutput,
+            (b'>', Some(b'>')) => Append,
+            (b'>', Some(b'|')) => Clobber,
+            (b'<', _) => Input,
+            _ => Output,
+        };
+        if !matches!(kind, Input | Output) {
+            self.at += 1;
+        }
+        let fd = fd.unwrap_or(i32::from(operator == b'>'));
+        Ok(Token::Redirect { fd, kind })
     }
 
     fn peek(&self) -> Option<u8> {
@@ -233,12 +320,38 @@ mod tests {
 
     #[test]
     fn empty_stages_unfinished_quotes_and_unavailable_operators_are_rejected() {
-        for line in [b"|a".as_slice(), b"a|", b"a| |b", b"a<", b"<x", b"a 'b", b"a\\", b"a\0b"] {
+        for line in [b"|a".as_slice(), b"a|", b"a| |b", b"a<", b"a> |b", b"a 'b", b"a\\", b"a\0b"] {
             assert_eq!(Pipeline::parse(line, 0).err(), Some(Error::Syntax));
         }
         assert_eq!(Pipeline::parse(b"a|b|c|d|e|f|g", 0).err(), Some(Error::Limit));
         assert_eq!(Pipeline::parse(b"a||b", 0).err(), Some(Error::Unsupported));
-        assert_eq!(Pipeline::parse(b"a > b", 0).err(), Some(Error::Unsupported));
+        assert_eq!(Pipeline::parse(b"a << b", 0).err(), Some(Error::Unsupported));
+        assert_eq!(Pipeline::parse(b"a 10>file", 0).err(), Some(Error::Limit));
         assert!(Pipeline::parse(b"\t # comment", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn redirections_preserve_order_and_only_take_adjacent_unquoted_fd_prefixes() {
+        use RedirectKind::*;
+        let shorthand = |fd, kind, operand| Redirection { fd, kind, operand };
+        let p = Pipeline::parse(br#"a 2 >/tmp/first '2'>/tmp/second \2>/tmp/third 2>&1>>file|3<>in <&3 >&- >|out"#, 0).unwrap();
+        assert!(p.args(0).eq([b"a".as_slice(), b"2", b"2", b"2"]));
+        assert!(p.args(1).next().is_none());
+        assert!(p.redirections(0).eq([
+            shorthand(1, Output, b"/tmp/first".as_slice()),
+            shorthand(1, Output, b"/tmp/second"),
+            shorthand(1, Output, b"/tmp/third"),
+            shorthand(2, DuplicateOutput, b"1"),
+            shorthand(1, Append, b"file"),
+        ]));
+        assert!(p.redirections(1).eq([
+            shorthand(3, ReadWrite, b"in"),
+            shorthand(0, DuplicateInput, b"3"),
+            shorthand(1, DuplicateOutput, b"-"),
+            shorthand(1, Clobber, b"out"),
+        ]));
+        assert_eq!(descriptor_number(b"0009"), Some(9));
+        assert_eq!(descriptor_number(b"42949672960"), None);
+        assert_eq!(descriptor_number(b""), None);
     }
 }
