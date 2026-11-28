@@ -9,6 +9,7 @@ mod exec;
 mod pathname;
 mod pipe;
 mod protocol;
+pub mod stat;
 pub mod server;
 mod terminal;
 pub mod termios;
@@ -42,8 +43,8 @@ mod transport;
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
-    close, dup, dup2, dup3, execve, fcntl, fork, getpid, lseek, open, pipe, pipe2, read, tcgetattr,
-    tcsetattr, write,
+    close, dup, dup2, dup3, execve, fcntl, fork, fstat, getpid, lseek, open, pipe, pipe2, read, stat,
+    tcgetattr, tcsetattr, write,
 };
 pub const O_CLOEXEC: u32 = 0x80000;
 pub const O_CLOFORK: u32 = 0x1000000;

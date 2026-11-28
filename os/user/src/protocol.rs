@@ -35,6 +35,12 @@ pub(crate) const PIPE_READ_MORE: u32 = 19;
 pub(crate) const READ_BUFFER: u32 = 20;
 pub(crate) const FCNTL: u32 = 21;
 pub(crate) const DUP3: u32 = 22;
+// STAT_BEGIN/STAT_PATH collect a pathname. STAT_FETCH and FSTAT use the
+// kernel's write-buffer call with room for one Stat; FSTAT takes the fd in C.
+pub(crate) const STAT_BEGIN: u32 = 23;
+pub(crate) const STAT_PATH: u32 = 24;
+pub(crate) const STAT_FETCH: u32 = 25;
+pub(crate) const FSTAT: u32 = 26;
 pub(crate) const INLINE: usize = 8;
 pub(crate) const PATH_MAX: usize = 256;
 // A complete regular-file chunk may be followed by another request. Terminal

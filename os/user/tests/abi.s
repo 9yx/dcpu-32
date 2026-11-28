@@ -3,7 +3,7 @@
 .globl _start
 .type _start,@function
 _start:
-    ADDI SP, SP, -80
+    ADDI SP, SP, -192
     CALL getpid
     LI B, 1
     BNE A, B, fail
@@ -198,6 +198,25 @@ _start:
     BNE A, B, fail
     LDW A, [SP+64]
     LI B, 90
+    BNE A, B, fail
+    LA A, regular_file
+    ADDI B, SP, 80
+    CALL stat
+    BNE A, ZERO, fail
+    LDW A, [SP+112]
+    LI B, 17
+    BNE A, B, fail
+    LDW A, [SP+116]
+    BNE A, ZERO, fail
+    LDW I, [SP+88]
+    LI A, 3
+    ADDI B, SP, 80
+    CALL fstat
+    BNE A, ZERO, fail
+    LDW A, [SP+88]
+    BNE A, I, fail
+    LDW A, [SP+112]
+    LI B, 17
     BNE A, B, fail
     LI A, 3
     CALL close

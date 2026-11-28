@@ -12,10 +12,12 @@ with tempfile.TemporaryDirectory() as tmp:
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         info = tarfile.TarInfo("docs")
         info.type = tarfile.DIRTYPE
+        info.mode = 0o750
         archive.addfile(info)
         payload = b"ABCDEFGH" + b"-" * 502 + b"xyz12345Z!"
         info = tarfile.TarInfo("docs/first-note.txt")
         info.size = len(payload)
+        info.mode, info.uid, info.gid, info.mtime = 0o640, 123, 456, 4_400_000_123
         archive.addfile(info, io.BytesIO(payload))
         bulk = bytes(range(256)) * 32 + bytes(range(9))
         info = tarfile.TarInfo("bulk.bin")
@@ -34,4 +36,4 @@ with tempfile.TemporaryDirectory() as tmp:
             assert result.returncode == 0, result
             assert result.stdout == expected + b"\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("ustar open/read/lseek passed over PIO, including bulk copy, rejected ranges and shared offsets")
+print("ustar file I/O and stat/fstat passed, including a full descriptor table and 64-bit timestamps")

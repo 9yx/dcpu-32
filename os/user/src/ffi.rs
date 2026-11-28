@@ -204,6 +204,40 @@ pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
 }
 
 /// # Safety
+/// The path is a readable C string. A non-null output points to a writable Stat.
+#[no_mangle]
+pub unsafe extern "C" fn stat(path: *const core::ffi::c_char, output: *mut crate::stat::Stat) -> c_int {
+    if output.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(crate::stat);
+    match result {
+        Ok(value) => {
+            unsafe { output.write(value) };
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// A non-null output points to a writable Stat.
+#[no_mangle]
+pub unsafe extern "C" fn fstat(fd: c_int, output: *mut crate::stat::Stat) -> c_int {
+    if output.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::fstat(fd) {
+        Ok(value) => {
+            unsafe { output.write(value) };
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
 /// `attrs` points to writable, aligned storage for a `Termios`.
 #[no_mangle]
 pub unsafe extern "C" fn tcgetattr(fd: c_int, attrs: *mut crate::termios::Termios) -> c_int {

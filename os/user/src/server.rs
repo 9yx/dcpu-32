@@ -5,6 +5,7 @@ use crate::{
     pathname::Pathname,
     pipe::End,
     protocol::*,
+    stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
     EBADF, EINVAL, ENOTTY, EOVERFLOW, ESPIPE, SEEK_CUR, SEEK_END, SEEK_SET,
@@ -231,15 +232,19 @@ impl<D: BlockDevice> Request<'_, D> {
             READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
             OPEN_BEGIN => {
                 self.exec.reset();
-                self.pathname.begin(count, fd)
+                self.pathname.begin(count, fd, false)
+            }
+            STAT_BEGIN => {
+                self.exec.reset();
+                self.pathname.begin(count, crate::O_RDONLY, true)
             }
             EXEC_BEGIN => {
                 self.exec.reset();
-                self.pathname.begin(count, crate::O_RDONLY)
+                self.pathname.begin(count, crate::O_RDONLY, false)
                     .and_then(|_| self.exec.begin(fd as usize))
                     .map(|_| 0)
             }
-            op @ (OPEN_CHUNK | EXEC_PATH | EXEC_ARGS) => {
+            op @ (OPEN_CHUNK | EXEC_PATH | EXEC_ARGS | STAT_PATH) => {
                 let mut bytes = [0; INLINE];
                 bytes[..4].copy_from_slice(&lo.to_le_bytes());
                 bytes[4..].copy_from_slice(&hi.to_le_bytes());
@@ -249,6 +254,17 @@ impl<D: BlockDevice> Request<'_, D> {
                     self.chunk(caller, op, fd as usize, &bytes[..count])
                 }
             }
+            STAT_FETCH | FSTAT if hi as usize == STAT_BYTES => {
+                let metadata = if header == FSTAT {
+                    self.fstat(fd)
+                } else if self.pathname.metadata && header == STAT_FETCH {
+                    self.pathname.take(self.archive).map(|file| file.stat())
+                } else {
+                    Err(EINVAL)
+                };
+                metadata.and_then(|value| (self.copy_caller)(caller, value.bytes())).map(|()| 0)
+            }
+            STAT_FETCH | FSTAT => Err(EINVAL),
             LSEEK => {
                 let offset = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 return match self.seek(fd, offset, count as u32) {
@@ -266,7 +282,7 @@ impl<D: BlockDevice> Request<'_, D> {
             TCSETATTR => self.set_attrs(fd, count as u32, lo, hi, get),
             _ => Err(ENOSYS),
         };
-        if result.is_err() && matches!(header & 0xffff, EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | OPEN_CHUNK) {
+        if result.is_err() && matches!(header & 0xffff, EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | OPEN_CHUNK | STAT_PATH) {
             self.exec.reset();
             *self.pathname = Pathname::new();
         }
@@ -277,7 +293,9 @@ impl<D: BlockDevice> Request<'_, D> {
     }
 
     fn chunk(&mut self, caller: u32, op: u32, offset: usize, bytes: &[u8]) -> Result<u32, u32> {
-        if (op != OPEN_CHUNK) != self.exec.active() {
+        if (op == STAT_PATH) != self.pathname.metadata
+            || matches!(op, EXEC_PATH | EXEC_ARGS) != self.exec.active()
+        {
             return Err(EINVAL);
         }
         if op == EXEC_ARGS {
@@ -290,11 +308,27 @@ impl<D: BlockDevice> Request<'_, D> {
             }
             return Ok(0);
         }
-        match self.pathname.append(offset, bytes, self.archive)? {
-            Some(file) if op == EXEC_PATH => self.exec.set_file(file).map(|_| 0),
-            Some(file) => self.descriptors.open(file, self.pathname.flags, self.files),
-            None => Ok(0),
+        if !self.pathname.append(offset, bytes)? || op == STAT_PATH {
+            return Ok(0);
         }
+        let file = self.pathname.take(self.archive)?;
+        if op == EXEC_PATH {
+            self.exec.set_file(file.regular()?).map(|_| 0)
+        } else {
+            self.descriptors.open(file.regular()?, self.pathname.flags, self.files)
+        }
+    }
+
+    fn fstat(&mut self, fd: u32) -> Result<Stat, u32> {
+        Ok(match self.descriptors.get(fd)? {
+            OpenFile::Regular(index) => self.files.regular(index).file.stat(),
+            OpenFile::Pipe(index, _) => Stat::device(3, index as u64 + 1, S_IFIFO | 0o600),
+            OpenFile::Console(..) => {
+                let mut tty = Stat::device(2, 1, S_IFCHR | 0o600);
+                tty.st_rdev = 1;
+                tty
+            }
+        })
     }
 
     fn read_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {

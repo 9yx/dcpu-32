@@ -1,9 +1,9 @@
-//! Per-process pathname transfer. The last chunk consumes the
-//! request, so a retry always starts with a new pathname.
+//! Per-process pathname transfer. Lookup consumes the staged path, so a
+//! retry starts with a new pathname.
 use crate::{
     archive::{Archive, BlockDevice, File},
     protocol::PATH_MAX,
-    EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, O_CLOEXEC, O_CLOFORK, O_NONBLOCK,
+    EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, O_CLOEXEC, O_CLOFORK, O_NONBLOCK,
     O_RDONLY, O_RDWR, O_WRONLY,
 };
 
@@ -12,14 +12,15 @@ pub(crate) struct Pathname {
     size: usize,
     received: usize,
     pub(crate) flags: u32,
+    pub(crate) metadata: bool,
 }
 
 impl Pathname {
     pub(crate) const fn new() -> Self {
-        Self { data: [0; PATH_MAX - 1], size: 0, received: 0, flags: 0 }
+        Self { data: [0; PATH_MAX - 1], size: 0, received: 0, flags: 0, metadata: false }
     }
 
-    pub(crate) fn begin(&mut self, size: usize, flags: u32) -> Result<u32, u32> {
+    pub(crate) fn begin(&mut self, size: usize, flags: u32, metadata: bool) -> Result<u32, u32> {
         self.size = 0;
         self.received = 0;
         if size == 0 {
@@ -34,16 +35,12 @@ impl Pathname {
             _ => return Err(EINVAL),
         }
         self.flags = flags;
+        self.metadata = metadata;
         self.size = size;
         Ok(0)
     }
 
-    pub(crate) fn append<D: BlockDevice>(
-        &mut self,
-        offset: usize,
-        bytes: &[u8],
-        archive: &mut Archive<D>,
-    ) -> Result<Option<File>, u32> {
+    pub(crate) fn append(&mut self, offset: usize, bytes: &[u8]) -> Result<bool, u32> {
         let end = self.received + bytes.len();
         if offset != self.received || bytes.is_empty() || end > self.size || bytes.contains(&0) {
             self.size = 0;
@@ -51,11 +48,15 @@ impl Pathname {
         }
         self.data[offset..end].copy_from_slice(bytes);
         self.received = end;
-        if end != self.size {
-            return Ok(None);
+        Ok(end == self.size)
+    }
+
+    pub(crate) fn take<D: BlockDevice>(&mut self, archive: &mut Archive<D>) -> Result<File, u32> {
+        let size = core::mem::take(&mut self.size);
+        if size == 0 || self.received != size {
+            return Err(EINVAL);
         }
-        self.size = 0;
-        lookup(archive, &self.data[..end]).map(Some)
+        lookup(archive, &self.data[..size])
     }
 }
 
@@ -78,15 +79,14 @@ fn lookup<D: BlockDevice>(archive: &mut Archive<D>, path: &[u8]) -> Result<File,
         }
         normalized[size..size + part.len()].copy_from_slice(part);
         size += part.len();
-        let result = archive.lookup(&normalized[..size]);
-        if parts.peek().is_none() && path.last() != Some(&b'/') {
-            return result;
+        let entry = archive.entry(&normalized[..size])?;
+        let last = parts.peek().is_none();
+        if (!last || path.ends_with(b"/")) && !entry.is_directory() {
+            return Err(ENOTDIR);
         }
-        match result {
-            Err(EISDIR) => (),
-            Ok(_) => return Err(ENOTDIR),
-            Err(errno) => return Err(errno),
+        if last {
+            return Ok(entry);
         }
     }
-    Err(EISDIR)
+    if size == 0 { Ok(File::ROOT) } else { archive.entry(&normalized[..size]) }
 }

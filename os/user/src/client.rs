@@ -80,7 +80,7 @@ pub(crate) unsafe fn read_into(fd: i32, buffer: *mut u8, len: usize) -> Result<u
         let mut done = 0;
         loop {
             let size = (len - done).min(dcpu32_os_abi::IO_BUFFER_MAX);
-            let result = unsafe { crate::transport::read_buffer(fd, buffer.wrapping_add(done), size) };
+            let result = unsafe { crate::transport::call_buffer(READ_BUFFER, fd, buffer.wrapping_add(done), size) };
             let count = match result {
                 Ok(count) if count <= size => count,
                 Err(crate::ENOTSUP) if done == 0 => break,
@@ -200,6 +200,34 @@ pub fn open(path: &[u8], flags: u32) -> Result<i32, u32> {
     }
     call([OPEN_BEGIN | ((path.len() as u32) << 16), flags, 0, 0])?;
     chunks(OPEN_CHUNK, path).map(|fd| fd as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
+    if path.len() >= PATH_MAX {
+        return Err(crate::ENAMETOOLONG);
+    }
+    call([STAT_BEGIN | ((path.len() as u32) << 16), 0, 0, 0])?;
+    chunks(STAT_PATH, path)?;
+    stat_result(STAT_FETCH, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fstat(fd: i32) -> Result<crate::stat::Stat, u32> {
+    stat_result(FSTAT, fd)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn stat_result(operation: u32, fd: i32) -> Result<crate::stat::Stat, u32> {
+    let mut result = crate::stat::Stat::default();
+    let status = unsafe {
+        crate::transport::call_buffer(operation, fd, core::ptr::from_mut(&mut result).cast(),
+                                      crate::stat::STAT_BYTES)
+    }?;
+    if status != 0 {
+        return Err(EIO);
+    }
+    Ok(result)
 }
 
 #[cfg(target_arch = "dcpu32")]

@@ -55,6 +55,50 @@ fn check_read_larger_than_one_grant() {
     require(close(fd) == Ok(()));
 }
 
+fn check_metadata(fd: i32, path: &[u8]) {
+    use dcpu32_user::stat::{S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG};
+    use dcpu32_user::{fstat, pipe, stat, EMFILE, ENOENT};
+    let regular = stat(path).unwrap();
+    assert_eq!(fstat(fd), Ok(regular));
+    assert_eq!(regular.st_mode, S_IFREG | 0o640);
+    assert_eq!(regular.st_size, 520);
+    assert_eq!(regular.st_blocks, 2);
+    assert_eq!((regular.st_uid, regular.st_gid), (123, 456));
+    assert_eq!(regular.st_mtim.tv_sec, 4_400_000_123);
+    assert_eq!(regular.st_mtim.tv_nsec, 0);
+    assert_eq!(stat(b"").unwrap_err(), ENOENT);
+    assert_eq!(stat(b"/docs/missing").unwrap_err(), ENOENT);
+    assert_eq!(stat(b"/docs/first-note.txt/").unwrap_err(), 20);
+    let root = stat(b"/").unwrap();
+    assert_eq!(stat(b"/docs/.."), Ok(root));
+    assert_eq!(root.st_mode & S_IFMT, S_IFDIR);
+    let directory = stat(b"/docs/").unwrap();
+    assert_eq!(stat(b"/docs/."), Ok(directory));
+    assert_eq!(directory.st_mode, S_IFDIR | 0o750);
+    assert_ne!(directory.st_ino, root.st_ino);
+    assert_ne!(directory.st_ino, regular.st_ino);
+    assert_eq!(fstat(0).unwrap().st_mode & S_IFMT, S_IFCHR);
+    let (input, output) = pipe().unwrap();
+    let fifo = fstat(input).unwrap();
+    assert_eq!(fifo.st_mode & S_IFMT, S_IFIFO);
+    assert_eq!(fstat(output), Ok(fifo));
+    close(input).unwrap();
+    close(output).unwrap();
+
+    let mut aliases = [0; 28];
+    for alias in &mut aliases {
+        *alias = dup(fd).unwrap();
+    }
+    assert_eq!(open(path, O_RDONLY), Err(EMFILE));
+    assert_eq!(stat(path), Ok(regular));
+    assert_eq!(fstat(aliases[0]), Ok(regular));
+    for alias in aliases {
+        close(alias).unwrap();
+    }
+    assert_eq!(fstat(-1), Err(EBADF));
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(0));
+}
+
 fn run() -> i32 {
     const PATH: &[u8] = b"/docs//./first-note.txt";
     const ENOENT: u32 = 2;
@@ -72,6 +116,7 @@ fn run() -> i32 {
         Err(EIO) => return i32::from(write(1, b"volume error\n") != Ok(13)),
         Err(_) => return 1,
     };
+    check_metadata(first, PATH);
     require(open(PATH, O_WRONLY) == Err(EROFS));
     require(open(b"/docs/missing", O_RDONLY) == Err(ENOENT));
     require(open(b"/docs/../docs/first-note.txt/extra", O_RDONLY) == Err(ENOTDIR));

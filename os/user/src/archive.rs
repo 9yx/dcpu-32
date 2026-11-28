@@ -2,7 +2,7 @@
 //!
 //! Directory entries are used during lookup. Opening one yields `EISDIR`.
 //! Links and special files yield `ENOTSUP` when requested by name.
-use crate::{EIO, EISDIR, ENOENT, ENOTSUP};
+use crate::{stat::{Stat, Timespec, S_IFDIR, S_IFMT, S_IFREG}, EIO, EISDIR, ENOENT, ENOTSUP};
 
 const SECTOR: usize = 512;
 const NAME_MAX: usize = 100;
@@ -37,12 +37,47 @@ impl BlockDevice for NoDisk {
     }
 }
 
-/// An open regular file inside the archive.
+/// A directory or regular file inside the archive.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct File {
     start: u32,
     pub(crate) size: u64,
-    pub(crate) executable: bool,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: i64,
+}
+
+impl File {
+    pub(crate) const ROOT: Self = Self {
+        start: 0, size: 0, mode: S_IFDIR | 0o555, uid: 0, gid: 0, mtime: 0,
+    };
+
+    pub(crate) fn is_directory(self) -> bool {
+        self.mode & S_IFMT == S_IFDIR
+    }
+
+    pub(crate) fn regular(self) -> Result<Self, u32> {
+        if self.is_directory() { Err(EISDIR) } else { Ok(self) }
+    }
+
+    pub(crate) fn executable(self) -> bool {
+        !self.is_directory() && self.mode & 0o111 != 0
+    }
+
+    pub(crate) fn stat(self) -> Stat {
+        let mut result = Stat::device(1, u64::from(self.start) + 1, self.mode);
+        let time = Timespec::seconds(self.mtime);
+        result.st_uid = self.uid;
+        result.st_gid = self.gid;
+        result.st_size = self.size as i64;
+        result.st_blksize = SECTOR as i32;
+        result.st_blocks = self.size.div_ceil(SECTOR as u64) as i64;
+        result.st_atim = time;
+        result.st_mtim = time;
+        result.st_ctim = time;
+        result
+    }
 }
 
 /// Read-only view of a ustar archive.
@@ -62,7 +97,12 @@ impl<D: BlockDevice> Archive<D> {
     }
 
     /// Finds a regular file by its exact flat path.
+    #[cfg(test)]
     pub(crate) fn lookup(&mut self, path: &[u8]) -> Result<File, u32> {
+        self.entry(path)?.regular()
+    }
+
+    pub(crate) fn entry(&mut self, path: &[u8]) -> Result<File, u32> {
         let mut lba = 0u32;
         let capacity = self.device.capacity();
         while lba < capacity {
@@ -76,15 +116,18 @@ impl<D: BlockDevice> Archive<D> {
                 return Err(EIO);
             }
             if entry.matches(path) {
-                return match entry.typeflag {
-                    TYPE_DIRECTORY => Err(EISDIR),
-                    TYPE_REGULAR | TYPE_REGULAR_OLD => Ok(File {
-                        start: lba + 1,
-                        size: entry.size,
-                        executable: entry.executable,
-                    }),
-                    _ => Err(ENOTSUP),
+                let (kind, size) = match entry.typeflag {
+                    TYPE_DIRECTORY => (S_IFDIR, 0),
+                    TYPE_REGULAR | TYPE_REGULAR_OLD => (S_IFREG, entry.size),
+                    _ => return Err(ENOTSUP),
                 };
+                return Ok(File {
+                    start: lba + 1, size,
+                    mode: kind | entry.mode,
+                    uid: optional_octal(&header[108..116])? as u32,
+                    gid: optional_octal(&header[116..124])? as u32,
+                    mtime: optional_octal(&header[136..148])? as i64,
+                });
             }
             lba = next;
         }
@@ -129,7 +172,7 @@ struct Header {
     prefix: [u8; PREFIX_MAX],
     size: u64,
     typeflag: u8,
-    executable: bool,
+    mode: u32,
 }
 
 impl Header {
@@ -149,7 +192,7 @@ impl Header {
             prefix,
             size: parse_octal(&block[SIZE_OFFSET..SIZE_OFFSET + SIZE_LEN])?,
             typeflag: block[TYPE_OFFSET],
-            executable: parse_octal(&block[100..108])? & 0o111 != 0,
+            mode: parse_octal(&block[100..108])? as u32 & 0o7777,
         })
     }
 
@@ -189,6 +232,10 @@ fn archive_path(mut path: &[u8]) -> &[u8] {
 fn trim_nul(field: &[u8]) -> &[u8] {
     let end = field.iter().position(|&byte| byte == 0).unwrap_or(field.len());
     &field[..end]
+}
+
+fn optional_octal(field: &[u8]) -> Result<u64, u32> {
+    if field.iter().all(|&byte| byte == 0 || byte == b' ') { Ok(0) } else { parse_octal(field) }
 }
 
 fn checksum_matches(block: &[u8; SECTOR]) -> bool {

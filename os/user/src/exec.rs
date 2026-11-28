@@ -77,7 +77,7 @@ impl ExecTransfer {
     }
 
     pub(crate) fn set_file(&mut self, file: File) -> Result<(), u32> {
-        if !file.executable {
+        if !file.executable() {
             return Err(EACCES);
         }
         if file.size > EXEC_IMAGE_MAX as u64 {

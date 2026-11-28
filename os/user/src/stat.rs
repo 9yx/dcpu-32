@@ -1,0 +1,70 @@
+//! Metadata returned by the POSIX service. The wire and DCPU-32 C layouts
+//! coincide. Explicit reserved fields keep every byte initialized.
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFIFO: u32 = 0o010000;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Timespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i32,
+    reserved: i32,
+}
+
+impl Timespec {
+    pub(crate) fn seconds(value: i64) -> Self {
+        Self {
+            tv_sec: value,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Stat {
+    pub st_dev: u32,
+    pub st_mode: u32,
+    pub st_ino: u64,
+    pub st_nlink: u32,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    pub st_rdev: u32,
+    pub st_size: i64,
+    pub st_blksize: i32,
+    reserved: u32,
+    pub st_blocks: i64,
+    pub st_atim: Timespec,
+    pub st_mtim: Timespec,
+    pub st_ctim: Timespec,
+}
+
+pub(crate) const STAT_BYTES: usize = 104;
+const _: () = {
+    assert!(core::mem::size_of::<Timespec>() == 16);
+    assert!(core::mem::size_of::<Stat>() == STAT_BYTES);
+    assert!(core::mem::offset_of!(Stat, st_ino) == 8);
+    assert!(core::mem::offset_of!(Stat, st_size) == 32);
+    assert!(core::mem::offset_of!(Stat, st_mtim) == 72);
+};
+
+impl Stat {
+    pub(crate) fn device(dev: u32, ino: u64, mode: u32) -> Self {
+        Self {
+            st_dev: dev,
+            st_ino: ino,
+            st_mode: mode,
+            st_nlink: 1,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // All fields, including the reserved words, are initialized. These
+        // layouts have no implicit padding.
+        unsafe { core::slice::from_raw_parts(core::ptr::from_ref(self).cast(), STAT_BYTES) }
+    }
+}
