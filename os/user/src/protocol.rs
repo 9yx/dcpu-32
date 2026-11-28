@@ -78,6 +78,19 @@ pub(crate) const LINKAT: u32 = 47;
 // second header word. READLINKAT_FETCH uses a staged path and output grant.
 pub(crate) const SYMLINKAT: u32 = 48;
 pub(crate) const READLINKAT_FETCH: u32 = 49;
+// Identity calls address the authenticated caller. Setters and UMASK take
+// one word in C. CHMODAT uses the *at input grant with mode and flags.
+pub(crate) const GETUID: u32 = 50;
+pub(crate) const GETEUID: u32 = 51;
+pub(crate) const GETGID: u32 = 52;
+pub(crate) const GETEGID: u32 = 53;
+pub(crate) const SETUID: u32 = 54;
+pub(crate) const SETEUID: u32 = 55;
+pub(crate) const SETGID: u32 = 56;
+pub(crate) const SETEGID: u32 = 57;
+pub(crate) const UMASK: u32 = 58;
+pub(crate) const CHMODAT: u32 = 59;
+pub(crate) const FCHMOD: u32 = 60;
 pub(crate) const AT_PATH_HEADER: usize = 8;
 pub(crate) const AT_PAIR_HEADER: usize = 12;
 pub(crate) const INLINE: usize = 8;

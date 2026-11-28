@@ -18,6 +18,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for name, data, mode in (
             ("programs/target-program", program, 0o755),
             ("noexec", program, 0o644),
+            ("owner-exec", program, 0o700),
             ("malformed", b"not a valid binary", 0o755),
             ("exec-data", b"ABCD", 0o644),
         ):
@@ -36,4 +37,4 @@ with tempfile.TemporaryDirectory() as tmp:
                                  b"exec preserved PID and file state\n"
                                  b"console: stopped\n"), result
         assert b"Halted " in result.stderr, result
-print("execve passed with argv/envp, preserved PID, cwd, offsets and pipe, CLOEXEC and failed load rollback")
+print("execve passed with argv/envp, credentials, PID, cwd, descriptors, CLOEXEC and failed load rollback")

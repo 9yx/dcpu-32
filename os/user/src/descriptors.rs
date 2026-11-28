@@ -3,7 +3,7 @@ use crate::{
     pipe::{End, Pipes},
     EBADF, EINVAL, EMFILE, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
-    O_NONBLOCK, O_RDONLY, O_WRONLY,
+    O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
 };
 use dcpu32_os_abi::MAX_TASKS;
 
@@ -23,6 +23,16 @@ pub(crate) struct FileDescription {
     pub(crate) flags: u32,
     nonblocking: bool,
     refs: usize,
+}
+
+impl FileDescription {
+    pub(crate) fn can_read(&self) -> bool {
+        matches!(self.flags & O_ACCMODE, O_RDONLY | O_RDWR)
+    }
+
+    pub(crate) fn can_write(&self) -> bool {
+        matches!(self.flags & O_ACCMODE, O_WRONLY | O_RDWR)
+    }
 }
 
 /// One open file description per open, shared by dup and fork. At most one

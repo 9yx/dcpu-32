@@ -70,6 +70,17 @@ int check_symlink(int dir, struct stat *info, char *buf, size_t len) {
            readlinkat(dir, "link", buf, len) > 0 &&
            openat(dir, "link", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP;
 }
+int check_identity(int dir, uid_t uid, gid_t gid) {
+    mode_t mask = umask(0027);
+    return fchmod(dir, 0750) == 0 &&
+           fchmodat(dir, "file", 0640, 0) == 0 &&
+           chmod("/tmp/file", mask) == 0 &&
+           setgid(gid) == 0 && setegid(gid) == 0 &&
+           setuid(uid) == 0 && seteuid(uid) == 0 &&
+           getgid() == gid && getegid() == gid &&
+           getuid() == uid && geteuid() == uid &&
+           open("/tmp", O_SEARCH) >= 0;
+}
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");

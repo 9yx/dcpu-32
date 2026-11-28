@@ -2,6 +2,7 @@
 //!
 //! Hard links and special files yield `ENOTSUP` when requested by name.
 use crate::{
+    credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
     stat::{Stat, Timespec, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
     EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTSUP,
@@ -48,19 +49,17 @@ impl BlockDevice for NoDisk {
 pub(crate) struct File {
     start: u32,
     pub(crate) size: u64,
-    mode: u32,
-    uid: u32,
-    gid: u32,
+    pub(crate) access: FileAccess,
     mtime: i64,
 }
 
 impl File {
     pub(crate) const ROOT: Self = Self {
-        start: 0, size: 0, mode: S_IFDIR | 0o555, uid: 0, gid: 0, mtime: 0,
+        start: 0, size: 0, access: FileAccess::root(S_IFDIR | 0o555), mtime: 0,
     };
 
     pub(crate) fn is_directory(self) -> bool {
-        self.mode & S_IFMT == S_IFDIR
+        self.access.mode & S_IFMT == S_IFDIR
     }
 
     pub(crate) fn is_root(self) -> bool {
@@ -68,7 +67,7 @@ impl File {
     }
 
     pub(crate) fn is_symlink(self) -> bool {
-        self.mode & S_IFMT == S_IFLNK
+        self.access.mode & S_IFMT == S_IFLNK
     }
 
     pub(crate) fn regular(self) -> Result<Self, u32> {
@@ -82,10 +81,10 @@ impl File {
     }
 
     pub(crate) fn stat(self) -> Stat {
-        let mut result = Stat::device(1, self.inode(), self.mode);
+        let mut result = Stat::device(1, self.inode(), self.access.mode);
         let time = Timespec::seconds(self.mtime);
-        result.st_uid = self.uid;
-        result.st_gid = self.gid;
+        result.st_uid = self.access.uid;
+        result.st_gid = self.access.gid;
         result.st_size = self.size as i64;
         result.st_blksize = SECTOR as i32;
         if !self.is_symlink() {
@@ -146,9 +145,11 @@ impl<D: BlockDevice> Archive<D> {
                 };
                 return Ok(File {
                     start: lba + 1, size,
-                    mode: kind | entry.mode,
-                    uid: optional_octal(&header[108..116])? as u32,
-                    gid: optional_octal(&header[116..124])? as u32,
+                    access: FileAccess {
+                        mode: kind | entry.mode,
+                        uid: optional_octal(&header[108..116])? as u32,
+                        gid: optional_octal(&header[116..124])? as u32,
+                    },
                     mtime: optional_octal(&header[136..148])? as i64,
                 });
             }

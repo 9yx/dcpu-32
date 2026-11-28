@@ -87,6 +87,80 @@ pub extern "C" fn getpid() -> c_int {
     }
 }
 
+fn id_result(result: Result<u32, u32>) -> u32 {
+    result.unwrap_or_else(|errno| failure(errno as c_int) as u32)
+}
+
+fn status_result(result: Result<(), u32>) -> c_int {
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+#[no_mangle]
+pub extern "C" fn getuid() -> u32 {
+    id_result(crate::getuid())
+}
+
+#[no_mangle]
+pub extern "C" fn geteuid() -> u32 {
+    id_result(crate::geteuid())
+}
+
+#[no_mangle]
+pub extern "C" fn getgid() -> u32 {
+    id_result(crate::getgid())
+}
+
+#[no_mangle]
+pub extern "C" fn getegid() -> u32 {
+    id_result(crate::getegid())
+}
+
+#[no_mangle]
+pub extern "C" fn setuid(uid: u32) -> c_int {
+    status_result(crate::setuid(uid))
+}
+
+#[no_mangle]
+pub extern "C" fn seteuid(uid: u32) -> c_int {
+    status_result(crate::seteuid(uid))
+}
+
+#[no_mangle]
+pub extern "C" fn setgid(gid: u32) -> c_int {
+    status_result(crate::setgid(gid))
+}
+
+#[no_mangle]
+pub extern "C" fn setegid(gid: u32) -> c_int {
+    status_result(crate::setegid(gid))
+}
+
+#[no_mangle]
+pub extern "C" fn umask(mask: u32) -> u32 {
+    id_result(crate::umask(mask))
+}
+
+#[no_mangle]
+pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
+    status_result(crate::fchmod(fd, mode))
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
+    unsafe { fchmodat(crate::AT_FDCWD, path, mode, 0) }
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn fchmodat(dirfd: c_int, path: *const c_char, mode: u32, flags: c_int) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::fchmodat(dirfd, path, mode, flags as u32));
+    status_result(result)
+}
+
 #[no_mangle]
 pub extern "C" fn close(fd: c_int) -> c_int {
     match crate::close(fd) {

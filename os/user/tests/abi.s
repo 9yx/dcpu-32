@@ -7,6 +7,26 @@ _start:
     CALL getpid
     LI B, 1
     BNE A, B, fail
+    CALL getuid
+    BNE A, ZERO, fail
+    CALL getegid
+    BNE A, ZERO, fail
+    LI A, 1042
+    CALL seteuid
+    BNE A, ZERO, fail
+    CALL geteuid
+    LI B, 1042
+    BNE A, B, fail
+    SET A, ZERO
+    CALL seteuid
+    BNE A, ZERO, fail
+    LI A, 0x3f ; 077
+    CALL umask
+    BNE A, ZERO, fail
+    SET A, ZERO
+    CALL umask
+    LI B, 0x3f
+    BNE A, B, fail
     ; Independently call fork/waitpid using C ABI registers and stack storage.
     CALL fork
     BEQ A, ZERO, child
@@ -365,6 +385,19 @@ _start:
     BNE A, ZERO, fail
     LDW A, [SP+84]
     LI B, 0x8188 ; S_IFREG | 0610
+    BNE A, B, fail
+    LI A, 3
+    LA B, relative_file
+    LI C, 0x1a0 ; 0640
+    SET X, ZERO
+    CALL fchmodat
+    BNE A, ZERO, fail
+    LI A, 4
+    ADDI B, SP, 80
+    CALL fstat
+    BNE A, ZERO, fail
+    LDW A, [SP+84]
+    LI B, 0x81a0 ; S_IFREG | 0640
     BNE A, B, fail
     LI A, 3
     LA B, relative_file

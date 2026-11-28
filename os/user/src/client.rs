@@ -190,6 +190,66 @@ pub fn getpid() -> Result<u32, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn getuid() -> Result<u32, u32> {
+    call([GETUID, 0, 0, 0])
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn geteuid() -> Result<u32, u32> {
+    call([GETEUID, 0, 0, 0])
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn getgid() -> Result<u32, u32> {
+    call([GETGID, 0, 0, 0])
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn getegid() -> Result<u32, u32> {
+    call([GETEGID, 0, 0, 0])
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn setuid(uid: u32) -> Result<(), u32> {
+    call([SETUID, uid, 0, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn seteuid(uid: u32) -> Result<(), u32> {
+    call([SETEUID, uid, 0, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn setgid(gid: u32) -> Result<(), u32> {
+    call([SETGID, gid, 0, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn setegid(gid: u32) -> Result<(), u32> {
+    call([SETEGID, gid, 0, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn umask(mask: u32) -> Result<u32, u32> {
+    call([UMASK, mask, 0, 0])
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn chmod(path: &[u8], mode: u32) -> Result<(), u32> {
+    fchmodat(crate::AT_FDCWD, path, mode, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fchmod(fd: i32, mode: u32) -> Result<(), u32> {
+    call([FCHMOD, fd as u32, mode, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fchmodat(dirfd: i32, path: &[u8], mode: u32, flags: u32) -> Result<(), u32> {
+    path_at(CHMODAT, dirfd, path, mode, flags).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn close(fd: i32) -> Result<(), u32> {
     call([CLOSE, fd as u32, 0, 0]).map(|_| ())
 }

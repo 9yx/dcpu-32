@@ -1,33 +1,45 @@
 //! Per-process pathname transfer. Lookup consumes the staged path, so a
 //! retry starts with a new pathname.
 use crate::{
-    archive::{BlockDevice, MEMBER_PATH_MAX},
+    archive::{BlockDevice, File, MEMBER_PATH_MAX},
+    credentials::{Credentials, EXECUTE},
     filesystem::{FileSystem, Node},
     protocol::PATH_MAX,
     tmpfs::TmpNode,
     EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
-    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_TRUNC,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SEARCH, O_TRUNC, O_WRONLY,
 };
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkingDirectory {
-    Archive(AbsolutePath),
+    Archive(File, AbsolutePath),
     Temporary(TmpNode),
 }
 
 impl WorkingDirectory {
-    pub(crate) const ROOT: Self = Self::Archive(AbsolutePath::ROOT);
+    pub(crate) const ROOT: Self = Self::Archive(File::ROOT, AbsolutePath::ROOT);
 
     pub(crate) fn at(node: Node, path: AbsolutePath) -> Self {
         match node {
-            Node::Archive(_) => Self::Archive(path),
+            Node::Archive(file) => Self::Archive(file, path),
             Node::Tmp(node) => Self::Temporary(node),
         }
     }
 
-    pub(crate) fn absolute<D: BlockDevice>(self, fs: &mut FileSystem<'_, D>) -> Result<AbsolutePath, u32> {
-        match self {
-            Self::Archive(path) => Ok(path),
+    pub(crate) fn node(&self) -> Node {
+        match *self {
+            Self::Archive(file, _) => Node::Archive(file),
+            Self::Temporary(node) => Node::Tmp(node),
+        }
+    }
+
+    pub(crate) fn relative(&self) -> SearchBase {
+        SearchBase { directory: *self, search_authorized: false }
+    }
+
+    pub(crate) fn absolute<D: BlockDevice>(&self, fs: &mut FileSystem<'_, D>) -> Result<AbsolutePath, u32> {
+        match *self {
+            Self::Archive(_, path) => Ok(path),
             Self::Temporary(node) => {
                 let mut output = [0; MEMBER_PATH_MAX];
                 fs.directory_path(Node::Tmp(node), &mut output).map(AbsolutePath::from_member)
@@ -37,10 +49,15 @@ impl WorkingDirectory {
 
     pub(crate) fn tmp_pin(self) -> u32 {
         match self {
-            Self::Archive(_) => 0,
+            Self::Archive(..) => 0,
             Self::Temporary(node) => node.pin(),
         }
     }
+}
+
+pub(crate) struct SearchBase {
+    pub(crate) directory: WorkingDirectory,
+    pub(crate) search_authorized: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -143,13 +160,14 @@ impl Pathname {
     }
 
     pub(crate) fn take<D: BlockDevice>(
-        &mut self, cwd: &WorkingDirectory, fs: &mut FileSystem<'_, D>, final_link: FinalLink,
+        &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
+        final_link: FinalLink,
     ) -> Result<Resolved, u32> {
         let size = core::mem::take(&mut self.size);
         if size == 0 || self.received != size {
             return Err(EINVAL);
         }
-        lookup(fs, cwd, &self.data[..size], final_link)
+        lookup(fs, base, credentials, &self.data[..size], final_link)
     }
 
     pub(crate) fn ends_in_dot(&self) -> bool {
@@ -167,7 +185,7 @@ impl Pathname {
 pub(crate) fn validate_open_flags(flags: u32) -> Result<(), u32> {
     let allowed = O_ACCMODE | O_APPEND | O_CLOEXEC | O_CLOFORK | O_CREAT
         | O_DIRECTORY | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_TRUNC;
-    if flags & !allowed != 0 || flags & O_ACCMODE == O_ACCMODE {
+    if flags & !allowed != 0 || !matches!(flags & O_ACCMODE, O_RDONLY | O_WRONLY | O_RDWR | O_SEARCH) {
         return Err(EINVAL);
     }
     Ok(())
@@ -204,27 +222,32 @@ pub(crate) struct Resolved {
     pub(crate) path: AbsolutePath,
     pub(crate) node: Option<Node>,
     pub(crate) directory: bool,
+    pub(crate) parent: Node,
 }
 
 impl Resolved {
-    pub(crate) fn existing(self) -> Result<(Node, AbsolutePath), u32> {
+    pub(crate) fn existing(&self) -> Result<Node, u32> {
         let node = self.node.ok_or(ENOENT)?;
         if self.directory && !node.is_directory() {
             return Err(ENOTDIR);
         }
-        Ok((node, self.path))
+        Ok(node)
     }
 }
 
 const SYMLOOP_MAX: usize = 40;
 
 pub(crate) fn lookup<D: BlockDevice>(
-    fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, path: &[u8], final_link: FinalLink,
+    fs: &mut FileSystem<'_, D>, base: &SearchBase, credentials: &Credentials,
+    path: &[u8], final_link: FinalLink,
 ) -> Result<Resolved, u32> {
     if path.is_empty() {
         return Err(ENOENT);
     }
-    let mut normalized = if path.starts_with(b"/") { AbsolutePath::ROOT } else { cwd.absolute(fs)? };
+    let absolute = path.starts_with(b"/");
+    let mut normalized = if absolute { AbsolutePath::ROOT } else { base.directory.absolute(fs)? };
+    let mut enclosing = Some(if absolute { Node::Archive(File::ROOT) } else { base.directory.node() });
+    let mut search_authorized = !absolute && base.search_authorized;
     let mut expanded = [0; PATH_MAX - 1];
     let mut expanded_len = 0;
     let mut followed = 0;
@@ -234,10 +257,17 @@ pub(crate) fn lookup<D: BlockDevice>(
         while start < input.len() && input[start] == b'/' {
             start += 1;
         }
+        let parent = match enclosing {
+            Some(node) => node,
+            None => fs.entry(normalized.member())?,
+        };
         if start == input.len() {
             return Ok(Resolved {
-                node: Some(fs.entry(normalized.member())?), path: normalized, directory: true,
+                node: Some(parent), path: normalized, directory: true, parent,
             });
+        }
+        if !search_authorized && !credentials.privileged() {
+            fs.require_access(credentials, parent, EXECUTE)?;
         }
         let mut end = start;
         while end < input.len() && input[end] != b'/' {
@@ -253,6 +283,8 @@ pub(crate) fn lookup<D: BlockDevice>(
             b"." => continue,
             b".." => {
                 normalized.parent();
+                enclosing = None;
+                search_authorized = false;
                 continue;
             }
             _ => (),
@@ -263,7 +295,7 @@ pub(crate) fn lookup<D: BlockDevice>(
         let node = match fs.entry(normalized.member()) {
             Ok(node) => node,
             Err(ENOENT) if last => {
-                return Ok(Resolved { node: None, path: normalized, directory: trailing });
+                return Ok(Resolved { node: None, path: normalized, directory: trailing, parent });
             }
             Err(errno) => return Err(errno),
         };
@@ -298,13 +330,19 @@ pub(crate) fn lookup<D: BlockDevice>(
             start = 0;
             if target.starts_with(b"/") {
                 normalized = AbsolutePath::ROOT;
+                enclosing = Some(Node::Archive(File::ROOT));
+                search_authorized = false;
             } else {
                 normalized.parent();
+                enclosing = Some(parent);
             }
         } else if last {
-            return Ok(Resolved { node: Some(node), path: normalized, directory: trailing });
+            return Ok(Resolved { node: Some(node), path: normalized, directory: trailing, parent });
         } else if !node.is_directory() {
             return Err(ENOTDIR);
+        } else {
+            enclosing = Some(node);
+            search_authorized = false;
         }
     }
 }

@@ -31,6 +31,7 @@ struct stat {
 #define S_IFDIR 0040000
 #define S_IFCHR 0020000
 #define S_IFIFO 0010000
+#define S_ISVTX 0001000
 #define S_ISREG(m) (((m) & S_IFMT) == S_IFREG)
 #define S_ISLNK(m) (((m) & S_IFMT) == S_IFLNK)
 #define S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)
@@ -56,6 +57,10 @@ int fstat(int fd, struct stat *output);
 int mkdir(const char *path, mode_t mode);
 int mkdirat(int dirfd, const char *path, mode_t mode);
 int fstatat(int dirfd, const char *path, struct stat *output, int flags);
+mode_t umask(mode_t mask);
+int chmod(const char *path, mode_t mode);
+int fchmod(int fd, mode_t mode);
+int fchmodat(int dirfd, const char *path, mode_t mode, int flags);
 #ifdef __cplusplus
 }
 #endif

@@ -1,10 +1,11 @@
 use crate::{
     archive::{BlockDevice, NoDisk, MEMBER_PATH_MAX},
+    credentials::{Credentials, EXECUTE},
     descriptors::{Descriptors, FileDescription, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE},
     exec::ExecTransfer,
     filesystem::{FileSystem, Node},
-    pathname::{self, AbsolutePath, FinalLink, Pathname, WorkingDirectory},
+    pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
     pipe::End,
     protocol::*,
     stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
@@ -12,7 +13,7 @@ use crate::{
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
     AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
     ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, ERANGE, ESPIPE,
-    O_ACCMODE, O_CREAT, O_RDONLY, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
+    O_ACCMODE, O_CREAT, O_RDONLY, O_SEARCH, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 
@@ -25,6 +26,7 @@ struct ProcessFiles {
     pid: u32,
     descriptors: Descriptors,
     cwd: WorkingDirectory,
+    credentials: Credentials,
     pathname: Pathname,
     exec: ExecTransfer,
     pipe: PipeState,
@@ -36,6 +38,7 @@ impl ProcessFiles {
             pid: 0,
             descriptors: Descriptors::new(),
             cwd: WorkingDirectory::ROOT,
+            credentials: Credentials::BOOT,
             pathname: Pathname::new(),
             exec: ExecTransfer::new(),
             pipe: PipeState::new(),
@@ -153,6 +156,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             files: &mut self.files,
             descriptors: &mut process.descriptors,
             cwd: &mut process.cwd,
+            credentials: &mut process.credentials,
             pathname: &mut process.pathname,
             exec: &mut process.exec,
             process_pins,
@@ -207,11 +211,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let descriptors = self.processes[parent].descriptors.inherited(&mut self.files);
         let cwd = self.processes[parent].cwd;
+        let credentials = self.processes[parent].credentials;
         let old = &mut self.processes[slot];
         old.descriptors.close_all(&mut self.files);
         old.pid = child;
         old.descriptors = descriptors;
         old.cwd = cwd;
+        old.credentials = credentials;
         old.pathname = Pathname::new();
         old.exec.reset();
         old.pipe.reset();
@@ -224,6 +230,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     files: &'a mut OpenFiles,
     descriptors: &'a mut Descriptors,
     cwd: &'a mut WorkingDirectory,
+    credentials: &'a mut Credentials,
     pathname: &'a mut Pathname,
     exec: &'a mut ExecTransfer,
     process_pins: u32,
@@ -264,6 +271,17 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 }
             }),
             GETPID => Ok(caller),
+            GETUID => Ok(self.credentials.user.real),
+            GETEUID => Ok(self.credentials.user.effective),
+            GETGID => Ok(self.credentials.group.real),
+            GETEGID => Ok(self.credentials.group.effective),
+            op @ (SETUID | SETEUID) if header == op => {
+                self.credentials.set_user(fd, op == SETEUID).map(|()| 0)
+            }
+            op @ (SETGID | SETEGID) if header == op => {
+                self.credentials.set_group(fd, op == SETEGID).map(|()| 0)
+            }
+            UMASK if header == UMASK => Ok(core::mem::replace(&mut self.credentials.mask, fd & 0o777)),
             CLOSE => self.descriptors.close(fd, self.files),
             DUP => self.descriptors.dup(fd, self.files),
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
@@ -272,7 +290,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             READ => return self.read(fd, count, put, get),
             READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
             WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => self.write_buffer(caller, fd, hi as usize),
-            op @ (OPENAT | MKDIRAT | UNLINKAT) if header == op => {
+            op @ (OPENAT | MKDIRAT | UNLINKAT | CHMODAT) if header == op => {
                 self.operate_at(caller, op, fd as i32, hi as usize)
             }
             op @ (RENAME | LINK | RENAMEAT | LINKAT | SYMLINKAT) if header == op => {
@@ -325,6 +343,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
             FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
+            FCHMOD if header == FCHMOD => self.fchmod(fd, lo).map(|()| 0),
             FTRUNCATE if header == FTRUNCATE => {
                 let length = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 self.ftruncate(fd, length).map(|()| 0)
@@ -361,11 +380,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn chunk(&mut self, caller: u32, op: u32, offset: usize, bytes: &[u8]) -> Result<u32, u32> {
         if op == EXEC_ARGS {
-            let prepared = self.exec.append(offset, bytes, self.fs, self.scratch, |elf, args| {
+            let prepared = self.exec.append(offset, bytes, self.fs, self.credentials, self.scratch, |elf, args| {
                 (self.exec_caller)(caller, elf, args)
             })?;
             if prepared {
                 self.descriptors.close_on_exec(self.files);
+                self.credentials.after_exec();
                 self.exec.reset();
             }
             return Ok(0);
@@ -380,16 +400,18 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let flags = self.pathname.flags;
             let mode = self.pathname.mode;
             return self.descriptors.open(flags, self.files, |files| {
-                let found = self.pathname.take(self.cwd, self.fs, FinalLink::for_open(flags))?;
-                self.fs.open(found.path.member(), found.node, found.directory, flags, mode, || {
+                let found = self.pathname.take(
+                    &self.cwd.relative(), self.fs, self.credentials, FinalLink::for_open(flags),
+                )?;
+                self.fs.open(found, self.credentials, flags, mode, || {
                     files.tmp_pins() | self.process_pins
                 })
             });
         }
         if op == MKDIR_PATH {
             let mode = self.pathname.mode;
-            let found = self.pathname.take(self.cwd, self.fs, FinalLink::Entry)?;
-            self.fs.mkdir(found.path.member(), found.node, mode, || {
+            let found = self.pathname.take(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Entry)?;
+            self.fs.mkdir(found, self.credentials, mode, || {
                 self.files.tmp_pins() | self.process_pins
             })?;
             return Ok(0);
@@ -398,15 +420,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         let final_link = if matches!(op, UNLINK_PATH | RMDIR_PATH) { FinalLink::Entry } else { FinalLink::Follow };
-        let (file, path) = self.pathname.take(self.cwd, self.fs, final_link)?.existing()?;
+        let found = self.pathname.take(&self.cwd.relative(), self.fs, self.credentials, final_link)?;
         match op {
-            EXEC_PATH => self.exec.set_file(file, self.fs).map(|_| 0),
-            CHDIR_PATH if file.is_directory() => {
-                *self.cwd = WorkingDirectory::at(file, path);
+            EXEC_PATH => self.exec.set_file(found.existing()?, self.fs, self.credentials).map(|_| 0),
+            CHDIR_PATH => {
+                let file = found.existing()?;
+                if !file.is_directory() {
+                    return Err(ENOTDIR);
+                }
+                self.fs.require_access(self.credentials, file, EXECUTE)?;
+                *self.cwd = WorkingDirectory::at(file, found.path);
                 Ok(0)
             }
-            CHDIR_PATH => Err(ENOTDIR),
-            UNLINK_PATH | RMDIR_PATH => self.fs.remove(file, path.member(), op == RMDIR_PATH).map(|()| 0),
+            UNLINK_PATH | RMDIR_PATH => self.fs.remove(found, self.credentials, op == RMDIR_PATH).map(|()| 0),
             _ => Err(EINVAL),
         }
     }
@@ -444,7 +470,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 return Err(errno);
             }
         };
-        self.pathname.take(&base, self.fs, final_link)?.existing().map(|(file, _)| file)
+        self.pathname.take(&base, self.fs, self.credentials, final_link)?.existing()
     }
 
     fn operate_at(&mut self, caller: u32, op: u32, dirfd: i32, total: usize) -> Result<u32, u32> {
@@ -460,7 +486,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let first = u32::from_le_bytes(input[..4].try_into().unwrap());
         let second = u32::from_le_bytes(input[4..AT_PATH_HEADER].try_into().unwrap());
         let path = &input[AT_PATH_HEADER..];
-        if path.contains(&0) || (op != OPENAT && second != 0) {
+        if path.contains(&0) || (!matches!(op, OPENAT | CHMODAT) && second != 0) {
             return Err(EINVAL);
         }
         let base = self.path_base(dirfd, path.starts_with(b"/"))?;
@@ -468,15 +494,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OPENAT => {
                 pathname::validate_open_flags(first)?;
                 self.descriptors.open(first, self.files, |files| {
-                    let found = pathname::lookup(self.fs, &base, path, FinalLink::for_open(first))?;
-                    self.fs.open(found.path.member(), found.node, found.directory, first, second, || {
+                    let found = pathname::lookup(self.fs, &base, self.credentials, path, FinalLink::for_open(first))?;
+                    self.fs.open(found, self.credentials, first, second, || {
                         files.tmp_pins() | self.process_pins
                     })
                 })
             }
             MKDIRAT => {
-                let found = pathname::lookup(self.fs, &base, path, FinalLink::Entry)?;
-                self.fs.mkdir(found.path.member(), found.node, first, || {
+                let found = pathname::lookup(self.fs, &base, self.credentials, path, FinalLink::Entry)?;
+                self.fs.mkdir(found, self.credentials, first, || {
                     self.files.tmp_pins() | self.process_pins
                 })?;
                 Ok(0)
@@ -486,8 +512,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if remove_dir && pathname::ends_in_dot(path) {
                     return Err(EINVAL);
                 }
-                let (node, path) = pathname::lookup(self.fs, &base, path, FinalLink::Entry)?.existing()?;
-                self.fs.remove(node, path.member(), remove_dir).map(|()| 0)
+                let found = pathname::lookup(self.fs, &base, self.credentials, path, FinalLink::Entry)?;
+                self.fs.remove(found, self.credentials, remove_dir).map(|()| 0)
+            }
+            CHMODAT if second & !AT_SYMLINK_NOFOLLOW == 0 => {
+                let policy = if second == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
+                let node = pathname::lookup(self.fs, &base, self.credentials, path, policy)?.existing()?;
+                if self.fs.is_symlink(node) {
+                    return Err(crate::ENOTSUP);
+                }
+                self.fs.chmod(node, self.credentials, first).map(|()| 0)
             }
             _ => Err(EINVAL),
         }
@@ -526,13 +560,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let (old, new) = paths.split_at(first);
         if op == SYMLINKAT {
             let base = self.path_base(newfd, new.starts_with(b"/"))?;
-            let target = pathname::lookup(self.fs, &base, new, FinalLink::Entry)?;
+            let target = pathname::lookup(self.fs, &base, self.credentials, new, FinalLink::Entry)?;
             if target.directory {
                 target.node.ok_or(ENOENT).and_then(|node| {
                     if node.is_directory() { Ok(()) } else { Err(ENOTDIR) }
                 })?;
             }
-            return self.fs.symlink(target.path.member(), target.node, old, || {
+            return self.fs.symlink(target, self.credentials, old, || {
                 self.files.tmp_pins() | self.process_pins
             });
         }
@@ -542,10 +576,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let old_base = self.path_base(oldfd, old.starts_with(b"/"))?;
         let final_link = if flags == AT_SYMLINK_FOLLOW { FinalLink::Follow } else { FinalLink::Entry };
-        let (source, old_path) = pathname::lookup(self.fs, &old_base, old, final_link)?.existing()?;
+        let source = pathname::lookup(self.fs, &old_base, self.credentials, old, final_link)?;
+        let source_node = source.existing()?;
         let new_base = self.path_base(newfd, new.starts_with(b"/"))?;
-        let missing = if rename && !source.is_directory() { ENOTDIR } else { ENOENT };
-        let target = pathname::lookup(self.fs, &new_base, new, FinalLink::Entry)?;
+        let missing = if rename && !source_node.is_directory() { ENOTDIR } else { ENOENT };
+        let target = pathname::lookup(self.fs, &new_base, self.credentials, new, FinalLink::Entry)?;
         if target.directory {
             match target.node {
                 Some(node) if node.is_directory() => (),
@@ -554,9 +589,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
         }
         if rename {
-            self.fs.rename(source, old_path.member(), target.node, target.path.member())
+            self.fs.rename(source, target, self.credentials)
         } else {
-            self.fs.link(source, target.node, target.path.member())
+            self.fs.link(source_node, target, self.credentials)
         }
     }
 
@@ -567,7 +602,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             _ => return Err(EINVAL),
         };
         let file = self.files.file(index);
-        if file.flags & O_ACCMODE == O_RDONLY {
+        if !file.can_write() {
             return Err(EBADF);
         }
         let length = u64::try_from(length).map_err(|_| EINVAL)?;
@@ -575,34 +610,48 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {
-        *self.cwd = self.directory_at_fd(fd)?;
+        let base = self.directory_at_fd(fd)?;
+        if !base.search_authorized {
+            self.fs.require_access(self.credentials, base.directory.node(), EXECUTE)?;
+        }
+        *self.cwd = base.directory;
         Ok(())
     }
 
-    fn path_base(&mut self, dirfd: i32, absolute: bool) -> Result<WorkingDirectory, u32> {
+    fn path_base(&mut self, dirfd: i32, absolute: bool) -> Result<SearchBase, u32> {
         if absolute || dirfd == AT_FDCWD {
-            Ok(*self.cwd)
+            Ok(self.cwd.relative())
         } else {
             self.directory_at_fd(dirfd as u32)
         }
     }
 
-    fn directory_at_fd(&mut self, fd: u32) -> Result<WorkingDirectory, u32> {
+    fn directory_at_fd(&mut self, fd: u32) -> Result<SearchBase, u32> {
         let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
             return Err(ENOTDIR);
         };
-        let file = self.files.file(index).node;
+        let description = self.files.file(index);
+        let file = description.node;
+        let search_authorized = description.flags & O_ACCMODE == O_SEARCH;
         if !file.is_directory() {
             return Err(ENOTDIR);
         }
-        match file {
-            Node::Tmp(node) => Ok(WorkingDirectory::Temporary(node)),
+        let directory = match file {
+            Node::Tmp(node) => WorkingDirectory::Temporary(node),
             Node::Archive(_) => {
                 let mut member = [0; MEMBER_PATH_MAX];
                 let path = self.fs.directory_path(file, &mut member)?;
-                Ok(WorkingDirectory::Archive(AbsolutePath::from_member(path)))
+                WorkingDirectory::at(file, AbsolutePath::from_member(path))
             }
-        }
+        };
+        Ok(SearchBase { directory, search_authorized })
+    }
+
+    fn fchmod(&mut self, fd: u32, mode: u32) -> Result<(), u32> {
+        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+            return Err(crate::ENOTSUP);
+        };
+        self.fs.chmod(self.files.file(index).node, self.credentials, mode)
     }
 
     fn getcwd(&mut self, caller: u32, size: usize) -> Result<u32, u32> {
@@ -641,7 +690,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let buffer = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
         let description = self.files.file(index);
-        if description.flags & O_ACCMODE == O_WRONLY {
+        if !description.can_read() {
             return Err(EBADF);
         }
         let count = self.fs.read(description.node, description.offset, buffer)?;
@@ -657,7 +706,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(crate::ENOTSUP);
         };
         let description = self.files.file(index);
-        if description.flags & O_ACCMODE == O_RDONLY {
+        if !description.can_write() {
             return Err(EBADF);
         }
         if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
@@ -669,7 +718,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn write_file(fs: &mut FileSystem<'_, D>, description: &mut FileDescription, bytes: &[u8]) -> Result<u32, u32> {
-        if description.flags & O_ACCMODE == O_RDONLY {
+        if !description.can_write() {
             return Err(EBADF);
         }
         let (count, next) = fs.write(description.node, description.offset, description.flags, bytes)?;
@@ -686,6 +735,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let description = self.files.file(index);
         if !description.node.is_directory() {
             return Err(ENOTDIR);
+        }
+        if !description.can_read() {
+            return Err(EBADF);
         }
         if flags & !DT_FORCE_TYPE != 0 || !(DIRENT_BYTES..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
             return Err(EINVAL);
@@ -718,7 +770,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OpenFile::Console(_, End::Write) | OpenFile::Pipe(..) => Err(EBADF),
             OpenFile::Filesystem(index) => {
                 let description = self.files.file(index);
-                if description.flags & O_ACCMODE == O_WRONLY {
+                if !description.can_read() {
                     return Err(EBADF);
                 }
                 let read = self.fs.read(description.node, description.offset, output)?;

@@ -3,8 +3,8 @@
 
 use core::ptr::addr_of_mut;
 use dcpu32_user::{
-    chdir, close, dup2, execve, exit, fcntl, fork, open, pipe, read, waitpid, write, FD_CLOEXEC,
-    FD_CLOFORK, F_SETFD, O_RDONLY,
+    chdir, close, dup2, execve, exit, fcntl, fork, open, pipe, read, setegid, seteuid, setgid,
+    waitpid, write, FD_CLOEXEC, FD_CLOFORK, F_SETFD, O_RDONLY,
 };
 
 dcpu32_user::entry!(run);
@@ -35,6 +35,10 @@ fn run() -> i32 {
         assert_eq!(chdir(b"/programs"), Ok(()));
         assert_eq!(execve(b"/missing", &[], &[]), Err(ENOENT));
         assert_eq!(execve(b"/noexec", &[], &[]), Err(EACCES));
+        setgid(42).unwrap();
+        setegid(43).unwrap();
+        seteuid(1001).unwrap();
+        assert_eq!(execve(b"/owner-exec", &[], &[]), Err(EACCES));
         assert_eq!(execve(b"/malformed", &[], &[]), Err(ENOEXEC));
         assert_eq!(unsafe { marker.read_volatile() }, 29);
         assert_eq!(read(marked, &mut byte), Ok(1));

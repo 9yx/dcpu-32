@@ -1,8 +1,8 @@
 //! Staging for execve. Only the trusted server passes pointers to the kernel.
 //! Clients send path and arguments as independent inline IPC chunks.
 use crate::{
-    archive::BlockDevice, filesystem::{FileSystem, Node},
-    E2BIG, EACCES, EINVAL, EIO, EISDIR, ENOEXEC,
+    archive::BlockDevice, credentials::{Credentials, EXECUTE}, filesystem::{FileSystem, Node},
+    E2BIG, EINVAL, EIO, EISDIR, ENOEXEC,
 };
 use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX};
 
@@ -78,15 +78,14 @@ impl ExecTransfer {
         Ok(())
     }
 
-    pub(crate) fn set_file<D: BlockDevice>(&mut self, file: Node, fs: &FileSystem<'_, D>) -> Result<(), u32> {
+    pub(crate) fn set_file<D: BlockDevice>(
+        &mut self, file: Node, fs: &FileSystem<'_, D>, credentials: &Credentials,
+    ) -> Result<(), u32> {
         if file.is_directory() {
             return Err(EISDIR);
         }
-        let stat = fs.stat(file);
-        if stat.st_mode & 0o111 == 0 {
-            return Err(EACCES);
-        }
-        if stat.st_size > EXEC_IMAGE_MAX as i64 {
+        fs.require_access(credentials, file, EXECUTE)?;
+        if fs.stat(file).st_size > EXEC_IMAGE_MAX as i64 {
             return Err(ENOEXEC);
         }
         self.file = Some(file);
@@ -99,6 +98,7 @@ impl ExecTransfer {
         offset: usize,
         chunk: &[u8],
         fs: &mut FileSystem<'_, D>,
+        credentials: &Credentials,
         image: &mut [u8],
         prepare: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
     ) -> Result<bool, u32> {
@@ -123,6 +123,7 @@ impl ExecTransfer {
         {
             return Err(EINVAL);
         }
+        fs.require_access(credentials, file, EXECUTE)?;
         let size = fs.stat(file).st_size as usize;
         let elf = image.get_mut(..size).ok_or(ENOEXEC)?;
         if fs.read(file, 0, elf)? != elf.len() {

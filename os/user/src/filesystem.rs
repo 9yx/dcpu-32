@@ -1,11 +1,13 @@
 //! Namespace and file operations shared by the POSIX requests.
 use crate::{
     archive::{Archive, BlockDevice, File, MEMBER_PATH_MAX},
+    credentials::{Credentials, FileAccess, EXECUTE, READ, WRITE},
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
+    pathname::Resolved,
     stat::Stat,
     tmpfs::{TmpFs, TmpNode},
     EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, EPERM, EROFS, EXDEV,
-    O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_TRUNC,
+    O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_SEARCH, O_TRUNC, O_WRONLY,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -61,22 +63,34 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn open(
-        &mut self, path: &[u8], node: Option<Node>, directory: bool, flags: u32, mode: u32,
+        &mut self, found: Resolved, credentials: &Credentials, flags: u32, mode: u32,
         live: impl FnOnce() -> u32,
     ) -> Result<Node, u32> {
         let create = flags & O_CREAT != 0;
-        let directory = directory || flags & O_DIRECTORY != 0;
-        let writable = flags & O_ACCMODE != O_RDONLY;
+        let access = flags & O_ACCMODE;
+        let directory = found.directory || flags & O_DIRECTORY != 0 || access == O_SEARCH;
+        let rights = match access {
+            O_RDONLY => READ,
+            O_WRONLY => WRITE,
+            O_RDWR => READ | WRITE,
+            O_SEARCH => EXECUTE,
+            _ => return Err(EINVAL),
+        };
+        let writable = rights & WRITE != 0;
         let truncate = flags & O_TRUNC != 0;
-        if flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY || (truncate && !writable) {
+        if (create && (flags & O_DIRECTORY != 0 || access == O_SEARCH))
+            || (truncate && !writable)
+        {
             return Err(EINVAL);
         }
-        let node = match node {
+        let node = match found.node {
             Some(_) if create && flags & O_EXCL != 0 => return Err(EEXIST),
             Some(node) => node,
             None if create && !directory => {
-                let name = path.strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
-                Node::Tmp(self.tmp.create(name, mode, false, live)?)
+                let name = found.path.member().strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
+                self.change_entry(credentials, found.parent, None)?;
+                let access = credentials.creation_access(mode, false);
+                return self.tmp.create(name, access, false, live).map(Node::Tmp);
             }
             None => return Err(ENOENT),
         };
@@ -89,6 +103,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if writable && node.is_directory() {
             return Err(EISDIR);
         }
+        self.require_access(credentials, node, rights)?;
         match node {
             Node::Archive(_) if writable => return Err(EROFS),
             Node::Tmp(node) if truncate => self.tmp.resize(node, 0)?,
@@ -98,23 +113,25 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn mkdir(
-        &mut self, path: &[u8], node: Option<Node>, mode: u32, live: impl FnOnce() -> u32,
+        &mut self, found: Resolved, credentials: &Credentials, mode: u32, live: impl FnOnce() -> u32,
     ) -> Result<(), u32> {
-        if node.is_some() {
+        if found.node.is_some() {
             return Err(EEXIST);
         }
-        let name = path.strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
-        self.tmp.create(name, mode, true, live).map(|_| ())
+        let name = found.path.member().strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
+        self.change_entry(credentials, found.parent, None)?;
+        self.tmp.create(name, credentials.creation_access(mode, true), true, live).map(|_| ())
     }
 
     pub(crate) fn symlink(
-        &mut self, path: &[u8], node: Option<Node>, target: &[u8], live: impl FnOnce() -> u32,
+        &mut self, found: Resolved, credentials: &Credentials, target: &[u8], live: impl FnOnce() -> u32,
     ) -> Result<(), u32> {
-        if node.is_some() {
+        if found.node.is_some() {
             return Err(EEXIST);
         }
-        let name = path.strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
-        self.tmp.symlink(name, target, live)
+        let name = found.path.member().strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
+        self.change_entry(credentials, found.parent, None)?;
+        self.tmp.symlink(name, target, credentials.creation_access(0o777, false), live)
     }
 
     pub(crate) fn is_symlink(&self, node: Node) -> bool {
@@ -132,7 +149,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn remove(&mut self, node: Node, path: &[u8], directory: bool) -> Result<(), u32> {
+    pub(crate) fn remove(&mut self, found: Resolved, credentials: &Credentials, directory: bool) -> Result<(), u32> {
+        let node = found.existing()?;
         if directory && !node.is_directory() {
             return Err(ENOTDIR);
         }
@@ -140,40 +158,51 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Tmp(TmpNode::ROOT) => Err(EBUSY),
             Node::Archive(file) if directory && file.is_root() => Err(EBUSY),
             _ if !directory && node.is_directory() => Err(EPERM),
-            Node::Tmp(_) => self.tmp.unlink(path.strip_prefix(TMP_PREFIX).ok_or(ENOENT)?, directory),
+            Node::Tmp(_) => {
+                self.change_entry(credentials, found.parent, Some(node))?;
+                self.tmp.unlink(found.path.member().strip_prefix(TMP_PREFIX).ok_or(ENOENT)?, directory)
+            }
             Node::Archive(_) => Err(EROFS),
         }
     }
 
-    pub(crate) fn link(&mut self, source: Node, target: Option<Node>, new_path: &[u8]) -> Result<(), u32> {
-        if target.is_some() {
+    pub(crate) fn link(&mut self, source: Node, target: Resolved, credentials: &Credentials) -> Result<(), u32> {
+        if target.node.is_some() {
             return Err(EEXIST);
         }
         if source.is_directory() {
             return Err(EPERM);
         }
-        match (source, new_path.strip_prefix(TMP_PREFIX)) {
-            (Node::Tmp(node), Some(name)) => self.tmp.link(node, name),
+        match (source, target.path.member().strip_prefix(TMP_PREFIX)) {
+            (Node::Tmp(node), Some(name)) => {
+                self.change_entry(credentials, target.parent, None)?;
+                self.tmp.link(node, name)
+            }
             (Node::Archive(_), None) => Err(EROFS),
             _ => Err(EXDEV),
         }
     }
 
     pub(crate) fn rename(
-        &mut self, source: Node, old_path: &[u8], target: Option<Node>, new_path: &[u8],
+        &mut self, source: Resolved, target: Resolved, credentials: &Credentials,
     ) -> Result<(), u32> {
-        if let Some(target) = target {
-            match (source.is_directory(), target.is_directory()) {
+        let src = source.existing()?;
+        if let Some(dst) = target.node {
+            match (src.is_directory(), dst.is_directory()) {
                 (false, true) => return Err(EISDIR),
                 (true, false) => return Err(ENOTDIR),
                 _ => (),
             }
         }
-        if matches!(source, Node::Tmp(TmpNode::ROOT)) || matches!(target, Some(Node::Tmp(TmpNode::ROOT))) {
+        if matches!(src, Node::Tmp(TmpNode::ROOT)) || matches!(target.node, Some(Node::Tmp(TmpNode::ROOT))) {
             return Err(EBUSY);
         }
-        match (source, new_path.strip_prefix(TMP_PREFIX)) {
+        let old_path = source.path.member();
+        let new_path = target.path.member();
+        match (src, new_path.strip_prefix(TMP_PREFIX)) {
             (Node::Tmp(_), Some(name)) => {
+                self.change_entry(credentials, source.parent, Some(src))?;
+                self.change_entry(credentials, target.parent, target.node)?;
                 let old = old_path.strip_prefix(TMP_PREFIX).ok_or(ENOENT)?;
                 self.tmp.rename(old, name, MEMBER_PATH_MAX - TMP_PREFIX.len())
             }
@@ -181,6 +210,33 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             (Node::Archive(_), None) => Err(EROFS),
             _ => Err(EXDEV),
         }
+    }
+
+    fn access(&self, node: Node) -> FileAccess {
+        match node {
+            Node::Archive(file) => file.access,
+            Node::Tmp(node) => self.tmp.access(node),
+        }
+    }
+
+    pub(crate) fn require_access(&self, credentials: &Credentials, node: Node, rights: u32) -> Result<(), u32> {
+        credentials.permits(self.access(node), rights)
+    }
+
+    fn change_entry(&self, credentials: &Credentials, parent: Node, entry: Option<Node>) -> Result<(), u32> {
+        if credentials.privileged() {
+            return Ok(());
+        }
+        credentials.permits_entry_change(self.access(parent), entry.map(|node| self.access(node)))
+    }
+
+    pub(crate) fn chmod(&mut self, node: Node, credentials: &Credentials, mode: u32) -> Result<(), u32> {
+        let Node::Tmp(node) = node else { return Err(EROFS); };
+        if !credentials.owns(self.tmp.access(node)) {
+            return Err(EPERM);
+        }
+        self.tmp.chmod(node, mode);
+        Ok(())
     }
 
     pub(crate) fn resize(&mut self, node: Node, length: u64) -> Result<(), u32> {

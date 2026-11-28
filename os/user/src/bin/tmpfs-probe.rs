@@ -463,6 +463,101 @@ fn check_symlinks(root: i32) {
     rmdir(b"links").unwrap();
 }
 
+fn check_permissions(root: i32) {
+    use dcpu32_user::{
+        chmod, fchmod, fchmodat, getegid, geteuid, getgid, getuid, setegid, seteuid, setgid, setuid,
+        symlinkat, umask, EACCES, O_ACCMODE, O_SEARCH,
+    };
+
+    assert_eq!((getuid(), geteuid(), getgid(), getegid()), (Ok(0), Ok(0), Ok(0), Ok(0)));
+    let private = open_mode(b"private", O_CREAT | O_RDWR, 0o600).unwrap();
+    setegid(22).unwrap();
+    close(open_mode(b"shared", O_CREAT | O_RDWR, 0o640).unwrap()).unwrap();
+    setegid(0).unwrap();
+    mkdir(b"gated", 0o755).unwrap();
+    let normal = open(b"gated", O_RDONLY | O_DIRECTORY).unwrap();
+    let search = open(b"gated", O_SEARCH).unwrap();
+    assert_eq!(fcntl(search, F_GETFL, 0).unwrap() as u32 & O_ACCMODE, O_SEARCH);
+    close(openat(normal, b"file", O_CREAT | O_RDWR, 0o644).unwrap()).unwrap();
+    symlinkat(b"file", normal, b"alias").unwrap();
+    fchmodat(root, b"gated", 0o700, 0).unwrap();
+    mkdir(b"public", 0o1777).unwrap();
+    close(open_mode(b"public/member", O_CREAT | O_RDWR, 0o666).unwrap()).unwrap();
+    mkdir(b"read-only", 0o555).unwrap();
+
+    assert_eq!(umask(0o027), Ok(0));
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(umask(0o027), Ok(0o027));
+        setgid(22).unwrap();
+        seteuid(1234).unwrap();
+        assert_eq!((getuid(), geteuid(), getgid(), getegid()), (Ok(0), Ok(1234), Ok(22), Ok(22)));
+        seteuid(0).unwrap();
+        setuid(1234).unwrap();
+        assert_eq!((getuid(), geteuid()), (Ok(1234), Ok(1234)));
+        assert_eq!(setuid(0), Err(EPERM));
+        assert_eq!(seteuid(0), Err(EPERM));
+        assert_eq!(setegid(0), Err(EPERM));
+        assert_eq!(open(b"private", O_RDONLY), Err(EACCES));
+        assert_eq!(fchmod(private, 0o777), Err(EPERM));
+        assert_eq!(write(private, b"ok"), Ok(2));
+        close(open(b"shared", O_RDONLY).unwrap()).unwrap();
+        assert_eq!(open(b"shared", O_RDWR), Err(EACCES));
+
+        assert_eq!(stat(b"gated/file"), Err(EACCES));
+        assert_eq!(stat(b"gated/.."), Err(EACCES));
+        assert_eq!(chdir(b"gated"), Err(EACCES));
+        assert_eq!(open(b"gated", O_SEARCH), Err(EACCES));
+        assert_eq!(open(b"shared", O_SEARCH), Err(ENOTDIR));
+        assert_eq!(fchdir(normal), Err(EACCES));
+        assert_eq!(fstatat(normal, b"file", 0), Err(EACCES));
+        assert_eq!(fstatat(search, b"alias", 0), fstatat(search, b"file", 0));
+        assert!(fstatat(search, b"file", 0).is_ok());
+        assert_eq!(read_dir(search, &mut [DirEntry::EMPTY; 1], 0), Err(EBADF));
+        assert_eq!(read(search, &mut [0; 1]), Err(EBADF));
+        fchdir(search).unwrap();
+        assert_eq!(stat(b"file"), Err(EACCES));
+        fchdir(root).unwrap();
+
+        assert_eq!(mkdir(b"read-only/blocked", 0o777), Err(EACCES));
+        assert_eq!(unlink(b"public/member"), Err(EPERM));
+        assert_eq!(rename(b"public/member", b"stolen"), Err(EPERM));
+        let own = open_mode(b"own", O_CREAT | O_EXCL | O_RDWR, 0o777).unwrap();
+        let info = fstat(own).unwrap();
+        assert_eq!((info.st_mode, info.st_uid, info.st_gid), (S_IFREG | 0o750, 1234, 22));
+        assert_eq!(rename(b"own", b"read-only/moved"), Err(EACCES));
+        assert_eq!(rename(b"own", b"public/member"), Err(EPERM));
+        chmod(b"own", 0).unwrap();
+        assert_eq!(open(b"own", O_RDONLY), Err(EACCES));
+        assert_eq!(write(own, b"x"), Ok(1));
+        fchmod(own, 0o600).unwrap();
+        close(open(b"own", O_RDONLY).unwrap()).unwrap();
+        close(own).unwrap();
+        unlink(b"own").unwrap();
+
+        mkdir(b"own-dir", 0o777).unwrap();
+        let info = stat(b"own-dir").unwrap();
+        assert_eq!((info.st_mode, info.st_uid, info.st_gid), (S_IFDIR | 0o750, 1234, 22));
+        rmdir(b"own-dir").unwrap();
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!((geteuid(), getegid(), umask(0)), (Ok(0), Ok(0), Ok(0o027)));
+    lseek(private, 0, SEEK_SET).unwrap();
+    let mut bytes = [0; 2];
+    assert_eq!(read(private, &mut bytes), Ok(2));
+    assert_eq!(&bytes, b"ok");
+    for fd in [private, normal, search] {
+        close(fd).unwrap();
+    }
+    for path in [b"private" as &[u8], b"shared", b"gated/file", b"gated/alias", b"public/member"] {
+        unlink(path).unwrap();
+    }
+    for path in [b"gated" as &[u8], b"public", b"read-only"] {
+        rmdir(path).unwrap();
+    }
+}
+
 fn run() -> i32 {
     const WRITE_FILE_BUFFER: u32 = 32;
     check_mount();
@@ -471,6 +566,7 @@ fn run() -> i32 {
     assert_eq!(getcwd(&mut [0; 5]).unwrap(), b"/tmp");
     check_at(dir);
     check_symlinks(dir);
+    check_permissions(dir);
     check_directories();
     check_directory_capacity();
     check_names();

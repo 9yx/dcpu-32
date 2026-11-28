@@ -1,6 +1,7 @@
 //! Volatile files and directories mounted under /tmp. The service owns the metadata,
 //! and its entry point supplies the bounded RAM backing.
 use crate::{
+    credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
     EFBIG, EINVAL, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY,
@@ -38,12 +39,13 @@ impl TmpNode {
 struct Inode {
     allocated: bool,
     links: u32,
-    mode: u32,
+    access: FileAccess,
     size: usize,
 }
 
 impl Inode {
-    const EMPTY: Self = Self { allocated: false, links: 0, mode: 0, size: 0 };
+    const EMPTY: Self = Self { allocated: false, links: 0, access: FileAccess::root(0), size: 0 };
+    const ROOT: Self = Self { access: FileAccess::root(S_IFDIR | 0o777), ..Self::EMPTY };
 }
 
 #[derive(Clone, Copy)]
@@ -67,13 +69,14 @@ impl Entry {
 
 pub(crate) struct TmpFs<'a> {
     nodes: [Inode; NODES],
+    root: Inode,
     entries: [Entry; ENTRIES],
     ram: &'a mut [u8],
 }
 
 impl<'a> TmpFs<'a> {
     pub(crate) const fn new(ram: &'a mut [u8]) -> Self {
-        Self { nodes: [Inode::EMPTY; NODES], entries: [Entry::EMPTY; ENTRIES], ram }
+        Self { nodes: [Inode::EMPTY; NODES], root: Inode::ROOT, entries: [Entry::EMPTY; ENTRIES], ram }
     }
 
     pub(crate) fn find(&self, path: &[u8]) -> Result<TmpNode, u32> {
@@ -139,7 +142,7 @@ impl<'a> TmpFs<'a> {
     }
 
     pub(crate) fn create(
-        &mut self, path: &[u8], mode: u32, directory: bool, live: impl FnOnce() -> u32,
+        &mut self, path: &[u8], mut access: FileAccess, directory: bool, live: impl FnOnce() -> u32,
     ) -> Result<TmpNode, u32> {
         let (parent, name) = self.parent_name(path)?;
         let entry = self.vacant_entry(name)?;
@@ -155,29 +158,29 @@ impl<'a> TmpFs<'a> {
             (reusable != 0).then(|| reusable.trailing_zeros() as usize - range.start)
         }).ok_or(ENOSPC)? + range.start;
         let node = TmpNode(index);
-        let kind = if directory { S_IFDIR } else { S_IFREG };
-        self.nodes[index] = Inode { allocated: true, mode: kind | (mode & 0o777), ..Inode::EMPTY };
+        access.mode |= if directory { S_IFDIR } else { S_IFREG };
+        self.nodes[index] = Inode { allocated: true, access, ..Inode::EMPTY };
         self.insert_entry(entry, parent, name, node);
         Ok(node)
     }
 
     pub(crate) fn symlink(
-        &mut self, path: &[u8], target: &[u8], live: impl FnOnce() -> u32,
+        &mut self, path: &[u8], target: &[u8], access: FileAccess, live: impl FnOnce() -> u32,
     ) -> Result<(), u32> {
         if target.len() > FILE_BYTES {
             return Err(ENAMETOOLONG);
         }
-        let node = self.create(path, 0o777, false, live)?;
+        let node = self.create(path, access, false, live)?;
         let start = node.0 * FILE_BYTES;
         self.ram[start..start + target.len()].copy_from_slice(target);
         let inode = &mut self.nodes[node.0];
         inode.size = target.len();
-        inode.mode = S_IFLNK | 0o777;
+        inode.access.mode = S_IFLNK | 0o777;
         Ok(())
     }
 
     pub(crate) fn is_symlink(&self, node: TmpNode) -> bool {
-        !node.is_directory() && self.nodes[node.0].mode & S_IFMT == S_IFLNK
+        self.access(node).mode & S_IFMT == S_IFLNK
     }
 
     pub(crate) fn link(&mut self, node: TmpNode, path: &[u8]) -> Result<(), u32> {
@@ -242,16 +245,31 @@ impl<'a> TmpFs<'a> {
         node == TmpNode::ROOT || self.nodes[node.0].links != 0
     }
 
+    fn inode(&self, node: TmpNode) -> &Inode {
+        if node == TmpNode::ROOT { &self.root } else { &self.nodes[node.0] }
+    }
+
+    pub(crate) fn access(&self, node: TmpNode) -> FileAccess {
+        self.inode(node).access
+    }
+
+    pub(crate) fn chmod(&mut self, node: TmpNode, mode: u32) {
+        let file = if node == TmpNode::ROOT { &mut self.root } else { &mut self.nodes[node.0] };
+        let mask = if node.is_directory() { 0o1777 } else { 0o777 };
+        file.access.mode = (file.access.mode & S_IFMT) | (mode & mask);
+    }
+
     pub(crate) fn stat(&self, node: TmpNode) -> Stat {
-        let file = if node == TmpNode::ROOT { Inode { mode: 0o777, ..Inode::EMPTY } } else { self.nodes[node.0] };
+        let file = self.inode(node);
+        let mut stat = Stat::device(DEVICE, node.inode(), file.access.mode);
+        stat.st_uid = file.access.uid;
+        stat.st_gid = file.access.gid;
         if node.is_directory() {
-            let mut stat = Stat::device(DEVICE, node.inode(), S_IFDIR | file.mode);
             stat.st_nlink = if self.attached(node) {
                 2 + self.children(node).filter(|entry| entry.node.is_directory()).count() as u32
             } else { 0 };
             return stat;
         }
-        let mut stat = Stat::device(DEVICE, node.inode(), file.mode);
         stat.st_nlink = file.links;
         stat.st_size = file.size as i64;
         stat.st_blocks = file.size.div_ceil(512) as i64;
