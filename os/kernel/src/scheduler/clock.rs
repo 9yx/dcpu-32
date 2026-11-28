@@ -24,10 +24,6 @@ impl Kernel {
         self.sleeping != 0
     }
 
-    pub fn can_wait(&self) -> bool {
-        self.sleeping() || self.waiting_for_uart()
-    }
-
     pub fn select_after_idle(&mut self) -> *mut Context {
         self.rotate();
         self.selected()

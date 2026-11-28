@@ -194,7 +194,9 @@ impl Signals {
         self.pending & !self.mask
     }
 
-    fn deliver(&mut self, user: &mut Context, interrupted: InterruptedCall) -> Result<(), u32> {
+    fn deliver(
+        &mut self, user: &mut Context, interrupted: InterruptedCall, saved_mask: Option<u32>,
+    ) -> Result<(), u32> {
         let ready = self.deliverable();
         if ready == 0 {
             return Ok(());
@@ -227,7 +229,7 @@ impl Signals {
         let stack = (user.regs[SP] & !(STACK_ALIGNMENT - 1))
             .checked_sub(ARGUMENT_HOME_BYTES).ok_or(SIGSEGV as u32)?;
         let frame = self.frames.get_mut(self.depth).ok_or(SIGSEGV as u32)?;
-        *frame = Saved { context: *user, mask: self.mask };
+        *frame = Saved { context: *user, mask: saved_mask.unwrap_or(self.mask) };
         self.depth += 1;
         self.mask |= action.mask;
         if action.flags & SA_NODEFER == 0 {
@@ -257,7 +259,7 @@ mod tests {
         signals.raise(SIGUSR1).unwrap();
         let mut context = Context { pc: 0x1010, root: 0x4000, ..Context::EMPTY };
         context.regs[SP] = 0x9100;
-        signals.deliver(&mut context, InterruptedCall::None).unwrap();
+        signals.deliver(&mut context, InterruptedCall::None, None).unwrap();
         assert_eq!((context.pc, context.regs[A], context.regs[SP]), (0x2000, SIGUSR1 as u32, 0x90f0));
         assert_eq!(context.regs[LINK], 0x3000);
         assert_eq!(signals.mask, signal | other);
@@ -401,6 +403,20 @@ impl Kernel {
         }
     }
 
+    pub(super) fn suspend_for_signal(&mut self, slot: usize, replace: u32, mask: u32) {
+        let task = &mut self.tasks[slot];
+        let old_mask = task.signals.mask;
+        match replace {
+            0 => (),
+            1 => {
+                task.signals.mask = mask & BLOCKABLE_SIGNALS;
+                task.signals.discard_default_continue();
+            }
+            _ => return task.error(EINVAL),
+        }
+        task.state = State::WaitingSignal(old_mask);
+    }
+
     pub(super) fn deliver_user_signal(&mut self) -> bool {
         let slot = self.current;
         let pending = self.tasks[slot].signals.pending;
@@ -415,8 +431,18 @@ impl Kernel {
             return false;
         }
         let task = &mut self.tasks[slot];
+        let saved_mask = if let State::WaitingSignal(mask) = task.state {
+            // Discarding a default job stop can consume the last pending signal.
+            if task.signals.deliverable() == 0 {
+                return false;
+            }
+            task.error(EINTR);
+            Some(mask)
+        } else {
+            None
+        };
         let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
-        if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted) {
+        if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted, saved_mask) {
             self.terminate(signal);
             return false;
         }

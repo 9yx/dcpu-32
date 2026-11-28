@@ -96,10 +96,47 @@ _start:
     CALL setsid
     LI B, -1
     BNE A, B, fail
+    LI A, 512 ; signal mask containing SIGUSR1
+    STW A, [SP+32]
+    STW ZERO, [SP+36]
+    LI A, 2 ; SIG_SETMASK
+    ADDI B, SP, 32
+    SET C, ZERO
+    CALL sigprocmask
+    BNE A, ZERO, fail
+    LI A, 10
+    LA B, wake_signal
+    CALL signal
+    BNE A, ZERO, fail
+    LI A, 10
+    CALL raise
+    BNE A, ZERO, fail
+    ADDI A, SP, 36
+    CALL sigsuspend
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 4 ; EINTR
+    BNE A, B, fail
+    LI A, 2
+    SET B, ZERO
+    ADDI C, SP, 40
+    CALL sigprocmask
+    BNE A, ZERO, fail
+    LDW A, [SP+40]
+    LI B, 512
+    BNE A, B, fail
+    LI A, 2
+    ADDI B, SP, 36
+    SET C, ZERO
+    CALL sigprocmask
+    BNE A, ZERO, fail
     LI A, 10 ; SIGUSR1
     LI B, 1 ; SIG_IGN
     CALL signal
-    BNE A, ZERO, fail
+    LA B, wake_signal
+    BNE A, B, fail
     LI A, 10
     CALL raise
     BNE A, ZERO, fail
@@ -717,6 +754,9 @@ _start:
 child:
     LI A, 71
     CALL _exit
+wake_signal:
+    RET
+
 fail:
     LI A, 1
 done:

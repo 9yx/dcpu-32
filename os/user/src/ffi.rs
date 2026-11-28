@@ -171,6 +171,21 @@ pub extern "C" fn kill(pid: c_int, number: c_int) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn pause() -> c_int {
+    status_result(crate::signal::pause())
+}
+
+/// # Safety
+/// The mask points to a readable sigset_t.
+#[no_mangle]
+pub unsafe extern "C" fn sigsuspend(mask: *const u32) -> c_int {
+    if mask.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(crate::signal::sigsuspend(unsafe { mask.read() }))
+}
+
+#[no_mangle]
 pub extern "C" fn raise(number: c_int) -> c_int {
     status_result(crate::signal::raise(number))
 }

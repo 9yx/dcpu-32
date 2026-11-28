@@ -9,6 +9,8 @@ pub const KILL: u32 = 26;
 pub const REPLY_UIDS: u32 = 27;
 /// The POSIX server has dropped a deferred operation without transferring bytes.
 pub const CANCEL_DEFERRED: u32 = 28;
+/// A is zero to wait with the current mask or one to install the mask in B.
+pub const SIGSUSPEND: u32 = 37;
 /// Kernel event at endpoint zero, with the PID in B and this selector in C.
 pub const EVENT_INTERRUPT: u32 = 1;
 /// Private retry result for effect-free IPC, never a POSIX errno.

@@ -4,7 +4,7 @@
 use core::ptr;
 use dcpu32_os_abi::signal::{
     CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, RESTART_DEFERRED, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
-    SIGPENDING, SIGRAISE, SIGRETURN,
+    SIGPENDING, SIGRAISE, SIGRETURN, SIGSUSPEND,
 };
 use dcpu32_os_abi::{
     task_slot, BootTask, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
@@ -86,6 +86,7 @@ enum State {
     ForkPending,
     Zombie(u32),
     Dead,
+    WaitingSignal(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +147,8 @@ impl Task {
     }
 
     fn runnable(&self) -> bool {
-        self.state == State::Ready && !self.stopped
+        !self.stopped && (self.state == State::Ready
+            || matches!(self.state, State::WaitingSignal(_)) && self.signals.deliverable() != 0)
     }
 
     fn alive(&self) -> bool {
@@ -299,6 +301,11 @@ impl Kernel {
                 break;
             }
         }
+    }
+
+    pub fn can_wait(&self) -> bool {
+        self.sleeping() || self.waiting_for_uart()
+            || self.tasks.iter().any(|task| matches!(task.state, State::WaitingSignal(_)))
     }
 
     pub fn waiting_for_uart(&self) -> bool {
@@ -816,6 +823,9 @@ impl Kernel {
             (WAITPID, caller) if !self.is_service(caller) => self.waitpid(frame.regs[A] as i32, frame.regs[B]),
             (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if !self.is_service(caller) => {
                 self.process_call(op, frame.regs[A], frame.regs[B]);
+            }
+            (SIGSUSPEND, caller) if !self.is_service(caller) => {
+                self.suspend_for_signal(caller, frame.regs[A], frame.regs[B]);
             }
             (KILL, caller) if !self.is_service(caller) => self.kill(frame.regs[A] as i32, frame.regs[B] as i32),
             (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGRAISE | SIGRETURN), caller) if !self.is_service(caller) => {
@@ -1516,6 +1526,39 @@ mod tests {
         run(&mut k, sender, WAITPID, child, [0; 4]);
         run(&mut k, sender, KILL, child, [0; 4]);
         assert_eq!(k.tasks[sender].frame.payload()[0], ESRCH);
+    }
+
+    #[test]
+    fn signal_suspend_ignores_default_stops_and_can_wake_from_child_notification() {
+        use dcpu32_os_abi::signal::{signal_bit, SA_RESTART, SIGCHLD, SIGSTOP, SIGCONT, SIGTSTP, SIG_BLOCK};
+
+        let mut k = boot();
+        let stop = signal_bit(SIGTSTP).unwrap();
+        run(&mut k, CLIENT, SIGMASK, SIG_BLOCK, [stop, 1, 0, 0]);
+        run(&mut k, CLIENT, SIGACTION, SIGCHLD as u32, [0x500000, 0, SA_RESTART, 0x500004]);
+        run(&mut k, CLIENT, SIGRAISE, SIGTSTP as u32, [0; 4]);
+        run(&mut k, CLIENT, SIGSUSPEND, 1, [0; 4]);
+        assert!(k.tasks[CLIENT].runnable());
+        k.current = CLIENT;
+        assert!(!k.deliver_user_signal());
+        assert_eq!(k.tasks[CLIENT].state, State::WaitingSignal(stop));
+        assert!(!k.tasks[CLIENT].runnable());
+        assert!(k.can_wait());
+
+        k.queue_signal(CLIENT, SIGSTOP).unwrap();
+        k.queue_signal(CLIENT, SIGCONT).unwrap();
+        assert_eq!(k.tasks[CLIENT].state, State::WaitingSignal(stop));
+        assert!(!k.tasks[CLIENT].runnable());
+
+        k.tasks[CLIENT].signals.child_notification(false);
+        assert!(k.tasks[CLIENT].runnable());
+        assert!(k.deliver_user_signal());
+        assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
+        run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [4, 0, 0, 0]);
+        run(&mut k, CLIENT, SIGMASK, SIG_BLOCK, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], stop);
     }
 
     #[test]

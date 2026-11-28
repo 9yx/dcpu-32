@@ -6,7 +6,7 @@ pub use dcpu32_os_abi::signal::{
     SIGCHLD, SIGCONT, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2,
     SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
-use dcpu32_os_abi::signal::{SIGRAISE, SIGRETURN, SIG_DFL, SIG_IGN, SIG_QUERY};
+use dcpu32_os_abi::signal::{SIGRAISE, SIGRETURN, SIGSUSPEND, SIG_DFL, SIG_IGN, SIG_QUERY};
 
 pub type SigSet = u32;
 
@@ -63,6 +63,16 @@ pub fn sigprocmask(how: u32, set: Option<SigSet>) -> Result<SigSet, u32> {
 
 pub fn sigpending() -> Result<SigSet, u32> {
     trap(SIGPENDING, 0, [0; 4]).map(|words| words[0])
+}
+
+/// Replace the mask while waiting. A caught signal returns EINTR after its handler.
+pub fn sigsuspend(set: SigSet) -> Result<(), u32> {
+    trap(SIGSUSPEND, 1, [set, 0, 0, 0]).map(|_| ())
+}
+
+/// Wait for a signal using the current mask.
+pub fn pause() -> Result<(), u32> {
+    trap(SIGSUSPEND, 0, [0; 4]).map(|_| ())
 }
 
 /// Signal a process or process group. Signal zero checks access.
