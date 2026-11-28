@@ -217,6 +217,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.fs.close_released(self.files.take_closed_archive());
     }
 
+    /// Discard a blocked pipe operation before acknowledging the kernel event.
+    pub fn cancel_pipe(&mut self, pid: u32) -> bool {
+        task_slot(pid)
+            .map(|slot| &mut self.processes[slot])
+            .is_some_and(|process| process.pid == pid && process.pipe.cancel())
+    }
+
     pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {
         for i in 0..MAX_TASKS {
             let slot = (self.next_pending + i) % MAX_TASKS;
@@ -1003,6 +1010,14 @@ mod tests {
         assert_eq!(request(&mut server, 3, write), Some([0, 8, 0, 0]));
         assert_eq!(server.next_pipe_reply(), Some((1, [0, READ_PIPE | 8, 42, 0])));
 
+        assert_eq!(request(&mut server, 1, read), None);
+        assert!(!server.cancel_pipe(1 + MAX_TASKS as u32));
+        assert!(server.cancel_pipe(1));
+        assert!(!server.cancel_pipe(1));
+        assert_eq!(request(&mut server, 3, write), Some([0, 8, 0, 0]));
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(request(&mut server, 1, read), Some([0, READ_PIPE | 8, 42, 0]));
+
         for _ in 0..512 {
             assert_eq!(request(&mut server, 3, write), Some([0, 8, 0, 0]));
         }
@@ -1010,6 +1025,11 @@ mod tests {
         assert_eq!(server.next_pipe_reply(), None);
         assert_eq!(request(&mut server, 1, read), Some([0, READ_PIPE | 8, 42, 0]));
         assert_eq!(server.next_pipe_reply(), Some((3, [0, 8, 0, 0])));
+        assert_eq!(request(&mut server, 3, write), None);
+        assert!(server.cancel_pipe(3));
+        assert_eq!(request(&mut server, 1, read), Some([0, READ_PIPE | 8, 42, 0]));
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(request(&mut server, 3, write), Some([0, 8, 0, 0]));
         assert_eq!(request(&mut server, 3, write), None);
         server.process_exited(1);
         assert_eq!(server.next_pipe_reply(), Some((3, [crate::EPIPE, 0, 0, 0])));

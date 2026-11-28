@@ -5,7 +5,7 @@ import sys
 emulator, image = sys.argv[1:]
 for cache in ([], ["--no-cache"]):
     result = subprocess.run(
-        [emulator, "run", image, "15000000", "--ram-mib", "16", *cache],
+        [emulator, "run", image, "30000000", "--ram-mib", "16", *cache],
         capture_output=True,
     )
     assert result.returncode == 0, result
@@ -13,4 +13,4 @@ for cache in ([], ["--no-cache"]):
         b"pipe read, backpressure and atomic writes ok\nconsole: stopped\n"
     ), result
     assert b"Halted " in result.stderr, result
-print("pipe passed with blocking I/O, EAGAIN, partial writes, EOF and SIGPIPE")
+print("pipe passed with blocking I/O, EAGAIN, EINTR, SA_RESTART, partial writes, EOF and SIGPIPE/SIGKILL")

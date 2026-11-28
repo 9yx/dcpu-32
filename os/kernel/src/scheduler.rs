@@ -2,7 +2,10 @@
 //! A pending call occupies its caller's saved registers until the receiver
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
-use dcpu32_os_abi::signal::{KILL, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGRETURN};
+use dcpu32_os_abi::signal::{
+    CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
+    SIGPENDING, SIGRAISE, SIGRETURN,
+};
 use dcpu32_os_abi::{
     task_slot, BootTask, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
@@ -13,7 +16,7 @@ use dcpu32_os_abi::{
 mod process;
 mod signal;
 use process::{Membership, WaitTarget};
-use signal::{Signals, UserIds};
+use signal::{InterruptedCall, Signals, UserIds};
 
 #[cfg(test)]
 const CLIENT: usize = 0;
@@ -93,7 +96,7 @@ struct Task {
     executed: bool,
     signals: Signals,
     user_ids: UserIds,
-    interrupted_wait: bool,
+    interrupted: InterruptedCall,
 }
 
 impl Task {
@@ -106,7 +109,7 @@ impl Task {
         executed: false,
         signals: Signals::EMPTY,
         user_ids: UserIds::ROOT,
-        interrupted_wait: false,
+        interrupted: InterruptedCall::None,
     };
 
     fn fail(&mut self) {
@@ -174,6 +177,7 @@ pub struct Kernel {
     pending: [usize; MAX_TASKS],
     pending_count: usize,
     exited: [u32; MAX_TASKS],
+    deferred_interrupts: u32,
     // The POSIX task can wait for the archive while it owns an app's call.
     reply_owner: [Option<usize>; MAX_TASKS],
     archive: bool,
@@ -188,6 +192,7 @@ impl Kernel {
             pending: [0; MAX_TASKS],
             pending_count: 0,
             exited: [0; MAX_TASKS],
+            deferred_interrupts: 0,
             reply_owner: [None; MAX_TASKS],
             archive: false,
             prepared: None,
@@ -323,6 +328,7 @@ impl Kernel {
             }
         }
         if dead == SERVER {
+            self.deferred_interrupts = 0;
             for task in &mut self.tasks {
                 if task.state == State::DeferredReply {
                     task.fail();
@@ -448,7 +454,7 @@ impl Kernel {
             executed: false,
             signals: self.tasks[parent].signals.forked(frame.root),
             user_ids: self.tasks[parent].user_ids,
-            interrupted_wait: false,
+            interrupted: InterruptedCall::None,
         };
         self.prepared = Some(Prepared::Fork(slot));
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
@@ -499,6 +505,13 @@ impl Kernel {
                 self.tasks[server].state = State::Ready;
                 return;
             }
+            if self.deferred_interrupts != 0 {
+                let slot = self.deferred_interrupts.trailing_zeros() as usize;
+                let pid = self.tasks[slot].pid;
+                self.tasks[server].frame.complete(0, 0, [pid, EVENT_INTERRUPT, 0, 0]);
+                self.tasks[server].state = State::Ready;
+                return;
+            }
         }
         let pid = self.tasks[server].pid;
         if let Some(index) = self.pending[..self.pending_count]
@@ -543,6 +556,7 @@ impl Kernel {
             }
         }
         if deferred {
+            self.deferred_interrupts &= !(1 << slot);
             self.tasks[slot].frame.complete(0, SERVER_PID, words);
             self.tasks[slot].state = State::Ready;
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
@@ -599,8 +613,27 @@ impl Kernel {
         if let Some(slot) = self.transaction_owner() {
             self.reply_owner[SERVER] = None;
             self.tasks[slot].state = State::DeferredReply;
+            if self.tasks[slot].signals.deliverable() != 0 {
+                self.deferred_interrupts |= 1 << slot;
+            }
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
         }
+    }
+
+    fn cancel_deferred(&mut self, pid: u32) {
+        let Some(slot) = task_slot(pid).filter(|&slot| {
+            self.tasks[slot].pid == pid && self.tasks[slot].state == State::DeferredReply
+                && self.deferred_interrupts & (1 << slot) != 0
+        }) else {
+            self.tasks[SERVER].error(EINVAL);
+            return;
+        };
+        // Only the server can acknowledge cancellation. It has already dropped
+        // the pending I/O, so the client can run a handler or submit a new call.
+        self.deferred_interrupts &= !(1 << slot);
+        self.tasks[slot].interrupted = InterruptedCall::Deferred;
+        self.tasks[slot].state = State::Ready;
+        self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
     }
 
     fn call_buffer(&mut self, server: usize, caller: usize, start: u32, len: u32) {
@@ -689,6 +722,7 @@ impl Kernel {
             }
             (REPLY_UIDS, SERVER) => self.reply_with_uids(frame.regs[A], frame.payload()),
             (DEFER_REPLY, SERVER) => self.defer_reply(),
+            (CANCEL_DEFERRED, SERVER) => self.cancel_deferred(frame.regs[A]),
             (4, SERVER) if self.reply_owner[SERVER].is_some() => {
                 self.tasks[SERVER].state = State::WaitingForUart;
             }
@@ -826,6 +860,76 @@ mod tests {
             run(&mut kernel, SERVER, FORK_CALLER, 4, [0; 4]);
             assert_eq!(kernel.tasks[SERVER].frame.payload()[0], 5);
         }
+    }
+
+    #[test]
+    fn a_deferred_call_stays_asleep_until_cancellation_is_acknowledged() {
+        use dcpu32_os_abi::signal::{RESTART_DEFERRED, SA_RESTART, SIGUSR1};
+
+        for flags in [0, SA_RESTART] {
+            let mut k = boot_four();
+            let signal = SIGUSR1 as u32;
+            run(&mut k, CLIENT, SIGACTION, signal, [0x500000, 0, flags, 0x500004]);
+            run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
+            run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+            if flags == 0 {
+                // A signal can arrive before the service enters the deferred state.
+                run(&mut k, 3, KILL, 1, [signal, 0, 0, 0]);
+                assert_eq!(k.tasks[CLIENT].state, State::AwaitingReply);
+                run(&mut k, SERVER, DEFER_REPLY, 1, [0; 4]);
+                run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+            } else {
+                run(&mut k, SERVER, DEFER_REPLY, 1, [0; 4]);
+                run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+                assert_eq!(k.tasks[SERVER].state, State::Receiving(true));
+                run(&mut k, 3, KILL, 1, [signal, 0, 0, 0]);
+            }
+            assert_eq!(k.tasks[SERVER].frame.regs[A], 0);
+            assert_eq!(k.tasks[SERVER].frame.payload(), [1, EVENT_INTERRUPT, 0, 0]);
+            run(&mut k, 3, CANCEL_DEFERRED, 1, [0; 4]);
+            assert_eq!(k.tasks[3].frame.regs[EX], u32::MAX);
+            run(&mut k, SERVER, CANCEL_DEFERRED, 1 + MAX_TASKS as u32, [0; 4]);
+            assert_eq!(k.tasks[SERVER].frame.regs[EX], u32::MAX);
+            assert_eq!(k.tasks[CLIENT].state, State::DeferredReply);
+            run(&mut k, SERVER, CANCEL_DEFERRED, 1, [0; 4]);
+            assert_eq!(k.tasks[SERVER].frame.regs[EX], 0);
+            assert_eq!(k.deferred_interrupts, 0);
+            k.current = CLIENT;
+            assert!(!k.selected().is_null());
+            assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
+            run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
+            let frame = k.tasks[CLIENT].frame;
+            assert_eq!(frame.regs[EX], u32::MAX);
+            assert_eq!(frame.regs[B], if flags == 0 { 4 } else { RESTART_DEFERRED });
+        }
+    }
+
+    #[test]
+    fn completing_a_deferred_call_invalidates_the_cancellation() {
+        use dcpu32_os_abi::signal::SIGUSR1;
+        let mut k = boot_four();
+        let signal = SIGUSR1 as u32;
+        run(&mut k, CLIENT, SIGACTION, signal, [0x500000, 0, 0, 0x500004]);
+        run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, DEFER_REPLY, 1, [0; 4]);
+        run(&mut k, 3, KILL, 1, [signal, 0, 0, 0]);
+        let data = [0, 1, u32::from(b'Q'), 0];
+        run(&mut k, SERVER, 3, 1, data);
+        assert_eq!(k.deferred_interrupts, 0);
+        run(&mut k, SERVER, CANCEL_DEFERRED, 1, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.regs[EX], u32::MAX);
+        k.current = CLIENT;
+        assert!(!k.selected().is_null());
+        assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
+        run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), data);
+        run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.regs[A], 1);
+        run(&mut k, SERVER, CANCEL_DEFERRED, 1, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.regs[EX], u32::MAX);
+        assert_eq!(k.tasks[CLIENT].state, State::AwaitingReply);
     }
 
     #[test]

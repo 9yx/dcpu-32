@@ -1,7 +1,7 @@
 //! Server entry adapter shared by the direct and 9P boot profiles.
 
 use dcpu32_user::{
-    archive::BlockDevice, copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller,
+    archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller,
     receive_event, reply, reply_with_signal, reply_with_uids, server::Server, signal::SIGPIPE, wait_for_uart,
     Message, ServerEvent, EPIPE,
 };
@@ -69,6 +69,11 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
                 }
             }
             ServerEvent::Exit(pid) => server.process_exited(pid),
+            ServerEvent::Interrupt(pid) => {
+                if !server.cancel_pipe(pid) || !cancel_deferred(pid) {
+                    return 1;
+                }
+            }
         }
         while let Some((caller, words)) = server.next_pipe_reply() {
             if !reply_to_client(caller, words) {

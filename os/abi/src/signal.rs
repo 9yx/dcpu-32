@@ -7,6 +7,12 @@ pub const SIGRETURN: u32 = 23;
 pub const REPLY_SIGNAL: u32 = 24;
 pub const KILL: u32 = 26;
 pub const REPLY_UIDS: u32 = 27;
+/// The POSIX server has dropped a deferred operation without transferring bytes.
+pub const CANCEL_DEFERRED: u32 = 28;
+/// Kernel event at endpoint zero, with the PID in B and this selector in C.
+pub const EVENT_INTERRUPT: u32 = 1;
+/// Private IPC result consumed by the I/O wrapper, never a POSIX errno.
+pub const RESTART_DEFERRED: u32 = 512;
 
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;

@@ -1,4 +1,5 @@
 use crate::{Message, EINVAL, EIO};
+use dcpu32_os_abi::signal::{CANCEL_DEFERRED, EVENT_INTERRUPT};
 use dcpu32_os_abi::{
     ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
     COPY_TO_CALLER, DEFER_REPLY,
@@ -94,18 +95,25 @@ pub fn receive() -> Option<(u32, Message)> {
 pub enum ServerEvent {
     Call(u32, Message),
     Exit(u32),
+    Interrupt(u32),
 }
 
 pub fn receive_event() -> Option<ServerEvent> {
     let reply = invoke(RECEIVE_EVENT, 0, [0; 4]);
-    (reply.status == 0).then(|| match reply.endpoint {
-        0 => ServerEvent::Exit(reply.words[0]),
-        pid => ServerEvent::Call(pid, reply.words),
+    (reply.status == 0).then(|| match (reply.endpoint, reply.words[1]) {
+        (0, EVENT_INTERRUPT) => ServerEvent::Interrupt(reply.words[0]),
+        (0, _) => ServerEvent::Exit(reply.words[0]),
+        (pid, _) => ServerEvent::Call(pid, reply.words),
     })
 }
 
 pub fn defer_reply(caller: u32) -> bool {
     invoke(DEFER_REPLY, caller, [0; 4]).status == 0
+}
+
+/// Confirm that the server discarded a deferred call.
+pub fn cancel_deferred(caller: u32) -> bool {
+    invoke(CANCEL_DEFERRED, caller, [0; 4]).status == 0
 }
 
 pub fn reply(caller: u32, words: Message) -> bool {

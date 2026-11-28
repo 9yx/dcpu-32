@@ -3,11 +3,12 @@
 
 use core::ptr::addr_of_mut;
 use dcpu32_user::signal::{
-    sigaction, signal_bit, sigpending, sigprocmask, SigAction, SIGPIPE, SIG_BLOCK, SIG_UNBLOCK,
+    kill, sigaction, signal_bit, sigpending, sigprocmask, SigAction, SA_RESTART, SIGKILL,
+    SIGPIPE, SIGUSR1, SIG_BLOCK, SIG_UNBLOCK,
 };
 use dcpu32_user::{
     close, dup, dup2, dup3, exit, fcntl, fork, lseek, pipe, pipe2, read, waitpid, write, EAGAIN,
-    EBADF, EPIPE, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK, F_GETFD,
+    EBADF, EINTR, EPIPE, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK, F_GETFD,
     F_GETFL, F_SETFD, F_SETFL, O_CLOEXEC, O_CLOFORK, O_NONBLOCK, O_WRONLY, PIPE_BUF, SEEK_CUR,
     WNOHANG,
 };
@@ -16,6 +17,7 @@ dcpu32_user::entry!(run);
 
 const BLOCKS: usize = 10;
 static mut BROKEN_PIPE: u32 = 0;
+static mut SIGNAL_ACK: i32 = -1;
 
 extern "C" fn broken_pipe(signal: i32) {
     assert_eq!(signal, SIGPIPE);
@@ -29,8 +31,125 @@ fn run() -> i32 {
     endpoint_lifetime();
     nonblocking_io();
     descriptor_inheritance();
+    interrupted_read(0);
+    interrupted_read(SA_RESTART);
+    interrupted_write(0, 4096, 17, Err(EINTR));
+    interrupted_write(SA_RESTART, 4096, 17, Ok(17));
+    interrupted_write(SA_RESTART, 4096 - PIPE_BUF, 2 * PIPE_BUF, Ok(PIPE_BUF));
+    killed_reader();
     let message = b"pipe read, backpressure and atomic writes ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+extern "C" fn notify_signal(signal: i32) {
+    assert_eq!(signal, SIGUSR1);
+    let ack = unsafe { addr_of_mut!(SIGNAL_ACK).read_volatile() };
+    assert_eq!(write(ack, b"H"), Ok(1));
+}
+
+fn arm_signal(ack: i32, flags: u32) {
+    unsafe { addr_of_mut!(SIGNAL_ACK).write_volatile(ack) };
+    sigaction(SIGUSR1, Some(SigAction::handler(notify_signal, 0, flags))).unwrap();
+    assert_eq!(write(ack, b"R"), Ok(1));
+}
+
+fn signal_blocked_child(child: i32, events: i32, signal: i32, turns: usize) {
+    let mut mark = [0];
+    assert_eq!(read(events, &mut mark), Ok(1));
+    assert_eq!(mark, *b"R");
+    // Let the child reach its pipe request, including multipart write setup.
+    for _ in 0..turns {
+        assert_eq!(waitpid(child, WNOHANG), Ok((0, 0)));
+    }
+    kill(child, signal).unwrap();
+    if signal != SIGKILL {
+        assert_eq!(read(events, &mut mark), Ok(1));
+        assert_eq!(mark, *b"H");
+    }
+}
+
+fn interrupted_read(flags: u32) {
+    let (input, output) = pipe().unwrap();
+    let (events, ack) = pipe().unwrap();
+    let child = fork().unwrap();
+    let mut byte = [0];
+    if child == 0 {
+        close(events).unwrap();
+        close(output).unwrap();
+        arm_signal(ack, flags);
+        let result = read(input, &mut byte);
+        if flags == SA_RESTART {
+            assert_eq!(result, Ok(1));
+            assert_eq!(byte, *b"Q");
+        } else {
+            assert_eq!(result, Err(EINTR));
+        }
+        exit(0);
+    }
+    close(ack).unwrap();
+    signal_blocked_child(child, events, SIGUSR1, 12);
+    assert_eq!(write(output, b"Q"), Ok(1));
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(output).unwrap();
+    let expected = usize::from(flags == 0);
+    assert_eq!(read(input, &mut byte), Ok(expected));
+    if expected != 0 {
+        assert_eq!(byte, *b"Q");
+    }
+    close(input).unwrap();
+    close(events).unwrap();
+}
+
+fn interrupted_write(flags: u32, filled: usize, size: usize, expected: Result<usize, u32>) {
+    let (input, output) = pipe().unwrap();
+    let (events, ack) = pipe().unwrap();
+    let mut data = [b'A'; 4096];
+    assert_eq!(write(output, &data[..filled]), Ok(filled));
+    let child = fork().unwrap();
+    if child == 0 {
+        close(input).unwrap();
+        close(events).unwrap();
+        arm_signal(ack, flags);
+        assert_eq!(write(output, &[b'B'; 2 * PIPE_BUF][..size]), expected);
+        exit(0);
+    }
+    close(output).unwrap();
+    close(ack).unwrap();
+    signal_blocked_child(child, events, SIGUSR1, 12 + 4 * size.div_ceil(8));
+    assert_eq!(read(input, &mut data[..filled]), Ok(filled));
+    assert!(data[..filled].iter().all(|&byte| byte == b'A'));
+    let sent = expected.unwrap_or(0);
+    if sent != 0 {
+        assert_eq!(read(input, &mut data[..sent]), Ok(sent));
+        assert!(data[..sent].iter().all(|&byte| byte == b'B'));
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(read(input, &mut data[..1]), Ok(0));
+    close(input).unwrap();
+    close(events).unwrap();
+}
+
+fn killed_reader() {
+    let (input, output) = pipe().unwrap();
+    let (events, ack) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(output).unwrap();
+        close(events).unwrap();
+        assert_eq!(write(ack, b"R"), Ok(1));
+        let _ = read(input, &mut [0]);
+        exit(99);
+    }
+    close(ack).unwrap();
+    signal_blocked_child(child, events, SIGKILL, 12);
+    assert_eq!(waitpid(child, 0), Ok((child, SIGKILL)));
+    assert_eq!(write(output, b"Q"), Ok(1));
+    let mut byte = [0];
+    assert_eq!(read(input, &mut byte), Ok(1));
+    assert_eq!(byte, *b"Q");
+    close(output).unwrap();
+    close(input).unwrap();
+    close(events).unwrap();
 }
 
 fn nonblocking_io() {

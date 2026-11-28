@@ -1,6 +1,8 @@
 use crate::{protocol::*, EIO};
 #[cfg(target_arch = "dcpu32")]
 use crate::transport::{call, call_words};
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_os_abi::signal::RESTART_DEFERRED;
 
 fn write_with(
     fd: i32,
@@ -28,7 +30,24 @@ fn write_with(
 }
 
 #[cfg(target_arch = "dcpu32")]
+fn restart_deferred<T>(mut attempt: impl FnMut() -> Result<T, u32>) -> Result<T, u32> {
+    loop {
+        match attempt() {
+            Err(RESTART_DEFERRED) => (),
+            result => return result,
+        }
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
+    // A deferred write can be the final message of a multipart upload.
+    // Retrying the whole attempt is safe only before any bytes were written.
+    restart_deferred(|| write_once(fd, bytes))
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn write_once(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
     if bytes.len() <= INLINE {
         return write_with(fd, bytes, call);
     }
@@ -127,8 +146,10 @@ pub(crate) unsafe fn read_into(fd: i32, buffer: *mut u8, len: usize) -> Result<u
             }
         }
     }
-    read_inline(fd, len, |start, part| {
-        unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), buffer.add(start), part.len()) };
+    restart_deferred(|| {
+        read_inline(fd, len, |start, part| {
+            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), buffer.add(start), part.len()) };
+        })
     })
 }
 

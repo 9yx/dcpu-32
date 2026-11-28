@@ -79,6 +79,10 @@ impl PipeState {
         reply
     }
 
+    pub(super) fn cancel(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
+
     pub(super) fn resume(&mut self, pipes: &mut Pipes) -> Option<Message> {
         let reply = self.try_pipe(pipes, self.pending?)?;
         self.pending = None;

@@ -1,5 +1,5 @@
 //! Signal dispositions and delivery at the boundary of user execution.
-use super::{process::listed, Context, Kernel, State, WaitTarget, A, EINVAL, EPERM, ESRCH, SP};
+use super::{process::listed, Context, Kernel, State, WaitTarget, A, EINVAL, EPERM, ESRCH, SERVER, SP};
 use dcpu32_os_abi::signal::*;
 
 const LINK: usize = 14;
@@ -7,6 +7,13 @@ const STACK_ALIGNMENT: u32 = 16;
 const ARGUMENT_HOME_BYTES: u32 = 16;
 const NESTING: usize = 8;
 const EINTR: u32 = 4;
+
+#[derive(Clone, Copy)]
+pub(super) enum InterruptedCall {
+    None,
+    Wait,
+    Deferred,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct UserIds {
@@ -129,8 +136,12 @@ impl Signals {
         Ok(saved.context)
     }
 
-    fn deliver(&mut self, user: &mut Context, interrupted_wait: bool) -> Result<(), u32> {
-        let ready = self.pending & !self.mask;
+    pub(super) fn deliverable(&self) -> u32 {
+        self.pending & !self.mask
+    }
+
+    fn deliver(&mut self, user: &mut Context, interrupted: InterruptedCall) -> Result<(), u32> {
+        let ready = self.deliverable();
         if ready == 0 {
             return Ok(());
         }
@@ -141,13 +152,17 @@ impl Signals {
         if action.handler == SIG_DFL {
             return Err(index as u32 + 1);
         }
-        if interrupted_wait {
-            if action.flags & SA_RESTART != 0 {
+        let restart = action.flags & SA_RESTART != 0;
+        match interrupted {
+            InterruptedCall::None => (),
+            InterruptedCall::Wait if restart => {
                 // The trap saved the PC immediately after the four-byte syscall.
                 user.pc = user.pc.wrapping_sub(4);
-            } else {
-                user.complete(u32::MAX, 0, [EINTR, 0, 0, 0]);
             }
+            InterruptedCall::Deferred if restart => {
+                user.complete(u32::MAX, 0, [RESTART_DEFERRED, 0, 0, 0]);
+            }
+            _ => user.complete(u32::MAX, 0, [EINTR, 0, 0, 0]),
         }
         let stack = (user.regs[SP] & !(STACK_ALIGNMENT - 1))
             .checked_sub(ARGUMENT_HOME_BYTES).ok_or(SIGSEGV as u32)?;
@@ -182,7 +197,7 @@ mod tests {
         signals.raise(SIGUSR1).unwrap();
         let mut context = Context { pc: 0x1010, root: 0x4000, ..Context::EMPTY };
         context.regs[SP] = 0x9100;
-        signals.deliver(&mut context, false).unwrap();
+        signals.deliver(&mut context, InterruptedCall::None).unwrap();
         assert_eq!((context.pc, context.regs[A], context.regs[SP]), (0x2000, SIGUSR1 as u32, 0x90f0));
         assert_eq!(context.regs[LINK], 0x3000);
         assert_eq!(signals.mask, signal | other);
@@ -223,13 +238,20 @@ impl Kernel {
             result = Ok(());
             if number != 0 && task.alive() {
                 task.signals.raise(number).expect("validated signal");
-                if matches!(task.state, State::WaitingChild(_))
-                    && task.signals.pending & !task.signals.mask != 0
-                {
-                    task.interrupted_wait = true;
-                    task.state = State::Ready;
+                if task.signals.deliverable() != 0 {
+                    match task.state {
+                        State::WaitingChild(_) => {
+                            task.interrupted = InterruptedCall::Wait;
+                            task.state = State::Ready;
+                        }
+                        State::DeferredReply => self.deferred_interrupts |= 1 << slot,
+                        _ => (),
+                    }
                 }
             }
+        }
+        if self.deferred_interrupts != 0 && self.tasks[SERVER].state == State::Receiving(true) {
+            self.receive(SERVER, true);
         }
         match result {
             Ok(()) => self.tasks[caller].frame.complete(0, 0, [0; 4]),
@@ -262,8 +284,8 @@ impl Kernel {
     pub(super) fn deliver_user_signal(&mut self) {
         let task = &mut self.tasks[self.current];
         if task.state == State::Ready && task.signals.pending != 0 {
-            let interrupted_wait = core::mem::take(&mut task.interrupted_wait);
-            if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted_wait) {
+            let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
+            if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted) {
                 self.terminate(signal);
             }
         }
