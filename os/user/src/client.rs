@@ -756,18 +756,21 @@ fn exec_with_args(
     envp: &[&[u8]],
     execute: impl FnOnce(&[u8]) -> Result<core::convert::Infallible, u32>,
 ) -> Result<core::convert::Infallible, u32> {
-    execute(encode_arguments(argv, envp)?.encoded())
+    let mut args = crate::exec::Arguments::new();
+    encode_arguments(&mut args, argv, envp)?;
+    execute(args.encoded())
 }
 
 #[cfg(target_arch = "dcpu32")]
-pub(crate) fn encode_arguments(argv: &[&[u8]], envp: &[&[u8]]) -> Result<crate::exec::Arguments, u32> {
-    let mut args = crate::exec::Arguments::new();
+pub(crate) fn encode_arguments(
+    args: &mut crate::exec::Arguments, argv: &[&[u8]], envp: &[&[u8]],
+) -> Result<(), u32> {
     for (group, strings) in [argv, envp].into_iter().enumerate() {
         for &string in strings {
             args.push(group, string)?;
         }
     }
-    Ok(args)
+    Ok(())
 }
 
 #[cfg(target_arch = "dcpu32")]

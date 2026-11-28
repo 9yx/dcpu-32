@@ -1,16 +1,13 @@
 //! C bindings for the guest's `<spawn.h>`.
 use super::{spawn, validate_flags, Attributes, FileActions, DEFAULT_PATH};
 use crate::{
-    ffi::{bounded_string, encode_c_arguments},
+    ffi::{bounded_string, caller_path, encode_c_arguments},
     signal::SigSet,
     ENAMETOOLONG, PATH_MAX,
 };
-use core::ffi::{c_char, c_int, c_short, CStr};
+use core::ffi::{c_char, c_int, c_short};
 
-/// A C program's entry point initializes this from the startup block.
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static mut environ: *mut *mut c_char = core::ptr::null_mut();
+pub use crate::ffi::environ;
 
 fn status(result: Result<(), u32>) -> c_int {
     result.err().unwrap_or(0) as c_int
@@ -142,21 +139,6 @@ pub unsafe extern "C" fn posix_spawnattr_setflags(attrs: *mut Attributes, flags:
     status(validate_flags(flags as u32).map(|()| unsafe { (*attrs).flags = flags as u32 }))
 }
 
-/// The environment provided by C startup is a null-terminated pointer vector.
-unsafe fn caller_path<'a>() -> Option<&'a [u8]> {
-    let mut entry = unsafe { environ };
-    if !entry.is_null() {
-        while !unsafe { entry.read() }.is_null() {
-            let value = unsafe { CStr::from_ptr(entry.read()) }.to_bytes();
-            if let Some(path) = value.strip_prefix(b"PATH=") {
-                return Some(path);
-            }
-            entry = unsafe { entry.add(1) };
-        }
-    }
-    None
-}
-
 macro_rules! spawn_entry {
     ($name:ident, $search:expr) => {
         /// # Safety
@@ -179,7 +161,7 @@ macro_rules! spawn_entry {
                 } else {
                     None
                 };
-                spawn(file, path, unsafe { actions.as_ref() }, unsafe { attrs.as_ref() }, args.encoded())
+                spawn(file, path, unsafe { actions.as_ref() }, unsafe { attrs.as_ref() }, &mut args)
             })();
             match result {
                 Ok(child) => {

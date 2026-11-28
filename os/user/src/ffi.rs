@@ -1,5 +1,9 @@
 //! DCPU32 ILP32 C ABI. Rust clients can use the slice-based safe wrappers.
 
+mod exec;
+pub use exec::{environ, execl, execle, execlp, execv, execve, execvp, fexecve};
+pub(crate) use exec::{caller_path, encode_c_arguments};
+
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
 use core::slice;
@@ -978,72 +982,6 @@ pub(crate) unsafe fn bounded_string<'a>(
         }
     }
     Err(too_long)
-}
-
-/// # Safety
-/// The path and each vector element are readable NUL-terminated C strings.
-/// Both vectors are readable arrays ending in a null pointer. All inputs
-/// must remain valid for this call. Success replaces the calling program.
-#[no_mangle]
-pub unsafe extern "C" fn execve(
-    path: *const core::ffi::c_char,
-    argv: *const *const core::ffi::c_char,
-    envp: *const *const core::ffi::c_char,
-) -> c_int {
-    match unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) } {
-        Ok(path) => unsafe {
-            exec_with_vectors(argv, envp, |args| crate::client::exec_encoded(path, args))
-        },
-        Err(errno) => failure(errno as c_int) as c_int,
-    }
-}
-
-/// # Safety
-/// Both vectors are readable arrays ending in a null pointer. The strings
-/// and vectors must remain valid for this call.
-#[no_mangle]
-pub unsafe extern "C" fn fexecve(
-    fd: c_int,
-    argv: *const *const c_char,
-    envp: *const *const c_char,
-) -> c_int {
-    unsafe { exec_with_vectors(argv, envp, |args| crate::client::fexec_encoded(fd, args)) }
-}
-
-unsafe fn exec_with_vectors(
-    argv: *const *const c_char,
-    envp: *const *const c_char,
-    execute: impl FnOnce(&[u8]) -> Result<core::convert::Infallible, u32>,
-) -> c_int {
-    match unsafe { encode_c_arguments(argv, envp) }.and_then(|mut args| execute(args.encoded())) {
-        Err(errno) => failure(errno as c_int) as c_int,
-        Ok(never) => match never {},
-    }
-}
-
-/// Both vectors point to NUL-terminated arrays of C strings.
-pub(crate) unsafe fn encode_c_arguments(
-    argv: *const *const c_char,
-    envp: *const *const c_char,
-) -> Result<crate::exec::Arguments, u32> {
-    let mut args = crate::exec::Arguments::new();
-    for (group, vector) in [argv, envp].into_iter().enumerate() {
-        if vector.is_null() {
-            return Err(EFAULT as u32);
-        }
-        for i in 0..=crate::exec::MAX_STRINGS {
-            let string = unsafe { vector.add(i).read() };
-            if string.is_null() {
-                break;
-            }
-            if i == crate::exec::MAX_STRINGS {
-                return Err(crate::E2BIG);
-            }
-            let bytes = unsafe { bounded_string(string, dcpu32_os_abi::EXEC_ARG_MAX, crate::E2BIG) }?;
-            args.push(group, bytes)?;
-        }
-    }
-    Ok(args)
 }
 
 #[no_mangle]

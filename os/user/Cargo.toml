@@ -170,3 +170,8 @@ bench = false
 name = "spawn-probe"
 test = false
 bench = false
+
+[[bin]]
+name = "exec-search-probe"
+test = false
+bench = false

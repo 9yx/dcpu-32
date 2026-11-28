@@ -10,8 +10,8 @@ use super::{syntax::{CaseArms, CommandList, Compound, ForItems, ForLoop, Link, L
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
-    close, dup2, execve, exit, fcntl, fork, getcwd, getpid, open, pipe, tcgetattr, waitpid,
-    CWD_MAX, EACCES, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
+    close, dup2, execvp, exit, fcntl, fork, getcwd, getpid, open, pipe, tcgetattr, waitpid,
+    CWD_MAX, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY,
 };
 
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
@@ -1012,9 +1012,6 @@ impl Shell<'_> {
     }
 
     fn exec(&self, name: &[u8], args: &[&[u8]]) -> u8 {
-        if name.is_empty() {
-            return 127;
-        }
         let mut environment = [&[][..]; 128];
         let view = self.variables.view();
         let mut count = 0;
@@ -1023,34 +1020,12 @@ impl Shell<'_> {
             *slot = entry;
             count += 1;
         }
-        let env = &environment[..count];
-        if name.contains(&b'/') {
-            return match exec_error(name, args, env) {
-                ENOENT | ENOTDIR => 127,
-                _ => 126,
-            };
+        let path = view.value(b"PATH").unwrap_or(&DEFAULT_PATH[5..]);
+        match execvp(name, Some(path), args, &environment[..count]) {
+            Err(ENOENT | ENOTDIR) => 127,
+            Err(_) => 126,
+            Ok(never) => match never {},
         }
-        let mut candidate = [0; PATH_MAX];
-        let mut status = 127;
-        for dir in view.value(b"PATH").unwrap_or(&DEFAULT_PATH[5..]).split(|&byte| byte == b':') {
-            let separator = usize::from(!dir.is_empty() && !dir.ends_with(b"/"));
-            let len = dir.len() + separator + name.len();
-            if len >= candidate.len() {
-                status = 126;
-                continue;
-            }
-            candidate[..dir.len()].copy_from_slice(dir);
-            if separator != 0 {
-                candidate[dir.len()] = b'/';
-            }
-            candidate[dir.len() + separator..len].copy_from_slice(name);
-            match exec_error(&candidate[..len], args, env) {
-                ENOENT | ENOTDIR => (),
-                EACCES => status = 126,
-                _ => return 126,
-            }
-        }
-        status
     }
 }
 
@@ -1068,13 +1043,6 @@ fn write_export(name: &[u8], value: Option<&[u8]>) -> Result<(), u32> {
         write_all(1, b"'")?;
     }
     write_all(1, b"\n")
-}
-
-fn exec_error(path: &[u8], argv: &[&[u8]], env: &[&[u8]]) -> u32 {
-    match execve(path, argv, env) {
-        Err(errno) => errno,
-        Ok(value) => match value {},
-    }
 }
 
 fn empty_input() -> Result<(), u32> {

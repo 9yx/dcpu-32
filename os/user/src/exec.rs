@@ -3,9 +3,16 @@
 use crate::{
     archive::BlockDevice, credentials::{Credentials, FileAccess, EXECUTE}, filesystem::{FileSystem, Node},
     pathname::AbsolutePath,
-    E2BIG, EINVAL, EISDIR, ENOEXEC,
+    E2BIG, EACCES, EINVAL, ENOMEM,
 };
 use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX};
+
+#[cfg(target_arch = "dcpu32")]
+mod search;
+#[cfg(target_arch = "dcpu32")]
+pub(crate) use search::{exec_path, execvp_with_args, DEFAULT_PATH};
+#[cfg(target_arch = "dcpu32")]
+pub use search::execvp;
 
 pub(crate) const MAX_STRINGS: usize = 128;
 
@@ -34,6 +41,36 @@ impl Arguments {
         self.bytes[end] = 0;
         self.used = end + 1;
         self.counts[group] += 1;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    fn set_shell_arguments(&mut self, path: &[u8]) -> Result<(), u32> {
+        let separator = path.starts_with(b"-") || path.starts_with(b"+");
+        let prefix = [Some(b"sh".as_slice()), separator.then_some(b"--".as_slice()), Some(path)];
+        let argc = self.counts[0].saturating_sub(1) + 2 + u16::from(separator);
+        let tail = if self.counts[0] == 0 {
+            4
+        } else {
+            self.bytes[4..self.used].iter().position(|&byte| byte == 0).ok_or(EINVAL)? + 5
+        };
+        let next = 4 + prefix.iter().flatten().map(|value| value.len() + 1).sum::<usize>();
+        let used = next + self.used - tail;
+        if argc as usize > MAX_STRINGS || used > self.bytes.len() {
+            return Err(E2BIG);
+        }
+
+        // Move the original argv[1..] and environment together.
+        self.bytes.copy_within(tail..self.used, next);
+        let mut start = 4;
+        for value in prefix.into_iter().flatten() {
+            let end = start + value.len();
+            self.bytes[start..end].copy_from_slice(value);
+            self.bytes[end] = 0;
+            start = end + 1;
+        }
+        self.counts[0] = argc;
+        self.used = used;
         Ok(())
     }
 
@@ -89,11 +126,11 @@ impl ExecTransfer {
         &mut self, file: Node, path: AbsolutePath, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
     ) -> Result<(), u32> {
         if file.is_directory() {
-            return Err(EISDIR);
+            return Err(EACCES);
         }
         fs.require_access(credentials.effective(), file, EXECUTE)?;
         if fs.stat(file)?.st_size > EXEC_IMAGE_MAX as i64 {
-            return Err(ENOEXEC);
+            return Err(ENOMEM);
         }
         self.file = Some(file);
         self.path = path;
@@ -140,7 +177,7 @@ impl ExecTransfer {
         }
         fs.require_access(credentials.effective(), file, EXECUTE)?;
         let stat = fs.stat(file)?;
-        let elf = image.get_mut(..stat.st_size as usize).ok_or(ENOEXEC)?;
+        let elf = image.get_mut(..stat.st_size as usize).ok_or(ENOMEM)?;
         fs.read_image(file, path, elf)?;
         prepare(elf, args)?;
         Ok(FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid })

@@ -1,0 +1,44 @@
+"""Run the executable search, shell fallback and C vector/list calls in the guest."""
+import io
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+emulator, probe, shell, *images = sys.argv[1:]
+script = (b'test "$0" = /scripts/check && test "$#" = 1 && '
+          b'test "$1" = "hello world" && test "$EXEC_MARK" = kept && exit 71\nexit 11\n')
+foreign = bytearray(Path(probe).read_bytes())
+struct.pack_into("<H", foreign, 18, 3)  # ELF e_machine = EM_386
+
+with tempfile.TemporaryDirectory() as tmp:
+    volume = Path(tmp) / "exec-search.ustar"
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        for name in ("bin", "denied", "scripts"):
+            entry = tarfile.TarInfo(name)
+            entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(entry)
+        for name, data, mode in (
+            ("bin/sh", Path(shell).read_bytes(), 0o755),
+            ("bin/exec-search-probe", Path(probe).read_bytes(), 0o755),
+            ("bin/foreign", foreign, 0o755),
+            ("scripts/foreign", b"exit 99\n", 0o755),
+            ("denied/check", b"exit 90\n", 0o644),
+            ("scripts/check", script, 0o755),
+            ("scripts/-check", b'test "$0" = "-check" && exit 74\nexit 12\n', 0o755),
+        ):
+            entry = tarfile.TarInfo(name)
+            entry.size, entry.mode = len(data), mode
+            archive.addfile(entry, io.BytesIO(data))
+
+    for image in images:
+        result = subprocess.run(
+            [emulator, "run", image, "70000000", "--ram-mib", "16", "--disk-ro", str(volume)],
+            capture_output=True, timeout=30,
+        )
+        assert result.returncode == 0, result
+        assert result.stdout == b"exec family ok\nconsole: stopped\n", result
+        assert b"Halted " in result.stderr, result
+print("POSIX exec family passed with native ELF, PATH, script fallback, ENOEXEC, and C argv/envp")

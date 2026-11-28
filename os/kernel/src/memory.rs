@@ -12,6 +12,7 @@ const _: () = assert!(IO_BUFFER_MAX <= PAGE as usize);
 const ENTRIES: u32 = PAGE / 4;
 const FRAME: u32 = !(PAGE - 1);
 const ENOMEM: u32 = 12;
+const EINVAL: u32 = 22;
 const EFAULT: u32 = 14;
 // Dispatch uses the root page number as a 16-bit ASID.
 const ASID_LIMIT: u32 = PAGE * (1 << 16);
@@ -146,7 +147,7 @@ impl ForkMemory {
         let file = self
             .image
             .get_mut(..request.image_len as usize)
-            .ok_or(exec::ENOEXEC)?;
+            .ok_or(ENOMEM)?;
         let mut arg_bytes = [0; EXEC_ARG_MAX];
         let args = arg_bytes
             .get_mut(..request.args_len as usize)
@@ -413,7 +414,7 @@ impl Destination {
         let entry = unsafe { slot.read() };
         if entry != 0 {
             if entry & !FRAME != flags {
-                return Err(exec::ENOEXEC);
+                return Err(EINVAL);
             }
             return Ok(entry & FRAME);
         }
@@ -613,7 +614,7 @@ mod tests {
             file[field..field + 4].copy_from_slice(&value.to_le_bytes());
             assert_eq!(
                 exec::load(&file, &[0; 4], &mut Sink),
-                Err(exec::ENOEXEC),
+                Err(if field == 0 { exec::ENOEXEC } else { EINVAL }),
                 "field {field}, value {value:x}"
             );
         }
@@ -676,7 +677,7 @@ mod tests {
         write(flags, &7u32.to_le_bytes());
         assert_eq!(
             unsafe { memory.prepare_exec_in(base, req) },
-            Err(exec::ENOEXEC)
+            Err(EINVAL)
         );
         ram.copy_user(first.root, 0x4100, &mut state[..4]).unwrap();
         assert_eq!(&state[..4], b"code");

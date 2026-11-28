@@ -36,6 +36,12 @@ _Static_assert(sizeof(off_t) == 8, "large file offsets");
 _Static_assert(sizeof(posix_spawnattr_t) == 16 && sizeof(posix_spawn_file_actions_t) == 4872 &&
                _Alignof(posix_spawnattr_t) == 4 && _Alignof(posix_spawn_file_actions_t) == 4,
                "spawn ABI");
+int check_exec_family(char **argv, char **envp) {
+    return execv(argv[0], argv) || execvp(argv[0], argv) ||
+           execl(argv[0], argv[0], (char *)0) ||
+           execle(argv[0], argv[0], "one", "two", "three", (char *)0, envp) ||
+           execlp(argv[0], argv[0], (char *)0);
+}
 int check_spawn(pid_t *pid, char **argv) {
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
@@ -245,7 +251,7 @@ printf '0 rx 255\n' > "$tmp/events"
 printf 'ABCDEFGH12345678Z' > "$tmp/data"
 mkdir "$tmp/sub"
 tar --format=ustar -C "$tmp" -cf "$tmp/volume.ustar" data sub
-"$root/target/release/dcpu32" run "$tmp/image.bin" 1500000 --ram-mib 16 --events "$tmp/events" \
+"$root/target/release/dcpu32" run "$tmp/image.bin" 2000000 --ram-mib 16 --events "$tmp/events" \
     --disk-ro "$tmp/volume.ustar" > "$tmp/out" 2> "$tmp/status"
 printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
 grep -q 'Halted ' "$tmp/status"

@@ -431,6 +431,23 @@ _start:
     LI B, 32512 ; Child-side ENOENT yields wait status 127 << 8.
     BNE A, B, fail
 
+    ; execle consumes the list terminator and the following environment slot.
+    LA A, missing
+    LA B, missing
+    SET C, B
+    SET X, B
+    STW B, [SP+16]
+    STW ZERO, [SP+20]
+    ADDI Y, SP, 32
+    STW Y, [SP+24]
+    CALL execle
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW C, [A]
+    LI B, 2
+    BNE C, B, fail
+
     LI A, 1
     SET C, ZERO
     SET X, ZERO

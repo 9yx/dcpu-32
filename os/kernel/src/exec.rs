@@ -68,7 +68,11 @@ fn start_block(args: &[u8], output: &mut [u8]) -> Result<usize, u32> {
 }
 
 pub(super) fn load(file: &[u8], args: &[u8], dest: &mut impl AddressSpace) -> Result<u32, u32> {
-    let h = file.get(..52).ok_or(ENOEXEC)?;
+    // Keep ELF files out of the command-interpreter fallback in execvp.
+    if !file.starts_with(b"\x7fELF") {
+        return Err(ENOEXEC);
+    }
+    let h = file.get(..52).ok_or(EINVAL)?;
     if &h[..9] != b"\x7fELF\x01\x01\x01\x00\x00"
         || half(h, 16) != 2
         || half(h, 18) != 0
@@ -77,16 +81,16 @@ pub(super) fn load(file: &[u8], args: &[u8], dest: &mut impl AddressSpace) -> Re
         || half(h, 40) != 52
         || half(h, 42) != 32
     {
-        return Err(ENOEXEC);
+        return Err(EINVAL);
     }
     let count = half(h, 44);
     let pc = word(h, 24);
     if count == 0 || count == u16::MAX || pc & 3 != 0 {
-        return Err(ENOEXEC);
+        return Err(EINVAL);
     }
     let start = word(h, 28);
-    let end = start.checked_add(u32::from(count) * 32).ok_or(ENOEXEC)?;
-    let headers = file.get(start as usize..end as usize).ok_or(ENOEXEC)?;
+    let end = start.checked_add(u32::from(count) * 32).ok_or(EINVAL)?;
+    let headers = file.get(start as usize..end as usize).ok_or(EINVAL)?;
     let mut launch = [0u8; 24 + 8 * MAX_STRINGS + EXEC_ARG_MAX];
     let launch_size = start_block(args, &mut launch)?;
     let launch_end = STACK_TOP + (launch_size as u32).next_multiple_of(PAGE);
@@ -98,7 +102,7 @@ pub(super) fn load(file: &[u8], args: &[u8], dest: &mut impl AddressSpace) -> Re
         match word(header, 0) {
             0 => continue, // PT_NULL
             1 => (),
-            _ => return Err(ENOEXEC),
+            _ => return Err(EINVAL),
         }
         let offset = word(header, 4);
         let va = word(header, 8);
@@ -113,24 +117,24 @@ pub(super) fn load(file: &[u8], args: &[u8], dest: &mut impl AddressSpace) -> Re
             || (flags & 2 != 0 && flags != 6)
             || file_size > size
         {
-            return Err(ENOEXEC);
+            return Err(EINVAL);
         }
         previous_va = va;
-        let file_end = offset.checked_add(file_size).ok_or(ENOEXEC)?;
+        let file_end = offset.checked_add(file_size).ok_or(EINVAL)?;
         let data = file
             .get(offset as usize..file_end as usize)
-            .ok_or(ENOEXEC)?;
+            .ok_or(EINVAL)?;
         if size == 0 {
             continue;
         }
-        let end = va.checked_add(size).ok_or(ENOEXEC)?;
+        let end = va.checked_add(size).ok_or(EINVAL)?;
         if va < PAGE
             || end > MMIO
             || (va < launch_end && end > STACK_TOP - STACK_SIZE)
             || va < previous_end
             || (flags != previous_flags && va < previous_end.next_multiple_of(PAGE))
         {
-            return Err(ENOEXEC);
+            return Err(EINVAL);
         }
         previous_end = end;
         previous_flags = flags;
@@ -141,7 +145,7 @@ pub(super) fn load(file: &[u8], args: &[u8], dest: &mut impl AddressSpace) -> Re
         dest.region(va, size, data, pte_flags)?;
     }
     if !entry_found {
-        return Err(ENOEXEC);
+        return Err(EINVAL);
     }
     dest.region(STACK_TOP - STACK_SIZE, STACK_SIZE, &[], 0x17)?;
     dest.region(STACK_TOP, launch_size as u32, &launch[..launch_size], 0x17)?;

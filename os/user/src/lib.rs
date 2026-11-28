@@ -8,6 +8,8 @@ mod credentials;
 mod descriptors;
 pub mod dirent;
 mod exec;
+#[cfg(target_arch = "dcpu32")]
+pub use exec::execvp;
 mod filesystem;
 pub mod lock;
 mod record_locks;
@@ -38,6 +40,7 @@ pub const ESRCH: u32 = 3;
 pub const EINTR: u32 = 4;
 pub const EBADF: u32 = 9;
 pub const EAGAIN: u32 = 11;
+pub const ENOMEM: u32 = 12;
 pub const EMFILE: u32 = 24;
 pub const ENFILE: u32 = 23;
 pub const EPIPE: u32 = 32;

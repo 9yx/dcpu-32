@@ -1,11 +1,11 @@
 //! Child setup for POSIX spawn. File actions use the normal POSIX service.
 use crate::{
-    client::{encode_arguments, exec_encoded},
+    client::encode_arguments,
+    exec::{exec_path, Arguments, DEFAULT_PATH},
     descriptors::OPEN_MAX,
     signal::{sigaction, sigfillset, signal_bit, sigprocmask, SigAction, SigSet, SIGKILL,
              SIGSTOP, SIG_BLOCK, SIG_SETMASK},
-    EACCES, EBADF, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, FD_CLOEXEC, F_GETFD,
-    F_SETFD, PATH_MAX,
+    EBADF, EINVAL, ENAMETOOLONG, ENOENT, ENOEXEC, ENOMEM, FD_CLOEXEC, F_GETFD, F_SETFD, PATH_MAX,
 };
 use dcpu32_os_abi::signal::SIGNALS;
 
@@ -19,10 +19,8 @@ pub const POSIX_SPAWN_SETSID: u32 = 16;
 const FLAGS: u32 = POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF
     | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSID;
 const GROUP_OR_SESSION: u32 = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSID;
-const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin";
 const MAX_ACTIONS: usize = 32;
 const PATH_BYTES: usize = 4096;
-const ENOMEM: u32 = 12;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -181,7 +179,9 @@ pub fn posix_spawn(
     path: &[u8], actions: Option<&FileActions>, attrs: Option<&Attributes>,
     argv: &[&[u8]], envp: &[&[u8]],
 ) -> Result<i32, u32> {
-    spawn(path, None, actions, attrs, encode_arguments(argv, envp)?.encoded())
+    let mut args = Arguments::new();
+    encode_arguments(&mut args, argv, envp)?;
+    spawn(path, None, actions, attrs, &mut args)
 }
 
 /// Search the caller's PATH. A relative directory is evaluated after file actions.
@@ -189,12 +189,14 @@ pub fn posix_spawnp(
     file: &[u8], path: Option<&[u8]>, actions: Option<&FileActions>, attrs: Option<&Attributes>,
     argv: &[&[u8]], envp: &[&[u8]],
 ) -> Result<i32, u32> {
-    spawn(file, Some(path.unwrap_or(DEFAULT_PATH)), actions, attrs, encode_arguments(argv, envp)?.encoded())
+    let mut args = Arguments::new();
+    encode_arguments(&mut args, argv, envp)?;
+    spawn(file, Some(path.unwrap_or(DEFAULT_PATH)), actions, attrs, &mut args)
 }
 
 fn spawn(
     file: &[u8], search: Option<&[u8]>, actions: Option<&FileActions>,
-    attrs: Option<&Attributes>, args: &[u8],
+    attrs: Option<&Attributes>, args: &mut Arguments,
 ) -> Result<i32, u32> {
     validate_path(file)?;
     if file.is_empty() {
@@ -210,7 +212,8 @@ fn spawn(
     let mask = sigprocmask(SIG_BLOCK, Some(sigfillset()))?;
     let pid = crate::fork();
     if pid == Ok(0) {
-        let _ = prepare_child(attrs, mask, actions).and_then(|()| execute(file, search, args));
+        let _ = prepare_child(attrs, mask, actions)
+            .and_then(|()| exec_path(file, search, args, |_, _| Err(ENOEXEC)));
         crate::exit(127);
     }
     sigprocmask(SIG_SETMASK, Some(mask))?;
@@ -246,30 +249,4 @@ fn prepare_child(attrs: Attributes, mask: SigSet, actions: Option<&FileActions>)
         actions.apply()?;
     }
     Ok(())
-}
-
-fn execute(file: &[u8], search: Option<&[u8]>, args: &[u8]) -> Result<core::convert::Infallible, u32> {
-    let Some(path) = search.filter(|_| !file.contains(&b'/')) else {
-        return exec_encoded(file, args);
-    };
-    let mut candidate = [0; PATH_MAX];
-    let mut error = ENOENT;
-    for directory in path.split(|&byte| byte == b':') {
-        let slash = usize::from(!directory.is_empty() && !directory.ends_with(b"/"));
-        if directory.len() >= PATH_MAX - file.len() - slash {
-            continue;
-        }
-        let start = directory.len() + slash;
-        candidate[..directory.len()].copy_from_slice(directory);
-        if slash == 1 {
-            candidate[start - 1] = b'/';
-        }
-        candidate[start..start + file.len()].copy_from_slice(file);
-        match exec_encoded(&candidate[..start + file.len()], args) {
-            Err(ENOENT | ENOTDIR) => {}
-            Err(EACCES | EISDIR) => error = EACCES,
-            result => return result,
-        }
-    }
-    Err(error)
 }
