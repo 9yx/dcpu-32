@@ -1,6 +1,10 @@
 #![no_std]
 #![no_main]
 
+use core::ptr::addr_of_mut;
+use dcpu32_user::signal::{
+    sigaction, signal_bit, sigpending, sigprocmask, SigAction, SIGPIPE, SIG_BLOCK, SIG_UNBLOCK,
+};
 use dcpu32_user::{
     close, dup, dup2, dup3, exit, fcntl, fork, lseek, pipe, pipe2, read, waitpid, write, EAGAIN,
     EBADF, EPIPE, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK, F_GETFD,
@@ -11,6 +15,13 @@ use dcpu32_user::{
 dcpu32_user::entry!(run);
 
 const BLOCKS: usize = 10;
+static mut BROKEN_PIPE: u32 = 0;
+
+extern "C" fn broken_pipe(signal: i32) {
+    assert_eq!(signal, SIGPIPE);
+    let count = addr_of_mut!(BROKEN_PIPE);
+    unsafe { count.write_volatile(count.read_volatile() + 1) };
+}
 
 fn run() -> i32 {
     read_and_eof_after_fault();
@@ -178,7 +189,25 @@ fn endpoint_lifetime() {
     assert_eq!(read(other, &mut byte), Ok(1));
     assert_eq!(byte, [b'Q']);
     close(other).unwrap();
+    assert_eq!(write(output, b""), Ok(0));
+    let child = fork().unwrap();
+    if child == 0 {
+        let _ = write(output, b"no reader");
+        exit(99);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, SIGPIPE)));
+    sigaction(SIGPIPE, Some(SigAction::handler(broken_pipe, 0, 0))).unwrap();
     assert_eq!(write(output, b"no reader"), Err(EPIPE));
+    assert_eq!(unsafe { addr_of_mut!(BROKEN_PIPE).read_volatile() }, 1);
+    let bit = signal_bit(SIGPIPE).unwrap();
+    assert_eq!(sigprocmask(SIG_BLOCK, Some(bit)), Ok(0));
     assert_eq!(write(output, b"x"), Err(EPIPE));
+    assert_eq!(sigpending(), Ok(bit));
+    assert_eq!(sigprocmask(SIG_UNBLOCK, Some(bit)), Ok(bit));
+    assert_eq!(unsafe { addr_of_mut!(BROKEN_PIPE).read_volatile() }, 2);
+    sigaction(SIGPIPE, Some(SigAction::IGNORE)).unwrap();
+    assert_eq!(write(output, b"x"), Err(EPIPE));
+    assert_eq!(sigpending(), Ok(0));
+    sigaction(SIGPIPE, Some(SigAction::DEFAULT)).unwrap();
     close(output).unwrap();
 }

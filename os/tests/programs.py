@@ -91,7 +91,7 @@ exit $?
             ("script", b"missing | :\nexit $?\n",
              b"sh: missing: not found\nshell status 0\n"),
             ("script", b"cat 'data file' | :\nexit $?\n",
-             b"cat: cannot write stdout\nshell status 0\n"),
+             b"shell status 0\n"),
             ("command", b"/sample\nexit $?", b"sh: /sample: cannot execute\nshell status 126\n"),
             ("command", b"cat | | wc\nwc -l /sample",
              b"sh: syntax error\nshell status 2\n"),

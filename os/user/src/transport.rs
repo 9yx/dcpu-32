@@ -94,6 +94,12 @@ pub fn reply(caller: u32, words: Message) -> bool {
     invoke(3, caller, words).status == 0
 }
 
+/// Complete the current or a deferred call and deliver a signal to its caller.
+pub fn reply_with_signal(caller: u32, mut words: Message, signal: i32) -> bool {
+    words[3] = signal as u32;
+    invoke(dcpu32_os_abi::signal::REPLY_SIGNAL, caller, words).status == 0
+}
+
 pub fn exit(status: i32) -> ! {
     invoke(0, status as u32, [0; 4]);
     loop {

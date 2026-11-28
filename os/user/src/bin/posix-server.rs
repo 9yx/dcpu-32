@@ -3,7 +3,7 @@
 
 use dcpu32_user::{
     copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller, receive_event, reply,
-    server::Server, wait_for_uart, ServerEvent, TMPFS_BYTES,
+    reply_with_signal, server::Server, signal::SIGPIPE, wait_for_uart, Message, ServerEvent, EPIPE, TMPFS_BYTES,
 };
 
 #[path = "posix-server/disk.rs"]
@@ -49,13 +49,21 @@ static mut SERVER: Server<'static, disk::PioDisk> = Server::with_process_ops(
     .with_input_copy(copy_from_caller)
     .with_tmpfs(unsafe { &mut *core::ptr::addr_of_mut!(TMPFS) });
 
+fn reply_to_client(caller: u32, words: Message) -> bool {
+    if words[0] == EPIPE {
+        reply_with_signal(caller, words, SIGPIPE)
+    } else {
+        reply(caller, words)
+    }
+}
+
 fn run() -> i32 {
     let server = unsafe { &mut *core::ptr::addr_of_mut!(SERVER) };
     while let Some(event) = receive_event() {
         match event {
             ServerEvent::Call(caller, request) => {
                 let sent = match server.request(caller, request, put, get) {
-                    Some(words) => reply(caller, words),
+                    Some(words) => reply_to_client(caller, words),
                     None => defer_reply(caller),
                 };
                 if !sent {
@@ -65,7 +73,7 @@ fn run() -> i32 {
             ServerEvent::Exit(pid) => server.process_exited(pid),
         }
         while let Some((caller, words)) = server.next_pipe_reply() {
-            if !reply(caller, words) {
+            if !reply_to_client(caller, words) {
                 return 1;
             }
         }

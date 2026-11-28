@@ -112,7 +112,8 @@ pub const SEEK_END: u32 = 2;
 #[cfg(target_arch = "dcpu32")]
 pub use transport::{
     copy_from_caller, copy_to_caller, defer_reply, exec_caller, exit, fork_caller, getpgid, getpgrp,
-    getppid, getsid, receive, receive_event, reply, setpgid, setsid, wait_for_uart, waitpid, ServerEvent,
+    getppid, getsid, receive, receive_event, reply, reply_with_signal, setpgid, setsid, wait_for_uart,
+    waitpid, ServerEvent,
 };
 
 #[macro_export]

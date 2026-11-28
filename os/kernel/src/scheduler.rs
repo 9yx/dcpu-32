@@ -2,7 +2,7 @@
 //! A pending call occupies its caller's saved registers until the receiver
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
-use dcpu32_os_abi::signal::{SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGRETURN};
+use dcpu32_os_abi::signal::{REPLY_SIGNAL, SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGRETURN};
 use dcpu32_os_abi::{
     task_slot, BootTask, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER,
     DEFER_REPLY, EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, IO_BUFFER_MAX, MAX_TASKS,
@@ -452,20 +452,27 @@ impl Kernel {
         }
     }
 
-    fn reply(&mut self, pid: u32, mut words: [u32; 4]) {
+    fn reply(&mut self, pid: u32, mut words: [u32; 4], signal: Option<i32>) {
         let Some(slot) = task_slot(pid).filter(|&slot| self.tasks[slot].pid == pid)
         else {
             self.tasks[SERVER].fail();
             return;
         };
-        if self.tasks[slot].state == State::DeferredReply {
+        let deferred = self.tasks[slot].state == State::DeferredReply;
+        if !deferred && self.reply_owner != Some(slot) {
+            self.tasks[SERVER].fail();
+            return;
+        }
+        if let Some(signal) = signal {
+            if let Err(errno) = self.tasks[slot].signals.raise(signal) {
+                self.tasks[SERVER].error(errno);
+                return;
+            }
+        }
+        if deferred {
             self.tasks[slot].frame.complete(0, SERVER_PID, words);
             self.tasks[slot].state = State::Ready;
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
-            return;
-        }
-        if self.reply_owner != Some(slot) {
-            self.tasks[SERVER].fail();
             return;
         }
         self.reply_owner = None;
@@ -565,7 +572,12 @@ impl Kernel {
             }
             (2, SERVER) => self.receive(false),
             (RECEIVE_EVENT, SERVER) => self.receive(true),
-            (3, SERVER) => self.reply(frame.regs[A], frame.payload()),
+            (3, SERVER) => self.reply(frame.regs[A], frame.payload(), None),
+            (REPLY_SIGNAL, SERVER) => {
+                let mut words = frame.payload();
+                let signal = core::mem::take(&mut words[3]) as i32;
+                self.reply(frame.regs[A], words, Some(signal));
+            }
             (DEFER_REPLY, SERVER) => self.defer_reply(),
             (4, SERVER) if self.reply_owner.is_some() => {
                 self.tasks[SERVER].state = State::WaitingForUart;
@@ -618,6 +630,24 @@ mod tests {
             [0x5000, 0x400000, 0xa000],
         ]);
         kernel
+    }
+
+    #[test]
+    fn deferred_signal_reply_targets_the_waiting_writer() {
+        use dcpu32_os_abi::signal::{signal_bit, SIGPIPE, SIG_BLOCK};
+        let mut kernel = boot_four();
+        let bit = signal_bit(SIGPIPE).unwrap();
+        run(&mut kernel, CLIENT, SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, DEFER_REPLY, 1, [0; 4]);
+        run(&mut kernel, SERVER, REPLY_SIGNAL, 3, [32, 0, 0, SIGPIPE as u32]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
+        assert_eq!(kernel.tasks[CLIENT].state, State::DeferredReply);
+        run(&mut kernel, SERVER, REPLY_SIGNAL, 1, [32, 0, 0, SIGPIPE as u32]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [32, 0, 0, 0]);
+        run(&mut kernel, CLIENT, SIGPENDING, 0, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [bit, 0, 0, 0]);
     }
 
     #[test]

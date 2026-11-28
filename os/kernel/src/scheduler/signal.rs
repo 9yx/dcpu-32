@@ -96,7 +96,7 @@ impl Signals {
         Ok(previous)
     }
 
-    fn raise(&mut self, number: i32) -> Result<(), u32> {
+    pub(super) fn raise(&mut self, number: i32) -> Result<(), u32> {
         let bit = signal_bit(number).ok_or(EINVAL)?;
         if self.actions[number as usize - 1].handler != SIG_IGN {
             self.pending |= bit;
