@@ -1,0 +1,261 @@
+//! Synchronous 9P2000.L client over an injected buffered transport.
+
+use super::{
+    attributes,
+    wire::{
+        self, Frame, Qid, Reader, Writer, EPROTO, HEADER, MAX_WALK, MIN_MSIZE, NOFID, NOTAG,
+        VERSION,
+    },
+};
+use crate::{stat::Stat, EINVAL, EMFILE, EOVERFLOW, ERANGE};
+
+const READ_HEADER: usize = HEADER + 4;
+
+/// A handle allocated by one client session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fid(u32);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Walk {
+    Complete { fid: Fid, qid: Option<Qid> },
+    // A partial walk leaves the destination fid unbound.
+    Partial { count: u16 },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiation_rejects_invalid_frames() {
+        const VERSION_512: &[u8] = b"\x15\0\0\0\x65\xff\xff\0\x02\0\0\x08\x009P2000.L";
+        for (index, value) in [(0, 22), (4, 103), (5, 0), (8, 3), (20, b'u')] {
+            let mut storage = [0; 512];
+            let mut exchanges = 0;
+            let mut client = Client::new(&mut storage, |buffer: &mut [u8], count| {
+                assert_eq!(count, 21);
+                assert_eq!(
+                    &buffer[..count],
+                    b"\x15\0\0\0\x64\xff\xff\0\x02\0\0\x08\x009P2000.L"
+                );
+                buffer[..21].copy_from_slice(VERSION_512);
+                buffer[index] = value;
+                exchanges += 1;
+                Ok(21)
+            });
+            assert_eq!(client.negotiate(), Err(EPROTO));
+            assert_eq!(client.attach(0, b"", b""), Err(EPROTO));
+            assert_eq!(exchanges, 1);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub fid: Fid,
+    pub qid: Qid,
+    iounit: u32,
+}
+
+/// The transport replaces the specified request prefix with a reply. A
+/// completed exchange, including an error, must leave no request in flight.
+pub struct Client<'a, F> {
+    buffer: &'a mut [u8],
+    exchange: F,
+    msize: usize,
+    tag: u16,
+    next_fid: u32,
+}
+
+impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
+    pub fn new(buffer: &'a mut [u8], exchange: F) -> Self {
+        Self {
+            buffer,
+            exchange,
+            msize: 0,
+            tag: 0,
+            next_fid: 0,
+        }
+    }
+
+    pub fn negotiate(&mut self) -> Result<usize, u32> {
+        let proposed = u32::try_from(self.buffer.len()).map_err(|_| EOVERFLOW)?;
+        self.msize = 0;
+        let mut reply = self.request(wire::TVERSION, |out| {
+            out.u32(proposed)?;
+            out.string(VERSION)
+        })?;
+        let size = reply.u32().ok_or(EPROTO)? as usize;
+        if reply.string() != Some(VERSION)
+            || !reply.done()
+            || !(MIN_MSIZE..=proposed as usize).contains(&size)
+        {
+            return Err(EPROTO);
+        }
+        self.msize = size;
+        Ok(size)
+    }
+
+    pub fn attach(&mut self, uid: u32, user: &[u8], export: &[u8]) -> Result<(Fid, Qid), u32> {
+        let fid = self.allocate()?;
+        let mut reply = self.request(wire::TATTACH, |out| {
+            out.u32(fid.0)?;
+            out.u32(NOFID)?;
+            out.string(user)?;
+            out.string(export)?;
+            out.u32(uid)
+        })?;
+        let qid = Qid::decode(&mut reply).ok_or(EPROTO)?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok((fid, qid))
+    }
+
+    pub fn walk(&mut self, source: Fid, names: &[&[u8]]) -> Result<Walk, u32> {
+        if names.len() > MAX_WALK {
+            return Err(EINVAL);
+        }
+        let fid = self.allocate()?;
+        let mut reply = self.request(wire::TWALK, |out| {
+            out.u32(source.0)?;
+            out.u32(fid.0)?;
+            out.u16(names.len() as u16)?;
+            for name in names {
+                out.string(name)?;
+            }
+            Some(())
+        })?;
+        let count = reply.u16().ok_or(EPROTO)?;
+        if usize::from(count) > names.len() || (count == 0 && !names.is_empty()) {
+            return Err(EPROTO);
+        }
+        let mut qid = None;
+        for _ in 0..count {
+            qid = Some(Qid::decode(&mut reply).ok_or(EPROTO)?);
+        }
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        if usize::from(count) == names.len() {
+            Ok(Walk::Complete { fid, qid })
+        } else {
+            Ok(Walk::Partial { count })
+        }
+    }
+
+    pub fn getattr(&mut self, fid: Fid, device: u32) -> Result<(Qid, Stat), u32> {
+        let reply = self.request(wire::TGETATTR, |out| {
+            out.u32(fid.0)?;
+            out.u64(attributes::BASIC)
+        })?;
+        attributes::decode(reply, device)
+    }
+
+    pub fn read_link(&mut self, fid: Fid, output: &mut [u8]) -> Result<usize, u32> {
+        let mut reply = self.request(wire::TREADLINK, |out| out.u32(fid.0))?;
+        let target = reply.string().ok_or(EPROTO)?;
+        if !reply.done() || target.contains(&0) {
+            return Err(EPROTO);
+        }
+        output
+            .get_mut(..target.len())
+            .ok_or(ERANGE)?
+            .copy_from_slice(target);
+        Ok(target.len())
+    }
+
+    /// Flags use the Linux bit values defined by 9P2000.L.
+    pub fn open(&mut self, fid: Fid, flags: u32) -> Result<Opened, u32> {
+        let mut reply = self.request(wire::TLOPEN, |out| {
+            out.u32(fid.0)?;
+            out.u32(flags)
+        })?;
+        let qid = Qid::decode(&mut reply).ok_or(EPROTO)?;
+        let iounit = reply.u32().ok_or(EPROTO)?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok(Opened { fid, qid, iounit })
+    }
+
+    /// One transfer. A short result is allowed by the negotiated msize,
+    /// server iounit, end of file or a partial read on the server.
+    pub fn read(&mut self, file: Opened, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+        if self.msize == 0 {
+            return Err(EPROTO);
+        }
+        let mut cap = output.len().min(self.msize - READ_HEADER);
+        if file.iounit != 0 {
+            cap = cap.min(file.iounit as usize);
+        }
+        if cap == 0 {
+            return Ok(0);
+        }
+        let mut reply = self.request(wire::TREAD, |out| {
+            out.u32(file.fid.0)?;
+            out.u64(offset)?;
+            out.u32(cap as u32)
+        })?;
+        let count = reply.u32().ok_or(EPROTO)? as usize;
+        let data = reply.take(count).ok_or(EPROTO)?;
+        if count > cap || !reply.done() {
+            return Err(EPROTO);
+        }
+        output[..count].copy_from_slice(data);
+        Ok(count)
+    }
+
+    pub fn clunk(&mut self, fid: Fid) -> Result<(), u32> {
+        let reply = self.request(wire::TCLUNK, |out| out.u32(fid.0))?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok(())
+    }
+
+    fn allocate(&mut self) -> Result<Fid, u32> {
+        let fid = Fid(self.next_fid);
+        self.next_fid = self.next_fid.checked_add(1).ok_or(EMFILE)?;
+        Ok(fid)
+    }
+
+    fn request(
+        &mut self,
+        kind: u8,
+        encode: impl FnOnce(&mut Writer<'_>) -> Option<()>,
+    ) -> Result<Reader<'_>, u32> {
+        let (tag, limit) = if kind == wire::TVERSION {
+            (NOTAG, self.buffer.len())
+        } else {
+            let tag = self.tag;
+            self.tag = (self.tag + 1) % NOTAG;
+            (tag, self.msize)
+        };
+        if limit < MIN_MSIZE {
+            return Err(EPROTO);
+        }
+        let buffer = &mut self.buffer[..limit];
+        let mut body = Writer::new(&mut buffer[HEADER..]);
+        encode(&mut body).ok_or(EOVERFLOW)?;
+        let size = body.len();
+        let size = wire::header(buffer, kind, tag, size);
+        let reply_len = (self.exchange)(buffer, size)?;
+        let mut frame = Frame::decode(buffer.get(..reply_len).ok_or(EPROTO)?).ok_or(EPROTO)?;
+        if frame.tag != tag {
+            return Err(EPROTO);
+        }
+        if frame.kind == wire::RLERROR {
+            let errno = frame.body.u32().ok_or(EPROTO)?;
+            return Err(if errno != 0 && frame.body.done() {
+                errno
+            } else {
+                EPROTO
+            });
+        }
+        if frame.kind != kind + 1 {
+            return Err(EPROTO);
+        }
+        Ok(frame.body)
+    }
+}

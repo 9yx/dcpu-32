@@ -15,9 +15,13 @@ with TemporaryDirectory() as directory:
             entry = tarfile.TarInfo("data")
             entry.size = len(data)
             archive.addfile(entry, BytesIO(data))
+            link = tarfile.TarInfo("alias")
+            link.type = tarfile.SYMTYPE
+            link.linkname = entry.name
+            archive.addfile(link)
         result = run(
             [emulator, "run", image, "2000000", "--ram-mib", "16", "--disk-ro", str(disk)],
             capture_output=True, check=True,
         )
         assert result.stdout == data + b"microkernel: init\nEBADF ok\narchive IPC stopped\n", result
-print("9P IPC read two disk fixtures with an outstanding POSIX call")
+print("9P IPC followed a link and read both disk fixtures with an outstanding POSIX call")

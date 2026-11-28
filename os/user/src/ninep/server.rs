@@ -1,13 +1,14 @@
 //! Synchronous read-only 9P session and its export port.
 
-use super::wire::{self, Frame, Qid, HEADER, NOFID, NOTAG, VERSION};
+use super::{
+    attributes,
+    wire::{self, Frame, Qid, EPROTO, HEADER, MAX_WALK, MIN_MSIZE, NOFID, NOTAG, VERSION},
+};
+use crate::stat::Stat;
 use crate::{EBADF, EINVAL, EIO, EMFILE, EOVERFLOW};
 
-const MIN_MSIZE: usize = 24;
 const MAX_FIDS: usize = 16;
-const MAX_WALK: usize = 16;
 const ENOSYS: u32 = 38;
-const EPROTO: u32 = 71;
 
 /// Storage operations used by the 9P server. An export is bound to its
 /// authenticated context before handling any wire requests.
@@ -17,6 +18,8 @@ pub trait Tree {
     fn attach(&mut self, user: &[u8], uid: u32, export: &[u8]) -> Result<Self::Node, u32>;
     fn walk(&mut self, parent: Self::Node, name: &[u8]) -> Result<Self::Node, u32>;
     fn qid(&self, node: Self::Node) -> Qid;
+    fn stat(&self, node: Self::Node) -> Stat;
+    fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32>;
     fn open(&mut self, node: Self::Node, flags: u32) -> Result<(), u32>;
     fn read(&mut self, node: Self::Node, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
 }
@@ -158,6 +161,30 @@ impl<T: Tree> Session<T> {
                 self.tree.qid(entry.node).encode(payload);
                 payload[Qid::SIZE..Qid::SIZE + 4].fill(0);
                 Qid::SIZE + 4
+            }
+            wire::TGETATTR => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                let mask = body.u64().ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let node = self.entry(fid)?.node;
+                attributes::encode(payload, mask, self.tree.qid(node), self.tree.stat(node))
+                    .ok_or(EOVERFLOW)?
+            }
+            wire::TREADLINK => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let node = self.entry(fid)?.node;
+                let limit = (payload.len() - 2).min(u16::MAX as usize);
+                let size = self.tree.read_link(node, &mut payload[2..2 + limit])?;
+                if size > limit {
+                    return Err(EIO);
+                }
+                payload[..2].copy_from_slice(&(size as u16).to_le_bytes());
+                2 + size
             }
             wire::TREAD => {
                 let fid = body.u32().ok_or(EINVAL)?;

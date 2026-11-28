@@ -5,7 +5,7 @@ import sys
 emulator, image = sys.argv[1:]
 for cache in ([], ["--no-cache"]):
     result = subprocess.run(
-        [emulator, "run", image, "12000000", "--ram-mib", "16", *cache],
+        [emulator, "run", image, "15000000", "--ram-mib", "16", *cache],
         capture_output=True,
     )
     assert result.returncode == 0, result

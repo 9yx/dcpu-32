@@ -6,6 +6,8 @@ pub(super) const NOTAG: u16 = u16::MAX;
 pub(super) const NOFID: u32 = u32::MAX;
 
 pub(super) const TLOPEN: u8 = 12;
+pub(super) const TREADLINK: u8 = 22;
+pub(super) const TGETATTR: u8 = 24;
 pub(super) const TVERSION: u8 = 100;
 pub(super) const TATTACH: u8 = 104;
 pub(super) const TFLUSH: u8 = 108;
@@ -13,6 +15,9 @@ pub(super) const TWALK: u8 = 110;
 pub(super) const TREAD: u8 = 116;
 pub(super) const TCLUNK: u8 = 120;
 pub(super) const RLERROR: u8 = 7;
+pub(super) const MIN_MSIZE: usize = 24;
+pub(super) const MAX_WALK: usize = 16;
+pub(super) const EPROTO: u32 = 71;
 
 /// Object identity as published by the export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +34,14 @@ impl Qid {
         out[0] = self.kind;
         out[1..5].copy_from_slice(&self.version.to_le_bytes());
         out[5..13].copy_from_slice(&self.path.to_le_bytes());
+    }
+
+    pub(super) fn decode(body: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            kind: body.take(1)?[0],
+            version: body.u32()?,
+            path: body.u64()?,
+        })
     }
 }
 
@@ -57,7 +70,7 @@ impl<'a> Frame<'a> {
 pub(super) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+    pub fn take(&mut self, len: usize) -> Option<&'a [u8]> {
         let (head, tail) = self.0.split_at_checked(len)?;
         self.0 = tail;
         Some(head)
@@ -82,6 +95,50 @@ impl<'a> Reader<'a> {
 
     pub fn done(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+pub(super) struct Writer<'a> {
+    data: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> Writer<'a> {
+    pub fn new(data: &'a mut [u8]) -> Self {
+        Self { data, len: 0 }
+    }
+
+    pub fn reserve(&mut self, size: usize) -> Option<&mut [u8]> {
+        let end = self.len.checked_add(size)?;
+        let bytes = self.data.get_mut(self.len..end)?;
+        self.len = end;
+        Some(bytes)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn bytes(&mut self, input: &[u8]) -> Option<()> {
+        self.reserve(input.len())?.copy_from_slice(input);
+        Some(())
+    }
+
+    pub fn u16(&mut self, value: u16) -> Option<()> {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    pub fn u32(&mut self, value: u32) -> Option<()> {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    pub fn u64(&mut self, value: u64) -> Option<()> {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    pub fn string(&mut self, value: &[u8]) -> Option<()> {
+        self.u16(value.len().try_into().ok()?)?;
+        self.bytes(value)
     }
 }
 

@@ -2,7 +2,14 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_user::{exchange_archive, receive, reply, server::Server};
+use dcpu32_user::{
+    exchange_archive,
+    ninep::{Client, Walk},
+    receive, reply,
+    server::Server,
+    stat::{S_IFLNK, S_IFMT, S_IFREG},
+    EACCES, O_RDONLY,
+};
 
 dcpu32_user::entry!(run);
 
@@ -13,36 +20,55 @@ fn put(byte: u8) {
 }
 
 fn read_archive() {
-    let operations: &[(&[u8], u8)] = &[
-        (b"\x15\0\0\0\x64\xff\xff\x80\0\0\0\x08\x009P2000.L", 101),
-        (
-            b"\x17\0\0\0\x68\x01\0\x01\0\0\0\xff\xff\xff\xff\0\0\0\0\0\0\0\0",
-            105,
-        ),
-        (
-            b"\x17\0\0\0\x6e\x02\0\x01\0\0\0\x02\0\0\0\x01\0\x04\x00data",
-            111,
-        ),
-        (b"\x0f\0\0\0\x0c\x03\0\x02\0\0\0\0\0\0\0", 13),
-        (
-            b"\x17\0\0\0\x74\x04\0\x02\0\0\0\0\0\0\0\0\0\0\0\x40\0\0\0",
-            117,
-        ),
-        (b"\x0b\0\0\0\x78\x05\0\x02\0\0\0", 121),
-    ];
-    let mut buffer = [0; 128];
-    for &(request, expected) in operations {
-        buffer[..request.len()].copy_from_slice(request);
-        let len = exchange_archive(&mut buffer, request.len()).unwrap();
-        assert_eq!(buffer[4], expected);
-        assert_eq!(&buffer[5..7], &request[5..7]);
-        if expected == 117 {
-            let count = u32::from_le_bytes(buffer[7..11].try_into().unwrap()) as usize;
-            assert_eq!(len, 11 + count);
-            for &byte in &buffer[11..len] {
-                put(byte);
-            }
-        }
+    let mut frame = [0; 512];
+    let mut client = Client::new(&mut frame, exchange_archive);
+    assert_eq!(client.negotiate(), Ok(512));
+    assert_eq!(client.attach(17, b"root", b""), Err(EACCES));
+    let (root, _) = client.attach(0, b"root", b"").unwrap();
+    assert_eq!(
+        client.walk(root, &[b"data", b"child"]),
+        Ok(Walk::Partial { count: 1 })
+    );
+
+    let Walk::Complete {
+        fid: link,
+        qid: Some(qid),
+    } = client.walk(root, &[b"alias"]).unwrap()
+    else {
+        panic!("link walk")
+    };
+    let (link_qid, link_stat) = client.getattr(link, 1).unwrap();
+    assert_eq!(link_qid, qid);
+    assert_eq!(link_stat.st_mode & S_IFMT, S_IFLNK);
+    let mut name = [0; 32];
+    let length = client.read_link(link, &mut name).unwrap();
+    assert_eq!(&name[..length], b"data");
+    client.clunk(link).unwrap();
+
+    let Walk::Complete {
+        fid,
+        qid: Some(qid),
+    } = client.walk(root, &[&name[..length]]).unwrap()
+    else {
+        panic!("file walk")
+    };
+    let (file_qid, info) = client.getattr(fid, 1).unwrap();
+    assert_eq!(file_qid, qid);
+    assert_eq!(info.st_mode & S_IFMT, S_IFREG);
+    let file = client.open(fid, O_RDONLY).unwrap();
+    assert_eq!(file.qid, qid);
+    let mut data = [0; 64];
+    let first = client.read(file, 0, &mut data[..7]).unwrap();
+    let rest = client.read(file, first as u64, &mut data[first..]).unwrap();
+    assert_eq!((first + rest) as i64, info.st_size);
+    assert_eq!(
+        client.read(file, info.st_size as u64, &mut data[..1]),
+        Ok(0)
+    );
+    client.clunk(fid).unwrap();
+    client.clunk(root).unwrap();
+    for &byte in &data[..first + rest] {
+        put(byte);
     }
 }
 
@@ -51,7 +77,7 @@ fn run() -> i32 {
     let Some((client, request)) = receive() else {
         return 1;
     };
-    // Hold init's original call throughout the six nested exchanges.
+    // Hold init's original call throughout the nested exchanges.
     read_archive();
     let words = service.request(client, request, put, |_| Ok(None)).unwrap();
     assert!(reply(client, words));

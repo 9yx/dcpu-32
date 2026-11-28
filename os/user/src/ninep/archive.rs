@@ -4,8 +4,9 @@ use super::{Qid, Tree};
 use crate::{
     archive::{Archive, BlockDevice, File, MEMBER_PATH_MAX},
     credentials::{AccessSubject, EXECUTE, READ},
-    EACCES, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, O_CREAT, O_DIRECTORY, O_NOFOLLOW,
-    O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY,
+    stat::Stat,
+    EACCES, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EOVERFLOW, EROFS, O_CREAT, O_DIRECTORY,
+    O_NOFOLLOW, O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY,
 };
 
 const QTDIR: u8 = 0x80;
@@ -85,6 +86,21 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
             version: 0,
             path: file.inode(),
         }
+    }
+
+    fn stat(&self, ArchiveNode(file): ArchiveNode) -> Stat {
+        file.stat()
+    }
+
+    fn read_link(
+        &mut self,
+        ArchiveNode(file): ArchiveNode,
+        output: &mut [u8],
+    ) -> Result<usize, u32> {
+        if file.size > output.len() as u64 && file.is_symlink() {
+            return Err(EOVERFLOW);
+        }
+        self.archive.read_link(file, output)
     }
 
     fn open(&mut self, ArchiveNode(file): ArchiveNode, flags: u32) -> Result<(), u32> {
