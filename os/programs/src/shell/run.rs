@@ -1,6 +1,6 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
-use super::directory;
+use super::{directory, pathname};
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::parameters::{Expansion, Positionals};
@@ -79,6 +79,11 @@ enum Invocation<'a> {
 pub fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();
     let initial_name = start.name().unwrap_or(NAME);
+    let mut noglob = false;
+    while let Some(flag @ (b"-f" | b"+f")) = args.peek().copied() {
+        args.next();
+        noglob = flag == b"-f";
+    }
     let (invocation, name) = match args.next() {
         Some(b"-c") => {
             args.next_if_eq(&b"--".as_slice());
@@ -129,6 +134,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
     let mut shell = Shell {
         variables, status: 0,
         noclobber: false,
+        noglob,
         terminal: None,
         jobs: Jobs::new(),
         last_background: None,
@@ -155,7 +161,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-i] | sh -s [args] | sh file [args] | sh -c command [name [args]]");
+    diagnostic(NAME, b"", b"usage: sh [-f] [-i] | sh -s [args] | sh file [args] | sh -c command [name [args]]");
     2
 }
 
@@ -163,6 +169,7 @@ struct Shell<'a> {
     variables: Variables<'a>,
     status: u8,
     noclobber: bool,
+    noglob: bool,
     terminal: Option<Terminal>,
     jobs: Jobs,
     last_background: Option<i32>,
@@ -179,7 +186,7 @@ impl Shell<'_> {
         Expansion {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.parameters.view(),
-            interactive: self.interactive, noclobber: self.noclobber, checking: false,
+            interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, checking: false,
             variables: self.variables.view(),
         }
     }
@@ -313,6 +320,9 @@ impl Shell<'_> {
         let mut pipeline = Pipeline::empty();
         let boundary = pipeline.load_prefix(line, self.expansion())?;
         if boundary.ends_line(line) {
+            if !self.noglob {
+                pipeline.expand_paths(pathname::lookup)?;
+            }
             return Ok(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
                 == Flow::Exit);
         }
@@ -446,7 +456,7 @@ impl Shell<'_> {
     fn run_for(&mut self, spec: ForLoop<'_>, interactive: bool) -> Result<Flow, Error> {
         let mut items = FOR_SNAPSHOTS.0.iter().find_map(|slot| slot.try_borrow_mut().ok())
             .ok_or(Error::Limit)?;
-        items.load(spec.words, self.expansion())?;
+        items.load(spec.words, self.expansion(), (!self.noglob).then_some(pathname::lookup))?;
         let mut result = 0;
         for value in items.values() {
             if interactive && self.interrupted() {
@@ -486,6 +496,9 @@ impl Shell<'_> {
     fn run_clause(&mut self, command: &[u8], background: bool, interactive: bool) -> Result<Flow, Error> {
         let mut pipeline = Pipeline::empty();
         pipeline.load_single(command, self.expansion())?;
+        if !self.noglob {
+            pipeline.expand_paths(pathname::lookup)?;
+        }
         let flow = self.execute(&pipeline, command, background, interactive);
         if interactive && self.loop_depth != 0 && self.interrupted() {
             return Ok(Flow::NextLine);
@@ -712,6 +725,7 @@ impl Shell<'_> {
     fn set_option<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> u8 {
         let mut args = args.peekable();
         let mut noclobber = self.noclobber;
+        let mut noglob = self.noglob;
         let mut applied_option = false;
         let replace = loop {
             match args.peek().copied() {
@@ -723,12 +737,17 @@ impl Shell<'_> {
                     args.next();
                     noclobber = flag == b"-C";
                 }
+                Some(flag @ (b"-f" | b"+f")) => {
+                    args.next();
+                    noglob = flag == b"-f";
+                }
                 Some(flag @ (b"-o" | b"+o")) => {
                     args.next();
-                    if args.next() != Some(b"noclobber") {
-                        return self.set_usage();
+                    match args.next() {
+                        Some(b"noclobber") => noclobber = flag == b"-o",
+                        Some(b"noglob") => noglob = flag == b"-o",
+                        _ => return self.set_usage(),
                     }
-                    noclobber = flag == b"-o";
                 }
                 Some(flag) if matches!(flag.first(), Some(b'-' | b'+')) => return self.set_usage(),
                 Some(_) => break true,
@@ -742,11 +761,12 @@ impl Shell<'_> {
             return 2;
         }
         self.noclobber = noclobber;
+        self.noglob = noglob;
         0
     }
 
     fn set_usage(&self) -> u8 {
-        diagnostic(NAME, b"set", b"expected positional parameters or a noclobber option");
+        diagnostic(NAME, b"set", b"expected positional parameters, noclobber or noglob option");
         2
     }
 

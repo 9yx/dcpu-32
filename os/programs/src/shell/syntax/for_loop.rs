@@ -5,7 +5,7 @@ use super::{
     skip_layout, valid_name, word_break, Error, Expansion, Lexer, MAX_LINE,
 };
 #[cfg(any(target_arch = "dcpu32", test))]
-use super::{Token, Word};
+use super::{path_arguments, PathLookup, Token, Word};
 
 // The process-entry ABI admits 128 arguments and 4096 bytes of argv/envp.
 #[cfg(any(target_arch = "dcpu32", test))]
@@ -62,7 +62,7 @@ fn checked_word(line: &[u8], at: usize) -> Result<usize, Error> {
     }
     let mut output = [0; MAX_LINE];
     let mut lexer = Lexer { line, at, used: 0, expansion: Expansion::syntax() };
-    lexer.word(&mut output, false, None, None)?;
+    lexer.word(&mut output, None, None)?;
     Ok(lexer.at)
 }
 
@@ -100,9 +100,12 @@ impl ForItems {
     // Expand before the first iteration so the body can freely replace its
     // own named and positional parameters without changing the stored items.
     #[inline(never)]
-    pub(in crate::shell) fn load(&mut self, words: Option<&[u8]>, expansion: Expansion<'_>) -> Result<(), Error> {
+    pub(in crate::shell) fn load(
+        &mut self, words: Option<&[u8]>, expansion: Expansion<'_>, lookup: Option<PathLookup>,
+    ) -> Result<(), Error> {
         self.len = 0;
         if let Some(line) = words {
+            let mut quoted = [0; ITEM_BYTES.div_ceil(8)];
             let mut lexer = Lexer { line, at: 0, used: 0, expansion };
             loop {
                 lexer.at = skip_layout(line, lexer.at, false);
@@ -111,11 +114,17 @@ impl ForItems {
                 }
                 let start = lexer.at;
                 let fields = &mut self.fields[self.len..];
-                if let Token::Words(count) = lexer.word(&mut self.text, false, None, Some(fields))? {
+                let bits = lookup.map(|_| quoted.as_mut_slice());
+                if let Token::Words(count) = lexer.word(&mut self.text, bits, Some(fields))? {
                     self.len += count;
                 }
                 if lexer.at == start {
                     return Err(Error::Syntax);
+                }
+            }
+            if let Some(lookup) = lookup {
+                if path_arguments::has_patterns(&self.text, &quoted, &self.fields[..self.len]) {
+                    self.expand_paths(&quoted, lookup)?;
                 }
             }
         } else {
@@ -131,6 +140,18 @@ impl ForItems {
                 self.len += 1;
             }
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn expand_paths(&mut self, quotes: &[u8], lookup: PathLookup) -> Result<(), Error> {
+        let mut text = [0; ITEM_BYTES];
+        let mut fields = [Word::EMPTY; ITEM_COUNT];
+        let mut output = path_arguments::Output::new(&mut text, &mut fields);
+        output.extend(&self.text, quotes, &self.fields[..self.len], lookup)?;
+        self.len = output.len();
+        self.text = text;
+        self.fields = fields;
         Ok(())
     }
 

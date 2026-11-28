@@ -40,6 +40,7 @@ pub(super) struct Expansion<'a> {
     pub values: Values<'a>,
     pub interactive: bool,
     pub noclobber: bool,
+    pub noglob: bool,
     pub checking: bool,
     pub variables: View<'a>,
 }
@@ -48,7 +49,7 @@ impl<'a> Expansion<'a> {
     pub(super) const fn new(status: u8, last_background: Option<i32>) -> Self {
         Self {
             status, last_background, name: b"sh", pid: 0,
-            values: Values::Initial(&[]), interactive: false, noclobber: false, checking: false,
+            values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, checking: false,
             variables: View::EMPTY,
         }
     }

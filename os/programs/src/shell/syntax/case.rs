@@ -118,6 +118,6 @@ fn decode(
         return Err(Error::Syntax);
     }
     let mut lexer = Lexer { line, at, used: 0, expansion };
-    lexer.word(output, true, quoted, None)?;
+    lexer.word(output, quoted, None)?;
     Ok((lexer.at, lexer.used))
 }

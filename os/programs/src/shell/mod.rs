@@ -12,6 +12,8 @@ mod foreground;
 #[cfg_attr(not(target_arch = "dcpu32"), allow(dead_code))]
 mod jobs;
 #[cfg(target_arch = "dcpu32")]
+mod pathname;
+#[cfg(target_arch = "dcpu32")]
 mod read;
 #[cfg(target_arch = "dcpu32")]
 mod read_fields;

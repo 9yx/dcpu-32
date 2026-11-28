@@ -1,23 +1,48 @@
 //! Shell pattern matching in the C locale. Quote bits mark literal bytes.
-pub(super) struct Pattern<'a> {
+#[cfg_attr(not(target_arch = "dcpu32"), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub(in crate::shell) struct Pattern<'a> {
     text: &'a [u8],
     quoted: &'a [u8],
+    offset: usize,
 }
 
 impl<'a> Pattern<'a> {
-    pub(super) fn new(text: &'a [u8], quoted: &'a [u8]) -> Self {
-        Self { text, quoted }
+    pub(in crate::shell) fn new(text: &'a [u8], quoted: &'a [u8]) -> Self {
+        Self { text, quoted, offset: 0 }
     }
 
-    fn unquoted(&self, at: usize) -> bool {
+    pub(in crate::shell) fn unquoted(&self, at: usize) -> bool {
+        let at = self.offset + at;
         self.quoted[at / 8] & (1 << (at % 8)) == 0
+    }
+
+    pub(in crate::shell) fn slice(self, start: usize, end: usize) -> Self {
+        Self { text: &self.text[start..end], offset: self.offset + start, ..self }
+    }
+
+    pub(in crate::shell) fn bytes(self) -> &'a [u8] {
+        self.text
+    }
+
+    pub(in crate::shell) fn might_expand(&self) -> bool {
+        self.text.iter().enumerate().any(|(at, &byte)| {
+            matches!(byte, b'*' | b'?' | b'[') && self.unquoted(at)
+        })
+    }
+
+    pub(in crate::shell) fn has_wildcard(&self) -> bool {
+        self.text.iter().enumerate().any(|(at, &byte)| {
+            self.unquoted(at) && (matches!(byte, b'*' | b'?')
+                || (byte == b'[' && self.bracket(at + 1, 0).is_some()))
+        })
     }
 
     fn special(&self, at: usize, byte: u8) -> bool {
         self.text.get(at) == Some(&byte) && self.unquoted(at)
     }
 
-    pub(super) fn matches(&self, input: &[u8]) -> bool {
+    pub(in crate::shell) fn matches(&self, input: &[u8]) -> bool {
         let (mut pattern, mut text) = (0, 0);
         let mut star = None;
         loop {

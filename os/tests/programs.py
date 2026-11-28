@@ -10,9 +10,9 @@ import tempfile
 from time import perf_counter
 
 
-def disk(path, programs, files, *, links=(), private=None):
+def disk(path, programs, files, *, directories=(), links=(), private=None):
     with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as archive:
-        for directory in ("bin", "tools"):
+        for directory in ("bin", "tools", *directories):
             entry = tarfile.TarInfo(directory)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
@@ -543,12 +543,47 @@ check-cwd --arguments "$first"
                 "read-stdin": b'IFS= read -r item\na line of data\ncheck-cwd --arguments "$item"\n',
                 "read-long": b"x" * 1025 + b"\nnext\n",
             }
+            glob_cases = br"""
+cd /glob
+check-cwd --arguments *.txt ?.[t]xt [[:upper:]].txt
+check-cwd --arguments .*.txt missing? '[' br[*
+check-cwd --arguments "star*"* star\**
+pattern='star\**'
+check-cwd --arguments $pattern "$pattern"
+pattern='*.txt'
+check-cwd --arguments $pattern "$pattern"
+check-cwd --arguments /glob/*/sub/file */s*/f?le *//
+check-cwd --arguments broken* [ab]/sub/*
+cat <literal*.data | wc -c
+cat ?.[t]xt | wc -c
+for name in *[ABb].txt 'literal*.data'; do check-cwd --arguments "$name"; done
+set -f
+check-cwd --arguments *.txt "$-"
+set +f
+set -o noglob
+check-cwd --arguments $pattern
+set +o noglob
+sh -f -c 'check-cwd --arguments *.txt "$-"'
+( { { { check-cwd --arguments *.txt; }; }; } )
+"""
+            glob_files = {f"glob/{name}": b"x" for name in (
+                "b.txt", "a space.txt", "A.txt", ".secret.txt", "star*x", "star*name",
+                "br[ok", "literal-1.data", "b/sub/file", "a/sub/file",
+            )}
+            glob_files["glob/literal*.data"] = b"abc"
+            glob_directories = ("glob", "glob/b", "glob/b/sub", "glob/a", "glob/a/sub")
+            too_many = b"check-cwd --arguments" + b" *.txt" * 24
+            glob_cases += (b": || " + too_many + b"\nsh -c '" + too_many + b"'\n"
+                           b'test "$?" -eq 2 && pwd\n')
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables,
                                             "export-check": export_check, "for-cases": for_cases,
-                                            "groups": groups, "read-cases": read_cases} | read_data,
-                 links=(("sample-link", "sample"), ("dangling", "missing")), private=b"secret")
+                                            "groups": groups, "read-cases": read_cases,
+                                            "glob-cases": glob_cases} | read_data | glob_files,
+                 directories=glob_directories, links=(("sample-link", "sample"), ("dangling", "missing"),
+                                                     ("glob/broken-link", "missing"), ("glob/sym", "b")),
+                 private=b"secret")
             events = temp / "uart.events"
             commands = b"sh /predicates\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
@@ -629,4 +664,20 @@ check-cwd --arguments "$first"
             for image in shell_images:
                 expect(run(image, volume, 150_000_000, "--events", events), expected)
             print("POSIX read passed with shared stdin, IFS, delimiters, backslashes, EOF and limits")
+            commands = b"sh /glob-cases\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /glob-cases\n[A.txt]\n[a space.txt]\n[b.txt]\n[A.txt]\n[b.txt]\n[A.txt]\n"
+                        b"[.secret.txt]\n[missing?]\n[[]\n[br[ok]\n"
+                        b"[star*name]\n[star*x]\n[star*name]\n[star*x]\n"
+                        b"[star*name]\n[star*x]\n[star\\**]\n"
+                        b"[A.txt]\n[a space.txt]\n[b.txt]\n[*.txt]\n"
+                        b"[/glob/a/sub/file]\n[/glob/b/sub/file]\n[/glob/sym/sub/file]\n"
+                        b"[a/sub/file]\n[b/sub/file]\n[sym/sub/file]\n[a//]\n[b//]\n[sym//]\n"
+                        b"[broken-link]\n[a/sub/file]\n[b/sub/file]\n3\n2\n"
+                        b"[A.txt]\n[b.txt]\n[literal*.data]\n[*.txt]\n[f]\n[*.txt]\n[*.txt]\n[f]\n"
+                        b"[A.txt]\n[a space.txt]\n[b.txt]\n"
+                        b"sh: command exceeds shell limits\n/glob\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 180_000_000, "--events", events), expected)
+            print("POSIX pathname expansion passed for quoted fields, sort order, nested directories, limits and noglob")
         print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

@@ -7,6 +7,12 @@ mod for_loop;
 pub(super) use for_loop::{ForItems, ForLoop};
 #[cfg(any(target_arch = "dcpu32", test))]
 mod pattern;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod path_arguments;
+#[cfg(any(target_arch = "dcpu32", test))]
+pub(super) use path_arguments::PathLookup;
+#[cfg(target_arch = "dcpu32")]
+pub(super) use pattern::Pattern;
 #[cfg(target_arch = "dcpu32")]
 pub(super) use case::CaseArms;
 
@@ -20,6 +26,7 @@ pub(super) use conditional::LoopLists;
 pub const MAX_LINE: usize = 1024;
 pub const MAX_STAGES: usize = 6;
 pub(super) const MAX_ARGS: usize = 64;
+const QUOTE_BYTES: usize = MAX_LINE.div_ceil(8);
 const MAX_REDIRECTIONS: usize = 32;
 pub(super) const REDIRECT_FDS: usize = 10;
 
@@ -203,6 +210,7 @@ impl<'a> CommandList<'a> {
 
 pub struct Pipeline {
     text: [u8; MAX_LINE],
+    quoted: [u8; QUOTE_BYTES],
     words: [Word; MAX_ARGS],
     redirects: [RedirectWord; MAX_REDIRECTIONS],
     assignments: [(u16, u16); MAX_ARGS],
@@ -215,6 +223,7 @@ impl Pipeline {
     pub(super) const fn empty() -> Self {
         Self {
             text: [0; MAX_LINE],
+            quoted: [0; QUOTE_BYTES],
             words: [Word::EMPTY; MAX_ARGS],
             redirects: [RedirectWord::EMPTY; MAX_REDIRECTIONS],
             assignments: [(0, 0); MAX_ARGS],
@@ -280,6 +289,7 @@ impl Pipeline {
             return Err(Error::Limit);
         }
         self.len = 0;
+        self.quoted.fill(0);
         let mut lexer = Lexer { line, at: 0, used: 0, expansion };
         let mut args = 0;
         let mut stage = Stage::EMPTY;
@@ -317,7 +327,7 @@ impl Pipeline {
                 && self.words[stage.first].get(&self.text) == b"export"
                 && assignment_name(&line[lexer.at..]).is_some()
             {
-                lexer.word(&mut self.text, true, None, None)?
+                lexer.word(&mut self.text, None, None)?
             } else if depth != 0 && (lexer.peek() == Some(b')')
                 || (compound && Keyword::at(line, lexer.at).is_some_and(|(word, _)| !word.opens_compound())))
             {
@@ -325,7 +335,8 @@ impl Pipeline {
                 // The enclosing list validates and consumes the delimiter.
                 Token::Boundary(Link::End, lexer.at)
             } else {
-                lexer.next(&mut self.text, Some(&mut self.words[args..]))?
+                let quoted = (!expansion.checking && !expansion.noglob).then_some(self.quoted.as_mut_slice());
+                lexer.next(&mut self.text, Some(&mut self.words[args..]), quoted)?
             };
             match token {
                 Token::Words(_) | Token::Absent if compound => return Err(Error::Syntax),
@@ -342,7 +353,7 @@ impl Pipeline {
                 Token::Absent => present = true,
                 Token::Redirect { fd, kind } => {
                     lexer.at = skip_layout(line, lexer.at, false);
-                    let Token::Word(operand) = lexer.next(&mut self.text, None)? else {
+                    let Token::Word(operand) = lexer.next(&mut self.text, None, None)? else {
                         return Err(Error::Syntax);
                     };
                     *self.redirects.get_mut(stage.end_redirect).ok_or(Error::Limit)? =
@@ -381,6 +392,35 @@ impl Pipeline {
             }
         };
         Ok(boundary)
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn expand_paths(&mut self, lookup: PathLookup) -> Result<(), Error> {
+        let end = self.stages[..self.len].last().map_or(0, |stage| stage.end);
+        if !path_arguments::has_patterns(&self.text, &self.quoted, &self.words[..end]) {
+            return Ok(());
+        }
+        self.repack_paths(lookup)
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    #[inline(never)]
+    fn repack_paths(&mut self, lookup: PathLookup) -> Result<(), Error> {
+        let mut text = [0; MAX_LINE];
+        let mut words = [Word::EMPTY; MAX_ARGS];
+        let mut output = path_arguments::Output::new(&mut text, &mut words);
+        for stage in &mut self.stages[..self.len] {
+            let previous = stage.first..stage.end;
+            stage.first = output.len();
+            output.extend(&self.text, &self.quoted, &self.words[previous], lookup)?;
+            stage.end = output.len();
+            for redirect in &mut self.redirects[stage.first_redirect..stage.end_redirect] {
+                redirect.operand = output.store(redirect.operand.get(&self.text))?;
+            }
+        }
+        self.text = text;
+        self.words = words;
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -512,7 +552,7 @@ pub(super) fn assignment<'a, 'b>(
 ) -> Result<(&'a [u8], &'b [u8], usize), Error> {
     let end = assignment_name(source).ok_or(Error::Syntax)?;
     let mut lexer = Lexer { line: source, at: end + 1, used: 0, expansion };
-    lexer.word(output, true, None, None)?;
+    lexer.word(output, None, None)?;
     Ok((&source[..end], &output[..lexer.used], lexer.at))
 }
 
@@ -537,7 +577,9 @@ fn comment_end(line: &[u8], at: usize) -> usize {
 }
 
 impl Lexer<'_> {
-    fn next(&mut self, data: &mut [u8], arguments: Option<&mut [Word]>) -> Result<Token, Error> {
+    fn next(
+        &mut self, data: &mut [u8], arguments: Option<&mut [Word]>, quoted: Option<&mut [u8]>,
+    ) -> Result<Token, Error> {
         let mut fd = None;
         if arguments.is_some() {
             let digits = self.line[self.at..].iter().take_while(|digit| digit.is_ascii_digit()).count();
@@ -579,12 +621,12 @@ impl Lexer<'_> {
             Some(b'(' | b')') => return Err(Error::Syntax),
             _ => (),
         }
-        self.word(data, false, None, arguments)
+        self.word(data, quoted, arguments)
     }
 
     #[inline(never)]
     fn word(
-        &mut self, data: &mut [u8], case: bool, mut quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
+        &mut self, data: &mut [u8], mut quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
     ) -> Result<Token, Error> {
         let mut fields = Fields { arguments, count: 0, start: self.used, keep_empty: false, whitespace: false };
         let mut quote = 0;
@@ -601,7 +643,7 @@ impl Lexer<'_> {
                 fields.flush(self.used)?;
             }
             let first_output = self.used;
-            let literal = case && (quote != 0 || byte == b'\\');
+            let literal = quote != 0 || byte == b'\\';
             self.at += 1;
             match byte {
                 b'\'' | b'"' if quote == 0 => {
@@ -636,11 +678,6 @@ impl Lexer<'_> {
                     }
                 }
                 b'`' if quote != b'\'' => return Err(Error::Unsupported),
-                b'*' | b'?' if quote == 0 && !case => return Err(Error::Unsupported),
-                // A lone '[' is an ordinary shell word, including the test
-                // command name. Bracket patterns still require globbing.
-                b'[' if quote == 0 && !case && self.peek().is_some_and(|byte| !word_break(byte))
-                    && self.line.get(self.at..) != Some(b"\\".as_slice()) => return Err(Error::Unsupported),
                 _ => self.push(data, byte)?,
             }
             if quote != 0 && self.used != first_output {
@@ -741,6 +778,9 @@ impl Lexer<'_> {
             b"-" => {
                 if expansion.noclobber {
                     self.value(data, fields, b"C", split)?;
+                }
+                if expansion.noglob {
+                    self.value(data, fields, b"f", split)?;
                 }
                 if expansion.interactive {
                     self.value(data, fields, b"i", split)?;
@@ -845,8 +885,8 @@ mod tests {
 
     #[test]
     fn status_expansion_and_quotes_respect_their_context() {
-        let p = Pipeline::parse(br#"cmd "$?" '$?' "\z" \$?"#, 127);
-        assert_eq!(p.err(), Some(Error::Unsupported));
+        let p = Pipeline::parse(br#"cmd "$?" '$?' "\z" \$?"#, 127).unwrap();
+        assert!(p.args(0).eq([b"cmd".as_slice(), b"127", b"$?", b"\\z", b"$?"]));
         let p = Pipeline::parse(br#"cmd "$?" '$?' "\z" "\$?""#, 127).unwrap();
         assert!(p.args(0).eq([b"cmd".as_slice(), b"127", b"$?", b"\\z", b"$?"]));
     }
@@ -1055,7 +1095,7 @@ mod tests {
         let context = Expansion {
             values: Values::Initial(&[b"two words", b""]), ..Expansion::new(0, None)
         };
-        items.load(spec.words, context).unwrap();
+        items.load(spec.words, context, None).unwrap();
         assert!(items.values().eq([b"one".as_slice(), b"", b"two words", b""]));
         assert_eq!(pipeline.redirections(0).next().unwrap().operand, b"output");
         assert!(parse_list(b"for item do :; done").is_ok());
@@ -1067,9 +1107,9 @@ mod tests {
         assert_eq!(parse_list(b"for item in a | b; do :; done").err(), Some(Error::Syntax));
         let values = [&b""[..]; 128];
         let context = Expansion { values: Values::Initial(&values), ..context };
-        items.load(None, context).unwrap();
+        items.load(None, context, None).unwrap();
         assert_eq!(items.values().count(), 128);
-        items.load(Some(br#""$@""#), context).unwrap();
+        items.load(Some(br#""$@""#), context, None).unwrap();
         assert_eq!(items.values().count(), 128);
     }
 
