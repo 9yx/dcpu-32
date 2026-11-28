@@ -104,9 +104,12 @@ impl File {
 /// Read-only view of a ustar archive.
 pub(crate) struct Archive<D: BlockDevice> {
     device: D,
-    cache: [u8; SECTOR],
+    cache: SectorCache,
     cached: Option<u32>,
 }
+
+#[repr(align(4))]
+struct SectorCache([u8; SECTOR]);
 
 pub(crate) enum DirectoryVisit {
     Continue,
@@ -118,7 +121,7 @@ impl<D: BlockDevice> Archive<D> {
     pub(crate) const fn new(device: D) -> Self {
         Self {
             device,
-            cache: [0; SECTOR],
+            cache: SectorCache([0; SECTOR]),
             cached: None,
         }
     }
@@ -316,10 +319,10 @@ impl<D: BlockDevice> Archive<D> {
     fn sector(&mut self, lba: u32) -> Result<&[u8; SECTOR], u32> {
         if self.cached != Some(lba) {
             self.cached = None;
-            self.device.read_sector(lba, &mut self.cache)?;
+            self.device.read_sector(lba, &mut self.cache.0)?;
             self.cached = Some(lba);
         }
-        Ok(&self.cache)
+        Ok(&self.cache.0)
     }
 }
 

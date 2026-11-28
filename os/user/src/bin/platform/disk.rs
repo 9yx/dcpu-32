@@ -20,9 +20,20 @@ impl BlockDevice for PioDisk {
             if result != 0 {
                 return Err(EIO);
             }
-            for (i, dst) in block.chunks_exact_mut(4).enumerate() {
-                let word = ((DISK + 0x200 + 4 * i) as *const u32).read_volatile();
-                dst.copy_from_slice(&word.to_le_bytes());
+            let aperture = (DISK + 0x200) as *const u32;
+            let destination = block.as_mut_ptr().cast::<u32>();
+            if destination.is_aligned() {
+                // The buffer has 512 initialized bytes under an exclusive
+                // borrow. Alignment now permits a whole-word RAM store.
+                for i in 0..block.len() / size_of::<u32>() {
+                    destination
+                        .add(i)
+                        .write(aperture.add(i).read_volatile().to_le());
+                }
+            } else {
+                for (i, dst) in block.chunks_exact_mut(size_of::<u32>()).enumerate() {
+                    dst.copy_from_slice(&aperture.add(i).read_volatile().to_le_bytes());
+                }
             }
         }
         Ok(())
