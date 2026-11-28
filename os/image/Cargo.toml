@@ -1,0 +1,9 @@
+[package]
+name = "os-image"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+dcpu32-adapters = { path = "../../crates/adapters" }
+dcpu32-application = { path = "../../crates/application" }

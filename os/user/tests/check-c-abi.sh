@@ -1,0 +1,35 @@
+#!/bin/sh
+# Run after make -C os image. Compile the public headers, then exercise the
+# same signatures from an independent assembler caller on the target machine.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+out=${OUT:-"$root/target/os"}
+target=dcpu32-unknown-none-elf
+rustc=${GUEST_RUSTC:-"$root/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"}
+bindir=$("${LLVM_CONFIG:-llvm-config}" --bindir)
+plugin=${PLUGIN:-"$root/target/llvm-dcpu32/libDCPU32.so"}
+sysroot=$("$rustc" --print sysroot)
+host=$("$rustc" -vV | sed -n 's/^host: //p')
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+"${CC:-cc}" -m32 -std=c11 -Wall -Werror -nostdinc -ffreestanding \
+    -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
+#include <unistd.h>
+#include <errno.h>
+_Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
+int check(void) {
+    return getpid() > 0 && write(STDOUT_FILENO, "x", 1) == 1 && errno != EBADF;
+}
+C
+RUSTC="$rustc" cargo build --manifest-path "$root/os/Cargo.toml" --release --locked \
+    --target-dir "$out" --target "$target" -p dcpu32-user --example dcpu32c
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/abi.s" -o "$tmp/start.o"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/probe" \
+    "$tmp/start.o" "$out/$target/release/examples/libdcpu32c.a"
+"$out/release/os-image" "$out/$target/release/microkernel" "$tmp/probe" \
+    "$out/$target/release/posix-server" "$tmp/image.bin"
+"$root/target/release/dcpu32" run "$tmp/image.bin" 500000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
+grep -q 'Halted ' "$tmp/status"

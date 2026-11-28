@@ -1,0 +1,82 @@
+use crate::{protocol::*, EIO};
+#[cfg(target_arch = "dcpu32")]
+use crate::transport::call;
+
+fn write_with(
+    fd: i32,
+    bytes: &[u8],
+    mut call: impl FnMut(Message) -> Result<u32, u32>,
+) -> Result<usize, u32> {
+    let mut written = 0;
+    loop {
+        let n = INLINE.min(bytes.len() - written);
+        let mut words = [WRITE | ((n as u32) << 16), fd as u32, 0, 0];
+        for (i, &byte) in bytes[written..written + n].iter().enumerate() {
+            words[2 + i / 4] |= u32::from(byte) << ((i % 4) * 8);
+        }
+        let count = match call(words) {
+            Ok(count) if count as usize <= n => count as usize,
+            _ if written != 0 => return Ok(written),
+            Ok(_) => return Err(EIO),
+            Err(errno) => return Err(errno),
+        };
+        written += count;
+        if count != n || written == bytes.len() {
+            return Ok(written);
+        }
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
+    write_with(fd, bytes, call)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn getpid() -> Result<u32, u32> {
+    call([GETPID, 0, 0, 0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{server::dispatch, EBADF};
+
+    #[test]
+    fn writes_binary_across_messages_and_validates_empty_fd() {
+        let input = b"\0\x80\xffabcdefghijk";
+        let mut output = [0; 14];
+        let mut offset = 0;
+        let mut call = |message| {
+            let [errno, count, ..] = dispatch(1, message, |b| {
+                output[offset] = b;
+                offset += 1;
+            });
+            if errno == 0 {
+                Ok(count)
+            } else {
+                Err(errno)
+            }
+        };
+        assert_eq!(write_with(2, input, &mut call), Ok(input.len()));
+        assert_eq!(write_with(-1, &[], &mut call), Err(EBADF));
+        assert_eq!(write_with(1, &[], call), Ok(0));
+        assert_eq!(&output, input);
+    }
+
+    #[test]
+    fn partial_success_survives_peer_failure() {
+        let mut calls = 0;
+        let result = write_with(1, &[1; INLINE + 1], |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok(INLINE as u32)
+            } else {
+                Err(EIO)
+            }
+        });
+        assert_eq!(result, Ok(INLINE));
+        assert_eq!(write_with(1, &[1; 3], |_| Ok(1)), Ok(1));
+        assert_eq!(write_with(1, &[], |_| Ok(1)), Err(EIO));
+    }
+}

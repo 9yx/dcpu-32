@@ -12,7 +12,7 @@ pub const SECTOR_SIZE: usize = 512;
 pub type Sector = [u8; SECTOR_SIZE];
 const BOARD: u32 = 0xffff_0000;
 const TIMER: u32 = 0xffff_1000;
-const UART: u32 = 0xffff_2000;
+pub const UART: u32 = 0xffff_2000;
 const DISK: u32 = 0xffff_3000;
 
 /// Geometry is fixed at attachment. A failed write leaves the old sector intact.
@@ -244,6 +244,11 @@ impl Board {
             uart: Uart::default(),
             disk: Disk::default(),
         })
+    }
+
+    /// Consume a cold board to serialize the RAM prepared by a boot loader.
+    pub fn into_ram(self) -> Vec<u8> {
+        self.ram
     }
 
     /// Install the medium during cold-start configuration, before running the CPU.

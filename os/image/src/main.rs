@@ -1,0 +1,186 @@
+//! Build the cold RAM image consumed directly by the DCPU-32 emulator.
+use dcpu32_adapters::{
+    assembler,
+    board::{Board, UART},
+    elf::{Image, Layout, LoadOptions},
+    user::PROGRAM_BASE,
+};
+use dcpu32_application::boot::{populate, BootMemory, Region};
+use std::{env, fs, process::ExitCode};
+
+const MIN_RAM: u32 = 16 << 20;
+const PAGE: u32 = 4096;
+const BOOT_INFO: u32 = 0x1000;
+const USER_STACK: u32 = 0x8000_0000;
+
+fn layout<'a>(file: &'a [u8]) -> Result<Layout<'a>, String> {
+    let mut options = LoadOptions::new(USER_STACK);
+    options.reserved = vec![0..u64::from(PAGE), 0xffff_0000..1u64 << 32];
+    Image::parse(file)
+        .and_then(|image| image.validate(&options))
+        .map_err(|err| err.to_string())
+}
+
+fn build(kernel: &[u8], client: &[u8], server: &[u8]) -> Result<Vec<u8>, String> {
+    let kernel = layout(kernel).map_err(|e| format!("kernel: {e}"))?;
+    let client = layout(client).map_err(|e| format!("client: {e}"))?;
+    let server = layout(server).map_err(|e| format!("server: {e}"))?;
+    let mut high_water = PROGRAM_BASE;
+    for segment in kernel.segments() {
+        // The reset trampoline, descriptors and kernel trap stack live below
+        // PROGRAM_BASE. Physical kernel segments must fit entirely above them.
+        let end = segment
+            .va
+            .checked_add(segment.mem_len)
+            .ok_or("kernel segment overflow")?;
+        if segment.va < PROGRAM_BASE || end > MIN_RAM {
+            return Err("kernel segment outside physical kernel window".into());
+        }
+        high_water = high_water.max(end);
+    }
+
+    // The assembler takes numeric JMP operands as signed word displacements.
+    let jump = assembler::assemble(&format!("JMP {}", (kernel.entry() - 4) / 4))?;
+    let mut board = Board::new(MIN_RAM as usize, &jump)?;
+    for segment in kernel.segments() {
+        board.load_ram(segment.va, segment.file)?;
+    }
+
+    let mut free = high_water.next_multiple_of(PAGE);
+    for (slot, (process, devices)) in [(client, &[][..]), (server, &[UART][..])]
+        .into_iter()
+        .enumerate()
+    {
+        let code = process.segments().iter().map(|s| Region {
+            address: s.va,
+            size: s.mem_len,
+            data: s.file,
+            rights: u32::from(s.page_flags()),
+        });
+        let stack = Region {
+            address: process.stack_bottom(),
+            size: process.stack_top() - process.stack_bottom(),
+            data: &[],
+            rights: 6,
+        };
+        let (root, next) = populate(&mut board, free, code.chain([stack]), devices)?;
+        let descriptor = BOOT_INFO + 12 * slot as u32;
+        for (i, word) in [root, process.entry(), process.stack_top()]
+            .into_iter()
+            .enumerate()
+        {
+            board.load_ram(descriptor + 4 * i as u32, &word.to_le_bytes())?;
+        }
+        free = next;
+    }
+    let mut image = board.into_ram();
+    image.truncate(free as usize);
+    Ok(image)
+}
+
+fn run() -> Result<(), String> {
+    let paths: Vec<_> = env::args_os().skip(1).collect();
+    let [kernel, client, server, output] = paths.as_slice() else {
+        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin".into());
+    };
+    let read = |path| fs::read(path).map_err(|e| format!("{path:?}: {e}"));
+    let image = build(&read(kernel)?, &read(client)?, &read(server)?)?;
+    fs::write(output, image).map_err(|e| format!("{output:?}: {e}"))
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("os-image: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dcpu32_adapters::elf::{executable, Segment};
+
+    fn example(base: u32, file: &[u8], mem_len: u32) -> Vec<u8> {
+        executable(
+            base,
+            &[Segment {
+                va: base,
+                file,
+                mem_len,
+                elf_flags: 5,
+            }],
+        )
+        .unwrap()
+    }
+
+    fn word(image: &[u8], address: u32) -> u32 {
+        u32::from_le_bytes(
+            image[address as usize..address as usize + 4]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    fn pte(image: &[u8], root: u32, va: u32) -> u32 {
+        let directory = word(image, root + (va >> 22) * 4);
+        if directory & 1 == 0 {
+            return 0;
+        }
+        word(image, (directory & !0xfff) + ((va >> 12) & 1023) * 4)
+    }
+
+    #[test]
+    fn private_images_and_stacks_with_server_uart_only() {
+        let kernel = example(PROGRAM_BASE, b"boot", PAGE);
+        let client = example(PROGRAM_BASE, b"user", PAGE * 2);
+        let server = example(PROGRAM_BASE, b"uart", PAGE);
+        let image = build(&kernel, &client, &server).unwrap();
+        assert!(image.len() < MIN_RAM as usize);
+        assert_eq!(
+            &image[PROGRAM_BASE as usize..PROGRAM_BASE as usize + 4],
+            b"boot"
+        );
+        let client_root = word(&image, BOOT_INFO);
+        let server_root = word(&image, BOOT_INFO + 12);
+        assert_ne!(client_root, server_root);
+        let private = |address, root, rights, expected: &[u8]| {
+            let page = pte(&image, root, address);
+            assert_eq!(page & 0xfff, rights);
+            let frame = (page & !0xfff) as usize;
+            assert!(frame >= PROGRAM_BASE as usize + PAGE as usize);
+            assert_eq!(&image[frame..frame + expected.len()], expected);
+            frame
+        };
+        private(PROGRAM_BASE, client_root, 0x1b, b"user");
+        private(PROGRAM_BASE, server_root, 0x1b, b"uart");
+        private(PROGRAM_BASE + PAGE, client_root, 0x1b, &[0; 64]);
+        let stack1 = private(USER_STACK - PAGE, client_root, 0x17, &[0; 8]);
+        let stack2 = private(USER_STACK - PAGE, server_root, 0x17, &[0; 8]);
+        assert_ne!(stack1, stack2);
+        assert_eq!(pte(&image, client_root, UART), 0);
+        assert_eq!(pte(&image, server_root, UART), UART | 0x17);
+        for (slot, root) in [(0, client_root), (12, server_root)] {
+            assert_eq!(word(&image, BOOT_INFO + slot + 4), PROGRAM_BASE);
+            assert_eq!(word(&image, BOOT_INFO + slot + 8), USER_STACK);
+            assert_eq!(pte(&image, root, BOOT_INFO), 0);
+            assert_eq!(pte(&image, root, 0x300000), 0);
+        }
+    }
+
+    #[test]
+    fn invalid_layout_is_rejected_before_output() {
+        let valid = example(PROGRAM_BASE, b"test", PAGE);
+        let too_low = example(0x300000, b"test", PAGE);
+        let io_collision = example(UART, b"test", PAGE);
+        let stack_collision = example(USER_STACK - PAGE, b"test", PAGE);
+        let too_large = example(PROGRAM_BASE, b"test", MIN_RAM);
+        assert!(build(&too_low, &valid, &valid).is_err());
+        assert!(build(&valid, &valid, &io_collision).is_err());
+        assert!(build(&valid, &stack_collision, &valid).is_err());
+        assert!(build(&too_large, &valid, &valid).is_err());
+        assert!(build(&valid, &too_large, &valid).is_err());
+    }
+}

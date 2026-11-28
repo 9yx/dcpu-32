@@ -1,0 +1,54 @@
+//! DCPU32 ILP32 C ABI. Rust clients can use the slice-based safe wrappers.
+
+use core::ffi::{c_int, c_void};
+use core::ptr;
+use core::slice;
+
+use crate::{getpid as client_getpid, write as client_write, EINVAL};
+
+const EFAULT: c_int = 14;
+
+// Each address space currently has one thread. A multithreaded process will
+// need a thread-local cell behind the same public errno macro.
+static mut ERRNO: c_int = 0;
+
+#[no_mangle]
+pub extern "C" fn __dcpu_errno_location() -> *mut c_int {
+    ptr::addr_of_mut!(ERRNO)
+}
+
+fn failure(errno: c_int) -> isize {
+    // Sole thread in this process; no reference to ERRNO is kept across IPC.
+    unsafe { __dcpu_errno_location().write(errno) };
+    -1
+}
+
+/// # Safety
+/// For a nonzero length, buf must identify that many readable bytes in a
+/// single allocation that remains valid throughout the call. Null is accepted
+/// for length zero. Each request copies its bytes into the IPC registers.
+#[no_mangle]
+pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: usize) -> isize {
+    if len > isize::MAX as usize {
+        return failure(EINVAL as c_int);
+    }
+    let bytes = if len == 0 {
+        &[]
+    } else if buf.is_null() {
+        return failure(EFAULT);
+    } else {
+        unsafe { slice::from_raw_parts(buf.cast(), len) }
+    };
+    match client_write(fd, bytes) {
+        Ok(done) => done as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn getpid() -> c_int {
+    match client_getpid() {
+        Ok(pid) => pid as c_int,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "dcpu32-user"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+dcpu32-guest = { path = "../../guest/sdk" }
+
+[[bin]]
+name = "init"
+path = "src/bin/init.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "posix-server"
+path = "src/bin/posix-server.rs"
+test = false
+bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("dcpu32"))'] }
+
+[[bin]]
+name = "isolation-probe"
+path = "src/bin/isolation-probe.rs"
+test = false
+bench = false
+
+[[example]]
+name = "dcpu32c"
+path = "examples/libc.rs"
+crate-type = ["staticlib"]
+test = false

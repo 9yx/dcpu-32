@@ -1,0 +1,37 @@
+#![no_std]
+
+//! User-side interfaces for the DCPU-32 microkernel.
+
+mod protocol;
+pub mod server;
+pub use protocol::Message;
+pub const EBADF: u32 = 9;
+#[cfg(any(target_arch = "dcpu32", test))]
+const EIO: u32 = 5;
+const EINVAL: u32 = 22;
+
+#[cfg(any(target_arch = "dcpu32", test))]
+mod client;
+#[cfg(target_arch = "dcpu32")]
+mod transport;
+#[cfg(target_arch = "dcpu32")]
+pub mod ffi;
+#[cfg(target_arch = "dcpu32")]
+pub use client::{getpid, write};
+#[cfg(target_arch = "dcpu32")]
+pub use transport::{exit, receive, reply};
+
+#[macro_export]
+macro_rules! entry {
+    ($run:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn _start() -> ! {
+            $crate::exit($run())
+        }
+
+        #[panic_handler]
+        fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+            $crate::exit(127)
+        }
+    };
+}

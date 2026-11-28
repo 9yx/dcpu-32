@@ -48,7 +48,7 @@ impl<B: BootMemory> Frames<'_, B> {
             .map_err(|_| "invalid loader frame".into())
     }
 
-    fn map(&mut self, va: u32, rights: u32) -> Result<u32, String> {
+    fn page_entry(&mut self, va: u32) -> Result<u32, String> {
         let dir = self.root + 4 * (va >> 22);
         let pde = self.bus.ram_word(dir).ok_or("directory outside RAM")?;
         let table = if pde == 0 {
@@ -58,7 +58,11 @@ impl<B: BootMemory> Frames<'_, B> {
         } else {
             pde & FRAME
         };
-        let addr = table + 4 * ((va >> 12) & 1023);
+        Ok(table + 4 * ((va >> 12) & 1023))
+    }
+
+    fn map(&mut self, va: u32, rights: u32) -> Result<u32, String> {
+        let addr = self.page_entry(va)?;
         let pte = self.bus.ram_word(addr).ok_or("page table outside RAM")?;
         let bits = 0x11 | rights;
         if pte != 0 {
@@ -94,6 +98,48 @@ impl<B: BootMemory> Frames<'_, B> {
     }
 }
 
+/// Install a fresh private page directory and its process mappings. The caller
+/// supplies a page-aligned high-water mark in zeroed RAM. Return the root and
+/// the next free frame so subsequent processes cannot reuse these frames.
+/// Device pages are identity mapped user RW (never X), without MMIO access.
+/// Discard the incomplete boot image on error.
+pub fn populate<'a, B: BootMemory>(
+    bus: &mut B,
+    first_free: u32,
+    regions: impl IntoIterator<Item = Region<'a>>,
+    devices: &[u32],
+) -> Result<(u32, u32), String> {
+    if first_free & !FRAME != 0 {
+        return Err("unaligned frame allocator".into());
+    }
+    let mut frames = Frames {
+        bus,
+        next: u64::from(first_free),
+        root: first_free,
+    };
+    frames.alloc()?;
+    for region in regions {
+        if !matches!(region.rights, 0 | 2 | 6 | 8 | 10) {
+            return Err("invalid user page permissions".into());
+        }
+        frames.region(region.address, region.size, region.data, region.rights)?;
+    }
+    for &device in devices {
+        if device & !FRAME != 0 || (device as usize) < frames.bus.ram_size() {
+            return Err("expected aligned device address outside RAM".into());
+        }
+        let addr = frames.page_entry(device)?;
+        if frames.bus.ram_word(addr) != Some(0) {
+            return Err("device page overlaps process mapping".into());
+        }
+        frames.word(addr, device | 0x17)?; // user, writable, readable, valid
+    }
+    Ok((
+        first_free,
+        u32::try_from(frames.next).map_err(|_| "physical address overflow")?,
+    ))
+}
+
 /// Takes ownership of a fresh bus, already initialized with a supervisor
 /// at physical zero. Partial frame allocation cannot escape on failure.
 pub fn start<'a, B: BootMemory>(
@@ -108,23 +154,12 @@ pub fn start<'a, B: BootMemory>(
         .checked_next_multiple_of(PAGE)
         .ok_or("handler too large")?;
     let ksp = kernel_end.checked_add(PAGE).ok_or("handler too large")?;
-    let next = ksp.checked_add(PAGE).ok_or("handler too large")?;
-    if next as usize > bus.ram_size() {
-        return Err("insufficient RAM for kernel stack and page tables".into());
-    }
-    let mut frames = Frames {
-        bus: &mut bus,
-        next: u64::from(next),
-        root: ksp,
-    };
-    for region in regions {
-        frames.region(region.address, region.size, region.data, region.rights)?;
-    }
+    let (root, _) = populate(&mut bus, ksp, regions, &[])?;
     let mut machine = Machine::new(bus, cached);
     let state = &mut machine.cpu.state;
     state.ksp = ksp;
     state.usp = entry.sp;
-    state.ptbr = ksp;
+    state.ptbr = root;
     state.asid = 1;
     state.mode = Mode::User;
     state.ie = true;

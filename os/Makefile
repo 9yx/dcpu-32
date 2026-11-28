@@ -1,0 +1,26 @@
+ROOT := $(abspath ..)
+OUT := $(ROOT)/target/os
+TARGET := dcpu32-unknown-none-elf
+BINS := $(OUT)/$(TARGET)/release
+GUEST_RUSTC ?= $(ROOT)/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc
+LLVM_CONFIG ?= llvm-config
+EMU := $(ROOT)/target/release/dcpu32
+GUEST = RUSTC="$(GUEST_RUSTC)" LLVM_CONFIG="$(LLVM_CONFIG)" cargo
+FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
+
+.PHONY: image run check
+image:
+	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bins
+	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/posix-server" "$(OUT)/system.bin"
+
+run: image
+	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
+	"$(EMU)" run "$(OUT)/system.bin" 500000 --ram-mib 16
+
+check: run
+	cargo test --locked --target-dir "$(OUT)" --workspace
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
+	python3 tests/boot.py "$(EMU)" "$(OUT)/system.bin" "$(OUT)/isolation.bin"
+	python3 tests/preemption.py "$(EMU)" "$(OUT)/system.bin"
+	LLVM_CONFIG="$(LLVM_CONFIG)" GUEST_RUSTC="$(GUEST_RUSTC)" OUT="$(OUT)" user/tests/check-c-abi.sh
