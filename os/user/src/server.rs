@@ -1,6 +1,8 @@
 use crate::{
     descriptors::{Descriptors, OpenFile},
     protocol::*,
+    terminal::Terminal,
+    termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
     EBADF, EINVAL,
 };
 
@@ -10,12 +12,14 @@ const ENOSYS: u32 = 38;
 /// caller and controls access to this server's endpoint.
 pub struct Server {
     descriptors: Descriptors,
+    terminal: Terminal,
 }
 
 impl Server {
     pub const fn new() -> Self {
         Self {
             descriptors: Descriptors::new(),
+            terminal: Terminal::new(),
         }
     }
 
@@ -50,7 +54,15 @@ impl Server {
             CLOSE => self.descriptors.close(fd),
             DUP => self.descriptors.dup(fd),
             DUP2 => self.descriptors.dup2(fd, lo),
-            READ => return self.read(fd, count, get),
+            READ => return self.read(fd, count, put, get),
+            TCGETATTR => {
+                if let Err(errno) = self.descriptors.get(fd) {
+                    return [errno, 0, 0, 0];
+                }
+                let (flags, chars) = self.terminal.attrs.encode();
+                return [0, flags, chars, 0];
+            }
+            TCSETATTR => self.set_attrs(fd, count as u32, lo, hi, get),
             _ => Err(ENOSYS),
         };
         match result {
@@ -60,10 +72,11 @@ impl Server {
     }
 
     fn read(
-        &self,
+        &mut self,
         fd: u32,
         count: usize,
-        mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+        put: impl FnMut(u8),
+        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Message {
         if !matches!(self.descriptors.get(fd), Ok(OpenFile::ConsoleInput)) {
             return [EBADF, 0, 0, 0];
@@ -71,19 +84,37 @@ impl Server {
         if count > INLINE {
             return [EINVAL, 0, 0, 0];
         }
-        let mut reply = [0; 4];
-        for i in 0..count {
-            match get(i == 0) {
-                Ok(Some(byte)) => {
-                    reply[2 + i / 4] |= u32::from(byte) << ((i % 4) * 8);
-                    reply[1] += 1;
-                }
-                Ok(None) => break,
-                Err(errno) if i == 0 => return [errno, 0, 0, 0],
-                Err(_) => break,
-            }
+        let mut bytes = [0; INLINE];
+        match self.terminal.read(&mut bytes[..count], put, get) {
+            Ok(count) => [
+                0,
+                count as u32,
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            ],
+            Err(errno) => [errno, 0, 0, 0],
         }
-        reply
+    }
+
+    fn set_attrs(
+        &mut self,
+        fd: u32,
+        action: u32,
+        flags: u32,
+        chars: u32,
+        mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+    ) -> Result<u32, u32> {
+        self.descriptors.get(fd)?;
+        match action {
+            TCSANOW | TCSADRAIN => (),
+            TCSAFLUSH => {
+                while get(false)?.is_some() {}
+                self.terminal.discard();
+            }
+            _ => return Err(EINVAL),
+        }
+        self.terminal.attrs = Termios::decode(flags, chars);
+        Ok(0)
     }
 }
 
@@ -91,6 +122,36 @@ impl Server {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn flush_discards_both_the_pending_line_and_unread_device_bytes() {
+        let mut server = Server::new();
+        let mut line = b"ok\n".iter().copied();
+        let reply = server.dispatch(1, [READ | 1 << 16, 0, 0, 0], |_| {}, |_| Ok(line.next()));
+        assert_eq!(reply, [0, 1, u32::from(b'o'), 0]);
+
+        let mut queued = [0xff].into_iter();
+        let (_, chars) = Termios::INITIAL.encode();
+        let reply = server.dispatch(
+            1,
+            [TCSETATTR | TCSAFLUSH << 16, 0, 0x8000_0000, chars],
+            |_| panic!(),
+            |block| {
+                assert!(!block);
+                Ok(queued.next())
+            },
+        );
+        assert_eq!(reply, [0; 4]);
+        assert_eq!(
+            server.dispatch(1, [TCGETATTR, 2, 0, 0], |_| panic!(), |_| panic!()),
+            [0, 0, chars, 0]
+        );
+        let reply = server.dispatch(1, [READ | 1 << 16, 0, 0, 0], |_| panic!(), |block| {
+            assert!(block);
+            Ok(Some(b'X'))
+        });
+        assert_eq!(reply, [0, 1, u32::from(b'X'), 0]);
+    }
 
     #[test]
     fn server_checks_length_and_returns_authenticated_pid() {
@@ -142,6 +203,8 @@ mod tests {
         };
         assert_eq!(read(0u32, 0), [0; 4]);
         assert_eq!(read(1, 1), [EBADF, 0, 0, 0]);
+        server.terminal.attrs.c_lflag = 0;
+        server.terminal.attrs.c_iflag = 0;
         let mut input = [(true, Some(0xff)), (false, Some(0)), (false, None)].into_iter();
         let reply = server.dispatch(1, [READ | 8 << 16, 0, 0, 0], |_| panic!(), |block| {
             let (expected, byte) = input.next().unwrap();

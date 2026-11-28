@@ -3,10 +3,24 @@
 .globl _start
 .type _start,@function
 _start:
-    ADDI SP, SP, -32
+    ADDI SP, SP, -48
     CALL getpid
     LI B, 1
     BNE A, B, fail
+    SET A, ZERO
+    ADDI B, SP, 20
+    CALL tcgetattr
+    BNE A, ZERO, fail
+    LDW A, [SP+32]
+    ANDI A, A, 1
+    BEQ A, ZERO, fail
+    STW ZERO, [SP+20]
+    STW ZERO, [SP+32]
+    SET A, ZERO
+    SET B, ZERO
+    ADDI C, SP, 20
+    CALL tcsetattr
+    BNE A, ZERO, fail
     LI A, -1
     SET B, ZERO
     SET C, ZERO

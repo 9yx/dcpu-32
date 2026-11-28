@@ -46,6 +46,23 @@ pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
     }
     Ok(count)
 }
+
+#[cfg(target_arch = "dcpu32")]
+pub fn tcgetattr(fd: i32) -> Result<crate::termios::Termios, u32> {
+    let [_, flags, chars, _] = call_words([TCGETATTR, fd as u32, 0, 0])?;
+    Ok(crate::termios::Termios::decode(flags, chars))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn tcsetattr(fd: i32, action: u32, attrs: &crate::termios::Termios) -> Result<(), u32> {
+    use crate::termios::{TCSADRAIN, TCSAFLUSH, TCSANOW};
+    if !matches!(action, TCSANOW | TCSADRAIN | TCSAFLUSH) {
+        return Err(crate::EINVAL);
+    }
+    let (flags, chars) = attrs.encode();
+    call([TCSETATTR | action << 16, fd as u32, flags, chars]).map(|_| ())
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub fn getpid() -> Result<u32, u32> {
     call([GETPID, 0, 0, 0])

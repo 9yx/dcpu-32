@@ -94,3 +94,36 @@ pub extern "C" fn dup(fd: c_int) -> c_int {
 pub extern "C" fn dup2(fd: c_int, target: c_int) -> c_int {
     crate::dup2(fd, target).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }
+
+/// # Safety
+/// `attrs` points to writable, aligned storage for a `Termios`.
+#[no_mangle]
+pub unsafe extern "C" fn tcgetattr(fd: c_int, attrs: *mut crate::termios::Termios) -> c_int {
+    if attrs.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::tcgetattr(fd) {
+        Ok(value) => {
+            unsafe { attrs.write(value) };
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// `attrs` points to an initialized, aligned `Termios`.
+#[no_mangle]
+pub unsafe extern "C" fn tcsetattr(
+    fd: c_int,
+    action: c_int,
+    attrs: *const crate::termios::Termios,
+) -> c_int {
+    if attrs.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::tcsetattr(fd, action as u32, unsafe { &*attrs }) {
+        Ok(()) => 0,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}

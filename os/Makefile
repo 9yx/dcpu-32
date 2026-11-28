@@ -26,3 +26,5 @@ check: run
 	LLVM_CONFIG="$(LLVM_CONFIG)" GUEST_RUSTC="$(GUEST_RUSTC)" OUT="$(OUT)" user/tests/check-c-abi.sh
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/read-probe" "$(BINS)/posix-server" "$(OUT)/console-read.bin"
 	python3 tests/console-read.py "$(EMU)" "$(OUT)/console-read.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/terminal-probe" "$(BINS)/posix-server" "$(OUT)/terminal.bin"
+	python3 tests/terminal.py "$(EMU)" "$(OUT)/terminal.bin"

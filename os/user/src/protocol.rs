@@ -10,4 +10,6 @@ pub(crate) const CLOSE: u32 = 3;
 pub(crate) const DUP: u32 = 4;
 pub(crate) const DUP2: u32 = 5;
 pub(crate) const READ: u32 = 6;
+pub(crate) const TCGETATTR: u32 = 7;
+pub(crate) const TCSETATTR: u32 = 8;
 pub(crate) const INLINE: usize = 8;

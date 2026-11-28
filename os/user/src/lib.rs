@@ -5,10 +5,11 @@
 mod descriptors;
 mod protocol;
 pub mod server;
+mod terminal;
+pub mod termios;
 pub use protocol::Message;
 pub const EBADF: u32 = 9;
 pub const EMFILE: u32 = 24;
-#[cfg(any(target_arch = "dcpu32", test))]
 const EIO: u32 = 5;
 const EINVAL: u32 = 22;
 
@@ -19,7 +20,7 @@ mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
-pub use client::{close, dup, dup2, getpid, read, write};
+pub use client::{close, dup, dup2, getpid, read, tcgetattr, tcsetattr, write};
 #[cfg(target_arch = "dcpu32")]
 pub use transport::{exit, receive, reply, wait_for_uart};
 

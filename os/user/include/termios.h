@@ -1,0 +1,40 @@
+#ifndef _DCPU32_TERMIOS_H
+#define _DCPU32_TERMIOS_H
+
+typedef unsigned int tcflag_t;
+typedef unsigned char cc_t;
+
+#define ICRNL 1U
+#define ICANON 1U
+#define ECHO 2U
+#define ECHOE 4U
+
+#define TCSANOW 0
+#define TCSADRAIN 1
+#define TCSAFLUSH 2
+
+#define VEOF 0
+#define VERASE 1
+#define VKILL 2
+#define VEOL 3
+#define VMIN 4
+#define VTIME 5
+#define NCCS 6
+
+struct termios {
+    tcflag_t c_iflag;
+    tcflag_t c_oflag;
+    tcflag_t c_cflag;
+    tcflag_t c_lflag;
+    cc_t c_cc[NCCS];
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+int tcgetattr(int fd, struct termios *attrs);
+int tcsetattr(int fd, int action, const struct termios *attrs);
+#ifdef __cplusplus
+}
+#endif
+#endif
