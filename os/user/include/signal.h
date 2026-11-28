@@ -27,6 +27,7 @@ typedef int sig_atomic_t;
 #define SIGTERM 15
 #define SIGSTOP 16
 #define SIGCONT 17
+#define SIGCHLD 18
 
 #define SIG_DFL ((void (*)(int))0)
 #define SIG_IGN ((void (*)(int))1)
@@ -37,6 +38,8 @@ typedef int sig_atomic_t;
 #define SA_NODEFER 1
 #define SA_RESETHAND 2
 #define SA_RESTART 4
+#define SA_NOCLDSTOP 8
+#define SA_NOCLDWAIT 16
 
 struct sigaction {
     void (*sa_handler)(int);

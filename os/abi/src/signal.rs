@@ -31,6 +31,7 @@ pub const SIGALRM: i32 = 14;
 pub const SIGTERM: i32 = 15;
 pub const SIGSTOP: i32 = 16;
 pub const SIGCONT: i32 = 17;
+pub const SIGCHLD: i32 = 18;
 
 pub const SIG_DFL: u32 = 0;
 pub const SIG_IGN: u32 = 1;
@@ -41,8 +42,10 @@ pub const SIG_SETMASK: u32 = 2;
 pub const SA_NODEFER: u32 = 1;
 pub const SA_RESETHAND: u32 = 2;
 pub const SA_RESTART: u32 = 4;
+pub const SA_NOCLDSTOP: u32 = 8;
+pub const SA_NOCLDWAIT: u32 = 16;
 
-pub const SIGNALS: usize = SIGCONT as usize;
+pub const SIGNALS: usize = SIGCHLD as usize;
 pub const SIGNAL_MASK: u32 = (1 << SIGNALS) - 1;
 pub const BLOCKABLE_SIGNALS: u32 = SIGNAL_MASK & !((1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1)));
 

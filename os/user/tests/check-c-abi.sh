@@ -117,6 +117,8 @@ pid_t check_process_group(pid_t child) {
 _Static_assert(sizeof(sigset_t) == 4 && sizeof(struct sigaction) == 12, "signal ABI");
 int check_signals(void (*handler)(int)) {
     struct sigaction action = {handler, 0, SA_RESTART};
+    struct sigaction child = {handler, 0, SA_NOCLDSTOP | SA_NOCLDWAIT};
+    if (sigaction(SIGCHLD, &child, 0) != 0) return 0;
     sigset_t set;
     return kill(getpid(), 0) == 0 && sigemptyset(&set) == 0 && sigaddset(&set, SIGUSR1) == 0 &&
            sigprocmask(SIG_BLOCK, &set, 0) == 0 && sigaction(SIGUSR1, &action, 0) == 0 &&

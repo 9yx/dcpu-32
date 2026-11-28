@@ -32,4 +32,4 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.returncode == 0, result
         assert result.stdout == b"\nfork and waitpid ok\nconsole: stopped\n", result
         assert b"Halted " in result.stderr, result
-print("fork, group waitpid, signal masks, handler return, stop and continue passed")
+print("fork, group waitpid, signal masks, handler return, job transitions and SIGCHLD passed")

@@ -9,6 +9,7 @@ const NESTING: usize = 8;
 const EINTR: u32 = 4;
 const KILL_BIT: u32 = 1 << (SIGKILL - 1);
 const CONT_BIT: u32 = 1 << (SIGCONT - 1);
+const CHILD_BIT: u32 = 1 << (SIGCHLD - 1);
 
 #[derive(Clone, Copy)]
 pub(super) enum InterruptedCall {
@@ -87,6 +88,9 @@ impl Signals {
             }
         }
         self.depth = 0;
+        if self.child_action().handler == SIG_DFL {
+            self.clear_child_signal();
+        }
         self.discard_default_continue();
     }
 
@@ -97,14 +101,18 @@ impl Signals {
         if handler == SIG_QUERY {
             return Ok(previous);
         }
-        if matches!(number, SIGKILL | SIGSTOP) || flags & !(SA_NODEFER | SA_RESETHAND | SA_RESTART) != 0 {
+        let mut supported = SA_NODEFER | SA_RESETHAND | SA_RESTART;
+        if number == SIGCHLD {
+            supported |= SA_NOCLDSTOP | SA_NOCLDWAIT;
+        }
+        if matches!(number, SIGKILL | SIGSTOP) || flags & !supported != 0 {
             return Err(EINVAL);
         }
         if handler > SIG_IGN && (handler & 3 != 0 || trampoline == 0 || trampoline & 3 != 0) {
             return Err(EINVAL);
         }
         *slot = Action { handler, mask: mask & BLOCKABLE_SIGNALS, flags, trampoline };
-        if handler == SIG_IGN || (number == SIGCONT && handler == SIG_DFL) {
+        if handler == SIG_IGN || (matches!(number, SIGCONT | SIGCHLD) && handler == SIG_DFL) {
             self.pending &= !bit;
         }
         Ok(previous)
@@ -127,13 +135,38 @@ impl Signals {
 
     pub(super) fn raise(&mut self, number: i32) -> Result<(), u32> {
         let bit = signal_bit(number).ok_or(EINVAL)?;
-        if self.actions[number as usize - 1].handler != SIG_IGN {
+        let handler = self.actions[number as usize - 1].handler;
+        if handler != SIG_IGN && (number != SIGCHLD || handler != SIG_DFL) {
             self.pending |= bit;
             if number == SIGCONT {
                 self.discard_default_continue();
             }
         }
         Ok(())
+    }
+
+    fn child_action(&self) -> Action {
+        self.actions[SIGCHLD as usize - 1]
+    }
+
+    pub(super) fn child_notification(&mut self, job_change: bool) {
+        let action = self.child_action();
+        if action.handler > SIG_IGN && (!job_change || action.flags & SA_NOCLDSTOP == 0) {
+            self.pending |= CHILD_BIT;
+        }
+    }
+
+    pub(super) fn discards_child_exit(&self) -> bool {
+        let action = self.child_action();
+        action.handler == SIG_IGN || action.flags & SA_NOCLDWAIT != 0
+    }
+
+    pub(super) fn blocked_child_signal(&self) -> bool {
+        self.pending & self.mask & CHILD_BIT != 0
+    }
+
+    pub(super) fn clear_child_signal(&mut self) {
+        self.pending &= !CHILD_BIT;
     }
 
     fn discard_default_continue(&mut self) {
@@ -283,8 +316,13 @@ impl Kernel {
             SIGKILL => self.tasks[slot].stopped = false,
             _ => (),
         }
+        self.tasks[slot].signals.raise(number)?;
+        self.interrupt_for_signal(slot);
+        Ok(())
+    }
+
+    pub(super) fn interrupt_for_signal(&mut self, slot: usize) {
         let task = &mut self.tasks[slot];
-        task.signals.raise(number)?;
         if !task.stopped && task.signals.deliverable() != 0 {
             match task.state {
                 State::WaitingChild(..) => {
@@ -295,7 +333,6 @@ impl Kernel {
                 _ => (),
             }
         }
-        Ok(())
     }
 
     pub(super) fn signal_call(&mut self, op: u32, number: u32, words: [u32; 4]) {
@@ -315,6 +352,9 @@ impl Kernel {
             },
             _ => unreachable!(),
         };
+        if op == SIGRAISE && self.deferred_interrupts != 0 {
+            self.wake_posix_receiver();
+        }
         let task = &mut self.tasks[current];
         match result {
             Ok(words) => task.frame.complete(0, 0, words),

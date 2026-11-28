@@ -330,19 +330,7 @@ impl Kernel {
                 }
             }
         }
-        let parent = self.tasks[dead].parent;
-        if let Some(slot) =
-            task_slot(parent).filter(|&i| self.tasks[i].pid == parent && self.tasks[i].alive())
-        {
-            self.tasks[dead].state = State::Zombie(status);
-            self.tasks[dead].job_change = None;
-            if matches!(self.tasks[slot].state, State::WaitingChild(want, _) if want.matches(&self.tasks[dead]))
-            {
-                self.reap(slot, dead, status);
-            }
-        } else {
-            self.tasks[dead].release();
-        }
+        self.record_child_exit(dead, status);
 
         if dead == SERVER || self.reply_owner[SERVER] == Some(dead) {
             if let Some(Prepared::Fork(slot)) = self.prepared.take() {
@@ -392,17 +380,6 @@ impl Kernel {
                 }
             }
         }
-    }
-
-    fn reap(&mut self, parent: usize, child: usize, status: u32) {
-        let pid = self.tasks[child].pid;
-        self.tasks[child].release();
-        self.finish_wait(parent, pid, status);
-    }
-
-    fn finish_wait(&mut self, parent: usize, pid: u32, status: u32) {
-        self.tasks[parent].frame.complete(0, 0, [pid, status, 0, 0]);
-        self.tasks[parent].state = State::Ready;
     }
 
     fn transaction_owner(&mut self) -> Option<usize> {
@@ -1389,6 +1366,89 @@ mod tests {
             run(&mut k, slot, 0, 42, [0; 4]);
             assert_eq!(k.tasks[CLIENT].frame.payload(), [child, 42 << 8, 0, 0]);
         }
+    }
+
+    #[test]
+    fn child_handler_preserves_the_result_of_a_matching_wait() {
+        use dcpu32_os_abi::signal::SIGCHLD;
+
+        let mut k = boot();
+        let (slot, child) = fork(&mut k, CLIENT);
+        run(&mut k, CLIENT, SIGACTION, SIGCHLD as u32, [0x500000, 0, 0, 0x500004]);
+        run(&mut k, CLIENT, WAITPID, child, [0; 4]);
+        run(&mut k, slot, 0, 42, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [child, 42 << 8, 0, 0]);
+        k.current = CLIENT;
+        assert!(!k.selected().is_null());
+        assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
+        assert_eq!(k.tasks[CLIENT].frame.regs[A], SIGCHLD as u32);
+        run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [child, 42 << 8, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], 0);
+    }
+
+    #[test]
+    fn blocked_sigchld_tracks_unconsumed_child_status() {
+        use dcpu32_os_abi::signal::{signal_bit, SIGCHLD, SIG_BLOCK};
+
+        let mut k = boot();
+        let (left, first) = fork(&mut k, CLIENT);
+        let (right, second) = fork(&mut k, CLIENT);
+        let bit = signal_bit(SIGCHLD).unwrap();
+        run(&mut k, CLIENT, SIGACTION, SIGCHLD as u32, [0x500000, 0, 0, 0x500004]);
+        run(&mut k, CLIENT, SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        run(&mut k, left, 0, 42, [0; 4]);
+        run(&mut k, right, 0, 43, [0; 4]);
+        run(&mut k, CLIENT, WAITPID, first, [0; 4]);
+        run(&mut k, CLIENT, SIGPENDING, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], bit);
+        run(&mut k, CLIENT, WAITPID, second, [0; 4]);
+        run(&mut k, CLIENT, SIGPENDING, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], 0);
+    }
+
+    #[test]
+    fn discarded_exits_finish_a_wait_only_when_its_child_set_is_empty() {
+        use dcpu32_os_abi::signal::{SA_NOCLDWAIT, SIGCHLD, SIG_IGN};
+
+        for (handler, flags) in [(SIG_IGN, 0), (0x500000, SA_NOCLDWAIT)] {
+            let mut k = boot();
+            let (left, _) = fork(&mut k, CLIENT);
+            let (right, _) = fork(&mut k, CLIENT);
+            let (other_slot, other) = fork(&mut k, CLIENT);
+            run(&mut k, CLIENT, SETPGID, other, [0; 4]);
+            run(&mut k, CLIENT, SIGACTION, SIGCHLD as u32, [handler, 0, flags, 0x500004]);
+            run(&mut k, CLIENT, WAITPID, 0, [0; 4]);
+            let waiting = State::WaitingChild(WaitTarget::Group(1), 0);
+            run(&mut k, left, 0, 42, [0; 4]);
+            assert_eq!(k.tasks[left].state, State::Dead);
+            assert_eq!(k.tasks[CLIENT].state, waiting);
+            run(&mut k, right, 0, 43, [0; 4]);
+            assert_eq!(k.tasks[right].state, State::Dead);
+            assert_eq!(k.tasks[CLIENT].frame.payload()[0], ECHILD);
+            assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
+            assert!(k.tasks[other_slot].alive());
+            k.current = CLIENT;
+            assert!(!k.selected().is_null());
+            assert_ne!(k.tasks[CLIENT].frame.pc, 0x500000);
+        }
+    }
+
+    #[test]
+    fn child_self_stop_can_interrupt_its_parents_deferred_io() {
+        use dcpu32_os_abi::signal::{SIGCHLD, SIGSTOP};
+
+        let mut k = boot();
+        let (slot, _) = fork(&mut k, CLIENT);
+        run(&mut k, CLIENT, SIGACTION, SIGCHLD as u32, [0x500000, 0, 0, 0x500004]);
+        run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, DEFER_REPLY, 1, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, slot, SIGRAISE, SIGSTOP as u32, [0; 4]);
+        assert!(k.tasks[slot].stopped);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [1, EVENT_INTERRUPT, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].state, State::DeferredReply);
     }
 
     #[test]

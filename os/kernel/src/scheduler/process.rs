@@ -153,11 +153,62 @@ impl Kernel {
         task.stopped = stopped;
         let change = if stopped { JobChange::Stopped } else { JobChange::Continued };
         task.job_change = Some(change);
-        let Some(parent) = self.process_slot(self.tasks[slot].parent) else { return; };
-        let State::WaitingChild(want, options) = self.tasks[parent].state else { return; };
-        if let Some(status) = change.status(options).filter(|_| want.matches(&self.tasks[slot])) {
-            self.report_job_change(parent, slot, status);
+        let Some(parent) = self.process_slot(self.tasks[slot].parent)
+            .filter(|&parent| self.tasks[parent].alive())
+        else {
+            return;
+        };
+        self.tasks[parent].signals.child_notification(true);
+        if let State::WaitingChild(want, options) = self.tasks[parent].state {
+            if let Some(status) = change.status(options).filter(|_| want.matches(&self.tasks[slot])) {
+                self.report_job_change(parent, slot, status);
+                return;
+            }
         }
+        self.interrupt_for_signal(parent);
+    }
+
+    pub(super) fn record_child_exit(&mut self, child: usize, status: u32) {
+        let parent_pid = self.tasks[child].parent;
+        let Some(parent) = self.process_slot(parent_pid).filter(|&parent| self.tasks[parent].alive())
+        else {
+            self.tasks[child].release();
+            return;
+        };
+        if self.tasks[parent].signals.discards_child_exit() {
+            self.tasks[child].release();
+            self.check_waiting_parent(parent_pid);
+            return;
+        }
+        self.tasks[child].state = State::Zombie(status);
+        self.tasks[child].job_change = None;
+        self.tasks[parent].signals.child_notification(false);
+        if matches!(self.tasks[parent].state, State::WaitingChild(want, _) if want.matches(&self.tasks[child]))
+        {
+            self.reap(parent, child, status);
+        } else {
+            self.interrupt_for_signal(parent);
+        }
+    }
+
+    fn finish_wait(&mut self, parent: usize, pid: u32, status: u32) {
+        let parent_pid = self.tasks[parent].pid;
+        if self.tasks[parent].signals.blocked_child_signal()
+            && !self.tasks.iter().any(|child| {
+                child.parent == parent_pid
+                    && (matches!(child.state, State::Zombie(_)) || child.job_change.is_some())
+            })
+        {
+            self.tasks[parent].signals.clear_child_signal();
+        }
+        self.tasks[parent].frame.complete(0, 0, [pid, status, 0, 0]);
+        self.tasks[parent].state = State::Ready;
+    }
+
+    fn reap(&mut self, parent: usize, child: usize, status: u32) {
+        let pid = self.tasks[child].pid;
+        self.tasks[child].release();
+        self.finish_wait(parent, pid, status);
     }
 
     fn report_job_change(&mut self, parent: usize, child: usize, status: u32) {
@@ -199,7 +250,7 @@ impl Kernel {
 
     fn check_waiting_parent(&mut self, pid: u32) {
         let Some(slot) = self.process_slot(pid) else { return; };
-        let State::WaitingChild(want @ WaitTarget::Group(_), _) = self.tasks[slot].state else { return; };
+        let State::WaitingChild(want, _) = self.tasks[slot].state else { return; };
         if !self.tasks.iter().any(|child| child.parent == pid && listed(child) && want.matches(child)) {
             self.tasks[slot].error(ECHILD);
         }

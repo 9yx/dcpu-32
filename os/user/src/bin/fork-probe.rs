@@ -4,7 +4,8 @@
 use core::ptr::addr_of_mut;
 use dcpu32_os_abi::{WCONTINUED, WNOHANG, WUNTRACED};
 use dcpu32_user::signal::{
-    kill, raise, sigaction, signal_bit, sigpending, sigprocmask, SigAction, SIGCONT, SIGKILL, SIGSTOP, SIGUSR1,
+    kill, raise, sigaction, signal_bit, sigpending, sigprocmask, SigAction, SA_NOCLDSTOP,
+    SA_NOCLDWAIT, SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGUSR1,
     SIGUSR2, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
 use dcpu32_user::{
@@ -16,6 +17,7 @@ dcpu32_user::entry!(run);
 
 static mut PRIVATE: u32 = 0;
 static mut DELIVERIES: u32 = 0;
+static mut CHILD_NOTICES: u32 = 0;
 static mut HANDLER_CHILD: i32 = -1;
 
 extern "C" fn count_signal(number: i32) {
@@ -147,6 +149,39 @@ fn check_stop_continue() {
     close(output).unwrap();
 }
 
+extern "C" fn child_notice(number: i32) {
+    assert_eq!(number, SIGCHLD);
+    let visits = addr_of_mut!(CHILD_NOTICES);
+    unsafe { visits.write_volatile(visits.read_volatile() + 1) };
+}
+
+fn check_child_signals() {
+    const ECHILD: u32 = 10;
+    let notices = addr_of_mut!(CHILD_NOTICES);
+    sigaction(SIGCHLD, Some(SigAction::handler(child_notice, 0, SA_NOCLDSTOP))).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        raise(SIGSTOP).unwrap();
+        exit(23);
+    }
+    assert_eq!(waitpid(child, WUNTRACED), Ok((child, (SIGSTOP << 8) | 0x7f)));
+    assert_eq!(unsafe { notices.read_volatile() }, 0);
+    kill(child, SIGCONT).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 23 << 8)));
+    assert_eq!(unsafe { notices.read_volatile() }, 1);
+
+    for action in [SigAction::handler(child_notice, 0, SA_NOCLDWAIT), SigAction::IGNORE] {
+        sigaction(SIGCHLD, Some(action)).unwrap();
+        let child = fork().unwrap();
+        if child == 0 {
+            exit(24);
+        }
+        assert_eq!(waitpid(child, 0), Err(ECHILD));
+        assert_eq!(kill(child, 0), Err(ESRCH));
+        assert_eq!(unsafe { notices.read_volatile() }, 1);
+    }
+}
+
 fn check_groups() {
     const ECHILD: u32 = 10;
     assert_eq!((getpgrp(), getsid(0), getppid()), (Ok(1), Ok(1), Ok(0)));
@@ -230,6 +265,7 @@ fn run() -> i32 {
     check_signals();
     check_kill();
     check_stop_continue();
+    check_child_signals();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))
 }
