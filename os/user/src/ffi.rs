@@ -83,10 +83,17 @@ pub extern "C" fn close(fd: c_int) -> c_int {
 /// A non-null fds points to two writable C ints.
 #[no_mangle]
 pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
+    unsafe { pipe2(fds, 0) }
+}
+
+/// # Safety
+/// A non-null fds points to two writable C ints.
+#[no_mangle]
+pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
     if fds.is_null() {
         return failure(EFAULT) as c_int;
     }
-    match crate::pipe() {
+    match crate::pipe2(flags as u32) {
         Ok((read, write)) => {
             unsafe {
                 fds.write(read);
@@ -106,6 +113,26 @@ pub extern "C" fn dup(fd: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn dup2(fd: c_int, target: c_int) -> c_int {
     crate::dup2(fd, target).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+#[no_mangle]
+pub extern "C" fn dup3(fd: c_int, target: c_int, flags: c_int) -> c_int {
+    crate::dup3(fd, target, flags as u32).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+/// # Safety
+/// The set and duplicate commands require a third argument of type int.
+#[no_mangle]
+pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_int {
+    use crate::{F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK, F_SETFD, F_SETFL};
+    let command = command as u32;
+    let arg = match command {
+        F_DUPFD | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK | F_SETFD | F_SETFL => {
+            unsafe { args.next_arg::<c_int>() as u32 }
+        }
+        _ => 0,
+    };
+    crate::fcntl(fd, command, arg).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }
 
 /// # Safety

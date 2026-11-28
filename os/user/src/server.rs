@@ -3,6 +3,7 @@ use crate::{
     descriptors::{Descriptors, OpenFile, OpenFiles},
     exec::ExecTransfer,
     pathname::Pathname,
+    pipe::End,
     protocol::*,
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW},
@@ -101,6 +102,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // only enter service after fork has installed their inherited table.
         if process.pid == 0 && caller == slot as u32 + 1 {
             process.pid = caller;
+            process.descriptors.bind_console(slot);
         }
         if process.pid != caller {
             return Some([EINVAL, 0, 0, 0]);
@@ -209,7 +211,7 @@ impl<D: BlockDevice> Request<'_, D> {
                     return Err(EINVAL);
                 }
                 match file {
-                    OpenFile::ConsoleOutput => {
+                    OpenFile::Console(_, End::Write) => {
                         let bytes = [lo.to_le_bytes(), hi.to_le_bytes()];
                         for i in 0..count {
                             put(bytes[i / 4][i % 4]);
@@ -223,6 +225,8 @@ impl<D: BlockDevice> Request<'_, D> {
             CLOSE => self.descriptors.close(fd, self.files),
             DUP => self.descriptors.dup(fd, self.files),
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
+            DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
+            FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
             READ => return self.read(fd, count, put, get),
             READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
             OPEN_BEGIN => {
@@ -288,7 +292,7 @@ impl<D: BlockDevice> Request<'_, D> {
         }
         match self.pathname.append(offset, bytes, self.archive)? {
             Some(file) if op == EXEC_PATH => self.exec.set_file(file).map(|_| 0),
-            Some(file) => self.descriptors.open(file, self.pathname.cloexec, self.files),
+            Some(file) => self.descriptors.open(file, self.pathname.flags, self.files),
             None => Ok(0),
         }
     }
@@ -296,7 +300,7 @@ impl<D: BlockDevice> Request<'_, D> {
     fn read_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
         let index = match self.descriptors.get(fd)? {
             OpenFile::Regular(index) => index,
-            OpenFile::ConsoleInput | OpenFile::Pipe(_, crate::pipe::End::Read) => return Err(crate::ENOTSUP),
+            OpenFile::Console(_, End::Read) | OpenFile::Pipe(_, End::Read) => return Err(crate::ENOTSUP),
             _ => return Err(EBADF),
         };
         if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
@@ -325,8 +329,10 @@ impl<D: BlockDevice> Request<'_, D> {
         let mut bytes = [0; INLINE];
         let output = &mut bytes[..count];
         let result = self.descriptors.get(fd).and_then(|file| match file {
-            OpenFile::ConsoleInput => self.terminal.read(output, put, get).map(|count| count as u32),
-            OpenFile::ConsoleOutput | OpenFile::Pipe(..) => Err(EBADF),
+            file @ OpenFile::Console(_, End::Read) => self.terminal
+                .read(output, self.files.is_nonblocking(file), put, get)
+                .map(|count| count as u32),
+            OpenFile::Console(_, End::Write) | OpenFile::Pipe(..) => Err(EBADF),
             OpenFile::Regular(index) => {
                 let regular = self.files.regular(index);
                 let read = self.archive.read(regular.file, regular.offset, output)?;
@@ -398,6 +404,32 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn nonblocking_terminal_preserves_an_incomplete_canonical_line() {
+        use crate::{EAGAIN, F_GETFL, F_SETFL, O_NONBLOCK};
+        let mut server = Server::new();
+        assert_eq!(
+            server.dispatch(1, [FCNTL, 0, F_SETFL, O_NONBLOCK], |_| {}, |_| panic!()),
+            [0; 4],
+        );
+        assert_eq!(
+            server.dispatch(3, [FCNTL, 0, F_GETFL, 0], |_| {}, |_| panic!()),
+            [0; 4],
+        );
+        let read = [READ | 8 << 16, 0, 0, 0];
+        let mut first = Some(b'a');
+        let partial = server.dispatch(1, read, |_| {}, |wait| {
+            assert!(!wait);
+            Ok(first.take())
+        });
+        assert_eq!(partial, [EAGAIN, 0, 0, 0]);
+        let complete = server.dispatch(1, read, |_| {}, |wait| {
+            assert!(!wait);
+            Ok(Some(b'\n'))
+        });
+        assert_eq!(complete, read_reply(2, *b"a\n\0\0\0\0\0\0"));
+    }
 
     #[test]
     fn pipe_reads_and_writes_defer_until_progress_or_last_endpoint_close() {

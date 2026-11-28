@@ -2,8 +2,10 @@
 #![no_main]
 
 use dcpu32_user::{
-    close, dup, dup2, exit, fork, lseek, pipe, read, waitpid, write, EBADF, EPIPE, PIPE_BUF,
-    SEEK_CUR, WNOHANG,
+    close, dup, dup2, dup3, exit, fcntl, fork, lseek, pipe, pipe2, read, waitpid, write, EAGAIN,
+    EBADF, EPIPE, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK, F_GETFD,
+    F_GETFL, F_SETFD, F_SETFL, O_CLOEXEC, O_CLOFORK, O_NONBLOCK, O_WRONLY, PIPE_BUF, SEEK_CUR,
+    WNOHANG,
 };
 
 dcpu32_user::entry!(run);
@@ -14,8 +16,68 @@ fn run() -> i32 {
     read_and_eof_after_fault();
     atomic_writes_and_backpressure();
     endpoint_lifetime();
+    nonblocking_io();
+    descriptor_inheritance();
     let message = b"pipe read, backpressure and atomic writes ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+fn nonblocking_io() {
+    assert_eq!(pipe2(O_WRONLY), Err(22));
+    let (input, output) = pipe2(O_NONBLOCK).unwrap();
+    assert_eq!((input, output), (3, 4));
+    let mut buffer = [0; 4096];
+    assert_eq!(read(input, &mut buffer), Err(EAGAIN));
+    assert_eq!(read(input, &mut []), Ok(0));
+    assert_eq!(write(output, &[b'x'; 4095]), Ok(4095));
+    assert_eq!(write(output, &[b'y'; PIPE_BUF]), Err(EAGAIN));
+    assert_eq!(write(output, &[b'z'; PIPE_BUF + 1]), Ok(1));
+    assert_eq!(write(output, b"x"), Err(EAGAIN));
+    assert_eq!(read(input, &mut buffer), Ok(4096));
+    assert!(buffer[..4095].iter().all(|&byte| byte == b'x'));
+    assert_eq!(buffer[4095], b'z');
+    assert_eq!(read(input, &mut buffer), Err(EAGAIN));
+    close(output).unwrap();
+    assert_eq!(read(input, &mut buffer), Ok(0));
+    close(input).unwrap();
+}
+
+fn descriptor_inheritance() {
+    let (input, output) = pipe2(O_NONBLOCK | O_CLOEXEC | O_CLOFORK).unwrap();
+    assert_eq!(fcntl(input, F_GETFL, 0), Ok(O_NONBLOCK as i32));
+    assert_eq!(fcntl(output, F_GETFL, 0), Ok((O_NONBLOCK | O_WRONLY) as i32));
+    assert_eq!(fcntl(input, F_GETFD, 0), Ok((FD_CLOEXEC | FD_CLOFORK) as i32));
+    let inherited_read = fcntl(input, F_DUPFD_CLOEXEC, 5).unwrap();
+    let inherited_write = fcntl(output, F_DUPFD, 6).unwrap();
+    let local_read = fcntl(input, F_DUPFD_CLOFORK, 7).unwrap();
+    assert_eq!((inherited_read, inherited_write, local_read), (5, 6, 7));
+    assert_eq!(fcntl(output, F_DUPFD, 32), Err(22));
+    assert_eq!(fcntl(output, F_DUPFD, u32::MAX), Err(22));
+    assert_eq!(dup3(output, 9, O_CLOEXEC | O_CLOFORK), Ok(9));
+    assert_eq!(dup3(output, 9, O_NONBLOCK), Err(22));
+    assert_eq!(dup3(9, 9, 0), Err(22));
+    assert_eq!(dup2(9, 9), Ok(9));
+    assert_eq!(fcntl(9, F_GETFD, 0), Ok((FD_CLOEXEC | FD_CLOFORK) as i32));
+
+    let child = fork().unwrap();
+    if child == 0 {
+        for fd in [input, output, local_read, 9] {
+            assert_eq!(fcntl(fd, F_GETFD, 0), Err(EBADF));
+        }
+        assert_eq!(fcntl(inherited_read, F_GETFD, 0), Ok(FD_CLOEXEC as i32));
+        assert_eq!(fcntl(inherited_write, F_GETFD, 0), Ok(0));
+        assert_eq!(fcntl(inherited_read, F_SETFD, 0), Ok(0));
+        assert_eq!(fcntl(inherited_write, F_SETFL, 0), Ok(0));
+        exit(23);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 23 << 8)));
+    assert_eq!(fcntl(inherited_read, F_GETFD, 0), Ok(FD_CLOEXEC as i32));
+    assert_eq!(fcntl(input, F_GETFL, 0), Ok(O_NONBLOCK as i32));
+    assert_eq!(fcntl(output, F_GETFL, 0), Ok(O_WRONLY as i32));
+    assert_eq!(fcntl(9, F_GETFL, 0), Ok(O_WRONLY as i32));
+    for fd in [input, output, inherited_read, inherited_write, local_read, 9] {
+        close(fd).unwrap();
+    }
 }
 
 fn read_and_eof_after_fault() {

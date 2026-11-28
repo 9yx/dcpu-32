@@ -13,4 +13,4 @@ for cache in ([], ["--no-cache"]):
         b"pipe read, backpressure and atomic writes ok\nconsole: stopped\n"
     ), result
     assert b"Halted " in result.stderr, result
-print("pipe passed with sleeping peers, atomic writes, inherited endpoints and EOF")
+print("pipe passed with blocking I/O, EAGAIN, partial large writes, descriptor flags, fork and EOF")

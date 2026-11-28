@@ -3,7 +3,7 @@
 
 use core::{ffi::CStr, panic::PanicInfo, ptr::addr_of_mut};
 use dcpu32_guest::{Args, StartBlock};
-use dcpu32_user::{execve, exit, getpid, read, write, EBADF};
+use dcpu32_user::{execve, exit, fcntl, getpid, read, write, EBADF, FD_CLOFORK, F_GETFD};
 
 static mut NEW_IMAGE_DATA: u32 = 0;
 
@@ -14,6 +14,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     let args = unsafe { Args::from_start(block) }.unwrap();
     assert_eq!(unsafe { block.argv.add(args.len()).read() }, core::ptr::null());
     assert_eq!(getpid(), Ok(3));
+    assert_eq!(fcntl(3, F_GETFD, 0), Ok(FD_CLOFORK as i32));
     let marker = addr_of_mut!(NEW_IMAGE_DATA);
     assert_eq!(unsafe { marker.read_volatile() }, 0);
     unsafe { marker.write_volatile(81) };

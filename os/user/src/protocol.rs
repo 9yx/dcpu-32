@@ -23,7 +23,8 @@ pub(crate) const EXEC_BEGIN: u32 = 13;
 pub(crate) const EXEC_PATH: u32 = 14;
 pub(crate) const EXEC_ARGS: u32 = 15;
 pub(crate) const PIPE: u32 = 16;
-// BEGIN selects the write endpoint and size. CHUNK uses the same layout as
+// PIPE carries open flags in C. BEGIN selects the write endpoint and size,
+// with X set to 1 if the original write exceeds PIPE_BUF. CHUNK uses the same layout as
 // EXEC_ARGS. The final chunk commits the whole write (or waits for space).
 pub(crate) const PIPE_WRITE_BEGIN: u32 = 17;
 pub(crate) const PIPE_WRITE_CHUNK: u32 = 18;
@@ -32,6 +33,8 @@ pub(crate) const PIPE_READ_MORE: u32 = 19;
 // C holds the fd and Y the writable buffer length. The kernel owns X
 // (the caller's pointer) and delivers zero there to the server.
 pub(crate) const READ_BUFFER: u32 = 20;
+pub(crate) const FCNTL: u32 = 21;
+pub(crate) const DUP3: u32 = 22;
 pub(crate) const INLINE: usize = 8;
 pub(crate) const PATH_MAX: usize = 256;
 // A complete regular-file chunk may be followed by another request. Terminal

@@ -21,8 +21,10 @@ int execve(const char *path, char *const argv[], char *const envp[]);
 void _exit(int status);
 int close(int fd);
 int pipe(int fildes[2]);
+int pipe2(int fildes[2], int flags);
 int dup(int fd);
 int dup2(int fd, int target);
+int dup3(int fd, int target, int flags);
 off_t lseek(int fd, off_t offset, int whence);
 
 #ifdef __cplusplus

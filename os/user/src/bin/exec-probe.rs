@@ -3,7 +3,8 @@
 
 use core::ptr::addr_of_mut;
 use dcpu32_user::{
-    close, dup2, execve, exit, fork, open, pipe, read, waitpid, write, O_CLOEXEC, O_RDONLY,
+    close, dup2, execve, exit, fcntl, fork, open, pipe, read, waitpid, write, FD_CLOEXEC,
+    FD_CLOFORK, F_SETFD, O_RDONLY,
 };
 
 dcpu32_user::entry!(run);
@@ -15,7 +16,8 @@ fn run() -> i32 {
     const ENOEXEC: u32 = 8;
     const EACCES: u32 = 13;
     let regular = open(b"/exec-data", O_RDONLY).unwrap();
-    let marked = open(b"/exec-data", O_RDONLY | O_CLOEXEC).unwrap();
+    let marked = open(b"/exec-data", O_RDONLY).unwrap();
+    assert_eq!(fcntl(marked, F_SETFD, FD_CLOEXEC), Ok(0));
     assert_eq!((regular, marked), (3, 4));
     let mut byte = [0];
     assert_eq!(read(regular, &mut byte), Ok(1));
@@ -24,6 +26,7 @@ fn run() -> i32 {
     let (input, output) = pipe().unwrap();
     let child = fork().unwrap();
     if child == 0 {
+        assert_eq!(fcntl(regular, F_SETFD, FD_CLOFORK), Ok(0));
         close(input).unwrap();
         assert_eq!(dup2(output, 1), Ok(1));
         close(output).unwrap();

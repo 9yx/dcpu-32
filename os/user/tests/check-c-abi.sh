@@ -36,7 +36,9 @@ int check(void) {
     struct termios attrs;
     int fds[2];
     int fd = dup(STDOUT_FILENO);
-    return pipe(fds) == 0 &&
+    return pipe(fds) == 0 && pipe2(fds, O_NONBLOCK | O_CLOFORK) == 0 &&
+           fcntl(fds[0], F_GETFD) == FD_CLOFORK && fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
+           dup3(fds[1], STDERR_FILENO, O_CLOEXEC) == STDERR_FILENO &&
            open("/missing", O_RDONLY | O_CLOEXEC) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&
            tcgetattr(STDIN_FILENO, &attrs) == 0 && tcsetattr(STDIN_FILENO, TCSANOW, &attrs) == 0 &&
            read(STDIN_FILENO, 0, 0) == 0 && getpid() > 0 &&

@@ -2,8 +2,8 @@
 #![no_main]
 
 use dcpu32_user::{
-    close, dup, dup2, lseek, open, read, tcgetattr, write, EBADF, O_RDONLY, O_WRONLY, SEEK_CUR,
-    SEEK_END, SEEK_SET,
+    close, dup, dup2, fcntl, lseek, open, read, tcgetattr, write, EBADF, FD_CLOFORK, F_GETFD,
+    F_GETFL, F_SETFL, O_CLOFORK, O_NONBLOCK, O_RDONLY, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 
 #[repr(align(4096))]
@@ -79,8 +79,15 @@ fn run() -> i32 {
     require(tcgetattr(first) == Err(ENOTTY));
     require(lseek(1, 0, SEEK_CUR) == Err(ESPIPE));
 
-    let second = open(b"docs/first-note.txt", O_RDONLY).unwrap();
+    let second = open(b"docs/first-note.txt", O_RDONLY | O_NONBLOCK | O_CLOFORK).unwrap();
     let alias = dup(first).unwrap();
+    require(fcntl(second, F_GETFD, 0) == Ok(FD_CLOFORK as i32));
+    require(fcntl(second, F_GETFL, 0) == Ok(O_NONBLOCK as i32));
+    require(fcntl(first, F_GETFL, 0) == Ok(0));
+    require(fcntl(alias, F_SETFL, O_NONBLOCK) == Ok(0));
+    require(fcntl(first, F_GETFL, 0) == Ok(O_NONBLOCK as i32));
+    require(fcntl(second, F_SETFL, 0) == Ok(0));
+    require(fcntl(first, F_GETFL, 0) == Ok(O_NONBLOCK as i32));
     require(read(first, &mut bytes[..4]) == Ok(4) && &bytes[..4] == b"ABCD");
     require(read(alias, &mut bytes[..4]) == Ok(4) && &bytes[..4] == b"EFGH");
     require(lseek(first, 0, SEEK_CUR) == Ok(8));

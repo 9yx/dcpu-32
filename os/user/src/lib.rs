@@ -1,4 +1,5 @@
 #![no_std]
+#![cfg_attr(target_arch = "dcpu32", feature(c_variadic_experimental_arch))]
 
 //! User-side interfaces for the DCPU-32 microkernel.
 
@@ -16,6 +17,7 @@ pub const E2BIG: u32 = 7;
 pub const ENOEXEC: u32 = 8;
 pub const EACCES: u32 = 13;
 pub const EBADF: u32 = 9;
+pub const EAGAIN: u32 = 11;
 pub const EMFILE: u32 = 24;
 pub const ENFILE: u32 = 23;
 pub const EPIPE: u32 = 32;
@@ -39,11 +41,26 @@ mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
-pub use client::{close, dup, dup2, execve, fork, getpid, lseek, open, pipe, read, tcgetattr, tcsetattr, write};
+pub use client::{
+    close, dup, dup2, dup3, execve, fcntl, fork, getpid, lseek, open, pipe, pipe2, read, tcgetattr,
+    tcsetattr, write,
+};
 pub const O_CLOEXEC: u32 = 0x80000;
+pub const O_CLOFORK: u32 = 0x1000000;
+pub const O_NONBLOCK: u32 = 0x800;
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
+pub const O_ACCMODE: u32 = 3;
+pub const FD_CLOEXEC: u32 = 1;
+pub const FD_CLOFORK: u32 = 2;
+pub const F_DUPFD: u32 = 0;
+pub const F_GETFD: u32 = 1;
+pub const F_SETFD: u32 = 2;
+pub const F_GETFL: u32 = 3;
+pub const F_SETFL: u32 = 4;
+pub const F_DUPFD_CLOEXEC: u32 = 1030;
+pub const F_DUPFD_CLOFORK: u32 = 1031;
 pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
 pub const SEEK_END: u32 = 2;

@@ -32,8 +32,9 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
     if bytes.len() <= INLINE {
         return write_with(fd, bytes, call);
     }
-    let begin = |n: usize| call([PIPE_WRITE_BEGIN | ((n as u32) << 16), fd as u32, 0, 0]);
     let block = crate::PIPE_BUF;
+    let large = u32::from(bytes.len() > block);
+    let begin = |n: usize| call([PIPE_WRITE_BEGIN | ((n as u32) << 16), fd as u32, large, 0]);
     match begin(block.min(bytes.len()))? {
         0 => return write_with(fd, bytes, call),
         1 => (),
@@ -52,7 +53,12 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
             })
         };
         match result {
-            Ok(n) if n as usize == part.len() => written += n as usize,
+            Ok(n) if (1..=part.len()).contains(&(n as usize)) => {
+                written += n as usize;
+                if n as usize != part.len() {
+                    return Ok(written);
+                }
+            }
             _ if written != 0 => return Ok(written),
             Ok(_) => return Err(EIO),
             Err(errno) => return Err(errno),
@@ -157,7 +163,12 @@ pub fn close(fd: i32) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn pipe() -> Result<(i32, i32), u32> {
-    let [_, read, write, _] = call_words([PIPE, 0, 0, 0])?;
+    pipe2(0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn pipe2(flags: u32) -> Result<(i32, i32), u32> {
+    let [_, read, write, _] = call_words([PIPE, flags, 0, 0])?;
     Ok((read as i32, write as i32))
 }
 
@@ -169,6 +180,17 @@ pub fn dup(fd: i32) -> Result<i32, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn dup2(fd: i32, target: i32) -> Result<i32, u32> {
     call([DUP2, fd as u32, target as u32, 0]).map(|fd| fd as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn dup3(fd: i32, target: i32, flags: u32) -> Result<i32, u32> {
+    call([DUP3, fd as u32, target as u32, flags]).map(|fd| fd as i32)
+}
+
+/// Use arg=0 for F_GETFD and F_GETFL.
+#[cfg(target_arch = "dcpu32")]
+pub fn fcntl(fd: i32, command: u32, arg: u32) -> Result<i32, u32> {
+    call([FCNTL, fd as u32, command, arg]).map(|value| value as i32)
 }
 
 #[cfg(target_arch = "dcpu32")]

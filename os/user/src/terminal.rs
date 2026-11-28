@@ -1,5 +1,5 @@
 //! Terminal input discipline. The UART and wait-for-interrupt adapter supply bytes.
-use crate::{termios::*, EIO};
+use crate::{termios::*, EAGAIN, EIO};
 
 const MAX_CANON: usize = 256;
 
@@ -31,15 +31,17 @@ impl Terminal {
     pub(crate) fn read(
         &mut self,
         output: &mut [u8],
+        nonblocking: bool,
         mut put: impl FnMut(u8),
         mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<usize, u32> {
         if output.is_empty() {
             return Ok(0);
         }
+        let no_input = if nonblocking { EAGAIN } else { EIO };
         if self.attrs.c_lflag & ICANON != 0 {
             while !self.ready {
-                let byte = self.map_input(get(true)?.ok_or(EIO)?);
+                let byte = self.map_input(get(!nonblocking)?.ok_or(no_input)?);
                 self.canonical_byte(byte, &mut put);
             }
         } else if self.length != 0 {
@@ -56,13 +58,13 @@ impl Terminal {
             return Ok(count);
         }
         for (i, dst) in output.iter_mut().enumerate() {
-            match get(i == 0) {
+            match get(i == 0 && !nonblocking) {
                 Ok(Some(byte)) => {
                     *dst = self.map_input(byte);
                     self.echo(*dst, &mut put);
                 }
                 Ok(None) | Err(_) if i != 0 => return Ok(i),
-                Ok(None) => return Err(EIO),
+                Ok(None) => return Err(no_input),
                 Err(errno) => return Err(errno),
             }
         }

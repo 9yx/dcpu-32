@@ -3,19 +3,20 @@
 use crate::{
     archive::{Archive, BlockDevice, File},
     protocol::PATH_MAX,
-    EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, O_CLOEXEC, O_RDONLY, O_RDWR, O_WRONLY,
+    EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, O_CLOEXEC, O_CLOFORK, O_NONBLOCK,
+    O_RDONLY, O_RDWR, O_WRONLY,
 };
 
 pub(crate) struct Pathname {
     data: [u8; PATH_MAX - 1],
     size: usize,
     received: usize,
-    pub(crate) cloexec: bool,
+    pub(crate) flags: u32,
 }
 
 impl Pathname {
     pub(crate) const fn new() -> Self {
-        Self { data: [0; PATH_MAX - 1], size: 0, received: 0, cloexec: false }
+        Self { data: [0; PATH_MAX - 1], size: 0, received: 0, flags: 0 }
     }
 
     pub(crate) fn begin(&mut self, size: usize, flags: u32) -> Result<u32, u32> {
@@ -27,12 +28,12 @@ impl Pathname {
         if size > self.data.len() {
             return Err(ENAMETOOLONG);
         }
-        self.cloexec = flags & O_CLOEXEC != 0;
-        match flags & !O_CLOEXEC {
+        match flags & !(O_CLOEXEC | O_CLOFORK | O_NONBLOCK) {
             O_RDONLY => (),
             O_WRONLY | O_RDWR => return Err(EROFS),
             _ => return Err(EINVAL),
         }
+        self.flags = flags;
         self.size = size;
         Ok(0)
     }

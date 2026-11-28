@@ -2,14 +2,28 @@
 #define _DCPU32_FCNTL_H
 
 #define O_CLOEXEC 0x80000
+#define O_CLOFORK 0x1000000
+#define O_NONBLOCK 0x800
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
+#define O_ACCMODE 3
+
+#define FD_CLOEXEC 1
+#define FD_CLOFORK 2
+#define F_DUPFD 0
+#define F_GETFD 1
+#define F_SETFD 2
+#define F_GETFL 3
+#define F_SETFL 4
+#define F_DUPFD_CLOEXEC 1030
+#define F_DUPFD_CLOFORK 1031
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 int open(const char *path, int flags, ...);
+int fcntl(int fd, int cmd, ...);
 #ifdef __cplusplus
 }
 #endif

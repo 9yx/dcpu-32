@@ -139,6 +139,45 @@ _start:
     LDW A, [SP+44]
     CALL close
     BNE A, ZERO, fail
+    ; The C library consumes the variadic int only for commands that need it.
+    ADDI A, SP, 40
+    LI B, 0x80800 ; O_CLOEXEC | O_NONBLOCK
+    CALL pipe2
+    BNE A, ZERO, fail
+    LDW A, [SP+40]
+    LI B, 1 ; F_GETFD
+    CALL fcntl
+    LI B, 1 ; FD_CLOEXEC
+    BNE A, B, fail
+    LDW A, [SP+40]
+    LI B, 2 ; F_SETFD
+    LI C, 2 ; FD_CLOFORK
+    CALL fcntl
+    BNE A, ZERO, fail
+    LDW A, [SP+40]
+    LI B, 1 ; F_GETFD
+    CALL fcntl
+    LI B, 2
+    BNE A, B, fail
+    LDW A, [SP+44]
+    LI B, 7
+    LI C, 0x80000 ; O_CLOEXEC
+    CALL dup3
+    LI B, 7
+    BNE A, B, fail
+    LI B, 3 ; F_GETFL
+    CALL fcntl
+    LI B, 0x801 ; O_NONBLOCK | O_WRONLY
+    BNE A, B, fail
+    LI A, 7
+    CALL close
+    BNE A, ZERO, fail
+    LDW A, [SP+40]
+    CALL close
+    BNE A, ZERO, fail
+    LDW A, [SP+44]
+    CALL close
+    BNE A, ZERO, fail
     ; A regular read above eight bytes returns through the kernel buffer path.
     LA A, regular_file
     SET B, ZERO

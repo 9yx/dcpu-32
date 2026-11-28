@@ -10,7 +10,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(super) enum PipeIo {
     Read { index: usize, count: usize, wait: bool },
-    Write { index: usize, count: usize },
+    Write { index: usize, count: usize, large: bool },
 }
 
 struct PipeWrite {
@@ -18,24 +18,26 @@ struct PipeWrite {
     fd: u32,
     size: usize,
     received: usize,
+    large: bool,
 }
 
 impl PipeWrite {
     const fn new() -> Self {
-        Self { bytes: [0; PIPE_BUF], fd: 0, size: 0, received: 0 }
+        Self { bytes: [0; PIPE_BUF], fd: 0, size: 0, received: 0, large: false }
     }
 
-    fn begin(&mut self, fd: u32, size: usize) {
+    fn begin(&mut self, fd: u32, size: usize, large: bool) {
         self.fd = fd;
         self.size = size;
         self.received = 0;
+        self.large = large;
     }
 
     fn append(&mut self, offset: usize, count: usize, words: [u32; 2]) -> Result<bool, u32> {
         if count == 0 || count > INLINE || offset != self.received
             || count > self.size - self.received
         {
-            self.begin(0, 0);
+            self.begin(0, 0, false);
             return Err(EINVAL);
         }
         let bytes = words.map(u32::to_le_bytes);
@@ -63,7 +65,7 @@ impl PipeState {
     }
 
     pub(super) fn reset(&mut self) {
-        self.write.begin(0, 0);
+        self.write.begin(0, 0, false);
         self.pending = None;
     }
 
@@ -87,11 +89,14 @@ impl PipeState {
         match io {
             PipeIo::Read { index, count, wait } => {
                 let mut bytes = [0; INLINE];
-                let n = pipes.get(index).read(&mut bytes[..count], wait)?;
-                Some(read_reply(n as u32 | READ_PIPE, bytes))
+                let result = pipes.get(index).read(&mut bytes[..count], wait)?;
+                Some(match result {
+                    Ok(n) => read_reply(n as u32 | READ_PIPE, bytes),
+                    Err(errno) => [errno, 0, 0, 0],
+                })
             }
-            PipeIo::Write { index, count } => {
-                let result = pipes.get(index).write(&self.write.bytes[..count])?;
+            PipeIo::Write { index, count, large } => {
+                let result = pipes.get(index).write(&self.write.bytes[..count], large)?;
                 Some(match result {
                     Ok(n) => [0, n as u32, 0, 0],
                     Err(errno) => [errno, 0, 0, 0],
@@ -110,11 +115,11 @@ impl PipeState {
         let op = header & 0xffff;
         let count = (header >> 16) as usize;
         if op != PIPE_WRITE_CHUNK {
-            self.write.begin(0, 0);
+            self.write.begin(0, 0, false);
         }
         let file = descriptors.get(fd);
         let reply = match op {
-            PIPE => return match descriptors.pipe(files) {
+            PIPE => return match descriptors.pipe(fd, files) {
                 Ok((read, write)) => PipeRequest::Reply([0, read, write, 0]),
                 Err(errno) => PipeRequest::Reply([errno, 0, 0, 0]),
             },
@@ -129,27 +134,28 @@ impl PipeState {
                 Ok(OpenFile::Pipe(index, End::Write)) if count <= INLINE => {
                     let bytes = [lo.to_le_bytes(), hi.to_le_bytes()];
                     self.write.bytes[..INLINE].copy_from_slice(bytes.as_flattened());
-                    return PipeRequest::Io(PipeIo::Write { index, count });
+                    return PipeRequest::Io(PipeIo::Write { index, count, large: false });
                 }
                 _ => return PipeRequest::Other,
             },
-            PIPE_WRITE_BEGIN if (1..=PIPE_BUF).contains(&count) => match file {
+            PIPE_WRITE_BEGIN if (1..=PIPE_BUF).contains(&count) && lo <= 1 => match file {
                 Ok(OpenFile::Pipe(_, End::Write)) => {
-                    self.write.begin(fd, count);
+                    self.write.begin(fd, count, lo != 0);
                     Ok(1)
                 }
-                Ok(OpenFile::ConsoleOutput) => Ok(0),
+                Ok(OpenFile::Console(_, End::Write)) => Ok(0),
                 _ => Err(EBADF),
             },
             PIPE_WRITE_CHUNK => match self.write.append(fd as usize, count, [lo, hi]) {
                 Ok(true) => {
                     let size = self.write.size;
+                    let large = self.write.large;
                     let file = descriptors.get(self.write.fd);
-                    self.write.begin(0, 0);
+                    self.write.begin(0, 0, false);
                     let Ok(OpenFile::Pipe(index, End::Write)) = file else {
                         return PipeRequest::Reply([EBADF, 0, 0, 0]);
                     };
-                    return PipeRequest::Io(PipeIo::Write { index, count: size });
+                    return PipeRequest::Io(PipeIo::Write { index, count: size, large });
                 }
                 Ok(false) => Ok(0),
                 Err(errno) => Err(errno),

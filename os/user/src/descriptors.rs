@@ -1,12 +1,16 @@
-use crate::{archive::File, pipe::{End, Pipes}, EBADF, EMFILE};
+use crate::{
+    archive::File,
+    pipe::{End, Pipes},
+    EBADF, EINVAL, EMFILE, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
+    F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_CLOEXEC, O_CLOFORK, O_NONBLOCK, O_RDONLY, O_WRONLY,
+};
 use dcpu32_os_abi::MAX_TASKS;
 
 const OPEN_MAX: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenFile {
-    ConsoleInput,
-    ConsoleOutput,
+    Console(usize, End),
     Regular(usize),
     Pipe(usize, End),
 }
@@ -15,6 +19,7 @@ pub(crate) enum OpenFile {
 pub(crate) struct RegularFile {
     pub(crate) file: File,
     pub(crate) offset: u64,
+    nonblocking: bool,
     refs: usize,
 }
 
@@ -22,16 +27,37 @@ pub(crate) struct RegularFile {
 /// distinct description can be referenced per descriptor across all tasks.
 pub(crate) struct OpenFiles {
     regular: [Option<RegularFile>; OPEN_MAX * MAX_TASKS],
+    // Each boot client has two console descriptions. Descendants and
+    // duplicates retain the boot client's index, so their status is shared.
+    console: [[bool; 2]; MAX_TASKS],
     pub(crate) pipes: Pipes,
 }
 
 impl OpenFiles {
     pub(crate) const fn new() -> Self {
-        Self { regular: [None; OPEN_MAX * MAX_TASKS], pipes: Pipes::new() }
+        Self {
+            regular: [None; OPEN_MAX * MAX_TASKS],
+            console: [[false; 2]; MAX_TASKS],
+            pipes: Pipes::new(),
+        }
     }
 
     pub(crate) fn regular(&mut self, index: usize) -> &mut RegularFile {
-        self.regular[index].as_mut().expect("open regular description")
+        self.regular[index]
+            .as_mut()
+            .expect("open regular description")
+    }
+
+    fn status(&mut self, file: OpenFile) -> &mut bool {
+        match file {
+            OpenFile::Regular(index) => &mut self.regular(index).nonblocking,
+            OpenFile::Console(index, end) => &mut self.console[index][end as usize],
+            OpenFile::Pipe(index, end) => self.pipes.get(index).nonblocking(end),
+        }
+    }
+
+    pub(crate) fn is_nonblocking(&mut self, file: OpenFile) -> bool {
+        *self.status(file)
     }
 
     fn retain(&mut self, file: OpenFile) {
@@ -61,23 +87,33 @@ impl OpenFiles {
 /// open description, so the table deliberately has no Clone or Copy impl.
 pub(crate) struct Descriptors {
     slots: [Option<OpenFile>; OPEN_MAX],
-    cloexec: [bool; OPEN_MAX],
+    flags: [u8; OPEN_MAX],
 }
 
 impl Descriptors {
     pub(crate) const fn new() -> Self {
-        let mut slots = [None; OPEN_MAX];
-        slots[0] = Some(OpenFile::ConsoleInput);
-        slots[1] = Some(OpenFile::ConsoleOutput);
-        slots[2] = Some(OpenFile::ConsoleOutput);
-        Self { slots, cloexec: [false; OPEN_MAX] }
+        Self {
+            slots: [None; OPEN_MAX],
+            flags: [0; OPEN_MAX],
+        }
+    }
+
+    pub(crate) fn bind_console(&mut self, slot: usize) {
+        self.slots[0] = Some(OpenFile::Console(slot, End::Read));
+        self.slots[1] = Some(OpenFile::Console(slot, End::Write));
+        self.slots[2] = self.slots[1];
     }
 
     pub(crate) fn inherited(&self, files: &mut OpenFiles) -> Self {
-        for file in self.slots.iter().flatten() {
-            files.retain(*file);
+        let mut inherited = Self::new();
+        for (fd, file) in self.slots.iter().copied().enumerate() {
+            if let Some(file) = file.filter(|_| u32::from(self.flags[fd]) & FD_CLOFORK == 0) {
+                files.retain(file);
+                inherited.slots[fd] = Some(file);
+                inherited.flags[fd] = self.flags[fd];
+            }
         }
-        Self { slots: self.slots, cloexec: self.cloexec }
+        inherited
     }
 
     pub(crate) fn close_all(&mut self, files: &mut OpenFiles) {
@@ -86,6 +122,7 @@ impl Descriptors {
                 files.release(file);
             }
         }
+        self.flags.fill(0);
     }
 
     pub(crate) fn get(&self, fd: u32) -> Result<OpenFile, u32> {
@@ -95,24 +132,59 @@ impl Descriptors {
     pub(crate) fn close(&mut self, fd: u32, files: &mut OpenFiles) -> Result<u32, u32> {
         let file = self.get(fd)?;
         self.slots[fd as usize] = None;
-        self.cloexec[fd as usize] = false;
+        self.flags[fd as usize] = 0;
         files.release(file);
         Ok(0)
     }
 
     pub(crate) fn dup(&mut self, fd: u32, files: &mut OpenFiles) -> Result<u32, u32> {
-        self.get(fd)?;
-        let target = self.free_slot()? as u32;
-        self.dup2(fd, target, files)
+        self.dup_from(self.get(fd)?, 0, 0, files)
     }
 
     pub(crate) fn dup2(&mut self, fd: u32, target: u32, files: &mut OpenFiles) -> Result<u32, u32> {
         let file = self.get(fd)?;
-        let slot = self.slots.get_mut(target as usize).ok_or(EBADF)?;
         if target == fd {
             return Ok(target);
         }
-        self.cloexec[target as usize] = false;
+        self.replace(file, target, 0, files)
+    }
+
+    pub(crate) fn dup3(
+        &mut self,
+        fd: u32,
+        target: u32,
+        flags: u32,
+        files: &mut OpenFiles,
+    ) -> Result<u32, u32> {
+        if fd == target || flags & !(O_CLOEXEC | O_CLOFORK) != 0 {
+            return Err(EINVAL);
+        }
+        self.replace(self.get(fd)?, target, fd_flags(flags), files)
+    }
+
+    fn dup_from(
+        &mut self,
+        file: OpenFile,
+        first: u32,
+        flags: u8,
+        files: &mut OpenFiles,
+    ) -> Result<u32, u32> {
+        if first as usize >= OPEN_MAX {
+            return Err(EINVAL);
+        }
+        let slot = self.free_slot_from(first as usize)?;
+        self.replace(file, slot as u32, flags, files)
+    }
+
+    fn replace(
+        &mut self,
+        file: OpenFile,
+        target: u32,
+        flags: u8,
+        files: &mut OpenFiles,
+    ) -> Result<u32, u32> {
+        let slot = self.slots.get_mut(target as usize).ok_or(EBADF)?;
+        self.flags[target as usize] = flags;
         files.retain(file);
         if let Some(previous) = slot.replace(file) {
             files.release(previous);
@@ -120,35 +192,109 @@ impl Descriptors {
         Ok(target)
     }
 
-    pub(crate) fn open(&mut self, file: File, cloexec: bool, files: &mut OpenFiles) -> Result<u32, u32> {
-        let fd = self.free_slot()?;
-        let index = files.regular.iter().position(Option::is_none).ok_or(EMFILE)?;
-        files.regular[index] = Some(RegularFile { file, offset: 0, refs: 1 });
+    pub(crate) fn fcntl(
+        &mut self,
+        fd: u32,
+        command: u32,
+        arg: u32,
+        files: &mut OpenFiles,
+    ) -> Result<u32, u32> {
+        let file = self.get(fd)?;
+        match command {
+            F_DUPFD => self.dup_from(file, arg, 0, files),
+            F_DUPFD_CLOEXEC => self.dup_from(file, arg, FD_CLOEXEC as u8, files),
+            F_DUPFD_CLOFORK => self.dup_from(file, arg, FD_CLOFORK as u8, files),
+            F_GETFD => Ok(self.flags[fd as usize] as u32),
+            F_SETFD => {
+                self.flags[fd as usize] = (arg & (FD_CLOEXEC | FD_CLOFORK)) as u8;
+                Ok(0)
+            }
+            F_GETFL => {
+                let access = match file {
+                    OpenFile::Console(_, End::Write) | OpenFile::Pipe(_, End::Write) => O_WRONLY,
+                    _ => O_RDONLY,
+                };
+                Ok(access
+                    | if files.is_nonblocking(file) {
+                        O_NONBLOCK
+                    } else {
+                        0
+                    })
+            }
+            F_SETFL => {
+                *files.status(file) = arg & O_NONBLOCK != 0;
+                Ok(0)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub(crate) fn open(
+        &mut self,
+        file: File,
+        flags: u32,
+        files: &mut OpenFiles,
+    ) -> Result<u32, u32> {
+        let fd = self.free_slot_from(0)?;
+        let index = files
+            .regular
+            .iter()
+            .position(Option::is_none)
+            .ok_or(EMFILE)?;
+        files.regular[index] = Some(RegularFile {
+            file,
+            offset: 0,
+            nonblocking: flags & O_NONBLOCK != 0,
+            refs: 1,
+        });
         self.slots[fd] = Some(OpenFile::Regular(index));
-        self.cloexec[fd] = cloexec;
+        self.flags[fd] = fd_flags(flags);
         Ok(fd as u32)
     }
 
-    pub(crate) fn pipe(&mut self, files: &mut OpenFiles) -> Result<(u32, u32), u32> {
-        let read = self.free_slot()?;
-        let write = read + 1 + self.slots[read + 1..].iter().position(Option::is_none).ok_or(EMFILE)?;
-        let index = files.pipes.create()?;
+    pub(crate) fn pipe(&mut self, flags: u32, files: &mut OpenFiles) -> Result<(u32, u32), u32> {
+        if flags & !(O_CLOEXEC | O_CLOFORK | O_NONBLOCK) != 0 {
+            return Err(EINVAL);
+        }
+        let read = self.free_slot_from(0)?;
+        let write = self.free_slot_from(read + 1)?;
+        let index = files.pipes.create(flags & O_NONBLOCK != 0)?;
         self.slots[read] = Some(OpenFile::Pipe(index, End::Read));
         self.slots[write] = Some(OpenFile::Pipe(index, End::Write));
-        self.cloexec[read] = false;
-        self.cloexec[write] = false;
+        let descriptor_flags = fd_flags(flags);
+        self.flags[read] = descriptor_flags;
+        self.flags[write] = descriptor_flags;
         Ok((read as u32, write as u32))
     }
 
     pub(crate) fn close_on_exec(&mut self, files: &mut OpenFiles) {
         for fd in 0..OPEN_MAX {
-            if self.cloexec[fd] {
-                self.close(fd as u32, files).expect("marked descriptor is open");
+            if u32::from(self.flags[fd]) & FD_CLOEXEC != 0 {
+                self.close(fd as u32, files)
+                    .expect("marked descriptor is open");
             }
         }
     }
 
-    fn free_slot(&self) -> Result<usize, u32> {
-        self.slots.iter().position(Option::is_none).ok_or(EMFILE)
+    fn free_slot_from(&self, first: usize) -> Result<usize, u32> {
+        self.slots[first..]
+            .iter()
+            .position(Option::is_none)
+            .map(|pos| first + pos)
+            .ok_or(EMFILE)
     }
+}
+
+fn fd_flags(open_flags: u32) -> u8 {
+    let exec = if open_flags & O_CLOEXEC != 0 {
+        FD_CLOEXEC
+    } else {
+        0
+    };
+    let fork = if open_flags & O_CLOFORK != 0 {
+        FD_CLOFORK
+    } else {
+        0
+    };
+    (exec | fork) as u8
 }
