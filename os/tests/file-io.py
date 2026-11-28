@@ -17,6 +17,10 @@ with tempfile.TemporaryDirectory() as tmp:
         info = tarfile.TarInfo("docs/first-note.txt")
         info.size = len(payload)
         archive.addfile(info, io.BytesIO(payload))
+        bulk = bytes(range(256)) * 32 + bytes(range(9))
+        info = tarfile.TarInfo("bulk.bin")
+        info.size = len(bulk)
+        archive.addfile(info, io.BytesIO(bulk))
     broken = Path(tmp) / "broken.ustar"
     contents = bytearray(volume.read_bytes())
     contents[0] ^= 1
@@ -30,4 +34,4 @@ with tempfile.TemporaryDirectory() as tmp:
             assert result.returncode == 0, result
             assert result.stdout == expected + b"\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("ustar open/read/lseek passed over PIO, including shared offsets, EOF and bad media")
+print("ustar open/read/lseek passed over PIO, including bulk copy, rejected ranges and shared offsets")

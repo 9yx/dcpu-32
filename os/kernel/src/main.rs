@@ -49,6 +49,7 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
         cause,
         |parent, slot| unsafe { (&mut *memory).clone_process(parent, slot) },
         |request| unsafe { (&mut *memory).prepare_exec(request) },
+        |request| unsafe { (&*memory).copy_to_caller(request) },
     );
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());

@@ -55,10 +55,8 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize 
     if len != 0 && buf.is_null() {
         return failure(EFAULT);
     }
-    // C permits an uninitialized destination. Copy only the initialized chunks.
-    let result = crate::client::read_into(fd, len, |start, bytes| unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>().add(start), bytes.len());
-    });
+    // C permits an uninitialized destination.
+    let result = unsafe { crate::client::read_into(fd, buf.cast(), len) };
     match result {
         Ok(done) => done as isize,
         Err(errno) => failure(errno as c_int),

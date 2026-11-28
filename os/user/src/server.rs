@@ -42,7 +42,8 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     files: OpenFiles,
     fork_caller: fn(u32) -> Result<u32, u32>,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
-    image: &'a mut [u8],
+    copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
+    scratch: &'a mut [u8],
     terminal: Terminal,
     archive: Archive<D>,
     next_pending: usize,
@@ -63,11 +64,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         disk: D,
         fork_caller: fn(u32) -> Result<u32, u32>,
         exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
-        image: &'a mut [u8],
+        scratch: &'a mut [u8],
     ) -> Self {
         Self {
             exec_caller,
-            image,
+            copy_caller: |_, _| Err(ENOSYS),
+            scratch,
             processes: [const { ProcessFiles::new() }; MAX_TASKS],
             files: OpenFiles::new(),
             fork_caller,
@@ -75,6 +77,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             archive: Archive::new(disk),
             next_pending: 0,
         }
+    }
+
+    pub const fn with_buffer_copy(mut self, copy: fn(u32, &[u8]) -> Result<(), u32>) -> Self {
+        self.copy_caller = copy;
+        self
     }
 
     /// Return a reply or defer the authenticated call until the pipe is ready.
@@ -115,7 +122,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             pathname: &mut process.pathname,
             exec: &mut process.exec,
             exec_caller: self.exec_caller,
-            image: self.image,
+            copy_caller: self.copy_caller,
+            scratch: self.scratch,
             terminal: &mut self.terminal,
             archive: &mut self.archive,
         };
@@ -179,7 +187,8 @@ struct Request<'a, D: BlockDevice> {
     pathname: &'a mut Pathname,
     exec: &'a mut ExecTransfer,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
-    image: &'a mut [u8],
+    copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
+    scratch: &'a mut [u8],
     terminal: &'a mut Terminal,
     archive: &'a mut Archive<D>,
 }
@@ -215,6 +224,7 @@ impl<D: BlockDevice> Request<'_, D> {
             DUP => self.descriptors.dup(fd, self.files),
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             READ => return self.read(fd, count, put, get),
+            READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
             OPEN_BEGIN => {
                 self.exec.reset();
                 self.pathname.begin(count, fd)
@@ -267,7 +277,7 @@ impl<D: BlockDevice> Request<'_, D> {
             return Err(EINVAL);
         }
         if op == EXEC_ARGS {
-            let prepared = self.exec.append(offset, bytes, self.archive, self.image, |elf, args| {
+            let prepared = self.exec.append(offset, bytes, self.archive, self.scratch, |elf, args| {
                 (self.exec_caller)(caller, elf, args)
             })?;
             if prepared {
@@ -281,6 +291,25 @@ impl<D: BlockDevice> Request<'_, D> {
             Some(file) => self.descriptors.open(file, self.pathname.cloexec, self.files),
             None => Ok(0),
         }
+    }
+
+    fn read_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
+        let index = match self.descriptors.get(fd)? {
+            OpenFile::Regular(index) => index,
+            OpenFile::ConsoleInput | OpenFile::Pipe(_, crate::pipe::End::Read) => return Err(crate::ENOTSUP),
+            _ => return Err(EBADF),
+        };
+        if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
+            return Err(EINVAL);
+        }
+        let buffer = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
+        let regular = self.files.regular(index);
+        let count = self.archive.read(regular.file, regular.offset, buffer)?;
+        if count != 0 {
+            (self.copy_caller)(caller, &buffer[..count])?;
+            regular.offset += count as u64;
+        }
+        Ok(count as u32)
     }
 
     fn read(

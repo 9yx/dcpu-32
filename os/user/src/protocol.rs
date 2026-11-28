@@ -29,6 +29,9 @@ pub(crate) const PIPE_WRITE_BEGIN: u32 = 17;
 pub(crate) const PIPE_WRITE_CHUNK: u32 = 18;
 // Subsequent parts of one read return promptly if the pipe is now empty.
 pub(crate) const PIPE_READ_MORE: u32 = 19;
+// C holds the fd and Y the writable buffer length. The kernel owns X
+// (the caller's pointer) and delivers zero there to the server.
+pub(crate) const READ_BUFFER: u32 = 20;
 pub(crate) const INLINE: usize = 8;
 pub(crate) const PATH_MAX: usize = 256;
 // A complete regular-file chunk may be followed by another request. Terminal

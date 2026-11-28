@@ -3,8 +3,8 @@
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
 use dcpu32_os_abi::{
-    task_slot, BootTask, DEFER_REPLY, EXEC_CALLER, FORK_CALLER, MAX_TASKS, RECEIVE_EVENT, SERVER_PID,
-    SERVER_SLOT as SERVER, WAITPID, WNOHANG,
+    task_slot, BootTask, CALL_WRITE_BUFFER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
+    IO_BUFFER_MAX, MAX_TASKS, RECEIVE_EVENT, SERVER_PID, SERVER_SLOT as SERVER, WAITPID, WNOHANG,
 };
 
 #[cfg(test)]
@@ -16,6 +16,7 @@ const SP: usize = 15;
 const ANY_CHILD: u32 = u32::MAX;
 const ECHILD: u32 = 10;
 const EAGAIN: u32 = 11;
+const EFAULT: u32 = 14;
 const EINVAL: u32 = 22;
 
 #[repr(C)]
@@ -129,6 +130,15 @@ pub struct ExecImage {
     pub start_block: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferCopy {
+    pub source_root: u32,
+    pub source: u32,
+    pub destination_root: u32,
+    pub destination: u32,
+    pub len: u32,
+}
+
 enum Prepared {
     Fork(usize),
     Exec(ExecImage),
@@ -188,10 +198,11 @@ impl Kernel {
         cause: u32,
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
         exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
+        transfer: impl FnMut(BufferCopy) -> Result<(), u32>,
     ) {
         self.tasks[self.current].frame = frame;
         match cause {
-            1 => self.syscall(copy, exec),
+            1 => self.syscall(copy, exec, transfer),
             // An externally interrupted task stays runnable with its saved PC.
             0x8000_0000 => {}
             2 | 3 => self.terminate(4), // SIGILL (illegal or privileged instruction)
@@ -393,7 +404,12 @@ impl Kernel {
     }
 
     fn deliver(&mut self, caller: usize) {
-        let words = self.tasks[caller].frame.payload();
+        let frame = &self.tasks[caller].frame;
+        let mut words = frame.payload();
+        if frame.regs[EX] == CALL_WRITE_BUFFER {
+            // Retain the address exclusively in the blocked client's frame.
+            words[2] = 0;
+        }
         self.tasks[SERVER]
             .frame
             .complete(0, self.tasks[caller].pid, words);
@@ -493,15 +509,58 @@ impl Kernel {
         }
     }
 
+    fn call_write_buffer(&mut self, caller: usize, start: u32, len: u32) {
+        if len == 0 || len as usize > IO_BUFFER_MAX {
+            self.tasks[caller].error(EINVAL);
+        } else if start.checked_add(len - 1).is_none() {
+            self.tasks[caller].error(EFAULT);
+        } else {
+            self.call(caller);
+        }
+    }
+
+    fn copy_to_caller(&mut self, mut transfer: impl FnMut(BufferCopy) -> Result<(), u32>) {
+        let Some(caller) = self.transaction_owner() else {
+            return;
+        };
+        let server = &self.tasks[SERVER].frame;
+        let client = &self.tasks[caller].frame;
+        let [source, len, _, _] = server.payload();
+        let [_, _, destination, capacity] = client.payload();
+        if client.regs[EX] != CALL_WRITE_BUFFER || len == 0 || len > capacity {
+            self.tasks[SERVER].error(EINVAL);
+            return;
+        }
+        match transfer(BufferCopy {
+            source_root: server.root,
+            source,
+            destination_root: client.root,
+            destination,
+            len,
+        }) {
+            Ok(()) => {
+                // Consume the grant once. The ordinary reply still owns the call.
+                self.tasks[caller].frame.regs[EX] = 0;
+                self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+            }
+            Err(errno) => self.tasks[SERVER].error(errno),
+        }
+    }
+
     fn syscall(
         &mut self,
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
         exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
+        transfer: impl FnMut(BufferCopy) -> Result<(), u32>,
     ) {
         let frame = self.tasks[self.current].frame;
         match (frame.regs[EX], self.current) {
             (0, _) => self.terminate((frame.regs[A] & 255) << 8),
             (1, caller) if caller != SERVER && frame.regs[A] == SERVER_PID => self.call(caller),
+            (CALL_WRITE_BUFFER, caller) if caller != SERVER && frame.regs[A] == SERVER_PID => {
+                let [_, _, start, len] = frame.payload();
+                self.call_write_buffer(caller, start, len);
+            }
             (2, SERVER) => self.receive(false),
             (RECEIVE_EVENT, SERVER) => self.receive(true),
             (3, SERVER) => self.reply(frame.regs[A], frame.payload()),
@@ -511,6 +570,7 @@ impl Kernel {
             }
             (FORK_CALLER, SERVER) => self.fork_caller(copy),
             (EXEC_CALLER, SERVER) => self.exec_caller(exec),
+            (COPY_TO_CALLER, SERVER) => self.copy_to_caller(transfer),
             (WAITPID, caller) if caller != SERVER => self.waitpid(frame.regs[A], frame.regs[B]),
             _ => self.tasks[self.current].fail(),
         }
@@ -534,6 +594,7 @@ mod tests {
             frame,
             1,
             |_, slot| Ok((slot as u32 + 1) << 12),
+            |_| unreachable!(),
             |_| unreachable!(),
         );
     }
@@ -642,6 +703,54 @@ mod tests {
     }
 
     #[test]
+    fn write_buffer_is_bounded_to_the_authenticated_outstanding_call() {
+        let mut kernel = boot_four();
+        for (start, size, error) in [
+            (0x50000, 0, EINVAL),
+            (0x50000, IO_BUFFER_MAX as u32 + 1, EINVAL),
+            (u32::MAX - 2, 4, EFAULT),
+        ] {
+            run(&mut kernel, CLIENT, CALL_WRITE_BUFFER, SERVER_PID, [42, 5, start, size]);
+            assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], error);
+        }
+        run(&mut kernel, CLIENT, CALL_WRITE_BUFFER, SERVER_PID, [42, 5, 0x50000, 128]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [42, 5, 0, 128]);
+        for (slot, pid, size) in [
+            (2, 1, 128),
+            (SERVER, 1 + MAX_TASKS as u32, 128),
+            (SERVER, 1, 129),
+        ] {
+            run(&mut kernel, slot, COPY_TO_CALLER, pid, [0x60000, size, 0, 0]);
+            assert_eq!(kernel.tasks[slot].frame.regs[EX], u32::MAX);
+        }
+        kernel.current = SERVER;
+        let mut frame = kernel.tasks[SERVER].frame;
+        frame.complete(COPY_TO_CALLER, 1, [0x60000, 127, 0, 0]);
+        kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |copy| {
+            assert_eq!(copy, BufferCopy {
+                source_root: 0x3000,
+                source: 0x60000,
+                destination_root: 0x2000,
+                destination: 0x50000,
+                len: 127,
+            });
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut kernel, SERVER, COPY_TO_CALLER, 1, [0x60000, 1, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        run(&mut kernel, SERVER, 3, 1, [0, 127, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0, 127, 0, 0]);
+        run(&mut kernel, SERVER, COPY_TO_CALLER, 1, [0x60000, 1, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [42, 5, 0x50000, 128]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, COPY_TO_CALLER, 1, [0x60000, 1, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+    }
+
+    #[test]
     fn call_reply_works_in_both_rendezvous_orders() {
         for server_first in [true, false] {
             let mut kernel = boot();
@@ -687,7 +796,7 @@ mod tests {
         kernel.current = SERVER;
         syscall(&mut kernel, 2, 0, [0; 4]);
         let fault = kernel.tasks[CLIENT].frame;
-        kernel.trap(fault, 9, |_, _| unreachable!(), |_| unreachable!());
+        kernel.trap(fault, 9, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!());
         assert_eq!(kernel.current, SERVER);
         assert_eq!(kernel.tasks[CLIENT].state, State::Dead);
         assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
@@ -803,6 +912,7 @@ mod tests {
             9,
             |_, _| unreachable!(),
             |_| unreachable!(),
+            |_| unreachable!(),
         );
         assert_eq!(k.tasks[slot].state, State::Zombie(11));
         run(&mut k, CLIENT, WAITPID, ANY_CHILD, [0; 4]);
@@ -825,6 +935,7 @@ mod tests {
                 assert_eq!((root, slot), (0x2000, 2));
                 Err(12)
             },
+            |_| unreachable!(),
             |_| unreachable!(),
         );
         assert!(k.prepared.is_none());
@@ -889,7 +1000,7 @@ mod tests {
         k.current = SERVER;
         let mut frame = k.tasks[SERVER].frame;
         frame.complete(EXEC_CALLER, pid, [0x420000, 8192, 0x490000, 32]);
-        k.trap(frame, 1, |_, _| unreachable!(), load);
+        k.trap(frame, 1, |_, _| unreachable!(), load, |_| unreachable!());
     }
 
     #[test]

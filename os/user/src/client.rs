@@ -63,17 +63,38 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
-    read_into(fd, bytes.len(), |start, part| {
-        bytes[start..start + part.len()].copy_from_slice(part);
+    unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len()) }
+}
+
+/// Safety: the buffer must be writable for len bytes for the duration of the
+/// call. The destination may contain uninitialized storage.
+#[cfg(target_arch = "dcpu32")]
+pub(crate) unsafe fn read_into(fd: i32, buffer: *mut u8, len: usize) -> Result<usize, u32> {
+    if len > INLINE {
+        let mut done = 0;
+        loop {
+            let size = (len - done).min(dcpu32_os_abi::IO_BUFFER_MAX);
+            let result = unsafe { crate::transport::read_buffer(fd, buffer.wrapping_add(done), size) };
+            let count = match result {
+                Ok(count) if count <= size => count,
+                Err(crate::ENOTSUP) if done == 0 => break,
+                _ if done != 0 => return Ok(done),
+                Err(errno) => return Err(errno),
+                Ok(_) => return Err(EIO),
+            };
+            done += count;
+            if done == len || count != size {
+                return Ok(done);
+            }
+        }
+    }
+    read_inline(fd, len, |start, part| {
+        unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), buffer.add(start), part.len()) };
     })
 }
 
 #[cfg(target_arch = "dcpu32")]
-pub(crate) fn read_into(
-    fd: i32,
-    len: usize,
-    mut copy: impl FnMut(usize, &[u8]),
-) -> Result<usize, u32> {
+fn read_inline(fd: i32, len: usize, mut copy: impl FnMut(usize, &[u8])) -> Result<usize, u32> {
     let mut done = 0;
     let mut operation = READ;
     loop {

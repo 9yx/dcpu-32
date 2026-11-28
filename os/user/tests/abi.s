@@ -3,7 +3,7 @@
 .globl _start
 .type _start,@function
 _start:
-    ADDI SP, SP, -48
+    ADDI SP, SP, -80
     CALL getpid
     LI B, 1
     BNE A, B, fail
@@ -139,6 +139,30 @@ _start:
     LDW A, [SP+44]
     CALL close
     BNE A, ZERO, fail
+    ; A regular read above eight bytes returns through the kernel buffer path.
+    LA A, regular_file
+    SET B, ZERO
+    CALL open
+    LI B, 3
+    BNE A, B, fail
+    ADDI B, SP, 48
+    LI C, 20
+    STW ZERO, [SP+64]
+    CALL read
+    LI B, 17
+    BNE A, B, fail
+    LDW A, [SP+48]
+    LI B, 0x44434241
+    BNE A, B, fail
+    LDW A, [SP+56]
+    LI B, 0x34333231
+    BNE A, B, fail
+    LDW A, [SP+64]
+    LI B, 90
+    BNE A, B, fail
+    LI A, 3
+    CALL close
+    BNE A, ZERO, fail
     LI A, 1
     CALL dup
     LI B, 3
@@ -184,3 +208,5 @@ missing:
     .asciz "/missing"
 environment:
     .asciz "KEY=value"
+regular_file:
+    .asciz "/data"

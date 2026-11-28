@@ -48,7 +48,10 @@ pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
 pub const SEEK_END: u32 = 2;
 #[cfg(target_arch = "dcpu32")]
-pub use transport::{defer_reply, exec_caller, exit, fork_caller, receive, receive_event, reply, wait_for_uart, waitpid, ServerEvent};
+pub use transport::{
+    copy_to_caller, defer_reply, exec_caller, exit, fork_caller, receive, receive_event, reply,
+    wait_for_uart, waitpid, ServerEvent,
+};
 
 #[macro_export]
 macro_rules! entry {

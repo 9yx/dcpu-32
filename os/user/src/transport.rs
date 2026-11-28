@@ -1,20 +1,42 @@
 use crate::{Message, EIO};
-use dcpu32_os_abi::{DEFER_REPLY, EXEC_CALLER, FORK_CALLER, RECEIVE_EVENT, SERVER_PID, WAITPID};
+use dcpu32_os_abi::{
+    CALL_WRITE_BUFFER, COPY_TO_CALLER, DEFER_REPLY, EXEC_CALLER, FORK_CALLER, RECEIVE_EVENT,
+    SERVER_PID, WAITPID,
+};
 
-// Client IPC uses immediate words. Only the private exec trap passes pointers
-// in the server address space and keeps their buffers borrowed until return.
+// User pointers used by memory operations stay with the kernel.
 fn invoke(op: u32, endpoint: u32, words: Message) -> dcpu32_guest::Reply {
     unsafe { dcpu32_guest::syscall(op, endpoint, words) }
 }
 
 pub(crate) fn call_words(words: Message) -> Result<Message, u32> {
-    let reply = invoke(1, SERVER_PID, words);
-    if reply.status != 0 {
-        Err(EIO)
-    } else if reply.words[0] != 0 {
-        Err(reply.words[0])
+    call_result(invoke(1, SERVER_PID, words))
+}
+
+fn call_result(reply: dcpu32_guest::Reply) -> Result<Message, u32> {
+    match (reply.status, reply.words[0]) {
+        (_, errno) if errno != 0 => Err(errno),
+        (0, _) => Ok(reply.words),
+        _ => Err(EIO),
+    }
+}
+
+pub(crate) unsafe fn read_buffer(fd: i32, buffer: *mut u8, len: usize) -> Result<usize, u32> {
+    let reply = invoke(
+        CALL_WRITE_BUFFER,
+        SERVER_PID,
+        [crate::protocol::READ_BUFFER, fd as u32, buffer as u32, len as u32],
+    );
+    call_result(reply).map(|words| words[1] as usize)
+}
+
+/// This buffer remains borrowed until the kernel returns from the copy.
+pub fn copy_to_caller(caller: u32, bytes: &[u8]) -> Result<(), u32> {
+    let reply = invoke(COPY_TO_CALLER, caller, [bytes.as_ptr() as u32, bytes.len() as u32, 0, 0]);
+    if reply.status == 0 {
+        Ok(())
     } else {
-        Ok(reply.words)
+        Err(reply.words[0])
     }
 }
 

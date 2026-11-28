@@ -53,6 +53,9 @@ LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=
 "$out/release/os-image" "$out/$target/release/microkernel" "$tmp/probe" \
     "$out/$target/release/posix-server" "$tmp/image.bin"
 printf '0 rx 255\n' > "$tmp/events"
-"$root/target/release/dcpu32" run "$tmp/image.bin" 1500000 --ram-mib 16 --events "$tmp/events" > "$tmp/out" 2> "$tmp/status"
+printf 'ABCDEFGH12345678Z' > "$tmp/data"
+tar --format=ustar -C "$tmp" -cf "$tmp/volume.ustar" data
+"$root/target/release/dcpu32" run "$tmp/image.bin" 1500000 --ram-mib 16 --events "$tmp/events" \
+    --disk-ro "$tmp/volume.ustar" > "$tmp/out" 2> "$tmp/status"
 printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
 grep -q 'Halted ' "$tmp/status"

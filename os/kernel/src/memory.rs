@@ -3,11 +3,12 @@
 #[path = "exec.rs"]
 mod exec;
 
-use crate::scheduler::{ExecImage, ExecRequest};
+use crate::scheduler::{BufferCopy, ExecImage, ExecRequest};
 use core::{ops::Range, ptr};
-use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX, MAX_TASKS};
+use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, MAX_TASKS};
 
 const PAGE: u32 = 4096;
+const _: () = assert!(IO_BUFFER_MAX <= PAGE as usize);
 const ENTRIES: u32 = PAGE / 4;
 const FRAME: u32 = !(PAGE - 1);
 const ENOMEM: u32 = 12;
@@ -64,6 +65,43 @@ impl ForkMemory {
         let image = unsafe { self.prepare_exec_in(0, request)? };
         publish_code(image.root);
         Ok(image)
+    }
+
+    pub fn copy_to_caller(&self, request: BufferCopy) -> Result<(), u32> {
+        // The supervisor enters with interrupts disabled. The kernel owns both
+        // mappings and they remain stable until the entire transfer completes.
+        unsafe { self.copy_to_caller_in(0, request) }
+    }
+
+    // Safety: base + each physical frame below limit is backed by board RAM.
+    unsafe fn copy_to_caller_in(&self, base: usize, request: BufferCopy) -> Result<(), u32> {
+        let ram = Ram {
+            base,
+            limit: self.limit,
+        };
+        let source = ram.window(request.source_root, request.source, request.len, false)?;
+        let destination = ram.window(request.destination_root, request.destination, request.len, true)?;
+        // Byte copies require disjoint backing frames between processes.
+        let source_frames = [source.start & FRAME, source.tail];
+        let destination_frames = [destination.start & FRAME, destination.tail];
+        if source_frames.iter().any(|f| *f != 0 && destination_frames.contains(f)) {
+            return Err(EFAULT);
+        }
+        let mut done = 0;
+        while done < request.len {
+            let (from, available) = source.at(done, request.len);
+            let (to, space) = destination.at(done, request.len);
+            let n = available.min(space);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    ram.word(from).cast::<u8>(),
+                    ram.word(to).cast::<u8>(),
+                    n as usize,
+                )
+            };
+            done += n;
+        }
+        Ok(())
     }
 
     // Safety: base + each physical frame below limit is backed by board RAM.
@@ -196,6 +234,23 @@ struct Ram {
     limit: u32,
 }
 
+/// Each page-sized IPC buffer touches at most two pages.
+struct Window {
+    start: u32,
+    first_len: u32,
+    tail: u32,
+}
+
+impl Window {
+    fn at(&self, offset: u32, len: u32) -> (u32, u32) {
+        if offset < self.first_len {
+            (self.start + offset, self.first_len - offset)
+        } else {
+            (self.tail + offset - self.first_len, len - offset)
+        }
+    }
+}
+
 impl Ram {
     fn word(&self, address: u32) -> *mut u32 {
         (self.base + address as usize) as *mut u32
@@ -208,23 +263,50 @@ impl Ram {
         Ok(address)
     }
 
-    // Translate only ordinary readable user RAM, even for the board's device server.
+    /// Translate only ordinary user RAM. Device PTEs may grant user access
+    /// but never yield a frame in the physical RAM window.
+    fn user_frame(&self, root: u32, va: u32, write: bool) -> Result<u32, u32> {
+        let pde = unsafe { self.word(root + (va >> 22) * 4).read() };
+        if pde & !FRAME != 1 {
+            return Err(EFAULT);
+        }
+        let table = self.frame(pde & FRAME)?;
+        let pte = unsafe { self.word(table + ((va >> 12) & 1023) * 4).read() };
+        let flags = pte & !FRAME;
+        if !matches!(flags, 0x13 | 0x17 | 0x1b) || (write && flags != 0x17) {
+            return Err(EFAULT);
+        }
+        self.frame(pte & FRAME)
+    }
+
+    fn window(&self, root: u32, va: u32, len: u32, write: bool) -> Result<Window, u32> {
+        if len == 0 || len as usize > IO_BUFFER_MAX {
+            return Err(EFAULT);
+        }
+        let last = va.checked_add(len - 1).ok_or(EFAULT)?;
+        let root = self.frame(root)?;
+        let offset = va & !FRAME;
+        let first_len = len.min(PAGE - offset);
+        let start = self.user_frame(root, va, write)? + offset;
+        let tail = if first_len < len {
+            self.user_frame(root, last, write)?
+        } else {
+            0
+        };
+        Ok(Window {
+            start,
+            first_len,
+            tail,
+        })
+    }
+
     fn copy_user(&self, root: u32, mut va: u32, mut output: &mut [u8]) -> Result<(), u32> {
         let root = self.frame(root)?;
         if !output.is_empty() {
             va.checked_add(output.len() as u32 - 1).ok_or(EFAULT)?;
         }
         while !output.is_empty() {
-            let pde = unsafe { self.word(root + (va >> 22) * 4).read() };
-            if pde & !FRAME != 1 {
-                return Err(EFAULT);
-            }
-            let table = self.frame(pde & FRAME)?;
-            let pte = unsafe { self.word(table + ((va >> 12) & 1023) * 4).read() };
-            if !matches!(pte & !FRAME, 0x13 | 0x17 | 0x1b) {
-                return Err(EFAULT);
-            }
-            let frame = self.frame(pte & FRAME)?;
+            let frame = self.user_frame(root, va, false)?;
             let offset = va & !FRAME;
             let n = output.len().min((PAGE - offset) as usize);
             unsafe {
@@ -304,6 +386,55 @@ impl exec::AddressSpace for Destination {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_checks_both_page_windows_before_writing_the_first_byte() {
+        let mut words = vec![0u32; 16 * ENTRIES as usize];
+        let base = words.as_mut_ptr() as usize;
+        let mut memory = ForkMemory::new();
+        memory.configure(PAGE, 16 * PAGE);
+        // Rights and physical frame order differ across the two address spaces.
+        words[(PAGE / 4) as usize] = 2 * PAGE | 1;
+        words[(2 * PAGE / 4 + 1) as usize] = 3 * PAGE | 0x13;
+        words[(2 * PAGE / 4 + 2) as usize] = 7 * PAGE | 0x1b;
+        words[(4 * PAGE / 4) as usize] = 5 * PAGE | 1;
+        words[(5 * PAGE / 4 + 2) as usize] = 9 * PAGE | 0x17;
+        let last_pte = (5 * PAGE / 4 + 3) as usize;
+        let source = 4 * PAGE - 5;
+        let destination = 10 * PAGE - 3;
+        let data = b"0123456789";
+        let physical = |pa: u32| (base + pa as usize) as *mut u8;
+        unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr(), physical(source), 5);
+            ptr::copy_nonoverlapping(data[5..].as_ptr(), physical(7 * PAGE), 5);
+            ptr::write_bytes(physical(destination - 1), 0xff, 4);
+            ptr::write_bytes(physical(12 * PAGE), 0xff, 8);
+        }
+        let request = BufferCopy {
+            source_root: PAGE,
+            source: 2 * PAGE - 5,
+            destination_root: 4 * PAGE,
+            destination: 3 * PAGE - 3,
+            len: data.len() as u32,
+        };
+        for denied in [0, 12 * PAGE | 0x1b, 0xffff_3000 | 0x17, 7 * PAGE | 0x17] {
+            words[last_pte] = denied;
+            assert_eq!(unsafe { memory.copy_to_caller_in(base, request) }, Err(EFAULT));
+            assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination - 1), 4) }, &[0xff; 4]);
+            assert_eq!(unsafe { core::slice::from_raw_parts(physical(12 * PAGE), 8) }, &[0xff; 8]);
+        }
+        words[last_pte] = 12 * PAGE | 0x17;
+        let last_source = (2 * PAGE / 4 + 2) as usize;
+        words[last_source] = 7 * PAGE | 0x19; // execute-only
+        assert_eq!(unsafe { memory.copy_to_caller_in(base, request) }, Err(EFAULT));
+        assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination - 1), 4) }, &[0xff; 4]);
+        words[last_source] = 7 * PAGE | 0x1b;
+        assert_eq!(unsafe { memory.copy_to_caller_in(base, request) }, Ok(()));
+        assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"012");
+        assert_eq!(unsafe { core::slice::from_raw_parts(physical(12 * PAGE), 7) }, b"3456789");
+        assert_eq!(unsafe { *physical(destination - 1) }, 0xff);
+        assert_eq!(unsafe { *physical(12 * PAGE + 7) }, 0xff);
+    }
 
     #[test]
     fn private_copy_preserves_rights_and_slot_reuse_removes_old_mappings() {
