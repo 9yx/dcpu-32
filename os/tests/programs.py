@@ -83,6 +83,7 @@ with tempfile.TemporaryDirectory() as directory:
         print(f"whole emulator run: {duration:.3f} s, {8 / duration:.3f} MiB/s")
     else:
         programs["bin/unlink"] = (args.bins / "unlink").read_bytes()
+        programs["bin/touch"] = (args.bins / "touch").read_bytes()
         programs["bin/test"] = programs["bin/["] = (args.bins / "test").read_bytes()
         programs["tools/check-cwd"] = (args.bins / "programs-probe").read_bytes()
         files = {"sample": b"one two\nlast", "empty": b"", "data file": b"abcdefg\n" * 1600,
@@ -575,14 +576,42 @@ sh -f -c 'check-cwd --arguments *.txt "$-"'
             too_many = b"check-cwd --arguments" + b" *.txt" * 24
             glob_cases += (b": || " + too_many + b"\nsh -c '" + too_many + b"'\n"
                            b'test "$?" -eq 2 && pwd\n')
+            touch_ops = b"""
+cd /tmp
+touch -c missing
+test ! -e missing && pwd
+touch first second
+/tools/check-cwd --file-times first
+/tools/check-cwd --file-times second
+touch -d "2020-12-31 23:59:59,1234567897Z" reference
+TZ=EST5EDT,M3.2.0,M11.1.0 touch -mt202407011200.00 first
+touch -ar reference first
+/tools/check-cwd --file-times first
+touch -d 1970-01-01T00:00:01Z /touch-dangling
+/tools/check-cwd --file-times dangling-touch-target
+touch -d 1970-01-01T00:00:02Z /touch-link
+/tools/check-cwd --file-times reference
+touch -- -dash
+test -f ./-dash && pwd
+cat /sample >preserved
+touch preserved
+cat preserved
+touch -d 1900-02-29T00:00:00Z invalid
+test "$?" -eq 1 && test ! -e invalid && pwd
+touch /sample succeeded
+test "$?" -eq 1 && test -f succeeded && pwd
+exit 0
+"""
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables,
                                             "export-check": export_check, "for-cases": for_cases,
                                             "groups": groups, "read-cases": read_cases,
-                                            "glob-cases": glob_cases} | read_data | glob_files,
+                                            "glob-cases": glob_cases, "touch-ops": touch_ops} | read_data | glob_files,
                  directories=glob_directories, links=(("sample-link", "sample"), ("dangling", "missing"),
-                                                     ("glob/broken-link", "missing"), ("glob/sym", "b")),
+                                                     ("glob/broken-link", "missing"), ("glob/sym", "b"),
+                                                     ("touch-link", "/tmp/reference"),
+                                                     ("touch-dangling", "/tmp/dangling-touch-target")),
                  private=b"secret")
             events = temp / "uart.events"
             commands = b"sh /predicates\nexit\n"
@@ -592,6 +621,18 @@ sh -f -c 'check-cwd --arguments *.txt "$-"'
             for image in shell_images:
                 expect(run(image, volume, 45_000_000, "--events", events), expected)
             print("POSIX test and [ passed with native ELF, effective permissions and file predicates")
+            commands = b"sh /touch-ops\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /touch-ops\n/tmp\n" + b"1700000000.000123000\n" * 4
+                        + b"1609459199.123456789\n1719849600.000000000\n"
+                        + b"1.000000000\n1.000000000\n2.000000000\n2.000000000\n"
+                        + b"/tmp\none two\nlast"
+                        + b"touch: 1900-02-29T00:00:00Z: invalid time or timezone\n/tmp\n"
+                        + b"touch: /sample: cannot set times\n/tmp\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 90_000_000, "--rtc-us", "1700000000000123", "--events", events),
+                       expected)
+            print("POSIX touch passed with RTC, reference and parsed times, symlinks and creation policy")
             commands = b"sh /branches\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             expected = (b"$ sh /branches\n/tools\n/tools\n12 /tmp/if-out\n12\n12\n/tools\n"

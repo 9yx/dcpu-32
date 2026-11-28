@@ -8,6 +8,22 @@ dcpu32_programs::entry!(run);
 
 fn run(start: &Startup<'_>) -> i32 {
     let option = start.operands().next();
+    if option == Some(b"--file-times") {
+        let path = start.operands().nth(1).unwrap();
+        let info = dcpu32_user::stat(path).unwrap();
+        for time in [info.st_atim, info.st_mtim] {
+            if time.tv_sec < 0 {
+                write_all(1, b"-").unwrap();
+            }
+            write_all(1, number(time.tv_sec.unsigned_abs(), &mut [0; 20])).unwrap();
+            write_all(1, b".").unwrap();
+            let mut digits = [0; 20];
+            let fraction = number(time.tv_nsec as u64 + 1_000_000_000, &mut digits);
+            write_all(1, &fraction[1..]).unwrap();
+            write_all(1, b"\n").unwrap();
+        }
+        return 0;
+    }
     if option == Some(b"--effective-test") {
         use dcpu32_user::{access, seteuid, R_OK};
         seteuid(1000).unwrap();

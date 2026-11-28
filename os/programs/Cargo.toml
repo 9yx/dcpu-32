@@ -29,6 +29,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "touch"
+test = false
+bench = false
+
+[[bin]]
 name = "test"
 test = false
 bench = false
