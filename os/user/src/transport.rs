@@ -40,6 +40,14 @@ pub(crate) fn call_read_buffer(op: u32, arg: u32, bytes: &[u8]) -> Result<usize,
     call_result(reply).map(|words| words[1] as usize)
 }
 
+pub(crate) fn call_exchange_buffer(op: u32, buffer: &mut [u8], request: usize) -> Result<usize, u32> {
+    let reply = invoke(
+        CALL_EXCHANGE_BUFFER, SERVER_PID,
+        [op, request as u32, buffer.as_mut_ptr() as u32, buffer.len() as u32],
+    );
+    call_result(reply).map(|words| words[1] as usize)
+}
+
 /// Submit the request prefix and replace it with a reply in the same buffer.
 /// The boot image grants this call to the POSIX service.
 pub fn exchange_archive(buffer: &mut [u8], request: usize) -> Result<usize, u32> {

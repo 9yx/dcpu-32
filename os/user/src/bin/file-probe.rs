@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_user::{
-    close, dup, dup2, fcntl, lseek, open, read, tcgetattr, write, EBADF, FD_CLOFORK, F_GETFD,
+    close, dup, dup2, fcntl, lseek, open, pread, read, tcgetattr, write, EBADF, FD_CLOFORK, F_GETFD,
     F_GETFL, F_SETFL, O_CLOFORK, O_NONBLOCK, O_RDONLY, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 
@@ -47,6 +47,10 @@ fn check_read_larger_than_one_grant() {
     let array = unsafe { &mut (*ptr).0 };
     let data = &mut array[10..9010];
     data[FILE_LEN..].fill(0xa5);
+    require(pread(fd, data, 0) == Ok(FILE_LEN));
+    require(data[..FILE_LEN].iter().enumerate().all(|(i, &byte)| byte == i as u8));
+    require(data[FILE_LEN..].iter().all(|&byte| byte == 0xa5));
+    require(lseek(fd, 0, SEEK_CUR) == Ok(0));
     require(read(fd, data) == Ok(FILE_LEN));
     require(data[..FILE_LEN].iter().enumerate().all(|(i, &byte)| byte == i as u8));
     require(data[FILE_LEN..].iter().all(|&byte| byte == 0xa5));

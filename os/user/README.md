@@ -176,7 +176,9 @@ cargo build --manifest-path os/Cargo.toml --locked --release \
     -p dcpu32-user --example dcpu32c
 ```
 
-Заголовки C находятся в `os/user/include`. Архив `target/os/dcpu32-unknown-none-elf/release/examples/libdcpu32c.a` содержит `open`, `read`, `write`, `lseek`, `stat`, `fstat`, `ftruncate`, `unlink`, `link`, `rename`, `posix_getdents`, `chdir`, `fchdir`, `getcwd`, `getpid`, `fork`, `execve`, `wait`, `waitpid`, `_exit`, `dup`, `dup2`, `dup3`, `fcntl`, `close`, `pipe`, `pipe2`, `tcgetattr`, `tcsetattr` и ячейку `errno` для однопоточного процесса. Программа предоставляет собственную точку входа `_start` и линкуется с архивом через установленный в sysroot `dcpu32-ld`.
+Заголовки C находятся в `os/user/include`. Архив `target/os/dcpu32-unknown-none-elf/release/examples/libdcpu32c.a` содержит `open`, `read`, `write`, `pread`, `pwrite`, `lseek`, `stat`, `fstat`, `ftruncate`, `unlink`, `link`, `rename`, `posix_getdents`, `chdir`, `fchdir`, `getcwd`, `getpid`, `fork`, `execve`, `wait`, `waitpid`, `_exit`, `dup`, `dup2`, `dup3`, `fcntl`, `close`, `pipe`, `pipe2`, `tcgetattr`, `tcsetattr` и ячейку `errno` для однопоточного процесса. Программа предоставляет собственную точку входа `_start` и линкуется с архивом через установленный в sysroot `dcpu32-ld`.
+
+`pread(fd, buf, count, offset)` и `pwrite(fd, buf, count, offset)` используют явное знаковое смещение `off_t` в байтах. Позиция открытого описания сохраняется, в том числе у копий дескриптора после `dup` и `fork`. Для `pwrite` выбирается переданное смещение даже при установленном `O_APPEND`. Каналы и консоль возвращают `ESPIPE` при позиционном вводе-выводе. Один вызов `pwrite` передаёт до 4088 байт и может вернуть короткую запись. [Клиент Rust](src/client.rs) · [Интерфейс C](include/unistd.h)
 
 В `write(fd, buf, count)` ненулевой размер требует читаемый буфер на весь вызов. При `count == 0` допускается нулевой указатель. Библиотека копирует байты в регистры IPC. Сервер получает только содержимое. При ошибке `write` возвращает `-1` и задаёт `errno`. Обращение клиента к произвольной недоступной странице приводит к пользовательскому исключению.
 

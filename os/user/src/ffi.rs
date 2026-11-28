@@ -66,6 +66,42 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize 
 /// # Safety
 /// A nonzero length requires writable storage for the requested bytes.
 #[no_mangle]
+pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, len: usize, offset: i64) -> isize {
+    if len > isize::MAX as usize {
+        return failure(EINVAL as c_int);
+    }
+    if len != 0 && buf.is_null() {
+        return failure(EFAULT);
+    }
+    match unsafe { crate::client::pread_into(fd, buf.cast(), len, offset) } {
+        Ok(done) => done as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
+/// # Safety
+/// A nonzero length requires that many readable bytes in one allocation.
+#[no_mangle]
+pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, len: usize, offset: i64) -> isize {
+    if len > isize::MAX as usize {
+        return failure(EINVAL as c_int);
+    }
+    let bytes = if len == 0 {
+        &[]
+    } else if buf.is_null() {
+        return failure(EFAULT);
+    } else {
+        unsafe { slice::from_raw_parts(buf.cast(), len) }
+    };
+    match crate::pwrite(fd, bytes, offset) {
+        Ok(done) => done as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
+/// # Safety
+/// A nonzero length requires writable storage for the requested bytes.
+#[no_mangle]
 pub unsafe extern "C" fn posix_getdents(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize {
     if len > isize::MAX as usize {
         return failure(EINVAL as c_int);

@@ -630,6 +630,55 @@ fn check_permissions(root: i32) {
     }
 }
 
+fn check_positioned_io() {
+    use dcpu32_user::{pipe, pread, pwrite};
+    const EINVAL: u32 = 22;
+    const ESPIPE: u32 = 29;
+    let fd = open(b"positioned", O_CREAT | O_EXCL | O_RDWR | O_APPEND).unwrap();
+    let alias = dup(fd).unwrap();
+    assert_eq!(lseek(fd, 7, SEEK_SET), Ok(7));
+
+    let mut data = [b'x'; 4200];
+    let first = pwrite(alias, &data, 20).unwrap();
+    assert_eq!(first, IO_BUFFER_MAX - 8);
+    assert_eq!(pwrite(fd, &data[first..], (20 + first) as i64), Ok(data.len() - first));
+    data.fill(0);
+    assert_eq!(pread(alias, &mut data, 20), Ok(data.len()));
+    assert!(data.iter().all(|&byte| byte == b'x'));
+    assert_eq!(pwrite(alias, b"a", 1), Ok(1));
+    assert_eq!(pread(fd, &mut data[..4], 0), Ok(4));
+    assert_eq!(&data[..4], b"\0a\0\0");
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(7));
+    assert_eq!(fstat(fd).unwrap().st_size, 4220);
+
+    assert_eq!(pread(fd, &mut data, -1), Err(EINVAL));
+    assert_eq!(pwrite(fd, b"x", -1), Err(EINVAL));
+    assert_eq!(pread(fd, &mut data, 1i64 << 32), Ok(0));
+    assert_eq!(pwrite(fd, b"x", 1i64 << 32), Err(EFBIG));
+    assert_eq!(pread(-1, &mut [], 0), Err(EBADF));
+    assert_eq!(pwrite(-1, b"", 0), Err(EBADF));
+    assert_eq!(pread(fd, &mut [], 0), Ok(0));
+    assert_eq!(pwrite(fd, b"", 0), Ok(0));
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(7));
+
+    assert_eq!(write(alias, b"z"), Ok(1));
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(4221));
+    assert_eq!(pread(fd, &mut data[..2], 4219), Ok(2));
+    assert_eq!(&data[..2], b"xz");
+    close(alias).unwrap();
+    close(fd).unwrap();
+    unlink(b"positioned").unwrap();
+
+    let (reader, writer) = pipe().unwrap();
+    assert_eq!(write(writer, b"queued"), Ok(6));
+    assert_eq!(pread(reader, &mut data[..6], 0), Err(ESPIPE));
+    assert_eq!(pwrite(writer, b"bad", 0), Err(ESPIPE));
+    assert_eq!(read(reader, &mut data[..6]), Ok(6));
+    assert_eq!(&data[..6], b"queued");
+    close(reader).unwrap();
+    close(writer).unwrap();
+}
+
 fn check_set_id_bits() {
     use dcpu32_user::{fchmod, fchown, stat::{S_ISGID, S_ISUID}};
     const SET_ID: u32 = S_ISUID | S_ISGID;
@@ -666,6 +715,7 @@ fn run() -> i32 {
     check_symlinks(dir);
     check_permissions(dir);
     check_set_id_bits();
+    check_positioned_io();
     check_directories();
     check_directory_capacity();
     check_names();

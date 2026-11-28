@@ -13,7 +13,7 @@ use crate::{
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW, TOSTOP},
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
     ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, EPERM, ERANGE, ESPIPE,
-    NGROUPS_MAX, O_ACCMODE, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
+    NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
     W_OK, X_OK,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
@@ -469,6 +469,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
             READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
+            PREAD_BUFFER if header == PREAD_BUFFER && fd as usize == PREAD_HEADER => {
+                self.pread_buffer(caller, hi as usize)
+            }
+            PWRITE_BUFFER if header == PWRITE_BUFFER => self.pwrite_buffer(caller, fd, hi as usize),
             WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => self.write_buffer(caller, fd, hi as usize),
             op @ (OPENAT | MKDIRAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT)
                 if header == op || op == FCHOWNAT =>
@@ -952,6 +956,57 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 tty
             }
         })
+    }
+
+    fn positioned_file(&mut self, fd: u32, writing: bool) -> Result<FileDescription, u32> {
+        match self.descriptors.get(fd)? {
+            OpenFile::Filesystem(index) => {
+                let file = *self.files.file(index);
+                let allowed = if writing { file.can_write() } else { file.can_read() };
+                if allowed { Ok(file) } else { Err(EBADF) }
+            }
+            OpenFile::Console(_, end) | OpenFile::Pipe(_, end) => {
+                if (end == End::Write) == writing { Err(ESPIPE) } else { Err(EBADF) }
+            }
+        }
+    }
+
+    fn pread_buffer(&mut self, caller: u32, capacity: usize) -> Result<u32, u32> {
+        if !(PREAD_HEADER..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&capacity) {
+            return Err(EINVAL);
+        }
+        let mut request = [0; PREAD_HEADER];
+        (self.copy_input)(caller, &mut request)?;
+        let fd = u32::from_le_bytes(request[..4].try_into().unwrap());
+        let size = u32::from_le_bytes(request[4..8].try_into().unwrap()) as usize;
+        let offset = i64::from_le_bytes(request[8..].try_into().unwrap());
+        if offset < 0 || size > capacity {
+            return Err(EINVAL);
+        }
+        let file = self.positioned_file(fd, false)?;
+        let data = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
+        let count = self.fs.read(file.node, offset as u64, data)?;
+        if count != 0 {
+            (self.copy_caller)(caller, &data[..count])?;
+        }
+        Ok(count as u32)
+    }
+
+    fn pwrite_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
+        if !(PWRITE_HEADER..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
+            return Err(EINVAL);
+        }
+        let file = self.positioned_file(fd, true)?;
+        let data = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
+        (self.copy_input)(caller, data)?;
+        let offset = i64::from_le_bytes(data[..PWRITE_HEADER].try_into().unwrap());
+        if offset < 0 {
+            return Err(EINVAL);
+        }
+        let (count, _) = self.fs.write(
+            file.node, offset as u64, file.flags & !O_APPEND, &data[PWRITE_HEADER..],
+        )?;
+        Ok(count as u32)
     }
 
     fn read_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {

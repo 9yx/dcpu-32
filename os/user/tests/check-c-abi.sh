@@ -49,6 +49,10 @@ int check_writable_file(void) {
 int check_file_lifetime(int fd, const char *path) {
     return ftruncate(fd, (off_t)5) == 0 && unlink(path) == 0;
 }
+ssize_t check_positioned(int fd, char *buf, size_t len, off_t offset) {
+    ssize_t read = pread(fd, buf, len, offset);
+    return read < 0 ? read : pwrite(fd, buf, (size_t)read, offset);
+}
 int check_file_names(const char *path, const char *alias, const char *new_path) {
     return link(path, alias) == 0 && rename(alias, new_path) == 0;
 }

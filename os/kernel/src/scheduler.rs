@@ -698,7 +698,8 @@ impl Kernel {
         let server = &self.tasks[endpoint].frame;
         let client = &self.tasks[caller].frame;
         let [server_addr, len, _, _] = server.payload();
-        let [request_len, _, client_addr, capacity] = client.payload();
+        let [first, second, client_addr, capacity] = client.payload();
+        let request_len = if endpoint == SERVER { second } else { first };
         let call = if to_client { CALL_WRITE_BUFFER } else { CALL_READ_BUFFER };
         let exchange_read = !to_client && client.regs[EX] == CALL_EXCHANGE_BUFFER && len == request_len;
         if (!exchange_read && client.regs[EX] != call) || len == 0 || len > capacity {
@@ -741,6 +742,14 @@ impl Kernel {
             (CALL_WRITE_BUFFER | CALL_READ_BUFFER, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 let [_, _, start, len] = frame.payload();
                 self.call_buffer(SERVER, caller, start, len);
+            }
+            (CALL_EXCHANGE_BUFFER, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
+                let [_, request, start, capacity] = frame.payload();
+                if request == 0 || request > capacity {
+                    self.tasks[caller].error(EINVAL);
+                } else {
+                    self.call_buffer(SERVER, caller, start, capacity);
+                }
             }
             (CALL_EXCHANGE_BUFFER, caller) => {
                 let [request, _, start, capacity] = frame.payload();
@@ -829,6 +838,44 @@ mod tests {
             [0x5000, 0x400000, 0xa000],
         ], archive);
         kernel
+    }
+
+    #[test]
+    fn client_exchange_requires_exact_prefix_and_consumes_each_grant_once() {
+        let mut kernel = boot();
+        const BUFFER: u32 = 0x60000;
+        let words = [69, 16, BUFFER, 128];
+        run(&mut kernel, CLIENT, CALL_EXCHANGE_BUFFER, SERVER_PID, [69, 129, BUFFER, 128]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EINVAL);
+        run(&mut kernel, CLIENT, CALL_EXCHANGE_BUFFER, SERVER_PID, words);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [69, 16, 0, 128]);
+        let owner = 1;
+        for (op, len) in [(COPY_TO_CALLER, 12), (COPY_FROM_CALLER, 15)] {
+            run(&mut kernel, SERVER, op, owner, [0x70000, len, 0, 0]);
+            assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        }
+        for (op, expected) in [
+            (COPY_FROM_CALLER, BufferCopy {
+                source_root: 0x2000, source: BUFFER, destination_root: 0x3000, destination: 0x70000, len: 16,
+            }),
+            (COPY_TO_CALLER, BufferCopy {
+                source_root: 0x3000, source: 0x70000, destination_root: 0x2000, destination: BUFFER, len: 64,
+            }),
+        ] {
+            kernel.current = SERVER;
+            let mut frame = kernel.tasks[SERVER].frame;
+            frame.complete(op, owner, [0x70000, expected.len, 0, 0]);
+            kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |copy| {
+                assert_eq!(copy, expected);
+                Ok(())
+            });
+            assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+            run(&mut kernel, SERVER, op, owner, [0x70000, expected.len, 0, 0]);
+            assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        }
+        run(&mut kernel, SERVER, 3, owner, [0, 64, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0, 64, 0, 0]);
     }
 
     #[test]

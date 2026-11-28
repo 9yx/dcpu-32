@@ -377,6 +377,42 @@ _start:
     LDW A, [SP+112]
     LI B, 9
     BNE A, B, fail
+    ; The fourth argument is a 64-bit offset in stack slots 4–5.
+    LI A, 3
+    LA B, positioned
+    LI C, 1
+    LI X, 1
+    STW X, [SP+16]
+    STW ZERO, [SP+20]
+    CALL pwrite
+    LI B, 1
+    BNE A, B, fail
+    LI A, 3
+    ADDI B, SP, 56
+    LI C, 3
+    STW ZERO, [SP+16]
+    CALL pread
+    LI B, 3
+    BNE A, B, fail
+    LDBU A, [SP+57]
+    LI B, 88
+    BNE A, B, fail
+    LI A, 3
+    ADDI B, SP, 56
+    LI C, 1
+    LI X, 1
+    STW X, [SP+20]
+    CALL pread
+    BNE A, ZERO, fail
+    LI A, 3
+    SET C, ZERO
+    SET X, ZERO
+    LI B, 1
+    STW B, [SP+16]
+    CALL lseek
+    LI C, 9
+    BNE A, C, fail
+    BNE B, ZERO, fail
     LI A, 3
     LI C, 5
     SET X, ZERO
@@ -587,6 +623,8 @@ done:
 .section .rodata
 passed:
     .ascii "C ABI ok\n"
+positioned:
+    .ascii "X"
 missing:
     .asciz "/missing"
 environment:

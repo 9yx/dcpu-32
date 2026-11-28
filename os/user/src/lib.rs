@@ -65,7 +65,7 @@ pub use client::{
     access, chdir, chmod, chown, close, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
     fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, getcwd, getegid, geteuid, getgid,
     getgroups, getpid, getuid, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, open, open_mode,
-    openat, pipe, pipe2, read, read_dir, readlink, readlinkat, rename, renameat, rmdir, setegid,
+    openat, pipe, pipe2, pread, pwrite, read, read_dir, readlink, readlinkat, rename, renameat, rmdir, setegid,
     seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, umask, unlink,
     unlinkat, write,
 };
