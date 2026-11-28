@@ -41,6 +41,8 @@ pub(crate) const STAT_BEGIN: u32 = 23;
 pub(crate) const STAT_PATH: u32 = 24;
 pub(crate) const STAT_FETCH: u32 = 25;
 pub(crate) const FSTAT: u32 = 26;
+// GETDENTS uses the READ_BUFFER grant, with directory flags in B[31:16].
+pub(crate) const GETDENTS: u32 = 27;
 pub(crate) const INLINE: usize = 8;
 pub(crate) const PATH_MAX: usize = 256;
 // A complete regular-file chunk may be followed by another request. Terminal

@@ -11,12 +11,12 @@ const OPEN_MAX: usize = 32;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenFile {
     Console(usize, End),
-    Regular(usize),
+    Disk(usize),
     Pipe(usize, End),
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct RegularFile {
+pub(crate) struct DiskFile {
     pub(crate) file: File,
     pub(crate) offset: u64,
     nonblocking: bool,
@@ -26,7 +26,7 @@ pub(crate) struct RegularFile {
 /// One open file description per open, shared by dup and fork. At most one
 /// distinct description can be referenced per descriptor across all tasks.
 pub(crate) struct OpenFiles {
-    regular: [Option<RegularFile>; OPEN_MAX * MAX_TASKS],
+    disk: [Option<DiskFile>; OPEN_MAX * MAX_TASKS],
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
     console: [[bool; 2]; MAX_TASKS],
@@ -36,21 +36,21 @@ pub(crate) struct OpenFiles {
 impl OpenFiles {
     pub(crate) const fn new() -> Self {
         Self {
-            regular: [None; OPEN_MAX * MAX_TASKS],
+            disk: [None; OPEN_MAX * MAX_TASKS],
             console: [[false; 2]; MAX_TASKS],
             pipes: Pipes::new(),
         }
     }
 
-    pub(crate) fn regular(&mut self, index: usize) -> &mut RegularFile {
-        self.regular[index]
+    pub(crate) fn disk(&mut self, index: usize) -> &mut DiskFile {
+        self.disk[index]
             .as_mut()
-            .expect("open regular description")
+            .expect("open disk description")
     }
 
     fn status(&mut self, file: OpenFile) -> &mut bool {
         match file {
-            OpenFile::Regular(index) => &mut self.regular(index).nonblocking,
+            OpenFile::Disk(index) => &mut self.disk(index).nonblocking,
             OpenFile::Console(index, end) => &mut self.console[index][end as usize],
             OpenFile::Pipe(index, end) => self.pipes.get(index).nonblocking(end),
         }
@@ -62,7 +62,7 @@ impl OpenFiles {
 
     fn retain(&mut self, file: OpenFile) {
         match file {
-            OpenFile::Regular(index) => self.regular(index).refs += 1,
+            OpenFile::Disk(index) => self.disk(index).refs += 1,
             OpenFile::Pipe(index, end) => self.pipes.retain(index, end),
             _ => (),
         }
@@ -70,11 +70,11 @@ impl OpenFiles {
 
     fn release(&mut self, file: OpenFile) {
         match file {
-            OpenFile::Regular(index) => {
-                let regular = self.regular(index);
-                regular.refs -= 1;
-                if regular.refs == 0 {
-                    self.regular[index] = None;
+            OpenFile::Disk(index) => {
+                let disk = self.disk(index);
+                disk.refs -= 1;
+                if disk.refs == 0 {
+                    self.disk[index] = None;
                 }
             }
             OpenFile::Pipe(index, end) => self.pipes.release(index, end),
@@ -237,17 +237,17 @@ impl Descriptors {
     ) -> Result<u32, u32> {
         let fd = self.free_slot_from(0)?;
         let index = files
-            .regular
+            .disk
             .iter()
             .position(Option::is_none)
             .ok_or(EMFILE)?;
-        files.regular[index] = Some(RegularFile {
+        files.disk[index] = Some(DiskFile {
             file,
             offset: 0,
             nonblocking: flags & O_NONBLOCK != 0,
             refs: 1,
         });
-        self.slots[fd] = Some(OpenFile::Regular(index));
+        self.slots[fd] = Some(OpenFile::Disk(index));
         self.flags[fd] = fd_flags(flags);
         Ok(fd as u32)
     }

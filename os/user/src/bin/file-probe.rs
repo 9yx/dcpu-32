@@ -99,12 +99,84 @@ fn check_metadata(fd: i32, path: &[u8]) {
     assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(0));
 }
 
+fn check_directory(path: &[u8], file: i32) {
+    use dcpu32_os_abi::SERVER_PID;
+    use dcpu32_user::dirent::{DirEntry, DT_DIR, DT_FORCE_TYPE, DT_REG};
+    use dcpu32_user::{exit, fork, fstat, read_dir, stat, waitpid, O_DIRECTORY};
+    const GETDENTS_OP: u32 = 27;
+    const ENOTDIR: u32 = 20;
+    const EISDIR: u32 = 21;
+    const EINVAL: u32 = 22;
+
+    let mut entries = [DirEntry::EMPTY; 4];
+    assert_eq!(read_dir(file, &mut entries, 0), Err(ENOTDIR));
+    assert_eq!(read_dir(0, &mut entries, 0), Err(ENOTDIR));
+    assert_eq!(read_dir(1, &mut entries, 0), Err(EBADF));
+    assert_eq!(open(path, O_RDONLY | O_DIRECTORY), Err(ENOTDIR));
+    let dir = open(b"/docs/", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(fstat(dir), stat(b"/docs"));
+    assert_eq!(read(dir, &mut [0; 1]), Err(EISDIR));
+    assert_eq!(read(dir, &mut [0; 16]), Err(EISDIR));
+    assert_eq!(read_dir(dir, &mut entries[..0], 0), Err(EINVAL));
+    assert_eq!(read_dir(dir, &mut entries, DT_FORCE_TYPE << 1), Err(EINVAL));
+
+    // An ordinary IPC call has no writable grant. The failed delivery must
+    // leave "." pending for the next call.
+    let reply = unsafe {
+        dcpu32_guest::syscall(1, SERVER_PID, [GETDENTS_OP, dir as u32, 0, 272])
+    };
+    assert_eq!(reply.words[0], EINVAL);
+    assert_eq!(read_dir(dir, &mut entries[..1], DT_FORCE_TYPE), Ok(1));
+    assert_eq!(entries[0].name(), b".");
+    assert_eq!(entries[0].d_ino, fstat(dir).unwrap().st_ino);
+    assert_eq!(entries[0].d_type, DT_DIR);
+
+    let alias = dup(dir).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(read_dir(alias, &mut entries[..1], 0), Ok(1));
+        assert_eq!(entries[0].name(), b"..");
+        assert_eq!(entries[0].d_ino, stat(b"/").unwrap().st_ino);
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    let saved = lseek(alias, 0, SEEK_CUR).unwrap();
+    assert_eq!(read_dir(dir, &mut entries, 0), Ok(2));
+    assert_eq!(entries[0].name(), b"first-note.txt");
+    assert_eq!(entries[0].d_type, DT_REG);
+    assert_eq!(entries[0].d_ino, fstat(file).unwrap().st_ino);
+    assert_eq!(entries[1].name(), b"child");
+    assert_eq!(entries[1].d_type, DT_DIR);
+    assert_eq!(entries[1].d_ino, stat(b"/docs/child").unwrap().st_ino);
+    assert_eq!(read_dir(dir, &mut entries, 0), Ok(0));
+    assert_eq!(read_dir(alias, &mut entries, 0), Ok(0));
+    assert_eq!(lseek(alias, saved, SEEK_SET), Ok(saved));
+    assert_eq!(read_dir(dir, &mut entries[..1], 0), Ok(1));
+    assert_eq!(entries[0].name(), b"first-note.txt");
+
+    let nested = open(b"/docs/child", O_RDONLY).unwrap();
+    assert_eq!(read_dir(nested, &mut entries, 0), Ok(3));
+    assert_eq!(entries[1].name(), b"..");
+    assert_eq!(entries[1].d_ino, fstat(dir).unwrap().st_ino);
+    assert_eq!(entries[2].name(), &[b'x'; 95]);
+    close(nested).unwrap();
+
+    assert_eq!(lseek(alias, 0, SEEK_SET), Ok(0));
+    assert_eq!(read_dir(dir, &mut entries[..1], 0), Ok(1));
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(1));
+    let independent = open(b"/docs", O_RDONLY).unwrap();
+    assert_eq!(read_dir(independent, &mut entries[..1], 0), Ok(1));
+    assert_eq!(entries[0].name(), b".");
+    close(independent).unwrap();
+    close(alias).unwrap();
+    close(dir).unwrap();
+}
+
 fn run() -> i32 {
     const PATH: &[u8] = b"/docs//./first-note.txt";
     const ENOENT: u32 = 2;
     const EIO: u32 = 5;
     const ENOTDIR: u32 = 20;
-    const EISDIR: u32 = 21;
     const EINVAL: u32 = 22;
     const ENOTTY: u32 = 25;
     const ESPIPE: u32 = 29;
@@ -117,10 +189,10 @@ fn run() -> i32 {
         Err(_) => return 1,
     };
     check_metadata(first, PATH);
+    check_directory(PATH, first);
     require(open(PATH, O_WRONLY) == Err(EROFS));
     require(open(b"/docs/missing", O_RDONLY) == Err(ENOENT));
     require(open(b"/docs/../docs/first-note.txt/extra", O_RDONLY) == Err(ENOTDIR));
-    require(open(b"/docs/", O_RDONLY) == Err(EISDIR));
     require(tcgetattr(first) == Err(ENOTTY));
     require(lseek(1, 0, SEEK_CUR) == Err(ESPIPE));
 

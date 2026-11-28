@@ -1,0 +1,46 @@
+//! Directory entries shared by the POSIX service and its Rust and C clients.
+
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_FORCE_TYPE: u32 = 1;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct DirEntry {
+    pub d_ino: u64,
+    pub d_reclen: u16,
+    pub d_type: u8,
+    reserved: [u8; 5],
+    pub d_name: [u8; 256],
+}
+
+pub(crate) const DIRENT_BYTES: usize = 272;
+const _: () = {
+    assert!(core::mem::size_of::<DirEntry>() == DIRENT_BYTES);
+    assert!(core::mem::offset_of!(DirEntry, d_name) == 16);
+};
+
+impl DirEntry {
+    pub const EMPTY: Self = Self {
+        d_ino: 0,
+        d_reclen: 0,
+        d_type: DT_UNKNOWN,
+        reserved: [0; 5],
+        d_name: [0; 256],
+    };
+
+    /// Filename bytes up to the terminating NUL. They need not be UTF-8.
+    pub fn name(&self) -> &[u8] {
+        let end = self.d_name.iter().position(|&byte| byte == 0).unwrap_or(self.d_name.len());
+        &self.d_name[..end]
+    }
+
+    pub(crate) fn encode(output: &mut [u8], ino: u64, kind: u8, name: &[u8]) {
+        output.fill(0);
+        output[..8].copy_from_slice(&ino.to_le_bytes());
+        output[8..10].copy_from_slice(&(DIRENT_BYTES as u16).to_le_bytes());
+        output[10] = kind;
+        output[16..16 + name.len()].copy_from_slice(name);
+    }
+}

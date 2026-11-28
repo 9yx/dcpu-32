@@ -3,7 +3,7 @@
 .globl _start
 .type _start,@function
 _start:
-    ADDI SP, SP, -192
+    ADDI SP, SP, -464
     CALL getpid
     LI B, 1
     BNE A, B, fail
@@ -221,6 +221,29 @@ _start:
     LI A, 3
     CALL close
     BNE A, ZERO, fail
+    LA A, root_directory
+    LI B, 0x10000
+    CALL open
+    LI B, 3
+    BNE A, B, fail
+    ADDI B, SP, 192
+    LI C, 272
+    LI X, 1
+    CALL posix_getdents
+    LI B, 272
+    BNE A, B, fail
+    LDW A, [SP+192]
+    LI B, 1
+    BNE A, B, fail
+    LDW A, [SP+200]
+    LI B, 0x40110
+    BNE A, B, fail
+    LDW A, [SP+208]
+    LI B, 46
+    BNE A, B, fail
+    LI A, 3
+    CALL close
+    BNE A, ZERO, fail
     LI A, 1
     CALL dup
     LI B, 3
@@ -268,3 +291,5 @@ environment:
     .asciz "KEY=value"
 regular_file:
     .asciz "/data"
+root_directory:
+    .asciz "/"

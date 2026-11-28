@@ -1,12 +1,16 @@
 //! Read-only POSIX ustar archive on a 512-byte sector block device.
 //!
-//! Directory entries are used during lookup. Opening one yields `EISDIR`.
 //! Links and special files yield `ENOTSUP` when requested by name.
-use crate::{stat::{Stat, Timespec, S_IFDIR, S_IFMT, S_IFREG}, EIO, EISDIR, ENOENT, ENOTSUP};
+use crate::{
+    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_REG},
+    stat::{Stat, Timespec, S_IFDIR, S_IFMT, S_IFREG},
+    EIO, EISDIR, ENOENT, ENOTSUP,
+};
 
 const SECTOR: usize = 512;
 const NAME_MAX: usize = 100;
 const PREFIX_MAX: usize = 155;
+const MEMBER_PATH_MAX: usize = PREFIX_MAX + 1 + NAME_MAX;
 const MAGIC: &[u8; 6] = b"ustar\0";
 const VERSION: &[u8; 2] = b"00";
 const TYPE_REGULAR: u8 = b'0';
@@ -66,7 +70,7 @@ impl File {
     }
 
     pub(crate) fn stat(self) -> Stat {
-        let mut result = Stat::device(1, u64::from(self.start) + 1, self.mode);
+        let mut result = Stat::device(1, self.inode(), self.mode);
         let time = Timespec::seconds(self.mtime);
         result.st_uid = self.uid;
         result.st_gid = self.gid;
@@ -77,6 +81,10 @@ impl File {
         result.st_mtim = time;
         result.st_ctim = time;
         result
+    }
+
+    fn inode(self) -> u64 {
+        u64::from(self.start) + 1
     }
 }
 
@@ -137,6 +145,7 @@ impl<D: BlockDevice> Archive<D> {
     /// Reads from `offset`, returning the number of bytes read. Bytes read
     /// before a device error are reported in the returned length.
     pub(crate) fn read(&mut self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize, u32> {
+        file.regular()?;
         let mut position = offset;
         let mut done = 0usize;
         while done < buf.len() && position < file.size {
@@ -155,6 +164,80 @@ impl<D: BlockDevice> Archive<D> {
             position += count as u64;
         }
         Ok(done)
+    }
+
+    /// Cookies 0 and 1 identify "." and ".."; later cookies are header
+    /// sector numbers plus two. The caller commits the cookie on delivery.
+    pub(crate) fn read_dir(
+        &mut self, dir: File, mut cookie: u64, output: &mut [u8],
+    ) -> Result<(usize, u64), u32> {
+        let capacity = self.device.capacity();
+        let end = u64::from(capacity) + 2;
+        if cookie > end {
+            return Err(ENOENT);
+        }
+        if cookie == end {
+            return Ok((0, end));
+        }
+        let mut directory = [0; MEMBER_PATH_MAX];
+        let directory = if dir.start == 0 {
+            &directory[..0]
+        } else {
+            Header::parse(self.sector(dir.start - 1)?)?.path(&mut directory)
+        };
+        let mut member = [0; MEMBER_PATH_MAX];
+        let mut written = 0;
+        while output.len() - written >= DIRENT_BYTES && cookie < end {
+            let (inode, kind, name): (_, _, &[u8]) = match cookie {
+                0 => {
+                    cookie = 1;
+                    (dir.inode(), DT_DIR, b".")
+                }
+                1 => {
+                    let parent = match directory.iter().rposition(|&byte| byte == b'/') {
+                        Some(split) => self.entry(&directory[..split])?,
+                        None => File::ROOT,
+                    };
+                    cookie = 2;
+                    (parent.inode(), DT_DIR, b"..")
+                }
+                _ => {
+                    let lba = (cookie - 2) as u32;
+                    let block = self.sector(lba)?;
+                    if block.iter().all(|&byte| byte == 0) {
+                        cookie = end;
+                        break;
+                    }
+                    let header = Header::parse(block)?;
+                    let next = header.next_lba(lba)?;
+                    if next > capacity {
+                        return Err(EIO);
+                    }
+                    cookie = u64::from(next) + 2;
+                    let kind = match header.typeflag {
+                        TYPE_DIRECTORY => DT_DIR,
+                        TYPE_REGULAR | TYPE_REGULAR_OLD => DT_REG,
+                        _ => continue,
+                    };
+                    let path = header.path(&mut member);
+                    let name = if directory.is_empty() {
+                        path
+                    } else {
+                        let Some(name) = path.strip_prefix(directory).and_then(|p| p.strip_prefix(b"/")) else {
+                            continue;
+                        };
+                        name
+                    };
+                    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+                        continue;
+                    }
+                    (u64::from(lba) + 2, kind, name)
+                }
+            };
+            DirEntry::encode(&mut output[written..written + DIRENT_BYTES], inode, kind, name);
+            written += DIRENT_BYTES;
+        }
+        Ok((written, cookie))
     }
 
     fn sector(&mut self, lba: u32) -> Result<&[u8; SECTOR], u32> {
@@ -197,19 +280,41 @@ impl Header {
     }
 
     fn matches(&self, path: &[u8]) -> bool {
-        let mut name = trim_nul(&self.name);
-        if self.typeflag == TYPE_DIRECTORY {
-            name = name.strip_suffix(b"/").unwrap_or(name);
-        }
-        let prefix = archive_path(trim_nul(&self.prefix));
+        let (prefix, name) = self.parts();
         if prefix.is_empty() {
-            path == archive_path(name)
+            path == name
         } else {
             prefix.len() + 1 + name.len() == path.len()
                 && path.starts_with(prefix)
                 && path[prefix.len()] == b'/'
                 && &path[prefix.len() + 1..] == name
         }
+    }
+
+    fn parts(&self) -> (&[u8], &[u8]) {
+        let mut name = trim_nul(&self.name);
+        if self.typeflag == TYPE_DIRECTORY {
+            name = name.strip_suffix(b"/").unwrap_or(name);
+        }
+        let prefix = archive_path(trim_nul(&self.prefix));
+        if prefix.is_empty() {
+            name = archive_path(name);
+        }
+        (prefix, name)
+    }
+
+    fn path<'a>(&self, output: &'a mut [u8; MEMBER_PATH_MAX]) -> &'a [u8] {
+        let (prefix, name) = self.parts();
+        let start = if prefix.is_empty() {
+            0
+        } else {
+            output[..prefix.len()].copy_from_slice(prefix);
+            output[prefix.len()] = b'/';
+            prefix.len() + 1
+        };
+        let end = start + name.len();
+        output[start..end].copy_from_slice(name);
+        &output[..end]
     }
 
     fn next_lba(&self, lba: u32) -> Result<u32, u32> {

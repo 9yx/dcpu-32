@@ -1,4 +1,4 @@
-"""Build a ustar volume and use the regular file ABI on the virtual board."""
+"""Exercise file and directory descriptors on a ustar volume."""
 import io
 from pathlib import Path
 import subprocess
@@ -19,6 +19,11 @@ with tempfile.TemporaryDirectory() as tmp:
         info.size = len(payload)
         info.mode, info.uid, info.gid, info.mtime = 0o640, 123, 456, 4_400_000_123
         archive.addfile(info, io.BytesIO(payload))
+        # The child precedes its directory and needs a ustar prefix field.
+        archive.addfile(tarfile.TarInfo("docs/child/" + "x" * 95))
+        info = tarfile.TarInfo("docs/child")
+        info.type = tarfile.DIRTYPE
+        archive.addfile(info)
         bulk = bytes(range(256)) * 32 + bytes(range(9))
         info = tarfile.TarInfo("bulk.bin")
         info.size = len(bulk)
@@ -29,11 +34,11 @@ with tempfile.TemporaryDirectory() as tmp:
     broken.write_bytes(contents)
     for flags in ([], ["--no-cache"]):
         for disk, expected in ((None, b"no volume"), (volume, b"file I/O ok"), (broken, b"volume error")):
-            command = [emulator, "run", image, "3000000", "--ram-mib", "16", *flags]
+            command = [emulator, "run", image, "5000000", "--ram-mib", "16", *flags]
             if disk is not None:
                 command.extend(("--disk-ro", str(disk)))
             result = subprocess.run(command, capture_output=True)
             assert result.returncode == 0, result
             assert result.stdout == expected + b"\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("ustar file I/O and stat/fstat passed, including a full descriptor table and 64-bit timestamps")
+print("ustar read, directory enumeration, and stat/fstat passed in both cache modes")

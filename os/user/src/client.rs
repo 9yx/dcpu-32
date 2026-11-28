@@ -72,6 +72,32 @@ pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
     unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len()) }
 }
 
+/// Reads a batch of directory entries. Returns the number of entries,
+/// or zero at the end. The buffer must hold at least one entry.
+#[cfg(target_arch = "dcpu32")]
+pub fn read_dir(fd: i32, entries: &mut [crate::dirent::DirEntry], flags: u32) -> Result<usize, u32> {
+    use crate::dirent::DIRENT_BYTES;
+    let count = unsafe {
+        getdents_into(fd, entries.as_mut_ptr().cast(), core::mem::size_of_val(entries), flags)
+    }?;
+    Ok(count / DIRENT_BYTES)
+}
+
+/// The destination must be writable for the duration of the call.
+#[cfg(target_arch = "dcpu32")]
+pub(crate) unsafe fn getdents_into(fd: i32, buffer: *mut u8, len: usize, flags: u32) -> Result<usize, u32> {
+    use crate::dirent::{DIRENT_BYTES, DT_FORCE_TYPE};
+    if len < DIRENT_BYTES || flags & !DT_FORCE_TYPE != 0 {
+        return Err(crate::EINVAL);
+    }
+    let size = len.min(dcpu32_os_abi::IO_BUFFER_MAX);
+    let count = unsafe { crate::transport::call_buffer(GETDENTS | (flags << 16), fd, buffer, size) }?;
+    if count > size || count % DIRENT_BYTES != 0 {
+        return Err(EIO);
+    }
+    Ok(count)
+}
+
 /// Safety: the buffer must be writable for len bytes for the duration of the
 /// call. The destination may contain uninitialized storage.
 #[cfg(target_arch = "dcpu32")]

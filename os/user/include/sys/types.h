@@ -9,6 +9,7 @@ typedef long long time_t;
 typedef long long blkcnt_t;
 typedef int blksize_t;
 typedef unsigned long long ino_t;
+typedef unsigned short reclen_t;
 typedef unsigned int dev_t;
 typedef unsigned int mode_t;
 typedef unsigned int nlink_t;

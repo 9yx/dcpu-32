@@ -18,6 +18,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <unistd.h>
 #include <termios.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -29,6 +30,12 @@ _Static_assert(sizeof(struct stat) == 104 &&
                __builtin_offsetof(struct stat, st_mtim) == 72, "stat ABI");
 int check_stat(const char *path, int fd, struct stat *info) {
     return stat(path, info) == 0 && S_ISREG(info->st_mode) && fstat(fd, info) == 0;
+}
+_Static_assert(sizeof(struct posix_dent) == 272 &&
+               __builtin_offsetof(struct posix_dent, d_type) == 10 &&
+               __builtin_offsetof(struct posix_dent, d_name) == 16, "directory ABI");
+ssize_t check_directory(int fd, struct posix_dent *entry) {
+    return posix_getdents(fd, entry, sizeof(*entry), DT_FORCE_TYPE);
 }
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");

@@ -3,7 +3,7 @@
 use crate::{
     archive::{Archive, BlockDevice, File},
     protocol::PATH_MAX,
-    EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, O_CLOEXEC, O_CLOFORK, O_NONBLOCK,
+    EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, O_CLOEXEC, O_CLOFORK, O_DIRECTORY, O_NONBLOCK,
     O_RDONLY, O_RDWR, O_WRONLY,
 };
 
@@ -29,7 +29,7 @@ impl Pathname {
         if size > self.data.len() {
             return Err(ENAMETOOLONG);
         }
-        match flags & !(O_CLOEXEC | O_CLOFORK | O_NONBLOCK) {
+        match flags & !(O_CLOEXEC | O_CLOFORK | O_DIRECTORY | O_NONBLOCK) {
             O_RDONLY => (),
             O_WRONLY | O_RDWR => return Err(EROFS),
             _ => return Err(EINVAL),

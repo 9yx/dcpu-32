@@ -5,6 +5,7 @@
 
 pub mod archive;
 mod descriptors;
+pub mod dirent;
 mod exec;
 mod pathname;
 mod pipe;
@@ -44,11 +45,12 @@ pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
     close, dup, dup2, dup3, execve, fcntl, fork, fstat, getpid, lseek, open, pipe, pipe2, read, stat,
-    tcgetattr, tcsetattr, write,
+    read_dir, tcgetattr, tcsetattr, write,
 };
 pub const O_CLOEXEC: u32 = 0x80000;
 pub const O_CLOFORK: u32 = 0x1000000;
 pub const O_NONBLOCK: u32 = 0x800;
+pub const O_DIRECTORY: u32 = 0x10000;
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
