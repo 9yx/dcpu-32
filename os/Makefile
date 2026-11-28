@@ -8,9 +8,10 @@ EMU := $(ROOT)/target/release/dcpu32
 GUEST = RUSTC="$(GUEST_RUSTC)" LLVM_CONFIG="$(LLVM_CONFIG)" cargo
 FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 
-.PHONY: image run check
+.PHONY: image run check shell-image shell bench-wc
 image:
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bins
+	$(GUEST) build $(FLAGS) -p dcpu32-programs --bins
 	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/posix-server" "$(OUT)/system.bin"
 
@@ -18,7 +19,26 @@ run: image
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
 	"$(EMU)" run "$(OUT)/system.bin" 500000 --ram-mib 16
 
-check: run
+$(OUT)/shell.bin: image
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server" "$@"
+
+shell-image: $(OUT)/shell.bin
+	install -d "$(OUT)/shell-root/bin"
+	install -m 755 "$(BINS)/sh" "$(BINS)/cat" "$(BINS)/wc" "$(OUT)/shell-root/bin"
+	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$(OUT)/shell.ustar" bin bin/sh bin/cat bin/wc
+
+shell: shell-image
+	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
+	"$(EMU)" run "$(OUT)/shell.bin" 100000000 --ram-mib 16 --console --disk-ro "$(OUT)/shell.ustar"
+
+$(OUT)/programs.bin: image
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/programs-probe" "$(BINS)/posix-server" "$@"
+
+bench-wc: $(OUT)/programs.bin
+	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
+	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --large
+
+check: run $(OUT)/programs.bin $(OUT)/shell.bin
 	cargo test --locked --target-dir "$(OUT)" --workspace
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
 	python3 tests/boot.py "$(EMU)" "$(OUT)/system.bin" "$(OUT)/isolation.bin"
@@ -38,3 +58,4 @@ check: run
 	python3 tests/exec.py "$(EMU)" "$(OUT)/exec.bin" "$(BINS)/exec-target"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/pipe-probe" "$(BINS)/posix-server" "$(OUT)/pipe.bin"
 	python3 tests/pipe.py "$(EMU)" "$(OUT)/pipe.bin"
+	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --shell-image "$(OUT)/shell.bin"

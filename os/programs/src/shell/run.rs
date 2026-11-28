@@ -1,0 +1,323 @@
+//! The DCPU-32 adapter for running scripts and connecting processes.
+use super::{syntax::{MAX_ARGS, MAX_STAGES}, Error, Pipeline, MAX_LINE};
+use crate::{io::{diagnostic, write_all}, startup::Startup};
+use dcpu32_user::{
+    close, dup2, execve, exit, fork, open, pipe, read, tcgetattr, waitpid,
+    EACCES, ENOENT, ENOTDIR, O_CLOEXEC, O_RDONLY,
+};
+
+const DEFAULT_PATH: &[u8] = b"PATH=/bin";
+const NAME: &[u8] = b"sh";
+type Pipe = (i32, i32);
+
+pub fn run(start: &Startup<'_>) -> i32 {
+    let mut env = [&b""[..]; 128];
+    let mut len = 0;
+    let mut path = None;
+    for entry in start.environment() {
+        path = path.or_else(|| entry.strip_prefix(b"PATH="));
+        env[len] = entry;
+        len += 1;
+    }
+    if path.is_none() && len < env.len() {
+        env[len] = DEFAULT_PATH;
+        len += 1;
+    }
+    let mut shell = Shell { env: &env[..len], path: path.unwrap_or(&DEFAULT_PATH[5..]), status: 0 };
+    let mut args = start.operands();
+    let status = match args.next() {
+        Some(b"-c") => {
+            let Some(script) = args.next() else {
+                return usage();
+            };
+            shell.script(script)
+        }
+        Some(b"-i") if args.next().is_none() => shell.stream(0, true),
+        Some(b"-" | b"-s") => shell.stream(0, false),
+        Some(b"--") => match args.next() {
+            Some(file) => shell.file(file),
+            None => shell.stream(0, false),
+        },
+        Some(option) if option.starts_with(b"-") => return usage(),
+        Some(file) => shell.file(file),
+        None => shell.stream(0, tcgetattr(0).is_ok() && tcgetattr(2).is_ok()),
+    };
+    i32::from(status)
+}
+
+fn usage() -> i32 {
+    diagnostic(NAME, b"", b"usage: sh [-i|-s] | sh file | sh -c command");
+    2
+}
+
+struct Shell<'a> {
+    env: &'a [&'a [u8]],
+    path: &'a [u8],
+    status: u8,
+}
+
+impl Shell<'_> {
+    fn file(&mut self, path: &[u8]) -> u8 {
+        match open(path, O_RDONLY | O_CLOEXEC) {
+            Ok(fd) => {
+                let status = self.stream(fd, false);
+                let _ = close(fd);
+                status
+            }
+            Err(_) => {
+                diagnostic(NAME, path, b"cannot open script");
+                127
+            }
+        }
+    }
+
+    fn script(&mut self, script: &[u8]) -> u8 {
+        for line in script.split(|&byte| byte == b'\n') {
+            if self.line(line, false) {
+                break;
+            }
+        }
+        self.status
+    }
+
+    fn stream(&mut self, fd: i32, prompt: bool) -> u8 {
+        let mut line = [0; MAX_LINE];
+        let mut byte = [0];
+        loop {
+            if prompt {
+                let _ = write_all(2, b"$ ");
+            }
+            let mut used = 0;
+            let mut overflow = false;
+            let eof = loop {
+                // Do not consume a byte of inherited stdin needed by the next command.
+                match read(fd, &mut byte) {
+                    Ok(0) => break true,
+                    Ok(_) if byte[0] == b'\n' => break false,
+                    Ok(_) => match line.get_mut(used) {
+                        Some(dest) => {
+                            *dest = byte[0];
+                            used += 1;
+                        }
+                        None => overflow = true,
+                    },
+                    Err(_) => {
+                        diagnostic(NAME, b"", b"cannot read commands");
+                        return 1;
+                    }
+                }
+            };
+            if overflow {
+                diagnostic(NAME, b"", b"command line too long");
+                self.status = 2;
+                if !prompt {
+                    break;
+                }
+            } else if self.line(&line[..used], prompt) {
+                break;
+            }
+            if eof {
+                break;
+            }
+        }
+        self.status
+    }
+
+    // True means the shell itself should exit.
+    fn line(&mut self, line: &[u8], interactive: bool) -> bool {
+        let pipeline = match Pipeline::parse(line, self.status) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                let message = match error {
+                    Error::Syntax => b"syntax error".as_slice(),
+                    Error::Limit => b"command exceeds shell limits",
+                    Error::Unsupported => b"unsupported shell syntax",
+                };
+                diagnostic(NAME, b"", message);
+                self.status = 2;
+                return !interactive;
+            }
+        };
+        if pipeline.is_empty() {
+            return false;
+        }
+        if pipeline.len() == 1 {
+            let mut args = pipeline.args(0);
+            if let Some(name @ (b":" | b"exit")) = args.next() {
+                if let Some(path) = pipeline.input(0) {
+                    if open(path, O_RDONLY).and_then(close).is_err() {
+                        diagnostic(NAME, path, b"cannot open input");
+                        self.status = 1;
+                        return false;
+                    }
+                }
+                self.status = builtin(name, args, self.status);
+                return name == b"exit";
+            }
+        }
+        self.status = self.pipeline(&pipeline);
+        false
+    }
+
+    fn pipeline(&self, pipeline: &Pipeline) -> u8 {
+        let n = pipeline.len();
+        let mut endpoints = [(0, 0); MAX_STAGES - 1];
+        for i in 0..n - 1 {
+            match pipe() {
+                Ok(pair) => endpoints[i] = pair,
+                Err(_) => {
+                    close_pipes(&endpoints[..i], false, false);
+                    diagnostic(NAME, b"", b"cannot create pipe");
+                    return 1;
+                }
+            }
+        }
+        let pipes = &endpoints[..n - 1];
+        let mut pids = [0; MAX_STAGES];
+        let mut failed = false;
+        // Start consumers first. If a later fork fails, closing the parent's
+        // descriptors lets an already-started reader see EOF.
+        for stage in (0..n).rev() {
+            match fork() {
+                Ok(0) => self.child(pipeline, pipes, stage),
+                Ok(pid) => pids[stage] = pid,
+                Err(_) => {
+                    diagnostic(NAME, b"", b"cannot create process");
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        close_pipes(pipes, false, false);
+        let mut status = 1;
+        for (i, &pid) in pids[..n].iter().enumerate() {
+            if pid == 0 {
+                continue;
+            }
+            match waitpid(pid, 0) {
+                Ok((_, code)) if i + 1 == n => status = child_status(code),
+                Ok(_) => (),
+                Err(_) => failed = true,
+            }
+        }
+        if failed { 1 } else { status }
+    }
+
+    fn child(&self, pipeline: &Pipeline, pipes: &[Pipe], stage: usize) -> ! {
+        let input = stage.checked_sub(1).map(|i| pipes[i].0);
+        let output = pipes.get(stage).map(|pipe| pipe.1);
+        if input.is_some_and(|fd| dup2(fd, 0).is_err()) || output.is_some_and(|fd| dup2(fd, 1).is_err()) {
+            diagnostic(NAME, b"", b"cannot connect pipe");
+            exit(1);
+        }
+        close_pipes(pipes, input.is_some(), output.is_some());
+        if let Some(path) = pipeline.input(stage) {
+            if redirect_input(path).is_err() {
+                diagnostic(NAME, path, b"cannot open input");
+                exit(1);
+            }
+        }
+        let mut args = pipeline.args(stage);
+        let command = args.next().expect("nonempty stage");
+        if matches!(command, b":" | b"exit") {
+            exit(i32::from(builtin(command, args, self.status)));
+        }
+        let mut argv = [&b""[..]; MAX_ARGS];
+        let len = 1 + args.len();
+        argv[0] = command;
+        for (dest, arg) in argv[1..len].iter_mut().zip(args) {
+            *dest = arg;
+        }
+        let status = self.exec(command, &argv[..len]);
+        diagnostic(NAME, command, if status == 127 { b"not found" } else { b"cannot execute" });
+        exit(i32::from(status))
+    }
+
+    fn exec(&self, name: &[u8], args: &[&[u8]]) -> u8 {
+        if name.is_empty() {
+            return 127;
+        }
+        if name.contains(&b'/') {
+            return match exec_error(name, args, self.env) {
+                ENOENT | ENOTDIR => 127,
+                _ => 126,
+            };
+        }
+        let mut candidate = [0; 256];
+        let mut status = 127;
+        for dir in self.path.split(|&byte| byte == b':') {
+            let separator = usize::from(!dir.is_empty() && !dir.ends_with(b"/"));
+            let len = dir.len() + separator + name.len();
+            if len >= candidate.len() {
+                status = 126;
+                continue;
+            }
+            candidate[..dir.len()].copy_from_slice(dir);
+            if separator != 0 {
+                candidate[dir.len()] = b'/';
+            }
+            candidate[dir.len() + separator..len].copy_from_slice(name);
+            match exec_error(&candidate[..len], args, self.env) {
+                ENOENT | ENOTDIR => (),
+                EACCES => status = 126,
+                _ => return 126,
+            }
+        }
+        status
+    }
+}
+
+fn exec_error(path: &[u8], argv: &[&[u8]], env: &[&[u8]]) -> u32 {
+    match execve(path, argv, env) {
+        Err(errno) => errno,
+        Ok(value) => match value {},
+    }
+}
+
+fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
+    for &(input, output) in pipes {
+        for fd in [input, output] {
+            if !(keep_input && fd == 0 || keep_output && fd == 1) {
+                let _ = close(fd);
+            }
+        }
+    }
+}
+
+fn redirect_input(path: &[u8]) -> Result<(), u32> {
+    let fd = open(path, O_RDONLY)?;
+    if fd == 0 {
+        return Ok(());
+    }
+    let result = dup2(fd, 0);
+    let closed = close(fd);
+    result.and(closed)
+}
+
+fn child_status(status: i32) -> u8 {
+    if status & 127 == 0 {
+        (status >> 8) as u8
+    } else {
+        128 + (status & 127) as u8
+    }
+}
+
+fn builtin<'a>(name: &[u8], mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {
+    if name == b":" {
+        return 0;
+    }
+    let Some(number) = args.next() else {
+        return previous;
+    };
+    let parsed = number.iter().try_fold(0u8, |n, &digit| {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        n.checked_mul(10)?.checked_add(digit - b'0')
+    });
+    if let Some(code) = parsed.filter(|_| !number.is_empty() && args.next().is_none()) {
+        return code;
+    }
+    diagnostic(NAME, b"exit", b"expected an exit status from 0 to 255");
+    2
+}

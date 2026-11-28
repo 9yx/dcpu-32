@@ -37,6 +37,14 @@ name = "dcpu32-os-abi"
 version = "0.1.0"
 
 [[package]]
+name = "dcpu32-programs"
+version = "0.1.0"
+dependencies = [
+ "dcpu32-guest",
+ "dcpu32-user",
+]
+
+[[package]]
 name = "dcpu32-user"
 version = "0.1.0"
 dependencies = [

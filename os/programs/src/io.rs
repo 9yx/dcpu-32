@@ -1,0 +1,48 @@
+//! File descriptor I/O for guest entry points.
+use dcpu32_user::{close, open, write, O_RDONLY};
+
+const EIO: u32 = 5;
+
+pub fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), u32> {
+    while !bytes.is_empty() {
+        let n = write(fd, bytes)?;
+        if n == 0 {
+            return Err(EIO);
+        }
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
+pub fn input<T>(file: &[u8], mut read: impl FnMut(i32) -> Result<T, u32>) -> Result<T, u32> {
+    if file == b"-" {
+        return read(0);
+    }
+    let fd = open(file, O_RDONLY)?;
+    let result = read(fd);
+    let closed = close(fd);
+    result.and_then(|value| closed.map(|()| value))
+}
+
+pub fn diagnostic(program: &[u8], object: &[u8], message: &[u8]) {
+    let _ = write_all(2, program);
+    if !object.is_empty() {
+        let _ = write_all(2, b": ");
+        let _ = write_all(2, object);
+    }
+    let _ = write_all(2, b": ");
+    let _ = write_all(2, message);
+    let _ = write_all(2, b"\n");
+}
+
+pub fn number(mut n: u64, out: &mut [u8; 20]) -> &[u8] {
+    let mut start = out.len();
+    loop {
+        start -= 1;
+        out[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &out[start..];
+        }
+    }
+}

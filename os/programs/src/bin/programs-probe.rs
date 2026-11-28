@@ -1,0 +1,28 @@
+#![no_std]
+#![no_main]
+
+use dcpu32_programs::{io::{input, number, write_all}, startup::Startup};
+use dcpu32_user::{execve, exit, fork, read, waitpid, ENOENT};
+
+dcpu32_programs::entry!(run);
+
+fn run(_: &Startup<'_>) -> i32 {
+    let child = fork().unwrap();
+    if child == 0 {
+        let mut program = [0; 1024];
+        let argv: &[&[u8]] = match input(b"/command", |fd| read(fd, &mut program)) {
+            Ok(n) => &[b"sh", b"-c", &program[..n]],
+            Err(ENOENT) => &[b"sh", b"/script"],
+            Err(_) => exit(125),
+        };
+        let _ = execve(b"/bin/sh", argv, &[b"PATH=/tools:/bin"]);
+        exit(126);
+    }
+    let (pid, status) = waitpid(child, 0).unwrap();
+    assert_eq!(pid, child);
+    assert_eq!(status & 255, 0);
+    write_all(2, b"shell status ").unwrap();
+    write_all(2, number((status >> 8) as u64, &mut [0; 20])).unwrap();
+    write_all(2, b"\n").unwrap();
+    (status >> 8) as i32
+}

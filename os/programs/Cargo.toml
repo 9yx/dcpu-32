@@ -1,0 +1,32 @@
+[package]
+name = "dcpu32-programs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+dcpu32-guest = { path = "../../guest/sdk" }
+dcpu32-user = { path = "../user" }
+
+[[bin]]
+name = "sh"
+test = false
+bench = false
+
+[[bin]]
+name = "cat"
+test = false
+bench = false
+
+[[bin]]
+name = "wc"
+test = false
+bench = false
+
+[[bin]]
+name = "programs-probe"
+test = false
+bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("dcpu32"))'] }
