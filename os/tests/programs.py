@@ -373,8 +373,36 @@ case x in x) cat /sample;; esac | wc -c
 while :; do case y in y) break;; esac; missing; done
 case a in a) if :; then while :; do case b in b) cat /sample | wc -c;; esac; break; done; fi esac
 """
+            parameters = br"""
+test "$0" = /parameters && test "$#" -eq 10 || exit 60
+check-cwd --arguments "$1" "$2" "$3" "${010}" "$10"
+shift 7
+shift 4
+test "$?" -eq 1 || exit 61
+shift 0
+check-cwd --arguments "$#" "$@"
+set -- ' a b ' '' tail
+check-cwd --arguments pre"$@"post "$*"
+check-cwd --arguments $@
+set -- "$@"
+if :; then shift 3; test "$#" -eq 0 && pwd; fi | cat
+check-cwd --arguments "$#" "$1"
+set --
+check-cwd --arguments "$@" "$*" '' pre"$@"post
+set -- 'a*'
+case abc in "$1") missing;; $1) pwd;; esac
+sh -c -- 'check-cwd --arguments "$0" "$#" "$@"' label red ''
+sh -c 'check-cwd --arguments "$0"' ''
+sh -s -- 'stdin argument' '' </parameter-stdin
+test "$$" -gt 0 && pwd >"/tmp/$$"
+if :; then test -s "/tmp/$$" && pwd; fi | cat
+set -C new value
+check-cwd --arguments "$-" "$@"
+"""
+            stdin_script = b'check-cwd --arguments "$0" "$#" "$@"\n'
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
-                                            "loops": loops, "patterns": patterns},
+                                            "loops": loops, "patterns": patterns, "parameters": parameters,
+                                            "parameter-stdin": stdin_script},
                  links=(("sample-link", "sample"), ("dangling", "missing")), private=b"secret")
             events = temp / "uart.events"
             commands = b"sh /predicates\nexit\n"
@@ -405,4 +433,16 @@ case a in a) if :; then while :; do case b in b) cat /sample | wc -c;; esac; bre
             for image in shell_images:
                 expect(run(image, volume, 90_000_000, "--events", events), expected)
             print("POSIX case passed with quoted patterns, status, fall-through, nesting and pipelines")
+            invocation = b"sh /parameters first '' 'two words' four five six seven eight nine ten\n"
+            commands = invocation + b"exit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ " + invocation
+                        + b"[first]\n[]\n[two words]\n[ten]\n[first0]\n"
+                        + b"shift: 4: invalid shift count\n[3]\n[eight]\n[nine]\n[ten]\n"
+                        + b"[pre a b ]\n[]\n[tailpost]\n[ a b   tail]\n[a]\n[b]\n[tail]\n"
+                        + b"/\n[3]\n[ a b ]\n[]\n[]\n[prepost]\n/\n"
+                        + b"[label]\n[2]\n[red]\n[]\n[]\n[sh]\n[2]\n[stdin argument]\n[]\n/\n[C]\n[new]\n[value]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 140_000_000, "--events", events), expected)
+            print("POSIX positional parameters passed in script, command string, stdin, exec and subshell")
         print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

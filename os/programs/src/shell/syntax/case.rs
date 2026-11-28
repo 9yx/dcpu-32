@@ -1,7 +1,7 @@
 //! Syntax and lazy arm selection for the case compound command.
 use super::{
     conditional::{Keyword, ListEnd, Lists},
-    skip_layout, word_break, Error, Lexer, MAX_LINE,
+    skip_layout, word_break, Error, Expansion, Lexer, MAX_LINE,
 };
 #[cfg(any(target_arch = "dcpu32", test))]
 use super::pattern;
@@ -79,17 +79,17 @@ impl<'a> CaseArms<'a> {
     #[cfg(any(target_arch = "dcpu32", test))]
     #[inline(never)]
     pub(in crate::shell) fn select(
-        &mut self, status: u8, last_background: Option<i32>,
+        &mut self, expansion: Expansion<'_>,
     ) -> Result<Option<CaseArm<'a>>, Error> {
         let mut subject = [0; MAX_LINE];
-        let (_, length) = decode(self.subject, 0, status, last_background, &mut subject, None)?;
+        let (_, length) = decode(self.subject, 0, expansion, &mut subject, None)?;
         let mut bytes = [0; MAX_LINE];
         let mut quoted = [0; MAX_LINE.div_ceil(8)];
         while let Some(arm) = self.next()? {
             let mut at = 0;
             while at < arm.patterns.len() {
                 quoted.fill(0);
-                let (end, used) = decode(arm.patterns, at, status, last_background, &mut bytes, Some(&mut quoted))?;
+                let (end, used) = decode(arm.patterns, at, expansion, &mut bytes, Some(&mut quoted))?;
                 if pattern::Pattern::new(&bytes[..used], &quoted).matches(&subject[..length]) {
                     return Ok(Some(arm));
                 }
@@ -107,17 +107,17 @@ impl<'a> CaseArms<'a> {
 #[inline(never)]
 fn scan_word(line: &[u8], at: usize) -> Result<usize, Error> {
     let mut bytes = [0; MAX_LINE];
-    decode(line, at, 0, Some(1), &mut bytes, None).map(|(end, _)| end)
+    decode(line, at, Expansion::syntax(), &mut bytes, None).map(|(end, _)| end)
 }
 
 fn decode(
-    line: &[u8], at: usize, status: u8, last_background: Option<i32>,
+    line: &[u8], at: usize, expansion: Expansion<'_>,
     output: &mut [u8], quoted: Option<&mut [u8]>,
 ) -> Result<(usize, usize), Error> {
     if line.get(at).is_none_or(|&byte| word_break(byte) || matches!(byte, b'(' | b')' | b'#')) {
         return Err(Error::Syntax);
     }
-    let mut lexer = Lexer { line, at, used: 0, status, last_background };
-    lexer.word::<true>(output, quoted)?;
+    let mut lexer = Lexer { line, at, used: 0, expansion };
+    lexer.word::<true>(output, quoted, None)?;
     Ok((lexer.at, lexer.used))
 }

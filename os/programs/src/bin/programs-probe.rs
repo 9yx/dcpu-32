@@ -15,6 +15,14 @@ fn run(start: &Startup<'_>) -> i32 {
         let _ = execve(b"/bin/test", &[b"test", b"-r", b"/private"], &[]);
         return 126;
     }
+    if option == Some(b"--arguments") {
+        for arg in start.operands().skip(1) {
+            write_all(1, b"[").unwrap();
+            write_all(1, arg).unwrap();
+            write_all(1, b"]\n").unwrap();
+        }
+        return 0;
+    }
     if option == Some(b"--cwd-environment") {
         for entry in start.environment() {
             if entry.starts_with(b"PWD=") || entry.starts_with(b"OLDPWD=") {

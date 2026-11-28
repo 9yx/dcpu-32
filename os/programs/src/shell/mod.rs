@@ -1,3 +1,4 @@
+mod parameters;
 mod syntax;
 pub use syntax::{Error, Pipeline, RedirectKind, Redirection, MAX_LINE};
 

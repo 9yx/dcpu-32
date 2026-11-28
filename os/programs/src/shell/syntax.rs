@@ -1,5 +1,6 @@
 //! The shell parser is independent of process and file descriptor operations.
 mod case;
+use super::parameters::Expansion;
 mod conditional;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod pattern;
@@ -222,14 +223,14 @@ impl Pipeline {
         line: &[u8], status: u8, last_background: Option<i32>,
     ) -> Result<Self, Error> {
         let mut pipeline = Self::empty();
-        pipeline.load_single(line, status, last_background)?;
+        pipeline.load_single(line, Expansion::new(status, last_background))?;
         Ok(pipeline)
     }
 
     pub(super) fn load_single(
-        &mut self, line: &[u8], status: u8, last_background: Option<i32>,
+        &mut self, line: &[u8], expansion: Expansion<'_>,
     ) -> Result<(), Error> {
-        let boundary = self.load_prefix(line, status, last_background).map_err(|error| {
+        let boundary = self.load_prefix(line, expansion).map_err(|error| {
             match error {
                 Error::Incomplete | Error::EscapedNewline => Error::Syntax,
                 error => error,
@@ -247,30 +248,30 @@ impl Pipeline {
         line: &[u8], status: u8, last_background: Option<i32>,
     ) -> Result<(Self, Boundary), Error> {
         let mut pipeline = Self::empty();
-        let boundary = pipeline.load_prefix(line, status, last_background)?;
+        let boundary = pipeline.load_prefix(line, Expansion::new(status, last_background))?;
         Ok((pipeline, boundary))
     }
 
     pub(super) fn load_prefix(
-        &mut self, line: &[u8], status: u8, last_background: Option<i32>,
+        &mut self, line: &[u8], expansion: Expansion<'_>,
     ) -> Result<Boundary, Error> {
-        self.parse_prefix_depth(line, status, last_background, 0)
+        self.parse_prefix_depth(line, expansion, 0)
     }
 
     #[inline(never)]
     fn validated_boundary(line: &[u8], depth: u8) -> Result<Boundary, Error> {
-        Self::empty().parse_prefix_depth(line, 0, Some(1), depth)
+        Self::empty().parse_prefix_depth(line, Expansion::syntax(), depth)
     }
 
     #[inline(never)]
     fn parse_prefix_depth(
-        &mut self, line: &[u8], status: u8, last_background: Option<i32>, depth: u8,
+        &mut self, line: &[u8], expansion: Expansion<'_>, depth: u8,
     ) -> Result<Boundary, Error> {
         if line.len() > MAX_LINE {
             return Err(Error::Limit);
         }
         self.len = 0;
-        let mut lexer = Lexer { line, at: 0, used: 0, status, last_background };
+        let mut lexer = Lexer { line, at: 0, used: 0, expansion };
         let mut args = 0;
         let mut stage = Stage::EMPTY;
         let mut present = false;
@@ -298,20 +299,20 @@ impl Pipeline {
                 // A nested compound command can end just before its parent's reserved word.
                 Token::Boundary(Link::End, lexer.at)
             } else {
-                lexer.next(&mut self.text, true)?
+                lexer.next(&mut self.text, Some(&mut self.words[args..]))?
             };
             match token {
-                Token::Word(_) | Token::Absent if compound => return Err(Error::Syntax),
-                Token::Word(word) => {
-                    *self.words.get_mut(args).ok_or(Error::Limit)? = word;
-                    args += 1;
+                Token::Words(_) | Token::Absent if compound => return Err(Error::Syntax),
+                Token::Word(_) => unreachable!(),
+                Token::Words(count) => {
+                    args += count;
                     stage.end = args;
                     present = true;
                 }
                 Token::Absent => present = true,
                 Token::Redirect { fd, kind } => {
                     lexer.at = skip_layout(line, lexer.at, false);
-                    let Token::Word(operand) = lexer.next(&mut self.text, false)? else {
+                    let Token::Word(operand) = lexer.next(&mut self.text, None)? else {
                         return Err(Error::Syntax);
                     };
                     *self.redirects.get_mut(stage.end_redirect).ok_or(Error::Limit)? =
@@ -406,6 +407,7 @@ pub(super) fn descriptor_number(word: &[u8]) -> Option<i32> {
 
 enum Token {
     Word(Word),
+    Words(usize),
     Absent,
     Pipe,
     Boundary(Link, usize),
@@ -416,8 +418,38 @@ struct Lexer<'a> {
     line: &'a [u8],
     at: usize,
     used: usize,
-    status: u8,
-    last_background: Option<i32>,
+    expansion: Expansion<'a>,
+}
+
+struct Fields<'a> {
+    arguments: Option<&'a mut [Word]>,
+    count: usize,
+    start: usize,
+    keep_empty: bool,
+}
+
+impl Fields<'_> {
+    fn flush(&mut self, end: usize) -> Result<(), Error> {
+        if self.keep_empty || end != self.start {
+            let args = self.arguments.as_deref_mut().unwrap();
+            *args.get_mut(self.count).ok_or(Error::Limit)? = Word { start: self.start, end };
+            self.count += 1;
+        }
+        self.start = end;
+        self.keep_empty = false;
+        Ok(())
+    }
+
+    fn finish(mut self, end: usize) -> Result<Token, Error> {
+        if self.arguments.is_some() {
+            self.flush(end)?;
+            Ok(if self.count == 0 { Token::Absent } else { Token::Words(self.count) })
+        } else if end != self.start || self.keep_empty {
+            Ok(Token::Word(Word { start: self.start, end }))
+        } else {
+            Ok(Token::Absent)
+        }
+    }
 }
 
 fn word_break(byte: u8) -> bool {
@@ -441,9 +473,9 @@ fn comment_end(line: &[u8], at: usize) -> usize {
 }
 
 impl Lexer<'_> {
-    fn next(&mut self, data: &mut [u8], allow_fd_prefix: bool) -> Result<Token, Error> {
+    fn next(&mut self, data: &mut [u8], arguments: Option<&mut [Word]>) -> Result<Token, Error> {
         let mut fd = None;
-        if allow_fd_prefix {
+        if arguments.is_some() {
             let digits = self.line[self.at..].iter().take_while(|digit| digit.is_ascii_digit()).count();
             let end = self.at + digits;
             if digits != 0 && matches!(self.line.get(end), Some(b'<' | b'>')) {
@@ -482,15 +514,16 @@ impl Lexer<'_> {
             Some(operator @ (b'<' | b'>')) => return self.redirect(operator, fd),
             _ => (),
         }
-        self.word::<false>(data, None)
+        self.word::<false>(data, None, arguments)
     }
 
     fn word<const CASE: bool>(
-        &mut self, data: &mut [u8], mut quoted_bits: Option<&mut [u8]>,
+        &mut self, data: &mut [u8], mut quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
     ) -> Result<Token, Error> {
-        let start = self.used;
+        let mut fields = Fields { arguments, count: 0, start: self.used, keep_empty: false };
         let mut quote = 0;
-        let mut quoted = false;
+        let mut quote_empty_at = false;
+        let mut quote_content = false;
         while let Some(byte) = self.peek() {
             if byte == 0 {
                 return Err(Error::Syntax);
@@ -504,9 +537,15 @@ impl Lexer<'_> {
             match byte {
                 b'\'' | b'"' if quote == 0 => {
                     quote = byte;
-                    quoted = true;
+                    quote_empty_at = false;
+                    quote_content = false;
                 }
-                b'\'' | b'"' if quote == byte => quote = 0,
+                b'\'' | b'"' if quote == byte => {
+                    quote = 0;
+                    if !quote_empty_at || quote_content {
+                        fields.keep_empty = true;
+                    }
+                }
                 b'\\' if quote != b'\'' => {
                     let escaped = self.peek().ok_or(Error::EscapedNewline)?;
                     if escaped == b'\n' {
@@ -521,15 +560,10 @@ impl Lexer<'_> {
                     }
                 }
                 b'$' if quote != b'\'' => {
-                    if self.line[self.at..] == *b"\\" {
-                        return Err(Error::EscapedNewline);
-                    }
-                    let parameter = self.peek();
-                    self.at += 1;
-                    match parameter {
-                        Some(b'?') => self.expand_status(data)?,
-                        Some(b'!') => self.expand_background(data)?,
-                        _ => return Err(Error::Unsupported),
+                    let empty_at = self.parameter(data, &mut fields, quote != 0)?;
+                    if quote != 0 {
+                        quote_empty_at |= empty_at;
+                        quote_content |= !empty_at;
                     }
                 }
                 b'`' if quote != b'\'' => return Err(Error::Unsupported),
@@ -540,6 +574,9 @@ impl Lexer<'_> {
                     None | Some(b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>'))
                     && self.line.get(self.at..) != Some(b"\\".as_slice()) => return Err(Error::Unsupported),
                 _ => self.push(data, byte)?,
+            }
+            if quote != 0 && self.used != first_output {
+                quote_content = true;
             }
             if literal {
                 if let Some(bits) = quoted_bits.as_deref_mut() {
@@ -552,10 +589,7 @@ impl Lexer<'_> {
         if quote != 0 {
             return Err(Error::Incomplete);
         }
-        if self.used == start && !quoted {
-            return Ok(Token::Absent);
-        }
-        Ok(Token::Word(Word { start, end: self.used }))
+        fields.finish(self.used)
     }
 
     fn redirect(&mut self, operator: u8, fd: Option<i32>) -> Result<Token, Error> {
@@ -588,16 +622,105 @@ impl Lexer<'_> {
         Ok(())
     }
 
-    fn expand_background(&mut self, data: &mut [u8]) -> Result<(), Error> {
-        let Some(pid) = self.last_background else { return Ok(()); };
-        let mut pid = pid as u32;
+    // Returns true when a double-quoted @ expands to no fields.
+    fn parameter(
+        &mut self, data: &mut [u8], fields: &mut Fields<'_>, quoted: bool,
+    ) -> Result<bool, Error> {
+        if self.line[self.at..] == *b"\\" {
+            return Err(Error::EscapedNewline);
+        }
+        let parameter = match self.peek() {
+            Some(b'{') => {
+                let start = self.at + 1;
+                let tail = &self.line[start..];
+                let end = start + tail.iter().position(|&byte| byte == b'}').ok_or(Error::Incomplete)?;
+                self.at = end + 1;
+                &self.line[start..end]
+            }
+            Some(b'0'..=b'9' | b'?' | b'!' | b'@' | b'*' | b'#' | b'$' | b'-') => {
+                let start = self.at;
+                self.at += 1;
+                &self.line[start..self.at]
+            }
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'(') => return Err(Error::Unsupported),
+            _ => {
+                self.push(data, b'$')?;
+                return Ok(false);
+            }
+        };
+        let expansion = self.expansion;
+        match parameter {
+            b"?" => self.number(data, u32::from(expansion.status))?,
+            b"!" => {
+                if let Some(pid) = expansion.last_background {
+                    self.number(data, pid as u32)?;
+                }
+            }
+            b"$" => self.number(data, expansion.pid)?,
+            b"#" => self.number(data, expansion.values.len() as u32)?,
+            b"-" => {
+                if expansion.noclobber {
+                    self.push(data, b'C')?;
+                }
+                if expansion.interactive {
+                    self.push(data, b'i')?;
+                }
+            }
+            b"@" | b"*" => {
+                let separate = fields.arguments.is_some() && (!quoted || parameter == b"@");
+                if separate && expansion.values.len() == 0 {
+                    return Ok(true);
+                }
+                for index in 0..expansion.values.len() {
+                    if index != 0 {
+                        if separate {
+                            fields.flush(self.used)?;
+                        } else {
+                            self.push(data, b' ')?;
+                        }
+                    }
+                    let word = expansion.values.get(index).unwrap();
+                    self.value(data, fields, word, !quoted && separate)?;
+                    if quoted && separate {
+                        fields.keep_empty = true;
+                    }
+                }
+            }
+            [] => return Err(Error::Syntax),
+            digits if digits.iter().all(u8::is_ascii_digit) => {
+                let index = digits.iter().fold(0usize, |value, &digit| {
+                    value.saturating_mul(10).saturating_add(usize::from(digit - b'0'))
+                });
+                if let Some(value) = expansion.positional(index) {
+                    self.value(data, fields, value, !quoted && fields.arguments.is_some())?;
+                }
+            }
+            _ => return Err(Error::Unsupported),
+        }
+        Ok(false)
+    }
+
+    fn value(
+        &mut self, data: &mut [u8], fields: &mut Fields<'_>, value: &[u8], split: bool,
+    ) -> Result<(), Error> {
+        for &byte in value {
+            if split && matches!(byte, b' ' | b'\t' | b'\n') {
+                fields.flush(self.used)?;
+            } else {
+                self.push(data, byte)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn number(&mut self, data: &mut [u8], mut value: u32) -> Result<(), Error> {
         let mut digits = [0; 10];
         let mut start = digits.len();
         loop {
             start -= 1;
-            digits[start] = b'0' + (pid % 10) as u8;
-            pid /= 10;
-            if pid == 0 {
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
                 break;
             }
         }
@@ -605,16 +728,6 @@ impl Lexer<'_> {
             self.push(data, digit)?;
         }
         Ok(())
-    }
-
-    fn expand_status(&mut self, data: &mut [u8]) -> Result<(), Error> {
-        if self.status >= 100 {
-            self.push(data, b'0' + self.status / 100)?;
-        }
-        if self.status >= 10 {
-            self.push(data, b'0' + self.status / 10 % 10)?;
-        }
-        self.push(data, b'0' + self.status % 10)
     }
 }
 
@@ -775,7 +888,7 @@ mod tests {
         let pipeline = Pipeline::parse(source, 0).unwrap();
         let Compound::Case(mut case) = Compound::parse(pipeline.compound(0, source).unwrap()).unwrap()
             else { panic!("expected case stage"); };
-        let arm = case.select(0, None).unwrap().unwrap();
+        let arm = case.select(Expansion::new(0, None)).unwrap().unwrap();
         assert_eq!(arm.body.trim_ascii(), b"pwd");
         assert!(arm.fall_through);
         let arm = case.next().unwrap().unwrap();
@@ -788,6 +901,25 @@ mod tests {
         assert_eq!(parse_list(b"case x in x|\ny) :;; esac").err(), Some(Error::Syntax));
         assert_eq!(parse_list(b"case x in x) : && ;; esac").err(), Some(Error::Syntax));
         assert_eq!(parse_list(b"pwd;;").err(), Some(Error::Syntax));
+    }
+
+    #[test]
+    fn positional_expansion_preserves_quoted_fields_and_splits_default_ifs() {
+        use super::super::parameters::Values;
+        let values: &[&[u8]] = &[b"", b"a b", b"c", b""];
+        let context = Expansion { values: Values::Initial(values), ..Expansion::new(0, None) };
+        let mut pipeline = Pipeline::empty();
+        pipeline.load_single(br#"prog pre"$@"post "$*" $@ "${02}" $31"#, context).unwrap();
+        assert!(pipeline.args(0).eq([
+            b"prog".as_slice(), b"pre", b"a b", b"c", b"post", b" a b c ", b"a", b"b", b"c", b"a b", b"c1",
+        ]));
+        pipeline.load_single(br#"prog "$@" ""$@ pre"${@}"post "$*" "$9" $9"#, Expansion::new(0, None)).unwrap();
+        assert!(pipeline.args(0).eq([b"prog".as_slice(), b"", b"prepost", b"", b""]));
+        pipeline.load_single(br#"prog ${#} "$-" "$$" "$1" >"$2""#,
+            Expansion { noclobber: true, interactive: true, pid: 75, ..context }).unwrap();
+        assert!(pipeline.args(0).eq([b"prog".as_slice(), b"4", b"Ci", b"75", b""]));
+        assert_eq!(pipeline.input(0), None);
+        assert_eq!(pipeline.redirections(0).next().unwrap().operand, b"a b");
     }
 
     #[test]

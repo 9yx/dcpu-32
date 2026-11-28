@@ -26,8 +26,8 @@ impl<'a> Startup<'a> {
         Some(Self { args: Some(args), env })
     }
 
-    pub fn name(&self) -> &'a [u8] {
-        self.args.iter().flat_map(Args::iter).next().unwrap_or(b"")
+    pub fn name(&self) -> Option<&'a [u8]> {
+        self.args.as_ref()?.get(0)
     }
 
     pub fn operands(&self) -> impl Iterator<Item = &'a [u8]> + '_ {

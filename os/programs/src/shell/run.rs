@@ -3,12 +3,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use super::directory::{self, Directories};
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
+use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, SavedDescriptors};
 use super::{syntax::{CaseArms, CommandList, Compound, Link, LoopLists, MAX_ARGS, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
-    close, dup2, execve, exit, fcntl, fork, open, pipe, read, tcgetattr, waitpid,
+    close, dup2, execve, exit, fcntl, fork, getpid, open, pipe, read, tcgetattr, waitpid,
     CWD_MAX, EACCES, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
 };
 
@@ -50,7 +51,42 @@ impl CommandInput<'_> {
     }
 }
 
+enum Invocation<'a> {
+    Script(&'a [u8]),
+    File(&'a [u8]),
+    Stdin(bool),
+}
+
 pub fn run(start: &Startup<'_>) -> i32 {
+    let mut args = start.operands().peekable();
+    let initial_name = start.name().unwrap_or(NAME);
+    let (invocation, name) = match args.next() {
+        Some(b"-c") => {
+            args.next_if_eq(&b"--".as_slice());
+            let Some(script) = args.next() else { return usage(); };
+            (Invocation::Script(script), args.next().unwrap_or(initial_name))
+        }
+        Some(b"-i") if args.peek().is_none() => (Invocation::Stdin(true), initial_name),
+        Some(b"-" | b"-s") => {
+            args.next_if_eq(&b"--".as_slice());
+            (Invocation::Stdin(false), initial_name)
+        }
+        Some(b"--") => match args.next() {
+            Some(file) => (Invocation::File(file), file),
+            None => (Invocation::Stdin(false), initial_name),
+        },
+        Some(option) if option.starts_with(b"-") => return usage(),
+        Some(file) => (Invocation::File(file), file),
+        None => (Invocation::Stdin(tcgetattr(0).is_ok() && tcgetattr(2).is_ok()), initial_name),
+    };
+    // The ELF process-entry ABI admits at most 128 argv entries.
+    let mut initial = [&[][..]; 128];
+    let mut count = 0;
+    for arg in args {
+        let Some(slot) = initial.get_mut(count) else { return usage(); };
+        *slot = arg;
+        count += 1;
+    }
     let mut env = [&b""[..]; 128];
     let mut len = 0;
     let mut path = None;
@@ -72,24 +108,15 @@ pub fn run(start: &Startup<'_>) -> i32 {
         last_background: None,
         job_subshell: false,
         loop_depth: 0,
+        name,
+        pid: getpid().unwrap_or(0) as u32,
+        interactive: matches!(invocation, Invocation::Stdin(true)),
+        parameters: Positionals::new(&initial[..count]),
     };
-    let mut args = start.operands();
-    let status = match args.next() {
-        Some(b"-c") => {
-            let Some(script) = args.next() else {
-                return usage();
-            };
-            shell.script(script)
-        }
-        Some(b"-i") if args.next().is_none() => shell.stream(0, true),
-        Some(b"-" | b"-s") => shell.stream(0, false),
-        Some(b"--") => match args.next() {
-            Some(file) => shell.file(file),
-            None => shell.stream(0, false),
-        },
-        Some(option) if option.starts_with(b"-") => return usage(),
-        Some(file) => shell.file(file),
-        None => shell.stream(0, tcgetattr(0).is_ok() && tcgetattr(2).is_ok()),
+    let status = match invocation {
+        Invocation::Script(script) => shell.script(script),
+        Invocation::File(file) => shell.file(file),
+        Invocation::Stdin(prompt) => shell.stream(0, prompt),
     };
     foreground::hang_up(&mut shell.jobs);
     i32::from(status)
@@ -102,7 +129,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-i|-s] | sh file | sh -c command");
+    diagnostic(NAME, b"", b"usage: sh [-i] | sh -s [args] | sh file [args] | sh -c command [name [args]]");
     2
 }
 
@@ -117,9 +144,21 @@ struct Shell<'a> {
     last_background: Option<i32>,
     job_subshell: bool,
     loop_depth: u8,
+    name: &'a [u8],
+    pid: u32,
+    interactive: bool,
+    parameters: Positionals<'a>,
 }
 
 impl Shell<'_> {
+    fn expansion(&self) -> Expansion<'_> {
+        Expansion {
+            status: self.status, last_background: self.last_background,
+            name: self.name, pid: self.pid, values: self.parameters.view(),
+            interactive: self.interactive, noclobber: self.noclobber, checking: false,
+        }
+    }
+
     fn file(&mut self, path: &[u8]) -> u8 {
         // Reserve the script fd above the descriptors visible to redirections.
         let source = open(path, O_RDONLY | O_CLOEXEC).and_then(|fd| {
@@ -249,7 +288,7 @@ impl Shell<'_> {
             foreground::refresh(&mut self.jobs);
         }
         let mut pipeline = Pipeline::empty();
-        let boundary = pipeline.load_prefix(line, self.status, self.last_background)?;
+        let boundary = pipeline.load_prefix(line, self.expansion())?;
         if boundary.ends_line(line) {
             return Ok(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
                 == Flow::Exit);
@@ -315,7 +354,7 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_case(&mut self, mut case: CaseArms<'_>, interactive: bool) -> Result<Flow, Error> {
-        let mut selected = case.select(self.status, self.last_background)?;
+        let mut selected = case.select(self.expansion())?;
         let mut result = 0;
         while let Some(arm) = selected {
             result = if arm.body.is_empty() {
@@ -393,7 +432,7 @@ impl Shell<'_> {
     #[inline(never)]
     fn run_clause(&mut self, command: &[u8], background: bool, interactive: bool) -> Result<Flow, Error> {
         let mut pipeline = Pipeline::empty();
-        pipeline.load_single(command, self.status, self.last_background)?;
+        pipeline.load_single(command, self.expansion())?;
         let flow = self.execute(&pipeline, command, background, interactive);
         if interactive && self.loop_depth != 0 && self.interrupted() {
             return Ok(Flow::NextLine);
@@ -475,6 +514,7 @@ impl Shell<'_> {
             b"exit" => exit_status(args, self.status),
             b"break" | b"continue" => return self.loop_control(name, args),
             b"set" => self.set_option(args),
+            b"shift" => self.shift(args),
             b"jobs" => foreground::list(&mut self.jobs, args),
             b"fg" => {
                 let (status, interrupted) = foreground::resume(&mut self.jobs, terminal, args);
@@ -510,20 +550,62 @@ impl Shell<'_> {
         }
     }
 
-    fn set_option<'a>(&mut self, mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
-        let setting = match args.next() {
-            Some(b"-C") => Some(true),
-            Some(b"+C") => Some(false),
-            Some(option @ (b"-o" | b"+o")) if args.next() == Some(b"noclobber") => Some(option == b"-o"),
-            _ => None,
+    fn set_option<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> u8 {
+        let mut args = args.peekable();
+        let mut noclobber = self.noclobber;
+        let mut applied_option = false;
+        let replace = loop {
+            match args.peek().copied() {
+                Some(b"--") => {
+                    args.next();
+                    break true;
+                }
+                Some(flag @ (b"-C" | b"+C")) => {
+                    args.next();
+                    noclobber = flag == b"-C";
+                }
+                Some(flag @ (b"-o" | b"+o")) => {
+                    args.next();
+                    if args.next() != Some(b"noclobber") {
+                        return self.set_usage();
+                    }
+                    noclobber = flag == b"-o";
+                }
+                Some(flag) if matches!(flag.first(), Some(b'-' | b'+')) => return self.set_usage(),
+                Some(_) => break true,
+                None if applied_option => break false,
+                None => return self.set_usage(),
+            }
+            applied_option = true;
         };
-        if let Some(value) = setting.filter(|_| args.next().is_none()) {
-            self.noclobber = value;
-            0
-        } else {
-            diagnostic(NAME, b"set", b"expected -C, +C, -o noclobber or +o noclobber");
-            2
+        if replace && !self.parameters.replace(args) {
+            diagnostic(NAME, b"set", b"too many positional parameter bytes or values");
+            return 2;
         }
+        self.noclobber = noclobber;
+        0
+    }
+
+    fn set_usage(&self) -> u8 {
+        diagnostic(NAME, b"set", b"expected positional parameters or a noclobber option");
+        2
+    }
+
+    fn shift<'a>(&mut self, mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
+        let argument = args.next().unwrap_or(b"1");
+        let count = argument.iter().try_fold(0usize, |value, &digit| {
+            if !digit.is_ascii_digit() {
+                return None;
+            }
+            value.checked_mul(10)?.checked_add(usize::from(digit - b'0'))
+        });
+        if !argument.is_empty() && args.next().is_none()
+            && count.is_some_and(|count| self.parameters.shift(count))
+        {
+            return 0;
+        }
+        diagnostic(b"shift", argument, b"invalid shift count");
+        1
     }
 
     fn launch(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool) -> (u8, bool) {
@@ -816,7 +898,7 @@ fn is_builtin(name: &[u8]) -> bool {
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {
-    matches!(name, b":" | b"exit" | b"set" | b"break" | b"continue")
+    matches!(name, b":" | b"exit" | b"set" | b"break" | b"continue" | b"shift")
 }
 
 fn exit_status<'a>(mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {
