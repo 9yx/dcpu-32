@@ -2,7 +2,7 @@
 use core::sync::atomic::Ordering;
 use dcpu32_user::{close, dup2, exit, fork, pipe, read, waitpid, EINTR};
 use dcpu32_user::signal::{sigaction, SigAction, SIGINT};
-use super::{Error, Jobs, Positionals, Shell, INTERRUPTED};
+use super::{Error, Jobs, Positionals, Shell, INTERRUPTED, MAX_SOURCED_EXECUTION_DEPTH};
 use crate::{io::diagnostic, shell::{jobs, parameters::{CaptureContext, CommandCapture}}};
 
 impl CommandCapture for Jobs {
@@ -10,6 +10,9 @@ impl CommandCapture for Jobs {
     fn run(&mut self, context: CaptureContext<'_, '_>, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error> {
         if source.is_empty() {
             return Ok((0, 0));
+        }
+        if context.source_depth != 0 && context.execution_depth >= MAX_SOURCED_EXECUTION_DEPTH {
+            return Err(Error::Limit);
         }
         let (reader, writer) = pipe().map_err(|_| Error::Capture)?;
         let child = match fork() {
@@ -75,6 +78,8 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         interactive: context.interactive,
         parameters: Positionals::inherited(context.values),
         command_depth: context.command_depth + 1,
+        source_depth: context.source_depth,
+        execution_depth: context.execution_depth + 1,
     };
     exit(i32::from(shell.script(source)))
 }

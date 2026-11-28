@@ -536,6 +536,51 @@ check-cwd --arguments "$DEFAULT" "$NEGATED" "$NEGATED_DEFAULT" "$VALUE" "$ASSIGN
 check-cwd --arguments "$ALL_OK" "$NEGATED_ALL_OK" "$RIGHTMOST" "$NEGATED_FAILURE" "$NEGATED_EXPANSION" "$INHERITED" "$AT_START"
 check-cwd --arguments "$STARTED" "$WAITED" "$WAITED_NEGATED" "$WAITED_CHAIN" "$DISABLED" "$OPTION"
 """
+            dot_main = br"""
+cd /tools
+set -- first 'two words'
+(exit 7)
+TAG=kept PATH=/bin:/wrong:/sources/ . profile >/tmp/dot-output </dot-input
+SOURCED=$?
+check-cwd --arguments "$SOURCED" "$TAG" "$DOT_VALUE" "$1" "$2"
+pwd
+cat /tmp/dot-output
+cat /dot-input
+(exit 4)
+. /dot-empty
+check-cwd --arguments "$?"
+(exit 6)
+. /dot-return
+check-cwd --arguments "$?"
+: | . /sources/isolated
+CAPTURE=$(. /sources/isolated)
+check-cwd --arguments "$DOT_VALUE" "$CAPTURE"
+"""
+            dot_profile = br"""
+check-cwd --arguments "$?" "$0" "$#" "$1" "$TAG"
+IFS= read -r VALUE
+. /sources/nested
+check-cwd --arguments "$?" "$VALUE" "$INNER"
+CAPTURED=$(return 31)
+check-cwd --arguments "$?" "$CAPTURED"
+cd /
+set -- 'changed arguments' "$2"
+export DOT_VALUE=changed
+if :; then { return 17; }; fi
+check-cwd --arguments unreachable
+"""
+            dot_errors = br"""
+sh -c 'PATH=/bin:/sources; cd /tools; . no-fallback; pwd'
+check-cwd --arguments "$?"
+sh -c '. /dot-bad; pwd'
+check-cwd --arguments "$?"
+sh -c '. /dot-exit; pwd'
+check-cwd --arguments "$?"
+sh -c '. /dot-depth; pwd'
+check-cwd --arguments "$?"
+. /dot-level-one
+check-cwd --arguments "$?"
+"""
             heredocs = br"""
 VALUE='two words'
 cat <<END
@@ -866,6 +911,21 @@ exit 0
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables, "substring": substring, "defaults": defaults,
                                             "pipeline-status": pipeline_status,
+                                            "dot-main": dot_main, "sources/profile": dot_profile,
+                                            "dot-errors": dot_errors,
+                                            "sources/nested": b"INNER=inside\nreturn 23\nexit 99\n",
+                                            "sources/isolated": b"DOT_VALUE=child\n: \n",
+                                            "dot-empty": b"# << comment\n\n",
+                                            "dot-return": b"return\nexit 99\n",
+                                            "dot-input": b"from stdin\n",
+                                            "dot-bad": b"if :\n",
+                                            "dot-exit": b"exit 19\n",
+                                            "dot-depth": b"{ { { { . /dot-depth; }; }; }; }\n",
+                                            "dot-level-one": b". /dot-level-two\n",
+                                            "dot-level-two": b". /dot-level-three\n",
+                                            "dot-level-three": b". /dot-level-four\n",
+                                            "dot-level-four": b"return 24\n",
+                                            "tools/no-fallback": b"pwd\n",
                                             "heredocs": heredocs, "missing-here": b"cat <<END\nmissing terminator\n",
                                             "command-substitutions": command_substitutions, "capture-error": capture_error,
                                             "capture-words": b"first word\nsecond\n\n", "capture-word": b"one\n",
@@ -878,7 +938,8 @@ exit 0
                                             "export-check": export_check, "for-cases": for_cases,
                                             "groups": groups, "read-cases": read_cases,
                                             "glob-cases": glob_cases, "touch-ops": touch_ops, "date-ops": date_ops} | read_data | glob_files,
-                 directories=(*glob_directories, "etc"), links=(("sample-link", "sample"), ("dangling", "missing"),
+                 directories=(*glob_directories, "etc", "sources", "wrong", "wrong/profile"),
+                 links=(("sample-link", "sample"), ("dangling", "missing"),
                                                      ("glob/broken-link", "missing"), ("glob/sym", "b"),
                                                      ("touch-link", "/tmp/reference"),
                                                      ("touch-dangling", "/tmp/dangling-touch-target")),
@@ -987,6 +1048,24 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 160_000_000, "--events", events), expected)
             print("POSIX pipeline status passed with negation, pipefail, wait and subshell inheritance")
+            commands = (b"sh /dot-main\nsh /dot-errors\n"
+                        b". -- /dot-bad\ncheck-cwd --arguments \"$?\"\n"
+                        b". /not-there\ncheck-cwd --arguments \"$?\"\nexit\n")
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /dot-main\n[17]\n[kept]\n[changed]\n[changed arguments]\n[two words]\n/\n"
+                        b"[7]\n[/dot-main]\n[2]\n[first]\n[kept]\n[23]\n[from stdin]\n[inside]\n"
+                        b"[31]\n[]\n"
+                        b"from stdin\n[0]\n[6]\n[changed]\n[]\n"
+                        b"$ sh /dot-errors\n.: no-fallback: cannot open source file\n[1]\n"
+                        b"sh: syntax error: unexpected end of input\n[2]\n[19]\n"
+                        b".: /dot-depth: source nesting limit exceeded\n[2]\n[24]\n"
+                        b"$ . -- /dot-bad\nsh: syntax error: unexpected end of input\n"
+                        b"$ check-cwd --arguments \"$?\"\n[2]\n"
+                        b"$ . /not-there\n.: /not-there: cannot open source file\n"
+                        b"$ check-cwd --arguments \"$?\"\n[1]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 130_000_000, "--events", events), expected)
+            print("POSIX dot and return passed with PATH search, shared state, redirections and nested sources")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

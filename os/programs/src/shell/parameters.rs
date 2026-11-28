@@ -53,6 +53,8 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub pipefail: bool,
     pub variables: &'a mut Bindings<'env>,
     pub command_depth: u8,
+    pub source_depth: u8,
+    pub execution_depth: u8,
 }
 
 pub(super) trait CommandCapture {
@@ -77,6 +79,8 @@ pub(super) struct Expansion<'a> {
     pub capture_status: Option<u8>,
     pub here: Option<Here<'a>>,
     pub command_depth: u8,
+    pub source_depth: u8,
+    pub execution_depth: u8,
 }
 
 impl<'a> Expansion<'a> {
@@ -85,7 +89,7 @@ impl<'a> Expansion<'a> {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, checking: false,
             variables: Bindings::Read(View::EMPTY), parameter_error: None, user_home: None,
-            capture: None, capture_status: None, command_depth: 0, here: None,
+            capture: None, capture_status: None, command_depth: 0, source_depth: 0, execution_depth: 0, here: None,
         }
     }
 
@@ -104,7 +108,8 @@ impl<'a> Expansion<'a> {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.values,
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, pipefail: self.pipefail,
-            variables: &mut self.variables, command_depth: self.command_depth,
+            variables: &mut self.variables, command_depth: self.command_depth, source_depth: self.source_depth,
+            execution_depth: self.execution_depth,
         };
         capture.run(context, source, output)
     }

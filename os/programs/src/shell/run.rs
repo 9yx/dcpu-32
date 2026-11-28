@@ -1,5 +1,6 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
 mod substitution;
+mod source;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{accounts, directory, pathname};
 use super::foreground::{self, Launch, Terminal};
@@ -11,13 +12,15 @@ use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems,
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
-    close, dup2, execvp, exit, fcntl, fork, getcwd, getpid, open, pipe, tcgetattr, waitpid,
-    CWD_MAX, EINTR, ENOENT, ENOTDIR, F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY,
+    close, dup2, execvp, exit, fork, getcwd, getpid, pipe, tcgetattr, waitpid,
+    CWD_MAX, EINTR, ENOENT, ENOTDIR,
 };
 
 const MAX_ENTRY_ARGS: usize = 128;
 const DEFAULT_PATH: &[u8] = b"PATH=/bin";
 const NAME: &[u8] = b"sh";
+// A sourced input can reopen grammar nesting inside a live compound frame.
+const MAX_SOURCED_EXECUTION_DEPTH: u8 = MAX_COMPOUND_DEPTH + 1;
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 struct ShellStorage {
@@ -44,9 +47,11 @@ enum Work<'a> {
 
 #[derive(PartialEq, Eq)]
 enum Flow {
+    Empty,
     Continue,
     NextLine,
     Exit,
+    Return,
     Break(u8),
     Repeat(u8),
 }
@@ -66,6 +71,7 @@ impl Flow {
 enum CommandInput<'a> {
     Bytes(core::slice::Iter<'a, u8>),
     Descriptor(i32),
+    File(source::FileInput),
 }
 
 impl CommandInput<'_> {
@@ -73,6 +79,7 @@ impl CommandInput<'_> {
         match self {
             Self::Bytes(bytes) => Ok(bytes.next().copied()),
             Self::Descriptor(fd) => read_byte(*fd),
+            Self::File(file) => file.byte(),
         }
     }
 }
@@ -163,6 +170,8 @@ pub fn run(start: &Startup<'_>) -> i32 {
         interactive: matches!(invocation, Invocation::Stdin(true)),
         parameters: Positionals::new(&initial[..count]),
         command_depth: 0,
+        source_depth: 0,
+        execution_depth: 0,
     };
     let status = match invocation {
         Invocation::Script(script) => shell.script(script),
@@ -200,6 +209,8 @@ struct Shell<'a> {
     interactive: bool,
     parameters: Positionals<'a>,
     command_depth: u8,
+    source_depth: u8,
+    execution_depth: u8,
 }
 
 impl Shell<'_> {
@@ -219,34 +230,26 @@ impl Shell<'_> {
             user_home: Some(if evaluate { accounts::home } else { |_, _| Err(Error::Parameter) }),
             capture: if evaluate { Some(self.jobs) } else { None }, capture_status: None,
             command_depth: self.command_depth, here,
+            source_depth: self.source_depth,
+            execution_depth: self.execution_depth,
         }
     }
 
     fn file(&mut self, path: &[u8]) -> u8 {
-        // Reserve the script fd above the descriptors visible to redirections.
-        let source = open(path, O_RDONLY | O_CLOEXEC).and_then(|fd| {
-            if fd >= REDIRECT_FDS as i32 {
-                return Ok(fd);
-            }
-            let script = fcntl(fd, F_DUPFD_CLOEXEC, REDIRECT_FDS as u32);
-            let _ = close(fd);
-            script
-        });
-        match source {
-            Ok(fd) => {
-                let status = self.stream(fd, false);
-                let _ = close(fd);
-                status
-            }
+        match source::open_script(path) {
+            Ok(input) => self.read_commands(CommandInput::File(input), false, false),
             Err(_) => {
                 diagnostic(NAME, path, b"cannot open script");
-                127
+                self.status = 127;
+                Flow::Exit
             }
-        }
+        };
+        self.status
     }
 
     fn script(&mut self, script: &[u8]) -> u8 {
-        self.read_commands(CommandInput::Bytes(script.iter()), false)
+        self.read_commands(CommandInput::Bytes(script.iter()), false, false);
+        self.status
     }
 
     fn stream(&mut self, fd: i32, prompt: bool) -> u8 {
@@ -262,12 +265,14 @@ impl Shell<'_> {
                 return 1;
             }
         }
-        self.read_commands(CommandInput::Descriptor(fd), prompt)
+        self.read_commands(CommandInput::Descriptor(fd), prompt, prompt);
+        self.status
     }
 
     #[inline(never)]
-    fn read_commands(&mut self, mut input: CommandInput<'_>, prompt: bool) -> u8 {
+    fn read_commands(&mut self, mut input: CommandInput<'_>, prompt: bool, interactive: bool) -> Flow {
         let mut command_line = [0; MAX_LINE];
+        let mut executed = false;
         'command: loop {
             if prompt {
                 INTERRUPTED.store(false, Ordering::Relaxed);
@@ -294,24 +299,31 @@ impl Shell<'_> {
                             let _ = write_all(2, b"\n");
                             continue 'command;
                         }
+                        Err(EINTR) if interactive && self.interrupted() => return Flow::NextLine,
                         Err(_) => {
                             diagnostic(NAME, b"", b"cannot read commands");
-                            return 1;
+                            self.status = 1;
+                            return if interactive && !prompt { Flow::Continue } else { Flow::Exit };
                         }
                     }
                 };
-                if prompt && self.interrupted() {
+                if interactive && self.interrupted() {
                     let _ = write_all(2, b"\n");
+                    if !prompt {
+                        return Flow::NextLine;
+                    }
                     continue 'command;
                 }
                 let result = if overflow {
                     Err(Error::Limit)
                 } else {
-                    self.line(&command_line[..used], prompt)
+                    self.line(&command_line[..used], interactive)
                 };
                 match result {
-                    Ok(true) => break 'command,
-                    Ok(false) => (),
+                    Ok(Flow::Empty) => (),
+                    Ok(Flow::Continue) => executed = true,
+                    Ok(Flow::NextLine) if prompt => (),
+                    Ok(flow) => return flow,
                     Err(Error::EscapedNewline) if !eof => {
                         used -= 1;
                         if prompt {
@@ -329,23 +341,24 @@ impl Shell<'_> {
                     }
                     Err(error) => {
                         let error = if error == Error::Incomplete && !eof { Error::Limit } else { error };
-                        if self.parse_error(error, prompt) {
-                            break 'command;
+                        if self.parse_error(error, interactive) {
+                            return Flow::Exit;
+                        }
+                        if !prompt {
+                            return Flow::Continue;
                         }
                     }
                 }
                 if eof {
-                    break 'command;
+                    return if executed { Flow::Continue } else { Flow::Empty };
                 }
                 break;
             }
         }
-        self.status
     }
 
-    // True means the shell itself should exit.
-    fn line(&mut self, line: &[u8], interactive: bool) -> Result<bool, Error> {
-        if !interactive {
+    fn line(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
+        if !interactive || self.source_depth != 0 {
             foreground::refresh(&mut self.jobs);
         }
         if line.windows(2).any(|pair| pair == b"<<") {
@@ -354,29 +367,38 @@ impl Shell<'_> {
         if let Some(done) = self.single_line(line, interactive)? {
             return Ok(done);
         }
-        CommandList::new(line, None).validate()?;
-        self.run_list(line, interactive, None).map(|flow| flow == Flow::Exit)
+        self.run_input_list(line, interactive, None)
     }
 
     #[inline(never)]
-    fn line_with_documents(&mut self, line: &[u8], interactive: bool) -> Result<bool, Error> {
+    fn line_with_documents(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
         let documents = Documents::new(line);
         let here = Some(documents.root());
-        CommandList::new(line, here).validate()?;
-        self.run_list(line, interactive, here).map(|flow| flow == Flow::Exit)
+        self.run_input_list(line, interactive, here)
+    }
+
+    fn run_input_list(&mut self, line: &[u8], interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
+        let mut list = CommandList::new(line, here);
+        if list.next()?.is_none() {
+            return Ok(Flow::Empty);
+        }
+        list.validate()?;
+        self.run_list(line, interactive, here)
     }
 
     // Release the preview pipeline before evaluating any selected clauses.
     #[inline(never)]
-    fn single_line(&mut self, line: &[u8], interactive: bool) -> Result<Option<bool>, Error> {
+    fn single_line(&mut self, line: &[u8], interactive: bool) -> Result<Option<Flow>, Error> {
         let mut pipeline = Pipeline::empty();
         match pipeline.load_prefix(line, &mut self.expansion(false, None, None)) {
             Ok(boundary) if boundary.ends_line(line, None)? => {
+                if pipeline.is_empty() {
+                    return Ok(Some(Flow::Empty));
+                }
                 if !self.noglob {
                     pipeline.expand_paths(pathname::lookup)?;
                 }
-                Ok(Some(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive, None)
-                    == Flow::Exit))
+                Ok(Some(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive, None)))
             }
             // Find the execution scope before performing expansion effects.
             Ok(_) | Err(Error::Parameter) => Ok(None),
@@ -412,6 +434,16 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_compound(&mut self, source: &[u8], interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
+        if self.source_depth != 0 && self.execution_depth >= MAX_SOURCED_EXECUTION_DEPTH {
+            return Err(Error::Limit);
+        }
+        self.execution_depth += 1;
+        let result = self.run_compound_body(source, interactive, here);
+        self.execution_depth -= 1;
+        result
+    }
+
+    fn run_compound_body(&mut self, source: &[u8], interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
         let mut branches = match Compound::parse(source, here)? {
             Compound::If(branches) => branches,
             Compound::Loop(lists) => {
@@ -645,7 +677,7 @@ impl Shell<'_> {
                         } else {
                             self.assign(assignments, false, here).map(|capture_status| {
                                 if let Some(name) = builtin {
-                                    self.builtin(name, args, terminal, None)
+                                    self.builtin(name, args, terminal, None, interactive)
                                 } else {
                                     self.status = capture_status.or(document_status).or(pipeline.capture_status(0)).unwrap_or(0);
                                     Flow::Continue
@@ -695,11 +727,14 @@ impl Shell<'_> {
         args: impl Iterator<Item = &'a [u8]>,
         terminal: Option<Terminal>,
         temporary: Option<&Edits>,
+        interactive: bool,
     ) -> Flow {
         self.status = match name {
             b"cd" => directory::cd(args, &mut self.variables, temporary),
             b"pwd" => directory::pwd(args),
             b":" => 0,
+            b"." => return self.dot(args, terminal, interactive),
+            b"return" => return self.return_from_source(args, interactive),
             b"read" => {
                 let status = super::read::run(args, &mut self.variables, temporary, self.interactive);
                 if status == 128 + SIGINT as u8 && self.interrupted() {
@@ -708,7 +743,7 @@ impl Shell<'_> {
                 status
             }
             b"test" | b"[" => crate::test_command::run(name, args),
-            b"exit" => exit_status(args, self.status),
+            b"exit" => exit_status(b"exit", args, self.status),
             b"break" | b"continue" => return self.loop_control(name, args),
             b"set" => self.set_option(args),
             b"shift" => self.shift(args),
@@ -781,7 +816,7 @@ impl Shell<'_> {
                 return Err(Error::Limit);
             }
         }
-        Ok(self.builtin(name, args, terminal, Some(&edits)))
+        Ok(self.builtin(name, args, terminal, Some(&edits), self.interactive))
     }
 
     fn export<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> u8 {
@@ -1140,11 +1175,13 @@ impl Shell<'_> {
             exit(i32::from(capture_status.or(document_status).or(pipeline.capture_status(stage)).unwrap_or(0)));
         };
         if is_builtin(command) {
-            if matches!(command, b"jobs" | b"wait") {
+            if command == b"." {
+                self.enter_job_subshell();
+            } else if matches!(command, b"jobs" | b"wait") {
                 self.jobs.clear();
             }
             self.loop_depth = 0;
-            self.builtin(command, args, None, None);
+            self.builtin(command, args, None, None, false);
             exit(i32::from(self.status));
         }
         let mut argv = [&b""[..]; MAX_ARGS];
@@ -1221,10 +1258,10 @@ fn is_builtin(name: &[u8]) -> bool {
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {
-    matches!(name, b":" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"unset")
+    matches!(name, b":" | b"." | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"unset")
 }
 
-fn exit_status<'a>(mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {
+fn exit_status<'a>(name: &[u8], mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {
     let Some(number) = args.next() else {
         return previous;
     };
@@ -1237,6 +1274,6 @@ fn exit_status<'a>(mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8
     if let Some(code) = parsed.filter(|_| !number.is_empty() && args.next().is_none()) {
         return code;
     }
-    diagnostic(NAME, b"exit", b"expected an exit status from 0 to 255");
+    diagnostic(NAME, name, b"expected an exit status from 0 to 255");
     2
 }
