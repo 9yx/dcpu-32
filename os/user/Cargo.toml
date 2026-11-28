@@ -175,3 +175,9 @@ bench = false
 name = "exec-search-probe"
 test = false
 bench = false
+
+[[example]]
+name = "dcpu32crt"
+path = "examples/crt0.rs"
+crate-type = ["rlib"]
+test = false

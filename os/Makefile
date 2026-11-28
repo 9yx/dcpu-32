@@ -8,7 +8,7 @@ EMU := $(ROOT)/target/release/dcpu32
 GUEST = RUSTC="$(GUEST_RUSTC)" LLVM_CONFIG="$(LLVM_CONFIG)" cargo
 FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 
-.PHONY: image run check shell-image shell shell-9p bench-wc
+.PHONY: image run check shell-image shell shell-9p bench-wc c-runtime
 image:
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bins
 	$(GUEST) build $(FLAGS) -p dcpu32-programs --bins
@@ -117,3 +117,6 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/pipe-probe" "$(BINS)/posix-server-9p" "$(OUT)/pipe-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/pipe.py "$(EMU)" "$(OUT)/pipe-9p.bin"
 	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --shell-image "$(OUT)/shell.bin" --shell-9p-image "$(OUT)/shell-9p.bin"
+
+c-runtime:
+	$(GUEST) build $(FLAGS) -p dcpu32-user --example dcpu32crt --example dcpu32c

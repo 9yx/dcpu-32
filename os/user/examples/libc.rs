@@ -1,4 +1,4 @@
-//! Archive for freestanding C applications providing their own _start.
+//! Archive for POSIX guest C applications and freestanding callers.
 #![cfg_attr(target_arch = "dcpu32", no_std)]
 
 #[cfg(target_arch = "dcpu32")]

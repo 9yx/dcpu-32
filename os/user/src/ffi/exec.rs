@@ -1,37 +1,16 @@
-//! C startup environment and the exec family.
+//! C bindings for the exec family.
 
-use super::{bounded_string, failure, EFAULT};
+use super::{
+    bounded_string,
+    environment::{caller_path, inherited_environment},
+    failure, EFAULT,
+};
 use crate::{
     client::{exec_encoded, fexec_encoded},
     exec::{execvp_with_args, Arguments, MAX_STRINGS},
     E2BIG, ENAMETOOLONG, PATH_MAX,
 };
-use core::{convert::Infallible, ffi::{c_char, c_int, CStr, VaList}};
-
-/// A C program's entry point initializes this from the startup block.
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static mut environ: *mut *mut c_char = core::ptr::null_mut();
-
-unsafe fn inherited_environment() -> *const *const c_char {
-    const EMPTY_ENV: &[*const c_char] = &[core::ptr::null()];
-    let current = unsafe { environ };
-    if current.is_null() { EMPTY_ENV.as_ptr() } else { current.cast() }
-}
-
-pub(crate) unsafe fn caller_path<'a>() -> Option<&'a [u8]> {
-    let mut entries = unsafe { inherited_environment() };
-    loop {
-        let entry = unsafe { entries.read() };
-        if entry.is_null() {
-            return None;
-        }
-        if let Some(path) = unsafe { CStr::from_ptr(entry) }.to_bytes().strip_prefix(b"PATH=") {
-            return Some(path);
-        }
-        entries = unsafe { entries.add(1) };
-    }
-}
+use core::{convert::Infallible, ffi::{c_char, c_int, VaList}};
 
 fn status(result: Result<Infallible, u32>) -> c_int {
     match result {

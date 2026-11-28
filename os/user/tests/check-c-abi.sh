@@ -4,6 +4,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 out=${OUT:-"$root/target/os"}
+emulator=${EMU:-"$root/target/release/dcpu32"}
 target=dcpu32-unknown-none-elf
 rustc=${GUEST_RUSTC:-"$root/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"}
 bindir=$("${LLVM_CONFIG:-llvm-config}" --bindir)
@@ -25,6 +26,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <grp.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <spawn.h>
 #include <dirent.h>
 #include <errno.h>
@@ -36,6 +38,11 @@ _Static_assert(sizeof(off_t) == 8, "large file offsets");
 _Static_assert(sizeof(posix_spawnattr_t) == 16 && sizeof(posix_spawn_file_actions_t) == 4872 &&
                _Alignof(posix_spawnattr_t) == 4 && _Alignof(posix_spawn_file_actions_t) == 4,
                "spawn ABI");
+int check_termination(void (*cleanup)(void)) {
+    if (atexit(cleanup)) _Exit(EXIT_FAILURE);
+    if (!getenv("HOME")) exit(EXIT_SUCCESS);
+    return 0;
+}
 int check_exec_family(char **argv, char **envp) {
     return execv(argv[0], argv) || execvp(argv[0], argv) ||
            execl(argv[0], argv[0], (char *)0) ||
@@ -240,7 +247,7 @@ int check(void) {
 }
 C
 RUSTC="$rustc" cargo build --manifest-path "$root/os/Cargo.toml" --release --locked \
-    --target-dir "$out" --target "$target" -p dcpu32-user --example dcpu32c
+    --target-dir "$out" --target "$target" -p dcpu32-user --example dcpu32c --example dcpu32crt
 LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
     "$root/os/user/tests/abi.s" -o "$tmp/start.o"
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/probe" \
@@ -251,7 +258,29 @@ printf '0 rx 255\n' > "$tmp/events"
 printf 'ABCDEFGH12345678Z' > "$tmp/data"
 mkdir "$tmp/sub"
 tar --format=ustar -C "$tmp" -cf "$tmp/volume.ustar" data sub
-"$root/target/release/dcpu32" run "$tmp/image.bin" 2000000 --ram-mib 16 --events "$tmp/events" \
+"$emulator" run "$tmp/image.bin" 2000000 --ram-mib 16 --events "$tmp/events" \
     --disk-ro "$tmp/volume.ustar" > "$tmp/out" 2> "$tmp/status"
 printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
 grep -q 'Halted ' "$tmp/status"
+
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/crt-main.s" -o "$tmp/main.o"
+mkdir "$tmp/bin"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/bin/crt-test" \
+    "$tmp/main.o" "$out/$target/release/examples/libdcpu32crt.rlib" \
+    "$out/$target/release/examples/libdcpu32c.a"
+chmod 755 "$tmp/bin/crt-test"
+tar --format=ustar -C "$tmp" -cf "$tmp/crt.ustar" bin
+bins="$out/$target/release"
+for server in posix-server posix-server-9p; do
+    set --
+    if [ "$server" = posix-server-9p ]; then
+        set -- --archive "$bins/archive-server"
+    fi
+    "$out/release/os-image" "$bins/microkernel" "$tmp/bin/crt-test" "$bins/$server" \
+        "$tmp/crt.bin" "$@"
+    "$emulator" run "$tmp/crt.bin" 18000000 --ram-mib 16 \
+        --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
+    printf 'callbacks ok\ncrt ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+done

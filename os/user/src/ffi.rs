@@ -1,8 +1,13 @@
 //! DCPU32 ILP32 C ABI. Rust clients can use the slice-based safe wrappers.
 
+mod environment;
 mod exec;
-pub use exec::{environ, execl, execle, execlp, execv, execve, execvp, fexecve};
-pub(crate) use exec::{caller_path, encode_c_arguments};
+mod termination;
+pub(crate) use environment::caller_path;
+pub use environment::{environ, getenv};
+pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
+pub(crate) use exec::encode_c_arguments;
+pub use termination::{atexit, exit, _Exit};
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
