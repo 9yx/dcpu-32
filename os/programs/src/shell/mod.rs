@@ -4,6 +4,8 @@ mod variables;
 mod syntax;
 pub use syntax::{Error, Pipeline, RedirectKind, Redirection, MAX_LINE};
 
+#[cfg(any(target_arch = "dcpu32", test))]
+mod accounts;
 #[cfg(target_arch = "dcpu32")]
 mod directory;
 #[cfg(target_arch = "dcpu32")]

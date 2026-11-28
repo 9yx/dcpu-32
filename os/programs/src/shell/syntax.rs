@@ -8,6 +8,7 @@ mod for_loop;
 pub(super) use for_loop::{ForItems, ForLoop};
 mod pattern;
 mod substring;
+mod tilde;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod path_arguments;
 #[cfg(any(target_arch = "dcpu32", test))]
@@ -327,11 +328,11 @@ impl Pipeline {
                 present = true;
                 continue;
             }
-            let token = if !compound && stage.end != stage.first
-                && self.words[stage.first].get(&self.text) == b"export"
-                && assignment_name(&line[lexer.at..]).is_some()
-            {
-                lexer.word(&mut self.text, None, None)?
+            let declaration = !compound && stage.end != stage.first
+                && self.words[stage.first].get(&self.text) == b"export";
+            let assignment = declaration.then(|| assignment_name(&line[lexer.at..])).flatten();
+            let token = if let Some(name_len) = assignment {
+                lexer.declaration_assignment(&mut self.text, &mut self.quoted, name_len)?
             } else if depth != 0 && (lexer.peek() == Some(b')')
                 || (compound && Keyword::at(line, lexer.at).is_some_and(|(word, _)| !word.opens_compound())))
             {
@@ -522,10 +523,12 @@ struct WordMode {
     // A replacement word inherits its enclosing double quotes.
     inherited_quote: bool,
     replacement: bool,
+    assignment: bool,
 }
 
 impl WordMode {
-    const TOKEN: Self = Self { depth: 0, inherited_quote: false, replacement: false };
+    const TOKEN: Self = Self { depth: 0, inherited_quote: false, replacement: false, assignment: false };
+    const ASSIGNMENT: Self = Self { assignment: true, ..Self::TOKEN };
 }
 
 struct Fields<'a> {
@@ -577,8 +580,14 @@ pub(super) fn assignment<'a, 'b>(
 ) -> Result<(&'a [u8], &'b [u8], usize), Error> {
     let end = assignment_name(source).ok_or(Error::Syntax)?;
     let mut lexer = Lexer { line: source, at: end + 1, used: 0, expansion };
-    lexer.word(output, None, None)?;
+    lexer.word_until(output, None, None, WordMode::ASSIGNMENT)?;
     Ok((&source[..end], &output[..lexer.used], lexer.at))
+}
+
+fn mark_quoted(bits: &mut [u8], positions: core::ops::Range<usize>) {
+    for at in positions {
+        bits[at / 8] |= 1 << (at % 8);
+    }
 }
 
 fn word_break(byte: u8) -> bool {
@@ -655,6 +664,20 @@ impl Lexer<'_, '_, '_> {
         self.word_until(data, quoted_bits, arguments, WordMode::TOKEN)
     }
 
+    fn declaration_assignment(
+        &mut self, data: &mut [u8], quoted: &mut [u8], name_len: usize,
+    ) -> Result<Token, Error> {
+        let start = self.used;
+        let end = self.at + name_len + 1;
+        let prefix = &self.line[self.at..end];
+        data.get_mut(start..start + prefix.len()).ok_or(Error::Limit)?.copy_from_slice(prefix);
+        self.used += prefix.len();
+        self.at = end;
+        self.word_until(data, None, None, WordMode::ASSIGNMENT)?;
+        mark_quoted(quoted, start..self.used);
+        Ok(Token::Word(Word { start: start as u16, end: self.used as u16 }))
+    }
+
     fn word_until(
         &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
         mode: WordMode,
@@ -674,6 +697,7 @@ impl Lexer<'_, '_, '_> {
         let mut quote_content = false;
         let mut inherited_empty_at = false;
         let mut inherited_content = false;
+        let mut tilde_prefix = true;
         while let Some(byte) = self.peek() {
             if byte == 0 {
                 return Err(Error::Syntax);
@@ -689,9 +713,19 @@ impl Lexer<'_, '_, '_> {
                 fields.flush(self.used)?;
             }
             let first_output = self.used;
-            let literal = quoted || byte == b'\\';
             self.at += 1;
+            let starts_prefix = tilde_prefix;
+            let tilde = starts_prefix && !quoted && byte == b'~' && self.expand_tilde(data, mode)?;
+            tilde_prefix = mode.assignment && !quoted && byte == b':';
+            let literal = quoted || byte == b'\\' || tilde;
             match byte {
+                _ if tilde => {
+                    if fields.whitespace {
+                        fields.flush(first_output)?;
+                    }
+                    fields.keep_empty = true;
+                    inherited_content = true;
+                }
                 _ if opens_quote => {
                     quote = byte;
                     quote_empty_at = false;
@@ -710,6 +744,7 @@ impl Lexer<'_, '_, '_> {
                     let escaped = self.peek().ok_or(Error::EscapedNewline)?;
                     if escaped == b'\n' {
                         self.at += 1;
+                        tilde_prefix = starts_prefix;
                     } else if escaped == 0 {
                         return Err(Error::Syntax);
                     } else if !quoted || matches!(escaped, b'"' | b'\\' | b'$' | b'`')
@@ -741,9 +776,7 @@ impl Lexer<'_, '_, '_> {
             }
             if literal {
                 if let Some(bits) = quoted_bits.as_deref_mut() {
-                    for at in first_output..self.used {
-                        bits[at / 8] |= 1 << (at % 8);
-                    }
+                    mark_quoted(bits, first_output..self.used);
                 }
             }
         }
@@ -1137,6 +1170,43 @@ mod tests {
             Err(Error::Incomplete),
         ));
         assert_eq!(pipeline.load_single(b"prog ${U:-$(echo nope)}", &mut context), Err(Error::Unsupported));
+    }
+
+    #[test]
+    fn tilde_keeps_paths_literal_and_uses_assignment_boundaries() {
+        use super::super::variables::Variables;
+        let mut vars = Variables::new(&[]);
+        assert!(vars.assign(b"HOME", b"/home space/*/", false));
+        let mut context = Expansion {
+            variables: Bindings::Read(vars.view()),
+            user_home: Some(|login, output| {
+                if login != b"builder" {
+                    return Ok(None);
+                }
+                let path = b"/usr/home space";
+                output[..path.len()].copy_from_slice(path);
+                Ok(Some(path.len()))
+            }),
+            ..Expansion::new(0, None)
+        };
+        let mut pipeline = Pipeline::empty();
+        pipeline.load_single(
+            br#"prog ~ ~/x "~" \~ ~builder ~unknown ~"builder" mid:~ ${U:-~} "${U:-~}""#,
+            &mut context,
+        ).unwrap();
+        assert!(pipeline.args(0).eq([
+            b"prog".as_slice(), b"/home space/*/", b"/home space/*/x", b"~", b"~",
+            b"/usr/home space", b"~unknown", b"~builder", b"mid:~", b"/home space/*/", b"~",
+        ]));
+        let mut output = [0; MAX_LINE];
+        let (_, value, _) = assignment(br#"V=~:~builder/x:"~":p\:~"#, &mut context, &mut output).unwrap();
+        assert_eq!(value, b"/home space/*/:/usr/home space/x:~:p:~");
+        pipeline.load_single(b"export V=~:~builder/x", &mut context).unwrap();
+        let value = pipeline.stages[0].end - 1;
+        let word = pipeline.words[value];
+        assert!((usize::from(word.start)..usize::from(word.end))
+            .all(|at| pipeline.quoted[at / 8] & (1 << (at % 8)) != 0));
+        assert!(pipeline.args(0).eq([b"export".as_slice(), b"V=/home space/*/:/usr/home space/x"]));
     }
 
     #[test]

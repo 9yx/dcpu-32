@@ -42,7 +42,7 @@ impl Lexer<'_, '_, '_> {
             return Ok(false);
         }
 
-        let mode = WordMode { depth, inherited_quote: quoted, replacement: true };
+        let mode = WordMode { depth, inherited_quote: quoted, replacement: true, ..WordMode::TOKEN };
         if operator == b'=' {
             if matches!(self.expansion.variables, Bindings::Read(_)) || !valid_name(key) {
                 self.skip_replacement(b'}', quoted, depth)?;

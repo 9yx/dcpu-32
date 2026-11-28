@@ -1,6 +1,6 @@
 //! The DCPU-32 adapter for running scripts and connecting processes.
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
-use super::{directory, pathname};
+use super::{accounts, directory, pathname};
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs};
 use super::parameters::{Expansion, Positionals};
@@ -195,6 +195,7 @@ impl Shell<'_> {
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, checking: false,
             variables,
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
+            user_home: Some(if evaluate { accounts::home } else { |_, _| Err(Error::Parameter) }),
         }
     }
 
@@ -333,7 +334,7 @@ impl Shell<'_> {
                 return Ok(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive)
                     == Flow::Exit);
             }
-            // Find the execution scope before reporting errors or writing variables.
+            // Find the execution scope before performing expansion effects.
             Ok(_) | Err(Error::Parameter) => (),
             Err(error) => return Err(error),
         }

@@ -488,6 +488,25 @@ STR='*suffix'
 OUT=${STR#${U:-"*"}}
 case "$OUT" in suffix) check-cwd --arguments "$OUT";; esac
 """
+            tilde_cases = br"""
+HOME='/glob/*/'
+check-cwd --arguments ~ ~/leaf '~' "~" \~ x~ ~"" ~"builder" ~builder\/quoted
+HOME=/glob/
+check-cwd --arguments ~/A* PREFIX=~:~ ~builder/cache ~unknown ~late
+PATHS=~:~builder/cache:~unknown:prefix\:~:"~"
+export EXPORTED=~:~builder
+check-cwd --arguments "$PATHS"
+check-cwd --environment EXPORTED
+HOME=/space
+check-cwd --arguments ${ABSENT:-~} "${ABSENT:-~}" ${ABSENT:-~/sub}
+HOME=
+check-cwd --arguments before ~ ~/leaf after
+unset HOME
+check-cwd --arguments ~ ~/leaf
+"""
+            passwd = (b"ignored:x:2:2::/ignored:/bin/sh\n"
+                      b"builder:x:42:42:" + b"comment" * 439 + b":/account space/*/:/bin/sh\n"
+                      b"late:x:43:43::/last:/bin/sh")
             parameter_assign = br"""
 EMPTY=
 SET=kept
@@ -700,12 +719,13 @@ exit 0
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables, "substring": substring, "defaults": defaults,
+                                            "tilde-cases": tilde_cases, "etc/passwd": passwd,
                                             "parameter-assign": parameter_assign, "default-data": b"one:two\n",
                                             "parameter-error": parameter_error, "parameter-empty": parameter_empty,
                                             "export-check": export_check, "for-cases": for_cases,
                                             "groups": groups, "read-cases": read_cases,
                                             "glob-cases": glob_cases, "touch-ops": touch_ops, "date-ops": date_ops} | read_data | glob_files,
-                 directories=glob_directories, links=(("sample-link", "sample"), ("dangling", "missing"),
+                 directories=(*glob_directories, "etc"), links=(("sample-link", "sample"), ("dangling", "missing"),
                                                      ("glob/broken-link", "missing"), ("glob/sym", "b"),
                                                      ("touch-link", "/tmp/reference"),
                                                      ("touch-dangling", "/tmp/dangling-touch-target")),
@@ -803,6 +823,17 @@ exit 0
             for image in shell_images:
                 expect(run(image, volume, 95_000_000, "--events", events), expected)
             print("POSIX default and alternative expansions passed with lazy operands, quotes, IFS and positional fields")
+            commands = b"sh /tilde-cases\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /tilde-cases\n[/glob/*/]\n[/glob/*/leaf]\n[~]\n[~]\n"
+                        b"[~]\n[x~]\n[~]\n[~builder]\n[~builder/quoted]\n"
+                        b"[/glob/A.txt]\n[PREFIX=~:~]\n[/account space/*/cache]\n[~unknown]\n[/last]\n"
+                        b"[/glob/:/account space/*/cache:~unknown:prefix:~:~]\n"
+                        b"EXPORTED=/glob/:/account space/*/\n[/space]\n[~]\n[/space/sub]\n"
+                        b"[before]\n[]\n[/leaf]\n[after]\n[~]\n[~/leaf]\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, volume, 145_000_000, "--events", events), expected)
+            print("POSIX tilde expansion passed with guest accounts, quoting, assignments and glob suffixes")
             commands = (b"sh /parameter-assign\n"
                         b"check-cwd --arguments \"$?\"\n"
                         b"check-cwd --arguments \"${8:=invalid}\"\n"

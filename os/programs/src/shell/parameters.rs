@@ -1,5 +1,5 @@
 //! Positional parameter storage and the environment for word expansion.
-use super::variables::{Bindings, View};
+use super::{syntax::Error, variables::{Bindings, View}};
 #[cfg(any(target_arch = "dcpu32", test))]
 use super::syntax::{MAX_ARGS, MAX_LINE};
 
@@ -31,6 +31,8 @@ impl<'a> Values<'a> {
     }
 }
 
+type HomeLookup = fn(&[u8], &mut [u8]) -> Result<Option<usize>, Error>;
+
 pub(super) struct Expansion<'a> {
     pub status: u8,
     pub last_background: Option<i32>,
@@ -43,6 +45,7 @@ pub(super) struct Expansion<'a> {
     pub checking: bool,
     pub parameter_error: Option<fn(&[u8], &[u8])>,
     pub variables: Bindings<'a>,
+    pub user_home: Option<HomeLookup>,
 }
 
 impl<'a> Expansion<'a> {
@@ -50,7 +53,7 @@ impl<'a> Expansion<'a> {
         Self {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, checking: false,
-            variables: Bindings::Read(View::EMPTY), parameter_error: None,
+            variables: Bindings::Read(View::EMPTY), parameter_error: None, user_home: None,
         }
     }
 
