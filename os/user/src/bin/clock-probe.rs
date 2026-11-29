@@ -133,9 +133,24 @@ fn check_alarm() {
 }
 
 fn check_process_times() {
-    use dcpu32_user::{config::{sysconf, SC_CLK_TCK}, ffi};
+    use dcpu32_user::select::Timeval;
+    use dcpu32_user::signal::SIGCHLD;
+    use dcpu32_user::time::{getrusage, RUSAGE_CHILDREN, RUSAGE_SELF};
+    use dcpu32_user::{config::{sysconf, SC_CLK_TCK}, ffi, waitid, P_PID, WEXITED, WNOWAIT};
+
+    fn micros(time: Timeval) -> i64 {
+        assert!((0..1_000_000).contains(&time.tv_usec));
+        time.tv_sec * 1_000_000 + i64::from(time.tv_usec)
+    }
 
     assert_eq!(sysconf(SC_CLK_TCK), Ok(Some(100)));
+    let usage_before = getrusage(RUSAGE_SELF).unwrap();
+    let cpu_clock = i64::from(ffi::clock());
+    let usage_after = getrusage(RUSAGE_SELF).unwrap();
+    let before_total = micros(usage_before.ru_utime) + micros(usage_before.ru_stime);
+    let after_total = micros(usage_after.ru_utime) + micros(usage_after.ru_stime);
+    assert!((before_total..=after_total).contains(&cpu_clock));
+    let children = getrusage(RUSAGE_CHILDREN).unwrap();
     let (before, own) = times().unwrap();
     nanosleep(Timespec::new(0, 100_000_000), None).unwrap();
     let (after_sleep, after) = times().unwrap();
@@ -150,11 +165,18 @@ fn check_process_times() {
         assert!(fresh.user < 3);
         assert_eq!((fresh.children_user, fresh.children_system), (0, 0));
         close(reader).unwrap();
-        while times().unwrap().1.user - fresh.user < 3 {
-            for step in 0..60_000 {
-                core::hint::black_box(step);
+        let grandchild = fork().unwrap();
+        if grandchild == 0 {
+            let start = micros(getrusage(RUSAGE_SELF).unwrap().ru_utime);
+            while micros(getrusage(RUSAGE_SELF).unwrap().ru_utime) - start < 30_000 {
+                for step in 0..60_000 {
+                    core::hint::black_box(step);
+                }
             }
+            exit(0);
         }
+        assert_eq!(waitpid(grandchild, 0), Ok((grandchild, 0)));
+        assert!(micros(getrusage(RUSAGE_CHILDREN).unwrap().ru_utime) >= 30_000);
         assert_eq!(write(writer, b"x"), Ok(1));
         exit(0);
     }
@@ -165,6 +187,8 @@ fn check_process_times() {
     let (_, before_wait) = times().unwrap();
     assert_eq!(before_wait.children_user, after.children_user);
     assert_eq!(before_wait.children_system, after.children_system);
+    assert_eq!(waitid(P_PID, child as u32, WEXITED | WNOWAIT).unwrap().unwrap().status, 0);
+    assert_eq!(getrusage(RUSAGE_CHILDREN), Ok(children));
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
 
     let mut c = ProcessTimes::default();
@@ -173,6 +197,26 @@ fn check_process_times() {
     assert!(c.system >= before_wait.system);
     assert_eq!(unsafe { ffi::times(core::ptr::null_mut()) }, -1);
     assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, 14);
+
+    let mut usage = children;
+    assert_eq!(unsafe { ffi::getrusage(RUSAGE_CHILDREN, &mut usage) }, 0);
+    assert!(micros(usage.ru_utime) - micros(children.ru_utime) >= 30_000);
+    assert_eq!(micros(usage.ru_utime) / 10_000, i64::from(c.children_user));
+    assert_eq!(micros(usage.ru_stime) / 10_000, i64::from(c.children_system));
+    assert_eq!(unsafe { ffi::getrusage(42, &mut usage) }, -1);
+    assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, EINVAL as i32);
+    assert_eq!(getrusage(RUSAGE_CHILDREN), Ok(usage));
+    assert_eq!(unsafe { ffi::getrusage(RUSAGE_SELF, core::ptr::null_mut()) }, -1);
+    assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, 14);
+
+    let saved = sigaction(SIGCHLD, Some(SigAction::IGNORE)).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Err(10)); // ECHILD
+    sigaction(SIGCHLD, Some(saved)).unwrap();
+    assert_eq!(getrusage(RUSAGE_CHILDREN), Ok(usage));
 }
 
 fn run() -> i32 {

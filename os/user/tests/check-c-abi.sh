@@ -37,6 +37,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <sys/mman.h>
 #include <time.h>
 #include <sys/times.h>
+#include <sys/resource.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
 _Static_assert(sizeof(jmp_buf) == 44 && sizeof(sigjmp_buf) == 44, "jump ABI");
@@ -46,6 +47,12 @@ void check_jump(sigjmp_buf state) {
 _Static_assert(sizeof(clock_t) == 4 && sizeof(struct tms) == 16 &&
                __builtin_offsetof(struct tms, tms_cstime) == 12, "process times ABI");
 clock_t check_process_times(struct tms *buffer) { return times(buffer); }
+_Static_assert(sizeof(struct rusage) == 32 && sizeof(struct timeval) == 16 &&
+               __builtin_offsetof(struct rusage, ru_stime) == 16, "resource usage ABI");
+_Static_assert(CLOCKS_PER_SEC == 1000000, "processor clock scale");
+clock_t check_resource_usage(struct rusage *usage) {
+    return getrusage(RUSAGE_SELF, usage) == 0 ? clock() : (clock_t)-1;
+}
 _Static_assert(_SC_OPEN_MAX == 50 && _SC_PAGESIZE == 51 && _SC_THREADS == 89 &&
                _SC_PAGE_SIZE == _SC_PAGESIZE, "sysconf selectors");
 long check_system_limit(void) { return sysconf(_SC_OPEN_MAX); }

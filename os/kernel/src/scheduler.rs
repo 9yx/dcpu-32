@@ -967,6 +967,7 @@ impl Kernel {
             }
             (dcpu32_os_abi::CLOCK_MONOTONIC_US, caller) => self.clock_reply(caller, self.clock_elapsed),
             (dcpu32_os_abi::PROCESS_TIMES, caller) => self.times_reply(caller),
+            (dcpu32_os_abi::PROCESS_USAGE, caller) => self.usage_reply(caller, frame.regs[A] as i32),
             (dcpu32_os_abi::CLOCK_REALTIME_US, caller) => self.clock_reply(caller, self.realtime),
             (dcpu32_os_abi::CLOCK_SET_REALTIME_US, caller) => {
                 self.set_realtime(caller, frame.regs[B], frame.regs[C]);

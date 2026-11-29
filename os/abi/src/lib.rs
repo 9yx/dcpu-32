@@ -87,6 +87,10 @@ pub const TIMER_GETTIME: u32 = 53;
 pub const TIMER_SET_RELATIVE: u32 = 54;
 pub const TIMER_SET_ABSOLUTE: u32 = 55;
 pub const TIMER_GETOVERRUN: u32 = 56;
+/// A selects self or waited descendants. B/C and X/Y carry 64-bit user and system microseconds.
+pub const PROCESS_USAGE: u32 = 59;
+pub const RUSAGE_SELF: i32 = 0;
+pub const RUSAGE_CHILDREN: i32 = -1;
 pub const TIMER_MAX: usize = 32;
 pub const SIGEV_NONE: u32 = 0;
 pub const SIGEV_SIGNAL: u32 = 1;

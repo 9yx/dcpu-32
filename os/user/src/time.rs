@@ -1,11 +1,13 @@
 //! POSIX time interfaces for the board's microsecond clocks.
 pub use crate::stat::Timespec;
+use crate::select::Timeval;
 use crate::{EINTR, EINVAL, EIO, EOVERFLOW};
 use dcpu32_os_abi::{
-    ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US, PROCESS_TIMES,
+    ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US, PROCESS_TIMES, PROCESS_USAGE,
     SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
     TIMER_GETTIME, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
+pub use dcpu32_os_abi::{RUSAGE_CHILDREN, RUSAGE_SELF};
 
 pub const CLOCK_MONOTONIC: i32 = 1;
 pub const CLOCK_REALTIME: i32 = 0;
@@ -97,6 +99,37 @@ pub fn times() -> Result<(i32, ProcessTimes), u32> {
     }
     let [user, system, children_user, children_system] = reply.words.map(|ticks| ticks as i32);
     Ok((reply.endpoint as i32, ProcessTimes { user, system, children_user, children_system }))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceUsage {
+    pub ru_utime: Timeval,
+    pub ru_stime: Timeval,
+}
+
+/// CPU usage of this process or accumulated at successful waits for descendants.
+pub fn getrusage(who: i32) -> Result<ResourceUsage, u32> {
+    let [user, system] = usage_micros(who)?.map(|micros| Timeval {
+        tv_sec: (micros / 1_000_000) as i64,
+        tv_usec: (micros % 1_000_000) as i32,
+    });
+    Ok(ResourceUsage { ru_utime: user, ru_stime: system })
+}
+
+/// Processor time of the current process, in microseconds.
+pub fn clock() -> Result<i32, u32> {
+    let [user, system] = usage_micros(RUSAGE_SELF)?;
+    i32::try_from(user.saturating_add(system)).map_err(|_| EOVERFLOW)
+}
+
+fn usage_micros(who: i32) -> Result<[u64; 2], u32> {
+    let reply = crate::transport::invoke(PROCESS_USAGE, who as u32, [0; 4]);
+    let [user_lo, user_hi, system_lo, system_hi] = reply.words;
+    if reply.status != 0 {
+        return Err(errno(user_lo));
+    }
+    Ok([words_to_micros(user_lo, user_hi), words_to_micros(system_lo, system_hi)])
 }
 
 fn read_operation(clock: i32) -> Result<u32, u32> {

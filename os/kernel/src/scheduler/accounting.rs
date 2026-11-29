@@ -1,7 +1,8 @@
 //! CPU accounting uses board samples supplied at trap and dispatch boundaries.
 use super::{Kernel, State};
-use dcpu32_os_abi::CLK_TCK;
+use dcpu32_os_abi::{CLK_TCK, RUSAGE_CHILDREN, RUSAGE_SELF};
 
+const EINVAL: u32 = 22;
 const EOVERFLOW: u32 = 75;
 const MICROS_PER_TICK: u64 = 1_000_000 / CLK_TCK as u64;
 
@@ -80,6 +81,17 @@ impl Kernel {
         let [user, system, children_user, children_system, elapsed] = ticks.map(|tick| tick as u32);
         self.tasks[slot].frame.complete(0, elapsed, [user, system, children_user, children_system]);
     }
+
+    pub(super) fn usage_reply(&mut self, slot: usize, who: i32) {
+        let task = &mut self.tasks[slot];
+        let times = task.cpu_times;
+        let (user, system) = match who {
+            RUSAGE_SELF => (times.user, times.system),
+            RUSAGE_CHILDREN => (times.children_user, times.children_system),
+            _ => return task.error(EINVAL),
+        };
+        task.frame.complete(0, 0, [user as u32, (user >> 32) as u32, system as u32, (system >> 32) as u32]);
+    }
 }
 
 #[cfg(test)]
@@ -105,6 +117,9 @@ mod tests {
         kernel.sample_clock((i32::MAX as u64 + 1) * MICROS_PER_TICK);
         kernel.times_reply(CLIENT);
         assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EOVERFLOW);
+        kernel.tasks[CLIENT].cpu_times.user = u64::from(u32::MAX) + 8;
+        kernel.usage_reply(CLIENT, RUSAGE_SELF);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [7, 1, 20_000, 0]);
     }
 
     #[test]
@@ -130,11 +145,15 @@ mod tests {
                 assert_eq!(kernel.tasks[CLIENT].frame.payload(), [3, dcpu32_os_abi::signal::CLD_EXITED, 0, 0]);
                 kernel.times_reply(CLIENT);
                 assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0; 4]);
+                kernel.usage_reply(CLIENT, RUSAGE_CHILDREN);
+                assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0; 4]);
                 kernel.waitpid(3, 0);
             }
             assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], 3);
             kernel.times_reply(CLIENT);
             assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0, 0, 2, 1]);
+            kernel.usage_reply(CLIENT, RUSAGE_CHILDREN);
+            assert_eq!(kernel.tasks[CLIENT].frame.payload(), [20_000, 0, 10_000, 0]);
             kernel.waitpid(3, 0);
             kernel.times_reply(CLIENT);
             assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0, 0, 2, 1]);

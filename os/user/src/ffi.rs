@@ -1411,6 +1411,30 @@ pub unsafe extern "C" fn times(result: *mut crate::time::ProcessTimes) -> c_long
 }
 
 /// # Safety
+/// A non-null result points to writable storage for a struct rusage.
+#[no_mangle]
+pub unsafe extern "C" fn getrusage(who: c_int, result: *mut crate::time::ResourceUsage) -> c_int {
+    if result.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::time::getrusage(who) {
+        Ok(value) => {
+            unsafe { result.write(value) };
+            0
+        }
+        Err(error) => failure(error as c_int) as c_int,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn clock() -> c_long {
+    match crate::time::clock() {
+        Ok(ticks) => ticks as c_long,
+        Err(error) => failure(error as c_int) as c_long,
+    }
+}
+
+/// # Safety
 /// A non-null result points to writable timespec storage.
 #[no_mangle]
 pub unsafe extern "C" fn clock_getres(clock: c_int, result: *mut crate::stat::Timespec) -> c_int {
