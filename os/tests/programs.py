@@ -1773,6 +1773,51 @@ test ! -e source && test ! -e copied && pwd
             for image in shell_images:
                 expect(run(image, fifo_volume, 190_000_000, "--events", events), expected)
             print("POSIX FIFO nodes passed with mkfifo, permissions, directory type, cp and rm")
+            mv_main = br"""
+cd /tmp
+mkdir into
+printf 'plain\n' > plain
+ln plain alias
+mv plain alias
+test -f plain && cat alias
+mv plain moved
+test ! -e plain && cat moved
+ln -s missing link
+mv link into
+test -L into/link && printf 'dangling link moved\n'
+mv moved alias into
+test ! -e moved && test ! -e alias && cat into/moved
+printf 'old\n' > dest
+printf 'new\n' > src
+printf 'n\n' | mv -fi src dest
+cat dest src
+mv -if src dest
+test ! -e src && cat dest
+mv -f /readonly /tmp/other
+printf 'read-only removal status %s\n' "$?"
+cat /readonly /tmp/other
+mv -f /too-big dest
+printf 'copy failure status %s\n' "$?"
+test -f /too-big && test ! -e .mv-* && cat dest
+"""
+            mv_volume = temp / "mv.ustar"
+            mv_programs = {name: programs[name] for name in ("bin/sh", "bin/cat", "bin/test")}
+            for name in ("mv", "mkdir", "ln", "printf"):
+                mv_programs[f"bin/{name}"] = (args.bins / name).read_bytes()
+            disk(mv_volume, mv_programs, {
+                "mv-main": mv_main, "readonly": b"from archive\n", "too-big": bytes(65537),
+            })
+            commands = b"sh /mv-main\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /mv-main\nplain\nplain\ndangling link moved\nplain\n"
+                        b"mv: overwrite dest? old\nnew\nnew\n"
+                        b"mv: /readonly: cannot remove entry\nread-only removal status 1\n"
+                        b"from archive\nfrom archive\n"
+                        b"mv: /too-big: destination file exceeds file size limit\ncopy failure status 1\nnew\n"
+                        b"$ exit\n")
+            for image in shell_images:
+                expect(run(image, mv_volume, 100_000_000, "--events", events), expected)
+            print("POSIX mv passed with hard-link identity, symbolic links, option order and failed cross-mount copy")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

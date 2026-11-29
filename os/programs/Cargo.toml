@@ -64,6 +64,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "mv"
+test = false
+bench = false
+
+[[bin]]
 name = "printf"
 test = false
 bench = false
