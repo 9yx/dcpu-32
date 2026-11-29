@@ -226,10 +226,18 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     }
 
     pub fn mknod_socket(&mut self, directory: Fid, name: &[u8], mode: u32, gid: u32) -> Result<Qid, u32> {
+        self.mknod(directory, name, crate::stat::S_IFSOCK | mode, gid)
+    }
+
+    pub fn mknod_fifo(&mut self, directory: Fid, name: &[u8], mode: u32, gid: u32) -> Result<Qid, u32> {
+        self.mknod(directory, name, crate::stat::S_IFIFO | mode, gid)
+    }
+
+    fn mknod(&mut self, directory: Fid, name: &[u8], mode: u32, gid: u32) -> Result<Qid, u32> {
         let mut reply = self.request(wire::TMKNOD, |out| {
             out.u32(directory.0)?;
             out.string(name)?;
-            out.u32(crate::stat::S_IFSOCK | mode)?;
+            out.u32(mode)?;
             out.u32(0)?;
             out.u32(0)?;
             out.u32(gid)

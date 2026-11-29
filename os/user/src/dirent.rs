@@ -1,6 +1,7 @@
 //! Directory entries shared by the POSIX service and its Rust and C clients.
 
 pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
 pub const DT_LNK: u8 = 10;

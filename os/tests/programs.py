@@ -1736,6 +1736,43 @@ check-cwd --arguments "$(printf '%s\n' inner)"
             for image in shell_images:
                 expect(run(image, printf_volume, 155_000_000, "--events", events), expected)
             print("POSIX printf passed with numbered formats, binary output, wide fields and numeric diagnostics")
+            fifo_main = br"""
+cd /tmp
+mkdir source
+umask 027
+mkfifo source/default
+test -p source/default && check-cwd --fifo-dir-entry source default && pwd
+check-cwd --file-mode source/default
+umask 077
+mkfifo -m 0644 source/exact
+mkfifo -mo=,g=r,u=rw source/symbolic
+check-cwd --file-mode source/exact
+check-cwd --file-mode source/symbolic
+mkfifo source/exact source/after
+check-cwd --arguments "$?"
+test -p source/after && pwd
+mkfifo source/missing/pipe
+check-cwd --arguments "$?"
+cp -Rp source copied
+check-cwd --arguments "$?"
+test -p copied/exact && check-cwd --fifo-dir-entry copied exact && pwd
+check-cwd --file-mode copied/exact
+rm -r source copied
+test ! -e source && test ! -e copied && pwd
+"""
+            fifo_volume = temp / "fifo.ustar"
+            fifo_programs = {name: programs[name] for name in ("bin/sh", "bin/test", "bin/check-cwd")}
+            for name in ("mkfifo", "mkdir", "cp", "rm"):
+                fifo_programs[f"bin/{name}"] = (args.bins / name).read_bytes()
+            disk(fifo_volume, fifo_programs, {"fifo-main": fifo_main})
+            commands = b"sh /fifo-main\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /fifo-main\n/tmp\n640\n644\n640\nmkfifo: source/exact: already exists\n[1]\n/tmp\n"
+                        b"mkfifo: source/missing/pipe: parent directory does not exist\n[1]\n[0]\n"
+                        b"/tmp\n644\n/tmp\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, fifo_volume, 190_000_000, "--events", events), expected)
+            print("POSIX FIFO nodes passed with mkfifo, permissions, directory type, cp and rm")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

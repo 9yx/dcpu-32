@@ -232,11 +232,20 @@ int check_signals(void (*handler)(int)) {
            sigprocmask(SIG_BLOCK, &set, 0) == 0 && sigaction(SIGUSR1, &action, 0) == 0 &&
            raise(SIGUSR1) == 0 && sigpending(&set) == 0 && sigismember(&set, SIGUSR1) == 1;
 }
+static int check_fifo(void) {
+    struct stat info;
+    int dir = open("/tmp", O_RDONLY | O_DIRECTORY);
+    return dir >= 0 && mkfifo("/tmp/c-fifo", 0610) == 0 &&
+           mkfifoat(dir, "at-fifo", 0600) == 0 &&
+           fstatat(dir, "at-fifo", &info, 0) == 0 && S_ISFIFO(info.st_mode) &&
+           lstat("/tmp/c-fifo", &info) == 0 && S_ISFIFO(info.st_mode) &&
+           unlinkat(dir, "at-fifo", 0) == 0 && unlink("/tmp/c-fifo") == 0 && close(dir) == 0;
+}
 int check(void) {
     struct termios attrs;
     int fds[2];
     int fd = dup(STDOUT_FILENO);
-    return pipe(fds) == 0 && pipe2(fds, O_NONBLOCK | O_CLOFORK) == 0 &&
+    return check_fifo() && pipe(fds) == 0 && pipe2(fds, O_NONBLOCK | O_CLOFORK) == 0 &&
            fcntl(fds[0], F_GETFD) == FD_CLOFORK && fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
            dup3(fds[1], STDERR_FILENO, O_CLOEXEC) == STDERR_FILENO &&
            open("/missing", O_RDONLY | O_CLOEXEC) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&

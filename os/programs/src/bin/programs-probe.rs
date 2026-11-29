@@ -75,6 +75,24 @@ fn run(start: &Startup<'_>) -> i32 {
         let right = dcpu32_user::lstat(paths.next().unwrap()).unwrap();
         return i32::from((left.st_dev, left.st_ino) != (right.st_dev, right.st_ino));
     }
+    if option == Some(b"--fifo-dir-entry") {
+        use dcpu32_user::{close, dirent::{DirEntry, DT_FIFO}, fstatat, open, read_dir, O_DIRECTORY, O_RDONLY};
+
+        let mut paths = start.operands().skip(1);
+        let directory = open(paths.next().unwrap(), O_RDONLY | O_DIRECTORY).unwrap();
+        let name = paths.next().unwrap();
+        let info = fstatat(directory, name, 0).unwrap();
+        let mut entry = [DirEntry::EMPTY];
+        let mut matched = false;
+        while read_dir(directory, &mut entry, 0).unwrap() != 0 {
+            if entry[0].name() == name {
+                matched = entry[0].d_type == DT_FIFO && entry[0].d_ino == info.st_ino;
+                break;
+            }
+        }
+        close(directory).unwrap();
+        return i32::from(!matched);
+    }
     if option == Some(b"--same-file-bytes") {
         use dcpu32_user::{close, open, O_RDONLY};
 

@@ -1038,6 +1038,22 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: u32) -
 /// # Safety
 /// The pathname points to a readable C string.
 #[no_mangle]
+pub unsafe extern "C" fn mkfifo(path: *const c_char, mode: u32) -> c_int {
+    unsafe { mkfifoat(crate::AT_FDCWD, path, mode) }
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn mkfifoat(dirfd: c_int, path: *const c_char, mode: u32) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::mkfifoat(dirfd, path, mode));
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
 pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
     let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
         .and_then(|path| crate::unlinkat(dirfd, path, flags as u32));

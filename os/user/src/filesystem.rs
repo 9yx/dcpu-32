@@ -5,7 +5,7 @@ use crate::{
     record_locks::LockFile,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
     pathname::Resolved,
-    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
+    stat::{Stat, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     tmpfs::{TmpFs, TmpNode},
     EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENXIO, EPERM, EROFS, EXDEV,
     O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_SEARCH,
@@ -66,6 +66,9 @@ pub trait TemporaryPort {
     fn create_socket(
         &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<u64, u32>;
+    fn create_fifo(
+        &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    ) -> Result<(), u32>;
     fn symlink(
         &mut self, path: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32>;
@@ -100,7 +103,14 @@ impl TemporaryPort for TmpFs<'_> {
     fn create_socket(
         &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<u64, u32> {
-        TmpFs::create_socket(self, path, access, live)
+        let node = self.create_special(path, access, S_IFSOCK, live)?;
+        Ok(TmpFs::stat(self, node).st_ino)
+    }
+
+    fn create_fifo(
+        &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    ) -> Result<(), u32> {
+        self.create_special(path, access, S_IFIFO, live).map(|_| ())
     }
 
     fn symlink(
@@ -311,7 +321,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         let metadata = self.access(node)?;
         credentials.effective().permits(metadata, rights)?;
-        if metadata.mode & S_IFMT == S_IFSOCK {
+        if matches!(metadata.mode & S_IFMT, S_IFSOCK | S_IFIFO) {
             return Err(ENXIO);
         }
         match node {
@@ -373,6 +383,21 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.change_entry(credentials, found.parent, None)?;
         let access = credentials.creation_access(mode, true, self.access(found.parent)?);
         self.temp().create(name, access, true, &live).map(|_| ())
+    }
+
+    pub(crate) fn mkfifo(
+        &mut self, found: Resolved, credentials: &Credentials, mode: u32, live: impl Fn() -> u32,
+    ) -> Result<(), u32> {
+        if found.node.is_some() {
+            return Err(EEXIST);
+        }
+        if found.directory {
+            return Err(ENOENT);
+        }
+        let name = found.path.member().strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
+        self.change_entry(credentials, found.parent, None)?;
+        let access = credentials.creation_access(mode, false, self.access(found.parent)?);
+        self.temp().create_fifo(name, access, &live)
     }
 
     pub(crate) fn symlink(

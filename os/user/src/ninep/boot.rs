@@ -110,6 +110,11 @@ impl<D: BlockDevice> Tree for BootExports<'_, D> {
         self.tmp.mknod_socket(id, name, mode, gid).map(BootNode::Tmp)
     }
 
+    fn mknod_fifo(&mut self, node: BootNode, name: &[u8], mode: u32, gid: u32) -> Result<BootNode, u32> {
+        let BootNode::Tmp(id) = node else { return Err(EROFS); };
+        self.tmp.mknod_fifo(id, name, mode, gid).map(BootNode::Tmp)
+    }
+
     fn symlink(&mut self, node: BootNode, name: &[u8], target: &[u8], gid: u32) -> Result<BootNode, u32> {
         let BootNode::Tmp(id) = node else { return Err(EROFS); };
         self.tmp.symlink(id, name, target, gid).map(BootNode::Tmp)

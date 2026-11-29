@@ -7,7 +7,7 @@ use super::{
         NOTAG, VERSION,
     },
 };
-use crate::stat::{Stat, S_IFSOCK};
+use crate::stat::{Stat, S_IFIFO, S_IFSOCK};
 use crate::{AT_REMOVEDIR, EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, EROFS, O_APPEND};
 
 const DEFAULT_FIDS: usize = 16;
@@ -53,6 +53,9 @@ pub trait Tree {
         Err(EROFS)
     }
     fn mknod_socket(&mut self, _directory: Self::Node, _name: &[u8], _mode: u32, _gid: u32) -> Result<Self::Node, u32> {
+        Err(EROFS)
+    }
+    fn mknod_fifo(&mut self, _directory: Self::Node, _name: &[u8], _mode: u32, _gid: u32) -> Result<Self::Node, u32> {
         Err(EROFS)
     }
     fn symlink(&mut self, _directory: Self::Node, _name: &[u8], _target: &[u8], _gid: u32) -> Result<Self::Node, u32> {
@@ -273,12 +276,16 @@ impl<T: Tree> Session<T> {
                 let major = body.u32().ok_or(EINVAL)?;
                 let minor = body.u32().ok_or(EINVAL)?;
                 let gid = body.u32().ok_or(EINVAL)?;
-                if !body.done() || mode & !0o777 != S_IFSOCK || major != 0 || minor != 0 {
+                if !body.done() || major != 0 || minor != 0 {
                     return Err(EINVAL);
                 }
                 let node = self.entry(directory)?.node;
-                let socket = self.tree.mknod_socket(node, name, mode & 0o777, gid)?;
-                self.tree.qid(socket).encode(payload);
+                let special = match mode & !0o777 {
+                    S_IFSOCK => self.tree.mknod_socket(node, name, mode & 0o777, gid)?,
+                    S_IFIFO => self.tree.mknod_fifo(node, name, mode & 0o777, gid)?,
+                    _ => return Err(EINVAL),
+                };
+                self.tree.qid(special).encode(payload);
                 Qid::SIZE
             }
             wire::TSYMLINK => {

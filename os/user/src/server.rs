@@ -210,7 +210,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // Creation may recycle an unnamed inode. Pending executable reads
         // and working directories hold references outside the fd table.
         let operation = request[0] & 0xffff;
-        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | OPENAT | SYMLINKAT | SOCKET_BIND)
+        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT | SYMLINKAT | SOCKET_BIND)
             || (operation == OPEN_CHUNK && self.processes[slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().fold(0, |pins, process| {
@@ -638,7 +638,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.write_buffer(caller, fd, hi as usize, false, &mut put)
             }
             WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, &mut put),
-            op @ (OPENAT | MKDIRAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT)
+            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT)
                 if header == op || op == FCHOWNAT =>
             {
                 self.operate_at(caller, header, fd as i32, hi as usize)
@@ -892,6 +892,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             MKDIRAT => {
                 let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
                 self.fs.mkdir(found, self.credentials, first, || {
+                    self.files.tmp_pins() | self.process_pins
+                })?;
+                Ok(0)
+            }
+            MKFIFOAT => {
+                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
+                self.fs.mkfifo(found, self.credentials, first, || {
                     self.files.tmp_pins() | self.process_pins
                 })?;
                 Ok(0)

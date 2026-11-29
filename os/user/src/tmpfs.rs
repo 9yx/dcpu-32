@@ -2,8 +2,8 @@
 //! and its entry point supplies the bounded RAM backing.
 use crate::{
     credentials::FileAccess,
-    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG, DT_SOCK},
-    stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
+    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK},
+    stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
 
@@ -216,19 +216,18 @@ impl<'a> TmpFs<'a> {
         Ok(node)
     }
 
-    pub(crate) fn create_socket(
-        &mut self, path: &[u8], access: FileAccess, live: impl FnOnce() -> u32,
-    ) -> Result<u64, u32> {
+    pub(crate) fn create_special(
+        &mut self, path: &[u8], access: FileAccess, kind: u32, live: impl FnOnce() -> u32,
+    ) -> Result<TmpNode, u32> {
         let (parent, name) = self.parent_name(path)?;
-        let node = self.create_socket_at(parent, name, access, live)?;
-        Ok(self.inode(node).number)
+        self.create_special_at(parent, name, access, kind, live)
     }
 
-    pub(crate) fn create_socket_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: impl FnOnce() -> u32,
+    pub(crate) fn create_special_at(
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, kind: u32, live: impl FnOnce() -> u32,
     ) -> Result<TmpNode, u32> {
         let node = self.create_at(parent, name, access, false, live)?;
-        self.inode_mut(node).access.mode = (access.mode & !S_IFMT) | S_IFSOCK;
+        self.inode_mut(node).access.mode = (access.mode & !S_IFMT) | kind;
         Ok(node)
     }
 
@@ -583,6 +582,7 @@ impl<'a> TmpFs<'a> {
                     let kind = match inode.access.mode & S_IFMT {
                         S_IFDIR => DT_DIR,
                         S_IFLNK => DT_LNK,
+                        S_IFIFO => DT_FIFO,
                         S_IFSOCK => DT_SOCK,
                         _ => DT_REG,
                     };

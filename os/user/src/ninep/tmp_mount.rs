@@ -299,6 +299,17 @@ impl TemporaryPort for ArchiveMount<'_> {
         })
     }
 
+    fn create_fifo(
+        &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    ) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(false, live)?;
+        self.resolve_parent(path, |mount, parent, name| {
+            mount.client.mknod_fifo(parent, name, access.mode, access.gid)?;
+            mount.publish(slot, parent, name, access, None).map(|_| ())
+        })
+    }
+
     fn symlink(
         &mut self, path: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32> {

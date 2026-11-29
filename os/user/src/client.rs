@@ -580,6 +580,16 @@ pub fn mkdirat(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn mkfifo(path: &[u8], mode: u32) -> Result<(), u32> {
+    mkfifoat(crate::AT_FDCWD, path, mode)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn mkfifoat(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
+    path_at(MKFIFOAT, dirfd, path, mode, 0).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn unlinkat(dirfd: i32, path: &[u8], flags: u32) -> Result<(), u32> {
     path_at(UNLINKAT, dirfd, path, flags, 0).map(|_| ())
 }

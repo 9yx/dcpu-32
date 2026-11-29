@@ -3,11 +3,11 @@
 
 use dcpu32_programs::{io::{diagnostic, read_confirmation, write_all}, startup::Startup};
 use dcpu32_user::{
-    close, dirent::DirEntry, fchmod, fchown, fchownat, fstat, fstatat, ftruncate, futimens,
-    mkdirat, openat, read, read_dir, readlinkat, stat, symlinkat, umask, unlinkat, utimensat,
+    close, dirent::DirEntry, fchmod, fchmodat, fchown, fchownat, fstat, fstatat, ftruncate, futimens,
+    mkfifoat, mkdirat, openat, read, read_dir, readlinkat, stat, symlinkat, umask, unlinkat, utimensat,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, EACCES, ELOOP, ENOENT, ENOTDIR, ENOSPC, EPERM,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_SEARCH, O_WRONLY,
-    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_ISGID, S_ISUID},
+    stat::{Stat, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_ISGID, S_ISUID},
 };
 
 dcpu32_programs::entry!(run);
@@ -169,6 +169,7 @@ impl Copier {
             S_IFDIR => Err(Error::SourceDirectory),
             S_IFREG => self.regular(pair, src, dst, follow),
             S_IFLNK if !follow => self.symbolic(pair, src, dst),
+            S_IFIFO if self.options.recursive => self.fifo(pair, src, dst),
             _ => Err(Error::Unsupported),
         }
     }
@@ -321,6 +322,24 @@ impl Copier {
         if self.options.preserve {
             let _ = fchownat(pair.target_dir, pair.target, src.st_uid, src.st_gid, AT_SYMLINK_NOFOLLOW);
             utimensat(pair.target_dir, pair.target, Some([src.st_atim, src.st_mtim]), AT_SYMLINK_NOFOLLOW)?;
+        }
+        Ok(())
+    }
+
+    fn fifo(&self, pair: Pair<'_>, src: Stat, dst: Option<Stat>) -> CopyResult<()> {
+        if dst.is_some() && self.options.interactive && !approve(pair.target)? {
+            return Ok(());
+        }
+        mkfifoat(pair.target_dir, pair.target, self.permissions(src))?;
+        if self.options.preserve {
+            let flags = AT_SYMLINK_NOFOLLOW;
+            let mut mode = src.st_mode & 0o7777;
+            if fchownat(pair.target_dir, pair.target, src.st_uid, src.st_gid, flags).is_err() {
+                mode &= !(S_ISUID | S_ISGID);
+            }
+            let permissions = fchmodat(pair.target_dir, pair.target, mode, flags);
+            let times = utimensat(pair.target_dir, pair.target, Some([src.st_atim, src.st_mtim]), flags);
+            permissions.and(times)?;
         }
         Ok(())
     }
