@@ -1,11 +1,11 @@
 //! Static DCPU32-ELF1 loading and userspace process entry layout (ABI §§5–6).
 //! The destination is private until the caller commits a successful load.
-use dcpu32_os_abi::EXEC_ARG_MAX;
+use dcpu32_os_abi::{vm, EXEC_ARG_MAX};
 
 pub(super) const ENOEXEC: u32 = 8;
 pub(super) const E2BIG: u32 = 7;
 const EINVAL: u32 = 22;
-const PAGE: u32 = 4096;
+const PAGE: u32 = vm::PAGE_SIZE;
 pub(super) const STACK_TOP: u32 = 0x8000_0000;
 const STACK_SIZE: u32 = 65536;
 const MMIO: u32 = 0xffff_0000;
@@ -153,6 +153,7 @@ pub(super) fn load(
         let end = va.checked_add(size).ok_or(EINVAL)?;
         if va < PAGE
             || end > MMIO
+            || (va < vm::END && end > vm::START)
             || (va < launch_end && end > STACK_TOP - STACK_SIZE)
             || va < previous_end
             || (flags != previous_flags && va < previous_end.next_multiple_of(PAGE))

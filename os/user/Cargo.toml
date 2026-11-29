@@ -138,6 +138,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "vm-probe"
+path = "src/bin/vm-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "poll-probe"
 path = "src/bin/poll-probe.rs"
 test = false

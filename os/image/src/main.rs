@@ -6,6 +6,7 @@ use dcpu32_adapters::{
     user::PROGRAM_BASE,
 };
 use dcpu32_application::boot::{populate, BootMemory, Region};
+use dcpu32_os_abi::vm;
 use dcpu32_os_abi::{
     BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_SERVICES, BOOT_TASKS,
     BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT,
@@ -13,12 +14,14 @@ use dcpu32_os_abi::{
 use std::{env, fs, process::ExitCode};
 
 const MIN_RAM: u32 = 16 << 20;
-const PAGE: u32 = 4096;
+const PAGE: u32 = vm::PAGE_SIZE;
 const USER_STACK: u32 = 0x8000_0000;
 
 fn layout<'a>(file: &'a [u8]) -> Result<Layout<'a>, String> {
     let mut options = LoadOptions::new(USER_STACK);
-    options.reserved = vec![0..u64::from(PAGE), 0xffff_0000..1u64 << 32];
+    options.reserved = vec![
+        0..u64::from(PAGE), u64::from(vm::START)..u64::from(vm::END), 0xffff_0000..1u64 << 32,
+    ];
     Image::parse(file)
         .and_then(|image| image.validate(&options))
         .map_err(|err| err.to_string())
@@ -237,10 +240,12 @@ mod tests {
         let too_low = example(0x300000, b"test", PAGE);
         let io_collision = example(UART, b"test", PAGE);
         let stack_collision = example(USER_STACK - PAGE, b"test", PAGE);
+        let vm_collision = example(vm::START, b"test", PAGE);
         let too_large = example(PROGRAM_BASE, b"test", MIN_RAM);
         assert!(build(&too_low, &valid, &valid).is_err());
         assert!(build(&valid, &valid, &io_collision).is_err());
         assert!(build(&valid, &stack_collision, &valid).is_err());
+        assert!(build(&valid, &vm_collision, &valid).is_err());
         assert!(build(&too_large, &valid, &valid).is_err());
         assert!(build(&valid, &too_large, &valid).is_err());
     }

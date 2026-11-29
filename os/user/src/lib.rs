@@ -97,6 +97,8 @@ mod stdio;
 #[cfg(target_arch = "dcpu32")]
 pub mod uio;
 #[cfg(target_arch = "dcpu32")]
+pub mod vm;
+#[cfg(target_arch = "dcpu32")]
 pub use uio::{readv, writev};
 #[cfg(target_arch = "dcpu32")]
 pub use client::{

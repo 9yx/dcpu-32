@@ -3,6 +3,7 @@
 //! Launch and IPC constants shared by the image builder, kernel and userspace.
 
 pub mod signal;
+pub mod vm;
 
 pub const MAX_TASKS: usize = 8;
 pub const SERVER_SLOT: usize = 1;

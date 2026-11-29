@@ -2,6 +2,7 @@
 //! A pending call occupies its caller's saved registers until the receiver
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
+use dcpu32_os_abi::vm;
 use dcpu32_os_abi::signal::{
     CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, RESTART_DEFERRED, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
     SIGPENDING, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT,
@@ -194,6 +195,17 @@ pub struct BufferCopy {
     pub len: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmRequest {
+    pub root: u32,
+    pub slot: usize,
+    pub operation: u32,
+    pub address: u32,
+    pub length: u32,
+    pub protection: u32,
+    pub flags: u32,
+}
+
 enum Prepared {
     Fork(usize),
     Exec(ExecImage),
@@ -286,17 +298,18 @@ impl Kernel {
         ptr::null_mut()
     }
 
-    pub fn trap(
+    pub fn trap_with_vm(
         &mut self,
         frame: Context,
         cause: u32,
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
         exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
         transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+        virtual_memory: impl FnMut(VmRequest) -> Result<u32, u32>,
     ) {
         self.tasks[self.current].frame = frame;
         match cause {
-            1 => self.syscall(copy, exec, transfer),
+            1 => self.syscall(copy, exec, transfer, virtual_memory),
             // An externally interrupted task stays runnable with its saved PC.
             0x8000_0000 => {}
             2 | 3 => self.terminate(4), // SIGILL (illegal or privileged instruction)
@@ -304,6 +317,16 @@ impl Kernel {
             _ => self.terminate(11),    // SIGSEGV (unmapped or inaccessible user page)
         }
         self.rotate();
+    }
+
+    #[cfg(test)]
+    fn trap(
+        &mut self, frame: Context, cause: u32,
+        copy: impl FnMut(u32, usize) -> Result<u32, u32>,
+        exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
+        transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+    ) {
+        self.trap_with_vm(frame, cause, copy, exec, transfer, |_| unreachable!("VM port not exercised"));
     }
 
     fn rotate(&mut self) {
@@ -802,10 +825,21 @@ impl Kernel {
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
         exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
         mut transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+        mut virtual_memory: impl FnMut(VmRequest) -> Result<u32, u32>,
     ) {
         let frame = self.tasks[self.current].frame;
         match (frame.regs[EX], self.current) {
             (0, _) => self.terminate((frame.regs[A] & 255) << 8),
+            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT), slot) => {
+                let [length, protection, flags, _] = frame.payload();
+                let request = VmRequest {
+                    root: frame.root, slot, operation, address: frame.regs[A], length, protection, flags,
+                };
+                match virtual_memory(request) {
+                    Ok(address) => self.tasks[slot].frame.complete(0, 0, [address, 0, 0, 0]),
+                    Err(error) => self.tasks[slot].error(error),
+                }
+            }
             (1, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 self.call(SERVER, caller)
             }

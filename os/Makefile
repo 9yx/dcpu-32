@@ -81,6 +81,9 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/signal-wait-probe" "$(BINS)/posix-server-9p" "$(OUT)/signal-wait-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/signal-wait.py "$(EMU)" "$(OUT)/signal-wait.bin" "$(OUT)/signal-wait-9p.bin"
 	LLVM_CONFIG="$(LLVM_CONFIG)" GUEST_RUSTC="$(GUEST_RUSTC)" OUT="$(OUT)" user/tests/check-c-abi.sh
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/vm-probe" "$(BINS)/posix-server" "$(OUT)/vm.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/vm-probe" "$(BINS)/posix-server-9p" "$(OUT)/vm-9p.bin" --archive "$(BINS)/archive-server"
+	python3 tests/vm.py "$(EMU)" "$(BINS)/vm-probe" "$(OUT)/vm.bin" "$(OUT)/vm-9p.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/read-probe" "$(BINS)/posix-server" "$(OUT)/console-read.bin"
 	python3 tests/console-read.py "$(EMU)" "$(OUT)/console-read.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/terminal-probe" "$(BINS)/posix-server" "$(OUT)/terminal.bin"

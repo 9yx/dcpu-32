@@ -24,6 +24,7 @@ main:
     CALL getenv
     BNE A, ZERO, fail
     CALL formatted_abi
+    CALL mapped_abi
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -239,6 +240,37 @@ check_print_byte:
     ADDI Y, Y, 1
     ADDI C, C, -1
     BNE C, ZERO, check_print_byte
+    RET
+
+mapped_abi:
+    ADDI SP, SP, -48
+    STW L, [SP+44]
+    STW I, [SP+40]
+    LI A, -1
+    STW A, [SP+16] ; fd
+    STW ZERO, [SP+24] ; off_t, low word
+    STW ZERO, [SP+28] ; high word
+    SET A, ZERO
+    LI B, 4096
+    LI C, 3 ; PROT_READ | PROT_WRITE
+    LI X, 34 ; MAP_PRIVATE | MAP_ANONYMOUS
+    CALL mmap
+    LI B, -1
+    BEQ A, B, fail
+    SET I, A
+    LDW C, [I]
+    BNE C, ZERO, fail
+    LI B, 1
+    LI C, 1 ; PROT_READ
+    CALL mprotect
+    BNE A, ZERO, fail
+    SET A, I
+    LI B, 4096
+    CALL munmap
+    BNE A, ZERO, fail
+    LDW I, [SP+40]
+    LDW L, [SP+44]
+    ADDI SP, SP, 48
     RET
 
 fail:

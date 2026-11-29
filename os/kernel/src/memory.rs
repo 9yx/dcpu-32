@@ -2,12 +2,13 @@
 //! Exec builds in the inactive one until the scheduler commits its new root.
 #[path = "exec.rs"]
 mod exec;
+mod anonymous;
 
 use crate::scheduler::{BufferCopy, BufferOperation, ExecImage, ExecRequest, VectorCopy};
 use core::{ops::Range, ptr, slice};
-use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_VECTOR_MAX, MAX_TASKS};
+use dcpu32_os_abi::{vm, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_VECTOR_MAX, MAX_TASKS};
 
-const PAGE: u32 = 4096;
+const PAGE: u32 = vm::PAGE_SIZE;
 const _: () = assert!(IO_BUFFER_MAX <= PAGE as usize);
 const ENTRIES: u32 = PAGE / 4;
 const FRAME: u32 = !(PAGE - 1);
@@ -638,6 +639,7 @@ mod tests {
             (second + 24, 2),
             (second + 8, 0x4200), // same virtual page as RX code, different rights
             (second + 8, 0x8000_0200),
+            (second + 8, vm::START + 0x200),
             (second + 8, 0x7fff_0200),
             (second + 8, 0x200),
             (second + 8, 0xffff_0200),
