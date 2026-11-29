@@ -6,6 +6,41 @@ use dcpu32_user::{chdir, execve, exit, fork, mkdir, read, rmdir, waitpid, ENOENT
 
 dcpu32_programs::entry!(run);
 
+fn check_process_snapshot() {
+    use dcpu32_user::process::{snapshot, ProcessStatus, MAX_TASKS};
+    use dcpu32_user::{getpid, setsid, setuid, waitid, EOVERFLOW, P_PID, WEXITED, WNOWAIT};
+
+    fn status(pid: u32) -> Option<ProcessStatus> {
+        let mut rows = [ProcessStatus::EMPTY; MAX_TASKS];
+        let count = snapshot(&mut rows).unwrap();
+        rows[..count].iter().copied().find(|row| row.pid == pid)
+    }
+
+    let parent = getpid().unwrap();
+    let original = status(parent).unwrap();
+    assert!(original.command.starts_with(b"check-cwd\0"));
+    assert_eq!(snapshot(&mut []), Err(EOVERFLOW));
+    let child = fork().unwrap();
+    if child == 0 {
+        let pid = getpid().unwrap();
+        let row = status(pid).unwrap();
+        assert_eq!(row.parent, parent);
+        assert_eq!(row.command, original.command);
+        assert_eq!(setsid(), Ok(pid as i32));
+        setuid(1000).unwrap();
+        assert_eq!(dcpu32_user::resource::nice(5), Ok(5));
+        assert!(status(parent).is_none());
+        exit(0);
+    }
+    let waited = waitid(P_PID, child as u32, WEXITED | WNOWAIT).unwrap().unwrap();
+    assert_eq!(waited.status, 0);
+    let row = status(child as u32).unwrap();
+    assert_eq!((row.state, row.euid, row.nice, row.console), (b'Z', 1000, 5, false));
+    assert_eq!((row.sid, row.pgid), (child as u32, child as u32));
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert!(status(child as u32).is_none());
+}
+
 fn check_renice() {
     use dcpu32_user::resource::{getpriority, nice, PRIO_PROCESS};
     use dcpu32_user::{close, getpgrp, pipe, setpgid, setuid, write};
@@ -60,6 +95,10 @@ fn check_renice() {
 
 fn run(start: &Startup<'_>) -> i32 {
     let option = start.operands().next();
+    if option == Some(b"--ps-snapshot") {
+        check_process_snapshot();
+        return 0;
+    }
     if option == Some(b"--id-live") {
         dcpu32_user::setgroups(&[0, 7, 7, 8, 999]).unwrap();
         dcpu32_user::setegid(7).unwrap();

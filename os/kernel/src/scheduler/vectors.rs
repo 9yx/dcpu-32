@@ -22,6 +22,7 @@ pub struct VectorCopy<'a> {
 pub enum BufferOperation<'a> {
     Copy(BufferCopy),
     ReadUser { root: u32, address: u32, output: &'a mut [u8] },
+    WriteUser { root: u32, address: u32, bytes: &'a [u8] },
     Describe { root: u32, address: u32, spans: &'a mut [VectorSpan] },
     Vector(VectorCopy<'a>),
 }

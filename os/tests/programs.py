@@ -372,6 +372,30 @@ cat /id-success
             for image in shell_images:
                 expect(run(image, volume, 180_000_000, "--events", id_events), expected)
             print("POSIX id passed with real and effective identities, account membership and distinct groups")
+            ps_script = b"""
+test "$(ps -p "$$" -o comm=)" = sh || exit 1
+test "$(ps -p "$$" -o pid=)" = "$$" || exit 2
+test "$(ps -A -o comm= | wc -l)" -ge 3 || exit 3
+test "$(ps -t tty -p "$$" -o pid= | wc -l)" -ge 3 || exit 4
+test "$(ps -p "$$" -o 'comm=Custom Command')" = 'Custom Command
+sh' || exit 5
+ps -p 999999 -o comm= && exit 6
+check-cwd --ps-snapshot || exit 7
+cat /ps-success
+"""
+            ps_programs = {
+                "bin/ps": (args.bins / "ps").read_bytes(),
+                "bin/wc": programs["bin/wc"],
+                **{name: nice_programs[name] for name in ("bin/sh", "bin/cat", "bin/test", "bin/check-cwd")},
+            }
+            disk(volume, ps_programs, {"ps-main": ps_script, "ps-success": b"ps ok\n"})
+            commands = b"sh /ps-main\ncheck-cwd --arguments \"$?\"\nexit\n"
+            ps_events = temp / "ps.events"
+            ps_events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            for image in shell_images:
+                expect(run(image, volume, 180_000_000, "--events", ps_events),
+                       b'$ sh /ps-main\nps ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
+            print("POSIX ps snapshot passed with selectors, command names, credentials and process lifetime")
             limits = b"""
 test "$(ulimit)" = unlimited || exit 1
 ulimit -f 3 || exit 2

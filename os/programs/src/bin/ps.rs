@@ -1,0 +1,280 @@
+#![no_std]
+#![no_main]
+extern crate alloc;
+
+use alloc::{string::String, vec::Vec};
+use core::fmt::Write;
+use dcpu32_programs::{accounts, io::{diagnostic, number, write_all}, startup::Startup};
+use dcpu32_user::{
+    allocator::Allocator,
+    getpid,
+    process::{snapshot, ProcessStatus, MAX_TASKS},
+};
+
+dcpu32_programs::entry!(run);
+
+#[global_allocator]
+static ALLOCATOR: Allocator = Allocator;
+
+#[derive(Clone, Copy)]
+enum Selection {
+    All,
+    Console,
+    NonLeader,
+    Pid(u32),
+    Session(u32),
+    RealUser(u32),
+    EffectiveUser(u32),
+    Terminal(bool),
+}
+
+impl Selection {
+    fn matches(self, row: &ProcessStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Console => row.console,
+            Self::NonLeader => row.pid != row.sid,
+            Self::Pid(id) => row.pid == id,
+            Self::Session(id) => row.sid == id,
+            Self::RealUser(id) => row.uid == id,
+            Self::EffectiveUser(id) => row.euid == id,
+            Self::Terminal(console) => row.console == console,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Pid, Parent, Group, Session, Uid, Euid, RealUser, User, Nice, State, Tty, Elapsed, Cpu, CpuPercent, Command,
+}
+
+#[derive(Clone, Copy)]
+struct Column<'a> {
+    field: Field,
+    heading: &'a [u8],
+}
+
+const DEFAULT: &[Column<'static>] = &[
+    Column { field: Field::Pid, heading: b"PID" },
+    Column { field: Field::Tty, heading: b"TTY" },
+    Column { field: Field::Cpu, heading: b"TIME" },
+    Column { field: Field::Command, heading: b"CMD" },
+];
+
+impl Field {
+    fn select(name: &[u8]) -> Option<(Self, &'static [u8])> {
+        Some(match name {
+            b"pid" => (Self::Pid, b"PID"),
+            b"ppid" => (Self::Parent, b"PPID"),
+            b"pgid" => (Self::Group, b"PGID"),
+            b"sid" => (Self::Session, b"SID"),
+            b"uid" => (Self::Uid, b"UID"),
+            b"euid" => (Self::Euid, b"EUID"),
+            b"ruser" => (Self::RealUser, b"RUSER"),
+            b"user" => (Self::User, b"USER"),
+            b"nice" => (Self::Nice, b"NI"),
+            b"state" | b"s" => (Self::State, b"S"),
+            b"tty" => (Self::Tty, b"TT"),
+            b"etime" => (Self::Elapsed, b"ELAPSED"),
+            b"time" => (Self::Cpu, b"TIME"),
+            b"pcpu" => (Self::CpuPercent, b"%CPU"),
+            b"comm" => (Self::Command, b"COMMAND"),
+            _ => return None,
+        })
+    }
+}
+
+fn split(byte: &u8) -> bool {
+    matches!(*byte, b' ' | b'\t' | b',')
+}
+
+fn format_columns<'a>(mut format: &'a [u8], columns: &mut Vec<Column<'a>>) -> Option<()> {
+    let before = columns.len();
+    while let Some(start) = format.iter().position(|byte| !split(byte)) {
+        format = &format[start..];
+        let end = format.iter().position(|byte| split(byte) || *byte == b'=').unwrap_or(format.len());
+        let (field, heading) = Field::select(&format[..end])?;
+        let tail = &format[end..];
+        if let Some(heading) = tail.strip_prefix(b"=") {
+            columns.push(Column { field, heading });
+            break;
+        }
+        columns.push(Column { field, heading });
+        format = tail;
+    }
+    (before != columns.len()).then_some(())
+}
+
+fn decimal(bytes: &[u8]) -> Option<u32> {
+    if !bytes.first()?.is_ascii_digit() {
+        return None;
+    }
+    core::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn select_list(flag: u8, values: &[u8], selections: &mut Vec<Selection>) -> Option<()> {
+    let before = selections.len();
+    for item in values.split(split).filter(|entry| !entry.is_empty()) {
+        selections.push(match flag {
+            b'p' => Selection::Pid(decimal(item)?),
+            b'g' => Selection::Session(decimal(item)?),
+            b'U' => Selection::RealUser(accounts::uid(item).or_else(|| decimal(item))?),
+            b'u' => Selection::EffectiveUser(accounts::uid(item).or_else(|| decimal(item))?),
+            b't' => Selection::Terminal(match item {
+                b"tty" | b"/dev/tty" => true,
+                b"?" => false,
+                _ => return None,
+            }),
+            _ => return None,
+        });
+    }
+    (before != selections.len()).then_some(())
+}
+
+fn run(start: &Startup<'_>) -> i32 {
+    let mut args = start.operands();
+    let mut columns = Vec::new();
+    let mut selections = Vec::new();
+    while let Some(option) = args.next() {
+        if option == b"--" && args.next().is_none() {
+            break;
+        }
+        let Some(flags) = option.strip_prefix(b"-").filter(|flags| !flags.is_empty()) else {
+            return usage();
+        };
+        for (index, &flag) in flags.iter().enumerate() {
+            match flag {
+                b'A' | b'e' => selections.push(Selection::All),
+                b'a' => selections.push(Selection::Console),
+                b'd' => selections.push(Selection::NonLeader),
+                b'w' => (), // Default columns already fit within LINE_MAX.
+                b'o' | b'p' | b'g' | b'U' | b'u' | b't' => {
+                    let tail = &flags[index + 1..];
+                    let value = if tail.is_empty() { args.next() } else { Some(tail) };
+                    let parsed = value.and_then(|value| {
+                        if flag == b'o' { format_columns(value, &mut columns) } else { select_list(flag, value, &mut selections) }
+                    });
+                    if parsed.is_none() {
+                        return usage();
+                    }
+                    break;
+                }
+                _ => return usage(),
+            }
+        }
+    }
+    let columns = if columns.is_empty() { DEFAULT } else { &columns };
+    let mut records = [ProcessStatus::EMPTY; MAX_TASKS];
+    let result = (|| {
+        let count = snapshot(&mut records)?;
+        let records = &records[..count];
+        let pid = getpid()?;
+        let caller = records.iter().find(|row| row.pid == pid).ok_or(dcpu32_user::ESRCH)?;
+        render(records, caller, columns, &selections)
+    })();
+    match result {
+        Ok(found) => i32::from(!found),
+        Err(_) => {
+            diagnostic(b"ps", b"", b"cannot read or write process status");
+            1
+        }
+    }
+}
+
+fn usage() -> i32 {
+    diagnostic(b"ps", b"", b"usage: ps [-aAdew] [-p PIDs] [-g SIDs] [-U users] [-u users] [-t terminals] [-o format]...");
+    2
+}
+
+fn render(records: &[ProcessStatus], caller: &ProcessStatus, columns: &[Column<'_>], selections: &[Selection]) -> Result<bool, u32> {
+    let mut line = Vec::new();
+    if columns.iter().any(|column| !column.heading.is_empty()) {
+        for (index, column) in columns.iter().enumerate() {
+            if index != 0 { line.push(b' '); }
+            line.extend_from_slice(column.heading);
+        }
+        line.push(b'\n');
+        write_all(1, &line)?;
+    }
+    let mut duration = String::new();
+    let mut found = false;
+    for row in records {
+        let selected = if selections.is_empty() {
+            row.euid == caller.euid && row.console == caller.console
+        } else {
+            selections.iter().any(|selection| selection.matches(row))
+        };
+        if !selected {
+            continue;
+        }
+        found = true;
+        line.clear();
+        for (index, column) in columns.iter().enumerate() {
+            if index != 0 { line.push(b' '); }
+            let start = line.len();
+            cell(row, column.field, &mut line, &mut duration);
+            if index + 1 < columns.len() && line.len() - start < column.heading.len() {
+                line.resize(start + column.heading.len(), b' ');
+            }
+        }
+        line.push(b'\n');
+        write_all(1, &line)?;
+    }
+    Ok(found)
+}
+
+fn cell(row: &ProcessStatus, field: Field, output: &mut Vec<u8>, duration: &mut String) {
+    let n = match field {
+        Field::Pid => row.pid,
+        Field::Parent => row.parent,
+        Field::Group => row.pgid,
+        Field::Session => row.sid,
+        Field::Uid => row.uid,
+        Field::Euid => row.euid,
+        Field::RealUser | Field::User => {
+            let id = if matches!(field, Field::User) { row.euid } else { row.uid };
+            let mut name = [0; 255];
+            if let Some(length) = accounts::user_name(id, &mut name) {
+                if length != 0 && name[..length].iter().all(|byte| byte.is_ascii_graphic()) {
+                    output.extend_from_slice(&name[..length]);
+                    return;
+                }
+            }
+            id
+        }
+        Field::CpuPercent => {
+            let percent = row.cpu_us.saturating_mul(100).checked_div(row.elapsed_us).unwrap_or(0);
+            output.extend_from_slice(number(percent, &mut [0; 20]));
+            return;
+        }
+        Field::State => { output.push(row.state); return; }
+        Field::Tty => { output.extend_from_slice(if row.console { b"tty" } else { b"?" }); return; }
+        Field::Nice => {
+            if row.nice < 0 { output.push(b'-'); }
+            row.nice.unsigned_abs()
+        }
+        Field::Command => {
+            let length = row.command.iter().position(|&byte| byte == 0).unwrap_or(row.command.len());
+            if length == 0 {
+                output.push(b'?');
+            } else {
+                output.extend(row.command[..length].iter().map(|&byte| if (b' '..=b'~').contains(&byte) { byte } else { b'?' }));
+            }
+            return;
+        }
+        Field::Elapsed | Field::Cpu => {
+            let seconds = if matches!(field, Field::Elapsed) { row.elapsed_us } else { row.cpu_us } / 1_000_000;
+            duration.clear();
+            let days = seconds / 86_400;
+            let hours = seconds / 3_600 % 24;
+            if days != 0 { write!(duration, "{days}-").unwrap(); }
+            if matches!(field, Field::Cpu) || hours != 0 || days != 0 {
+                write!(duration, "{hours:02}:").unwrap();
+            }
+            write!(duration, "{:02}:{:02}", seconds / 60 % 60, seconds % 60).unwrap();
+            output.extend_from_slice(duration.as_bytes());
+            return;
+        }
+    };
+    output.extend_from_slice(number(n.into(), &mut [0; 20]));
+}

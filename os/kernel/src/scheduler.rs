@@ -2,6 +2,7 @@
 //! A pending call occupies its caller's saved registers until the receiver
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
+use dcpu32_os_abi::process::{self as process_abi, CommandName, NAME_BYTES};
 use dcpu32_os_abi::vm;
 use dcpu32_os_abi::signal::{
     CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, RESTART_DEFERRED, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
@@ -131,6 +132,8 @@ struct Task {
     cpu_times: CpuTimes,
     address_limit: [u32; 2],
     nice: i8,
+    command: CommandName,
+    started_us: u64,
     interrupted: InterruptedCall,
     vector: VectorGrant,
 }
@@ -151,6 +154,8 @@ impl Task {
         cpu_times: CpuTimes::ZERO,
         address_limit: [dcpu32_os_abi::RLIM_INFINITY; 2],
         nice: 0,
+        command: [0; NAME_BYTES],
+        started_us: 0,
         interrupted: InterruptedCall::None,
         vector: VectorGrant::EMPTY,
     };
@@ -202,6 +207,7 @@ pub struct ExecImage {
     pub pc: u32,
     pub sp: u32,
     pub start_block: u32,
+    pub command: CommandName,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,6 +328,12 @@ impl Kernel {
             self.rotate();
         }
         ptr::null_mut()
+    }
+
+    pub fn set_boot_names(&mut self, names: &[CommandName]) {
+        for (task, name) in self.tasks[..self.slot_end].iter_mut().zip(names) {
+            task.command = *name;
+        }
     }
 
     pub fn syscall_trap(
@@ -591,6 +603,8 @@ impl Kernel {
             cpu_times: self.tasks[parent].cpu_times.forked(),
             address_limit: self.tasks[parent].address_limit,
             nice: self.tasks[parent].nice,
+            command: self.tasks[parent].command,
+            started_us: self.clock_elapsed,
             interrupted: InterruptedCall::None,
             vector: VectorGrant::EMPTY,
         };
@@ -758,6 +772,7 @@ impl Kernel {
                 frame.regs[SP] = image.sp;
                 self.tasks[slot].frame = frame;
                 self.tasks[slot].executed = true;
+                self.tasks[slot].command = image.command;
                 self.tasks[slot].signals.exec();
             }
             Some(Prepared::Exec(image)) => {
@@ -901,6 +916,9 @@ impl Kernel {
         let frame = self.tasks[self.current].frame;
         match (frame.regs[EX], self.current) {
             (0, _) => self.terminate(ChildStatus::Exited(frame.regs[A] as i32)),
+            (process_abi::SNAPSHOT, caller) if !self.is_service(caller) => {
+                self.snapshot_processes(caller, frame.regs[A], frame.regs[B] as usize, &mut transfer);
+            }
             (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT), slot) => {
                 let [length, protection, flags, _] = frame.payload();
                 let request = VmRequest {
@@ -1133,6 +1151,33 @@ mod tests {
 
     fn boot_four() -> Kernel {
         boot_four_with_archive(false)
+    }
+
+    #[test]
+    fn process_snapshot_copies_only_visible_records_to_the_callers_root() {
+        use dcpu32_os_abi::process::{ProcessStatus, RECORD_BYTES};
+
+        let mut kernel = boot_four_with_archive(true);
+        let uid = UserIds { real: 1000, effective: 1000, saved: 1000 };
+        kernel.tasks[CLIENT].user_ids = uid;
+        kernel.tasks[ARCHIVE_SLOT].user_ids = uid;
+        kernel.tasks[3].user_ids = uid;
+        kernel.tasks[3].nice = 9;
+        kernel.tasks[3].started_us = 1_000;
+        kernel.clock_elapsed = 2_000;
+        kernel.snapshot_processes(CLIENT, 0x4000, 1, &mut |_| unreachable!("partial snapshot"));
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        kernel.snapshot_processes(CLIENT, 0x4000, 2, &mut |operation| {
+            let BufferOperation::WriteUser { root, address, bytes } = operation else {
+                unreachable!()
+            };
+            assert_eq!((root, address, bytes.len()), (0x2000, 0x4000, 2 * RECORD_BYTES));
+            let first = ProcessStatus::decode(bytes[..RECORD_BYTES].try_into().unwrap());
+            let other = ProcessStatus::decode(bytes[RECORD_BYTES..].try_into().unwrap());
+            assert_eq!((first.pid, other.pid, other.nice, other.elapsed_us), (1, 4, 9, 1_000));
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], 2);
     }
 
     fn boot_four_with_archive(archive: bool) -> Kernel {
@@ -2539,6 +2584,7 @@ mod tests {
         pc: 0x500000,
         sp: 0x7fff_f000,
         start_block: 0x7fff_f040,
+        command: [b'n'; NAME_BYTES],
     };
 
     fn exec(k: &mut Kernel, pid: u32, load: impl FnMut(ExecRequest) -> Result<ExecImage, u32>) {
@@ -2551,6 +2597,7 @@ mod tests {
     #[test]
     fn exec_commits_fresh_entry_registers_after_authenticated_reply() {
         let mut k = boot();
+        k.set_boot_names(&[[b'o'; NAME_BYTES]]);
         let (child, pid) = fork(&mut k, CLIENT);
         let (grandchild, _) = fork(&mut k, child);
         k.tasks[child].frame.regs[9] = 0xfeed;
@@ -2581,6 +2628,7 @@ mod tests {
         run(&mut k, SERVER, 3, pid + MAX_TASKS as u32, [0; 4]);
         assert_eq!(k.tasks[child].state, State::AwaitingReply);
         assert_eq!(k.tasks[child].frame.regs, old.regs);
+        assert_eq!(k.tasks[child].command, [b'o'; NAME_BYTES]);
         run(&mut k, SERVER, 3, pid, [0; 4]);
         let mut retired = std::vec::Vec::new();
         k.release_retired(|root| retired.push(root));
@@ -2591,6 +2639,8 @@ mod tests {
             (pid, 1, State::Ready)
         );
         assert_eq!(k.tasks[grandchild].parent, pid);
+        assert_eq!(process.command, NEW_IMAGE.command);
+        assert_eq!(k.tasks[grandchild].command, [b'o'; NAME_BYTES]);
         assert_eq!(
             (process.frame.pc, process.frame.root),
             (NEW_IMAGE.pc, NEW_IMAGE.root)
@@ -2605,6 +2655,7 @@ mod tests {
     fn exec_load_failure_reply_error_and_server_death_preserve_old_memory_and_pc() {
         for server_dies in [false, true] {
             let mut k = boot();
+            k.set_boot_names(&[[b'o'; NAME_BYTES]]);
             run(&mut k, CLIENT, 1, SERVER_PID, [66; 4]);
             run(&mut k, SERVER, 2, 0, [0; 4]);
             let old = k.tasks[CLIENT].frame;
@@ -2626,6 +2677,7 @@ mod tests {
             assert!(retired.contains(&NEW_IMAGE.root));
             assert!(!retired.contains(&old.root));
             assert_eq!(k.tasks[CLIENT].state, State::Ready);
+            assert_eq!(k.tasks[CLIENT].command, [b'o'; NAME_BYTES]);
             assert_eq!(
                 (k.tasks[CLIENT].frame.pc, k.tasks[CLIENT].frame.root),
                 (old.pc, old.root)

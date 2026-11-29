@@ -1,6 +1,7 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
-use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL, SERVER};
+use super::{task_slot, BufferOperation, Kernel, State, Task, ECHILD, EINVAL, SERVER};
+use dcpu32_os_abi::process::{ProcessStatus, RECORD_BYTES};
 use super::signal::SignalOrigin;
 use dcpu32_os_abi::signal::{
     CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, RESTART_DEFERRED,
@@ -17,6 +18,7 @@ const ESRCH: u32 = 3;
 const EACCES: u32 = 13;
 const ENOTTY: u32 = 25;
 const EIO: u32 = 5;
+const EOVERFLOW: u32 = 75;
 const CONSOLE_SESSION: u32 = 1;
 // Private bit distinguishing the two reply formats in a blocked wait.
 const WAIT_INFO: u32 = 1 << 31;
@@ -110,6 +112,57 @@ pub(super) fn listed(task: &Task) -> bool {
 }
 
 impl Kernel {
+    pub(super) fn snapshot_processes(
+        &mut self, caller: usize, address: u32, capacity: usize,
+        transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+    ) {
+        if capacity > MAX_TASKS {
+            return self.tasks[caller].error(EINVAL);
+        }
+        let mut records = [0; MAX_TASKS * RECORD_BYTES];
+        let mut count = 0;
+        let euid = self.tasks[caller].user_ids.effective;
+        for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
+            if self.is_service(slot) || !listed(task) {
+                continue;
+            }
+            let ids = task.user_ids;
+            if euid != 0 && euid != ids.real && euid != ids.effective {
+                continue;
+            }
+            if count == capacity {
+                return self.tasks[caller].error(EOVERFLOW);
+            }
+            let state = if matches!(task.state, State::Zombie(_)) {
+                b'Z'
+            } else if task.stopped {
+                b'T'
+            } else if task.runnable() {
+                b'R'
+            } else {
+                b'S'
+            };
+            let record = ProcessStatus {
+                pid: task.pid, parent: task.parent, pgid: task.membership.group,
+                sid: task.membership.session, uid: ids.real, euid: ids.effective,
+                nice: i32::from(task.nice), state,
+                console: self.tasks[0].alive() && task.membership.session == CONSOLE_SESSION,
+                elapsed_us: self.clock_elapsed.saturating_sub(task.started_us),
+                cpu_us: task.cpu_times.total_us(), command: task.command,
+            };
+            let offset = count * RECORD_BYTES;
+            record.encode((&mut records[offset..offset + RECORD_BYTES]).try_into().unwrap());
+            count += 1;
+        }
+        let task = &mut self.tasks[caller];
+        match transfer(BufferOperation::WriteUser {
+            root: task.frame.root, address, bytes: &records[..count * RECORD_BYTES],
+        }) {
+            Ok(()) => task.frame.complete(0, 0, [count as u32, 0, 0, 0]),
+            Err(errno) => task.error(errno),
+        }
+    }
+
     pub(super) fn priority_call(&mut self, op: u32, which: i32, id: u32, value: i32) -> Result<i32, u32> {
         let caller = self.tasks[self.current].user_ids;
         if op == NICE_ADJUST {

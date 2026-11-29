@@ -7,6 +7,7 @@ mod memory;
 mod scheduler;
 
 use core::ptr;
+use dcpu32_os_abi::process::{CommandName, BOOT_NAMES};
 use dcpu32_os_abi::{
     BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_GRAPHICS, BOOT_SERVICES,
     BOOT_TASKS, BOOT_TASK_COUNT, GRAPHICS_SLOT, MAX_BOOT_TASKS, SERVER_SLOT,
@@ -40,6 +41,8 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
     memory.configure(first_free, ram_bytes);
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     kernel.start(&entries[..count], services);
+    let names = unsafe { ptr::read_volatile(BOOT_NAMES as *const [CommandName; MAX_BOOT_TASKS]) };
+    kernel.set_boot_names(&names[..count]);
     kernel.init_realtime(interrupts::realtime_epoch());
     let selected = kernel.selected(|root, address, bytes| memory.write_user(root, address, bytes));
     kernel.account_dispatch(interrupts::now_low());

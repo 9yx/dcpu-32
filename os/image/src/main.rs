@@ -8,12 +8,13 @@ use dcpu32_adapters::{
 };
 use dcpu32_application::boot::{populate, BootMemory, Region};
 use dcpu32_os_abi::vm;
+use dcpu32_os_abi::process::{command_name, BOOT_NAMES, NAME_BYTES};
 use dcpu32_os_abi::{
     BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_GRAPHICS, BOOT_SERVICES,
     BOOT_TASKS, BOOT_TASK_COUNT, GRAPHICS_SLOT, MAX_BOOT_TASKS, SERVER_SLOT,
     BOOT_ARCHIVE_CONFIG, boot_mount_member,
 };
-use std::{env, fs, process::ExitCode};
+use std::{env, fs, path::Path, process::ExitCode};
 
 const MIN_RAM: u32 = 16 << 20;
 const PAGE: u32 = vm::PAGE_SIZE;
@@ -145,9 +146,13 @@ fn run() -> Result<(), String> {
     let [kernel, client, server, output, additional @ ..] = paths.as_slice() else {
         return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin [--archive ARCHIVE.elf [--mount-at /DIRECTORY] [--graphics HGC.elf]] [CLIENT.elf ...]".into());
     };
+    let mut commands = vec![client, server];
     let read = |path| fs::read(path).map_err(|e| format!("{path:?}: {e}"));
     let (archive, additional) = match additional {
-        [flag, archive, clients @ ..] if flag == "--archive" => (Some(read(archive)?), clients),
+        [flag, archive, clients @ ..] if flag == "--archive" => {
+            commands.push(archive);
+            (Some(read(archive)?), clients)
+        }
         [flag] if flag == "--archive" => return Err("--archive requires an ELF path".into()),
         clients => (None, clients),
     };
@@ -157,15 +162,25 @@ fn run() -> Result<(), String> {
         clients => (b"/".as_slice(), clients),
     };
     let (graphics, additional) = match additional {
-        [flag, graphics, clients @ ..] if flag == "--graphics" => (Some(read(graphics)?), clients),
+        [flag, graphics, clients @ ..] if flag == "--graphics" => {
+            commands.push(graphics);
+            (Some(read(graphics)?), clients)
+        }
         [flag] if flag == "--graphics" => return Err("--graphics requires an ELF path".into()),
         clients => (None, clients),
     };
     if additional.len() + 2 + usize::from(archive.is_some()) + usize::from(graphics.is_some()) > MAX_BOOT_TASKS {
         return Err(format!("image supports at most {MAX_BOOT_TASKS} boot tasks"));
     }
+    commands.extend(additional);
     let additional = additional.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-    let image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, archive.as_deref(), graphics.as_deref(), &additional, mount_at)?;
+    let mut image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, archive.as_deref(), graphics.as_deref(), &additional, mount_at)?;
+    for (slot, path) in commands.into_iter().enumerate() {
+        let offset = BOOT_NAMES as usize + slot * NAME_BYTES;
+        if let Some(name) = Path::new(path).file_name() {
+            image[offset..offset + NAME_BYTES].copy_from_slice(&command_name(name.as_encoded_bytes()));
+        }
+    }
     fs::write(output, image).map_err(|e| format!("{output:?}: {e}"))
 }
 

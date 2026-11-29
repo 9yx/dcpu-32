@@ -86,6 +86,7 @@ impl ForkMemory {
         match operation {
             BufferOperation::Copy(request) => unsafe { self.copy_to_caller_in(0, request) },
             BufferOperation::ReadUser { root, address, output } => ram.copy_user(root, address, output),
+            BufferOperation::WriteUser { root, address, bytes } => ram.write_user(root, address, bytes),
             BufferOperation::Describe { root, address, spans } => {
                 if address == 0 {
                     return Err(EFAULT);
@@ -209,6 +210,11 @@ impl ForkMemory {
             pc,
             sp: exec::STACK_TOP,
             start_block: exec::STACK_TOP,
+            command: if args[..2] == [0, 0] {
+                [0; dcpu32_os_abi::process::NAME_BYTES]
+            } else {
+                dcpu32_os_abi::process::command_name(&args[dcpu32_os_abi::EXEC_ARG_HEADER_BYTES..])
+            },
         })
     }
 

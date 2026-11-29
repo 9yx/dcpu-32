@@ -25,6 +25,10 @@ impl CpuTimes {
     pub fn forked(self) -> Self {
         Self { limit: CpuLimit { warned: false, ..self.limit }, ..Self::ZERO }
     }
+
+    pub(super) fn total_us(self) -> u64 {
+        self.user.saturating_add(self.system)
+    }
 }
 
 #[derive(Clone, Copy)]
