@@ -1,5 +1,26 @@
 //! Process snapshots obtained without walking live task slots one at a time.
 pub use dcpu32_os_abi::{process::ProcessStatus, MAX_TASKS};
+pub use dcpu32_os_abi::process::ARGUMENT_BYTES;
+
+/// Read the available prefix of the original argv with NUL separators.
+/// The final argument may be incomplete. The returned length can be zero.
+#[cfg(target_arch = "dcpu32")]
+pub fn arguments(pid: u32, output: &mut [u8]) -> Result<usize, u32> {
+    use dcpu32_os_abi::process::READ_ARGUMENTS;
+
+    let capacity = output.len().min(ARGUMENT_BYTES);
+    let reply = crate::transport::invoke(
+        READ_ARGUMENTS, pid, [output.as_mut_ptr() as u32, capacity as u32, 0, 0],
+    );
+    let length = reply.words[0] as usize;
+    if reply.status != 0 {
+        return Err(if length == 0 { crate::EIO } else { reply.words[0] });
+    }
+    if length > capacity {
+        return Err(crate::EIO);
+    }
+    Ok(length)
+}
 
 #[cfg(target_arch = "dcpu32")]
 pub fn snapshot(output: &mut [ProcessStatus]) -> Result<usize, u32> {

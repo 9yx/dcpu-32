@@ -2,7 +2,7 @@
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, BufferOperation, Kernel, State, Task, ECHILD, EINVAL, SERVER};
 use dcpu32_os_abi::process::{
-    ProcessStatus, LEGACY_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_WITH_GROUPS,
+    ProcessStatus, ARGUMENT_BYTES, LEGACY_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_WITH_GROUPS,
     SNAPSHOT_WITH_MEMORY,
 };
 use super::signal::SignalOrigin;
@@ -114,7 +114,73 @@ pub(super) fn listed(task: &Task) -> bool {
     !matches!(task.state, State::Dead | State::ForkPending)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchArguments {
+    bytes: [u8; ARGUMENT_BYTES],
+    len: usize,
+}
+
+impl LaunchArguments {
+    pub const EMPTY: Self = Self { bytes: [0; ARGUMENT_BYTES], len: 0 };
+
+    pub(crate) fn capture(bytes: &[u8]) -> Self {
+        let mut arguments = Self::EMPTY;
+        arguments.len = bytes.len().min(ARGUMENT_BYTES);
+        arguments.bytes[..arguments.len].copy_from_slice(&bytes[..arguments.len]);
+        arguments
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ProcessArguments {
+    pub(super) launch: LaunchArguments,
+    pub(super) owner: Option<u32>,
+}
+
+impl ProcessArguments {
+    pub(super) const EMPTY: Self = Self { launch: LaunchArguments::EMPTY, owner: None };
+}
+
+pub(super) fn argument_owner(task: &Task) -> Option<u32> {
+    let ids = task.user_ids;
+    (ids.real == ids.effective && ids.saved == ids.effective && task.group_ids[0] == task.group_ids[1])
+        .then_some(ids.effective)
+}
+
 impl Kernel {
+    pub(super) fn read_process_arguments(
+        &mut self, caller: usize, pid: u32, address: u32, capacity: usize,
+        transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+    ) {
+        let Some(slot) = task_slot(pid).filter(|&slot| {
+            self.tasks[slot].pid == pid && listed(&self.tasks[slot]) && !self.is_service(slot)
+        }) else {
+            return self.tasks[caller].error(ESRCH);
+        };
+        let arguments = &self.arguments[slot];
+        let reader = self.tasks[caller].user_ids.effective;
+        if reader != 0 && caller != slot &&
+            (arguments.owner != Some(reader) || argument_owner(&self.tasks[slot]) != Some(reader))
+        {
+            return self.tasks[caller].error(ESRCH);
+        }
+        let bytes = arguments.launch.as_bytes();
+        let bytes = &bytes[..bytes.len().min(capacity)];
+        let task = &mut self.tasks[caller];
+        if !bytes.is_empty() {
+            if let Err(errno) = transfer(BufferOperation::WriteUser {
+                root: task.frame.root, address, bytes,
+            }) {
+                return task.error(errno);
+            }
+        }
+        task.frame.complete(0, 0, [bytes.len() as u32, 0, 0, 0]);
+    }
+
     pub(super) fn snapshot_processes(
         &mut self, caller: usize, address: u32, capacity: usize, version: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,

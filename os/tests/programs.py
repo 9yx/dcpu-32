@@ -384,6 +384,8 @@ check-cwd --ps-snapshot || exit 7
 test "$(check-cwd --ps-groups 7)" = '7 8 staff active' || exit 8
 check-cwd --ps-groups 8 && exit 9
 size=$(ps -p "$$" -o vsz=) && test "$size" -gt 0 && test "$((size % 4))" -eq 0 || exit 10
+test "$(ps -p "$$" -o args=)" = 'sh /ps-main spaced argument' || exit 11
+test "$(ps -p 1 -o args=)" = '[sh]' || exit 12
 cat /ps-success
 """
             ps_programs = {
@@ -395,12 +397,13 @@ cat /ps-success
                 "ps-main": ps_script, "ps-success": b"ps ok\n",
                 "etc/group": b"staff:x:7:\nactive:x:8:\n",
             }, directories=("etc",))
-            commands = b"sh /ps-main\ncheck-cwd --arguments \"$?\"\nexit\n"
+            commands = b"ARGV_ENV_ONLY=secret sh /ps-main 'spaced argument'\ncheck-cwd --arguments \"$?\"\nexit\n"
             ps_events = temp / "ps.events"
             ps_events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             for image in shell_images:
                 expect(run(image, volume, 180_000_000, "--events", ps_events),
-                       b'$ sh /ps-main\nps ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
+                       b"$ ARGV_ENV_ONLY=secret sh /ps-main 'spaced argument'\n"
+                       b'ps ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
             print("POSIX ps snapshot passed with selectors, command names, credentials and process lifetime")
             limits = b"""
 test "$(ulimit)" = unlimited || exit 1

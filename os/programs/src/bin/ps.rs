@@ -8,7 +8,7 @@ use dcpu32_programs::{accounts, io::{diagnostic, number, write_all}, startup::St
 use dcpu32_user::{
     allocator::Allocator,
     getpid,
-    process::{snapshot, snapshot_with_memory, ProcessStatus, MAX_TASKS},
+    process::{arguments, snapshot, snapshot_with_memory, ProcessStatus, ARGUMENT_BYTES, MAX_TASKS},
 };
 
 dcpu32_programs::entry!(run);
@@ -48,7 +48,7 @@ impl Selection {
 #[derive(Clone, Copy)]
 enum Field {
     Pid, Parent, Group, Session, Uid, Euid, RealUser, User, Nice, State, Tty, Elapsed, Cpu, CpuPercent, Command,
-    Gid, Egid, RealGroup, EffectiveGroup, VirtualSize,
+    Gid, Egid, RealGroup, EffectiveGroup, VirtualSize, Arguments,
 }
 
 #[derive(Clone, Copy)]
@@ -87,6 +87,7 @@ impl Field {
             b"pcpu" => (Self::CpuPercent, b"%CPU"),
             b"vsz" => (Self::VirtualSize, b"VSZ"),
             b"comm" => (Self::Command, b"COMMAND"),
+            b"args" => (Self::Arguments, b"COMMAND"),
             _ => return None,
         })
     }
@@ -210,6 +211,8 @@ fn render(records: &[ProcessStatus], caller: &ProcessStatus, columns: &[Column<'
         write_all(1, &line)?;
     }
     let mut duration = String::new();
+    let show_arguments = columns.iter().any(|column| matches!(column.field, Field::Arguments));
+    let mut argv = [0; ARGUMENT_BYTES];
     let mut found = false;
     for row in records {
         let selected = if selections.is_empty() {
@@ -222,10 +225,19 @@ fn render(records: &[ProcessStatus], caller: &ProcessStatus, columns: &[Column<'
         }
         found = true;
         line.clear();
+        let arguments = if show_arguments {
+            match arguments(row.pid, &mut argv) {
+                Ok(length) => &argv[..length],
+                Err(dcpu32_user::ESRCH) => &[],
+                Err(errno) => return Err(errno),
+            }
+        } else {
+            &[]
+        };
         for (index, column) in columns.iter().enumerate() {
             if index != 0 { line.push(b' '); }
             let start = line.len();
-            cell(row, column.field, &mut line, &mut duration);
+            cell(row, column.field, arguments, &mut line, &mut duration);
             if index + 1 < columns.len() && line.len() - start < column.heading.len() {
                 line.resize(start + column.heading.len(), b' ');
             }
@@ -236,7 +248,20 @@ fn render(records: &[ProcessStatus], caller: &ProcessStatus, columns: &[Column<'
     Ok(found)
 }
 
-fn cell(row: &ProcessStatus, field: Field, output: &mut Vec<u8>, duration: &mut String) {
+fn printable(byte: u8) -> u8 {
+    if (b' '..=b'~').contains(&byte) { byte } else { b'?' }
+}
+
+fn command(row: &ProcessStatus, output: &mut Vec<u8>) {
+    let length = row.command.iter().position(|&byte| byte == 0).unwrap_or(row.command.len());
+    if length == 0 {
+        output.push(b'?');
+    } else {
+        output.extend(row.command[..length].iter().copied().map(printable));
+    }
+}
+
+fn cell(row: &ProcessStatus, field: Field, argv: &[u8], output: &mut Vec<u8>, duration: &mut String) {
     let n = match field {
         Field::Pid => row.pid,
         Field::Parent => row.parent,
@@ -276,11 +301,17 @@ fn cell(row: &ProcessStatus, field: Field, output: &mut Vec<u8>, duration: &mut 
             row.nice.unsigned_abs()
         }
         Field::Command => {
-            let length = row.command.iter().position(|&byte| byte == 0).unwrap_or(row.command.len());
-            if length == 0 {
-                output.push(b'?');
+            command(row, output);
+            return;
+        }
+        Field::Arguments => {
+            if argv.is_empty() {
+                output.push(b'[');
+                command(row, output);
+                output.push(b']');
             } else {
-                output.extend(row.command[..length].iter().map(|&byte| if (b' '..=b'~').contains(&byte) { byte } else { b'?' }));
+                let argv = argv.strip_suffix(&[0]).unwrap_or(argv);
+                output.extend(argv.iter().map(|&byte| if byte == 0 { b' ' } else { printable(byte) }));
             }
             return;
         }

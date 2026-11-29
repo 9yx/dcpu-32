@@ -27,7 +27,8 @@ pub use vectors::{BufferOperation, VectorCopy};
 pub use signal::{FaultKind, UserFault};
 use accounting::{CpuTimes, SystemCharge};
 use vectors::VectorGrant;
-use process::{ChildStatus, Membership, WaitTarget};
+use process::{ChildStatus, Membership, ProcessArguments, WaitTarget};
+pub use process::LaunchArguments;
 use signal::{InterruptedCall, SignalWait, Signals, UserIds};
 use dcpu32_os_abi::signal::{JUMP_RESTORE, JUMP_STATE, JUMP_WORDS};
 use timers::Timers;
@@ -210,6 +211,7 @@ pub struct ExecImage {
     pub sp: u32,
     pub start_block: u32,
     pub command: CommandName,
+    pub arguments: LaunchArguments,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +241,7 @@ enum Prepared {
 
 pub struct Kernel {
     tasks: [Task; MAX_TASKS],
+    arguments: [ProcessArguments; MAX_TASKS],
     slot_end: usize,
     current: usize,
     pending: [usize; MAX_TASKS],
@@ -273,6 +276,7 @@ impl Kernel {
     pub const fn new() -> Self {
         Self {
             tasks: [Task::EMPTY; MAX_TASKS],
+            arguments: [ProcessArguments::EMPTY; MAX_TASKS],
             slot_end: 0,
             current: 0,
             pending: [0; MAX_TASKS],
@@ -419,6 +423,7 @@ impl Kernel {
     }
 
     fn retire_task(&mut self, slot: usize) {
+        self.arguments[slot] = ProcessArguments::EMPTY;
         let root = core::mem::take(&mut self.tasks[slot].frame.root);
         self.retire(root);
     }
@@ -611,6 +616,7 @@ impl Kernel {
             interrupted: InterruptedCall::None,
             vector: VectorGrant::EMPTY,
         };
+        self.arguments[slot] = self.arguments[parent];
         self.slot_end = self.slot_end.max(slot + 1);
         self.prepared = Some(Prepared::Fork(slot));
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
@@ -776,6 +782,10 @@ impl Kernel {
                 self.tasks[slot].frame = frame;
                 self.tasks[slot].executed = true;
                 self.tasks[slot].command = image.command;
+                self.arguments[slot] = ProcessArguments {
+                    launch: image.arguments,
+                    owner: process::argument_owner(&self.tasks[slot]),
+                };
                 self.tasks[slot].signals.exec();
             }
             Some(Prepared::Exec(image)) => {
@@ -943,6 +953,9 @@ impl Kernel {
             (0, _) => self.terminate(ChildStatus::Exited(frame.regs[A] as i32)),
             (process_abi::SNAPSHOT, caller) if !self.is_service(caller) => {
                 self.snapshot_processes(caller, frame.regs[A], frame.regs[B] as usize, frame.regs[C], &mut transfer);
+            }
+            (process_abi::READ_ARGUMENTS, caller) if !self.is_service(caller) => {
+                self.read_process_arguments(caller, frame.regs[A], frame.regs[B], frame.regs[C] as usize, &mut transfer);
             }
             (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT), slot) => {
                 let [length, protection, flags, _] = frame.payload();
@@ -1179,6 +1192,47 @@ mod tests {
 
     fn boot_four() -> Kernel {
         boot_four_with_archive(false)
+    }
+
+    #[test]
+    fn original_arguments_follow_the_committed_image_and_credentials() {
+        let mut kernel = boot();
+        let uid = UserIds { real: 1000, effective: 1000, saved: 1000 };
+        kernel.tasks[CLIENT].user_ids = uid;
+        let (child, pid) = fork(&mut kernel, CLIENT);
+        let arguments = LaunchArguments::capture(b"command\0original\0");
+        let old = LaunchArguments::capture(b"previous\0");
+        kernel.arguments[child] = ProcessArguments { launch: old, owner: Some(1000) };
+        run(&mut kernel, child, 1, SERVER_PID, [88; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        exec(&mut kernel, pid, |_| Ok(ExecImage { arguments, ..NEW_IMAGE }));
+        kernel.read_process_arguments(CLIENT, pid, 0x4000, 256, &mut |op| {
+            let BufferOperation::WriteUser { root, address, bytes } = op else { unreachable!() };
+            assert_eq!((root, address, bytes), (0x2000, 0x4000, old.as_bytes()));
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [9, 0, 0, 0]);
+        run(&mut kernel, SERVER, REPLY_UIDS, pid, [1000, 0, 0, 0]);
+        assert_eq!(kernel.arguments[child].launch, arguments);
+        assert_eq!(kernel.arguments[child].owner, None);
+        kernel.tasks[child].user_ids = uid; // Permanently drop the exec-time privilege.
+        kernel.read_process_arguments(CLIENT, pid, 0x4000, 256, &mut |_| unreachable!());
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], ESRCH);
+        kernel.read_process_arguments(child, pid, 0x6000, 7, &mut |op| {
+            let BufferOperation::WriteUser { root, address, bytes } = op else { unreachable!() };
+            assert_eq!((root, address, bytes), (NEW_IMAGE.root, 0x6000, &b"command"[..]));
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[child].frame.payload()[0], 7);
+        let (grandchild, grandchild_pid) = fork(&mut kernel, child);
+        assert_eq!(kernel.arguments[grandchild].launch, arguments);
+        assert_eq!(kernel.arguments[grandchild].owner, None);
+        kernel.tasks[CLIENT].user_ids = UserIds::ROOT;
+        kernel.read_process_arguments(CLIENT, grandchild_pid + MAX_TASKS as u32, 0x4000, 256, &mut |_| unreachable!());
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], ESRCH);
+        run(&mut kernel, grandchild, 0, 0, [0; 4]);
+        kernel.read_process_arguments(CLIENT, grandchild_pid, 0x4000, 256, &mut |_| unreachable!());
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], 0);
     }
 
     #[test]
@@ -2648,6 +2702,7 @@ mod tests {
         sp: 0x7fff_f000,
         start_block: 0x7fff_f040,
         command: [b'n'; NAME_BYTES],
+        arguments: LaunchArguments::EMPTY,
     };
 
     fn exec(k: &mut Kernel, pid: u32, load: impl FnMut(ExecRequest) -> Result<ExecImage, u32>) {

@@ -202,8 +202,8 @@ impl ForkMemory {
                 },
             },
         );
-        let pc = match result {
-            Ok(pc) => pc,
+        let (pc, arguments) = match result {
+            Ok(image) => image,
             Err(error) => {
                 unsafe { self.release_process_in(base, root) };
                 return Err(error);
@@ -214,6 +214,7 @@ impl ForkMemory {
             pc,
             sp: exec::STACK_TOP,
             start_block: exec::STACK_TOP,
+            arguments,
             command: if args[..2] == [0, 0] {
                 [0; dcpu32_os_abi::process::NAME_BYTES]
             } else {
@@ -794,6 +795,7 @@ mod tests {
         let first = unsafe { memory.prepare_exec_in(base, req) }.unwrap();
         assert_eq!(first.pc, 0x4100);
         assert_eq!(first.sp, 0x8000_0000);
+        assert_eq!(first.arguments.as_bytes(), b"init\0");
         let mut state = [0u8; 8];
         ram.copy_user(first.root, 0x6200, &mut state).unwrap();
         assert_eq!(&state, b"rw\0\0\0\0\0\0");

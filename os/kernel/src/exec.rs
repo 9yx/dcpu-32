@@ -1,6 +1,7 @@
 //! Static DCPU32-ELF1 loading and userspace process entry layout (ABI §§5–6).
 //! The destination is private until the caller commits a successful load.
 use dcpu32_os_abi::{exec_argument_bytes, vm, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX};
+use crate::scheduler::LaunchArguments;
 
 pub(super) const ENOEXEC: u32 = 8;
 pub(super) const E2BIG: u32 = 7;
@@ -38,7 +39,7 @@ fn put(bytes: &mut [u8], at: usize, value: u32) {
 
 // Caller supplies space for the largest pointer table and accepted blob.
 // Both pointer vectors have a trailing zero, including for the empty list.
-fn start_block(args: &[u8], output: &mut [u8]) -> Result<usize, u32> {
+fn start_block(args: &[u8], output: &mut [u8]) -> Result<(usize, usize), u32> {
     if args.len() < EXEC_ARG_HEADER_BYTES {
         return Err(EINVAL);
     }
@@ -56,6 +57,7 @@ fn start_block(args: &[u8], output: &mut [u8]) -> Result<usize, u32> {
     put(output, 8, STACK_TOP + argv as u32);
     put(output, 12, STACK_TOP + envp as u32);
     let mut used = 0;
+    let mut argument_bytes = 0;
     for (group, count) in [(argv, argc), (envp, envc)] {
         for i in 0..count {
             let n = strings[used..]
@@ -66,12 +68,15 @@ fn start_block(args: &[u8], output: &mut [u8]) -> Result<usize, u32> {
             used += n + 1;
         }
         put(output, group + count * 4, 0);
+        if group == argv {
+            argument_bytes = used;
+        }
     }
     if used != strings.len() {
         return Err(EINVAL);
     }
     output[text..text + used].copy_from_slice(strings);
-    Ok(text + used)
+    Ok((text + used, argument_bytes))
 }
 
 pub(super) fn load(
@@ -79,7 +84,7 @@ pub(super) fn load(
     mut read: impl FnMut(u32, &mut [u8]) -> Result<(), u32>,
     args: &[u8],
     dest: &mut impl AddressSpace,
-) -> Result<u32, u32> {
+) -> Result<(u32, LaunchArguments), u32> {
     let mut header = [0; 52];
     let bytes = header.len().min(length as usize);
     read(0, &mut header[..bytes])?;
@@ -112,7 +117,7 @@ pub(super) fn load(
         return Err(EINVAL);
     }
     let mut launch = [0u8; START_HEADER_BYTES + ARG_MAX];
-    let launch_size = start_block(args, &mut launch)?;
+    let (launch_size, argument_bytes) = start_block(args, &mut launch)?;
     let launch_end = STACK_TOP + (launch_size as u32).next_multiple_of(PAGE);
     let mut previous_va = 0;
     let mut previous_end: u32 = 0;
@@ -179,7 +184,8 @@ pub(super) fn load(
         bytes.copy_from_slice(&launch[offset..offset + bytes.len()]);
         Ok(())
     })?;
-    Ok(pc)
+    let argv = &args[EXEC_ARG_HEADER_BYTES..EXEC_ARG_HEADER_BYTES + argument_bytes];
+    Ok((pc, LaunchArguments::capture(argv)))
 }
 
 #[cfg(test)]
@@ -197,7 +203,7 @@ mod tests {
             assert_eq!(start_block(bad, &mut storage), Err(EINVAL));
         }
         assert_eq!(start_block(b"\x00\x00\xff\xff", &mut storage), Err(E2BIG));
-        assert_eq!(start_block(&[0; 4], &mut storage), Ok(24));
+        assert_eq!(start_block(&[0; 4], &mut storage), Ok((24, 0)));
         assert_eq!(&storage[16..24], &[0; 8]);
     }
 }
