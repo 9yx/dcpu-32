@@ -78,6 +78,7 @@ typedef struct ucontext {
 #define SIGTTIN 20
 #define SIGTTOU 21
 #define SIGXCPU 22
+#define SIGXFSZ 23
 #define SIGRTMIN 25
 #define SIGRTMAX 32
 

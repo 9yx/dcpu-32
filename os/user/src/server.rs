@@ -9,7 +9,7 @@ use crate::{
     pipe::End,
     socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOL_SOCKET, SO_ERROR},
     protocol::*,
-    resource::{Rlimit, RLIMIT_NOFILE},
+    resource::{FileSizeLimit, Rlimit, RLIMIT_FSIZE, RLIMIT_NOFILE},
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFSOCK},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW, TOSTOP},
@@ -19,7 +19,7 @@ use crate::{
     W_OK, X_OK,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
-use dcpu32_os_abi::signal::{RESTART_DEFERRED, SIGTTIN, SIGTTOU};
+use dcpu32_os_abi::signal::{RESTART_DEFERRED, SIGPIPE, SIGTTIN, SIGTTOU, SIGXFSZ};
 pub use crate::filesystem::{ArchivePort, RemoteHandle};
 
 mod locks;
@@ -35,6 +35,17 @@ pub fn signals_broken_pipe(words: Message) -> bool {
     words[0] == crate::EPIPE && words[2] != NO_SIGPIPE
 }
 
+/// A signal generated as a result of a POSIX service request.
+pub fn signal_for_reply(words: Message) -> Option<i32> {
+    if signals_broken_pipe(words) {
+        Some(SIGPIPE)
+    } else if words[0] == crate::EFBIG && words[2] == FILE_SIZE_SIGNAL {
+        Some(SIGXFSZ)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SocketWait {
     Accept(u32, usize),
@@ -44,6 +55,7 @@ enum SocketWait {
 struct ProcessFiles {
     pid: u32,
     descriptors: Descriptors,
+    file_size: Rlimit,
     cwd: WorkingDirectory,
     credentials: Credentials,
     pathname: Pathname,
@@ -60,6 +72,7 @@ impl ProcessFiles {
         Self {
             pid: 0,
             descriptors: Descriptors::new(),
+            file_size: Rlimit::UNLIMITED,
             cwd: WorkingDirectory::ROOT,
             credentials: Credentials::BOOT,
             pathname: Pathname::new(),
@@ -304,9 +317,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             self.terminal_counts[slot] = count;
             return None;
         }
+        let size_limit = FileSizeLimit::new(process.file_size.rlim_cur);
         let mut request_context = Request {
             files: &mut self.files,
             descriptors: &mut process.descriptors,
+            file_size: &mut process.file_size,
+            size_limit,
             cwd: &mut process.cwd,
             credentials: &mut process.credentials,
             pathname: &mut process.pathname,
@@ -565,6 +581,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             self.fs.retain_cwd(handle);
         }
         let credentials = self.processes[parent].credentials;
+        let file_size = self.processes[parent].file_size;
         let old = &mut self.processes[slot];
         old.descriptors.close_all(&mut self.files);
         if let Some(handle) = old.cwd.remote() {
@@ -572,6 +589,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         old.pid = child;
         old.descriptors = descriptors;
+        old.file_size = file_size;
         old.cwd = cwd;
         old.credentials = credentials;
         old.pathname = Pathname::new();
@@ -590,6 +608,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 struct Request<'a, 'ram, D: BlockDevice> {
     files: &'a mut OpenFiles,
     descriptors: &'a mut Descriptors,
+    file_size: &'a mut Rlimit,
+    size_limit: FileSizeLimit,
     cwd: &'a mut WorkingDirectory,
     credentials: &'a mut Credentials,
     pathname: &'a mut Pathname,
@@ -633,7 +653,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                         }
                         Ok(count as u32)
                     }
-                    OpenFile::Filesystem(index) => Self::write_file(self.fs, self.files.file(index), input),
+                    OpenFile::Filesystem(index) => Self::write_file(
+                        self.fs, self.files.file(index), input, &mut self.size_limit,
+                    ),
                     _ => Err(EBADF),
                 }
             }),
@@ -661,6 +683,17 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             SETRLIMIT if header == SETRLIMIT && fd == RLIMIT_NOFILE as u32 => self.descriptors
                 .set_open_limit(Rlimit { rlim_cur: lo, rlim_max: hi }, self.credentials.privileged())
                 .map(|()| 0),
+            GETRLIMIT if [header, fd, lo, hi] == [GETRLIMIT, RLIMIT_FSIZE as u32, 0, 0] => {
+                let Rlimit { rlim_cur, rlim_max } = *self.file_size;
+                return [0, rlim_cur, rlim_max, 0];
+            }
+            SETRLIMIT if header == SETRLIMIT && fd == RLIMIT_FSIZE as u32 => {
+                let requested = Rlimit { rlim_cur: lo, rlim_max: hi };
+                self.file_size.validate_change(requested, self.credentials.privileged()).map(|()| {
+                    *self.file_size = requested;
+                    0
+                })
+            }
             GETRLIMIT | SETRLIMIT => Err(EINVAL),
             CLOSE => self.descriptors.close(fd, self.files),
             SOCKET if header == SOCKET => stream_flags(fd as i32, lo as i32, hi as i32)
@@ -686,7 +719,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.write_buffer(caller, fd, hi as usize, false, &mut put)
             }
             WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, &mut put),
-            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT)
+            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE)
                 if header == op || op == FCHOWNAT =>
             {
                 self.operate_at(caller, header, fd as i32, hi as usize)
@@ -793,6 +826,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         match result {
             Ok(value) => [0, value, 0, 0],
+            Err(crate::EFBIG) if self.size_limit.exceeded => [crate::EFBIG, 0, FILE_SIZE_SIGNAL, 0],
             Err(errno) => [errno, 0, 0, 0],
         }
     }
@@ -949,12 +983,20 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let first = u32::from_le_bytes(input[..4].try_into().unwrap());
         let second = u32::from_le_bytes(input[4..AT_PATH_HEADER].try_into().unwrap());
         let path = &input[AT_PATH_HEADER..];
-        if path.contains(&0) || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT) && second != 0) {
+        if path.contains(&0) || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE) && second != 0) {
             return Err(EINVAL);
         }
         let base = self.path_base(dirfd, path.starts_with(b"/"))?;
         let subject = self.credentials.effective();
         match op {
+            TRUNCATE if dirfd == AT_FDCWD => {
+                let length = u64::from(first) | (u64::from(second) << 32);
+                if length > i64::MAX as u64 {
+                    return Err(EINVAL);
+                }
+                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Follow)?;
+                self.fs.truncate_path(found, self.credentials, length, &mut self.size_limit).map(|()| 0)
+            }
             OPENAT => {
                 pathname::validate_open_flags(first)?;
                 let opened = self.descriptors.open(first, self.files, |files| {
@@ -1129,7 +1171,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         let length = u64::try_from(length).map_err(|_| EINVAL)?;
-        self.fs.resize(file.node, length)
+        self.fs.resize(file.node, length, &mut self.size_limit)
     }
 
     fn fsync(&mut self, fd: u32, data_only: bool) -> Result<(), u32> {
@@ -1418,7 +1460,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         let (count, _) = self.fs.write(
-            file.node, offset as u64, file.flags & !O_APPEND, &data[PWRITE_HEADER..],
+            file.node, offset as u64, file.flags & !O_APPEND, &data[PWRITE_HEADER..], &mut self.size_limit,
         )?;
         self.fs.finish_write(file.node, file.flags, count)?;
         Ok(count as u32)
@@ -1501,7 +1543,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let buffer = self.scratch.get_mut(..chunk).ok_or(ENOSYS)?;
             let count = (self.copy_input)(caller, buffer).and_then(|()| {
                 if let Some((_, file)) = result {
-                    let (count, next) = self.fs.write(file.node, offset, file.flags, buffer)?;
+                    let (count, next) = self.fs.write(file.node, offset, file.flags, buffer, &mut self.size_limit)?;
                     offset = next;
                     Ok(count as u32)
                 } else {
@@ -1530,11 +1572,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(done as u32)
     }
 
-    fn write_file(fs: &mut FileSystem<'_, D>, description: &mut FileDescription, bytes: &[u8]) -> Result<u32, u32> {
+    fn write_file(
+        fs: &mut FileSystem<'_, D>, description: &mut FileDescription, bytes: &[u8], limit: &mut FileSizeLimit,
+    ) -> Result<u32, u32> {
         if !description.can_write() {
             return Err(EBADF);
         }
-        let (count, next) = fs.write(description.node, description.offset, description.flags, bytes)?;
+        let (count, next) = fs.write(description.node, description.offset, description.flags, bytes, limit)?;
         fs.finish_write(description.node, description.flags, count)?;
         description.offset = next;
         Ok(count as u32)

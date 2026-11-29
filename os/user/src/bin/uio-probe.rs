@@ -10,6 +10,8 @@ use dcpu32_user::{
 };
 
 dcpu32_user::entry!(run);
+#[path = "probes/file_size.rs"]
+mod file_size;
 
 const EINVAL: u32 = 22;
 const EFAULT: u32 = 14;
@@ -25,6 +27,7 @@ fn run() -> i32 {
     assert_eq!(writev(1, &[b"" as &[u8]; IOV_MAX + 1]), Err(EINVAL));
     assert_eq!(writev(-1, &[b""]), Err(EBADF));
     file_vectors();
+    file_size::check(b"/tmp/file-size-limit");
     pipe_vectors();
     large_pipe_vector();
     let mut terminal = tcgetattr(0).unwrap();

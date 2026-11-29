@@ -52,6 +52,7 @@ pub const SIGTSTP: i32 = 19;
 pub const SIGTTIN: i32 = 20;
 pub const SIGTTOU: i32 = 21;
 pub const SIGXCPU: i32 = 22;
+pub const SIGXFSZ: i32 = 23;
 pub const SIGRTMIN: i32 = 25;
 pub const SIGRTMAX: i32 = 32;
 pub const SIGQUEUE_MAX: usize = 32;
@@ -95,7 +96,7 @@ pub const SIGINFO_BYTES: u32 = 32;
 pub const UCONTEXT_BYTES: u32 = 88;
 
 pub const SIGNALS: usize = SIGRTMAX as usize;
-pub const SIGNAL_MASK: u32 = ((1 << SIGXCPU) - 1) | (u32::MAX << (SIGRTMIN - 1));
+pub const SIGNAL_MASK: u32 = ((1 << SIGXFSZ) - 1) | (u32::MAX << (SIGRTMIN - 1));
 pub const BLOCKABLE_SIGNALS: u32 = SIGNAL_MASK & !((1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1)));
 
 pub const fn signal_bit(signal: i32) -> Option<u32> {

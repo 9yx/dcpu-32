@@ -148,10 +148,14 @@ pub(crate) const STARTUP_IDS_MATCH: u32 = 96;
 // C is the resource selector. X/Y carry soft and hard limits on set and in the get reply.
 pub(crate) const GETRLIMIT: u32 = 97;
 pub(crate) const SETRLIMIT: u32 = 98;
+// A signed 64-bit length followed by the pathname in a read buffer.
+pub(crate) const TRUNCATE: u32 = 99;
 // A blocking pipe write completed a prefix of a vector larger than PIPE_BUF.
 pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.
 pub(crate) const NO_SIGPIPE: u32 = 1;
+// In an EFBIG reply, X identifies a process limit rather than a filesystem limit.
+pub(crate) const FILE_SIZE_SIGNAL: u32 = 1;
 pub(crate) const TIMES_HEADER: usize = 24;
 pub(crate) const AT_PATH_HEADER: usize = 8;
 pub(crate) const AT_PAIR_HEADER: usize = 12;

@@ -1090,6 +1090,15 @@ pub extern "C" fn ftruncate(fd: c_int, length: i64) -> c_int {
     crate::ftruncate(fd, length).map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
 }
 
+/// # Safety
+/// The path must point to a readable, NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn truncate(path: *const c_char, length: i64) -> c_int {
+    let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::truncate(path, length));
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn fsync(fd: c_int) -> c_int {
     crate::fsync(fd).map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)

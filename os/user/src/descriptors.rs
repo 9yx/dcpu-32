@@ -267,12 +267,7 @@ impl Descriptors {
     }
 
     pub(crate) fn set_open_limit(&mut self, limit: Rlimit, privileged: bool) -> Result<(), u32> {
-        if limit.rlim_cur > limit.rlim_max {
-            return Err(EINVAL);
-        }
-        if limit.rlim_max > self.open_limit.rlim_max && !privileged {
-            return Err(crate::EPERM);
-        }
+        self.open_limit.validate_change(limit, privileged)?;
         if limit.rlim_max > OPEN_MAX as u32 {
             return Err(EINVAL);
         }

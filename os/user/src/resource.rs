@@ -1,6 +1,7 @@
 //! POSIX resource limits for the calling process.
 
 pub const RLIMIT_NOFILE: i32 = 7;
+pub const RLIMIT_FSIZE: i32 = 1;
 pub use dcpu32_os_abi::{RLIMIT_CPU, RLIM_INFINITY};
 pub const RLIM_SAVED_MAX: u32 = RLIM_INFINITY;
 pub const RLIM_SAVED_CUR: u32 = RLIM_INFINITY;
@@ -10,6 +11,56 @@ pub const RLIM_SAVED_CUR: u32 = RLIM_INFINITY;
 pub struct Rlimit {
     pub rlim_cur: u32,
     pub rlim_max: u32,
+}
+
+impl Rlimit {
+    pub(crate) const UNLIMITED: Self = Self { rlim_cur: RLIM_INFINITY, rlim_max: RLIM_INFINITY };
+
+    pub(crate) fn validate_change(self, requested: Self, privileged: bool) -> Result<(), u32> {
+        if requested.rlim_cur > requested.rlim_max {
+            Err(crate::EINVAL)
+        } else if requested.rlim_max > self.rlim_max && !privileged {
+            Err(crate::EPERM)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The caller's file-size ceiling and whether this request reached it.
+pub(crate) struct FileSizeLimit {
+    soft: u32,
+    pub(crate) exceeded: bool,
+}
+
+impl FileSizeLimit {
+    pub(crate) fn new(soft: u32) -> Self {
+        Self { soft, exceeded: false }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.soft != RLIM_INFINITY
+    }
+
+    pub(crate) fn check_length(&mut self, length: u64) -> Result<(), u32> {
+        if self.active() && length > u64::from(self.soft) {
+            self.exceeded = true;
+            return Err(crate::EFBIG);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clip<'a>(&mut self, start: u64, input: &'a [u8]) -> Result<&'a [u8], u32> {
+        if !self.active() || input.is_empty() {
+            return Ok(input);
+        }
+        let room = u64::from(self.soft).saturating_sub(start);
+        if room == 0 {
+            self.exceeded = true;
+            return Err(crate::EFBIG);
+        }
+        Ok(&input[..(input.len() as u64).min(room) as usize])
+    }
 }
 
 #[cfg(target_arch = "dcpu32")]

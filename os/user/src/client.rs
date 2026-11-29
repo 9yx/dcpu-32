@@ -606,6 +606,11 @@ pub fn ftruncate(fd: i32, length: i64) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn truncate(path: &[u8], length: i64) -> Result<(), u32> {
+    path_at(TRUNCATE, crate::AT_FDCWD, path, length as u32, ((length as u64) >> 32) as u32).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn fsync(fd: i32) -> Result<(), u32> {
     call([FSYNC, fd as u32, 0, 0]).map(|_| ())
 }

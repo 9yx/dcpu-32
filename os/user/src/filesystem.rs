@@ -3,6 +3,7 @@ use crate::{
     archive::{Archive, BlockDevice, File, MEMBER_PATH_MAX},
     credentials::{AccessSubject, Credentials, FileAccess, EXECUTE, READ, WRITE},
     record_locks::LockFile,
+    resource::FileSizeLimit,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
     pathname::Resolved,
     pipe::{End, FifoId},
@@ -820,13 +821,41 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn resize(&mut self, node: Node, length: u64) -> Result<(), u32> {
+    pub(crate) fn resize(&mut self, node: Node, length: u64, limit: &mut FileSizeLimit) -> Result<(), u32> {
         match node {
-            Node::Tmp(node) if !node.is_directory() => self.temp().resize(node, length),
-            Node::Remote(_, Some(handle)) if !node.is_graphics() => self.mount(false)?.resize(handle, length),
+            Node::Tmp(node) if !node.is_directory() => {
+                limit.check_length(length)?;
+                self.temp().resize(node, length)
+            }
+            Node::Remote(stat, Some(handle)) if !node.is_graphics() => {
+                if stat.st_mode & S_IFMT == S_IFREG {
+                    limit.check_length(length)?;
+                }
+                self.mount(false)?.resize(handle, length)
+            }
             Node::Archive(_) | Node::Remote(..) => Err(EROFS),
             Node::Tmp(_) => Err(EINVAL),
         }
+    }
+
+    pub(crate) fn truncate_path(
+        &mut self, found: Resolved, credentials: &Credentials, length: u64, limit: &mut FileSizeLimit,
+    ) -> Result<(), u32> {
+        let node = found.existing()?;
+        if node.is_directory() {
+            return Err(EISDIR);
+        }
+        if node.is_graphics() || self.access(node)?.mode & S_IFMT != S_IFREG {
+            return Err(EINVAL);
+        }
+        let OpenTarget::File(opened) = self.open(found, credentials, O_WRONLY, 0, || 0)? else {
+            return Err(EINVAL);
+        };
+        let result = self.resize(opened, length, limit);
+        if let Some(handle) = opened.remote_handle() {
+            self.close_released([1 << handle.index(), 0]);
+        }
+        result
     }
 
     pub(crate) fn sync(&mut self, node: Node, data_only: bool) -> Result<(), u32> {
@@ -906,9 +935,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn write(
-        &mut self, node: Node, offset: u64, flags: u32, input: &[u8],
+        &mut self, node: Node, offset: u64, flags: u32, input: &[u8], limit: &mut FileSizeLimit,
     ) -> Result<(usize, u64), u32> {
-        if let Node::Remote(_, Some(handle)) = node {
+        if let Node::Remote(stat, Some(handle)) = node {
             if input.is_empty() {
                 return Ok((0, offset));
             }
@@ -921,6 +950,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             } else {
                 offset
             };
+            let input = if !graphics && stat.st_mode & S_IFMT == S_IFREG {
+                limit.clip(start, input)?
+            } else {
+                input
+            };
             start.checked_add(input.len() as u64).ok_or(EOVERFLOW)?;
             let count = port.write(handle, start, input)?;
             return Ok((count, start + count as u64));
@@ -931,7 +965,13 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if node.is_directory() {
             return Err(EISDIR);
         }
-        self.temp().write(node, offset, input, flags & O_APPEND != 0)
+        let append = flags & O_APPEND != 0;
+        let tmp = self.temp();
+        if !limit.active() || input.is_empty() {
+            return tmp.write(node, offset, input, append);
+        }
+        let start = if append { tmp.stat(node)?.st_size as u64 } else { offset };
+        tmp.write(node, start, limit.clip(start, input)?, false)
     }
 
     pub(crate) fn directory_path<'b>(

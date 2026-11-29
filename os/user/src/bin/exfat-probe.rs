@@ -4,6 +4,8 @@
 use dcpu32_user::dirent::DirEntry;
 use dcpu32_user::stat::{Timespec, S_IFLNK, S_IFMT};
 use dcpu32_user::statvfs::{ST_NOSUID, ST_RDONLY};
+#[path = "probes/file_size.rs"]
+mod file_size;
 use dcpu32_user::{
     chmod, chown, close, dup, execve, exit, fchdir, fchmod, fdatasync, fork, fstat, fstatvfs,
     fsync, ftruncate, futimens, getcwd, geteuid, lchown, link, lseek, lstat, mkdir, open,
@@ -88,6 +90,7 @@ fn run() -> i32 {
     let destination = open(b"/destination", O_RDONLY | O_DIRECTORY).unwrap();
     let old_time = Timespec::new(315_532_800, 0);
     futimens(work, Some([old_time; 2])).unwrap();
+    file_size::check(b"/file-size-limit");
     let file = openat(work, b"Source", O_RDWR | O_CREAT | O_EXCL, 0o644).unwrap();
     assert!(fstat(work).unwrap().st_mtim.tv_sec > old_time.tv_sec);
     assert_eq!(fstat(file).unwrap().st_mode & 0o7777, 0o644);
