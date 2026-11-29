@@ -84,14 +84,15 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     if timer_irq || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());
     }
+    // Apply limits to the process billed for the trap before choosing what
+    // to resume, including a process that just entered a blocking syscall.
+    kernel.account_kernel(entered, interrupts::now_low());
     let selected = kernel.selected(write_user);
     kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }
-    let now = interrupts::now_low();
-    kernel.account_kernel(entered, now);
-    kernel.account_dispatch(now);
+    kernel.account_dispatch(interrupts::now_low());
     selected
 }
 

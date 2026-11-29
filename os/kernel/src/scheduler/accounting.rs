@@ -1,7 +1,8 @@
 //! CPU accounting uses board samples supplied at trap and dispatch boundaries.
 use super::{Kernel, State};
-use dcpu32_os_abi::{CLK_TCK, RUSAGE_CHILDREN, RUSAGE_SELF};
+use dcpu32_os_abi::{signal::{SIGKILL, SIGXCPU}, CLK_TCK, CPU_LIMIT_SET, RLIM_INFINITY, RUSAGE_CHILDREN, RUSAGE_SELF};
 
+const EPERM: u32 = 1;
 const EINVAL: u32 = 22;
 const EOVERFLOW: u32 = 75;
 const MICROS_PER_TICK: u64 = 1_000_000 / CLK_TCK as u64;
@@ -12,14 +13,30 @@ pub(super) struct CpuTimes {
     system: u64,
     children_user: u64,
     children_system: u64,
+    limit: CpuLimit,
 }
 
 impl CpuTimes {
-    pub const ZERO: Self = Self { user: 0, system: 0, children_user: 0, children_system: 0 };
+    pub const ZERO: Self = Self {
+        user: 0, system: 0, children_user: 0, children_system: 0,
+        limit: CpuLimit { soft: RLIM_INFINITY, hard: RLIM_INFINITY, warned: false },
+    };
+
+    pub fn forked(self) -> Self {
+        Self { limit: CpuLimit { warned: false, ..self.limit }, ..Self::ZERO }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CpuLimit {
+    soft: u32,
+    hard: u32,
+    warned: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum SystemCharge {
+    UserSlice(usize),
     Process(usize),
     ReapedChildOf(usize),
 }
@@ -39,23 +56,69 @@ impl Kernel {
         let times = &mut self.tasks[bill].cpu_times;
         let charged = if client.is_some() { &mut times.system } else { &mut times.user };
         *charged = charged.saturating_add(u64::from(now.wrapping_sub(self.dispatched_at)));
-        self.system_charge = syscall.then_some(SystemCharge::Process(bill));
+        self.system_charge = if syscall {
+            Some(SystemCharge::Process(bill))
+        } else if times.limit.soft != RLIM_INFINITY {
+            Some(SystemCharge::UserSlice(bill))
+        } else {
+            None
+        };
     }
 
     pub fn account_kernel(&mut self, entered: u32, now: u32) {
         let Some(charge) = self.system_charge.take() else {
             return;
         };
-        let (slot, charge_child) = match charge {
-            SystemCharge::Process(slot) => (slot, false),
-            SystemCharge::ReapedChildOf(slot) => (slot, true),
+        let (slot, system, charge_child) = match charge {
+            SystemCharge::UserSlice(slot) => (slot, false, false),
+            SystemCharge::Process(slot) => (slot, true, false),
+            SystemCharge::ReapedChildOf(slot) => (slot, true, true),
         };
         let task = &mut self.tasks[slot];
-        if task.state != State::Dead {
+        if system && task.state != State::Dead {
             let time = &mut task.cpu_times;
             let charged = if charge_child { &mut time.children_system } else { &mut time.system };
             *charged = charged.saturating_add(u64::from(now.wrapping_sub(entered)));
         }
+        if !charge_child && task.cpu_times.limit.soft != RLIM_INFINITY && task.alive() {
+            self.check_cpu_limit(slot);
+        }
+    }
+
+    fn check_cpu_limit(&mut self, slot: usize) {
+        let times = &mut self.tasks[slot].cpu_times;
+        let limit = &mut times.limit;
+        let used = times.user.saturating_add(times.system);
+        let notify = !limit.warned && used >= u64::from(limit.soft) * 1_000_000;
+        let kill = limit.hard != RLIM_INFINITY && used >= u64::from(limit.hard) * 1_000_000;
+        if !notify && !kill {
+            return;
+        }
+        if notify {
+            limit.warned = true;
+            self.queue_signal(slot, SIGXCPU).expect("SIGXCPU is valid");
+        }
+        if kill {
+            self.queue_signal(slot, SIGKILL).expect("SIGKILL is valid");
+        }
+        if !self.tasks[self.current].runnable() {
+            self.rotate();
+        }
+    }
+
+    pub(super) fn cpu_limit_call(&mut self, slot: usize, op: u32, soft: u32, hard: u32) {
+        let task = &mut self.tasks[slot];
+        let limit = &mut task.cpu_times.limit;
+        if op == CPU_LIMIT_SET {
+            if soft > hard {
+                return task.error(EINVAL);
+            }
+            if hard > limit.hard && task.user_ids.effective != 0 {
+                return task.error(EPERM);
+            }
+            *limit = CpuLimit { soft, hard, warned: soft == limit.soft && limit.warned };
+        }
+        task.frame.complete(0, 0, [limit.soft, limit.hard, 0, 0]);
     }
 
     pub(super) fn account_reap(&mut self, parent: usize, child: usize) {
@@ -98,6 +161,37 @@ impl Kernel {
 mod tests {
     use super::*;
     use super::super::{A, ARCHIVE_SLOT, B, CLIENT, SERVER};
+    use dcpu32_os_abi::signal::{signal_bit, SIGMASK, SIGPENDING, SIG_BLOCK};
+
+    #[test]
+    fn limits_include_backend_cpu_and_changing_soft_limit_cannot_delay_hard_limit() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x2000, 0, 0], [0x3000, 0, 0], [0x4000, 0, 0], [0x5000, 0, 0]], true);
+        kernel.cpu_limit_call(CLIENT, CPU_LIMIT_SET, 1, 2);
+        let soft_bit = signal_bit(SIGXCPU).unwrap();
+        kernel.signal_call(SIGMASK, SIG_BLOCK, [soft_bit, 1, 0, 0]);
+        kernel.reply_owner[ARCHIVE_SLOT] = Some(SERVER);
+        kernel.reply_owner[SERVER] = Some(CLIENT);
+        kernel.current = ARCHIVE_SLOT;
+        kernel.account_dispatch(0);
+        kernel.account_trap(999_999, true);
+        kernel.current = CLIENT;
+        kernel.signal_call(SIGPENDING, 0, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 0);
+        kernel.account_kernel(999_999, 1_000_000);
+        kernel.signal_call(SIGPENDING, 0, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], soft_bit);
+
+        kernel.cpu_limit_call(CLIENT, CPU_LIMIT_SET, 0, 2);
+        kernel.current = ARCHIVE_SLOT;
+        kernel.account_dispatch(1_000_000);
+        kernel.account_trap(2_000_000, false);
+        kernel.account_kernel(2_000_000, 2_000_000);
+        kernel.tasks[CLIENT].parent = 4;
+        kernel.current = CLIENT;
+        kernel.selected(|_, _, _| unreachable!());
+        assert_eq!(kernel.tasks[CLIENT].state, State::Zombie(super::super::ChildStatus::Killed(SIGKILL)));
+    }
 
     #[test]
     fn backend_work_is_charged_to_its_waiting_client() {

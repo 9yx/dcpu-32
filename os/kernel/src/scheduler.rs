@@ -575,7 +575,7 @@ impl Kernel {
             job_change: None,
             signals: self.tasks[parent].signals.forked(frame.root),
             user_ids: self.tasks[parent].user_ids,
-            cpu_times: CpuTimes::ZERO,
+            cpu_times: self.tasks[parent].cpu_times.forked(),
             interrupted: InterruptedCall::None,
             vector: VectorGrant::EMPTY,
         };
@@ -968,6 +968,11 @@ impl Kernel {
             (dcpu32_os_abi::CLOCK_MONOTONIC_US, caller) => self.clock_reply(caller, self.clock_elapsed),
             (dcpu32_os_abi::PROCESS_TIMES, caller) => self.times_reply(caller),
             (dcpu32_os_abi::PROCESS_USAGE, caller) => self.usage_reply(caller, frame.regs[A] as i32),
+            (op @ (dcpu32_os_abi::CPU_LIMIT_GET | dcpu32_os_abi::CPU_LIMIT_SET), caller)
+                if !self.is_service(caller) =>
+            {
+                self.cpu_limit_call(caller, op, frame.regs[B], frame.regs[C]);
+            }
             (dcpu32_os_abi::CLOCK_REALTIME_US, caller) => self.clock_reply(caller, self.realtime),
             (dcpu32_os_abi::CLOCK_SET_REALTIME_US, caller) => {
                 self.set_realtime(caller, frame.regs[B], frame.regs[C]);

@@ -55,6 +55,7 @@ int check_resource_limit(void) {
     struct rlimit limits;
     return getrlimit(RLIMIT_NOFILE, &limits) || setrlimit(RLIMIT_NOFILE, &limits);
 }
+_Static_assert(RLIMIT_CPU == 0 && SIGXCPU == 22, "CPU limit and signal selectors");
 _Static_assert(CLOCKS_PER_SEC == 1000000, "processor clock scale");
 clock_t check_resource_usage(struct rusage *usage) {
     return getrusage(RUSAGE_SELF, usage) == 0 ? clock() : (clock_t)-1;

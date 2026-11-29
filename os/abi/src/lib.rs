@@ -89,6 +89,11 @@ pub const TIMER_SET_ABSOLUTE: u32 = 55;
 pub const TIMER_GETOVERRUN: u32 = 56;
 /// A selects self or waited descendants. B/C and X/Y carry 64-bit user and system microseconds.
 pub const PROCESS_USAGE: u32 = 59;
+/// B/C return or supply the soft and hard CPU limits in seconds.
+pub const CPU_LIMIT_GET: u32 = 60;
+pub const CPU_LIMIT_SET: u32 = 61;
+pub const RLIMIT_CPU: i32 = 0;
+pub const RLIM_INFINITY: u32 = u32::MAX;
 pub const RUSAGE_SELF: i32 = 0;
 pub const RUSAGE_CHILDREN: i32 = -1;
 pub const TIMER_MAX: usize = 32;

@@ -219,11 +219,58 @@ fn check_process_times() {
     assert_eq!(getrusage(RUSAGE_CHILDREN), Ok(usage));
 }
 
+fn check_cpu_limit() {
+    use dcpu32_user::resource::{getrlimit, setrlimit, Rlimit, RLIMIT_CPU, RLIM_INFINITY};
+    use dcpu32_user::signal::{SigInfo, UContext, SIGKILL, SIGXCPU, SI_KERNEL};
+    use dcpu32_user::{ffi, seteuid};
+
+    unsafe extern "C" fn notified(signal: i32, info: *mut SigInfo, _: *mut UContext) {
+        let is_limit_signal = !info.is_null() && unsafe {
+            (*info).si_signo == SIGXCPU && (*info).si_code == SI_KERNEL
+        };
+        SIGNAL_SEEN.store(signal == SIGXCPU && is_limit_signal, Relaxed);
+    }
+
+    let unlimited = Rlimit { rlim_cur: RLIM_INFINITY, rlim_max: RLIM_INFINITY };
+    assert_eq!(getrlimit(RLIMIT_CPU), Ok(unlimited));
+    assert_eq!(setrlimit(RLIMIT_CPU, Rlimit { rlim_cur: 2, rlim_max: 1 }), Err(EINVAL));
+    let child = fork().unwrap();
+    if child == 0 {
+        let limit = Rlimit { rlim_cur: 1, rlim_max: 2 };
+        assert_eq!(unsafe { ffi::setrlimit(RLIMIT_CPU, &limit) }, 0);
+        let mut observed = unlimited;
+        assert_eq!(unsafe { ffi::getrlimit(RLIMIT_CPU, &mut observed) }, 0);
+        assert_eq!(observed, limit);
+        seteuid(1001).unwrap();
+        assert_eq!(setrlimit(RLIMIT_CPU, unlimited), Err(EPERM));
+        // A wall-time sleep longer than the CPU limit must finish normally.
+        nanosleep(Timespec::new(1, 50_000_000), None).unwrap();
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, SIGXCPU)));
+
+    let child = fork().unwrap();
+    if child == 0 {
+        SIGNAL_SEEN.store(false, Relaxed);
+        sigaction(SIGXCPU, Some(SigAction::with_info(notified, 0, 0))).unwrap();
+        setrlimit(RLIMIT_CPU, Rlimit { rlim_cur: 0, rlim_max: 1 }).unwrap();
+        assert!(SIGNAL_SEEN.load(Relaxed));
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, SIGKILL)));
+    assert_eq!(getrlimit(RLIMIT_CPU), Ok(unlimited));
+}
+
 fn run() -> i32 {
     check_process_times();
     check_realtime();
     check_alarm();
     check_process_timers();
+    check_cpu_limit();
     assert_eq!(clock_getres(CLOCK_MONOTONIC), Ok(Timespec::new(0, 1000)));
     assert_eq!(nanosleep(Timespec::new(0, 1_000_000_000), None), Err(EINVAL));
     let before = monotonic_nanos();
