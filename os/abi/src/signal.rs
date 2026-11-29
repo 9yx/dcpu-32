@@ -49,6 +49,12 @@ pub const CLD_CONTINUED: u32 = 6;
 
 pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 128;
+pub const ILL_ILLOPC: i32 = 1;
+pub const ILL_PRVOPC: i32 = 5;
+pub const BUS_ADRALN: i32 = 1;
+pub const BUS_ADRERR: i32 = 2;
+pub const SEGV_MAPERR: i32 = 1;
+pub const SEGV_ACCERR: i32 = 2;
 pub const SIG_DFL: u32 = 0;
 pub const SIG_IGN: u32 = 1;
 pub const SIG_QUERY: u32 = u32::MAX;

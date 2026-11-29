@@ -2,6 +2,7 @@
 #![no_main]
 
 use core::{mem, panic::PanicInfo, ptr, slice};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_os_abi::vm::START;
 use dcpu32_user::{
@@ -13,6 +14,71 @@ use dcpu32_user::{
 const PAGE: usize = PAGE_SIZE as usize;
 const PRIVATE: u32 = MAP_PRIVATE | MAP_ANONYMOUS;
 const RW: u32 = PROT_READ | PROT_WRITE;
+
+static EXPECTED_FAULT: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+unsafe extern "C" fn fault_handler(
+    number: i32, info: *mut dcpu32_user::signal::SigInfo, context: *mut dcpu32_user::signal::UContext,
+) {
+    let (info, context) = unsafe { (&*info, &*context) };
+    assert_eq!(info.si_signo, number);
+    let observed = [number as u32, info.si_code as u32, info.si_addr as u32, context.uc_mcontext.pc];
+    assert_eq!(observed, core::array::from_fn(|i| EXPECTED_FAULT[i].load(Relaxed)));
+    exit(64 + number);
+}
+
+unsafe fn check_fault_signals(code: *mut u8, page: *mut u8) {
+    use dcpu32_user::signal::{
+        sigaction, signal_bit, sigprocmask, SigAction, BUS_ADRALN, ILL_ILLOPC, ILL_PRVOPC,
+        SEGV_ACCERR, SEGV_MAPERR, SIGBUS, SIGILL, SIGSEGV, SIG_BLOCK,
+    };
+
+    let cases = [
+        (SIGSEGV, SEGV_MAPERR, page, 0x7000_0000), // LDW A,[A] after munmap
+        (SIGSEGV, SEGV_ACCERR, page, 0x7000_0000), // LDW A,[A] after PROT_NONE
+        (SIGBUS, BUS_ADRALN, page.wrapping_add(1), 0x7000_0001), // LDW A,[A+1]
+        (SIGILL, ILL_ILLOPC, code, 0xffff_ffff), // Undefined opcode
+        (SIGILL, ILL_PRVOPC, code, 0xb400_0006), // CSRR A,PTBR
+    ];
+    for (number, reason, address, word) in cases {
+        let child = fork().unwrap();
+        if child == 0 {
+            if (number, reason) == (SIGSEGV, SEGV_MAPERR) {
+                munmap(page, PAGE).unwrap();
+            } else if (number, reason) == (SIGSEGV, SEGV_ACCERR) {
+                mprotect(page, PAGE, PROT_NONE).unwrap();
+            }
+            mprotect(code, PAGE, RW).unwrap();
+            code.cast::<u32>().write(word);
+            mprotect(code, PAGE, PROT_READ | PROT_EXEC).unwrap();
+            let expected = [number as u32, reason as u32, address as u32, code as u32];
+            for (field, value) in EXPECTED_FAULT.iter().zip(expected) {
+                field.store(value, Relaxed);
+            }
+            sigaction(number, Some(SigAction::with_info(fault_handler, 0, 0))).unwrap();
+            let run: extern "C" fn(*mut u8) = mem::transmute(code);
+            run(page);
+            exit(99);
+        }
+        assert_eq!(waitpid(child, 0), Ok((child, (64 + number) << 8)));
+    }
+
+    for ignore in [false, true] {
+        let child = fork().unwrap();
+        if child == 0 {
+            if ignore {
+                sigaction(SIGSEGV, Some(SigAction::IGNORE)).unwrap();
+            } else {
+                sigaction(SIGSEGV, Some(SigAction::with_info(fault_handler, 0, 0))).unwrap();
+                sigprocmask(SIG_BLOCK, signal_bit(SIGSEGV)).unwrap();
+            }
+            mprotect(page, PAGE, PROT_NONE).unwrap();
+            page.read_volatile();
+            exit(99);
+        }
+        assert_eq!(waitpid(child, 0), Ok((child, SIGSEGV)));
+    }
+}
 
 #[no_mangle]
 unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
@@ -96,6 +162,7 @@ unsafe fn mappings() {
     code.cast::<u32>().write(0x4830_0009);
     mprotect(code, PAGE, PROT_READ | PROT_EXEC).unwrap();
     assert_eq!(run(), 9);
+    check_fault_signals(code, middle);
     munmap(code, PAGE).unwrap();
     munmap(code, PAGE).unwrap(); // Holes are harmless.
     assert_eq!(base.read_volatile(), 25);

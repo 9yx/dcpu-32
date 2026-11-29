@@ -21,6 +21,7 @@ mod process;
 mod signal;
 mod vectors;
 pub use vectors::{BufferOperation, VectorCopy};
+pub use signal::{FaultKind, UserFault};
 use accounting::{CpuTimes, SystemCharge};
 use vectors::VectorGrant;
 use process::{ChildStatus, Membership, WaitTarget};
@@ -315,35 +316,32 @@ impl Kernel {
         ptr::null_mut()
     }
 
-    pub fn trap_with_vm(
+    pub fn syscall_trap(
         &mut self,
         frame: Context,
-        cause: u32,
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
         exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
         transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
         virtual_memory: impl FnMut(VmRequest) -> Result<u32, u32>,
     ) {
         self.tasks[self.current].frame = frame;
-        match cause {
-            1 => self.syscall(copy, exec, transfer, virtual_memory),
-            // An externally interrupted task stays runnable with its saved PC.
-            0x8000_0000 => {}
-            2 | 3 => self.terminate(ChildStatus::Killed(4)), // SIGILL
-            4..=6 | 10..=12 => self.terminate(ChildStatus::Killed(7)), // SIGBUS
-            _ => self.terminate(ChildStatus::Killed(11)), // SIGSEGV
-        }
+        self.syscall(copy, exec, transfer, virtual_memory);
+        self.rotate();
+    }
+
+    pub fn interrupt_trap(&mut self, frame: Context) {
+        self.tasks[self.current].frame = frame;
         self.rotate();
     }
 
     #[cfg(test)]
     fn trap(
-        &mut self, frame: Context, cause: u32,
+        &mut self, frame: Context,
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
         exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
         transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
-        self.trap_with_vm(frame, cause, copy, exec, transfer, |_| unreachable!("VM port not exercised"));
+        self.syscall_trap(frame, copy, exec, transfer, |_| unreachable!("VM port not exercised"));
     }
 
     fn rotate(&mut self) {
@@ -1011,7 +1009,6 @@ mod tests {
         frame.pc += 4;
         kernel.trap(
             frame,
-            1,
             |_, slot| Ok((slot as u32 + 1) << 12),
             |_| unreachable!(),
             |_| unreachable!(),
@@ -1170,7 +1167,7 @@ mod tests {
             kernel.current = SERVER;
             let mut frame = kernel.tasks[SERVER].frame;
             frame.complete(op, owner, [0x70000, expected.len, 0, 0]);
-            kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+            kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
                 let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
                 assert_eq!(copy, expected);
                 Ok(())
@@ -1224,7 +1221,7 @@ mod tests {
         k.current = SERVER;
         let mut frame = k.tasks[SERVER].frame;
         frame.complete(COPY_TO_CALLER, pid, [0x70000, 4, 0, 0]);
-        k.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+        k.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
                 let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
             assert_eq!(copy, BufferCopy {
                 source_root: 0x3000, source: 0x70000, destination_root: 0x2000, destination: 0x60000, len: 4,
@@ -1277,7 +1274,7 @@ mod tests {
             kernel.current = ARCHIVE_SLOT;
             let mut frame = kernel.tasks[ARCHIVE_SLOT].frame;
             frame.complete(op, SERVER_PID, [0x70000, expected.len, 0, 0]);
-            kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+            kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
                 let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
                 assert_eq!(copy, expected);
                 Ok(())
@@ -1572,7 +1569,7 @@ mod tests {
         kernel.current = SERVER;
         let mut frame = kernel.tasks[SERVER].frame;
         frame.complete(COPY_TO_CALLER, 1, [0x60000, 127, 0, 0]);
-        kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
                 let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
             assert_eq!(copy, BufferCopy {
                 source_root: 0x3000,
@@ -1611,7 +1608,7 @@ mod tests {
         kernel.current = SERVER;
         let mut frame = kernel.tasks[SERVER].frame;
         frame.complete(COPY_FROM_CALLER, 1, [0x60000, 128, 0, 0]);
-        kernel.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
                 let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
             assert_eq!(copy, BufferCopy {
                 source_root: 0x2000,
@@ -1673,7 +1670,7 @@ mod tests {
         kernel.current = SERVER;
         syscall(&mut kernel, 2, 0, [0; 4]);
         let fault = kernel.tasks[CLIENT].frame;
-        kernel.trap(fault, 9, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!());
+        kernel.fault_trap(fault, UserFault { kind: FaultKind::Unmapped, address: 0 }, no_user_write);
         assert_eq!(kernel.current, SERVER);
         assert_eq!(kernel.tasks[CLIENT].state, State::Dead);
         assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
@@ -2116,7 +2113,7 @@ mod tests {
         k.current = SERVER;
         let mut frame = k.tasks[SERVER].frame;
         frame.complete(COPY_TO_CALLER, child, [0x60000, 4, 0, 0]);
-        k.trap(frame, 1, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+        k.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
                 let BufferOperation::Copy(copy) = operation else { panic!("expected scalar transfer") };
             assert_eq!(copy.source, 0x60000);
             assert_eq!(copy.destination, 0x50000);
@@ -2187,12 +2184,8 @@ mod tests {
         assert_eq!(k.tasks[slot].state, State::AwaitingReply);
         run(&mut k, SERVER, 3, next, [0; 4]);
         k.current = slot;
-        k.trap(
-            k.tasks[slot].frame,
-            9,
-            |_, _| unreachable!(),
-            |_| unreachable!(),
-            |_| unreachable!(),
+        k.fault_trap(
+            k.tasks[slot].frame, UserFault { kind: FaultKind::Unmapped, address: 0 }, no_user_write,
         );
         assert_eq!(k.tasks[slot].state, State::Zombie(ChildStatus::Killed(11)));
         run(&mut k, CLIENT, WAITPID, ANY_CHILD, [0; 4]);
@@ -2210,7 +2203,6 @@ mod tests {
         frame.complete(FORK_CALLER, 1, [0; 4]);
         k.trap(
             frame,
-            1,
             |root, slot| {
                 assert_eq!((root, slot), (0x2000, 2));
                 Err(12)
@@ -2361,7 +2353,7 @@ mod tests {
         k.current = SERVER;
         let mut frame = k.tasks[SERVER].frame;
         frame.complete(EXEC_CALLER, pid, [0x420000, 8192, 0x490000, 32]);
-        k.trap(frame, 1, |_, _| unreachable!(), load, |_| unreachable!());
+        k.trap(frame, |_, _| unreachable!(), load, |_| unreachable!());
     }
 
     #[test]

@@ -74,6 +74,12 @@ typedef struct ucontext {
 #define CLD_CONTINUED 6
 #define SI_USER 0
 #define SI_KERNEL 128
+#define ILL_ILLOPC 1
+#define ILL_PRVOPC 5
+#define BUS_ADRALN 1
+#define BUS_ADRERR 2
+#define SEGV_MAPERR 1
+#define SEGV_ACCERR 2
 
 #define SIG_DFL ((void (*)(int))0)
 #define SIG_IGN ((void (*)(int))1)

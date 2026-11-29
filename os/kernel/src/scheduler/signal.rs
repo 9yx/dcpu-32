@@ -68,8 +68,8 @@ impl SignalOrigin {
         Self { code: SI_USER, pid: task.pid, uid: task.user_ids.real, status: 0 }
     }
 
-    fn frame(self, number: u32, saved: &Saved) -> [u8; SIGNAL_FRAME_BYTES as usize] {
-        let info = [number, self.code as u32, 0, self.pid, self.uid, 0, self.status as u32, 0];
+    fn frame(self, number: u32, address: u32, saved: &Saved) -> [u8; SIGNAL_FRAME_BYTES as usize] {
+        let info = [number, self.code as u32, 0, self.pid, self.uid, address, self.status as u32, 0];
         // uc_link, uc_sigmask and the disabled alternate stack.
         let context = [0, saved.mask, 0, 0, SS_DISABLE as u32];
         let words = info.into_iter().chain(context).chain(saved.context.regs).chain([saved.context.pc]);
@@ -78,6 +78,35 @@ impl SignalOrigin {
             out.copy_from_slice(&word.to_le_bytes());
         }
         bytes
+    }
+}
+
+pub enum FaultKind {
+    Illegal,
+    Privileged,
+    Misaligned,
+    Unmapped,
+    Protection,
+    BusAccess,
+    Other,
+}
+
+pub struct UserFault {
+    pub kind: FaultKind,
+    pub address: u32,
+}
+
+impl FaultKind {
+    fn signal(self) -> (i32, i32) {
+        match self {
+            Self::Illegal => (SIGILL, ILL_ILLOPC),
+            Self::Privileged => (SIGILL, ILL_PRVOPC),
+            Self::Misaligned => (SIGBUS, BUS_ADRALN),
+            Self::Unmapped => (SIGSEGV, SEGV_MAPERR),
+            Self::Protection => (SIGSEGV, SEGV_ACCERR),
+            Self::BusAccess => (SIGBUS, BUS_ADRERR),
+            Self::Other => (SIGSEGV, SI_KERNEL),
+        }
     }
 }
 
@@ -276,6 +305,27 @@ impl Signals {
             }
             _ => user.complete(u32::MAX, 0, [EINTR, 0, 0, 0]),
         }
+        self.enter_handler(user, index, self.origins[index], 0, saved_mask, write)
+    }
+
+    fn deliver_fault(
+        &mut self, user: &mut Context, fault: UserFault,
+        write: &mut impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        let (number, code) = fault.kind.signal();
+        let index = (number - 1) as usize;
+        if self.mask & (1 << index) != 0 || self.actions[index].handler <= SIG_IGN {
+            return Err(number as u32);
+        }
+        let origin = SignalOrigin { code, ..SignalOrigin::KERNEL };
+        self.enter_handler(user, index, origin, fault.address, None, write)
+    }
+
+    fn enter_handler(
+        &mut self, user: &mut Context, index: usize, origin: SignalOrigin, fault_address: u32,
+        saved_mask: Option<u32>, write: &mut impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        let action = self.actions[index];
         let extended = action.flags & SA_SIGINFO != 0;
         let reserve = ARGUMENT_HOME_BYTES + if extended { SIGNAL_STACK_BYTES } else { 0 };
         let stack = (user.regs[SP] & !(STACK_ALIGNMENT - 1))
@@ -284,7 +334,7 @@ impl Signals {
         *frame = Saved { context: *user, mask: saved_mask.unwrap_or(self.mask) };
         if extended {
             let address = stack + ARGUMENT_HOME_BYTES;
-            let bytes = self.origins[index].frame(index as u32 + 1, frame);
+            let bytes = origin.frame(index as u32 + 1, fault_address, frame);
             write(user.root, address, &bytes).map_err(|_| SIGSEGV as u32)?;
             user.regs[B] = address;
             user.regs[C] = address + SIGINFO_BYTES;
@@ -292,7 +342,7 @@ impl Signals {
         self.depth += 1;
         self.mask |= action.mask;
         if action.flags & SA_NODEFER == 0 {
-            self.mask |= bit;
+            self.mask |= 1 << index;
         }
         if action.flags & SA_RESETHAND != 0 && !matches!(index as i32 + 1, SIGILL | SIGTRAP) {
             self.actions[index] = Action::DEFAULT;
@@ -347,6 +397,18 @@ impl Task {
 }
 
 impl Kernel {
+    pub fn fault_trap(
+        &mut self, frame: Context, fault: UserFault,
+        mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
+    ) {
+        let task = &mut self.tasks[self.current];
+        task.frame = frame;
+        if let Err(signal) = task.signals.deliver_fault(&mut task.frame, fault, &mut write) {
+            self.terminate(super::ChildStatus::Killed(signal as i32));
+        }
+        self.rotate();
+    }
+
     pub(super) fn kill(&mut self, pid: i32, number: i32) {
         let caller = self.current;
         if number != 0 && signal_bit(number).is_none() {

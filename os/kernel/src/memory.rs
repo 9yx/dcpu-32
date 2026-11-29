@@ -106,6 +106,11 @@ impl ForkMemory {
         ram.write_user(root, address, bytes)
     }
 
+    pub fn user_mapping_present(&self, root: u32, address: u32) -> bool {
+        let ram = Ram { base: 0, limit: self.limit };
+        ram.user_mapping_present(root, address)
+    }
+
     // Safety: base + each physical frame below limit is backed by board RAM.
     unsafe fn copy_to_caller_in(&self, base: usize, request: BufferCopy) -> Result<(), u32> {
         let ram = Ram { base, limit: self.limit };
@@ -350,15 +355,24 @@ impl Ram {
         Ok(address)
     }
 
-    /// Translate only ordinary user RAM. Device PTEs may grant user access
-    /// but never yield a frame in the physical RAM window.
-    fn user_frame(&self, root: u32, va: u32, write: bool) -> Result<u32, u32> {
+    fn user_pte(&self, root: u32, va: u32) -> Result<u32, u32> {
         let pde = unsafe { self.word(root + (va >> 22) * 4).read() };
         if pde & !FRAME != 1 {
             return Err(EFAULT);
         }
         let table = self.frame(pde & FRAME)?;
-        let pte = unsafe { self.word(table + ((va >> 12) & 1023) * 4).read() };
+        Ok(unsafe { self.word(table + ((va >> 12) & 1023) * 4).read() })
+    }
+
+    fn user_mapping_present(&self, root: u32, va: u32) -> bool {
+        self.frame(root).and_then(|root| self.user_pte(root, va))
+            .is_ok_and(|pte| matches!(pte & !FRAME, 0x11 | 0x13 | 0x17 | 0x19 | 0x1b))
+    }
+
+    /// Translate only ordinary user RAM. Device PTEs may grant user access
+    /// but never yield a frame in the physical RAM window.
+    fn user_frame(&self, root: u32, va: u32, write: bool) -> Result<u32, u32> {
+        let pte = self.user_pte(root, va)?;
         let flags = pte & !FRAME;
         if !matches!(flags, 0x13 | 0x17 | 0x1b) || (write && flags != 0x17) {
             return Err(EFAULT);

@@ -259,6 +259,8 @@ _Static_assert(sizeof(sigset_t) == 4 && sizeof(struct sigaction) == 12, "signal 
 _Static_assert(sizeof(ucontext_t) == 88 &&
                __builtin_offsetof(ucontext_t, uc_sigmask) == 4 &&
                __builtin_offsetof(ucontext_t, uc_mcontext) == 20, "signal context ABI");
+_Static_assert(ILL_ILLOPC != ILL_PRVOPC && BUS_ADRALN != BUS_ADRERR &&
+               SEGV_MAPERR != SEGV_ACCERR, "hardware signal reasons");
 static void context_handler(int number, siginfo_t *info, void *arg) {
     ucontext_t *context = arg;
     volatile unsigned int saved_pc = context->uc_mcontext.pc;

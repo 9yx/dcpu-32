@@ -1,6 +1,7 @@
-//! Board IRQ adapter. The driver owns the UART FIFO and its local IRQ enable.
-use crate::scheduler::Kernel;
+//! DCPU-32 exception and board IRQ adapter.
+use crate::scheduler::{FaultKind, Kernel, UserFault};
 
+pub const SYSCALL: u32 = 1;
 pub const EXTERNAL_IRQ: u32 = 0x8000_0000;
 const TIMER: u32 = 1;
 const UART: u32 = 2;
@@ -12,6 +13,21 @@ const DELAY_LO: *mut u32 = 0xffff_1008 as *mut u32;
 const TIMER_COMMAND: *mut u32 = 0xffff_1010 as *mut u32;
 const REALTIME_LO: *const u32 = 0xffff_1018 as *const u32;
 const REALTIME_HI: *const u32 = 0xffff_101c as *const u32;
+
+pub fn user_fault(cause: u32, bad_address: u32, pc: u32, mapped: impl FnOnce(u32) -> bool) -> UserFault {
+    let kind = match cause {
+        2 => FaultKind::Illegal,
+        3 => FaultKind::Privileged,
+        4..=6 => FaultKind::Misaligned,
+        7..=9 if mapped(bad_address) => FaultKind::Protection,
+        7..=9 => FaultKind::Unmapped,
+        10..=12 => FaultKind::BusAccess,
+        _ => FaultKind::Other,
+    };
+    // For illegal and privileged instructions BADADDR contains the opcode word.
+    let address = if matches!(kind, FaultKind::Illegal | FaultKind::Privileged) { pc } else { bad_address };
+    UserFault { kind, address }
+}
 
 pub fn uart_mask(armed: bool) {
     unsafe { MASK.write_volatile(TIMER | if armed { UART } else { 0 }) };
@@ -51,4 +67,16 @@ pub fn service(kernel: &mut Kernel) -> bool {
         kernel.uart_ready();
     }
     pending & TIMER != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_access_fault_uses_the_effective_address_without_walking_pages() {
+        let fault = user_fault(12, 0x1234, 0x400000, |_| unreachable!());
+        assert!(matches!(fault.kind, FaultKind::BusAccess));
+        assert_eq!(fault.address, 0x1234);
+    }
 }

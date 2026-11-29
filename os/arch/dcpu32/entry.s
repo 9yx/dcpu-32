@@ -46,6 +46,7 @@ trap_entry:
     STW C,[SP+84]
     ADDI A,SP,16
     CSRR B,CAUSE
+    CSRR C,BADADDR
     CALL kernel_trap
     ADDI SP,SP,96
 

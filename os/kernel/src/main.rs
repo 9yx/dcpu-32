@@ -46,35 +46,45 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
 
 /// `saved` points to a complete snapshot on the private supervisor stack.
 #[no_mangle]
-pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut Context {
+pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_address: u32) -> *mut Context {
     let entered = interrupts::now_low();
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
-    kernel.account_trap(entered, cause == 1);
+    let syscall = cause == interrupts::SYSCALL;
+    kernel.account_trap(entered, syscall);
     let frame = unsafe { ptr::read(saved) };
-    let changes_timer = cause == 1 && frame.changes_timer();
+    let changes_timer = syscall && frame.changes_timer();
     let waiting = kernel.waiting_for_uart();
     let timer_irq = if cause == interrupts::EXTERNAL_IRQ {
         interrupts::service(kernel)
     } else {
-        if kernel.sleeping() || (cause == 1 && frame.clock_call()) {
+        if kernel.sleeping() || (syscall && frame.clock_call()) {
             kernel.sample_clock(interrupts::now());
         }
         false
     };
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
     // Memory operations are synchronous. Neither borrow escapes the trap.
-    kernel.trap_with_vm(
-        frame,
-        cause,
-        |parent, _slot| unsafe { (&mut *memory).clone_process(parent) },
-        |request| unsafe { (&mut *memory).prepare_exec(request) },
-        |request| unsafe { (&*memory).copy_ipc(request) },
-        |request| unsafe { (&mut *memory).virtual_memory(request) },
-    );
+    let write_user = |root, address, bytes: &[u8]| unsafe { (&*memory).write_user(root, address, bytes) };
+    match cause {
+        interrupts::SYSCALL => kernel.syscall_trap(
+            frame,
+            |parent, _slot| unsafe { (&mut *memory).clone_process(parent) },
+            |request| unsafe { (&mut *memory).prepare_exec(request) },
+            |request| unsafe { (&*memory).copy_ipc(request) },
+            |request| unsafe { (&mut *memory).virtual_memory(request) },
+        ),
+        interrupts::EXTERNAL_IRQ => kernel.interrupt_trap(frame),
+        _ => {
+            let fault = interrupts::user_fault(cause, bad_address, frame.pc, |address| unsafe {
+                (&*memory).user_mapping_present(frame.root, address)
+            });
+            kernel.fault_trap(frame, fault, write_user);
+        }
+    }
     if timer_irq || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());
     }
-    let selected = kernel.selected(|root, address, bytes| unsafe { (&*memory).write_user(root, address, bytes) });
+    let selected = kernel.selected(write_user);
     kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
