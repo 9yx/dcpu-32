@@ -2,8 +2,9 @@
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, BufferOperation, Kernel, State, Task, ECHILD, EINVAL, SERVER};
 use dcpu32_os_abi::process::{
-    ProcessStatus, ARGUMENT_BYTES, LEGACY_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_WITH_GROUPS,
-    SNAPSHOT_WITH_MEMORY, SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES,
+    ProcessDetail, ProcessStatus, WaitChannel, ARGUMENT_BYTES, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED,
+    LEGACY_RECORD_BYTES, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_LONG,
+    SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY, SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES,
 };
 use super::signal::SignalOrigin;
 use dcpu32_os_abi::signal::{
@@ -114,6 +115,25 @@ pub(super) fn listed(task: &Task) -> bool {
     !matches!(task.state, State::Dead | State::ForkPending)
 }
 
+fn process_detail(task: &Task) -> ProcessDetail {
+    let flags = (if task.executed { FLAG_EXECUTED } else { 0 })
+        | (if task.adopted { FLAG_ADOPTED } else { 0 })
+        | (if task.stopped { FLAG_STOPPED } else { 0 });
+    let wait = match task.state {
+        State::Zombie(_) | State::Dead | State::ForkPending => WaitChannel::None,
+        _ if task.stopped => WaitChannel::Stop,
+        State::Ready => WaitChannel::None,
+        State::Sending | State::Receiving(_) | State::AwaitingReply => WaitChannel::Ipc,
+        State::DeferredReply { .. } => WaitChannel::Deferred,
+        State::WaitingForUart => WaitChannel::Uart,
+        State::WaitingChild(..) => WaitChannel::Child,
+        State::Sleeping => WaitChannel::Timer,
+        State::WaitingSignal(_) if task.runnable() => WaitChannel::None,
+        State::WaitingSignal(_) => WaitChannel::Signal,
+    };
+    ProcessDetail { flags, wait }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaunchArguments {
     bytes: [u8; ARGUMENT_BYTES],
@@ -193,9 +213,10 @@ impl Kernel {
             SNAPSHOT_WITH_GROUPS => RECORD_BYTES,
             SNAPSHOT_WITH_MEMORY => MEMORY_RECORD_BYTES,
             SNAPSHOT_WITH_START_TIME => START_TIME_RECORD_BYTES,
+            SNAPSHOT_LONG => LONG_RECORD_BYTES,
             _ => return self.tasks[caller].error(EINVAL),
         };
-        let mut records = [0; MAX_TASKS * START_TIME_RECORD_BYTES];
+        let mut records = [0; MAX_TASKS * LONG_RECORD_BYTES];
         let mut count = 0;
         let euid = self.tasks[caller].user_ids.effective;
         for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
@@ -218,7 +239,7 @@ impl Kernel {
             } else {
                 b'S'
             };
-            let virtual_kib = if version == SNAPSHOT_WITH_MEMORY {
+            let virtual_kib = if matches!(version, SNAPSHOT_WITH_MEMORY | SNAPSHOT_LONG) {
                 let mut pages = 0;
                 if state != b'Z' {
                     if let Err(errno) = transfer(BufferOperation::CountUserPages {
@@ -239,13 +260,16 @@ impl Kernel {
                 console: self.tasks[0].alive() && task.membership.session == CONSOLE_SESSION,
                 elapsed_us: self.clock_elapsed.saturating_sub(task.started_us),
                 cpu_us: task.cpu_times.total_us(), command: task.command, virtual_kib,
-                started_realtime_us: (version == SNAPSHOT_WITH_START_TIME).then_some(task.started_realtime_us),
+                started_realtime_us: matches!(version, SNAPSHOT_WITH_START_TIME | SNAPSHOT_LONG)
+                    .then_some(task.started_realtime_us),
+                detail: (version == SNAPSHOT_LONG).then(|| process_detail(task)),
             };
             let offset = count * stride;
             let bytes = &mut records[offset..offset + stride];
             match version {
                 SNAPSHOT_WITH_MEMORY => record.encode_memory(bytes.try_into().unwrap()),
                 SNAPSHOT_WITH_START_TIME => record.encode_start_time(bytes.try_into().unwrap()),
+                SNAPSHOT_LONG => record.encode_long(bytes.try_into().unwrap()),
                 SNAPSHOT_WITH_GROUPS => record.encode(bytes.try_into().unwrap()),
                 _ => record.encode_legacy(bytes.try_into().unwrap()),
             }

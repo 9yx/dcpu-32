@@ -1272,6 +1272,52 @@ mod tests {
     }
 
     #[test]
+    fn long_snapshot_captures_wait_channels_and_counts_only_live_address_spaces() {
+        use dcpu32_os_abi::process::{
+            ProcessDetail, ProcessStatus, WaitChannel, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED,
+            LONG_RECORD_BYTES, SNAPSHOT_LONG,
+        };
+        let mut kernel = boot_four_with_archive(true);
+        kernel.init_realtime(1_234_567_890);
+        kernel.tasks[3].executed = true;
+        kernel.tasks[3].adopted = true;
+        for (state, stopped, wait) in [
+            (State::WaitingChild(WaitTarget::All, 0), false, WaitChannel::Child),
+            (State::Sleeping, true, WaitChannel::Stop),
+            (State::Sleeping, false, WaitChannel::Timer),
+            (State::Zombie(ChildStatus::Exited(0)), false, WaitChannel::None),
+        ] {
+            kernel.tasks[3].state = state;
+            kernel.tasks[3].stopped = stopped;
+            let zombie = matches!(state, State::Zombie(_));
+            let mut scans = 0;
+            kernel.snapshot_processes(CLIENT, 0x6000, 2, SNAPSHOT_LONG, &mut |operation| {
+                match operation {
+                    BufferOperation::CountUserPages { root, output } => {
+                        assert!(root == 0x2000 || (!zombie && root == 0x5000));
+                        scans += 1;
+                        *output = 17;
+                    }
+                    BufferOperation::WriteUser { root, address, bytes } => {
+                        assert_eq!((root, address, bytes.len()), (0x2000, 0x6000, 2 * LONG_RECORD_BYTES));
+                        let caller = ProcessStatus::decode_long(bytes[..LONG_RECORD_BYTES].try_into().unwrap());
+                        let child = ProcessStatus::decode_long(bytes[LONG_RECORD_BYTES..].try_into().unwrap());
+                        assert_eq!(caller.detail.unwrap().wait, WaitChannel::None);
+                        let flags = FLAG_EXECUTED | FLAG_ADOPTED | if stopped { FLAG_STOPPED } else { 0 };
+                        assert_eq!(child.detail, Some(ProcessDetail { flags, wait }));
+                        assert_eq!(child.virtual_kib, Some(if zombie { 0 } else { 68 }));
+                        assert_eq!(child.started_realtime_us, Some(1_234_567_890));
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            });
+            assert_eq!(scans, if zombie { 1 } else { 2 });
+            assert_eq!(kernel.tasks[CLIENT].frame.payload(), [2, LONG_RECORD_BYTES as u32, 0, 0]);
+        }
+    }
+
+    #[test]
     fn process_snapshot_copies_only_visible_records_to_the_callers_root() {
         use dcpu32_os_abi::process::{
             ProcessStatus, LEGACY_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES,

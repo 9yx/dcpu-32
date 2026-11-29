@@ -11,7 +11,10 @@ use dcpu32_programs::{
 use dcpu32_user::{
     allocator::Allocator,
     getpid,
-    process::{arguments, snapshot, snapshot_with_memory, snapshot_with_start_time, ProcessStatus, ARGUMENT_BYTES, MAX_TASKS},
+    process::{arguments, snapshot, snapshot_long, snapshot_with_memory, snapshot_with_start_time,
+        ProcessStatus, WaitChannel, ARGUMENT_BYTES, MAX_TASKS},
+    resource::NZERO,
+    vm::PAGE_SIZE,
 };
 
 dcpu32_programs::entry!(run);
@@ -52,6 +55,7 @@ impl Selection {
 enum Field {
     Pid, Parent, Group, Session, Uid, Euid, RealUser, User, Nice, State, Tty, Elapsed, Cpu, CpuPercent, Command,
     Gid, Egid, RealGroup, EffectiveGroup, VirtualSize, Arguments, StartTime,
+    Flags, Priority, Address, SizePages, Wait,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +69,10 @@ impl<'a> Column<'a> {
     const fn new(field: Field, heading: &'a [u8]) -> Self {
         Self { field, heading, width: heading.len() }
     }
+
+    const fn wide(field: Field, heading: &'a [u8], width: usize) -> Self {
+        Self { field, heading, width }
+    }
 }
 
 const DEFAULT: &[Column<'static>] = &[
@@ -74,16 +82,34 @@ const DEFAULT: &[Column<'static>] = &[
     Column::new(Field::Command, b"CMD"),
 ];
 
-const FULL: &[Column<'static>] = &[
-    Column { field: Field::User, heading: b"UID", width: 8 },
-    Column { field: Field::Pid, heading: b"PID", width: 10 },
-    Column { field: Field::Parent, heading: b"PPID", width: 10 },
-    Column { field: Field::CpuPercent, heading: b"C", width: 3 },
-    Column { field: Field::StartTime, heading: b"STIME", width: 24 },
-    Column::new(Field::Tty, b"TTY"),
-    Column { field: Field::Cpu, heading: b"TIME", width: 8 },
-    Column::new(Field::Arguments, b"CMD"),
-];
+fn extended_listing(columns: &mut Vec<Column<'_>>, full: bool, long: bool) {
+    if long {
+        columns.extend([Column::wide(Field::Flags, b"F", 2), Column::new(Field::State, b"S")]);
+    }
+    columns.extend([
+        Column::wide(if full { Field::User } else { Field::Euid }, b"UID", 10),
+        Column::wide(Field::Pid, b"PID", 10),
+        Column::wide(Field::Parent, b"PPID", 10),
+        Column::wide(Field::CpuPercent, b"C", 3),
+    ]);
+    if long {
+        columns.extend([
+            Column::wide(Field::Priority, b"PRI", 3),
+            Column::wide(Field::Nice, b"NI", 3),
+            Column::new(Field::Address, b"ADDR"),
+            Column::wide(Field::SizePages, b"SZ", 7),
+            Column::wide(Field::Wait, b"WCHAN", 8),
+        ]);
+    }
+    if full {
+        columns.push(Column::wide(Field::StartTime, b"STIME", 24));
+    }
+    columns.extend([
+        Column::new(Field::Tty, b"TTY"),
+        Column::wide(Field::Cpu, b"TIME", 8),
+        Column::new(if full { Field::Arguments } else { Field::Command }, b"CMD"),
+    ]);
+}
 
 impl Field {
     fn select(name: &[u8]) -> Option<(Self, &'static [u8])> {
@@ -167,6 +193,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut columns = Vec::new();
     let mut selections = Vec::new();
     let mut full = false;
+    let mut long = false;
     while let Some(option) = args.next() {
         if option == b"--" && args.next().is_none() {
             break;
@@ -180,6 +207,7 @@ fn run(start: &Startup<'_>) -> i32 {
                 b'a' => selections.push(Selection::Console),
                 b'd' => selections.push(Selection::NonLeader),
                 b'f' => full = true,
+                b'l' => long = true,
                 b'w' => (), // Default columns already fit within LINE_MAX.
                 b'o' | b'p' | b'g' | b'G' | b'U' | b'u' | b't' => {
                     let tail = &flags[index + 1..];
@@ -198,7 +226,11 @@ fn run(start: &Startup<'_>) -> i32 {
     }
     let listing = columns.is_empty();
     let full = full && listing;
-    let columns = if full { FULL } else if listing { DEFAULT } else { &columns };
+    let long = long && listing;
+    if full || long {
+        extended_listing(&mut columns, full, long);
+    }
+    let columns = if columns.is_empty() { DEFAULT } else { &columns };
     let timezone = if full {
         start.environment().find_map(|entry| entry.strip_prefix(b"TZ=")).unwrap_or(b"")
     } else {
@@ -206,10 +238,12 @@ fn run(start: &Startup<'_>) -> i32 {
     };
     let mut records = [ProcessStatus::EMPTY; MAX_TASKS];
     let result = (|| {
-        let count = if columns.iter().any(|column| matches!(column.field, Field::VirtualSize)) {
-            snapshot_with_memory(&mut records)?
+        let count = if long {
+            snapshot_long(&mut records)?
         } else if full {
             snapshot_with_start_time(&mut records)?
+        } else if columns.iter().any(|column| matches!(column.field, Field::VirtualSize)) {
+            snapshot_with_memory(&mut records)?
         } else {
             snapshot(&mut records)?
         };
@@ -228,7 +262,7 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn usage() -> i32 {
-    diagnostic(b"ps", b"", b"usage: ps [-aAdefw] [-p PIDs] [-g SIDs] [-G GIDs] [-U users] [-u users] [-t terminals] [-o format]...");
+    diagnostic(b"ps", b"", b"usage: ps [-aAdeflw] [-p PIDs] [-g SIDs] [-G GIDs] [-U users] [-u users] [-t terminals] [-o format]...");
     2
 }
 
@@ -318,6 +352,29 @@ fn cell(
         Field::Gid => row.gid,
         Field::Egid => row.egid,
         Field::VirtualSize => row.virtual_kib.expect("vsz requested a memory snapshot"),
+        Field::SizePages => row.virtual_kib.expect("long snapshot size") / (PAGE_SIZE / 1024),
+        Field::Priority => (row.nice + NZERO) as u32,
+        Field::Address => { output.push(b'-'); return; }
+        Field::Flags => {
+            time_text.clear();
+            write!(time_text, "{:o}", row.detail.expect("long snapshot flags").flags).unwrap();
+            output.extend_from_slice(time_text.as_bytes());
+            return;
+        }
+        Field::Wait => {
+            let text: &[u8] = match row.detail.expect("long snapshot wait channel").wait {
+                WaitChannel::None => b"",
+                WaitChannel::Ipc => b"ipc",
+                WaitChannel::Deferred => b"deferred",
+                WaitChannel::Uart => b"uart",
+                WaitChannel::Child => b"child",
+                WaitChannel::Timer => b"timer",
+                WaitChannel::Signal => b"signal",
+                WaitChannel::Stop => b"stop",
+            };
+            output.extend_from_slice(text);
+            return;
+        }
         Field::RealUser | Field::User | Field::RealGroup | Field::EffectiveGroup => {
             let mut name = [0; 255];
             let (id, length) = match field {

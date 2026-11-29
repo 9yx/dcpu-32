@@ -404,6 +404,14 @@ test "$8" = '[sh]' || exit 19
 case "$5" in *+0200) ;; *) exit 19 ;; esac
 TZ=UTC0 sh -c 'set -- $(ps -fp "$$"); shift 8
 case "$5" in 2024-01-01T00:*+0000) ;; *) exit 20 ;; esac' || exit 20
+set -- $(ps -lp 1)
+test "$1 $2 $3 $4 $5 $6 $7 $8 $9 ${10} ${11} ${12} ${13} ${14}" = 'F S UID PID PPID C PRI NI ADDR SZ WCHAN TTY TIME CMD' || exit 21
+shift 14
+test "$1 $2 $3 $4 $5 $7 $8 $9 ${11}" = '0 S 0 1 0 20 0 - child' || exit 22
+test "$(( $(ps -p 1 -o vsz=) / 4 ))" -eq "${10}" || exit 23
+long_full=$(TZ=UTC0 ps -lfp "$$")
+case "$long_full" in *WCHAN*STIME*CMD*"sh /ps-main spaced argument") ;; *) exit 24 ;; esac
+test "$(ps -lfp "$$" -o comm=)" = sh || exit 25
 cat /ps-success
 """
             ps_programs = {
@@ -424,7 +432,7 @@ cat /ps-success
                 expect(run(image, volume, 180_000_000, "--events", ps_events),
                        b"$ ARGV_ENV_ONLY=secret sh /ps-main 'spaced argument'\n"
                        b'ps ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
-            print("POSIX ps passed with selectors, original arguments, full format and stable start times")
+            print("POSIX ps passed with selectors, full and long formats, wait channels and stable start times")
             limits = b"""
 test "$(ulimit)" = unlimited || exit 1
 ulimit -f 3 || exit 2

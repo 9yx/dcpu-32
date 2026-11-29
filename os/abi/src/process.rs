@@ -8,6 +8,7 @@ pub const ARGUMENT_BYTES: usize = 256;
 pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;
 pub const SNAPSHOT_WITH_START_TIME: u32 = 3;
+pub const SNAPSHOT_LONG: u32 = 4;
 pub const NAME_BYTES: usize = 32;
 pub type CommandName = [u8; NAME_BYTES];
 pub const BOOT_NAMES: u32 = BOOT_SERVICES + 4;
@@ -15,7 +16,47 @@ pub const LEGACY_RECORD_BYTES: usize = 48 + NAME_BYTES;
 pub const RECORD_BYTES: usize = LEGACY_RECORD_BYTES + 8;
 pub const MEMORY_RECORD_BYTES: usize = RECORD_BYTES + 4;
 pub const START_TIME_RECORD_BYTES: usize = RECORD_BYTES + 8;
-const _: () = assert!(MAX_TASKS * START_TIME_RECORD_BYTES <= IO_BUFFER_MAX);
+pub const LONG_RECORD_BYTES: usize = START_TIME_RECORD_BYTES + 8;
+const _: () = assert!(MAX_TASKS * LONG_RECORD_BYTES <= IO_BUFFER_MAX);
+
+pub const FLAG_EXECUTED: u8 = 0o1;
+pub const FLAG_ADOPTED: u8 = 0o2;
+pub const FLAG_STOPPED: u8 = 0o4;
+
+/// Scheduler wait categories with no kernel or client addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WaitChannel {
+    None = 0,
+    Ipc = 1,
+    Deferred = 2,
+    Uart = 3,
+    Child = 4,
+    Timer = 5,
+    Signal = 6,
+    Stop = 7,
+}
+
+impl WaitChannel {
+    fn decode(value: u8) -> Self {
+        match value {
+            1 => Self::Ipc,
+            2 => Self::Deferred,
+            3 => Self::Uart,
+            4 => Self::Child,
+            5 => Self::Timer,
+            6 => Self::Signal,
+            7 => Self::Stop,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessDetail {
+    pub flags: u8,
+    pub wait: WaitChannel,
+}
 
 pub fn command_name(bytes: &[u8]) -> CommandName {
     let length = bytes.iter().take(NAME_BYTES).take_while(|&&byte| byte != 0).count();
@@ -68,14 +109,24 @@ pub struct ProcessStatus {
     pub virtual_kib: Option<u32>,
     /// Unix time at process creation, from the start-time snapshot.
     pub started_realtime_us: Option<u64>,
+    /// Present in the long process snapshot.
+    pub detail: Option<ProcessDetail>,
 }
 
 impl ProcessStatus {
     pub const EMPTY: Self = Self {
         pid: 0, parent: 0, pgid: 0, sid: 0, uid: 0, euid: 0, gid: 0, egid: 0, nice: 0,
         state: 0, console: false, elapsed_us: 0, cpu_us: 0, command: [0; NAME_BYTES],
-        virtual_kib: None, started_realtime_us: None,
+        virtual_kib: None, started_realtime_us: None, detail: None,
     };
+
+    pub fn encode_long(self, output: &mut [u8; LONG_RECORD_BYTES]) {
+        let (process, extra) = output.split_at_mut(START_TIME_RECORD_BYTES);
+        self.encode_start_time(process.try_into().unwrap());
+        let detail = self.detail.expect("long process snapshot");
+        extra[..4].copy_from_slice(&self.virtual_kib.expect("memory snapshot size").to_le_bytes());
+        extra[4..].copy_from_slice(&[detail.flags, detail.wait as u8, 0, 0]);
+    }
 
     pub fn encode_start_time(self, output: &mut [u8; START_TIME_RECORD_BYTES]) {
         let (process, start_time) = output.split_at_mut(RECORD_BYTES);
@@ -119,7 +170,7 @@ impl ProcessStatus {
             elapsed_us: micros(32), cpu_us: micros(40),
             command: input[48..LEGACY_RECORD_BYTES].try_into().unwrap(),
             gid: word(LEGACY_RECORD_BYTES), egid: word(LEGACY_RECORD_BYTES + 4),
-            virtual_kib: None, started_realtime_us: None,
+            virtual_kib: None, started_realtime_us: None, detail: None,
         }
     }
 
@@ -136,6 +187,15 @@ impl ProcessStatus {
         Self {
             started_realtime_us: Some(u64::from_le_bytes(start_time.try_into().unwrap())),
             ..Self::decode(process.try_into().unwrap())
+        }
+    }
+
+    pub fn decode_long(input: &[u8; LONG_RECORD_BYTES]) -> Self {
+        let (process, extra) = input.split_at(START_TIME_RECORD_BYTES);
+        Self {
+            virtual_kib: Some(u32::from_le_bytes(extra[..4].try_into().unwrap())),
+            detail: Some(ProcessDetail { flags: extra[4], wait: WaitChannel::decode(extra[5]) }),
+            ..Self::decode_start_time(process.try_into().unwrap())
         }
     }
 }
