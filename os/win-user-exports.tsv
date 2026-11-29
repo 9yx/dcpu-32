@@ -57,10 +57,10 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 59	SETACTIVEWINDOW	01:2F34	partial	windows.rs::set_active_window	Session-wide routing and window activation policy
 60	GETACTIVEWINDOW	01:67CC	partial	windows.rs::get_active_window	Session-wide routing and window activation policy
 61	SCROLLWINDOW	01:42F1	pending		Standard controls and their window messages
-62	SETSCROLLPOS	08:1077	pending		Standard controls and their window messages
-63	GETSCROLLPOS	08:1020	pending		Standard controls and their window messages
-64	SETSCROLLRANGE	08:1148	pending		Standard controls and their window messages
-65	GETSCROLLRANGE	08:10C5	pending		Standard controls and their window messages
+62	SETSCROLLPOS	08:1077	partial	scrollbar.rs::set_scroll_pos	SB_CTL with 32-bit position and redraw flag; standard window bars pending
+63	GETSCROLLPOS	08:1020	partial	scrollbar.rs::get_scroll_pos	SB_CTL with 32-bit position; standard window bars pending
+64	SETSCROLLRANGE	08:1148	partial	scrollbar.rs::set_scroll_range	SB_CTL with signed 32-bit limits and redraw flag; standard window bars pending
+65	GETSCROLLRANGE	08:10C5	partial	scrollbar.rs::get_scroll_range	SB_CTL with 32-bit bounds; standard window bars pending
 66	GETDC	01:34F6	pending		USER-managed drawing context, lifetime and corresponding GDI operations
 67	GETWINDOWDC	01:3507	pending		USER-managed drawing context, lifetime and corresponding GDI operations
 68	RELEASEDC	01:3517	pending		USER-managed drawing context, lifetime and corresponding GDI operations
@@ -82,23 +82,23 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 84	DRAWICON	01:32C6	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
 85	DRAWTEXT	0E:0000	partial	text_layout.rs::draw_text	GDI text measurement, alignment, word wrapping, line spacing and clip preservation; tabs, bare CR and exact legacy formatting remain
 86	ICONSIZE	01:3419	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
-87	DIALOGBOX	0E:03EE	pending		Dialog templates, modality and focus navigation
-88	ENDDIALOG	0E:051E	pending		Dialog templates, modality and focus navigation
-89	CREATEDIALOG	0D:0000	pending		Dialog templates, modality and focus navigation
-90	ISDIALOGMESSAGE	0D:09D1	pending		Dialog templates, modality and focus navigation
-91	GETDLGITEM	0D:04B6	pending		Dialog templates, modality and focus navigation
-92	SETDLGITEMTEXT	0D:04EB	pending		Dialog templates, modality and focus navigation
-93	GETDLGITEMTEXT	0D:0520	pending		Dialog templates, modality and focus navigation
+87	DIALOGBOX	0E:03EE	partial	modal_dialog.rs::dialog_box	Modal loop, nested ownership, focus restoration and quit propagation; OEM message filters, remaining templates and shared-session modality
+88	ENDDIALOG	0E:051E	partial	modal_dialog.rs::end_dialog	Native 32-bit result including during WM_INITDIALOG; OEM enable, hide and activation timing inside the callback remains
+89	CREATEDIALOG	0D:0000	partial	dialog.rs::create_dialog	NE templates, modeless lifetime, WM_INITDIALOG and supported EDIT, BUTTON, STATIC, LISTBOX and named SCROLLBAR styles; remaining classes, custom controls, OEM dialog styles and decorations
+90	ISDIALOGMESSAGE	0D:09D1	partial	dialog.rs::is_dialog_message	Control WM_GETDLGCODE, Tab and Shift-Tab, arrow groups, edit select-all on focus, OEM OK and Cancel keys in dialogs and ordinary windows; remaining keyboard translation and mnemonic routing
+91	GETDLGITEM	0D:04B6	native	dialog.rs::get_dlg_item	
+92	SETDLGITEMTEXT	0D:04EB	partial	dialog.rs::set_dlg_item_text	Typed string slice and native text path; custom-control text handlers
+93	GETDLGITEMTEXT	0D:0520	partial	dialog.rs::get_dlg_item_text	NUL-terminated output buffer and native text path; custom-control text handlers
 94	SETDLGITEMINT	0D:0612	pending		Dialog templates, modality and focus navigation
 95	GETDLGITEMINT	0D:06B9	pending		Dialog templates, modality and focus navigation
-96	CHECKRADIOBUTTON	0D:091F	pending		Establish OEM behavior and implement the corresponding native operation
-97	CHECKDLGBUTTON	0D:059C	pending		Dialog templates, modality and focus navigation
-98	ISDLGBUTTONCHECKED	0D:05D6	pending		Dialog templates, modality and focus navigation
-99	DLGDIRSELECT	1A:0324	pending		Dialog templates, modality and focus navigation
-100	DLGDIRLIST	1A:0000	pending		Dialog templates, modality and focus navigation
-101	SENDDLGITEMMESSAGE	0D:055C	pending		Dialog templates, modality and focus navigation
+96	CHECKRADIOBUTTON	0D:091F	native	dialog.rs::check_radio_button	
+97	CHECKDLGBUTTON	0D:059C	native	dialog.rs::check_dlg_button	
+98	ISDLGBUTTONCHECKED	0D:05D6	native	dialog.rs::is_dlg_button_checked	
+99	DLGDIRSELECT	1A:0324	partial	directory.rs::dlg_dir_select	POSIX file names and directory names with slash, bounded output; DOS drive and extension syntax pending
+100	DLGDIRLIST	1A:0000	partial	directory.rs::dlg_dir_list	POSIX path and process cwd, leaf pattern, directory navigation, list and caption, user-space POSIX 9P adapter; DOS drive and attribute semantics pending
+101	SENDDLGITEMMESSAGE	0D:055C	native	dialog.rs::send_dlg_item_message	
 102	ADJUSTWINDOWRECT	0D:095B	pending		Establish OEM behavior and implement the corresponding native operation
-103	MAPDIALOGRECT	0D:08A2	pending		Dialog templates, modality and focus navigation
+103	MAPDIALOGRECT	0D:08A2	native	dialog.rs::map_dialog_rect	
 104	MESSAGEBEEP	01:5D28	pending		Session input and hardware adapter behavior
 105	FLASHWINDOW	01:4862	pending		Establish OEM behavior and implement the corresponding native operation
 106	GETKEYSTATE	01:2D01	pending		Session input and hardware adapter behavior
@@ -207,13 +207,13 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 301	EDITWNDPROC	0F:02CA	partial	edit.rs::edit_window_proc	Single-line ANSI editing, selection, limits, modified state, caret, focus and parent notices; multiline, font control, clipboard and remaining OEM messages
 302	STATICWNDPROC	15:0000	partial	static_control.rs::static_window_proc	Aligned labels, opaque fills, frames with open interiors, and transparent hit testing; icons, user items and exact OEM control colors remain
 303	BUTTONWNDPROC	14:007E	partial	button.rs::button_window_proc	Push and default buttons, manual and automatic check boxes, radio and three-state controls; group box, user button notices, dialog navigation and OEM drawing details remain
-304	SBWNDPROC	08:0C1E	pending		Standard controls and their window messages
+304	SBWNDPROC	08:0C1E	partial	scrollbar.rs::scrollbar_window_proc	Horizontal and vertical control, pointer capture, thumb tracking, OEM keyboard requests and parent notifications; size box and remaining private interactions pending
 305	ICONWNDPROC	09:01E6	pending		Standard controls and their window messages
 306	MENUWNDPROC	02:16B3	partial	menu_popup.rs::dispatch_menu_popup	Text dropdown and system menus receive pointer and keyboard selection, paint through GDI and dispatch commands; OEM notifications and switching remain
-307	LBOXCTLWNDPROC	16:0084	pending		Standard controls and their window messages
-308	DLGWNDPROC	0D:078C	pending		Dialog templates, modality and focus navigation
+307	LBOXCTLWNDPROC	16:0084	partial	listbox.rs::listbox_window_proc, directory.rs::listbox_directory	Bounded strings, typed directory operations, scalar LB messages, WS_VSCROLL, keyboard and mouse selection with Shift ranges, timed drag autoscroll and GDI feedback; DOS directory semantics and remaining private messages pending
+308	DLGWNDPROC	0D:078C	partial	dialog.rs::dialog_window_proc	Application dialog procedure, initialization focus, default close and modal cancellation; remaining OEM default messages
 309	MESSAGEBOXWNDPROC	01:6AF4	pending		Dialog templates, modality and focus navigation
-310	CONTSCROLL	08:0526	pending		Standard controls and their window messages
+310	CONTSCROLL	08:0526	partial	scrollbar.rs::dispatch_scrollbar	Held arrows and track repeat in stand-alone controls and LISTBOX bars via USER timers; standard window bars pending
 311	CARETBLINKPROC	01:7CBC	partial	caret.rs::advance_caret_blink	Uses the native monotonic clock advance and GDI repaint; system timer and cross-process ownership remain
 312	SENDMESSAGE2	01:24DA	pending		Message routing and window procedure semantics
 313	POSTMESSAGE2	01:20ED	pending		Message routing and window procedure semantics

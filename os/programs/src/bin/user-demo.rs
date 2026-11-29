@@ -1,16 +1,18 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_gdi::{font::RasterFont, DcHandle, DeviceRequest, DeviceTarget, Gdi, Rect, Rop3};
+use dcpu32_gdi::{
+    font::RasterFont, BitmapHandle, DcHandle, DeviceRequest, DeviceTarget, Gdi, Rect, Rop3,
+};
 use dcpu32_programs::{
     hgc::{activate_device, pack_frame},
     io::write_all,
     startup::Startup,
-    user_files::load_resources,
+    user_files::{load_resources, PosixDirectory},
 };
 use dcpu32_user::ninep::{HGC_FRAME_BYTES, HGC_HEIGHT as HEIGHT, HGC_WIDTH as WIDTH};
 use dcpu32_user::{
-    close, open, open_mode,
+    close, getcwd, open, open_mode,
     poll::{poll, PollFd, POLLIN},
     read, tcgetattr, tcsetattr,
     termios::{ECHO, ICANON, TCSANOW},
@@ -20,10 +22,12 @@ use dcpu32_user::{
 use dcpu32_win_user::{
     load_accelerators,
     resources::{load_string, ResourceId, Resources},
-    ButtonKind, ButtonSpec, CaretShape, Class, ClassHandle, EditSpec, KeyModifiers, MenuSelector,
-    Message, MessageFilter, Point, User, WindowHandle, WindowSpec, BM_GETCHECK, BN_CLICKED,
-    EN_CHANGE, SC_CLOSE, WM_CLOSE, WM_COMMAND, WM_INITMENUPOPUP, WM_LBUTTONDOWN, WM_PAINT, WM_QUIT,
-    WM_SYSCOMMAND,
+    ButtonKind, ButtonSpec, CaretShape, Class, ClassHandle, DialogSpec, DialogUnits, EditSpec,
+    KeyModifiers, MenuSelector, Message, MessageFilter, Point, User, WindowHandle, WindowSpec,
+    BM_GETCHECK, BN_CLICKED, EN_CHANGE, IDCANCEL, IDOK, LB_GETCOUNT, LB_GETCURSEL, LB_SETCURSEL,
+    SB_LINEDOWN, SB_PAGEDOWN, SB_TOP, SC_CLOSE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_INITDIALOG,
+    WM_INITMENUPOPUP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT,
+    WM_SYSCOMMAND, WM_TIMER, WM_VSCROLL,
 };
 
 const BACK: Rect = Rect::new(40, 30, 400, 250);
@@ -36,6 +40,7 @@ const QUIT_DEMO: u32 = 2;
 const EDIT_ID: u32 = 0x1_0003;
 const BUTTON_ID: u32 = 0x1_0004;
 const MODULE: &[u8] = include_bytes!("../../../win-user/tests/fixtures/string-table.ne");
+const DIALOG_MODULE: &[u8] = include_bytes!("../../../win-user/tests/fixtures/dialog.ne");
 const MDA_GLYPHS: &[u8; 256 * 14] = include_bytes!("../../../../crates/hgc/assets/mda9.f14");
 const FONT_BITS: usize = 122;
 static DEMO_FONT: [u8; FONT_BITS + MDA_GLYPHS.len()] = menu_font();
@@ -77,7 +82,9 @@ fn run(_: &Startup<'_>) -> i32 {
         .unwrap();
     let mut title = [0; 32];
     let mut module = [0; MODULE.len()];
-    let resources = load_demo_module(&mut module);
+    let resources = load_demo_module(MODULE, &mut module);
+    let mut dialog_module = [0; DIALOG_MODULE.len()];
+    let dialog_resources = load_demo_module(DIALOG_MODULE, &mut dialog_module);
     let title_length = load_string(&resources, 0, &mut title).unwrap() as usize;
     assert_eq!(&title[..=title_length], b"Workspace\0");
     write_all(1, b"USER string resource verified\n").unwrap();
@@ -156,20 +163,19 @@ fn run(_: &Startup<'_>) -> i32 {
     tcsetattr(0, TCSANOW, &tty).unwrap();
     write_all(
         1,
-        b"USER controls: e edits text, b toggles checkbox, t toggles caret, p opens panel menu, Esc cancels, c closes panel, s opens system menu, x selects last item, q exits\n",
+        b"USER controls: d opens setup, m opens modal setup, e edits text, b toggles checkbox, t toggles caret, p opens panel menu, Esc cancels, c closes panel, s opens system menu, x selects last item, q exits\n",
     )
     .unwrap();
     let started = monotonic_micros().unwrap();
     let mut changed = false;
+    let mut dialog = None;
     loop {
         let filter = MessageFilter::default();
         let message = match user.peek_message(filter, true) {
             Some(message) => message,
             None => {
                 if changed {
-                    assert!(pack_frame(gdi.bitmap_pixels(bitmap).unwrap(), frame));
-                    write_all(fd, frame).unwrap();
-                    write_all(1, b"USER frame published\n").unwrap();
+                    publish_frame(gdi, bitmap, fd, frame).unwrap();
                     changed = false;
                 }
                 let Some(message) = user
@@ -190,16 +196,76 @@ fn run(_: &Startup<'_>) -> i32 {
                 changed = true;
             }
             _ => {
-                let translated = user.get_active_window().is_some_and(|window| {
-                    user.translate_accelerator(
-                        window,
-                        accelerators,
-                        &message,
-                        KeyModifiers::default(),
-                    )
-                    .unwrap()
-                });
-                if !translated {
+                dialog = dialog.filter(|&window| user.is_window(window));
+                if message.id == WM_CHAR
+                    && (message.wparam == u32::from(b'd') || message.wparam == u32::from(b'm'))
+                    && dialog.is_none()
+                    && message.window != Some(edit)
+                {
+                    let mut spec = DialogSpec {
+                        owner: Some(back),
+                        units: DialogUnits::from_dc(gdi, dc).unwrap(),
+                        procedure: Some(setup_proc),
+                    };
+                    let id = ResourceId::Number(9);
+                    if message.wparam == u32::from(b'm') {
+                        spec.procedure = Some(modal_setup_proc);
+                        let result = user
+                            .dialog_box(
+                                &dialog_resources,
+                                id,
+                                spec,
+                                |user| {
+                                    assert!(!user.is_window_enabled(back));
+                                    let dialog = user.get_active_window().ok_or(EINVAL)?;
+                                    match read_console_event(user, started)? {
+                                        ConsoleEvent::Byte(byte) => {
+                                            dialog_input(user, dialog, byte).map(|_| true)
+                                        }
+                                        ConsoleEvent::Wake => Ok(true),
+                                        ConsoleEvent::Closed => Ok(false),
+                                    }
+                                },
+                                |user, message| {
+                                    if message.id == WM_PAINT {
+                                        draw_window(user, gdi, dc, message.window.unwrap())
+                                            .map_err(|_| EINVAL)?;
+                                        let paints = MessageFilter {
+                                            window: None,
+                                            range: Some((WM_PAINT, WM_PAINT)),
+                                        };
+                                        if user.peek_message(paints, false).is_none() {
+                                            publish_frame(gdi, bitmap, fd, frame)?;
+                                        }
+                                    } else {
+                                        user.dispatch_message(message).map_err(|_| EINVAL)?;
+                                    }
+                                    Ok(())
+                                },
+                            )
+                            .unwrap();
+                        if result == Some(0x1234_5678) {
+                            assert!(user.is_window_enabled(back));
+                            write_all(1, b"USER modal result verified\n").unwrap();
+                        }
+                    } else {
+                        dialog = user.create_dialog(&dialog_resources, id, spec).unwrap();
+                    }
+                    continue;
+                }
+                let for_dialog =
+                    dialog.is_some_and(|window| user.is_dialog_message(window, message).unwrap());
+                let translated = !for_dialog
+                    && user.get_active_window().is_some_and(|window| {
+                        user.translate_accelerator(
+                            window,
+                            accelerators,
+                            &message,
+                            KeyModifiers::default(),
+                        )
+                        .unwrap()
+                    });
+                if !for_dialog && !translated {
                     user.dispatch_message(message).unwrap();
                 }
                 if user.get_focus().is_none() && user.is_window(back) {
@@ -218,15 +284,70 @@ fn run(_: &Startup<'_>) -> i32 {
     0
 }
 
+fn publish_frame(
+    gdi: &Gdi<'_>,
+    bitmap: BitmapHandle,
+    fd: i32,
+    frame: &mut [u8; HGC_FRAME_BYTES],
+) -> Result<(), u32> {
+    assert!(pack_frame(gdi.bitmap_pixels(bitmap).unwrap(), frame));
+    write_all(fd, frame)?;
+    write_all(1, b"USER frame published\n")
+}
+
 #[inline(never)]
-fn load_demo_module(module: &mut [u8]) -> Resources<'_> {
+fn load_demo_module<'a>(source: &[u8], module: &'a mut [u8]) -> Resources<'a> {
     const PATH: &[u8] = b"/tmp/user-demo.ne";
     let fd = open_mode(PATH, O_WRONLY | O_CREAT | O_EXCL, 0o600).unwrap();
-    write_all(fd, MODULE).unwrap();
+    write_all(fd, source).unwrap();
     close(fd).unwrap();
     let resources = load_resources(PATH, module).unwrap();
     unlink(PATH).unwrap();
     resources
+}
+
+enum ConsoleEvent {
+    Byte(u8),
+    Wake,
+    Closed,
+}
+
+fn read_console_event(user: &mut User, started: u64) -> Result<ConsoleEvent, u32> {
+    let advance = |user: &mut User| {
+        let elapsed = monotonic_micros()?.saturating_sub(started) / 1_000;
+        user.advance_time(elapsed as u32).map_err(|_| EINVAL)
+    };
+    advance(user)?;
+    if user.peek_message(MessageFilter::default(), false).is_some() {
+        return Ok(ConsoleEvent::Wake);
+    }
+    if let Some(timeout) = user.caret_blink_timeout() {
+        if poll(&mut [PollFd::new(0, POLLIN)], timeout as i32)? == 0 {
+            advance(user)?;
+            return Ok(ConsoleEvent::Wake);
+        }
+    }
+    let mut byte = [0];
+    if read(0, &mut byte)? == 0 {
+        return Ok(ConsoleEvent::Closed);
+    }
+    advance(user)?;
+    Ok(ConsoleEvent::Byte(byte[0]))
+}
+
+fn dialog_input(user: &mut User, dialog: WindowHandle, byte: u8) -> Result<(), u32> {
+    match byte {
+        b'\t' => user.post_key(9, true),
+        b'\r' | b'\n' => user.post_key(0x0d, true),
+        b' ' if user.get_focus() == user.get_dlg_item(dialog, IDOK).map_err(|_| EINVAL)? => {
+            user.post_key(0x20, true).map_err(|_| EINVAL)?;
+            user.post_key(0x20, false)
+        }
+        0x1b => user.post_key(0x1b, true),
+        0x7f => user.post_character('\u{8}'),
+        byte => user.post_character(char::from(byte)),
+    }
+    .map_err(|_| EINVAL)
 }
 
 fn read_console(
@@ -237,27 +358,19 @@ fn read_console(
     gdi: &Gdi<'_>,
     started: u64,
 ) -> Result<bool, u32> {
-    let advance = |user: &mut User| {
-        let elapsed = monotonic_micros()?.saturating_sub(started) / 1_000;
-        user.advance_time(elapsed as u32).map_err(|_| EINVAL)
+    let byte = match read_console_event(user, started)? {
+        ConsoleEvent::Byte(byte) => byte,
+        ConsoleEvent::Wake => return Ok(true),
+        ConsoleEvent::Closed => return Ok(false),
     };
-    advance(user)?;
-    if user.peek_message(MessageFilter::default(), false).is_some() {
-        return Ok(true);
+    if let Some(dialog) = user
+        .get_active_window()
+        .filter(|&window| user.get_class_name(window) == Ok(&b"Dialog"[..]))
+    {
+        return dialog_input(user, dialog, byte).map(|_| true);
     }
-    if let Some(timeout) = user.caret_blink_timeout() {
-        if poll(&mut [PollFd::new(0, POLLIN)], timeout as i32)? == 0 {
-            advance(user)?;
-            return Ok(true);
-        }
-    }
-    let mut byte = [0];
-    if read(0, &mut byte)? == 0 {
-        return Ok(false);
-    }
-    advance(user)?;
     if user.get_focus() == Some(edit) {
-        match byte[0] {
+        match byte {
             0x1b => {
                 user.set_focus(user.get_active_window()).unwrap();
             }
@@ -270,7 +383,7 @@ fn read_console(
         }
         return Ok(true);
     }
-    match byte[0] {
+    match byte {
         b'e' => user.set_focus(Some(edit)).map(|_| ()),
         b'b' => {
             user.set_focus(Some(button)).unwrap();
@@ -311,6 +424,136 @@ fn read_console(
     }
     .unwrap();
     Ok(true)
+}
+
+fn setup_proc(user: &mut User, message: Message) -> i32 {
+    let dialog = message.window.unwrap();
+    match message.id {
+        WM_VSCROLL => update_setup_scrollbar(user, dialog, message),
+        WM_INITDIALOG => {
+            initialize_setup(user, dialog, message.wparam);
+            write_all(1, b"USER dialog initialized verified\n").unwrap();
+            1
+        }
+        WM_COMMAND if message.wparam == IDOK && message.lparam == BN_CLICKED => {
+            if let Some(source) = message.source_window {
+                assert_eq!(Some(source), user.get_dlg_item(dialog, IDOK).unwrap());
+            }
+            write_all(1, b"USER dialog button verified\n").unwrap();
+            user.destroy_window(dialog).unwrap();
+            1
+        }
+        WM_COMMAND if message.wparam == IDCANCEL => {
+            user.destroy_window(dialog).unwrap();
+            1
+        }
+        _ => 0,
+    }
+}
+
+fn modal_setup_proc(user: &mut User, message: Message) -> i32 {
+    let dialog = message.window.unwrap();
+    match message.id {
+        WM_VSCROLL => update_setup_scrollbar(user, dialog, message),
+        WM_INITDIALOG => {
+            initialize_setup(user, dialog, message.wparam);
+            write_all(1, b"USER modal initialized verified\n").unwrap();
+            1
+        }
+        WM_COMMAND if message.wparam == IDOK => {
+            user.end_dialog(dialog, 0x1234_5678).unwrap();
+            1
+        }
+        WM_COMMAND if message.wparam == IDCANCEL => {
+            user.end_dialog(dialog, IDCANCEL as i32).unwrap();
+            1
+        }
+        _ => 0,
+    }
+}
+
+fn initialize_setup(user: &mut User, dialog: WindowHandle, initial: u32) {
+    let edit = user.get_dlg_item(dialog, 0x1234).unwrap().unwrap();
+    assert_eq!(initial, edit.raw());
+    let mut pattern = *b"/bin/c*\0";
+    user.dlg_dir_list(dialog, &mut pattern, 6, 0, 0, PosixDirectory::open)
+        .unwrap();
+    assert_eq!(&pattern[..3], b"c*\0");
+    assert_eq!(getcwd(&mut [0; 32]).unwrap(), b"/bin");
+    assert_eq!(
+        user.send_dlg_item_message(dialog, 6, LB_GETCOUNT, 0, 0),
+        Ok(3)
+    );
+    assert_eq!(
+        user.send_dlg_item_message(dialog, 6, LB_SETCURSEL, 0, 0),
+        Ok(0)
+    );
+    let mut selected = [0; 4];
+    assert_eq!(
+        user.dlg_dir_select(dialog, 6, &mut selected),
+        Ok(Some(false))
+    );
+    assert_eq!(&selected, b"cat\0");
+    write_all(1, b"USER directory via POSIX 9P verified\n").unwrap();
+    let list = user.get_dlg_item(dialog, 6).unwrap().unwrap();
+    let mut directory = PosixDirectory::open(b".").unwrap();
+    assert_eq!(
+        user.listbox_directory(list, b"w*", 0, &mut directory),
+        Ok(1)
+    );
+    assert_eq!(user.get_scroll_range(list), Ok((0, 1)));
+    verify_setup_drag(user, list);
+    assert_eq!(user.send_message(list, WM_VSCROLL, SB_TOP, 0), Ok(0));
+    assert_eq!(user.send_message(list, LB_SETCURSEL, 1, 0), Ok(1));
+    assert!(user
+        .is_dialog_message(dialog, Message::window(list, WM_KEYDOWN, 0x26, 0))
+        .unwrap());
+    assert_eq!(user.send_message(list, LB_GETCURSEL, 0, 0), Ok(0));
+    let okay = user.get_dlg_item(dialog, IDOK).unwrap().unwrap();
+    assert!(user
+        .is_dialog_message(dialog, Message::window(okay, WM_KEYDOWN, 0x25, 0))
+        .unwrap());
+    assert_eq!(user.get_focus(), Some(edit));
+    write_all(1, b"USER dialog navigation verified\n").unwrap();
+    assert_eq!(user.send_message(list, LB_SETCURSEL, 1, 0), Ok(1));
+    assert_eq!(user.send_message(list, WM_VSCROLL, SB_LINEDOWN, 0), Ok(0));
+    assert_eq!(user.get_scroll_pos(list), Ok(1));
+    write_all(1, b"USER listbox scroll verified\n").unwrap();
+    let scrollbar = user.get_dlg_item(dialog, 7).unwrap().unwrap();
+    user.set_scroll_range(scrollbar, -100_000, 100_000, false)
+        .unwrap();
+    assert_eq!(user.send_message(scrollbar, WM_KEYDOWN, 0x22, 0), Ok(0));
+    assert_eq!(user.get_scroll_pos(scrollbar), Ok(50_000));
+    write_all(1, b"USER scrollbar notification verified\n").unwrap();
+}
+
+fn verify_setup_drag(user: &mut User, list: WindowHandle) {
+    let below = Point::new(2, user.get_client_rect(list).unwrap().bottom + 4);
+    for (id, point) in [
+        (WM_LBUTTONDOWN, Point::new(2, 2)),
+        (WM_MOUSEMOVE, below),
+        (WM_TIMER, Point::new(0, 0)),
+        (WM_LBUTTONUP, below),
+    ] {
+        let mut message = Message::window(list, id, u32::from(id == WM_LBUTTONDOWN), 0);
+        message.client_point = point;
+        assert_eq!(user.dispatch_message(message), Ok(0));
+        if id == WM_TIMER {
+            assert_eq!(user.send_message(list, LB_GETCURSEL, 0, 0), Ok(0));
+            assert_eq!(user.get_scroll_pos(list), Ok(1));
+        }
+    }
+    assert_eq!(user.send_message(list, LB_GETCURSEL, 0, 0), Ok(3));
+    assert_eq!(user.get_capture(), None);
+    write_all(1, b"USER listbox drag verified\n").unwrap();
+}
+
+fn update_setup_scrollbar(user: &mut User, dialog: WindowHandle, message: Message) -> i32 {
+    let scrollbar = user.get_dlg_item(dialog, 7).unwrap().unwrap();
+    assert_eq!(message.source_window, Some(scrollbar));
+    assert_eq!(message.wparam, SB_PAGEDOWN);
+    assert_eq!(user.set_scroll_pos(scrollbar, 50_000, true), Ok(0));
+    1
 }
 
 // The demo uses the same 8×14 glyphs as Hercules text mode. GDI takes a

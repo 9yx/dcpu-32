@@ -8,29 +8,36 @@ pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_ENABLE: u32 = 0x000a;
+pub const WM_SETREDRAW: u32 = 0x000b;
 pub const WM_GETTEXTLENGTH: u32 = 0x000e;
 pub const WM_PAINT: u32 = 0x000f;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_SHOWWINDOW: u32 = 0x0018;
 pub const WM_NCHITTEST: u32 = 0x0084;
+pub const WM_GETDLGCODE: u32 = 0x0087;
 pub const HTTRANSPARENT: i32 = -1;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
 pub const WM_SYSCHAR: u32 = 0x0106;
+pub const WM_INITDIALOG: u32 = 0x0110;
 pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_SYSCOMMAND: u32 = 0x0112;
 pub const WM_TIMER: u32 = 0x0113;
+pub const WM_HSCROLL: u32 = 0x0114;
+pub const WM_VSCROLL: u32 = 0x0115;
 pub const WM_INITMENU: u32 = 0x0116;
 pub const WM_INITMENUPOPUP: u32 = 0x0117;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_USER: u32 = 0x0400;
+pub(crate) const CONTROL_REPEAT_TIMER: u32 = 0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Message {
@@ -43,8 +50,9 @@ pub struct Message {
     pub screen_point: Point,
     /// 32-bit client coordinates for mouse, move and size notifications.
     pub client_point: Point,
-    /// Sender of a control notification. The control ID is in wParam and the
-    /// notification code is in lParam, both with their native widths.
+    /// Sender of a control notification. WM_COMMAND carries the control ID
+    /// and notification code. WM_HSCROLL and WM_VSCROLL carry the request
+    /// and signed thumb position.
     pub source_window: Option<WindowHandle>,
     pub modifiers: crate::KeyModifiers,
 }
@@ -92,8 +100,11 @@ pub(crate) struct Timer {
 }
 
 impl User {
-    pub(crate) fn notify_control(&mut self, handle: WindowHandle, id: u32, notification: i32) {
+    pub(crate) fn notify_control(&mut self, handle: WindowHandle, notification: i32) {
         if let Ok(window) = self.window(handle) {
+            let Some(id) = window.control_id else {
+                return;
+            };
             let mut message = Message::window(window.parent, WM_COMMAND, id, notification);
             message.source_window = Some(handle);
             let _ = self.dispatch_message(self.stamp(message));
@@ -233,9 +244,24 @@ impl User {
     }
 
     pub fn post_mouse(&mut self, id: u32, point: Point, buttons: u32) -> Result<(), Error> {
+        self.post_mouse_with_modifiers(id, point, buttons, crate::KeyModifiers::default())
+    }
+
+    pub fn post_mouse_with_modifiers(
+        &mut self,
+        id: u32,
+        point: Point,
+        buttons: u32,
+        modifiers: crate::KeyModifiers,
+    ) -> Result<(), Error> {
         if !matches!(
             id,
-            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+            WM_MOUSEMOVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_LBUTTONDBLCLK
+                | WM_RBUTTONDOWN
+                | WM_RBUTTONUP
         ) {
             return Err(Error::InvalidParameter);
         }
@@ -246,6 +272,7 @@ impl User {
         };
         let mut message = Message::window(target, id, buttons, 0);
         message.client_point = self.screen_to_client(target, point)?;
+        message.modifiers = modifiers;
         self.post_message(message)
     }
 
@@ -255,8 +282,21 @@ impl User {
         id: u32,
         interval_ms: u32,
     ) -> Result<(), Error> {
+        if id == 0 {
+            self.window(window)?;
+            return Err(Error::InvalidParameter);
+        }
+        self.arm_window_timer(window, id, interval_ms)
+    }
+
+    pub(crate) fn arm_window_timer(
+        &mut self,
+        window: WindowHandle,
+        id: u32,
+        interval_ms: u32,
+    ) -> Result<(), Error> {
         self.window(window)?;
-        if id == 0 || interval_ms == 0 || interval_ms > i32::MAX as u32 {
+        if interval_ms == 0 || interval_ms > i32::MAX as u32 {
             return Err(Error::InvalidParameter);
         }
         let index = self
@@ -276,6 +316,18 @@ impl User {
     }
 
     pub fn kill_timer(&mut self, window: WindowHandle, id: u32) -> Result<bool, Error> {
+        if id == 0 {
+            self.window(window)?;
+            return Ok(false);
+        }
+        self.cancel_window_timer(window, id)
+    }
+
+    pub(crate) fn cancel_window_timer(
+        &mut self,
+        window: WindowHandle,
+        id: u32,
+    ) -> Result<bool, Error> {
         self.window(window)?;
         let Some(entry) = self
             .timers

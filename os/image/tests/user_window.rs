@@ -30,11 +30,20 @@ fn console_event_closes_the_window_and_user_repaints_hercules() {
     let mut system_menu_closed = false;
     let mut edit_text_verified = false;
     let mut button_verified = false;
+    let mut directory_loads = 0;
+    let mut scrollbar_requests = 0;
+    let mut listbox_scrolls = 0;
+    let mut listbox_drags = 0;
+    let mut dialog_navigations = 0;
+    let mut dialog_initialized = false;
+    let mut dialog_button_verified = false;
+    let mut modal_initialized = false;
+    let mut modal_result_verified = false;
     let mut output = Vec::new();
     let mut consumed = 0;
     // Initial desktop, visible and hidden caret, open and canceled menu,
-    // closed panel, edit focus, text and blur, checkbox and system menu.
-    while steps < 600_000_000 {
+    // closed panel, edit focus, text and blur, checkbox, dialogs and system menu.
+    while steps < 960_000_000 {
         let (count, _) = machine.run(256);
         steps += count;
         output.extend(machine.bus.take_output());
@@ -47,7 +56,14 @@ fn console_event_closes_the_window_and_user_repaints_hercules() {
                 assert!(system_menu_closed);
                 assert!(edit_text_verified);
                 assert!(button_verified);
-                assert_eq!(frames, 11);
+                assert!(dialog_button_verified);
+                assert!(modal_result_verified);
+                assert_eq!(directory_loads, 2);
+                assert_eq!(scrollbar_requests, 2);
+                assert_eq!(listbox_scrolls, 2);
+                assert_eq!(listbox_drags, 2);
+                assert_eq!(dialog_navigations, 2);
+                assert_eq!(frames, 16);
                 return;
             }
             if line == b"USER string resource verified" {
@@ -63,12 +79,12 @@ fn console_event_closes_the_window_and_user_repaints_hercules() {
                 menu_initializations += 1;
             }
             if line == b"USER system popup initialization verified" {
-                assert_eq!(frames, 10);
+                assert_eq!(frames, 15);
                 system_menu_initialized = true;
             }
             if line == b"USER system menu close verified" {
                 assert!(system_menu_initialized);
-                assert_eq!(frames, 11);
+                assert_eq!(frames, 16);
                 system_menu_closed = true;
             }
             if line == b"USER edit text verified" {
@@ -78,6 +94,39 @@ fn console_event_closes_the_window_and_user_repaints_hercules() {
             if line == b"USER button checked verified" {
                 assert_eq!(frames, 9);
                 button_verified = true;
+            }
+            if line == b"USER dialog initialized verified" {
+                assert_eq!(frames, 10);
+                dialog_initialized = true;
+            }
+            if line == b"USER directory via POSIX 9P verified" {
+                directory_loads += 1;
+            }
+            if line == b"USER scrollbar notification verified" {
+                scrollbar_requests += 1;
+            }
+            if line == b"USER listbox scroll verified" {
+                listbox_scrolls += 1;
+            }
+            if line == b"USER listbox drag verified" {
+                listbox_drags += 1;
+            }
+            if line == b"USER dialog navigation verified" {
+                dialog_navigations += 1;
+            }
+            if line == b"USER dialog button verified" {
+                assert!(dialog_initialized);
+                assert_eq!(frames, 12);
+                dialog_button_verified = true;
+            }
+            if line == b"USER modal initialized verified" {
+                assert_eq!(frames, 13);
+                modal_initialized = true;
+            }
+            if line == b"USER modal result verified" {
+                assert!(modal_initialized);
+                assert_eq!(frames, 14);
+                modal_result_verified = true;
             }
             if line != b"USER frame published" {
                 continue;
@@ -90,7 +139,7 @@ fn console_event_closes_the_window_and_user_repaints_hercules() {
             let pixel = |x, y| frame.pixels[y * 720 + x];
             assert_eq!(pixel(5usize, 5usize), Intensity::Off);
             assert_eq!(pixel(150, 60), Intensity::Normal);
-            if frames < 11 {
+            if frames < 16 {
                 assert_eq!(pixel(70, 90), Intensity::Off);
                 assert_eq!(pixel(80, 96), Intensity::Normal);
                 assert_eq!(pixel(62, 139), Intensity::Off);
@@ -146,9 +195,46 @@ fn console_event_closes_the_window_and_user_repaints_hercules() {
                 10 => {
                     assert!(button_verified);
                     assert_eq!(pixel(64, 193), Intensity::Off);
-                    machine.bus.receive(b's');
+                    machine.bus.receive(b'd');
                 }
                 11 => {
+                    assert!(dialog_initialized);
+                    assert_eq!(pixel(614, 44), Intensity::Normal);
+                    assert_eq!(pixel(615, 44), Intensity::Off);
+                    assert_eq!(pixel(616, 64), Intensity::Off);
+                    assert_eq!(pixel(615, 120), Intensity::Off);
+                    assert_eq!(pixel(615, 134), Intensity::Normal);
+                    assert_eq!(pixel(690, 141), Intensity::Off);
+                    assert_eq!(pixel(690, 142), Intensity::Normal);
+                    assert_eq!(pixel(702, 146), Intensity::Off);
+                    assert_eq!(pixel(702, 147), Intensity::Normal);
+                    machine.bus.receive(b'\t');
+                }
+                12 => {
+                    assert_eq!(pixel(616, 64), Intensity::Normal);
+                    machine.bus.receive(b' ');
+                }
+                13 => {
+                    assert!(dialog_button_verified);
+                    assert_eq!(pixel(614, 44), Intensity::Off);
+                    machine.bus.receive(b'm');
+                }
+                14 => {
+                    assert!(modal_initialized);
+                    assert_eq!(pixel(614, 44), Intensity::Normal);
+                    assert_eq!(pixel(616, 64), Intensity::Off);
+                    assert_eq!(pixel(615, 120), Intensity::Off);
+                    assert_eq!(pixel(615, 134), Intensity::Normal);
+                    assert_eq!(pixel(690, 141), Intensity::Off);
+                    assert_eq!(pixel(690, 142), Intensity::Normal);
+                    machine.bus.receive(b'\r');
+                }
+                15 => {
+                    assert!(modal_result_verified);
+                    assert_eq!(pixel(614, 44), Intensity::Off);
+                    machine.bus.receive(b's');
+                }
+                16 => {
                     assert!(system_menu_initialized);
                     assert_eq!(pixel(41, 51), Intensity::Normal);
                     assert_eq!(pixel(42, 31), Intensity::Off);

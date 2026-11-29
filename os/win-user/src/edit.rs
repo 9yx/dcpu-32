@@ -36,7 +36,6 @@ pub struct EditSpec<'a> {
 
 pub(crate) struct Edit {
     pub(crate) text: Name<MAX_EDIT_BYTES>,
-    id: u32,
     anchor: usize,
     cursor: usize,
     first: usize,
@@ -75,7 +74,6 @@ impl User {
         }
         let edit = Edit {
             text: Name::new(spec.text)?,
-            id: spec.id,
             anchor: 0,
             cursor: 0,
             first: 0,
@@ -85,7 +83,9 @@ impl User {
         };
         let handle =
             self.insert_window(Some(ClassHandle::EDIT), spec.parent, spec.rect, Name::EMPTY)?;
-        self.window_mut(handle)?.edit = Some(edit);
+        let window = self.window_mut(handle)?;
+        window.control_id = Some(spec.id);
+        window.edit = Some(edit);
         if spec.visible {
             self.show_window(handle, true)?;
         }
@@ -172,7 +172,7 @@ impl User {
         let old_len = edit.text.len;
         let remaining = old_len - (end - start);
         if text.len() > MAX_EDIT_BYTES - remaining {
-            self.notify_edit(handle, EN_ERRSPACE);
+            self.notify_control(handle, EN_ERRSPACE);
             return Err(Error::Capacity);
         }
         let new_len = remaining + text.len();
@@ -188,14 +188,8 @@ impl User {
         edit.cursor = edit.anchor;
         edit.modified = true;
         self.invalidate_rect(handle, None, true)?;
-        self.notify_edit(handle, EN_CHANGE);
+        self.notify_control(handle, EN_CHANGE);
         Ok(true)
-    }
-
-    fn notify_edit(&mut self, handle: WindowHandle, notification: i32) {
-        if let Ok(edit) = self.edit(handle) {
-            self.notify_control(handle, edit.id, notification);
-        }
     }
 
     fn dispatch_edit_message(
@@ -208,6 +202,7 @@ impl User {
         let cursor = edit.cursor;
         let len = edit.text.len;
         match message.id {
+            crate::WM_GETDLGCODE => return Ok(Some(crate::DLG_WANTARROWS | crate::DLG_HASSETSEL)),
             EM_GETSEL => return Ok(Some((start | (end << 16)) as i32)),
             EM_SETSEL => {
                 let packed = message.lparam as u32;
@@ -234,7 +229,7 @@ impl User {
                     }
                 }
                 self.invalidate_rect(handle, None, true)?;
-                self.notify_edit(
+                self.notify_control(
                     handle,
                     if message.id == WM_SETFOCUS {
                         EN_SETFOCUS

@@ -178,6 +178,23 @@ impl User {
                 user.render_static(handle, kind, bounds, gdi, dc)
             });
         }
+        if self.window(handle)?.class == Some(crate::ClassHandle::LISTBOX) {
+            if !self.listbox_redraw(handle) {
+                return Ok(());
+            }
+            let bounds = self.get_client_rect(handle)?;
+            self.prepare_listbox_paint(handle, gdi, dc, bounds)?;
+            return self.paint_client(handle, gdi, dc, |user, gdi, dc, _| {
+                user.render_listbox(handle, bounds, gdi, dc)
+            });
+        }
+        if let Some(scrollbar) = self.window(handle)?.scrollbar {
+            let bounds = self.get_client_rect(handle)?;
+            let focused = self.get_focus() == Some(handle);
+            return self.paint_client(handle, gdi, dc, |_, gdi, dc, _| {
+                scrollbar.render(bounds, focused, gdi, dc)
+            });
+        }
         self.paint_client(handle, gdi, dc, |_, gdi, dc, paint| draw(gdi, dc, paint))
     }
 
@@ -265,6 +282,7 @@ impl User {
             .chain(self.order.iter().copied().flatten())
             .filter(|&handle| {
                 self.is_window_visible(handle)
+                    && self.listbox_redraw(handle)
                     && self.window(handle).is_ok_and(|window| {
                         window.menu_dirty || window.damage.kind() != RegionKind::Empty
                     })

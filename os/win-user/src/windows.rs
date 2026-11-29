@@ -23,10 +23,13 @@ pub struct WindowSpec<'a> {
     pub visible: bool,
 }
 
-const BUILTIN_CLASSES: [(ClassHandle, &(Name<{ crate::MAX_CLASS_NAME_BYTES }>, Class)); 3] = [
+const BUILTIN_CLASSES: [(ClassHandle, &(Name<{ crate::MAX_CLASS_NAME_BYTES }>, Class)); 6] = [
     (ClassHandle::EDIT, &crate::edit::EDIT_CLASS),
     (ClassHandle::BUTTON, &crate::button::BUTTON_CLASS),
     (ClassHandle::STATIC, &crate::static_control::STATIC_CLASS),
+    (ClassHandle::DIALOG, &crate::dialog::DIALOG_CLASS),
+    (ClassHandle::LISTBOX, &crate::listbox::LISTBOX_CLASS),
+    (ClassHandle::SCROLLBAR, &crate::scrollbar::SCROLLBAR_CLASS),
 ];
 
 impl User {
@@ -114,6 +117,24 @@ impl User {
                 kind: StaticKind::Text(TextAlignment::Left),
             });
         }
+        if spec.class == ClassHandle::LISTBOX {
+            return self.create_listbox(crate::ListBoxSpec {
+                parent: spec.parent.ok_or(Error::InvalidWindow)?,
+                rect: spec.rect,
+                visible: spec.visible,
+                id: 0,
+                style: crate::ListBoxStyle::default(),
+            });
+        }
+        if spec.class == ClassHandle::SCROLLBAR {
+            return self.create_scrollbar(crate::ScrollBarSpec {
+                parent: spec.parent.ok_or(Error::InvalidWindow)?,
+                rect: spec.rect,
+                visible: spec.visible,
+                id: 0,
+                orientation: crate::ScrollOrientation::Horizontal,
+            });
+        }
         let procedure = self.class(spec.class)?.1.procedure;
         let title = Name::new(spec.title)?;
         let parent = spec.parent.unwrap_or(WindowHandle::DESKTOP);
@@ -171,6 +192,11 @@ impl User {
             edit: None,
             button: None,
             static_kind: None,
+            scrollbar: None,
+            control_id: None,
+            dialog_tab: false,
+            dialog_group: false,
+            dialog: None,
         });
         // Every occupied entry in the ordering has a live non-desktop window.
         let end = self.order.iter().position(Option::is_none).unwrap();
@@ -193,14 +219,18 @@ impl User {
         self.notify(handle, WM_DESTROY, 0);
         let order = self.order;
         for child in order.into_iter().flatten().rev() {
-            if self
-                .window(child)
-                .is_ok_and(|window| window.parent == handle && !window.destroying)
-            {
+            if self.window(child).is_ok_and(|window| {
+                !window.destroying
+                    && (window.parent == handle
+                        || window
+                            .dialog
+                            .is_some_and(|dialog| dialog.owner == Some(handle)))
+            }) {
                 self.destroy_window(child)?;
             }
         }
         self.destroy_window_menu(handle)?;
+        self.release_listbox(handle);
         let slot = self
             .windows
             .iter_mut()
@@ -509,6 +539,8 @@ impl User {
         let previous = self.capture.replace(handle);
         if let Some(previous) = previous.filter(|previous| *previous != handle) {
             self.button_capture_lost(previous);
+            self.listbox_capture_lost(previous);
+            self.scrollbar_capture_lost(previous);
         }
         self.cancel_unavailable_menu();
         Ok(previous)
@@ -518,6 +550,8 @@ impl User {
         let previous = self.capture.take();
         if let Some(previous) = previous {
             self.button_capture_lost(previous);
+            self.listbox_capture_lost(previous);
+            self.scrollbar_capture_lost(previous);
         }
         self.cancel_unavailable_menu();
         previous

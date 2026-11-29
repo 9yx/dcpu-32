@@ -5,14 +5,20 @@
 mod accelerators;
 mod button;
 mod caret;
+mod dialog;
+mod dialog_template;
+mod directory;
 mod edit;
+mod listbox;
 mod menu_bar;
 mod menu_popup;
 mod menus;
 mod messages;
+mod modal_dialog;
 mod paint;
 pub mod rects;
 pub mod resources;
+mod scrollbar;
 mod static_control;
 mod system_menu;
 mod text_layout;
@@ -24,13 +30,31 @@ pub use button::{
 };
 pub use caret::CaretShape;
 pub use dcpu32_gdi::{Point, Rect};
+pub use dialog::{
+    DialogSpec, DialogUnits, DLG_HASSETSEL, DLG_WANTALLKEYS, DLG_WANTARROWS, DLG_WANTTAB, IDCANCEL,
+    IDOK,
+};
+pub use dialog_template::{
+    load_dialog_template, DialogControl, DialogControlClass, DialogTemplate,
+};
+pub use directory::{
+    Directory, DirectoryEntry, DirectoryError, DDL_DIRECTORY, DDL_EXCLUSIVE, DDL_HIDDEN,
+    DDL_READONLY,
+};
 pub use edit::{
     EditSpec, EM_GETMODIFY, EM_GETSEL, EM_LIMITTEXT, EM_SETMODIFY, EM_SETSEL, EN_CHANGE,
     EN_ERRSPACE, EN_KILLFOCUS, EN_SETFOCUS, MAX_EDIT_BYTES,
 };
+pub use listbox::*;
 pub use menus::{MenuAvailability, MenuChange, MenuHandle, MenuItem, MenuItemKind, MenuSelector};
 pub use messages::*;
+pub use modal_dialog::DialogBoxError;
 pub use paint::Paint;
+pub use scrollbar::{
+    ScrollBarSpec, ScrollOrientation, SBM_GETPOS, SBM_SETPOS, SBM_SETRANGE, SB_BOTTOM,
+    SB_ENDSCROLL, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
+    SB_TOP,
+};
 pub use static_control::{StaticColor, StaticKind, StaticSpec};
 pub use system_menu::{SC_CLOSE, SC_ICON, SC_MOUSEMENU, SC_MOVE, SC_SIZE, SC_ZOOM};
 pub use text_layout::{draw_text, TextAlignment, TextFormat, TextVertical};
@@ -66,6 +90,9 @@ impl ClassHandle {
     pub const EDIT: Self = Self(u32::MAX);
     pub const BUTTON: Self = Self(u32::MAX - 1);
     pub const STATIC: Self = Self(u32::MAX - 2);
+    pub const DIALOG: Self = Self(u32::MAX - 3);
+    pub const LISTBOX: Self = Self(u32::MAX - 4);
+    pub const SCROLLBAR: Self = Self(u32::MAX - 5);
 }
 
 pub type WindowProc = fn(&mut User, Message) -> i32;
@@ -75,7 +102,9 @@ pub enum Error {
     InvalidWindow,
     InvalidClass,
     InvalidMenu,
+    InvalidResource,
     InvalidParameter,
+    Unsupported,
     NameInUse,
     Capacity,
     Graphics(dcpu32_gdi::Error),
@@ -143,6 +172,11 @@ struct Window {
     edit: Option<edit::Edit>,
     button: Option<button::Button>,
     static_kind: Option<StaticKind>,
+    scrollbar: Option<scrollbar::ScrollBar>,
+    control_id: Option<u32>,
+    dialog_tab: bool,
+    dialog_group: bool,
+    dialog: Option<dialog::Dialog>,
 }
 
 /// A desktop and message queue owned by one application. Device access is a
@@ -151,8 +185,10 @@ pub struct User {
     windows: [Option<Window>; MAX_WINDOWS],
     order: [Option<WindowHandle>; MAX_WINDOWS],
     classes: [Option<(Name<MAX_CLASS_NAME_BYTES>, Class)>; MAX_CLASSES],
+    lists: [Option<listbox::ListBox>; MAX_WINDOWS],
     menus: menus::Menus,
     menu_popup: Option<menu_popup::Popup>,
+    modals: [Option<modal_dialog::Modal>; MAX_WINDOWS],
     caret: caret::Caret,
     next_handle: u32,
     queue: [Option<Message>; MAX_MESSAGE_QUEUE],
@@ -190,13 +226,20 @@ impl User {
             edit: None,
             button: None,
             static_kind: None,
+            scrollbar: None,
+            control_id: None,
+            dialog_tab: false,
+            dialog_group: false,
+            dialog: None,
         });
         Self {
             windows,
             order: [None; MAX_WINDOWS],
             classes: [None; MAX_CLASSES],
+            lists: [const { None }; MAX_WINDOWS],
             menus: menus::Menus::new(),
             menu_popup: None,
+            modals: [None; MAX_WINDOWS],
             caret: caret::Caret::new(),
             next_handle: 2,
             queue: [None; MAX_MESSAGE_QUEUE],

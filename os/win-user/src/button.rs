@@ -60,8 +60,7 @@ enum Press {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Button {
-    kind: ButtonKind,
-    id: u32,
+    pub(crate) kind: ButtonKind,
     checked: u32,
     pressed: bool,
     press: Option<Press>,
@@ -75,9 +74,10 @@ impl User {
         let title = Name::new(spec.text)?;
         let handle =
             self.insert_window(Some(ClassHandle::BUTTON), spec.parent, spec.rect, title)?;
-        self.window_mut(handle)?.button = Some(Button {
+        let window = self.window_mut(handle)?;
+        window.control_id = Some(spec.id);
+        window.button = Some(Button {
             kind: spec.kind,
-            id: spec.id,
             checked: 0,
             pressed: false,
             press: None,
@@ -116,7 +116,6 @@ impl User {
     fn finish_button_press(&mut self, handle: WindowHandle, activate: bool) -> Result<(), Error> {
         let button = self.button_mut(handle)?;
         let press = button.press.take();
-        let id = button.id;
         if activate {
             let states = match button.kind {
                 ButtonKind::AutoCheck => 2,
@@ -133,7 +132,7 @@ impl User {
         }
         if activate {
             self.invalidate_rect(handle, None, true)?;
-            self.notify_control(handle, id, BN_CLICKED);
+            self.notify_control(handle, BN_CLICKED);
         }
         Ok(())
     }

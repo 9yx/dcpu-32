@@ -1,6 +1,10 @@
-//! Read USER modules through the guest's POSIX namespace.
+//! Access USER files and directories through the guest's POSIX namespace.
+mod directory;
+
 use crate::io::read_bounded_file;
 use dcpu32_win_user::resources::{InvalidResource, Resources};
+
+pub use directory::PosixDirectory;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceFileError {
