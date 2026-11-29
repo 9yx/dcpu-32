@@ -1465,6 +1465,74 @@ unsafe fn read_timespec(time: *const crate::stat::Timespec) -> crate::stat::Time
     }
 }
 
+/// # Safety
+/// A non-null event is readable and timer points to a writable timer_t.
+#[no_mangle]
+pub unsafe extern "C" fn timer_create(
+    clock: c_int, event: *const crate::time::SignalEvent, timer: *mut u32,
+) -> c_int {
+    use crate::time::TimerNotification;
+    use dcpu32_os_abi::{SIGEV_NONE, SIGEV_SIGNAL};
+    if timer.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let notification = if event.is_null() {
+        None
+    } else {
+        match unsafe { ptr::addr_of!((*event).sigev_notify).read() } as u32 {
+            SIGEV_NONE => Some(TimerNotification::None),
+            SIGEV_SIGNAL => Some(TimerNotification::Signal {
+                number: unsafe { ptr::addr_of!((*event).sigev_signo).read() },
+                value: unsafe { ptr::addr_of!((*event).sigev_value.sival_int).read() } as u32,
+            }),
+            _ => return failure(EINVAL as c_int) as c_int,
+        }
+    };
+    status_result(crate::time::timer_create(clock, notification).map(|id| unsafe { timer.write(id) }))
+}
+
+#[no_mangle]
+pub extern "C" fn timer_delete(timer: u32) -> c_int {
+    status_result(crate::time::timer_delete(timer))
+}
+
+/// # Safety
+/// Time points to a writable struct itimerspec.
+#[no_mangle]
+pub unsafe extern "C" fn timer_gettime(timer: u32, time: *mut crate::time::Itimerspec) -> c_int {
+    if time.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(crate::time::timer_gettime(timer).map(|value| unsafe { time.write(value) }))
+}
+
+/// # Safety
+/// Time is readable and a non-null previous result is writable.
+#[no_mangle]
+pub unsafe extern "C" fn timer_settime(
+    timer: u32, flags: c_int, time: *const crate::time::Itimerspec, previous: *mut crate::time::Itimerspec,
+) -> c_int {
+    if time.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let time = unsafe {
+        crate::time::Itimerspec {
+            it_interval: read_timespec(ptr::addr_of!((*time).it_interval)),
+            it_value: read_timespec(ptr::addr_of!((*time).it_value)),
+        }
+    };
+    status_result(crate::time::timer_settime(timer, flags as u32, time).map(|old| {
+        if !previous.is_null() {
+            unsafe { previous.write(old) };
+        }
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn timer_getoverrun(timer: u32) -> c_int {
+    crate::time::timer_getoverrun(timer).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
 unsafe fn sleep_timespec(
     clock: c_int, flags: u32, request: *const crate::stat::Timespec, remaining: *mut crate::stat::Timespec,
 ) -> Result<(), u32> {

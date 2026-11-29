@@ -19,6 +19,14 @@ const PAGE: usize = PAGE_SIZE as usize;
 const PRIVATE: u32 = MAP_PRIVATE | MAP_ANONYMOUS;
 const RW: u32 = PROT_READ | PROT_WRITE;
 
+fn fill_timer_slots() {
+    use dcpu32_user::time::{timer_create, TimerNotification, CLOCK_MONOTONIC};
+    for _ in 0..dcpu32_os_abi::TIMER_MAX {
+        timer_create(CLOCK_MONOTONIC, Some(TimerNotification::None)).unwrap();
+    }
+    assert_eq!(timer_create(CLOCK_MONOTONIC, Some(TimerNotification::None)), Err(dcpu32_user::EAGAIN));
+}
+
 static EXPECTED_FAULT: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static OUTER_INFO: AtomicU32 = AtomicU32::new(0);
 static INNER_INFO: AtomicU32 = AtomicU32::new(0);
@@ -153,6 +161,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
         let args = unsafe { Args::from_start(block) }.unwrap();
         assert_eq!(args.get(1), Some(b"after-exec".as_slice()));
         assert_eq!(unsafe { sigaltstack(None) }, Ok(SignalStack::DISABLED));
+        fill_timer_slots();
         let page = unsafe { mmap(ptr::null_mut(), PAGE, RW, PRIVATE, -1, 0) }.unwrap();
         assert_eq!(page as u32, START);
         assert_eq!(unsafe { page.read_volatile() }, 0);
@@ -160,6 +169,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
         exit(i32::from(write(1, message) != Ok(message.len())));
     }
     unsafe { mappings() };
+    fill_timer_slots();
     match execve(b"/bin/vm-probe", &[b"vm-probe", b"after-exec"], &[]) {
         Ok(never) => match never {},
         Err(_) => panic!("exec failed"),

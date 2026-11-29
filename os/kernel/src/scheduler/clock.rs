@@ -3,6 +3,7 @@ use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPER
 use dcpu32_os_abi::{
     signal::{SIGALRM, SIGWAIT_INFO}, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
     PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
+    TIMER_CREATE, TIMER_GETOVERRUN, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
 
 const EINTR: u32 = 4;
@@ -12,11 +13,12 @@ const QUANTUM_US: u32 = 10_000;
 impl Context {
     pub(crate) fn clock_call(&self) -> bool {
         matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_TIMES)
+            || (TIMER_CREATE..=TIMER_GETOVERRUN).contains(&self.regs[EX])
             || self.timed_receive() || self.timed_signal_wait()
     }
 
     pub(crate) fn changes_timer(&self) -> bool {
-        matches!(self.regs[EX], CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM)
+        matches!(self.regs[EX], CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM | TIMER_SET_RELATIVE | TIMER_SET_ABSOLUTE)
             || self.timed_receive() || self.timed_signal_wait()
     }
 
@@ -35,11 +37,11 @@ impl Kernel {
     }
 
     pub fn sleeping(&self) -> bool {
-        self.sleeping != 0
+        self.sleeping != 0 || self.timers.has_deadlines()
     }
 
     pub fn has_deadlines(&self) -> bool {
-        self.sleeping | self.alarming != 0 || self.event_wait().is_some()
+        self.sleeping | self.alarming != 0 || self.timers.has_deadlines() || self.event_wait().is_some()
     }
 
     fn event_wait(&self) -> Option<Receive> {
@@ -76,12 +78,19 @@ impl Kernel {
                     if self.alarming & (1 << slot) != 0 && self.alarm_time[slot] <= before {
                         self.fire_alarm(slot);
                     }
+                    let past_deadline = elapsed.saturating_sub(before);
+                    self.expire_timers(
+                        self.clock_elapsed.saturating_sub(past_deadline),
+                        self.realtime.saturating_sub(past_deadline),
+                        Some(slot),
+                    );
                     self.finish_signal_wait(slot, set, info, EAGAIN);
                 } else {
                     self.finish_sleep(slot, 0, 0);
                 }
             }
         }
+        self.expire_timers(self.clock_elapsed, self.realtime, None);
         let mut alarms = self.alarming;
         while alarms != 0 {
             let slot = alarms.trailing_zeros() as usize;
@@ -123,7 +132,7 @@ impl Kernel {
         if self.event_wait().is_some() {
             delay = delay.min(self.event_deadline.saturating_sub(self.clock_elapsed));
         }
-        delay as u32
+        self.timers.delay(self.clock_elapsed, self.realtime, delay) as u32
     }
 
     fn delay_for(&self, slot: usize) -> u64 {

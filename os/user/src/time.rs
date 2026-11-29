@@ -3,11 +3,82 @@ pub use crate::stat::Timespec;
 use crate::{EINTR, EINVAL, EIO, EOVERFLOW};
 use dcpu32_os_abi::{
     ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US, PROCESS_TIMES,
+    SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
+    TIMER_GETTIME, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
 
 pub const CLOCK_MONOTONIC: i32 = 1;
 pub const CLOCK_REALTIME: i32 = 0;
 pub const TIMER_ABSTIME: u32 = 1;
+
+pub type TimerId = u32;
+
+#[derive(Clone, Copy)]
+pub enum TimerNotification {
+    None,
+    Signal { number: i32, value: u32 },
+}
+
+#[repr(C)]
+pub struct SignalEvent {
+    pub sigev_notify: i32,
+    pub sigev_signo: i32,
+    pub sigev_value: crate::signal::SigValue,
+    pub sigev_notify_function: Option<extern "C" fn(crate::signal::SigValue)>,
+    pub sigev_notify_attributes: *mut core::ffi::c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Itimerspec {
+    pub it_interval: Timespec,
+    pub it_value: Timespec,
+}
+
+pub fn timer_create(clock: i32, notification: Option<TimerNotification>) -> Result<TimerId, u32> {
+    let words = match notification {
+        None => [SIGEV_DEFAULT, 0, 0, 0],
+        Some(TimerNotification::None) => [SIGEV_NONE, 0, 0, 0],
+        Some(TimerNotification::Signal { number, value }) => [SIGEV_SIGNAL, number as u32, value, 0],
+    };
+    Ok(timer_trap(TIMER_CREATE, clock as u32, words)?[0])
+}
+
+pub fn timer_delete(id: TimerId) -> Result<(), u32> {
+    timer_trap(TIMER_DELETE, id, [0; 4]).map(|_| ())
+}
+
+pub fn timer_gettime(id: TimerId) -> Result<Itimerspec, u32> {
+    timer_trap(TIMER_GETTIME, id, [0; 4]).map(timer_times)
+}
+
+pub fn timer_settime(id: TimerId, flags: u32, time: Itimerspec) -> Result<Itimerspec, u32> {
+    let op = match flags {
+        0 => TIMER_SET_RELATIVE,
+        TIMER_ABSTIME => TIMER_SET_ABSOLUTE,
+        _ => return Err(EINVAL),
+    };
+    let value = to_micros(time.it_value, true)?;
+    let interval = to_micros(time.it_interval, true)?;
+    timer_trap(op, id, [value as u32, (value >> 32) as u32, interval as u32, (interval >> 32) as u32])
+        .map(timer_times)
+}
+
+pub fn timer_getoverrun(id: TimerId) -> Result<i32, u32> {
+    Ok(timer_trap(TIMER_GETOVERRUN, id, [0; 4])?[0] as i32)
+}
+
+fn timer_trap(op: u32, selector: u32, words: [u32; 4]) -> Result<[u32; 4], u32> {
+    let reply = crate::transport::invoke(op, selector, words);
+    if reply.status == 0 { Ok(reply.words) } else { Err(errno(reply.words[0])) }
+}
+
+fn timer_times([value_lo, value_hi, interval_lo, interval_hi]: [u32; 4]) -> Itimerspec {
+    Itimerspec {
+        it_value: from_micros(words_to_micros(value_lo, value_hi)),
+        it_interval: from_micros(words_to_micros(interval_lo, interval_hi)),
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

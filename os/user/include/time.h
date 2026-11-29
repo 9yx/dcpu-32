@@ -9,6 +9,13 @@ struct timespec {
     int __reserved;
 };
 
+struct itimerspec {
+    struct timespec it_interval;
+    struct timespec it_value;
+};
+
+struct sigevent;
+
 typedef int clockid_t;
 #define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 1
@@ -23,6 +30,11 @@ int clock_gettime(clockid_t clock, struct timespec *time);
 int clock_settime(clockid_t clock, const struct timespec *time);
 int clock_nanosleep(clockid_t clock, int flags, const struct timespec *request, struct timespec *remaining);
 int nanosleep(const struct timespec *request, struct timespec *remaining);
+int timer_create(clockid_t clock, const struct sigevent *event, timer_t *timer);
+int timer_delete(timer_t timer);
+int timer_gettime(timer_t timer, struct itimerspec *time);
+int timer_settime(timer_t timer, int flags, const struct itimerspec *time, struct itimerspec *previous);
+int timer_getoverrun(timer_t timer);
 
 #ifdef __cplusplus
 }

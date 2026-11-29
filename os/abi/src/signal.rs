@@ -59,6 +59,7 @@ pub const CLD_CONTINUED: u32 = 6;
 
 pub const SI_USER: i32 = 0;
 pub const SI_QUEUE: i32 = -1;
+pub const SI_TIMER: i32 = -2;
 pub const SI_KERNEL: i32 = 128;
 pub const ILL_ILLOPC: i32 = 1;
 pub const ILL_PRVOPC: i32 = 5;

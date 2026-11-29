@@ -15,6 +15,18 @@ union sigval {
     void *sival_ptr;
 };
 
+#define SIGEV_NONE 0
+#define SIGEV_SIGNAL 1
+#define SIGEV_THREAD 2
+
+struct sigevent {
+    int sigev_notify;
+    int sigev_signo;
+    union sigval sigev_value;
+    void (*sigev_notify_function)(union sigval);
+    void *sigev_notify_attributes;
+};
+
 typedef struct {
     int si_signo;
     int si_code;
@@ -76,6 +88,7 @@ typedef struct ucontext {
 #define CLD_CONTINUED 6
 #define SI_USER 0
 #define SI_QUEUE (-1)
+#define SI_TIMER (-2)
 #define SI_KERNEL 128
 #define ILL_ILLOPC 1
 #define ILL_PRVOPC 5

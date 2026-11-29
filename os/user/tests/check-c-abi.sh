@@ -276,6 +276,17 @@ int check_sigqueue(pid_t pid, void *address) {
     union sigval value = { .sival_ptr = address };
     return sigqueue(pid, SIGRTMIN, value);
 }
+_Static_assert(sizeof(timer_t) == 4 && sizeof(struct sigevent) == 20 &&
+               sizeof(struct itimerspec) == 32, "process timer ABI");
+int check_process_timer(void) {
+    timer_t timer;
+    struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGALRM,
+                             .sigev_value = {.sival_int = 17}};
+    struct itimerspec time = {.it_value = {1, 0}};
+    return timer_create(CLOCK_MONOTONIC, &event, &timer) ||
+           timer_settime(timer, 0, &time, 0) || timer_gettime(timer, &time) ||
+           timer_getoverrun(timer) < 0 || timer_delete(timer);
+}
 static void context_handler(int number, siginfo_t *info, void *arg) {
     ucontext_t *context = arg;
     volatile unsigned int saved_pc = context->uc_mcontext.pc;

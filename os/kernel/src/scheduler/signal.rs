@@ -1,6 +1,7 @@
 //! Signal dispositions and delivery at the boundary of user execution.
 use super::{process::listed, Context, Kernel, State, Task, WaitTarget, A, B, C, EAGAIN, EINVAL, EPERM, ESRCH, SP};
 use dcpu32_os_abi::signal::*;
+use dcpu32_os_abi::TIMER_MAX;
 
 const LINK: usize = 14;
 const STACK_ALIGNMENT: u32 = 16;
@@ -73,8 +74,9 @@ impl SignalOrigin {
     fn frame(
         self, number: u32, address: u32, saved: &Saved, alt_stack: [u32; 3],
     ) -> [u8; SIGNAL_FRAME_BYTES as usize] {
-        let (status, value) = if self.code == SI_QUEUE { (0, self.status) } else { (self.status, 0) };
-        let info = [number, self.code as u32, 0, self.pid, self.uid, address, status as u32, value as u32];
+        let (status, value) = if matches!(self.code, SI_QUEUE | SI_TIMER) { (0, self.status) } else { (self.status, 0) };
+        let pid = if self.code == SI_TIMER { 0 } else { self.pid };
+        let info = [number, self.code as u32, 0, pid, self.uid, address, status as u32, value as u32];
         let words = info.into_iter().chain([0, saved.mask]).chain(alt_stack)
             .chain(saved.context.regs).chain([saved.context.pc]);
         let mut bytes = [0; SIGNAL_FRAME_BYTES as usize];
@@ -93,14 +95,14 @@ struct QueuedSignal {
 
 #[derive(Clone, Copy)]
 struct SignalQueue {
-    entries: [QueuedSignal; SIGQUEUE_MAX],
+    entries: [QueuedSignal; SIGQUEUE_MAX + TIMER_MAX],
     len: usize,
     mask: u32,
 }
 
 impl SignalQueue {
     const EMPTY: Self = Self {
-        entries: [QueuedSignal { bit: 0, origin: SignalOrigin::KERNEL }; SIGQUEUE_MAX],
+        entries: [QueuedSignal { bit: 0, origin: SignalOrigin::KERNEL }; SIGQUEUE_MAX + TIMER_MAX],
         len: 0,
         mask: 0,
     };
@@ -127,20 +129,31 @@ impl SignalQueue {
         if self.mask & mask == 0 {
             return;
         }
+        self.retain(|event| event.bit & mask == 0);
+    }
+
+    fn retain(&mut self, keep: impl Fn(QueuedSignal) -> bool) {
         let mut kept = 0;
+        let mut mask = 0;
         for index in 0..self.len {
             let event = self.entries[index];
-            if event.bit & mask == 0 {
+            if keep(event) {
                 self.entries[kept] = event;
                 kept += 1;
+                mask |= event.bit;
             }
         }
         self.len = kept;
-        self.mask &= !mask;
+        self.mask = mask;
     }
 
     fn from_sender(&self, pid: u32) -> usize {
-        self.entries[..self.len].iter().filter(|event| event.origin.pid == pid).count()
+        self.entries[..self.len].iter()
+            .filter(|event| event.origin.code == SI_QUEUE && event.origin.pid == pid).count()
+    }
+
+    fn count_sends(&self) -> usize {
+        self.entries[..self.len].iter().filter(|event| event.origin.code == SI_QUEUE).count()
     }
 }
 
@@ -336,6 +349,15 @@ impl Signals {
         self.queued.discard(bits);
     }
 
+    pub(super) fn has_timer(&self, id: u32) -> bool {
+        self.queued.entries[..self.queued.len].iter()
+            .any(|event| event.origin.code == SI_TIMER && event.origin.pid == id)
+    }
+
+    pub(super) fn discard_timer(&mut self, id: u32) {
+        self.queued.retain(|event| event.origin.code != SI_TIMER || event.origin.pid != id);
+    }
+
     fn child_action(&self) -> Action {
         self.actions[SIGCHLD as usize - 1]
     }
@@ -426,10 +448,10 @@ impl Signals {
     fn deliver(
         &mut self, user: &mut Context, interrupted: InterruptedCall, saved_mask: Option<u32>,
         write: &mut impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
-    ) -> Result<(), u32> {
+    ) -> Result<Option<SignalOrigin>, u32> {
         let ready = self.deliverable();
         if ready == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let index = if ready & KILL_BIT != 0 {
             (SIGKILL - 1) as usize
@@ -455,7 +477,7 @@ impl Signals {
             }
             _ => user.complete(u32::MAX, 0, [EINTR, 0, 0, 0]),
         }
-        self.enter_handler(user, index, origin, 0, saved_mask, write)
+        self.enter_handler(user, index, origin, 0, saved_mask, write).map(|()| Some(origin))
     }
 
     fn deliver_fault(
@@ -532,7 +554,7 @@ mod tests {
             assert_eq!(kernel.send_queued_signal(pid, SIGRTMIN, value as u32), Ok(()));
         }
         assert_eq!(kernel.send_queued_signal(1, SIGRTMIN, 0), Err(EAGAIN));
-        assert!(kernel.tasks[2].accept_pending_signal(bit, true));
+        assert!(kernel.tasks[2].accept_pending_signal(bit, true).is_some());
         assert_eq!(kernel.send_queued_signal(1, SIGRTMIN, 0), Ok(()));
         kernel.tasks[0].user_ids.real = 1001;
         kernel.tasks[0].user_ids.effective = 1001;
@@ -564,8 +586,8 @@ mod tests {
 
         user.regs[SP] = base - 4;
         signals.raise(SIGUSR2, SignalOrigin::KERNEL).unwrap();
-        assert_eq!(signals.deliver(&mut user, InterruptedCall::None, None, &mut super::super::no_user_write),
-            Err(SIGSEGV as u32));
+        assert_eq!(signals.deliver(&mut user, InterruptedCall::None, None, &mut super::super::no_user_write).err(),
+            Some(SIGSEGV as u32));
     }
 
     #[test]
@@ -596,22 +618,23 @@ impl Task {
             || self.user_ids.can_signal(target.user_ids)
     }
 
-    fn accept_pending_signal(&mut self, set: u32, info: bool) -> bool {
+    fn accept_pending_signal(&mut self, set: u32, info: bool) -> Option<SignalOrigin> {
         let pending = self.signals.pending();
         let accepted = pending & set;
         if accepted == 0 || pending & KILL_BIT != 0 {
-            return false;
+            return None;
         }
         let index = accepted.trailing_zeros();
         let origin = self.signals.take_pending(index as usize);
         let number = index + 1;
         if info {
-            self.frame.complete(0, origin.status as u32, [number, origin.code as u32, origin.pid, origin.uid]);
+            let pid = if origin.code == SI_TIMER { 0 } else { origin.pid };
+            self.frame.complete(0, origin.status as u32, [number, origin.code as u32, pid, origin.uid]);
         } else {
             self.frame.complete(0, 0, [number, 0, 0, 0]);
         }
         self.state = State::Ready;
-        true
+        Some(origin)
     }
 }
 
@@ -684,7 +707,7 @@ impl Kernel {
         if number != SIGSTOP && target.signals.accepts(number, bit) {
             let outstanding: usize = self.tasks.iter().filter(|task| task.alive())
                 .map(|task| task.signals.queued.from_sender(source.pid)).sum();
-            if target.signals.queued.len == SIGQUEUE_MAX || outstanding >= SIGQUEUE_MAX {
+            if target.signals.queued.count_sends() >= SIGQUEUE_MAX || outstanding >= SIGQUEUE_MAX {
                 return Err(EAGAIN);
             }
         }
@@ -692,7 +715,7 @@ impl Kernel {
         self.queue_signal_from(slot, number, origin)
     }
 
-    fn queue_signal_from(&mut self, slot: usize, number: i32, origin: SignalOrigin) -> Result<(), u32> {
+    pub(super) fn queue_signal_from(&mut self, slot: usize, number: i32, origin: SignalOrigin) -> Result<(), u32> {
         let bit = signal_bit(number).ok_or(EINVAL)?;
         match number {
             SIGSTOP => {
@@ -713,7 +736,7 @@ impl Kernel {
             _ => (),
         }
         let signals = &mut self.tasks[slot].signals;
-        if origin.code == SI_QUEUE {
+        if matches!(origin.code, SI_QUEUE | SI_TIMER) {
             if signals.accepts(number, bit) {
                 signals.queued.push(bit, origin);
             }
@@ -822,7 +845,8 @@ impl Kernel {
         if set & !task.signals.mask != 0 {
             return task.error(EINVAL);
         }
-        if task.accept_pending_signal(set, info) {
+        if let Some(origin) = task.accept_pending_signal(set, info) {
+            self.record_timer_delivery(slot, origin);
             return;
         }
         let duration = match timeout {
@@ -839,7 +863,9 @@ impl Kernel {
     pub(super) fn finish_signal_wait(&mut self, slot: usize, set: u32, info: bool, empty_error: u32) {
         self.clear_delay(slot);
         let task = &mut self.tasks[slot];
-        if !task.accept_pending_signal(set, info) {
+        if let Some(origin) = task.accept_pending_signal(set, info) {
+            self.record_timer_delivery(slot, origin);
+        } else {
             let errno = if task.signals.deliverable() != 0 { EINTR } else { empty_error };
             task.error(errno);
         }
@@ -901,9 +927,13 @@ impl Kernel {
         };
         let task = &mut self.tasks[slot];
         let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
-        if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted, saved_mask, write) {
-            self.terminate(super::ChildStatus::Killed(signal as i32));
-            return false;
+        match task.signals.deliver(&mut task.frame, interrupted, saved_mask, write) {
+            Ok(Some(origin)) => self.record_timer_delivery(slot, origin),
+            Ok(None) => (),
+            Err(signal) => {
+                self.terminate(super::ChildStatus::Killed(signal as i32));
+                return false;
+            }
         }
         true
     }

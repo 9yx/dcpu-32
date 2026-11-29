@@ -53,6 +53,57 @@ fn check_realtime() {
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
 }
 
+fn check_process_timers() {
+    use dcpu32_user::signal::{sigqueue, sigtimedwait, sigwaitinfo, SIGQUEUE_MAX, SIGRTMIN, SI_TIMER};
+    use dcpu32_user::time::{
+        timer_create, timer_delete, timer_getoverrun, timer_gettime, timer_settime, Itimerspec, TimerNotification,
+    };
+    let bit = signal_bit(SIGRTMIN).unwrap();
+    let old = sigprocmask(SIG_SETMASK, Some(bit)).unwrap();
+    let default = Itimerspec::default();
+    assert_eq!(timer_create(999, None), Err(EINVAL));
+
+    let timer = timer_create(CLOCK_MONOTONIC, Some(TimerNotification::Signal { number: SIGRTMIN, value: 91 })).unwrap();
+    for value in 0..SIGQUEUE_MAX {
+        sigqueue(getpid().unwrap() as i32, SIGRTMIN, value as u32).unwrap();
+    }
+    let period = Timespec::new(0, 2_000_000);
+    let cyclic = Itimerspec { it_interval: period, it_value: period };
+    assert_eq!(timer_settime(timer, 0, cyclic), Ok(default));
+    nanosleep(Timespec::new(0, 8_000_000), None).unwrap();
+    for value in 0..SIGQUEUE_MAX {
+        let event = sigtimedwait(bit, Timespec::default()).unwrap();
+        assert_eq!(unsafe { event.si_value.sival_int }, value as i32);
+    }
+    let event = sigwaitinfo(bit).unwrap();
+    assert_eq!((event.si_signo, event.si_code, unsafe { event.si_value.sival_int }), (SIGRTMIN, SI_TIMER, 91));
+    assert!(timer_getoverrun(timer).unwrap() >= 3);
+    assert_eq!(timer_gettime(timer).unwrap().it_interval, period);
+    assert_eq!(timer_settime(timer, 0, default).unwrap().it_interval, period);
+    assert_eq!(timer_gettime(timer), Ok(default));
+
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(timer_gettime(timer), Err(EINVAL));
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    timer_delete(timer).unwrap();
+    assert_eq!(timer_delete(timer), Err(EINVAL));
+
+    let rel = timer_create(CLOCK_REALTIME, Some(TimerNotification::None)).unwrap();
+    let abs = timer_create(CLOCK_REALTIME, Some(TimerNotification::None)).unwrap();
+    let epoch = clock_gettime(CLOCK_REALTIME).unwrap().tv_sec;
+    timer_settime(rel, 0, Itimerspec { it_value: Timespec::new(30, 0), ..default }).unwrap();
+    timer_settime(abs, TIMER_ABSTIME, Itimerspec { it_value: Timespec::new(epoch + 20, 0), ..default }).unwrap();
+    clock_settime(CLOCK_REALTIME, Timespec::new(epoch + 60, 0)).unwrap();
+    assert_eq!(timer_gettime(abs), Ok(default));
+    assert!(timer_gettime(rel).unwrap().it_value.tv_sec >= 29);
+    timer_delete(abs).unwrap();
+    timer_delete(rel).unwrap();
+    sigprocmask(SIG_SETMASK, Some(old)).unwrap();
+}
+
 fn check_alarm() {
     let bit = signal_bit(SIGALRM).unwrap();
     let old = sigprocmask(SIG_SETMASK, Some(bit)).unwrap();
@@ -128,6 +179,7 @@ fn run() -> i32 {
     check_process_times();
     check_realtime();
     check_alarm();
+    check_process_timers();
     assert_eq!(clock_getres(CLOCK_MONOTONIC), Ok(Timespec::new(0, 1000)));
     assert_eq!(nanosleep(Timespec::new(0, 1_000_000_000), None), Err(EINVAL));
     let before = monotonic_nanos();

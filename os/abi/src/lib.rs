@@ -81,6 +81,17 @@ pub const PROCESS_TIMES: u32 = 46;
 pub const CLK_TCK: usize = 100;
 /// A=id, B=options, C=idtype. Reply B/C/X/Y carry PID, CLD code, status, real UID.
 pub const WAITID: u32 = 47;
+pub const TIMER_CREATE: u32 = 51;
+pub const TIMER_DELETE: u32 = 52;
+pub const TIMER_GETTIME: u32 = 53;
+pub const TIMER_SET_RELATIVE: u32 = 54;
+pub const TIMER_SET_ABSOLUTE: u32 = 55;
+pub const TIMER_GETOVERRUN: u32 = 56;
+pub const TIMER_MAX: usize = 32;
+pub const SIGEV_NONE: u32 = 0;
+pub const SIGEV_SIGNAL: u32 = 1;
+pub const SIGEV_THREAD: u32 = 2;
+pub const SIGEV_DEFAULT: u32 = 3;
 pub const P_ALL: u32 = 0;
 pub const P_PID: u32 = 1;
 pub const P_PGID: u32 = 2;

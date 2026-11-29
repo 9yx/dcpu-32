@@ -19,6 +19,7 @@ mod accounting;
 mod clock;
 mod process;
 mod signal;
+mod timers;
 mod vectors;
 pub use vectors::{BufferOperation, VectorCopy};
 pub use signal::{FaultKind, UserFault};
@@ -26,6 +27,7 @@ use accounting::{CpuTimes, SystemCharge};
 use vectors::VectorGrant;
 use process::{ChildStatus, Membership, WaitTarget};
 use signal::{InterruptedCall, SignalWait, Signals, UserIds};
+use timers::Timers;
 
 #[cfg(test)]
 const CLIENT: usize = 0;
@@ -233,6 +235,7 @@ pub struct Kernel {
     realtime_sleeping: u32,
     alarming: u32,
     alarm_time: [u64; MAX_TASKS],
+    timers: Timers,
     // Zero is an untimed receive. Only active while the POSIX service waits for events.
     event_deadline: u64,
     realtime: u64,
@@ -265,6 +268,7 @@ impl Kernel {
             realtime_sleeping: 0,
             alarming: 0,
             alarm_time: [0; MAX_TASKS],
+            timers: Timers::EMPTY,
             event_deadline: 0,
             realtime: 0,
             clock_raw: 0,
@@ -407,6 +411,7 @@ impl Kernel {
 
     fn terminate(&mut self, status: ChildStatus) {
         let dead = self.current;
+        self.delete_task_timers(dead);
         self.clear_delay(dead);
         self.alarming &= !(1 << dead);
         let pid = self.tasks[dead].pid;
@@ -726,6 +731,7 @@ impl Kernel {
                 self.tasks[slot].frame.complete(0, SERVER_PID, words);
             }
             Some(Prepared::Exec(image)) if words[0] == 0 => {
+                self.delete_task_timers(slot);
                 self.retire_task(slot);
                 let mut frame = Context {
                     pc: image.pc,
@@ -968,6 +974,11 @@ impl Kernel {
                 self.sleep(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
             }
             (ALARM, caller) if !self.is_service(caller) => self.set_alarm(caller, frame.regs[A]),
+            (op @ (dcpu32_os_abi::TIMER_CREATE..=dcpu32_os_abi::TIMER_GETOVERRUN), caller)
+                if !self.is_service(caller) =>
+            {
+                self.timer_call(caller, op, frame.regs[A], frame.payload());
+            }
             (WAITPID, caller) if !self.is_service(caller) => self.waitpid(frame.regs[A] as i32, frame.regs[B]),
             (dcpu32_os_abi::WAITID, caller) if !self.is_service(caller) => {
                 self.waitid(frame.regs[C], frame.regs[A], frame.regs[B]);
