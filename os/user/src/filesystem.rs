@@ -1,5 +1,6 @@
 //! Namespace and file operations shared by the POSIX requests.
 use crate::{
+    config::VolumeLimit,
     archive::{Archive, BlockDevice, File, MEMBER_PATH_MAX},
     credentials::{AccessSubject, Credentials, FileAccess, EXECUTE, READ, WRITE},
     record_locks::LockFile,
@@ -66,6 +67,12 @@ pub struct MetadataChange {
 pub trait ArchivePort {
     fn statvfs(&mut self, _object: RemoteObject<'_>) -> Result<crate::statvfs::StatVfs, u32> {
         Err(crate::ENOTSUP)
+    }
+    fn path_limit(&mut self, object: RemoteObject<'_>, limit: VolumeLimit) -> Result<u32, u32> {
+        match limit {
+            VolumeLimit::NameBytes => Ok(self.statvfs(object)?.f_namemax),
+            _ => Err(EINVAL),
+        }
     }
     fn nosuid(&mut self, _object: RemoteObject<'_>) -> Result<bool, u32> {
         Ok(false)
@@ -316,27 +323,36 @@ const ROOT_END: u64 = 1 << 33;
 const ROOT_AFTER_TMP: u64 = ROOT_END + 1;
 
 impl<'a, D: BlockDevice> FileSystem<'a, D> {
-    pub(crate) fn name_limit(&mut self, node: Node, path: Option<&[u8]>) -> Result<u32, u32> {
-        match node {
-            Node::Tmp(_) => Ok(crate::tmpfs::NAME_BYTES as u32),
+    pub(crate) fn path_limit(
+        &mut self, node: Node, path: Option<&[u8]>, limit: VolumeLimit,
+    ) -> Result<u32, u32> {
+        let value = match node {
+            Node::Tmp(node) => node.path_limit(limit),
             Node::Archive(file) if !file.is_root() || self.remote.is_none() => {
-                Ok(crate::archive::NAME_MAX as u32)
+                crate::archive::path_limit(limit)
             }
-            _ => match self.statvfs(node, path)?.f_namemax {
-                0 => Err(EINVAL),
-                max => Ok(max.min(crate::dirent::NAME_MAX as u32)),
-            },
+            _ => self.remote.as_deref_mut().ok_or(EINVAL)?
+                .path_limit(Self::remote_stat_object(node, path)?, limit)?,
+        };
+        match (limit, value) {
+            (_, 0) => Err(EINVAL),
+            (VolumeLimit::NameBytes, bytes) => Ok(bytes.min(crate::dirent::NAME_MAX as u32)),
+            _ => Ok(value),
         }
     }
 
     pub(crate) fn statvfs(&mut self, node: Node, path: Option<&[u8]>) -> Result<crate::statvfs::StatVfs, u32> {
-        let object = match node {
-            Node::Remote(_, Some(handle)) if !node.is_graphics() => RemoteObject::Open(handle),
-            Node::Remote(..) if !node.is_graphics() => RemoteObject::Path(path.ok_or(EBADF)?),
-            Node::Archive(file) if file.is_root() => RemoteObject::Path(b""),
-            _ => return Err(crate::ENOTSUP),
-        };
+        let object = Self::remote_stat_object(node, path)?;
         self.remote.as_deref_mut().ok_or(crate::ENOTSUP)?.statvfs(object)
+    }
+
+    fn remote_stat_object(node: Node, path: Option<&[u8]>) -> Result<RemoteObject<'_>, u32> {
+        match node {
+            Node::Remote(_, Some(handle)) if !node.is_graphics() => Ok(RemoteObject::Open(handle)),
+            Node::Remote(..) if !node.is_graphics() => Ok(RemoteObject::Path(path.ok_or(EBADF)?)),
+            Node::Archive(file) if file.is_root() => Ok(RemoteObject::Path(b"")),
+            _ => Err(crate::ENOTSUP),
+        }
     }
 
     pub(crate) const fn new(device: D) -> Self {

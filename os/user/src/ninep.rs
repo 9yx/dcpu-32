@@ -30,3 +30,4 @@ pub use tmpfs::TmpExport;
 pub use wire::{DirectoryEntry, Qid, StatFs, MIN_MSIZE};
 
 const EXFAT_SUPER_MAGIC: u32 = 0x2011_bab0;
+const USTAR_SUPER_MAGIC: u32 = u32::from_le_bytes(*b"USTA");

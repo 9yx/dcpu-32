@@ -78,6 +78,7 @@ size_t check_configuration_string(char *buffer, size_t size) {
     return confstr(_CS_PATH, buffer, size);
 }
 _Static_assert(_PC_NAME_MAX == 1 && _PC_PIPE_BUF == 3, "pathconf selectors");
+_Static_assert(_PC_FILESIZEBITS == 13 && _PC_TIMESTAMP_RESOLUTION == 14, "volume limit selectors");
 long check_path_limit(const char *path) { return pathconf(path, _PC_NAME_MAX); }
 long check_descriptor_limit(int fd) { return fpathconf(fd, _PC_PIPE_BUF); }
 _Static_assert(CHAR_BIT == 8 && UINT_MAX == 4294967295U && PATH_MAX >= _XOPEN_PATH_MAX,

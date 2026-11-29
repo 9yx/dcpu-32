@@ -12,11 +12,28 @@ pub const PC_CHOWN_RESTRICTED: i32 = 7;
 pub const PC_NO_TRUNC: i32 = 8;
 pub const PC_2_SYMLINKS: i32 = 9;
 pub const PC_ASYNC_IO: i32 = 10;
+pub const PC_LINK_MAX: i32 = 11;
+pub const PC_SYMLINK_MAX: i32 = 12;
+pub const PC_FILESIZEBITS: i32 = 13;
+pub const PC_TIMESTAMP_RESOLUTION: i32 = 14;
 
 pub(crate) const PATH_CONF_UNAVAILABLE: u32 = u32::MAX;
 
 pub(crate) fn validate_path_variable(name: i32) -> Result<(), u32> {
-    if (PC_NAME_MAX..=PC_ASYNC_IO).contains(&name) { Ok(()) } else { Err(EINVAL) }
+    if (PC_NAME_MAX..=PC_TIMESTAMP_RESOLUTION).contains(&name) { Ok(()) } else { Err(EINVAL) }
+}
+
+#[derive(Clone, Copy)]
+pub enum VolumeLimit {
+    NameBytes,
+    Links,
+    SymlinkBytes,
+    FileSizeBits,
+    TimestampResolution,
+}
+
+pub(crate) fn signed_file_size_bits(size: u64) -> u32 {
+    u64::BITS - size.min(i64::MAX as u64).leading_zeros() + 1
 }
 
 #[derive(Clone, Copy)]
@@ -28,11 +45,15 @@ pub(crate) enum PathObject {
 }
 
 pub(crate) fn path_value(
-    name: i32, object: PathObject, name_max: impl FnOnce() -> Result<u32, u32>,
+    name: i32, object: PathObject, volume: impl FnOnce(VolumeLimit) -> Result<u32, u32>,
 ) -> Result<u32, u32> {
     use PathObject::*;
     match (name, object) {
-        (PC_NAME_MAX, Directory) => name_max(),
+        (PC_NAME_MAX, Directory) => volume(VolumeLimit::NameBytes),
+        (PC_LINK_MAX, Directory | Fifo | Other) => volume(VolumeLimit::Links),
+        (PC_SYMLINK_MAX, Directory) => volume(VolumeLimit::SymlinkBytes),
+        (PC_FILESIZEBITS, Directory | Other) => volume(VolumeLimit::FileSizeBits),
+        (PC_TIMESTAMP_RESOLUTION, Directory | Fifo | Other) => volume(VolumeLimit::TimestampResolution),
         (PC_PATH_MAX, Directory) => Ok(PATH_MAX as u32),
         (PC_PIPE_BUF, Directory | Fifo) => Ok(PIPE_BUF as u32),
         (PC_MAX_CANON, Terminal) => Ok(crate::terminal::MAX_CANON as u32),

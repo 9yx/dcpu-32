@@ -2,6 +2,7 @@
 //!
 //! Hard links and special files yield `ENOTSUP` when requested by name.
 use crate::{
+    config::VolumeLimit,
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
     stat::{Stat, Timespec, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
@@ -19,6 +20,17 @@ const TYPE_REGULAR_OLD: u8 = 0;
 const TYPE_SYMLINK: u8 = b'2';
 const TYPE_DIRECTORY: u8 = b'5';
 const LINK_NAME: core::ops::Range<usize> = 157..257;
+
+pub(crate) fn path_limit(limit: VolumeLimit) -> u32 {
+    match limit {
+        VolumeLimit::NameBytes => NAME_MAX as u32,
+        VolumeLimit::Links => 1,
+        VolumeLimit::SymlinkBytes => LINK_NAME.len() as u32,
+        // The reader accepts a full field of octal digits and one sign bit is needed.
+        VolumeLimit::FileSizeBits => (SIZE_LEN * 3 + 1) as u32,
+        VolumeLimit::TimestampResolution => 1_000_000_000,
+    }
+}
 const CHECKSUM_OFFSET: usize = 148;
 const CHECKSUM_LEN: usize = 8;
 const SIZE_OFFSET: usize = 124;

@@ -5,6 +5,7 @@ mod format;
 mod mutation;
 mod repair;
 mod timestamp;
+pub(crate) use timestamp::ACCESS_RESOLUTION_NS;
 mod volume;
 
 pub use directory::{repair_label, Entry, Filesystem, Links, UnixMetadata, UpcaseTable};

@@ -106,12 +106,19 @@ fn check_metadata(fd: i32, path: &[u8]) {
 
 fn check_pathconf() {
     use dcpu32_user::config::*;
-    use dcpu32_user::{ffi, mkfifo, pipe, unlink, EINVAL, ENOENT, O_DIRECTORY, PATH_MAX, PIPE_BUF};
+    use dcpu32_user::{ffi, fstat, ftruncate, futimens, mkfifo, open_mode, pipe, readlink, symlink,
+        unlink, EFBIG, EINVAL, ENOENT, O_CREAT, O_DIRECTORY, O_RDWR, PATH_MAX, PIPE_BUF};
+    use dcpu32_user::stat::Timespec;
 
     let directory = open(b"/docs", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(pathconf(b"/shortcut", PC_NAME_MAX), Ok(Some(100)));
     assert_eq!(fpathconf(directory, PC_NAME_MAX), Ok(Some(100)));
+    assert_eq!(fpathconf(directory, PC_LINK_MAX), Ok(Some(1)));
+    assert_eq!(fpathconf(directory, PC_SYMLINK_MAX), Ok(Some(100)));
+    assert_eq!(fpathconf(directory, PC_FILESIZEBITS), Ok(Some(37)));
+    assert_eq!(fpathconf(directory, PC_TIMESTAMP_RESOLUTION), Ok(Some(1_000_000_000)));
     assert_eq!(pathconf(b"/tmp", PC_NAME_MAX), Ok(Some(255)));
+    assert_eq!(pathconf(b"/tmp", PC_LINK_MAX), Ok(Some(18)));
     assert_eq!(fpathconf(directory, PC_PATH_MAX), Ok(Some(PATH_MAX as i32)));
     assert_eq!(pathconf(b"/tmp", PC_NO_TRUNC), Ok(Some(1)));
     assert_eq!(pathconf(b"/missing", PC_NAME_MAX), Err(ENOENT));
@@ -140,6 +147,30 @@ fn check_pathconf() {
     close(reader).unwrap();
     close(writer).unwrap();
     close(directory).unwrap();
+
+    let path = b"/tmp/pathconf-size";
+    let fd = open_mode(path, O_CREAT | O_RDWR, 0o600).unwrap();
+    assert_eq!(fpathconf(fd, PC_LINK_MAX), Ok(Some(32)));
+    assert_eq!(fpathconf(fd, PC_FILESIZEBITS), Ok(Some(18)));
+    assert_eq!(ftruncate(fd, 65536), Ok(()));
+    assert_eq!(ftruncate(fd, 65537), Err(EFBIG));
+    assert_eq!(fpathconf(fd, PC_TIMESTAMP_RESOLUTION), Ok(Some(1)));
+    let precise = Timespec::new(100, 123);
+    futimens(fd, Some([precise; 2])).unwrap();
+    assert_eq!(fstat(fd).unwrap().st_mtim, precise);
+    close(fd).unwrap();
+    unlink(path).unwrap();
+
+    let path = b"/tmp/pathconf-link";
+    let length = pathconf(b"/tmp", PC_SYMLINK_MAX).unwrap().unwrap() as usize;
+    let target = [b'x'; PATH_MAX];
+    assert_eq!(length, PATH_MAX - 1);
+    assert_eq!(symlink(&target, path), Err(dcpu32_user::ENAMETOOLONG));
+    symlink(&target[..length], path).unwrap();
+    let mut output = [0; PATH_MAX - 1];
+    assert_eq!(readlink(path, &mut output), Ok(length));
+    assert_eq!(&output[..], &target[..length]);
+    unlink(path).unwrap();
 }
 
 fn check_confstr() {

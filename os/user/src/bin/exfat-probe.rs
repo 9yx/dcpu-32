@@ -62,6 +62,14 @@ fn run() -> i32 {
     assert_eq!(dcpu32_user::config::pathconf(b"/", name_limit), Ok(Some(space.f_namemax as i32)));
     let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(dcpu32_user::config::fpathconf(root, name_limit), Ok(Some(space.f_namemax as i32)));
+    {
+        use dcpu32_user::config::{fpathconf, PC_FILESIZEBITS, PC_SYMLINK_MAX, PC_TIMESTAMP_RESOLUTION};
+        let bytes = space.f_blocks * u64::from(space.f_frsize);
+        let width = (u64::BITS - bytes.leading_zeros() + 1) as i32;
+        assert_eq!(fpathconf(root, PC_FILESIZEBITS), Ok(Some(width)));
+        assert_eq!(fpathconf(root, PC_SYMLINK_MAX), Ok(Some(1023)));
+        assert_eq!(fpathconf(root, PC_TIMESTAMP_RESOLUTION), Ok(Some(2_000_000_000)));
+    }
     close(root).unwrap();
     assert_ne!(space.f_flag & ST_NOSUID, 0);
     if space.f_flag & ST_RDONLY != 0 {

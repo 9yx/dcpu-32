@@ -8,6 +8,8 @@ const MAX_DATE: i64 = 4_354_819_199; // 2107-12-31 23:59:59.
 const DAYS_IN_MONTH: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 pub(crate) const TIMESTAMP_BYTES: usize = 17;
+const ACCESS_SECONDS_PER_TICK: u8 = 2;
+pub(crate) const ACCESS_RESOLUTION_NS: u32 = ACCESS_SECONDS_PER_TICK as u32 * 1_000_000_000;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -24,7 +26,7 @@ pub(crate) fn decode(fields: &[u8; TIMESTAMP_BYTES], kind: Kind) -> Timespec {
     let day = (value >> 16) as u8 & 31;
     let hour = (value >> 11) as u8 & 31;
     let minute = (value >> 5) as u8 & 63;
-    let second = (value & 31) as u8 * 2;
+    let second = (value & 31) as u8 * ACCESS_SECONDS_PER_TICK;
     let ticks = if index == 2 { 0 } else { fields[12 + index] };
     if !(1..=12).contains(&month)
         || day == 0
@@ -87,7 +89,7 @@ pub(crate) fn encode(
         | (day << 16)
         | ((seconds / 3600) << 11)
         | (((seconds / 60) % 60) << 5)
-        | ((seconds % 60) / 2);
+        | ((seconds % 60) / u32::from(ACCESS_SECONDS_PER_TICK));
     fields[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
     if index != 2 {
         fields[12 + index] = (seconds % 2) as u8 * 100 + (time.tv_nsec / 10_000_000) as u8;

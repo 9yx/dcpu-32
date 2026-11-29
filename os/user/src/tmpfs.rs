@@ -1,6 +1,7 @@
 //! Volatile files and directories mounted under /tmp. The service owns the metadata,
 //! and its entry point supplies the bounded RAM backing.
 use crate::{
+    config::{signed_file_size_bits, VolumeLimit},
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK},
     stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
@@ -21,6 +22,18 @@ pub struct TmpNode(pub(crate) usize);
 
 impl TmpNode {
     pub(crate) const ROOT: Self = Self(NODES);
+
+    pub(crate) fn path_limit(self, limit: VolumeLimit) -> u32 {
+        match limit {
+            VolumeLimit::NameBytes => NAME_BYTES as u32,
+            VolumeLimit::Links if self == Self::ROOT => (2 + NODES - FILES) as u32,
+            VolumeLimit::Links if self.is_directory() => (1 + NODES - FILES) as u32,
+            VolumeLimit::Links => ENTRIES as u32,
+            VolumeLimit::SymlinkBytes => FILE_BYTES.min(crate::PATH_MAX - 1) as u32,
+            VolumeLimit::FileSizeBits => signed_file_size_bits(FILE_BYTES as u64),
+            VolumeLimit::TimestampResolution => 1,
+        }
+    }
 
     pub(crate) fn is_directory(self) -> bool {
         self.0 >= FILES

@@ -5,6 +5,7 @@ use super::{
     tmp_mount::TmpMount, Client, Fid, Opened, Qid, Walk,
 };
 use crate::{
+    config::{signed_file_size_bits, VolumeLimit},
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, NAME_MAX},
     filesystem::{MetadataChange, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, GRAPHICS_DEVICE},
@@ -12,7 +13,7 @@ use crate::{
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
     stat::{Stat, S_IFDIR, S_IFMT},
-    EBADF, EMFILE, ENAMETOOLONG, ENOENT, EOVERFLOW, EROFS, O_DIRECTORY, O_RDONLY, O_WRONLY,
+    EBADF, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, EOVERFLOW, EROFS, O_DIRECTORY, O_RDONLY, O_WRONLY,
 };
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
@@ -262,6 +263,23 @@ impl<'a> ArchiveMount<'a> {
 }
 
 impl ArchivePort for ArchiveMount<'_> {
+    fn path_limit(&mut self, object: RemoteObject<'_>, limit: VolumeLimit) -> Result<u32, u32> {
+        let stats = self.file_system_stats(object)?;
+        match (stats.kind, limit) {
+            (_, VolumeLimit::NameBytes) => Ok(stats.name_max),
+            (super::USTAR_SUPER_MAGIC, limit) => Ok(crate::archive::path_limit(limit)),
+            (super::EXFAT_SUPER_MAGIC, VolumeLimit::SymlinkBytes) => Ok((crate::PATH_MAX - 1) as u32),
+            (super::EXFAT_SUPER_MAGIC, VolumeLimit::FileSizeBits) => {
+                let bytes = stats.blocks.saturating_mul(u64::from(stats.block_size));
+                Ok(signed_file_size_bits(bytes))
+            }
+            (super::EXFAT_SUPER_MAGIC, VolumeLimit::TimestampResolution) => {
+                Ok(crate::exfat::ACCESS_RESOLUTION_NS)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
     fn nosuid(&mut self, object: RemoteObject<'_>) -> Result<bool, u32> {
         match self.file_system_stats(object) {
             Ok(stats) => Ok(stats.kind == super::EXFAT_SUPER_MAGIC),

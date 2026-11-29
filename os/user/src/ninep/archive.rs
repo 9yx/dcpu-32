@@ -38,7 +38,7 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
 
     fn stat_fs(&mut self, _node: ArchiveNode) -> Result<StatFs, u32> {
         Ok(StatFs {
-            kind: 0,
+            kind: super::USTAR_SUPER_MAGIC,
             block_size: SECTOR as u32,
             blocks: self.archive.capacity(),
             blocks_free: 0,

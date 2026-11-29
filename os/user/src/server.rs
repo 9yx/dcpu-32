@@ -969,7 +969,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     OpenFile::Console(..) => PathObject::Terminal,
                     OpenFile::Socket(_) => PathObject::Other,
                 };
-                path_value(name, object, || Err(EINVAL))
+                path_value(name, object, |_| Err(EINVAL))
             }
             None => {
                 let found = self.take_at(AT_FDCWD, FinalLink::Follow)?;
@@ -986,7 +986,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         } else {
             PathObject::Other
         };
-        path_value(name, object, || self.fs.name_limit(node, path))
+        path_value(name, object, |limit| self.fs.path_limit(node, path, limit))
     }
 
     fn readlink_at(&mut self, caller: u32, dirfd: i32, capacity: usize) -> Result<u32, u32> {
