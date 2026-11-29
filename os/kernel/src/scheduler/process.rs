@@ -1,6 +1,7 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL, SERVER};
+use super::signal::SignalOrigin;
 use dcpu32_os_abi::signal::{
     CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, RESTART_DEFERRED,
     SIGCONT, SIGHUP, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU,
@@ -95,6 +96,11 @@ impl ChildStatus {
             Self::Stopped(signal) => (CLD_STOPPED, signal),
             Self::Continued => (CLD_CONTINUED, SIGCONT),
         }
+    }
+
+    fn origin(self, child: &Task) -> SignalOrigin {
+        let (code, status) = self.info();
+        SignalOrigin { code: code as i32, pid: child.pid, uid: child.user_ids.real, status }
     }
 }
 
@@ -336,7 +342,8 @@ impl Kernel {
         else {
             return;
         };
-        self.tasks[parent].signals.child_notification(true);
+        let origin = change.origin(&self.tasks[slot]);
+        self.tasks[parent].signals.child_notification(true, origin);
         if let State::WaitingChild(want, options) = self.tasks[parent].state {
             if change.matches(options) && want.matches(&self.tasks[slot]) {
                 self.report_wait(parent, slot, change, options);
@@ -360,7 +367,8 @@ impl Kernel {
         }
         self.tasks[child].state = State::Zombie(status);
         self.tasks[child].job_change = None;
-        self.tasks[parent].signals.child_notification(false);
+        let origin = status.origin(&self.tasks[child]);
+        self.tasks[parent].signals.child_notification(false, origin);
         if let State::WaitingChild(want, options) = self.tasks[parent].state {
             if status.matches(options) && want.matches(&self.tasks[child]) {
                 self.report_wait(parent, child, status, options);

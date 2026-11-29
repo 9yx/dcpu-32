@@ -3,6 +3,7 @@ use crate::{transport::invoke, EINTR, EINVAL};
 use dcpu32_os_abi::signal::{KILL, SIGNAL_MASK, SIGACTION, SIGMASK, SIGPENDING};
 pub use dcpu32_os_abi::signal::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED,
+    SA_SIGINFO, SI_KERNEL, SI_USER, SS_DISABLE,
     signal_bit, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIGABRT, SIGALRM, SIGBUS, SIGFPE, SIGHUP,
     SIGCHLD, SIGCONT, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2,
     SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
@@ -42,6 +43,30 @@ impl SigInfo {
     };
 }
 
+#[repr(C)]
+pub struct SignalStack {
+    pub ss_sp: *mut core::ffi::c_void,
+    pub ss_size: usize,
+    pub ss_flags: i32,
+}
+
+#[repr(C)]
+pub struct MachineContext {
+    pub regs: [u32; 16],
+    pub pc: u32,
+}
+
+#[repr(C)]
+pub struct UContext {
+    pub uc_link: *mut UContext,
+    pub uc_sigmask: SigSet,
+    pub uc_stack: SignalStack,
+    pub uc_mcontext: MachineContext,
+}
+
+const _: () = assert!(core::mem::size_of::<SigInfo>() == dcpu32_os_abi::signal::SIGINFO_BYTES as usize);
+const _: () = assert!(core::mem::size_of::<UContext>() == dcpu32_os_abi::signal::UCONTEXT_BYTES as usize);
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct SigAction {
@@ -55,7 +80,15 @@ impl SigAction {
     pub const IGNORE: Self = Self { handler: SIG_IGN as usize, mask: 0, flags: 0 };
 
     pub fn handler(handler: extern "C" fn(i32), mask: SigSet, flags: u32) -> Self {
-        Self { handler: handler as usize, mask, flags }
+        Self { handler: handler as usize, mask, flags: flags & !SA_SIGINFO }
+    }
+
+    pub fn with_info(
+        handler: unsafe extern "C" fn(i32, *mut SigInfo, *mut UContext),
+        mask: SigSet,
+        flags: u32,
+    ) -> Self {
+        Self { handler: handler as usize, mask, flags: flags | SA_SIGINFO }
     }
 
     pub fn is_default(self) -> bool {

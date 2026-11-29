@@ -44,6 +44,11 @@ const EAGAIN: u32 = 11;
 const EFAULT: u32 = 14;
 const EINVAL: u32 = 22;
 
+#[cfg(test)]
+fn no_user_write(_: u32, _: u32, _: &[u8]) -> Result<(), u32> {
+    unreachable!("test has no extended signal frame");
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
@@ -300,9 +305,9 @@ impl Kernel {
         }
     }
 
-    pub fn selected(&mut self) -> *mut Context {
+    pub fn selected(&mut self, mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>) -> *mut Context {
         while self.tasks[self.current].runnable() {
-            if self.deliver_user_signal() {
+            if self.deliver_user_signal(&mut write) {
                 return &mut self.tasks[self.current].frame;
             }
             self.rotate();
@@ -1194,7 +1199,7 @@ mod tests {
         assert_eq!(k.pending_count, 0);
         assert!(k.tasks[CLIENT].runnable());
         k.rotate();
-        assert!(!k.selected().is_null());
+        assert!(!k.selected(no_user_write).is_null());
         assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
         run(&mut k, CLIENT, SIGMASK, SIG_SETMASK, [0; 4]);
         assert_eq!(k.tasks[CLIENT].frame.payload()[0], first | second);
@@ -1375,7 +1380,7 @@ mod tests {
             assert_eq!(k.tasks[SERVER].frame.regs[EX], 0);
             assert_eq!(k.deferred_interrupts, 0);
             k.current = CLIENT;
-            assert!(!k.selected().is_null());
+            assert!(!k.selected(no_user_write).is_null());
             assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
             run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
             let frame = k.tasks[CLIENT].frame;
@@ -1400,7 +1405,7 @@ mod tests {
         run(&mut k, SERVER, CANCEL_DEFERRED, 1, [0; 4]);
         assert_eq!(k.tasks[SERVER].frame.regs[EX], u32::MAX);
         k.current = CLIENT;
-        assert!(!k.selected().is_null());
+        assert!(!k.selected(no_user_write).is_null());
         assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
         run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
         assert_eq!(k.tasks[CLIENT].frame.payload(), data);
@@ -1428,7 +1433,7 @@ mod tests {
         run(&mut k, CLIENT, KILL, child, [SIGCONT as u32, 0, 0, 0]);
         run(&mut k, SERVER, CANCEL_DEFERRED, child, [0; 4]);
         k.current = slot;
-        assert!(!k.selected().is_null());
+        assert!(!k.selected(no_user_write).is_null());
         assert_eq!(k.tasks[slot].frame.payload(), [RESTART_DEFERRED, 0, 0, 0]);
     }
 
@@ -1460,9 +1465,9 @@ mod tests {
         syscall(&mut kernel, 1, SERVER_PID, [3; 4]); // client 3 queues
         syscall(&mut kernel, 1, SERVER_PID, [4; 4]); // client 4 queues
 
-        assert!(kernel.selected().is_null());
+        assert!(kernel.selected(no_user_write).is_null());
         kernel.uart_ready();
-        assert!(!kernel.selected().is_null());
+        assert!(!kernel.selected(no_user_write).is_null());
         assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
         syscall(&mut kernel, 3, 3, [0; 4]); // cannot reply to a queued client
         assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
@@ -1676,7 +1681,7 @@ mod tests {
         assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [0; 4]);
         syscall(&mut kernel, 0, 0, [0; 4]);
-        assert!(kernel.selected().is_null());
+        assert!(kernel.selected(no_user_write).is_null());
     }
 
     #[test]
@@ -1826,7 +1831,7 @@ mod tests {
         run(&mut k, CLIENT, SIGSUSPEND, 1, [0; 4]);
         assert!(k.tasks[CLIENT].runnable());
         k.current = CLIENT;
-        assert!(!k.deliver_user_signal());
+        assert!(!k.deliver_user_signal(&mut no_user_write));
         assert_eq!(k.tasks[CLIENT].state, State::WaitingSignal(SignalWait::Suspend(stop)));
         assert!(!k.tasks[CLIENT].runnable());
         assert!(k.can_wait());
@@ -1836,9 +1841,9 @@ mod tests {
         assert_eq!(k.tasks[CLIENT].state, State::WaitingSignal(SignalWait::Suspend(stop)));
         assert!(!k.tasks[CLIENT].runnable());
 
-        k.tasks[CLIENT].signals.child_notification(false);
+        k.tasks[CLIENT].signals.child_notification(false, signal::SignalOrigin::KERNEL);
         assert!(k.tasks[CLIENT].runnable());
-        assert!(k.deliver_user_signal());
+        assert!(k.deliver_user_signal(&mut no_user_write));
         assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
         run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
         assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
@@ -1865,7 +1870,7 @@ mod tests {
             }
             run(&mut k, slot, KILL, 1, [SIGUSR1 as u32, 0, 0, 0]);
             k.current = CLIENT;
-            assert!(!k.selected().is_null());
+            assert!(!k.selected(no_user_write).is_null());
             assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
             run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
             let frame = k.tasks[CLIENT].frame;
@@ -1995,14 +2000,14 @@ mod tests {
         run(&mut k, CLIENT, KILL, child, [SIGTSTP as u32, 0, 0, 0]);
         run(&mut k, slot, SIGMASK, SIG_UNBLOCK, [stop | cont, 1, 0, 0]);
         k.current = slot;
-        let _ = k.selected();
+        let _ = k.selected(no_user_write);
         assert!(k.tasks[slot].stopped);
 
         run(&mut k, CLIENT, KILL, child, [SIGCONT as u32, 0, 0, 0]);
         run(&mut k, slot, SIGACTION, SIGTSTP as u32, [0x500000, 0, 0, 0x500004]);
         run(&mut k, slot, SIGRAISE, SIGTSTP as u32, [0; 4]);
         k.current = slot;
-        assert!(!k.selected().is_null());
+        assert!(!k.selected(no_user_write).is_null());
         assert_eq!(k.tasks[slot].frame.pc, 0x500000);
         assert_eq!(k.tasks[slot].frame.regs[A], SIGTSTP as u32);
         assert!(!k.tasks[slot].stopped);
@@ -2019,7 +2024,7 @@ mod tests {
         run(&mut k, slot, 0, 42, [0; 4]);
         assert_eq!(k.tasks[CLIENT].frame.payload(), [child, 42 << 8, 0, 0]);
         k.current = CLIENT;
-        assert!(!k.selected().is_null());
+        assert!(!k.selected(no_user_write).is_null());
         assert_eq!(k.tasks[CLIENT].frame.pc, 0x500000);
         assert_eq!(k.tasks[CLIENT].frame.regs[A], SIGCHLD as u32);
         run(&mut k, CLIENT, SIGRETURN, 0, [0; 4]);
@@ -2069,7 +2074,7 @@ mod tests {
             assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
             assert!(k.tasks[other_slot].alive());
             k.current = CLIENT;
-            assert!(!k.selected().is_null());
+            assert!(!k.selected(no_user_write).is_null());
             assert_ne!(k.tasks[CLIENT].frame.pc, 0x500000);
         }
     }

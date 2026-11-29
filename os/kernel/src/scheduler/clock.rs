@@ -45,9 +45,9 @@ impl Kernel {
         }
     }
 
-    pub fn select_after_idle(&mut self) -> *mut Context {
+    pub fn select_after_idle(&mut self, write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>) -> *mut Context {
         self.rotate();
-        self.selected()
+        self.selected(write)
     }
 
     #[inline(never)]

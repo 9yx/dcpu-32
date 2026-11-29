@@ -101,6 +101,11 @@ impl ForkMemory {
         }
     }
 
+    pub fn write_user(&self, root: u32, address: u32, bytes: &[u8]) -> Result<(), u32> {
+        let ram = Ram { base: 0, limit: self.limit };
+        ram.write_user(root, address, bytes)
+    }
+
     // Safety: base + each physical frame below limit is backed by board RAM.
     unsafe fn copy_to_caller_in(&self, base: usize, request: BufferCopy) -> Result<(), u32> {
         let ram = Ram { base, limit: self.limit };
@@ -419,6 +424,24 @@ impl Ram {
         }
         Ok(())
     }
+
+    fn write_user(&self, root: u32, address: u32, bytes: &[u8]) -> Result<(), u32> {
+        let len = u32::try_from(bytes.len()).map_err(|_| EFAULT)?;
+        let window = self.window(root, address, len, true)?;
+        let mut done = 0;
+        while done < len {
+            let (destination, count) = window.at(done, len);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(done as usize),
+                    self.word(destination).cast::<u8>(),
+                    count as usize,
+                )
+            };
+            done += count;
+        }
+        Ok(())
+    }
 }
 
 struct Destination<'a> {
@@ -535,6 +558,15 @@ mod tests {
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(12 * PAGE), 7) }, b"3456789");
         assert_eq!(unsafe { *physical(destination - 1) }, 0xff);
         assert_eq!(unsafe { *physical(12 * PAGE + 7) }, 0xff);
+
+        let ram = Ram { base, limit: 16 * PAGE };
+        words[last_pte] = 12 * PAGE | 0x13;
+        assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij"), Err(EFAULT));
+        assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"012");
+        words[last_pte] = 12 * PAGE | 0x17;
+        assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij"), Ok(()));
+        assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"abc");
+        assert_eq!(unsafe { core::slice::from_raw_parts(physical(12 * PAGE), 7) }, b"defghij");
     }
 
     #[test]

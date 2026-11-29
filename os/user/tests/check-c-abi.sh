@@ -256,6 +256,21 @@ pid_t check_process_group(pid_t child) {
         ? getsid(child) : setsid();
 }
 _Static_assert(sizeof(sigset_t) == 4 && sizeof(struct sigaction) == 12, "signal ABI");
+_Static_assert(sizeof(ucontext_t) == 88 &&
+               __builtin_offsetof(ucontext_t, uc_sigmask) == 4 &&
+               __builtin_offsetof(ucontext_t, uc_mcontext) == 20, "signal context ABI");
+static void context_handler(int number, siginfo_t *info, void *arg) {
+    ucontext_t *context = arg;
+    volatile unsigned int saved_pc = context->uc_mcontext.pc;
+    volatile pid_t sender = info->si_pid;
+    (void)saved_pc;
+    (void)sender;
+    (void)number;
+}
+int check_siginfo(void) {
+    struct sigaction action = { .sa_sigaction = context_handler, .sa_flags = SA_SIGINFO };
+    return sigaction(SIGUSR1, &action, 0);
+}
 _Static_assert(sizeof(struct pollfd) == 8 && sizeof(nfds_t) == 4, "poll ABI");
 int check_poll(void) {
     struct pollfd file = { .fd = 1, .events = POLLOUT };
@@ -297,8 +312,8 @@ int check_signal_wait(const sigset_t *mask) {
            sigsuspend(mask) == -1 && pause() == -1 && errno == EINTR;
 }
 int check_signals(void (*handler)(int)) {
-    struct sigaction action = {handler, 0, SA_RESTART};
-    struct sigaction child = {handler, 0, SA_NOCLDSTOP | SA_NOCLDWAIT};
+    struct sigaction action = {.sa_handler = handler, .sa_flags = SA_RESTART};
+    struct sigaction child = {.sa_handler = handler, .sa_flags = SA_NOCLDSTOP | SA_NOCLDWAIT};
     if (sigaction(SIGCHLD, &child, 0) != 0) return 0;
     sigset_t set;
     return kill(getpid(), 0) == 0 && sigemptyset(&set) == 0 && sigaddset(&set, SIGUSR1) == 0 &&

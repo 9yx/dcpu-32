@@ -39,7 +39,7 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     kernel.start(&entries[..count], archive);
     kernel.init_realtime(interrupts::realtime_epoch());
-    let selected = kernel.selected();
+    let selected = kernel.selected(|root, address, bytes| memory.write_user(root, address, bytes));
     kernel.account_dispatch(interrupts::now_low());
     selected
 }
@@ -74,7 +74,7 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
     if timer_irq || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());
     }
-    let selected = kernel.selected();
+    let selected = kernel.selected(|root, address, bytes| unsafe { (&*memory).write_user(root, address, bytes) });
     kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
@@ -99,8 +99,8 @@ pub extern "C" fn kernel_wake() -> *mut Context {
     if interrupts::service(kernel) {
         interrupts::arm(kernel.timer_delay());
     }
-    let selected = kernel.select_after_idle();
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
+    let selected = kernel.select_after_idle(|root, address, bytes| unsafe { (&*memory).write_user(root, address, bytes) });
     kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());

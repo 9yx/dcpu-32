@@ -14,6 +14,7 @@ const EINVAL: u32 = 22;
 
 static HANDLER_MASK: AtomicU32 = AtomicU32::new(u32::MAX);
 static OTHER_SIGNAL: AtomicU32 = AtomicU32::new(0);
+static INFO: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
 
 extern "C" fn note_other_signal(number: i32) {
     OTHER_SIGNAL.store(number as u32, Relaxed);
@@ -21,6 +22,72 @@ extern "C" fn note_other_signal(number: i32) {
 
 extern "C" fn check_mask(_: i32) {
     HANDLER_MASK.store(sigprocmask(SIG_SETMASK, None).unwrap(), Relaxed);
+}
+
+unsafe extern "C" fn record_info(
+    number: i32, info: *mut dcpu32_user::signal::SigInfo, context: *mut dcpu32_user::signal::UContext,
+) {
+    let (info, context) = unsafe { (&*info, &mut *context) };
+    assert_eq!(info.si_signo, number);
+    assert_eq!(info.si_errno, 0);
+    assert!(context.uc_mcontext.pc != 0 && context.uc_mcontext.regs[15] != 0);
+    assert_eq!(context.uc_stack.ss_flags, dcpu32_user::signal::SS_DISABLE);
+    let report = [
+        number as u32, info.si_code as u32, info.si_pid as u32, info.si_uid,
+        info.si_status as u32, context.uc_sigmask,
+    ];
+    for (field, value) in INFO.iter().zip(report) {
+        field.store(value, Relaxed);
+    }
+    context.uc_mcontext.pc = 0;
+}
+
+fn check_siginfo() {
+    use dcpu32_user::signal::{CLD_EXITED, SA_SIGINFO, SIGALRM, SI_KERNEL, SI_USER};
+    use dcpu32_user::{ffi, setuid, waitid, WaitInfo, P_PID, WEXITED, WNOWAIT};
+
+    let first = signal_bit(SIGUSR1).unwrap();
+    let second = signal_bit(SIGUSR2).unwrap();
+    let parent = getpid().unwrap();
+    sigprocmask(SIG_SETMASK, Some(first | second)).unwrap();
+    raise(SIGUSR1).unwrap();
+    let action = SigAction::with_info(record_info, 0, SA_RESTART);
+    assert_eq!(unsafe { ffi::sigaction(SIGUSR1, &action, core::ptr::null_mut()) }, 0);
+    assert_eq!(sigaction(SIGUSR1, None).unwrap().flags, SA_SIGINFO | SA_RESTART);
+    assert_eq!(sigsuspend(second), Err(EINTR));
+    assert_eq!(core::array::from_fn(|i| INFO[i].load(Relaxed)),
+        [SIGUSR1 as u32, SI_USER as u32, parent, 0, 0, first | second]);
+
+    sigaction(SIGCHLD, Some(action)).unwrap();
+    let (reader, writer) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(writer).unwrap();
+        setuid(1013).unwrap();
+        assert_eq!(read(reader, &mut [0]), Ok(1));
+        sigprocmask(SIG_SETMASK, Some(0)).unwrap();
+        assert_eq!(core::array::from_fn(|i| INFO[i].load(Relaxed)),
+            [SIGUSR1 as u32, SI_USER as u32, parent, 0, 0, 0]);
+        raise(SIGUSR1).unwrap();
+        assert_eq!(core::array::from_fn(|i| INFO[i].load(Relaxed)),
+            [SIGUSR1 as u32, SI_USER as u32, getpid().unwrap(), 1013, 0, 0]);
+        exit(-305);
+    }
+    close(reader).unwrap();
+    kill(child, SIGUSR1).unwrap();
+    assert_eq!(write(writer, b"x"), Ok(1));
+    close(writer).unwrap();
+    assert_eq!(waitid(P_PID, child as u32, WEXITED | WNOWAIT),
+        Ok(Some(WaitInfo { pid: child, code: CLD_EXITED, status: -305, uid: 1013 })));
+    assert_eq!(core::array::from_fn(|i| INFO[i].load(Relaxed)),
+        [SIGCHLD as u32, CLD_EXITED, child as u32, 1013, (-305i32) as u32, first | second]);
+    assert_eq!(waitpid(child, 0), Ok((child, (-305 & 255) << 8)));
+
+    sigaction(SIGALRM, Some(action)).unwrap();
+    assert_eq!(dcpu32_user::time::alarm(1), 0);
+    assert_eq!(pause(), Err(EINTR));
+    assert_eq!(core::array::from_fn(|i| INFO[i].load(Relaxed)),
+        [SIGALRM as u32, SI_KERNEL as u32, 0, 0, 0, first | second]);
 }
 
 fn run() -> i32 {
@@ -94,6 +161,7 @@ fn run() -> i32 {
     assert_eq!(sigpending(), Ok(0));
     assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(mask));
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    check_siginfo();
     write(1, b"signal wait ok\n").unwrap();
     0
 }

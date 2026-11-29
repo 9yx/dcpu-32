@@ -26,6 +26,24 @@ typedef struct {
     union sigval si_value;
 } siginfo_t;
 
+typedef struct {
+    void *ss_sp;
+    size_t ss_size;
+    int ss_flags;
+} stack_t;
+
+typedef struct {
+    unsigned int regs[16];
+    unsigned int pc;
+} mcontext_t;
+
+typedef struct ucontext {
+    struct ucontext *uc_link;
+    sigset_t uc_sigmask;
+    stack_t uc_stack;
+    mcontext_t uc_mcontext;
+} ucontext_t;
+
 #define SIGHUP 1
 #define SIGINT 2
 #define SIGQUIT 3
@@ -54,6 +72,8 @@ typedef struct {
 #define CLD_TRAPPED 4
 #define CLD_STOPPED 5
 #define CLD_CONTINUED 6
+#define SI_USER 0
+#define SI_KERNEL 128
 
 #define SIG_DFL ((void (*)(int))0)
 #define SIG_IGN ((void (*)(int))1)
@@ -66,9 +86,14 @@ typedef struct {
 #define SA_RESTART 4
 #define SA_NOCLDSTOP 8
 #define SA_NOCLDWAIT 16
+#define SA_SIGINFO 32
+#define SS_DISABLE 2
 
 struct sigaction {
-    void (*sa_handler)(int);
+    union {
+        void (*sa_handler)(int);
+        void (*sa_sigaction)(int, siginfo_t *, void *);
+    };
     sigset_t sa_mask;
     int sa_flags;
 };

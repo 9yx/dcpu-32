@@ -47,6 +47,8 @@ pub const CLD_TRAPPED: u32 = 4;
 pub const CLD_STOPPED: u32 = 5;
 pub const CLD_CONTINUED: u32 = 6;
 
+pub const SI_USER: i32 = 0;
+pub const SI_KERNEL: i32 = 128;
 pub const SIG_DFL: u32 = 0;
 pub const SIG_IGN: u32 = 1;
 pub const SIG_QUERY: u32 = u32::MAX;
@@ -58,6 +60,11 @@ pub const SA_RESETHAND: u32 = 2;
 pub const SA_RESTART: u32 = 4;
 pub const SA_NOCLDSTOP: u32 = 8;
 pub const SA_NOCLDWAIT: u32 = 16;
+pub const SA_SIGINFO: u32 = 32;
+pub const SS_DISABLE: i32 = 2;
+
+pub const SIGINFO_BYTES: u32 = 32;
+pub const UCONTEXT_BYTES: u32 = 88;
 
 pub const SIGNALS: usize = SIGTTOU as usize;
 pub const SIGNAL_MASK: u32 = (1 << SIGNALS) - 1;
