@@ -3,7 +3,7 @@
 use super::{task_slot, BufferOperation, Kernel, State, Task, ECHILD, EINVAL, SERVER};
 use dcpu32_os_abi::process::{
     ProcessStatus, ARGUMENT_BYTES, LEGACY_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_WITH_GROUPS,
-    SNAPSHOT_WITH_MEMORY,
+    SNAPSHOT_WITH_MEMORY, SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES,
 };
 use super::signal::SignalOrigin;
 use dcpu32_os_abi::signal::{
@@ -192,9 +192,10 @@ impl Kernel {
             0 => LEGACY_RECORD_BYTES,
             SNAPSHOT_WITH_GROUPS => RECORD_BYTES,
             SNAPSHOT_WITH_MEMORY => MEMORY_RECORD_BYTES,
+            SNAPSHOT_WITH_START_TIME => START_TIME_RECORD_BYTES,
             _ => return self.tasks[caller].error(EINVAL),
         };
-        let mut records = [0; MAX_TASKS * MEMORY_RECORD_BYTES];
+        let mut records = [0; MAX_TASKS * START_TIME_RECORD_BYTES];
         let mut count = 0;
         let euid = self.tasks[caller].user_ids.effective;
         for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
@@ -238,11 +239,13 @@ impl Kernel {
                 console: self.tasks[0].alive() && task.membership.session == CONSOLE_SESSION,
                 elapsed_us: self.clock_elapsed.saturating_sub(task.started_us),
                 cpu_us: task.cpu_times.total_us(), command: task.command, virtual_kib,
+                started_realtime_us: (version == SNAPSHOT_WITH_START_TIME).then_some(task.started_realtime_us),
             };
             let offset = count * stride;
             let bytes = &mut records[offset..offset + stride];
             match version {
                 SNAPSHOT_WITH_MEMORY => record.encode_memory(bytes.try_into().unwrap()),
+                SNAPSHOT_WITH_START_TIME => record.encode_start_time(bytes.try_into().unwrap()),
                 SNAPSHOT_WITH_GROUPS => record.encode(bytes.try_into().unwrap()),
                 _ => record.encode_legacy(bytes.try_into().unwrap()),
             }

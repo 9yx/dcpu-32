@@ -386,15 +386,35 @@ check-cwd --ps-groups 8 && exit 9
 size=$(ps -p "$$" -o vsz=) && test "$size" -gt 0 && test "$((size % 4))" -eq 0 || exit 10
 test "$(ps -p "$$" -o args=)" = 'sh /ps-main spaced argument' || exit 11
 test "$(ps -p 1 -o args=)" = '[sh]' || exit 12
+test "$(ps -fp "$$" -o comm=)" = sh || exit 13
+set -- $(TZ=UTC0 ps -fp "$$")
+test "$1 $2 $3 $4 $5 $6 $7 $8" = 'UID PID PPID C STIME TTY TIME CMD' || exit 14
+shift 8
+test "$1 $2 $3" = "root $$ $(ps -p "$$" -o ppid=)" || exit 15
+started=$5
+shift 7
+test "$*" = 'sh /ps-main spaced argument' || exit 16
+date -u 010100002024 >/tmp/date-ignored || exit 17
+set -- $(TZ=UTC0 ps -fp "$$")
+shift 8
+test "$5" = "$started" || exit 18
+set -- $(TZ=EET-2 ps -fp 1)
+shift 8
+test "$8" = '[sh]' || exit 19
+case "$5" in *+0200) ;; *) exit 19 ;; esac
+TZ=UTC0 sh -c 'set -- $(ps -fp "$$"); shift 8
+case "$5" in 2024-01-01T00:*+0000) ;; *) exit 20 ;; esac' || exit 20
 cat /ps-success
 """
             ps_programs = {
                 "bin/ps": (args.bins / "ps").read_bytes(),
+                "bin/date": (args.bins / "date").read_bytes(),
                 "bin/wc": programs["bin/wc"],
                 **{name: nice_programs[name] for name in ("bin/sh", "bin/cat", "bin/test", "bin/check-cwd")},
             }
             disk(volume, ps_programs, {
                 "ps-main": ps_script, "ps-success": b"ps ok\n",
+                "etc/passwd": b"root:x:0:0:root:/:/bin/sh\n",
                 "etc/group": b"staff:x:7:\nactive:x:8:\n",
             }, directories=("etc",))
             commands = b"ARGV_ENV_ONLY=secret sh /ps-main 'spaced argument'\ncheck-cwd --arguments \"$?\"\nexit\n"
@@ -404,7 +424,7 @@ cat /ps-success
                 expect(run(image, volume, 180_000_000, "--events", ps_events),
                        b"$ ARGV_ENV_ONLY=secret sh /ps-main 'spaced argument'\n"
                        b'ps ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
-            print("POSIX ps snapshot passed with selectors, command names, credentials and process lifetime")
+            print("POSIX ps passed with selectors, original arguments, full format and stable start times")
             limits = b"""
 test "$(ulimit)" = unlimited || exit 1
 ulimit -f 3 || exit 2

@@ -4,11 +4,14 @@ extern crate alloc;
 
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
-use dcpu32_programs::{accounts, io::{diagnostic, number, write_all}, startup::Startup};
+use dcpu32_programs::{
+    accounts, calendar::LocalTime, calendar_format,
+    io::{diagnostic, number, write_all}, startup::Startup,
+};
 use dcpu32_user::{
     allocator::Allocator,
     getpid,
-    process::{arguments, snapshot, snapshot_with_memory, ProcessStatus, ARGUMENT_BYTES, MAX_TASKS},
+    process::{arguments, snapshot, snapshot_with_memory, snapshot_with_start_time, ProcessStatus, ARGUMENT_BYTES, MAX_TASKS},
 };
 
 dcpu32_programs::entry!(run);
@@ -48,20 +51,38 @@ impl Selection {
 #[derive(Clone, Copy)]
 enum Field {
     Pid, Parent, Group, Session, Uid, Euid, RealUser, User, Nice, State, Tty, Elapsed, Cpu, CpuPercent, Command,
-    Gid, Egid, RealGroup, EffectiveGroup, VirtualSize, Arguments,
+    Gid, Egid, RealGroup, EffectiveGroup, VirtualSize, Arguments, StartTime,
 }
 
 #[derive(Clone, Copy)]
 struct Column<'a> {
     field: Field,
     heading: &'a [u8],
+    width: usize,
+}
+
+impl<'a> Column<'a> {
+    const fn new(field: Field, heading: &'a [u8]) -> Self {
+        Self { field, heading, width: heading.len() }
+    }
 }
 
 const DEFAULT: &[Column<'static>] = &[
-    Column { field: Field::Pid, heading: b"PID" },
-    Column { field: Field::Tty, heading: b"TTY" },
-    Column { field: Field::Cpu, heading: b"TIME" },
-    Column { field: Field::Command, heading: b"CMD" },
+    Column::new(Field::Pid, b"PID"),
+    Column::new(Field::Tty, b"TTY"),
+    Column::new(Field::Cpu, b"TIME"),
+    Column::new(Field::Command, b"CMD"),
+];
+
+const FULL: &[Column<'static>] = &[
+    Column { field: Field::User, heading: b"UID", width: 8 },
+    Column { field: Field::Pid, heading: b"PID", width: 10 },
+    Column { field: Field::Parent, heading: b"PPID", width: 10 },
+    Column { field: Field::CpuPercent, heading: b"C", width: 3 },
+    Column { field: Field::StartTime, heading: b"STIME", width: 24 },
+    Column::new(Field::Tty, b"TTY"),
+    Column { field: Field::Cpu, heading: b"TIME", width: 8 },
+    Column::new(Field::Arguments, b"CMD"),
 ];
 
 impl Field {
@@ -105,10 +126,10 @@ fn format_columns<'a>(mut format: &'a [u8], columns: &mut Vec<Column<'a>>) -> Op
         let (field, heading) = Field::select(&format[..end])?;
         let tail = &format[end..];
         if let Some(heading) = tail.strip_prefix(b"=") {
-            columns.push(Column { field, heading });
+            columns.push(Column::new(field, heading));
             break;
         }
-        columns.push(Column { field, heading });
+        columns.push(Column::new(field, heading));
         format = tail;
     }
     (before != columns.len()).then_some(())
@@ -145,6 +166,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands();
     let mut columns = Vec::new();
     let mut selections = Vec::new();
+    let mut full = false;
     while let Some(option) = args.next() {
         if option == b"--" && args.next().is_none() {
             break;
@@ -157,6 +179,7 @@ fn run(start: &Startup<'_>) -> i32 {
                 b'A' | b'e' => selections.push(Selection::All),
                 b'a' => selections.push(Selection::Console),
                 b'd' => selections.push(Selection::NonLeader),
+                b'f' => full = true,
                 b'w' => (), // Default columns already fit within LINE_MAX.
                 b'o' | b'p' | b'g' | b'G' | b'U' | b'u' | b't' => {
                     let tail = &flags[index + 1..];
@@ -173,18 +196,27 @@ fn run(start: &Startup<'_>) -> i32 {
             }
         }
     }
-    let columns = if columns.is_empty() { DEFAULT } else { &columns };
+    let listing = columns.is_empty();
+    let full = full && listing;
+    let columns = if full { FULL } else if listing { DEFAULT } else { &columns };
+    let timezone = if full {
+        start.environment().find_map(|entry| entry.strip_prefix(b"TZ=")).unwrap_or(b"")
+    } else {
+        b""
+    };
     let mut records = [ProcessStatus::EMPTY; MAX_TASKS];
     let result = (|| {
         let count = if columns.iter().any(|column| matches!(column.field, Field::VirtualSize)) {
             snapshot_with_memory(&mut records)?
+        } else if full {
+            snapshot_with_start_time(&mut records)?
         } else {
             snapshot(&mut records)?
         };
         let records = &records[..count];
         let pid = getpid()?;
         let caller = records.iter().find(|row| row.pid == pid).ok_or(dcpu32_user::ESRCH)?;
-        render(records, caller, columns, &selections)
+        render(records, caller, columns, &selections, listing, timezone)
     })();
     match result {
         Ok(found) => i32::from(!found),
@@ -196,16 +228,23 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn usage() -> i32 {
-    diagnostic(b"ps", b"", b"usage: ps [-aAdew] [-p PIDs] [-g SIDs] [-G GIDs] [-U users] [-u users] [-t terminals] [-o format]...");
+    diagnostic(b"ps", b"", b"usage: ps [-aAdefw] [-p PIDs] [-g SIDs] [-G GIDs] [-U users] [-u users] [-t terminals] [-o format]...");
     2
 }
 
-fn render(records: &[ProcessStatus], caller: &ProcessStatus, columns: &[Column<'_>], selections: &[Selection]) -> Result<bool, u32> {
+fn render(
+    records: &[ProcessStatus], caller: &ProcessStatus, columns: &[Column<'_>],
+    selections: &[Selection], listing: bool, timezone: &[u8],
+) -> Result<bool, u32> {
     let mut line = Vec::new();
     if columns.iter().any(|column| !column.heading.is_empty()) {
         for (index, column) in columns.iter().enumerate() {
             if index != 0 { line.push(b' '); }
+            let start = line.len();
             line.extend_from_slice(column.heading);
+            if index + 1 < columns.len() {
+                line.resize(start + column.width, b' ');
+            }
         }
         line.push(b'\n');
         write_all(1, &line)?;
@@ -225,7 +264,7 @@ fn render(records: &[ProcessStatus], caller: &ProcessStatus, columns: &[Column<'
         }
         found = true;
         line.clear();
-        let arguments = if show_arguments {
+        let arguments = if show_arguments && row.state != b'Z' {
             match arguments(row.pid, &mut argv) {
                 Ok(length) => &argv[..length],
                 Err(dcpu32_user::ESRCH) => &[],
@@ -237,9 +276,13 @@ fn render(records: &[ProcessStatus], caller: &ProcessStatus, columns: &[Column<'
         for (index, column) in columns.iter().enumerate() {
             if index != 0 { line.push(b' '); }
             let start = line.len();
-            cell(row, column.field, arguments, &mut line, &mut duration);
-            if index + 1 < columns.len() && line.len() - start < column.heading.len() {
-                line.resize(start + column.heading.len(), b' ');
+            if listing && row.state == b'Z' && matches!(column.field, Field::Command | Field::Arguments) {
+                line.extend_from_slice(b"<defunct>");
+            } else {
+                cell(row, column.field, arguments, timezone, &mut line, &mut duration);
+            }
+            if index + 1 < columns.len() && line.len() - start < column.width {
+                line.resize(start + column.width, b' ');
             }
         }
         line.push(b'\n');
@@ -261,7 +304,10 @@ fn command(row: &ProcessStatus, output: &mut Vec<u8>) {
     }
 }
 
-fn cell(row: &ProcessStatus, field: Field, argv: &[u8], output: &mut Vec<u8>, duration: &mut String) {
+fn cell(
+    row: &ProcessStatus, field: Field, argv: &[u8], timezone: &[u8],
+    output: &mut Vec<u8>, time_text: &mut String,
+) {
     let n = match field {
         Field::Pid => row.pid,
         Field::Parent => row.parent,
@@ -315,17 +361,29 @@ fn cell(row: &ProcessStatus, field: Field, argv: &[u8], output: &mut Vec<u8>, du
             }
             return;
         }
+        Field::StartTime => {
+            let seconds = (row.started_realtime_us.expect("full snapshot start time") / 1_000_000) as i64;
+            let local = LocalTime::new(seconds, timezone).or_else(|| LocalTime::new(seconds, b"UTC0"));
+            if let Some(local) = local {
+                time_text.clear();
+                calendar_format::format(time_text, "%Y-%m-%dT%H:%M:%S%z", &local).unwrap();
+                output.extend_from_slice(time_text.as_bytes());
+            } else {
+                output.push(b'-');
+            }
+            return;
+        }
         Field::Elapsed | Field::Cpu => {
             let seconds = if matches!(field, Field::Elapsed) { row.elapsed_us } else { row.cpu_us } / 1_000_000;
-            duration.clear();
+            time_text.clear();
             let days = seconds / 86_400;
             let hours = seconds / 3_600 % 24;
-            if days != 0 { write!(duration, "{days}-").unwrap(); }
+            if days != 0 { write!(time_text, "{days}-").unwrap(); }
             if matches!(field, Field::Cpu) || hours != 0 || days != 0 {
-                write!(duration, "{hours:02}:").unwrap();
+                write!(time_text, "{hours:02}:").unwrap();
             }
-            write!(duration, "{:02}:{:02}", seconds / 60 % 60, seconds % 60).unwrap();
-            output.extend_from_slice(duration.as_bytes());
+            write!(time_text, "{:02}:{:02}", seconds / 60 % 60, seconds % 60).unwrap();
+            output.extend_from_slice(time_text.as_bytes());
             return;
         }
     };

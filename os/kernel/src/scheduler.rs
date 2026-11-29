@@ -136,6 +136,7 @@ struct Task {
     nice: i8,
     command: CommandName,
     started_us: u64,
+    started_realtime_us: u64,
     interrupted: InterruptedCall,
     vector: VectorGrant,
 }
@@ -159,6 +160,7 @@ impl Task {
         nice: 0,
         command: [0; NAME_BYTES],
         started_us: 0,
+        started_realtime_us: 0,
         interrupted: InterruptedCall::None,
         vector: VectorGrant::EMPTY,
     };
@@ -613,6 +615,7 @@ impl Kernel {
             nice: self.tasks[parent].nice,
             command: self.tasks[parent].command,
             started_us: self.clock_elapsed,
+            started_realtime_us: self.realtime,
             interrupted: InterruptedCall::None,
             vector: VectorGrant::EMPTY,
         };
@@ -1233,6 +1236,39 @@ mod tests {
         run(&mut kernel, grandchild, 0, 0, [0; 4]);
         kernel.read_process_arguments(CLIENT, grandchild_pid, 0x4000, 256, &mut |_| unreachable!());
         assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], 0);
+    }
+
+    #[test]
+    fn process_start_time_survives_clock_steps_and_exec() {
+        use dcpu32_os_abi::{CLOCK_SET_REALTIME_US, process::{ProcessStatus, SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES}};
+
+        let mut kernel = boot();
+        let boot_time = 5u64 << 32;
+        kernel.init_realtime(boot_time);
+        kernel.sample_clock(1234);
+        let (child, pid) = fork(&mut kernel, CLIENT);
+        run(&mut kernel, CLIENT, CLOCK_SET_REALTIME_US, 0, [42, 3, 0, 0]);
+        let fork_time = (3u64 << 32) + 42;
+        let (_, younger) = fork(&mut kernel, CLIENT);
+        run(&mut kernel, child, 1, SERVER_PID, [88; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        exec(&mut kernel, pid, |_| Ok(NEW_IMAGE));
+        run(&mut kernel, SERVER, 3, pid, [0; 4]);
+
+        kernel.snapshot_processes(CLIENT, 0x4000, 3, SNAPSHOT_WITH_START_TIME, &mut |operation| {
+            let BufferOperation::WriteUser { root, address, bytes } = operation else {
+                unreachable!("start-time snapshot must not traverse page tables")
+            };
+            assert_eq!((root, address, bytes.len()), (0x2000, 0x4000, 3 * START_TIME_RECORD_BYTES));
+            for (encoded, (pid, expected_time)) in bytes.chunks_exact(START_TIME_RECORD_BYTES)
+                .zip([(1, boot_time), (pid, boot_time + 1234), (younger, fork_time)])
+            {
+                let row = ProcessStatus::decode_start_time(encoded.try_into().unwrap());
+                assert_eq!((row.pid, row.started_realtime_us, row.virtual_kib), (pid, Some(expected_time), None));
+            }
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [3, START_TIME_RECORD_BYTES as u32, 0, 0]);
     }
 
     #[test]

@@ -7,13 +7,15 @@ pub const READ_ARGUMENTS: u32 = 70;
 pub const ARGUMENT_BYTES: usize = 256;
 pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;
+pub const SNAPSHOT_WITH_START_TIME: u32 = 3;
 pub const NAME_BYTES: usize = 32;
 pub type CommandName = [u8; NAME_BYTES];
 pub const BOOT_NAMES: u32 = BOOT_SERVICES + 4;
 pub const LEGACY_RECORD_BYTES: usize = 48 + NAME_BYTES;
 pub const RECORD_BYTES: usize = LEGACY_RECORD_BYTES + 8;
 pub const MEMORY_RECORD_BYTES: usize = RECORD_BYTES + 4;
-const _: () = assert!(MAX_TASKS * MEMORY_RECORD_BYTES <= IO_BUFFER_MAX);
+pub const START_TIME_RECORD_BYTES: usize = RECORD_BYTES + 8;
+const _: () = assert!(MAX_TASKS * START_TIME_RECORD_BYTES <= IO_BUFFER_MAX);
 
 pub fn command_name(bytes: &[u8]) -> CommandName {
     let length = bytes.iter().take(NAME_BYTES).take_while(|&&byte| byte != 0).count();
@@ -64,14 +66,22 @@ pub struct ProcessStatus {
     pub command: CommandName,
     /// Present only when the snapshot includes memory accounting.
     pub virtual_kib: Option<u32>,
+    /// Unix time at process creation, from the start-time snapshot.
+    pub started_realtime_us: Option<u64>,
 }
 
 impl ProcessStatus {
     pub const EMPTY: Self = Self {
         pid: 0, parent: 0, pgid: 0, sid: 0, uid: 0, euid: 0, gid: 0, egid: 0, nice: 0,
         state: 0, console: false, elapsed_us: 0, cpu_us: 0, command: [0; NAME_BYTES],
-        virtual_kib: None,
+        virtual_kib: None, started_realtime_us: None,
     };
+
+    pub fn encode_start_time(self, output: &mut [u8; START_TIME_RECORD_BYTES]) {
+        let (process, start_time) = output.split_at_mut(RECORD_BYTES);
+        self.encode(process.try_into().unwrap());
+        start_time.copy_from_slice(&self.started_realtime_us.expect("process start time").to_le_bytes());
+    }
 
     pub fn encode_memory(self, output: &mut [u8; MEMORY_RECORD_BYTES]) {
         let (process, memory) = output.split_at_mut(RECORD_BYTES);
@@ -109,7 +119,7 @@ impl ProcessStatus {
             elapsed_us: micros(32), cpu_us: micros(40),
             command: input[48..LEGACY_RECORD_BYTES].try_into().unwrap(),
             gid: word(LEGACY_RECORD_BYTES), egid: word(LEGACY_RECORD_BYTES + 4),
-            virtual_kib: None,
+            virtual_kib: None, started_realtime_us: None,
         }
     }
 
@@ -117,6 +127,14 @@ impl ProcessStatus {
         let (process, memory) = input.split_at(RECORD_BYTES);
         Self {
             virtual_kib: Some(u32::from_le_bytes(memory.try_into().unwrap())),
+            ..Self::decode(process.try_into().unwrap())
+        }
+    }
+
+    pub fn decode_start_time(input: &[u8; START_TIME_RECORD_BYTES]) -> Self {
+        let (process, start_time) = input.split_at(RECORD_BYTES);
+        Self {
+            started_realtime_us: Some(u64::from_le_bytes(start_time.try_into().unwrap())),
             ..Self::decode(process.try_into().unwrap())
         }
     }

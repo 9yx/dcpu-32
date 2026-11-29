@@ -34,6 +34,9 @@ impl Context {
 impl Kernel {
     pub fn init_realtime(&mut self, unix_micros: u64) {
         self.realtime = unix_micros;
+        for task in &mut self.tasks[..self.slot_end] {
+            task.started_realtime_us = unix_micros;
+        }
     }
 
     pub fn sleeping(&self) -> bool {

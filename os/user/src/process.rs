@@ -1,6 +1,11 @@
 //! Process snapshots obtained without walking live task slots one at a time.
 pub use dcpu32_os_abi::{process::ProcessStatus, MAX_TASKS};
 pub use dcpu32_os_abi::process::ARGUMENT_BYTES;
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_os_abi::process::{
+    MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT, SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY,
+    SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES,
+};
 
 /// Read the available prefix of the original argv with NUL separators.
 /// The final argument may be incomplete. The returned length can be zero.
@@ -24,27 +29,24 @@ pub fn arguments(pid: u32, output: &mut [u8]) -> Result<usize, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn snapshot(output: &mut [ProcessStatus]) -> Result<usize, u32> {
-    snapshot_inner(output, false)
+    snapshot_inner(output, SNAPSHOT_WITH_GROUPS, RECORD_BYTES)
 }
 
 /// Include the mapped virtual address space size in each returned record.
 #[cfg(target_arch = "dcpu32")]
 pub fn snapshot_with_memory(output: &mut [ProcessStatus]) -> Result<usize, u32> {
-    snapshot_inner(output, true)
+    snapshot_inner(output, SNAPSHOT_WITH_MEMORY, MEMORY_RECORD_BYTES)
+}
+
+/// Include the calendar timestamp recorded when the process was created.
+#[cfg(target_arch = "dcpu32")]
+pub fn snapshot_with_start_time(output: &mut [ProcessStatus]) -> Result<usize, u32> {
+    snapshot_inner(output, SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES)
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn snapshot_inner(output: &mut [ProcessStatus], memory: bool) -> Result<usize, u32> {
-    use dcpu32_os_abi::process::{
-        MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT, SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY,
-    };
-
-    let (version, stride) = if memory {
-        (SNAPSHOT_WITH_MEMORY, MEMORY_RECORD_BYTES)
-    } else {
-        (SNAPSHOT_WITH_GROUPS, RECORD_BYTES)
-    };
-    let mut bytes = [0; MAX_TASKS * MEMORY_RECORD_BYTES];
+fn snapshot_inner(output: &mut [ProcessStatus], version: u32, stride: usize) -> Result<usize, u32> {
+    let mut bytes = [0; MAX_TASKS * START_TIME_RECORD_BYTES];
     let capacity = output.len().min(MAX_TASKS);
     let reply = crate::transport::invoke(
         SNAPSHOT, bytes.as_mut_ptr() as u32, [capacity as u32, version, 0, 0],
@@ -57,10 +59,10 @@ fn snapshot_inner(output: &mut [ProcessStatus], memory: bool) -> Result<usize, u
         return Err(crate::EIO);
     }
     for (row, encoded) in output[..count].iter_mut().zip(bytes.chunks_exact(stride)) {
-        *row = if memory {
-            ProcessStatus::decode_memory(encoded.try_into().unwrap())
-        } else {
-            ProcessStatus::decode(encoded.try_into().unwrap())
+        *row = match version {
+            SNAPSHOT_WITH_MEMORY => ProcessStatus::decode_memory(encoded.try_into().unwrap()),
+            SNAPSHOT_WITH_START_TIME => ProcessStatus::decode_start_time(encoded.try_into().unwrap()),
+            _ => ProcessStatus::decode(encoded.try_into().unwrap()),
         };
     }
     Ok(count)
