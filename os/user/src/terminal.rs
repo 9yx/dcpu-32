@@ -52,6 +52,10 @@ pub(crate) struct Terminal {
     count: usize,
     received: u32,
     column: usize,
+    software_stopped: bool,
+    application_stopped: bool,
+    pending_echo: [u8; INPUT_BYTES],
+    echo_len: usize,
     signal: Option<i32>,
 }
 
@@ -68,6 +72,10 @@ impl Terminal {
             count: 0,
             received: 0,
             column: 0,
+            software_stopped: false,
+            application_stopped: false,
+            pending_echo: [0; INPUT_BYTES],
+            echo_len: 0,
             signal: None,
         }
     }
@@ -89,6 +97,46 @@ impl Terminal {
             && (self.attrs.c_cc[VINTR] | self.attrs.c_cc[VQUIT] | self.attrs.c_cc[VSUSP]) != 0
     }
 
+    pub(crate) fn monitors_flow(&self) -> bool {
+        self.attrs.c_iflag & IXON != 0
+    }
+
+    pub(crate) fn output_stopped(&self) -> bool {
+        self.application_stopped || self.software_stopped
+    }
+
+    pub(crate) fn output_pending(&self) -> bool {
+        self.echo_len != 0
+    }
+
+    pub(crate) fn discard_output(&mut self) {
+        self.echo_len = 0;
+    }
+
+    pub(crate) fn set_attrs(&mut self, attrs: Termios) {
+        self.attrs = attrs.supported();
+        if !self.monitors_flow() {
+            self.software_stopped = false;
+        }
+    }
+
+    pub(crate) fn flow(&mut self, action: u32, mut put: impl FnMut(u8)) {
+        match action {
+            TCOOFF => self.application_stopped = true,
+            TCOON => {
+                self.application_stopped = false;
+                self.software_stopped = false;
+            }
+            TCIOFF | TCION => {
+                let byte = self.attrs.c_cc[if action == TCIOFF { VSTOP } else { VSTART }];
+                if byte != 0 {
+                    put(byte);
+                }
+            }
+            _ => unreachable!("validated tcflow action"),
+        }
+    }
+
     pub(crate) fn take_signal(&mut self) -> Option<i32> {
         self.signal.take()
     }
@@ -108,9 +156,28 @@ impl Terminal {
         };
         if self.attrs.c_lflag & NOFLSH == 0 {
             self.flush_input();
+            self.discard_output();
         }
         self.signal = Some(signal);
         true
+    }
+
+    fn process_flow(&mut self, byte: u8) -> bool {
+        if !self.monitors_flow() {
+            return false;
+        }
+        if byte != 0 && byte == self.attrs.c_cc[VSTART] {
+            self.software_stopped = false;
+            return true;
+        }
+        if byte != 0 && byte == self.attrs.c_cc[VSTOP] {
+            self.software_stopped = true;
+            return true;
+        }
+        if self.attrs.c_iflag & IXANY != 0 {
+            self.software_stopped = false;
+        }
+        false
     }
 
     /// Drain one hardware FIFO per iteration. Leave bytes after a signal
@@ -119,6 +186,9 @@ impl Terminal {
         for _ in 0..256 {
             let Some(byte) = get()? else { break; };
             let byte = self.strip_input(byte);
+            if self.process_flow(byte) {
+                continue;
+            }
             if self.process_signal(byte) {
                 break;
             }
@@ -141,6 +211,9 @@ impl Terminal {
         }
         while let Some(byte) = get()? {
             let byte = self.strip_input(byte);
+            if self.process_flow(byte) {
+                continue;
+            }
             if self.process_signal(byte) {
                 break;
             }
@@ -259,7 +332,26 @@ impl Terminal {
     }
 
     pub(crate) fn write(&mut self, input: &[u8], put: &mut impl FnMut(u8)) {
-        let flags = self.attrs.c_oflag;
+        if self.output_stopped() {
+            // Only line echoes reach this path while writes are stopped.
+            let count = input.len().min(self.pending_echo.len() - self.echo_len);
+            self.pending_echo[self.echo_len..self.echo_len + count].copy_from_slice(&input[..count]);
+            self.echo_len += count;
+        } else {
+            self.flush_output(put);
+            Self::write_processed(self.attrs.c_oflag, &mut self.column, input, put);
+        }
+    }
+
+    pub(crate) fn flush_output(&mut self, put: &mut impl FnMut(u8)) {
+        if self.output_pending() && !self.output_stopped() {
+            let input = &self.pending_echo[..self.echo_len];
+            Self::write_processed(self.attrs.c_oflag, &mut self.column, input, put);
+            self.echo_len = 0;
+        }
+    }
+
+    fn write_processed(flags: u32, column: &mut usize, input: &[u8], put: &mut impl FnMut(u8)) {
         if flags & OPOST == 0 {
             input.iter().copied().for_each(put);
             return;
@@ -269,35 +361,35 @@ impl Terminal {
                 b'\n' => {
                     if flags & ONLCR != 0 {
                         put(b'\r');
-                        self.column = 0;
+                        *column = 0;
                     }
                     if flags & ONLRET != 0 {
-                        self.column = 0;
+                        *column = 0;
                     }
                     b'\n'
                 }
-                b'\r' if flags & ONOCR != 0 && self.column == 0 => continue,
+                b'\r' if flags & ONOCR != 0 && *column == 0 => continue,
                 b'\r' if flags & OCRNL != 0 => {
                     if flags & ONLRET != 0 {
-                        self.column = 0;
+                        *column = 0;
                     }
                     b'\n'
                 }
                 b'\r' => {
-                    self.column = 0;
+                    *column = 0;
                     b'\r'
                 }
                 b'\t' => {
-                    self.column = (self.column | 7).saturating_add(1);
+                    *column = (*column | 7).saturating_add(1);
                     b'\t'
                 }
                 8 => {
-                    self.column = self.column.saturating_sub(1);
+                    *column = column.saturating_sub(1);
                     8
                 }
                 _ => {
                     if !byte.is_ascii_control() {
-                        self.column = self.column.saturating_add(1);
+                        *column = column.saturating_add(1);
                     }
                     byte
                 }

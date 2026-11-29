@@ -631,6 +631,11 @@ impl Kernel {
         if matches!(frame.regs[EX], CALL_WRITE_BUFFER | CALL_READ_BUFFER | CALL_EXCHANGE_BUFFER) {
             // Retain the address exclusively in the blocked client's frame.
             words[2] = 0;
+        } else if matches!(frame.regs[EX], CALL_READ_VECTOR | CALL_WRITE_VECTOR) {
+            // Expose only the aggregate length and preserve the trap arguments
+            // in case the client retries an untouched call.
+            words[2] = 0;
+            words[3] = self.tasks[caller].vector.total;
         }
         self.tasks[server]
             .frame
@@ -745,8 +750,15 @@ impl Kernel {
         }
         if deferred {
             self.deferred_interrupts &= !(1 << slot);
-            self.tasks[slot].frame.complete(0, SERVER_PID, words);
-            self.tasks[slot].state = State::Ready;
+            let task = &mut self.tasks[slot];
+            if words[0] == RESTART_DEFERRED {
+                // The service deferred before consuming any arguments or data.
+                task.frame.pc = task.frame.pc.wrapping_sub(4);
+                task.interrupted = InterruptedCall::Retried;
+            } else {
+                task.frame.complete(0, SERVER_PID, words);
+            }
+            task.state = State::Ready;
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
             return;
         }

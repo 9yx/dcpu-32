@@ -2,11 +2,13 @@
 #![no_main]
 
 use dcpu32_user::{
-    close, fcntl, pipe, read, readv, tcdrain, tcflush, tcgetattr, tcsetattr, write, writev,
-    poll::{poll, PollFd, POLLIN},
+    close, exit, fcntl, fork, pipe, read, readv, tcdrain, tcflow, tcflush, tcgetattr,
+    tcsetattr, waitpid, write, writev,
+    poll::{poll, PollFd, POLLIN, POLLOUT},
     termios::{
-        Termios, ECHO, ECHOK, ECHONL, ICANON, ICRNL, IGNCR, INLCR, ISTRIP, OCRNL, ONLCR,
-        OPOST, TCIFLUSH, TCIOFLUSH, TCOFLUSH, TCSANOW, VKILL, VMIN, VTIME,
+        Termios, ECHO, ECHOK, ECHONL, ICANON, ICRNL, IGNCR, INLCR, ISTRIP, IXANY, IXON,
+        OCRNL, ONLCR, OPOST, TCIFLUSH, TCIOFF, TCIOFLUSH, TCION, TCOFLUSH, TCOOFF, TCOON,
+        TCSANOW, VKILL, VMIN, VSTART, VSTOP, VTIME,
     },
     time::monotonic_micros,
     EAGAIN, EBADF, EINVAL, ENOTTY, F_SETFL, O_NONBLOCK,
@@ -62,6 +64,7 @@ fn run() -> i32 {
     terminal_queues();
     character_modes();
     echo_modes();
+    flow_modes();
     write(1, b"terminal timing ok\n").unwrap();
     0
 }
@@ -147,5 +150,64 @@ fn echo_modes() {
     write(1, b"kill echo\n").unwrap();
     assert_eq!(read(0, &mut input), Ok(5));
     assert_eq!(&input[..5], b"good\n");
+    tcsetattr(0, TCSANOW, &Termios::INITIAL).unwrap();
+}
+
+fn flow_modes() {
+    let mut attrs = Termios::INITIAL;
+    attrs.c_lflag = 0;
+    attrs.c_iflag = IXON;
+    attrs.c_cc[VSTART] = b'>';
+    attrs.c_cc[VSTOP] = b'<';
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    assert_eq!(tcgetattr(0), Ok(attrs));
+    tcflow(1, TCIOFF).unwrap();
+    tcflow(1, TCION).unwrap();
+    write(1, b"flow input\n").unwrap();
+
+    let mut input = [0; 8];
+    assert_eq!(read(0, &mut input), Ok(1));
+    assert_eq!(input[0], b'a');
+    assert_eq!(poll(&mut [PollFd::new(1, POLLOUT)], 0), Ok(0));
+    fcntl(1, F_SETFL, O_NONBLOCK).unwrap();
+    assert_eq!(write(1, b"blocked"), Err(EAGAIN));
+    assert_eq!(writev(1, &[b"blocked"]), Err(EAGAIN));
+    fcntl(1, F_SETFL, 0).unwrap();
+    tcflow(1, TCION).unwrap();
+    assert_eq!(writev(1, &[b"vector ", b"resumed\n"]), Ok(15));
+    assert_eq!(poll(&mut [PollFd::new(1, POLLOUT)], 0), Ok(1));
+
+    attrs.c_iflag |= IXANY;
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    write(1, b"ixany\n").unwrap();
+    assert_eq!(read(0, &mut input), Ok(1));
+    assert_eq!(input[0], b'b');
+    write(1, b"ixany resumed\n").unwrap();
+
+    attrs.c_lflag = ICANON | ECHO;
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    write(1, b"held echo\n").unwrap();
+    tcflow(1, TCOOFF).unwrap();
+    assert_eq!(read(0, &mut input), Ok(5));
+    assert_eq!(&input[..5], b"echo\n");
+    assert_eq!(poll(&mut [PollFd::new(1, POLLOUT)], 0), Ok(0));
+
+    let (reader, writer) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(reader).unwrap();
+        tcdrain(1).unwrap();
+        write(writer, b"d").unwrap();
+        exit(0);
+    }
+    close(writer).unwrap();
+    assert_eq!(poll(&mut [PollFd::new(reader, POLLIN)], 30), Ok(0));
+    tcflush(1, TCOFLUSH).unwrap();
+    assert_eq!(read(reader, &mut input), Ok(1));
+    assert_eq!(input[0], b'd');
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(reader).unwrap();
+
+    tcflow(1, TCOON).unwrap();
     tcsetattr(0, TCSANOW, &Termios::INITIAL).unwrap();
 }

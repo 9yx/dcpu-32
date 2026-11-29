@@ -1,6 +1,6 @@
 //! Cursor and ownership checks for scatter/gather IPC windows.
 
-use super::{BufferCopy, Kernel, B, EFAULT, EINVAL, EX, SERVER};
+use super::{BufferCopy, Kernel, EFAULT, EINVAL, EX, SERVER};
 use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, IO_VECTOR_MAX};
 
 #[derive(Clone, Copy)]
@@ -32,7 +32,7 @@ pub enum BufferOperation<'a> {
 pub(super) struct VectorGrant {
     spans: [VectorSpan; IO_VECTOR_MAX],
     len: usize,
-    total: u32,
+    pub(super) total: u32,
     offset: u32,
 }
 
@@ -71,11 +71,7 @@ impl Kernel {
         }) {
             return self.tasks[caller].error(EFAULT);
         }
-        let task = &mut self.tasks[caller];
-        task.vector = grant;
-        // Publish the aggregate length. Addresses remain private to IPC.
-        task.frame.regs[B + 2] = 0;
-        task.frame.regs[B + 3] = grant.total;
+        self.tasks[caller].vector = grant;
         self.call(SERVER, caller);
     }
 

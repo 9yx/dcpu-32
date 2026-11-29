@@ -120,7 +120,7 @@ pub use client::{
     fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, futimens, getcwd, getegid, geteuid, getgid,
     getgroups, getpid, getuid, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, mkfifo, mkfifoat, open, open_mode,
     openat, pipe, pipe2, pread, pwrite, read, read_dir, readlink, readlinkat, realpath, rename, renameat, rmdir, setegid,
-    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcdrain, tcflush, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, umask, unlink, utimensat,
+    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcdrain, tcflow, tcflush, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, umask, unlink, utimensat,
     unlinkat, write, fdatasync, fsync,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.

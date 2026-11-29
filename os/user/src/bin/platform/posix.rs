@@ -87,12 +87,17 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
         if !server.take_terminal_signal().is_none_or(terminal_signal) {
             return 1;
         }
-        let monitor = server.monitors_terminal_signals();
+        let monitor = server.monitors_terminal_input();
         while server.waits_for_terminal() {
             let get_unbuffered = || if monitor { Ok(None) } else { get() };
             let Some((caller, words)) = server.next_terminal_reply(put, get_unbuffered) else {
                 break;
             };
+            if !reply_to_client(caller, words) {
+                return 1;
+            }
+        }
+        while let Some((caller, words)) = server.next_terminal_output_reply(put) {
             if !reply_to_client(caller, words) {
                 return 1;
             }

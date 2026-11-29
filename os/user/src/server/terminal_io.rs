@@ -15,6 +15,12 @@ enum Delivery {
     Vector,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum OutputWait {
+    Write,
+    Drain,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +133,29 @@ mod tests {
     }
 
     #[test]
+    fn a_drain_waits_for_echo_without_copying_an_attribute_grant() {
+        use crate::protocol::TCFLOW;
+        use crate::termios::{TCOFLUSH, TCOOFF, TCOON, TCSADRAIN};
+
+        let mut server = Server::new().with_input_copy(|_, _| panic!("grant must survive drain"));
+        let unopened = |_| panic!("output must remain stopped");
+        assert_eq!(server.dispatch(1, [TCFLOW, 1, TCOOFF, 0], unopened, |_| Ok(None)), [0; 4]);
+        let mut input = b"a\n".iter().copied();
+        assert_eq!(
+            server.dispatch(1, [READ | 2 << 16, 0, 0, 0], unopened, |_| Ok(input.next())),
+            read_reply(2, *b"a\n\0\0\0\0\0\0"),
+        );
+        let change = [TCSETATTR_BUFFER | TCSADRAIN << 16, 0, 0, Termios::WIRE_LEN as u32];
+        assert_eq!(server.request(1, change, unopened, |_| Ok(None)), None);
+        assert!(server.has_interruptible_wait(1));
+        assert_eq!(server.next_terminal_output_reply(unopened), None);
+        assert_eq!(server.dispatch(3, [TCFLUSH, 1, TCOFLUSH, 0], unopened, |_| Ok(None)), [0; 4]);
+        assert_eq!(server.next_terminal_output_reply(unopened), Some((1, [RESTART_DEFERRED, 0, 0, 0])));
+        assert_eq!(server.dispatch(3, [TCFLOW, 1, TCOON, 0], unopened, |_| Ok(None)), [0; 4]);
+        assert_eq!(server.next_terminal_output_reply(unopened), None);
+    }
+
+    #[test]
     fn failed_bulk_copy_leaves_raw_bytes_for_the_next_read() {
         const EFAULT: u32 = 14;
         let mut scratch = [0; 32];
@@ -211,6 +240,28 @@ impl TerminalRead {
 }
 
 impl<D: BlockDevice> Server<'_, D> {
+    pub fn next_terminal_output_reply(
+        &mut self, mut put: impl FnMut(u8),
+    ) -> Option<(u32, Message)> {
+        self.terminal.flush_output(&mut put);
+        let mut ready = 0;
+        if !self.terminal.output_stopped() {
+            ready |= self.terminal_writers;
+        }
+        if !self.terminal.output_pending() {
+            ready |= self.terminal_drainers;
+        }
+        if ready == 0 {
+            return None;
+        }
+        let slot = ready.trailing_zeros() as usize;
+        let bit = 1 << slot;
+        self.terminal_writers &= !bit;
+        self.terminal_drainers &= !bit;
+        // None of the deferred request's arguments or grant have been consumed.
+        Some((self.processes[slot].pid, [RESTART_DEFERRED, 0, 0, 0]))
+    }
+
     pub(super) fn begin_terminal_read(
         &mut self, slot: usize, request: Message, nonblocking: bool,
         put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,

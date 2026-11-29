@@ -371,6 +371,14 @@ _start:
     LI A, 1
     CALL tcdrain
     BNE A, ZERO, fail
+    LI A, 1
+    SET B, ZERO ; TCOOFF
+    CALL tcflow
+    BNE A, ZERO, fail
+    LI A, 1
+    LI B, 1 ; TCOON
+    CALL tcflow
+    BNE A, ZERO, fail
     SET A, ZERO
     LI B, 1 ; TCOFLUSH preserves input already received
     CALL tcflush

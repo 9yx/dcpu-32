@@ -8,6 +8,8 @@ typedef unsigned char cc_t;
 #define IGNCR 2U
 #define INLCR 4U
 #define ISTRIP 8U
+#define IXON 16U
+#define IXANY 32U
 
 #define OPOST 1U
 #define ONLCR 2U
@@ -32,6 +34,11 @@ typedef unsigned char cc_t;
 #define TCOFLUSH 1
 #define TCIOFLUSH 2
 
+#define TCOOFF 0
+#define TCOON 1
+#define TCIOFF 2
+#define TCION 3
+
 #define VEOF 0
 #define VERASE 1
 #define VKILL 2
@@ -41,7 +48,9 @@ typedef unsigned char cc_t;
 #define VINTR 6
 #define VSUSP 7
 #define VQUIT 8
-#define NCCS 9
+#define VSTART 9
+#define VSTOP 10
+#define NCCS 11
 
 struct termios {
     tcflag_t c_iflag;
@@ -58,6 +67,7 @@ int tcgetattr(int fd, struct termios *attrs);
 int tcsetattr(int fd, int action, const struct termios *attrs);
 int tcflush(int fd, int queue_selector);
 int tcdrain(int fd);
+int tcflow(int fd, int action);
 #ifdef __cplusplus
 }
 #endif

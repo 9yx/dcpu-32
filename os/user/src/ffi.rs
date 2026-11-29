@@ -1416,6 +1416,11 @@ pub extern "C" fn tcdrain(fd: c_int) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn tcflow(fd: c_int, action: c_int) -> c_int {
+    status_result(crate::tcflow(fd, action as u32))
+}
+
+#[no_mangle]
 pub extern "C" fn fork() -> c_int {
     crate::fork().unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }

@@ -56,6 +56,18 @@ for image in images:
                 send(process, b"bad/good\r")
                 expect(process, b"bad/\r\n")
                 expect(process, b"good\r\n")
+                expect(process, b"<>flow input\n")
+                send(process, b"<a")
+                assert select.select([process.stdout], [], [], 6)[0]
+                assert process.stdout.read(1) == b">"
+                assert not select.select([process.stdout], [], [], 0.03)[0]
+                send(process, b">")
+                expect(process, b"vector resumed\n")
+                expect(process, b"ixany\n")
+                send(process, b"<b")
+                expect(process, b"ixany resumed\n")
+                expect(process, b"held echo\n")
+                send(process, b"echo\n")
                 expect(process, b"terminal timing ok\n")
                 expect(process, b"console: stopped\n")
                 assert process.wait(timeout=6) == 0
@@ -65,4 +77,4 @@ for image in images:
                 _, diagnostics = process.communicate()
                 print(diagnostics.decode(errors="replace"), file=sys.stderr)
                 raise
-print("POSIX terminal timing, queue controls, character mappings and echo passed")
+print("POSIX terminal timing, queue controls, mappings, echo and flow control passed")

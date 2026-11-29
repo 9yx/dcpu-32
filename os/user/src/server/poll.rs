@@ -134,6 +134,7 @@ impl<D: BlockDevice> Server<'_, D> {
         let process = &self.processes[slot];
         let deadline = process.poll.deadline;
         let select = process.poll.select;
+        let terminal_write = if self.terminal.output_stopped() { 0 } else { POLLOUT };
         let extras = if select { 0 } else { ALWAYS_EVENTS };
         let mut output = [0; OPEN_MAX * 2];
         let mut ready = 0;
@@ -147,7 +148,7 @@ impl<D: BlockDevice> Server<'_, D> {
                         Some(fifo) => self.files.pipes.get(fifo.queue).fifo_events(fifo.end),
                         None => READ_EVENTS | POLLOUT | if select { POLLPRI } else { 0 },
                     },
-                    Ok(OpenFile::Console(_, End::Write)) => POLLOUT | if select { READ_EVENTS } else { 0 },
+                    Ok(OpenFile::Console(_, End::Write)) => terminal_write | if select { READ_EVENTS } else { 0 },
                     Ok(OpenFile::Console(_, End::Read)) if select => {
                         POLLOUT | if terminal_events & POLLERR != 0 { READ_EVENTS } else { terminal_events }
                     }

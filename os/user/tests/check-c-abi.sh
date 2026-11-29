@@ -266,6 +266,9 @@ int configure_terminal(struct termios *attrs) {
     attrs->c_oflag = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
     attrs->c_lflag |= ECHOK | ECHONL;
     attrs->c_cc[VQUIT] = 0x1c;
+    attrs->c_iflag |= IXON | IXANY;
+    attrs->c_cc[VSTART] = 0x11;
+    attrs->c_cc[VSTOP] = 0x13;
     return tcsetattr(STDIN_FILENO, TCSANOW, attrs);
 }
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");
@@ -413,6 +416,7 @@ int check(void) {
            tcgetattr(STDIN_FILENO, &attrs) == 0 && attrs.c_cc[VSUSP] == 0x1a && tcsetattr(STDIN_FILENO, TCSANOW, &attrs) == 0 &&
            tcflush(STDIN_FILENO, TCIFLUSH) == 0 && tcflush(STDOUT_FILENO, TCOFLUSH) == 0 &&
            tcflush(STDIN_FILENO, TCIOFLUSH) == 0 && tcdrain(STDOUT_FILENO) == 0 &&
+           tcflow(STDOUT_FILENO, TCOOFF) == 0 && tcflow(STDOUT_FILENO, TCOON) == 0 &&
            read(STDIN_FILENO, 0, 0) == 0 && getpid() > 0 &&
            dup2(fd, STDERR_FILENO) == STDERR_FILENO &&
            close(fd) == 0 && write(STDERR_FILENO, "x", 1) == 1 && errno != EBADF;
