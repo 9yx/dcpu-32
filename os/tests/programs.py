@@ -274,6 +274,39 @@ exit $?
                    b"$ cat /tmp/path\n/\n$ wc -l /sample\n1 /sample\n$ exit\n")
         shell_images = [image for image in (args.shell_image, args.shell_9p_image) if image]
         if shell_images:
+            nice_script = b"""
+test "$(nice check-cwd --nice-value)" = 10 || exit 1
+test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2
+test "$(nice -n999999999999999999999999999 check-cwd --nice-value)" = 19 || exit 3
+test "$(nice -n -999999999999999999999999999 check-cwd --nice-value)" = -20 || exit 4
+test "$(PATH=/tools /bin/nice -n +3 check-cwd --nice-value)" = 3 || exit 5
+observed=$(check-cwd --unprivileged-nice) && test "$observed" = 4 || exit 6
+test "$(check-cwd --nice-value)" = 0 || exit 7
+VALUE=kept nice sh -c 'test "$VALUE" = kept || exit 38; exit 37'
+test "$?" -eq 37 || exit 8
+nice missing >/tmp/nice-diagnostics 2>&1
+test "$?" -eq 127 || exit 9
+nice /not-executable >/tmp/nice-diagnostics 2>&1
+test "$?" -eq 126 || exit 10
+nice -n 99999999999999999999999999x sh -c 'exit 0' >/tmp/nice-diagnostics 2>&1
+test "$?" -eq 2 || exit 11
+cat /nice-success
+"""
+            nice_programs = {
+                "bin/nice": (args.bins / "nice").read_bytes(),
+                "bin/check-cwd": programs["tools/check-cwd"],
+                **{name: programs[name] for name in ("bin/sh", "bin/cat", "bin/test", "tools/check-cwd")},
+            }
+            disk(volume, nice_programs, {
+                "nice-script": nice_script, "nice-success": b"nice ok\n", "not-executable": b"exit 0\n",
+            })
+            commands = b"sh /nice-script\ncheck-cwd --arguments \"$?\"\nexit\n"
+            nice_events = temp / "nice.events"
+            nice_events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            for image in shell_images:
+                expect(run(image, volume, 130_000_000, "--events", nice_events),
+                       b'$ sh /nice-script\nnice ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
+            print("POSIX nice passed with inherited priority, denied changes, PATH and exit status")
             limits = b"""
 test "$(ulimit)" = unlimited || exit 1
 ulimit -f 3 || exit 2

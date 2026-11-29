@@ -8,6 +8,23 @@ dcpu32_programs::entry!(run);
 
 fn run(start: &Startup<'_>) -> i32 {
     let option = start.operands().next();
+    if option == Some(b"--nice-value") {
+        use dcpu32_user::resource::{getpriority, PRIO_PROCESS};
+
+        let value = getpriority(PRIO_PROCESS, 0).unwrap();
+        if value < 0 {
+            write_all(1, b"-").unwrap();
+        }
+        write_all(1, number(u64::from(value.unsigned_abs()), &mut [0; 20])).unwrap();
+        write_all(1, b"\n").unwrap();
+        return 0;
+    }
+    if option == Some(b"--unprivileged-nice") {
+        dcpu32_user::resource::nice(4).unwrap();
+        dcpu32_user::setuid(1000).unwrap();
+        let _ = execve(b"/bin/nice", &[b"nice", b"-n", b"-7", b"/bin/check-cwd", b"--nice-value"], &[]);
+        return 126;
+    }
     if option == Some(b"--unprivileged-date") {
         dcpu32_user::setuid(1000).unwrap();
         execve(b"/bin/date", &[b"date", b"-u", b"010100002000"], &[]).unwrap();

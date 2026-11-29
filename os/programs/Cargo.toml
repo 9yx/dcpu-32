@@ -41,6 +41,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "nice"
+test = false
+bench = false
+
+[[bin]]
 name = "chmod"
 test = false
 bench = false
