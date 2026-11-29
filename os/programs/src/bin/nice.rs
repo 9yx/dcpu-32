@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_programs::{io::diagnostic, startup::Startup};
-use dcpu32_user::{execvp_iter, resource::{nice, NZERO}, ENOENT, ENOTDIR, EPERM};
+use dcpu32_programs::{io::diagnostic, priority::parse_increment, startup::Startup};
+use dcpu32_user::{execvp_iter, resource::nice, ENOENT, ENOTDIR, EPERM};
 
 dcpu32_programs::entry!(run);
 
@@ -53,20 +53,4 @@ fn run(start: &Startup<'_>) -> i32 {
             126
         }
     }
-}
-
-fn parse_increment(argument: &[u8]) -> Option<i32> {
-    let (sign, digits) = match argument.split_first()? {
-        (b'-', rest) => (-1, rest),
-        (b'+', rest) => (1, rest),
-        _ => (1, argument),
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    // An increment of this magnitude already spans the entire nice range.
-    let magnitude = digits.iter().try_fold(0, |value, &digit| {
-        digit.is_ascii_digit().then(|| (value * 10 + i32::from(digit - b'0')).min(2 * NZERO))
-    })?;
-    Some(sign * magnitude)
 }

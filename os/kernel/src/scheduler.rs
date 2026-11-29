@@ -1031,7 +1031,7 @@ impl Kernel {
             (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if !self.is_service(caller) => {
                 self.process_call(op, frame.regs[A], frame.regs[B]);
             }
-            (dcpu32_os_abi::PRIO_GET | dcpu32_os_abi::PRIO_SET | dcpu32_os_abi::NICE_ADJUST, caller)
+            (dcpu32_os_abi::PRIO_GET..=dcpu32_os_abi::PRIO_ADJUST, caller)
                 if !self.is_service(caller) =>
             {
                 match self.priority_call(frame.regs[EX], frame.regs[A] as i32, frame.regs[B], frame.regs[C] as i32) {
@@ -1917,6 +1917,34 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 9);
         run(&mut kernel, CLIENT, PRIO_GET, PRIO_USER as u32, [0; 4]);
         assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 0);
+    }
+
+    #[test]
+    fn renice_uses_saved_ownership_and_each_targets_own_priority() {
+        use dcpu32_os_abi::{PRIO_ADJUST, PRIO_GET, PRIO_PGRP, PRIO_PROCESS, PRIO_USER};
+
+        let mut kernel = boot_four();
+        kernel.tasks[CLIENT].user_ids = UserIds { real: 1000, effective: 2000, saved: 3000 };
+        kernel.tasks[2].user_ids = UserIds { real: 4000, effective: 4000, saved: 3000 };
+        kernel.tasks[3].user_ids = UserIds { real: 5000, effective: 2000, saved: 5000 };
+        kernel.tasks[2].nice = 8;
+        let other = kernel.tasks[3].pid;
+        for (which, id) in [(PRIO_PGRP, 1), (PRIO_PROCESS, other)] {
+            run(&mut kernel, CLIENT, PRIO_ADJUST, which as u32, [id, 3, 0, 0]);
+            assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
+            assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EPERM);
+            assert_eq!((kernel.tasks[CLIENT].nice, kernel.tasks[2].nice, kernel.tasks[3].nice), (0, 8, 0));
+        }
+        run(&mut kernel, CLIENT, PRIO_ADJUST, PRIO_USER as u32, [3000, 3, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], 0);
+        assert_eq!((kernel.tasks[CLIENT].nice, kernel.tasks[2].nice, kernel.tasks[3].nice), (3, 11, 0));
+        run(&mut kernel, CLIENT, PRIO_ADJUST, PRIO_USER as u32, [3000, u32::MAX, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 13); // EACCES
+        assert_eq!((kernel.tasks[CLIENT].nice, kernel.tasks[2].nice), (3, 11));
+        run(&mut kernel, CLIENT, PRIO_ADJUST, PRIO_USER as u32, [0, 2, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], ESRCH);
+        run(&mut kernel, CLIENT, PRIO_GET, PRIO_USER as u32, [3000, 0, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], ESRCH);
     }
 
     #[test]

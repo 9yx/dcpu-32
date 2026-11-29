@@ -5,7 +5,7 @@ mod functions;
 mod exec;
 mod evaluate;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
-use super::{accounts, directory, pathname};
+use super::{directory, pathname};
 use super::foreground::{self, Launch, Terminal};
 use super::jobs::{Job, Jobs, PipelineStatus};
 use super::parameters::{Expansion, Positionals};
@@ -244,7 +244,11 @@ impl Shell<'_> {
             pipefail: self.pipefail, checking: false,
             variables,
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
-            user_home: Some(if evaluate { accounts::home } else { |_, _| Err(Error::Parameter) }),
+            user_home: Some(if evaluate {
+                |login, path| crate::accounts::home(login, path).map_err(|_| Error::Limit)
+            } else {
+                |_, _| Err(Error::Parameter)
+            }),
             capture: if evaluate { Some(self.jobs) } else { None }, capture_status: None,
             command_depth: self.command_depth, here,
             source_depth: self.source_depth,

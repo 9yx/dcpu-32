@@ -6,6 +6,58 @@ use dcpu32_user::{chdir, execve, exit, fork, mkdir, read, rmdir, waitpid, ENOENT
 
 dcpu32_programs::entry!(run);
 
+fn check_renice() {
+    use dcpu32_user::resource::{getpriority, nice, PRIO_PROCESS};
+    use dcpu32_user::{close, getpgrp, pipe, setpgid, setuid, write};
+
+    fn run_renice(args: &[&[u8]], unprivileged: bool) -> i32 {
+        let pid = fork().unwrap();
+        if pid == 0 {
+            if unprivileged {
+                dcpu32_user::setuid(1001).unwrap();
+            }
+            let _ = execve(b"/bin/renice", args, &[]);
+            exit(126);
+        }
+        waitpid(pid, 0).unwrap().1
+    }
+
+    setpgid(0, 0).unwrap();
+    let mut group_digits = [0; 20];
+    let group = number(getpgrp().unwrap() as u64, &mut group_digits);
+    let (ready, announce) = pipe().unwrap();
+    let (hold, release) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(ready).unwrap();
+        close(release).unwrap();
+        setuid(1000).unwrap();
+        assert_eq!(nice(8), Ok(8));
+        assert_eq!(write(announce, b"x"), Ok(1));
+        close(announce).unwrap();
+        assert_eq!(read(hold, &mut [0]), Ok(0));
+        exit(0);
+    }
+    close(hold).unwrap();
+    close(announce).unwrap();
+    assert_eq!(read(ready, &mut [0]), Ok(1));
+    close(ready).unwrap();
+    let mut child_digits = [0; 20];
+    let child_id = number(child as u64, &mut child_digits);
+    assert_eq!(getpriority(PRIO_PROCESS, child as u32), Ok(8));
+    assert_eq!(run_renice(&[b"renice", b"-g", b"-n", b"3", group], false), 0);
+    assert_eq!(getpriority(PRIO_PROCESS, 0), Ok(3));
+    assert_eq!(getpriority(PRIO_PROCESS, child as u32), Ok(11));
+    assert_eq!(run_renice(&[b"renice", b"-n", b"-2", child_id], false), 0);
+    assert_eq!(getpriority(PRIO_PROCESS, child as u32), Ok(9));
+    assert_eq!(run_renice(&[b"renice", b"-u", b"-n4", b"operator", b"1000"], false), 0);
+    assert_eq!(getpriority(PRIO_PROCESS, child as u32), Ok(17));
+    assert_eq!(run_renice(&[b"renice", b"-p", b"-n", b"1", child_id], true), 1 << 8);
+    assert_eq!(getpriority(PRIO_PROCESS, child as u32), Ok(17));
+    close(release).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+}
+
 fn run(start: &Startup<'_>) -> i32 {
     let option = start.operands().next();
     if option == Some(b"--nice-value") {
@@ -24,6 +76,10 @@ fn run(start: &Startup<'_>) -> i32 {
         dcpu32_user::setuid(1000).unwrap();
         let _ = execve(b"/bin/nice", &[b"nice", b"-n", b"-7", b"/bin/check-cwd", b"--nice-value"], &[]);
         return 126;
+    }
+    if option == Some(b"--renice-check") {
+        check_renice();
+        return 0;
     }
     if option == Some(b"--unprivileged-date") {
         dcpu32_user::setuid(1000).unwrap();

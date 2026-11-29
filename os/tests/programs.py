@@ -307,6 +307,31 @@ cat /nice-success
                 expect(run(image, volume, 130_000_000, "--events", nice_events),
                        b'$ sh /nice-script\nnice ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
             print("POSIX nice passed with inherited priority, denied changes, PATH and exit status")
+            renice_script = b"""
+check-cwd --renice-check 2>/tmp/renice-diagnostics || exit 1
+renice -p -n 1 999999 2>/tmp/renice-diagnostics
+test "$?" -eq 1 || exit 2
+renice -u -n 1 no-such-user 2>/tmp/renice-diagnostics
+test "$?" -eq 1 || exit 3
+renice -n -xyz 1 2>/tmp/renice-diagnostics
+test "$?" -eq 2 || exit 4
+cat /renice-success
+"""
+            renice_programs = {
+                "bin/renice": (args.bins / "renice").read_bytes(),
+                **{name: nice_programs[name] for name in ("bin/sh", "bin/cat", "bin/test", "bin/check-cwd")},
+            }
+            disk(volume, renice_programs, {
+                "renice-script": renice_script, "renice-success": b"renice ok\n",
+                "etc/passwd": b"operator:x:1000:1000::/home/operator:/bin/sh\n",
+            }, directories=("etc",))
+            commands = b"sh /renice-script\ncheck-cwd --arguments \"$?\"\nexit\n"
+            renice_events = temp / "renice.events"
+            renice_events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            for image in shell_images:
+                expect(run(image, volume, 130_000_000, "--events", renice_events),
+                       b'$ sh /renice-script\nrenice ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
+            print("POSIX renice passed with per-process increments, groups, users and denied changes")
             limits = b"""
 test "$(ulimit)" = unlimited || exit 1
 ulimit -f 3 || exit 2

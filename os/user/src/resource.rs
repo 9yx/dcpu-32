@@ -115,6 +115,13 @@ pub fn nice(increment: i32) -> Result<i32, u32> {
     priority(dcpu32_os_abi::NICE_ADJUST, 0, increment as u32, 0)
 }
 
+/// Apply an increment to each process matching an explicit ID.
+/// With PRIO_USER, match the saved set-user-ID.
+#[cfg(target_arch = "dcpu32")]
+pub fn adjust_priority(which: i32, who: u32, increment: i32) -> Result<(), u32> {
+    priority(dcpu32_os_abi::PRIO_ADJUST, which, who, increment).map(|_| ())
+}
+
 #[cfg(target_arch = "dcpu32")]
 fn priority(op: u32, which: i32, who: u32, nice: i32) -> Result<i32, u32> {
     let reply = crate::transport::invoke(op, which as u32, [who, nice as u32, 0, 0]);

@@ -127,6 +127,9 @@ pub const AS_LIMIT_SET: u32 = 63;
 pub const PRIO_GET: u32 = 64;
 pub const PRIO_SET: u32 = 65;
 pub const NICE_ADJUST: u32 = 66;
+/// Adjust each selected process's own nice value by C. B is an explicit ID.
+/// PRIO_USER selects by saved set-user-ID for this operation.
+pub const PRIO_ADJUST: u32 = 67;
 pub const PRIO_PROCESS: i32 = 0;
 pub const PRIO_PGRP: i32 = 1;
 pub const PRIO_USER: i32 = 2;

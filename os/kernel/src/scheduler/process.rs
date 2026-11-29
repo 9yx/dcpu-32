@@ -7,7 +7,7 @@ use dcpu32_os_abi::signal::{
     SIGCONT, SIGHUP, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU,
 };
 use dcpu32_os_abi::{
-    GETPGID, GETPPID, GETSID, MAX_TASKS, NICE_ADJUST, NZERO, PRIO_GET, PRIO_PGRP,
+    GETPGID, GETPPID, GETSID, MAX_TASKS, NICE_ADJUST, NZERO, PRIO_ADJUST, PRIO_GET, PRIO_PGRP,
     PRIO_PROCESS, PRIO_USER, P_ALL, P_PGID, P_PID, SETPGID, SETSID,
     WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
 };
@@ -122,25 +122,32 @@ impl Kernel {
             return Ok(i32::from(*nice));
         }
         let current = &self.tasks[self.current];
+        let relative = op == PRIO_ADJUST;
         let (target, key): (u32, fn(&Task) -> u32) = match which {
             PRIO_PROCESS if id <= i32::MAX as u32 => (current.pid, |task| task.pid),
             PRIO_PGRP if id <= i32::MAX as u32 => (current.membership.group, |task| task.membership.group),
+            PRIO_USER if relative && id != u32::MAX => (caller.saved, |task| task.user_ids.saved),
             PRIO_USER if id != u32::MAX => (caller.effective, |task| task.user_ids.effective),
             _ => return Err(EINVAL),
         };
-        let id = if id == 0 { target } else { id };
+        let id = if !relative && id == 0 { target } else { id };
+        let caller_owner = if relative { caller.saved } else { caller.effective };
+        let requested = |nice| {
+            let value = if relative { i32::from(nice).saturating_add(value) } else { value };
+            value.clamp(-NZERO, NZERO - 1) as i8
+        };
         let mut matches = 0u32;
         let mut lowest = NZERO as i8;
-        let requested = value.clamp(-NZERO, NZERO - 1) as i8;
         for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
             if self.is_service(slot) || !task.alive() || key(task) != id {
                 continue;
             }
             if op != PRIO_GET && caller.effective != 0 {
-                if ![caller.real, caller.effective].contains(&task.user_ids.effective) {
+                let owner = if relative { task.user_ids.saved } else { task.user_ids.effective };
+                if ![caller.real, caller_owner].contains(&owner) {
                     return Err(EPERM);
                 }
-                if requested < task.nice {
+                if requested(task.nice) < task.nice {
                     return Err(EACCES);
                 }
             }
@@ -157,7 +164,7 @@ impl Kernel {
         while matches != 0 {
             let slot = matches.trailing_zeros() as usize;
             matches &= matches - 1;
-            self.tasks[slot].nice = requested;
+            self.tasks[slot].nice = requested(self.tasks[slot].nice);
         }
         Ok(0)
     }
