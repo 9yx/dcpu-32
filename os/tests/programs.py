@@ -274,6 +274,33 @@ exit $?
                    b"$ cat /tmp/path\n/\n$ wc -l /sample\n1 /sample\n$ exit\n")
         shell_images = [image for image in (args.shell_image, args.shell_9p_image) if image]
         if shell_images:
+            limits = b"""
+test "$(ulimit)" = unlimited || exit 1
+ulimit -f 3 || exit 2
+test "$(ulimit -H -f)" = 3 || exit 3
+ulimit -S -f 1 || exit 4
+ulimit -S -f unlimited 2>/tmp/limit-error && exit 5
+ulimit -S -f 8388608 2>/tmp/limit-error && exit 6
+ulimit -H -f 0 2>/tmp/limit-error && exit 7
+test "$(ulimit -H)" = 3 || exit 8
+test "$(ulimit --)" = 1 || exit 9
+(ulimit -Sf 2 && sh -c 'test "$(ulimit)" = 2') || exit 10
+ulimit -S -f 2 | :
+test "$(ulimit)" = 1 || exit 11
+ulimit -S -n 12 || exit 12
+test "$(ulimit -n)" = 12 || exit 13
+test "$(ulimit -H -n)" = 32 || exit 14
+ulimit -t 120 || exit 15
+test "$(ulimit -a)" = 'file size (512-byte blocks) (-f) 1
+open files (-n) 12
+CPU time (seconds) (-t) 120' || exit 16
+cat /limit-input >/tmp/limit-output
+test "$?" -eq 151 || exit 17
+test "$(wc -c </tmp/limit-output)" = 512 || exit 18
+test "$(ulimit -t)" = 120 || exit 19
+test "$(ulimit -H -t)" = 120 || exit 20
+cat /limit-success
+"""
             predicates = b"""
 test -- && pwd
 [ ! = ! ] && pwd
@@ -1163,6 +1190,8 @@ test "$?" -eq 1 && pwd
 exit 0
 """
             disk(volume, programs, files | {"predicates": predicates, "branches": branches,
+                                            "limits": limits, "limit-input": b"x" * 513,
+                                            "limit-success": b"ulimit ok\n",
                                             "loops": loops, "patterns": patterns, "parameters": parameters,
                                             "parameter-stdin": stdin_script, "variables": variables, "substring": substring, "defaults": defaults,
                                             "pipeline-status": pipeline_status,
@@ -1202,6 +1231,12 @@ exit 0
                                                      ("touch-dangling", "/tmp/dangling-touch-target")),
                  private=b"secret")
             events = temp / "uart.events"
+            commands = b"sh /limits\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            for image in shell_images:
+                expect(run(image, volume, 60_000_000, "--events", events),
+                       b"$ sh /limits\nulimit ok\n$ exit\n")
+            print("POSIX ulimit passed with soft and hard limits, shell inheritance and file growth")
             commands = b"sh /predicates\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             expected = (b"$ sh /predicates\n" + b"/\n" * 13 + b"[: invalid expression\n/\n"

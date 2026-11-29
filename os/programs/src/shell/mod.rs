@@ -26,6 +26,8 @@ mod read_fields;
 mod redirection;
 #[cfg(target_arch = "dcpu32")]
 mod run;
+#[cfg(target_arch = "dcpu32")]
+mod ulimit;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod umask;
 #[cfg(target_arch = "dcpu32")]
