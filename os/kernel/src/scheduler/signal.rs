@@ -395,13 +395,28 @@ impl Signals {
     }
 
     fn restore(&mut self) -> Result<Context, u32> {
-        self.depth = self.depth.checked_sub(1).ok_or(EINVAL)?;
-        if self.alt_depth > self.depth {
+        let depth = self.depth.checked_sub(1).ok_or(EINVAL)?;
+        let saved = self.frames[depth];
+        self.jump_to(depth, Some(saved.mask))?;
+        Ok(saved.context)
+    }
+
+    pub(super) fn jump_state(&self) -> [u32; 4] {
+        [self.depth as u32, self.mask, 0, 0]
+    }
+
+    pub(super) fn jump_to(&mut self, depth: usize, mask: Option<u32>) -> Result<(), u32> {
+        if depth > self.depth {
+            return Err(EINVAL);
+        }
+        self.depth = depth;
+        if self.alt_depth > depth {
             self.alt_depth = 0;
         }
-        let saved = self.frames[self.depth];
-        self.replace_mask(saved.mask);
-        Ok(saved.context)
+        if let Some(mask) = mask {
+            self.replace_mask(mask);
+        }
+        Ok(())
     }
 
     fn on_alt_stack(&self, sp: u32) -> bool {

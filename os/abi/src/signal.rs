@@ -20,6 +20,11 @@ pub const SIGALTSTACK: u32 = 48;
 pub const SIGWAIT_INFO: u32 = 49;
 /// A=target PID, B=signal number, C=the raw ILP32 union sigval word.
 pub const SIGQUEUE: u32 = 50;
+/// Returns the current signal-handler depth in B and mask in C.
+pub const JUMP_STATE: u32 = 57;
+/// A points to the read-only jump buffer. B is the setjmp return value.
+pub const JUMP_RESTORE: u32 = 58;
+pub const JUMP_WORDS: usize = 11;
 /// Kernel event at endpoint zero, with the PID in B and this selector in C.
 pub const EVENT_INTERRUPT: u32 = 1;
 /// Private retry result for effect-free IPC, never a POSIX errno.

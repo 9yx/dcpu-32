@@ -85,6 +85,7 @@ impl ForkMemory {
         let ram = Ram { base: 0, limit: self.limit };
         match operation {
             BufferOperation::Copy(request) => unsafe { self.copy_to_caller_in(0, request) },
+            BufferOperation::ReadUser { root, address, output } => ram.copy_user(root, address, output),
             BufferOperation::Describe { root, address, spans } => {
                 if address == 0 {
                     return Err(EFAULT);

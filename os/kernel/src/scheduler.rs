@@ -27,6 +27,7 @@ use accounting::{CpuTimes, SystemCharge};
 use vectors::VectorGrant;
 use process::{ChildStatus, Membership, WaitTarget};
 use signal::{InterruptedCall, SignalWait, Signals, UserIds};
+use dcpu32_os_abi::signal::{JUMP_RESTORE, JUMP_STATE, JUMP_WORDS};
 use timers::Timers;
 
 #[cfg(test)]
@@ -992,6 +993,13 @@ impl Kernel {
             (SIGWAIT, caller) if !self.is_service(caller) => {
                 self.wait_for_pending_signal(caller, frame.regs[A], false, Ok(None));
             }
+            (JUMP_STATE, caller) if !self.is_service(caller) => {
+                let task = &mut self.tasks[caller];
+                task.frame.complete(0, 0, task.signals.jump_state());
+            }
+            (JUMP_RESTORE, caller) if !self.is_service(caller) => {
+                self.restore_jump(caller, frame.regs[A], frame.regs[B], transfer);
+            }
             (SIGWAIT_INFO, caller) if !self.is_service(caller) => {
                 let [lo, hi, mode, _] = frame.payload();
                 let timeout = match mode {
@@ -1009,6 +1017,35 @@ impl Kernel {
             }
             _ => self.tasks[self.current].fail(),
         }
+    }
+
+    fn restore_jump(
+        &mut self, caller: usize, address: u32, value: u32,
+        mut transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+    ) {
+        let task = &mut self.tasks[caller];
+        if address == 0 {
+            return task.error(EFAULT);
+        }
+        let mut bytes = [0; JUMP_WORDS * 4];
+        if let Err(errno) = transfer(BufferOperation::ReadUser {
+            root: task.frame.root, address, output: &mut bytes,
+        }) {
+            return task.error(errno);
+        }
+        let [i, j, r8, r9, r10, tp, pc, sp, depth, mask, restore_mask] =
+            core::array::from_fn(|word| u32::from_le_bytes(bytes[word * 4..word * 4 + 4].try_into().unwrap()));
+        if pc & 3 != 0 || sp & 15 != 0 {
+            return task.error(EINVAL);
+        }
+        if let Err(errno) = task.signals.jump_to(depth as usize, (restore_mask != 0).then_some(mask)) {
+            return task.error(errno);
+        }
+        task.frame.regs[6..=10].copy_from_slice(&[i, j, r8, r9, r10]);
+        task.frame.regs[13..=SP].copy_from_slice(&[tp, pc, sp]);
+        task.frame.regs[EX] = 0;
+        task.frame.regs[A] = if value == 0 { 1 } else { value };
+        task.frame.pc = pc;
     }
 }
 #[cfg(test)]

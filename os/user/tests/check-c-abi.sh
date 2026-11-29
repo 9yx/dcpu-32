@@ -25,6 +25,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <fcntl.h>
 #include <grp.h>
 #include <signal.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <spawn.h>
@@ -38,6 +39,10 @@ trap 'rm -rf "$tmp"' EXIT
 #include <sys/times.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
+_Static_assert(sizeof(jmp_buf) == 44 && sizeof(sigjmp_buf) == 44, "jump ABI");
+void check_jump(sigjmp_buf state) {
+    if (sigsetjmp(state, 1) == 0) siglongjmp(state, 1);
+}
 _Static_assert(sizeof(clock_t) == 4 && sizeof(struct tms) == 16 &&
                __builtin_offsetof(struct tms, tms_cstime) == 12, "process times ABI");
 clock_t check_process_times(struct tms *buffer) { return times(buffer); }
@@ -389,6 +394,11 @@ printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
 grep -q 'Halted ' "$tmp/status"
 
 LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/jump.s" -o "$tmp/jump.o"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/jump" \
+    "$tmp/jump.o" "$out/$target/release/examples/libdcpu32c.a"
+
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
     "$root/os/user/tests/crt-main.s" -o "$tmp/main.o"
 mkdir "$tmp/bin"
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/bin/crt-test" \
@@ -410,6 +420,10 @@ for server in posix-server posix-server-9p; do
     if [ "$server" = posix-server-9p ]; then
         set -- --archive "$bins/archive-server"
     fi
+    "$out/release/os-image" "$bins/microkernel" "$tmp/jump" "$bins/$server" "$tmp/jump.bin" "$@"
+    "$emulator" run "$tmp/jump.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+    printf 'jump ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$tmp/bin/crt-test" "$bins/$server" \
         "$tmp/crt.bin" "$@"
     "$emulator" run "$tmp/crt.bin" 18000000 --ram-mib 16 \
