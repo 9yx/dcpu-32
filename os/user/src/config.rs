@@ -1,5 +1,5 @@
 //! System limits for the guest ABI.
-use dcpu32_os_abi::{signal::SIGNALS, vm::PAGE_SIZE, ARG_MAX, CHILD_MAX, CLK_TCK, IO_VECTOR_MAX};
+use dcpu32_os_abi::{signal::{SIGNALS, SIGQUEUE_MAX, SIGRTMAX, SIGRTMIN}, vm::PAGE_SIZE, ARG_MAX, CHILD_MAX, CLK_TCK, IO_VECTOR_MAX};
 
 use crate::{descriptors::OPEN_MAX, pathname::SYMLOOP_MAX, EINVAL, NGROUPS_MAX};
 
@@ -21,7 +21,9 @@ pub const SC_NSIG: i32 = 49;
 pub const SC_OPEN_MAX: i32 = 50;
 pub const SC_PAGESIZE: i32 = 51;
 pub const SC_PAGE_SIZE: i32 = SC_PAGESIZE;
+pub const SC_RTSIG_MAX: i32 = 59;
 pub const SC_SAVED_IDS: i32 = 60;
+pub const SC_SIGQUEUE_MAX: i32 = 66;
 pub const SC_STREAM_MAX: i32 = 71;
 pub const SC_SYMLOOP_MAX: i32 = 72;
 pub const SC_THREADS: i32 = 89;
@@ -43,6 +45,8 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_NSIG => SIGNALS + 1,
         SC_OPEN_MAX => OPEN_MAX,
         SC_PAGESIZE => PAGE_SIZE as usize,
+        SC_RTSIG_MAX => (SIGRTMAX - SIGRTMIN + 1) as usize,
+        SC_SIGQUEUE_MAX => SIGQUEUE_MAX,
         SC_STREAM_MAX => STREAM_MAX,
         SC_SYMLOOP_MAX => SYMLOOP_MAX,
         1..=SC_XOPEN_VERSION => return Ok(None),
@@ -72,7 +76,9 @@ mod tests {
             ("NSIG", SC_NSIG),
             ("OPEN_MAX", SC_OPEN_MAX),
             ("PAGESIZE", SC_PAGESIZE),
+            ("RTSIG_MAX", SC_RTSIG_MAX),
             ("SAVED_IDS", SC_SAVED_IDS),
+            ("SIGQUEUE_MAX", SC_SIGQUEUE_MAX),
             ("STREAM_MAX", SC_STREAM_MAX),
             ("SYMLOOP_MAX", SC_SYMLOOP_MAX),
             ("THREADS", SC_THREADS),

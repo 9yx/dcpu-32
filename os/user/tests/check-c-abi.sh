@@ -270,6 +270,12 @@ int check_alt_stack(void *memory) {
 int check_signal_info(const sigset_t *set, siginfo_t *info, const struct timespec *limit) {
     return limit ? sigtimedwait(set, info, limit) : sigwaitinfo(set, info);
 }
+_Static_assert(SIGRTMAX - SIGRTMIN + 1 == RTSIG_MAX && SIGQUEUE_MAX >= _POSIX_SIGQUEUE_MAX,
+               "queued signal limits");
+int check_sigqueue(pid_t pid, void *address) {
+    union sigval value = { .sival_ptr = address };
+    return sigqueue(pid, SIGRTMIN, value);
+}
 static void context_handler(int number, siginfo_t *info, void *arg) {
     ucontext_t *context = arg;
     volatile unsigned int saved_pc = context->uc_mcontext.pc;

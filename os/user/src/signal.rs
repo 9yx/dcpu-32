@@ -4,7 +4,8 @@ use dcpu32_os_abi::signal::{KILL, SIGNAL_MASK, SIGACTION, SIGMASK, SIGPENDING};
 pub use dcpu32_os_abi::signal::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED,
     BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, ILL_PRVOPC, SEGV_ACCERR, SEGV_MAPERR,
-    MINSIGSTKSZ, SA_ONSTACK, SA_SIGINFO, SIGSTKSZ, SI_KERNEL, SI_USER, SS_DISABLE, SS_ONSTACK,
+    MINSIGSTKSZ, SA_ONSTACK, SA_SIGINFO, SIGQUEUE_MAX, SIGRTMAX, SIGRTMIN, SIGSTKSZ, SI_KERNEL,
+    SI_QUEUE, SI_USER, SS_DISABLE, SS_ONSTACK,
     signal_bit, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIGABRT, SIGALRM, SIGBUS, SIGFPE, SIGHUP,
     SIGCHLD, SIGCONT, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2,
     SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
@@ -192,14 +193,23 @@ fn wait_info(set: SigSet, duration: u64, mode: u32) -> Result<SigInfo, u32> {
     if reply.status != 0 {
         return Err(number);
     }
+    let code = code as i32;
+    let detail = reply.endpoint as i32;
     Ok(SigInfo {
         si_signo: number as i32,
-        si_code: code as i32,
+        si_code: code,
         si_pid: pid as i32,
         si_uid: uid,
-        si_status: reply.endpoint as i32,
+        si_status: if code == SI_QUEUE { 0 } else { detail },
+        si_value: SigValue { sival_int: if code == SI_QUEUE { detail } else { 0 } },
         ..SigInfo::EMPTY
     })
+}
+
+/// Queue a signal to one process with the raw 32-bit value.
+/// Signal zero checks permissions without adding an event.
+pub fn sigqueue(pid: i32, signal: i32, value: u32) -> Result<(), u32> {
+    trap(dcpu32_os_abi::signal::SIGQUEUE, pid as u32, [signal as u32, value, 0, 0]).map(|_| ())
 }
 
 /// Signal a process or process group. Signal zero checks access.

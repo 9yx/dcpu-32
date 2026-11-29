@@ -5,7 +5,7 @@ use core::ptr;
 use dcpu32_os_abi::vm;
 use dcpu32_os_abi::signal::{
     CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, RESTART_DEFERRED, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
-    SIGALTSTACK, SIGPENDING, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIGWAIT_INFO,
+    SIGALTSTACK, SIGPENDING, SIGQUEUE, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIGWAIT_INFO,
 };
 use dcpu32_os_abi::{
     task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
@@ -281,28 +281,23 @@ impl Kernel {
     }
 
     pub fn start(&mut self, entries: &[BootTask], archive: bool) {
-        *self = Self::new();
+        // Cold boot already has the initial state in the kernel image.
+        if self.slot_end != 0 {
+            *self = Self::new();
+        }
         self.archive = archive;
         self.slot_end = entries.len();
         for (slot, (task, &[root, pc, sp])) in self.tasks.iter_mut().zip(entries).enumerate() {
-            *task = Task {
-                frame: Context {
-                    pc,
-                    root,
-                    ..Context::EMPTY
-                },
-                state: State::Ready,
-                pid: slot as u32 + 1,
-                parent: 0,
-                membership: Membership::new(if slot == SERVER || (archive && slot == ARCHIVE_SLOT) {
-                    slot as u32 + 1
-                } else {
-                    1
-                }),
-                executed: false,
-                ..Task::EMPTY
-            };
+            task.frame.pc = pc;
+            task.frame.root = root;
             task.frame.regs[SP] = sp;
+            task.state = State::Ready;
+            task.pid = slot as u32 + 1;
+            task.membership = Membership::new(if slot == SERVER || (archive && slot == ARCHIVE_SLOT) {
+                slot as u32 + 1
+            } else {
+                1
+            });
         }
     }
 
@@ -996,7 +991,7 @@ impl Kernel {
                 self.wait_for_pending_signal(caller, frame.regs[A], true, timeout);
             }
             (KILL, caller) if !self.is_service(caller) => self.kill(frame.regs[A] as i32, frame.regs[B] as i32),
-            (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGRAISE | SIGRETURN | SIGALTSTACK), caller)
+            (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGQUEUE | SIGRAISE | SIGRETURN | SIGALTSTACK), caller)
                 if !self.is_service(caller) =>
             {
                 self.signal_call(op, frame.regs[A], frame.payload());

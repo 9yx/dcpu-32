@@ -65,6 +65,8 @@ typedef struct ucontext {
 #define SIGTSTP 19
 #define SIGTTIN 20
 #define SIGTTOU 21
+#define SIGRTMIN 25
+#define SIGRTMAX 32
 
 #define CLD_EXITED 1
 #define CLD_KILLED 2
@@ -73,6 +75,7 @@ typedef struct ucontext {
 #define CLD_STOPPED 5
 #define CLD_CONTINUED 6
 #define SI_USER 0
+#define SI_QUEUE (-1)
 #define SI_KERNEL 128
 #define ILL_ILLOPC 1
 #define ILL_PRVOPC 5
@@ -109,6 +112,7 @@ struct sigaction {
 };
 
 int kill(pid_t pid, int signal);
+int sigqueue(pid_t pid, int signal, union sigval value);
 int raise(int signal);
 void (*signal(int number, void (*handler)(int)))(int);
 int sigaction(int signal, const struct sigaction *action, struct sigaction *previous);

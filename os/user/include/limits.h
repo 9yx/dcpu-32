@@ -32,6 +32,10 @@
 #define CHILD_MAX 25
 #define ARG_MAX 5128
 #define _POSIX_PATH_MAX 256
+#define _POSIX_RTSIG_MAX 8
+#define _POSIX_SIGQUEUE_MAX 32
+#define RTSIG_MAX 8
+#define SIGQUEUE_MAX 32
 #define _XOPEN_PATH_MAX 1024
 #define PATH_MAX 1024
 #define SSIZE_MAX __PTRDIFF_MAX__

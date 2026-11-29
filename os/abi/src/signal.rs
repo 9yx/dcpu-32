@@ -16,8 +16,10 @@ pub const SIGWAIT: u32 = 38;
 /// A selects query (0) or update (1). B/C/X are base, size and flags in both directions.
 pub const SIGALTSTACK: u32 = 48;
 /// A=set, B/C=relative microseconds, X=0 indefinite, 1 timed or 2 invalid duration.
-/// On success B/C/X/Y contain the signal, code, PID and real UID. A contains the child status.
+/// Reply B/C/X/Y carry signal, code, PID and real UID, A the child status or SI_QUEUE value.
 pub const SIGWAIT_INFO: u32 = 49;
+/// A=target PID, B=signal number, C=the raw ILP32 union sigval word.
+pub const SIGQUEUE: u32 = 50;
 /// Kernel event at endpoint zero, with the PID in B and this selector in C.
 pub const EVENT_INTERRUPT: u32 = 1;
 /// Private retry result for effect-free IPC, never a POSIX errno.
@@ -44,6 +46,9 @@ pub const SIGCHLD: i32 = 18;
 pub const SIGTSTP: i32 = 19;
 pub const SIGTTIN: i32 = 20;
 pub const SIGTTOU: i32 = 21;
+pub const SIGRTMIN: i32 = 25;
+pub const SIGRTMAX: i32 = 32;
+pub const SIGQUEUE_MAX: usize = 32;
 
 pub const CLD_EXITED: u32 = 1;
 pub const CLD_KILLED: u32 = 2;
@@ -53,6 +58,7 @@ pub const CLD_STOPPED: u32 = 5;
 pub const CLD_CONTINUED: u32 = 6;
 
 pub const SI_USER: i32 = 0;
+pub const SI_QUEUE: i32 = -1;
 pub const SI_KERNEL: i32 = 128;
 pub const ILL_ILLOPC: i32 = 1;
 pub const ILL_PRVOPC: i32 = 5;
@@ -81,10 +87,14 @@ pub const SIGSTKSZ: u32 = 8192;
 pub const SIGINFO_BYTES: u32 = 32;
 pub const UCONTEXT_BYTES: u32 = 88;
 
-pub const SIGNALS: usize = SIGTTOU as usize;
-pub const SIGNAL_MASK: u32 = (1 << SIGNALS) - 1;
+pub const SIGNALS: usize = SIGRTMAX as usize;
+pub const SIGNAL_MASK: u32 = ((1 << SIGTTOU) - 1) | (u32::MAX << (SIGRTMIN - 1));
 pub const BLOCKABLE_SIGNALS: u32 = SIGNAL_MASK & !((1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1)));
 
 pub const fn signal_bit(signal: i32) -> Option<u32> {
-    if signal >= SIGHUP && signal <= SIGNALS as i32 { Some(1 << (signal - 1)) } else { None }
+    if signal >= SIGHUP && signal <= SIGRTMAX {
+        let bit = 1 << (signal - 1);
+        if SIGNAL_MASK & bit != 0 { return Some(bit); }
+    }
+    None
 }

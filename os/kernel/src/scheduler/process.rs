@@ -109,7 +109,7 @@ pub(super) fn listed(task: &Task) -> bool {
 }
 
 impl Kernel {
-    fn process_slot(&self, pid: u32) -> Option<usize> {
+    pub(super) fn process_slot(&self, pid: u32) -> Option<usize> {
         task_slot(pid).filter(|&slot| {
             !self.is_service(slot) && self.tasks[slot].pid == pid && listed(&self.tasks[slot])
         })

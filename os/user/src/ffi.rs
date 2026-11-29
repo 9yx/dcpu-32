@@ -583,6 +583,12 @@ pub extern "C" fn raise(number: c_int) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn sigqueue(pid: c_int, number: c_int, value: crate::signal::SigValue) -> c_int {
+    // Both ILP32 union alternatives occupy the same 32-bit word.
+    status_result(crate::signal::sigqueue(pid, number, unsafe { value.sival_int } as u32))
+}
+
+#[no_mangle]
 pub extern "C" fn signal(number: c_int, handler: usize) -> usize {
     let action = crate::signal::SigAction { handler, mask: 0, flags: crate::signal::SA_RESTART };
     crate::signal::sigaction(number, Some(action))

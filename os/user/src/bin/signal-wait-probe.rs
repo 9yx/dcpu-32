@@ -15,6 +15,7 @@ const EINVAL: u32 = 22;
 static HANDLER_MASK: AtomicU32 = AtomicU32::new(u32::MAX);
 static OTHER_SIGNAL: AtomicU32 = AtomicU32::new(0);
 static INFO: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+static QUEUED_HANDLERS: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn note_other_signal(number: i32) {
     OTHER_SIGNAL.store(number as u32, Relaxed);
@@ -135,6 +136,76 @@ fn check_timed_signal_wait() {
     assert_eq!(sigtimedwait(first, zero).err(), Some(EAGAIN));
 }
 
+unsafe extern "C" fn queued_handler(number: i32, info: *mut dcpu32_user::signal::SigInfo, _: *mut dcpu32_user::signal::UContext) {
+    let info = unsafe { &*info };
+    assert_eq!(number, dcpu32_user::signal::SIGRTMIN);
+    assert_eq!(info.si_code, dcpu32_user::signal::SI_QUEUE);
+    assert_eq!(info.si_pid, getpid().unwrap() as i32);
+    let position = QUEUED_HANDLERS.fetch_add(1, Relaxed);
+    assert_eq!(unsafe { info.si_value.sival_int }, 100i32 + position as i32);
+}
+
+fn check_queued_signals() {
+    use dcpu32_user::signal::{sigqueue, sigtimedwait, sigwaitinfo, SigValue, SIGQUEUE_MAX, SIGRTMAX, SIGRTMIN, SI_QUEUE};
+    use dcpu32_user::{ffi, EAGAIN, ESRCH};
+
+    let pid = getpid().unwrap() as i32;
+    let low = signal_bit(SIGRTMIN).unwrap();
+    let high = signal_bit(SIGRTMAX).unwrap();
+    sigprocmask(SIG_SETMASK, Some(low | high)).unwrap();
+    assert_eq!(sigqueue(pid, 0, 88), Ok(()));
+    assert_eq!(sigqueue(-pid, SIGRTMIN, 88), Err(ESRCH));
+    let pointer = core::ptr::addr_of!(QUEUED_HANDLERS) as *mut core::ffi::c_void;
+    assert_eq!(ffi::sigqueue(pid, SIGRTMAX, SigValue { sival_ptr: pointer }), 0);
+    sigqueue(pid, SIGRTMIN, 0xffff_fffe).unwrap();
+    sigqueue(pid, SIGRTMIN, 3).unwrap();
+    kill(pid, SIGRTMIN).unwrap();
+    for expected in [-2, 3] {
+        let info = sigwaitinfo(low | high).unwrap();
+        assert_eq!((info.si_signo, info.si_code, info.si_pid, info.si_uid, info.si_status),
+            (SIGRTMIN, SI_QUEUE, pid, 0, 0));
+        assert_eq!(unsafe { info.si_value.sival_int }, expected);
+    }
+    let info = sigwaitinfo(low | high).unwrap();
+    assert_eq!(info.si_signo, SIGRTMAX);
+    assert_eq!(unsafe { info.si_value.sival_ptr }, pointer);
+
+    for value in 0..SIGQUEUE_MAX {
+        sigqueue(pid, SIGRTMAX, value as u32).unwrap();
+    }
+    assert_eq!(sigqueue(pid, SIGRTMAX, 99), Err(EAGAIN));
+    assert_eq!(sigpending(), Ok(high));
+    for value in 0..SIGQUEUE_MAX {
+        let info = sigtimedwait(high, Timespec::new(0, 0)).unwrap();
+        assert_eq!(unsafe { info.si_value.sival_int }, value as i32);
+    }
+    assert_eq!(sigpending(), Ok(0));
+    sigqueue(pid, SIGRTMAX, 99).unwrap();
+    sigaction(SIGRTMAX, Some(SigAction::IGNORE)).unwrap();
+    assert_eq!(sigpending(), Ok(0));
+    sigaction(SIGRTMAX, Some(SigAction::DEFAULT)).unwrap();
+
+    sigqueue(pid, SIGRTMIN, 41).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(sigpending(), Ok(0));
+        sigqueue(pid, SIGRTMIN, 42).unwrap();
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(sigwait(low), Ok(SIGRTMIN));
+    let info = sigwaitinfo(low).unwrap();
+    assert_eq!(info.si_pid, child);
+    assert_eq!(unsafe { info.si_value.sival_int }, 42);
+
+    sigaction(SIGRTMIN, Some(SigAction::with_info(queued_handler, 0, 0))).unwrap();
+    sigqueue(pid, SIGRTMIN, 100).unwrap();
+    sigqueue(pid, SIGRTMIN, 101).unwrap();
+    sigprocmask(SIG_SETMASK, Some(0)).unwrap();
+    assert_eq!(QUEUED_HANDLERS.load(Relaxed), 2);
+    assert_eq!(sigpending(), Ok(0));
+}
+
 fn run() -> i32 {
     let first = signal_bit(SIGUSR1).unwrap();
     let second = signal_bit(SIGUSR2).unwrap();
@@ -208,6 +279,7 @@ fn run() -> i32 {
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
     check_siginfo();
     check_timed_signal_wait();
+    check_queued_signals();
     write(1, b"signal wait ok\n").unwrap();
     0
 }

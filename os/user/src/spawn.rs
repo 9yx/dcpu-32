@@ -233,11 +233,12 @@ fn prepare_child(attrs: Attributes, mask: SigSet, actions: Option<&FileActions>)
     }
 
     for signal in 1..=SIGNALS as i32 {
+        let Some(bit) = signal_bit(signal) else { continue; };
         if signal == SIGKILL || signal == SIGSTOP {
             continue;
         }
         let reset = attrs.flags & POSIX_SPAWN_SETSIGDEF != 0
-            && attrs.signal_default & signal_bit(signal).unwrap_or(0) != 0;
+            && attrs.signal_default & bit != 0;
         let current = sigaction(signal, None)?;
         if reset || (!current.is_default() && !current.is_ignored()) {
             sigaction(signal, Some(SigAction::DEFAULT))?;
