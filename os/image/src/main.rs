@@ -9,7 +9,7 @@ use dcpu32_application::boot::{populate, BootMemory, Region};
 use dcpu32_os_abi::vm;
 use dcpu32_os_abi::{
     BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_SERVICES, BOOT_TASKS,
-    BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT,
+    BOOT_TASK_COUNT, MAX_BOOT_TASKS, SERVER_SLOT,
 };
 use std::{env, fs, process::ExitCode};
 
@@ -40,8 +40,8 @@ fn build_with_clients(
     extra_clients: &[Vec<u8>],
 ) -> Result<Vec<u8>, String> {
     let count = extra_clients.len() + 2 + usize::from(archive.is_some());
-    if count > MAX_TASKS {
-        return Err(format!("image supports at most {MAX_TASKS} boot tasks"));
+    if count > MAX_BOOT_TASKS {
+        return Err(format!("image supports at most {MAX_BOOT_TASKS} boot tasks"));
     }
     let kernel = layout(kernel).map_err(|e| format!("kernel: {e}"))?;
     let client = layout(client).map_err(|e| format!("client: {e}"))?;
@@ -123,8 +123,8 @@ fn run() -> Result<(), String> {
         [flag] if flag == "--archive" => return Err("--archive requires an ELF path".into()),
         clients => (None, clients),
     };
-    if additional.len() + 2 + usize::from(archive.is_some()) > MAX_TASKS {
-        return Err(format!("image supports at most {MAX_TASKS} boot tasks"));
+    if additional.len() + 2 + usize::from(archive.is_some()) > MAX_BOOT_TASKS {
+        return Err(format!("image supports at most {MAX_BOOT_TASKS} boot tasks"));
     }
     let additional = additional.iter().map(read).collect::<Result<Vec<_>, _>>()?;
     let image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, archive.as_deref(), &additional)?;

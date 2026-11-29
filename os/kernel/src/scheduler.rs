@@ -169,8 +169,6 @@ impl Task {
 /// Image bytes and argument vectors are located in the server's address space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecRequest {
-    pub old_root: u32,
-    pub slot: usize,
     pub server_root: u32,
     pub image: u32,
     pub image_len: u32,
@@ -198,7 +196,6 @@ pub struct BufferCopy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmRequest {
     pub root: u32,
-    pub slot: usize,
     pub operation: u32,
     pub address: u32,
     pub length: u32,
@@ -213,6 +210,7 @@ enum Prepared {
 
 pub struct Kernel {
     tasks: [Task; MAX_TASKS],
+    slot_end: usize,
     current: usize,
     pending: [usize; MAX_TASKS],
     pending_count: usize,
@@ -235,12 +233,15 @@ pub struct Kernel {
     reply_owner: [Option<usize>; MAX_TASKS],
     archive: bool,
     prepared: Option<Prepared>,
+    retired: [u32; MAX_TASKS + 1],
+    retired_count: usize,
 }
 
 impl Kernel {
     pub const fn new() -> Self {
         Self {
             tasks: [Task::EMPTY; MAX_TASKS],
+            slot_end: 0,
             current: 0,
             pending: [0; MAX_TASKS],
             pending_count: 0,
@@ -260,12 +261,15 @@ impl Kernel {
             reply_owner: [None; MAX_TASKS],
             archive: false,
             prepared: None,
+            retired: [0; MAX_TASKS + 1],
+            retired_count: 0,
         }
     }
 
     pub fn start(&mut self, entries: &[BootTask], archive: bool) {
         *self = Self::new();
         self.archive = archive;
+        self.slot_end = entries.len();
         for (slot, (task, &[root, pc, sp])) in self.tasks.iter_mut().zip(entries).enumerate() {
             *task = Task {
                 frame: Context {
@@ -330,12 +334,9 @@ impl Kernel {
     }
 
     fn rotate(&mut self) {
-        for step in 1..=MAX_TASKS {
-            let slot = (self.current + step) % MAX_TASKS;
-            if self.tasks[slot].runnable() {
-                self.current = slot;
-                break;
-            }
+        let after = self.current + 1..self.slot_end;
+        if let Some(slot) = after.chain(0..=self.current).find(|&slot| self.tasks[slot].runnable()) {
+            self.current = slot;
         }
     }
 
@@ -377,6 +378,27 @@ impl Kernel {
         }
     }
 
+    fn retire(&mut self, root: u32) {
+        if root != 0 {
+            self.retired[self.retired_count] = root;
+            self.retired_count += 1;
+        }
+    }
+
+    fn retire_task(&mut self, slot: usize) {
+        let root = core::mem::take(&mut self.tasks[slot].frame.root);
+        self.retire(root);
+    }
+
+    /// The trap adapter drains these after selection. A prepared image
+    /// can be retired in addition to one root per task.
+    pub fn release_retired(&mut self, mut release: impl FnMut(u32)) {
+        let count = core::mem::take(&mut self.retired_count);
+        for &root in &self.retired[..count] {
+            release(root);
+        }
+    }
+
     fn terminate(&mut self, status: u32) {
         let dead = self.current;
         self.alarming &= !(1 << dead);
@@ -397,11 +419,17 @@ impl Kernel {
                 }
             }
         }
+        self.retire_task(dead);
         self.record_child_exit(dead, status);
 
         if dead == SERVER || self.reply_owner[SERVER] == Some(dead) {
-            if let Some(Prepared::Fork(slot)) = self.prepared.take() {
-                self.tasks[slot].release();
+            match self.prepared.take() {
+                Some(Prepared::Fork(slot)) => {
+                    self.retire_task(slot);
+                    self.tasks[slot].release();
+                }
+                Some(Prepared::Exec(image)) => self.retire(image.root),
+                None => {}
             }
         }
         if dead == SERVER {
@@ -466,14 +494,12 @@ impl Kernel {
     }
 
     fn exec_caller(&mut self, mut load: impl FnMut(ExecRequest) -> Result<ExecImage, u32>) {
-        let Some(slot) = self.transaction_owner() else {
+        if self.transaction_owner().is_none() {
             return;
-        };
+        }
         let server = &self.tasks[SERVER].frame;
         let [image, image_len, args, args_len] = server.payload();
         let request = ExecRequest {
-            old_root: self.tasks[slot].frame.root,
-            slot,
             server_root: server.root,
             image,
             image_len,
@@ -493,6 +519,14 @@ impl Kernel {
         let Some(parent) = self.transaction_owner() else {
             return;
         };
+        let uid = self.tasks[parent].user_ids.real;
+        let processes = self.tasks.iter().enumerate().filter(|(slot, task)| {
+            !self.is_service(*slot) && task.state != State::Dead && task.user_ids.real == uid
+        }).count();
+        if processes >= dcpu32_os_abi::CHILD_MAX {
+            self.tasks[SERVER].error(EAGAIN);
+            return;
+        }
         // Init and boot services retain their reserved slots.
         let free = self.tasks.iter().enumerate().skip(2).find(|(slot, task)| {
             !self.is_service(*slot) && task.state == State::Dead
@@ -531,6 +565,7 @@ impl Kernel {
             interrupted: InterruptedCall::None,
             vector: VectorGrant::EMPTY,
         };
+        self.slot_end = self.slot_end.max(slot + 1);
         self.prepared = Some(Prepared::Fork(slot));
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
     }
@@ -674,6 +709,7 @@ impl Kernel {
                 if words[0] == 0 && words[1] == self.tasks[child].pid {
                     self.tasks[child].state = State::Ready;
                 } else {
+                    self.retire_task(child);
                     self.tasks[child].release();
                     if words[0] == 0 {
                         words = [EINVAL, 0, 0, 0];
@@ -682,6 +718,7 @@ impl Kernel {
                 self.tasks[slot].frame.complete(0, SERVER_PID, words);
             }
             Some(Prepared::Exec(image)) if words[0] == 0 => {
+                self.retire_task(slot);
                 let mut frame = Context {
                     pc: image.pc,
                     root: image.root,
@@ -692,6 +729,10 @@ impl Kernel {
                 self.tasks[slot].frame = frame;
                 self.tasks[slot].executed = true;
                 self.tasks[slot].signals.exec();
+            }
+            Some(Prepared::Exec(image)) => {
+                self.retire(image.root);
+                self.tasks[slot].frame.complete(0, SERVER_PID, words);
             }
             _ => self.tasks[slot].frame.complete(0, self.tasks[server].pid, words),
         }
@@ -833,7 +874,7 @@ impl Kernel {
             (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT), slot) => {
                 let [length, protection, flags, _] = frame.payload();
                 let request = VmRequest {
-                    root: frame.root, slot, operation, address: frame.regs[A], length, protection, flags,
+                    root: frame.root, operation, address: frame.regs[A], length, protection, flags,
                 };
                 match virtual_memory(request) {
                     Ok(address) => self.tasks[slot].frame.complete(0, 0, [address, 0, 0, 0]),
@@ -2166,6 +2207,9 @@ mod tests {
         run(&mut k, SERVER, 3, 1, [0, first + 1, 0, 0]);
         assert_eq!(k.tasks[CLIENT].frame.regs[B], EINVAL);
         assert_eq!(k.tasks[2].state, State::Dead);
+        let mut retired = std::vec::Vec::new();
+        k.release_retired(|root| retired.push(root));
+        assert_eq!(retired, [0x3000]);
         let (slot, second) = prepare(&mut k, CLIENT);
         assert_ne!(first, second);
         run(&mut k, SERVER, 0, 0, [0; 4]);
@@ -2272,9 +2316,9 @@ mod tests {
     }
 
     #[test]
-    fn no_task_slots_and_invalid_wait_arguments() {
+    fn user_process_limit_and_invalid_wait_arguments() {
         let mut k = boot();
-        for _ in 2..MAX_TASKS {
+        for _ in 1..dcpu32_os_abi::CHILD_MAX {
             fork(&mut k, CLIENT);
         }
         run(&mut k, CLIENT, 1, SERVER_PID, [77; 4]);
@@ -2317,8 +2361,6 @@ mod tests {
             assert_eq!(
                 request,
                 ExecRequest {
-                    old_root: old.root,
-                    slot: child,
                     server_root: 0x3000,
                     image: 0x420000,
                     image_len: 8192,
@@ -2337,6 +2379,9 @@ mod tests {
         assert_eq!(k.tasks[child].state, State::AwaitingReply);
         assert_eq!(k.tasks[child].frame.regs, old.regs);
         run(&mut k, SERVER, 3, pid, [0; 4]);
+        let mut retired = std::vec::Vec::new();
+        k.release_retired(|root| retired.push(root));
+        assert_eq!(retired, [old.root]);
         let process = &k.tasks[child];
         assert_eq!(
             (process.pid, process.parent, process.state),
@@ -2373,6 +2418,10 @@ mod tests {
                 assert_eq!(k.tasks[CLIENT].frame.regs[B], 7);
             }
             assert!(k.prepared.is_none());
+            let mut retired = std::vec::Vec::new();
+            k.release_retired(|root| retired.push(root));
+            assert!(retired.contains(&NEW_IMAGE.root));
+            assert!(!retired.contains(&old.root));
             assert_eq!(k.tasks[CLIENT].state, State::Ready);
             assert_eq!(
                 (k.tasks[CLIENT].frame.pc, k.tasks[CLIENT].frame.root),

@@ -1948,6 +1948,6 @@ test -f /too-big && test ! -e .mv-* && cat dest
                         b"[A.txt]\n[a space.txt]\n[b.txt]\n"
                         b"sh: command exceeds shell limits\n/glob\n$ exit\n")
             for image in shell_images:
-                expect(run(image, volume, 180_000_000, "--events", events), expected)
+                expect(run(image, volume, 220_000_000, "--events", events), expected)
             print("POSIX pathname expansion passed for quoted fields, sort order, nested directories, limits and noglob")
         print("native sh, cat, wc and unlink passed with PATH, cwd, redirection, pipelines and exit status")

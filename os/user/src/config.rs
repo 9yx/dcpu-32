@@ -1,5 +1,5 @@
 //! System limits for the guest ABI.
-use dcpu32_os_abi::{signal::SIGNALS, vm::PAGE_SIZE, ARG_MAX, IO_VECTOR_MAX, MAX_TASKS};
+use dcpu32_os_abi::{signal::SIGNALS, vm::PAGE_SIZE, ARG_MAX, CHILD_MAX, IO_VECTOR_MAX};
 
 use crate::{descriptors::OPEN_MAX, pathname::SYMLOOP_MAX, EINVAL, NGROUPS_MAX};
 
@@ -33,7 +33,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
     let value = match name {
         SC_ARG_MAX => ARG_MAX,
         SC_ATEXIT_MAX => ATEXIT_MAX,
-        SC_CHILD_MAX => MAX_TASKS,
+        SC_CHILD_MAX => CHILD_MAX,
         SC_IOV_MAX => IO_VECTOR_MAX,
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
         SC_MONOTONIC_CLOCK => 202405,
@@ -95,6 +95,10 @@ mod tests {
             line.strip_prefix("#define ARG_MAX ")?.parse::<usize>().ok()
         });
         assert_eq!(maximum, Some(ARG_MAX));
+        let maximum = limits.lines().find_map(|line| {
+            line.strip_prefix("#define CHILD_MAX ")?.parse::<usize>().ok()
+        });
+        assert_eq!(maximum, Some(CHILD_MAX));
 
         let mut selectors = [false; SC_XOPEN_VERSION as usize + 1];
         for line in header.lines().filter_map(|line| line.strip_prefix("#define _SC_")) {

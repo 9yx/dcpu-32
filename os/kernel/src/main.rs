@@ -9,7 +9,7 @@ mod scheduler;
 use core::ptr;
 use dcpu32_os_abi::{
     BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_SERVICES, BOOT_TASKS,
-    BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT,
+    BOOT_TASK_COUNT, MAX_BOOT_TASKS, SERVER_SLOT,
 };
 use memory::ForkMemory;
 use scheduler::{Context, Kernel};
@@ -23,10 +23,10 @@ const BOARD_RAM_BYTES: *const u32 = 0xffff_0004 as *const u32;
 #[no_mangle]
 pub unsafe extern "C" fn kernel_boot() -> *mut Context {
     let count = unsafe { ptr::read_volatile(BOOT_TASK_COUNT as *const u32) } as usize;
-    if !(SERVER_SLOT + 1..=MAX_TASKS).contains(&count) {
+    if !(SERVER_SLOT + 1..=MAX_BOOT_TASKS).contains(&count) {
         return ptr::null_mut();
     }
-    let entries = unsafe { ptr::read_volatile(BOOT_TASKS as *const [BootTask; MAX_TASKS]) };
+    let entries = unsafe { ptr::read_volatile(BOOT_TASKS as *const [BootTask; MAX_BOOT_TASKS]) };
     let services = unsafe { ptr::read_volatile(BOOT_SERVICES as *const u32) };
     let archive = services & BOOT_ARCHIVE != 0;
     if services & !BOOT_ARCHIVE != 0 || (archive && count <= ARCHIVE_SLOT) {
@@ -62,15 +62,16 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
     kernel.trap_with_vm(
         frame,
         cause,
-        |parent, slot| unsafe { (&mut *memory).clone_process(parent, slot) },
+        |parent, _slot| unsafe { (&mut *memory).clone_process(parent) },
         |request| unsafe { (&mut *memory).prepare_exec(request) },
         |request| unsafe { (&*memory).copy_ipc(request) },
-        |request| unsafe { (&*memory).virtual_memory(request) },
+        |request| unsafe { (&mut *memory).virtual_memory(request) },
     );
     if timer_irq || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());
     }
     let selected = kernel.selected();
+    kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }
@@ -92,6 +93,8 @@ pub extern "C" fn kernel_wake() -> *mut Context {
         interrupts::arm(kernel.timer_delay());
     }
     let selected = kernel.select_after_idle();
+    let memory = ptr::addr_of_mut!(FORK_MEMORY);
+    kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }

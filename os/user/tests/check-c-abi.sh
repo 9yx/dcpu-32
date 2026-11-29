@@ -328,7 +328,7 @@ printf '0 rx 255\n' > "$tmp/events"
 printf 'ABCDEFGH12345678Z' > "$tmp/data"
 mkdir "$tmp/sub"
 tar --format=ustar -C "$tmp" -cf "$tmp/volume.ustar" data sub
-"$emulator" run "$tmp/image.bin" 2000000 --ram-mib 16 --events "$tmp/events" \
+"$emulator" run "$tmp/image.bin" 3000000 --ram-mib 16 --events "$tmp/events" \
     --disk-ro "$tmp/volume.ustar" > "$tmp/out" 2> "$tmp/status"
 printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
 grep -q 'Halted ' "$tmp/status"

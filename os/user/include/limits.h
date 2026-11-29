@@ -28,6 +28,8 @@
 #define MB_LEN_MAX 1
 
 #define _POSIX_ARG_MAX 4096
+#define _POSIX_CHILD_MAX 25
+#define CHILD_MAX 25
 #define ARG_MAX 5128
 #define _POSIX_PATH_MAX 256
 #define _XOPEN_PATH_MAX 1024

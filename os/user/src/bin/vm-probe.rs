@@ -50,7 +50,7 @@ unsafe fn mappings() {
     assert_eq!(mprotect(base, 3 * PAGE, PROT_NONE), Err(ENOMEM));
     base.write_volatile(25);
     assert_eq!(last.read_volatile(), 53);
-    assert_eq!(mmap(base, 6 << 20, RW, PRIVATE | MAP_FIXED, -1, 0), Err(ENOMEM));
+    assert_eq!(mmap(base, 128 << 20, RW, PRIVATE | MAP_FIXED, -1, 0), Err(ENOMEM));
     assert_eq!(base.read_volatile(), 25);
     assert_eq!(mmap(middle, PAGE, RW, PRIVATE | MAP_FIXED, -1, 0), Ok(middle));
     assert_eq!(middle.read_volatile(), 0);
@@ -99,7 +99,7 @@ unsafe fn mappings() {
     munmap(code, PAGE).unwrap();
     munmap(code, PAGE).unwrap(); // Holes are harmless.
     assert_eq!(base.read_volatile(), 25);
-    // Keep the mapping occupied across exec to test the old bank's retirement.
+    // Keep the mapping occupied so successful exec retires it with the old root.
 }
 
 #[panic_handler]

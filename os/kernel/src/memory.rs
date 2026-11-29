@@ -1,12 +1,14 @@
-//! Physical memory adapter for fork and exec. Each task owns two banks.
-//! Exec builds in the inactive one until the scheduler commits its new root.
+//! Physical memory adapter for private address spaces. Page tables own
+//! the frames they reference in the free RAM pool.
 #[path = "exec.rs"]
 mod exec;
 mod anonymous;
+mod frames;
 
 use crate::scheduler::{BufferCopy, BufferOperation, ExecImage, ExecRequest, VectorCopy};
-use core::{ops::Range, ptr, slice};
-use dcpu32_os_abi::{vm, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_VECTOR_MAX, MAX_TASKS};
+use core::{ptr, slice};
+use dcpu32_os_abi::{vm, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_VECTOR_MAX};
+use frames::FramePool;
 
 const PAGE: u32 = vm::PAGE_SIZE;
 const _: () = assert!(IO_BUFFER_MAX <= PAGE as usize);
@@ -21,6 +23,7 @@ const ASID_LIMIT: u32 = PAGE * (1 << 16);
 pub struct ForkMemory {
     lower: u32,
     limit: u32,
+    frames: FramePool,
 }
 
 impl ForkMemory {
@@ -28,34 +31,22 @@ impl ForkMemory {
         Self {
             lower: 0,
             limit: 0,
+            frames: FramePool::new(),
         }
     }
 
     pub fn configure(&mut self, lower: u32, ram: u32) {
         self.lower = lower;
         self.limit = ram.min(ASID_LIMIT) & FRAME;
+        self.frames.configure(lower, self.limit);
     }
 
-    fn arena(&self, slot: usize, bank: u32) -> Result<Range<u32>, u32> {
-        if slot >= MAX_TASKS || bank > 1 || self.lower == 0 || self.lower % PAGE != 0 {
-            return Err(ENOMEM);
-        }
-        let pages = self.limit.saturating_sub(self.lower) / PAGE / (2 * MAX_TASKS as u32);
-        if pages == 0 {
-            return Err(ENOMEM);
-        }
-        let length = pages * PAGE;
-        let start = self.lower + (2 * slot as u32 + bank) * length;
-        Ok(start..start + length)
-    }
-
-    /// The scheduler supplies an existing trusted root and a free task slot.
+    /// The scheduler supplies an existing trusted root.
     /// Boot and all clones give each mapped RAM page a private frame.
-    pub fn clone_process(&mut self, parent_root: u32, child_slot: usize) -> Result<u32, u32> {
-        let arena = self.arena(child_slot, 0)?;
+    pub fn clone_process(&mut self, parent_root: u32) -> Result<u32, u32> {
         // In supervisor mode addresses are physical. Interrupts are disabled
         // until dispatch, so the validated page tables cannot change underneath us.
-        let root = unsafe { self.clone_in(0, parent_root, arena)? };
+        let root = unsafe { self.clone_in(0, parent_root)? };
         publish_code(root);
         Ok(root)
     }
@@ -64,6 +55,29 @@ impl ForkMemory {
         let image = unsafe { self.prepare_exec_in(0, request)? };
         publish_code(image.root);
         Ok(image)
+    }
+
+    /// Release a root after the scheduler has ended its last use.
+    pub fn release_process(&mut self, root: u32) {
+        unsafe { self.release_process_in(0, root) };
+    }
+
+    // The root and its tables belong exclusively to this address space.
+    unsafe fn release_process_in(&mut self, base: usize, root: u32) {
+        let ram = Ram { base, limit: self.limit };
+        for index in 0..ENTRIES {
+            let table = unsafe { ram.word(root + index * 4).read() } & FRAME;
+            if table != 0 {
+                for page in 0..ENTRIES {
+                    let frame = unsafe { ram.word(table + page * 4).read() } & FRAME;
+                    if frame != 0 {
+                        self.frames.release(frame);
+                    }
+                }
+                self.frames.release(table);
+            }
+        }
+        self.frames.release(root);
     }
 
     pub fn copy_ipc(&self, operation: BufferOperation<'_>) -> Result<(), u32> {
@@ -136,12 +150,6 @@ impl ForkMemory {
         base: usize,
         request: ExecRequest,
     ) -> Result<ExecImage, u32> {
-        let first = self.arena(request.slot, 0)?;
-        let arena = if request.old_root == first.start {
-            self.arena(request.slot, 1)?
-        } else {
-            first
-        };
         if request.image_len as usize > EXEC_IMAGE_MAX {
             return Err(ENOMEM);
         }
@@ -154,27 +162,30 @@ impl ForkMemory {
             limit: self.limit,
         };
         // Only the boot POSIX service can submit EXEC_CALLER. Its root,
-        // tables and readable frames must all be below the dynamic arenas.
+        // tables and readable frames must all be in the boot image.
         // No task runs while this source is being read.
         let source = Ram { base, limit: self.lower };
         source.validate_read(request.server_root, request.image, request.image_len)?;
         source.copy_user(request.server_root, request.args, args)?;
-        let mut target = Destination {
-            ram,
-            root: arena.start,
-            free: arena,
-        };
-        target.zero_page()?;
-        let pc = exec::load(
+        let root = self.frames.take()?;
+        unsafe { ptr::write_bytes(ram.word(root), 0, ENTRIES as usize) };
+        let result = exec::load(
             request.image_len,
             |offset, output| source.copy_user(
                 request.server_root, request.image.checked_add(offset).ok_or(EFAULT)?, output,
             ),
             args,
-            &mut target,
-        )?;
+            &mut Destination { ram, root, frames: &mut self.frames },
+        );
+        let pc = match result {
+            Ok(pc) => pc,
+            Err(error) => {
+                unsafe { self.release_process_in(base, root) };
+                return Err(error);
+            }
+        };
         Ok(ExecImage {
-            root: target.root,
+            root,
             pc,
             sp: exec::STACK_TOP,
             start_block: exec::STACK_TOP,
@@ -182,12 +193,14 @@ impl ForkMemory {
     }
 
     // base is zero on hardware; tests supply an aligned backing allocation.
-    // Safety: source frames and the destination arena must be accessible RAM
+    // Safety: source frames and the pool must be accessible RAM
     // at base + physical address and be exclusively managed by the supervisor.
-    unsafe fn clone_in(&self, base: usize, parent: u32, arena: Range<u32>) -> Result<u32, u32> {
+    unsafe fn clone_in(&mut self, base: usize, parent: u32) -> Result<u32, u32> {
         let word = |address: u32| (base + address as usize) as *mut u32;
         let source_frame = |pa: u32| {
-            if pa == 0 || pa % PAGE != 0 || pa >= self.limit || arena.contains(&pa) {
+            if pa == 0 || pa % PAGE != 0 || pa >= self.limit
+                || (self.frames.contains(pa) && !self.frames.allocated(pa))
+            {
                 return Err(EFAULT);
             }
             Ok(())
@@ -220,12 +233,11 @@ impl ForkMemory {
                 frames += 1;
             }
         }
-        if frames > (arena.end - arena.start) / PAGE {
+        if frames > self.frames.available() {
             return Err(ENOMEM);
         }
 
-        let root = arena.start;
-        let mut next = root + PAGE;
+        let root = self.frames.take().expect("validated clone capacity");
         unsafe { ptr::write_bytes(word(root), 0, ENTRIES as usize) };
         for dir in 0..ENTRIES {
             let pde = unsafe { word(parent + dir * 4).read() };
@@ -233,8 +245,7 @@ impl ForkMemory {
                 continue;
             }
             let src_table = pde & FRAME;
-            let table = next;
-            next += PAGE;
+            let table = self.frames.take().expect("validated clone capacity");
             unsafe {
                 ptr::write_bytes(word(table), 0, ENTRIES as usize);
                 word(root + dir * 4).write(table | 1);
@@ -242,11 +253,11 @@ impl ForkMemory {
             for i in 0..ENTRIES {
                 let pte = unsafe { word(src_table + i * 4).read() };
                 if pte != 0 {
+                    let frame = self.frames.take().expect("validated clone capacity");
                     unsafe {
-                        ptr::copy_nonoverlapping(word(pte & FRAME), word(next), ENTRIES as usize);
-                        word(table + i * 4).write(next | (pte & !FRAME));
+                        ptr::copy_nonoverlapping(word(pte & FRAME), word(frame), ENTRIES as usize);
+                        word(table + i * 4).write(frame | (pte & !FRAME));
                     }
-                    next += PAGE;
                 }
             }
         }
@@ -410,19 +421,15 @@ impl Ram {
     }
 }
 
-struct Destination {
+struct Destination<'a> {
     ram: Ram,
     root: u32,
-    free: Range<u32>,
+    frames: &'a mut FramePool,
 }
 
-impl Destination {
+impl Destination<'_> {
     fn zero_page(&mut self) -> Result<u32, u32> {
-        if self.free.is_empty() {
-            return Err(ENOMEM);
-        }
-        let frame = self.free.start;
-        self.free.start += PAGE;
+        let frame = self.frames.take()?;
         unsafe { ptr::write_bytes(self.ram.word(frame), 0, ENTRIES as usize) };
         Ok(frame)
     }
@@ -448,7 +455,7 @@ impl Destination {
     }
 }
 
-impl exec::AddressSpace for Destination {
+impl exec::AddressSpace for Destination<'_> {
     fn region(
         &mut self,
         mut va: u32,
@@ -464,7 +471,7 @@ impl exec::AddressSpace for Destination {
             let chunk = size.min(PAGE - offset);
             let n = (initialized - copied).min(chunk);
             if n != 0 {
-                // The frame is private to the destination arena. File reads
+                // The frame is private to the destination. File reads
                 // use validated boot frames and launch data is on the kernel stack.
                 let bytes = unsafe { slice::from_raw_parts_mut(self.ram.word(pa).cast::<u8>(), n as usize) };
                 read(copied, bytes)?;
@@ -541,8 +548,7 @@ mod tests {
         words[at(2 * PAGE)] = 3 * PAGE + 0x17;
         words[at(2 * PAGE) + 1] = 4 * PAGE + 0x1b;
         words[at(3 * PAGE)] = 17;
-        let arena = memory.arena(2, 0).unwrap();
-        let child = unsafe { memory.clone_in(base, PAGE, arena.clone()) }.unwrap();
+        let child = unsafe { memory.clone_in(base, PAGE) }.unwrap();
         let table = words[at(child)] & FRAME;
         let page = words[at(table)];
         assert_eq!(page & !FRAME, 0x17);
@@ -552,7 +558,8 @@ mod tests {
         assert_eq!(words[at(3 * PAGE)], 17);
 
         words[at(2 * PAGE) + 1] = 0;
-        unsafe { memory.clone_in(base, PAGE, arena) }.unwrap();
+        unsafe { memory.release_process_in(base, child) };
+        assert_eq!(unsafe { memory.clone_in(base, PAGE) }, Ok(child));
         assert_eq!(words[at(table) + 1], 0);
         assert_eq!(words[at(page & FRAME)], 17);
     }
@@ -562,23 +569,23 @@ mod tests {
         let mut words = std::vec![0u32; 128 * ENTRIES as usize];
         let base = words.as_mut_ptr() as usize;
         let mut memory = ForkMemory::new();
-        memory.configure(8 * PAGE, 128 * PAGE);
-        let arena = memory.arena(0, 0).unwrap();
-        words[(arena.start / 4) as usize] = 99;
+        memory.configure(8 * PAGE, 9 * PAGE);
+        let free_frame = 8 * PAGE;
+        words[(free_frame / 4) as usize] = 99;
         words[(PAGE / 4) as usize] = 2 * PAGE | 1;
-        for bad in [0xffff2000 | 0x17, 3 * PAGE | 0x1f, arena.start | 0x13] {
+        for bad in [0xffff2000 | 0x17, 3 * PAGE | 0x1f, free_frame | 0x13] {
             words[(2 * PAGE / 4) as usize] = bad;
             assert_eq!(
-                unsafe { memory.clone_in(base, PAGE, arena.clone()) },
+                unsafe { memory.clone_in(base, PAGE) },
                 Err(EFAULT)
             );
         }
         words[(2 * PAGE / 4) as usize] = 3 * PAGE | 0x17;
         assert_eq!(
-            unsafe { memory.clone_in(base, PAGE, arena.start..arena.start + PAGE) },
+            unsafe { memory.clone_in(base, PAGE) },
             Err(ENOMEM)
         );
-        assert_eq!(words[(arena.start / 4) as usize], 99);
+        assert_eq!(words[(free_frame / 4) as usize], 99);
     }
 
     // Two loadable segments, one executable instruction and a writable BSS tail.
@@ -665,16 +672,14 @@ mod tests {
     }
 
     #[test]
-    fn exec_reads_noncontiguous_server_pages_and_only_replaces_the_inactive_bank() {
+    fn exec_reads_noncontiguous_server_pages_and_rolls_back_private_frames() {
         let mut words = vec![0u32; 600 * ENTRIES as usize];
         let base = words.as_mut_ptr() as usize;
         let mut memory = ForkMemory::new();
         memory.configure(8 * PAGE, 600 * PAGE);
         let file = program();
         let args = b"\x01\x00\x01\x00init\x00X=1\x00";
-        let mut req = ExecRequest {
-            old_root: 7 * PAGE,
-            slot: 2,
+        let req = ExecRequest {
             server_root: PAGE,
             image: 2 * PAGE - 7,
             image_len: file.len() as u32,
@@ -716,25 +721,26 @@ mod tests {
         );
         assert_eq!(&launch[32..], b"init\0X=1\0");
 
-        req.old_root = first.root;
         let flags = 6 * PAGE + 52 + 32 + 24 - 7;
         write(flags, &7u32.to_le_bytes());
+        let available = memory.frames.available();
         assert_eq!(
             unsafe { memory.prepare_exec_in(base, req) },
             Err(EINVAL)
         );
+        assert_eq!(memory.frames.available(), available);
         ram.copy_user(first.root, 0x4100, &mut state[..4]).unwrap();
         assert_eq!(&state[..4], b"code");
         write(flags, &6u32.to_le_bytes());
         let second = unsafe { memory.prepare_exec_in(base, req) }.unwrap();
         assert_ne!(second.root, first.root);
-        req.old_root = second.root;
+        unsafe { memory.release_process_in(base, first.root) };
         assert_eq!(
             unsafe { memory.prepare_exec_in(base, req) }.unwrap().root,
             first.root
         );
-        // The service cannot submit sources from the destination bank.
-        let destination = memory.arena(req.slot, 0).unwrap().start;
+        // The service cannot submit sources from the allocation pool.
+        let destination = second.root;
         words[(2 * ENTRIES + 2) as usize] = destination | 0x13;
         assert_eq!(unsafe { memory.prepare_exec_in(base, req) }, Err(EFAULT));
 

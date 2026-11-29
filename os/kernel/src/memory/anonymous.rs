@@ -1,16 +1,15 @@
-//! Anonymous page mappings in the current process's private frame bank.
-use super::{publish_code, ForkMemory, Ram, ASID_LIMIT, EFAULT, EINVAL, ENOMEM, ENTRIES, FRAME, PAGE};
+//! Anonymous page mappings owned by the current address space.
+use super::{publish_code, ForkMemory, FramePool, Ram, EFAULT, EINVAL, ENOMEM, ENTRIES, FRAME, PAGE};
 use crate::scheduler::VmRequest;
 use core::{ops::Range, ptr};
-use dcpu32_os_abi::{vm::*, MAX_TASKS};
+use dcpu32_os_abi::vm::*;
 
 const EACCES: u32 = 13;
 const ENOTSUP: u32 = 95;
 const TABLE_SIZE: u32 = ENTRIES * PAGE;
-const BANK_WORDS: usize = (ASID_LIMIT / PAGE / (2 * MAX_TASKS as u32)).div_ceil(32) as usize;
 
 impl ForkMemory {
-    pub fn virtual_memory(&self, request: VmRequest) -> Result<u32, u32> {
+    pub fn virtual_memory(&mut self, request: VmRequest) -> Result<u32, u32> {
         // Architectural traps run in supervisor mode with no preemption
         // while this address space is being examined or modified.
         let result = unsafe { self.virtual_memory_in(0, request)? };
@@ -19,25 +18,13 @@ impl ForkMemory {
     }
 
     // SAFETY: The RAM backing starts at base and includes every frame below limit.
-    unsafe fn virtual_memory_in(&self, base: usize, request: VmRequest) -> Result<u32, u32> {
+    unsafe fn virtual_memory_in(&mut self, base: usize, request: VmRequest) -> Result<u32, u32> {
         let ram = Ram { base, limit: self.limit };
         let root = ram.frame(request.root)?;
-        let first = self.arena(request.slot, 0)?;
-        let arena = if root == first.start {
-            first
-        } else {
-            // A boot root lives below the banks. Put its anonymous frames
-            // in bank 1 so a first exec can build in bank 0.
-            let second = self.arena(request.slot, 1)?;
-            if root >= self.lower && root != second.start {
-                return Err(EFAULT);
-            }
-            second
-        };
         let tables = Tables { ram, root };
         match request.operation {
-            MAP => tables.map(request, arena),
-            UNMAP => tables.unmap(range(request.address, rounded_length(request.length)?)?),
+            MAP => tables.map(request, &mut self.frames),
+            UNMAP => tables.unmap(range(request.address, rounded_length(request.length)?)?, &mut self.frames),
             PROTECT => {
                 let flags = protection(request.protection)?;
                 tables.protect(range(request.address, rounded_length(request.length)?)?, flags)
@@ -121,23 +108,7 @@ impl Tables {
         Err(ENOMEM)
     }
 
-    fn occupied_frames(&self, arena: Range<u32>) -> Frames {
-        let mut frames = Frames { arena, used: [0; BANK_WORDS], next: 0 };
-        frames.mark(self.root);
-        for index in 0..ENTRIES {
-            // Boot tables outside the bank cannot reference its frames.
-            // The image builder reserves the entire anonymous range.
-            if let Some(table) = self.table(index).filter(|table| frames.arena.contains(table)) {
-                frames.mark(table);
-                for entry in 0..ENTRIES {
-                    frames.mark(unsafe { self.ram.word(table + entry * 4).read() } & FRAME);
-                }
-            }
-        }
-        frames
-    }
-
-    fn map(&self, request: VmRequest, arena: Range<u32>) -> Result<u32, u32> {
+    fn map(&self, request: VmRequest, frames: &mut FramePool) -> Result<u32, u32> {
         let flags = request.flags;
         if flags & !(MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) != 0
             || !matches!(flags & (MAP_SHARED | MAP_PRIVATE), MAP_SHARED | MAP_PRIVATE)
@@ -151,20 +122,19 @@ impl Tables {
         let length = rounded_length(request.length)?;
         let fixed = flags & MAP_FIXED != 0;
         let fixed_range = if fixed { Some(range(request.address, length)?) } else { None };
-        if length > arena.end - arena.start {
+        if length > self.ram.limit || (!fixed && length / PAGE > frames.available()) {
             return Err(ENOMEM);
         }
         let target = match fixed_range {
             Some(target) => target,
             None => self.find(request.address, length)?,
         };
-        let mut frames = self.occupied_frames(arena);
-        let mut needed = Self::directories(&target).filter(|&index| self.table(index).is_none()).count();
+        let mut needed = Self::directories(&target).filter(|&index| self.table(index).is_none()).count() as u32;
         for page in Self::pages(target.clone()) {
             let pte = self.mapping(page);
             if pte == 0 {
                 needed += 1;
-            } else if !fixed || !frames.arena.contains(&(pte & FRAME)) {
+            } else if !fixed || !frames.allocated(pte & FRAME) {
                 return Err(EFAULT);
             }
         }
@@ -176,7 +146,7 @@ impl Tables {
         // a failing fixed mapping cannot discard an existing page.
         for index in Self::directories(&target) {
             if self.table(index).is_none() {
-                let page = frames.take();
+                let page = frames.take().expect("validated mapping capacity");
                 unsafe {
                     ptr::write_bytes(self.ram.word(page), 0, ENTRIES as usize);
                     self.directory(index).write(page | 1);
@@ -186,7 +156,11 @@ impl Tables {
         for page in Self::pages(target.clone()) {
             let entry = self.entry(page).expect("preallocated table");
             let old = unsafe { entry.read() };
-            let frame = if old == 0 { frames.take() } else { old & FRAME };
+            let frame = if old == 0 {
+                frames.take().expect("validated mapping capacity")
+            } else {
+                old & FRAME
+            };
             unsafe {
                 ptr::write_bytes(self.ram.word(frame), 0, ENTRIES as usize);
                 entry.write(frame | pte_flags);
@@ -195,15 +169,19 @@ impl Tables {
         Ok(target.start)
     }
 
-    fn unmap(&self, target: Range<u32>) -> Result<u32, u32> {
+    fn unmap(&self, target: Range<u32>, frames: &mut FramePool) -> Result<u32, u32> {
         for index in Self::directories(&target) {
             if let Some(table) = self.table(index) {
                 let start = index * TABLE_SIZE;
                 let first = target.start.saturating_sub(start) / PAGE;
                 let end = (target.end - start).min(TABLE_SIZE) / PAGE;
-                unsafe { ptr::write_bytes(self.ram.word(table + first * 4), 0, (end - first) as usize) };
+                for index in first..end {
+                    let entry = self.ram.word(table + index * 4);
+                    frames.release(unsafe { entry.replace(0) } & FRAME);
+                }
                 if (0..ENTRIES).all(|entry| unsafe { self.ram.word(table + entry * 4).read() } == 0) {
                     unsafe { self.directory(index).write(0) };
+                    frames.release(table);
                 }
             }
         }
@@ -222,35 +200,6 @@ impl Tables {
     }
 }
 
-struct Frames {
-    arena: Range<u32>,
-    used: [u32; BANK_WORDS],
-    next: u32,
-}
-
-impl Frames {
-    fn mark(&mut self, address: u32) {
-        if self.arena.contains(&address) {
-            let page = (address - self.arena.start) / PAGE;
-            self.used[page as usize / 32] |= 1 << (page % 32);
-        }
-    }
-
-    fn available(&self) -> usize {
-        let occupied: u32 = self.used.iter().map(|word| word.count_ones()).sum();
-        ((self.arena.end - self.arena.start) / PAGE - occupied) as usize
-    }
-
-    fn take(&mut self) -> u32 {
-        while self.used[self.next as usize / 32] & (1 << (self.next % 32)) != 0 {
-            self.next += 1;
-        }
-        let frame = self.arena.start + self.next * PAGE;
-        self.next += 1;
-        frame
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,17 +208,17 @@ mod tests {
     #[test]
     fn fixed_replacement_and_protect_fail_before_editing_existing_pages() {
         let mut memory = ForkMemory::new();
-        let limit = (8 + 2 * MAX_TASKS as u32 * 4) * PAGE;
+        let limit = 12 * PAGE;
         let mut ram = vec![0u32; limit as usize / 4];
         let base = ram.as_mut_ptr() as usize;
         memory.configure(8 * PAGE, limit);
         let root = PAGE;
         let tables = Tables { ram: Ram { base, limit }, root };
         let mut request = VmRequest {
-            slot: 0, root, operation: MAP, address: START, length: 2 * PAGE,
+            root, operation: MAP, address: START, length: 2 * PAGE,
             protection: PROT_READ | PROT_WRITE, flags: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
         };
-        let call = |request| unsafe { memory.virtual_memory_in(base, request) };
+        let mut call = |request| unsafe { memory.virtual_memory_in(base, request) };
         assert_eq!(call(request), Ok(START));
         let original = tables.mapping(START);
         let frame = tables.ram.word(original & FRAME);

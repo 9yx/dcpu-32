@@ -413,10 +413,16 @@ def run(image, archive, check_fork_failure):
                 if check_fork_failure:
                     os.write(master, b"pwd >/tmp/guard\n")
                     prompt(master)
-                    # The archive server occupies a task slot in the 9P image.
-                    os.write(master, b": | : | : | : | : | : >/tmp/guard\n")
+                    os.write(master, b"job-probe hold-slots &\n")
+                    held = receive(master, lambda data:
+                                   b"$ " in data and re.search(rb"holding G=([0-9]+)\r\n", data))
+                    group = re.search(rb"holding G=([0-9]+)\r\n", held)[1]
+                    os.write(master, b": | : >/tmp/guard\n")
                     failure = prompt(master)
                     assert b"cannot create process" in failure, failure
+                    os.write(master, b"job-probe kill " + group + b"\n")
+                    prompt(master)
+                    command_at_prompt(master, b"wait")
                     os.write(master, b"cat /tmp/guard\n")
                     preserved = prompt(master)
                     assert b"\r\n/\r\n$ " in preserved, preserved

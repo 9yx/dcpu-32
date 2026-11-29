@@ -49,7 +49,7 @@ bench-wc: $(OUT)/programs.bin
 	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --large
 
 check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
-	cargo test --locked --target-dir "$(OUT)" --workspace
+	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
 	python3 tests/boot.py "$(EMU)" "$(OUT)/system.bin" "$(OUT)/isolation.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/archive-ipc-probe" "$(OUT)/archive-ipc.bin" --archive "$(BINS)/archive-server"

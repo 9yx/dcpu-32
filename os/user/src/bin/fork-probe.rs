@@ -10,7 +10,7 @@ use dcpu32_user::signal::{
 };
 use dcpu32_user::{
     close, exit, fork, getpgid, getpgrp, getpid, getppid, getsid, open, pipe, read, setpgid,
-    seteuid, setsid, setuid, waitpid, write, EBADF, EPERM, ESRCH, O_RDONLY,
+    seteuid, setsid, setuid, waitpid, write, EAGAIN, EBADF, EPERM, ESRCH, O_RDONLY,
 };
 
 dcpu32_user::entry!(run);
@@ -203,6 +203,7 @@ fn check_child_signals() {
         assert_eq!(kill(child, 0), Err(ESRCH));
         assert_eq!(unsafe { notices.read_volatile() }, 1);
     }
+    sigaction(SIGCHLD, Some(SigAction::DEFAULT)).unwrap();
 }
 
 fn check_groups() {
@@ -239,6 +240,38 @@ fn check_groups() {
         exit(32);
     }
     assert_eq!(waitpid(session, 0), Ok((session, 32 << 8)));
+}
+
+fn check_process_limit() {
+    use dcpu32_user::config::{sysconf, SC_CHILD_MAX};
+
+    setuid(2718).unwrap();
+    let limit = sysconf(SC_CHILD_MAX).unwrap().unwrap() as usize;
+    assert_eq!(limit, 25);
+    let (input, output) = pipe().unwrap();
+    let mut children = [0; 24];
+    for pid in &mut children {
+        let child = fork().unwrap();
+        if child == 0 {
+            close(output).unwrap();
+            assert_eq!(dcpu32_user::getuid(), Ok(2718));
+            assert_eq!(read(input, &mut [0]), Ok(1));
+            exit(0);
+        }
+        *pid = child;
+    }
+    assert_eq!(fork(), Err(EAGAIN));
+    close(input).unwrap();
+    assert_eq!(write(output, &[1; 24]), Ok(24));
+    close(output).unwrap();
+    for child in children {
+        assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    }
+    let recycled = fork().unwrap();
+    if recycled == 0 {
+        exit(0);
+    }
+    assert_eq!(waitpid(recycled, 0), Ok((recycled, 0)));
 }
 
 fn run() -> i32 {
@@ -290,6 +323,7 @@ fn run() -> i32 {
     check_stop_continue();
     check_orphaned_job();
     check_child_signals();
+    check_process_limit();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))
 }
