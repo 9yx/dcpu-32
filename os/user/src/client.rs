@@ -304,6 +304,15 @@ pub fn getegid() -> Result<u32, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub(crate) fn startup_ids_match() -> Result<bool, u32> {
+    match call([STARTUP_IDS_MATCH, 0, 0, 0])? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(EIO),
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn setuid(uid: u32) -> Result<(), u32> {
     call([SETUID, uid, 0, 0]).map(|_| ())
 }

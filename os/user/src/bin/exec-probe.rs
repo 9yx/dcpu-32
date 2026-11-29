@@ -1,11 +1,11 @@
 #![no_std]
 #![no_main]
 
-use core::ptr::addr_of_mut;
+use core::{ffi::CStr, ptr::addr_of_mut};
 use dcpu32_user::signal::{raise, sigaction, signal_bit, sigprocmask, SigAction, SIGUSR1, SIGUSR2, SIG_BLOCK};
 use dcpu32_user::{
-    chdir, close, dup2, execve, exit, fchmod, fchown, fcntl, fexecve, fork, fstat, ftruncate, getegid,
-    geteuid, lseek, open, open_mode, pipe, read, setegid, setgid, setgroups, setpgid, setuid, unlink, waitpid,
+    chdir, close, dup2, execve, exit, fchmod, fchown, fcntl, fexecve, ffi, fork, fstat, ftruncate, getegid,
+    geteuid, getpid, lseek, open, open_mode, pipe, read, setegid, setgid, setgroups, setpgid, setuid, unlink, waitpid,
     write, EACCES, EBADF, ENOENT, ENOEXEC, FD_CLOEXEC, FD_CLOFORK, F_GETFD, F_GETFL, F_SETFD,
     O_ACCMODE, O_CLOEXEC, O_CREAT, O_EXCL, O_EXEC, O_RDONLY, O_WRONLY, SEEK_SET,
 };
@@ -53,6 +53,7 @@ fn open_unlinked_program() -> i32 {
 }
 
 fn run() -> i32 {
+    unsafe { assert_eq!(ffi::setenv(c"EXEC_PROBE".as_ptr(), c"kept".as_ptr(), 1), 0) };
     let regular = open(b"/exec-data", O_RDONLY).unwrap();
     let marked = open(b"/exec-data", O_RDONLY).unwrap();
     assert_eq!(fcntl(marked, F_SETFD, FD_CLOEXEC), Ok(0));
@@ -90,6 +91,10 @@ fn run() -> i32 {
         let execute_only = open(b"/exec-only", O_EXEC).unwrap();
         close(execute_only).unwrap();
         assert_eq!((geteuid(), getegid()), (Ok(1001), Ok(43)));
+        // Failed exec and later ID changes do not change the cold-boot snapshot.
+        let value = unsafe { ffi::secure_getenv(c"EXEC_PROBE".as_ptr()) };
+        assert!(!value.is_null());
+        assert_eq!(unsafe { CStr::from_ptr(value) }.to_bytes(), b"kept");
         assert_eq!(unsafe { marker.read_volatile() }, 29);
         assert_eq!(read(marked, &mut byte), Ok(1));
         assert_eq!(&byte, b"A");
@@ -99,10 +104,15 @@ fn run() -> i32 {
         raise(SIGUSR1).unwrap();
         assert_eq!(dcpu32_user::time::alarm(60), 0);
 
+        let pid = getpid().unwrap();
+        let mut pid_env = *b"PID=00000000";
+        for (index, digit) in pid_env[4..].iter_mut().enumerate() {
+            *digit = b"0123456789abcdef"[(pid >> (4 * (7 - index))) as usize & 15];
+        }
         let _ = execve(
             b"./target-program",
             &[b"program name", b"", b"first"],
-            &[b"STAGE=one", b"BYTE=\xff"],
+            &[b"STAGE=one", b"BYTE=\xff", &pid_env],
         );
         exit(121);
     }

@@ -110,6 +110,8 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	python3 tests/fork.py "$(EMU)" "$(OUT)/fork-9p.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/exec-probe" "$(BINS)/posix-server" "$(OUT)/exec.bin"
 	python3 tests/exec.py "$(EMU)" "$(OUT)/exec.bin" "$(BINS)/exec-target"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/exec-probe" "$(BINS)/posix-server-9p" "$(OUT)/exec-9p.bin" --archive "$(BINS)/archive-server"
+	python3 tests/exec.py "$(EMU)" "$(OUT)/exec-9p.bin" "$(BINS)/exec-target"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/exec-search-probe" "$(BINS)/posix-server" "$(OUT)/exec-search.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/exec-search-probe" "$(BINS)/posix-server-9p" "$(OUT)/exec-search-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/exec-search.py "$(EMU)" "$(BINS)/exec-search-probe" "$(BINS)/sh" "$(OUT)/exec-search.bin" "$(OUT)/exec-search-9p.bin"

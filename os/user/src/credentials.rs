@@ -54,12 +54,13 @@ pub(crate) struct Credentials {
     pub(crate) mask: u32,
     groups: [u32; NGROUPS_MAX],
     group_count: usize,
+    startup_ids_match: bool,
 }
 
 impl Credentials {
     pub(crate) const BOOT: Self = Self {
         user: Identity::ROOT, group: Identity::ROOT, mask: 0,
-        groups: [0; NGROUPS_MAX], group_count: 0,
+        groups: [0; NGROUPS_MAX], group_count: 0, startup_ids_match: true,
     };
 
     pub(crate) fn user_ids(&self) -> [u32; 3] {
@@ -91,6 +92,12 @@ impl Credentials {
         }
         self.user.saved = self.user.effective;
         self.group.saved = self.group.effective;
+        self.startup_ids_match = self.user.real == self.user.effective
+            && self.group.real == self.group.effective;
+    }
+
+    pub(crate) fn startup_ids_match(&self) -> bool {
+        self.startup_ids_match
     }
 
     pub(crate) fn supplementary_groups(&self) -> &[u32] {
@@ -275,5 +282,30 @@ mod tests {
         assert_eq!((credentials.user.real, credentials.group.real), (13, 12));
         credentials.set_group(12, true).unwrap();
         credentials.set_group(32, true).unwrap();
+    }
+
+    #[test]
+    fn startup_ids_record_both_id_pairs_until_the_next_exec() {
+        let executable = FileAccess { mode: S_IFREG | 0o755, uid: 31, gid: 32 };
+        for (mode, expected) in [(0, true), (S_ISUID, false), (S_ISGID, false)] {
+            let mut credentials = Credentials::BOOT;
+            credentials.set_group(12, false).unwrap();
+            credentials.set_user(13, false).unwrap();
+            credentials.after_exec(FileAccess { mode: executable.mode | mode, ..executable });
+            assert_eq!(credentials.startup_ids_match(), expected);
+            credentials.set_user(13, true).unwrap();
+            credentials.set_group(12, true).unwrap();
+            assert_eq!(credentials.startup_ids_match(), expected);
+            let mut child = credentials;
+            child.after_exec(executable);
+            assert!(child.startup_ids_match());
+            assert_eq!(credentials.startup_ids_match(), expected);
+        }
+
+        let mut credentials = Credentials::BOOT;
+        credentials.set_group(42, true).unwrap();
+        assert!(credentials.startup_ids_match());
+        credentials.after_exec(executable);
+        assert!(!credentials.startup_ids_match());
     }
 }

@@ -349,6 +349,11 @@ environment_abi:
     LDBU B, [A]
     LI C, 97 ; 'a'
     BNE B, C, fail
+    STW A, [SP+20]
+    LA A, env_key
+    CALL secure_getenv
+    LDW B, [SP+20]
+    BNE A, B, fail
     LI B, 0x00623d4b ; "K=b\0"
     STW B, [SP+16]
     ADDI A, SP, 16

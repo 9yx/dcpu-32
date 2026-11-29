@@ -273,6 +273,26 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
     unsafe { value(name) }.map_or(ptr::null_mut(), |found| found.as_ptr().cast_mut().cast())
 }
 
+// This value is immutable for the life of the image, including across fork.
+static mut STARTUP_IDS_MATCH: Option<bool> = None;
+
+/// # Safety
+/// The name and environment must satisfy the same requirements as getenv.
+#[no_mangle]
+pub unsafe extern "C" fn secure_getenv(name: *const c_char) -> *mut c_char {
+    let matches = match unsafe { STARTUP_IDS_MATCH } {
+        Some(matches) => matches,
+        None => match crate::client::startup_ids_match() {
+            Ok(matches) => {
+                unsafe { STARTUP_IDS_MATCH = Some(matches) };
+                matches
+            }
+            Err(_) => return ptr::null_mut(),
+        },
+    };
+    if matches { unsafe { getenv(name) } } else { ptr::null_mut() }
+}
+
 /// # Safety
 /// Both arguments must be readable C strings. A non-null environ must
 /// point to a writable, null-terminated vector of readable C strings.

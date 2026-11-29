@@ -628,6 +628,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             GETEUID => Ok(self.credentials.user.effective),
             GETGID => Ok(self.credentials.group.real),
             GETEGID => Ok(self.credentials.group.effective),
+            STARTUP_IDS_MATCH if [header, fd, lo, hi] == [STARTUP_IDS_MATCH, 0, 0, 0] => {
+                Ok(u32::from(self.credentials.startup_ids_match()))
+            }
             GETGROUPS if header == GETGROUPS => self.getgroups(caller, hi as usize),
             SETGROUPS if header == SETGROUPS => self.setgroups(caller, hi as usize).map(|()| 0),
             op @ (SETUID | SETEUID) if header == op => {
