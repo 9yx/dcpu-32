@@ -60,6 +60,13 @@ fn check_renice() {
 
 fn run(start: &Startup<'_>) -> i32 {
     let option = start.operands().next();
+    if option == Some(b"--id-live") {
+        dcpu32_user::setgroups(&[0, 7, 7, 8, 999]).unwrap();
+        dcpu32_user::setegid(7).unwrap();
+        dcpu32_user::seteuid(1000).unwrap();
+        let _ = execve(b"/bin/sh", &[b"sh", b"/id-live"], &[b"PATH=/bin"]);
+        return 126;
+    }
     if option == Some(b"--nice-value") {
         use dcpu32_user::resource::{getpriority, PRIO_PROCESS};
 
