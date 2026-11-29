@@ -2,20 +2,24 @@
 #![no_main]
 extern crate alloc;
 
+#[path = "ps/namelist.rs"]
+mod namelist;
+
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 use dcpu32_programs::{
     accounts, calendar::LocalTime, calendar_format,
-    io::{diagnostic, number, write_all}, startup::Startup,
+    io::{diagnostic, number, read_bounded_file, write_all}, startup::Startup,
 };
 use dcpu32_user::{
     allocator::Allocator,
     getpid,
     process::{arguments, snapshot, snapshot_long, snapshot_with_memory, snapshot_with_start_time,
-        ProcessStatus, WaitChannel, ARGUMENT_BYTES, MAX_TASKS},
+        ProcessStatus, ARGUMENT_BYTES, MAX_TASKS},
     resource::NZERO,
     vm::PAGE_SIZE,
 };
+use namelist::Namelist;
 
 dcpu32_programs::entry!(run);
 
@@ -82,7 +86,7 @@ const DEFAULT: &[Column<'static>] = &[
     Column::new(Field::Command, b"CMD"),
 ];
 
-fn extended_listing(columns: &mut Vec<Column<'_>>, full: bool, long: bool) {
+fn extended_listing(columns: &mut Vec<Column<'_>>, full: bool, long: bool, names: &Namelist<'_>) {
     if long {
         columns.extend([Column::wide(Field::Flags, b"F", 2), Column::new(Field::State, b"S")]);
     }
@@ -98,7 +102,7 @@ fn extended_listing(columns: &mut Vec<Column<'_>>, full: bool, long: bool) {
             Column::wide(Field::Nice, b"NI", 3),
             Column::new(Field::Address, b"ADDR"),
             Column::wide(Field::SizePages, b"SZ", 7),
-            Column::wide(Field::Wait, b"WCHAN", 8),
+            Column::wide(Field::Wait, b"WCHAN", names.width().max(b"WCHAN".len())),
         ]);
     }
     if full {
@@ -194,6 +198,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut selections = Vec::new();
     let mut full = false;
     let mut long = false;
+    let mut namelist_path = None;
     while let Some(option) = args.next() {
         if option == b"--" && args.next().is_none() {
             break;
@@ -209,11 +214,19 @@ fn run(start: &Startup<'_>) -> i32 {
                 b'f' => full = true,
                 b'l' => long = true,
                 b'w' => (), // Default columns already fit within LINE_MAX.
-                b'o' | b'p' | b'g' | b'G' | b'U' | b'u' | b't' => {
+                b'o' | b'p' | b'g' | b'G' | b'U' | b'u' | b't' | b'n' => {
                     let tail = &flags[index + 1..];
                     let value = if tail.is_empty() { args.next() } else { Some(tail) };
                     let parsed = value.and_then(|value| {
-                        if flag == b'o' { format_columns(value, &mut columns) } else { select_list(flag, value, &mut selections) }
+                        match flag {
+                            b'o' => format_columns(value, &mut columns),
+                            b'n' if !value.is_empty() => {
+                                namelist_path = Some(value);
+                                Some(())
+                            }
+                            b'n' => None,
+                            _ => select_list(flag, value, &mut selections),
+                        }
                     });
                     if parsed.is_none() {
                         return usage();
@@ -227,8 +240,22 @@ fn run(start: &Startup<'_>) -> i32 {
     let listing = columns.is_empty();
     let full = full && listing;
     let long = long && listing;
+    let mut names_storage;
+    let names = if let Some(path) = namelist_path {
+        names_storage = [0; namelist::MAX_BYTES];
+        match read_bounded_file(path, &mut names_storage) {
+            Ok(Some(length)) => match Namelist::parse(&names_storage[..length]) {
+                Some(names) => names,
+                None => return namelist_error(path, b"invalid namelist"),
+            },
+            Ok(None) => return namelist_error(path, b"namelist is too large"),
+            Err(_) => return namelist_error(path, b"cannot read namelist"),
+        }
+    } else {
+        Namelist::DEFAULT
+    };
     if full || long {
-        extended_listing(&mut columns, full, long);
+        extended_listing(&mut columns, full, long, &names);
     }
     let columns = if columns.is_empty() { DEFAULT } else { &columns };
     let timezone = if full {
@@ -250,7 +277,7 @@ fn run(start: &Startup<'_>) -> i32 {
         let records = &records[..count];
         let pid = getpid()?;
         let caller = records.iter().find(|row| row.pid == pid).ok_or(dcpu32_user::ESRCH)?;
-        render(records, caller, columns, &selections, listing, timezone)
+        render(records, caller, columns, &selections, listing, timezone, &names)
     })();
     match result {
         Ok(found) => i32::from(!found),
@@ -262,13 +289,18 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn usage() -> i32 {
-    diagnostic(b"ps", b"", b"usage: ps [-aAdeflw] [-p PIDs] [-g SIDs] [-G GIDs] [-U users] [-u users] [-t terminals] [-o format]...");
+    diagnostic(b"ps", b"", b"usage: ps [-aAdeflw] [-p PIDs] [-g SIDs] [-G GIDs] [-U users] [-u users] [-t terminals] [-n namelist] [-o format]...");
     2
+}
+
+fn namelist_error(path: &[u8], message: &[u8]) -> i32 {
+    diagnostic(b"ps", path, message);
+    1
 }
 
 fn render(
     records: &[ProcessStatus], caller: &ProcessStatus, columns: &[Column<'_>],
-    selections: &[Selection], listing: bool, timezone: &[u8],
+    selections: &[Selection], listing: bool, timezone: &[u8], names: &Namelist<'_>,
 ) -> Result<bool, u32> {
     let mut line = Vec::new();
     if columns.iter().any(|column| !column.heading.is_empty()) {
@@ -313,7 +345,7 @@ fn render(
             if listing && row.state == b'Z' && matches!(column.field, Field::Command | Field::Arguments) {
                 line.extend_from_slice(b"<defunct>");
             } else {
-                cell(row, column.field, arguments, timezone, &mut line, &mut duration);
+                cell(row, column.field, arguments, timezone, names, &mut line, &mut duration);
             }
             if index + 1 < columns.len() && line.len() - start < column.width {
                 line.resize(start + column.width, b' ');
@@ -339,7 +371,7 @@ fn command(row: &ProcessStatus, output: &mut Vec<u8>) {
 }
 
 fn cell(
-    row: &ProcessStatus, field: Field, argv: &[u8], timezone: &[u8],
+    row: &ProcessStatus, field: Field, argv: &[u8], timezone: &[u8], names: &Namelist<'_>,
     output: &mut Vec<u8>, time_text: &mut String,
 ) {
     let n = match field {
@@ -362,17 +394,8 @@ fn cell(
             return;
         }
         Field::Wait => {
-            let text: &[u8] = match row.detail.expect("long snapshot wait channel").wait {
-                WaitChannel::None => b"",
-                WaitChannel::Ipc => b"ipc",
-                WaitChannel::Deferred => b"deferred",
-                WaitChannel::Uart => b"uart",
-                WaitChannel::Child => b"child",
-                WaitChannel::Timer => b"timer",
-                WaitChannel::Signal => b"signal",
-                WaitChannel::Stop => b"stop",
-            };
-            output.extend_from_slice(text);
+            let wait = row.detail.expect("long snapshot wait channel").wait;
+            output.extend_from_slice(names.label(wait));
             return;
         }
         Field::RealUser | Field::User | Field::RealGroup | Field::EffectiveGroup => {

@@ -412,6 +412,14 @@ test "$(( $(ps -p 1 -o vsz=) / 4 ))" -eq "${10}" || exit 23
 long_full=$(TZ=UTC0 ps -lfp "$$")
 case "$long_full" in *WCHAN*STIME*CMD*"sh /ps-main spaced argument") ;; *) exit 24 ;; esac
 test "$(ps -lfp "$$" -o comm=)" = sh || exit 25
+set -- $(ps -ln /etc/ps-names -p 1)
+shift 14
+test "${11}" = waitchild || exit 26
+test "$(ps -n/etc/ps-limit -p 1 -o comm=)" = sh || exit 27
+for path in /etc/ps-absent /etc/ps-duplicate /etc/ps-control /etc/ps-big; do
+    ps -ln "$path" -p 1 >/tmp/ps-names-out 2>/tmp/ps-names-error && exit 28
+    test "$?" -eq 1 && test ! -s /tmp/ps-names-out || exit 29
+done
 cat /ps-success
 """
             ps_programs = {
@@ -424,6 +432,11 @@ cat /ps-success
                 "ps-main": ps_script, "ps-success": b"ps ok\n",
                 "etc/passwd": b"root:x:0:0:root:/:/bin/sh\n",
                 "etc/group": b"staff:x:7:\nactive:x:8:\n",
+                "etc/ps-names": b"# Waiting for a child\nchild\twaitchild # comment\ntimer deadline",
+                "etc/ps-limit": b"#" + b" " * 1023,
+                "etc/ps-big": b"#" + b" " * 1024,
+                "etc/ps-duplicate": b"child waitchild\nchild other\n",
+                "etc/ps-control": b"child \x1b[31m\n",
             }, directories=("etc",))
             commands = b"ARGV_ENV_ONLY=secret sh /ps-main 'spaced argument'\ncheck-cwd --arguments \"$?\"\nexit\n"
             ps_events = temp / "ps.events"
@@ -432,7 +445,7 @@ cat /ps-success
                 expect(run(image, volume, 180_000_000, "--events", ps_events),
                        b"$ ARGV_ENV_ONLY=secret sh /ps-main 'spaced argument'\n"
                        b'ps ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
-            print("POSIX ps passed with selectors, full and long formats, wait channels and stable start times")
+            print("POSIX ps passed with selectors, full and long formats, alternate namelists and stable start times")
             limits = b"""
 test "$(ulimit)" = unlimited || exit 1
 ulimit -f 3 || exit 2
