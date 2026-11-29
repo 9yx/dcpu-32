@@ -356,6 +356,7 @@ impl Kernel {
 
     fn reap(&mut self, parent: usize, child: usize, status: u32) {
         let pid = self.tasks[child].pid;
+        self.account_reap(parent, child);
         self.tasks[child].release();
         self.finish_wait(parent, pid, status);
     }

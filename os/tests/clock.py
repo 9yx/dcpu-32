@@ -12,4 +12,4 @@ for image in images:
     )
     assert result.returncode == 0, result
     assert result.stdout == b"clock ok\nconsole: stopped\n", result
-print("POSIX monotonic and realtime clocks, clock setting, alarm, idle wakeup and signal interruption passed")
+print("POSIX clocks, process CPU accounting, waited-child time and idle wakeup passed")

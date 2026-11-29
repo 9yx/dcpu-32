@@ -76,6 +76,9 @@ pub const MASKED_EXCHANGE_BUFFER: u32 = 40;
 /// (address and length), and the number of pairs. The receiver sees the total.
 pub const CALL_WRITE_VECTOR: u32 = 41;
 pub const CALL_READ_VECTOR: u32 = 42;
+/// A returns elapsed ticks, B/C/X/Y return own and waited-child CPU ticks.
+pub const PROCESS_TIMES: u32 = 46;
+pub const CLK_TCK: usize = 100;
 pub const IO_VECTOR_MAX: usize = 16;
 pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;

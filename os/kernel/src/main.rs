@@ -39,13 +39,17 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     kernel.start(&entries[..count], archive);
     kernel.init_realtime(interrupts::realtime_epoch());
-    kernel.selected()
+    let selected = kernel.selected();
+    kernel.account_dispatch(interrupts::now_low());
+    selected
 }
 
 /// `saved` points to a complete snapshot on the private supervisor stack.
 #[no_mangle]
 pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut Context {
+    let entered = interrupts::now_low();
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
+    kernel.account_trap(entered, cause == 1);
     let frame = unsafe { ptr::read(saved) };
     let changes_timer = cause == 1 && frame.changes_timer();
     let waiting = kernel.waiting_for_uart();
@@ -75,6 +79,9 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }
+    let now = interrupts::now_low();
+    kernel.account_kernel(entered, now);
+    kernel.account_dispatch(now);
     selected
 }
 
@@ -98,6 +105,7 @@ pub extern "C" fn kernel_wake() -> *mut Context {
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }
+    kernel.account_dispatch(interrupts::now_low());
     selected
 }
 

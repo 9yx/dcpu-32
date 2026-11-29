@@ -2,12 +2,31 @@
 pub use crate::stat::Timespec;
 use crate::{EINTR, EINVAL, EIO, EOVERFLOW};
 use dcpu32_os_abi::{
-    ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
+    ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US, PROCESS_TIMES,
 };
 
 pub const CLOCK_MONOTONIC: i32 = 1;
 pub const CLOCK_REALTIME: i32 = 0;
 pub const TIMER_ABSTIME: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessTimes {
+    pub user: i32,
+    pub system: i32,
+    pub children_user: i32,
+    pub children_system: i32,
+}
+
+/// Return elapsed board time and CPU counters in sysconf(SC_CLK_TCK) units.
+pub fn times() -> Result<(i32, ProcessTimes), u32> {
+    let reply = crate::transport::invoke(PROCESS_TIMES, 0, [0; 4]);
+    if reply.status != 0 {
+        return Err(errno(reply.words[0]));
+    }
+    let [user, system, children_user, children_system] = reply.words.map(|ticks| ticks as i32);
+    Ok((reply.endpoint as i32, ProcessTimes { user, system, children_user, children_system }))
+}
 
 fn read_operation(clock: i32) -> Result<u32, u32> {
     match clock {

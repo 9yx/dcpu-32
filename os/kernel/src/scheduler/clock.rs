@@ -2,7 +2,7 @@
 use super::{Context, Kernel, Receive, State, B, EINVAL, EPERM, EX, SERVER};
 use dcpu32_os_abi::{
     signal::SIGALRM, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
-    RECEIVE_DEADLINE, RECEIVE_EVENT,
+    PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
 };
 
 const EINTR: u32 = 4;
@@ -11,7 +11,7 @@ const QUANTUM_US: u32 = 10_000;
 
 impl Context {
     pub(crate) fn clock_call(&self) -> bool {
-        matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM)
+        matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_TIMES)
             || self.timed_receive()
     }
 

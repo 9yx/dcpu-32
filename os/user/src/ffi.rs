@@ -1310,6 +1310,22 @@ pub extern "C" fn _exit(status: c_int) -> ! {
 }
 
 /// # Safety
+/// A non-null result points to writable storage for a struct tms.
+#[no_mangle]
+pub unsafe extern "C" fn times(result: *mut crate::time::ProcessTimes) -> c_long {
+    if result.is_null() {
+        return failure(EFAULT) as c_long;
+    }
+    match crate::time::times() {
+        Ok((elapsed, value)) => {
+            unsafe { result.write(value) };
+            elapsed as c_long
+        }
+        Err(error) => failure(error as c_int) as c_long,
+    }
+}
+
+/// # Safety
 /// A non-null result points to writable timespec storage.
 #[no_mangle]
 pub unsafe extern "C" fn clock_getres(clock: c_int, result: *mut crate::stat::Timespec) -> c_int {

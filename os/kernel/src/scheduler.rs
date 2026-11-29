@@ -15,11 +15,13 @@ use dcpu32_os_abi::{
     SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
+mod accounting;
 mod clock;
 mod process;
 mod signal;
 mod vectors;
 pub use vectors::{BufferOperation, VectorCopy};
+use accounting::{CpuTimes, SystemCharge};
 use vectors::VectorGrant;
 use process::{JobChange, Membership, WaitTarget};
 use signal::{InterruptedCall, SignalWait, Signals, UserIds};
@@ -115,6 +117,7 @@ struct Task {
     job_change: Option<JobChange>,
     signals: Signals,
     user_ids: UserIds,
+    cpu_times: CpuTimes,
     interrupted: InterruptedCall,
     vector: VectorGrant,
 }
@@ -132,6 +135,7 @@ impl Task {
         job_change: None,
         signals: Signals::EMPTY,
         user_ids: UserIds::ROOT,
+        cpu_times: CpuTimes::ZERO,
         interrupted: InterruptedCall::None,
         vector: VectorGrant::EMPTY,
     };
@@ -228,6 +232,8 @@ pub struct Kernel {
     realtime: u64,
     clock_raw: u64,
     clock_elapsed: u64,
+    dispatched_at: u32,
+    system_charge: Option<SystemCharge>,
     tty_recheck: bool,
     // The POSIX task can wait for the archive while it owns an app's call.
     reply_owner: [Option<usize>; MAX_TASKS],
@@ -257,6 +263,8 @@ impl Kernel {
             realtime: 0,
             clock_raw: 0,
             clock_elapsed: 0,
+            dispatched_at: 0,
+            system_charge: None,
             tty_recheck: false,
             reply_owner: [None; MAX_TASKS],
             archive: false,
@@ -562,6 +570,7 @@ impl Kernel {
             job_change: None,
             signals: self.tasks[parent].signals.forked(frame.root),
             user_ids: self.tasks[parent].user_ids,
+            cpu_times: CpuTimes::ZERO,
             interrupted: InterruptedCall::None,
             vector: VectorGrant::EMPTY,
         };
@@ -951,6 +960,7 @@ impl Kernel {
                 self.copy_client_buffer(op == COPY_TO_CALLER, transfer)
             }
             (dcpu32_os_abi::CLOCK_MONOTONIC_US, caller) => self.clock_reply(caller, self.clock_elapsed),
+            (dcpu32_os_abi::PROCESS_TIMES, caller) => self.times_reply(caller),
             (dcpu32_os_abi::CLOCK_REALTIME_US, caller) => self.clock_reply(caller, self.realtime),
             (dcpu32_os_abi::CLOCK_SET_REALTIME_US, caller) => {
                 self.set_realtime(caller, frame.regs[B], frame.regs[C]);

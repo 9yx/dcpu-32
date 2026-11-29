@@ -7,7 +7,7 @@ use dcpu32_user::signal::{
     SA_RESTART, SIGALRM, SIG_SETMASK, SIGUSR1,
 };
 use dcpu32_user::time::{
-    alarm, clock_getres, clock_gettime, clock_nanosleep, clock_settime, nanosleep, Timespec,
+    alarm, clock_getres, clock_gettime, clock_nanosleep, clock_settime, nanosleep, times, ProcessTimes, Timespec,
     CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME,
 };
 use dcpu32_user::{close, exit, fork, getpid, pipe, read, setuid, waitpid, write, EINTR, EPERM};
@@ -81,7 +81,51 @@ fn check_alarm() {
     SIGNAL_SEEN.store(false, Relaxed);
 }
 
+fn check_process_times() {
+    use dcpu32_user::{config::{sysconf, SC_CLK_TCK}, ffi};
+
+    assert_eq!(sysconf(SC_CLK_TCK), Ok(Some(100)));
+    let (before, own) = times().unwrap();
+    nanosleep(Timespec::new(0, 100_000_000), None).unwrap();
+    let (after_sleep, after) = times().unwrap();
+    assert!(after_sleep - before >= 10);
+    assert!(after.user - own.user < 3);
+    assert!(after.system - own.system < 3);
+
+    let (reader, writer) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        let (_, fresh) = times().unwrap();
+        assert!(fresh.user < 3);
+        assert_eq!((fresh.children_user, fresh.children_system), (0, 0));
+        close(reader).unwrap();
+        while times().unwrap().1.user - fresh.user < 3 {
+            for step in 0..60_000 {
+                core::hint::black_box(step);
+            }
+        }
+        assert_eq!(write(writer, b"x"), Ok(1));
+        exit(0);
+    }
+    close(writer).unwrap();
+    assert_eq!(read(reader, &mut [0]), Ok(1));
+    assert_eq!(read(reader, &mut [0]), Ok(0));
+    close(reader).unwrap();
+    let (_, before_wait) = times().unwrap();
+    assert_eq!(before_wait.children_user, after.children_user);
+    assert_eq!(before_wait.children_system, after.children_system);
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+
+    let mut c = ProcessTimes::default();
+    assert!(unsafe { ffi::times(&mut c) } >= after_sleep);
+    assert!(c.children_user > before_wait.children_user);
+    assert!(c.system >= before_wait.system);
+    assert_eq!(unsafe { ffi::times(core::ptr::null_mut()) }, -1);
+    assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, 14);
+}
+
 fn run() -> i32 {
+    check_process_times();
     check_realtime();
     check_alarm();
     assert_eq!(clock_getres(CLOCK_MONOTONIC), Ok(Timespec::new(0, 1000)));

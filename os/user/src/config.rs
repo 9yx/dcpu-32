@@ -1,5 +1,5 @@
 //! System limits for the guest ABI.
-use dcpu32_os_abi::{signal::SIGNALS, vm::PAGE_SIZE, ARG_MAX, CHILD_MAX, IO_VECTOR_MAX};
+use dcpu32_os_abi::{signal::SIGNALS, vm::PAGE_SIZE, ARG_MAX, CHILD_MAX, CLK_TCK, IO_VECTOR_MAX};
 
 use crate::{descriptors::OPEN_MAX, pathname::SYMLOOP_MAX, EINVAL, NGROUPS_MAX};
 
@@ -10,6 +10,7 @@ pub(crate) const STREAM_MAX: usize = OPEN_MAX;
 pub const SC_ARG_MAX: i32 = 13;
 pub const SC_ATEXIT_MAX: i32 = 15;
 pub const SC_CHILD_MAX: i32 = 21;
+pub const SC_CLK_TCK: i32 = 22;
 pub const SC_IOV_MAX: i32 = 33;
 pub const SC_JOB_CONTROL: i32 = 35;
 pub const SC_MONOTONIC_CLOCK: i32 = 43;
@@ -34,6 +35,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_ARG_MAX => ARG_MAX,
         SC_ATEXIT_MAX => ATEXIT_MAX,
         SC_CHILD_MAX => CHILD_MAX,
+        SC_CLK_TCK => CLK_TCK,
         SC_IOV_MAX => IO_VECTOR_MAX,
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
         SC_MONOTONIC_CLOCK => 202405,
@@ -60,6 +62,7 @@ mod tests {
             ("ARG_MAX", SC_ARG_MAX),
             ("ATEXIT_MAX", SC_ATEXIT_MAX),
             ("CHILD_MAX", SC_CHILD_MAX),
+            ("CLK_TCK", SC_CLK_TCK),
             ("IOV_MAX", SC_IOV_MAX),
             ("JOB_CONTROL", SC_JOB_CONTROL),
             ("MONOTONIC_CLOCK", SC_MONOTONIC_CLOCK),

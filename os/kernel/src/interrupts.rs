@@ -23,6 +23,11 @@ pub fn now() -> u64 {
     u64::from(low) | (u64::from(high) << 32)
 }
 
+#[inline]
+pub fn now_low() -> u32 {
+    unsafe { NOW_LO.read_volatile() }
+}
+
 pub fn realtime_epoch() -> u64 {
     let low = unsafe { REALTIME_LO.read_volatile() };
     let high = unsafe { REALTIME_HI.read_volatile() };
