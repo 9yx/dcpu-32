@@ -26,6 +26,8 @@ main:
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
+    CALL fully_buffered_stdout
+    BNE A, ZERO, fail
     CALL fork
     BEQ A, ZERO, exec_child
     SET J, A
@@ -70,6 +72,10 @@ exec_child:
     JMP fail
 
 immediate_child:
+    LA B, stdout
+    LDW B, [B]
+    LA A, skipped_output
+    CALL fputs
     LI A, 5
     CALL _Exit
 
@@ -115,6 +121,8 @@ from_exec:
     JMP fail
 
 register_handlers:
+    CALL fully_buffered_stdout
+    BNE A, ZERO, fail
     LA A, first_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -161,16 +169,24 @@ first_handler:
     LDW A, [B]
     LI C, 31
     BNE A, C, fail
-    LI A, 1
-    LA B, callbacks_ok
-    LI C, 13
-    JMP write
+    LA B, stdout
+    LDW B, [B]
+    LA A, callbacks_ok
+    JMP fputs
 
 boot_handler:
-    LI A, 1
-    LA B, boot_ok
-    LI C, 7
-    JMP write
+    LA B, stdout
+    LDW B, [B]
+    LA A, boot_ok
+    JMP fputs
+
+fully_buffered_stdout:
+    LA A, stdout
+    LDW A, [A]
+    SET B, ZERO
+    SET C, ZERO ; _IOFBF
+    LI X, 1024
+    JMP setvbuf
 
 fail:
     ADDI SP, SP, -16
@@ -190,8 +206,9 @@ marker_prefix: .asciz "STAR"
 marker_env:    .asciz "START=guest"
 empty_name:    .asciz "EMPTY"
 empty_env:     .asciz "EMPTY="
-callbacks_ok:  .ascii "callbacks ok\n"
-boot_ok:       .ascii "crt ok\n"
+callbacks_ok:  .asciz "callbacks ok\n"
+boot_ok:       .asciz "crt ok\n"
+skipped_output: .asciz "unexpected _Exit flush\n"
 
 .bss
 .balign 4

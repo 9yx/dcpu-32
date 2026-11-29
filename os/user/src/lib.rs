@@ -88,6 +88,8 @@ pub mod time;
 mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod stdio;
 #[cfg(target_arch = "dcpu32")]
 pub mod uio;
 #[cfg(target_arch = "dcpu32")]

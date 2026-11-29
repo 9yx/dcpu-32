@@ -1,9 +1,68 @@
 #ifndef _DCPU32_STDIO_H
 #define _DCPU32_STDIO_H
 
+#include <sys/types.h>
+
+#ifndef NULL
+#ifdef __cplusplus
+#define NULL 0
+#else
+#define NULL ((void *)0)
+#endif
+#endif
+#define EOF (-1)
+#define BUFSIZ 1024
+#define FOPEN_MAX 29
+#define _IOFBF 0
+#define _IOLBF 1
+#define _IONBF 2
+
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+
+typedef struct __dcpu_file FILE;
+typedef off_t fpos_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+extern FILE *stdin;
+extern FILE *stdout;
+extern FILE *stderr;
+
+FILE *fopen(const char *path, const char *mode);
+FILE *fdopen(int fd, const char *mode);
+FILE *freopen(const char *path, const char *mode, FILE *stream);
+int fclose(FILE *stream);
+int fflush(FILE *stream);
+void setbuf(FILE *stream, char *buffer);
+int setvbuf(FILE *stream, char *buffer, int mode, size_t size);
+size_t fread(void *buffer, size_t size, size_t count, FILE *stream);
+size_t fwrite(const void *buffer, size_t size, size_t count, FILE *stream);
+int fgetc(FILE *stream);
+int getc(FILE *stream);
+int getchar(void);
+int ungetc(int ch, FILE *stream);
+char *fgets(char *text, int size, FILE *stream);
+int fputc(int ch, FILE *stream);
+int putc(int ch, FILE *stream);
+int putchar(int ch);
+int fputs(const char *text, FILE *stream);
+int puts(const char *text);
+int fseek(FILE *stream, long offset, int whence);
+int fseeko(FILE *stream, off_t offset, int whence);
+long ftell(FILE *stream);
+off_t ftello(FILE *stream);
+int fgetpos(FILE *stream, fpos_t *position);
+int fsetpos(FILE *stream, const fpos_t *position);
+void rewind(FILE *stream);
+void clearerr(FILE *stream);
+int feof(FILE *stream);
+int ferror(FILE *stream);
+int fileno(FILE *stream);
 int rename(const char *old_path, const char *new_path);
 int renameat(int oldfd, const char *old_path, int newfd, const char *new_path);
 #ifdef __cplusplus

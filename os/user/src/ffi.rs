@@ -2,12 +2,14 @@
 
 mod environment;
 mod exec;
+mod stdio;
 mod termination;
 pub(crate) use environment::caller_path;
 pub use environment::{environ, getenv};
 pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
 pub(crate) use exec::encode_c_arguments;
 pub use termination::{atexit, exit, _Exit};
+pub use stdio::*;
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;

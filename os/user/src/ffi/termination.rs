@@ -37,6 +37,7 @@ pub extern "C" fn exit(status: c_int) -> ! {
             unsafe { handler() };
         }
     }
+    super::stdio::flush_at_exit();
     _Exit(status)
 }
 

@@ -132,6 +132,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "stdio-probe"
+path = "src/bin/stdio-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "poll-probe"
 path = "src/bin/poll-probe.rs"
 test = false

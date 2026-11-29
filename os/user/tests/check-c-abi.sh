@@ -43,6 +43,15 @@ int check_termination(void (*cleanup)(void)) {
     if (!getenv("HOME")) exit(EXIT_SUCCESS);
     return 0;
 }
+_Static_assert(sizeof(fpos_t) == sizeof(off_t), "stdio positions");
+int check_stdio(FILE *stream, char *bytes) {
+    fpos_t position;
+    return setvbuf(stream, NULL, _IOLBF, BUFSIZ) == 0 &&
+           fwrite("test", 1, 4, stream) == 4 && fflush(NULL) == 0 &&
+           fseeko(stream, 0, SEEK_SET) == 0 && fread(bytes, 1, 4, stream) == 4 &&
+           fgetpos(stream, &position) == 0 && fsetpos(stream, &position) == 0 &&
+           fclose(stream) == 0;
+}
 int check_exec_family(char **argv, char **envp) {
     return execv(argv[0], argv) || execvp(argv[0], argv) ||
            execl(argv[0], argv[0], (char *)0) ||
@@ -291,5 +300,11 @@ for server in posix-server posix-server-9p; do
     "$emulator" run "$tmp/crt.bin" 18000000 --ram-mib 16 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'callbacks ok\ncrt ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$bins/stdio-probe" "$bins/$server" \
+        "$tmp/stdio.bin" "$@"
+    "$emulator" run "$tmp/stdio.bin" 20000000 --ram-mib 16 \
+        --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
+    printf 'stdio ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
 done
