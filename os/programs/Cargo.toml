@@ -39,6 +39,16 @@ test = false
 bench = false
 
 [[bin]]
+name = "mkdir"
+test = false
+bench = false
+
+[[bin]]
+name = "rmdir"
+test = false
+bench = false
+
+[[bin]]
 name = "touch"
 test = false
 bench = false

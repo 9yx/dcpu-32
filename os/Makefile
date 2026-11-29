@@ -27,7 +27,8 @@ shell-image: $(OUT)/shell.bin
 	install -m 755 "$(BINS)/sh" "$(BINS)/cat" "$(BINS)/wc" "$(BINS)/unlink" "$(BINS)/touch" "$(BINS)/date" "$(BINS)/chmod" "$(OUT)/shell-root/bin"
 	install -m 755 "$(BINS)/test" "$(OUT)/shell-root/bin/test"
 	install -m 755 "$(BINS)/test" "$(OUT)/shell-root/bin/["
-	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$(OUT)/shell.ustar" bin bin/sh bin/cat bin/wc bin/unlink bin/touch bin/date bin/test "bin/[" bin/chmod
+	install -m 755 "$(BINS)/mkdir" "$(BINS)/rmdir" "$(OUT)/shell-root/bin"
+	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$(OUT)/shell.ustar" bin bin/sh bin/cat bin/wc bin/unlink bin/touch bin/date bin/test "bin/[" bin/chmod bin/mkdir bin/rmdir
 
 shell: shell-image
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32

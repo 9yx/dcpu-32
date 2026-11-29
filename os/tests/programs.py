@@ -1486,6 +1486,59 @@ check-cwd --file-mode /tmp/outside
             for image in shell_images:
                 expect(run(image, chmod_volume, 155_000_000, "--events", events), expected)
             print("POSIX chmod passed with symbolic modes, umask, recursive links and unprivileged post-order traversal")
+            directories_main = b"check-cwd --unprivileged-directories\n"
+            directories_work = br"""
+umask 777
+mkdir -pm u=rx,g=x,o= clean//deep///
+check-cwd --file-mode clean
+check-cwd --file-mode clean/deep
+mkdir -p -m 000 clean/deep
+check-cwd --file-mode clean/deep
+rmdir -p clean//deep///
+check-cwd --arguments "$?"
+mkdir -m 0750 numeric
+mkdir -m -w symbolic
+mkdir -m a-w explicit
+check-cwd --file-mode numeric
+check-cwd --file-mode symbolic
+check-cwd --file-mode explicit
+mkdir -- -dash
+rmdir -- -dash
+check-cwd --arguments "$?"
+mkdir -p blocked/remove
+touch blocked/keep
+mkdir -p link
+check-cwd --arguments "$?"
+rmdir link/
+check-cwd --arguments "$?"
+mkdir -p blocked/keep/sub good/last
+check-cwd --arguments "$?"
+check-cwd --file-mode good/last
+rmdir -p blocked/remove good/last
+check-cwd --arguments "$?"
+rmdir blocked/remove good
+check-cwd --arguments "$?"
+check-cwd --file-mode blocked/keep
+umask
+"""
+            directories_volume = temp / "directories.ustar"
+            directory_programs = {name: programs[name] for name in ("bin/sh", "bin/touch", "bin/check-cwd")}
+            for name in ("mkdir", "rmdir"):
+                directory_programs[f"bin/{name}"] = (args.bins / name).read_bytes()
+            disk(directories_volume, directory_programs, {
+                "directories-main": directories_main, "directories-work": directories_work,
+            })
+            commands = b"sh /directories-main\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /directories-main\n300\n510\n510\n[0]\n750\n777\n555\n[0]\n[0]\n"
+                        b"rmdir: link/: path component is not a directory\n[1]\n"
+                        b"mkdir: blocked/keep/sub: path component is not a directory\n[1]\n000\n"
+                        b"rmdir: blocked: directory not empty\n[1]\n"
+                        b"rmdir: blocked/remove: directory does not exist\n"
+                        b"rmdir: good: directory does not exist\n[1]\n000\n0777\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, directories_volume, 155_000_000, "--events", events), expected)
+            print("POSIX mkdir and rmdir passed with restrictive umask, symlinks and partial ancestor removal")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

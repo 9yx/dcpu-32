@@ -60,6 +60,15 @@ fn run(start: &Startup<'_>) -> i32 {
         let _ = execve(b"/bin/chmod", &[b"chmod", b"-R", b"a-rwx", b"/tmp/tree/nested"], &[]);
         return 126;
     }
+    if option == Some(b"--unprivileged-directories") {
+        mkdir(b"/tmp/dirs", 0o700).unwrap();
+        dcpu32_user::chown(b"/tmp/dirs", 1000, 100).unwrap();
+        dcpu32_user::symlink(b"blocked", b"/tmp/dirs/link").unwrap();
+        chdir(b"/tmp/dirs").unwrap();
+        dcpu32_user::setuid(1000).unwrap();
+        let _ = execve(b"/bin/sh", &[b"sh", b"/directories-work"], &[b"PATH=/bin"]);
+        return 126;
+    }
     if option == Some(b"--effective-test") {
         use dcpu32_user::{access, seteuid, R_OK};
         seteuid(1000).unwrap();
