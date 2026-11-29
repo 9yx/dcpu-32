@@ -129,6 +129,13 @@ impl Stream {
     pub(crate) fn read(
         &mut self, io: &mut impl Descriptor, buffer: &mut [u8], output: &mut [MaybeUninit<u8>],
     ) -> Transfer {
+        self.read_until(io, buffer, output, None)
+    }
+
+    pub(crate) fn read_until(
+        &mut self, io: &mut impl Descriptor, buffer: &mut [u8], output: &mut [MaybeUninit<u8>],
+        delimiter: Option<u8>,
+    ) -> Transfer {
         if output.is_empty() || self.eof {
             return Ok(0);
         }
@@ -137,24 +144,33 @@ impl Stream {
         let mut done = 0;
         if let Some(byte) = self.pushback.take() {
             output[0].write(byte);
+            if delimiter == Some(byte) {
+                return Ok(1);
+            }
             done = 1;
         }
         while done < output.len() {
             let available = self.end - self.start;
             if available != 0 {
-                let count = available.min(output.len() - done);
-                for (to, &from) in output[done..done + count].iter_mut().zip(&buffer[self.start..self.start + count]) {
+                let limit = available.min(output.len() - done);
+                let bytes = &buffer[self.start..self.start + limit];
+                let end = delimiter.and_then(|value| bytes.iter().position(|&byte| byte == value));
+                let count = end.map_or(limit, |at| at + 1);
+                for (to, &from) in output[done..done + count].iter_mut().zip(&bytes[..count]) {
                     to.write(from);
                 }
                 self.start += count;
                 done += count;
+                if end.is_some() {
+                    return Ok(done);
+                }
                 continue;
             }
             self.start = 0;
             self.end = 0;
-            let direct = output.len() - done >= buffer.len();
+            let direct = buffer.is_empty() || (delimiter.is_none() && output.len() - done >= buffer.len());
             let target = if direct {
-                &mut output[done..]
+                if delimiter.is_some() { &mut output[done..done + 1] } else { &mut output[done..] }
             } else {
                 // u8 and MaybeUninit<u8> have the same layout and all bytes
                 // exposed from this buffer were initialized by the descriptor.
@@ -165,7 +181,12 @@ impl Stream {
                     self.eof = true;
                     break;
                 }
-                Ok(count) if direct => done += count,
+                Ok(count) if direct => {
+                    done += count;
+                    if delimiter.is_some() && delimiter == Some(unsafe { output[done - 1].assume_init() }) {
+                        return Ok(done);
+                    }
+                }
                 Ok(count) => self.end = count,
                 Err(error) => {
                     self.error = true;

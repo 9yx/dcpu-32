@@ -25,6 +25,7 @@ main:
     BNE A, ZERO, fail
     CALL formatted_abi
     CALL mapped_abi
+    CALL heap_abi
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -271,6 +272,21 @@ mapped_abi:
     LDW I, [SP+40]
     LDW L, [SP+44]
     ADDI SP, SP, 48
+    RET
+
+heap_abi:
+    ADDI SP, SP, -32
+    STW L, [SP+28]
+    LI A, -1 ; SIZE_MAX
+    LI B, 2
+    CALL calloc
+    BNE A, ZERO, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 12 ; ENOMEM
+    BNE A, B, fail
+    LDW L, [SP+28]
+    ADDI SP, SP, 32
     RET
 
 fail:

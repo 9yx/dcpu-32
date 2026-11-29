@@ -8,6 +8,7 @@ use crate::{
 };
 
 use super::{c_string, report, with_file, write_bytes, Buffering, File, EOF, WRITE};
+use crate::ffi::allocation::grow_buffer;
 
 unsafe fn argument(args: &mut VaList<'_>, kind: Kind) -> Argument {
     use Argument::{Address, Integer};
@@ -157,4 +158,73 @@ pub unsafe extern "C" fn sprintf(output: *mut c_char, format: *const c_char, mut
 #[no_mangle]
 pub unsafe extern "C" fn vsprintf(output: *mut c_char, format: *const c_char, mut args: VaList<'_>) -> c_int {
     unsafe { array(output, usize::MAX, format, &mut args) }
+}
+
+struct Allocated {
+    address: *mut u8,
+    capacity: usize,
+    stored: usize,
+}
+
+impl Allocated {
+    fn reserve(&mut self, bytes: usize) -> Result<(), u32> {
+        let needed = self.stored.checked_add(bytes).and_then(|n| n.checked_add(1)).ok_or(crate::EOVERFLOW)?;
+        if self.capacity < needed {
+            (self.address, self.capacity) = unsafe { grow_buffer(self.address, needed)? };
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Allocated {
+    fn drop(&mut self) {
+        unsafe { crate::allocator::release(self.address) };
+    }
+}
+
+impl Output for Allocated {
+    type Error = u32;
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), u32> {
+        if !bytes.is_empty() {
+            self.reserve(bytes.len())?;
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.address.add(self.stored), bytes.len()) };
+            self.stored += bytes.len();
+        }
+        Ok(())
+    }
+
+    fn repeat(&mut self, byte: u8, count: usize) -> Result<(), u32> {
+        if count != 0 {
+            self.reserve(count)?;
+            unsafe { self.address.add(self.stored).write_bytes(byte, count) };
+            self.stored += count;
+        }
+        Ok(())
+    }
+}
+
+unsafe fn allocated(output: *mut *mut c_char, format: *const c_char, args: &mut VaList<'_>) -> c_int {
+    report((|| {
+        if output.is_null() {
+            return Err(EINVAL);
+        }
+        unsafe { output.write(ptr::null_mut()) };
+        let mut out = Allocated { address: ptr::null_mut(), capacity: 0, stored: 0 };
+        let length = unsafe { render(format, args, &mut out) }?;
+        out.reserve(0)?;
+        unsafe { out.address.add(out.stored).write(0) };
+        unsafe { output.write(core::mem::replace(&mut out.address, ptr::null_mut()).cast()) };
+        Ok(length)
+    })(), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn asprintf(output: *mut *mut c_char, format: *const c_char, mut args: ...) -> c_int {
+    unsafe { allocated(output, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vasprintf(output: *mut *mut c_char, format: *const c_char, mut args: VaList<'_>) -> c_int {
+    unsafe { allocated(output, format, &mut args) }
 }

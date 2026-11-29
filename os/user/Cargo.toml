@@ -144,6 +144,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "heap-probe"
+path = "src/bin/heap-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "poll-probe"
 path = "src/bin/poll-probe.rs"
 test = false

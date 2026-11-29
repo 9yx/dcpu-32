@@ -48,6 +48,8 @@ int getc(FILE *stream);
 int getchar(void);
 int ungetc(int ch, FILE *stream);
 char *fgets(char *text, int size, FILE *stream);
+ssize_t getline(char **text, size_t *capacity, FILE *stream);
+ssize_t getdelim(char **text, size_t *capacity, int delimiter, FILE *stream);
 int fputc(int ch, FILE *stream);
 int putc(int ch, FILE *stream);
 int putchar(int ch);
@@ -74,6 +76,8 @@ int snprintf(char *output, size_t size, const char *format, ...);
 int vsnprintf(char *output, size_t size, const char *format, va_list args);
 int sprintf(char *output, const char *format, ...);
 int vsprintf(char *output, const char *format, va_list args);
+int asprintf(char **output, const char *format, ...);
+int vasprintf(char **output, const char *format, va_list args);
 int rename(const char *old_path, const char *new_path);
 int renameat(int oldfd, const char *old_path, int newfd, const char *new_path);
 #ifdef __cplusplus

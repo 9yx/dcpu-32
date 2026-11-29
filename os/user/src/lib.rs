@@ -4,6 +4,8 @@
 //! User-side interfaces for the DCPU-32 microkernel.
 
 pub mod archive;
+#[cfg(any(target_arch = "dcpu32", test))]
+pub mod allocator;
 mod credentials;
 mod descriptors;
 pub mod dirent;

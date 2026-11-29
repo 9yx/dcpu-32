@@ -56,6 +56,15 @@ int check_formatted(char *text, size_t size, const char *format, ...) {
     va_end(args);
     return count;
 }
+int check_heap(FILE *stream) {
+    char *text = NULL;
+    size_t capacity = 0;
+    ssize_t length = getline(&text, &capacity, stream);
+    free(text);
+    if (length < 0 || asprintf(&text, "%ld", (long)length) < 0) return 0;
+    free(text);
+    return 1;
+}
 int check_stdio(FILE *stream, char *bytes) {
     fpos_t position;
     return setvbuf(stream, NULL, _IOLBF, BUFSIZ) == 0 &&
@@ -318,5 +327,11 @@ for server in posix-server posix-server-9p; do
     "$emulator" run "$tmp/stdio.bin" 20000000 --ram-mib 16 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'stdio ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$bins/heap-probe" "$bins/$server" \
+        "$tmp/heap.bin" "$@"
+    "$emulator" run "$tmp/heap.bin" 20000000 --ram-mib 16 \
+        --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
+    printf 'heap ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
 done

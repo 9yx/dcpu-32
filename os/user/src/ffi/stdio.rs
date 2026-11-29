@@ -2,7 +2,9 @@
 //!
 //! As with the rest of this runtime, each address space has one thread.
 //! A caller must keep stream arguments and C data ranges valid for the call.
+mod line;
 mod print;
+pub use line::{getdelim, getline};
 pub use print::*;
 
 use core::{
