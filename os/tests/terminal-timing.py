@@ -49,6 +49,13 @@ for image in images:
                     expect(process, line)
                 send(process, b"ok\r")
                 expect(process, b"ok\r\n")
+                expect(process, b"newline echo\r\n")
+                send(process, b"silent\r")
+                expect(process, b"\r\n")
+                expect(process, b"kill echo\r\n")
+                send(process, b"bad/good\r")
+                expect(process, b"bad/\r\n")
+                expect(process, b"good\r\n")
                 expect(process, b"terminal timing ok\n")
                 expect(process, b"console: stopped\n")
                 assert process.wait(timeout=6) == 0
@@ -58,4 +65,4 @@ for image in images:
                 _, diagnostics = process.communicate()
                 print(diagnostics.decode(errors="replace"), file=sys.stderr)
                 raise
-print("POSIX terminal timing, queue controls and character mappings passed")
+print("POSIX terminal timing, queue controls, character mappings and echo passed")

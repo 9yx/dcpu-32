@@ -16,6 +16,8 @@ pub const ECHOE: u32 = 4;
 pub const ISIG: u32 = 8;
 pub const NOFLSH: u32 = 16;
 pub const TOSTOP: u32 = 64;
+pub const ECHOK: u32 = 128;
+pub const ECHONL: u32 = 256;
 
 pub const TCSANOW: u32 = 0;
 pub const TCSADRAIN: u32 = 1;
@@ -33,13 +35,15 @@ pub const VMIN: usize = 4;
 pub const VTIME: usize = 5;
 pub const VINTR: usize = 6;
 pub const VSUSP: usize = 7;
-pub const NCCS: usize = 8;
+pub const VQUIT: usize = 8;
+pub const NCCS: usize = 9;
 // Old requests omit presence bits for attributes that they do not support.
 const HAS_VSUSP: u32 = 1 << 21;
 const HAS_TOSTOP: u32 = 1 << 23;
 const INPUT_FLAGS: u32 = ICRNL | IGNCR | INLCR | ISTRIP;
 const OUTPUT_FLAGS: u32 = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
-const LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH | TOSTOP;
+pub(crate) const LEGACY_LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH | TOSTOP;
+const LOCAL_FLAGS: u32 = LEGACY_LOCAL_FLAGS | ECHOK | ECHONL;
 pub(crate) const READ_CONTROLS_PRESENT: u32 = 1 << 31;
 
 #[repr(C)]
@@ -53,6 +57,7 @@ pub struct Termios {
 }
 
 impl Termios {
+    pub(crate) const LEGACY_WIRE_LEN: usize = 16 + VQUIT;
     pub(crate) const WIRE_LEN: usize = 16 + NCCS;
 
     pub const INITIAL: Self = Self {
@@ -60,28 +65,31 @@ impl Termios {
         c_oflag: 0,
         c_cflag: 0,
         c_lflag: ICANON | ECHO | ECHOE | ISIG,
-        c_cc: [4, 0x7f, 0x15, 0, 1, 0, 3, 0x1a],
+        c_cc: [4, 0x7f, 0x15, 0, 1, 0, 3, 0x1a, 0x1c],
     };
 
     pub(crate) fn encode(self) -> (u32, u32) {
-        let [eof, erase, kill, eol, _, _, intr, susp] = self.c_cc;
+        let [eof, erase, kill, eol, _, _, intr, susp, _] = self.c_cc;
         let input = self.c_iflag & ICRNL;
-        let local = self.c_lflag & LOCAL_FLAGS;
+        let local = self.c_lflag & LEGACY_LOCAL_FLAGS;
         let flags = input | (u32::from(intr) << 8) | (local << 16) | HAS_VSUSP | HAS_TOSTOP | (u32::from(susp) << 24);
         (flags, u32::from_le_bytes([eof, erase, kill, eol]))
     }
 
     pub(crate) fn decode(flags: u32, chars: u32, previous: Self) -> Self {
         let susp = if flags & HAS_VSUSP != 0 { (flags >> 24) as u8 } else { previous.c_cc[VSUSP] };
-        let mut local = (flags >> 16) & LOCAL_FLAGS;
+        let mut local = (flags >> 16) & LEGACY_LOCAL_FLAGS;
         if flags & HAS_TOSTOP == 0 {
             local = (local & !TOSTOP) | (previous.c_lflag & TOSTOP);
         }
         let [eof, erase, kill, eol] = chars.to_le_bytes();
         Self {
             c_iflag: (previous.c_iflag & !ICRNL) | (flags & ICRNL),
-            c_lflag: local,
-            c_cc: [eof, erase, kill, eol, previous.c_cc[VMIN], previous.c_cc[VTIME], (flags >> 8) as u8, susp],
+            c_lflag: (previous.c_lflag & !LEGACY_LOCAL_FLAGS) | local,
+            c_cc: [
+                eof, erase, kill, eol, previous.c_cc[VMIN], previous.c_cc[VTIME],
+                (flags >> 8) as u8, susp, previous.c_cc[VQUIT],
+            ],
             ..previous
         }
     }

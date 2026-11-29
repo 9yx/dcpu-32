@@ -25,8 +25,8 @@ mod tests {
             TCSETATTR_BUFFER, TCSETATTR_TIMED,
         },
         termios::{
-            Termios, IGNCR, OCRNL, OPOST, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH, TCOFLUSH,
-            VMIN, VTIME,
+            Termios, ECHONL, IGNCR, OCRNL, OPOST, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH,
+            TCOFLUSH, VMIN, VQUIT, VTIME,
         },
         EBADF,
     };
@@ -53,33 +53,48 @@ mod tests {
     #[test]
     fn buffered_attributes_preserve_new_modes_across_legacy_requests() {
         const LEN: u32 = Termios::WIRE_LEN as u32;
+        const LEGACY: u32 = Termios::LEGACY_WIRE_LEN as u32;
         let mut server = Server::new()
             .with_input_copy(|_, dst| {
-                let attrs = Termios {
+                let mut attrs = Termios {
                     c_iflag: IGNCR | (1 << 31),
                     c_oflag: OPOST | OCRNL,
                     c_cflag: 1,
                     ..Termios::INITIAL
                 }.with_read_controls(0x0201);
-                dst.copy_from_slice(&attrs.to_wire());
+                if dst.len() == Termios::WIRE_LEN {
+                    attrs.c_lflag |= ECHONL;
+                    attrs.c_cc[VQUIT] = b'!';
+                }
+                dst.copy_from_slice(&attrs.to_wire()[..dst.len()]);
                 Ok(())
             })
             .with_buffer_copy(|_, data| {
-                assert_eq!(
-                    data,
-                    &Termios { c_iflag: IGNCR, c_oflag: OPOST | OCRNL, ..Termios::INITIAL }
-                        .with_read_controls(0x0201).to_wire(),
-                );
+                let mut attrs = Termios { c_iflag: IGNCR, c_oflag: OPOST | OCRNL, ..Termios::INITIAL }
+                    .with_read_controls(0x0201);
+                if data.len() == Termios::WIRE_LEN {
+                    attrs.c_lflag |= ECHONL;
+                    attrs.c_cc[VQUIT] = b'!';
+                }
+                assert_eq!(data, &attrs.to_wire()[..data.len()]);
                 Ok(())
             });
         assert_eq!(
-            server.dispatch(1, [TCSETATTR_BUFFER, 0, 0, LEN - 1], |_| {}, |_| panic!()),
+            server.dispatch(1, [TCSETATTR_BUFFER, 0, 0, LEGACY - 1], |_| {}, |_| panic!()),
             [EINVAL, 0, 0, 0],
         );
         assert_eq!(server.terminal.attrs, Termios::INITIAL);
         assert_eq!(
             server.dispatch(1, [TCSETATTR_BUFFER, 0, 0, LEN], |_| {}, |_| panic!()),
             [0; 4],
+        );
+        assert_eq!(
+            server.dispatch(1, [TCSETATTR_BUFFER, 0, 0, LEGACY], |_| {}, |_| panic!()),
+            [0; 4],
+        );
+        assert_eq!(
+            server.dispatch(1, [TCGETATTR_BUFFER, 0, 0, LEGACY], |_| {}, |_| panic!()),
+            [0, LEGACY, 0, 0],
         );
         let legacy = Termios { c_iflag: 0, ..Termios::INITIAL };
         let (flags, chars) = legacy.encode();

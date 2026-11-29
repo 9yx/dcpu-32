@@ -5,8 +5,8 @@ use dcpu32_user::{
     close, fcntl, pipe, read, readv, tcdrain, tcflush, tcgetattr, tcsetattr, write, writev,
     poll::{poll, PollFd, POLLIN},
     termios::{
-        Termios, ECHO, ICANON, ICRNL, IGNCR, INLCR, ISTRIP, OCRNL, ONLCR, OPOST, TCIFLUSH,
-        TCIOFLUSH, TCOFLUSH, TCSANOW, VMIN, VTIME,
+        Termios, ECHO, ECHOK, ECHONL, ICANON, ICRNL, IGNCR, INLCR, ISTRIP, OCRNL, ONLCR,
+        OPOST, TCIFLUSH, TCIOFLUSH, TCOFLUSH, TCSANOW, VKILL, VMIN, VTIME,
     },
     time::monotonic_micros,
     EAGAIN, EBADF, EINVAL, ENOTTY, F_SETFL, O_NONBLOCK,
@@ -61,6 +61,7 @@ fn run() -> i32 {
     assert_eq!(output[0], b'e');
     terminal_queues();
     character_modes();
+    echo_modes();
     write(1, b"terminal timing ok\n").unwrap();
     0
 }
@@ -126,4 +127,25 @@ fn character_modes() {
     assert_eq!(&input[..3], b"ok\n");
     attrs.c_oflag = 0;
     tcsetattr(0, TCSANOW, &attrs).unwrap();
+}
+
+fn echo_modes() {
+    let mut attrs = Termios::INITIAL;
+    attrs.c_oflag = OPOST | ONLCR;
+    attrs.c_lflag = ICANON | ECHONL;
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    assert_eq!(tcgetattr(0), Ok(attrs));
+    write(1, b"newline echo\n").unwrap();
+    let mut input = [0; 8];
+    assert_eq!(read(0, &mut input), Ok(7));
+    assert_eq!(&input[..7], b"silent\n");
+
+    attrs.c_lflag = ICANON | ECHO | ECHOK;
+    attrs.c_cc[VKILL] = b'/';
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    assert_eq!(tcgetattr(0), Ok(attrs));
+    write(1, b"kill echo\n").unwrap();
+    assert_eq!(read(0, &mut input), Ok(5));
+    assert_eq!(&input[..5], b"good\n");
+    tcsetattr(0, TCSANOW, &Termios::INITIAL).unwrap();
 }

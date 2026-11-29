@@ -21,6 +21,8 @@ typedef unsigned char cc_t;
 #define ISIG 8U
 #define NOFLSH 16U
 #define TOSTOP 64U
+#define ECHOK 128U
+#define ECHONL 256U
 
 #define TCSANOW 0
 #define TCSADRAIN 1
@@ -38,7 +40,8 @@ typedef unsigned char cc_t;
 #define VTIME 5
 #define VINTR 6
 #define VSUSP 7
-#define NCCS 8
+#define VQUIT 8
+#define NCCS 9
 
 struct termios {
     tcflag_t c_iflag;

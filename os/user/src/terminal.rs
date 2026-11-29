@@ -1,6 +1,6 @@
 //! Terminal input discipline. The device adapter supplies available bytes.
 use crate::termios::*;
-use dcpu32_os_abi::signal::{SIGINT, SIGTSTP};
+use dcpu32_os_abi::signal::{SIGINT, SIGQUIT, SIGTSTP};
 
 pub(crate) const MAX_CANON: usize = 256;
 pub(crate) const INPUT_BYTES: usize = 1024;
@@ -85,7 +85,8 @@ impl Terminal {
 
     #[inline]
     pub(crate) fn monitors_signals(&self) -> bool {
-        self.attrs.c_lflag & ISIG != 0 && (self.attrs.c_cc[VINTR] | self.attrs.c_cc[VSUSP]) != 0
+        self.attrs.c_lflag & ISIG != 0
+            && (self.attrs.c_cc[VINTR] | self.attrs.c_cc[VQUIT] | self.attrs.c_cc[VSUSP]) != 0
     }
 
     pub(crate) fn take_signal(&mut self) -> Option<i32> {
@@ -98,6 +99,8 @@ impl Terminal {
         }
         let signal = if byte == self.attrs.c_cc[VINTR] {
             SIGINT
+        } else if byte == self.attrs.c_cc[VQUIT] {
+            SIGQUIT
         } else if byte == self.attrs.c_cc[VSUSP] {
             SIGTSTP
         } else {
@@ -315,7 +318,11 @@ impl Terminal {
             self.line[self.length] = byte;
             self.length += 1;
             self.ready = true;
-            self.echo(byte, put);
+            if byte == b'\n' && self.attrs.c_lflag & ECHONL != 0 {
+                self.write(b"\n", put);
+            } else {
+                self.echo(byte, put);
+            }
         } else if is(VEOF) {
             self.ready = true;
         } else if is(VERASE) {
@@ -330,6 +337,9 @@ impl Terminal {
         } else if is(VKILL) {
             self.length = 0;
             self.echo(byte, put);
+            if self.attrs.c_lflag & (ECHO | ECHOK) == (ECHO | ECHOK) {
+                self.write(b"\n", put);
+            }
         } else if self.length < MAX_CANON - 1 {
             // Reserve space for the delimiter even when input fills the line.
             self.line[self.length] = byte;
@@ -344,6 +354,41 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn quit_character_is_configurable_and_obeys_noflsh_and_isig() {
+        let mut tty = Terminal::new();
+        tty.attrs.c_lflag = ISIG;
+        tty.attrs.c_cc[VINTR] = 0;
+        tty.attrs.c_cc[VSUSP] = 0;
+        tty.attrs.c_cc[VQUIT] = b'!';
+        assert!(tty.monitors_signals());
+        let mut input = b"old!new!".iter().copied();
+        tty.poll_input(|| Ok(input.next())).unwrap();
+        assert_eq!(tty.take_signal(), Some(SIGQUIT));
+        assert_eq!(tty.raw_available(), 0);
+        tty.attrs.c_lflag |= NOFLSH;
+        tty.poll_input(|| Ok(input.next())).unwrap();
+        assert_eq!(tty.take_signal(), Some(SIGQUIT));
+        let mut preserved = [0; 3];
+        assert_eq!(tty.raw_prefix(&mut preserved), 3);
+        assert_eq!(&preserved, b"new");
+
+        tty.flush_input();
+        tty.attrs.c_cc[VQUIT] = 0;
+        assert!(!tty.monitors_signals());
+        let mut input = [0].into_iter();
+        tty.poll_input(|| Ok(input.next())).unwrap();
+        assert_eq!(tty.take_signal(), None);
+        tty.attrs.c_cc[VQUIT] = b'!';
+        tty.attrs.c_lflag = 0;
+        assert!(!tty.monitors_signals());
+        let mut input = Some(b'!');
+        tty.poll_input(|| Ok(input.take())).unwrap();
+        assert_eq!(tty.take_signal(), None);
+        assert_eq!(tty.raw_prefix(&mut preserved), 2);
+        assert_eq!(&preserved[..2], b"\0!");
+    }
 
     #[test]
     fn input_mappings_apply_once_and_ignored_characters_do_not_enter_the_queue() {
@@ -434,6 +479,7 @@ mod tests {
         let mut tty = Terminal::new();
         tty.attrs.c_lflag = ISIG;
         tty.attrs.c_cc[VINTR] = 0;
+        tty.attrs.c_cc[VQUIT] = 0;
         tty.attrs.c_cc[VSUSP] = b'!';
         assert!(tty.monitors_signals());
         let mut input = [0x1a, b'!'].into_iter();

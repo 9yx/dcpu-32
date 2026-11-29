@@ -3,9 +3,9 @@
 
 use dcpu32_user::signal::{
     kill, sigaction, sigprocmask, signal_bit, SigAction,
-    SA_RESTART, SIGCONT, SIGINT, SIGKILL, SIGTTIN, SIGTTOU, SIG_BLOCK, SIG_UNBLOCK,
+    SA_RESTART, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGTTIN, SIGTTOU, SIG_BLOCK, SIG_UNBLOCK,
 };
-use dcpu32_user::termios::{TCIFLUSH, TCSAFLUSH, TCSANOW, TOSTOP};
+use dcpu32_user::termios::{TCIFLUSH, TCSAFLUSH, TCSANOW, TOSTOP, VINTR, VQUIT, VSUSP};
 use dcpu32_user::{
     close, exit, fork, getpgrp, getsid, pipe, read, setpgid, setsid, tcdrain, tcflush, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, waitpid, write,
     EBADF, EINTR, EIO, ENOTTY, EPERM, WUNTRACED,
@@ -43,6 +43,25 @@ fn run() -> i32 {
     assert_eq!(tcsetpgrp(0, detached), Err(EPERM));
 
     background_output(shell);
+    foreground_signal(shell, SIGINT, b"foreground ready\n");
+
+    let initial = tcgetattr(0).unwrap();
+    let mut quit = initial;
+    quit.c_cc[VINTR] = 0;
+    quit.c_cc[VSUSP] = 0;
+    quit.c_cc[VQUIT] = b'!';
+    tcsetattr(0, TCSANOW, &quit).unwrap();
+    foreground_signal(shell, SIGQUIT, b"quit ready\n");
+    tcsetattr(0, TCSANOW, &initial).unwrap();
+
+    assert_eq!(kill(detached, 0), Ok(()));
+    kill(detached, SIGKILL).unwrap();
+    assert_eq!(waitpid(detached, 0), Ok((detached, SIGKILL)));
+    background_reader();
+    exit(0);
+}
+
+fn foreground_signal(shell: i32, signal: i32, marker: &[u8]) {
     let leader = fork().unwrap();
     if leader == 0 {
         spin();
@@ -55,16 +74,10 @@ fn run() -> i32 {
     setpgid(member, leader).unwrap();
     assert_eq!(tcsetpgrp(0, leader), Ok(()));
     assert_eq!(tcgetpgrp(0), Ok(leader));
-    assert_eq!(write(1, b"foreground ready\n"), Ok(17));
-    assert_eq!(waitpid(leader, 0), Ok((leader, SIGINT)));
-    assert_eq!(waitpid(member, 0), Ok((member, SIGINT)));
-    assert_eq!(kill(detached, 0), Ok(()));
-
+    assert_eq!(write(1, marker), Ok(marker.len()));
+    assert_eq!(waitpid(leader, 0), Ok((leader, signal)));
+    assert_eq!(waitpid(member, 0), Ok((member, signal)));
     tcsetpgrp(0, shell).unwrap();
-    kill(detached, SIGKILL).unwrap();
-    assert_eq!(waitpid(detached, 0), Ok((detached, SIGKILL)));
-    background_reader();
-    exit(0);
 }
 
 fn await_stop(pid: i32, signal: i32) {

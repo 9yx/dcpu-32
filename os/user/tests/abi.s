@@ -337,11 +337,17 @@ _start:
     LDW A, [SP+32]
     ANDI A, A, 1
     BEQ A, ZERO, fail
+    LDBU A, [SP+44]
+    LI B, 0x1c ; default VQUIT
+    BNE A, B, fail
     LI A, 2 ; IGNCR
     STW A, [SP+20]
     LI A, 2 ; ONLCR, without OPOST
     STW A, [SP+24]
-    STW ZERO, [SP+32]
+    LI A, 256 ; ECHONL, without ICANON
+    STW A, [SP+32]
+    LI A, 33
+    STB A, [SP+44]
     SET A, ZERO
     SET B, ZERO
     ADDI C, SP, 20
@@ -355,6 +361,12 @@ _start:
     LDW A, [SP+20]
     BNE A, C, fail
     LDW A, [SP+24]
+    BNE A, C, fail
+    LDW A, [SP+32]
+    LI C, 256
+    BNE A, C, fail
+    LDBU A, [SP+44]
+    LI C, 33
     BNE A, C, fail
     LI A, 1
     CALL tcdrain

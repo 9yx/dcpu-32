@@ -14,7 +14,7 @@ use crate::{
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
     terminal::Terminal,
     termios::{
-        Termios, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH, TCOFLUSH, TCSADRAIN, TCSAFLUSH,
+        Termios, LEGACY_LOCAL_FLAGS, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH, TCOFLUSH, TCSADRAIN, TCSAFLUSH,
         TCSANOW, TOSTOP,
     },
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
@@ -767,9 +767,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let (flags, chars) = attrs.encode();
                 return [0, flags, chars, READ_CONTROLS_PRESENT | u32::from(attrs.read_controls())];
             }
-            TCGETATTR_BUFFER if header == TCGETATTR_BUFFER && lo == 0 && hi as usize == Termios::WIRE_LEN => {
+            TCGETATTR_BUFFER if header == TCGETATTR_BUFFER && lo == 0
+                && matches!(hi as usize, Termios::LEGACY_WIRE_LEN | Termios::WIRE_LEN) => {
                 self.check_terminal(fd).and_then(|()| {
-                    (self.copy_caller)(caller, &self.terminal.attrs.to_wire())?;
+                    let mut attrs = self.terminal.attrs;
+                    if hi as usize == Termios::LEGACY_WIRE_LEN {
+                        attrs.c_lflag &= LEGACY_LOCAL_FLAGS;
+                    }
+                    (self.copy_caller)(caller, &attrs.to_wire()[..hi as usize])?;
                     Ok(hi)
                 })
             }
@@ -781,12 +786,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let attrs = controls.map_or(attrs, |value| attrs.with_read_controls(value));
                 self.set_attrs(caller, fd, count as u32, || Ok(attrs), get)
             }
-            TCSETATTR_BUFFER if lo == 0 && hi as usize == Termios::WIRE_LEN => {
+            TCSETATTR_BUFFER if lo == 0
+                && matches!(hi as usize, Termios::LEGACY_WIRE_LEN | Termios::WIRE_LEN) => {
                 let copy_input = self.copy_input;
+                let previous = self.terminal.attrs;
                 self.set_attrs(caller, fd, count as u32, || {
-                    let mut bytes = [0; Termios::WIRE_LEN];
-                    copy_input(caller, &mut bytes)?;
-                    Ok(Termios::from_wire(bytes))
+                    let mut bytes = previous.to_wire();
+                    copy_input(caller, &mut bytes[..hi as usize])?;
+                    let mut attrs = Termios::from_wire(bytes);
+                    if hi as usize == Termios::LEGACY_WIRE_LEN {
+                        attrs.c_lflag = (attrs.c_lflag & LEGACY_LOCAL_FLAGS)
+                            | (previous.c_lflag & !LEGACY_LOCAL_FLAGS);
+                    }
+                    Ok(attrs)
                 }, get)
             }
             TCGETATTR_BUFFER | TCSETATTR_BUFFER => Err(EINVAL),
