@@ -57,6 +57,9 @@ int check_termination(void (*cleanup)(void)) {
     if (!getenv("HOME")) exit(EXIT_SUCCESS);
     return 0;
 }
+int check_environment(char *assignment) {
+    return setenv("MODE", "start", 0) || putenv(assignment) || unsetenv("MODE");
+}
 _Static_assert(sizeof(fpos_t) == sizeof(off_t), "stdio positions");
 int check_formatted(char *text, size_t size, const char *format, ...) {
     va_list args;

@@ -100,18 +100,89 @@ fn parent() {
         let fd = os::open(b"/bin/large", O_EXEC).unwrap();
         let _ = os::fexecve(fd, large_args, &[]);
     });
+    unsafe { environment_mutation() };
     unsafe { c_exec() };
     assert_eq!(os::write(1, b"exec family ok\n"), Ok(15));
 }
 
+unsafe fn environment_mutation() {
+    let mut name = *b"KEY\0";
+    let mut value = *b"original\0";
+    assert_eq!(ffi::setenv(name.as_ptr().cast(), value.as_ptr().cast(), 1), 0);
+    name[0] = b'J';
+    value.as_mut_ptr().write_volatile(b'x');
+    assert_eq!(ffi::setenv(c"KEY".as_ptr(), c"ignored".as_ptr(), 0), 0);
+    assert_eq!(CStr::from_ptr(ffi::getenv(c"KEY".as_ptr())).to_bytes(), b"original");
+    assert!(ffi::getenv(name.as_ptr().cast()).is_null());
+
+    let mut borrowed = *b"MODE=red\0";
+    assert_eq!(ffi::putenv(borrowed.as_mut_ptr().cast()), 0);
+    let value = borrowed.as_mut_ptr().add(5).cast();
+    assert_eq!(ffi::getenv(c"MODE".as_ptr()), value);
+    borrowed[0] = b'C';
+    borrowed[5] = b'b';
+    assert!(ffi::getenv(c"MODE".as_ptr()).is_null());
+    assert_eq!(CStr::from_ptr(ffi::getenv(c"CODE".as_ptr())).to_bytes(), b"bed");
+    assert_eq!(ffi::putenv(c"CODE".as_ptr().cast_mut()), 0);
+    assert!(ffi::getenv(c"CODE".as_ptr()).is_null());
+    assert_eq!(borrowed, *b"CODE=bed\0");
+
+    assert_eq!(ffi::setenv(c"OUTER".as_ptr(), c"INNER=retained".as_ptr(), 1), 0);
+    let alias = ffi::getenv(c"OUTER".as_ptr());
+    assert!(!alias.is_null());
+    let mut external = [alias, c"EXTERNAL=base".as_ptr().cast_mut(), ptr::null_mut()];
+    ffi::environ = external.as_mut_ptr();
+    assert_eq!(ffi::unsetenv(c"EXTERNAL".as_ptr()), 0);
+    assert_eq!(ffi::setenv(c"NEXT".as_ptr(), c"value".as_ptr(), 1), 0);
+    assert_ne!(core::ptr::addr_of!(ffi::environ).read(), external.as_mut_ptr());
+    assert_eq!(ffi::getenv(c"INNER".as_ptr()), alias.add(6));
+    assert_eq!(CStr::from_ptr(ffi::getenv(c"INNER".as_ptr())).to_bytes(), b"retained");
+    assert_eq!(ffi::unsetenv(c"INNER".as_ptr()), 0);
+    assert!(ffi::getenv(c"INNER".as_ptr()).is_null());
+
+    let before = core::ptr::addr_of!(ffi::environ).read();
+    assert_eq!(ffi::unsetenv(c"missing".as_ptr()), 0);
+    assert_eq!(ffi::setenv(c"bad=name".as_ptr(), c"value".as_ptr(), 1), -1);
+    assert_eq!(ffi::__dcpu_errno_location().read(), EINVAL as i32);
+    assert_eq!(ffi::unsetenv(c"".as_ptr()), -1);
+    assert_eq!(ffi::__dcpu_errno_location().read(), EINVAL as i32);
+    assert_eq!(ffi::putenv(c"=value".as_ptr().cast_mut()), -1);
+    assert_eq!(ffi::__dcpu_errno_location().read(), EINVAL as i32);
+    assert_eq!(core::ptr::addr_of!(ffi::environ).read(), before);
+    assert_eq!(CStr::from_ptr(ffi::getenv(c"NEXT".as_ptr())).to_bytes(), b"value");
+
+    assert_eq!(ffi::setenv(c"TAIL".as_ptr(), c"retained".as_ptr(), 1), 0);
+    ffi::environ = core::ptr::addr_of!(ffi::environ).read().add(1);
+    assert_eq!(ffi::setenv(c"AFTER".as_ptr(), c"added".as_ptr(), 1), 0);
+    assert!(ffi::getenv(c"NEXT".as_ptr()).is_null());
+    assert_eq!(CStr::from_ptr(ffi::getenv(c"TAIL".as_ptr())).to_bytes(), b"retained");
+    assert_eq!(CStr::from_ptr(ffi::getenv(c"AFTER".as_ptr())).to_bytes(), b"added");
+}
+
 unsafe fn c_exec() {
-    let mut inherited = [c"EXEC_MARK=inherited".as_ptr().cast_mut(), c"PATH=/scripts".as_ptr().cast_mut(),
+    let mut inherited = [c"EXEC_MARK=original".as_ptr().cast_mut(), c"PATH=/missing".as_ptr().cast_mut(),
                          ptr::null_mut()];
     let explicit = [c"EXEC_MARK=explicit".as_ptr(), null()];
     let binary = c"/bin/exec-search-probe".as_ptr();
     let argv = [c"probe".as_ptr(), c"inherit".as_ptr(), null()];
     let end = null::<core::ffi::c_char>();
     unsafe { ffi::environ = inherited.as_mut_ptr() };
+    assert_eq!(ffi::setenv(c"EXEC_MARK".as_ptr(), c"inherited".as_ptr(), 1), 0);
+    assert_eq!(ffi::setenv(c"PATH".as_ptr(), c"/bin".as_ptr(), 1), 0);
+
+    let mut large = [b'x'; dcpu32_os_abi::EXEC_ARG_MAX + 1];
+    large[dcpu32_os_abi::EXEC_ARG_MAX] = 0;
+    assert_eq!(ffi::setenv(c"BIG".as_ptr(), large.as_ptr().cast(), 1), 0);
+    assert_eq!(ffi::execv(binary, argv.as_ptr()), -1);
+    assert_eq!(ffi::__dcpu_errno_location().read(), E2BIG as i32);
+    assert_eq!(ffi::unsetenv(c"BIG".as_ptr()), 0);
+
+    let mut child = 0;
+    assert_eq!(os::spawn::ffi::posix_spawnp(
+        &mut child, c"exec-search-probe".as_ptr(), null(), null(), argv.as_ptr(),
+        core::ptr::addr_of!(ffi::environ).read().cast(),
+    ), 0);
+    check_status(child, 72);
     replace(72, || unsafe {
         ffi::execv(binary, argv.as_ptr());
     });
@@ -123,10 +194,14 @@ unsafe fn c_exec() {
                     c"beyond registers".as_ptr(), end, explicit.as_ptr());
     });
 
-    let mut script_env = [c"PATH=/scripts".as_ptr().cast_mut(), c"EXEC_MARK=kept".as_ptr().cast_mut(),
+    let mut script_env = [c"PATH=/missing".as_ptr().cast_mut(), c"EXEC_MARK=original".as_ptr().cast_mut(),
                           ptr::null_mut()];
     let script_argv = [c"other name".as_ptr(), c"hello world".as_ptr(), end];
     unsafe { ffi::environ = script_env.as_mut_ptr() };
+    assert_eq!(ffi::setenv(c"PATH".as_ptr(), c"/scripts".as_ptr(), 1), 0);
+    let mut marker = *b"EXEC_MARK=left\0";
+    assert_eq!(ffi::putenv(marker.as_mut_ptr().cast()), 0);
+    marker[10..14].copy_from_slice(b"kept");
     replace(71, || unsafe {
         ffi::execvp(c"check".as_ptr(), script_argv.as_ptr());
     });

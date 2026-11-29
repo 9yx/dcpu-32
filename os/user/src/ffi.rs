@@ -10,7 +10,7 @@ mod vm;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
 pub use directory::*;
 pub(crate) use environment::caller_path;
-pub use environment::{environ, getenv};
+pub use environment::{environ, getenv, putenv, setenv, unsetenv};
 pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
 pub(crate) use exec::encode_c_arguments;
 pub use termination::{atexit, exit, _Exit};

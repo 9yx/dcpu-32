@@ -37,9 +37,60 @@ fn run() -> i32 {
     unsafe {
         allocator_contract();
         dynamic_stdio();
+        environment_oom();
     }
     let message = b"heap ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+unsafe fn environment_oom() {
+    use dcpu32_user::{
+        ffi::{environ, getenv, putenv, setenv},
+        vm::{mmap, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE},
+    };
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(setenv(c"KEY".as_ptr(), c"kept".as_ptr(), 1), 0);
+        let before = ptr::addr_of!(environ).read();
+        let old = getenv(c"KEY".as_ptr());
+        let map = |length| mmap(ptr::null_mut(), length, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        let value = map(64 << 10).unwrap();
+        value.write_bytes(b'x', (64 << 10) - 1);
+        for length in [1 << 20, 1 << 18, 64 << 10] {
+            loop {
+                if let Err(error) = map(length) {
+                    assert_eq!(error, ENOMEM);
+                    break;
+                }
+            }
+        }
+        assert_eq!(setenv(c"KEY".as_ptr(), value.cast(), 1), -1);
+        assert_eq!(__dcpu_errno_location().read(), ENOMEM as i32);
+        assert_eq!(ptr::addr_of!(environ).read(), before);
+        assert_eq!(getenv(c"KEY".as_ptr()), old);
+        assert_eq!(core::ffi::CStr::from_ptr(old).to_bytes(), b"kept");
+
+        let single_byte = Layout::from_size_align(1, 1).unwrap();
+        while !ALLOCATOR.alloc(single_byte).is_null() {}
+        assert_eq!(setenv(c"KEY".as_ptr(), c"ignored".as_ptr(), 0), 0);
+        assert_eq!(getenv(c"KEY".as_ptr()), old);
+        let mut assignments = [*b"V00=1\0"; 40];
+        let mut vector = [ptr::null_mut(); 41];
+        for (index, assignment) in assignments.iter_mut().enumerate() {
+            assignment[1] += (index / 10) as u8;
+            assignment[2] += (index % 10) as u8;
+            vector[index] = assignment.as_mut_ptr().cast();
+        }
+        environ = vector.as_mut_ptr();
+        assert_eq!(putenv(c"OTHER=2".as_ptr().cast_mut()), -1);
+        assert_eq!(__dcpu_errno_location().read(), ENOMEM as i32);
+        assert_eq!(ptr::addr_of!(environ).read(), vector.as_mut_ptr());
+        assert!(getenv(c"OTHER".as_ptr()).is_null());
+        assert_eq!(getenv(c"V39".as_ptr()), vector[39].add(4));
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
 }
 
 unsafe fn allocator_contract() {

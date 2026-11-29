@@ -28,6 +28,7 @@ main:
     CALL heap_abi
     CALL directory_abi
     CALL realpath_abi
+    CALL environment_abi
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -334,12 +335,52 @@ realpath_abi:
     ADDI SP, SP, 32
     RET
 
+environment_abi:
+    ADDI SP, SP, -32
+    STW L, [SP+28]
+    LA A, env_key
+    LA B, env_value
+    LI C, 1
+    CALL setenv
+    BNE A, ZERO, fail
+    LA A, env_key
+    CALL getenv
+    BEQ A, ZERO, fail
+    LDBU B, [A]
+    LI C, 97 ; 'a'
+    BNE B, C, fail
+    LI B, 0x00623d4b ; "K=b\0"
+    STW B, [SP+16]
+    ADDI A, SP, 16
+    CALL putenv
+    BNE A, ZERO, fail
+    LI B, 99 ; 'c'
+    STB B, [SP+18]
+    LA A, env_key
+    CALL getenv
+    ADDI C, SP, 18
+    BNE A, C, fail
+    LDBU A, [A]
+    LI B, 99
+    BNE A, B, fail
+    LA A, env_key
+    CALL unsetenv
+    BNE A, ZERO, fail
+    LA A, env_key
+    CALL getenv
+    BNE A, ZERO, fail
+    LDW L, [SP+28]
+    ADDI SP, SP, 32
+    RET
+
 fail:
     ADDI SP, SP, -16
     LI A, 79
     CALL _Exit
 
 .section .rodata
+env_key:       .asciz "K"
+env_value:     .asciz "a"
 catalog_path:  .asciz "/catalog"
 unnormalized_catalog: .asciz "///catalog/./"
 path:          .asciz "/bin/crt-test"

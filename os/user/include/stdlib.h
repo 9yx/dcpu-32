@@ -10,6 +10,9 @@
 extern "C" {
 #endif
 char *getenv(const char *name);
+int setenv(const char *name, const char *value, int overwrite);
+int unsetenv(const char *name);
+int putenv(char *string);
 char *realpath(const char *path, char *resolved);
 void *malloc(size_t size);
 void *calloc(size_t count, size_t size);
