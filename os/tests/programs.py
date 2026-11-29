@@ -291,9 +291,13 @@ ulimit -S -n 12 || exit 12
 test "$(ulimit -n)" = 12 || exit 13
 test "$(ulimit -H -n)" = 32 || exit 14
 ulimit -t 120 || exit 15
+test "$(ulimit -v)" = unlimited || exit 21
+ulimit -v 65536 || exit 22
+test "$(ulimit -H -v)" = 65536 || exit 23
 test "$(ulimit -a)" = 'file size (512-byte blocks) (-f) 1
 open files (-n) 12
-CPU time (seconds) (-t) 120' || exit 16
+CPU time (seconds) (-t) 120
+address space (KiB) (-v) 65536' || exit 16
 cat /limit-input >/tmp/limit-output
 test "$?" -eq 151 || exit 17
 test "$(wc -c </tmp/limit-output)" = 512 || exit 18

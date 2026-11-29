@@ -118,7 +118,11 @@ pub const PROCESS_USAGE: u32 = 59;
 /// B/C return or supply the soft and hard CPU limits in seconds.
 pub const CPU_LIMIT_GET: u32 = 60;
 pub const CPU_LIMIT_SET: u32 = 61;
+/// B/C return or supply the soft and hard address space limits in bytes.
+pub const AS_LIMIT_GET: u32 = 62;
+pub const AS_LIMIT_SET: u32 = 63;
 pub const RLIMIT_CPU: i32 = 0;
+pub const RLIMIT_AS: i32 = 9;
 pub const RLIM_INFINITY: u32 = u32::MAX;
 pub const RUSAGE_SELF: i32 = 0;
 pub const RUSAGE_CHILDREN: i32 = -1;

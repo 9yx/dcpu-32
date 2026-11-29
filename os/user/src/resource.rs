@@ -2,7 +2,7 @@
 
 pub const RLIMIT_NOFILE: i32 = 7;
 pub const RLIMIT_FSIZE: i32 = 1;
-pub use dcpu32_os_abi::{RLIMIT_CPU, RLIM_INFINITY};
+pub use dcpu32_os_abi::{RLIMIT_AS, RLIMIT_CPU, RLIM_INFINITY};
 pub const RLIM_SAVED_MAX: u32 = RLIM_INFINITY;
 pub const RLIM_SAVED_CUR: u32 = RLIM_INFINITY;
 
@@ -65,8 +65,10 @@ impl FileSizeLimit {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn getrlimit(resource: i32) -> Result<Rlimit, u32> {
-    if resource == RLIMIT_CPU {
-        return cpu_limit(dcpu32_os_abi::CPU_LIMIT_GET, 0, 0);
+    match resource {
+        RLIMIT_CPU => return kernel_limit(dcpu32_os_abi::CPU_LIMIT_GET, 0, 0),
+        RLIMIT_AS => return kernel_limit(dcpu32_os_abi::AS_LIMIT_GET, 0, 0),
+        _ => (),
     }
     let [_, rlim_cur, rlim_max, _] =
         crate::transport::call_words([crate::protocol::GETRLIMIT, resource as u32, 0, 0])?;
@@ -75,16 +77,18 @@ pub fn getrlimit(resource: i32) -> Result<Rlimit, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn setrlimit(resource: i32, limit: Rlimit) -> Result<(), u32> {
-    if resource == RLIMIT_CPU {
-        return cpu_limit(dcpu32_os_abi::CPU_LIMIT_SET, limit.rlim_cur, limit.rlim_max).map(|_| ());
-    }
-    crate::transport::call_words([
-        crate::protocol::SETRLIMIT, resource as u32, limit.rlim_cur, limit.rlim_max,
-    ]).map(|_| ())
+    let op = match resource {
+        RLIMIT_CPU => dcpu32_os_abi::CPU_LIMIT_SET,
+        RLIMIT_AS => dcpu32_os_abi::AS_LIMIT_SET,
+        _ => return crate::transport::call_words([
+            crate::protocol::SETRLIMIT, resource as u32, limit.rlim_cur, limit.rlim_max,
+        ]).map(|_| ()),
+    };
+    kernel_limit(op, limit.rlim_cur, limit.rlim_max).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn cpu_limit(op: u32, soft: u32, hard: u32) -> Result<Rlimit, u32> {
+fn kernel_limit(op: u32, soft: u32, hard: u32) -> Result<Rlimit, u32> {
     let reply = crate::transport::invoke(op, 0, [soft, hard, 0, 0]);
     let [rlim_cur, rlim_max, _, _] = reply.words;
     if reply.status == 0 {

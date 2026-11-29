@@ -3,6 +3,7 @@ use super::{publish_code, ForkMemory, FramePool, Ram, EFAULT, EINVAL, ENOMEM, EN
 use crate::scheduler::VmRequest;
 use core::{ops::Range, ptr};
 use dcpu32_os_abi::vm::*;
+use dcpu32_os_abi::RLIM_INFINITY;
 
 const EACCES: u32 = 13;
 const ENOTSUP: u32 = 95;
@@ -92,6 +93,26 @@ impl Tables {
         (range.start / TABLE_SIZE)..range.end.div_ceil(TABLE_SIZE)
     }
 
+    fn user_pages(&self) -> Result<u32, u32> {
+        let mut pages = 0;
+        for index in 0..ENTRIES {
+            let entry = unsafe { self.directory(index).read() };
+            if entry == 0 {
+                continue;
+            }
+            if entry & !FRAME != 1 {
+                return Err(EFAULT);
+            }
+            let table = self.ram.frame(entry & FRAME)?;
+            for index in 0..ENTRIES {
+                let pte = unsafe { self.ram.word(table + index * 4).read() };
+                // Present user mappings consume address space even with PROT_NONE.
+                pages += u32::from(pte & 0x11 == 0x11);
+            }
+        }
+        Ok(pages)
+    }
+
     fn find(&self, hint: u32, length: u32) -> Result<Range<u32>, u32> {
         if let Ok(hint) = range(hint & FRAME, length) {
             if Self::pages(hint.clone()).all(|page| self.mapping(page) == 0) {
@@ -129,16 +150,22 @@ impl Tables {
             Some(target) => target,
             None => self.find(request.address, length)?,
         };
-        let mut needed = Self::directories(&target).filter(|&index| self.table(index).is_none()).count() as u32;
+        let mut added = 0;
         for page in Self::pages(target.clone()) {
             let pte = self.mapping(page);
             if pte == 0 {
-                needed += 1;
+                added += 1;
             } else if !fixed || !frames.allocated(pte & FRAME) {
                 return Err(EFAULT);
             }
         }
-        if needed > frames.available() {
+        if added != 0 && request.address_limit != RLIM_INFINITY
+            && self.user_pages()? + added > request.address_limit / PAGE
+        {
+            return Err(ENOMEM);
+        }
+        let tables = Self::directories(&target).filter(|&index| self.table(index).is_none()).count() as u32;
+        if tables + added > frames.available() {
             return Err(ENOMEM);
         }
 
@@ -206,6 +233,47 @@ mod tests {
     use std::vec;
 
     #[test]
+    fn address_limit_counts_boot_and_protected_pages_and_checks_only_growth() {
+        let mut memory = ForkMemory::new();
+        let limit = 48 * PAGE;
+        let mut words = vec![0u32; limit as usize / 4];
+        let base = words.as_mut_ptr() as usize;
+        memory.configure(8 * PAGE, limit);
+        let root = PAGE;
+        words[ENTRIES as usize] = 2 * PAGE | 1;
+        words[(2 * ENTRIES + 1) as usize] = 3 * PAGE | 0x17;
+        words[(2 * ENTRIES + 2) as usize] = 4 * PAGE | 0x03;
+        let mut request = VmRequest {
+            root, operation: MAP, address: START, length: 1,
+            protection: PROT_NONE, flags: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            address_limit: 2 * PAGE - 1,
+        };
+        let tables = Tables { ram: Ram { base, limit }, root };
+        let mut call = |request| unsafe { memory.virtual_memory_in(base, request) };
+        assert_eq!(call(request), Err(ENOMEM));
+        request.address_limit += 1;
+        assert_eq!(call(request), Ok(START));
+        request.length = 2 * PAGE;
+        request.protection = PROT_READ;
+        assert_eq!(call(request), Err(ENOMEM));
+        assert_eq!(tables.mapping(START) & !FRAME, 0x11);
+        assert_eq!(tables.mapping(START + PAGE), 0);
+
+        request.length = 1;
+        request.address_limit = 0;
+        assert_eq!(call(request), Ok(START));
+        assert_eq!(tables.mapping(START) & !FRAME, 0x13);
+        request.operation = UNMAP;
+        request.length = 2 * PAGE;
+        assert_eq!(call(request), Ok(0));
+        request.operation = MAP;
+        request.address_limit = 2 * PAGE;
+        assert_eq!(call(request), Err(ENOMEM));
+        request.length = PAGE;
+        assert_eq!(call(request), Ok(START));
+    }
+
+    #[test]
     fn fixed_replacement_and_protect_fail_before_editing_existing_pages() {
         let mut memory = ForkMemory::new();
         let limit = 12 * PAGE;
@@ -217,6 +285,7 @@ mod tests {
         let mut request = VmRequest {
             root, operation: MAP, address: START, length: 2 * PAGE,
             protection: PROT_READ | PROT_WRITE, flags: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            address_limit: RLIM_INFINITY,
         };
         let mut call = |request| unsafe { memory.virtual_memory_in(base, request) };
         assert_eq!(call(request), Ok(START));

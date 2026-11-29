@@ -56,6 +56,7 @@ int check_resource_limit(void) {
     return getrlimit(RLIMIT_NOFILE, &limits) || setrlimit(RLIMIT_NOFILE, &limits);
 }
 _Static_assert(RLIMIT_CPU == 0 && SIGXCPU == 22, "CPU limit and signal selectors");
+_Static_assert(RLIMIT_AS == 9, "address space limit selector");
 _Static_assert(RLIMIT_FSIZE == 1 && SIGXFSZ == 23, "file size limit and signal selectors");
 int check_truncate(const char *path, int fd) {
     return truncate(path, 4) || ftruncate(fd, 2);

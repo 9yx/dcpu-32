@@ -129,6 +129,7 @@ struct Task {
     signals: Signals,
     user_ids: UserIds,
     cpu_times: CpuTimes,
+    address_limit: [u32; 2],
     interrupted: InterruptedCall,
     vector: VectorGrant,
 }
@@ -147,6 +148,7 @@ impl Task {
         signals: Signals::EMPTY,
         user_ids: UserIds::ROOT,
         cpu_times: CpuTimes::ZERO,
+        address_limit: [dcpu32_os_abi::RLIM_INFINITY; 2],
         interrupted: InterruptedCall::None,
         vector: VectorGrant::EMPTY,
     };
@@ -189,6 +191,7 @@ pub struct ExecRequest {
     pub image_len: u32,
     pub args: u32,
     pub args_len: u32,
+    pub address_limit: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +219,7 @@ pub struct VmRequest {
     pub length: u32,
     pub protection: u32,
     pub flags: u32,
+    pub address_limit: u32,
 }
 
 enum Prepared {
@@ -513,9 +517,9 @@ impl Kernel {
     }
 
     fn exec_caller(&mut self, mut load: impl FnMut(ExecRequest) -> Result<ExecImage, u32>) {
-        if self.transaction_owner().is_none() {
+        let Some(caller) = self.transaction_owner() else {
             return;
-        }
+        };
         let server = &self.tasks[SERVER].frame;
         let [image, image_len, args, args_len] = server.payload();
         let request = ExecRequest {
@@ -524,6 +528,7 @@ impl Kernel {
             image_len,
             args,
             args_len,
+            address_limit: self.tasks[caller].address_limit[0],
         };
         match load(request) {
             Ok(image) => {
@@ -582,6 +587,7 @@ impl Kernel {
             signals: self.tasks[parent].signals.forked(frame.root),
             user_ids: self.tasks[parent].user_ids,
             cpu_times: self.tasks[parent].cpu_times.forked(),
+            address_limit: self.tasks[parent].address_limit,
             interrupted: InterruptedCall::None,
             vector: VectorGrant::EMPTY,
         };
@@ -896,6 +902,7 @@ impl Kernel {
                 let [length, protection, flags, _] = frame.payload();
                 let request = VmRequest {
                     root: frame.root, operation, address: frame.regs[A], length, protection, flags,
+                    address_limit: self.tasks[slot].address_limit[0],
                 };
                 match virtual_memory(request) {
                     Ok(address) => self.tasks[slot].frame.complete(0, 0, [address, 0, 0, 0]),
@@ -983,6 +990,23 @@ impl Kernel {
                 if !self.is_service(caller) =>
             {
                 self.cpu_limit_call(caller, op, frame.regs[B], frame.regs[C]);
+            }
+            (op @ (dcpu32_os_abi::AS_LIMIT_GET | dcpu32_os_abi::AS_LIMIT_SET), caller)
+                if !self.is_service(caller) =>
+            {
+                let task = &mut self.tasks[caller];
+                if op == dcpu32_os_abi::AS_LIMIT_SET {
+                    let [soft, hard, _, _] = frame.payload();
+                    if soft > hard {
+                        return task.error(EINVAL);
+                    }
+                    if hard > task.address_limit[1] && task.user_ids.effective != 0 {
+                        return task.error(EPERM);
+                    }
+                    task.address_limit = [soft, hard];
+                }
+                let [soft, hard] = task.address_limit;
+                task.frame.complete(0, 0, [soft, hard, 0, 0]);
             }
             (dcpu32_os_abi::CLOCK_REALTIME_US, caller) => self.clock_reply(caller, self.realtime),
             (dcpu32_os_abi::CLOCK_SET_REALTIME_US, caller) => {
@@ -2483,6 +2507,7 @@ mod tests {
                     image_len: 8192,
                     args: 0x490000,
                     args_len: 32,
+                    address_limit: dcpu32_os_abi::RLIM_INFINITY,
                 }
             );
             Ok(NEW_IMAGE)

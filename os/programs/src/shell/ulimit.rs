@@ -1,6 +1,6 @@
 use crate::io::{diagnostic, number, write_all};
 use dcpu32_user::resource::{
-    getrlimit, setrlimit, Rlimit, RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_NOFILE, RLIM_INFINITY,
+    getrlimit, setrlimit, Rlimit, RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_NOFILE, RLIM_INFINITY,
 };
 
 const NAME: &[u8] = b"ulimit";
@@ -12,10 +12,11 @@ struct Resource {
     label: &'static [u8],
 }
 
-const RESOURCES: [Resource; 3] = [
+const RESOURCES: [Resource; 4] = [
     Resource { option: b'f', id: RLIMIT_FSIZE, scale: 512, label: b"file size (512-byte blocks)" },
     Resource { option: b'n', id: RLIMIT_NOFILE, scale: 1, label: b"open files" },
     Resource { option: b't', id: RLIMIT_CPU, scale: 1, label: b"CPU time (seconds)" },
+    Resource { option: b'v', id: RLIMIT_AS, scale: 1024, label: b"address space (KiB)" },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,7 +83,7 @@ pub(super) fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
 }
 
 fn usage() -> u8 {
-    diagnostic(NAME, b"", b"usage: ulimit [-H|-S] [-f|-n|-t] [limit] or ulimit [-H|-S] -a");
+    diagnostic(NAME, b"", b"usage: ulimit [-H|-S] [-f|-n|-t|-v] [limit] or ulimit [-H|-S] -a");
     2
 }
 

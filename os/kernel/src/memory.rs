@@ -7,7 +7,7 @@ mod frames;
 
 use crate::scheduler::{BufferCopy, BufferOperation, ExecImage, ExecRequest, VectorCopy};
 use core::{ptr, slice};
-use dcpu32_os_abi::{vm, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_VECTOR_MAX};
+use dcpu32_os_abi::{vm, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_VECTOR_MAX, RLIM_INFINITY};
 use frames::FramePool;
 
 const PAGE: u32 = vm::PAGE_SIZE;
@@ -186,7 +186,16 @@ impl ForkMemory {
                 request.server_root, request.image.checked_add(offset).ok_or(EFAULT)?, output,
             ),
             args,
-            &mut Destination { ram, root, frames: &mut self.frames },
+            &mut Destination {
+                ram,
+                root,
+                frames: &mut self.frames,
+                remaining_pages: if request.address_limit == RLIM_INFINITY {
+                    u32::MAX
+                } else {
+                    request.address_limit / PAGE
+                },
+            },
         );
         let pc = match result {
             Ok(pc) => pc,
@@ -463,6 +472,7 @@ struct Destination<'a> {
     ram: Ram,
     root: u32,
     frames: &'a mut FramePool,
+    remaining_pages: u32,
 }
 
 impl Destination<'_> {
@@ -487,6 +497,7 @@ impl Destination<'_> {
             }
             return Ok(entry & FRAME);
         }
+        self.remaining_pages = self.remaining_pages.checked_sub(1).ok_or(ENOMEM)?;
         let pa = self.zero_page()?;
         unsafe { slot.write(pa | flags) };
         Ok(pa)
@@ -732,6 +743,7 @@ mod tests {
             image_len: file.len() as u32,
             args: 4 * PAGE - 2,
             args_len: args.len() as u32,
+            address_limit: RLIM_INFINITY,
         };
         let ram = Ram {
             base,
@@ -779,6 +791,11 @@ mod tests {
         ram.copy_user(first.root, 0x4100, &mut state[..4]).unwrap();
         assert_eq!(&state[..4], b"code");
         write(flags, &6u32.to_le_bytes());
+        assert_eq!(
+            unsafe { memory.prepare_exec_in(base, ExecRequest { address_limit: 16 * PAGE, ..req }) },
+            Err(ENOMEM),
+        );
+        assert_eq!(memory.frames.available(), available);
         let second = unsafe { memory.prepare_exec_in(base, req) }.unwrap();
         assert_ne!(second.root, first.root);
         unsafe { memory.release_process_in(base, first.root) };

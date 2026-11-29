@@ -5,6 +5,7 @@ use core::{mem, panic::PanicInfo, ptr, slice};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_os_abi::vm::START;
+use dcpu32_user::resource::{getrlimit, setrlimit, Rlimit, RLIMIT_AS, RLIM_INFINITY};
 use dcpu32_user::{
     execve, exit, fork, pipe, read, waitpid, write, EACCES, EINVAL, ENOMEM, EOPNOTSUPP,
     signal::{
@@ -18,6 +19,7 @@ use dcpu32_user::{
 const PAGE: usize = PAGE_SIZE as usize;
 const PRIVATE: u32 = MAP_PRIVATE | MAP_ANONYMOUS;
 const RW: u32 = PROT_READ | PROT_WRITE;
+const EXEC_LIMIT: Rlimit = Rlimit { rlim_cur: 512 << 10, rlim_max: 1 << 20 };
 
 fn fill_timer_slots() {
     use dcpu32_user::time::{timer_create, TimerNotification, CLOCK_MONOTONIC};
@@ -160,6 +162,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     if let Some(block) = unsafe { block.as_ref() } {
         let args = unsafe { Args::from_start(block) }.unwrap();
         assert_eq!(args.get(1), Some(b"after-exec".as_slice()));
+        assert_eq!(getrlimit(RLIMIT_AS), Ok(EXEC_LIMIT));
         assert_eq!(unsafe { sigaltstack(None) }, Ok(SignalStack::DISABLED));
         fill_timer_slots();
         let page = unsafe { mmap(ptr::null_mut(), PAGE, RW, PRIVATE, -1, 0) }.unwrap();
@@ -169,11 +172,56 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
         exit(i32::from(write(1, message) != Ok(message.len())));
     }
     unsafe { mappings() };
+    unsafe { check_address_limit() };
     fill_timer_slots();
     match execve(b"/bin/vm-probe", &[b"vm-probe", b"after-exec"], &[]) {
         Ok(never) => match never {},
         Err(_) => panic!("exec failed"),
     }
+}
+
+unsafe fn check_address_limit() {
+    use dcpu32_user::{ffi, seteuid, EPERM};
+
+    let unlimited = Rlimit { rlim_cur: RLIM_INFINITY, rlim_max: RLIM_INFINITY };
+    let mut original = Rlimit { rlim_cur: 0, rlim_max: 0 };
+    assert_eq!(unsafe { ffi::getrlimit(RLIMIT_AS, &mut original) }, 0);
+    assert_eq!(original, unlimited);
+    let cached = core::hint::black_box(ffi::malloc(PAGE));
+    assert!(!cached.is_null());
+    ffi::free(cached);
+    let old = mmap(ptr::null_mut(), EXEC_LIMIT.rlim_cur as usize, RW, PRIVATE, -1, 0).unwrap();
+    let last = old.add(EXEC_LIMIT.rlim_cur as usize - PAGE);
+    let hole = last.add(PAGE);
+    assert_eq!(mprotect(hole, PAGE, RW), Err(ENOMEM));
+    last.write_volatile(81);
+    let limit = Rlimit { rlim_cur: PAGE_SIZE, ..EXEC_LIMIT };
+    assert_eq!(unsafe { ffi::setrlimit(RLIMIT_AS, &limit) }, 0);
+    assert_eq!(mmap(ptr::null_mut(), PAGE, PROT_NONE, PRIVATE, -1, 0), Err(ENOMEM));
+    assert_eq!(mmap(last, 2 * PAGE, RW, PRIVATE | MAP_FIXED, -1, 0), Err(ENOMEM));
+    assert_eq!(last.read_volatile(), 81);
+    assert_eq!(mmap(old, 1, RW, PRIVATE | MAP_FIXED, -1, 0), Ok(old));
+    let reused = core::hint::black_box(ffi::malloc(PAGE));
+    assert_eq!(reused, cached);
+    ffi::free(reused);
+    assert!(core::hint::black_box(ffi::malloc(128 * 1024)).is_null());
+    assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, ENOMEM as i32);
+
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(getrlimit(RLIMIT_AS), Ok(limit));
+        assert_eq!(last.read_volatile(), 81);
+        seteuid(1001).unwrap();
+        assert_eq!(setrlimit(RLIMIT_AS, unlimited), Err(EPERM));
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(execve(b"/bin/vm-probe", &[b"vm-probe", b"after-exec"], &[]), Err(ENOMEM));
+    assert_eq!(last.read_volatile(), 81);
+    setrlimit(RLIMIT_AS, EXEC_LIMIT).unwrap();
+    // The old image is already larger than the new limit. Its pages stay
+    // mapped until exec commits the independently measured replacement.
+    assert_eq!(mmap(ptr::null_mut(), 1, RW, PRIVATE, -1, 0), Err(ENOMEM));
 }
 
 unsafe fn mappings() {
@@ -249,6 +297,15 @@ unsafe fn mappings() {
 }
 
 #[panic_handler]
-fn panic(_: &PanicInfo<'_>) -> ! {
+fn panic(info: &PanicInfo<'_>) -> ! {
+    use core::fmt::{self, Write};
+
+    struct Diagnostic;
+    impl Write for Diagnostic {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            dcpu32_user::write(2, text.as_bytes()).map(|_| ()).map_err(|_| fmt::Error)
+        }
+    }
+    let _ = writeln!(Diagnostic, "{info}");
     exit(127)
 }
