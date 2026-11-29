@@ -5,7 +5,7 @@ use core::ptr;
 use dcpu32_os_abi::vm;
 use dcpu32_os_abi::signal::{
     CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, RESTART_DEFERRED, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
-    SIGALTSTACK, SIGPENDING, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT,
+    SIGALTSTACK, SIGPENDING, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIGWAIT_INFO,
 };
 use dcpu32_os_abi::{
     task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
@@ -412,6 +412,7 @@ impl Kernel {
 
     fn terminate(&mut self, status: ChildStatus) {
         let dead = self.current;
+        self.clear_delay(dead);
         self.alarming &= !(1 << dead);
         let pid = self.tasks[dead].pid;
         let linked_jobs = self.linked_stopped_groups();
@@ -983,7 +984,16 @@ impl Kernel {
                 self.suspend_for_signal(caller, frame.regs[A], frame.regs[B]);
             }
             (SIGWAIT, caller) if !self.is_service(caller) => {
-                self.wait_for_pending_signal(caller, frame.regs[A]);
+                self.wait_for_pending_signal(caller, frame.regs[A], false, Ok(None));
+            }
+            (SIGWAIT_INFO, caller) if !self.is_service(caller) => {
+                let [lo, hi, mode, _] = frame.payload();
+                let timeout = match mode {
+                    0 => Ok(None),
+                    1 => Ok(Some(u64::from(lo) | (u64::from(hi) << 32))),
+                    _ => Err(EINVAL),
+                };
+                self.wait_for_pending_signal(caller, frame.regs[A], true, timeout);
             }
             (KILL, caller) if !self.is_service(caller) => self.kill(frame.regs[A] as i32, frame.regs[B] as i32),
             (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGRAISE | SIGRETURN | SIGALTSTACK), caller)

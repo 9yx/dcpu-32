@@ -267,6 +267,9 @@ int check_alt_stack(void *memory) {
     stack_t stack = {.ss_sp = memory, .ss_size = SIGSTKSZ};
     return sigaltstack(&stack, 0);
 }
+int check_signal_info(const sigset_t *set, siginfo_t *info, const struct timespec *limit) {
+    return limit ? sigtimedwait(set, info, limit) : sigwaitinfo(set, info);
+}
 static void context_handler(int number, siginfo_t *info, void *arg) {
     ucontext_t *context = arg;
     volatile unsigned int saved_pc = context->uc_mcontext.pc;

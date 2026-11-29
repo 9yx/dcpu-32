@@ -90,6 +90,51 @@ fn check_siginfo() {
         [SIGALRM as u32, SI_KERNEL as u32, 0, 0, 0, first | second]);
 }
 
+fn check_timed_signal_wait() {
+    use dcpu32_user::signal::{sigtimedwait, sigwaitinfo, SigInfo, CLD_EXITED, SIGALRM, SI_USER};
+    use dcpu32_user::time::{alarm, monotonic_micros};
+    use dcpu32_user::{ffi, setuid, EAGAIN};
+
+    let first = signal_bit(SIGUSR1).unwrap();
+    let child_signal = signal_bit(SIGCHLD).unwrap();
+    sigprocmask(SIG_SETMASK, Some(first | child_signal)).unwrap();
+    let zero = Timespec::new(0, 0);
+    let invalid = Timespec::new(0, -1);
+    assert_eq!(sigtimedwait(first, zero).err(), Some(EAGAIN));
+    assert_eq!(sigtimedwait(first, invalid).err(), Some(EINVAL));
+    raise(SIGUSR1).unwrap();
+    let info = sigtimedwait(first, invalid).unwrap();
+    assert_eq!((info.si_signo, info.si_code, info.si_pid, info.si_uid),
+        (SIGUSR1, SI_USER, getpid().unwrap() as i32, 0));
+    let before = monotonic_micros().unwrap();
+    assert_eq!(sigtimedwait(first, Timespec::new(0, 50_001)).err(), Some(EAGAIN));
+    assert!(monotonic_micros().unwrap() >= before + 51);
+
+    let parent = getpid().unwrap() as i32;
+    let child = fork().unwrap();
+    if child == 0 {
+        nanosleep(Timespec::new(0, 50_000_000), None).unwrap();
+        kill(parent, SIGUSR1).unwrap();
+        setuid(1024).unwrap();
+        exit(-305);
+    }
+    let mut info = SigInfo::EMPTY;
+    let limit = Timespec::new(3, 0);
+    assert_eq!(unsafe { ffi::sigtimedwait(&first, &mut info, &limit) }, SIGUSR1);
+    assert_eq!((info.si_signo, info.si_code, info.si_pid, info.si_uid), (SIGUSR1, SI_USER, child, 0));
+    let child_info = sigwaitinfo(child_signal).unwrap();
+    assert_eq!((child_info.si_signo, child_info.si_code, child_info.si_pid, child_info.si_uid, child_info.si_status),
+        (SIGCHLD, CLD_EXITED as i32, child, 1024, -305));
+    assert_eq!(waitpid(child, 0), Ok((child, (-305 & 255) << 8)));
+
+    sigaction(SIGALRM, Some(SigAction::handler(note_other_signal, 0, SA_RESTART))).unwrap();
+    OTHER_SIGNAL.store(0, Relaxed);
+    assert_eq!(alarm(1), 0);
+    assert_eq!(sigtimedwait(first, limit).err(), Some(EINTR));
+    assert_eq!(OTHER_SIGNAL.load(Relaxed), SIGALRM as u32);
+    assert_eq!(sigtimedwait(first, zero).err(), Some(EAGAIN));
+}
+
 fn run() -> i32 {
     let first = signal_bit(SIGUSR1).unwrap();
     let second = signal_bit(SIGUSR2).unwrap();
@@ -162,6 +207,7 @@ fn run() -> i32 {
     assert_eq!(sigprocmask(SIG_SETMASK, None), Ok(mask));
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
     check_siginfo();
+    check_timed_signal_wait();
     write(1, b"signal wait ok\n").unwrap();
     0
 }

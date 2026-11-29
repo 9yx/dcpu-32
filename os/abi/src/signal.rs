@@ -15,6 +15,9 @@ pub const SIGSUSPEND: u32 = 37;
 pub const SIGWAIT: u32 = 38;
 /// A selects query (0) or update (1). B/C/X are base, size and flags in both directions.
 pub const SIGALTSTACK: u32 = 48;
+/// A=set, B/C=relative microseconds, X=0 indefinite, 1 timed or 2 invalid duration.
+/// On success B/C/X/Y contain the signal, code, PID and real UID. A contains the child status.
+pub const SIGWAIT_INFO: u32 = 49;
 /// Kernel event at endpoint zero, with the PID in B and this selector in C.
 pub const EVENT_INTERRUPT: u32 = 1;
 /// Private retry result for effect-free IPC, never a POSIX errno.

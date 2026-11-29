@@ -1,5 +1,5 @@
 //! Signal dispositions and delivery at the boundary of user execution.
-use super::{process::listed, Context, Kernel, State, Task, WaitTarget, A, B, C, EINVAL, EPERM, ESRCH, SP};
+use super::{process::listed, Context, Kernel, State, Task, WaitTarget, A, B, C, EAGAIN, EINVAL, EPERM, ESRCH, SP};
 use dcpu32_os_abi::signal::*;
 
 const LINK: usize = 14;
@@ -17,13 +17,13 @@ const CHILD_BIT: u32 = 1 << (SIGCHLD - 1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SignalWait {
     Suspend(u32),
-    Accept(u32),
+    Accept { set: u32, info: bool },
 }
 
 impl SignalWait {
     pub(super) fn ready(self, signals: &Signals) -> bool {
         signals.deliverable() != 0
-            || matches!(self, Self::Accept(set) if signals.pending & set != 0)
+            || matches!(self, Self::Accept { set, .. } if signals.pending & set != 0)
     }
 }
 const JOB_STOPS: [i32; 3] = [SIGTSTP, SIGTTIN, SIGTTOU];
@@ -485,7 +485,7 @@ mod tests {
 }
 
 impl Task {
-    fn accept_pending_signal(&mut self, set: u32) -> bool {
+    fn accept_pending_signal(&mut self, set: u32, info: bool) -> bool {
         let pending = self.signals.pending;
         let accepted = pending & set;
         if accepted == 0 || pending & KILL_BIT != 0 {
@@ -493,7 +493,13 @@ impl Task {
         }
         let index = accepted.trailing_zeros();
         self.signals.pending &= !(1 << index);
-        self.frame.complete(0, 0, [index + 1, 0, 0, 0]);
+        let number = index + 1;
+        if info {
+            let origin = self.signals.origins[index as usize];
+            self.frame.complete(0, origin.status as u32, [number, origin.code as u32, origin.pid, origin.uid]);
+        } else {
+            self.frame.complete(0, 0, [number, 0, 0, 0]);
+        }
         self.state = State::Ready;
         true
     }
@@ -670,13 +676,33 @@ impl Kernel {
         task.state = State::WaitingSignal(SignalWait::Suspend(old_mask));
     }
 
-    pub(super) fn wait_for_pending_signal(&mut self, slot: usize, set: u32) {
+    pub(super) fn wait_for_pending_signal(
+        &mut self, slot: usize, set: u32, info: bool, timeout: Result<Option<u64>, u32>,
+    ) {
         let task = &mut self.tasks[slot];
         if set & !task.signals.mask != 0 {
             return task.error(EINVAL);
         }
-        if !task.accept_pending_signal(set) {
-            task.state = State::WaitingSignal(SignalWait::Accept(set));
+        if task.accept_pending_signal(set, info) {
+            return;
+        }
+        let duration = match timeout {
+            Err(errno) => return task.error(errno),
+            Ok(Some(0)) => return task.error(EAGAIN),
+            Ok(duration) => duration,
+        };
+        task.state = State::WaitingSignal(SignalWait::Accept { set, info });
+        if let Some(duration) = duration {
+            self.start_delay(slot, duration);
+        }
+    }
+
+    pub(super) fn finish_signal_wait(&mut self, slot: usize, set: u32, info: bool, empty_error: u32) {
+        self.clear_delay(slot);
+        let task = &mut self.tasks[slot];
+        if !task.accept_pending_signal(set, info) {
+            let errno = if task.signals.deliverable() != 0 { EINTR } else { empty_error };
+            task.error(errno);
         }
     }
 
@@ -728,15 +754,13 @@ impl Kernel {
                 task.error(EINTR);
                 Some(mask)
             }
-            State::WaitingSignal(SignalWait::Accept(set)) => {
-                if !task.accept_pending_signal(set) {
-                    // The runtime retries after an unrelated handler returns.
-                    task.error(EINTR);
-                }
+            State::WaitingSignal(SignalWait::Accept { set, info }) => {
+                self.finish_signal_wait(slot, set, info, EINTR);
                 None
             }
             _ => exchange_mask,
         };
+        let task = &mut self.tasks[slot];
         let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
         if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted, saved_mask, write) {
             self.terminate(super::ChildStatus::Killed(signal as i32));

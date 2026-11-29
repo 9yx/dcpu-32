@@ -170,6 +170,38 @@ pub fn sigwait(set: SigSet) -> Result<i32, u32> {
     }
 }
 
+/// Accept a blocked signal and return its cause and sender information.
+pub fn sigwaitinfo(set: SigSet) -> Result<SigInfo, u32> {
+    wait_info(set, 0, 0)
+}
+
+/// Accept a blocked signal with a relative monotonic timeout.
+pub fn sigtimedwait(set: SigSet, timeout: crate::time::Timespec) -> Result<SigInfo, u32> {
+    match crate::time::to_micros(timeout, true) {
+        Ok(duration) => wait_info(set, duration, 1),
+        // The kernel checks for already-pending signals before using the timeout.
+        Err(EINVAL) => wait_info(set, 0, 2),
+        Err(_) => wait_info(set, u64::MAX, 1),
+    }
+}
+
+fn wait_info(set: SigSet, duration: u64, mode: u32) -> Result<SigInfo, u32> {
+    let reply = invoke(dcpu32_os_abi::signal::SIGWAIT_INFO, set,
+        [duration as u32, (duration >> 32) as u32, mode, 0]);
+    let [number, code, pid, uid] = reply.words;
+    if reply.status != 0 {
+        return Err(number);
+    }
+    Ok(SigInfo {
+        si_signo: number as i32,
+        si_code: code as i32,
+        si_pid: pid as i32,
+        si_uid: uid,
+        si_status: reply.endpoint as i32,
+        ..SigInfo::EMPTY
+    })
+}
+
 /// Signal a process or process group. Signal zero checks access.
 pub fn kill(pid: i32, signal: i32) -> Result<(), u32> {
     trap(KILL, pid as u32, [signal as u32, 0, 0, 0]).map(|_| ())

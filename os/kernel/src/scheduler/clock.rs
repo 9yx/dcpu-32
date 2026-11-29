@@ -1,7 +1,7 @@
 //! Clock and deadline policy. The board adapter supplies the epoch and timer samples.
-use super::{Context, Kernel, Receive, State, B, EINVAL, EPERM, EX, SERVER};
+use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPERM, EX, SERVER};
 use dcpu32_os_abi::{
-    signal::SIGALRM, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
+    signal::{SIGALRM, SIGWAIT_INFO}, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
     PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
 };
 
@@ -12,15 +12,20 @@ const QUANTUM_US: u32 = 10_000;
 impl Context {
     pub(crate) fn clock_call(&self) -> bool {
         matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_TIMES)
-            || self.timed_receive()
+            || self.timed_receive() || self.timed_signal_wait()
     }
 
     pub(crate) fn changes_timer(&self) -> bool {
-        matches!(self.regs[EX], CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM) || self.timed_receive()
+        matches!(self.regs[EX], CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM)
+            || self.timed_receive() || self.timed_signal_wait()
     }
 
     fn timed_receive(&self) -> bool {
         self.regs[EX] == RECEIVE_EVENT && self.regs[B] & RECEIVE_DEADLINE != 0
+    }
+
+    fn timed_signal_wait(&self) -> bool {
+        self.regs[EX] == SIGWAIT_INFO && self.payload()[2] == 1
     }
 }
 
@@ -60,11 +65,21 @@ impl Kernel {
         while sleep != 0 {
             let slot = sleep.trailing_zeros() as usize;
             sleep &= sleep - 1;
+            let before = self.sleep_time[slot];
             if self.realtime_sleeping & (1 << slot) == 0 {
                 self.sleep_time[slot] = self.sleep_time[slot].saturating_sub(elapsed);
             }
             if self.delay_for(slot) == 0 {
-                self.finish_sleep(slot, 0, 0);
+                if let State::WaitingSignal(SignalWait::Accept { set, info }) = self.tasks[slot].state {
+                    // An alarm due no later than the wait must be seen even
+                    // when one clock sample crosses both deadlines.
+                    if self.alarming & (1 << slot) != 0 && self.alarm_time[slot] <= before {
+                        self.fire_alarm(slot);
+                    }
+                    self.finish_signal_wait(slot, set, info, EAGAIN);
+                } else {
+                    self.finish_sleep(slot, 0, 0);
+                }
             }
         }
         let mut alarms = self.alarming;
@@ -73,17 +88,21 @@ impl Kernel {
             alarms &= alarms - 1;
             self.alarm_time[slot] = self.alarm_time[slot].saturating_sub(elapsed);
             if self.alarm_time[slot] == 0 {
-                self.alarming &= !(1 << slot);
-                self.queue_signal(slot, SIGALRM).expect("valid alarm signal");
-                if self.deferred_interrupts != 0 {
-                    self.wake_posix_receiver();
-                }
+                self.fire_alarm(slot);
             }
         }
         if self.event_deadline <= self.clock_elapsed {
             if let Some(mode) = self.event_wait() {
                 self.receive(SERVER, mode);
             }
+        }
+    }
+
+    fn fire_alarm(&mut self, slot: usize) {
+        self.alarming &= !(1 << slot);
+        self.queue_signal(slot, SIGALRM).expect("valid alarm signal");
+        if self.deferred_interrupts != 0 {
+            self.wake_posix_receiver();
         }
     }
 
@@ -157,14 +176,24 @@ impl Kernel {
             self.tasks[slot].frame.complete(0, 0, [0; 4]);
             return;
         }
-        self.sleeping |= 1 << slot;
-        self.sleep_time[slot] = if flags == 2 {
+        let delay = if flags == 2 {
             self.realtime_sleeping |= 1 << slot;
             value
         } else {
             duration
         };
+        self.start_delay(slot, delay);
         self.tasks[slot].state = State::Sleeping;
+    }
+
+    pub(super) fn start_delay(&mut self, slot: usize, value: u64) {
+        self.sleeping |= 1 << slot;
+        self.sleep_time[slot] = value;
+    }
+
+    pub(super) fn clear_delay(&mut self, slot: usize) {
+        self.sleeping &= !(1 << slot);
+        self.realtime_sleeping &= !(1 << slot);
     }
 
     pub(super) fn interrupt_sleep(&mut self, slot: usize) {
@@ -173,11 +202,43 @@ impl Kernel {
     }
 
     fn finish_sleep(&mut self, slot: usize, errno: u32, remaining: u64) {
-        self.sleeping &= !(1 << slot);
-        self.realtime_sleeping &= !(1 << slot);
+        self.clear_delay(slot);
         let status = if errno == 0 { 0 } else { u32::MAX };
         let task = &mut self.tasks[slot];
         task.frame.complete(status, 0, [errno, remaining as u32, (remaining >> 32) as u32, 0]);
         task.state = State::Ready;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dcpu32_os_abi::signal::{signal_bit, SIG_BLOCK, SIGMASK, SI_KERNEL};
+
+    #[test]
+    fn one_clock_sample_resolves_signal_and_timeout_in_deadline_order() {
+        let set = signal_bit(SIGALRM).unwrap();
+        for (duration, signal_first) in [(999_999, false), (1_000_000, true), (1_000_001, true)] {
+            let mut kernel = Kernel::new();
+            kernel.start(&[[0x2000, 0x400000, 0xa000], [0x3000, 0x400000, 0xb000]], false);
+            let slot = kernel.current;
+            kernel.signal_call(SIGMASK, SIG_BLOCK, [set, 1, 0, 0]);
+            kernel.set_alarm(slot, 1);
+            kernel.wait_for_pending_signal(slot, set, true, Ok(Some(duration)));
+            kernel.sample_clock(1_000_010);
+            let task = &kernel.tasks[slot];
+            assert_eq!(task.state, State::Ready);
+            assert_eq!(kernel.sleeping, 0);
+            if !signal_first {
+                assert_eq!(task.frame.regs[EX], u32::MAX);
+                assert_eq!(task.frame.payload()[0], EAGAIN);
+                kernel.wait_for_pending_signal(slot, set, true, Ok(Some(0)));
+            }
+            let frame = kernel.tasks[slot].frame;
+            assert_eq!(frame.regs[EX], 0);
+            assert_eq!(frame.payload(), [SIGALRM as u32, SI_KERNEL as u32, 0, 0]);
+            kernel.wait_for_pending_signal(slot, set, true, Ok(Some(0)));
+            assert_eq!(kernel.tasks[slot].frame.payload()[0], EAGAIN);
+        }
     }
 }

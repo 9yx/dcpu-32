@@ -543,6 +543,40 @@ pub unsafe extern "C" fn sigwait(set: *const u32, number: *mut c_int) -> c_int {
     }
 }
 
+/// # Safety
+/// The set is readable. A non-null info points to writable `siginfo_t`.
+#[no_mangle]
+pub unsafe extern "C" fn sigwaitinfo(set: *const u32, info: *mut crate::signal::SigInfo) -> c_int {
+    unsafe { sigtimedwait(set, info, ptr::null()) }
+}
+
+/// # Safety
+/// The set and a non-null timeout are readable. A non-null info is writable.
+#[no_mangle]
+pub unsafe extern "C" fn sigtimedwait(
+    set: *const u32, info: *mut crate::signal::SigInfo, timeout: *const crate::time::Timespec,
+) -> c_int {
+    if set.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let set = unsafe { set.read() };
+    let result = if timeout.is_null() {
+        crate::signal::sigwaitinfo(set)
+    } else {
+        crate::signal::sigtimedwait(set, unsafe { timeout.read() })
+    };
+    match result {
+        Ok(event) => {
+            let number = event.si_signo;
+            if !info.is_null() {
+                unsafe { info.write(event) };
+            }
+            number
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn raise(number: c_int) -> c_int {
     status_result(crate::signal::raise(number))
