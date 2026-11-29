@@ -99,8 +99,8 @@ pub(crate) const SETGROUPS: u32 = 62;
 pub(crate) const FACCESSAT: u32 = 63;
 pub(crate) const FCHOWNAT: u32 = 64;
 pub(crate) const FCHOWN: u32 = 65;
-// C is the executable fd, Y is the argument blob size. The kernel retains
-// the caller's argument address in X for the read-buffer grant.
+// C is the executable fd. The kernel supplies the argument size in Y and
+// keeps the addresses in a read-buffer grant or a vector grant.
 pub(crate) const FEXECVE: u32 = 66;
 pub(crate) const TCGETPGRP: u32 = 67;
 pub(crate) const TCSETPGRP: u32 = 68;
@@ -146,7 +146,6 @@ pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.
 pub(crate) const NO_SIGPIPE: u32 = 1;
 pub(crate) const TIMES_HEADER: usize = 24;
-const _: () = assert!(dcpu32_os_abi::EXEC_ARG_MAX <= dcpu32_os_abi::IO_BUFFER_MAX);
 pub(crate) const AT_PATH_HEADER: usize = 8;
 pub(crate) const AT_PAIR_HEADER: usize = 12;
 pub(crate) const INLINE: usize = 8;

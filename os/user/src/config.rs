@@ -1,7 +1,5 @@
 //! System limits for the guest ABI.
-use dcpu32_os_abi::{
-    signal::SIGNALS, vm::PAGE_SIZE, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX, IO_VECTOR_MAX, MAX_TASKS,
-};
+use dcpu32_os_abi::{signal::SIGNALS, vm::PAGE_SIZE, ARG_MAX, IO_VECTOR_MAX, MAX_TASKS};
 
 use crate::{descriptors::OPEN_MAX, pathname::SYMLOOP_MAX, EINVAL, NGROUPS_MAX};
 
@@ -33,7 +31,7 @@ pub const SC_XOPEN_VERSION: i32 = 112;
 /// available value returns `Ok(None)`. Invalid selector numbers return EINVAL.
 pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
     let value = match name {
-        SC_ARG_MAX => EXEC_ARG_MAX - EXEC_ARG_HEADER_BYTES,
+        SC_ARG_MAX => ARG_MAX,
         SC_ATEXIT_MAX => ATEXIT_MAX,
         SC_CHILD_MAX => MAX_TASKS,
         SC_IOV_MAX => IO_VECTOR_MAX,
@@ -92,6 +90,11 @@ mod tests {
             line.strip_prefix("#define FOPEN_MAX ")?.parse::<usize>().ok()
         });
         assert_eq!(maximum, Some(STREAM_MAX));
+        let limits = include_str!("../include/limits.h");
+        let maximum = limits.lines().find_map(|line| {
+            line.strip_prefix("#define ARG_MAX ")?.parse::<usize>().ok()
+        });
+        assert_eq!(maximum, Some(ARG_MAX));
 
         let mut selectors = [false; SC_XOPEN_VERSION as usize + 1];
         for line in header.lines().filter_map(|line| line.strip_prefix("#define _SC_")) {

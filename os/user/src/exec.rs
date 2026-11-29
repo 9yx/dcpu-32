@@ -5,7 +5,7 @@ use crate::{
     pathname::AbsolutePath,
     E2BIG, EACCES, EINVAL, ENOMEM,
 };
-use dcpu32_os_abi::{EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX, EXEC_IMAGE_MAX};
+use dcpu32_os_abi::{exec_argument_bytes, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX, EXEC_IMAGE_MAX};
 
 #[cfg(target_arch = "dcpu32")]
 mod search;
@@ -13,8 +13,6 @@ mod search;
 pub(crate) use search::{exec_path, execvp_with_args, DEFAULT_PATH};
 #[cfg(target_arch = "dcpu32")]
 pub use search::execvp;
-
-pub(crate) const MAX_STRINGS: usize = 128;
 
 #[cfg(any(target_arch = "dcpu32", test))]
 pub(crate) struct Arguments {
@@ -30,13 +28,17 @@ impl Arguments {
     }
 
     pub(crate) fn push(&mut self, group: usize, string: &[u8]) -> Result<(), u32> {
-        if self.counts[group] as usize == MAX_STRINGS || string.len() >= self.bytes.len() - self.used {
+        if string.len() >= self.bytes.len() - self.used {
+            return Err(E2BIG);
+        }
+        let end = self.used + string.len();
+        let count = self.counts[0] as usize + self.counts[1] as usize + 1;
+        if exec_argument_bytes(end + 1 - EXEC_ARG_HEADER_BYTES, count) > ARG_MAX {
             return Err(E2BIG);
         }
         if string.contains(&0) {
             return Err(EINVAL);
         }
-        let end = self.used + string.len();
         self.bytes[self.used..end].copy_from_slice(string);
         self.bytes[end] = 0;
         self.used = end + 1;
@@ -60,7 +62,8 @@ impl Arguments {
         let next = EXEC_ARG_HEADER_BYTES
             + prefix.iter().flatten().map(|value| value.len() + 1).sum::<usize>();
         let used = next + self.used - tail;
-        if argc as usize > MAX_STRINGS || used > self.bytes.len() {
+        let count = argc as usize + self.counts[1] as usize;
+        if exec_argument_bytes(used - EXEC_ARG_HEADER_BYTES, count) > ARG_MAX {
             return Err(E2BIG);
         }
 
@@ -171,11 +174,12 @@ impl ExecTransfer {
     ) -> Result<FileAccess, u32> {
         let argc = u16::from_le_bytes([args[0], args[1]]) as usize;
         let envc = u16::from_le_bytes([args[2], args[3]]) as usize;
-        if argc > MAX_STRINGS || envc > MAX_STRINGS {
+        let strings = &args[EXEC_ARG_HEADER_BYTES..];
+        if exec_argument_bytes(strings.len(), argc + envc) > ARG_MAX {
             return Err(E2BIG);
         }
-        if (args.len() > EXEC_ARG_HEADER_BYTES && args.last() != Some(&0))
-            || args[EXEC_ARG_HEADER_BYTES..].iter().filter(|&&b| b == 0).count() != argc + envc
+        if (!strings.is_empty() && strings.last() != Some(&0))
+            || strings.iter().filter(|&&b| b == 0).count() != argc + envc
         {
             return Err(EINVAL);
         }
@@ -202,11 +206,13 @@ mod tests {
         assert_eq!(a.push(1, b"A\0B"), Err(EINVAL));
         let mut full = Arguments::new();
         let limit = crate::config::sysconf(crate::config::SC_ARG_MAX).unwrap().unwrap() as usize;
-        full.push(0, &[1; EXEC_ARG_MAX][..limit - 1]).unwrap();
-        assert_eq!(full.encoded().len(), EXEC_ARG_MAX);
+        let text_bytes = limit - exec_argument_bytes(0, 1);
+        full.push(0, &[1; ARG_MAX][..text_bytes - 1]).unwrap();
+        assert_eq!(full.encoded().len(), text_bytes + EXEC_ARG_HEADER_BYTES);
         assert_eq!(full.push(1, b""), Err(E2BIG));
         let mut many = Arguments::new();
-        for _ in 0..MAX_STRINGS {
+        // An empty string costs one NUL and one four-byte pointer.
+        for _ in 0..(limit - 8) / 5 {
             many.push(1, b"").unwrap();
         }
         assert_eq!(many.push(1, b""), Err(E2BIG));

@@ -830,7 +830,14 @@ pub(crate) fn exec_encoded(path: &[u8], args: &[u8]) -> Result<core::convert::In
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn fexec_encoded(fd: i32, args: &[u8]) -> Result<core::convert::Infallible, u32> {
-    crate::transport::call_read_buffer(FEXECVE, fd as u32, args)?;
+    use dcpu32_os_abi::{CALL_READ_VECTOR, IO_BUFFER_MAX};
+
+    if args.len() <= IO_BUFFER_MAX {
+        crate::transport::call_read_buffer(FEXECVE, fd as u32, args)?;
+    } else {
+        let span = [args.as_ptr() as u32, args.len() as u32];
+        crate::transport::call_vector(CALL_READ_VECTOR, FEXECVE, fd, span.as_ptr() as u32, 1)?;
+    }
     Err(EIO)
 }
 

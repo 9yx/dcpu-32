@@ -78,10 +78,17 @@ pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;
 pub const WCONTINUED: u32 = 4;
-pub const EXEC_ARG_MAX: usize = 4096;
+/// Combined argument and environment strings (including NUL) and pointer vectors.
+pub const ARG_MAX: usize = 5128;
 /// The exec transfer starts with two little-endian u16 counts.
 pub const EXEC_ARG_HEADER_BYTES: usize = 4;
+/// The transfer replaces the vector terminators with its header and omits pointers.
+pub const EXEC_ARG_MAX: usize = ARG_MAX - exec_argument_bytes(0, 0) + EXEC_ARG_HEADER_BYTES;
 pub const EXEC_IMAGE_MAX: usize = 512 * 1024;
+
+pub const fn exec_argument_bytes(text_bytes: usize, strings: usize) -> usize {
+    text_bytes + (strings + 2) * core::mem::size_of::<u32>()
+}
 
 /// Boot PIDs are one-based. Each reuse adds MAX_TASKS, preserving the slot.
 /// Access checks must compare the complete PID against the current owner.

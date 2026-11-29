@@ -1,6 +1,6 @@
 //! Static DCPU32-ELF1 loading and userspace process entry layout (ABI §§5–6).
 //! The destination is private until the caller commits a successful load.
-use dcpu32_os_abi::{vm, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX};
+use dcpu32_os_abi::{exec_argument_bytes, vm, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX};
 
 pub(super) const ENOEXEC: u32 = 8;
 pub(super) const E2BIG: u32 = 7;
@@ -9,7 +9,7 @@ const PAGE: u32 = vm::PAGE_SIZE;
 pub(super) const STACK_TOP: u32 = 0x8000_0000;
 const STACK_SIZE: u32 = 65536;
 const MMIO: u32 = 0xffff_0000;
-const MAX_STRINGS: usize = 128;
+const START_HEADER_BYTES: usize = 16;
 
 // The adapter allocates fresh zeroed pages and preserves existing contents
 // when adjacent segments with equal permissions occupy the same page.
@@ -44,11 +44,11 @@ fn start_block(args: &[u8], output: &mut [u8]) -> Result<usize, u32> {
     }
     let argc = half(args, 0) as usize;
     let envc = half(args, 2) as usize;
-    if argc > MAX_STRINGS || envc > MAX_STRINGS || args.len() > EXEC_ARG_MAX {
+    let strings = &args[EXEC_ARG_HEADER_BYTES..];
+    if args.len() > EXEC_ARG_MAX || exec_argument_bytes(strings.len(), argc + envc) > ARG_MAX {
         return Err(E2BIG);
     }
-    let strings = &args[EXEC_ARG_HEADER_BYTES..];
-    let argv = 16;
+    let argv = START_HEADER_BYTES;
     let envp = argv + (argc + 1) * 4;
     let text = envp + (envc + 1) * 4;
     put(output, 0, 1);
@@ -111,7 +111,7 @@ pub(super) fn load(
     if end > length {
         return Err(EINVAL);
     }
-    let mut launch = [0u8; 24 + 8 * MAX_STRINGS + EXEC_ARG_MAX];
+    let mut launch = [0u8; START_HEADER_BYTES + ARG_MAX];
     let launch_size = start_block(args, &mut launch)?;
     let launch_end = STACK_TOP + (launch_size as u32).next_multiple_of(PAGE);
     let mut previous_va = 0;
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn launch_vectors_reject_truncation_extra_bytes_and_excessive_counts() {
-        let mut storage = [0u8; 24 + 8 * MAX_STRINGS + EXEC_ARG_MAX];
+        let mut storage = [0u8; START_HEADER_BYTES + ARG_MAX];
         for bad in [
             &b"\x00"[..],
             b"\x01\x00\x00\x00arg",
@@ -196,7 +196,7 @@ mod tests {
         ] {
             assert_eq!(start_block(bad, &mut storage), Err(EINVAL));
         }
-        assert_eq!(start_block(b"\x00\x00\x81\x00", &mut storage), Err(E2BIG));
+        assert_eq!(start_block(b"\x00\x00\xff\xff", &mut storage), Err(E2BIG));
         assert_eq!(start_block(&[0; 4], &mut storage), Ok(24));
         assert_eq!(&storage[16..24], &[0; 8]);
     }

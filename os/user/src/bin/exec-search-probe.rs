@@ -11,6 +11,7 @@ use dcpu32_user::{
 const EINVAL: u32 = 22;
 const ARGS: &[&[u8]] = &[b"ignored argv[0]", b"hello world"];
 const ENV: &[&[u8]] = &[b"PATH=/scripts", b"EXEC_MARK=kept"];
+const LIMIT_ARGC: usize = 140;
 
 #[no_mangle]
 unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
@@ -28,10 +29,27 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
                 assert_eq!(unsafe { CStr::from_ptr(block.envp.read()) }.to_bytes(), b"EXEC_MARK=explicit");
                 os::exit(73);
             }
+            Some(b"arg-limit") => {
+                assert_eq!(args.len(), LIMIT_ARGC);
+                let large = args.get(2).unwrap();
+                assert!(large.iter().all(|&byte| byte == b'x'));
+                for i in 3..LIMIT_ARGC {
+                    assert_eq!(args.get(i), Some(&b""[..]));
+                }
+                let environment = unsafe { CStr::from_ptr(block.envp.read()) };
+                assert_eq!(environment, c"BOUNDARY=ok");
+                assert!(unsafe { block.envp.add(1).read() }.is_null());
+                let bytes = args.get(0).unwrap().len() + b"arg-limit".len() + large.len()
+                    + LIMIT_ARGC + environment.to_bytes_with_nul().len() + 4 * (LIMIT_ARGC + 3);
+                assert_eq!(bytes, dcpu32_os_abi::ARG_MAX);
+                os::exit(76);
+            }
             Some(b"large") => {
                 const DATA: usize = 0x800000;
-                const END: usize = DATA + 448 * 1024;
-                for (address, expected) in [(DATA, 0x52), (END - 1, 0x9a), (END, 0), (END + 8191, 0)] {
+                let size = unsafe { ((DATA + 4) as *const u32).read_volatile() } as usize;
+                assert!((4096..=512 * 1024).contains(&size));
+                let end = DATA + size;
+                for (address, expected) in [(DATA, 0x52), (end - 1, 0x9a), (end, 0), (end + 8191, 0)] {
                     assert_eq!(unsafe { (address as *const u8).read_volatile() }, expected);
                 }
                 os::exit(75);
@@ -72,7 +90,6 @@ fn parent() {
     assert_eq!(execvp(b"check", Some(b"/denied:/missing"), ARGS, ENV), Err(EACCES));
     assert_eq!(execvp(b"foreign", Some(b"/bin:/scripts"), ARGS, ENV), Err(EINVAL));
     assert_eq!(execvp(b"", None, ARGS, ENV), Err(ENOENT));
-    assert_eq!(execvp(b"/scripts/check", None, &[b"x".as_slice(); 128], ENV), Err(E2BIG));
     check_status(posix_spawnp(b"check", Some(b"/scripts"), None, None, ARGS, ENV).unwrap(), 127);
 
     replace(71, || {
@@ -100,9 +117,42 @@ fn parent() {
         let fd = os::open(b"/bin/large", O_EXEC).unwrap();
         let _ = os::fexecve(fd, large_args, &[]);
     });
+    argument_limit();
     unsafe { environment_mutation() };
     unsafe { c_exec() };
     assert_eq!(os::write(1, b"exec family ok\n"), Ok(15));
+}
+
+fn argument_limit() {
+    let path = b"/bin/exec-search-probe";
+    let environment = c"BOUNDARY=ok";
+    let envp = [environment.to_bytes()];
+    let mut bytes = [b'x'; dcpu32_os_abi::ARG_MAX];
+    let mut args = [b"".as_slice(); LIMIT_ARGC];
+    args[0] = b"probe";
+    args[1] = b"arg-limit";
+    let limit = os::config::sysconf(os::config::SC_ARG_MAX).unwrap().unwrap() as usize;
+    let overhead = args.iter().map(|arg| arg.len() + 1).sum::<usize>()
+        + environment.to_bytes_with_nul().len() + 4 * (args.len() + envp.len() + 2);
+    let length = limit - overhead;
+    assert!(length > dcpu32_os_abi::IO_BUFFER_MAX);
+    args[2] = &bytes[..length + 1];
+    assert_eq!(execve(path, &args, &envp), Err(E2BIG));
+    args[2] = &bytes[..length];
+    assert_eq!(execvp(b"/scripts/check", None, &args, &envp), Err(E2BIG));
+    replace(76, || { let _ = execve(path, &args, &envp); });
+
+    bytes[length] = 0;
+    let mut argv = [c"".as_ptr(); LIMIT_ARGC + 1];
+    argv[0] = c"probe".as_ptr();
+    argv[1] = c"arg-limit".as_ptr();
+    argv[2] = bytes.as_ptr().cast();
+    argv[LIMIT_ARGC] = null();
+    let c_envp = [environment.as_ptr(), null()];
+    replace(76, || {
+        let fd = os::open(path, O_EXEC).unwrap();
+        unsafe { ffi::fexecve(fd, argv.as_ptr(), c_envp.as_ptr()); }
+    });
 }
 
 unsafe fn environment_mutation() {

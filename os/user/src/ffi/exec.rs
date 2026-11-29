@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     client::{exec_encoded, fexec_encoded},
-    exec::{execvp_with_args, Arguments, MAX_STRINGS},
+    exec::{execvp_with_args, Arguments},
     E2BIG, ENAMETOOLONG, PATH_MAX,
 };
 use core::{convert::Infallible, ffi::{c_char, c_int, VaList}};
@@ -66,18 +66,16 @@ unsafe fn encode_c_vector(
     if vector.is_null() {
         return Err(EFAULT as u32);
     }
-    for i in 0..=MAX_STRINGS {
+    let mut i = 0;
+    loop {
         let string = unsafe { vector.add(i).read() };
         if string.is_null() {
-            break;
+            return Ok(());
         }
-        if i == MAX_STRINGS {
-            return Err(E2BIG);
-        }
-        let bytes = unsafe { bounded_string(string, dcpu32_os_abi::EXEC_ARG_MAX, E2BIG) }?;
+        let bytes = unsafe { bounded_string(string, dcpu32_os_abi::ARG_MAX, E2BIG) }?;
         args.push(group, bytes)?;
+        i += 1;
     }
-    Ok(())
 }
 
 /// # Safety
@@ -131,7 +129,7 @@ unsafe fn exec_list(
         let file = unsafe { bounded_string(file, PATH_MAX, ENAMETOOLONG) }?;
         let mut args = Arguments::new();
         while !arg.is_null() {
-            args.push(0, unsafe { bounded_string(arg, dcpu32_os_abi::EXEC_ARG_MAX, E2BIG) }?)?;
+            args.push(0, unsafe { bounded_string(arg, dcpu32_os_abi::ARG_MAX, E2BIG) }?)?;
             arg = unsafe { list.next_arg() };
         }
         let envp = if explicit_env {

@@ -16,10 +16,10 @@ struct.pack_into("<H", foreign, 18, 3)  # ELF e_machine = EM_386
 # Add an initialized segment that crosses the old file ceiling, followed by
 # two zero-filled pages. The probe reads the markers after exec.
 limit = 512 * 1024
-data_bytes = 448 * 1024
-offset = limit - data_bytes
 large = bytearray(Path(probe).read_bytes())
-assert len(large) <= offset
+offset = (len(large) + 4095) & ~4095
+data_bytes = limit - offset
+assert data_bytes >= 4096
 table, = struct.unpack_from("<I", large, 28)
 count, = struct.unpack_from("<H", large, 44)
 assert table + (count + 1) * 32 <= 4096
@@ -28,6 +28,7 @@ struct.pack_into("<8I", large, table + count * 32, 1, offset, 0x800000, 0,
                  data_bytes, data_bytes + 8192, 6, 4096)
 large.extend(bytes(limit - len(large)))
 large[offset], large[-1] = 0x52, 0x9a
+struct.pack_into("<I", large, offset + 4, data_bytes)
 
 with tempfile.TemporaryDirectory() as tmp:
     volume = Path(tmp) / "exec-search.ustar"

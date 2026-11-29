@@ -27,6 +27,8 @@
 #define ULLONG_MAX (LLONG_MAX * 2ULL + 1ULL)
 #define MB_LEN_MAX 1
 
+#define _POSIX_ARG_MAX 4096
+#define ARG_MAX 5128
 #define _POSIX_PATH_MAX 256
 #define _XOPEN_PATH_MAX 1024
 #define PATH_MAX 1024

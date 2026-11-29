@@ -839,7 +839,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(crate::EACCES);
         }
         let args = self.exec.buffer(size)?;
-        (self.copy_input)(caller, args)?;
+        for chunk in args.chunks_mut(dcpu32_os_abi::IO_BUFFER_MAX) {
+            (self.copy_input)(caller, chunk)?;
+        }
         let identity = ExecTransfer::prepare_image(
             file, None, args, self.fs, self.credentials, self.scratch,
             |elf, args| (self.exec_caller)(caller, elf, args),
