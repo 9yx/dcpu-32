@@ -10,6 +10,7 @@
 extern "C" {
 #endif
 char *getenv(const char *name);
+char *realpath(const char *path, char *resolved);
 void *malloc(size_t size);
 void *calloc(size_t count, size_t size);
 void *realloc(void *address, size_t size);

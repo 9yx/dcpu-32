@@ -718,6 +718,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.readlink_at(caller, fd as i32, hi as usize)
             }
             GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
+            REALPATH if header == REALPATH => self.realpath(caller, fd as usize, hi as usize),
             FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
             FCHMOD if header == FCHMOD => self.fchmod(fd, lo).map(|()| 0),
             FCHOWN if header == FCHOWN => self.fchown(fd, lo, hi).map(|()| 0),
@@ -1181,6 +1182,31 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.credentials.set_groups(&groups[..size / 4])
     }
 
+    fn realpath(&mut self, caller: u32, length: usize, capacity: usize) -> Result<u32, u32> {
+        if length == 0 {
+            return Err(ENOENT);
+        }
+        let mut input = [0; PATH_MAX - 1];
+        let path = input.get_mut(..length).ok_or(ENAMETOOLONG)?;
+        if !(length..=PATH_MAX).contains(&capacity) {
+            return Err(EINVAL);
+        }
+        (self.copy_input)(caller, path)?;
+        if path.contains(&0) {
+            return Err(EINVAL);
+        }
+        let found = pathname::lookup(
+            self.fs, &self.cwd.relative(), self.credentials.effective(), path, FinalLink::Follow,
+        )?;
+        found.existing()?;
+        let canonical = found.path.c_string();
+        if canonical.len() > capacity {
+            return Err(ERANGE);
+        }
+        (self.copy_caller)(caller, canonical)?;
+        Ok(canonical.len() as u32)
+    }
+
     fn getcwd(&mut self, caller: u32, size: usize) -> Result<u32, u32> {
         if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
             return Err(EINVAL);
@@ -1539,6 +1565,32 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn realpath_checks_exchange_lengths_and_rejects_nul_in_the_request() {
+        let mut server = Server::new()
+            .with_input_copy(|_, input| {
+                match input.len() {
+                    1 => input.copy_from_slice(b"/"),
+                    2 => input.copy_from_slice(b"/\0"),
+                    _ => panic!("unexpected request length"),
+                }
+                Ok(())
+            })
+            .with_buffer_copy(|_, output| {
+                assert_eq!(output, b"/\0");
+                Ok(())
+            });
+        let mut request = |length, capacity| {
+            server.dispatch(1, [REALPATH, length, 0, capacity], |_| panic!(), |_| panic!())
+        };
+        assert_eq!(request(0, 2), [ENOENT, 0, 0, 0]);
+        assert_eq!(request(2, 1), [EINVAL, 0, 0, 0]);
+        assert_eq!(request(PATH_MAX as u32, PATH_MAX as u32), [ENAMETOOLONG, 0, 0, 0]);
+        assert_eq!(request(2, 2), [EINVAL, 0, 0, 0]);
+        assert_eq!(request(1, 1), [ERANGE, 0, 0, 0]);
+        assert_eq!(request(1, 2), [0, 2, 0, 0]);
+    }
 
     #[test]
     fn nonblocking_terminal_preserves_an_incomplete_canonical_line() {

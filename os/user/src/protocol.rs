@@ -137,6 +137,8 @@ pub(crate) const READ_VECTOR: u32 = 88;
 pub(crate) const WRITE_VECTOR: u32 = 89;
 pub(crate) const FILE_LOCK: u32 = 90;
 pub(crate) const MKFIFOAT: u32 = 94;
+// Exchange an unterminated pathname for its NUL-terminated absolute name.
+pub(crate) const REALPATH: u32 = 95;
 // A blocking pipe write completed a prefix of a vector larger than PIPE_BUF.
 pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.

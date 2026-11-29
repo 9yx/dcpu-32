@@ -29,6 +29,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <stdlib.h>
 #include <spawn.h>
 #include <dirent.h>
+#include <limits.h>
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -36,6 +37,14 @@ trap 'rm -rf "$tmp"' EXIT
 #include <time.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
+_Static_assert(CHAR_BIT == 8 && UINT_MAX == 4294967295U && PATH_MAX >= _POSIX_PATH_MAX,
+               "C and pathname limits");
+int check_realpath(const char *path) {
+    char buffer[PATH_MAX];
+    char *allocated = realpath(path, NULL);
+    free(allocated);
+    return realpath(path, buffer) == buffer;
+}
 int check_vm(void) {
     void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return page != MAP_FAILED && mprotect(page, 4096, PROT_READ) == 0 && munmap(page, 4096) == 0;
@@ -329,7 +338,8 @@ while [ "$index" -ge 0 ]; do
     touch "$tmp/catalog/$name"
     index=$((index - 1))
 done
-tar --format=ustar -C "$tmp" -cf "$tmp/crt.ustar" bin catalog
+ln -s /tmp/stream/new "$tmp/catalog-link"
+tar --format=ustar -C "$tmp" -cf "$tmp/crt.ustar" bin catalog catalog-link
 bins="$out/$target/release"
 for server in posix-server posix-server-9p; do
     set --

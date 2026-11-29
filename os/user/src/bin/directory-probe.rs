@@ -1,13 +1,15 @@
 #![no_std]
 #![no_main]
 
-use core::{ffi::c_int, ptr, slice};
+use core::{ffi::{c_int, CStr}, ptr, slice};
 use dcpu32_user::{
     dirent::{DirEntry, DT_REG},
     exit, fcntl,
-    ffi::{__dcpu_errno_location, alphasort, closedir, dirfd, fdopendir, free, opendir,
+    ffi::{self, __dcpu_errno_location, alphasort, closedir, dirfd, fdopendir, free, opendir,
           readdir, readdir_r, rewinddir, scandir, seekdir, telldir},
-    close, mkdir, open, read_dir, stat, write, EBADF, ENOTDIR, FD_CLOEXEC, F_GETFD,
+    chdir, close, getcwd, mkdir, open, open_mode, read_dir, realpath, seteuid, stat, symlink,
+    write, EACCES, EBADF, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ERANGE, FD_CLOEXEC, F_GETFD,
+    PATH_MAX,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY,
 };
 
@@ -15,6 +17,7 @@ use dcpu32_user::{
 extern "C" fn _start() -> ! {
     unsafe { streams() };
     unsafe { scan() };
+    canonical_paths();
     let message = b"directory ok\n";
     exit(i32::from(write(1, message) != Ok(message.len())));
 }
@@ -134,4 +137,51 @@ unsafe fn scan() {
     free(list.cast());
     assert_eq!(scandir(c"/catalog".as_ptr(), &mut list, Some(reject), None), 0);
     free(list.cast());
+}
+
+fn canonical_paths() {
+    symlink(b"../catalog", b"/tmp/relative").unwrap();
+    symlink(b"/catalog", b"/tmp/absolute").unwrap();
+    symlink(b"loop", b"/tmp/loop").unwrap();
+    symlink(b"missing", b"/tmp/broken").unwrap();
+    let mut output = [0; PATH_MAX];
+    chdir(b"/tmp").unwrap();
+    assert_eq!(
+        realpath(b"relative//./item-00", &mut output),
+        Ok(b"/catalog/item-00".as_slice()),
+    );
+    assert_eq!(realpath(b"absolute/..", &mut output), Ok(b"/".as_slice()));
+    assert_eq!(realpath(b"/catalog-link", &mut output), Ok(b"/tmp/stream/new".as_slice()));
+    assert_eq!(realpath(b"/catalog/item-00/", &mut output), Err(ENOTDIR));
+    assert_eq!(realpath(b"/catalog/item-00/..", &mut output), Err(ENOTDIR));
+    assert_eq!(realpath(b"loop", &mut output), Err(ELOOP));
+    assert_eq!(realpath(b"broken", &mut output), Err(ENOENT));
+    assert_eq!(realpath(b"", &mut output), Err(ENOENT));
+    assert_eq!(realpath(&[b'x'; PATH_MAX], &mut output), Err(ENAMETOOLONG));
+    let mut short = [0xa5];
+    assert_eq!(realpath(b"/", &mut short), Err(ERANGE));
+    assert_eq!(short, [0xa5]);
+    assert_eq!(getcwd(&mut output), Ok(b"/tmp".as_slice()));
+
+    mkdir(b"/tmp/locked", 0o700).unwrap();
+    close(open_mode(b"/tmp/unreadable", O_WRONLY | O_CREAT, 0).unwrap()).unwrap();
+    seteuid(1234).unwrap();
+    assert_eq!(realpath(b"locked/../unreadable", &mut output), Err(EACCES));
+    assert_eq!(realpath(b"unreadable", &mut output), Ok(b"/tmp/unreadable".as_slice()));
+    assert_eq!(open(b"unreadable", O_RDONLY), Err(EACCES));
+    seteuid(0).unwrap();
+
+    unsafe {
+        let dest = output.as_mut_ptr().cast();
+        let c_path = ffi::realpath(c"absolute//.".as_ptr(), dest);
+        assert_eq!(c_path, dest);
+        assert_eq!(CStr::from_ptr(c_path).to_bytes(), b"/catalog");
+        let allocated = ffi::realpath(c"relative/item-00".as_ptr(), ptr::null_mut());
+        assert!(!allocated.is_null());
+        assert_eq!(CStr::from_ptr(allocated).to_bytes(), b"/catalog/item-00");
+        free(allocated.cast());
+        assert!(ffi::realpath(ptr::null(), dest).is_null());
+        assert_eq!(__dcpu_errno_location().read(), EINVAL as c_int);
+    }
+    chdir(b"/").unwrap();
 }

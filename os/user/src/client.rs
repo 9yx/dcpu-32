@@ -518,6 +518,30 @@ pub fn readlink(path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
     readlinkat(crate::AT_FDCWD, path, output)
 }
 
+/// Resolve an existing path, writing a NUL-terminated absolute name.
+/// Returns the name without the terminator, or ERANGE if the output is short.
+#[cfg(target_arch = "dcpu32")]
+pub fn realpath<'a>(path: &[u8], output: &'a mut [u8]) -> Result<&'a [u8], u32> {
+    let mut frame = [0; PATH_MAX];
+    let length = realpath_frame(path, &mut frame)?;
+    let output = output.get_mut(..length).ok_or(crate::ERANGE)?;
+    output.copy_from_slice(&frame[..length]);
+    Ok(&output[..length - 1])
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn realpath_frame(path: &[u8], frame: &mut [u8; PATH_MAX]) -> Result<usize, u32> {
+    check_path(path)?;
+    frame[..path.len()].copy_from_slice(path);
+    let length = crate::transport::call_exchange_buffer(REALPATH, frame, path.len())?;
+    if !(2..=frame.len()).contains(&length)
+        || frame[0] != b'/' || frame[length - 1] != 0 || frame[..length - 1].contains(&0)
+    {
+        return Err(EIO);
+    }
+    Ok(length)
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub fn readlinkat(dirfd: i32, path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
     unsafe { readlink_into(dirfd, path, output.as_mut_ptr(), output.len()) }

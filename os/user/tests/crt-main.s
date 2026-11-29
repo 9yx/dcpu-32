@@ -27,6 +27,7 @@ main:
     CALL mapped_abi
     CALL heap_abi
     CALL directory_abi
+    CALL realpath_abi
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -313,6 +314,26 @@ directory_abi:
     ADDI SP, SP, 32
     RET
 
+realpath_abi:
+    ADDI SP, SP, -32
+    STW L, [SP+28]
+    LA A, unnormalized_catalog
+    SET B, ZERO
+    CALL realpath
+    BEQ A, ZERO, fail
+    LDW B, [A]
+    LI C, 1952539439 ; "/cat" in little endian
+    BNE B, C, fail
+    LDW B, [A+4]
+    LI C, 1735355489 ; "alog" in little endian
+    BNE B, C, fail
+    LDBU B, [A+8]
+    BNE B, ZERO, fail
+    CALL free
+    LDW L, [SP+28]
+    ADDI SP, SP, 32
+    RET
+
 fail:
     ADDI SP, SP, -16
     LI A, 79
@@ -320,6 +341,7 @@ fail:
 
 .section .rodata
 catalog_path:  .asciz "/catalog"
+unnormalized_catalog: .asciz "///catalog/./"
 path:          .asciz "/bin/crt-test"
 binary_name:   .asciz "crt-test"
 program_name:  .asciz "p"

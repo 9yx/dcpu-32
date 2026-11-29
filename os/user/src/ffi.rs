@@ -982,6 +982,35 @@ pub unsafe extern "C" fn getcwd(buffer: *mut c_char, len: usize) -> *mut c_char 
     }
 }
 
+/// The input must be a readable C string. A non-null destination must hold
+/// PATH_MAX writable bytes. A null destination requests a freeable buffer.
+#[no_mangle]
+pub unsafe extern "C" fn realpath(path: *const c_char, output: *mut c_char) -> *mut c_char {
+    let result = (|| {
+        if path.is_null() {
+            return Err(EINVAL);
+        }
+        let path = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }?;
+        let mut frame = [0; crate::PATH_MAX];
+        let length = crate::client::realpath_frame(path, &mut frame)?;
+        let output = if output.is_null() {
+            let buffer = crate::allocator::allocate(length, crate::allocator::ALIGN);
+            if buffer.is_null() {
+                return Err(crate::ENOMEM);
+            }
+            buffer.cast()
+        } else {
+            output
+        };
+        unsafe { ptr::copy_nonoverlapping(frame.as_ptr(), output.cast(), length) };
+        Ok(output)
+    })();
+    result.unwrap_or_else(|error| {
+        failure(error as c_int);
+        ptr::null_mut()
+    })
+}
+
 /// The caller owns a readable C string through its NUL or the scan limit.
 pub(crate) unsafe fn bounded_string<'a>(
     p: *const core::ffi::c_char, limit: usize, too_long: u32,
