@@ -93,7 +93,11 @@ typedef struct ucontext {
 #define SA_NOCLDSTOP 8
 #define SA_NOCLDWAIT 16
 #define SA_SIGINFO 32
+#define SA_ONSTACK 64
+#define SS_ONSTACK 1
 #define SS_DISABLE 2
+#define MINSIGSTKSZ 2048
+#define SIGSTKSZ 8192
 
 struct sigaction {
     union {
@@ -108,6 +112,7 @@ int kill(pid_t pid, int signal);
 int raise(int signal);
 void (*signal(int number, void (*handler)(int)))(int);
 int sigaction(int signal, const struct sigaction *action, struct sigaction *previous);
+int sigaltstack(const stack_t *stack, stack_t *previous);
 int sigprocmask(int how, const sigset_t *set, sigset_t *previous);
 int sigpending(sigset_t *set);
 int sigsuspend(const sigset_t *mask);

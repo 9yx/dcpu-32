@@ -5,10 +5,11 @@ use dcpu32_os_abi::signal::*;
 const LINK: usize = 14;
 const STACK_ALIGNMENT: u32 = 16;
 const ARGUMENT_HOME_BYTES: u32 = 16;
-const SIGNAL_FRAME_BYTES: u32 = SIGINFO_BYTES + UCONTEXT_BYTES;
+const SIGNAL_FRAME_BYTES: u32 = ARGUMENT_HOME_BYTES + SIGINFO_BYTES + UCONTEXT_BYTES;
 const SIGNAL_STACK_BYTES: u32 = (SIGNAL_FRAME_BYTES + STACK_ALIGNMENT - 1) & !(STACK_ALIGNMENT - 1);
 const NESTING: usize = 8;
 const EINTR: u32 = 4;
+const ENOMEM: u32 = 12;
 const KILL_BIT: u32 = 1 << (SIGKILL - 1);
 const CONT_BIT: u32 = 1 << (SIGCONT - 1);
 const CHILD_BIT: u32 = 1 << (SIGCHLD - 1);
@@ -68,13 +69,14 @@ impl SignalOrigin {
         Self { code: SI_USER, pid: task.pid, uid: task.user_ids.real, status: 0 }
     }
 
-    fn frame(self, number: u32, address: u32, saved: &Saved) -> [u8; SIGNAL_FRAME_BYTES as usize] {
+    fn frame(
+        self, number: u32, address: u32, saved: &Saved, alt_stack: [u32; 3],
+    ) -> [u8; SIGNAL_FRAME_BYTES as usize] {
         let info = [number, self.code as u32, 0, self.pid, self.uid, address, self.status as u32, 0];
-        // uc_link, uc_sigmask and the disabled alternate stack.
-        let context = [0, saved.mask, 0, 0, SS_DISABLE as u32];
-        let words = info.into_iter().chain(context).chain(saved.context.regs).chain([saved.context.pc]);
+        let words = info.into_iter().chain([0, saved.mask]).chain(alt_stack)
+            .chain(saved.context.regs).chain([saved.context.pc]);
         let mut bytes = [0; SIGNAL_FRAME_BYTES as usize];
-        for (out, word) in bytes.chunks_exact_mut(4).zip(words) {
+        for (out, word) in bytes[ARGUMENT_HOME_BYTES as usize..].chunks_exact_mut(4).zip(words) {
             out.copy_from_slice(&word.to_le_bytes());
         }
         bytes
@@ -128,6 +130,21 @@ struct Saved {
     mask: u32,
 }
 
+#[derive(Clone, Copy)]
+struct AltStack {
+    base: u32,
+    end: u32,
+}
+
+impl AltStack {
+    const DISABLED: Self = Self { base: 0, end: 0 };
+
+    fn info(self, active: bool) -> [u32; 3] {
+        let flags = if self.end == 0 { SS_DISABLE } else if active { SS_ONSTACK } else { 0 };
+        [self.base, self.end - self.base, flags as u32]
+    }
+}
+
 impl Saved {
     const EMPTY: Self = Self { context: Context::EMPTY, mask: 0 };
 }
@@ -141,12 +158,16 @@ pub(super) struct Signals {
     pending: u32,
     origins: [SignalOrigin; SIGNALS],
     exchange_mask: Option<u32>,
+    alt_stack: AltStack,
+    // The depth at which the current signal stack became active, or zero.
+    alt_depth: usize,
 }
 
 impl Signals {
     pub(super) const EMPTY: Self = Self {
         actions: [Action::DEFAULT; SIGNALS], frames: [Saved::EMPTY; NESTING],
         depth: 0, mask: 0, pending: 0, origins: [SignalOrigin::KERNEL; SIGNALS], exchange_mask: None,
+        alt_stack: AltStack::DISABLED, alt_depth: 0,
     };
 
     pub(super) fn forked(mut self, root: u32) -> Self {
@@ -163,9 +184,13 @@ impl Signals {
         for action in &mut self.actions {
             if action.handler != SIG_IGN {
                 *action = Action::DEFAULT;
+            } else {
+                action.flags &= !SA_ONSTACK;
             }
         }
         self.depth = 0;
+        self.alt_depth = 0;
+        self.alt_stack = AltStack::DISABLED;
         self.discard_unblocked_defaults();
     }
 
@@ -176,7 +201,7 @@ impl Signals {
         if handler == SIG_QUERY {
             return Ok(previous);
         }
-        let mut supported = SA_NODEFER | SA_RESETHAND | SA_RESTART | SA_SIGINFO;
+        let mut supported = SA_NODEFER | SA_RESETHAND | SA_RESTART | SA_SIGINFO | SA_ONSTACK;
         if number == SIGCHLD {
             supported |= SA_NOCLDSTOP | SA_NOCLDWAIT;
         }
@@ -259,9 +284,45 @@ impl Signals {
 
     fn restore(&mut self) -> Result<Context, u32> {
         self.depth = self.depth.checked_sub(1).ok_or(EINVAL)?;
+        if self.alt_depth > self.depth {
+            self.alt_depth = 0;
+        }
         let saved = self.frames[self.depth];
         self.replace_mask(saved.mask);
         Ok(saved.context)
+    }
+
+    fn on_alt_stack(&self, sp: u32) -> bool {
+        self.alt_depth != 0 || (self.alt_stack.base..self.alt_stack.end).contains(&sp)
+    }
+
+    fn alternate_stack(
+        &mut self, sp: u32, operation: u32, [base, size, flags, _]: [u32; 4],
+    ) -> Result<[u32; 4], u32> {
+        let active = self.on_alt_stack(sp);
+        let [old_base, old_size, old_flags] = self.alt_stack.info(active);
+        let previous = [old_base, old_size, old_flags, 0];
+        match operation {
+            0 => return Ok(previous),
+            1 => (),
+            _ => return Err(EINVAL),
+        }
+        if !matches!(flags as i32, 0 | SS_DISABLE) {
+            return Err(EINVAL);
+        }
+        if active {
+            return Err(EPERM);
+        }
+        self.alt_stack = if flags == SS_DISABLE as u32 {
+            AltStack::DISABLED
+        } else {
+            if size < MINSIGSTKSZ {
+                return Err(ENOMEM);
+            }
+            let end = base.checked_add(size).filter(|_| base != 0).ok_or(EINVAL)?;
+            AltStack { base, end }
+        };
+        Ok(previous)
     }
 
     pub(super) fn blocks_or_ignores(&self, signal: i32) -> bool {
@@ -327,19 +388,32 @@ impl Signals {
     ) -> Result<(), u32> {
         let action = self.actions[index];
         let extended = action.flags & SA_SIGINFO != 0;
-        let reserve = ARGUMENT_HOME_BYTES + if extended { SIGNAL_STACK_BYTES } else { 0 };
-        let stack = (user.regs[SP] & !(STACK_ALIGNMENT - 1))
+        let sp = user.regs[SP];
+        let active = self.on_alt_stack(sp);
+        let switch = !active && self.alt_stack.end != 0 && action.flags & SA_ONSTACK != 0;
+        let top = if switch { self.alt_stack.end } else { sp };
+        let using_alt = active || switch;
+        let reserve = if extended { SIGNAL_STACK_BYTES } else { ARGUMENT_HOME_BYTES };
+        let stack = (top & !(STACK_ALIGNMENT - 1))
             .checked_sub(reserve).ok_or(SIGSEGV as u32)?;
+        if using_alt && (stack < self.alt_stack.base || top > self.alt_stack.end) {
+            return Err(SIGSEGV as u32);
+        }
         let frame = self.frames.get_mut(self.depth).ok_or(SIGSEGV as u32)?;
         *frame = Saved { context: *user, mask: saved_mask.unwrap_or(self.mask) };
         if extended {
             let address = stack + ARGUMENT_HOME_BYTES;
-            let bytes = origin.frame(index as u32 + 1, fault_address, frame);
-            write(user.root, address, &bytes).map_err(|_| SIGSEGV as u32)?;
+            let bytes = origin.frame(index as u32 + 1, fault_address, frame, self.alt_stack.info(active));
+            write(user.root, stack, &bytes).map_err(|_| SIGSEGV as u32)?;
             user.regs[B] = address;
             user.regs[C] = address + SIGINFO_BYTES;
+        } else if using_alt {
+            write(user.root, stack, &[0; ARGUMENT_HOME_BYTES as usize]).map_err(|_| SIGSEGV as u32)?;
         }
         self.depth += 1;
+        if using_alt && self.alt_depth == 0 {
+            self.alt_depth = self.depth;
+        }
         self.mask |= action.mask;
         if action.flags & SA_NODEFER == 0 {
             self.mask |= 1 << index;
@@ -358,6 +432,35 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_stack_keeps_its_bounds_in_nested_and_forked_handlers() {
+        let mut signals = Signals::EMPTY;
+        let base = 0x8000;
+        let size = MINSIGSTKSZ;
+        let end = base + size;
+        signals.alternate_stack(0x6000, 1, [base, size, 0, 0]).unwrap();
+        signals.action(SIGUSR1, [0x2000, 0, SA_ONSTACK, 0x3000]).unwrap();
+        signals.action(SIGUSR2, [0x4000, 0, SA_ONSTACK, 0x5000]).unwrap();
+        signals.raise(SIGUSR1, SignalOrigin::KERNEL).unwrap();
+        let mut user = Context { root: 0x1000, pc: 0x400000, ..Context::EMPTY };
+        user.regs[SP] = 0x6000;
+        let mut write = |root, address, data: &[u8]| {
+            assert_eq!((root, address, data.len()), (0x1000, end - 16, 16));
+            Ok(())
+        };
+        signals.deliver(&mut user, InterruptedCall::None, None, &mut write).unwrap();
+        assert_eq!(user.regs[SP], end - 16);
+        let mut child = signals.forked(0x9000);
+        assert_eq!(child.alternate_stack(user.regs[SP], 0, [0; 4]), Ok([base, size, SS_ONSTACK as u32, 0]));
+        assert_eq!(child.restore().unwrap().root, 0x9000);
+        assert_eq!(child.alternate_stack(0x6000, 0, [0; 4]), Ok([base, size, 0, 0]));
+
+        user.regs[SP] = base - 4;
+        signals.raise(SIGUSR2, SignalOrigin::KERNEL).unwrap();
+        assert_eq!(signals.deliver(&mut user, InterruptedCall::None, None, &mut super::super::no_user_write),
+            Err(SIGSEGV as u32));
+    }
 
     #[test]
     fn delivery_restores_context_and_masks_and_rebases_child_frames() {
@@ -528,6 +631,7 @@ impl Kernel {
         let task = &mut self.tasks[current];
         let result = match op {
             SIGACTION => task.signals.action(number as i32, words),
+            SIGALTSTACK => task.signals.alternate_stack(task.frame.regs[SP], number, words),
             SIGMASK => task.signals.set_mask(number, words[0], words[1]).map(|old| [old, 0, 0, 0]),
             SIGPENDING => Ok([task.signals.pending & task.signals.mask, 0, 0, 0]),
             SIGRAISE => {

@@ -4,7 +4,7 @@ use dcpu32_os_abi::signal::{KILL, SIGNAL_MASK, SIGACTION, SIGMASK, SIGPENDING};
 pub use dcpu32_os_abi::signal::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED,
     BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, ILL_PRVOPC, SEGV_ACCERR, SEGV_MAPERR,
-    SA_SIGINFO, SI_KERNEL, SI_USER, SS_DISABLE,
+    MINSIGSTKSZ, SA_ONSTACK, SA_SIGINFO, SIGSTKSZ, SI_KERNEL, SI_USER, SS_DISABLE, SS_ONSTACK,
     signal_bit, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIGABRT, SIGALRM, SIGBUS, SIGFPE, SIGHUP,
     SIGCHLD, SIGCONT, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2,
     SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
@@ -45,10 +45,15 @@ impl SigInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignalStack {
     pub ss_sp: *mut core::ffi::c_void,
     pub ss_size: usize,
     pub ss_flags: i32,
+}
+
+impl SignalStack {
+    pub const DISABLED: Self = Self { ss_sp: core::ptr::null_mut(), ss_size: 0, ss_flags: SS_DISABLE };
 }
 
 #[repr(C)]
@@ -125,6 +130,20 @@ pub fn sigaction(signal: i32, action: Option<SigAction>) -> Result<SigAction, u3
 
 pub fn sigprocmask(how: u32, set: Option<SigSet>) -> Result<SigSet, u32> {
     trap(SIGMASK, how, [set.unwrap_or(0), u32::from(set.is_some()), 0, 0]).map(|words| words[0])
+}
+
+/// Return the previous alternate stack, optionally installing a new one.
+///
+/// # Safety
+/// An enabled stack must be reserved for signal handling, writable and kept
+/// alive until disabled or replaced. The runtime may write to it at any time.
+pub unsafe fn sigaltstack(stack: Option<SignalStack>) -> Result<SignalStack, u32> {
+    let (mode, words) = match stack {
+        None => (0, [0; 4]),
+        Some(stack) => (1, [stack.ss_sp as u32, stack.ss_size as u32, stack.ss_flags as u32, 0]),
+    };
+    let [base, size, flags, _] = trap(dcpu32_os_abi::signal::SIGALTSTACK, mode, words)?;
+    Ok(SignalStack { ss_sp: base as *mut _, ss_size: size as usize, ss_flags: flags as i32 })
 }
 
 pub fn sigpending() -> Result<SigSet, u32> {

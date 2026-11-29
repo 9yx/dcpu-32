@@ -7,6 +7,10 @@ use dcpu32_guest::{Args, StartBlock};
 use dcpu32_os_abi::vm::START;
 use dcpu32_user::{
     execve, exit, fork, pipe, read, waitpid, write, EACCES, EINVAL, ENOMEM, EOPNOTSUPP,
+    signal::{
+        raise, sigaction, sigaltstack, SigAction, SigInfo, SignalStack, UContext, MINSIGSTKSZ,
+        SA_ONSTACK, SEGV_MAPERR, SIGSEGV, SIGSTKSZ, SIGUSR1, SIGUSR2, SS_ONSTACK,
+    },
     vm::{mmap, mprotect, munmap, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED,
          PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE},
 };
@@ -16,6 +20,8 @@ const PRIVATE: u32 = MAP_PRIVATE | MAP_ANONYMOUS;
 const RW: u32 = PROT_READ | PROT_WRITE;
 
 static EXPECTED_FAULT: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static OUTER_INFO: AtomicU32 = AtomicU32::new(0);
+static INNER_INFO: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "C" fn fault_handler(
     number: i32, info: *mut dcpu32_user::signal::SigInfo, context: *mut dcpu32_user::signal::UContext,
@@ -80,11 +86,73 @@ unsafe fn check_fault_signals(code: *mut u8, page: *mut u8) {
     }
 }
 
+unsafe extern "C" fn outer_alt(_: i32, info: *mut SigInfo, context: *mut UContext) {
+    let active = unsafe { sigaltstack(None).unwrap() };
+    assert_eq!(active.ss_flags, SS_ONSTACK);
+    assert_eq!(unsafe { sigaltstack(Some(SignalStack::DISABLED)) }, Err(dcpu32_user::EPERM));
+    assert_eq!(unsafe { (*context).uc_stack }, SignalStack { ss_flags: 0, ..active });
+    let start = active.ss_sp as usize;
+    assert!((start..start + active.ss_size).contains(&(info as usize)));
+    OUTER_INFO.store(info as u32, Relaxed);
+    raise(SIGUSR2).unwrap();
+    assert_eq!(unsafe { (*info).si_signo }, SIGUSR1);
+}
+
+unsafe extern "C" fn inner_alt(_: i32, info: *mut SigInfo, context: *mut UContext) {
+    let active = unsafe { sigaltstack(None).unwrap() };
+    assert_eq!(active.ss_flags, SS_ONSTACK);
+    assert_eq!(unsafe { (*context).uc_stack }, active);
+    assert!((active.ss_sp as u32..OUTER_INFO.load(Relaxed)).contains(&(info as u32)));
+    INNER_INFO.store(info as u32, Relaxed);
+}
+
+unsafe fn check_altstack(code: *mut u8) {
+    let size = SIGSTKSZ as usize;
+    let base = mmap(ptr::null_mut(), size, RW, PRIVATE, -1, 0).unwrap();
+    let enabled = SignalStack { ss_sp: base.cast(), ss_size: size, ss_flags: 0 };
+    assert_eq!(sigaltstack(None), Ok(SignalStack::DISABLED));
+    assert_eq!(sigaltstack(Some(SignalStack { ss_size: MINSIGSTKSZ as usize - 1, ..enabled })),
+        Err(ENOMEM));
+    assert_eq!(sigaltstack(Some(SignalStack { ss_flags: SS_ONSTACK, ..enabled })), Err(EINVAL));
+    let mut previous = enabled;
+    assert_eq!(dcpu32_user::ffi::sigaltstack(&enabled, &mut previous), 0);
+    assert_eq!(previous, SignalStack::DISABLED);
+    assert_eq!(sigaltstack(None), Ok(enabled));
+
+    sigaction(SIGUSR1, Some(SigAction::with_info(outer_alt, 0, SA_ONSTACK))).unwrap();
+    sigaction(SIGUSR2, Some(SigAction::with_info(inner_alt, 0, 0))).unwrap();
+    raise(SIGUSR1).unwrap();
+    assert_ne!(INNER_INFO.load(Relaxed), 0);
+    assert_eq!(sigaltstack(None), Ok(enabled));
+    assert_eq!(sigaltstack(Some(SignalStack::DISABLED)), Ok(enabled));
+    assert_eq!(sigaltstack(Some(enabled)), Ok(SignalStack::DISABLED));
+
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(sigaltstack(None), Ok(enabled));
+        sigaction(SIGSEGV, Some(SigAction::with_info(fault_handler, 0, SA_ONSTACK))).unwrap();
+        mprotect(code, PAGE, RW).unwrap();
+        code.cast::<u32>().write(0x2fc3_0000); // SET SP,A
+        code.cast::<u32>().add(1).write(0x7000_0000); // LDW A,[A]
+        mprotect(code, PAGE, PROT_READ | PROT_EXEC).unwrap();
+        let unmapped = 0x6000_0000u32;
+        let expected = [SIGSEGV as u32, SEGV_MAPERR as u32, unmapped, code as u32 + 4];
+        for (field, value) in EXPECTED_FAULT.iter().zip(expected) {
+            field.store(value, Relaxed);
+        }
+        let run: extern "C" fn(u32) = mem::transmute(code);
+        run(unmapped);
+        exit(99);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, (64 + SIGSEGV) << 8)));
+}
+
 #[no_mangle]
 unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     if let Some(block) = unsafe { block.as_ref() } {
         let args = unsafe { Args::from_start(block) }.unwrap();
         assert_eq!(args.get(1), Some(b"after-exec".as_slice()));
+        assert_eq!(unsafe { sigaltstack(None) }, Ok(SignalStack::DISABLED));
         let page = unsafe { mmap(ptr::null_mut(), PAGE, RW, PRIVATE, -1, 0) }.unwrap();
         assert_eq!(page as u32, START);
         assert_eq!(unsafe { page.read_volatile() }, 0);
@@ -163,6 +231,7 @@ unsafe fn mappings() {
     mprotect(code, PAGE, PROT_READ | PROT_EXEC).unwrap();
     assert_eq!(run(), 9);
     check_fault_signals(code, middle);
+    check_altstack(code);
     munmap(code, PAGE).unwrap();
     munmap(code, PAGE).unwrap(); // Holes are harmless.
     assert_eq!(base.read_volatile(), 25);

@@ -13,6 +13,8 @@ pub const CANCEL_DEFERRED: u32 = 28;
 pub const SIGSUSPEND: u32 = 37;
 /// Accept one pending blocked signal from the set in A and return its number in B.
 pub const SIGWAIT: u32 = 38;
+/// A selects query (0) or update (1). B/C/X are base, size and flags in both directions.
+pub const SIGALTSTACK: u32 = 48;
 /// Kernel event at endpoint zero, with the PID in B and this selector in C.
 pub const EVENT_INTERRUPT: u32 = 1;
 /// Private retry result for effect-free IPC, never a POSIX errno.
@@ -67,7 +69,11 @@ pub const SA_RESTART: u32 = 4;
 pub const SA_NOCLDSTOP: u32 = 8;
 pub const SA_NOCLDWAIT: u32 = 16;
 pub const SA_SIGINFO: u32 = 32;
+pub const SA_ONSTACK: u32 = 64;
+pub const SS_ONSTACK: i32 = 1;
 pub const SS_DISABLE: i32 = 2;
+pub const MINSIGSTKSZ: u32 = 2048;
+pub const SIGSTKSZ: u32 = 8192;
 
 pub const SIGINFO_BYTES: u32 = 32;
 pub const UCONTEXT_BYTES: u32 = 88;

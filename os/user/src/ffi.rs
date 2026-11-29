@@ -570,6 +570,21 @@ pub unsafe extern "C" fn sigaction(
 }
 
 /// # Safety
+/// Non-null arguments address readable or writable `stack_t` objects,
+/// respectively. An enabled stack must remain writable and reserved for signals.
+#[no_mangle]
+pub unsafe extern "C" fn sigaltstack(
+    stack: *const crate::signal::SignalStack, previous: *mut crate::signal::SignalStack,
+) -> c_int {
+    let stack = (!stack.is_null()).then(|| unsafe { stack.read() });
+    status_result(unsafe { crate::signal::sigaltstack(stack) }.map(|old| {
+        if !previous.is_null() {
+            unsafe { previous.write(old) };
+        }
+    }))
+}
+
+/// # Safety
 /// Non-null set and previous pointers address readable and writable masks.
 #[no_mangle]
 pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u32, previous: *mut u32) -> c_int {
