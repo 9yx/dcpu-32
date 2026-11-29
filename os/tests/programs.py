@@ -1539,6 +1539,52 @@ umask
             for image in shell_images:
                 expect(run(image, directories_volume, 155_000_000, "--events", events), expected)
             print("POSIX mkdir and rmdir passed with restrictive umask, symlinks and partial ancestor removal")
+            link_main = br"""
+cd /tmp
+pwd >real
+mkdir out
+ln real hard
+test real -ef hard && pwd
+ln -s real sym
+ln -PL sym logical
+ln -LP sym physical
+test real -ef logical && test -L physical && check-cwd --same-link-inode sym physical && pwd
+ln -s missing dangling
+test -L dangling && test ! -e dangling && pwd
+ln -s out out-alias
+ln real hard out-alias
+test out/real -ef out/hard && pwd
+ln -f real ./real
+check-cwd --arguments "$?"
+ln -sf real ./real
+check-cwd --arguments "$?"
+ln -f /bin/sh hard
+check-cwd --arguments "$?"
+test real -ef hard && pwd
+ln -fL sym real
+check-cwd --arguments "$?"
+umask 777
+ln -sf real hard
+test -L hard && test -f real && pwd
+ln -sf absent out/hard
+test -L out/hard && test ! -e out/hard && pwd
+for entry in .ln-* out/.ln-*; do test ! -e "$entry" && pwd; done
+"""
+            link_volume = temp / "ln.ustar"
+            link_programs = {name: programs[name] for name in ("bin/sh", "bin/test", "bin/check-cwd")}
+            for name in ("ln", "mkdir"):
+                link_programs[f"bin/{name}"] = (args.bins / name).read_bytes()
+            disk(link_volume, link_programs, {"link-main": link_main})
+            commands = b"sh /link-main\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /link-main\n/tmp\n/tmp\n/tmp\n/tmp\n"
+                        b"ln: ./real: destination already exists\n[1]\n"
+                        b"ln: ./real: destination already exists\n[1]\n"
+                        b"ln: hard: cannot link across file systems\n[1]\n/tmp\n[0]\n"
+                        b"/tmp\n/tmp\n/tmp\n/tmp\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, link_volume, 175_000_000, "--events", events), expected)
+            print("POSIX ln passed with hard and symbolic links, source aliases and safe forced replacement")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

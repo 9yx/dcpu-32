@@ -69,6 +69,12 @@ fn run(start: &Startup<'_>) -> i32 {
         let _ = execve(b"/bin/sh", &[b"sh", b"/directories-work"], &[b"PATH=/bin"]);
         return 126;
     }
+    if option == Some(b"--same-link-inode") {
+        let mut paths = start.operands().skip(1);
+        let left = dcpu32_user::lstat(paths.next().unwrap()).unwrap();
+        let right = dcpu32_user::lstat(paths.next().unwrap()).unwrap();
+        return i32::from((left.st_dev, left.st_ino) != (right.st_dev, right.st_ino));
+    }
     if option == Some(b"--effective-test") {
         use dcpu32_user::{access, seteuid, R_OK};
         seteuid(1000).unwrap();
