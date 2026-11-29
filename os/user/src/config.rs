@@ -1,6 +1,8 @@
 //! System limits for the guest ABI.
 mod path;
 pub use path::*;
+mod names;
+pub use names::{confstr_selector, limit_constant, pathconf_selector, sysconf_selector};
 
 use dcpu32_os_abi::{signal::{SIGNALS, SIGQUEUE_MAX, SIGRTMAX, SIGRTMIN}, vm::PAGE_SIZE, ARG_MAX, CHILD_MAX, CLK_TCK, IO_VECTOR_MAX, TIMER_MAX};
 
@@ -8,6 +10,18 @@ use crate::{descriptors::OPEN_MAX, pathname::SYMLOOP_MAX, EINVAL, NGROUPS_MAX};
 
 pub(crate) const ATEXIT_MAX: usize = 32;
 pub(crate) const STREAM_MAX: usize = OPEN_MAX;
+pub(crate) const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin";
+pub const CS_PATH: i32 = 1;
+const CS_V7_ENV: i32 = 33;
+
+/// Look up a configuration string without its terminating NUL.
+pub fn confstr(name: i32) -> Result<Option<&'static [u8]>, u32> {
+    match name {
+        CS_PATH => Ok(Some(DEFAULT_PATH)),
+        2..=CS_V7_ENV => Ok(None),
+        _ => Err(EINVAL),
+    }
+}
 
 // Selector numbers are part of the guest C ABI in <unistd.h>.
 pub const SC_ARG_MAX: i32 = 13;
@@ -68,6 +82,21 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuration_names_resolve_to_their_abi_selectors() {
+        assert_eq!(sysconf_selector(b"PAGE_SIZE"), Some(SC_PAGESIZE));
+        assert_eq!(sysconf_selector(b"_POSIX_THREADS"), Some(SC_THREADS));
+        assert_eq!(sysconf_selector(b"_XOPEN_VERSION"), Some(SC_XOPEN_VERSION));
+        assert_eq!(sysconf_selector(b"POSIX2_C_BIND"), Some(1));
+        assert_eq!(pathconf_selector(b"_POSIX2_SYMLINKS"), Some(PC_2_SYMLINKS));
+        assert_eq!(limit_constant(b"POSIX2_LINE_MAX"), Some(2048));
+        assert_eq!(confstr_selector(b"PATH"), Some(CS_PATH));
+        assert_eq!(confstr_selector(b"V7_ENV"), Some(CS_V7_ENV));
+        assert_eq!(confstr(CS_PATH), Ok(Some(DEFAULT_PATH)));
+        assert_eq!(confstr(CS_V7_ENV), Ok(None));
+        assert_eq!(confstr(CS_V7_ENV + 1), Err(EINVAL));
+    }
 
     #[test]
     fn c_and_rust_selectors_agree() {

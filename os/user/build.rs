@@ -1,7 +1,9 @@
 //! Assemble the leaf routines required by the guest C ABI.
-use std::{env, path::PathBuf, process::Command};
+use std::{env, fmt::Write, fs, path::{Path, PathBuf}, process::Command};
 
 fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    configuration_names(&out);
     let source = "src/ffi/jump.s";
     println!("cargo:rerun-if-changed={source}");
     println!("cargo:rerun-if-env-changed=LLVM_CONFIG");
@@ -18,7 +20,6 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("../../target/llvm-dcpu32/libDCPU32.so"))
         .canonicalize().expect("locate the DCPU32 LLVM plugin");
     println!("cargo:rerun-if-changed={}", plugin.display());
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let object = out.join("jump.o");
     let archive = out.join("libdcpu32_c_jump.a");
     let mc = bin.join("llvm-mc");
@@ -32,4 +33,26 @@ fn main() {
         .status().expect("run llvm-ar").success(), "archive the jump routines");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=dcpu32_c_jump");
+}
+
+fn configuration_names(out: &Path) {
+    let mut output = String::new();
+    for (file, prefix, table) in [
+        ("include/unistd.h", "_SC_", "SYSTEM_NAMES"),
+        ("include/unistd.h", "_PC_", "PATH_NAMES"),
+        ("include/unistd.h", "_CS_", "STRING_NAMES"),
+        ("include/limits.h", "", "LIMIT_NAMES"),
+    ] {
+        println!("cargo:rerun-if-changed={file}");
+        writeln!(output, "const {table}: &[(&[u8], i32)] = &[").unwrap();
+        let header = fs::read_to_string(file).expect("read guest configuration header");
+        for line in header.lines().filter_map(|line| line.strip_prefix("#define ")) {
+            let Some((key, value)) = line.split_once(' ') else { continue };
+            if let (Some(name), Ok(number)) = (key.strip_prefix(prefix), value.parse::<i32>()) {
+                writeln!(output, "    (b{name:?}, {number}),").unwrap();
+            }
+        }
+        writeln!(output, "];").unwrap();
+    }
+    fs::write(out.join("configuration_names.rs"), output).expect("write guest configuration names");
 }

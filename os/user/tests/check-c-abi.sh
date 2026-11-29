@@ -73,6 +73,10 @@ clock_t check_resource_usage(struct rusage *usage) {
 _Static_assert(_SC_OPEN_MAX == 50 && _SC_PAGESIZE == 51 && _SC_THREADS == 89 &&
                _SC_PAGE_SIZE == _SC_PAGESIZE, "sysconf selectors");
 long check_system_limit(void) { return sysconf(_SC_OPEN_MAX); }
+_Static_assert(_CS_PATH == 1 && _CS_V7_ENV == 33, "confstr selectors");
+size_t check_configuration_string(char *buffer, size_t size) {
+    return confstr(_CS_PATH, buffer, size);
+}
 _Static_assert(_PC_NAME_MAX == 1 && _PC_PIPE_BUF == 3, "pathconf selectors");
 long check_path_limit(const char *path) { return pathconf(path, _PC_NAME_MAX); }
 long check_descriptor_limit(int fd) { return fpathconf(fd, _PC_PIPE_BUF); }

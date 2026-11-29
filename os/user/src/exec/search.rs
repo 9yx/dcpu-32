@@ -2,11 +2,11 @@
 use super::Arguments;
 use crate::{
     client::{encode_arguments, exec_encoded},
+    config::DEFAULT_PATH,
     EACCES, EINVAL, ENAMETOOLONG, ENOENT, ENOEXEC, ENOTDIR, PATH_MAX,
 };
 use core::convert::Infallible;
 
-pub(crate) const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin";
 type ExecResult = Result<Infallible, u32>;
 
 /// Replace the program using the supplied PATH and environment.

@@ -61,6 +61,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "getconf"
+test = false
+bench = false
+
+[[bin]]
 name = "chmod"
 test = false
 bench = false

@@ -142,6 +142,27 @@ fn check_pathconf() {
     close(directory).unwrap();
 }
 
+fn check_confstr() {
+    use dcpu32_user::config::{confstr, confstr_selector, CS_PATH};
+    use dcpu32_user::{ffi, EINVAL, ENOENT};
+    let value = confstr(CS_PATH).unwrap().unwrap();
+    let needed = value.len() + 1;
+    let errno = ffi::__dcpu_errno_location();
+    unsafe { errno.write(ENOENT as i32) };
+    assert_eq!(unsafe { ffi::confstr(CS_PATH, core::ptr::null_mut(), 0) }, needed);
+    let mut prefix = [0xa5u8; 6];
+    let address = prefix.as_mut_ptr().cast();
+    assert_eq!(unsafe { ffi::confstr(CS_PATH, address, 5) }, needed);
+    assert_eq!(&prefix, b"/bin\0\xa5");
+
+    let unsupported = confstr_selector(b"POSIX_V8_ILP32_OFFBIG_CFLAGS").unwrap();
+    assert_eq!(unsafe { ffi::confstr(unsupported, address, 5) }, 0);
+    assert_eq!(&prefix, b"/bin\0\xa5");
+    assert_eq!(unsafe { errno.read() }, ENOENT as i32);
+    assert_eq!(unsafe { ffi::confstr(999, address, 5) }, 0);
+    assert_eq!(unsafe { errno.read() }, EINVAL as i32);
+}
+
 fn check_descriptor_limit(fd: i32, path: &[u8]) {
     use dcpu32_user::config::{sysconf, SC_OPEN_MAX};
     use dcpu32_user::poll::{poll, PollFd, POLLIN};
@@ -355,6 +376,7 @@ fn run() -> i32 {
     };
     check_metadata(first, PATH);
     check_pathconf();
+    check_confstr();
     check_descriptor_limit(first, PATH);
     check_directory(PATH, first);
     require(open(PATH, O_WRONLY) == Err(EROFS));

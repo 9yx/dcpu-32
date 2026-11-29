@@ -446,6 +446,45 @@ cat /ps-success
                        b"$ ARGV_ENV_ONLY=secret sh /ps-main 'spaced argument'\n"
                        b'ps ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
             print("POSIX ps passed with selectors, full and long formats, alternate namelists and stable start times")
+            getconf_script = b"""
+test "$(getconf PATH)" = /bin:/usr/bin || exit 1
+test "$(getconf ARG_MAX)" = 5128 || exit 2
+test "$(getconf _POSIX_ARG_MAX)" = 4096 || exit 3
+test "$(getconf POSIX2_LINE_MAX)" = 2048 || exit 4
+test "$(getconf NPROCESSORS_ONLN)" = 1 || exit 5
+test "$(getconf NAME_MAX /tmp)" = 255 || exit 6
+test "$(getconf NAME_MAX /)" = 100 || exit 7
+test "$(getconf _POSIX2_SYMLINKS /tmp)" = 1 || exit 8
+test "$(getconf _POSIX_THREADS)" = undefined || exit 9
+test "$(getconf _POSIX_V8_ILP32_OFFBIG)" = undefined || exit 10
+test "$(getconf POSIX_V8_ILP32_OFFBIG_CFLAGS)" = undefined || exit 11
+test "$(getconf -v DCPU32_ILP32_OFFBIG -- OPEN_MAX)" -ge 20 || exit 12
+ulimit -n 9 || exit 13
+test "$(getconf OPEN_MAX)" = 9 || exit 14
+for name in UNKNOWN_VARIABLE NAME_MAX; do
+    getconf "$name" >/tmp/conf-out 2>/tmp/conf-err && exit 15
+    test ! -s /tmp/conf-out || exit 16
+done
+getconf NAME_MAX /missing >/tmp/conf-out 2>/tmp/conf-err && exit 17
+test ! -s /tmp/conf-out || exit 18
+getconf -v POSIX_V8_ILP32_OFFBIG PATH >/tmp/conf-out 2>/tmp/conf-err && exit 19
+test ! -s /tmp/conf-out || exit 20
+cat /getconf-success
+"""
+            getconf_programs = {
+                "bin/getconf": (args.bins / "getconf").read_bytes(),
+                **{name: nice_programs[name] for name in ("bin/sh", "bin/cat", "bin/test", "bin/check-cwd")},
+            }
+            disk(volume, getconf_programs, {
+                "getconf-main": getconf_script, "getconf-success": b"getconf ok\n",
+            })
+            events = temp / "getconf.events"
+            commands = b"sh /getconf-main\ncheck-cwd --arguments \"$?\"\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            for image in shell_images:
+                expect(run(image, volume, 180_000_000, "--events", events),
+                       b'$ sh /getconf-main\ngetconf ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
+            print("POSIX getconf passed with runtime numeric, path, string and undefined values")
             limits = b"""
 test "$(ulimit)" = unlimited || exit 1
 ulimit -f 3 || exit 2

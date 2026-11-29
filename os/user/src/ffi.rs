@@ -50,6 +50,32 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
 }
 
 /// # Safety
+/// A non-null buffer must be writable for the specified length.
+#[no_mangle]
+pub unsafe extern "C" fn confstr(name: c_int, buffer: *mut c_char, length: usize) -> usize {
+    let value = match crate::config::confstr(name) {
+        Ok(Some(value)) => value,
+        Ok(None) => return 0,
+        Err(error) => {
+            failure(error as c_int);
+            return 0;
+        }
+    };
+    if length != 0 {
+        if buffer.is_null() {
+            failure(EFAULT as c_int);
+            return 0;
+        }
+        let copied = value.len().min(length - 1);
+        unsafe {
+            ptr::copy_nonoverlapping(value.as_ptr(), buffer.cast(), copied);
+            buffer.add(copied).write(0);
+        }
+    }
+    value.len() + 1
+}
+
+/// # Safety
 /// `path` must point to a readable NUL-terminated pathname.
 #[no_mangle]
 pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> c_long {
