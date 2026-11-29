@@ -13,7 +13,10 @@ use crate::{
     resource::{FileSizeLimit, Rlimit, RLIMIT_FSIZE, RLIMIT_NOFILE},
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
     terminal::Terminal,
-    termios::{Termios, READ_CONTROLS_PRESENT, TCSADRAIN, TCSAFLUSH, TCSANOW, TOSTOP},
+    termios::{
+        Termios, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH, TCOFLUSH, TCSADRAIN, TCSAFLUSH,
+        TCSANOW, TOSTOP,
+    },
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
     ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, EPERM, ERANGE, ESPIPE,
     NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
@@ -773,6 +776,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let attrs = Termios::decode(lo, hi, self.terminal.attrs);
                 let attrs = controls.map_or(attrs, |value| attrs.with_read_controls(value));
                 self.set_attrs(caller, fd, count as u32, attrs, get)
+            }
+            TCFLUSH if header == TCFLUSH && hi == 0 => self.flush_terminal(caller, fd, lo, get),
+            TCDRAIN if header == TCDRAIN && lo == 0 && hi == 0 => {
+                self.check_terminal(fd).and_then(|()| (self.terminal_access)(caller, SIGTTOU)).map(|()| 0)
             }
             TCGETPGRP | TCSETPGRP => self.check_terminal(fd).and_then(|()| {
                 if header == TCGETPGRP {
@@ -1667,7 +1674,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         fd: u32,
         action: u32,
         attrs: Termios,
-        mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<u32, u32> {
         self.check_terminal(fd)?;
         if !matches!(action, TCSANOW | TCSADRAIN | TCSAFLUSH) {
@@ -1675,11 +1682,38 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         (self.terminal_access)(caller, SIGTTOU)?;
         if action == TCSAFLUSH {
-            while get(false)?.is_some() {}
-            self.terminal.flush_input();
+            self.discard_terminal_input(get)?;
         }
         self.terminal.attrs = attrs;
         Ok(0)
+    }
+
+    fn flush_terminal(
+        &mut self,
+        caller: u32,
+        fd: u32,
+        queue: u32,
+        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+    ) -> Result<u32, u32> {
+        self.check_terminal(fd)?;
+        if !matches!(queue, TCIFLUSH | TCOFLUSH | TCIOFLUSH) {
+            return Err(EINVAL);
+        }
+        (self.terminal_access)(caller, SIGTTOU)?;
+        // UART writes transmit immediately, so there is no pending output.
+        if queue != TCOFLUSH {
+            self.discard_terminal_input(get)?;
+        }
+        Ok(0)
+    }
+
+    fn discard_terminal_input(
+        &mut self,
+        mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+    ) -> Result<(), u32> {
+        while get(false)?.is_some() {}
+        self.terminal.flush_input();
+        Ok(())
     }
 }
 

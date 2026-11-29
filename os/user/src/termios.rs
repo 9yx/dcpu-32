@@ -11,6 +11,10 @@ pub const TCSANOW: u32 = 0;
 pub const TCSADRAIN: u32 = 1;
 pub const TCSAFLUSH: u32 = 2;
 
+pub const TCIFLUSH: u32 = 0;
+pub const TCOFLUSH: u32 = 1;
+pub const TCIOFLUSH: u32 = 2;
+
 pub const VEOF: usize = 0;
 pub const VERASE: usize = 1;
 pub const VKILL: usize = 2;

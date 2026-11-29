@@ -2,11 +2,11 @@
 #![no_main]
 
 use dcpu32_user::{
-    fcntl, read, readv, tcgetattr, tcsetattr, write,
+    close, fcntl, pipe, read, readv, tcdrain, tcflush, tcgetattr, tcsetattr, write,
     poll::{poll, PollFd, POLLIN},
-    termios::{Termios, TCSANOW, VMIN, VTIME},
+    termios::{Termios, TCIFLUSH, TCIOFLUSH, TCOFLUSH, TCSANOW, VMIN, VTIME},
     time::monotonic_micros,
-    EAGAIN, F_SETFL, O_NONBLOCK,
+    EAGAIN, EBADF, EINVAL, ENOTTY, F_SETFL, O_NONBLOCK,
 };
 
 dcpu32_user::entry!(run);
@@ -54,8 +54,39 @@ fn run() -> i32 {
     assert_eq!(read(0, &mut output), Err(EAGAIN));
     write(1, b"nonblocking\n").unwrap();
     assert_eq!(poll(&mut [PollFd::new(0, POLLIN)], -1), Ok(1));
-    let count = read(0, &mut output).unwrap();
-    assert!(count > 0 && count <= 3 && output[..count] == b"end"[..count]);
+    assert_eq!(read(0, &mut output), Ok(1));
+    assert_eq!(output[0], b'e');
+    terminal_queues();
     write(1, b"terminal timing ok\n").unwrap();
     0
+}
+
+fn terminal_queues() {
+    let (reader, writer) = pipe().unwrap();
+    assert_eq!(tcflush(reader, TCIFLUSH), Err(ENOTTY));
+    assert_eq!(tcdrain(writer), Err(ENOTTY));
+    close(reader).unwrap();
+    close(writer).unwrap();
+    assert_eq!(tcdrain(-1), Err(EBADF));
+    assert_eq!(tcflush(0, u32::MAX), Err(EINVAL));
+
+    fcntl(0, F_SETFL, 0).unwrap();
+    tcflush(0, TCIFLUSH).unwrap();
+    configure(4, 0);
+    write(1, b"output queue\n").unwrap();
+    assert_eq!(poll(&mut [PollFd::new(0, POLLIN)], -1), Ok(1));
+    tcdrain(1).unwrap();
+    tcflush(1, TCOFLUSH).unwrap();
+    let mut input = [0; 4];
+    assert_eq!(read(0, &mut input), Ok(4));
+    assert_eq!(&input, b"keep");
+
+    for (queue, marker) in [(TCIFLUSH, b"input queue\n"), (TCIOFLUSH, b"both queues\n")] {
+        configure(4, 0);
+        write(1, marker).unwrap();
+        assert_eq!(poll(&mut [PollFd::new(0, POLLIN)], -1), Ok(1));
+        tcflush(1, queue).unwrap();
+        configure(0, 0);
+        assert_eq!(read(0, &mut input), Ok(0));
+    }
 }

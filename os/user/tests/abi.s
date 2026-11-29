@@ -344,6 +344,22 @@ _start:
     ADDI C, SP, 20
     CALL tcsetattr
     BNE A, ZERO, fail
+    LI A, 1
+    CALL tcdrain
+    BNE A, ZERO, fail
+    SET A, ZERO
+    LI B, 1 ; TCOFLUSH preserves input already received
+    CALL tcflush
+    BNE A, ZERO, fail
+    SET A, ZERO
+    LI B, -1
+    CALL tcflush
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW C, [A]
+    LI B, 22
+    BNE C, B, fail
     LI A, -1
     SET B, ZERO
     SET C, ZERO
@@ -370,6 +386,10 @@ _start:
     LDBU A, [SP+16]
     LI B, 255
     BNE A, B, fail
+    SET A, ZERO
+    LI B, 2 ; TCIOFLUSH
+    CALL tcflush
+    BNE A, ZERO, fail
     LA A, missing
     SET B, ZERO
     CALL open

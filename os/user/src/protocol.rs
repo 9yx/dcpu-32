@@ -156,6 +156,8 @@ pub(crate) const PATHCONF_FETCH: u32 = 100;
 pub(crate) const FPATHCONF: u32 = 101;
 // Like TCSETATTR, with VMIN and VTIME in the high bytes of C.
 pub(crate) const TCSETATTR_TIMED: u32 = 102;
+pub(crate) const TCFLUSH: u32 = 103;
+pub(crate) const TCDRAIN: u32 = 104;
 // A blocking pipe write completed a prefix of a vector larger than PIPE_BUF.
 pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.

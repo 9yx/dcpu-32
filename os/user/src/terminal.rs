@@ -8,7 +8,7 @@ pub(crate) const INPUT_BYTES: usize = 1024;
 #[derive(Clone, Copy)]
 pub(crate) struct ReadTimer {
     controls: u16,
-    observed: usize,
+    observed: u32,
     pub(crate) deadline: Option<u64>,
 }
 
@@ -16,7 +16,7 @@ impl ReadTimer {
     pub(crate) const IDLE: Self = Self { controls: 0, observed: 0, deadline: None };
 
     pub(crate) fn ready(
-        &mut self, controls: u16, capacity: usize, available: usize,
+        &mut self, controls: u16, capacity: usize, available: usize, received: u32,
         clock: impl FnOnce() -> Result<u64, u32>,
     ) -> Result<bool, u32> {
         if self.controls != controls {
@@ -29,14 +29,14 @@ impl ReadTimer {
         }
         if time == 0 || (min != 0 && available == 0) {
             self.deadline = None;
-            self.observed = available;
+            self.observed = received;
             return Ok(false);
         }
         let now = clock()?;
-        if self.deadline.is_none() || (min != 0 && available > self.observed) {
+        if self.deadline.is_none() || (min != 0 && received != self.observed) {
             self.deadline = Some(now.saturating_add(u64::from(time) * 100_000));
         }
-        self.observed = available;
+        self.observed = received;
         Ok(self.deadline.is_some_and(|deadline| now >= deadline))
     }
 }
@@ -50,6 +50,7 @@ pub(crate) struct Terminal {
     queued: [u8; INPUT_BYTES],
     first: usize,
     count: usize,
+    received: u32,
     signal: Option<i32>,
 }
 
@@ -64,6 +65,7 @@ impl Terminal {
             queued: [0; INPUT_BYTES],
             first: 0,
             count: 0,
+            received: 0,
             signal: None,
         }
     }
@@ -117,6 +119,7 @@ impl Terminal {
             if self.count < INPUT_BYTES {
                 self.queued[(self.first + self.count) % INPUT_BYTES] = byte;
                 self.count += 1;
+                self.received = self.received.wrapping_add(1);
             }
         }
         Ok(())
@@ -146,6 +149,10 @@ impl Terminal {
 
     pub(crate) fn raw_available(&self) -> usize {
         self.length - self.consumed + self.count
+    }
+
+    pub(crate) fn received(&self) -> u32 {
+        self.received
     }
 
     pub(crate) fn raw_prefix(&self, output: &mut [u8]) -> usize {
@@ -276,30 +283,30 @@ mod tests {
     fn interbyte_timer_starts_after_input_and_restarts_on_more_input() {
         let controls = u16::from_le_bytes([4, 1]);
         let mut timer = ReadTimer::IDLE;
-        assert_eq!(timer.ready(controls, 16, 0, || panic!()), Ok(false));
+        assert_eq!(timer.ready(controls, 16, 0, 0, || panic!()), Ok(false));
         assert_eq!(timer.deadline, None);
-        assert_eq!(timer.ready(controls, 16, 1, || Ok(20)), Ok(false));
+        assert_eq!(timer.ready(controls, 16, 1, 1, || Ok(20)), Ok(false));
         assert_eq!(timer.deadline, Some(100_020));
-        assert_eq!(timer.ready(controls, 16, 3, || Ok(80_000)), Ok(false));
+        assert_eq!(timer.ready(controls, 16, 3, 3, || Ok(80_000)), Ok(false));
         assert_eq!(timer.deadline, Some(180_000));
-        assert_eq!(timer.ready(controls, 16, 3, || Ok(179_999)), Ok(false));
-        assert_eq!(timer.ready(controls, 16, 3, || Ok(180_000)), Ok(true));
-        assert_eq!(timer.ready(controls, 16, 0, || panic!()), Ok(false));
+        assert_eq!(timer.ready(controls, 16, 3, 3, || Ok(179_999)), Ok(false));
+        assert_eq!(timer.ready(controls, 16, 3, 3, || Ok(180_000)), Ok(true));
+        assert_eq!(timer.ready(controls, 16, 0, 3, || panic!()), Ok(false));
         assert_eq!(timer.deadline, None);
-        assert_eq!(timer.ready(controls, 2, 2, || panic!()), Ok(true));
+        assert_eq!(timer.ready(controls, 2, 2, 5, || panic!()), Ok(true));
     }
 
     #[test]
     fn minimum_only_immediate_and_relative_timeout_modes() {
         let mut timer = ReadTimer::IDLE;
-        assert_eq!(timer.ready(0, 16, 0, || panic!()), Ok(true));
-        assert_eq!(timer.ready(3, 16, 2, || panic!()), Ok(false));
-        assert_eq!(timer.ready(3, 16, 3, || panic!()), Ok(true));
+        assert_eq!(timer.ready(0, 16, 0, 0, || panic!()), Ok(true));
+        assert_eq!(timer.ready(3, 16, 2, 2, || panic!()), Ok(false));
+        assert_eq!(timer.ready(3, 16, 3, 3, || panic!()), Ok(true));
         let controls = u16::from_le_bytes([0, 2]);
-        assert_eq!(timer.ready(controls, 16, 0, || Ok(100)), Ok(false));
+        assert_eq!(timer.ready(controls, 16, 0, 3, || Ok(100)), Ok(false));
         assert_eq!(timer.deadline, Some(200_100));
-        assert_eq!(timer.ready(controls, 16, 0, || Ok(200_100)), Ok(true));
-        assert_eq!(timer.ready(controls, 16, 1, || panic!()), Ok(true));
+        assert_eq!(timer.ready(controls, 16, 0, 3, || Ok(200_100)), Ok(true));
+        assert_eq!(timer.ready(controls, 16, 1, 4, || panic!()), Ok(true));
     }
 
     #[test]

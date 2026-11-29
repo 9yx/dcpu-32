@@ -404,6 +404,8 @@ int check(void) {
            dup3(fds[1], STDERR_FILENO, O_CLOEXEC) == STDERR_FILENO &&
            open("/missing", O_RDONLY | O_CLOEXEC) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&
            tcgetattr(STDIN_FILENO, &attrs) == 0 && attrs.c_cc[VSUSP] == 0x1a && tcsetattr(STDIN_FILENO, TCSANOW, &attrs) == 0 &&
+           tcflush(STDIN_FILENO, TCIFLUSH) == 0 && tcflush(STDOUT_FILENO, TCOFLUSH) == 0 &&
+           tcflush(STDIN_FILENO, TCIOFLUSH) == 0 && tcdrain(STDOUT_FILENO) == 0 &&
            read(STDIN_FILENO, 0, 0) == 0 && getpid() > 0 &&
            dup2(fd, STDERR_FILENO) == STDERR_FILENO &&
            close(fd) == 0 && write(STDERR_FILENO, "x", 1) == 1 && errno != EBADF;

@@ -34,7 +34,14 @@ for image in images:
                 assert not select.select([process.stdout], [], [], 0.15)[0]
                 send(process, b"xy")
                 expect(process, b"nonblocking\n")
-                send(process, b"end")
+                send(process, b"e")
+                for marker, data in (
+                    (b"output queue\n", b"keep"),
+                    (b"input queue\n", b"drop"),
+                    (b"both queues\n", b"drop"),
+                ):
+                    expect(process, marker)
+                    send(process, data)
                 expect(process, b"terminal timing ok\n")
                 expect(process, b"console: stopped\n")
                 assert process.wait(timeout=6) == 0
@@ -44,4 +51,4 @@ for image in images:
                 _, diagnostics = process.communicate()
                 print(diagnostics.decode(errors="replace"), file=sys.stderr)
                 raise
-print("Noncanonical VMIN and VTIME passed for timed, buffered, vector and nonblocking reads")
+print("Noncanonical VMIN and VTIME and POSIX terminal queue controls passed")

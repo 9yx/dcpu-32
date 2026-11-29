@@ -1406,6 +1406,16 @@ pub unsafe extern "C" fn tcsetattr(
 }
 
 #[no_mangle]
+pub extern "C" fn tcflush(fd: c_int, queue_selector: c_int) -> c_int {
+    status_result(crate::tcflush(fd, queue_selector as u32))
+}
+
+#[no_mangle]
+pub extern "C" fn tcdrain(fd: c_int) -> c_int {
+    status_result(crate::tcdrain(fd))
+}
+
+#[no_mangle]
 pub extern "C" fn fork() -> c_int {
     crate::fork().unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }

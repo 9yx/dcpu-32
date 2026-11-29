@@ -5,9 +5,9 @@ use dcpu32_user::signal::{
     kill, sigaction, sigprocmask, signal_bit, SigAction,
     SA_RESTART, SIGCONT, SIGINT, SIGKILL, SIGTTIN, SIGTTOU, SIG_BLOCK, SIG_UNBLOCK,
 };
-use dcpu32_user::termios::{TCSAFLUSH, TCSANOW, TOSTOP};
+use dcpu32_user::termios::{TCIFLUSH, TCSAFLUSH, TCSANOW, TOSTOP};
 use dcpu32_user::{
-    close, exit, fork, getpgrp, getsid, pipe, read, setpgid, setsid, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, waitpid, write,
+    close, exit, fork, getpgrp, getsid, pipe, read, setpgid, setsid, tcdrain, tcflush, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, waitpid, write,
     EBADF, EINTR, EIO, ENOTTY, EPERM, WUNTRACED,
 };
 
@@ -98,6 +98,8 @@ fn background_output(shell: i32) {
     assert_eq!(write(1, b"denied"), Err(EIO));
     assert_eq!(read(0, &mut [0]), Err(EIO));
     assert_eq!(tcsetpgrp(0, shell), Err(EIO));
+    assert_eq!(tcflush(0, TCIFLUSH), Err(EIO));
+    assert_eq!(tcdrain(1), Err(EIO));
     sigaction(SIGTTOU, Some(SigAction::IGNORE)).unwrap();
     tcsetpgrp(0, shell).unwrap();
 
@@ -107,12 +109,16 @@ fn background_output(shell: i32) {
         sigaction(SIGTTOU, Some(SigAction::handler(on_ttou, 0, 0))).unwrap();
         assert_eq!(write(1, b"denied"), Err(EINTR));
         assert_eq!(tcsetpgrp(0, group), Err(EINTR));
+        assert_eq!(tcflush(0, TCIFLUSH), Err(EINTR));
+        assert_eq!(tcdrain(1), Err(EINTR));
         sigaction(SIGTTOU, Some(SigAction::handler(ignore_on_ttou, 0, SA_RESTART))).unwrap();
         assert_eq!(write(1, b"restart\n"), Ok(8));
         assert_eq!(write(1, b"ignore\n"), Ok(7));
         sigaction(SIGTTOU, Some(SigAction::DEFAULT)).unwrap();
         let bit = signal_bit(SIGTTOU);
         sigprocmask(SIG_BLOCK, bit).unwrap();
+        assert_eq!(tcflush(0, TCIFLUSH), Ok(()));
+        assert_eq!(tcdrain(1), Ok(()));
         assert_eq!(write(1, b"blocked\n"), Ok(8));
         sigprocmask(SIG_UNBLOCK, bit).unwrap();
         assert_eq!(write(1, b"resumed\n"), Ok(8));

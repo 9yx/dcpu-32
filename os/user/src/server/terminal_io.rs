@@ -20,9 +20,11 @@ mod tests {
     use super::*;
     use crate::{
         archive::NoDisk,
-        protocol::{GETPID, TCGETATTR, TCSETATTR, TCSETATTR_TIMED},
-        termios::{Termios, READ_CONTROLS_PRESENT},
+        protocol::{GETPID, TCDRAIN, TCFLUSH, TCGETATTR, TCSETATTR, TCSETATTR_TIMED},
+        termios::{Termios, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH, TCOFLUSH, VMIN, VTIME},
+        EBADF,
     };
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn legacy_attributes_leave_read_controls_and_pending_timeouts_intact() {
@@ -58,6 +60,46 @@ mod tests {
             server.dispatch(1, [READ | 2 << 16, 0, 0, 0], |_| {}, |_| Ok(None)),
             read_reply(2, *b"ab\0\0\0\0\0\0")
         );
+    }
+
+    #[test]
+    fn input_flush_discards_cooked_and_device_input() {
+        let mut server = Server::new();
+        let mut line = b"line\nnext".iter().copied();
+        assert_eq!(
+            server.dispatch(1, [READ | 2 << 16, 0, 0, 0], |_| {}, |_| Ok(line.next())),
+            read_reply(2, *b"li\0\0\0\0\0\0"),
+        );
+        assert_eq!(server.dispatch(1, [TCDRAIN, 0, 0, 0], |_| {}, |_| panic!()), [0; 4]);
+        assert_eq!(server.dispatch(1, [TCFLUSH, 0, TCOFLUSH, 0], |_| {}, |_| panic!()), [0; 4]);
+        assert_eq!(server.dispatch(1, [TCFLUSH, 0, 3, 0], |_| {}, |_| panic!()), [EINVAL, 0, 0, 0]);
+        assert_eq!(server.dispatch(1, [TCDRAIN, u32::MAX, 0, 0], |_| {}, |_| panic!()), [EBADF, 0, 0, 0]);
+        assert_eq!(server.dispatch(1, [TCFLUSH, 1, TCIFLUSH, 0], |_| {}, |_| Ok(line.next())), [0; 4]);
+        assert_eq!(line.next(), None);
+        let mut fresh = b"ok\n".iter().copied();
+        assert_eq!(
+            server.dispatch(1, [READ | 8 << 16, 0, 0, 0], |_| {}, |_| Ok(fresh.next())),
+            read_reply(3, *b"ok\n\0\0\0\0\0"),
+        );
+    }
+
+    #[test]
+    fn refill_after_input_flush_restarts_the_interbyte_timer_at_the_same_count() {
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        let mut server = Server::new().with_poll_clock(|| Ok(NOW.load(Ordering::Relaxed)));
+        server.terminal.attrs.c_lflag = 0;
+        server.terminal.attrs.c_cc[VMIN] = 3;
+        server.terminal.attrs.c_cc[VTIME] = 1;
+        let mut input = Some(b'a');
+        assert_eq!(server.request(1, [READ | 8 << 16, 0, 0, 0], |_| {}, |_| Ok(input.take())), None);
+        assert_eq!(server.io_deadline(), Some(100_000));
+        assert_eq!(server.dispatch(3, [TCFLUSH, 0, TCIOFLUSH, 0], |_| {}, |_| Ok(None)), [0; 4]);
+        NOW.store(100_000, Ordering::Relaxed);
+        let mut input = Some(b'b');
+        assert_eq!(server.next_terminal_reply(|_| {}, || Ok(input.take())), None);
+        assert_eq!(server.io_deadline(), Some(200_000));
+        NOW.store(200_000, Ordering::Relaxed);
+        assert_eq!(server.next_terminal_reply(|_| {}, || Ok(None)), Some((1, read_reply(1, *b"b\0\0\0\0\0\0\0"))));
     }
 }
 
@@ -188,7 +230,13 @@ impl<D: BlockDevice> Server<'_, D> {
         let ready = if nonblocking {
             Ok(available != 0)
         } else {
-            read.timer.ready(self.terminal.attrs.read_controls(), read.count, available, self.poll_clock)
+            read.timer.ready(
+                self.terminal.attrs.read_controls(),
+                read.count,
+                available,
+                self.terminal.received(),
+                self.poll_clock,
+            )
         };
         match ready {
             Ok(false) => return None,

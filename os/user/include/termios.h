@@ -16,6 +16,10 @@ typedef unsigned char cc_t;
 #define TCSADRAIN 1
 #define TCSAFLUSH 2
 
+#define TCIFLUSH 0
+#define TCOFLUSH 1
+#define TCIOFLUSH 2
+
 #define VEOF 0
 #define VERASE 1
 #define VKILL 2
@@ -39,6 +43,8 @@ extern "C" {
 #endif
 int tcgetattr(int fd, struct termios *attrs);
 int tcsetattr(int fd, int action, const struct termios *attrs);
+int tcflush(int fd, int queue_selector);
+int tcdrain(int fd);
 #ifdef __cplusplus
 }
 #endif

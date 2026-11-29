@@ -277,6 +277,16 @@ pub fn tcsetattr(fd: i32, action: u32, attrs: &crate::termios::Termios) -> Resul
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn tcflush(fd: i32, queue_selector: u32) -> Result<(), u32> {
+    call([TCFLUSH, fd as u32, queue_selector, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn tcdrain(fd: i32) -> Result<(), u32> {
+    call([TCDRAIN, fd as u32, 0, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn fork() -> Result<i32, u32> {
     call([FORK, 0, 0, 0]).map(|pid| pid as i32)
 }
