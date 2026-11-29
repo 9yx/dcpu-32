@@ -1,8 +1,8 @@
-//! POSIX resource limits for the calling process.
+//! POSIX resource limits and process scheduling preferences.
 
 pub const RLIMIT_NOFILE: i32 = 7;
 pub const RLIMIT_FSIZE: i32 = 1;
-pub use dcpu32_os_abi::{RLIMIT_AS, RLIMIT_CPU, RLIM_INFINITY};
+pub use dcpu32_os_abi::{NZERO, PRIO_PGRP, PRIO_PROCESS, PRIO_USER, RLIMIT_AS, RLIMIT_CPU, RLIM_INFINITY};
 pub const RLIM_SAVED_MAX: u32 = RLIM_INFINITY;
 pub const RLIM_SAVED_CUR: u32 = RLIM_INFINITY;
 
@@ -97,5 +97,30 @@ fn kernel_limit(op: u32, soft: u32, hard: u32) -> Result<Rlimit, u32> {
         Err(rlim_cur)
     } else {
         Err(crate::EIO)
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn getpriority(which: i32, who: u32) -> Result<i32, u32> {
+    priority(dcpu32_os_abi::PRIO_GET, which, who, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn setpriority(which: i32, who: u32, nice: i32) -> Result<(), u32> {
+    priority(dcpu32_os_abi::PRIO_SET, which, who, nice).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn nice(increment: i32) -> Result<i32, u32> {
+    priority(dcpu32_os_abi::NICE_ADJUST, 0, increment as u32, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn priority(op: u32, which: i32, who: u32, nice: i32) -> Result<i32, u32> {
+    let reply = crate::transport::invoke(op, which as u32, [who, nice as u32, 0, 0]);
+    match (reply.status, reply.words[0]) {
+        (0, value) => Ok(value as i32),
+        (_, 0) => Err(crate::EIO),
+        (_, errno) => Err(errno),
     }
 }

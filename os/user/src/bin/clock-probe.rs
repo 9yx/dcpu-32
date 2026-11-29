@@ -265,12 +265,87 @@ fn check_cpu_limit() {
     assert_eq!(getrlimit(RLIMIT_CPU), Ok(unlimited));
 }
 
+fn check_priority() {
+    use dcpu32_user::resource::{getpriority, nice, setpriority, PRIO_PGRP, PRIO_PROCESS, PRIO_USER};
+    use dcpu32_user::{ffi, EACCES, ESRCH};
+
+    assert_eq!(getpriority(PRIO_PROCESS, 0), Ok(0));
+    assert_eq!(getpriority(-1, 0), Err(EINVAL));
+    assert_eq!(getpriority(PRIO_PROCESS, 1_000_000), Err(ESRCH));
+    assert_eq!(nice(i32::MIN), Ok(-20));
+    assert_eq!(nice(19), Ok(-1));
+    unsafe {
+        ffi::__dcpu_errno_location().write(0);
+        assert_eq!(ffi::getpriority(PRIO_PROCESS, 0), -1);
+        assert_eq!(ffi::__dcpu_errno_location().read(), 0);
+    }
+    let parent = getpid().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(getpriority(PRIO_PROCESS, 0), Ok(-1));
+        setuid(1000).unwrap();
+        assert_eq!(getpriority(PRIO_USER, 0), Ok(-1));
+        assert_eq!(setpriority(PRIO_PGRP, 0, 10), Err(EPERM));
+        assert_eq!(getpriority(PRIO_PROCESS, 0), Ok(-1));
+        assert_eq!(nice(-1), Err(EPERM));
+        assert_eq!(setpriority(PRIO_PROCESS, 0, -2), Err(EACCES));
+        assert_eq!(setpriority(PRIO_PROCESS, parent, 10), Err(EPERM));
+        assert_eq!(setpriority(PRIO_USER, 1000, i32::MAX), Ok(()));
+        assert_eq!(getpriority(PRIO_USER, 1000), Ok(19));
+        assert_eq!(getpriority(PRIO_PGRP, 0), Ok(-1));
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(getpriority(PRIO_PROCESS, 0), Ok(-1));
+    setpriority(PRIO_PGRP, 0, 0).unwrap();
+}
+
+fn check_cpu_shares() {
+    use dcpu32_user::resource::{setpriority, PRIO_PROCESS};
+    use dcpu32_user::signal::SIGKILL;
+    use dcpu32_user::time::{getrusage, RUSAGE_CHILDREN};
+
+    let (reader, writer) = pipe().unwrap();
+    let children = [-20, 19].map(|nice| {
+        let child = fork().unwrap();
+        if child == 0 {
+            close(writer).unwrap();
+            setpriority(PRIO_PROCESS, 0, nice).unwrap();
+            assert_eq!(read(reader, &mut [0]), Ok(1));
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        child
+    });
+    close(reader).unwrap();
+    assert_eq!(write(writer, b"xx"), Ok(2));
+    close(writer).unwrap();
+    nanosleep(Timespec::new(0, 200_000_000), None).unwrap();
+    for child in children {
+        kill(child, SIGKILL).unwrap();
+    }
+    let usage = || {
+        let time = getrusage(RUSAGE_CHILDREN).unwrap().ru_utime;
+        time.tv_sec * 1_000_000 + i64::from(time.tv_usec)
+    };
+    let mut previous = usage();
+    let [high, low] = children.map(|child| {
+        assert_eq!(waitpid(child, 0), Ok((child, SIGKILL)));
+        let current = usage();
+        current - core::mem::replace(&mut previous, current)
+    });
+    assert!(low >= 2_000 && high >= 3 * low);
+}
+
 fn run() -> i32 {
     check_process_times();
     check_realtime();
     check_alarm();
     check_process_timers();
     check_cpu_limit();
+    check_priority();
+    check_cpu_shares();
     assert_eq!(clock_getres(CLOCK_MONOTONIC), Ok(Timespec::new(0, 1000)));
     assert_eq!(nanosleep(Timespec::new(0, 1_000_000_000), None), Err(EINVAL));
     let before = monotonic_nanos();

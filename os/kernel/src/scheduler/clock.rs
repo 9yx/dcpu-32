@@ -41,7 +41,7 @@ impl Kernel {
     }
 
     pub fn has_deadlines(&self) -> bool {
-        self.sleeping | self.alarming != 0 || self.timers.has_deadlines() || self.event_wait().is_some()
+        self.sleeping() || self.alarming != 0 || self.event_wait().is_some()
     }
 
     fn event_wait(&self) -> Option<Receive> {
@@ -115,8 +115,12 @@ impl Kernel {
         }
     }
 
+    pub fn dispatch_quantum(&self) -> u32 {
+        QUANTUM_US.wrapping_add_signed(-400 * i32::from(self.tasks[self.current].nice))
+    }
+
     pub fn timer_delay(&self) -> u32 {
-        let mut delay = u64::from(QUANTUM_US);
+        let mut delay = u64::from(self.dispatch_quantum());
         let mut sleep = self.sleeping;
         while sleep != 0 {
             let slot = sleep.trailing_zeros() as usize;

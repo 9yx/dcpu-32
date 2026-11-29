@@ -13,4 +13,4 @@ for image in images:
     )
     assert result.returncode == 0, result
     assert result.stdout == b"clock ok\nconsole: stopped\n", result
-print("POSIX clocks, process CPU accounting, CPU limits, waited-child time and idle wakeup passed")
+print("POSIX clocks, CPU accounting, CPU limits, nice values, CPU shares and idle wakeup passed")

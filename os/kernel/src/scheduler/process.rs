@@ -7,7 +7,8 @@ use dcpu32_os_abi::signal::{
     SIGCONT, SIGHUP, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU,
 };
 use dcpu32_os_abi::{
-    GETPGID, GETPPID, GETSID, MAX_TASKS, P_ALL, P_PGID, P_PID, SETPGID, SETSID,
+    GETPGID, GETPPID, GETSID, MAX_TASKS, NICE_ADJUST, NZERO, PRIO_GET, PRIO_PGRP,
+    PRIO_PROCESS, PRIO_USER, P_ALL, P_PGID, P_PID, SETPGID, SETSID,
     WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
 };
 
@@ -109,6 +110,58 @@ pub(super) fn listed(task: &Task) -> bool {
 }
 
 impl Kernel {
+    pub(super) fn priority_call(&mut self, op: u32, which: i32, id: u32, value: i32) -> Result<i32, u32> {
+        let caller = self.tasks[self.current].user_ids;
+        if op == NICE_ADJUST {
+            let delta = id as i32;
+            if delta < 0 && caller.effective != 0 {
+                return Err(EPERM);
+            }
+            let nice = &mut self.tasks[self.current].nice;
+            *nice = (i32::from(*nice).saturating_add(delta)).clamp(-NZERO, NZERO - 1) as i8;
+            return Ok(i32::from(*nice));
+        }
+        let current = &self.tasks[self.current];
+        let (target, key): (u32, fn(&Task) -> u32) = match which {
+            PRIO_PROCESS if id <= i32::MAX as u32 => (current.pid, |task| task.pid),
+            PRIO_PGRP if id <= i32::MAX as u32 => (current.membership.group, |task| task.membership.group),
+            PRIO_USER if id != u32::MAX => (caller.effective, |task| task.user_ids.effective),
+            _ => return Err(EINVAL),
+        };
+        let id = if id == 0 { target } else { id };
+        let mut matches = 0u32;
+        let mut lowest = NZERO as i8;
+        let requested = value.clamp(-NZERO, NZERO - 1) as i8;
+        for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
+            if self.is_service(slot) || !task.alive() || key(task) != id {
+                continue;
+            }
+            if op != PRIO_GET && caller.effective != 0 {
+                if ![caller.real, caller.effective].contains(&task.user_ids.effective) {
+                    return Err(EPERM);
+                }
+                if requested < task.nice {
+                    return Err(EACCES);
+                }
+            }
+            matches |= 1 << slot;
+            lowest = lowest.min(task.nice);
+        }
+        if matches == 0 {
+            return Err(ESRCH);
+        }
+        if op == PRIO_GET {
+            return Ok(i32::from(lowest));
+        }
+        // Check all permissions before changing any member of a group.
+        while matches != 0 {
+            let slot = matches.trailing_zeros() as usize;
+            matches &= matches - 1;
+            self.tasks[slot].nice = requested;
+        }
+        Ok(0)
+    }
+
     pub(super) fn process_slot(&self, pid: u32) -> Option<usize> {
         task_slot(pid).filter(|&slot| {
             !self.is_service(slot) && self.tasks[slot].pid == pid && listed(&self.tasks[slot])

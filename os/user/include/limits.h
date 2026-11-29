@@ -33,6 +33,7 @@
 #define ARG_MAX 5128
 #define _POSIX_PATH_MAX 256
 #define _POSIX_RTSIG_MAX 8
+#define NZERO 20
 #define _POSIX_SIGQUEUE_MAX 32
 #define RTSIG_MAX 8
 #define SIGQUEUE_MAX 32

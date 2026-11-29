@@ -121,6 +121,16 @@ pub const CPU_LIMIT_SET: u32 = 61;
 /// B/C return or supply the soft and hard address space limits in bytes.
 pub const AS_LIMIT_GET: u32 = 62;
 pub const AS_LIMIT_SET: u32 = 63;
+/// A selects a process, group or user, B supplies the ID, C the new nice value.
+/// PRIO_GET returns the signed value in B. NICE_ADJUST takes an increment in B
+/// and returns the signed result there.
+pub const PRIO_GET: u32 = 64;
+pub const PRIO_SET: u32 = 65;
+pub const NICE_ADJUST: u32 = 66;
+pub const PRIO_PROCESS: i32 = 0;
+pub const PRIO_PGRP: i32 = 1;
+pub const PRIO_USER: i32 = 2;
+pub const NZERO: i32 = 20;
 pub const RLIMIT_CPU: i32 = 0;
 pub const RLIMIT_AS: i32 = 9;
 pub const RLIM_INFINITY: u32 = u32::MAX;

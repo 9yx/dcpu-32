@@ -199,6 +199,21 @@ pub extern "C" fn setsid() -> c_int {
     pid_result(crate::setsid())
 }
 
+#[no_mangle]
+pub extern "C" fn getpriority(which: c_int, who: c_uint) -> c_int {
+    pid_result(crate::resource::getpriority(which, who))
+}
+
+#[no_mangle]
+pub extern "C" fn setpriority(which: c_int, who: c_uint, nice: c_int) -> c_int {
+    status_result(crate::resource::setpriority(which, who, nice))
+}
+
+#[no_mangle]
+pub extern "C" fn nice(increment: c_int) -> c_int {
+    pid_result(crate::resource::nice(increment))
+}
+
 fn id_result(result: Result<u32, u32>) -> u32 {
     result.unwrap_or_else(|errno| failure(errno as c_int) as u32)
 }

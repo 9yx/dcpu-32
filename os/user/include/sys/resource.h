@@ -2,9 +2,13 @@
 #define _DCPU32_SYS_RESOURCE_H
 
 #include <sys/time.h>
+#include <sys/types.h>
 
 #define RUSAGE_SELF 0
 #define RUSAGE_CHILDREN (-1)
+#define PRIO_PROCESS 0
+#define PRIO_PGRP 1
+#define PRIO_USER 2
 
 typedef unsigned long rlim_t;
 
@@ -33,6 +37,8 @@ extern "C" {
 int getrusage(int who, struct rusage *usage);
 int getrlimit(int resource, struct rlimit *limit);
 int setrlimit(int resource, const struct rlimit *limit);
+int getpriority(int which, id_t who);
+int setpriority(int which, id_t who, int value);
 
 #ifdef __cplusplus
 }

@@ -130,6 +130,7 @@ struct Task {
     user_ids: UserIds,
     cpu_times: CpuTimes,
     address_limit: [u32; 2],
+    nice: i8,
     interrupted: InterruptedCall,
     vector: VectorGrant,
 }
@@ -149,6 +150,7 @@ impl Task {
         user_ids: UserIds::ROOT,
         cpu_times: CpuTimes::ZERO,
         address_limit: [dcpu32_os_abi::RLIM_INFINITY; 2],
+        nice: 0,
         interrupted: InterruptedCall::None,
         vector: VectorGrant::EMPTY,
     };
@@ -588,6 +590,7 @@ impl Kernel {
             user_ids: self.tasks[parent].user_ids,
             cpu_times: self.tasks[parent].cpu_times.forked(),
             address_limit: self.tasks[parent].address_limit,
+            nice: self.tasks[parent].nice,
             interrupted: InterruptedCall::None,
             vector: VectorGrant::EMPTY,
         };
@@ -1027,6 +1030,14 @@ impl Kernel {
             }
             (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if !self.is_service(caller) => {
                 self.process_call(op, frame.regs[A], frame.regs[B]);
+            }
+            (dcpu32_os_abi::PRIO_GET | dcpu32_os_abi::PRIO_SET | dcpu32_os_abi::NICE_ADJUST, caller)
+                if !self.is_service(caller) =>
+            {
+                match self.priority_call(frame.regs[EX], frame.regs[A] as i32, frame.regs[B], frame.regs[C] as i32) {
+                    Ok(value) => self.tasks[caller].frame.complete(0, 0, [value as u32, 0, 0, 0]),
+                    Err(error) => self.tasks[caller].error(error),
+                }
             }
             (SIGSUSPEND, caller) if !self.is_service(caller) => {
                 self.suspend_for_signal(caller, frame.regs[A], frame.regs[B]);
@@ -1884,6 +1895,28 @@ mod tests {
         run(kernel, SERVER, 3, pid, [0, child, 0, 0]);
         assert_eq!(kernel.tasks[slot].state, State::Ready);
         (slot, child)
+    }
+
+    #[test]
+    fn priority_changes_are_atomic_across_group_members() {
+        use dcpu32_os_abi::{PRIO_GET, PRIO_PGRP, PRIO_PROCESS, PRIO_SET, PRIO_USER};
+
+        let mut kernel = boot_four();
+        kernel.tasks[CLIENT].user_ids = UserIds { real: 1000, effective: 2000, saved: 0 };
+        kernel.tasks[2].user_ids = UserIds { real: 2000, effective: 1000, saved: 0 };
+        kernel.tasks[3].user_ids = UserIds { real: 1000, effective: 3000, saved: 1000 };
+        run(&mut kernel, CLIENT, PRIO_SET, PRIO_PGRP as u32, [0, 10, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EPERM);
+        assert_eq!(kernel.tasks.map(|task| task.nice), [0; MAX_TASKS]);
+
+        let target = kernel.tasks[2].pid;
+        run(&mut kernel, CLIENT, PRIO_SET, PRIO_PROCESS as u32, [target, 9, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], 0);
+        run(&mut kernel, CLIENT, PRIO_GET, PRIO_USER as u32, [1000, 0, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 9);
+        run(&mut kernel, CLIENT, PRIO_GET, PRIO_USER as u32, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 0);
     }
 
     #[test]

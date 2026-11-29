@@ -52,18 +52,15 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     let entered = interrupts::now_low();
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     let syscall = cause == interrupts::SYSCALL;
+    let quantum = kernel.dispatch_quantum();
     kernel.account_trap(entered, syscall);
     let frame = unsafe { ptr::read(saved) };
     let changes_timer = syscall && frame.changes_timer();
     let waiting = kernel.waiting_for_uart();
-    let timer_irq = if cause == interrupts::EXTERNAL_IRQ {
-        interrupts::service(kernel)
-    } else {
-        if kernel.sleeping() || (syscall && frame.clock_call()) {
-            kernel.sample_clock(interrupts::now());
-        }
-        false
-    };
+    let timer_irq = cause == interrupts::EXTERNAL_IRQ && interrupts::service(kernel);
+    if !timer_irq && (kernel.has_deadlines() || (syscall && frame.clock_call())) {
+        kernel.sample_clock(interrupts::now());
+    }
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
     // Memory operations are synchronous. Neither borrow escapes the trap.
     let write_user = |root, address, bytes: &[u8]| unsafe { (&*memory).write_user(root, address, bytes) };
@@ -83,14 +80,14 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
             kernel.fault_trap(frame, fault, write_user);
         }
     }
-    if timer_irq || (changes_timer && kernel.has_deadlines()) {
-        interrupts::arm(kernel.timer_delay());
-    }
     // Apply limits to the process billed for the trap before choosing what
     // to resume, including a process that just entered a blocking syscall.
     kernel.account_kernel(entered, interrupts::now_low());
     let selected = kernel.selected(write_user);
     kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
+    if timer_irq || kernel.dispatch_quantum() != quantum || (changes_timer && kernel.has_deadlines()) {
+        interrupts::arm(kernel.timer_delay());
+    }
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }
@@ -109,12 +106,17 @@ pub extern "C" fn kernel_can_wait() -> u32 {
 pub extern "C" fn kernel_wake() -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     let waiting = kernel.waiting_for_uart();
-    if interrupts::service(kernel) {
-        interrupts::arm(kernel.timer_delay());
+    let quantum = kernel.dispatch_quantum();
+    let timer_irq = interrupts::service(kernel);
+    if !timer_irq && kernel.has_deadlines() {
+        kernel.sample_clock(interrupts::now());
     }
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
     let selected = kernel.select_after_idle(|root, address, bytes| unsafe { (&*memory).write_user(root, address, bytes) });
     kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
+    if timer_irq || kernel.dispatch_quantum() != quantum {
+        interrupts::arm(kernel.timer_delay());
+    }
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }

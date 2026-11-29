@@ -55,6 +55,11 @@ int check_resource_limit(void) {
     struct rlimit limits;
     return getrlimit(RLIMIT_NOFILE, &limits) || setrlimit(RLIMIT_NOFILE, &limits);
 }
+_Static_assert(NZERO == 20 && PRIO_PROCESS == 0 && PRIO_PGRP == 1 && PRIO_USER == 2,
+               "process priority ABI");
+int check_priority(id_t pid) {
+    return setpriority(PRIO_PROCESS, pid, 0) || getpriority(PRIO_PROCESS, pid) || nice(0);
+}
 _Static_assert(RLIMIT_CPU == 0 && SIGXCPU == 22, "CPU limit and signal selectors");
 _Static_assert(RLIMIT_AS == 9, "address space limit selector");
 _Static_assert(RLIMIT_FSIZE == 1 && SIGXFSZ == 23, "file size limit and signal selectors");
