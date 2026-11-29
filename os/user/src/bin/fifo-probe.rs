@@ -1,0 +1,198 @@
+#![no_std]
+#![no_main]
+
+use core::ptr::addr_of_mut;
+use dcpu32_user::{
+    close, dup, exit, fcntl, fork, fstat, ftruncate, link, lseek, mkfifo, open, openat, pipe,
+    pread, read, stat, unlink, waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EINVAL, ENXIO,
+    ESPIPE, F_GETFL, F_SETFL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_SET, WNOHANG,
+    poll::{poll, PollFd, POLLHUP, POLLIN},
+    select::{select, FdSet, Timeval},
+    signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1},
+    stat::{S_IFIFO, S_IFMT},
+    uio::{readv, writev},
+};
+
+dcpu32_user::entry!(run);
+
+const FIFO: &[u8] = b"/tmp/events";
+const ALIAS: &[u8] = b"/tmp/alias";
+
+fn run() -> i32 {
+    mkfifo(FIFO, 0o600).unwrap();
+    inode_and_stream();
+    rendezvous(O_RDONLY);
+    rendezvous(O_WRONLY);
+    interrupted_open(false);
+    interrupted_open(true);
+    unlink(FIFO).unwrap();
+    let message = b"FIFO ok\n";
+    i32::from(write(1, message) != Ok(message.len()))
+}
+
+fn inode_and_stream() {
+    assert_eq!(open(FIFO, O_RDWR), Err(EINVAL));
+    assert_eq!(open(FIFO, O_WRONLY | O_NONBLOCK), Err(ENXIO));
+    let input = openat(AT_FDCWD, FIFO, O_RDONLY | O_NONBLOCK | O_TRUNC, 0).unwrap();
+    let path = stat(FIFO).unwrap();
+    let file = fstat(input).unwrap();
+    assert_eq!(file.st_mode & S_IFMT, S_IFIFO);
+    assert_eq!((file.st_dev, file.st_ino), (path.st_dev, path.st_ino));
+    assert_eq!(lseek(input, 0, SEEK_SET), Err(ESPIPE));
+    let mut bytes = [0; 701];
+    assert_eq!(pread(input, &mut bytes, 0), Err(ESPIPE));
+    assert_eq!(read(input, &mut bytes), Ok(0));
+    assert_eq!(write(input, b"x"), Err(EBADF));
+    assert_ready(input, POLLIN);
+    assert_select_readable(input);
+
+    link(FIFO, ALIAS).unwrap();
+    let output = open(ALIAS, O_WRONLY | O_NONBLOCK).unwrap();
+    assert_eq!(ftruncate(output, 0), Err(EINVAL));
+    assert_eq!(read(input, &mut bytes), Err(EAGAIN));
+    assert_ready(input, 0);
+    let independent = open(FIFO, O_RDONLY | O_NONBLOCK).unwrap();
+    let duplicate = dup(input).unwrap();
+    fcntl(input, F_SETFL, 0).unwrap();
+    assert_eq!(fcntl(duplicate, F_GETFL, 0), Ok(0));
+    assert_eq!(fcntl(independent, F_GETFL, 0), Ok(O_NONBLOCK as i32));
+    assert_eq!(read(independent, &mut bytes), Err(EAGAIN));
+    close(independent).unwrap();
+    close(input).unwrap();
+
+    unlink(FIFO).unwrap();
+    unlink(ALIAS).unwrap();
+    mkfifo(FIFO, 0o600).unwrap();
+    assert_ne!(stat(FIFO).unwrap().st_ino, file.st_ino);
+    assert_eq!(open(FIFO, O_WRONLY | O_NONBLOCK), Err(ENXIO));
+    assert_eq!(write(output, &[42; 701]), Ok(701));
+    assert_ready(duplicate, POLLIN);
+    assert_eq!(read(duplicate, &mut bytes), Ok(bytes.len()));
+    assert_eq!(bytes, [42; 701]);
+
+    let child = fork().unwrap();
+    if child == 0 {
+        close(duplicate).unwrap();
+        assert_eq!(writev(output, &[b"named", b" pipe"]), Ok(10));
+        exit(0);
+    }
+    close(output).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_ready(duplicate, POLLIN | POLLHUP);
+    let (left, right) = bytes[..10].split_at_mut(5);
+    assert_eq!(readv(duplicate, &mut [left, right]), Ok(10));
+    assert_eq!(&bytes[..10], b"named pipe");
+    assert_ready(duplicate, POLLIN | POLLHUP);
+    assert_select_readable(duplicate);
+    assert_eq!(read(duplicate, &mut bytes), Ok(0));
+    close(duplicate).unwrap();
+}
+
+fn assert_ready(fd: i32, events: i16) {
+    let mut descriptors = [PollFd::new(fd, POLLIN)];
+    assert_eq!(poll(&mut descriptors, 0), Ok(usize::from(events != 0)));
+    assert_eq!(descriptors[0].revents, events);
+}
+
+fn assert_select_readable(fd: i32) {
+    let mut ready = FdSet::new();
+    ready.insert(fd);
+    assert_eq!(select(
+        fd + 1, Some(&mut ready), None, None,
+        Some(Timeval { tv_sec: 0, tv_usec: 0 }),
+    ), Ok(1));
+    assert!(ready.contains(fd));
+}
+
+fn rendezvous(child_mode: u32) {
+    let (events, ack) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(events).unwrap();
+        assert_eq!(write(ack, b"R"), Ok(1));
+        close(ack).unwrap();
+        let fd = open(FIFO, child_mode).unwrap();
+        if child_mode == O_RDONLY {
+            receive_byte(fd);
+        } else {
+            assert_eq!(write(fd, b"Q"), Ok(1));
+        }
+        close(fd).unwrap();
+        exit(0);
+    }
+    close(ack).unwrap();
+    read_mark(events, b'R');
+    wait_for_open(child);
+    close(events).unwrap();
+    let parent_mode = if child_mode == O_RDONLY { O_WRONLY } else { O_RDONLY };
+    let fd = openat(AT_FDCWD, FIFO, parent_mode, 0).unwrap();
+    if parent_mode == O_RDONLY {
+        receive_byte(fd);
+    } else {
+        assert_eq!(write(fd, b"Q"), Ok(1));
+    }
+    close(fd).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+}
+
+static mut SIGNAL_ACK: i32 = -1;
+
+extern "C" fn on_signal(signal: i32) {
+    assert_eq!(signal, SIGUSR1);
+    let ack = unsafe { addr_of_mut!(SIGNAL_ACK).read_volatile() };
+    assert_eq!(write(ack, b"H"), Ok(1));
+}
+
+fn interrupted_open(restart: bool) {
+    let (events, ack) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(events).unwrap();
+        unsafe { addr_of_mut!(SIGNAL_ACK).write_volatile(ack) };
+        let flags = if restart { SA_RESTART } else { 0 };
+        sigaction(SIGUSR1, Some(SigAction::handler(on_signal, 0, flags))).unwrap();
+        assert_eq!(write(ack, b"R"), Ok(1));
+        let result = open(FIFO, O_RDONLY);
+        if restart {
+            let fd = result.unwrap();
+            receive_byte(fd);
+            close(fd).unwrap();
+        } else {
+            assert_eq!(result, Err(EINTR));
+            // A cancelled open must also release its reserved descriptor.
+            assert_eq!(dup(0), Ok(3));
+        }
+        exit(0);
+    }
+    close(ack).unwrap();
+    read_mark(events, b'R');
+    wait_for_open(child);
+    kill(child, SIGUSR1).unwrap();
+    read_mark(events, b'H');
+    if restart {
+        let fd = open(FIFO, O_WRONLY).unwrap();
+        assert_eq!(write(fd, b"Q"), Ok(1));
+        close(fd).unwrap();
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(events).unwrap();
+    assert_eq!(open(FIFO, O_WRONLY | O_NONBLOCK), Err(ENXIO));
+}
+
+fn wait_for_open(child: i32) {
+    // The ready byte is sent before the child enters open.
+    for _ in 0..16 {
+        assert_eq!(waitpid(child, WNOHANG), Ok((0, 0)));
+    }
+}
+
+fn read_mark(fd: i32, expected: u8) {
+    let mut byte = [0];
+    assert_eq!(read(fd, &mut byte), Ok(1));
+    assert_eq!(byte, [expected]);
+}
+
+fn receive_byte(fd: i32) {
+    read_mark(fd, b'Q');
+    assert_eq!(read(fd, &mut [0]), Ok(0));
+}

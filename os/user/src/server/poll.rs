@@ -139,7 +139,10 @@ impl<D: BlockDevice> Server<'_, D> {
             } else {
                 match process.descriptors.get(item.fd as u32) {
                     Err(_) => POLLNVAL,
-                    Ok(OpenFile::Filesystem(_)) => READ_EVENTS | POLLOUT | if select { POLLPRI } else { 0 },
+                    Ok(OpenFile::Filesystem(index)) => match self.files.file(index).fifo {
+                        Some(fifo) => self.files.pipes.get(fifo.queue).fifo_events(fifo.end),
+                        None => READ_EVENTS | POLLOUT | if select { POLLPRI } else { 0 },
+                    },
                     Ok(OpenFile::Console(_, End::Write)) => POLLOUT | if select { READ_EVENTS } else { 0 },
                     Ok(OpenFile::Console(_, End::Read)) if select => {
                         POLLOUT | if terminal_events & POLLERR != 0 { READ_EVENTS } else { terminal_events }

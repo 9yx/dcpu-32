@@ -126,6 +126,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "fifo-probe"
+path = "src/bin/fifo-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "poll-probe"
 path = "src/bin/poll-probe.rs"
 test = false

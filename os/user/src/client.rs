@@ -477,13 +477,15 @@ pub fn open(path: &[u8], flags: u32) -> Result<i32, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn open_mode(path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
-    begin_path(OPEN_BEGIN, path, flags, mode)?;
-    chunks(OPEN_CHUNK, path).map(|fd| fd as i32)
+    restart_deferred(|| {
+        begin_path(OPEN_BEGIN, path, flags, mode)?;
+        chunks(OPEN_CHUNK, path).map(|fd| fd as i32)
+    })
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub fn openat(dirfd: i32, path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
-    path_at(OPENAT, dirfd, path, flags, mode).map(|fd| fd as i32)
+    restart_deferred(|| path_at(OPENAT, dirfd, path, flags, mode).map(|fd| fd as i32))
 }
 
 #[cfg(target_arch = "dcpu32")]

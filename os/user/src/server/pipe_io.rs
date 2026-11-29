@@ -13,9 +13,12 @@ const ENOSYS: u32 = 38;
 
 #[derive(Clone, Copy)]
 pub(super) enum PipeIo {
-    Read { index: usize, count: usize, wait: bool },
-    ReadBuffer { index: usize, count: usize, peek: bool, vector: bool },
-    Write { index: usize, count: usize, large: bool, stream: bool, no_signal: bool, remaining: usize },
+    Read { index: usize, count: usize, wait: bool, nonblocking: bool },
+    ReadBuffer { index: usize, count: usize, peek: bool, vector: bool, nonblocking: bool },
+    Write {
+        index: usize, count: usize, large: bool, stream: bool, no_signal: bool,
+        remaining: usize, nonblocking: bool,
+    },
 }
 
 struct PipeWrite {
@@ -105,20 +108,20 @@ impl PipeState {
         copy: impl FnOnce(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         match io {
-            PipeIo::Read { index, count, wait } => {
+            PipeIo::Read { index, count, wait, nonblocking } => {
                 let mut bytes = [0; INLINE];
-                let result = pipes.get(index).read(&mut bytes[..count], wait)?;
+                let result = pipes.get(index).read(&mut bytes[..count], wait, nonblocking)?;
                 Some(match result {
                     Ok(n) => read_reply(n as u32 | READ_PIPE, bytes),
                     Err(errno) => [errno, 0, 0, 0],
                 })
             }
-            PipeIo::ReadBuffer { index, count, peek, vector } => {
+            PipeIo::ReadBuffer { index, count, peek, vector, nonblocking } => {
                 let Some(buffer) = scratch.get_mut(..count) else {
                     return Some([ENOSYS, 0, 0, 0]);
                 };
                 let pipe = pipes.get(index);
-                let n = match pipe.peek(buffer, true)? {
+                let n = match pipe.peek(buffer, true, nonblocking)? {
                     Ok(n) => n,
                     Err(errno) => return Some([errno, 0, 0, 0]),
                 };
@@ -132,9 +135,9 @@ impl PipeState {
                 }
                 Some([0, n as u32 | if vector { 0 } else { READ_PIPE }, 0, 0])
             }
-            PipeIo::Write { index, count, large, stream, no_signal, remaining } => {
+            PipeIo::Write { index, count, large, stream, no_signal, remaining, nonblocking } => {
                 let pipe = pipes.get(index);
-                let result = pipe.write(&self.write.bytes[..count], large, stream)?;
+                let result = pipe.write(&self.write.bytes[..count], large, stream, nonblocking)?;
                 Some(match result {
                     Ok(n) => [
                         0, n as u32,
@@ -164,6 +167,7 @@ impl PipeState {
         }
         let file = descriptors.get(fd);
         let stream = matches!(file, Ok(OpenFile::Socket(_)));
+        let nonblocking = |files: &mut OpenFiles| file.is_ok_and(|file| files.is_nonblocking(file));
         let queues = match file {
             Ok(OpenFile::Socket(index)) if matches!(
                 op, READ | WRITE | READ_BUFFER | WRITE_FILE_BUFFER | READ_VECTOR | WRITE_VECTOR | SOCKET_RECV | SOCKET_SEND
@@ -197,16 +201,19 @@ impl PipeState {
                 }
                 let size = hi as usize;
                 let count = size.min(IO_BUFFER_MAX);
+                let nonblocking = files.is_nonblocking(file);
                 if direction == End::Read {
-                    return PipeRequest::Io(PipeIo::ReadBuffer { index, count, peek: false, vector: true });
+                    return PipeRequest::Io(PipeIo::ReadBuffer {
+                        index, count, peek: false, vector: true, nonblocking,
+                    });
                 }
                 if let Err(errno) = copy_input(&mut self.write.bytes[..count]) {
                     return PipeRequest::Reply([errno, 0, 0, 0]);
                 }
                 let large = size > PIPE_BUF;
-                let blocking_pipe = !stream && large && !files.is_nonblocking(file);
+                let blocking_pipe = !stream && large && !nonblocking;
                 return PipeRequest::Io(PipeIo::Write {
-                    index, count, large, stream, no_signal: false,
+                    index, count, large, stream, no_signal: false, nonblocking,
                     remaining: if blocking_pipe { size } else { 0 },
                 });
             }
@@ -224,7 +231,9 @@ impl PipeState {
                     return PipeRequest::Reply([EINVAL, 0, 0, 0]);
                 }
                 let peek = count as i32 & MSG_PEEK != 0;
-                return PipeRequest::Io(PipeIo::ReadBuffer { index: input, count: hi as usize, peek, vector: false });
+                return PipeRequest::Io(PipeIo::ReadBuffer {
+                    index: input, count: hi as usize, peek, vector: false, nonblocking: nonblocking(files),
+                });
             }
             WRITE_FILE_BUFFER | SOCKET_SEND if header == WRITE_FILE_BUFFER || op == SOCKET_SEND => {
                 let Some((_, output)) = queues else {
@@ -245,11 +254,14 @@ impl PipeState {
                 let no_signal = count as i32 & MSG_NOSIGNAL != 0;
                 return PipeRequest::Io(PipeIo::Write {
                     index: output, count: size, large: false, stream, no_signal, remaining: 0,
+                    nonblocking: nonblocking(files),
                 });
             }
             READ | PIPE_READ_MORE => match file.ok().and_then(|file| files.queue(file, End::Read)) {
                 Some(index) if count <= INLINE => {
-                    return PipeRequest::Io(PipeIo::Read { index, count, wait: op == READ });
+                    return PipeRequest::Io(PipeIo::Read {
+                        index, count, wait: op == READ, nonblocking: nonblocking(files),
+                    });
                 }
                 _ if op == READ => return PipeRequest::Other,
                 _ => Err(EINVAL),
@@ -258,12 +270,15 @@ impl PipeState {
                 Some(index) if count <= INLINE => {
                     let bytes = [lo.to_le_bytes(), hi.to_le_bytes()];
                     self.write.bytes[..INLINE].copy_from_slice(bytes.as_flattened());
-                    return PipeRequest::Io(PipeIo::Write { index, count, large: false, stream, no_signal: false, remaining: 0 });
+                    return PipeRequest::Io(PipeIo::Write {
+                        index, count, large: false, stream, no_signal: false, remaining: 0,
+                        nonblocking: nonblocking(files),
+                    });
                 }
                 _ => return PipeRequest::Other,
             },
             PIPE_WRITE_BEGIN if (1..=PIPE_BUF).contains(&count) && lo <= 1 => match file {
-                Ok(OpenFile::Pipe(_, End::Write)) => {
+                Ok(file) if !stream && files.queue(file, End::Write).is_some() => {
                     self.write.begin(fd, count, lo != 0);
                     Ok(1)
                 }
@@ -276,10 +291,13 @@ impl PipeState {
                     let large = self.write.large;
                     let file = descriptors.get(self.write.fd);
                     self.write.begin(0, 0, false);
-                    let Ok(OpenFile::Pipe(index, End::Write)) = file else {
+                    let Some(index) = file.ok().and_then(|file| files.queue(file, End::Write)) else {
                         return PipeRequest::Reply([EBADF, 0, 0, 0]);
                     };
-                    return PipeRequest::Io(PipeIo::Write { index, count: size, large, stream: false, no_signal: false, remaining: 0 });
+                    return PipeRequest::Io(PipeIo::Write {
+                        index, count: size, large, stream: false, no_signal: false, remaining: 0,
+                        nonblocking: file.is_ok_and(|file| files.is_nonblocking(file)),
+                    });
                 }
                 Ok(false) => Ok(0),
                 Err(errno) => Err(errno),
@@ -310,10 +328,10 @@ mod tests {
         let mut state = PipeState::new();
         let mut scratch = [0; 32];
         let message = b"socket queue";
-        let io = PipeIo::ReadBuffer { index, count: scratch.len(), peek: false, vector: false };
+        let io = PipeIo::ReadBuffer { index, count: scratch.len(), peek: false, vector: false, nonblocking: false };
 
         assert_eq!(state.submit(&mut pipes, io, &mut scratch, |_| unreachable!()), None);
-        assert_eq!(pipes.get(index).write(message, false, true), Some(Ok(message.len())));
+        assert_eq!(pipes.get(index).write(message, false, true, false), Some(Ok(message.len())));
         assert_eq!(state.resume(&mut pipes, &mut scratch, |_| Err(EAGAIN)), None);
         assert_eq!(state.resume(&mut pipes, &mut scratch, |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
         assert_eq!(state.submit(&mut pipes, io, &mut scratch, |data| {

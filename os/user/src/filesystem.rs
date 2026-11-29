@@ -5,6 +5,7 @@ use crate::{
     record_locks::LockFile,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
     pathname::Resolved,
+    pipe::{End, FifoId},
     stat::{Stat, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     tmpfs::{TmpFs, TmpNode},
     EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENXIO, EPERM, EROFS, EXDEV,
@@ -17,6 +18,11 @@ pub(crate) enum Node {
     Archive(File),
     Remote(Stat, Option<RemoteHandle>),
     Tmp(TmpNode),
+}
+
+pub(crate) enum OpenTarget {
+    File(Node),
+    Fifo(Node, FifoId, End),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -281,7 +287,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn open(
         &mut self, found: Resolved, credentials: &Credentials, flags: u32, mode: u32,
         live: impl Fn() -> u32,
-    ) -> Result<Node, u32> {
+    ) -> Result<OpenTarget, u32> {
         let create = flags & O_CREAT != 0;
         let access = flags & O_ACCMODE;
         let directory = found.directory || flags & O_DIRECTORY != 0 || access == O_SEARCH;
@@ -295,7 +301,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let writable = rights & WRITE != 0;
         let truncate = flags & O_TRUNC != 0;
         if (create && (flags & O_DIRECTORY != 0 || access == O_SEARCH))
-            || (truncate && !writable)
+            || (truncate && !writable && found.node.is_none())
         {
             return Err(EINVAL);
         }
@@ -306,7 +312,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let name = found.path.member().strip_prefix(TMP_PREFIX).ok_or(EROFS)?;
                 self.change_entry(credentials, found.parent, None)?;
                 let access = credentials.creation_access(mode, false, self.access(found.parent)?);
-                return self.temp().create(name, access, false, &live).map(Node::Tmp);
+                return self.temp().create(name, access, false, &live)
+                    .map(|node| OpenTarget::File(Node::Tmp(node)));
             }
             None => return Err(ENOENT),
         };
@@ -321,18 +328,32 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         let metadata = self.access(node)?;
         credentials.effective().permits(metadata, rights)?;
-        if matches!(metadata.mode & S_IFMT, S_IFSOCK | S_IFIFO) {
-            return Err(ENXIO);
+        match metadata.mode & S_IFMT {
+            S_IFSOCK => return Err(ENXIO),
+            S_IFIFO => {
+                if !matches!(node, Node::Tmp(_)) {
+                    return Err(ENXIO);
+                }
+                let end = match access {
+                    O_RDONLY => End::Read,
+                    O_WRONLY => End::Write,
+                    _ => return Err(EINVAL),
+                };
+                let stat = self.stat(node)?;
+                return Ok(OpenTarget::Fifo(node, (stat.st_dev, stat.st_ino), end));
+            }
+            _ if truncate && !writable => return Err(EINVAL),
+            _ => (),
         }
         match node {
             Node::Archive(_) | Node::Remote(..) if writable => return Err(EROFS),
             Node::Remote(..) | Node::Archive(_) if self.remote.is_some() => {
-                return self.open_archive(node, found.path.member());
+                return self.open_archive(node, found.path.member()).map(OpenTarget::File);
             }
             Node::Tmp(node) if truncate => self.temp().resize(node, 0)?,
             _ => (),
         }
-        Ok(node)
+        Ok(OpenTarget::File(node))
     }
 
     fn open_archive(&mut self, node: Node, path: &[u8]) -> Result<Node, u32> {

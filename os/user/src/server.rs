@@ -1,7 +1,7 @@
 use crate::{
     archive::{BlockDevice, NoDisk, MEMBER_PATH_MAX},
     credentials::{Credentials, FileAccess, EXECUTE},
-    descriptors::{Descriptors, FileDescription, OpenFile, OpenFiles},
+    descriptors::{Descriptors, FifoOpenWait, FileDescription, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE},
     exec::ExecTransfer,
     filesystem::{FileSystem, Node},
@@ -50,6 +50,7 @@ struct ProcessFiles {
     pipe: PipeState,
     poll: PollRequest,
     socket_wait: Option<SocketWait>,
+    fifo_wait: Option<FifoOpenWait>,
     lock_wait: Option<crate::record_locks::Record>,
 }
 
@@ -65,6 +66,7 @@ impl ProcessFiles {
             pipe: PipeState::new(),
             poll: PollRequest::new(),
             socket_wait: None,
+            fifo_wait: None,
             lock_wait: None,
         }
     }
@@ -304,6 +306,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             credentials: &mut process.credentials,
             pathname: &mut process.pathname,
             exec: &mut process.exec,
+            fifo_wait: &mut process.fifo_wait,
             process_pins,
             exec_caller: self.exec_caller,
             copy_caller: self.copy_caller,
@@ -336,7 +339,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => Some([errno, 0, 0, 0]),
             };
         }
-        Some(request_context.dispatch(caller, request, put, get))
+        let reply = request_context.dispatch(caller, request, put, get);
+        if process.fifo_wait.is_some() {
+            self.pending_io |= 1 << slot;
+            None
+        } else {
+            Some(reply)
+        }
     }
 
     #[cfg(test)]
@@ -357,6 +366,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.exec.reset();
                 process.pipe.reset();
                 process.socket_wait = None;
+                process.fifo_wait = None;
                 process.lock_wait = None;
                 self.pending_io &= !(1 << slot);
                 self.terminal_waiters &= !(1 << slot);
@@ -375,6 +385,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let terminal = self.terminal_waiters & (1 << slot) != 0;
         self.terminal_waiters &= !(1 << slot);
         self.pending_io &= !(1 << slot);
+        if let Some(wait) = self.processes[slot].fifo_wait.take() {
+            let _ = self.processes[slot].descriptors.close(wait.fd, &mut self.files);
+            return true;
+        }
         terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
             // POSIX connect keeps its attempt after the calling process receives EINTR.
             || self.processes[slot].socket_wait.take().is_some()
@@ -508,12 +522,20 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 None if process.lock_wait.is_some() => locks::resume(
                     &mut self.files.locks, process.lock_wait.unwrap(), || copy_output(caller, &[0]),
                 ),
-                None => process.pipe.resume(&mut self.files.pipes, self.scratch, |bytes| {
-                    copy_output(caller, bytes)
-                }),
+                None => {
+                    if let Some(wait) = &process.fifo_wait {
+                        self.files.pipes.fifo_opened(wait.fifo, wait.before)
+                            .then_some([0, wait.fd, 0, 0])
+                    } else {
+                        process.pipe.resume(&mut self.files.pipes, self.scratch, |bytes| {
+                            copy_output(caller, bytes)
+                        })
+                    }
+                }
             };
             if let Some(reply) = reply {
                 process.socket_wait = None;
+                process.fifo_wait = None;
                 process.lock_wait = None;
                 self.pending_io &= !(1 << slot);
                 self.next_pending = (slot + 1) % MAX_TASKS;
@@ -542,6 +564,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.exec.reset();
         old.pipe.reset();
         old.socket_wait = None;
+        old.fifo_wait = None;
         old.lock_wait = None;
         self.pending_io &= !(1 << slot);
         self.clear_poll(slot);
@@ -557,6 +580,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     credentials: &'a mut Credentials,
     pathname: &'a mut Pathname,
     exec: &'a mut ExecTransfer,
+    fifo_wait: &'a mut Option<FifoOpenWait>,
     process_pins: u32,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
@@ -760,14 +784,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if op == OPEN_CHUNK {
             let flags = self.pathname.flags;
             let mode = self.pathname.mode;
-            return self.descriptors.open(flags, self.files, |files| {
+            let opened = self.descriptors.open(flags, self.files, |files| {
                 let found = self.pathname.take(
                     &self.cwd.relative(), self.fs, self.credentials, FinalLink::for_open(flags),
                 )?;
                 self.fs.open(found, self.credentials, flags, mode, || {
                     files.tmp_pins() | self.process_pins
                 })
-            });
+            })?;
+            *self.fifo_wait = opened.waiting;
+            return Ok(opened.fd);
         }
         if op == MKDIR_PATH {
             let mode = self.pathname.mode;
@@ -882,12 +908,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         match op {
             OPENAT => {
                 pathname::validate_open_flags(first)?;
-                self.descriptors.open(first, self.files, |files| {
+                let opened = self.descriptors.open(first, self.files, |files| {
                     let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::for_open(first))?;
                     self.fs.open(found, self.credentials, first, second, || {
                         files.tmp_pins() | self.process_pins
                     })
-                })
+                })?;
+                *self.fifo_wait = opened.waiting;
+                Ok(opened.fd)
             }
             MKDIRAT => {
                 let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
@@ -1045,6 +1073,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if !file.can_write() {
             return Err(EBADF);
         }
+        if file.fifo.is_some() {
+            return Err(EINVAL);
+        }
         let length = u64::try_from(length).map_err(|_| EINVAL)?;
         self.fs.resize(file.node, length)
     }
@@ -1053,7 +1084,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
             return Err(EINVAL);
         };
-        self.fs.sync(self.files.file(index).node, data_only)
+        let file = self.files.file(index);
+        if file.fifo.is_some() {
+            return Err(EINVAL);
+        }
+        self.fs.sync(file.node, data_only)
     }
 
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {
@@ -1244,7 +1279,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OpenFile::Filesystem(index) => {
                 let file = *self.files.file(index);
                 let allowed = if writing { file.can_write() } else { file.can_read() };
-                if allowed { Ok(file) } else { Err(EBADF) }
+                if !allowed {
+                    return Err(EBADF);
+                }
+                if file.fifo.is_some() {
+                    return Err(ESPIPE);
+                }
+                Ok(file)
             }
             OpenFile::Console(_, end) | OpenFile::Pipe(_, end) => {
                 if (end == End::Write) == writing { Err(ESPIPE) } else { Err(EBADF) }
@@ -1302,6 +1343,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if !description.can_read() {
             return Err(EBADF);
         }
+        if description.fifo.is_some() {
+            return Err(crate::ENOTSUP);
+        }
         let capacity = dcpu32_os_abi::IO_BUFFER_MAX;
         if (!vector && !(1..=capacity).contains(&size)) || size > i32::MAX as usize {
             return Err(EINVAL);
@@ -1344,6 +1388,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let file = *self.files.file(index);
                 if !file.can_write() {
                     return Err(EBADF);
+                }
+                if file.fifo.is_some() {
+                    return Err(crate::ENOTSUP);
                 }
                 Some((index, file))
             }
@@ -1432,6 +1479,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(ESPIPE);
         };
         let file = self.files.file(index);
+        if file.fifo.is_some() {
+            return Err(ESPIPE);
+        }
         if file.node.is_directory() && !(whence == SEEK_SET || (whence == SEEK_CUR && offset == 0)) {
             return Err(EINVAL);
         }

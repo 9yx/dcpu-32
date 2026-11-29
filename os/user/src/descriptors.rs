@@ -1,6 +1,6 @@
 use crate::{
-    filesystem::Node,
-    pipe::{End, Pipes},
+    filesystem::{Node, OpenTarget},
+    pipe::{End, FifoEnd, Pipes},
     socket::{UnixAddress, SHUT_RD, SHUT_RDWR, SHUT_WR, SOMAXCONN}, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
     O_DSYNC, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_WRONLY,
@@ -66,10 +66,22 @@ impl LocalSocket {
 #[derive(Clone, Copy)]
 pub(crate) struct FileDescription {
     pub(crate) node: Node,
+    pub(crate) fifo: Option<FifoEnd>,
     pub(crate) offset: u64,
     pub(crate) flags: u32,
     nonblocking: bool,
     refs: usize,
+}
+
+pub(crate) struct Opened {
+    pub(crate) fd: u32,
+    pub(crate) waiting: Option<FifoOpenWait>,
+}
+
+pub(crate) struct FifoOpenWait {
+    pub(crate) fd: u32,
+    pub(crate) fifo: FifoEnd,
+    pub(crate) before: u64,
 }
 
 impl FileDescription {
@@ -122,6 +134,9 @@ impl OpenFiles {
     pub(crate) fn queue(&mut self, file: OpenFile, direction: End) -> Option<usize> {
         match file {
             OpenFile::Pipe(index, end) if end == direction => Some(index),
+            OpenFile::Filesystem(index) => self.file(index).fifo
+                .filter(|fifo| fifo.end == direction)
+                .map(|fifo| fifo.queue),
             OpenFile::Socket(index) => self.socket(index).queues.map(|(input, output)| {
                 match direction {
                     End::Read => input,
@@ -179,6 +194,9 @@ impl OpenFiles {
                 if description.refs == 0 {
                     let handle = description.node.remote_handle();
                     self.file[index] = None;
+                    if let Some(fifo) = description.fifo {
+                        self.pipes.release(fifo.queue, fifo.end);
+                    }
                     if let Some(handle) = handle {
                         self.released_archive |= 1 << handle.index();
                     }
@@ -371,25 +389,34 @@ impl Descriptors {
         &mut self,
         flags: u32,
         files: &mut OpenFiles,
-        open: impl FnOnce(&OpenFiles) -> Result<Node, u32>,
-    ) -> Result<u32, u32> {
+        open: impl FnOnce(&OpenFiles) -> Result<OpenTarget, u32>,
+    ) -> Result<Opened, u32> {
         let fd = self.free_slot_from(0)?;
         let index = files
             .file
             .iter()
             .position(Option::is_none)
             .ok_or(EMFILE)?;
-        let node = open(files)?;
+        let nonblocking = flags & O_NONBLOCK != 0;
+        let (node, fifo, waiting) = match open(files)? {
+            OpenTarget::File(node) => (node, None, None),
+            OpenTarget::Fifo(node, id, end) => {
+                let (fifo, wait) = files.pipes.open_fifo(id, end, nonblocking)?;
+                let waiting = wait.map(|before| FifoOpenWait { fd: fd as u32, fifo, before });
+                (node, Some(fifo), waiting)
+            }
+        };
         files.file[index] = Some(FileDescription {
             node,
+            fifo,
             offset: 0,
             flags: flags & (O_ACCMODE | O_APPEND | O_DSYNC | O_SYNC),
-            nonblocking: flags & O_NONBLOCK != 0,
+            nonblocking,
             refs: 1,
         });
         self.slots[fd] = Some(OpenFile::Filesystem(index));
         self.flags[fd] = fd_flags(flags);
-        Ok(fd as u32)
+        Ok(Opened { fd: fd as u32, waiting })
     }
 
     pub(crate) fn pipe(&mut self, flags: u32, files: &mut OpenFiles) -> Result<(u32, u32), u32> {

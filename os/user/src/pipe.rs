@@ -1,5 +1,5 @@
 //! POSIX byte queues. A would-block result leaves the queue untouched.
-use crate::{poll::{POLLERR, POLLHUP, POLLOUT, READ_EVENTS}, EAGAIN, EPIPE};
+use crate::{poll::{POLLERR, POLLHUP, POLLOUT, READ_EVENTS}, EAGAIN, ENXIO, EPIPE};
 
 pub const PIPE_BUF: usize = 512;
 const CAPACITY: usize = 4096;
@@ -11,6 +11,20 @@ pub(crate) enum End {
     Write,
 }
 
+impl End {
+    fn other(self) -> Self {
+        match self { Self::Read => Self::Write, Self::Write => Self::Read }
+    }
+}
+
+pub(crate) type FifoId = (u32, u64);
+
+#[derive(Clone, Copy)]
+pub(crate) struct FifoEnd {
+    pub(crate) queue: usize,
+    pub(crate) end: End,
+}
+
 pub(crate) struct Pipe {
     data: [u8; CAPACITY],
     head: usize,
@@ -19,6 +33,8 @@ pub(crate) struct Pipe {
     writers: usize,
     nonblocking: [bool; 2],
     shut: [bool; 2],
+    fifo: Option<FifoId>,
+    arrivals: [u64; 2],
 }
 
 impl Pipe {
@@ -30,6 +46,8 @@ impl Pipe {
         writers: 0,
         nonblocking: [false; 2],
         shut: [false; 2],
+        fifo: None,
+        arrivals: [0; 2],
     };
 
     fn refs(&mut self, end: End) -> &mut usize {
@@ -72,20 +90,29 @@ impl Pipe {
         }
     }
 
-    pub(crate) fn read(&mut self, out: &mut [u8], wait: bool) -> Option<Result<usize, u32>> {
-        let result = self.peek(out, wait)?;
+    pub(crate) fn fifo_events(&self, end: End) -> i16 {
+        let events = self.poll_events(end);
+        if self.arrivals[End::Write as usize] == 0 {
+            // EOF is readable before the first writer, but no peer has hung up.
+            return events & !POLLHUP;
+        }
+        events
+    }
+
+    pub(crate) fn read(&mut self, out: &mut [u8], wait: bool, nonblocking: bool) -> Option<Result<usize, u32>> {
+        let result = self.peek(out, wait, nonblocking)?;
         if let Ok(count) = result {
             self.consume(count);
         }
         Some(result)
     }
 
-    pub(crate) fn peek(&self, out: &mut [u8], wait: bool) -> Option<Result<usize, u32>> {
+    pub(crate) fn peek(&self, out: &mut [u8], wait: bool, nonblocking: bool) -> Option<Result<usize, u32>> {
         if self.shut[End::Read as usize] {
             return Some(Ok(0));
         }
         if wait && !out.is_empty() && self.len == 0 && !self.write_closed() {
-            return self.nonblocking[End::Read as usize].then_some(Err(EAGAIN));
+            return nonblocking.then_some(Err(EAGAIN));
         }
         let n = out.len().min(self.len);
         let first = n.min(CAPACITY - self.head);
@@ -99,7 +126,8 @@ impl Pipe {
         self.len -= count;
     }
 
-    pub(crate) fn write(&mut self, data: &[u8], large: bool, stream: bool) -> Option<Result<usize, u32>> {
+    pub(crate) fn write(&mut self, data: &[u8], large: bool, stream: bool, nonblocking: bool)
+        -> Option<Result<usize, u32>> {
         if data.is_empty() && !stream {
             return Some(Ok(0));
         }
@@ -110,7 +138,6 @@ impl Pipe {
             return Some(Ok(0));
         }
         let space = CAPACITY - self.len;
-        let nonblocking = self.nonblocking[End::Write as usize];
         let minimum = if stream || (large && nonblocking) { 1 } else { data.len() };
         if space < minimum {
             return nonblocking.then_some(Err(EAGAIN));
@@ -132,16 +159,45 @@ impl Pipes {
         Self([const { Pipe::EMPTY }; PIPES])
     }
 
-    pub(crate) fn create(&mut self, nonblocking: bool) -> Result<usize, u32> {
+    fn allocate(&mut self) -> Result<usize, u32> {
         let index = self.0.iter().position(|p| p.readers == 0 && p.writers == 0).ok_or(crate::ENFILE)?;
         let pipe = &mut self.0[index];
         pipe.head = 0;
         pipe.len = 0;
+        pipe.shut = [false; 2];
+        pipe.fifo = None;
+        pipe.arrivals = [0; 2];
+        Ok(index)
+    }
+
+    pub(crate) fn create(&mut self, nonblocking: bool) -> Result<usize, u32> {
+        let index = self.allocate()?;
+        let pipe = &mut self.0[index];
         pipe.readers = 1;
         pipe.writers = 1;
         pipe.nonblocking = [nonblocking; 2];
-        pipe.shut = [false; 2];
         Ok(index)
+    }
+
+    pub(crate) fn open_fifo(&mut self, id: FifoId, end: End, nonblocking: bool)
+        -> Result<(FifoEnd, Option<u64>), u32> {
+        let existing = self.0.iter().position(|pipe| pipe.fifo == Some(id));
+        if end == End::Write && nonblocking && existing.is_none_or(|i| self.0[i].readers == 0) {
+            return Err(ENXIO);
+        }
+        let queue = match existing { Some(queue) => queue, None => self.allocate()? };
+        let pipe = &mut self.0[queue];
+        pipe.fifo = Some(id);
+        let wait = (!nonblocking && *pipe.refs(end.other()) == 0)
+            .then_some(pipe.arrivals[end.other() as usize]);
+        *pipe.refs(end) += 1;
+        pipe.arrivals[end as usize] = pipe.arrivals[end as usize].wrapping_add(1);
+        Ok((FifoEnd { queue, end }, wait))
+    }
+
+    pub(crate) fn fifo_opened(&self, fifo: FifoEnd, before: u64) -> bool {
+        // An arriving peer can close again before the waiting IPC is resumed.
+        self.0[fifo.queue].arrivals[fifo.end.other() as usize] != before
     }
 
     pub(crate) fn create_pair(&mut self, nonblocking: bool) -> Result<(usize, usize), u32> {
@@ -183,7 +239,11 @@ impl Pipes {
     }
 
     pub(crate) fn release(&mut self, index: usize, end: End) {
-        *self.get(index).refs(end) -= 1;
+        let pipe = self.get(index);
+        *pipe.refs(end) -= 1;
+        if pipe.readers == 0 && pipe.writers == 0 {
+            pipe.fifo = None;
+        }
     }
 }
 
@@ -199,5 +259,23 @@ mod tests {
         }
         assert_eq!(pipes.create_pair(false), Err(crate::ENFILE));
         assert_eq!(pipes.create(false), Ok(PIPES - 1));
+    }
+
+    #[test]
+    fn fifo_open_remembers_a_peer_that_has_already_closed() {
+        let mut pipes = Pipes::new();
+        let id = (1, 42);
+        let (reader, wait) = pipes.open_fifo(id, End::Read, false).unwrap();
+        let before = wait.unwrap();
+        assert!(!pipes.fifo_opened(reader, before));
+        let (writer, wait) = pipes.open_fifo(id, End::Write, false).unwrap();
+        assert_eq!(writer.queue, reader.queue);
+        assert_eq!(wait, None);
+        pipes.release(writer.queue, writer.end);
+        assert!(pipes.fifo_opened(reader, before));
+        assert_eq!(pipes.get(reader.queue).fifo_events(End::Read), READ_EVENTS | POLLHUP);
+        pipes.release(reader.queue, reader.end);
+        let (reader, _) = pipes.open_fifo(id, End::Read, true).unwrap();
+        assert_eq!(pipes.get(reader.queue).fifo_events(End::Read), READ_EVENTS);
     }
 }

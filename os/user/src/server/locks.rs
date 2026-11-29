@@ -41,6 +41,9 @@ impl<D: BlockDevice> Server<'_, D> {
                 return Err(EBADF);
             };
             let file = *self.files.file(index);
+            if file.fifo.is_some() {
+                return Err(EBADF);
+            }
             let key = file.node.locking_file().ok_or(EBADF)?;
             if !query && (args.l_type == F_RDLCK && !file.can_read()
                 || args.l_type == F_WRLCK && !file.can_write())
@@ -160,14 +163,16 @@ mod tests {
     #[test]
     fn exec_releases_process_locks_but_keeps_an_open_alias_lock() {
         use crate::{
-            descriptors::{Descriptors, OpenFiles}, filesystem::Node, tmpfs::TmpNode,
+            descriptors::{Descriptors, OpenFiles}, filesystem::{Node, OpenTarget}, tmpfs::TmpNode,
             O_CLOEXEC, O_RDWR,
         };
 
         let mut files = OpenFiles::new();
         let mut descriptors = Descriptors::new();
         descriptors.bind_console(0);
-        let fd = descriptors.open(O_RDWR | O_CLOEXEC, &mut files, |_| Ok(Node::Tmp(TmpNode(0)))).unwrap();
+        let fd = descriptors.open(O_RDWR | O_CLOEXEC, &mut files, |_| {
+            Ok(OpenTarget::File(Node::Tmp(TmpNode(0))))
+        }).unwrap().fd;
         let alias = descriptors.dup(fd, &mut files).unwrap();
         let OpenFile::Filesystem(index) = descriptors.get(fd).unwrap() else { panic!("expected file") };
         let file = files.file(index).node.locking_file().unwrap();
