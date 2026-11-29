@@ -121,10 +121,13 @@ mod tests {
             kernel.current = child;
             kernel.account_dispatch(0);
             kernel.account_trap(10_000, true);
-            kernel.terminate(0);
+            kernel.terminate(super::super::ChildStatus::Exited(0));
             kernel.account_kernel(10_000, 20_000);
             kernel.current = CLIENT;
             if !parent_waiting {
+                use dcpu32_os_abi::{P_PID, WEXITED, WNOWAIT};
+                kernel.waitid(P_PID, 3, WEXITED | WNOWAIT);
+                assert_eq!(kernel.tasks[CLIENT].frame.payload(), [3, dcpu32_os_abi::signal::CLD_EXITED, 0, 0]);
                 kernel.times_reply(CLIENT);
                 assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0; 4]);
                 kernel.waitpid(3, 0);

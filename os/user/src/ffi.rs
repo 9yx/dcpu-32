@@ -1304,6 +1304,36 @@ pub unsafe extern "C" fn wait(status: *mut c_int) -> c_int {
     unsafe { waitpid(-1, status, 0) }
 }
 
+/// # Safety
+/// A non-null info points to writable, aligned storage for siginfo_t.
+#[no_mangle]
+pub unsafe extern "C" fn waitid(
+    idtype: c_uint,
+    id: c_uint,
+    info: *mut crate::signal::SigInfo,
+    options: c_int,
+) -> c_int {
+    use crate::signal::{SigInfo, SIGCHLD};
+
+    if info.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let result = match crate::waitid(idtype, id, options as u32) {
+        Ok(Some(event)) => SigInfo {
+            si_signo: SIGCHLD,
+            si_code: event.code as c_int,
+            si_pid: event.pid,
+            si_uid: event.uid,
+            si_status: event.status,
+            ..SigInfo::EMPTY
+        },
+        Ok(None) => SigInfo::EMPTY,
+        Err(errno) => return failure(errno as c_int) as c_int,
+    };
+    unsafe { info.write(result) };
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn _exit(status: c_int) -> ! {
     crate::exit(status)

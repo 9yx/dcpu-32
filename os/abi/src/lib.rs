@@ -79,11 +79,19 @@ pub const CALL_READ_VECTOR: u32 = 42;
 /// A returns elapsed ticks, B/C/X/Y return own and waited-child CPU ticks.
 pub const PROCESS_TIMES: u32 = 46;
 pub const CLK_TCK: usize = 100;
+/// A=id, B=options, C=idtype. Reply B/C/X/Y carry PID, CLD code, status, real UID.
+pub const WAITID: u32 = 47;
+pub const P_ALL: u32 = 0;
+pub const P_PID: u32 = 1;
+pub const P_PGID: u32 = 2;
 pub const IO_VECTOR_MAX: usize = 16;
 pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;
 pub const WCONTINUED: u32 = 4;
+pub const WEXITED: u32 = 8;
+pub const WNOWAIT: u32 = 16;
+pub const WSTOPPED: u32 = WUNTRACED;
 /// Combined argument and environment strings (including NUL) and pointer vectors.
 pub const ARG_MAX: usize = 5128;
 /// The exec transfer starts with two little-endian u16 counts.

@@ -241,6 +241,24 @@ pub fn waitpid(pid: i32, options: u32) -> Result<(i32, i32), u32> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitInfo {
+    pub pid: i32,
+    pub code: u32,
+    pub status: i32,
+    pub uid: u32,
+}
+
+/// Return the selected child event. WNOHANG can return None.
+pub fn waitid(idtype: u32, id: u32, options: u32) -> Result<Option<WaitInfo>, u32> {
+    let reply = invoke(dcpu32_os_abi::WAITID, id, [options, idtype, 0, 0]);
+    let [pid, code, status, uid] = reply.words;
+    if reply.status != 0 {
+        return Err(pid);
+    }
+    Ok((pid != 0).then_some(WaitInfo { pid: pid as i32, code, status: status as i32, uid }))
+}
+
 fn process_call(op: u32, pid: i32, group: i32) -> Result<i32, u32> {
     let reply = invoke(op, pid as u32, [group as u32, 0, 0, 0]);
     if reply.status == 0 {

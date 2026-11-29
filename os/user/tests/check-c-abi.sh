@@ -228,6 +228,14 @@ _Static_assert(WTERMSIG(11) == 11 && !WIFEXITED(11), "signal termination");
 _Static_assert(WIFSTOPPED((SIGTSTP << 8) | 0x7f)
                && WSTOPSIG((SIGTSTP << 8) | 0x7f) == SIGTSTP, "job stop status");
 _Static_assert(WIFCONTINUED(0xffff) && !WIFSTOPPED(0xffff), "job continue status");
+_Static_assert(sizeof(id_t) == 4 && sizeof(idtype_t) == 4, "waitid selector ABI");
+_Static_assert(sizeof(siginfo_t) == 32 &&
+               __builtin_offsetof(siginfo_t, si_uid) == 16 &&
+               __builtin_offsetof(siginfo_t, si_status) == 24, "siginfo ABI");
+_Static_assert(WEXITED == 8 && WNOWAIT == 16 && WSTOPPED == WUNTRACED, "waitid options");
+int check_waitid(id_t id, siginfo_t *info) {
+    return waitid(P_PID, id, info, WEXITED | WNOWAIT);
+}
 pid_t check_process(int *status) {
     return waitpid(fork(), status, WNOHANG);
 }

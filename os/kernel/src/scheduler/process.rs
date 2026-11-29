@@ -1,8 +1,14 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, Kernel, State, Task, ECHILD, EINVAL, SERVER};
-use dcpu32_os_abi::signal::{RESTART_DEFERRED, SIGCONT, SIGHUP, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU};
-use dcpu32_os_abi::{GETPGID, GETPPID, GETSID, MAX_TASKS, SETPGID, SETSID, WCONTINUED, WNOHANG, WUNTRACED};
+use dcpu32_os_abi::signal::{
+    CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, RESTART_DEFERRED,
+    SIGCONT, SIGHUP, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU,
+};
+use dcpu32_os_abi::{
+    GETPGID, GETPPID, GETSID, MAX_TASKS, P_ALL, P_PGID, P_PID, SETPGID, SETSID,
+    WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
+};
 
 const EPERM: u32 = 1;
 const ESRCH: u32 = 3;
@@ -10,6 +16,8 @@ const EACCES: u32 = 13;
 const ENOTTY: u32 = 25;
 const EIO: u32 = 5;
 const CONSOLE_SESSION: u32 = 1;
+// Private bit distinguishing the two reply formats in a blocked wait.
+const WAIT_INFO: u32 = 1 << 31;
 
 #[derive(Clone, Copy)]
 pub(super) struct Membership {
@@ -53,18 +61,39 @@ impl WaitTarget {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum JobChange {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChildStatus {
+    Exited(i32),
+    Killed(i32),
     Stopped(i32),
     Continued,
 }
 
-impl JobChange {
-    fn status(self, options: u32) -> Option<u32> {
+impl ChildStatus {
+    fn matches(self, options: u32) -> bool {
+        let flag = match self {
+            Self::Exited(_) | Self::Killed(_) => WEXITED,
+            Self::Stopped(_) => WUNTRACED,
+            Self::Continued => WCONTINUED,
+        };
+        options & flag != 0
+    }
+
+    fn encoded(self) -> u32 {
         match self {
-            Self::Stopped(signal) if options & WUNTRACED != 0 => Some((signal as u32) << 8 | 0x7f),
-            Self::Continued if options & WCONTINUED != 0 => Some(0xffff),
-            _ => None,
+            Self::Exited(code) => (code as u32 & 255) << 8,
+            Self::Killed(signal) => signal as u32,
+            Self::Stopped(signal) => (signal as u32) << 8 | 0x7f,
+            Self::Continued => 0xffff,
+        }
+    }
+
+    fn info(self) -> (u32, i32) {
+        match self {
+            Self::Exited(code) => (CLD_EXITED, code),
+            Self::Killed(signal) => (CLD_KILLED, signal),
+            Self::Stopped(signal) => (CLD_STOPPED, signal),
+            Self::Continued => (CLD_CONTINUED, SIGCONT),
         }
     }
 }
@@ -297,7 +326,7 @@ impl Kernel {
             return;
         }
         task.stopped = signal.is_some();
-        let change = signal.map_or(JobChange::Continued, JobChange::Stopped);
+        let change = signal.map_or(ChildStatus::Continued, ChildStatus::Stopped);
         task.job_change = Some(change);
         if signal.is_none() && matches!(task.state, State::DeferredReply { .. }) {
             self.recheck_terminal();
@@ -309,15 +338,15 @@ impl Kernel {
         };
         self.tasks[parent].signals.child_notification(true);
         if let State::WaitingChild(want, options) = self.tasks[parent].state {
-            if let Some(status) = change.status(options).filter(|_| want.matches(&self.tasks[slot])) {
-                self.report_job_change(parent, slot, status);
+            if change.matches(options) && want.matches(&self.tasks[slot]) {
+                self.report_wait(parent, slot, change, options);
                 return;
             }
         }
         self.interrupt_for_signal(parent);
     }
 
-    pub(super) fn record_child_exit(&mut self, child: usize, status: u32) {
+    pub(super) fn record_child_exit(&mut self, child: usize, status: ChildStatus) {
         let parent_pid = self.tasks[child].parent;
         let Some(parent) = self.process_slot(parent_pid).filter(|&parent| self.tasks[parent].alive())
         else {
@@ -332,15 +361,16 @@ impl Kernel {
         self.tasks[child].state = State::Zombie(status);
         self.tasks[child].job_change = None;
         self.tasks[parent].signals.child_notification(false);
-        if matches!(self.tasks[parent].state, State::WaitingChild(want, _) if want.matches(&self.tasks[child]))
-        {
-            self.reap(parent, child, status);
-        } else {
-            self.interrupt_for_signal(parent);
+        if let State::WaitingChild(want, options) = self.tasks[parent].state {
+            if status.matches(options) && want.matches(&self.tasks[child]) {
+                self.report_wait(parent, child, status, options);
+                return;
+            }
         }
+        self.interrupt_for_signal(parent);
     }
 
-    fn finish_wait(&mut self, parent: usize, pid: u32, status: u32) {
+    fn finish_wait(&mut self, parent: usize, payload: [u32; 4]) {
         let parent_pid = self.tasks[parent].pid;
         if self.tasks[parent].signals.blocked_child_signal()
             && !self.tasks.iter().any(|child| {
@@ -350,20 +380,27 @@ impl Kernel {
         {
             self.tasks[parent].signals.clear_child_signal();
         }
-        self.tasks[parent].frame.complete(0, 0, [pid, status, 0, 0]);
+        self.tasks[parent].frame.complete(0, 0, payload);
         self.tasks[parent].state = State::Ready;
     }
 
-    fn reap(&mut self, parent: usize, child: usize, status: u32) {
+    fn report_wait(&mut self, parent: usize, child: usize, status: ChildStatus, options: u32) {
         let pid = self.tasks[child].pid;
-        self.account_reap(parent, child);
-        self.tasks[child].release();
-        self.finish_wait(parent, pid, status);
-    }
-
-    fn report_job_change(&mut self, parent: usize, child: usize, status: u32) {
-        self.tasks[child].job_change = None;
-        self.finish_wait(parent, self.tasks[child].pid, status);
+        let payload = if options & WAIT_INFO == 0 {
+            [pid, status.encoded(), 0, 0]
+        } else {
+            let (code, value) = status.info();
+            [pid, code, value as u32, self.tasks[child].user_ids.real]
+        };
+        if options & WNOWAIT == 0 {
+            if matches!(self.tasks[child].state, State::Zombie(_)) {
+                self.account_reap(parent, child);
+                self.tasks[child].release();
+            } else {
+                self.tasks[child].job_change = None;
+            }
+        }
+        self.finish_wait(parent, payload);
     }
 
     pub(super) fn waitpid(&mut self, pid: i32, options: u32) {
@@ -372,19 +409,34 @@ impl Kernel {
             self.tasks[parent].error(EINVAL);
             return;
         }
+        self.wait_for(WaitTarget::new(pid, &self.tasks[parent]), options | WEXITED);
+    }
+
+    pub(super) fn waitid(&mut self, kind: u32, id: u32, options: u32) {
+        const EVENTS: u32 = WEXITED | WUNTRACED | WCONTINUED;
+        if options & EVENTS == 0 || options & !(EVENTS | WNOHANG | WNOWAIT) != 0 {
+            return self.tasks[self.current].error(EINVAL);
+        }
+        let want = match kind {
+            P_ALL => WaitTarget::All,
+            P_PID if id != 0 && id <= i32::MAX as u32 => WaitTarget::Process(id),
+            P_PGID if id != 0 && id <= i32::MAX as u32 => WaitTarget::Group(id),
+            _ => return self.tasks[self.current].error(EINVAL),
+        };
+        self.wait_for(want, options | WAIT_INFO);
+    }
+
+    fn wait_for(&mut self, want: WaitTarget, options: u32) {
+        let parent = self.current;
         let task = &self.tasks[parent];
-        let want = WaitTarget::new(pid, task);
         let mut children = false;
         for (slot, child) in self.tasks.iter().enumerate() {
             if child.parent != task.pid || !listed(child) || !want.matches(child) {
                 continue;
             }
-            if let State::Zombie(status) = child.state {
-                self.reap(parent, slot, status);
-                return;
-            }
-            if let Some(status) = child.job_change.and_then(|change| change.status(options)) {
-                self.report_job_change(parent, slot, status);
+            let status = if let State::Zombie(status) = child.state { Some(status) } else { child.job_change };
+            if let Some(status) = status.filter(|status| status.matches(options)) {
+                self.report_wait(parent, slot, status, options);
                 return;
             }
             children = true;

@@ -10,6 +10,22 @@ extern "C" {
 typedef unsigned int sigset_t;
 typedef int sig_atomic_t;
 
+union sigval {
+    int sival_int;
+    void *sival_ptr;
+};
+
+typedef struct {
+    int si_signo;
+    int si_code;
+    int si_errno;
+    pid_t si_pid;
+    uid_t si_uid;
+    void *si_addr;
+    int si_status;
+    union sigval si_value;
+} siginfo_t;
+
 #define SIGHUP 1
 #define SIGINT 2
 #define SIGQUIT 3
@@ -31,6 +47,13 @@ typedef int sig_atomic_t;
 #define SIGTSTP 19
 #define SIGTTIN 20
 #define SIGTTOU 21
+
+#define CLD_EXITED 1
+#define CLD_KILLED 2
+#define CLD_DUMPED 3
+#define CLD_TRAPPED 4
+#define CLD_STOPPED 5
+#define CLD_CONTINUED 6
 
 #define SIG_DFL ((void (*)(int))0)
 #define SIG_IGN ((void (*)(int))1)

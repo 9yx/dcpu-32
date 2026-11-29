@@ -40,6 +40,13 @@ pub const SIGTSTP: i32 = 19;
 pub const SIGTTIN: i32 = 20;
 pub const SIGTTOU: i32 = 21;
 
+pub const CLD_EXITED: u32 = 1;
+pub const CLD_KILLED: u32 = 2;
+pub const CLD_DUMPED: u32 = 3;
+pub const CLD_TRAPPED: u32 = 4;
+pub const CLD_STOPPED: u32 = 5;
+pub const CLD_CONTINUED: u32 = 6;
+
 pub const SIG_DFL: u32 = 0;
 pub const SIG_IGN: u32 = 1;
 pub const SIG_QUERY: u32 = u32::MAX;

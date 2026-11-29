@@ -521,7 +521,7 @@ impl Kernel {
         };
         let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
         if let Err(signal) = task.signals.deliver(&mut task.frame, interrupted, saved_mask) {
-            self.terminate(signal);
+            self.terminate(super::ChildStatus::Killed(signal as i32));
             return false;
         }
         true

@@ -23,7 +23,7 @@ mod vectors;
 pub use vectors::{BufferOperation, VectorCopy};
 use accounting::{CpuTimes, SystemCharge};
 use vectors::VectorGrant;
-use process::{JobChange, Membership, WaitTarget};
+use process::{ChildStatus, Membership, WaitTarget};
 use signal::{InterruptedCall, SignalWait, Signals, UserIds};
 
 #[cfg(test)]
@@ -91,7 +91,7 @@ enum State {
     WaitingChild(WaitTarget, u32),
     Sleeping,
     ForkPending,
-    Zombie(u32),
+    Zombie(ChildStatus),
     Dead,
     WaitingSignal(SignalWait),
 }
@@ -114,7 +114,7 @@ struct Task {
     executed: bool,
     // IPC and child waits continue to own their state during a job stop.
     stopped: bool,
-    job_change: Option<JobChange>,
+    job_change: Option<ChildStatus>,
     signals: Signals,
     user_ids: UserIds,
     cpu_times: CpuTimes,
@@ -324,9 +324,9 @@ impl Kernel {
             1 => self.syscall(copy, exec, transfer, virtual_memory),
             // An externally interrupted task stays runnable with its saved PC.
             0x8000_0000 => {}
-            2 | 3 => self.terminate(4), // SIGILL (illegal or privileged instruction)
-            4..=6 | 10..=12 => self.terminate(7), // SIGBUS (alignment or bus fault)
-            _ => self.terminate(11),    // SIGSEGV (unmapped or inaccessible user page)
+            2 | 3 => self.terminate(ChildStatus::Killed(4)), // SIGILL
+            4..=6 | 10..=12 => self.terminate(ChildStatus::Killed(7)), // SIGBUS
+            _ => self.terminate(ChildStatus::Killed(11)), // SIGSEGV
         }
         self.rotate();
     }
@@ -407,7 +407,7 @@ impl Kernel {
         }
     }
 
-    fn terminate(&mut self, status: u32) {
+    fn terminate(&mut self, status: ChildStatus) {
         let dead = self.current;
         self.alarming &= !(1 << dead);
         let pid = self.tasks[dead].pid;
@@ -879,7 +879,7 @@ impl Kernel {
     ) {
         let frame = self.tasks[self.current].frame;
         match (frame.regs[EX], self.current) {
-            (0, _) => self.terminate((frame.regs[A] & 255) << 8),
+            (0, _) => self.terminate(ChildStatus::Exited(frame.regs[A] as i32)),
             (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT), slot) => {
                 let [length, protection, flags, _] = frame.payload();
                 let request = VmRequest {
@@ -970,6 +970,9 @@ impl Kernel {
             }
             (ALARM, caller) if !self.is_service(caller) => self.set_alarm(caller, frame.regs[A]),
             (WAITPID, caller) if !self.is_service(caller) => self.waitpid(frame.regs[A] as i32, frame.regs[B]),
+            (dcpu32_os_abi::WAITID, caller) if !self.is_service(caller) => {
+                self.waitid(frame.regs[C], frame.regs[A], frame.regs[B]);
+            }
             (op @ (GETPGID | GETPPID | GETSID | SETPGID | SETSID), caller) if !self.is_service(caller) => {
                 self.process_call(op, frame.regs[A], frame.regs[B]);
             }
@@ -1858,7 +1861,7 @@ mod tests {
             run(&mut k, CLIENT, WAITPID, child, [0; 4]);
             for signal in [1, 2] {
                 run(&mut k, slot, KILL, 1, [signal, 0, 0, 0]);
-                assert_eq!(k.tasks[CLIENT].state, State::WaitingChild(WaitTarget::Process(child), 0));
+                assert_eq!(k.tasks[CLIENT].state, State::WaitingChild(WaitTarget::Process(child), dcpu32_os_abi::WEXITED));
             }
             run(&mut k, slot, KILL, 1, [SIGUSR1 as u32, 0, 0, 0]);
             k.current = CLIENT;
@@ -2056,7 +2059,7 @@ mod tests {
             run(&mut k, CLIENT, SETPGID, other, [0; 4]);
             run(&mut k, CLIENT, SIGACTION, SIGCHLD as u32, [handler, 0, flags, 0x500004]);
             run(&mut k, CLIENT, WAITPID, 0, [0; 4]);
-            let waiting = State::WaitingChild(WaitTarget::Group(1), 0);
+            let waiting = State::WaitingChild(WaitTarget::Group(1), dcpu32_os_abi::WEXITED);
             run(&mut k, left, 0, 42, [0; 4]);
             assert_eq!(k.tasks[left].state, State::Dead);
             assert_eq!(k.tasks[CLIENT].state, waiting);
@@ -2160,7 +2163,7 @@ mod tests {
         run(&mut k, CLIENT, WAITPID, child, [WNOHANG, 0, 0, 0]);
         assert_eq!(k.tasks[CLIENT].frame.payload(), [0; 4]);
         run(&mut k, CLIENT, WAITPID, child, [0; 4]);
-        assert_eq!(k.tasks[CLIENT].state, State::WaitingChild(WaitTarget::Process(child), 0));
+        assert_eq!(k.tasks[CLIENT].state, State::WaitingChild(WaitTarget::Process(child), dcpu32_os_abi::WEXITED));
         run(&mut k, slot, 0, 0x12a, [0; 4]);
         assert_eq!(k.tasks[CLIENT].state, State::Ready);
         assert_eq!(k.tasks[CLIENT].frame.payload(), [child, 42 << 8, 0, 0]);
@@ -2186,7 +2189,7 @@ mod tests {
             |_| unreachable!(),
             |_| unreachable!(),
         );
-        assert_eq!(k.tasks[slot].state, State::Zombie(11));
+        assert_eq!(k.tasks[slot].state, State::Zombie(ChildStatus::Killed(11)));
         run(&mut k, CLIENT, WAITPID, ANY_CHILD, [0; 4]);
         assert_eq!(k.tasks[CLIENT].frame.payload(), [next, 11, 0, 0]);
         assert_eq!(k.tasks[slot].state, State::Dead);
@@ -2313,7 +2316,7 @@ mod tests {
         run(&mut k, CLIENT, GETPGID, member_pid, [0; 4]);
         assert_eq!(k.tasks[CLIENT].frame.payload(), [pgid, 0, 0, 0]);
         run(&mut k, CLIENT, WAITPID, group_selector, [0; 4]);
-        assert_eq!(k.tasks[CLIENT].state, State::WaitingChild(WaitTarget::Group(pgid), 0));
+        assert_eq!(k.tasks[CLIENT].state, State::WaitingChild(WaitTarget::Group(pgid), dcpu32_os_abi::WEXITED));
         run(&mut k, member, SETSID, 0, [0; 4]);
         assert_eq!(k.tasks[member].frame.payload(), [member_pid, 0, 0, 0]);
         assert_eq!(k.tasks[CLIENT].state, State::Ready);

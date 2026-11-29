@@ -2,6 +2,7 @@
 use crate::{transport::invoke, EINTR, EINVAL};
 use dcpu32_os_abi::signal::{KILL, SIGNAL_MASK, SIGACTION, SIGMASK, SIGPENDING};
 pub use dcpu32_os_abi::signal::{
+    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED,
     signal_bit, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIGABRT, SIGALRM, SIGBUS, SIGFPE, SIGHUP,
     SIGCHLD, SIGCONT, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2,
     SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
@@ -9,6 +10,37 @@ pub use dcpu32_os_abi::signal::{
 use dcpu32_os_abi::signal::{SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIG_DFL, SIG_IGN, SIG_QUERY};
 
 pub type SigSet = u32;
+
+#[repr(C)]
+pub union SigValue {
+    pub sival_int: i32,
+    pub sival_ptr: *mut core::ffi::c_void,
+}
+
+#[repr(C)]
+pub struct SigInfo {
+    pub si_signo: i32,
+    pub si_code: i32,
+    pub si_errno: i32,
+    pub si_pid: i32,
+    pub si_uid: u32,
+    pub si_addr: *mut core::ffi::c_void,
+    pub si_status: i32,
+    pub si_value: SigValue,
+}
+
+impl SigInfo {
+    pub const EMPTY: Self = Self {
+        si_signo: 0,
+        si_code: 0,
+        si_errno: 0,
+        si_pid: 0,
+        si_uid: 0,
+        si_addr: core::ptr::null_mut(),
+        si_status: 0,
+        si_value: SigValue { sival_ptr: core::ptr::null_mut() },
+    };
+}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
