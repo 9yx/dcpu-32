@@ -9,6 +9,7 @@ use crate::{
     dirent::{DirEntry, DIRENT_BYTES},
     filesystem::TemporaryPort,
     pathname::AbsolutePath,
+    protocol::ABSOLUTE_MEMBER_MAX,
     server::{ArchivePort, RemoteHandle},
     stat::Stat,
     EBADF, EMFILE, ENOENT, EOVERFLOW, O_RDONLY,
@@ -172,7 +173,7 @@ impl ArchivePort for ArchiveMount<'_> {
     fn directory<'b>(
         &self,
         handle: RemoteHandle,
-        output: &'b mut [u8; MEMBER_PATH_MAX],
+        output: &'b mut [u8; ABSOLUTE_MEMBER_MAX],
     ) -> Result<&'b [u8], u32> {
         let path = self.file(handle)?.directory.ok_or(crate::ENOTDIR)?;
         let bytes = path.member();

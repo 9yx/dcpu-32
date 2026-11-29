@@ -37,7 +37,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <time.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
-_Static_assert(CHAR_BIT == 8 && UINT_MAX == 4294967295U && PATH_MAX >= _POSIX_PATH_MAX,
+_Static_assert(CHAR_BIT == 8 && UINT_MAX == 4294967295U && PATH_MAX >= _XOPEN_PATH_MAX,
                "C and pathname limits");
 int check_realpath(const char *path) {
     char buffer[PATH_MAX];

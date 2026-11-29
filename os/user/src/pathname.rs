@@ -1,10 +1,10 @@
 //! Per-process pathname transfer. Lookup consumes the staged path, so a
 //! retry starts with a new pathname.
 use crate::{
-    archive::{BlockDevice, File, MEMBER_PATH_MAX},
+    archive::{BlockDevice, File},
     credentials::{AccessSubject, Credentials, EXECUTE},
     filesystem::{FileSystem, Node},
-    protocol::PATH_MAX,
+    protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     tmpfs::TmpNode,
     EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
     O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SEARCH,
@@ -43,7 +43,7 @@ impl WorkingDirectory {
         match *self {
             Self::Archive(_, path) => Ok(path),
             Self::Temporary(node) => {
-                let mut output = [0; MEMBER_PATH_MAX];
+                let mut output = [0; ABSOLUTE_MEMBER_MAX];
                 fs.directory_path(Node::Tmp(node), &mut output).map(AbsolutePath::from_member)
             }
         }

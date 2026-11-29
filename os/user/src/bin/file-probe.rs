@@ -219,7 +219,7 @@ fn check_working_directory(dir: i32, file: i32) {
     assert_eq!(getcwd(&mut [0; 5]), Err(ERANGE));
     assert_eq!(chdir(b"missing/.."), Err(ENOENT));
     assert_eq!(chdir(b"first-note.txt/.."), Err(ENOTDIR));
-    assert_eq!(chdir(&[b'x'; 255]), Err(ENAMETOOLONG));
+    assert_eq!(chdir(&[b'x'; dcpu32_user::PATH_MAX - 1]), Err(ENAMETOOLONG));
     assert_eq!(fchdir(-1), Err(EBADF));
     assert_eq!(fchdir(file), Err(ENOTDIR));
     assert_eq!(getcwd(&mut cwd).unwrap(), b"/docs");

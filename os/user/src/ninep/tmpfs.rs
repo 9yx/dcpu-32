@@ -5,9 +5,9 @@ use super::{
     Create, DirectoryEntry, Qid, SetAttributes, Tree,
 };
 use crate::{
-    archive::MEMBER_PATH_MAX,
     credentials::{AccessSubject, FileAccess, EXECUTE, READ, WRITE},
     dirent::{DT_DIR, DT_LNK, DT_REG},
+    filesystem::TMP_RELATIVE_MAX,
     stat::{Stat, TimeUpdate, Timespec, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, S_ISGID},
     tmpfs::{TmpFs, TmpNode},
     EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTSUP, ENXIO, EOVERFLOW, EPERM,
@@ -26,8 +26,6 @@ pub struct TmpExport<'a> {
 
 #[derive(Clone, Copy)]
 pub struct ExportNode(TmpNode);
-
-const MAX_RELATIVE_PATH: usize = MEMBER_PATH_MAX - b"tmp/".len();
 
 impl<'a> TmpExport<'a> {
     pub const fn new(ram: &'a mut [u8], uid: u32, gid: u32, groups: &'a [u32]) -> Self {
@@ -80,7 +78,7 @@ impl<'a> TmpExport<'a> {
         let parent_access = self.directory(parent)?;
         self.subject.permits_entry_change(parent_access, None)?;
         let access = self.creation_access(parent_access, mode, false, gid)?;
-        self.fs.entry_path_len(parent, name, MAX_RELATIVE_PATH)?;
+        self.fs.entry_path_len(parent, name, TMP_RELATIVE_MAX)?;
         self.fs.create_special_at(parent, name, access, kind, || Self::live(&self.references))
             .map(ExportNode)
     }
@@ -189,7 +187,7 @@ impl Tree for TmpExport<'_> {
             return Err(EINVAL);
         }
         let access = self.creation_access(parent_access, request.mode, directory, request.gid)?;
-        self.fs.entry_path_len(parent, request.name, MAX_RELATIVE_PATH)?;
+        self.fs.entry_path_len(parent, request.name, TMP_RELATIVE_MAX)?;
         let flags = request.flags.unwrap_or(0);
         if !directory {
             Self::rights(flags & !(O_CREAT | O_EXCL))?;
@@ -230,7 +228,7 @@ impl Tree for TmpExport<'_> {
         let access = self.directory(parent)?;
         self.subject.permits_entry_change(access, None)?;
         let link_access = self.creation_access(access, 0o777, false, gid)?;
-        self.fs.entry_path_len(parent, name, MAX_RELATIVE_PATH)?;
+        self.fs.entry_path_len(parent, name, TMP_RELATIVE_MAX)?;
         self.fs.symlink_at(parent, name, target, link_access, || Self::live(&self.references))
             .map(ExportNode)
     }
@@ -238,7 +236,7 @@ impl Tree for TmpExport<'_> {
     fn link(&mut self, ExportNode(parent): ExportNode, ExportNode(node): ExportNode, name: &[u8]) -> Result<(), u32> {
         let access = self.directory(parent)?;
         self.subject.permits_entry_change(access, None)?;
-        self.fs.entry_path_len(parent, name, MAX_RELATIVE_PATH)?;
+        self.fs.entry_path_len(parent, name, TMP_RELATIVE_MAX)?;
         self.fs.link_at(node, parent, name)
     }
 
@@ -255,7 +253,7 @@ impl Tree for TmpExport<'_> {
         };
         self.subject.permits_entry_change(old_access, Some(self.fs.access(source)))?;
         self.subject.permits_entry_change(new_access, target)?;
-        self.fs.rename_at((old, old_name), (new, new_name), MAX_RELATIVE_PATH)
+        self.fs.rename_at((old, old_name), (new, new_name), TMP_RELATIVE_MAX)
     }
 
     fn setattr(

@@ -53,7 +53,7 @@ pub trait ArchivePort {
     fn read_dir(
         &mut self, handle: RemoteHandle, offset: u64, output: &mut [u8], hide: Option<&[u8]>,
     ) -> Result<(usize, u64, bool), u32>;
-    fn directory<'b>(&self, handle: RemoteHandle, output: &'b mut [u8; MEMBER_PATH_MAX]) -> Result<&'b [u8], u32>;
+    fn directory<'b>(&self, handle: RemoteHandle, output: &'b mut [u8; crate::protocol::ABSOLUTE_MEMBER_MAX]) -> Result<&'b [u8], u32>;
     fn close(&mut self, handle: RemoteHandle);
     fn temporary(&mut self) -> Option<&mut dyn TemporaryPort> {
         None
@@ -227,6 +227,7 @@ pub(crate) struct FileSystem<'a, D: BlockDevice> {
 
 const TMP_MOUNT: &[u8] = b"tmp";
 const TMP_PREFIX: &[u8] = b"tmp/";
+pub(crate) const TMP_RELATIVE_MAX: usize = crate::protocol::ABSOLUTE_MEMBER_MAX - TMP_PREFIX.len();
 const ROOT_END: u64 = 1 << 33;
 
 impl<'a, D: BlockDevice> FileSystem<'a, D> {
@@ -276,6 +277,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         } else if path == TMP_MOUNT {
             Ok(Node::Tmp(TmpNode::ROOT))
         } else if let Some(name) = path.strip_prefix(TMP_PREFIX) {
+            // A partial 9P walk cannot report the failing component's errno.
+            TmpFs::check_name(name.rsplit(|&byte| byte == b'/').next().unwrap())?;
             self.temp().find(name).map(Node::Tmp)
         } else if let Some(port) = self.remote.as_deref_mut() {
             port.stat(path).map(|stat| Node::Remote(stat, None))
@@ -504,7 +507,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.change_entry(credentials, source.parent, Some(src))?;
                 self.change_entry(credentials, target.parent, target.node)?;
                 let old = old_path.strip_prefix(TMP_PREFIX).ok_or(ENOENT)?;
-                self.temp().rename(old, name, MEMBER_PATH_MAX - TMP_PREFIX.len())
+                self.temp().rename(old, name, TMP_RELATIVE_MAX)
             }
             (Node::Archive(_) | Node::Remote(..), None) if old_path == new_path => Ok(()),
             (Node::Archive(_) | Node::Remote(..), None) => Err(EROFS),
@@ -650,10 +653,12 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn directory_path<'b>(
-        &mut self, node: Node, output: &'b mut [u8; MEMBER_PATH_MAX],
+        &mut self, node: Node, output: &'b mut [u8; crate::protocol::ABSOLUTE_MEMBER_MAX],
     ) -> Result<&'b [u8], u32> {
         match node {
-            Node::Archive(file) => self.archive.directory_path(file, output),
+            Node::Archive(file) => self.archive.directory_path(
+                file, output.first_chunk_mut::<MEMBER_PATH_MAX>().unwrap(),
+            ),
             Node::Remote(_, Some(handle)) => self.remote.as_deref().ok_or(EBADF)?.directory(handle, output),
             Node::Remote(_, None) => Err(EBADF),
             Node::Tmp(node) if node.is_directory() => self.temp().directory_path(node, TMP_MOUNT, output),

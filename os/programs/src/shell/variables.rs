@@ -15,7 +15,7 @@ pub(super) fn split_assignment(word: &[u8]) -> Option<(&[u8], &[u8])> {
     valid_name(name).then(|| (name, &word[index + 1..]))
 }
 
-const BYTES: usize = 2048;
+const BYTES: usize = 4096;
 const ENTRIES: usize = 48;
 const DEFINED: u8 = 1;
 const EXPORTED: u8 = 2;

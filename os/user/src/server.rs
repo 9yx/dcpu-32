@@ -1,5 +1,5 @@
 use crate::{
-    archive::{BlockDevice, NoDisk, MEMBER_PATH_MAX},
+    archive::{BlockDevice, NoDisk},
     credentials::{Credentials, FileAccess, EXECUTE},
     descriptors::{Descriptors, FifoOpenWait, FileDescription, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE},
@@ -1122,7 +1122,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let directory = match file {
             Node::Tmp(node) => WorkingDirectory::Temporary(node),
             Node::Archive(_) | Node::Remote(..) => {
-                let mut member = [0; MEMBER_PATH_MAX];
+                let mut member = [0; ABSOLUTE_MEMBER_MAX];
                 let path = self.fs.directory_path(file, &mut member)?;
                 WorkingDirectory::at(file, AbsolutePath::from_member(path))
             }

@@ -315,17 +315,57 @@ fn check_directory_capacity() {
         rmdir(&label(suffix)).unwrap();
     }
     rmdir(b"extra").unwrap();
+}
 
-    let parent = [b'x'; 245];
-    let mut destination = [b'x'; 247];
-    destination[245..].copy_from_slice(b"/d");
-    mkdir(&parent, 0o755).unwrap();
+fn check_path_limit() {
+    use dcpu32_user::{readlink, realpath, symlink, ERANGE, PATH_MAX};
+
+    let mut path = [b'x'; PATH_MAX];
+    path[..5].copy_from_slice(b"/tmp/");
+    let parents = [260, 516, 772];
+    for end in parents {
+        mkdir(&path[..end], 0o755).unwrap();
+        path[end] = b'/';
+    }
+    let longest = &path[..PATH_MAX - 1];
+    mkdir(longest, 0o755).unwrap();
+    let dir = open(longest, O_RDONLY | O_DIRECTORY).unwrap();
+    fchdir(dir).unwrap();
+    let mut output = [0xa5; PATH_MAX];
+    assert_eq!(getcwd(&mut output[..PATH_MAX - 1]), Err(ERANGE));
+    assert_eq!(getcwd(&mut output), Ok(longest));
+    assert_eq!(output[PATH_MAX - 1], 0);
+    assert_eq!(realpath(b".", &mut output), Ok(longest));
+    assert_eq!(stat(&path), Err(ENAMETOOLONG));
+    assert_eq!(mkdir(b"overflow", 0o755), Err(ENAMETOOLONG));
+
+    symlink(longest, b"/tmp/deep-link").unwrap();
+    assert_eq!(readlink(b"/tmp/deep-link", &mut output), Ok(PATH_MAX - 1));
+    assert_eq!(&output[..PATH_MAX - 1], longest);
+    assert_eq!(realpath(b"/tmp/deep-link", &mut output), Ok(longest));
+    unlink(b"/tmp/deep-link").unwrap();
+
+    chdir(b"/tmp").unwrap();
     mkdir(b"wide", 0o755).unwrap();
     mkdir(b"wide/descendant", 0o755).unwrap();
-    assert_eq!(rename(b"wide", &destination), Err(ENAMETOOLONG));
+    assert_eq!(rename(b"wide", longest), Err(ENAMETOOLONG));
+    assert_eq!(fstat(dir), stat(longest));
     rmdir(b"wide/descendant").unwrap();
     rmdir(b"wide").unwrap();
-    rmdir(&parent).unwrap();
+
+    let mut renamed = path;
+    renamed[PATH_MAX - 2] = b'y';
+    let new = &renamed[..PATH_MAX - 1];
+    rename(longest, new).unwrap();
+    assert_eq!(stat(longest), Err(ENOENT));
+    fchdir(dir).unwrap();
+    assert_eq!(getcwd(&mut output), Ok(new));
+    chdir(b"/tmp").unwrap();
+    close(dir).unwrap();
+    rmdir(new).unwrap();
+    for end in parents.into_iter().rev() {
+        rmdir(&path[..end]).unwrap();
+    }
 }
 
 fn check_at(root: i32) {
@@ -454,7 +494,7 @@ fn check_symlinks(root: i32) {
     assert_eq!(readlinkat(base, b"empty", &mut buffer), Ok(0));
     assert_eq!(stat(b"links/empty"), Err(ENOENT));
     unlinkat(base, b"empty", 0).unwrap();
-    symlinkat(&[b'x'; 257], base, b"long").unwrap();
+    symlinkat(&[b'x'; dcpu32_user::PATH_MAX - 1], base, b"long").unwrap();
     assert_eq!(stat(b"links/long/z"), Err(ENAMETOOLONG));
     unlinkat(base, b"long", 0).unwrap();
     close(base).unwrap();
@@ -855,6 +895,7 @@ fn run() -> i32 {
     check_positioned_io();
     check_directories();
     check_directory_capacity();
+    check_path_limit();
     check_names();
     check_full_namespace();
     let fd = open_mode(b"record", O_CREAT | O_EXCL | O_RDWR, 0o640).unwrap();

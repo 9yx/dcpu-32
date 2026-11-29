@@ -99,6 +99,7 @@ impl<'a> TmpFs<'a> {
         if !parent.is_directory() {
             return Err(ENOTDIR);
         }
+        Self::check_name(name)?;
         if name == b".." {
             return if parent == TmpNode::ROOT {
                 Ok(parent)
@@ -139,7 +140,7 @@ impl<'a> TmpFs<'a> {
         self.entries.iter().find(|entry| entry.len != 0 && entry.node == directory).ok_or(ENOENT)
     }
 
-    fn check_name(name: &[u8]) -> Result<(), u32> {
+    pub(crate) fn check_name(name: &[u8]) -> Result<(), u32> {
         if name.is_empty() || name.len() > NAME_BYTES {
             Err(crate::ENAMETOOLONG)
         } else {

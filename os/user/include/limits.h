@@ -28,7 +28,8 @@
 #define MB_LEN_MAX 1
 
 #define _POSIX_PATH_MAX 256
-#define PATH_MAX 258
+#define _XOPEN_PATH_MAX 1024
+#define PATH_MAX 1024
 #define SSIZE_MAX __PTRDIFF_MAX__
 
 #endif

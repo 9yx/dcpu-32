@@ -148,8 +148,10 @@ const _: () = assert!(dcpu32_os_abi::EXEC_ARG_MAX <= dcpu32_os_abi::IO_BUFFER_MA
 pub(crate) const AT_PATH_HEADER: usize = 8;
 pub(crate) const AT_PAIR_HEADER: usize = 12;
 pub(crate) const INLINE: usize = 8;
-// A full ustar member path (256 bytes), a leading slash and a final NUL.
-pub(crate) const PATH_MAX: usize = 258;
+// Maximum guest pathname, including the final NUL. The ustar format has its own limits.
+pub(crate) const PATH_MAX: usize = 1024;
+pub(crate) const ABSOLUTE_MEMBER_MAX: usize = PATH_MAX - 2;
+const _: () = assert!(AT_PAIR_HEADER + 2 * (PATH_MAX - 1) <= dcpu32_os_abi::IO_BUFFER_MAX);
 // A complete regular-file chunk may be followed by another request. Terminal
 // reads preserve the user's short-read boundary even when the chunk is full.
 pub(crate) const READ_REGULAR: u32 = 1 << 31;
