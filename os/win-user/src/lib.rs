@@ -2,13 +2,38 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod accelerators;
+mod button;
+mod caret;
+mod edit;
+mod menu_bar;
+mod menu_popup;
+mod menus;
 mod messages;
 mod paint;
+pub mod rects;
+pub mod resources;
+mod static_control;
+mod system_menu;
+mod text_layout;
 mod windows;
 
+pub use accelerators::{load_accelerators, AcceleratorTable, KeyModifiers};
+pub use button::{
+    ButtonKind, ButtonSpec, BM_GETCHECK, BM_GETSTATE, BM_SETCHECK, BM_SETSTATE, BN_CLICKED,
+};
+pub use caret::CaretShape;
 pub use dcpu32_gdi::{Point, Rect};
+pub use edit::{
+    EditSpec, EM_GETMODIFY, EM_GETSEL, EM_LIMITTEXT, EM_SETMODIFY, EM_SETSEL, EN_CHANGE,
+    EN_ERRSPACE, EN_KILLFOCUS, EN_SETFOCUS, MAX_EDIT_BYTES,
+};
+pub use menus::{MenuAvailability, MenuChange, MenuHandle, MenuItem, MenuItemKind, MenuSelector};
 pub use messages::*;
 pub use paint::Paint;
+pub use static_control::{StaticColor, StaticKind, StaticSpec};
+pub use system_menu::{SC_CLOSE, SC_ICON, SC_MOUSEMENU, SC_MOVE, SC_SIZE, SC_ZOOM};
+pub use text_layout::{draw_text, TextAlignment, TextFormat, TextVertical};
 pub use windows::{Class, WindowSpec};
 
 use dcpu32_gdi::Region;
@@ -19,6 +44,7 @@ pub const MAX_MESSAGE_QUEUE: usize = 64;
 pub const MAX_TITLE_BYTES: usize = 96;
 const MAX_CLASS_NAME_BYTES: usize = 32;
 const MAX_TIMERS: usize = 16;
+const GRAY_PATTERN: [u8; 8] = [0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
@@ -36,12 +62,19 @@ impl WindowHandle {
 #[repr(transparent)]
 pub struct ClassHandle(u32);
 
+impl ClassHandle {
+    pub const EDIT: Self = Self(u32::MAX);
+    pub const BUTTON: Self = Self(u32::MAX - 1);
+    pub const STATIC: Self = Self(u32::MAX - 2);
+}
+
 pub type WindowProc = fn(&mut User, Message) -> i32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidWindow,
     InvalidClass,
+    InvalidMenu,
     InvalidParameter,
     NameInUse,
     Capacity,
@@ -61,7 +94,10 @@ struct Name<const N: usize> {
 }
 
 impl<const N: usize> Name<N> {
-    const EMPTY: Self = Self { bytes: [0; N], len: 0 };
+    const EMPTY: Self = Self {
+        bytes: [0; N],
+        len: 0,
+    };
 
     fn new(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() > N || bytes.contains(&0) {
@@ -71,6 +107,16 @@ impl<const N: usize> Name<N> {
         name.bytes[..bytes.len()].copy_from_slice(bytes);
         name.len = bytes.len();
         Ok(name)
+    }
+
+    const fn literal(bytes: &[u8]) -> Self {
+        assert!(bytes.len() <= N);
+        let mut name = Self::EMPTY;
+        while name.len < bytes.len() {
+            name.bytes[name.len] = bytes[name.len];
+            name.len += 1;
+        }
+        name
     }
 
     fn as_bytes(&self) -> &[u8] {
@@ -90,6 +136,13 @@ struct Window {
     enabled: bool,
     destroying: bool,
     data: u32,
+    menu: Option<MenuHandle>,
+    system_menu_enabled: bool,
+    system_menu: Option<MenuHandle>,
+    menu_dirty: bool,
+    edit: Option<edit::Edit>,
+    button: Option<button::Button>,
+    static_kind: Option<StaticKind>,
 }
 
 /// A desktop and message queue owned by one application. Device access is a
@@ -98,6 +151,9 @@ pub struct User {
     windows: [Option<Window>; MAX_WINDOWS],
     order: [Option<WindowHandle>; MAX_WINDOWS],
     classes: [Option<(Name<MAX_CLASS_NAME_BYTES>, Class)>; MAX_CLASSES],
+    menus: menus::Menus,
+    menu_popup: Option<menu_popup::Popup>,
+    caret: caret::Caret,
     next_handle: u32,
     queue: [Option<Message>; MAX_MESSAGE_QUEUE],
     queue_len: usize,
@@ -127,11 +183,21 @@ impl User {
             enabled: true,
             destroying: false,
             data: 0,
+            menu: None,
+            system_menu_enabled: false,
+            system_menu: None,
+            menu_dirty: false,
+            edit: None,
+            button: None,
+            static_kind: None,
         });
         Self {
             windows,
             order: [None; MAX_WINDOWS],
             classes: [None; MAX_CLASSES],
+            menus: menus::Menus::new(),
+            menu_popup: None,
+            caret: caret::Caret::new(),
             next_handle: 2,
             queue: [None; MAX_MESSAGE_QUEUE],
             queue_len: 0,

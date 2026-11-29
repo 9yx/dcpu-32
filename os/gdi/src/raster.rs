@@ -1,4 +1,4 @@
-use crate::context::{Size, State, Target};
+use crate::context::{Brush, Size, State, Target};
 use crate::metafile::{BlitBitmap, BlitRecord, Command as MetafileCommand, PathData};
 use crate::surface::{DrawPixels, RasterColors};
 use crate::{
@@ -317,7 +317,34 @@ impl Gdi<'_> {
         {
             return Ok(());
         }
-        self.blit(dc, rect, None, rop, &mut [])
+        self.blit(dc, rect, None, None, rop, &mut [])
+    }
+
+    /// Apply an 8×8 device-space pattern of black and white pixels, using
+    /// eight MSB-first rows. This immediate operation leaves the DC's brush
+    /// selection in place.
+    pub fn pattern_mask_blt(
+        &mut self,
+        dc: DcHandle,
+        rect: Rect,
+        rows: [u8; 8],
+        rop: Rop3,
+    ) -> Result<(), Error> {
+        if rop.uses_source() {
+            return Err(Error::InvalidParameter);
+        }
+        let brush = Brush::Pattern {
+            pixels: core::array::from_fn(|index| {
+                if rows[index / 8] & (0x80 >> (index % 8)) != 0 {
+                    ColorRef::WHITE.raw()
+                } else {
+                    ColorRef::BLACK.raw()
+                }
+            }),
+            monochrome: false,
+            alignment: Brush::UNREALIZED,
+        };
+        self.blit(dc, rect, None, Some(brush), rop, &mut [])
     }
 
     pub fn bit_blt(
@@ -379,6 +406,7 @@ impl Gdi<'_> {
             destination,
             destination_rect,
             Some(BlitInput::Context(source, source_rect)),
+            None,
             rop,
             scratch,
         )
@@ -419,7 +447,14 @@ impl Gdi<'_> {
         bitmap: BlitBitmap<'_>,
         rop: Rop3,
     ) -> Result<(), Error> {
-        self.blit(dc, rect, Some(BlitInput::Embedded(bitmap)), rop, &mut [])
+        self.blit(
+            dc,
+            rect,
+            Some(BlitInput::Embedded(bitmap)),
+            None,
+            rop,
+            &mut [],
+        )
     }
 
     fn blit(
@@ -427,6 +462,7 @@ impl Gdi<'_> {
         dc: DcHandle,
         rect: Rect,
         input: Option<BlitInput<'_>>,
+        pattern: Option<Brush>,
         rop: Rop3,
         scratch: &mut [u32],
     ) -> Result<(), Error> {
@@ -440,7 +476,10 @@ impl Gdi<'_> {
         if draw.is_empty() {
             return Ok(());
         }
-        let brush = self.brush(state.brush)?;
+        let brush = match pattern {
+            Some(brush) => brush,
+            None => self.brush(state.brush)?,
+        };
         let (mut reverse_x, mut reverse_y) = (false, false);
         let copy = if rop.uses_source() {
             Some(match input.ok_or(Error::InvalidParameter)? {

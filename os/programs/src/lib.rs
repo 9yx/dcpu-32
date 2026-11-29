@@ -2,7 +2,6 @@
 
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod accounts;
-
 pub mod calendar;
 pub mod calendar_format;
 pub mod count;
@@ -18,6 +17,8 @@ pub mod test_command;
 
 #[cfg(target_arch = "dcpu32")]
 pub mod gdi_files;
+#[cfg(target_arch = "dcpu32")]
+pub mod user_files;
 #[cfg(target_arch = "dcpu32")]
 pub mod gdi_spool;
 #[cfg(target_arch = "dcpu32")]

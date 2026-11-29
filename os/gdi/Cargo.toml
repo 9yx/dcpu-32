@@ -6,3 +6,6 @@ license = "MIT"
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+dcpu32-ne-resources = { path = "../ne-resources" }

@@ -8,6 +8,8 @@ mod driver_callback;
 
 pub use driver_callback::DeviceFont;
 
+use dcpu32_ne_resources::{ResourceGroup, ResourceId, Resources};
+
 use crate::Error;
 
 /// Validate every strike in an NE module before publishing it to other processes.
@@ -41,9 +43,7 @@ impl SessionFont<'_> {
 }
 
 const FNT_HEADER: usize = 117;
-const RESOURCE_HEADER: usize = 8;
-const RESOURCE_RECORD: usize = 12;
-const RT_FONT: u16 = 0x8008;
+const RT_FONT: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FontError {
@@ -263,97 +263,26 @@ pub struct FontResource<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Fon<'a> {
-    file: &'a [u8],
-    records: &'a [u8],
-    unit: usize,
+    fonts: ResourceGroup<'a>,
 }
 
 impl<'a> Fon<'a> {
     pub fn parse(file: &'a [u8]) -> Result<Self, FontError> {
-        if file.get(..2) != Some(b"MZ") || file.len() < 0x40 {
-            return Err(FontError::InvalidFormat);
+        let fonts = Resources::parse(file)
+            .and_then(|resources| resources.group(ResourceId::Number(RT_FONT)))
+            .map_err(|_| FontError::InvalidFormat)?;
+        for font in fonts.iter() {
+            font.data().map_err(|_| FontError::InvalidFormat)?;
         }
-        let ne_offset = dword(file, 0x3c) as usize;
-        let ne = file.get(ne_offset..).ok_or(FontError::InvalidFormat)?;
-        if ne.get(..2) != Some(b"NE") || ne.len() < 0x28 || ne_offset < 0x40 {
-            return Err(FontError::InvalidFormat);
-        }
-        let start = usize::from(word(ne, 0x24));
-        let end = usize::from(word(ne, 0x26));
-        if start == end {
-            return Ok(Self {
-                file,
-                records: &[],
-                unit: 1,
-            });
-        }
-        let table = ne.get(start..end).ok_or(FontError::InvalidFormat)?;
-        if start < 0x28 || table.len() < 4 {
-            return Err(FontError::InvalidFormat);
-        }
-        let shift = u32::from(word(table, 0));
-        if shift >= 32 {
-            return Err(FontError::InvalidFormat);
-        }
-        let unit = 1usize << shift;
-        let mut remaining = &table[2..];
-        let mut font_records = None;
-        loop {
-            if remaining.len() < 2 {
-                return Err(FontError::InvalidFormat);
-            }
-            let kind = word(remaining, 0);
-            if kind == 0 {
-                break;
-            }
-            if remaining.len() < RESOURCE_HEADER {
-                return Err(FontError::InvalidFormat);
-            }
-            let count = usize::from(word(remaining, 2));
-            let (records, rest) = remaining[RESOURCE_HEADER..]
-                .split_at_checked(count * RESOURCE_RECORD)
-                .ok_or(FontError::InvalidFormat)?;
-            if kind == RT_FONT {
-                if font_records.replace(records).is_some() {
-                    return Err(FontError::InvalidFormat);
-                }
-                for record in records.chunks_exact(RESOURCE_RECORD) {
-                    let offset = usize::from(word(record, 0))
-                        .checked_mul(unit)
-                        .ok_or(FontError::InvalidFormat)?;
-                    let length = usize::from(word(record, 2))
-                        .checked_mul(unit)
-                        .ok_or(FontError::InvalidFormat)?;
-                    let end = offset.checked_add(length).ok_or(FontError::InvalidFormat)?;
-                    if end > file.len() {
-                        return Err(FontError::InvalidFormat);
-                    }
-                }
-            }
-            remaining = rest;
-        }
-        Ok(Self {
-            file,
-            records: font_records.unwrap_or(&[]),
-            unit,
-        })
+        Ok(Self { fonts })
     }
 
     pub fn fonts(&self) -> impl ExactSizeIterator<Item = FontResource<'a>> + 'a {
-        let file = self.file;
-        let unit = self.unit;
-        self.records
-            .chunks_exact(RESOURCE_RECORD)
-            .map(move |record| {
-                // Font resource extents were checked when parsing the table.
-                let offset = usize::from(word(record, 0)) * unit;
-                let length = usize::from(word(record, 2)) * unit;
-                let id = word(record, 6);
-                FontResource {
-                    id: (id & 0x8000 != 0).then_some(u32::from(id & 0x7fff)),
-                    data: &file[offset..offset + length],
-                }
-            })
+        self.fonts.iter().map(|font| FontResource {
+            id: font.number(),
+            // The module is immutable and every font extent was checked in parse.
+            data: font.data().unwrap(),
+        })
     }
 
     pub fn font(&self, id: u32) -> Option<FontResource<'a>> {
@@ -866,7 +795,7 @@ mod tests {
         put_word(&mut fon, 0x64, 0x40);
         put_word(&mut fon, 0x66, 0x64);
         put_word(&mut fon, 128, 4);
-        put_word(&mut fon, 130, RT_FONT);
+        put_word(&mut fon, 130, 0x8000 | RT_FONT as u16);
         put_word(&mut fon, 132, 2);
         put_word(&mut fon, 138, 13);
         put_word(&mut fon, 140, 9);

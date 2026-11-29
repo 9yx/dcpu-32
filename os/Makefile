@@ -9,7 +9,7 @@ GUEST = RUSTC="$(GUEST_RUSTC)" LLVM_CONFIG="$(LLVM_CONFIG)" cargo
 FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
 
-.PHONY: image run check shell-image shell shell-9p exfat-image exfat-check graphics graphics-check bench-wc c-runtime
+.PHONY: image run check shell-image shell shell-9p exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
 image:
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bins
 	$(GUEST) build $(FLAGS) -p dcpu32-programs --bins
@@ -63,6 +63,16 @@ graphics: shell-image $(OUT)/graphics.bin
 
 graphics-check: shell-image $(OUT)/graphics.bin
 	DCPU32_GRAPHICS_IMAGE="$(OUT)/graphics.bin" DCPU32_GRAPHICS_ARCHIVE="$(OUT)/shell.ustar" DCPU32_GRAPHICS_RAM_MIB=$(GRAPHICS_RAM_MIB) cargo test --locked --target-dir "$(OUT)" -p os-image --test graphics -- --ignored
+
+$(OUT)/user-window.bin: image
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/user-demo" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
+
+user-window: shell-image $(OUT)/user-window.bin
+	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32 --features sdl3
+	"$(EMU)" run "$(OUT)/user-window.bin" 18446744073709551615 --ram-mib $(GRAPHICS_RAM_MIB) --hgc --console --disk-ro "$(OUT)/shell.ustar"
+
+user-window-check: shell-image $(OUT)/user-window.bin
+	DCPU32_USER_WINDOW_IMAGE="$(OUT)/user-window.bin" DCPU32_GRAPHICS_ARCHIVE="$(OUT)/shell.ustar" DCPU32_GRAPHICS_RAM_MIB=$(GRAPHICS_RAM_MIB) cargo test --locked --release --target-dir "$(OUT)" -p os-image --test user_window -- --ignored
 
 $(OUT)/programs.bin: image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/programs-probe" "$(BINS)/posix-server" "$@"

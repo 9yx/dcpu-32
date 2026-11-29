@@ -6,3 +6,4 @@ license = "MIT"
 
 [dependencies]
 dcpu32-gdi = { path = "../gdi" }
+dcpu32-ne-resources = { path = "../ne-resources" }

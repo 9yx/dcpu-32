@@ -306,6 +306,15 @@ impl Gdi<'_> {
         self.set_visible(dc, region)
     }
 
+    /// Set visibility from a region that outside callers own in memory.
+    pub fn select_vis_region(
+        &mut self,
+        dc: DcHandle,
+        region: Option<&Region>,
+    ) -> Result<RegionKind, Error> {
+        self.set_visible(dc, region.copied())
+    }
+
     pub fn intersect_vis_rect(&mut self, dc: DcHandle, rect: Rect) -> Result<RegionKind, Error> {
         self.change_vis_rect(dc, rect, CombineMode::And)
     }

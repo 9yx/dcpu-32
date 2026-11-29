@@ -1,9 +1,11 @@
 use dcpu32_gdi::Region;
 
 use crate::{
-    ClassHandle, Error, Message, Name, Point, Rect, User, Window, WindowHandle, WindowProc,
-    WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ENABLE, WM_KILLFOCUS, WM_MOVE, WM_PAINT,
-    WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE,
+    ButtonKind, ButtonSpec, ClassHandle, EditSpec, Error, Message, Name, Point, Rect, StaticKind,
+    StaticSpec, TextAlignment, User, Window, WindowHandle, WindowProc, MAX_WINDOWS, SC_CLOSE,
+    SC_MOUSEMENU, WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ENABLE, WM_GETTEXTLENGTH,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOVE, WM_PAINT, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE,
+    WM_SYSCOMMAND,
 };
 
 #[derive(Clone, Copy)]
@@ -21,8 +23,20 @@ pub struct WindowSpec<'a> {
     pub visible: bool,
 }
 
+const BUILTIN_CLASSES: [(ClassHandle, &(Name<{ crate::MAX_CLASS_NAME_BYTES }>, Class)); 3] = [
+    (ClassHandle::EDIT, &crate::edit::EDIT_CLASS),
+    (ClassHandle::BUTTON, &crate::button::BUTTON_CLASS),
+    (ClassHandle::STATIC, &crate::static_control::STATIC_CLASS),
+];
+
 impl User {
-    fn class(&self, class: ClassHandle) -> Result<&(Name<{ crate::MAX_CLASS_NAME_BYTES }>, Class), Error> {
+    fn class(
+        &self,
+        class: ClassHandle,
+    ) -> Result<&(Name<{ crate::MAX_CLASS_NAME_BYTES }>, Class), Error> {
+        if let Some((_, entry)) = BUILTIN_CLASSES.iter().find(|(handle, _)| *handle == class) {
+            return Ok(entry);
+        }
         self.classes
             .get(class.0 as usize - 1)
             .and_then(Option::as_ref)
@@ -37,16 +51,28 @@ impl User {
             return Err(Error::NameInUse);
         }
         let name = Name::new(name)?;
-        let index = self.classes.iter().position(Option::is_none).ok_or(Error::Capacity)?;
+        let index = self
+            .classes
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::Capacity)?;
         self.classes[index] = Some((name, class));
         Ok(ClassHandle(index as u32 + 1))
     }
 
     pub fn find_class(&self, name: &[u8]) -> Option<ClassHandle> {
+        if let Some((handle, _)) = BUILTIN_CLASSES
+            .iter()
+            .find(|(_, (stored, _))| stored.as_bytes().eq_ignore_ascii_case(name))
+        {
+            return Some(*handle);
+        }
         self.classes
             .iter()
             .position(|entry| {
-                entry.as_ref().is_some_and(|(stored, _)| stored.as_bytes().eq_ignore_ascii_case(name))
+                entry
+                    .as_ref()
+                    .is_some_and(|(stored, _)| stored.as_bytes().eq_ignore_ascii_case(name))
             })
             .map(|index| ClassHandle(index as u32 + 1))
     }
@@ -54,37 +80,44 @@ impl User {
     pub fn get_class_name(&self, window: WindowHandle) -> Result<&[u8], Error> {
         match self.window(window)?.class {
             Some(class) => Ok(self.class(class)?.0.as_bytes()),
-            None => Ok(b"Desktop"),
+            None if window == WindowHandle::DESKTOP => Ok(b"Desktop"),
+            None => Ok(b"Menu"),
         }
     }
 
     pub fn create_window(&mut self, spec: WindowSpec<'_>) -> Result<WindowHandle, Error> {
+        if spec.class == ClassHandle::EDIT {
+            return self.create_edit(EditSpec {
+                parent: spec.parent.ok_or(Error::InvalidWindow)?,
+                rect: spec.rect,
+                text: spec.title,
+                visible: spec.visible,
+                id: 0,
+            });
+        }
+        if spec.class == ClassHandle::BUTTON {
+            return self.create_button(ButtonSpec {
+                parent: spec.parent.ok_or(Error::InvalidWindow)?,
+                rect: spec.rect,
+                text: spec.title,
+                visible: spec.visible,
+                id: 0,
+                kind: ButtonKind::Push,
+            });
+        }
+        if spec.class == ClassHandle::STATIC {
+            return self.create_static(StaticSpec {
+                parent: spec.parent.ok_or(Error::InvalidWindow)?,
+                rect: spec.rect,
+                text: spec.title,
+                visible: spec.visible,
+                kind: StaticKind::Text(TextAlignment::Left),
+            });
+        }
         let procedure = self.class(spec.class)?.1.procedure;
         let title = Name::new(spec.title)?;
         let parent = spec.parent.unwrap_or(WindowHandle::DESKTOP);
-        if self.window(parent)?.destroying {
-            return Err(Error::InvalidWindow);
-        }
-        check_rect(spec.rect)?;
-        translate_rect(spec.rect, origin(self.get_window_rect(parent)?))?;
-        let slot = self.windows.iter().position(Option::is_none).ok_or(Error::Capacity)?;
-        let handle = WindowHandle(self.next_handle);
-        self.next_handle = self.next_handle.checked_add(1).ok_or(Error::Capacity)?;
-        self.windows[slot] = Some(Window {
-            handle,
-            class: Some(spec.class),
-            parent,
-            rect: spec.rect,
-            title,
-            damage: Region::EMPTY,
-            erase: false,
-            visible: false,
-            enabled: true,
-            destroying: false,
-            data: 0,
-        });
-        // Every occupied entry in the ordering has a live non-desktop window.
-        *self.order.iter_mut().find(|entry| entry.is_none()).unwrap() = Some(handle);
+        let handle = self.insert_window(Some(spec.class), parent, spec.rect, title)?;
         let created = procedure(self, Message::window(handle, WM_CREATE, 0, 0));
         self.window(handle)?;
         if created == -1 {
@@ -98,24 +131,87 @@ impl User {
         Ok(handle)
     }
 
+    pub(crate) fn insert_window(
+        &mut self,
+        class: Option<ClassHandle>,
+        parent: WindowHandle,
+        rect: Rect,
+        title: Name<{ crate::MAX_TITLE_BYTES }>,
+    ) -> Result<WindowHandle, Error> {
+        let parent_window = self.window(parent)?;
+        if parent_window.destroying || parent_window.static_kind.is_some() {
+            return Err(Error::InvalidWindow);
+        }
+        check_rect(rect)?;
+        let offset = origin(self.client_screen_rect(parent)?);
+        translate_rect(rect, i64::from(offset.x), i64::from(offset.y))?;
+        let slot = self
+            .windows
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::Capacity)?;
+        let handle = WindowHandle(self.next_handle);
+        self.next_handle = self.next_handle.checked_add(1).ok_or(Error::Capacity)?;
+        self.windows[slot] = Some(Window {
+            handle,
+            class,
+            parent,
+            rect,
+            title,
+            damage: Region::EMPTY,
+            erase: false,
+            visible: false,
+            enabled: true,
+            destroying: false,
+            data: 0,
+            menu: None,
+            system_menu_enabled: false,
+            system_menu: None,
+            menu_dirty: false,
+            edit: None,
+            button: None,
+            static_kind: None,
+        });
+        // Every occupied entry in the ordering has a live non-desktop window.
+        let end = self.order.iter().position(Option::is_none).unwrap();
+        let index = end - usize::from(self.menu_popup.is_some());
+        self.order.copy_within(index..end, index + 1);
+        self.order[index] = Some(handle);
+        Ok(handle)
+    }
+
     pub fn destroy_window(&mut self, handle: WindowHandle) -> Result<(), Error> {
         if handle == WindowHandle::DESKTOP || self.window(handle)?.destroying {
             return Err(Error::InvalidWindow);
         }
         self.window_mut(handle)?.destroying = true;
+        self.release_window_caret(handle);
+        if self.menu_popup.is_some_and(|popup| popup.window == handle) {
+            self.menu_popup = None;
+        }
         self.release_unavailable_input();
         self.notify(handle, WM_DESTROY, 0);
         let order = self.order;
         for child in order.into_iter().flatten().rev() {
-            if self.window(child).is_ok_and(|window| window.parent == handle && !window.destroying) {
+            if self
+                .window(child)
+                .is_ok_and(|window| window.parent == handle && !window.destroying)
+            {
                 self.destroy_window(child)?;
             }
         }
-        let slot = self.windows.iter_mut().find(|entry| {
-            entry.as_ref().is_some_and(|window| window.handle == handle)
-        }).unwrap();
+        self.destroy_window_menu(handle)?;
+        let slot = self
+            .windows
+            .iter_mut()
+            .find(|entry| entry.as_ref().is_some_and(|window| window.handle == handle))
+            .unwrap();
         *slot = None;
-        let index = self.order.iter().position(|entry| *entry == Some(handle)).unwrap();
+        let index = self
+            .order
+            .iter()
+            .position(|entry| *entry == Some(handle))
+            .unwrap();
         self.order.copy_within(index + 1.., index);
         self.order[MAX_WINDOWS - 1] = None;
         self.discard_window_messages(handle);
@@ -134,13 +230,24 @@ impl User {
 
     pub fn is_child(&self, parent: WindowHandle, mut child: WindowHandle) -> bool {
         while child != WindowHandle::DESKTOP {
-            let Ok(window) = self.window(child) else { return false };
+            let Ok(window) = self.window(child) else {
+                return false;
+            };
             child = window.parent;
             if child == parent {
                 return true;
             }
         }
         false
+    }
+
+    pub(crate) fn validate_child_geometry(&self, parent: WindowHandle) -> Result<(), Error> {
+        for window in self.windows.iter().flatten() {
+            if self.is_child(parent, window.handle) {
+                self.get_window_rect(window.handle)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn get_window_rect(&self, handle: WindowHandle) -> Result<Rect, Error> {
@@ -157,26 +264,38 @@ impl User {
             _ => window.rect,
         };
         let window = self.window(handle)?;
-        let mut rect = position(window);
+        let rect = position(window);
+        let (mut x, mut y) = (0i64, 0i64);
         while handle != WindowHandle::DESKTOP {
             handle = self.window(handle)?.parent;
-            rect = translate_rect(rect, origin(position(self.window(handle)?)))?;
+            let parent = self.window(handle)?;
+            let parent_rect = position(parent);
+            x += i64::from(parent_rect.left);
+            y += i64::from(parent_rect.top) + i64::from(parent.menu_bar_height_at(parent_rect));
         }
-        Ok(rect)
+        translate_rect(rect, x, y)
     }
 
     pub fn get_client_rect(&self, handle: WindowHandle) -> Result<Rect, Error> {
-        Ok(client_rect(self.window(handle)?.rect))
+        Ok(self.window(handle)?.client_rect())
+    }
+
+    pub(crate) fn client_screen_rect(&self, handle: WindowHandle) -> Result<Rect, Error> {
+        let mut bounds = self.get_window_rect(handle)?;
+        let window = self.window(handle)?;
+        bounds.top += window.menu_bar_height_at(window.rect);
+        Ok(bounds)
     }
 
     pub fn client_to_screen(&self, handle: WindowHandle, point: Point) -> Result<Point, Error> {
-        let offset = origin(self.get_window_rect(handle)?);
+        let offset = origin(self.client_screen_rect(handle)?);
         Ok(Point::new(add(point.x, offset.x)?, add(point.y, offset.y)?))
     }
 
     pub fn screen_to_client(&self, handle: WindowHandle, point: Point) -> Result<Point, Error> {
-        let offset = origin(self.get_window_rect(handle)?);
-        let sub = |value: i32, offset: i32| value.checked_sub(offset).ok_or(Error::InvalidParameter);
+        let offset = origin(self.client_screen_rect(handle)?);
+        let sub =
+            |value: i32, offset: i32| value.checked_sub(offset).ok_or(Error::InvalidParameter);
         Ok(Point::new(sub(point.x, offset.x)?, sub(point.y, offset.y)?))
     }
 
@@ -189,15 +308,19 @@ impl User {
             }
         }
         let window = self.window_mut(handle)?;
+        let previous_client = window.client_rect();
         let previous = core::mem::replace(&mut window.rect, rect);
+        let client = window.client_rect();
         if previous != rect {
+            if self.menu_popup.is_some_and(|popup| popup.owner == handle) {
+                self.end_menu();
+            }
             self.invalidate_desktop();
             if origin(previous) != origin(rect) {
                 self.notify_point(handle, WM_MOVE, origin(rect));
             }
-            if client_rect(previous) != client_rect(rect) {
-                let rect = client_rect(rect);
-                self.notify_point(handle, WM_SIZE, Point::new(rect.right, rect.bottom));
+            if previous_client != client {
+                self.notify_point(handle, WM_SIZE, Point::new(client.right, client.bottom));
             }
         }
         Ok(())
@@ -250,17 +373,28 @@ impl User {
 
     pub fn bring_window_to_top(&mut self, handle: WindowHandle) -> Result<(), Error> {
         self.check_application_window(handle)?;
-        let index = self.order.iter().position(|item| *item == Some(handle)).unwrap();
-        let end = self.order.iter().position(Option::is_none).unwrap();
+        let index = self
+            .order
+            .iter()
+            .position(|item| *item == Some(handle))
+            .unwrap();
+        let mut end = self.order.iter().position(Option::is_none).unwrap();
+        if self.menu_popup.is_some_and(|popup| popup.window != handle) {
+            end -= 1;
+        }
         self.order.copy_within(index + 1..end, index);
         self.order[end - 1] = Some(handle);
         self.invalidate_desktop();
         Ok(())
     }
 
-    pub fn children(&self, parent: WindowHandle) -> impl DoubleEndedIterator<Item = WindowHandle> + '_ {
+    pub fn children(
+        &self,
+        parent: WindowHandle,
+    ) -> impl DoubleEndedIterator<Item = WindowHandle> + '_ {
         self.order.iter().copied().flatten().filter(move |&child| {
-            self.window(child).is_ok_and(|window| window.parent == parent)
+            self.window(child)
+                .is_ok_and(|window| window.parent == parent)
         })
     }
 
@@ -270,9 +404,16 @@ impl User {
             return None;
         }
         loop {
+            if !self.client_screen_rect(parent).ok()?.contains(point) {
+                return Some(parent);
+            }
             let child = self.children(parent).rev().find(|&child| {
-                self.is_window_visible(child)
-                    && self.get_window_rect(child).is_ok_and(|rect| rect.contains(point))
+                self.window(child)
+                    .is_ok_and(|window| window.static_kind.is_none())
+                    && self.is_window_visible(child)
+                    && self
+                        .get_window_rect(child)
+                        .is_ok_and(|rect| rect.contains(point))
             });
             match child {
                 Some(child) => parent = child,
@@ -282,12 +423,23 @@ impl User {
     }
 
     pub fn get_window_text(&self, handle: WindowHandle) -> Result<&[u8], Error> {
-        Ok(self.window(handle)?.title.as_bytes())
+        let window = self.window(handle)?;
+        Ok(window
+            .edit
+            .as_ref()
+            .map_or_else(|| window.title.as_bytes(), |edit| edit.text.as_bytes()))
     }
 
     pub fn set_window_text(&mut self, handle: WindowHandle, title: &[u8]) -> Result<(), Error> {
+        if self.window(handle)?.edit.is_some() {
+            return self.set_edit_text(handle, title);
+        }
         self.window_mut(handle)?.title = Name::new(title)?;
         self.invalidate_rect(handle, None, true)
+    }
+
+    pub fn get_window_text_length(&self, handle: WindowHandle) -> Result<u32, Error> {
+        Ok(self.get_window_text(handle)?.len() as u32)
     }
 
     pub fn window_data(&self, handle: WindowHandle) -> Result<u32, Error> {
@@ -295,14 +447,20 @@ impl User {
     }
 
     pub fn set_window_data(&mut self, handle: WindowHandle, value: u32) -> Result<u32, Error> {
-        Ok(core::mem::replace(&mut self.window_mut(handle)?.data, value))
+        Ok(core::mem::replace(
+            &mut self.window_mut(handle)?.data,
+            value,
+        ))
     }
 
     pub fn get_focus(&self) -> Option<WindowHandle> {
         self.focus
     }
 
-    pub fn set_focus(&mut self, handle: Option<WindowHandle>) -> Result<Option<WindowHandle>, Error> {
+    pub fn set_focus(
+        &mut self,
+        handle: Option<WindowHandle>,
+    ) -> Result<Option<WindowHandle>, Error> {
         self.check_input_target(handle)?;
         let previous = core::mem::replace(&mut self.focus, handle);
         if previous != handle {
@@ -348,17 +506,30 @@ impl User {
 
     pub fn set_capture(&mut self, handle: WindowHandle) -> Result<Option<WindowHandle>, Error> {
         self.check_input_target(Some(handle))?;
-        Ok(self.capture.replace(handle))
+        let previous = self.capture.replace(handle);
+        if let Some(previous) = previous.filter(|previous| *previous != handle) {
+            self.button_capture_lost(previous);
+        }
+        self.cancel_unavailable_menu();
+        Ok(previous)
     }
 
     pub fn release_capture(&mut self) -> Option<WindowHandle> {
-        self.capture.take()
+        let previous = self.capture.take();
+        if let Some(previous) = previous {
+            self.button_capture_lost(previous);
+        }
+        self.cancel_unavailable_menu();
+        previous
     }
 
     fn check_input_target(&self, handle: Option<WindowHandle>) -> Result<(), Error> {
         if let Some(handle) = handle {
             self.check_application_window(handle)?;
-            if !self.is_window_visible(handle) || !self.is_window_enabled(handle) {
+            if self.window(handle)?.static_kind.is_some()
+                || !self.is_window_visible(handle)
+                || !self.is_window_enabled(handle)
+            {
                 return Err(Error::InvalidWindow);
             }
         }
@@ -366,11 +537,12 @@ impl User {
     }
 
     fn release_unavailable_input(&mut self) {
+        self.cancel_unavailable_menu();
         if self.check_input_target(self.focus).is_err() {
             let _ = self.set_focus(None);
         }
         if self.check_input_target(self.capture).is_err() {
-            self.capture = None;
+            self.release_capture();
         }
         if self.check_input_target(self.active).is_err() {
             let _ = self.set_active_window(None);
@@ -385,7 +557,14 @@ impl User {
     }
 
     pub fn dispatch_message(&mut self, message: Message) -> Result<i32, Error> {
-        let Some(handle) = message.window else { return Ok(0) };
+        let Some(handle) = message.window else {
+            return Ok(0);
+        };
+        if self.menu_popup.is_some_and(|popup| popup.window == handle)
+            && self.dispatch_menu_popup(message)?
+        {
+            return Ok(0);
+        }
         match self.window(handle)?.class {
             Some(class) => Ok((self.class(class)?.1.procedure)(self, message)),
             None => Ok(self.def_window_proc(message)),
@@ -395,8 +574,32 @@ impl User {
     pub fn def_window_proc(&mut self, message: Message) -> i32 {
         if let Some(handle) = message.window {
             match message.id {
-                WM_CLOSE => { let _ = self.destroy_window(handle); }
-                WM_PAINT => { let _ = self.validate_rect(handle, None); }
+                WM_GETTEXTLENGTH => return self.get_window_text_length(handle).unwrap_or(0) as i32,
+                WM_CLOSE => {
+                    let _ = self.destroy_window(handle);
+                }
+                WM_PAINT => {
+                    let _ = self.validate_rect(handle, None);
+                    if let Ok(window) = self.window_mut(handle) {
+                        window.menu_dirty = false;
+                    }
+                }
+                WM_LBUTTONDOWN => {
+                    if self.system_menu_at(handle, message.screen_point) {
+                        let _ = self.send_message(handle, WM_SYSCOMMAND, SC_MOUSEMENU, 0);
+                    } else {
+                        let _ = self.activate_menu_bar_at(handle, message.screen_point);
+                    }
+                }
+                WM_SYSCOMMAND => match message.wparam & !0xf {
+                    SC_CLOSE => {
+                        let _ = self.send_message(handle, WM_CLOSE, 0, 0);
+                    }
+                    SC_MOUSEMENU => {
+                        let _ = self.open_system_menu(handle);
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -422,8 +625,15 @@ pub(crate) const fn origin(rect: Rect) -> Point {
     Point::new(rect.left, rect.top)
 }
 
-pub(crate) const fn client_rect(rect: Rect) -> Rect {
-    Rect::new(0, 0, rect.right - rect.left, rect.bottom - rect.top)
+impl Window {
+    pub(crate) fn client_rect(&self) -> Rect {
+        Rect::new(
+            0,
+            0,
+            self.rect.right - self.rect.left,
+            self.rect.bottom - self.rect.top - self.menu_bar_height_at(self.rect),
+        )
+    }
 }
 
 fn add(a: i32, b: i32) -> Result<i32, Error> {
@@ -440,11 +650,14 @@ fn check_rect(rect: Rect) -> Result<(), Error> {
     Ok(())
 }
 
-fn translate_rect(rect: Rect, offset: Point) -> Result<Rect, Error> {
+fn translate_rect(rect: Rect, x: i64, y: i64) -> Result<Rect, Error> {
+    let offset = |coordinate, delta| {
+        i32::try_from(i64::from(coordinate) + delta).map_err(|_| Error::InvalidParameter)
+    };
     Ok(Rect::new(
-        add(rect.left, offset.x)?,
-        add(rect.top, offset.y)?,
-        add(rect.right, offset.x)?,
-        add(rect.bottom, offset.y)?,
+        offset(rect.left, x)?,
+        offset(rect.top, y)?,
+        offset(rect.right, x)?,
+        offset(rect.bottom, y)?,
     ))
 }

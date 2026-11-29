@@ -1,6 +1,6 @@
 //! POSIX file adapter for guest GDI resources and metafile streams.
 
-use crate::io::{number, write_all};
+use crate::io::{number, read_bounded_file, write_all};
 use dcpu32_gdi::font::{font_module_count, SessionFont, MAX_SESSION_FONTS};
 use dcpu32_gdi::metafile::MetafileHandle;
 use dcpu32_gdi::{DcHandle, Error, Gdi};
@@ -24,27 +24,9 @@ pub enum GraphicsFileError {
 }
 
 fn read_file(path: &[u8], output: &mut [u8]) -> Result<usize, GraphicsFileError> {
-    let fd = open(path, O_RDONLY).map_err(GraphicsFileError::Posix)?;
-    let result = (|| {
-        let mut used = 0;
-        while used < output.len() {
-            let read = read(fd, &mut output[used..])?;
-            if read == 0 {
-                return Ok((used, false));
-            }
-            used += read;
-        }
-        Ok((used, read(fd, &mut [0])? != 0))
-    })();
-    let closed = close(fd);
-    let (used, overflow) = result
-        .and_then(|result| closed.map(|()| result))
-        .map_err(GraphicsFileError::Posix)?;
-    if overflow {
-        Err(GraphicsFileError::BufferTooSmall)
-    } else {
-        Ok(used)
-    }
+    read_bounded_file(path, output)
+        .map_err(GraphicsFileError::Posix)?
+        .ok_or(GraphicsFileError::BufferTooSmall)
 }
 
 /// Open the named NE module through POSIX and register it for the whole session.

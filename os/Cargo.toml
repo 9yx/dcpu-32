@@ -1,5 +1,5 @@
 [workspace]
-members = ["kernel", "user", "image", "abi", "programs", "gdi", "win-user"]
+members = ["kernel", "user", "image", "abi", "programs", "gdi", "win-user", "ne-resources"]
 resolver = "2"
 
 [profile.dev]

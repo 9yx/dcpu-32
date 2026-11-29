@@ -25,6 +25,9 @@ version = "0.1.0"
 [[package]]
 name = "dcpu32-gdi"
 version = "0.1.0"
+dependencies = [
+ "dcpu32-ne-resources",
+]
 
 [[package]]
 name = "dcpu32-guest"
@@ -42,6 +45,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dcpu32-ne-resources"
+version = "0.1.0"
+
+[[package]]
 name = "dcpu32-os-abi"
 version = "0.1.0"
 
@@ -52,6 +59,7 @@ dependencies = [
  "dcpu32-gdi",
  "dcpu32-guest",
  "dcpu32-user",
+ "dcpu32-win-user",
 ]
 
 [[package]]
@@ -61,6 +69,14 @@ dependencies = [
  "dcpu32-gdi",
  "dcpu32-guest",
  "dcpu32-os-abi",
+]
+
+[[package]]
+name = "dcpu32-win-user"
+version = "0.1.0"
+dependencies = [
+ "dcpu32-gdi",
+ "dcpu32-ne-resources",
 ]
 
 [[package]]

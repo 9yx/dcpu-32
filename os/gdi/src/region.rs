@@ -257,23 +257,50 @@ impl Region {
         match mode {
             CombineMode::Copy => Ok(*self),
             CombineMode::Diff => self.difference(other),
-            CombineMode::And => {
-                let mut result = Self::EMPTY;
-                for &left in self.rectangles() {
-                    for &right in other.rectangles() {
-                        result.push(left.intersection(right))?;
-                    }
-                }
-                Ok(result)
-            }
-            CombineMode::Or => self.append_disjoint(other.difference(self)?),
-            CombineMode::Xor => self
-                .difference(other)?
-                .append_disjoint(other.difference(self)?),
+            CombineMode::And => self.intersection(other),
+            CombineMode::Or => self.union(other),
+            CombineMode::Xor => self.symmetric_difference(other),
         }
     }
 
-    fn difference(&self, other: &Self) -> Result<Self, Error> {
+    // Keep the temporary region storage of each Boolean operation in its own
+    // frame, so nested clipping stays within the guest's 64 KiB native stack.
+    #[inline(never)]
+    pub fn intersection(&self, other: &Self) -> Result<Self, Error> {
+        let mut result = Self::EMPTY;
+        for &left in self.rectangles() {
+            for &right in other.rectangles() {
+                result.push(left.intersection(right))?;
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn intersect_rect(&mut self, clip: Rect) {
+        let mut count = 0;
+        for index in 0..self.len {
+            let rect = self.rects[index].intersection(clip);
+            if !rect.is_empty() {
+                self.rects[count] = rect;
+                count += 1;
+            }
+        }
+        self.len = count;
+    }
+
+    #[inline(never)]
+    pub fn union(&self, other: &Self) -> Result<Self, Error> {
+        self.append_disjoint(other.difference(self)?)
+    }
+
+    #[inline(never)]
+    fn symmetric_difference(&self, other: &Self) -> Result<Self, Error> {
+        self.difference(other)?
+            .append_disjoint(other.difference(self)?)
+    }
+
+    #[inline(never)]
+    pub fn difference(&self, other: &Self) -> Result<Self, Error> {
         let mut current = *self;
         for &cut in other.rectangles() {
             current = current.difference_rect(cut)?;
@@ -281,7 +308,8 @@ impl Region {
         Ok(current)
     }
 
-    fn difference_rect(&self, cut: Rect) -> Result<Self, Error> {
+    #[inline(never)]
+    pub fn difference_rect(&self, cut: Rect) -> Result<Self, Error> {
         let mut next = Self::EMPTY;
         for &rect in self.rectangles() {
             let overlap = rect.intersection(cut);

@@ -1,0 +1,432 @@
+ordinal	oem_export	oem_entry	implementation	native_entry	remaining
+1	MESSAGEBOX	01:718C	pending		Dialog templates, modality and focus navigation
+2	EXITWINDOWS	0A:0000	pending		Graphical session and application lifecycle over existing guest OS services
+3	ENABLEOEMLAYER	0A:01C5	pending		Session input and hardware adapter behavior
+4	DISABLEOEMLAYER	0A:019E	pending		Session input and hardware adapter behavior
+5	INITAPP	01:2FFC	pending		Graphical session and application lifecycle over existing guest OS services
+6	POSTQUITMESSAGE	01:2FB6	partial	messages.rs::post_quit_message	Process-local queue; native wait adapter and per-task/broadcast semantics
+10	SETTIMER	01:5092	partial	messages.rs::set_timer	Native clock port and window timers; application/thread timers and timer callbacks
+11	SETSYSTEMTIMER	01:5096	pending		Establish OEM behavior and implement the corresponding native operation
+12	KILLTIMER	01:511F	partial	messages.rs::kill_timer	Native clock port and window timers; application/thread timers and timer callbacks
+13	GETTICKCOUNT	01:5079	partial	messages.rs::get_tick_count	Native clock port and window timers; application/thread timers and timer callbacks
+14	GETTIMERRESOLUTION	01:5083	pending		Establish OEM behavior and implement the corresponding native operation
+15	GETCURRENTTIME	01:520C	pending		Establish OEM behavior and implement the corresponding native operation
+16	CLIPCURSOR	01:56DA	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+17	GETCURSORPOS	01:319F	partial	messages.rs::get_cursor_pos	Position from injected mouse input; session cursor and guest input adapter
+18	SETCAPTURE	01:2F51	partial	windows.rs::set_capture	Session-wide routing and window activation policy
+19	RELEASECAPTURE	01:2F6A	partial	windows.rs::release_capture	Session-wide routing and window activation policy
+20	SETDOUBLECLICKTIME	01:2CDA	pending		Session input and hardware adapter behavior
+21	GETDOUBLECLICKTIME	01:2CF8	pending		Session input and hardware adapter behavior
+22	SETFOCUS	01:2D1A	partial	windows.rs::set_focus	Session-wide routing and window activation policy
+23	GETFOCUS	01:2D11	partial	windows.rs::get_focus	Session-wide routing and window activation policy
+24	REMOVEPROP	01:0AD7	pending		Window/class metadata and named properties
+25	GETPROP	01:0A96	pending		Window/class metadata and named properties
+26	SETPROP	01:0A11	pending		Window/class metadata and named properties
+27	ENUMPROPS	01:0B3E	pending		Window/class metadata and named properties
+28	CLIENTTOSCREEN	01:5AA3	partial	windows.rs::client_to_screen	Client geometry exists; non-client layout and desktop routing are pending
+29	SCREENTOCLIENT	01:5AA9	partial	windows.rs::screen_to_client	Client geometry exists; non-client layout and desktop routing are pending
+30	WINDOWFROMPOINT	01:5A76	partial	windows.rs::window_from_point	Client geometry exists; non-client layout and desktop routing are pending
+31	ISICONIC	01:5B47	pending		Establish OEM behavior and implement the corresponding native operation
+32	GETWINDOWRECT	01:5B28	partial	windows.rs::get_window_rect	Window styles, non-client geometry, minimize and restore semantics
+33	GETCLIENTRECT	01:5ADA	partial	windows.rs::get_client_rect	Window styles, non-client geometry, minimize and restore semantics
+34	ENABLEWINDOW	01:30F4	partial	windows.rs::enable_window	Process-local window tree; Win16 owner and cross-task semantics
+35	ISWINDOWENABLED	01:5B4B	partial	windows.rs::is_window_enabled	Process-local window tree; Win16 owner and cross-task semantics
+36	GETWINDOWTEXT	01:5B8C	partial	windows.rs::get_window_text	Borrowed window title or single-line EDIT text; custom text message and other controls
+37	SETWINDOWTEXT	01:5BAC	partial	windows.rs::set_window_text	Safe text slice updates window titles and EDIT; custom text message and other controls
+38	GETWINDOWTEXTLENGTH	01:5B70	partial	windows.rs::get_window_text_length	Native byte length and default WM_GETTEXTLENGTH; custom handlers and remaining controls
+39	BEGINPAINT	01:195C	partial	paint.rs::begin_paint	Visible-region rendering exists; native paint lifetime, caret and erase messages
+40	ENDPAINT	01:1A43	partial	paint.rs::paint	Native scoped GDI restore; explicit BeginPaint/EndPaint pairing is pending
+41	CREATEWINDOW	01:022E	partial	windows.rs::create_window	Window styles, non-client geometry, minimize and restore semantics
+42	SHOWWINDOW	01:0E44	partial	windows.rs::show_window	Window styles, non-client geometry, minimize and restore semantics
+43	CLOSEWINDOW	01:0D0A	pending		Establish OEM behavior and implement the corresponding native operation
+44	OPENICON	01:0CEB	pending		Establish OEM behavior and implement the corresponding native operation
+45	BRINGWINDOWTOTOP	01:1F59	partial	windows.rs::bring_window_to_top	Session-wide routing and window activation policy
+46	GETPARENT	01:1C0F	partial	windows.rs::get_parent	Process-local window tree; Win16 owner and cross-task semantics
+47	ISWINDOW	01:5C6E	partial	windows.rs::is_window	Process-local window tree; Win16 owner and cross-task semantics
+48	ISCHILD	01:5D5D	partial	windows.rs::is_child	Process-local window tree; Win16 owner and cross-task semantics
+49	ISWINDOWVISIBLE	01:0E16	partial	windows.rs::is_window_visible	Process-local window tree; Win16 owner and cross-task semantics
+50	FINDWINDOW	07:0184	pending		Establish OEM behavior and implement the corresponding native operation
+51	ISTWOBYTECHARPREFIX	06:00C9	pending		OEM character conversion and keyboard/locale behavior
+52	ANYPOPUP	01:07C1	pending		Establish OEM behavior and implement the corresponding native operation
+53	DESTROYWINDOW	01:07CE	partial	windows.rs::destroy_window	Process-local window tree; Win16 owner and cross-task semantics
+54	ENUMWINDOWS	01:7943	pending		Establish OEM behavior and implement the corresponding native operation
+55	ENUMCHILDWINDOWS	01:795B	pending		Establish OEM behavior and implement the corresponding native operation
+56	MOVEWINDOW	01:1F86	partial	windows.rs::move_window	Window styles, non-client geometry, minimize and restore semantics
+57	REGISTERCLASS	07:0000	partial	windows.rs::register_class	Class metadata, instance ownership and standard control text messages
+58	GETCLASSNAME	07:00D9	partial	windows.rs::get_class_name	Class metadata, instance ownership and standard control text messages
+59	SETACTIVEWINDOW	01:2F34	partial	windows.rs::set_active_window	Session-wide routing and window activation policy
+60	GETACTIVEWINDOW	01:67CC	partial	windows.rs::get_active_window	Session-wide routing and window activation policy
+61	SCROLLWINDOW	01:42F1	pending		Standard controls and their window messages
+62	SETSCROLLPOS	08:1077	pending		Standard controls and their window messages
+63	GETSCROLLPOS	08:1020	pending		Standard controls and their window messages
+64	SETSCROLLRANGE	08:1148	pending		Standard controls and their window messages
+65	GETSCROLLRANGE	08:10C5	pending		Standard controls and their window messages
+66	GETDC	01:34F6	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+67	GETWINDOWDC	01:3507	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+68	RELEASEDC	01:3517	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+69	SETCURSOR	01:3457	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+70	SETCURSORPOS	01:316D	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+71	SHOWCURSOR	01:349B	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+72	SETRECT	01:5DCC	native	rects.rs::set_rect	
+73	SETRECTEMPTY	01:5DF7	native	rects.rs::set_rect_empty	
+74	COPYRECT	01:5E19	native	rects.rs::copy_rect	
+75	ISRECTEMPTY	01:5E40	native	rects.rs::is_rect_empty	
+76	PTINRECT	01:5E6D	native	rects.rs::pt_in_rect	
+77	OFFSETRECT	01:5EA4	native	rects.rs::offset_rect	
+78	INFLATERECT	01:5ECF	native	rects.rs::inflate_rect	
+79	INTERSECTRECT	01:5EFA	native	rects.rs::intersect_rect	
+80	UNIONRECT	01:5F5B	native	rects.rs::union_rect	
+81	FILLRECT	01:5FE9	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+82	INVERTRECT	01:6032	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+83	FRAMERECT	01:60E9	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+84	DRAWICON	01:32C6	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+85	DRAWTEXT	0E:0000	partial	text_layout.rs::draw_text	GDI text measurement, alignment, word wrapping, line spacing and clip preservation; tabs, bare CR and exact legacy formatting remain
+86	ICONSIZE	01:3419	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+87	DIALOGBOX	0E:03EE	pending		Dialog templates, modality and focus navigation
+88	ENDDIALOG	0E:051E	pending		Dialog templates, modality and focus navigation
+89	CREATEDIALOG	0D:0000	pending		Dialog templates, modality and focus navigation
+90	ISDIALOGMESSAGE	0D:09D1	pending		Dialog templates, modality and focus navigation
+91	GETDLGITEM	0D:04B6	pending		Dialog templates, modality and focus navigation
+92	SETDLGITEMTEXT	0D:04EB	pending		Dialog templates, modality and focus navigation
+93	GETDLGITEMTEXT	0D:0520	pending		Dialog templates, modality and focus navigation
+94	SETDLGITEMINT	0D:0612	pending		Dialog templates, modality and focus navigation
+95	GETDLGITEMINT	0D:06B9	pending		Dialog templates, modality and focus navigation
+96	CHECKRADIOBUTTON	0D:091F	pending		Establish OEM behavior and implement the corresponding native operation
+97	CHECKDLGBUTTON	0D:059C	pending		Dialog templates, modality and focus navigation
+98	ISDLGBUTTONCHECKED	0D:05D6	pending		Dialog templates, modality and focus navigation
+99	DLGDIRSELECT	1A:0324	pending		Dialog templates, modality and focus navigation
+100	DLGDIRLIST	1A:0000	pending		Dialog templates, modality and focus navigation
+101	SENDDLGITEMMESSAGE	0D:055C	pending		Dialog templates, modality and focus navigation
+102	ADJUSTWINDOWRECT	0D:095B	pending		Establish OEM behavior and implement the corresponding native operation
+103	MAPDIALOGRECT	0D:08A2	pending		Dialog templates, modality and focus navigation
+104	MESSAGEBEEP	01:5D28	pending		Session input and hardware adapter behavior
+105	FLASHWINDOW	01:4862	pending		Establish OEM behavior and implement the corresponding native operation
+106	GETKEYSTATE	01:2D01	pending		Session input and hardware adapter behavior
+107	DEFWINDOWPROC	01:612A	partial	windows.rs::def_window_proc	Close and paint validation, menu clicks and default SC_CLOSE; remaining default messages and system actions are pending
+108	GETMESSAGE	01:21DD	partial	messages.rs::get_message	Process-local queue; native wait adapter and per-task/broadcast semantics
+109	PEEKMESSAGE	01:21D9	partial	messages.rs::peek_message	Process-local queue; native wait adapter and per-task/broadcast semantics
+110	POSTMESSAGE	01:20EB	partial	messages.rs::post_message	Process-local queue; native wait adapter and per-task/broadcast semantics
+111	SENDMESSAGE	01:247D	partial	messages.rs::send_message	Process-local queue; native wait adapter and per-task/broadcast semantics
+112	WAITMESSAGE	01:21A1	pending		Establish OEM behavior and implement the corresponding native operation
+113	TRANSLATEMESSAGE	01:22FD	partial	messages.rs::translate_message	Uses injected keyboard map; OEM modifier, dead key and input driver semantics
+114	DISPATCHMESSAGE	01:23B7	partial	windows.rs::dispatch_message	Timer-procedure branch and cross-task dispatch
+115	REPLYMESSAGE	01:214B	pending		Message routing and window procedure semantics
+116	POSTAPPMESSAGE	01:20E7	pending		Message routing and window procedure semantics
+117	SENDAPPMESSAGE	01:2478	pending		Message routing and window procedure semantics
+118	REGISTERWINDOWMESSAGE	01:30E3	pending		Message routing and window procedure semantics
+119	GETMESSAGEPOS	01:2F98	pending		Message routing and window procedure semantics
+120	GETMESSAGETIME	01:2F77	pending		Message routing and window procedure semantics
+121	SETWINDOWSHOOK	01:25ED	pending		Message routing and window procedure semantics
+122	CALLWINDOWPROC	01:2410	pending		Message routing and window procedure semantics
+123	CALLMSGFILTER	01:5A27	pending		Message routing and window procedure semantics
+124	UPDATEWINDOW	01:31BC	partial	paint.rs::update_window	Visible-region rendering exists; native paint lifetime, caret and erase messages
+125	INVALIDATERECT	01:5279	partial	paint.rs::invalidate_rect	Visible-region rendering exists; native paint lifetime, caret and erase messages
+126	INVALIDATERGN	01:5275	partial	paint.rs::invalidate_rgn	Visible-region rendering exists; native paint lifetime, caret and erase messages
+127	VALIDATERECT	01:5269	partial	paint.rs::validate_rect	Visible-region rendering exists; native paint lifetime, caret and erase messages
+128	VALIDATERGN	01:5265	partial	paint.rs::validate_rgn	Visible-region rendering exists; native paint lifetime, caret and erase messages
+129	GETCLASSWORD	01:5BD2	pending		Window/class metadata and named properties
+130	SETCLASSWORD	01:5C06	pending		Window/class metadata and named properties
+131	GETCLASSLONG	01:5BD2	pending		Window/class metadata and named properties
+132	SETCLASSLONG	01:5C13	pending		Window/class metadata and named properties
+133	GETWINDOWWORD	01:5BCF	pending		Window/class metadata and named properties
+134	SETWINDOWWORD	01:5C03	pending		Window/class metadata and named properties
+135	GETWINDOWLONG	01:5BCF	pending		Window/class metadata and named properties
+136	SETWINDOWLONG	01:5C10	pending		Window/class metadata and named properties
+137	OPENCLIPBOARD	17:0000	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+138	CLOSECLIPBOARD	17:006A	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+139	EMPTYCLIPBOARD	17:00A1	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+140	GETCLIPBOARDOWNER	17:01CC	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+141	SETCLIPBOARDDATA	17:01E2	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+142	GETCLIPBOARDDATA	17:02CC	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+143	COUNTCLIPBOARDFORMATS	17:032B	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+144	ENUMCLIPBOARDFORMATS	17:0341	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+145	REGISTERCLIPBOARDFORMAT	17:03AC	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+146	GETCLIPBOARDFORMATNAME	17:03CC	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+147	SETCLIPBOARDVIEWER	17:03FD	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+148	GETCLIPBOARDVIEWER	17:04B7	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+149	CHANGECLIPBOARDCHAIN	17:042E	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+150	LOADMENU	05:0000	partial	menus.rs::load_menu	OEM text resources; bitmap and layout flags remain
+151	CREATEMENU	03:094A	native	menus.rs::create_menu	
+152	DESTROYMENU	03:0988	native	menus.rs::destroy_menu	
+153	CHANGEMENU	03:05B8	partial	menus.rs::change_menu	Text, popup and separator operations; bitmap items and layout flags
+154	CHECKMENUITEM	03:09D9	partial	menus.rs::check_menu_item	Checked state is stored; menu rendering and top-level restrictions
+155	ENABLEMENUITEM	03:09D4	native	menus.rs::enable_menu_item	
+156	GETSYSTEMMENU	03:07DF	partial	system_menu.rs::get_system_menu	Window-owned copy of the five OEM default items and revert; shared default handle and alternate icon menu are pending
+157	GETMENU	01:5DAC	native	menus.rs::get_menu	
+158	SETMENU	03:0217	partial	menus.rs::set_menu	Ownership, non-client strip, popup tracking and child geometry; OEM layout and timing remain
+159	GETSUBMENU	03:0A53	native	menus.rs::get_sub_menu	
+160	DRAWMENUBAR	03:024E	partial	paint.rs::draw_menu_bar	One text row through GDI with sibling clipping; bitmap items and multi-row OEM layout
+161	GETMENUSTRING	03:046E	partial	menus.rs::get_menu_string	Text label retrieval; bitmap items and OEM missing-item buffer behavior
+162	HILITEMENUITEM	03:04E3	partial	menus.rs::hilite_menu_item	Highlight state and paint invalidation for text menu bars; OEM timing and bitmap items remain
+163	CREATECARET	01:7A89	partial	caret.rs::create_caret	Solid, gray and GDI bitmap shapes, initially hidden; session-wide ownership and system border metrics
+164	DESTROYCARET	01:7B5B	native	caret.rs::destroy_caret	
+165	SETCARETPOS	01:7BA1	native	caret.rs::set_caret_pos	
+166	HIDECARET	01:7C3A	native	caret.rs::hide_caret	
+167	SHOWCARET	01:7C6F	native	caret.rs::show_caret	
+168	SETCARETBLINKTIME	01:7DB9	partial	caret.rs::set_caret_blink_time	Millisecond timer per USER instance; shared graphical session setting remains
+169	GETCARETBLINKTIME	01:7DF5	partial	caret.rs::get_caret_blink_time	Reads the instance setting; shared graphical session setting remains
+170	CREATECONVERTWINDOW	06:0000	pending		OEM character conversion and keyboard/locale behavior
+171	SHOWCONVERTWINDOW	06:0057	pending		OEM character conversion and keyboard/locale behavior
+172	SETCONVERTWINDOWHEIGHT	06:0085	pending		OEM character conversion and keyboard/locale behavior
+173	LOADCURSOR	05:0243	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+174	LOADICON	05:0268	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+175	LOADBITMAP	05:0582	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+176	LOADSTRING	05:028D	native	resources.rs::load_string	
+177	LOADACCELERATORS	03:0272	native	accelerators.rs::load_accelerators	
+178	TRANSLATEACCELERATOR	03:02AD	partial	accelerators.rs::translate_accelerator	Menu initialization and disabled-item dispatch covered; highlight, system menu and session input
+179	GETSYSTEMMETRICS	01:5D12	pending		Establish OEM behavior and implement the corresponding native operation
+180	GETSYSCOLOR	01:2CC5	pending		Establish OEM behavior and implement the corresponding native operation
+181	SETSYSCOLORS	0B:0000	pending		Establish OEM behavior and implement the corresponding native operation
+182	KILLSYSTEMTIMER	01:5123	pending		Establish OEM behavior and implement the corresponding native operation
+183	GETCARETPOS	01:7C24	native	caret.rs::get_caret_pos	
+184	SYSHASKANJI	06:0105	pending		OEM character conversion and keyboard/locale behavior
+185	GRAYSTRING	01:48B9	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+186	SWAPMOUSEBUTTON	01:5DBE	pending		Session input and hardware adapter behavior
+187	ENDMENU	02:1314	partial	menu_popup.rs::end_menu	Cancel the active text dropdown or system menu, release capture and repaint; OEM cancellation notifications and timing remain
+188	SETSYSMODALWINDOW	01:5C50	pending		Establish OEM behavior and implement the corresponding native operation
+189	GETSYSMODALWINDOW	01:5C64	pending		Establish OEM behavior and implement the corresponding native operation
+190	GETUPDATERECT	01:1B86	partial	paint.rs::get_update_rect	Visible-region rendering exists; native paint lifetime, caret and erase messages
+191	CHILDWINDOWFROMPOINT	01:4ABB	pending		Establish OEM behavior and implement the corresponding native operation
+200	OPENCOMM	18:0000	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+201	SETCOMMSTATE	18:00F7	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+202	GETCOMMSTATE	18:012F	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+203	GETCOMMERROR	18:03A1	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+204	READCOMM	18:0196	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+205	WRITECOMM	18:02AD	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+206	TRANSMITCOMMCHAR	18:080D	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+207	CLOSECOMM	18:032F	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+208	SETCOMMEVENTMASK	18:0833	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+209	GETCOMMEVENTMASK	18:0857	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+210	SETCOMMBREAK	18:087B	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+211	CLEARCOMMBREAK	18:089C	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+212	UNGETCOMMCHAR	18:024B	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+213	BUILDCOMMDCB	18:0420	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+214	ESCAPECOMMFUNCTION	18:08E1	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+215	FLUSHCOMM	18:08BD	pending		Serial endpoint in the guest namespace, port configuration and async I/O
+300	USER_FARFRAME	01:7F3F	pending		Establish OEM behavior and implement the corresponding native operation
+301	EDITWNDPROC	0F:02CA	partial	edit.rs::edit_window_proc	Single-line ANSI editing, selection, limits, modified state, caret, focus and parent notices; multiline, font control, clipboard and remaining OEM messages
+302	STATICWNDPROC	15:0000	partial	static_control.rs::static_window_proc	Aligned labels, opaque fills, frames with open interiors, and transparent hit testing; icons, user items and exact OEM control colors remain
+303	BUTTONWNDPROC	14:007E	partial	button.rs::button_window_proc	Push and default buttons, manual and automatic check boxes, radio and three-state controls; group box, user button notices, dialog navigation and OEM drawing details remain
+304	SBWNDPROC	08:0C1E	pending		Standard controls and their window messages
+305	ICONWNDPROC	09:01E6	pending		Standard controls and their window messages
+306	MENUWNDPROC	02:16B3	partial	menu_popup.rs::dispatch_menu_popup	Text dropdown and system menus receive pointer and keyboard selection, paint through GDI and dispatch commands; OEM notifications and switching remain
+307	LBOXCTLWNDPROC	16:0084	pending		Standard controls and their window messages
+308	DLGWNDPROC	0D:078C	pending		Dialog templates, modality and focus navigation
+309	MESSAGEBOXWNDPROC	01:6AF4	pending		Dialog templates, modality and focus navigation
+310	CONTSCROLL	08:0526	pending		Standard controls and their window messages
+311	CARETBLINKPROC	01:7CBC	partial	caret.rs::advance_caret_blink	Uses the native monotonic clock advance and GDI repaint; system timer and cross-process ownership remain
+312	SENDMESSAGE2	01:24DA	pending		Message routing and window procedure semantics
+313	POSTMESSAGE2	01:20ED	pending		Message routing and window procedure semantics
+314	SIGNALPROC	01:1FFA	pending		Graphical session and application lifecycle over existing guest OS services
+315	XCSTODS	01:530D	pending		Establish OEM behavior and implement the corresponding native operation
+316	COMPUPDATERECT	01:5285	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+317	COMPUPDATERGN	01:52CA	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+318	GETWC2	01:5BD4	pending		Window/class metadata and named properties
+319	SETWC2	01:5C15	pending		Window/class metadata and named properties
+320	ICONNAMEWNDPROC	09:0B2E	pending		Standard controls and their window messages
+321	DESTROYTASKWINDOWS2	07:029F	pending		Graphical session and application lifecycle over existing guest OS services
+322	POSTSYSERROR	01:2FE0	pending		Graphical session and application lifecycle over existing guest OS services
+323	GETMESSAGE2	01:21E4	partial	messages.rs::get_message	OEM internal helper contract requires identification
+324	FILLWINDOW	01:1AA2	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+325	PAINTRECT	01:1AD7	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+326	GETCONTROLBRUSH	01:1B4F	pending		USER-managed drawing context, lifetime and corresponding GDI operations
+327	KILLTIMER2	01:5126	partial	messages.rs::kill_timer	OEM internal helper contract requires identification
+328	SETTIMER2	01:5099	partial	messages.rs::set_timer	OEM internal helper contract requires identification
+329	MENUITEMSTATE	03:09DC	pending		Menu/accelerator model, NE payload decoder and command routing
+330		0C:0760	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+331		09:064F	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+332		09:051E	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+333		07:032D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+334		17:0136	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+335		0C:0000	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+336		09:057D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+337		09:08DB	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+338		09:08B7	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+339		0C:07E1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+340		0A:0098	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+341		01:347E	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+342		01:530A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+343		01:5309	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+344		01:55BE	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+345		01:5310	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+346		01:530B	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+347		01:3467	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+348		01:589C	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+349		01:5A3B	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+350		01:5A40	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+351		01:4C7D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+352		02:01F5	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+353		01:4A25	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+354		01:4E36	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+355		01:4E0F	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+356		03:0000	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+357		01:5D2D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+358		01:2721	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+359		01:5D91	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+360		01:35A9	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+361		01:3599	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+362		01:2C9B	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+363		01:482B	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+364		02:155C	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+365		01:4DD5	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+366		02:1476	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+367		01:0C20	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+368		02:143A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+369		0C:05F3	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+370		04:09A6	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+371		0C:04DB	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+372		09:0959	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+373		01:1205	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+374		08:0B4A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+375		01:131E	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+376		01:4D5C	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+377		01:372D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+378		09:05FF	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+379		01:1370	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+380		01:3976	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+381		09:07FB	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+382		01:18A5	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+383		01:3551	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+384		01:11B0	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+385		09:0673	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+386		01:17D2	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+387		01:1167	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+388		01:1351	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+389		01:15D0	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+390		01:0D9B	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+391		01:0D5E	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+392		01:121D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+393		01:06B0	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+394		01:0D35	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+395		09:00E1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+396		09:04C3	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+397		01:3806	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+398		01:3523	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+399		01:1CD6	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+400		0C:0BD9	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+401		01:55AE	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+402		01:55AA	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+403		0C:0718	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+404		01:2758	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+405		09:0000	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+406		01:3434	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+407		01:2DC8	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+408		01:1485	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+409		01:1B10	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+410		07:02EE	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+411		07:0223	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+412		01:259A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+413		01:25D9	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+414		05:0343	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+415		01:2D90	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+416		01:3274	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+417		01:4EEB	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+418		01:0C22	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+419		08:031D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+420		02:0ED6	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+421		02:0BCF	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+422		0C:1326	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+423		08:06CF	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+424		02:1603	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+425		08:059A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+426		01:41CD	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+427		08:01F1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+428		01:4760	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+429		01:09BF	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+430		09:0937	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+431		01:4B03	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+432		19:0211	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+433		01:0C2A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+434		0A:00E8	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+435		01:5781	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+436		01:4D9D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+437		01:55A2	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+438		01:55A0	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+439		01:500F	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+440		01:575F	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+441		01:5017	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+442		01:55BC	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+443		01:55BA	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+444		01:55A8	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+445		01:0C65	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+446		01:0C40	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+447		01:0C75	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+448		01:0C55	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+449		01:0BE1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+450		01:5C8D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+451		01:0C86	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+452		01:0C48	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+453		01:0C4F	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+454		01:0C36	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+455		01:5CB7	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+456		01:0BF2	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+457		01:5CAE	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+458		01:0BF7	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+459		01:5CAB	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+460		01:5CBA	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+461		01:0BEB	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+462		01:5CB1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+463		01:0C06	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+464		01:5CB4	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+465		01:5CBD	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+466		01:0BFE	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+467		09:0770	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+468		09:09B2	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+469		02:107D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+470		01:6731	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+471		09:0A4A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+472		01:0BDC	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+473		01:0C18	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+474		01:763D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+475		01:6590	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+476		15:032F	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+477		19:0000	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+478		11:14B7	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+479		11:1CA1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+480		12:0000	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+481		12:020E	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+482		10:0000	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+483		11:0000	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+484		11:04C1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+485		10:0541	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+486		11:0F2F	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+487		11:1044	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+488		1B:0000	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+489		1B:007A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+490		12:0183	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+491		12:0130	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+492		12:0105	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+493		11:1194	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+494		11:1A44	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+495		10:0395	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+496		11:08CA	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+497		11:074E	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+498		10:0356	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+499		0F:01A4	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+500		0F:004E	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+501		0F:0594	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+502		0F:0172	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+503		1B:00C4	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+504		0F:0652	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+505		0F:0683	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+506		0F:0756	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+507		0F:010C	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+508		13:0000	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+509		0F:06E1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+510		10:041C	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+511		11:1325	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+512		11:07C1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+513		10:04D6	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+514		11:0C19	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+515		1A:0424	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+516		01:4D8D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+517		01:0C31	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+518		16:0817	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+519		16:1359	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+520		16:10EA	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+521		01:08D2	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+522		01:570A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+523		0C:145D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+524		0C:19A1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+525		0C:1DA9	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+526		01:4DAD	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
