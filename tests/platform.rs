@@ -163,16 +163,19 @@ fn disk_pio_window_endian_status_and_error_precedence() {
 
 struct FaultyDisk;
 impl SectorStore for FaultyDisk {
-    fn sectors(&self) -> u32 {
+    fn sectors(&self) -> u64 {
         1
     }
     fn read_only(&self) -> bool {
         false
     }
-    fn read_sector(&mut self, _: u32) -> io::Result<Sector> {
+    fn read_sector(&mut self, _: u64) -> io::Result<Sector> {
         Err(io::Error::other("media fault"))
     }
-    fn write_sector(&mut self, _: u32, _: &Sector) -> io::Result<()> {
+    fn write_sector(&mut self, _: u64, _: &Sector) -> io::Result<()> {
+        Err(io::Error::other("media fault"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
         Err(io::Error::other("media fault"))
     }
 }
@@ -182,7 +185,7 @@ fn adapter_failure_preserves_window_and_exposes_result_four() {
     let mut b = board();
     b.attach_disk(Box::new(FaultyDisk)).unwrap();
     write(&mut b, PIO + 0x200, 42);
-    for cmd in [1, 2] {
+    for cmd in [1, 2, 3] {
         write(&mut b, PIO + 8, cmd);
         assert_eq!(read(&mut b, PIO + 16), 4);
         assert_eq!(read(&mut b, PIO + 12), 5);
@@ -209,13 +212,26 @@ fn file_disk_validates_persists_and_reopens() {
         .unwrap();
     input.write_all(&[0; 1024]).unwrap();
     drop(input);
-    let mut disk = FileDisk::open(&path, false).unwrap();
-    disk.write_sector(1, &[0x5a; 512]).unwrap();
-    assert_eq!(disk.read_sector(1).unwrap(), [0x5a; 512]);
+    let mut b = board();
+    b.attach_disk(Box::new(FileDisk::open(&path, false).unwrap()))
+        .unwrap();
+    write(&mut b, PIO + 4, 1);
+    for offset in (0x200..=0x3fc).step_by(4) {
+        write(&mut b, PIO + offset, 0x5a5a5a5a);
+    }
+    write(&mut b, PIO + 8, 2);
+    assert_eq!(read(&mut b, PIO + 16), 0);
     assert_eq!(fs::read(&path).unwrap()[512], 0);
-    disk.flush().unwrap();
+    assert!(b.write(PIO + 8, Width::Word, 3, Mode::Kernel).is_err());
+    write(&mut b, PIO + 24, 1);
+    write(&mut b, PIO + 4, u32::MAX);
+    write(&mut b, PIO + 8, 3);
+    assert_eq!(read(&mut b, PIO + 16), 0);
+    assert_eq!(read(&mut b, PIO + 12), 5);
+    assert_eq!(read(&mut b, PIO + 0x200), 0x5a5a5a5a);
+    assert_eq!(fs::read(&path).unwrap()[512], 0x5a);
     assert!(FileDisk::open(&path, true).is_err());
-    drop(disk);
+    drop(b);
     let mut ro = FileDisk::open(&path, true).unwrap();
     assert_eq!(ro.read_sector(0).unwrap(), [0; 512]);
     assert_eq!(ro.read_sector(1).unwrap(), [0x5a; 512]);

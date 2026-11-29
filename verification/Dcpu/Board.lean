@@ -23,12 +23,12 @@ structure Board where
   tx : Array UInt8 := #[]
   overrun : Bool := false
   uartIE : Bool := false
-  capacity : Word := 0
+  capacity : UInt64 := 0
   readOnly : Bool := false
   ioFailure : Bool := false
   disk : Std.TreeMap Nat Word := {}
   window : Array Word := Array.replicate 128 0
-  lba : Word := 0
+  lba : UInt64 := 0
   done : Bool := false
   result : Word := 0
   diskIE : Bool := false
@@ -68,22 +68,24 @@ def Board.readPort (b : Board) (p : Nat) : Option (Word × Board) :=
     | h::t => some (h.toUInt32, { b with rx := t })
   | 0xffff2008 => some (flag (!b.rx.isEmpty) + 2 + 4 * flag b.overrun,b)
   | 0xffff200c => some (flag b.uartIE,b)
-  | 0xffff3000 => some (b.capacity,b)
-  | 0xffff3004 => some (b.lba,b)
+  | 0xffff3000 => some (b.capacity.toUInt32,b)
+  | 0xffff3004 => some (b.lba.toUInt32,b)
   | 0xffff300c => some (flag (b.capacity != 0) + 2 * flag (b.capacity != 0 && b.readOnly) + 4 * flag b.done,b)
   | 0xffff3010 => some (b.result,b)
   | 0xffff3014 => some (flag b.diskIE,b)
+  | 0xffff301c => some ((b.capacity >>> 32).toUInt32,b)
+  | 0xffff3020 => some ((b.lba >>> 32).toUInt32,b)
   | _ =>
     if 0xffff3200 ≤ p && p ≤ 0xffff33fc && p % 4 == 0 then
       some (b.window[(p-0xffff3200)/4]?.getD 0,b)
     else none
 
 def Board.diskCommand (b : Board) (v : Word) : Option Board := do
-  guard (!b.done && (v == 1 || v == 2))
-  let code : Word := if b.capacity == 0 then 1 else if b.lba ≥ b.capacity then 2
+  guard (!b.done && (v == 1 || v == 2 || v == 3))
+  let code : Word := if b.capacity == 0 then 1 else if v != 3 && b.lba ≥ b.capacity then 2
     else if v == 2 && b.readOnly then 3 else if b.ioFailure then 4 else 0
   let b := { b with done := true, result := code }
-  if code != 0 then return b
+  if code != 0 || v == 3 then return b
   let base := b.lba.toNat * 128
   if v == 1 then
     return { b with window := Array.ofFn (fun i : Fin 128 => b.disk.getD (base + i.val) 0) }
@@ -108,7 +110,8 @@ def Board.writePort (b : Board) (p : Nat) (v : Word) : Option Board := do
   | 0xffff2004 => guard (v ≤ 255); return { b with tx := b.tx.push v.toUInt8 }
   | 0xffff200c => guard (v ≤ 1); return { b with uartIE := v == 1 }
   | 0xffff2010 => guard (v ≤ 1); return { b with overrun := b.overrun && v == 0 }
-  | 0xffff3004 => return { b with lba := v }
+  | 0xffff3004 => return { b with lba := ((b.lba >>> 32) <<< 32) ||| v.toUInt64 }
+  | 0xffff3020 => return { b with lba := (v.toUInt64 <<< 32) ||| b.lba.toUInt32.toUInt64 }
   | 0xffff3008 => b.diskCommand v
   | 0xffff3014 => guard (v ≤ 1); return { b with diskIE := v == 1 }
   | 0xffff3018 => guard (v ≤ 1); return { b with done := b.done && v == 0 }

@@ -10,15 +10,15 @@ pub struct MemoryDisk {
     read_only: bool,
 }
 
-fn geometry(bytes: u64) -> io::Result<u32> {
+fn geometry(bytes: u64) -> io::Result<u64> {
     let sectors = bytes / SECTOR_SIZE as u64;
-    if bytes == 0 || bytes % SECTOR_SIZE as u64 != 0 || sectors > u32::MAX.into() {
+    if bytes == 0 || bytes % SECTOR_SIZE as u64 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "disk image must contain 1..=4294967295 complete sectors",
+            "disk image must contain complete 512-byte sectors",
         ));
     }
-    Ok(sectors as u32)
+    Ok(sectors)
 }
 
 impl MemoryDisk {
@@ -31,7 +31,7 @@ impl MemoryDisk {
         &self.image
     }
 
-    fn offset(&self, lba: u32) -> io::Result<usize> {
+    fn offset(&self, lba: u64) -> io::Result<usize> {
         if lba >= self.sectors() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -43,19 +43,19 @@ impl MemoryDisk {
 }
 
 impl SectorStore for MemoryDisk {
-    fn sectors(&self) -> u32 {
-        (self.image.len() / SECTOR_SIZE) as u32
+    fn sectors(&self) -> u64 {
+        (self.image.len() / SECTOR_SIZE) as u64
     }
     fn read_only(&self) -> bool {
         self.read_only
     }
 
-    fn read_sector(&mut self, lba: u32) -> io::Result<Sector> {
+    fn read_sector(&mut self, lba: u64) -> io::Result<Sector> {
         let start = self.offset(lba)?;
         Ok(self.image[start..start + SECTOR_SIZE].try_into().unwrap())
     }
 
-    fn write_sector(&mut self, lba: u32, data: &Sector) -> io::Result<()> {
+    fn write_sector(&mut self, lba: u64, data: &Sector) -> io::Result<()> {
         let start = self.offset(lba)?;
         if self.read_only {
             return Err(io::Error::new(
@@ -72,9 +72,9 @@ impl SectorStore for MemoryDisk {
 /// remain in an overlay until flush, including if a host flush needs a retry.
 pub struct FileDisk {
     file: File,
-    sectors: u32,
+    sectors: u64,
     read_only: bool,
-    dirty: BTreeMap<u32, Sector>,
+    dirty: BTreeMap<u64, Sector>,
 }
 
 impl FileDisk {
@@ -100,7 +100,7 @@ impl FileDisk {
         })
     }
 
-    fn check_lba(&self, lba: u32) -> io::Result<()> {
+    fn check_lba(&self, lba: u64) -> io::Result<()> {
         if lba >= self.sectors {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -112,25 +112,25 @@ impl FileDisk {
 }
 
 impl SectorStore for FileDisk {
-    fn sectors(&self) -> u32 {
+    fn sectors(&self) -> u64 {
         self.sectors
     }
     fn read_only(&self) -> bool {
         self.read_only
     }
 
-    fn read_sector(&mut self, lba: u32) -> io::Result<Sector> {
+    fn read_sector(&mut self, lba: u64) -> io::Result<Sector> {
         self.check_lba(lba)?;
         if let Some(data) = self.dirty.get(&lba) {
             return Ok(*data);
         }
         self.file
-            .seek(SeekFrom::Start(u64::from(lba) * SECTOR_SIZE as u64))?;
+            .seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
         let mut data = [0; SECTOR_SIZE];
         self.file.read_exact(&mut data)?;
         Ok(data)
     }
-    fn write_sector(&mut self, lba: u32, data: &Sector) -> io::Result<()> {
+    fn write_sector(&mut self, lba: u64, data: &Sector) -> io::Result<()> {
         self.check_lba(lba)?;
         if self.read_only {
             return Err(io::Error::new(
@@ -147,7 +147,7 @@ impl SectorStore for FileDisk {
         }
         for (&lba, data) in &self.dirty {
             self.file
-                .seek(SeekFrom::Start(u64::from(lba) * SECTOR_SIZE as u64))?;
+                .seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
             self.file.write_all(data)?;
         }
         self.file.sync_data()?;

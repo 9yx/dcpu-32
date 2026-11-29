@@ -17,10 +17,10 @@ pub const DISK: u32 = 0xffff_3000;
 
 /// Geometry is fixed at attachment. A failed write leaves the old sector intact.
 pub trait SectorStore {
-    fn sectors(&self) -> u32;
+    fn sectors(&self) -> u64;
     fn read_only(&self) -> bool;
-    fn read_sector(&mut self, lba: u32) -> io::Result<Sector>;
-    fn write_sector(&mut self, lba: u32, data: &Sector) -> io::Result<()>;
+    fn read_sector(&mut self, lba: u64) -> io::Result<Sector>;
+    fn write_sector(&mut self, lba: u64, data: &Sector) -> io::Result<()>;
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -115,7 +115,7 @@ impl Uart {
 struct Disk {
     media: Option<Box<dyn SectorStore>>,
     buffer: Sector,
-    lba: u32,
+    lba: u64,
     result: u32,
     done: bool,
     enabled: bool,
@@ -139,18 +139,19 @@ impl Disk {
         let Some(media) = &mut self.media else {
             return 1;
         };
-        if self.lba >= media.sectors() {
+        if command != 3 && self.lba >= media.sectors() {
             return 2;
         }
         if command == 2 && media.read_only() {
             return 3;
         }
-        let transfer = if command == 1 {
-            media
+        let transfer = match command {
+            1 => media
                 .read_sector(self.lba)
-                .map(|sector| self.buffer = sector)
-        } else {
-            media.write_sector(self.lba, &self.buffer)
+                .map(|sector| self.buffer = sector),
+            2 => media.write_sector(self.lba, &self.buffer),
+            3 => media.flush(),
+            _ => unreachable!(),
         };
         if transfer.is_err() {
             4
@@ -162,8 +163,8 @@ impl Disk {
     fn read(&self, offset: u32) -> Result<u32, BusError> {
         let media = self.media.as_ref();
         Ok(match offset {
-            0 => media.map_or(0, |disk| disk.sectors()),
-            4 => self.lba,
+            0 => media.map_or(0, |disk| disk.sectors() as u32),
+            4 => self.lba as u32,
             12 => {
                 u32::from(media.is_some())
                     | (u32::from(media.is_some_and(|disk| disk.read_only())) << 1)
@@ -171,6 +172,8 @@ impl Disk {
             }
             16 => self.result,
             20 => u32::from(self.enabled),
+            28 => media.map_or(0, |disk| (disk.sectors() >> 32) as u32),
+            32 => (self.lba >> 32) as u32,
             0x200..=0x3fc => {
                 let start = (offset - 0x200) as usize;
                 u32::from_le_bytes(self.buffer[start..start + 4].try_into().unwrap())
@@ -181,8 +184,9 @@ impl Disk {
 
     fn write(&mut self, offset: u32, value: u32) -> Result<(), BusError> {
         match offset {
-            4 => self.lba = value,
-            8 if !self.done && matches!(value, 1 | 2) => {
+            4 => self.lba = (self.lba & !u64::from(u32::MAX)) | u64::from(value),
+            32 => self.lba = u64::from(self.lba as u32) | (u64::from(value) << 32),
+            8 if !self.done && matches!(value, 1..=3) => {
                 self.result = self.transfer(value);
                 self.done = true;
             }

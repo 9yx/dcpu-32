@@ -5,7 +5,7 @@ open Dcpu
 private structure Arguments where
   words : Array Word := #[]
   schedule : Std.TreeMap Nat (Array Event) := {}
-  capacity : Word := 0
+  capacity : UInt64 := 0
   readOnly : Bool := false
 
 private def number (s : String) : Except String Nat :=
@@ -21,7 +21,7 @@ private def argument (cfg : Arguments) (arg : String) : Except String Arguments 
   | [word] => return {cfg with words := cfg.words.push (← bounded word 32).toUInt32}
   | ["disk",size,mode] =>
     if mode != "ro" && mode != "rw" then throw "disk mode must be ro or rw"
-    return {cfg with capacity := (← bounded size 32).toUInt32, readOnly := mode == "ro"}
+    return {cfg with capacity := (← bounded size 64).toUInt64, readOnly := mode == "ro"}
   | [when,kind,value] =>
     let atStep ← number when
     let event ← match kind with
