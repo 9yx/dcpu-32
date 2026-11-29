@@ -2,6 +2,9 @@
 //!
 //! As with the rest of this runtime, each address space has one thread.
 //! A caller must keep stream arguments and C data ranges valid for the call.
+mod print;
+pub use print::*;
+
 use core::{
     ffi::{c_char, c_int, c_long, c_void, CStr},
     mem::MaybeUninit,

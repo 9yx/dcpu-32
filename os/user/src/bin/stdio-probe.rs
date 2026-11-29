@@ -3,12 +3,12 @@
 
 use core::{ffi::c_char, ptr};
 use dcpu32_user::{
-    close, dup, fstat, lseek, open, pipe, pipe2, read, write, EAGAIN, ESPIPE, O_NONBLOCK, O_RDWR, O_WRONLY,
+    close, dup, fstat, lseek, open, pipe, pipe2, read, write, EAGAIN, EILSEQ, EOVERFLOW, ESPIPE, O_NONBLOCK, O_RDWR, O_WRONLY,
     SEEK_CUR, SEEK_END, SEEK_SET,
     ffi::{
         __dcpu_errno_location, clearerr, fclose, fdopen, feof, ferror, fflush, fgetc, fgetpos, fgets,
         fileno, fopen, fputc, fread, freopen, fseek, fseeko, fsetpos, ftell, ftello, fwrite, rewind,
-        setvbuf, ungetc,
+        dprintf, fprintf, setvbuf, snprintf, ungetc,
     },
 };
 
@@ -23,9 +23,50 @@ fn run() -> i32 {
         buffered_file();
         append_and_reopen();
         pipe_streams();
+        formatted();
     }
     let message = b"stdio ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+unsafe fn formatted() {
+    let mut bytes = [0u8; 64];
+    let address = bytes.as_mut_ptr().cast();
+    let mut count = -1i16;
+    let length = snprintf(
+        address, bytes.len(), c"%3$*2$.*1$f:%4$lld:%5$.2s%6$hn".as_ptr(),
+        2i32, 6i32, 2.5f64, -4_294_967_297i64, b"abc".as_ptr(), &mut count as *mut i16,
+    );
+    let expected = b"  2.50:-4294967297:ab";
+    assert_eq!(length, expected.len() as i32);
+    assert_eq!(i32::from(count), length);
+    assert_eq!(&bytes[..length as usize], expected);
+    assert_eq!(bytes[length as usize], 0);
+    assert_eq!(snprintf(address, 4, c"%+07.1f".as_ptr(), -0.0f64), 7);
+    assert_eq!(&bytes[..4], b"-00\0");
+    assert_eq!(snprintf(ptr::null_mut(), 0, c"%*d".as_ptr(), i32::MAX, 1i32), i32::MAX);
+    assert_eq!(snprintf(ptr::null_mut(), 0, c"%*d!".as_ptr(), i32::MAX, 1i32), -1);
+    assert_eq!(__dcpu_errno_location().read(), EOVERFLOW as i32);
+    assert_eq!(snprintf(address, bytes.len(), c"%.2ls".as_ptr(), [65i32, 66].as_ptr()), 2);
+    assert_eq!(&bytes[..3], b"AB\0");
+    assert_eq!(snprintf(address, bytes.len(), c"%C:%.2S".as_ptr(), 67i32, [65i32, 66].as_ptr()), 4);
+    assert_eq!(&bytes[..5], b"C:AB\0");
+    assert_eq!(snprintf(address, bytes.len(), c"%lc".as_ptr(), 0x100i32), -1);
+    assert_eq!(__dcpu_errno_location().read(), EILSEQ as i32);
+
+    let stream = fopen(c"/tmp/formatted".as_ptr(), c"w+".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fprintf(stream, c"%#x %.0e".as_ptr(), 16u32, 25.0f64), 10);
+    assert_eq!(fstat(fileno(stream)).unwrap().st_size, 0);
+    assert_eq!(fflush(stream), 0);
+    assert_eq!(fstat(fileno(stream)).unwrap().st_size, 10);
+    let (reader, writer) = pipe().unwrap();
+    assert_eq!(dprintf(writer, c"%d %% %c".as_ptr(), 42i32, 65i32), 6);
+    close(writer).unwrap();
+    assert_eq!(read(reader, &mut bytes), Ok(6));
+    assert_eq!(&bytes[..6], b"42 % A");
+    close(reader).unwrap();
+    assert_eq!(fclose(stream), 0);
 }
 
 unsafe fn buffered_file() {

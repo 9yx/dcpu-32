@@ -44,6 +44,13 @@ int check_termination(void (*cleanup)(void)) {
     return 0;
 }
 _Static_assert(sizeof(fpos_t) == sizeof(off_t), "stdio positions");
+int check_formatted(char *text, size_t size, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int count = vsnprintf(text, size, format, args);
+    va_end(args);
+    return count;
+}
 int check_stdio(FILE *stream, char *bytes) {
     fpos_t position;
     return setvbuf(stream, NULL, _IOLBF, BUFSIZ) == 0 &&

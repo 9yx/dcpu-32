@@ -46,6 +46,7 @@ int *__dcpu_errno_location(void);
 #define EDEADLK 35
 #define ENOLCK 37
 #define EOVERFLOW 75
+#define EILSEQ 84
 #define ENOTSOCK 88
 #define EPROTOTYPE 91
 #define ENOPROTOOPT 92

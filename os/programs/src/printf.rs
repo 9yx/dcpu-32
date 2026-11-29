@@ -1,4 +1,5 @@
 //! POSIX printf utility formatting over byte strings in the C locale.
+use dcpu32_user::format::Field;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -46,7 +47,7 @@ pub fn format(
                         }
                         b'c' => text_field(spec, &arg[..arg.len().min(1)], output)?,
                         b's' => {
-                            let count = arg.len().min(spec.precision.unwrap_or(arg.len()));
+                            let count = arg.len().min(spec.field.precision.unwrap_or(arg.len()));
                             text_field(spec, &arg[..count], output)?;
                         }
                         _ => {
@@ -78,13 +79,7 @@ pub fn format(
 struct Spec {
     kind: u8,
     position: Option<usize>,
-    width: usize,
-    precision: Option<usize>,
-    left: bool,
-    plus: bool,
-    space: bool,
-    alternate: bool,
-    zero: bool,
+    field: Field,
 }
 
 impl Spec {
@@ -101,19 +96,19 @@ impl Spec {
         }
         while let [flag, rest @ ..] = *input {
             match flag {
-                b'-' => spec.left = true,
-                b'+' => spec.plus = true,
-                b' ' => spec.space = true,
-                b'#' => spec.alternate = true,
-                b'0' => spec.zero = true,
+                b'-' => spec.field.left = true,
+                b'+' => spec.field.plus = true,
+                b' ' => spec.field.space = true,
+                b'#' => spec.field.alternate = true,
+                b'0' => spec.field.zero = true,
                 _ => break,
             }
             *input = rest;
         }
-        spec.width = take_decimal(input)?;
+        spec.field.width = take_decimal(input)?;
         if let Some(rest) = input.strip_prefix(b".") {
             *input = rest;
-            spec.precision = Some(take_decimal(input)?);
+            spec.field.precision = Some(take_decimal(input)?);
         }
         let Some((&kind, rest)) = input.split_first() else { return Err(Error::Format) };
         if !matches!(kind, b'b' | b'c' | b's' | b'd' | b'i' | b'o' | b'u' | b'x' | b'X') {
@@ -199,63 +194,16 @@ impl Integer {
 }
 
 fn number_field(spec: Spec, number: Integer, output: &mut Output<'_>) -> Result<(), Error> {
-    let radix = match spec.kind { b'o' => 8, b'x' | b'X' => 16, _ => 10 };
-    let letters = if spec.kind == b'X' { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
-    let mut buffer = [0; 22];
-    let mut start = buffer.len();
-    if number.value != 0 || spec.precision != Some(0) {
-        let mut value = number.value;
-        loop {
-            start -= 1;
-            buffer[start] = letters[(value % radix) as usize];
-            value /= radix;
-            if value == 0 { break; }
-        }
-    }
-    let digits = &buffer[start..];
-    let prefix: &[u8] = if matches!(spec.kind, b'd' | b'i') {
-        if number.negative { b"-" } else if spec.plus { b"+" } else if spec.space { b" " } else { b"" }
-    } else if spec.alternate && number.value != 0 {
-        match spec.kind { b'x' => b"0x", b'X' => b"0X", _ => b"" }
-    } else {
-        b""
-    };
-    let mut zeros = spec.precision.unwrap_or(0).saturating_sub(digits.len());
-    if spec.alternate && spec.kind == b'o' && digits.first() != Some(&b'0') {
-        zeros = zeros.max(1);
-    }
-    let width = spec.width.saturating_sub(prefix.len() + zeros + digits.len());
-    if !spec.left {
-        if spec.zero && spec.precision.is_none() {
-            zeros += width;
-        } else {
-            padding(b' ', width, output)?;
-        }
-    }
-    output(prefix)?;
-    padding(b'0', zeros, output)?;
-    output(digits)?;
-    if spec.left {
-        padding(b' ', width, output)?;
-    }
-    Ok(())
+    spec.field.integer(spec.kind, number.value, number.negative, output)
 }
 
 fn text_field(spec: Spec, bytes: &[u8], output: &mut Output<'_>) -> Result<(), Error> {
-    let width = spec.width.saturating_sub(bytes.len());
-    if !spec.left {
-        padding(b' ', width, output)?;
-    }
-    output(bytes)?;
-    if spec.left {
-        padding(b' ', width, output)?;
-    }
-    Ok(())
+    spec.field.text(bytes, output)
 }
 
 fn escaped_field(spec: Spec, text: &[u8], output: &mut Output<'_>) -> Result<bool, Error> {
     let mut rest = text;
-    let max = spec.precision.unwrap_or(usize::MAX);
+    let max = spec.field.precision.unwrap_or(usize::MAX);
     let mut count = 0;
     let mut stop = false;
     while count < max && !rest.is_empty() {
@@ -265,8 +213,8 @@ fn escaped_field(spec: Spec, text: &[u8], output: &mut Output<'_>) -> Result<boo
         }
         count += 1;
     }
-    let width = spec.width.saturating_sub(count);
-    if !spec.left {
+    let width = spec.field.width.saturating_sub(count);
+    if !spec.field.left {
         padding(b' ', width, output)?;
     }
     rest = text;
@@ -279,7 +227,7 @@ fn escaped_field(spec: Spec, text: &[u8], output: &mut Output<'_>) -> Result<boo
         output(&buffer[..length])?;
         count -= length;
     }
-    if spec.left && !stop {
+    if spec.field.left && !stop {
         padding(b' ', width, output)?;
     }
     Ok(stop)

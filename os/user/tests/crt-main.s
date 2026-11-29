@@ -23,6 +23,7 @@ main:
     LA A, path_name
     CALL getenv
     BNE A, ZERO, fail
+    CALL formatted_abi
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -188,6 +189,58 @@ fully_buffered_stdout:
     LI X, 1024
     JMP setvbuf
 
+formatted_abi:
+    ADDI SP, SP, -64
+    STW L, [SP+60]
+    LI A, -1 ; -4294967297, low word
+    STW A, [SP+16]
+    LI A, -2 ; high word
+    STW A, [SP+20]
+    STW ZERO, [SP+24] ; double 2.5
+    LI A, 1074003968
+    STW A, [SP+28]
+    LA A, print_buffer
+    LI B, 32
+    LA C, print_format
+    LI X, 7
+    CALL snprintf
+    CALL check_formatted_bytes
+
+    LI A, 7
+    STW A, [SP+16]
+    LI A, -1
+    STW A, [SP+24]
+    LI A, -2
+    STW A, [SP+28]
+    STW ZERO, [SP+32]
+    LI A, 1074003968
+    STW A, [SP+36]
+    LA A, print_buffer
+    LI B, 32
+    LA C, print_format
+    ADDI X, SP, 16
+    CALL vsnprintf
+    CALL check_formatted_bytes
+    LDW L, [SP+60]
+    ADDI SP, SP, 64
+    RET
+
+check_formatted_bytes:
+    LI B, 17
+    BNE A, B, fail
+    LA X, print_buffer
+    LA Y, print_expected
+    LI C, 18
+check_print_byte:
+    LDBU A, [X]
+    LDBU B, [Y]
+    BNE A, B, fail
+    ADDI X, X, 1
+    ADDI Y, Y, 1
+    ADDI C, C, -1
+    BNE C, ZERO, check_print_byte
+    RET
+
 fail:
     ADDI SP, SP, -16
     LI A, 79
@@ -209,7 +262,10 @@ empty_env:     .asciz "EMPTY="
 callbacks_ok:  .asciz "callbacks ok\n"
 boot_ok:       .asciz "crt ok\n"
 skipped_output: .asciz "unexpected _Exit flush\n"
+print_format:   .asciz "%d:%lld:%.1f"
+print_expected: .asciz "7:-4294967297:2.5"
 
 .bss
 .balign 4
 callback_count: .zero 4
+print_buffer: .zero 32

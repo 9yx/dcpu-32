@@ -2,6 +2,7 @@
 #define _DCPU32_STDIO_H
 
 #include <sys/types.h>
+#include <stdarg.h>
 
 #ifndef NULL
 #ifdef __cplusplus
@@ -63,6 +64,16 @@ void clearerr(FILE *stream);
 int feof(FILE *stream);
 int ferror(FILE *stream);
 int fileno(FILE *stream);
+int printf(const char *format, ...);
+int vprintf(const char *format, va_list args);
+int fprintf(FILE *stream, const char *format, ...);
+int vfprintf(FILE *stream, const char *format, va_list args);
+int dprintf(int fd, const char *format, ...);
+int vdprintf(int fd, const char *format, va_list args);
+int snprintf(char *output, size_t size, const char *format, ...);
+int vsnprintf(char *output, size_t size, const char *format, va_list args);
+int sprintf(char *output, const char *format, ...);
+int vsprintf(char *output, const char *format, va_list args);
 int rename(const char *old_path, const char *new_path);
 int renameat(int oldfd, const char *old_path, int newfd, const char *new_path);
 #ifdef __cplusplus

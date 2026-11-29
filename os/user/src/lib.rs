@@ -11,12 +11,15 @@ mod exec;
 #[cfg(target_arch = "dcpu32")]
 pub use exec::execvp;
 mod filesystem;
+pub mod format;
 pub mod lock;
 mod record_locks;
 pub mod ninep;
 mod pathname;
 mod pipe;
 pub mod poll;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod printf;
 mod protocol;
 pub mod select;
 pub mod socket;
@@ -64,7 +67,8 @@ pub const ENOTEMPTY: u32 = 39;
 pub const ELOOP: u32 = 40;
 pub const EDEADLK: u32 = 35;
 pub const ENOLCK: u32 = 37;
-const EOVERFLOW: u32 = 75;
+pub const EOVERFLOW: u32 = 75;
+pub const EILSEQ: u32 = 84;
 pub const ENOTSOCK: u32 = 88;
 pub const EPROTOTYPE: u32 = 91;
 pub const ENOPROTOOPT: u32 = 92;
