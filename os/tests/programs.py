@@ -1447,6 +1447,45 @@ check-cwd --file-mode /tmp/unmasked
             for image in shell_images:
                 expect(run(image, umask_volume, 155_000_000, "--events", events), expected)
             print("POSIX umask passed with operand round-trip, subshell scope, inheritance and file creation")
+            chmod_main = br"""
+check-cwd --chmod-fixture
+chmod g=u,o=g-w /tmp/tree/nested/plain
+check-cwd --file-mode /tmp/tree/nested/plain
+umask 027
+chmod +x /tmp/tree/nested/plain
+check-cwd --file-mode /tmp/tree/nested/plain
+chmod -- -w /tmp/tree/nested/plain
+check-cwd --file-mode /tmp/tree/nested/plain
+chmod a-x /tmp/tree/nested/plain
+chmod -R a+X /tmp/tree
+check-cwd --file-mode /tmp/tree/nested
+check-cwd --file-mode /tmp/tree/nested/plain
+chmod -R g+r /tmp/tree
+check-cwd --file-mode /tmp/outside
+chmod 0640 /tmp/tree/external
+check-cwd --file-mode /tmp/outside
+check-cwd --unprivileged-chmod
+check-cwd --arguments "$?"
+check-cwd --file-mode /tmp/tree/nested
+check-cwd --file-mode /tmp/tree/nested/plain
+chmod 0604 /tmp/missing /tmp/outside
+check-cwd --arguments "$?"
+chmod u+x,g+q /tmp/outside
+check-cwd --arguments "$?"
+check-cwd --file-mode /tmp/outside
+"""
+            chmod_volume = temp / "chmod.ustar"
+            chmod_programs = {name: programs[name] for name in ("bin/sh", "bin/check-cwd")}
+            chmod_programs["bin/chmod"] = (args.bins / "chmod").read_bytes()
+            disk(chmod_volume, chmod_programs, {"chmod-main": chmod_main})
+            commands = b"sh /chmod-main\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /chmod-main\n664\n774\n574\n711\n464\n600\n640\n[0]\n000\n000\n"
+                        b"chmod: /tmp/missing: cannot change mode or traverse directory\n[1]\n"
+                        b"chmod: u+x,g+q: invalid mode\n[2]\n604\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, chmod_volume, 155_000_000, "--events", events), expected)
+            print("POSIX chmod passed with symbolic modes, umask, recursive links and unprivileged post-order traversal")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

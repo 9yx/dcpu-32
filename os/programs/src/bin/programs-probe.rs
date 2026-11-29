@@ -40,6 +40,26 @@ fn run(start: &Startup<'_>) -> i32 {
         ]).unwrap();
         return 0;
     }
+    if option == Some(b"--chmod-fixture") {
+        use dcpu32_user::{chown, close, openat, symlink, AT_FDCWD, O_CREAT, O_WRONLY};
+
+        mkdir(b"/tmp/tree", 0o700).unwrap();
+        mkdir(b"/tmp/tree/nested", 0o700).unwrap();
+        for path in [b"/tmp/tree/nested/plain".as_slice(), b"/tmp/outside"] {
+            close(openat(AT_FDCWD, path, O_CREAT | O_WRONLY, 0o600).unwrap()).unwrap();
+        }
+        for path in [b"/tmp/tree".as_slice(), b"/tmp/tree/nested", b"/tmp/tree/nested/plain"] {
+            chown(path, 1000, 100).unwrap();
+        }
+        symlink(b"/tmp/outside", b"/tmp/tree/external").unwrap();
+        symlink(b"..", b"/tmp/tree/nested/back").unwrap();
+        return 0;
+    }
+    if option == Some(b"--unprivileged-chmod") {
+        dcpu32_user::setuid(1000).unwrap();
+        let _ = execve(b"/bin/chmod", &[b"chmod", b"-R", b"a-rwx", b"/tmp/tree/nested"], &[]);
+        return 126;
+    }
     if option == Some(b"--effective-test") {
         use dcpu32_user::{access, seteuid, R_OK};
         seteuid(1000).unwrap();

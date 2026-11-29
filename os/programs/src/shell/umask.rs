@@ -1,77 +1,11 @@
-const PERMISSIONS: u32 = 0o777;
+use crate::file_mode::{octal_mode, symbolic_mode, PERMISSIONS};
 
 fn octal_mask(input: &[u8]) -> Option<u32> {
-    if input.is_empty() {
-        return None;
-    }
-    let mut mask = 0;
-    for &byte in input {
-        if !(b'0'..=b'7').contains(&byte) {
-            return None;
-        }
-        mask = mask * 8 + u32::from(byte - b'0');
-        if mask > PERMISSIONS {
-            return None;
-        }
-    }
-    Some(mask)
+    octal_mode(input).filter(|&mode| mode <= PERMISSIONS)
 }
 
 fn symbolic_mask(input: &[u8], mask: u32) -> Option<u32> {
-    let original = !mask & PERMISSIONS;
-    let mut allowed = original;
-    for mut clause in input.split(|&byte| byte == b',') {
-        let mut who = 0;
-        while let [byte, rest @ ..] = clause {
-            who |= match byte {
-                b'u' => 0o700,
-                b'g' => 0o070,
-                b'o' => 0o007,
-                b'a' => PERMISSIONS,
-                _ => break,
-            };
-            clause = rest;
-        }
-        if clause.is_empty() {
-            return None;
-        }
-        if who == 0 {
-            who = PERMISSIONS;
-        }
-        while let [op, rest @ ..] = clause {
-            let end = rest.iter().position(|byte| matches!(byte, b'+' | b'-' | b'='))
-                .unwrap_or(rest.len());
-            let (permissions, next_action) = rest.split_at(end);
-            let bits = match permissions {
-                b"u" => (allowed >> 6) & 7,
-                b"g" => (allowed >> 3) & 7,
-                b"o" => allowed & 7,
-                _ => {
-                    let mut bits = 0;
-                    for byte in permissions {
-                        bits |= match byte {
-                            b'r' => 4,
-                            b'w' => 2,
-                            b'x' => 1,
-                            b'X' => u32::from(original & 0o111 != 0),
-                            b's' | b't' => 0,
-                            _ => return None,
-                        };
-                    }
-                    bits
-                }
-            };
-            let bits = bits * 0o111 & who;
-            allowed = match op {
-                b'+' => allowed | bits,
-                b'-' => allowed & !bits,
-                b'=' => (allowed & !who) | bits,
-                _ => return None,
-            };
-            clause = next_action;
-        }
-    }
-    Some(!allowed & PERMISSIONS)
+    symbolic_mode(input, !mask & PERMISSIONS, 0, false).map(|allowed| !allowed & PERMISSIONS)
 }
 
 fn display(mask: u32, symbolic: bool, out: &mut [u8; 18]) -> &[u8] {
