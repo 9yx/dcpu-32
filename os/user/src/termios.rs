@@ -1,5 +1,15 @@
 //! Terminal attributes shared by Rust applications and the C ABI.
 pub const ICRNL: u32 = 1;
+pub const IGNCR: u32 = 2;
+pub const INLCR: u32 = 4;
+pub const ISTRIP: u32 = 8;
+
+pub const OPOST: u32 = 1;
+pub const ONLCR: u32 = 2;
+pub const OCRNL: u32 = 4;
+pub const ONOCR: u32 = 8;
+pub const ONLRET: u32 = 16;
+
 pub const ICANON: u32 = 1;
 pub const ECHO: u32 = 2;
 pub const ECHOE: u32 = 4;
@@ -27,6 +37,8 @@ pub const NCCS: usize = 8;
 // Old requests omit presence bits for attributes that they do not support.
 const HAS_VSUSP: u32 = 1 << 21;
 const HAS_TOSTOP: u32 = 1 << 23;
+const INPUT_FLAGS: u32 = ICRNL | IGNCR | INLCR | ISTRIP;
+const OUTPUT_FLAGS: u32 = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
 const LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH | TOSTOP;
 pub(crate) const READ_CONTROLS_PRESENT: u32 = 1 << 31;
 
@@ -41,6 +53,8 @@ pub struct Termios {
 }
 
 impl Termios {
+    pub(crate) const WIRE_LEN: usize = 16 + NCCS;
+
     pub const INITIAL: Self = Self {
         c_iflag: ICRNL,
         c_oflag: 0,
@@ -65,10 +79,41 @@ impl Termios {
         }
         let [eof, erase, kill, eol] = chars.to_le_bytes();
         Self {
-            c_iflag: flags & ICRNL,
+            c_iflag: (previous.c_iflag & !ICRNL) | (flags & ICRNL),
             c_lflag: local,
             c_cc: [eof, erase, kill, eol, previous.c_cc[VMIN], previous.c_cc[VTIME], (flags >> 8) as u8, susp],
-            ..Self::INITIAL
+            ..previous
+        }
+    }
+
+    pub(crate) fn to_wire(self) -> [u8; Self::WIRE_LEN] {
+        let mut bytes = [0; Self::WIRE_LEN];
+        let fields = [self.c_iflag, self.c_oflag, self.c_cflag, self.c_lflag];
+        for (chunk, value) in bytes[..16].chunks_exact_mut(4).zip(fields) {
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[16..].copy_from_slice(&self.c_cc);
+        bytes
+    }
+
+    pub(crate) fn from_wire(bytes: [u8; Self::WIRE_LEN]) -> Self {
+        let field = |start| u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap());
+        Self {
+            c_iflag: field(0),
+            c_oflag: field(4),
+            c_cflag: field(8),
+            c_lflag: field(12),
+            c_cc: bytes[16..].try_into().unwrap(),
+        }
+    }
+
+    pub(crate) fn supported(self) -> Self {
+        Self {
+            c_iflag: self.c_iflag & INPUT_FLAGS,
+            c_oflag: self.c_oflag & OUTPUT_FLAGS,
+            c_cflag: Self::INITIAL.c_cflag,
+            c_lflag: self.c_lflag & LOCAL_FLAGS,
+            ..self
         }
     }
 

@@ -2,9 +2,12 @@
 #![no_main]
 
 use dcpu32_user::{
-    close, fcntl, pipe, read, readv, tcdrain, tcflush, tcgetattr, tcsetattr, write,
+    close, fcntl, pipe, read, readv, tcdrain, tcflush, tcgetattr, tcsetattr, write, writev,
     poll::{poll, PollFd, POLLIN},
-    termios::{Termios, TCIFLUSH, TCIOFLUSH, TCOFLUSH, TCSANOW, VMIN, VTIME},
+    termios::{
+        Termios, ECHO, ICANON, ICRNL, IGNCR, INLCR, ISTRIP, OCRNL, ONLCR, OPOST, TCIFLUSH,
+        TCIOFLUSH, TCOFLUSH, TCSANOW, VMIN, VTIME,
+    },
     time::monotonic_micros,
     EAGAIN, EBADF, EINVAL, ENOTTY, F_SETFL, O_NONBLOCK,
 };
@@ -57,6 +60,7 @@ fn run() -> i32 {
     assert_eq!(read(0, &mut output), Ok(1));
     assert_eq!(output[0], b'e');
     terminal_queues();
+    character_modes();
     write(1, b"terminal timing ok\n").unwrap();
     0
 }
@@ -89,4 +93,37 @@ fn terminal_queues() {
         configure(0, 0);
         assert_eq!(read(0, &mut input), Ok(0));
     }
+}
+
+fn character_modes() {
+    let mut attrs = tcgetattr(0).unwrap();
+    attrs.c_iflag = ICRNL | IGNCR | INLCR | ISTRIP;
+    attrs.c_cc[VMIN] = 3;
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    assert_eq!(tcgetattr(0), Ok(attrs));
+    write(1, b"input modes\n").unwrap();
+    let mut input = [0; 4];
+    assert_eq!(read(0, &mut input), Ok(3));
+    assert_eq!(&input[..3], b"\ra\x7f");
+
+    write(1, b"output modes\n").unwrap();
+    attrs.c_iflag = ICRNL;
+    attrs.c_oflag = OPOST | ONLCR | OCRNL;
+    attrs.c_lflag = ICANON | ECHO;
+    tcsetattr(1, TCSANOW, &attrs).unwrap();
+    assert_eq!(tcgetattr(0), Ok(attrs));
+    assert_eq!(write(1, b"\n\r"), Ok(2));
+    assert_eq!(writev(1, &[b"vector\n", b"\r"]), Ok(8));
+
+    let (reader, writer) = pipe().unwrap();
+    assert_eq!(writev(writer, &[b"\n", b"\r"]), Ok(2));
+    assert_eq!(read(reader, &mut input), Ok(2));
+    assert_eq!(&input[..2], b"\n\r");
+    close(reader).unwrap();
+    close(writer).unwrap();
+
+    assert_eq!(read(0, &mut input), Ok(3));
+    assert_eq!(&input[..3], b"ok\n");
+    attrs.c_oflag = 0;
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
 }

@@ -158,6 +158,9 @@ pub(crate) const FPATHCONF: u32 = 101;
 pub(crate) const TCSETATTR_TIMED: u32 = 102;
 pub(crate) const TCFLUSH: u32 = 103;
 pub(crate) const TCDRAIN: u32 = 104;
+// A fixed-size termios record is copied via the caller's buffer grant.
+pub(crate) const TCGETATTR_BUFFER: u32 = 105;
+pub(crate) const TCSETATTR_BUFFER: u32 = 106;
 // A blocking pipe write completed a prefix of a vector larger than PIPE_BUF.
 pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.

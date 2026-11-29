@@ -20,8 +20,14 @@ mod tests {
     use super::*;
     use crate::{
         archive::NoDisk,
-        protocol::{GETPID, TCDRAIN, TCFLUSH, TCGETATTR, TCSETATTR, TCSETATTR_TIMED},
-        termios::{Termios, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH, TCOFLUSH, VMIN, VTIME},
+        protocol::{
+            GETPID, TCDRAIN, TCFLUSH, TCGETATTR, TCGETATTR_BUFFER, TCSETATTR,
+            TCSETATTR_BUFFER, TCSETATTR_TIMED,
+        },
+        termios::{
+            Termios, IGNCR, OCRNL, OPOST, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH, TCOFLUSH,
+            VMIN, VTIME,
+        },
         EBADF,
     };
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +48,67 @@ mod tests {
         assert_eq!(server.dispatch(3, [GETPID, 0, 0, 0], |_| {}, |_| Ok(None)), [0, 3, 0, 0]);
         assert!(server.cancel_io(1));
         assert_eq!(server.io_deadline(), None);
+    }
+
+    #[test]
+    fn buffered_attributes_preserve_new_modes_across_legacy_requests() {
+        const LEN: u32 = Termios::WIRE_LEN as u32;
+        let mut server = Server::new()
+            .with_input_copy(|_, dst| {
+                let attrs = Termios {
+                    c_iflag: IGNCR | (1 << 31),
+                    c_oflag: OPOST | OCRNL,
+                    c_cflag: 1,
+                    ..Termios::INITIAL
+                }.with_read_controls(0x0201);
+                dst.copy_from_slice(&attrs.to_wire());
+                Ok(())
+            })
+            .with_buffer_copy(|_, data| {
+                assert_eq!(
+                    data,
+                    &Termios { c_iflag: IGNCR, c_oflag: OPOST | OCRNL, ..Termios::INITIAL }
+                        .with_read_controls(0x0201).to_wire(),
+                );
+                Ok(())
+            });
+        assert_eq!(
+            server.dispatch(1, [TCSETATTR_BUFFER, 0, 0, LEN - 1], |_| {}, |_| panic!()),
+            [EINVAL, 0, 0, 0],
+        );
+        assert_eq!(server.terminal.attrs, Termios::INITIAL);
+        assert_eq!(
+            server.dispatch(1, [TCSETATTR_BUFFER, 0, 0, LEN], |_| {}, |_| panic!()),
+            [0; 4],
+        );
+        let legacy = Termios { c_iflag: 0, ..Termios::INITIAL };
+        let (flags, chars) = legacy.encode();
+        assert_eq!(
+            server.dispatch(1, [TCSETATTR, 0, flags, chars], |_| {}, |_| panic!()),
+            [0; 4],
+        );
+        assert_eq!(
+            server.dispatch(1, [TCGETATTR_BUFFER, 0, 0, LEN], |_| {}, |_| panic!()),
+            [0, LEN, 0, 0],
+        );
+    }
+
+    #[test]
+    fn stopped_attribute_change_keeps_the_buffer_grant_for_restart() {
+        let mut server = Server::new()
+            .with_terminal_access(|_, _| Err(RESTART_DEFERRED), |bits| (bits, 0))
+            .with_input_copy(|_, _| panic!("cannot consume a grant before retry"));
+        let request = [
+            TCSETATTR_BUFFER | crate::termios::TCSAFLUSH << 16,
+            0,
+            0,
+            Termios::WIRE_LEN as u32,
+        ];
+        assert_eq!(
+            server.dispatch(1, request, |_| panic!(), |_| panic!()),
+            [RESTART_DEFERRED, 0, 0, 0],
+        );
+        assert_eq!(server.terminal.attrs, Termios::INITIAL);
     }
 
     #[test]

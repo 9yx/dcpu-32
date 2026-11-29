@@ -608,9 +608,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                         if count != 0 && self.terminal.attrs.c_lflag & TOSTOP != 0 {
                             (self.terminal_access)(caller, SIGTTOU)?;
                         }
-                        for &byte in input {
-                            put(byte);
-                        }
+                        self.terminal.write(input, &mut put);
                         Ok(count as u32)
                     }
                     OpenFile::Filesystem(index) => Self::write_file(
@@ -769,14 +767,29 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let (flags, chars) = attrs.encode();
                 return [0, flags, chars, READ_CONTROLS_PRESENT | u32::from(attrs.read_controls())];
             }
+            TCGETATTR_BUFFER if header == TCGETATTR_BUFFER && lo == 0 && hi as usize == Termios::WIRE_LEN => {
+                self.check_terminal(fd).and_then(|()| {
+                    (self.copy_caller)(caller, &self.terminal.attrs.to_wire())?;
+                    Ok(hi)
+                })
+            }
             TCSETATTR | TCSETATTR_TIMED => {
                 let timed = header & 0xffff == TCSETATTR_TIMED;
                 let controls = timed.then_some((fd >> 16) as u16);
                 let fd = if timed { fd & 0xffff } else { fd };
                 let attrs = Termios::decode(lo, hi, self.terminal.attrs);
                 let attrs = controls.map_or(attrs, |value| attrs.with_read_controls(value));
-                self.set_attrs(caller, fd, count as u32, attrs, get)
+                self.set_attrs(caller, fd, count as u32, || Ok(attrs), get)
             }
+            TCSETATTR_BUFFER if lo == 0 && hi as usize == Termios::WIRE_LEN => {
+                let copy_input = self.copy_input;
+                self.set_attrs(caller, fd, count as u32, || {
+                    let mut bytes = [0; Termios::WIRE_LEN];
+                    copy_input(caller, &mut bytes)?;
+                    Ok(Termios::from_wire(bytes))
+                }, get)
+            }
+            TCGETATTR_BUFFER | TCSETATTR_BUFFER => Err(EINVAL),
             TCFLUSH if header == TCFLUSH && hi == 0 => self.flush_terminal(caller, fd, lo, get),
             TCDRAIN if header == TCDRAIN && lo == 0 && hi == 0 => {
                 self.check_terminal(fd).and_then(|()| (self.terminal_access)(caller, SIGTTOU)).map(|()| 0)
@@ -1556,9 +1569,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     offset = next;
                     Ok(count as u32)
                 } else {
-                    for &byte in buffer.iter() {
-                        put(byte);
-                    }
+                    self.terminal.write(buffer, put);
                     Ok(chunk as u32)
                 }
             });
@@ -1673,18 +1684,21 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         caller: u32,
         fd: u32,
         action: u32,
-        attrs: Termios,
+        attrs: impl FnOnce() -> Result<Termios, u32>,
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<u32, u32> {
         self.check_terminal(fd)?;
         if !matches!(action, TCSANOW | TCSADRAIN | TCSAFLUSH) {
             return Err(EINVAL);
         }
+        // A background caller may retry the original trap. Keep its grant
+        // intact until the terminal access check succeeds.
         (self.terminal_access)(caller, SIGTTOU)?;
+        let attrs = attrs()?;
         if action == TCSAFLUSH {
             self.discard_terminal_input(get)?;
         }
-        self.terminal.attrs = attrs;
+        self.terminal.attrs = attrs.supported();
         Ok(0)
     }
 

@@ -51,6 +51,7 @@ pub(crate) struct Terminal {
     first: usize,
     count: usize,
     received: u32,
+    column: usize,
     signal: Option<i32>,
 }
 
@@ -66,6 +67,7 @@ impl Terminal {
             first: 0,
             count: 0,
             received: 0,
+            column: 0,
             signal: None,
         }
     }
@@ -113,9 +115,11 @@ impl Terminal {
     pub(crate) fn poll_input(&mut self, mut get: impl FnMut() -> Result<Option<u8>, u32>) -> Result<(), u32> {
         for _ in 0..256 {
             let Some(byte) = get()? else { break; };
+            let byte = self.strip_input(byte);
             if self.process_signal(byte) {
                 break;
             }
+            let Some(byte) = self.map_input(byte) else { continue; };
             if self.count < INPUT_BYTES {
                 self.queued[(self.first + self.count) % INPUT_BYTES] = byte;
                 self.count += 1;
@@ -132,8 +136,16 @@ impl Terminal {
             self.count -= 1;
             return Ok(Some(byte));
         }
-        let Some(byte) = get()? else { return Ok(None); };
-        if self.process_signal(byte) { Ok(None) } else { Ok(Some(byte)) }
+        while let Some(byte) = get()? {
+            let byte = self.strip_input(byte);
+            if self.process_signal(byte) {
+                break;
+            }
+            if let Some(byte) = self.map_input(byte) {
+                return Ok(Some(byte));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn readable(&mut self, put: &mut impl FnMut(u8)) -> bool {
@@ -160,7 +172,7 @@ impl Terminal {
         output[..line].copy_from_slice(&self.line[self.consumed..self.consumed + line]);
         let queued = (output.len() - line).min(self.count);
         for (index, byte) in output[line..line + queued].iter_mut().enumerate() {
-            *byte = self.map_input(self.queued[(self.first + index) % INPUT_BYTES]);
+            *byte = self.queued[(self.first + index) % INPUT_BYTES];
         }
         line + queued
     }
@@ -172,7 +184,7 @@ impl Terminal {
             self.discard_line();
         }
         for _ in line..count {
-            self.echo(self.map_input(self.queued[self.first]), &mut put);
+            self.echo(self.queued[self.first], &mut put);
             self.first = (self.first + 1) % INPUT_BYTES;
             self.count -= 1;
         }
@@ -183,7 +195,7 @@ impl Terminal {
     ) -> Result<(), u32> {
         while !self.ready {
             let Some(byte) = self.read_byte(get)? else { break; };
-            self.canonical_byte(self.map_input(byte), put);
+            self.canonical_byte(byte, put);
         }
         Ok(())
     }
@@ -218,7 +230,7 @@ impl Terminal {
         for (i, dst) in output.iter_mut().enumerate() {
             match self.read_byte(&mut get) {
                 Ok(Some(byte)) => {
-                    *dst = self.map_input(byte);
+                    *dst = byte;
                     self.echo(*dst, &mut put);
                 }
                 Ok(None) | Err(_) if i != 0 => return Ok(Some(i)),
@@ -229,17 +241,71 @@ impl Terminal {
         Ok(Some(output.len()))
     }
 
-    fn map_input(&self, byte: u8) -> u8 {
-        if byte == b'\r' && self.attrs.c_iflag & ICRNL != 0 {
-            b'\n'
-        } else {
-            byte
+    fn strip_input(&self, byte: u8) -> u8 {
+        if self.attrs.c_iflag & ISTRIP != 0 { byte & 0x7f } else { byte }
+    }
+
+    fn map_input(&self, byte: u8) -> Option<u8> {
+        let flags = self.attrs.c_iflag;
+        match byte {
+            b'\r' if flags & IGNCR != 0 => None,
+            b'\r' if flags & ICRNL != 0 => Some(b'\n'),
+            b'\n' if flags & INLCR != 0 => Some(b'\r'),
+            _ => Some(byte),
         }
     }
 
-    fn echo(&self, byte: u8, put: &mut impl FnMut(u8)) {
+    pub(crate) fn write(&mut self, input: &[u8], put: &mut impl FnMut(u8)) {
+        let flags = self.attrs.c_oflag;
+        if flags & OPOST == 0 {
+            input.iter().copied().for_each(put);
+            return;
+        }
+        for &byte in input {
+            let output = match byte {
+                b'\n' => {
+                    if flags & ONLCR != 0 {
+                        put(b'\r');
+                        self.column = 0;
+                    }
+                    if flags & ONLRET != 0 {
+                        self.column = 0;
+                    }
+                    b'\n'
+                }
+                b'\r' if flags & ONOCR != 0 && self.column == 0 => continue,
+                b'\r' if flags & OCRNL != 0 => {
+                    if flags & ONLRET != 0 {
+                        self.column = 0;
+                    }
+                    b'\n'
+                }
+                b'\r' => {
+                    self.column = 0;
+                    b'\r'
+                }
+                b'\t' => {
+                    self.column = (self.column | 7).saturating_add(1);
+                    b'\t'
+                }
+                8 => {
+                    self.column = self.column.saturating_sub(1);
+                    8
+                }
+                _ => {
+                    if !byte.is_ascii_control() {
+                        self.column = self.column.saturating_add(1);
+                    }
+                    byte
+                }
+            };
+            put(output);
+        }
+    }
+
+    fn echo(&mut self, byte: u8, put: &mut impl FnMut(u8)) {
         if self.attrs.c_lflag & ECHO != 0 {
-            put(byte);
+            self.write(&[byte], put);
         }
     }
 
@@ -256,9 +322,7 @@ impl Terminal {
             if self.length != 0 {
                 self.length -= 1;
                 if self.attrs.c_lflag & (ECHO | ECHOE) == (ECHO | ECHOE) {
-                    for byte in b"\x08 \x08" {
-                        put(*byte);
-                    }
+                    self.write(b"\x08 \x08", put);
                 } else {
                     self.echo(byte, put);
                 }
@@ -277,7 +341,42 @@ impl Terminal {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+
+    #[test]
+    fn input_mappings_apply_once_and_ignored_characters_do_not_enter_the_queue() {
+        let mut tty = Terminal::new();
+        tty.attrs.c_lflag = 0;
+        tty.attrs.c_iflag = IGNCR | ICRNL | INLCR | ISTRIP;
+        let mut bytes = [b'\r', 0x8d, 0x8a, 0xff, b'\n'].into_iter();
+        tty.poll_input(|| Ok(bytes.next())).unwrap();
+        assert_eq!(tty.raw_available(), 3);
+        assert_eq!(tty.received(), 3);
+        tty.attrs.c_iflag = 0;
+        let mut output = [0; 3];
+        assert_eq!(tty.raw_prefix(&mut output), 3);
+        assert_eq!(&output, b"\r\x7f\r");
+    }
+
+    #[test]
+    fn output_mappings_share_a_column_pointer() {
+        let mut tty = Terminal::new();
+        let mut output = std::vec::Vec::new();
+        tty.attrs.c_oflag = OPOST | ONLCR | OCRNL;
+        tty.write(b"\n\r", &mut |byte| output.push(byte));
+        assert_eq!(&output, b"\r\n\n");
+        output.clear();
+        tty.attrs.c_oflag = OPOST | ONOCR | ONLRET;
+        tty.write(b"\rA\n\rB", &mut |byte| output.push(byte));
+        tty.write(b"\r\r\t\r", &mut |byte| output.push(byte));
+        assert_eq!(&output, b"A\nB\r\t\r");
+        output.clear();
+        tty.attrs.c_oflag = ONLCR | OCRNL;
+        tty.write(b"\n\r", &mut |byte| output.push(byte));
+        assert_eq!(&output, b"\n\r");
+    }
 
     #[test]
     fn interbyte_timer_starts_after_input_and_restarts_on_more_input() {

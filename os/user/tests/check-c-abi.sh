@@ -261,6 +261,11 @@ int check_ownership(int fd, int dir, const char *path, uid_t uid, gid_t gid) {
 _Static_assert(S_ISUID == 04000 && S_ISGID == 02000, "set-ID mode ABI");
 _Static_assert(sizeof(struct termios) == 24 &&
                __builtin_offsetof(struct termios, c_cc) == 16, "termios ABI");
+int configure_terminal(struct termios *attrs) {
+    attrs->c_iflag = ICRNL | IGNCR | INLCR | ISTRIP;
+    attrs->c_oflag = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
+    return tcsetattr(STDIN_FILENO, TCSANOW, attrs);
+}
 _Static_assert(WEXITSTATUS(71 << 8) == 71 && WIFEXITED(71 << 8), "normal exit");
 _Static_assert(WTERMSIG(11) == 11 && !WIFEXITED(11), "signal termination");
 _Static_assert(WIFSTOPPED((SIGTSTP << 8) | 0x7f)

@@ -5,6 +5,16 @@ typedef unsigned int tcflag_t;
 typedef unsigned char cc_t;
 
 #define ICRNL 1U
+#define IGNCR 2U
+#define INLCR 4U
+#define ISTRIP 8U
+
+#define OPOST 1U
+#define ONLCR 2U
+#define OCRNL 4U
+#define ONOCR 8U
+#define ONLRET 16U
+
 #define ICANON 1U
 #define ECHO 2U
 #define ECHOE 4U

@@ -337,13 +337,25 @@ _start:
     LDW A, [SP+32]
     ANDI A, A, 1
     BEQ A, ZERO, fail
-    STW ZERO, [SP+20]
+    LI A, 2 ; IGNCR
+    STW A, [SP+20]
+    LI A, 2 ; ONLCR, without OPOST
+    STW A, [SP+24]
     STW ZERO, [SP+32]
     SET A, ZERO
     SET B, ZERO
     ADDI C, SP, 20
     CALL tcsetattr
     BNE A, ZERO, fail
+    SET A, ZERO
+    ADDI B, SP, 20
+    CALL tcgetattr
+    BNE A, ZERO, fail
+    LI C, 2
+    LDW A, [SP+20]
+    BNE A, C, fail
+    LDW A, [SP+24]
+    BNE A, C, fail
     LI A, 1
     CALL tcdrain
     BNE A, ZERO, fail

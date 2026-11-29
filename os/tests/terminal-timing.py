@@ -42,6 +42,13 @@ for image in images:
                 ):
                     expect(process, marker)
                     send(process, data)
+                expect(process, b"input modes\n")
+                send(process, b"\r\na\xff")
+                expect(process, b"output modes\n")
+                for line in (b"\r\n", b"\n", b"vector\r\n", b"\n"):
+                    expect(process, line)
+                send(process, b"ok\r")
+                expect(process, b"ok\r\n")
                 expect(process, b"terminal timing ok\n")
                 expect(process, b"console: stopped\n")
                 assert process.wait(timeout=6) == 0
@@ -51,4 +58,4 @@ for image in images:
                 _, diagnostics = process.communicate()
                 print(diagnostics.decode(errors="replace"), file=sys.stderr)
                 raise
-print("Noncanonical VMIN and VTIME and POSIX terminal queue controls passed")
+print("POSIX terminal timing, queue controls and character mappings passed")
