@@ -1,6 +1,7 @@
 use crate::{
     filesystem::{Node, OpenTarget},
     pipe::{End, FifoEnd, Pipes},
+    resource::Rlimit,
     socket::{UnixAddress, SHUT_RD, SHUT_RDWR, SHUT_WR, SOMAXCONN}, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
     O_DSYNC, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_WRONLY,
@@ -229,6 +230,7 @@ pub(crate) struct Descriptors {
     slots: [Option<OpenFile>; OPEN_MAX],
     flags: [u8; OPEN_MAX],
     pid: u32,
+    open_limit: Rlimit,
 }
 
 impl Descriptors {
@@ -237,6 +239,7 @@ impl Descriptors {
             slots: [None; OPEN_MAX],
             flags: [0; OPEN_MAX],
             pid: 0,
+            open_limit: Rlimit { rlim_cur: OPEN_MAX as u32, rlim_max: OPEN_MAX as u32 },
         }
     }
 
@@ -248,7 +251,7 @@ impl Descriptors {
     }
 
     pub(crate) fn inherited(&self, files: &mut OpenFiles, pid: u32) -> Self {
-        let mut inherited = Self { pid, ..Self::new() };
+        let mut inherited = Self { pid, open_limit: self.open_limit, ..Self::new() };
         for (fd, file) in self.slots.iter().copied().enumerate() {
             if let Some(file) = file.filter(|_| u32::from(self.flags[fd]) & FD_CLOFORK == 0) {
                 files.retain(file);
@@ -257,6 +260,24 @@ impl Descriptors {
             }
         }
         inherited
+    }
+
+    pub(crate) fn open_limit(&self) -> Rlimit {
+        self.open_limit
+    }
+
+    pub(crate) fn set_open_limit(&mut self, limit: Rlimit, privileged: bool) -> Result<(), u32> {
+        if limit.rlim_cur > limit.rlim_max {
+            return Err(EINVAL);
+        }
+        if limit.rlim_max > self.open_limit.rlim_max && !privileged {
+            return Err(crate::EPERM);
+        }
+        if limit.rlim_max > OPEN_MAX as u32 {
+            return Err(EINVAL);
+        }
+        self.open_limit = limit;
+        Ok(())
     }
 
     pub(crate) fn close_all(&mut self, files: &mut OpenFiles) {
@@ -312,9 +333,6 @@ impl Descriptors {
         flags: u8,
         files: &mut OpenFiles,
     ) -> Result<u32, u32> {
-        if first as usize >= OPEN_MAX {
-            return Err(EINVAL);
-        }
         let slot = self.free_slot_from(first as usize)?;
         self.replace(file, slot as u32, flags, files)
     }
@@ -326,7 +344,10 @@ impl Descriptors {
         flags: u8,
         files: &mut OpenFiles,
     ) -> Result<u32, u32> {
-        let slot = self.slots.get_mut(target as usize).ok_or(EBADF)?;
+        if target >= self.open_limit.rlim_cur {
+            return Err(EBADF);
+        }
+        let slot = &mut self.slots[target as usize];
         self.flags[target as usize] = flags;
         files.retain(file);
         if let Some(previous) = slot.replace(file) {
@@ -344,6 +365,7 @@ impl Descriptors {
     ) -> Result<u32, u32> {
         let file = self.get(fd)?;
         match command {
+            F_DUPFD | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK if arg >= self.open_limit.rlim_cur => Err(EINVAL),
             F_DUPFD => self.dup_from(file, arg, 0, files),
             F_DUPFD_CLOEXEC => self.dup_from(file, arg, FD_CLOEXEC as u8, files),
             F_DUPFD_CLOFORK => self.dup_from(file, arg, FD_CLOFORK as u8, files),
@@ -474,12 +496,15 @@ impl Descriptors {
         if socket.backlog == 0 {
             return Some(Err(EINVAL));
         }
+        let fd = match self.free_slot_from(0) {
+            Ok(fd) => fd,
+            Err(errno) => return Some(Err(errno)),
+        };
         if !socket.has_pending() {
             return socket.nonblocking.then_some(Err(EAGAIN));
         }
         let accepted = usize::from(socket.pending[0]);
         let result = (|| {
-            let fd = self.free_slot_from(0)?;
             let address = files.socket(accepted).peer;
             copy(address.bytes())?;
             let socket = files.socket(listener);
@@ -539,7 +564,7 @@ impl Descriptors {
     }
 
     fn free_slot_from(&self, first: usize) -> Result<usize, u32> {
-        self.slots[first..]
+        self.slots.get(first..self.open_limit.rlim_cur as usize).ok_or(EMFILE)?
             .iter()
             .position(Option::is_none)
             .map(|pos| first + pos)

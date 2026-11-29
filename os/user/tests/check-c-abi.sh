@@ -49,6 +49,12 @@ _Static_assert(sizeof(clock_t) == 4 && sizeof(struct tms) == 16 &&
 clock_t check_process_times(struct tms *buffer) { return times(buffer); }
 _Static_assert(sizeof(struct rusage) == 32 && sizeof(struct timeval) == 16 &&
                __builtin_offsetof(struct rusage, ru_stime) == 16, "resource usage ABI");
+_Static_assert(sizeof(rlim_t) == 4 && sizeof(struct rlimit) == 8 &&
+               __builtin_offsetof(struct rlimit, rlim_max) == 4, "resource limit ABI");
+int check_resource_limit(void) {
+    struct rlimit limits;
+    return getrlimit(RLIMIT_NOFILE, &limits) || setrlimit(RLIMIT_NOFILE, &limits);
+}
 _Static_assert(CLOCKS_PER_SEC == 1000000, "processor clock scale");
 clock_t check_resource_usage(struct rusage *usage) {
     return getrusage(RUSAGE_SELF, usage) == 0 ? clock() : (clock_t)-1;

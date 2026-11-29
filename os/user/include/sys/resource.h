@@ -6,6 +6,18 @@
 #define RUSAGE_SELF 0
 #define RUSAGE_CHILDREN (-1)
 
+typedef unsigned long rlim_t;
+
+#define RLIMIT_NOFILE 7
+#define RLIM_INFINITY 0xffffffffUL
+#define RLIM_SAVED_MAX RLIM_INFINITY
+#define RLIM_SAVED_CUR RLIM_INFINITY
+
+struct rlimit {
+    rlim_t rlim_cur;
+    rlim_t rlim_max;
+};
+
 struct rusage {
     struct timeval ru_utime;
     struct timeval ru_stime;
@@ -16,6 +28,8 @@ extern "C" {
 #endif
 
 int getrusage(int who, struct rusage *usage);
+int getrlimit(int resource, struct rlimit *limit);
+int setrlimit(int resource, const struct rlimit *limit);
 
 #ifdef __cplusplus
 }

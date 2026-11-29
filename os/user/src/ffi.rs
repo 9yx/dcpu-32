@@ -1426,6 +1426,35 @@ pub unsafe extern "C" fn getrusage(who: c_int, result: *mut crate::time::Resourc
     }
 }
 
+/// # Safety
+/// A non-null limit points to writable storage for a struct rlimit.
+#[no_mangle]
+pub unsafe extern "C" fn getrlimit(resource: c_int, limit: *mut crate::resource::Rlimit) -> c_int {
+    if limit.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::resource::getrlimit(resource) {
+        Ok(value) => {
+            unsafe { limit.write(value) };
+            0
+        }
+        Err(error) => failure(error as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// A non-null limit points to a readable struct rlimit.
+#[no_mangle]
+pub unsafe extern "C" fn setrlimit(resource: c_int, limit: *const crate::resource::Rlimit) -> c_int {
+    if limit.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::resource::setrlimit(resource, unsafe { limit.read() }) {
+        Ok(()) => 0,
+        Err(error) => failure(error as c_int) as c_int,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn clock() -> c_long {
     match crate::time::clock() {

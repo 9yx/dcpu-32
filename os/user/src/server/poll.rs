@@ -35,6 +35,10 @@ impl<D: BlockDevice> Server<'_, D> {
             return Some([EINVAL, 0, 0, 0]);
         }
         let process = &mut self.processes[slot];
+        let count = (len - HEADER) / ENTRY;
+        if !select && count > process.descriptors.open_limit().rlim_cur as usize {
+            return Some([EINVAL, 0, 0, 0]);
+        }
         let caller = process.pid;
         let mut wire = [0; WIRE_MAX];
         if let Err(errno) = (self.copy_input)(caller, &mut wire[..len]) {
@@ -42,7 +46,7 @@ impl<D: BlockDevice> Server<'_, D> {
         }
         let poll = &mut process.poll;
         poll.deadline = u64::from_le_bytes(wire[..HEADER].try_into().unwrap());
-        poll.count = (len - HEADER) / ENTRY;
+        poll.count = count;
         poll.select = select;
         let mut terminal = false;
         for (item, entry) in poll.fds.iter_mut().zip(wire[HEADER..len].chunks_exact(ENTRY)) {

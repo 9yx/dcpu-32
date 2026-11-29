@@ -21,6 +21,7 @@ pub mod ninep;
 mod pathname;
 mod pipe;
 pub mod poll;
+pub mod resource;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod printf;
 mod protocol;

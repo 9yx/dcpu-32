@@ -9,6 +9,7 @@ use crate::{
     pipe::End,
     socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOL_SOCKET, SO_ERROR},
     protocol::*,
+    resource::{Rlimit, RLIMIT_NOFILE},
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFSOCK},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW, TOSTOP},
@@ -640,6 +641,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.credentials.set_group(fd, op == SETEGID).map(|()| 0)
             }
             UMASK if header == UMASK => Ok(core::mem::replace(&mut self.credentials.mask, fd & 0o777)),
+            GETRLIMIT if [header, fd, lo, hi] == [GETRLIMIT, RLIMIT_NOFILE as u32, 0, 0] => {
+                let Rlimit { rlim_cur, rlim_max } = self.descriptors.open_limit();
+                return [0, rlim_cur, rlim_max, 0];
+            }
+            SETRLIMIT if header == SETRLIMIT && fd == RLIMIT_NOFILE as u32 => self.descriptors
+                .set_open_limit(Rlimit { rlim_cur: lo, rlim_max: hi }, self.credentials.privileged())
+                .map(|()| 0),
+            GETRLIMIT | SETRLIMIT => Err(EINVAL),
             CLOSE => self.descriptors.close(fd, self.files),
             SOCKET if header == SOCKET => stream_flags(fd as i32, lo as i32, hi as i32)
                 .and_then(|flags| self.descriptors.socket(flags, self.files)),

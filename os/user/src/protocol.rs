@@ -141,6 +141,9 @@ pub(crate) const MKFIFOAT: u32 = 94;
 pub(crate) const REALPATH: u32 = 95;
 // Returns whether real and effective user and group IDs matched at startup.
 pub(crate) const STARTUP_IDS_MATCH: u32 = 96;
+// C is the resource selector. X/Y carry soft and hard limits on set and in the get reply.
+pub(crate) const GETRLIMIT: u32 = 97;
+pub(crate) const SETRLIMIT: u32 = 98;
 // A blocking pipe write completed a prefix of a vector larger than PIPE_BUF.
 pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.

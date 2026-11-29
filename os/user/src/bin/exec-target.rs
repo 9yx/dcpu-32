@@ -3,6 +3,7 @@
 
 use core::{ffi::CStr, panic::PanicInfo, ptr::addr_of_mut};
 use dcpu32_guest::{Args, StartBlock};
+use dcpu32_user::resource::{getrlimit, Rlimit, RLIMIT_NOFILE};
 use dcpu32_user::signal::{
     sigaction, signal_bit, sigpending, sigprocmask, SigAction, SIGUSR1, SIGUSR2, SIG_SETMASK,
 };
@@ -19,6 +20,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     assert!(!block.is_null());
     let block = unsafe { &*block };
     let args = unsafe { Args::from_start(block) }.unwrap();
+    assert_eq!(getrlimit(RLIMIT_NOFILE), Ok(Rlimit { rlim_cur: 8, rlim_max: 24 }));
     assert_eq!(unsafe { block.argv.add(args.len()).read() }, core::ptr::null());
     let stage = unsafe { CStr::from_ptr(block.envp.read()) }.to_bytes();
     let pid_index = if stage == b"STAGE=one" { 2 } else { 1 };

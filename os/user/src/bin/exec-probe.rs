@@ -2,6 +2,7 @@
 #![no_main]
 
 use core::{ffi::CStr, ptr::addr_of_mut};
+use dcpu32_user::resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE};
 use dcpu32_user::signal::{raise, sigaction, signal_bit, sigprocmask, SigAction, SIGUSR1, SIGUSR2, SIG_BLOCK};
 use dcpu32_user::{
     chdir, close, dup2, execve, exit, fchmod, fchown, fcntl, fexecve, ffi, fork, fstat, ftruncate, getegid,
@@ -67,8 +68,12 @@ fn run() -> i32 {
     assert_eq!(fexecve(1, &[], &[]), Err(EACCES));
 
     let (input, output) = pipe().unwrap();
+    let limit = Rlimit { rlim_cur: 16, rlim_max: 24 };
+    setrlimit(RLIMIT_NOFILE, limit).unwrap();
     let child = fork().unwrap();
     if child == 0 {
+        assert_eq!(getrlimit(RLIMIT_NOFILE), Ok(limit));
+        setrlimit(RLIMIT_NOFILE, Rlimit { rlim_cur: 8, ..limit }).unwrap();
         assert_eq!(fcntl(regular, F_SETFD, FD_CLOFORK), Ok(0));
         close(input).unwrap();
         assert_eq!(dup2(output, 1), Ok(1));
@@ -132,6 +137,7 @@ fn run() -> i32 {
     close(input).unwrap();
     assert_eq!(setpgid(child, 0), Err(EACCES));
     assert_eq!(waitpid(child, 0), Ok((child, 37 << 8)));
+    assert_eq!(getrlimit(RLIMIT_NOFILE), Ok(limit));
     close(executable).unwrap();
     assert_eq!(read(regular, &mut byte), Ok(1));
     assert_eq!(&byte, b"D");

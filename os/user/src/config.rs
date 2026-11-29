@@ -47,6 +47,9 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_MONOTONIC_CLOCK => 202405,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
+        #[cfg(target_arch = "dcpu32")]
+        SC_OPEN_MAX => crate::resource::getrlimit(crate::resource::RLIMIT_NOFILE)?.rlim_cur as usize,
+        #[cfg(not(target_arch = "dcpu32"))]
         SC_OPEN_MAX => OPEN_MAX,
         SC_PAGESIZE => PAGE_SIZE as usize,
         SC_RTSIG_MAX => (SIGRTMAX - SIGRTMIN + 1) as usize,
