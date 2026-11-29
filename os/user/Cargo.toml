@@ -205,3 +205,9 @@ name = "dcpu32crt"
 path = "examples/crt0.rs"
 crate-type = ["rlib"]
 test = false
+
+[[bin]]
+name = "directory-probe"
+path = "src/bin/directory-probe.rs"
+test = false
+bench = false

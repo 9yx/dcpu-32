@@ -130,6 +130,19 @@ _Static_assert(sizeof(struct posix_dent) == 272 &&
 ssize_t check_directory(int fd, struct posix_dent *entry) {
     return posix_getdents(fd, entry, sizeof(*entry), DT_FORCE_TYPE);
 }
+_Static_assert(sizeof(struct dirent) == sizeof(struct posix_dent) &&
+               __builtin_offsetof(struct dirent, d_name) == 16, "directory stream ABI");
+int check_directory_stream(const char *path, struct dirent ***entries) {
+    DIR *dir = opendir(path);
+    if (!dir)
+        return -1;
+    long location = telldir(dir);
+    struct dirent *entry = readdir(dir);
+    if (entry)
+        seekdir(dir, location);
+    rewinddir(dir);
+    return closedir(dir) == 0 ? scandir(path, entries, 0, alphasort) : -1;
+}
 char *check_working_directory(int fd, char *buf, size_t size) {
     return chdir("/sub") == 0 && fchdir(fd) == 0 ? getcwd(buf, size) : 0;
 }
@@ -309,7 +322,14 @@ mkdir "$tmp/bin"
     "$tmp/main.o" "$out/$target/release/examples/libdcpu32crt.rlib" \
     "$out/$target/release/examples/libdcpu32c.a"
 chmod 755 "$tmp/bin/crt-test"
-tar --format=ustar -C "$tmp" -cf "$tmp/crt.ustar" bin
+mkdir "$tmp/catalog"
+index=23
+while [ "$index" -ge 0 ]; do
+    name=$(printf 'item-%02d' "$index")
+    touch "$tmp/catalog/$name"
+    index=$((index - 1))
+done
+tar --format=ustar -C "$tmp" -cf "$tmp/crt.ustar" bin catalog
 bins="$out/$target/release"
 for server in posix-server posix-server-9p; do
     set --
@@ -333,5 +353,11 @@ for server in posix-server posix-server-9p; do
     "$emulator" run "$tmp/heap.bin" 20000000 --ram-mib 16 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'heap ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$bins/directory-probe" "$bins/$server" \
+        "$tmp/directory.bin" "$@"
+    "$emulator" run "$tmp/directory.bin" 20000000 --ram-mib 16 \
+        --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
+    printf 'directory ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
 done

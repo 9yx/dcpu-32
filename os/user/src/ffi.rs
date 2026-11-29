@@ -1,12 +1,14 @@
 //! DCPU32 ILP32 C ABI. Rust clients can use the slice-based safe wrappers.
 
 mod allocation;
+mod directory;
 mod environment;
 mod exec;
 mod stdio;
 mod termination;
 mod vm;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
+pub use directory::*;
 pub(crate) use environment::caller_path;
 pub use environment::{environ, getenv};
 pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};

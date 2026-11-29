@@ -26,6 +26,7 @@ main:
     CALL formatted_abi
     CALL mapped_abi
     CALL heap_abi
+    CALL directory_abi
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -289,12 +290,36 @@ heap_abi:
     ADDI SP, SP, 32
     RET
 
+directory_abi:
+    ADDI SP, SP, -32
+    STW L, [SP+28]
+    STW I, [SP+24]
+    LA A, catalog_path
+    CALL opendir
+    BEQ A, ZERO, fail
+    SET I, A
+    CALL readdir
+    BEQ A, ZERO, fail
+    LDBU B, [A+16]
+    LI C, 46 ; '.'
+    BNE B, C, fail
+    LDBU B, [A+17]
+    BNE B, ZERO, fail
+    SET A, I
+    CALL closedir
+    BNE A, ZERO, fail
+    LDW I, [SP+24]
+    LDW L, [SP+28]
+    ADDI SP, SP, 32
+    RET
+
 fail:
     ADDI SP, SP, -16
     LI A, 79
     CALL _Exit
 
 .section .rodata
+catalog_path:  .asciz "/catalog"
 path:          .asciz "/bin/crt-test"
 binary_name:   .asciz "crt-test"
 program_name:  .asciz "p"
