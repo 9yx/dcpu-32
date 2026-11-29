@@ -383,6 +383,7 @@ ps -p 999999 -o comm= && exit 6
 check-cwd --ps-snapshot || exit 7
 test "$(check-cwd --ps-groups 7)" = '7 8 staff active' || exit 8
 check-cwd --ps-groups 8 && exit 9
+size=$(ps -p "$$" -o vsz=) && test "$size" -gt 0 && test "$((size % 4))" -eq 0 || exit 10
 cat /ps-success
 """
             ps_programs = {

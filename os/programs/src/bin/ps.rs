@@ -8,7 +8,7 @@ use dcpu32_programs::{accounts, io::{diagnostic, number, write_all}, startup::St
 use dcpu32_user::{
     allocator::Allocator,
     getpid,
-    process::{snapshot, ProcessStatus, MAX_TASKS},
+    process::{snapshot, snapshot_with_memory, ProcessStatus, MAX_TASKS},
 };
 
 dcpu32_programs::entry!(run);
@@ -48,7 +48,7 @@ impl Selection {
 #[derive(Clone, Copy)]
 enum Field {
     Pid, Parent, Group, Session, Uid, Euid, RealUser, User, Nice, State, Tty, Elapsed, Cpu, CpuPercent, Command,
-    Gid, Egid, RealGroup, EffectiveGroup,
+    Gid, Egid, RealGroup, EffectiveGroup, VirtualSize,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +85,7 @@ impl Field {
             b"etime" => (Self::Elapsed, b"ELAPSED"),
             b"time" => (Self::Cpu, b"TIME"),
             b"pcpu" => (Self::CpuPercent, b"%CPU"),
+            b"vsz" => (Self::VirtualSize, b"VSZ"),
             b"comm" => (Self::Command, b"COMMAND"),
             _ => return None,
         })
@@ -174,7 +175,11 @@ fn run(start: &Startup<'_>) -> i32 {
     let columns = if columns.is_empty() { DEFAULT } else { &columns };
     let mut records = [ProcessStatus::EMPTY; MAX_TASKS];
     let result = (|| {
-        let count = snapshot(&mut records)?;
+        let count = if columns.iter().any(|column| matches!(column.field, Field::VirtualSize)) {
+            snapshot_with_memory(&mut records)?
+        } else {
+            snapshot(&mut records)?
+        };
         let records = &records[..count];
         let pid = getpid()?;
         let caller = records.iter().find(|row| row.pid == pid).ok_or(dcpu32_user::ESRCH)?;
@@ -241,6 +246,7 @@ fn cell(row: &ProcessStatus, field: Field, output: &mut Vec<u8>, duration: &mut 
         Field::Euid => row.euid,
         Field::Gid => row.gid,
         Field::Egid => row.egid,
+        Field::VirtualSize => row.virtual_kib.expect("vsz requested a memory snapshot"),
         Field::RealUser | Field::User | Field::RealGroup | Field::EffectiveGroup => {
             let mut name = [0; 255];
             let (id, length) = match field {

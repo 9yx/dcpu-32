@@ -1183,7 +1183,10 @@ mod tests {
 
     #[test]
     fn process_snapshot_copies_only_visible_records_to_the_callers_root() {
-        use dcpu32_os_abi::process::{ProcessStatus, LEGACY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_WITH_GROUPS};
+        use dcpu32_os_abi::process::{
+            ProcessStatus, LEGACY_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES,
+            SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY,
+        };
 
         let mut kernel = boot_four_with_archive(true);
         let uid = UserIds { real: 1000, effective: 1000, saved: 1000 };
@@ -1205,6 +1208,7 @@ mod tests {
             let other = ProcessStatus::decode(bytes[RECORD_BYTES..].try_into().unwrap());
             assert_eq!((first.pid, other.pid, other.nice, other.elapsed_us), (1, 4, 9, 1_000));
             assert_eq!((other.gid, other.egid), (7, 8));
+            assert_eq!(other.virtual_kib, None);
             Ok(())
         });
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [2, RECORD_BYTES as u32, 0, 0]);
@@ -1215,6 +1219,28 @@ mod tests {
             Ok(())
         });
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [2, 0, 0, 0]);
+        kernel.tasks[3].state = State::Zombie(ChildStatus::Exited(0));
+        kernel.tasks[3].frame.root = 0;
+        let mut scans = 0;
+        kernel.snapshot_processes(CLIENT, 0x4000, 2, SNAPSHOT_WITH_MEMORY, &mut |operation| {
+            match operation {
+                BufferOperation::CountUserPages { root, output } => {
+                    assert_eq!(root, 0x2000);
+                    *output = 21;
+                    scans += 1;
+                }
+                BufferOperation::WriteUser { bytes, .. } => {
+                    assert_eq!(bytes.len(), 2 * MEMORY_RECORD_BYTES);
+                    let caller = ProcessStatus::decode_memory(bytes[..MEMORY_RECORD_BYTES].try_into().unwrap());
+                    let zombie = ProcessStatus::decode_memory(bytes[MEMORY_RECORD_BYTES..].try_into().unwrap());
+                    assert_eq!((caller.virtual_kib, zombie.virtual_kib), (Some(84), Some(0)));
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        });
+        assert_eq!(scans, 1);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [2, MEMORY_RECORD_BYTES as u32, 0, 0]);
     }
 
     fn boot_four_with_archive(archive: bool) -> Kernel {

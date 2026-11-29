@@ -164,6 +164,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
         assert_eq!(args.get(1), Some(b"after-exec".as_slice()));
         assert_eq!(getrlimit(RLIMIT_AS), Ok(EXEC_LIMIT));
         assert_eq!(unsafe { sigaltstack(None) }, Ok(SignalStack::DISABLED));
+        assert!(virtual_kib(dcpu32_user::getpid().unwrap()) <= EXEC_LIMIT.rlim_cur / 1024);
         fill_timer_slots();
         let page = unsafe { mmap(ptr::null_mut(), PAGE, RW, PRIVATE, -1, 0) }.unwrap();
         assert_eq!(page as u32, START);
@@ -171,6 +172,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
         let message = b"vm ok\n";
         exit(i32::from(write(1, message) != Ok(message.len())));
     }
+    unsafe { check_virtual_size() };
     unsafe { mappings() };
     unsafe { check_address_limit() };
     fill_timer_slots();
@@ -178,6 +180,43 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
         Ok(never) => match never {},
         Err(_) => panic!("exec failed"),
     }
+}
+
+fn virtual_kib(pid: u32) -> u32 {
+    use dcpu32_user::process::{snapshot_with_memory, ProcessStatus, MAX_TASKS};
+
+    let mut records = [ProcessStatus::EMPTY; MAX_TASKS];
+    let count = snapshot_with_memory(&mut records).unwrap();
+    records[..count].iter().find(|row| row.pid == pid).unwrap().virtual_kib.unwrap()
+}
+
+unsafe fn check_virtual_size() {
+    use dcpu32_user::{getpid, waitid, P_PID, WEXITED, WNOWAIT};
+
+    let pid = getpid().unwrap();
+    let before = virtual_kib(pid);
+    assert!(before > 0);
+    let base = mmap(ptr::null_mut(), PAGE + 1, PROT_NONE, PRIVATE, -1, 0).unwrap();
+    let extra = PAGE_SIZE / 1024;
+    assert_eq!(virtual_kib(pid), before + 2 * extra);
+    mprotect(base, PAGE, RW).unwrap();
+    assert_eq!(virtual_kib(pid), before + 2 * extra);
+    assert_eq!(mmap(base, PAGE, RW, PRIVATE | MAP_FIXED, -1, 0), Ok(base));
+    assert_eq!(virtual_kib(pid), before + 2 * extra);
+    munmap(base, PAGE).unwrap();
+    assert_eq!(virtual_kib(pid), before + extra);
+
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(virtual_kib(getpid().unwrap()), before + extra);
+        exit(0);
+    }
+    let child_status = waitid(P_PID, child as u32, WEXITED | WNOWAIT).unwrap().unwrap();
+    assert_eq!(child_status.status, 0);
+    assert_eq!(virtual_kib(child as u32), 0);
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    munmap(base.add(PAGE), PAGE).unwrap();
+    assert_eq!(virtual_kib(pid), before);
 }
 
 unsafe fn check_address_limit() {
@@ -216,7 +255,10 @@ unsafe fn check_address_limit() {
         exit(0);
     }
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    let size_before_exec = virtual_kib(dcpu32_user::getpid().unwrap());
+    assert!(size_before_exec > EXEC_LIMIT.rlim_cur / 1024);
     assert_eq!(execve(b"/bin/vm-probe", &[b"vm-probe", b"after-exec"], &[]), Err(ENOMEM));
+    assert_eq!(virtual_kib(dcpu32_user::getpid().unwrap()), size_before_exec);
     assert_eq!(last.read_volatile(), 81);
     setrlimit(RLIMIT_AS, EXEC_LIMIT).unwrap();
     // The old image is already larger than the new limit. Its pages stay

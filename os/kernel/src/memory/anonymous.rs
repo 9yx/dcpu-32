@@ -93,26 +93,6 @@ impl Tables {
         (range.start / TABLE_SIZE)..range.end.div_ceil(TABLE_SIZE)
     }
 
-    fn user_pages(&self) -> Result<u32, u32> {
-        let mut pages = 0;
-        for index in 0..ENTRIES {
-            let entry = unsafe { self.directory(index).read() };
-            if entry == 0 {
-                continue;
-            }
-            if entry & !FRAME != 1 {
-                return Err(EFAULT);
-            }
-            let table = self.ram.frame(entry & FRAME)?;
-            for index in 0..ENTRIES {
-                let pte = unsafe { self.ram.word(table + index * 4).read() };
-                // Present user mappings consume address space even with PROT_NONE.
-                pages += u32::from(pte & 0x11 == 0x11);
-            }
-        }
-        Ok(pages)
-    }
-
     fn find(&self, hint: u32, length: u32) -> Result<Range<u32>, u32> {
         if let Ok(hint) = range(hint & FRAME, length) {
             if Self::pages(hint.clone()).all(|page| self.mapping(page) == 0) {
@@ -160,7 +140,7 @@ impl Tables {
             }
         }
         if added != 0 && request.address_limit != RLIM_INFINITY
-            && self.user_pages()? + added > request.address_limit / PAGE
+            && self.ram.user_pages(self.root)? + added > request.address_limit / PAGE
         {
             return Err(ENOMEM);
         }

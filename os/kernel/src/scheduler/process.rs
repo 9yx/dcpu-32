@@ -1,7 +1,10 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, BufferOperation, Kernel, State, Task, ECHILD, EINVAL, SERVER};
-use dcpu32_os_abi::process::{ProcessStatus, LEGACY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_WITH_GROUPS};
+use dcpu32_os_abi::process::{
+    ProcessStatus, LEGACY_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_WITH_GROUPS,
+    SNAPSHOT_WITH_MEMORY,
+};
 use super::signal::SignalOrigin;
 use dcpu32_os_abi::signal::{
     CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, RESTART_DEFERRED,
@@ -122,9 +125,10 @@ impl Kernel {
         let stride = match version {
             0 => LEGACY_RECORD_BYTES,
             SNAPSHOT_WITH_GROUPS => RECORD_BYTES,
+            SNAPSHOT_WITH_MEMORY => MEMORY_RECORD_BYTES,
             _ => return self.tasks[caller].error(EINVAL),
         };
-        let mut records = [0; MAX_TASKS * RECORD_BYTES];
+        let mut records = [0; MAX_TASKS * MEMORY_RECORD_BYTES];
         let mut count = 0;
         let euid = self.tasks[caller].user_ids.effective;
         for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
@@ -147,6 +151,19 @@ impl Kernel {
             } else {
                 b'S'
             };
+            let virtual_kib = if version == SNAPSHOT_WITH_MEMORY {
+                let mut pages = 0;
+                if state != b'Z' {
+                    if let Err(errno) = transfer(BufferOperation::CountUserPages {
+                        root: task.frame.root, output: &mut pages,
+                    }) {
+                        return self.tasks[caller].error(errno);
+                    }
+                }
+                Some(pages * (dcpu32_os_abi::vm::PAGE_SIZE / 1024))
+            } else {
+                None
+            };
             let record = ProcessStatus {
                 pid: task.pid, parent: task.parent, pgid: task.membership.group,
                 sid: task.membership.session, uid: ids.real, euid: ids.effective,
@@ -154,14 +171,14 @@ impl Kernel {
                 nice: i32::from(task.nice), state,
                 console: self.tasks[0].alive() && task.membership.session == CONSOLE_SESSION,
                 elapsed_us: self.clock_elapsed.saturating_sub(task.started_us),
-                cpu_us: task.cpu_times.total_us(), command: task.command,
+                cpu_us: task.cpu_times.total_us(), command: task.command, virtual_kib,
             };
             let offset = count * stride;
             let bytes = &mut records[offset..offset + stride];
-            if version == SNAPSHOT_WITH_GROUPS {
-                record.encode(bytes.try_into().unwrap());
-            } else {
-                record.encode_legacy(bytes.try_into().unwrap());
+            match version {
+                SNAPSHOT_WITH_MEMORY => record.encode_memory(bytes.try_into().unwrap()),
+                SNAPSHOT_WITH_GROUPS => record.encode(bytes.try_into().unwrap()),
+                _ => record.encode_legacy(bytes.try_into().unwrap()),
             }
             count += 1;
         }

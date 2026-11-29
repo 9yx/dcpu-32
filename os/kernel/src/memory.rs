@@ -87,6 +87,10 @@ impl ForkMemory {
             BufferOperation::Copy(request) => unsafe { self.copy_to_caller_in(0, request) },
             BufferOperation::ReadUser { root, address, output } => ram.copy_user(root, address, output),
             BufferOperation::WriteUser { root, address, bytes } => ram.write_user(root, address, bytes),
+            BufferOperation::CountUserPages { root, output } => {
+                *output = ram.user_pages(root)?;
+                Ok(())
+            }
             BufferOperation::Describe { root, address, spans } => {
                 if address == 0 {
                     return Err(EFAULT);
@@ -369,6 +373,27 @@ impl Ram {
             return Err(EFAULT);
         }
         Ok(address)
+    }
+
+    fn user_pages(&self, root: u32) -> Result<u32, u32> {
+        let root = self.frame(root)?;
+        let mut pages = 0;
+        for index in 0..ENTRIES {
+            let entry = unsafe { self.word(root + index * 4).read() };
+            if entry == 0 {
+                continue;
+            }
+            if entry & !FRAME != 1 {
+                return Err(EFAULT);
+            }
+            let table = self.frame(entry & FRAME)?;
+            for index in 0..ENTRIES {
+                let pte = unsafe { self.word(table + index * 4).read() };
+                // Present user mappings consume address space even with PROT_NONE.
+                pages += u32::from(pte & 0x11 == 0x11);
+            }
+        }
+        Ok(pages)
     }
 
     fn user_pte(&self, root: u32, va: u32) -> Result<u32, u32> {

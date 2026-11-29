@@ -3,22 +3,44 @@ pub use dcpu32_os_abi::{process::ProcessStatus, MAX_TASKS};
 
 #[cfg(target_arch = "dcpu32")]
 pub fn snapshot(output: &mut [ProcessStatus]) -> Result<usize, u32> {
-    use dcpu32_os_abi::process::{RECORD_BYTES, SNAPSHOT, SNAPSHOT_WITH_GROUPS};
+    snapshot_inner(output, false)
+}
 
-    let mut bytes = [0; MAX_TASKS * RECORD_BYTES];
+/// Include the mapped virtual address space size in each returned record.
+#[cfg(target_arch = "dcpu32")]
+pub fn snapshot_with_memory(output: &mut [ProcessStatus]) -> Result<usize, u32> {
+    snapshot_inner(output, true)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn snapshot_inner(output: &mut [ProcessStatus], memory: bool) -> Result<usize, u32> {
+    use dcpu32_os_abi::process::{
+        MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT, SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY,
+    };
+
+    let (version, stride) = if memory {
+        (SNAPSHOT_WITH_MEMORY, MEMORY_RECORD_BYTES)
+    } else {
+        (SNAPSHOT_WITH_GROUPS, RECORD_BYTES)
+    };
+    let mut bytes = [0; MAX_TASKS * MEMORY_RECORD_BYTES];
     let capacity = output.len().min(MAX_TASKS);
     let reply = crate::transport::invoke(
-        SNAPSHOT, bytes.as_mut_ptr() as u32, [capacity as u32, SNAPSHOT_WITH_GROUPS, 0, 0],
+        SNAPSHOT, bytes.as_mut_ptr() as u32, [capacity as u32, version, 0, 0],
     );
     let count = reply.words[0] as usize;
     if reply.status != 0 {
         return Err(if count == 0 { crate::EIO } else { reply.words[0] });
     }
-    if count > capacity || reply.words[1] != RECORD_BYTES as u32 {
+    if count > capacity || reply.words[1] != stride as u32 {
         return Err(crate::EIO);
     }
-    for (row, encoded) in output[..count].iter_mut().zip(bytes.chunks_exact(RECORD_BYTES)) {
-        *row = ProcessStatus::decode(encoded.try_into().unwrap());
+    for (row, encoded) in output[..count].iter_mut().zip(bytes.chunks_exact(stride)) {
+        *row = if memory {
+            ProcessStatus::decode_memory(encoded.try_into().unwrap())
+        } else {
+            ProcessStatus::decode(encoded.try_into().unwrap())
+        };
     }
     Ok(count)
 }
