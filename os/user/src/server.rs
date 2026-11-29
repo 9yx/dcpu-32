@@ -13,21 +13,25 @@ use crate::{
     resource::{FileSizeLimit, Rlimit, RLIMIT_FSIZE, RLIMIT_NOFILE},
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
     terminal::Terminal,
-    termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW, TOSTOP},
+    termios::{Termios, READ_CONTROLS_PRESENT, TCSADRAIN, TCSAFLUSH, TCSANOW, TOSTOP},
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
     ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, EPERM, ERANGE, ESPIPE,
     NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
     W_OK, X_OK,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
-use dcpu32_os_abi::signal::{RESTART_DEFERRED, SIGPIPE, SIGTTIN, SIGTTOU, SIGXFSZ};
+#[cfg(test)]
+use dcpu32_os_abi::signal::RESTART_DEFERRED;
+use dcpu32_os_abi::signal::{SIGPIPE, SIGTTIN, SIGTTOU, SIGXFSZ};
 pub use crate::filesystem::{ArchivePort, RemoteHandle};
 
 mod locks;
 mod pipe_io;
 mod poll;
+mod terminal_io;
 use poll::PollRequest;
 use pipe_io::{PipeRequest, PipeState};
+use terminal_io::TerminalRead;
 
 const ENOSYS: u32 = 38;
 
@@ -105,7 +109,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     next_pending: usize,
     pending_io: u32,
     terminal_waiters: u32,
-    terminal_counts: [usize; MAX_TASKS],
+    terminal_reads: [TerminalRead; MAX_TASKS],
     poll_waiters: u32,
     terminal_pollers: u32,
     poll_clock: fn() -> Result<u64, u32>,
@@ -144,7 +148,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             next_pending: 0,
             pending_io: 0,
             terminal_waiters: 0,
-            terminal_counts: [0; MAX_TASKS],
+            terminal_reads: [TerminalRead::EMPTY; MAX_TASKS],
             poll_waiters: 0,
             terminal_pollers: 0,
             poll_clock: || Err(ENOSYS),
@@ -297,34 +301,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             PipeRequest::Reply(reply) => return Some(reply),
             PipeRequest::Other => (),
         }
-        if operation == READ {
-            let count = (request[0] >> 16) as usize;
+        if matches!(operation, READ | READ_BUFFER | READ_VECTOR) {
             let file = process.descriptors.get(request[1]);
-            let Ok(console @ OpenFile::Console(_, End::Read)) = file else {
-                return Some(self.read_inline_file(file, count));
-            };
-            let access = if (1..=INLINE).contains(&count) {
-                (self.terminal_access)(caller, SIGTTIN)
-            } else {
-                Ok(())
-            };
-            match access {
-                Ok(()) => {
-                    if let Some(reply) = self.terminal_read(count, put, || get(false)) {
-                        return Some(reply);
-                    }
-                    if self.files.is_nonblocking(console) {
-                        return Some([crate::EAGAIN, 0, 0, 0]);
-                    }
-                }
-                // Default stops keep the read attached. A caught stop uses
-                // the standard deferred cancellation and restart path.
-                Err(RESTART_DEFERRED) => (),
-                Err(errno) => return Some([errno, 0, 0, 0]),
+            if let Ok(console @ OpenFile::Console(_, End::Read)) = file {
+                let nonblocking = self.files.is_nonblocking(console);
+                return self.begin_terminal_read(slot, request, nonblocking, put, || get(false));
             }
-            self.terminal_waiters |= 1 << slot;
-            self.terminal_counts[slot] = count;
-            return None;
+            if operation == READ {
+                return Some(self.read_inline_file(file, (request[0] >> 16) as usize));
+            }
         }
         let size_limit = FileSizeLimit::new(process.file_size.rlim_cur);
         let mut request_context = Request {
@@ -450,45 +435,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.terminal.take_signal()
     }
 
-    pub fn next_terminal_reply(
-        &mut self, put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
-    ) -> Option<(u32, Message)> {
-        if !self.waits_for_terminal() {
-            return None;
-        }
-        let (ready, denied) = (self.terminal_readers)(self.terminal_waiters);
-        let failed = self.terminal_waiters & denied;
-        let eligible = self.terminal_waiters & ready;
-        let slot = if failed != 0 {
-            failed.trailing_zeros() as usize
-        } else if eligible != 0 {
-            eligible.trailing_zeros() as usize
-        } else {
-            return None;
-        };
-        let reply = if failed == 0 {
-            self.terminal_read(self.terminal_counts[slot], put, get)?
-        } else {
-            [crate::EIO, 0, 0, 0]
-        };
-        self.terminal_waiters &= !(1 << slot);
-        Some((self.processes[slot].pid, reply))
-    }
-
-    fn terminal_read(
-        &mut self, count: usize, put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
-    ) -> Option<Message> {
-        let mut bytes = [0; INLINE];
-        let Some(output) = bytes.get_mut(..count) else {
-            return Some([EINVAL, 0, 0, 0]);
-        };
-        match self.terminal.read(output, put, get) {
-            Ok(Some(n)) => Some(read_reply(n as u32, bytes)),
-            Ok(None) => None,
-            Err(errno) => Some([errno, 0, 0, 0]),
-        }
-    }
-
     fn read_inline_file(&mut self, file: Result<OpenFile, u32>, count: usize) -> Message {
         if count > INLINE {
             return [EINVAL, 0, 0, 0];
@@ -529,7 +475,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     pub fn io_deadline(&self) -> Option<u64> {
-        self.poll_deadline().into_iter().chain(self.files.connect_deadline()).min()
+        self.poll_deadline().into_iter().chain(self.files.connect_deadline())
+            .chain(self.terminal_deadline()).min()
     }
 
     pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {
@@ -608,6 +555,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.fifo_wait = None;
         old.lock_wait = None;
         self.pending_io &= !(1 << slot);
+        self.terminal_waiters &= !(1 << slot);
         self.clear_poll(slot);
         Ok(child)
     }
@@ -814,10 +762,18 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if let Err(errno) = self.check_terminal(fd) {
                     return [errno, 0, 0, 0];
                 }
-                let (flags, chars) = self.terminal.attrs.encode();
-                return [0, flags, chars, 0];
+                let attrs = self.terminal.attrs;
+                let (flags, chars) = attrs.encode();
+                return [0, flags, chars, READ_CONTROLS_PRESENT | u32::from(attrs.read_controls())];
             }
-            TCSETATTR => self.set_attrs(caller, fd, count as u32, lo, hi, get),
+            TCSETATTR | TCSETATTR_TIMED => {
+                let timed = header & 0xffff == TCSETATTR_TIMED;
+                let controls = timed.then_some((fd >> 16) as u16);
+                let fd = if timed { fd & 0xffff } else { fd };
+                let attrs = Termios::decode(lo, hi, self.terminal.attrs);
+                let attrs = controls.map_or(attrs, |value| attrs.with_read_controls(value));
+                self.set_attrs(caller, fd, count as u32, attrs, get)
+            }
             TCGETPGRP | TCSETPGRP => self.check_terminal(fd).and_then(|()| {
                 if header == TCGETPGRP {
                     (self.foreground)(caller, 0)
@@ -1710,8 +1666,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         caller: u32,
         fd: u32,
         action: u32,
-        flags: u32,
-        chars: u32,
+        attrs: Termios,
         mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<u32, u32> {
         self.check_terminal(fd)?;
@@ -1723,7 +1678,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             while get(false)?.is_some() {}
             self.terminal.flush_input();
         }
-        self.terminal.attrs = Termios::decode(flags, chars, self.terminal.attrs);
+        self.terminal.attrs = attrs;
         Ok(0)
     }
 }
@@ -1981,7 +1936,7 @@ mod tests {
         let (flags, _) = expected.encode();
         assert_eq!(
             server.dispatch(1, [TCGETATTR, 2, 0, 0], |_| panic!(), |_| panic!()),
-            [0, flags, chars, 0]
+            [0, flags, chars, READ_CONTROLS_PRESENT | 1]
         );
         let reply = server.dispatch(1, [READ | 1 << 16, 0, 0, 0], |_| panic!(), |block| {
             assert!(!block);

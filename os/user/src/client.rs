@@ -258,9 +258,10 @@ pub fn tcsetpgrp(fd: i32, group: i32) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn tcgetattr(fd: i32) -> Result<crate::termios::Termios, u32> {
-    use crate::termios::Termios;
-    let [_, flags, chars, _] = call_words([TCGETATTR, fd as u32, 0, 0])?;
-    Ok(Termios::decode(flags, chars, Termios::INITIAL))
+    use crate::termios::{Termios, READ_CONTROLS_PRESENT};
+    let [_, flags, chars, controls] = call_words([TCGETATTR, fd as u32, 0, 0])?;
+    let attrs = Termios::decode(flags, chars, Termios::INITIAL);
+    Ok(if controls & READ_CONTROLS_PRESENT != 0 { attrs.with_read_controls(controls as u16) } else { attrs })
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -270,7 +271,9 @@ pub fn tcsetattr(fd: i32, action: u32, attrs: &crate::termios::Termios) -> Resul
         return Err(crate::EINVAL);
     }
     let (flags, chars) = attrs.encode();
-    call([TCSETATTR | action << 16, fd as u32, flags, chars]).map(|_| ())
+    let fd = u16::try_from(fd).map_err(|_| crate::EBADF)?;
+    let descriptor = u32::from(fd) | (u32::from(attrs.read_controls()) << 16);
+    call([TCSETATTR_TIMED | action << 16, descriptor, flags, chars]).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]

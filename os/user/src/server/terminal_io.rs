@@ -1,0 +1,217 @@
+//! Terminal requests keep their input queued until a read can complete.
+use super::{read_reply, BlockDevice, Server, SIGTTIN};
+use crate::{
+    protocol::{Message, INLINE, READ, READ_BUFFER, READ_PIPE, READ_VECTOR},
+    terminal::ReadTimer,
+    termios::ICANON,
+    EAGAIN, EINVAL, EIO, ENOTSUP,
+};
+use dcpu32_os_abi::{signal::RESTART_DEFERRED, IO_BUFFER_MAX};
+
+#[derive(Clone, Copy)]
+enum Delivery {
+    Inline,
+    Buffer,
+    Vector,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        archive::NoDisk,
+        protocol::{GETPID, TCGETATTR, TCSETATTR, TCSETATTR_TIMED},
+        termios::{Termios, READ_CONTROLS_PRESENT},
+    };
+
+    #[test]
+    fn legacy_attributes_leave_read_controls_and_pending_timeouts_intact() {
+        let mut server = Server::new().with_poll_clock(|| Ok(17));
+        let mut attrs = Termios::INITIAL;
+        attrs.c_lflag = 0;
+        let (flags, chars) = attrs.encode();
+        let controls = u32::from(u16::from_le_bytes([0, 1]));
+        assert_eq!(server.dispatch(1, [TCSETATTR_TIMED, controls << 16, flags, chars], |_| {}, |_| Ok(None)), [0; 4]);
+        assert_eq!(server.dispatch(1, [TCSETATTR, 0, flags, chars], |_| {}, |_| Ok(None)), [0; 4]);
+        assert_eq!(server.dispatch(1, [TCGETATTR, 0, 0, 0], |_| {}, |_| Ok(None)),
+            [0, flags, chars, READ_CONTROLS_PRESENT | controls]);
+        assert_eq!(server.request(1, [READ | 1 << 16, 0, 0, 0], |_| {}, |_| Ok(None)), None);
+        assert_eq!(server.io_deadline(), Some(100_017));
+        assert_eq!(server.dispatch(3, [GETPID, 0, 0, 0], |_| {}, |_| Ok(None)), [0, 3, 0, 0]);
+        assert!(server.cancel_io(1));
+        assert_eq!(server.io_deadline(), None);
+    }
+
+    #[test]
+    fn failed_bulk_copy_leaves_raw_bytes_for_the_next_read() {
+        const EFAULT: u32 = 14;
+        let mut scratch = [0; 32];
+        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_buffer_copy(|_, _| Err(EFAULT));
+        server.terminal.attrs.c_lflag = 0;
+        let mut input = b"ab".iter().copied();
+        assert_eq!(
+            server.dispatch(1, [READ_BUFFER, 0, 0, 16], |_| {}, |_| Ok(input.next())),
+            [EFAULT, 0, 0, 0]
+        );
+        assert_eq!(
+            server.dispatch(1, [READ | 2 << 16, 0, 0, 0], |_| {}, |_| Ok(None)),
+            read_reply(2, *b"ab\0\0\0\0\0\0")
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TerminalRead {
+    count: usize,
+    delivery: Delivery,
+    timer: ReadTimer,
+}
+
+impl TerminalRead {
+    pub(super) const EMPTY: Self = Self { count: 0, delivery: Delivery::Inline, timer: ReadTimer::IDLE };
+
+    fn decode([header, _, _, length]: Message) -> Result<Self, u32> {
+        let (count, delivery) = match header & 0xffff {
+            READ if (header >> 16) as usize <= INLINE => ((header >> 16) as usize, Delivery::Inline),
+            READ_BUFFER if header == READ_BUFFER && length as usize <= IO_BUFFER_MAX => {
+                (length as usize, Delivery::Buffer)
+            }
+            READ_VECTOR if header == READ_VECTOR && length <= i32::MAX as u32 => {
+                ((length as usize).min(IO_BUFFER_MAX), Delivery::Vector)
+            }
+            _ => return Err(EINVAL),
+        };
+        Ok(Self { count, delivery, timer: ReadTimer::IDLE })
+    }
+}
+
+impl<D: BlockDevice> Server<'_, D> {
+    pub(super) fn begin_terminal_read(
+        &mut self, slot: usize, request: Message, nonblocking: bool,
+        put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
+    ) -> Option<Message> {
+        let mut read = match TerminalRead::decode(request) {
+            Ok(read) => read,
+            Err(errno) => return Some([errno, 0, 0, 0]),
+        };
+        if read.count == 0 {
+            return Some([0; 4]);
+        }
+        if self.terminal.attrs.c_lflag & ICANON != 0 && !matches!(read.delivery, Delivery::Inline) {
+            return Some([ENOTSUP, 0, 0, 0]);
+        }
+        let caller = self.processes[slot].pid;
+        match (self.terminal_access)(caller, SIGTTIN) {
+            Ok(()) => {
+                if let Some(reply) = self.try_terminal_read(caller, &mut read, nonblocking, put, get) {
+                    return Some(reply);
+                }
+                if nonblocking {
+                    return Some([EAGAIN, 0, 0, 0]);
+                }
+            }
+            // Stopped readers keep their grant until the terminal allows them to resume.
+            Err(RESTART_DEFERRED) => (),
+            Err(errno) => return Some([errno, 0, 0, 0]),
+        }
+        self.terminal_reads[slot] = read;
+        self.terminal_waiters |= 1 << slot;
+        None
+    }
+
+    pub fn next_terminal_reply(
+        &mut self, mut put: impl FnMut(u8), mut get: impl FnMut() -> Result<Option<u8>, u32>,
+    ) -> Option<(u32, Message)> {
+        if !self.waits_for_terminal() {
+            return None;
+        }
+        let (allowed, denied) = (self.terminal_readers)(self.terminal_waiters);
+        let mut waiters = self.terminal_waiters;
+        while waiters != 0 {
+            let slot = waiters.trailing_zeros() as usize;
+            let bit = 1 << slot;
+            waiters &= !bit;
+            let caller = self.processes[slot].pid;
+            if denied & bit != 0 {
+                self.terminal_waiters &= !bit;
+                return Some((caller, [EIO, 0, 0, 0]));
+            }
+            if allowed & bit == 0 {
+                self.terminal_reads[slot].timer = ReadTimer::IDLE;
+                continue;
+            }
+            let mut read = self.terminal_reads[slot];
+            let reply = self.try_terminal_read(caller, &mut read, false, &mut put, &mut get);
+            self.terminal_reads[slot] = read;
+            if let Some(reply) = reply {
+                self.terminal_waiters &= !bit;
+                return Some((caller, reply));
+            }
+        }
+        None
+    }
+
+    pub(super) fn terminal_deadline(&self) -> Option<u64> {
+        let mut waiters = self.terminal_waiters;
+        let mut earliest = None;
+        while waiters != 0 {
+            let slot = waiters.trailing_zeros() as usize;
+            waiters &= waiters - 1;
+            if let Some(deadline) = self.terminal_reads[slot].timer.deadline {
+                earliest = Some(earliest.map_or(deadline, |previous: u64| previous.min(deadline)));
+            }
+        }
+        earliest
+    }
+
+    fn try_terminal_read(
+        &mut self, caller: u32, read: &mut TerminalRead, nonblocking: bool,
+        put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
+    ) -> Option<Message> {
+        let mut bytes = [0; INLINE];
+        if self.terminal.attrs.c_lflag & ICANON != 0 {
+            read.timer = ReadTimer::IDLE;
+            if !matches!(read.delivery, Delivery::Inline) {
+                return Some([ENOTSUP, 0, 0, 0]);
+            }
+            return match self.terminal.read(&mut bytes[..read.count], put, get) {
+                Ok(count) => count.map(|n| read_reply(n as u32, bytes)),
+                Err(errno) => Some([errno, 0, 0, 0]),
+            };
+        }
+
+        if let Err(errno) = self.terminal.poll_input(get) {
+            return Some([errno, 0, 0, 0]);
+        }
+        let available = self.terminal.raw_available();
+        let ready = if nonblocking {
+            Ok(available != 0)
+        } else {
+            read.timer.ready(self.terminal.attrs.read_controls(), read.count, available, self.poll_clock)
+        };
+        match ready {
+            Ok(false) => return None,
+            Err(errno) => return Some([errno, 0, 0, 0]),
+            Ok(true) => (),
+        }
+        if matches!(read.delivery, Delivery::Inline) {
+            let count = self.terminal.raw_prefix(&mut bytes[..read.count]);
+            self.terminal.consume_raw(count, put);
+            return Some(read_reply(count as u32, bytes));
+        }
+        let count = available.min(read.count);
+        if count != 0 {
+            let Some(output) = self.scratch.get_mut(..count) else {
+                return Some([EIO, 0, 0, 0]);
+            };
+            self.terminal.raw_prefix(output);
+            if let Err(errno) = (self.copy_caller)(caller, output) {
+                return Some([errno, 0, 0, 0]);
+            }
+            self.terminal.consume_raw(count, put);
+        }
+        let flag = if matches!(read.delivery, Delivery::Buffer) { READ_PIPE } else { 0 };
+        Some([0, count as u32 | flag, 0, 0])
+    }
+}

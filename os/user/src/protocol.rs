@@ -154,6 +154,8 @@ pub(crate) const TRUNCATE: u32 = 99;
 // Both receive the selector in X and return the value in the result word.
 pub(crate) const PATHCONF_FETCH: u32 = 100;
 pub(crate) const FPATHCONF: u32 = 101;
+// Like TCSETATTR, with VMIN and VTIME in the high bytes of C.
+pub(crate) const TCSETATTR_TIMED: u32 = 102;
 // A blocking pipe write completed a prefix of a vector larger than PIPE_BUF.
 pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.
@@ -172,4 +174,5 @@ const _: () = assert!(AT_PAIR_HEADER + 2 * (PATH_MAX - 1) <= dcpu32_os_abi::IO_B
 // A complete regular-file chunk may be followed by another request. Terminal
 // reads preserve the user's short-read boundary even when the chunk is full.
 pub(crate) const READ_REGULAR: u32 = 1 << 31;
+// Buffered reads from pipes and terminals complete in one request.
 pub(crate) const READ_PIPE: u32 = 1 << 30;

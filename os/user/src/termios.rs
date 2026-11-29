@@ -24,6 +24,7 @@ pub const NCCS: usize = 8;
 const HAS_VSUSP: u32 = 1 << 21;
 const HAS_TOSTOP: u32 = 1 << 23;
 const LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH | TOSTOP;
+pub(crate) const READ_CONTROLS_PRESENT: u32 = 1 << 31;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,9 +63,18 @@ impl Termios {
         Self {
             c_iflag: flags & ICRNL,
             c_lflag: local,
-            c_cc: [eof, erase, kill, eol, 1, 0, (flags >> 8) as u8, susp],
+            c_cc: [eof, erase, kill, eol, previous.c_cc[VMIN], previous.c_cc[VTIME], (flags >> 8) as u8, susp],
             ..Self::INITIAL
         }
+    }
+
+    pub(crate) fn read_controls(self) -> u16 {
+        u16::from_le_bytes([self.c_cc[VMIN], self.c_cc[VTIME]])
+    }
+
+    pub(crate) fn with_read_controls(mut self, value: u16) -> Self {
+        [self.c_cc[VMIN], self.c_cc[VTIME]] = value.to_le_bytes();
+        self
     }
 }
 

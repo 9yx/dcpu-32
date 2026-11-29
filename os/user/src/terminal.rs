@@ -5,6 +5,42 @@ use dcpu32_os_abi::signal::{SIGINT, SIGTSTP};
 pub(crate) const MAX_CANON: usize = 256;
 pub(crate) const INPUT_BYTES: usize = 1024;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReadTimer {
+    controls: u16,
+    observed: usize,
+    pub(crate) deadline: Option<u64>,
+}
+
+impl ReadTimer {
+    pub(crate) const IDLE: Self = Self { controls: 0, observed: 0, deadline: None };
+
+    pub(crate) fn ready(
+        &mut self, controls: u16, capacity: usize, available: usize,
+        clock: impl FnOnce() -> Result<u64, u32>,
+    ) -> Result<bool, u32> {
+        if self.controls != controls {
+            *self = Self { controls, ..Self::IDLE };
+        }
+        let [min, time] = controls.to_le_bytes();
+        let minimum = capacity.min(usize::from(min));
+        if available >= minimum && (min != 0 || time == 0 || available != 0) {
+            return Ok(true);
+        }
+        if time == 0 || (min != 0 && available == 0) {
+            self.deadline = None;
+            self.observed = available;
+            return Ok(false);
+        }
+        let now = clock()?;
+        if self.deadline.is_none() || (min != 0 && available > self.observed) {
+            self.deadline = Some(now.saturating_add(u64::from(time) * 100_000));
+        }
+        self.observed = available;
+        Ok(self.deadline.is_some_and(|deadline| now >= deadline))
+    }
+}
+
 pub(crate) struct Terminal {
     pub attrs: Termios,
     line: [u8; MAX_CANON],
@@ -102,7 +138,36 @@ impl Terminal {
             self.prepare_line(put, &mut || Ok(None)).expect("in-memory terminal");
             self.ready
         } else {
-            self.ready || self.length != 0 || self.count != 0
+            let min = self.attrs.c_cc[VMIN];
+            let threshold = if self.attrs.c_cc[VTIME] == 0 { usize::from(min).max(1) } else { 1 };
+            self.raw_available() >= threshold
+        }
+    }
+
+    pub(crate) fn raw_available(&self) -> usize {
+        self.length - self.consumed + self.count
+    }
+
+    pub(crate) fn raw_prefix(&self, output: &mut [u8]) -> usize {
+        let line = output.len().min(self.length - self.consumed);
+        output[..line].copy_from_slice(&self.line[self.consumed..self.consumed + line]);
+        let queued = (output.len() - line).min(self.count);
+        for (index, byte) in output[line..line + queued].iter_mut().enumerate() {
+            *byte = self.map_input(self.queued[(self.first + index) % INPUT_BYTES]);
+        }
+        line + queued
+    }
+
+    pub(crate) fn consume_raw(&mut self, count: usize, mut put: impl FnMut(u8)) {
+        let line = count.min(self.length - self.consumed);
+        self.consumed += line;
+        if self.consumed == self.length {
+            self.discard_line();
+        }
+        for _ in line..count {
+            self.echo(self.map_input(self.queued[self.first]), &mut put);
+            self.first = (self.first + 1) % INPUT_BYTES;
+            self.count -= 1;
         }
     }
 
@@ -206,6 +271,36 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interbyte_timer_starts_after_input_and_restarts_on_more_input() {
+        let controls = u16::from_le_bytes([4, 1]);
+        let mut timer = ReadTimer::IDLE;
+        assert_eq!(timer.ready(controls, 16, 0, || panic!()), Ok(false));
+        assert_eq!(timer.deadline, None);
+        assert_eq!(timer.ready(controls, 16, 1, || Ok(20)), Ok(false));
+        assert_eq!(timer.deadline, Some(100_020));
+        assert_eq!(timer.ready(controls, 16, 3, || Ok(80_000)), Ok(false));
+        assert_eq!(timer.deadline, Some(180_000));
+        assert_eq!(timer.ready(controls, 16, 3, || Ok(179_999)), Ok(false));
+        assert_eq!(timer.ready(controls, 16, 3, || Ok(180_000)), Ok(true));
+        assert_eq!(timer.ready(controls, 16, 0, || panic!()), Ok(false));
+        assert_eq!(timer.deadline, None);
+        assert_eq!(timer.ready(controls, 2, 2, || panic!()), Ok(true));
+    }
+
+    #[test]
+    fn minimum_only_immediate_and_relative_timeout_modes() {
+        let mut timer = ReadTimer::IDLE;
+        assert_eq!(timer.ready(0, 16, 0, || panic!()), Ok(true));
+        assert_eq!(timer.ready(3, 16, 2, || panic!()), Ok(false));
+        assert_eq!(timer.ready(3, 16, 3, || panic!()), Ok(true));
+        let controls = u16::from_le_bytes([0, 2]);
+        assert_eq!(timer.ready(controls, 16, 0, || Ok(100)), Ok(false));
+        assert_eq!(timer.deadline, Some(200_100));
+        assert_eq!(timer.ready(controls, 16, 0, || Ok(200_100)), Ok(true));
+        assert_eq!(timer.ready(controls, 16, 1, || panic!()), Ok(true));
+    }
 
     #[test]
     fn interrupt_discards_earlier_input_and_respects_noflsh() {

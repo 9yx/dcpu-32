@@ -1,0 +1,47 @@
+"""Drive raw terminal reads through both POSIX server boot profiles."""
+import select
+import subprocess
+import sys
+
+
+def expect(process, expected):
+    ready, _, _ = select.select([process.stdout], [], [], 6)
+    assert ready, expected
+    actual = process.stdout.readline()
+    assert actual == expected, (expected, actual)
+
+
+def send(process, data):
+    assert process.stdin.write(data) == len(data)
+    process.stdin.flush()
+
+
+emulator, *images = sys.argv[1:]
+for image in images:
+    for mode in ([], ["--no-cache"]):
+        with subprocess.Popen(
+            [emulator, "run", image, "160000000", "--ram-mib", "16", "--console", *mode],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+        ) as process:
+            try:
+                expect(process, b"minimum\n")
+                send(process, b"abcdef")
+                assert not select.select([process.stdout], [], [], 0.03)[0]
+                send(process, b"ghijkl")
+                expect(process, b"vector\n")
+                send(process, b"mnopqrstuvwx")
+                expect(process, b"interbyte\n")
+                assert not select.select([process.stdout], [], [], 0.15)[0]
+                send(process, b"xy")
+                expect(process, b"nonblocking\n")
+                send(process, b"end")
+                expect(process, b"terminal timing ok\n")
+                expect(process, b"console: stopped\n")
+                assert process.wait(timeout=6) == 0
+            except BaseException:
+                if process.poll() is None:
+                    process.kill()
+                _, diagnostics = process.communicate()
+                print(diagnostics.decode(errors="replace"), file=sys.stderr)
+                raise
+print("Noncanonical VMIN and VTIME passed for timed, buffered, vector and nonblocking reads")
