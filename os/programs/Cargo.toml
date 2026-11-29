@@ -54,6 +54,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "rm"
+test = false
+bench = false
+
+[[bin]]
 name = "touch"
 test = false
 bench = false

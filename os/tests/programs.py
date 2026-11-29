@@ -1585,6 +1585,70 @@ for entry in .ln-* out/.ln-*; do test ! -e "$entry" && pwd; done
             for image in shell_images:
                 expect(run(image, link_volume, 175_000_000, "--events", events), expected)
             print("POSIX ln passed with hard and symbolic links, source aliases and safe forced replacement")
+            remove_main = br"""
+cd /tmp
+mkdir -p tree/nest empty
+pwd >outside
+pwd >tree/first
+pwd >tree/nest/final
+pwd >tree/last
+ln -s .. tree/nest/up
+ln -s ../outside tree/out
+ln -s tree tree-link
+rm -r tree-link/
+check-cwd --arguments "$?"
+test -L tree-link && pwd
+rm -v tree-link
+rm empty
+check-cwd --arguments "$?"
+rm -dv empty
+rm -f
+check-cwd --arguments "$?"
+rm -fr no-such
+check-cwd --arguments "$?"
+rm -fr / . ..
+check-cwd --arguments "$?"
+rm -R tree
+test ! -e tree && test -f outside && pwd
+mkdir ask
+pwd >ask/child
+rm -ri ask </deny
+test -f ask/child && pwd
+rm -ri ask </answers
+test -d ask && test ! -e ask/child && pwd
+rm -d ask
+rm -i outside </deny
+test -f outside && pwd
+rm -fi missing
+check-cwd --arguments "$?"
+rm -if missing
+check-cwd --arguments "$?"
+mkdir -p single/one
+rm -rv single
+check-cwd --deep-rm
+check-cwd --arguments "$?"
+test ! -e deep && pwd
+"""
+            remove_volume = temp / "rm.ustar"
+            remove_programs = {name: programs[name] for name in ("bin/sh", "bin/test", "bin/check-cwd")}
+            for name in ("rm", "mkdir", "ln"):
+                remove_programs[f"bin/{name}"] = (args.bins / name).read_bytes()
+            disk(remove_volume, remove_programs, {
+                "remove-main": remove_main, "deny": b"no\n", "answers": b"Y\nyes\nno\n",
+            })
+            commands = b"sh /remove-main\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /remove-main\nrm: tree-link/: path component is not a directory\n[1]\n/tmp\n"
+                        b"tree-link\nrm: empty: is a directory\n[1]\nempty\n[0]\n[0]\n"
+                        b"rm: /: refusing to remove root directory\nrm: .: refusing to remove dot or dot-dot\n"
+                        b"rm: ..: refusing to remove dot or dot-dot\n[1]\n/tmp\n"
+                        b"rm: descend into directory ask? /tmp\n"
+                        b"rm: descend into directory ask? rm: remove ask/child? rm: remove directory ask? /tmp\n"
+                        b"rm: remove outside? /tmp\nrm: missing: no such file or directory\n[1]\n[0]\n"
+                        b"single/one\nsingle\n[0]\n/tmp\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, remove_volume, 275_000_000, "--events", events), expected)
+            print("POSIX rm passed with physical traversal, prompts, root guards, and 16 levels using two descriptors")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

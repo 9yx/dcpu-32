@@ -75,6 +75,25 @@ fn run(start: &Startup<'_>) -> i32 {
         let right = dcpu32_user::lstat(paths.next().unwrap()).unwrap();
         return i32::from((left.st_dev, left.st_ino) != (right.st_dev, right.st_ino));
     }
+    if option == Some(b"--deep-rm") {
+        use dcpu32_user::{dup2, mkdirat, AT_FDCWD};
+
+        let mut path = [0; 64];
+        let mut length = b"/tmp/deep".len();
+        path[..length].copy_from_slice(b"/tmp/deep");
+        mkdirat(AT_FDCWD, &path[..length], 0o700).unwrap();
+        for _ in 0..15 {
+            path[length..length + 2].copy_from_slice(b"/d");
+            length += 2;
+            mkdirat(AT_FDCWD, &path[..length], 0o700).unwrap();
+        }
+        // Leave exactly two slots in the process's 32-descriptor table.
+        for fd in 3..30 {
+            dup2(0, fd).unwrap();
+        }
+        let _ = execve(b"/bin/rm", &[b"rm", b"-r", b"/tmp/deep"], &[]);
+        return 126;
+    }
     if option == Some(b"--effective-test") {
         use dcpu32_user::{access, seteuid, R_OK};
         seteuid(1000).unwrap();
