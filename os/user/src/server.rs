@@ -1,5 +1,6 @@
 use crate::{
     archive::{BlockDevice, NoDisk},
+    config::{path_value, validate_path_variable, PathObject},
     credentials::{Credentials, FileAccess, EXECUTE},
     descriptors::{Descriptors, FifoOpenWait, FileDescription, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE, LEGACY_DIRENT_BYTES},
@@ -10,7 +11,7 @@ use crate::{
     socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOL_SOCKET, SO_ERROR},
     protocol::*,
     resource::{FileSizeLimit, Rlimit, RLIMIT_FSIZE, RLIMIT_NOFILE},
-    stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFSOCK},
+    stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW, TOSTOP},
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
@@ -785,6 +786,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     .map(|()| 0)
             }
             STATVFS_FETCH | FSTATVFS => Err(EINVAL),
+            PATHCONF_FETCH if header == PATHCONF_FETCH && fd == 0 && hi == 0 => {
+                self.pathconf(None, lo as i32)
+            }
+            FPATHCONF if header == FPATHCONF && hi == 0 => self.pathconf(Some(fd), lo as i32),
             READLINKAT_FETCH if header == READLINKAT_FETCH => {
                 self.readlink_at(caller, fd as i32, hi as usize)
             }
@@ -949,6 +954,39 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let node = self.filesystem_node(fd)?;
             self.fs.statvfs(node, None)
         }
+    }
+
+    fn pathconf(&mut self, fd: Option<u32>, name: i32) -> Result<u32, u32> {
+        validate_path_variable(name)?;
+        match fd {
+            Some(fd) => {
+                let object = match self.descriptors.get(fd)? {
+                    OpenFile::Filesystem(index) => {
+                        let node = self.files.file(index).node;
+                        return self.node_pathconf(node, None, name);
+                    }
+                    OpenFile::Pipe(..) => PathObject::Fifo,
+                    OpenFile::Console(..) => PathObject::Terminal,
+                    OpenFile::Socket(_) => PathObject::Other,
+                };
+                path_value(name, object, || Err(EINVAL))
+            }
+            None => {
+                let found = self.take_at(AT_FDCWD, FinalLink::Follow)?;
+                self.node_pathconf(found.existing()?, Some(found.path.member()), name)
+            }
+        }
+    }
+
+    fn node_pathconf(&mut self, node: Node, path: Option<&[u8]>, name: i32) -> Result<u32, u32> {
+        let object = if node.is_directory() {
+            PathObject::Directory
+        } else if self.fs.stat(node)?.st_mode & S_IFMT == S_IFIFO {
+            PathObject::Fifo
+        } else {
+            PathObject::Other
+        };
+        path_value(name, object, || self.fs.name_limit(node, path))
     }
 
     fn readlink_at(&mut self, caller: u32, dirfd: i32, capacity: usize) -> Result<u32, u32> {

@@ -133,6 +133,20 @@ extern "C" {
 #define _SC_PAGE_SIZE _SC_PAGESIZE
 long sysconf(int name);
 
+/* Guest selectors for pathconf and fpathconf. */
+#define _PC_NAME_MAX 1
+#define _PC_PATH_MAX 2
+#define _PC_PIPE_BUF 3
+#define _PC_MAX_CANON 4
+#define _PC_MAX_INPUT 5
+#define _PC_VDISABLE 6
+#define _PC_CHOWN_RESTRICTED 7
+#define _PC_NO_TRUNC 8
+#define _PC_2_SYMLINKS 9
+#define _PC_ASYNC_IO 10
+long pathconf(const char *path, int name);
+long fpathconf(int fd, int name);
+
 ssize_t write(int fd, const void *buf, size_t count);
 ssize_t read(int fd, void *buf, size_t count);
 ssize_t pread(int fd, void *buf, size_t count, off_t offset);

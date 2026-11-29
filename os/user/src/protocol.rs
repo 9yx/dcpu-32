@@ -150,6 +150,10 @@ pub(crate) const GETRLIMIT: u32 = 97;
 pub(crate) const SETRLIMIT: u32 = 98;
 // A signed 64-bit length followed by the pathname in a read buffer.
 pub(crate) const TRUNCATE: u32 = 99;
+// PATHCONF_FETCH consumes a staged path. FPATHCONF takes the descriptor in C.
+// Both receive the selector in X and return the value in the result word.
+pub(crate) const PATHCONF_FETCH: u32 = 100;
+pub(crate) const FPATHCONF: u32 = 101;
 // A blocking pipe write completed a prefix of a vector larger than PIPE_BUF.
 pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.

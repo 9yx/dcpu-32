@@ -58,6 +58,11 @@ fn run() -> i32 {
     assert_eq!(space.f_bsize, space.f_frsize);
     assert!(space.f_blocks > space.f_bfree && space.f_bfree > 0);
     assert_eq!(space.f_namemax, dcpu32_user::dirent::NAME_MAX as u32);
+    let name_limit = dcpu32_user::config::PC_NAME_MAX;
+    assert_eq!(dcpu32_user::config::pathconf(b"/", name_limit), Ok(Some(space.f_namemax as i32)));
+    let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(dcpu32_user::config::fpathconf(root, name_limit), Ok(Some(space.f_namemax as i32)));
+    close(root).unwrap();
     assert_ne!(space.f_flag & ST_NOSUID, 0);
     if space.f_flag & ST_RDONLY != 0 {
         if let Ok(link) = lstat(b"/persistent-link") {

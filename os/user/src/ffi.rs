@@ -50,6 +50,28 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
 }
 
 /// # Safety
+/// `path` must point to a readable NUL-terminated pathname.
+#[no_mangle]
+pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> c_long {
+    let result = crate::config::validate_path_variable(name).and_then(|()| {
+        unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+            .and_then(|path| crate::config::pathconf(path, name))
+    });
+    match result {
+        Ok(value) => value.unwrap_or(-1) as c_long,
+        Err(error) => failure(error as c_int) as c_long,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fpathconf(fd: c_int, name: c_int) -> c_long {
+    match crate::config::fpathconf(fd, name) {
+        Ok(value) => value.unwrap_or(-1) as c_long,
+        Err(error) => failure(error as c_int) as c_long,
+    }
+}
+
+/// # Safety
 /// For a nonzero length, buf must identify that many readable bytes in a
 /// single allocation that remains valid throughout the call. Null is accepted
 /// for length zero. Each request copies its bytes into the IPC registers.

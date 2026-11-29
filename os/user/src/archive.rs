@@ -8,8 +8,8 @@ use crate::{
     EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTSUP,
 };
 
-const SECTOR: usize = 512;
-const NAME_MAX: usize = 100;
+pub(crate) const SECTOR: usize = 512;
+pub(crate) const NAME_MAX: usize = 100;
 const PREFIX_MAX: usize = 155;
 pub(crate) const MEMBER_PATH_MAX: usize = PREFIX_MAX + 1 + NAME_MAX;
 const MAGIC: &[u8; 6] = b"ustar\0";
@@ -120,6 +120,10 @@ impl<D: BlockDevice> Archive<D> {
             cache: SectorCache([0; SECTOR]),
             cached: None,
         }
+    }
+
+    pub(crate) fn capacity(&self) -> u64 {
+        self.device.capacity()
     }
 
     /// Finds a regular file by its exact flat path.

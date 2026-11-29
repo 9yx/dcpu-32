@@ -104,6 +104,44 @@ fn check_metadata(fd: i32, path: &[u8]) {
     assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(0));
 }
 
+fn check_pathconf() {
+    use dcpu32_user::config::*;
+    use dcpu32_user::{ffi, mkfifo, pipe, unlink, EINVAL, ENOENT, O_DIRECTORY, PATH_MAX, PIPE_BUF};
+
+    let directory = open(b"/docs", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(pathconf(b"/shortcut", PC_NAME_MAX), Ok(Some(100)));
+    assert_eq!(fpathconf(directory, PC_NAME_MAX), Ok(Some(100)));
+    assert_eq!(pathconf(b"/tmp", PC_NAME_MAX), Ok(Some(255)));
+    assert_eq!(fpathconf(directory, PC_PATH_MAX), Ok(Some(PATH_MAX as i32)));
+    assert_eq!(pathconf(b"/tmp", PC_NO_TRUNC), Ok(Some(1)));
+    assert_eq!(pathconf(b"/missing", PC_NAME_MAX), Err(ENOENT));
+    assert_eq!(fpathconf(-1, PC_PATH_MAX), Err(EBADF));
+    assert_eq!(fpathconf(directory, 999), Err(EINVAL));
+    assert_eq!(fpathconf(directory, PC_MAX_CANON), Err(EINVAL));
+    assert_eq!(fpathconf(0, PC_MAX_CANON), Ok(Some(256)));
+    assert_eq!(fpathconf(0, PC_MAX_INPUT), Ok(Some(1024)));
+    assert_eq!(fpathconf(0, PC_VDISABLE), Ok(Some(0)));
+
+    let (reader, writer) = pipe().unwrap();
+    assert_eq!(fpathconf(reader, PC_PIPE_BUF), Ok(Some(PIPE_BUF as i32)));
+    mkfifo(b"/tmp/pathconf-fifo", 0o600).unwrap();
+    assert_eq!(pathconf(b"/tmp/pathconf-fifo", PC_PIPE_BUF), Ok(Some(PIPE_BUF as i32)));
+    unlink(b"/tmp/pathconf-fifo").unwrap();
+
+    let errno = ffi::__dcpu_errno_location();
+    unsafe { errno.write(ENOENT as i32) };
+    assert_eq!(unsafe { ffi::pathconf(c"/docs".as_ptr(), PC_NAME_MAX) }, 100);
+    assert_eq!(unsafe { errno.read() }, ENOENT as i32);
+    assert_eq!(ffi::fpathconf(reader, PC_ASYNC_IO), -1);
+    assert_eq!(unsafe { errno.read() }, ENOENT as i32);
+    assert_eq!(ffi::fpathconf(reader, 999), -1);
+    assert_eq!(unsafe { errno.read() }, EINVAL as i32);
+
+    close(reader).unwrap();
+    close(writer).unwrap();
+    close(directory).unwrap();
+}
+
 fn check_descriptor_limit(fd: i32, path: &[u8]) {
     use dcpu32_user::config::{sysconf, SC_OPEN_MAX};
     use dcpu32_user::poll::{poll, PollFd, POLLIN};
@@ -244,7 +282,7 @@ fn check_directory(path: &[u8], file: i32) {
     assert_eq!(read_dir(nested, &mut entries, 0), Ok(4));
     assert_eq!(entries[1].name(), b"..");
     assert_eq!(entries[1].d_ino, fstat(dir).unwrap().st_ino);
-    assert_eq!(entries[2].name(), &[b'x'; 95]);
+    assert_eq!(entries[2].name(), &[b'x'; 100]);
     let note = dcpu32_user::lstat(b"/docs/child/note").unwrap();
     assert_eq!(entries[3].name(), b"note");
     assert_eq!(entries[3].d_type, dcpu32_user::dirent::DT_LNK);
@@ -316,6 +354,7 @@ fn run() -> i32 {
         Err(_) => return 1,
     };
     check_metadata(first, PATH);
+    check_pathconf();
     check_descriptor_limit(first, PATH);
     check_directory(PATH, first);
     require(open(PATH, O_WRONLY) == Err(EROFS));

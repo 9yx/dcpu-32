@@ -2,8 +2,8 @@
 use crate::termios::*;
 use dcpu32_os_abi::signal::{SIGINT, SIGTSTP};
 
-const MAX_CANON: usize = 256;
-const INPUT_BYTES: usize = 1024;
+pub(crate) const MAX_CANON: usize = 256;
+pub(crate) const INPUT_BYTES: usize = 1024;
 
 pub(crate) struct Terminal {
     pub attrs: Termios,

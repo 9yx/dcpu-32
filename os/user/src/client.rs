@@ -595,7 +595,7 @@ pub(crate) unsafe fn readlink_into(
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn stage_inspection_path(path: &[u8]) -> Result<(), u32> {
+pub(crate) fn stage_inspection_path(path: &[u8]) -> Result<(), u32> {
     begin_path(STAT_BEGIN, path, 0, 0)?;
     chunks(STAT_PATH, path).map(|_| ())
 }

@@ -425,6 +425,12 @@ POSIX-служба разрешает компоненты от рабочего
 
 `_SC_ARG_MAX` возвращает 5128 байт по правилам учёта в разделе [Замена программы](#замена-программы). `_SC_CHILD_MAX` возвращает 25. При `fork` ядро считает процессы с тем же реальным UID, включая родителя и детей, чей статус ещё ожидает `waitpid`. Системные службы занимают места в общей таблице из 32 задач. Достигнутый предел при создании процесса даёт `EAGAIN`. Запросы `_SC_VERSION` и `_SC_XOPEN_VERSION` пока возвращают `-1`. [Гостевая проверка аргументов](src/bin/exec-search-probe.rs) · [Гостевая проверка дескрипторов](src/bin/file-probe.rs) · [POSIX limits.h](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/limits.h.html)
 
+### Ограничения пути и дескриптора
+
+В Rust используйте `dcpu32_user::config::{pathconf, fpathconf}`, в C — `<unistd.h>`. POSIX-служба разрешает путь с правами вызывающего процесса или использует объект открытого дескриптора. `NAME_MAX` берётся из ограничений локального тома или из `Tstatfs` у 9P-сервера. Например, `pathconf("/tmp", _PC_NAME_MAX)` возвращает 255. `PIPE_BUF` доступен для канала, FIFO и каталога. `MAX_CANON`, `MAX_INPUT` и `VDISABLE` доступны через консольный дескриптор.
+
+Селекторы `_PC_PATH_MAX`, `_PC_CHOWN_RESTRICTED`, `_PC_NO_TRUNC` и `_PC_2_SYMLINKS` описывают правила POSIX-службы. Запрос `_PC_ASYNC_IO` для неподдерживаемой опции возвращает `Ok(None)` в Rust и `-1` без изменения `errno` в C. Неизвестный селектор или неприменимый к объекту запрос возвращает `EINVAL`. Остальные селекторы ещё предстоит реализовать. [Обработка запроса](src/config/path.rs) · [Гостевые проверки](src/bin/file-probe.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/functions/fpathconf.html)
+
 ## Приоритет процессов
 
 `getpriority` и `setpriority` доступны в C через `<sys/resource.h>`, а `nice` через `<unistd.h>`. В Rust все три функции находятся в `dcpu32_user::resource`. Селекторы `PRIO_PROCESS`, `PRIO_PGRP` и `PRIO_USER` выбирают процесс, группу или эффективный UID. Идентификатор 0 означает текущий процесс, его группу или его эффективный UID. Для нескольких процессов `getpriority` возвращает наименьшее значение nice. В C обнулите `errno` перед `getpriority` или `nice`, чтобы отличить успешный результат `-1` от ошибки. [POSIX getpriority](https://pubs.opengroup.org/onlinepubs/9799919799/functions/getpriority.html) · [POSIX nice](https://pubs.opengroup.org/onlinepubs/9799919799/functions/nice.html)

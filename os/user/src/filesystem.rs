@@ -316,6 +316,19 @@ const ROOT_END: u64 = 1 << 33;
 const ROOT_AFTER_TMP: u64 = ROOT_END + 1;
 
 impl<'a, D: BlockDevice> FileSystem<'a, D> {
+    pub(crate) fn name_limit(&mut self, node: Node, path: Option<&[u8]>) -> Result<u32, u32> {
+        match node {
+            Node::Tmp(_) => Ok(crate::tmpfs::NAME_BYTES as u32),
+            Node::Archive(file) if !file.is_root() || self.remote.is_none() => {
+                Ok(crate::archive::NAME_MAX as u32)
+            }
+            _ => match self.statvfs(node, path)?.f_namemax {
+                0 => Err(EINVAL),
+                max => Ok(max.min(crate::dirent::NAME_MAX as u32)),
+            },
+        }
+    }
+
     pub(crate) fn statvfs(&mut self, node: Node, path: Option<&[u8]>) -> Result<crate::statvfs::StatVfs, u32> {
         let object = match node {
             Node::Remote(_, Some(handle)) if !node.is_graphics() => RemoteObject::Open(handle),

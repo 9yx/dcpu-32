@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
         info.mode, info.uid, info.gid, info.mtime = 0o640, 123, 456, 4_400_000_123
         archive.addfile(info, io.BytesIO(payload))
         # The child precedes its directory and needs a ustar prefix field.
-        archive.addfile(tarfile.TarInfo("docs/child/" + "x" * 95))
+        archive.addfile(tarfile.TarInfo("docs/child/" + "x" * 100))
         info = tarfile.TarInfo("docs/child")
         info.type = tarfile.DIRTYPE
         archive.addfile(info)

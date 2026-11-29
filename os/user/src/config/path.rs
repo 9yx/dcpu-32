@@ -1,0 +1,69 @@
+//! Path and descriptor limits exposed by the POSIX service.
+use crate::{EINVAL, PATH_MAX, PIPE_BUF};
+
+// Guest selectors shared with <unistd.h>.
+pub const PC_NAME_MAX: i32 = 1;
+pub const PC_PATH_MAX: i32 = 2;
+pub const PC_PIPE_BUF: i32 = 3;
+pub const PC_MAX_CANON: i32 = 4;
+pub const PC_MAX_INPUT: i32 = 5;
+pub const PC_VDISABLE: i32 = 6;
+pub const PC_CHOWN_RESTRICTED: i32 = 7;
+pub const PC_NO_TRUNC: i32 = 8;
+pub const PC_2_SYMLINKS: i32 = 9;
+pub const PC_ASYNC_IO: i32 = 10;
+
+pub(crate) const PATH_CONF_UNAVAILABLE: u32 = u32::MAX;
+
+pub(crate) fn validate_path_variable(name: i32) -> Result<(), u32> {
+    if (PC_NAME_MAX..=PC_ASYNC_IO).contains(&name) { Ok(()) } else { Err(EINVAL) }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PathObject {
+    Directory,
+    Fifo,
+    Terminal,
+    Other,
+}
+
+pub(crate) fn path_value(
+    name: i32, object: PathObject, name_max: impl FnOnce() -> Result<u32, u32>,
+) -> Result<u32, u32> {
+    use PathObject::*;
+    match (name, object) {
+        (PC_NAME_MAX, Directory) => name_max(),
+        (PC_PATH_MAX, Directory) => Ok(PATH_MAX as u32),
+        (PC_PIPE_BUF, Directory | Fifo) => Ok(PIPE_BUF as u32),
+        (PC_MAX_CANON, Terminal) => Ok(crate::terminal::MAX_CANON as u32),
+        (PC_MAX_INPUT, Terminal) => Ok(crate::terminal::INPUT_BYTES as u32),
+        (PC_VDISABLE, Terminal) => Ok(0),
+        (PC_CHOWN_RESTRICTED | PC_NO_TRUNC | PC_2_SYMLINKS, Directory) => Ok(1),
+        (PC_CHOWN_RESTRICTED, Other | Fifo) => Ok(1),
+        (PC_ASYNC_IO, _) => Ok(PATH_CONF_UNAVAILABLE),
+        _ => Err(EINVAL),
+    }
+}
+
+/// Query a limit in the caller's pathname namespace.
+#[cfg(target_arch = "dcpu32")]
+pub fn pathconf(path: &[u8], name: i32) -> Result<Option<i32>, u32> {
+    validate_path_variable(name)?;
+    crate::client::stage_inspection_path(path)?;
+    read(crate::protocol::PATHCONF_FETCH, 0, name)
+}
+
+/// Query the object held by an open descriptor, including a pipe or terminal.
+#[cfg(target_arch = "dcpu32")]
+pub fn fpathconf(fd: i32, name: i32) -> Result<Option<i32>, u32> {
+    validate_path_variable(name)?;
+    read(crate::protocol::FPATHCONF, fd, name)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn read(op: u32, fd: i32, name: i32) -> Result<Option<i32>, u32> {
+    match crate::transport::call([op, fd as u32, name as u32, 0])? {
+        PATH_CONF_UNAVAILABLE => Ok(None),
+        value => i32::try_from(value).map(Some).map_err(|_| crate::EOVERFLOW),
+    }
+}

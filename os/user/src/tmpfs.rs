@@ -13,7 +13,7 @@ const _: () = assert!(NODES <= u32::BITS as usize);
 const FILE_BYTES: usize = 64 * 1024;
 pub const TMPFS_BYTES: usize = FILES * FILE_BYTES;
 const ENTRIES: usize = 32;
-const NAME_BYTES: usize = 255;
+pub(crate) const NAME_BYTES: usize = 255;
 const DEVICE: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
