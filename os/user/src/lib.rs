@@ -12,7 +12,7 @@ mod descriptors;
 pub mod dirent;
 mod exec;
 #[cfg(target_arch = "dcpu32")]
-pub use exec::execvp;
+pub use exec::{execvp, execvp_iter};
 mod filesystem;
 pub mod format;
 pub mod lock;

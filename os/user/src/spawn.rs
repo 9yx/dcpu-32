@@ -180,7 +180,7 @@ pub fn posix_spawn(
     argv: &[&[u8]], envp: &[&[u8]],
 ) -> Result<i32, u32> {
     let mut args = Arguments::new();
-    encode_arguments(&mut args, argv, envp)?;
+    encode_arguments(&mut args, argv.iter().copied(), envp.iter().copied())?;
     spawn(path, None, actions, attrs, &mut args)
 }
 
@@ -190,7 +190,7 @@ pub fn posix_spawnp(
     argv: &[&[u8]], envp: &[&[u8]],
 ) -> Result<i32, u32> {
     let mut args = Arguments::new();
-    encode_arguments(&mut args, argv, envp)?;
+    encode_arguments(&mut args, argv.iter().copied(), envp.iter().copied())?;
     spawn(file, Some(path.unwrap_or(DEFAULT_PATH)), actions, attrs, &mut args)
 }
 

@@ -12,6 +12,15 @@ type ExecResult = Result<Infallible, u32>;
 /// Replace the program using the supplied PATH and environment.
 /// An unrecognized executable is passed to `/bin/sh`.
 pub fn execvp(file: &[u8], path: Option<&[u8]>, argv: &[&[u8]], envp: &[&[u8]]) -> ExecResult {
+    execvp_iter(file, path, argv.iter().copied(), envp.iter().copied())
+}
+
+/// Search PATH using argument and environment strings from the caller's vectors.
+pub fn execvp_iter<'a>(
+    file: &[u8], path: Option<&[u8]>,
+    argv: impl IntoIterator<Item = &'a [u8]>,
+    envp: impl IntoIterator<Item = &'a [u8]>,
+) -> ExecResult {
     let mut args = Arguments::new();
     encode_arguments(&mut args, argv, envp)?;
     execvp_with_args(file, path, &mut args)

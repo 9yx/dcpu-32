@@ -17,5 +17,5 @@ pub mod io;
 pub mod file_copy;
 #[cfg(target_arch = "dcpu32")]
 pub mod file_remove;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", test))]
 pub mod startup;

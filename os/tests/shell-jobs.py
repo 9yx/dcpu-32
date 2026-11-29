@@ -400,6 +400,25 @@ def background_script_input(master):
     assert b"status=23" in status, status
 
 
+def time_foreground_job(master):
+    os.write(master, b"time -p cat\n")
+    os.write(master, b"timed child\n")
+    receive(master, lambda data: data.count(b"timed child\r\n") == 2)
+    os.write(master, b"\x1a")
+    stopped = prompt(master)
+    assert b"Stopped (SIGTSTP) time -p cat" in stopped, stopped
+    os.write(master, b"fg\n")
+    receive(master, lambda data: b"time -p cat\r\n" in data)
+    os.write(master, b"resumed child\n")
+    receive(master, lambda data: data.count(b"resumed child\r\n") == 2)
+    os.write(master, b"\x03")
+    report = prompt(master)
+    for label in (b"real ", b"user ", b"sys "):
+        assert re.search(rb"(?m)^" + label + rb"[0-9]+\.[0-9]{6}\r\n", report), report
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=130" in status, status
+
+
 def run(image, archive, check_fork_failure):
     master, slave = pty.openpty()
     command = [
@@ -438,6 +457,7 @@ def run(image, archive, check_fork_failure):
                 assert b"status=130" in status, status
                 stop_and_resume(master)
                 suspend_terminal_reader(master)
+                time_foreground_job(master)
                 background_jobs(master)
                 wait_for_background(master)
                 command_lists(master)
@@ -507,7 +527,7 @@ with tempfile.TemporaryDirectory() as tmp:
         directory.type = tarfile.DIRTYPE
         directory.mode = 0o755
         disk.addfile(directory)
-        for name in ("cat", "job-probe", "sh", "wc"):
+        for name in ("cat", "job-probe", "sh", "time", "wc"):
             binary = Path(binaries) / name
             entry = disk.gettarinfo(binary, arcname=f"bin/{name}")
             entry.mode = 0o755

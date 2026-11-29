@@ -12,7 +12,7 @@ mod search;
 #[cfg(target_arch = "dcpu32")]
 pub(crate) use search::{exec_path, execvp_with_args, DEFAULT_PATH};
 #[cfg(target_arch = "dcpu32")]
-pub use search::execvp;
+pub use search::{execvp, execvp_iter};
 
 #[cfg(any(target_arch = "dcpu32", test))]
 pub(crate) struct Arguments {
