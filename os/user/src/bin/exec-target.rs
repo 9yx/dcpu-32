@@ -28,6 +28,13 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     let pid_env = unsafe { CStr::from_ptr(block.envp.add(pid_index).read()) }.to_bytes();
     let pid_text = core::str::from_utf8(pid_env.strip_prefix(b"PID=").unwrap()).unwrap();
     assert_eq!(getpid(), Ok(u32::from_str_radix(pid_text, 16).unwrap()));
+    let mut statuses = [dcpu32_user::process::ProcessStatus::EMPTY; dcpu32_user::process::MAX_TASKS];
+    let status_count = dcpu32_user::process::snapshot(&mut statuses).unwrap();
+    let pid = getpid().unwrap();
+    let status = statuses[..status_count].iter().find(|row| row.pid == pid).unwrap();
+    assert_eq!((status.uid, status.euid, status.gid, status.egid),
+               (getuid().unwrap(), geteuid().unwrap(), getgid().unwrap(), getegid().unwrap()));
+    assert!(status.command.starts_with(args.get(0).unwrap()));
     unsafe { ffi::environ = block.envp.cast_mut().cast() };
     let name = c"STAGE".as_ptr();
     let value = unsafe { ffi::getenv(name) };

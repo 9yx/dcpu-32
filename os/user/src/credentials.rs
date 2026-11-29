@@ -63,8 +63,11 @@ impl Credentials {
         groups: [0; NGROUPS_MAX], group_count: 0, startup_ids_match: true,
     };
 
-    pub(crate) fn user_ids(&self) -> [u32; 3] {
-        [self.user.real, self.user.effective, self.user.saved]
+    pub(crate) fn ids(&self) -> dcpu32_os_abi::process::CredentialIds {
+        dcpu32_os_abi::process::CredentialIds {
+            user: [self.user.real, self.user.effective, self.user.saved],
+            group: [self.group.real, self.group.effective],
+        }
     }
 
     pub(crate) fn privileged(&self) -> bool {

@@ -211,13 +211,21 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         reply
     }
 
-    /// Snapshot to publish before a successful credential-changing call resumes.
+    /// UID-only publication for older platform adapters.
     pub fn reply_user_ids(&self, caller: u32, request: Message, reply: Message) -> Option<[u32; 3]> {
-        if reply[0] != 0 || !matches!(request[0] & 0xffff, SETUID | SETEUID | EXEC_ARGS | FEXECVE) {
+        if matches!(request[0] & 0xffff, SETGID | SETEGID) {
+            return None;
+        }
+        self.reply_credentials(caller, request, reply).map(|ids| ids.user)
+    }
+
+    /// Snapshot to publish before a successful credential-changing call resumes.
+    pub fn reply_credentials(&self, caller: u32, request: Message, reply: Message) -> Option<dcpu32_os_abi::process::CredentialIds> {
+        if reply[0] != 0 || !matches!(request[0] & 0xffff, SETUID | SETEUID | SETGID | SETEGID | EXEC_ARGS | FEXECVE) {
             return None;
         }
         let process = &self.processes[task_slot(caller)?];
-        (process.pid == caller).then(|| process.credentials.user_ids())
+        (process.pid == caller).then(|| process.credentials.ids())
     }
 
     fn dispatch_request(

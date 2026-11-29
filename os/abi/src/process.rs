@@ -2,10 +2,13 @@
 use crate::{BOOT_SERVICES, IO_BUFFER_MAX, MAX_TASKS};
 
 pub const SNAPSHOT: u32 = 68;
+pub const REPLY_CREDENTIALS: u32 = 69;
+pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const NAME_BYTES: usize = 32;
 pub type CommandName = [u8; NAME_BYTES];
 pub const BOOT_NAMES: u32 = BOOT_SERVICES + 4;
-pub const RECORD_BYTES: usize = 48 + NAME_BYTES;
+pub const LEGACY_RECORD_BYTES: usize = 48 + NAME_BYTES;
+pub const RECORD_BYTES: usize = LEGACY_RECORD_BYTES + 8;
 const _: () = assert!(MAX_TASKS * RECORD_BYTES <= IO_BUFFER_MAX);
 
 pub fn command_name(bytes: &[u8]) -> CommandName {
@@ -13,6 +16,30 @@ pub fn command_name(bytes: &[u8]) -> CommandName {
     let mut name = [0; NAME_BYTES];
     name[..length].copy_from_slice(&bytes[..length]);
     name
+}
+
+/// The process identifiers published by the POSIX service in one reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredentialIds {
+    pub user: [u32; 3],
+    pub group: [u32; 2],
+}
+
+impl CredentialIds {
+    pub const BYTES: usize = 20;
+
+    pub fn encode(self) -> [u8; Self::BYTES] {
+        let mut bytes = [0; Self::BYTES];
+        for (output, value) in bytes.chunks_exact_mut(4).zip(self.user.into_iter().chain(self.group)) {
+            output.copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::BYTES]) -> Self {
+        let word = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        Self { user: [word(0), word(4), word(8)], group: [word(12), word(16)] }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +50,8 @@ pub struct ProcessStatus {
     pub sid: u32,
     pub uid: u32,
     pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
     pub nice: i32,
     pub state: u8,
     pub console: bool,
@@ -33,11 +62,18 @@ pub struct ProcessStatus {
 
 impl ProcessStatus {
     pub const EMPTY: Self = Self {
-        pid: 0, parent: 0, pgid: 0, sid: 0, uid: 0, euid: 0, nice: 0,
+        pid: 0, parent: 0, pgid: 0, sid: 0, uid: 0, euid: 0, gid: 0, egid: 0, nice: 0,
         state: 0, console: false, elapsed_us: 0, cpu_us: 0, command: [0; NAME_BYTES],
     };
 
     pub fn encode(self, output: &mut [u8; RECORD_BYTES]) {
+        let (legacy, groups) = output.split_at_mut(LEGACY_RECORD_BYTES);
+        self.encode_legacy(legacy.try_into().unwrap());
+        groups[..4].copy_from_slice(&self.gid.to_le_bytes());
+        groups[4..].copy_from_slice(&self.egid.to_le_bytes());
+    }
+
+    pub fn encode_legacy(self, output: &mut [u8; LEGACY_RECORD_BYTES]) {
         let words = [
             self.pid, self.parent, self.pgid, self.sid, self.uid, self.euid, self.nice as u32,
             u32::from(self.state) | (u32::from(self.console) << 8),
@@ -58,7 +94,8 @@ impl ProcessStatus {
             uid: word(16), euid: word(20), nice: word(24) as i32,
             state: input[28], console: input[29] != 0,
             elapsed_us: micros(32), cpu_us: micros(40),
-            command: input[48..].try_into().unwrap(),
+            command: input[48..LEGACY_RECORD_BYTES].try_into().unwrap(),
+            gid: word(LEGACY_RECORD_BYTES), egid: word(LEGACY_RECORD_BYTES + 4),
         }
     }
 }

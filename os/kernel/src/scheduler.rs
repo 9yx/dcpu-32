@@ -129,6 +129,7 @@ struct Task {
     job_change: Option<ChildStatus>,
     signals: Signals,
     user_ids: UserIds,
+    group_ids: [u32; 2],
     cpu_times: CpuTimes,
     address_limit: [u32; 2],
     nice: i8,
@@ -151,6 +152,7 @@ impl Task {
         job_change: None,
         signals: Signals::EMPTY,
         user_ids: UserIds::ROOT,
+        group_ids: [0; 2],
         cpu_times: CpuTimes::ZERO,
         address_limit: [dcpu32_os_abi::RLIM_INFINITY; 2],
         nice: 0,
@@ -600,6 +602,7 @@ impl Kernel {
             job_change: None,
             signals: self.tasks[parent].signals.forked(frame.root),
             user_ids: self.tasks[parent].user_ids,
+            group_ids: self.tasks[parent].group_ids,
             cpu_times: self.tasks[parent].cpu_times.forked(),
             address_limit: self.tasks[parent].address_limit,
             nice: self.tasks[parent].nice,
@@ -785,18 +788,40 @@ impl Kernel {
         self.tasks[server].frame.complete(0, 0, [0; 4]);
     }
 
-    fn reply_with_uids(&mut self, pid: u32, [real, effective, saved, reserved]: [u32; 4]) {
-        let Some(slot) = self.reply_owner[SERVER].filter(|&slot| {
+    fn credential_reply_owner(&self, pid: u32) -> Option<usize> {
+        self.reply_owner[SERVER].filter(|&slot| {
             self.tasks[slot].pid == pid && self.tasks[slot].state == State::AwaitingReply
-        }) else {
+                && !matches!(self.prepared, Some(Prepared::Fork(_)))
+        })
+    }
+
+    fn reply_with_uids(&mut self, pid: u32, [real, effective, saved, reserved]: [u32; 4]) {
+        let Some(slot) = self.credential_reply_owner(pid).filter(|_| reserved == 0) else {
             self.tasks[SERVER].error(EINVAL);
             return;
         };
-        if reserved != 0 || matches!(self.prepared, Some(Prepared::Fork(_))) {
+        self.tasks[slot].user_ids = UserIds { real, effective, saved };
+        self.reply(pid, [0; 4], None);
+    }
+
+    fn reply_with_credentials(
+        &mut self, pid: u32, address: u32,
+        transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+    ) {
+        let Some(slot) = self.credential_reply_owner(pid) else {
             self.tasks[SERVER].error(EINVAL);
             return;
+        };
+        let mut bytes = [0; process_abi::CredentialIds::BYTES];
+        if let Err(errno) = transfer(BufferOperation::ReadUser {
+            root: self.tasks[SERVER].frame.root, address, output: &mut bytes,
+        }) {
+            return self.tasks[SERVER].error(errno);
         }
+        let ids = process_abi::CredentialIds::decode(&bytes);
+        let [real, effective, saved] = ids.user;
         self.tasks[slot].user_ids = UserIds { real, effective, saved };
+        self.tasks[slot].group_ids = ids.group;
         self.reply(pid, [0; 4], None);
     }
 
@@ -917,7 +942,7 @@ impl Kernel {
         match (frame.regs[EX], self.current) {
             (0, _) => self.terminate(ChildStatus::Exited(frame.regs[A] as i32)),
             (process_abi::SNAPSHOT, caller) if !self.is_service(caller) => {
-                self.snapshot_processes(caller, frame.regs[A], frame.regs[B] as usize, &mut transfer);
+                self.snapshot_processes(caller, frame.regs[A], frame.regs[B] as usize, frame.regs[C], &mut transfer);
             }
             (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT), slot) => {
                 let [length, protection, flags, _] = frame.payload();
@@ -990,6 +1015,9 @@ impl Kernel {
                 self.reply(frame.regs[A], words, Some(signal));
             }
             (REPLY_UIDS, SERVER) => self.reply_with_uids(frame.regs[A], frame.payload()),
+            (process_abi::REPLY_CREDENTIALS, SERVER) => {
+                self.reply_with_credentials(frame.regs[A], frame.regs[B], &mut transfer)
+            }
             (TTY_FOREGROUND, SERVER) => self.terminal_foreground(frame.regs[B]),
             (TTY_INTERRUPT, SERVER) => self.terminal_interrupt(frame.regs[B]),
             (TTY_READERS, SERVER) => self.terminal_readers(frame.regs[B]),
@@ -1155,19 +1183,20 @@ mod tests {
 
     #[test]
     fn process_snapshot_copies_only_visible_records_to_the_callers_root() {
-        use dcpu32_os_abi::process::{ProcessStatus, RECORD_BYTES};
+        use dcpu32_os_abi::process::{ProcessStatus, LEGACY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_WITH_GROUPS};
 
         let mut kernel = boot_four_with_archive(true);
         let uid = UserIds { real: 1000, effective: 1000, saved: 1000 };
         kernel.tasks[CLIENT].user_ids = uid;
         kernel.tasks[ARCHIVE_SLOT].user_ids = uid;
         kernel.tasks[3].user_ids = uid;
+        kernel.tasks[3].group_ids = [7, 8];
         kernel.tasks[3].nice = 9;
         kernel.tasks[3].started_us = 1_000;
         kernel.clock_elapsed = 2_000;
-        kernel.snapshot_processes(CLIENT, 0x4000, 1, &mut |_| unreachable!("partial snapshot"));
+        kernel.snapshot_processes(CLIENT, 0x4000, 1, SNAPSHOT_WITH_GROUPS, &mut |_| unreachable!("partial snapshot"));
         assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
-        kernel.snapshot_processes(CLIENT, 0x4000, 2, &mut |operation| {
+        kernel.snapshot_processes(CLIENT, 0x4000, 2, SNAPSHOT_WITH_GROUPS, &mut |operation| {
             let BufferOperation::WriteUser { root, address, bytes } = operation else {
                 unreachable!()
             };
@@ -1175,9 +1204,17 @@ mod tests {
             let first = ProcessStatus::decode(bytes[..RECORD_BYTES].try_into().unwrap());
             let other = ProcessStatus::decode(bytes[RECORD_BYTES..].try_into().unwrap());
             assert_eq!((first.pid, other.pid, other.nice, other.elapsed_us), (1, 4, 9, 1_000));
+            assert_eq!((other.gid, other.egid), (7, 8));
             Ok(())
         });
-        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], 2);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [2, RECORD_BYTES as u32, 0, 0]);
+        kernel.snapshot_processes(CLIENT, 0x4000, 2, 0, &mut |operation| {
+            let BufferOperation::WriteUser { bytes, .. } = operation else { unreachable!() };
+            assert_eq!(bytes.len(), 2 * LEGACY_RECORD_BYTES);
+            assert_eq!(&bytes[LEGACY_RECORD_BYTES..LEGACY_RECORD_BYTES + 4], &4u32.to_le_bytes());
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [2, 0, 0, 0]);
     }
 
     fn boot_four_with_archive(archive: bool) -> Kernel {
@@ -2629,7 +2666,25 @@ mod tests {
         assert_eq!(k.tasks[child].state, State::AwaitingReply);
         assert_eq!(k.tasks[child].frame.regs, old.regs);
         assert_eq!(k.tasks[child].command, [b'o'; NAME_BYTES]);
-        run(&mut k, SERVER, 3, pid, [0; 4]);
+        run(&mut k, SERVER, process_abi::REPLY_CREDENTIALS, pid + MAX_TASKS as u32, [0x6000, 0, 0, 0]);
+        assert_eq!(k.tasks[SERVER].frame.regs[B], EINVAL);
+        k.current = SERVER;
+        let mut frame = k.tasks[SERVER].frame;
+        frame.complete(process_abi::REPLY_CREDENTIALS, pid, [0x6000, 0, 0, 0]);
+        k.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| Err(EFAULT));
+        assert_eq!(k.tasks[SERVER].frame.regs[B], EFAULT);
+        assert_eq!(k.tasks[child].state, State::AwaitingReply);
+        assert_eq!((k.tasks[child].user_ids.effective, k.tasks[child].group_ids), (0, [0, 0]));
+        assert_eq!(k.tasks[child].command, [b'o'; NAME_BYTES]);
+        k.current = SERVER;
+        k.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+            let BufferOperation::ReadUser { root, address, output } = operation else { unreachable!() };
+            assert_eq!((root, address), (0x3000, 0x6000));
+            output.copy_from_slice(&process_abi::CredentialIds {
+                user: [0, 2001, 2001], group: [42, 2002],
+            }.encode());
+            Ok(())
+        });
         let mut retired = std::vec::Vec::new();
         k.release_retired(|root| retired.push(root));
         assert_eq!(retired, [old.root]);
@@ -2640,6 +2695,8 @@ mod tests {
         );
         assert_eq!(k.tasks[grandchild].parent, pid);
         assert_eq!(process.command, NEW_IMAGE.command);
+        assert_eq!((process.user_ids.effective, process.group_ids), (2001, [42, 2002]));
+        assert_eq!(k.tasks[grandchild].group_ids, [0, 0]);
         assert_eq!(k.tasks[grandchild].command, [b'o'; NAME_BYTES]);
         assert_eq!(
             (process.frame.pc, process.frame.root),

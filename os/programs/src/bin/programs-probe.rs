@@ -8,7 +8,7 @@ dcpu32_programs::entry!(run);
 
 fn check_process_snapshot() {
     use dcpu32_user::process::{snapshot, ProcessStatus, MAX_TASKS};
-    use dcpu32_user::{getpid, setsid, setuid, waitid, EOVERFLOW, P_PID, WEXITED, WNOWAIT};
+    use dcpu32_user::{getpid, setegid, setgid, setsid, setuid, waitid, EOVERFLOW, EPERM, P_PID, WEXITED, WNOWAIT};
 
     fn status(pid: u32) -> Option<ProcessStatus> {
         let mut rows = [ProcessStatus::EMPTY; MAX_TASKS];
@@ -16,6 +16,8 @@ fn check_process_snapshot() {
         rows[..count].iter().copied().find(|row| row.pid == pid)
     }
 
+    setgid(7).unwrap();
+    setegid(8).unwrap();
     let parent = getpid().unwrap();
     let original = status(parent).unwrap();
     assert!(original.command.starts_with(b"check-cwd\0"));
@@ -26,8 +28,10 @@ fn check_process_snapshot() {
         let row = status(pid).unwrap();
         assert_eq!(row.parent, parent);
         assert_eq!(row.command, original.command);
+        assert_eq!((row.gid, row.egid), (7, 8));
         assert_eq!(setsid(), Ok(pid as i32));
         setuid(1000).unwrap();
+        assert_eq!(setgid(777), Err(EPERM));
         assert_eq!(dcpu32_user::resource::nice(5), Ok(5));
         assert!(status(parent).is_none());
         exit(0);
@@ -37,6 +41,7 @@ fn check_process_snapshot() {
     let row = status(child as u32).unwrap();
     assert_eq!((row.state, row.euid, row.nice, row.console), (b'Z', 1000, 5, false));
     assert_eq!((row.sid, row.pgid), (child as u32, child as u32));
+    assert_eq!((row.gid, row.egid), (7, 8));
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
     assert!(status(child as u32).is_none());
 }
@@ -98,6 +103,14 @@ fn run(start: &Startup<'_>) -> i32 {
     if option == Some(b"--ps-snapshot") {
         check_process_snapshot();
         return 0;
+    }
+    if option == Some(b"--ps-groups") {
+        dcpu32_user::setgid(7).unwrap();
+        dcpu32_user::setegid(8).unwrap();
+        let id = start.operands().nth(1).unwrap();
+        let _ = execve(b"/bin/ps", &[b"ps", b"-G", id, b"-o", b"gid=", b"-o", b"egid=",
+                                  b"-o", b"rgroup=", b"-o", b"group="], &[]);
+        return 126;
     }
     if option == Some(b"--id-live") {
         dcpu32_user::setgroups(&[0, 7, 7, 8, 999]).unwrap();

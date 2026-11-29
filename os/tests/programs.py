@@ -381,6 +381,8 @@ test "$(ps -p "$$" -o 'comm=Custom Command')" = 'Custom Command
 sh' || exit 5
 ps -p 999999 -o comm= && exit 6
 check-cwd --ps-snapshot || exit 7
+test "$(check-cwd --ps-groups 7)" = '7 8 staff active' || exit 8
+check-cwd --ps-groups 8 && exit 9
 cat /ps-success
 """
             ps_programs = {
@@ -388,7 +390,10 @@ cat /ps-success
                 "bin/wc": programs["bin/wc"],
                 **{name: nice_programs[name] for name in ("bin/sh", "bin/cat", "bin/test", "bin/check-cwd")},
             }
-            disk(volume, ps_programs, {"ps-main": ps_script, "ps-success": b"ps ok\n"})
+            disk(volume, ps_programs, {
+                "ps-main": ps_script, "ps-success": b"ps ok\n",
+                "etc/group": b"staff:x:7:\nactive:x:8:\n",
+            }, directories=("etc",))
             commands = b"sh /ps-main\ncheck-cwd --arguments \"$?\"\nexit\n"
             ps_events = temp / "ps.events"
             ps_events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

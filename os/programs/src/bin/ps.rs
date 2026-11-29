@@ -25,6 +25,7 @@ enum Selection {
     Session(u32),
     RealUser(u32),
     EffectiveUser(u32),
+    RealGroup(u32),
     Terminal(bool),
 }
 
@@ -38,6 +39,7 @@ impl Selection {
             Self::Session(id) => row.sid == id,
             Self::RealUser(id) => row.uid == id,
             Self::EffectiveUser(id) => row.euid == id,
+            Self::RealGroup(id) => row.gid == id,
             Self::Terminal(console) => row.console == console,
         }
     }
@@ -46,6 +48,7 @@ impl Selection {
 #[derive(Clone, Copy)]
 enum Field {
     Pid, Parent, Group, Session, Uid, Euid, RealUser, User, Nice, State, Tty, Elapsed, Cpu, CpuPercent, Command,
+    Gid, Egid, RealGroup, EffectiveGroup,
 }
 
 #[derive(Clone, Copy)]
@@ -72,6 +75,10 @@ impl Field {
             b"euid" => (Self::Euid, b"EUID"),
             b"ruser" => (Self::RealUser, b"RUSER"),
             b"user" => (Self::User, b"USER"),
+            b"gid" => (Self::Gid, b"GID"),
+            b"egid" => (Self::Egid, b"EGID"),
+            b"rgroup" => (Self::RealGroup, b"RGROUP"),
+            b"group" => (Self::EffectiveGroup, b"GROUP"),
             b"nice" => (Self::Nice, b"NI"),
             b"state" | b"s" => (Self::State, b"S"),
             b"tty" => (Self::Tty, b"TT"),
@@ -120,6 +127,7 @@ fn select_list(flag: u8, values: &[u8], selections: &mut Vec<Selection>) -> Opti
             b'g' => Selection::Session(decimal(item)?),
             b'U' => Selection::RealUser(accounts::uid(item).or_else(|| decimal(item))?),
             b'u' => Selection::EffectiveUser(accounts::uid(item).or_else(|| decimal(item))?),
+            b'G' => Selection::RealGroup(decimal(item)?),
             b't' => Selection::Terminal(match item {
                 b"tty" | b"/dev/tty" => true,
                 b"?" => false,
@@ -148,7 +156,7 @@ fn run(start: &Startup<'_>) -> i32 {
                 b'a' => selections.push(Selection::Console),
                 b'd' => selections.push(Selection::NonLeader),
                 b'w' => (), // Default columns already fit within LINE_MAX.
-                b'o' | b'p' | b'g' | b'U' | b'u' | b't' => {
+                b'o' | b'p' | b'g' | b'G' | b'U' | b'u' | b't' => {
                     let tail = &flags[index + 1..];
                     let value = if tail.is_empty() { args.next() } else { Some(tail) };
                     let parsed = value.and_then(|value| {
@@ -182,7 +190,7 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn usage() -> i32 {
-    diagnostic(b"ps", b"", b"usage: ps [-aAdew] [-p PIDs] [-g SIDs] [-U users] [-u users] [-t terminals] [-o format]...");
+    diagnostic(b"ps", b"", b"usage: ps [-aAdew] [-p PIDs] [-g SIDs] [-G GIDs] [-U users] [-u users] [-t terminals] [-o format]...");
     2
 }
 
@@ -231,10 +239,18 @@ fn cell(row: &ProcessStatus, field: Field, output: &mut Vec<u8>, duration: &mut 
         Field::Session => row.sid,
         Field::Uid => row.uid,
         Field::Euid => row.euid,
-        Field::RealUser | Field::User => {
-            let id = if matches!(field, Field::User) { row.euid } else { row.uid };
+        Field::Gid => row.gid,
+        Field::Egid => row.egid,
+        Field::RealUser | Field::User | Field::RealGroup | Field::EffectiveGroup => {
             let mut name = [0; 255];
-            if let Some(length) = accounts::user_name(id, &mut name) {
+            let (id, length) = match field {
+                Field::RealUser => (row.uid, accounts::user_name(row.uid, &mut name)),
+                Field::User => (row.euid, accounts::user_name(row.euid, &mut name)),
+                Field::RealGroup => (row.gid, accounts::group_name(row.gid, &mut name)),
+                Field::EffectiveGroup => (row.egid, accounts::group_name(row.egid, &mut name)),
+                _ => unreachable!(),
+            };
+            if let Some(length) = length {
                 if length != 0 && name[..length].iter().all(|byte| byte.is_ascii_graphic()) {
                     output.extend_from_slice(&name[..length]);
                     return;

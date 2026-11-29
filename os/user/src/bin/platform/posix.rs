@@ -2,7 +2,7 @@
 
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
-    receive_event_until, reply, reply_with_signal, reply_with_uids, server::{signal_for_reply, Server},
+    receive_event_until, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
     time::{clock_gettime, monotonic_micros, CLOCK_REALTIME},
     terminal_access, terminal_foreground, terminal_readiness, terminal_signal, Message, ServerEvent,
 };
@@ -64,8 +64,8 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
         match event {
             ServerEvent::Call(caller, request) => {
                 let sent = match server.request(caller, request, put, |_| get()) {
-                    Some(words) => match server.reply_user_ids(caller, request, words) {
-                        Some(ids) => reply_with_uids(caller, ids),
+                    Some(words) => match server.reply_credentials(caller, request, words) {
+                        Some(ids) => reply_with_credentials(caller, ids),
                         None => reply_to_client(caller, words),
                     },
                     None if server.has_interruptible_wait(caller) => defer_interruptible_reply(caller),

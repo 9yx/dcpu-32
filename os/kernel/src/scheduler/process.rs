@@ -1,7 +1,7 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, BufferOperation, Kernel, State, Task, ECHILD, EINVAL, SERVER};
-use dcpu32_os_abi::process::{ProcessStatus, RECORD_BYTES};
+use dcpu32_os_abi::process::{ProcessStatus, LEGACY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_WITH_GROUPS};
 use super::signal::SignalOrigin;
 use dcpu32_os_abi::signal::{
     CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, RESTART_DEFERRED,
@@ -113,12 +113,17 @@ pub(super) fn listed(task: &Task) -> bool {
 
 impl Kernel {
     pub(super) fn snapshot_processes(
-        &mut self, caller: usize, address: u32, capacity: usize,
+        &mut self, caller: usize, address: u32, capacity: usize, version: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         if capacity > MAX_TASKS {
             return self.tasks[caller].error(EINVAL);
         }
+        let stride = match version {
+            0 => LEGACY_RECORD_BYTES,
+            SNAPSHOT_WITH_GROUPS => RECORD_BYTES,
+            _ => return self.tasks[caller].error(EINVAL),
+        };
         let mut records = [0; MAX_TASKS * RECORD_BYTES];
         let mut count = 0;
         let euid = self.tasks[caller].user_ids.effective;
@@ -145,20 +150,26 @@ impl Kernel {
             let record = ProcessStatus {
                 pid: task.pid, parent: task.parent, pgid: task.membership.group,
                 sid: task.membership.session, uid: ids.real, euid: ids.effective,
+                gid: task.group_ids[0], egid: task.group_ids[1],
                 nice: i32::from(task.nice), state,
                 console: self.tasks[0].alive() && task.membership.session == CONSOLE_SESSION,
                 elapsed_us: self.clock_elapsed.saturating_sub(task.started_us),
                 cpu_us: task.cpu_times.total_us(), command: task.command,
             };
-            let offset = count * RECORD_BYTES;
-            record.encode((&mut records[offset..offset + RECORD_BYTES]).try_into().unwrap());
+            let offset = count * stride;
+            let bytes = &mut records[offset..offset + stride];
+            if version == SNAPSHOT_WITH_GROUPS {
+                record.encode(bytes.try_into().unwrap());
+            } else {
+                record.encode_legacy(bytes.try_into().unwrap());
+            }
             count += 1;
         }
         let task = &mut self.tasks[caller];
         match transfer(BufferOperation::WriteUser {
-            root: task.frame.root, address, bytes: &records[..count * RECORD_BYTES],
+            root: task.frame.root, address, bytes: &records[..count * stride],
         }) {
-            Ok(()) => task.frame.complete(0, 0, [count as u32, 0, 0, 0]),
+            Ok(()) => task.frame.complete(0, 0, [count as u32, if version == 0 { 0 } else { stride as u32 }, 0, 0]),
             Err(errno) => task.error(errno),
         }
     }
