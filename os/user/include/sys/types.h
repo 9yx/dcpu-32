@@ -4,9 +4,15 @@
 typedef __SIZE_TYPE__ size_t;
 typedef __PTRDIFF_TYPE__ ssize_t;
 typedef int pid_t;
+typedef unsigned int id_t;
 typedef long long off_t;
 typedef long long time_t;
+typedef unsigned int timer_t;
+typedef long clock_t;
+typedef long suseconds_t;
 typedef long long blkcnt_t;
+typedef unsigned long long fsblkcnt_t;
+typedef unsigned long long fsfilcnt_t;
 typedef int blksize_t;
 typedef unsigned long long ino_t;
 typedef unsigned short reclen_t;

@@ -1,0 +1,695 @@
+#![no_std]
+#![no_main]
+
+use dcpu32_user::dirent::DirEntry;
+use dcpu32_user::stat::{Timespec, S_IFLNK, S_IFMT};
+use dcpu32_user::statvfs::{ST_NOSUID, ST_RDONLY};
+use dcpu32_user::{
+    chmod, chown, close, dup, execve, exit, fchdir, fchmod, fdatasync, fork, fstat, fstatvfs,
+    fsync, ftruncate, futimens, getcwd, geteuid, lchown, link, lseek, lstat, mkdir, open,
+    open_mode, openat, pread, pwrite, read, read_dir, readlink, rename, renameat, rmdir, seteuid,
+    setuid, stat, statvfs, symlink, unlink, utimensat, waitpid, write, AT_FDCWD,
+    AT_SYMLINK_NOFOLLOW, CWD_MAX, EACCES, EBADF, ELOOP, ENOENT, EXDEV, O_APPEND, O_CREAT,
+    O_DIRECTORY, O_DSYNC, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_SET,
+};
+
+#[unsafe(no_mangle)]
+extern "C" fn _start() -> ! {
+    exit(run())
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    use core::fmt::Write;
+    struct Diagnostic;
+    impl Write for Diagnostic {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            write(2, text.as_bytes())
+                .map(|_| ())
+                .map_err(|_| core::fmt::Error)
+        }
+    }
+    let _ = writeln!(Diagnostic, "{info}");
+    exit(127)
+}
+
+fn run() -> i32 {
+    if let Ok(metadata) = stat(b"/texfat-meta") {
+        return check_texfat_metadata(metadata.st_uid);
+    }
+    for marker in [b"/nosuid-test".as_slice(), b"/storage/data/nosuid-test"] {
+        if let Ok(fd) = open(marker, O_RDONLY) {
+            close(fd).unwrap();
+            return i32::from(geteuid() != Ok(1000));
+        }
+    }
+    if let Ok(file) = open(b"/storage/data/hello", O_RDONLY) {
+        close(file).unwrap();
+        return check_placed_mount();
+    }
+    let space = statvfs(b"/").unwrap();
+    let existing = open(b"/hello", O_RDONLY).unwrap();
+    assert_eq!(fstatvfs(existing), Ok(space));
+    close(existing).unwrap();
+    assert_eq!(statvfs(b"/missing"), Err(ENOENT));
+    assert_eq!(fstatvfs(-1), Err(EBADF));
+    assert_eq!(space.f_bsize, space.f_frsize);
+    assert!(space.f_blocks > space.f_bfree && space.f_bfree > 0);
+    assert_eq!(space.f_namemax, dcpu32_user::dirent::NAME_MAX as u32);
+    assert_ne!(space.f_flag & ST_NOSUID, 0);
+    if space.f_flag & ST_RDONLY != 0 {
+        if let Ok(link) = lstat(b"/persistent-link") {
+            assert_eq!(
+                (link.st_mode & S_IFMT, link.st_uid, link.st_gid),
+                (S_IFLNK, 1002, 112)
+            );
+            let owner = stat(b"/persistent-link").unwrap();
+            let hardlink = stat(b"/persistent-hardlink").unwrap();
+            assert_eq!(hardlink.st_ino, owner.st_ino);
+            assert_eq!(hardlink.st_nlink, 2);
+            assert_eq!(hardlink.st_mode & 0o7777, 0o640);
+            assert_eq!(hardlink.st_mtim.tv_sec, 315_532_800);
+            assert!(hardlink.st_ctim.tv_sec > hardlink.st_mtim.tv_sec);
+            assert_eq!((owner.st_uid, owner.st_gid), (1000, 111));
+            check_link_access(b"/persistent-link", b"/hello", b"hello", false);
+            check_directory_access(b"/bin", false, false);
+        }
+        write(1, b"exFAT statvfs read-only ok\n").unwrap();
+        return 0;
+    }
+    if let Ok(trigger) = open(b"/crash-test", O_RDONLY) {
+        close(trigger).unwrap();
+        return crash_probe();
+    }
+    mkdir(b"/work", 0o755).unwrap();
+    mkdir(b"/destination", 0o755).unwrap();
+    assert_eq!(statvfs(b"/").unwrap().f_bfree, space.f_bfree - 2);
+    let work = open(b"/work", O_RDONLY | O_DIRECTORY).unwrap();
+    let destination = open(b"/destination", O_RDONLY | O_DIRECTORY).unwrap();
+    let old_time = Timespec::new(315_532_800, 0);
+    futimens(work, Some([old_time; 2])).unwrap();
+    let file = openat(work, b"Source", O_RDWR | O_CREAT | O_EXCL, 0o644).unwrap();
+    assert!(fstat(work).unwrap().st_mtim.tv_sec > old_time.tv_sec);
+    assert_eq!(fstat(file).unwrap().st_mode & 0o7777, 0o644);
+    assert_eq!(write(file, b"abc"), Ok(3));
+    let alias = dup(file).unwrap();
+    assert_eq!(lseek(alias, 0, SEEK_SET), Ok(0));
+    let child = fork().unwrap();
+    if child == 0 {
+        let mut byte = [0];
+        assert_eq!(read(alias, &mut byte), Ok(1));
+        assert_eq!(byte, [b'a']);
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    let mut byte = [0];
+    assert_eq!(read(file, &mut byte), Ok(1));
+    assert_eq!(byte, [b'b']);
+    close(alias).unwrap();
+    let appended = openat(work, b"source", O_WRONLY | O_APPEND, 0).unwrap();
+    assert_eq!(lseek(appended, 0, SEEK_SET), Ok(0));
+    assert_eq!(write(appended, b"d"), Ok(1));
+    assert_eq!(pread(file, &mut byte, 3), Ok(1));
+    assert_eq!(byte, [b'd']);
+    close(appended).unwrap();
+    assert_eq!(pwrite(file, b"!", 513), Ok(1));
+    assert_eq!(ftruncate(file, 515), Ok(()));
+    assert_eq!(fsync(file), Ok(()));
+    let mut tail = [0xcc; 3];
+    assert_eq!(pread(file, &mut tail, 512), Ok(3));
+    assert_eq!(tail, [0, b'!', 0]);
+    assert_eq!(fstat(file).unwrap().st_size, 515);
+    let time = Timespec::new(951_782_401, 987_654_321);
+    futimens(file, Some([time, time])).unwrap();
+    let metadata = fstat(file).unwrap();
+    assert_eq!(metadata.st_atim, Timespec::new(time.tv_sec - 1, 0));
+    assert_eq!(metadata.st_mtim, Timespec::new(time.tv_sec, 980_000_000));
+    assert!(metadata.st_ctim.tv_sec > metadata.st_mtim.tv_sec);
+    fchmod(file, 0o555).unwrap();
+    assert_eq!(fstat(file).unwrap().st_mode & 0o777, 0o555);
+    assert_eq!(pwrite(file, b"a", 0), Ok(1));
+    fchmod(file, 0o755).unwrap();
+
+    let old = open_mode(b"/destination/file", O_RDWR | O_CREAT, 0o644).unwrap();
+    assert_eq!(write(old, b"old"), Ok(3));
+    let inode = fstat(file).unwrap().st_ino;
+    renameat(work, b"SOURCE", destination, b"File").unwrap();
+    assert_eq!(fstat(old).unwrap().st_nlink, 0);
+    let mut previous = [0; 3];
+    assert_eq!(pread(old, &mut previous, 0), Ok(3));
+    assert_eq!(&previous, b"old");
+    assert_eq!(fstat(file).unwrap().st_ino, inode);
+    close(old).unwrap();
+
+    fchdir(destination).unwrap();
+    rename(b"/destination", b"/moved").unwrap();
+    let mut cwd = [0; CWD_MAX];
+    assert_eq!(getcwd(&mut cwd), Ok(b"/moved".as_slice()));
+    let reopened = openat(destination, b"FILE", O_RDONLY, 0).unwrap();
+    assert_eq!(fstat(reopened).unwrap().st_ino, inode);
+    close(reopened).unwrap();
+    assert_eq!(rename(b"/moved/file", b"/tmp/file"), Err(EXDEV));
+    seteuid(1000).unwrap();
+    assert_eq!(open(b"/moved/File", O_WRONLY), Err(EACCES));
+    seteuid(0).unwrap();
+
+    link(b"/moved/file", b"/work/alias").unwrap();
+    let through_alias = open(b"/work/alias", O_RDWR).unwrap();
+    assert_eq!(fstat(through_alias).unwrap().st_ino, inode);
+    assert_eq!(fstat(file).unwrap().st_nlink, 2);
+    assert_eq!(pwrite(through_alias, b"s", 0), Ok(1));
+    assert_eq!(pread(file, &mut byte, 0), Ok(1));
+    assert_eq!(byte, [b's']);
+    close(through_alias).unwrap();
+    rename(b"/work/alias", b"/moved/file").unwrap();
+    assert_eq!(stat(b"/work/alias").unwrap().st_nlink, 2);
+    unlink(b"/work/alias").unwrap();
+    assert_eq!(fstat(file).unwrap().st_nlink, 1);
+    unlink(b"/moved/file").unwrap();
+    assert_eq!(open(b"/moved/file", O_RDONLY), Err(ENOENT));
+    assert_eq!(fstat(file).unwrap().st_nlink, 0);
+    assert_eq!(pwrite(file, b"z", 0), Ok(1));
+    assert_eq!(fdatasync(file), Ok(()));
+    assert_eq!(pread(file, &mut byte, 0), Ok(1));
+    assert_eq!(byte, [b'z']);
+    close(file).unwrap();
+    close(work).unwrap();
+    close(destination).unwrap();
+    dcpu32_user::chdir(b"/").unwrap();
+    chown(b"/hello", 1000, 111).unwrap();
+    chmod(b"/hello", 0o640).unwrap();
+    let hello = open(b"/hello", O_RDONLY).unwrap();
+    futimens(hello, Some([old_time; 2])).unwrap();
+    close(hello).unwrap();
+    link(b"/hello", b"/persistent-hardlink").unwrap();
+    symlink(b"hello", b"/link-before-rename").unwrap();
+    lchown(b"/link-before-rename", 1002, 112).unwrap();
+    rename(b"/link-before-rename", b"/persistent-link").unwrap();
+    check_link_access(b"/persistent-link", b"/hello", b"hello", true);
+    assert_eq!(lstat(b"/persistent-link").unwrap().st_uid, 1002);
+    assert_eq!(stat(b"/persistent-link").unwrap().st_uid, 1000);
+    assert_eq!(open(b"/persistent-link", O_NOFOLLOW | O_RDONLY), Err(ELOOP));
+    let target = open(b"/persistent-link", O_RDONLY).unwrap();
+    assert_eq!(read(target, &mut byte), Ok(1));
+    assert_eq!(byte, [b'i']);
+    close(target).unwrap();
+    chown(b"/work", 1000, 111).unwrap();
+    chmod(b"/work", 0o2750).unwrap();
+    seteuid(1000).unwrap();
+    let owned = open(b"/hello", O_WRONLY).unwrap();
+    close(owned).unwrap();
+    let created = open_mode(b"/work/as-user", O_CREAT | O_EXCL | O_RDWR, 0o644).unwrap();
+    let created_stat = fstat(created).unwrap();
+    assert_eq!((created_stat.st_uid, created_stat.st_gid), (1000, 111));
+    close(created).unwrap();
+    mkdir(b"/work/dir-as-user", 0o755).unwrap();
+    let subdir = stat(b"/work/dir-as-user").unwrap();
+    assert_eq!(
+        (subdir.st_uid, subdir.st_gid, subdir.st_mode & 0o7777),
+        (1000, 111, 0o2755)
+    );
+    symlink(b"as-user", b"/work/link-as-user").unwrap();
+    assert_eq!(lstat(b"/work/link-as-user").unwrap().st_uid, 1000);
+    unlink(b"/work/link-as-user").unwrap();
+    unlink(b"/work/as-user").unwrap();
+    rmdir(b"/work/dir-as-user").unwrap();
+    seteuid(0).unwrap();
+    check_long_names();
+    rmdir(b"/work").unwrap();
+    rmdir(b"/moved").unwrap();
+    check_nosuid(b"/bin/exfat-probe", b"/nosuid-test", false);
+    check_directory_access(b"/bin", false, true);
+    let message = b"exFAT POSIX descriptors and namespace ok\n";
+    assert_eq!(write(1, message), Ok(message.len()));
+    0
+}
+
+fn check_texfat_metadata(uid: u32) -> i32 {
+    const EROFS: u32 = 30;
+    const ENOTEMPTY: u32 = 39;
+    let path = b"/texfat-meta";
+    let size = i64::from(statvfs(path).unwrap().f_bsize);
+    let start = size - 2;
+    let stable = b"/stable-owner";
+    let renamed_stable = b"/stable-target";
+    let stable_victim = b"/stable-victim";
+    let nested = b"/bin/legacy-child";
+    let nested_alias = b"/bin/legacy-alias";
+    let moved_alias = b"/legacy-dir/moved-link";
+    let nested_victim = b"/legacy-dir/nested-victim";
+    let renamed_victim = b"/legacy-dir/renamed-victim";
+    let old_time = Timespec::new(1_600_000_000, 0);
+    let file = open(path, if uid == 0 { O_RDWR } else { O_RDONLY }).unwrap();
+    if uid == 0 {
+        chown(stable, 1001, 112).unwrap();
+        chmod(stable, 0o640).unwrap();
+        utimensat(AT_FDCWD, stable, Some([old_time; 2]), 0).unwrap();
+        assert_eq!(stat(stable).unwrap().st_atim, old_time);
+        assert_eq!(stat(stable).unwrap().st_mtim, old_time);
+        let stable_file = open(stable, O_RDWR).unwrap();
+        let mut data = [0];
+        assert_eq!(read(stable_file, &mut data), Ok(1));
+        assert_eq!(data, *b"S");
+        assert_eq!(pwrite(stable_file, b"X", 1), Ok(1));
+        ftruncate(stable_file, size + 1).unwrap();
+        ftruncate(stable_file, 2).unwrap();
+        let stable_inode = fstat(stable_file).unwrap().st_ino;
+        let replaced = open(renamed_stable, O_RDONLY).unwrap();
+        let free = statvfs(path).unwrap().f_bfree;
+        rename(stable, renamed_stable).unwrap();
+        assert_eq!(stat(renamed_stable).unwrap().st_ino, stable_inode);
+        assert_eq!(stat(stable), Err(ENOENT));
+        assert_eq!(fstat(replaced).unwrap().st_nlink, 0);
+        assert_eq!(read(replaced, &mut data), Ok(1));
+        assert_eq!(data, *b"R");
+        assert_eq!(statvfs(path).unwrap().f_bfree, free);
+        close(replaced).unwrap();
+        assert_eq!(statvfs(path).unwrap().f_bfree, free + 1);
+        close(stable_file).unwrap();
+        let victim = open(stable_victim, O_RDONLY).unwrap();
+        let free = statvfs(path).unwrap().f_bfree;
+        unlink(stable_victim).unwrap();
+        assert_eq!(fstat(victim).unwrap().st_nlink, 0);
+        assert_eq!(read(victim, &mut data), Ok(1));
+        assert_eq!(data, *b"V");
+        assert_eq!(statvfs(path).unwrap().f_bfree, free);
+        close(victim).unwrap();
+        assert_eq!(statvfs(path).unwrap().f_bfree, free + 1);
+        let old = open(b"/legacy-write", O_RDWR).unwrap();
+        assert_eq!(write(old, b"x"), Ok(1));
+        close(old).unwrap();
+        let old = open(b"/legacy-resize", O_RDWR).unwrap();
+        ftruncate(old, 2).unwrap();
+        close(old).unwrap();
+        close(open(b"/hello", O_RDWR | O_TRUNC).unwrap()).unwrap();
+        chown(path, 1000, 111).unwrap();
+        fchmod(file, 0o640).unwrap();
+        assert_eq!(pwrite(file, b"abcd", start), Ok(4));
+        assert_eq!(pwrite(file, b"Z", size), Ok(1));
+        ftruncate(file, size + 1).unwrap();
+        ftruncate(file, size + 4).unwrap();
+        futimens(file, Some([Timespec::new(1_600_000_000, 0); 2])).unwrap();
+        mkdir(b"/texfat-created", 0o755).unwrap();
+        let child = open_mode(b"/texfat-created/inside", O_CREAT | O_EXCL | O_RDWR, 0o644).unwrap();
+        assert_eq!(write(child, b"created"), Ok(7));
+        close(child).unwrap();
+        symlink(b"inside", b"/texfat-created/alias").unwrap();
+        lchown(b"/texfat-created/alias", 1002, 112).unwrap();
+        link(b"/texfat-created/alias", b"/texfat-created/alias-hardlink").unwrap();
+        let directory = b"/texfat-created/empty";
+        let victim = b"/texfat-created/empty/victim";
+        mkdir(directory, 0o755).unwrap();
+        let held = open_mode(victim, O_CREAT | O_EXCL | O_RDWR, 0o644).unwrap();
+        assert_eq!(write(held, b"x"), Ok(1));
+        assert_eq!(rmdir(directory), Err(ENOTEMPTY));
+        unlink(victim).unwrap();
+        assert_eq!(open(victim, O_RDONLY), Err(ENOENT));
+        assert_eq!(fstat(held).unwrap().st_nlink, 0);
+        assert_eq!(pwrite(held, b"y", 0), Ok(1));
+        ftruncate(held, 2).unwrap();
+        let mut held_data = [0xff; 2];
+        assert_eq!(pread(held, &mut held_data, 0), Ok(2));
+        assert_eq!(&held_data, b"y\0");
+        let free = statvfs(directory).unwrap().f_bfree;
+        close(held).unwrap();
+        assert_eq!(statvfs(directory).unwrap().f_bfree, free + 1);
+        rmdir(directory).unwrap();
+        rename(
+            b"/texfat-created/inside",
+            b"/texfat-created/inside-with-longer-name",
+        )
+        .unwrap();
+        rename(
+            b"/texfat-created/inside-with-longer-name",
+            b"/texfat-created/inside",
+        )
+        .unwrap();
+        let destination = b"/texfat-created/renamed";
+        let replaced = open_mode(destination, O_CREAT | O_EXCL | O_RDWR, 0o644).unwrap();
+        assert_eq!(write(replaced, b"old"), Ok(3));
+        let source = open_mode(b"/move-source", O_CREAT | O_EXCL | O_RDWR, 0o644).unwrap();
+        assert_eq!(write(source, b"new"), Ok(3));
+        let inode = fstat(source).unwrap().st_ino;
+        rename(b"/move-source", destination).unwrap();
+        assert_eq!(stat(destination).unwrap().st_ino, inode);
+        assert_eq!(fstat(replaced).unwrap().st_nlink, 0);
+        let mut old = [0; 3];
+        assert_eq!(pread(replaced, &mut old, 0), Ok(3));
+        assert_eq!(&old, b"old");
+        close(replaced).unwrap();
+        close(source).unwrap();
+        link(destination, nested_alias).unwrap();
+        assert_eq!(stat(nested_alias).unwrap().st_ino, inode);
+        let child = open_mode(nested, O_CREAT | O_EXCL | O_RDWR, 0o644).unwrap();
+        assert_eq!(write(child, b"child"), Ok(5));
+        close(child).unwrap();
+        link(nested_alias, b"/texfat-created/third").unwrap();
+        assert_eq!(stat(destination).unwrap().st_nlink, 3);
+        let replacement = open_mode(b"/replace-alias", O_CREAT | O_EXCL | O_RDWR, 0o644).unwrap();
+        assert_eq!(write(replacement, b"rep"), Ok(3));
+        close(replacement).unwrap();
+        rename(b"/replace-alias", b"/texfat-created/third").unwrap();
+        rename(nested_alias, moved_alias).unwrap();
+        let victim = open(nested_victim, O_RDONLY).unwrap();
+        rename(nested_victim, renamed_victim).unwrap();
+        assert_eq!(stat(nested_victim), Err(ENOENT));
+        assert_eq!(stat(renamed_victim).unwrap().st_ino, fstat(victim).unwrap().st_ino);
+        unlink(renamed_victim).unwrap();
+        assert_eq!(fstat(victim).unwrap().st_nlink, 0);
+        let mut data = [0];
+        assert_eq!(read(victim, &mut data), Ok(1));
+        assert_eq!(data, *b"N");
+        close(victim).unwrap();
+        assert_eq!(stat(destination).unwrap().st_nlink, 2);
+        mkdir(b"/texfat-created/list-empty", 0o755).unwrap();
+    } else {
+        assert_eq!(chown(path, 1001, 112), Err(EROFS));
+        assert_eq!(open(path, O_WRONLY), Err(EROFS));
+    }
+    let child = open(nested, O_RDONLY).unwrap();
+    let mut child_data = [0; 5];
+    assert_eq!(read(child, &mut child_data), Ok(5));
+    assert_eq!(child_data, *b"child");
+    close(child).unwrap();
+    assert_eq!(stat(stable_victim), Err(ENOENT));
+    assert_eq!(stat(nested_victim), Err(ENOENT));
+    assert_eq!(stat(renamed_victim), Err(ENOENT));
+    let stable = stat(renamed_stable).unwrap();
+    assert_eq!(
+        (stable.st_uid, stable.st_gid, stable.st_mode & 0o7777),
+        (1001, 112, 0o640)
+    );
+    assert!(stable.st_mtim.tv_sec > old_time.tv_sec);
+    assert!(stable.st_atim.tv_sec > old_time.tv_sec);
+    let stable_file = open(renamed_stable, O_RDONLY).unwrap();
+    let mut stable_data = [0; 2];
+    assert_eq!(read(stable_file, &mut stable_data), Ok(2));
+    assert_eq!(&stable_data, b"SX");
+    close(stable_file).unwrap();
+    for (path, expected) in [
+        (b"/legacy-write".as_slice(), b"x".as_slice()),
+        (b"/legacy-resize".as_slice(), b"\0\0".as_slice()),
+        (b"/hello".as_slice(), b"".as_slice()),
+    ] {
+        let file = open(path, O_RDONLY).unwrap();
+        let before = fstat(file).unwrap();
+        let mut data = [0xff; 3];
+        assert_eq!(read(file, &mut data), Ok(expected.len()));
+        assert_eq!(&data[..expected.len()], expected);
+        let after = fstat(file).unwrap();
+        assert_eq!(after.st_mtim, before.st_mtim);
+        assert_eq!(after.st_ctim, before.st_ctim);
+        if expected.is_empty() {
+            assert_eq!(after.st_atim, before.st_atim);
+        } else {
+            assert!(after.st_atim.tv_sec >= 1_700_000_000);
+            if uid != 0 {
+                assert_eq!(after.st_atim, before.st_atim);
+            }
+        }
+        close(file).unwrap();
+    }
+    let by_path = stat(path).unwrap();
+    let by_fid = fstat(file).unwrap();
+    assert_eq!(by_path.st_ino, by_fid.st_ino);
+    assert_eq!(
+        (by_fid.st_uid, by_fid.st_gid, by_fid.st_mode & 0o7777),
+        (1000, 111, 0o640)
+    );
+    assert_eq!(by_fid.st_mtim, Timespec::new(1_600_000_000, 0));
+    assert!(by_fid.st_ctim.tv_sec > by_fid.st_mtim.tv_sec);
+    assert_eq!(by_fid.st_size, size + 4);
+    let mut content = [0xff; 8];
+    assert_eq!(pread(file, &mut content, start - 2), Ok(8));
+    assert_eq!(content, *b"\0\0abZ\0\0\0");
+    close(file).unwrap();
+    check_link_access(
+        b"/texfat-created/alias",
+        b"/texfat-created/inside",
+        b"inside",
+        uid == 0,
+    );
+    let symlink = lstat(b"/texfat-created/alias").unwrap();
+    let hardlink = lstat(b"/texfat-created/alias-hardlink").unwrap();
+    assert_eq!(hardlink.st_mode & S_IFMT, S_IFLNK);
+    assert_eq!((hardlink.st_uid, hardlink.st_gid, hardlink.st_nlink), (1002, 112, 2));
+    assert_eq!(hardlink.st_ino, symlink.st_ino);
+    let mut link_text = [0; 6];
+    assert_eq!(readlink(b"/texfat-created/alias-hardlink", &mut link_text), Ok(6));
+    assert_eq!(&link_text, b"inside");
+    check_directory_access(b"/texfat-created", false, uid == 0);
+    check_directory_access(b"/texfat-created/list-empty", true, uid == 0);
+    let child = open(b"/texfat-created/alias", O_RDONLY).unwrap();
+    assert_eq!(open(b"/texfat-created/empty", O_RDONLY), Err(ENOENT));
+    let mut contents = [0; 7];
+    assert_eq!(read(child, &mut contents), Ok(contents.len()));
+    assert_eq!(&contents, b"created");
+    close(child).unwrap();
+    assert_eq!(open(b"/move-source", O_RDONLY), Err(ENOENT));
+    let renamed = open(b"/texfat-created/renamed", O_RDONLY).unwrap();
+    let hard = stat(moved_alias).unwrap();
+    assert_eq!(hard.st_nlink, 2);
+    assert_eq!(hard.st_ino, fstat(renamed).unwrap().st_ino);
+    let mut contents = [0; 3];
+    assert_eq!(read(renamed, &mut contents), Ok(3));
+    assert_eq!(&contents, b"new");
+    close(renamed).unwrap();
+    assert_eq!(open(b"/replace-alias", O_RDONLY), Err(ENOENT));
+    let replacement = open(b"/texfat-created/third", O_RDONLY).unwrap();
+    assert_eq!(read(replacement, &mut contents), Ok(3));
+    assert_eq!(&contents, b"rep");
+    close(replacement).unwrap();
+    let message = b"TexFAT POSIX namespace, writes and metadata ok\n";
+    assert_eq!(write(1, message), Ok(message.len()));
+    0
+}
+
+fn check_link_access(path: &[u8], target: &[u8], value: &[u8], writable: bool) {
+    let old = Timespec::new(1_600_000_000, 0);
+    if writable {
+        utimensat(AT_FDCWD, path, Some([old; 2]), AT_SYMLINK_NOFOLLOW).unwrap();
+    }
+    let before = lstat(path).unwrap();
+    let target_atime = lstat(target).unwrap().st_atim;
+    let mut prefix = [0; 2];
+    assert_eq!(readlink(path, &mut prefix), Ok(2));
+    assert_eq!(&prefix, &value[..2]);
+    let after = lstat(path).unwrap();
+    assert_eq!(after.st_mtim, old);
+    assert_eq!(after.st_mtim, before.st_mtim);
+    assert_eq!(after.st_ctim, before.st_ctim);
+    assert_eq!(lstat(target).unwrap().st_atim, target_atime);
+    assert!(after.st_atim.tv_sec > old.tv_sec);
+    if writable {
+        assert_eq!(before.st_atim, old);
+    } else {
+        assert_eq!(after.st_atim, before.st_atim);
+    }
+    let mut output = [0; 16];
+    assert_eq!(readlink(path, &mut output), Ok(value.len()));
+    assert_eq!(&output[..value.len()], value);
+}
+
+fn check_directory_access(path: &[u8], empty: bool, writable: bool) {
+    let old = Timespec::new(1_600_000_000, 0);
+    if writable {
+        utimensat(AT_FDCWD, path, Some([old; 2]), 0).unwrap();
+    }
+    let before = lstat(path).unwrap();
+    let fd = open(path, O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(fstat(fd).unwrap().st_atim, before.st_atim);
+    let mut entries = [DirEntry::EMPTY];
+    assert_eq!(read_dir(fd, &mut entries, 0), Ok(usize::from(!empty)));
+    if !empty {
+        assert!(!entries[0].name().is_empty());
+    }
+    let after = fstat(fd).unwrap();
+    assert_eq!(after.st_mtim, old);
+    assert_eq!(after.st_ctim, before.st_ctim);
+    assert!(after.st_atim.tv_sec > old.tv_sec);
+    if writable {
+        assert_eq!(before.st_atim, old);
+    } else {
+        assert_eq!(after.st_atim, before.st_atim);
+    }
+    close(fd).unwrap();
+}
+
+fn check_nosuid(program: &[u8], marker: &[u8], descriptor: bool) {
+    close(open_mode(marker, O_CREAT | O_EXCL | O_RDWR, 0o644).unwrap()).unwrap();
+    chmod(program, 0o4755).unwrap();
+    assert_eq!(stat(program).unwrap().st_mode & 0o7777, 0o4755);
+    let child = fork().unwrap();
+    if child == 0 {
+        setuid(1000).unwrap();
+        let args = [b"exfat-probe".as_slice()];
+        let result = if descriptor {
+            let file = open(program, O_RDONLY).unwrap();
+            dcpu32_user::fexecve(file, &args, &[])
+        } else {
+            execve(program, &args, &[])
+        };
+        match result {
+            Ok(never) => match never {},
+            Err(error) => panic!("exec: {error}"),
+        }
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    unlink(marker).unwrap();
+}
+
+fn check_placed_mount() -> i32 {
+    use dcpu32_user::{chdir, dirent::DirEntry, read_dir, EBUSY};
+    fn contains(directory: &[u8], name: &[u8]) -> bool {
+        let fd = open(directory, O_RDONLY | O_DIRECTORY).unwrap();
+        let mut entries = [DirEntry::EMPTY; 3];
+        let present = loop {
+            let count = read_dir(fd, &mut entries, 0).unwrap();
+            if count == 0 {
+                break false;
+            }
+            if entries[..count].iter().any(|entry| entry.name() == name) {
+                break true;
+            }
+        };
+        close(fd).unwrap();
+        present
+    }
+
+    assert!(contains(b"/", b"storage"));
+    assert!(contains(b"/", b"tmp"));
+    assert_ne!(
+        stat(b"/storage").unwrap().st_dev,
+        stat(b"/storage/data").unwrap().st_dev
+    );
+    assert!(contains(b"/storage", b"data"));
+    assert!(!contains(b"/storage/data", b"tmp"));
+    for directory in [b"/".as_slice(), b"/storage"] {
+        assert_eq!(dcpu32_user::access(directory, dcpu32_user::W_OK), Err(30));
+    }
+    assert_eq!(
+        dcpu32_user::access(b"/storage/data", dcpu32_user::W_OK),
+        Ok(())
+    );
+    assert_eq!(open(b"/hello", O_RDONLY), Err(ENOENT));
+    assert_eq!(
+        statvfs(b"/storage/data").unwrap().f_flag & ST_NOSUID,
+        ST_NOSUID
+    );
+    assert_eq!(rmdir(b"/storage/data"), Err(EBUSY));
+    assert_eq!(rename(b"/storage/data", b"/storage/other"), Err(EBUSY));
+    assert_eq!(link(b"/storage/data/hello", b"/tmp/foreign"), Err(EXDEV));
+    assert_eq!(
+        rename(b"/storage/data/hello", b"/storage/foreign"),
+        Err(EXDEV)
+    );
+
+    mkdir(b"/storage/data/first", 0o755).unwrap();
+    let directory = open(b"/storage/data/first", O_RDONLY | O_DIRECTORY).unwrap();
+    fchdir(directory).unwrap();
+    rename(b"/storage/data/first", b"/storage/data/second").unwrap();
+    let mut cwd = [0; CWD_MAX];
+    assert_eq!(getcwd(&mut cwd), Ok(b"/storage/data/second".as_slice()));
+    chdir(b"..").unwrap();
+    assert_eq!(getcwd(&mut cwd), Ok(b"/storage/data".as_slice()));
+    chdir(b"..").unwrap();
+    assert_eq!(getcwd(&mut cwd), Ok(b"/storage".as_slice()));
+    chdir(b"..").unwrap();
+    assert_eq!(getcwd(&mut cwd), Ok(b"/".as_slice()));
+    close(directory).unwrap();
+    rmdir(b"/storage/data/second").unwrap();
+    let file = open_mode(
+        b"/storage/data/mount-write",
+        O_CREAT | O_EXCL | O_RDWR,
+        0o644,
+    )
+    .unwrap();
+    assert_eq!(
+        fstat(file).unwrap().st_dev,
+        stat(b"/storage/data").unwrap().st_dev
+    );
+    assert_eq!(write(file, b"mounted exFAT write\n"), Ok(20));
+    close(file).unwrap();
+    check_nosuid(
+        b"/storage/data/bin/exfat-probe",
+        b"/storage/data/nosuid-test",
+        true,
+    );
+    write(1, b"exFAT nested mount ok\n").unwrap();
+    0
+}
+
+fn check_long_names() {
+    use dcpu32_os_abi::{CALL_WRITE_BUFFER, SERVER_PID};
+    use dcpu32_user::{
+        chdir,
+        dirent::{DirEntry, NAME_MAX},
+        read_dir, ENAMETOOLONG, EOVERFLOW,
+    };
+    const LEGACY_GETDENTS: u32 = 27;
+    let mut name = [0; NAME_MAX];
+    for character in name.chunks_exact_mut(3) {
+        character.copy_from_slice("界".as_bytes());
+    }
+    let work = open(b"/work", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(
+        openat(work, &[b'x'; 256], O_CREAT | O_EXCL | O_RDWR, 0o644),
+        Err(ENAMETOOLONG)
+    );
+    let file = openat(work, &name, O_CREAT | O_EXCL | O_RDWR, 0o644).unwrap();
+    assert_eq!(write(file, b"x"), Ok(1));
+    close(file).unwrap();
+    let mut old = [0; 272];
+    let mut overflow = false;
+    for _ in 0..3 {
+        let reply = unsafe {
+            dcpu32_guest::syscall(
+                CALL_WRITE_BUFFER,
+                SERVER_PID,
+                [
+                    LEGACY_GETDENTS,
+                    work as u32,
+                    old.as_mut_ptr() as u32,
+                    old.len() as u32,
+                ],
+            )
+        };
+        if reply.words[0] == EOVERFLOW {
+            overflow = true;
+            break;
+        }
+        assert_eq!(reply.words[..2], [0, old.len() as u32]);
+        assert_eq!(u16::from_le_bytes([old[8], old[9]]), 272);
+        assert!(old[16..].starts_with(b"."));
+    }
+    assert!(overflow);
+    let mut entry = [DirEntry::EMPTY];
+    assert_eq!(read_dir(work, &mut entry, 0), Ok(1));
+    assert_eq!(entry[0].name(), name);
+    renameat(work, &name, work, b"short").unwrap();
+    unlink(b"/work/short").unwrap();
+    close(work).unwrap();
+
+    let mut path = [0; NAME_MAX + 1];
+    path[0] = b'/';
+    path[1..].copy_from_slice(&name);
+    mkdir(&path, 0o755).unwrap();
+    chdir(&path).unwrap();
+    let mut cwd = [0; CWD_MAX];
+    assert_eq!(getcwd(&mut cwd), Ok(path.as_slice()));
+    chdir(b"/").unwrap();
+    rmdir(&path).unwrap();
+}
+
+fn crash_probe() -> i32 {
+    let file = open_mode(b"/durable", O_CREAT | O_EXCL | O_RDWR | O_DSYNC, 0o644).unwrap();
+    assert_eq!(write(file, b"durable before crash\n"), Ok(21));
+    fdatasync(file).unwrap();
+    write(1, b"exFAT durable with fd open\n").unwrap();
+    assert_eq!(read(0, &mut [0; 1]), Ok(1));
+    pwrite(file, b"x", 8 << 20).unwrap();
+    write(1, b"exFAT allocation finished\n").unwrap();
+    read(0, &mut [0; 2]).unwrap();
+    close(file).unwrap();
+    0
+}

@@ -2,13 +2,13 @@
 //! and its entry point supplies the bounded RAM backing.
 use crate::{
     credentials::FileAccess,
-    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
-    stat::{Stat, SET_ID, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
-    EFBIG, EINVAL, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY,
+    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK},
+    stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
+    EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
 
-const FILES: usize = 16;
-const NODES: usize = FILES + 16;
+pub(crate) const FILES: usize = 16;
+pub(crate) const NODES: usize = FILES + 16;
 const _: () = assert!(NODES <= u32::BITS as usize);
 const FILE_BYTES: usize = 64 * 1024;
 pub const TMPFS_BYTES: usize = FILES * FILE_BYTES;
@@ -17,7 +17,7 @@ const NAME_BYTES: usize = 255;
 const DEVICE: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TmpNode(usize);
+pub struct TmpNode(pub(crate) usize);
 
 impl TmpNode {
     pub(crate) const ROOT: Self = Self(NODES);
@@ -29,23 +29,29 @@ impl TmpNode {
     pub(crate) fn pin(self) -> u32 {
         if self == Self::ROOT { 0 } else { 1u32 << self.0 }
     }
-
-    fn inode(self) -> u64 {
-        if self == Self::ROOT { 1 } else { self.0 as u64 + 2 }
-    }
 }
 
 #[derive(Clone, Copy)]
 struct Inode {
     allocated: bool,
     links: u32,
+    number: u64,
     access: FileAccess,
     size: usize,
+    times: [Timespec; 3], // atime, mtime, ctime
 }
 
 impl Inode {
-    const EMPTY: Self = Self { allocated: false, links: 0, access: FileAccess::root(0), size: 0 };
-    const ROOT: Self = Self { access: FileAccess::root(S_IFDIR | 0o777), ..Self::EMPTY };
+    const EMPTY: Self = Self {
+        allocated: false, links: 0, number: 0, access: FileAccess::root(0), size: 0,
+        times: [Timespec::new(0, 0); 3],
+    };
+    const ROOT: Self = Self { number: 1, access: FileAccess::root(S_IFDIR | 0o777), ..Self::EMPTY };
+
+    fn set_modified(&mut self, now: Timespec) {
+        self.times[1] = now;
+        self.times[2] = now;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -71,16 +77,36 @@ pub(crate) struct TmpFs<'a> {
     nodes: [Inode; NODES],
     root: Inode,
     entries: [Entry; ENTRIES],
+    next_inode: u64,
     ram: &'a mut [u8],
+    clock: fn() -> Result<Timespec, u32>,
 }
 
 impl<'a> TmpFs<'a> {
     pub(crate) const fn new(ram: &'a mut [u8]) -> Self {
-        Self { nodes: [Inode::EMPTY; NODES], root: Inode::ROOT, entries: [Entry::EMPTY; ENTRIES], ram }
+        Self {
+            nodes: [Inode::EMPTY; NODES], root: Inode::ROOT, entries: [Entry::EMPTY; ENTRIES],
+            next_inode: 2, ram, clock: || Ok(Timespec::new(0, 0)),
+        }
     }
 
     pub(crate) fn find(&self, path: &[u8]) -> Result<TmpNode, u32> {
         let (parent, name) = self.parent_name(path)?;
+        self.find_entry(parent, name).map(|index| self.entries[index].node).ok_or(ENOENT)
+    }
+
+    pub(crate) fn walk(&self, parent: TmpNode, name: &[u8]) -> Result<TmpNode, u32> {
+        if !parent.is_directory() {
+            return Err(ENOTDIR);
+        }
+        Self::check_name(name)?;
+        if name == b".." {
+            return if parent == TmpNode::ROOT {
+                Ok(parent)
+            } else {
+                self.directory_entry(parent).map(|entry| entry.parent)
+            };
+        }
         self.find_entry(parent, name).map(|index| self.entries[index].node).ok_or(ENOENT)
     }
 
@@ -114,7 +140,7 @@ impl<'a> TmpFs<'a> {
         self.entries.iter().find(|entry| entry.len != 0 && entry.node == directory).ok_or(ENOENT)
     }
 
-    fn check_name(name: &[u8]) -> Result<(), u32> {
+    pub(crate) fn check_name(name: &[u8]) -> Result<(), u32> {
         if name.is_empty() || name.len() > NAME_BYTES {
             Err(crate::ENAMETOOLONG)
         } else {
@@ -127,24 +153,47 @@ impl<'a> TmpFs<'a> {
         self.entries.iter().position(|entry| entry.len == 0).ok_or(ENOSPC)
     }
 
-    fn insert_entry(&mut self, index: usize, parent: TmpNode, name: &[u8], node: TmpNode) {
+    fn insert_entry(&mut self, index: usize, parent: TmpNode, name: &[u8], node: TmpNode, now: Timespec) {
         let entry = &mut self.entries[index];
         entry.parent = parent;
         entry.node = node;
         entry.set_name(name);
-        self.nodes[node.0].links += 1;
+        let file = &mut self.nodes[node.0];
+        file.links += 1;
+        file.times[2] = now;
+        self.inode_mut(parent).set_modified(now);
     }
 
-    fn remove_entry(&mut self, index: usize) {
+    fn remove_entry(&mut self, index: usize, now: Timespec) {
         let entry = &mut self.entries[index];
-        self.nodes[entry.node.0].links -= 1;
+        let file = &mut self.nodes[entry.node.0];
+        file.links -= 1;
+        file.times[2] = now;
+        let parent = entry.parent;
         entry.len = 0;
+        self.inode_mut(parent).set_modified(now);
     }
 
     pub(crate) fn create(
-        &mut self, path: &[u8], mut access: FileAccess, directory: bool, live: impl FnOnce() -> u32,
+        &mut self, path: &[u8], access: FileAccess, directory: bool, live: impl FnOnce() -> u32,
     ) -> Result<TmpNode, u32> {
         let (parent, name) = self.parent_name(path)?;
+        self.create_at(parent, name, access, directory, live)
+    }
+
+    pub(crate) fn create_at(
+        &mut self, parent: TmpNode, name: &[u8], mut access: FileAccess,
+        directory: bool, live: impl FnOnce() -> u32,
+    ) -> Result<TmpNode, u32> {
+        if !parent.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if !self.attached(parent) {
+            return Err(ENOENT);
+        }
+        if self.find_entry(parent, name).is_some() {
+            return Err(EEXIST);
+        }
         let entry = self.vacant_entry(name)?;
         let range = if directory { FILES..NODES } else { 0..FILES.min(self.ram.len() / FILE_BYTES) };
         let slots = &self.nodes[range.clone()];
@@ -159,24 +208,51 @@ impl<'a> TmpFs<'a> {
         }).ok_or(ENOSPC)? + range.start;
         let node = TmpNode(index);
         access.mode |= if directory { S_IFDIR } else { S_IFREG };
-        self.nodes[index] = Inode { allocated: true, access, ..Inode::EMPTY };
-        self.insert_entry(entry, parent, name, node);
+        let number = self.next_inode;
+        let next = number.checked_add(1).ok_or(crate::EOVERFLOW)?;
+        let now = self.now()?;
+        self.next_inode = next;
+        self.nodes[index] = Inode { allocated: true, access, number, times: [now; 3], ..Inode::EMPTY };
+        self.insert_entry(entry, parent, name, node, now);
+        Ok(node)
+    }
+
+    pub(crate) fn create_special(
+        &mut self, path: &[u8], access: FileAccess, kind: u32, live: impl FnOnce() -> u32,
+    ) -> Result<TmpNode, u32> {
+        let (parent, name) = self.parent_name(path)?;
+        self.create_special_at(parent, name, access, kind, live)
+    }
+
+    pub(crate) fn create_special_at(
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, kind: u32, live: impl FnOnce() -> u32,
+    ) -> Result<TmpNode, u32> {
+        let node = self.create_at(parent, name, access, false, live)?;
+        self.inode_mut(node).access.mode = (access.mode & !S_IFMT) | kind;
         Ok(node)
     }
 
     pub(crate) fn symlink(
         &mut self, path: &[u8], target: &[u8], access: FileAccess, live: impl FnOnce() -> u32,
     ) -> Result<(), u32> {
+        let (parent, name) = self.parent_name(path)?;
+        self.symlink_at(parent, name, target, access, live).map(|_| ())
+    }
+
+    pub(crate) fn symlink_at(
+        &mut self, parent: TmpNode, name: &[u8], target: &[u8],
+        access: FileAccess, live: impl FnOnce() -> u32,
+    ) -> Result<TmpNode, u32> {
         if target.len() > FILE_BYTES {
             return Err(ENAMETOOLONG);
         }
-        let node = self.create(path, access, false, live)?;
+        let node = self.create_at(parent, name, access, false, live)?;
         let start = node.0 * FILE_BYTES;
         self.ram[start..start + target.len()].copy_from_slice(target);
         let inode = &mut self.nodes[node.0];
         inode.size = target.len();
         inode.access.mode = S_IFLNK | 0o777;
-        Ok(())
+        Ok(node)
     }
 
     pub(crate) fn is_symlink(&self, node: TmpNode) -> bool {
@@ -185,33 +261,88 @@ impl<'a> TmpFs<'a> {
 
     pub(crate) fn link(&mut self, node: TmpNode, path: &[u8]) -> Result<(), u32> {
         let (parent, name) = self.parent_name(path)?;
+        self.link_at(node, parent, name)
+    }
+
+    pub(crate) fn link_at(&mut self, node: TmpNode, parent: TmpNode, name: &[u8]) -> Result<(), u32> {
+        if node.is_directory() {
+            return Err(EPERM);
+        }
+        if !parent.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if !self.attached(parent) || !self.attached(node) {
+            return Err(ENOENT);
+        }
+        if self.find_entry(parent, name).is_some() {
+            return Err(EEXIST);
+        }
         let entry = self.vacant_entry(name)?;
-        self.insert_entry(entry, parent, name, node);
+        let now = self.now()?;
+        self.insert_entry(entry, parent, name, node, now);
         Ok(())
     }
 
     pub(crate) fn rename(&mut self, old: &[u8], new: &[u8], max_path: usize) -> Result<(), u32> {
-        let (old_parent, old_name) = self.parent_name(old)?;
+        let old = self.parent_name(old)?;
+        let new = self.parent_name(new)?;
+        self.rename_at(old, new, max_path)
+    }
+
+    pub(crate) fn rename_at(
+        &mut self, (old_parent, old_name): (TmpNode, &[u8]), (new_parent, new_name): (TmpNode, &[u8]),
+        max_path: usize,
+    ) -> Result<(), u32> {
+        if !old_parent.is_directory() {
+            return Err(ENOTDIR);
+        }
         let source = self.find_entry(old_parent, old_name).ok_or(ENOENT)?;
-        let (new_parent, new_name) = self.parent_name(new)?;
-        Self::check_name(new_name)?;
+        let new_len = self.entry_path_len(new_parent, new_name, max_path)?;
         let node = self.entries[source].node;
         if node.is_directory() {
-            self.check_move(node, new_parent, new.len(), max_path)?;
+            self.check_move(node, new_parent, new_len, max_path)?;
         }
-        if let Some(target) = self.find_entry(new_parent, new_name) {
+        let target = self.find_entry(new_parent, new_name);
+        if let Some(target) = target {
             let replaced = self.entries[target].node;
             if node == replaced {
                 return Ok(());
             }
+            match (node.is_directory(), replaced.is_directory()) {
+                (true, false) => return Err(ENOTDIR),
+                (false, true) => return Err(EISDIR),
+                _ => (),
+            }
             if replaced.is_directory() && self.children(replaced).next().is_some() {
                 return Err(ENOTEMPTY);
             }
-            self.remove_entry(target);
+        }
+        let now = self.now()?;
+        if let Some(target) = target {
+            self.remove_entry(target, now);
         }
         self.entries[source].parent = new_parent;
         self.entries[source].set_name(new_name);
+        self.inode_mut(node).times[2] = now;
+        self.inode_mut(old_parent).set_modified(now);
+        self.inode_mut(new_parent).set_modified(now);
         Ok(())
+    }
+
+    pub(crate) fn entry_path_len(
+        &self, mut parent: TmpNode, name: &[u8], limit: usize,
+    ) -> Result<usize, u32> {
+        if !parent.is_directory() {
+            return Err(ENOTDIR);
+        }
+        Self::check_name(name)?;
+        let mut len = name.len();
+        while parent != TmpNode::ROOT {
+            let entry = self.directory_entry(parent)?;
+            len += entry.len + 1;
+            parent = entry.parent;
+        }
+        if len > limit { Err(ENAMETOOLONG) } else { Ok(len) }
     }
 
     fn check_move(&self, node: TmpNode, mut parent: TmpNode, new_len: usize, max_path: usize) -> Result<(), u32> {
@@ -257,25 +388,46 @@ impl<'a> TmpFs<'a> {
         if node == TmpNode::ROOT { &mut self.root } else { &mut self.nodes[node.0] }
     }
 
-    pub(crate) fn chmod(&mut self, node: TmpNode, mode: u32) {
+    pub(crate) fn chmod(&mut self, node: TmpNode, mode: u32, now: Timespec) {
         let file = self.inode_mut(node);
         file.access.mode = (file.access.mode & S_IFMT) | mode;
+        file.times[2] = now;
     }
 
-    pub(crate) fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) {
+    pub(crate) fn chown(&mut self, node: TmpNode, uid: u32, gid: u32, now: Timespec) {
         let file = self.inode_mut(node);
         if !node.is_directory() || file.access.uid != uid || file.access.gid != gid {
             file.access.mode &= !SET_ID;
         }
         file.access.uid = uid;
         file.access.gid = gid;
+        file.times[2] = now;
+    }
+
+    pub(crate) const fn set_clock(&mut self, clock: fn() -> Result<Timespec, u32>) {
+        self.clock = clock;
+    }
+
+    pub(crate) fn now(&self) -> Result<Timespec, u32> {
+        (self.clock)()
+    }
+
+    pub(crate) fn apply_times(&mut self, node: TmpNode, times: [TimeUpdate; 2], now: Timespec) {
+        let file = self.inode_mut(node);
+        for (field, update) in file.times.iter_mut().zip(times) {
+            if let Some(value) = update.resolve(now) {
+                *field = value;
+            }
+        }
+        file.times[2] = now;
     }
 
     pub(crate) fn stat(&self, node: TmpNode) -> Stat {
         let file = self.inode(node);
-        let mut stat = Stat::device(DEVICE, node.inode(), file.access.mode);
+        let mut stat = Stat::device(DEVICE, file.number, file.access.mode);
         stat.st_uid = file.access.uid;
         stat.st_gid = file.access.gid;
+        [stat.st_atim, stat.st_mtim, stat.st_ctim] = file.times;
         if node.is_directory() {
             stat.st_nlink = if self.attached(node) {
                 2 + self.children(node).filter(|entry| entry.node.is_directory()).count() as u32
@@ -291,11 +443,25 @@ impl<'a> TmpFs<'a> {
 
     pub(crate) fn unlink(&mut self, path: &[u8], directory: bool) -> Result<(), u32> {
         let (parent, name) = self.parent_name(path)?;
+        self.unlink_at(parent, name, directory)
+    }
+
+    pub(crate) fn unlink_at(&mut self, parent: TmpNode, name: &[u8], directory: bool) -> Result<(), u32> {
+        if !parent.is_directory() {
+            return Err(ENOTDIR);
+        }
         let entry = self.find_entry(parent, name).ok_or(ENOENT)?;
-        if directory && self.children(self.entries[entry].node).next().is_some() {
+        let node = self.entries[entry].node;
+        match (node.is_directory(), directory) {
+            (true, false) => return Err(EISDIR),
+            (false, true) => return Err(ENOTDIR),
+            _ => (),
+        }
+        if directory && self.children(node).next().is_some() {
             return Err(ENOTEMPTY);
         }
-        self.remove_entry(entry);
+        let now = self.now()?;
+        self.remove_entry(entry, now);
         Ok(())
     }
 
@@ -316,7 +482,7 @@ impl<'a> TmpFs<'a> {
         Ok(&output[mount_start..])
     }
 
-    pub(crate) fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32> {
+    pub(crate) fn resize(&mut self, node: TmpNode, length: u64, now: Timespec) -> Result<(), u32> {
         if length > FILE_BYTES as u64 {
             return Err(EFBIG);
         }
@@ -326,16 +492,21 @@ impl<'a> TmpFs<'a> {
         self.ram[base + file.size.min(length)..base + length].fill(0);
         file.size = length;
         file.access.mode &= !SET_ID;
+        file.set_modified(now);
         Ok(())
     }
 
-    pub(crate) fn read(&self, node: TmpNode, offset: u64, output: &mut [u8]) -> usize {
+    pub(crate) fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        self.nodes[node.0].times[0] = self.now()?;
         let end = self.nodes[node.0].size;
         let start = offset.min(end as u64) as usize;
         let count = output.len().min(end - start);
         let base = node.0 * FILE_BYTES;
         output[..count].copy_from_slice(&self.ram[base + start..base + start + count]);
-        count
+        Ok(count)
     }
 
     pub(crate) fn write(
@@ -344,11 +515,12 @@ impl<'a> TmpFs<'a> {
         if bytes.is_empty() {
             return Ok((0, offset));
         }
-        let file = &mut self.nodes[node.0];
-        let start = if append { file.size as u64 } else { offset };
+        let start = if append { self.nodes[node.0].size as u64 } else { offset };
         if start >= FILE_BYTES as u64 {
             return Err(EFBIG);
         }
+        let now = self.now()?;
+        let file = &mut self.nodes[node.0];
         let start = start as usize;
         let count = bytes.len().min(FILE_BYTES - start);
         let end = start + count;
@@ -357,28 +529,49 @@ impl<'a> TmpFs<'a> {
         self.ram[base + start..base + end].copy_from_slice(&bytes[..count]);
         file.size = file.size.max(end);
         file.access.mode &= !SET_ID;
+        file.set_modified(now);
         Ok((count, end as u64))
     }
 
     pub(crate) fn read_dir(
-        &self, node: TmpNode, mut cursor: u64, output: &mut [u8], mount_parent: u64,
+        &mut self, node: TmpNode, cursor: u64, output: &mut [u8], mount_parent: u64,
     ) -> Result<(usize, u64), u32> {
+        let mut written = 0;
+        let mut after_last = cursor;
+        let next = self.visit_dir(node, cursor, mount_parent, |inode, next, kind, name| {
+            let Some(slot) = output.get_mut(written..written + DIRENT_BYTES) else { return false; };
+            DirEntry::encode(slot, inode, kind, name);
+            written += DIRENT_BYTES;
+            after_last = next;
+            true
+        })?;
+        let next = if output.len() - written < DIRENT_BYTES { after_last } else { next };
+        Ok((written, next))
+    }
+
+    pub(crate) fn visit_dir(
+        &mut self, node: TmpNode, mut cursor: u64, mount_parent: u64,
+        mut visit: impl FnMut(u64, u64, u8, &[u8]) -> bool,
+    ) -> Result<u64, u32> {
+        if !node.is_directory() {
+            return Err(ENOTDIR);
+        }
         let end = ENTRIES as u64 + 2;
         if cursor > end {
             return Err(ENOENT);
         }
         if !self.attached(node) {
-            return Ok((0, end));
+            return Ok(end);
         }
         let parent_inode = if node == TmpNode::ROOT {
             mount_parent
         } else {
-            self.directory_entry(node)?.parent.inode()
+            self.inode(self.directory_entry(node)?.parent).number
         };
-        let mut written = 0;
-        while cursor < end && output.len() - written >= DIRENT_BYTES {
+        let mut read_entry = false;
+        while cursor < end {
             let (inode, kind, name): (_, _, &[u8]) = match cursor {
-                0 => (node.inode(), DT_DIR, b"."),
+                0 => (self.inode(node).number, DT_DIR, b"."),
                 1 => (parent_inode, DT_DIR, b".."),
                 index => {
                     let entry = &self.entries[index as usize - 2];
@@ -386,20 +579,26 @@ impl<'a> TmpFs<'a> {
                         cursor += 1;
                         continue;
                     }
-                    let kind = if entry.node.is_directory() {
-                        DT_DIR
-                    } else if self.is_symlink(entry.node) {
-                        DT_LNK
-                    } else {
-                        DT_REG
+                    let inode = self.inode(entry.node);
+                    let kind = match inode.access.mode & S_IFMT {
+                        S_IFDIR => DT_DIR,
+                        S_IFLNK => DT_LNK,
+                        S_IFIFO => DT_FIFO,
+                        S_IFSOCK => DT_SOCK,
+                        _ => DT_REG,
                     };
-                    (entry.node.inode(), kind, &entry.name[..entry.len])
+                    (inode.number, kind, &entry.name[..entry.len])
                 }
             };
-            DirEntry::encode(&mut output[written..written + DIRENT_BYTES], inode, kind, name);
-            written += DIRENT_BYTES;
+            if !visit(inode, cursor + 1, kind, name) {
+                break;
+            }
+            read_entry = true;
             cursor += 1;
         }
-        Ok((written, cursor))
+        if read_entry {
+            self.inode_mut(node).times[0] = self.now()?;
+        }
+        Ok(cursor)
     }
 }

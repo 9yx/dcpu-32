@@ -1,0 +1,712 @@
+//! Stateful byte-oriented DEC VT510 text terminal. The UART, renderer and
+//! keyboard frontend live outside the protocol and page model.
+#![forbid(unsafe_code)]
+mod keys;
+mod parser;
+pub mod screen;
+pub use keys::Key;
+use parser::{Command, Event, Parser};
+pub use screen::{Cell, CursorStyle, LineSize, Rendition, Screen};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Set {
+    Ascii,
+    British,
+    Graphics,
+    Latin1,
+    Supplemental(&'static str),
+}
+
+// 0xA0..=0xFF in ISO-8859 order. U+FFFD marks unassigned slots.
+// Designation suffixes follow DEC VT510 Programmer Information, SCS.
+const LATIN2: &str = "\u{a0}Ą˘Ł¤ĽŚ§¨ŠŞŤŹ\u{ad}ŽŻ°ą˛ł´ľśˇ¸šşťź˝žżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙";
+const GREEK: &str = "\u{a0}‘’£€₯¦§¨©ͺ«¬\u{ad}�―°±²³΄΅Ά·ΈΉΊ»Ό½ΎΏΐΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡ�ΣΤΥΦΧΨΩΪΫάέήίΰαβγδεζηθικλμνξοπρςστυφχψωϊϋόύώ�";
+const HEBREW: &str = "\u{a0}�¢£¤¥¦§¨©×«¬\u{ad}®¯°±²³´µ¶·¸¹÷»¼½¾��������������������������������‗אבגדהוזחטיךכלםמןנסעףפץצקרשת��\u{200e}\u{200f}�";
+const LATIN5: &str = "\u{a0}¡¢£¤¥¦§¨©ª«¬\u{ad}®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏĞÑÒÓÔÕÖ×ØÙÚÛÜİŞßàáâãäåæçèéêëìíîïğñòóôõö÷øùúûüışÿ";
+const CYRILLIC: &str = "\u{a0}ЁЂЃЄЅІЇЈЉЊЋЌ\u{ad}ЎЏАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя№ёђѓєѕіїјљњћќ§ўџ";
+
+#[derive(Clone, Copy)]
+struct Charsets {
+    g: [Set; 4],
+    gl: usize,
+    gr: usize,
+    single: Option<usize>,
+}
+impl Default for Charsets {
+    fn default() -> Self {
+        Self {
+            g: [Set::Ascii, Set::Ascii, Set::Latin1, Set::Latin1],
+            gl: 0,
+            gr: 2,
+            single: None,
+        }
+    }
+}
+
+impl Charsets {
+    fn map(&mut self, b: u8) -> Option<char> {
+        let index = self
+            .single
+            .take()
+            .unwrap_or(if b < 128 { self.gl } else { self.gr });
+        let set = self.g[index];
+        let c = b & 127;
+        match (set, c) {
+            (Set::Latin1, _) => Some(char::from(c | 128)),
+            (Set::Supplemental(table), 32..=127) => table.chars().nth(usize::from(c - 32)),
+            (_, 0x7f) => None,
+            (Set::British, b'#') => Some('£'),
+            (Set::Graphics, 0x5f..=0x7e) => " ◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·"
+                .chars()
+                .nth((c - 0x5f) as usize),
+            _ => Some(char::from(c)),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Terminal {
+    pub screen: Screen,
+    pub application_cursor: bool,
+    pub application_keypad: bool,
+    pub newline: bool,
+    pub eight_bit_controls: bool,
+    pub backarrow_bs: bool,
+    pub keyboard_locked: bool,
+    pub bell_count: u64,
+    parser: Parser,
+    charsets: Charsets,
+    saved_charsets: Charsets,
+    last_glyph: Option<char>,
+    vt100_level: bool,
+    lr_mode: bool,
+    rectangular: bool,
+}
+
+impl Terminal {
+    pub fn screen(&self) -> &Screen {
+        &self.screen
+    }
+
+    /// Encode a typed character using the currently invoked right-hand set.
+    pub(crate) fn keyboard_byte(&self, ch: char) -> Option<u8> {
+        if ch.is_ascii() {
+            return Some(ch as u8);
+        }
+        if ch == char::REPLACEMENT_CHARACTER {
+            return None;
+        }
+        let mut sets = self.charsets;
+        sets.single = None;
+        (0xa0..=0xff).find(|&code| sets.map(code) == Some(ch))
+    }
+
+    /// Feed an arbitrary UART fragment. Replies have the selected 7- or
+    /// 8-bit C1 encoding, ready to send back to the host in order.
+    pub fn feed(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &byte in input {
+            match self.parser.push(byte) {
+                Some(Event::Graphic(b)) => {
+                    if let Some(ch) = self.charsets.map(b) {
+                        self.screen.put(ch);
+                        self.last_glyph = Some(ch);
+                    }
+                }
+                Some(Event::Control(b)) => self.control(b),
+                Some(Event::Escape(command)) => self.escape(command, &mut out),
+                Some(Event::Csi(command)) => self.csi(command, &mut out),
+                Some(Event::StatusRequest(bytes, n)) => self.status_string(&bytes[2..n], &mut out),
+                None => {}
+            }
+        }
+        out
+    }
+
+    fn control(&mut self, b: u8) {
+        match b {
+            7 => self.bell_count = self.bell_count.wrapping_add(1),
+            8 => self.screen.bs(),
+            9 => self.screen.tab(),
+            10..=12 => {
+                if self.newline {
+                    self.screen.cr();
+                }
+                self.screen.lf();
+            }
+            13 => self.screen.cr(),
+            14 => self.charsets.gl = 1,
+            15 => self.charsets.gl = 0,
+            0x1a => self.screen.put('⸮'),
+            0x84 => self.screen.lf(),
+            0x85 => {
+                self.screen.cr();
+                self.screen.lf();
+            }
+            0x88 => self.screen.set_tab(),
+            0x8d => self.screen.ri(),
+            0x8e | 0x8f => self.charsets.single = Some(usize::from(b - 0x8c)),
+            _ => {}
+        }
+    }
+
+    fn save(&mut self) {
+        self.screen.save_cursor();
+        self.saved_charsets = self.charsets;
+    }
+
+    fn restore(&mut self) {
+        self.screen.restore_cursor();
+        self.charsets = self.saved_charsets;
+    }
+
+    fn escape(&mut self, c: Command, out: &mut Vec<u8>) {
+        let f = c.final_byte;
+        match (c.intermediates, f) {
+            ([0, 0], b'7') => self.save(),
+            ([0, 0], b'8') => self.restore(),
+            ([0, 0], b'6') => self.screen.back_index(),
+            ([0, 0], b'9') => self.screen.forward_index(),
+            ([0, 0], b'=' | b'>') => self.application_keypad = f == b'=',
+            ([0, 0], b'Z') => self.identify(0, out),
+            ([0, 0], b'c') => *self = Self::default(),
+            ([0, 0], b'n' | b'o') => self.charsets.gl = usize::from(f - b'l'),
+            ([0, 0], b'~') => self.charsets.gr = 1,
+            ([0, 0], b'}') => self.charsets.gr = 2,
+            ([0, 0], b'|') => self.charsets.gr = 3,
+            ([0, 0], 0x40..=0x5f) => self.control(f + 0x40),
+            ([b' ', 0], b'F' | b'G') => self.eight_bit_controls = f == b'G' && !self.vt100_level,
+            ([b'#', 0], b'3') => self.screen.set_line_size(LineSize::DoubleHeightTop),
+            ([b'#', 0], b'4') => self.screen.set_line_size(LineSize::DoubleHeightBottom),
+            ([b'#', 0], b'5') => self.screen.set_line_size(LineSize::Single),
+            ([b'#', 0], b'6') => self.screen.set_line_size(LineSize::DoubleWidth),
+            ([b'#', 0], b'8') => self.screen.alignment_test(),
+            ([slot @ (b'('..=b'+' | b'-'..=b'/'), 0], _) => {
+                let (index, set) = if slot <= b'+' {
+                    (
+                        usize::from(slot - b'('),
+                        match f {
+                            b'B' => Set::Ascii,
+                            b'A' => Set::British,
+                            b'<' => Set::Latin1,
+                            b'0' => Set::Graphics,
+                            _ => return,
+                        },
+                    )
+                } else {
+                    let set = match f {
+                        b'A' | b'<' => Set::Latin1,
+                        b'B' => Set::Supplemental(LATIN2),
+                        b'F' => Set::Supplemental(GREEK),
+                        b'H' => Set::Supplemental(HEBREW),
+                        b'L' => Set::Supplemental(CYRILLIC),
+                        b'M' => Set::Supplemental(LATIN5),
+                        _ => return,
+                    };
+                    (usize::from(slot - b','), set)
+                };
+                self.charsets.g[index] = set;
+            }
+            _ => {}
+        }
+    }
+
+    fn soft_reset(&mut self) {
+        self.screen.soft_reset();
+        self.charsets = Charsets::default();
+        self.saved_charsets = self.charsets;
+        self.application_cursor = false;
+        self.application_keypad = false;
+        self.keyboard_locked = false;
+        self.lr_mode = false;
+        self.rectangular = false;
+        self.last_glyph = None;
+    }
+
+    fn prefix(&self, c1: u8, out: &mut Vec<u8>) {
+        if self.eight_bit_controls {
+            out.push(c1);
+        } else {
+            out.extend([0x1b, c1 - 0x40]);
+        }
+    }
+    fn reply(&self, text: &str, out: &mut Vec<u8>) {
+        self.prefix(0x9b, out);
+        out.extend(text.as_bytes());
+    }
+    fn string_reply(&self, text: &str, out: &mut Vec<u8>) {
+        self.prefix(0x90, out);
+        out.extend(text.as_bytes());
+        self.prefix(0x9c, out);
+    }
+    fn identify(&self, prefix: u8, out: &mut Vec<u8>) {
+        match prefix {
+            0 if self.vt100_level => self.reply("?1;0c", out),
+            0 => self.reply("?64;1;6;21;42c", out),
+            b'>' => self.reply(">61;10;1c", out),
+            b'=' if !self.vt100_level => self.string_reply("!|00000000", out),
+            _ => {}
+        }
+    }
+
+    fn csi(&mut self, c: Command, out: &mut Vec<u8>) {
+        let p = c.param(0);
+        let n = usize::from(p.max(1));
+        let s = &mut self.screen;
+        match (c.private, c.intermediates, c.final_byte) {
+            (0, [0, 0], b'A') => s.move_by(-(n as isize), 0),
+            (0, [0, 0], b'B' | b'e') => s.move_by(n as isize, 0),
+            (0, [0, 0], b'C' | b'a') => s.move_by(0, n as isize),
+            (0, [0, 0], b'D') => s.move_by(0, -(n as isize)),
+            (0, [0, 0], b'E' | b'F') => {
+                s.cr();
+                s.move_by(
+                    if c.final_byte == b'E' {
+                        n as isize
+                    } else {
+                        -(n as isize)
+                    },
+                    0,
+                );
+            }
+            (0, [0, 0], b'G' | b'`') => s.column(n),
+            (0, [0, 0], b'd') => s.row(n),
+            (0, [0, 0], b'H' | b'f') => s.cup(n, usize::from(c.param(1).max(1))),
+            (0, [0, 0], b'I') => {
+                for _ in 0..n.min(s.cols()) {
+                    s.tab();
+                }
+            }
+            (0, [0, 0], b'Z') => {
+                for _ in 0..n.min(s.cols()) {
+                    s.back_tab();
+                }
+            }
+            (0, [0, 0], b'g') => s.clear_tabs(p),
+            (b'?', [0, 0], b'W') if p == 5 => s.reset_tabs(),
+            (0 | b'?', [0, 0], b'J') => s.erase_display(p, c.private == b'?'),
+            (0 | b'?', [0, 0], b'K') => s.erase_line(p, c.private == b'?'),
+            (0, [0, 0], b'X') => s.erase_chars(n),
+            (0, [0, 0], b'@') => s.insert_chars(n),
+            (0, [0, 0], b'P') => s.delete_chars(n),
+            (0, [0, 0], b'L') => s.insert_lines(n),
+            (0, [0, 0], b'M') => s.delete_lines(n),
+            (0, [0, 0], b'S') => s.pan(n as isize),
+            (0, [0, 0], b'T') => s.pan(-(n as isize)),
+            (0, [b' ', 0], b'P') => s.select_page(n, false),
+            (0, [b' ', 0], b'Q') => s.select_page(s.active_page() + n, false),
+            (0, [b' ', 0], b'R') => s.select_page(s.active_page().saturating_sub(n), false),
+            (0, [0, 0], b'U') => s.select_page(s.active_page() + n, true),
+            (0, [0, 0], b'V') => s.select_page(s.active_page().saturating_sub(n), true),
+            (0, [b' ', 0], b'@') => s.shift_left(n),
+            (0, [b' ', 0], b'A') => s.shift_right(n),
+            (0, [b'\'', 0], b'}') => s.insert_columns(n),
+            (0, [b'\'', 0], b'~') => s.delete_columns(n),
+            (0, [0, 0], b'r') => s.set_margins(n, usize::from(c.param(1))),
+            (0, [0, 0], b's') if self.lr_mode => s.set_lr_margins(n, usize::from(c.param(1))),
+            (0, [0, 0], b's') if p == 0 => self.save(),
+            (0, [0, 0], b'u') if p == 0 => self.restore(),
+            (0, [0, 0], b'b') => {
+                if let Some(ch) = self.last_glyph {
+                    for _ in 0..n {
+                        s.put(ch);
+                    }
+                }
+            }
+            (0, [0, 0], b'm') => {
+                for &attr in c.params() {
+                    match attr {
+                        0 => {
+                            let protected = s.rendition.protected;
+                            s.rendition = Rendition {
+                                protected,
+                                ..Default::default()
+                            };
+                        }
+                        1 | 22 => s.rendition.bold = attr == 1,
+                        4 | 24 => s.rendition.underline = attr == 4,
+                        5 | 25 => s.rendition.blink = attr == 5,
+                        7 | 27 => s.rendition.inverse = attr == 7,
+                        8 | 28 => s.rendition.invisible = attr == 8,
+                        _ => {}
+                    }
+                }
+            }
+            (0, [b'"', 0], b'q') if p <= 2 => s.rendition.protected = p == 1,
+            (0, [b' ', 0], b'q') if p <= 6 => {
+                s.cursor_blink = matches!(p, 0 | 1 | 3 | 5);
+                s.cursor_style = match p {
+                    0..=2 => CursorStyle::Block,
+                    3 | 4 => CursorStyle::Underline,
+                    _ => CursorStyle::Bar,
+                };
+            }
+            (0, [b'!', 0], b'p') => self.soft_reset(),
+            (0, [b'"', 0], b'p') if (61..=64).contains(&p) && c.param(1) <= 2 => {
+                *self = Self::default();
+                self.vt100_level = p == 61;
+                self.eight_bit_controls = p != 61 && c.param(1) != 1;
+            }
+            (0, [b'$', 0], b'|') if matches!(p, 0 | 80 | 132) => {
+                s.resize(if p == 132 { 132 } else { 80 }, s.rows())
+            }
+            (0, [0, 0], b't') => s.set_lines(usize::from(p)),
+            (0, [b'*', 0], b'|') => s.set_screen_lines(p.into()),
+            (0, [b'*', 0], b'x') if p <= 2 => self.rectangular = p == 2,
+            (0, [b'$', 0], b'z' | b'{') => s.erase_rect(rect(&c, 0), c.final_byte == b'{'),
+            (0, [b'$', 0], b'x') if (32..=126).contains(&p) || (160..=255).contains(&p) => {
+                s.fill_rect(rect(&c, 1), char::from(p as u8));
+            }
+            (0, [b'$', 0], b'v') => s.copy_rect_pages(
+                rect(&c, 0),
+                c.param(4).into(),
+                c.param(5).into(),
+                c.param(6).into(),
+                c.param(7).into(),
+            ),
+            (0, [b'$', 0], b'r' | b't') => s.attribute_rect(
+                rect(&c, 0),
+                c.params().get(4..).unwrap_or(&[]),
+                c.final_byte == b't',
+                self.rectangular,
+            ),
+            (0 | b'?', [0, 0], b'h' | b'l') => {
+                for &mode in c.params() {
+                    self.set_mode(c.private, mode, c.final_byte == b'h');
+                }
+            }
+            (0 | b'?', [b'$', 0], b'p') if c.params().len() == 1 => {
+                let status = self.mode(c.private, p);
+                let marker = if c.private == b'?' { "?" } else { "" };
+                self.reply(&format!("{marker}{p};{status}$y"), out);
+            }
+            (0 | b'>' | b'=', [0, 0], b'c') if c.params() == [0] => self.identify(c.private, out),
+            (0, [0, 0], b'n') if p == 5 => self.reply("0n", out),
+            (0 | b'?', [0, 0], b'n') if p == 6 => {
+                let (r, col) = s.reported_cursor();
+                let position = if c.private == b'?' {
+                    format!("{r};{col};{}R", s.active_page())
+                } else {
+                    format!("{r};{col}R")
+                };
+                self.reply(&position, out);
+            }
+            (0, [b'"', 0], b'v') => {
+                let (rows, cols, top, page) = (
+                    s.display_rows(),
+                    s.cols(),
+                    s.viewport_top() + 1,
+                    s.displayed_page(),
+                );
+                self.reply(&format!("{rows};{cols};1;{top};{page}\"w"), out);
+            }
+            (b'?', [0, 0], b'n') if p == 25 && !self.vt100_level => self.reply("?21n", out),
+            (b'?', [0, 0], b'n') if p == 26 && !self.vt100_level => self.reply("?27;0;0;5n", out),
+            (b'?', [0, 0], b'n') if p == 15 => self.reply("?13n", out), // No printer.
+            _ => {}
+        }
+    }
+
+    fn set_mode(&mut self, private: u8, n: u16, on: bool) {
+        match (private, n) {
+            (0, 2) => self.keyboard_locked = on,
+            (0, 4) => self.screen.insert_mode = on,
+            (0, 20) => self.newline = on,
+            (b'?', 1) => self.application_cursor = on,
+            (b'?', 3) => {
+                self.screen.set_columns(if on { 132 } else { 80 });
+                self.lr_mode = false;
+            }
+            (b'?', 5) => self.screen.reverse_video = on,
+            (b'?', 6) => self.screen.set_origin(on),
+            (b'?', 7) => self.screen.autowrap = on,
+            (b'?', 25) => self.screen.cursor_visible = on,
+            (b'?', 61) => self.screen.set_vertical_coupled(on),
+            (b'?', 64) => self.screen.set_page_coupled(on),
+            (b'?', 66) => self.application_keypad = on,
+            (b'?', 67) => self.backarrow_bs = on,
+            (b'?', 69) => {
+                self.lr_mode = on;
+                self.screen.set_lr_mode(on);
+            }
+            _ => {}
+        }
+    }
+
+    fn mode(&self, private: u8, n: u16) -> u16 {
+        let set = match (private, n) {
+            (0, 2) => self.keyboard_locked,
+            (0, 4) => self.screen.insert_mode,
+            (0, 20) => self.newline,
+            (b'?', 1) => self.application_cursor,
+            (b'?', 3) => self.screen.cols() == 132,
+            (b'?', 5) => self.screen.reverse_video,
+            (b'?', 6) => self.screen.origin_mode,
+            (b'?', 7) => self.screen.autowrap,
+            (b'?', 25) => self.screen.cursor_visible,
+            (b'?', 61) => self.screen.vertical_coupled,
+            (b'?', 64) => self.screen.page_coupled,
+            (b'?', 66) => self.application_keypad,
+            (b'?', 67) => self.backarrow_bs,
+            (b'?', 69) => self.lr_mode,
+            _ => return 0,
+        };
+        if set {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn status_string(&self, request: &[u8], out: &mut Vec<u8>) {
+        let s = &self.screen;
+        let setting = match request {
+            b"m" => {
+                let r = &s.rendition;
+                let mut attrs = String::from("0");
+                for (set, token) in [
+                    (r.bold, ";1"),
+                    (r.underline, ";4"),
+                    (r.blink, ";5"),
+                    (r.inverse, ";7"),
+                    (r.invisible, ";8"),
+                ] {
+                    if set {
+                        attrs.push_str(token);
+                    }
+                }
+                attrs.push('m');
+                attrs
+            }
+            b"r" => {
+                let (t, b) = s.margins();
+                format!("{t};{b}r")
+            }
+            b"s" => {
+                let (l, r) = s.lr_margins();
+                format!("{l};{r}s")
+            }
+            b"$|" => format!("{}$|", s.cols()),
+            b"t" => format!("{}t", s.rows()),
+            b"\x2a|" => format!("{}*|", s.screen_lines()),
+            b"\x2ax" => format!("{}*x", if self.rectangular { 2 } else { 1 }),
+            b"\"q" => format!("{}\"q", u8::from(s.rendition.protected)),
+            b"\"p" => format!(
+                "{};{}\"p",
+                if self.vt100_level { 61 } else { 64 },
+                if self.eight_bit_controls { 2 } else { 1 }
+            ),
+            b" q" => {
+                let n = match s.cursor_style {
+                    CursorStyle::Block => 1,
+                    CursorStyle::Underline => 3,
+                    CursorStyle::Bar => 5,
+                };
+                format!("{} q", if s.cursor_blink { n } else { n + 1 })
+            }
+            _ => {
+                self.string_reply("1$r", out);
+                return;
+            }
+        };
+        self.string_reply(&format!("0$r{setting}"), out);
+    }
+}
+
+fn rect(c: &Command, offset: usize) -> [usize; 4] {
+    std::array::from_fn(|i| usize::from(c.param(offset + i)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(term: &Terminal, row: usize, n: usize) -> String {
+        (0..n)
+            .map(|c| term.screen.cell(row, c).unwrap().ch)
+            .collect()
+    }
+
+    #[test]
+    fn byte_fragmentation_preserves_page_effects_and_reply_order() {
+        let seq=b"ab\x1b[2;10r\x1b[?6h\x1b[3;4H\x1b[1;4mX\x1b7\x1b)0\x0elqk\x0f\x1b8\x1b[6n\x1bP$qm\x1b\\";
+        let mut whole = Terminal::default();
+        let reply = whole.feed(seq);
+        assert_eq!(reply, b"\x1b[3;5R\x1bP0$r0;1;4m\x1b\\");
+        for cut in 0..=seq.len() {
+            let mut t = Terminal::default();
+            let mut bytes = t.feed(&seq[..cut]);
+            bytes.extend(t.feed(&seq[cut..]));
+            assert_eq!(t.screen.cells(), whole.screen.cells());
+            assert_eq!(t.screen.cursor(), whole.screen.cursor());
+            assert_eq!(bytes, reply);
+        }
+    }
+
+    #[test]
+    fn strings_cancel_or_terminate_without_rendering_the_payload() {
+        let mut t = Terminal::default();
+        t.feed(b"A\x1b]0;ignored\x07B\x1b_not text\x1b\\C\x90a huge DCS");
+        t.feed(&[b'x'; 32768]);
+        t.feed(b"more\x9cD\x1b[42;\x18E\x98discard\x18F");
+        assert_eq!(text(&t, 0, 6), "ABCDEF");
+        assert_eq!(t.bell_count, 0);
+        assert!(t.feed(b"\x1b[42949672960;2HZ").is_empty());
+        assert_eq!(text(&t, 0, 7), "ABCDEFZ");
+        assert!(t.feed(b"\x1b[6:4n").is_empty());
+    }
+
+    #[test]
+    fn designations_shifts_and_saved_mapping() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b)0\x0elqk\x0fB\x1b*A\x1bN#\x1b7\x1b(B\x1b)B\x1b8\x0em\x0f\x1b.A\xe9\x1b.L\xd0\x1b.B\xa1");
+        assert_eq!(text(&t, 0, 9), "┌─┐B£└éаĄ");
+    }
+
+    #[test]
+    fn selective_erasure_geometry_and_mode_queries() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[1\"qP\x1b[0mQ\x1b[2\"qR\x1b[?2K");
+        assert_eq!(text(&t, 0, 3), "PQ ");
+        t.feed(b"\x1b[132$|");
+        assert_eq!(t.screen.cols(), 132);
+        assert_eq!(text(&t, 0, 2), "PQ");
+        assert_eq!(
+            t.feed(b"\x1b[?3$p\x1b[\"v"),
+            b"\x1b[?3;1$y\x1b[24;132;1;1;1\"w"
+        );
+        t.feed(b"\x1b[?3l");
+        assert_eq!(t.screen.cols(), 80);
+        assert_eq!(text(&t, 0, 2), "  ");
+        t.feed(b"\x1b[?69h\x1b[3;10s\x1b[2;10r\x1b[?6h\x1b[2;3HZ");
+        assert_eq!(t.screen.cell(2, 4).unwrap().ch, 'Z');
+        assert_eq!(t.feed(b"\x1bP$qs\x1b\\"), b"\x1bP0$r3;10s\x1b\\");
+    }
+
+    #[test]
+    fn page_movement_coupling_and_position_reports() {
+        let mut t = Terminal::default();
+        assert_eq!(t.screen.page_count(), 3);
+        t.feed(b"A\x1b[5;7H\x1b[2 P");
+        assert_eq!(t.feed(b"\x1b[?6n"), b"\x1b[5;7;2R");
+        t.feed(b"B\x1b[99 Q");
+        assert_eq!(t.feed(b"\x1b[?6n"), b"\x1b[5;8;3R");
+        t.feed(b"\x1b[99 R");
+        assert_eq!(t.screen.active_page(), 1);
+        assert_eq!(text(&t, 0, 1), "A");
+        t.feed(b"\x1b[?64l\x1b[U");
+        assert_eq!((t.screen.active_page(), t.screen.displayed_page()), (2, 1));
+        assert!(!t.screen.cursor_is_visible());
+        assert_eq!(
+            t.feed(b"\x1b[?6n\x1b[\"v"),
+            b"\x1b[1;1;2R\x1b[24;80;1;1;1\"w"
+        );
+        t.feed(b"X\x1b[?64h");
+        assert!(t.screen.cursor_is_visible());
+        assert_eq!(text(&t, 0, 1), "X");
+        assert_eq!(t.screen.cell(4, 6).unwrap().ch, 'B');
+        t.feed(b"\x1b[2V");
+        assert_eq!((t.screen.active_page(), t.screen.cursor()), (1, (0, 0)));
+    }
+
+    #[test]
+    fn cross_page_rect_preserves_attributes_destination_line_size_and_cursor() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[4mAB\x1b[2 P\x1b#6\x1b[3 P\x1b[7;8H");
+        // Page numbers clamp to the last available. Default source page is 1.
+        t.feed(b"\x1b[1;1;1;2;0;1;2;2$v\x1b[1;2;1;3;2;4;5;99$v");
+        assert_eq!(t.screen.cursor(), (6, 7));
+        let copied = t.screen.cell(3, 4).unwrap();
+        assert_eq!(copied.ch, 'A');
+        assert!(copied.rendition.underline);
+        assert_eq!(t.screen.cell(3, 5).unwrap().ch, 'B');
+        t.feed(b"\x1b[2 P");
+        assert_eq!(t.screen.line_size(0), LineSize::DoubleWidth);
+        assert_eq!(text(&t, 0, 3), " AB");
+    }
+
+    #[test]
+    fn page_memory_capacity_reformat_and_full_clear() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[2 P\x1b[2;1HX\x1b[25t");
+        assert_eq!((t.screen.page_count(), t.screen.rows()), (2, 25));
+        // Physical line 26, formerly row 2 of page 2, is now row 1 of page 2.
+        assert_eq!(t.screen.cell(0, 0).unwrap().ch, 'X');
+        t.feed(b"\x1b[26t");
+        assert_eq!((t.screen.page_count(), t.screen.rows()), (2, 36));
+        t.feed(b"\x1b[37t");
+        assert_eq!((t.screen.page_count(), t.screen.rows()), (1, 41));
+        let before = t.screen.cursor();
+        t.feed(b"\x1b[V\x1b[U\x1b[8 P");
+        assert_eq!(t.screen.cursor(), before);
+        t.feed(b"\x1b[999t");
+        assert_eq!((t.screen.page_count(), t.screen.rows()), (1, 72));
+        t.feed(b"\x1b[0t\x1b[2 P");
+        assert_eq!(t.screen.cell(1, 0).unwrap().ch, 'X');
+        t.feed(b"\x1b[ P\x1b[?3h\x1b[2 P");
+        assert_eq!(t.screen.cell(1, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn viewport_is_independent_of_physical_page_memory() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[72t\x1b[1;1HA\x1b[27;1HB\x1b[72;1HC\x1b[26*|");
+        assert_eq!(
+            (
+                t.screen.rows(),
+                t.screen.display_rows(),
+                t.screen.viewport_top()
+            ),
+            (72, 26, 46)
+        );
+        assert_eq!(t.screen.display_cursor(), (25, 1));
+        assert_eq!(t.screen.display_cells()[25 * 80].ch, 'C');
+        assert_eq!(t.feed(b"\x1b[\"v"), b"\x1b[26;80;1;47;1\"w");
+        t.feed(b"\x1b[?61l\x1b[1;1H");
+        assert_eq!(t.screen.viewport_top(), 46);
+        assert!(!t.screen.cursor_is_visible());
+        t.feed(b"\x1b[999T");
+        assert_eq!(t.screen.viewport_top(), 0);
+        assert_eq!(t.screen.display_cells()[0].ch, 'A');
+        t.feed(b"\x1b[26S");
+        assert_eq!(t.screen.display_cells()[0].ch, 'B');
+        t.feed(b"\x1b[42*|\x1b[?61h");
+        assert_eq!(t.screen.viewport_top(), 0);
+        assert_eq!(
+            t.feed(b"\x1bP$q*|\x1b\\\x1bP$qt\x1b\\"),
+            b"\x1bP0$r42*|\x1b\\\x1bP0$r72t\x1b\\"
+        );
+        assert_eq!(t.screen.cell(71, 0).unwrap().ch, 'C');
+        t.feed(b"\x1b[24t\x1b[53*|");
+        assert_eq!((t.screen.page_count(), t.screen.display_rows()), (3, 24));
+        t.feed(b"\x1b[3 P");
+        assert_eq!(t.screen.cell(23, 0).unwrap().ch, 'C');
+    }
+
+    #[test]
+    fn c1_forms_conformance_and_resets() {
+        let mut t = Terminal::default();
+        t.feed(b"abc\x1b[?1h\x1b[?7h\x1b[4h\x1b=\x1b[!p");
+        assert!(
+            !t.application_cursor
+                && !t.application_keypad
+                && !t.screen.autowrap
+                && !t.screen.insert_mode
+        );
+        assert_eq!(text(&t, 0, 3), "abc");
+        assert_eq!(
+            t.feed(b"\x9b5n\x1b G\x9b5n\x90$qz\x9c"),
+            b"\x1b[0n\x9b0n\x901$r\x9c"
+        );
+        assert_eq!(t.feed(b"\x9b64;1\"p\x9b>c"), b"\x1b[>61;10;1c");
+        assert_eq!(text(&t, 0, 3), "   ");
+        assert_eq!(
+            t.feed(b"\x9bc\x9b=0c"),
+            b"\x1b[?64;1;6;21;42c\x1bP!|00000000\x1b\\"
+        );
+        assert_eq!(t.feed(b"\x1b[61\"p\x1b G\x1bZ"), b"\x1b[?1;0c");
+        t.feed(b"\x1bc");
+        assert!(!t.eight_bit_controls);
+        assert_eq!(t.screen.cursor(), (0, 0));
+    }
+}

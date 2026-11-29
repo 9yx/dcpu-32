@@ -7,7 +7,180 @@ use dcpu32_user::{chdir, execve, exit, fork, mkdir, read, rmdir, waitpid, ENOENT
 dcpu32_programs::entry!(run);
 
 fn run(start: &Startup<'_>) -> i32 {
-    if start.operands().next() == Some(b"--cwd-environment") {
+    let option = start.operands().next();
+    if option == Some(b"--unprivileged-date") {
+        dcpu32_user::setuid(1000).unwrap();
+        execve(b"/bin/date", &[b"date", b"-u", b"010100002000"], &[]).unwrap();
+        return 126;
+    }
+    if option == Some(b"--file-times") {
+        let path = start.operands().nth(1).unwrap();
+        let info = dcpu32_user::stat(path).unwrap();
+        for time in [info.st_atim, info.st_mtim] {
+            if time.tv_sec < 0 {
+                write_all(1, b"-").unwrap();
+            }
+            write_all(1, number(time.tv_sec.unsigned_abs(), &mut [0; 20])).unwrap();
+            write_all(1, b".").unwrap();
+            let mut digits = [0; 20];
+            let fraction = number(time.tv_nsec as u64 + 1_000_000_000, &mut digits);
+            write_all(1, &fraction[1..]).unwrap();
+            write_all(1, b"\n").unwrap();
+        }
+        return 0;
+    }
+    if option == Some(b"--file-mode") {
+        let path = start.operands().nth(1).unwrap();
+        let mode = dcpu32_user::stat(path).unwrap().st_mode;
+        write_all(1, &[
+            b'0' + ((mode >> 6) & 7) as u8,
+            b'0' + ((mode >> 3) & 7) as u8,
+            b'0' + (mode & 7) as u8,
+            b'\n',
+        ]).unwrap();
+        return 0;
+    }
+    if option == Some(b"--chmod-fixture") {
+        use dcpu32_user::{chown, close, openat, symlink, AT_FDCWD, O_CREAT, O_WRONLY};
+
+        mkdir(b"/tmp/tree", 0o700).unwrap();
+        mkdir(b"/tmp/tree/nested", 0o700).unwrap();
+        for path in [b"/tmp/tree/nested/plain".as_slice(), b"/tmp/outside"] {
+            close(openat(AT_FDCWD, path, O_CREAT | O_WRONLY, 0o600).unwrap()).unwrap();
+        }
+        for path in [b"/tmp/tree".as_slice(), b"/tmp/tree/nested", b"/tmp/tree/nested/plain"] {
+            chown(path, 1000, 100).unwrap();
+        }
+        symlink(b"/tmp/outside", b"/tmp/tree/external").unwrap();
+        symlink(b"..", b"/tmp/tree/nested/back").unwrap();
+        return 0;
+    }
+    if option == Some(b"--unprivileged-chmod") {
+        dcpu32_user::setuid(1000).unwrap();
+        let _ = execve(b"/bin/chmod", &[b"chmod", b"-R", b"a-rwx", b"/tmp/tree/nested"], &[]);
+        return 126;
+    }
+    if option == Some(b"--unprivileged-directories") {
+        mkdir(b"/tmp/dirs", 0o700).unwrap();
+        dcpu32_user::chown(b"/tmp/dirs", 1000, 100).unwrap();
+        dcpu32_user::symlink(b"blocked", b"/tmp/dirs/link").unwrap();
+        chdir(b"/tmp/dirs").unwrap();
+        dcpu32_user::setuid(1000).unwrap();
+        let _ = execve(b"/bin/sh", &[b"sh", b"/directories-work"], &[b"PATH=/bin"]);
+        return 126;
+    }
+    if option == Some(b"--same-link-inode") {
+        let mut paths = start.operands().skip(1);
+        let left = dcpu32_user::lstat(paths.next().unwrap()).unwrap();
+        let right = dcpu32_user::lstat(paths.next().unwrap()).unwrap();
+        return i32::from((left.st_dev, left.st_ino) != (right.st_dev, right.st_ino));
+    }
+    if option == Some(b"--fifo-dir-entry") {
+        use dcpu32_user::{close, dirent::{DirEntry, DT_FIFO}, fstatat, open, read_dir, O_DIRECTORY, O_RDONLY};
+
+        let mut paths = start.operands().skip(1);
+        let directory = open(paths.next().unwrap(), O_RDONLY | O_DIRECTORY).unwrap();
+        let name = paths.next().unwrap();
+        let info = fstatat(directory, name, 0).unwrap();
+        let mut entry = [DirEntry::EMPTY];
+        let mut matched = false;
+        while read_dir(directory, &mut entry, 0).unwrap() != 0 {
+            if entry[0].name() == name {
+                matched = entry[0].d_type == DT_FIFO && entry[0].d_ino == info.st_ino;
+                break;
+            }
+        }
+        close(directory).unwrap();
+        return i32::from(!matched);
+    }
+    if option == Some(b"--same-file-bytes") {
+        use dcpu32_user::{close, open, O_RDONLY};
+
+        let mut paths = start.operands().skip(1);
+        let left = open(paths.next().unwrap(), O_RDONLY).unwrap();
+        let right = open(paths.next().unwrap(), O_RDONLY).unwrap();
+        let (mut a, mut b) = ([0; 512], [0; 512]);
+        let same = loop {
+            let n = read(left, &mut a).unwrap();
+            let m = read(right, &mut b).unwrap();
+            if a[..n] != b[..m] { break false; }
+            if n == 0 { break true; }
+        };
+        close(left).unwrap();
+        close(right).unwrap();
+        return i32::from(!same);
+    }
+    if option == Some(b"--deep-rm") {
+        use dcpu32_user::{dup2, mkdirat, AT_FDCWD};
+
+        let mut path = [0; 64];
+        let mut length = b"/tmp/deep".len();
+        path[..length].copy_from_slice(b"/tmp/deep");
+        mkdirat(AT_FDCWD, &path[..length], 0o700).unwrap();
+        for _ in 0..15 {
+            path[length..length + 2].copy_from_slice(b"/d");
+            length += 2;
+            mkdirat(AT_FDCWD, &path[..length], 0o700).unwrap();
+        }
+        // Leave exactly two slots in the process's 32-descriptor table.
+        for fd in 3..30 {
+            dup2(0, fd).unwrap();
+        }
+        let _ = execve(b"/bin/rm", &[b"rm", b"-r", b"/tmp/deep"], &[]);
+        return 126;
+    }
+    if option == Some(b"--effective-test") {
+        use dcpu32_user::{access, seteuid, R_OK};
+        seteuid(1000).unwrap();
+        assert_eq!(access(b"/private", R_OK), Ok(()));
+        let _ = execve(b"/bin/test", &[b"test", b"-r", b"/private"], &[]);
+        return 126;
+    }
+    if option == Some(b"--environment") {
+        for name in start.operands().skip(1) {
+            write_all(1, name).unwrap();
+            write_all(1, b"=").unwrap();
+            let value = start.environment().find_map(|entry| {
+                entry.strip_prefix(name)?.strip_prefix(b"=")
+            });
+            write_all(1, value.unwrap_or(b"<unset>")).unwrap();
+            write_all(1, b"\n").unwrap();
+        }
+        return 0;
+    }
+    if option == Some(b"--arguments") {
+        for arg in start.operands().skip(1) {
+            write_all(1, b"[").unwrap();
+            write_all(1, arg).unwrap();
+            write_all(1, b"]\n").unwrap();
+        }
+        return 0;
+    }
+    if option == Some(b"--exec-state") {
+        use dcpu32_user::{
+            fcntl, getcwd, getpid, signal::{sigaction, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU},
+            EBADF, F_GETFD,
+        };
+        let mut args = start.operands().skip(1);
+        let expected: u32 = core::str::from_utf8(args.next().unwrap()).unwrap().parse().unwrap();
+        assert_eq!(getpid(), Ok(expected));
+        assert!(args.eq([b"two words".as_slice(), b""]));
+        assert_eq!(getcwd(&mut [0; 32]), Ok(b"/tools".as_slice()));
+        assert!(start.environment().any(|entry| entry == b"SENT=passed"));
+        assert!(start.environment().any(|entry| entry == b"OVER=prefix"));
+        assert!(!start.environment().any(|entry| entry.starts_with(b"LOCAL=")));
+        assert_eq!(fcntl(3, F_GETFD, 0), Ok(0));
+        assert_eq!(fcntl(10, F_GETFD, 0), Err(EBADF));
+        let mut data = [0; 32];
+        let count = read(3, &mut data).unwrap();
+        assert_eq!(&data[..count], b"guest input\n");
+        for signal in [SIGINT, SIGTSTP, SIGTTIN, SIGTTOU] {
+            assert!(sigaction(signal, None).unwrap().is_default());
+        }
+        write_all(1, b"exec state preserved\n").unwrap();
+        return 31;
+    }
+    if option == Some(b"--cwd-environment") {
         for entry in start.environment() {
             if entry.starts_with(b"PWD=") || entry.starts_with(b"OLDPWD=") {
                 write_all(1, entry).unwrap();

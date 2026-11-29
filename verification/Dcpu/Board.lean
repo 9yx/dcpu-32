@@ -13,6 +13,7 @@ def writeBytes (m : RAM) (p value : Nat) : Nat → RAM
 structure Board where
   ramBytes : Nat := 0x4000000
   now : UInt64 := 0
+  realtimeEpoch : UInt64 := 0
   snapshot : Word := 0
   delayLo : Word := 0
   delayHi : Word := 0
@@ -62,6 +63,8 @@ def Board.readPort (b : Board) (p : Nat) : Option (Word × Board) :=
   | 0xffff1008 => some (b.delayLo,b)
   | 0xffff100c => some (b.delayHi,b)
   | 0xffff1014 => some (flag (b.remaining != 0) + 2 * flag b.timerPending,b)
+  | 0xffff1018 => some (b.realtimeEpoch.toUInt32,b)
+  | 0xffff101c => some ((b.realtimeEpoch >>> 32).toUInt32,b)
   | 0xffff2000 =>
     match b.rx with
     | [] => some (0xffffffff,b)

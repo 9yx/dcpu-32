@@ -1,0 +1,15 @@
+[package]
+name = "dcpu32-vt510-window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Rust SDL3 display and keyboard for the DCPU-32 VT510 terminal"
+
+[features]
+default = []
+sdl3 = ["dep:sdl3"]
+
+[dependencies]
+dcpu32-vt510 = { path = "../vt510" }
+sdl3 = { version = "0.22.1", optional = true }

@@ -1,6 +1,6 @@
 use crate::{protocol::*, EIO};
 #[cfg(target_arch = "dcpu32")]
-use crate::transport::{call, call_words};
+use crate::{stat::{Timespec, UTIME_NOW}, transport::{call, call_words}};
 #[cfg(target_arch = "dcpu32")]
 use dcpu32_os_abi::signal::RESTART_DEFERRED;
 
@@ -30,7 +30,7 @@ fn write_with(
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn restart_deferred<T>(mut attempt: impl FnMut() -> Result<T, u32>) -> Result<T, u32> {
+pub(crate) fn restart_deferred<T>(mut attempt: impl FnMut() -> Result<T, u32>) -> Result<T, u32> {
     loop {
         match attempt() {
             Err(RESTART_DEFERRED) => (),
@@ -98,6 +98,62 @@ pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
     unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len()) }
 }
 
+/// Read at an absolute offset without changing the open description's cursor.
+#[cfg(target_arch = "dcpu32")]
+pub fn pread(fd: i32, bytes: &mut [u8], offset: i64) -> Result<usize, u32> {
+    unsafe { pread_into(fd, bytes.as_mut_ptr(), bytes.len(), offset) }
+}
+
+/// The destination must be writable for len bytes and may be uninitialized.
+#[cfg(target_arch = "dcpu32")]
+pub(crate) unsafe fn pread_into(fd: i32, buffer: *mut u8, len: usize, offset: i64) -> Result<usize, u32> {
+    if offset < 0 {
+        return Err(crate::EINVAL);
+    }
+    let mut frame = [0; dcpu32_os_abi::IO_BUFFER_MAX];
+    let mut done = 0;
+    loop {
+        let size = (len - done).min(frame.len());
+        let Some(position) = offset.checked_add(done as i64) else {
+            return if done == 0 { Err(crate::EOVERFLOW) } else { Ok(done) };
+        };
+        frame[..4].copy_from_slice(&fd.to_le_bytes());
+        frame[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        frame[8..PREAD_HEADER].copy_from_slice(&position.to_le_bytes());
+        let count = match crate::transport::call_exchange_buffer(
+            PREAD_BUFFER, &mut frame[..size.max(PREAD_HEADER)], PREAD_HEADER,
+        ) {
+            Ok(count) if count <= size => count,
+            _ if done != 0 => return Ok(done),
+            Ok(_) => return Err(EIO),
+            Err(errno) => return Err(errno),
+        };
+        if count != 0 {
+            unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), buffer.add(done), count) };
+        }
+        done += count;
+        if done == len || count < size {
+            return Ok(done);
+        }
+    }
+}
+
+/// Write at an absolute offset. A transfer may be shortened to the IPC limit.
+#[cfg(target_arch = "dcpu32")]
+pub fn pwrite(fd: i32, bytes: &[u8], offset: i64) -> Result<usize, u32> {
+    if offset < 0 {
+        return Err(crate::EINVAL);
+    }
+    let mut frame = [0; dcpu32_os_abi::IO_BUFFER_MAX];
+    let count = bytes.len().min(frame.len() - PWRITE_HEADER);
+    frame[..PWRITE_HEADER].copy_from_slice(&offset.to_le_bytes());
+    frame[PWRITE_HEADER..PWRITE_HEADER + count].copy_from_slice(&bytes[..count]);
+    let written = crate::transport::call_read_buffer(
+        PWRITE_BUFFER, fd as u32, &frame[..PWRITE_HEADER + count],
+    )?;
+    if written > count { Err(EIO) } else { Ok(written) }
+}
+
 /// Reads a batch of directory entries. Returns the number of entries,
 /// or zero at the end. The buffer must hold at least one entry.
 #[cfg(target_arch = "dcpu32")]
@@ -117,7 +173,7 @@ pub(crate) unsafe fn getdents_into(fd: i32, buffer: *mut u8, len: usize, flags: 
         return Err(crate::EINVAL);
     }
     let size = len.min(dcpu32_os_abi::IO_BUFFER_MAX);
-    let count = unsafe { crate::transport::call_buffer(GETDENTS | (flags << 16), fd, buffer, size) }?;
+    let count = unsafe { crate::transport::call_buffer(GETDENTS_WIDE | (flags << 16), fd, buffer, size) }?;
     if count > size || count % DIRENT_BYTES != 0 {
         return Err(EIO);
     }
@@ -132,8 +188,14 @@ pub(crate) unsafe fn read_into(fd: i32, buffer: *mut u8, len: usize) -> Result<u
         let mut done = 0;
         loop {
             let size = (len - done).min(dcpu32_os_abi::IO_BUFFER_MAX);
-            let result = unsafe { crate::transport::call_buffer(READ_BUFFER, fd, buffer.wrapping_add(done), size) };
+            let result = restart_deferred(|| unsafe {
+                crate::transport::call_buffer(READ_BUFFER, fd, buffer.wrapping_add(done), size)
+            });
             let count = match result {
+                Ok(result) if result & READ_PIPE as usize != 0 => {
+                    let count = result & !(READ_PIPE as usize);
+                    return if count <= size { Ok(done + count) } else { Err(EIO) };
+                }
                 Ok(count) if count <= size => count,
                 Err(crate::ENOTSUP) if done == 0 => break,
                 _ if done != 0 => return Ok(done),
@@ -242,6 +304,15 @@ pub fn getegid() -> Result<u32, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub(crate) fn startup_ids_match() -> Result<bool, u32> {
+    match call([STARTUP_IDS_MATCH, 0, 0, 0])? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(EIO),
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn setuid(uid: u32) -> Result<(), u32> {
     call([SETUID, uid, 0, 0]).map(|_| ())
 }
@@ -309,6 +380,33 @@ pub fn fchmod(fd: i32, mode: u32) -> Result<(), u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn fchmodat(dirfd: i32, path: &[u8], mode: u32, flags: u32) -> Result<(), u32> {
     path_at(CHMODAT, dirfd, path, mode, flags).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn futimens(fd: i32, times: Option<[Timespec; 2]>) -> Result<(), u32> {
+    send_file_times(FUTIMENS, fd, b"", times)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn utimensat(dirfd: i32, path: &[u8], times: Option<[Timespec; 2]>, flags: u32) -> Result<(), u32> {
+    if flags & !crate::AT_SYMLINK_NOFOLLOW != 0 {
+        return Err(crate::EINVAL);
+    }
+    check_path(path)?;
+    send_file_times(UTIMENSAT | (flags << 16), dirfd, path, times)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn send_file_times(op: u32, fd: i32, path: &[u8], times: Option<[Timespec; 2]>) -> Result<(), u32> {
+    let mut request = [0; TIMES_HEADER + PATH_MAX - 1];
+    let times = times.unwrap_or([Timespec::new(0, UTIME_NOW); 2]);
+    for (wire, time) in request[..TIMES_HEADER].chunks_exact_mut(12).zip(times) {
+        wire[..8].copy_from_slice(&time.tv_sec.to_le_bytes());
+        wire[8..].copy_from_slice(&time.tv_nsec.to_le_bytes());
+    }
+    let total = TIMES_HEADER + path.len();
+    request[TIMES_HEADER..total].copy_from_slice(path);
+    crate::transport::call_read_buffer(op, fd as u32, &request[..total]).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -388,13 +486,15 @@ pub fn open(path: &[u8], flags: u32) -> Result<i32, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn open_mode(path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
-    begin_path(OPEN_BEGIN, path, flags, mode)?;
-    chunks(OPEN_CHUNK, path).map(|fd| fd as i32)
+    restart_deferred(|| {
+        begin_path(OPEN_BEGIN, path, flags, mode)?;
+        chunks(OPEN_CHUNK, path).map(|fd| fd as i32)
+    })
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub fn openat(dirfd: i32, path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
-    path_at(OPENAT, dirfd, path, flags, mode).map(|fd| fd as i32)
+    restart_deferred(|| path_at(OPENAT, dirfd, path, flags, mode).map(|fd| fd as i32))
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -406,6 +506,30 @@ pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn fstat(fd: i32) -> Result<crate::stat::Stat, u32> {
     stat_result(FSTAT, fd)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn statvfs(path: &[u8]) -> Result<crate::statvfs::StatVfs, u32> {
+    stage_inspection_path(path)?;
+    statvfs_result(STATVFS_FETCH, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fstatvfs(fd: i32) -> Result<crate::statvfs::StatVfs, u32> {
+    statvfs_result(FSTATVFS, fd)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn statvfs_result(operation: u32, fd: i32) -> Result<crate::statvfs::StatVfs, u32> {
+    let mut result = crate::statvfs::StatVfs::default();
+    let status = unsafe {
+        crate::transport::call_buffer(operation, fd, core::ptr::from_mut(&mut result).cast(),
+                                      crate::statvfs::BYTES)
+    }?;
+    if status != 0 {
+        return Err(EIO);
+    }
+    Ok(result)
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -425,6 +549,30 @@ pub fn lstat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn readlink(path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
     readlinkat(crate::AT_FDCWD, path, output)
+}
+
+/// Resolve an existing path, writing a NUL-terminated absolute name.
+/// Returns the name without the terminator, or ERANGE if the output is short.
+#[cfg(target_arch = "dcpu32")]
+pub fn realpath<'a>(path: &[u8], output: &'a mut [u8]) -> Result<&'a [u8], u32> {
+    let mut frame = [0; PATH_MAX];
+    let length = realpath_frame(path, &mut frame)?;
+    let output = output.get_mut(..length).ok_or(crate::ERANGE)?;
+    output.copy_from_slice(&frame[..length]);
+    Ok(&output[..length - 1])
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn realpath_frame(path: &[u8], frame: &mut [u8; PATH_MAX]) -> Result<usize, u32> {
+    check_path(path)?;
+    frame[..path.len()].copy_from_slice(path);
+    let length = crate::transport::call_exchange_buffer(REALPATH, frame, path.len())?;
+    if !(2..=frame.len()).contains(&length)
+        || frame[0] != b'/' || frame[length - 1] != 0 || frame[..length - 1].contains(&0)
+    {
+        return Err(EIO);
+    }
+    Ok(length)
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -458,6 +606,16 @@ pub fn ftruncate(fd: i32, length: i64) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn fsync(fd: i32) -> Result<(), u32> {
+    call([FSYNC, fd as u32, 0, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn fdatasync(fd: i32) -> Result<(), u32> {
+    call([FSYNC, fd as u32, 1, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn unlink(path: &[u8]) -> Result<(), u32> {
     begin_path(UNLINK_BEGIN, path, 0, 0)?;
     chunks(UNLINK_PATH, path).map(|_| ())
@@ -478,6 +636,16 @@ pub fn rmdir(path: &[u8]) -> Result<(), u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn mkdirat(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
     path_at(MKDIRAT, dirfd, path, mode, 0).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn mkfifo(path: &[u8], mode: u32) -> Result<(), u32> {
+    mkfifoat(crate::AT_FDCWD, path, mode)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn mkfifoat(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
+    path_at(MKFIFOAT, dirfd, path, mode, 0).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -658,12 +826,23 @@ fn exec_with_args(
     execute: impl FnOnce(&[u8]) -> Result<core::convert::Infallible, u32>,
 ) -> Result<core::convert::Infallible, u32> {
     let mut args = crate::exec::Arguments::new();
-    for (group, strings) in [argv, envp].iter().enumerate() {
-        for &string in *strings {
-            args.push(group, string)?;
-        }
-    }
+    encode_arguments(&mut args, argv.iter().copied(), envp.iter().copied())?;
     execute(args.encoded())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn encode_arguments<'a>(
+    args: &mut crate::exec::Arguments,
+    argv: impl IntoIterator<Item = &'a [u8]>,
+    envp: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), u32> {
+    for argument in argv {
+        args.push(0, argument)?;
+    }
+    for variable in envp {
+        args.push(1, variable)?;
+    }
+    Ok(())
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -678,7 +857,14 @@ pub(crate) fn exec_encoded(path: &[u8], args: &[u8]) -> Result<core::convert::In
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn fexec_encoded(fd: i32, args: &[u8]) -> Result<core::convert::Infallible, u32> {
-    crate::transport::call_read_buffer(FEXECVE, fd as u32, args)?;
+    use dcpu32_os_abi::{CALL_READ_VECTOR, IO_BUFFER_MAX};
+
+    if args.len() <= IO_BUFFER_MAX {
+        crate::transport::call_read_buffer(FEXECVE, fd as u32, args)?;
+    } else {
+        let span = [args.as_ptr() as u32, args.len() as u32];
+        crate::transport::call_vector(CALL_READ_VECTOR, FEXECVE, fd, span.as_ptr() as u32, 1)?;
+    }
     Err(EIO)
 }
 

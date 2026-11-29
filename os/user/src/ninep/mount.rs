@@ -1,16 +1,18 @@
-//! Output adapter for the POSIX archive port. The isolated export is immutable.
+//! 9P adapter for the POSIX boot filesystem ports.
 
 use super::{
     wire::{EPROTO, MAX_WALK},
-    Client, Fid, Opened, Walk,
+    tmp_mount::TmpMount, Client, Fid, Opened, Qid, Walk,
 };
 use crate::{
-    archive::MEMBER_PATH_MAX,
-    dirent::{DirEntry, DIRENT_BYTES},
+    credentials::FileAccess,
+    dirent::{DirEntry, DIRENT_BYTES, NAME_MAX},
+    filesystem::{MetadataChange, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, GRAPHICS_DEVICE},
     pathname::AbsolutePath,
+    protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
-    stat::Stat,
-    EBADF, EMFILE, ENOENT, EOVERFLOW, O_RDONLY,
+    stat::{Stat, S_IFDIR, S_IFMT},
+    EBADF, EMFILE, ENAMETOOLONG, ENOENT, EOVERFLOW, EROFS, O_DIRECTORY, O_RDONLY, O_WRONLY,
 };
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
@@ -20,13 +22,24 @@ const OPEN_FILES: usize = 13;
 #[derive(Clone, Copy)]
 struct OpenFile {
     file: Opened,
-    directory: Option<AbsolutePath>,
+    directory: Option<Directory>,
+    refs: u8,
+}
+
+#[derive(Clone, Copy)]
+enum Directory {
+    Path(AbsolutePath),
+    Anchor(Fid),
 }
 
 pub struct ArchiveMount<'a> {
-    client: Client<'a, Exchange>,
+    pub(super) client: Client<'a, Exchange>,
+    pub(super) tmp: Option<TmpMount>,
     root: Option<Fid>,
+    root_qid: Option<Qid>,
+    mutable_root: bool,
     files: [Option<OpenFile>; OPEN_FILES],
+    device: u32,
 }
 
 impl<'a> ArchiveMount<'a> {
@@ -34,23 +47,60 @@ impl<'a> ArchiveMount<'a> {
         Self {
             client: Client::new(frame, exchange),
             root: None,
+            root_qid: None,
+            mutable_root: false,
+            tmp: None,
             files: [None; OPEN_FILES],
+            device: 1,
         }
     }
 
-    fn root(&mut self) -> Result<Fid, u32> {
+    pub const fn graphics(frame: &'a mut [u8], exchange: Exchange) -> Self {
+        let mut mount = Self::new(frame, exchange);
+        mount.device = GRAPHICS_DEVICE;
+        mount
+    }
+
+    pub fn connect(&mut self) -> Result<(), u32> {
+        self.root().map(|_| ())
+    }
+
+    pub const fn with_tmpfs(mut self) -> Self {
+        self.tmp = Some(TmpMount::new());
+        self
+    }
+
+    pub(super) fn root(&mut self) -> Result<Fid, u32> {
         if let Some(root) = self.root {
             return Ok(root);
         }
         self.client.negotiate()?;
         // The kernel authorizes the POSIX service to speak for its callers.
-        let (root, _) = self.client.attach(0, b"root", b"")?;
+        let (root, qid) = self.client.attach(0, b"root", b"")?;
+        if self.device != GRAPHICS_DEVICE {
+            self.mutable_root = self.client.getattr(root, self.device)
+                .is_ok_and(|(_, stat)| stat.st_mode & 0o222 != 0);
+        }
         self.root = Some(root);
+        self.root_qid = Some(qid);
         Ok(root)
     }
 
     fn walk(&mut self, path: &[u8]) -> Result<Fid, u32> {
+        let path = if self.device == GRAPHICS_DEVICE {
+            if path == DEV_MOUNT {
+                b"".as_slice()
+            } else {
+                path.strip_prefix(DEV_PREFIX).ok_or(ENOENT)?
+            }
+        } else {
+            path
+        };
         let root = self.root()?;
+        self.walk_from(root, path).map(|(fid, _)| fid)
+    }
+
+    pub(super) fn walk_from(&mut self, root: Fid, path: &[u8]) -> Result<(Fid, Option<Qid>), u32> {
         let mut current = root;
         let mut components = path
             .split(|&byte| byte == b'/')
@@ -67,13 +117,14 @@ impl<'a> ArchiveMount<'a> {
             if current != root {
                 let _ = self.client.clunk(current);
             }
-            current = match result? {
-                Walk::Complete { fid, .. } => fid,
+            let (fid, qid) = match result? {
+                Walk::Complete { fid, qid } => (fid, qid),
                 Walk::Partial { .. } => return Err(ENOENT),
             };
             if components.peek().is_none() {
-                return Ok(current);
+                return Ok((fid, qid));
             }
+            current = fid;
         }
     }
 
@@ -95,28 +146,25 @@ impl<'a> ArchiveMount<'a> {
             .flatten()
             .ok_or(EBADF)
     }
-}
 
-impl ArchivePort for ArchiveMount<'_> {
-    fn stat(&mut self, path: &[u8]) -> Result<Stat, u32> {
-        self.with_fid(path, |client, fid| {
-            client.getattr(fid, 1).map(|(_, stat)| stat)
-        })
-    }
-
-    fn read_link(&mut self, path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
-        self.with_fid(path, |client, fid| {
-            let mut target = [0; MEMBER_PATH_MAX];
-            let count = client.read_link(fid, &mut target)?.min(output.len());
-            output[..count].copy_from_slice(&target[..count]);
-            Ok(count)
-        })
-    }
-
-    fn open(&mut self, path: &[u8], stat: Stat, directory: bool) -> Result<RemoteHandle, u32> {
+    fn open_file(
+        &mut self, path: &[u8], stat: Stat, directory: bool, flags: u32,
+    ) -> Result<RemoteHandle, u32> {
         let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
-        let fid = self.walk(path)?;
-        let result = self.client.open(fid, O_RDONLY).and_then(|file| {
+        let walked = self.walk(path)?;
+        let anchor = directory && self.mutable_root;
+        let fid = if anchor {
+            match self.walk_from(walked, b"") {
+                Ok((clone, _)) => clone,
+                Err(error) => {
+                    let _ = self.client.clunk(walked);
+                    return Err(error);
+                }
+            }
+        } else {
+            walked
+        };
+        let result = self.client.open(fid, flags).and_then(|file| {
             if file.qid.path == stat.st_ino {
                 Ok(file)
             } else {
@@ -127,18 +175,390 @@ impl ArchivePort for ArchiveMount<'_> {
             Ok(file) => file,
             Err(errno) => {
                 let _ = self.client.clunk(fid);
+                if anchor {
+                    let _ = self.client.clunk(walked);
+                }
                 return Err(errno);
             }
         };
         self.files[slot] = Some(OpenFile {
             file,
-            directory: directory.then(|| AbsolutePath::from_member(path)),
+            directory: directory.then(|| if anchor {
+                Directory::Anchor(walked)
+            } else {
+                Directory::Path(AbsolutePath::from_member(path))
+            }),
+            refs: 1,
         });
         Ok(RemoteHandle::new(slot))
     }
 
-    fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+    fn parent(&mut self, path: &[u8]) -> Result<Fid, u32> {
+        let parent = path.iter().rposition(|&byte| byte == b'/').map_or(0, |offset| offset);
+        self.walk(&path[..parent])
+    }
+
+    fn set_created_owner(&mut self, fid: Fid, uid: u32) -> Result<(), u32> {
+        if uid == 0 {
+            return Ok(());
+        }
+        self.client.setattr(fid, super::SetAttributes { uid: Some(uid), ..Default::default() })
+    }
+
+    fn own_new_entry(&mut self, parent: Fid, name: &[u8], uid: u32, flags: u32) -> Result<(), u32> {
+        if uid == 0 {
+            return Ok(());
+        }
+        let result = (|| {
+            let (fid, _) = self.walk_from(parent, name)?;
+            let changed = self.set_created_owner(fid, uid);
+            changed.and(self.client.clunk(fid))
+        })();
+        if result.is_err() {
+            let _ = self.client.unlink(parent, name, flags);
+        }
+        result
+    }
+
+    fn file_system_stats(&mut self, object: RemoteObject<'_>) -> Result<super::StatFs, u32> {
+        match object {
+            RemoteObject::Open(handle) => self.client.stat_fs(self.file(handle)?.file.fid),
+            RemoteObject::Path(path) => self.with_fid(path, |client, fid| client.stat_fs(fid)),
+        }
+    }
+
+    fn live_directory<'b>(
+        &mut self, origin: Fid, mut child: Qid, output: &'b mut [u8; ABSOLUTE_MEMBER_MAX],
+    ) -> Result<&'b [u8], u32> {
+        let root = self.root_qid.ok_or(EPROTO)?;
+        let mut at = origin;
+        let mut start = output.len();
+        let result: Result<usize, u32> = (|| {
+            while child != root {
+                let (parent, qid) = self.walk_from(at, b"..")?;
+                if at != origin {
+                    let _ = self.client.clunk(at);
+                }
+                at = parent;
+                let (clone, _) = self.walk_from(parent, b"")?;
+                let mut name = [0; NAME_MAX];
+                let length = self.client.open(clone, O_RDONLY | O_DIRECTORY)
+                    .and_then(|file| self.child_name(file, child, &mut name));
+                let _ = self.client.clunk(clone);
+                let length = length?;
+                let next = start.checked_sub(length + 1).ok_or(ENAMETOOLONG)?;
+                output[next] = b'/';
+                output[next + 1..start].copy_from_slice(&name[..length]);
+                start = next;
+                child = qid.ok_or(EPROTO)?;
+            }
+            Ok(if start == output.len() { start } else { start + 1 })
+        })();
+        if at != origin {
+            let _ = self.client.clunk(at);
+        }
+        Ok(&output[result?..])
+    }
+}
+
+impl ArchivePort for ArchiveMount<'_> {
+    fn nosuid(&mut self, object: RemoteObject<'_>) -> Result<bool, u32> {
+        match self.file_system_stats(object) {
+            Ok(stats) => Ok(stats.kind == super::EXFAT_SUPER_MAGIC),
+            Err(38 | crate::ENOTSUP) => Ok(false), // ENOSYS or EOPNOTSUPP
+            Err(error) => Err(error),
+        }
+    }
+
+    fn statvfs(&mut self, object: RemoteObject<'_>) -> Result<crate::statvfs::StatVfs, u32> {
+        use crate::statvfs::{StatVfs, ST_NOSUID, ST_RDONLY};
+        let stats = self.file_system_stats(object)?;
+        let root = self.root()?;
+        let (_, attributes) = self.client.getattr(root, self.device)?;
+        let mut flags = if attributes.st_mode & 0o222 == 0 { ST_RDONLY } else { 0 };
+        if stats.kind == super::EXFAT_SUPER_MAGIC {
+            flags |= ST_NOSUID;
+        }
+        Ok(StatVfs {
+            f_bsize: stats.block_size,
+            f_frsize: stats.block_size,
+            f_blocks: stats.blocks,
+            f_bfree: stats.blocks_free,
+            f_bavail: stats.blocks_available,
+            f_files: stats.files,
+            f_ffree: stats.files_free,
+            f_favail: stats.files_free,
+            f_fsid: u32::try_from(stats.id).map_err(|_| EOVERFLOW)?,
+            f_flag: flags,
+            f_namemax: stats.name_max,
+            ..StatVfs::default()
+        })
+    }
+
+    fn stat(&mut self, path: &[u8]) -> Result<Stat, u32> {
+        let device = self.device;
+        self.with_fid(path, |client, fid| {
+            client.getattr(fid, device).map(|(qid, stat)| super::placed::mounted_stat(qid, stat))
+        })
+    }
+
+    fn read_link(&mut self, path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
+        self.with_fid(path, |client, fid| {
+            let mut target = [0; PATH_MAX - 1];
+            let count = client.read_link(fid, &mut target)?.min(output.len());
+            output[..count].copy_from_slice(&target[..count]);
+            Ok(count)
+        })
+    }
+
+    fn open(&mut self, path: &[u8], stat: Stat, directory: bool) -> Result<RemoteHandle, u32> {
+        self.open_file(path, stat, directory, O_RDONLY)
+    }
+
+    fn open_write(&mut self, path: &[u8], stat: Stat) -> Result<RemoteHandle, u32> {
+        if self.device != GRAPHICS_DEVICE {
+            return Err(EROFS);
+        }
+        self.open_file(path, stat, false, O_WRONLY)
+    }
+
+    fn open_flags(&mut self, path: &[u8], stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
+        if !self.mutable_root {
+            let write = flags & (crate::O_WRONLY | crate::O_RDWR | crate::O_TRUNC) != 0;
+            if write {
+                return Err(EROFS);
+            }
+        }
+        self.open_file(path, stat, stat.st_mode & S_IFMT == S_IFDIR, flags)
+    }
+
+    fn create_file(
+        &mut self, path: &[u8], access: FileAccess, flags: u32,
+    ) -> Result<(Stat, RemoteHandle), u32> {
+        self.root()?;
+        if !self.mutable_root {
+            return Err(EROFS);
+        }
+        let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
+        let parent = self.parent(path)?;
+        let result = (|| {
+            let (fid, _) = self.walk_from(parent, b"")?;
+            let flags = flags & (crate::O_WRONLY | crate::O_RDWR | crate::O_TRUNC) | crate::O_EXCL;
+            let file = match self.client.create(fid, name, flags, access.mode, access.gid) {
+                Ok(file) => file,
+                Err(error) => {
+                    let _ = self.client.clunk(fid);
+                    return Err(error);
+                }
+            };
+            let stat = self.set_created_owner(file.fid, access.uid)
+                .and_then(|()| self.client.getattr(file.fid, self.device))
+                .and_then(|(qid, stat)| if qid.path == file.qid.path { Ok(super::placed::mounted_stat(qid, stat)) } else { Err(EPROTO) });
+            let stat = match stat {
+                Ok(stat) => stat,
+                Err(error) => {
+                    let _ = self.client.clunk(file.fid);
+                    let _ = self.client.unlink(parent, name, 0);
+                    return Err(error);
+                }
+            };
+            self.files[slot] = Some(OpenFile { file, directory: None, refs: 1 });
+            Ok((stat, RemoteHandle::new(slot)))
+        })();
+        let _ = self.client.clunk(parent);
+        result
+    }
+
+    fn create_directory(&mut self, path: &[u8], access: FileAccess) -> Result<(), u32> {
+        self.root()?;
+        if !self.mutable_root {
+            return Err(EROFS);
+        }
+        let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
+        let parent = self.parent(path)?;
+        let result = self.client.mkdir(parent, name, access.mode, access.gid)
+            .and_then(|_| self.own_new_entry(parent, name, access.uid, crate::AT_REMOVEDIR));
+        let close = self.client.clunk(parent);
+        result.and(close)
+    }
+
+    fn symlink(&mut self, path: &[u8], target: &[u8], access: FileAccess) -> Result<(), u32> {
+        self.root()?;
+        if !self.mutable_root {
+            return Err(EROFS);
+        }
+        let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
+        let parent = self.parent(path)?;
+        let result = self.client.symlink(parent, name, target, access.gid)
+            .and_then(|_| self.own_new_entry(parent, name, access.uid, 0));
+        result.and(self.client.clunk(parent))
+    }
+
+    fn unlink(&mut self, path: &[u8], directory: bool) -> Result<(), u32> {
+        let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
+        let parent = self.parent(path)?;
+        let flags = if directory { crate::AT_REMOVEDIR } else { 0 };
+        let result = self.client.unlink(parent, name, flags);
+        let close = self.client.clunk(parent);
+        result.and(close)
+    }
+
+    fn link(&mut self, source: &[u8], target: &[u8]) -> Result<(), u32> {
+        self.root()?;
+        if !self.mutable_root {
+            return Err(EROFS);
+        }
+        let name = target.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
+        let parent = self.parent(target)?;
+        let result = self.with_fid(source, |client, file| client.link(parent, file, name));
+        result.and(self.client.clunk(parent))
+    }
+
+    fn rename(&mut self, old: &[u8], new: &[u8]) -> Result<(), u32> {
+        let from = self.parent(old)?;
+        let result = (|| {
+            let to = self.parent(new)?;
+            let name = |path: &[u8]| path.iter().rposition(|&byte| byte == b'/').map_or(0, |i| i + 1);
+            let renamed = self.client.rename_at(from, &old[name(old)..], to, &new[name(new)..]);
+            let closed = self.client.clunk(to);
+            renamed.and(closed)
+        })();
+        let closed = self.client.clunk(from);
+        result.and(closed)
+    }
+
+    fn writable_at(&mut self, path: &[u8]) -> Result<bool, u32> {
+        if !self.mutable_root {
+            return Ok(false);
+        }
+        match self.statvfs(RemoteObject::Path(path)) {
+            Ok(info) => Ok(info.f_flag & crate::statvfs::ST_RDONLY == 0),
+            Err(38 | crate::ENOTSUP) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn writable(&self) -> bool {
+        self.mutable_root
+    }
+
+    fn stat_open(&mut self, handle: RemoteHandle) -> Result<Option<Stat>, u32> {
+        if self.device == GRAPHICS_DEVICE {
+            return Ok(None);
+        }
         let file = self.file(handle)?.file;
+        match self.client.getattr(file.fid, self.device) {
+            Ok((qid, stat)) => Ok(Some(super::placed::mounted_stat(qid, stat))),
+            Err(38 | crate::ENOTSUP) if !self.mutable_root => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn set_metadata(&mut self, object: RemoteObject<'_>, change: MetadataChange) -> Result<(), u32> {
+        let request = super::SetAttributes {
+            mode: change.mode,
+            uid: change.ownership.map(|(uid, _)| uid),
+            gid: change.ownership.map(|(_, gid)| gid),
+            times: change.times,
+            ctime: true,
+            ..Default::default()
+        };
+        match object {
+            RemoteObject::Open(handle) => {
+                let file = self.file(handle)?.file;
+                self.client.setattr(file.fid, request)
+            }
+            RemoteObject::Path(path) => self.with_fid(path, |client, fid| client.setattr(fid, request)),
+        }
+    }
+
+    fn resize(&mut self, handle: RemoteHandle, length: u64) -> Result<(), u32> {
+        if !self.mutable_root {
+            return Err(EROFS);
+        }
+        let file = self.file(handle)?.file;
+        self.client.setattr(file.fid, super::SetAttributes { size: Some(length), ..Default::default() })
+    }
+
+    fn sync(&mut self, handle: RemoteHandle, data_only: bool) -> Result<(), u32> {
+        let file = self.file(handle)?.file;
+        self.client.sync(file, data_only)
+    }
+
+    fn write(&mut self, handle: RemoteHandle, offset: u64, input: &[u8]) -> Result<usize, u32> {
+        if self.device != GRAPHICS_DEVICE && !self.mutable_root {
+            return Err(EROFS);
+        }
+        let file = self.file(handle)?.file;
+        if self.device == GRAPHICS_DEVICE {
+            return self.client.write(file, offset, input);
+        }
+        let mut total = 0;
+        while total < input.len() {
+            let position = offset.checked_add(total as u64).ok_or(EOVERFLOW)?;
+            match self.client.write(file, position, &input[total..]) {
+                Ok(0) => break,
+                Ok(count) => total += count,
+                Err(_) if total != 0 => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(total)
+    }
+
+    fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+        self.read_open(self.file(handle)?.file, offset, output)
+    }
+
+    fn read_dir(
+        &mut self, handle: RemoteHandle, cursor: u64, output: &mut [u8], hide: &[&[u8]],
+    ) -> Result<(usize, u64, bool), u32> {
+        self.list_open(self.file(handle)?.file, cursor, output, hide)
+    }
+
+    fn temporary(&mut self) -> Option<&mut dyn TemporaryPort> {
+        if self.tmp.is_some() { Some(self) } else { None }
+    }
+
+    fn directory<'b>(
+        &mut self,
+        handle: RemoteHandle,
+        output: &'b mut [u8; ABSOLUTE_MEMBER_MAX],
+    ) -> Result<&'b [u8], u32> {
+        let opened = self.file(handle)?;
+        match opened.directory.ok_or(crate::ENOTDIR)? {
+            Directory::Anchor(anchor) => self.live_directory(anchor, opened.file.qid, output),
+            Directory::Path(path) => {
+                let bytes = path.member();
+                output[..bytes.len()].copy_from_slice(bytes);
+                Ok(&output[..bytes.len()])
+            }
+        }
+    }
+
+    fn retain(&mut self, handle: RemoteHandle) {
+        self.files[handle.index()].as_mut().unwrap().refs += 1;
+    }
+
+    fn close(&mut self, handle: RemoteHandle) {
+        if let Some(file) = self.files[handle.index()].as_mut() {
+            file.refs -= 1;
+            if file.refs != 0 {
+                return;
+            }
+        }
+        if let Some(file) = self.files[handle.index()].take() {
+            let _ = self.client.clunk(file.file.fid);
+            if let Some(Directory::Anchor(fid)) = file.directory {
+                let _ = self.client.clunk(fid);
+            }
+        }
+    }
+}
+
+impl ArchiveMount<'_> {
+    pub(super) fn read_open(&mut self, file: Opened, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         let limit = self.client.transfer_limit(file);
         let mut done = 0;
         while done < output.len() {
@@ -160,14 +580,13 @@ impl ArchivePort for ArchiveMount<'_> {
         Ok(done)
     }
 
-    fn read_dir(
+    pub(super) fn list_open(
         &mut self,
-        handle: RemoteHandle,
+        file: Opened,
         mut cursor: u64,
         output: &mut [u8],
-        hide: Option<&[u8]>,
+        hide: &[&[u8]],
     ) -> Result<(usize, u64, bool), u32> {
-        let file = self.file(handle)?.file;
         let mut written = 0;
         while output.len() - written >= DIRENT_BYTES {
             let mut page = self.client.read_directory(file, cursor, usize::MAX)?;
@@ -177,14 +596,14 @@ impl ArchivePort for ArchiveMount<'_> {
                 let name = record.name;
                 if record.next == cursor
                     || name.is_empty()
-                    || name.len() > 255
+                    || name.len() > NAME_MAX
                     || name.contains(&b'/')
                     || name.contains(&0)
                 {
                     return Err(EPROTO);
                 }
                 cursor = record.next;
-                if hide == Some(name) {
+                if hide.contains(&name) {
                     continue;
                 }
                 DirEntry::encode(
@@ -203,22 +622,5 @@ impl ArchivePort for ArchiveMount<'_> {
             }
         }
         Ok((written, cursor, false))
-    }
-
-    fn directory<'b>(
-        &self,
-        handle: RemoteHandle,
-        output: &'b mut [u8; MEMBER_PATH_MAX],
-    ) -> Result<&'b [u8], u32> {
-        let path = self.file(handle)?.directory.ok_or(crate::ENOTDIR)?;
-        let bytes = path.member();
-        output[..bytes.len()].copy_from_slice(bytes);
-        Ok(&output[..bytes.len()])
-    }
-
-    fn close(&mut self, handle: RemoteHandle) {
-        if let Some(file) = self.files[handle.index()].take() {
-            let _ = self.client.clunk(file.file.fid);
-        }
     }
 }

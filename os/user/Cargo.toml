@@ -7,6 +7,7 @@ license = "MIT"
 [dependencies]
 dcpu32-os-abi = { path = "../abi" }
 dcpu32-guest = { path = "../../guest/sdk" }
+dcpu32-gdi = { path = "../gdi" }
 
 [[bin]]
 name = "init"
@@ -29,6 +30,30 @@ bench = false
 [[bin]]
 name = "archive-server"
 path = "src/bin/archive-server.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "exfat-server"
+path = "src/bin/exfat-server.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "exfat-probe"
+path = "src/bin/exfat-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "hgc-server"
+path = "src/bin/hgc-server.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "tmpfs-9p-server"
+path = "src/bin/tmpfs-9p-server.rs"
 test = false
 bench = false
 
@@ -118,3 +143,90 @@ name = "pipe-probe"
 path = "src/bin/pipe-probe.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "fifo-probe"
+path = "src/bin/fifo-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "stdio-probe"
+path = "src/bin/stdio-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "vm-probe"
+path = "src/bin/vm-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "heap-probe"
+path = "src/bin/heap-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "directory-probe"
+path = "src/bin/directory-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "poll-probe"
+path = "src/bin/poll-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "lock-probe"
+path = "src/bin/lock-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "sync-probe"
+path = "src/bin/sync-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "uio-probe"
+path = "src/bin/uio-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "socketpair-probe"
+path = "src/bin/socketpair-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "clock-probe"
+path = "src/bin/clock-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "signal-wait-probe"
+test = false
+bench = false
+
+[[bin]]
+name = "spawn-probe"
+test = false
+bench = false
+
+[[bin]]
+name = "exec-search-probe"
+test = false
+bench = false
+
+[[example]]
+name = "dcpu32crt"
+path = "examples/crt0.rs"
+crate-type = ["rlib"]
+test = false

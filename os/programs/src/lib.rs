@@ -1,9 +1,26 @@
 #![no_std]
 
+pub mod calendar;
+pub mod calendar_format;
 pub mod count;
+pub mod file_mode;
+pub mod printf;
+pub mod hgc;
 pub mod shell;
+pub mod test_expression;
 
+#[cfg(target_arch = "dcpu32")]
+pub mod test_command;
+
+#[cfg(target_arch = "dcpu32")]
+pub mod gdi_files;
+#[cfg(target_arch = "dcpu32")]
+pub mod gdi_spool;
 #[cfg(target_arch = "dcpu32")]
 pub mod io;
 #[cfg(target_arch = "dcpu32")]
+pub mod file_copy;
+#[cfg(target_arch = "dcpu32")]
+pub mod file_remove;
+#[cfg(any(target_arch = "dcpu32", test))]
 pub mod startup;

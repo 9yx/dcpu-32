@@ -97,6 +97,25 @@ impl Terminal {
         if self.process_signal(byte) { Ok(None) } else { Ok(Some(byte)) }
     }
 
+    pub(crate) fn readable(&mut self, put: &mut impl FnMut(u8)) -> bool {
+        if self.attrs.c_lflag & ICANON != 0 {
+            self.prepare_line(put, &mut || Ok(None)).expect("in-memory terminal");
+            self.ready
+        } else {
+            self.ready || self.length != 0 || self.count != 0
+        }
+    }
+
+    fn prepare_line(
+        &mut self, put: &mut impl FnMut(u8), get: &mut impl FnMut() -> Result<Option<u8>, u32>,
+    ) -> Result<(), u32> {
+        while !self.ready {
+            let Some(byte) = self.read_byte(get)? else { break; };
+            self.canonical_byte(self.map_input(byte), put);
+        }
+        Ok(())
+    }
+
     pub(crate) fn read(
         &mut self,
         output: &mut [u8],
@@ -107,9 +126,9 @@ impl Terminal {
             return Ok(Some(0));
         }
         if self.attrs.c_lflag & ICANON != 0 {
-            while !self.ready {
-                let Some(byte) = self.read_byte(&mut get)? else { return Ok(None); };
-                self.canonical_byte(self.map_input(byte), &mut put);
+            self.prepare_line(&mut put, &mut get)?;
+            if !self.ready {
+                return Ok(None);
             }
         } else if self.length != 0 {
             // A mode change can leave an interrupted canonical line pending.

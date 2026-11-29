@@ -12,6 +12,14 @@ use dcpu32_user::{getpgid, getpgrp, getppid, read, tcgetattr, tcgetpgrp, tcsetat
 dcpu32_programs::entry!(run);
 
 fn run(start: &Startup<'_>) -> i32 {
+    match start.operands().next() {
+        Some(b"self-stop") => {
+            raise(SIGSTOP).unwrap();
+            return 0;
+        }
+        Some(b"hold-slots") => hold_slots(),
+        _ => {}
+    }
     let group = getpgrp().unwrap();
     assert_ne!(getpgid(getppid().unwrap()), Ok(group));
     assert_eq!(tcgetpgrp(2), Ok(group));
@@ -67,4 +75,26 @@ fn run(start: &Startup<'_>) -> i32 {
     loop {
         core::hint::spin_loop();
     }
+}
+
+fn hold_slots() -> ! {
+    use dcpu32_user::{close, config::{sysconf, SC_CHILD_MAX}, fork, pipe};
+
+    let limit = sysconf(SC_CHILD_MAX).unwrap().unwrap();
+    let (reader, writer) = pipe().unwrap();
+    // The shell and this process each use one slot. Leave one free for
+    // the first pipeline stage, so launching the second stage fails.
+    for _ in 0..limit - 3 {
+        if fork().unwrap() == 0 {
+            close(writer).unwrap();
+            let _ = read(reader, &mut [0]);
+            dcpu32_user::exit(0);
+        }
+    }
+    let mut digits = [0; 20];
+    write_all(2, b"holding G=").unwrap();
+    write_all(2, number(getpgrp().unwrap() as u64, &mut digits)).unwrap();
+    write_all(2, b"\n").unwrap();
+    let _ = read(reader, &mut [0]);
+    dcpu32_user::exit(1);
 }

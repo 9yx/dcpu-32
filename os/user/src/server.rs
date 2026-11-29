@@ -1,29 +1,45 @@
 use crate::{
-    archive::{BlockDevice, NoDisk, MEMBER_PATH_MAX},
+    archive::{BlockDevice, NoDisk},
     credentials::{Credentials, FileAccess, EXECUTE},
-    descriptors::{Descriptors, FileDescription, OpenFile, OpenFiles},
-    dirent::{DIRENT_BYTES, DT_FORCE_TYPE},
+    descriptors::{Descriptors, FifoOpenWait, FileDescription, OpenFile, OpenFiles},
+    dirent::{DIRENT_BYTES, DT_FORCE_TYPE, LEGACY_DIRENT_BYTES},
     exec::ExecTransfer,
     filesystem::{FileSystem, Node},
     pathname::{self, AbsolutePath, FinalLink, Pathname, Resolved, SearchBase, WorkingDirectory},
     pipe::End,
+    socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOL_SOCKET, SO_ERROR},
     protocol::*,
-    stat::{Stat, STAT_BYTES, S_IFCHR, S_IFIFO},
+    resource::{Rlimit, RLIMIT_NOFILE},
+    stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFSOCK},
     terminal::Terminal,
     termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW, TOSTOP},
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
     ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, EPERM, ERANGE, ESPIPE,
-    NGROUPS_MAX, O_ACCMODE, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
+    NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
     W_OK, X_OK,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 use dcpu32_os_abi::signal::{RESTART_DEFERRED, SIGTTIN, SIGTTOU};
 pub use crate::filesystem::{ArchivePort, RemoteHandle};
 
+mod locks;
 mod pipe_io;
+mod poll;
+use poll::PollRequest;
 use pipe_io::{PipeRequest, PipeState};
 
 const ENOSYS: u32 = 38;
+
+/// Whether a reply should deliver SIGPIPE to its caller.
+pub fn signals_broken_pipe(words: Message) -> bool {
+    words[0] == crate::EPIPE && words[2] != NO_SIGPIPE
+}
+
+#[derive(Clone, Copy)]
+enum SocketWait {
+    Accept(u32, usize),
+    Connect(usize),
+}
 
 struct ProcessFiles {
     pid: u32,
@@ -33,6 +49,10 @@ struct ProcessFiles {
     pathname: Pathname,
     exec: ExecTransfer,
     pipe: PipeState,
+    poll: PollRequest,
+    socket_wait: Option<SocketWait>,
+    fifo_wait: Option<FifoOpenWait>,
+    lock_wait: Option<crate::record_locks::Record>,
 }
 
 impl ProcessFiles {
@@ -45,6 +65,10 @@ impl ProcessFiles {
             pathname: Pathname::new(),
             exec: ExecTransfer::new(),
             pipe: PipeState::new(),
+            poll: PollRequest::new(),
+            socket_wait: None,
+            fifo_wait: None,
+            lock_wait: None,
         }
     }
 }
@@ -65,8 +89,12 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     terminal: Terminal,
     fs: FileSystem<'a, D>,
     next_pending: usize,
+    pending_io: u32,
     terminal_waiters: u32,
     terminal_counts: [usize; MAX_TASKS],
+    poll_waiters: u32,
+    terminal_pollers: u32,
+    poll_clock: fn() -> Result<u64, u32>,
 }
 
 impl Server<'static, NoDisk> {
@@ -100,8 +128,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal: Terminal::new(),
             fs: FileSystem::new(disk),
             next_pending: 0,
+            pending_io: 0,
             terminal_waiters: 0,
             terminal_counts: [0; MAX_TASKS],
+            poll_waiters: 0,
+            terminal_pollers: 0,
+            poll_clock: || Err(ENOSYS),
         }
     }
 
@@ -133,9 +165,23 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
+    pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {
+        self.fs.set_clock(clock);
+        self
+    }
+
+    pub const fn with_poll_clock(mut self, clock: fn() -> Result<u64, u32>) -> Self {
+        self.poll_clock = clock;
+        self
+    }
+
     pub const fn with_archive(mut self, archive: &'a mut dyn ArchivePort) -> Self {
         self.fs.set_archive(archive);
         self
+    }
+
+    pub fn mount_graphics(&mut self, graphics: &'a mut dyn ArchivePort) {
+        self.fs.set_graphics(graphics);
     }
 
     /// Reply to an authenticated call or defer it until device input is ready.
@@ -146,8 +192,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         put: impl FnMut(u8),
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
+        self.fs.begin_request();
         let reply = self.dispatch_request(caller, request, put, get);
-        self.fs.close_released(self.files.take_closed_archive());
+        self.fs.close_released(self.files.take_closed_remote());
         reply
     }
 
@@ -170,7 +217,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // Creation may recycle an unnamed inode. Pending executable reads
         // and working directories hold references outside the fd table.
         let operation = request[0] & 0xffff;
-        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | OPENAT | SYMLINKAT)
+        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT | SYMLINKAT | SOCKET_BIND)
             || (operation == OPEN_CHUNK && self.processes[slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().fold(0, |pins, process| {
@@ -195,8 +242,36 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
-        match process.pipe.prepare(request, &mut process.descriptors, &mut self.files) {
-            PipeRequest::Io(io) => return process.pipe.submit(&mut self.files.pipes, io),
+        if request[0] == FILE_LOCK {
+            return self.begin_lock(slot, request[1] as usize, request[3] as usize);
+        }
+        if operation == POLL {
+            let select = request[0] & POLL_SELECT != 0;
+            return self.begin_poll(slot, request[1] as usize, select, put, || get(false));
+        }
+        let copy_input = self.copy_input;
+        let copy_output = self.copy_caller;
+        if request[0] == SOCKET_ACCEPT {
+            let args = (request[1], request[3] as usize);
+            let reply = Self::accept_socket(process, &mut self.files, args, copy_output);
+            if reply.is_none() {
+                process.socket_wait = Some(SocketWait::Accept(args.0, args.1));
+                self.pending_io |= 1 << slot;
+            }
+            return reply;
+        }
+        match process.pipe.prepare(request, &mut process.descriptors, &mut self.files, |bytes| {
+            copy_input(caller, bytes)
+        }) {
+            PipeRequest::Io(io) => {
+                let reply = process.pipe.submit(&mut self.files.pipes, io, self.scratch, |bytes| {
+                    copy_output(caller, bytes)
+                });
+                if reply.is_none() {
+                    self.pending_io |= 1 << slot;
+                }
+                return reply;
+            }
             PipeRequest::Reply(reply) => return Some(reply),
             PipeRequest::Other => (),
         }
@@ -236,6 +311,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             credentials: &mut process.credentials,
             pathname: &mut process.pathname,
             exec: &mut process.exec,
+            fifo_wait: &mut process.fifo_wait,
             process_pins,
             exec_caller: self.exec_caller,
             copy_caller: self.copy_caller,
@@ -246,7 +322,35 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal: &mut self.terminal,
             fs: &mut self.fs,
         };
-        Some(request_context.dispatch(caller, request, put, get))
+        if matches!(request[0], SOCKET_CONNECT | SOCKET_CONNECT_WAIT) {
+            let [operation, fd, _, size] = request;
+            let result = if operation == SOCKET_CONNECT {
+                request_context.connect_socket(caller, fd, size as usize, self.poll_clock)
+            } else {
+                request_context.descriptors.socket_index(fd).and_then(|index| {
+                    match request_context.files.connect_result(index) {
+                        Some(result) => result.map(|()| None),
+                        None => Ok(Some(index)),
+                    }
+                })
+            };
+            return match result {
+                Ok(Some(index)) => {
+                    process.socket_wait = Some(SocketWait::Connect(index));
+                    self.pending_io |= 1 << slot;
+                    None
+                }
+                Ok(None) => Some([0; 4]),
+                Err(errno) => Some([errno, 0, 0, 0]),
+            };
+        }
+        let reply = request_context.dispatch(caller, request, put, get);
+        if process.fifo_wait.is_some() {
+            self.pending_io |= 1 << slot;
+            None
+        } else {
+            Some(reply)
+        }
     }
 
     #[cfg(test)]
@@ -262,17 +366,25 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let process = &mut self.processes[slot];
             if process.pid == pid {
                 process.descriptors.close_all(&mut self.files);
+                if let Some(handle) = process.cwd.remote() {
+                    self.fs.release_cwd(handle);
+                }
                 process.cwd = WorkingDirectory::ROOT;
                 process.pathname = Pathname::new();
                 process.exec.reset();
                 process.pipe.reset();
+                process.socket_wait = None;
+                process.fifo_wait = None;
+                process.lock_wait = None;
+                self.pending_io &= !(1 << slot);
                 self.terminal_waiters &= !(1 << slot);
+                self.clear_poll(slot);
             }
         }
-        self.fs.close_released(self.files.take_closed_archive());
+        self.fs.close_released(self.files.take_closed_remote());
     }
 
-    /// Discard a blocked I/O operation before acknowledging the kernel event.
+    /// Detach a blocked IPC call before acknowledging the kernel event.
     pub fn cancel_io(&mut self, pid: u32) -> bool {
         let Some(slot) = task_slot(pid).filter(|&slot| self.processes[slot].pid == pid)
         else {
@@ -280,7 +392,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         };
         let terminal = self.terminal_waiters & (1 << slot) != 0;
         self.terminal_waiters &= !(1 << slot);
-        terminal || self.processes[slot].pipe.cancel()
+        self.pending_io &= !(1 << slot);
+        if let Some(wait) = self.processes[slot].fifo_wait.take() {
+            let _ = self.processes[slot].descriptors.close(wait.fd, &mut self.files);
+            return true;
+        }
+        terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
+            // POSIX connect keeps its attempt after the calling process receives EINTR.
+            || self.processes[slot].socket_wait.take().is_some()
+            || self.processes[slot].lock_wait.take().is_some()
     }
 
     #[inline]
@@ -289,6 +409,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     #[inline]
+    pub fn watches_terminal(&self) -> bool {
+        self.waits_for_terminal() || self.terminal_pollers != 0 || self.monitors_terminal_signals()
+    }
+
     pub fn monitors_terminal_signals(&self) -> bool {
         self.terminal.monitors_signals()
     }
@@ -347,7 +471,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let mut bytes = [0; INLINE];
         let output = &mut bytes[..count];
         let result = file.and_then(|file| match file {
-            OpenFile::Console(..) | OpenFile::Pipe(..) => Err(EBADF),
+            OpenFile::Console(..) | OpenFile::Pipe(..) | OpenFile::Socket(_) => Err(EBADF),
             OpenFile::Filesystem(index) => {
                 let description = self.files.file(index);
                 if !description.can_read() {
@@ -364,13 +488,66 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
     }
 
+    fn accept_socket(
+        process: &mut ProcessFiles, files: &mut OpenFiles, (fd, size): (u32, usize),
+        copy: fn(u32, &[u8]) -> Result<(), u32>,
+    ) -> Option<Message> {
+        let result = process.descriptors.accept(fd, files, |address| {
+            let count = size.min(address.len());
+            if count == 0 { Ok(()) } else { copy(process.pid, &address[..count]) }
+        })?;
+        match result {
+            Ok((fd, len)) => Some([0, fd, len, 0]),
+            Err(crate::EAGAIN) if process.socket_wait.is_some() => None,
+            Err(errno) => Some([errno, 0, 0, 0]),
+        }
+    }
+
+    pub fn io_deadline(&self) -> Option<u64> {
+        self.poll_deadline().into_iter().chain(self.files.connect_deadline()).min()
+    }
+
     pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {
+        self.files.advance_connects(self.poll_clock);
+        if self.pending_io == 0 {
+            return None;
+        }
+        let copy_output = self.copy_caller;
         for i in 0..MAX_TASKS {
             let slot = (self.next_pending + i) % MAX_TASKS;
+            if self.pending_io & (1 << slot) == 0 {
+                continue;
+            }
             let process = &mut self.processes[slot];
-            if let Some(reply) = process.pipe.resume(&mut self.files.pipes) {
+            let caller = process.pid;
+            let reply = match process.socket_wait {
+                Some(SocketWait::Accept(fd, size)) => {
+                    Self::accept_socket(process, &mut self.files, (fd, size), copy_output)
+                }
+                Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
+                    [result.err().unwrap_or(0), 0, 0, 0]
+                }),
+                None if process.lock_wait.is_some() => locks::resume(
+                    &mut self.files.locks, process.lock_wait.unwrap(), || copy_output(caller, &[0]),
+                ),
+                None => {
+                    if let Some(wait) = &process.fifo_wait {
+                        self.files.pipes.fifo_opened(wait.fifo, wait.before)
+                            .then_some([0, wait.fd, 0, 0])
+                    } else {
+                        process.pipe.resume(&mut self.files.pipes, self.scratch, |bytes| {
+                            copy_output(caller, bytes)
+                        })
+                    }
+                }
+            };
+            if let Some(reply) = reply {
+                process.socket_wait = None;
+                process.fifo_wait = None;
+                process.lock_wait = None;
+                self.pending_io &= !(1 << slot);
                 self.next_pending = (slot + 1) % MAX_TASKS;
-                return Some((process.pid, reply));
+                return Some((caller, reply));
             }
         }
         None
@@ -382,11 +559,17 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if slot == SERVER_SLOT || slot == parent || child <= self.processes[slot].pid {
             return Err(EINVAL);
         }
-        let descriptors = self.processes[parent].descriptors.inherited(&mut self.files);
+        let descriptors = self.processes[parent].descriptors.inherited(&mut self.files, child);
         let cwd = self.processes[parent].cwd;
+        if let Some(handle) = cwd.remote() {
+            self.fs.retain_cwd(handle);
+        }
         let credentials = self.processes[parent].credentials;
         let old = &mut self.processes[slot];
         old.descriptors.close_all(&mut self.files);
+        if let Some(handle) = old.cwd.remote() {
+            self.fs.release_cwd(handle);
+        }
         old.pid = child;
         old.descriptors = descriptors;
         old.cwd = cwd;
@@ -394,6 +577,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.pathname = Pathname::new();
         old.exec.reset();
         old.pipe.reset();
+        old.socket_wait = None;
+        old.fifo_wait = None;
+        old.lock_wait = None;
+        self.pending_io &= !(1 << slot);
+        self.clear_poll(slot);
         Ok(child)
     }
 }
@@ -406,6 +594,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     credentials: &'a mut Credentials,
     pathname: &'a mut Pathname,
     exec: &'a mut ExecTransfer,
+    fifo_wait: &'a mut Option<FifoOpenWait>,
     process_pins: u32,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
@@ -453,6 +642,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             GETEUID => Ok(self.credentials.user.effective),
             GETGID => Ok(self.credentials.group.real),
             GETEGID => Ok(self.credentials.group.effective),
+            STARTUP_IDS_MATCH if [header, fd, lo, hi] == [STARTUP_IDS_MATCH, 0, 0, 0] => {
+                Ok(u32::from(self.credentials.startup_ids_match()))
+            }
             GETGROUPS if header == GETGROUPS => self.getgroups(caller, hi as usize),
             SETGROUPS if header == SETGROUPS => self.setgroups(caller, hi as usize).map(|()| 0),
             op @ (SETUID | SETEUID) if header == op => {
@@ -462,22 +654,48 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.credentials.set_group(fd, op == SETEGID).map(|()| 0)
             }
             UMASK if header == UMASK => Ok(core::mem::replace(&mut self.credentials.mask, fd & 0o777)),
+            GETRLIMIT if [header, fd, lo, hi] == [GETRLIMIT, RLIMIT_NOFILE as u32, 0, 0] => {
+                let Rlimit { rlim_cur, rlim_max } = self.descriptors.open_limit();
+                return [0, rlim_cur, rlim_max, 0];
+            }
+            SETRLIMIT if header == SETRLIMIT && fd == RLIMIT_NOFILE as u32 => self.descriptors
+                .set_open_limit(Rlimit { rlim_cur: lo, rlim_max: hi }, self.credentials.privileged())
+                .map(|()| 0),
+            GETRLIMIT | SETRLIMIT => Err(EINVAL),
             CLOSE => self.descriptors.close(fd, self.files),
+            SOCKET if header == SOCKET => stream_flags(fd as i32, lo as i32, hi as i32)
+                .and_then(|flags| self.descriptors.socket(flags, self.files)),
+            SOCKET_BIND if header == SOCKET_BIND => self.bind_socket(caller, fd, hi as usize).map(|()| 0),
+            SOCKET_LISTEN if header == SOCKET_LISTEN => self.descriptors.listen(fd, lo as i32, self.files),
+            SOCKET_GETOPT if header == SOCKET_GETOPT => self.socket_option(fd, lo as i32, hi as i32),
+            SOCKET_NAME | SOCKET_PEER if header == (header & 0xffff) => {
+                self.socket_name(caller, fd, hi as usize, header == SOCKET_PEER)
+            }
+            SHUTDOWN if header == SHUTDOWN => self.descriptors.shutdown(fd, lo as i32, self.files),
             DUP => self.descriptors.dup(fd, self.files),
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
-            READ_BUFFER => self.read_buffer(caller, fd, hi as usize),
-            WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => self.write_buffer(caller, fd, hi as usize),
-            op @ (OPENAT | MKDIRAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT)
+            READ_BUFFER => self.read_buffer(caller, fd, hi as usize, false),
+            READ_VECTOR if header == READ_VECTOR => self.read_buffer(caller, fd, hi as usize, true),
+            PREAD_BUFFER if header == PREAD_BUFFER && fd as usize == PREAD_HEADER => {
+                self.pread_buffer(caller, hi as usize)
+            }
+            PWRITE_BUFFER if header == PWRITE_BUFFER => self.pwrite_buffer(caller, fd, hi as usize),
+            WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => {
+                self.write_buffer(caller, fd, hi as usize, false, &mut put)
+            }
+            WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, &mut put),
+            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT)
                 if header == op || op == FCHOWNAT =>
             {
                 self.operate_at(caller, header, fd as i32, hi as usize)
             }
+            FUTIMENS | UTIMENSAT => self.file_times(caller, header, fd, hi as usize).map(|()| 0),
             op @ (RENAME | LINK | RENAMEAT | LINKAT | SYMLINKAT) if header == op => {
                 self.mutate_paths(caller, op, fd as usize, hi as usize).map(|()| 0)
             }
-            GETDENTS => self.getdents(caller, fd, hi as usize, count as u32),
+            op @ (GETDENTS | GETDENTS_WIDE) => self.getdents(caller, fd, hi as usize, count as u32, op == GETDENTS),
             OPEN_BEGIN => {
                 self.exec.reset();
                 self.pathname.begin(OPEN_CHUNK, count, fd, lo)
@@ -520,10 +738,17 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 metadata.and_then(|value| (self.copy_caller)(caller, value.bytes())).map(|()| 0)
             }
             STAT_FETCH | FSTAT | FSTATAT_FETCH => Err(EINVAL),
+            op @ (STATVFS_FETCH | FSTATVFS) if header == op && hi as usize == crate::statvfs::BYTES => {
+                self.statvfs(op, fd)
+                    .and_then(|value| (self.copy_caller)(caller, value.bytes()))
+                    .map(|()| 0)
+            }
+            STATVFS_FETCH | FSTATVFS => Err(EINVAL),
             READLINKAT_FETCH if header == READLINKAT_FETCH => {
                 self.readlink_at(caller, fd as i32, hi as usize)
             }
             GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
+            REALPATH if header == REALPATH => self.realpath(caller, fd as usize, hi as usize),
             FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
             FCHMOD if header == FCHMOD => self.fchmod(fd, lo).map(|()| 0),
             FCHOWN if header == FCHOWN => self.fchown(fd, lo, hi).map(|()| 0),
@@ -531,6 +756,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let length = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 self.ftruncate(fd, length).map(|()| 0)
             }
+            FSYNC if header == FSYNC && lo <= 1 && hi == 0 => self.fsync(fd, lo != 0).map(|()| 0),
             LSEEK => {
                 let offset = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 return match self.seek(fd, offset, count as u32) {
@@ -590,14 +816,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if op == OPEN_CHUNK {
             let flags = self.pathname.flags;
             let mode = self.pathname.mode;
-            return self.descriptors.open(flags, self.files, |files| {
+            let opened = self.descriptors.open(flags, self.files, |files| {
                 let found = self.pathname.take(
                     &self.cwd.relative(), self.fs, self.credentials, FinalLink::for_open(flags),
                 )?;
                 self.fs.open(found, self.credentials, flags, mode, || {
                     files.tmp_pins() | self.process_pins
                 })
-            });
+            })?;
+            *self.fifo_wait = opened.waiting;
+            return Ok(opened.fd);
         }
         if op == MKDIR_PATH {
             let mode = self.pathname.mode;
@@ -621,7 +849,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     return Err(ENOTDIR);
                 }
                 self.fs.require_access(self.credentials.effective(), file, EXECUTE)?;
-                *self.cwd = WorkingDirectory::at(file, found.path);
+                let cwd = if self.fs.live_directory(file) {
+                    WorkingDirectory::Remote(self.fs.open_cwd(file, found.path.member())?)
+                } else {
+                    WorkingDirectory::at(file, found.path)
+                };
+                self.replace_cwd(cwd);
                 Ok(0)
             }
             UNLINK_PATH | RMDIR_PATH => self.fs.remove(found, self.credentials, op == RMDIR_PATH).map(|()| 0),
@@ -639,7 +872,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(crate::EACCES);
         }
         let args = self.exec.buffer(size)?;
-        (self.copy_input)(caller, args)?;
+        for chunk in args.chunks_mut(dcpu32_os_abi::IO_BUFFER_MAX) {
+            (self.copy_input)(caller, chunk)?;
+        }
         let identity = ExecTransfer::prepare_image(
             file, None, args, self.fs, self.credentials, self.scratch,
             |elf, args| (self.exec_caller)(caller, elf, args),
@@ -661,7 +896,17 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             _ => return Err(EINVAL),
         };
         let file = self.take_at(dirfd, final_link)?.existing()?;
-        Ok(self.fs.stat(file))
+        self.fs.stat(file)
+    }
+
+    fn statvfs(&mut self, operation: u32, fd: u32) -> Result<crate::statvfs::StatVfs, u32> {
+        if operation == STATVFS_FETCH {
+            let found = self.take_at(AT_FDCWD, FinalLink::Follow)?;
+            self.fs.statvfs(found.existing()?, Some(found.path.member()))
+        } else {
+            let node = self.filesystem_node(fd)?;
+            self.fs.statvfs(node, None)
+        }
     }
 
     fn readlink_at(&mut self, caller: u32, dirfd: i32, capacity: usize) -> Result<u32, u32> {
@@ -712,16 +957,25 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         match op {
             OPENAT => {
                 pathname::validate_open_flags(first)?;
-                self.descriptors.open(first, self.files, |files| {
+                let opened = self.descriptors.open(first, self.files, |files| {
                     let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::for_open(first))?;
                     self.fs.open(found, self.credentials, first, second, || {
                         files.tmp_pins() | self.process_pins
                     })
-                })
+                })?;
+                *self.fifo_wait = opened.waiting;
+                Ok(opened.fd)
             }
             MKDIRAT => {
                 let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
                 self.fs.mkdir(found, self.credentials, first, || {
+                    self.files.tmp_pins() | self.process_pins
+                })?;
+                Ok(0)
+            }
+            MKFIFOAT => {
+                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
+                self.fs.mkfifo(found, self.credentials, first, || {
                     self.files.tmp_pins() | self.process_pins
                 })?;
                 Ok(0)
@@ -736,24 +990,61 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             CHMODAT if second & !AT_SYMLINK_NOFOLLOW == 0 => {
                 let policy = if second == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
-                let node = pathname::lookup(self.fs, &base, subject, path, policy)?.existing()?;
+                let found = pathname::lookup(self.fs, &base, subject, path, policy)?;
+                let node = found.existing()?;
                 if self.fs.is_symlink(node) {
                     return Err(crate::ENOTSUP);
                 }
-                self.fs.chmod(node, self.credentials, first).map(|()| 0)
+                self.fs.chmod(node, Some(found.path.member()), self.credentials, first).map(|()| 0)
             }
             FCHOWNAT if (header >> 16) & !AT_SYMLINK_NOFOLLOW == 0 => {
                 let policy = if header == op { FinalLink::Follow } else { FinalLink::NoFollow };
-                let node = pathname::lookup(self.fs, &base, subject, path, policy)?.existing()?;
-                self.fs.chown(node, self.credentials, first, second).map(|()| 0)
+                let found = pathname::lookup(self.fs, &base, subject, path, policy)?;
+                self.fs.chown(found.existing()?, Some(found.path.member()), self.credentials, first, second)
+                    .map(|()| 0)
             }
             FACCESSAT if first & !(R_OK | W_OK | X_OK) == 0 && second & !AT_EACCESS == 0 => {
                 let subject = if second == 0 { self.credentials.real() } else { subject };
-                let node = pathname::lookup(self.fs, &base, subject, path, FinalLink::Follow)?.existing()?;
-                self.fs.probe_access(subject, node, first).map(|()| 0)
+                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Follow)?;
+                self.fs.probe_access(subject, found.existing()?, found.path.member(), first).map(|()| 0)
             }
             _ => Err(EINVAL),
         }
+    }
+
+    fn file_times(&mut self, caller: u32, header: u32, fd: u32, length: usize) -> Result<(), u32> {
+        let op = header & 0xffff;
+        let flags = header >> 16;
+        if length < TIMES_HEADER || flags & !AT_SYMLINK_NOFOLLOW != 0
+            || (op == FUTIMENS && (length != TIMES_HEADER || flags != 0))
+        {
+            return Err(EINVAL);
+        }
+        let mut message = [0; TIMES_HEADER + PATH_MAX - 1];
+        let input = message.get_mut(..length).ok_or(ENAMETOOLONG)?;
+        (self.copy_input)(caller, input)?;
+        let (times, path) = input.split_at(TIMES_HEADER);
+        let mut updates = [TimeUpdate::Omit; 2];
+        for (update, wire) in updates.iter_mut().zip(times.chunks_exact(12)) {
+            let seconds = i64::from_le_bytes(wire[..8].try_into().unwrap());
+            let nanoseconds = i32::from_le_bytes(wire[8..].try_into().unwrap());
+            *update = TimeUpdate::from_timespec(Timespec::new(seconds, nanoseconds))?;
+        }
+        let (node, path) = if op == FUTIMENS {
+            (self.filesystem_node(fd)?, None)
+        } else {
+            if path.is_empty() {
+                return Err(ENOENT);
+            }
+            if path.contains(&0) {
+                return Err(EINVAL);
+            }
+            let base = self.path_base(fd as i32, path.starts_with(b"/"))?;
+            let policy = if flags == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
+            let found = pathname::lookup(self.fs, &base, self.credentials.effective(), path, policy)?;
+            (found.existing()?, Some(found.path))
+        };
+        self.fs.set_times(node, path.as_ref().map(AbsolutePath::member), self.credentials, updates)
     }
 
     fn mutate_paths(&mut self, caller: u32, op: u32, first: usize, total: usize) -> Result<(), u32> {
@@ -820,7 +1111,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if rename {
             self.fs.rename(source, target, self.credentials)
         } else {
-            self.fs.link(source_node, target, self.credentials)
+            self.fs.link(source, target, self.credentials)
         }
     }
 
@@ -834,8 +1125,22 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if !file.can_write() {
             return Err(EBADF);
         }
+        if file.fifo.is_some() {
+            return Err(EINVAL);
+        }
         let length = u64::try_from(length).map_err(|_| EINVAL)?;
         self.fs.resize(file.node, length)
+    }
+
+    fn fsync(&mut self, fd: u32, data_only: bool) -> Result<(), u32> {
+        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+            return Err(EINVAL);
+        };
+        let file = self.files.file(index);
+        if file.fifo.is_some() {
+            return Err(EINVAL);
+        }
+        self.fs.sync(file.node, data_only)
     }
 
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {
@@ -843,8 +1148,18 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if !base.search_authorized {
             self.fs.require_access(self.credentials.effective(), base.directory.node(), EXECUTE)?;
         }
-        *self.cwd = base.directory;
+        if let Some(handle) = base.directory.remote() {
+            self.fs.retain_cwd(handle);
+        }
+        self.replace_cwd(base.directory);
         Ok(())
+    }
+
+    fn replace_cwd(&mut self, cwd: WorkingDirectory) {
+        if let Some(handle) = self.cwd.remote() {
+            self.fs.release_cwd(handle);
+        }
+        *self.cwd = cwd;
     }
 
     fn path_base(&mut self, dirfd: i32, absolute: bool) -> Result<SearchBase, u32> {
@@ -867,8 +1182,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let directory = match file {
             Node::Tmp(node) => WorkingDirectory::Temporary(node),
+            Node::Remote(..) if self.fs.live_directory(file) => WorkingDirectory::Remote(file),
             Node::Archive(_) | Node::Remote(..) => {
-                let mut member = [0; MEMBER_PATH_MAX];
+                let mut member = [0; ABSOLUTE_MEMBER_MAX];
                 let path = self.fs.directory_path(file, &mut member)?;
                 WorkingDirectory::at(file, AbsolutePath::from_member(path))
             }
@@ -878,12 +1194,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn fchmod(&mut self, fd: u32, mode: u32) -> Result<(), u32> {
         let node = self.filesystem_node(fd)?;
-        self.fs.chmod(node, self.credentials, mode)
+        self.fs.chmod(node, None, self.credentials, mode)
     }
 
     fn fchown(&mut self, fd: u32, uid: u32, gid: u32) -> Result<(), u32> {
         let node = self.filesystem_node(fd)?;
-        self.fs.chown(node, self.credentials, uid, gid)
+        self.fs.chown(node, None, self.credentials, uid, gid)
     }
 
     fn filesystem_node(&mut self, fd: u32) -> Result<Node, u32> {
@@ -928,6 +1244,31 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.credentials.set_groups(&groups[..size / 4])
     }
 
+    fn realpath(&mut self, caller: u32, length: usize, capacity: usize) -> Result<u32, u32> {
+        if length == 0 {
+            return Err(ENOENT);
+        }
+        let mut input = [0; PATH_MAX - 1];
+        let path = input.get_mut(..length).ok_or(ENAMETOOLONG)?;
+        if !(length..=PATH_MAX).contains(&capacity) {
+            return Err(EINVAL);
+        }
+        (self.copy_input)(caller, path)?;
+        if path.contains(&0) {
+            return Err(EINVAL);
+        }
+        let found = pathname::lookup(
+            self.fs, &self.cwd.relative(), self.credentials.effective(), path, FinalLink::Follow,
+        )?;
+        found.existing()?;
+        let canonical = found.path.c_string();
+        if canonical.len() > capacity {
+            return Err(ERANGE);
+        }
+        (self.copy_caller)(caller, canonical)?;
+        Ok(canonical.len() as u32)
+    }
+
     fn getcwd(&mut self, caller: u32, size: usize) -> Result<u32, u32> {
         if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
             return Err(EINVAL);
@@ -941,10 +1282,78 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(bytes.len() as u32)
     }
 
+    fn bind_socket(&mut self, caller: u32, fd: u32, size: usize) -> Result<(), u32> {
+        let index = self.descriptors.socket_index(fd)?;
+        if self.files.connecting(index) {
+            return Err(EINVAL);
+        }
+        let socket = self.files.socket(index);
+        if socket.binding.is_some() || socket.queues.is_some() {
+            return Err(EINVAL);
+        }
+        let address = self.socket_address(caller, size)?;
+        let path = address.path().ok_or(EINVAL)?;
+        let found = pathname::lookup(
+            self.fs, &self.cwd.relative(), self.credentials.effective(), path, FinalLink::Entry,
+        )?;
+        let inode = self.fs.bind_socket(found, self.credentials, || {
+            self.files.tmp_pins() | self.process_pins
+        })?;
+        self.files.socket(index).binding = Some((inode, address));
+        Ok(())
+    }
+
+    fn socket_address(&self, caller: u32, size: usize) -> Result<UnixAddress, u32> {
+        let mut address = [0; ADDRESS_BYTES];
+        let bytes = address.get_mut(..size).filter(|bytes| bytes.len() > 2).ok_or(EINVAL)?;
+        (self.copy_input)(caller, bytes)?;
+        UnixAddress::decode(bytes)
+    }
+
+    fn connect_socket(
+        &mut self, caller: u32, fd: u32, size: usize, clock: fn() -> Result<u64, u32>,
+    ) -> Result<Option<usize>, u32> {
+        let index = self.descriptors.socket_index(fd)?;
+        self.files.check_connect(index)?;
+        let address = self.socket_address(caller, size)?;
+        let found = pathname::lookup(
+            self.fs, &self.cwd.relative(), self.credentials.effective(),
+            address.path().ok_or(EINVAL)?, FinalLink::Follow,
+        )?;
+        let inode = self.fs.connect_socket(found, self.credentials)?;
+        self.files.start_connect(index, inode, clock).map(|wait| wait.then_some(index))
+    }
+
+    fn socket_option(&mut self, fd: u32, level: i32, option: i32) -> Result<u32, u32> {
+        let index = self.descriptors.socket_index(fd)?;
+        if (level, option) != (SOL_SOCKET, SO_ERROR) {
+            return Err(crate::ENOPROTOOPT);
+        }
+        Ok(self.files.socket(index).take_error())
+    }
+
+    fn socket_name(&mut self, caller: u32, fd: u32, size: usize, peer: bool) -> Result<u32, u32> {
+        let index = self.descriptors.socket_index(fd)?;
+        let socket = self.files.socket(index);
+        let address = if peer {
+            socket.queues.ok_or(crate::ENOTCONN)?;
+            socket.peer
+        } else {
+            socket.address()
+        };
+        let bytes = address.bytes();
+        let count = bytes.len().min(size);
+        if count != 0 {
+            (self.copy_caller)(caller, &bytes[..count])?;
+        }
+        Ok(bytes.len() as u32)
+    }
+
     fn fstat(&mut self, fd: u32) -> Result<Stat, u32> {
         Ok(match self.descriptors.get(fd)? {
-            OpenFile::Filesystem(index) => self.fs.stat(self.files.file(index).node),
+            OpenFile::Filesystem(index) => self.fs.stat(self.files.file(index).node)?,
             OpenFile::Pipe(index, _) => Stat::device(3, index as u64 + 1, S_IFIFO | 0o600),
+            OpenFile::Socket(index) => Stat::device(5, index as u64 + 1, S_IFSOCK | 0o600),
             OpenFile::Console(..) => {
                 let mut tty = Stat::device(2, 1, S_IFCHR | 0o600);
                 tty.st_rdev = 1;
@@ -953,42 +1362,172 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         })
     }
 
-    fn read_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
+    fn positioned_file(&mut self, fd: u32, writing: bool) -> Result<FileDescription, u32> {
+        match self.descriptors.get(fd)? {
+            OpenFile::Filesystem(index) => {
+                let file = *self.files.file(index);
+                if file.node.is_graphics() && !file.node.is_directory() {
+                    return Err(ESPIPE);
+                }
+                let allowed = if writing { file.can_write() } else { file.can_read() };
+                if !allowed {
+                    return Err(EBADF);
+                }
+                if file.fifo.is_some() {
+                    return Err(ESPIPE);
+                }
+                Ok(file)
+            }
+            OpenFile::Console(_, end) | OpenFile::Pipe(_, end) => {
+                if (end == End::Write) == writing { Err(ESPIPE) } else { Err(EBADF) }
+            }
+            OpenFile::Socket(_) => Err(ESPIPE),
+        }
+    }
+
+    fn pread_buffer(&mut self, caller: u32, capacity: usize) -> Result<u32, u32> {
+        if !(PREAD_HEADER..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&capacity) {
+            return Err(EINVAL);
+        }
+        let mut request = [0; PREAD_HEADER];
+        (self.copy_input)(caller, &mut request)?;
+        let fd = u32::from_le_bytes(request[..4].try_into().unwrap());
+        let size = u32::from_le_bytes(request[4..8].try_into().unwrap()) as usize;
+        let offset = i64::from_le_bytes(request[8..].try_into().unwrap());
+        if offset < 0 || size > capacity {
+            return Err(EINVAL);
+        }
+        let file = self.positioned_file(fd, false)?;
+        let data = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
+        let count = self.fs.read(file.node, offset as u64, data)?;
+        if count != 0 {
+            (self.copy_caller)(caller, &data[..count])?;
+        }
+        Ok(count as u32)
+    }
+
+    fn pwrite_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
+        if !(PWRITE_HEADER..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
+            return Err(EINVAL);
+        }
+        let file = self.positioned_file(fd, true)?;
+        let data = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
+        (self.copy_input)(caller, data)?;
+        let offset = i64::from_le_bytes(data[..PWRITE_HEADER].try_into().unwrap());
+        if offset < 0 {
+            return Err(EINVAL);
+        }
+        let (count, _) = self.fs.write(
+            file.node, offset as u64, file.flags & !O_APPEND, &data[PWRITE_HEADER..],
+        )?;
+        self.fs.finish_write(file.node, file.flags, count)?;
+        Ok(count as u32)
+    }
+
+    fn read_buffer(&mut self, caller: u32, fd: u32, size: usize, vector: bool) -> Result<u32, u32> {
         let index = match self.descriptors.get(fd)? {
             OpenFile::Filesystem(index) => index,
             OpenFile::Console(_, End::Read) | OpenFile::Pipe(_, End::Read) => return Err(crate::ENOTSUP),
             _ => return Err(EBADF),
         };
-        if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
-            return Err(EINVAL);
-        }
-        let buffer = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
         let description = self.files.file(index);
         if !description.can_read() {
             return Err(EBADF);
         }
-        let count = self.fs.read(description.node, description.offset, buffer)?;
-        if count != 0 {
-            (self.copy_caller)(caller, &buffer[..count])?;
-            description.offset += count as u64;
-        }
-        Ok(count as u32)
-    }
-
-    fn write_buffer(&mut self, caller: u32, fd: u32, size: usize) -> Result<u32, u32> {
-        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+        if description.fifo.is_some() {
             return Err(crate::ENOTSUP);
-        };
-        let description = self.files.file(index);
-        if !description.can_write() {
-            return Err(EBADF);
         }
-        if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
+        let capacity = dcpu32_os_abi::IO_BUFFER_MAX;
+        if (!vector && !(1..=capacity).contains(&size)) || size > i32::MAX as usize {
             return Err(EINVAL);
         }
-        let buffer = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
-        (self.copy_input)(caller, buffer)?;
-        Self::write_file(self.fs, description, buffer)
+        let mut done = 0;
+        while done < size {
+            let chunk = (size - done).min(capacity);
+            let buffer = self.scratch.get_mut(..chunk).ok_or(ENOSYS)?;
+            let result = self.fs.read(description.node, description.offset, buffer).and_then(|count| {
+                if count != 0 {
+                    (self.copy_caller)(caller, &buffer[..count])?;
+                }
+                Ok(count)
+            });
+            match result {
+                Ok(count) => {
+                    description.offset += count as u64;
+                    done += count;
+                    if count < chunk {
+                        break;
+                    }
+                }
+                Err(_) if done != 0 => break,
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok(done as u32)
+    }
+
+    fn write_buffer(
+        &mut self, caller: u32, fd: u32, size: usize, vector: bool, put: &mut impl FnMut(u8),
+    ) -> Result<u32, u32> {
+        let descriptor = self.descriptors.get(fd)?;
+        let capacity = dcpu32_os_abi::IO_BUFFER_MAX;
+        if (!vector && !(1..=capacity).contains(&size)) || size > i32::MAX as usize {
+            return Err(EINVAL);
+        }
+        let result = match descriptor {
+            OpenFile::Filesystem(index) => {
+                let file = *self.files.file(index);
+                if !file.can_write() {
+                    return Err(EBADF);
+                }
+                if file.fifo.is_some() {
+                    return Err(crate::ENOTSUP);
+                }
+                Some((index, file))
+            }
+            OpenFile::Console(_, End::Write) if vector => {
+                if size != 0 && self.terminal.attrs.c_lflag & TOSTOP != 0 {
+                    (self.terminal_access)(caller, SIGTTOU)?;
+                }
+                None
+            }
+            _ if vector => return Err(EBADF),
+            _ => return Err(crate::ENOTSUP),
+        };
+        let mut offset = result.map_or(0, |(_, file)| file.offset);
+        let mut done = 0;
+        while done < size {
+            let chunk = (size - done).min(capacity);
+            let buffer = self.scratch.get_mut(..chunk).ok_or(ENOSYS)?;
+            let count = (self.copy_input)(caller, buffer).and_then(|()| {
+                if let Some((_, file)) = result {
+                    let (count, next) = self.fs.write(file.node, offset, file.flags, buffer)?;
+                    offset = next;
+                    Ok(count as u32)
+                } else {
+                    for &byte in buffer.iter() {
+                        put(byte);
+                    }
+                    Ok(chunk as u32)
+                }
+            });
+            match count {
+                Ok(count) => {
+                    let count = count as usize;
+                    done += count;
+                    if count < chunk {
+                        break;
+                    }
+                }
+                Err(_) if done != 0 => break,
+                Err(errno) => return Err(errno),
+            }
+        }
+        if let Some((index, file)) = result {
+            self.fs.finish_write(file.node, file.flags, done)?;
+            self.files.file(index).offset = offset;
+        }
+        Ok(done as u32)
     }
 
     fn write_file(fs: &mut FileSystem<'_, D>, description: &mut FileDescription, bytes: &[u8]) -> Result<u32, u32> {
@@ -996,11 +1535,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EBADF);
         }
         let (count, next) = fs.write(description.node, description.offset, description.flags, bytes)?;
+        fs.finish_write(description.node, description.flags, count)?;
         description.offset = next;
         Ok(count as u32)
     }
 
-    fn getdents(&mut self, caller: u32, fd: u32, size: usize, flags: u32) -> Result<u32, u32> {
+    fn getdents(&mut self, caller: u32, fd: u32, size: usize, flags: u32, legacy: bool) -> Result<u32, u32> {
         let index = match self.descriptors.get(fd)? {
             OpenFile::Filesystem(index) => index,
             OpenFile::Console(_, End::Write) | OpenFile::Pipe(_, End::Write) => return Err(EBADF),
@@ -1013,11 +1553,28 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if !description.can_read() {
             return Err(EBADF);
         }
-        if flags & !DT_FORCE_TYPE != 0 || !(DIRENT_BYTES..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
+        let entry_size = if legacy { LEGACY_DIRENT_BYTES } else { DIRENT_BYTES };
+        if flags & !DT_FORCE_TYPE != 0 || !(entry_size..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
             return Err(EINVAL);
         }
         let buffer = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
-        let (count, next) = self.fs.read_dir(description.node, description.offset, buffer)?;
+        let (count, next) = if legacy {
+            // Read one entry so EOVERFLOW can leave the offending name pending.
+            let mut entry = [0; DIRENT_BYTES];
+            let (count, next) = self.fs.read_dir(description.node, description.offset, &mut entry)?;
+            if count == 0 {
+                (0, next)
+            } else {
+                if !entry[16..LEGACY_DIRENT_BYTES].contains(&0) {
+                    return Err(EOVERFLOW);
+                }
+                buffer[..LEGACY_DIRENT_BYTES].copy_from_slice(&entry[..LEGACY_DIRENT_BYTES]);
+                buffer[8..10].copy_from_slice(&(LEGACY_DIRENT_BYTES as u16).to_le_bytes());
+                (LEGACY_DIRENT_BYTES, next)
+            }
+        } else {
+            self.fs.read_dir(description.node, description.offset, buffer)?
+        };
         if count != 0 {
             (self.copy_caller)(caller, &buffer[..count])?;
         }
@@ -1030,13 +1587,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(ESPIPE);
         };
         let file = self.files.file(index);
+        if file.fifo.is_some() || (file.node.is_graphics() && !file.node.is_directory()) {
+            return Err(ESPIPE);
+        }
         if file.node.is_directory() && !(whence == SEEK_SET || (whence == SEEK_CUR && offset == 0)) {
             return Err(EINVAL);
         }
         let base = match whence {
             SEEK_SET => 0,
             SEEK_CUR => file.offset,
-            SEEK_END => self.fs.stat(file.node).st_size as u64,
+            SEEK_END => self.fs.stat(file.node)?.st_size as u64,
             _ => return Err(EINVAL),
         };
         let base = i64::try_from(base).map_err(|_| EOVERFLOW)?;
@@ -1050,7 +1610,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn check_terminal(&self, fd: u32) -> Result<(), u32> {
         match self.descriptors.get(fd)? {
-            OpenFile::Filesystem(_) | OpenFile::Pipe(..) => Err(ENOTTY),
+            OpenFile::Filesystem(_) | OpenFile::Pipe(..) | OpenFile::Socket(_) => Err(ENOTTY),
             _ => Ok(()),
         }
     }
@@ -1087,6 +1647,32 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn realpath_checks_exchange_lengths_and_rejects_nul_in_the_request() {
+        let mut server = Server::new()
+            .with_input_copy(|_, input| {
+                match input.len() {
+                    1 => input.copy_from_slice(b"/"),
+                    2 => input.copy_from_slice(b"/\0"),
+                    _ => panic!("unexpected request length"),
+                }
+                Ok(())
+            })
+            .with_buffer_copy(|_, output| {
+                assert_eq!(output, b"/\0");
+                Ok(())
+            });
+        let mut request = |length, capacity| {
+            server.dispatch(1, [REALPATH, length, 0, capacity], |_| panic!(), |_| panic!())
+        };
+        assert_eq!(request(0, 2), [ENOENT, 0, 0, 0]);
+        assert_eq!(request(2, 1), [EINVAL, 0, 0, 0]);
+        assert_eq!(request(PATH_MAX as u32, PATH_MAX as u32), [ENAMETOOLONG, 0, 0, 0]);
+        assert_eq!(request(2, 2), [EINVAL, 0, 0, 0]);
+        assert_eq!(request(1, 1), [ERANGE, 0, 0, 0]);
+        assert_eq!(request(1, 2), [0, 2, 0, 0]);
+    }
 
     #[test]
     fn nonblocking_terminal_preserves_an_incomplete_canonical_line() {

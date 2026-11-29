@@ -3,7 +3,79 @@
 .globl _start
 .type _start,@function
 _start:
-    ADDI SP, SP, -464
+    ADDI SP, SP, -976
+    LI A, 1 ; CLOCK_MONOTONIC
+    SET B, ZERO
+    CALL clock_getres
+    BNE A, ZERO, fail
+    LI A, 1
+    ADDI B, SP, 80
+    CALL clock_getres
+    BNE A, ZERO, fail
+    LDW A, [SP+80]
+    BNE A, ZERO, fail
+    LDW A, [SP+84]
+    BNE A, ZERO, fail
+    LDW A, [SP+88]
+    LI B, 1000
+    BNE A, B, fail
+    LI A, 1
+    ADDI B, SP, 80
+    CALL clock_gettime
+    BNE A, ZERO, fail
+    STW ZERO, [SP+80]
+    STW ZERO, [SP+84]
+    STW ZERO, [SP+88]
+    ADDI A, SP, 80
+    SET B, ZERO
+    CALL nanosleep
+    BNE A, ZERO, fail
+    LI A, 1
+    LI B, 1 ; TIMER_ABSTIME
+    ADDI C, SP, 80
+    SET X, ZERO
+    CALL clock_nanosleep
+    BNE A, ZERO, fail
+    CALL __dcpu_errno_location
+    LI B, 6
+    STW B, [A]
+    LI A, 1
+    LI B, 2 ; invalid flags
+    ADDI C, SP, 80
+    SET X, ZERO
+    CALL clock_nanosleep
+    LI B, 22 ; EINVAL
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 6
+    BNE A, B, fail
+    LI A, 0 ; CLOCK_REALTIME
+    ADDI B, SP, 80
+    CALL clock_gettime
+    BNE A, ZERO, fail
+    LDW A, [SP+80]
+    BNE A, ZERO, fail
+    LI A, 234
+    STW A, [SP+80]
+    STW ZERO, [SP+84]
+    LI A, 999
+    STW A, [SP+88]
+    SET A, ZERO
+    ADDI B, SP, 80
+    CALL clock_settime
+    BNE A, ZERO, fail
+    SET A, ZERO
+    ADDI B, SP, 80
+    CALL clock_gettime
+    BNE A, ZERO, fail
+    LDW A, [SP+80]
+    LI B, 234
+    BNE A, B, fail
+    LDW A, [SP+84]
+    BNE A, ZERO, fail
+    LDW A, [SP+88]
+    BNE A, ZERO, fail
     CALL getpid
     LI B, 1
     BNE A, B, fail
@@ -24,10 +96,168 @@ _start:
     CALL setsid
     LI B, -1
     BNE A, B, fail
+    LI A, 5
+    CALL alarm
+    BNE A, ZERO, fail
+    SET A, ZERO
+    CALL alarm
+    LI B, 5
+    BNE A, B, fail
+    LI A, 1 ; stdout
+    STW A, [SP+32]
+    LI A, 0xCAFE0004 ; revents sentinel and POLLOUT request
+    STW A, [SP+36]
+    ADDI A, SP, 32
+    LI B, 1
+    SET C, ZERO
+    CALL poll
+    LI B, 1
+    BNE A, B, fail
+    LDW A, [SP+36]
+    LI B, 0x00040004
+    BNE A, B, fail
+    STW ZERO, [SP+40] ; timespec seconds, nanoseconds and padding
+    STW ZERO, [SP+44]
+    STW ZERO, [SP+48]
+    STW ZERO, [SP+52]
+    LI A, 512
+    STW A, [SP+56] ; temporary blocked SIGUSR1
+    ADDI A, SP, 32
+    LI B, 1
+    ADDI C, SP, 40
+    ADDI X, SP, 56
+    CALL ppoll
+    LI B, 1
+    BNE A, B, fail
+    LDW A, [SP+36]
+    LI B, 0x00040004
+    BNE A, B, fail
+    LI A, 2
+    STW A, [SP+32] ; stdout bit
+    SET B, ZERO
+    ADDI C, SP, 32
+    SET X, ZERO
+    ADDI Y, SP, 40 ; existing zeroed timeval
+    STW Y, [SP+16]
+    CALL select
+    LI B, 1
+    BNE A, B, fail
+    LDW A, [SP+32]
+    LI B, 2
+    BNE A, B, fail
+    LI A, 2
+    SET B, ZERO
+    ADDI C, SP, 32
+    SET X, ZERO
+    ADDI Y, SP, 40 ; zeroed timespec
+    STW Y, [SP+16]
+    ADDI Y, SP, 56 ; temporary mask
+    STW Y, [SP+20]
+    CALL pselect
+    LI B, 1
+    BNE A, B, fail
+    LDW A, [SP+32]
+    LI B, 2
+    BNE A, B, fail
+    LI A, 1 ; AF_UNIX
+    LI B, 0x80001 ; SOCK_STREAM | SOCK_CLOEXEC
+    SET C, ZERO
+    ADDI X, SP, 48
+    CALL socketpair
+    BNE A, ZERO, fail
+    LI A, 0x00434241
+    STW A, [SP+40]
+    LDW A, [SP+48]
+    ADDI B, SP, 40
+    LI C, 3
+    LI X, 0x4000 ; MSG_NOSIGNAL
+    CALL send
+    LI B, 3
+    BNE A, B, fail
+    STW ZERO, [SP+40]
+    LDW A, [SP+52]
+    ADDI B, SP, 40
+    LI C, 3
+    LI X, 2 ; MSG_PEEK
+    CALL recv
+    LI B, 3
+    BNE A, B, fail
+    LDW A, [SP+40]
+    LI B, 0x00434241
+    BNE A, B, fail
+    LDW A, [SP+48]
+    LI B, 1 ; SHUT_WR
+    CALL shutdown
+    BNE A, ZERO, fail
+    LDW A, [SP+48]
+    CALL close
+    BNE A, ZERO, fail
+    LDW A, [SP+52]
+    CALL close
+    BNE A, ZERO, fail
+    LI A, 512 ; signal mask containing SIGUSR1
+    STW A, [SP+32]
+    STW ZERO, [SP+36]
+    LI A, 2 ; SIG_SETMASK
+    ADDI B, SP, 32
+    SET C, ZERO
+    CALL sigprocmask
+    BNE A, ZERO, fail
+    LI A, 10
+    LA B, wake_signal
+    CALL signal
+    BNE A, ZERO, fail
+    LI A, 10
+    CALL raise
+    BNE A, ZERO, fail
+    ADDI A, SP, 36
+    CALL sigsuspend
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 4 ; EINTR
+    BNE A, B, fail
+    LI A, 2
+    SET B, ZERO
+    ADDI C, SP, 40
+    CALL sigprocmask
+    BNE A, ZERO, fail
+    LDW A, [SP+40]
+    LI B, 512
+    BNE A, B, fail
+    LI A, 10
+    CALL raise
+    BNE A, ZERO, fail
+    ADDI A, SP, 32
+    ADDI B, SP, 40
+    CALL sigwait
+    BNE A, ZERO, fail
+    LDW A, [SP+40]
+    LI B, 10
+    BNE A, B, fail
+    LI A, 2
+    ADDI B, SP, 36
+    SET C, ZERO
+    CALL sigprocmask
+    BNE A, ZERO, fail
+    ADDI A, SP, 32
+    ADDI B, SP, 40
+    CALL sigwait
+    LI B, 22 ; EINVAL is the return value
+    BNE A, B, fail
+    LDW A, [SP+40]
+    LI B, 10 ; Error leaves the result intact
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 4 ; errno remains EINTR from sigsuspend
+    BNE A, B, fail
     LI A, 10 ; SIGUSR1
     LI B, 1 ; SIG_IGN
     CALL signal
-    BNE A, ZERO, fail
+    LA B, wake_signal
+    BNE A, B, fail
     LI A, 10
     CALL raise
     BNE A, ZERO, fail
@@ -176,6 +406,48 @@ _start:
     LDW C, [A]
     LI B, 9
     BNE C, B, fail
+
+    ; The pointer vectors for arguments 5 and 6 occupy stack slots 4 and 5.
+    ADDI A, SP, 64
+    CALL posix_spawnattr_init
+    BNE A, ZERO, fail
+    ADDI Y, SP, 24
+    STW Y, [SP+16]
+    ADDI Y, SP, 32
+    STW Y, [SP+20]
+    ADDI A, SP, 40
+    LA B, missing
+    SET C, ZERO
+    ADDI X, SP, 64
+    CALL posix_spawn
+    BNE A, ZERO, fail
+    LDW I, [SP+40]
+    SET A, I
+    ADDI B, SP, 16
+    SET C, ZERO
+    CALL waitpid
+    BNE A, I, fail
+    LDW A, [SP+16]
+    LI B, 32512 ; Child-side ENOENT yields wait status 127 << 8.
+    BNE A, B, fail
+
+    ; execle consumes the list terminator and the following environment slot.
+    LA A, missing
+    LA B, missing
+    SET C, B
+    SET X, B
+    STW B, [SP+16]
+    STW ZERO, [SP+20]
+    ADDI Y, SP, 32
+    STW Y, [SP+24]
+    CALL execle
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW C, [A]
+    LI B, 2
+    BNE C, B, fail
+
     LI A, 1
     SET C, ZERO
     SET X, ZERO
@@ -305,16 +577,16 @@ _start:
     LI B, 3
     BNE A, B, fail
     ADDI B, SP, 192
-    LI C, 272
+    LI C, 784
     LI X, 1
     CALL posix_getdents
-    LI B, 272
+    LI B, 784
     BNE A, B, fail
     LDW A, [SP+192]
     LI B, 1
     BNE A, B, fail
     LDW A, [SP+200]
-    LI B, 0x40110
+    LI B, 0x40310
     BNE A, B, fail
     LDW A, [SP+208]
     LI B, 46
@@ -377,6 +649,42 @@ _start:
     LDW A, [SP+112]
     LI B, 9
     BNE A, B, fail
+    ; The fourth argument is a 64-bit offset in stack slots 4–5.
+    LI A, 3
+    LA B, positioned
+    LI C, 1
+    LI X, 1
+    STW X, [SP+16]
+    STW ZERO, [SP+20]
+    CALL pwrite
+    LI B, 1
+    BNE A, B, fail
+    LI A, 3
+    ADDI B, SP, 56
+    LI C, 3
+    STW ZERO, [SP+16]
+    CALL pread
+    LI B, 3
+    BNE A, B, fail
+    LDBU A, [SP+57]
+    LI B, 88
+    BNE A, B, fail
+    LI A, 3
+    ADDI B, SP, 56
+    LI C, 1
+    LI X, 1
+    STW X, [SP+20]
+    CALL pread
+    BNE A, ZERO, fail
+    LI A, 3
+    SET C, ZERO
+    SET X, ZERO
+    LI B, 1
+    STW B, [SP+16]
+    CALL lseek
+    LI C, 9
+    BNE A, C, fail
+    BNE B, ZERO, fail
     LI A, 3
     LI C, 5
     SET X, ZERO
@@ -449,6 +757,37 @@ _start:
     LI C, 0x1a0 ; 0640
     SET X, ZERO
     CALL fchmodat
+    BNE A, ZERO, fail
+    LI A, -34
+    STW A, [SP+200]
+    LI A, -1
+    STW A, [SP+204]
+    LI A, 567891234
+    STW A, [SP+208]
+    LI B, 0x3ffffffe ; UTIME_OMIT
+    STW B, [SP+224]
+    LI A, 4
+    ADDI B, SP, 200
+    CALL futimens
+    BNE A, ZERO, fail
+    LI A, 4
+    ADDI B, SP, 80
+    CALL fstat
+    BNE A, ZERO, fail
+    LDW A, [SP+136]
+    LI B, -34
+    BNE A, B, fail
+    LDW A, [SP+140]
+    LI B, -1
+    BNE A, B, fail
+    LDW A, [SP+144]
+    LI B, 567891234
+    BNE A, B, fail
+    LI A, 3
+    LA B, relative_file
+    SET C, ZERO
+    SET X, ZERO
+    CALL utimensat
     BNE A, ZERO, fail
     LI A, 4
     ADDI B, SP, 80
@@ -578,6 +917,9 @@ _start:
 child:
     LI A, 71
     CALL _exit
+wake_signal:
+    RET
+
 fail:
     LI A, 1
 done:
@@ -587,6 +929,8 @@ done:
 .section .rodata
 passed:
     .ascii "C ABI ok\n"
+positioned:
+    .ascii "X"
 missing:
     .asciz "/missing"
 environment:

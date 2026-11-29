@@ -106,6 +106,17 @@ pub mod dev {
         Ok(())
     }
 
+    /// Wait for a single UART byte using the development supervisor.
+    pub fn read_byte() -> Result<u8, i32> {
+        // No pointers are passed. B holds the returned byte.
+        let reply = unsafe { super::syscall(2, 0, [0; 4]) };
+        if reply.status == 0 {
+            Ok(reply.words[0] as u8)
+        } else {
+            Err(reply.status)
+        }
+    }
+
     pub fn halt() -> ! {
         unsafe { super::syscall(0, 0, [0; 4]) };
         // Service 0 stops the development supervisor. Preserve the diverging

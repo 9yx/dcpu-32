@@ -1,0 +1,449 @@
+//! A VT510 view for an interactive host terminal. The host viewport crops the
+//! guest page. Double-width lines occupy two host columns per logical cell;
+//! double-height halves use the host's normal glyph at double spacing.
+use crossterm::{
+    cursor::{Hide, MoveTo, SetCursorStyle, Show},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers},
+    execute, queue,
+    style::{
+        Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
+    },
+    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use dcpu32_vt510::{CursorStyle, Key, LineSize, Screen, Terminal};
+use std::{
+    io::{self, IsTerminal, Stdout, Write},
+    marker::PhantomData,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+const AMBER: Color = Color::Rgb {
+    r: 255,
+    g: 183,
+    b: 70,
+};
+const DARK: Color = Color::Rgb { r: 22, g: 15, b: 7 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ink {
+    bold: bool,
+    underline: bool,
+    inverse: bool,
+}
+
+impl Ink {
+    fn apply(self, out: &mut impl Write) -> io::Result<()> {
+        queue!(
+            out,
+            SetAttribute(Attribute::Reset),
+            SetForegroundColor(AMBER),
+            SetBackgroundColor(DARK)
+        )?;
+        if self.inverse {
+            queue!(out, SetAttribute(Attribute::Reverse))?;
+        }
+        if self.bold {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        if self.underline {
+            queue!(out, SetAttribute(Attribute::Underlined))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pixel {
+    ch: char,
+    ink: Ink,
+}
+
+/// Limit output to spacing characters used by the VT510 repertoires. Neither
+/// terminal controls nor Unicode direction/format controls reach the host.
+fn printable(ch: char) -> char {
+    match ch {
+        '\u{ad}' => '-',
+        ' '..='~'
+        | '\u{a0}'..='\u{2ff}'
+        | '\u{370}'..='\u{482}'
+        | '\u{48a}'..='\u{52f}'
+        | '\u{5d0}'..='\u{5ea}'
+        | '\u{2010}'..='\u{2027}'
+        | '\u{2030}'..='\u{205e}'
+        | '\u{20a0}'..='\u{20bf}'
+        | '\u{2190}'..='\u{22ff}'
+        | '\u{23ba}'..='\u{23bd}'
+        | '\u{2400}'..='\u{2426}'
+        | '\u{2500}'..='\u{25ff}'
+        | '\u{fffd}' => ch,
+        _ => ' ',
+    }
+}
+
+fn pixel(screen: &Screen, row: usize, x: usize, doubled: bool, blink_on: bool) -> Pixel {
+    let col = if doubled { x / 2 } else { x };
+    let cell = screen.display_cells()[row * screen.cols() + col];
+    let attr = cell.rendition;
+    let padding = doubled && x % 2 == 1;
+    let hidden = attr.invisible || (attr.blink && !blink_on);
+    Pixel {
+        ch: if padding || hidden {
+            ' '
+        } else {
+            printable(cell.ch)
+        },
+        ink: Ink {
+            bold: attr.bold,
+            underline: attr.underline && !hidden,
+            inverse: attr.inverse ^ screen.reverse_video,
+        },
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cursor {
+    x: u16,
+    y: u16,
+    style: CursorStyle,
+    blink: bool,
+}
+
+impl Cursor {
+    fn draw(self, out: &mut impl Write) -> io::Result<()> {
+        use SetCursorStyle::*;
+        let style = match (self.style, self.blink) {
+            (CursorStyle::Block, true) => BlinkingBlock,
+            (CursorStyle::Block, false) => SteadyBlock,
+            (CursorStyle::Underline, true) => BlinkingUnderScore,
+            (CursorStyle::Underline, false) => SteadyUnderScore,
+            (CursorStyle::Bar, true) => BlinkingBar,
+            (CursorStyle::Bar, false) => SteadyBar,
+        };
+        queue!(out, MoveTo(self.x, self.y), style, Show)
+    }
+}
+
+#[derive(Default)]
+struct View {
+    dimensions: Option<(usize, usize)>,
+    pixels: Vec<Option<Pixel>>,
+    cursor: Option<Cursor>,
+    ink: Option<Ink>,
+}
+
+impl View {
+    fn render(
+        &mut self,
+        screen: &Screen,
+        host: (u16, u16),
+        blink_on: bool,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let width = screen.cols().min(usize::from(host.0));
+        let height = screen.display_rows().min(usize::from(host.1));
+        let resized = self.dimensions != Some((width, height));
+        if resized {
+            self.dimensions = Some((width, height));
+            self.pixels.clear();
+            self.pixels.resize(width * height, None);
+            self.ink = None;
+            queue!(
+                out,
+                SetAttribute(Attribute::Reset),
+                SetBackgroundColor(DARK),
+                Clear(ClearType::All)
+            )?;
+        }
+        let mut moved = false;
+        for y in 0..height {
+            let doubled = screen.display_line_size(y) != LineSize::Single;
+            let mut next_x = None;
+            for x in 0..width {
+                let new = pixel(screen, y, x, doubled, blink_on);
+                let old = &mut self.pixels[y * width + x];
+                if *old == Some(new) {
+                    continue;
+                }
+                if !moved {
+                    queue!(out, Hide)?;
+                    moved = true;
+                }
+                if next_x != Some(x) {
+                    queue!(out, MoveTo(x as u16, y as u16))?;
+                }
+                if self.ink != Some(new.ink) {
+                    new.ink.apply(out)?;
+                    self.ink = Some(new.ink);
+                }
+                queue!(out, Print(new.ch))?;
+                *old = Some(new);
+                next_x = Some(x + 1);
+            }
+        }
+        let (y, col) = screen.display_cursor();
+        let x = if screen.display_line_size(y) == LineSize::Single {
+            col
+        } else {
+            2 * col
+        };
+        let cursor = (screen.cursor_is_visible() && x < width && y < height).then_some(Cursor {
+            x: x as u16,
+            y: y as u16,
+            style: screen.cursor_style,
+            blink: screen.cursor_blink,
+        });
+        if resized || moved || cursor != self.cursor {
+            if let Some(c) = cursor {
+                c.draw(out)?;
+            } else {
+                queue!(out, Hide)?;
+            }
+            self.cursor = cursor;
+            out.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn keyboard(term: &Terminal, event: KeyEvent) -> (bool, Vec<u8>) {
+    if event.kind == KeyEventKind::Release {
+        return (true, vec![]);
+    }
+    let m = event.modifiers;
+    let control = m.contains(KeyModifiers::CONTROL);
+    let alt = m.contains(KeyModifiers::ALT);
+    // On Unix crossterm decodes the legacy byte 0x1d as Ctrl+5.
+    if control && !alt && matches!(event.code, KeyCode::Char(']' | '5')) {
+        return (false, vec![]);
+    }
+    let keypad = event.state.contains(KeyEventState::KEYPAD);
+    let key = match event.code {
+        KeyCode::Char(c) if keypad && matches!(c, '0'..='9' | '+' | ',' | '-' | '.') => {
+            Key::Keypad(c)
+        }
+        KeyCode::Char(c) => Key::Character(c),
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::Enter if keypad => Key::Keypad('\r'),
+        KeyCode::Enter => Key::Return,
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Tab | KeyCode::BackTab => Key::Tab,
+        KeyCode::Esc => Key::Escape,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::Insert => Key::Insert,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::F(n) => Key::Function(n),
+        _ => return (true, vec![]),
+    };
+    (
+        true,
+        term.encode_modified_key(key, m.contains(KeyModifiers::SHIFT), alt, control),
+    )
+}
+
+/// Owns the alternate screen and raw-input lifetime on the opening thread.
+pub struct Tty {
+    out: Stdout,
+    size: (u16, u16),
+    raw_owned: bool,
+    epoch: Instant,
+    view: View,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl Tty {
+    pub fn open() -> Result<Self, String> {
+        let out = io::stdout();
+        if !io::stdin().is_terminal() || !out.is_terminal() {
+            return Err("VT510 requires a terminal on standard input and output".into());
+        }
+        let size = terminal::size().map_err(|e| e.to_string())?;
+        let raw_owned = !terminal::is_raw_mode_enabled().map_err(|e| e.to_string())?;
+        if raw_owned {
+            terminal::enable_raw_mode().map_err(|e| e.to_string())?;
+        }
+        let mut tty = Self {
+            out,
+            size,
+            raw_owned,
+            epoch: Instant::now(),
+            view: View::default(),
+            _thread: PhantomData,
+        };
+        execute!(tty.out, EnterAlternateScreen, Hide).map_err(|e| e.to_string())?;
+        Ok(tty)
+    }
+
+    /// Returns (still open, guest input). A bounded poll leaves time for the CPU.
+    pub fn poll(&mut self, term: &Terminal) -> Result<(bool, Vec<u8>), String> {
+        let mut bytes = Vec::new();
+        for _ in 0..64 {
+            if !event::poll(Duration::ZERO).map_err(|e| e.to_string())? {
+                break;
+            }
+            match event::read().map_err(|e| e.to_string())? {
+                Event::Key(key) => {
+                    let (open, data) = keyboard(term, key);
+                    if !open {
+                        return Ok((false, bytes));
+                    }
+                    bytes.extend(data);
+                }
+                Event::Resize(w, h) => {
+                    self.size = (w, h);
+                    self.view.dimensions = None;
+                }
+                _ => {}
+            }
+        }
+        Ok((true, bytes))
+    }
+
+    pub fn draw(&mut self, term: &Terminal) -> Result<(), String> {
+        let blink_on = (self.epoch.elapsed().as_millis() / 500) % 2 == 0;
+        self.view
+            .render(term.screen(), self.size, blink_on, &mut self.out.lock())
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Tty {
+    fn drop(&mut self) {
+        let _ = execute!(
+            self.out,
+            SetAttribute(Attribute::Reset),
+            ResetColor,
+            SetCursorStyle::DefaultUserShape,
+            Show,
+            LeaveAlternateScreen
+        );
+        if self.raw_owned {
+            let _ = terminal::disable_raw_mode();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_routes_ctrl_c_and_application_cursor_and_exits_on_ctrl_bracket() {
+        let mut term = Terminal::default();
+        term.feed(b"\x1b[?1h");
+        let key = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(keyboard(&term, key), (true, b"\x1bOA".to_vec()));
+        assert_eq!(
+            keyboard(
+                &term,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            (true, vec![3])
+        );
+        assert_eq!(
+            keyboard(
+                &term,
+                KeyEvent::new_with_kind(
+                    KeyCode::Char('x'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Release
+                )
+            ),
+            (true, vec![])
+        );
+        term.feed(b"\x1b[2h"); // The local exit key also works with guest keyboard lock.
+        for ch in [']', '5'] {
+            assert_eq!(
+                keyboard(
+                    &term,
+                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+                ),
+                (false, vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn unchanged_frame_emits_nothing_and_change_is_local() {
+        let mut term = Terminal::default();
+        let mut view = View::default();
+        let mut bytes = Vec::new();
+        term.feed(b"abc");
+        view.render(term.screen(), (12, 3), true, &mut bytes)
+            .unwrap();
+        assert!(String::from_utf8(bytes.clone()).unwrap().contains("abc"));
+        bytes.clear();
+        view.render(term.screen(), (12, 3), false, &mut bytes)
+            .unwrap();
+        assert!(bytes.is_empty());
+        term.feed(b"\rX");
+        view.render(term.screen(), (12, 3), true, &mut bytes)
+            .unwrap();
+        let changes = String::from_utf8(bytes).unwrap();
+        assert!(changes.contains('X'));
+        assert!(!changes.contains("bc") && !changes.contains("\x1b[2J"));
+    }
+
+    #[test]
+    fn cropping_double_lines_attributes_and_guest_controls() {
+        let mut term = Terminal::default();
+        term.feed(b"\x1b#6\x1b[1;4;5;7mAB");
+        let mut view = View::default();
+        view.render(term.screen(), (3, 1), true, &mut Vec::new())
+            .unwrap();
+        let pixels: Vec<_> = view.pixels.iter().map(|p| p.unwrap()).collect();
+        assert_eq!(pixels.iter().map(|p| p.ch).collect::<String>(), "A B");
+        assert!(pixels
+            .iter()
+            .all(|p| p.ink.bold && p.ink.underline && p.ink.inverse));
+        assert!(view.cursor.is_none()); // Logical column 3 is outside 3 physical columns.
+        view.render(term.screen(), (3, 1), false, &mut Vec::new())
+            .unwrap();
+        assert!(view
+            .pixels
+            .iter()
+            .all(|p| p.unwrap().ch == ' ' && !p.unwrap().ink.underline));
+        for bad in ['\x1b', '\x07', '\n', '\u{009b}', '\u{202e}', '\u{200f}'] {
+            assert_eq!(printable(bad), ' ');
+        }
+        assert_eq!(printable('┼'), '┼');
+    }
+
+    #[test]
+    fn reverse_video_uses_a_host_attribute_independent_of_color_policy() {
+        let mut term = Terminal::default();
+        term.feed(b"\x1b[?5hX\x1b[7mY");
+        let mut view = View::default();
+        let mut out = Vec::new();
+        view.render(term.screen(), (2, 1), true, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("\x1b[7mX"));
+        assert!(view.pixels[0].unwrap().ink.inverse);
+        assert!(!view.pixels[1].unwrap().ink.inverse);
+    }
+
+    #[test]
+    fn physical_resize_reveals_unmodified_guest_cells() {
+        let mut term = Terminal::default();
+        term.feed(b"text outside");
+        let mut view = View::default();
+        view.render(term.screen(), (4, 1), true, &mut Vec::new())
+            .unwrap();
+        view.render(term.screen(), (12, 1), true, &mut Vec::new())
+            .unwrap();
+        assert_eq!(
+            view.pixels
+                .iter()
+                .map(|p| p.unwrap().ch)
+                .collect::<String>(),
+            "text outside"
+        );
+        assert_eq!((term.screen().cols(), term.screen().rows()), (80, 24));
+    }
+}

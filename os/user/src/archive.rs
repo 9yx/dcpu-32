@@ -25,21 +25,17 @@ const SIZE_OFFSET: usize = 124;
 const SIZE_LEN: usize = 12;
 const TYPE_OFFSET: usize = 156;
 
-/// A device addressed in 512-byte sectors.
-pub trait BlockDevice {
-    fn capacity(&self) -> u32;
-    fn read_sector(&mut self, lba: u32, block: &mut [u8; 512]) -> Result<(), u32>;
-}
+pub use crate::block::BlockDevice;
 
 /// A device with no sectors. Named members are absent.
 pub struct NoDisk;
 
 impl BlockDevice for NoDisk {
-    fn capacity(&self) -> u32 {
+    fn capacity(&self) -> u64 {
         0
     }
 
-    fn read_sector(&mut self, _lba: u32, _block: &mut [u8; 512]) -> Result<(), u32> {
+    fn read_sector(&mut self, _lba: u64, _block: &mut [u8; 512]) -> Result<(), u32> {
         Err(EIO)
     }
 }
@@ -47,7 +43,7 @@ impl BlockDevice for NoDisk {
 /// A named entry inside the archive.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct File {
-    start: u32,
+    start: u64,
     pub(crate) size: u64,
     pub(crate) access: FileAccess,
     mtime: i64,
@@ -97,7 +93,7 @@ impl File {
     }
 
     pub(crate) fn inode(self) -> u64 {
-        u64::from(self.start) + 1
+        self.start + 1
     }
 }
 
@@ -105,7 +101,7 @@ impl File {
 pub(crate) struct Archive<D: BlockDevice> {
     device: D,
     cache: SectorCache,
-    cached: Option<u32>,
+    cached: Option<u64>,
 }
 
 #[repr(align(4))]
@@ -133,7 +129,7 @@ impl<D: BlockDevice> Archive<D> {
     }
 
     pub(crate) fn entry(&mut self, path: &[u8]) -> Result<File, u32> {
-        let mut lba = 0u32;
+        let mut lba = 0;
         let capacity = self.device.capacity();
         while lba < capacity {
             let header = self.sector(lba)?;
@@ -185,7 +181,7 @@ impl<D: BlockDevice> Archive<D> {
         let mut position = offset;
         let mut done = 0usize;
         while done < buf.len() && position < file.size {
-            let sector = file.start + (position / SECTOR as u64) as u32;
+            let sector = file.start + position / SECTOR as u64;
             let block = match self.sector(sector) {
                 Ok(block) => block,
                 Err(_) if done != 0 => return Ok(done),
@@ -203,7 +199,7 @@ impl<D: BlockDevice> Archive<D> {
     }
 
     pub(crate) fn directory_end(&self) -> u64 {
-        u64::from(self.device.capacity()) + 2
+        self.device.capacity().saturating_add(2)
     }
 
     /// Cookies 0 and 1 identify "." and ".."; later cookies are header
@@ -235,7 +231,7 @@ impl<D: BlockDevice> Archive<D> {
         mut visit: impl FnMut(u64, u64, u8, &[u8]) -> DirectoryVisit,
     ) -> Result<u64, u32> {
         let capacity = self.device.capacity();
-        let end = u64::from(capacity) + 2;
+        let end = capacity.checked_add(2).ok_or(EIO)?;
         if cookie > end {
             return Err(ENOENT);
         }
@@ -261,7 +257,7 @@ impl<D: BlockDevice> Archive<D> {
                     (parent.inode(), DT_DIR, b"..")
                 }
                 _ => {
-                    let lba = (cookie - 2) as u32;
+                    let lba = cookie - 2;
                     let block = self.sector(lba)?;
                     if block.iter().all(|&byte| byte == 0) {
                         cookie = end;
@@ -272,7 +268,7 @@ impl<D: BlockDevice> Archive<D> {
                     if next > capacity {
                         return Err(EIO);
                     }
-                    cookie = u64::from(next) + 2;
+                    cookie = next + 2;
                     let kind = match header.typeflag {
                         TYPE_DIRECTORY => DT_DIR,
                         TYPE_SYMLINK => DT_LNK,
@@ -291,7 +287,7 @@ impl<D: BlockDevice> Archive<D> {
                     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
                         continue;
                     }
-                    (u64::from(lba) + 2, kind, name)
+                    (lba + 2, kind, name)
                 }
             };
             match visit(inode, cookie, kind, name) {
@@ -316,7 +312,7 @@ impl<D: BlockDevice> Archive<D> {
         }
     }
 
-    fn sector(&mut self, lba: u32) -> Result<&[u8; SECTOR], u32> {
+    fn sector(&mut self, lba: u64) -> Result<&[u8; SECTOR], u32> {
         if self.cached != Some(lba) {
             self.cached = None;
             self.device.read_sector(lba, &mut self.cache.0)?;
@@ -393,13 +389,9 @@ impl Header {
         &output[..end]
     }
 
-    fn next_lba(&self, lba: u32) -> Result<u32, u32> {
+    fn next_lba(&self, lba: u64) -> Result<u64, u32> {
         let blocks = self.size.div_ceil(SECTOR as u64);
-        let next = (u64::from(lba) + 1).checked_add(blocks).ok_or(EIO)?;
-        if next > u64::from(u32::MAX) {
-            return Err(EIO);
-        }
-        Ok(next as u32)
+        lba.checked_add(1 + blocks).ok_or(EIO)
     }
 }
 
@@ -480,15 +472,15 @@ mod tests {
 
     struct Memory {
         sectors: [u8; 8 * SECTOR],
-        capacity: u32,
+        capacity: u64,
     }
 
     impl BlockDevice for Memory {
-        fn capacity(&self) -> u32 {
+        fn capacity(&self) -> u64 {
             self.capacity
         }
 
-        fn read_sector(&mut self, lba: u32, block: &mut [u8; 512]) -> Result<(), u32> {
+        fn read_sector(&mut self, lba: u64, block: &mut [u8; 512]) -> Result<(), u32> {
             if lba >= self.capacity {
                 return Err(EIO);
             }
@@ -757,11 +749,11 @@ mod tests {
         }
 
         impl BlockDevice for Failing {
-            fn capacity(&self) -> u32 {
+            fn capacity(&self) -> u64 {
                 self.inner.capacity()
             }
 
-            fn read_sector(&mut self, lba: u32, block: &mut [u8; 512]) -> Result<(), u32> {
+            fn read_sector(&mut self, lba: u64, block: &mut [u8; 512]) -> Result<(), u32> {
                 if lba == 2 {
                     return Err(EIO);
                 }

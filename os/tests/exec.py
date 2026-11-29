@@ -17,6 +17,7 @@ with tempfile.TemporaryDirectory() as tmp:
         archive.addfile(directory)
         for name, data, mode, uid, gid in (
             ("programs/target-program", program, 0o6755, 2001, 2002),
+            ("programs/normal-program", program, 0o755, 0, 0),
             ("noexec", program, 0o644, 0, 0),
             ("owner-exec", program, 0o700, 0, 0),
             ("exec-only", b"just mode bits", 0o111, 0, 0),
@@ -38,4 +39,4 @@ with tempfile.TemporaryDirectory() as tmp:
                                  b"exec preserved PID and file state\n"
                                  b"console: stopped\n"), result
         assert b"Halted " in result.stderr, result
-print("execve and fexecve passed with set-ID, unlinked ELF, O_EXEC, saved IDs, argv/envp and rollback")
+print("execve and fexecve passed with set-ID, secure_getenv, unlinked ELF, O_EXEC, saved IDs, argv/envp and rollback")

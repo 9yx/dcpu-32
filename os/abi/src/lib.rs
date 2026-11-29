@@ -3,20 +3,50 @@
 //! Launch and IPC constants shared by the image builder, kernel and userspace.
 
 pub mod signal;
+pub mod vm;
 
-pub const MAX_TASKS: usize = 8;
+pub const MAX_TASKS: usize = 32;
+pub const CHILD_MAX: usize = 25;
+pub const MAX_BOOT_TASKS: usize = 8;
+const _: () = assert!(MAX_TASKS <= u32::BITS as usize);
 pub const SERVER_SLOT: usize = 1;
 pub const SERVER_PID: u32 = SERVER_SLOT as u32 + 1;
 pub const ARCHIVE_SLOT: usize = 2;
 pub const ARCHIVE_PID: u32 = ARCHIVE_SLOT as u32 + 1;
+pub const GRAPHICS_SLOT: usize = 3;
+pub const GRAPHICS_PID: u32 = GRAPHICS_SLOT as u32 + 1;
 
 pub const BOOT_TASKS: u32 = 0x1000;
 /// The words are PTBR, initial EPC and initial USP in that order.
 pub type BootTask = [u32; 3];
-pub const BOOT_TASK_COUNT: u32 = BOOT_TASKS + (MAX_TASKS * core::mem::size_of::<BootTask>()) as u32;
+pub const BOOT_TASK_COUNT: u32 = BOOT_TASKS + (MAX_BOOT_TASKS * core::mem::size_of::<BootTask>()) as u32;
 pub const BOOT_FREE_RAM: u32 = BOOT_TASK_COUNT + 4;
 pub const BOOT_SERVICES: u32 = BOOT_FREE_RAM + 4;
 pub const BOOT_ARCHIVE: u32 = 1;
+pub const BOOT_GRAPHICS: u32 = 2;
+
+/// Private configuration page in the boot archive service's address space.
+pub const BOOT_ARCHIVE_CONFIG: u32 = 0x2000;
+pub const BOOT_MOUNT_PATH_BYTES: usize = 1024;
+
+/// Validate a canonical absolute path and return its mount member.
+pub fn boot_mount_member(path: &[u8]) -> Option<&[u8]> {
+    let member = path.strip_prefix(b"/")?;
+    if path.len() >= BOOT_MOUNT_PATH_BYTES || path.contains(&0) {
+        return None;
+    }
+    if member.is_empty() {
+        return Some(member);
+    }
+    let mut components = member.split(|&byte| byte == b'/');
+    let first = components.next()?;
+    if first.eq_ignore_ascii_case(b"tmp") || first.eq_ignore_ascii_case(b"dev") {
+        return None;
+    }
+    core::iter::once(first).chain(components)
+        .all(|name| name.len() <= 765 && !matches!(name, b"" | b"." | b".."))
+        .then_some(member)
+}
 
 pub const FORK_CALLER: u32 = 5;
 pub const WAITPID: u32 = 6;
@@ -25,10 +55,16 @@ pub const DEFER_REPLY: u32 = 8;
 pub const RECEIVE_EVENT: u32 = 9;
 /// Flag in B for RECEIVE_EVENT. Only arm UART while the receiver sleeps.
 pub const RECEIVE_UART: u32 = 1;
+/// RECEIVE_EVENT uses an absolute monotonic deadline in C and X.
+pub const RECEIVE_DEADLINE: u32 = 2;
+/// DEFER_REPLY suppresses SA_RESTART for this request.
+pub const DEFER_INTERRUPTIBLE: u32 = 1;
 /// Kernel event at endpoint zero, with this selector in C.
 pub const EVENT_UART: u32 = 2;
 /// A resumed or regrouped process may have a pending console read.
 pub const EVENT_TTY_RECHECK: u32 = 3;
+/// The deadline for the POSIX service's event wait has elapsed.
+pub const EVENT_DEADLINE: u32 = 4;
 pub const CALL_WRITE_BUFFER: u32 = 10;
 pub const COPY_TO_CALLER: u32 = 11;
 pub const CALL_READ_BUFFER: u32 = 12;
@@ -49,12 +85,70 @@ pub const TTY_INTERRUPT: u32 = 30;
 pub const TTY_READERS: u32 = 31;
 /// POSIX server only. A identifies the current caller and B selects SIGTTIN or SIGTTOU.
 pub const TTY_ACCESS: u32 = 32;
+/// Get elapsed microseconds in B (low) and C (high).
+pub const CLOCK_MONOTONIC_US: u32 = 33;
+/// A selects a delay (0), monotonic deadline (1), or realtime deadline (2).
+/// B/C hold microseconds. EINTR replies carry the unexpired delay in C/X.
+pub const CLOCK_SLEEP_US: u32 = 34;
+/// Get Unix microseconds in B (low) and C (high).
+pub const CLOCK_REALTIME_US: u32 = 35;
+/// Set the guest's Unix clock from B (low) and C (high). Requires effective UID 0.
+pub const CLOCK_SET_REALTIME_US: u32 = 36;
+/// A replaces the process's SIGALRM timer in seconds; B returns the previous time left.
+pub const ALARM: u32 = 39;
+/// Interruptible exchange with the POSIX service; A holds a temporary signal mask.
+pub const MASKED_EXCHANGE_BUFFER: u32 = 40;
+/// Scatter/gather calls carry a pointer to pairs of little-endian u32s
+/// (address and length), and the number of pairs. The receiver sees the total.
+pub const CALL_WRITE_VECTOR: u32 = 41;
+pub const CALL_READ_VECTOR: u32 = 42;
+/// A returns elapsed ticks, B/C/X/Y return own and waited-child CPU ticks.
+pub const PROCESS_TIMES: u32 = 46;
+pub const CLK_TCK: usize = 100;
+/// A=id, B=options, C=idtype. Reply B/C/X/Y carry PID, CLD code, status, real UID.
+pub const WAITID: u32 = 47;
+pub const TIMER_CREATE: u32 = 51;
+pub const TIMER_DELETE: u32 = 52;
+pub const TIMER_GETTIME: u32 = 53;
+pub const TIMER_SET_RELATIVE: u32 = 54;
+pub const TIMER_SET_ABSOLUTE: u32 = 55;
+pub const TIMER_GETOVERRUN: u32 = 56;
+/// A selects self or waited descendants. B/C and X/Y carry 64-bit user and system microseconds.
+pub const PROCESS_USAGE: u32 = 59;
+/// B/C return or supply the soft and hard CPU limits in seconds.
+pub const CPU_LIMIT_GET: u32 = 60;
+pub const CPU_LIMIT_SET: u32 = 61;
+pub const RLIMIT_CPU: i32 = 0;
+pub const RLIM_INFINITY: u32 = u32::MAX;
+pub const RUSAGE_SELF: i32 = 0;
+pub const RUSAGE_CHILDREN: i32 = -1;
+pub const TIMER_MAX: usize = 32;
+pub const SIGEV_NONE: u32 = 0;
+pub const SIGEV_SIGNAL: u32 = 1;
+pub const SIGEV_THREAD: u32 = 2;
+pub const SIGEV_DEFAULT: u32 = 3;
+pub const P_ALL: u32 = 0;
+pub const P_PID: u32 = 1;
+pub const P_PGID: u32 = 2;
+pub const IO_VECTOR_MAX: usize = 16;
 pub const IO_BUFFER_MAX: usize = 4096;
 pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;
 pub const WCONTINUED: u32 = 4;
-pub const EXEC_ARG_MAX: usize = 4096;
-pub const EXEC_IMAGE_MAX: usize = 128 * 1024;
+pub const WEXITED: u32 = 8;
+pub const WNOWAIT: u32 = 16;
+pub const WSTOPPED: u32 = WUNTRACED;
+/// Combined argument and environment strings (including NUL) and pointer vectors.
+pub const ARG_MAX: usize = 5128;
+/// The exec transfer starts with two little-endian u16 counts.
+pub const EXEC_ARG_HEADER_BYTES: usize = 4;
+/// The transfer replaces the vector terminators with its header and omits pointers.
+pub const EXEC_ARG_MAX: usize = ARG_MAX - exec_argument_bytes(0, 0) + EXEC_ARG_HEADER_BYTES;
+pub const EXEC_IMAGE_MAX: usize = 512 * 1024;
+
+pub const fn exec_argument_bytes(text_bytes: usize, strings: usize) -> usize {
+    text_bytes + (strings + 2) * core::mem::size_of::<u32>()
+}
 
 /// Boot PIDs are one-based. Each reuse adds MAX_TASKS, preserving the slot.
 /// Access checks must compare the complete PID against the current owner.

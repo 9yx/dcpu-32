@@ -99,17 +99,68 @@ pub(crate) const SETGROUPS: u32 = 62;
 pub(crate) const FACCESSAT: u32 = 63;
 pub(crate) const FCHOWNAT: u32 = 64;
 pub(crate) const FCHOWN: u32 = 65;
-// C is the executable fd, Y is the argument blob size. The kernel retains
-// the caller's argument address in X for the read-buffer grant.
+// C is the executable fd. The kernel supplies the argument size in Y and
+// keeps the addresses in a read-buffer grant or a vector grant.
 pub(crate) const FEXECVE: u32 = 66;
 pub(crate) const TCGETPGRP: u32 = 67;
 pub(crate) const TCSETPGRP: u32 = 68;
-const _: () = assert!(dcpu32_os_abi::EXEC_ARG_MAX <= dcpu32_os_abi::IO_BUFFER_MAX);
+// PREAD uses an in/out exchange: C is the request size and the prefix
+// contains fd, count and offset. PWRITE uses a read grant with fd in C.
+pub(crate) const PREAD_BUFFER: u32 = 69;
+pub(crate) const PWRITE_BUFFER: u32 = 70;
+pub(crate) const PREAD_HEADER: usize = 16;
+pub(crate) const PWRITE_HEADER: usize = 8;
+// Signed seconds (8 bytes) and nanoseconds (4 bytes) per timestamp, atime first.
+// UTIMENSAT appends the pathname and carries flag bits in B[31:16].
+pub(crate) const UTIMENSAT: u32 = 71;
+pub(crate) const FUTIMENS: u32 = 72;
+// FSYNC takes the open fd in C and a data-only selector in X.
+pub(crate) const FSYNC: u32 = 73;
+// Exchange: monotonic deadline followed by fd/events entries, returns revents only.
+pub(crate) const POLL: u32 = 74;
+// Select mode uses the same wire data, returning only requested ready bits.
+pub(crate) const POLL_SELECT: u32 = 1 << 16;
+pub(crate) const SOCKETPAIR: u32 = 75;
+pub(crate) const SHUTDOWN: u32 = 76;
+// Socket-only buffer operations use the upper 16 bits for message flags.
+pub(crate) const SOCKET_SEND: u32 = 77;
+pub(crate) const SOCKET_RECV: u32 = 78;
+pub(crate) const SOCKET: u32 = 79;
+pub(crate) const SOCKET_BIND: u32 = 80;
+pub(crate) const SOCKET_NAME: u32 = 81;
+pub(crate) const SOCKET_LISTEN: u32 = 82;
+pub(crate) const SOCKET_CONNECT: u32 = 83;
+pub(crate) const SOCKET_ACCEPT: u32 = 84;
+pub(crate) const SOCKET_PEER: u32 = 85;
+pub(crate) const SOCKET_GETOPT: u32 = 86;
+pub(crate) const SOCKET_CONNECT_WAIT: u32 = 87;
+pub(crate) const READ_VECTOR: u32 = 88;
+pub(crate) const WRITE_VECTOR: u32 = 89;
+pub(crate) const FILE_LOCK: u32 = 90;
+pub(crate) const STATVFS_FETCH: u32 = 91;
+pub(crate) const FSTATVFS: u32 = 92;
+pub(crate) const GETDENTS_WIDE: u32 = 93;
+pub(crate) const MKFIFOAT: u32 = 94;
+// Exchange an unterminated pathname for its NUL-terminated absolute name.
+pub(crate) const REALPATH: u32 = 95;
+// Returns whether real and effective user and group IDs matched at startup.
+pub(crate) const STARTUP_IDS_MATCH: u32 = 96;
+// C is the resource selector. X/Y carry soft and hard limits on set and in the get reply.
+pub(crate) const GETRLIMIT: u32 = 97;
+pub(crate) const SETRLIMIT: u32 = 98;
+// A blocking pipe write completed a prefix of a vector larger than PIPE_BUF.
+pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
+// In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.
+pub(crate) const NO_SIGPIPE: u32 = 1;
+pub(crate) const TIMES_HEADER: usize = 24;
 pub(crate) const AT_PATH_HEADER: usize = 8;
 pub(crate) const AT_PAIR_HEADER: usize = 12;
 pub(crate) const INLINE: usize = 8;
-// A full ustar member path (256 bytes), a leading slash and a final NUL.
-pub(crate) const PATH_MAX: usize = 258;
+// A path can contain a full exFAT name (255 three-byte BMP code points)
+// and still fit an absolute prefix, a terminator and two-path IPC requests.
+pub(crate) const PATH_MAX: usize = 1024;
+pub(crate) const ABSOLUTE_MEMBER_MAX: usize = PATH_MAX - 2;
+const _: () = assert!(AT_PAIR_HEADER + 2 * (PATH_MAX - 1) <= dcpu32_os_abi::IO_BUFFER_MAX);
 // A complete regular-file chunk may be followed by another request. Terminal
 // reads preserve the user's short-read boundary even when the chunk is full.
 pub(crate) const READ_REGULAR: u32 = 1 << 31;

@@ -1,10 +1,10 @@
 use crate::{Message, EINVAL, EIO};
 use dcpu32_os_abi::signal::{CANCEL_DEFERRED, EVENT_INTERRUPT};
 use dcpu32_os_abi::{
-    ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
-    COPY_TO_CALLER, DEFER_REPLY,
+    ARCHIVE_PID, GRAPHICS_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
+    COPY_TO_CALLER, DEFER_INTERRUPTIBLE, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
-    EVENT_TTY_RECHECK, EVENT_UART, IO_BUFFER_MAX, RECEIVE_UART, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
+    EVENT_DEADLINE, EVENT_TTY_RECHECK, EVENT_UART, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, RECEIVE_DEADLINE, RECEIVE_UART, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -25,12 +25,24 @@ fn call_result(reply: dcpu32_guest::Reply) -> Result<Message, u32> {
 }
 
 pub(crate) unsafe fn call_buffer(op: u32, fd: i32, buffer: *mut u8, len: usize) -> Result<usize, u32> {
+    unsafe { call_buffer_words(op, fd, buffer, len) }.map(|words| words[1] as usize)
+}
+
+pub(crate) unsafe fn call_buffer_words(
+    op: u32, fd: i32, buffer: *mut u8, len: usize,
+) -> Result<Message, u32> {
     let reply = invoke(
         CALL_WRITE_BUFFER,
         SERVER_PID,
         [op, fd as u32, buffer as u32, len as u32],
     );
-    call_result(reply).map(|words| words[1] as usize)
+    call_result(reply)
+}
+
+pub(crate) fn call_vector(
+    grant: u32, operation: u32, fd: i32, table: u32, count: u32,
+) -> Result<Message, u32> {
+    call_result(invoke(grant, SERVER_PID, [operation, fd as u32, table, count]))
 }
 
 pub(crate) fn call_read_buffer(op: u32, arg: u32, bytes: &[u8]) -> Result<usize, u32> {
@@ -40,14 +52,40 @@ pub(crate) fn call_read_buffer(op: u32, arg: u32, bytes: &[u8]) -> Result<usize,
     call_result(reply).map(|words| words[1] as usize)
 }
 
+pub(crate) fn call_exchange_buffer(op: u32, buffer: &mut [u8], request: usize) -> Result<usize, u32> {
+    let reply = invoke(
+        CALL_EXCHANGE_BUFFER, SERVER_PID,
+        [op, request as u32, buffer.as_mut_ptr() as u32, buffer.len() as u32],
+    );
+    call_result(reply).map(|words| words[1] as usize)
+}
+
+pub(crate) fn masked_exchange(
+    op: u32, buffer: &mut [u8], request: usize, mask: u32,
+) -> Result<usize, u32> {
+    let reply = invoke(
+        MASKED_EXCHANGE_BUFFER, mask,
+        [op, request as u32, buffer.as_mut_ptr() as u32, buffer.len() as u32],
+    );
+    call_result(reply).map(|words| words[1] as usize)
+}
+
 /// Submit the request prefix and replace it with a reply in the same buffer.
 /// The boot image grants this call to the POSIX service.
 pub fn exchange_archive(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
+    exchange(ARCHIVE_PID, buffer, request)
+}
+
+pub fn exchange_graphics(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
+    exchange(GRAPHICS_PID, buffer, request)
+}
+
+fn exchange(endpoint: u32, buffer: &mut [u8], request: usize) -> Result<usize, u32> {
     if request == 0 || request > buffer.len() || buffer.len() > IO_BUFFER_MAX {
         return Err(EINVAL);
     }
     let reply = invoke(
-        CALL_EXCHANGE_BUFFER, ARCHIVE_PID,
+        CALL_EXCHANGE_BUFFER, endpoint,
         [request as u32, 0, buffer.as_mut_ptr() as u32, buffer.len() as u32],
     );
     let size = call_result(reply)?[1] as usize;
@@ -98,6 +136,7 @@ pub enum ServerEvent {
     Interrupt(u32),
     Uart,
     TerminalRecheck,
+    Deadline,
 }
 
 pub fn receive_event() -> Option<ServerEvent> {
@@ -106,12 +145,22 @@ pub fn receive_event() -> Option<ServerEvent> {
 
 /// Wait for IPC or a level interrupt when a terminal reader needs input.
 pub fn receive_event_with_uart(watch_uart: bool) -> Option<ServerEvent> {
-    let interest = if watch_uart { RECEIVE_UART } else { 0 };
-    let reply = invoke(RECEIVE_EVENT, 0, [interest, 0, 0, 0]);
+    receive_event_until(watch_uart, None)
+}
+
+/// Also wake at the absolute microsecond deadline when one is supplied.
+pub fn receive_event_until(watch_uart: bool, deadline: Option<u64>) -> Option<ServerEvent> {
+    let mut interest = if watch_uart { RECEIVE_UART } else { 0 };
+    if deadline.is_some() {
+        interest |= RECEIVE_DEADLINE;
+    }
+    let deadline = deadline.unwrap_or(0);
+    let reply = invoke(RECEIVE_EVENT, 0, [interest, deadline as u32, (deadline >> 32) as u32, 0]);
     (reply.status == 0).then(|| match (reply.endpoint, reply.words[1]) {
         (0, EVENT_INTERRUPT) => ServerEvent::Interrupt(reply.words[0]),
         (0, EVENT_UART) => ServerEvent::Uart,
         (0, EVENT_TTY_RECHECK) => ServerEvent::TerminalRecheck,
+        (0, EVENT_DEADLINE) => ServerEvent::Deadline,
         (0, _) => ServerEvent::Exit(reply.words[0]),
         (pid, _) => ServerEvent::Call(pid, reply.words),
     })
@@ -119,6 +168,11 @@ pub fn receive_event_with_uart(watch_uart: bool) -> Option<ServerEvent> {
 
 pub fn defer_reply(caller: u32) -> bool {
     invoke(DEFER_REPLY, caller, [0; 4]).status == 0
+}
+
+/// Defer an operation that returns EINTR even with a restarting handler.
+pub fn defer_interruptible_reply(caller: u32) -> bool {
+    invoke(DEFER_REPLY, caller, [DEFER_INTERRUPTIBLE, 0, 0, 0]).status == 0
 }
 
 /// Confirm that the server discarded a deferred call.
@@ -193,6 +247,24 @@ pub fn waitpid(pid: i32, options: u32) -> Result<(i32, i32), u32> {
     } else {
         Err(reply.words[0])
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitInfo {
+    pub pid: i32,
+    pub code: u32,
+    pub status: i32,
+    pub uid: u32,
+}
+
+/// Return the selected child event. WNOHANG can return None.
+pub fn waitid(idtype: u32, id: u32, options: u32) -> Result<Option<WaitInfo>, u32> {
+    let reply = invoke(dcpu32_os_abi::WAITID, id, [options, idtype, 0, 0]);
+    let [pid, code, status, uid] = reply.words;
+    if reply.status != 0 {
+        return Err(pid);
+    }
+    Ok((pid != 0).then_some(WaitInfo { pid: pid as i32, code, status: status as i32, uid }))
 }
 
 fn process_call(op: u32, pid: i32, group: i32) -> Result<i32, u32> {

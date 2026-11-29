@@ -7,7 +7,7 @@ import tarfile
 import tempfile
 
 emulator, image, *budget = sys.argv[1:]
-steps = budget[0] if budget else "6000000"
+steps = budget[0] if budget else "8500000"
 with tempfile.TemporaryDirectory() as tmp:
     volume = Path(tmp) / "volume.ustar"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:

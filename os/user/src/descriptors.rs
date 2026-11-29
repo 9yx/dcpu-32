@@ -1,28 +1,88 @@
 use crate::{
-    filesystem::Node,
-    pipe::{End, Pipes},
-    EBADF, EINVAL, EMFILE, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
+    filesystem::{Node, OpenTarget},
+    pipe::{End, FifoEnd, Pipes},
+    resource::Rlimit,
+    socket::{UnixAddress, SHUT_RD, SHUT_RDWR, SHUT_WR, SOMAXCONN}, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
-    O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
+    O_DSYNC, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_WRONLY,
 };
 use dcpu32_os_abi::MAX_TASKS;
 
-const OPEN_MAX: usize = 32;
+mod connect;
+use connect::ConnectQueue;
+use crate::record_locks::{Owner, RecordLocks};
+
+pub(crate) const OPEN_MAX: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenFile {
     Console(usize, End),
     Filesystem(usize),
     Pipe(usize, End),
+    Socket(usize),
+}
+
+const SOCKETS: usize = OPEN_MAX;
+
+#[derive(Clone, Copy)]
+pub(crate) struct LocalSocket {
+    pub(crate) queues: Option<(usize, usize)>,
+    pub(crate) binding: Option<(u64, UnixAddress)>,
+    pub(crate) peer: UnixAddress,
+    connect_error: Option<(u32, bool)>,
+    nonblocking: bool,
+    refs: usize,
+    backlog: u8,
+    pending: [u8; SOMAXCONN],
+    count: u8,
+}
+
+impl LocalSocket {
+    fn new(nonblocking: bool, queues: Option<(usize, usize)>) -> Self {
+        Self {
+            queues, binding: None, peer: UnixAddress::UNNAMED, connect_error: None, nonblocking, refs: 1,
+            backlog: 0, pending: [0; SOMAXCONN], count: 0,
+        }
+    }
+
+    pub(crate) fn has_error(&self) -> bool {
+        self.connect_error.is_some_and(|(_, unread)| unread)
+    }
+
+    pub(crate) fn take_error(&mut self) -> u32 {
+        self.connect_error.as_mut().map_or(0, |(errno, unread)| {
+            if core::mem::take(unread) { *errno } else { 0 }
+        })
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.count != 0
+    }
+
+    pub(crate) fn address(&self) -> UnixAddress {
+        self.binding.map_or(UnixAddress::UNNAMED, |(_, address)| address)
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct FileDescription {
     pub(crate) node: Node,
+    pub(crate) fifo: Option<FifoEnd>,
     pub(crate) offset: u64,
     pub(crate) flags: u32,
     nonblocking: bool,
     refs: usize,
+}
+
+pub(crate) struct Opened {
+    pub(crate) fd: u32,
+    pub(crate) waiting: Option<FifoOpenWait>,
+}
+
+pub(crate) struct FifoOpenWait {
+    pub(crate) fd: u32,
+    pub(crate) fifo: FifoEnd,
+    pub(crate) before: u64,
 }
 
 impl FileDescription {
@@ -39,10 +99,13 @@ impl FileDescription {
 /// distinct description can be referenced per descriptor across all tasks.
 pub(crate) struct OpenFiles {
     file: [Option<FileDescription>; OPEN_MAX * MAX_TASKS],
-    released_archive: u32,
+    released_remote: [u32; 2],
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
     console: [[bool; 2]; MAX_TASKS],
+    sockets: [Option<LocalSocket>; SOCKETS],
+    connects: ConnectQueue,
+    pub(crate) locks: RecordLocks,
     pub(crate) pipes: Pipes,
 }
 
@@ -50,8 +113,11 @@ impl OpenFiles {
     pub(crate) const fn new() -> Self {
         Self {
             file: [None; OPEN_MAX * MAX_TASKS],
-            released_archive: 0,
+            released_remote: [0; 2],
             console: [[false; 2]; MAX_TASKS],
+            sockets: [None; SOCKETS],
+            connects: ConnectQueue::new(),
+            locks: RecordLocks::new(),
             pipes: Pipes::new(),
         }
     }
@@ -62,12 +128,32 @@ impl OpenFiles {
             .expect("open file description")
     }
 
+    pub(crate) fn socket(&mut self, index: usize) -> &mut LocalSocket {
+        self.sockets[index].as_mut().expect("open socket")
+    }
+
+    pub(crate) fn queue(&mut self, file: OpenFile, direction: End) -> Option<usize> {
+        match file {
+            OpenFile::Pipe(index, end) if end == direction => Some(index),
+            OpenFile::Filesystem(index) => self.file(index).fifo
+                .filter(|fifo| fifo.end == direction)
+                .map(|fifo| fifo.queue),
+            OpenFile::Socket(index) => self.socket(index).queues.map(|(input, output)| {
+                match direction {
+                    End::Read => input,
+                    End::Write => output,
+                }
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn tmp_pins(&self) -> u32 {
         self.file.iter().flatten().fold(0, |pins, file| pins | file.node.tmp_pin())
     }
 
-    pub(crate) fn take_closed_archive(&mut self) -> u32 {
-        core::mem::take(&mut self.released_archive)
+    pub(crate) fn take_closed_remote(&mut self) -> [u32; 2] {
+        core::mem::take(&mut self.released_remote)
     }
 
     fn status(&mut self, file: OpenFile) -> &mut bool {
@@ -75,6 +161,7 @@ impl OpenFiles {
             OpenFile::Filesystem(index) => &mut self.file(index).nonblocking,
             OpenFile::Console(index, end) => &mut self.console[index][end as usize],
             OpenFile::Pipe(index, end) => self.pipes.get(index).nonblocking(end),
+            OpenFile::Socket(index) => &mut self.socket(index).nonblocking,
         }
     }
 
@@ -86,24 +173,52 @@ impl OpenFiles {
         match file {
             OpenFile::Filesystem(index) => self.file(index).refs += 1,
             OpenFile::Pipe(index, end) => self.pipes.retain(index, end),
+            OpenFile::Socket(index) => self.socket(index).refs += 1,
             _ => (),
         }
     }
 
-    fn release(&mut self, file: OpenFile) {
+    fn release(&mut self, file: OpenFile, pid: u32) {
         match file {
             OpenFile::Filesystem(index) => {
                 let description = self.file(index);
                 description.refs -= 1;
+                let description = *description;
+                if !self.locks.is_empty() {
+                    if let Some(file) = description.node.locking_file() {
+                        self.locks.clear(file, Owner::Process(pid));
+                        if description.refs == 0 {
+                            self.locks.clear(file, Owner::Description(index));
+                        }
+                    }
+                }
                 if description.refs == 0 {
                     let handle = description.node.remote_handle();
                     self.file[index] = None;
+                    if let Some(fifo) = description.fifo {
+                        self.pipes.release(fifo.queue, fifo.end);
+                    }
                     if let Some(handle) = handle {
-                        self.released_archive |= 1 << handle.index();
+                        self.released_remote[handle.mount()] |= 1 << handle.index();
                     }
                 }
             }
             OpenFile::Pipe(index, end) => self.pipes.release(index, end),
+            OpenFile::Socket(index) => {
+                let socket = self.socket(index);
+                socket.refs -= 1;
+                if socket.refs == 0 {
+                    self.connects.close(index);
+                    let socket = self.sockets[index].take().unwrap();
+                    for &pending in &socket.pending[..usize::from(socket.count)] {
+                        self.release(OpenFile::Socket(usize::from(pending)), pid);
+                    }
+                    if let Some((input, output)) = socket.queues {
+                        self.pipes.release(input, End::Read);
+                        self.pipes.release(output, End::Write);
+                    }
+                }
+            }
             _ => (),
         }
     }
@@ -114,6 +229,8 @@ impl OpenFiles {
 pub(crate) struct Descriptors {
     slots: [Option<OpenFile>; OPEN_MAX],
     flags: [u8; OPEN_MAX],
+    pid: u32,
+    open_limit: Rlimit,
 }
 
 impl Descriptors {
@@ -121,17 +238,20 @@ impl Descriptors {
         Self {
             slots: [None; OPEN_MAX],
             flags: [0; OPEN_MAX],
+            pid: 0,
+            open_limit: Rlimit { rlim_cur: OPEN_MAX as u32, rlim_max: OPEN_MAX as u32 },
         }
     }
 
     pub(crate) fn bind_console(&mut self, slot: usize) {
+        self.pid = slot as u32 + 1;
         self.slots[0] = Some(OpenFile::Console(slot, End::Read));
         self.slots[1] = Some(OpenFile::Console(slot, End::Write));
         self.slots[2] = self.slots[1];
     }
 
-    pub(crate) fn inherited(&self, files: &mut OpenFiles) -> Self {
-        let mut inherited = Self::new();
+    pub(crate) fn inherited(&self, files: &mut OpenFiles, pid: u32) -> Self {
+        let mut inherited = Self { pid, open_limit: self.open_limit, ..Self::new() };
         for (fd, file) in self.slots.iter().copied().enumerate() {
             if let Some(file) = file.filter(|_| u32::from(self.flags[fd]) & FD_CLOFORK == 0) {
                 files.retain(file);
@@ -142,10 +262,28 @@ impl Descriptors {
         inherited
     }
 
+    pub(crate) fn open_limit(&self) -> Rlimit {
+        self.open_limit
+    }
+
+    pub(crate) fn set_open_limit(&mut self, limit: Rlimit, privileged: bool) -> Result<(), u32> {
+        if limit.rlim_cur > limit.rlim_max {
+            return Err(EINVAL);
+        }
+        if limit.rlim_max > self.open_limit.rlim_max && !privileged {
+            return Err(crate::EPERM);
+        }
+        if limit.rlim_max > OPEN_MAX as u32 {
+            return Err(EINVAL);
+        }
+        self.open_limit = limit;
+        Ok(())
+    }
+
     pub(crate) fn close_all(&mut self, files: &mut OpenFiles) {
         for slot in &mut self.slots {
             if let Some(file) = slot.take() {
-                files.release(file);
+                files.release(file, self.pid);
             }
         }
         self.flags.fill(0);
@@ -159,7 +297,7 @@ impl Descriptors {
         let file = self.get(fd)?;
         self.slots[fd as usize] = None;
         self.flags[fd as usize] = 0;
-        files.release(file);
+        files.release(file, self.pid);
         Ok(0)
     }
 
@@ -195,9 +333,6 @@ impl Descriptors {
         flags: u8,
         files: &mut OpenFiles,
     ) -> Result<u32, u32> {
-        if first as usize >= OPEN_MAX {
-            return Err(EINVAL);
-        }
         let slot = self.free_slot_from(first as usize)?;
         self.replace(file, slot as u32, flags, files)
     }
@@ -209,11 +344,14 @@ impl Descriptors {
         flags: u8,
         files: &mut OpenFiles,
     ) -> Result<u32, u32> {
-        let slot = self.slots.get_mut(target as usize).ok_or(EBADF)?;
+        if target >= self.open_limit.rlim_cur {
+            return Err(EBADF);
+        }
+        let slot = &mut self.slots[target as usize];
         self.flags[target as usize] = flags;
         files.retain(file);
         if let Some(previous) = slot.replace(file) {
-            files.release(previous);
+            files.release(previous, self.pid);
         }
         Ok(target)
     }
@@ -227,6 +365,7 @@ impl Descriptors {
     ) -> Result<u32, u32> {
         let file = self.get(fd)?;
         match command {
+            F_DUPFD | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK if arg >= self.open_limit.rlim_cur => Err(EINVAL),
             F_DUPFD => self.dup_from(file, arg, 0, files),
             F_DUPFD_CLOEXEC => self.dup_from(file, arg, FD_CLOEXEC as u8, files),
             F_DUPFD_CLOFORK => self.dup_from(file, arg, FD_CLOFORK as u8, files),
@@ -239,6 +378,7 @@ impl Descriptors {
                 let status = match file {
                     OpenFile::Filesystem(index) => files.file(index).flags,
                     OpenFile::Console(_, End::Write) | OpenFile::Pipe(_, End::Write) => O_WRONLY,
+                    OpenFile::Socket(_) => O_RDWR,
                     _ => O_RDONLY,
                 };
                 Ok(status
@@ -249,7 +389,14 @@ impl Descriptors {
                     })
             }
             F_SETFL => {
-                *files.status(file) = arg & O_NONBLOCK != 0;
+                let nonblocking = arg & O_NONBLOCK != 0;
+                *files.status(file) = nonblocking;
+                if let OpenFile::Socket(index) = file {
+                    if let Some((input, output)) = files.socket(index).queues {
+                        *files.pipes.get(input).nonblocking(End::Read) = nonblocking;
+                        *files.pipes.get(output).nonblocking(End::Write) = nonblocking;
+                    }
+                }
                 if let OpenFile::Filesystem(index) = file {
                     let description = files.file(index);
                     description.flags = (description.flags & !O_APPEND) | (arg & O_APPEND);
@@ -264,25 +411,34 @@ impl Descriptors {
         &mut self,
         flags: u32,
         files: &mut OpenFiles,
-        open: impl FnOnce(&OpenFiles) -> Result<Node, u32>,
-    ) -> Result<u32, u32> {
+        open: impl FnOnce(&OpenFiles) -> Result<OpenTarget, u32>,
+    ) -> Result<Opened, u32> {
         let fd = self.free_slot_from(0)?;
         let index = files
             .file
             .iter()
             .position(Option::is_none)
             .ok_or(EMFILE)?;
-        let node = open(files)?;
+        let nonblocking = flags & O_NONBLOCK != 0;
+        let (node, fifo, waiting) = match open(files)? {
+            OpenTarget::File(node) => (node, None, None),
+            OpenTarget::Fifo(node, id, end) => {
+                let (fifo, wait) = files.pipes.open_fifo(id, end, nonblocking)?;
+                let waiting = wait.map(|before| FifoOpenWait { fd: fd as u32, fifo, before });
+                (node, Some(fifo), waiting)
+            }
+        };
         files.file[index] = Some(FileDescription {
             node,
+            fifo,
             offset: 0,
-            flags: flags & (O_ACCMODE | O_APPEND),
-            nonblocking: flags & O_NONBLOCK != 0,
+            flags: flags & (O_ACCMODE | O_APPEND | O_DSYNC | O_SYNC),
+            nonblocking,
             refs: 1,
         });
         self.slots[fd] = Some(OpenFile::Filesystem(index));
         self.flags[fd] = fd_flags(flags);
-        Ok(fd as u32)
+        Ok(Opened { fd: fd as u32, waiting })
     }
 
     pub(crate) fn pipe(&mut self, flags: u32, files: &mut OpenFiles) -> Result<(u32, u32), u32> {
@@ -300,6 +456,104 @@ impl Descriptors {
         Ok((read as u32, write as u32))
     }
 
+    pub(crate) fn socket(&mut self, flags: u32, files: &mut OpenFiles) -> Result<u32, u32> {
+        let fd = self.free_slot_from(0)?;
+        let index = files.sockets.iter().position(Option::is_none).ok_or(crate::ENFILE)?;
+        files.sockets[index] = Some(LocalSocket::new(flags & O_NONBLOCK != 0, None));
+        self.slots[fd] = Some(OpenFile::Socket(index));
+        self.flags[fd] = fd_flags(flags);
+        Ok(fd as u32)
+    }
+
+    pub(crate) fn socket_index(&self, fd: u32) -> Result<usize, u32> {
+        match self.get(fd)? {
+            OpenFile::Socket(index) => Ok(index),
+            _ => Err(ENOTSOCK),
+        }
+    }
+
+    pub(crate) fn listen(&self, fd: u32, backlog: i32, files: &mut OpenFiles) -> Result<u32, u32> {
+        let index = self.socket_index(fd)?;
+        if files.connecting(index) {
+            return Err(EINVAL);
+        }
+        let socket = files.socket(index);
+        if socket.binding.is_none() || socket.queues.is_some() {
+            return Err(EINVAL);
+        }
+        socket.backlog = backlog.clamp(1, SOMAXCONN as i32) as u8;
+        Ok(0)
+    }
+
+    pub(crate) fn accept(
+        &mut self, fd: u32, files: &mut OpenFiles, copy: impl FnOnce(&[u8]) -> Result<(), u32>,
+    ) -> Option<Result<(u32, u32), u32>> {
+        let listener = match self.socket_index(fd) {
+            Ok(index) => index,
+            Err(errno) => return Some(Err(errno)),
+        };
+        let socket = files.socket(listener);
+        if socket.backlog == 0 {
+            return Some(Err(EINVAL));
+        }
+        let fd = match self.free_slot_from(0) {
+            Ok(fd) => fd,
+            Err(errno) => return Some(Err(errno)),
+        };
+        if !socket.has_pending() {
+            return socket.nonblocking.then_some(Err(EAGAIN));
+        }
+        let accepted = usize::from(socket.pending[0]);
+        let result = (|| {
+            let address = files.socket(accepted).peer;
+            copy(address.bytes())?;
+            let socket = files.socket(listener);
+            socket.pending.copy_within(1..usize::from(socket.count), 0);
+            socket.count -= 1;
+            self.slots[fd] = Some(OpenFile::Socket(accepted));
+            self.flags[fd] = 0;
+            Ok((fd as u32, address.bytes().len() as u32))
+        })();
+        Some(result)
+    }
+
+    pub(crate) fn socket_pair(
+        &mut self, flags: u32, files: &mut OpenFiles,
+    ) -> Result<(u32, u32), u32> {
+        let first = self.free_slot_from(0)?;
+        let second = self.free_slot_from(first + 1)?;
+        let mut available = files.sockets.iter().enumerate().filter(|(_, slot)| slot.is_none());
+        let first_socket = available.next().ok_or(crate::ENFILE)?.0;
+        let second_socket = available.next().ok_or(crate::ENFILE)?.0;
+        let nonblocking = flags & O_NONBLOCK != 0;
+        let (input, output) = files.pipes.create_pair(nonblocking)?;
+        files.sockets[first_socket] = Some(LocalSocket::new(nonblocking, Some((input, output))));
+        files.sockets[second_socket] = Some(LocalSocket::new(nonblocking, Some((output, input))));
+        self.slots[first] = Some(OpenFile::Socket(first_socket));
+        self.slots[second] = Some(OpenFile::Socket(second_socket));
+        self.flags[first] = fd_flags(flags);
+        self.flags[second] = self.flags[first];
+        Ok((first as u32, second as u32))
+    }
+
+    pub(crate) fn shutdown(&self, fd: u32, how: i32, files: &mut OpenFiles) -> Result<u32, u32> {
+        let index = self.socket_index(fd)?;
+        if !matches!(how, SHUT_RD | SHUT_WR | SHUT_RDWR) {
+            return Err(EINVAL);
+        }
+        let (input, output) = files.socket(index).queues.ok_or(ENOTCONN)?;
+        if !files.pipes.peer_connected(input, output) {
+            return Err(ENOTCONN);
+        }
+        if how != SHUT_WR {
+            files.pipes.get(input).shutdown(End::Read);
+        }
+        if how != SHUT_RD {
+            files.pipes.get(output).shutdown(End::Write);
+        }
+        Ok(0)
+    }
+
     pub(crate) fn close_on_exec(&mut self, files: &mut OpenFiles) {
         for fd in 0..OPEN_MAX {
             if u32::from(self.flags[fd]) & FD_CLOEXEC != 0 {
@@ -310,7 +564,7 @@ impl Descriptors {
     }
 
     fn free_slot_from(&self, first: usize) -> Result<usize, u32> {
-        self.slots[first..]
+        self.slots.get(first..self.open_limit.rlim_cur as usize).ok_or(EMFILE)?
             .iter()
             .position(Option::is_none)
             .map(|pos| first + pos)

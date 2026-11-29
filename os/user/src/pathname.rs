@@ -1,19 +1,20 @@
 //! Per-process pathname transfer. Lookup consumes the staged path, so a
 //! retry starts with a new pathname.
 use crate::{
-    archive::{BlockDevice, File, MEMBER_PATH_MAX},
+    archive::{BlockDevice, File},
     credentials::{AccessSubject, Credentials, EXECUTE},
     filesystem::{FileSystem, Node},
-    protocol::PATH_MAX,
+    protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     tmpfs::TmpNode,
     EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
-    O_CREAT, O_DIRECTORY, O_EXCL, O_EXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SEARCH,
-    O_TRUNC, O_WRONLY,
+    O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SEARCH,
+    O_SYNC, O_TRUNC, O_WRONLY,
 };
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkingDirectory {
     Archive(Node, AbsolutePath),
+    Remote(Node),
     Temporary(TmpNode),
 }
 
@@ -31,6 +32,7 @@ impl WorkingDirectory {
     pub(crate) fn node(&self) -> Node {
         match *self {
             Self::Archive(node, _) => node,
+            Self::Remote(node) => node,
             Self::Temporary(node) => Node::Tmp(node),
         }
     }
@@ -42,17 +44,24 @@ impl WorkingDirectory {
     pub(crate) fn absolute<D: BlockDevice>(&self, fs: &mut FileSystem<'_, D>) -> Result<AbsolutePath, u32> {
         match *self {
             Self::Archive(_, path) => Ok(path),
-            Self::Temporary(node) => {
-                let mut output = [0; MEMBER_PATH_MAX];
-                fs.directory_path(Node::Tmp(node), &mut output).map(AbsolutePath::from_member)
+            Self::Remote(_) | Self::Temporary(_) => {
+                let mut output = [0; ABSOLUTE_MEMBER_MAX];
+                fs.directory_path(self.node(), &mut output).map(AbsolutePath::from_member)
             }
         }
     }
 
     pub(crate) fn tmp_pin(self) -> u32 {
         match self {
-            Self::Archive(..) => 0,
+            Self::Archive(..) | Self::Remote(_) => 0,
             Self::Temporary(node) => node.pin(),
+        }
+    }
+
+    pub(crate) fn remote(self) -> Option<crate::filesystem::RemoteHandle> {
+        match self {
+            Self::Remote(node) => node.remote_handle(),
+            _ => None,
         }
     }
 }
@@ -186,7 +195,7 @@ impl Pathname {
 
 pub(crate) fn validate_open_flags(flags: u32) -> Result<(), u32> {
     let allowed = O_ACCMODE | O_APPEND | O_CLOEXEC | O_CLOFORK | O_CREAT
-        | O_DIRECTORY | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_TRUNC;
+        | O_DIRECTORY | O_DSYNC | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_SYNC | O_TRUNC;
     if flags & !allowed != 0
         || !matches!(flags & O_ACCMODE, O_RDONLY | O_WRONLY | O_RDWR | O_SEARCH | O_EXEC)
     {
@@ -239,7 +248,7 @@ impl Resolved {
     }
 }
 
-const SYMLOOP_MAX: usize = 40;
+pub(crate) const SYMLOOP_MAX: usize = 40;
 
 pub(crate) fn lookup<D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>,

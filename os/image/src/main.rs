@@ -1,24 +1,29 @@
 //! Build the cold RAM image consumed directly by the DCPU-32 emulator.
 use dcpu32_adapters::{
     assembler,
-    board::{Board, DISK, UART},
+    board::{Board, DISK, HGC_REGS, HGC_VRAM, UART},
     elf::{Image, Layout, LoadOptions},
+    hgc::VRAM_SIZE,
     user::PROGRAM_BASE,
 };
 use dcpu32_application::boot::{populate, BootMemory, Region};
+use dcpu32_os_abi::vm;
 use dcpu32_os_abi::{
-    BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_SERVICES, BOOT_TASKS,
-    BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT,
+    BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_GRAPHICS, BOOT_SERVICES,
+    BOOT_TASKS, BOOT_TASK_COUNT, GRAPHICS_SLOT, MAX_BOOT_TASKS, SERVER_SLOT,
+    BOOT_ARCHIVE_CONFIG, boot_mount_member,
 };
 use std::{env, fs, process::ExitCode};
 
 const MIN_RAM: u32 = 16 << 20;
-const PAGE: u32 = 4096;
+const PAGE: u32 = vm::PAGE_SIZE;
 const USER_STACK: u32 = 0x8000_0000;
 
 fn layout<'a>(file: &'a [u8]) -> Result<Layout<'a>, String> {
     let mut options = LoadOptions::new(USER_STACK);
-    options.reserved = vec![0..u64::from(PAGE), 0xffff_0000..1u64 << 32];
+    options.reserved = vec![
+        0..u64::from(PAGE), u64::from(vm::START)..u64::from(vm::END), 0xffff_0000..1u64 << 32,
+    ];
     Image::parse(file)
         .and_then(|image| image.validate(&options))
         .map_err(|err| err.to_string())
@@ -26,7 +31,7 @@ fn layout<'a>(file: &'a [u8]) -> Result<Layout<'a>, String> {
 
 #[cfg(test)]
 fn build(kernel: &[u8], client: &[u8], server: &[u8]) -> Result<Vec<u8>, String> {
-    build_with_clients(kernel, client, server, None, &[])
+    build_with_clients(kernel, client, server, None, None, &[], b"/")
 }
 
 fn build_with_clients(
@@ -34,16 +39,27 @@ fn build_with_clients(
     client: &[u8],
     server: &[u8],
     archive: Option<&[u8]>,
+    graphics: Option<&[u8]>,
     extra_clients: &[Vec<u8>],
+    mount_at: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let count = extra_clients.len() + 2 + usize::from(archive.is_some());
-    if count > MAX_TASKS {
-        return Err(format!("image supports at most {MAX_TASKS} boot tasks"));
+    if boot_mount_member(mount_at).is_none() || (mount_at != b"/" && archive.is_none()) {
+        return Err("mount path must be absolute, canonical, outside /tmp and /dev, and backed by --archive".into());
+    }
+    if graphics.is_some() && archive.is_none() {
+        return Err("graphics profile requires the 9P archive profile".into());
+    }
+    let count = extra_clients.len() + 2 + usize::from(archive.is_some()) + usize::from(graphics.is_some());
+    if count > MAX_BOOT_TASKS {
+        return Err(format!("image supports at most {MAX_BOOT_TASKS} boot tasks"));
     }
     let kernel = layout(kernel).map_err(|e| format!("kernel: {e}"))?;
     let client = layout(client).map_err(|e| format!("client: {e}"))?;
     let server = layout(server).map_err(|e| format!("server: {e}"))?;
     let isolated_archive = archive.is_some();
+    let isolated_graphics = graphics.is_some();
+    let mut graphics_pages = vec![HGC_REGS];
+    graphics_pages.extend((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize));
     let mut high_water = PROGRAM_BASE;
     for segment in kernel.segments() {
         // The reset trampoline, descriptors and kernel trap stack live below
@@ -70,14 +86,16 @@ fn build_with_clients(
     for (slot, process) in [Ok(client), Ok(server)]
         .into_iter()
         .chain(archive.map(layout))
+        .chain(graphics.map(layout))
         .chain(extra)
         .enumerate()
     {
         let process = process.map_err(|error| format!("task {}: {error}", slot + 1))?;
-        let devices: &[_] = match (slot, isolated_archive) {
-            (SERVER_SLOT, false) => &[UART, DISK],
-            (SERVER_SLOT, true) => &[UART],
-            (ARCHIVE_SLOT, true) => &[DISK],
+        let devices: &[_] = match slot {
+            SERVER_SLOT if isolated_archive => &[UART],
+            SERVER_SLOT => &[UART, DISK],
+            ARCHIVE_SLOT if isolated_archive => &[DISK],
+            GRAPHICS_SLOT if isolated_graphics => &graphics_pages,
             _ => &[],
         };
         let code = process.segments().iter().map(|s| Region {
@@ -92,7 +110,19 @@ fn build_with_clients(
             data: &[],
             rights: 6,
         };
-        let (root, next) = populate(&mut board, free, code.chain([stack]), devices)?;
+        let config = (slot == ARCHIVE_SLOT && isolated_archive).then_some(Region {
+            address: BOOT_ARCHIVE_CONFIG,
+            size: PAGE,
+            data: mount_at,
+            rights: 2,
+        });
+        if config.is_some() && process.segments().iter().any(|segment| {
+            segment.va < BOOT_ARCHIVE_CONFIG + PAGE
+                && u64::from(segment.va) + u64::from(segment.mem_len) > u64::from(BOOT_ARCHIVE_CONFIG)
+        }) {
+            return Err("archive ELF overlaps its mount configuration page".into());
+        }
+        let (root, next) = populate(&mut board, free, code.chain([stack]).chain(config), devices)?;
         let descriptor = BOOT_TASKS + (core::mem::size_of::<BootTask>() * slot) as u32;
         let task: BootTask = [root, process.entry(), process.stack_top()];
         for (i, word) in task.into_iter().enumerate() {
@@ -102,7 +132,8 @@ fn build_with_clients(
     }
     board.load_ram(BOOT_TASK_COUNT, &(count as u32).to_le_bytes())?;
     board.load_ram(BOOT_FREE_RAM, &free.to_le_bytes())?;
-    let services = if isolated_archive { BOOT_ARCHIVE } else { 0 };
+    let services = u32::from(isolated_archive) * BOOT_ARCHIVE
+        | u32::from(isolated_graphics) * BOOT_GRAPHICS;
     board.load_ram(BOOT_SERVICES, &services.to_le_bytes())?;
     let mut image = board.into_ram();
     image.truncate(free as usize);
@@ -112,7 +143,7 @@ fn build_with_clients(
 fn run() -> Result<(), String> {
     let paths: Vec<_> = env::args_os().skip(1).collect();
     let [kernel, client, server, output, additional @ ..] = paths.as_slice() else {
-        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin [--archive ARCHIVE.elf] [CLIENT.elf ...]".into());
+        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin [--archive ARCHIVE.elf [--mount-at /DIRECTORY] [--graphics HGC.elf]] [CLIENT.elf ...]".into());
     };
     let read = |path| fs::read(path).map_err(|e| format!("{path:?}: {e}"));
     let (archive, additional) = match additional {
@@ -120,11 +151,21 @@ fn run() -> Result<(), String> {
         [flag] if flag == "--archive" => return Err("--archive requires an ELF path".into()),
         clients => (None, clients),
     };
-    if additional.len() + 2 + usize::from(archive.is_some()) > MAX_TASKS {
-        return Err(format!("image supports at most {MAX_TASKS} boot tasks"));
+    let (mount_at, additional) = match additional {
+        [flag, path, clients @ ..] if flag == "--mount-at" => (path.as_encoded_bytes(), clients),
+        [flag] if flag == "--mount-at" => return Err("--mount-at requires an absolute path".into()),
+        clients => (b"/".as_slice(), clients),
+    };
+    let (graphics, additional) = match additional {
+        [flag, graphics, clients @ ..] if flag == "--graphics" => (Some(read(graphics)?), clients),
+        [flag] if flag == "--graphics" => return Err("--graphics requires an ELF path".into()),
+        clients => (None, clients),
+    };
+    if additional.len() + 2 + usize::from(archive.is_some()) + usize::from(graphics.is_some()) > MAX_BOOT_TASKS {
+        return Err(format!("image supports at most {MAX_BOOT_TASKS} boot tasks"));
     }
     let additional = additional.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-    let image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, archive.as_deref(), &additional)?;
+    let image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, archive.as_deref(), graphics.as_deref(), &additional, mount_at)?;
     fs::write(output, image).map_err(|e| format!("{output:?}: {e}"))
 }
 
@@ -177,7 +218,7 @@ mod tests {
         let kernel = example(PROGRAM_BASE, b"boot", PAGE);
         let client = example(PROGRAM_BASE, b"user", PAGE * 2);
         let server = example(PROGRAM_BASE, b"uart", PAGE);
-        let image = build_with_clients(&kernel, &client, &server, None, &[client.clone()]).unwrap();
+        let image = build_with_clients(&kernel, &client, &server, None, None, &[client.clone()], b"/").unwrap();
         assert!(image.len() < MIN_RAM as usize);
         assert_eq!(word(&image, BOOT_FREE_RAM) as usize, image.len());
         assert_eq!(word(&image, BOOT_FREE_RAM) % PAGE, 0);
@@ -222,7 +263,7 @@ mod tests {
     #[test]
     fn archive_profile_moves_disk_to_its_service_task() {
         let elf = example(PROGRAM_BASE, b"test", PAGE);
-        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), &[elf.clone()]).unwrap();
+        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[elf.clone()], b"/").unwrap();
         assert_eq!(word(&image, BOOT_SERVICES), BOOT_ARCHIVE);
         assert_eq!(word(&image, BOOT_TASK_COUNT), 4);
         for (slot, devices) in [(0, (0, 0)), (1, (UART | 0x17, 0)), (2, (0, DISK | 0x17)), (3, (0, 0))] {
@@ -232,15 +273,54 @@ mod tests {
     }
 
     #[test]
+    fn mount_configuration_is_private_to_the_archive_server() {
+        let elf = example(PROGRAM_BASE, b"test", PAGE);
+        let path = b"/storage/data";
+        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[], path).unwrap();
+        let root = word(&image, BOOT_TASKS + 12 * ARCHIVE_SLOT as u32);
+        let entry = pte(&image, root, BOOT_ARCHIVE_CONFIG);
+        assert_eq!(entry & (PAGE - 1), 0x13);
+        let page = (entry & !(PAGE - 1)) as usize;
+        assert_eq!(&image[page..page + path.len() + 1], b"/storage/data\0");
+        for slot in [0, SERVER_SLOT] {
+            let root = word(&image, BOOT_TASKS + 12 * slot as u32);
+            assert_eq!(pte(&image, root, BOOT_ARCHIVE_CONFIG), 0);
+        }
+        assert!(build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[], b"/tmp/disk").is_err());
+        assert!(build_with_clients(&elf, &elf, &elf, None, None, &[], path).is_err());
+    }
+
+    #[test]
+    fn graphics_aperture_is_mapped_only_into_its_own_nx_process() {
+        let elf = example(PROGRAM_BASE, b"test", PAGE);
+        assert!(build_with_clients(&elf, &elf, &elf, None, Some(&elf), &[], b"/").is_err());
+        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), Some(&elf), &[elf.clone()], b"/").unwrap();
+        assert_eq!(word(&image, BOOT_SERVICES), BOOT_ARCHIVE | BOOT_GRAPHICS);
+        assert_eq!(word(&image, BOOT_TASK_COUNT), 5);
+        for slot in 0..5 {
+            let root = word(&image, BOOT_TASKS + 12 * slot as u32);
+            for page in core::iter::once(HGC_REGS).chain((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize)) {
+                assert_eq!(pte(&image, root, page), if slot == GRAPHICS_SLOT { page | 0x17 } else { 0 });
+            }
+            if slot == GRAPHICS_SLOT {
+                assert_eq!(pte(&image, root, UART), 0);
+                assert_eq!(pte(&image, root, DISK), 0);
+            }
+        }
+    }
+
+    #[test]
     fn invalid_layout_is_rejected_before_output() {
         let valid = example(PROGRAM_BASE, b"test", PAGE);
         let too_low = example(0x300000, b"test", PAGE);
         let io_collision = example(UART, b"test", PAGE);
         let stack_collision = example(USER_STACK - PAGE, b"test", PAGE);
+        let vm_collision = example(vm::START, b"test", PAGE);
         let too_large = example(PROGRAM_BASE, b"test", MIN_RAM);
         assert!(build(&too_low, &valid, &valid).is_err());
         assert!(build(&valid, &valid, &io_collision).is_err());
         assert!(build(&valid, &stack_collision, &valid).is_err());
+        assert!(build(&valid, &vm_collision, &valid).is_err());
         assert!(build(&too_large, &valid, &valid).is_err());
         assert!(build(&valid, &too_large, &valid).is_err());
     }

@@ -1,10 +1,15 @@
 //! Directory entries shared by the POSIX service and its Rust and C clients.
 
 pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
 pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
 pub const DT_FORCE_TYPE: u32 = 1;
+pub const NAME_MAX: usize = 3 * 255;
+const NAME_BYTES: usize = (NAME_MAX + 1).next_multiple_of(8);
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -13,10 +18,11 @@ pub struct DirEntry {
     pub d_reclen: u16,
     pub d_type: u8,
     reserved: [u8; 5],
-    pub d_name: [u8; 256],
+    pub d_name: [u8; NAME_BYTES],
 }
 
-pub(crate) const DIRENT_BYTES: usize = 272;
+pub(crate) const LEGACY_DIRENT_BYTES: usize = 272;
+pub(crate) const DIRENT_BYTES: usize = 16 + NAME_BYTES;
 const _: () = {
     assert!(core::mem::size_of::<DirEntry>() == DIRENT_BYTES);
     assert!(core::mem::offset_of!(DirEntry, d_name) == 16);
@@ -28,12 +34,16 @@ impl DirEntry {
         d_reclen: 0,
         d_type: DT_UNKNOWN,
         reserved: [0; 5],
-        d_name: [0; 256],
+        d_name: [0; NAME_BYTES],
     };
 
     /// Filename bytes up to the terminating NUL. They need not be UTF-8.
     pub fn name(&self) -> &[u8] {
-        let end = self.d_name.iter().position(|&byte| byte == 0).unwrap_or(self.d_name.len());
+        let end = self
+            .d_name
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(self.d_name.len());
         &self.d_name[..end]
     }
 

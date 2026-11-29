@@ -8,8 +8,12 @@ root = Path(__file__).resolve().parents[1]
 host_packages = {
     "dcpu32-domain": set(),
     "dcpu32-application": {"dcpu32-domain"},
-    "dcpu32-adapters": {"dcpu32-application", "dcpu32-domain"},
-    "dcpu32": {"dcpu32-domain", "dcpu32-application", "dcpu32-adapters"},
+    "dcpu32-adapters": {"dcpu32-application", "dcpu32-domain", "dcpu32-hgc"},
+    "dcpu32-hgc": set(),
+    "dcpu32-vt510": set(),
+    "dcpu32-vt510-window": {"dcpu32-vt510", "sdl3"},
+    "dcpu32-vt510-tty": {"dcpu32-vt510", "crossterm"},
+    "dcpu32": {"dcpu32-vt510", "dcpu32-vt510-window", "dcpu32-vt510-tty", "dcpu32-domain", "dcpu32-application", "dcpu32-adapters", "sdl3"},
     "dcpu32-rust": {"dcpu32"},
 }
 
@@ -31,7 +35,8 @@ check(root / "os", {
     "dcpu32-os-abi": set(),
     "dcpu32-microkernel": {"dcpu32-os-abi"},
     "dcpu32-gdi": set(),
-    "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi"},
-    "dcpu32-programs": {"dcpu32-guest", "dcpu32-user"},
+    "dcpu32-win-user": {"dcpu32-gdi"},
+    "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi", "dcpu32-gdi"},
+    "dcpu32-programs": {"dcpu32-guest", "dcpu32-user", "dcpu32-gdi", "dcpu32-win-user"},
     "os-image": {"dcpu32-adapters", "dcpu32-application", "dcpu32-os-abi"},
 })

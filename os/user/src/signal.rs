@@ -1,14 +1,78 @@
 //! POSIX signal delivery, actions and masks.
-use crate::{transport::invoke, EINVAL};
+use crate::{transport::invoke, EINTR, EINVAL};
 use dcpu32_os_abi::signal::{KILL, SIGNAL_MASK, SIGACTION, SIGMASK, SIGPENDING};
 pub use dcpu32_os_abi::signal::{
+    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED,
+    BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, ILL_PRVOPC, SEGV_ACCERR, SEGV_MAPERR,
+    MINSIGSTKSZ, SA_ONSTACK, SA_SIGINFO, SIGQUEUE_MAX, SIGRTMAX, SIGRTMIN, SIGSTKSZ, SI_KERNEL,
+    SI_QUEUE, SI_TIMER, SI_USER, SS_DISABLE, SS_ONSTACK,
     signal_bit, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIGABRT, SIGALRM, SIGBUS, SIGFPE, SIGHUP,
     SIGCHLD, SIGCONT, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2,
-    SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
+    SIGXCPU, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
-use dcpu32_os_abi::signal::{SIGRAISE, SIGRETURN, SIG_DFL, SIG_IGN, SIG_QUERY};
+use dcpu32_os_abi::signal::{SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIG_DFL, SIG_IGN, SIG_QUERY};
 
 pub type SigSet = u32;
+
+#[repr(C)]
+pub union SigValue {
+    pub sival_int: i32,
+    pub sival_ptr: *mut core::ffi::c_void,
+}
+
+#[repr(C)]
+pub struct SigInfo {
+    pub si_signo: i32,
+    pub si_code: i32,
+    pub si_errno: i32,
+    pub si_pid: i32,
+    pub si_uid: u32,
+    pub si_addr: *mut core::ffi::c_void,
+    pub si_status: i32,
+    pub si_value: SigValue,
+}
+
+impl SigInfo {
+    pub const EMPTY: Self = Self {
+        si_signo: 0,
+        si_code: 0,
+        si_errno: 0,
+        si_pid: 0,
+        si_uid: 0,
+        si_addr: core::ptr::null_mut(),
+        si_status: 0,
+        si_value: SigValue { sival_ptr: core::ptr::null_mut() },
+    };
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignalStack {
+    pub ss_sp: *mut core::ffi::c_void,
+    pub ss_size: usize,
+    pub ss_flags: i32,
+}
+
+impl SignalStack {
+    pub const DISABLED: Self = Self { ss_sp: core::ptr::null_mut(), ss_size: 0, ss_flags: SS_DISABLE };
+}
+
+#[repr(C)]
+pub struct MachineContext {
+    pub regs: [u32; 16],
+    pub pc: u32,
+}
+
+#[repr(C)]
+pub struct UContext {
+    pub uc_link: *mut UContext,
+    pub uc_sigmask: SigSet,
+    pub uc_stack: SignalStack,
+    pub uc_mcontext: MachineContext,
+}
+
+const _: () = assert!(core::mem::size_of::<SigInfo>() == dcpu32_os_abi::signal::SIGINFO_BYTES as usize);
+const _: () = assert!(core::mem::size_of::<UContext>() == dcpu32_os_abi::signal::UCONTEXT_BYTES as usize);
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -23,7 +87,15 @@ impl SigAction {
     pub const IGNORE: Self = Self { handler: SIG_IGN as usize, mask: 0, flags: 0 };
 
     pub fn handler(handler: extern "C" fn(i32), mask: SigSet, flags: u32) -> Self {
-        Self { handler: handler as usize, mask, flags }
+        Self { handler: handler as usize, mask, flags: flags & !SA_SIGINFO }
+    }
+
+    pub fn with_info(
+        handler: unsafe extern "C" fn(i32, *mut SigInfo, *mut UContext),
+        mask: SigSet,
+        flags: u32,
+    ) -> Self {
+        Self { handler: handler as usize, mask, flags: flags | SA_SIGINFO }
     }
 
     pub fn is_default(self) -> bool {
@@ -61,8 +133,84 @@ pub fn sigprocmask(how: u32, set: Option<SigSet>) -> Result<SigSet, u32> {
     trap(SIGMASK, how, [set.unwrap_or(0), u32::from(set.is_some()), 0, 0]).map(|words| words[0])
 }
 
+/// Return the previous alternate stack, optionally installing a new one.
+///
+/// # Safety
+/// An enabled stack must be reserved for signal handling, writable and kept
+/// alive until disabled or replaced. The runtime may write to it at any time.
+pub unsafe fn sigaltstack(stack: Option<SignalStack>) -> Result<SignalStack, u32> {
+    let (mode, words) = match stack {
+        None => (0, [0; 4]),
+        Some(stack) => (1, [stack.ss_sp as u32, stack.ss_size as u32, stack.ss_flags as u32, 0]),
+    };
+    let [base, size, flags, _] = trap(dcpu32_os_abi::signal::SIGALTSTACK, mode, words)?;
+    Ok(SignalStack { ss_sp: base as *mut _, ss_size: size as usize, ss_flags: flags as i32 })
+}
+
 pub fn sigpending() -> Result<SigSet, u32> {
     trap(SIGPENDING, 0, [0; 4]).map(|words| words[0])
+}
+
+/// Replace the mask while waiting. A caught signal returns EINTR after its handler.
+pub fn sigsuspend(set: SigSet) -> Result<(), u32> {
+    trap(SIGSUSPEND, 1, [set, 0, 0, 0]).map(|_| ())
+}
+
+/// Wait for a signal using the current mask.
+pub fn pause() -> Result<(), u32> {
+    trap(SIGSUSPEND, 0, [0; 4]).map(|_| ())
+}
+
+/// Wait for and accept a blocked signal from the set without running its handler.
+pub fn sigwait(set: SigSet) -> Result<i32, u32> {
+    loop {
+        match trap(SIGWAIT, set, [0; 4]) {
+            Err(EINTR) => continue,
+            result => return result.map(|words| words[0] as i32),
+        }
+    }
+}
+
+/// Accept a blocked signal and return its cause and sender information.
+pub fn sigwaitinfo(set: SigSet) -> Result<SigInfo, u32> {
+    wait_info(set, 0, 0)
+}
+
+/// Accept a blocked signal with a relative monotonic timeout.
+pub fn sigtimedwait(set: SigSet, timeout: crate::time::Timespec) -> Result<SigInfo, u32> {
+    match crate::time::to_micros(timeout, true) {
+        Ok(duration) => wait_info(set, duration, 1),
+        // The kernel checks for already-pending signals before using the timeout.
+        Err(EINVAL) => wait_info(set, 0, 2),
+        Err(_) => wait_info(set, u64::MAX, 1),
+    }
+}
+
+fn wait_info(set: SigSet, duration: u64, mode: u32) -> Result<SigInfo, u32> {
+    let reply = invoke(dcpu32_os_abi::signal::SIGWAIT_INFO, set,
+        [duration as u32, (duration >> 32) as u32, mode, 0]);
+    let [number, code, pid, uid] = reply.words;
+    if reply.status != 0 {
+        return Err(number);
+    }
+    let code = code as i32;
+    let detail = reply.endpoint as i32;
+    let has_value = matches!(code, SI_QUEUE | SI_TIMER);
+    Ok(SigInfo {
+        si_signo: number as i32,
+        si_code: code,
+        si_pid: pid as i32,
+        si_uid: uid,
+        si_status: if has_value { 0 } else { detail },
+        si_value: SigValue { sival_int: if has_value { detail } else { 0 } },
+        ..SigInfo::EMPTY
+    })
+}
+
+/// Queue a signal to one process with the raw 32-bit value.
+/// Signal zero checks permissions without adding an event.
+pub fn sigqueue(pid: i32, signal: i32, value: u32) -> Result<(), u32> {
+    trap(dcpu32_os_abi::signal::SIGQUEUE, pid as u32, [signal as u32, value, 0, 0]).map(|_| ())
 }
 
 /// Signal a process or process group. Signal zero checks access.

@@ -5,12 +5,12 @@ use core::ptr::addr_of_mut;
 use dcpu32_os_abi::{WCONTINUED, WNOHANG, WUNTRACED};
 use dcpu32_user::signal::{
     kill, raise, sigaction, signal_bit, sigpending, sigprocmask, SigAction, SA_NOCLDSTOP,
-    SA_NOCLDWAIT, SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGUSR1,
+    SA_NOCLDWAIT, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGUSR1,
     SIGUSR2, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
 use dcpu32_user::{
     close, exit, fork, getpgid, getpgrp, getpid, getppid, getsid, open, pipe, read, setpgid,
-    seteuid, setsid, setuid, waitpid, write, EBADF, EPERM, ESRCH, O_RDONLY,
+    seteuid, setsid, setuid, waitpid, write, EAGAIN, EBADF, EPERM, ESRCH, O_RDONLY,
 };
 
 dcpu32_user::entry!(run);
@@ -149,6 +149,29 @@ fn check_stop_continue() {
     close(output).unwrap();
 }
 
+fn check_orphaned_job() {
+    let parent = fork().unwrap();
+    if parent == 0 {
+        let job = fork().unwrap();
+        if job == 0 {
+            setpgid(0, 0).unwrap();
+            let signals = signal_bit(SIGHUP).unwrap() | signal_bit(SIGCONT).unwrap();
+            sigprocmask(SIG_BLOCK, Some(signals)).unwrap();
+            raise(SIGSTOP).unwrap();
+            assert_eq!(getppid(), Ok(1));
+            assert_eq!(sigpending(), Ok(signals));
+            sigprocmask(SIG_UNBLOCK, Some(signals)).unwrap();
+            exit(99);
+        }
+        assert_eq!(waitpid(job, WUNTRACED), Ok((job, SIGSTOP << 8 | 0x7f)));
+        exit(32);
+    }
+    assert_eq!(waitpid(parent, 0), Ok((parent, 32 << 8)));
+    let (adopted, status) = waitpid(-1, 0).unwrap();
+    assert!(adopted > 1);
+    assert_eq!(status, SIGHUP);
+}
+
 extern "C" fn child_notice(number: i32) {
     assert_eq!(number, SIGCHLD);
     let visits = addr_of_mut!(CHILD_NOTICES);
@@ -180,6 +203,64 @@ fn check_child_signals() {
         assert_eq!(kill(child, 0), Err(ESRCH));
         assert_eq!(unsafe { notices.read_volatile() }, 1);
     }
+    sigaction(SIGCHLD, Some(SigAction::DEFAULT)).unwrap();
+}
+
+fn check_waitid() {
+    use dcpu32_user::signal::{SigInfo, CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED};
+    use dcpu32_user::{ffi, waitid, WaitInfo, EINVAL, P_ALL, P_PGID, P_PID, WEXITED, WNOWAIT, WSTOPPED};
+
+    const ECHILD: u32 = 10;
+    const UID: u32 = 1011;
+    const STATUS: i32 = -300;
+
+    let (input, output) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(output).unwrap();
+        setuid(UID).unwrap();
+        raise(SIGSTOP).unwrap();
+        assert_eq!(read(input, &mut [0; 1]), Ok(1));
+        exit(STATUS);
+    }
+    close(input).unwrap();
+    let id = child as u32;
+    setpgid(child, child).unwrap();
+    assert_eq!(waitid(P_PID, id, WNOHANG), Err(EINVAL));
+    assert_eq!(waitid(P_PGID, 0, WEXITED), Err(EINVAL));
+    let stopped = WaitInfo { pid: child, code: CLD_STOPPED, status: SIGSTOP, uid: UID };
+    assert_eq!(waitid(P_PID, id, WSTOPPED | WNOWAIT), Ok(Some(stopped)));
+    assert_eq!(waitid(P_PGID, id, WSTOPPED | WNOWAIT), Ok(Some(stopped)));
+    assert_eq!(waitid(P_PID, id, WEXITED | WNOHANG), Ok(None));
+    assert_eq!(waitpid(child, WUNTRACED), Ok((child, (SIGSTOP << 8) | 0x7f)));
+    assert_eq!(waitid(P_PID, id, WSTOPPED | WNOHANG), Ok(None));
+
+    let mut info = SigInfo { si_signo: -1, si_pid: -1, ..SigInfo::EMPTY };
+    assert_eq!(unsafe { ffi::waitid(P_PID, id, &mut info, (WEXITED | WNOHANG) as i32) }, 0);
+    assert_eq!((info.si_signo, info.si_pid), (0, 0));
+
+    kill(child, SIGCONT).unwrap();
+    let continued = WaitInfo { pid: child, code: CLD_CONTINUED, status: SIGCONT, uid: UID };
+    assert_eq!(waitid(P_PID, id, WCONTINUED), Ok(Some(continued)));
+    assert_eq!(write(output, b"x"), Ok(1));
+    close(output).unwrap();
+    let exited = WaitInfo { pid: child, code: CLD_EXITED, status: STATUS, uid: UID };
+    assert_eq!(waitid(P_ALL, u32::MAX, WEXITED | WNOWAIT), Ok(Some(exited)));
+    assert_eq!(unsafe { ffi::waitid(P_PID, id, &mut info, (WEXITED | WNOWAIT) as i32) }, 0);
+    assert_eq!((info.si_signo, info.si_code, info.si_status), (SIGCHLD, CLD_EXITED as i32, STATUS));
+    assert_eq!((info.si_pid, info.si_uid), (child, UID));
+    assert_eq!(waitpid(child, 0), Ok((child, (STATUS & 0xff) << 8)));
+    assert_eq!(waitid(P_PID, id, WEXITED), Err(ECHILD));
+
+    let killed = fork().unwrap();
+    if killed == 0 {
+        raise(SIGSTOP).unwrap();
+        exit(99);
+    }
+    kill(killed, SIGKILL).unwrap();
+    assert_eq!(waitid(P_PID, killed as u32, WEXITED).unwrap().map(|event| (event.pid, event.code, event.status)),
+        Some((killed, CLD_KILLED, SIGKILL)));
+    assert_eq!(waitpid(killed, 0), Err(ECHILD));
 }
 
 fn check_groups() {
@@ -216,6 +297,38 @@ fn check_groups() {
         exit(32);
     }
     assert_eq!(waitpid(session, 0), Ok((session, 32 << 8)));
+}
+
+fn check_process_limit() {
+    use dcpu32_user::config::{sysconf, SC_CHILD_MAX};
+
+    setuid(2718).unwrap();
+    let limit = sysconf(SC_CHILD_MAX).unwrap().unwrap() as usize;
+    assert_eq!(limit, 25);
+    let (input, output) = pipe().unwrap();
+    let mut children = [0; 24];
+    for pid in &mut children {
+        let child = fork().unwrap();
+        if child == 0 {
+            close(output).unwrap();
+            assert_eq!(dcpu32_user::getuid(), Ok(2718));
+            assert_eq!(read(input, &mut [0]), Ok(1));
+            exit(0);
+        }
+        *pid = child;
+    }
+    assert_eq!(fork(), Err(EAGAIN));
+    close(input).unwrap();
+    assert_eq!(write(output, &[1; 24]), Ok(24));
+    close(output).unwrap();
+    for child in children {
+        assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    }
+    let recycled = fork().unwrap();
+    if recycled == 0 {
+        exit(0);
+    }
+    assert_eq!(waitpid(recycled, 0), Ok((recycled, 0)));
 }
 
 fn run() -> i32 {
@@ -265,7 +378,10 @@ fn run() -> i32 {
     check_signals();
     check_kill();
     check_stop_continue();
+    check_orphaned_job();
     check_child_signals();
+    check_waitid();
+    check_process_limit();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))
 }

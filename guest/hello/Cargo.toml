@@ -12,3 +12,9 @@ name = "hello"
 path = "src/main.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "vt510"
+path = "src/bin/vt510.rs"
+test = false
+bench = false

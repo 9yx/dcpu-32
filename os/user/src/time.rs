@@ -1,0 +1,247 @@
+//! POSIX time interfaces for the board's microsecond clocks.
+pub use crate::stat::Timespec;
+use crate::select::Timeval;
+use crate::{EINTR, EINVAL, EIO, EOVERFLOW};
+use dcpu32_os_abi::{
+    ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US, PROCESS_TIMES, PROCESS_USAGE,
+    SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
+    TIMER_GETTIME, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
+};
+pub use dcpu32_os_abi::{RUSAGE_CHILDREN, RUSAGE_SELF};
+
+pub const CLOCK_MONOTONIC: i32 = 1;
+pub const CLOCK_REALTIME: i32 = 0;
+pub const TIMER_ABSTIME: u32 = 1;
+
+pub type TimerId = u32;
+
+#[derive(Clone, Copy)]
+pub enum TimerNotification {
+    None,
+    Signal { number: i32, value: u32 },
+}
+
+#[repr(C)]
+pub struct SignalEvent {
+    pub sigev_notify: i32,
+    pub sigev_signo: i32,
+    pub sigev_value: crate::signal::SigValue,
+    pub sigev_notify_function: Option<extern "C" fn(crate::signal::SigValue)>,
+    pub sigev_notify_attributes: *mut core::ffi::c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Itimerspec {
+    pub it_interval: Timespec,
+    pub it_value: Timespec,
+}
+
+pub fn timer_create(clock: i32, notification: Option<TimerNotification>) -> Result<TimerId, u32> {
+    let words = match notification {
+        None => [SIGEV_DEFAULT, 0, 0, 0],
+        Some(TimerNotification::None) => [SIGEV_NONE, 0, 0, 0],
+        Some(TimerNotification::Signal { number, value }) => [SIGEV_SIGNAL, number as u32, value, 0],
+    };
+    Ok(timer_trap(TIMER_CREATE, clock as u32, words)?[0])
+}
+
+pub fn timer_delete(id: TimerId) -> Result<(), u32> {
+    timer_trap(TIMER_DELETE, id, [0; 4]).map(|_| ())
+}
+
+pub fn timer_gettime(id: TimerId) -> Result<Itimerspec, u32> {
+    timer_trap(TIMER_GETTIME, id, [0; 4]).map(timer_times)
+}
+
+pub fn timer_settime(id: TimerId, flags: u32, time: Itimerspec) -> Result<Itimerspec, u32> {
+    let op = match flags {
+        0 => TIMER_SET_RELATIVE,
+        TIMER_ABSTIME => TIMER_SET_ABSOLUTE,
+        _ => return Err(EINVAL),
+    };
+    let value = to_micros(time.it_value, true)?;
+    let interval = to_micros(time.it_interval, true)?;
+    timer_trap(op, id, [value as u32, (value >> 32) as u32, interval as u32, (interval >> 32) as u32])
+        .map(timer_times)
+}
+
+pub fn timer_getoverrun(id: TimerId) -> Result<i32, u32> {
+    Ok(timer_trap(TIMER_GETOVERRUN, id, [0; 4])?[0] as i32)
+}
+
+fn timer_trap(op: u32, selector: u32, words: [u32; 4]) -> Result<[u32; 4], u32> {
+    let reply = crate::transport::invoke(op, selector, words);
+    if reply.status == 0 { Ok(reply.words) } else { Err(errno(reply.words[0])) }
+}
+
+fn timer_times([value_lo, value_hi, interval_lo, interval_hi]: [u32; 4]) -> Itimerspec {
+    Itimerspec {
+        it_value: from_micros(words_to_micros(value_lo, value_hi)),
+        it_interval: from_micros(words_to_micros(interval_lo, interval_hi)),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessTimes {
+    pub user: i32,
+    pub system: i32,
+    pub children_user: i32,
+    pub children_system: i32,
+}
+
+/// Return elapsed board time and CPU counters in sysconf(SC_CLK_TCK) units.
+pub fn times() -> Result<(i32, ProcessTimes), u32> {
+    let reply = crate::transport::invoke(PROCESS_TIMES, 0, [0; 4]);
+    if reply.status != 0 {
+        return Err(errno(reply.words[0]));
+    }
+    let [user, system, children_user, children_system] = reply.words.map(|ticks| ticks as i32);
+    Ok((reply.endpoint as i32, ProcessTimes { user, system, children_user, children_system }))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceUsage {
+    pub ru_utime: Timeval,
+    pub ru_stime: Timeval,
+}
+
+/// CPU usage of this process or accumulated at successful waits for descendants.
+pub fn getrusage(who: i32) -> Result<ResourceUsage, u32> {
+    let [user, system] = usage_micros(who)?.map(|micros| Timeval {
+        tv_sec: (micros / 1_000_000) as i64,
+        tv_usec: (micros % 1_000_000) as i32,
+    });
+    Ok(ResourceUsage { ru_utime: user, ru_stime: system })
+}
+
+/// Processor time of the current process, in microseconds.
+pub fn clock() -> Result<i32, u32> {
+    let [user, system] = usage_micros(RUSAGE_SELF)?;
+    i32::try_from(user.saturating_add(system)).map_err(|_| EOVERFLOW)
+}
+
+fn usage_micros(who: i32) -> Result<[u64; 2], u32> {
+    let reply = crate::transport::invoke(PROCESS_USAGE, who as u32, [0; 4]);
+    let [user_lo, user_hi, system_lo, system_hi] = reply.words;
+    if reply.status != 0 {
+        return Err(errno(user_lo));
+    }
+    Ok([words_to_micros(user_lo, user_hi), words_to_micros(system_lo, system_hi)])
+}
+
+fn read_operation(clock: i32) -> Result<u32, u32> {
+    match clock {
+        CLOCK_MONOTONIC => Ok(CLOCK_MONOTONIC_US),
+        CLOCK_REALTIME => Ok(CLOCK_REALTIME_US),
+        _ => Err(EINVAL),
+    }
+}
+
+pub fn clock_getres(clock: i32) -> Result<Timespec, u32> {
+    read_operation(clock)?;
+    Ok(Timespec::new(0, 1000))
+}
+
+pub fn clock_gettime(clock: i32) -> Result<Timespec, u32> {
+    clock_micros(clock).map(from_micros)
+}
+
+pub fn monotonic_micros() -> Result<u64, u32> {
+    clock_micros(CLOCK_MONOTONIC)
+}
+
+fn clock_micros(clock: i32) -> Result<u64, u32> {
+    let reply = crate::transport::invoke(read_operation(clock)?, 0, [0; 4]);
+    if reply.status == 0 {
+        Ok(words_to_micros(reply.words[0], reply.words[1]))
+    } else {
+        Err(errno(reply.words[0]))
+    }
+}
+
+pub fn clock_settime(clock: i32, time: Timespec) -> Result<(), u32> {
+    if clock != CLOCK_REALTIME {
+        return Err(EINVAL);
+    }
+    let micros = to_micros(time, false).map_err(|_| EINVAL)?;
+    let reply = crate::transport::invoke(
+        CLOCK_SET_REALTIME_US, 0, [micros as u32, (micros >> 32) as u32, 0, 0],
+    );
+    if reply.status == 0 {
+        Ok(())
+    } else {
+        Err(errno(reply.words[0]))
+    }
+}
+
+/// Schedule SIGALRM after the given seconds, or cancel with zero.
+pub fn alarm(seconds: u32) -> u32 {
+    crate::transport::invoke(ALARM, seconds, [0; 4]).words[0]
+}
+
+pub fn nanosleep(request: Timespec, remaining: Option<&mut Timespec>) -> Result<(), u32> {
+    clock_nanosleep(CLOCK_MONOTONIC, 0, request, remaining)
+}
+
+pub fn clock_nanosleep(
+    clock: i32, flags: u32, request: Timespec, remaining: Option<&mut Timespec>,
+) -> Result<(), u32> {
+    read_operation(clock)?;
+    if flags & !TIMER_ABSTIME != 0 {
+        return Err(EINVAL);
+    }
+    let micros = to_micros(request, true).map_err(|error| {
+        if flags == TIMER_ABSTIME { EINVAL } else { error }
+    })?;
+    let mode = match (clock, flags) {
+        (_, 0) => 0,
+        (CLOCK_REALTIME, _) => 2,
+        _ => 1,
+    };
+    let reply = crate::transport::invoke(
+        CLOCK_SLEEP_US, mode, [micros as u32, (micros >> 32) as u32, 0, 0],
+    );
+    if reply.status == 0 {
+        return Ok(());
+    }
+    let error = errno(reply.words[0]);
+    if error == EINTR && flags == 0 {
+        if let Some(output) = remaining {
+            let left = words_to_micros(reply.words[1], reply.words[2]);
+            let fraction = request.tv_nsec % 1000;
+            *output = if left != 0 && fraction != 0 {
+                let whole = from_micros(left - 1);
+                Timespec::new(whole.tv_sec, whole.tv_nsec + fraction)
+            } else {
+                from_micros(left)
+            };
+        }
+    }
+    Err(error)
+}
+
+pub(crate) fn to_micros(time: Timespec, round_up: bool) -> Result<u64, u32> {
+    if time.tv_sec < 0 || !(0..1_000_000_000).contains(&time.tv_nsec) {
+        return Err(EINVAL);
+    }
+    let nanos = time.tv_nsec as u32;
+    let subsecond = if round_up { nanos.div_ceil(1000) } else { nanos / 1000 };
+    (time.tv_sec as u64).checked_mul(1_000_000)
+        .and_then(|seconds| seconds.checked_add(u64::from(subsecond)))
+        .ok_or(EOVERFLOW)
+}
+
+fn errno(value: u32) -> u32 {
+    if value == 0 { EIO } else { value }
+}
+
+fn words_to_micros(lo: u32, hi: u32) -> u64 {
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+
+fn from_micros(value: u64) -> Timespec {
+    Timespec::new((value / 1_000_000) as i64, ((value % 1_000_000) * 1000) as i32)
+}

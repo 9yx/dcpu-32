@@ -1,0 +1,163 @@
+//! Process-local 32-bit Windows-style window and message services.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod messages;
+mod paint;
+mod windows;
+
+pub use dcpu32_gdi::{Point, Rect};
+pub use messages::*;
+pub use paint::Paint;
+pub use windows::{Class, WindowSpec};
+
+use dcpu32_gdi::Region;
+
+pub const MAX_WINDOWS: usize = 16;
+pub const MAX_CLASSES: usize = 16;
+pub const MAX_MESSAGE_QUEUE: usize = 64;
+pub const MAX_TITLE_BYTES: usize = 96;
+const MAX_CLASS_NAME_BYTES: usize = 32;
+const MAX_TIMERS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct WindowHandle(u32);
+
+impl WindowHandle {
+    pub const DESKTOP: Self = Self(1);
+
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct ClassHandle(u32);
+
+pub type WindowProc = fn(&mut User, Message) -> i32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidWindow,
+    InvalidClass,
+    InvalidParameter,
+    NameInUse,
+    Capacity,
+    Graphics(dcpu32_gdi::Error),
+}
+
+impl From<dcpu32_gdi::Error> for Error {
+    fn from(error: dcpu32_gdi::Error) -> Self {
+        Self::Graphics(error)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Name<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Name<N> {
+    const EMPTY: Self = Self { bytes: [0; N], len: 0 };
+
+    fn new(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > N || bytes.contains(&0) {
+            return Err(Error::InvalidParameter);
+        }
+        let mut name = Self::EMPTY;
+        name.bytes[..bytes.len()].copy_from_slice(bytes);
+        name.len = bytes.len();
+        Ok(name)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+struct Window {
+    handle: WindowHandle,
+    class: Option<ClassHandle>,
+    parent: WindowHandle,
+    rect: Rect,
+    title: Name<MAX_TITLE_BYTES>,
+    damage: Region,
+    erase: bool,
+    visible: bool,
+    enabled: bool,
+    destroying: bool,
+    data: u32,
+}
+
+/// A desktop and message queue owned by one application. Device access is a
+/// responsibility of the caller; this module can run without an OS.
+pub struct User {
+    windows: [Option<Window>; MAX_WINDOWS],
+    order: [Option<WindowHandle>; MAX_WINDOWS],
+    classes: [Option<(Name<MAX_CLASS_NAME_BYTES>, Class)>; MAX_CLASSES],
+    next_handle: u32,
+    queue: [Option<Message>; MAX_MESSAGE_QUEUE],
+    queue_len: usize,
+    quit: Option<i32>,
+    focus: Option<WindowHandle>,
+    capture: Option<WindowHandle>,
+    active: Option<WindowHandle>,
+    cursor: Point,
+    timers: [Option<Timer>; MAX_TIMERS],
+    now: u32,
+}
+
+impl User {
+    pub const fn new(width: i32, height: i32) -> Self {
+        assert!(width > 0 && height > 0);
+        let mut windows = [const { None }; MAX_WINDOWS];
+        let desktop = WindowHandle::DESKTOP;
+        windows[0] = Some(Window {
+            handle: desktop,
+            class: None,
+            parent: desktop,
+            rect: Rect::new(0, 0, width, height),
+            title: Name::EMPTY,
+            damage: Region::EMPTY,
+            erase: false,
+            visible: true,
+            enabled: true,
+            destroying: false,
+            data: 0,
+        });
+        Self {
+            windows,
+            order: [None; MAX_WINDOWS],
+            classes: [None; MAX_CLASSES],
+            next_handle: 2,
+            queue: [None; MAX_MESSAGE_QUEUE],
+            queue_len: 0,
+            quit: None,
+            focus: None,
+            capture: None,
+            active: None,
+            cursor: Point::new(0, 0),
+            timers: [None; MAX_TIMERS],
+            now: 0,
+        }
+    }
+
+    fn window(&self, handle: WindowHandle) -> Result<&Window, Error> {
+        self.windows
+            .iter()
+            .flatten()
+            .find(|item| item.handle == handle)
+            .ok_or(Error::InvalidWindow)
+    }
+
+    fn window_mut(&mut self, handle: WindowHandle) -> Result<&mut Window, Error> {
+        self.windows
+            .iter_mut()
+            .flatten()
+            .find(|item| item.handle == handle)
+            .ok_or(Error::InvalidWindow)
+    }
+}

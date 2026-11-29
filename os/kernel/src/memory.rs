@@ -1,17 +1,21 @@
-//! Physical memory adapter for fork and exec. Each task owns two banks.
-//! Exec builds in the inactive one until the scheduler commits its new root.
+//! Physical memory adapter for private address spaces. Page tables own
+//! the frames they reference in the free RAM pool.
 #[path = "exec.rs"]
 mod exec;
+mod anonymous;
+mod frames;
 
-use crate::scheduler::{BufferCopy, ExecImage, ExecRequest};
-use core::{ops::Range, ptr};
-use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, MAX_TASKS};
+use crate::scheduler::{BufferCopy, BufferOperation, ExecImage, ExecRequest, VectorCopy};
+use core::{ptr, slice};
+use dcpu32_os_abi::{vm, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_VECTOR_MAX};
+use frames::FramePool;
 
-const PAGE: u32 = 4096;
+const PAGE: u32 = vm::PAGE_SIZE;
 const _: () = assert!(IO_BUFFER_MAX <= PAGE as usize);
 const ENTRIES: u32 = PAGE / 4;
 const FRAME: u32 = !(PAGE - 1);
 const ENOMEM: u32 = 12;
+const EINVAL: u32 = 22;
 const EFAULT: u32 = 14;
 // Dispatch uses the root page number as a 16-bit ASID.
 const ASID_LIMIT: u32 = PAGE * (1 << 16);
@@ -19,8 +23,7 @@ const ASID_LIMIT: u32 = PAGE * (1 << 16);
 pub struct ForkMemory {
     lower: u32,
     limit: u32,
-    // Kernel-owned staging area in BSS, reused by the single supervisor.
-    image: [u8; EXEC_IMAGE_MAX],
+    frames: FramePool,
 }
 
 impl ForkMemory {
@@ -28,35 +31,22 @@ impl ForkMemory {
         Self {
             lower: 0,
             limit: 0,
-            image: [0; EXEC_IMAGE_MAX],
+            frames: FramePool::new(),
         }
     }
 
     pub fn configure(&mut self, lower: u32, ram: u32) {
         self.lower = lower;
         self.limit = ram.min(ASID_LIMIT) & FRAME;
+        self.frames.configure(lower, self.limit);
     }
 
-    fn arena(&self, slot: usize, bank: u32) -> Result<Range<u32>, u32> {
-        if slot >= MAX_TASKS || bank > 1 || self.lower == 0 || self.lower % PAGE != 0 {
-            return Err(ENOMEM);
-        }
-        let pages = self.limit.saturating_sub(self.lower) / PAGE / (2 * MAX_TASKS as u32);
-        if pages == 0 {
-            return Err(ENOMEM);
-        }
-        let length = pages * PAGE;
-        let start = self.lower + (2 * slot as u32 + bank) * length;
-        Ok(start..start + length)
-    }
-
-    /// The scheduler supplies an existing trusted root and a free task slot.
+    /// The scheduler supplies an existing trusted root.
     /// Boot and all clones give each mapped RAM page a private frame.
-    pub fn clone_process(&mut self, parent_root: u32, child_slot: usize) -> Result<u32, u32> {
-        let arena = self.arena(child_slot, 0)?;
+    pub fn clone_process(&mut self, parent_root: u32) -> Result<u32, u32> {
         // In supervisor mode addresses are physical. Interrupts are disabled
         // until dispatch, so the validated page tables cannot change underneath us.
-        let root = unsafe { self.clone_in(0, parent_root, arena)? };
+        let root = unsafe { self.clone_in(0, parent_root)? };
         publish_code(root);
         Ok(root)
     }
@@ -67,39 +57,100 @@ impl ForkMemory {
         Ok(image)
     }
 
-    pub fn copy_to_caller(&self, request: BufferCopy) -> Result<(), u32> {
-        // The supervisor enters with interrupts disabled. The kernel owns both
-        // mappings and they remain stable until the entire transfer completes.
-        unsafe { self.copy_to_caller_in(0, request) }
+    /// Release a root after the scheduler has ended its last use.
+    pub fn release_process(&mut self, root: u32) {
+        unsafe { self.release_process_in(0, root) };
+    }
+
+    // The root and its tables belong exclusively to this address space.
+    unsafe fn release_process_in(&mut self, base: usize, root: u32) {
+        let ram = Ram { base, limit: self.limit };
+        for index in 0..ENTRIES {
+            let table = unsafe { ram.word(root + index * 4).read() } & FRAME;
+            if table != 0 {
+                for page in 0..ENTRIES {
+                    let frame = unsafe { ram.word(table + page * 4).read() } & FRAME;
+                    if frame != 0 {
+                        self.frames.release(frame);
+                    }
+                }
+                self.frames.release(table);
+            }
+        }
+        self.frames.release(root);
+    }
+
+    pub fn copy_ipc(&self, operation: BufferOperation<'_>) -> Result<(), u32> {
+        // The kernel owns both mappings and dispatches no other task during a copy.
+        let ram = Ram { base: 0, limit: self.limit };
+        match operation {
+            BufferOperation::Copy(request) => unsafe { self.copy_to_caller_in(0, request) },
+            BufferOperation::ReadUser { root, address, output } => ram.copy_user(root, address, output),
+            BufferOperation::Describe { root, address, spans } => {
+                if address == 0 {
+                    return Err(EFAULT);
+                }
+                let mut bytes = [0; IO_VECTOR_MAX * 8];
+                ram.copy_user(root, address, &mut bytes[..spans.len() * 8])?;
+                for (span, entry) in spans.iter_mut().zip(bytes.chunks_exact(8)) {
+                    span.address = u32::from_le_bytes(entry[..4].try_into().unwrap());
+                    span.length = u32::from_le_bytes(entry[4..].try_into().unwrap());
+                }
+                Ok(())
+            }
+            BufferOperation::Vector(request) => unsafe { self.copy_vector_in(0, request) },
+        }
+    }
+
+    pub fn write_user(&self, root: u32, address: u32, bytes: &[u8]) -> Result<(), u32> {
+        let ram = Ram { base: 0, limit: self.limit };
+        ram.write_user(root, address, bytes)
+    }
+
+    pub fn user_mapping_present(&self, root: u32, address: u32) -> bool {
+        let ram = Ram { base: 0, limit: self.limit };
+        ram.user_mapping_present(root, address)
     }
 
     // Safety: base + each physical frame below limit is backed by board RAM.
     unsafe fn copy_to_caller_in(&self, base: usize, request: BufferCopy) -> Result<(), u32> {
-        let ram = Ram {
-            base,
-            limit: self.limit,
-        };
-        let source = ram.window(request.source_root, request.source, request.len, false)?;
-        let destination = ram.window(request.destination_root, request.destination, request.len, true)?;
-        // Byte copies require disjoint backing frames between processes.
-        let source_frames = [source.start & FRAME, source.tail];
-        let destination_frames = [destination.start & FRAME, destination.tail];
-        if source_frames.iter().any(|f| *f != 0 && destination_frames.contains(f)) {
+        let ram = Ram { base, limit: self.limit };
+        let plan = ram.copy_plan(request)?;
+        unsafe { plan.copy(&ram) };
+        Ok(())
+    }
+
+    // Safety: base + each physical frame below limit is backed by board RAM.
+    unsafe fn copy_vector_in(&self, base: usize, request: VectorCopy<'_>) -> Result<(), u32> {
+        let ram = Ram { base, limit: self.limit };
+        let mut offset = request.offset;
+        let mut done = 0;
+        let mut plans = [const { None }; IO_VECTOR_MAX];
+        for (span, plan) in request.spans.iter().zip(&mut plans) {
+            if offset >= span.length {
+                offset -= span.length;
+                continue;
+            }
+            let length = (span.length - offset).min(request.count - done);
+            let client = (request.client_root, span.address.checked_add(offset).ok_or(EFAULT)?);
+            let service = (request.service_root, request.service_address.checked_add(done).ok_or(EFAULT)?);
+            let (source, destination) = if request.to_client { (service, client) } else { (client, service) };
+            *plan = Some(ram.copy_plan(BufferCopy {
+                source_root: source.0, source: source.1,
+                destination_root: destination.0, destination: destination.1, len: length,
+            })?);
+            done += length;
+            if done == request.count {
+                break;
+            }
+            offset = 0;
+        }
+        if done != request.count {
             return Err(EFAULT);
         }
-        let mut done = 0;
-        while done < request.len {
-            let (from, available) = source.at(done, request.len);
-            let (to, space) = destination.at(done, request.len);
-            let n = available.min(space);
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    ram.word(from).cast::<u8>(),
-                    ram.word(to).cast::<u8>(),
-                    n as usize,
-                )
-            };
-            done += n;
+        // Resolve every window in the requested prefix before changing bytes.
+        for plan in plans.into_iter().flatten() {
+            unsafe { plan.copy(&ram) };
         }
         Ok(())
     }
@@ -110,16 +161,9 @@ impl ForkMemory {
         base: usize,
         request: ExecRequest,
     ) -> Result<ExecImage, u32> {
-        let first = self.arena(request.slot, 0)?;
-        let arena = if request.old_root == first.start {
-            self.arena(request.slot, 1)?
-        } else {
-            first
-        };
-        let file = self
-            .image
-            .get_mut(..request.image_len as usize)
-            .ok_or(exec::ENOEXEC)?;
+        if request.image_len as usize > EXEC_IMAGE_MAX {
+            return Err(ENOMEM);
+        }
         let mut arg_bytes = [0; EXEC_ARG_MAX];
         let args = arg_bytes
             .get_mut(..request.args_len as usize)
@@ -128,17 +172,31 @@ impl ForkMemory {
             base,
             limit: self.limit,
         };
-        ram.copy_user(request.server_root, request.image, file)?;
-        ram.copy_user(request.server_root, request.args, args)?;
-        let mut target = Destination {
-            ram,
-            root: arena.start,
-            free: arena,
+        // Only the boot POSIX service can submit EXEC_CALLER. Its root,
+        // tables and readable frames must all be in the boot image.
+        // No task runs while this source is being read.
+        let source = Ram { base, limit: self.lower };
+        source.validate_read(request.server_root, request.image, request.image_len)?;
+        source.copy_user(request.server_root, request.args, args)?;
+        let root = self.frames.take()?;
+        unsafe { ptr::write_bytes(ram.word(root), 0, ENTRIES as usize) };
+        let result = exec::load(
+            request.image_len,
+            |offset, output| source.copy_user(
+                request.server_root, request.image.checked_add(offset).ok_or(EFAULT)?, output,
+            ),
+            args,
+            &mut Destination { ram, root, frames: &mut self.frames },
+        );
+        let pc = match result {
+            Ok(pc) => pc,
+            Err(error) => {
+                unsafe { self.release_process_in(base, root) };
+                return Err(error);
+            }
         };
-        target.zero_page()?;
-        let pc = exec::load(file, args, &mut target)?;
         Ok(ExecImage {
-            root: target.root,
+            root,
             pc,
             sp: exec::STACK_TOP,
             start_block: exec::STACK_TOP,
@@ -146,12 +204,14 @@ impl ForkMemory {
     }
 
     // base is zero on hardware; tests supply an aligned backing allocation.
-    // Safety: source frames and the destination arena must be accessible RAM
+    // Safety: source frames and the pool must be accessible RAM
     // at base + physical address and be exclusively managed by the supervisor.
-    unsafe fn clone_in(&self, base: usize, parent: u32, arena: Range<u32>) -> Result<u32, u32> {
+    unsafe fn clone_in(&mut self, base: usize, parent: u32) -> Result<u32, u32> {
         let word = |address: u32| (base + address as usize) as *mut u32;
         let source_frame = |pa: u32| {
-            if pa == 0 || pa % PAGE != 0 || pa >= self.limit || arena.contains(&pa) {
+            if pa == 0 || pa % PAGE != 0 || pa >= self.limit
+                || (self.frames.contains(pa) && !self.frames.allocated(pa))
+            {
                 return Err(EFAULT);
             }
             Ok(())
@@ -184,12 +244,11 @@ impl ForkMemory {
                 frames += 1;
             }
         }
-        if frames > (arena.end - arena.start) / PAGE {
+        if frames > self.frames.available() {
             return Err(ENOMEM);
         }
 
-        let root = arena.start;
-        let mut next = root + PAGE;
+        let root = self.frames.take().expect("validated clone capacity");
         unsafe { ptr::write_bytes(word(root), 0, ENTRIES as usize) };
         for dir in 0..ENTRIES {
             let pde = unsafe { word(parent + dir * 4).read() };
@@ -197,8 +256,7 @@ impl ForkMemory {
                 continue;
             }
             let src_table = pde & FRAME;
-            let table = next;
-            next += PAGE;
+            let table = self.frames.take().expect("validated clone capacity");
             unsafe {
                 ptr::write_bytes(word(table), 0, ENTRIES as usize);
                 word(root + dir * 4).write(table | 1);
@@ -206,11 +264,11 @@ impl ForkMemory {
             for i in 0..ENTRIES {
                 let pte = unsafe { word(src_table + i * 4).read() };
                 if pte != 0 {
+                    let frame = self.frames.take().expect("validated clone capacity");
                     unsafe {
-                        ptr::copy_nonoverlapping(word(pte & FRAME), word(next), ENTRIES as usize);
-                        word(table + i * 4).write(next | (pte & !FRAME));
+                        ptr::copy_nonoverlapping(word(pte & FRAME), word(frame), ENTRIES as usize);
+                        word(table + i * 4).write(frame | (pte & !FRAME));
                     }
-                    next += PAGE;
                 }
             }
         }
@@ -251,7 +309,42 @@ impl Window {
     }
 }
 
+struct CopyPlan {
+    source: Window,
+    destination: Window,
+    len: u32,
+}
+
+impl CopyPlan {
+    unsafe fn copy(&self, ram: &Ram) {
+        let mut done = 0;
+        while done < self.len {
+            let (from, available) = self.source.at(done, self.len);
+            let (to, space) = self.destination.at(done, self.len);
+            let count = available.min(space);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    ram.word(from).cast::<u8>(), ram.word(to).cast::<u8>(), count as usize,
+                )
+            };
+            done += count;
+        }
+    }
+}
+
 impl Ram {
+    fn copy_plan(&self, request: BufferCopy) -> Result<CopyPlan, u32> {
+        let source = self.window(request.source_root, request.source, request.len, false)?;
+        let destination = self.window(request.destination_root, request.destination, request.len, true)?;
+        // Byte copies require disjoint backing frames between processes.
+        let source_frames = [source.start & FRAME, source.tail];
+        let destination_frames = [destination.start & FRAME, destination.tail];
+        if source_frames.iter().any(|f| *f != 0 && destination_frames.contains(f)) {
+            return Err(EFAULT);
+        }
+        Ok(CopyPlan { source, destination, len: request.len })
+    }
+
     fn word(&self, address: u32) -> *mut u32 {
         (self.base + address as usize) as *mut u32
     }
@@ -263,15 +356,24 @@ impl Ram {
         Ok(address)
     }
 
-    /// Translate only ordinary user RAM. Device PTEs may grant user access
-    /// but never yield a frame in the physical RAM window.
-    fn user_frame(&self, root: u32, va: u32, write: bool) -> Result<u32, u32> {
+    fn user_pte(&self, root: u32, va: u32) -> Result<u32, u32> {
         let pde = unsafe { self.word(root + (va >> 22) * 4).read() };
         if pde & !FRAME != 1 {
             return Err(EFAULT);
         }
         let table = self.frame(pde & FRAME)?;
-        let pte = unsafe { self.word(table + ((va >> 12) & 1023) * 4).read() };
+        Ok(unsafe { self.word(table + ((va >> 12) & 1023) * 4).read() })
+    }
+
+    fn user_mapping_present(&self, root: u32, va: u32) -> bool {
+        self.frame(root).and_then(|root| self.user_pte(root, va))
+            .is_ok_and(|pte| matches!(pte & !FRAME, 0x11 | 0x13 | 0x17 | 0x19 | 0x1b))
+    }
+
+    /// Translate only ordinary user RAM. Device PTEs may grant user access
+    /// but never yield a frame in the physical RAM window.
+    fn user_frame(&self, root: u32, va: u32, write: bool) -> Result<u32, u32> {
+        let pte = self.user_pte(root, va)?;
         let flags = pte & !FRAME;
         if !matches!(flags, 0x13 | 0x17 | 0x1b) || (write && flags != 0x17) {
             return Err(EFAULT);
@@ -300,6 +402,22 @@ impl Ram {
         })
     }
 
+    fn validate_read(&self, root: u32, va: u32, len: u32) -> Result<(), u32> {
+        let root = self.frame(root)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let last = va.checked_add(len - 1).ok_or(EFAULT)? & FRAME;
+        let mut page = va & FRAME;
+        loop {
+            self.user_frame(root, page, false)?;
+            if page == last {
+                return Ok(());
+            }
+            page += PAGE;
+        }
+    }
+
     fn copy_user(&self, root: u32, mut va: u32, mut output: &mut [u8]) -> Result<(), u32> {
         let root = self.frame(root)?;
         if !output.is_empty() {
@@ -321,21 +439,35 @@ impl Ram {
         }
         Ok(())
     }
+
+    fn write_user(&self, root: u32, address: u32, bytes: &[u8]) -> Result<(), u32> {
+        let len = u32::try_from(bytes.len()).map_err(|_| EFAULT)?;
+        let window = self.window(root, address, len, true)?;
+        let mut done = 0;
+        while done < len {
+            let (destination, count) = window.at(done, len);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(done as usize),
+                    self.word(destination).cast::<u8>(),
+                    count as usize,
+                )
+            };
+            done += count;
+        }
+        Ok(())
+    }
 }
 
-struct Destination {
+struct Destination<'a> {
     ram: Ram,
     root: u32,
-    free: Range<u32>,
+    frames: &'a mut FramePool,
 }
 
-impl Destination {
+impl Destination<'_> {
     fn zero_page(&mut self) -> Result<u32, u32> {
-        if self.free.is_empty() {
-            return Err(ENOMEM);
-        }
-        let frame = self.free.start;
-        self.free.start += PAGE;
+        let frame = self.frames.take()?;
         unsafe { ptr::write_bytes(self.ram.word(frame), 0, ENTRIES as usize) };
         Ok(frame)
     }
@@ -351,7 +483,7 @@ impl Destination {
         let entry = unsafe { slot.read() };
         if entry != 0 {
             if entry & !FRAME != flags {
-                return Err(exec::ENOEXEC);
+                return Err(EINVAL);
             }
             return Ok(entry & FRAME);
         }
@@ -361,21 +493,28 @@ impl Destination {
     }
 }
 
-impl exec::AddressSpace for Destination {
+impl exec::AddressSpace for Destination<'_> {
     fn region(
         &mut self,
         mut va: u32,
         mut size: u32,
-        mut data: &[u8],
+        initialized: u32,
         flags: u32,
+        mut read: impl FnMut(u32, &mut [u8]) -> Result<(), u32>,
     ) -> Result<(), u32> {
+        let mut copied = 0;
         while size > 0 {
             let offset = va & !FRAME;
             let pa = self.map(va, flags)? + offset;
             let chunk = size.min(PAGE - offset);
-            let n = data.len().min(chunk as usize);
-            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), self.ram.word(pa).cast::<u8>(), n) };
-            data = &data[n..];
+            let n = (initialized - copied).min(chunk);
+            if n != 0 {
+                // The frame is private to the destination. File reads
+                // use validated boot frames and launch data is on the kernel stack.
+                let bytes = unsafe { slice::from_raw_parts_mut(self.ram.word(pa).cast::<u8>(), n as usize) };
+                read(copied, bytes)?;
+                copied += n;
+            }
             va += chunk;
             size -= chunk;
         }
@@ -434,6 +573,15 @@ mod tests {
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(12 * PAGE), 7) }, b"3456789");
         assert_eq!(unsafe { *physical(destination - 1) }, 0xff);
         assert_eq!(unsafe { *physical(12 * PAGE + 7) }, 0xff);
+
+        let ram = Ram { base, limit: 16 * PAGE };
+        words[last_pte] = 12 * PAGE | 0x13;
+        assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij"), Err(EFAULT));
+        assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"012");
+        words[last_pte] = 12 * PAGE | 0x17;
+        assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij"), Ok(()));
+        assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"abc");
+        assert_eq!(unsafe { core::slice::from_raw_parts(physical(12 * PAGE), 7) }, b"defghij");
     }
 
     #[test]
@@ -447,8 +595,7 @@ mod tests {
         words[at(2 * PAGE)] = 3 * PAGE + 0x17;
         words[at(2 * PAGE) + 1] = 4 * PAGE + 0x1b;
         words[at(3 * PAGE)] = 17;
-        let arena = memory.arena(2, 0).unwrap();
-        let child = unsafe { memory.clone_in(base, PAGE, arena.clone()) }.unwrap();
+        let child = unsafe { memory.clone_in(base, PAGE) }.unwrap();
         let table = words[at(child)] & FRAME;
         let page = words[at(table)];
         assert_eq!(page & !FRAME, 0x17);
@@ -458,7 +605,8 @@ mod tests {
         assert_eq!(words[at(3 * PAGE)], 17);
 
         words[at(2 * PAGE) + 1] = 0;
-        unsafe { memory.clone_in(base, PAGE, arena) }.unwrap();
+        unsafe { memory.release_process_in(base, child) };
+        assert_eq!(unsafe { memory.clone_in(base, PAGE) }, Ok(child));
         assert_eq!(words[at(table) + 1], 0);
         assert_eq!(words[at(page & FRAME)], 17);
     }
@@ -468,23 +616,23 @@ mod tests {
         let mut words = std::vec![0u32; 128 * ENTRIES as usize];
         let base = words.as_mut_ptr() as usize;
         let mut memory = ForkMemory::new();
-        memory.configure(8 * PAGE, 128 * PAGE);
-        let arena = memory.arena(0, 0).unwrap();
-        words[(arena.start / 4) as usize] = 99;
+        memory.configure(8 * PAGE, 9 * PAGE);
+        let free_frame = 8 * PAGE;
+        words[(free_frame / 4) as usize] = 99;
         words[(PAGE / 4) as usize] = 2 * PAGE | 1;
-        for bad in [0xffff2000 | 0x17, 3 * PAGE | 0x1f, arena.start | 0x13] {
+        for bad in [0xffff2000 | 0x17, 3 * PAGE | 0x1f, free_frame | 0x13] {
             words[(2 * PAGE / 4) as usize] = bad;
             assert_eq!(
-                unsafe { memory.clone_in(base, PAGE, arena.clone()) },
+                unsafe { memory.clone_in(base, PAGE) },
                 Err(EFAULT)
             );
         }
         words[(2 * PAGE / 4) as usize] = 3 * PAGE | 0x17;
         assert_eq!(
-            unsafe { memory.clone_in(base, PAGE, arena.start..arena.start + PAGE) },
+            unsafe { memory.clone_in(base, PAGE) },
             Err(ENOMEM)
         );
-        assert_eq!(words[(arena.start / 4) as usize], 99);
+        assert_eq!(words[(free_frame / 4) as usize], 99);
     }
 
     // Two loadable segments, one executable instruction and a writable BSS tail.
@@ -520,7 +668,10 @@ mod tests {
     fn exec_rejects_invalid_profile_entry_ranges_permissions_and_reservations() {
         struct Sink;
         impl exec::AddressSpace for Sink {
-            fn region(&mut self, _: u32, _: u32, _: &[u8], _: u32) -> Result<(), u32> {
+            fn region(
+                &mut self, _: u32, _: u32, _: u32, _: u32,
+                _: impl FnMut(u32, &mut [u8]) -> Result<(), u32>,
+            ) -> Result<(), u32> {
                 Ok(())
             }
         }
@@ -542,6 +693,7 @@ mod tests {
             (second + 24, 2),
             (second + 8, 0x4200), // same virtual page as RX code, different rights
             (second + 8, 0x8000_0200),
+            (second + 8, vm::START + 0x200),
             (second + 8, 0x7fff_0200),
             (second + 8, 0x200),
             (second + 8, 0xffff_0200),
@@ -550,24 +702,31 @@ mod tests {
             let mut file = program();
             file[field..field + 4].copy_from_slice(&value.to_le_bytes());
             assert_eq!(
-                exec::load(&file, &[0; 4], &mut Sink),
-                Err(exec::ENOEXEC),
+                exec::load(
+                    file.len() as u32,
+                    |offset, bytes| {
+                        let offset = offset as usize;
+                        bytes.copy_from_slice(&file[offset..offset + bytes.len()]);
+                        Ok(())
+                    },
+                    &[0; 4],
+                    &mut Sink,
+                ),
+                Err(if field == 0 { exec::ENOEXEC } else { EINVAL }),
                 "field {field}, value {value:x}"
             );
         }
     }
 
     #[test]
-    fn exec_reads_noncontiguous_server_pages_and_only_replaces_the_inactive_bank() {
+    fn exec_reads_noncontiguous_server_pages_and_rolls_back_private_frames() {
         let mut words = vec![0u32; 600 * ENTRIES as usize];
         let base = words.as_mut_ptr() as usize;
         let mut memory = ForkMemory::new();
         memory.configure(8 * PAGE, 600 * PAGE);
         let file = program();
         let args = b"\x01\x00\x01\x00init\x00X=1\x00";
-        let mut req = ExecRequest {
-            old_root: 7 * PAGE,
-            slot: 2,
+        let req = ExecRequest {
             server_root: PAGE,
             image: 2 * PAGE - 7,
             image_len: file.len() as u32,
@@ -609,23 +768,29 @@ mod tests {
         );
         assert_eq!(&launch[32..], b"init\0X=1\0");
 
-        req.old_root = first.root;
         let flags = 6 * PAGE + 52 + 32 + 24 - 7;
         write(flags, &7u32.to_le_bytes());
+        let available = memory.frames.available();
         assert_eq!(
             unsafe { memory.prepare_exec_in(base, req) },
-            Err(exec::ENOEXEC)
+            Err(EINVAL)
         );
+        assert_eq!(memory.frames.available(), available);
         ram.copy_user(first.root, 0x4100, &mut state[..4]).unwrap();
         assert_eq!(&state[..4], b"code");
         write(flags, &6u32.to_le_bytes());
         let second = unsafe { memory.prepare_exec_in(base, req) }.unwrap();
         assert_ne!(second.root, first.root);
-        req.old_root = second.root;
+        unsafe { memory.release_process_in(base, first.root) };
         assert_eq!(
             unsafe { memory.prepare_exec_in(base, req) }.unwrap().root,
             first.root
         );
+        // The service cannot submit sources from the allocation pool.
+        let destination = second.root;
+        words[(2 * ENTRIES + 2) as usize] = destination | 0x13;
+        assert_eq!(unsafe { memory.prepare_exec_in(base, req) }, Err(EFAULT));
+
         // A server MMIO mapping or an execute-only page is never a readable file buffer.
         words[(2 * ENTRIES + 2) as usize] = 0xffff_2000 | 0x17;
         assert_eq!(unsafe { memory.prepare_exec_in(base, req) }, Err(EFAULT));

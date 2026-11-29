@@ -3,11 +3,16 @@
 use crate::{
     archive::BlockDevice, credentials::{Credentials, FileAccess, EXECUTE}, filesystem::{FileSystem, Node},
     pathname::AbsolutePath,
-    E2BIG, EINVAL, EISDIR, ENOEXEC,
+    E2BIG, EACCES, EINVAL, ENOMEM,
 };
-use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX};
+use dcpu32_os_abi::{exec_argument_bytes, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX, EXEC_IMAGE_MAX};
 
-pub(crate) const MAX_STRINGS: usize = 128;
+#[cfg(target_arch = "dcpu32")]
+mod search;
+#[cfg(target_arch = "dcpu32")]
+pub(crate) use search::{exec_path, execvp_with_args, DEFAULT_PATH};
+#[cfg(target_arch = "dcpu32")]
+pub use search::{execvp, execvp_iter};
 
 #[cfg(any(target_arch = "dcpu32", test))]
 pub(crate) struct Arguments {
@@ -19,17 +24,21 @@ pub(crate) struct Arguments {
 #[cfg(any(target_arch = "dcpu32", test))]
 impl Arguments {
     pub(crate) fn new() -> Self {
-        Self { bytes: [0; EXEC_ARG_MAX], used: 4, counts: [0; 2] }
+        Self { bytes: [0; EXEC_ARG_MAX], used: EXEC_ARG_HEADER_BYTES, counts: [0; 2] }
     }
 
     pub(crate) fn push(&mut self, group: usize, string: &[u8]) -> Result<(), u32> {
-        if self.counts[group] as usize == MAX_STRINGS || string.len() >= self.bytes.len() - self.used {
+        if string.len() >= self.bytes.len() - self.used {
+            return Err(E2BIG);
+        }
+        let end = self.used + string.len();
+        let count = self.counts[0] as usize + self.counts[1] as usize + 1;
+        if exec_argument_bytes(end + 1 - EXEC_ARG_HEADER_BYTES, count) > ARG_MAX {
             return Err(E2BIG);
         }
         if string.contains(&0) {
             return Err(EINVAL);
         }
-        let end = self.used + string.len();
         self.bytes[self.used..end].copy_from_slice(string);
         self.bytes[end] = 0;
         self.used = end + 1;
@@ -37,9 +46,44 @@ impl Arguments {
         Ok(())
     }
 
+    #[cfg(target_arch = "dcpu32")]
+    fn set_shell_arguments(&mut self, path: &[u8]) -> Result<(), u32> {
+        let separator = path.starts_with(b"-") || path.starts_with(b"+");
+        let prefix = [Some(b"sh".as_slice()), separator.then_some(b"--".as_slice()), Some(path)];
+        let argc = self.counts[0].saturating_sub(1) + 2 + u16::from(separator);
+        let tail = if self.counts[0] == 0 {
+            EXEC_ARG_HEADER_BYTES
+        } else {
+            self.bytes[EXEC_ARG_HEADER_BYTES..self.used]
+                .iter()
+                .position(|&byte| byte == 0)
+                .ok_or(EINVAL)? + EXEC_ARG_HEADER_BYTES + 1
+        };
+        let next = EXEC_ARG_HEADER_BYTES
+            + prefix.iter().flatten().map(|value| value.len() + 1).sum::<usize>();
+        let used = next + self.used - tail;
+        let count = argc as usize + self.counts[1] as usize;
+        if exec_argument_bytes(used - EXEC_ARG_HEADER_BYTES, count) > ARG_MAX {
+            return Err(E2BIG);
+        }
+
+        // Move the original argv[1..] and environment together.
+        self.bytes.copy_within(tail..self.used, next);
+        let mut start = EXEC_ARG_HEADER_BYTES;
+        for value in prefix.into_iter().flatten() {
+            let end = start + value.len();
+            self.bytes[start..end].copy_from_slice(value);
+            self.bytes[end] = 0;
+            start = end + 1;
+        }
+        self.counts[0] = argc;
+        self.used = used;
+        Ok(())
+    }
+
     pub(crate) fn encoded(&mut self) -> &[u8] {
         self.bytes[..2].copy_from_slice(&self.counts[0].to_le_bytes());
-        self.bytes[2..4].copy_from_slice(&self.counts[1].to_le_bytes());
+        self.bytes[2..EXEC_ARG_HEADER_BYTES].copy_from_slice(&self.counts[1].to_le_bytes());
         &self.bytes[..self.used]
     }
 }
@@ -73,7 +117,7 @@ impl ExecTransfer {
         if size > EXEC_ARG_MAX {
             return Err(E2BIG);
         }
-        if size < 4 {
+        if size < EXEC_ARG_HEADER_BYTES {
             return Err(EINVAL);
         }
         self.size = size;
@@ -86,14 +130,14 @@ impl ExecTransfer {
     }
 
     pub(crate) fn set_file<D: BlockDevice>(
-        &mut self, file: Node, path: AbsolutePath, fs: &FileSystem<'_, D>, credentials: &Credentials,
+        &mut self, file: Node, path: AbsolutePath, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
     ) -> Result<(), u32> {
         if file.is_directory() {
-            return Err(EISDIR);
+            return Err(EACCES);
         }
         fs.require_access(credentials.effective(), file, EXECUTE)?;
-        if fs.stat(file).st_size > EXEC_IMAGE_MAX as i64 {
-            return Err(ENOEXEC);
+        if fs.stat(file)?.st_size > EXEC_IMAGE_MAX as i64 {
+            return Err(ENOMEM);
         }
         self.file = Some(file);
         self.path = path;
@@ -130,20 +174,22 @@ impl ExecTransfer {
     ) -> Result<FileAccess, u32> {
         let argc = u16::from_le_bytes([args[0], args[1]]) as usize;
         let envc = u16::from_le_bytes([args[2], args[3]]) as usize;
-        if argc > MAX_STRINGS || envc > MAX_STRINGS {
+        let strings = &args[EXEC_ARG_HEADER_BYTES..];
+        if exec_argument_bytes(strings.len(), argc + envc) > ARG_MAX {
             return Err(E2BIG);
         }
-        if (args.len() > 4 && args.last() != Some(&0))
-            || args[4..].iter().filter(|&&b| b == 0).count() != argc + envc
+        if (!strings.is_empty() && strings.last() != Some(&0))
+            || strings.iter().filter(|&&b| b == 0).count() != argc + envc
         {
             return Err(EINVAL);
         }
         fs.require_access(credentials.effective(), file, EXECUTE)?;
-        let stat = fs.stat(file);
-        let elf = image.get_mut(..stat.st_size as usize).ok_or(ENOEXEC)?;
+        let stat = fs.stat(file)?;
+        let mode = fs.exec_mode(file, path, stat.st_mode)?;
+        let elf = image.get_mut(..stat.st_size as usize).ok_or(ENOMEM)?;
         fs.read_image(file, path, elf)?;
         prepare(elf, args)?;
-        Ok(FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid })
+        Ok(FileAccess { mode, uid: stat.st_uid, gid: stat.st_gid })
     }
 }
 
@@ -160,11 +206,14 @@ mod tests {
         assert_eq!(a.encoded(), b"\x02\0\x01\0foo\0\0A=B\0");
         assert_eq!(a.push(1, b"A\0B"), Err(EINVAL));
         let mut full = Arguments::new();
-        full.push(0, &[1; EXEC_ARG_MAX - 5]).unwrap();
-        assert_eq!(full.encoded().len(), EXEC_ARG_MAX);
+        let limit = crate::config::sysconf(crate::config::SC_ARG_MAX).unwrap().unwrap() as usize;
+        let text_bytes = limit - exec_argument_bytes(0, 1);
+        full.push(0, &[1; ARG_MAX][..text_bytes - 1]).unwrap();
+        assert_eq!(full.encoded().len(), text_bytes + EXEC_ARG_HEADER_BYTES);
         assert_eq!(full.push(1, b""), Err(E2BIG));
         let mut many = Arguments::new();
-        for _ in 0..MAX_STRINGS {
+        // An empty string costs one NUL and one four-byte pointer.
+        for _ in 0..(limit - 8) / 5 {
             many.push(1, b"").unwrap();
         }
         assert_eq!(many.push(1, b""), Err(E2BIG));

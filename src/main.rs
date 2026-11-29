@@ -1,21 +1,25 @@
 #![forbid(unsafe_code)]
 #[cfg(unix)]
 mod console;
+#[cfg(feature = "sdl3")]
+mod hgc_monitor;
+mod vt510;
 use dcpu32::assembler::assemble;
 use dcpu32::board::{Board, FileDisk};
 use dcpu32::cpu::{RunState, Step};
 use dcpu32::runtime::Machine;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const HELP: &str = "dcpu32 asm SOURCE IMAGE
 dcpu32 asm-elf SOURCE APPLICATION
-dcpu32 run IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--console] [--disk FILE | --disk-ro FILE]
+dcpu32 run IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--console | --vt510 | --sdl3] [--hgc [--hgc-printer NEW_FILE]] [--disk FILE | --disk-ro FILE]
 dcpu32 trace IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--disk FILE | --disk-ro FILE]
+Use --rtc-us UNIX_MICROSECONDS to fix the initial calendar clock for run or trace.
 Both run and trace accept --user APPLICATION [--arg VALUE] [--env NAME=VALUE]. In this mode IMAGE is the trap handler.
 dcpu32 elf-info APPLICATION
 Event rows: COMPLETED_STEPS tick MICROSECONDS or COMPLETED_STEPS rx BYTE (decimal)";
@@ -26,6 +30,10 @@ struct Options {
     cached: bool,
     ram: usize,
     console: bool,
+    display: Option<vt510::Display>,
+    hgc: bool,
+    hgc_printer: Option<PathBuf>,
+    rtc_us: Option<u64>,
     disk: Option<(PathBuf, bool)>,
     events: Option<PathBuf>,
     user: Option<PathBuf>,
@@ -41,6 +49,10 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
         cached: true,
         ram: 64 << 20,
         console: false,
+        display: None,
+        hgc: false,
+        hgc_printer: None,
+        rtc_us: None,
         disk: None,
         events: None,
         user: None,
@@ -58,7 +70,23 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
             "--arg" => result.args.push(i.next().ok_or(HELP)?.clone()),
             "--env" => result.env.push(i.next().ok_or(HELP)?.clone()),
             "--no-cache" => result.cached = false,
-            "--console" if !trace => result.console = true,
+            "--console" if !trace && result.display.is_none() => result.console = true,
+            "--vt510" | "--sdl3" if !trace && !result.console && result.display.is_none() => {
+                result.display = Some(if flag == "--vt510" {
+                    vt510::Display::Tty
+                } else {
+                    vt510::Display::Sdl
+                });
+            }
+            "--hgc" if !trace && !result.hgc => result.hgc = true,
+            "--hgc-printer" if !trace && result.hgc_printer.is_none() => {
+                result.hgc_printer = Some(i.next().ok_or(HELP)?.into());
+            }
+            "--rtc-us" if result.rtc_us.is_none() => {
+                result.rtc_us = Some(
+                    i.next().ok_or(HELP)?.parse().map_err(|_| "invalid RTC epoch")?
+                );
+            }
             "--ram-mib" => {
                 let mib: usize = i
                     .next()
@@ -76,11 +104,31 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
             _ => return Err(format!("invalid option: {flag}\n{HELP}")),
         }
     }
-    if result.console && result.events.is_some() {
+    if (result.console || result.display.is_some()) && result.events.is_some() {
         return Err("choose a replay file or the live console".into());
+    }
+    if result.hgc_printer.is_some() && !result.hgc {
+        return Err("--hgc-printer requires --hgc".into());
+    }
+    if result.hgc && matches!(result.display, Some(vt510::Display::Sdl)) {
+        return Err("choose one SDL3 window: --hgc or --sdl3".into());
+    }
+    if result.hgc && !cfg!(feature = "sdl3") {
+        return Err("--hgc requires a build with --features sdl3".into());
     }
     if result.user.is_none() && (!result.args.is_empty() || !result.env.is_empty()) {
         return Err("--arg and --env require --user".into());
+    }
+    if !trace
+        && !result.console
+        && !result.hgc
+        && result.display.is_none()
+        && result.events.is_none()
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+    {
+        result.display = Some(vt510::Display::Tty);
     }
     Ok(result)
 }
@@ -153,6 +201,8 @@ fn kernel_image(path: &Path, ram: usize) -> Result<Vec<u8>, String> {
 }
 
 fn execute(opts: Options, trace: bool) -> Result<(), String> {
+    let replay = opts.events.is_some();
+    let live = !replay && (opts.console || opts.display.is_some() || opts.hgc);
     let mut events = read_events(opts.events)?;
     let kernel = kernel_image(&opts.image, opts.ram)?;
     let mut m = if let Some(path) = &opts.user {
@@ -163,10 +213,33 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
     } else {
         Machine::new(Board::new(opts.ram, &kernel)?, opts.cached)
     };
+    let epoch = match opts.rtc_us {
+        Some(epoch) => epoch,
+        None if live => SystemTime::UNIX_EPOCH.elapsed()
+            .map_err(|_| "host time precedes the Unix epoch")?
+            .as_micros().try_into().map_err(|_| "host time exceeds RTC range")?,
+        None => 0,
+    };
+    m.bus = m.bus.with_realtime_epoch(epoch);
     if let Some((path, ro)) = opts.disk {
         let disk = FileDisk::open(path, ro).map_err(|e| e.to_string())?;
         m.bus.attach_disk(Box::new(disk))?;
     }
+    #[cfg(feature = "sdl3")]
+    let mut monitor = opts.hgc.then(hgc_monitor::Monitor::open).transpose()?;
+    if opts.hgc {
+        m.bus.attach_hgc();
+    }
+    let mut printer = opts
+        .hgc_printer
+        .map(|path| {
+            fs::File::create_new(&path)
+                .map(io::BufWriter::new)
+                .map_err(|e| format!("{}: {e}", path.display()))
+        })
+        .transpose()?;
+    let mut terminal = opts.display.map(vt510::Session::open).transpose()?;
+    let mut closed = false;
     #[cfg(unix)]
     let _console_mode = if opts.console {
         console::ConsoleMode::enter().map_err(|err| err.to_string())?
@@ -187,10 +260,25 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
                     Event::Rx(b) => m.bus.receive(b),
                 }
             }
-            if let Some(rx) = &rx {
+            if let Some(display) = &mut terminal {
+                if !display.poll(&mut m.bus)? {
+                    closed = true;
+                    break;
+                }
+            }
+            if live {
                 let delta = last_tick.elapsed().as_micros() as u64;
                 m.bus.tick(delta);
                 last_tick += Duration::from_micros(delta);
+            }
+            #[cfg(feature = "sdl3")]
+            if let Some(monitor) = &mut monitor {
+                if !monitor.update(m.bus.hgc().unwrap())? {
+                    closed = true;
+                    break;
+                }
+            }
+            if let Some(rx) = &rx {
                 for b in rx.try_iter().take(256) {
                     m.bus.receive(b);
                 }
@@ -209,13 +297,23 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
             };
             steps += count;
             retired += done;
+            if let Some(hgc) = m.bus.hgc_mut() {
+                let printed = hgc.take_printed();
+                if let Some(printer) = &mut printer {
+                    printer.write_all(&printed)?;
+                }
+            }
             let output = m.bus.take_output();
             if !trace && !output.is_empty() {
-                out.write_all(&output)?;
-                out.flush()?;
+                if let Some(display) = &mut terminal {
+                    display.write(&output, &mut m.bus);
+                } else {
+                    out.write_all(&output)?;
+                    out.flush()?;
+                }
             }
             if count == 0 {
-                if opts.console && m.cpu.state.run == RunState::Waiting {
+                if live && m.cpu.state.run == RunState::Waiting {
                     std::thread::sleep(Duration::from_millis(1));
                 } else {
                     break;
@@ -227,9 +325,31 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
     m.bus
         .flush_disk()
         .map_err(|e| format!("persist disk: {e}"))?;
+    if let Some(printer) = &mut printer {
+        printer
+            .flush()
+            .map_err(|e| format!("write HGC printer output: {e}"))?;
+    }
     result.map_err(|e| e.to_string())?;
+    if closed {
+        return Ok(());
+    }
     let s = &m.cpu.state;
     if !trace {
+        if s.run == RunState::Halted {
+            #[cfg(feature = "sdl3")]
+            if let Some(monitor) = &mut monitor {
+                monitor
+                    .show_final(m.bus.hgc().unwrap())
+                    .map_err(|e| e.to_string())?;
+            }
+            if !opts.hgc {
+                if let Some(display) = &mut terminal {
+                    display.show_final()?;
+                }
+            }
+        }
+        drop(terminal); // restore cooked mode before reporting the CPU state
         eprintln!(
             "{:?} steps={} retired={} PC={:#010x} A={:#010x} cause={:#x} badaddr={:#010x}",
             s.run,

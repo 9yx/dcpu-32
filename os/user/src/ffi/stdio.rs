@@ -1,0 +1,544 @@
+//! C entry points and guest descriptor adapter for byte-oriented streams.
+//!
+//! As with the rest of this runtime, each address space has one thread.
+//! A caller must keep stream arguments and C data ranges valid for the call.
+mod line;
+mod print;
+pub use line::{getdelim, getline};
+pub use print::*;
+
+use core::{
+    ffi::{c_char, c_int, c_long, c_void, CStr},
+    mem::MaybeUninit,
+    ptr,
+    slice,
+};
+
+use crate::{
+    config::STREAM_MAX,
+    stdio::{Descriptor, Stream},
+    EBADF, EINVAL, EMFILE, EOVERFLOW, F_GETFL, F_SETFL, O_ACCMODE, O_APPEND, O_CREAT,
+    O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_SET,
+};
+
+const EOF: c_int = -1;
+const BUFSIZ: usize = 1024;
+const READ: u8 = 1;
+const WRITE: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Buffering {
+    Full,
+    Line,
+    None,
+    Terminal,
+}
+
+/// Opaque C FILE, stored in its owning address space.
+pub struct File {
+    fd: c_int,
+    access: u8,
+    mode: Buffering,
+    used: bool,
+    supplied: *mut u8,
+    capacity: usize,
+    storage: [u8; BUFSIZ],
+    state: Stream,
+}
+
+impl File {
+    const fn new(fd: c_int, access: u8, mode: Buffering) -> Self {
+        Self {
+            fd, access, mode, used: false, supplied: ptr::null_mut(), capacity: BUFSIZ,
+            storage: [0; BUFSIZ], state: Stream::new(),
+        }
+    }
+
+    fn with_io<T>(
+        &mut self, index: usize, action: impl FnOnce(&mut Stream, &mut Guest, &mut [u8], bool) -> T,
+    ) -> T {
+        self.used = true;
+        if self.mode == Buffering::Terminal {
+            self.mode = if crate::tcgetattr(self.fd).is_ok() { Buffering::Line } else { Buffering::Full };
+        }
+        let buffer = if self.mode == Buffering::None {
+            &mut []
+        } else if self.supplied.is_null() {
+            &mut self.storage[..self.capacity]
+        } else {
+            // setvbuf initializes the supplied range and the caller keeps it live.
+            unsafe { slice::from_raw_parts_mut(self.supplied, self.capacity) }
+        };
+        let mut guest = Guest { fd: self.fd, index, flush_lines: self.mode != Buffering::Full };
+        action(&mut self.state, &mut guest, buffer, self.mode == Buffering::Line)
+    }
+}
+
+static mut FILES: [File; STREAM_MAX] = {
+    let mut files = [const { File::new(-1, 0, Buffering::Full) }; STREAM_MAX];
+    files[0] = File::new(0, READ, Buffering::Terminal);
+    files[1] = File::new(1, WRITE, Buffering::Terminal);
+    files[2] = File::new(2, WRITE, Buffering::None);
+    files
+};
+
+#[no_mangle]
+pub static mut stdin: *mut File = ptr::addr_of_mut!(FILES).cast::<File>();
+#[no_mangle]
+pub static mut stdout: *mut File = unsafe { ptr::addr_of_mut!(FILES).cast::<File>().add(1) };
+#[no_mangle]
+pub static mut stderr: *mut File = unsafe { ptr::addr_of_mut!(FILES).cast::<File>().add(2) };
+
+fn slot(index: usize) -> *mut File {
+    ptr::addr_of_mut!(FILES).cast::<File>().wrapping_add(index)
+}
+
+fn free_slot() -> Result<usize, u32> {
+    (3..STREAM_MAX).find(|&index| unsafe { (*slot(index)).fd < 0 }).ok_or(EMFILE)
+}
+
+fn with_file<T>(file: *mut File, action: impl FnOnce(&mut File, usize) -> Result<T, u32>) -> Result<T, u32> {
+    let index = (0..STREAM_MAX).find(|&index| slot(index) == file).ok_or(EINVAL)?;
+    let file = unsafe { &mut *slot(index) };
+    if file.fd < 0 {
+        return Err(EBADF);
+    }
+    action(file, index)
+}
+
+struct Guest {
+    fd: i32,
+    index: usize,
+    flush_lines: bool,
+}
+
+impl Descriptor for Guest {
+    fn read(&mut self, bytes: &mut [MaybeUninit<u8>]) -> Result<usize, u32> {
+        if self.flush_lines {
+            let _ = flush_streams(true, Some(self.index));
+        }
+        unsafe { crate::client::read_into(self.fd, bytes.as_mut_ptr().cast(), bytes.len()) }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, u32> {
+        crate::write(self.fd, bytes)
+    }
+
+    fn seek(&mut self, offset: i64, whence: u32) -> Result<i64, u32> {
+        crate::lseek(self.fd, offset, whence)
+    }
+
+    fn size(&mut self) -> Result<i64, u32> {
+        crate::fstat(self.fd).map(|info| info.st_size)
+    }
+}
+
+fn flush_streams(lines_only: bool, except: Option<usize>) -> Result<(), u32> {
+    let mut status = Ok(());
+    for index in 0..STREAM_MAX {
+        if except == Some(index) {
+            continue;
+        }
+        let file = unsafe { &mut *slot(index) };
+        if file.fd >= 0 && file.used && (!lines_only || file.mode == Buffering::Line) {
+            let result = file.with_io(index, |state, io, buffer, _| {
+                if lines_only { state.flush_output(io, buffer) } else { state.flush(io, buffer) }
+            });
+            status = status.and(result);
+        }
+    }
+    status
+}
+
+pub(super) fn flush_at_exit() {
+    let _ = flush_streams(false, None);
+}
+
+fn report<T>(result: Result<T, u32>, failure: T) -> T {
+    result.unwrap_or_else(|error| {
+        super::failure(error as c_int);
+        failure
+    })
+}
+
+#[derive(Clone, Copy)]
+struct OpenMode {
+    access: u8,
+    flags: u32,
+}
+
+unsafe fn c_string<'a>(text: *const c_char) -> Result<&'a [u8], u32> {
+    if text.is_null() {
+        return Err(EINVAL);
+    }
+    Ok(unsafe { CStr::from_ptr(text) }.to_bytes())
+}
+
+fn open_mode(mode: &[u8]) -> Result<OpenMode, u32> {
+    let (mut access, mut flags) = match mode.first() {
+        Some(b'r') => (READ, 0),
+        Some(b'w') => (WRITE, O_CREAT | O_TRUNC),
+        Some(b'a') => (WRITE, O_CREAT | O_APPEND),
+        _ => return Err(EINVAL),
+    };
+    let mut binary = false;
+    for ch in &mode[1..] {
+        match ch {
+            b'b' if !binary => binary = true,
+            b'+' if access != READ | WRITE => access = READ | WRITE,
+            b'x' if mode[0] == b'w' && flags & O_EXCL == 0 => flags |= O_EXCL,
+            _ => return Err(EINVAL),
+        }
+    }
+    flags |= match access {
+        READ => O_RDONLY,
+        WRITE => O_WRONLY,
+        _ => O_RDWR,
+    };
+    Ok(OpenMode { access, flags })
+}
+
+fn from_fd(index: usize, fd: c_int, access: u8) -> *mut File {
+    let file = slot(index);
+    unsafe { file.write(File::new(fd, access, Buffering::Terminal)) };
+    file
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut File {
+    report((|| {
+        let path = unsafe { c_string(path) }?;
+        let mode = open_mode(unsafe { c_string(mode) }?)?;
+        let index = free_slot()?;
+        let fd = crate::open_mode(path, mode.flags, 0o666)?;
+        Ok(from_fd(index, fd, mode.access))
+    })(), ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
+    report((|| {
+        let mode = open_mode(unsafe { c_string(mode) }?)?;
+        if mode.flags & O_EXCL != 0 {
+            return Err(EINVAL);
+        }
+        let index = free_slot()?;
+        let flags = crate::fcntl(fd, F_GETFL, 0)? as u32;
+        let access = match flags & O_ACCMODE {
+            O_RDONLY => READ,
+            O_WRONLY => WRITE,
+            O_RDWR => READ | WRITE,
+            _ => 0,
+        };
+        if mode.access & !access != 0 {
+            return Err(EINVAL);
+        }
+        if mode.flags & O_APPEND != 0 && flags & O_APPEND == 0 {
+            crate::fcntl(fd, F_SETFL, flags | O_APPEND)?;
+        }
+        Ok(from_fd(index, fd, mode.access))
+    })(), ptr::null_mut())
+}
+
+fn finish(file: &mut File, index: usize) -> Result<(), u32> {
+    let flushed = file.with_io(index, |state, io, buffer, _| state.flush(io, buffer));
+    let closed = crate::close(file.fd);
+    file.fd = -1;
+    flushed.and(closed)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, stream: *mut File) -> *mut File {
+    let result = with_file(stream, |file, index| {
+        let _ = finish(file, index);
+        let path = unsafe { c_string(path) }?;
+        let mode = open_mode(unsafe { c_string(mode) }?)?;
+        let fd = crate::open_mode(path, mode.flags, 0o666)?;
+        let buffering = if index == 2 { Buffering::None } else { Buffering::Terminal };
+        *file = File::new(fd, mode.access, buffering);
+        Ok(stream)
+    });
+    report(result, ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fclose(stream: *mut File) -> c_int {
+    report(with_file(stream, finish).map(|()| 0), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fflush(stream: *mut File) -> c_int {
+    let result = if stream.is_null() {
+        flush_streams(false, None)
+    } else {
+        with_file(stream, |file, index| file.with_io(index, |state, io, buffer, _| state.flush(io, buffer)))
+    };
+    report(result.map(|()| 0), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setvbuf(stream: *mut File, buffer: *mut c_char, mode: c_int, size: usize) -> c_int {
+    report(with_file(stream, |file, _| {
+        if file.used || size > isize::MAX as usize {
+            return Err(EINVAL);
+        }
+        file.mode = match mode {
+            0 => Buffering::Full,
+            1 => Buffering::Line,
+            2 => Buffering::None,
+            _ => return Err(EINVAL),
+        };
+        if file.mode != Buffering::None && !buffer.is_null() && size != 0 {
+            unsafe { buffer.write_bytes(0, size) };
+            file.supplied = buffer.cast();
+            file.capacity = size;
+        } else {
+            file.supplied = ptr::null_mut();
+            file.capacity = if size == 0 { BUFSIZ } else { size.min(BUFSIZ) };
+        }
+        Ok(0)
+    }), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setbuf(stream: *mut File, buffer: *mut c_char) {
+    let _ = unsafe { setvbuf(stream, buffer, if buffer.is_null() { 2 } else { 0 }, BUFSIZ) };
+}
+
+fn transfer_size(pointer: *const c_void, size: usize, count: usize) -> Result<usize, u32> {
+    let length = size.checked_mul(count).filter(|&n| n <= isize::MAX as usize).ok_or(EOVERFLOW)?;
+    if length != 0 && pointer.is_null() {
+        return Err(EINVAL);
+    }
+    Ok(length)
+}
+
+fn read_bytes(file: &mut File, index: usize, output: &mut [MaybeUninit<u8>]) -> Result<usize, (usize, u32)> {
+    if file.access & READ == 0 {
+        file.state.error = true;
+        return Err((0, EBADF));
+    }
+    file.with_io(index, |state, io, buffer, _| state.read(io, buffer, output))
+}
+
+fn write_bytes(file: &mut File, index: usize, input: &[u8]) -> Result<usize, (usize, u32)> {
+    if file.access & WRITE == 0 {
+        file.state.error = true;
+        return Err((0, EBADF));
+    }
+    file.with_io(index, |state, io, buffer, line| state.write(io, buffer, input, line))
+}
+
+fn count(result: Result<usize, (usize, u32)>) -> usize {
+    result.unwrap_or_else(|(done, error)| {
+        super::failure(error as c_int);
+        done
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fread(output: *mut c_void, size: usize, elements: usize, stream: *mut File) -> usize {
+    report((|| {
+        let length = transfer_size(output, size, elements)?;
+        if length == 0 {
+            return Ok(0);
+        }
+        let output = unsafe { slice::from_raw_parts_mut(output.cast(), length) };
+        with_file(stream, |file, index| Ok(count(read_bytes(file, index, output)) / size))
+    })(), 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fwrite(input: *const c_void, size: usize, elements: usize, stream: *mut File) -> usize {
+    report((|| {
+        let length = transfer_size(input, size, elements)?;
+        if length == 0 {
+            return Ok(0);
+        }
+        let input = unsafe { slice::from_raw_parts(input.cast(), length) };
+        with_file(stream, |file, index| Ok(count(write_bytes(file, index, input)) / size))
+    })(), 0)
+}
+
+fn get_byte(file: &mut File, index: usize) -> Result<Option<u8>, u32> {
+    let mut byte = [MaybeUninit::uninit()];
+    match read_bytes(file, index, &mut byte) {
+        Ok(0) => Ok(None),
+        Ok(_) => Ok(Some(unsafe { byte[0].assume_init() })),
+        Err((_, error)) => Err(error),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fgetc(stream: *mut File) -> c_int {
+    report(with_file(stream, get_byte).map(|byte| byte.map_or(EOF, c_int::from)), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getc(stream: *mut File) -> c_int {
+    unsafe { fgetc(stream) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getchar() -> c_int {
+    unsafe { fgetc(stdin) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut File) -> c_int {
+    if c == EOF {
+        return EOF;
+    }
+    report(with_file(stream, |file, _| {
+        if file.access & READ == 0 {
+            return Err(EBADF);
+        }
+        file.used = true;
+        let byte = c as u8;
+        Ok(if file.state.push_back(byte) { c_int::from(byte) } else { EOF })
+    }), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut File) -> *mut c_char {
+    report(with_file(stream, |file, index| {
+        if size <= 0 || output.is_null() {
+            return Err(EINVAL);
+        }
+        let mut written = 0;
+        while written < size as usize - 1 {
+            let Some(byte) = get_byte(file, index)? else {
+                if written == 0 {
+                    return Ok(ptr::null_mut());
+                }
+                break;
+            };
+            unsafe { output.add(written).write(byte as c_char) };
+            written += 1;
+            if byte == b'\n' {
+                break;
+            }
+        }
+        unsafe { output.add(written).write(0) };
+        Ok(output)
+    }), ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fputc(c: c_int, stream: *mut File) -> c_int {
+    report(with_file(stream, |file, index| {
+        write_bytes(file, index, &[c as u8]).map_err(|(_, error)| error)?;
+        Ok(c_int::from(c as u8))
+    }), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putc(c: c_int, stream: *mut File) -> c_int {
+    unsafe { fputc(c, stream) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
+    unsafe { fputc(c, stdout) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fputs(input: *const c_char, stream: *mut File) -> c_int {
+    report((|| {
+        let bytes = unsafe { c_string(input) }?;
+        with_file(stream, |file, index| write_bytes(file, index, bytes).map_err(|(_, error)| error))?;
+        Ok(0)
+    })(), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn puts(input: *const c_char) -> c_int {
+    let stream = unsafe { stdout };
+    if unsafe { fputs(input, stream) } == EOF {
+        return EOF;
+    }
+    unsafe { fputc(c_int::from(b'\n'), stream) }
+}
+
+fn seek(stream: *mut File, offset: i64, whence: c_int) -> Result<(), u32> {
+    with_file(stream, |file, index| {
+        file.with_io(index, |state, io, buffer, _| state.seek(io, buffer, offset, whence as u32))
+    })
+}
+
+fn tell(stream: *mut File) -> Result<i64, u32> {
+    with_file(stream, |file, index| {
+        let flags = crate::fcntl(file.fd, F_GETFL, 0)?;
+        let mut io = Guest { fd: file.fd, index, flush_lines: false };
+        file.state.position(&mut io, flags as u32 & O_APPEND != 0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fseek(stream: *mut File, offset: c_long, whence: c_int) -> c_int {
+    report(seek(stream, offset as i64, whence).map(|()| 0), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fseeko(stream: *mut File, offset: i64, whence: c_int) -> c_int {
+    report(seek(stream, offset, whence).map(|()| 0), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ftell(stream: *mut File) -> c_long {
+    report(tell(stream).and_then(|offset| c_long::try_from(offset).map_err(|_| EOVERFLOW)), -1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ftello(stream: *mut File) -> i64 {
+    report(tell(stream), -1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fgetpos(stream: *mut File, position: *mut i64) -> c_int {
+    report((|| {
+        if position.is_null() {
+            return Err(EINVAL);
+        }
+        unsafe { position.write(tell(stream)?) };
+        Ok(0)
+    })(), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fsetpos(stream: *mut File, position: *const i64) -> c_int {
+    if position.is_null() {
+        return report(Err(EINVAL), EOF);
+    }
+    unsafe { fseeko(stream, position.read(), SEEK_SET as c_int) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rewind(stream: *mut File) {
+    let _ = unsafe { fseeko(stream, 0, SEEK_SET as c_int) };
+    unsafe { clearerr(stream) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn clearerr(stream: *mut File) {
+    let _ = report(with_file(stream, |file, _| {
+        file.state.eof = false;
+        file.state.error = false;
+        Ok(())
+    }), ());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn feof(stream: *mut File) -> c_int {
+    report(with_file(stream, |file, _| Ok(c_int::from(file.state.eof))), 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferror(stream: *mut File) -> c_int {
+    report(with_file(stream, |file, _| Ok(c_int::from(file.state.error))), 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fileno(stream: *mut File) -> c_int {
+    report(with_file(stream, |file, _| Ok(file.fd)), EOF)
+}

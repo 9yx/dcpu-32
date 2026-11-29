@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/domain", "crates/application", "crates/adapters", "tools/dcpu32-rust"]
-default-members = [".", "crates/domain", "crates/application", "crates/adapters", "tools/dcpu32-rust"]
+members = ["crates/domain", "crates/application", "crates/adapters", "crates/hgc", "tools/dcpu32-rust", "crates/vt510", "crates/vt510-tty", "crates/vt510-window"]
+default-members = [".", "crates/domain", "crates/application", "crates/adapters", "crates/hgc", "tools/dcpu32-rust", "crates/vt510", "crates/vt510-tty", "crates/vt510-window"]
 exclude = ["guest"]
 
 [workspace.package]
@@ -25,9 +25,16 @@ rust-version.workspace = true
 description = "DCPU-32 emulator, assembler and virtual platform"
 
 [dependencies]
+dcpu32-vt510 = { path = "crates/vt510" }
+dcpu32-vt510-tty = { path = "crates/vt510-tty" }
+dcpu32-vt510-window = { path = "crates/vt510-window", optional = true }
 dcpu32-domain.workspace = true
 dcpu32-application.workspace = true
 dcpu32-adapters.workspace = true
+sdl3 = { version = "0.22.1", optional = true }
+
+[features]
+sdl3 = ["dep:sdl3", "dep:dcpu32-vt510-window", "dcpu32-vt510-window/sdl3"]
 
 [profile.release]
 lto = "thin"

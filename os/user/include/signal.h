@@ -10,6 +10,52 @@ extern "C" {
 typedef unsigned int sigset_t;
 typedef int sig_atomic_t;
 
+union sigval {
+    int sival_int;
+    void *sival_ptr;
+};
+
+#define SIGEV_NONE 0
+#define SIGEV_SIGNAL 1
+#define SIGEV_THREAD 2
+
+struct sigevent {
+    int sigev_notify;
+    int sigev_signo;
+    union sigval sigev_value;
+    void (*sigev_notify_function)(union sigval);
+    void *sigev_notify_attributes;
+};
+
+typedef struct {
+    int si_signo;
+    int si_code;
+    int si_errno;
+    pid_t si_pid;
+    uid_t si_uid;
+    void *si_addr;
+    int si_status;
+    union sigval si_value;
+} siginfo_t;
+
+typedef struct {
+    void *ss_sp;
+    size_t ss_size;
+    int ss_flags;
+} stack_t;
+
+typedef struct {
+    unsigned int regs[16];
+    unsigned int pc;
+} mcontext_t;
+
+typedef struct ucontext {
+    struct ucontext *uc_link;
+    sigset_t uc_sigmask;
+    stack_t uc_stack;
+    mcontext_t uc_mcontext;
+} ucontext_t;
+
 #define SIGHUP 1
 #define SIGINT 2
 #define SIGQUIT 3
@@ -31,6 +77,26 @@ typedef int sig_atomic_t;
 #define SIGTSTP 19
 #define SIGTTIN 20
 #define SIGTTOU 21
+#define SIGXCPU 22
+#define SIGRTMIN 25
+#define SIGRTMAX 32
+
+#define CLD_EXITED 1
+#define CLD_KILLED 2
+#define CLD_DUMPED 3
+#define CLD_TRAPPED 4
+#define CLD_STOPPED 5
+#define CLD_CONTINUED 6
+#define SI_USER 0
+#define SI_QUEUE (-1)
+#define SI_TIMER (-2)
+#define SI_KERNEL 128
+#define ILL_ILLOPC 1
+#define ILL_PRVOPC 5
+#define BUS_ADRALN 1
+#define BUS_ADRERR 2
+#define SEGV_MAPERR 1
+#define SEGV_ACCERR 2
 
 #define SIG_DFL ((void (*)(int))0)
 #define SIG_IGN ((void (*)(int))1)
@@ -43,19 +109,35 @@ typedef int sig_atomic_t;
 #define SA_RESTART 4
 #define SA_NOCLDSTOP 8
 #define SA_NOCLDWAIT 16
+#define SA_SIGINFO 32
+#define SA_ONSTACK 64
+#define SS_ONSTACK 1
+#define SS_DISABLE 2
+#define MINSIGSTKSZ 2048
+#define SIGSTKSZ 8192
 
 struct sigaction {
-    void (*sa_handler)(int);
+    union {
+        void (*sa_handler)(int);
+        void (*sa_sigaction)(int, siginfo_t *, void *);
+    };
     sigset_t sa_mask;
     int sa_flags;
 };
 
 int kill(pid_t pid, int signal);
+int sigqueue(pid_t pid, int signal, union sigval value);
 int raise(int signal);
 void (*signal(int number, void (*handler)(int)))(int);
 int sigaction(int signal, const struct sigaction *action, struct sigaction *previous);
+int sigaltstack(const stack_t *stack, stack_t *previous);
 int sigprocmask(int how, const sigset_t *set, sigset_t *previous);
 int sigpending(sigset_t *set);
+int sigsuspend(const sigset_t *mask);
+int sigwait(const sigset_t *set, int *number);
+struct timespec;
+int sigwaitinfo(const sigset_t *set, siginfo_t *info);
+int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeout);
 int sigemptyset(sigset_t *set);
 int sigfillset(sigset_t *set);
 int sigaddset(sigset_t *set, int signal);

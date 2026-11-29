@@ -9,7 +9,7 @@ pub(crate) const WRITE: u32 = 2;
 pub(crate) const READ: u32 = 4;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FileAccess {
+pub struct FileAccess {
     pub(crate) mode: u32,
     pub(crate) uid: u32,
     pub(crate) gid: u32,
@@ -54,12 +54,13 @@ pub(crate) struct Credentials {
     pub(crate) mask: u32,
     groups: [u32; NGROUPS_MAX],
     group_count: usize,
+    startup_ids_match: bool,
 }
 
 impl Credentials {
     pub(crate) const BOOT: Self = Self {
         user: Identity::ROOT, group: Identity::ROOT, mask: 0,
-        groups: [0; NGROUPS_MAX], group_count: 0,
+        groups: [0; NGROUPS_MAX], group_count: 0, startup_ids_match: true,
     };
 
     pub(crate) fn user_ids(&self) -> [u32; 3] {
@@ -91,6 +92,12 @@ impl Credentials {
         }
         self.user.saved = self.user.effective;
         self.group.saved = self.group.effective;
+        self.startup_ids_match = self.user.real == self.user.effective
+            && self.group.real == self.group.effective;
+    }
+
+    pub(crate) fn startup_ids_match(&self) -> bool {
+        self.startup_ids_match
     }
 
     pub(crate) fn supplementary_groups(&self) -> &[u32] {
@@ -117,39 +124,16 @@ impl Credentials {
         AccessSubject { uid: self.user.real, gid: self.group.real, groups: self.supplementary_groups() }
     }
 
-    pub(crate) fn owns(&self, file: FileAccess) -> bool {
-        self.privileged() || self.user.effective == file.uid
-    }
-
     pub(crate) fn permits_entry_change(&self, parent: FileAccess, entry: Option<FileAccess>) -> Result<(), u32> {
-        self.effective().permits(parent, WRITE)?;
-        if parent.mode & S_ISVTX != 0 && !self.owns(parent) && entry.is_some_and(|file| !self.owns(file)) {
-            return Err(EPERM);
-        }
-        Ok(())
+        self.effective().permits_entry_change(parent, entry)
     }
 
     pub(crate) fn ownership(&self, file: FileAccess, uid: u32, gid: u32) -> Result<(u32, u32), u32> {
-        let new_uid = if uid == u32::MAX { file.uid } else { uid };
-        let new_gid = if gid == u32::MAX { file.gid } else { gid };
-        if !self.privileged() && (!self.owns(file) || new_uid != file.uid
-            || (gid != u32::MAX && !self.effective().in_group(gid)))
-        {
-            return Err(EPERM);
-        }
-        Ok((new_uid, new_gid))
+        self.effective().ownership(file, uid, gid)
     }
 
     pub(crate) fn change_mode(&self, file: FileAccess, mode: u32) -> Result<u32, u32> {
-        if !self.owns(file) {
-            return Err(EPERM);
-        }
-        let allowed = if file.mode & S_IFMT == S_IFDIR { 0o3777 } else { 0o6777 };
-        let mut mode = mode & allowed;
-        if !self.privileged() && !self.effective().in_group(file.gid) {
-            mode &= !S_ISGID;
-        }
-        Ok(mode)
+        self.effective().change_mode(file, mode)
     }
 
     pub(crate) fn creation_access(&self, mode: u32, directory: bool, parent: FileAccess) -> FileAccess {
@@ -183,7 +167,54 @@ impl AccessSubject<'_> {
         self.uid == 0
     }
 
-    fn in_group(self, gid: u32) -> bool {
+    pub(crate) fn owns(self, file: FileAccess) -> bool {
+        self.privileged() || self.uid == file.uid
+    }
+
+    pub(crate) fn ownership(self, file: FileAccess, uid: u32, gid: u32) -> Result<(u32, u32), u32> {
+        let new_uid = if uid == u32::MAX { file.uid } else { uid };
+        let new_gid = if gid == u32::MAX { file.gid } else { gid };
+        if !self.privileged() && (!self.owns(file) || new_uid != file.uid
+            || (gid != u32::MAX && !self.in_group(gid)))
+        {
+            return Err(EPERM);
+        }
+        Ok((new_uid, new_gid))
+    }
+
+    pub(crate) fn change_mode(self, file: FileAccess, mode: u32) -> Result<u32, u32> {
+        if !self.owns(file) {
+            return Err(EPERM);
+        }
+        let allowed = if file.mode & S_IFMT == S_IFDIR { 0o3777 } else { 0o6777 };
+        let mut mode = mode & allowed;
+        if !self.privileged() && !self.in_group(file.gid) {
+            mode &= !S_ISGID;
+        }
+        Ok(mode)
+    }
+
+    pub(crate) fn change_times(self, file: FileAccess, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32> {
+        use crate::stat::TimeUpdate::{Now, Omit};
+        if times == [Omit; 2] || self.owns(file) {
+            Ok(())
+        } else if times == [Now; 2] {
+            self.permits(file, WRITE)
+        } else {
+            Err(EPERM)
+        }
+    }
+
+    pub(crate) fn permits_entry_change(self, parent: FileAccess, entry: Option<FileAccess>) -> Result<(), u32> {
+        self.permits(parent, WRITE)?;
+        if parent.mode & S_ISVTX != 0 && !self.owns(parent) && entry.is_some_and(|file| !self.owns(file))
+        {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn in_group(self, gid: u32) -> bool {
         self.gid == gid || self.groups.contains(&gid)
     }
 
@@ -251,5 +282,30 @@ mod tests {
         assert_eq!((credentials.user.real, credentials.group.real), (13, 12));
         credentials.set_group(12, true).unwrap();
         credentials.set_group(32, true).unwrap();
+    }
+
+    #[test]
+    fn startup_ids_record_both_id_pairs_until_the_next_exec() {
+        let executable = FileAccess { mode: S_IFREG | 0o755, uid: 31, gid: 32 };
+        for (mode, expected) in [(0, true), (S_ISUID, false), (S_ISGID, false)] {
+            let mut credentials = Credentials::BOOT;
+            credentials.set_group(12, false).unwrap();
+            credentials.set_user(13, false).unwrap();
+            credentials.after_exec(FileAccess { mode: executable.mode | mode, ..executable });
+            assert_eq!(credentials.startup_ids_match(), expected);
+            credentials.set_user(13, true).unwrap();
+            credentials.set_group(12, true).unwrap();
+            assert_eq!(credentials.startup_ids_match(), expected);
+            let mut child = credentials;
+            child.after_exec(executable);
+            assert!(child.startup_ids_match());
+            assert_eq!(credentials.startup_ids_match(), expected);
+        }
+
+        let mut credentials = Credentials::BOOT;
+        credentials.set_group(42, true).unwrap();
+        assert!(credentials.startup_ids_match());
+        credentials.after_exec(executable);
+        assert!(!credentials.startup_ids_match());
     }
 }

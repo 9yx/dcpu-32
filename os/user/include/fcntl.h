@@ -1,9 +1,13 @@
 #ifndef _DCPU32_FCNTL_H
 #define _DCPU32_FCNTL_H
 
+#include <sys/types.h>
+
 #define O_CLOEXEC 0x80000
 #define O_CLOFORK 0x1000000
 #define O_NONBLOCK 0x800
+#define O_DSYNC 0x1000
+#define O_SYNC 0x200000
 #define O_DIRECTORY 0x10000
 #define O_NOFOLLOW 0x20000
 #define O_SEARCH 0x40000
@@ -30,6 +34,24 @@
 #define F_SETFD 2
 #define F_GETFL 3
 #define F_SETFL 4
+#define F_GETLK 5
+#define F_SETLK 6
+#define F_SETLKW 7
+#define F_OFD_GETLK 36
+#define F_OFD_SETLK 37
+#define F_OFD_SETLKW 38
+
+#define F_RDLCK 0
+#define F_WRLCK 1
+#define F_UNLCK 2
+
+struct flock {
+    short l_type;
+    short l_whence;
+    off_t l_start __attribute__((aligned(8)));
+    off_t l_len;
+    pid_t l_pid;
+};
 #define F_DUPFD_CLOEXEC 1030
 #define F_DUPFD_CLOFORK 1031
 

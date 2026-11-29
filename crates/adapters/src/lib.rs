@@ -5,3 +5,4 @@ pub mod board;
 mod disk;
 pub mod elf;
 pub mod user;
+pub use dcpu32_hgc as hgc;

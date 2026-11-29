@@ -7,6 +7,8 @@ license = "MIT"
 [dependencies]
 dcpu32-guest = { path = "../../guest/sdk" }
 dcpu32-user = { path = "../user" }
+dcpu32-gdi = { path = "../gdi" }
+dcpu32-win-user = { path = "../win-user" }
 
 [[bin]]
 name = "sh"
@@ -29,12 +31,87 @@ test = false
 bench = false
 
 [[bin]]
+name = "date"
+test = false
+bench = false
+
+[[bin]]
+name = "time"
+test = false
+bench = false
+
+[[bin]]
+name = "chmod"
+test = false
+bench = false
+
+[[bin]]
+name = "mkdir"
+test = false
+bench = false
+
+[[bin]]
+name = "rmdir"
+test = false
+bench = false
+
+[[bin]]
+name = "ln"
+test = false
+bench = false
+
+[[bin]]
+name = "rm"
+test = false
+bench = false
+
+[[bin]]
+name = "cp"
+test = false
+bench = false
+
+[[bin]]
+name = "mv"
+test = false
+bench = false
+
+[[bin]]
+name = "printf"
+test = false
+bench = false
+
+[[bin]]
+name = "mkfifo"
+test = false
+bench = false
+
+[[bin]]
+name = "touch"
+test = false
+bench = false
+
+[[bin]]
+name = "test"
+test = false
+bench = false
+
+[[bin]]
 name = "job-probe"
 test = false
 bench = false
 
 [[bin]]
 name = "programs-probe"
+test = false
+bench = false
+
+[[bin]]
+name = "gdi-demo"
+test = false
+bench = false
+
+[[bin]]
+name = "user-demo"
 test = false
 bench = false
 

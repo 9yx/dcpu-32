@@ -1,4 +1,4 @@
-"""Exercise the interactive shell's foreground pipeline through a live terminal."""
+"""Exercise foreground and background jobs through a live terminal."""
 import os
 from pathlib import Path
 import pty
@@ -76,6 +76,16 @@ def stop_and_resume(master):
     finished = command_at_prompt(master, b"fg")
     assert b"no such unique job" in finished, finished
 
+    command_at_prompt(master, b"set -o pipefail")
+    command = b"! (exit 37) | job-probe self-stop"
+    stopped = command_at_prompt(master, command)
+    assert b"Stopped (SIGSTOP) " + command in stopped, stopped
+    command_at_prompt(master, b"set +o pipefail")
+    resumed = command_at_prompt(master, b"fg")
+    assert command + b"\r\n" in resumed, resumed
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=0\r\n" in status, status
+
 
 def suspend_terminal_reader(master):
     command = b"cat | cat"
@@ -92,12 +102,319 @@ def suspend_terminal_reader(master):
     assert b"status=147" in status, status
     listed = command_at_prompt(master, b"jobs")
     assert b"[1] + Stopped (SIGTSTP) " + command in listed, listed
+    group = command_at_prompt(master, b"jobs -p")
+    pid = re.search(rb"\r\n([1-9][0-9]*)\r\n\$ ", group)
+    assert pid, group
+    command_at_prompt(master, b"bg")
+    wait_for_job(master, b"Stopped (SIGTTIN) " + command)
+    background_pid = command_at_prompt(master, b"job-probe $!")
+    assert b"status=" + pid[1] + b"\r\n" in background_pid, background_pid
     os.write(master, b"fg\n")
     receive(master, lambda data: command + b"\r\n" in data)
     os.write(master, b"after\n")
     receive(master, lambda data: data.count(b"after\r\n") == 2)
     os.write(master, b"\x03")
     prompt(master)
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=130" in status, status
+
+
+def wait_for_job(master, state):
+    for _ in range(8):
+        result = command_at_prompt(master, b"jobs")
+        if state in result:
+            return result
+    raise AssertionError(result)
+
+
+def background_jobs(master):
+    command = b"cat | cat"
+    started = command_at_prompt(master, command + b" &")
+    pid = re.search(rb"\[1\] ([1-9][0-9]*)\r\n", started)
+    assert pid, started
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=0" in status, status
+    reported_pid = command_at_prompt(master, b"job-probe $!")
+    assert b"status=" + pid[1] + b"\r\n" in reported_pid, reported_pid
+    wait_for_job(master, b"Stopped (SIGTTIN) " + command)
+
+    child_bg = command_at_prompt(master, b"bg %1 | cat")
+    assert b"job control requires the foreground shell" in child_bg, child_bg
+    resumed = command_at_prompt(master, b"bg")
+    assert b"[1] " + command + b"\r\n" in resumed, resumed
+    wait_for_job(master, b"Stopped (SIGTTIN) " + command)
+
+    os.write(master, b"fg %1\n")
+    receive(master, lambda data: command + b"\r\n" in data)
+    os.write(master, b"from foreground\n")
+    receive(master, lambda data: data.count(b"from foreground\r\n") == 2)
+    os.write(master, b"\x03")
+    prompt(master)
+
+    started = command_at_prompt(master, b"exit 37 &")
+    completion = b"Done(37) exit 37"
+    if completion not in started:
+        wait_for_job(master, completion)
+    assert completion not in command_at_prompt(master, b"jobs")
+    assert b"\r\n/\r\n" in command_at_prompt(master, b"pwd")
+
+    command = b"cat | exit 37"
+    started = command_at_prompt(master, command + b" &")
+    assert b"Done(37)" not in started, started
+    wait_for_job(master, b"Stopped (SIGTTIN) " + command)
+    os.write(master, b"fg\n")
+    receive(master, lambda data: command + b"\r\n" in data)
+    os.write(master, b"\x04")
+    prompt(master)
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=37" in status, status
+
+
+def wait_for_background(master):
+    started = command_at_prompt(master, b"exit 37 &")
+    if b"Done(37)" not in started:
+        wait_for_job(master, b"Done(37)")
+    command_at_prompt(master, b"wait $!")
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=37" in status, status
+    command_at_prompt(master, b"wait $!")
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=127" in status, status
+
+    command = b"cat | exit 37"
+    command_at_prompt(master, command + b" &")
+    wait_for_job(master, b"Stopped (SIGTTIN) " + command)
+    command_at_prompt(master, b"wait $!")
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=37" in status, status
+    assert command not in command_at_prompt(master, b"jobs")
+    command_at_prompt(master, b"job-probe kill $!")
+
+    command_at_prompt(master, command + b" &")
+    stopped = wait_for_job(master, b"Stopped (SIGTTIN) " + command)
+    job = re.search(rb"\[([1-9][0-9]*)\].*Stopped", stopped)
+    assert job, stopped
+    waiting = b"wait %" + job[1]
+    os.write(master, waiting + b"\n")
+    response = receive(master, lambda data: waiting + b"\r\n" in data)
+    assert b"$ " not in response, response
+    assert not select.select([master], [], [], 0.05)[0], response
+    os.write(master, b"\x03")
+    prompt(master)
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=130" in status, status
+    os.write(master, b"fg %" + job[1] + b"\n")
+    receive(master, lambda data: command + b"\r\n" in data)
+    os.write(master, b"\x04")
+    prompt(master)
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=37" in status, status
+
+
+def command_lists(master):
+    bad = command_at_prompt(master, b"pwd >/tmp/bad-list; : || cat >")
+    assert b"syntax error" in bad, bad
+    assert b"cat: /tmp/bad-list:" in command_at_prompt(master, b"cat /tmp/bad-list")
+
+    line = b"cat || pwd >/tmp/or-tail; pwd >/tmp/seq-tail"
+    os.write(master, line + b"\n")
+    receive(master, lambda data: line + b"\r\n" in data)
+    os.write(master, b"ready for stop\n")
+    receive(master, lambda data: data.count(b"ready for stop\r\n") == 2)
+    os.write(master, b"\x1a")
+    stopped = prompt(master)
+    assert b"Stopped (SIGTSTP) cat" in stopped, stopped
+    os.write(master, b"fg\n")
+    receive(master, lambda data: b"cat\r\n" in data)
+    os.write(master, b"\x04")
+    prompt(master)
+    for file in (b"/tmp/or-tail", b"/tmp/seq-tail"):
+        missing = command_at_prompt(master, b"cat " + file)
+        assert b"cat: " + file in missing, missing
+
+    for command, signal in ((b"cat && pwd", b"SIGTTIN"), (b"job-probe self-stop && pwd", b"SIGSTOP")):
+        command_at_prompt(master, command + b" &")
+        wait_for_job(master, b"Stopped (" + signal + b") " + command)
+        os.write(master, b"fg\n")
+        selected = receive(master, lambda data: command + b"\r\n" in data)
+        if signal == b"SIGTTIN":
+            os.write(master, b"resumed list\n")
+            receive(master, lambda data: data.count(b"resumed list\r\n") == 2)
+            os.write(master, b"\x04")
+        finished = selected if b"$ " in selected else selected + prompt(master)
+        assert b"\r\n/\r\n" in finished, finished
+
+
+def multiline_input(master):
+    os.write(master, b"pwd |\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"wc -c\n")
+    counted = prompt(master)
+    assert b"\r\n2\r\n" in counted, counted
+
+    os.write(master, b"pwd >/tmp/cancelled; cat 'unfinished\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"\x03")
+    prompt(master)
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=130" in status, status
+    missing = command_at_prompt(master, b"cat /tmp/cancelled")
+    assert b"cat: /tmp/cancelled:" in missing, missing
+
+    os.write(master, b"sh -s\n")
+    receive(master, lambda data: b"sh -s\r\n" in data)
+    os.write(master, b"cat |\nwc -c\nDATA\n")
+    entered = receive(master, lambda data: b"DATA\r\n" in data)
+    assert b"> " not in entered, entered
+    os.write(master, b"\x04")
+    counted = receive(master, lambda data: b"\n5\r\n" in b"\n" + data)
+    assert b"$ " not in counted, counted
+    os.write(master, b"exit 0\n")
+    prompt(master)
+
+
+def conditional_input(master):
+    os.write(master, b"if :; then\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"pwd >/tmp/if-cancelled\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"\x03")
+    prompt(master)
+    absent = command_at_prompt(master, b"cat /tmp/if-cancelled")
+    assert b"cat: /tmp/if-cancelled:" in absent, absent
+
+    os.write(master, b"if :\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"then pwd\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"fi\n")
+    selected = prompt(master)
+    assert b"\r\n/\r\n$ " in selected, selected
+
+    command_at_prompt(master, b"pwd >/tmp/if-input")
+    redirected = command_at_prompt(master, b"if :; then cat; fi </tmp/if-input")
+    assert b"\r\n/\r\n$ " in redirected, redirected
+
+
+def loop_input(master):
+    os.write(master, b"until test ''\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"do pwd; break\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"done\n")
+    selected = prompt(master)
+    assert b"\r\n/\r\n$ " in selected, selected
+
+    command = b"while :; do :; done"
+    os.write(master, command + b"\n")
+    receive(master, lambda data: command + b"\r\n" in data)
+    assert not select.select([master], [], [], 0.03)[0]
+    os.write(master, b"\x03")
+    prompt(master)
+    assert b"status=130" in command_at_prompt(master, b"job-probe $?")
+
+    os.write(master, b"while :; do job-probe; done\n")
+    receive(master, lambda data: group_report.search(data))
+    os.write(master, b"\x03")
+    prompt(master)
+    assert b"status=130" in command_at_prompt(master, b"job-probe $?")
+
+    completed = command_at_prompt(master, b"while :; do sh -c 'exit 130'; test $? -eq 130 && pwd; break; done")
+    assert b"\r\n/\r\n$ " in completed, completed
+
+
+def case_input(master):
+    os.write(master, b"case x in\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"x) pwd\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"esac\n")
+    selected = prompt(master)
+    assert b"\r\n/\r\n$ " in selected, selected
+
+    os.write(master, b"case x in\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"x) pwd >/tmp/case-cancelled;;\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"\x03")
+    prompt(master)
+    absent = command_at_prompt(master, b"cat /tmp/case-cancelled")
+    assert b"cat: /tmp/case-cancelled:" in absent, absent
+
+
+def for_input(master):
+    os.write(master, b"for item in /tmp /\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b'do cd "$item"; pwd\n')
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"done\n")
+    selected = prompt(master)
+    assert b"\r\n/tmp\r\n/\r\n$ " in selected, selected
+
+
+def group_input(master):
+    os.write(master, b"(\n")
+    receive(master, lambda data: data.endswith(b"> "))
+    os.write(master, b"pwd)\n")
+    selected = prompt(master)
+    assert b"\r\n/\r\n$ " in selected, selected
+
+    command = b"(job-probe self-stop; pwd)"
+    stopped = command_at_prompt(master, command)
+    assert b"Stopped (SIGSTOP) " + command in stopped, stopped
+    resumed = command_at_prompt(master, b"fg")
+    assert b"\r\n/\r\n$ " in resumed, resumed
+    assert b"Stopped" not in command_at_prompt(master, b"jobs")
+
+
+def read_input(master):
+    os.write(master, b"PS2='more> ' read LINE\n")
+    receive(master, lambda data: b"read LINE\r\n" in data)
+    os.write(master, b"start\\\n")
+    receive(master, lambda data: data.endswith(b"more> "))
+    os.write(master, b"end\n")
+    prompt(master)
+    checked = command_at_prompt(master, b'test "$LINE" = startend && pwd')
+    assert b"\r\n/\r\n$ " in checked, checked
+
+    os.write(master, b"read LINE; pwd\n")
+    receive(master, lambda data: b"read LINE; pwd\r\n" in data)
+    os.write(master, b"\x03")
+    interrupted = prompt(master)
+    assert b"\r\n/\r\n" not in interrupted, interrupted
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=130" in status, status
+    checked = command_at_prompt(master, b'test "$LINE" = startend && pwd')
+    assert b"\r\n/\r\n$ " in checked, checked
+
+
+def background_script_input(master):
+    os.write(master, b"sh -s\n")
+    receive(master, lambda data: b"sh -s\r\n" in data)
+    os.write(master, b"cat &\n")
+    receive(master, lambda data: b"cat &\r\n" in data)
+    os.write(master, b"pwd\nexit 23\n")
+    finished = prompt(master)
+    assert b"\r\n/\r\n" in finished, finished
+    status = command_at_prompt(master, b"job-probe $?")
+    assert b"status=23" in status, status
+
+
+def time_foreground_job(master):
+    os.write(master, b"time -p cat\n")
+    os.write(master, b"timed child\n")
+    receive(master, lambda data: data.count(b"timed child\r\n") == 2)
+    os.write(master, b"\x1a")
+    stopped = prompt(master)
+    assert b"Stopped (SIGTSTP) time -p cat" in stopped, stopped
+    os.write(master, b"fg\n")
+    receive(master, lambda data: b"time -p cat\r\n" in data)
+    os.write(master, b"resumed child\n")
+    receive(master, lambda data: data.count(b"resumed child\r\n") == 2)
+    os.write(master, b"\x03")
+    report = prompt(master)
+    for label in (b"real ", b"user ", b"sys "):
+        assert re.search(rb"(?m)^" + label + rb"[0-9]+\.[0-9]{6}\r\n", report), report
     status = command_at_prompt(master, b"job-probe $?")
     assert b"status=130" in status, status
 
@@ -115,10 +432,16 @@ def run(image, archive, check_fork_failure):
                 if check_fork_failure:
                     os.write(master, b"pwd >/tmp/guard\n")
                     prompt(master)
-                    # The archive server occupies a task slot in the 9P image.
-                    os.write(master, b": | : | : | : | : | : >/tmp/guard\n")
+                    os.write(master, b"job-probe hold-slots &\n")
+                    held = receive(master, lambda data:
+                                   b"$ " in data and re.search(rb"holding G=([0-9]+)\r\n", data))
+                    group = re.search(rb"holding G=([0-9]+)\r\n", held)[1]
+                    os.write(master, b": | : >/tmp/guard\n")
                     failure = prompt(master)
                     assert b"cannot create process" in failure, failure
+                    os.write(master, b"job-probe kill " + group + b"\n")
+                    prompt(master)
+                    command_at_prompt(master, b"wait")
                     os.write(master, b"cat /tmp/guard\n")
                     preserved = prompt(master)
                     assert b"\r\n/\r\n$ " in preserved, preserved
@@ -134,6 +457,18 @@ def run(image, archive, check_fork_failure):
                 assert b"status=130" in status, status
                 stop_and_resume(master)
                 suspend_terminal_reader(master)
+                time_foreground_job(master)
+                background_jobs(master)
+                wait_for_background(master)
+                command_lists(master)
+                multiline_input(master)
+                conditional_input(master)
+                loop_input(master)
+                case_input(master)
+                for_input(master)
+                group_input(master)
+                read_input(master)
+                background_script_input(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
             finally:
@@ -192,7 +527,7 @@ with tempfile.TemporaryDirectory() as tmp:
         directory.type = tarfile.DIRTYPE
         directory.mode = 0o755
         disk.addfile(directory)
-        for name in ("cat", "job-probe"):
+        for name in ("cat", "job-probe", "sh", "time", "wc"):
             binary = Path(binaries) / name
             entry = disk.gettarinfo(binary, arcname=f"bin/{name}")
             entry.mode = 0o755
@@ -201,4 +536,4 @@ with tempfile.TemporaryDirectory() as tmp:
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
-print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume and Ctrl+Z for a blocked pipeline passed")
+print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input, if, loop interruption, case, for, groups and read passed")

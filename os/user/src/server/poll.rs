@@ -1,0 +1,207 @@
+//! Descriptor readiness and deferred polling. Time and device input are ports.
+use super::Server;
+use crate::{
+    archive::BlockDevice,
+    descriptors::{OpenFile, OPEN_MAX},
+    pipe::End,
+    poll::{PollFd, ALWAYS_EVENTS, ENTRY, HEADER, INFINITE, POLLERR, POLLNVAL, POLLOUT, POLLPRI,
+           READ_EVENTS, WIRE_MAX},
+    EAGAIN, EBADF, EINVAL, Message,
+};
+
+pub(super) struct PollRequest {
+    deadline: u64,
+    count: usize,
+    select: bool,
+    fds: [PollFd; OPEN_MAX],
+}
+
+impl PollRequest {
+    pub(super) const fn new() -> Self {
+        Self { deadline: 0, count: 0, select: false, fds: [PollFd::new(-1, 0); OPEN_MAX] }
+    }
+
+    fn entries(&self) -> &[PollFd] {
+        &self.fds[..self.count]
+    }
+}
+
+impl<D: BlockDevice> Server<'_, D> {
+    pub(super) fn begin_poll(
+        &mut self, slot: usize, len: usize, select: bool, mut put: impl FnMut(u8),
+        mut get: impl FnMut() -> Result<Option<u8>, u32>,
+    ) -> Option<Message> {
+        if !(HEADER..=WIRE_MAX).contains(&len) || (len - HEADER) % ENTRY != 0 {
+            return Some([EINVAL, 0, 0, 0]);
+        }
+        let process = &mut self.processes[slot];
+        let count = (len - HEADER) / ENTRY;
+        if !select && count > process.descriptors.open_limit().rlim_cur as usize {
+            return Some([EINVAL, 0, 0, 0]);
+        }
+        let caller = process.pid;
+        let mut wire = [0; WIRE_MAX];
+        if let Err(errno) = (self.copy_input)(caller, &mut wire[..len]) {
+            return Some([errno, 0, 0, 0]);
+        }
+        let poll = &mut process.poll;
+        poll.deadline = u64::from_le_bytes(wire[..HEADER].try_into().unwrap());
+        poll.count = count;
+        poll.select = select;
+        let mut terminal = false;
+        for (item, entry) in poll.fds.iter_mut().zip(wire[HEADER..len].chunks_exact(ENTRY)) {
+            let fd = i32::from_le_bytes(entry[..4].try_into().unwrap());
+            let events = i16::from_le_bytes([entry[4], entry[5]]);
+            *item = PollFd::new(fd, events);
+            if select || events & READ_EVENTS != 0 {
+                let file = process.descriptors.get(fd as u32);
+                if select && file.is_err() {
+                    return Some([EBADF, 0, 0, 0]);
+                }
+                terminal |= events & READ_EVENTS != 0
+                    && matches!(file, Ok(OpenFile::Console(_, End::Read)));
+            }
+        }
+        let bit = 1 << slot;
+        if terminal {
+            self.terminal_pollers |= bit;
+            if let Err(errno) = self.terminal.poll_input(&mut get) {
+                self.clear_poll(slot);
+                return Some([errno, 0, 0, 0]);
+            }
+        }
+        let reply = self.complete_poll(slot, &mut put, &mut None);
+        if reply.is_none() {
+            self.poll_waiters |= bit;
+        }
+        reply
+    }
+
+    pub(super) fn clear_poll(&mut self, slot: usize) -> bool {
+        let bit = 1 << slot;
+        let waiting = self.poll_waiters & bit != 0;
+        self.poll_waiters &= !bit;
+        self.terminal_pollers &= !bit;
+        waiting
+    }
+
+    pub fn has_pending_poll(&self, caller: u32) -> bool {
+        dcpu32_os_abi::task_slot(caller).is_some_and(|slot| {
+            self.processes[slot].pid == caller && self.poll_waiters & (1 << slot) != 0
+        })
+    }
+
+    pub fn poll_deadline(&self) -> Option<u64> {
+        let mut waiters = self.poll_waiters;
+        let mut deadline = INFINITE;
+        while waiters != 0 {
+            let slot = waiters.trailing_zeros() as usize;
+            waiters &= waiters - 1;
+            deadline = deadline.min(self.processes[slot].poll.deadline);
+        }
+        (deadline != INFINITE).then_some(deadline)
+    }
+
+    pub fn next_poll_reply(&mut self, mut put: impl FnMut(u8)) -> Option<(u32, Message)> {
+        let mut waiters = self.poll_waiters;
+        let mut now = None;
+        while waiters != 0 {
+            let slot = waiters.trailing_zeros() as usize;
+            waiters &= waiters - 1;
+            if let Some(reply) = self.complete_poll(slot, &mut put, &mut now) {
+                return Some((self.processes[slot].pid, reply));
+            }
+        }
+        None
+    }
+
+    fn complete_poll(
+        &mut self, slot: usize, put: &mut impl FnMut(u8), now: &mut Option<Result<u64, u32>>,
+    ) -> Option<Message> {
+        let bit = 1 << slot;
+        let terminal_events = if self.terminal_pollers & bit != 0 {
+            let (eligible, denied) = (self.terminal_readers)(bit);
+            if denied & bit != 0 {
+                POLLERR
+            } else if eligible & bit != 0 && self.terminal.readable(put) {
+                READ_EVENTS
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let process = &self.processes[slot];
+        let deadline = process.poll.deadline;
+        let select = process.poll.select;
+        let extras = if select { 0 } else { ALWAYS_EVENTS };
+        let mut output = [0; OPEN_MAX * 2];
+        let mut ready = 0;
+        for (item, bytes) in process.poll.entries().iter().zip(output.chunks_exact_mut(2)) {
+            let events = (if item.fd < 0 {
+                0
+            } else {
+                match process.descriptors.get(item.fd as u32) {
+                    Err(_) => POLLNVAL,
+                    Ok(OpenFile::Filesystem(index)) => match self.files.file(index).fifo {
+                        Some(fifo) => self.files.pipes.get(fifo.queue).fifo_events(fifo.end),
+                        None => READ_EVENTS | POLLOUT | if select { POLLPRI } else { 0 },
+                    },
+                    Ok(OpenFile::Console(_, End::Write)) => POLLOUT | if select { READ_EVENTS } else { 0 },
+                    Ok(OpenFile::Console(_, End::Read)) if select => {
+                        POLLOUT | if terminal_events & POLLERR != 0 { READ_EVENTS } else { terminal_events }
+                    }
+                    Ok(OpenFile::Console(_, End::Read)) => terminal_events,
+                    Ok(OpenFile::Socket(index)) => {
+                        let socket = self.files.socket(index);
+                        let events = if socket.has_error() {
+                            POLLOUT | POLLERR
+                        } else if socket.has_pending() {
+                            READ_EVENTS
+                        } else if let Some((input, output)) = socket.queues {
+                            self.files.pipes.socket_events(input, output)
+                        } else {
+                            0
+                        };
+                        // A broken stream write immediately reports its error in select().
+                        events | if select && events & POLLERR != 0 { POLLOUT } else { 0 }
+                    }
+                    Ok(OpenFile::Pipe(index, end)) => {
+                        let events = self.files.pipes.get(index).poll_events(end);
+                        events | match (select, end) {
+                            (true, End::Read) => POLLOUT,
+                            (true, End::Write) => READ_EVENTS,
+                            _ => 0,
+                        }
+                    }
+                }
+            }) & (item.events | extras);
+            bytes.copy_from_slice(&events.to_le_bytes());
+            ready += u32::from(events != 0);
+        }
+        if ready == 0 && deadline != 0 {
+            if deadline == INFINITE {
+                return None;
+            }
+            match *now.get_or_insert_with(self.poll_clock) {
+                Ok(time) if time < deadline => return None,
+                Err(errno) => {
+                    self.clear_poll(slot);
+                    return Some([errno, 0, 0, 0]);
+                }
+                Ok(_) => (),
+            }
+        }
+        let len = (process.poll.count * 2).max(1);
+        let result = (self.copy_caller)(process.pid, &output[..len]);
+        if result == Err(EAGAIN) && self.poll_waiters & bit != 0 {
+            // The kernel has queued a cancellation; leave it attached for that event.
+            return None;
+        }
+        self.clear_poll(slot);
+        Some(match result {
+            Ok(()) => [0, ready, 0, 0],
+            Err(errno) => [errno, 0, 0, 0],
+        })
+    }
+}

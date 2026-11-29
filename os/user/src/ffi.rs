@@ -1,6 +1,24 @@
 //! DCPU32 ILP32 C ABI. Rust clients can use the slice-based safe wrappers.
 
-use core::ffi::{c_char, c_int, c_void};
+mod allocation;
+mod directory;
+mod environment;
+mod exec;
+mod statvfs;
+mod stdio;
+mod termination;
+mod vm;
+pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
+pub use directory::*;
+pub(crate) use environment::caller_path;
+pub use environment::{environ, getenv, putenv, secure_getenv, setenv, unsetenv};
+pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
+pub(crate) use exec::encode_c_arguments;
+pub use termination::{atexit, exit, _Exit};
+pub use stdio::*;
+pub use vm::{mmap, mprotect, munmap};
+
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::ptr;
 use core::slice;
 
@@ -21,6 +39,14 @@ fn failure(errno: c_int) -> isize {
     // Sole thread in this process; no reference to ERRNO is kept across IPC.
     unsafe { __dcpu_errno_location().write(errno) };
     -1
+}
+
+#[no_mangle]
+pub extern "C" fn sysconf(name: c_int) -> c_long {
+    match crate::config::sysconf(name) {
+        Ok(value) => value.unwrap_or(-1) as c_long,
+        Err(error) => failure(error as c_int) as c_long,
+    }
 }
 
 /// # Safety
@@ -46,6 +72,22 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: usize) -> isi
 }
 
 /// # Safety
+/// The vector table is readable and each nonempty element is a writable range.
+#[no_mangle]
+pub unsafe extern "C" fn readv(fd: c_int, vectors: *const crate::uio::IoVec, count: c_int) -> isize {
+    unsafe { crate::uio::read_raw(fd, vectors, count) }
+        .map_or_else(|errno| failure(errno as c_int), |bytes| bytes as isize)
+}
+
+/// # Safety
+/// The vector table and every nonempty element are readable for the call.
+#[no_mangle]
+pub unsafe extern "C" fn writev(fd: c_int, vectors: *const crate::uio::IoVec, count: c_int) -> isize {
+    unsafe { crate::uio::write_raw(fd, vectors, count) }
+        .map_or_else(|errno| failure(errno as c_int), |bytes| bytes as isize)
+}
+
+/// # Safety
 /// A nonzero length requires writable storage for the requested bytes.
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize {
@@ -58,6 +100,42 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize 
     // C permits an uninitialized destination.
     let result = unsafe { crate::client::read_into(fd, buf.cast(), len) };
     match result {
+        Ok(done) => done as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
+/// # Safety
+/// A nonzero length requires writable storage for the requested bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, len: usize, offset: i64) -> isize {
+    if len > isize::MAX as usize {
+        return failure(EINVAL as c_int);
+    }
+    if len != 0 && buf.is_null() {
+        return failure(EFAULT);
+    }
+    match unsafe { crate::client::pread_into(fd, buf.cast(), len, offset) } {
+        Ok(done) => done as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
+/// # Safety
+/// A nonzero length requires that many readable bytes in one allocation.
+#[no_mangle]
+pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, len: usize, offset: i64) -> isize {
+    if len > isize::MAX as usize {
+        return failure(EINVAL as c_int);
+    }
+    let bytes = if len == 0 {
+        &[]
+    } else if buf.is_null() {
+        return failure(EFAULT);
+    } else {
+        unsafe { slice::from_raw_parts(buf.cast(), len) }
+    };
+    match crate::pwrite(fd, bytes, offset) {
         Ok(done) => done as isize,
         Err(errno) => failure(errno as c_int),
     }
@@ -134,9 +212,381 @@ pub extern "C" fn kill(pid: c_int, number: c_int) -> c_int {
     status_result(crate::signal::kill(pid, number))
 }
 
+/// # Safety
+/// A positive count requires that many pollfd entries with valid input fields
+/// and writable revents fields.
+#[no_mangle]
+pub unsafe extern "C" fn poll(fds: *mut crate::poll::PollFd, count: c_uint, timeout: c_int) -> c_int {
+    unsafe { poll_entries(fds, count, |entries| crate::poll::poll(entries, timeout)) }
+}
+
+/// # Safety
+/// The descriptor array follows poll's contract. Non-null timeout and mask are readable.
+#[no_mangle]
+pub unsafe extern "C" fn ppoll(
+    fds: *mut crate::poll::PollFd, count: c_uint, timeout: *const crate::time::Timespec,
+    mask: *const crate::signal::SigSet,
+) -> c_int {
+    let timeout = (!timeout.is_null()).then(|| unsafe { timeout.read() });
+    let mask = (!mask.is_null()).then(|| unsafe { mask.read() });
+    unsafe { poll_entries(fds, count, |entries| crate::poll::ppoll(entries, timeout, mask)) }
+}
+
+unsafe fn poll_entries(
+    fds: *mut crate::poll::PollFd, count: c_uint,
+    wait: impl FnOnce(&mut [crate::poll::PollFd]) -> Result<usize, u32>,
+) -> c_int {
+    if count as usize > crate::descriptors::OPEN_MAX {
+        return failure(EINVAL as c_int) as c_int;
+    }
+    if count != 0 && fds.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    use crate::poll::PollFd;
+    let mut entries = [PollFd::new(-1, 0); crate::descriptors::OPEN_MAX];
+    let entries = &mut entries[..count as usize];
+    for (index, entry) in entries.iter_mut().enumerate() {
+        let source = unsafe { fds.add(index) };
+        let fd = unsafe { ptr::addr_of!((*source).fd).read() };
+        let events = if fd < 0 { 0 } else { unsafe { ptr::addr_of!((*source).events).read() } };
+        *entry = PollFd::new(fd, events);
+    }
+    match wait(entries) {
+        Ok(ready) => {
+            for (index, entry) in entries.iter().enumerate() {
+                unsafe { ptr::addr_of_mut!((*fds.add(index)).revents).write(entry.revents) };
+            }
+            ready as c_int
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// Every non-null set is readable and writable, and a non-null timeout is readable.
+#[no_mangle]
+pub unsafe extern "C" fn select(
+    nfds: c_int, read: *mut crate::select::FdSet, write: *mut crate::select::FdSet,
+    exceptions: *mut crate::select::FdSet, timeout: *mut crate::select::Timeval,
+) -> c_int {
+    let timeout = (!timeout.is_null()).then(|| unsafe { timeout.read() });
+    unsafe {
+        select_sets([read, write, exceptions], |read, write, exceptions| {
+            crate::select::select(nfds, read, write, exceptions, timeout)
+        })
+    }
+}
+
+/// # Safety
+/// Every non-null set is readable and writable. Non-null timeout and mask are readable.
+#[no_mangle]
+pub unsafe extern "C" fn pselect(
+    nfds: c_int, read: *mut crate::select::FdSet, write: *mut crate::select::FdSet,
+    exceptions: *mut crate::select::FdSet, timeout: *const crate::time::Timespec,
+    mask: *const crate::signal::SigSet,
+) -> c_int {
+    let timeout = (!timeout.is_null()).then(|| unsafe { timeout.read() });
+    let mask = (!mask.is_null()).then(|| unsafe { mask.read() });
+    unsafe {
+        select_sets([read, write, exceptions], |read, write, exceptions| {
+            crate::select::pselect(nfds, read, write, exceptions, timeout, mask)
+        })
+    }
+}
+
+unsafe fn select_sets(
+    pointers: [*mut crate::select::FdSet; 3],
+    wait: impl FnOnce(
+        Option<&mut crate::select::FdSet>,
+        Option<&mut crate::select::FdSet>,
+        Option<&mut crate::select::FdSet>,
+    ) -> Result<usize, u32>,
+) -> c_int {
+    let [mut read, mut write, mut exceptions] = pointers.map(|set| {
+        (!set.is_null()).then(|| unsafe { set.read() })
+    });
+    match wait(read.as_mut(), write.as_mut(), exceptions.as_mut()) {
+        Ok(count) => {
+            for (pointer, value) in pointers.into_iter().zip([read, write, exceptions]) {
+                if let Some(set) = value {
+                    unsafe { pointer.write(set) };
+                }
+            }
+            count as c_int
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int {
+    match crate::socket::socket(domain, kind, protocol) {
+        Ok(fd) => fd,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+unsafe fn unix_address(
+    address: *const c_void, length: c_uint,
+) -> Result<crate::socket::UnixAddress, u32> {
+    use crate::socket::{UnixAddress, ADDRESS_BYTES, AF_UNIX, UNIX_PATH_MAX};
+
+    if address.is_null() {
+        return Err(EFAULT as u32);
+    }
+    if !(2..=ADDRESS_BYTES).contains(&(length as usize)) {
+        return Err(crate::EINVAL);
+    }
+    let address = address.cast::<u8>();
+    let family = unsafe { u16::from_le_bytes([address.read(), address.add(1).read()]) };
+    if family != AF_UNIX as u16 {
+        return Err(crate::EAFNOSUPPORT);
+    }
+    let mut path = [0; UNIX_PATH_MAX];
+    for (index, byte) in path[..length as usize - 2].iter_mut().enumerate() {
+        *byte = unsafe { address.add(index + 2).read() };
+        if *byte == 0 {
+            return UnixAddress::new(&path[..index]);
+        }
+    }
+    Err(crate::EINVAL)
+}
+
+/// # Safety
+/// The address contains a readable family and NUL-terminated pathname.
+#[no_mangle]
+pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
+    status_result(unsafe { unix_address(address, length) }
+        .and_then(|address| crate::socket::bind(fd, &address)))
+}
+
+/// # Safety
+/// The address contains a readable family and NUL-terminated pathname.
+#[no_mangle]
+pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
+    status_result(unsafe { unix_address(address, length) }
+        .and_then(|address| crate::socket::connect(fd, &address)))
+}
+
+#[no_mangle]
+pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
+    status_result(crate::socket::listen(fd, backlog))
+}
+
+unsafe fn output_address(
+    address: *mut c_void, length: *mut c_uint, result: &crate::socket::UnixAddress,
+) {
+    let bytes = result.bytes();
+    let capacity = unsafe { length.read() } as usize;
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), address.cast(), bytes.len().min(capacity));
+        length.write(bytes.len() as c_uint);
+    }
+}
+
+/// # Safety
+/// With a non-null address, length points to its readable capacity and is writable.
+#[no_mangle]
+pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_uint) -> c_int {
+    if !address.is_null() && length.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::socket::accept(fd) {
+        Ok((accepted, peer)) => {
+            if !address.is_null() {
+                unsafe { output_address(address, length, &peer) };
+            }
+            accepted
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+unsafe fn get_socket_address(
+    fd: c_int, address: *mut c_void, length: *mut c_uint,
+    get: fn(c_int) -> Result<crate::socket::UnixAddress, u32>,
+) -> c_int {
+    if address.is_null() || length.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(get(fd).map(|result| unsafe { output_address(address, length, &result) }))
+}
+
+/// # Safety
+/// Address is writable through the capacity supplied by the writable length.
+#[no_mangle]
+pub unsafe extern "C" fn getsockname(fd: c_int, address: *mut c_void, length: *mut c_uint) -> c_int {
+    unsafe { get_socket_address(fd, address, length, crate::socket::getsockname) }
+}
+
+/// # Safety
+/// Address is writable through the capacity supplied by the writable length.
+#[no_mangle]
+pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *mut c_uint) -> c_int {
+    unsafe { get_socket_address(fd, address, length, crate::socket::getpeername) }
+}
+
+/// # Safety
+/// The value buffer is writable up to its supplied capacity. Length is readable and writable.
+#[no_mangle]
+pub unsafe extern "C" fn getsockopt(
+    fd: c_int, level: c_int, option: c_int, value: *mut c_void, length: *mut c_uint,
+) -> c_int {
+    if value.is_null() || length.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(crate::socket::getsockopt(fd, level, option).map(|result| {
+        let bytes = result.to_ne_bytes();
+        let capacity = unsafe { length.read() } as usize;
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast(), capacity.min(bytes.len()));
+            if capacity >= bytes.len() {
+                length.write(bytes.len() as c_uint);
+            }
+        }
+    }))
+}
+
+/// # Safety
+/// A non-null fds points to two writable C integers.
+#[no_mangle]
+pub unsafe extern "C" fn socketpair(
+    domain: c_int, kind: c_int, protocol: c_int, fds: *mut c_int,
+) -> c_int {
+    if fds.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::socket::socketpair(domain, kind, protocol) {
+        Ok((first, second)) => {
+            unsafe {
+                fds.write(first);
+                fds.add(1).write(second);
+            }
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// A positive len requires initialized input bytes.
+#[no_mangle]
+pub unsafe extern "C" fn send(
+    fd: c_int, buffer: *const c_void, len: usize, flags: c_int,
+) -> isize {
+    let bytes = if len == 0 {
+        &[]
+    } else if buffer.is_null() {
+        return failure(EFAULT);
+    } else {
+        let count = len.min(dcpu32_os_abi::IO_BUFFER_MAX);
+        unsafe { slice::from_raw_parts(buffer.cast::<u8>(), count) }
+    };
+    match crate::socket::send(fd, bytes, flags) {
+        Ok(count) => count as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
+/// # Safety
+/// A positive len requires that many writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn recv(
+    fd: c_int, buffer: *mut c_void, len: usize, flags: c_int,
+) -> isize {
+    if len != 0 && buffer.is_null() {
+        return failure(EFAULT);
+    }
+    match unsafe { crate::socket::recv_into(fd, buffer.cast::<u8>(), len, flags) } {
+        Ok(count) => count as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
+    status_result(crate::socket::shutdown(fd, how))
+}
+
+#[no_mangle]
+pub extern "C" fn alarm(seconds: c_uint) -> c_uint {
+    crate::time::alarm(seconds)
+}
+
+#[no_mangle]
+pub extern "C" fn pause() -> c_int {
+    status_result(crate::signal::pause())
+}
+
+/// # Safety
+/// The mask points to a readable sigset_t.
+#[no_mangle]
+pub unsafe extern "C" fn sigsuspend(mask: *const u32) -> c_int {
+    if mask.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(crate::signal::sigsuspend(unsafe { mask.read() }))
+}
+
+/// # Safety
+/// The set points to a readable sigset_t and number points to a writable int.
+#[no_mangle]
+pub unsafe extern "C" fn sigwait(set: *const u32, number: *mut c_int) -> c_int {
+    if set.is_null() || number.is_null() {
+        return EFAULT;
+    }
+    match crate::signal::sigwait(unsafe { set.read() }) {
+        Ok(signal) => {
+            unsafe { number.write(signal) };
+            0
+        }
+        Err(errno) => errno as c_int,
+    }
+}
+
+/// # Safety
+/// The set is readable. A non-null info points to writable `siginfo_t`.
+#[no_mangle]
+pub unsafe extern "C" fn sigwaitinfo(set: *const u32, info: *mut crate::signal::SigInfo) -> c_int {
+    unsafe { sigtimedwait(set, info, ptr::null()) }
+}
+
+/// # Safety
+/// The set and a non-null timeout are readable. A non-null info is writable.
+#[no_mangle]
+pub unsafe extern "C" fn sigtimedwait(
+    set: *const u32, info: *mut crate::signal::SigInfo, timeout: *const crate::time::Timespec,
+) -> c_int {
+    if set.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let set = unsafe { set.read() };
+    let result = if timeout.is_null() {
+        crate::signal::sigwaitinfo(set)
+    } else {
+        crate::signal::sigtimedwait(set, unsafe { timeout.read() })
+    };
+    match result {
+        Ok(event) => {
+            let number = event.si_signo;
+            if !info.is_null() {
+                unsafe { info.write(event) };
+            }
+            number
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn raise(number: c_int) -> c_int {
     status_result(crate::signal::raise(number))
+}
+
+#[no_mangle]
+pub extern "C" fn sigqueue(pid: c_int, number: c_int, value: crate::signal::SigValue) -> c_int {
+    // Both ILP32 union alternatives occupy the same 32-bit word.
+    status_result(crate::signal::sigqueue(pid, number, unsafe { value.sival_int } as u32))
 }
 
 #[no_mangle]
@@ -154,6 +604,21 @@ pub unsafe extern "C" fn sigaction(
 ) -> c_int {
     let action = (!action.is_null()).then(|| unsafe { action.read() });
     status_result(crate::signal::sigaction(number, action).map(|old| {
+        if !previous.is_null() {
+            unsafe { previous.write(old) };
+        }
+    }))
+}
+
+/// # Safety
+/// Non-null arguments address readable or writable `stack_t` objects,
+/// respectively. An enabled stack must remain writable and reserved for signals.
+#[no_mangle]
+pub unsafe extern "C" fn sigaltstack(
+    stack: *const crate::signal::SignalStack, previous: *mut crate::signal::SignalStack,
+) -> c_int {
+    let stack = (!stack.is_null()).then(|| unsafe { stack.read() });
+    status_result(unsafe { crate::signal::sigaltstack(stack) }.map(|old| {
         if !previous.is_null() {
             unsafe { previous.write(old) };
         }
@@ -336,6 +801,42 @@ pub unsafe extern "C" fn fchmodat(dirfd: c_int, path: *const c_char, mode: u32, 
 }
 
 /// # Safety
+/// A non-null times points to two timespecs, with seconds initialized for explicit values.
+#[no_mangle]
+pub unsafe extern "C" fn futimens(fd: c_int, times: *const crate::stat::Timespec) -> c_int {
+    status_result(crate::futimens(fd, unsafe { read_file_times(times) }))
+}
+
+/// # Safety
+/// Path points to a C string and a non-null times points to two timespecs.
+/// Explicit values have both fields initialized.
+#[no_mangle]
+pub unsafe extern "C" fn utimensat(
+    dirfd: c_int, path: *const c_char, times: *const crate::stat::Timespec, flags: c_int,
+) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::utimensat(dirfd, path, unsafe { read_file_times(times) }, flags as u32));
+    status_result(result)
+}
+
+unsafe fn read_file_times(times: *const crate::stat::Timespec) -> Option<[crate::stat::Timespec; 2]> {
+    if times.is_null() {
+        return None;
+    }
+    Some([0, 1].map(|index| unsafe {
+        let time = times.add(index);
+        let nanos = ptr::addr_of!((*time).tv_nsec).read();
+        // POSIX ignores tv_sec for UTIME_NOW and UTIME_OMIT.
+        let seconds = if (0..1_000_000_000).contains(&nanos) {
+            ptr::addr_of!((*time).tv_sec).read()
+        } else {
+            0
+        };
+        crate::stat::Timespec::new(seconds, nanos)
+    }))
+}
+
+/// # Safety
 /// The pathname points to a readable C string.
 #[no_mangle]
 pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
@@ -431,11 +932,42 @@ pub extern "C" fn dup3(fd: c_int, target: c_int, flags: c_int) -> c_int {
 }
 
 /// # Safety
-/// The set and duplicate commands require a third argument of type int.
+/// Status and duplicate setters require an int. Record-lock commands require
+/// a pointer to a flock with initialized input fields.
 #[no_mangle]
 pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_int {
     use crate::{F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK, F_SETFD, F_SETFL};
+    use crate::lock::{
+        fcntl_lock, Flock, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLK, F_SETLKW, F_UNLCK,
+    };
     let command = command as u32;
+    if matches!(command, F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) {
+        let argument = unsafe { args.next_arg::<*mut Flock>() };
+        if argument.is_null() {
+            return failure(EFAULT) as c_int;
+        }
+        let ofd = matches!(command, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
+        let mut lock = unsafe {
+            Flock {
+                l_type: ptr::addr_of!((*argument).l_type).read(),
+                l_whence: ptr::addr_of!((*argument).l_whence).read(),
+                l_start: ptr::addr_of!((*argument).l_start).read(),
+                l_len: ptr::addr_of!((*argument).l_len).read(),
+                l_pid: if ofd { ptr::addr_of!((*argument).l_pid).read() } else { 0 },
+            }
+        };
+        return status_result(fcntl_lock(fd, command, &mut lock).map(|()| {
+            if matches!(command, F_GETLK | F_OFD_GETLK) {
+                unsafe {
+                    if lock.l_type == F_UNLCK {
+                        ptr::addr_of_mut!((*argument).l_type).write(F_UNLCK);
+                    } else {
+                        argument.write(lock);
+                    }
+                }
+            }
+        }));
+    }
     let arg = match command {
         F_DUPFD | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK | F_SETFD | F_SETFL => {
             unsafe { args.next_arg::<c_int>() as u32 }
@@ -443,6 +975,11 @@ pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_in
         _ => 0,
     };
     crate::fcntl(fd, command, arg).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+#[no_mangle]
+pub extern "C" fn lockf(fd: c_int, function: c_int, length: i64) -> c_int {
+    status_result(crate::lock::lockf(fd, function, length))
 }
 
 /// # Safety
@@ -499,8 +1036,37 @@ pub unsafe extern "C" fn getcwd(buffer: *mut c_char, len: usize) -> *mut c_char 
     }
 }
 
+/// The input must be a readable C string. A non-null destination must hold
+/// PATH_MAX writable bytes. A null destination requests a freeable buffer.
+#[no_mangle]
+pub unsafe extern "C" fn realpath(path: *const c_char, output: *mut c_char) -> *mut c_char {
+    let result = (|| {
+        if path.is_null() {
+            return Err(EINVAL);
+        }
+        let path = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }?;
+        let mut frame = [0; crate::PATH_MAX];
+        let length = crate::client::realpath_frame(path, &mut frame)?;
+        let output = if output.is_null() {
+            let buffer = crate::allocator::allocate(length, crate::allocator::ALIGN);
+            if buffer.is_null() {
+                return Err(crate::ENOMEM);
+            }
+            buffer.cast()
+        } else {
+            output
+        };
+        unsafe { ptr::copy_nonoverlapping(frame.as_ptr(), output.cast(), length) };
+        Ok(output)
+    })();
+    result.unwrap_or_else(|error| {
+        failure(error as c_int);
+        ptr::null_mut()
+    })
+}
+
 /// The caller owns a readable C string through its NUL or the scan limit.
-unsafe fn bounded_string<'a>(
+pub(crate) unsafe fn bounded_string<'a>(
     p: *const core::ffi::c_char, limit: usize, too_long: u32,
 ) -> Result<&'a [u8], u32> {
     if p.is_null() {
@@ -514,67 +1080,6 @@ unsafe fn bounded_string<'a>(
     Err(too_long)
 }
 
-/// # Safety
-/// The path and each vector element are readable NUL-terminated C strings.
-/// Both vectors are readable arrays ending in a null pointer. All inputs
-/// must remain valid for this call. Success replaces the calling program.
-#[no_mangle]
-pub unsafe extern "C" fn execve(
-    path: *const core::ffi::c_char,
-    argv: *const *const core::ffi::c_char,
-    envp: *const *const core::ffi::c_char,
-) -> c_int {
-    match unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) } {
-        Ok(path) => unsafe {
-            exec_with_vectors(argv, envp, |args| crate::client::exec_encoded(path, args))
-        },
-        Err(errno) => failure(errno as c_int) as c_int,
-    }
-}
-
-/// # Safety
-/// Both vectors are readable arrays ending in a null pointer. The strings
-/// and vectors must remain valid for this call.
-#[no_mangle]
-pub unsafe extern "C" fn fexecve(
-    fd: c_int,
-    argv: *const *const c_char,
-    envp: *const *const c_char,
-) -> c_int {
-    unsafe { exec_with_vectors(argv, envp, |args| crate::client::fexec_encoded(fd, args)) }
-}
-
-unsafe fn exec_with_vectors(
-    argv: *const *const c_char,
-    envp: *const *const c_char,
-    execute: impl FnOnce(&[u8]) -> Result<core::convert::Infallible, u32>,
-) -> c_int {
-    let result = (|| {
-        let mut args = crate::exec::Arguments::new();
-        for (group, vector) in [argv, envp].into_iter().enumerate() {
-            if vector.is_null() {
-                return Err(EFAULT as u32);
-            }
-            for i in 0..=crate::exec::MAX_STRINGS {
-                let string = unsafe { vector.add(i).read() };
-                if string.is_null() {
-                    break;
-                }
-                if i == crate::exec::MAX_STRINGS {
-                    return Err(crate::E2BIG);
-                }
-                let bytes = unsafe { bounded_string(string, dcpu32_os_abi::EXEC_ARG_MAX, crate::E2BIG) }?;
-                args.push(group, bytes)?;
-            }
-        }
-        execute(args.encoded())
-    })();
-    match result {
-        Err(errno) => failure(errno as c_int) as c_int,
-        Ok(never) => match never {},
-    }
-}
-
 #[no_mangle]
 pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
     crate::lseek(fd, offset, whence as u32).unwrap_or_else(|errno| failure(errno as c_int) as i64)
@@ -583,6 +1088,16 @@ pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
 #[no_mangle]
 pub extern "C" fn ftruncate(fd: c_int, length: i64) -> c_int {
     crate::ftruncate(fd, length).map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fsync(fd: c_int) -> c_int {
+    crate::fsync(fd).map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    crate::fdatasync(fd).map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
 }
 
 /// # Safety
@@ -618,6 +1133,22 @@ pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
 pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: u32) -> c_int {
     let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
         .and_then(|path| crate::mkdirat(dirfd, path, mode));
+    result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn mkfifo(path: *const c_char, mode: u32) -> c_int {
+    unsafe { mkfifoat(crate::AT_FDCWD, path, mode) }
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn mkfifoat(dirfd: c_int, path: *const c_char, mode: u32) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::mkfifoat(dirfd, path, mode));
     result.map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
 }
 
@@ -829,7 +1360,263 @@ pub unsafe extern "C" fn wait(status: *mut c_int) -> c_int {
     unsafe { waitpid(-1, status, 0) }
 }
 
+/// # Safety
+/// A non-null info points to writable, aligned storage for siginfo_t.
+#[no_mangle]
+pub unsafe extern "C" fn waitid(
+    idtype: c_uint,
+    id: c_uint,
+    info: *mut crate::signal::SigInfo,
+    options: c_int,
+) -> c_int {
+    use crate::signal::{SigInfo, SIGCHLD};
+
+    if info.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let result = match crate::waitid(idtype, id, options as u32) {
+        Ok(Some(event)) => SigInfo {
+            si_signo: SIGCHLD,
+            si_code: event.code as c_int,
+            si_pid: event.pid,
+            si_uid: event.uid,
+            si_status: event.status,
+            ..SigInfo::EMPTY
+        },
+        Ok(None) => SigInfo::EMPTY,
+        Err(errno) => return failure(errno as c_int) as c_int,
+    };
+    unsafe { info.write(result) };
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn _exit(status: c_int) -> ! {
     crate::exit(status)
+}
+
+/// # Safety
+/// A non-null result points to writable storage for a struct tms.
+#[no_mangle]
+pub unsafe extern "C" fn times(result: *mut crate::time::ProcessTimes) -> c_long {
+    if result.is_null() {
+        return failure(EFAULT) as c_long;
+    }
+    match crate::time::times() {
+        Ok((elapsed, value)) => {
+            unsafe { result.write(value) };
+            elapsed as c_long
+        }
+        Err(error) => failure(error as c_int) as c_long,
+    }
+}
+
+/// # Safety
+/// A non-null result points to writable storage for a struct rusage.
+#[no_mangle]
+pub unsafe extern "C" fn getrusage(who: c_int, result: *mut crate::time::ResourceUsage) -> c_int {
+    if result.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::time::getrusage(who) {
+        Ok(value) => {
+            unsafe { result.write(value) };
+            0
+        }
+        Err(error) => failure(error as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// A non-null limit points to writable storage for a struct rlimit.
+#[no_mangle]
+pub unsafe extern "C" fn getrlimit(resource: c_int, limit: *mut crate::resource::Rlimit) -> c_int {
+    if limit.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::resource::getrlimit(resource) {
+        Ok(value) => {
+            unsafe { limit.write(value) };
+            0
+        }
+        Err(error) => failure(error as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// A non-null limit points to a readable struct rlimit.
+#[no_mangle]
+pub unsafe extern "C" fn setrlimit(resource: c_int, limit: *const crate::resource::Rlimit) -> c_int {
+    if limit.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::resource::setrlimit(resource, unsafe { limit.read() }) {
+        Ok(()) => 0,
+        Err(error) => failure(error as c_int) as c_int,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn clock() -> c_long {
+    match crate::time::clock() {
+        Ok(ticks) => ticks as c_long,
+        Err(error) => failure(error as c_int) as c_long,
+    }
+}
+
+/// # Safety
+/// A non-null result points to writable timespec storage.
+#[no_mangle]
+pub unsafe extern "C" fn clock_getres(clock: c_int, result: *mut crate::stat::Timespec) -> c_int {
+    match crate::time::clock_getres(clock) {
+        Ok(value) => {
+            if !result.is_null() {
+                unsafe { result.write(value) };
+            }
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// The result points to writable timespec storage.
+#[no_mangle]
+pub unsafe extern "C" fn clock_gettime(clock: c_int, result: *mut crate::stat::Timespec) -> c_int {
+    if result.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::time::clock_gettime(clock) {
+        Ok(value) => {
+            unsafe { result.write(value) };
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// Time points to a readable timespec.
+#[no_mangle]
+pub unsafe extern "C" fn clock_settime(clock: c_int, time: *const crate::stat::Timespec) -> c_int {
+    if time.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let time = unsafe { read_timespec(time) };
+    match crate::time::clock_settime(clock, time) {
+        Ok(()) => 0,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+unsafe fn read_timespec(time: *const crate::stat::Timespec) -> crate::stat::Timespec {
+    // Read only the public fields. A C caller may leave the reserved word uninitialized.
+    unsafe {
+        crate::stat::Timespec::new(
+            ptr::addr_of!((*time).tv_sec).read(),
+            ptr::addr_of!((*time).tv_nsec).read(),
+        )
+    }
+}
+
+/// # Safety
+/// A non-null event is readable and timer points to a writable timer_t.
+#[no_mangle]
+pub unsafe extern "C" fn timer_create(
+    clock: c_int, event: *const crate::time::SignalEvent, timer: *mut u32,
+) -> c_int {
+    use crate::time::TimerNotification;
+    use dcpu32_os_abi::{SIGEV_NONE, SIGEV_SIGNAL};
+    if timer.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let notification = if event.is_null() {
+        None
+    } else {
+        match unsafe { ptr::addr_of!((*event).sigev_notify).read() } as u32 {
+            SIGEV_NONE => Some(TimerNotification::None),
+            SIGEV_SIGNAL => Some(TimerNotification::Signal {
+                number: unsafe { ptr::addr_of!((*event).sigev_signo).read() },
+                value: unsafe { ptr::addr_of!((*event).sigev_value.sival_int).read() } as u32,
+            }),
+            _ => return failure(EINVAL as c_int) as c_int,
+        }
+    };
+    status_result(crate::time::timer_create(clock, notification).map(|id| unsafe { timer.write(id) }))
+}
+
+#[no_mangle]
+pub extern "C" fn timer_delete(timer: u32) -> c_int {
+    status_result(crate::time::timer_delete(timer))
+}
+
+/// # Safety
+/// Time points to a writable struct itimerspec.
+#[no_mangle]
+pub unsafe extern "C" fn timer_gettime(timer: u32, time: *mut crate::time::Itimerspec) -> c_int {
+    if time.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(crate::time::timer_gettime(timer).map(|value| unsafe { time.write(value) }))
+}
+
+/// # Safety
+/// Time is readable and a non-null previous result is writable.
+#[no_mangle]
+pub unsafe extern "C" fn timer_settime(
+    timer: u32, flags: c_int, time: *const crate::time::Itimerspec, previous: *mut crate::time::Itimerspec,
+) -> c_int {
+    if time.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    let time = unsafe {
+        crate::time::Itimerspec {
+            it_interval: read_timespec(ptr::addr_of!((*time).it_interval)),
+            it_value: read_timespec(ptr::addr_of!((*time).it_value)),
+        }
+    };
+    status_result(crate::time::timer_settime(timer, flags as u32, time).map(|old| {
+        if !previous.is_null() {
+            unsafe { previous.write(old) };
+        }
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn timer_getoverrun(timer: u32) -> c_int {
+    crate::time::timer_getoverrun(timer).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+unsafe fn sleep_timespec(
+    clock: c_int, flags: u32, request: *const crate::stat::Timespec, remaining: *mut crate::stat::Timespec,
+) -> Result<(), u32> {
+    if request.is_null() {
+        return Err(EFAULT as u32);
+    }
+    let request = unsafe { read_timespec(request) };
+    let mut left = crate::stat::Timespec::default();
+    let result = crate::time::clock_nanosleep(clock, flags, request, Some(&mut left));
+    if result == Err(crate::EINTR) && flags == 0 && !remaining.is_null() {
+        unsafe { remaining.write(left) };
+    }
+    result
+}
+
+/// # Safety
+/// Request points to a readable timespec. Remaining may point to writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn nanosleep(request: *const crate::stat::Timespec, remaining: *mut crate::stat::Timespec) -> c_int {
+    match unsafe { sleep_timespec(crate::time::CLOCK_MONOTONIC, 0, request, remaining) } {
+        Ok(()) => 0,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// Request points to a readable timespec. Remaining may point to writable storage.
+#[no_mangle]
+pub unsafe extern "C" fn clock_nanosleep(
+    clock: c_int, flags: c_int, request: *const crate::stat::Timespec, remaining: *mut crate::stat::Timespec,
+) -> c_int {
+    unsafe { sleep_timespec(clock, flags as u32, request, remaining) }.err().unwrap_or(0) as c_int
 }

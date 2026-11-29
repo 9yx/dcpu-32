@@ -9,3 +9,4 @@ description = "DCPU-32 virtual board, host disks and program formats"
 [dependencies]
 dcpu32-application.workspace = true
 dcpu32-domain.workspace = true
+dcpu32-hgc = { path = "../hgc" }

@@ -1,0 +1,54 @@
+#ifndef _DCPU32_SYS_SOCKET_H
+#define _DCPU32_SYS_SOCKET_H
+
+#include <sys/types.h>
+
+#define AF_UNIX 1
+#define AF_LOCAL AF_UNIX
+#define SOCK_STREAM 1
+#define SOCK_DGRAM 2
+#define SOCK_SEQPACKET 5
+#define SOCK_NONBLOCK 0x800
+#define SOCK_CLOEXEC 0x80000
+#define SOCK_CLOFORK 0x1000000
+#define SHUT_RD 0
+#define SHUT_WR 1
+#define SHUT_RDWR 2
+#define MSG_OOB 0x0001
+#define MSG_PEEK 0x0002
+#define MSG_EOR 0x0080
+#define MSG_WAITALL 0x0100
+#define MSG_NOSIGNAL 0x4000
+#define SOMAXCONN 8
+#define SOL_SOCKET 1
+#define SO_ERROR 4
+
+typedef unsigned short sa_family_t;
+typedef unsigned int socklen_t;
+
+struct sockaddr {
+    sa_family_t sa_family;
+    char sa_data[14];
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int socket(int domain, int type, int protocol);
+int bind(int socket, const struct sockaddr *address, socklen_t length);
+int connect(int socket, const struct sockaddr *address, socklen_t length);
+int listen(int socket, int backlog);
+int accept(int socket, struct sockaddr *address, socklen_t *length);
+int getsockname(int socket, struct sockaddr *address, socklen_t *length);
+int getpeername(int socket, struct sockaddr *address, socklen_t *length);
+int getsockopt(int socket, int level, int option, void *value, socklen_t *length);
+int socketpair(int domain, int type, int protocol, int fds[2]);
+ssize_t send(int socket, const void *buffer, size_t length, int flags);
+ssize_t recv(int socket, void *buffer, size_t length, int flags);
+int shutdown(int socket, int how);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

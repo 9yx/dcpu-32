@@ -8,8 +8,8 @@ mod scheduler;
 
 use core::ptr;
 use dcpu32_os_abi::{
-    BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_SERVICES, BOOT_TASKS,
-    BOOT_TASK_COUNT, MAX_TASKS, SERVER_SLOT,
+    BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_GRAPHICS, BOOT_SERVICES,
+    BOOT_TASKS, BOOT_TASK_COUNT, GRAPHICS_SLOT, MAX_BOOT_TASKS, SERVER_SLOT,
 };
 use memory::ForkMemory;
 use scheduler::{Context, Kernel};
@@ -23,13 +23,15 @@ const BOARD_RAM_BYTES: *const u32 = 0xffff_0004 as *const u32;
 #[no_mangle]
 pub unsafe extern "C" fn kernel_boot() -> *mut Context {
     let count = unsafe { ptr::read_volatile(BOOT_TASK_COUNT as *const u32) } as usize;
-    if !(SERVER_SLOT + 1..=MAX_TASKS).contains(&count) {
+    if !(SERVER_SLOT + 1..=MAX_BOOT_TASKS).contains(&count) {
         return ptr::null_mut();
     }
-    let entries = unsafe { ptr::read_volatile(BOOT_TASKS as *const [BootTask; MAX_TASKS]) };
+    let entries = unsafe { ptr::read_volatile(BOOT_TASKS as *const [BootTask; MAX_BOOT_TASKS]) };
     let services = unsafe { ptr::read_volatile(BOOT_SERVICES as *const u32) };
-    let archive = services & BOOT_ARCHIVE != 0;
-    if services & !BOOT_ARCHIVE != 0 || (archive && count <= ARCHIVE_SLOT) {
+    if services & !(BOOT_ARCHIVE | BOOT_GRAPHICS) != 0
+        || (services & BOOT_ARCHIVE != 0 && count <= ARCHIVE_SLOT)
+        || (services & BOOT_GRAPHICS != 0 && (services & BOOT_ARCHIVE == 0 || count <= GRAPHICS_SLOT))
+    {
         return ptr::null_mut();
     }
     let first_free = unsafe { ptr::read_volatile(BOOT_FREE_RAM as *const u32) };
@@ -37,33 +39,69 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
     let memory = unsafe { &mut *ptr::addr_of_mut!(FORK_MEMORY) };
     memory.configure(first_free, ram_bytes);
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
-    kernel.start(&entries[..count], archive);
-    kernel.selected()
+    kernel.start(&entries[..count], services);
+    kernel.init_realtime(interrupts::realtime_epoch());
+    let selected = kernel.selected(|root, address, bytes| memory.write_user(root, address, bytes));
+    kernel.account_dispatch(interrupts::now_low());
+    selected
 }
 
 /// `saved` points to a complete snapshot on the private supervisor stack.
 #[no_mangle]
-pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut Context {
+pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_address: u32) -> *mut Context {
+    let entered = interrupts::now_low();
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
+    let syscall = cause == interrupts::SYSCALL;
+    kernel.account_trap(entered, syscall);
     let frame = unsafe { ptr::read(saved) };
+    let changes_timer = syscall && frame.changes_timer();
     let waiting = kernel.waiting_for_uart();
-    if cause == interrupts::EXTERNAL_IRQ {
-        interrupts::service(kernel);
-    }
+    let timer_irq = if cause == interrupts::EXTERNAL_IRQ {
+        interrupts::service(kernel)
+    } else {
+        if kernel.sleeping() || (syscall && frame.clock_call()) {
+            kernel.sample_clock(interrupts::now());
+        }
+        false
+    };
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
-    // A trap requests at most one memory operation. Neither borrow escapes it.
-    kernel.trap(
-        frame,
-        cause,
-        |parent, slot| unsafe { (&mut *memory).clone_process(parent, slot) },
-        |request| unsafe { (&mut *memory).prepare_exec(request) },
-        |request| unsafe { (&*memory).copy_to_caller(request) },
-    );
-    let selected = kernel.selected();
+    // Memory operations are synchronous. Neither borrow escapes the trap.
+    let write_user = |root, address, bytes: &[u8]| unsafe { (&*memory).write_user(root, address, bytes) };
+    match cause {
+        interrupts::SYSCALL => kernel.syscall_trap(
+            frame,
+            |parent, _slot| unsafe { (&mut *memory).clone_process(parent) },
+            |request| unsafe { (&mut *memory).prepare_exec(request) },
+            |request| unsafe { (&*memory).copy_ipc(request) },
+            |request| unsafe { (&mut *memory).virtual_memory(request) },
+        ),
+        interrupts::EXTERNAL_IRQ => kernel.interrupt_trap(frame),
+        _ => {
+            let fault = interrupts::user_fault(cause, bad_address, frame.pc, |address| unsafe {
+                (&*memory).user_mapping_present(frame.root, address)
+            });
+            kernel.fault_trap(frame, fault, write_user);
+        }
+    }
+    if timer_irq || (changes_timer && kernel.has_deadlines()) {
+        interrupts::arm(kernel.timer_delay());
+    }
+    // Apply limits to the process billed for the trap before choosing what
+    // to resume, including a process that just entered a blocking syscall.
+    kernel.account_kernel(entered, interrupts::now_low());
+    let selected = kernel.selected(write_user);
+    kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }
+    kernel.account_dispatch(interrupts::now_low());
     selected
+}
+
+#[no_mangle]
+pub extern "C" fn kernel_can_wait() -> u32 {
+    let kernel = unsafe { &*ptr::addr_of!(KERNEL) };
+    u32::from(kernel.can_wait())
 }
 
 /// Called after WFI with IE clear. There is no user frame to save.
@@ -71,11 +109,16 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32) -> *mut 
 pub extern "C" fn kernel_wake() -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     let waiting = kernel.waiting_for_uart();
-    interrupts::service(kernel);
-    let selected = kernel.selected();
+    if interrupts::service(kernel) {
+        interrupts::arm(kernel.timer_delay());
+    }
+    let memory = ptr::addr_of_mut!(FORK_MEMORY);
+    let selected = kernel.select_after_idle(|root, address, bytes| unsafe { (&*memory).write_user(root, address, bytes) });
+    kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
     if waiting != kernel.waiting_for_uart() {
         interrupts::uart_mask(kernel.waiting_for_uart());
     }
+    kernel.account_dispatch(interrupts::now_low());
     selected
 }
 

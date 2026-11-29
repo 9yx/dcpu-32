@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_user::{
-    close, dup, dup2, fcntl, lseek, open, read, tcgetattr, write, EBADF, FD_CLOFORK, F_GETFD,
+    close, dup, dup2, fcntl, lseek, open, pread, read, tcgetattr, write, EBADF, FD_CLOFORK, F_GETFD,
     F_GETFL, F_SETFL, O_CLOFORK, O_NONBLOCK, O_RDONLY, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 
@@ -47,6 +47,10 @@ fn check_read_larger_than_one_grant() {
     let array = unsafe { &mut (*ptr).0 };
     let data = &mut array[10..9010];
     data[FILE_LEN..].fill(0xa5);
+    require(pread(fd, data, 0) == Ok(FILE_LEN));
+    require(data[..FILE_LEN].iter().enumerate().all(|(i, &byte)| byte == i as u8));
+    require(data[FILE_LEN..].iter().all(|&byte| byte == 0xa5));
+    require(lseek(fd, 0, SEEK_CUR) == Ok(0));
     require(read(fd, data) == Ok(FILE_LEN));
     require(data[..FILE_LEN].iter().enumerate().all(|(i, &byte)| byte == i as u8));
     require(data[FILE_LEN..].iter().all(|&byte| byte == 0xa5));
@@ -56,6 +60,7 @@ fn check_read_larger_than_one_grant() {
 }
 
 fn check_metadata(fd: i32, path: &[u8]) {
+    use dcpu32_user::config::{sysconf, SC_OPEN_MAX};
     use dcpu32_user::stat::{S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG};
     use dcpu32_user::{fstat, pipe, stat, EMFILE, ENOENT};
     let regular = stat(path).unwrap();
@@ -85,18 +90,84 @@ fn check_metadata(fd: i32, path: &[u8]) {
     close(input).unwrap();
     close(output).unwrap();
 
-    let mut aliases = [0; 28];
-    for alias in &mut aliases {
-        *alias = dup(fd).unwrap();
+    let limit = sysconf(SC_OPEN_MAX).unwrap().unwrap();
+    for alias in fd + 1..limit {
+        assert_eq!(dup(fd), Ok(alias));
     }
     assert_eq!(open(path, O_RDONLY), Err(EMFILE));
     assert_eq!(stat(path), Ok(regular));
-    assert_eq!(fstat(aliases[0]), Ok(regular));
-    for alias in aliases {
+    assert_eq!(fstat(fd + 1), Ok(regular));
+    for alias in fd + 1..limit {
         close(alias).unwrap();
     }
     assert_eq!(fstat(-1), Err(EBADF));
     assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(0));
+}
+
+fn check_descriptor_limit(fd: i32, path: &[u8]) {
+    use dcpu32_user::config::{sysconf, SC_OPEN_MAX};
+    use dcpu32_user::poll::{poll, PollFd, POLLIN};
+    use dcpu32_user::resource::{getrlimit, setrlimit, Rlimit, RLIM_INFINITY, RLIMIT_NOFILE};
+    use dcpu32_user::select::{select, FdSet, Timeval};
+    use dcpu32_user::socket::{accept, bind, listen, socket, socketpair, UnixAddress, AF_UNIX, SOCK_STREAM};
+    use dcpu32_user::{
+        dup3, ffi, fstat, open_mode, pipe, seteuid, stat, unlink, EINVAL, EMFILE, ENOENT, EPERM, F_DUPFD, O_CREAT,
+    };
+
+    let saved = getrlimit(RLIMIT_NOFILE).unwrap();
+    assert_eq!(saved.rlim_cur, sysconf(SC_OPEN_MAX).unwrap().unwrap() as u32);
+    assert_eq!(getrlimit(-1), Err(EINVAL));
+    let high = dup2(fd, 12).unwrap();
+    let lower = Rlimit { rlim_cur: 5, rlim_max: 10 };
+    assert_eq!(unsafe { ffi::setrlimit(RLIMIT_NOFILE, &lower) }, 0);
+    let mut observed = saved;
+    assert_eq!(unsafe { ffi::getrlimit(RLIMIT_NOFILE, &mut observed) }, 0);
+    assert_eq!(observed, lower);
+    assert_eq!(ffi::sysconf(SC_OPEN_MAX), 5);
+    assert_eq!(fstat(high), fstat(fd));
+    assert_eq!(dup2(high, high), Ok(high));
+    assert_eq!(dup2(fd, high), Err(EBADF));
+    assert_eq!(dup3(fd, high, 0), Err(EBADF));
+    assert_eq!(fcntl(fd, F_DUPFD, lower.rlim_cur), Err(EINVAL));
+    assert_eq!(poll(&mut [PollFd::new(-1, 0); 6], 0), Err(EINVAL));
+    assert_eq!(poll(&mut [PollFd::new(high, POLLIN)], 0), Ok(1));
+    let mut readfds = FdSet::new();
+    readfds.insert(high);
+    let timeout = Timeval { tv_sec: 0, tv_usec: 0 };
+    assert_eq!(select(high + 1, Some(&mut readfds), None, None, Some(timeout)), Ok(1));
+    assert!(readfds.contains(high));
+
+    assert_eq!(pipe(), Err(EMFILE));
+    assert_eq!(socketpair(AF_UNIX, SOCK_STREAM, 0), Err(EMFILE));
+    // Both failed allocations leave the one remaining slot available.
+    let server = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+    assert_eq!(server, 4);
+    let socket_path = b"/tmp/limit-socket";
+    bind(server, &UnixAddress::new(socket_path).unwrap()).unwrap();
+    listen(server, 1).unwrap();
+    assert!(matches!(accept(server), Err(EMFILE)));
+    assert_eq!(socket(AF_UNIX, SOCK_STREAM, 0), Err(EMFILE));
+    assert_eq!(dup(fd), Err(EMFILE));
+    assert_eq!(fcntl(fd, F_DUPFD, 4), Err(EMFILE));
+    assert_eq!(open(path, O_RDONLY), Err(EMFILE));
+    let absent = b"/tmp/nofile";
+    assert_eq!(open_mode(absent, O_CREAT | O_WRONLY, 0o600), Err(EMFILE));
+    assert_eq!(stat(absent), Err(ENOENT));
+    close(server).unwrap();
+    unlink(socket_path).unwrap();
+    close(high).unwrap();
+
+    let zero = Rlimit { rlim_cur: 0, ..lower };
+    setrlimit(RLIMIT_NOFILE, zero).unwrap();
+    assert_eq!(dup(fd), Err(EMFILE));
+    assert_eq!(setrlimit(RLIMIT_NOFILE, Rlimit { rlim_cur: 11, ..lower }), Err(EINVAL));
+    seteuid(101).unwrap();
+    assert_eq!(setrlimit(RLIMIT_NOFILE, saved), Err(EPERM));
+    setrlimit(RLIMIT_NOFILE, lower).unwrap();
+    seteuid(0).unwrap();
+    assert_eq!(setrlimit(RLIMIT_NOFILE, Rlimit { rlim_max: RLIM_INFINITY, ..lower }), Err(EINVAL));
+    assert_eq!(getrlimit(RLIMIT_NOFILE), Ok(lower));
+    setrlimit(RLIMIT_NOFILE, saved).unwrap();
 }
 
 fn check_directory(path: &[u8], file: i32) {
@@ -215,7 +286,7 @@ fn check_working_directory(dir: i32, file: i32) {
     assert_eq!(getcwd(&mut [0; 5]), Err(ERANGE));
     assert_eq!(chdir(b"missing/.."), Err(ENOENT));
     assert_eq!(chdir(b"first-note.txt/.."), Err(ENOTDIR));
-    assert_eq!(chdir(&[b'x'; 255]), Err(ENAMETOOLONG));
+    assert_eq!(chdir(&[b'x'; dcpu32_user::PATH_MAX - 1]), Err(ENAMETOOLONG));
     assert_eq!(fchdir(-1), Err(EBADF));
     assert_eq!(fchdir(file), Err(ENOTDIR));
     assert_eq!(getcwd(&mut cwd).unwrap(), b"/docs");
@@ -245,6 +316,7 @@ fn run() -> i32 {
         Err(_) => return 1,
     };
     check_metadata(first, PATH);
+    check_descriptor_limit(first, PATH);
     check_directory(PATH, first);
     require(open(PATH, O_WRONLY) == Err(EROFS));
     require(open(b"/docs/missing", O_RDONLY) == Err(ENOENT));

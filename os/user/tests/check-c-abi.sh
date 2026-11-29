@@ -4,6 +4,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 out=${OUT:-"$root/target/os"}
+emulator=${EMU:-"$root/target/release/dcpu32"}
 target=dcpu32-unknown-none-elf
 rustc=${GUEST_RUSTC:-"$root/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"}
 bindir=$("${LLVM_CONFIG:-llvm-config}" --bindir)
@@ -16,29 +17,172 @@ trap 'rm -rf "$tmp"' EXIT
 "${CC:-cc}" -m32 -std=c11 -Wall -Werror -nostdinc -ffreestanding \
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
 #include <unistd.h>
+#include <poll.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <termios.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <signal.h>
+#include <setjmp.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <spawn.h>
 #include <dirent.h>
+#include <limits.h>
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <sys/times.h>
+#include <sys/resource.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
+_Static_assert(sizeof(jmp_buf) == 44 && sizeof(sigjmp_buf) == 44, "jump ABI");
+void check_jump(sigjmp_buf state) {
+    if (sigsetjmp(state, 1) == 0) siglongjmp(state, 1);
+}
+_Static_assert(sizeof(clock_t) == 4 && sizeof(struct tms) == 16 &&
+               __builtin_offsetof(struct tms, tms_cstime) == 12, "process times ABI");
+clock_t check_process_times(struct tms *buffer) { return times(buffer); }
+_Static_assert(sizeof(struct rusage) == 32 && sizeof(struct timeval) == 16 &&
+               __builtin_offsetof(struct rusage, ru_stime) == 16, "resource usage ABI");
+_Static_assert(sizeof(rlim_t) == 4 && sizeof(struct rlimit) == 8 &&
+               __builtin_offsetof(struct rlimit, rlim_max) == 4, "resource limit ABI");
+int check_resource_limit(void) {
+    struct rlimit limits;
+    return getrlimit(RLIMIT_NOFILE, &limits) || setrlimit(RLIMIT_NOFILE, &limits);
+}
+_Static_assert(RLIMIT_CPU == 0 && SIGXCPU == 22, "CPU limit and signal selectors");
+_Static_assert(CLOCKS_PER_SEC == 1000000, "processor clock scale");
+clock_t check_resource_usage(struct rusage *usage) {
+    return getrusage(RUSAGE_SELF, usage) == 0 ? clock() : (clock_t)-1;
+}
+_Static_assert(_SC_OPEN_MAX == 50 && _SC_PAGESIZE == 51 && _SC_THREADS == 89 &&
+               _SC_PAGE_SIZE == _SC_PAGESIZE, "sysconf selectors");
+long check_system_limit(void) { return sysconf(_SC_OPEN_MAX); }
+_Static_assert(CHAR_BIT == 8 && UINT_MAX == 4294967295U && PATH_MAX >= _XOPEN_PATH_MAX,
+               "C and pathname limits");
+int check_realpath(const char *path) {
+    char buffer[PATH_MAX];
+    char *allocated = realpath(path, NULL);
+    free(allocated);
+    return realpath(path, buffer) == buffer;
+}
+int check_vm(void) {
+    void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return page != MAP_FAILED && mprotect(page, 4096, PROT_READ) == 0 && munmap(page, 4096) == 0;
+}
+_Static_assert(sizeof(posix_spawnattr_t) == 16 && sizeof(posix_spawn_file_actions_t) == 4872 &&
+               _Alignof(posix_spawnattr_t) == 4 && _Alignof(posix_spawn_file_actions_t) == 4,
+               "spawn ABI");
+int check_termination(void (*cleanup)(void)) {
+    if (atexit(cleanup)) _Exit(EXIT_FAILURE);
+    if (!getenv("HOME")) exit(EXIT_SUCCESS);
+    return 0;
+}
+int check_environment(char *assignment) {
+    return setenv("MODE", "start", 0) || putenv(assignment) || unsetenv("MODE");
+}
+char *check_secure_environment(void) {
+    return secure_getenv("MODE");
+}
+_Static_assert(sizeof(fpos_t) == sizeof(off_t), "stdio positions");
+int check_formatted(char *text, size_t size, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int count = vsnprintf(text, size, format, args);
+    va_end(args);
+    return count;
+}
+int check_heap(FILE *stream) {
+    char *text = NULL;
+    size_t capacity = 0;
+    ssize_t length = getline(&text, &capacity, stream);
+    free(text);
+    if (length < 0 || asprintf(&text, "%ld", (long)length) < 0) return 0;
+    free(text);
+    return 1;
+}
+int check_stdio(FILE *stream, char *bytes) {
+    fpos_t position;
+    return setvbuf(stream, NULL, _IOLBF, BUFSIZ) == 0 &&
+           fwrite("test", 1, 4, stream) == 4 && fflush(NULL) == 0 &&
+           fseeko(stream, 0, SEEK_SET) == 0 && fread(bytes, 1, 4, stream) == 4 &&
+           fgetpos(stream, &position) == 0 && fsetpos(stream, &position) == 0 &&
+           fclose(stream) == 0;
+}
+int check_exec_family(char **argv, char **envp) {
+    return execv(argv[0], argv) || execvp(argv[0], argv) ||
+           execl(argv[0], argv[0], (char *)0) ||
+           execle(argv[0], argv[0], "one", "two", "three", (char *)0, envp) ||
+           execlp(argv[0], argv[0], (char *)0);
+}
+int check_spawn(pid_t *pid, char **argv) {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    return posix_spawn_file_actions_init(&actions) ||
+           posix_spawn_file_actions_addchdir(&actions, "/tmp") ||
+           posix_spawnattr_init(&attrs) ||
+           posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETSID) ||
+           posix_spawnp(pid, argv[0], &actions, &attrs, argv, environ);
+}
+_Static_assert((O_SYNC & O_DSYNC) == 0, "sync status flags");
+int check_sync(int fd) { return fsync(fd) || fdatasync(fd); }
+_Static_assert(sizeof(struct flock) == 32 && __builtin_offsetof(struct flock, l_start) == 8 &&
+               __builtin_offsetof(struct flock, l_pid) == 24, "record lock ABI");
+int check_lock(int fd) {
+    struct flock lock = { F_WRLCK, SEEK_SET, 0, 4, 0 };
+    return fcntl(fd, F_OFD_SETLK, &lock) || lockf(fd, F_TEST, 4);
+}
+_Static_assert(sizeof(struct iovec) == 8 && __builtin_offsetof(struct iovec, iov_len) == 4,
+               "vector ABI");
+ssize_t check_vector(int fd, char *first, char *second) {
+    struct iovec iov[2] = {{first, 4}, {second, 8}};
+    return readv(fd, iov, 2) == 12 ? writev(fd, iov, 2) : -1;
+}
 _Static_assert(sizeof(time_t) == 8 && sizeof(struct timespec) == 16, "stat timestamps");
 _Static_assert(sizeof(struct stat) == 104 &&
                __builtin_offsetof(struct stat, st_size) == 32 &&
                __builtin_offsetof(struct stat, st_mtim) == 72, "stat ABI");
+int check_clock(struct timespec *time) {
+    const struct timespec duration = {0, 5000};
+    return clock_getres(CLOCK_MONOTONIC, 0) == 0 &&
+           clock_gettime(CLOCK_MONOTONIC, time) == 0 &&
+           clock_settime(CLOCK_REALTIME, &duration) == 0 &&
+           clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, time, 0) == 0 &&
+           nanosleep(&duration, 0) == 0;
+}
+int check_file_times(int dir, int file, const char *path) {
+    struct timespec times[2];
+    times[0].tv_nsec = UTIME_OMIT;
+    times[1].tv_nsec = UTIME_NOW;
+    return futimens(file, 0) == 0 &&
+           utimensat(dir, path, times, AT_SYMLINK_NOFOLLOW) == 0;
+}
 int check_stat(const char *path, int fd, struct stat *info) {
     return stat(path, info) == 0 && S_ISREG(info->st_mode) && fstat(fd, info) == 0;
 }
-_Static_assert(sizeof(struct posix_dent) == 272 &&
+_Static_assert(sizeof(struct posix_dent) == 784 &&
                __builtin_offsetof(struct posix_dent, d_type) == 10 &&
                __builtin_offsetof(struct posix_dent, d_name) == 16, "directory ABI");
 ssize_t check_directory(int fd, struct posix_dent *entry) {
     return posix_getdents(fd, entry, sizeof(*entry), DT_FORCE_TYPE);
+}
+_Static_assert(sizeof(struct dirent) == sizeof(struct posix_dent) &&
+               __builtin_offsetof(struct dirent, d_name) == 16, "directory stream ABI");
+int check_directory_stream(const char *path, struct dirent ***entries) {
+    DIR *dir = opendir(path);
+    if (!dir)
+        return -1;
+    long location = telldir(dir);
+    struct dirent *entry = readdir(dir);
+    if (entry)
+        seekdir(dir, location);
+    rewinddir(dir);
+    return closedir(dir) == 0 ? scandir(path, entries, 0, alphasort) : -1;
 }
 char *check_working_directory(int fd, char *buf, size_t size) {
     return chdir("/sub") == 0 && fchdir(fd) == 0 ? getcwd(buf, size) : 0;
@@ -47,7 +191,12 @@ int check_writable_file(void) {
     return open("/tmp/c-file", O_CREAT | O_EXCL | O_RDWR, (mode_t)0640);
 }
 int check_file_lifetime(int fd, const char *path) {
-    return ftruncate(fd, (off_t)5) == 0 && unlink(path) == 0;
+    return ftruncate(fd, (off_t)5) == 0 &&
+           fsync(fd) == 0 && fdatasync(fd) == 0 && unlink(path) == 0;
+}
+ssize_t check_positioned(int fd, char *buf, size_t len, off_t offset) {
+    ssize_t read = pread(fd, buf, len, offset);
+    return read < 0 ? read : pwrite(fd, buf, (size_t)read, offset);
 }
 int check_file_names(const char *path, const char *alias, const char *new_path) {
     return link(path, alias) == 0 && rename(alias, new_path) == 0;
@@ -99,6 +248,14 @@ _Static_assert(WTERMSIG(11) == 11 && !WIFEXITED(11), "signal termination");
 _Static_assert(WIFSTOPPED((SIGTSTP << 8) | 0x7f)
                && WSTOPSIG((SIGTSTP << 8) | 0x7f) == SIGTSTP, "job stop status");
 _Static_assert(WIFCONTINUED(0xffff) && !WIFSTOPPED(0xffff), "job continue status");
+_Static_assert(sizeof(id_t) == 4 && sizeof(idtype_t) == 4, "waitid selector ABI");
+_Static_assert(sizeof(siginfo_t) == 32 &&
+               __builtin_offsetof(siginfo_t, si_uid) == 16 &&
+               __builtin_offsetof(siginfo_t, si_status) == 24, "siginfo ABI");
+_Static_assert(WEXITED == 8 && WNOWAIT == 16 && WSTOPPED == WUNTRACED, "waitid options");
+int check_waitid(id_t id, siginfo_t *info) {
+    return waitid(P_PID, id, info, WEXITED | WNOWAIT);
+}
 pid_t check_process(int *status) {
     return waitpid(fork(), status, WNOHANG);
 }
@@ -119,20 +276,112 @@ pid_t check_process_group(pid_t child) {
         ? getsid(child) : setsid();
 }
 _Static_assert(sizeof(sigset_t) == 4 && sizeof(struct sigaction) == 12, "signal ABI");
+_Static_assert(sizeof(ucontext_t) == 88 &&
+               __builtin_offsetof(ucontext_t, uc_sigmask) == 4 &&
+               __builtin_offsetof(ucontext_t, uc_mcontext) == 20, "signal context ABI");
+_Static_assert(ILL_ILLOPC != ILL_PRVOPC && BUS_ADRALN != BUS_ADRERR &&
+               SEGV_MAPERR != SEGV_ACCERR, "hardware signal reasons");
+_Static_assert(sizeof(stack_t) == 12 && SS_ONSTACK == 1 && SS_DISABLE == 2 &&
+               MINSIGSTKSZ > 0 && SIGSTKSZ >= MINSIGSTKSZ, "alternate stack ABI");
+int check_alt_stack(void *memory) {
+    stack_t stack = {.ss_sp = memory, .ss_size = SIGSTKSZ};
+    return sigaltstack(&stack, 0);
+}
+int check_signal_info(const sigset_t *set, siginfo_t *info, const struct timespec *limit) {
+    return limit ? sigtimedwait(set, info, limit) : sigwaitinfo(set, info);
+}
+_Static_assert(SIGRTMAX - SIGRTMIN + 1 == RTSIG_MAX && SIGQUEUE_MAX >= _POSIX_SIGQUEUE_MAX,
+               "queued signal limits");
+int check_sigqueue(pid_t pid, void *address) {
+    union sigval value = { .sival_ptr = address };
+    return sigqueue(pid, SIGRTMIN, value);
+}
+_Static_assert(sizeof(timer_t) == 4 && sizeof(struct sigevent) == 20 &&
+               sizeof(struct itimerspec) == 32, "process timer ABI");
+int check_process_timer(void) {
+    timer_t timer;
+    struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGALRM,
+                             .sigev_value = {.sival_int = 17}};
+    struct itimerspec time = {.it_value = {1, 0}};
+    return timer_create(CLOCK_MONOTONIC, &event, &timer) ||
+           timer_settime(timer, 0, &time, 0) || timer_gettime(timer, &time) ||
+           timer_getoverrun(timer) < 0 || timer_delete(timer);
+}
+static void context_handler(int number, siginfo_t *info, void *arg) {
+    ucontext_t *context = arg;
+    volatile unsigned int saved_pc = context->uc_mcontext.pc;
+    volatile pid_t sender = info->si_pid;
+    (void)saved_pc;
+    (void)sender;
+    (void)number;
+}
+int check_siginfo(void) {
+    struct sigaction action = { .sa_sigaction = context_handler, .sa_flags = SA_SIGINFO };
+    return sigaction(SIGUSR1, &action, 0);
+}
+_Static_assert(sizeof(struct pollfd) == 8 && sizeof(nfds_t) == 4, "poll ABI");
+int check_poll(void) {
+    struct pollfd file = { .fd = 1, .events = POLLOUT };
+    const struct timespec timeout = {0, 0};
+    const sigset_t mask = 0;
+    return poll(&file, 1, 0) == 1 && file.revents == POLLOUT &&
+           ppoll(&file, 1, &timeout, &mask) == 1 && file.revents == POLLOUT;
+}
+_Static_assert(sizeof(fd_set) == 4 && FD_SETSIZE == 32, "fd_set ABI");
+_Static_assert(sizeof(struct timeval) == 16 &&
+               __builtin_offsetof(struct timeval, tv_usec) == 8, "timeval ABI");
+int check_socketpair(void) {
+    int pair[2] = {-1, -1};
+    char *const input = "x";
+    char output;
+    return socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0 &&
+           send(pair[0], input, 1, MSG_NOSIGNAL) == 1 &&
+           recv(pair[1], &output, 1, MSG_PEEK) == 1 && output == 'x' &&
+           shutdown(pair[0], SHUT_WR) == 0 && close(pair[0]) == 0 && close(pair[1]) == 0;
+}
+int check_select(void) {
+    fd_set writes;
+    struct timeval delay = {0, 0};
+    const struct timespec timeout = {0, 0};
+    const sigset_t mask = SIG_BLOCK;
+    FD_ZERO(&writes);
+    FD_SET(1, &writes);
+    if (select(2, 0, &writes, 0, &delay) != 1 || !FD_ISSET(1, &writes)) return 0;
+    FD_CLR(1, &writes);
+    return pselect(2, 0, &writes, 0, &timeout, &mask) == 0 && !FD_ISSET(1, &writes);
+}
+unsigned check_alarm(void) {
+    alarm(60);
+    return alarm(0);
+}
+int check_signal_wait(const sigset_t *mask) {
+    int number;
+    return sigwait(mask, &number) == 0 && number > 0 &&
+           sigsuspend(mask) == -1 && pause() == -1 && errno == EINTR;
+}
 int check_signals(void (*handler)(int)) {
-    struct sigaction action = {handler, 0, SA_RESTART};
-    struct sigaction child = {handler, 0, SA_NOCLDSTOP | SA_NOCLDWAIT};
+    struct sigaction action = {.sa_handler = handler, .sa_flags = SA_RESTART};
+    struct sigaction child = {.sa_handler = handler, .sa_flags = SA_NOCLDSTOP | SA_NOCLDWAIT};
     if (sigaction(SIGCHLD, &child, 0) != 0) return 0;
     sigset_t set;
     return kill(getpid(), 0) == 0 && sigemptyset(&set) == 0 && sigaddset(&set, SIGUSR1) == 0 &&
            sigprocmask(SIG_BLOCK, &set, 0) == 0 && sigaction(SIGUSR1, &action, 0) == 0 &&
            raise(SIGUSR1) == 0 && sigpending(&set) == 0 && sigismember(&set, SIGUSR1) == 1;
 }
+static int check_fifo(void) {
+    struct stat info;
+    int dir = open("/tmp", O_RDONLY | O_DIRECTORY);
+    return dir >= 0 && mkfifo("/tmp/c-fifo", 0610) == 0 &&
+           mkfifoat(dir, "at-fifo", 0600) == 0 &&
+           fstatat(dir, "at-fifo", &info, 0) == 0 && S_ISFIFO(info.st_mode) &&
+           lstat("/tmp/c-fifo", &info) == 0 && S_ISFIFO(info.st_mode) &&
+           unlinkat(dir, "at-fifo", 0) == 0 && unlink("/tmp/c-fifo") == 0 && close(dir) == 0;
+}
 int check(void) {
     struct termios attrs;
     int fds[2];
     int fd = dup(STDOUT_FILENO);
-    return pipe(fds) == 0 && pipe2(fds, O_NONBLOCK | O_CLOFORK) == 0 &&
+    return check_fifo() && pipe(fds) == 0 && pipe2(fds, O_NONBLOCK | O_CLOFORK) == 0 &&
            fcntl(fds[0], F_GETFD) == FD_CLOFORK && fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
            dup3(fds[1], STDERR_FILENO, O_CLOEXEC) == STDERR_FILENO &&
            open("/missing", O_RDONLY | O_CLOEXEC) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&
@@ -143,7 +392,7 @@ int check(void) {
 }
 C
 RUSTC="$rustc" cargo build --manifest-path "$root/os/Cargo.toml" --release --locked \
-    --target-dir "$out" --target "$target" -p dcpu32-user --example dcpu32c
+    --target-dir "$out" --target "$target" -p dcpu32-user --example dcpu32c --example dcpu32crt
 LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
     "$root/os/user/tests/abi.s" -o "$tmp/start.o"
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/probe" \
@@ -154,7 +403,64 @@ printf '0 rx 255\n' > "$tmp/events"
 printf 'ABCDEFGH12345678Z' > "$tmp/data"
 mkdir "$tmp/sub"
 tar --format=ustar -C "$tmp" -cf "$tmp/volume.ustar" data sub
-"$root/target/release/dcpu32" run "$tmp/image.bin" 1500000 --ram-mib 16 --events "$tmp/events" \
+"$emulator" run "$tmp/image.bin" 3000000 --ram-mib 16 --events "$tmp/events" \
     --disk-ro "$tmp/volume.ustar" > "$tmp/out" 2> "$tmp/status"
 printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
 grep -q 'Halted ' "$tmp/status"
+
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/jump.s" -o "$tmp/jump.o"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/jump" \
+    "$tmp/jump.o" "$out/$target/release/examples/libdcpu32c.a"
+
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/crt-main.s" -o "$tmp/main.o"
+mkdir "$tmp/bin"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/bin/crt-test" \
+    "$tmp/main.o" "$out/$target/release/examples/libdcpu32crt.rlib" \
+    "$out/$target/release/examples/libdcpu32c.a"
+chmod 755 "$tmp/bin/crt-test"
+mkdir "$tmp/catalog"
+index=23
+while [ "$index" -ge 0 ]; do
+    name=$(printf 'item-%02d' "$index")
+    touch "$tmp/catalog/$name"
+    index=$((index - 1))
+done
+ln -s /tmp/stream/new "$tmp/catalog-link"
+tar --format=ustar -C "$tmp" -cf "$tmp/crt.ustar" bin catalog catalog-link
+bins="$out/$target/release"
+for server in posix-server posix-server-9p; do
+    set --
+    if [ "$server" = posix-server-9p ]; then
+        set -- --archive "$bins/archive-server"
+    fi
+    "$out/release/os-image" "$bins/microkernel" "$tmp/jump" "$bins/$server" "$tmp/jump.bin" "$@"
+    "$emulator" run "$tmp/jump.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+    printf 'jump ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$tmp/bin/crt-test" "$bins/$server" \
+        "$tmp/crt.bin" "$@"
+    "$emulator" run "$tmp/crt.bin" 18000000 --ram-mib 16 \
+        --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
+    printf 'callbacks ok\ncrt ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$bins/stdio-probe" "$bins/$server" \
+        "$tmp/stdio.bin" "$@"
+    "$emulator" run "$tmp/stdio.bin" 20000000 --ram-mib 16 \
+        --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
+    printf 'stdio ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$bins/heap-probe" "$bins/$server" \
+        "$tmp/heap.bin" "$@"
+    "$emulator" run "$tmp/heap.bin" 20000000 --ram-mib 16 \
+        --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
+    printf 'heap ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$bins/directory-probe" "$bins/$server" \
+        "$tmp/directory.bin" "$@"
+    "$emulator" run "$tmp/directory.bin" 20000000 --ram-mib 16 \
+        --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
+    printf 'directory ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+done

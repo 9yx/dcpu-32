@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "dcpu32-application",
  "dcpu32-domain",
+ "dcpu32-hgc",
 ]
 
 [[package]]
@@ -30,6 +31,10 @@ name = "dcpu32-guest"
 version = "0.1.0"
 
 [[package]]
+name = "dcpu32-hgc"
+version = "0.1.0"
+
+[[package]]
 name = "dcpu32-microkernel"
 version = "0.1.0"
 dependencies = [
@@ -44,6 +49,7 @@ version = "0.1.0"
 name = "dcpu32-programs"
 version = "0.1.0"
 dependencies = [
+ "dcpu32-gdi",
  "dcpu32-guest",
  "dcpu32-user",
 ]
@@ -52,6 +58,7 @@ dependencies = [
 name = "dcpu32-user"
 version = "0.1.0"
 dependencies = [
+ "dcpu32-gdi",
  "dcpu32-guest",
  "dcpu32-os-abi",
 ]

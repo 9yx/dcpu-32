@@ -6,6 +6,7 @@ pub use crate::disk::{FileDisk, MemoryDisk};
 use dcpu32_application::boot::BootMemory;
 
 use dcpu32_domain::ports::{Bus, BusError, Mode, Width};
+use dcpu32_hgc::{Hgc, FIRST_PORT, VRAM_SIZE};
 
 pub const DEFAULT_RAM: usize = 64 << 20;
 pub const SECTOR_SIZE: usize = 512;
@@ -14,6 +15,10 @@ const BOARD: u32 = 0xffff_0000;
 const TIMER: u32 = 0xffff_1000;
 pub const UART: u32 = 0xffff_2000;
 pub const DISK: u32 = 0xffff_3000;
+pub const HGC_REGS: u32 = 0xffff_4000;
+pub const HGC_VRAM: u32 = 0xfffe_0000;
+const HGC_VRAM_END: u32 = HGC_VRAM + VRAM_SIZE as u32;
+const HGC_PRINTER_IRQ: u32 = 1 << 3;
 
 /// Geometry is fixed at attachment. A failed write leaves the old sector intact.
 pub trait SectorStore {
@@ -29,6 +34,7 @@ pub trait SectorStore {
 #[derive(Default)]
 struct Timer {
     now: u64,
+    realtime_epoch: u64,
     snapshot_high: u32,
     delay: u64,
     remaining: u64, // zero when disarmed
@@ -56,6 +62,8 @@ impl Timer {
             8 => self.delay as u32,
             12 => (self.delay >> 32) as u32,
             20 => u32::from(self.remaining != 0) | (u32::from(self.pending) << 1),
+            24 => self.realtime_epoch as u32,
+            28 => (self.realtime_epoch >> 32) as u32,
             _ => return Err(BusError),
         })
     }
@@ -212,6 +220,7 @@ pub struct Board {
     timer: Timer,
     uart: Uart,
     disk: Disk,
+    hgc: Option<Hgc>,
 }
 
 impl BootMemory for Board {
@@ -247,6 +256,7 @@ impl Board {
             timer: Timer::default(),
             uart: Uart::default(),
             disk: Disk::default(),
+            hgc: None,
         })
     }
 
@@ -256,6 +266,12 @@ impl Board {
     }
 
     /// Install the medium during cold-start configuration, before running the CPU.
+    /// Set the Unix microseconds present on the timer's reset registers before execution.
+    pub fn with_realtime_epoch(mut self, unix_micros: u64) -> Self {
+        self.timer.realtime_epoch = unix_micros;
+        self
+    }
+
     pub fn attach_disk(&mut self, disk: Box<dyn SectorStore>) -> Result<(), String> {
         if self.disk.media.is_some() {
             return Err("disk slot already occupied".into());
@@ -276,6 +292,22 @@ impl Board {
 
     pub fn tick(&mut self, delta: u64) {
         self.timer.tick(delta);
+        if let Some(hgc) = &mut self.hgc {
+            hgc.tick(delta);
+        }
+    }
+
+    /// Install the Hercules expansion card during cold-start configuration.
+    pub fn attach_hgc(&mut self) -> &mut Hgc {
+        self.hgc.get_or_insert_with(Hgc::default)
+    }
+
+    pub fn hgc(&self) -> Option<&Hgc> {
+        self.hgc.as_ref()
+    }
+
+    pub fn hgc_mut(&mut self) -> Option<&mut Hgc> {
+        self.hgc.as_mut()
     }
 
     pub fn receive(&mut self, byte: u8) {
@@ -293,7 +325,15 @@ impl Board {
     fn raw(&self) -> u32 {
         let uart = self.uart.enabled && (self.uart.overrun || !self.uart.rx.is_empty());
         let disk = self.disk.enabled && self.disk.done;
-        u32::from(self.timer.pending) | (u32::from(uart) << 1) | (u32::from(disk) << 2)
+        let printer = self.hgc.as_ref().is_some_and(Hgc::printer_irq);
+        u32::from(self.timer.pending)
+            | (u32::from(uart) << 1)
+            | (u32::from(disk) << 2)
+            | (u32::from(printer) * HGC_PRINTER_IRQ)
+    }
+
+    fn allowed_irq_mask(&self) -> u32 {
+        7 | (u32::from(self.hgc.is_some()) * HGC_PRINTER_IRQ)
     }
 
     fn acknowledge(&mut self, mask: u32) {
@@ -306,6 +346,11 @@ impl Board {
         if mask & 4 != 0 {
             self.disk.done = false;
         }
+        if mask & HGC_PRINTER_IRQ != 0 {
+            if let Some(hgc) = &mut self.hgc {
+                hgc.acknowledge_printer();
+            }
+        }
     }
 
     fn device(pa: u32, width: Width, mode: Mode) -> Result<(u32, u32), BusError> {
@@ -317,6 +362,12 @@ impl Board {
             return Err(BusError);
         }
         Ok((page, pa & 0xfff))
+    }
+
+    fn hgc_port(offset: u32) -> Result<u16, BusError> {
+        (offset < 0x40)
+            .then_some(FIRST_PORT + (offset / 4) as u16)
+            .ok_or(BusError)
     }
 }
 
@@ -345,6 +396,16 @@ impl Bus for Board {
                 Width::Word => u32::from_le_bytes(bytes.try_into().unwrap()),
             });
         }
+        if (HGC_VRAM..HGC_VRAM_END).contains(&pa) {
+            let hgc = self.hgc.as_ref().ok_or(BusError)?;
+            let mut bytes = [0; 4];
+            if (pa as usize) % width.bytes() != 0
+                || !hgc.read_vram((pa - HGC_VRAM) as usize, &mut bytes[..width.bytes()])
+            {
+                return Err(BusError);
+            }
+            return Ok(u32::from_le_bytes(bytes));
+        }
         match Self::device(pa, width, mode)? {
             (BOARD, offset) => Ok(match offset {
                 0 => 1,
@@ -357,6 +418,13 @@ impl Bus for Board {
             (TIMER, offset) => self.timer.read(offset),
             (UART, offset) => self.uart.read(offset),
             (DISK, offset) => self.disk.read(offset),
+            (HGC_REGS, offset) => self
+                .hgc
+                .as_ref()
+                .ok_or(BusError)?
+                .read_port(Self::hgc_port(offset)?)
+                .map(u32::from)
+                .ok_or(BusError),
             _ => Err(BusError),
         }
     }
@@ -371,18 +439,37 @@ impl Bus for Board {
             bytes.copy_from_slice(&value.to_le_bytes()[..width.bytes()]);
             return Ok(());
         }
+        if (HGC_VRAM..HGC_VRAM_END).contains(&pa) {
+            let hgc = self.hgc.as_mut().ok_or(BusError)?;
+            if (pa as usize) % width.bytes() != 0
+                || !hgc.write_vram(
+                    (pa - HGC_VRAM) as usize,
+                    &value.to_le_bytes()[..width.bytes()],
+                )
+            {
+                return Err(BusError);
+            }
+            return Ok(());
+        }
         match Self::device(pa, width, mode)? {
-            (BOARD, 12) if value <= 7 => {
+            (BOARD, 12) if value & !self.allowed_irq_mask() == 0 => {
                 self.mask = value;
                 Ok(())
             }
-            (BOARD, 20) if value <= 7 => {
+            (BOARD, 20) if value & !self.allowed_irq_mask() == 0 => {
                 self.acknowledge(value);
                 Ok(())
             }
             (TIMER, offset) => self.timer.write(offset, value),
             (UART, offset) => self.uart.write(offset, value),
             (DISK, offset) => self.disk.write(offset, value),
+            (HGC_REGS, offset) => {
+                let byte = u8::try_from(value).map_err(|_| BusError)?;
+                let hgc = self.hgc.as_mut().ok_or(BusError)?;
+                hgc.write_port(Self::hgc_port(offset)?, byte)
+                    .then_some(())
+                    .ok_or(BusError)
+            }
             _ => Err(BusError),
         }
     }

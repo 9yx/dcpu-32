@@ -1,0 +1,230 @@
+//! Variadic C entry points. The renderer works with typed arguments and a byte sink.
+use core::{ffi::{c_char, c_int, c_void, VaList}, ptr};
+
+use crate::{
+    format::Output,
+    printf::{self, Argument, Kind},
+    EBADF, EINVAL, F_GETFL, O_ACCMODE, O_RDWR, O_WRONLY,
+};
+
+use super::{c_string, report, with_file, write_bytes, Buffering, File, EOF, WRITE};
+use crate::ffi::allocation::grow_buffer;
+
+unsafe fn argument(args: &mut VaList<'_>, kind: Kind) -> Argument {
+    use Argument::{Address, Integer};
+    unsafe {
+        match kind {
+            Kind::Int => Integer(args.next_arg::<i32>() as u64),
+            Kind::UInt => Integer(u64::from(args.next_arg::<u32>())),
+            Kind::LongLong => Integer(args.next_arg::<i64>() as u64),
+            Kind::ULongLong => Integer(args.next_arg::<u64>()),
+            Kind::Double => Integer(args.next_arg::<f64>().to_bits()),
+            Kind::String => Address(args.next_arg::<*mut c_char>().cast()),
+            Kind::WideString | Kind::Count32 => Address(args.next_arg::<*mut i32>().cast()),
+            Kind::Pointer => Address(args.next_arg::<*mut c_void>()),
+            Kind::Count8 => Address(args.next_arg::<*mut i8>().cast()),
+            Kind::Count16 => Address(args.next_arg::<*mut i16>().cast()),
+            Kind::Count64 => Address(args.next_arg::<*mut i64>().cast()),
+        }
+    }
+}
+
+unsafe fn render(
+    format: *const c_char, args: &mut VaList<'_>, out: &mut impl Output<Error = u32>,
+) -> Result<c_int, u32> {
+    let format = unsafe { c_string(format) }?;
+    unsafe { printf::format(format, |kind| argument(args, kind), out) }
+}
+
+unsafe fn to_file(
+    file: &mut File, index: usize, format: *const c_char, args: &mut VaList<'_>,
+) -> Result<c_int, u32> {
+    if file.access & WRITE == 0 {
+        file.state.error = true;
+        return Err(EBADF);
+    }
+    let mut out = |bytes: &[u8]| write_bytes(file, index, bytes).map(|_| ()).map_err(|(_, error)| error);
+    unsafe { render(format, args, &mut out) }
+}
+
+unsafe fn stream(
+    file: *mut File, format: *const c_char, args: &mut VaList<'_>,
+) -> c_int {
+    report(with_file(file, |file, index| unsafe { to_file(file, index, format, args) }), EOF)
+}
+
+unsafe fn descriptor(fd: c_int, format: *const c_char, args: &mut VaList<'_>) -> c_int {
+    report((|| {
+        let flags = crate::fcntl(fd, F_GETFL, 0)? as u32;
+        if !matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR) {
+            return Err(EBADF);
+        }
+        let mut file = File::new(fd, WRITE, Buffering::Full);
+        let result = unsafe { to_file(&mut file, usize::MAX, format, args) };
+        let flush = file.with_io(usize::MAX, |state, io, buffer, _| state.flush_output(io, buffer));
+        result.and_then(|count| flush.map(|()| count))
+    })(), EOF)
+}
+
+struct Array {
+    address: *mut u8,
+    capacity: usize,
+    stored: usize,
+}
+
+impl Output for Array {
+    type Error = u32;
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), u32> {
+        let count = bytes.len().min(self.capacity - self.stored);
+        if count != 0 {
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.address.add(self.stored), count) };
+            self.stored += count;
+        }
+        Ok(())
+    }
+
+    fn repeat(&mut self, byte: u8, count: usize) -> Result<(), u32> {
+        let count = count.min(self.capacity - self.stored);
+        if count != 0 {
+            unsafe { self.address.add(self.stored).write_bytes(byte, count) };
+            self.stored += count;
+        }
+        Ok(())
+    }
+}
+
+unsafe fn array(
+    address: *mut c_char, size: usize, format: *const c_char, args: &mut VaList<'_>,
+) -> c_int {
+    if address.is_null() && size != 0 {
+        return report(Err(EINVAL), EOF);
+    }
+    let mut out = Array { address: address.cast(), capacity: size.saturating_sub(1), stored: 0 };
+    let result = unsafe { render(format, args, &mut out) };
+    if size != 0 {
+        unsafe { out.address.add(out.stored).write(0) };
+    }
+    report(result, EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn printf(format: *const c_char, mut args: ...) -> c_int {
+    unsafe { stream(super::stdout, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vprintf(format: *const c_char, mut args: VaList<'_>) -> c_int {
+    unsafe { stream(super::stdout, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fprintf(file: *mut File, format: *const c_char, mut args: ...) -> c_int {
+    unsafe { stream(file, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vfprintf(file: *mut File, format: *const c_char, mut args: VaList<'_>) -> c_int {
+    unsafe { stream(file, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dprintf(fd: c_int, format: *const c_char, mut args: ...) -> c_int {
+    unsafe { descriptor(fd, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vdprintf(fd: c_int, format: *const c_char, mut args: VaList<'_>) -> c_int {
+    unsafe { descriptor(fd, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn snprintf(output: *mut c_char, size: usize, format: *const c_char, mut args: ...) -> c_int {
+    unsafe { array(output, size, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vsnprintf(
+    output: *mut c_char, size: usize, format: *const c_char, mut args: VaList<'_>,
+) -> c_int {
+    unsafe { array(output, size, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sprintf(output: *mut c_char, format: *const c_char, mut args: ...) -> c_int {
+    unsafe { array(output, usize::MAX, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vsprintf(output: *mut c_char, format: *const c_char, mut args: VaList<'_>) -> c_int {
+    unsafe { array(output, usize::MAX, format, &mut args) }
+}
+
+struct Allocated {
+    address: *mut u8,
+    capacity: usize,
+    stored: usize,
+}
+
+impl Allocated {
+    fn reserve(&mut self, bytes: usize) -> Result<(), u32> {
+        let needed = self.stored.checked_add(bytes).and_then(|n| n.checked_add(1)).ok_or(crate::EOVERFLOW)?;
+        if self.capacity < needed {
+            (self.address, self.capacity) = unsafe { grow_buffer(self.address, needed)? };
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Allocated {
+    fn drop(&mut self) {
+        unsafe { crate::allocator::release(self.address) };
+    }
+}
+
+impl Output for Allocated {
+    type Error = u32;
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), u32> {
+        if !bytes.is_empty() {
+            self.reserve(bytes.len())?;
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.address.add(self.stored), bytes.len()) };
+            self.stored += bytes.len();
+        }
+        Ok(())
+    }
+
+    fn repeat(&mut self, byte: u8, count: usize) -> Result<(), u32> {
+        if count != 0 {
+            self.reserve(count)?;
+            unsafe { self.address.add(self.stored).write_bytes(byte, count) };
+            self.stored += count;
+        }
+        Ok(())
+    }
+}
+
+unsafe fn allocated(output: *mut *mut c_char, format: *const c_char, args: &mut VaList<'_>) -> c_int {
+    report((|| {
+        if output.is_null() {
+            return Err(EINVAL);
+        }
+        unsafe { output.write(ptr::null_mut()) };
+        let mut out = Allocated { address: ptr::null_mut(), capacity: 0, stored: 0 };
+        let length = unsafe { render(format, args, &mut out) }?;
+        out.reserve(0)?;
+        unsafe { out.address.add(out.stored).write(0) };
+        unsafe { output.write(core::mem::replace(&mut out.address, ptr::null_mut()).cast()) };
+        Ok(length)
+    })(), EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn asprintf(output: *mut *mut c_char, format: *const c_char, mut args: ...) -> c_int {
+    unsafe { allocated(output, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vasprintf(output: *mut *mut c_char, format: *const c_char, mut args: VaList<'_>) -> c_int {
+    unsafe { allocated(output, format, &mut args) }
+}

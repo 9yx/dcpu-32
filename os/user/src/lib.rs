@@ -4,19 +4,40 @@
 //! User-side interfaces for the DCPU-32 microkernel.
 
 pub mod archive;
+#[cfg(any(target_arch = "dcpu32", test))]
+pub mod allocator;
+pub mod block;
+pub mod config;
 mod credentials;
 mod descriptors;
 pub mod dirent;
 mod exec;
+pub mod exfat;
+#[cfg(target_arch = "dcpu32")]
+pub use exec::{execvp, execvp_iter};
 mod filesystem;
+pub mod format;
+pub mod lock;
+mod record_locks;
 pub mod ninep;
 mod pathname;
 mod pipe;
+pub mod poll;
+pub mod resource;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod printf;
 mod protocol;
+pub mod select;
+pub mod socket;
 pub mod stat;
+pub mod statvfs;
+#[cfg(target_arch = "dcpu32")]
+pub use client::{fstatvfs, statvfs};
 pub mod server;
 #[cfg(target_arch = "dcpu32")]
 pub mod signal;
+#[cfg(target_arch = "dcpu32")]
+pub mod spawn;
 mod terminal;
 pub mod termios;
 mod tmpfs;
@@ -31,43 +52,73 @@ pub const ESRCH: u32 = 3;
 pub const EINTR: u32 = 4;
 pub const EBADF: u32 = 9;
 pub const EAGAIN: u32 = 11;
+pub const ENOMEM: u32 = 12;
 pub const EMFILE: u32 = 24;
 pub const ENFILE: u32 = 23;
 pub const EPIPE: u32 = 32;
 pub use pipe::PIPE_BUF;
 pub const EIO: u32 = 5;
-const EINVAL: u32 = 22;
+pub const ENXIO: u32 = 6;
+pub const EINVAL: u32 = 22;
 pub const EEXIST: u32 = 17;
 pub const EXDEV: u32 = 18;
+pub const ENODEV: u32 = 19;
 pub const ENOENT: u32 = 2;
 const EISDIR: u32 = 21;
 pub const ENOTDIR: u32 = 20;
 pub const ENOTTY: u32 = 25;
 pub const EFBIG: u32 = 27;
 pub const ENOSPC: u32 = 28;
-const ESPIPE: u32 = 29;
+pub const ESPIPE: u32 = 29;
 const EROFS: u32 = 30;
+pub const EMLINK: u32 = 31;
 pub const ERANGE: u32 = 34;
 pub const ENAMETOOLONG: u32 = 36;
 pub const ENOTEMPTY: u32 = 39;
 pub const ELOOP: u32 = 40;
-const EOVERFLOW: u32 = 75;
-const ENOTSUP: u32 = 95;
+pub const EDEADLK: u32 = 35;
+pub const ENOLCK: u32 = 37;
+pub const EOVERFLOW: u32 = 75;
+pub const ENOTSOCK: u32 = 88;
+pub const EILSEQ: u32 = 84;
+pub const EPROTOTYPE: u32 = 91;
+pub const ENOPROTOOPT: u32 = 92;
+pub const EPROTONOSUPPORT: u32 = 93;
+pub const EOPNOTSUPP: u32 = 95;
+const ENOTSUP: u32 = EOPNOTSUPP;
+pub const EAFNOSUPPORT: u32 = 97;
+pub const EADDRINUSE: u32 = 98;
+pub const EISCONN: u32 = 106;
+pub const ENOTCONN: u32 = 107;
+pub const ETIMEDOUT: u32 = 110;
+pub const ECONNREFUSED: u32 = 111;
+pub const EALREADY: u32 = 114;
+pub const EINPROGRESS: u32 = 115;
 
 #[cfg(any(target_arch = "dcpu32", test))]
 mod client;
 #[cfg(target_arch = "dcpu32")]
+pub mod time;
+#[cfg(target_arch = "dcpu32")]
 mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod stdio;
+#[cfg(target_arch = "dcpu32")]
+pub mod uio;
+#[cfg(target_arch = "dcpu32")]
+pub mod vm;
+#[cfg(target_arch = "dcpu32")]
+pub use uio::{readv, writev};
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
     access, chdir, chmod, chown, close, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
-    fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, getcwd, getegid, geteuid, getgid,
-    getgroups, getpid, getuid, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, open, open_mode,
-    openat, pipe, pipe2, read, read_dir, readlink, readlinkat, rename, renameat, rmdir, setegid,
-    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, umask, unlink,
-    unlinkat, write,
+    fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, futimens, getcwd, getegid, geteuid, getgid,
+    getgroups, getpid, getuid, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, mkfifo, mkfifoat, open, open_mode,
+    openat, pipe, pipe2, pread, pwrite, read, read_dir, readlink, readlinkat, realpath, rename, renameat, rmdir, setegid,
+    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, umask, unlink, utimensat,
+    unlinkat, write, fdatasync, fsync,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;
@@ -87,6 +138,8 @@ pub const NGROUPS_MAX: usize = 8;
 pub const O_CLOEXEC: u32 = 0x80000;
 pub const O_CLOFORK: u32 = 0x1000000;
 pub const O_NONBLOCK: u32 = 0x800;
+pub const O_DSYNC: u32 = 0x1000;
+pub const O_SYNC: u32 = 0x200000;
 pub const O_DIRECTORY: u32 = 0x10000;
 pub const O_NOFOLLOW: u32 = 0x20000;
 pub const O_SEARCH: u32 = 0x40000;
@@ -114,10 +167,10 @@ pub const SEEK_END: u32 = 2;
 #[cfg(target_arch = "dcpu32")]
 pub use transport::{
     cancel_deferred,
-    copy_from_caller, copy_to_caller, defer_reply, exchange_archive, exec_caller, exit, fork_caller, getpgid, getpgrp,
-    getppid, getsid, receive, receive_event, receive_event_with_uart, reply, reply_with_signal, reply_with_uids, setpgid, setsid, wait_for_uart,
+    copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exchange_archive, exchange_graphics, exec_caller, exit, fork_caller, getpgid, getpgrp,
+    getppid, getsid, receive, receive_event, receive_event_until, receive_event_with_uart, reply, reply_with_signal, reply_with_uids, setpgid, setsid, wait_for_uart,
     terminal_access, terminal_foreground, terminal_interrupt, terminal_readers, terminal_readiness,
-    terminal_signal, waitpid, ServerEvent,
+    terminal_signal, waitid, waitpid, ServerEvent, WaitInfo,
 };
 
 #[macro_export]
@@ -135,4 +188,4 @@ macro_rules! entry {
     };
 }
 
-pub use dcpu32_os_abi::{WCONTINUED, WNOHANG, WUNTRACED};
+pub use dcpu32_os_abi::{P_ALL, P_PGID, P_PID, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED, WUNTRACED};

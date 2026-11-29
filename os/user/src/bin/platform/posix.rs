@@ -1,9 +1,10 @@
 //! Server entry adapter shared by the direct and 9P boot profiles.
 
 use dcpu32_user::{
-    archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_reply, exec_caller, fork_caller,
-    receive_event_with_uart, reply, reply_with_signal, reply_with_uids, server::Server, signal::SIGPIPE,
-    terminal_access, terminal_foreground, terminal_readiness, terminal_signal, Message, ServerEvent, EPIPE,
+    archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
+    receive_event_until, reply, reply_with_signal, reply_with_uids, server::{signals_broken_pipe, Server}, signal::SIGPIPE,
+    time::{clock_gettime, monotonic_micros, CLOCK_REALTIME},
+    terminal_access, terminal_foreground, terminal_readiness, terminal_signal, Message, ServerEvent,
 };
 
 fn put(byte: u8) {
@@ -30,10 +31,12 @@ pub const fn service<'a, D: BlockDevice>(
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_access(terminal_access, terminal_readiness)
         .with_tmpfs(tmpfs)
+        .with_clock(|| clock_gettime(CLOCK_REALTIME))
+        .with_poll_clock(monotonic_micros)
 }
 
 fn reply_to_client(caller: u32, words: Message) -> bool {
-    if words[0] == EPIPE {
+    if signals_broken_pipe(words) {
         reply_with_signal(caller, words, SIGPIPE)
     } else {
         reply(caller, words)
@@ -43,13 +46,13 @@ fn reply_to_client(caller: u32, words: Message) -> bool {
 pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
     let mut enabled = false;
     loop {
-        let watch_uart = server.waits_for_terminal() || server.monitors_terminal_signals();
+        let watch_uart = server.watches_terminal();
         if watch_uart != enabled {
             enabled = watch_uart;
             // The kernel masks the board IRQ whenever this service is runnable.
             unsafe { UART_ENABLE.write_volatile(u32::from(enabled)) };
         }
-        let Some(event) = receive_event_with_uart(watch_uart) else { break; };
+        let Some(event) = receive_event_until(watch_uart, server.io_deadline()) else { break; };
         if watch_uart {
             if server.poll_terminal(get).is_err() {
                 return 1;
@@ -65,6 +68,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
                         Some(ids) => reply_with_uids(caller, ids),
                         None => reply_to_client(caller, words),
                     },
+                    None if server.has_interruptible_wait(caller) => defer_interruptible_reply(caller),
                     None => defer_reply(caller),
                 };
                 if !sent {
@@ -78,7 +82,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
                 }
             }
             ServerEvent::Uart => unsafe { UART_ACK.write_volatile(1) },
-            ServerEvent::TerminalRecheck => (),
+            ServerEvent::TerminalRecheck | ServerEvent::Deadline => (),
         }
         if !server.take_terminal_signal().is_none_or(terminal_signal) {
             return 1;
@@ -94,6 +98,11 @@ pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
             }
         }
         while let Some((caller, words)) = server.next_pipe_reply() {
+            if !reply_to_client(caller, words) {
+                return 1;
+            }
+        }
+        while let Some((caller, words)) = server.next_poll_reply(put) {
             if !reply_to_client(caller, words) {
                 return 1;
             }

@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as tmp:
         entry.size = 2
         archive.addfile(entry, io.BytesIO(b"AB"))
 
-    common = [image, "3000000", "--ram-mib", "16", "--disk-ro", str(volume)]
+    common = [image, "25000000", "--ram-mib", "16", "--disk-ro", str(volume)]
     # Before input the child sleeps on the terminal and the parent sleeps in
     # waitpid. Capture the exact WFI boundary without making time assumptions.
     with subprocess.Popen([emulator, "trace", *common], stdout=subprocess.PIPE) as machine:
@@ -32,4 +32,4 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.returncode == 0, result
         assert result.stdout == b"\nfork and waitpid ok\nconsole: stopped\n", result
         assert b"Halted " in result.stderr, result
-print("fork, group waitpid, signal masks, handler return, job transitions and SIGCHLD passed")
+print("fork, 25-process UID limit, slot reuse, waitpid, job control and signals passed")

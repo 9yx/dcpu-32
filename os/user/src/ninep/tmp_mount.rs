@@ -1,0 +1,606 @@
+//! Mount the mutable export through the POSIX inode-storage port.
+use super::{wire::EPROTO, ArchiveMount, Fid, Opened, Qid, SetAttributes};
+use crate::{
+    credentials::FileAccess,
+    dirent::DIRENT_BYTES,
+    filesystem::TemporaryPort,
+    pathname::AbsolutePath,
+    stat::Stat,
+    tmpfs::{TmpNode, FILES, NODES},
+    AT_REMOVEDIR, EBADF, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOSPC, EOVERFLOW,
+    O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, PATH_MAX,
+};
+
+const DEVICE: u32 = 4;
+const QTDIR: u8 = 0x80;
+const QTSYMLINK: u8 = 0x02;
+const TMP_QID: u64 = 1 << 63;
+
+#[derive(Clone, Copy)]
+struct InodeFids {
+    anchor: Fid,
+    qid: Qid,
+    io: Option<Opened>,
+}
+
+#[derive(Clone, Copy)]
+struct Name {
+    path: AbsolutePath,
+    node: TmpNode,
+}
+
+// Resetting the length discards the cache without clearing each large entry.
+struct Cache<T, const N: usize> {
+    entries: [Option<T>; N],
+    len: usize,
+    next: usize,
+}
+
+impl<T: Copy, const N: usize> Cache<T, N> {
+    const fn new() -> Self {
+        Self { entries: [None; N], len: 0, next: 0 }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &T> {
+        self.entries[..self.len].iter().flatten()
+    }
+
+    fn put(&mut self, value: T) {
+        self.entries[self.next] = Some(value);
+        self.len = self.len.max(self.next + 1);
+        self.next = (self.next + 1) % N;
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+}
+
+pub(super) struct TmpMount {
+    root: Option<InodeFids>,
+    inodes: [Option<InodeFids>; NODES],
+    names: Cache<Name, 8>,
+    attributes: Cache<(TmpNode, Stat), 4>,
+}
+
+impl TmpMount {
+    pub(super) const fn new() -> Self {
+        Self {
+            root: None, inodes: [None; NODES],
+            names: Cache::new(),
+            attributes: Cache::new(),
+        }
+    }
+
+    fn remember(&mut self, path: &[u8], node: TmpNode) {
+        if !self.names.entries().any(|name| name.path.member() == path) {
+            self.names.put(Name { path: AbsolutePath::from_member(path), node });
+        }
+    }
+
+    fn forget_namespace(&mut self) {
+        self.names.clear();
+        self.attributes.clear();
+    }
+
+    fn entry(&mut self, node: TmpNode) -> &mut Option<InodeFids> {
+        if node == TmpNode::ROOT { &mut self.root } else { &mut self.inodes[node.0] }
+    }
+
+    fn range(directory: bool) -> core::ops::Range<usize> {
+        if directory { FILES..NODES } else { 0..FILES }
+    }
+}
+
+impl ArchiveMount<'_> {
+    fn tmp_root(&mut self) -> Result<InodeFids, u32> {
+        if let Some(root) = self.tmp.as_ref().ok_or(EIO)?.root {
+            return Ok(root);
+        }
+        // The archive and mutable tree share one negotiation and fid space.
+        self.root()?;
+        let (anchor, qid) = self.client.attach(0, b"root", b"tmp")?;
+        if qid.kind & QTDIR == 0 || qid.path & TMP_QID == 0 {
+            let _ = self.client.clunk(anchor);
+            return Err(EPROTO);
+        }
+        let root = InodeFids { anchor, qid, io: None };
+        self.tmp.as_mut().ok_or(EIO)?.root = Some(root);
+        Ok(root)
+    }
+
+    fn fids(&mut self, node: TmpNode) -> Result<InodeFids, u32> {
+        if node == TmpNode::ROOT {
+            self.tmp_root()
+        } else {
+            self.tmp.as_mut().ok_or(EIO)?.entry(node).ok_or(EBADF)
+        }
+    }
+
+    fn io(&mut self, node: TmpNode) -> Result<Opened, u32> {
+        let entry = self.fids(node)?;
+        if let Some(io) = entry.io {
+            return Ok(io);
+        }
+        let io = self.open_clone(entry.anchor, node.is_directory())?;
+        self.tmp.as_mut().ok_or(EIO)?.entry(node).as_mut().ok_or(EBADF)?.io = Some(io);
+        Ok(io)
+    }
+
+    fn open_clone(&mut self, anchor: Fid, directory: bool) -> Result<Opened, u32> {
+        let (fid, _) = self.walk_from(anchor, b"")?;
+        let flags = if directory { O_RDONLY | O_DIRECTORY } else { O_RDWR };
+        let result = self.client.open(fid, flags);
+        if result.is_err() {
+            let _ = self.client.clunk(fid);
+        }
+        result
+    }
+
+    fn resolve_parent<T>(
+        &mut self, path: &[u8], use_fid: impl FnOnce(&mut Self, Fid, &[u8]) -> Result<T, u32>,
+    ) -> Result<T, u32> {
+        let root = self.tmp_root()?.anchor;
+        let Some(split) = path.iter().rposition(|&byte| byte == b'/') else {
+            return use_fid(self, root, path);
+        };
+        let (parent, _) = self.walk_from(root, &path[..split])?;
+        let result = use_fid(self, parent, &path[split + 1..]);
+        let _ = self.client.clunk(parent);
+        result
+    }
+
+    fn free_tmp_slot(&mut self, directory: bool) -> Option<TmpNode> {
+        let fids = &self.tmp.as_ref()?.inodes;
+        TmpMount::range(directory).find(|&index| fids[index].is_none()).map(TmpNode)
+    }
+
+    fn reserve_tmp(&mut self, directory: bool, live: &dyn Fn() -> u32) -> Result<TmpNode, u32> {
+        if let Some(slot) = self.free_tmp_slot(directory) {
+            return Ok(slot);
+        }
+        let pinned = live();
+        for slot in TmpMount::range(directory).map(TmpNode).filter(|slot| slot.pin() & pinned == 0) {
+            let entry = self.fids(slot)?;
+            if self.client.getattr(entry.anchor, DEVICE)?.1.st_nlink == 0 {
+                if let Some(io) = entry.io {
+                    self.client.clunk(io.fid)?;
+                }
+                self.client.clunk(entry.anchor)?;
+                *self.tmp.as_mut().ok_or(EIO)?.entry(slot) = None;
+                return Ok(slot);
+            }
+        }
+        Err(ENOSPC)
+    }
+
+    fn publish(
+        &mut self, slot: TmpNode, parent: Fid, name: &[u8], access: FileAccess, io: Option<Opened>,
+    ) -> Result<TmpNode, u32> {
+        let result = self.walk_from(parent, name).and_then(|(anchor, qid)| {
+            let result = (|| {
+                let qid = qid.filter(|qid| qid.path & TMP_QID != 0).ok_or(EPROTO)?;
+                let attrs = SetAttributes {
+                    mode: slot.is_directory().then_some(access.mode),
+                    uid: Some(access.uid),
+                    gid: Some(access.gid),
+                    ..SetAttributes::default()
+                };
+                self.client.setattr(anchor, attrs)?;
+                *self.tmp.as_mut().ok_or(EIO)?.entry(slot) = Some(InodeFids { anchor, qid, io });
+                Ok(slot)
+            })();
+            if result.is_err() {
+                let _ = self.client.clunk(anchor);
+            }
+            result
+        });
+        if result.is_err() {
+            if let Some(io) = io {
+                let _ = self.client.clunk(io.fid);
+            }
+            let flags = if slot.is_directory() { AT_REMOVEDIR } else { 0 };
+            let _ = self.client.unlink(parent, name, flags);
+        }
+        result
+    }
+
+    pub(super) fn child_name(&mut self, parent: Opened, child: Qid, output: &mut [u8]) -> Result<usize, u32> {
+        let mut cursor = 0;
+        loop {
+            let mut page = self.client.read_directory(parent, cursor, usize::MAX)?;
+            let before = cursor;
+            while let Some(entry) = page.next_entry()? {
+                if entry.next <= cursor {
+                    return Err(EPROTO);
+                }
+                cursor = entry.next;
+                if entry.qid == child && !matches!(entry.name, b"." | b"..") {
+                    if entry.name.is_empty() || entry.name.contains(&b'/') || entry.name.contains(&0) {
+                        return Err(EPROTO);
+                    }
+                    output.get_mut(..entry.name.len()).ok_or(ENAMETOOLONG)?.copy_from_slice(entry.name);
+                    return Ok(entry.name.len());
+                }
+            }
+            if before == cursor {
+                return Err(ENOENT);
+            }
+        }
+    }
+}
+
+impl TemporaryPort for ArchiveMount<'_> {
+    fn begin_request(&mut self) {
+        if let Some(tmp) = self.tmp.as_mut() {
+            tmp.attributes.clear();
+        }
+    }
+
+    fn find(&mut self, path: &[u8]) -> Result<TmpNode, u32> {
+        let tmp = self.tmp.as_ref().ok_or(EIO)?;
+        let cached = tmp.names.entries().find(|name| name.path.member() == path).map(|name| name.node);
+        if let Some(node) = cached {
+            // The POSIX endpoint is the only mutator. A cached name still
+            // requires a reply from the server in this request.
+            if TemporaryPort::stat(self, node)?.st_nlink != 0 {
+                return Ok(node);
+            }
+            self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        }
+        let root = self.tmp_root()?.anchor;
+        let (anchor, qid) = self.walk_from(root, path)?;
+        let result = (|| {
+            let qid = qid.filter(|qid| qid.path & TMP_QID != 0).ok_or(EPROTO)?;
+            self.tmp.as_ref().ok_or(EIO)?.inodes.iter()
+                .position(|entry| entry.is_some_and(|entry| entry.qid == qid))
+                .map(TmpNode).ok_or(EPROTO)
+        })();
+        let _ = self.client.clunk(anchor);
+        if let Ok(node) = result {
+            self.tmp.as_mut().ok_or(EIO)?.remember(path, node);
+        }
+        result
+    }
+
+    fn create(
+        &mut self, path: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
+    ) -> Result<TmpNode, u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(directory, live)?;
+        self.resolve_parent(path, |mount, parent, name| {
+            let io = if directory {
+                mount.client.mkdir(parent, name, access.mode, access.gid)?;
+                None
+            } else {
+                let (fid, _) = mount.walk_from(parent, b"")?;
+                match mount.client.create(fid, name, O_RDWR | O_EXCL, access.mode, access.gid) {
+                    Ok(file) => Some(file),
+                    Err(errno) => {
+                        let _ = mount.client.clunk(fid);
+                        return Err(errno);
+                    }
+                }
+            };
+            mount.publish(slot, parent, name, access, io)
+        })
+    }
+
+    fn create_socket(
+        &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    ) -> Result<u64, u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(false, live)?;
+        self.resolve_parent(path, |mount, parent, name| {
+            let qid = mount.client.mknod_socket(parent, name, access.mode, access.gid)?;
+            mount.publish(slot, parent, name, access, None)?;
+            Ok(qid.path & !TMP_QID)
+        })
+    }
+
+    fn create_fifo(
+        &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    ) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(false, live)?;
+        self.resolve_parent(path, |mount, parent, name| {
+            mount.client.mknod_fifo(parent, name, access.mode, access.gid)?;
+            mount.publish(slot, parent, name, access, None).map(|_| ())
+        })
+    }
+
+    fn symlink(
+        &mut self, path: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    ) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(false, live)?;
+        self.resolve_parent(path, |mount, parent, name| {
+            mount.client.symlink(parent, name, target, access.gid)?;
+            mount.publish(slot, parent, name, access, None).map(|_| ())
+        })
+    }
+
+    fn unlink(&mut self, path: &[u8], directory: bool) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        self.resolve_parent(path, |mount, parent, name| {
+            mount.client.unlink(parent, name, if directory { AT_REMOVEDIR } else { 0 })
+        })
+    }
+
+    fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let target = self.fids(target)?.anchor;
+        self.resolve_parent(path, |mount, parent, name| mount.client.link(parent, target, name))
+    }
+
+    fn rename(&mut self, old: &[u8], new: &[u8], _max_path: usize) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        self.resolve_parent(old, |mount, old, from| {
+            mount.resolve_parent(new, |mount, new, to| mount.client.rename_at(old, from, new, to))
+        })
+    }
+
+    fn stat(&mut self, node: TmpNode) -> Result<Stat, u32> {
+        let tmp = self.tmp.as_ref().ok_or(EIO)?;
+        if let Some((_, stat)) = tmp.attributes.entries().find(|(cached, _)| *cached == node) {
+            return Ok(*stat);
+        }
+        let anchor = self.fids(node)?.anchor;
+        let (_, mut stat) = self.client.getattr(anchor, DEVICE)?;
+        stat.st_ino &= !TMP_QID;
+        self.tmp.as_mut().ok_or(EIO)?.attributes.put((node, stat));
+        Ok(stat)
+    }
+
+    fn is_symlink(&mut self, node: TmpNode) -> bool {
+        self.fids(node).is_ok_and(|fids| fids.qid.kind & QTSYMLINK != 0)
+    }
+
+    fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32> {
+        let mut target = [0; PATH_MAX - 1];
+        let anchor = self.fids(node)?.anchor;
+        let count = self.client.read_link(anchor, &mut target)?.min(output.len());
+        output[..count].copy_from_slice(&target[..count]);
+        Ok(count)
+    }
+
+    fn chmod(&mut self, node: TmpNode, mode: u32) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
+        let anchor = self.fids(node)?.anchor;
+        self.client.setattr(anchor, SetAttributes { mode: Some(mode), ..SetAttributes::default() })
+    }
+
+    fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
+        let anchor = self.fids(node)?.anchor;
+        self.client.setattr(anchor, SetAttributes { uid: Some(uid), gid: Some(gid), ..SetAttributes::default() })
+    }
+
+    fn set_times(&mut self, node: TmpNode, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
+        let anchor = self.fids(node)?.anchor;
+        self.client.setattr(anchor, SetAttributes { times, ..SetAttributes::default() })
+    }
+
+    fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
+        let anchor = self.fids(node)?.anchor;
+        self.client.setattr(anchor, SetAttributes { size: Some(length), ..SetAttributes::default() })
+    }
+
+    fn sync(&mut self, node: TmpNode, data_only: bool) -> Result<(), u32> {
+        let file = self.io(node)?;
+        self.client.sync(file, data_only)
+    }
+
+    fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+        let file = self.io(node)?;
+        self.read_open(file, offset, output)
+    }
+
+    fn write(&mut self, node: TmpNode, offset: u64, input: &[u8], append: bool) -> Result<(usize, u64), u32> {
+        if input.is_empty() {
+            return Ok((0, offset));
+        }
+        let file = self.io(node)?;
+        // Only this POSIX service can mutate the export, and its request
+        // runs to completion. F_SETFL can change O_APPEND per description.
+        let start = if append { TemporaryPort::stat(self, node)?.st_size as u64 } else { offset };
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
+        let mut written = 0;
+        while written < input.len() {
+            let position = start.checked_add(written as u64).ok_or(EOVERFLOW)?;
+            match self.client.write(file, position, &input[written..]) {
+                Ok(0) => break,
+                Ok(count) => written += count,
+                Err(_) if written != 0 => break,
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok((written, start + written as u64))
+    }
+
+    fn directory_path<'b>(
+        &mut self, node: TmpNode, mount: &[u8], output: &'b mut [u8],
+    ) -> Result<&'b [u8], u32> {
+        let cache = &self.tmp.as_ref().ok_or(EIO)?.names;
+        let known = cache.entries().find(|name| name.node == node).map(|name| name.path);
+        if let Some(cached) = known {
+            if TemporaryPort::stat(self, node)?.st_nlink != 0 {
+                let path = cached.c_string();
+                let length = mount.len() + path.len() - 1;
+                let dest = output.get_mut(..length).ok_or(ENAMETOOLONG)?;
+                dest[..mount.len()].copy_from_slice(mount);
+                dest[mount.len()..].copy_from_slice(&path[..path.len() - 1]);
+                return Ok(dest);
+            }
+            self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        }
+        let root = self.tmp_root()?.qid;
+        let entry = self.fids(node)?;
+        let mut anchor = entry.anchor;
+        let mut child = entry.qid;
+        let mut start = output.len();
+        let result = (|| {
+            for _ in 0..=NODES {
+                if child == root {
+                    let length = start.checked_sub(mount.len()).ok_or(ENAMETOOLONG)?;
+                    output[length..start].copy_from_slice(mount);
+                    return Ok(length);
+                }
+                let (parent, qid) = self.walk_from(anchor, b"..")?;
+                if anchor != entry.anchor {
+                    let _ = self.client.clunk(anchor);
+                }
+                anchor = parent;
+                let parent_qid = qid.ok_or(EPROTO)?;
+                let directory = self.open_clone(parent, true)?;
+                let mut name = [0; 255];
+                let length = self.child_name(directory, child, &mut name);
+                let _ = self.client.clunk(directory.fid);
+                let length = length?;
+                let slash = start.checked_sub(length + 1).ok_or(ENAMETOOLONG)?;
+                output[slash] = b'/';
+                output[slash + 1..start].copy_from_slice(&name[..length]);
+                start = slash;
+                child = parent_qid;
+            }
+            Err(EINVAL)
+        })();
+        if anchor != entry.anchor {
+            let _ = self.client.clunk(anchor);
+        }
+        let path = &output[result?..];
+        if let Some(member) = path.get(mount.len() + 1..) {
+            self.tmp.as_mut().ok_or(EIO)?.remember(member, node);
+        }
+        Ok(path)
+    }
+
+    fn read_dir(&mut self, node: TmpNode, cursor: u64, output: &mut [u8], parent: u64) -> Result<(usize, u64), u32> {
+        let file = self.io(node)?;
+        let (count, next, _) = self.list_open(file, cursor, output, &[])?;
+        for entry in output[..count].chunks_exact_mut(DIRENT_BYTES) {
+            let inode = u64::from_le_bytes(entry[..8].try_into().unwrap()) & !TMP_QID;
+            let inode = if node == TmpNode::ROOT && entry[16..].starts_with(b"..\0") { parent } else { inode };
+            entry[..8].copy_from_slice(&inode.to_le_bytes());
+        }
+        Ok((count, next))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::{archive::NoDisk, ninep::{BootExports, Session}, ESRCH};
+    use core::cell::{Cell, RefCell};
+
+    std::thread_local! {
+        static SERVER: RefCell<Session<BootExports<'static, NoDisk>>> = const {
+            RefCell::new(Session::with_capacity(BootExports::new(NoDisk, &mut []), 512, 96))
+        };
+        static DEAD: Cell<bool> = const { Cell::new(false) };
+        static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+        static WRITE_EVENTS: RefCell<std::vec::Vec<(u8, u32)>> = const {
+            RefCell::new(std::vec::Vec::new())
+        };
+    }
+
+    fn exchange(frame: &mut [u8], size: usize) -> Result<usize, u32> {
+        if DEAD.get() {
+            return Err(ESRCH);
+        }
+        let kind = frame[4];
+        if kind == super::super::wire::TWRITE {
+            WRITE_EVENTS.with_borrow_mut(|events| events.push((kind, 0)));
+        } else if kind == super::super::wire::TFSYNC {
+            let datasync = u32::from_le_bytes(frame[11..15].try_into().unwrap());
+            WRITE_EVENTS.with_borrow_mut(|events| events.push((kind, datasync)));
+            if FAIL_SYNC.get() {
+                return Err(EIO);
+            }
+        }
+        let mut reply = [0; 512];
+        let count = SERVER.with_borrow_mut(|server| {
+            server.handle(&frame[..size], &mut reply).unwrap()
+        });
+        frame[..count].copy_from_slice(&reply[..count]);
+        Ok(count)
+    }
+
+    #[test]
+    fn write_completion_syncs_once_and_reports_storage_failure() {
+        use crate::{
+            protocol::{FSYNC, LSEEK, OPEN_BEGIN, OPEN_CHUNK, WRITE, WRITE_VECTOR},
+            server::Server, O_CREAT, O_DSYNC, O_SYNC, SEEK_CUR,
+        };
+        use dcpu32_os_abi::IO_BUFFER_MAX;
+        use super::super::wire::{TFSYNC, TWRITE};
+
+        let storage = std::boxed::Box::leak(std::vec![0; 2 * 64 * 1024].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
+        let mut frame = [0; 512];
+        let mut scratch = [0; IO_BUFFER_MAX];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_archive(&mut mount)
+            .with_input_copy(|_, bytes| {
+                bytes.fill(b'x');
+                Ok(())
+            });
+        let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
+        let mut open_file = |name: u8, flags: u32| {
+            assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR | O_CREAT | flags, 0o600, 0]), [0; 4]);
+            let word = u32::from_le_bytes([b'/', name, 0, 0]);
+            let reply = call([OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"), word]);
+            assert_eq!(reply[0], 0);
+            reply[1]
+        };
+        let data = open_file(b'd', O_DSYNC);
+        let full = open_file(b'f', O_DSYNC | O_SYNC);
+        assert_eq!(call([WRITE, data, 0, 0]), [0; 4]);
+        assert!(WRITE_EVENTS.with_borrow(|events| events.is_empty()));
+        assert_eq!(call([WRITE | 2 << 16, data, 0, 0]), [0, 2, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0), (TFSYNC, 1)]);
+
+        let length = 4300;
+        assert_eq!(call([WRITE_VECTOR, full, 0, length]), [0, length, 0, 0]);
+        let events = WRITE_EVENTS.take();
+        let (last, writes) = events.split_last().unwrap();
+        assert_eq!(*last, (TFSYNC, 0));
+        assert!(writes.len() > 2 && writes.iter().all(|&(kind, _)| kind == TWRITE));
+
+        FAIL_SYNC.set(true);
+        assert_eq!(call([WRITE_VECTOR, full, 0, 20]), [EIO, 0, 0, 0]);
+        assert_eq!(call([LSEEK | SEEK_CUR << 16, full, 0, 0]), [0, length, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0), (TFSYNC, 0)]);
+        FAIL_SYNC.set(false);
+        assert_eq!(call([FSYNC, full, 1, 0]), [0; 4]);
+        assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 1)]);
+    }
+
+    #[test]
+    fn names_follow_rename_and_require_live_attributes_on_each_request() {
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let dir = mount.create(b"old", FileAccess::root(0o755), true, &|| 0).unwrap();
+        mount.begin_request();
+        assert_eq!(mount.find(b"old"), Ok(dir));
+        assert_eq!(mount.stat(dir).unwrap().st_mode & 0o777, 0o755);
+        mount.chmod(dir, 0o700).unwrap();
+        assert_eq!(mount.stat(dir).unwrap().st_mode & 0o777, 0o700);
+        mount.begin_request();
+        mount.rename(b"old", b"new", PATH_MAX).unwrap();
+        assert_eq!(mount.find(b"old"), Err(ENOENT));
+        assert_eq!(mount.find(b"new"), Ok(dir));
+        let mut path = [0; PATH_MAX];
+        assert_eq!(mount.directory_path(dir, b"tmp", &mut path).unwrap(), b"tmp/new");
+
+        mount.begin_request();
+        DEAD.set(true);
+        assert_eq!(mount.find(b"new"), Err(ESRCH));
+        assert_eq!(mount.directory_path(dir, b"tmp", &mut path), Err(ESRCH));
+    }
+}
