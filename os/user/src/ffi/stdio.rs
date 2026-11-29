@@ -15,6 +15,7 @@ use core::{
 };
 
 use crate::{
+    config::STREAM_MAX,
     stdio::{Descriptor, Stream},
     EBADF, EINVAL, EMFILE, EOVERFLOW, F_GETFL, F_SETFL, O_ACCMODE, O_APPEND, O_CREAT,
     O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_SET,
@@ -22,7 +23,6 @@ use crate::{
 
 const EOF: c_int = -1;
 const BUFSIZ: usize = 1024;
-const STREAMS: usize = crate::descriptors::OPEN_MAX;
 const READ: u8 = 1;
 const WRITE: u8 = 2;
 
@@ -74,8 +74,8 @@ impl File {
     }
 }
 
-static mut FILES: [File; STREAMS] = {
-    let mut files = [const { File::new(-1, 0, Buffering::Full) }; STREAMS];
+static mut FILES: [File; STREAM_MAX] = {
+    let mut files = [const { File::new(-1, 0, Buffering::Full) }; STREAM_MAX];
     files[0] = File::new(0, READ, Buffering::Terminal);
     files[1] = File::new(1, WRITE, Buffering::Terminal);
     files[2] = File::new(2, WRITE, Buffering::None);
@@ -94,11 +94,11 @@ fn slot(index: usize) -> *mut File {
 }
 
 fn free_slot() -> Result<usize, u32> {
-    (3..STREAMS).find(|&index| unsafe { (*slot(index)).fd < 0 }).ok_or(EMFILE)
+    (3..STREAM_MAX).find(|&index| unsafe { (*slot(index)).fd < 0 }).ok_or(EMFILE)
 }
 
 fn with_file<T>(file: *mut File, action: impl FnOnce(&mut File, usize) -> Result<T, u32>) -> Result<T, u32> {
-    let index = (0..STREAMS).find(|&index| slot(index) == file).ok_or(EINVAL)?;
+    let index = (0..STREAM_MAX).find(|&index| slot(index) == file).ok_or(EINVAL)?;
     let file = unsafe { &mut *slot(index) };
     if file.fd < 0 {
         return Err(EBADF);
@@ -135,7 +135,7 @@ impl Descriptor for Guest {
 
 fn flush_streams(lines_only: bool, except: Option<usize>) -> Result<(), u32> {
     let mut status = Ok(());
-    for index in 0..STREAMS {
+    for index in 0..STREAM_MAX {
         if except == Some(index) {
             continue;
         }

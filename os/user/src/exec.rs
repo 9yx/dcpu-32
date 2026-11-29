@@ -5,7 +5,7 @@ use crate::{
     pathname::AbsolutePath,
     E2BIG, EACCES, EINVAL, ENOMEM,
 };
-use dcpu32_os_abi::{EXEC_ARG_MAX, EXEC_IMAGE_MAX};
+use dcpu32_os_abi::{EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX, EXEC_IMAGE_MAX};
 
 #[cfg(target_arch = "dcpu32")]
 mod search;
@@ -26,7 +26,7 @@ pub(crate) struct Arguments {
 #[cfg(any(target_arch = "dcpu32", test))]
 impl Arguments {
     pub(crate) fn new() -> Self {
-        Self { bytes: [0; EXEC_ARG_MAX], used: 4, counts: [0; 2] }
+        Self { bytes: [0; EXEC_ARG_MAX], used: EXEC_ARG_HEADER_BYTES, counts: [0; 2] }
     }
 
     pub(crate) fn push(&mut self, group: usize, string: &[u8]) -> Result<(), u32> {
@@ -50,11 +50,15 @@ impl Arguments {
         let prefix = [Some(b"sh".as_slice()), separator.then_some(b"--".as_slice()), Some(path)];
         let argc = self.counts[0].saturating_sub(1) + 2 + u16::from(separator);
         let tail = if self.counts[0] == 0 {
-            4
+            EXEC_ARG_HEADER_BYTES
         } else {
-            self.bytes[4..self.used].iter().position(|&byte| byte == 0).ok_or(EINVAL)? + 5
+            self.bytes[EXEC_ARG_HEADER_BYTES..self.used]
+                .iter()
+                .position(|&byte| byte == 0)
+                .ok_or(EINVAL)? + EXEC_ARG_HEADER_BYTES + 1
         };
-        let next = 4 + prefix.iter().flatten().map(|value| value.len() + 1).sum::<usize>();
+        let next = EXEC_ARG_HEADER_BYTES
+            + prefix.iter().flatten().map(|value| value.len() + 1).sum::<usize>();
         let used = next + self.used - tail;
         if argc as usize > MAX_STRINGS || used > self.bytes.len() {
             return Err(E2BIG);
@@ -62,7 +66,7 @@ impl Arguments {
 
         // Move the original argv[1..] and environment together.
         self.bytes.copy_within(tail..self.used, next);
-        let mut start = 4;
+        let mut start = EXEC_ARG_HEADER_BYTES;
         for value in prefix.into_iter().flatten() {
             let end = start + value.len();
             self.bytes[start..end].copy_from_slice(value);
@@ -76,7 +80,7 @@ impl Arguments {
 
     pub(crate) fn encoded(&mut self) -> &[u8] {
         self.bytes[..2].copy_from_slice(&self.counts[0].to_le_bytes());
-        self.bytes[2..4].copy_from_slice(&self.counts[1].to_le_bytes());
+        self.bytes[2..EXEC_ARG_HEADER_BYTES].copy_from_slice(&self.counts[1].to_le_bytes());
         &self.bytes[..self.used]
     }
 }
@@ -110,7 +114,7 @@ impl ExecTransfer {
         if size > EXEC_ARG_MAX {
             return Err(E2BIG);
         }
-        if size < 4 {
+        if size < EXEC_ARG_HEADER_BYTES {
             return Err(EINVAL);
         }
         self.size = size;
@@ -170,8 +174,8 @@ impl ExecTransfer {
         if argc > MAX_STRINGS || envc > MAX_STRINGS {
             return Err(E2BIG);
         }
-        if (args.len() > 4 && args.last() != Some(&0))
-            || args[4..].iter().filter(|&&b| b == 0).count() != argc + envc
+        if (args.len() > EXEC_ARG_HEADER_BYTES && args.last() != Some(&0))
+            || args[EXEC_ARG_HEADER_BYTES..].iter().filter(|&&b| b == 0).count() != argc + envc
         {
             return Err(EINVAL);
         }
@@ -197,7 +201,8 @@ mod tests {
         assert_eq!(a.encoded(), b"\x02\0\x01\0foo\0\0A=B\0");
         assert_eq!(a.push(1, b"A\0B"), Err(EINVAL));
         let mut full = Arguments::new();
-        full.push(0, &[1; EXEC_ARG_MAX - 5]).unwrap();
+        let limit = crate::config::sysconf(crate::config::SC_ARG_MAX).unwrap().unwrap() as usize;
+        full.push(0, &[1; EXEC_ARG_MAX][..limit - 1]).unwrap();
         assert_eq!(full.encoded().len(), EXEC_ARG_MAX);
         assert_eq!(full.push(1, b""), Err(E2BIG));
         let mut many = Arguments::new();

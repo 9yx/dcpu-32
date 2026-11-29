@@ -37,6 +37,9 @@ trap 'rm -rf "$tmp"' EXIT
 #include <time.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
+_Static_assert(_SC_OPEN_MAX == 50 && _SC_PAGESIZE == 51 && _SC_THREADS == 89 &&
+               _SC_PAGE_SIZE == _SC_PAGESIZE, "sysconf selectors");
+long check_system_limit(void) { return sysconf(_SC_OPEN_MAX); }
 _Static_assert(CHAR_BIT == 8 && UINT_MAX == 4294967295U && PATH_MAX >= _XOPEN_PATH_MAX,
                "C and pathname limits");
 int check_realpath(const char *path) {

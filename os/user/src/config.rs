@@ -1,0 +1,116 @@
+//! System limits for the guest ABI.
+use dcpu32_os_abi::{
+    signal::SIGNALS, vm::PAGE_SIZE, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX, IO_VECTOR_MAX, MAX_TASKS,
+};
+
+use crate::{descriptors::OPEN_MAX, pathname::SYMLOOP_MAX, EINVAL, NGROUPS_MAX};
+
+pub(crate) const ATEXIT_MAX: usize = 32;
+pub(crate) const STREAM_MAX: usize = OPEN_MAX;
+
+// Selector numbers are part of the guest C ABI in <unistd.h>.
+pub const SC_ARG_MAX: i32 = 13;
+pub const SC_ATEXIT_MAX: i32 = 15;
+pub const SC_CHILD_MAX: i32 = 21;
+pub const SC_IOV_MAX: i32 = 33;
+pub const SC_JOB_CONTROL: i32 = 35;
+pub const SC_MONOTONIC_CLOCK: i32 = 43;
+pub const SC_NGROUPS_MAX: i32 = 46;
+pub const SC_NPROCESSORS_CONF: i32 = 47;
+pub const SC_NPROCESSORS_ONLN: i32 = 48;
+pub const SC_NSIG: i32 = 49;
+pub const SC_OPEN_MAX: i32 = 50;
+pub const SC_PAGESIZE: i32 = 51;
+pub const SC_PAGE_SIZE: i32 = SC_PAGESIZE;
+pub const SC_SAVED_IDS: i32 = 60;
+pub const SC_STREAM_MAX: i32 = 71;
+pub const SC_SYMLOOP_MAX: i32 = 72;
+pub const SC_THREADS: i32 = 89;
+pub const SC_VERSION: i32 = 104;
+pub const SC_XOPEN_VERSION: i32 = 112;
+
+/// Look up a guest limit or feature. A recognized query without an
+/// available value returns `Ok(None)`. Invalid selector numbers return EINVAL.
+pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
+    let value = match name {
+        SC_ARG_MAX => EXEC_ARG_MAX - EXEC_ARG_HEADER_BYTES,
+        SC_ATEXIT_MAX => ATEXIT_MAX,
+        SC_CHILD_MAX => MAX_TASKS,
+        SC_IOV_MAX => IO_VECTOR_MAX,
+        SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
+        SC_MONOTONIC_CLOCK => 202405,
+        SC_NGROUPS_MAX => NGROUPS_MAX,
+        SC_NSIG => SIGNALS + 1,
+        SC_OPEN_MAX => OPEN_MAX,
+        SC_PAGESIZE => PAGE_SIZE as usize,
+        SC_STREAM_MAX => STREAM_MAX,
+        SC_SYMLOOP_MAX => SYMLOOP_MAX,
+        1..=SC_XOPEN_VERSION => return Ok(None),
+        _ => return Err(EINVAL),
+    };
+    Ok(Some(value as i32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c_and_rust_selectors_agree() {
+        let header = include_str!("../include/unistd.h");
+        for (name, number) in [
+            ("ARG_MAX", SC_ARG_MAX),
+            ("ATEXIT_MAX", SC_ATEXIT_MAX),
+            ("CHILD_MAX", SC_CHILD_MAX),
+            ("IOV_MAX", SC_IOV_MAX),
+            ("JOB_CONTROL", SC_JOB_CONTROL),
+            ("MONOTONIC_CLOCK", SC_MONOTONIC_CLOCK),
+            ("NGROUPS_MAX", SC_NGROUPS_MAX),
+            ("NPROCESSORS_CONF", SC_NPROCESSORS_CONF),
+            ("NPROCESSORS_ONLN", SC_NPROCESSORS_ONLN),
+            ("NSIG", SC_NSIG),
+            ("OPEN_MAX", SC_OPEN_MAX),
+            ("PAGESIZE", SC_PAGESIZE),
+            ("SAVED_IDS", SC_SAVED_IDS),
+            ("STREAM_MAX", SC_STREAM_MAX),
+            ("SYMLOOP_MAX", SC_SYMLOOP_MAX),
+            ("THREADS", SC_THREADS),
+            ("VERSION", SC_VERSION),
+            ("XOPEN_VERSION", SC_XOPEN_VERSION),
+        ] {
+            let value = header.lines().find_map(|line| {
+                line.strip_prefix("#define _SC_")?
+                    .strip_prefix(name)?
+                    .strip_prefix(' ')?
+                    .parse::<i32>().ok()
+            });
+            assert_eq!(value, Some(number), "{name}");
+        }
+        assert!(header.lines().any(|line| line == "#define _SC_PAGE_SIZE _SC_PAGESIZE"));
+        let stdio = include_str!("../include/stdio.h");
+        let maximum = stdio.lines().find_map(|line| {
+            line.strip_prefix("#define FOPEN_MAX ")?.parse::<usize>().ok()
+        });
+        assert_eq!(maximum, Some(STREAM_MAX));
+
+        let mut selectors = [false; SC_XOPEN_VERSION as usize + 1];
+        for line in header.lines().filter_map(|line| line.strip_prefix("#define _SC_")) {
+            let (name, value) = line.split_once(' ').unwrap();
+            if name != "PAGE_SIZE" {
+                let index = value.parse::<usize>().unwrap();
+                assert!(!core::mem::replace(&mut selectors[index], true));
+            }
+        }
+        assert!(!selectors[0]);
+        assert!(selectors[1..].iter().all(|&defined| defined));
+    }
+
+    #[test]
+    fn unavailable_values_are_distinct_from_invalid_selectors() {
+        assert_eq!(sysconf(SC_THREADS), Ok(None));
+        assert_eq!(sysconf(SC_VERSION), Ok(None));
+        assert_eq!(sysconf(SC_XOPEN_VERSION), Ok(None));
+        assert_eq!(sysconf(0), Err(EINVAL));
+        assert_eq!(sysconf(SC_XOPEN_VERSION + 1), Err(EINVAL));
+    }
+}

@@ -17,7 +17,7 @@ pub use termination::{atexit, exit, _Exit};
 pub use stdio::*;
 pub use vm::{mmap, mprotect, munmap};
 
-use core::ffi::{c_char, c_int, c_uint, c_void};
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::ptr;
 use core::slice;
 
@@ -38,6 +38,14 @@ fn failure(errno: c_int) -> isize {
     // Sole thread in this process; no reference to ERRNO is kept across IPC.
     unsafe { __dcpu_errno_location().write(errno) };
     -1
+}
+
+#[no_mangle]
+pub extern "C" fn sysconf(name: c_int) -> c_long {
+    match crate::config::sysconf(name) {
+        Ok(value) => value.unwrap_or(-1) as c_long,
+        Err(error) => failure(error as c_int) as c_long,
+    }
 }
 
 /// # Safety

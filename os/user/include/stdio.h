@@ -13,7 +13,7 @@
 #endif
 #define EOF (-1)
 #define BUFSIZ 1024
-#define FOPEN_MAX 29
+#define FOPEN_MAX 32
 #define _IOFBF 0
 #define _IOLBF 1
 #define _IONBF 2

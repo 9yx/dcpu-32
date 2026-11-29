@@ -1,6 +1,6 @@
 //! Static DCPU32-ELF1 loading and userspace process entry layout (ABI §§5–6).
 //! The destination is private until the caller commits a successful load.
-use dcpu32_os_abi::{vm, EXEC_ARG_MAX};
+use dcpu32_os_abi::{vm, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX};
 
 pub(super) const ENOEXEC: u32 = 8;
 pub(super) const E2BIG: u32 = 7;
@@ -39,7 +39,7 @@ fn put(bytes: &mut [u8], at: usize, value: u32) {
 // Caller supplies space for the largest pointer table and accepted blob.
 // Both pointer vectors have a trailing zero, including for the empty list.
 fn start_block(args: &[u8], output: &mut [u8]) -> Result<usize, u32> {
-    if args.len() < 4 {
+    if args.len() < EXEC_ARG_HEADER_BYTES {
         return Err(EINVAL);
     }
     let argc = half(args, 0) as usize;
@@ -47,7 +47,7 @@ fn start_block(args: &[u8], output: &mut [u8]) -> Result<usize, u32> {
     if argc > MAX_STRINGS || envc > MAX_STRINGS || args.len() > EXEC_ARG_MAX {
         return Err(E2BIG);
     }
-    let strings = &args[4..];
+    let strings = &args[EXEC_ARG_HEADER_BYTES..];
     let argv = 16;
     let envp = argv + (argc + 1) * 4;
     let text = envp + (envc + 1) * 4;

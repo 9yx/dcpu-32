@@ -29,6 +29,7 @@ main:
     CALL directory_abi
     CALL realpath_abi
     CALL environment_abi
+    CALL sysconf_abi
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -374,6 +375,40 @@ environment_abi:
     LA A, env_key
     CALL getenv
     BNE A, ZERO, fail
+    LDW L, [SP+28]
+    ADDI SP, SP, 32
+    RET
+
+sysconf_abi:
+    ADDI SP, SP, -32
+    STW L, [SP+28]
+    CALL __dcpu_errno_location
+    LI B, 77
+    STW B, [A]
+    LI A, 51 ; _SC_PAGESIZE
+    CALL sysconf
+    LI B, 4096
+    BNE A, B, fail
+    LI A, 50 ; _SC_OPEN_MAX
+    CALL sysconf
+    LI B, 32
+    BNE A, B, fail
+    LI A, 89 ; _SC_THREADS
+    CALL sysconf
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 77
+    BNE A, B, fail
+    SET A, ZERO ; invalid selector
+    CALL sysconf
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 22 ; EINVAL
+    BNE A, B, fail
     LDW L, [SP+28]
     ADDI SP, SP, 32
     RET

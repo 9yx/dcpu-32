@@ -1,8 +1,8 @@
 //! C process termination for the guest's single-threaded address spaces.
 use core::{ffi::c_int, ptr};
+use crate::config::ATEXIT_MAX;
 
 type Handler = unsafe extern "C" fn();
-const ATEXIT_MAX: usize = 32;
 static mut HANDLERS: [Option<Handler>; ATEXIT_MAX] = [None; ATEXIT_MAX];
 static mut COUNT: usize = 0;
 

@@ -239,7 +239,7 @@ impl Resolved {
     }
 }
 
-const SYMLOOP_MAX: usize = 40;
+pub(crate) const SYMLOOP_MAX: usize = 40;
 
 pub(crate) fn lookup<D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>,

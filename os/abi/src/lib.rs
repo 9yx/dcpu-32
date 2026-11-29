@@ -79,6 +79,8 @@ pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;
 pub const WCONTINUED: u32 = 4;
 pub const EXEC_ARG_MAX: usize = 4096;
+/// The exec transfer starts with two little-endian u16 counts.
+pub const EXEC_ARG_HEADER_BYTES: usize = 4;
 pub const EXEC_IMAGE_MAX: usize = 512 * 1024;
 
 /// Boot PIDs are one-based. Each reuse adds MAX_TASKS, preserving the slot.

@@ -60,6 +60,7 @@ fn check_read_larger_than_one_grant() {
 }
 
 fn check_metadata(fd: i32, path: &[u8]) {
+    use dcpu32_user::config::{sysconf, SC_OPEN_MAX};
     use dcpu32_user::stat::{S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG};
     use dcpu32_user::{fstat, pipe, stat, EMFILE, ENOENT};
     let regular = stat(path).unwrap();
@@ -89,14 +90,14 @@ fn check_metadata(fd: i32, path: &[u8]) {
     close(input).unwrap();
     close(output).unwrap();
 
-    let mut aliases = [0; 28];
-    for alias in &mut aliases {
-        *alias = dup(fd).unwrap();
+    let limit = sysconf(SC_OPEN_MAX).unwrap().unwrap();
+    for alias in fd + 1..limit {
+        assert_eq!(dup(fd), Ok(alias));
     }
     assert_eq!(open(path, O_RDONLY), Err(EMFILE));
     assert_eq!(stat(path), Ok(regular));
-    assert_eq!(fstat(aliases[0]), Ok(regular));
-    for alias in aliases {
+    assert_eq!(fstat(fd + 1), Ok(regular));
+    for alias in fd + 1..limit {
         close(alias).unwrap();
     }
     assert_eq!(fstat(-1), Err(EBADF));
