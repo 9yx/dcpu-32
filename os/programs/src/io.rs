@@ -9,6 +9,15 @@ pub fn read_byte(fd: i32) -> Result<Option<u8>, u32> {
     read(fd, &mut byte).map(|count| (count != 0).then_some(byte[0]))
 }
 
+/// The affirmative response in the C locale starts with y or Y.
+pub fn read_confirmation() -> Result<bool, u32> {
+    let first = read_byte(0)?;
+    if !matches!(first, None | Some(b'\n')) {
+        while !matches!(read_byte(0)?, None | Some(b'\n')) {}
+    }
+    Ok(matches!(first, Some(b'y' | b'Y')))
+}
+
 pub fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), u32> {
     while !bytes.is_empty() {
         let n = write(fd, bytes)?;

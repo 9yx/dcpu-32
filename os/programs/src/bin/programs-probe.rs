@@ -75,6 +75,23 @@ fn run(start: &Startup<'_>) -> i32 {
         let right = dcpu32_user::lstat(paths.next().unwrap()).unwrap();
         return i32::from((left.st_dev, left.st_ino) != (right.st_dev, right.st_ino));
     }
+    if option == Some(b"--same-file-bytes") {
+        use dcpu32_user::{close, open, O_RDONLY};
+
+        let mut paths = start.operands().skip(1);
+        let left = open(paths.next().unwrap(), O_RDONLY).unwrap();
+        let right = open(paths.next().unwrap(), O_RDONLY).unwrap();
+        let (mut a, mut b) = ([0; 512], [0; 512]);
+        let same = loop {
+            let n = read(left, &mut a).unwrap();
+            let m = read(right, &mut b).unwrap();
+            if a[..n] != b[..m] { break false; }
+            if n == 0 { break true; }
+        };
+        close(left).unwrap();
+        close(right).unwrap();
+        return i32::from(!same);
+    }
     if option == Some(b"--deep-rm") {
         use dcpu32_user::{dup2, mkdirat, AT_FDCWD};
 

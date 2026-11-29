@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_programs::{io::{diagnostic, read_byte, write_all}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, read_confirmation, write_all}, startup::Startup};
 use dcpu32_user::{
     close, dirent::DirEntry, faccessat, fstat, fstatat, lseek, openat, read_dir, stat, tcgetattr,
     unlinkat, AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN,
@@ -327,7 +327,7 @@ impl Removal<'_> {
     fn prompt(&mut self, path: EntryPath, action: &[u8]) -> bool {
         let response = write_all(2, b"rm: ").and_then(|()| write_all(2, action))
             .and_then(|()| self.display(2, path)).and_then(|()| write_all(2, b"? "))
-            .and_then(|()| read_answer());
+            .and_then(|()| read_confirmation());
         match response {
             Ok(answer) => answer,
             Err(_) => {
@@ -390,12 +390,4 @@ impl Removal<'_> {
 
 fn identity(info: Stat) -> Identity {
     (info.st_dev, info.st_ino)
-}
-
-fn read_answer() -> Result<bool, u32> {
-    let first = read_byte(0)?;
-    if !matches!(first, None | Some(b'\n')) {
-        while !matches!(read_byte(0)?, None | Some(b'\n')) {}
-    }
-    Ok(matches!(first, Some(b'y' | b'Y')))
 }

@@ -1649,6 +1649,66 @@ test ! -e deep && pwd
             for image in shell_images:
                 expect(run(image, remove_volume, 275_000_000, "--events", events), expected)
             print("POSIX rm passed with physical traversal, prompts, root guards, and 16 levels using two descriptors")
+            copy_main = br"""
+cd /tmp
+cp /large regular
+check-cwd --same-file-bytes /large regular && pwd
+ln regular alias
+cp regular alias
+check-cwd --arguments "$?"
+check-cwd --same-file-bytes /large regular && pwd
+chmod 0641 regular
+touch -t 202401010000 regular
+umask 077
+cp -p regular preserved
+check-cwd --file-mode preserved
+check-cwd --file-times preserved
+cp /large old
+check-cwd --file-mode old
+cp -i /short old </deny
+check-cwd --same-file-bytes /large old && pwd
+cp -i /short old </allow
+check-cwd --same-file-bytes /short old && pwd
+ln -s dangling-data pending
+cp /short pending
+test -L pending && check-cwd --same-file-bytes /short dangling-data && pwd
+rm pending dangling-data
+mkdir -p source/sub
+cp /short source/sub/file
+ln -s sub/file source/symlink
+ln -s source source-link
+cp -P source/symlink single-link
+test -L single-link && pwd
+cp -RH source-link physical
+test -L physical/symlink && check-cwd --same-file-bytes /short physical/sub/file && pwd
+cp -RL source logical
+test ! -L logical/symlink && check-cwd --same-file-bytes /short logical/symlink && pwd
+cp -R source source/within
+check-cwd --arguments "$?"
+test ! -e source/within && pwd
+ln -s . source/back
+cp -RL source cycle
+check-cwd --arguments "$?"
+test ! -e cycle/back && check-cwd --same-file-bytes /short cycle/sub/file && pwd
+"""
+            copy_volume = temp / "cp.ustar"
+            copy_programs = {name: programs[name] for name in ("bin/sh", "bin/test", "bin/touch", "bin/check-cwd")}
+            for name in ("cp", "chmod", "ln", "mkdir", "rm"):
+                copy_programs[f"bin/{name}"] = (args.bins / name).read_bytes()
+            disk(copy_volume, copy_programs, {
+                "copy-main": copy_main, "large": bytes(range(256)) * 40, "short": b"short\x00\xff\n",
+                "deny": b"no\n", "allow": b"yes\n",
+            })
+            commands = b"sh /copy-main\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            expected = (b"$ sh /copy-main\n/tmp\ncp: regular: source and destination are the same file\n[1]\n/tmp\n"
+                        b"641\n1704067200.000000000\n1704067200.000000000\n600\n"
+                        b"cp: overwrite old? /tmp\ncp: overwrite old? /tmp\n/tmp\n/tmp\n/tmp\n/tmp\n"
+                        b"cp: source: cannot copy a directory into itself\n[1]\n/tmp\n"
+                        b"cp: back: directory cycle\n[1]\n/tmp\n$ exit\n")
+            for image in shell_images:
+                expect(run(image, copy_volume, 300_000_000, "--events", events), expected)
+            print("POSIX cp passed with streaming, metadata, safe overwrites, physical and logical trees")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
