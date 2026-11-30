@@ -1,10 +1,13 @@
-//! Bitmap of allocated physical pages in free board RAM.
+//! Free board RAM allocation and reference counts for shared pages.
 use super::{ASID_LIMIT, ENOMEM, PAGE};
 
-const WORDS: usize = (ASID_LIMIT / PAGE / u32::BITS) as usize;
+const PAGES: usize = (ASID_LIMIT / PAGE) as usize;
+const WORDS: usize = PAGES / u32::BITS as usize;
 
 pub(super) struct FramePool {
     used: [u32; WORDS],
+    // Zero denotes an ordinary frame. A shared frame stays shared at one reference.
+    shared: [u8; PAGES],
     first: u32,
     end: u32,
     next: u32,
@@ -13,13 +16,14 @@ pub(super) struct FramePool {
 
 impl FramePool {
     pub const fn new() -> Self {
-        Self { used: [0; WORDS], first: 0, end: 0, next: 0, available: 0 }
+        Self { used: [0; WORDS], shared: [0; PAGES], first: 0, end: 0, next: 0, available: 0 }
     }
 
     pub fn configure(&mut self, lower: u32, limit: u32) {
         self.used.fill(0);
         self.first = lower.div_ceil(PAGE).max(1);
         self.end = if lower == 0 || lower % PAGE != 0 { 0 } else { limit / PAGE };
+        self.shared[..self.end as usize].fill(0);
         self.next = self.first;
         self.available = self.end.saturating_sub(self.first);
     }
@@ -36,6 +40,21 @@ impl FramePool {
     pub fn allocated(&self, address: u32) -> bool {
         let page = address / PAGE;
         self.contains(address) && self.used[(page / 32) as usize] & (1 << (page % 32)) != 0
+    }
+
+    pub fn shared_refs(&self, address: u32) -> u8 {
+        if self.contains(address) { self.shared[(address / PAGE) as usize] } else { 0 }
+    }
+
+    pub fn set_shared(&mut self, address: u32, shared: bool) {
+        debug_assert!(self.allocated(address) && self.shared_refs(address) <= 1);
+        self.shared[(address / PAGE) as usize] = u8::from(shared);
+    }
+
+    pub fn retain_shared(&mut self, address: u32) {
+        let refs = &mut self.shared[(address / PAGE) as usize];
+        debug_assert!(*refs != 0);
+        *refs = refs.checked_add(1).expect("shared page reference count");
     }
 
     pub fn take(&mut self) -> Result<u32, u32> {
@@ -62,6 +81,12 @@ impl FramePool {
         if self.contains(address) {
             assert!(self.allocated(address));
             let page = address / PAGE;
+            let refs = &mut self.shared[page as usize];
+            if *refs > 1 {
+                *refs -= 1;
+                return;
+            }
+            *refs = 0;
             self.used[(page / 32) as usize] &= !(1 << (page % 32));
             self.next = self.next.min(page);
             self.available += 1;

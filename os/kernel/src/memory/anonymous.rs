@@ -116,7 +116,7 @@ impl Tables {
         {
             return Err(EINVAL);
         }
-        if flags & MAP_SHARED != 0 || flags & MAP_ANONYMOUS == 0 {
+        if flags & MAP_ANONYMOUS == 0 {
             return Err(ENOTSUP);
         }
         let pte_flags = protection(request.protection)?;
@@ -131,12 +131,15 @@ impl Tables {
             None => self.find(request.address, length)?,
         };
         let mut added = 0;
+        let mut replacements = 0;
         for page in Self::pages(target.clone()) {
             let pte = self.mapping(page);
             if pte == 0 {
                 added += 1;
             } else if !fixed || !frames.allocated(pte & FRAME) {
                 return Err(EFAULT);
+            } else if frames.shared_refs(pte & FRAME) > 1 {
+                replacements += 1;
             }
         }
         if added != 0 && request.address_limit != RLIM_INFINITY
@@ -145,7 +148,7 @@ impl Tables {
             return Err(ENOMEM);
         }
         let tables = Self::directories(&target).filter(|&index| self.table(index).is_none()).count() as u32;
-        if tables + added > frames.available() {
+        if tables + added + replacements > frames.available() {
             return Err(ENOMEM);
         }
 
@@ -162,12 +165,15 @@ impl Tables {
         }
         for page in Self::pages(target.clone()) {
             let entry = self.entry(page).expect("preallocated table");
-            let old = unsafe { entry.read() };
-            let frame = if old == 0 {
-                frames.take().expect("validated mapping capacity")
+            let old = unsafe { entry.read() } & FRAME;
+            let frame = if old == 0 || frames.shared_refs(old) > 1 {
+                let frame = frames.take().expect("validated mapping capacity");
+                frames.release(old);
+                frame
             } else {
-                old & FRAME
+                old
             };
+            frames.set_shared(frame, flags & MAP_SHARED != 0);
             unsafe {
                 ptr::write_bytes(self.ram.word(frame), 0, ENTRIES as usize);
                 entry.write(frame | pte_flags);
@@ -211,6 +217,53 @@ impl Tables {
 mod tests {
     use super::*;
     use std::vec;
+
+    #[test]
+    fn shared_frames_survive_fixed_replacement_and_release_with_the_last_mapping() {
+        let mut memory = ForkMemory::new();
+        let limit = 14 * PAGE;
+        let mut words = vec![0u32; limit as usize / 4];
+        let base = words.as_mut_ptr() as usize;
+        memory.configure(8 * PAGE, limit);
+        let root = PAGE;
+        let ram = Ram { base, limit };
+        let parent = Tables { ram: Ram { base, limit }, root };
+        let mut request = VmRequest {
+            root, operation: MAP, address: START, length: 2 * PAGE,
+            protection: PROT_READ | PROT_WRITE, flags: MAP_SHARED | MAP_ANONYMOUS,
+            address_limit: RLIM_INFINITY,
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, request) }, Ok(START));
+        let first = parent.mapping(START) & FRAME;
+        let second = parent.mapping(START + PAGE) & FRAME;
+        unsafe { ram.word(first).write(17) };
+
+        request.root = unsafe { memory.clone_in(base, root) }.unwrap();
+        let child = Tables { ram: Ram { base, limit }, root: request.root };
+        assert_eq!(memory.frames.available(), 1);
+        assert_eq!(child.mapping(START), parent.mapping(START));
+        assert_eq!(memory.frames.shared_refs(second), 2);
+
+        request.flags = MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS;
+        assert_eq!(unsafe { memory.virtual_memory_in(base, request) }, Err(ENOMEM));
+        assert_eq!(child.mapping(START), parent.mapping(START));
+        assert_eq!(child.mapping(START + PAGE), parent.mapping(START + PAGE));
+        assert_eq!(memory.frames.shared_refs(first), 2);
+
+        request.length = PAGE;
+        assert_eq!(unsafe { memory.virtual_memory_in(base, request) }, Ok(START));
+        let replacement = child.mapping(START) & FRAME;
+        assert_ne!(replacement, first);
+        assert_eq!(unsafe { ram.word(first).read() }, 17);
+        assert_eq!(unsafe { ram.word(replacement).read() }, 0);
+
+        unsafe { memory.release_process_in(base, root) };
+        assert!(!memory.frames.allocated(first));
+        assert!(memory.frames.allocated(second));
+        assert_eq!(memory.frames.shared_refs(second), 1);
+        unsafe { memory.release_process_in(base, request.root) };
+        assert_eq!(memory.frames.available(), 6);
+    }
 
     #[test]
     fn address_limit_counts_boot_and_protected_pages_and_checks_only_growth() {

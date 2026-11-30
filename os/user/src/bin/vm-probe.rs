@@ -174,6 +174,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     }
     unsafe { check_virtual_size() };
     unsafe { mappings() };
+    unsafe { shared_mappings() };
     unsafe { check_address_limit() };
     fill_timer_slots();
     match execve(b"/bin/vm-probe", &[b"vm-probe", b"after-exec"], &[]) {
@@ -270,7 +271,6 @@ unsafe fn mappings() {
     let hint = 0x4040_0000 as *mut u8;
     assert_eq!(mmap(hint, 0, RW, PRIVATE, -1, 0), Err(EINVAL));
     assert_eq!(mmap(hint, 1, PROT_WRITE | PROT_EXEC, PRIVATE, -1, 0), Err(EACCES));
-    assert_eq!(mmap(hint, PAGE, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0), Err(EOPNOTSUPP));
     assert_eq!(mmap(hint, PAGE, RW, MAP_PRIVATE, 1, 0), Err(EOPNOTSUPP));
     let base = mmap(ptr::null_mut(), 2 * PAGE + 7, RW, PRIVATE, -1, 0).unwrap();
     assert_eq!(base as u32, START);
@@ -336,6 +336,48 @@ unsafe fn mappings() {
     munmap(code, PAGE).unwrap(); // Holes are harmless.
     assert_eq!(base.read_volatile(), 25);
     // Keep the mapping occupied so successful exec retires it with the old root.
+}
+
+unsafe fn shared_mappings() {
+    use dcpu32_user::close;
+
+    let shared = mmap(ptr::null_mut(), 2 * PAGE, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0).unwrap();
+    let other = shared.add(PAGE);
+    assert_eq!(shared.read_volatile(), 0);
+    assert_eq!(other.read_volatile(), 0);
+    shared.write_volatile(19);
+    let (parent_read, child_write) = pipe().unwrap();
+    let (child_read, parent_write) = pipe().unwrap();
+    let child = fork().unwrap();
+    let mut notification = [0];
+    if child == 0 {
+        close(parent_read).unwrap();
+        close(parent_write).unwrap();
+        assert_eq!(shared.read_volatile(), 19);
+        shared.write_volatile(41);
+        other.write_volatile(71);
+        assert_eq!(write(child_write, b"!"), Ok(1));
+        assert_eq!(read(child_read, &mut notification), Ok(1));
+        assert_eq!(shared.read_volatile(), 53);
+        mprotect(shared, PAGE, PROT_READ).unwrap();
+        assert_eq!(mmap(shared, PAGE, RW, PRIVATE | MAP_FIXED, -1, 0), Ok(shared));
+        assert_eq!(shared.read_volatile(), 0);
+        shared.write_volatile(99);
+        munmap(other, PAGE).unwrap();
+        exit(0);
+    }
+    close(child_read).unwrap();
+    close(child_write).unwrap();
+    assert_eq!(read(parent_read, &mut notification), Ok(1));
+    assert_eq!(shared.read_volatile(), 41);
+    shared.write_volatile(53);
+    assert_eq!(write(parent_write, b"!"), Ok(1));
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(shared.read_volatile(), 53);
+    assert_eq!(other.read_volatile(), 71);
+    close(parent_read).unwrap();
+    close(parent_write).unwrap();
+    munmap(shared, 2 * PAGE).unwrap();
 }
 
 #[panic_handler]

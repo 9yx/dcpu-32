@@ -1,5 +1,5 @@
-//! Physical memory adapter for private address spaces. Page tables own
-//! the frames they reference in the free RAM pool.
+//! Physical memory adapter. Each address space owns its page tables and
+//! holds references to their frames in the free RAM pool.
 #[path = "exec.rs"]
 mod exec;
 mod anonymous;
@@ -42,7 +42,7 @@ impl ForkMemory {
     }
 
     /// The scheduler supplies an existing trusted root.
-    /// Boot and all clones give each mapped RAM page a private frame.
+    /// Private pages are copied, and shared pages keep their backing frames.
     pub fn clone_process(&mut self, parent_root: u32) -> Result<u32, u32> {
         // In supervisor mode addresses are physical. Interrupts are disabled
         // until dispatch, so the validated page tables cannot change underneath us.
@@ -260,8 +260,9 @@ impl ForkMemory {
                 if !matches!(pte & !FRAME, 0x11 | 0x13 | 0x17 | 0x19 | 0x1b) {
                     return Err(EFAULT);
                 }
-                source_frame(pte & FRAME)?;
-                frames += 1;
+                let frame = pte & FRAME;
+                source_frame(frame)?;
+                frames += u32::from(self.frames.shared_refs(frame) == 0);
             }
         }
         if frames > self.frames.available() {
@@ -284,11 +285,16 @@ impl ForkMemory {
             for i in 0..ENTRIES {
                 let pte = unsafe { word(src_table + i * 4).read() };
                 if pte != 0 {
-                    let frame = self.frames.take().expect("validated clone capacity");
-                    unsafe {
-                        ptr::copy_nonoverlapping(word(pte & FRAME), word(frame), ENTRIES as usize);
-                        word(table + i * 4).write(frame | (pte & !FRAME));
-                    }
+                    let source = pte & FRAME;
+                    let frame = if self.frames.shared_refs(source) != 0 {
+                        self.frames.retain_shared(source);
+                        source
+                    } else {
+                        let frame = self.frames.take().expect("validated clone capacity");
+                        unsafe { ptr::copy_nonoverlapping(word(source), word(frame), ENTRIES as usize) };
+                        frame
+                    };
+                    unsafe { word(table + i * 4).write(frame | (pte & !FRAME)) };
                 }
             }
         }
@@ -356,7 +362,7 @@ impl Ram {
     fn copy_plan(&self, request: BufferCopy) -> Result<CopyPlan, u32> {
         let source = self.window(request.source_root, request.source, request.len, false)?;
         let destination = self.window(request.destination_root, request.destination, request.len, true)?;
-        // Byte copies require disjoint backing frames between processes.
+        // Distinct address spaces can map the same shared frames.
         let source_frames = [source.start & FRAME, source.tail];
         let destination_frames = [destination.start & FRAME, destination.tail];
         if source_frames.iter().any(|f| *f != 0 && destination_frames.contains(f)) {
