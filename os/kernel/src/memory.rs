@@ -38,18 +38,36 @@ const ASID_LIMIT: u32 = PAGE * (1 << 16);
 struct PageGrant(u8);
 
 impl PageGrant {
-    const READ_ONLY: u8 = 0x80;
+    const LEASE: u8 = 0x3f;
+    const READ_ONLY: u8 = 0x40;
+    const MAY_WRITE: u8 = 0x80;
+    const WANTS_WRITE: u8 = 0xc0;
 
     fn new(lease: u32, writable: bool) -> Self {
-        Self(lease as u8 | if writable { 0 } else { Self::READ_ONLY })
+        Self((lease - 1) as u8 | if writable { Self::MAY_WRITE } else { Self::READ_ONLY })
     }
 
     fn lease(self) -> u32 {
-        u32::from(self.0 & !Self::READ_ONLY)
+        if self.0 == 0 { 0 } else { u32::from(self.0 & Self::LEASE) + 1 }
     }
 
     fn read_only(self) -> bool {
-        self.0 & Self::READ_ONLY != 0
+        self.0 & !Self::LEASE == Self::READ_ONLY
+    }
+
+    fn wants_write(self) -> bool {
+        self.0 & !Self::LEASE == Self::WANTS_WRITE
+    }
+
+    fn with_write(self, requested: bool) -> Self {
+        if self.0 == 0 || self.read_only() {
+            return self;
+        }
+        Self(self.0 & Self::LEASE | if requested { Self::WANTS_WRITE } else { Self::MAY_WRITE })
+    }
+
+    fn lease_bit(self) -> u64 {
+        if self.0 == 0 { 0 } else { 1 << (self.0 & Self::LEASE) }
     }
 }
 
@@ -116,19 +134,27 @@ impl ForkMemory {
         self.frames.release(root);
     }
 
-    pub fn copy_ipc(&self, operation: BufferOperation<'_>) -> Result<(), u32> {
+    pub fn copy_ipc(&mut self, operation: BufferOperation<'_>) -> Result<(), u32> {
         // The kernel owns both mappings and dispatches no other task during a copy.
         let ram = Ram { base: 0, limit: self.limit };
         match operation {
             BufferOperation::Copy(request) => unsafe { self.copy_to_caller_in(0, request) },
             BufferOperation::ReadUser { root, address, output } => ram.copy_user(root, address, output),
-            BufferOperation::WriteUser { root, address, bytes } => ram.write_user(root, address, bytes),
+            BufferOperation::WriteUser { root, address, bytes } => self.write_user(root, address, bytes),
             BufferOperation::CountUserPages { root, output } => {
                 *output = ram.user_pages(root)?;
                 Ok(())
             }
             BufferOperation::SharedMappingLeases { root, address, length, output } => {
                 *output = self.shared_leases_in(ram, root, address, length)?;
+                Ok(())
+            }
+            BufferOperation::BeginMappedWriteSync { leases, roots, output } => {
+                *output = self.begin_write_sync_in(0, leases, roots);
+                Ok(())
+            }
+            BufferOperation::AcknowledgeMappedWriteTimes { leases } => {
+                self.frames.acknowledge_write_times(leases);
                 Ok(())
             }
             BufferOperation::Describe { root, address, spans } => {
@@ -147,9 +173,11 @@ impl ForkMemory {
         }
     }
 
-    pub fn write_user(&self, root: u32, address: u32, bytes: &[u8]) -> Result<(), u32> {
+    pub fn write_user(&mut self, root: u32, address: u32, bytes: &[u8]) -> Result<(), u32> {
         let ram = Ram { base: 0, limit: self.limit };
-        ram.write_user(root, address, bytes)
+        let written = ram.write_user(root, address, bytes, &self.frames)?;
+        self.frames.note_mapped_writes(written);
+        Ok(())
     }
 
     pub fn user_page(&self, root: u32, address: u32) -> UserPage {
@@ -158,15 +186,16 @@ impl ForkMemory {
     }
 
     // Safety: base + each physical frame below limit is backed by board RAM.
-    unsafe fn copy_to_caller_in(&self, base: usize, request: BufferCopy) -> Result<(), u32> {
+    unsafe fn copy_to_caller_in(&mut self, base: usize, request: BufferCopy) -> Result<(), u32> {
         let ram = Ram { base, limit: self.limit };
-        let plan = ram.copy_plan(request)?;
+        let plan = ram.copy_plan(request, &self.frames)?;
         unsafe { plan.copy(&ram) };
+        self.frames.note_mapped_writes(plan.destination.mapped_writes);
         Ok(())
     }
 
     // Safety: base + each physical frame below limit is backed by board RAM.
-    unsafe fn copy_vector_in(&self, base: usize, request: VectorCopy<'_>) -> Result<(), u32> {
+    unsafe fn copy_vector_in(&mut self, base: usize, request: VectorCopy<'_>) -> Result<(), u32> {
         let ram = Ram { base, limit: self.limit };
         let mut offset = request.offset;
         let mut done = 0;
@@ -183,7 +212,7 @@ impl ForkMemory {
             *plan = Some(ram.copy_plan(BufferCopy {
                 source_root: source.0, source: source.1,
                 destination_root: destination.0, destination: destination.1, len: length,
-            })?);
+            }, &self.frames)?);
             done += length;
             if done == request.count {
                 break;
@@ -196,6 +225,7 @@ impl ForkMemory {
         // Resolve every window in the requested prefix before changing bytes.
         for plan in plans.into_iter().flatten() {
             unsafe { plan.copy(&ram) };
+            self.frames.note_mapped_writes(plan.destination.mapped_writes);
         }
         Ok(())
     }
@@ -402,6 +432,7 @@ struct Window {
     start: u32,
     first_len: u32,
     tail: u32,
+    mapped_writes: u64,
 }
 
 impl Window {
@@ -438,9 +469,9 @@ impl CopyPlan {
 }
 
 impl Ram {
-    fn copy_plan(&self, request: BufferCopy) -> Result<CopyPlan, u32> {
-        let source = self.window(request.source_root, request.source, request.len, false)?;
-        let destination = self.window(request.destination_root, request.destination, request.len, true)?;
+    fn copy_plan(&self, request: BufferCopy, frames: &FramePool) -> Result<CopyPlan, u32> {
+        let source = self.window(request.source_root, request.source, request.len, None)?;
+        let destination = self.window(request.destination_root, request.destination, request.len, Some(frames))?;
         // Distinct address spaces can map the same shared frames.
         let source_frames = [source.start & FRAME, source.tail];
         let destination_frames = [destination.start & FRAME, destination.tail];
@@ -482,13 +513,18 @@ impl Ram {
         Ok(pages)
     }
 
-    fn user_pte(&self, root: u32, va: u32) -> Result<u32, u32> {
+    fn user_entry(&self, root: u32, va: u32) -> Result<(u32, u32), u32> {
         let pde = unsafe { self.word(root + (va >> 22) * 4).read() };
         if pde & !FRAME != 1 {
             return Err(EFAULT);
         }
         let table = self.frame(pde & FRAME)?;
-        Ok(unsafe { self.word(table + ((va >> 12) & 1023) * 4).read() })
+        Ok((table, (va / PAGE) % ENTRIES))
+    }
+
+    fn user_pte(&self, root: u32, va: u32) -> Result<u32, u32> {
+        let (table, index) = self.user_entry(root, va)?;
+        Ok(unsafe { self.word(table + index * 4).read() })
     }
 
     fn user_page(&self, root: u32, va: u32) -> UserPage {
@@ -504,16 +540,25 @@ impl Ram {
 
     /// Translate only ordinary user RAM. Device PTEs may grant user access
     /// but never yield a frame in the physical RAM window.
-    fn user_frame(&self, root: u32, va: u32, write: bool) -> Result<u32, u32> {
-        let pte = self.user_pte(root, va)?;
+    fn user_frame(&self, root: u32, va: u32, write: Option<&FramePool>) -> Result<(u32, u64), u32> {
+        let (table, index) = self.user_entry(root, va)?;
+        let pte = unsafe { self.word(table + index * 4).read() };
         let flags = pte & !FRAME;
-        if !matches!(flags, 0x13 | 0x17 | 0x1b) || (write && flags != 0x17) {
+        if !matches!(flags, 0x13 | 0x17 | 0x1b) {
             return Err(EFAULT);
         }
-        self.frame(pte & FRAME)
+        let mut writes = 0;
+        if let Some(frames) = write {
+            let grant = self.grant(frames.grant_table(table), index);
+            if flags != 0x17 && !grant.wants_write() {
+                return Err(EFAULT);
+            }
+            writes = grant.lease_bit();
+        }
+        Ok((self.frame(pte & FRAME)?, writes))
     }
 
-    fn window(&self, root: u32, va: u32, len: u32, write: bool) -> Result<Window, u32> {
+    fn window(&self, root: u32, va: u32, len: u32, write: Option<&FramePool>) -> Result<Window, u32> {
         if len == 0 || len as usize > IO_BUFFER_MAX {
             return Err(EFAULT);
         }
@@ -521,16 +566,17 @@ impl Ram {
         let root = self.frame(root)?;
         let offset = va & !FRAME;
         let first_len = len.min(PAGE - offset);
-        let start = self.user_frame(root, va, write)? + offset;
-        let tail = if first_len < len {
+        let (first, first_writes) = self.user_frame(root, va, write)?;
+        let (tail, last_writes) = if first_len < len {
             self.user_frame(root, last, write)?
         } else {
-            0
+            (0, 0)
         };
         Ok(Window {
-            start,
+            start: first + offset,
             first_len,
             tail,
+            mapped_writes: first_writes | last_writes,
         })
     }
 
@@ -542,7 +588,7 @@ impl Ram {
         let last = va.checked_add(len - 1).ok_or(EFAULT)? & FRAME;
         let mut page = va & FRAME;
         loop {
-            self.user_frame(root, page, false)?;
+            self.user_frame(root, page, None)?;
             if page == last {
                 return Ok(());
             }
@@ -556,7 +602,7 @@ impl Ram {
             va.checked_add(output.len() as u32 - 1).ok_or(EFAULT)?;
         }
         while !output.is_empty() {
-            let frame = self.user_frame(root, va, false)?;
+            let (frame, _) = self.user_frame(root, va, None)?;
             let offset = va & !FRAME;
             let n = output.len().min((PAGE - offset) as usize);
             unsafe {
@@ -572,9 +618,9 @@ impl Ram {
         Ok(())
     }
 
-    fn write_user(&self, root: u32, address: u32, bytes: &[u8]) -> Result<(), u32> {
+    fn write_user(&self, root: u32, address: u32, bytes: &[u8], frames: &FramePool) -> Result<u64, u32> {
         let len = u32::try_from(bytes.len()).map_err(|_| EFAULT)?;
-        let window = self.window(root, address, len, true)?;
+        let window = self.window(root, address, len, Some(frames))?;
         let mut done = 0;
         while done < len {
             let (destination, count) = window.at(done, len);
@@ -587,7 +633,7 @@ impl Ram {
             };
             done += count;
         }
-        Ok(())
+        Ok(window.mapped_writes)
     }
 }
 
@@ -710,10 +756,10 @@ mod tests {
 
         let ram = Ram { base, limit: 16 * PAGE };
         words[last_pte] = 12 * PAGE | 0x13;
-        assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij"), Err(EFAULT));
+        assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij", &memory.frames), Err(EFAULT));
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"012");
         words[last_pte] = 12 * PAGE | 0x17;
-        assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij"), Ok(()));
+        assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij", &memory.frames), Ok(0));
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"abc");
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(12 * PAGE), 7) }, b"defghij");
     }

@@ -25,6 +25,8 @@ pub enum BufferOperation<'a> {
     WriteUser { root: u32, address: u32, bytes: &'a [u8] },
     CountUserPages { root: u32, output: &'a mut u32 },
     SharedMappingLeases { root: u32, address: u32, length: u32, output: &'a mut u64 },
+    BeginMappedWriteSync { leases: u64, roots: &'a [u32], output: &'a mut u64 },
+    AcknowledgeMappedWriteTimes { leases: u64 },
     Describe { root: u32, address: u32, spans: &'a mut [VectorSpan] },
     Vector(VectorCopy<'a>),
 }

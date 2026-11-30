@@ -522,6 +522,8 @@ mod tests {
         };
         static DEAD: Cell<bool> = const { Cell::new(false) };
         static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+        static FAIL_TIMES: Cell<bool> = const { Cell::new(false) };
+        static PENDING_TIMES: Cell<u64> = const { Cell::new(0) };
         static MOCK_PAGES: Cell<bool> = const { Cell::new(false) };
         static NEXT_IOUNIT: Cell<Option<u32>> = const { Cell::new(None) };
         static READ_EVENTS: RefCell<std::vec::Vec<(u64, u32)>> = const {
@@ -554,6 +556,11 @@ mod tests {
             let datasync = u32::from_le_bytes(frame[11..15].try_into().unwrap());
             WRITE_EVENTS.with_borrow_mut(|events| events.push((kind, datasync)));
             if FAIL_SYNC.get() {
+                return Err(EIO);
+            }
+        } else if kind == super::super::wire::TSETATTR && MOCK_PAGES.get() {
+            WRITE_EVENTS.with_borrow_mut(|events| events.push((kind, 0)));
+            if FAIL_TIMES.get() {
                 return Err(EIO);
             }
         }
@@ -655,7 +662,7 @@ mod tests {
         use dcpu32_os_abi::vm::{
             SharedMapRequest, MS_ASYNC, MS_INVALIDATE, MS_SYNC, PAGE_SIZE, PROT_READ, START,
         };
-        use super::super::wire::{TFSYNC, TWRITE};
+        use super::super::wire::{TFSYNC, TSETATTR, TWRITE};
 
         let storage = std::boxed::Box::leak(std::vec![0; 64 * 1024].into_boxed_slice());
         SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
@@ -678,13 +685,19 @@ mod tests {
             })
             .with_shared_leases(|caller, address, length| {
                 assert_eq!((caller, address), (1, START));
-                if length == PAGE_SIZE { Ok(1) } else { Err(ENOMEM) }
+                if length == PAGE_SIZE { Ok((1, PENDING_TIMES.get())) } else { Err(ENOMEM) }
+            })
+            .with_write_times_ack(|bits| {
+                assert_eq!(bits, 1);
+                PENDING_TIMES.set(PENDING_TIMES.get() & !bits);
+                Ok(())
             });
         let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
         assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR | O_CREAT, 0o600, 0]), [0; 4]);
         let [status, fd, _, _] = call([OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"),
             u32::from_le_bytes(*b"/m\0\0")]);
         assert_eq!(status, 0);
+        assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0)]);
         assert_eq!(call([WRITE | 1 << 16, fd, 7, 0]), [0, 1, 0, 0]);
         assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0)]);
         assert_eq!(call([MAP_SHARED_FILE, fd, 0, SharedMapRequest::BYTES as u32]), [0, START, 0, 0]);
@@ -699,6 +712,17 @@ mod tests {
         FAIL_SYNC.set(false);
         assert_eq!(call([MSYNC, START, PAGE_SIZE, MS_SYNC]), [0; 4]);
         assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 1)]);
+
+        PENDING_TIMES.set(1);
+        FAIL_TIMES.set(true);
+        assert_eq!(call([MSYNC, START, PAGE_SIZE, MS_ASYNC]), [EIO, 0, 0, 0]);
+        assert_eq!(PENDING_TIMES.get(), 1);
+        assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0)]);
+        FAIL_TIMES.set(false);
+        FAIL_SYNC.set(true);
+        assert_eq!(call([MSYNC, START, PAGE_SIZE, MS_SYNC]), [EIO, 0, 0, 0]);
+        assert_eq!(PENDING_TIMES.get(), 0);
+        assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0), (TFSYNC, 1)]);
     }
 
     #[test]

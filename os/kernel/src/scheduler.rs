@@ -1080,13 +1080,35 @@ impl Kernel {
             }
             (vm::SHARED_LEASES_CALLER, SERVER) => {
                 let Some(caller) = self.transaction_owner() else { return; };
-                let [address, length, _, _] = frame.payload();
+                let [address, length, begin, reserved] = frame.payload();
+                if begin > 1 || reserved != 0 {
+                    return self.tasks[SERVER].error(EINVAL);
+                }
                 let mut leases = 0;
                 let request = BufferOperation::SharedMappingLeases {
                     root: self.tasks[caller].frame.root, address, length, output: &mut leases,
                 };
-                match transfer(request) {
-                    Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [leases as u32, (leases >> 32) as u32, 0, 0]),
+                if let Err(error) = transfer(request) {
+                    return self.tasks[SERVER].error(error);
+                }
+                let mut pending = 0;
+                if begin != 0 && leases != 0 {
+                    let roots = self.tasks.each_ref().map(|task| task.frame.root);
+                    if let Err(error) = transfer(BufferOperation::BeginMappedWriteSync {
+                        leases, roots: &roots, output: &mut pending,
+                    }) {
+                        return self.tasks[SERVER].error(error);
+                    }
+                }
+                self.tasks[SERVER].frame.complete(0, 0, [
+                    leases as u32, (leases >> 32) as u32, pending as u32, (pending >> 32) as u32,
+                ]);
+            }
+            (vm::ACK_MAPPED_WRITE_TIMES, SERVER) => {
+                let [low, high, _, _] = frame.payload();
+                let leases = u64::from(low) | (u64::from(high) << 32);
+                match transfer(BufferOperation::AcknowledgeMappedWriteTimes { leases }) {
+                    Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [0; 4]),
                     Err(error) => self.tasks[SERVER].error(error),
                 }
             }

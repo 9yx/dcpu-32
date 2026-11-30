@@ -4,7 +4,7 @@ pub use dcpu32_os_abi::vm::{
     PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 use dcpu32_os_abi::vm::{
-    PreparedMapping, SharedMapRequest, SharedMapping, BORROW_SHARED_CALLER, FILE_MAPPING_SLOTS,
+    PreparedMapping, SharedMapRequest, SharedMapping, ACK_MAPPED_WRITE_TIMES, BORROW_SHARED_CALLER, FILE_MAPPING_SLOTS,
     MAP, MAP_SHARED_CALLER, PROTECT, PUBLISH_FILE_CALLER, SHARED_LEASES_CALLER, UNMAP,
 };
 
@@ -157,14 +157,20 @@ pub fn borrow_shared_caller(
     if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
 }
 
-/// Inspect the current caller's mappings without changing their protections.
-pub fn shared_leases_caller(caller: u32, address: u32, length: u32) -> Result<u64, u32> {
-    let reply = crate::transport::invoke(SHARED_LEASES_CALLER, caller, [address, length, 0, 0]);
+/// Inspect the caller's mappings and collect pending file timestamp updates.
+pub fn shared_leases_caller(caller: u32, address: u32, length: u32) -> Result<(u64, u64), u32> {
+    let reply = crate::transport::invoke(SHARED_LEASES_CALLER, caller, [address, length, 1, 0]);
     if reply.status == 0 {
-        Ok(u64::from(reply.words[0]) | (u64::from(reply.words[1]) << 32))
+        let [lo, hi, times_lo, times_hi] = reply.words;
+        Ok((u64::from(lo) | (u64::from(hi) << 32), u64::from(times_lo) | (u64::from(times_hi) << 32)))
     } else {
         Err(reply.words[0])
     }
+}
+
+pub fn acknowledge_write_times(leases: u64) -> Result<(), u32> {
+    let reply = crate::transport::invoke(ACK_MAPPED_WRITE_TIMES, 0, [leases as u32, (leases >> 32) as u32, 0, 0]);
+    if reply.status == 0 { Ok(()) } else { Err(reply.words[0]) }
 }
 
 /// Synchronize whole mapped pages intersecting this range.

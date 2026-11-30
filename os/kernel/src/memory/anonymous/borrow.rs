@@ -2,7 +2,7 @@
 
 use super::{
     file_end, protection, range, rounded_length, FramePool, PageGrant, Ram, Tables, VmRequest,
-    EACCES, EFAULT, EINVAL, ENOMEM, ENTRIES, FILE_END, FRAME, PAGE,
+    EACCES, EFAULT, EINVAL, ENOMEM, ENTRIES, FILE_END, FRAME, PAGE, WRITE_PTE,
 };
 use core::ptr;
 use dcpu32_os_abi::{
@@ -86,7 +86,7 @@ impl Tables {
         for _ in Self::pages(target.clone()) {
             frames.retain_lease(lease);
         }
-        let grant = PageGrant::new(lease, backing.max_write);
+        let grant = PageGrant::new(lease, backing.max_write).with_write(rights & WRITE_PTE != 0);
         for page in Self::pages(target.clone()) {
             let offset = page - target.start;
             let entry = if offset < backing.bytes {
@@ -104,7 +104,7 @@ impl Tables {
                     };
                 }
                 frames.retain_shared(frame);
-                frame | rights
+                frame | (rights & !WRITE_PTE)
             } else {
                 (lease * PAGE) | FILE_END | (rights & 0x0e)
             };
@@ -171,7 +171,9 @@ mod tests {
         assert_eq!(unsafe {
             memory.virtual_memory_in(base, VmRequest { address: writable.address, ..upgrade })
         }, Ok(0));
-        tables(client).ram.write_user(client, writable.address, b"shared").unwrap();
+        let written = tables(client).ram.write_user(client, writable.address, b"shared", &memory.frames).unwrap();
+        assert_eq!(written, 1);
+        memory.frames.note_mapped_writes(written);
         let mut bytes = [0; 6];
         tables(owner).ram.copy_user(owner, START, &mut bytes).unwrap();
         assert_eq!(&bytes, b"shared");
@@ -188,6 +190,22 @@ mod tests {
         assert_eq!(unsafe {
             memory.virtual_memory_in(base, VmRequest { root: child, address: writable.address, ..upgrade })
         }, Ok(0));
+        let retry = |memory: &mut ForkMemory, root, address| {
+            memory.retry_mapped_write_in(Ram { base, limit }, root, address)
+        };
+        assert!(!retry(&mut memory, client, START));
+        assert!(retry(&mut memory, client, writable.address));
+        assert!(retry(&mut memory, child, writable.address));
+        assert_eq!(tables(client).mapping(writable.address) & WRITE_PTE, WRITE_PTE);
+        assert_eq!(memory.begin_write_sync_in(base, 0, &[client, child]), 0);
+        assert_eq!(memory.begin_write_sync_in(base, 1, &[client, child]), 1);
+        assert_eq!(tables(client).mapping(writable.address) & WRITE_PTE, 0);
+        assert_eq!(tables(child).mapping(writable.address) & WRITE_PTE, 0);
+        assert!(retry(&mut memory, child, writable.address));
+        memory.frames.acknowledge_write_times(1);
+        assert_eq!(memory.begin_write_sync_in(base, 1, &[client, child]), 1);
+        memory.frames.acknowledge_write_times(1);
+        assert_eq!(memory.begin_write_sync_in(base, 1, &[client, child]), 0);
         assert_eq!(unsafe {
             memory.virtual_memory_in(base, VmRequest { root: child, address: START + 2 * PAGE, length: PAGE, ..upgrade })
         }, Err(EACCES));

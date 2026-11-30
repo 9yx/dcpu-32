@@ -24,8 +24,12 @@ pub const MAP_SHARED_CALLER: u32 = 73;
 pub const BORROW_SHARED_CALLER: u32 = 74;
 /// Read the service-owned shared file leases intersecting the current POSIX
 /// caller's mapped range. A is the caller PID, B the address, C the length.
-/// The reply returns the low and high lease bits in B and C.
+/// X is one to start a new write epoch, or zero to only inspect the range.
+/// The reply returns the lease bitmap in B/C and pending write times in X/Y.
 pub const SHARED_LEASES_CALLER: u32 = 75;
+/// Acknowledge successful timestamp updates from the POSIX service.
+/// The low and high halves of the completed lease bitmap are in B and C.
+pub const ACK_MAPPED_WRITE_TIMES: u32 = 76;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
 

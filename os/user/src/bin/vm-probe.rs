@@ -436,8 +436,12 @@ const MAPPING_SPARE: &[u8] = b"/tmp/vm-spare";
 const MAPPING_CREATE: u32 = dcpu32_user::O_CREAT | dcpu32_user::O_EXCL | dcpu32_user::O_RDWR;
 
 unsafe fn shared_tmp_file() {
-    use dcpu32_user::{close, fstat, ftruncate, open, open_mode, pread, pwrite, unlink, O_RDONLY};
+    use dcpu32_user::{
+        close, fstat, ftruncate, lseek, open, open_mode, pread, pwrite, readv, unlink, O_RDONLY, SEEK_SET,
+    };
     use dcpu32_user::signal::SIGBUS;
+    use dcpu32_user::stat::Timespec;
+    use dcpu32_user::time::{clock_gettime, clock_settime, CLOCK_REALTIME};
 
     let path = b"/tmp/vm-shared";
     let fd = open_mode(path, MAPPING_CREATE, 0o600).unwrap();
@@ -452,6 +456,63 @@ unsafe fn shared_tmp_file() {
     assert_eq!(mprotect(readonly, PAGE, RW), Err(EACCES));
     assert_eq!(mprotect(readonly.add(PAGE), PAGE, RW), Err(EACCES));
     mprotect(second, PAGE, RW).unwrap();
+
+    let times = |fd| {
+        let stat = fstat(fd).unwrap();
+        (stat.st_mtim, stat.st_ctim)
+    };
+    let initial = times(fd);
+    let clock = clock_gettime(CLOCK_REALTIME).unwrap();
+    clock_settime(CLOCK_REALTIME, Timespec::new(clock.tv_sec + 1, 0)).unwrap();
+    assert_eq!(msync(readonly, PAGE, MS_SYNC), Ok(()));
+    assert_eq!(times(fd), initial);
+    second.add(1).write_volatile(b'A');
+    assert_eq!(msync(readonly, PAGE, MS_ASYNC), Ok(()));
+    let written = times(fd);
+    assert_ne!(written.0, initial.0);
+    assert_ne!(written.1, initial.1);
+    clock_settime(CLOCK_REALTIME, Timespec::new(clock.tv_sec + 2, 0)).unwrap();
+    assert_eq!(msync(second, PAGE, MS_SYNC), Ok(()));
+    assert_eq!(times(fd), written);
+
+    let buffer = slice::from_raw_parts_mut(second.add(1), 1);
+    assert_eq!(lseek(fd, PAGE as i64 + 1, SEEK_SET), Ok(PAGE as i64 + 1));
+    assert_eq!(readv(fd, &mut [&mut *buffer]), Ok(1));
+    assert_eq!(buffer, b"A");
+    assert_eq!(msync(second, 1, MS_SYNC), Ok(()));
+    let copied = times(fd);
+    assert_ne!(copied.0, written.0);
+    assert_ne!(copied.1, written.1);
+
+    let (written_read, written_write) = pipe().unwrap();
+    let (resume_read, resume_write) = pipe().unwrap();
+    let writer = fork().unwrap();
+    if writer == 0 {
+        close(written_read).unwrap();
+        close(resume_write).unwrap();
+        second.add(1).write_volatile(b'A');
+        assert_eq!(write(written_write, b"!"), Ok(1));
+        close(written_write).unwrap();
+        assert_eq!(read(resume_read, &mut [0]), Ok(1));
+        close(resume_read).unwrap();
+        second.add(1).write_volatile(b'A');
+        exit(0);
+    }
+    close(written_write).unwrap();
+    close(resume_read).unwrap();
+    assert_eq!(read(written_read, &mut [0]), Ok(1));
+    close(written_read).unwrap();
+    clock_settime(CLOCK_REALTIME, Timespec::new(clock.tv_sec + 3, 0)).unwrap();
+    assert_eq!(msync(readonly, PAGE, MS_SYNC), Ok(()));
+    let first_child_write = times(fd);
+    assert_ne!(first_child_write, copied);
+    clock_settime(CLOCK_REALTIME, Timespec::new(clock.tv_sec + 4, 0)).unwrap();
+    assert_eq!(write(resume_write, b"!"), Ok(1));
+    close(resume_write).unwrap();
+    assert_eq!(waitpid(writer, 0), Ok((writer, 0)));
+    assert_eq!(msync(readonly, PAGE, MS_SYNC), Ok(()));
+    assert_ne!(times(fd), first_child_write);
+    clock_settime(CLOCK_REALTIME, clock).unwrap();
 
     second.add(2).write_volatile(b'Z');
     let mut buffer = [0; 7];

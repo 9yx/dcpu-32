@@ -11,6 +11,7 @@ use dcpu32_os_abi::RLIM_INFINITY;
 const EACCES: u32 = 13;
 const ENOTSUP: u32 = 95;
 const TABLE_SIZE: u32 = ENTRIES * PAGE;
+const WRITE_PTE: u32 = PROT_WRITE << 1;
 
 mod borrow;
 mod shared;
@@ -26,6 +27,42 @@ impl ForkMemory {
         let target = range(address, rounded_length(length)?).map_err(|_| ENOMEM)?;
         let root = ram.frame(root)?;
         Tables { ram, root }.shared_leases(target, &self.frames)
+    }
+
+    pub fn retry_mapped_write(&mut self, root: u32, address: u32) -> bool {
+        let ram = Ram { base: 0, limit: self.limit };
+        let recovered = self.retry_mapped_write_in(ram, root, address);
+        if recovered {
+            publish_code(root);
+        }
+        recovered
+    }
+
+    fn retry_mapped_write_in(&mut self, ram: Ram, root: u32, address: u32) -> bool {
+        let Ok(root) = ram.frame(root) else { return false; };
+        let tables = Tables { ram, root };
+        let grant = tables.grant(address, &self.frames);
+        let Some(entry) = tables.entry(address).filter(|_| grant.wants_write()) else { return false; };
+        let pte = unsafe { entry.read() };
+        if pte & !FRAME != 0x13 {
+            return false;
+        }
+        self.frames.note_mapped_writes(grant.lease_bit());
+        unsafe { entry.write(pte | WRITE_PTE) };
+        true
+    }
+
+    pub(super) fn begin_write_sync_in(&mut self, base: usize, leases: u64, roots: &[u32]) -> u64 {
+        let (written, pending) = self.frames.begin_write_sync(leases);
+        if written != 0 {
+            for &root in roots.iter().filter(|&&root| root != 0) {
+                let tables = Tables { ram: Ram { base, limit: self.limit }, root };
+                if tables.rearm_writes(written, &self.frames) {
+                    publish_code(root);
+                }
+            }
+        }
+        pending
     }
 
     pub fn virtual_memory(&mut self, request: VmRequest) -> Result<u32, u32> {
@@ -134,6 +171,27 @@ impl Tables {
             }
         }
         Ok(leases)
+    }
+
+    fn rearm_writes(&self, leases: u64, frames: &FramePool) -> bool {
+        let mut changed = false;
+        for index in Self::directories(&(START..END)) {
+            let Some(table) = self.table(index) else { continue; };
+            let Some(tags) = frames.grant_table(table) else { continue; };
+            for index in 0..ENTRIES {
+                let grant = self.ram.grant(Some(tags), index);
+                if grant.lease_bit() & leases == 0 || !grant.wants_write() {
+                    continue;
+                }
+                let entry = self.ram.word(table + index * 4);
+                let pte = unsafe { entry.read() };
+                if pte & (1 | WRITE_PTE) == (1 | WRITE_PTE) {
+                    unsafe { entry.write(pte & !WRITE_PTE) };
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn grant(&self, address: u32, frames: &FramePool) -> PageGrant {
@@ -392,8 +450,16 @@ impl Tables {
         for page in Self::pages(target) {
             let entry = self.entry(page).expect("validated table");
             let pte = unsafe { entry.read() };
+            let tags = self.table(page / TABLE_SIZE).and_then(|table| frames.grant_table(table));
+            let index = page / PAGE % ENTRIES;
+            let grant = self.ram.grant(tags, index).with_write(protection & WRITE_PTE != 0);
+            if let Some(tags) = tags {
+                self.ram.replace_grant(tags, index, grant);
+            }
             let changed = if file_end(pte) {
                 (pte & FRAME) | FILE_END | (protection & 0x0e)
+            } else if grant.wants_write() {
+                (pte & FRAME) | (protection & !WRITE_PTE)
             } else {
                 (pte & FRAME) | protection
             };
@@ -601,7 +667,7 @@ mod tests {
             assert_eq!(ram.user_pages(root), Ok(3));
             let beyond = destination + 2 * PAGE;
             assert!(matches!(ram.user_page(root, beyond), UserPage::FileEnd(PROT_READ)));
-            assert_eq!(ram.user_frame(root, beyond, false), Err(EFAULT));
+            assert_eq!(ram.user_frame(root, beyond, None), Err(EFAULT));
             let child = unsafe { memory.clone_in(base, root) }.unwrap();
             assert!(matches!(ram.user_page(child, beyond), UserPage::FileEnd(PROT_READ)));
             let protect = VmRequest { root: child, address: beyond, protection: PROT_NONE, ..last };

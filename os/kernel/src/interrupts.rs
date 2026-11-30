@@ -3,6 +3,7 @@ use crate::{memory::UserPage, scheduler::{FaultKind, Kernel, UserFault}};
 use dcpu32_os_abi::vm::{PROT_EXEC, PROT_READ, PROT_WRITE};
 
 pub const SYSCALL: u32 = 1;
+pub const PAGE_WRITE: u32 = 9;
 pub const EXTERNAL_IRQ: u32 = 0x8000_0000;
 const TIMER: u32 = 1;
 const UART: u32 = 2;

@@ -1129,6 +1129,12 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
+    pub(crate) fn mark_mapped_write(&mut self, node: Node) -> Result<(), u32> {
+        let Node::Tmp(node) = node else { return Err(EINVAL); };
+        // The write permission was checked when the alias was created.
+        self.temp().set_times(node, [TimeUpdate::Omit, TimeUpdate::Now])
+    }
+
     pub(crate) fn finish_write(&mut self, node: Node, flags: u32, count: usize) -> Result<(), u32> {
         if count != 0 && flags & (O_DSYNC | O_SYNC) != 0 {
             self.sync(node, flags & O_SYNC == 0)?;

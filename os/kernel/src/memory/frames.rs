@@ -18,6 +18,8 @@ pub(super) struct FramePool {
     read_only_leases: u64,
     borrowed_leases: u64,
     released_leases: u64,
+    written_leases: u64,
+    pending_write_times: u64,
     // A user page-table frame may have one lazily allocated grant table.
     grant_tables: [u16; PAGES],
     // Weak index: the last PTE reference removes its frame from the index.
@@ -37,6 +39,7 @@ impl FramePool {
             used: [0; WORDS], shared: [0; PAGES], mappings: [0; PAGES],
             leases: [0; FILE_MAPPING_SLOTS], read_only_leases: 0, borrowed_leases: 0,
             released_leases: 0, grant_tables: [0; PAGES],
+            written_leases: 0, pending_write_times: 0,
             cache_buckets: [0; CACHE_BUCKETS], cache_next: [0; PAGES], cache_key: [0; PAGES],
             first: 0, end: 0, next: 0, available: 0,
         }
@@ -52,6 +55,8 @@ impl FramePool {
         self.read_only_leases = 0;
         self.borrowed_leases = 0;
         self.released_leases = 0;
+        self.written_leases = 0;
+        self.pending_write_times = 0;
         self.grant_tables[..self.end as usize].fill(0);
         self.cache_buckets.fill(0);
         self.cache_key[..self.end as usize].fill(0);
@@ -98,6 +103,22 @@ impl FramePool {
         core::mem::take(&mut self.released_leases)
     }
 
+    pub fn note_mapped_writes(&mut self, leases: u64) {
+        debug_assert_eq!(leases & !self.borrowed_leases, 0);
+        self.written_leases |= leases;
+    }
+
+    pub fn begin_write_sync(&mut self, leases: u64) -> (u64, u64) {
+        let written = self.written_leases & leases;
+        self.written_leases &= !written;
+        self.pending_write_times |= written;
+        (written, self.pending_write_times & leases)
+    }
+
+    pub fn acknowledge_write_times(&mut self, leases: u64) {
+        self.pending_write_times &= !leases;
+    }
+
     pub fn mark_read_only_lease(&mut self, lease: u32) {
         debug_assert!(self.unused_lease(lease) || self.read_only_lease(lease));
         self.read_only_leases |= 1 << (lease - 1);
@@ -131,6 +152,8 @@ impl FramePool {
         if *references == 0 {
             self.read_only_leases &= !(1 << (lease - 1));
             self.borrowed_leases &= !(1 << (lease - 1));
+            self.written_leases &= !(1 << (lease - 1));
+            self.pending_write_times &= !(1 << (lease - 1));
             self.released_leases |= 1 << (lease - 1);
         }
     }

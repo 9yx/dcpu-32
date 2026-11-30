@@ -66,16 +66,19 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     }
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
     // Memory operations are synchronous. Neither borrow escapes the trap.
-    let write_user = move |root, address, bytes: &[u8]| unsafe { (&*memory).write_user(root, address, bytes) };
+    let write_user = move |root, address, bytes: &[u8]| unsafe { (&mut *memory).write_user(root, address, bytes) };
     match cause {
         interrupts::SYSCALL => kernel.syscall_trap(
             frame,
             |parent, _slot| unsafe { (&mut *memory).clone_process(parent) },
             |request| unsafe { (&mut *memory).prepare_exec(request) },
-            |request| unsafe { (&*memory).copy_ipc(request) },
+            |request| unsafe { (&mut *memory).copy_ipc(request) },
             |request| unsafe { (&mut *memory).virtual_memory(request) },
         ),
         interrupts::EXTERNAL_IRQ => kernel.interrupt_trap(frame),
+        interrupts::PAGE_WRITE if unsafe { (&mut *memory).retry_mapped_write(frame.root, bad_address) } => {
+            kernel.interrupt_trap(frame);
+        }
         _ => {
             let fault = interrupts::user_fault(cause, bad_address, frame.pc, |address| unsafe {
                 (&*memory).user_page(frame.root, address)
@@ -122,7 +125,7 @@ pub extern "C" fn kernel_wake() -> *mut Context {
         kernel.sample_clock(interrupts::now());
     }
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
-    let selected = kernel.select_after_idle(|root, address, bytes| unsafe { (&*memory).write_user(root, address, bytes) });
+    let selected = kernel.select_after_idle(|root, address, bytes| unsafe { (&mut *memory).write_user(root, address, bytes) });
     kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
     if timer_irq || kernel.dispatch_quantum() != quantum {
         interrupts::arm(kernel.timer_delay());

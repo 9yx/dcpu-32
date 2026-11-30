@@ -16,7 +16,7 @@ pub(super) type MapShared = fn(
     u32, SharedMapping, &mut dyn FnMut(&mut [u8]) -> Result<(), u32>,
 ) -> Result<u32, u32>;
 pub(super) type BorrowShared = fn(u32, u32, SharedMapping, bool) -> Result<u32, u32>;
-pub(super) type SharedLeases = fn(u32, u32, u32) -> Result<u64, u32>;
+pub(super) type SharedLeases = fn(u32, u32, u32) -> Result<(u64, u64), u32>;
 
 impl<D: BlockDevice> Server<'_, D> {
     pub const fn with_mapping_publish(mut self, publish: Publish) -> Self {
@@ -39,6 +39,11 @@ impl<D: BlockDevice> Server<'_, D> {
         self
     }
 
+    pub const fn with_write_times_ack(mut self, acknowledge: fn(u64) -> Result<(), u32>) -> Self {
+        self.acknowledge_write_times = acknowledge;
+        self
+    }
+
     pub(super) fn sync_mapped_range(
         &mut self, caller: u32, address: u32, length: u32, flags: u32,
     ) -> Result<(), u32> {
@@ -46,17 +51,21 @@ impl<D: BlockDevice> Server<'_, D> {
         if flags & !(MS_ASYNC | MS_SYNC | MS_INVALIDATE) != 0 || !matches!(mode, MS_ASYNC | MS_SYNC) {
             return Err(EINVAL);
         }
-        let mut leases = (self.shared_leases)(caller, address, length)?;
-        // Service-owned mappings currently alias tmpfs RAM. An asynchronous
-        // sync has no pending writes, and there is no stale cached copy.
-        if mode == MS_ASYNC {
-            return Ok(());
-        }
+        let (mapped, pending_times) = (self.shared_leases)(caller, address, length)?;
+        // Data is already in RAM. MS_ASYNC still publishes changed metadata.
+        let mut leases = if mode == MS_SYNC { mapped } else { pending_times };
         while leases != 0 {
+            let bit = leases & leases.wrapping_neg();
             let lease = leases.trailing_zeros() + 1;
             leases &= leases - 1;
             let node = self.files.shared_mapping_node(lease).ok_or(EIO)?;
-            self.fs.sync(node, true)?;
+            if pending_times & bit != 0 {
+                self.fs.mark_mapped_write(node)?;
+                (self.acknowledge_write_times)(bit)?;
+            }
+            if mode == MS_SYNC {
+                self.fs.sync(node, true)?;
+            }
         }
         Ok(())
     }
