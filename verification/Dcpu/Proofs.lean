@@ -93,6 +93,63 @@ theorem sys_eret (s : State) (hu : s.kernel = false) (aligned : (s.pc+4) % 4 = 0
     cases hi : s.ie <;> simp [State.restore,k,t,State.enter,State.status,flag,hi,hu,aligned] <;> decide
   · simp [k,t,State.enter,State.reg,precise,hu]
 
+def wfiInsn : Instruction := ⟨0x31,0,by decide⟩
+
+/-- WFI retires before waiting and observes the board's masked pending bits. -/
+theorem wfi_boundary (s : State) (kernel : s.kernel = true) :
+    execute s wfiInsn = .ok {s with
+      pc := s.pc + 4,
+      phase := if s.board.ip == 0 then .waiting else .running} := by
+  simp [execute,wfiInsn,kernel] <;> rfl
+
+theorem waiting_without_pending (s : State) (waiting : s.phase = .waiting) (quiet : s.board.ip = 0) :
+    step s = none := by
+  simp [step,guard,waiting,quiet]
+
+/-- A pending source wakes WFI even when the CPU masks IRQ delivery. -/
+theorem waiting_resume_masked (s : State) (waiting : s.phase = .waiting)
+    (masked : s.ie = false) (pending : s.board.ip ≠ 0) :
+    let ready : State := {s with phase := .running, effect := {}}
+    step s = some (finish ready (instruction ready)) := by
+  simp [step,guard,waiting,masked,pending]
+
+/-- The IRQ step saves the original context and has no memory or device effect,
+    even if the instruction at the saved address could not be fetched or decoded. -/
+theorem irq_preempts_fetch (s : State) (active : s.phase = .running ∨ s.phase = .waiting)
+    (enabled : s.ie = true) (pending : s.board.ip ≠ 0) :
+    step s = some {s with
+      pc := s.tvec, kernel := true, ie := false, phase := .running,
+      epc := s.pc, estatus := s.status, cause := 0x80000000, badaddr := 0, effect := {}} := by
+  rcases active with phase | phase <;> simp [step,guard,phase,enabled,pending,State.enter,State.status]
+
+/-- A handler that preserves the saved context can return to the original PC,
+    mode and stack. The handler must acknowledge the source to prevent re-entry. -/
+theorem irq_eret (s : State) (active : s.phase = .running ∨ s.phase = .waiting)
+    (enabled : s.ie = true) (pending : s.board.ip ≠ 0) (aligned : s.pc % 4 = 0) :
+    ∃ k t, step s = some k ∧ execute k eretInsn = .ok t ∧ k.reg 15 = s.ksp ∧
+      t.pc = s.pc ∧ t.kernel = s.kernel ∧ t.ie = true ∧ t.reg 15 = s.reg 15 ∧ precise s t := by
+  let k := ({s with phase := .running, effect := {}} : State).enter ⟨0x80000000,0⟩ s.pc
+  let t := {k with pc := s.pc, kernel := s.kernel, ie := true}
+  refine ⟨k,t,?_,?_,?_⟩
+  · simpa [k,State.enter,State.status] using irq_preempts_fetch s active enabled pending
+  · change k.restore = .ok t
+    cases mode : s.kernel <;> simp [State.restore,k,t,State.enter,State.status,flag,enabled,mode,aligned] <;> decide
+  · simp [k,t,State.enter,State.reg,precise]
+
+/-- With no IRQ taking precedence, a synchronous error in K is fatal and
+    preserves the interrupted PC and non-trap state. -/
+theorem kernel_fault_stops (s : State) (f : Fault) (kernel : s.kernel = true)
+    (running : s.phase = .running) (noIRQ : (s.ie && s.board.ip != 0) = false)
+    (synchronous : f.cause ≠ 0x80000000)
+    (failed : instruction {s with phase := .running, effect := {}} = .error f) :
+    step s = some {s with
+      phase := .fatal, ie := false, epc := s.pc, estatus := s.status,
+      cause := f.cause, badaddr := f.bad, effect := {}} := by
+  have taken : step s = some (({s with phase := .running, effect := {}} : State).enter f s.pc) := by
+    simp [step,guard,running,noIRQ,failed,finish]
+  rw [taken]
+  simp [State.enter,State.status,kernel,synchronous]
+
 /-- Every byte outside the physical write interval remains bit-identical. -/
 theorem write_outside (m : RAM) (p v n q : Nat) (outside : q < p ∨ p+n ≤ q) :
     (writeBytes m p v n).getD q 0 = m.getD q 0 := by

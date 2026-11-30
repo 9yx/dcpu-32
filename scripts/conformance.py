@@ -326,6 +326,51 @@ def user_protection_cases():
         HALT
     """, {"phase": 2, "cause": 0, "J": 11, "Y": 2, "ie": 0, "ip": 0},
         events=((9,"rx",11),), witnesses=({"phase": 1, "ip": 0}, {"phase": 0, "ip": 2}), rows=12)
+    yield Case("wfi-without-unmasked-source", """
+        LI A,0xffff1000
+        ADDI C,ZERO,1
+        STW C,[A+16]
+        WFI
+        .word 0xffffffff
+    """, {"phase": 1, "cause": 0, "ie": 0, "ip": 0})
+    # The timer is pending in both runs. The controller mask decides whether
+    # the step at 0x80 takes an IRQ before decode or sees the invalid word.
+    timer_before_decode = """
+        LI A,handler
+        CSRW TVEC,A
+        LI A,0xffff1000
+        LI B,0xffff0000
+        ADDI C,ZERO,1
+        STW {mask},[B+12]
+        STW C,[A+16]
+        JMP enable
+        .org 0x7c
+    enable:
+        CSRW STATUS,C
+        .word 0xffffffff
+        CSRR Z,STATUS
+        HALT
+        .org 0x100
+    handler:
+        CSRR R8,CAUSE
+        CSRR R9,ESTATUS
+        CSRR R10,EPC
+        CSRR I,BADADDR
+        STW C,[B+20]
+        ADDI X,R10,4
+        CSRW EPC,X
+        ERET
+    """
+    yield Case("kernel-irq-before-decode", timer_before_decode.format(mask="C"),
+        {"phase": 2, "pc": 0x8c, "kernel": 1, "ie": 1, "ip": 0, "Z": 3, "I": 0,
+         "R8": 0x80000000, "R9": 3, "R10": 0x80}, witnesses=(
+            {"pc": 0x80, "phase": 0, "kernel": 1, "ie": 1, "ip": 1},
+            {"pc": 0x100, "phase": 0, "kernel": 1, "ie": 0, "epc": 0x80,
+             "estatus": 3, "cause": 0x80000000, "badaddr": 0, "tag": 0},
+            {"pc": 0x84, "phase": 0, "kernel": 1, "ie": 1, "ip": 0}))
+    yield Case("kernel-masked-source-decode-fatal", timer_before_decode.format(mask="ZERO"),
+        {"phase": 3, "pc": 0x80, "epc": 0x80, "estatus": 3, "kernel": 1, "ie": 0,
+         "ip": 0, "cause": 2, "badaddr": 0xffffffff})
     # ASID 8 maps the same VA to different data. Reuse ASID 7 with root 0x5000,
     # flush it, then revoke V and flush again. X counts entries via SYS.
     yield Case("asid-reuse-and-revoke", user_image("""
