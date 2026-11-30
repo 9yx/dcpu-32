@@ -26,7 +26,7 @@ def rx(step, data):
 
 with tempfile.TemporaryDirectory() as tmp:
     events = Path(tmp) / "uart.events"
-    start = 2_500_000
+    start = 3_000_000
     quantum = 5_000
 
     def ticks(lower, upper):
@@ -37,20 +37,20 @@ with tempfile.TemporaryDirectory() as tmp:
     probe = run("run", jobs, start, "--events", str(events))
     prefix = b"free\nrestart\nignore\nblocked\nresumed\nforeground ready\n"
     assert probe.stdout == prefix and b"Running " in probe.stderr, probe
-    quit_step = 4_000_000
+    quit_step = start + 1_500_000
     interrupt = before + rx(start, b"old\n\x03") + ticks(start, quit_step)
     events.write_text(interrupt)
     quitting = run("run", jobs, quit_step, "--events", str(events))
     prefix += b"quit ready\n"
     assert quitting.stdout == prefix and b"Running " in quitting.stderr, quitting
-    limit = 5_500_000
+    limit = quit_step + 1_500_000
     signal = interrupt + rx(quit_step, b"discard!")
     events.write_text(signal + ticks(quit_step, limit))
     suspended = run("run", jobs, limit, "--events", str(events))
     prefix += b"reader resumed\n"
     assert suspended.stdout == prefix and b"Waiting " in suspended.stderr, suspended
     input_step = int(re.search(rb"Waiting steps=(\d+)", suspended.stderr)[1])
-    finish = 6_500_000
+    finish = limit + 1_000_000
     events.write_text(signal + ticks(quit_step, input_step) + rx(input_step, b"new\n")
                       + ticks(input_step, finish))
     for cache in ([], ["--no-cache"]):
@@ -103,4 +103,4 @@ finally:
     os.close(slave)
     os.close(master)
 
-print("Foreground SIGINT/SIGQUIT, background SIGTTIN/SIGTTOU, TOSTOP and shell prompt recovery passed")
+print("Foreground SIGWINCH/SIGINT/SIGQUIT, background SIGTTIN/SIGTTOU, TOSTOP and shell prompt recovery passed")

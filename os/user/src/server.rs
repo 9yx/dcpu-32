@@ -14,19 +14,19 @@ use crate::{
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
     terminal::Terminal,
     termios::{
-        Termios, FLOW_FLAGS, LEGACY_LOCAL_FLAGS, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFF, TCIOFLUSH,
+        Termios, WinSize, FLOW_FLAGS, LEGACY_LOCAL_FLAGS, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFF, TCIOFLUSH,
         TCION, TCOFLUSH, TCOOFF, TCOON, TCSADRAIN, TCSAFLUSH,
         TCSANOW, TOSTOP,
     },
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
-    ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, EPERM, ERANGE, ESPIPE,
+    EIO, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, EPERM, ERANGE, ESPIPE,
     NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
     W_OK, X_OK,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 #[cfg(test)]
 use dcpu32_os_abi::signal::RESTART_DEFERRED;
-use dcpu32_os_abi::signal::{SIGPIPE, SIGTTIN, SIGTTOU, SIGXFSZ};
+use dcpu32_os_abi::signal::{SIGPIPE, SIGTTIN, SIGTTOU, SIGWINCH, SIGXFSZ};
 pub use crate::filesystem::{ArchivePort, RemoteHandle};
 
 mod locks;
@@ -106,6 +106,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
     terminal_session: fn(u32) -> Result<u32, u32>,
+    terminal_signal: fn(i32) -> bool,
     terminal_readers: fn(u32) -> (u32, u32),
     terminal_access: fn(u32, i32) -> Result<(), u32>,
     scratch: &'a mut [u8],
@@ -145,6 +146,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             copy_input: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
             terminal_session: |_| Err(ENOSYS),
+            terminal_signal: |_| false,
             terminal_readers: |waiters| (waiters, 0),
             terminal_access: |_, _| Ok(()),
             scratch,
@@ -182,6 +184,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_terminal_session(mut self, session: fn(u32) -> Result<u32, u32>) -> Self {
         self.terminal_session = session;
+        self
+    }
+
+    pub const fn with_terminal_signal(mut self, signal: fn(i32) -> bool) -> Self {
+        self.terminal_signal = signal;
         self
     }
 
@@ -345,6 +352,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             copy_input: self.copy_input,
             foreground: self.foreground,
             terminal_session: self.terminal_session,
+            terminal_signal: self.terminal_signal,
             terminal_access: self.terminal_access,
             scratch: self.scratch,
             terminal: &mut self.terminal,
@@ -610,6 +618,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
     terminal_session: fn(u32) -> Result<u32, u32>,
+    terminal_signal: fn(i32) -> bool,
     terminal_access: fn(u32, i32) -> Result<(), u32>,
     scratch: &'a mut [u8],
     terminal: &'a mut Terminal,
@@ -865,6 +874,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }),
             TCGETSID if header == TCGETSID && lo == 0 && hi == 0 => {
                 self.check_terminal(fd).and_then(|()| (self.terminal_session)(caller))
+            }
+            TCGETWINSIZE if header == TCGETWINSIZE && lo == 0 && hi == 0 => {
+                self.check_terminal(fd).map(|()| self.terminal.window_size.encode())
+            }
+            TCSETWINSIZE if header == TCSETWINSIZE && hi == 0 => {
+                self.set_window_size(caller, fd, WinSize::decode(lo)).map(|()| 0)
             }
             _ => Err(ENOSYS),
         };
@@ -1740,6 +1755,20 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OpenFile::Filesystem(_) | OpenFile::Pipe(..) | OpenFile::Socket(_) => Err(ENOTTY),
             _ => Ok(()),
         }
+    }
+
+    fn set_window_size(&mut self, caller: u32, fd: u32, size: WinSize) -> Result<(), u32> {
+        self.check_terminal(fd)?;
+        (self.terminal_access)(caller, SIGTTOU)?;
+        let previous = self.terminal.window_size;
+        if size != previous {
+            self.terminal.window_size = size;
+            if !(self.terminal_signal)(SIGWINCH) {
+                self.terminal.window_size = previous;
+                return Err(EIO);
+            }
+        }
+        Ok(())
     }
 
     fn can_write_terminal(&mut self, caller: u32, file: OpenFile, size: usize) -> Result<bool, u32> {

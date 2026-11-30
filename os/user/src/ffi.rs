@@ -1372,6 +1372,32 @@ pub extern "C" fn tcgetsid(fd: c_int) -> c_int {
     crate::tcgetsid(fd).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }
 
+/// # Safety
+/// `size` points to writable, aligned storage for a `WinSize`.
+#[no_mangle]
+pub unsafe extern "C" fn tcgetwinsize(fd: c_int, size: *mut crate::termios::WinSize) -> c_int {
+    if size.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match crate::tcgetwinsize(fd) {
+        Ok(value) => {
+            unsafe { size.write(value) };
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
+/// # Safety
+/// `size` points to an initialized, aligned `WinSize`.
+#[no_mangle]
+pub unsafe extern "C" fn tcsetwinsize(fd: c_int, size: *const crate::termios::WinSize) -> c_int {
+    if size.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(crate::tcsetwinsize(fd, unsafe { &*size }))
+}
+
 #[no_mangle]
 pub extern "C" fn isatty(fd: c_int) -> c_int {
     let errno = match crate::isatty(fd) {

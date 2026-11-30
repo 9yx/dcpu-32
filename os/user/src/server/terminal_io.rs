@@ -39,6 +39,27 @@ mod tests {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
+    fn a_window_resize_reports_only_changes_and_rolls_back_notification_errors() {
+        use crate::{protocol::{TCGETWINSIZE, TCSETWINSIZE}, termios::WinSize};
+        use dcpu32_os_abi::signal::SIGWINCH;
+
+        static NOTIFICATIONS: AtomicU64 = AtomicU64::new(0);
+        let mut server = Server::new().with_terminal_signal(|signal| {
+            assert_eq!(signal, SIGWINCH);
+            NOTIFICATIONS.fetch_add(1, Ordering::Relaxed) == 0
+        });
+        let initial = WinSize::INITIAL.encode();
+        let requested = WinSize { ws_row: 38, ws_col: 132 }.encode();
+        assert_eq!(server.dispatch(1, [TCSETWINSIZE, 1, initial, 0], |_| {}, |_| panic!()), [0; 4]);
+        assert_eq!(NOTIFICATIONS.load(Ordering::Relaxed), 0);
+        assert_eq!(server.dispatch(1, [TCSETWINSIZE, 1, requested, 0], |_| {}, |_| panic!()), [0; 4]);
+        assert_eq!(server.dispatch(1, [TCSETWINSIZE, 1, requested, 0], |_| {}, |_| panic!()), [0; 4]);
+        assert_eq!(NOTIFICATIONS.load(Ordering::Relaxed), 1);
+        assert_eq!(server.dispatch(1, [TCSETWINSIZE, 1, initial, 0], |_| {}, |_| panic!()), [EIO, 0, 0, 0]);
+        assert_eq!(server.dispatch(1, [TCGETWINSIZE, 0, 0, 0], |_| {}, |_| panic!()), [0, requested, 0, 0]);
+    }
+
+    #[test]
     fn legacy_attributes_leave_read_controls_and_pending_timeouts_intact() {
         let mut server = Server::new().with_poll_clock(|| Ok(17));
         let mut attrs = Termios::INITIAL;

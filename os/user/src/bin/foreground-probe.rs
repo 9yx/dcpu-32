@@ -2,14 +2,16 @@
 #![no_main]
 
 use dcpu32_user::signal::{
-    kill, sigaction, sigprocmask, signal_bit, SigAction,
-    SA_RESTART, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGTTIN, SIGTTOU, SIG_BLOCK, SIG_UNBLOCK,
+    kill, sigaction, sigprocmask, signal_bit, sigtimedwait, sigwait, SigAction,
+    SA_RESTART, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGTTIN, SIGTTOU, SIGWINCH,
+    SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
-use dcpu32_user::termios::{TCIFLUSH, TCSAFLUSH, TCSANOW, TOSTOP, VINTR, VQUIT, VSUSP};
+use dcpu32_user::termios::{WinSize, TCIFLUSH, TCSAFLUSH, TCSANOW, TOSTOP, VINTR, VQUIT, VSUSP};
+use dcpu32_user::time::Timespec;
 use dcpu32_user::{
     close, dup, exit, fork, getpgrp, getsid, isatty, pipe, read, setpgid, setsid, tcdrain,
-    tcflush, tcgetattr, tcgetpgrp, tcgetsid, tcsetattr, tcsetpgrp, waitpid, write,
-    EBADF, EINTR, EIO, ENOTTY, EPERM, WUNTRACED,
+    tcflush, tcgetattr, tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize,
+    waitpid, write, EAGAIN, EBADF, EINTR, EIO, ENOTTY, EPERM, WUNTRACED,
 };
 
 dcpu32_user::entry!(run);
@@ -37,6 +39,8 @@ fn run() -> i32 {
     assert_eq!(tcgetpgrp(input), Err(ENOTTY));
     assert_eq!(tcgetsid(input), Err(ENOTTY));
     assert_eq!(isatty(input), Ok(false));
+    assert_eq!(tcgetwinsize(input), Err(ENOTTY));
+    assert_eq!(tcgetwinsize(-1), Err(EBADF));
     close(input).unwrap();
     close(output).unwrap();
     let detached = fork().unwrap();
@@ -54,6 +58,7 @@ fn run() -> i32 {
     assert_eq!(getsid(detached), Ok(detached));
     assert_eq!(tcsetpgrp(0, detached), Err(EPERM));
 
+    window_resize(shell);
     background_output(shell);
     foreground_signal(shell, SIGINT, b"foreground ready\n");
 
@@ -71,6 +76,42 @@ fn run() -> i32 {
     assert_eq!(waitpid(detached, 0), Ok((detached, SIGKILL)));
     background_reader();
     exit(0);
+}
+
+fn window_resize(shell: i32) {
+    let original = tcgetwinsize(0).unwrap();
+    assert_eq!(original, WinSize::INITIAL);
+    let changed = WinSize { ws_row: 40, ws_col: 132 };
+    let bit = signal_bit(SIGWINCH).unwrap();
+    let old_mask = sigprocmask(SIG_BLOCK, Some(bit)).unwrap();
+    tcsetwinsize(0, &original).unwrap();
+    assert!(matches!(sigtimedwait(bit, Timespec::new(0, 0)), Err(EAGAIN)));
+    let ignored = sigaction(SIGTTOU, Some(SigAction::IGNORE)).unwrap();
+    let wait_for_resize = || {
+        assert_eq!(sigwait(bit), Ok(SIGWINCH));
+        assert_eq!(tcgetwinsize(0), Ok(changed));
+        exit(0);
+    };
+    let leader = fork().unwrap();
+    if leader == 0 {
+        wait_for_resize();
+    }
+    setpgid(leader, leader).unwrap();
+    let member = fork().unwrap();
+    if member == 0 {
+        wait_for_resize();
+    }
+    setpgid(member, leader).unwrap();
+    tcsetpgrp(0, leader).unwrap();
+    tcsetwinsize(1, &changed).unwrap();
+    assert_eq!(waitpid(leader, 0), Ok((leader, 0)));
+    assert_eq!(waitpid(member, 0), Ok((member, 0)));
+    assert!(matches!(sigtimedwait(bit, Timespec::new(0, 0)), Err(EAGAIN)));
+    tcsetpgrp(0, shell).unwrap();
+    sigaction(SIGTTOU, Some(ignored)).unwrap();
+    sigprocmask(SIG_SETMASK, Some(old_mask)).unwrap();
+    tcsetwinsize(0, &original).unwrap();
+    assert_eq!(tcgetwinsize(0), Ok(original));
 }
 
 fn foreground_signal(shell: i32, signal: i32, marker: &[u8]) {
@@ -135,6 +176,7 @@ fn background_output(shell: i32) {
         sigaction(SIGTTOU, Some(SigAction::handler(on_ttou, 0, 0))).unwrap();
         assert_eq!(write(1, b"denied"), Err(EINTR));
         assert_eq!(tcsetpgrp(0, group), Err(EINTR));
+        assert_eq!(tcsetwinsize(0, &WinSize::INITIAL), Err(EINTR));
         assert_eq!(tcflush(0, TCIFLUSH), Err(EINTR));
         assert_eq!(tcdrain(1), Err(EINTR));
         sigaction(SIGTTOU, Some(SigAction::handler(ignore_on_ttou, 0, SA_RESTART))).unwrap();

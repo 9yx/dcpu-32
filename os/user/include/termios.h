@@ -63,6 +63,11 @@ struct termios {
     cc_t c_cc[NCCS];
 };
 
+struct winsize {
+    unsigned short ws_row;
+    unsigned short ws_col;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -72,6 +77,8 @@ int tcflush(int fd, int queue_selector);
 int tcdrain(int fd);
 int tcflow(int fd, int action);
 pid_t tcgetsid(int fd);
+int tcgetwinsize(int fd, struct winsize *size);
+int tcsetwinsize(int fd, const struct winsize *size);
 #ifdef __cplusplus
 }
 #endif

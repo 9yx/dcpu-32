@@ -396,6 +396,27 @@ _start:
     LI B, 1 ; console session
     BNE A, B, fail
     SET A, ZERO
+    ADDI B, SP, 48
+    CALL tcgetwinsize
+    BNE A, ZERO, fail
+    LDW A, [SP+48]
+    LI B, 0x00500018 ; 24 rows, 80 columns
+    BNE A, B, fail
+    LI A, 0x00840028 ; 40 rows, 132 columns
+    STW A, [SP+48]
+    LI A, 1
+    ADDI B, SP, 48
+    CALL tcsetwinsize
+    BNE A, ZERO, fail
+    STW ZERO, [SP+48]
+    SET A, ZERO
+    ADDI B, SP, 48
+    CALL tcgetwinsize
+    BNE A, ZERO, fail
+    LDW A, [SP+48]
+    LI B, 0x00840028
+    BNE A, B, fail
+    SET A, ZERO
     LI B, 1 ; TCOFLUSH preserves input already received
     CALL tcflush
     BNE A, ZERO, fail

@@ -14,6 +14,7 @@ const ENOMEM: u32 = 12;
 const KILL_BIT: u32 = 1 << (SIGKILL - 1);
 const CONT_BIT: u32 = 1 << (SIGCONT - 1);
 const CHILD_BIT: u32 = 1 << (SIGCHLD - 1);
+const WINCH_BIT: u32 = 1 << (SIGWINCH - 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SignalWait {
@@ -290,7 +291,7 @@ impl Signals {
             return Err(EINVAL);
         }
         *slot = Action { handler, mask: mask & BLOCKABLE_SIGNALS, flags, trampoline };
-        if handler == SIG_IGN || (matches!(number, SIGCONT | SIGCHLD) && handler == SIG_DFL) {
+        if handler == SIG_IGN || (matches!(number, SIGCONT | SIGCHLD | SIGWINCH) && handler == SIG_DFL) {
             self.discard_pending(bit);
         }
         Ok(previous)
@@ -318,7 +319,7 @@ impl Signals {
     fn accepts(&self, number: i32, bit: u32) -> bool {
         let handler = self.actions[number as usize - 1].handler;
         handler != SIG_IGN
-            && (handler != SIG_DFL || bit & (CONT_BIT | CHILD_BIT) == 0 || self.mask & bit != 0)
+            && (handler != SIG_DFL || bit & (CONT_BIT | CHILD_BIT | WINCH_BIT) == 0 || self.mask & bit != 0)
     }
 
     fn raise(&mut self, number: i32, origin: SignalOrigin) -> Result<(), u32> {
@@ -391,6 +392,9 @@ impl Signals {
         }
         if self.mask & CHILD_BIT == 0 && self.child_action().handler == SIG_DFL {
             self.discard_pending(CHILD_BIT);
+        }
+        if self.mask & WINCH_BIT == 0 && self.actions[SIGWINCH as usize - 1].handler == SIG_DFL {
+            self.discard_pending(WINCH_BIT);
         }
     }
 

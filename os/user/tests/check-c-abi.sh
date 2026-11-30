@@ -261,6 +261,15 @@ int check_ownership(int fd, int dir, const char *path, uid_t uid, gid_t gid) {
 _Static_assert(S_ISUID == 04000 && S_ISGID == 02000, "set-ID mode ABI");
 _Static_assert(sizeof(struct termios) == 28 &&
                __builtin_offsetof(struct termios, c_cc) == 16 && VQUIT == 8, "termios ABI");
+_Static_assert(sizeof(struct winsize) == 4 &&
+               __builtin_offsetof(struct winsize, ws_col) == 2 && SIGWINCH == 24,
+               "terminal window ABI");
+int change_terminal_size(void) {
+    struct winsize size;
+    if (tcgetwinsize(STDIN_FILENO, &size) < 0) return -1;
+    size.ws_col = 132;
+    return tcsetwinsize(STDIN_FILENO, &size);
+}
 int configure_terminal(struct termios *attrs) {
     attrs->c_iflag = ICRNL | IGNCR | INLCR | ISTRIP;
     attrs->c_oflag = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;

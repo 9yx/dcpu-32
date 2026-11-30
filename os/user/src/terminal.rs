@@ -46,6 +46,7 @@ impl ReadTimer {
 
 pub(crate) struct Terminal {
     pub attrs: Termios,
+    pub window_size: WinSize,
     line: [u8; MAX_CANON],
     length: usize,
     consumed: usize,
@@ -67,6 +68,7 @@ impl Terminal {
     pub(crate) const fn new() -> Self {
         Self {
             attrs: Termios::INITIAL,
+            window_size: WinSize::INITIAL,
             line: [0; MAX_CANON],
             length: 0,
             consumed: 0,

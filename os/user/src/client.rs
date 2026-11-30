@@ -257,6 +257,16 @@ pub fn tcgetsid(fd: i32) -> Result<i32, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn tcgetwinsize(fd: i32) -> Result<crate::termios::WinSize, u32> {
+    call([TCGETWINSIZE, fd as u32, 0, 0]).map(crate::termios::WinSize::decode)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn tcsetwinsize(fd: i32, size: &crate::termios::WinSize) -> Result<(), u32> {
+    call([TCSETWINSIZE, fd as u32, size.encode(), 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn isatty(fd: i32) -> Result<bool, u32> {
     match call([TCGETATTR, fd as u32, 0, 0]) {
         Ok(_) => Ok(true),

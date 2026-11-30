@@ -31,6 +31,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_input_copy(copy_from_caller)
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_session(terminal_session)
+        .with_terminal_signal(terminal_signal)
         .with_terminal_access(terminal_access, terminal_readiness)
         .with_tmpfs(tmpfs)
         .with_clock(|| clock_gettime(CLOCK_REALTIME))

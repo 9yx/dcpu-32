@@ -59,6 +59,25 @@ pub(crate) const READ_CONTROLS_PRESENT: u32 = 1 << 31;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WinSize {
+    pub ws_row: u16,
+    pub ws_col: u16,
+}
+
+impl WinSize {
+    pub const INITIAL: Self = Self { ws_row: 24, ws_col: 80 };
+
+    pub(crate) fn encode(self) -> u32 {
+        u32::from(self.ws_row) | (u32::from(self.ws_col) << 16)
+    }
+
+    pub(crate) fn decode(word: u32) -> Self {
+        Self { ws_row: word as u16, ws_col: (word >> 16) as u16 }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Termios {
     pub c_iflag: u32,
     pub c_oflag: u32,

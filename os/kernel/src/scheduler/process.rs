@@ -9,7 +9,7 @@ use dcpu32_os_abi::process::{
 use super::signal::SignalOrigin;
 use dcpu32_os_abi::signal::{
     CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, RESTART_DEFERRED,
-    SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU,
+    SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH,
 };
 use dcpu32_os_abi::{
     GETPGID, GETPPID, GETSID, MAX_TASKS, NICE_ADJUST, NZERO, PRIO_ADJUST, PRIO_GET, PRIO_PGRP,
@@ -551,7 +551,7 @@ impl Kernel {
     pub(super) fn terminal_interrupt(&mut self, signal: u32) {
         let signal = match signal as i32 {
             0 | SIGINT => SIGINT,
-            signal @ (SIGQUIT | SIGTSTP) => signal,
+            signal @ (SIGQUIT | SIGTSTP | SIGWINCH) => signal,
             _ => {
                 self.tasks[self.current].error(EINVAL);
                 return;

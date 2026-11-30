@@ -80,7 +80,7 @@ pub const CALL_EXCHANGE_BUFFER: u32 = 25;
 /// On get, the reply contains the foreground PGID in B and the console SID in C.
 pub const TTY_FOREGROUND: u32 = 29;
 /// POSIX server only. Signal the console's foreground group. B is SIGINT,
-/// SIGQUIT, SIGTSTP, or zero (the original SIGINT request).
+/// SIGQUIT, SIGTSTP, SIGWINCH, or zero (the original SIGINT request).
 pub const TTY_INTERRUPT: u32 = 30;
 /// POSIX server only. B lists deferred console readers to check for SIGTTIN.
 /// Return the readable slots in B and slots that must receive EIO in C.
