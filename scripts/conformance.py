@@ -157,6 +157,39 @@ def suite():
         LDW Z,[A+0x0c]
         HALT
     """, {"phase": 2, "I": 0xcafef00d, "Y": 0, "Z": 5}, sectors=1, rows=15)
+    disk_middle = """
+        LI A,0xffff3000
+        ADDI B,ZERO,1
+        ADDI C,ZERO,2
+        STW B,[A+4]
+        LI X,0x13579bdf
+        LI Y,0xfedcba98
+        STW X,[A+0x200]
+        STW Y,[A+0x3fc]
+        STW C,[A+8]
+        LDW R8,[A+16]
+        LDW R9,[A+12]
+        STW B,[A+24]
+        STW ZERO,[A+4]
+        STW B,[A+8]
+        LDW X,[A+0x3fc]
+        STW B,[A+24]
+        STW C,[A+4]
+        STW B,[A+8]
+        LDW Y,[A+0x200]
+        STW B,[A+24]
+        STW B,[A+4]
+        STW B,[A+8]
+        LDW I,[A+0x200]
+        LDW J,[A+0x3fc]
+        LDW R10,[A+16]
+        HALT
+    """
+    neighbors = {"phase": 2, "X": 0, "Y": 0, "R10": 0}
+    yield Case("disk-sector-boundaries", disk_middle,
+               {**neighbors, "I": 0x13579bdf, "J": 0xfedcba98, "R8": 0, "R9": 5}, sectors=3)
+    yield Case("disk-read-only-write", disk_middle,
+               {**neighbors, "I": 0, "J": 0, "R8": 3, "R9": 7}, sectors=3, readonly=True)
     yield Case("cow-asid-sys-privilege", """
         LI A,handler
         CSRW TVEC,A

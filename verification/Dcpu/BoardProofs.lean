@@ -1,0 +1,84 @@
+import Dcpu.Board
+
+namespace Dcpu
+
+private abbrev DiskWords := Std.TreeMap Nat Word
+
+private def storeWord (next : Nat × DiskWords) (word : Word) : Nat × DiskWords :=
+  (next.1 + 1, next.2.insert next.1 word)
+
+private theorem store_outside (words : List Word) (base : Nat) (disk : DiskWords) (key : Nat)
+    (outside : key < base ∨ base + words.length ≤ key) :
+    (words.foldl storeWord (base, disk)).2[key]? = disk[key]? := by
+  induction words generalizing base disk with
+  | nil => rfl
+  | cons word tail ih =>
+    change (tail.foldl storeWord (base + 1, disk.insert base word)).2[key]? = disk[key]?
+    simp only [List.length_cons] at outside
+    rw [ih (base + 1) (disk.insert base word) (by omega)]
+    have distinct : base ≠ key := by omega
+    simp [Std.TreeMap.getElem?_insert, distinct]
+
+private theorem store_inside (words : List Word) (base : Nat) (disk : DiskWords) (index : Nat)
+    (inside : index < words.length) :
+    (words.foldl storeWord (base, disk)).2[base + index]? = words[index]? := by
+  induction words generalizing base disk index with
+  | nil => simp at inside
+  | cons word tail ih =>
+    cases index with
+    | zero =>
+      change (tail.foldl storeWord (base + 1, disk.insert base word)).2[base]? = some word
+      rw [store_outside tail (base + 1) (disk.insert base word) base (Or.inl (by omega))]
+      simp
+    | succ index =>
+      have valid : index < tail.length := by simpa only [List.length_cons, Nat.succ_lt_succ_iff] using inside
+      change (tail.foldl storeWord (base + 1, disk.insert base word)).2[base + (index + 1)]? = tail[index]?
+      rw [show base + (index + 1) = (base + 1) + index by omega]
+      exact ih (base + 1) (disk.insert base word) index valid
+
+/-- An idle read-only disk rejects WRITE without changing any other device state. -/
+theorem pio_read_only_write (b : Board) (idle : b.done = false)
+    (media : b.capacity ≠ 0) (inRange : b.lba < b.capacity) (readonly : b.readOnly = true) :
+    b.writePort 0xffff3008 2 = some { b with done := true, result := 3 } := by
+  simp [Board.writePort, Board.diskCommand, guard, idle, media, UInt64.not_le.mpr inRange, readonly]
+
+/-- A read copies exactly the selected sector into the aperture. Sparse disk words read as zero. -/
+theorem pio_read_sector (b : Board) (idle : b.done = false) (media : b.capacity ≠ 0)
+    (inRange : b.lba < b.capacity) (healthy : b.ioFailure = false) :
+    b.writePort 0xffff3008 1 = some { b with
+      done := true, result := 0,
+      window := Array.ofFn (fun i : Fin 128 => b.disk.getD (b.lba.toNat * 128 + i.val) 0) } := by
+  simp [Board.writePort, Board.diskCommand, guard, idle, media, UInt64.not_le.mpr inRange, healthy]
+
+private theorem pio_write_model (b : Board) (idle : b.done = false) (media : b.capacity ≠ 0)
+    (inRange : b.lba < b.capacity) (writable : b.readOnly = false) (healthy : b.ioFailure = false) :
+    b.writePort 0xffff3008 2 = some { b with
+      done := true, result := 0,
+      disk := (b.window.foldl storeWord (b.lba.toNat * 128, b.disk)).2 } := by
+  simp [Board.writePort, Board.diskCommand, guard, idle, media, UInt64.not_le.mpr inRange, writable, healthy]
+  rfl
+
+/-- A successful write publishes every aperture word at the selected sector and
+    preserves all sparse-map lookups outside the sector. -/
+theorem pio_write_sector (b out : Board) (idle : b.done = false) (media : b.capacity ≠ 0)
+    (inRange : b.lba < b.capacity) (writable : b.readOnly = false) (healthy : b.ioFailure = false)
+    (aperture : b.window.size = 128) (ok : b.writePort 0xffff3008 2 = some out) :
+    out.done = true ∧ out.result = 0 ∧ out.window = b.window ∧
+      (∀ i, i < 128 → out.disk[b.lba.toNat * 128 + i]? = b.window[i]?) ∧
+      (∀ key, key < b.lba.toNat * 128 ∨ b.lba.toNat * 128 + 128 ≤ key → out.disk[key]? = b.disk[key]?) := by
+  rw [pio_write_model b idle media inRange writable healthy] at ok
+  have published := Option.some.inj ok
+  subst out
+  refine ⟨rfl, rfl, rfl, ?_, ?_⟩
+  · intro index inside
+    change (b.window.foldl storeWord (b.lba.toNat * 128, b.disk)).2[b.lba.toNat * 128 + index]? = b.window[index]?
+    rw [← Array.foldl_toList]
+    have valid : index < b.window.toList.length := by simpa [aperture] using inside
+    simpa using store_inside b.window.toList (b.lba.toNat * 128) b.disk index valid
+  · intro key outside
+    change (b.window.foldl storeWord (b.lba.toNat * 128, b.disk)).2[key]? = b.disk[key]?
+    rw [← Array.foldl_toList]
+    apply store_outside
+    simpa [aperture] using outside
+
+end Dcpu
