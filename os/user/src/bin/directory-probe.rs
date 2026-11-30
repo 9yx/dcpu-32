@@ -1,6 +1,9 @@
 #![no_std]
 #![no_main]
 
+#[path = "directory-probe/walk.rs"]
+mod walk;
+
 use core::{ffi::{c_int, CStr}, ptr, slice};
 use dcpu32_user::{
     dirent::{DirEntry, DT_REG},
@@ -18,6 +21,7 @@ extern "C" fn _start() -> ! {
     unsafe { streams() };
     unsafe { scan() };
     canonical_paths();
+    walk::check();
     let message = b"directory ok\n";
     exit(i32::from(write(1, message) != Ok(message.len())));
 }

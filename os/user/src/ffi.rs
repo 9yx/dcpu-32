@@ -12,6 +12,7 @@ mod stdio;
 mod temporary;
 mod termination;
 mod vm;
+mod walk;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
 pub use directory::*;
 pub(crate) use environment::caller_path;
@@ -25,6 +26,7 @@ pub use termination::{atexit, exit, _Exit};
 pub use stdio::*;
 pub use temporary::{mkdtemp, mkstemp};
 pub use vm::{mmap, mprotect, munmap};
+pub use walk::nftw;
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::ptr;

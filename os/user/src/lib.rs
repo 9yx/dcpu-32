@@ -36,6 +36,8 @@ pub mod select;
 pub mod socket;
 pub mod stat;
 pub mod statvfs;
+#[cfg(target_arch = "dcpu32")]
+pub mod walk;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod temporary;
 #[cfg(target_arch = "dcpu32")]

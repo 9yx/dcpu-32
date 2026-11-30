@@ -32,6 +32,7 @@ main:
     CALL sysconf_abi
     CALL integer_abi
     CALL fnmatch_abi
+    CALL nftw_abi
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -504,6 +505,38 @@ fail:
     LI A, 79
     CALL _Exit
 
+nftw_abi:
+    ADDI SP, SP, -32
+    STW L, [SP+28]
+    LA A, nftw_operand
+    LA B, nftw_callback
+    LI C, 1
+    LI X, 1 ; FTW_PHYS
+    CALL nftw
+    LI B, 47
+    BNE A, B, fail
+    LDW L, [SP+28]
+    ADDI SP, SP, 32
+    RET
+
+nftw_callback:
+    BNE C, ZERO, fail ; FTW_F
+    LDBU A, [A+9]
+    LI C, 105 ; 'i'
+    BNE A, C, fail
+    LDW A, [B+4] ; st_mode
+    LI C, 61440 ; S_IFMT
+    AND A, A, C
+    LI C, 32768 ; S_IFREG
+    BNE A, C, fail
+    LDW A, [X]
+    LI C, 9
+    BNE A, C, fail
+    LDW A, [X+4]
+    BNE A, ZERO, fail
+    LI A, 47
+    RET
+
 fnmatch_abi:
     ADDI SP, SP, -32
     STW L, [SP+28]
@@ -549,6 +582,8 @@ fnmatch_escape:
     .byte 92, 42, 0
 fnmatch_star:
     .asciz "*"
+nftw_operand:
+    .asciz "/catalog/item-00"
 integer_hex: .asciz "  -0X2a!"
 integer_unsigned32: .asciz "-4294967295"
 integer_signed64: .asciz "-9223372036854775808!"

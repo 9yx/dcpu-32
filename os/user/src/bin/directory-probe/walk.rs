@@ -1,0 +1,153 @@
+use core::ffi::{c_char, c_int, CStr};
+use dcpu32_user::{
+    chdir, chmod, close, getcwd, lstat, mkdir, open, open_mode, seteuid, stat, symlink,
+    ffi::{__dcpu_errno_location, nftw},
+    resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
+    stat::{Stat, S_IFLNK, S_IFMT},
+    walk::{walk, Location, Visit, FTW_CHDIR, FTW_DEPTH, FTW_MOUNT, FTW_PHYS, FTW_XDEV},
+    EACCES, EINVAL, ENOENT, O_CREAT, O_RDONLY, O_WRONLY, PATH_MAX,
+};
+
+pub fn check() {
+    mkdir(b"/tmp/nftw", 0o755).unwrap();
+    mkdir(b"/tmp/nftw/dir", 0o755).unwrap();
+    for path in [b"/tmp/nftw/dir/leaf".as_slice(), b"/tmp/nftw/zzz"] {
+        close(open_mode(path, O_WRONLY | O_CREAT, 0o644).unwrap()).unwrap();
+    }
+    symlink(b"..", b"/tmp/nftw/dir/up").unwrap();
+    symlink(b"missing", b"/tmp/nftw/dir/dangling").unwrap();
+    symlink(b"dir", b"/tmp/nftw/alias").unwrap();
+
+    let limit = getrlimit(RLIMIT_NOFILE).unwrap();
+    setrlimit(RLIMIT_NOFILE, Rlimit { rlim_cur: 4, ..limit }).unwrap();
+    physical_with_cwd();
+    logical();
+    mount_boundary();
+    callback_status();
+    setrlimit(RLIMIT_NOFILE, limit).unwrap();
+
+    chmod(b"/tmp/nftw/dir", 0o111).unwrap();
+    symlink(b"/tmp/locked/missing", b"/tmp/nftw-mount/no-stat").unwrap();
+    seteuid(44).unwrap();
+    let mut denied = false;
+    assert_eq!(walk(b"/tmp/nftw", FTW_PHYS | FTW_DEPTH, |path, _, visit, _| {
+        if path.to_bytes() == b"/tmp/nftw/dir" {
+            assert_eq!(visit, Visit::Unreadable);
+            denied = true;
+        }
+        assert!(!path.to_bytes().starts_with(b"/tmp/nftw/dir/"));
+        0
+    }), Ok(0));
+    assert!(denied);
+    assert_eq!(walk(b"/tmp/nftw/dir", FTW_PHYS, |_, _, _, _| unreachable!()), Err(EACCES));
+    let mut no_stat = false;
+    assert_eq!(walk(b"/tmp/nftw-mount", FTW_XDEV, |path, _, visit, _| {
+        if path.to_bytes() == b"/tmp/nftw-mount/no-stat" {
+            assert_eq!(visit, Visit::NoStat);
+            no_stat = true;
+        }
+        0
+    }), Ok(0));
+    assert!(no_stat);
+    seteuid(0).unwrap();
+}
+
+fn physical_with_cwd() {
+    chdir(b"/tmp").unwrap();
+    let mut count = 0;
+    assert_eq!(walk(b"nftw", FTW_PHYS | FTW_CHDIR, |path, info, visit, where_| {
+        let bytes = path.to_bytes();
+        let split = bytes.iter().rposition(|&byte| byte == b'/').map_or(0, |index| index + 1);
+        assert_eq!(where_.base as usize, split);
+        assert_eq!(where_.level as usize, bytes.iter().filter(|&&byte| byte == b'/').count());
+        assert_eq!(lstat(&bytes[split..]).unwrap().st_ino, info.st_ino);
+        if info.st_mode & S_IFMT == S_IFLNK {
+            assert_eq!(visit, Visit::Symlink);
+        }
+        count += 1;
+        0
+    }), Ok(0));
+    assert_eq!(count, 7);
+    assert_eq!(getcwd(&mut [0; PATH_MAX]).unwrap(), b"/tmp");
+    chdir(b"/").unwrap();
+}
+
+fn logical() {
+    let mut cycles = 0;
+    assert_eq!(walk(b"/tmp/nftw", 0, |path, _, visit, _| {
+        if path.to_bytes().ends_with(b"/up") {
+            assert_eq!(visit, Visit::Directory);
+            cycles += 1;
+        }
+        assert!(!path.to_bytes().windows(4).any(|part| part == b"/up/"));
+        0
+    }), Ok(0));
+    assert_eq!(cycles, 2);
+
+    let (mut leaves, mut dangling, mut root_done) = (0, 0, false);
+    assert_eq!(walk(b"/tmp/nftw", FTW_DEPTH, |path, info, visit, where_| {
+        assert!(!root_done);
+        assert!(!path.to_bytes().ends_with(b"/up"));
+        if path.to_bytes().ends_with(b"/leaf") {
+            assert_eq!(visit, Visit::File);
+            leaves += 1;
+        }
+        if path.to_bytes().ends_with(b"/dangling") {
+            assert_eq!(visit, Visit::Dangling);
+            assert_eq!(info.st_mode & S_IFMT, S_IFLNK);
+            dangling += 1;
+        }
+        if visit == Visit::DirectoryAfter && where_.level == 0 {
+            root_done = true;
+        }
+        0
+    }), Ok(0));
+    assert_eq!((leaves, dangling, root_done), (2, 2, true));
+}
+
+fn mount_boundary() {
+    mkdir(b"/tmp/nftw-mount", 0o755).unwrap();
+    symlink(b"/", b"/tmp/nftw-mount/tree").unwrap();
+    assert_ne!(stat(b"/").unwrap().st_dev, stat(b"/tmp/nftw-mount").unwrap().st_dev);
+    for (flags, expected) in [(FTW_MOUNT, 1), (FTW_XDEV, 2), (FTW_MOUNT | FTW_XDEV, 1)] {
+        let mut count = 0;
+        assert_eq!(walk(b"/tmp/nftw-mount", flags, |_, _, visit, where_| {
+            assert_eq!(visit, Visit::Directory);
+            assert!(where_.level <= 1);
+            count += 1;
+            0
+        }), Ok(0));
+        assert_eq!(count, expected);
+    }
+}
+
+unsafe extern "C" fn stop(path: *const c_char, _: *const Stat, visit: c_int, where_: *mut Location) -> c_int {
+    assert_eq!(unsafe { CStr::from_ptr(path) }.to_bytes(), b"/tmp/nftw");
+    assert_eq!(visit, Visit::Directory as c_int);
+    assert_eq!(unsafe { where_.read() }, Location { base: 5, level: 0 });
+    assert_eq!(getcwd(&mut [0; PATH_MAX]).unwrap(), b"/tmp");
+    unsafe { __dcpu_errno_location().write(73) };
+    -37
+}
+
+unsafe extern "C" fn fail(_: *const c_char, _: *const Stat, _: c_int, _: *mut Location) -> c_int {
+    -1
+}
+
+fn callback_status() {
+    let flags = (FTW_PHYS | FTW_CHDIR) as c_int;
+    let path = c"/tmp/nftw".as_ptr();
+    let errno = __dcpu_errno_location();
+    assert_eq!(unsafe { nftw(path, Some(stop), 0, flags) }, -1);
+    assert_eq!(unsafe { errno.read() }, EINVAL as c_int);
+    assert_eq!(unsafe { nftw(c"".as_ptr(), Some(stop), 1, flags) }, -1);
+    assert_eq!(unsafe { errno.read() }, ENOENT as c_int);
+    assert_eq!(unsafe { nftw(path, Some(stop), 1, flags) }, -37);
+    assert_eq!(unsafe { errno.read() }, 73);
+    assert_eq!(unsafe { nftw(path, Some(fail), 1, flags) }, -1);
+    assert_eq!(unsafe { errno.read() }, EACCES as c_int);
+    assert_eq!(getcwd(&mut [0; PATH_MAX]).unwrap(), b"/");
+    let fd = open(b"/tmp", O_RDONLY).unwrap();
+    assert_eq!(fd, 3);
+    close(fd).unwrap();
+}

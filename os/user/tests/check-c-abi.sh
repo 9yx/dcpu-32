@@ -24,6 +24,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <termios.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <ftw.h>
 #include <grp.h>
 #include <signal.h>
 #include <setjmp.h>
@@ -51,6 +52,10 @@ _Static_assert(_Generic(&getopt, int (*)(int, char *const *, const char *): 1, d
 _Static_assert(_Generic(&fnmatch, int (*)(const char *, const char *, int): 1, default: 0), "fnmatch ABI");
 _Static_assert(FNM_IGNORECASE == FNM_CASEFOLD && FNM_CASEFOLD == 16 && FNM_NOMATCH == 1 &&
                FNM_NOESCAPE == 2 && (FNM_PATHNAME | FNM_PERIOD) == 5, "fnmatch flags");
+typedef int (*visit_file)(const char *, const struct stat *, int, struct FTW *);
+_Static_assert(_Generic(&nftw, int (*)(const char *, visit_file, int, int): 1, default: 0), "nftw ABI");
+_Static_assert(sizeof(struct FTW) == 8 && __builtin_offsetof(struct FTW, level) == 4 &&
+               FTW_DP == 5 && FTW_XDEV == 16, "nftw layout and selectors");
 _Static_assert(_Generic(&optarg, char **: 1, default: 0) &&
                _Generic(&optind, int *: 1, default: 0) &&
                _Generic(&opterr, int *: 1, default: 0) &&
@@ -534,7 +539,7 @@ for server in posix-server posix-server-9p; do
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$bins/directory-probe" "$bins/$server" \
         "$tmp/directory.bin" "$@"
-    "$emulator" run "$tmp/directory.bin" 20000000 --ram-mib 16 \
+    "$emulator" run "$tmp/directory.bin" 24000000 --ram-mib 16 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'directory ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
