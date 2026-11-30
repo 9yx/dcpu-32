@@ -523,7 +523,7 @@ fn ninep_session_reads_writes_and_syncs_through_exfat() {
     let Walk::Complete { fid, .. } = client.walk(root, &["É".as_bytes()]).unwrap() else {
         panic!("single-component walk did not resolve the file");
     };
-    let file = client.open(fid, O_RDWR).unwrap();
+    let file = client.open(fid, O_RDWR | 0o04000000).unwrap(); // 9P2000.L O_SYNC
     assert_eq!(client.write(file, 699, b"xy"), Ok(2));
     assert_eq!(client.getattr(fid, 3).unwrap().1.st_size, 701);
     client.sync(file, false).unwrap();

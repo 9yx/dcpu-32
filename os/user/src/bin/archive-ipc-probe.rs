@@ -15,6 +15,9 @@ use dcpu32_user::{
 dcpu32_user::entry!(run);
 
 const EINVAL: u32 = 22;
+// 9P2000.L wire bits for synchronized opens.
+const WIRE_DSYNC: u32 = 0o00010000;
+const WIRE_SYNC: u32 = 0o04000000;
 
 static mut SERVICE: Server<'static> = Server::new();
 
@@ -92,7 +95,7 @@ fn write_tmp(client: &mut Connection<'_>, root: Fid) {
     assert_eq!(qid, directory);
     assert_eq!((info.st_uid, info.st_gid, info.st_mode & 0o777), (1000, 200, 0o770));
     let entry = walked(client, parent, &[]);
-    let file = client.create(entry, b"record", O_RDWR | O_CREAT | O_EXCL, 0o640, 200).unwrap();
+    let file = client.create(entry, b"record", O_RDWR | O_CREAT | O_EXCL | WIRE_DSYNC, 0o640, 200).unwrap();
     let other = walked(client, parent, &[]);
     assert_eq!(client.create(other, b"record", O_RDWR | O_EXCL, 0o640, 200), Err(EEXIST));
     assert_eq!(client.getattr(other, 4).unwrap().0, directory);
@@ -112,7 +115,7 @@ fn write_tmp(client: &mut Connection<'_>, root: Fid) {
     let reader = client.open(reader, O_RDONLY).unwrap();
     assert_eq!(client.write(reader, 0, b"no"), Err(EBADF));
     let appender = walked(client, parent, &[b"record"]);
-    let appender = client.open(appender, O_WRONLY | O_APPEND).unwrap();
+    let appender = client.open(appender, O_WRONLY | O_APPEND | WIRE_SYNC).unwrap();
     assert_eq!(client.read(appender, 0, &mut bytes), Err(EBADF));
     assert_eq!(client.write(appender, 0, b"!"), Ok(1));
     assert_eq!(client.read(reader, 602, &mut bytes), Ok(2));

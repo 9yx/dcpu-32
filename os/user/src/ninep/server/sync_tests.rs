@@ -1,0 +1,127 @@
+extern crate std;
+
+use super::{Create, DirectoryEntry, Qid, Session, Tree};
+use crate::{
+    ninep::{Client, Walk},
+    stat::{Stat, S_IFCHR, S_IFDIR, S_IFREG},
+    EINVAL, EIO, ENOENT, ENOSPC, EOPNOTSUPP, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY,
+};
+
+// 9P2000.L wire bits, independent of the guest's fcntl constants.
+const DATA_SYNC: u32 = 0o00010000;
+const FULL_SYNC: u32 = 0o04000000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Effect {
+    Write(u64, usize),
+    Append(usize),
+    Sync(bool),
+}
+
+#[derive(Clone, Copy)]
+enum Node {
+    Root,
+    File,
+    Device,
+}
+
+struct TestTree {
+    effects: std::vec::Vec<Effect>,
+}
+
+impl Tree for TestTree {
+    type Node = Node;
+
+    fn attach(&mut self, _: &[u8], _: u32, _: &[u8]) -> Result<Node, u32> {
+        Ok(Node::Root)
+    }
+
+    fn walk(&mut self, _: Node, name: &[u8]) -> Result<Node, u32> {
+        match name {
+            b"file" => Ok(Node::File),
+            b"device" => Ok(Node::Device),
+            _ => Err(ENOENT),
+        }
+    }
+
+    fn qid(&self, node: Node) -> Qid {
+        Qid { kind: 0, version: 0, path: node as u64 }
+    }
+
+    fn stat(&self, node: Node) -> Stat {
+        let mode = match node {
+            Node::Root => S_IFDIR,
+            Node::File => S_IFREG,
+            Node::Device => S_IFCHR,
+        };
+        Stat::device(0, self.qid(node).path, mode | 0o700)
+    }
+
+    fn read_link(&mut self, _: Node, _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
+    fn read(&mut self, _: Node, _: u64, _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
+
+    fn visit_directory(&mut self, _: Node, _: u64, _: impl FnMut(DirectoryEntry<'_>) -> bool) -> Result<(), u32> {
+        unreachable!()
+    }
+
+    fn open(&mut self, _: Node, flags: u32) -> Result<(), u32> {
+        if flags & (DATA_SYNC | FULL_SYNC) == 0 { Ok(()) } else { Err(EINVAL) }
+    }
+
+    fn create(&mut self, _: Node, request: Create<'_>) -> Result<Node, u32> {
+        self.open(Node::File, request.flags.unwrap())?;
+        Ok(Node::File)
+    }
+
+    fn write(&mut self, _: Node, offset: u64, input: &[u8]) -> Result<usize, u32> {
+        if input == b"no space" {
+            return Err(ENOSPC);
+        }
+        let count = if input == b"zero" { 0 } else { input.len() };
+        self.effects.push(Effect::Write(offset, count));
+        Ok(count)
+    }
+
+    fn append(&mut self, _: Node, input: &[u8]) -> Result<usize, u32> {
+        self.effects.push(Effect::Append(input.len()));
+        Ok(input.len())
+    }
+
+    fn sync(&mut self, _: Node, data_only: bool) -> Result<(), u32> {
+        self.effects.push(Effect::Sync(data_only));
+        if data_only { Ok(()) } else { Err(EIO) }
+    }
+}
+
+#[test]
+fn write_acknowledgment_obeys_the_sync_flags_of_its_fid() {
+    let mut session = Session::new(TestTree { effects: std::vec::Vec::new() }, 256);
+    let mut frame = [0; 256];
+    let mut response = [0; 256];
+    let mut client = Client::new(&mut frame, |buffer, input_len| {
+        let len = session.handle(&buffer[..input_len], &mut response).unwrap();
+        buffer[..len].copy_from_slice(&response[..len]);
+        Ok(len)
+    });
+    client.negotiate().unwrap();
+    let (root, _) = client.attach(0, b"root", b"").unwrap();
+    let Walk::Complete { fid, .. } = client.walk(root, &[]).unwrap() else { panic!("clone") };
+    let data = client.create(fid, b"file", O_RDWR | DATA_SYNC, 0o600, 0).unwrap();
+    let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };
+    let full = client.open(fid, O_WRONLY | O_APPEND | FULL_SYNC | DATA_SYNC).unwrap();
+    let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };
+    let plain = client.open(fid, O_WRONLY).unwrap();
+    let Walk::Complete { fid, .. } = client.walk(root, &[b"device"]).unwrap() else { panic!("walk") };
+    assert_eq!(client.open(fid, O_WRONLY | FULL_SYNC), Err(EOPNOTSUPP));
+    assert!(client.open(fid, O_RDONLY).is_ok());
+
+    assert_eq!(client.write(data, 0, b"delta"), Ok(5));
+    assert_eq!(client.write(data, 5, b"zero"), Ok(0));
+    assert_eq!(client.write(data, 5, b"no space"), Err(ENOSPC));
+    assert_eq!(client.write(full, 200, b"append"), Err(EIO));
+    assert_eq!(client.write(plain, 1, b"x"), Ok(1));
+    assert_eq!(session.tree.effects, [
+        Effect::Write(0, 5), Effect::Sync(true), Effect::Write(5, 0),
+        Effect::Append(6), Effect::Sync(false), Effect::Write(1, 1),
+    ]);
+}

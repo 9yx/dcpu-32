@@ -7,7 +7,7 @@ use super::{
         NOTAG, VERSION,
     },
 };
-use crate::stat::{Stat, S_IFIFO, S_IFSOCK};
+use crate::stat::{Stat, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK};
 use crate::{AT_REMOVEDIR, EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, EROFS, O_APPEND};
 
 const DEFAULT_FIDS: usize = 16;
@@ -256,7 +256,13 @@ impl<T: Tree> Session<T> {
                 if entry.opened.is_some() || !body.done() || flags & wire::ACCESS_MODE == wire::ACCESS_MODE {
                     return Err(EINVAL);
                 }
-                self.tree.open(entry.node, flags)?;
+                if flags & wire::OPEN_SYNC_FLAGS != 0
+                    && flags & wire::ACCESS_MODE != wire::OPEN_READ_ONLY
+                    && self.tree.stat(entry.node).st_mode & S_IFMT == S_IFCHR
+                {
+                    return Err(crate::EOPNOTSUPP);
+                }
+                self.tree.open(entry.node, flags & !wire::OPEN_SYNC_FLAGS)?;
                 entry.opened = Some(flags);
                 self.tree.qid(entry.node).encode(payload);
                 payload[Qid::SIZE..Qid::SIZE + 4].fill(0);
@@ -284,7 +290,8 @@ impl<T: Tree> Session<T> {
                 if flags.is_some() && directory.opened.is_some() {
                     return Err(EINVAL);
                 }
-                let node = self.tree.create(directory.node, Create { name, mode, gid, flags })?;
+                let open_flags = flags.map(|flags| flags & !wire::OPEN_SYNC_FLAGS);
+                let node = self.tree.create(directory.node, Create { name, mode, gid, flags: open_flags })?;
                 self.tree.qid(node).encode(payload);
                 if flags.is_some() {
                     self.bind(slot, Fid { number: fid, node, opened: flags });
@@ -446,6 +453,9 @@ impl<T: Tree> Session<T> {
                 if written > count {
                     return Err(EIO);
                 }
+                if written != 0 && flags & wire::OPEN_SYNC_FLAGS != 0 {
+                    self.tree.sync(entry.node, flags & wire::OPEN_SYNC == 0)?;
+                }
                 payload[..4].copy_from_slice(&(written as u32).to_le_bytes());
                 4
             }
@@ -558,3 +568,6 @@ impl<T: Tree> Session<T> {
 fn valid_name(name: &[u8]) -> bool {
     !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/') && !name.contains(&0)
 }
+
+#[cfg(test)]
+mod sync_tests;
