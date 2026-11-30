@@ -157,6 +157,14 @@ mod tests {
         assert_eq!(unsafe { memory.virtual_memory_in(base, writable) }, Ok(writable.address));
         assert_eq!(tables(client).mapping(START), tables(client).mapping(writable.address));
         assert_eq!(tables(client).mapping(START) & FRAME, physical);
+        let query = |memory: &ForkMemory, address, length| {
+            memory.shared_leases_in(Ram { base, limit }, client, address, length)
+        };
+        assert_eq!(query(&memory, START, 6 * PAGE), Ok(1));
+        assert_eq!(query(&memory, START + 2 * PAGE, PAGE), Ok(0));
+        assert_eq!(query(&memory, START, 6 * PAGE + 1), Err(ENOMEM));
+        assert_eq!(query(&memory, START + 1, PAGE), Err(EINVAL));
+        assert_eq!(query(&memory, START, 0), Ok(0));
 
         let upgrade = VmRequest { operation: PROTECT, protection: PROT_READ | PROT_WRITE, ..read_only };
         assert_eq!(unsafe { memory.virtual_memory_in(base, upgrade) }, Err(EACCES));

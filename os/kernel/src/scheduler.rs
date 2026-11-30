@@ -1078,6 +1078,18 @@ impl Kernel {
                     Err(error) => self.tasks[SERVER].error(error),
                 }
             }
+            (vm::SHARED_LEASES_CALLER, SERVER) => {
+                let Some(caller) = self.transaction_owner() else { return; };
+                let [address, length, _, _] = frame.payload();
+                let mut leases = 0;
+                let request = BufferOperation::SharedMappingLeases {
+                    root: self.tasks[caller].frame.root, address, length, output: &mut leases,
+                };
+                match transfer(request) {
+                    Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [leases as u32, (leases >> 32) as u32, 0, 0]),
+                    Err(error) => self.tasks[SERVER].error(error),
+                }
+            }
             (1, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 self.call(SERVER, caller)
             }
@@ -1559,6 +1571,36 @@ mod tests {
             );
             assert_eq!(kernel.released_mappings, if result.is_err() { released } else { 0 });
         }
+    }
+
+    #[test]
+    fn shared_lease_query_is_bound_to_the_posix_transaction() {
+        let mut kernel = boot();
+        let address = vm::START;
+        let query = [address, vm::PAGE_SIZE, 0, 0];
+        run(&mut kernel, CLIENT, vm::SHARED_LEASES_CALLER, 1, query);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        run(&mut kernel, SERVER, vm::SHARED_LEASES_CALLER, 1, query);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [77; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, vm::SHARED_LEASES_CALLER, 2, query);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        kernel.current = SERVER;
+        let mut context = kernel.tasks[SERVER].frame;
+        context.complete(vm::SHARED_LEASES_CALLER, 1, query);
+        kernel.syscall_trap(context, |_, _| unreachable!(), |_| unreachable!(),
+            |operation| {
+                let BufferOperation::SharedMappingLeases { root, address, length, output } = operation else {
+                    unreachable!()
+                };
+                assert_eq!((root, address, length), (0x2000, vm::START, vm::PAGE_SIZE));
+                *output = (1 << 63) | 2;
+                Ok(())
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [2, 1 << 31, 0, 0]);
     }
 
     #[test]

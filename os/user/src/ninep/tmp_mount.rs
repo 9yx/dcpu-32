@@ -522,6 +522,7 @@ mod tests {
         };
         static DEAD: Cell<bool> = const { Cell::new(false) };
         static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+        static MOCK_PAGES: Cell<bool> = const { Cell::new(false) };
         static NEXT_IOUNIT: Cell<Option<u32>> = const { Cell::new(None) };
         static READ_EVENTS: RefCell<std::vec::Vec<(u64, u32)>> = const {
             RefCell::new(std::vec::Vec::new())
@@ -536,6 +537,13 @@ mod tests {
             return Err(ESRCH);
         }
         let kind = frame[4];
+        if kind == super::super::wire::TGETPAGES && MOCK_PAGES.get() {
+            use super::super::wire::{header, HEADER, TGETPAGES};
+            let tag = u16::from_le_bytes(frame[5..7].try_into().unwrap());
+            frame[HEADER..HEADER + 4].copy_from_slice(&dcpu32_os_abi::vm::START.to_le_bytes());
+            frame[HEADER + 4..HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
+            return Ok(header(frame, TGETPAGES + 1, tag, 8));
+        }
         if kind == TREAD {
             let offset = u64::from_le_bytes(frame[11..19].try_into().unwrap());
             let count = u32::from_le_bytes(frame[19..23].try_into().unwrap());
@@ -635,6 +643,61 @@ mod tests {
         assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0), (TFSYNC, 0)]);
         FAIL_SYNC.set(false);
         assert_eq!(call([FSYNC, full, 1, 0]), [0; 4]);
+        assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 1)]);
+    }
+
+    #[test]
+    fn msync_checks_the_range_and_propagates_sync_failure_after_close() {
+        use crate::{
+            protocol::{CLOSE, MAP_SHARED_FILE, MSYNC, OPEN_BEGIN, OPEN_CHUNK, WRITE},
+            server::Server, ENOMEM, O_CREAT,
+        };
+        use dcpu32_os_abi::vm::{
+            SharedMapRequest, MS_ASYNC, MS_INVALIDATE, MS_SYNC, PAGE_SIZE, PROT_READ, START,
+        };
+        use super::super::wire::{TFSYNC, TWRITE};
+
+        let storage = std::boxed::Box::leak(std::vec![0; 64 * 1024].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
+        MOCK_PAGES.set(true);
+        let mut frame = [0; 512];
+        let mut scratch = [0; 32];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_archive(&mut mount)
+            .with_input_copy(|_, bytes| {
+                bytes.copy_from_slice(&SharedMapRequest {
+                    address: 0, length: PAGE_SIZE, protection: PROT_READ, flags: 0, offset: 0,
+                }.to_bytes());
+                Ok(())
+            })
+            .with_borrow_shared(|caller, owner, mapping, writable| {
+                assert_eq!((caller, owner, mapping.lease, mapping.bytes), (1, dcpu32_os_abi::ARCHIVE_PID, 1, 1));
+                assert!(writable);
+                Ok(START)
+            })
+            .with_shared_leases(|caller, address, length| {
+                assert_eq!((caller, address), (1, START));
+                if length == PAGE_SIZE { Ok(1) } else { Err(ENOMEM) }
+            });
+        let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
+        assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR | O_CREAT, 0o600, 0]), [0; 4]);
+        let [status, fd, _, _] = call([OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"),
+            u32::from_le_bytes(*b"/m\0\0")]);
+        assert_eq!(status, 0);
+        assert_eq!(call([WRITE | 1 << 16, fd, 7, 0]), [0, 1, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0)]);
+        assert_eq!(call([MAP_SHARED_FILE, fd, 0, SharedMapRequest::BYTES as u32]), [0, START, 0, 0]);
+        assert_eq!(call([CLOSE, fd, 0, 0]), [0; 4]);
+
+        FAIL_SYNC.set(true);
+        assert_eq!(call([MSYNC, START, PAGE_SIZE + 1, MS_SYNC]), [ENOMEM, 0, 0, 0]);
+        assert_eq!(call([MSYNC, START, PAGE_SIZE, MS_ASYNC | MS_INVALIDATE]), [0; 4]);
+        assert!(WRITE_EVENTS.with_borrow(|events| events.is_empty()));
+        assert_eq!(call([MSYNC, START, PAGE_SIZE, MS_SYNC]), [EIO, 0, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 1)]);
+        FAIL_SYNC.set(false);
+        assert_eq!(call([MSYNC, START, PAGE_SIZE, MS_SYNC]), [0; 4]);
         assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 1)]);
     }
 

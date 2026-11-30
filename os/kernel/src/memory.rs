@@ -127,6 +127,10 @@ impl ForkMemory {
                 *output = ram.user_pages(root)?;
                 Ok(())
             }
+            BufferOperation::SharedMappingLeases { root, address, length, output } => {
+                *output = self.shared_leases_in(ram, root, address, length)?;
+                Ok(())
+            }
             BufferOperation::Describe { root, address, spans } => {
                 if address == 0 {
                     return Err(EFAULT);

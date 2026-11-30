@@ -16,6 +16,18 @@ mod borrow;
 mod shared;
 
 impl ForkMemory {
+    pub(super) fn shared_leases_in(&self, ram: Ram, root: u32, address: u32, length: u32) -> Result<u64, u32> {
+        if address % PAGE != 0 {
+            return Err(EINVAL);
+        }
+        if length == 0 {
+            return Ok(0);
+        }
+        let target = range(address, rounded_length(length)?).map_err(|_| ENOMEM)?;
+        let root = ram.frame(root)?;
+        Tables { ram, root }.shared_leases(target, &self.frames)
+    }
+
     pub fn virtual_memory(&mut self, request: VmRequest) -> Result<u32, u32> {
         // Architectural traps run in supervisor mode with no preemption
         // while this address space is being examined or modified.
@@ -97,6 +109,31 @@ impl Tables {
 
     fn mapping(&self, address: u32) -> u32 {
         self.entry(address).map_or(0, |entry| unsafe { entry.read() })
+    }
+
+    fn shared_leases(&self, target: Range<u32>, frames: &FramePool) -> Result<u64, u32> {
+        let mut leases = 0;
+        for index in Self::directories(&target) {
+            let table = self.table(index).ok_or(ENOMEM)?;
+            let tags = frames.grant_table(table);
+            let base = index * TABLE_SIZE;
+            let first = target.start.saturating_sub(base) / PAGE;
+            let end = (target.end - base).min(TABLE_SIZE) / PAGE;
+            for entry in first..end {
+                let pte = unsafe { self.ram.word(table + entry * 4).read() };
+                if pte == 0 {
+                    return Err(ENOMEM);
+                }
+                if file_end(pte) {
+                    continue;
+                }
+                let lease = self.ram.grant(tags, entry).lease();
+                if lease != 0 {
+                    leases |= 1 << (lease - 1);
+                }
+            }
+        }
+        Ok(leases)
     }
 
     fn grant(&self, address: u32, frames: &FramePool) -> PageGrant {

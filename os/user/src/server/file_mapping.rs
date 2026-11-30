@@ -1,6 +1,6 @@
 //! Keep the open description until the kernel drops its last mapped page.
 use dcpu32_os_abi::vm::{
-    PreparedMapping, SharedMapRequest, SharedMapping, MAP_FIXED, PAGE_SIZE,
+    PreparedMapping, SharedMapRequest, SharedMapping, MAP_FIXED, MS_ASYNC, MS_INVALIDATE, MS_SYNC, PAGE_SIZE,
     PROT_EXEC, PROT_READ, PROT_WRITE,
 };
 
@@ -16,6 +16,7 @@ pub(super) type MapShared = fn(
     u32, SharedMapping, &mut dyn FnMut(&mut [u8]) -> Result<(), u32>,
 ) -> Result<u32, u32>;
 pub(super) type BorrowShared = fn(u32, u32, SharedMapping, bool) -> Result<u32, u32>;
+pub(super) type SharedLeases = fn(u32, u32, u32) -> Result<u64, u32>;
 
 impl<D: BlockDevice> Server<'_, D> {
     pub const fn with_mapping_publish(mut self, publish: Publish) -> Self {
@@ -31,6 +32,33 @@ impl<D: BlockDevice> Server<'_, D> {
     pub const fn with_borrow_shared(mut self, borrow: BorrowShared) -> Self {
         self.borrow_shared = borrow;
         self
+    }
+
+    pub const fn with_shared_leases(mut self, leases: SharedLeases) -> Self {
+        self.shared_leases = leases;
+        self
+    }
+
+    pub(super) fn sync_mapped_range(
+        &mut self, caller: u32, address: u32, length: u32, flags: u32,
+    ) -> Result<(), u32> {
+        let mode = flags & (MS_ASYNC | MS_SYNC);
+        if flags & !(MS_ASYNC | MS_SYNC | MS_INVALIDATE) != 0 || !matches!(mode, MS_ASYNC | MS_SYNC) {
+            return Err(EINVAL);
+        }
+        let mut leases = (self.shared_leases)(caller, address, length)?;
+        // Service-owned mappings currently alias tmpfs RAM. An asynchronous
+        // sync has no pending writes, and there is no stale cached copy.
+        if mode == MS_ASYNC {
+            return Ok(());
+        }
+        while leases != 0 {
+            let lease = leases.trailing_zeros() + 1;
+            leases &= leases - 1;
+            let node = self.files.shared_mapping_node(lease).ok_or(EIO)?;
+            self.fs.sync(node, true)?;
+        }
+        Ok(())
     }
 
     fn mapping_file(&mut self, slot: usize, fd: u32) -> Result<(usize, Stat), u32> {

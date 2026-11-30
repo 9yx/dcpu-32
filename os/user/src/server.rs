@@ -106,6 +106,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     publish_mapping: file_mapping::Publish,
     map_shared: file_mapping::MapShared,
     borrow_shared: file_mapping::BorrowShared,
+    shared_leases: file_mapping::SharedLeases,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
@@ -149,6 +150,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             publish_mapping: |_, _, _| Err(ENOSYS),
             map_shared: |_, _, _| Err(ENOSYS),
             borrow_shared: |_, _, _, _| Err(ENOSYS),
+            shared_leases: |_, _, _| Err(ENOSYS),
             copy_caller: |_, _| Err(ENOSYS),
             copy_input: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
@@ -313,6 +315,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             };
             return Some(match result {
                 Ok(address) => [0, address, 0, 0],
+                Err(errno) => [errno, 0, 0, 0],
+            });
+        }
+        if request[0] == MSYNC {
+            return Some(match self.sync_mapped_range(caller, request[1], request[2], request[3]) {
+                Ok(()) => [0; 4],
                 Err(errno) => [errno, 0, 0, 0],
             });
         }

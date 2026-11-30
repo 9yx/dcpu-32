@@ -22,3 +22,9 @@ pub unsafe extern "C" fn mprotect(address: *mut c_void, length: usize, protectio
     unsafe { crate::vm::mprotect(address.cast(), length, protection as u32) }
         .map_or_else(|error| super::failure(error as c_int) as c_int, |()| 0)
 }
+
+#[no_mangle]
+pub extern "C" fn msync(address: *mut c_void, length: usize, flags: c_int) -> c_int {
+    crate::vm::msync(address.cast(), length, flags as u32)
+        .map_or_else(|error| super::failure(error as c_int) as c_int, |()| 0)
+}

@@ -172,6 +172,7 @@ pub(crate) const CTERMID: u32 = 111;
 pub(crate) const TTYNAME: u32 = 112;
 pub(crate) const PUBLISH_FILE_MAPPING: u32 = 113;
 pub(crate) const MAP_SHARED_FILE: u32 = 114;
+pub(crate) const MSYNC: u32 = 115;
 
 pub(crate) const fn terminal_path(device: crate::terminal::TerminalDevice) -> &'static core::ffi::CStr {
     use crate::terminal::TerminalDevice;

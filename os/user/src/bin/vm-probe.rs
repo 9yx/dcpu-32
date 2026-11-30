@@ -12,8 +12,8 @@ use dcpu32_user::{
         raise, sigaction, sigaltstack, SigAction, SigInfo, SignalStack, UContext, MINSIGSTKSZ,
         SA_ONSTACK, SEGV_MAPERR, SIGSEGV, SIGSTKSZ, SIGUSR1, SIGUSR2, SS_ONSTACK,
     },
-    vm::{mmap, mprotect, munmap, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED,
-         PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE},
+    vm::{mmap, mprotect, msync, munmap, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED,
+         MS_ASYNC, MS_INVALIDATE, MS_SYNC, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE},
 };
 
 const PAGE: usize = PAGE_SIZE as usize;
@@ -370,6 +370,7 @@ unsafe fn file_mappings() {
     assert_eq!(mapped.add(PAGE + 13).read_volatile(), 0);
     assert_eq!(mapped.add(2 * PAGE - 1).read_volatile(), 0);
     mapped.write_volatile(b'P');
+    assert_eq!(msync(mapped, 3 * PAGE, MS_SYNC | MS_INVALIDATE), Ok(()));
     let eof = mapped.add(2 * PAGE);
     for (protection, signal) in [(PROT_READ, SIGBUS), (PROT_NONE, SIGSEGV)] {
         let child = fork().unwrap();
@@ -476,6 +477,12 @@ unsafe fn shared_tmp_file() {
     ftruncate(fd, PAGE as i64 + 8).unwrap();
     close(fd).unwrap();
     unlink(path).unwrap();
+    assert_eq!(msync(readonly, 2 * PAGE, MS_SYNC), Ok(()));
+    assert_eq!(msync(mapped, 1, MS_ASYNC | MS_INVALIDATE), Ok(()));
+    assert_eq!(msync(mapped, 0, MS_SYNC), Ok(()));
+    assert_eq!(msync(mapped.add(1), PAGE, MS_SYNC), Err(EINVAL));
+    assert_eq!(msync(mapped, PAGE, MS_ASYNC | MS_SYNC), Err(EINVAL));
+    assert_eq!(msync(mapped, PAGE, MS_INVALIDATE), Err(EINVAL));
 
     let child = fork().unwrap();
     if child == 0 {
@@ -486,7 +493,9 @@ unsafe fn shared_tmp_file() {
     }
     assert_eq!(waitpid(child, 0), Ok((child, SIGBUS)));
     assert_eq!(readonly.add(1).read_volatile(), b'Y');
-    munmap(readonly, 2 * PAGE).unwrap();
+    munmap(readonly.add(PAGE), PAGE).unwrap();
+    assert_eq!(msync(readonly, 2 * PAGE, MS_SYNC), Err(ENOMEM));
+    munmap(readonly, PAGE).unwrap();
     munmap(mapped, 3 * PAGE).unwrap();
 }
 

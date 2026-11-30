@@ -1,11 +1,11 @@
 //! Guest virtual memory. File data is read through the POSIX client.
 pub use dcpu32_os_abi::vm::{
-    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ,
-    PROT_WRITE,
+    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MS_ASYNC, MS_INVALIDATE, MS_SYNC,
+    PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 use dcpu32_os_abi::vm::{
     PreparedMapping, SharedMapRequest, SharedMapping, BORROW_SHARED_CALLER, FILE_MAPPING_SLOTS,
-    MAP, MAP_SHARED_CALLER, PROTECT, PUBLISH_FILE_CALLER, UNMAP,
+    MAP, MAP_SHARED_CALLER, PROTECT, PUBLISH_FILE_CALLER, SHARED_LEASES_CALLER, UNMAP,
 };
 
 use crate::{
@@ -155,6 +155,22 @@ pub fn borrow_shared_caller(
         [bytes.as_ptr() as u32, owner, if writable { PROT_WRITE } else { 0 }, 0],
     );
     if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
+}
+
+/// Inspect the current caller's mappings without changing their protections.
+pub fn shared_leases_caller(caller: u32, address: u32, length: u32) -> Result<u64, u32> {
+    let reply = crate::transport::invoke(SHARED_LEASES_CALLER, caller, [address, length, 0, 0]);
+    if reply.status == 0 {
+        Ok(u64::from(reply.words[0]) | (u64::from(reply.words[1]) << 32))
+    } else {
+        Err(reply.words[0])
+    }
+}
+
+/// Synchronize whole mapped pages intersecting this range.
+pub fn msync(address: *mut u8, length: usize, flags: u32) -> Result<(), u32> {
+    crate::transport::call_words([crate::protocol::MSYNC, address as u32, length as u32, flags])
+        .map(|_| ())
 }
 
 /// # Safety

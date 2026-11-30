@@ -74,6 +74,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_mapping_publish(dcpu32_user::vm::publish_caller)
         .with_shared_mapping(dcpu32_user::vm::map_shared_caller)
         .with_borrow_shared(dcpu32_user::vm::borrow_shared_caller)
+        .with_shared_leases(dcpu32_user::vm::shared_leases_caller)
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_session(terminal_session)
         .with_terminal_signal(terminal_signal)

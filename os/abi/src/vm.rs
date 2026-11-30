@@ -22,6 +22,10 @@ pub const MAP_SHARED_CALLER: u32 = 73;
 /// The byte count describes the accessible prefix and offset must be zero.
 /// The final partial page is zeroed beyond the prefix and its source must be writable.
 pub const BORROW_SHARED_CALLER: u32 = 74;
+/// Read the service-owned shared file leases intersecting the current POSIX
+/// caller's mapped range. A is the caller PID, B the address, C the length.
+/// The reply returns the low and high lease bits in B and C.
+pub const SHARED_LEASES_CALLER: u32 = 75;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
 
@@ -112,6 +116,10 @@ pub const PROT_NONE: u32 = 0;
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
 pub const PROT_EXEC: u32 = 4;
+
+pub const MS_ASYNC: u32 = 1;
+pub const MS_INVALIDATE: u32 = 2;
+pub const MS_SYNC: u32 = 4;
 
 pub const MAP_SHARED: u32 = 1;
 pub const MAP_PRIVATE: u32 = 2;

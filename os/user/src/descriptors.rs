@@ -250,6 +250,12 @@ impl OpenFiles {
         self.release_reference(OpenFile::Filesystem(lease.file), None);
     }
 
+    pub(crate) fn shared_mapping_node(&self, lease: u32) -> Option<Node> {
+        let mapping = self.mappings.get(lease.checked_sub(1)? as usize)?.as_ref()?;
+        mapping.object?;
+        Some(self.file_ref(mapping.file).node)
+    }
+
     fn release_reference(&mut self, file: OpenFile, pid: Option<u32>) {
         match file {
             OpenFile::Filesystem(index) => {
