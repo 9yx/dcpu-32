@@ -187,7 +187,6 @@ impl Tree for TmpExport<'_> {
             return Err(EINVAL);
         }
         let access = self.creation_access(parent_access, request.mode, directory, request.gid)?;
-        self.fs.entry_path_len(parent, request.name, TMP_RELATIVE_MAX)?;
         let flags = request.flags.unwrap_or(0);
         if !directory {
             Self::rights(flags & !(O_CREAT | O_EXCL))?;

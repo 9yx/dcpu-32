@@ -337,7 +337,8 @@ fn check_path_limit() {
     assert_eq!(output[PATH_MAX - 1], 0);
     assert_eq!(realpath(b".", &mut output), Ok(longest));
     assert_eq!(stat(&path), Err(ENAMETOOLONG));
-    assert_eq!(mkdir(b"overflow", 0o755), Err(ENAMETOOLONG));
+    mkdir(b"overflow", 0o755).unwrap();
+    rmdir(b"overflow").unwrap();
 
     symlink(longest, b"/tmp/deep-link").unwrap();
     assert_eq!(readlink(b"/tmp/deep-link", &mut output), Ok(PATH_MAX - 1));

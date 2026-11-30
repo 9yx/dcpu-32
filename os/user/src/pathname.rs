@@ -72,6 +72,17 @@ pub(crate) struct SearchBase {
     pub(crate) search_authorized: bool,
 }
 
+impl SearchBase {
+    fn require_search<D: BlockDevice>(
+        &self, fs: &mut FileSystem<'_, D>, subject: AccessSubject<'_>,
+    ) -> Result<(), u32> {
+        if !self.search_authorized && !subject.privileged() {
+            fs.require_access(subject, self.directory.node(), EXECUTE)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AbsolutePath {
     bytes: [u8; PATH_MAX],
@@ -178,6 +189,13 @@ impl Pathname {
         lookup(fs, base, credentials.effective(), self.consume()?, final_link)
     }
 
+    pub(crate) fn take_entry<D: BlockDevice>(
+        &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
+        final_link: FinalLink,
+    ) -> Result<ResolvedEntry<'_>, u32> {
+        lookup_entry(fs, base, credentials.effective(), self.consume()?, final_link)
+    }
+
     pub(crate) fn take_stat<D: BlockDevice>(
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
         final_link: FinalLink,
@@ -185,12 +203,10 @@ impl Pathname {
         let path = self.consume()?;
         let subject = credentials.effective();
         if matches!(base.directory, WorkingDirectory::Temporary(_) | WorkingDirectory::Remote(_))
-            && !path.contains(&b'/') && !matches!(path, b"." | b"..")
+            && single_name(path)
         {
             let parent = base.directory.node();
-            if !base.search_authorized && !subject.privileged() {
-                fs.require_access(subject, parent, EXECUTE)?;
-            }
+            base.require_search(fs, subject)?;
             if let Some(stat) = fs.stat_child(parent, path)? {
                 if !matches!(final_link, FinalLink::Follow) || stat.st_mode & S_IFMT != S_IFLNK {
                     return Ok(stat);
@@ -274,6 +290,65 @@ impl Resolved {
         }
         Ok(node)
     }
+}
+
+pub(crate) enum ResolvedEntry<'a> {
+    Path(Resolved),
+    Temporary { parent: TmpNode, name: &'a [u8], node: Option<TmpNode> },
+}
+
+pub(crate) enum EntryName<'a> {
+    Member(&'a [u8]),
+    Child(&'a [u8]),
+}
+
+impl ResolvedEntry<'_> {
+    pub(crate) fn parts(&self) -> (Option<Node>, Node, bool, EntryName<'_>) {
+        match self {
+            Self::Path(found) => (found.node, found.parent, found.directory, EntryName::Member(found.path.member())),
+            Self::Temporary { parent, name, node } => (node.map(Node::Tmp), Node::Tmp(*parent), false, EntryName::Child(name)),
+        }
+    }
+}
+
+impl<'a> EntryName<'a> {
+    pub(crate) fn basename(&self) -> &'a [u8] {
+        match self {
+            Self::Member(path) => path.rsplit(|&byte| byte == b'/').next().unwrap(),
+            Self::Child(name) => name,
+        }
+    }
+
+    pub(crate) fn member(&self) -> Result<&'a [u8], u32> {
+        match self {
+            Self::Member(path) => Ok(path),
+            Self::Child(_) => Err(crate::EIO),
+        }
+    }
+}
+
+fn single_name(path: &[u8]) -> bool {
+    !path.is_empty() && !path.contains(&b'/') && !matches!(path, b"." | b"..")
+}
+
+pub(crate) fn lookup_entry<'a, D: BlockDevice>(
+    fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>,
+    path: &'a [u8], final_link: FinalLink,
+) -> Result<ResolvedEntry<'a>, u32> {
+    if let WorkingDirectory::Temporary(parent) = base.directory {
+        if single_name(path) {
+            base.require_search(fs, subject)?;
+            let node = match fs.tmp_child(parent, path) {
+                Ok(node) => Some(node),
+                Err(ENOENT) => None,
+                Err(error) => return Err(error),
+            };
+            if !matches!(final_link, FinalLink::Follow) || !node.is_some_and(|node| fs.is_symlink(Node::Tmp(node))) {
+                return Ok(ResolvedEntry::Temporary { parent, name: path, node });
+            }
+        }
+    }
+    lookup(fs, base, subject, path, final_link).map(ResolvedEntry::Path)
 }
 
 pub(crate) const SYMLOOP_MAX: usize = 40;

@@ -1,12 +1,13 @@
 use core::ffi::{c_char, c_int, CStr};
 use dcpu32_user::{
-    chdir, chmod, close, fstatat, getcwd, lstat, mkdir, open, open_mode, rename, seteuid, stat, symlink,
+    chdir, chmod, close, fstatat, getcwd, lstat, mkdir, mkdirat, open, open_mode, openat, rename,
+    seteuid, stat, symlink, unlinkat,
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     stat::{Stat, S_IFLNK, S_IFMT},
     walk::{walk, walk_tree, Control, Location, Visit, FTW_CHDIR, FTW_DEPTH, FTW_MOUNT, FTW_PHYS, FTW_XDEV},
-    AT_SYMLINK_NOFOLLOW, EACCES, EINVAL, ENOENT, O_CREAT, O_DIRECTORY, O_RDONLY, O_SEARCH,
-    O_WRONLY, PATH_MAX,
+    AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EEXIST, EINVAL, ELOOP, ENOENT,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_SEARCH, O_WRONLY, PATH_MAX,
 };
 
 pub fn check() {
@@ -58,6 +59,7 @@ pub fn check() {
     }), Ok(0));
     assert!(no_stat);
     seteuid(0).unwrap();
+    deep_relative_paths();
 }
 
 fn relative_metadata() {
@@ -68,19 +70,50 @@ fn relative_metadata() {
     let leaf = stat(b"/tmp/nftw/dir/leaf").unwrap();
     rename(path, renamed).unwrap();
     assert_eq!(fstatat(ordinary, b"leaf", 0), Ok(leaf));
+    close(openat(ordinary, b"leaf", O_RDONLY, 0).unwrap()).unwrap();
+    assert_eq!(openat(ordinary, b"dangling", O_RDONLY | O_NOFOLLOW, 0), Err(ELOOP));
+    assert_eq!(openat(ordinary, b"dangling", O_CREAT | O_EXCL | O_WRONLY, 0o644), Err(EEXIST));
     let link = fstatat(ordinary, b"dangling", AT_SYMLINK_NOFOLLOW).unwrap();
     assert_eq!(link.st_mode & S_IFMT, S_IFLNK);
     assert_eq!(fstatat(ordinary, b"dangling", 0), Err(ENOENT));
     assert_eq!(fstatat(ordinary, b"../zzz", 0), stat(b"/tmp/nftw/zzz"));
-    chmod(renamed, 0o600).unwrap();
+    chmod(renamed, 0o622).unwrap();
     seteuid(44).unwrap();
     assert_eq!(fstatat(ordinary, b"leaf", 0), Err(EACCES));
     assert_eq!(fstatat(searchable, b"leaf", 0), Ok(leaf));
+    assert_eq!(openat(ordinary, b"leaf", O_RDONLY, 0), Err(EACCES));
+    close(openat(searchable, b"leaf", O_RDONLY, 0).unwrap()).unwrap();
+    assert_eq!(mkdirat(ordinary, b"relative", 0o700), Err(EACCES));
+    mkdirat(searchable, b"relative", 0o700).unwrap();
     seteuid(0).unwrap();
+    assert_eq!(stat(b"/tmp/nftw/moved/relative").unwrap().st_uid, 44);
     chmod(renamed, 0o755).unwrap();
     rename(renamed, path).unwrap();
     close(ordinary).unwrap();
     close(searchable).unwrap();
+}
+
+fn deep_relative_paths() {
+    let name = [b'x'; 220];
+    let mut directories = [0; 6];
+    assert!((directories.len() - 1) * (name.len() + 1) > PATH_MAX);
+    directories[0] = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
+    for depth in 1..directories.len() {
+        let parent = directories[depth - 1];
+        mkdirat(parent, &name, 0o755).unwrap();
+        directories[depth] = openat(parent, &name, O_RDONLY | O_DIRECTORY, 0).unwrap();
+    }
+    let directory = directories[directories.len() - 1];
+    let leaf = openat(directory, b"leaf", O_CREAT | O_EXCL | O_WRONLY, 0o640).unwrap();
+    close(leaf).unwrap();
+    assert_eq!(fstatat(directory, b"leaf", 0).unwrap().st_mode & 0o777, 0o640);
+    unlinkat(directory, b"leaf", 0).unwrap();
+    assert_eq!(fstatat(directory, b"leaf", 0), Err(ENOENT));
+    for pair in directories.windows(2).rev() {
+        unlinkat(pair[0], &name, AT_REMOVEDIR).unwrap();
+        close(pair[1]).unwrap();
+    }
+    close(directories[0]).unwrap();
 }
 
 fn physical_with_cwd() {

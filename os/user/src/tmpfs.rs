@@ -187,13 +187,6 @@ impl<'a> TmpFs<'a> {
         self.inode_mut(parent).set_modified(now);
     }
 
-    pub(crate) fn create(
-        &mut self, path: &[u8], access: FileAccess, directory: bool, live: impl FnOnce() -> u32,
-    ) -> Result<TmpNode, u32> {
-        let (parent, name) = self.parent_name(path)?;
-        self.create_at(parent, name, access, directory, live)
-    }
-
     pub(crate) fn create_at(
         &mut self, parent: TmpNode, name: &[u8], mut access: FileAccess,
         directory: bool, live: impl FnOnce() -> u32,
@@ -452,11 +445,6 @@ impl<'a> TmpFs<'a> {
         stat.st_blocks = file.size.div_ceil(512) as i64;
         stat.st_blksize = 4096;
         stat
-    }
-
-    pub(crate) fn unlink(&mut self, path: &[u8], directory: bool) -> Result<(), u32> {
-        let (parent, name) = self.parent_name(path)?;
-        self.unlink_at(parent, name, directory)
     }
 
     pub(crate) fn unlink_at(&mut self, parent: TmpNode, name: &[u8], directory: bool) -> Result<(), u32> {

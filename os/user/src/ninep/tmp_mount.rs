@@ -118,6 +118,15 @@ impl ArchiveMount<'_> {
         }
     }
 
+    fn walk_tmp(&mut self, parent: Fid, path: &[u8]) -> Result<TmpNode, u32> {
+        let (fid, qid) = self.walk_from(parent, path)?;
+        let _ = self.client.clunk(fid);
+        let qid = qid.filter(|qid| qid.path & TMP_QID != 0).ok_or(EPROTO)?;
+        self.tmp.as_ref().ok_or(EIO)?.inodes.iter()
+            .position(|entry| entry.is_some_and(|entry| entry.qid == qid))
+            .map(TmpNode).ok_or(EPROTO)
+    }
+
     fn io(&mut self, node: TmpNode) -> Result<Opened, u32> {
         let entry = self.fids(node)?;
         if let Some(io) = entry.io {
@@ -250,41 +259,36 @@ impl TemporaryPort for ArchiveMount<'_> {
             self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         }
         let root = self.tmp_root()?.anchor;
-        let (anchor, qid) = self.walk_from(root, path)?;
-        let result = (|| {
-            let qid = qid.filter(|qid| qid.path & TMP_QID != 0).ok_or(EPROTO)?;
-            self.tmp.as_ref().ok_or(EIO)?.inodes.iter()
-                .position(|entry| entry.is_some_and(|entry| entry.qid == qid))
-                .map(TmpNode).ok_or(EPROTO)
-        })();
-        let _ = self.client.clunk(anchor);
-        if let Ok(node) = result {
-            self.tmp.as_mut().ok_or(EIO)?.remember(path, node);
-        }
-        result
+        let node = self.walk_tmp(root, path)?;
+        self.tmp.as_mut().ok_or(EIO)?.remember(path, node);
+        Ok(node)
     }
 
-    fn create(
-        &mut self, path: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
+    fn walk_child(&mut self, parent: TmpNode, name: &[u8]) -> Result<TmpNode, u32> {
+        let anchor = self.fids(parent)?.anchor;
+        self.walk_tmp(anchor, name)
+    }
+
+    fn create_at(
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
     ) -> Result<TmpNode, u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let parent = self.fids(parent)?.anchor;
         let slot = self.reserve_tmp(directory, live)?;
-        self.resolve_parent(path, |mount, parent, name| {
-            let io = if directory {
-                mount.client.mkdir(parent, name, access.mode, access.gid)?;
-                None
-            } else {
-                let (fid, _) = mount.walk_from(parent, b"")?;
-                match mount.client.create(fid, name, O_RDWR | O_EXCL, access.mode, access.gid) {
-                    Ok(file) => Some(file),
-                    Err(errno) => {
-                        let _ = mount.client.clunk(fid);
-                        return Err(errno);
-                    }
+        let io = if directory {
+            self.client.mkdir(parent, name, access.mode, access.gid)?;
+            None
+        } else {
+            let (fid, _) = self.walk_from(parent, b"")?;
+            match self.client.create(fid, name, O_RDWR | O_EXCL, access.mode, access.gid) {
+                Ok(file) => Some(file),
+                Err(errno) => {
+                    let _ = self.client.clunk(fid);
+                    return Err(errno);
                 }
-            };
-            mount.publish(slot, parent, name, access, io)
-        })
+            }
+        };
+        self.publish(slot, parent, name, access, io)
     }
 
     fn create_socket(
@@ -321,11 +325,10 @@ impl TemporaryPort for ArchiveMount<'_> {
         })
     }
 
-    fn unlink(&mut self, path: &[u8], directory: bool) -> Result<(), u32> {
+    fn unlink_at(&mut self, parent: TmpNode, name: &[u8], directory: bool) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
-        self.resolve_parent(path, |mount, parent, name| {
-            mount.client.unlink(parent, name, if directory { AT_REMOVEDIR } else { 0 })
-        })
+        let parent = self.fids(parent)?.anchor;
+        self.client.unlink(parent, name, if directory { AT_REMOVEDIR } else { 0 })
     }
 
     fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32> {
@@ -561,7 +564,7 @@ mod tests {
         SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
         let mut frame = [0; 512];
         let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
-        let node = mount.create(b"file", FileAccess::root(0o600), false, &|| 0).unwrap();
+        let node = mount.create_at(TmpNode::ROOT, b"file", FileAccess::root(0o600), false, &|| 0).unwrap();
         let data: [u8; 1003] = core::array::from_fn(|index| index as u8);
         assert_eq!(mount.write(node, 0, &data, false), Ok((data.len(), data.len() as u64)));
 
@@ -634,7 +637,7 @@ mod tests {
     fn names_follow_rename_and_require_live_attributes_on_each_request() {
         let mut frame = [0; 512];
         let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
-        let dir = mount.create(b"old", FileAccess::root(0o755), true, &|| 0).unwrap();
+        let dir = mount.create_at(TmpNode::ROOT, b"old", FileAccess::root(0o755), true, &|| 0).unwrap();
         mount.begin_request();
         assert_eq!(mount.find(b"old"), Ok(dir));
         assert_eq!(mount.stat(dir).unwrap().st_mode & 0o777, 0o755);

@@ -934,7 +934,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let flags = self.pathname.flags;
             let mode = self.pathname.mode;
             let opened = self.descriptors.open(flags, self.files, |files| {
-                let found = self.pathname.take(
+                let found = self.pathname.take_entry(
                     &self.cwd.relative(), self.fs, self.credentials, FinalLink::for_open(flags),
                 )?;
                 self.fs.open(
@@ -948,17 +948,20 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         if op == MKDIR_PATH {
             let mode = self.pathname.mode;
-            let found = self.pathname.take(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Entry)?;
+            let found = self.pathname.take_entry(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Entry)?;
             self.fs.mkdir(found, self.credentials, mode, || {
                 self.files.tmp_pins() | self.process_pins
             })?;
             return Ok(0);
         }
-        if op == RMDIR_PATH && self.pathname.ends_in_dot() {
-            return Err(EINVAL);
+        if matches!(op, UNLINK_PATH | RMDIR_PATH) {
+            if op == RMDIR_PATH && self.pathname.ends_in_dot() {
+                return Err(EINVAL);
+            }
+            let found = self.pathname.take_entry(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Entry)?;
+            return self.fs.remove(found, self.credentials, op == RMDIR_PATH).map(|()| 0);
         }
-        let final_link = if matches!(op, UNLINK_PATH | RMDIR_PATH) { FinalLink::Entry } else { FinalLink::Follow };
-        let found = self.pathname.take(&self.cwd.relative(), self.fs, self.credentials, final_link)?;
+        let found = self.pathname.take(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Follow)?;
         match op {
             EXEC_PATH => self.exec
                 .set_file(found.existing()?, found.path, self.fs, self.credentials).map(|_| 0),
@@ -976,7 +979,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.replace_cwd(cwd);
                 Ok(0)
             }
-            UNLINK_PATH | RMDIR_PATH => self.fs.remove(found, self.credentials, op == RMDIR_PATH).map(|()| 0),
             _ => Err(EINVAL),
         }
     }
@@ -1125,7 +1127,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OPENAT => {
                 pathname::validate_open_flags(first)?;
                 let opened = self.descriptors.open(first, self.files, |files| {
-                    let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::for_open(first))?;
+                    let found = pathname::lookup_entry(self.fs, &base, subject, path, FinalLink::for_open(first))?;
                     self.fs.open(
                         found, self.credentials, first, second,
                         || files.tmp_pins() | self.process_pins,
@@ -1136,7 +1138,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 Ok(opened.fd)
             }
             MKDIRAT => {
-                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
+                let found = pathname::lookup_entry(self.fs, &base, subject, path, FinalLink::Entry)?;
                 self.fs.mkdir(found, self.credentials, first, || {
                     self.files.tmp_pins() | self.process_pins
                 })?;
@@ -1154,7 +1156,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if remove_dir && pathname::ends_in_dot(path) {
                     return Err(EINVAL);
                 }
-                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
+                let found = pathname::lookup_entry(self.fs, &base, subject, path, FinalLink::Entry)?;
                 self.fs.remove(found, self.credentials, remove_dir).map(|()| 0)
             }
             CHMODAT if second & !AT_SYMLINK_NOFOLLOW == 0 => {
