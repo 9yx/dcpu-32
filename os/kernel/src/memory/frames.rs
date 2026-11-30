@@ -13,6 +13,7 @@ pub(super) struct FramePool {
     // reference in the non-present PTE because they have no physical frame.
     mappings: [u8; PAGES],
     leases: [u32; FILE_MAPPING_SLOTS],
+    read_only_leases: u64,
     released_leases: u64,
     first: u32,
     end: u32,
@@ -24,7 +25,7 @@ impl FramePool {
     pub const fn new() -> Self {
         Self {
             used: [0; WORDS], shared: [0; PAGES], mappings: [0; PAGES],
-            leases: [0; FILE_MAPPING_SLOTS], released_leases: 0,
+            leases: [0; FILE_MAPPING_SLOTS], read_only_leases: 0, released_leases: 0,
             first: 0, end: 0, next: 0, available: 0,
         }
     }
@@ -36,6 +37,7 @@ impl FramePool {
         self.shared[..self.end as usize].fill(0);
         self.mappings[..self.end as usize].fill(0);
         self.leases.fill(0);
+        self.read_only_leases = 0;
         self.released_leases = 0;
         self.next = self.first;
         self.available = self.end.saturating_sub(self.first);
@@ -80,6 +82,15 @@ impl FramePool {
         core::mem::take(&mut self.released_leases)
     }
 
+    pub fn mark_read_only_lease(&mut self, lease: u32) {
+        debug_assert!(self.unused_lease(lease));
+        self.read_only_leases |= 1 << (lease - 1);
+    }
+
+    pub fn read_only_lease(&self, lease: u32) -> bool {
+        lease != 0 && self.read_only_leases & (1 << (lease - 1)) != 0
+    }
+
     pub fn retain_lease(&mut self, lease: u32) {
         if lease != 0 {
             self.leases[(lease - 1) as usize] += 1;
@@ -93,6 +104,7 @@ impl FramePool {
         let references = &mut self.leases[(lease - 1) as usize];
         *references -= 1;
         if *references == 0 {
+            self.read_only_leases &= !(1 << (lease - 1));
             self.released_leases |= 1 << (lease - 1);
         }
     }

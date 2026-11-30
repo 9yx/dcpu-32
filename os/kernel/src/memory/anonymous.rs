@@ -1,5 +1,8 @@
 //! Anonymous page mappings owned by the current address space.
-use super::{file_end, publish_code, ForkMemory, FramePool, Ram, EFAULT, EINVAL, ENOMEM, ENTRIES, FILE_END, FRAME, PAGE};
+use super::{
+    file_end, publish_code, ForkMemory, FramePool, Ram, EFAULT, EINVAL, ENOMEM, ENTRIES,
+    FILE_END, FRAME, PAGE,
+};
 use crate::scheduler::VmRequest;
 use core::{ops::Range, ptr};
 use dcpu32_os_abi::vm::*;
@@ -29,7 +32,7 @@ impl ForkMemory {
             UNMAP => tables.unmap(range(request.address, rounded_length(request.length)?)?, &mut self.frames),
             PROTECT => {
                 let flags = protection(request.protection)?;
-                tables.protect(range(request.address, rounded_length(request.length)?)?, flags)
+                tables.protect(range(request.address, rounded_length(request.length)?)?, flags, &self.frames)
             }
             _ => Err(EINVAL),
         }
@@ -205,9 +208,16 @@ impl Tables {
     fn publish_private(&self, request: VmRequest, frames: &mut FramePool) -> Result<u32, u32> {
         let length = rounded_length(request.length)?;
         let copied = request.flags;
-        let lease = request.destination & !FRAME;
+        let shared = request.destination & FILE_MAPPING_SHARED != 0;
+        let lease = request.destination & !(FRAME | FILE_MAPPING_SHARED);
         if copied > length || (lease != 0 && !frames.unused_lease(lease)) {
             return Err(EINVAL);
+        }
+        if shared && lease == 0 {
+            return Err(EINVAL);
+        }
+        if shared && request.protection & PROT_WRITE != 0 {
+            return Err(EACCES);
         }
         let rights = protection(request.protection)?;
         let source = range(request.address, length)?;
@@ -236,6 +246,9 @@ impl Tables {
             return Err(ENOMEM);
         }
         self.allocate_tables(&destination, frames);
+        if shared {
+            frames.mark_read_only_lease(lease);
+        }
 
         // Move in overlap order. Each source is cleared before reuse and no
         // fallible operations remain once a destination is replaced.
@@ -262,6 +275,9 @@ impl Tables {
                 }
                 if lease != 0 {
                     frames.attach_lease(frame, lease);
+                }
+                if shared {
+                    frames.set_shared(frame, true);
                 }
                 frame | rights
             };
@@ -290,9 +306,22 @@ impl Tables {
         Ok(0)
     }
 
-    fn protect(&self, target: Range<u32>, protection: u32) -> Result<u32, u32> {
-        if Self::pages(target.clone()).any(|page| self.mapping(page) == 0) {
-            return Err(ENOMEM);
+    fn protect(&self, target: Range<u32>, protection: u32, frames: &FramePool) -> Result<u32, u32> {
+        for page in Self::pages(target.clone()) {
+            let pte = self.mapping(page);
+            if pte == 0 {
+                return Err(ENOMEM);
+            }
+            if protection & (PROT_WRITE << 1) != 0 {
+                let lease = if file_end(pte) {
+                    pte / PAGE
+                } else {
+                    frames.frame_lease(pte & FRAME)
+                };
+                if frames.read_only_lease(lease) {
+                    return Err(EACCES);
+                }
+            }
         }
         for page in Self::pages(target) {
             let entry = self.entry(page).expect("validated table");
@@ -313,6 +342,60 @@ mod tests {
     use super::*;
     use crate::memory::UserPage;
     use std::vec;
+
+    #[test]
+    fn archive_pages_share_frames_and_reject_write_upgrades() {
+        let mut memory = ForkMemory::new();
+        let limit = 48 * PAGE;
+        let mut words = vec![0u32; limit as usize / 4];
+        let base = words.as_mut_ptr() as usize;
+        memory.configure(8 * PAGE, limit);
+        let root = PAGE;
+        let ram = Ram { base, limit };
+        let tables = Tables { ram: Ram { base, limit }, root };
+        let mapping = VmRequest {
+            root, operation: MAP, address: START, length: 3 * PAGE,
+            protection: PROT_READ | PROT_WRITE, flags: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            destination: 0, address_limit: RLIM_INFINITY,
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, mapping) }, Ok(START));
+        let stage = START + PAGE;
+        let eof = stage + PAGE;
+        let data = tables.mapping(stage) & FRAME;
+        unsafe { ram.word(data).write(17) };
+        let publish = VmRequest {
+            operation: PUBLISH_PRIVATE, address: stage, length: 2 * PAGE, protection: PROT_READ,
+            flags: PAGE, destination: FILE_MAPPING_SHARED | 1, ..mapping
+        };
+        let denied = VmRequest { protection: mapping.protection, ..publish };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, denied) }, Err(EACCES));
+        assert_eq!(unsafe { memory.virtual_memory_in(base, publish) }, Ok(stage));
+        let protect = VmRequest { operation: PROTECT, protection: PROT_NONE, length: PAGE, ..mapping };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, protect) }, Ok(0));
+        let original = tables.mapping(START);
+        let upgrade = VmRequest { operation: PROTECT, ..mapping };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, upgrade) }, Err(EACCES));
+        assert_eq!(tables.mapping(START), original);
+        let upgrade_eof = VmRequest { address: eof, length: PAGE, ..upgrade };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, upgrade_eof) }, Err(EACCES));
+
+        let child = unsafe { memory.clone_in(base, root) }.unwrap();
+        let child_tables = Tables { ram: Ram { base, limit }, root: child };
+        assert_eq!(child_tables.mapping(stage), tables.mapping(stage));
+        assert_eq!(memory.frames.shared_refs(data), 2);
+        let replacement = VmRequest { root: child, address: stage, length: PAGE, ..mapping };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, replacement) }, Ok(stage));
+        assert_ne!(child_tables.mapping(stage) & FRAME, data);
+        assert_eq!(unsafe { ram.word(data).read() }, 17);
+        assert_eq!(memory.frames.shared_refs(data), 1);
+        let solo = VmRequest { address: stage, length: PAGE, ..upgrade };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, solo) }, Err(EACCES));
+        unsafe { memory.release_process_in(base, child) };
+        assert_eq!(memory.take_released_mappings(), 0);
+        unsafe { memory.release_process_in(base, root) };
+        assert_eq!(memory.take_released_mappings(), 1);
+        assert!(!memory.frames.read_only_lease(1));
+    }
 
     #[test]
     fn publishes_private_pages_in_either_overlap_direction() {

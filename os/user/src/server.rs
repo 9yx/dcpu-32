@@ -144,7 +144,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     ) -> Self {
         Self {
             exec_caller,
-            publish_mapping: |_, _, _| Err(ENOSYS),
+            publish_mapping: |_, _, _, _| Err(ENOSYS),
             copy_caller: |_, _| Err(ENOSYS),
             copy_input: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
@@ -297,8 +297,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
-        if request[0] == PUBLISH_FILE_MAPPING {
-            return Some(match self.publish_file_mapping(slot, caller, request[1], request[3] as usize) {
+        if matches!(request[0], PUBLISH_FILE_MAPPING | PUBLISH_SHARED_FILE_MAPPING) {
+            let shared = request[0] == PUBLISH_SHARED_FILE_MAPPING;
+            return Some(match self.publish_file_mapping(slot, caller, request[1], request[3] as usize, shared) {
                 Ok(address) => [0, address, 0, 0],
                 Err(errno) => [errno, 0, 0, 0],
             });

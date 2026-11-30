@@ -277,7 +277,7 @@ unsafe fn mappings() {
     let hint = 0x4040_0000 as *mut u8;
     assert_eq!(mmap(hint, 0, RW, PRIVATE, -1, 0), Err(EINVAL));
     assert_eq!(mmap(hint, 1, PROT_WRITE | PROT_EXEC, PRIVATE, -1, 0), Err(EACCES));
-    assert_eq!(mmap(hint, PAGE, RW, MAP_SHARED, 1, 0), Err(EOPNOTSUPP));
+    assert_eq!(mmap(hint, PAGE, RW, MAP_SHARED, 1, 0), Err(EACCES));
     let base = mmap(ptr::null_mut(), 2 * PAGE + 7, RW, PRIVATE, -1, 0).unwrap();
     assert_eq!(base as u32, START);
     let middle = base.add(PAGE);
@@ -392,6 +392,30 @@ unsafe fn file_mappings() {
     assert_eq!(mapped.add(PAGE).read_volatile(), b'T');
     close(fd).unwrap();
     munmap(mapped, 3 * PAGE).unwrap();
+
+    let fd = open(path, O_RDONLY).unwrap();
+    assert_eq!(mmap(no_hint, PAGE, RW, MAP_SHARED, fd, 0), Err(EACCES));
+    let shared = mmap(no_hint, 3 * PAGE, PROT_READ, MAP_SHARED, fd, file_offset).unwrap();
+    close(fd).unwrap();
+    assert_eq!(shared.read_volatile(), b'B');
+    let eof = shared.add(2 * PAGE);
+    assert_eq!(mprotect(shared, PAGE, RW), Err(EACCES));
+    assert_eq!(mprotect(eof, PAGE, RW), Err(EACCES));
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(shared.add(PAGE + 13).read_volatile(), 0);
+        assert_eq!(mmap(shared, PAGE, RW, PRIVATE | MAP_FIXED, -1, 0), Ok(shared));
+        shared.write_volatile(b'C');
+        mprotect(eof, PAGE, PROT_NONE).unwrap();
+        mprotect(eof, PAGE, PROT_READ).unwrap();
+        assert_eq!(mprotect(eof, PAGE, RW), Err(EACCES));
+        eof.read_volatile();
+        exit(99);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, SIGBUS)));
+    assert_eq!(shared.read_volatile(), b'B');
+    assert_eq!(mprotect(shared, PAGE, RW), Err(EACCES));
+    munmap(shared, 3 * PAGE).unwrap();
 }
 
 const MAPPING_SPARE: &[u8] = b"/tmp/vm-spare";
@@ -415,6 +439,7 @@ unsafe fn mapping_file_lifetime() {
     for exec in [false, true] {
         let fd = open_mode(path, MAPPING_CREATE, 0o600).unwrap();
         assert_eq!(write(fd, b"P"), Ok(1));
+        assert_eq!(mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, fd, 0), Err(EOPNOTSUPP));
         let mapped = mmap(ptr::null_mut(), 2 * PAGE, RW, MAP_PRIVATE, fd, 0).unwrap();
         assert_eq!(mapped.read_volatile(), b'P');
         close(fd).unwrap();

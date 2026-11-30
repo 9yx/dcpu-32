@@ -182,6 +182,10 @@ pub trait ArchivePort {
     fn writable(&self) -> bool {
         false
     }
+    /// True only when this open object's storage has a stable byte image.
+    fn immutable_file(&mut self, _handle: RemoteHandle) -> Result<bool, u32> {
+        Ok(false)
+    }
     fn has_directory_anchor(&self, _handle: RemoteHandle) -> bool {
         false
     }
@@ -1145,6 +1149,16 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
             Node::Remote(stat, _) => Ok(stat),
             Node::Tmp(node) => self.temp().stat(node),
+        }
+    }
+
+    pub(crate) fn immutable_file(&mut self, node: Node) -> Result<bool, u32> {
+        match node {
+            Node::Archive(_) => Ok(true),
+            Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
+                self.mount(false)?.immutable_file(handle)
+            }
+            _ => Ok(false),
         }
     }
 

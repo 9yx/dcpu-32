@@ -599,6 +599,14 @@ impl ArchivePort for ArchiveMount<'_> {
         self.mutable_root
     }
 
+    fn immutable_file(&mut self, handle: RemoteHandle) -> Result<bool, u32> {
+        match self.file_system_stats(RemoteObject::Open(handle)) {
+            Ok(info) => Ok(info.kind == super::USTAR_SUPER_MAGIC),
+            Err(38 | crate::ENOTSUP) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn has_directory_anchor(&self, handle: RemoteHandle) -> bool {
         self.file(handle).is_ok_and(|file| matches!(file.directory, Some(Directory::Anchor(_))))
     }

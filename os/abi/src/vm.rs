@@ -10,10 +10,12 @@ pub const PUBLISH_PRIVATE: u32 = 71;
 /// POSIX service operation for its current caller. A is the caller PID.
 /// B combines the aligned staging address and protection. C is length,
 /// X is the byte count read, and Y combines the aligned destination
-/// (zero to publish in place) and the mapping lease number.
+/// (zero to publish in place), the mapping lease, and FILE_MAPPING_SHARED.
 pub const PUBLISH_FILE_CALLER: u32 = 72;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
+/// A file mapping whose frames are shared at fork and can never be writable.
+pub const FILE_MAPPING_SHARED: u32 = 1 << 8;
 
 #[derive(Clone, Copy)]
 pub struct PreparedMapping {

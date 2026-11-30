@@ -3,11 +3,13 @@ pub use dcpu32_os_abi::vm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ,
     PROT_WRITE,
 };
-use dcpu32_os_abi::vm::{PreparedMapping, FILE_MAPPING_SLOTS, MAP, PROTECT, PUBLISH_FILE_CALLER, UNMAP};
+use dcpu32_os_abi::vm::{
+    PreparedMapping, FILE_MAPPING_SHARED, FILE_MAPPING_SLOTS, MAP, PROTECT, PUBLISH_FILE_CALLER, UNMAP,
+};
 
 use crate::{
     stat::{S_IFMT, S_IFREG},
-    EACCES, EINVAL, ENODEV, ENOMEM, ENOTSUP, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDONLY, O_RDWR,
+    EACCES, EINVAL, ENODEV, ENOMEM, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDONLY, O_RDWR,
 };
 
 pub const MAP_ANON: u32 = MAP_ANONYMOUS;
@@ -51,13 +53,13 @@ unsafe fn map_file(
     {
         return Err(EINVAL);
     }
-    if kind == MAP_SHARED {
-        return Err(ENOTSUP);
-    }
     if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
         return Err(EACCES);
     }
-    if !matches!(crate::fcntl(fd, F_GETFL, 0)? as u32 & O_ACCMODE, O_RDONLY | O_RDWR) {
+    let access = crate::fcntl(fd, F_GETFL, 0)? as u32 & O_ACCMODE;
+    if !matches!(access, O_RDONLY | O_RDWR)
+        || (kind == MAP_SHARED && protection & PROT_WRITE != 0 && access != O_RDWR)
+    {
         return Err(EACCES);
     }
     let info = crate::fstat(fd)?;
@@ -84,7 +86,12 @@ unsafe fn map_file(
             address: staging as u32, length: length as u32, protection, copied: copied as u32,
             destination: if fixed { address as u32 } else { 0 },
         };
-        crate::transport::call_read_buffer(crate::protocol::PUBLISH_FILE_MAPPING, fd as u32, &mapping.to_bytes())
+        let operation = if kind == MAP_SHARED {
+            crate::protocol::PUBLISH_SHARED_FILE_MAPPING
+        } else {
+            crate::protocol::PUBLISH_FILE_MAPPING
+        };
+        crate::transport::call_read_buffer(operation, fd as u32, &mapping.to_bytes())
             .map(|address| address as *mut u8)
     })();
     if result.is_err() {
@@ -95,7 +102,7 @@ unsafe fn map_file(
 }
 
 /// Publish pages in the current client of the POSIX service.
-pub fn publish_caller(caller: u32, mapping: PreparedMapping, lease: u32) -> Result<u32, u32> {
+pub fn publish_caller(caller: u32, mapping: PreparedMapping, lease: u32, shared: bool) -> Result<u32, u32> {
     let mask = PAGE_SIZE - 1;
     if (mapping.address | mapping.destination) & mask != 0
         || mapping.protection & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
@@ -103,8 +110,9 @@ pub fn publish_caller(caller: u32, mapping: PreparedMapping, lease: u32) -> Resu
     {
         return Err(EINVAL);
     }
+    let mode = if shared { FILE_MAPPING_SHARED } else { 0 };
     let reply = crate::transport::invoke(PUBLISH_FILE_CALLER, caller, [
-        mapping.address | mapping.protection, mapping.length, mapping.copied, mapping.destination | lease,
+        mapping.address | mapping.protection, mapping.length, mapping.copied, mapping.destination | lease | mode,
     ]);
     if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
 }

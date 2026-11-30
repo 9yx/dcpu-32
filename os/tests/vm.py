@@ -32,4 +32,4 @@ with tempfile.TemporaryDirectory() as temporary:
             assert result.returncode == 0, result
             assert result.stdout == b"vm ok\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("anonymous and private file mappings passed with page protections, IPC, fork and exec")
+print("anonymous, private file and shared archive mappings passed in each profile and cache mode")
