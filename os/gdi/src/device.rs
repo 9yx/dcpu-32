@@ -73,6 +73,7 @@ impl DeviceRequest<'_> {
 pub(super) enum ContextOutput {
     Memory { default_bits: u32 },
     Display,
+    DisplayView(DcHandle),
     Information,
 }
 
@@ -156,6 +157,21 @@ impl Gdi<'_> {
 
     pub fn create_ic(&mut self, device: DeviceProfile) -> Result<DcHandle, Error> {
         self.internal_create_dc(device, DeviceTarget::Information)
+    }
+
+    /// Give a window fresh drawing state on an already opened display surface.
+    /// The owner DC controls driver activation and outlives its views.
+    pub fn create_display_view(&mut self, display: DcHandle) -> Result<DcHandle, Error> {
+        let context = get(&self.contexts, display.0)?;
+        if context.output != ContextOutput::Display || context.suspended {
+            return Err(Error::InvalidParameter);
+        }
+        self.new_context(
+            context.metrics,
+            context.profile,
+            ContextOutput::DisplayView(display),
+            context.state.bitmap,
+        )
     }
 
     pub fn internal_create_dc(

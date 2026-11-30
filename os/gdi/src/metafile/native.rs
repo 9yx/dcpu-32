@@ -19,8 +19,9 @@ use super::transfers::{BlitRecord, PREFIX_WORDS, TRANSFER};
 use super::{legacy, LegacyPlaybackError, MetafileDevice, MetafileOutput, PathData};
 use crate::font::{LogFont, StockFont};
 use crate::{
-    BackgroundMode, ColorRef, DcHandle, Error, EscapeDriver, FillMode, FontHandle, Gdi, LogBrush,
-    LogPen, MapMode, Object, PenStyle, Point, Rect, RelAbs, Rop2, Rop3, StretchBltMode,
+    BackgroundMode, ColorRef, DcHandle, Error, EscapeDriver, FillMode, FontHandle, Gdi,
+    LogBrush, LogPen, MapMode, Object, PenStyle, Point, Rect, RelAbs, Rop2, Rop3,
+    StretchBltMode,
 };
 
 const MAX_METAFILES: usize = 8;
@@ -170,7 +171,9 @@ impl Command<'_> {
             Self::SetRelAbs(value) => encode(SET_REL_ABS, [value as u32]),
             Self::SetPolyFillMode(value) => encode(SET_POLY_FILL_MODE, [value as u32]),
             Self::SetStretchBltMode(value) => encode(SET_STRETCH_BLT_MODE, [value as u32]),
-            Self::SetTextCharacterExtra(value) => encode(SET_TEXT_CHARACTER_EXTRA, [value as u32]),
+            Self::SetTextCharacterExtra(value) => {
+                encode(SET_TEXT_CHARACTER_EXTRA, [value as u32])
+            }
             Self::SetTextColor(value) => encode(SET_TEXT_COLOR, [value.raw()]),
             Self::SetTextJustification(value, other) => {
                 encode(SET_TEXT_JUSTIFICATION, [value as u32, other])
@@ -348,7 +351,9 @@ impl Command<'_> {
             Self::RestoreDc(level) => gdi.restore_dc(dc, level),
             Self::SetBkMode(mode) => gdi.set_background_mode(dc, mode).map(|_| ()),
             Self::SetPixel(point, color) => gdi.draw_pixel(dc, point, color).map(|_| ()),
-            Self::FloodFill(point, boundary) => gdi.replay_flood_fill(dc, point, boundary, scratch),
+            Self::FloodFill(point, boundary) => {
+                gdi.replay_flood_fill(dc, point, boundary, scratch)
+            }
             Self::SetBkColor(value) => gdi.set_background_color(dc, value).map(|_| ()),
             Self::SetMapMode(value) => gdi.set_map_mode(dc, value).map(|_| ()),
             Self::SetRop2(value) => gdi.set_rop2(dc, value).map(|_| ()),
@@ -370,7 +375,9 @@ impl Command<'_> {
             Self::ScaleWindowExtent(value, other) => {
                 gdi.scale_window_extent(dc, value, other).map(|_| ())
             }
-            Self::OffsetViewportOrigin(value) => gdi.offset_viewport_origin(dc, value).map(|_| ()),
+            Self::OffsetViewportOrigin(value) => {
+                gdi.offset_viewport_origin(dc, value).map(|_| ())
+            }
             Self::ScaleViewportExtent(value, other) => {
                 gdi.scale_viewport_extent(dc, value, other).map(|_| ())
             }
@@ -404,7 +411,10 @@ impl Command<'_> {
     }
 }
 
-fn encode<const N: usize>(opcode: u32, payload: [u32; N]) -> (u32, usize, [u32; PREFIX_WORDS]) {
+fn encode<const N: usize>(
+    opcode: u32,
+    payload: [u32; N],
+) -> (u32, usize, [u32; PREFIX_WORDS]) {
     let mut words = [0; PREFIX_WORDS];
     words[..N].copy_from_slice(&payload);
     (opcode, N, words)
@@ -531,7 +541,9 @@ fn decode(bytes: &[u8]) -> Result<(Option<Command<'_>>, usize), Error> {
         (0, 0) if bytes.is_empty() => return Ok((None, END.len())),
         (MOVE_TO, 2) => Command::MoveTo(Point::new(a as i32, b as i32)),
         (LINE_TO, 2) => Command::LineTo(Point::new(a as i32, b as i32)),
-        (RECTANGLE, 4) => Command::Rectangle(Rect::new(a as i32, b as i32, c as i32, d as i32)),
+        (RECTANGLE, 4) => {
+            Command::Rectangle(Rect::new(a as i32, b as i32, c as i32, d as i32))
+        }
         (SAVE_DC, 0) => Command::SaveDc,
         (RESTORE_DC, 1) => Command::RestoreDc(a as i32),
         (SET_BK_MODE, 1) => Command::SetBkMode(match a {
@@ -540,7 +552,9 @@ fn decode(bytes: &[u8]) -> Result<(Option<Command<'_>>, usize), Error> {
             _ => return Err(Error::InvalidParameter),
         }),
         (SET_PIXEL, 3) => Command::SetPixel(Point::new(a as i32, b as i32), decode_color(c)?),
-        (FLOOD_FILL, 3) => Command::FloodFill(Point::new(a as i32, b as i32), decode_color(c)?),
+        (FLOOD_FILL, 3) => {
+            Command::FloodFill(Point::new(a as i32, b as i32), decode_color(c)?)
+        }
         (SET_BACKGROUND_COLOR, 1) => Command::SetBkColor(decode_color(a)?),
         (SET_MAP_MODE, 1) => Command::SetMapMode(MapMode::from_code(a)?),
         (SET_ROP2, 1) => Command::SetRop2(Rop2::new(a)?),
@@ -561,7 +575,9 @@ fn decode(bytes: &[u8]) -> Result<(Option<Command<'_>>, usize), Error> {
         (SET_WINDOW_EXTENT, 2) => Command::SetWindowExtent(Point::new(a as i32, b as i32)),
         (SET_VIEWPORT_ORIGIN, 2) => Command::SetViewportOrigin(Point::new(a as i32, b as i32)),
         (SET_VIEWPORT_EXTENT, 2) => Command::SetViewportExtent(Point::new(a as i32, b as i32)),
-        (OFFSET_WINDOW_ORIGIN, 2) => Command::OffsetWindowOrigin(Point::new(a as i32, b as i32)),
+        (OFFSET_WINDOW_ORIGIN, 2) => {
+            Command::OffsetWindowOrigin(Point::new(a as i32, b as i32))
+        }
         (SCALE_WINDOW_EXTENT, 4) => Command::ScaleWindowExtent(
             Point::new(a as i32, b as i32),
             Point::new(c as i32, d as i32),
@@ -714,8 +730,31 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
+    /// Append a compound operation while keeping a complete stream on failure.
+    pub(crate) fn record_all<'b>(
+        &mut self,
+        dc: DcHandle,
+        commands: impl IntoIterator<Item = Command<'b>>,
+    ) -> Result<(), Error> {
+        let slot = self.slot(Kind::Recording(dc))?;
+        let used = self.entries[slot].as_ref().unwrap().used;
+        for command in commands {
+            if let Err(error) = self.record(dc, command) {
+                let entry = self.entries[slot].as_mut().unwrap();
+                entry.storage[used - END.len()..used].copy_from_slice(END);
+                entry.used = used;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Append before committing the DC change so capacity errors leave it intact.
-    pub(crate) fn record(&mut self, dc: DcHandle, command: Command<'_>) -> Result<bool, Error> {
+    pub(crate) fn record(
+        &mut self,
+        dc: DcHandle,
+        command: Command<'_>,
+    ) -> Result<bool, Error> {
         let Ok(slot) = self.slot(Kind::Recording(dc)) else {
             return Ok(false);
         };
@@ -883,7 +922,10 @@ impl<'a> Gdi<'a> {
         Ok(self.metafiles.entry(Kind::Bits(bits))?.bytes())
     }
 
-    pub fn set_metafile_bits(&mut self, bits: MetafileBitsHandle) -> Result<MetafileHandle, Error> {
+    pub fn set_metafile_bits(
+        &mut self,
+        bits: MetafileBitsHandle,
+    ) -> Result<MetafileHandle, Error> {
         let slot = self.metafiles.slot(Kind::Bits(bits))?;
         let handle = MetafileHandle(self.metafiles.next_id()?);
         self.metafiles.entries[slot].as_mut().unwrap().kind = Kind::Metafile(handle);
@@ -898,7 +940,11 @@ impl<'a> Gdi<'a> {
     }
 
     /// Replay against an ordinary DC, retaining the source for later playback.
-    pub fn play_metafile(&mut self, dc: DcHandle, handle: MetafileHandle) -> Result<(), Error> {
+    pub fn play_metafile(
+        &mut self,
+        dc: DcHandle,
+        handle: MetafileHandle,
+    ) -> Result<(), Error> {
         self.play_metafile_with_scratch(dc, handle, &mut [])
     }
 
@@ -1038,8 +1084,8 @@ mod tests {
 
         let mut native = [0; 96];
         let mut oem = [
-            1, 0, 5, 0, 0, 0, 16, 0, 0, 0, 6, 0, 0, 0, 6, 0, 0x1f, 4, 0xff, 0xff, 0xff, 0, 0, 0, 0,
-            0, 6, 0, 0x1f, 4, 0xff, 0xff, 0xff, 0, 0, 0, 1, 0, 2, 0, 0, 0,
+            1, 0, 5, 0, 0, 0, 16, 0, 0, 0, 6, 0, 0, 0, 6, 0, 0x1f, 4, 0xff, 0xff, 0xff, 0, 0,
+            0, 0, 0, 6, 0, 0x1f, 4, 0xff, 0xff, 0xff, 0, 0, 0, 1, 0, 2, 0, 0, 0,
         ];
         let mut pixels = [0; 2];
         let mut gdi = Gdi::new();
@@ -1065,9 +1111,10 @@ mod tests {
         for handle in [native, oem] {
             CALLS.store(0, Ordering::Relaxed);
             gdi.set_bitmap_pixels(bitmap, &[0, 0]).unwrap();
-            let result = gdi.play_metafile_with_driver(dc, handle, &mut [], &mut |_, _, _, _| {
-                panic!("pixel records must not invoke device control")
-            });
+            let result =
+                gdi.play_metafile_with_driver(dc, handle, &mut [], &mut |_, _, _, _| {
+                    panic!("pixel records must not invoke device control")
+                });
             assert_eq!(result, Err(Error::Aborted));
             assert_eq!(CALLS.load(Ordering::Relaxed), 2);
             assert_eq!(
@@ -1133,7 +1180,8 @@ mod tests {
             (5, &[1, 0]),
             (1, &[]),
         ];
-        let native_calls: &[(u32, &[u8])] = &[(0x8100_0023, b"XYZ"), (5, &[1, 0, 0, 0]), (1, &[])];
+        let native_calls: &[(u32, &[u8])] =
+            &[(0x8100_0023, b"XYZ"), (5, &[1, 0, 0, 0]), (1, &[])];
         for (file, expected) in [(native, native_calls), (oem, oem_calls)] {
             assert_eq!(
                 gdi.play_metafile_with_driver(dc, file, &mut [], &mut |_, _, _, _| Err(

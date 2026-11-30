@@ -179,7 +179,7 @@ impl BitmapInfo {
         RasterColors::for_format(self.planes, self.bits_per_pixel)
     }
 
-    fn validate_packed(self) -> Result<(), Error> {
+    pub(crate) fn validate_packed(self) -> Result<(), Error> {
         let meaningful_bits = u64::from(self.width) * u64::from(self.bits_per_pixel);
         if self.bitmap_type != 0
             || self.width == 0
@@ -237,7 +237,9 @@ impl<'a> Gdi<'a> {
                     alignment: Brush::UNREALIZED,
                 }
             }
-            BrushStyle::Pattern => self.realize_pattern(BitmapHandle::from_raw(brush.hatch))?,
+            BrushStyle::Pattern => {
+                self.realize_pattern(BitmapHandle::from_raw(brush.hatch))?
+            }
         };
         let logical = if brush.style == BrushStyle::Pattern {
             LogBrush {
@@ -352,7 +354,11 @@ impl<'a> Gdi<'a> {
         }
     }
 
-    pub fn get_bitmap_bits(&self, bitmap: BitmapHandle, bytes: &mut [u8]) -> Result<u32, Error> {
+    pub fn get_bitmap_bits(
+        &self,
+        bitmap: BitmapHandle,
+        bytes: &mut [u8],
+    ) -> Result<u32, Error> {
         let info = self.bitmap_info(bitmap)?;
         let count = transfer_count(info, bytes.len())?;
         if bitmap == BitmapHandle::STOCK_MONOCHROME {
@@ -371,7 +377,11 @@ impl<'a> Gdi<'a> {
         Ok(count)
     }
 
-    pub fn set_bitmap_bits(&mut self, bitmap: BitmapHandle, bytes: &[u8]) -> Result<u32, Error> {
+    pub fn set_bitmap_bits(
+        &mut self,
+        bitmap: BitmapHandle,
+        bytes: &[u8],
+    ) -> Result<u32, Error> {
         let info = self.bitmap_info(bitmap)?;
         let count = transfer_count(info, bytes.len())?;
         if bitmap == BitmapHandle::STOCK_MONOCHROME {
@@ -730,8 +740,8 @@ mod tests {
         // The OEM GetBitmapBits probe returned these lengths for width 5 and
         // height 2, and copied every byte, including the nonzero padding.
         let initial = [
-            0xa5, 0x5b, 0xc8, 0xf1, 0x37, 0xd9, 0x8d, 0x72, 0x15, 0x53, 0xb2, 0x8b, 0xef, 0xcc,
-            0x76, 0x65,
+            0xa5, 0x5b, 0xc8, 0xf1, 0x37, 0xd9, 0x8d, 0x72, 0x15, 0x53, 0xb2, 0x8b, 0xef,
+            0xcc, 0x76, 0x65,
         ];
         let mut buffers = [[0; 16]; 5];
         let mut oversized = [0x80; 24];
@@ -879,8 +889,8 @@ mod tests {
         assert_eq!(
             packed,
             [
-                0, 0xff, 0x5a, 0xa5, 0, 0x7f, 0x5a, 0xa5, 1, 0xff, 0x5a, 0xa5, 0, 0x7f, 0x5a, 0xa5,
-                0, 0x7f, 0x5a, 0xa5, 0xc0, 0x7f, 0x5a, 0xa5,
+                0, 0xff, 0x5a, 0xa5, 0, 0x7f, 0x5a, 0xa5, 1, 0xff, 0x5a, 0xa5, 0, 0x7f, 0x5a,
+                0xa5, 0, 0x7f, 0x5a, 0xa5, 0xc0, 0x7f, 0x5a, 0xa5,
             ]
         );
         gdi.delete_dc(source).unwrap();
@@ -1169,7 +1179,10 @@ mod tests {
                     info,
                     ObjectInfo::Pen(LogPen {
                         style: PenStyle::from_code(u32::from(word(0))).unwrap(),
-                        width: Point::new(i32::from(word(2) as i16), i32::from(word(4) as i16)),
+                        width: Point::new(
+                            i32::from(word(2) as i16),
+                            i32::from(word(4) as i16)
+                        ),
                         color: ColorRef::from_raw(u32::from_le_bytes(
                             bytes[6..].try_into().unwrap()
                         )),
@@ -1191,7 +1204,9 @@ mod tests {
                         2 => BrushStyle::Hatched,
                         style => panic!("unexpected OEM brush style {style}"),
                     },
-                    color: ColorRef::from_raw(u32::from_le_bytes(bytes[2..6].try_into().unwrap())),
+                    color: ColorRef::from_raw(u32::from_le_bytes(
+                        bytes[2..6].try_into().unwrap(),
+                    )),
                     hatch: u32::from(u16::from_le_bytes([bytes[6], bytes[7]])),
                 };
                 assert_eq!(info, ObjectInfo::Brush(brush));

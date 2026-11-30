@@ -214,11 +214,60 @@ impl Gdi<'_> {
         Ok(core::mem::replace(&mut context.device_origin, origin))
     }
 
-    pub(crate) fn drawing_mapping(&self, dc: DcHandle) -> Result<Mapping, Error> {
+    /// Configure a display view for a window's surface coordinates and
+    /// compositor clip. On a class DC handover, reset the application clip
+    /// and the window side of its mapping, preserving the viewport.
+    pub fn bind_display_view(
+        &mut self,
+        dc: DcHandle,
+        origin: Point,
+        visible: &Region,
+        reset_window: bool,
+    ) -> Result<(), Error> {
         let context = get(&self.contexts, dc.0)?;
-        if context.output == super::ContextOutput::Information || context.suspended {
+        if !matches!(context.output, super::ContextOutput::DisplayView(_)) {
             return Err(Error::InvalidParameter);
         }
+        let mapping = context.state.mapping;
+        let mapping = if reset_window {
+            let default = Mapping::TEXT.with_mode(context.state.map_mode, context.metrics)?;
+            mapping
+                .with_window_origin(default.window_origin())
+                .with_extents(default.window_extent(), mapping.viewport_extent())?
+        } else {
+            mapping
+        };
+        let clip = if reset_window {
+            None
+        } else {
+            context.state.clip.as_ref()
+        };
+        self.clip_with(dc, clip, Some(visible), origin)?;
+        let context = get_mut(&mut self.contexts, dc.0)?;
+        context.state.mapping = mapping;
+        if reset_window {
+            context.state.clip = None;
+        }
+        context.device_origin = origin;
+        context.visible.explicit = true;
+        context.visible.area = *visible;
+        Ok(())
+    }
+
+    /// Retain a view's drawing attributes while disabling its drawing area.
+    pub fn detach_display_view(&mut self, dc: DcHandle) -> Result<(), Error> {
+        let context = get_mut(&mut self.contexts, dc.0)?;
+        if !matches!(context.output, super::ContextOutput::DisplayView(_)) {
+            return Err(Error::InvalidParameter);
+        }
+        context.visible.explicit = true;
+        context.visible.area = Region::EMPTY;
+        Ok(())
+    }
+
+    pub(crate) fn drawing_mapping(&self, dc: DcHandle) -> Result<Mapping, Error> {
+        let context = get(&self.contexts, dc.0)?;
+        self.check_drawable(context)?;
         Ok(context
             .state
             .mapping
@@ -227,9 +276,7 @@ impl Gdi<'_> {
 
     pub(crate) fn drawing_state(&self, dc: DcHandle) -> Result<State, Error> {
         let context = get(&self.contexts, dc.0)?;
-        if context.output == super::ContextOutput::Information || context.suspended {
-            return Err(Error::InvalidParameter);
-        }
+        self.check_drawable(context)?;
         let mut state = context.state;
         state.raster_colors = self.raster_profile(context)?;
         state.hercules_brush = context.profile == crate::DeviceProfile::Hercules;

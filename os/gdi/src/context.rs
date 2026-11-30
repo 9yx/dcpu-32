@@ -2,14 +2,15 @@ use crate::environment::EnvironmentStore;
 use crate::font::catalog::{FontCatalog, Realization};
 use crate::font::StockFont;
 use crate::metafile::{
-    Command as MetafileCommand, PatternData, RegionData, RegionRecord, Store as MetafileStore,
+    Command as MetafileCommand, RecordedBrush, RegionData, RegionRecord,
+    Store as MetafileStore,
 };
 use crate::objects::{BitmapInfo, BrushStyle, LogBrush, LogPen, PenStyle};
 use crate::surface::{DrawPixels, Planar, RasterColors, ReadPixels};
 use crate::text::{FontObject, Justification};
 use crate::{
-    mul_div, ColorRef, CombineMode, DeviceMetrics, Error, MapMode, Mapping, Point, Rect, Region,
-    RegionKind, Rop2,
+    mul_div, ColorRef, CombineMode, DeviceMetrics, Error, MapMode, Mapping, Point, Rect,
+    Region, RegionKind, Rop2,
 };
 
 #[path = "visible.rs"]
@@ -237,7 +238,8 @@ impl Brush {
                 let x = point.x.wrapping_sub(origin.x);
                 let y = point.y.wrapping_sub(origin.y);
                 let marked = if state.hercules_brush {
-                    CDMAGDA_HATCH_ROWS[*hatch as usize][(y & 7) as usize] & (0x80 >> (x & 7)) == 0
+                    CDMAGDA_HATCH_ROWS[*hatch as usize][(y & 7) as usize] & (0x80 >> (x & 7))
+                        == 0
                 } else {
                     match hatch {
                         Hatch::Horizontal => y & 7 == 0,
@@ -285,9 +287,11 @@ impl Brush {
         }
     }
 
-    fn alignment(&mut self) -> Option<&mut [Option<Point>; 3]> {
+    pub(crate) fn alignment(&mut self) -> Option<&mut [Option<Point>; 3]> {
         match self {
-            Self::Hatched { alignment, .. } | Self::Pattern { alignment, .. } => Some(alignment),
+            Self::Hatched { alignment, .. } | Self::Pattern { alignment, .. } => {
+                Some(alignment)
+            }
             Self::Null | Self::Solid(_) => None,
         }
     }
@@ -607,7 +611,10 @@ impl<'a> Gdi<'a> {
         Ok(&storage[..bitmap.size.pixel_count()])
     }
 
-    pub(crate) fn bitmap_pixels_mut(&mut self, bitmap: BitmapHandle) -> Result<&mut [u32], Error> {
+    pub(crate) fn bitmap_pixels_mut(
+        &mut self,
+        bitmap: BitmapHandle,
+    ) -> Result<&mut [u32], Error> {
         let bitmap = get_mut(&mut self.bitmaps, bitmap.0)?;
         let storage = bitmap.storage.pixels_mut()?;
         Ok(&mut storage[..bitmap.size.pixel_count()])
@@ -633,7 +640,10 @@ impl<'a> Gdi<'a> {
         ))
     }
 
-    pub(crate) fn bitmap_storage(&self, bitmap: BitmapHandle) -> Result<&BitmapStorage<'a>, Error> {
+    pub(crate) fn bitmap_storage(
+        &self,
+        bitmap: BitmapHandle,
+    ) -> Result<&BitmapStorage<'a>, Error> {
         Ok(&get(&self.bitmaps, bitmap.0)?.storage)
     }
 
@@ -652,7 +662,11 @@ impl<'a> Gdi<'a> {
         Ok((info.width, info.height))
     }
 
-    pub fn set_bitmap_pixels(&mut self, bitmap: BitmapHandle, colors: &[u32]) -> Result<(), Error> {
+    pub fn set_bitmap_pixels(
+        &mut self,
+        bitmap: BitmapHandle,
+        colors: &[u32],
+    ) -> Result<(), Error> {
         let info = self.bitmap_info(bitmap)?;
         let profile = if self.contexts.iter().flatten().any(|context| {
             context.value.profile == DeviceProfile::Hercules
@@ -687,7 +701,10 @@ impl<'a> Gdi<'a> {
     }
 
     /// Delete a packed bitmap and return its complete buffer to the caller.
-    pub fn delete_packed_bitmap(&mut self, bitmap: BitmapHandle) -> Result<&'a mut [u8], Error> {
+    pub fn delete_packed_bitmap(
+        &mut self,
+        bitmap: BitmapHandle,
+    ) -> Result<&'a mut [u8], Error> {
         if !matches!(self.bitmap_storage(bitmap)?, BitmapStorage::Packed(_)) {
             return Err(Error::InvalidParameter);
         }
@@ -737,7 +754,10 @@ impl<'a> Gdi<'a> {
         self.create_brush_indirect(LogBrush::hatched(hatch, color))
     }
 
-    pub fn create_pattern_brush(&mut self, bitmap: BitmapHandle) -> Result<BrushHandle, Error> {
+    pub fn create_pattern_brush(
+        &mut self,
+        bitmap: BitmapHandle,
+    ) -> Result<BrushHandle, Error> {
         self.create_brush_indirect(LogBrush::pattern(bitmap))
     }
 
@@ -796,7 +816,10 @@ impl<'a> Gdi<'a> {
         let stock = match object {
             Object::Pen(pen) => matches!(
                 pen,
-                PenHandle::WHITE | PenHandle::BLACK | PenHandle::NULL | PenHandle::OEM_SPARE_NULL
+                PenHandle::WHITE
+                    | PenHandle::BLACK
+                    | PenHandle::NULL
+                    | PenHandle::OEM_SPARE_NULL
             ),
             Object::Brush(brush) => Self::stock_brush(brush).is_some(),
             Object::Font(font) => font.stock().is_some(),
@@ -825,7 +848,9 @@ impl<'a> Gdi<'a> {
             }
             Object::Font(font) => {
                 let index = find(&self.fonts, font.0)?;
-                if let FontObject::Logical { pins, .. } = self.fonts[index].take().unwrap().value {
+                if let FontObject::Logical { pins, .. } =
+                    self.fonts[index].take().unwrap().value
+                {
                     self.font_catalog.release(pins);
                 }
             }
@@ -887,7 +912,8 @@ impl<'a> Gdi<'a> {
     }
 
     fn check_context_capacity(&self) -> Result<(), Error> {
-        if self.next_handle >= STOCK_FONT_BASE - 1 || self.contexts.iter().all(Option::is_some) {
+        if self.next_handle >= STOCK_FONT_BASE - 1 || self.contexts.iter().all(Option::is_some)
+        {
             return Err(Error::Capacity);
         }
         Ok(())
@@ -896,7 +922,13 @@ impl<'a> Gdi<'a> {
     pub fn delete_dc(&mut self, dc: DcHandle) -> Result<(), Error> {
         let index = self.context_index(dc)?;
         self.metafiles.reject_recording(dc)?;
-        if self.contexts[index].as_ref().unwrap().value.lock_depth != 0 {
+        if self.contexts[index].as_ref().unwrap().value.lock_depth != 0
+            || self
+                .contexts
+                .iter()
+                .flatten()
+                .any(|entry| entry.value.output == ContextOutput::DisplayView(dc))
+        {
             return Err(Error::InUse);
         }
         self.contexts[index] = None;
@@ -940,7 +972,8 @@ impl<'a> Gdi<'a> {
             .flatten()
             .find(|item| item.dc == dc && item.level == level)
             .ok_or(Error::InvalidParameter)?;
-        let bounds = default_visible_bounds(&self.bitmaps, context.output, saved.state.bitmap)?;
+        let bounds =
+            default_visible_bounds(&self.bitmaps, context.output, saved.state.bitmap)?;
         let relative = level - context.save_level - 1;
         self.metafiles
             .record(dc, MetafileCommand::RestoreDc(relative))?;
@@ -962,7 +995,11 @@ impl<'a> Gdi<'a> {
         }
     }
 
-    pub fn select_object(&mut self, dc: DcHandle, object: Object) -> Result<Option<Object>, Error> {
+    pub fn select_object(
+        &mut self,
+        dc: DcHandle,
+        object: Object,
+    ) -> Result<Option<Object>, Error> {
         Ok(match object {
             Object::Bitmap(bitmap) => Some(Object::Bitmap(
                 self.select_bitmap(dc, bitmap)?
@@ -987,7 +1024,10 @@ impl<'a> Gdi<'a> {
         )
     }
 
-    pub fn select_default_bitmap(&mut self, dc: DcHandle) -> Result<Option<BitmapHandle>, Error> {
+    pub fn select_default_bitmap(
+        &mut self,
+        dc: DcHandle,
+    ) -> Result<Option<BitmapHandle>, Error> {
         self.select_bitmap_or_default(dc, None)
     }
 
@@ -1050,21 +1090,16 @@ impl<'a> Gdi<'a> {
         ))
     }
 
-    pub fn select_brush(&mut self, dc: DcHandle, brush: BrushHandle) -> Result<BrushHandle, Error> {
+    pub fn select_brush(
+        &mut self,
+        dc: DcHandle,
+        brush: BrushHandle,
+    ) -> Result<BrushHandle, Error> {
         let context = get(&self.contexts, dc.0)?;
         if self.metafiles.is_recording(dc) {
             let definition = self.log_brush(brush)?;
             let paint = self.brush(brush)?;
-            let command = match &paint {
-                Brush::Pattern {
-                    pixels, monochrome, ..
-                } => MetafileCommand::SelectPattern(
-                    brush.raw(),
-                    *monochrome,
-                    PatternData::Pixels(pixels),
-                ),
-                _ => MetafileCommand::SelectBrush(brush.raw(), definition),
-            };
+            let command = RecordedBrush::snapshot(brush, definition, &paint).selection();
             self.metafiles.record(dc, command)?;
             return Ok(core::mem::replace(
                 &mut self.state_mut_for_metafile(dc)?.brush,
@@ -1129,9 +1164,9 @@ impl<'a> Gdi<'a> {
             match self.fonts[index].as_ref().unwrap().value {
                 FontObject::Physical(_) => None,
                 FontObject::Logical { request, pins } => {
-                    let chosen = self
-                        .font_catalog
-                        .choose(&request, pins, state.mapping, device)?;
+                    let chosen =
+                        self.font_catalog
+                            .choose(&request, pins, state.mapping, device)?;
                     let bit = chosen.face.resource_bit();
                     if pins & bit == 0 {
                         self.font_catalog.pin(chosen.face);
@@ -1196,7 +1231,11 @@ impl<'a> Gdi<'a> {
         Ok(result.kind())
     }
 
-    pub fn offset_rgn(&mut self, region: RegionHandle, delta: Point) -> Result<RegionKind, Error> {
+    pub fn offset_rgn(
+        &mut self,
+        region: RegionHandle,
+        delta: Point,
+    ) -> Result<RegionKind, Error> {
         let result = self.region(region)?.offset(delta)?;
         self.replace_region(region, result)?;
         Ok(result.kind())
@@ -1226,12 +1265,17 @@ impl<'a> Gdi<'a> {
         clip: Option<&Region>,
     ) -> Result<RegionKind, Error> {
         let context = get(&self.contexts, dc.0)?;
-        let visible = self.clip_with(dc, clip, context.visible.clip(), context.device_origin)?;
+        let visible =
+            self.clip_with(dc, clip, context.visible.clip(), context.device_origin)?;
         self.state_mut(dc)?.clip = clip.copied();
         Ok(visible.kind())
     }
 
-    pub fn exclude_clip_rect(&mut self, dc: DcHandle, rect: Rect) -> Result<RegionKind, Error> {
+    pub fn exclude_clip_rect(
+        &mut self,
+        dc: DcHandle,
+        rect: Rect,
+    ) -> Result<RegionKind, Error> {
         if self
             .metafiles
             .record(dc, MetafileCommand::ExcludeClipRect(rect))?
@@ -1241,7 +1285,11 @@ impl<'a> Gdi<'a> {
         self.change_clip_rect(dc, rect, CombineMode::Diff)
     }
 
-    pub fn intersect_clip_rect(&mut self, dc: DcHandle, rect: Rect) -> Result<RegionKind, Error> {
+    pub fn intersect_clip_rect(
+        &mut self,
+        dc: DcHandle,
+        rect: Rect,
+    ) -> Result<RegionKind, Error> {
         if self
             .metafiles
             .record(dc, MetafileCommand::IntersectClipRect(rect))?
@@ -1285,7 +1333,11 @@ impl<'a> Gdi<'a> {
         Ok(kind)
     }
 
-    pub fn offset_clip_rgn(&mut self, dc: DcHandle, delta: Point) -> Result<RegionKind, Error> {
+    pub fn offset_clip_rgn(
+        &mut self,
+        dc: DcHandle,
+        delta: Point,
+    ) -> Result<RegionKind, Error> {
         if self
             .metafiles
             .record(dc, MetafileCommand::OffsetClipRegion(delta))?
@@ -1408,11 +1460,19 @@ impl<'a> Gdi<'a> {
         Ok(old)
     }
 
-    pub fn offset_window_origin(&mut self, dc: DcHandle, delta: Point) -> Result<Point, Error> {
+    pub fn offset_window_origin(
+        &mut self,
+        dc: DcHandle,
+        delta: Point,
+    ) -> Result<Point, Error> {
         self.offset_org(dc, CoordinateSpace::Window, delta)
     }
 
-    pub fn set_viewport_origin(&mut self, dc: DcHandle, origin: Point) -> Result<Point, Error> {
+    pub fn set_viewport_origin(
+        &mut self,
+        dc: DcHandle,
+        origin: Point,
+    ) -> Result<Point, Error> {
         self.metafiles
             .record(dc, MetafileCommand::SetViewportOrigin(origin))?;
         let mapping = &mut self.state_mut_for_metafile(dc)?.mapping;
@@ -1421,7 +1481,11 @@ impl<'a> Gdi<'a> {
         Ok(old)
     }
 
-    pub fn offset_viewport_origin(&mut self, dc: DcHandle, delta: Point) -> Result<Point, Error> {
+    pub fn offset_viewport_origin(
+        &mut self,
+        dc: DcHandle,
+        delta: Point,
+    ) -> Result<Point, Error> {
         self.offset_org(dc, CoordinateSpace::Viewport, delta)
     }
 
@@ -1429,7 +1493,11 @@ impl<'a> Gdi<'a> {
         self.set_win_view_ext(dc, CoordinateSpace::Window, extent)
     }
 
-    pub fn set_viewport_extent(&mut self, dc: DcHandle, extent: Point) -> Result<Point, Error> {
+    pub fn set_viewport_extent(
+        &mut self,
+        dc: DcHandle,
+        extent: Point,
+    ) -> Result<Point, Error> {
         self.set_win_view_ext(dc, CoordinateSpace::Viewport, extent)
     }
 
@@ -1527,7 +1595,11 @@ impl<'a> Gdi<'a> {
     pub fn poly_fill_mode(&self, dc: DcHandle) -> Result<FillMode, Error> {
         Ok(self.state(dc)?.fill_mode)
     }
-    pub fn set_poly_fill_mode(&mut self, dc: DcHandle, mode: FillMode) -> Result<FillMode, Error> {
+    pub fn set_poly_fill_mode(
+        &mut self,
+        dc: DcHandle,
+        mode: FillMode,
+    ) -> Result<FillMode, Error> {
         self.metafiles
             .record(dc, MetafileCommand::SetPolyFillMode(mode))?;
         Ok(core::mem::replace(
@@ -1562,7 +1634,11 @@ impl<'a> Gdi<'a> {
     pub fn text_color(&self, dc: DcHandle) -> Result<ColorRef, Error> {
         Ok(self.state(dc)?.text)
     }
-    pub fn set_text_color(&mut self, dc: DcHandle, color: ColorRef) -> Result<ColorRef, Error> {
+    pub fn set_text_color(
+        &mut self,
+        dc: DcHandle,
+        color: ColorRef,
+    ) -> Result<ColorRef, Error> {
         self.metafiles
             .record(dc, MetafileCommand::SetTextColor(color))?;
         Ok(core::mem::replace(
@@ -1638,26 +1714,53 @@ impl<'a> Gdi<'a> {
         self.metafiles.reject_recording(dc)?;
         self.state_mut_for_metafile(dc)
     }
-    pub(crate) fn state_mut_for_metafile(&mut self, dc: DcHandle) -> Result<&mut State, Error> {
+    pub(crate) fn state_mut_for_metafile(
+        &mut self,
+        dc: DcHandle,
+    ) -> Result<&mut State, Error> {
         Ok(&mut get_mut(&mut self.contexts, dc.0)?.state)
     }
     fn context_index(&self, dc: DcHandle) -> Result<usize, Error> {
         find(&self.contexts, dc.0)
     }
 
+    /// Resolve a DC handle received through an application message.
+    pub fn dc_from_raw(&self, raw: u32) -> Result<DcHandle, Error> {
+        let dc = DcHandle(raw);
+        self.context_index(dc)?;
+        Ok(dc)
+    }
+
+    /// Resolve a brush handle returned through an application message.
+    pub fn brush_from_raw(&self, raw: u32) -> Result<BrushHandle, Error> {
+        let brush = BrushHandle(raw);
+        self.log_brush(brush)?;
+        Ok(brush)
+    }
+
     pub(crate) fn target(&self, dc: DcHandle) -> Result<Target, Error> {
         let index = self.context_index(dc)?;
         self.metafiles.reject_recording(dc)?;
         let context = &self.contexts[index].as_ref().unwrap().value;
-        if context.output == ContextOutput::Information || context.suspended {
-            return Err(Error::InvalidParameter);
-        }
+        self.check_drawable(context)?;
         context
             .state
             .bitmap
             .map_or(Ok(Target::DefaultPixel(index)), |bitmap| {
                 find(&self.bitmaps, bitmap.0).map(Target::Bitmap)
             })
+    }
+
+    fn check_drawable(&self, context: &Context) -> Result<(), Error> {
+        let owner = match context.output {
+            ContextOutput::Information => return Err(Error::InvalidParameter),
+            ContextOutput::DisplayView(display) => get(&self.contexts, display.0)?,
+            _ => context,
+        };
+        if owner.suspended {
+            return Err(Error::InvalidParameter);
+        }
+        Ok(())
     }
 
     pub(crate) fn size(&self, target: Target) -> Size {
@@ -1685,7 +1788,10 @@ impl<'a> Gdi<'a> {
         target_pixels_mut(&mut self.bitmaps, &mut self.contexts, target)
     }
 
-    pub(crate) fn pixels_for_text(&mut self, target: Target) -> (&FontCatalog<'a>, DrawPixels<'_>) {
+    pub(crate) fn pixels_for_text(
+        &mut self,
+        target: Target,
+    ) -> (&FontCatalog<'a>, DrawPixels<'_>) {
         (
             &self.font_catalog,
             target_pixels_mut(&mut self.bitmaps, &mut self.contexts, target),

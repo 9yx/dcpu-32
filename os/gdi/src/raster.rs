@@ -1,9 +1,11 @@
-use crate::context::{Brush, Size, State, Target};
-use crate::metafile::{BlitBitmap, BlitRecord, Command as MetafileCommand, PathData};
-use crate::surface::{DrawPixels, RasterColors};
+use crate::context::{BitmapStorage, Brush, Size, State, Target};
+use crate::metafile::{
+    BlitBitmap, BlitRecord, Command as MetafileCommand, PathData, RecordedBrush,
+};
+use crate::surface::{DrawPixels, Planar, RasterColors, ReadPixels};
 use crate::{
-    BackgroundMode, ColorRef, DcHandle, Error, Gdi, LogPen, PenStyle, Point, Rect, Rop3,
-    StretchBltMode,
+    BackgroundMode, BitmapHandle, BitmapInfo, BrushHandle, ColorRef, DcHandle, Error, Gdi,
+    LogPen, Mapping, PenStyle, Point, Rect, Rop3, StretchBltMode,
 };
 use core::ops::Range;
 
@@ -42,7 +44,7 @@ impl BlitSource<'_> {
     }
 }
 
-impl Gdi<'_> {
+impl<'a> Gdi<'a> {
     pub fn get_pixel(&self, dc: DcHandle, point: Point) -> Result<ColorRef, Error> {
         let state = self.drawing_state(dc)?;
         let device = state.mapping.logical_to_device(point)?;
@@ -254,7 +256,8 @@ impl Gdi<'_> {
                         None
                     }
                 } else {
-                    match rectangle_step(device, point).filter(|_| pen.style != PenStyle::Null) {
+                    match rectangle_step(device, point).filter(|_| pen.style != PenStyle::Null)
+                    {
                         Some(phase) => pen.raster_ink(phase, &state),
                         None => brush.pixel(point, &state),
                     }
@@ -318,6 +321,98 @@ impl Gdi<'_> {
             return Ok(());
         }
         self.blit(dc, rect, None, None, rop, &mut [])
+    }
+
+    /// Copy an explicit brush into logical rectangles without changing the DC selection.
+    pub fn pat_copy_rects(
+        &mut self,
+        dc: DcHandle,
+        rects: &[Rect],
+        brush: BrushHandle,
+    ) -> Result<(), Error> {
+        let mut rects = rects
+            .iter()
+            .copied()
+            .filter(|rect| !rect.is_empty())
+            .peekable();
+        if self.metafiles.is_recording(dc) {
+            let previous = self.state(dc)?.brush;
+            let paint = self.brush(brush)?;
+            let before = self.brush(previous)?;
+            let selected = RecordedBrush::snapshot(brush, self.log_brush(brush)?, &paint);
+            let restored =
+                RecordedBrush::snapshot(previous, self.log_brush(previous)?, &before);
+            if rects.peek().is_none() {
+                return Ok(());
+            }
+            let commands = core::iter::once(selected.selection())
+                .chain(rects.map(|rect| MetafileCommand::PatBlt(rect, Rop3::PATCOPY)))
+                .chain(core::iter::once(restored.selection()));
+            return self.metafiles.record_all(dc, commands);
+        }
+
+        let state = self.drawing_state(dc)?;
+        for rect in rects.clone() {
+            state.mapping.map_rect(rect)?;
+        }
+        self.realize_brush(dc, brush, state.background)?;
+        let brush = self.brush(brush)?;
+        for rect in rects {
+            self.blit_with_state(dc, rect, None, Some(brush), Rop3::PATCOPY, &mut [], &state)?;
+        }
+        Ok(())
+    }
+
+    /// Fill a rectangle on a drawable DC without allocating or selecting a brush.
+    pub fn fill_solid_rect(
+        &mut self,
+        dc: DcHandle,
+        rect: Rect,
+        color: ColorRef,
+    ) -> Result<(), Error> {
+        let state = self.drawing_state(dc)?;
+        let target = self.target(dc)?;
+        let size = self.size(target);
+        let draw = state
+            .mapping
+            .map_rect(rect)?
+            .normalized()
+            .intersection(clipped_bounds(size, &state));
+        let color = state.render_color(color).raw();
+        let mut pixels = self.pixels_mut(target);
+        for y in draw.top..draw.bottom {
+            for x in draw.left..draw.right {
+                let point = Point::new(x, y);
+                if state.visible(point) {
+                    pixels.write(size.unchecked_index(point), color);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Erase a client rectangle in device units using a brush aligned to
+    /// the window origin. Preserve the DC attributes and brush realization.
+    pub fn erase_client_background(
+        &mut self,
+        dc: DcHandle,
+        rect: Rect,
+        brush: BrushHandle,
+    ) -> Result<bool, Error> {
+        let mut brush = self.brush(brush)?;
+        if matches!(brush, Brush::Null) {
+            return Ok(false);
+        }
+        if let Some(alignment) = brush.alignment() {
+            *alignment = Brush::UNREALIZED;
+        }
+        let mut state = self.drawing_state(dc)?;
+        let origin = self.dc_origin(dc)?;
+        state.mapping = Mapping::TEXT.with_device_origin(origin);
+        state.brush_origin = origin;
+        state.background_mode = BackgroundMode::Opaque;
+        self.blit_with_state(dc, rect, None, Some(brush), Rop3::PATCOPY, &mut [], &state)?;
+        Ok(true)
     }
 
     /// Apply an 8×8 device-space pattern of black and white pixels, using
@@ -457,6 +552,105 @@ impl Gdi<'_> {
         )
     }
 
+    /// Import a mono or planar RGB bitmap at a new size with COLORONCOLOR.
+    /// The packed input is borrowed only during the transfer.
+    pub fn create_scaled_packed_bitmap(
+        &mut self,
+        source: BitmapInfo,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        storage: &'a mut [u8],
+    ) -> Result<BitmapHandle, Error> {
+        let bitmap = packed_blit_source(source, bytes)?;
+        let bounds = packed_blit_size(width, height)?.bounds();
+        let info =
+            BitmapInfo::with_format(width, height, source.planes, source.bits_per_pixel)?;
+        let length = info.packed_len()?;
+        let dc = self.create_compatible_dc()?;
+        let handle = match self.create_packed_bitmap_indirect(info, storage) {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.delete_dc(dc)?;
+                return Err(error);
+            }
+        };
+        let transfer = (|| {
+            if let BitmapStorage::Packed(bytes) = self.bitmap_storage_mut(handle)? {
+                bytes[..length].fill(0);
+            }
+            self.select_bitmap(dc, handle)?;
+            self.set_stretch_blt_mode(dc, StretchBltMode::ColorOnColor)?;
+            self.blit(
+                dc,
+                bounds,
+                Some(BlitInput::Embedded(bitmap)),
+                None,
+                Rop3::SRCCOPY,
+                &mut [],
+            )
+        })();
+        self.delete_dc(dc)?;
+        if let Err(error) = transfer {
+            self.delete_packed_bitmap(handle)?;
+            return Err(error);
+        }
+        Ok(handle)
+    }
+
+    /// Draw a monochrome picture with `destination = (destination AND mask) XOR image`.
+    /// Both planes are top-down DDB rows. Caller colors remain selected.
+    pub fn draw_masked_bitmap(
+        &mut self,
+        dc: DcHandle,
+        rect: Rect,
+        info: BitmapInfo,
+        mask: &[u8],
+        image: &[u8],
+    ) -> Result<(), Error> {
+        if (info.planes, info.bits_per_pixel) != (1, 1) {
+            return Err(Error::InvalidParameter);
+        }
+        let mask = packed_blit_source(info, mask)?;
+        let image = packed_blit_source(info, image)?;
+        if self.metafiles.is_recording(dc) {
+            return self.metafiles.record_all(
+                dc,
+                [
+                    MetafileCommand::SaveDc,
+                    MetafileCommand::SetTextColor(ColorRef::BLACK),
+                    MetafileCommand::SetBkColor(ColorRef::WHITE),
+                    MetafileCommand::Transfer(BlitRecord::from_bitmap(
+                        rect,
+                        Rop3::SRCAND,
+                        mask,
+                    )),
+                    MetafileCommand::Transfer(BlitRecord::from_bitmap(
+                        rect,
+                        Rop3::SRCINVERT,
+                        image,
+                    )),
+                    MetafileCommand::RestoreDc(-1),
+                ],
+            );
+        }
+        let mut state = self.drawing_state(dc)?;
+        state.text = ColorRef::BLACK;
+        state.background = ColorRef::WHITE;
+        for (bitmap, rop) in [(mask, Rop3::SRCAND), (image, Rop3::SRCINVERT)] {
+            self.blit_with_state(
+                dc,
+                rect,
+                Some(BlitInput::Embedded(bitmap)),
+                None,
+                rop,
+                &mut [],
+                &state,
+            )?;
+        }
+        Ok(())
+    }
+
     fn blit(
         &mut self,
         dc: DcHandle,
@@ -467,12 +661,25 @@ impl Gdi<'_> {
         scratch: &mut [u32],
     ) -> Result<(), Error> {
         let state = self.drawing_state(dc)?;
+        self.blit_with_state(dc, rect, input, pattern, rop, scratch, &state)
+    }
+
+    fn blit_with_state(
+        &mut self,
+        dc: DcHandle,
+        rect: Rect,
+        input: Option<BlitInput<'_>>,
+        pattern: Option<Brush>,
+        rop: Rop3,
+        scratch: &mut [u32],
+        state: &State,
+    ) -> Result<(), Error> {
         let destination = self.target(dc)?;
         let size = self.size(destination);
         let device_rect = state.mapping.map_rect(rect)?;
         let draw = device_rect
             .normalized()
-            .intersection(clipped_bounds(size, &state));
+            .intersection(clipped_bounds(size, state));
         if draw.is_empty() {
             return Ok(());
         }
@@ -506,7 +713,8 @@ impl Gdi<'_> {
                     if inside.is_empty() {
                         return Ok(());
                     }
-                    let overlap = source == destination && !draw.intersection(inside).is_empty();
+                    let overlap =
+                        source == destination && !draw.intersection(inside).is_empty();
                     let same_mapping = is_blit_translation(device_rect, source_rect);
                     let pixels = if overlap && !same_mapping {
                         let width = inside.left.abs_diff(inside.right) as usize;
@@ -516,7 +724,8 @@ impl Gdi<'_> {
                         let pixels = self.pixels(source);
                         let mut offset = 0;
                         for y in inside.top..inside.bottom {
-                            let start = source_size.unchecked_index(Point::new(inside.left, y));
+                            let start =
+                                source_size.unchecked_index(Point::new(inside.left, y));
                             for (index, cell) in
                                 buffer[offset..offset + width].iter_mut().enumerate()
                             {
@@ -572,7 +781,7 @@ impl Gdi<'_> {
                     continue;
                 }
                 let pattern = if rop.uses_pattern() {
-                    let Some(color) = brush.pixel(point, &state) else {
+                    let Some(color) = brush.pixel(point, state) else {
                         continue;
                     };
                     color
@@ -718,6 +927,30 @@ fn sample_range(
     } else {
         (anchor - end) as i32..(anchor - first) as i32
     }
+}
+
+fn packed_blit_size(width: u32, height: u32) -> Result<Size, Error> {
+    width.checked_mul(height).ok_or(Error::Overflow)?;
+    Ok(Size {
+        width: i32::try_from(width).map_err(|_| Error::Overflow)?,
+        height: i32::try_from(height).map_err(|_| Error::Overflow)?,
+    })
+}
+
+fn packed_blit_source(info: BitmapInfo, bytes: &[u8]) -> Result<BlitBitmap<'_>, Error> {
+    let size = packed_blit_size(info.width, info.height)?;
+    info.validate_packed()?;
+    let layout = Planar::from_info(info).ok_or(Error::InvalidParameter)?;
+    let bytes = bytes
+        .get(..info.packed_len()?)
+        .ok_or(Error::InvalidParameter)?;
+    Ok(BlitBitmap::capture(
+        size.bounds(),
+        size,
+        info.raster_colors(),
+        ColorRef::WHITE,
+        ReadPixels::Planes(layout, bytes),
+    ))
 }
 
 fn oem_sample_range(

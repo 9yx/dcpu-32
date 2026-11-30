@@ -557,7 +557,8 @@ fn aliased_contraction_reads_original_source_bins() {
 #[test]
 fn ega_stretch_reduces_color_before_matching_the_source_background() {
     // Captured from the CompuData OEM EGAHIRES.DRV in 640×350 color mode.
-    const OEM: &[u8; 108] = include_bytes!("../tests/fixtures/win101-oem-ega-stretch-to-mono.bin");
+    const OEM: &[u8; 108] =
+        include_bytes!("../tests/fixtures/win101-oem-ega-stretch-to-mono.bin");
     let mut source = [0x99, 0, 0x55, 0, 0x33, 0];
     let mut destination = [0; 2];
     let mut gdi = Gdi::new();
@@ -625,7 +626,8 @@ fn ega_stretch_reduces_color_before_matching_the_source_background() {
 
 #[test]
 fn ega_stretch_reduces_monochrome_bits_before_expanding_dc_colors() {
-    const OEM: &[u8; 54] = include_bytes!("../tests/fixtures/win101-oem-mono-stretch-to-ega.bin");
+    const OEM: &[u8; 54] =
+        include_bytes!("../tests/fixtures/win101-oem-mono-stretch-to-ega.bin");
     let mut source = [0x99, 0];
     let mut destination = [0; 6];
     let mut gdi = Gdi::new();
@@ -947,8 +949,8 @@ fn xor_rectangle_paints_every_point_once_and_pattern_brush_repeats() {
     assert_eq!(
         gdi.bitmap_pixels(bitmap),
         Ok([
-            0xffffff, 0xffffff, 0xffffff, 0, 0xffffff, 0xffffff, 0xffffff, 0, 0xffffff, 0xffffff,
-            0xffffff, 0, 0, 0, 0, 0,
+            0xffffff, 0xffffff, 0xffffff, 0, 0xffffff, 0xffffff, 0xffffff, 0, 0xffffff,
+            0xffffff, 0xffffff, 0, 0, 0, 0, 0,
         ]
         .as_slice())
     );
@@ -1230,4 +1232,21 @@ fn relative_lines_accumulate_logically_without_mutating_polyline_position() {
         Err(Error::Overflow)
     );
     assert_eq!(gdi.get_pixel(dc, Point::new(4, 4)), Ok(ColorRef::BLACK));
+}
+
+#[test]
+fn packed_bitmap_scaling_rejects_linear_indices_outside_the_32_bit_range() {
+    let mut gdi = Gdi::new();
+    let mut output = [0; 2];
+    let large = BitmapInfo::new(65_536, 65_536, 1).unwrap();
+    assert_eq!(
+        gdi.create_scaled_packed_bitmap(large, &[], 1, 1, &mut output),
+        Err(Error::Overflow)
+    );
+    let mono = BitmapInfo::new(1, 1, 1).unwrap();
+    let mut output = [0; 2];
+    assert_eq!(
+        gdi.create_scaled_packed_bitmap(mono, &[0, 0], 65_536, 65_536, &mut output),
+        Err(Error::Overflow)
+    );
 }

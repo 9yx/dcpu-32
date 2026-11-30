@@ -18,15 +18,21 @@ impl Gdi<'_> {
         dc: DcHandle,
         disable: impl FnOnce(DeviceProfile) -> Result<(), E>,
     ) -> Result<(), DeviceLifecycleError<E>> {
-        let context = get_mut(&mut self.contexts, dc.0).map_err(DeviceLifecycleError::Context)?;
+        let context = get(&self.contexts, dc.0).map_err(DeviceLifecycleError::Context)?;
         if context.output != ContextOutput::Display || context.suspended {
             return Err(DeviceLifecycleError::Context(Error::InvalidParameter));
         }
-        if context.lock_depth != 0 {
+        if context.lock_depth != 0
+            || self.contexts.iter().flatten().any(|entry| {
+                entry.value.output == ContextOutput::DisplayView(dc) && entry.value.lock_depth != 0
+            })
+        {
             return Err(DeviceLifecycleError::Context(Error::InUse));
         }
         disable(context.profile).map_err(DeviceLifecycleError::Driver)?;
-        context.suspended = true;
+        get_mut(&mut self.contexts, dc.0)
+            .map_err(DeviceLifecycleError::Context)?
+            .suspended = true;
         Ok(())
     }
 
@@ -94,6 +100,45 @@ impl Gdi<'_> {
 mod tests {
     use super::*;
     use crate::{BitmapInfo, DeviceCap, Point, Rop2};
+
+    #[test]
+    fn display_views_share_the_surface_and_follow_the_owner_activation() {
+        let mut pixels = [0; 2];
+        let mut gdi = Gdi::new();
+        let bitmap = gdi.create_bitmap(2, 1, &mut pixels).unwrap();
+        let dc = gdi.create_dc(DeviceProfile::MemoryRgb, bitmap).unwrap();
+        let view = gdi.create_display_view(dc).unwrap();
+        assert_eq!(gdi.create_display_view(view), Err(Error::InvalidParameter));
+        assert_eq!(gdi.delete_dc(dc), Err(Error::InUse));
+        assert_eq!(
+            gdi.select_bitmap(view, bitmap),
+            Err(Error::InvalidParameter)
+        );
+        assert_eq!(
+            gdi.set_pixel(view, Point::default(), ColorRef::WHITE),
+            Ok(ColorRef::WHITE)
+        );
+        assert_eq!(gdi.get_pixel(dc, Point::default()), Ok(ColorRef::WHITE));
+        gdi.lock_dc(view).unwrap();
+        assert_eq!(
+            gdi.death(dc, |_| panic!()),
+            Err::<(), DeviceLifecycleError<i32>>(DeviceLifecycleError::Context(Error::InUse))
+        );
+        gdi.unlock_dc(view).unwrap();
+        gdi.death(dc, |_| Ok::<_, ()>(())).unwrap();
+        assert_eq!(gdi.create_display_view(dc), Err(Error::InvalidParameter));
+        assert_eq!(
+            gdi.get_pixel(view, Point::default()),
+            Err(Error::InvalidParameter)
+        );
+        gdi.resurrection(dc, DeviceRequest::new(DeviceProfile::MemoryRgb), |_| {
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(gdi.get_pixel(view, Point::default()), Ok(ColorRef::WHITE));
+        gdi.delete_dc(view).unwrap();
+        gdi.delete_dc(dc).unwrap();
+    }
 
     #[test]
     fn disabled_display_retains_state_and_driver_errors_are_transactional() {

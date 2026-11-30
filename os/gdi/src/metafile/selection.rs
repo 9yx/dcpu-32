@@ -17,7 +17,8 @@ pub(crate) enum PatternData<'a> {
 
 impl PatternData<'_> {
     pub(super) fn decode(bytes: &[u8]) -> Result<PatternData<'_>, Error> {
-        let pixels: &[u8; PATTERN_BYTES] = bytes.try_into().map_err(|_| Error::InvalidParameter)?;
+        let pixels: &[u8; PATTERN_BYTES] =
+            bytes.try_into().map_err(|_| Error::InvalidParameter)?;
         if pixels.iter().skip(3).step_by(4).any(|&byte| byte != 0) {
             return Err(Error::InvalidParameter);
         }
@@ -35,7 +36,11 @@ impl PatternData<'_> {
         }
     }
 
-    pub(super) fn realize(self, gdi: &mut Gdi<'_>, monochrome: bool) -> Result<BrushHandle, Error> {
+    pub(super) fn realize(
+        self,
+        gdi: &mut Gdi<'_>,
+        monochrome: bool,
+    ) -> Result<BrushHandle, Error> {
         let pixels = match self {
             Self::Pixels(pixels) => *pixels,
             Self::Bytes(bytes) => {
@@ -98,6 +103,15 @@ impl<'a> RecordedBrush<'a> {
         Self {
             key: key.raw(),
             definition,
+        }
+    }
+
+    pub(crate) fn selection(self) -> super::Command<'a> {
+        match self.definition {
+            BrushDefinition::Logical(log) => super::Command::SelectBrush(self.key, log),
+            BrushDefinition::Pattern(mono, pattern) => {
+                super::Command::SelectPattern(self.key, mono, pattern)
+            }
         }
     }
 
