@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Exercise the guest ls command from the shell on both filesystem profiles."""
+from io import BytesIO
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+
+
+def add(archive, name, mode, *, data=None, link=None):
+    entry = tarfile.TarInfo(name)
+    entry.mode = mode
+    if data is not None:
+        entry.size = len(data)
+        archive.addfile(entry, BytesIO(data))
+        return
+    entry.type = tarfile.DIRTYPE if link is None else tarfile.SYMTYPE
+    entry.linkname = link or ""
+    archive.addfile(entry)
+
+
+emulator, direct, ninep, binary = sys.argv[1:]
+binary = Path(binary)
+cases = [
+    (b"ls", b"link\nnested\nrun\nz\n", 0),
+    (b"ls -A", b".hidden\nlink\nnested\nrun\nz\n", 0),
+    (b"ls -a", b".\n..\n.hidden\nlink\nnested\nrun\nz\n", 0),
+    (b"ls -F", b"link@\nnested/\nrun*\nz\n", 0),
+    (b"ls -dF link", b"link@\n", 0),
+    (b"ls -H link", b"loop\n", 0),
+    (b"ls -dHLp link", b"link/\n", 0),
+    (b"ls /tree z", b"z\n\n/tree:\nlink\nnested\nrun\nz\n", 0),
+    (b"ls -dS z run", b"z\nrun\n", 0),
+    (b"ls -dSr z run", b"run\nz\n", 0),
+    (b"ls -i z", re.compile(rb"[1-9]\d* z\n"), 0),
+    (b"ls -q /quirks", b"a?b\n", 0),
+    (b"ls -l link", re.compile(rb"lrwxrwxrwx 1 root root \d+ Jan  1  1970 link -> nested\n"), 0),
+    (b"ls -n link", re.compile(rb"lrwxrwxrwx 1 0 0 \d+ Jan  1  1970 link -> nested\n"), 0),
+    (b"ls -R /tree", b"/tree:\nlink\nnested\nrun\nz\n\n/tree/nested:\nloop\n", 0),
+    (b"ls -R /tree/nested", b"/tree/nested:\nloop\n", 0),
+    (b"ls -LR /tree/nested", b"/tree/nested:\nloop\nls: /tree/nested/loop: directory cycle\n", 1),
+    (b"ls missing z", b"ls: missing: cannot access\nz\n", 1),
+]
+
+with TemporaryDirectory() as directory:
+    temp = Path(directory)
+    volume = temp / "files.ustar"
+    events = temp / "uart.events"
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        add(archive, "bin", 0o755)
+        add(archive, "bin/ls", 0o755, data=binary.read_bytes())
+        add(archive, "bin/printf", 0o755, data=binary.with_name("printf").read_bytes())
+        add(archive, "etc", 0o755)
+        add(archive, "etc/passwd", 0o644, data=b"root:x:0:0:root:/:/bin/sh\n")
+        add(archive, "etc/group", 0o644, data=b"root:x:0:\n")
+        add(archive, "quirks", 0o755)
+        add(archive, "quirks/a\x01b", 0o644, data=b"")
+        add(archive, "tree", 0o755)
+        add(archive, "tree/z", 0o644, data=b"0123")
+        add(archive, "tree/run", 0o755, data=b"1")
+        add(archive, "tree/.hidden", 0o644, data=b"")
+        add(archive, "tree/nested", 0o755)
+        add(archive, "tree/link", 0o777, link="nested")
+        add(archive, "tree/nested/loop", 0o777, link=".")
+    for image in direct, ninep:
+        for offset in range(0, len(cases), 3):
+            # Each group must fit in the UART queue at boot.
+            group = cases[offset:offset + 3]
+            lines = [command + b"; printf 'status:%s\\n' \"$?\"" for command, _, _ in group]
+            commands = b"\n".join([b"cd /tree", *lines, b"exit", b""])
+            events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+            result = subprocess.run(
+                [emulator, "run", image, "160000000", "--ram-mib", "16", "--rtc-us", "1700000000000000",
+                 "--disk-ro", str(volume), "--events", str(events)], capture_output=True,
+            )
+            assert result.returncode == 0, result
+            assert result.stdout.startswith(b"$ cd /tree\n"), result
+            remaining = result.stdout[len(b"$ cd /tree\n"):]
+            for line, (_, contents, status) in zip(lines, group):
+                prefix = b"$ " + line + b"\n"
+                assert remaining.startswith(prefix), (image, line, remaining, result.stderr)
+                output, separator, remaining = remaining[len(prefix):].partition(f"status:{status}\n".encode())
+                assert separator, (image, line, result)
+                correct = output == contents if isinstance(contents, bytes) else contents.fullmatch(output)
+                assert correct, (image, line, output, contents)
+            assert remaining == b"$ exit\nconsole: stopped\n", result
+            assert b"Halted " in result.stderr, result
+print("ls file selection, ordering, formatting and recursion passed in both filesystem profiles")

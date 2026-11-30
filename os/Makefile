@@ -35,7 +35,8 @@ $(OUT)/shell.ustar: image
 	install -m 755 "$(BINS)/test" "$(OUT)/shell-root/bin/test"
 	install -m 755 "$(BINS)/test" "$(OUT)/shell-root/bin/["
 	install -m 755 "$(BINS)/mkdir" "$(BINS)/rmdir" "$(BINS)/ln" "$(BINS)/rm" "$(BINS)/cp" "$(BINS)/mv" "$(BINS)/printf" "$(BINS)/mkfifo" "$(OUT)/shell-root/bin"
-	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$@" bin bin/sh bin/cat bin/wc bin/unlink bin/touch bin/date bin/time bin/nice bin/renice bin/id bin/ps bin/getconf bin/tty bin/stty bin/test "bin/[" bin/chmod bin/mkdir bin/rmdir bin/ln bin/rm bin/cp bin/mv bin/printf bin/mkfifo
+	install -m 755 "$(BINS)/ls" "$(OUT)/shell-root/bin"
+	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$@" bin bin/sh bin/cat bin/wc bin/unlink bin/touch bin/date bin/time bin/nice bin/renice bin/id bin/ps bin/getconf bin/tty bin/stty bin/test "bin/[" bin/chmod bin/mkdir bin/rmdir bin/ln bin/rm bin/cp bin/mv bin/printf bin/mkfifo bin/ls
 
 shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
@@ -170,6 +171,7 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/fifo-probe" "$(BINS)/posix-server" "$(OUT)/fifo.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/fifo-probe" "$(BINS)/posix-server-9p" "$(OUT)/fifo-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/fifo.py "$(EMU)" "$(OUT)/fifo.bin" "$(OUT)/fifo-9p.bin"
+	python3 tests/ls.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/ls"
 	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --shell-image "$(OUT)/shell.bin" --shell-9p-image "$(OUT)/shell-9p.bin"
 
 c-runtime:

@@ -8,6 +8,7 @@ pub mod count;
 pub mod file_mode;
 pub mod printf;
 pub mod hgc;
+pub mod listing;
 pub mod priority;
 pub mod shell;
 pub mod test_expression;
