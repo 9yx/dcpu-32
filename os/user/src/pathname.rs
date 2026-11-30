@@ -191,13 +191,6 @@ impl Pathname {
         lookup(fs, base, credentials.effective(), self.consume()?, final_link)
     }
 
-    pub(crate) fn take_entry<D: BlockDevice>(
-        &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
-        final_link: FinalLink,
-    ) -> Result<ResolvedEntry<'_>, u32> {
-        lookup_entry(fs, base, credentials.effective(), self.consume()?, final_link)
-    }
-
     pub(crate) fn take_open<D: BlockDevice, T>(
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials, flags: u32,
         use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
@@ -205,7 +198,7 @@ impl Pathname {
         with_open(fs, base, credentials.effective(), self.consume()?, flags, use_entry)
     }
 
-    pub(crate) fn take_unlink<D: BlockDevice, T>(
+    pub(crate) fn take_entry<D: BlockDevice, T>(
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
         use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
     ) -> Result<T, u32> {
@@ -406,7 +399,7 @@ fn single_name(path: &[u8]) -> bool {
     !path.is_empty() && !path.contains(&b'/') && !matches!(path, b"." | b"..")
 }
 
-pub(crate) fn lookup_entry<'a, D: BlockDevice>(
+fn lookup_entry<'a, D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>,
     path: &'a [u8], final_link: FinalLink,
 ) -> Result<ResolvedEntry<'a>, u32> {

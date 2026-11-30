@@ -669,6 +669,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
         check_deep_rename(parent, &target);
         return check_deep_unlink(parent, &target, payload);
     }
+    check_deep_names(parent, &target, writable);
     if writable {
         symlinkat(&target, parent, b"via").unwrap();
         symlinkat(&[b'z'; 220], parent, b"missing").unwrap();
@@ -703,6 +704,41 @@ fn check_deep_create(root: &[u8]) -> i32 {
     close(parent).unwrap();
     write(1, b"exFAT deep create ok\n").unwrap();
     0
+}
+
+fn check_deep_names(parent: i32, source: &[u8; 220], writable: bool) {
+    use dcpu32_user::{fstatat, mkdirat, symlinkat, EEXIST};
+
+    let mut path = [b'n'; 226];
+    path[..2].copy_from_slice(b"./");
+    path[222..].copy_from_slice(b"/via");
+    let directory = &path[..223];
+    let mut target = [b'.'; 223];
+    target[2] = b'/';
+    target[3..].copy_from_slice(source);
+    if writable {
+        seteuid(44).unwrap();
+        assert_eq!(mkdirat(parent, directory, 0o750), Err(EACCES));
+        assert_eq!(symlinkat(&target, parent, &path[..222]), Err(EACCES));
+        seteuid(0).unwrap();
+        fchmod(parent, 0o777).unwrap();
+        seteuid(44).unwrap();
+        mkdirat(parent, directory, 0o750).unwrap();
+        symlinkat(&target, parent, &path).unwrap();
+        assert_eq!(symlinkat(&target, parent, &path), Err(EEXIST));
+        seteuid(0).unwrap();
+        fchmod(parent, 0o755).unwrap();
+    } else {
+        let mut missing = path;
+        missing[2] = b'm';
+        assert_eq!(mkdirat(parent, &missing[..223], 0o750), Err(EROFS));
+        assert_eq!(symlinkat(&target, parent, &missing[..222]), Err(EROFS));
+        assert_eq!(fstatat(parent, &path, 0).unwrap(), fstatat(parent, source, 0).unwrap());
+    }
+    let dir = fstatat(parent, directory, 0).unwrap();
+    let link = fstatat(parent, &path, AT_SYMLINK_NOFOLLOW).unwrap();
+    assert_eq!((dir.st_uid, dir.st_mode & 0o777), (44, 0o750));
+    assert_eq!((link.st_uid, link.st_mode & S_IFMT, link.st_size), (44, S_IFLNK, target.len() as i64));
 }
 
 fn check_deep_link(parent: i32, source: &[u8]) {

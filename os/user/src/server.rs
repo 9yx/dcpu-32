@@ -944,17 +944,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         if op == MKDIR_PATH {
             let mode = self.pathname.mode;
-            let found = self.pathname.take_entry(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Entry)?;
-            self.fs.mkdir(found, self.credentials, mode, || {
-                self.files.tmp_pins() | self.process_pins
-            })?;
-            return Ok(0);
+            return self.pathname.take_entry(&self.cwd.relative(), self.fs, self.credentials, |fs, found| {
+                fs.mkdir(found, self.credentials, mode, || self.files.tmp_pins() | self.process_pins).map(|()| 0)
+            });
         }
         if matches!(op, UNLINK_PATH | RMDIR_PATH) {
             if op == RMDIR_PATH && self.pathname.ends_in_dot() {
                 return Err(EINVAL);
             }
-            return self.pathname.take_unlink(&self.cwd.relative(), self.fs, self.credentials, |fs, found| {
+            return self.pathname.take_entry(&self.cwd.relative(), self.fs, self.credentials, |fs, found| {
                 fs.remove(found, self.credentials, op == RMDIR_PATH).map(|()| 0)
             });
         }
@@ -1133,11 +1131,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 Ok(opened.fd)
             }
             MKDIRAT => {
-                let found = pathname::lookup_entry(self.fs, &base, subject, path, FinalLink::Entry)?;
-                self.fs.mkdir(found, self.credentials, first, || {
-                    self.files.tmp_pins() | self.process_pins
-                })?;
-                Ok(0)
+                pathname::with_entry(self.fs, &base, subject, path, FinalLink::Entry, |fs, found| {
+                    fs.mkdir(found, self.credentials, first, || self.files.tmp_pins() | self.process_pins).map(|()| 0)
+                })
             }
             MKFIFOAT => {
                 let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
@@ -1247,9 +1243,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let (old, new) = paths.split_at(first);
         if op == SYMLINKAT {
             let base = self.path_base(newfd, new.starts_with(b"/"))?;
-            let target = pathname::lookup_entry(self.fs, &base, self.credentials.effective(), new, FinalLink::Entry)?;
-            return self.fs.symlink(target, self.credentials, old, || {
-                self.files.tmp_pins() | self.process_pins
+            return pathname::with_entry(self.fs, &base, self.credentials.effective(), new, FinalLink::Entry, |fs, target| {
+                fs.symlink(target, self.credentials, old, || self.files.tmp_pins() | self.process_pins)
             });
         }
         let rename = matches!(op, RENAME | RENAMEAT);

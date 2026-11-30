@@ -1,6 +1,6 @@
 use core::ffi::{c_char, c_int, CStr};
 use dcpu32_user::{
-    chdir, chmod, close, fchmod, fstat, fstatat, getcwd, linkat, lstat, mkdir, mkdirat, open, open_mode,
+    chdir, chmod, close, fchdir, fchmod, fstat, fstatat, getcwd, linkat, lstat, mkdir, mkdirat, open, open_mode,
     openat, rename, renameat, rmdir, seteuid, stat, symlink, symlinkat, unlinkat,
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
@@ -129,6 +129,7 @@ fn deep_relative_paths() {
     assert_eq!(seen, 2);
     unlinkat(directory, b"leaf", 0).unwrap();
     assert_eq!(fstatat(directory, b"leaf", 0), Err(ENOENT));
+    deep_creation(directory);
     deep_links(parent, directory);
     unlinkat(parent, b"after", 0).unwrap();
     let mut relative = [b'x'; 222];
@@ -139,6 +140,21 @@ fn deep_relative_paths() {
     }
     close(directories[0]).unwrap();
     rmdir(root).unwrap();
+}
+
+fn deep_creation(directory: i32) {
+    mkdirat(directory, b"./new/", 0o755).unwrap();
+    symlinkat(b"../../after", directory, b"./new/alias").unwrap();
+    assert_eq!(fstatat(directory, b"new/alias", 0).unwrap(), fstatat(directory, b"../after", 0).unwrap());
+    assert_eq!(mkdirat(directory, b"./new/alias/", 0o755), Err(EEXIST));
+    assert_eq!(symlinkat(b"ignored", directory, b"./new/missing/"), Err(ENOENT));
+    unlinkat(directory, b"./new/alias", 0).unwrap();
+    unlinkat(directory, b"./new", AT_REMOVEDIR).unwrap();
+
+    fchdir(directory).unwrap();
+    mkdir(b"./legacy/", 0o755).unwrap();
+    rmdir(b"./legacy").unwrap();
+    chdir(b"/").unwrap();
 }
 
 fn deep_links(parent: i32, directory: i32) {

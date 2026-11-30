@@ -57,7 +57,8 @@ pub(super) fn resolve<D: BlockDevice, T>(
             start = 0;
             continue;
         }
-        if !node.is_directory() && (part.trailing || !part.last) {
+        // As in canonical lookup, let a name operation interpret its final slash.
+        if !node.is_directory() && (!part.last || part.trailing && !matches!(final_link, FinalLink::Entry)) {
             fs.close_lookup(child);
             return Err(ENOTDIR);
         }

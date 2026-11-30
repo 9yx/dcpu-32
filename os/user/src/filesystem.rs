@@ -120,7 +120,7 @@ pub trait ArchivePort {
     fn stat_child(&mut self, _directory: RemoteHandle, _name: &[u8]) -> Result<Option<Stat>, u32> {
         Ok(None)
     }
-    fn symlink(&mut self, _path: &[u8], _target: &[u8], _access: FileAccess) -> Result<(), u32> {
+    fn symlink(&mut self, _entry: RemoteEntry<'_>, _target: &[u8], _access: FileAccess) -> Result<(), u32> {
         Err(EROFS)
     }
     fn read_link(&mut self, path: &[u8], output: &mut [u8]) -> Result<usize, u32>;
@@ -157,7 +157,7 @@ pub trait ArchivePort {
     ) -> Result<(Stat, RemoteHandle), u32> {
         Err(EROFS)
     }
-    fn create_directory(&mut self, _path: &[u8], _access: FileAccess) -> Result<(), u32> {
+    fn create_directory(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess) -> Result<(), u32> {
         Err(EROFS)
     }
     fn unlink(&mut self, _path: &[u8], _directory: bool) -> Result<(), u32> {
@@ -727,7 +727,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         } else if parent.is_device_mount() {
             Err(EROFS)
         } else {
-            self.remote.as_deref_mut().ok_or(EROFS)?.create_directory(name.member()?, access)
+            self.remote.as_deref_mut().ok_or(EROFS)?.create_directory(name.remote_entry()?, access)
         }
     }
 
@@ -763,7 +763,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         } else if parent.is_device_mount() {
             Err(EROFS)
         } else {
-            self.mount(false)?.symlink(name.member()?, target, access)
+            self.mount(false)?.symlink(name.remote_entry()?, target, access)
         }
     }
 

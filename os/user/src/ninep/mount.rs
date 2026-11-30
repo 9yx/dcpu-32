@@ -516,29 +516,26 @@ impl ArchivePort for ArchiveMount<'_> {
         self.create_at_fid(slot, Fid(parent.0), name, access, flags)
     }
 
-    fn create_directory(&mut self, path: &[u8], access: FileAccess) -> Result<(), u32> {
+    fn create_directory(&mut self, entry: RemoteEntry<'_>, access: FileAccess) -> Result<(), u32> {
         self.root()?;
         if !self.mutable_root {
             return Err(EROFS);
         }
-        let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
-        let parent = self.parent(path)?;
-        let result = self.client.mkdir(parent, name, access.mode, access.gid)
-            .and_then(|_| self.own_new_entry(parent, name, access.uid, crate::AT_REMOVEDIR));
-        let close = self.client.clunk(parent);
-        result.and(close)
+        self.with_entry_parent(entry, |mount, parent, name| {
+            mount.client.mkdir(parent, name, access.mode, access.gid)?;
+            mount.own_new_entry(parent, name, access.uid, crate::AT_REMOVEDIR)
+        })
     }
 
-    fn symlink(&mut self, path: &[u8], target: &[u8], access: FileAccess) -> Result<(), u32> {
+    fn symlink(&mut self, entry: RemoteEntry<'_>, target: &[u8], access: FileAccess) -> Result<(), u32> {
         self.root()?;
         if !self.mutable_root {
             return Err(EROFS);
         }
-        let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
-        let parent = self.parent(path)?;
-        let result = self.client.symlink(parent, name, target, access.gid)
-            .and_then(|_| self.own_new_entry(parent, name, access.uid, 0));
-        result.and(self.client.clunk(parent))
+        self.with_entry_parent(entry, |mount, parent, name| {
+            mount.client.symlink(parent, name, target, access.gid)?;
+            mount.own_new_entry(parent, name, access.uid, 0)
+        })
     }
 
     fn unlink(&mut self, path: &[u8], directory: bool) -> Result<(), u32> {
