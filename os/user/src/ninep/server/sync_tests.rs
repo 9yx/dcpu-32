@@ -13,6 +13,7 @@ const FULL_SYNC: u32 = 0o04000000;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Effect {
+    SharedExtent,
     Write(u64, usize),
     Append(usize),
     Sync(bool),
@@ -57,8 +58,9 @@ impl Tree for TestTree {
         Stat::device(0, self.qid(node).path, mode | 0o700)
     }
 
-    fn shared_extent(&self, node: Node) -> Result<SharedExtent, u32> {
+    fn shared_extent(&mut self, node: Node) -> Result<SharedExtent, u32> {
         assert!(matches!(node, Node::File));
+        self.effects.push(Effect::SharedExtent);
         Ok(SharedExtent { address: 0x4000_0000, bytes: 42 })
     }
 
@@ -124,6 +126,8 @@ fn page_extent_requires_an_open_readable_fid_and_local_session() {
         } else {
             assert_eq!(client.shared_extent(readable), Err(super::ENOSYS));
         }
+        let expected: &[Effect] = if local { &[Effect::SharedExtent] } else { &[] };
+        assert_eq!(session.export_mut().effects.as_slice(), expected);
     }
 }
 

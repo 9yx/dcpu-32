@@ -93,7 +93,7 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         visit!(self, node, stat_fs)
     }
 
-    fn shared_extent(&self, node: Self::Node) -> Result<crate::SharedExtent, u32> {
+    fn shared_extent(&mut self, node: Self::Node) -> Result<crate::SharedExtent, u32> {
         visit!(self, node, shared_extent)
     }
 

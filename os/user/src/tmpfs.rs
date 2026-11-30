@@ -114,11 +114,13 @@ impl<'a> TmpFs<'a> {
         Ok(())
     }
 
-    pub(crate) fn shared_extent(&self, node: TmpNode) -> Result<SharedExtent, u32> {
+    pub(crate) fn shared_extent(&mut self, node: TmpNode) -> Result<SharedExtent, u32> {
         if node.is_directory() || self.inode(node).access.mode & S_IFMT != S_IFREG {
             return Err(crate::ENODEV);
         }
-        self.ram.extent(node.0 * FILE_BYTES, self.inode(node).size)
+        let extent = self.ram.extent(node.0 * FILE_BYTES, self.inode(node).size)?;
+        self.mark_accessed(node)?;
+        Ok(extent)
     }
 
     pub(crate) fn find(&self, path: &[u8]) -> Result<TmpNode, u32> {
@@ -462,11 +464,16 @@ impl<'a> TmpFs<'a> {
         Ok(())
     }
 
+    fn mark_accessed(&mut self, node: TmpNode) -> Result<(), u32> {
+        self.inode_mut(node).times[0] = self.now()?;
+        Ok(())
+    }
+
     pub(crate) fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         if output.is_empty() {
             return Ok(0);
         }
-        self.nodes[node.0].times[0] = self.now()?;
+        self.mark_accessed(node)?;
         let end = self.nodes[node.0].size;
         let start = offset.min(end as u64) as usize;
         let count = output.len().min(end - start);
@@ -563,7 +570,7 @@ impl<'a> TmpFs<'a> {
             cursor += 1;
         }
         if read_entry {
-            self.inode_mut(node).times[0] = self.now()?;
+            self.mark_accessed(node)?;
         }
         Ok(cursor)
     }

@@ -245,6 +245,7 @@ impl TemporaryPort for ArchiveMount<'_> {
         {
             return Err(EPROTO);
         }
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
         Ok(extent)
     }
 
@@ -526,6 +527,7 @@ mod tests {
         static PENDING_TIMES: Cell<u64> = const { Cell::new(0) };
         static RETRY_CLOCK: Cell<u64> = const { Cell::new(0) };
         static MOCK_PAGES: Cell<bool> = const { Cell::new(false) };
+        static INVALID_FIXED_MAPPING: Cell<bool> = const { Cell::new(false) };
         static NEXT_IOUNIT: Cell<Option<u32>> = const { Cell::new(None) };
         static READ_EVENTS: RefCell<std::vec::Vec<(u64, u32)>> = const {
             RefCell::new(std::vec::Vec::new())
@@ -541,6 +543,7 @@ mod tests {
         }
         let kind = frame[4];
         if kind == super::super::wire::TGETPAGES && MOCK_PAGES.get() {
+            assert!(!INVALID_FIXED_MAPPING.get());
             use super::super::wire::{header, HEADER, TGETPAGES};
             let tag = u16::from_le_bytes(frame[5..7].try_into().unwrap());
             frame[HEADER..HEADER + 4].copy_from_slice(&dcpu32_os_abi::vm::START.to_le_bytes());
@@ -661,7 +664,7 @@ mod tests {
             server::Server, ENOMEM, O_CREAT,
         };
         use dcpu32_os_abi::vm::{
-            SharedMapRequest, MS_ASYNC, MS_INVALIDATE, MS_SYNC, PAGE_SIZE, PROT_READ, START,
+            SharedMapRequest, MAP_FIXED, MS_ASYNC, MS_INVALIDATE, MS_SYNC, PAGE_SIZE, PROT_READ, START,
         };
         use super::super::wire::{TFSYNC, TSETATTR, TWRITE};
 
@@ -674,8 +677,13 @@ mod tests {
         let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
             .with_archive(&mut mount)
             .with_input_copy(|_, bytes| {
+                let (address, flags) = if INVALID_FIXED_MAPPING.get() {
+                    (START - PAGE_SIZE, MAP_FIXED)
+                } else {
+                    (0, 0)
+                };
                 bytes.copy_from_slice(&SharedMapRequest {
-                    address: 0, length: PAGE_SIZE, protection: PROT_READ, flags: 0, offset: 0,
+                    address, length: PAGE_SIZE, protection: PROT_READ, flags, offset: 0,
                 }.to_bytes());
                 Ok(())
             })
@@ -704,6 +712,9 @@ mod tests {
         assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0)]);
         assert_eq!(call([WRITE | 1 << 16, fd, 7, 0]), [0, 1, 0, 0]);
         assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0)]);
+        INVALID_FIXED_MAPPING.set(true);
+        assert_eq!(call([MAP_SHARED_FILE, fd, 0, SharedMapRequest::BYTES as u32]), [crate::EINVAL, 0, 0, 0]);
+        INVALID_FIXED_MAPPING.set(false);
         assert_eq!(call([MAP_SHARED_FILE, fd, 0, SharedMapRequest::BYTES as u32]), [0, START, 0, 0]);
         assert_eq!(call([CLOSE, fd, 0, 0]), [0; 4]);
 

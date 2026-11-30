@@ -149,7 +149,7 @@ impl Tree for TmpExport<'_> {
         self.fs.stat(node)
     }
 
-    fn shared_extent(&self, ExportNode(node): ExportNode) -> Result<crate::SharedExtent, u32> {
+    fn shared_extent(&mut self, ExportNode(node): ExportNode) -> Result<crate::SharedExtent, u32> {
         self.fs.shared_extent(node)
     }
 

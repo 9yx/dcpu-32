@@ -38,7 +38,8 @@ pub trait Tree {
     fn stat_fs(&mut self, _node: Self::Node) -> Result<StatFs, u32> {
         Err(ENOSYS)
     }
-    fn shared_extent(&self, _node: Self::Node) -> Result<SharedExtent, u32> {
+    /// Obtain a readable page extent and record the file access.
+    fn shared_extent(&mut self, _node: Self::Node) -> Result<SharedExtent, u32> {
         Err(ENOSYS)
     }
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32>;

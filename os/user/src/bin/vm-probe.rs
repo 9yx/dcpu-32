@@ -563,7 +563,7 @@ unsafe fn shared_tmp_file() {
 }
 
 unsafe fn last_shared_mapping_times() {
-    use dcpu32_user::{close, fstat, open_mode, pwrite, unlink};
+    use dcpu32_user::{close, fstat, open, open_mode, pwrite, unlink, O_RDONLY};
     use dcpu32_user::signal::{pause, SIGALRM};
     use dcpu32_user::stat::Timespec;
     use dcpu32_user::time::{
@@ -578,8 +578,22 @@ unsafe fn last_shared_mapping_times() {
     let clock = clock_gettime(CLOCK_REALTIME).unwrap();
     clock_settime(CLOCK_REALTIME, Timespec::new(clock.tv_sec + 1, 0)).unwrap();
 
+    let readonly_fd = open(path, O_RDONLY).unwrap();
+    assert_eq!(mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, readonly_fd, 0), Err(EACCES));
+    let denied = fstat(fd).unwrap();
+    assert_eq!(denied.st_atim, initial.st_atim);
+    assert_eq!(denied.st_mtim, initial.st_mtim);
+    assert_eq!(denied.st_ctim, initial.st_ctim);
+    let reader = mmap(ptr::null_mut(), PAGE, PROT_READ, MAP_SHARED, readonly_fd, 0).unwrap();
+    let accessed = fstat(fd).unwrap();
+    assert_ne!(accessed.st_atim, initial.st_atim);
+    assert_eq!(accessed.st_mtim, initial.st_mtim);
+    assert_eq!(accessed.st_ctim, initial.st_ctim);
+    assert_eq!(reader.read_volatile(), b'x');
+    close(readonly_fd).unwrap();
+
     let writable = mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, fd, 0).unwrap();
-    let reader = mmap(ptr::null_mut(), PAGE, PROT_READ, MAP_SHARED, fd, 0).unwrap();
+    let mapped_atime = fstat(fd).unwrap().st_atim;
     writable.write_volatile(b'y');
     munmap(writable, PAGE).unwrap();
     assert_eq!(reader.read_volatile(), b'y');
@@ -587,7 +601,7 @@ unsafe fn last_shared_mapping_times() {
     let unmapped = fstat(fd).unwrap();
     assert_ne!(unmapped.st_mtim, initial.st_mtim);
     assert_ne!(unmapped.st_ctim, initial.st_ctim);
-    assert_eq!(unmapped.st_atim, initial.st_atim);
+    assert_eq!(unmapped.st_atim, mapped_atime);
 
     clock_settime(CLOCK_REALTIME, Timespec::new(clock.tv_sec + 2, 0)).unwrap();
     let child = fork().unwrap();
@@ -607,7 +621,7 @@ unsafe fn last_shared_mapping_times() {
     let exited = fstat(fd).unwrap();
     assert_ne!(exited.st_mtim, unmapped.st_mtim);
     assert_ne!(exited.st_ctim, unmapped.st_ctim);
-    assert_eq!(exited.st_atim, unmapped.st_atim);
+    assert_ne!(exited.st_atim, unmapped.st_atim);
     clock_settime(CLOCK_REALTIME, clock).unwrap();
     close(fd).unwrap();
     unlink(path).unwrap();

@@ -1,7 +1,7 @@
 //! Keep the open description until the kernel drops its last mapped page.
 use dcpu32_os_abi::vm::{
-    PreparedMapping, SharedMapRequest, SharedMapping, MAP_FIXED, MS_ASYNC, MS_INVALIDATE, MS_SYNC, PAGE_SIZE,
-    PROT_EXEC, PROT_READ, PROT_WRITE,
+    PreparedMapping, SharedMapRequest, SharedMapping, END, MAP_FIXED, MS_ASYNC, MS_INVALIDATE,
+    MS_SYNC, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE, START,
 };
 
 use crate::{
@@ -139,6 +139,9 @@ impl<D: BlockDevice> Server<'_, D> {
             return Err(EOVERFLOW);
         }
         let writable = request.protection & PROT_WRITE != 0;
+        if writable && request.protection & PROT_EXEC != 0 {
+            return Err(EACCES);
+        }
         if writable && self.processes[slot].descriptors.fcntl(fd, F_GETFL, 0, &mut self.files)?
             & O_ACCMODE != O_RDWR
         {
@@ -147,6 +150,12 @@ impl<D: BlockDevice> Server<'_, D> {
         let (index, stat) = self.mapping_file(slot, fd)?;
         let node = self.files.file_ref(index).node;
         let rounded = request.length.checked_add(PAGE_SIZE - 1).ok_or(ENOMEM)? & !(PAGE_SIZE - 1);
+        if request.flags & MAP_FIXED != 0
+            && (request.address < START || request.address % PAGE_SIZE != 0
+                || request.address.checked_add(rounded).is_none_or(|end| end > END))
+        {
+            return Err(EINVAL);
+        }
         let borrowed = self.fs.shared_tmp_extent(node)?;
         let size = if let Some((_, extent)) = borrowed {
             u64::from(extent.bytes)
