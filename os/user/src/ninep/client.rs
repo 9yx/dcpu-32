@@ -4,12 +4,10 @@ use super::{
     attributes::{self, SetAttributes},
     wire::{
         self, DirectoryEntry, Frame, Qid, Reader, StatFs, Writer, EPROTO, HEADER, MAX_WALK, MIN_MSIZE,
-        NOFID, NOTAG, VERSION,
+        NOFID, NOTAG, READ_HEADER, VERSION,
     },
 };
 use crate::{stat::Stat, EINVAL, EMFILE, EOVERFLOW, ERANGE};
-
-const READ_HEADER: usize = HEADER + 4;
 
 /// A handle allocated by one client session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

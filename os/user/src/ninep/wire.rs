@@ -1,6 +1,7 @@
 //! Framing and scalar encoding shared by 9P endpoints.
 
 pub(super) const HEADER: usize = 7;
+pub(super) const READ_HEADER: usize = HEADER + 4;
 pub(super) const WRITE_HEADER: usize = HEADER + 4 + 8 + 4;
 pub(super) const ACCESS_MODE: u32 = 3;
 pub(super) const OPEN_READ_ONLY: u32 = 0;

@@ -2,7 +2,7 @@
 use dcpu32_os_abi::IO_BUFFER_MAX;
 use dcpu32_user::{
     copy_from_caller, copy_to_caller,
-    ninep::{Session, Tree, MIN_MSIZE},
+    ninep::{ReadFrameBuffer, Session, Tree, MIN_MSIZE},
     receive, reply, EIO,
 };
 
@@ -20,7 +20,8 @@ pub fn serve_mounts(tree: impl Tree, capacity: usize) -> i32 {
 
 fn run<T: Tree>(mut session: Session<T>) -> i32 {
     let mut input = [0; IO_BUFFER_MAX];
-    let mut output = [0; IO_BUFFER_MAX];
+    let mut storage = ReadFrameBuffer::<IO_BUFFER_MAX>::ZERO;
+    let output = &mut storage.bytes;
     while let Some((caller, [request, _, _, capacity])) = receive() {
         let (request, capacity) = (request as usize, capacity as usize);
         let result = input
@@ -30,7 +31,7 @@ fn run<T: Tree>(mut session: Session<T>) -> i32 {
             .and_then(|input| copy_from_caller(caller, input))
             .and_then(|()| {
                 session
-                    .handle(&input[..request], &mut output)
+                    .handle(&input[..request], output)
                     .map_err(|_| EIO)
             })
             .and_then(|size| {
