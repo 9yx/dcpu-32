@@ -3,7 +3,7 @@
 use crate::{
     archive::{BlockDevice, File},
     credentials::{AccessSubject, Credentials, EXECUTE},
-    filesystem::{FileSystem, LinkSource, LookupHandle, Node, RemoteEntry},
+    filesystem::{FileSystem, LinkSource, LookupHandle, Node, RemoteEntry, RemoteObject},
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     stat::{Stat, S_IFLNK, S_IFMT},
     tmpfs::TmpNode,
@@ -346,6 +346,16 @@ impl ResolvedEntry<'_> {
             return Err(ENOTDIR);
         }
         Ok(node)
+    }
+
+    pub(crate) fn remote_object(&self) -> Option<RemoteObject<'_>> {
+        match self {
+            Self::Path(found) => Some(RemoteObject::Path(found.path.member())),
+            Self::Walked { handle, .. } | Self::Anchored { node_handle: handle, .. } => {
+                handle.map(RemoteObject::Lookup)
+            }
+            Self::Child { .. } => None,
+        }
     }
 
     pub(crate) fn parts(&self) -> (Option<Node>, Node, bool, EntryName<'_>) {

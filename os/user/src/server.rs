@@ -1154,23 +1154,26 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             CHMODAT if second & !AT_SYMLINK_NOFOLLOW == 0 => {
                 let policy = if second == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
-                let found = pathname::lookup(self.fs, &base, subject, path, policy)?;
-                let node = found.existing()?;
-                if self.fs.is_symlink(node) {
-                    return Err(crate::ENOTSUP);
-                }
-                self.fs.chmod(node, Some(found.path.member()), self.credentials, first).map(|()| 0)
+                pathname::with_entry(self.fs, &base, subject, path, policy, |fs, found| {
+                    let node = found.existing()?;
+                    if fs.is_symlink(node) {
+                        return Err(crate::ENOTSUP);
+                    }
+                    fs.chmod(node, found.remote_object(), self.credentials, first).map(|()| 0)
+                })
             }
             FCHOWNAT if (header >> 16) & !AT_SYMLINK_NOFOLLOW == 0 => {
                 let policy = if header == op { FinalLink::Follow } else { FinalLink::NoFollow };
-                let found = pathname::lookup(self.fs, &base, subject, path, policy)?;
-                self.fs.chown(found.existing()?, Some(found.path.member()), self.credentials, first, second)
-                    .map(|()| 0)
+                pathname::with_entry(self.fs, &base, subject, path, policy, |fs, found| {
+                    fs.chown(found.existing()?, found.remote_object(), self.credentials, first, second)
+                        .map(|()| 0)
+                })
             }
             FACCESSAT if first & !(R_OK | W_OK | X_OK) == 0 && second & !AT_EACCESS == 0 => {
                 let subject = if second == 0 { self.credentials.real() } else { subject };
-                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Follow)?;
-                self.fs.probe_access(subject, found.existing()?, found.path.member(), first).map(|()| 0)
+                pathname::with_entry(self.fs, &base, subject, path, FinalLink::Follow, |fs, found| {
+                    fs.probe_access(subject, found, first).map(|()| 0)
+                })
             }
             _ => Err(EINVAL),
         }
@@ -1194,21 +1197,21 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let nanoseconds = i32::from_le_bytes(wire[8..].try_into().unwrap());
             *update = TimeUpdate::from_timespec(Timespec::new(seconds, nanoseconds))?;
         }
-        let (node, path) = if op == FUTIMENS {
-            (self.filesystem_node(fd)?, None)
-        } else {
-            if path.is_empty() {
-                return Err(ENOENT);
-            }
-            if path.contains(&0) {
-                return Err(EINVAL);
-            }
-            let base = self.path_base(fd as i32, path.starts_with(b"/"))?;
-            let policy = if flags == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
-            let found = pathname::lookup(self.fs, &base, self.credentials.effective(), path, policy)?;
-            (found.existing()?, Some(found.path))
-        };
-        self.fs.set_times(node, path.as_ref().map(AbsolutePath::member), self.credentials, updates)
+        if op == FUTIMENS {
+            let node = self.filesystem_node(fd)?;
+            return self.fs.set_times(node, None, self.credentials, updates);
+        }
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        if path.contains(&0) {
+            return Err(EINVAL);
+        }
+        let base = self.path_base(fd as i32, path.starts_with(b"/"))?;
+        let policy = if flags == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
+        pathname::with_entry(self.fs, &base, self.credentials.effective(), path, policy, |fs, found| {
+            fs.set_times(found.existing()?, found.remote_object(), self.credentials, updates)
+        })
     }
 
     fn mutate_paths(&mut self, caller: u32, op: u32, first: usize, total: usize) -> Result<(), u32> {

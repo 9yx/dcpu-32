@@ -319,11 +319,21 @@ impl<'a> ArchiveMount<'a> {
         result
     }
 
-    fn file_system_stats(&mut self, object: RemoteObject<'_>) -> Result<super::StatFs, u32> {
+    fn with_object<T>(
+        &mut self, object: RemoteObject<'_>, use_fid: impl FnOnce(&mut Client<'a, Exchange>, Fid) -> Result<T, u32>,
+    ) -> Result<T, u32> {
         match object {
-            RemoteObject::Open(handle) => self.client.stat_fs(self.file(handle)?.file.fid),
-            RemoteObject::Path(path) => self.with_fid(path, |client, fid| client.stat_fs(fid)),
+            RemoteObject::Open(handle) => {
+                let fid = self.file(handle)?.file.fid;
+                use_fid(&mut self.client, fid)
+            }
+            RemoteObject::Lookup(handle) => use_fid(&mut self.client, Fid(handle.0)),
+            RemoteObject::Path(path) => self.with_fid(path, use_fid),
         }
+    }
+
+    fn file_system_stats(&mut self, object: RemoteObject<'_>) -> Result<super::StatFs, u32> {
+        self.with_object(object, Client::stat_fs)
     }
 
     fn live_directory<'b>(
@@ -574,11 +584,11 @@ impl ArchivePort for ArchiveMount<'_> {
         })
     }
 
-    fn writable_at(&mut self, path: &[u8]) -> Result<bool, u32> {
+    fn writable_at(&mut self, object: RemoteObject<'_>) -> Result<bool, u32> {
         if !self.mutable_root {
             return Ok(false);
         }
-        match self.statvfs(RemoteObject::Path(path)) {
+        match self.statvfs(object) {
             Ok(info) => Ok(info.f_flag & crate::statvfs::ST_RDONLY == 0),
             Err(38 | crate::ENOTSUP) => Ok(false),
             Err(error) => Err(error),
@@ -614,13 +624,7 @@ impl ArchivePort for ArchiveMount<'_> {
             ctime: true,
             ..Default::default()
         };
-        match object {
-            RemoteObject::Open(handle) => {
-                let file = self.file(handle)?.file;
-                self.client.setattr(file.fid, request)
-            }
-            RemoteObject::Path(path) => self.with_fid(path, |client, fid| client.setattr(fid, request)),
-        }
+        self.with_object(object, |client, fid| client.setattr(fid, request))
     }
 
     fn resize(&mut self, handle: RemoteHandle, length: u64) -> Result<(), u32> {

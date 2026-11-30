@@ -1,13 +1,14 @@
 use core::ffi::{c_char, c_int, CStr};
 use dcpu32_user::{
-    chdir, chmod, close, fchdir, fchmod, fstat, fstatat, getcwd, linkat, lstat, mkdir, mkdirat, open, open_mode,
-    openat, readlink, readlinkat, rename, renameat, rmdir, seteuid, stat, symlink, symlinkat, unlinkat,
+    chdir, chmod, close, faccessat, fchdir, fchmod, fchmodat, fchownat, fstat, fstatat, getcwd,
+    linkat, lstat, mkdir, mkdirat, open, open_mode, openat, readlink, readlinkat, rename, renameat,
+    rmdir, seteuid, stat, symlink, symlinkat, unlinkat, utimensat,
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
-    stat::{Stat, S_IFLNK, S_IFMT},
+    stat::{Stat, Timespec, S_IFLNK, S_IFMT},
     walk::{walk, walk_tree, Control, Location, Visit, FTW_CHDIR, FTW_DEPTH, FTW_MOUNT, FTW_PHYS, FTW_XDEV},
     AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EACCES, EEXIST, EINVAL, ELOOP, ENOENT,
-    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_SEARCH, O_WRONLY, PATH_MAX,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_SEARCH, O_WRONLY, PATH_MAX, W_OK,
 };
 
 pub fn check() {
@@ -151,6 +152,7 @@ fn deep_creation(directory: i32) {
     let mut prefix = [0; 4];
     assert_eq!(readlinkat(directory, b"./new/alias", &mut prefix), Ok(prefix.len()));
     assert_eq!(&prefix, b"../.");
+    deep_metadata(directory);
 
     fchdir(directory).unwrap();
     let mut target = [0; 11];
@@ -161,6 +163,18 @@ fn deep_creation(directory: i32) {
     chdir(b"/").unwrap();
     unlinkat(directory, b"./new/alias", 0).unwrap();
     unlinkat(directory, b"./new", AT_REMOVEDIR).unwrap();
+}
+
+fn deep_metadata(directory: i32) {
+    let path = b"./new/alias";
+    fchmodat(directory, path, 0o600, 0).unwrap();
+    assert_eq!(fstatat(directory, b"../after", 0).unwrap().st_mode & 0o777, 0o600);
+    faccessat(directory, path, W_OK, 0).unwrap();
+    fchownat(directory, path, 45, u32::MAX, AT_SYMLINK_NOFOLLOW).unwrap();
+    let fixed = Timespec::new(1_600_000_000, 0);
+    utimensat(directory, path, Some([fixed; 2]), AT_SYMLINK_NOFOLLOW).unwrap();
+    let link = fstatat(directory, path, AT_SYMLINK_NOFOLLOW).unwrap();
+    assert_eq!((link.st_uid, link.st_mtim), (45, fixed));
 }
 
 fn deep_links(parent: i32, directory: i32) {

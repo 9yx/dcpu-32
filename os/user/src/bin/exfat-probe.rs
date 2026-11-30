@@ -692,6 +692,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
         assert_eq!(renameat(parent, &target, parent, b"moved"), Err(EROFS));
         assert_eq!(linkat(parent, &target, parent, b"hard", 0), Err(EROFS));
     }
+    check_deep_metadata(parent, &target, writable);
     let file = openat(parent, b"via", O_RDONLY, 0).unwrap();
     let info = fstat(file).unwrap();
     assert_eq!(info, fstatat(parent, &target, 0).unwrap());
@@ -707,7 +708,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
 }
 
 fn check_deep_names(parent: i32, source: &[u8; 220], writable: bool) {
-    use dcpu32_user::{fstatat, mkdirat, readlinkat, symlinkat, EEXIST, EINVAL};
+    use dcpu32_user::{fchmodat, fchownat, fstatat, mkdirat, readlinkat, symlinkat, EEXIST, EINVAL, EOPNOTSUPP};
 
     let mut path = [b'n'; 226];
     path[..2].copy_from_slice(b"./");
@@ -716,6 +717,7 @@ fn check_deep_names(parent: i32, source: &[u8; 220], writable: bool) {
     let mut target = [b'.'; 223];
     target[2] = b'/';
     target[3..].copy_from_slice(source);
+    let fixed = Timespec::new(1_600_000_000, 0);
     if writable {
         seteuid(44).unwrap();
         assert_eq!(mkdirat(parent, directory, 0o750), Err(EACCES));
@@ -728,6 +730,9 @@ fn check_deep_names(parent: i32, source: &[u8; 220], writable: bool) {
         assert_eq!(symlinkat(&target, parent, &path), Err(EEXIST));
         seteuid(0).unwrap();
         fchmod(parent, 0o755).unwrap();
+        assert_eq!(fchmodat(parent, &path, 0o600, AT_SYMLINK_NOFOLLOW), Err(EOPNOTSUPP));
+        fchownat(parent, &path, u32::MAX, 45, AT_SYMLINK_NOFOLLOW).unwrap();
+        utimensat(parent, &path, Some([fixed; 2]), AT_SYMLINK_NOFOLLOW).unwrap();
     } else {
         let mut missing = path;
         missing[2] = b'm';
@@ -739,6 +744,7 @@ fn check_deep_names(parent: i32, source: &[u8; 220], writable: bool) {
     let link = fstatat(parent, &path, AT_SYMLINK_NOFOLLOW).unwrap();
     assert_eq!((dir.st_uid, dir.st_mode & 0o777), (44, 0o750));
     assert_eq!((link.st_uid, link.st_mode & S_IFMT, link.st_size), (44, S_IFLNK, target.len() as i64));
+    assert_eq!((link.st_gid, link.st_mtim), (45, fixed));
     let mut output = [0xa5; 224];
     assert_eq!(readlinkat(parent, &path, &mut output[..2]), Ok(2));
     assert_eq!(&output[..3], b"..\xa5");
@@ -747,6 +753,34 @@ fn check_deep_names(parent: i32, source: &[u8; 220], writable: bool) {
     assert_eq!(output[target.len()], 0xa5);
     assert_eq!(readlinkat(parent, &path, &mut []), Ok(0));
     assert_eq!(readlinkat(parent, directory, &mut []), Err(EINVAL));
+}
+
+fn check_deep_metadata(parent: i32, name: &[u8], writable: bool) {
+    use dcpu32_user::{faccessat, fchmodat, fchownat, fstatat, AT_EACCESS, EPERM, R_OK, W_OK};
+
+    let fixed = Timespec::new(1_600_000_002, 0);
+    if writable {
+        fchmodat(parent, name, 0o622, 0).unwrap();
+        seteuid(45).unwrap();
+        assert_eq!(faccessat(parent, name, R_OK, 0), Ok(()));
+        assert_eq!(faccessat(parent, name, R_OK, AT_EACCESS), Err(EACCES));
+        assert_eq!(faccessat(parent, name, W_OK, AT_EACCESS), Ok(()));
+        assert_eq!(fchmodat(parent, name, 0o644, 0), Err(EPERM));
+        assert_eq!(fchownat(parent, name, 44, 45, 0), Err(EPERM));
+        assert_eq!(utimensat(parent, name, Some([fixed; 2]), 0), Err(EPERM));
+        seteuid(0).unwrap();
+        faccessat(parent, name, W_OK, 0).unwrap();
+        fchownat(parent, name, 44, 45, 0).unwrap();
+        utimensat(parent, name, Some([fixed; 2]), 0).unwrap();
+        fchmodat(parent, name, 0o640, 0).unwrap();
+    } else {
+        assert_eq!(faccessat(parent, name, W_OK, 0), Err(EROFS));
+        assert_eq!(fchmodat(parent, name, 0o644, 0), Err(EROFS));
+        assert_eq!(fchownat(parent, name, 44, 46, 0), Err(EROFS));
+        assert_eq!(utimensat(parent, name, Some([fixed; 2]), 0), Err(EROFS));
+    }
+    let stat = fstatat(parent, name, 0).unwrap();
+    assert_eq!((stat.st_uid, stat.st_gid, stat.st_mode & 0o777, stat.st_mtim), (44, 45, 0o640, fixed));
 }
 
 fn check_deep_link(parent: i32, source: &[u8]) {

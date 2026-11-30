@@ -54,6 +54,7 @@ impl RemoteHandle {
 
 pub enum RemoteObject<'a> {
     Open(RemoteHandle),
+    Lookup(LookupHandle),
     Path(&'a [u8]),
 }
 
@@ -175,7 +176,7 @@ pub trait ArchivePort {
     fn rename_entries(&mut self, _old: RemoteEntry<'_>, _new: RemoteEntry<'_>) -> Result<(), u32> {
         Err(EROFS)
     }
-    fn writable_at(&mut self, _path: &[u8]) -> Result<bool, u32> {
+    fn writable_at(&mut self, _object: RemoteObject<'_>) -> Result<bool, u32> {
         Ok(self.writable())
     }
     fn writable(&self) -> bool {
@@ -925,19 +926,20 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn probe_access(
-        &mut self, subject: AccessSubject<'_>, node: Node, path: &[u8], rights: u32,
+        &mut self, subject: AccessSubject<'_>, found: ResolvedEntry<'_>, rights: u32,
     ) -> Result<(), u32> {
+        let node = found.existing()?;
         if rights & WRITE != 0 {
             if matches!(node, Node::Archive(file) if file.is_root()) {
                 let port = self.mount(false).map_err(|_| EROFS)?;
-                if !port.writable_at(path)? {
+                if !port.writable_at(RemoteObject::Path(b""))? {
                     return Err(EROFS);
                 }
-                let stat = port.stat(path)?;
+                let stat = port.stat(b"")?;
                 return self.require_access(subject, Node::Remote(stat, None), rights);
             }
             if matches!(node, Node::Archive(_)) || (matches!(node, Node::Remote(..)) && !node.is_device_mount()
-                && !self.mount(false)?.writable_at(path)?)
+                && !self.mount(false)?.writable_at(found.remote_object().ok_or(EBADF)?)?)
             {
                 return Err(EROFS);
             }
@@ -954,7 +956,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn chmod(
-        &mut self, node: Node, path: Option<&[u8]>, credentials: &Credentials, mode: u32,
+        &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, mode: u32,
     ) -> Result<(), u32> {
         match node {
             Node::Tmp(tmp) => {
@@ -962,7 +964,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.temp().chmod(tmp, mode)
             }
             _ => {
-                let object = self.metadata_object(node, path)?;
+                let object = self.metadata_object(node, resolved)?;
                 let mode = credentials.change_mode(self.access(node)?, mode)?;
                 let change = MetadataChange { mode: Some(mode), ..MetadataChange::default() };
                 self.mount(false)?.set_metadata(object, change)
@@ -971,7 +973,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn chown(
-        &mut self, node: Node, path: Option<&[u8]>, credentials: &Credentials, uid: u32, gid: u32,
+        &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, uid: u32, gid: u32,
     ) -> Result<(), u32> {
         match node {
             Node::Tmp(tmp) => {
@@ -979,7 +981,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.temp().chown(tmp, uid, gid)
             }
             _ => {
-                let object = self.metadata_object(node, path)?;
+                let object = self.metadata_object(node, resolved)?;
                 let ownership = credentials.ownership(self.access(node)?, uid, gid)?;
                 let change = MetadataChange { ownership: Some(ownership), ..MetadataChange::default() };
                 self.mount(false)?.set_metadata(object, change)
@@ -988,7 +990,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn set_times(
-        &mut self, node: Node, path: Option<&[u8]>, credentials: &Credentials, times: [TimeUpdate; 2],
+        &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, times: [TimeUpdate; 2],
     ) -> Result<(), u32> {
         if times == [TimeUpdate::Omit; 2] {
             return Ok(());
@@ -996,7 +998,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let remote = if matches!(node, Node::Tmp(_)) {
             None
         } else {
-            Some(self.metadata_object(node, path)?)
+            Some(self.metadata_object(node, resolved)?)
         };
         let subject = credentials.effective();
         if !subject.privileged() {
@@ -1009,14 +1011,14 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.mount(false)?.set_metadata(remote.ok_or(EROFS)?, change)
     }
 
-    fn metadata_object<'b>(&self, node: Node, path: Option<&'b [u8]>) -> Result<RemoteObject<'b>, u32> {
+    fn metadata_object<'b>(&self, node: Node, resolved: Option<RemoteObject<'b>>) -> Result<RemoteObject<'b>, u32> {
         if !matches!(node, Node::Remote(..)) || node.is_device_mount() || self.remote.is_none() {
             return Err(EROFS);
         }
         if let Some(handle) = node.remote_handle() {
             Ok(RemoteObject::Open(handle))
         } else {
-            path.map(RemoteObject::Path).ok_or(EBADF)
+            resolved.ok_or(EBADF)
         }
     }
 
