@@ -89,15 +89,8 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     // Apply limits to the process billed for the trap before choosing what
     // to resume, including a process that just entered a blocking syscall.
     kernel.account_kernel(entered, interrupts::now_low());
-    let selected = loop {
-        let selected = kernel.selected(write_user);
-        kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
-        let leases = unsafe { (&mut *memory).take_released_mappings() };
-        kernel.notify_mapping_releases(leases);
-        if !selected.is_null() || leases == 0 {
-            break selected;
-        }
-    };
+    let selected = kernel.selected(write_user);
+    let selected = release_retired_mappings(kernel, unsafe { &mut *memory }, selected);
     if timer_irq || kernel.dispatch_quantum() != quantum || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());
     }
@@ -126,7 +119,7 @@ pub extern "C" fn kernel_wake() -> *mut Context {
     }
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
     let selected = kernel.select_after_idle(|root, address, bytes| unsafe { (&mut *memory).write_user(root, address, bytes) });
-    kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
+    let selected = release_retired_mappings(kernel, unsafe { &mut *memory }, selected);
     if timer_irq || kernel.dispatch_quantum() != quantum {
         interrupts::arm(kernel.timer_delay());
     }
@@ -135,6 +128,20 @@ pub extern "C" fn kernel_wake() -> *mut Context {
     }
     kernel.account_dispatch(interrupts::now_low());
     selected
+}
+
+fn release_retired_mappings(
+    kernel: &mut Kernel, memory: &mut ForkMemory, mut selected: *mut Context,
+) -> *mut Context {
+    loop {
+        kernel.release_retired(|root| memory.release_process(root));
+        let leases = memory.take_released_mappings();
+        kernel.notify_mapping_releases(leases);
+        if !selected.is_null() || leases == 0 {
+            return selected;
+        }
+        selected = kernel.select_after_idle(|root, address, bytes| memory.write_user(root, address, bytes));
+    }
 }
 
 #[cfg(not(test))]

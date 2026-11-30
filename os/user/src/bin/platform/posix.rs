@@ -76,6 +76,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_borrow_shared(dcpu32_user::vm::borrow_shared_caller)
         .with_shared_leases(dcpu32_user::vm::shared_leases_caller)
         .with_write_times_ack(dcpu32_user::vm::acknowledge_write_times)
+        .with_released_write_times(dcpu32_user::vm::released_write_times)
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_session(terminal_session)
         .with_terminal_signal(terminal_signal)
@@ -105,6 +106,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
     }
     let mut enabled = false;
     loop {
+        server.retry_file_mapping_releases();
         let watch_uart = server.watches_terminal();
         if watch_uart != enabled {
             enabled = watch_uart;

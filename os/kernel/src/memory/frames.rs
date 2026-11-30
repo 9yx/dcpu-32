@@ -1,5 +1,5 @@
 //! Free board RAM allocation and reference counts for shared pages.
-use super::{file_end, PageGrant, ASID_LIMIT, ENOMEM, FRAME, PAGE};
+use super::{file_end, PageGrant, ASID_LIMIT, EINVAL, ENOMEM, FRAME, PAGE};
 use dcpu32_os_abi::vm::FILE_MAPPING_SLOTS;
 
 const PAGES: usize = (ASID_LIMIT / PAGE) as usize;
@@ -119,6 +119,18 @@ impl FramePool {
         self.pending_write_times &= !leases;
     }
 
+    pub fn begin_released_write_sync(&mut self, leases: u64) -> Result<u64, u32> {
+        let mut remaining = leases;
+        while remaining != 0 {
+            let index = remaining.trailing_zeros() as usize;
+            if self.leases[index] != 0 {
+                return Err(EINVAL);
+            }
+            remaining &= remaining - 1;
+        }
+        Ok(self.begin_write_sync(leases).1)
+    }
+
     pub fn mark_read_only_lease(&mut self, lease: u32) {
         debug_assert!(self.unused_lease(lease) || self.read_only_lease(lease));
         self.read_only_leases |= 1 << (lease - 1);
@@ -152,8 +164,8 @@ impl FramePool {
         if *references == 0 {
             self.read_only_leases &= !(1 << (lease - 1));
             self.borrowed_leases &= !(1 << (lease - 1));
-            self.written_leases &= !(1 << (lease - 1));
-            self.pending_write_times &= !(1 << (lease - 1));
+            // A previous msync may still owe an ACK. Keep later writes
+            // separate until the POSIX service consumes the release.
             self.released_leases |= 1 << (lease - 1);
         }
     }

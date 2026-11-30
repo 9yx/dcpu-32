@@ -30,6 +30,10 @@ pub const SHARED_LEASES_CALLER: u32 = 75;
 /// Acknowledge successful timestamp updates from the POSIX service.
 /// The low and high halves of the completed lease bitmap are in B and C.
 pub const ACK_MAPPED_WRITE_TIMES: u32 = 76;
+/// Collect pending timestamps for leases whose last page was released.
+/// The POSIX service sends the release bitmap in B/C and receives the
+/// subset needing a timestamp update in B/C.
+pub const RELEASED_WRITE_TIMES: u32 = 77;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
 

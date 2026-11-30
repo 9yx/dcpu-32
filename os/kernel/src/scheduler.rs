@@ -1112,6 +1112,15 @@ impl Kernel {
                     Err(error) => self.tasks[SERVER].error(error),
                 }
             }
+            (vm::RELEASED_WRITE_TIMES, SERVER) => {
+                let [low, high, _, _] = frame.payload();
+                let leases = u64::from(low) | (u64::from(high) << 32);
+                let mut pending = 0;
+                match transfer(BufferOperation::BeginReleasedWriteSync { leases, output: &mut pending }) {
+                    Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [pending as u32, (pending >> 32) as u32, 0, 0]),
+                    Err(error) => self.tasks[SERVER].error(error),
+                }
+            }
             (1, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 self.call(SERVER, caller)
             }

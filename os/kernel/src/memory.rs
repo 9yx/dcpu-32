@@ -153,6 +153,10 @@ impl ForkMemory {
                 *output = self.begin_write_sync_in(0, leases, roots);
                 Ok(())
             }
+            BufferOperation::BeginReleasedWriteSync { leases, output } => {
+                *output = self.frames.begin_released_write_sync(leases)?;
+                Ok(())
+            }
             BufferOperation::AcknowledgeMappedWriteTimes { leases } => {
                 self.frames.acknowledge_write_times(leases);
                 Ok(())

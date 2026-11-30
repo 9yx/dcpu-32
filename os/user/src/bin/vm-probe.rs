@@ -181,6 +181,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     unsafe { shared_mappings() };
     unsafe { file_mappings() };
     unsafe { shared_tmp_file() };
+    unsafe { last_shared_mapping_times() };
     unsafe { mapping_file_lifetime() };
     unsafe { check_address_limit() };
     fill_timer_slots();
@@ -558,6 +559,51 @@ unsafe fn shared_tmp_file() {
     assert_eq!(msync(readonly, 2 * PAGE, MS_SYNC), Err(ENOMEM));
     munmap(readonly, PAGE).unwrap();
     munmap(mapped, 3 * PAGE).unwrap();
+}
+
+unsafe fn last_shared_mapping_times() {
+    use dcpu32_user::{close, fstat, open_mode, pwrite, unlink};
+    use dcpu32_user::signal::{pause, SIGALRM};
+    use dcpu32_user::stat::Timespec;
+    use dcpu32_user::time::{alarm, clock_gettime, clock_settime, CLOCK_REALTIME};
+
+    let path = b"/tmp/vm-unmap-times";
+    let fd = open_mode(path, MAPPING_CREATE, 0o600).unwrap();
+    assert_eq!(pwrite(fd, b"x", 0), Ok(1));
+    let initial = fstat(fd).unwrap();
+    let clock = clock_gettime(CLOCK_REALTIME).unwrap();
+    clock_settime(CLOCK_REALTIME, Timespec::new(clock.tv_sec + 1, 0)).unwrap();
+
+    let writable = mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, fd, 0).unwrap();
+    let reader = mmap(ptr::null_mut(), PAGE, PROT_READ, MAP_SHARED, fd, 0).unwrap();
+    writable.write_volatile(b'y');
+    munmap(writable, PAGE).unwrap();
+    assert_eq!(reader.read_volatile(), b'y');
+    assert_eq!(fstat(fd).unwrap().st_mtim, initial.st_mtim);
+    munmap(reader, PAGE).unwrap();
+    let unmapped = fstat(fd).unwrap();
+    assert_ne!(unmapped.st_mtim, initial.st_mtim);
+    assert_ne!(unmapped.st_ctim, initial.st_ctim);
+    assert_eq!(unmapped.st_atim, initial.st_atim);
+
+    clock_settime(CLOCK_REALTIME, Timespec::new(clock.tv_sec + 2, 0)).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        let writable = mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, fd, 0).unwrap();
+        writable.write_volatile(b'z');
+        close(fd).unwrap();
+        alarm(1);
+        let _ = pause();
+        exit(99);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, SIGALRM)));
+    let exited = fstat(fd).unwrap();
+    assert_ne!(exited.st_mtim, unmapped.st_mtim);
+    assert_ne!(exited.st_ctim, unmapped.st_ctim);
+    assert_eq!(exited.st_atim, unmapped.st_atim);
+    clock_settime(CLOCK_REALTIME, clock).unwrap();
+    close(fd).unwrap();
+    unlink(path).unwrap();
 }
 
 fn assert_tmp_slot_available() {

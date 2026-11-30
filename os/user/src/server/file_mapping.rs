@@ -5,7 +5,7 @@ use dcpu32_os_abi::vm::{
 };
 
 use crate::{
-    archive::BlockDevice, descriptors::OpenFile, stat::{S_IFMT, S_IFREG, Stat},
+    archive::BlockDevice, descriptors::OpenFile, filesystem::Node, stat::{S_IFMT, S_IFREG, Stat},
     EACCES, EINVAL, EIO, ENODEV, ENOMEM, ENOTSUP, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDWR,
 };
 
@@ -17,6 +17,8 @@ pub(super) type MapShared = fn(
 ) -> Result<u32, u32>;
 pub(super) type BorrowShared = fn(u32, u32, SharedMapping, bool) -> Result<u32, u32>;
 pub(super) type SharedLeases = fn(u32, u32, u32) -> Result<(u64, u64), u32>;
+
+const MAPPING_RELEASE_RETRY_US: u64 = 10_000;
 
 impl<D: BlockDevice> Server<'_, D> {
     pub const fn with_mapping_publish(mut self, publish: Publish) -> Self {
@@ -44,6 +46,16 @@ impl<D: BlockDevice> Server<'_, D> {
         self
     }
 
+    pub const fn with_released_write_times(mut self, collect: fn(u64) -> Result<u64, u32>) -> Self {
+        self.released_write_times = collect;
+        self
+    }
+
+    fn publish_write_times(&mut self, node: Node, bit: u64) -> Result<(), u32> {
+        self.fs.mark_mapped_write(node)?;
+        (self.acknowledge_write_times)(bit)
+    }
+
     pub(super) fn sync_mapped_range(
         &mut self, caller: u32, address: u32, length: u32, flags: u32,
     ) -> Result<(), u32> {
@@ -60,8 +72,7 @@ impl<D: BlockDevice> Server<'_, D> {
             leases &= leases - 1;
             let node = self.files.shared_mapping_node(lease).ok_or(EIO)?;
             if pending_times & bit != 0 {
-                self.fs.mark_mapped_write(node)?;
-                (self.acknowledge_write_times)(bit)?;
+                self.publish_write_times(node, bit)?;
             }
             if mode == MS_SYNC {
                 self.fs.sync(node, true)?;
@@ -166,18 +177,73 @@ impl<D: BlockDevice> Server<'_, D> {
                 Ok(())
             })
         };
-        if result.is_err() && fresh {
+        if result.is_ok() {
+            // A new alias revived this lease. The kernel still owns its
+            // dirty bits, so a later msync or release can publish them.
+            self.pending_mapping_releases &= !(1 << (lease - 1));
+            if self.pending_mapping_releases == 0 {
+                self.mapping_release_deadline = None;
+            }
+        } else if fresh {
             self.files.release_mapping(lease);
         }
         result
     }
 
-    pub fn release_file_mappings(&mut self, mut leases: u64) {
+    pub fn release_file_mappings(&mut self, leases: u64) {
+        let unfinished = self.finish_mapping_releases(leases);
+        self.pending_mapping_releases = (self.pending_mapping_releases & !leases) | unfinished;
+        if self.pending_mapping_releases != 0 && self.mapping_release_deadline.is_none() {
+            self.mapping_release_deadline = (self.poll_clock)().ok()
+                .map(|now| now.saturating_add(MAPPING_RELEASE_RETRY_US));
+        }
+    }
+
+    pub fn retry_file_mapping_releases(&mut self) {
+        let Some(deadline) = self.mapping_release_deadline else { return; };
+        if (self.poll_clock)().is_ok_and(|now| now >= deadline) {
+            self.mapping_release_deadline = None;
+            self.release_file_mappings(self.pending_mapping_releases);
+        }
+    }
+
+    fn finish_mapping_releases(&mut self, mut leases: u64) -> u64 {
+        let mut unfinished = 0;
+        let mut tmp_leases = 0;
+        let mut candidates = leases;
+        while candidates != 0 {
+            let index = candidates.trailing_zeros();
+            if matches!(self.files.shared_mapping_node(index + 1), Some(Node::Tmp(_))) {
+                tmp_leases |= 1 << index;
+            }
+            candidates &= candidates - 1;
+        }
+        let pending = if tmp_leases == 0 {
+            0
+        } else {
+            match (self.released_write_times)(tmp_leases) {
+                Ok(pending) => pending,
+                Err(_) => {
+                    unfinished = tmp_leases;
+                    leases &= !tmp_leases;
+                    0
+                }
+            }
+        };
         while leases != 0 {
-            let bit = leases.trailing_zeros();
+            let index = leases.trailing_zeros();
+            let bit = 1 << index;
             leases &= leases - 1;
-            self.files.release_mapping(bit + 1);
+            if pending & bit != 0
+                && self.files.shared_mapping_node(index + 1)
+                    .ok_or(EIO).and_then(|node| self.publish_write_times(node, bit)).is_err()
+            {
+                unfinished |= bit;
+                continue;
+            }
+            self.files.release_mapping(index + 1);
         }
         self.fs.close_released(self.files.take_closed_remote());
+        unfinished
     }
 }

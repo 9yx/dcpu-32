@@ -26,8 +26,9 @@ with tempfile.TemporaryDirectory() as temporary:
     for image in images:
         for cache in ([], ["--no-cache"]):
             result = subprocess.run(
-                [emulator, "run", image, "30000000", "--ram-mib", "16", "--disk-ro", disk, *cache],
-                capture_output=True,
+                [emulator, "run", image, "30000000", "--ram-mib", "16",
+                 "--disk-ro", disk, "--console", *cache],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
             )
             assert result.returncode == 0, result
             assert result.stdout == b"vm ok\nconsole: stopped\n", result

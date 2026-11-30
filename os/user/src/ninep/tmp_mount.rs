@@ -524,6 +524,7 @@ mod tests {
         static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
         static FAIL_TIMES: Cell<bool> = const { Cell::new(false) };
         static PENDING_TIMES: Cell<u64> = const { Cell::new(0) };
+        static RETRY_CLOCK: Cell<u64> = const { Cell::new(0) };
         static MOCK_PAGES: Cell<bool> = const { Cell::new(false) };
         static NEXT_IOUNIT: Cell<Option<u32>> = const { Cell::new(None) };
         static READ_EVENTS: RefCell<std::vec::Vec<(u64, u32)>> = const {
@@ -691,7 +692,9 @@ mod tests {
                 assert_eq!(bits, 1);
                 PENDING_TIMES.set(PENDING_TIMES.get() & !bits);
                 Ok(())
-            });
+            })
+            .with_released_write_times(|bits| Ok(PENDING_TIMES.get() & bits))
+            .with_poll_clock(|| Ok(RETRY_CLOCK.get()));
         let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
         assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR | O_CREAT, 0o600, 0]), [0; 4]);
         let [status, fd, _, _] = call([OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"),
@@ -723,6 +726,47 @@ mod tests {
         assert_eq!(call([MSYNC, START, PAGE_SIZE, MS_SYNC]), [EIO, 0, 0, 0]);
         assert_eq!(PENDING_TIMES.get(), 0);
         assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0), (TFSYNC, 1)]);
+
+        PENDING_TIMES.set(1);
+        FAIL_TIMES.set(true);
+        server.release_file_mappings(1);
+        assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0)]);
+        assert_eq!(server.io_deadline(), Some(10_000));
+        assert_eq!(PENDING_TIMES.get(), 1);
+        server.retry_file_mapping_releases();
+        assert!(WRITE_EVENTS.with_borrow(|events| events.is_empty()));
+        RETRY_CLOCK.set(10_000);
+        FAIL_TIMES.set(false);
+        server.retry_file_mapping_releases();
+        assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0)]);
+        assert_eq!(server.io_deadline(), None);
+        assert_eq!(PENDING_TIMES.get(), 0);
+
+        let map_again = |server: &mut Server<'_, NoDisk>| {
+            let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
+            assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR, 0, 0]), [0; 4]);
+            let [status, fd, _, _] = call([OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"),
+                u32::from_le_bytes(*b"/m\0\0")]);
+            assert_eq!(status, 0);
+            assert_eq!(call([MAP_SHARED_FILE, fd, 0, SharedMapRequest::BYTES as u32]), [0, START, 0, 0]);
+            assert_eq!(call([CLOSE, fd, 0, 0]), [0; 4]);
+        };
+        map_again(&mut server);
+        PENDING_TIMES.set(1);
+        FAIL_TIMES.set(true);
+        server.release_file_mappings(1);
+        assert_eq!(server.io_deadline(), Some(20_000));
+        assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0)]);
+        map_again(&mut server);
+        assert_eq!(server.io_deadline(), None);
+        RETRY_CLOCK.set(20_000);
+        FAIL_TIMES.set(false);
+        server.retry_file_mapping_releases();
+        assert!(WRITE_EVENTS.with_borrow(|events| events.is_empty()));
+        assert_eq!(PENDING_TIMES.get(), 1);
+        server.release_file_mappings(1);
+        assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0)]);
+        assert_eq!(PENDING_TIMES.get(), 0);
     }
 
     #[test]

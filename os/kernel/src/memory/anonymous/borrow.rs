@@ -228,6 +228,10 @@ mod tests {
         let unrelated = VmRequest { root: client, address: START + 7 * PAGE, ..replace };
         assert_eq!(unsafe { memory.virtual_memory_in(base, unrelated) }, Ok(unrelated.address));
         assert_eq!(memory.take_released_mappings(), 0);
+        assert_eq!(memory.frames.begin_released_write_sync(1), Err(EINVAL));
+        assert!(retry(&mut memory, client, writable.address));
+        assert_eq!(memory.begin_write_sync_in(base, 1, &[client]), 1);
+        assert!(retry(&mut memory, client, writable.address));
         let remove = VmRequest { operation: UNMAP, length: 5 * PAGE, ..read_only };
         assert_eq!(unsafe { memory.virtual_memory_in(base, remove) }, Ok(0));
         assert_eq!(memory.take_released_mappings(), 0);
@@ -236,6 +240,13 @@ mod tests {
         }, Ok(0));
         assert_eq!(memory.take_released_mappings(), 1);
         assert!(memory.frames.unused_lease(1));
+        // The earlier msync ACK can arrive after the last alias disappears.
+        // The intervening write must still be published by the release handler.
+        memory.frames.acknowledge_write_times(1);
+        assert_eq!(memory.frames.begin_released_write_sync(1), Ok(1));
+        assert_eq!(memory.frames.begin_released_write_sync(1), Ok(1));
+        memory.frames.acknowledge_write_times(1);
+        assert_eq!(memory.frames.begin_released_write_sync(1), Ok(0));
         let table = tables(client).table(START / (PAGE * ENTRIES)).unwrap();
         assert_eq!(memory.frames.grant_table(table), None);
         assert_eq!(unsafe {

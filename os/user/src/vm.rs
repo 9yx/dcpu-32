@@ -5,7 +5,7 @@ pub use dcpu32_os_abi::vm::{
 };
 use dcpu32_os_abi::vm::{
     PreparedMapping, SharedMapRequest, SharedMapping, ACK_MAPPED_WRITE_TIMES, BORROW_SHARED_CALLER, FILE_MAPPING_SLOTS,
-    MAP, MAP_SHARED_CALLER, PROTECT, PUBLISH_FILE_CALLER, SHARED_LEASES_CALLER, UNMAP,
+    MAP, MAP_SHARED_CALLER, PROTECT, PUBLISH_FILE_CALLER, RELEASED_WRITE_TIMES, SHARED_LEASES_CALLER, UNMAP,
 };
 
 use crate::{
@@ -171,6 +171,15 @@ pub fn shared_leases_caller(caller: u32, address: u32, length: u32) -> Result<(u
 pub fn acknowledge_write_times(leases: u64) -> Result<(), u32> {
     let reply = crate::transport::invoke(ACK_MAPPED_WRITE_TIMES, 0, [leases as u32, (leases >> 32) as u32, 0, 0]);
     if reply.status == 0 { Ok(()) } else { Err(reply.words[0]) }
+}
+
+pub fn released_write_times(leases: u64) -> Result<u64, u32> {
+    let reply = crate::transport::invoke(RELEASED_WRITE_TIMES, 0, [leases as u32, (leases >> 32) as u32, 0, 0]);
+    if reply.status == 0 {
+        Ok(u64::from(reply.words[0]) | (u64::from(reply.words[1]) << 32))
+    } else {
+        Err(reply.words[0])
+    }
 }
 
 /// Synchronize whole mapped pages intersecting this range.
