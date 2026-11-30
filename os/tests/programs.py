@@ -145,6 +145,7 @@ parser.add_argument("bins", type=Path)
 parser.add_argument("--shell-image")
 parser.add_argument("--shell-9p-image")
 parser.add_argument("--large", action="store_true")
+parser.add_argument("--programs-9p-image", help="9P boot image for the large-file benchmark")
 args = parser.parse_args()
 programs = {
     f"bin/{name}": (args.bins / name).read_bytes() for name in ("sh", "cat", "wc")
@@ -158,17 +159,22 @@ with tempfile.TemporaryDirectory() as directory:
         payload = b"abcdefg\n" * 1_048_576
         disk(volume, programs, {"data": payload, "script": b"wc -l /data\n"})
         digest = hashlib.sha256(volume.read_bytes()).hexdigest()
-        before = perf_counter()
-        result = run(args.image, volume, 4_000_000_000)
-        duration = perf_counter() - before
-        expect(result, b"1048576 /data\nshell status 0\n")
-        print(f"wc -l: 1048576 LF from {len(payload)} bytes; guest exit 0")
+        profiles = [("direct", args.image)]
+        if args.programs_9p_image is not None:
+            profiles.append(("9P2000.L", args.programs_9p_image))
+        print(f"wc -l: 1048576 expected LF from {len(payload)} bytes")
         print("wc and dcpu32-user 0.1.0; static no_std Rust; file buffer 4096 bytes; disk sector 512 bytes")
         print(f"ustar sha256 {digest}")
         print(f"wc ELF sha256 {hashlib.sha256(programs['bin/wc']).hexdigest()}")
-        print(f"RAM image sha256 {hashlib.sha256(Path(args.image).read_bytes()).hexdigest()}")
-        print(re.search(rb"Halted steps=\d+ retired=\d+", result.stderr)[0].decode())
-        print(f"whole emulator run: {duration:.3f} s, {8 / duration:.3f} MiB/s")
+        for profile, image in profiles:
+            before = perf_counter()
+            result = run(image, volume, 4_000_000_000)
+            duration = perf_counter() - before
+            expect(result, b"1048576 /data\nshell status 0\n")
+            print(f"{profile}: 1048576 LF; guest exit 0")
+            print(f"RAM image sha256 {hashlib.sha256(Path(image).read_bytes()).hexdigest()}")
+            print(re.search(rb"Halted steps=\d+ retired=\d+", result.stderr)[0].decode())
+            print(f"whole emulator run: {duration:.3f} s, {len(payload) / (1 << 20) / duration:.3f} MiB/s")
     else:
         programs["bin/unlink"] = (args.bins / "unlink").read_bytes()
         programs["bin/touch"] = (args.bins / "touch").read_bytes()

@@ -11,7 +11,7 @@ cat sh | wc -c
 exit
 ```
 
-Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образ `target/os/shell.bin` и диск `target/os/shell.ustar` с программами `sh`, `cat`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `tty` и `stty` в `/bin`.
+Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `cat`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `tty` и `stty` в `/bin`.
 
 ## Что поддерживает оболочка
 
@@ -327,4 +327,4 @@ esac
 3. [cat](src/bin/cat.rs) читает файл через POSIX-сервер и пишет в канал. [wc](src/bin/wc.rs) читает другой конец и обновляет [счётчики](src/count.rs). Ядро возвращает оболочке статусы через `waitpid`.
 4. [Таблица заданий](src/shell/jobs.rs) связывает каждый статус с конкретной стадией. [Адаптер переднего плана](src/shell/foreground.rs) возвращает терминал оболочке после остановки и передаёт его обратно при `fg`. [Проверка с живым терминалом](../tests/shell-jobs.py) запускает тот же конвейер на прямом и 9P-образах.
 
-`make -C os check` проверяет сценарии из [programs.py](../tests/programs.py) на нативных ELF. `make -C os bench-wc` проверяет `wc -l` на файле 8 МиБ из [критерия ABI](../../docs/abi.md) и выводит хеши, число шагов и время всего запуска эмулятора.
+`make -C os check` проверяет сценарии из [programs.py](../tests/programs.py) на нативных ELF. `make -C os bench-wc` запускает один ELF `wc -l` на одном файле 8 МиБ из [критерия ABI](../../docs/abi.md) в прямом профиле и с корнем через 9P. Для каждого прогона команда проверяет число строк и выводит хеши, число шагов и время всего запуска эмулятора.

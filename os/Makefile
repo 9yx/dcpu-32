@@ -8,8 +8,9 @@ EMU := $(ROOT)/target/release/dcpu32
 GUEST = RUSTC="$(GUEST_RUSTC)" LLVM_CONFIG="$(LLVM_CONFIG)" cargo
 FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
+INTERACTIVE_STEPS := 18446744073709551615
 
-.PHONY: image run check shell-image shell shell-9p exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
+.PHONY: image run check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
 image:
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bins
 	$(GUEST) build $(FLAGS) -p dcpu32-programs --bins
@@ -23,24 +24,28 @@ run: image
 $(OUT)/shell.bin: image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server" "$@"
 
-shell-image: $(OUT)/shell.bin
+$(OUT)/shell-9p.bin: image
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server"
+
+shell-image: $(OUT)/shell-9p.bin $(OUT)/shell.bin $(OUT)/shell.ustar
+
+$(OUT)/shell.ustar: image
 	install -d "$(OUT)/shell-root/bin"
 	install -m 755 "$(BINS)/sh" "$(BINS)/cat" "$(BINS)/wc" "$(BINS)/unlink" "$(BINS)/touch" "$(BINS)/date" "$(BINS)/time" "$(BINS)/nice" "$(BINS)/renice" "$(BINS)/id" "$(BINS)/ps" "$(BINS)/getconf" "$(BINS)/tty" "$(BINS)/stty" "$(BINS)/chmod" "$(OUT)/shell-root/bin"
 	install -m 755 "$(BINS)/test" "$(OUT)/shell-root/bin/test"
 	install -m 755 "$(BINS)/test" "$(OUT)/shell-root/bin/["
 	install -m 755 "$(BINS)/mkdir" "$(BINS)/rmdir" "$(BINS)/ln" "$(BINS)/rm" "$(BINS)/cp" "$(BINS)/mv" "$(BINS)/printf" "$(BINS)/mkfifo" "$(OUT)/shell-root/bin"
-	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$(OUT)/shell.ustar" bin bin/sh bin/cat bin/wc bin/unlink bin/touch bin/date bin/time bin/nice bin/renice bin/id bin/ps bin/getconf bin/tty bin/stty bin/test "bin/[" bin/chmod bin/mkdir bin/rmdir bin/ln bin/rm bin/cp bin/mv bin/printf bin/mkfifo
+	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$@" bin bin/sh bin/cat bin/wc bin/unlink bin/touch bin/date bin/time bin/nice bin/renice bin/id bin/ps bin/getconf bin/tty bin/stty bin/test "bin/[" bin/chmod bin/mkdir bin/rmdir bin/ln bin/rm bin/cp bin/mv bin/printf bin/mkfifo
 
-shell: shell-image
+shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
-	"$(EMU)" run "$(OUT)/shell.bin" 100000000 --ram-mib 16 --console --disk-ro "$(OUT)/shell.ustar"
+	"$(EMU)" run "$(OUT)/shell-9p.bin" $(INTERACTIVE_STEPS) --ram-mib 16 --console --disk-ro "$(OUT)/shell.ustar"
 
-$(OUT)/shell-9p.bin: image
-	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server"
+shell-9p: shell
 
-shell-9p: shell-image $(OUT)/shell-9p.bin
+shell-direct: $(OUT)/shell.bin $(OUT)/shell.ustar
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
-	"$(EMU)" run "$(OUT)/shell-9p.bin" 100000000 --ram-mib 16 --console --disk-ro "$(OUT)/shell.ustar"
+	"$(EMU)" run "$(OUT)/shell.bin" $(INTERACTIVE_STEPS) --ram-mib 16 --console --disk-ro "$(OUT)/shell.ustar"
 
 exfat-image:
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user -p dcpu32-programs \
@@ -57,29 +62,32 @@ exfat-check: exfat-image
 $(OUT)/graphics.bin: image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/gdi-demo" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
 
-graphics: shell-image $(OUT)/graphics.bin
+graphics: $(OUT)/shell.ustar $(OUT)/graphics.bin
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32 --features sdl3
 	"$(EMU)" run "$(OUT)/graphics.bin" 46000000 --ram-mib $(GRAPHICS_RAM_MIB) --hgc --disk-ro "$(OUT)/shell.ustar"
 
-graphics-check: shell-image $(OUT)/graphics.bin
+graphics-check: $(OUT)/shell.ustar $(OUT)/graphics.bin
 	DCPU32_GRAPHICS_IMAGE="$(OUT)/graphics.bin" DCPU32_GRAPHICS_ARCHIVE="$(OUT)/shell.ustar" DCPU32_GRAPHICS_RAM_MIB=$(GRAPHICS_RAM_MIB) cargo test --locked --target-dir "$(OUT)" -p os-image --test graphics -- --ignored
 
 $(OUT)/user-window.bin: image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/user-demo" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
 
-user-window: shell-image $(OUT)/user-window.bin
+user-window: $(OUT)/shell.ustar $(OUT)/user-window.bin
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32 --features sdl3
-	"$(EMU)" run "$(OUT)/user-window.bin" 18446744073709551615 --ram-mib $(GRAPHICS_RAM_MIB) --hgc --console --disk-ro "$(OUT)/shell.ustar"
+	"$(EMU)" run "$(OUT)/user-window.bin" $(INTERACTIVE_STEPS) --ram-mib $(GRAPHICS_RAM_MIB) --hgc --console --disk-ro "$(OUT)/shell.ustar"
 
-user-window-check: shell-image $(OUT)/user-window.bin
+user-window-check: $(OUT)/shell.ustar $(OUT)/user-window.bin
 	DCPU32_USER_WINDOW_IMAGE="$(OUT)/user-window.bin" DCPU32_GRAPHICS_ARCHIVE="$(OUT)/shell.ustar" DCPU32_GRAPHICS_RAM_MIB=$(GRAPHICS_RAM_MIB) cargo test --locked --release --target-dir "$(OUT)" -p os-image --test user_window -- --ignored
 
 $(OUT)/programs.bin: image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/programs-probe" "$(BINS)/posix-server" "$@"
 
-bench-wc: $(OUT)/programs.bin
+$(OUT)/programs-9p.bin: image
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/programs-probe" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server"
+
+bench-wc: $(OUT)/programs.bin $(OUT)/programs-9p.bin
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
-	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --large
+	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --large --programs-9p-image "$(OUT)/programs-9p.bin"
 
 check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace

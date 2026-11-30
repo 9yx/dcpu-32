@@ -13,7 +13,8 @@ dcpu32_user::entry!(run);
 
 fn run() -> i32 {
     let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
-    let overlay = stat(b"/tmp").unwrap().st_ino;
+    let tmp_inode = stat(b"/tmp").unwrap().st_ino;
+    let dev_inode = stat(b"/dev").unwrap().st_ino;
     let mut entries = [DirEntry::EMPTY; 1];
     for name in [
         b".".as_slice(),
@@ -23,11 +24,14 @@ fn run() -> i32 {
         b"data",
         b"alias",
         b"tmp",
+        b"dev",
     ] {
         assert_eq!(read_dir(root, &mut entries, 0), Ok(1));
         assert_eq!(entries[0].name(), name);
-        if name == b"tmp" {
-            assert_eq!((entries[0].d_ino, entries[0].d_type), (overlay, DT_DIR));
+        match name {
+            b"tmp" => assert_eq!((entries[0].d_ino, entries[0].d_type), (tmp_inode, DT_DIR)),
+            b"dev" => assert_eq!((entries[0].d_ino, entries[0].d_type), (dev_inode, DT_DIR)),
+            _ => (),
         }
     }
     assert_eq!(read_dir(root, &mut entries, 0), Ok(0));
