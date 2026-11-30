@@ -4,3 +4,4 @@ import Dcpu.NativeRelocations
 import Dcpu.BoardProofs
 import Dcpu.MmuProofs
 import Dcpu.Tlb
+import Dcpu.SharedFrames
