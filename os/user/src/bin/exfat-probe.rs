@@ -707,7 +707,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
 }
 
 fn check_deep_names(parent: i32, source: &[u8; 220], writable: bool) {
-    use dcpu32_user::{fstatat, mkdirat, symlinkat, EEXIST};
+    use dcpu32_user::{fstatat, mkdirat, readlinkat, symlinkat, EEXIST, EINVAL};
 
     let mut path = [b'n'; 226];
     path[..2].copy_from_slice(b"./");
@@ -739,6 +739,14 @@ fn check_deep_names(parent: i32, source: &[u8; 220], writable: bool) {
     let link = fstatat(parent, &path, AT_SYMLINK_NOFOLLOW).unwrap();
     assert_eq!((dir.st_uid, dir.st_mode & 0o777), (44, 0o750));
     assert_eq!((link.st_uid, link.st_mode & S_IFMT, link.st_size), (44, S_IFLNK, target.len() as i64));
+    let mut output = [0xa5; 224];
+    assert_eq!(readlinkat(parent, &path, &mut output[..2]), Ok(2));
+    assert_eq!(&output[..3], b"..\xa5");
+    assert_eq!(readlinkat(parent, &path, &mut output), Ok(target.len()));
+    assert_eq!(&output[..target.len()], &target);
+    assert_eq!(output[target.len()], 0xa5);
+    assert_eq!(readlinkat(parent, &path, &mut []), Ok(0));
+    assert_eq!(readlinkat(parent, directory, &mut []), Err(EINVAL));
 }
 
 fn check_deep_link(parent: i32, source: &[u8]) {

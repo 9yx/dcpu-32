@@ -944,7 +944,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         if op == MKDIR_PATH {
             let mode = self.pathname.mode;
-            return self.pathname.take_entry(&self.cwd.relative(), self.fs, self.credentials, |fs, found| {
+            return self.pathname.take_entry(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Entry, |fs, found| {
                 fs.mkdir(found, self.credentials, mode, || self.files.tmp_pins() | self.process_pins).map(|()| 0)
             });
         }
@@ -952,7 +952,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             if op == RMDIR_PATH && self.pathname.ends_in_dot() {
                 return Err(EINVAL);
             }
-            return self.pathname.take_entry(&self.cwd.relative(), self.fs, self.credentials, |fs, found| {
+            return self.pathname.take_entry(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Entry, |fs, found| {
                 fs.remove(found, self.credentials, op == RMDIR_PATH).map(|()| 0)
             });
         }
@@ -1061,10 +1061,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn readlink_at(&mut self, caller: u32, dirfd: i32, capacity: usize) -> Result<u32, u32> {
-        let found = self.take_at(dirfd, FinalLink::NoFollow)?;
+        let base = self.take_at_base(dirfd)?;
         let mut target = [0; PATH_MAX - 1];
-        let limit = capacity.min(target.len());
-        let count = self.fs.read_link(found.existing()?, found.path.member(), &mut target[..limit])?;
+        let count = self.pathname.take_entry(&base, self.fs, self.credentials, FinalLink::NoFollow, |fs, found| {
+            fs.read_entry_link(found, &mut target)
+        })?.min(capacity);
         if count != 0 {
             (self.copy_caller)(caller, &target[..count])?;
         }

@@ -200,9 +200,10 @@ impl Pathname {
 
     pub(crate) fn take_entry<D: BlockDevice, T>(
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
+        final_link: FinalLink,
         use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
     ) -> Result<T, u32> {
-        with_entry(fs, base, credentials.effective(), self.consume()?, FinalLink::Entry, use_entry)
+        with_entry(fs, base, credentials.effective(), self.consume()?, final_link, use_entry)
     }
 
     pub(crate) fn take_stat<D: BlockDevice>(

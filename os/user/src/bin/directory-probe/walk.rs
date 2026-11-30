@@ -1,7 +1,7 @@
 use core::ffi::{c_char, c_int, CStr};
 use dcpu32_user::{
     chdir, chmod, close, fchdir, fchmod, fstat, fstatat, getcwd, linkat, lstat, mkdir, mkdirat, open, open_mode,
-    openat, rename, renameat, rmdir, seteuid, stat, symlink, symlinkat, unlinkat,
+    openat, readlink, readlinkat, rename, renameat, rmdir, seteuid, stat, symlink, symlinkat, unlinkat,
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     stat::{Stat, S_IFLNK, S_IFMT},
@@ -148,13 +148,19 @@ fn deep_creation(directory: i32) {
     assert_eq!(fstatat(directory, b"new/alias", 0).unwrap(), fstatat(directory, b"../after", 0).unwrap());
     assert_eq!(mkdirat(directory, b"./new/alias/", 0o755), Err(EEXIST));
     assert_eq!(symlinkat(b"ignored", directory, b"./new/missing/"), Err(ENOENT));
-    unlinkat(directory, b"./new/alias", 0).unwrap();
-    unlinkat(directory, b"./new", AT_REMOVEDIR).unwrap();
+    let mut prefix = [0; 4];
+    assert_eq!(readlinkat(directory, b"./new/alias", &mut prefix), Ok(prefix.len()));
+    assert_eq!(&prefix, b"../.");
 
     fchdir(directory).unwrap();
+    let mut target = [0; 11];
+    assert_eq!(readlink(b"./new/alias", &mut target), Ok(target.len()));
+    assert_eq!(&target, b"../../after");
     mkdir(b"./legacy/", 0o755).unwrap();
     rmdir(b"./legacy").unwrap();
     chdir(b"/").unwrap();
+    unlinkat(directory, b"./new/alias", 0).unwrap();
+    unlinkat(directory, b"./new", AT_REMOVEDIR).unwrap();
 }
 
 fn deep_links(parent: i32, directory: i32) {

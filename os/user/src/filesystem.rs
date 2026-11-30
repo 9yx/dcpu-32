@@ -783,6 +783,19 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
+    pub(crate) fn read_entry_link(&mut self, found: ResolvedEntry<'_>, output: &mut [u8]) -> Result<usize, u32> {
+        let node = found.existing()?;
+        let (_, _, _, name) = found.parts();
+        match (node, name) {
+            (Node::Tmp(node), _) => self.temp().read_link(node, output),
+            (Node::Remote(..), EntryName::AnchoredChild { node: Some(link), .. }) => {
+                self.mount(false)?.read_lookup_link(link, output)
+            }
+            (_, EntryName::Member(path)) => self.read_link(node, path, output),
+            _ => Err(EINVAL),
+        }
+    }
+
     pub(crate) fn remove(
         &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, directory: bool,
     ) -> Result<(), u32> {
