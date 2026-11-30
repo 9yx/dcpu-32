@@ -1,0 +1,209 @@
+//! Pathname expansion over the guest POSIX filesystem client.
+
+use core::ffi::CStr;
+
+use crate::{
+    allocator::Buffer,
+    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_UNKNOWN},
+    pattern::{Component, Pattern, FNM_NOESCAPE, FNM_PERIOD},
+    stat::{S_IFDIR, S_IFMT},
+    AT_EACCESS, ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_RDONLY, PATH_MAX, X_OK,
+};
+
+pub(crate) const GLOB_ERR: i32 = 1;
+pub(crate) const GLOB_MARK: i32 = 2;
+pub(crate) const GLOB_NOESCAPE: i32 = 64;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Error {
+    NoSpace,
+    Aborted,
+}
+
+#[derive(Clone, Copy)]
+struct Branch {
+    start: usize,
+    suffix: usize,
+}
+
+struct Directory(i32);
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = crate::close(self.0);
+    }
+}
+
+const DIRECTORY_BATCH: usize = dcpu32_os_abi::IO_BUFFER_MAX / DIRENT_BYTES;
+
+pub(crate) fn expand(
+    pattern: &[u8], flags: i32,
+    on_error: impl FnMut(&CStr, u32) -> bool,
+    on_match: impl FnMut(&[u8], bool) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if pattern.is_empty() {
+        return Ok(());
+    }
+    let mut search = Search {
+        pattern, flags, on_error, on_match, path: [0; PATH_MAX],
+        pending: Buffer::new(), branches: Buffer::new(),
+    };
+    search.follow(0, 0, None)?;
+    // Keep at most one directory open, even when the pattern has many components.
+    while let Some(&Branch { start, suffix }) = search.branches.last() {
+        let len = search.pending.len() - start;
+        search.path[..len].copy_from_slice(&search.pending[start..]);
+        search.pending.truncate(start);
+        search.branches.truncate(search.branches.len() - 1);
+        search.follow(len, suffix, Some(DT_DIR))?;
+    }
+    Ok(())
+}
+
+struct Search<'a, E, M> {
+    pattern: &'a [u8],
+    flags: i32,
+    on_error: E,
+    on_match: M,
+    path: [u8; PATH_MAX],
+    pending: Buffer<u8>,
+    branches: Buffer<Branch>,
+}
+
+impl<E, M> Search<'_, E, M>
+where
+    E: FnMut(&CStr, u32) -> bool,
+    M: FnMut(&[u8], bool) -> Result<(), Error>,
+{
+    fn follow(&mut self, mut len: usize, mut at: usize, mut kind: Option<u8>) -> Result<(), Error> {
+        let pattern = self.pattern;
+        let no_escape = self.flags & GLOB_NOESCAPE != 0;
+        let match_flags = FNM_PERIOD | if no_escape { FNM_NOESCAPE } else { 0 };
+        loop {
+            let separators = pattern[at..].iter().take_while(|&&byte| byte == b'/').count();
+            if len + separators >= PATH_MAX {
+                return Ok(());
+            }
+            self.path[len..len + separators].fill(b'/');
+            len += separators;
+            at += separators;
+            if at == pattern.len() {
+                return self.finish(len, kind);
+            }
+
+            let end = pattern[at..].iter().position(|&byte| byte == b'/')
+                .map_or(pattern.len(), |offset| at + offset);
+            let mut component = &pattern[at..end];
+            // A quoted slash still separates pathname components.
+            if end < pattern.len() && !no_escape
+                && component.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 == 1
+            {
+                component = &component[..component.len() - 1];
+            }
+            match Pattern::component(component, match_flags, &mut self.path[len..PATH_MAX - 1]) {
+                Component::Literal(n) => {
+                    if n != 0 {
+                        kind = None;
+                        len += n;
+                    }
+                    at = end;
+                }
+                Component::Wildcard(matcher) => return self.scan(len, end, matcher),
+                Component::NoMatch => return Ok(()),
+            }
+        }
+    }
+
+    fn error(&mut self, len: usize, errno: u32) -> Result<(), Error> {
+        self.path[len] = 0;
+        let path = if len == 0 {
+            c"."
+        } else {
+            // Pattern and directory names omit NUL. The terminator is explicit.
+            unsafe { CStr::from_bytes_with_nul_unchecked(&self.path[..=len]) }
+        };
+        if (self.on_error)(path, errno) || self.flags & GLOB_ERR != 0 {
+            return Err(Error::Aborted);
+        }
+        Ok(())
+    }
+
+    fn scan(&mut self, len: usize, suffix: usize, matcher: Pattern<'_>) -> Result<(), Error> {
+        let path = if len == 0 { b"." } else { &self.path[..len] };
+        let directory = match crate::open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC) {
+            Ok(fd) => Directory(fd),
+            Err(ENOTDIR) => return Ok(()),
+            Err(error) => return self.error(len, error),
+        };
+        if let Err(error) = crate::faccessat(directory.0, b".", X_OK, AT_EACCESS) {
+            return self.error(len, error);
+        }
+        let mut entries = [DirEntry::EMPTY; DIRECTORY_BATCH];
+        loop {
+            let count = match crate::read_dir(directory.0, &mut entries, 0) {
+                Ok(0) => return Ok(()),
+                Ok(count) => count,
+                Err(error) => return self.error(len, error),
+            };
+            for entry in &entries[..count] {
+                let name = entry.name();
+                if name.is_empty() || name.contains(&b'/') || len + name.len() >= PATH_MAX
+                    || !matcher.matches(name)
+                {
+                    continue;
+                }
+                let end = len + name.len();
+                self.path[len..end].copy_from_slice(name);
+                let kind = entry.d_type;
+                if suffix == self.pattern.len() {
+                    self.finish(end, Some(kind))?;
+                } else if self.is_directory(end, kind)? {
+                    let start = self.pending.len();
+                    self.pending.extend(&self.path[..end]).map_err(|_| Error::NoSpace)?;
+                    self.branches.extend(&[Branch { start, suffix }]).map_err(|_| Error::NoSpace)?;
+                }
+            }
+        }
+    }
+
+    fn is_directory(&mut self, len: usize, kind: u8) -> Result<bool, Error> {
+        match kind {
+            DT_DIR => Ok(true),
+            DT_LNK | DT_UNKNOWN => match crate::stat(&self.path[..len]) {
+                Ok(info) => Ok(info.st_mode & S_IFMT == S_IFDIR),
+                Err(ENOENT | ENOTDIR) => Ok(false),
+                Err(error) => self.error(len, error).map(|()| false),
+            },
+            _ => Ok(false),
+        }
+    }
+
+    fn finish(&mut self, len: usize, kind: Option<u8>) -> Result<(), Error> {
+        if len == 0 {
+            return Ok(());
+        }
+        let path = &self.path[..len];
+        let trailing_slash = path.ends_with(b"/");
+        let mark = self.flags & GLOB_MARK != 0 && !trailing_slash;
+        let dir = match (kind, trailing_slash) {
+            (_, true) => match crate::stat(path) {
+                Ok(info) if info.st_mode & S_IFMT == S_IFDIR => true,
+                Ok(_) | Err(ENOENT | ENOTDIR) => return Ok(()),
+                Err(error) => return self.error(len, error),
+            },
+            (None, false) => match crate::lstat(path) {
+                Ok(info) if info.st_mode & S_IFMT == crate::stat::S_IFLNK && mark => {
+                    crate::stat(path).is_ok_and(|info| info.st_mode & S_IFMT == S_IFDIR)
+                }
+                Ok(info) => info.st_mode & S_IFMT == S_IFDIR,
+                Err(ENOENT | ENOTDIR) => return Ok(()),
+                Err(error) => return self.error(len, error),
+            },
+            (Some(DT_LNK | DT_UNKNOWN), false) if mark => {
+                crate::stat(path).is_ok_and(|info| info.st_mode & S_IFMT == S_IFDIR)
+            }
+            (Some(kind), false) => kind == DT_DIR,
+        };
+        (self.on_match)(path, mark && dir)
+    }
+}

@@ -1,5 +1,9 @@
 //! Page-backed allocator shared by C and opt-in Rust applications.
 mod heap;
+#[cfg(target_arch = "dcpu32")]
+mod buffer;
+#[cfg(target_arch = "dcpu32")]
+pub(crate) use buffer::Buffer;
 
 #[cfg(target_arch = "dcpu32")]
 mod guest {

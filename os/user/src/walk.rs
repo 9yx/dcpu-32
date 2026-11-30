@@ -1,10 +1,8 @@
 //! POSIX directory traversal over the guest filesystem client.
 use core::ffi::CStr;
 
-mod buffer;
-
-use buffer::Buffer;
 use crate::{
+    allocator::Buffer,
     chdir, close, dirent::DirEntry, fstat, fstatat, getcwd, lseek, open, openat, read_dir,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT}, EACCES, EAGAIN, EINVAL, EIO, EMFILE, ENAMETOOLONG,

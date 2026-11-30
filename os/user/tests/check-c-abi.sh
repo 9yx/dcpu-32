@@ -25,6 +25,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <ftw.h>
+#include <glob.h>
 #include <grp.h>
 #include <signal.h>
 #include <setjmp.h>
@@ -56,6 +57,12 @@ typedef int (*visit_file)(const char *, const struct stat *, int, struct FTW *);
 _Static_assert(_Generic(&nftw, int (*)(const char *, visit_file, int, int): 1, default: 0), "nftw ABI");
 _Static_assert(sizeof(struct FTW) == 8 && __builtin_offsetof(struct FTW, level) == 4 &&
                FTW_DP == 5 && FTW_XDEV == 16, "nftw layout and selectors");
+typedef int (*glob_error)(const char *, int);
+_Static_assert(_Generic(&glob, int (*)(const char *, int, glob_error, glob_t *): 1, default: 0) &&
+               _Generic(&globfree, void (*)(glob_t *): 1, default: 0), "glob ABI");
+_Static_assert(sizeof(glob_t) == 12 && __builtin_offsetof(glob_t, gl_pathv) == 4 &&
+               __builtin_offsetof(glob_t, gl_offs) == 8, "glob_t layout");
+_Static_assert((GLOB_DOOFFS | GLOB_APPEND) == 40 && GLOB_NOMATCH == 3, "glob flags");
 _Static_assert(_Generic(&optarg, char **: 1, default: 0) &&
                _Generic(&optind, int *: 1, default: 0) &&
                _Generic(&opterr, int *: 1, default: 0) &&
@@ -487,6 +494,10 @@ LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=
     "$root/os/user/tests/getopt.s" -o "$tmp/getopt.o"
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/getopt" \
     "$tmp/getopt.o" "$out/$target/release/examples/libdcpu32c.a"
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/glob.s" -o "$tmp/glob.o"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/glob" \
+    "$tmp/glob.o" "$out/$target/release/examples/libdcpu32c.a"
 
 LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
     "$root/os/user/tests/crt-main.s" -o "$tmp/main.o"
@@ -505,6 +516,17 @@ done
 ln -s /tmp/stream/new "$tmp/catalog-link"
 tar --format=ustar -C "$tmp" -cf "$tmp/crt.ustar" bin catalog catalog-link
 bins="$out/$target/release"
+for server in posix-server posix-server-9p; do
+    set --
+    if [ "$server" = posix-server-9p ]; then
+        set -- --archive "$bins/archive-server"
+    fi
+    "$out/release/os-image" "$bins/microkernel" "$tmp/glob" "$bins/$server" "$tmp/glob.bin" "$@"
+    "$emulator" run "$tmp/glob.bin" 5000000 --ram-mib 16 \
+        --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
+    printf 'glob ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+done
 for server in posix-server posix-server-9p; do
     set --
     if [ "$server" = posix-server-9p ]; then

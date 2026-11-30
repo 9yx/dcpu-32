@@ -9,7 +9,7 @@ pub const FNM_NOMATCH: i32 = 1;
 
 /// Match a POSIX pattern in the C locale. The slices omit any C terminators.
 pub fn fnmatch(pattern: &[u8], string: &[u8], flags: u32) -> bool {
-    Pattern { text: pattern, quoted: &[], offset: 0, flags }.matches(string)
+    Pattern::posix(pattern, flags).matches(string)
 }
 
 /// A shell pattern with one quote bit per byte. Slicing retains the quote offset.
@@ -22,6 +22,10 @@ pub struct Pattern<'a> {
 }
 
 impl<'a> Pattern<'a> {
+    fn posix(text: &'a [u8], flags: u32) -> Self {
+        Self { text, quoted: &[], offset: 0, flags }
+    }
+
     #[inline]
     pub fn new(text: &'a [u8], quoted: &'a [u8]) -> Self {
         Self { text, quoted, offset: 0, flags: FNM_NOESCAPE }
@@ -69,6 +73,26 @@ impl<'a> Pattern<'a> {
         } else {
             Some((byte, at + 1))
         }
+    }
+
+    /// Return the unescaped bytes of a component if it has no active wildcard.
+    /// An incomplete escape represents a pattern that cannot match a name.
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn component(text: &'a [u8], flags: u32, dest: &mut [u8]) -> Component<'a> {
+        let pattern = Self::posix(text, flags);
+        let (mut at, mut len) = (0, 0);
+        while at < text.len() {
+            if matches!(text[at], b'*' | b'?') || (text[at] == b'[' && pattern.bracket(at + 1, 0).is_some()) {
+                return Component::Wildcard(pattern);
+            }
+            let Some((byte, next)) = pattern.literal(at) else { return Component::NoMatch; };
+            if let Some(slot) = dest.get_mut(len) {
+                *slot = byte;
+            }
+            len += 1;
+            at = next;
+        }
+        if len <= dest.len() { Component::Literal(len) } else { Component::NoMatch }
     }
 
     fn leading_period(&self, input: &[u8], at: usize) -> bool {
@@ -183,6 +207,13 @@ impl<'a> Pattern<'a> {
             ((kind == b'.').then_some(symbol), self.any_case(value, |value| symbol == value), end + 2)
         })
     }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) enum Component<'a> {
+    Literal(usize),
+    Wildcard(Pattern<'a>),
+    NoMatch,
 }
 
 fn character_class(name: &[u8]) -> Option<fn(u8) -> bool> {

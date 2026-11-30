@@ -1,20 +1,20 @@
-//! Fallible guest-heap storage shared by the Rust and C traversal entry points.
+//! Fallible storage for guest operations that cannot abort on allocation failure.
 use core::{alloc::Layout, ops::{Deref, DerefMut}, ptr::{self, NonNull}, slice};
 
 use crate::{allocator::{release, resize}, ENOMEM};
 
-pub(super) struct Buffer<T: Copy> {
+pub(crate) struct Buffer<T: Copy> {
     data: NonNull<T>,
     len: usize,
     capacity: usize,
 }
 
 impl<T: Copy> Buffer<T> {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { data: NonNull::dangling(), len: 0, capacity: 0 }
     }
 
-    pub(super) fn extend(&mut self, items: &[T]) -> Result<(), u32> {
+    pub(crate) fn extend(&mut self, items: &[T]) -> Result<(), u32> {
         let end = self.len.checked_add(items.len()).ok_or(ENOMEM)?;
         if end > self.capacity {
             let capacity = end.max(8).checked_next_power_of_two().unwrap_or(end);
@@ -30,7 +30,7 @@ impl<T: Copy> Buffer<T> {
         Ok(())
     }
 
-    pub(super) fn truncate(&mut self, len: usize) {
+    pub(crate) fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);
     }
 }
