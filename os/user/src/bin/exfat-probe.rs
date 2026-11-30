@@ -645,7 +645,7 @@ fn check_placed_mount() -> i32 {
 }
 
 fn check_deep_create(root: &[u8]) -> i32 {
-    use dcpu32_user::{fstatat, mkdirat, symlinkat, EEXIST, PATH_MAX};
+    use dcpu32_user::{fstatat, mkdirat, symlinkat, unlinkat, EEXIST, PATH_MAX};
 
     let writable = statvfs(root).unwrap().f_flag & ST_RDONLY == 0;
     let component = [b'x'; 220];
@@ -654,13 +654,19 @@ fn check_deep_create(root: &[u8]) -> i32 {
     assert!(root.len() + 4 * (component.len() + 1) + target.len() > PATH_MAX);
     for _ in 0..4 {
         if writable {
-            mkdirat(parent, &component, 0o755).unwrap();
+            match mkdirat(parent, &component, 0o755) {
+                Ok(()) | Err(EEXIST) => (),
+                Err(error) => panic!("mkdirat failed: {error}"),
+            }
         }
         let child = openat(parent, &component, O_RDONLY | O_DIRECTORY, 0).unwrap();
         close(parent).unwrap();
         parent = child;
     }
     let payload = b"deep create";
+    if writable && fstatat(parent, &target, 0).is_ok() {
+        return check_deep_unlink(parent, &target, payload);
+    }
     if writable {
         symlinkat(&target, parent, b"via").unwrap();
         symlinkat(&[b'z'; 220], parent, b"missing").unwrap();
@@ -679,6 +685,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
         seteuid(0).unwrap();
     } else {
         assert_eq!(openat(parent, b"missing", O_CREAT | O_RDWR, 0o640), Err(EROFS));
+        assert_eq!(unlinkat(parent, &target, 0), Err(EROFS));
     }
     let file = openat(parent, b"via", O_RDONLY, 0).unwrap();
     let info = fstat(file).unwrap();
@@ -691,6 +698,34 @@ fn check_deep_create(root: &[u8]) -> i32 {
     close(file).unwrap();
     close(parent).unwrap();
     write(1, b"exFAT deep create ok\n").unwrap();
+    0
+}
+
+fn check_deep_unlink(parent: i32, target: &[u8], payload: &[u8]) -> i32 {
+    use dcpu32_user::{fstatat, unlinkat, AT_REMOVEDIR, ENOTDIR, EPERM};
+
+    let file = openat(parent, b"via", O_RDONLY, 0).unwrap();
+    assert_eq!(unlinkat(parent, target, AT_REMOVEDIR), Err(ENOTDIR));
+    fchmod(parent, 0o1777).unwrap();
+    let free_blocks = fstatvfs(parent).unwrap().f_bfree;
+    seteuid(45).unwrap();
+    assert_eq!(unlinkat(parent, target, 0), Err(EPERM));
+    seteuid(0).unwrap();
+    seteuid(44).unwrap();
+    unlinkat(parent, target, 0).unwrap();
+    seteuid(0).unwrap();
+    assert_eq!(fstatat(parent, target, 0), Err(ENOENT));
+    assert_eq!(fstatat(parent, b"via", 0), Err(ENOENT));
+    assert_eq!(fstatat(parent, b"via", AT_SYMLINK_NOFOLLOW).unwrap().st_mode & S_IFMT, S_IFLNK);
+    assert_eq!(fstat(file).unwrap().st_nlink, 0);
+    assert_eq!(fstatvfs(parent).unwrap().f_bfree, free_blocks);
+    let mut data = [0; 11];
+    assert_eq!(read(file, &mut data), Ok(payload.len()));
+    assert_eq!(&data, payload);
+    close(file).unwrap();
+    assert_eq!(fstatvfs(parent).unwrap().f_bfree, free_blocks + 1);
+    close(parent).unwrap();
+    write(1, b"exFAT deep unlink ok\n").unwrap();
     0
 }
 

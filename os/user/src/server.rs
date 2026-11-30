@@ -954,8 +954,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             if op == RMDIR_PATH && self.pathname.ends_in_dot() {
                 return Err(EINVAL);
             }
-            let found = self.pathname.take_entry(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Entry)?;
-            return self.fs.remove(found, self.credentials, op == RMDIR_PATH).map(|()| 0);
+            return self.pathname.take_unlink(&self.cwd.relative(), self.fs, self.credentials, |fs, found| {
+                fs.remove(found, self.credentials, op == RMDIR_PATH).map(|()| 0)
+            });
         }
         let found = self.pathname.take(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Follow)?;
         match op {
@@ -1150,8 +1151,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if remove_dir && pathname::ends_in_dot(path) {
                     return Err(EINVAL);
                 }
-                let found = pathname::lookup_entry(self.fs, &base, subject, path, FinalLink::Entry)?;
-                self.fs.remove(found, self.credentials, remove_dir).map(|()| 0)
+                pathname::with_unlink(self.fs, &base, subject, path, |fs, found| {
+                    fs.remove(found, self.credentials, remove_dir).map(|()| 0)
+                })
             }
             CHMODAT if second & !AT_SYMLINK_NOFOLLOW == 0 => {
                 let policy = if second == 0 { FinalLink::Follow } else { FinalLink::NoFollow };

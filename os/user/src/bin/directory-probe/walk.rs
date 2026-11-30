@@ -131,8 +131,10 @@ fn deep_relative_paths() {
     assert_eq!(fstatat(directory, b"leaf", 0), Err(ENOENT));
     deep_links(parent, directory);
     unlinkat(parent, b"after", 0).unwrap();
+    let mut relative = [b'x'; 222];
+    relative[..2].copy_from_slice(b"./");
     for pair in directories.windows(2).rev() {
-        unlinkat(pair[0], &name, AT_REMOVEDIR).unwrap();
+        unlinkat(pair[0], &relative, AT_REMOVEDIR).unwrap();
         close(pair[1]).unwrap();
     }
     close(directories[0]).unwrap();
@@ -180,8 +182,10 @@ fn deep_links(parent: i32, directory: i32) {
     assert_eq!(fstat(file), Ok(created));
     assert_eq!(created.st_mode & 0o777, 0o640);
     close(file).unwrap();
-    unlinkat(directory, b"via", 0).unwrap();
-    unlinkat(parent, b"created", 0).unwrap();
+    unlinkat(directory, b"./via", 0).unwrap();
+    assert_eq!(fstatat(directory, b"via", AT_SYMLINK_NOFOLLOW), Err(ENOENT));
+    assert_eq!(fstatat(parent, b"created", 0), Ok(created));
+    unlinkat(parent, b"./created", 0).unwrap();
 }
 
 fn physical_with_cwd() {

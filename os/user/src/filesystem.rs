@@ -153,6 +153,9 @@ pub trait ArchivePort {
     fn unlink(&mut self, _path: &[u8], _directory: bool) -> Result<(), u32> {
         Err(EROFS)
     }
+    fn unlink_lookup(&mut self, _parent: LookupHandle, _name: &[u8], _directory: bool) -> Result<(), u32> {
+        Err(EROFS)
+    }
     fn link(&mut self, _source: &[u8], _target: &[u8]) -> Result<(), u32> {
         Err(EROFS)
     }
@@ -585,7 +588,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 }
                 let mount = self.remote.as_deref_mut().ok_or(EROFS)?;
                 let (stat, handle) = match name {
-                    EntryName::AnchoredChild(parent, name) => mount.create_lookup(parent, name, access, flags)?,
+                    EntryName::AnchoredChild { parent, name, .. } => mount.create_lookup(parent, name, access, flags)?,
                     _ => mount.create_file(name.member()?, access, flags)?,
                 };
                 return Ok(OpenTarget::File(Node::Remote(stat, Some(handle))));
@@ -645,7 +648,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                     EntryName::Member(path) => mount.open_flags(path, stat, flags)?,
                     EntryName::Child(name) => mount.open_child(parent.remote_handle().ok_or(EBADF)?, name, stat, flags)?,
                     EntryName::Walked(handle) => mount.open_lookup(handle.ok_or(EBADF)?, stat, flags)?,
-                    EntryName::AnchoredChild(..) => return Err(crate::EIO),
+                    EntryName::AnchoredChild { node, .. } => mount.open_lookup(node.ok_or(EBADF)?, stat, flags)?,
                 };
                 return Ok(OpenTarget::File(Node::Remote(stat, Some(handle))));
             }
@@ -783,7 +786,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
             Node::Remote(..) if !node.is_device_mount() => {
                 self.change_entry(credentials, parent, Some(node))?;
-                self.mount(false)?.unlink(name.member()?, directory)
+                let mount = self.mount(false)?;
+                match name {
+                    EntryName::AnchoredChild { parent, name, .. } => mount.unlink_lookup(parent, name, directory),
+                    _ => mount.unlink(name.member()?, directory),
+                }
             }
             Node::Archive(_) | Node::Remote(..) => Err(EROFS),
         }

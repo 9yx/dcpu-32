@@ -579,6 +579,10 @@ with TemporaryDirectory() as directory:
     result = boot(command + b"\nexit $?\n", "--disk-ro", profile)
     assert result.stdout == (b"$ " + command + b"\nexFAT deep create ok\n"
                              b"$ exit $?\nconsole: stopped\n"), result
+    result = boot(command + b"\nexit $?\n", "--disk", profile)
+    assert result.stdout == (b"$ " + command + b"\nexFAT deep unlink ok\n"
+                             b"$ exit $?\nconsole: stopped\n"), result
+    run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
     disk = regular_disk
 
     if len(mounted) > 1:

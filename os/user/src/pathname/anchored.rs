@@ -36,8 +36,9 @@ pub(super) fn resolve<D: BlockDevice, T>(
         }
         let child = match fs.walk_lookup(&directory, name) {
             Err(ENOENT) if part.last => {
-                return use_entry(fs, ResolvedEntry::Missing {
-                    parent: directory.node(), handle: directory.handle(), name, directory: part.trailing,
+                return use_entry(fs, ResolvedEntry::Anchored {
+                    parent: directory.node(), parent_handle: directory.handle(), name,
+                    node: None, node_handle: None, directory: part.trailing,
                 });
             }
             result => result?,
@@ -61,8 +62,21 @@ pub(super) fn resolve<D: BlockDevice, T>(
             return Err(ENOTDIR);
         }
         if part.last && !child.is_root() {
-            let result = use_entry(fs, ResolvedEntry::Walked { node, handle: child.handle() });
-            fs.close_lookup(child);
+            // Name operations use the parent. A lookup fid must not keep an unlinked file alive.
+            let child = if matches!(final_link, FinalLink::Entry) {
+                fs.close_lookup(child);
+                None
+            } else {
+                Some(child)
+            };
+            let result = use_entry(fs, ResolvedEntry::Anchored {
+                parent: directory.node(), parent_handle: directory.handle(), name,
+                node: Some(node), node_handle: child.as_ref().and_then(|node| node.handle()),
+                directory: part.trailing,
+            });
+            if let Some(child) = child {
+                fs.close_lookup(child);
+            }
             return result;
         }
         fs.close_lookup(core::mem::replace(&mut directory, child));

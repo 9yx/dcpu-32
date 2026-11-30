@@ -530,10 +530,14 @@ impl ArchivePort for ArchiveMount<'_> {
     fn unlink(&mut self, path: &[u8], directory: bool) -> Result<(), u32> {
         let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
         let parent = self.parent(path)?;
-        let flags = if directory { crate::AT_REMOVEDIR } else { 0 };
-        let result = self.client.unlink(parent, name, flags);
+        let result = self.unlink_lookup(LookupHandle(parent.0), name, directory);
         let close = self.client.clunk(parent);
         result.and(close)
+    }
+
+    fn unlink_lookup(&mut self, parent: LookupHandle, name: &[u8], directory: bool) -> Result<(), u32> {
+        let flags = if directory { crate::AT_REMOVEDIR } else { 0 };
+        self.client.unlink(Fid(parent.0), name, flags)
     }
 
     fn link(&mut self, source: &[u8], target: &[u8]) -> Result<(), u32> {
