@@ -7,7 +7,7 @@ use buffer::Buffer;
 use crate::{
     chdir, close, dirent::DirEntry, fstat, fstatat, getcwd, lseek, open, openat, read_dir,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW,
-    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT}, EACCES, EAGAIN, EINVAL, EIO, ENAMETOOLONG,
+    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT}, EACCES, EAGAIN, EINVAL, EIO, EMFILE, ENAMETOOLONG,
     ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY, PATH_MAX, SEEK_CUR, SEEK_SET,
 };
 
@@ -265,8 +265,13 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
     }
 
     fn reopen(&self) -> Result<Directory, u32> {
-        let start = self.levels.iter().rposition(|level| level.path.end < PATH_MAX).ok_or(EIO)?;
-        let mut directory = self.open_directory(self.levels[start], None)?;
+        let mut start = self.levels.iter().rposition(|level| level.path.end < PATH_MAX).ok_or(EIO)?;
+        let mut directory = loop {
+            match self.open_directory(self.levels[start], None) {
+                Err(ENAMETOOLONG) if self.allow_long && start > 0 => start -= 1,
+                result => break result?,
+            }
+        };
         for &level in &self.levels[start + 1..] {
             directory = self.open_directory(level, Some(&directory))?;
         }
@@ -306,16 +311,22 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
             return self.report(path, &info, visit);
         }
         let long = path.end >= PATH_MAX;
-        if !long {
+        let relative = long || (self.allow_long && !self.physical(path) && self.directory.is_some());
+        if !relative {
             self.suspend_directory()?;
         }
         let level = Level { path, identity, cookie: 0 };
-        let directory = match self.open_directory(level, self.directory.as_ref()) {
+        let mut opened = self.open_directory(level, self.directory.as_ref());
+        if relative && !long && matches!(opened, Err(EMFILE)) {
+            self.suspend_directory()?;
+            opened = self.open_directory(level, None);
+        }
+        let directory = match opened {
             Ok(directory) => directory,
             Err(EACCES) if !self.levels.is_empty() => return self.report(path, &info, Visit::Unreadable),
             Err(error) => return Err(error),
         };
-        if long {
+        if relative {
             self.suspend_directory()?;
         }
         if !after {

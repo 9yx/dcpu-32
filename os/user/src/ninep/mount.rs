@@ -9,7 +9,7 @@ use crate::{
     config::{signed_file_size_bits, VolumeLimit},
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, NAME_MAX},
-    filesystem::{MetadataChange, Node, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
+    filesystem::{LookupHandle, MetadataChange, Node, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
     pathname::AbsolutePath,
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
@@ -414,6 +414,39 @@ impl ArchivePort for ArchiveMount<'_> {
         }
         let directory = (stat.st_mode & S_IFMT == S_IFDIR).then_some(Directory::Anchor(walked));
         self.open_walked(slot, walked, stat, flags, directory)
+    }
+
+    fn start_lookup(&mut self, directory: RemoteHandle) -> Result<Option<(LookupHandle, Stat, bool)>, u32> {
+        let Some(Directory::Anchor(anchor)) = self.file(directory)?.directory else { return Ok(None) };
+        self.walk_lookup(LookupHandle(anchor.0), b"").map(Some)
+    }
+
+    fn walk_lookup(&mut self, parent: LookupHandle, name: &[u8]) -> Result<(LookupHandle, Stat, bool), u32> {
+        let (walked, _) = self.walk_from(Fid(parent.0), name)?;
+        match self.client.getattr(walked, self.device) {
+            Ok((qid, stat)) => Ok((LookupHandle(walked.0), super::placed::mounted_stat(qid, stat),
+                                   self.root_qid.is_some_and(|root| root.path == qid.path))),
+            Err(error) => {
+                let _ = self.client.clunk(walked);
+                Err(error)
+            }
+        }
+    }
+
+    fn read_lookup_link(&mut self, link: LookupHandle, output: &mut [u8]) -> Result<usize, u32> {
+        self.client.read_link(Fid(link.0), output)
+    }
+
+    fn open_lookup(&mut self, target: LookupHandle, stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
+        self.check_open_flags(flags)?;
+        let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let (walked, _) = self.walk_from(Fid(target.0), b"")?;
+        let directory = (stat.st_mode & S_IFMT == S_IFDIR).then_some(Directory::Anchor(walked));
+        self.open_walked(slot, walked, stat, flags, directory)
+    }
+
+    fn close_lookup(&mut self, target: LookupHandle) {
+        let _ = self.client.clunk(Fid(target.0));
     }
 
     fn create_file(

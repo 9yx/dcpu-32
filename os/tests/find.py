@@ -62,6 +62,8 @@ setup.extend((b'mkdir "$component"', b": > after"))
 descendants.extend((deep + b"/after", deep + b"/" + component))
 assert len(descendants[-1]) > 1024
 cases.append((b"sh /find-setup && find /tmp/deep -depth", b"\n".join(reversed(descendants)) + b"\n", 0))
+logical = descendants[:-2] + [deep + b"/via", *descendants[-2:]]
+cases.append((b"sh /find-links && find -L /tmp/deep -depth", b"\n".join(reversed(logical)) + b"\n", 0))
 
 with TemporaryDirectory() as directory:
     path = Path(directory)
@@ -69,9 +71,10 @@ with TemporaryDirectory() as directory:
     events = path / "events"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin")
-        for name in ("find", "mkdir", "printf", "sh", "test"):
+        for name in ("find", "ln", "mkdir", "printf", "sh", "test"):
             add(archive, f"bin/{name}", data=binary.with_name(name).read_bytes())
         add(archive, "find-setup", data=b"\n".join(setup) + b"\n", mode=0o644)
+        add(archive, "find-links", data=b"\n".join((*setup, b'ln -s "$component" via', b"")), mode=0o644)
         add(archive, "etc")
         add(archive, "etc/passwd", data=b"root:x:0:0:root:/:/bin/sh\n", mode=0o644)
         add(archive, "etc/group", data=b"root:x:0:\n", mode=0o644)

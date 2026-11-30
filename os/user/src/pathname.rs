@@ -3,7 +3,7 @@
 use crate::{
     archive::{BlockDevice, File},
     credentials::{AccessSubject, Credentials, EXECUTE},
-    filesystem::{FileSystem, Node},
+    filesystem::{FileSystem, LookupHandle, Node},
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     stat::{Stat, S_IFLNK, S_IFMT},
     tmpfs::TmpNode,
@@ -11,6 +11,8 @@ use crate::{
     O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SEARCH,
     O_SYNC, O_TRUNC, O_WRONLY,
 };
+
+mod anchored;
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkingDirectory {
@@ -196,10 +198,11 @@ impl Pathname {
         lookup_entry(fs, base, credentials.effective(), self.consume()?, final_link)
     }
 
-    pub(crate) fn take_open<D: BlockDevice>(
+    pub(crate) fn take_open<D: BlockDevice, T>(
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials, flags: u32,
-    ) -> Result<ResolvedEntry<'_>, u32> {
-        lookup_open(fs, base, credentials.effective(), self.consume()?, flags)
+        use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
+    ) -> Result<T, u32> {
+        with_open(fs, base, credentials.effective(), self.consume()?, flags, use_entry)
     }
 
     pub(crate) fn take_stat<D: BlockDevice>(
@@ -219,8 +222,17 @@ impl Pathname {
                 }
             }
         }
-        let node = lookup(fs, base, subject, path, final_link)?.existing()?;
-        fs.stat(node)
+        match lookup(fs, base, subject, path, final_link) {
+            Err(ENAMETOOLONG) if !path.starts_with(b"/") => {
+                anchored::resolve(fs, base, subject, path, final_link, |fs, entry| {
+                    let (node, _, directory, _) = entry.parts();
+                    let node = node.ok_or(ENOENT)?;
+                    if directory && !node.is_directory() { return Err(ENOTDIR) }
+                    fs.stat(node)
+                })
+            }
+            result => fs.stat(result?.existing()?),
+        }
     }
 
     fn consume(&mut self) -> Result<&[u8], u32> {
@@ -301,11 +313,13 @@ impl Resolved {
 pub(crate) enum ResolvedEntry<'a> {
     Path(Resolved),
     Child { parent: Node, name: &'a [u8], node: Option<Node> },
+    Walked { node: Node, handle: Option<LookupHandle> },
 }
 
 pub(crate) enum EntryName<'a> {
     Member(&'a [u8]),
     Child(&'a [u8]),
+    Walked(Option<LookupHandle>),
 }
 
 impl ResolvedEntry<'_> {
@@ -313,22 +327,24 @@ impl ResolvedEntry<'_> {
         match self {
             Self::Path(found) => (found.node, found.parent, found.directory, EntryName::Member(found.path.member())),
             Self::Child { parent, name, node } => (*node, *parent, false, EntryName::Child(name)),
+            Self::Walked { node, handle } => (Some(*node), *node, false, EntryName::Walked(*handle)),
         }
     }
 }
 
 impl<'a> EntryName<'a> {
-    pub(crate) fn basename(&self) -> &'a [u8] {
+    pub(crate) fn basename(&self) -> Result<&'a [u8], u32> {
         match self {
-            Self::Member(path) => path.rsplit(|&byte| byte == b'/').next().unwrap(),
-            Self::Child(name) => name,
+            Self::Member(path) => Ok(path.rsplit(|&byte| byte == b'/').next().unwrap()),
+            Self::Child(name) => Ok(name),
+            Self::Walked(_) => Err(crate::EIO),
         }
     }
 
     pub(crate) fn member(&self) -> Result<&'a [u8], u32> {
         match self {
             Self::Member(path) => Ok(path),
-            Self::Child(_) => Err(crate::EIO),
+            Self::Child(_) | Self::Walked(_) => Err(crate::EIO),
         }
     }
 }
@@ -357,7 +373,7 @@ pub(crate) fn lookup_entry<'a, D: BlockDevice>(
     lookup(fs, base, subject, path, final_link).map(ResolvedEntry::Path)
 }
 
-pub(crate) fn lookup_open<'a, D: BlockDevice>(
+fn lookup_open<'a, D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, path: &'a [u8], flags: u32,
 ) -> Result<ResolvedEntry<'a>, u32> {
     let final_link = FinalLink::for_open(flags);
@@ -375,11 +391,92 @@ pub(crate) fn lookup_open<'a, D: BlockDevice>(
     lookup_entry(fs, base, subject, path, final_link)
 }
 
+pub(crate) fn with_open<D: BlockDevice, T>(
+    fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, path: &[u8], flags: u32,
+    use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
+) -> Result<T, u32> {
+    match lookup_open(fs, base, subject, path, flags) {
+        Err(ENAMETOOLONG) if !path.starts_with(b"/") && flags & O_CREAT == 0 => {
+            anchored::resolve(fs, base, subject, path, FinalLink::for_open(flags), use_entry)
+        }
+        result => use_entry(fs, result?),
+    }
+}
+
 pub(crate) const SYMLOOP_MAX: usize = 40;
+
+#[derive(Clone, Copy)]
+struct Component {
+    start: usize,
+    end: usize,
+    next: usize,
+    last: bool,
+    trailing: bool,
+}
+
+fn component(bytes: &[u8], mut start: usize) -> Option<Component> {
+    while start < bytes.len() && bytes[start] == b'/' { start += 1; }
+    if start == bytes.len() { return None; }
+    let mut end = start;
+    while end < bytes.len() && bytes[end] != b'/' { end += 1; }
+    let mut next = end;
+    while next < bytes.len() && bytes[next] == b'/' { next += 1; }
+    Some(Component { start, end, next, last: next == bytes.len(), trailing: end != bytes.len() })
+}
+
+impl FinalLink {
+    fn follows(self, part: Component) -> bool {
+        !part.last || match self {
+            Self::Follow => true,
+            Self::NoFollow => part.trailing,
+            Self::Entry => false,
+        }
+    }
+}
+
+struct LinkPath<'a> {
+    original: &'a [u8],
+    expanded: [u8; PATH_MAX - 1],
+    length: usize,
+    followed: usize,
+}
+
+impl<'a> LinkPath<'a> {
+    fn new(original: &'a [u8]) -> Self {
+        Self { original, expanded: [0; PATH_MAX - 1], length: 0, followed: 0 }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        if self.followed == 0 { self.original } else { &self.expanded[..self.length] }
+    }
+
+    fn replace_link(&mut self, part: Component, target: &[u8]) -> Result<(), u32> {
+        if target.is_empty() { return Err(ENOENT); }
+        let suffix = if target.iter().all(|&byte| byte == b'/') { part.next } else { part.end };
+        let length = target.len() + self.bytes().len() - suffix;
+        if length > self.expanded.len() { return Err(ENAMETOOLONG); }
+        if self.followed == 0 {
+            self.expanded[target.len()..length].copy_from_slice(&self.original[suffix..]);
+        } else {
+            self.expanded.copy_within(suffix..self.length, target.len());
+        }
+        self.expanded[..target.len()].copy_from_slice(target);
+        self.length = length;
+        self.followed += 1;
+        Ok(())
+    }
+}
 
 pub(crate) fn lookup<D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>,
     path: &[u8], final_link: FinalLink,
+) -> Result<Resolved, u32> {
+    lookup_with_limit(fs, base, subject, path, final_link, SYMLOOP_MAX)
+}
+
+fn lookup_with_limit<D: BlockDevice>(
+    fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>,
+    path: &[u8], final_link: FinalLink, link_limit: usize,
 ) -> Result<Resolved, u32> {
     if path.is_empty() {
         return Err(ENOENT);
@@ -388,38 +485,24 @@ pub(crate) fn lookup<D: BlockDevice>(
     let mut normalized = if absolute { AbsolutePath::ROOT } else { base.directory.absolute(fs)? };
     let mut enclosing = Some(if absolute { Node::Archive(File::ROOT) } else { base.directory.node() });
     let mut search_authorized = !absolute && base.search_authorized;
-    let mut expanded = [0; PATH_MAX - 1];
-    let mut expanded_len = 0;
-    let mut followed = 0;
+    let mut input = LinkPath::new(path);
     let mut start = 0;
     loop {
-        let input = if followed == 0 { path } else { &expanded[..expanded_len] };
-        while start < input.len() && input[start] == b'/' {
-            start += 1;
-        }
         let parent = match enclosing {
             Some(node) => node,
             None => fs.entry(normalized.member())?,
         };
-        if start == input.len() {
+        let Some(part) = component(input.bytes(), start) else {
             return Ok(Resolved {
                 node: Some(parent), path: normalized, directory: true, parent,
             });
-        }
+        };
         if !search_authorized && !subject.privileged() {
             fs.require_access(subject, parent, EXECUTE)?;
         }
-        let mut end = start;
-        while end < input.len() && input[end] != b'/' {
-            end += 1;
-        }
-        let part = &input[start..end];
-        let mut next = end;
-        while next < input.len() && input[next] == b'/' {
-            next += 1;
-        }
-        start = next;
-        match part {
+        start = part.next;
+        let name = &input.bytes()[part.start..part.end];
+        match name {
             b"." => continue,
             b".." => {
                 normalized.parent();
@@ -429,44 +512,22 @@ pub(crate) fn lookup<D: BlockDevice>(
             }
             _ => (),
         }
-        normalized.push(part)?;
-        let last = next == input.len();
-        let trailing = end != input.len();
+        normalized.push(name)?;
         let node = match fs.entry(normalized.member()) {
             Ok(node) => node,
-            Err(ENOENT) if last => {
-                return Ok(Resolved { node: None, path: normalized, directory: trailing, parent });
+            Err(ENOENT) if part.last => {
+                return Ok(Resolved { node: None, path: normalized, directory: part.trailing, parent });
             }
             Err(errno) => return Err(errno),
         };
-        let follow = !last || match final_link {
-            FinalLink::Follow => true,
-            FinalLink::NoFollow => trailing,
-            FinalLink::Entry => false,
-        };
-        if follow && fs.is_symlink(node) {
-            if followed == SYMLOOP_MAX {
+        if final_link.follows(part) && fs.is_symlink(node) {
+            if input.followed == link_limit {
                 return Err(ELOOP);
             }
             let mut target = [0; PATH_MAX - 1];
             let size = fs.read_link(node, normalized.member(), &mut target)?;
-            if size == 0 {
-                return Err(ENOENT);
-            }
             let target = &target[..size];
-            let suffix = if target.iter().all(|&byte| byte == b'/') { next } else { end };
-            let new_len = size + input.len() - suffix;
-            if new_len > expanded.len() {
-                return Err(ENAMETOOLONG);
-            }
-            if followed == 0 {
-                expanded[size..new_len].copy_from_slice(&path[suffix..]);
-            } else {
-                expanded.copy_within(suffix..expanded_len, size);
-            }
-            expanded[..size].copy_from_slice(target);
-            expanded_len = new_len;
-            followed += 1;
+            input.replace_link(part, target)?;
             start = 0;
             if target.starts_with(b"/") {
                 normalized = AbsolutePath::ROOT;
@@ -476,8 +537,8 @@ pub(crate) fn lookup<D: BlockDevice>(
                 normalized.parent();
                 enclosing = Some(parent);
             }
-        } else if last {
-            return Ok(Resolved { node: Some(node), path: normalized, directory: trailing, parent });
+        } else if part.last {
+            return Ok(Resolved { node: Some(node), path: normalized, directory: part.trailing, parent });
         } else if !node.is_directory() {
             return Err(ENOTDIR);
         } else {

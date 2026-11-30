@@ -1,0 +1,66 @@
+//! Resolve a relative pathname whose directory has no bounded absolute name.
+use super::{
+    component, lookup_with_limit, AccessSubject, BlockDevice, FileSystem, FinalLink,
+    LinkPath, ResolvedEntry, SearchBase, WorkingDirectory, EXECUTE, PATH_MAX, SYMLOOP_MAX,
+};
+use crate::{ELOOP, ENAMETOOLONG, ENOTDIR};
+
+pub(super) fn resolve<D: BlockDevice, T>(
+    fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, original: &[u8],
+    final_link: FinalLink,
+    use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
+) -> Result<T, u32> {
+    let mut directory = fs.start_lookup(base.directory.node())?.ok_or(ENAMETOOLONG)?;
+    let mut input = LinkPath::new(original);
+    let mut start = 0;
+    let mut search_authorized = base.search_authorized;
+    let result = (|| loop {
+        let remaining = &input.bytes()[start..];
+        if directory.is_root() || remaining.starts_with(b"/") {
+            // Re-enter the normal namespace at its root to honor /tmp and /dev overlays.
+            let root = WorkingDirectory::ROOT.relative();
+            let remaining = if remaining.is_empty() { b"/" } else { remaining };
+            let found = lookup_with_limit(fs, &root, subject, remaining, final_link, SYMLOOP_MAX - input.followed)?;
+            return use_entry(fs, ResolvedEntry::Path(found));
+        }
+        let Some(part) = component(input.bytes(), start) else {
+            return use_entry(fs, ResolvedEntry::Walked { node: directory.node(), handle: directory.handle() });
+        };
+        if !search_authorized && !subject.privileged() {
+            fs.require_access(subject, directory.node(), EXECUTE)?;
+        }
+        start = part.next;
+        let name = &input.bytes()[part.start..part.end];
+        if name == b"." {
+            continue;
+        }
+        let child = fs.walk_lookup(&directory, name)?;
+        let node = child.node();
+        if final_link.follows(part) && fs.is_symlink(node) {
+            let mut target = [0; PATH_MAX - 1];
+            let expanded = if input.followed == SYMLOOP_MAX {
+                Err(ELOOP)
+            } else {
+                fs.read_lookup_link(&child, &mut target)
+                    .and_then(|count| input.replace_link(part, &target[..count]))
+            };
+            fs.close_lookup(child);
+            expanded?;
+            start = 0;
+            continue;
+        }
+        if !node.is_directory() && (part.trailing || !part.last) {
+            fs.close_lookup(child);
+            return Err(ENOTDIR);
+        }
+        if part.last && !child.is_root() {
+            let result = use_entry(fs, ResolvedEntry::Walked { node, handle: child.handle() });
+            fs.close_lookup(child);
+            return result;
+        }
+        fs.close_lookup(core::mem::replace(&mut directory, child));
+        search_authorized = false;
+    })();
+    fs.close_lookup(directory);
+    result
+}

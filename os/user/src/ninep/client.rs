@@ -11,7 +11,7 @@ use crate::{stat::Stat, EINVAL, EMFILE, EOVERFLOW, ERANGE};
 
 /// A handle allocated by one client session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fid(u32);
+pub struct Fid(pub(super) u32);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Walk {

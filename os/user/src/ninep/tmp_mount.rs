@@ -122,6 +122,9 @@ impl ArchiveMount<'_> {
         let (fid, qid) = self.walk_from(parent, path)?;
         let _ = self.client.clunk(fid);
         let qid = qid.filter(|qid| qid.path & TMP_QID != 0).ok_or(EPROTO)?;
+        if self.tmp.as_ref().and_then(|tmp| tmp.root).is_some_and(|root| root.qid == qid) {
+            return Ok(TmpNode::ROOT);
+        }
         self.tmp.as_ref().ok_or(EIO)?.inodes.iter()
             .position(|entry| entry.is_some_and(|entry| entry.qid == qid))
             .map(TmpNode).ok_or(EPROTO)
@@ -314,15 +317,14 @@ impl TemporaryPort for ArchiveMount<'_> {
         })
     }
 
-    fn symlink(
-        &mut self, path: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    fn symlink_at(
+        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let parent = self.fids(parent)?.anchor;
         let slot = self.reserve_tmp(false, live)?;
-        self.resolve_parent(path, |mount, parent, name| {
-            mount.client.symlink(parent, name, target, access.gid)?;
-            mount.publish(slot, parent, name, access, None).map(|_| ())
-        })
+        self.client.symlink(parent, name, target, access.gid)?;
+        self.publish(slot, parent, name, access, None).map(|_| ())
     }
 
     fn unlink_at(&mut self, parent: TmpNode, name: &[u8], directory: bool) -> Result<(), u32> {

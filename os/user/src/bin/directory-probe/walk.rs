@@ -1,7 +1,7 @@
 use core::ffi::{c_char, c_int, CStr};
 use dcpu32_user::{
-    chdir, chmod, close, fstatat, getcwd, lstat, mkdir, mkdirat, open, open_mode, openat, rename,
-    rmdir, seteuid, stat, symlink, unlinkat,
+    chdir, chmod, close, fchmod, fstat, fstatat, getcwd, lstat, mkdir, mkdirat, open, open_mode,
+    openat, rename, rmdir, seteuid, stat, symlink, symlinkat, unlinkat,
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     stat::{Stat, S_IFLNK, S_IFMT},
@@ -127,6 +127,7 @@ fn deep_relative_paths() {
         Control::Continue
     }), Ok(0));
     assert_eq!(seen, 2);
+    deep_links(parent, directory);
     unlinkat(parent, b"after", 0).unwrap();
     unlinkat(directory, b"leaf", 0).unwrap();
     assert_eq!(fstatat(directory, b"leaf", 0), Err(ENOENT));
@@ -136,6 +137,35 @@ fn deep_relative_paths() {
     }
     close(directories[0]).unwrap();
     rmdir(root).unwrap();
+}
+
+fn deep_links(parent: i32, directory: i32) {
+    let after = fstatat(parent, b"after", 0).unwrap();
+    let archived = stat(b"/catalog/item-00").unwrap();
+    for (target, expected) in [
+        (b"../after".as_slice(), after),
+        (b"/catalog/item-00", archived),
+        (b"../../../../../../../../catalog/item-00", archived),
+    ] {
+        symlinkat(target, directory, b"via").unwrap();
+        assert_eq!(fstatat(directory, b"via", 0), Ok(expected));
+        let fd = openat(directory, b"via", O_RDONLY, 0).unwrap();
+        assert_eq!(fstat(fd), Ok(expected));
+        close(fd).unwrap();
+        assert_eq!(openat(directory, b"via", O_RDONLY | O_NOFOLLOW, 0), Err(ELOOP));
+        unlinkat(directory, b"via", 0).unwrap();
+    }
+    symlinkat(b"../after", directory, b"via").unwrap();
+    fchmod(parent, 0o600).unwrap();
+    seteuid(44).unwrap();
+    assert_eq!(fstatat(directory, b"via", 0), Err(EACCES));
+    assert_eq!(openat(directory, b"via", O_RDONLY, 0), Err(EACCES));
+    seteuid(0).unwrap();
+    fchmod(parent, 0o755).unwrap();
+    unlinkat(directory, b"via", 0).unwrap();
+    symlinkat(b"via", directory, b"via").unwrap();
+    assert_eq!(fstatat(directory, b"via", 0), Err(ELOOP));
+    unlinkat(directory, b"via", 0).unwrap();
 }
 
 fn physical_with_cwd() {

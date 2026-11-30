@@ -934,12 +934,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let flags = self.pathname.flags;
             let mode = self.pathname.mode;
             let opened = self.descriptors.open(flags, self.files, |files| {
-                let found = self.pathname.take_open(&self.cwd.relative(), self.fs, self.credentials, flags)?;
-                self.fs.open(
-                    found, self.credentials, flags, mode,
-                    || files.tmp_pins() | self.process_pins,
-                    || open_terminal((self.terminal_session)(caller)),
-                )
+                self.pathname.take_open(&self.cwd.relative(), self.fs, self.credentials, flags, |fs, found| {
+                    fs.open(found, self.credentials, flags, mode, || files.tmp_pins() | self.process_pins,
+                            || open_terminal((self.terminal_session)(caller)))
+                })
             })?;
             *self.fifo_wait = opened.waiting;
             return Ok(opened.fd);
@@ -1125,12 +1123,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OPENAT => {
                 pathname::validate_open_flags(first)?;
                 let opened = self.descriptors.open(first, self.files, |files| {
-                    let found = pathname::lookup_open(self.fs, &base, subject, path, first)?;
-                    self.fs.open(
-                        found, self.credentials, first, second,
-                        || files.tmp_pins() | self.process_pins,
-                        || open_terminal((self.terminal_session)(caller)),
-                    )
+                    pathname::with_open(self.fs, &base, subject, path, first, |fs, found| {
+                        fs.open(found, self.credentials, first, second, || files.tmp_pins() | self.process_pins,
+                                || open_terminal((self.terminal_session)(caller)))
+                    })
                 })?;
                 *self.fifo_wait = opened.waiting;
                 Ok(opened.fd)
@@ -1249,12 +1245,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let (old, new) = paths.split_at(first);
         if op == SYMLINKAT {
             let base = self.path_base(newfd, new.starts_with(b"/"))?;
-            let target = pathname::lookup(self.fs, &base, self.credentials.effective(), new, FinalLink::Entry)?;
-            if target.directory {
-                target.node.ok_or(ENOENT).and_then(|node| {
-                    if node.is_directory() { Ok(()) } else { Err(ENOTDIR) }
-                })?;
-            }
+            let target = pathname::lookup_entry(self.fs, &base, self.credentials.effective(), new, FinalLink::Entry)?;
             return self.fs.symlink(target, self.credentials, old, || {
                 self.files.tmp_pins() | self.process_pins
             });

@@ -539,8 +539,8 @@ for server in posix-server posix-server-9p; do
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$bins/directory-probe" "$bins/$server" \
         "$tmp/directory.bin" "$@"
-    # The directory probe creates, walks and removes a deep tree through 9P.
-    "$emulator" run "$tmp/directory.bin" 40000000 --ram-mib 16 \
+    # The directory probe walks a deep tree through 9P and follows its links.
+    "$emulator" run "$tmp/directory.bin" 50000000 --ram-mib 16 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'directory ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"

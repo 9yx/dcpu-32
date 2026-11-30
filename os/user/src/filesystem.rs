@@ -57,6 +57,34 @@ pub enum RemoteObject<'a> {
     Path(&'a [u8]),
 }
 
+/// An unopened object held by a filesystem adapter during pathname lookup.
+#[derive(Clone, Copy)]
+pub struct LookupHandle(pub(crate) u32);
+
+pub(crate) enum LookupNode {
+    Temporary(TmpNode),
+    Remote(LookupHandle, Stat, bool),
+    Root,
+}
+
+impl LookupNode {
+    pub(crate) fn node(&self) -> Node {
+        match *self {
+            Self::Temporary(node) => Node::Tmp(node),
+            Self::Remote(_, stat, _) => Node::Remote(stat, None),
+            Self::Root => Node::Archive(File::ROOT),
+        }
+    }
+
+    pub(crate) fn handle(&self) -> Option<LookupHandle> {
+        if let Self::Remote(handle, ..) = *self { Some(handle) } else { None }
+    }
+
+    pub(crate) fn is_root(&self) -> bool {
+        matches!(self, Self::Root | Self::Remote(_, _, true))
+    }
+}
+
 #[derive(Default)]
 pub struct MetadataChange {
     pub mode: Option<u32>,
@@ -96,6 +124,19 @@ pub trait ArchivePort {
     fn open_child(&mut self, _parent: RemoteHandle, _name: &[u8], _stat: Stat, _flags: u32) -> Result<RemoteHandle, u32> {
         Err(crate::ENOTSUP)
     }
+    fn start_lookup(&mut self, _directory: RemoteHandle) -> Result<Option<(LookupHandle, Stat, bool)>, u32> {
+        Ok(None)
+    }
+    fn walk_lookup(&mut self, _parent: LookupHandle, _name: &[u8]) -> Result<(LookupHandle, Stat, bool), u32> {
+        Err(crate::ENOTSUP)
+    }
+    fn read_lookup_link(&mut self, _link: LookupHandle, _output: &mut [u8]) -> Result<usize, u32> {
+        Err(crate::ENOTSUP)
+    }
+    fn open_lookup(&mut self, _target: LookupHandle, _stat: Stat, _flags: u32) -> Result<RemoteHandle, u32> {
+        Err(crate::ENOTSUP)
+    }
+    fn close_lookup(&mut self, _target: LookupHandle) {}
     fn create_file(
         &mut self, _path: &[u8], _access: FileAccess, _flags: u32,
     ) -> Result<(Stat, RemoteHandle), u32> {
@@ -181,8 +222,8 @@ pub trait TemporaryPort {
     fn create_fifo(
         &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32>;
-    fn symlink(
-        &mut self, path: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    fn symlink_at(
+        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32>;
     fn unlink_at(&mut self, parent: TmpNode, name: &[u8], directory: bool) -> Result<(), u32>;
     fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32>;
@@ -230,10 +271,10 @@ impl TemporaryPort for TmpFs<'_> {
         self.create_special(path, access, S_IFIFO, live).map(|_| ())
     }
 
-    fn symlink(
-        &mut self, path: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    fn symlink_at(
+        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32> {
-        TmpFs::symlink(self, path, target, access, &live)
+        TmpFs::symlink_at(self, parent, name, target, access, live).map(|_| ())
     }
 
     fn unlink_at(&mut self, parent: TmpNode, name: &[u8], directory: bool) -> Result<(), u32> {
@@ -531,7 +572,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.change_entry(credentials, parent, None)?;
                 let access = credentials.creation_access(mode, false, self.access(parent)?);
                 if let Node::Tmp(directory) = parent {
-                    return self.temp().create_at(directory, name.basename(), access, false, &live)
+                    return self.temp().create_at(directory, name.basename()?, access, false, &live)
                         .map(|node| OpenTarget::File(Node::Tmp(node)));
                 }
                 if parent.is_device_mount() {
@@ -595,6 +636,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let handle = match name {
                     EntryName::Member(path) => mount.open_flags(path, stat, flags)?,
                     EntryName::Child(name) => mount.open_child(parent.remote_handle().ok_or(EBADF)?, name, stat, flags)?,
+                    EntryName::Walked(handle) => mount.open_lookup(handle.ok_or(EBADF)?, stat, flags)?,
                 };
                 return Ok(OpenTarget::File(Node::Remote(stat, Some(handle))));
             }
@@ -652,7 +694,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.change_entry(credentials, parent, None)?;
         let access = credentials.creation_access(mode, true, self.access(parent)?);
         if let Node::Tmp(directory) = parent {
-            self.temp().create_at(directory, name.basename(), access, true, &live).map(|_| ())
+            self.temp().create_at(directory, name.basename()?, access, true, &live).map(|_| ())
         } else if parent.is_device_mount() {
             Err(EROFS)
         } else {
@@ -676,20 +718,23 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn symlink(
-        &mut self, found: Resolved, credentials: &Credentials, target: &[u8], live: impl Fn() -> u32,
+        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, target: &[u8], live: impl Fn() -> u32,
     ) -> Result<(), u32> {
-        if found.node.is_some() {
+        let (node, parent, directory, name) = found.parts();
+        if directory && !node.ok_or(ENOENT)?.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if node.is_some() {
             return Err(EEXIST);
         }
-        self.change_entry(credentials, found.parent, None)?;
-        let access = credentials.creation_access(0o777, false, self.access(found.parent)?);
-        let path = found.path.member();
-        if let Some(name) = path.strip_prefix(TMP_PREFIX) {
-            self.temp().symlink(name, target, access, &live)
-        } else if found.parent.is_device_mount() {
+        self.change_entry(credentials, parent, None)?;
+        let access = credentials.creation_access(0o777, false, self.access(parent)?);
+        if let Node::Tmp(parent) = parent {
+            self.temp().symlink_at(parent, name.basename()?, target, access, &live)
+        } else if parent.is_device_mount() {
             Err(EROFS)
         } else {
-            self.mount(false)?.symlink(path, target, access)
+            self.mount(false)?.symlink(name.member()?, target, access)
         }
     }
 
@@ -725,7 +770,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Tmp(_) => {
                 self.change_entry(credentials, parent, Some(node))?;
                 let Node::Tmp(parent) = parent else { return Err(ENOENT) };
-                self.temp().unlink_at(parent, name.basename(), directory)
+                self.temp().unlink_at(parent, name.basename()?, directory)
             }
             Node::Remote(..) if !node.is_device_mount() => {
                 self.change_entry(credentials, parent, Some(node))?;
@@ -1005,6 +1050,43 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn tmp_child(&mut self, parent: TmpNode, name: &[u8]) -> Result<TmpNode, u32> {
         TmpFs::check_name(name)?;
         self.temp().walk_child(parent, name)
+    }
+
+    pub(crate) fn start_lookup(&mut self, node: Node) -> Result<Option<LookupNode>, u32> {
+        match node {
+            Node::Tmp(node) => Ok(Some(LookupNode::Temporary(node))),
+            Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
+                self.mount(false)?.start_lookup(handle)
+                    .map(|found| found.map(|(handle, stat, root)| LookupNode::Remote(handle, stat, root)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn walk_lookup(&mut self, parent: &LookupNode, name: &[u8]) -> Result<LookupNode, u32> {
+        match *parent {
+            LookupNode::Temporary(TmpNode::ROOT) if name == b".." => Ok(LookupNode::Root),
+            LookupNode::Temporary(node) => self.tmp_child(node, name).map(LookupNode::Temporary),
+            LookupNode::Remote(handle, ..) => self.mount(false)?.walk_lookup(handle, name)
+                .map(|(handle, stat, root)| LookupNode::Remote(handle, stat, root)),
+            LookupNode::Root => Err(EINVAL),
+        }
+    }
+
+    pub(crate) fn read_lookup_link(&mut self, link: &LookupNode, output: &mut [u8]) -> Result<usize, u32> {
+        match *link {
+            LookupNode::Temporary(node) => self.temp().read_link(node, output),
+            LookupNode::Remote(handle, ..) => self.mount(false)?.read_lookup_link(handle, output),
+            LookupNode::Root => Err(EINVAL),
+        }
+    }
+
+    pub(crate) fn close_lookup(&mut self, node: LookupNode) {
+        if let LookupNode::Remote(handle, ..) = node {
+            if let Ok(mount) = self.mount(false) {
+                mount.close_lookup(handle);
+            }
+        }
     }
 
     pub(crate) fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {

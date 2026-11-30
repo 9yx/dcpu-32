@@ -238,13 +238,6 @@ impl<'a> TmpFs<'a> {
         Ok(node)
     }
 
-    pub(crate) fn symlink(
-        &mut self, path: &[u8], target: &[u8], access: FileAccess, live: impl FnOnce() -> u32,
-    ) -> Result<(), u32> {
-        let (parent, name) = self.parent_name(path)?;
-        self.symlink_at(parent, name, target, access, live).map(|_| ())
-    }
-
     pub(crate) fn symlink_at(
         &mut self, parent: TmpNode, name: &[u8], target: &[u8],
         access: FileAccess, live: impl FnOnce() -> u32,

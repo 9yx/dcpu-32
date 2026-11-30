@@ -227,7 +227,6 @@ impl Tree for TmpExport<'_> {
         let access = self.directory(parent)?;
         self.subject.permits_entry_change(access, None)?;
         let link_access = self.creation_access(access, 0o777, false, gid)?;
-        self.fs.entry_path_len(parent, name, TMP_RELATIVE_MAX)?;
         self.fs.symlink_at(parent, name, target, link_access, || Self::live(&self.references))
             .map(ExportNode)
     }
