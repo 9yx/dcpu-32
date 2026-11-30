@@ -17,7 +17,7 @@ def event_text(step, payload):
 
 def run(mode, events, archive, *flags, check=True):
     return subprocess.run(
-        [emulator, mode, image, "1500000", "--ram-mib", "16", "--disk-ro", str(archive),
+        [emulator, mode, image, "2000000", "--ram-mib", "16", "--disk-ro", str(archive),
          "--events", str(events), *flags],
         capture_output=True, check=check,
     )
@@ -47,4 +47,4 @@ with tempfile.TemporaryDirectory() as tmp:
         for flags in ([], ["--no-cache"]):
             output = run("run", events, archive, *flags)
             assert output.stdout == waiting_output + b"\nconsole: stopped\n", output
-print("Canonical editing, EOF, file reads while blocked, EINTR and SA_RESTART passed")
+print("/dev/null, canonical editing, EOF, file reads while blocked, EINTR and SA_RESTART passed")

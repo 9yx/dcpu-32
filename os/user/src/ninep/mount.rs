@@ -8,12 +8,12 @@ use crate::{
     config::{signed_file_size_bits, VolumeLimit},
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, NAME_MAX},
-    filesystem::{MetadataChange, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, GRAPHICS_DEVICE},
+    filesystem::{MetadataChange, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
     pathname::AbsolutePath,
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
     stat::{Stat, S_IFDIR, S_IFMT},
-    EBADF, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, EOVERFLOW, EROFS, O_DIRECTORY, O_RDONLY, O_WRONLY,
+    EBADF, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, EOVERFLOW, EROFS, O_DIRECTORY, O_RDONLY,
 };
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
@@ -56,9 +56,9 @@ impl<'a> ArchiveMount<'a> {
         }
     }
 
-    pub const fn graphics(frame: &'a mut [u8], exchange: Exchange) -> Self {
+    pub const fn devices(frame: &'a mut [u8], exchange: Exchange) -> Self {
         let mut mount = Self::new(frame, exchange);
-        mount.device = GRAPHICS_DEVICE;
+        mount.device = DEV_MOUNT_ID;
         mount
     }
 
@@ -78,7 +78,7 @@ impl<'a> ArchiveMount<'a> {
         self.client.negotiate()?;
         // The kernel authorizes the POSIX service to speak for its callers.
         let (root, qid) = self.client.attach(0, b"root", b"")?;
-        if self.device != GRAPHICS_DEVICE {
+        if self.device != DEV_MOUNT_ID {
             self.mutable_root = self.client.getattr(root, self.device)
                 .is_ok_and(|(_, stat)| stat.st_mode & 0o222 != 0);
         }
@@ -88,7 +88,7 @@ impl<'a> ArchiveMount<'a> {
     }
 
     fn walk(&mut self, path: &[u8]) -> Result<Fid, u32> {
-        let path = if self.device == GRAPHICS_DEVICE {
+        let path = if self.device == DEV_MOUNT_ID {
             if path == DEV_MOUNT {
                 b"".as_slice()
             } else {
@@ -333,15 +333,8 @@ impl ArchivePort for ArchiveMount<'_> {
         self.open_file(path, stat, directory, O_RDONLY)
     }
 
-    fn open_write(&mut self, path: &[u8], stat: Stat) -> Result<RemoteHandle, u32> {
-        if self.device != GRAPHICS_DEVICE {
-            return Err(EROFS);
-        }
-        self.open_file(path, stat, false, O_WRONLY)
-    }
-
     fn open_flags(&mut self, path: &[u8], stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
-        if !self.mutable_root {
+        if self.device != DEV_MOUNT_ID && !self.mutable_root {
             let write = flags & (crate::O_WRONLY | crate::O_RDWR | crate::O_TRUNC) != 0;
             if write {
                 return Err(EROFS);
@@ -462,7 +455,7 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn stat_open(&mut self, handle: RemoteHandle) -> Result<Option<Stat>, u32> {
-        if self.device == GRAPHICS_DEVICE {
+        if self.device == DEV_MOUNT_ID {
             return Ok(None);
         }
         let file = self.file(handle)?.file;
@@ -505,11 +498,11 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn write(&mut self, handle: RemoteHandle, offset: u64, input: &[u8]) -> Result<usize, u32> {
-        if self.device != GRAPHICS_DEVICE && !self.mutable_root {
+        if self.device != DEV_MOUNT_ID && !self.mutable_root {
             return Err(EROFS);
         }
         let file = self.file(handle)?.file;
-        if self.device == GRAPHICS_DEVICE {
+        if self.device == DEV_MOUNT_ID {
             return self.client.write(file, offset, input);
         }
         let mut total = 0;

@@ -1,11 +1,10 @@
 //! The framebuffer export, independent of MMIO and kernel transport.
 
-use super::{font_session::FontSession, DirectoryEntry, Qid, Tree};
+use super::{devices::DeviceNode, font_session::FontSession, DirectoryEntry, Qid, StandardDevices, Tree};
 use crate::{
     dirent::DT_CHR,
-    stat::{Stat, S_IFCHR, S_IFDIR},
-    EACCES, EBADF, EBUSY, EINVAL, EISDIR, ENOENT, ENOTDIR, EOVERFLOW, EPERM, O_DIRECTORY, O_RDONLY,
-    O_WRONLY,
+    stat::{Stat, S_IFCHR},
+    EACCES, EBADF, EBUSY, EINVAL, EISDIR, ENOENT, ENOTDIR, EOVERFLOW, O_RDONLY, O_WRONLY,
 };
 
 pub const HGC_WIDTH: usize = 720;
@@ -69,6 +68,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsNode {
     Root,
+    Null,
     Hgc,
     Control,
     FontCatalog,
@@ -80,12 +80,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     type Node = GraphicsNode;
 
     fn attach(&mut self, user: &[u8], uid: u32, export: &[u8]) -> Result<Self::Node, u32> {
-        if uid != 0 || user != b"root" {
-            return Err(EPERM);
-        }
-        if !export.is_empty() {
-            return Err(ENOENT);
-        }
+        StandardDevices.attach(user, uid, export)?;
         Ok(GraphicsNode::Root)
     }
 
@@ -94,6 +89,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             return Err(ENOTDIR);
         }
         match name {
+            b"null" => Ok(GraphicsNode::Null),
             b"hgc" => Ok(GraphicsNode::Hgc),
             b"hgcctl" => Ok(GraphicsNode::Control),
             b"gdifonts" if self.fonts.is_some() => Ok(GraphicsNode::FontCatalog),
@@ -106,7 +102,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn qid(&self, node: Self::Node) -> Qid {
         let (kind, path) = match node {
-            GraphicsNode::Root => (0x80, 1),
+            GraphicsNode::Root => return DeviceNode::Root.qid(),
+            GraphicsNode::Null => return DeviceNode::Null.qid(),
             GraphicsNode::Hgc => (0, 2),
             GraphicsNode::Control => (0, 3),
             GraphicsNode::FontCatalog => (0, 4),
@@ -122,7 +119,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn stat(&self, node: Self::Node) -> Stat {
         let mode = match node {
-            GraphicsNode::Root => S_IFDIR | 0o755,
+            GraphicsNode::Root => return DeviceNode::Root.stat(),
+            GraphicsNode::Null => return DeviceNode::Null.stat(),
             GraphicsNode::Hgc | GraphicsNode::Control => S_IFCHR | 0o200,
             GraphicsNode::FontCatalog => S_IFCHR | 0o444,
             GraphicsNode::FontControl | GraphicsNode::Printer => S_IFCHR | 0o222,
@@ -136,8 +134,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn open(&mut self, node: Self::Node, flags: u32) -> Result<(), u32> {
         match node {
-            GraphicsNode::Root if flags == O_RDONLY || flags == O_DIRECTORY => Ok(()),
-            GraphicsNode::Root => Err(EISDIR),
+            GraphicsNode::Root => DeviceNode::Root.open(flags),
+            GraphicsNode::Null => DeviceNode::Null.open(flags),
             GraphicsNode::Control if flags == O_WRONLY => Ok(()),
             GraphicsNode::Control => Err(EACCES),
             GraphicsNode::FontCatalog if flags == O_RDONLY => {
@@ -174,11 +172,15 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 Ok(self.fonts.as_ref().ok_or(ENOENT)?.read(offset, output))
             }
             GraphicsNode::Root => Err(EISDIR),
+            GraphicsNode::Null => StandardDevices.read(DeviceNode::Null, offset, output),
             _ => Err(EBADF),
         }
     }
 
     fn write(&mut self, node: Self::Node, offset: u64, bytes: &[u8]) -> Result<usize, u32> {
+        if node == GraphicsNode::Null {
+            return StandardDevices.write(DeviceNode::Null, offset, bytes);
+        }
         if node == GraphicsNode::Printer {
             let port = self
                 .parallel
@@ -230,6 +232,13 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         Ok(count)
     }
 
+    fn append(&mut self, node: Self::Node, input: &[u8]) -> Result<usize, u32> {
+        if node == GraphicsNode::Null {
+            return StandardDevices.append(DeviceNode::Null, input);
+        }
+        Err(crate::EROFS)
+    }
+
     fn close(&mut self, node: Self::Node) {
         match node {
             GraphicsNode::Hgc => self.writer = None,
@@ -249,7 +258,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         if node != GraphicsNode::Root {
             return Err(ENOTDIR);
         }
-        let entries: [Option<(GraphicsNode, &[u8])>; 5] = [
+        let entries: [Option<(GraphicsNode, &[u8])>; 6] = [
             Some((GraphicsNode::Hgc, b"hgc")),
             Some((GraphicsNode::Control, b"hgcctl")),
             self.fonts
@@ -261,6 +270,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             self.parallel
                 .as_ref()
                 .map(|_| (GraphicsNode::Printer, b"lpt1".as_slice())),
+            Some((GraphicsNode::Null, b"null")),
         ];
         for (index, (node, name)) in entries
             .into_iter()
@@ -283,6 +293,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
 #[cfg(test)]
 mod tests {
+    use crate::EPERM;
     use super::*;
     use crate::ninep::{Client, Fid, Session, Walk};
     use core::cell::Cell;
@@ -356,6 +367,13 @@ mod tests {
         client.negotiate().unwrap();
         assert_eq!(client.attach(1, b"root", b""), Err(EPERM));
         let (root, _) = client.attach(0, b"root", b"").unwrap();
+        let Walk::Complete { fid: null, .. } = client.walk(root, &[b"null"]).unwrap() else {
+            panic!("missing null device")
+        };
+        let null_open = client.open(null, crate::O_RDWR | crate::O_APPEND).unwrap();
+        assert_eq!(client.write(null_open, 100, b"discard"), Ok(7));
+        assert_eq!(client.read(null_open, 100, &mut [0]), Ok(0));
+        client.clunk(null).unwrap();
         let Walk::Complete { fid: control, .. } = client.walk(root, &[b"hgcctl"]).unwrap() else {
             panic!("missing display control")
         };

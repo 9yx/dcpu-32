@@ -4,6 +4,7 @@ mod archive;
 mod boot;
 mod attributes;
 mod client;
+mod devices;
 mod exfat;
 mod font_session;
 mod graphics;
@@ -18,6 +19,7 @@ pub use archive::ArchiveExport;
 pub use boot::{BootExports, BootTrees};
 pub use attributes::SetAttributes;
 pub use client::{Client, DirectoryBatch, Fid, Opened, Walk};
+pub use devices::StandardDevices;
 pub use exfat::{ExfatExport, ExfatNodes};
 pub use font_session::{FontRecordHeader, FONT_CATALOG_PATH, FONT_COMMAND_BYTES, FONT_CONTROL_PATH, FONT_RECORD_BYTES};
 pub use graphics::{

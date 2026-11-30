@@ -42,7 +42,7 @@ impl RemoteHandle {
         self.0 as usize % u32::BITS as usize
     }
 
-    fn graphics(self) -> Self {
+    fn devices(self) -> Self {
         Self(self.0 | u32::BITS as u8)
     }
 
@@ -83,9 +83,6 @@ pub trait ArchivePort {
     }
     fn read_link(&mut self, path: &[u8], output: &mut [u8]) -> Result<usize, u32>;
     fn open(&mut self, path: &[u8], stat: Stat, directory: bool) -> Result<RemoteHandle, u32>;
-    fn open_write(&mut self, _path: &[u8], _stat: Stat) -> Result<RemoteHandle, u32> {
-        Err(EROFS)
-    }
     fn open_flags(&mut self, path: &[u8], stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
         if flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 {
             return Err(EROFS);
@@ -301,22 +298,22 @@ impl Node {
         }
     }
 
-    pub(crate) fn is_graphics(self) -> bool {
-        matches!(self, Self::Remote(stat, _) if stat.st_dev == GRAPHICS_DEVICE)
+    pub(crate) fn is_device_mount(self) -> bool {
+        matches!(self, Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID)
     }
 }
 
 pub(crate) struct FileSystem<'a, D: BlockDevice> {
     archive: Archive<D>,
     remote: Option<&'a mut dyn ArchivePort>,
-    graphics: Option<&'a mut dyn ArchivePort>,
+    devices: Option<&'a mut dyn ArchivePort>,
     tmp: TmpFs<'a>,
 }
 
 const TMP_MOUNT: &[u8] = b"tmp";
 const TMP_PREFIX: &[u8] = b"tmp/";
 pub(crate) const TMP_RELATIVE_MAX: usize = crate::protocol::ABSOLUTE_MEMBER_MAX - TMP_PREFIX.len();
-pub(crate) const GRAPHICS_DEVICE: u32 = 5;
+pub(crate) const DEV_MOUNT_ID: u32 = 5;
 pub(crate) const DEV_MOUNT: &[u8] = b"dev";
 pub(crate) const DEV_PREFIX: &[u8] = b"dev/";
 const ROOT_END: u64 = 1 << 33;
@@ -348,15 +345,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     fn remote_stat_object(node: Node, path: Option<&[u8]>) -> Result<RemoteObject<'_>, u32> {
         match node {
-            Node::Remote(_, Some(handle)) if !node.is_graphics() => Ok(RemoteObject::Open(handle)),
-            Node::Remote(..) if !node.is_graphics() => Ok(RemoteObject::Path(path.ok_or(EBADF)?)),
+            Node::Remote(_, Some(handle)) if !node.is_device_mount() => Ok(RemoteObject::Open(handle)),
+            Node::Remote(..) if !node.is_device_mount() => Ok(RemoteObject::Path(path.ok_or(EBADF)?)),
             Node::Archive(file) if file.is_root() => Ok(RemoteObject::Path(b"")),
             _ => Err(crate::ENOTSUP),
         }
     }
 
     pub(crate) const fn new(device: D) -> Self {
-        Self { archive: Archive::new(device), remote: None, graphics: None, tmp: TmpFs::new(&mut []) }
+        Self { archive: Archive::new(device), remote: None, devices: None, tmp: TmpFs::new(&mut []) }
     }
 
     pub(crate) const fn set_tmpfs(&mut self, ram: &'a mut [u8]) {
@@ -385,12 +382,12 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn set_graphics(&mut self, graphics: &'a mut dyn ArchivePort) {
-        self.graphics = Some(graphics);
+    pub(crate) fn set_devices(&mut self, devices: &'a mut dyn ArchivePort) {
+        self.devices = Some(devices);
     }
 
-    fn mount(&mut self, graphics: bool) -> Result<&mut (dyn ArchivePort + 'a), u32> {
-        let mount = if graphics { &mut self.graphics } else { &mut self.remote };
+    fn mount(&mut self, devices: bool) -> Result<&mut (dyn ArchivePort + 'a), u32> {
+        let mount = if devices { &mut self.devices } else { &mut self.remote };
         mount.as_deref_mut().ok_or(EBADF)
     }
 
@@ -407,7 +404,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn live_directory(&self, node: Node) -> bool {
-        matches!(node, Node::Remote(..)) && !node.is_graphics()
+        matches!(node, Node::Remote(..)) && !node.is_device_mount()
             && self.remote.as_ref().is_some_and(|port| port.writable())
     }
 
@@ -441,7 +438,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             // A partial 9P walk cannot report the failing component's errno.
             TmpFs::check_name(name.rsplit(|&byte| byte == b'/').next().unwrap())?;
             self.temp().find(name).map(Node::Tmp)
-        } else if let Some(port) = self.graphics.as_deref_mut()
+        } else if let Some(port) = self.devices.as_deref_mut()
             .filter(|_| path == DEV_MOUNT || path.starts_with(DEV_PREFIX))
         {
             port.stat(path).map(|stat| Node::Remote(stat, None))
@@ -484,7 +481,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                     return self.temp().create(name, access, false, &live)
                         .map(|node| OpenTarget::File(Node::Tmp(node)));
                 }
-                if found.parent.is_graphics() {
+                if found.parent.is_device_mount() {
                     return Err(EROFS);
                 }
                 let (stat, handle) = self.remote.as_deref_mut().ok_or(EROFS)?
@@ -522,15 +519,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             _ => (),
         }
         match node {
-            Node::Remote(stat, _) if node.is_graphics() => {
+            Node::Remote(stat, _) if node.is_device_mount() => {
                 let path = found.path.member();
-                let port = self.mount(true)?;
-                let handle = match access {
-                    O_RDONLY | O_SEARCH => port.open(path, stat, node.is_directory())?,
-                    O_WRONLY => port.open_write(path, stat)?,
+                let flags = match access {
+                    O_RDONLY | O_SEARCH => O_RDONLY,
+                    O_WRONLY | O_RDWR => access,
                     _ => return Err(EACCES),
                 };
-                return Ok(OpenTarget::File(Node::Remote(stat, Some(handle.graphics()))));
+                let handle = self.mount(true)?.open_flags(path, stat, flags)?;
+                return Ok(OpenTarget::File(Node::Remote(stat, Some(handle.devices()))));
             }
             Node::Archive(_) if writable => return Err(EROFS),
             Node::Archive(_) if self.remote.is_some() => {
@@ -596,7 +593,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let path = found.path.member();
         if let Some(name) = path.strip_prefix(TMP_PREFIX) {
             self.temp().create(name, access, true, &live).map(|_| ())
-        } else if found.parent.is_graphics() {
+        } else if found.parent.is_device_mount() {
             Err(EROFS)
         } else {
             self.remote.as_deref_mut().ok_or(EROFS)?.create_directory(path, access)
@@ -629,7 +626,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let path = found.path.member();
         if let Some(name) = path.strip_prefix(TMP_PREFIX) {
             self.temp().symlink(name, target, access, &live)
-        } else if found.parent.is_graphics() {
+        } else if found.parent.is_device_mount() {
             Err(EROFS)
         } else {
             self.mount(false)?.symlink(path, target, access)
@@ -647,7 +644,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn read_link(&mut self, node: Node, path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
         match node {
             Node::Archive(file) => self.archive.read_link(file, output),
-            Node::Remote(..) => self.mount(node.is_graphics())?.read_link(path, output),
+            Node::Remote(..) => self.mount(node.is_device_mount())?.read_link(path, output),
             Node::Tmp(node) => self.temp().read_link(node, output),
         }
     }
@@ -659,14 +656,14 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         match node {
             Node::Tmp(TmpNode::ROOT) => Err(EBUSY),
-            Node::Remote(..) if node.is_graphics() && node.is_directory() => Err(EBUSY),
+            Node::Remote(..) if node.is_device_mount() && node.is_directory() => Err(EBUSY),
             Node::Archive(file) if directory && file.is_root() => Err(EBUSY),
             _ if !directory && node.is_directory() => Err(EPERM),
             Node::Tmp(_) => {
                 self.change_entry(credentials, found.parent, Some(node))?;
                 self.temp().unlink(found.path.member().strip_prefix(TMP_PREFIX).ok_or(ENOENT)?, directory)
             }
-            Node::Remote(..) if !node.is_graphics() => {
+            Node::Remote(..) if !node.is_device_mount() => {
                 self.change_entry(credentials, found.parent, Some(node))?;
                 self.mount(false)?.unlink(found.path.member(), directory)
             }
@@ -687,8 +684,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.change_entry(credentials, target.parent, None)?;
                 self.temp().link(node, name)
             }
-            (Node::Remote(..), None) if source_node.is_graphics() != target.parent.is_graphics() => Err(EXDEV),
-            (Node::Remote(..), None) if !source_node.is_graphics()
+            (Node::Remote(..), None) if source_node.is_device_mount() != target.parent.is_device_mount() => Err(EXDEV),
+            (Node::Remote(..), None) if !source_node.is_device_mount()
                 && self.remote.as_ref().is_some_and(|port| port.writable()) => {
                 self.change_entry(credentials, target.parent, None)?;
                 self.mount(false)?.link(source.path.member(), target.path.member())
@@ -711,7 +708,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         let mount_root = |node: Node| matches!(node, Node::Tmp(TmpNode::ROOT))
             || matches!(node, Node::Archive(file) if file.is_root())
-            || (node.is_graphics() && node.is_directory());
+            || (node.is_device_mount() && node.is_directory());
         if mount_root(src) || target.node.is_some_and(mount_root) {
             return Err(EBUSY);
         }
@@ -725,8 +722,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.temp().rename(old, name, TMP_RELATIVE_MAX)
             }
             (Node::Archive(_) | Node::Remote(..), None) if old_path == new_path => Ok(()),
-            (Node::Remote(..), None) if src.is_graphics() != target.parent.is_graphics() => Err(EXDEV),
-            (Node::Remote(..), None) if !src.is_graphics() => {
+            (Node::Remote(..), None) if src.is_device_mount() != target.parent.is_device_mount() => Err(EXDEV),
+            (Node::Remote(..), None) if !src.is_device_mount() => {
                 self.change_entry(credentials, source.parent, Some(src))?;
                 self.change_entry(credentials, target.parent, target.node)?;
                 self.mount(false)?.rename(old_path, new_path)
@@ -766,7 +763,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let stat = port.stat(path)?;
                 return self.require_access(subject, Node::Remote(stat, None), rights);
             }
-            if matches!(node, Node::Archive(_)) || (matches!(node, Node::Remote(..)) && !node.is_graphics()
+            if matches!(node, Node::Archive(_)) || (matches!(node, Node::Remote(..)) && !node.is_device_mount()
                 && !self.mount(false)?.writable_at(path)?)
             {
                 return Err(EROFS);
@@ -840,7 +837,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     fn metadata_object<'b>(&self, node: Node, path: Option<&'b [u8]>) -> Result<RemoteObject<'b>, u32> {
-        if !matches!(node, Node::Remote(..)) || node.is_graphics() || self.remote.is_none() {
+        if !matches!(node, Node::Remote(..)) || node.is_device_mount() || self.remote.is_none() {
             return Err(EROFS);
         }
         if let Some(handle) = node.remote_handle() {
@@ -856,7 +853,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 limit.check_length(length)?;
                 self.temp().resize(node, length)
             }
-            Node::Remote(stat, Some(handle)) if !node.is_graphics() => {
+            Node::Remote(stat, Some(handle)) if !node.is_device_mount() => {
                 if stat.st_mode & S_IFMT == S_IFREG {
                     limit.check_length(length)?;
                 }
@@ -874,7 +871,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if node.is_directory() {
             return Err(EISDIR);
         }
-        if node.is_graphics() || self.access(node)?.mode & S_IFMT != S_IFREG {
+        if node.is_device_mount() || self.access(node)?.mode & S_IFMT != S_IFREG {
             return Err(EINVAL);
         }
         let OpenTarget::File(opened) = self.open(found, credentials, O_WRONLY, 0, || 0)? else {
@@ -889,7 +886,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn sync(&mut self, node: Node, data_only: bool) -> Result<(), u32> {
         match node {
-            Node::Remote(_, Some(handle)) if !node.is_graphics() => self.mount(false)?.sync(handle, data_only),
+            Node::Remote(_, Some(handle)) if !node.is_device_mount() => self.mount(false)?.sync(handle, data_only),
             Node::Remote(..) => Err(EINVAL),
             Node::Archive(_) => Ok(()),
             Node::Tmp(node) => self.temp().sync(node, data_only),
@@ -910,7 +907,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             } else {
                 RemoteObject::Path(path.ok_or(EBADF)?)
             };
-            if self.mount(node.is_graphics())?.nosuid(object)? {
+            if self.mount(node.is_device_mount())?.nosuid(object)? {
                 return Ok(mode & !crate::stat::SET_ID);
             }
         }
@@ -920,7 +917,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn stat(&mut self, node: Node) -> Result<Stat, u32> {
         match node {
             Node::Archive(file) => Ok(file.stat()),
-            Node::Remote(stat, Some(handle)) if !node.is_graphics() => {
+            Node::Remote(stat, Some(handle)) if !node.is_device_mount() => {
                 Ok(self.mount(false)?.stat_open(handle)?.unwrap_or(stat))
             }
             Node::Remote(stat, _) => Ok(stat),
@@ -931,7 +928,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
             Node::Archive(file) => self.archive.read(file, offset, output),
-            Node::Remote(_, Some(handle)) => self.mount(node.is_graphics())?.read(handle, offset, output),
+            Node::Remote(_, Some(handle)) => self.mount(node.is_device_mount())?.read(handle, offset, output),
             Node::Remote(_, None) => Err(EBADF),
             Node::Tmp(node) if node.is_directory() => Err(EISDIR),
             Node::Tmp(node) => self.temp().read(node, offset, output),
@@ -970,16 +967,16 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             if input.is_empty() {
                 return Ok((0, offset));
             }
-            let graphics = node.is_graphics();
-            let port = self.mount(graphics)?;
+            let devices = node.is_device_mount();
+            let port = self.mount(devices)?;
             // Only the POSIX service can mutate the root. Its requests run
             // serially, and F_SETFL changes append per open description.
-            let start = if !graphics && flags & O_APPEND != 0 {
+            let start = if !devices && flags & O_APPEND != 0 {
                 port.stat_open(handle)?.ok_or(EROFS)?.st_size as u64
             } else {
                 offset
             };
-            let input = if !graphics && stat.st_mode & S_IFMT == S_IFREG {
+            let input = if !devices && stat.st_mode & S_IFMT == S_IFREG {
                 limit.clip(start, input)?
             } else {
                 input
@@ -1010,7 +1007,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Archive(file) => self.archive.directory_path(
                 file, output.first_chunk_mut::<MEMBER_PATH_MAX>().unwrap(),
             ),
-            Node::Remote(_, Some(handle)) => self.mount(node.is_graphics())?.directory(handle, output),
+            Node::Remote(_, Some(handle)) => self.mount(node.is_device_mount())?.directory(handle, output),
             Node::Remote(_, None) => Err(EBADF),
             Node::Tmp(node) if node.is_directory() => self.temp().directory_path(node, TMP_MOUNT, output),
             Node::Tmp(_) => Err(ENOTDIR),
@@ -1022,7 +1019,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     ) -> Result<(usize, u64), u32> {
         let root = match node {
             Node::Archive(file) => file.is_root(),
-            Node::Remote(stat, _) => !node.is_graphics() && stat.st_ino == File::ROOT.inode(),
+            Node::Remote(stat, _) => !node.is_device_mount() && stat.st_ino == File::ROOT.inode(),
             Node::Tmp(_) => false,
         };
         if root && cursor == ROOT_END {
@@ -1031,8 +1028,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if root && cursor == ROOT_AFTER_TMP {
             return self.list_dev(output);
         }
-        let have_graphics = self.graphics.is_some();
-        let hide: &[&[u8]] = match (root, have_graphics) {
+        let have_devices = self.devices.is_some();
+        let hide: &[&[u8]] = match (root, have_devices) {
             (true, true) => &[TMP_MOUNT, DEV_MOUNT],
             (true, false) => &[TMP_MOUNT],
             _ => &[],
@@ -1042,7 +1039,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let (count, next) = self.archive.read_dir(file, cursor, output, |name| !hide.contains(&name))?;
                 (count, next, next == self.archive.directory_end())
             }
-            Node::Remote(_, Some(handle)) => self.mount(node.is_graphics())?
+            Node::Remote(_, Some(handle)) => self.mount(node.is_device_mount())?
                 .read_dir(handle, cursor, output, hide)?,
             Node::Remote(_, None) => return Err(EBADF),
             Node::Tmp(node) if node.is_directory() => {
@@ -1054,7 +1051,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             let inode = self.temp().stat(TmpNode::ROOT)?.st_ino;
             DirEntry::encode(&mut output[count..count + DIRENT_BYTES], inode, DT_DIR, TMP_MOUNT);
             let used = count + DIRENT_BYTES;
-            if !have_graphics {
+            if !have_devices {
                 return Ok((used, ROOT_END));
             }
             // If the mount is unavailable recover on the next getdents.

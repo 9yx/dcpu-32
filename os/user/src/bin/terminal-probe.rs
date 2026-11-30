@@ -2,11 +2,18 @@
 #![no_main]
 
 use dcpu32_user::signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1};
-use dcpu32_user::{close, exit, fork, open, pipe, read, waitpid, write, EINTR, O_RDONLY, WNOHANG};
+use dcpu32_user::{
+    chdir, close, dirent::{DirEntry, DT_CHR}, dup, exit, fstat, fork, isatty, open, openat,
+    pipe, read, read_dir, stat, waitpid, write,
+    EBADF, EINTR, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY, WNOHANG,
+};
 
 dcpu32_user::entry!(run);
 
+const EROFS: u32 = 30;
+
 fn run() -> i32 {
+    null_device();
     let mut bytes = [0; 2];
     // Input edits to "ab\n", followed by a line terminated by EOF and
     // a separate empty EOF. A short read must preserve the first delimiter.
@@ -30,6 +37,43 @@ fn run() -> i32 {
     interrupted_reader(0);
     interrupted_reader(SA_RESTART);
     0
+}
+
+fn null_device() {
+    let metadata = stat(b"/dev/null").unwrap();
+    assert_eq!(metadata.st_mode, dcpu32_user::stat::S_IFCHR | 0o666);
+    let dir = open(b"/dev", O_RDONLY | O_DIRECTORY).unwrap();
+    let mut entries = [DirEntry::EMPTY; 4];
+    loop {
+        let count = read_dir(dir, &mut entries, 0).unwrap();
+        assert!(count != 0, "/dev/null is missing from the directory");
+        if entries[..count].iter().any(|entry| entry.name() == b"null" && entry.d_type == DT_CHR) {
+            break;
+        }
+    }
+    let null = openat(dir, b"null", O_RDWR, 0).unwrap();
+    close(dir).unwrap();
+    assert_eq!(isatty(null), Ok(false));
+    let opened = fstat(null).unwrap();
+    assert_eq!((opened.st_dev, opened.st_ino), (metadata.st_dev, metadata.st_ino));
+    let copy = dup(null).unwrap();
+    close(null).unwrap();
+    let mut bytes = [0x55; 64];
+    assert_eq!(write(copy, &bytes), Ok(bytes.len()));
+    assert_eq!(read(copy, &mut bytes), Ok(0));
+    assert_eq!(bytes, [0x55; 64]);
+    close(copy).unwrap();
+
+    chdir(b"/dev").unwrap();
+    let input = open(b"null", O_RDONLY).unwrap();
+    assert_eq!(read(input, &mut bytes), Ok(0));
+    assert_eq!(write(input, b"x"), Err(EBADF));
+    close(input).unwrap();
+    let output = open(b"null", O_WRONLY).unwrap();
+    assert_eq!(read(output, &mut bytes), Err(EBADF));
+    close(output).unwrap();
+    assert_eq!(openat(dcpu32_user::AT_FDCWD, b"missing", O_CREAT | O_WRONLY, 0o600), Err(EROFS));
+    chdir(b"/").unwrap();
 }
 
 extern "C" fn caught(number: i32) {

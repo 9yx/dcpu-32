@@ -20,5 +20,5 @@ static mut SERVER: Server<'static, disk::PioDisk> = posix::service(
 dcpu32_user::entry!(run);
 
 fn run() -> i32 {
-    posix::run(unsafe { &mut *core::ptr::addr_of_mut!(SERVER) })
+    posix::run(unsafe { &mut *core::ptr::addr_of_mut!(SERVER) }, false)
 }

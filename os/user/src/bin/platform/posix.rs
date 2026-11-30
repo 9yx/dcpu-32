@@ -1,12 +1,36 @@
 //! Server entry adapter shared by the direct and 9P boot profiles.
 
+use dcpu32_os_abi::IO_BUFFER_MAX;
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
+    exchange_graphics, ninep::{ArchiveMount, Session, StandardDevices},
     receive_event_until, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
     time::{clock_gettime, monotonic_micros, CLOCK_REALTIME},
     terminal_access, terminal_foreground, terminal_readiness, terminal_session, terminal_signal,
-    Message, ServerEvent,
+    Message, ServerEvent, EINVAL, ENODEV,
 };
+
+static mut DEVICE_FRAME: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
+static mut DEVICE_SESSION: Session<StandardDevices> =
+    Session::new(StandardDevices, IO_BUFFER_MAX as u32);
+static mut DEVICE_MOUNT: ArchiveMount<'static> = ArchiveMount::devices(
+    unsafe { &mut *core::ptr::addr_of_mut!(DEVICE_FRAME) },
+    exchange_devices,
+);
+static mut USE_GRAPHICS_ENDPOINT: bool = false;
+
+fn exchange_devices(frame: &mut [u8], request: usize) -> Result<usize, u32> {
+    // These globals belong to the single POSIX service task. The client
+    // request and local server reply occupy separate buffers.
+    if unsafe { USE_GRAPHICS_ENDPOINT } {
+        return exchange_graphics(frame, request);
+    }
+    let session = unsafe { &mut *core::ptr::addr_of_mut!(DEVICE_SESSION) };
+    let mut reply = [0; IO_BUFFER_MAX];
+    let count = session.handle(&frame[..request], &mut reply).map_err(|_| EINVAL)?;
+    frame[..count].copy_from_slice(&reply[..count]);
+    Ok(count)
+}
 
 fn put(byte: u8) {
     // Boot grants this process a writable, non-executable UART device page.
@@ -46,7 +70,15 @@ fn reply_to_client(caller: u32, words: Message) -> bool {
     }
 }
 
-pub fn run<D: BlockDevice>(server: &mut Server<'_, D>) -> i32 {
+pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool) -> i32 {
+    let devices = unsafe { &mut *core::ptr::addr_of_mut!(DEVICE_MOUNT) };
+    if graphics_boot {
+        unsafe { USE_GRAPHICS_ENDPOINT = true };
+        if devices.connect() == Err(ENODEV) {
+            unsafe { USE_GRAPHICS_ENDPOINT = false };
+        }
+    }
+    server.mount_devices(devices);
     let mut enabled = false;
     loop {
         let watch_uart = server.watches_terminal();

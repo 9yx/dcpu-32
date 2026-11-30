@@ -220,8 +220,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
-    pub fn mount_graphics(&mut self, graphics: &'a mut dyn ArchivePort) {
-        self.fs.set_graphics(graphics);
+    pub fn mount_devices(&mut self, devices: &'a mut dyn ArchivePort) {
+        self.fs.set_devices(devices);
     }
 
     /// Reply to an authenticated call or defer it until device input is ready.
@@ -1508,7 +1508,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         match self.descriptors.get(fd)? {
             OpenFile::Filesystem(index) => {
                 let file = *self.files.file(index);
-                if file.node.is_graphics() && !file.node.is_directory() {
+                if file.node.is_device_mount() && !file.node.is_directory() {
                     return Err(ESPIPE);
                 }
                 let allowed = if writing { file.can_write() } else { file.can_read() };
@@ -1729,7 +1729,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(ESPIPE);
         };
         let file = self.files.file(index);
-        if file.fifo.is_some() || (file.node.is_graphics() && !file.node.is_directory()) {
+        if file.fifo.is_some() || (file.node.is_device_mount() && !file.node.is_directory()) {
             return Err(ESPIPE);
         }
         if file.node.is_directory() && !(whence == SEEK_SET || (whence == SEEK_CUR && offset == 0)) {
