@@ -32,8 +32,8 @@ mod tests {
             TCSETATTR_BUFFER, TCSETATTR_TIMED,
         },
         termios::{
-            Termios, ECHONL, IGNCR, OCRNL, OPOST, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH,
-            TCOFLUSH, VMIN, VQUIT, VTIME,
+            Termios, ECHONL, IEXTEN, IGNCR, IXOFF, OCRNL, OPOST, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH,
+            TCOFLUSH, VMIN, VQUIT, VTIME, VWERASE,
         },
         EBADF,
     };
@@ -103,6 +103,8 @@ mod tests {
                 if data.len() == Termios::WIRE_LEN {
                     attrs.c_lflag |= ECHONL;
                     attrs.c_cc[VQUIT] = b'!';
+                } else {
+                    attrs.c_lflag &= !IEXTEN;
                 }
                 assert_eq!(data, &attrs.to_wire()[..data.len()]);
                 Ok(())
@@ -134,6 +136,32 @@ mod tests {
             server.dispatch(1, [TCGETATTR_BUFFER, 0, 0, LEN], |_| {}, |_| panic!()),
             [0, LEN, 0, 0],
         );
+    }
+
+    #[test]
+    fn flow_wire_clients_can_change_flow_without_overwriting_word_erase() {
+        const FLOW_LEN: u32 = Termios::FLOW_WIRE_LEN as u32;
+        let mut server = Server::new()
+            .with_input_copy(|_, dst| {
+                let mut requested = Termios::INITIAL;
+                requested.c_iflag |= IXOFF;
+                requested.c_lflag &= !IEXTEN;
+                dst.copy_from_slice(&requested.to_wire()[..dst.len()]);
+                Ok(())
+            })
+            .with_buffer_copy(|_, data| {
+                assert_eq!(data.len(), 27);
+                let flags = u32::from_le_bytes(data[12..16].try_into().unwrap());
+                assert_eq!(flags, Termios::INITIAL.c_lflag & !IEXTEN);
+                assert_eq!(u32::from_le_bytes(data[..4].try_into().unwrap()), Termios::INITIAL.c_iflag | IXOFF);
+                Ok(())
+            });
+        server.terminal.attrs.c_cc[VWERASE] = b'#';
+        assert_eq!(server.dispatch(1, [TCSETATTR_BUFFER, 0, 0, FLOW_LEN], |_| {}, |_| panic!()), [0; 4]);
+        assert_ne!(server.terminal.attrs.c_lflag & IEXTEN, 0);
+        assert_eq!(server.terminal.attrs.c_cc[VWERASE], b'#');
+        assert_eq!(server.terminal.attrs.c_iflag, Termios::INITIAL.c_iflag | IXOFF);
+        assert_eq!(server.dispatch(1, [TCGETATTR_BUFFER, 0, 0, FLOW_LEN], |_| {}, |_| panic!()), [0, FLOW_LEN, 0, 0]);
     }
 
     #[test]

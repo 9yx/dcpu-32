@@ -14,7 +14,7 @@ use crate::{
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
     terminal::Terminal,
     termios::{
-        Termios, WinSize, FLOW_FLAGS, LEGACY_LOCAL_FLAGS, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFF, TCIOFLUSH,
+        Termios, WinSize, FLOW_FLAGS, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFF, TCIOFLUSH,
         TCION, TCOFLUSH, TCOOFF, TCOON, TCSADRAIN, TCSAFLUSH,
         TCSANOW, TOSTOP,
     },
@@ -822,12 +822,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 && Termios::accepts_wire_len(hi as usize) => {
                 self.check_terminal(fd).and_then(|()| {
                     let mut attrs = self.terminal.attrs;
-                    if hi as usize != Termios::WIRE_LEN {
+                    if (hi as usize) < Termios::FLOW_WIRE_LEN {
                         attrs.c_iflag &= !FLOW_FLAGS;
                     }
-                    if hi as usize == Termios::LEGACY_WIRE_LEN {
-                        attrs.c_lflag &= LEGACY_LOCAL_FLAGS;
-                    }
+                    attrs.c_lflag &= Termios::wire_local_flags(hi as usize);
                     (self.copy_caller)(caller, &attrs.to_wire()[..hi as usize])?;
                     Ok(hi)
                 })
@@ -848,13 +846,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     let mut bytes = previous.to_wire();
                     copy_input(caller, &mut bytes[..hi as usize])?;
                     let mut attrs = Termios::from_wire(bytes);
-                    if hi as usize != Termios::WIRE_LEN {
+                    if (hi as usize) < Termios::FLOW_WIRE_LEN {
                         attrs.c_iflag = (attrs.c_iflag & !FLOW_FLAGS) | (previous.c_iflag & FLOW_FLAGS);
                     }
-                    if hi as usize == Termios::LEGACY_WIRE_LEN {
-                        attrs.c_lflag = (attrs.c_lflag & LEGACY_LOCAL_FLAGS)
-                            | (previous.c_lflag & !LEGACY_LOCAL_FLAGS);
-                    }
+                    let local = Termios::wire_local_flags(hi as usize);
+                    attrs.c_lflag = (attrs.c_lflag & local) | (previous.c_lflag & !local);
                     Ok(attrs)
                 }, get)
             }

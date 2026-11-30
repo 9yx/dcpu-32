@@ -445,6 +445,7 @@ impl Terminal {
 
     fn canonical_byte(&mut self, byte: u8, put: &mut impl FnMut(u8)) {
         let is = |control: usize| byte != 0 && self.attrs.c_cc[control] == byte;
+        let extended = self.attrs.c_lflag & IEXTEN != 0;
         if byte == b'\n' || is(VEOL) {
             self.line[self.length] = byte;
             self.length += 1;
@@ -454,27 +455,46 @@ impl Terminal {
             } else {
                 self.echo(byte, put);
             }
+        } else if extended && (is(VERASE) || is(VKILL) || is(VEOF))
+            && self.line[..self.length].last() == Some(&b'\\')
+        {
+            self.line[self.length - 1] = byte;
+            self.echo(byte, put);
         } else if is(VEOF) {
             self.ready = true;
         } else if is(VERASE) {
-            if self.length != 0 {
-                self.length -= 1;
-                if self.attrs.c_lflag & (ECHO | ECHOE) == (ECHO | ECHOE) {
-                    self.write(b"\x08 \x08", put);
-                } else {
-                    self.echo(byte, put);
-                }
-            }
+            self.erase_to(self.length.saturating_sub(1), byte, put);
         } else if is(VKILL) {
             self.length = 0;
             self.echo(byte, put);
             if self.attrs.c_lflag & (ECHO | ECHOK) == (ECHO | ECHOK) {
                 self.write(b"\n", put);
             }
+        } else if extended && is(VWERASE) {
+            let line = &self.line[..self.length];
+            let blank = |byte| matches!(byte, b' ' | b'\t');
+            let word_end = line.iter().rposition(|&byte| !blank(byte));
+            let word_start = word_end.and_then(|end| line[..end].iter().rposition(|&byte| blank(byte)));
+            self.erase_to(word_start.map_or(0, |index| index + 1), byte, put);
         } else if self.length < MAX_CANON - 1 {
             // Reserve space for the delimiter even when input fills the line.
             self.line[self.length] = byte;
             self.length += 1;
+            self.echo(byte, put);
+        }
+    }
+
+    fn erase_to(&mut self, length: usize, byte: u8, put: &mut impl FnMut(u8)) {
+        if self.length == length {
+            return;
+        }
+        let erased = self.length - length;
+        self.length = length;
+        if self.attrs.c_lflag & (ECHO | ECHOE) == (ECHO | ECHOE) {
+            for _ in 0..erased {
+                self.write(b"\x08 \x08", put);
+            }
+        } else {
             self.echo(byte, put);
         }
     }
@@ -485,6 +505,36 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn word_erase_removes_trailing_blanks_and_last_word_with_erase_echo() {
+        let mut tty = Terminal::new();
+        let mut input = b"\x17keep drop  \x17ok\n".iter().copied();
+        let mut echo = std::vec::Vec::new();
+        tty.poll_input(|| Ok(input.next())).unwrap();
+        let line = tty.canonical_line(16, |byte| echo.push(byte), || Ok(None)).unwrap();
+        assert_eq!(line, Some(b"keep ok\n".as_slice()));
+        assert_eq!(&echo[..11], b"keep drop  ");
+        assert_eq!(&echo[11..29], b"\x08 \x08".repeat(6));
+        assert_eq!(&echo[29..], b"ok\n");
+    }
+
+    #[test]
+    fn disabled_word_erase_passes_its_byte_in_canonical_and_raw_mode() {
+        let mut tty = Terminal::new();
+        tty.attrs.c_cc[VWERASE] = 0;
+        let mut bytes = b"\x17\0\n".iter().copied();
+        assert_eq!(tty.canonical_line(8, |_| {}, || Ok(bytes.next())), Ok(Some(b"\x17\0\n".as_slice())));
+        tty.consume_line(3);
+
+        tty.attrs.c_cc[VWERASE] = 0x17;
+        tty.attrs.c_lflag = IEXTEN;
+        let mut bytes = b"a\x17".iter().copied();
+        tty.poll_input(|| Ok(bytes.next())).unwrap();
+        let mut output = [0; 2];
+        assert_eq!(tty.raw_prefix(&mut output), output.len());
+        assert_eq!(&output, b"a\x17");
+    }
 
     #[test]
     fn ixoff_uses_hysteresis_and_restarts_the_peer_with_the_original_byte() {

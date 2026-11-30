@@ -21,6 +21,7 @@ pub const NOFLSH: u32 = 16;
 pub const TOSTOP: u32 = 64;
 pub const ECHOK: u32 = 128;
 pub const ECHONL: u32 = 256;
+pub const IEXTEN: u32 = 512;
 
 pub const TCSANOW: u32 = 0;
 pub const TCSADRAIN: u32 = 1;
@@ -46,15 +47,16 @@ pub const VSUSP: usize = 7;
 pub const VQUIT: usize = 8;
 pub const VSTART: usize = 9;
 pub const VSTOP: usize = 10;
-pub const NCCS: usize = 11;
+pub const VWERASE: usize = 11;
+pub const NCCS: usize = 12;
 // Old requests omit presence bits for attributes that they do not support.
 const HAS_VSUSP: u32 = 1 << 21;
 const HAS_TOSTOP: u32 = 1 << 23;
 const INPUT_FLAGS: u32 = ICRNL | IGNCR | INLCR | ISTRIP | FLOW_FLAGS;
 pub(crate) const FLOW_FLAGS: u32 = IXON | IXANY | IXOFF;
 const OUTPUT_FLAGS: u32 = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
-pub(crate) const LEGACY_LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH | TOSTOP;
-const LOCAL_FLAGS: u32 = LEGACY_LOCAL_FLAGS | ECHOK | ECHONL;
+const LEGACY_LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH | TOSTOP;
+const LOCAL_FLAGS: u32 = LEGACY_LOCAL_FLAGS | ECHOK | ECHONL | IEXTEN;
 pub(crate) const READ_CONTROLS_PRESENT: u32 = 1 << 31;
 
 #[repr(C)]
@@ -89,14 +91,15 @@ pub struct Termios {
 impl Termios {
     pub(crate) const LEGACY_WIRE_LEN: usize = 16 + VQUIT;
     pub(crate) const QUIT_WIRE_LEN: usize = 16 + VSTART;
+    pub(crate) const FLOW_WIRE_LEN: usize = 16 + VWERASE;
     pub(crate) const WIRE_LEN: usize = 16 + NCCS;
 
     pub const INITIAL: Self = Self {
         c_iflag: ICRNL,
         c_oflag: 0,
         c_cflag: 0,
-        c_lflag: ICANON | ECHO | ECHOE | ISIG,
-        c_cc: [4, 0x7f, 0x15, 0, 1, 0, 3, 0x1a, 0x1c, 0x11, 0x13],
+        c_lflag: ICANON | ECHO | ECHOE | ISIG | IEXTEN,
+        c_cc: [4, 0x7f, 0x15, 0, 1, 0, 3, 0x1a, 0x1c, 0x11, 0x13, 0x17],
     };
 
     pub(crate) fn encode(self) -> (u32, u32) {
@@ -119,14 +122,23 @@ impl Termios {
             c_lflag: (previous.c_lflag & !LEGACY_LOCAL_FLAGS) | local,
             c_cc: [
                 eof, erase, kill, eol, previous.c_cc[VMIN], previous.c_cc[VTIME],
-                (flags >> 8) as u8, susp, previous.c_cc[VQUIT], previous.c_cc[VSTART], previous.c_cc[VSTOP],
+                (flags >> 8) as u8, susp, previous.c_cc[VQUIT], previous.c_cc[VSTART],
+                previous.c_cc[VSTOP], previous.c_cc[VWERASE],
             ],
             ..previous
         }
     }
 
     pub(crate) fn accepts_wire_len(len: usize) -> bool {
-        matches!(len, Self::LEGACY_WIRE_LEN | Self::QUIT_WIRE_LEN | Self::WIRE_LEN)
+        matches!(len, Self::LEGACY_WIRE_LEN | Self::QUIT_WIRE_LEN | Self::FLOW_WIRE_LEN | Self::WIRE_LEN)
+    }
+
+    pub(crate) fn wire_local_flags(len: usize) -> u32 {
+        match len {
+            Self::LEGACY_WIRE_LEN => LEGACY_LOCAL_FLAGS,
+            Self::WIRE_LEN => LOCAL_FLAGS,
+            _ => LOCAL_FLAGS & !IEXTEN,
+        }
     }
 
     pub(crate) fn to_wire(self) -> [u8; Self::WIRE_LEN] {

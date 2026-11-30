@@ -64,6 +64,10 @@ for image in images:
                 send(process, b"bad/good\r")
                 expect(process, b"bad/\r\n")
                 expect(process, b"good\r\n")
+                expect(process, b"extended editing\n")
+                send(process, b"a throw \t#b\\\x7f\\\x15\\\x04!\n")
+                expect(process, b"plain editing\n")
+                send(process, b"ab#\\\x7f!\n")
                 expect(process, b"<>flow input\n")
                 send(process, b"<a")
                 assert select.select([process.stdout], [], [], 6)[0]
