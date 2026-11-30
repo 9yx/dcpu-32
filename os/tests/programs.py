@@ -79,6 +79,50 @@ cat /tty-success
     print("POSIX tty passed with a terminal, redirected stdin, pipe data and descriptor errors")
 
 
+def check_stty(shell_images, volume, events):
+    script = b"""
+initial=$(stty -g </dev/tty) || exit 1
+test -n "$initial" || exit 2
+stty -echo -icanon -icrnl onlcr ixoff min 0 time 3 intr ^X quit undef || exit 3
+changed=$(stty -g) || exit 4
+test "$initial" != "$changed" || exit 5
+stty -a > /tmp/modes || exit 6
+cat /tmp/modes
+stty rows 31 cols 96 size || exit 7
+stty cols 65536 echo > /tmp/out 2> /tmp/error && exit 8
+test ! -s /tmp/out && test -s /tmp/error || exit 9
+stty echo min 256 > /tmp/out 2> /tmp/error && exit 10
+stty echo "$initial" > /tmp/out 2> /tmp/error && exit 11
+stty "$initial:00" > /tmp/out 2> /tmp/error && exit 12
+test "$(stty -g)" = "$changed" || exit 13
+test "$(stty size)" = '31 96' || exit 14
+stty -- "$initial" || exit 15
+test "$(stty -g)" = "$initial" || exit 16
+test "$(stty size)" = '31 96' || exit 17
+stty "$changed" || exit 18
+test "$(stty -g)" = "$changed" || exit 19
+stty sane rows 24 cols 80 || exit 20
+test "$(stty -g)" = "$initial" && test "$(stty size)" = '24 80' || exit 21
+stty -g </dev/null > /tmp/out 2> /tmp/error && exit 22
+test ! -s /tmp/out && test -s /tmp/error || exit 23
+stty -g 1>&- 2> /tmp/error && exit 24
+test -s /tmp/error || exit 25
+stty -g
+"""
+    tools = {name: programs[name] for name in ("bin/sh", "bin/cat")}
+    tools["bin/stty"] = (args.bins / "stty").read_bytes()
+    disk(volume, tools, {"stty-main": script})
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /stty-main\nexit\n"))
+    for image in shell_images:
+        result = run(image, volume, 60_000_000, "--events", events)
+        assert result.returncode == 0 and b"Halted " in result.stderr, result
+        for line in (b"rows 24 columns 80", b"min = 0;", b"time = 3;", b"intr = ^X;",
+                     b"quit = <undef>;", b"-echo", b"-icanon", b"-icrnl", b"onlcr", b"ixoff", b"31 96"):
+            assert b"\n" + line + b"\n" in result.stdout, result
+        assert re.search(rb"\ndcpu32-v1:[0-9a-f:]+\n\$ exit\nconsole: stopped\n\Z", result.stdout), result
+    print("POSIX stty passed with saved settings, window size and rejected changes")
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("emulator")
 parser.add_argument("image")
@@ -304,6 +348,7 @@ exit $?
         shell_images = [image for image in (args.shell_image, args.shell_9p_image) if image]
         if shell_images:
             check_tty(shell_images, volume, temp / "tty.events")
+            check_stty(shell_images, volume, temp / "stty.events")
             nice_script = b"""
 test "$(nice check-cwd --nice-value)" = 10 || exit 1
 test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2

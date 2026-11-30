@@ -71,6 +71,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "stty"
+test = false
+bench = false
+
+[[bin]]
 name = "chmod"
 test = false
 bench = false
