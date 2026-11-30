@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Exercise find's expression and traversal from the guest shell."""
+from io import BytesIO
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+
+
+def add(archive, name, *, data=None, link=None, mode=0o755, uid=0, gid=0):
+    entry = tarfile.TarInfo(name)
+    entry.mode = mode
+    entry.uid = uid
+    entry.gid = gid
+    if data is not None:
+        entry.size = len(data)
+        archive.addfile(entry, BytesIO(data))
+    else:
+        entry.type = tarfile.DIRTYPE if link is None else tarfile.SYMTYPE
+        entry.linkname = link or ""
+        archive.addfile(entry)
+
+
+emulator, direct, ninep, binary = sys.argv[1:]
+binary = Path(binary)
+cases = [
+    (b"find /tree/sub/", b"/tree/sub/\n/tree/sub/b.txt\n/tree/sub/back\n", 0),
+    (b"find /tree -iname '*.txt'", b"/tree/a.TXT\n/tree/sub/b.txt\n", 0),
+    (b"find /tree -name sub -prune -o -iname '*.txt' -print", b"/tree/a.TXT\n", 0),
+    (b"find /tree/sub -prune -a -depth -print", b"/tree/sub/b.txt\n/tree/sub/back\n/tree/sub\n", 0),
+    (b"find -H /tree/alias -type f", b"/tree/alias/b.txt\n", 0),
+    (b"find -L /tree/dangling -type l", b"/tree/dangling\n", 0),
+    (b"find /tree -type f -size +1c -perm -u=r -user root -group root -links 1", b"/tree/a.TXT\n", 0),
+    (b"find /tree -nouser -nogroup", b"/tree/.hidden\n", 0),
+    (b"find /tree -type f -size 1 -mtime +1 -path '*/b.txt' -print0", b"/tree/sub/b.txt\0", 0),
+    (b"find /tree/a.TXT ! -newer /tree/sub/b.txt", b"/tree/a.TXT\n", 0),
+    (b"find /tree/a.TXT -exec printf '%s\\n' '{}' ';'", b"/tree/a.TXT\n", 0),
+    (b"find /tree -iname '*.txt' -exec printf '<%s>\\n' '{}' +", b"</tree/a.TXT>\n</tree/sub/b.txt>\n", 0),
+    (b"find /tree/a.TXT -exec test x = '{}' '+'", b"", 1),
+    (b"find /tree/a.TXT -exec test x = '{}' ';' -o -print", b"/tree/a.TXT\n", 0),
+    (b"printf 'yes\\n' | find /tree/a.TXT -ok printf '%s\\n' '{}' ';'", b"printf /tree/a.TXT ? /tree/a.TXT\n", 0),
+    (b"find -L /tree -path /tree/alias -prune -o -name b.txt -print",
+     b"/tree/sub/b.txt\nfind: /tree/sub/back: directory cycle\n", 1),
+    (b"find -L /tree -xdev \\( -name sub -o -name alias \\) -prune -o -name mount -print", b"/tree/mount\n", 0),
+    (b"find -L /tree -mount \\( -name sub -o -name alias \\) -prune -o -name mount -print", b"", 0),
+    (b"find /missing /tree/a.TXT", b"find: /missing: cannot walk\n/tree/a.TXT\n", 1),
+    (b"find /tree -name", b"find: -name: invalid expression\n", 1),
+]
+batch_names = [f"batch/{i:02d}-" + "a" * 89 for i in range(56)]
+cases.append((b"find /batch -type f -exec printf '%s\\n' '{}' +",
+              b"".join(f"/{name}\n".encode() for name in batch_names), 0))
+
+with TemporaryDirectory() as directory:
+    path = Path(directory)
+    volume = path / "files.ustar"
+    events = path / "events"
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        add(archive, "bin")
+        for name in ("find", "printf", "test"):
+            add(archive, f"bin/{name}", data=binary.with_name(name).read_bytes())
+        add(archive, "etc")
+        add(archive, "etc/passwd", data=b"root:x:0:0:root:/:/bin/sh\n", mode=0o644)
+        add(archive, "etc/group", data=b"root:x:0:\n", mode=0o644)
+        add(archive, "tree")
+        add(archive, "tree/a.TXT", data=b"abcd", mode=0o644)
+        add(archive, "tree/.hidden", data=b"", mode=0o600, uid=42, gid=77)
+        add(archive, "tree/sub")
+        add(archive, "tree/sub/b.txt", data=b"x", mode=0o644)
+        add(archive, "tree/sub/back", link="..")
+        add(archive, "tree/alias", link="sub")
+        add(archive, "tree/dangling", link="missing")
+        add(archive, "tree/mount", link="/tmp")
+        add(archive, "batch")
+        for name in batch_names:
+            add(archive, name, data=b"", mode=0o644)
+    for image in (direct, ninep):
+        for command, output, status in cases:
+            line = command + b"; printf 'status:%s\\n' \"$?\""
+            data = line + b"\nexit\n"
+            events.write_text("".join(f"0 rx {byte}\n" for byte in data))
+            run = subprocess.run(
+                [emulator, "run", image, "80000000", "--ram-mib", "16", "--rtc-us", "1700000000000000",
+                 "--disk-ro", str(volume), "--events", str(events)], capture_output=True,
+            )
+            expected = b"$ " + line + b"\n" + output + f"status:{status}\n".encode() + b"$ exit\nconsole: stopped\n"
+            assert run.returncode == 0 and b"Halted " in run.stderr, (command, run)
+            assert run.stdout == expected, (command, expected, run.stdout)
+
+print("find passed traversal, predicates, pruning and command execution in both profiles")

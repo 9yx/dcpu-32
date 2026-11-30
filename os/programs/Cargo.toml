@@ -31,6 +31,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "find"
+test = false
+bench = false
+
+[[bin]]
 name = "unlink"
 test = false
 bench = false

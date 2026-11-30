@@ -4,7 +4,7 @@ use dcpu32_user::{
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     stat::{Stat, S_IFLNK, S_IFMT},
-    walk::{walk, Location, Visit, FTW_CHDIR, FTW_DEPTH, FTW_MOUNT, FTW_PHYS, FTW_XDEV},
+    walk::{walk, walk_tree, Control, Location, Visit, FTW_CHDIR, FTW_DEPTH, FTW_MOUNT, FTW_PHYS, FTW_XDEV},
     EACCES, EINVAL, ENOENT, O_CREAT, O_RDONLY, O_WRONLY, PATH_MAX,
 };
 
@@ -24,6 +24,12 @@ pub fn check() {
     logical();
     mount_boundary();
     callback_status();
+    let mut visited = 0;
+    assert_eq!(walk_tree(b"/tmp/nftw", FTW_PHYS, false, |_, _, _, _| {
+        visited += 1;
+        Control::Stop(0)
+    }), Ok(0));
+    assert_eq!(visited, 1);
     setrlimit(RLIMIT_NOFILE, limit).unwrap();
 
     chmod(b"/tmp/nftw/dir", 0o111).unwrap();

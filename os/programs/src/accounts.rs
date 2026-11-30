@@ -49,6 +49,21 @@ pub fn group_name(id: u32, output: &mut [u8]) -> Option<usize> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn gid(name: &[u8]) -> Option<u32> {
+    lookup(b"/etc/group", Key::Login(name), GROUP_LAST, None, &mut []).ok()??.id
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn has_user(id: u32) -> bool {
+    lookup(b"/etc/passwd", Key::Id(id), PASSWD_LAST, None, &mut []).ok().flatten().is_some()
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn has_group(id: u32) -> bool {
+    lookup(b"/etc/group", Key::Id(id), GROUP_LAST, None, &mut []).ok().flatten().is_some()
+}
+
+#[cfg(target_arch = "dcpu32")]
 fn lookup(file: &[u8], key: Key<'_>, last: u8, wanted: Option<u8>, output: &mut [u8]) -> Result<Option<Match>, u32> {
     crate::io::input(file, |fd| {
         Ok(scan(key, last, wanted, output, |buffer| read_block(fd, buffer)))
