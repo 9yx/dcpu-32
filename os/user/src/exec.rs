@@ -2,7 +2,7 @@
 //! Clients send path and arguments as independent inline IPC chunks.
 use crate::{
     archive::BlockDevice, credentials::{Credentials, FileAccess, EXECUTE}, filesystem::{FileSystem, Node},
-    pathname::AbsolutePath,
+    pathname::ResolvedEntry,
     E2BIG, EACCES, EINVAL, ENOMEM,
 };
 use dcpu32_os_abi::{exec_argument_bytes, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX, EXEC_IMAGE_MAX};
@@ -96,26 +96,27 @@ pub(crate) struct ExecTransfer {
     size: usize,
     received: usize,
     file: Option<Node>,
-    path: AbsolutePath,
 }
 
 impl ExecTransfer {
     pub(crate) const fn new() -> Self {
-        Self { bytes: [0; EXEC_ARG_MAX], size: 0, received: 0, file: None, path: AbsolutePath::ROOT }
+        Self { bytes: [0; EXEC_ARG_MAX], size: 0, received: 0, file: None }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn reset<D: BlockDevice>(&mut self, fs: &mut FileSystem<'_, D>) {
         self.size = 0;
         self.received = 0;
-        self.file = None;
+        if let Some(handle) = self.file.take().and_then(Node::remote_handle) {
+            fs.release_remote(handle);
+        }
     }
 
     pub(crate) fn tmp_pin(&self) -> u32 {
         self.file.map_or(0, Node::tmp_pin)
     }
 
-    pub(crate) fn begin(&mut self, size: usize) -> Result<(), u32> {
-        self.reset();
+    pub(crate) fn begin<D: BlockDevice>(&mut self, size: usize, fs: &mut FileSystem<'_, D>) -> Result<(), u32> {
+        self.reset(fs);
         if size > EXEC_ARG_MAX {
             return Err(E2BIG);
         }
@@ -126,14 +127,15 @@ impl ExecTransfer {
         Ok(())
     }
 
-    pub(crate) fn buffer(&mut self, size: usize) -> Result<&mut [u8], u32> {
-        self.begin(size)?;
+    pub(crate) fn buffer<D: BlockDevice>(&mut self, size: usize, fs: &mut FileSystem<'_, D>) -> Result<&mut [u8], u32> {
+        self.begin(size, fs)?;
         Ok(&mut self.bytes[..size])
     }
 
     pub(crate) fn set_file<D: BlockDevice>(
-        &mut self, file: Node, path: AbsolutePath, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
+        &mut self, found: ResolvedEntry<'_>, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
     ) -> Result<(), u32> {
+        let file = found.existing()?;
         if file.is_directory() {
             return Err(EACCES);
         }
@@ -141,8 +143,7 @@ impl ExecTransfer {
         if fs.stat(file)?.st_size > EXEC_IMAGE_MAX as i64 {
             return Err(ENOMEM);
         }
-        self.file = Some(file);
-        self.path = path;
+        self.file = Some(fs.pin_executable(file, found.remote_object())?);
         Ok(())
     }
 
@@ -166,12 +167,12 @@ impl ExecTransfer {
         if end != self.size {
             return Ok(None);
         }
-        Self::prepare_image(file, Some(self.path.member()), &self.bytes[..end], fs, credentials, image, prepare)
+        Self::prepare_image(file, &self.bytes[..end], fs, credentials, image, prepare)
             .map(Some)
     }
 
     pub(crate) fn prepare_image<D: BlockDevice>(
-        file: Node, path: Option<&[u8]>, args: &[u8], fs: &mut FileSystem<'_, D>, credentials: &Credentials,
+        file: Node, args: &[u8], fs: &mut FileSystem<'_, D>, credentials: &Credentials,
         image: &mut [u8], prepare: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
     ) -> Result<FileAccess, u32> {
         let argc = u16::from_le_bytes([args[0], args[1]]) as usize;
@@ -185,13 +186,14 @@ impl ExecTransfer {
         {
             return Err(EINVAL);
         }
-        fs.require_access(credentials.effective(), file, EXECUTE)?;
         let stat = fs.stat(file)?;
-        let mode = fs.exec_mode(file, path, stat.st_mode)?;
+        let mut identity = FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid };
+        credentials.effective().permits(identity, EXECUTE)?;
+        identity.mode = fs.exec_mode(file, identity.mode)?;
         let elf = image.get_mut(..stat.st_size as usize).ok_or(ENOMEM)?;
-        fs.read_image(file, path, elf)?;
+        fs.read_image(file, elf)?;
         prepare(elf, args)?;
-        Ok(FileAccess { mode, uid: stat.st_uid, gid: stat.st_gid })
+        Ok(identity)
     }
 }
 

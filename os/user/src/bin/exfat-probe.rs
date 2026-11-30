@@ -695,6 +695,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
     check_deep_volume(parent, writable, payload);
     check_deep_metadata(parent, &target, writable);
     check_deep_cwd(parent, &target, writable);
+    check_deep_exec(root, parent, writable);
     let file = openat(parent, b"via", O_RDONLY, 0).unwrap();
     let info = fstat(file).unwrap();
     assert_eq!(info, fstatat(parent, &target, 0).unwrap());
@@ -857,6 +858,36 @@ fn check_deep_cwd(parent: i32, source: &[u8], writable: bool) {
     }
     fchdir(saved).unwrap();
     close(saved).unwrap();
+}
+
+fn check_deep_exec(root: &[u8], parent: i32, writable: bool) {
+    let directory = openat(parent, &[b'n'; 220], O_RDONLY | O_DIRECTORY, 0).unwrap();
+    if writable {
+        let path = if root == b"/" { b"/bin/cat".as_slice() } else { b"/storage/data/bin/cat" };
+        let source = open(path, O_RDONLY).unwrap();
+        let target = openat(directory, b"native", O_CREAT | O_EXCL | O_WRONLY, 0o111).unwrap();
+        let mut buffer = [0; 1024];
+        loop {
+            let count = read(source, &mut buffer).unwrap();
+            if count == 0 { break; }
+            assert_eq!(write(target, &buffer[..count]), Ok(count));
+        }
+        fsync(target).unwrap();
+        close(target).unwrap();
+        close(source).unwrap();
+    }
+    let child = fork().unwrap();
+    if child == 0 {
+        fchdir(directory).unwrap();
+        setuid(45).unwrap();
+        assert_eq!(open(b"./native", O_RDONLY), Err(EACCES));
+        match execve(b"./native", &[b"cat", b"/dev/null"], &[]) {
+            Ok(never) => match never {},
+            Err(error) => panic!("deep execve: {error}"),
+        }
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(directory).unwrap();
 }
 
 fn check_deep_link(parent: i32, source: &[u8]) {

@@ -557,8 +557,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn release_cwd(&mut self, handle: RemoteHandle) {
-        if let Some(port) = self.remote.as_deref_mut() {
+    pub(crate) fn release_remote(&mut self, handle: RemoteHandle) {
+        if let Ok(port) = self.mount(handle.mount() != 0) {
             port.close(handle);
         }
     }
@@ -1089,13 +1089,24 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(())
     }
 
-    pub(crate) fn exec_mode(&mut self, node: Node, path: Option<&[u8]>, mode: u32) -> Result<u32, u32> {
+    pub(crate) fn pin_executable(&mut self, node: Node, object: Option<RemoteObject<'_>>) -> Result<Node, u32> {
+        let Node::Remote(stat, _) = node else { return Ok(node) };
+        if node.is_device_mount() {
+            return Err(EACCES);
+        }
+        let mount = self.mount(false)?;
+        // The authorized POSIX service reads the ELF after checking execute permission.
+        let handle = match object {
+            Some(RemoteObject::Lookup(fid)) => mount.open_lookup(fid, stat, O_RDONLY)?,
+            Some(RemoteObject::Path(path)) => mount.open(path, stat, false)?,
+            _ => return Err(EBADF),
+        };
+        Ok(Node::Remote(stat, Some(handle)))
+    }
+
+    pub(crate) fn exec_mode(&mut self, node: Node, mode: u32) -> Result<u32, u32> {
         if mode & crate::stat::SET_ID != 0 && matches!(node, Node::Remote(..)) {
-            let object = if let Some(handle) = node.remote_handle() {
-                RemoteObject::Open(handle)
-            } else {
-                RemoteObject::Path(path.ok_or(EBADF)?)
-            };
+            let object = RemoteObject::Open(node.remote_handle().ok_or(EBADF)?);
             if self.mount(node.is_device_mount())?.nosuid(object)? {
                 return Ok(mode & !crate::stat::SET_ID);
             }
@@ -1192,29 +1203,19 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.mount(handle.mount() != 0)?.write_terminal(handle, input, emit)
     }
 
-    pub(crate) fn read_image(&mut self, mut node: Node, path: Option<&[u8]>, output: &mut [u8]) -> Result<(), u32> {
+    pub(crate) fn read_image(&mut self, node: Node, output: &mut [u8]) -> Result<(), u32> {
         if !matches!(node, Node::Remote(..)) {
             return if self.read(node, 0, output)? == output.len() { Ok(()) } else { Err(crate::EIO) };
         }
-        let temporary = matches!(node, Node::Remote(_, None));
-        if temporary {
-            node = self.open_archive(node, path.ok_or(EINVAL)?)?;
-        }
-        let result = (|| {
-            let mut used = 0;
-            while used < output.len() {
-                let count = self.read(node, used as u64, &mut output[used..])?;
-                if count == 0 {
-                    return Err(crate::EIO);
-                }
-                used += count;
+        let mut used = 0;
+        while used < output.len() {
+            let count = self.read(node, used as u64, &mut output[used..])?;
+            if count == 0 {
+                return Err(crate::EIO);
             }
-            Ok(())
-        })();
-        if temporary {
-            self.mount(false)?.close(node.remote_handle().ok_or(EBADF)?);
+            used += count;
         }
-        result
+        Ok(())
     }
 
     pub(crate) fn write(

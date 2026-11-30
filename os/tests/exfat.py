@@ -567,7 +567,7 @@ with TemporaryDirectory() as directory:
     regular_disk = disk
     disk = directory / "deep-create.img"
     disk.write_bytes(regular_disk.read_bytes())
-    result = boot(b": > /deep-create-probe\n/bin/exfat-probe\nexit $?\n", "--disk", steps=65_000_000)
+    result = boot(b": > /deep-create-probe\n/bin/exfat-probe\nexit $?\n", "--disk", steps=70_000_000)
     assert result.stdout == (b"$ : > /deep-create-probe\n$ /bin/exfat-probe\n"
                              b"exFAT deep create ok\n$ exit $?\nconsole: stopped\n"), result
     run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)

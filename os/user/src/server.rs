@@ -419,11 +419,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             if process.pid == pid {
                 process.descriptors.close_all(&mut self.files);
                 if let Some(handle) = process.cwd.remote() {
-                    self.fs.release_cwd(handle);
+                    self.fs.release_remote(handle);
                 }
                 process.cwd = WorkingDirectory::ROOT;
                 process.pathname = Pathname::new();
-                process.exec.reset();
+                process.exec.reset(&mut self.fs);
                 process.pipe.reset();
                 process.socket_wait = None;
                 process.fifo_wait = None;
@@ -587,7 +587,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let old = &mut self.processes[slot];
         old.descriptors.close_all(&mut self.files);
         if let Some(handle) = old.cwd.remote() {
-            self.fs.release_cwd(handle);
+            self.fs.release_remote(handle);
         }
         old.pid = child;
         old.descriptors = descriptors;
@@ -595,7 +595,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.cwd = cwd;
         old.credentials = credentials;
         old.pathname = Pathname::new();
-        old.exec.reset();
+        old.exec.reset(&mut self.fs);
         old.pipe.reset();
         old.socket_wait = None;
         old.fifo_wait = None;
@@ -739,11 +739,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             op @ (GETDENTS | GETDENTS_WIDE) => self.getdents(caller, fd, hi as usize, count as u32, op == GETDENTS),
             OPEN_BEGIN => {
-                self.exec.reset();
+                self.exec.reset(self.fs);
                 self.pathname.begin(OPEN_CHUNK, count, fd, lo)
             }
             op @ (STAT_BEGIN | CHDIR_BEGIN | UNLINK_BEGIN | MKDIR_BEGIN | RMDIR_BEGIN) => {
-                self.exec.reset();
+                self.exec.reset(self.fs);
                 let chunk = match op {
                     STAT_BEGIN => STAT_PATH,
                     CHDIR_BEGIN => CHDIR_PATH,
@@ -754,9 +754,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.pathname.begin(chunk, count, O_RDONLY, lo)
             }
             EXEC_BEGIN => {
-                self.exec.reset();
                 self.pathname.begin(EXEC_PATH, count, O_RDONLY, 0)
-                    .and_then(|_| self.exec.begin(fd as usize))
+                    .and_then(|_| self.exec.begin(fd as usize, self.fs))
                     .map(|_| 0)
             }
             FEXECVE if header == FEXECVE => self.fexecve(caller, fd, hi as usize).map(|()| 0),
@@ -904,7 +903,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | FEXECVE | OPEN_CHUNK | STAT_PATH
                     | CHDIR_PATH | UNLINK_PATH | MKDIR_PATH | RMDIR_PATH)
         {
-            self.exec.reset();
+            self.exec.reset(self.fs);
             *self.pathname = Pathname::new();
         }
         match result {
@@ -967,8 +966,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if op != EXEC_PATH {
             return Err(EINVAL);
         }
-        let found = self.pathname.take(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Follow)?;
-        self.exec.set_file(found.existing()?, found.path, self.fs, self.credentials).map(|_| 0)
+        self.pathname.take_entry(
+            &self.cwd.relative(), self.fs, self.credentials, FinalLink::Follow,
+            |fs, found| self.exec.set_file(found, fs, self.credentials).map(|_| 0),
+        )
     }
 
     fn fexecve(&mut self, caller: u32, fd: u32, size: usize) -> Result<(), u32> {
@@ -980,12 +981,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if file.is_directory() {
             return Err(crate::EACCES);
         }
-        let args = self.exec.buffer(size)?;
+        let args = self.exec.buffer(size, self.fs)?;
         for chunk in args.chunks_mut(dcpu32_os_abi::IO_BUFFER_MAX) {
             (self.copy_input)(caller, chunk)?;
         }
         let identity = ExecTransfer::prepare_image(
-            file, None, args, self.fs, self.credentials, self.scratch,
+            file, args, self.fs, self.credentials, self.scratch,
             |elf, args| (self.exec_caller)(caller, elf, args),
         )?;
         self.commit_exec(identity);
@@ -995,7 +996,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn commit_exec(&mut self, file: FileAccess) {
         self.descriptors.close_on_exec(self.files);
         self.credentials.after_exec(file);
-        self.exec.reset();
+        self.exec.reset(self.fs);
     }
 
     fn stat_at(&mut self, dirfd: i32, flags: u32) -> Result<Stat, u32> {
@@ -1316,7 +1317,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn replace_cwd(&mut self, cwd: WorkingDirectory) {
         if let Some(handle) = self.cwd.remote() {
-            self.fs.release_cwd(handle);
+            self.fs.release_remote(handle);
         }
         *self.cwd = cwd;
     }
@@ -2131,6 +2132,78 @@ mod tests {
         assert_eq!(call(3, [GETEUID, 0, 0, 0]), [0, 123, 0, 0]);
         assert_eq!(call(1, open), [0; 4]);
         assert_eq!(call(1, path(OPEN_CHUNK, new)), [0, 3, 0, 0]);
+    }
+
+    #[test]
+    fn remote_exec_holds_the_selected_file_until_commit_or_error() {
+        use core::cell::Cell;
+
+        struct Archive<'a> {
+            entry: &'a Cell<usize>,
+            opened: &'a Cell<Option<usize>>,
+        }
+
+        impl ArchivePort for Archive<'_> {
+            fn stat(&mut self, path: &[u8]) -> Result<Stat, u32> {
+                assert_eq!(path, b"exec");
+                let mut stat = Stat::default();
+                stat.st_ino = self.entry.get() as u64 + 1;
+                stat.st_size = 3;
+                stat.st_mode = crate::stat::S_IFREG | 0o111;
+                Ok(stat)
+            }
+
+            fn read_link(&mut self, _: &[u8], _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
+
+            fn open(&mut self, path: &[u8], stat: Stat, directory: bool) -> Result<RemoteHandle, u32> {
+                assert_eq!(stat, self.stat(path)?);
+                assert!(!directory);
+                assert_eq!(self.opened.replace(Some(self.entry.get())), None);
+                Ok(RemoteHandle::new(0))
+            }
+
+            fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+                assert_eq!((handle.index(), offset), (0, 0));
+                output.copy_from_slice([b"old", b"new"][self.opened.get().unwrap()]);
+                Ok(output.len())
+            }
+
+            fn read_dir(&mut self, _: RemoteHandle, _: u64, _: &mut [u8], _: &[&[u8]]) -> Result<(usize, u64, bool), u32> {
+                unreachable!()
+            }
+
+            fn directory<'a>(&mut self, _: RemoteHandle, _: &'a mut [u8; ABSOLUTE_MEMBER_MAX]) -> Result<&'a [u8], u32> {
+                unreachable!()
+            }
+
+            fn close(&mut self, handle: RemoteHandle) {
+                assert_eq!(handle.index(), 0);
+                assert!(self.opened.take().is_some());
+            }
+        }
+
+        let entry = Cell::new(0);
+        let opened = Cell::new(None);
+        let mut archive = Archive { entry: &entry, opened: &opened };
+        let mut scratch = [0; 16];
+        let mut server = Server::with_process_ops(NoDisk, |_| panic!(), |_, elf, _| {
+            assert_eq!(elf, b"old");
+            Ok(())
+        }, &mut scratch).with_archive(&mut archive);
+        let mut call = |message| server.dispatch(1, message, |_| panic!(), |_| panic!());
+        let begin = [EXEC_BEGIN | 5 << 16, 4, 0, 0];
+        let path = [EXEC_PATH | 5 << 16, 0, u32::from_le_bytes(*b"/exe"), u32::from(b'c')];
+        assert_eq!(call(begin), [0; 4]);
+        assert_eq!(call(path), [0; 4]);
+        assert_eq!(opened.get(), Some(0));
+        assert_eq!(call([EXEC_ARGS | 4 << 16, 1, 0, 0])[0], EINVAL);
+        assert_eq!(opened.get(), None);
+
+        assert_eq!(call(begin), [0; 4]);
+        assert_eq!(call(path), [0; 4]);
+        entry.set(1);
+        assert_eq!(call([EXEC_ARGS | 4 << 16, 0, 0, 0]), [0; 4]);
+        assert_eq!(opened.get(), None);
     }
 
     #[test]

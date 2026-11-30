@@ -184,13 +184,6 @@ impl Pathname {
         Ok(end == self.size)
     }
 
-    pub(crate) fn take<D: BlockDevice>(
-        &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
-        final_link: FinalLink,
-    ) -> Result<Resolved, u32> {
-        lookup(fs, base, credentials.effective(), self.consume()?, final_link)
-    }
-
     pub(crate) fn take_open<D: BlockDevice, T>(
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials, flags: u32,
         use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
