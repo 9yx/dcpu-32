@@ -8,9 +8,20 @@ pub(crate) const TTY_RDEV: u32 = 1;
 pub(crate) const CONSOLE_RDEV: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
 pub(crate) enum TerminalDevice {
-    Controlling,
-    SystemConsole,
+    Controlling = TTY_RDEV,
+    SystemConsole = CONSOLE_RDEV,
+}
+
+impl TerminalDevice {
+    pub(crate) fn from_rdev(device: u32) -> Option<Self> {
+        match device {
+            TTY_RDEV => Some(Self::Controlling),
+            CONSOLE_RDEV => Some(Self::SystemConsole),
+            _ => None,
+        }
+    }
 }
 // Leave room for one full UART receive FIFO after sending STOP.
 const INPUT_STOP_AT: usize = INPUT_BYTES - 256;

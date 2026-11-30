@@ -29,8 +29,8 @@ impl DeviceNode {
         match self {
             Self::Root => b"",
             Self::Null => b"null",
-            Self::Tty => b"tty",
-            Self::Console => b"console",
+            Self::Tty => terminal_member(TerminalDevice::Controlling),
+            Self::Console => terminal_member(TerminalDevice::SystemConsole),
         }
     }
 
@@ -69,6 +69,11 @@ impl DeviceNode {
             _ => Err(EINVAL),
         }
     }
+}
+
+fn terminal_member(device: TerminalDevice) -> &'static [u8] {
+    crate::protocol::terminal_path(device).to_bytes()
+        .strip_prefix(b"/dev/").expect("terminal path in device tree")
 }
 
 pub struct StandardDevices;

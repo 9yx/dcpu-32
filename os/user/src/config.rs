@@ -46,6 +46,7 @@ pub const SC_STREAM_MAX: i32 = 71;
 pub const SC_SYMLOOP_MAX: i32 = 72;
 pub const SC_THREADS: i32 = 89;
 pub const SC_TIMER_MAX: i32 = 91;
+pub const SC_TTY_NAME_MAX: i32 = 93;
 pub const SC_VERSION: i32 = 104;
 pub const SC_XOPEN_VERSION: i32 = 112;
 
@@ -73,6 +74,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_SIGQUEUE_MAX => SIGQUEUE_MAX,
         SC_STREAM_MAX => STREAM_MAX,
         SC_SYMLOOP_MAX => SYMLOOP_MAX,
+        SC_TTY_NAME_MAX => crate::TTY_NAME_MAX,
         1..=SC_XOPEN_VERSION => return Ok(None),
         _ => return Err(EINVAL),
     };
@@ -89,6 +91,8 @@ mod tests {
         assert_eq!(sysconf_selector(b"_POSIX_THREADS"), Some(SC_THREADS));
         assert_eq!(sysconf_selector(b"_XOPEN_VERSION"), Some(SC_XOPEN_VERSION));
         assert_eq!(sysconf_selector(b"POSIX2_C_BIND"), Some(1));
+        assert_eq!(sysconf_selector(b"TTY_NAME_MAX"), Some(SC_TTY_NAME_MAX));
+        assert_eq!(sysconf(SC_TTY_NAME_MAX), Ok(Some(crate::TTY_NAME_MAX as i32)));
         assert_eq!(pathconf_selector(b"_POSIX2_SYMLINKS"), Some(PC_2_SYMLINKS));
         assert_eq!(limit_constant(b"POSIX2_LINE_MAX"), Some(2048));
         assert_eq!(confstr_selector(b"PATH"), Some(CS_PATH));
@@ -121,6 +125,7 @@ mod tests {
             ("STREAM_MAX", SC_STREAM_MAX),
             ("SYMLOOP_MAX", SC_SYMLOOP_MAX),
             ("THREADS", SC_THREADS),
+            ("TTY_NAME_MAX", SC_TTY_NAME_MAX),
             ("VERSION", SC_VERSION),
             ("XOPEN_VERSION", SC_XOPEN_VERSION),
         ] {
@@ -138,6 +143,10 @@ mod tests {
             line.strip_prefix("#define FOPEN_MAX ")?.parse::<usize>().ok()
         });
         assert_eq!(maximum, Some(STREAM_MAX));
+        assert!(stdio.lines().any(|line| {
+            line.strip_prefix("#define L_ctermid ").and_then(|value| value.parse().ok())
+                == Some(crate::L_CTERMID)
+        }));
         let limits = include_str!("../include/limits.h");
         let maximum = limits.lines().find_map(|line| {
             line.strip_prefix("#define ARG_MAX ")?.parse::<usize>().ok()
@@ -147,6 +156,7 @@ mod tests {
             line.strip_prefix("#define CHILD_MAX ")?.parse::<usize>().ok()
         });
         assert_eq!(maximum, Some(CHILD_MAX));
+        assert_eq!(limit_constant(b"TTY_NAME_MAX"), Some(crate::TTY_NAME_MAX as i32));
 
         let mut selectors = [false; SC_XOPEN_VERSION as usize + 1];
         for line in header.lines().filter_map(|line| line.strip_prefix("#define _SC_")) {

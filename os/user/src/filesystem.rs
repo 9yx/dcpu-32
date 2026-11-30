@@ -9,7 +9,7 @@ use crate::{
     pathname::Resolved,
     pipe::{End, FifoId},
     stat::{Stat, TimeUpdate, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
-    terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
+    terminal::TerminalDevice,
     tmpfs::{TmpFs, TmpNode},
     EACCES, EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT,
     ENOTDIR, ENXIO, EOVERFLOW, EPERM, EROFS, EXDEV,
@@ -323,11 +323,7 @@ impl Node {
         if stat.st_dev != DEV_MOUNT_ID || stat.st_mode & S_IFMT != crate::stat::S_IFCHR {
             return None;
         }
-        match stat.st_rdev {
-            TTY_RDEV => Some(TerminalDevice::Controlling),
-            CONSOLE_RDEV => Some(TerminalDevice::SystemConsole),
-            _ => None,
-        }
+        TerminalDevice::from_rdev(stat.st_rdev)
     }
 }
 

@@ -26,6 +26,18 @@ const BUFSIZ: usize = 1024;
 const READ: u8 = 1;
 const WRITE: u8 = 2;
 
+/// # Safety
+/// A non-null `buffer` must point to at least `L_CTERMID` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ctermid(buffer: *mut c_char) -> *mut c_char {
+    let path = crate::ctermid().unwrap_or(c"");
+    if buffer.is_null() {
+        return path.as_ptr().cast_mut();
+    }
+    unsafe { buffer.copy_from_nonoverlapping(path.as_ptr(), path.to_bytes_with_nul().len()) };
+    buffer
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Buffering {
     Full,

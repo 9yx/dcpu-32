@@ -414,11 +414,19 @@ static int check_fifo(void) {
            lstat("/tmp/c-fifo", &info) == 0 && S_ISFIFO(info.st_mode) &&
            unlinkat(dir, "at-fifo", 0) == 0 && unlink("/tmp/c-fifo") == 0 && close(dir) == 0;
 }
+_Static_assert(L_ctermid == sizeof("/dev/tty") && TTY_NAME_MAX >= sizeof("/dev/console"),
+               "terminal pathname bounds include NUL");
+static int check_terminal_names(void) {
+    char controlling[L_ctermid], terminal[TTY_NAME_MAX];
+    return ctermid(controlling) == controlling && ctermid(NULL) != NULL &&
+           ttyname(STDIN_FILENO) != NULL && ttyname_r(STDIN_FILENO, terminal, sizeof(terminal)) == 0 &&
+           sysconf(_SC_TTY_NAME_MAX) == TTY_NAME_MAX;
+}
 int check(void) {
     struct termios attrs;
     int fds[2];
     int fd = dup(STDOUT_FILENO);
-    return check_fifo() && pipe(fds) == 0 && pipe2(fds, O_NONBLOCK | O_CLOFORK) == 0 &&
+    return check_terminal_names() && check_fifo() && pipe(fds) == 0 && pipe2(fds, O_NONBLOCK | O_CLOFORK) == 0 &&
            isatty(STDIN_FILENO) == 1 && isatty(fds[0]) == 0 && tcgetsid(STDIN_FILENO) == getsid(0) &&
            fcntl(fds[0], F_GETFD) == FD_CLOFORK && fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
            dup3(fds[1], STDERR_FILENO, O_CLOEXEC) == STDERR_FILENO &&

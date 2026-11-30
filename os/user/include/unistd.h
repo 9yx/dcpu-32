@@ -204,6 +204,8 @@ pid_t setsid(void);
 pid_t tcgetpgrp(int fd);
 int tcsetpgrp(int fd, pid_t group);
 int isatty(int fd);
+char *ttyname(int fd);
+int ttyname_r(int fd, char *name, size_t namesize);
 uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);

@@ -165,6 +165,18 @@ pub(crate) const TCFLOW: u32 = 107;
 pub(crate) const TCGETSID: u32 = 108;
 pub(crate) const TCGETWINSIZE: u32 = 109;
 pub(crate) const TCSETWINSIZE: u32 = 110;
+// Return a terminal device identity, with and without a descriptor.
+pub(crate) const CTERMID: u32 = 111;
+pub(crate) const TTYNAME: u32 = 112;
+
+pub(crate) const fn terminal_path(device: crate::terminal::TerminalDevice) -> &'static core::ffi::CStr {
+    use crate::terminal::TerminalDevice;
+    match device {
+        TerminalDevice::Controlling => c"/dev/tty",
+        TerminalDevice::SystemConsole => c"/dev/console",
+    }
+}
+
 // A blocking pipe write completed a prefix of a vector larger than PIPE_BUF.
 pub(crate) const WRITE_VECTOR_MORE: u32 = 1;
 // In an EPIPE reply, X set to this value suppresses SIGPIPE for local shutdown.

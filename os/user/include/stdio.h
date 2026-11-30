@@ -14,6 +14,7 @@
 #define EOF (-1)
 #define BUFSIZ 1024
 #define FOPEN_MAX 32
+#define L_ctermid 9
 #define _IOFBF 0
 #define _IOLBF 1
 #define _IONBF 2
@@ -34,6 +35,7 @@ extern FILE *stdin;
 extern FILE *stdout;
 extern FILE *stderr;
 
+char *ctermid(char *buffer);
 FILE *fopen(const char *path, const char *mode);
 FILE *fdopen(int fd, const char *mode);
 FILE *freopen(const char *path, const char *mode, FILE *stream);

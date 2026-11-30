@@ -4,8 +4,9 @@
 use dcpu32_user::signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1};
 use dcpu32_user::poll::{poll, PollFd, POLLIN, POLLOUT};
 use dcpu32_user::{
-    chdir, close, dirent::{DirEntry, DT_CHR}, dup, dup2, exit, fcntl, fstat, fork, isatty, open,
-    openat, pipe, read, read_dir, seteuid, stat, tcgetattr, tcgetsid, tcgetwinsize, waitpid, write, writev,
+    chdir, close, ctermid, dirent::{DirEntry, DT_CHR}, dup, dup2, exit, fcntl, fstat, fork, isatty, open,
+    openat, pipe, read, read_dir, seteuid, stat, tcgetattr, tcgetsid, tcgetwinsize, ttyname,
+    waitpid, write, writev,
     EACCES, EAGAIN, EBADF, EINTR, F_SETFL, O_CREAT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR,
     O_WRONLY, WNOHANG,
 };
@@ -64,6 +65,7 @@ fn system_console() -> i32 {
     seteuid(0).unwrap();
     let fd = open(path, O_WRONLY).unwrap();
     assert_eq!(isatty(fd), Ok(true));
+    assert_eq!(ttyname(fd), Ok(c"/dev/console"));
     assert_eq!(read(fd, &mut [0]), Err(EBADF));
     fd
 }
@@ -73,6 +75,7 @@ fn controlling_terminal() -> i32 {
     assert_eq!(dup2(input, 0), Ok(0));
     close(input).unwrap();
     assert_eq!(isatty(0), Ok(false));
+    assert_eq!(ctermid(), Ok(c"/dev/tty"));
 
     let directory = open(b"/dev", O_RDONLY | O_DIRECTORY).unwrap();
     let terminal = openat(directory, b"tty", O_RDWR, 0).unwrap();
@@ -80,6 +83,7 @@ fn controlling_terminal() -> i32 {
     let tty = dup(terminal).unwrap();
     close(terminal).unwrap();
     assert_eq!(isatty(tty), Ok(true));
+    assert_eq!(ttyname(tty), Ok(c"/dev/tty"));
     assert_eq!(tcgetsid(tty), tcgetsid(1));
     assert_eq!(tcgetattr(tty), tcgetattr(1));
     assert_eq!(tcgetwinsize(tty), tcgetwinsize(1));

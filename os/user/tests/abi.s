@@ -396,6 +396,50 @@ _start:
     LI B, 1 ; console session
     BNE A, B, fail
     SET A, ZERO
+    CALL ctermid
+    CALL check_tty_name
+    ADDI A, SP, 80
+    CALL ctermid
+    ADDI B, SP, 80
+    BNE A, B, fail
+    CALL check_tty_name
+    SET A, ZERO
+    CALL ttyname
+    CALL check_tty_name
+    CALL __dcpu_errno_location
+    STW ZERO, [A]
+    LI A, -1
+    CALL ttyname
+    BNE A, ZERO, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 9 ; EBADF set by ttyname
+    BNE A, B, fail
+    STW ZERO, [SP+80]
+    SET A, ZERO
+    ADDI B, SP, 80
+    LI C, 8
+    CALL ttyname_r
+    LI B, 34 ; ERANGE returned directly
+    BNE A, B, fail
+    LDW A, [SP+80]
+    BNE A, ZERO, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 9 ; ttyname_r leaves errno alone
+    BNE A, B, fail
+    SET A, ZERO
+    ADDI B, SP, 80
+    LI C, 9
+    CALL ttyname_r
+    BNE A, ZERO, fail
+    ADDI A, SP, 80
+    CALL check_tty_name
+    LI A, 93 ; _SC_TTY_NAME_MAX
+    CALL sysconf
+    LI B, 13
+    BNE A, B, fail
+    SET A, ZERO
     ADDI B, SP, 48
     CALL tcgetwinsize
     BNE A, ZERO, fail
@@ -1015,7 +1059,22 @@ done:
     SET EX, ZERO
     SYS
 .size _start, .-_start
+check_tty_name:
+    BEQ A, ZERO, fail
+    LA B, tty_path
+tty_byte:
+    LDBU C, [A]
+    LDBU X, [B]
+    BNE C, X, fail
+    BEQ X, ZERO, tty_done
+    ADDI A, A, 1
+    ADDI B, B, 1
+    JMP tty_byte
+tty_done:
+    RET
 .section .rodata
+tty_path:
+    .asciz "/dev/tty"
 passed:
     .ascii "C ABI ok\n"
 positioned:

@@ -9,9 +9,9 @@ use dcpu32_user::signal::{
 use dcpu32_user::termios::{WinSize, TCIFLUSH, TCSAFLUSH, TCSANOW, TOSTOP, VINTR, VQUIT, VSUSP};
 use dcpu32_user::time::Timespec;
 use dcpu32_user::{
-    close, dup, exit, fork, getpgrp, getsid, isatty, open, openat, pipe, read, setpgid, setsid, tcdrain,
+    close, ctermid, dup, exit, fork, getpgrp, getsid, isatty, open, openat, pipe, read, setpgid, setsid, tcdrain,
     tcflush, tcgetattr, tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize,
-    waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EIO, ENOTTY, ENXIO, EPERM,
+    ttyname, waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EIO, ENOTTY, ENXIO, EPERM,
     O_RDWR, O_WRONLY, WUNTRACED,
 };
 
@@ -30,8 +30,11 @@ fn run() -> i32 {
     assert_eq!(tcgetsid(1), getsid(0));
     assert_eq!(tcgetsid(-1), Err(EBADF));
     assert_eq!(isatty(-1), Err(EBADF));
+    assert_eq!(ttyname(-1), Err(EBADF));
+    assert_eq!(ctermid(), Ok(c"/dev/tty"));
     let alias = dup(0).unwrap();
     assert_eq!(isatty(alias), Ok(true));
+    assert_eq!(ttyname(alias), Ok(c"/dev/tty"));
     assert_eq!(tcgetsid(alias), getsid(0));
     close(alias).unwrap();
     assert_eq!(tcsetpgrp(0, 0), Err(22));
@@ -40,6 +43,7 @@ fn run() -> i32 {
     assert_eq!(tcgetpgrp(input), Err(ENOTTY));
     assert_eq!(tcgetsid(input), Err(ENOTTY));
     assert_eq!(isatty(input), Ok(false));
+    assert_eq!(ttyname(input), Err(ENOTTY));
     assert_eq!(tcgetwinsize(input), Err(ENOTTY));
     assert_eq!(tcgetwinsize(-1), Err(EBADF));
     close(input).unwrap();
@@ -48,13 +52,20 @@ fn run() -> i32 {
     if detached == 0 {
         let tty = open(b"/dev/tty", O_RDWR).unwrap();
         let session = setsid().unwrap();
+        assert_eq!(ctermid(), Err(ENOTTY));
+        let mut name = [0xffu8; dcpu32_user::L_CTERMID];
+        let name_ptr = name.as_mut_ptr().cast();
+        assert_eq!(unsafe { dcpu32_user::ffi::ctermid(name_ptr) }, name_ptr);
+        assert_eq!(name[0], 0);
         assert_eq!(open(b"/dev/tty", O_RDWR), Err(ENXIO));
         assert_eq!(openat(AT_FDCWD, b"/dev/tty", O_RDWR, 0), Err(ENXIO));
         let console = open(b"/dev/console", O_WRONLY).unwrap();
         assert_eq!(tcgetsid(console), Err(ENOTTY));
+        assert_eq!(ttyname(console), Ok(c"/dev/console"));
         close(console).unwrap();
         assert_eq!(tcgetsid(tty), Err(ENOTTY));
         assert_eq!(isatty(tty), Ok(true));
+        assert_eq!(ttyname(tty), Ok(c"/dev/tty"));
         close(tty).unwrap();
         assert_eq!(tcgetpgrp(0), Err(ENOTTY));
         assert_eq!(tcgetsid(0), Err(ENOTTY));

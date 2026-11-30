@@ -1,5 +1,7 @@
 use crate::{protocol::*, EIO};
 #[cfg(target_arch = "dcpu32")]
+use core::ffi::CStr;
+#[cfg(target_arch = "dcpu32")]
 use crate::{stat::{Timespec, UTIME_NOW}, transport::{call, call_words}};
 #[cfg(target_arch = "dcpu32")]
 use dcpu32_os_abi::signal::RESTART_DEFERRED;
@@ -254,6 +256,23 @@ pub fn tcgetpgrp(fd: i32) -> Result<i32, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn tcgetsid(fd: i32) -> Result<i32, u32> {
     call([TCGETSID, fd as u32, 0, 0]).map(|session| session as i32)
+}
+
+/// Name of the process's controlling terminal, independent of open descriptors.
+#[cfg(target_arch = "dcpu32")]
+pub fn ctermid() -> Result<&'static CStr, u32> {
+    call([CTERMID, 0, 0, 0]).and_then(decode_terminal_path)
+}
+
+/// Name of the terminal device associated with an open descriptor.
+#[cfg(target_arch = "dcpu32")]
+pub fn ttyname(fd: i32) -> Result<&'static CStr, u32> {
+    call([TTYNAME, fd as u32, 0, 0]).and_then(decode_terminal_path)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn decode_terminal_path(device: u32) -> Result<&'static CStr, u32> {
+    crate::terminal::TerminalDevice::from_rdev(device).map(terminal_path).ok_or(EIO)
 }
 
 #[cfg(target_arch = "dcpu32")]

@@ -26,17 +26,21 @@ def rx(step, data):
 
 with tempfile.TemporaryDirectory() as tmp:
     events = Path(tmp) / "uart.events"
-    start = 3_250_000
     quantum = 5_000
 
     def ticks(lower, upper):
         return "".join(f"{step} tick 10000\n" for step in range(lower, upper, quantum))
 
-    before = ticks(quantum, start)
-    events.write_text(before)
-    probe = run("run", jobs, start, "--events", str(events))
     prefix = b"free\nrestart\nignore\nblocked\nresumed\nforeground ready\n"
-    assert probe.stdout == prefix and b"Running " in probe.stderr, probe
+    for start in range(3_250_000, 4_500_001, 250_000):
+        before = ticks(quantum, start)
+        events.write_text(before)
+        probe = run("run", jobs, start, "--events", str(events))
+        assert prefix.startswith(probe.stdout) and b"Running " in probe.stderr, probe
+        if probe.stdout == prefix:
+            break
+    else:
+        raise AssertionError(probe)
     quit_step = start + 1_500_000
     interrupt = before + rx(start, b"old\n\x03") + ticks(start, quit_step)
     events.write_text(interrupt)

@@ -116,18 +116,22 @@ pub use uio::{readv, writev};
 pub use client::truncate;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
-    access, chdir, chmod, chown, close, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
+    access, chdir, chmod, chown, close, ctermid, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
     fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, futimens, getcwd, getegid, geteuid, getgid,
     getgroups, getpid, getuid, isatty, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, mkfifo, mkfifoat, open, open_mode,
     openat, pipe, pipe2, pread, pwrite, read, read_dir, readlink, readlinkat, realpath, rename, renameat, rmdir, setegid,
     seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcdrain, tcflow, tcflush, tcgetattr,
-    tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize, umask, unlink, utimensat,
+    tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize, ttyname, umask, unlink, utimensat,
     unlinkat, write, fdatasync, fsync,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;
 /// Maximum input pathname size, including the final NUL.
 pub const PATH_MAX: usize = protocol::PATH_MAX;
+/// Bytes required for the controlling-terminal name, including NUL.
+pub const L_CTERMID: usize = protocol::terminal_path(terminal::TerminalDevice::Controlling).to_bytes_with_nul().len();
+/// Maximum terminal pathname size, including NUL.
+pub const TTY_NAME_MAX: usize = protocol::terminal_path(terminal::TerminalDevice::SystemConsole).to_bytes_with_nul().len();
 pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 pub const AT_REMOVEDIR: u32 = 0x200;

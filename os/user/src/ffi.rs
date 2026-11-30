@@ -1410,6 +1410,36 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn ttyname(fd: c_int) -> *mut c_char {
+    match crate::ttyname(fd) {
+        Ok(path) => path.as_ptr().cast_mut(),
+        Err(errno) => {
+            failure(errno as c_int);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// A non-null `name` must point to at least `namesize` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ttyname_r(fd: c_int, name: *mut c_char, namesize: usize) -> c_int {
+    let path = match crate::ttyname(fd) {
+        Ok(path) => path,
+        Err(errno) => return errno as c_int,
+    };
+    let size = path.to_bytes_with_nul().len();
+    if namesize < size {
+        return crate::ERANGE as c_int;
+    }
+    if name.is_null() {
+        return EFAULT;
+    }
+    unsafe { name.copy_from_nonoverlapping(path.as_ptr(), size) };
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn tcsetpgrp(fd: c_int, group: c_int) -> c_int {
     status_result(crate::tcsetpgrp(fd, group))
 }

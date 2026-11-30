@@ -887,6 +887,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             TCGETSID if header == TCGETSID && lo == 0 && hi == 0 => {
                 self.check_terminal(fd).and_then(|()| (self.terminal_session)(caller))
             }
+            CTERMID if request == [CTERMID, 0, 0, 0] => {
+                (self.terminal_session)(caller).map(|_| crate::terminal::TTY_RDEV)
+            }
+            TTYNAME if header == TTYNAME && lo == 0 && hi == 0 => self.terminal_name(fd),
             TCGETWINSIZE if header == TCGETWINSIZE && lo == 0 && hi == 0 => {
                 self.check_terminal(fd).map(|()| self.terminal.window_size.encode())
             }
@@ -1773,6 +1777,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn check_terminal(&self, fd: u32) -> Result<(), u32> {
         self.files.terminal_access(self.descriptors.get(fd)?).map(|_| ()).ok_or(ENOTTY)
+    }
+
+    fn terminal_name(&mut self, fd: u32) -> Result<u32, u32> {
+        match self.descriptors.get(fd)? {
+            OpenFile::Console(..) => Ok(crate::terminal::TTY_RDEV),
+            OpenFile::Filesystem(index) => self.files.file(index).node.terminal_device()
+                .map(|device| device as u32)
+                .ok_or(ENOTTY),
+            _ => Err(ENOTTY),
+        }
     }
 
     fn set_window_size(&mut self, caller: u32, fd: u32, size: WinSize) -> Result<(), u32> {
