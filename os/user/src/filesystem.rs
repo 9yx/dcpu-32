@@ -133,6 +133,10 @@ pub trait ArchivePort {
         &mut self, handle: RemoteHandle, offset: u64, output: &mut [u8], hide: &[&[u8]],
     ) -> Result<(usize, u64, bool), u32>;
     fn directory<'b>(&mut self, handle: RemoteHandle, output: &'b mut [u8; crate::protocol::ABSOLUTE_MEMBER_MAX]) -> Result<&'b [u8], u32>;
+    /// Open the console already assigned by the boot environment.
+    fn boot_console(&mut self) -> Result<[RemoteHandle; 2], u32> {
+        Err(ENXIO)
+    }
     fn read_terminal(
         &mut self, _handle: RemoteHandle, _count: usize, _ready: &[u8],
         _deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
@@ -399,8 +403,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn set_devices(&mut self, devices: &'a mut dyn ArchivePort) {
+    pub(crate) fn set_devices(
+        &mut self, devices: &'a mut dyn ArchivePort,
+    ) -> Result<[RemoteHandle; 2], u32> {
+        if self.devices.is_some() {
+            return Err(EBUSY);
+        }
+        let console = devices.boot_console()?.map(RemoteHandle::devices);
         self.devices = Some(devices);
+        Ok(console)
     }
 
     fn mount(&mut self, devices: bool) -> Result<&mut (dyn ArchivePort + 'a), u32> {

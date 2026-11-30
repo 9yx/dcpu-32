@@ -79,7 +79,9 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
             unsafe { USE_GRAPHICS_ENDPOINT = false };
         }
     }
-    server.mount_devices(devices);
+    if server.mount_devices(devices).is_err() {
+        return 1;
+    }
     let mut enabled = false;
     loop {
         let watch_uart = server.watches_terminal();

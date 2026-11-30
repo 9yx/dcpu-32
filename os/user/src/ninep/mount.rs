@@ -1,6 +1,7 @@
 //! 9P adapter for the POSIX boot filesystem ports.
 
 use super::{
+    devices::DeviceNode,
     wire::{EPROTO, MAX_WALK},
     tmp_mount::TmpMount, Client, Fid, Opened, Qid, TerminalConnection, Walk,
 };
@@ -13,12 +14,15 @@ use crate::{
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
     stat::{Stat, S_IFDIR, S_IFMT},
-    EBADF, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, ENXIO, EOVERFLOW, EROFS, O_DIRECTORY, O_RDONLY,
+    EBADF, EBUSY, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, ENXIO, EOVERFLOW, EROFS, O_DIRECTORY,
+    O_RDONLY, O_WRONLY,
 };
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
 // One root and two walking fids can be live in addition to the open files.
 const OPEN_FILES: usize = 13;
+const BOOT_INPUT: usize = OPEN_FILES;
+const BOOT_OUTPUT: usize = OPEN_FILES + 1;
 
 #[derive(Clone, Copy)]
 struct OpenFile {
@@ -41,6 +45,7 @@ pub struct ArchiveMount<'a> {
     root_qid: Option<Qid>,
     mutable_root: bool,
     files: [Option<OpenFile>; OPEN_FILES],
+    console: Option<[Opened; 2]>,
     device: u32,
     terminal: Option<&'a mut TerminalConnection>,
 }
@@ -54,6 +59,7 @@ impl<'a> ArchiveMount<'a> {
             mutable_root: false,
             tmp: None,
             files: [None; OPEN_FILES],
+            console: None,
             device: 1,
             terminal: None,
         }
@@ -162,6 +168,9 @@ impl<'a> ArchiveMount<'a> {
     }
 
     fn terminal_file(&self, handle: RemoteHandle) -> Result<Opened, u32> {
+        if let Some(index) = handle.index().checked_sub(OPEN_FILES) {
+            return self.console.as_ref().and_then(|files| files.get(index)).copied().ok_or(EBADF);
+        }
         let entry = self.open_entry(handle)?;
         if entry.terminal { Ok(entry.file) } else { Err(EBADF) }
     }
@@ -544,6 +553,25 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         self.read_open(self.file(handle)?.file, offset, output)
+    }
+
+    fn boot_console(&mut self) -> Result<[RemoteHandle; 2], u32> {
+        if self.console.is_some() {
+            return Err(EBUSY);
+        }
+        let terminal = self.terminal.as_deref_mut().ok_or(ENXIO)?;
+        let qid = DeviceNode::Tty.qid().path;
+        let input = terminal.open(qid, O_RDONLY)?;
+        match terminal.open(qid, O_WRONLY) {
+            Ok(output) => {
+                self.console = Some([input, output]);
+                Ok([RemoteHandle::new(BOOT_INPUT), RemoteHandle::new(BOOT_OUTPUT)])
+            }
+            Err(errno) => {
+                terminal.close(input.fid);
+                Err(errno)
+            }
+        }
     }
 
     fn read_terminal(

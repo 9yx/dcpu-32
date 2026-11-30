@@ -220,8 +220,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
-    pub fn mount_devices(&mut self, devices: &'a mut dyn ArchivePort) {
-        self.fs.set_devices(devices);
+    pub fn mount_devices(&mut self, devices: &'a mut dyn ArchivePort) -> Result<(), u32> {
+        let console = self.fs.set_devices(devices)?;
+        self.files.mount_boot_console(console);
+        Ok(())
     }
 
     /// Reply to an authenticated call or defer it until device input is ready.
@@ -334,7 +336,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     return Some([EBADF, 0, 0, 0]);
                 }
                 let nonblocking = self.files.is_nonblocking(file);
-                let handle = self.files.named_terminal(file);
+                let handle = self.files.terminal_handle(file);
                 return self.begin_terminal_read(slot, request, handle, nonblocking, put, || get(false));
             }
             if operation == READ {
@@ -654,7 +656,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                         return Err(EBADF);
                     }
                     if self.can_write_terminal(caller, file, count)? {
-                        let handle = self.files.named_terminal(file);
+                        let handle = self.files.terminal_handle(file);
                         return Self::send_terminal(self.fs, self.terminal, handle, input, &mut put);
                     }
                     return Ok(count as u32);
@@ -1632,8 +1634,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if (!vector && !(1..=capacity).contains(&size)) || size > i32::MAX as usize {
             return Err(EINVAL);
         }
+        let terminal = self.files.terminal_handle(descriptor);
         let result = match (descriptor, self.files.terminal_access(descriptor)) {
-            (file, Some((_, writable))) if vector || matches!(file, OpenFile::Filesystem(_)) => {
+            (file, Some((_, writable))) if vector || terminal.is_some() => {
                 if !writable {
                     return Err(EBADF);
                 }
@@ -1656,7 +1659,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             _ => return Err(crate::ENOTSUP),
         };
         let mut offset = result.map_or(0, |(_, file)| file.offset);
-        let terminal = if result.is_none() { self.files.named_terminal(descriptor) } else { None };
         let mut done = 0;
         while done < size {
             let chunk = (size - done).min(capacity);

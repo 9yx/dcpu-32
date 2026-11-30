@@ -201,7 +201,7 @@ mod tests {
         use core::cell::RefCell;
         use crate::{
             ninep::{ArchiveMount, Session, StandardDevices, TerminalConnection},
-            protocol::{OPEN_BEGIN, OPEN_CHUNK}, O_RDONLY,
+            protocol::{OPEN_BEGIN, OPEN_CHUNK, WRITE_FILE_BUFFER}, O_RDONLY,
         };
 
         std::thread_local! {
@@ -216,16 +216,24 @@ mod tests {
         }
 
         const EFAULT: u32 = 14;
+        const OUTPUT: &[u8] = b"buffered console output";
         let mut frame = [0; 512];
+        let mut scratch = [0; 32];
         let mut terminal = TerminalConnection::new();
         let mut mount = ArchiveMount::devices(&mut frame, exchange).with_terminal(&mut terminal);
-        let mut server = Server::with_disk(NoDisk, |_| unreachable!())
+        let mut server = Server::with_process_ops(
+            NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch,
+        )
             .with_terminal_session(|_| Ok(1))
+            .with_input_copy(|_, buffer| {
+                buffer.copy_from_slice(OUTPUT);
+                Ok(())
+            })
             .with_buffer_copy(|_, bytes| {
                 assert_eq!(bytes, b"hello terminal\n");
                 Err(EFAULT)
             });
-        server.mount_devices(&mut mount);
+        server.mount_devices(&mut mount).unwrap();
         assert_eq!(server.dispatch(1, [OPEN_BEGIN | 8 << 16, O_RDONLY, 0, 0], |_| {}, |_| Ok(None)), [0; 4]);
         let path = [u32::from_le_bytes(*b"/dev"), u32::from_le_bytes(*b"/tty")];
         let [0, tty, 0, 0] = server.dispatch(1, [OPEN_CHUNK | 8 << 16, 0, path[0], path[1]], |_| {}, |_| Ok(None)) else {
@@ -253,6 +261,14 @@ mod tests {
             server.dispatch(1, [READ | 8 << 16, 0, 0, 0], |_| {}, |_| Ok(input.next())),
             read_reply(5, *b"next\n\0\0\0"),
         );
+        let mut output = [0; OUTPUT.len()];
+        let mut written = 0;
+        let reply = server.dispatch(1, [WRITE_FILE_BUFFER, 2, 0, OUTPUT.len() as u32], |byte| {
+            output[written] = byte;
+            written += 1;
+        }, |_| Ok(None));
+        assert_eq!(reply, [0, OUTPUT.len() as u32, 0, 0]);
+        assert_eq!(&output, OUTPUT);
     }
 
     #[test]

@@ -103,6 +103,8 @@ pub(crate) struct OpenFiles {
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
     console: [[bool; 2]; MAX_TASKS],
+    // The two transport fids live until the device mount shuts down.
+    boot_console: Option<[RemoteHandle; 2]>,
     sockets: [Option<LocalSocket>; SOCKETS],
     connects: ConnectQueue,
     pub(crate) locks: RecordLocks,
@@ -115,6 +117,7 @@ impl OpenFiles {
             file: [None; OPEN_MAX * MAX_TASKS],
             released_remote: [0; 2],
             console: [[false; 2]; MAX_TASKS],
+            boot_console: None,
             sockets: [None; SOCKETS],
             connects: ConnectQueue::new(),
             locks: RecordLocks::new(),
@@ -145,10 +148,19 @@ impl OpenFiles {
         }
     }
 
-    pub(crate) fn named_terminal(&self, file: OpenFile) -> Option<RemoteHandle> {
-        let OpenFile::Filesystem(index) = file else { return None; };
-        let node = self.file[index].as_ref()?.node;
-        if node.is_controlling_terminal() { node.remote_handle() } else { None }
+    pub(crate) fn mount_boot_console(&mut self, handles: [RemoteHandle; 2]) {
+        self.boot_console = Some(handles);
+    }
+
+    pub(crate) fn terminal_handle(&self, file: OpenFile) -> Option<RemoteHandle> {
+        match file {
+            OpenFile::Console(_, end) => self.boot_console.map(|handles| handles[end as usize]),
+            OpenFile::Filesystem(index) => {
+                let node = self.file[index].as_ref()?.node;
+                if node.is_controlling_terminal() { node.remote_handle() } else { None }
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn queue(&mut self, file: OpenFile, direction: End) -> Option<usize> {
