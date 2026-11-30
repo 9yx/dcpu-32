@@ -3,7 +3,7 @@
 use crate::{
     archive::{BlockDevice, File},
     credentials::{AccessSubject, Credentials, EXECUTE},
-    filesystem::{FileSystem, LookupHandle, Node},
+    filesystem::{FileSystem, LookupHandle, Node, RemoteEntry},
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     stat::{Stat, S_IFLNK, S_IFMT},
     tmpfs::TmpNode,
@@ -209,7 +209,7 @@ impl Pathname {
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
         use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
     ) -> Result<T, u32> {
-        with_unlink(fs, base, credentials.effective(), self.consume()?, use_entry)
+        with_directory_entry(fs, base, credentials.effective(), self.consume()?, use_entry)
     }
 
     pub(crate) fn take_stat<D: BlockDevice>(
@@ -343,6 +343,15 @@ pub(crate) enum EntryName<'a> {
 }
 
 impl ResolvedEntry<'_> {
+    pub(crate) fn existing(&self) -> Result<Node, u32> {
+        let (node, _, directory, _) = self.parts();
+        let node = node.ok_or(ENOENT)?;
+        if directory && !node.is_directory() {
+            return Err(ENOTDIR);
+        }
+        Ok(node)
+    }
+
     pub(crate) fn parts(&self) -> (Option<Node>, Node, bool, EntryName<'_>) {
         match self {
             Self::Path(found) => (found.node, found.parent, found.directory, EntryName::Member(found.path.member())),
@@ -371,6 +380,14 @@ impl<'a> EntryName<'a> {
         match self {
             Self::Member(path) => Ok(path),
             Self::Child(_) | Self::Walked(_) | Self::AnchoredChild { .. } => Err(crate::EIO),
+        }
+    }
+
+    pub(crate) fn remote_entry(&self) -> Result<RemoteEntry<'a>, u32> {
+        match self {
+            Self::Member(path) => Ok(RemoteEntry::Path(path)),
+            Self::AnchoredChild { parent, name, .. } => Ok(RemoteEntry::Anchored(*parent, name)),
+            _ => Err(crate::EIO),
         }
     }
 }
@@ -425,7 +442,7 @@ pub(crate) fn with_open<D: BlockDevice, T>(
     with_relative_fallback(fs, base, subject, path, FinalLink::for_open(flags), result, use_entry)
 }
 
-pub(crate) fn with_unlink<D: BlockDevice, T>(
+pub(crate) fn with_directory_entry<D: BlockDevice, T>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, path: &[u8],
     use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
 ) -> Result<T, u32> {

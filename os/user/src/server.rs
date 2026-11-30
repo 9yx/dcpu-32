@@ -1151,7 +1151,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if remove_dir && pathname::ends_in_dot(path) {
                     return Err(EINVAL);
                 }
-                pathname::with_unlink(self.fs, &base, subject, path, |fs, found| {
+                pathname::with_directory_entry(self.fs, &base, subject, path, |fs, found| {
                     fs.remove(found, self.credentials, remove_dir).map(|()| 0)
                 })
             }
@@ -1257,24 +1257,27 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         let old_base = self.path_base(oldfd, old.starts_with(b"/"))?;
+        if rename {
+            let credentials = &*self.credentials;
+            let (descriptors, files, cwd) = (&*self.descriptors, &*self.files, &*self.cwd);
+            let subject = credentials.effective();
+            return pathname::with_directory_entry(self.fs, &old_base, subject, old, |fs, source| {
+                source.existing()?;
+                let new_base = Self::path_base_for(fs, descriptors, files, cwd, newfd, new.starts_with(b"/"))?;
+                pathname::with_directory_entry(fs, &new_base, subject, new, |fs, target| {
+                    fs.rename(source, target, credentials)
+                })
+            });
+        }
         let final_link = if flags == AT_SYMLINK_FOLLOW { FinalLink::Follow } else { FinalLink::Entry };
         let source = pathname::lookup(self.fs, &old_base, self.credentials.effective(), old, final_link)?;
-        let source_node = source.existing()?;
+        source.existing()?;
         let new_base = self.path_base(newfd, new.starts_with(b"/"))?;
-        let missing = if rename && !source_node.is_directory() { ENOTDIR } else { ENOENT };
         let target = pathname::lookup(self.fs, &new_base, self.credentials.effective(), new, FinalLink::Entry)?;
         if target.directory {
-            match target.node {
-                Some(node) if node.is_directory() => (),
-                Some(_) => return Err(ENOTDIR),
-                None => return Err(missing),
-            }
+            target.existing()?;
         }
-        if rename {
-            self.fs.rename(source, target, self.credentials)
-        } else {
-            self.fs.link(source, target, self.credentials)
-        }
+        self.fs.link(source, target, self.credentials)
     }
 
     fn ftruncate(&mut self, fd: u32, length: i64) -> Result<(), u32> {
@@ -1306,7 +1309,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {
-        let base = self.directory_at_fd(fd)?;
+        let base = Self::directory_at_fd(self.fs, self.descriptors, self.files, fd)?;
         if !base.search_authorized {
             self.fs.require_access(self.credentials.effective(), base.directory.node(), EXECUTE)?;
         }
@@ -1325,18 +1328,27 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn path_base(&mut self, dirfd: i32, absolute: bool) -> Result<SearchBase, u32> {
+        Self::path_base_for(self.fs, self.descriptors, self.files, self.cwd, dirfd, absolute)
+    }
+
+    fn path_base_for(
+        fs: &mut FileSystem<'_, D>, descriptors: &Descriptors, files: &OpenFiles,
+        cwd: &WorkingDirectory, dirfd: i32, absolute: bool,
+    ) -> Result<SearchBase, u32> {
         if absolute || dirfd == AT_FDCWD {
-            Ok(self.cwd.relative())
+            Ok(cwd.relative())
         } else {
-            self.directory_at_fd(dirfd as u32)
+            Self::directory_at_fd(fs, descriptors, files, dirfd as u32)
         }
     }
 
-    fn directory_at_fd(&mut self, fd: u32) -> Result<SearchBase, u32> {
-        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+    fn directory_at_fd(
+        fs: &mut FileSystem<'_, D>, descriptors: &Descriptors, files: &OpenFiles, fd: u32,
+    ) -> Result<SearchBase, u32> {
+        let OpenFile::Filesystem(index) = descriptors.get(fd)? else {
             return Err(ENOTDIR);
         };
-        let description = self.files.file(index);
+        let description = files.file_ref(index);
         let file = description.node;
         let search_authorized = description.flags & O_ACCMODE == O_SEARCH;
         if !file.is_directory() {
@@ -1344,10 +1356,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let directory = match file {
             Node::Tmp(node) => WorkingDirectory::Temporary(node),
-            Node::Remote(..) if self.fs.live_directory(file) => WorkingDirectory::Remote(file),
+            Node::Remote(..) if fs.live_directory(file) => WorkingDirectory::Remote(file),
             Node::Archive(_) | Node::Remote(..) => {
                 let mut member = [0; ABSOLUTE_MEMBER_MAX];
-                let path = self.fs.directory_path(file, &mut member)?;
+                let path = fs.directory_path(file, &mut member)?;
                 WorkingDirectory::at(file, AbsolutePath::from_member(path))
             }
         };

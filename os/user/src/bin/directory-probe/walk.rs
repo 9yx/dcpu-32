@@ -1,7 +1,7 @@
 use core::ffi::{c_char, c_int, CStr};
 use dcpu32_user::{
     chdir, chmod, close, fchmod, fstat, fstatat, getcwd, lstat, mkdir, mkdirat, open, open_mode,
-    openat, rename, rmdir, seteuid, stat, symlink, symlinkat, unlinkat,
+    openat, rename, renameat, rmdir, seteuid, stat, symlink, symlinkat, unlinkat,
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     stat::{Stat, S_IFLNK, S_IFMT},
@@ -182,9 +182,11 @@ fn deep_links(parent: i32, directory: i32) {
     assert_eq!(fstat(file), Ok(created));
     assert_eq!(created.st_mode & 0o777, 0o640);
     close(file).unwrap();
-    unlinkat(directory, b"./via", 0).unwrap();
+    renameat(directory, b"./via", parent, b"./moved").unwrap();
     assert_eq!(fstatat(directory, b"via", AT_SYMLINK_NOFOLLOW), Err(ENOENT));
+    assert_eq!(fstatat(parent, b"moved", AT_SYMLINK_NOFOLLOW).unwrap().st_mode & S_IFMT, S_IFLNK);
     assert_eq!(fstatat(parent, b"created", 0), Ok(created));
+    unlinkat(parent, b"./moved", 0).unwrap();
     unlinkat(parent, b"./created", 0).unwrap();
 }
 

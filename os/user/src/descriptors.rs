@@ -131,6 +131,10 @@ impl OpenFiles {
             .expect("open file description")
     }
 
+    pub(crate) fn file_ref(&self, index: usize) -> &FileDescription {
+        self.file[index].as_ref().expect("open file description")
+    }
+
     pub(crate) fn socket(&mut self, index: usize) -> &mut LocalSocket {
         self.sockets[index].as_mut().expect("open socket")
     }

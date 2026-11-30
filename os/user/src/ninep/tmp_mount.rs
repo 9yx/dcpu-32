@@ -339,11 +339,11 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.resolve_parent(path, |mount, parent, name| mount.client.link(parent, target, name))
     }
 
-    fn rename(&mut self, old: &[u8], new: &[u8], _max_path: usize) -> Result<(), u32> {
+    fn rename_at(&mut self, (old, from): (TmpNode, &[u8]), (new, to): (TmpNode, &[u8])) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
-        self.resolve_parent(old, |mount, old, from| {
-            mount.resolve_parent(new, |mount, new, to| mount.client.rename_at(old, from, new, to))
-        })
+        let old = self.fids(old)?.anchor;
+        let new = self.fids(new)?.anchor;
+        self.client.rename_at(old, from, new, to)
     }
 
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32> {
@@ -646,7 +646,7 @@ mod tests {
         mount.chmod(dir, 0o700).unwrap();
         assert_eq!(mount.stat(dir).unwrap().st_mode & 0o777, 0o700);
         mount.begin_request();
-        mount.rename(b"old", b"new", PATH_MAX).unwrap();
+        mount.rename_at((TmpNode::ROOT, b"old"), (TmpNode::ROOT, b"new")).unwrap();
         assert_eq!(mount.find(b"old"), Err(ENOENT));
         assert_eq!(mount.find(b"new"), Ok(dir));
         let mut path = [0; PATH_MAX];

@@ -349,10 +349,14 @@ fn check_path_limit() {
     chdir(b"/tmp").unwrap();
     mkdir(b"wide", 0o755).unwrap();
     mkdir(b"wide/descendant", 0o755).unwrap();
-    assert_eq!(rename(b"wide", longest), Err(ENAMETOOLONG));
-    assert_eq!(fstat(dir), stat(longest));
-    rmdir(b"wide/descendant").unwrap();
-    rmdir(b"wide").unwrap();
+    let wide = open(b"wide", O_RDONLY | O_DIRECTORY).unwrap();
+    rename(b"wide", longest).unwrap();
+    assert_eq!(fstat(wide), stat(longest));
+    assert_eq!(fstat(dir).unwrap().st_nlink, 0);
+    assert!(fstatat(wide, b"descendant", 0).is_ok());
+    unlinkat(wide, b"descendant", AT_REMOVEDIR).unwrap();
+    close(dir).unwrap();
+    let dir = wide;
 
     let mut renamed = path;
     renamed[PATH_MAX - 2] = b'y';

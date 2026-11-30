@@ -57,6 +57,11 @@ pub enum RemoteObject<'a> {
     Path(&'a [u8]),
 }
 
+pub enum RemoteEntry<'a> {
+    Path(&'a [u8]),
+    Anchored(LookupHandle, &'a [u8]),
+}
+
 /// An unopened object held by a filesystem adapter during pathname lookup.
 #[derive(Clone, Copy)]
 pub struct LookupHandle(pub(crate) u32);
@@ -162,6 +167,9 @@ pub trait ArchivePort {
     fn rename(&mut self, _old: &[u8], _new: &[u8]) -> Result<(), u32> {
         Err(EROFS)
     }
+    fn rename_entries(&mut self, _old: RemoteEntry<'_>, _new: RemoteEntry<'_>) -> Result<(), u32> {
+        Err(EROFS)
+    }
     fn writable_at(&mut self, _path: &[u8]) -> Result<bool, u32> {
         Ok(self.writable())
     }
@@ -235,7 +243,7 @@ pub trait TemporaryPort {
     ) -> Result<(), u32>;
     fn unlink_at(&mut self, parent: TmpNode, name: &[u8], directory: bool) -> Result<(), u32>;
     fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32>;
-    fn rename(&mut self, old: &[u8], new: &[u8], max_path: usize) -> Result<(), u32>;
+    fn rename_at(&mut self, old: (TmpNode, &[u8]), new: (TmpNode, &[u8])) -> Result<(), u32>;
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32>;
     fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32>;
     fn is_symlink(&mut self, node: TmpNode) -> bool;
@@ -289,7 +297,9 @@ impl TemporaryPort for TmpFs<'_> {
         TmpFs::unlink_at(self, parent, name, directory)
     }
     fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32> { TmpFs::link(self, target, path) }
-    fn rename(&mut self, old: &[u8], new: &[u8], max_path: usize) -> Result<(), u32> { TmpFs::rename(self, old, new, max_path) }
+    fn rename_at(&mut self, old: (TmpNode, &[u8]), new: (TmpNode, &[u8])) -> Result<(), u32> {
+        TmpFs::rename_at(self, old, new)
+    }
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32> { Ok(TmpFs::stat(self, node)) }
     fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32> {
         Ok(TmpFs::stat(self, self.walk(directory, name)?))
@@ -821,10 +831,19 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn rename(
-        &mut self, source: Resolved, target: Resolved, credentials: &Credentials,
+        &mut self, source: ResolvedEntry<'_>, target: ResolvedEntry<'_>, credentials: &Credentials,
     ) -> Result<(), u32> {
         let src = source.existing()?;
-        if let Some(dst) = target.node {
+        let (_, source_parent, _, old_name) = source.parts();
+        let (target_node, target_parent, target_directory, new_name) = target.parts();
+        if target_directory {
+            match target_node {
+                Some(node) if node.is_directory() => (),
+                Some(_) => return Err(ENOTDIR),
+                None => return Err(if src.is_directory() { ENOENT } else { ENOTDIR }),
+            }
+        }
+        if let Some(dst) = target_node {
             match (src.is_directory(), dst.is_directory()) {
                 (false, true) => return Err(EISDIR),
                 (true, false) => return Err(ENOTDIR),
@@ -834,27 +853,29 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let mount_root = |node: Node| matches!(node, Node::Tmp(TmpNode::ROOT))
             || matches!(node, Node::Archive(file) if file.is_root())
             || (node.is_device_mount() && node.is_directory());
-        if mount_root(src) || target.node.is_some_and(mount_root) {
+        if mount_root(src) || target_node.is_some_and(mount_root) {
             return Err(EBUSY);
         }
-        let old_path = source.path.member();
-        let new_path = target.path.member();
-        match (src, new_path.strip_prefix(TMP_PREFIX)) {
-            (Node::Tmp(_), Some(name)) => {
-                self.change_entry(credentials, source.parent, Some(src))?;
-                self.change_entry(credentials, target.parent, target.node)?;
-                let old = old_path.strip_prefix(TMP_PREFIX).ok_or(ENOENT)?;
-                self.temp().rename(old, name, TMP_RELATIVE_MAX)
+        match (src, target_parent) {
+            (Node::Tmp(_), Node::Tmp(to)) => {
+                self.change_entry(credentials, source_parent, Some(src))?;
+                self.change_entry(credentials, target_parent, target_node)?;
+                let Node::Tmp(from) = source_parent else { return Err(ENOENT) };
+                self.temp().rename_at((from, old_name.basename()?), (to, new_name.basename()?))
             }
-            (Node::Archive(_) | Node::Remote(..), None) if old_path == new_path => Ok(()),
-            (Node::Remote(..), None) if src.is_device_mount() != target.parent.is_device_mount() => Err(EXDEV),
-            (Node::Remote(..), None) if !src.is_device_mount() => {
-                self.change_entry(credentials, source.parent, Some(src))?;
-                self.change_entry(credentials, target.parent, target.node)?;
-                self.mount(false)?.rename(old_path, new_path)
+            (Node::Tmp(_), _) | (_, Node::Tmp(_)) => Err(EXDEV),
+            _ if matches!((&old_name, &new_name), (EntryName::Member(old), EntryName::Member(new)) if old == new) => Ok(()),
+            (Node::Remote(..), _) if src.is_device_mount() != target_parent.is_device_mount() => Err(EXDEV),
+            (Node::Remote(..), _) if !src.is_device_mount() => {
+                self.change_entry(credentials, source_parent, Some(src))?;
+                self.change_entry(credentials, target_parent, target_node)?;
+                let mount = self.mount(false)?;
+                match (old_name.remote_entry()?, new_name.remote_entry()?) {
+                    (RemoteEntry::Path(old), RemoteEntry::Path(new)) => mount.rename(old, new),
+                    (old, new) => mount.rename_entries(old, new),
+                }
             }
-            (Node::Archive(_) | Node::Remote(..), None) => Err(EROFS),
-            _ => Err(EXDEV),
+            _ => Err(EROFS),
         }
     }
 

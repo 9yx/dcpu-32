@@ -665,6 +665,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
     }
     let payload = b"deep create";
     if writable && fstatat(parent, &target, 0).is_ok() {
+        check_deep_rename(parent, &target);
         return check_deep_unlink(parent, &target, payload);
     }
     if writable {
@@ -686,6 +687,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
     } else {
         assert_eq!(openat(parent, b"missing", O_CREAT | O_RDWR, 0o640), Err(EROFS));
         assert_eq!(unlinkat(parent, &target, 0), Err(EROFS));
+        assert_eq!(renameat(parent, &target, parent, b"moved"), Err(EROFS));
     }
     let file = openat(parent, b"via", O_RDONLY, 0).unwrap();
     let info = fstat(file).unwrap();
@@ -699,6 +701,45 @@ fn check_deep_create(root: &[u8]) -> i32 {
     close(parent).unwrap();
     write(1, b"exFAT deep create ok\n").unwrap();
     0
+}
+
+fn check_deep_rename(parent: i32, source: &[u8]) {
+    use dcpu32_user::{fstatat, mkdirat, unlinkat, AT_REMOVEDIR, EPERM};
+
+    mkdirat(parent, b"destination", 0o777).unwrap();
+    let dest = openat(parent, b"destination", O_RDONLY | O_DIRECTORY, 0).unwrap();
+    fchmod(dest, 0o777).unwrap();
+    let target = [b'z'; 220];
+    let replaced = openat(dest, &target, O_CREAT | O_EXCL | O_RDWR, 0o640).unwrap();
+    assert_eq!(write(replaced, b"r"), Ok(1));
+    let inode = fstatat(parent, source, 0).unwrap().st_ino;
+
+    let tmp = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(renameat(parent, source, tmp, b"cross-device"), Err(EXDEV));
+    close(tmp).unwrap();
+    fchmod(parent, 0o1777).unwrap();
+    seteuid(45).unwrap();
+    assert_eq!(renameat(parent, source, dest, &target), Err(EPERM));
+    seteuid(0).unwrap();
+    fchmod(dest, 0o1777).unwrap();
+    seteuid(44).unwrap();
+    assert_eq!(renameat(parent, source, dest, &target), Err(EPERM));
+    seteuid(0).unwrap();
+    fchmod(dest, 0o777).unwrap();
+    seteuid(44).unwrap();
+    renameat(parent, source, dest, &target).unwrap();
+    seteuid(0).unwrap();
+    assert_eq!(fstatat(parent, source, 0), Err(ENOENT));
+    assert_eq!(fstatat(dest, &target, 0).unwrap().st_ino, inode);
+    assert_eq!(fstat(replaced).unwrap().st_nlink, 0);
+    let mut data = [0];
+    assert_eq!(pread(replaced, &mut data, 0), Ok(1));
+    assert_eq!(&data, b"r");
+    close(replaced).unwrap();
+    renameat(dest, &target, parent, b"moved").unwrap();
+    renameat(parent, b"moved", parent, source).unwrap();
+    close(dest).unwrap();
+    unlinkat(parent, b"destination", AT_REMOVEDIR).unwrap();
 }
 
 fn check_deep_unlink(parent: i32, target: &[u8], payload: &[u8]) -> i32 {

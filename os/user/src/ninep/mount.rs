@@ -9,7 +9,7 @@ use crate::{
     config::{signed_file_size_bits, VolumeLimit},
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, NAME_MAX},
-    filesystem::{LookupHandle, MetadataChange, Node, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
+    filesystem::{LookupHandle, MetadataChange, Node, RemoteEntry, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
     pathname::AbsolutePath,
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
@@ -253,6 +253,20 @@ impl<'a> ArchiveMount<'a> {
     fn parent(&mut self, path: &[u8]) -> Result<Fid, u32> {
         let parent = path.iter().rposition(|&byte| byte == b'/').map_or(0, |offset| offset);
         self.walk(&path[..parent])
+    }
+
+    fn with_entry_parent(
+        &mut self, entry: RemoteEntry<'_>, use_parent: impl FnOnce(&mut Self, Fid, &[u8]) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        match entry {
+            RemoteEntry::Anchored(parent, name) => use_parent(self, Fid(parent.0), name),
+            RemoteEntry::Path(path) => {
+                let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
+                let parent = self.parent(path)?;
+                let result = use_parent(self, parent, name);
+                result.and(self.client.clunk(parent))
+            }
+        }
     }
 
     fn set_created_owner(&mut self, fid: Fid, uid: u32) -> Result<(), u32> {
@@ -552,16 +566,15 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn rename(&mut self, old: &[u8], new: &[u8]) -> Result<(), u32> {
-        let from = self.parent(old)?;
-        let result = (|| {
-            let to = self.parent(new)?;
-            let name = |path: &[u8]| path.iter().rposition(|&byte| byte == b'/').map_or(0, |i| i + 1);
-            let renamed = self.client.rename_at(from, &old[name(old)..], to, &new[name(new)..]);
-            let closed = self.client.clunk(to);
-            renamed.and(closed)
-        })();
-        let closed = self.client.clunk(from);
-        result.and(closed)
+        self.rename_entries(RemoteEntry::Path(old), RemoteEntry::Path(new))
+    }
+
+    fn rename_entries(&mut self, old: RemoteEntry<'_>, new: RemoteEntry<'_>) -> Result<(), u32> {
+        self.with_entry_parent(old, |mount, from, old_name| {
+            mount.with_entry_parent(new, |mount, to, new_name| {
+                mount.client.rename_at(from, old_name, to, new_name)
+            })
+        })
     }
 
     fn writable_at(&mut self, path: &[u8]) -> Result<bool, u32> {

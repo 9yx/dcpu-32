@@ -282,24 +282,23 @@ impl<'a> TmpFs<'a> {
         Ok(())
     }
 
-    pub(crate) fn rename(&mut self, old: &[u8], new: &[u8], max_path: usize) -> Result<(), u32> {
-        let old = self.parent_name(old)?;
-        let new = self.parent_name(new)?;
-        self.rename_at(old, new, max_path)
-    }
-
     pub(crate) fn rename_at(
         &mut self, (old_parent, old_name): (TmpNode, &[u8]), (new_parent, new_name): (TmpNode, &[u8]),
-        max_path: usize,
     ) -> Result<(), u32> {
         if !old_parent.is_directory() {
             return Err(ENOTDIR);
         }
         let source = self.find_entry(old_parent, old_name).ok_or(ENOENT)?;
-        let new_len = self.entry_path_len(new_parent, new_name, max_path)?;
+        if !new_parent.is_directory() {
+            return Err(ENOTDIR);
+        }
+        Self::check_name(new_name)?;
+        if !self.attached(new_parent) {
+            return Err(ENOENT);
+        }
         let node = self.entries[source].node;
         if node.is_directory() {
-            self.check_move(node, new_parent, new_len, max_path)?;
+            self.check_move(node, new_parent)?;
         }
         let target = self.find_entry(new_parent, new_name);
         if let Some(target) = target {
@@ -344,29 +343,12 @@ impl<'a> TmpFs<'a> {
         if len > limit { Err(ENAMETOOLONG) } else { Ok(len) }
     }
 
-    fn check_move(&self, node: TmpNode, mut parent: TmpNode, new_len: usize, max_path: usize) -> Result<(), u32> {
+    fn check_move(&self, node: TmpNode, mut parent: TmpNode) -> Result<(), u32> {
         while parent != TmpNode::ROOT {
             if parent == node {
                 return Err(EINVAL);
             }
             parent = self.directory_entry(parent)?.parent;
-        }
-        // Reject moves that would make any descendant unreachable through
-        // the ABI's finite absolute pathname buffer.
-        for entry in self.entries.iter().filter(|entry| entry.len != 0) {
-            let mut ancestor = entry.parent;
-            let mut suffix = entry.len + 1;
-            while ancestor != TmpNode::ROOT {
-                if ancestor == node {
-                    if new_len + suffix > max_path {
-                        return Err(ENAMETOOLONG);
-                    }
-                    break;
-                }
-                let entry = self.directory_entry(ancestor)?;
-                suffix += entry.len + 1;
-                ancestor = entry.parent;
-            }
         }
         Ok(())
     }

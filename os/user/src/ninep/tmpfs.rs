@@ -251,7 +251,7 @@ impl Tree for TmpExport<'_> {
         };
         self.subject.permits_entry_change(old_access, Some(self.fs.access(source)))?;
         self.subject.permits_entry_change(new_access, target)?;
-        self.fs.rename_at((old, old_name), (new, new_name), TMP_RELATIVE_MAX)
+        self.fs.rename_at((old, old_name), (new, new_name))
     }
 
     fn setattr(
