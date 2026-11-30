@@ -31,6 +31,7 @@ main:
     CALL environment_abi
     CALL sysconf_abi
     CALL integer_abi
+    CALL fnmatch_abi
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -503,7 +504,51 @@ fail:
     LI A, 79
     CALL _Exit
 
+fnmatch_abi:
+    ADDI SP, SP, -32
+    STW L, [SP+28]
+    STW I, [SP+24]
+    LA I, fnmatch_cases
+fnmatch_next:
+    LDW A, [I]
+    BEQ A, ZERO, fnmatch_done
+    LDW B, [I+4]
+    LDW C, [I+8]
+    CALL fnmatch
+    LDW B, [I+12]
+    BNE A, B, fail
+    ADDI I, I, 16
+    JMP fnmatch_next
+fnmatch_done:
+    LDW I, [SP+24]
+    LDW L, [SP+28]
+    ADDI SP, SP, 32
+    RET
+
 .section .rodata
+.p2align 2
+fnmatch_cases:
+    .long fnmatch_range, fnmatch_file, 16, 0
+    .long fnmatch_range, fnmatch_file, 0, 1
+    .long fnmatch_any, fnmatch_hidden, 5, 1
+    .long fnmatch_dot, fnmatch_hidden, 5, 0
+    .long fnmatch_escape, fnmatch_star, 0, 0
+    .long fnmatch_escape, fnmatch_star, 2, 1
+    .long 0
+fnmatch_range:
+    .asciz "FILE.[a-z]"
+fnmatch_file:
+    .asciz "file.Q"
+fnmatch_any:
+    .asciz "path/*"
+fnmatch_dot:
+    .asciz "path/.*"
+fnmatch_hidden:
+    .asciz "path/.hidden"
+fnmatch_escape:
+    .byte 92, 42, 0
+fnmatch_star:
+    .asciz "*"
 integer_hex: .asciz "  -0X2a!"
 integer_unsigned32: .asciz "-4294967295"
 integer_signed64: .asciz "-9223372036854775808!"

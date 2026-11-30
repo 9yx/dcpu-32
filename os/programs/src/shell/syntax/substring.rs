@@ -1,6 +1,6 @@
 //! Braced parameter references, length and POSIX pattern removal.
 use super::{
-    name_byte, pattern::Pattern, Error, Fields, Lexer, WordMode, QUOTE_BYTES,
+    name_byte, pattern::{self, Pattern}, Error, Fields, Lexer, WordMode, QUOTE_BYTES,
 };
 use crate::shell::parameters::decimal;
 
@@ -70,7 +70,7 @@ impl Lexer<'_, '_, '_> {
                 self.at += 1;
                 let pattern = Pattern::new(&data[..self.used], &pattern_bits).slice(start, self.used);
                 let value = self.expansion.scalar(key, &mut value_buffer).unwrap_or_default();
-                let value = pattern.remove(value, operator == b'#', longest);
+                let value = pattern::remove(pattern, value, operator == b'#', longest);
                 self.used = start;
                 Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;
                 Ok(false)

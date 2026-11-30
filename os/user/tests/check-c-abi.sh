@@ -23,6 +23,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <sys/uio.h>
 #include <termios.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <grp.h>
 #include <signal.h>
 #include <setjmp.h>
@@ -47,6 +48,9 @@ _Static_assert(_Generic(&strtoull, unsigned long long (*)(const char *, char **,
 _Static_assert(_Generic(&mkstemp, int (*)(char *): 1, default: 0), "mkstemp ABI");
 _Static_assert(_Generic(&mkdtemp, char *(*)(char *): 1, default: 0), "mkdtemp ABI");
 _Static_assert(_Generic(&getopt, int (*)(int, char *const *, const char *): 1, default: 0), "getopt ABI");
+_Static_assert(_Generic(&fnmatch, int (*)(const char *, const char *, int): 1, default: 0), "fnmatch ABI");
+_Static_assert(FNM_IGNORECASE == FNM_CASEFOLD && FNM_CASEFOLD == 16 && FNM_NOMATCH == 1 &&
+               FNM_NOESCAPE == 2 && (FNM_PATHNAME | FNM_PERIOD) == 5, "fnmatch flags");
 _Static_assert(_Generic(&optarg, char **: 1, default: 0) &&
                _Generic(&optind, int *: 1, default: 0) &&
                _Generic(&opterr, int *: 1, default: 0) &&

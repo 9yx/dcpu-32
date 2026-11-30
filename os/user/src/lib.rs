@@ -23,6 +23,7 @@ pub mod lock;
 mod record_locks;
 pub mod ninep;
 pub mod options;
+pub mod pattern;
 mod pathname;
 mod pipe;
 pub mod poll;
