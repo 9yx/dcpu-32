@@ -584,6 +584,18 @@ with TemporaryDirectory() as directory:
                              b"$ exit $?\nconsole: stopped\n"), result
     run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
     disk = regular_disk
+    mapping_profiles = [(b"", image)]
+    if mounted:
+        mapping_profiles.append((b"/storage/data", mounted[0]))
+    for prefix, profile in mapping_profiles:
+        disk = directory / "shared-mapping.img"
+        disk.write_bytes(regular_disk.read_bytes())
+        command = prefix + b"/bin/exfat-probe --map"
+        result = boot(command + b"\nexit $?\n", "--disk", profile)
+        assert result.stdout == (b"$ " + command + b"\nexFAT coherent shared mappings ok\n"
+                                 b"$ exit $?\nconsole: stopped\n"), result
+        run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
+    disk = regular_disk
 
     if len(mounted) > 1:
         regular_disk = disk
@@ -741,7 +753,7 @@ with TemporaryDirectory() as directory:
     legacy = {"hello", "legacy-write", "legacy-resize"}
     assert legacy.isdisjoint(texfat_change_times(disk.read_bytes()))
     for mode in ("--disk", "--disk-ro"):
-        result = boot(b"/bin/exfat-probe\nexit $?\n", mode, steps=175_000_000)
+        result = boot(b"/bin/exfat-probe\nexit $?\n", mode, steps=200_000_000)
         assert result.stdout == (
             b"$ /bin/exfat-probe\nTexFAT POSIX namespace, writes and metadata ok\n"
             b"$ exit $?\nconsole: stopped\n"

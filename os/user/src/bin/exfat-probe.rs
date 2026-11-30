@@ -2,6 +2,7 @@
 #![no_main]
 
 use dcpu32_user::dirent::DirEntry;
+use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::stat::{Timespec, S_IFLNK, S_IFMT};
 use dcpu32_user::statvfs::{ST_NOSUID, ST_RDONLY};
 #[path = "probes/file_size.rs"]
@@ -18,7 +19,19 @@ use dcpu32_user::{
 const EROFS: u32 = 30;
 
 #[unsafe(no_mangle)]
-extern "C" fn _start() -> ! {
+extern "C" fn _start(start: *const StartBlock) -> ! {
+    if let Some(start) = unsafe { start.as_ref() } {
+        let args = unsafe { Args::from_start(start) }.unwrap();
+        if args.get(1) == Some(b"--map".as_slice()) {
+            if stat(b"/storage/data/hello").is_ok() {
+                check_shared_mapping(b"/storage/data/map-source", b"/storage/data/map-renamed");
+            } else {
+                check_shared_mapping(b"/map-source", b"/map-renamed");
+            }
+            write(1, b"exFAT coherent shared mappings ok\n").unwrap();
+            exit(0);
+        }
+    }
     exit(run())
 }
 
@@ -248,6 +261,67 @@ fn run() -> i32 {
     let message = b"exFAT POSIX descriptors and namespace ok\n";
     assert_eq!(write(1, message), Ok(message.len()));
     0
+}
+
+fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
+    use core::ptr;
+    use dcpu32_user::vm::{mmap, mprotect, msync, munmap, MAP_SHARED, MS_SYNC, PROT_READ, PROT_WRITE};
+    use dcpu32_user::{ENOMEM, EOPNOTSUPP};
+    const PAGE: usize = dcpu32_os_abi::vm::PAGE_SIZE as usize;
+    const OFFSET: i64 = PAGE as i64;
+
+    let writer = open_mode(path, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    assert_eq!(pwrite(writer, b"Abcd", OFFSET + 1), Ok(4));
+    let reader = open(path, O_RDONLY).unwrap();
+    let map = |fd, length, offset| unsafe { mmap(ptr::null_mut(), length, PROT_READ, MAP_SHARED, fd, offset) };
+    let first = map(reader, PAGE * 2, 0).unwrap();
+    let second = map(writer, PAGE, OFFSET).unwrap();
+    assert_eq!(unsafe { mprotect(second, PAGE, PROT_READ | PROT_WRITE) }, Err(EACCES));
+    assert_eq!(unsafe {
+        mmap(ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, writer, OFFSET)
+    }, Err(EOPNOTSUPP));
+    assert_eq!(unsafe { first.add(PAGE + 1).read_volatile() }, b'A');
+    assert_eq!(unsafe { second.add(1).read_volatile() }, b'A');
+
+    rename(path, renamed).unwrap();
+    assert_eq!(pwrite(writer, b"Z", OFFSET + 1), Ok(1));
+    assert_eq!(unsafe { first.add(PAGE + 1).read_volatile() }, b'Z');
+    assert_eq!(unsafe { second.add(1).read_volatile() }, b'Z');
+    let mut data = [0; 4];
+    assert_eq!(pread(reader, &mut data, OFFSET + 1), Ok(4));
+    assert_eq!(&data, b"Zbcd");
+    assert_eq!(msync(second, PAGE, MS_SYNC), Ok(()));
+
+    ftruncate(writer, OFFSET + 2).unwrap();
+    ftruncate(writer, OFFSET + 5).unwrap();
+    assert_eq!(pread(reader, &mut data, OFFSET + 1), Ok(4));
+    assert_eq!(&data, b"Z\0\0\0");
+    assert_eq!(unsafe { second.add(2).read_volatile() }, 0);
+
+    // Growth beyond the original RAM window takes effect on disk. A latest
+    // mapping fits after the old two aliases release the window.
+    let beyond_window = (2 * PAGE + 3) as i64;
+    assert_eq!(pwrite(writer, b"Q", beyond_window), Ok(1));
+    assert_eq!(pread(reader, &mut data[..1], beyond_window), Ok(1));
+    assert_eq!(data[0], b'Q');
+    assert_eq!(map(reader, PAGE, 2 * OFFSET), Err(ENOMEM));
+    unsafe {
+        munmap(first, PAGE * 2).unwrap();
+        munmap(second, PAGE).unwrap();
+    }
+    let latest = map(reader, PAGE, 2 * OFFSET).unwrap();
+    assert_eq!(unsafe { latest.add(3).read_volatile() }, b'Q');
+    close(writer).unwrap();
+    close(reader).unwrap();
+    unlink(renamed).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(unsafe { latest.add(3).read_volatile() }, b'Q');
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(unsafe { latest.add(3).read_volatile() }, b'Q');
+    unsafe { munmap(latest, PAGE).unwrap() };
 }
 
 fn check_texfat_metadata(uid: u32) -> i32 {

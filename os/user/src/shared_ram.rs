@@ -1,0 +1,119 @@
+//! Service-owned RAM that can also be mapped into another task.
+
+#[cfg(all(test, not(target_arch = "dcpu32")))]
+extern crate std;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SharedExtent {
+    pub address: u32,
+    pub bytes: u32,
+}
+
+pub struct SharedRam {
+    base: usize,
+    bytes: usize,
+}
+
+impl SharedRam {
+    #[cfg(target_arch = "dcpu32")]
+    pub fn allocate(bytes: usize) -> Result<Self, u32> {
+        use crate::vm::{mmap, MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE};
+        let address = unsafe {
+            mmap(core::ptr::null_mut(), bytes, PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_ANONYMOUS, -1, 0)
+        }?;
+        Ok(Self { base: address as usize, bytes })
+    }
+
+    #[cfg(all(test, not(target_arch = "dcpu32")))]
+    pub(crate) fn allocate(bytes: usize) -> Result<Self, u32> {
+        let storage = std::vec![0; bytes].into_boxed_slice();
+        let base = std::boxed::Box::into_raw(storage).cast::<u8>() as usize;
+        Ok(Self { base, bytes })
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn release(&mut self) -> Result<(), u32> {
+        unsafe { crate::vm::munmap(self.base as *mut u8, self.bytes)? };
+        self.bytes = 0;
+        Ok(())
+    }
+
+    #[cfg(all(not(test), not(target_arch = "dcpu32")))]
+    pub(crate) fn release(&mut self) -> Result<(), u32> { Ok(()) }
+
+    #[cfg(all(test, not(target_arch = "dcpu32")))]
+    pub(crate) fn release(&mut self) -> Result<(), u32> {
+        let bytes = core::mem::take(&mut self.bytes);
+        if bytes != 0 {
+            let slice = core::ptr::slice_from_raw_parts_mut(self.base as *mut u8, bytes);
+            // Host tests allocate with Box::into_raw and follow the same pin protocol.
+            drop(unsafe { std::boxed::Box::from_raw(slice) });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn len(&self) -> usize { self.bytes }
+
+    /// The caller must not have lent these bytes to another task.
+    pub(crate) unsafe fn unpublished_bytes(&mut self, bytes: usize) -> &mut [u8] {
+        assert!(bytes <= self.bytes);
+        unsafe { core::slice::from_raw_parts_mut(self.base as *mut u8, bytes) }
+    }
+
+    pub(crate) fn extent(&self, offset: usize, bytes: usize) -> SharedExtent {
+        debug_assert!(offset <= self.bytes && bytes <= self.bytes - offset);
+        SharedExtent { address: (self.base + offset) as u32, bytes: bytes as u32 }
+    }
+
+    pub(crate) fn read(&self, offset: usize, output: &mut [u8]) {
+        debug_assert!(offset <= self.bytes && output.len() <= self.bytes - offset);
+        let mut address = self.base + offset;
+        let head = output.len().min(address.wrapping_neg() & 3);
+        let (prefix, rest) = output.split_at_mut(head);
+        for byte in prefix {
+            *byte = unsafe { core::ptr::without_provenance::<u8>(address).read_volatile() };
+            address += 1;
+        }
+        let (words, tail) = rest.as_chunks_mut::<4>();
+        for word in words {
+            *word = unsafe { core::ptr::without_provenance::<u32>(address).read_volatile() }.to_le_bytes();
+            address += 4;
+        }
+        for byte in tail {
+            *byte = unsafe { core::ptr::without_provenance::<u8>(address).read_volatile() };
+            address += 1;
+        }
+    }
+
+    pub(crate) fn write(&self, offset: usize, input: &[u8]) {
+        debug_assert!(offset <= self.bytes && input.len() <= self.bytes - offset);
+        let mut address = self.base + offset;
+        let head = input.len().min(address.wrapping_neg() & 3);
+        let (prefix, rest) = input.split_at(head);
+        for &byte in prefix {
+            unsafe { core::ptr::without_provenance_mut::<u8>(address).write_volatile(byte) };
+            address += 1;
+        }
+        let (words, tail) = rest.as_chunks::<4>();
+        for &word in words {
+            unsafe {
+                core::ptr::without_provenance_mut::<u32>(address).write_volatile(u32::from_le_bytes(word))
+            };
+            address += 4;
+        }
+        for &byte in tail {
+            unsafe { core::ptr::without_provenance_mut::<u8>(address).write_volatile(byte) };
+            address += 1;
+        }
+    }
+
+    pub(crate) fn zero(&self, mut start: usize, end: usize) {
+        let zeros = [0; 256];
+        while start < end {
+            let len = (end - start).min(zeros.len());
+            self.write(start, &zeros[..len]);
+            start += len;
+        }
+    }
+}

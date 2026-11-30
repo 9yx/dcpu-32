@@ -31,6 +31,7 @@ struct OpenFile {
     directory: Option<Directory>,
     refs: u8,
     terminal: bool,
+    extent: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -199,7 +200,7 @@ impl<'a> ArchiveMount<'a> {
         let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
         if let Some(device) = Node::Remote(stat, None).terminal_device().filter(|_| self.device == DEV_MOUNT_ID) {
             let file = self.terminal.as_deref_mut().ok_or(ENXIO)?.open(device, stat.st_ino, flags)?;
-            self.files[slot] = Some(OpenFile { file, directory: None, refs: 1, terminal: true });
+            self.files[slot] = Some(OpenFile { file, directory: None, refs: 1, terminal: true, extent: false });
             return Ok(RemoteHandle::new(slot));
         }
         let walked = self.walk(path)?;
@@ -245,7 +246,7 @@ impl<'a> ArchiveMount<'a> {
             }
         };
         self.files[slot] = Some(OpenFile {
-            file, directory, refs: 1, terminal: false,
+            file, directory, refs: 1, terminal: false, extent: false,
         });
         Ok(RemoteHandle::new(slot))
     }
@@ -300,7 +301,7 @@ impl<'a> ArchiveMount<'a> {
                 return Err(error);
             }
         };
-        self.files[slot] = Some(OpenFile { file, directory: None, refs: 1, terminal: false });
+        self.files[slot] = Some(OpenFile { file, directory: None, refs: 1, terminal: false, extent: false });
         Ok((stat, RemoteHandle::new(slot)))
     }
 
@@ -605,6 +606,32 @@ impl ArchivePort for ArchiveMount<'_> {
             Err(38 | crate::ENOTSUP) => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    fn shared_extent(&mut self, handle: RemoteHandle) -> Result<Option<crate::SharedExtent>, u32> {
+        let file = self.file(handle)?.file;
+        if !self.mutable_root && !self.root_is_exfat && file.qid.path & super::placed::DISK_QID == 0 {
+            return Ok(None);
+        }
+        // A failed reply can follow an acquired grant. Tputpages is idempotent.
+        self.files[handle.index()].as_mut().unwrap().extent = true;
+        match self.client.shared_extent(file) {
+            Ok(extent) => Ok(Some(extent)),
+            Err(38 | crate::ENOTSUP) => {
+                self.files[handle.index()].as_mut().unwrap().extent = false;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn release_extent(&mut self, handle: RemoteHandle) -> Result<(), u32> {
+        let entry = self.file(handle)?;
+        if entry.extent {
+            self.client.release_extent(entry.file)?;
+            self.files[handle.index()].as_mut().unwrap().extent = false;
+        }
+        Ok(())
     }
 
     fn has_directory_anchor(&self, handle: RemoteHandle) -> bool {

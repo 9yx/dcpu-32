@@ -6,7 +6,7 @@ use dcpu32_user::{
     exfat::{Filesystem, RepairCursor, UpcaseTable},
     ninep::{BootTrees, ExfatExport, ExfatNodes, PlacedTree},
     time::{clock_gettime, CLOCK_REALTIME},
-    SharedTmpRam,
+    SharedRam, SharedTmpRam,
 };
 
 #[path = "platform/disk.rs"]
@@ -39,7 +39,8 @@ fn run() -> i32 {
         .iter()
         .position(|&byte| byte == 0)
         .unwrap_or(config.len());
-    let storage = match PlacedTree::new(ExfatExport::new(filesystem, nodes), &config[..end]) {
+    let export = ExfatExport::new(filesystem, nodes).with_shared_mappings(SharedRam::allocate);
+    let storage = match PlacedTree::new(export, &config[..end]) {
         Ok(storage) => storage,
         Err(error) => return error as i32,
     };

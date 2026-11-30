@@ -7,7 +7,7 @@ use crate::{
     EBUSY, EINVAL, EISDIR, ENOENT, ENOTSUP, EROFS, EXDEV, O_ACCMODE, O_SEARCH, O_TRUNC,
 };
 
-const DISK_QID: u64 = 1 << 61;
+pub(super) const DISK_QID: u64 = 1 << 61;
 const ANCESTOR_QID: u64 = 1 << 60;
 pub(super) const DISK_DEVICE: u32 = 3;
 
@@ -160,6 +160,14 @@ where
 
     fn stat_fs(&mut self, node: Self::Node) -> Result<StatFs, u32> {
         self.tree.stat_fs(node.disk(ENOTSUP)?)
+    }
+
+    fn shared_extent(&mut self, node: Self::Node, acquire: bool) -> Result<crate::SharedExtent, u32> {
+        self.tree.shared_extent(node.disk(ENOTSUP)?, acquire)
+    }
+
+    fn release_extent(&mut self, node: Self::Node) -> Result<(), u32> {
+        self.tree.release_extent(node.disk(ENOTSUP)?)
     }
 
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {

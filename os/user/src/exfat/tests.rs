@@ -303,6 +303,35 @@ impl BlockDevice for WriteFailure {
 }
 
 #[test]
+fn shared_exfat_window_keeps_completed_data_after_partial_device_failure() {
+    use crate::ninep::{ExfatExport, ExfatNodes, Tree};
+
+    let (disk, heap) = sample();
+    let sectors = Rc::new(RefCell::new(disk));
+    let device = WriteFailure {
+        disk: WritableDisk { sectors: sectors.clone(), flushes_left: Cell::new(64) },
+        sector: Some((heap + 5) as u64),
+    };
+    let capacity = device.capacity();
+    let mut upcase = Box::new([0; 65536]);
+    let fs = Filesystem::mount(device, 0, capacity, &mut upcase).unwrap();
+    let mut nodes = Box::new(ExfatNodes::new());
+    let mut export = ExfatExport::new(fs, &mut nodes).with_shared_mappings(crate::SharedRam::allocate);
+    let root = export.attach(b"root", 0, b"").unwrap();
+    let file = export.walk(root, "é".as_bytes()).unwrap();
+    export.retain(file);
+    let extent = export.shared_extent(file, true).unwrap();
+    assert_eq!(export.write(file, 510, b"abcd"), Err(EIO));
+    assert_eq!(&sectors.borrow().0[heap + 3][510..], b"ab");
+    let mut bytes = [0; 4];
+    assert_eq!(export.read(file, 510, &mut bytes), Ok(4));
+    assert_eq!(bytes, [0x55, 0x55, 0x77, 0]);
+    assert_eq!(export.shared_extent(file, false), Ok(extent));
+    export.release_extent(file).unwrap();
+    export.release(file);
+}
+
+#[test]
 fn grows_a_fragmented_file_zeroes_the_gap_and_reclaims_a_truncated_tail() {
     let (disk, _) = sample();
     let sectors = Rc::new(RefCell::new(disk));

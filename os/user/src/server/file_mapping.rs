@@ -156,29 +156,36 @@ impl<D: BlockDevice> Server<'_, D> {
         {
             return Err(EINVAL);
         }
-        let borrowed = self.fs.shared_tmp_extent(node)?;
-        let size = if let Some((_, extent)) = borrowed {
-            u64::from(extent.bytes)
-        } else {
+        let temporary = matches!(node, Node::Tmp(_));
+        if writable && !temporary {
+            return Err(if self.fs.immutable_file(node)? { EACCES } else { ENOTSUP });
+        }
+        let (lease, fresh) = self.files.retain_shared_mapping(index, (stat.st_dev, stat.st_ino))?;
+        let result = (|| {
+            let borrowed = if temporary {
+                self.fs.shared_tmp_extent(node)?
+            } else {
+                let pinned_node = self.files.shared_mapping_node(lease).ok_or(EIO)?;
+                self.fs.shared_remote_extent(pinned_node)?
+            };
+            if let Some((owner, extent)) = borrowed {
+                let bytes = u64::from(extent.bytes).saturating_sub(request.offset)
+                    .min(u64::from(rounded)) as u32;
+                let staging = if bytes == 0 { 0 } else {
+                    extent.address.checked_add(request.offset as u32).ok_or(EIO)?
+                };
+                let mapping = SharedMapping {
+                    request: SharedMapRequest { offset: 0, ..request }, lease, bytes, staging,
+                };
+                let max_write = temporary && self.files.file_ref(index).can_write();
+                return (self.borrow_shared)(caller, owner, mapping, max_write);
+            }
             if !self.fs.immutable_file(node)? {
                 return Err(ENOTSUP);
             }
-            if writable {
-                return Err(EACCES);
-            }
-            stat.st_size.max(0) as u64
-        };
-        let bytes = size.saturating_sub(request.offset).min(u64::from(rounded)) as u32;
-        let (lease, fresh) = self.files.retain_shared_mapping(index, (stat.st_dev, stat.st_ino))?;
-        let mapping = SharedMapping { request, lease, bytes, staging: 0 };
-        let result = if let Some((owner, extent)) = borrowed {
-            let staging = if bytes == 0 { 0 } else { extent.address + request.offset as u32 };
-            let mapping = SharedMapping {
-                request: SharedMapRequest { offset: 0, ..request }, staging, ..mapping
-            };
-            let max_write = self.files.file_ref(index).can_write();
-            (self.borrow_shared)(caller, owner, mapping, max_write)
-        } else {
+            let bytes = (stat.st_size.max(0) as u64).saturating_sub(request.offset)
+                .min(u64::from(rounded)) as u32;
+            let mapping = SharedMapping { request, lease, bytes, staging: 0 };
             (self.map_shared)(caller, mapping, &mut |mut output| {
                 let mut offset = request.offset;
                 while !output.is_empty() {
@@ -191,7 +198,7 @@ impl<D: BlockDevice> Server<'_, D> {
                 }
                 Ok(())
             })
-        };
+        })();
         if result.is_ok() {
             // A new alias revived this lease. The kernel still owns its
             // dirty bits, so a later msync or release can publish them.
@@ -201,10 +208,14 @@ impl<D: BlockDevice> Server<'_, D> {
                 if self.pending_mapping_releases == 0 {
                     self.mapping_release_deadline = None;
                 }
-                self.schedule_mapping_write_batch();
+                if temporary {
+                    self.schedule_mapping_write_batch();
+                }
             }
         } else if fresh {
-            self.files.release_mapping(lease);
+            if self.drop_mapping(lease).is_err() {
+                self.defer_mapping_releases(1 << (lease - 1));
+            }
         }
         result
     }
@@ -240,11 +251,24 @@ impl<D: BlockDevice> Server<'_, D> {
 
     pub fn release_file_mappings(&mut self, leases: u64) {
         let unfinished = self.finish_mapping_releases(leases);
-        self.pending_mapping_releases = (self.pending_mapping_releases & !leases) | unfinished;
+        self.pending_mapping_releases &= !leases;
+        self.defer_mapping_releases(unfinished);
+    }
+
+    fn defer_mapping_releases(&mut self, leases: u64) {
+        self.pending_mapping_releases |= leases;
         if self.pending_mapping_releases != 0 && self.mapping_release_deadline.is_none() {
             self.mapping_release_deadline = (self.poll_clock)().ok()
                 .map(|now| now.saturating_add(MAPPING_RELEASE_RETRY_US));
         }
+    }
+
+    fn drop_mapping(&mut self, lease: u32) -> Result<(), u32> {
+        if let Some(node) = self.files.shared_mapping_node(lease) {
+            self.fs.release_remote_extent(node)?;
+        }
+        self.files.release_mapping(lease);
+        Ok(())
     }
 
     pub fn retry_file_mapping_releases(&mut self) {
@@ -289,7 +313,9 @@ impl<D: BlockDevice> Server<'_, D> {
                 unfinished |= bit;
                 continue;
             }
-            self.files.release_mapping(index + 1);
+            if self.drop_mapping(index + 1).is_err() {
+                unfinished |= bit;
+            }
         }
         self.fs.close_released(self.files.take_closed_remote());
         unfinished

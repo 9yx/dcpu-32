@@ -56,6 +56,8 @@ pub mod signal;
 pub mod spawn;
 mod terminal;
 pub mod termios;
+mod shared_ram;
+pub use shared_ram::SharedRam;
 mod tmpfs;
 pub use tmpfs::{SharedExtent, SharedTmpRam, TMPFS_BYTES};
 pub use protocol::Message;

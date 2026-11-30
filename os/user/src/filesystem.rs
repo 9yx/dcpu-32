@@ -186,6 +186,10 @@ pub trait ArchivePort {
     fn immutable_file(&mut self, _handle: RemoteHandle) -> Result<bool, u32> {
         Ok(false)
     }
+    fn shared_extent(&mut self, _handle: RemoteHandle) -> Result<Option<SharedExtent>, u32> {
+        Ok(None)
+    }
+    fn release_extent(&mut self, _handle: RemoteHandle) -> Result<(), u32> { Ok(()) }
     fn has_directory_anchor(&self, _handle: RemoteHandle) -> bool {
         false
     }
@@ -494,6 +498,22 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             return Ok(Some((dcpu32_os_abi::ARCHIVE_PID, remote.shared_extent(node)?)));
         }
         Ok(Some((dcpu32_os_abi::SERVER_PID, self.tmp.shared_extent(node)?)))
+    }
+
+    pub(crate) fn shared_remote_extent(&mut self, node: Node) -> Result<Option<(u32, SharedExtent)>, u32> {
+        match node {
+            Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
+                Ok(self.mount(false)?.shared_extent(handle)?.map(|extent| (dcpu32_os_abi::ARCHIVE_PID, extent)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn release_remote_extent(&mut self, node: Node) -> Result<(), u32> {
+        match node {
+            Node::Remote(_, Some(handle)) if !node.is_device_mount() => self.mount(false)?.release_extent(handle),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) const fn set_clock(&mut self, clock: fn() -> Result<crate::stat::Timespec, u32>) {

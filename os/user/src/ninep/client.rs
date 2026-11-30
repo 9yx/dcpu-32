@@ -189,6 +189,11 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Ok(crate::SharedExtent { address, bytes })
     }
 
+    pub(super) fn release_extent(&mut self, file: Opened) -> Result<(), u32> {
+        let reply = self.request(wire::TPUTPAGES, |out| out.u32(file.fid.0))?;
+        if reply.done() { Ok(()) } else { Err(EPROTO) }
+    }
+
     pub fn read_link(&mut self, fid: Fid, output: &mut [u8]) -> Result<usize, u32> {
         let mut reply = self.request(wire::TREADLINK, |out| out.u32(fid.0))?;
         let target = reply.string().ok_or(EPROTO)?;
