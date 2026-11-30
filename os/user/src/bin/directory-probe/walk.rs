@@ -155,9 +155,11 @@ fn deep_creation(directory: i32) {
     deep_metadata(directory);
 
     fchdir(directory).unwrap();
+    chdir(b"./new").unwrap();
     let mut target = [0; 11];
-    assert_eq!(readlink(b"./new/alias", &mut target), Ok(target.len()));
+    assert_eq!(readlink(b"./alias", &mut target), Ok(target.len()));
     assert_eq!(&target, b"../../after");
+    chdir(b"..").unwrap();
     truncate(b"./new/alias", 3).unwrap();
     assert_eq!(fstatat(directory, b"../after", 0).unwrap().st_size, 3);
     mkdir(b"./legacy/", 0o755).unwrap();

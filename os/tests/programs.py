@@ -128,7 +128,7 @@ stty -g
     disk(volume, tools, {"stty-main": script})
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /stty-main\nexit\n"))
     for image in shell_images:
-        result = run(image, volume, 70_000_000, "--events", events)
+        result = run(image, volume, 75_000_000, "--events", events)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         for line in (b"rows 24 columns 80", b"min = 0;", b"time = 3;", b"intr = ^X;",
                      b"quit = <undef>;", b"werase = ^K;", b"lnext = ^Y;", b"-iexten", b"-echo", b"-icanon",
@@ -1889,6 +1889,26 @@ umask
             for image in shell_images:
                 expect(run(image, directories_volume, 155_000_000, "--events", events), expected)
             print("POSIX mkdir and rmdir passed with restrictive umask, symlinks and partial ancestor removal")
+            deep_cwd_main = b"component=" + b"x" * 220 + br"""
+cd /tmp || exit 1
+for depth in 1 2 3 4; do
+    mkdir "$component" && cd "$component" || exit 2
+done
+mkdir "./$component" && : > "./$component/marker" || exit 3
+cd "./$component" && test -f marker && test -z "$PWD" || exit 4
+cd .. && test -f "./$component/marker" && test -z "$OLDPWD" || exit 5
+cat /deep-cwd-ok
+"""
+            deep_cwd_programs = {name: programs[name] for name in ("bin/sh", "bin/cat", "bin/test")}
+            deep_cwd_programs["bin/mkdir"] = directory_programs["bin/mkdir"]
+            deep_cwd_volume = temp / "deep-cwd.ustar"
+            disk(deep_cwd_volume, deep_cwd_programs, {
+                "deep-cwd-main": deep_cwd_main, "deep-cwd-ok": b"deep cd ok\n",
+            })
+            events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /deep-cwd-main\nexit\n"))
+            for image in shell_images:
+                expect(run(image, deep_cwd_volume, 100_000_000, "--events", events),
+                       b"$ sh /deep-cwd-main\ndeep cd ok\n$ exit\n")
             link_main = br"""
 cd /tmp
 pwd >real

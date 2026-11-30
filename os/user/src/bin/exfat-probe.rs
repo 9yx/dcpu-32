@@ -694,6 +694,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
     }
     check_deep_volume(parent, writable, payload);
     check_deep_metadata(parent, &target, writable);
+    check_deep_cwd(parent, &target, writable);
     let file = openat(parent, b"via", O_RDONLY, 0).unwrap();
     let info = fstat(file).unwrap();
     assert_eq!(info, fstatat(parent, &target, 0).unwrap());
@@ -820,6 +821,42 @@ fn check_deep_metadata(parent: i32, name: &[u8], writable: bool) {
     }
     let stat = fstatat(parent, name, 0).unwrap();
     assert_eq!((stat.st_uid, stat.st_gid, stat.st_mode & 0o777, stat.st_mtim), (44, 45, 0o640, fixed));
+}
+
+fn check_deep_cwd(parent: i32, source: &[u8], writable: bool) {
+    use dcpu32_user::{chdir, fchmodat, fstatat, ENAMETOOLONG};
+
+    let saved = open(b".", O_RDONLY | O_DIRECTORY).unwrap();
+    fchdir(parent).unwrap();
+    let name = [b'n'; 220];
+    if writable {
+        fchmodat(parent, &name, 0o700, 0).unwrap();
+        seteuid(45).unwrap();
+        assert_eq!(chdir(&name), Err(EACCES));
+        seteuid(0).unwrap();
+        fchmodat(parent, &name, 0o711, 0).unwrap();
+        seteuid(45).unwrap();
+    }
+    chdir(&name).unwrap();
+    if writable {
+        seteuid(0).unwrap();
+    }
+    assert_eq!(getcwd(&mut [0; CWD_MAX]), Err(ENAMETOOLONG));
+    let inode = fstatat(parent, source, 0).unwrap().st_ino;
+    assert_eq!(stat(b"./via").unwrap().st_ino, inode);
+    let renamed = [b'm'; 220];
+    if writable {
+        renameat(parent, &name, parent, &renamed).unwrap();
+        assert_eq!(stat(b"./via").unwrap().st_ino, inode);
+    }
+    chdir(b"..").unwrap();
+    assert_eq!(stat(b".").unwrap().st_ino, fstat(parent).unwrap().st_ino);
+    if writable {
+        renameat(parent, &renamed, parent, &name).unwrap();
+        fchmodat(parent, &name, 0o750, 0).unwrap();
+    }
+    fchdir(saved).unwrap();
+    close(saved).unwrap();
 }
 
 fn check_deep_link(parent: i32, source: &[u8]) {

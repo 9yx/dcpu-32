@@ -6,7 +6,7 @@ use crate::{
     record_locks::LockFile,
     resource::FileSizeLimit,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
-    pathname::{EntryName, Resolved, ResolvedEntry},
+    pathname::{EntryName, Resolved, ResolvedEntry, WorkingDirectory},
     pipe::{End, FifoId},
     stat::{Stat, TimeUpdate, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     terminal::TerminalDevice,
@@ -530,12 +530,24 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             })
     }
 
-    pub(crate) fn open_cwd(&mut self, node: Node, path: &[u8]) -> Result<Node, u32> {
-        if let Some(handle) = node.remote_handle() {
-            self.retain_cwd(handle);
-            Ok(node)
-        } else {
-            self.open_archive(node, path)
+    pub(crate) fn working_directory(
+        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials,
+    ) -> Result<WorkingDirectory, u32> {
+        let node = found.existing()?;
+        if !node.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if self.live_directory(node) || matches!(found.remote_object(), Some(RemoteObject::Lookup(_))) {
+            let OpenTarget::File(directory) = self.open(found, credentials, O_SEARCH, 0, || 0, || Err(ENXIO))? else {
+                return Err(ENOTDIR);
+            };
+            return Ok(WorkingDirectory::Remote(directory));
+        }
+        self.require_access(credentials.effective(), node, EXECUTE)?;
+        match (node, found) {
+            (Node::Tmp(node), _) => Ok(WorkingDirectory::Temporary(node)),
+            (_, ResolvedEntry::Path(found)) => Ok(WorkingDirectory::at(node, found.path)),
+            _ => Err(EBADF),
         }
     }
 

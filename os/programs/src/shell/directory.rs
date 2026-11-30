@@ -33,7 +33,7 @@ pub(super) fn cd<'a>(
     let mut old = [0; CWD_MAX];
     let old = match getcwd(&mut old) {
         Ok(path) => path,
-        Err(ENOENT) => &[],
+        Err(ENOENT | ENAMETOOLONG) => &[],
         Err(_) => {
             diagnostic(b"cd", b"", b"cannot read working directory");
             return 1;

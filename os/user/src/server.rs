@@ -956,26 +956,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 fs.remove(found, self.credentials, op == RMDIR_PATH).map(|()| 0)
             });
         }
-        let found = self.pathname.take(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Follow)?;
-        match op {
-            EXEC_PATH => self.exec
-                .set_file(found.existing()?, found.path, self.fs, self.credentials).map(|_| 0),
-            CHDIR_PATH => {
-                let file = found.existing()?;
-                if !file.is_directory() {
-                    return Err(ENOTDIR);
-                }
-                self.fs.require_access(self.credentials.effective(), file, EXECUTE)?;
-                let cwd = if self.fs.live_directory(file) {
-                    WorkingDirectory::Remote(self.fs.open_cwd(file, found.path.member())?)
-                } else {
-                    WorkingDirectory::at(file, found.path)
-                };
-                self.replace_cwd(cwd);
-                Ok(0)
-            }
-            _ => Err(EINVAL),
+        if op == CHDIR_PATH {
+            let cwd = self.pathname.take_entry(
+                &self.cwd.relative(), self.fs, self.credentials, FinalLink::Follow,
+                |fs, found| fs.working_directory(found, self.credentials),
+            )?;
+            self.replace_cwd(cwd);
+            return Ok(0);
         }
+        if op != EXEC_PATH {
+            return Err(EINVAL);
+        }
+        let found = self.pathname.take(&self.cwd.relative(), self.fs, self.credentials, FinalLink::Follow)?;
+        self.exec.set_file(found.existing()?, found.path, self.fs, self.credentials).map(|_| 0)
     }
 
     fn fexecve(&mut self, caller: u32, fd: u32, size: usize) -> Result<(), u32> {
