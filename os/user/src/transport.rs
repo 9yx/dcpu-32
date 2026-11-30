@@ -185,6 +185,18 @@ pub fn terminal_foreground(caller: u32, group: u32) -> Result<u32, u32> {
     if response.status == 0 { Ok(response.words[0]) } else { Err(response.words[0]) }
 }
 
+pub fn terminal_session(caller: u32) -> Result<u32, u32> {
+    const ENOSYS: u32 = 38;
+    let response = invoke(TTY_FOREGROUND, caller, [0; 4]);
+    if response.status != 0 {
+        Err(response.words[0])
+    } else if response.words[1] == 0 {
+        Err(ENOSYS) // Older kernels omit the session reply word.
+    } else {
+        Ok(response.words[1])
+    }
+}
+
 pub fn terminal_interrupt() -> bool {
     terminal_signal(dcpu32_os_abi::signal::SIGINT)
 }

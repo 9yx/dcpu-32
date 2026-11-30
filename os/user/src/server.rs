@@ -105,6 +105,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
+    terminal_session: fn(u32) -> Result<u32, u32>,
     terminal_readers: fn(u32) -> (u32, u32),
     terminal_access: fn(u32, i32) -> Result<(), u32>,
     scratch: &'a mut [u8],
@@ -143,6 +144,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             copy_caller: |_, _| Err(ENOSYS),
             copy_input: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
+            terminal_session: |_| Err(ENOSYS),
             terminal_readers: |waiters| (waiters, 0),
             terminal_access: |_, _| Ok(()),
             scratch,
@@ -175,6 +177,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_terminal_foreground(mut self, foreground: fn(u32, u32) -> Result<u32, u32>) -> Self {
         self.foreground = foreground;
+        self
+    }
+
+    pub const fn with_terminal_session(mut self, session: fn(u32) -> Result<u32, u32>) -> Self {
+        self.terminal_session = session;
         self
     }
 
@@ -337,6 +344,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             copy_caller: self.copy_caller,
             copy_input: self.copy_input,
             foreground: self.foreground,
+            terminal_session: self.terminal_session,
             terminal_access: self.terminal_access,
             scratch: self.scratch,
             terminal: &mut self.terminal,
@@ -601,6 +609,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
+    terminal_session: fn(u32) -> Result<u32, u32>,
     terminal_access: fn(u32, i32) -> Result<(), u32>,
     scratch: &'a mut [u8],
     terminal: &'a mut Terminal,
@@ -854,6 +863,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     Err(EINVAL)
                 }
             }),
+            TCGETSID if header == TCGETSID && lo == 0 && hi == 0 => {
+                self.check_terminal(fd).and_then(|()| (self.terminal_session)(caller))
+            }
             _ => Err(ENOSYS),
         };
         if result.is_err()

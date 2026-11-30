@@ -6,7 +6,7 @@ use dcpu32_programs::{
     io::diagnostic,
     startup::Startup,
 };
-use dcpu32_user::{stat, tcgetattr, AT_FDCWD};
+use dcpu32_user::{isatty, stat, AT_FDCWD};
 
 dcpu32_programs::entry!(run);
 
@@ -41,7 +41,7 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(b"rm", b"/", b"cannot identify root directory");
         return 1;
     };
-    let terminal = options.confirmation == Confirmation::Terminal && tcgetattr(0).is_ok();
+    let terminal = options.confirmation == Confirmation::Terminal && isatty(0).unwrap_or(false);
     let mut status = 0;
     for operand in args {
         status |= i32::from(!remove(b"rm", AT_FDCWD, operand, identity(root), options, terminal, None));

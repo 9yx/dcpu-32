@@ -4,7 +4,8 @@ use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
     receive_event_until, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
     time::{clock_gettime, monotonic_micros, CLOCK_REALTIME},
-    terminal_access, terminal_foreground, terminal_readiness, terminal_signal, Message, ServerEvent,
+    terminal_access, terminal_foreground, terminal_readiness, terminal_session, terminal_signal,
+    Message, ServerEvent,
 };
 
 fn put(byte: u8) {
@@ -29,6 +30,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_buffer_copy(copy_to_caller)
         .with_input_copy(copy_from_caller)
         .with_terminal_foreground(terminal_foreground)
+        .with_terminal_session(terminal_session)
         .with_terminal_access(terminal_access, terminal_readiness)
         .with_tmpfs(tmpfs)
         .with_clock(|| clock_gettime(CLOCK_REALTIME))

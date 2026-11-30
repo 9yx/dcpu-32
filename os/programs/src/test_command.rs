@@ -3,7 +3,7 @@ use crate::{
     io::diagnostic,
     test_expression::{evaluate, FileQueries},
 };
-use dcpu32_user::{faccessat, lstat, stat, stat::Stat, tcgetattr, AT_EACCESS, AT_FDCWD};
+use dcpu32_user::{faccessat, isatty, lstat, stat, stat::Stat, AT_EACCESS, AT_FDCWD};
 
 struct ProcessFiles;
 
@@ -17,7 +17,7 @@ impl FileQueries for ProcessFiles {
     }
 
     fn is_terminal(&self, fd: i32) -> bool {
-        tcgetattr(fd).is_ok()
+        isatty(fd).unwrap_or(false)
     }
 }
 

@@ -15,7 +15,7 @@ use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems,
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
-    close, dup2, exit, fork, getcwd, getpid, pipe, tcgetattr, waitpid,
+    close, dup2, exit, fork, getcwd, getpid, isatty, pipe, waitpid,
     CWD_MAX, EINTR,
 };
 
@@ -136,7 +136,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         },
         Some(option) if option.starts_with(b"-") => return usage(),
         Some(file) => (Invocation::File(file), file),
-        None => (Invocation::Stdin(tcgetattr(0).is_ok() && tcgetattr(2).is_ok()), initial_name),
+        None => (Invocation::Stdin(isatty(0).unwrap_or(false) && isatty(2).unwrap_or(false)), initial_name),
     };
     // The ELF process-entry ABI admits at most 128 argv entries.
     let mut initial = [&[][..]; MAX_ENTRY_ARGS];

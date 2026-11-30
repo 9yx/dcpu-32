@@ -1,6 +1,8 @@
 #ifndef _DCPU32_TERMIOS_H
 #define _DCPU32_TERMIOS_H
 
+#include <sys/types.h>
+
 typedef unsigned int tcflag_t;
 typedef unsigned char cc_t;
 
@@ -69,6 +71,7 @@ int tcsetattr(int fd, int action, const struct termios *attrs);
 int tcflush(int fd, int queue_selector);
 int tcdrain(int fd);
 int tcflow(int fd, int action);
+pid_t tcgetsid(int fd);
 #ifdef __cplusplus
 }
 #endif

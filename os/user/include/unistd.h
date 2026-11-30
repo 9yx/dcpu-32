@@ -203,6 +203,7 @@ pid_t getsid(pid_t pid);
 pid_t setsid(void);
 pid_t tcgetpgrp(int fd);
 int tcsetpgrp(int fd, pid_t group);
+int isatty(int fd);
 uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);

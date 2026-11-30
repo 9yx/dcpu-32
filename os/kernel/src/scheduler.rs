@@ -2349,6 +2349,8 @@ mod tests {
         run(&mut k, SERVER, TTY_FOREGROUND, 1, [child, 0, 0, 0]);
         assert_eq!(k.tasks[SERVER].frame.regs[EX], 0);
         assert_eq!(k.foreground_group, child);
+        run(&mut k, SERVER, TTY_FOREGROUND, 1, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [child, 1, 0, 0]);
     }
 
     #[test]

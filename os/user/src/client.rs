@@ -252,6 +252,20 @@ pub fn tcgetpgrp(fd: i32) -> Result<i32, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn tcgetsid(fd: i32) -> Result<i32, u32> {
+    call([TCGETSID, fd as u32, 0, 0]).map(|session| session as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn isatty(fd: i32) -> Result<bool, u32> {
+    match call([TCGETATTR, fd as u32, 0, 0]) {
+        Ok(_) => Ok(true),
+        Err(crate::ENOTTY) => Ok(false),
+        Err(errno) => Err(errno),
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn tcsetpgrp(fd: i32, group: i32) -> Result<(), u32> {
     call([TCSETPGRP, fd as u32, group as u32, 0]).map(|_| ())
 }

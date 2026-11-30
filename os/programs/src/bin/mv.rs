@@ -8,7 +8,7 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{
-    close, faccessat, fstat, fstatat, getpid, mkdirat, openat, renameat, stat, tcgetattr, umask,
+    close, faccessat, fstat, fstatat, getpid, isatty, mkdirat, openat, renameat, stat, umask,
     AT_EACCESS, AT_FDCWD, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EEXIST,
     ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM, EXDEV, O_CLOEXEC,
     O_NOFOLLOW, O_SEARCH, W_OK,
@@ -45,7 +45,7 @@ fn run(start: &Startup<'_>) -> i32 {
     if count == 0 {
         return usage();
     }
-    let terminal = confirmation == Confirmation::Terminal && tcgetattr(0).is_ok();
+    let terminal = confirmation == Confirmation::Terminal && isatty(0).unwrap_or(false);
     let is_directory = match stat(target) {
         Ok(info) if directory(info) => true,
         Ok(_) | Err(ENOENT | ELOOP) if count == 1 => false,

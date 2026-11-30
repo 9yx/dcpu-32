@@ -7,7 +7,8 @@ use dcpu32_user::signal::{
 };
 use dcpu32_user::termios::{TCIFLUSH, TCSAFLUSH, TCSANOW, TOSTOP, VINTR, VQUIT, VSUSP};
 use dcpu32_user::{
-    close, exit, fork, getpgrp, getsid, pipe, read, setpgid, setsid, tcdrain, tcflush, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, waitpid, write,
+    close, dup, exit, fork, getpgrp, getsid, isatty, pipe, read, setpgid, setsid, tcdrain,
+    tcflush, tcgetattr, tcgetpgrp, tcgetsid, tcsetattr, tcsetpgrp, waitpid, write,
     EBADF, EINTR, EIO, ENOTTY, EPERM, WUNTRACED,
 };
 
@@ -23,16 +24,27 @@ fn run() -> i32 {
     let shell = getpgrp().unwrap();
     assert_eq!(tcgetpgrp(0), Ok(shell));
     assert_eq!(tcgetpgrp(-1), Err(EBADF));
+    assert_eq!(tcgetsid(1), getsid(0));
+    assert_eq!(tcgetsid(-1), Err(EBADF));
+    assert_eq!(isatty(-1), Err(EBADF));
+    let alias = dup(0).unwrap();
+    assert_eq!(isatty(alias), Ok(true));
+    assert_eq!(tcgetsid(alias), getsid(0));
+    close(alias).unwrap();
     assert_eq!(tcsetpgrp(0, 0), Err(22));
 
     let (input, output) = pipe().unwrap();
     assert_eq!(tcgetpgrp(input), Err(ENOTTY));
+    assert_eq!(tcgetsid(input), Err(ENOTTY));
+    assert_eq!(isatty(input), Ok(false));
     close(input).unwrap();
     close(output).unwrap();
     let detached = fork().unwrap();
     if detached == 0 {
         let session = setsid().unwrap();
         assert_eq!(tcgetpgrp(0), Err(ENOTTY));
+        assert_eq!(tcgetsid(0), Err(ENOTTY));
+        assert_eq!(isatty(0), Ok(true));
         assert_eq!(tcsetpgrp(0, session), Err(ENOTTY));
         spin();
     }
@@ -74,6 +86,7 @@ fn foreground_signal(shell: i32, signal: i32, marker: &[u8]) {
     setpgid(member, leader).unwrap();
     assert_eq!(tcsetpgrp(0, leader), Ok(()));
     assert_eq!(tcgetpgrp(0), Ok(leader));
+    assert_eq!(tcgetsid(0), getsid(0));
     assert_eq!(write(1, marker), Ok(marker.len()));
     assert_eq!(waitpid(leader, 0), Ok((leader, signal)));
     assert_eq!(waitpid(member, 0), Ok((member, signal)));

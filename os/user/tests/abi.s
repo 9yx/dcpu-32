@@ -381,6 +381,21 @@ _start:
     CALL tcflow
     BNE A, ZERO, fail
     SET A, ZERO
+    CALL isatty
+    LI B, 1
+    BNE A, B, fail
+    LI A, -1
+    CALL isatty
+    BNE A, ZERO, fail
+    CALL __dcpu_errno_location
+    LDW C, [A]
+    LI B, 9
+    BNE C, B, fail
+    SET A, ZERO
+    CALL tcgetsid
+    LI B, 1 ; console session
+    BNE A, B, fail
+    SET A, ZERO
     LI B, 1 ; TCOFLUSH preserves input already received
     CALL tcflush
     BNE A, ZERO, fail

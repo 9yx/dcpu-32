@@ -6,7 +6,7 @@ use super::{
     variables::{valid_name, Edits, Variables},
 };
 use crate::io::{diagnostic, read_byte, write_all};
-use dcpu32_user::{signal::SIGINT, tcgetattr, EINTR};
+use dcpu32_user::{isatty, signal::SIGINT, EINTR};
 
 const NAME: &[u8] = b"read";
 
@@ -72,7 +72,7 @@ fn line(
         }
         if quoted && (byte == b'\n' || byte == options.delimiter) {
             quoted = false;
-            if byte == b'\n' && interactive && tcgetattr(0).is_ok() {
+            if byte == b'\n' && interactive && isatty(0).unwrap_or(false) {
                 let _ = write_all(2, ps2);
             }
             continue;

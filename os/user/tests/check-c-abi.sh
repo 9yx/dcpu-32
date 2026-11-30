@@ -410,6 +410,7 @@ int check(void) {
     int fds[2];
     int fd = dup(STDOUT_FILENO);
     return check_fifo() && pipe(fds) == 0 && pipe2(fds, O_NONBLOCK | O_CLOFORK) == 0 &&
+           isatty(STDIN_FILENO) == 1 && isatty(fds[0]) == 0 && tcgetsid(STDIN_FILENO) == getsid(0) &&
            fcntl(fds[0], F_GETFD) == FD_CLOFORK && fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
            dup3(fds[1], STDERR_FILENO, O_CLOEXEC) == STDERR_FILENO &&
            open("/missing", O_RDONLY | O_CLOEXEC) == -1 && lseek(fd, 0, SEEK_CUR) == -1 &&

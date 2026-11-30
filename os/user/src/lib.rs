@@ -118,9 +118,9 @@ pub use client::truncate;
 pub use client::{
     access, chdir, chmod, chown, close, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
     fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, futimens, getcwd, getegid, geteuid, getgid,
-    getgroups, getpid, getuid, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, mkfifo, mkfifoat, open, open_mode,
+    getgroups, getpid, getuid, isatty, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, mkfifo, mkfifoat, open, open_mode,
     openat, pipe, pipe2, pread, pwrite, read, read_dir, readlink, readlinkat, realpath, rename, renameat, rmdir, setegid,
-    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcdrain, tcflow, tcflush, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, umask, unlink, utimensat,
+    seteuid, setgid, setgroups, setuid, stat, symlink, symlinkat, tcdrain, tcflow, tcflush, tcgetattr, tcgetpgrp, tcgetsid, tcsetattr, tcsetpgrp, umask, unlink, utimensat,
     unlinkat, write, fdatasync, fsync,
 };
 /// Buffer size sufficient for any current directory, including the final NUL.
@@ -173,7 +173,7 @@ pub use transport::{
     copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exchange_archive, exchange_graphics, exec_caller, exit, fork_caller, getpgid, getpgrp,
     getppid, getsid, receive, receive_event, receive_event_until, receive_event_with_uart, reply, reply_with_credentials, reply_with_signal, reply_with_uids, setpgid, setsid, wait_for_uart,
     terminal_access, terminal_foreground, terminal_interrupt, terminal_readers, terminal_readiness,
-    terminal_signal, waitid, waitpid, ServerEvent, WaitInfo,
+    terminal_session, terminal_signal, waitid, waitpid, ServerEvent, WaitInfo,
 };
 
 #[macro_export]

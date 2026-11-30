@@ -77,6 +77,7 @@ pub const SETSID: u32 = 17;
 pub const GETPPID: u32 = 18;
 pub const CALL_EXCHANGE_BUFFER: u32 = 25;
 /// POSIX server only. A authenticates the caller, B is zero for get or the new PGID.
+/// On get, the reply contains the foreground PGID in B and the console SID in C.
 pub const TTY_FOREGROUND: u32 = 29;
 /// POSIX server only. Signal the console's foreground group. B is SIGINT,
 /// SIGQUIT, SIGTSTP, or zero (the original SIGINT request).

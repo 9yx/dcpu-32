@@ -440,7 +440,10 @@ impl Kernel {
             })
         };
         match result {
-            Ok(value) => self.tasks[self.current].frame.complete(0, 0, [value, 0, 0, 0]),
+            Ok(value) => {
+                let session = if group == 0 { session } else { 0 };
+                self.tasks[self.current].frame.complete(0, 0, [value, session, 0, 0]);
+            }
             Err(errno) => self.tasks[self.current].error(errno),
         }
     }

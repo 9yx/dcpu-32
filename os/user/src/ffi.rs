@@ -1368,6 +1368,22 @@ pub extern "C" fn tcgetpgrp(fd: c_int) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn tcgetsid(fd: c_int) -> c_int {
+    crate::tcgetsid(fd).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+#[no_mangle]
+pub extern "C" fn isatty(fd: c_int) -> c_int {
+    let errno = match crate::isatty(fd) {
+        Ok(true) => return 1,
+        Ok(false) => crate::ENOTTY,
+        Err(errno) => errno,
+    };
+    failure(errno as c_int);
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn tcsetpgrp(fd: c_int, group: c_int) -> c_int {
     status_result(crate::tcsetpgrp(fd, group))
 }
