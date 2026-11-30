@@ -339,6 +339,7 @@ fn check_path_limit() {
     assert_eq!(stat(&path), Err(ENAMETOOLONG));
     mkdir(b"overflow", 0o755).unwrap();
     rmdir(b"overflow").unwrap();
+    check_deep_special(dir);
 
     symlink(longest, b"/tmp/deep-link").unwrap();
     assert_eq!(readlink(b"/tmp/deep-link", &mut output), Ok(PATH_MAX - 1));
@@ -371,6 +372,52 @@ fn check_path_limit() {
     for end in parents.into_iter().rev() {
         rmdir(&path[..end]).unwrap();
     }
+}
+
+fn check_deep_special(dir: i32) {
+    use dcpu32_user::{
+        mkfifoat,
+        socket::{accept, bind, connect, listen, socket, UnixAddress, AF_UNIX, SOCK_STREAM},
+        stat::{S_IFIFO, S_IFMT},
+        symlinkat, EADDRINUSE, O_NONBLOCK,
+    };
+
+    let pipe = b"./channel";
+    assert_eq!(mkfifoat(dir, b"./missing/", 0o640), Err(ENOENT));
+    mkfifoat(dir, pipe, 0o640).unwrap();
+    assert_eq!(mkfifoat(dir, pipe, 0o640), Err(EEXIST));
+    assert_eq!(fstatat(dir, pipe, 0).unwrap().st_mode & S_IFMT, S_IFIFO);
+    let reader = openat(dir, pipe, O_RDONLY | O_NONBLOCK, 0).unwrap();
+    let writer = openat(dir, pipe, O_WRONLY | O_NONBLOCK, 0).unwrap();
+    let mut byte = [0];
+    assert_eq!(write(writer, b"p"), Ok(1));
+    assert_eq!(read(reader, &mut byte), Ok(1));
+    assert_eq!(&byte, b"p");
+    close(writer).unwrap();
+    close(reader).unwrap();
+    unlinkat(dir, pipe, 0).unwrap();
+
+    let original = b"./service";
+    let renamed = b"./moved-socket";
+    let alias = b"./socket-alias";
+    let address = UnixAddress::new(original).unwrap();
+    let listener = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+    bind(listener, &address).unwrap();
+    listen(listener, 1).unwrap();
+    let client = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+    assert_eq!(bind(client, &address), Err(EADDRINUSE));
+    renameat(dir, original, dir, renamed).unwrap();
+    symlinkat(b"moved-socket", dir, alias).unwrap();
+    connect(client, &UnixAddress::new(alias).unwrap()).unwrap();
+    let (peer, _) = accept(listener).unwrap();
+    assert_eq!(write(client, b"s"), Ok(1));
+    assert_eq!(read(peer, &mut byte), Ok(1));
+    assert_eq!(&byte, b"s");
+    for fd in [peer, client, listener] {
+        close(fd).unwrap();
+    }
+    unlinkat(dir, alias, 0).unwrap();
+    unlinkat(dir, renamed, 0).unwrap();
 }
 
 fn check_at(root: i32) {

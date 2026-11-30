@@ -223,13 +223,6 @@ impl<'a> TmpFs<'a> {
         Ok(node)
     }
 
-    pub(crate) fn create_special(
-        &mut self, path: &[u8], access: FileAccess, kind: u32, live: impl FnOnce() -> u32,
-    ) -> Result<TmpNode, u32> {
-        let (parent, name) = self.parent_name(path)?;
-        self.create_special_at(parent, name, access, kind, live)
-    }
-
     pub(crate) fn create_special_at(
         &mut self, parent: TmpNode, name: &[u8], access: FileAccess, kind: u32, live: impl FnOnce() -> u32,
     ) -> Result<TmpNode, u32> {
@@ -320,22 +313,6 @@ impl<'a> TmpFs<'a> {
         self.inode_mut(old_parent).set_modified(now);
         self.inode_mut(new_parent).set_modified(now);
         Ok(())
-    }
-
-    pub(crate) fn entry_path_len(
-        &self, mut parent: TmpNode, name: &[u8], limit: usize,
-    ) -> Result<usize, u32> {
-        if !parent.is_directory() {
-            return Err(ENOTDIR);
-        }
-        Self::check_name(name)?;
-        let mut len = name.len();
-        while parent != TmpNode::ROOT {
-            let entry = self.directory_entry(parent)?;
-            len += entry.len + 1;
-            parent = entry.parent;
-        }
-        if len > limit { Err(ENAMETOOLONG) } else { Ok(len) }
     }
 
     fn check_move(&self, node: TmpNode, mut parent: TmpNode) -> Result<(), u32> {

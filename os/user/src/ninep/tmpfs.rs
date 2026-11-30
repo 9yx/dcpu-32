@@ -7,7 +7,6 @@ use super::{
 use crate::{
     credentials::{AccessSubject, FileAccess, EXECUTE, READ, WRITE},
     dirent::{DT_DIR, DT_LNK, DT_REG},
-    filesystem::TMP_RELATIVE_MAX,
     stat::{Stat, TimeUpdate, Timespec, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, S_ISGID},
     tmpfs::{TmpFs, TmpNode},
     EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTSUP, ENXIO, EOVERFLOW, EPERM,
@@ -78,7 +77,6 @@ impl<'a> TmpExport<'a> {
         let parent_access = self.directory(parent)?;
         self.subject.permits_entry_change(parent_access, None)?;
         let access = self.creation_access(parent_access, mode, false, gid)?;
-        self.fs.entry_path_len(parent, name, TMP_RELATIVE_MAX)?;
         self.fs.create_special_at(parent, name, access, kind, || Self::live(&self.references))
             .map(ExportNode)
     }

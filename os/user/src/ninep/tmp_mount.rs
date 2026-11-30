@@ -150,19 +150,6 @@ impl ArchiveMount<'_> {
         result
     }
 
-    fn resolve_parent<T>(
-        &mut self, path: &[u8], use_fid: impl FnOnce(&mut Self, Fid, &[u8]) -> Result<T, u32>,
-    ) -> Result<T, u32> {
-        let root = self.tmp_root()?.anchor;
-        let Some(split) = path.iter().rposition(|&byte| byte == b'/') else {
-            return use_fid(self, root, path);
-        };
-        let (parent, _) = self.walk_from(root, &path[..split])?;
-        let result = use_fid(self, parent, &path[split + 1..]);
-        let _ = self.client.clunk(parent);
-        result
-    }
-
     fn free_tmp_slot(&mut self, directory: bool) -> Option<TmpNode> {
         let fids = &self.tmp.as_ref()?.inodes;
         TmpMount::range(directory).find(|&index| fids[index].is_none()).map(TmpNode)
@@ -294,27 +281,25 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.publish(slot, parent, name, access, io)
     }
 
-    fn create_socket(
-        &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    fn create_socket_at(
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<u64, u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let parent = self.fids(parent)?.anchor;
         let slot = self.reserve_tmp(false, live)?;
-        self.resolve_parent(path, |mount, parent, name| {
-            let qid = mount.client.mknod_socket(parent, name, access.mode, access.gid)?;
-            mount.publish(slot, parent, name, access, None)?;
-            Ok(qid.path & !TMP_QID)
-        })
+        let qid = self.client.mknod_socket(parent, name, access.mode, access.gid)?;
+        self.publish(slot, parent, name, access, None)?;
+        Ok(qid.path & !TMP_QID)
     }
 
-    fn create_fifo(
-        &mut self, path: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+    fn create_fifo_at(
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let parent = self.fids(parent)?.anchor;
         let slot = self.reserve_tmp(false, live)?;
-        self.resolve_parent(path, |mount, parent, name| {
-            mount.client.mknod_fifo(parent, name, access.mode, access.gid)?;
-            mount.publish(slot, parent, name, access, None).map(|_| ())
-        })
+        self.client.mknod_fifo(parent, name, access.mode, access.gid)?;
+        self.publish(slot, parent, name, access, None).map(|_| ())
     }
 
     fn symlink_at(

@@ -1133,11 +1133,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 })
             }
             MKFIFOAT => {
-                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Entry)?;
-                self.fs.mkfifo(found, self.credentials, first, || {
-                    self.files.tmp_pins() | self.process_pins
-                })?;
-                Ok(0)
+                pathname::with_entry(self.fs, &base, subject, path, FinalLink::Entry, |fs, found| {
+                    fs.mkfifo(found, self.credentials, first, || self.files.tmp_pins() | self.process_pins).map(|()| 0)
+                })
             }
             UNLINKAT if first & !AT_REMOVEDIR == 0 => {
                 let remove_dir = first == AT_REMOVEDIR;
@@ -1462,12 +1460,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let address = self.socket_address(caller, size)?;
         let path = address.path().ok_or(EINVAL)?;
-        let found = pathname::lookup(
+        let inode = pathname::with_entry(
             self.fs, &self.cwd.relative(), self.credentials.effective(), path, FinalLink::Entry,
+            |fs, found| fs.bind_socket(found, self.credentials, || self.files.tmp_pins() | self.process_pins),
         )?;
-        let inode = self.fs.bind_socket(found, self.credentials, || {
-            self.files.tmp_pins() | self.process_pins
-        })?;
         self.files.socket(index).binding = Some((inode, address));
         Ok(())
     }
@@ -1485,11 +1481,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let index = self.descriptors.socket_index(fd)?;
         self.files.check_connect(index)?;
         let address = self.socket_address(caller, size)?;
-        let found = pathname::lookup(
+        let inode = pathname::with_entry(
             self.fs, &self.cwd.relative(), self.credentials.effective(),
             address.path().ok_or(EINVAL)?, FinalLink::Follow,
+            |fs, found| fs.connect_socket(found, self.credentials),
         )?;
-        let inode = self.fs.connect_socket(found, self.credentials)?;
         self.files.start_connect(index, inode, clock).map(|wait| wait.then_some(index))
     }
 
