@@ -9,6 +9,13 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+int atoi(const char *input);
+long atol(const char *input);
+long long atoll(const char *input);
+long strtol(const char *input, char **end, int base);
+long long strtoll(const char *input, char **end, int base);
+unsigned long strtoul(const char *input, char **end, int base);
+unsigned long long strtoull(const char *input, char **end, int base);
 char *getenv(const char *name);
 char *secure_getenv(const char *name);
 int setenv(const char *name, const char *value, int overwrite);

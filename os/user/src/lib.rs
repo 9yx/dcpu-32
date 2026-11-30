@@ -17,6 +17,8 @@ pub mod exfat;
 pub use exec::{execvp, execvp_iter};
 mod filesystem;
 pub mod format;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod integer;
 pub mod lock;
 mod record_locks;
 pub mod ninep;

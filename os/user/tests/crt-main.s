@@ -30,6 +30,7 @@ main:
     CALL realpath_abi
     CALL environment_abi
     CALL sysconf_abi
+    CALL integer_abi
     LA A, boot_handler
     CALL atexit
     BNE A, ZERO, fail
@@ -413,12 +414,102 @@ sysconf_abi:
     ADDI SP, SP, 32
     RET
 
+integer_abi:
+    ADDI SP, SP, -32
+    STW L, [SP+28]
+    CALL __dcpu_errno_location
+    STW A, [SP+20]
+    LI C, 17
+    STW C, [A]
+
+    LA A, integer_hex
+    ADDI B, SP, 16
+    SET C, ZERO
+    CALL strtol
+    LI C, -42
+    BNE A, C, fail
+    LDW A, [SP+16]
+    LA C, integer_hex
+    ADDI C, C, 7
+    BNE A, C, fail
+    LDW A, [SP+20]
+    LDW A, [A]
+    LI C, 17
+    BNE A, C, fail
+
+    LA A, integer_unsigned32
+    SET B, ZERO
+    LI C, 10
+    CALL strtoul
+    LI C, 1
+    BNE A, C, fail
+    LA A, integer_signed64
+    ADDI B, SP, 16
+    LI C, 10
+    CALL strtoll
+    BNE A, ZERO, fail
+    LI C, 0x80000000
+    BNE B, C, fail
+    LDW A, [SP+16]
+    LA C, integer_signed64
+    ADDI C, C, 20
+    BNE A, C, fail
+
+    LA A, integer_overflow
+    ADDI B, SP, 16
+    LI C, 10
+    CALL strtoull
+    LI C, -1
+    BNE A, C, fail
+    BNE B, C, fail
+    LDW A, [SP+16]
+    LA C, integer_overflow
+    ADDI C, C, 21
+    BNE A, C, fail
+    LDW A, [SP+20]
+    LDW A, [A]
+    LI C, 34 ; ERANGE
+    BNE A, C, fail
+
+    LA A, integer_hex
+    SET B, ZERO
+    LI C, 1
+    CALL strtol
+    BNE A, ZERO, fail
+    LDW A, [SP+20]
+    LDW A, [A]
+    LI C, 22 ; EINVAL
+    BNE A, C, fail
+
+    LA A, integer_small
+    CALL atoi
+    LI C, 18
+    BNE A, C, fail
+    LA A, integer_small
+    CALL atol
+    LI C, 18
+    BNE A, C, fail
+    LA A, integer_large_decimal
+    CALL atoll
+    BNE A, ZERO, fail
+    LI C, 1
+    BNE B, C, fail
+    LDW L, [SP+28]
+    ADDI SP, SP, 32
+    RET
+
 fail:
     ADDI SP, SP, -16
     LI A, 79
     CALL _Exit
 
 .section .rodata
+integer_hex: .asciz "  -0X2a!"
+integer_unsigned32: .asciz "-4294967295"
+integer_signed64: .asciz "-9223372036854775808!"
+integer_overflow: .asciz "-18446744073709551616!"
+integer_small: .asciz "  +18!"
+integer_large_decimal: .asciz "4294967296"
 env_key:       .asciz "K"
 env_value:     .asciz "a"
 catalog_path:  .asciz "/catalog"

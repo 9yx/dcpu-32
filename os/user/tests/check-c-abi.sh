@@ -39,6 +39,11 @@ trap 'rm -rf "$tmp"' EXIT
 #include <sys/times.h>
 #include <sys/resource.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
+_Static_assert(sizeof(long) == 4 && sizeof(long long) == 8, "integer conversion widths");
+_Static_assert(_Generic(&strtol, long (*)(const char *, char **, int): 1, default: 0), "strtol ABI");
+_Static_assert(_Generic(&strtoul, unsigned long (*)(const char *, char **, int): 1, default: 0), "strtoul ABI");
+_Static_assert(_Generic(&strtoll, long long (*)(const char *, char **, int): 1, default: 0), "strtoll ABI");
+_Static_assert(_Generic(&strtoull, unsigned long long (*)(const char *, char **, int): 1, default: 0), "strtoull ABI");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
 _Static_assert(sizeof(jmp_buf) == 44 && sizeof(sigjmp_buf) == 44, "jump ABI");
 void check_jump(sigjmp_buf state) {
@@ -259,8 +264,9 @@ int check_ownership(int fd, int dir, const char *path, uid_t uid, gid_t gid) {
            fchownat(dir, path, uid, gid, AT_SYMLINK_NOFOLLOW) == 0;
 }
 _Static_assert(S_ISUID == 04000 && S_ISGID == 02000, "set-ID mode ABI");
-_Static_assert(sizeof(struct termios) == 28 &&
-               __builtin_offsetof(struct termios, c_cc) == 16 && VQUIT == 8, "termios ABI");
+_Static_assert(sizeof(struct termios) == 32 &&
+               __builtin_offsetof(struct termios, c_cc) == 16 && VQUIT == 8 && VLNEXT == 12 &&
+               ECHOCTL == 1024, "termios ABI");
 _Static_assert(sizeof(struct winsize) == 4 &&
                __builtin_offsetof(struct winsize, ws_col) == 2 && SIGWINCH == 24,
                "terminal window ABI");
