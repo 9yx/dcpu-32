@@ -15,7 +15,7 @@ pub fn serve(tree: impl Tree) -> i32 {
 
 #[allow(dead_code)]
 pub fn serve_mounts(tree: impl Tree, capacity: usize) -> i32 {
-    run(Session::with_capacity(tree, IO_BUFFER_MAX as u32, capacity))
+    run(Session::with_capacity(tree, IO_BUFFER_MAX as u32, capacity).with_local_page_grants())
 }
 
 fn run<T: Tree>(mut session: Session<T>) -> i32 {

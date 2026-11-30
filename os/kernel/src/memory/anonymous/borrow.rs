@@ -40,10 +40,13 @@ impl Tables {
         let source_flags = protection(PROT_READ | if backing.max_write { PROT_WRITE } else { 0 })?;
         if backing.bytes != 0 {
             let window = range(backing.staging, rounded_length(backing.bytes)?)?;
+            let last = window.end - PAGE;
+            let partial = backing.bytes % PAGE != 0;
             for page in Self::pages(window) {
                 let pte = source.mapping(page);
                 let frame = pte & FRAME;
-                if pte & source_flags != source_flags || frames.shared_refs(frame) == 0
+                let required = source_flags | if partial && page == last { PROT_WRITE << 1 } else { 0 };
+                if pte & required != required || frames.shared_refs(frame) == 0
                     || frames.frame_lease(frame) != 0 || source.grant(page, frames).lease() != 0
                 {
                     return Err(EFAULT);
@@ -88,6 +91,18 @@ impl Tables {
             let offset = page - target.start;
             let entry = if offset < backing.bytes {
                 let frame = source.mapping(backing.staging + offset) & FRAME;
+                let initialized = (backing.bytes - offset).min(PAGE);
+                if initialized < PAGE {
+                    // The last page is shared, so the clear and publication
+                    // must run in the same non-preemptible kernel operation.
+                    unsafe {
+                        ptr::write_bytes(
+                            self.ram.word(frame).cast::<u8>().add(initialized as usize),
+                            0,
+                            (PAGE - initialized) as usize,
+                        )
+                    };
+                }
                 frames.retain_shared(frame);
                 frame | rights
             } else {

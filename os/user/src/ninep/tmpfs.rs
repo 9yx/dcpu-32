@@ -42,6 +42,10 @@ impl<'a> TmpExport<'a> {
         self
     }
 
+    pub(super) fn install_shared_ram(&mut self, ram: crate::SharedTmpRam) -> Result<(), u32> {
+        self.fs.install_shared_ram(ram)
+    }
+
     fn directory(&self, node: TmpNode) -> Result<FileAccess, u32> {
         if !node.is_directory() {
             return Err(ENOTDIR);
@@ -143,6 +147,10 @@ impl Tree for TmpExport<'_> {
 
     fn stat(&self, ExportNode(node): ExportNode) -> Stat {
         self.fs.stat(node)
+    }
+
+    fn shared_extent(&self, ExportNode(node): ExportNode) -> Result<crate::SharedExtent, u32> {
+        self.fs.shared_extent(node)
     }
 
     fn read_link(&mut self, ExportNode(node): ExportNode, output: &mut [u8]) -> Result<usize, u32> {

@@ -15,6 +15,7 @@ pub(super) type Publish = fn(u32, PreparedMapping, u32) -> Result<u32, u32>;
 pub(super) type MapShared = fn(
     u32, SharedMapping, &mut dyn FnMut(&mut [u8]) -> Result<(), u32>,
 ) -> Result<u32, u32>;
+pub(super) type BorrowShared = fn(u32, u32, SharedMapping, bool) -> Result<u32, u32>;
 
 impl<D: BlockDevice> Server<'_, D> {
     pub const fn with_mapping_publish(mut self, publish: Publish) -> Self {
@@ -24,6 +25,11 @@ impl<D: BlockDevice> Server<'_, D> {
 
     pub const fn with_shared_mapping(mut self, map: MapShared) -> Self {
         self.map_shared = map;
+        self
+    }
+
+    pub const fn with_borrow_shared(mut self, borrow: BorrowShared) -> Self {
+        self.borrow_shared = borrow;
         self
     }
 
@@ -86,28 +92,43 @@ impl<D: BlockDevice> Server<'_, D> {
         }
         let (index, stat) = self.mapping_file(slot, fd)?;
         let node = self.files.file_ref(index).node;
-        if !self.fs.immutable_file(node)? {
-            return Err(ENOTSUP);
-        }
-        if writable {
-            return Err(EACCES);
-        }
         let rounded = request.length.checked_add(PAGE_SIZE - 1).ok_or(ENOMEM)? & !(PAGE_SIZE - 1);
-        let bytes = (stat.st_size.max(0) as u64).saturating_sub(request.offset).min(u64::from(rounded)) as u32;
+        let borrowed = self.fs.shared_tmp_extent(node)?;
+        let size = if let Some((_, extent)) = borrowed {
+            u64::from(extent.bytes)
+        } else {
+            if !self.fs.immutable_file(node)? {
+                return Err(ENOTSUP);
+            }
+            if writable {
+                return Err(EACCES);
+            }
+            stat.st_size.max(0) as u64
+        };
+        let bytes = size.saturating_sub(request.offset).min(u64::from(rounded)) as u32;
         let (lease, fresh) = self.files.retain_shared_mapping(index, (stat.st_dev, stat.st_ino))?;
         let mapping = SharedMapping { request, lease, bytes, staging: 0 };
-        let result = (self.map_shared)(caller, mapping, &mut |mut output| {
-            let mut offset = request.offset;
-            while !output.is_empty() {
-                let count = self.fs.read(node, offset, output)?;
-                if count == 0 {
-                    return Err(EIO);
+        let result = if let Some((owner, extent)) = borrowed {
+            let staging = if bytes == 0 { 0 } else { extent.address + request.offset as u32 };
+            let mapping = SharedMapping {
+                request: SharedMapRequest { offset: 0, ..request }, staging, ..mapping
+            };
+            let max_write = self.files.file_ref(index).can_write();
+            (self.borrow_shared)(caller, owner, mapping, max_write)
+        } else {
+            (self.map_shared)(caller, mapping, &mut |mut output| {
+                let mut offset = request.offset;
+                while !output.is_empty() {
+                    let count = self.fs.read(node, offset, output)?;
+                    if count == 0 {
+                        return Err(EIO);
+                    }
+                    output = output.get_mut(count..).ok_or(EIO)?;
+                    offset += count as u64;
                 }
-                output = output.get_mut(count..).ok_or(EIO)?;
-                offset += count as u64;
-            }
-            Ok(())
-        });
+                Ok(())
+            })
+        };
         if result.is_err() && fresh {
             self.files.release_mapping(lease);
         }

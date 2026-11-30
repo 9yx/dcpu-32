@@ -7,11 +7,14 @@ use crate::{
     stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
+mod ram;
+use ram::Ram;
+pub use ram::{SharedExtent, SharedTmpRam};
 
 pub(crate) const FILES: usize = 16;
 pub(crate) const NODES: usize = FILES + 16;
 const _: () = assert!(NODES <= u32::BITS as usize);
-const FILE_BYTES: usize = 64 * 1024;
+pub(crate) const FILE_BYTES: usize = 64 * 1024;
 pub const TMPFS_BYTES: usize = FILES * FILE_BYTES;
 const ENTRIES: usize = 32;
 pub(crate) const NAME_BYTES: usize = 255;
@@ -91,7 +94,7 @@ pub(crate) struct TmpFs<'a> {
     root: Inode,
     entries: [Entry; ENTRIES],
     next_inode: u64,
-    ram: &'a mut [u8],
+    ram: Ram<'a>,
     clock: fn() -> Result<Timespec, u32>,
 }
 
@@ -99,8 +102,23 @@ impl<'a> TmpFs<'a> {
     pub(crate) const fn new(ram: &'a mut [u8]) -> Self {
         Self {
             nodes: [Inode::EMPTY; NODES], root: Inode::ROOT, entries: [Entry::EMPTY; ENTRIES],
-            next_inode: 2, ram, clock: || Ok(Timespec::new(0, 0)),
+            next_inode: 2, ram: Ram::Private(ram), clock: || Ok(Timespec::new(0, 0)),
         }
+    }
+
+    pub(crate) fn install_shared_ram(&mut self, ram: SharedTmpRam) -> Result<(), u32> {
+        if self.ram.len() != 0 {
+            return Err(crate::EBUSY);
+        }
+        self.ram = Ram::Shared(ram);
+        Ok(())
+    }
+
+    pub(crate) fn shared_extent(&self, node: TmpNode) -> Result<SharedExtent, u32> {
+        if node.is_directory() || self.inode(node).access.mode & S_IFMT != S_IFREG {
+            return Err(crate::ENODEV);
+        }
+        self.ram.extent(node.0 * FILE_BYTES, self.inode(node).size)
     }
 
     pub(crate) fn find(&self, path: &[u8]) -> Result<TmpNode, u32> {
@@ -240,7 +258,7 @@ impl<'a> TmpFs<'a> {
         }
         let node = self.create_at(parent, name, access, false, live)?;
         let start = node.0 * FILE_BYTES;
-        self.ram[start..start + target.len()].copy_from_slice(target);
+        self.ram.write(start, target);
         let inode = &mut self.nodes[node.0];
         inode.size = target.len();
         inode.access.mode = S_IFLNK | 0o777;
@@ -437,7 +455,7 @@ impl<'a> TmpFs<'a> {
         let length = length as usize;
         let file = &mut self.nodes[node.0];
         let base = node.0 * FILE_BYTES;
-        self.ram[base + file.size.min(length)..base + length].fill(0);
+        self.ram.zero(base + file.size.min(length), base + file.size.max(length));
         file.size = length;
         file.access.mode &= !SET_ID;
         file.set_modified(now);
@@ -453,7 +471,7 @@ impl<'a> TmpFs<'a> {
         let start = offset.min(end as u64) as usize;
         let count = output.len().min(end - start);
         let base = node.0 * FILE_BYTES;
-        output[..count].copy_from_slice(&self.ram[base + start..base + start + count]);
+        self.ram.read(base + start, &mut output[..count]);
         Ok(count)
     }
 
@@ -473,8 +491,8 @@ impl<'a> TmpFs<'a> {
         let count = bytes.len().min(FILE_BYTES - start);
         let end = start + count;
         let base = node.0 * FILE_BYTES;
-        self.ram[base + file.size.min(start)..base + start].fill(0);
-        self.ram[base + start..base + end].copy_from_slice(&bytes[..count]);
+        self.ram.zero(base + file.size.min(start), base + start);
+        self.ram.write(base + start, &bytes[..count]);
         file.size = file.size.max(end);
         file.access.mode &= !SET_ID;
         file.set_modified(now);

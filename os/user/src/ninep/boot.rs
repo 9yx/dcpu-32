@@ -42,6 +42,11 @@ impl<'a, A: Tree> BootTrees<'a, A> {
         self.tmp = self.tmp.with_clock(clock);
         self
     }
+
+    pub fn with_shared_tmpfs(mut self, ram: crate::SharedTmpRam) -> Result<Self, u32> {
+        self.tmp.install_shared_ram(ram)?;
+        Ok(self)
+    }
 }
 
 macro_rules! visit {
@@ -86,6 +91,10 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
 
     fn stat_fs(&mut self, node: Self::Node) -> Result<StatFs, u32> {
         visit!(self, node, stat_fs)
+    }
+
+    fn shared_extent(&self, node: Self::Node) -> Result<crate::SharedExtent, u32> {
+        visit!(self, node, shared_extent)
     }
 
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {

@@ -1,4 +1,4 @@
-"""Exercise anonymous and private file mappings in both profiles and cache modes."""
+"""Exercise anonymous, private and shared file mappings in both profiles and cache modes."""
 import io
 from pathlib import Path
 import subprocess
@@ -32,4 +32,4 @@ with tempfile.TemporaryDirectory() as temporary:
             assert result.returncode == 0, result
             assert result.stdout == b"vm ok\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("anonymous, private file and shared archive mappings passed in each profile and cache mode")
+print("anonymous, private file, shared archive and shared tmpfs mappings passed in each profile and cache mode")

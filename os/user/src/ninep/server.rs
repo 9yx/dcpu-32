@@ -8,7 +8,7 @@ use super::{
     },
 };
 use crate::stat::{Stat, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK};
-use crate::{AT_REMOVEDIR, EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, EROFS, O_APPEND};
+use crate::{SharedExtent, AT_REMOVEDIR, EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, EROFS, O_APPEND};
 
 const DEFAULT_FIDS: usize = 16;
 const MAX_FIDS: usize = 96;
@@ -36,6 +36,9 @@ pub trait Tree {
         Ok(self.stat(node))
     }
     fn stat_fs(&mut self, _node: Self::Node) -> Result<StatFs, u32> {
+        Err(ENOSYS)
+    }
+    fn shared_extent(&self, _node: Self::Node) -> Result<SharedExtent, u32> {
         Err(ENOSYS)
     }
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32>;
@@ -132,6 +135,7 @@ pub struct Session<T: Tree> {
     msize: Option<usize>,
     fids: [Option<Fid<T::Node>>; MAX_FIDS],
     capacity: usize,
+    local_page_grants: bool,
 }
 
 impl<T: Tree> Session<T> {
@@ -147,7 +151,14 @@ impl<T: Tree> Session<T> {
             msize: None,
             fids: [None; MAX_FIDS],
             capacity,
+            local_page_grants: false,
         }
+    }
+
+    /// Enable only on the kernel-authenticated boot filesystem endpoint.
+    pub const fn with_local_page_grants(mut self) -> Self {
+        self.local_page_grants = true;
+        self
     }
 
     pub fn handle(&mut self, input: &[u8], output: &mut [u8]) -> Result<usize, HandleError> {
@@ -408,6 +419,21 @@ impl<T: Tree> Session<T> {
                     None => self.tree.stat(entry.node),
                 };
                 attributes::encode(payload, mask, self.tree.qid(entry.node), stat).ok_or(EOVERFLOW)?
+            }
+            wire::TGETPAGES if self.local_page_grants => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let entry = self.entry(fid)?;
+                let (flags, _) = entry.opened.ok_or(EBADF)?;
+                if flags & wire::ACCESS_MODE == wire::OPEN_WRITE_ONLY {
+                    return Err(EBADF);
+                }
+                let extent = self.tree.shared_extent(entry.node)?;
+                let mut out = Writer::new(payload);
+                out.u32(extent.address).and_then(|_| out.u32(extent.bytes)).ok_or(EOVERFLOW)?;
+                out.len()
             }
             wire::TREADLINK => {
                 let fid = body.u32().ok_or(EINVAL)?;

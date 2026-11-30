@@ -57,7 +57,7 @@ pub mod spawn;
 mod terminal;
 pub mod termios;
 mod tmpfs;
-pub use tmpfs::TMPFS_BYTES;
+pub use tmpfs::{SharedExtent, SharedTmpRam, TMPFS_BYTES};
 pub use protocol::Message;
 pub const E2BIG: u32 = 7;
 pub const ENOEXEC: u32 = 8;

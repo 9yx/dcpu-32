@@ -67,18 +67,17 @@ fn prepare_exec(caller: u32, image: &[u8], args: &[u8]) -> Result<(), u32> {
 pub const fn service<'a, D: BlockDevice>(
     disk: D,
     scratch: &'a mut [u8],
-    tmpfs: &'a mut [u8],
 ) -> Server<'a, D> {
     Server::with_process_ops(disk, fork_caller, prepare_exec, scratch)
         .with_buffer_copy(copy_to_caller)
         .with_input_copy(copy_from_caller)
         .with_mapping_publish(dcpu32_user::vm::publish_caller)
         .with_shared_mapping(dcpu32_user::vm::map_shared_caller)
+        .with_borrow_shared(dcpu32_user::vm::borrow_shared_caller)
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_session(terminal_session)
         .with_terminal_signal(terminal_signal)
         .with_terminal_access(terminal_access, terminal_readiness)
-        .with_tmpfs(tmpfs)
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
         .with_poll_clock(monotonic_micros)
 }

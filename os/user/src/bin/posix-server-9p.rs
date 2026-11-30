@@ -16,7 +16,6 @@ static mut ARCHIVE: ArchiveMount<'static> = ArchiveMount::new(
 static mut SERVER: Server<'static> = posix::service(
     NoDisk,
     unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) },
-    &mut [],
 )
 .with_archive(unsafe { &mut *core::ptr::addr_of_mut!(ARCHIVE) });
 

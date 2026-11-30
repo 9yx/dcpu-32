@@ -10,7 +10,7 @@ use crate::{
     pipe::{End, FifoId},
     stat::{Stat, TimeUpdate, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     terminal::TerminalDevice,
-    tmpfs::{TmpFs, TmpNode},
+    tmpfs::{SharedExtent, TmpFs, TmpNode},
     EACCES, EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT,
     ENOTDIR, ENXIO, EOVERFLOW, EPERM, EROFS, EXDEV,
     O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_SEARCH,
@@ -236,6 +236,10 @@ pub trait ArchivePort {
 /// The POSIX namespace owns permissions and open offsets. This port owns
 /// inode identity, directory mutations, and file bytes.
 pub trait TemporaryPort {
+    fn shared_extent(&mut self, _node: TmpNode) -> Result<SharedExtent, u32> {
+        Err(crate::ENOTSUP)
+    }
+
     fn begin_request(&mut self) {}
     fn find(&mut self, path: &[u8]) -> Result<TmpNode, u32>;
     fn walk_child(&mut self, parent: TmpNode, name: &[u8]) -> Result<TmpNode, u32>;
@@ -272,6 +276,10 @@ pub trait TemporaryPort {
 }
 
 impl TemporaryPort for TmpFs<'_> {
+    fn shared_extent(&mut self, node: TmpNode) -> Result<SharedExtent, u32> {
+        TmpFs::shared_extent(self, node)
+    }
+
     fn find(&mut self, path: &[u8]) -> Result<TmpNode, u32> { TmpFs::find(self, path) }
 
     fn walk_child(&mut self, parent: TmpNode, name: &[u8]) -> Result<TmpNode, u32> {
@@ -474,6 +482,18 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) const fn set_tmpfs(&mut self, ram: &'a mut [u8]) {
         self.tmp = TmpFs::new(ram);
+    }
+
+    pub(crate) fn install_shared_tmpfs(&mut self, ram: crate::SharedTmpRam) -> Result<(), u32> {
+        self.tmp.install_shared_ram(ram)
+    }
+
+    pub(crate) fn shared_tmp_extent(&mut self, node: Node) -> Result<Option<(u32, SharedExtent)>, u32> {
+        let Node::Tmp(node) = node else { return Ok(None); };
+        if let Some(remote) = self.remote.as_deref_mut().and_then(ArchivePort::temporary) {
+            return Ok(Some((dcpu32_os_abi::ARCHIVE_PID, remote.shared_extent(node)?)));
+        }
+        Ok(Some((dcpu32_os_abi::SERVER_PID, self.tmp.shared_extent(node)?)))
     }
 
     pub(crate) const fn set_clock(&mut self, clock: fn() -> Result<crate::stat::Timespec, u32>) {

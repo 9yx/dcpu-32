@@ -105,6 +105,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     publish_mapping: file_mapping::Publish,
     map_shared: file_mapping::MapShared,
+    borrow_shared: file_mapping::BorrowShared,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
@@ -147,6 +148,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             exec_caller,
             publish_mapping: |_, _, _| Err(ENOSYS),
             map_shared: |_, _, _| Err(ENOSYS),
+            borrow_shared: |_, _, _, _| Err(ENOSYS),
             copy_caller: |_, _| Err(ENOSYS),
             copy_input: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
@@ -208,6 +210,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     pub const fn with_tmpfs(mut self, ram: &'a mut [u8]) -> Self {
         self.fs.set_tmpfs(ram);
         self
+    }
+
+    pub fn install_shared_tmpfs(&mut self, ram: crate::SharedTmpRam) -> Result<(), u32> {
+        self.fs.install_shared_tmpfs(ram)
     }
 
     pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {

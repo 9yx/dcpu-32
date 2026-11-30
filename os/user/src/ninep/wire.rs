@@ -36,6 +36,8 @@ pub(super) const TWALK: u8 = 110;
 pub(super) const TREAD: u8 = 116;
 pub(super) const TWRITE: u8 = 118;
 pub(super) const TCLUNK: u8 = 120;
+/// DCPU-32 local IPC extension for a file backed by shared service RAM.
+pub(super) const TGETPAGES: u8 = 210;
 pub(super) const RLERROR: u8 = 7;
 /// Minimum negotiated frame size, including the full Rlopen/Rlcreate reply.
 pub const MIN_MSIZE: usize = 24;

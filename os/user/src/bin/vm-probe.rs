@@ -7,7 +7,7 @@ use dcpu32_guest::{Args, StartBlock};
 use dcpu32_os_abi::vm::START;
 use dcpu32_user::resource::{getrlimit, setrlimit, Rlimit, RLIMIT_AS, RLIM_INFINITY};
 use dcpu32_user::{
-    execve, exit, fork, pipe, read, waitpid, write, EACCES, EINVAL, ENOMEM, EOPNOTSUPP,
+    execve, exit, fork, pipe, read, waitpid, write, EACCES, EINVAL, ENOMEM,
     signal::{
         raise, sigaction, sigaltstack, SigAction, SigInfo, SignalStack, UContext, MINSIGSTKSZ,
         SA_ONSTACK, SEGV_MAPERR, SIGSEGV, SIGSTKSZ, SIGUSR1, SIGUSR2, SS_ONSTACK,
@@ -180,6 +180,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     unsafe { mappings() };
     unsafe { shared_mappings() };
     unsafe { file_mappings() };
+    unsafe { shared_tmp_file() };
     unsafe { mapping_file_lifetime() };
     unsafe { check_address_limit() };
     fill_timer_slots();
@@ -433,6 +434,62 @@ unsafe fn file_mappings() {
 const MAPPING_SPARE: &[u8] = b"/tmp/vm-spare";
 const MAPPING_CREATE: u32 = dcpu32_user::O_CREAT | dcpu32_user::O_EXCL | dcpu32_user::O_RDWR;
 
+unsafe fn shared_tmp_file() {
+    use dcpu32_user::{close, fstat, ftruncate, open, open_mode, pread, pwrite, unlink, O_RDONLY};
+    use dcpu32_user::signal::SIGBUS;
+
+    let path = b"/tmp/vm-shared";
+    let fd = open_mode(path, MAPPING_CREATE, 0o600).unwrap();
+    assert_eq!(pwrite(fd, b"ABCDEFG", PAGE as i64 + 1), Ok(7));
+    let readonly_fd = open(path, O_RDONLY).unwrap();
+    let mapped = mmap(ptr::null_mut(), 3 * PAGE, PROT_READ, MAP_SHARED, fd, 0).unwrap();
+    let readonly = mmap(ptr::null_mut(), 2 * PAGE, PROT_READ, MAP_SHARED, readonly_fd, PAGE as i64).unwrap();
+    close(readonly_fd).unwrap();
+    let second = mapped.add(PAGE);
+    assert_eq!(mapped.read_volatile(), 0);
+    assert_eq!(readonly.add(1).read_volatile(), b'A');
+    assert_eq!(mprotect(readonly, PAGE, RW), Err(EACCES));
+    assert_eq!(mprotect(readonly.add(PAGE), PAGE, RW), Err(EACCES));
+    mprotect(second, PAGE, RW).unwrap();
+
+    second.add(2).write_volatile(b'Z');
+    let mut buffer = [0; 7];
+    assert_eq!(pread(fd, &mut buffer, PAGE as i64 + 1), Ok(7));
+    assert_eq!(&buffer, b"AZCDEFG");
+    assert_eq!(pwrite(fd, b"xyz12", PAGE as i64 + 2), Ok(5));
+    assert_eq!(readonly.add(1).read_volatile(), b'A');
+    assert_eq!(readonly.add(2).read_volatile(), b'x');
+    assert_eq!(readonly.add(6).read_volatile(), b'2');
+    assert_eq!(readonly.add(7).read_volatile(), b'G');
+
+    second.add(8).write_volatile(b'!');
+    assert_eq!(fstat(fd).unwrap().st_size, PAGE as i64 + 8);
+    assert_eq!(pread(fd, &mut buffer, PAGE as i64 + 8), Ok(0));
+    let last = mmap(ptr::null_mut(), PAGE, PROT_READ, MAP_SHARED, fd, PAGE as i64).unwrap();
+    assert_eq!(last.add(7).read_volatile(), b'G');
+    assert_eq!(last.add(8).read_volatile(), 0);
+    munmap(last, PAGE).unwrap();
+    second.add(8).write_volatile(b'!');
+    ftruncate(fd, PAGE as i64 + 9).unwrap();
+    assert_eq!(pread(fd, &mut buffer[..1], PAGE as i64 + 8), Ok(1));
+    assert_eq!(buffer[0], 0);
+    ftruncate(fd, PAGE as i64 + 8).unwrap();
+    close(fd).unwrap();
+    unlink(path).unwrap();
+
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(mprotect(readonly, PAGE, RW), Err(EACCES));
+        second.add(1).write_volatile(b'Y');
+        mapped.add(2 * PAGE).read_volatile();
+        exit(99);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, SIGBUS)));
+    assert_eq!(readonly.add(1).read_volatile(), b'Y');
+    munmap(readonly, 2 * PAGE).unwrap();
+    munmap(mapped, 3 * PAGE).unwrap();
+}
+
 fn assert_tmp_slot_available() {
     let fd = dcpu32_user::open_mode(MAPPING_SPARE, MAPPING_CREATE, 0o600).unwrap();
     dcpu32_user::close(fd).unwrap();
@@ -448,11 +505,10 @@ unsafe fn mapping_file_lifetime() {
         close(open_mode(&name, MAPPING_CREATE, 0o600).unwrap()).unwrap();
     }
     let path = b"/tmp/vm-deleted";
-    for exec in [false, true] {
+    for (visibility, exec) in [(MAP_PRIVATE, false), (MAP_PRIVATE, true), (MAP_SHARED, true)] {
         let fd = open_mode(path, MAPPING_CREATE, 0o600).unwrap();
         assert_eq!(write(fd, b"P"), Ok(1));
-        assert_eq!(mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, fd, 0), Err(EOPNOTSUPP));
-        let mapped = mmap(ptr::null_mut(), 2 * PAGE, RW, MAP_PRIVATE, fd, 0).unwrap();
+        let mapped = mmap(ptr::null_mut(), 2 * PAGE, RW, visibility, fd, 0).unwrap();
         assert_eq!(mapped.read_volatile(), b'P');
         close(fd).unwrap();
         unlink(path).unwrap();

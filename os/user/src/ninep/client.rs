@@ -179,6 +179,16 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         StatFs::decode(reply).ok_or(EPROTO)
     }
 
+    pub(super) fn shared_extent(&mut self, file: Opened) -> Result<crate::SharedExtent, u32> {
+        let mut reply = self.request(wire::TGETPAGES, |out| out.u32(file.fid.0))?;
+        let address = reply.u32().ok_or(EPROTO)?;
+        let bytes = reply.u32().ok_or(EPROTO)?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok(crate::SharedExtent { address, bytes })
+    }
+
     pub fn read_link(&mut self, fid: Fid, output: &mut [u8]) -> Result<usize, u32> {
         let mut reply = self.request(wire::TREADLINK, |out| out.u32(fid.0))?;
         let target = reply.string().ok_or(EPROTO)?;

@@ -4,7 +4,7 @@ use super::{Create, DirectoryEntry, Qid, Session, Tree};
 use crate::{
     ninep::{Client, Walk},
     stat::{Stat, S_IFCHR, S_IFDIR, S_IFREG},
-    EINVAL, EIO, ENOENT, ENOSPC, EOPNOTSUPP, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY,
+    SharedExtent, EBADF, EINVAL, EIO, ENOENT, ENOSPC, EOPNOTSUPP, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY,
 };
 
 // 9P2000.L wire bits, independent of the guest's fcntl constants.
@@ -57,6 +57,11 @@ impl Tree for TestTree {
         Stat::device(0, self.qid(node).path, mode | 0o700)
     }
 
+    fn shared_extent(&self, node: Node) -> Result<SharedExtent, u32> {
+        assert!(matches!(node, Node::File));
+        Ok(SharedExtent { address: 0x4000_0000, bytes: 42 })
+    }
+
     fn read_link(&mut self, _: Node, _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
     fn read(&mut self, _: Node, _: u64, _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
 
@@ -90,6 +95,35 @@ impl Tree for TestTree {
     fn sync(&mut self, _: Node, data_only: bool) -> Result<(), u32> {
         self.effects.push(Effect::Sync(data_only));
         if data_only { Ok(()) } else { Err(EIO) }
+    }
+}
+
+#[test]
+fn page_extent_requires_an_open_readable_fid_and_local_session() {
+    for local in [false, true] {
+        let session = Session::new(TestTree { effects: std::vec::Vec::new() }, 256);
+        let mut session = if local { session.with_local_page_grants() } else { session };
+        let mut frame = [0; 256];
+        let mut response = [0; 256];
+        let mut client = Client::new(&mut frame, |buffer, input_len| {
+            let len = session.handle(&buffer[..input_len], &mut response).unwrap();
+            buffer[..len].copy_from_slice(&response[..len]);
+            Ok(len)
+        });
+        client.negotiate().unwrap();
+        let (root, _) = client.attach(0, b"root", b"").unwrap();
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };
+        let readable = client.open(fid, O_RDONLY).unwrap();
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };
+        let write_only = client.open(fid, O_WRONLY).unwrap();
+        if local {
+            assert_eq!(client.shared_extent(readable), Ok(SharedExtent { address: 0x4000_0000, bytes: 42 }));
+            assert_eq!(client.shared_extent(write_only), Err(EBADF));
+            client.clunk(readable.fid).unwrap();
+            assert_eq!(client.shared_extent(readable), Err(EBADF));
+        } else {
+            assert_eq!(client.shared_extent(readable), Err(super::ENOSYS));
+        }
     }
 }
 

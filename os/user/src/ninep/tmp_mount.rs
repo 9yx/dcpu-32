@@ -231,6 +231,23 @@ impl ArchiveMount<'_> {
 }
 
 impl TemporaryPort for ArchiveMount<'_> {
+    fn shared_extent(&mut self, node: TmpNode) -> Result<crate::SharedExtent, u32> {
+        let file = self.io(node)?;
+        let result = self.client.shared_extent(file);
+        let extent = match result {
+            Err(38) => return Err(crate::ENOTSUP),
+            other => other?,
+        };
+        use dcpu32_os_abi::vm::{END, PAGE_SIZE, START};
+        let slot_bytes = crate::tmpfs::FILE_BYTES as u32;
+        if extent.address % PAGE_SIZE != 0 || extent.address < START
+            || extent.address > END - slot_bytes || extent.bytes > slot_bytes
+        {
+            return Err(EPROTO);
+        }
+        Ok(extent)
+    }
+
     fn begin_request(&mut self) {
         if let Some(tmp) = self.tmp.as_mut() {
             tmp.attributes.clear();

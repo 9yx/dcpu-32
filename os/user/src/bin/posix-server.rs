@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_os_abi::EXEC_IMAGE_MAX;
-use dcpu32_user::{server::Server, TMPFS_BYTES};
+use dcpu32_user::{server::Server, SharedTmpRam};
 
 #[path = "platform/disk.rs"]
 mod disk;
@@ -10,15 +10,17 @@ mod disk;
 mod posix;
 
 static mut SCRATCH: [u8; EXEC_IMAGE_MAX] = [0; EXEC_IMAGE_MAX];
-static mut TMPFS: [u8; TMPFS_BYTES] = [0; TMPFS_BYTES];
 static mut SERVER: Server<'static, disk::PioDisk> = posix::service(
     disk::PioDisk,
     unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) },
-    unsafe { &mut *core::ptr::addr_of_mut!(TMPFS) },
 );
 
 dcpu32_user::entry!(run);
 
 fn run() -> i32 {
-    posix::run(unsafe { &mut *core::ptr::addr_of_mut!(SERVER) }, false)
+    let server = unsafe { &mut *core::ptr::addr_of_mut!(SERVER) };
+    if let Err(error) = SharedTmpRam::allocate().and_then(|ram| server.install_shared_tmpfs(ram)) {
+        return error as i32;
+    }
+    posix::run(server, false)
 }
