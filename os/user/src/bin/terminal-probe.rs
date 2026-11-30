@@ -5,8 +5,8 @@ use dcpu32_user::signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1};
 use dcpu32_user::poll::{poll, PollFd, POLLIN, POLLOUT};
 use dcpu32_user::{
     chdir, close, dirent::{DirEntry, DT_CHR}, dup, dup2, exit, fcntl, fstat, fork, isatty, open,
-    openat, pipe, read, read_dir, stat, tcgetattr, tcgetsid, tcgetwinsize, waitpid, write, writev,
-    EAGAIN, EBADF, EINTR, F_SETFL, O_CREAT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR,
+    openat, pipe, read, read_dir, seteuid, stat, tcgetattr, tcgetsid, tcgetwinsize, waitpid, write, writev,
+    EACCES, EAGAIN, EBADF, EINTR, F_SETFL, O_CREAT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR,
     O_WRONLY, WNOHANG,
 };
 
@@ -36,7 +36,10 @@ fn run() -> i32 {
     if read(tty, &mut bytes) != Ok(2) || &bytes != b"z\n" {
         return 5;
     }
-    assert_eq!(writev(tty, &[b"terminal ", b"ok\n"]), Ok(12));
+    let console = system_console();
+    assert_eq!(writev(tty, &[b"terminal", b" "]), Ok(9));
+    assert_eq!(write(console, b"ok\n"), Ok(3));
+    close(console).unwrap();
     interrupted_reader(tty, 0);
     interrupted_reader(tty, SA_RESTART);
     let mut descriptors = [PollFd::new(tty, POLLIN | POLLOUT)];
@@ -46,6 +49,23 @@ fn run() -> i32 {
     assert_eq!(read(tty, &mut bytes), Err(EAGAIN));
     close(tty).unwrap();
     0
+}
+
+fn system_console() -> i32 {
+    let path = b"/dev/console";
+    let metadata = stat(path).unwrap();
+    assert_eq!(metadata.st_mode, dcpu32_user::stat::S_IFCHR | 0o200);
+    assert_eq!(metadata.st_uid, 0);
+    assert_ne!(metadata.st_rdev, fstat(1).unwrap().st_rdev);
+    assert_eq!(open(path, O_RDONLY), Err(EACCES));
+    assert_eq!(open(path, O_RDWR), Err(EACCES));
+    seteuid(1000).unwrap();
+    assert_eq!(open(path, O_WRONLY), Err(EACCES));
+    seteuid(0).unwrap();
+    let fd = open(path, O_WRONLY).unwrap();
+    assert_eq!(isatty(fd), Ok(true));
+    assert_eq!(read(fd, &mut [0]), Err(EBADF));
+    fd
 }
 
 fn controlling_terminal() -> i32 {
@@ -79,11 +99,14 @@ fn null_device() {
     assert_eq!(metadata.st_mode, dcpu32_user::stat::S_IFCHR | 0o666);
     let dir = open(b"/dev", O_RDONLY | O_DIRECTORY).unwrap();
     let mut entries = [DirEntry::EMPTY; 4];
-    loop {
+    let mut found_null = false;
+    let mut found_console = false;
+    while !found_null || !found_console {
         let count = read_dir(dir, &mut entries, 0).unwrap();
-        assert!(count != 0, "/dev/null is missing from the directory");
-        if entries[..count].iter().any(|entry| entry.name() == b"null" && entry.d_type == DT_CHR) {
-            break;
+        assert!(count != 0, "standard character device missing from /dev");
+        for entry in &entries[..count] {
+            found_null |= entry.d_type == DT_CHR && entry.name() == b"null";
+            found_console |= entry.d_type == DT_CHR && entry.name() == b"console";
         }
     }
     let null = openat(dir, b"null", O_RDWR, 0).unwrap();

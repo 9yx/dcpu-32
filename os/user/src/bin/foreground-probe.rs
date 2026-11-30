@@ -11,7 +11,8 @@ use dcpu32_user::time::Timespec;
 use dcpu32_user::{
     close, dup, exit, fork, getpgrp, getsid, isatty, open, openat, pipe, read, setpgid, setsid, tcdrain,
     tcflush, tcgetattr, tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize,
-    waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EIO, ENOTTY, ENXIO, EPERM, O_RDWR, WUNTRACED,
+    waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EIO, ENOTTY, ENXIO, EPERM,
+    O_RDWR, O_WRONLY, WUNTRACED,
 };
 
 dcpu32_user::entry!(run);
@@ -49,6 +50,9 @@ fn run() -> i32 {
         let session = setsid().unwrap();
         assert_eq!(open(b"/dev/tty", O_RDWR), Err(ENXIO));
         assert_eq!(openat(AT_FDCWD, b"/dev/tty", O_RDWR, 0), Err(ENXIO));
+        let console = open(b"/dev/console", O_WRONLY).unwrap();
+        assert_eq!(tcgetsid(console), Err(ENOTTY));
+        close(console).unwrap();
         assert_eq!(tcgetsid(tty), Err(ENOTTY));
         assert_eq!(isatty(tty), Ok(true));
         close(tty).unwrap();

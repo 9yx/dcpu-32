@@ -1049,7 +1049,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn node_pathconf(&mut self, node: Node, path: Option<&[u8]>, name: i32) -> Result<u32, u32> {
         let object = if node.is_directory() {
             PathObject::Directory
-        } else if node.is_controlling_terminal() {
+        } else if node.terminal_device().is_some() {
             PathObject::Terminal
         } else if self.fs.stat(node)?.st_mode & S_IFMT == S_IFIFO {
             PathObject::Fifo

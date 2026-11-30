@@ -47,4 +47,4 @@ with tempfile.TemporaryDirectory() as tmp:
         for flags in ([], ["--no-cache"]):
             output = run("run", events, archive, *flags, check=False)
             assert output.returncode == 0 and output.stdout == waiting_output + b"\nconsole: stopped\n", output
-print("/dev/null, /dev/tty, canonical editing, EOF, EINTR and SA_RESTART passed")
+print("/dev/null, /dev/tty, /dev/console, canonical editing, EOF, EINTR and SA_RESTART passed")

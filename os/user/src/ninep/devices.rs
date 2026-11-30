@@ -2,8 +2,8 @@
 
 use super::{DirectoryEntry, Qid, Tree};
 use crate::{
-    dirent::DT_CHR, stat::{Stat, S_IFCHR, S_IFDIR}, terminal::TTY_RDEV,
-    EINVAL, EISDIR, ENOENT, ENOTDIR, ENXIO, EPERM,
+    dirent::DT_CHR, stat::{Stat, S_IFCHR, S_IFDIR}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
+    EACCES, EINVAL, EISDIR, ENOENT, ENOTDIR, ENXIO, EPERM,
     O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY,
 };
 
@@ -12,14 +12,34 @@ pub enum DeviceNode {
     Root,
     Null,
     Tty,
+    Console,
 }
 
 impl DeviceNode {
+    pub(super) const CHILDREN: [Self; 3] = [Self::Null, Self::Tty, Self::Console];
+
+    pub(super) const fn terminal(device: TerminalDevice) -> Self {
+        match device {
+            TerminalDevice::Controlling => Self::Tty,
+            TerminalDevice::SystemConsole => Self::Console,
+        }
+    }
+
+    pub(super) fn name(self) -> &'static [u8] {
+        match self {
+            Self::Root => b"",
+            Self::Null => b"null",
+            Self::Tty => b"tty",
+            Self::Console => b"console",
+        }
+    }
+
     pub(super) fn qid(self) -> Qid {
         let (kind, path) = match self {
             Self::Root => (0x80, 1),
             Self::Null => (0, 7),
             Self::Tty => (0, 8),
+            Self::Console => (0, 9),
         };
         Qid { kind, version: 0, path }
     }
@@ -28,11 +48,14 @@ impl DeviceNode {
         let mode = match self {
             Self::Root => S_IFDIR | 0o755,
             Self::Null | Self::Tty => S_IFCHR | 0o666,
+            Self::Console => S_IFCHR | 0o200,
         };
         let mut stat = Stat::device(0, self.qid().path, mode);
-        if self == Self::Tty {
-            stat.st_rdev = TTY_RDEV;
-        }
+        stat.st_rdev = match self {
+            Self::Tty => TTY_RDEV,
+            Self::Console => CONSOLE_RDEV,
+            _ => 0,
+        };
         stat
     }
 
@@ -41,6 +64,7 @@ impl DeviceNode {
             Self::Root if flags == O_RDONLY || flags == O_DIRECTORY => Ok(()),
             Self::Root => Err(EISDIR),
             _ if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
+            Self::Console if flags & O_ACCMODE != O_WRONLY => Err(EACCES),
             _ if matches!(flags & O_ACCMODE, O_RDONLY | O_WRONLY | O_RDWR) => Ok(()),
             _ => Err(EINVAL),
         }
@@ -66,12 +90,10 @@ impl Tree for StandardDevices {
         if parent != DeviceNode::Root {
             return Err(ENOTDIR);
         }
-        match name {
-            b".." => Ok(DeviceNode::Root),
-            b"null" => Ok(DeviceNode::Null),
-            b"tty" => Ok(DeviceNode::Tty),
-            _ => Err(ENOENT),
+        if name == b".." {
+            return Ok(DeviceNode::Root);
         }
+        DeviceNode::CHILDREN.into_iter().find(|node| node.name() == name).ok_or(ENOENT)
     }
 
     fn qid(&self, node: DeviceNode) -> Qid { node.qid() }
@@ -89,7 +111,7 @@ impl Tree for StandardDevices {
     fn read(&mut self, node: DeviceNode, _offset: u64, _output: &mut [u8]) -> Result<usize, u32> {
         match node {
             DeviceNode::Null => Ok(0),
-            DeviceNode::Tty => Err(ENXIO),
+            DeviceNode::Tty | DeviceNode::Console => Err(ENXIO),
             DeviceNode::Root => Err(EISDIR),
         }
     }
@@ -97,7 +119,7 @@ impl Tree for StandardDevices {
     fn write(&mut self, node: DeviceNode, _offset: u64, input: &[u8]) -> Result<usize, u32> {
         match node {
             DeviceNode::Null => Ok(input.len()),
-            DeviceNode::Tty => Err(ENXIO),
+            DeviceNode::Tty | DeviceNode::Console => Err(ENXIO),
             DeviceNode::Root => Err(EISDIR),
         }
     }
@@ -112,9 +134,9 @@ impl Tree for StandardDevices {
         if node != DeviceNode::Root {
             return Err(ENOTDIR);
         }
-        let entries = [(DeviceNode::Null, b"null".as_slice()), (DeviceNode::Tty, b"tty".as_slice())];
-        for (index, &(node, name)) in entries.iter().enumerate().skip(offset.min(2) as usize) {
-            if !visit(DirectoryEntry { qid: node.qid(), next: index as u64 + 1, kind: DT_CHR, name }) {
+        let entries = DeviceNode::CHILDREN;
+        for (index, node) in entries.into_iter().enumerate().skip(offset.min(entries.len() as u64) as usize) {
+            if !visit(DirectoryEntry { qid: node.qid(), next: index as u64 + 1, kind: DT_CHR, name: node.name() }) {
                 break;
             }
         }

@@ -9,6 +9,7 @@ use crate::{
     pathname::Resolved,
     pipe::{End, FifoId},
     stat::{Stat, TimeUpdate, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
+    terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
     tmpfs::{TmpFs, TmpNode},
     EACCES, EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT,
     ENOTDIR, ENXIO, EOVERFLOW, EPERM, EROFS, EXDEV,
@@ -317,10 +318,16 @@ impl Node {
         matches!(self, Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID)
     }
 
-    pub(crate) fn is_controlling_terminal(self) -> bool {
-        matches!(self, Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID
-            && stat.st_mode & S_IFMT == crate::stat::S_IFCHR
-            && stat.st_rdev == crate::terminal::TTY_RDEV)
+    pub(crate) fn terminal_device(self) -> Option<TerminalDevice> {
+        let Self::Remote(stat, _) = self else { return None; };
+        if stat.st_dev != DEV_MOUNT_ID || stat.st_mode & S_IFMT != crate::stat::S_IFCHR {
+            return None;
+        }
+        match stat.st_rdev {
+            TTY_RDEV => Some(TerminalDevice::Controlling),
+            CONSOLE_RDEV => Some(TerminalDevice::SystemConsole),
+            _ => None,
+        }
     }
 }
 
@@ -554,7 +561,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                     O_WRONLY | O_RDWR => access,
                     _ => return Err(EACCES),
                 };
-                if node.is_controlling_terminal() {
+                if node.terminal_device() == Some(TerminalDevice::Controlling) {
                     open_terminal()?;
                 }
                 let handle = self.mount(true)?.open_flags(path, stat, flags)?;

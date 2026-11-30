@@ -1,10 +1,10 @@
-//! Local 9P connection for console streams opened through /dev/tty.
+//! Local 9P connection for streams that use the system's UART terminal.
 
 use super::{
     client::ClientState, devices::DeviceNode, server::FileIo, wire::{EPROTO, TREAD, WRITE_HEADER},
     Client, Fid, Opened, Session, StandardDevices, Walk,
 };
-use crate::{ENXIO, EINVAL};
+use crate::{terminal::TerminalDevice, ENXIO, EINVAL};
 use dcpu32_os_abi::IO_BUFFER_MAX;
 
 // This connection stays in one process. One frame can carry a full grant.
@@ -44,7 +44,7 @@ impl TerminalConnection {
         let reply = &mut self.reply;
         let mut exchange = |request: &mut [u8], size| {
             let used = server.handle_with_io(&request[..size], reply, |_, node, operation| {
-                if node != DeviceNode::Tty {
+                if !matches!(node, DeviceNode::Tty | DeviceNode::Console) {
                     return Err(ENXIO);
                 }
                 match (&mut stream, operation) {
@@ -69,7 +69,10 @@ impl TerminalConnection {
         result
     }
 
-    pub(super) fn open(&mut self, expected_qid: u64, flags: u32) -> Result<Opened, u32> {
+    pub(super) fn open(
+        &mut self, device: TerminalDevice, expected_qid: u64, flags: u32,
+    ) -> Result<Opened, u32> {
+        let device = DeviceNode::terminal(device);
         let root = if let Some(root) = self.root {
             root
         } else {
@@ -81,7 +84,7 @@ impl TerminalConnection {
             root
         };
         self.exchange(Stream::Idle, |client| {
-            let Walk::Complete { fid, .. } = client.walk(root, &[b"tty"])? else {
+            let Walk::Complete { fid, .. } = client.walk(root, &[device.name()])? else {
                 return Err(EPROTO);
             };
             let result = client.open(fid, flags).and_then(|file| {
@@ -119,14 +122,15 @@ impl TerminalConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EBADF, EIO, O_RDONLY, O_RDWR};
+    use crate::{EACCES, EBADF, EIO, O_RDONLY, O_RDWR, O_WRONLY};
 
     #[test]
     fn terminal_transfers_use_the_open_fid_and_propagate_copy_errors() {
         let mut connection = TerminalConnection::new();
         let qid = DeviceNode::Tty.qid().path;
-        assert_eq!(connection.open(qid + 1, O_RDWR), Err(EPROTO));
-        let input = connection.open(qid, O_RDONLY).unwrap();
+        let tty = TerminalDevice::Controlling;
+        assert_eq!(connection.open(tty, qid + 1, O_RDWR), Err(EPROTO));
+        let input = connection.open(tty, qid, O_RDONLY).unwrap();
         assert_eq!(connection.write(input, b"x", &mut |_| panic!()), Err(EBADF));
         assert_eq!(connection.read(input, 8, b"abc", &mut |_| Err(EIO)), Err(EIO));
         assert_eq!(connection.read(input, 8, b"abc", &mut |bytes| {
@@ -136,12 +140,18 @@ mod tests {
         connection.close(input.fid);
         assert_eq!(connection.read(input, 8, b"abc", &mut |_| panic!()), Err(EBADF));
 
-        let output = connection.open(qid, O_RDWR).unwrap();
+        let output = connection.open(tty, qid, O_RDWR).unwrap();
         let data = [0x5a; IO_BUFFER_MAX];
         assert_eq!(connection.write(output, &data, &mut |bytes| assert_eq!(bytes, data)), Ok(data.len()));
         assert_eq!(connection.read(output, 8, b"", &mut |bytes| {
             assert!(bytes.is_empty());
             Ok(())
         }), Ok(0));
+        let console = TerminalDevice::SystemConsole;
+        let qid = DeviceNode::Console.qid().path;
+        assert_eq!(connection.open(console, qid, O_RDONLY), Err(EACCES));
+        let output = connection.open(console, qid, O_WRONLY).unwrap();
+        assert_eq!(connection.read(output, 8, b"abc", &mut |_| panic!()), Err(EBADF));
+        assert_eq!(connection.write(output, b"system", &mut |bytes| assert_eq!(bytes, b"system")), Ok(6));
     }
 }

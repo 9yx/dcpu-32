@@ -14,6 +14,7 @@ use crate::{
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
     stat::{Stat, S_IFDIR, S_IFMT},
+    terminal::TerminalDevice,
     EBADF, EBUSY, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, ENXIO, EOVERFLOW, EROFS, O_DIRECTORY,
     O_RDONLY, O_WRONLY,
 };
@@ -179,8 +180,8 @@ impl<'a> ArchiveMount<'a> {
         &mut self, path: &[u8], stat: Stat, directory: bool, flags: u32,
     ) -> Result<RemoteHandle, u32> {
         let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
-        if self.device == DEV_MOUNT_ID && Node::Remote(stat, None).is_controlling_terminal() {
-            let file = self.terminal.as_deref_mut().ok_or(ENXIO)?.open(stat.st_ino, flags)?;
+        if let Some(device) = Node::Remote(stat, None).terminal_device().filter(|_| self.device == DEV_MOUNT_ID) {
+            let file = self.terminal.as_deref_mut().ok_or(ENXIO)?.open(device, stat.st_ino, flags)?;
             self.files[slot] = Some(OpenFile { file, directory: None, refs: 1, terminal: true });
             return Ok(RemoteHandle::new(slot));
         }
@@ -560,9 +561,10 @@ impl ArchivePort for ArchiveMount<'_> {
             return Err(EBUSY);
         }
         let terminal = self.terminal.as_deref_mut().ok_or(ENXIO)?;
-        let qid = DeviceNode::Tty.qid().path;
-        let input = terminal.open(qid, O_RDONLY)?;
-        match terminal.open(qid, O_WRONLY) {
+        let device = TerminalDevice::Controlling;
+        let qid = DeviceNode::terminal(device).qid().path;
+        let input = terminal.open(device, qid, O_RDONLY)?;
+        match terminal.open(device, qid, O_WRONLY) {
             Ok(output) => {
                 self.console = Some([input, output]);
                 Ok([RemoteHandle::new(BOOT_INPUT), RemoteHandle::new(BOOT_OUTPUT)])

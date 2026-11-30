@@ -142,7 +142,7 @@ impl OpenFiles {
             OpenFile::Console(_, end) => Some((end == End::Read, end == End::Write)),
             OpenFile::Filesystem(index) => {
                 let file = self.file[index].as_ref().expect("open file description");
-                file.node.is_controlling_terminal().then(|| (file.can_read(), file.can_write()))
+                file.node.terminal_device().map(|_| (file.can_read(), file.can_write()))
             }
             _ => None,
         }
@@ -157,7 +157,7 @@ impl OpenFiles {
             OpenFile::Console(_, end) => self.boot_console.map(|handles| handles[end as usize]),
             OpenFile::Filesystem(index) => {
                 let node = self.file[index].as_ref()?.node;
-                if node.is_controlling_terminal() { node.remote_handle() } else { None }
+                node.terminal_device().and_then(|_| node.remote_handle())
             }
             _ => None,
         }
