@@ -1,4 +1,6 @@
 //! Shell variables backed by the borrowed startup environment and bounded edits.
+pub(super) use dcpu32_user::options::Cursor as OptionCursor;
+
 pub(super) const DEFAULT_IFS: &[u8] = b" \t\n";
 
 pub(super) fn name_byte(byte: u8, first: bool) -> bool {
@@ -20,13 +22,6 @@ const ENTRIES: usize = 48;
 const DEFINED: u8 = 1;
 const EXPORTED: u8 = 2;
 const READONLY: u8 = 4;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum OptionCursor {
-    Next,
-    Within(usize),
-    Finished,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WriteError {

@@ -46,6 +46,11 @@ _Static_assert(_Generic(&strtoll, long long (*)(const char *, char **, int): 1, 
 _Static_assert(_Generic(&strtoull, unsigned long long (*)(const char *, char **, int): 1, default: 0), "strtoull ABI");
 _Static_assert(_Generic(&mkstemp, int (*)(char *): 1, default: 0), "mkstemp ABI");
 _Static_assert(_Generic(&mkdtemp, char *(*)(char *): 1, default: 0), "mkdtemp ABI");
+_Static_assert(_Generic(&getopt, int (*)(int, char *const *, const char *): 1, default: 0), "getopt ABI");
+_Static_assert(_Generic(&optarg, char **: 1, default: 0) &&
+               _Generic(&optind, int *: 1, default: 0) &&
+               _Generic(&opterr, int *: 1, default: 0) &&
+               _Generic(&optopt, int *: 1, default: 0), "getopt globals ABI");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
 _Static_assert(sizeof(jmp_buf) == 44 && sizeof(sigjmp_buf) == 44, "jump ABI");
 void check_jump(sigjmp_buf state) {
@@ -469,6 +474,10 @@ LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=
     "$root/os/user/tests/jump.s" -o "$tmp/jump.o"
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/jump" \
     "$tmp/jump.o" "$out/$target/release/examples/libdcpu32c.a"
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/getopt.s" -o "$tmp/getopt.o"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/getopt" \
+    "$tmp/getopt.o" "$out/$target/release/examples/libdcpu32c.a"
 
 LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
     "$root/os/user/tests/crt-main.s" -o "$tmp/main.o"
@@ -495,6 +504,11 @@ for server in posix-server posix-server-9p; do
     "$out/release/os-image" "$bins/microkernel" "$tmp/jump" "$bins/$server" "$tmp/jump.bin" "$@"
     "$emulator" run "$tmp/jump.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
     printf 'jump ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$tmp/getopt" "$bins/$server" "$tmp/getopt.bin" "$@"
+    "$emulator" run "$tmp/getopt.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+    printf 'getopt-probe: x: illegal option\ngetopt-probe: b: option requires an argument\ngetopt ok\nconsole: stopped\n' |
+        cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$tmp/bin/crt-test" "$bins/$server" \
         "$tmp/crt.bin" "$@"

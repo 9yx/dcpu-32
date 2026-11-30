@@ -1,61 +1,8 @@
-//! Scan POSIX short options without changing the argument list.
-use super::{parameters::Values, variables::OptionCursor};
+//! Shell policy for POSIX getopts.
+use dcpu32_user::options::{scan, Outcome};
 
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome<'a> {
-    Found(u8, Option<&'a [u8]>),
-    Unknown(u8),
-    Missing(u8),
-    End,
-}
+use super::parameters::Values;
 
-#[derive(Debug, PartialEq, Eq)]
-struct Step<'a> {
-    index: usize,
-    cursor: OptionCursor,
-    outcome: Outcome<'a>,
-}
-
-fn scan<'a>(options: &[u8], args: Values<'a>, index: usize, cursor: OptionCursor) -> Step<'a> {
-    let end = |index| Step { index, cursor: OptionCursor::Finished, outcome: Outcome::End };
-    if cursor == OptionCursor::Finished {
-        return end(index);
-    }
-    let Some(word) = args.get(index - 1) else { return end(args.len() + 1); };
-    if word == b"--" {
-        return end(index + 1);
-    }
-    let offset = match cursor {
-        OptionCursor::Within(offset) => offset,
-        _ => 1,
-    };
-    if !word.starts_with(b"-") || offset >= word.len() {
-        return end(index);
-    }
-    let option = word[offset];
-    let suffix = &word[offset + 1..];
-    let definition = options.iter().position(|&character| character == option && character.is_ascii_alphanumeric());
-    if definition.is_some_and(|position| options.get(position + 1) == Some(&b':')) {
-        let (index, outcome) = if !suffix.is_empty() {
-            (index + 1, Outcome::Found(option, Some(suffix)))
-        } else if let Some(argument) = args.get(index) {
-            (index + 2, Outcome::Found(option, Some(argument)))
-        } else {
-            (index + 1, Outcome::Missing(option))
-        };
-        return Step { index, cursor: OptionCursor::Next, outcome };
-    }
-
-    let (index, cursor) = if suffix.is_empty() {
-        (index + 1, OptionCursor::Next)
-    } else {
-        (index, OptionCursor::Within(offset + 1))
-    };
-    let outcome = if definition.is_some() { Outcome::Found(option, None) } else { Outcome::Unknown(option) };
-    Step { index, cursor, outcome }
-}
-
-#[cfg(target_arch = "dcpu32")]
 pub(super) fn run<'a>(
     args: impl Iterator<Item = &'a [u8]>,
     positionals: Values<'_>,
@@ -97,7 +44,7 @@ pub(super) fn run<'a>(
         return 2;
     };
     let silent = options.starts_with(b":");
-    let step = scan(options, args, index.min(args.len() + 1), view.option_cursor());
+    let step = scan(options, index.min(args.len() + 1), view.option_cursor(), |i| args.get(i - 1));
     let (option, argument, status) = match &step.outcome {
         Outcome::Found(option, argument) => (*option, *argument, 0),
         Outcome::Unknown(option) if silent => (b'?', Some(core::slice::from_ref(option)), 0),
@@ -119,31 +66,4 @@ pub(super) fn run<'a>(
         }
     }
     status
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scans_a_group_followed_by_options_with_arguments() {
-        let args = Values::Initial(&[b"-abtext", b"-b", b"--", b"-a"]);
-        let first = scan(b"ab:", args, 1, OptionCursor::Next);
-        assert_eq!(first, Step { index: 1, cursor: OptionCursor::Within(2), outcome: Outcome::Found(b'a', None) });
-        let second = scan(b"ab:", args, first.index, first.cursor);
-        assert_eq!(second, Step { index: 2, cursor: OptionCursor::Next, outcome: Outcome::Found(b'b', Some(b"text")) });
-        assert_eq!(scan(b"ab:", args, second.index, second.cursor),
-            Step { index: 4, cursor: OptionCursor::Next, outcome: Outcome::Found(b'b', Some(b"--")) });
-    }
-
-    #[test]
-    fn stops_at_operands_and_tracks_missing_or_unknown_options() {
-        let args = Values::Initial(&[b"-xa", b"--", b"-b"]);
-        assert_eq!(scan(b"a:", args, 1, OptionCursor::Next).outcome, Outcome::Unknown(b'x'));
-        assert_eq!(scan(b"a:", args, 2, OptionCursor::Next),
-            Step { index: 3, cursor: OptionCursor::Finished, outcome: Outcome::End });
-        assert_eq!(scan(b"b", args, 3, OptionCursor::Finished).outcome, Outcome::End);
-        assert_eq!(scan(b"a:", Values::Initial(&[b"-a"]), 1, OptionCursor::Next).outcome, Outcome::Missing(b'a'));
-        assert_eq!(scan(b"a:", Values::Initial(&[b"-", b"-a"]), 1, OptionCursor::Next).index, 1);
-    }
 }

@@ -22,6 +22,7 @@ mod integer;
 pub mod lock;
 mod record_locks;
 pub mod ninep;
+pub mod options;
 mod pathname;
 mod pipe;
 pub mod poll;
