@@ -1,8 +1,8 @@
 use crate::{
     load_dialog_template,
+    messages::is_input,
     resources::{ResourceId, Resources},
-    DialogSpec, Error, Message, MessageFilter, User, WindowHandle, WM_KEYDOWN, WM_MOUSEMOVE,
-    WM_PAINT, WM_QUIT,
+    DialogSpec, Error, Message, MessageFilter, User, WindowHandle, WM_PAINT, WM_QUIT,
 };
 
 #[derive(Debug, Eq, PartialEq)]
@@ -24,6 +24,50 @@ pub(crate) struct Modal {
 }
 
 impl User {
+    /// Return the current system-modal window on this USER desktop.
+    pub fn get_sys_modal_window(&self) -> Option<WindowHandle> {
+        self.system_modal
+    }
+
+    /// Restrict input to this window and its dependents until modality is
+    /// cleared or transferred by activation. Return the previous window.
+    pub fn set_sys_modal_window(
+        &mut self,
+        window: Option<WindowHandle>,
+    ) -> Result<Option<WindowHandle>, Error> {
+        if let Some(window) = window {
+            self.check_application_window(window)?;
+            if self.window(window)?.destroying {
+                return Err(Error::InvalidWindow);
+            }
+        }
+        let before = core::mem::replace(&mut self.system_modal, window);
+        if before != window {
+            self.discard_input_outside_system_modal();
+            self.release_unavailable_input();
+        }
+        Ok(before)
+    }
+
+    pub(crate) fn system_modal_allows(&self, mut window: WindowHandle) -> bool {
+        let Some(modal) = self.system_modal else {
+            return true;
+        };
+        if let Some(popup) = self.menu_popup.filter(|popup| popup.window == window) {
+            window = popup.owner;
+        }
+        while window != WindowHandle::DESKTOP {
+            if window == modal {
+                return true;
+            }
+            let Ok(node) = self.window(window) else {
+                break;
+            };
+            window = node.owner.unwrap_or(node.parent);
+        }
+        false
+    }
+
     /// Run a modal dialog in this USER instance. The input adapter waits
     /// when the queue is empty. The application dispatcher paints windows
     /// and handles queued messages outside the dialog.
@@ -38,6 +82,23 @@ impl User {
         let template = load_dialog_template(resources, resource)
             .map_err(|_| Error::InvalidResource)?
             .ok_or(Error::InvalidResource)?;
+        self.run_modal(
+            spec.owner,
+            false,
+            |user| user.build_dialog(resources, template, spec),
+            &mut wait,
+            &mut dispatch,
+        )
+    }
+
+    pub(crate) fn run_modal<E>(
+        &mut self,
+        owner: Option<WindowHandle>,
+        system_modal: bool,
+        build: impl FnOnce(&mut Self) -> Result<WindowHandle, Error>,
+        wait: &mut impl FnMut(&mut Self) -> Result<bool, E>,
+        dispatch: &mut impl FnMut(&mut Self, Message) -> Result<(), E>,
+    ) -> Result<Option<i32>, DialogBoxError<E>> {
         let slot = self
             .modals
             .iter()
@@ -45,11 +106,12 @@ impl User {
             .ok_or(Error::Capacity)?;
         let saved_focus = self.get_focus();
         let saved_active = self.get_active_window();
-        let owner_was_enabled = spec
-            .owner
+        let saved_system_modal = self.get_sys_modal_window();
+        let restrict_input = system_modal || saved_system_modal.is_some();
+        let owner_was_enabled = owner
             .map(|owner| self.window(owner).map(|node| node.enabled))
             .transpose()?;
-        let dialog = self.build_dialog(resources, template, spec)?;
+        let dialog = build(self)?;
         self.modals[slot] = Some(Modal {
             window: dialog,
             result: None,
@@ -59,14 +121,17 @@ impl User {
             if !self.is_window_enabled(dialog) {
                 return Err(Error::InvalidParameter.into());
             }
+            if restrict_input {
+                self.set_sys_modal_window(Some(dialog))?;
+            }
             self.release_capture();
-            if let Some(owner) = spec.owner.filter(|_| owner_was_enabled == Some(true)) {
+            if let Some(owner) = owner.filter(|_| owner_was_enabled == Some(true)) {
                 self.enable_window(owner, false)?;
             }
             if self.modal_result(dialog).is_none() {
                 self.initialize_dialog(dialog, true)?;
             }
-            self.run_modal_loop(slot, &mut wait, &mut dispatch)
+            self.run_modal_loop(slot, wait, dispatch)
         })();
 
         self.modals[slot] = None;
@@ -75,7 +140,13 @@ impl User {
         } else {
             Ok(())
         };
-        let restored = if let Some(owner) = spec.owner.filter(|&owner| self.is_window(owner)) {
+        if restrict_input {
+            self.set_sys_modal_window(
+                saved_system_modal
+                    .filter(|&window| self.window(window).is_ok_and(|node| !node.destroying)),
+            )?;
+        }
+        let restored = if let Some(owner) = owner.filter(|&owner| self.is_window(owner)) {
             self.enable_window(owner, owner_was_enabled.unwrap())
                 .map(|_| ())
         } else {
@@ -84,7 +155,7 @@ impl User {
         if let Some(active) = saved_active
             .filter(|&window| self.is_window_enabled(window) && self.is_window_visible(window))
         {
-            self.set_active_window(Some(active))?;
+            self.activate_window(Some(active), !restrict_input)?;
         }
         if let Some(focus) = saved_focus
             .filter(|&window| self.is_window_enabled(window) && self.is_window_visible(window))
@@ -115,7 +186,8 @@ impl User {
                 continue;
             };
             if message.id == WM_QUIT {
-                self.post_quit_message(message.wparam as i32);
+                self.quit = Some(message);
+                self.new_message = true;
                 return Ok(None);
             }
             if message.id != WM_PAINT && self.is_dialog_message(modal.window, message)? {
@@ -163,8 +235,4 @@ impl User {
             .find(|modal| modal.window == dialog)?
             .result
     }
-}
-
-fn is_input(id: u32) -> bool {
-    (WM_KEYDOWN..=0x0109).contains(&id) || (WM_MOUSEMOVE..=0x0209).contains(&id)
 }

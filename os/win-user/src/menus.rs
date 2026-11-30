@@ -306,7 +306,11 @@ impl User {
         Ok(flags & 0x80 != 0)
     }
 
-    pub fn change_menu(&mut self, root: MenuHandle, change: MenuChange<'_>) -> Result<(), Error> {
+    pub fn change_menu(
+        &mut self,
+        root: MenuHandle,
+        change: MenuChange<'_>,
+    ) -> Result<(), Error> {
         let (menu, index, item, insert) = match change {
             MenuChange::Append(item) => (
                 root,
@@ -442,7 +446,9 @@ impl User {
         }
         let previous = core::mem::replace(&mut item.availability, state);
         if let Some(popup) = self.menu_popup {
-            if popup.bar_item == Some((menu, index as u32)) && state != MenuAvailability::Enabled {
+            if popup.bar_item == Some((menu, index as u32))
+                && state != MenuAvailability::Enabled
+            {
                 self.end_menu();
             } else if popup.menu == menu {
                 self.invalidate_rect(popup.window, None, true)?;
@@ -530,7 +536,8 @@ impl User {
         }
         if item.highlighted != highlight {
             item.highlighted = highlight;
-            self.window_mut(window)?.menu_dirty = true;
+            self.window_mut(window)?.non_client_dirty = true;
+            self.new_message = true;
         }
         Ok(highlight)
     }

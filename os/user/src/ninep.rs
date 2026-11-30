@@ -4,14 +4,17 @@ mod archive;
 mod boot;
 mod attributes;
 mod client;
+mod clipboard_control;
 mod devices;
 mod exfat;
 mod font_session;
 mod graphics;
+mod message_control;
 mod mount;
 mod placed;
 mod server;
 mod terminal;
+mod viewer_control;
 mod tmp_mount;
 mod tmpfs;
 mod wire;
@@ -20,12 +23,20 @@ pub use archive::ArchiveExport;
 pub use boot::{BootExports, BootTrees};
 pub use attributes::SetAttributes;
 pub use client::{Client, DirectoryBatch, Fid, Opened, Walk};
+pub use clipboard_control::{ClipboardCommand, CLIPBOARD_INFO_BYTES, CLIPBOARD_INFO_PATH, CLIPBOARD_PATH};
+pub use crate::clipboard::ClipboardOwner;
+pub use viewer_control::{CLIPBOARD_VIEWER_BYTES, CLIPBOARD_VIEWER_PATH, CLIPBOARD_VIEWER_SET_REPLY_BYTES, CLIPBOARD_VIEWER_SET_SYNC};
 pub use devices::StandardDevices;
 pub use exfat::{ExfatExport, ExfatNodes};
 pub use font_session::{FontRecordHeader, FONT_CATALOG_PATH, FONT_COMMAND_BYTES, FONT_CONTROL_PATH, FONT_RECORD_BYTES};
 pub use graphics::{
-    FrameSink, GraphicsExport, HgcControl, HGC_FRAME_BYTES, HGC_HEIGHT, HGC_STRIDE, HGC_WIDTH, LPT1_PATH,
+    FrameSink, GraphicsExport, HgcControl, HGC_FRAME_BYTES, HGC_HEIGHT, HGC_STRIDE, HGC_WIDTH, LPT1_PATH, USER_WINDOW_PATH,
+    USER_EVENT_PATH,
 };
+pub use crate::session_messages::{PostedSessionMessage, SessionMessage, POSTED_USER_MESSAGE_BYTES, USER_MESSAGE_BYTES};
+pub use crate::session_calls::{USER_SEND_PATH, USER_CALL_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES, USER_VIEWER_SEND_BYTES};
+pub use message_control::{clipboard_name_request, MESSAGE_CONTROL_PATH};
+pub use crate::message_atoms::{FIRST_CLIPBOARD_NAME, MESSAGE_NAME_MAX};
 pub use mount::ArchiveMount;
 pub use placed::PlacedTree;
 pub use server::{Create, HandleError, Session, Tree};

@@ -43,7 +43,7 @@ impl TerminalConnection {
         let server = &mut self.server;
         let reply = &mut self.reply;
         let mut exchange = |request: &mut [u8], size| {
-            let used = server.handle_with_io(&request[..size], reply, |_, node, operation| {
+            let used = server.handle_with_io(&request[..size], reply, 0, |_, node, operation| {
                 if !matches!(node, DeviceNode::Tty | DeviceNode::Console) {
                     return Err(ENXIO);
                 }

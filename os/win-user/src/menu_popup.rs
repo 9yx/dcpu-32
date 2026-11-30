@@ -1,4 +1,4 @@
-use dcpu32_gdi::{BackgroundMode, ColorRef, DcHandle, Gdi, Rop3};
+use dcpu32_gdi::{BackgroundMode, ColorRef, DcHandle, Gdi};
 
 use crate::{
     menu_bar::{BAR_HEIGHT, CELL_WIDTH, PADDING},
@@ -127,6 +127,7 @@ impl User {
         if self.menu_popup.is_some_and(|popup| {
             self.capture != Some(popup.window)
                 || !self.is_window_visible(popup.owner)
+                || self.is_iconic(popup.owner)
                 || !self.is_window_enabled(popup.owner)
                 || !self.is_window_visible(popup.window)
                 || !self.is_window_enabled(popup.window)
@@ -238,8 +239,10 @@ impl User {
         gdi: &mut Gdi<'_>,
         dc: DcHandle,
     ) -> Result<(), dcpu32_gdi::Error> {
+        let background = self.get_sys_color(crate::COLOR_MENU);
+        let ink = self.get_sys_color(crate::COLOR_MENUTEXT);
         gdi.set_background_mode(dc, BackgroundMode::Transparent)?;
-        gdi.pat_blt(dc, bounds, Rop3::WHITENESS)?;
+        gdi.fill_solid_rect(dc, bounds, background)?;
         for (index, item) in self.popup_items(popup.menu) {
             let top = index as i32 * BAR_HEIGHT;
             if top >= bounds.bottom {
@@ -248,25 +251,21 @@ impl User {
             if item.kind == MenuItemKind::Separator {
                 let y = top + BAR_HEIGHT / 2;
                 if bounds.right > 2 * PADDING {
-                    gdi.pat_blt(
+                    gdi.fill_solid_rect(
                         dc,
                         Rect::new(PADDING, y, bounds.right - PADDING, y + 1),
-                        Rop3::BLACKNESS,
+                        ink,
                     )?;
                 }
                 continue;
             }
             let color = if popup.selected == Some(index) {
-                gdi.pat_blt(
-                    dc,
-                    Rect::new(0, top, bounds.right, top + BAR_HEIGHT),
-                    Rop3::BLACKNESS,
-                )?;
-                ColorRef::WHITE
+                gdi.fill_solid_rect(dc, Rect::new(0, top, bounds.right, top + BAR_HEIGHT), ink)?;
+                background
             } else if item.availability == MenuAvailability::Grayed {
                 ColorRef::rgb(85, 85, 85)
             } else {
-                ColorRef::BLACK
+                ink
             };
             gdi.set_text_color(dc, color)?;
             if item.checked {

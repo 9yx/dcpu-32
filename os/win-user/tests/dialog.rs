@@ -94,6 +94,159 @@ fn dialog_payload_validates_all_items_and_ignores_aligned_tail() {
 }
 
 #[test]
+fn dialog_item_integers_use_the_entire_32_bit_range_and_report_translation() {
+    let mut user = User::new(720, 348);
+    let dialog = owner(&mut user);
+    let id = 0x1_2345;
+    let edit = user
+        .create_edit(EditSpec {
+            parent: dialog,
+            rect: Rect::new(1, 1, 128, 21),
+            text: b"",
+            visible: true,
+            id,
+        })
+        .unwrap();
+    for (value, signed, text) in [
+        (0, false, &b"0"[..]),
+        (i32::MAX as u32, true, &b"2147483647"[..]),
+        (i32::MIN as u32, true, &b"-2147483648"[..]),
+        (u32::MAX, true, &b"-1"[..]),
+        (u32::MAX, false, &b"4294967295"[..]),
+    ] {
+        user.set_dlg_item_int(dialog, id, value, signed).unwrap();
+        assert_eq!(user.get_window_text(edit), Ok(text));
+        assert_eq!(user.get_dlg_item_int(dialog, id, signed), Ok((value, true)));
+    }
+    for (text, signed, expected) in [
+        (&b"  42"[..], false, (42, true)),
+        (&b"  -42"[..], true, ((-42_i32) as u32, true)),
+        (&b"17kg"[..], false, (17, false)),
+        (&b"-17kg"[..], true, ((-17_i32) as u32, false)),
+        (&b"42 "[..], true, (42, false)),
+        (&b"-42"[..], false, (0, false)),
+        (&b"+42"[..], true, (0, false)),
+        (&b"   "[..], false, (0, true)),
+        (&b" -"[..], true, (0, true)),
+        (&b"2147483648"[..], true, (0, false)),
+        (&b"-2147483649"[..], true, (0, false)),
+        (&b"4294967296"[..], false, (0, false)),
+        (&b"9999999999999999999999999"[..], false, (0, false)),
+        (
+            &b"0000000000000000000000000000000000000023"[..],
+            false,
+            (23, true),
+        ),
+        (&[0xa0, b'4'][..], false, (0, false)),
+    ] {
+        user.set_dlg_item_text(dialog, id, text).unwrap();
+        assert_eq!(
+            user.get_dlg_item_int(dialog, id, signed),
+            Ok(expected),
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        user.get_dlg_item_int(dialog, id + 1, true),
+        Err(Error::InvalidWindow)
+    );
+    assert_eq!(
+        user.set_dlg_item_int(dialog, id + 1, 0, true),
+        Err(Error::InvalidWindow)
+    );
+}
+
+#[test]
+fn named_dialog_controls_use_registered_text_handlers_and_length_messages() {
+    let resources = Resources::parse(FIXTURE).unwrap();
+    let mut template = resources
+        .find(ResourceId::Number(5), RESOURCE)
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let edit_class = 0xc8 - 0x90;
+    assert_eq!(template[edit_class], 0x81);
+    template.splice(edit_class..=edit_class, b"CustomNumber\0".iter().copied());
+    let template = DialogTemplate::parse(&template).unwrap();
+
+    let mut user = User::new(720, 348);
+    let class = user
+        .register_class(
+            b"CustomNumber",
+            Class {
+                procedure: |user, message| {
+                    let window = message.window.unwrap();
+                    if message.id == WM_CREATE {
+                        let parent = user.get_parent(window).unwrap().unwrap();
+                        assert_eq!(user.get_dlg_item(parent, 0x1234), Ok(Some(window)));
+                    }
+                    if message.id == WM_GETTEXTLENGTH && user.window_data(window) == Ok(1) {
+                        return 9;
+                    }
+                    user.def_window_proc(message)
+                },
+            },
+        )
+        .unwrap();
+    user.set_class_text_handlers(
+        class,
+        WindowTextHandlers {
+            read: Some(|user, window| {
+                let text = user.default_window_text(window)?;
+                Ok(text.strip_prefix(b"#").unwrap_or(text))
+            }),
+            write: Some(|user, window, text| match text {
+                b"deny" => Err(Error::InvalidParameter),
+                b"42" => user.set_default_window_text(window, b"#73"),
+                _ => user.set_default_window_text(window, text),
+            }),
+        },
+    )
+    .unwrap();
+    let dialog = user
+        .create_dialog_from_template(
+            &resources,
+            template,
+            DialogSpec {
+                owner: None,
+                units: DialogUnits::new(8, 14).unwrap(),
+                procedure: None,
+            },
+        )
+        .unwrap();
+    let control = user.get_dlg_item(dialog, 0x1234).unwrap().unwrap();
+    assert_eq!(user.get_class_name(control), Ok(&b"CustomNumber"[..]));
+
+    user.set_dlg_item_int(dialog, 0x1234, 42, false).unwrap();
+    assert_eq!(user.default_window_text(control), Ok(&b"#73"[..]));
+    assert_eq!(user.get_window_text(control), Ok(&b"73"[..]));
+    assert_eq!(user.get_dlg_item_int(dialog, 0x1234, false), Ok((73, true)));
+    let mut text = [0xff; 2];
+    assert_eq!(user.get_dlg_item_text(dialog, 0x1234, &mut text), Ok(1));
+    assert_eq!(&text, b"7\0");
+    assert_eq!(user.get_window_text_length(control), Ok(2));
+    assert_eq!(
+        user.set_window_text(control, b"bad\0value"),
+        Err(Error::InvalidParameter)
+    );
+    assert_eq!(
+        user.set_dlg_item_text(dialog, 0x1234, b"deny"),
+        Err(Error::InvalidParameter)
+    );
+    assert_eq!(user.get_window_text(control), Ok(&b"73"[..]));
+
+    user.set_window_data(control, 1).unwrap();
+    assert_eq!(user.get_window_text_length(control), Ok(9));
+    user.set_class_text_handlers(class, WindowTextHandlers::default())
+        .unwrap();
+    user.set_dlg_item_text(dialog, 0x1234, b"17 kg").unwrap();
+    assert_eq!(
+        user.get_dlg_item_int(dialog, 0x1234, false),
+        Ok((17, false))
+    );
+}
+
+#[test]
 fn modeless_dialog_initializes_controls_and_routes_tab_and_button_input() {
     let resources = Resources::parse(FIXTURE).unwrap();
     let mut user = User::new(720, 348);
@@ -451,6 +604,10 @@ fn nested_modal_can_end_from_init_without_running_an_input_loop() {
                                             let nested = msg.window.unwrap();
                                             let outer = user.get_active_window();
                                             assert_eq!(outer, None);
+                                            assert_eq!(
+                                                user.get_sys_modal_window(),
+                                                Some(nested)
+                                            );
                                             user.end_dialog(nested, 0x1234_5678).unwrap();
                                             return 1;
                                         }
@@ -464,6 +621,7 @@ fn nested_modal_can_end_from_init_without_running_an_input_loop() {
                         assert_eq!(result, Some(0x1234_5678));
                         assert_eq!(user.get_focus(), old_focus);
                         assert_eq!(user.get_active_window(), Some(outer));
+                        assert_eq!(user.get_sys_modal_window(), Some(outer));
                         assert!(user.is_window_enabled(outer));
                         user.end_dialog(outer, 77).unwrap();
                         return 1;
@@ -473,6 +631,7 @@ fn nested_modal_can_end_from_init_without_running_an_input_loop() {
             },
             |user| -> Result<bool, Error> {
                 assert!(!user.is_window_enabled(outer_owner));
+                user.set_sys_modal_window(user.get_active_window())?;
                 user.post_key(0x1b, true)?;
                 Ok(true)
             },
@@ -480,9 +639,55 @@ fn nested_modal_can_end_from_init_without_running_an_input_loop() {
         )
         .unwrap();
     assert_eq!(result, Some(77));
+    assert_eq!(user.get_sys_modal_window(), None);
     assert!(!user.is_window_enabled(outer_owner));
     assert_eq!(user.get_focus(), None);
     assert_eq!(user.children(WindowHandle::DESKTOP).count(), 1);
+}
+
+#[test]
+fn closing_dialog_restores_distinct_active_and_system_modal_windows() {
+    let resources = Resources::parse(FIXTURE).unwrap();
+    let mut user = User::new(720, 348);
+    let modal = owner(&mut user);
+    let active = user
+        .create_window(WindowSpec {
+            class: user.find_class(b"Owner").unwrap(),
+            parent: None,
+            rect: Rect::new(30, 30, 160, 130),
+            title: b"Active",
+            visible: true,
+        })
+        .unwrap();
+    user.set_active_window(Some(active)).unwrap();
+    user.set_sys_modal_window(Some(modal)).unwrap();
+    user.set_focus(Some(modal)).unwrap();
+
+    let result = user.dialog_box(
+        &resources,
+        RESOURCE,
+        DialogSpec {
+            owner: Some(modal),
+            units: DialogUnits::new(8, 14).unwrap(),
+            procedure: Some(|user, msg| {
+                if msg.id == WM_COMMAND && msg.wparam == IDOK {
+                    user.end_dialog(msg.window.unwrap(), IDOK as i32).unwrap();
+                    return 1;
+                }
+                i32::from(msg.id == WM_INITDIALOG)
+            }),
+        },
+        |user| {
+            assert_eq!(user.get_active_window(), user.get_sys_modal_window());
+            user.post_key(0x0d, true)?;
+            Ok(true)
+        },
+        |user, msg| user.dispatch_message(msg).map(|_| ()),
+    );
+    assert_eq!(result, Ok(Some(IDOK as i32)));
+    assert_eq!(user.get_active_window(), Some(active));
+    assert_eq!(user.get_sys_modal_window(), Some(modal));
+    assert_eq!(user.get_focus(), Some(modal));
 }
 
 #[test]

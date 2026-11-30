@@ -73,20 +73,32 @@ pub(crate) fn masked_exchange(
 /// Submit the request prefix and replace it with a reply in the same buffer.
 /// The boot image grants this call to the POSIX service.
 pub fn exchange_archive(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
-    exchange(ARCHIVE_PID, buffer, request)
+    exchange(ARCHIVE_PID, buffer, request, 0)
 }
 
 pub fn exchange_graphics(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
-    exchange(GRAPHICS_PID, buffer, request)
+    exchange_graphics_for_process(buffer, request, 0)
 }
 
-fn exchange(endpoint: u32, buffer: &mut [u8], request: usize) -> Result<usize, u32> {
+// Process IDs are at most i32::MAX. The high bit ends the lifetime of a program image.
+pub const GRAPHICS_PROCESS_RESET: u32 = 1 << 31;
+
+pub fn exchange_graphics_for_process(buffer: &mut [u8], request: usize, process: u32) -> Result<usize, u32> {
+    exchange(GRAPHICS_PID, buffer, request, process)
+}
+
+pub fn notify_graphics_reset(process: u32) -> Result<(), u32> {
+    let mut event = [0];
+    exchange(GRAPHICS_PID, &mut event, 1, GRAPHICS_PROCESS_RESET | process).map(|_| ())
+}
+
+fn exchange(endpoint: u32, buffer: &mut [u8], request: usize, origin: u32) -> Result<usize, u32> {
     if request == 0 || request > buffer.len() || buffer.len() > IO_BUFFER_MAX {
         return Err(EINVAL);
     }
     let reply = invoke(
         CALL_EXCHANGE_BUFFER, endpoint,
-        [request as u32, 0, buffer.as_mut_ptr() as u32, buffer.len() as u32],
+        [request as u32, origin, buffer.as_mut_ptr() as u32, buffer.len() as u32],
     );
     let size = call_result(reply)?[1] as usize;
     if size == 0 || size > buffer.len() {

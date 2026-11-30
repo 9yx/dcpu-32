@@ -1,3 +1,4 @@
+use core::num::NonZeroU32;
 use dcpu32_gdi::{font::RasterFont, ColorRef, DcHandle, Gdi, Rop3};
 use dcpu32_win_user::*;
 
@@ -198,5 +199,124 @@ fn draw_text_wraps_aligns_and_clips_without_changing_the_dc_clip() {
     assert_eq!(
         gdi.get_pixel(dc, Point::new(narrow.right - cell.x, 30)),
         Ok(ColorRef::BLACK)
+    );
+}
+
+#[test]
+fn draw_text_positions_tabs_before_alignment_and_wrapping() {
+    let background = ColorRef::rgb(160, 190, 220);
+    let mut pixels = [background.raw(); 112 * 60];
+    let mut gdi = Gdi::new();
+    let bitmap = gdi.create_bitmap(112, 60, &mut pixels).unwrap();
+    let dc = make_dc(&mut gdi, bitmap);
+    let metrics = gdi.text_metrics(dc).unwrap();
+    let cell = gdi.text_extent(dc, b"A").unwrap();
+    let average = metrics.average_width as i32;
+    let clip = gdi.clip_box(dc).unwrap();
+    let mut format = TextFormat {
+        tab_columns: NonZeroU32::new(DEFAULT_TAB_COLUMNS),
+        ..TextFormat::default()
+    };
+    draw_text(&mut gdi, dc, Rect::new(2, 2, 100, 12), b"A\tA", format).unwrap();
+    let second = 2 + DEFAULT_TAB_COLUMNS as i32 * average;
+    assert_eq!(gdi.get_pixel(dc, Point::new(2, 2)), Ok(ColorRef::BLACK));
+    assert_eq!(
+        gdi.get_pixel(dc, Point::new(second, 2)),
+        Ok(ColorRef::BLACK)
+    );
+    assert_eq!(gdi.get_pixel(dc, Point::new(2 + cell.x, 2)), Ok(background));
+
+    format.tab_columns = NonZeroU32::new(3);
+    format.horizontal = TextAlignment::Right;
+    let tab_width = 3 * average;
+    draw_text(&mut gdi, dc, Rect::new(2, 15, 100, 25), b"A\tA", format).unwrap();
+    assert_eq!(
+        gdi.get_pixel(dc, Point::new(100 - tab_width - cell.x, 15)),
+        Ok(ColorRef::BLACK)
+    );
+    assert_eq!(
+        gdi.get_pixel(dc, Point::new(100 - cell.x, 15)),
+        Ok(ColorRef::BLACK)
+    );
+
+    format.horizontal = TextAlignment::Left;
+    draw_text(&mut gdi, dc, Rect::new(2, 27, 100, 37), b"\t\tA", format).unwrap();
+    assert_eq!(
+        gdi.get_pixel(dc, Point::new(2 + 2 * tab_width, 27)),
+        Ok(ColorRef::BLACK)
+    );
+    assert_eq!(
+        gdi.get_pixel(dc, Point::new(2 + tab_width, 27)),
+        Ok(background)
+    );
+
+    format.word_break = true;
+    draw_text(
+        &mut gdi,
+        dc,
+        Rect::new(2, 40, 2 + tab_width, 58),
+        b"A\tA",
+        format,
+    )
+    .unwrap();
+    assert_eq!(gdi.get_pixel(dc, Point::new(2, 40)), Ok(ColorRef::BLACK));
+    assert_eq!(
+        gdi.get_pixel(dc, Point::new(2, 40 + cell.y)),
+        Ok(ColorRef::BLACK)
+    );
+    assert_eq!(gdi.clip_box(dc).unwrap(), clip);
+}
+
+#[test]
+fn draw_text_treats_each_line_break_or_pair_as_one_line() {
+    let mut pixels = [ColorRef::WHITE.raw(); 112 * 60];
+    let mut gdi = Gdi::new();
+    let bitmap = gdi.create_bitmap(112, 60, &mut pixels).unwrap();
+    let dc = make_dc(&mut gdi, bitmap);
+    let cell = gdi.text_extent(dc, b"A").unwrap();
+    draw_text(
+        &mut gdi,
+        dc,
+        Rect::new(2, 1, 100, 40),
+        b"A\r\nA\n\rA\rA\nA",
+        TextFormat::default(),
+    )
+    .unwrap();
+    for line in 0..5 {
+        assert_eq!(
+            gdi.get_pixel(dc, Point::new(2, 1 + cell.y * line)),
+            Ok(ColorRef::BLACK)
+        );
+    }
+    assert_eq!(
+        gdi.get_pixel(dc, Point::new(2, 1 + cell.y * 5)),
+        Ok(ColorRef::WHITE)
+    );
+
+    let line = b"A\r\nA";
+    let width = gdi.text_extent(dc, line).unwrap().x;
+    draw_text(
+        &mut gdi,
+        dc,
+        Rect::new(2, 41, 100, 60),
+        line,
+        TextFormat {
+            single_line: true,
+            horizontal: TextAlignment::Right,
+            ..TextFormat::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        gdi.get_pixel(dc, Point::new(100 - width, 41)),
+        Ok(ColorRef::BLACK)
+    );
+    assert_eq!(
+        gdi.get_pixel(dc, Point::new(100 - cell.x, 41)),
+        Ok(ColorRef::BLACK)
+    );
+    assert_eq!(
+        gdi.get_pixel(dc, Point::new(100 - cell.x, 41 + cell.y)),
+        Ok(ColorRef::WHITE)
     );
 }

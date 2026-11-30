@@ -247,7 +247,8 @@ fn menu_bar_clips_and_highlights_outside_client_and_can_select_a_direct_command(
     let bitmap = gdi.create_bitmap(120, 100, &mut pixels).unwrap();
     let dc = gdi.create_compatible_dc().unwrap();
     gdi.select_bitmap(dc, bitmap).unwrap();
-    let probe = RasterFont::parse(include_bytes!("../../gdi/tests/fixtures/probe.fnt")).unwrap();
+    let probe =
+        RasterFont::parse(include_bytes!("../../gdi/tests/fixtures/probe.fnt")).unwrap();
     let font = gdi.create_raster_font(probe).unwrap();
     gdi.select_font(dc, font).unwrap();
     user.draw_menu_bar(window, &mut gdi, dc).unwrap();
@@ -268,6 +269,7 @@ fn menu_bar_clips_and_highlights_outside_client_and_can_select_a_direct_command(
         .unwrap();
     let click = user.peek_message(MessageFilter::default(), true).unwrap();
     assert_eq!(click.window, Some(window));
+    assert_eq!((click.id, click.wparam), (WM_NCLBUTTONDOWN, HTMENU as u32));
     user.dispatch_message(click).unwrap();
     assert_eq!(user.window_data(window), Ok(17));
     user.set_menu(window, None).unwrap();
@@ -316,7 +318,7 @@ fn popup_covers_another_window_and_repaints_it_after_clicking_a_command() {
     let sample = Point::new(60, 27);
     assert_eq!(user.window_from_point(sample), Some(behind));
 
-    click(&mut user, WM_LBUTTONDOWN, Point::new(5, 5));
+    click_in_bar(&mut user, Point::new(5, 5));
     click(&mut user, WM_LBUTTONUP, Point::new(5, 5));
     let popup = user.get_capture().unwrap();
     assert_eq!(user.get_focus(), Some(owner));
@@ -330,7 +332,8 @@ fn popup_covers_another_window_and_repaints_it_after_clicking_a_command() {
     let bitmap = gdi.create_bitmap(220, 180, &mut pixels).unwrap();
     let dc = gdi.create_compatible_dc().unwrap();
     gdi.select_bitmap(dc, bitmap).unwrap();
-    let font = RasterFont::parse(include_bytes!("../../gdi/tests/fixtures/probe.fnt")).unwrap();
+    let font =
+        RasterFont::parse(include_bytes!("../../gdi/tests/fixtures/probe.fnt")).unwrap();
     let font = gdi.create_raster_font(font).unwrap();
     gdi.select_font(dc, font).unwrap();
     user.paint(popup, &mut gdi, dc, |_, _, _| panic!("USER draws its menu"))
@@ -374,7 +377,7 @@ fn popup_releases_capture_on_keyboard_cancel_outside_click_and_owner_changes() {
     user.set_focus(Some(owner)).unwrap();
     let bar = Point::new(5, 5);
     for close in [0, 1, 2, 3, 4] {
-        click(&mut user, WM_LBUTTONDOWN, bar);
+        click_in_bar(&mut user, bar);
         let popup = user.get_capture().unwrap();
         match close {
             0 => key(&mut user, 0x1b),
@@ -396,12 +399,12 @@ fn popup_releases_capture_on_keyboard_cancel_outside_click_and_owner_changes() {
         assert!(!user.is_window(popup));
         assert_eq!(user.window_data(owner), Ok(0));
     }
-    click(&mut user, WM_LBUTTONDOWN, bar);
+    click_in_bar(&mut user, bar);
     key(&mut user, 0x26); // Up wraps to Exit.
     key(&mut user, 0x0d);
     assert_eq!(user.window_data(owner), Ok(2));
 
-    click(&mut user, WM_LBUTTONDOWN, bar);
+    click_in_bar(&mut user, bar);
     let popup = user.get_capture().unwrap();
     user.destroy_window(owner).unwrap();
     assert!(!user.is_window(popup));
@@ -423,7 +426,7 @@ fn popup_rechecks_owner_and_menu_after_initialization() {
         .unwrap()
         .unwrap();
     user.set_menu(owner, Some(root)).unwrap();
-    click(&mut user, WM_LBUTTONDOWN, Point::new(5, 5));
+    click_in_bar(&mut user, Point::new(5, 5));
     assert_eq!(user.get_menu(owner), Ok(None));
     assert_eq!(user.get_capture(), None);
     assert_eq!(user.children(WindowHandle::DESKTOP).count(), 1);
@@ -535,6 +538,7 @@ fn system_box_routes_selection_through_the_owner_before_default_close() {
                 assert_eq!(user.window_data(window), Ok(3));
                 assert_eq!(message.lparam, 0);
                 user.set_window_data(window, 4).unwrap();
+                return user.send_message(window, WM_CLOSE, 0, 0).unwrap();
             }
             WM_CLOSE => {
                 assert_eq!(user.window_data(window), Ok(4));
@@ -553,7 +557,7 @@ fn system_box_routes_selection_through_the_owner_before_default_close() {
     user.set_menu(owner, Some(app_menu)).unwrap();
     assert_eq!(user.menu_bar_item_at(owner, Point::new(3, 5)), Ok(None));
     assert_eq!(user.menu_bar_item_at(owner, Point::new(23, 5)), Ok(Some(0)));
-    click(&mut user, WM_LBUTTONDOWN, Point::new(3, 5));
+    click_in_bar(&mut user, Point::new(3, 5));
     let popup = user.get_capture().unwrap();
     assert_eq!(user.window_data(owner), Ok(3));
     let system = user.get_system_menu(owner, false).unwrap().unwrap();
@@ -572,6 +576,14 @@ fn system_box_routes_selection_through_the_owner_before_default_close() {
         user.menu_item(system, MenuSelector::Position(0)),
         Err(Error::InvalidMenu)
     );
+}
+
+fn click_in_bar(user: &mut User, point: Point) {
+    user.post_mouse(WM_LBUTTONDOWN, point, MK_LBUTTON).unwrap();
+    let message = user.peek_message(MessageFilter::default(), true).unwrap();
+    assert_eq!(message.id, WM_NCLBUTTONDOWN);
+    assert!(matches!(message.wparam as i32, HTMENU | HTSYSMENU));
+    user.dispatch_message(message).unwrap();
 }
 
 fn click(user: &mut User, id: u32, point: Point) {

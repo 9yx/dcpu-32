@@ -1,10 +1,18 @@
 //! The framebuffer export, independent of MMIO and kernel transport.
 
-use super::{devices::DeviceNode, font_session::FontSession, DirectoryEntry, Qid, StandardDevices, Tree};
+use super::{
+    clipboard_control::ClipboardControl, devices::DeviceNode, font_session::FontSession, message_control::MessageControl,
+    viewer_control::ViewerControl,
+    DirectoryEntry, Qid, StandardDevices, Tree,
+};
 use crate::{
+    clipboard::{ClipboardOwner, WM_CHANGECBCHAIN, WM_DRAWCLIPBOARD},
     dirent::DT_CHR,
+    session_calls::{SessionCalls, USER_CALL_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES, USER_SEND_RDEV},
+    session_messages::{SessionMessage, SessionMessages, POSTED_USER_MESSAGE_BYTES, USER_EVENT_RDEV, USER_MESSAGE_BYTES},
+    session_windows::SessionWindows,
     stat::{Stat, S_IFCHR},
-    EACCES, EBADF, EBUSY, EINVAL, ENOENT, ENOTDIR, EOVERFLOW, O_RDONLY, O_WRONLY,
+    EACCES, EBADF, EBUSY, EINVAL, ENOENT, ENOTDIR, EOVERFLOW, EPERM, O_RDONLY, O_RDWR, O_WRONLY,
 };
 
 pub const HGC_WIDTH: usize = 720;
@@ -12,6 +20,9 @@ pub const HGC_HEIGHT: usize = 348;
 pub const HGC_STRIDE: usize = HGC_WIDTH / 8;
 pub const HGC_FRAME_BYTES: usize = HGC_STRIDE * HGC_HEIGHT;
 pub const LPT1_PATH: &[u8] = b"/dev/lpt1";
+pub const USER_WINDOW_PATH: &[u8] = b"/dev/userwindow";
+pub const USER_EVENT_PATH: &[u8] = b"/dev/userevent";
+const WM_USER: u32 = 0x0400;
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -36,6 +47,13 @@ pub struct GraphicsExport<'a, D> {
     // The single writer owns this stream offset until its fid is clunked.
     writer: Option<u64>,
     fonts: Option<FontSession<'a>>,
+    messages: Option<MessageControl<'a>>,
+    clipboard: Option<ClipboardControl<'a>>,
+    viewers: ViewerControl,
+    windows: SessionWindows,
+    events: SessionMessages,
+    calls: SessionCalls,
+    message_clock: fn() -> Result<u32, u32>,
     parallel: Option<ParallelPort>,
 }
 
@@ -45,11 +63,18 @@ struct ParallelPort {
 }
 
 impl<'a, D: FrameSink> GraphicsExport<'a, D> {
-    pub const fn new(display: D) -> Self {
+    pub const fn new(display: D, message_clock: fn() -> Result<u32, u32>) -> Self {
         Self {
             display,
             writer: None,
             fonts: None,
+            messages: None,
+            clipboard: None,
+            viewers: ViewerControl::new(),
+            windows: SessionWindows::new(),
+            events: SessionMessages::new(),
+            calls: SessionCalls::new(),
+            message_clock,
             parallel: None,
         }
     }
@@ -59,9 +84,67 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self
     }
 
+    pub fn with_registered_messages(mut self, storage: &'a mut [u8]) -> Self {
+        self.messages = Some(MessageControl::new(storage));
+        self
+    }
+
+    pub fn with_clipboard(mut self, bytes: &'a mut [u8], staging: &'a mut [u8]) -> Self {
+        self.clipboard = Some(ClipboardControl::new(bytes, staging));
+        self
+    }
+
+    pub fn reset_process(&mut self, process: u32) {
+        self.windows.reset_process(process);
+        self.events.reset_process(process);
+        self.calls.reset_process(process);
+        self.discard_viewers(|viewer| viewer.process == process);
+        if let Some(clipboard) = self.clipboard.as_mut() {
+            clipboard.reset_process(process);
+        }
+    }
+
     pub fn with_parallel_port(mut self, send: fn(&[u8]) -> Result<usize, u32>) -> Self {
         self.parallel = Some(ParallelPort { send, open: false });
         self
+    }
+
+    fn discard_viewers(&mut self, remove: impl Fn(ClipboardOwner) -> bool) {
+        let events = &mut self.events;
+        let clock = self.message_clock;
+        let mut time = None;
+        self.viewers.chain.discard(remove, |viewer, removed, next| {
+            let time = *time.get_or_insert_with(|| clock().unwrap_or_default());
+            events.change_viewer_link(viewer, removed, next, time);
+        });
+    }
+
+    fn check_registration(&self, process: u32, registration: u32) -> Result<(), u32> {
+        if self.windows.owns(process, registration) { Ok(()) } else { Err(EBADF) }
+    }
+
+    fn call_target(&self, process: u32, bytes: &[u8]) -> Result<SessionMessage, u32> {
+        let (target, source) = bytes.split_at_checked(USER_MESSAGE_BYTES).ok_or(EINVAL)?;
+        let target = SessionMessage::from_bytes(target.try_into().unwrap());
+        if target.window == 0 {
+            return Err(EINVAL);
+        }
+        match source {
+            [] if target.id >= WM_USER => (),
+            &[a, b, c, d] if matches!(target.id, WM_DRAWCLIPBOARD | WM_CHANGECBCHAIN) => {
+                let window = u32::from_le_bytes([a, b, c, d]);
+                let viewer = ClipboardOwner { process, window };
+                let receiver = ClipboardOwner { process: target.process, window: target.window };
+                if !self.windows.owns(process, window) || self.viewers.chain.successor(viewer) != Some(receiver) {
+                    return Err(EPERM);
+                }
+            }
+            _ => return Err(EINVAL),
+        }
+        if !self.windows.owns(target.process, target.window) {
+            return Err(ENOENT);
+        }
+        Ok(target)
     }
 }
 
@@ -73,6 +156,22 @@ pub enum GraphicsNode {
     FontCatalog,
     FontControl,
     Printer,
+    MessageControl,
+    MessageOpen(u8),
+    Clipboard,
+    ClipboardInfo,
+    ClipboardViewer,
+    ClipboardViewerEdit(u8),
+    WindowIdentity,
+    WindowRead(u32),
+    WindowRelease(u32),
+    UserEvent,
+    EventRead { process: u32, lease: u32 },
+    EventPost,
+    UserSend,
+    SentRead { process: u32, registration: u32 },
+    SentReply { process: u32, registration: u32 },
+    SentCall(u8),
 }
 
 impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
@@ -92,6 +191,13 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             b"gdifonts" if self.fonts.is_some() => Ok(GraphicsNode::FontCatalog),
             b"gdifontctl" if self.fonts.is_some() => Ok(GraphicsNode::FontControl),
             b"lpt1" if self.parallel.is_some() => Ok(GraphicsNode::Printer),
+            b"usermsg" if self.messages.is_some() => Ok(GraphicsNode::MessageControl),
+            b"userclipboard" if self.clipboard.is_some() => Ok(GraphicsNode::Clipboard),
+            b"userclipinfo" if self.clipboard.is_some() => Ok(GraphicsNode::ClipboardInfo),
+            b"userclipview" if self.clipboard.is_some() => Ok(GraphicsNode::ClipboardViewer),
+            b"userwindow" => Ok(GraphicsNode::WindowIdentity),
+            b"userevent" => Ok(GraphicsNode::UserEvent),
+            b"usersend" => Ok(GraphicsNode::UserSend),
             _ => StandardDevices.walk(DeviceNode::Root, name).map(GraphicsNode::Standard),
         }
     }
@@ -104,6 +210,13 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::FontCatalog => 4,
             GraphicsNode::FontControl => 5,
             GraphicsNode::Printer => 6,
+            GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => 7,
+            GraphicsNode::Clipboard => 8,
+            GraphicsNode::ClipboardInfo => 9,
+            GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => 10,
+            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost => 11,
+            GraphicsNode::ClipboardViewer | GraphicsNode::ClipboardViewerEdit(_) => 12,
+            GraphicsNode::UserSend | GraphicsNode::SentRead { .. } | GraphicsNode::SentReply { .. } | GraphicsNode::SentCall(_) => 13,
         };
         Qid {
             kind: 0,
@@ -118,8 +231,42 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::Hgc | GraphicsNode::Control => S_IFCHR | 0o200,
             GraphicsNode::FontCatalog => S_IFCHR | 0o444,
             GraphicsNode::FontControl | GraphicsNode::Printer => S_IFCHR | 0o222,
+            GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => S_IFCHR | 0o666,
+            GraphicsNode::Clipboard => S_IFCHR | 0o666,
+            GraphicsNode::ClipboardInfo => S_IFCHR | 0o444,
+            GraphicsNode::ClipboardViewer | GraphicsNode::ClipboardViewerEdit(_) => S_IFCHR | 0o666,
+            GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => S_IFCHR | 0o666,
+            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost => S_IFCHR | 0o666,
+            GraphicsNode::UserSend | GraphicsNode::SentRead { .. } | GraphicsNode::SentReply { .. } | GraphicsNode::SentCall(_) => S_IFCHR | 0o666,
         };
-        Stat::device(0, self.qid(node).path, mode)
+        let mut stat = Stat::device(0, self.qid(node).path, mode);
+        stat.st_rdev = match node {
+            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost => USER_EVENT_RDEV,
+            GraphicsNode::UserSend | GraphicsNode::SentRead { .. } | GraphicsNode::SentReply { .. } | GraphicsNode::SentCall(_) => USER_SEND_RDEV,
+            _ => stat.st_rdev,
+        };
+        stat
+    }
+
+    fn stat_open(&self, node: Self::Node, io_node: Self::Node) -> Result<Stat, u32> {
+        let mut stat = self.stat(node);
+        stat.st_size = match io_node {
+            GraphicsNode::EventRead { process, lease } => {
+                self.check_registration(process, lease)?;
+                self.events.pending_bytes(process) as i64
+            }
+            GraphicsNode::SentRead { process, registration } => {
+                self.check_registration(process, registration)?;
+                self.calls.pending_bytes(process) as i64
+            }
+            GraphicsNode::SentCall(slot) => {
+                let (process, registration) = self.calls.sender(slot)?;
+                self.check_registration(process, registration)?;
+                if self.calls.result(slot).is_ok() { USER_RESULT_BYTES as i64 } else { 0 }
+            }
+            _ => stat.st_size,
+        };
+        Ok(stat)
     }
 
     fn read_link(&mut self, _node: Self::Node, _output: &mut [u8]) -> Result<usize, u32> {
@@ -148,6 +295,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::FontCatalog | GraphicsNode::FontControl | GraphicsNode::Printer => {
                 Err(EACCES)
             }
+            GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => Err(EACCES),
+            GraphicsNode::ClipboardInfo if flags == O_RDONLY => Ok(()),
+            GraphicsNode::Clipboard | GraphicsNode::ClipboardInfo => Err(EACCES),
+            GraphicsNode::ClipboardViewer if flags == O_RDONLY => Ok(()),
+            GraphicsNode::ClipboardViewer | GraphicsNode::ClipboardViewerEdit(_) => Err(EACCES),
+            GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => Err(EACCES),
+            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost => Err(EACCES),
+            GraphicsNode::UserSend | GraphicsNode::SentRead { .. } | GraphicsNode::SentReply { .. } | GraphicsNode::SentCall(_) => Err(EACCES),
             GraphicsNode::Hgc if flags != O_WRONLY => Err(EACCES),
             GraphicsNode::Hgc if self.writer.is_some() || !self.display.graphics_mode() => {
                 Err(EBUSY)
@@ -159,17 +314,170 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
     }
 
+    fn open_io(&mut self, node: Self::Node, flags: u32, process: u32) -> Result<Self::Node, u32> {
+        if node == GraphicsNode::MessageControl && flags == O_RDWR {
+            let slot = self.messages.as_mut().ok_or(ENOENT)?.open()?;
+            return Ok(GraphicsNode::MessageOpen(slot));
+        }
+        if node == GraphicsNode::Clipboard && flags == O_RDWR {
+            self.clipboard.as_mut().ok_or(ENOENT)?.open(process)?;
+            return Ok(node);
+        }
+        if node == GraphicsNode::ClipboardViewer && flags == O_RDWR {
+            return self.viewers.open(process, &self.windows).map(GraphicsNode::ClipboardViewerEdit);
+        }
+        if node == GraphicsNode::WindowIdentity {
+            return match flags {
+                O_RDONLY => self.windows.reserve(process).map(GraphicsNode::WindowRead),
+                O_WRONLY if process != 0 => Ok(GraphicsNode::WindowRelease(process)),
+                O_WRONLY => Err(EPERM),
+                _ => Err(EACCES),
+            };
+        }
+        if node == GraphicsNode::UserEvent {
+            if process == 0 {
+                return Err(EPERM);
+            }
+            return match flags {
+                O_RDONLY => {
+                    let lease = self.windows.first_published(process).ok_or(ENOENT)?;
+                    Ok(GraphicsNode::EventRead { process, lease })
+                }
+                O_WRONLY => Ok(GraphicsNode::EventPost),
+                _ => Err(EACCES),
+            };
+        }
+        if node == GraphicsNode::UserSend {
+            if process == 0 {
+                return Err(EPERM);
+            }
+            let registration = self.windows.first_published(process).ok_or(ENOENT)?;
+            return match flags {
+                O_RDONLY => Ok(GraphicsNode::SentRead { process, registration }),
+                O_WRONLY => Ok(GraphicsNode::SentReply { process, registration }),
+                O_RDWR => self.calls.open(process, registration).map(GraphicsNode::SentCall),
+                _ => Err(EACCES),
+            };
+        }
+        self.open(node, flags)?;
+        Ok(node)
+    }
+
     fn read(&mut self, node: Self::Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
             GraphicsNode::FontCatalog => {
                 Ok(self.fonts.as_ref().ok_or(ENOENT)?.read(offset, output))
             }
             GraphicsNode::Standard(node) => StandardDevices.read(node, offset, output),
+            GraphicsNode::MessageOpen(slot) => {
+                self.messages.as_ref().ok_or(ENOENT)?.read(slot, offset, output)
+            }
+            GraphicsNode::Clipboard => self.clipboard.as_mut().ok_or(ENOENT)?.read(offset, output),
+            GraphicsNode::ClipboardInfo => self.clipboard.as_ref().ok_or(ENOENT)?.read_info(offset, output),
+            GraphicsNode::ClipboardViewer => self.viewers.read_head(offset, output),
+            GraphicsNode::ClipboardViewerEdit(index) => self.viewers.read(index, offset, output),
+            GraphicsNode::WindowRead(id) if offset == 0 => {
+                let result = output.get_mut(..4).ok_or(EINVAL)?;
+                self.windows.publish(id)?;
+                result.copy_from_slice(&id.to_le_bytes());
+                Ok(4)
+            }
+            GraphicsNode::WindowRead(_) => Ok(0),
+            GraphicsNode::EventRead { process, lease } => {
+                self.check_registration(process, lease)?;
+                let result = output.get_mut(..POSTED_USER_MESSAGE_BYTES).ok_or(EINVAL)?;
+                result.copy_from_slice(&self.events.take(process)?.to_bytes());
+                Ok(result.len())
+            }
+            GraphicsNode::SentRead { process, registration } => {
+                self.check_registration(process, registration)?;
+                let record = output.get_mut(..USER_CALL_BYTES).ok_or(EINVAL)?;
+                let (token, message) = self.calls.receive(process)?;
+                record[..4].copy_from_slice(&token.to_le_bytes());
+                record[4..].copy_from_slice(&message.to_bytes());
+                Ok(record.len())
+            }
+            GraphicsNode::SentCall(slot) => {
+                let (process, registration) = self.calls.sender(slot)?;
+                self.check_registration(process, registration)?;
+                let record = output.get_mut(..USER_RESULT_BYTES).ok_or(EINVAL)?;
+                let (errno, result) = self.calls.result(slot)?;
+                record[..4].copy_from_slice(&errno.to_le_bytes());
+                record[4..].copy_from_slice(&result.to_le_bytes());
+                Ok(record.len())
+            }
             _ => Err(EBADF),
         }
     }
 
     fn write(&mut self, node: Self::Node, offset: u64, bytes: &[u8]) -> Result<usize, u32> {
+        if node == GraphicsNode::Clipboard {
+            let windows = &self.windows;
+            return self.clipboard.as_mut().ok_or(ENOENT)?.write(offset, bytes, |process, id| windows.owns(process, id));
+        }
+        if let GraphicsNode::ClipboardViewerEdit(index) = node {
+            let owner = self.clipboard.as_ref().ok_or(ENOENT)?.owner_window();
+            return self.viewers.write(index, offset, bytes, &self.windows, &mut self.events, owner, self.message_clock);
+        }
+        if let GraphicsNode::WindowRelease(process) = node {
+            if offset != 0 {
+                return Err(EINVAL);
+            }
+            let window = u32::from_le_bytes(bytes.try_into().map_err(|_| EINVAL)?);
+            if self.windows.remove(process, window)? {
+                self.events.remove_window(window);
+                self.calls.remove_window(window);
+                self.discard_viewers(|viewer| viewer.window == window);
+                if self.windows.first_published(process).is_none() {
+                    self.events.reset_process(process);
+                }
+                if let Some(clipboard) = self.clipboard.as_mut() {
+                    clipboard.window_destroyed(window);
+                }
+            }
+            return Ok(bytes.len());
+        }
+        if node == GraphicsNode::EventPost {
+            let message = SessionMessage::from_bytes(bytes.try_into().map_err(|_| EINVAL)?);
+            // Reserved messages may carry local handles or driver state.
+            if message.id < WM_USER {
+                return Err(EINVAL);
+            }
+            let exists = if message.window == 0 {
+                self.windows.first_published(message.process).is_some()
+            } else {
+                self.windows.owns(message.process, message.window)
+            };
+            if !exists {
+                return Err(ENOENT);
+            }
+            self.events.post(message, (self.message_clock)()?)?;
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::SentCall(slot) = node {
+            let (process, registration) = self.calls.sender(slot)?;
+            self.check_registration(process, registration)?;
+            if offset != 0 {
+                return Err(EINVAL);
+            }
+            let message = self.call_target(process, bytes)?;
+            self.calls.initiate(slot, message)?;
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::SentReply { process, registration } = node {
+            self.check_registration(process, registration)?;
+            if offset != 0 || bytes.len() != USER_REPLY_BYTES {
+                return Err(EINVAL);
+            }
+            let [token, errno, value] = core::array::from_fn(|i| {
+                u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+            });
+            self.calls.reply(process, token, errno, value as i32)?;
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::MessageOpen(slot) = node {
+            return self.messages.as_mut().ok_or(ENOENT)?.write(slot, offset, bytes);
+        }
         if let GraphicsNode::Standard(node) = node {
             return StandardDevices.write(node, offset, bytes);
         }
@@ -237,6 +545,18 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::FontCatalog => self.fonts.as_mut().unwrap().close_reader(),
             GraphicsNode::FontControl => self.fonts.as_mut().unwrap().close_writer(),
             GraphicsNode::Printer => self.parallel.as_mut().unwrap().open = false,
+            GraphicsNode::MessageOpen(slot) => self.messages.as_mut().unwrap().close(slot),
+            GraphicsNode::Clipboard => {
+                let clipboard = self.clipboard.as_mut().unwrap();
+                if clipboard.close() {
+                    if let (Some(viewer), Ok(time)) = (self.viewers.chain.head(), (self.message_clock)()) {
+                        self.events.draw_clipboard(viewer, clipboard.owner_window(), time);
+                    }
+                }
+            }
+            GraphicsNode::ClipboardViewerEdit(index) => self.viewers.close(index),
+            GraphicsNode::SentCall(slot) => self.calls.close(slot),
+            GraphicsNode::WindowRead(id) => self.windows.cancel_reservation(id),
             _ => (),
         }
     }
@@ -250,7 +570,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         if node != GraphicsNode::Standard(DeviceNode::Root) {
             return Err(ENOTDIR);
         }
-        let entries: [Option<(GraphicsNode, &[u8])>; 5] = [
+        let entries: [Option<(GraphicsNode, &[u8])>; 12] = [
             Some((GraphicsNode::Hgc, b"hgc")),
             Some((GraphicsNode::Control, b"hgcctl")),
             self.fonts
@@ -262,6 +582,21 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             self.parallel
                 .as_ref()
                 .map(|_| (GraphicsNode::Printer, b"lpt1".as_slice())),
+            self.messages
+                .as_ref()
+                .map(|_| (GraphicsNode::MessageControl, b"usermsg".as_slice())),
+            self.clipboard
+                .as_ref()
+                .map(|_| (GraphicsNode::Clipboard, b"userclipboard".as_slice())),
+            self.clipboard
+                .as_ref()
+                .map(|_| (GraphicsNode::ClipboardInfo, b"userclipinfo".as_slice())),
+            self.clipboard
+                .as_ref()
+                .map(|_| (GraphicsNode::ClipboardViewer, b"userclipview".as_slice())),
+            Some((GraphicsNode::WindowIdentity, b"userwindow")),
+            Some((GraphicsNode::UserEvent, b"userevent")),
+            Some((GraphicsNode::UserSend, b"usersend")),
         ];
         let standard = DeviceNode::CHILDREN.into_iter()
             .map(|node| (GraphicsNode::Standard(node), node.name()));
@@ -335,6 +670,205 @@ mod tests {
     }
 
     #[test]
+    fn posted_messages_preserve_records_and_revoke_read_leases() {
+        use crate::EAGAIN;
+        use crate::ninep::{PostedSessionMessage, USER_MESSAGE_BYTES};
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        static NOW: AtomicU32 = AtomicU32::new(u32::MAX);
+
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(NOW.load(Relaxed)));
+        let register = |export: &mut GraphicsExport<'_, _>, process| {
+            let handle = export.open_io(GraphicsNode::WindowIdentity, O_RDONLY, process).unwrap();
+            let mut id = [0; 4];
+            assert_eq!(export.read(handle, 0, &mut id), Ok(4));
+            u32::from_le_bytes(id)
+        };
+        let window = register(&mut export, 10);
+        register(&mut export, 20);
+        assert_eq!(export.open_io(GraphicsNode::UserEvent, O_RDONLY, 0).err(), Some(EPERM));
+        assert_eq!(export.open_io(GraphicsNode::UserEvent, O_RDONLY, 30).err(), Some(ENOENT));
+        let post = export.open_io(GraphicsNode::UserEvent, O_WRONLY, 20).unwrap();
+        let reader = export.open_io(GraphicsNode::UserEvent, O_RDONLY, 10).unwrap();
+        let other = export.open_io(GraphicsNode::UserEvent, O_RDONLY, 20).unwrap();
+        let message = SessionMessage { process: 10, window, id: WM_USER, wparam: 0, lparam: -1 };
+        assert_eq!(export.write(post, 0, &message.to_bytes()[..19]), Err(EINVAL));
+        for wparam in 0..64 {
+            let pending = SessionMessage { wparam, ..message };
+            assert_eq!(export.write(post, 0, &pending.to_bytes()), Ok(USER_MESSAGE_BYTES));
+        }
+        assert_eq!(export.write(post, 0, &message.to_bytes()), Err(EAGAIN));
+        NOW.store(0, Relaxed);
+        let mut record = [0; POSTED_USER_MESSAGE_BYTES];
+        assert_eq!(export.read(other, 0, &mut record), Err(EAGAIN));
+        assert_eq!(export.read(reader, 0, &mut record[..USER_MESSAGE_BYTES]), Err(EINVAL));
+        assert_eq!(export.read(reader, 0, &mut record), Ok(POSTED_USER_MESSAGE_BYTES));
+        assert_eq!(PostedSessionMessage::from_bytes(record), PostedSessionMessage { message, time: u32::MAX });
+
+        let another = register(&mut export, 10);
+        let app = SessionMessage { window: 0, ..message };
+        assert_eq!(export.write(post, 0, &app.to_bytes()), Ok(USER_MESSAGE_BYTES));
+        let release = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 10).unwrap();
+        assert_eq!(export.write(release, 0, &window.to_le_bytes()), Ok(4));
+        assert_eq!(export.read(reader, 0, &mut record), Err(EBADF));
+        let reader = export.open_io(GraphicsNode::UserEvent, O_RDONLY, 10).unwrap();
+        assert_eq!(export.read(reader, 0, &mut record), Ok(POSTED_USER_MESSAGE_BYTES));
+        assert_eq!(PostedSessionMessage::from_bytes(record), PostedSessionMessage { message: app, time: 0 });
+        assert_eq!(export.read(reader, 0, &mut record), Err(EAGAIN));
+
+        assert_eq!(export.write(post, 0, &SessionMessage { window: another, ..message }.to_bytes()), Ok(USER_MESSAGE_BYTES));
+        export.reset_process(10);
+        register(&mut export, 10);
+        assert_eq!(export.read(reader, 0, &mut record), Err(EBADF));
+        let reader = export.open_io(GraphicsNode::UserEvent, O_RDONLY, 10).unwrap();
+        assert_eq!(export.read(reader, 0, &mut record), Err(EAGAIN));
+    }
+
+    #[test]
+    fn registered_messages_share_names_and_keep_replies_on_the_open_fid() {
+        const MSIZE: usize = 512;
+        let mut names = [0; 1024];
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_registered_messages(&mut names);
+        let mut server = Session::new(export, MSIZE as u32);
+        let mut buffer = [0; MSIZE];
+        let mut client = Client::new(&mut buffer, |output: &mut [u8], length| {
+            let mut input = [0; MSIZE];
+            input[..length].copy_from_slice(&output[..length]);
+            server.handle(&input[..length], output).map_err(|_| EINVAL)
+        });
+        client.negotiate().unwrap();
+        let (root, _) = client.attach(0, b"root", b"").unwrap();
+        let mut walk = || {
+            let Walk::Complete { fid, .. } = client.walk(root, &[b"usermsg"]).unwrap() else {
+                panic!("missing message registration device");
+            };
+            fid
+        };
+        let a = walk();
+        let b = walk();
+        let lookup = walk();
+        let missing = walk();
+        assert_eq!(client.open(a, O_RDONLY), Err(EACCES));
+        let first = client.open(a, O_RDWR).unwrap();
+        let second = client.open(b, O_RDWR).unwrap();
+        let lookup_file = client.open(lookup, O_RDWR).unwrap();
+        let missing_file = client.open(missing, O_RDWR).unwrap();
+        let mut reply = [0; 4];
+        assert_eq!(client.read(first, 0, &mut reply), Err(EINVAL));
+        assert_eq!(client.write(first, 0, b"bad\0name"), Err(EINVAL));
+        assert_eq!(client.write(first, 0, b"Name/\xe4"), Ok(6));
+        assert_eq!(client.write(missing_file, 0, &crate::ninep::clipboard_name_request(0xc001)), Ok(5));
+        assert_eq!(client.write(second, 0, b"other"), Ok(5));
+        assert_eq!(client.write(lookup_file, 0, &[0, 1]), Err(EINVAL));
+        let command = crate::ninep::clipboard_name_request(0xc000);
+        assert_eq!(client.write(lookup_file, 0, &command), Ok(command.len()));
+        assert_eq!(client.write(first, 0, b"again"), Err(EINVAL));
+        assert_eq!(client.read(second, 5, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), 0xc001);
+        assert_eq!(client.read(missing_file, 5, &mut reply), Ok(0));
+        assert_eq!(client.read(first, 6, &mut reply[..1]), Ok(1));
+        assert_eq!(client.read(first, 7, &mut reply[1..]), Ok(3));
+        assert_eq!(u32::from_le_bytes(reply), 0xc000);
+        assert_eq!(client.read(first, 10, &mut reply), Ok(0));
+        let mut name = [0; 8];
+        assert_eq!(client.read(lookup_file, 5, &mut name[..2]), Ok(2));
+        assert_eq!(client.read(lookup_file, 7, &mut name[2..]), Ok(4));
+        assert_eq!(&name[..6], b"Name/\xe4");
+        assert_eq!(client.read(lookup_file, 11, &mut name), Ok(0));
+        client.clunk(a).unwrap();
+
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"usermsg"]).unwrap() else {
+            panic!("missing message registration device");
+        };
+        let again = client.open(fid, O_RDWR).unwrap();
+        assert_eq!(client.read(again, 6, &mut reply), Err(EINVAL));
+        assert_eq!(client.write(again, 0, b"NAME/\xc4"), Ok(6));
+        assert_eq!(client.read(again, 6, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), 0xc000);
+    }
+
+    #[test]
+    fn clipboard_uses_the_open_fids_authenticated_process() {
+        const MSIZE: usize = 512;
+        let mut state = [0; 8];
+        let mut staging = [0; 8];
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut server = Session::new(GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_clipboard(&mut state, &mut staging), MSIZE as u32);
+        let process = Cell::new(0);
+        let mut frame = [0; MSIZE];
+        let mut client = Client::new(&mut frame, |buffer: &mut [u8], size| {
+            let mut input = [0; MSIZE];
+            input[..size].copy_from_slice(&buffer[..size]);
+            server.handle_for_process(&input[..size], buffer, process.get()).map_err(|_| EINVAL)
+        });
+        client.negotiate().unwrap();
+        let (root, _) = client.attach(0, b"root", b"").unwrap();
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"userclipboard"]).unwrap() else {
+            panic!("missing clipboard");
+        };
+        assert_eq!(client.open(fid, O_RDWR), Err(EPERM));
+        process.set(77);
+        let clipboard = client.open(fid, O_RDWR).unwrap();
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"userwindow"]).unwrap() else {
+            panic!("missing window registry");
+        };
+        let reserved = client.open(fid, O_RDONLY).unwrap();
+        let mut id = [0; 4];
+        assert_eq!(client.read(reserved, 0, &mut id), Ok(4));
+        client.clunk(fid).unwrap();
+        process.set(88);
+        assert_eq!(client.write(clipboard, 0, &[1, 66, 0, 0, 0, 42, 0, 0, 0]), Err(EINVAL));
+        assert_eq!(client.write(clipboard, 0, &[1, 42, 0, 0, 0]), Err(ENOENT));
+        let [a, b, c, d] = id;
+        assert_eq!(client.write(clipboard, 0, &[1, a, b, c, d]), Ok(5));
+        assert_eq!(client.write(clipboard, 5, &[2]), Ok(1));
+
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"userclipinfo"]).unwrap() else {
+            panic!("missing clipboard metadata");
+        };
+        let info = client.open(fid, O_RDONLY).unwrap();
+        let mut record = [0; 12];
+        assert_eq!(client.read(info, 0, &mut record), Ok(12));
+        assert_eq!(record, [77, 0, 0, 0, a, b, c, d, 0, 0, 0, 0]);
+
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"userwindow"]).unwrap() else {
+            panic!("missing window registry");
+        };
+        let writer = client.open(fid, O_WRONLY).unwrap();
+        assert_eq!(client.write(writer, 0, &id), Err(EPERM));
+        client.clunk(fid).unwrap();
+        process.set(77);
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"userwindow"]).unwrap() else {
+            panic!("missing window registry");
+        };
+        let writer = client.open(fid, O_WRONLY).unwrap();
+        assert_eq!(client.write(writer, 0, &id), Ok(4));
+        assert_eq!(client.write(clipboard, 6, &[2]), Ok(1));
+        assert_eq!(client.read(info, 0, &mut record), Ok(12));
+        assert_eq!(record, [0; 12]);
+    }
+
+    #[test]
     fn write_publishes_only_complete_frames_and_clunk_releases_writer() {
         const MSIZE: usize = 512;
         let visible = Cell::new((0, 0));
@@ -345,7 +879,7 @@ mod tests {
             enabled: &enabled,
             graphics: true,
             staging: [0; HGC_FRAME_BYTES],
-        });
+        }, || Ok(0));
         let mut server = Session::new(export, MSIZE as u32);
         let mut storage = [0; MSIZE];
         let mut client = Client::new(&mut storage, |buffer: &mut [u8], input_len| {

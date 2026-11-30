@@ -1,6 +1,11 @@
-use dcpu32_gdi::{BitmapHandle, ColorRef, DcHandle, Gdi, Object, ObjectInfo, Rop3};
+use dcpu32_gdi::{
+    BitmapHandle, ColorRef, DcHandle, Gdi, Object, ObjectInfo, Region, RegionKind, Rop3,
+};
 
-use crate::{Error, Point, Rect, User, WindowHandle, GRAY_PATTERN};
+use crate::{
+    paint::with_client_dc, rects::offset_rect, windows::origin, Error, Point, Rect, User,
+    WindowHandle, GRAY_PATTERN,
+};
 
 /// For the built-in shapes, a zero width or height uses the nominal border
 /// size of one pixel. The caller keeps a supplied bitmap alive until replaced.
@@ -35,6 +40,14 @@ impl CaretState {
 pub(crate) struct Caret {
     state: Option<CaretState>,
     interval: u32,
+    painted: Option<PaintedCaret>,
+}
+
+struct PaintedCaret {
+    image: CaretImage,
+    display: DcHandle,
+    origin: Point,
+    visible: Region,
 }
 
 impl Caret {
@@ -42,6 +55,7 @@ impl Caret {
         Self {
             state: None,
             interval: 500,
+            painted: None,
         }
     }
 }
@@ -76,6 +90,7 @@ impl User {
                 )
             }
         };
+        self.clock_anchored = true;
         self.replace_caret(Some(CaretState {
             image: CaretImage {
                 owner,
@@ -161,8 +176,10 @@ impl User {
     /// How long the input adapter can wait before the next visible blink.
     pub fn caret_blink_timeout(&self) -> Option<u32> {
         let caret = self.caret.state?;
-        (caret.hidden == 0 && self.is_window_visible(caret.image.owner))
-            .then_some(caret.deadline.wrapping_sub(self.now))
+        (caret.hidden == 0
+            && self.is_window_visible(caret.image.owner)
+            && !self.is_iconic(caret.image.owner))
+        .then_some(caret.deadline.wrapping_sub(self.now))
     }
 
     pub(crate) fn advance_caret_blink(&mut self) {
@@ -199,7 +216,118 @@ impl User {
     }
 
     pub(crate) fn caret_image(&self, owner: WindowHandle) -> Option<CaretImage> {
+        if self.is_iconic(owner) {
+            return None;
+        }
         self.matching_caret(Some(owner))?.image()
+    }
+
+    pub(crate) fn caret_overlaps_paint(
+        &self,
+        owner: WindowHandle,
+        display: DcHandle,
+        origin: Point,
+        visible: &Region,
+    ) -> bool {
+        self.caret_image(owner).is_some_and(|image| {
+            visible
+                .rectangles()
+                .iter()
+                .any(|&rect| !image.rect.intersection(local_rect(rect, origin)).is_empty())
+        }) || self.caret.painted.as_ref().is_some_and(|painted| {
+            painted.display == display
+                && painted.image.owner == owner
+                && visible
+                    .rectangles()
+                    .iter()
+                    .any(|&rect| painted.visible.intersects(rect))
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn remove_painted_caret(
+        &mut self,
+        gdi: &mut Gdi<'_>,
+        display: DcHandle,
+    ) -> Result<(), Error> {
+        if let Some(painted) = self
+            .caret
+            .painted
+            .as_ref()
+            .filter(|painted| painted.display == display)
+        {
+            draw_caret(
+                gdi,
+                display,
+                painted.image,
+                painted.origin,
+                &painted.visible,
+            )?;
+            self.caret.painted = None;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(crate) fn paint_caret(
+        &mut self,
+        owner: WindowHandle,
+        gdi: &mut Gdi<'_>,
+        display: DcHandle,
+    ) -> Result<(), Error> {
+        let Some(image) = self.caret_image(owner) else {
+            return Ok(());
+        };
+        let origin = origin(self.client_screen_rect(owner)?);
+        let mut bounds = image.rect.intersection(self.get_client_rect(owner)?);
+        if bounds.is_empty() {
+            return Ok(());
+        }
+        offset_rect(&mut bounds, origin.x, origin.y)?;
+        let mut visible = self.visible_region(owner)?;
+        visible.intersect_rect(bounds);
+        if visible.kind() != RegionKind::Empty {
+            self.remove_painted_caret(gdi, display)?;
+            draw_caret(gdi, display, image, origin, &visible)?;
+            self.caret.painted = Some(PaintedCaret {
+                image,
+                display,
+                origin,
+                visible,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard_painted_caret(&mut self) {
+        self.caret.painted = None;
+    }
+
+    pub(crate) fn discard_copied_caret(&mut self, display: DcHandle, copied: &Region) {
+        if let Some(painted) = self.caret.painted.as_ref() {
+            if painted.display == display
+                && copied
+                    .rectangles()
+                    .iter()
+                    .any(|&rect| painted.visible.intersects(rect))
+            {
+                let image = painted.image;
+                self.discard_painted_caret();
+                self.invalidate_caret(image.owner, image.rect);
+            }
+        }
+    }
+
+    pub(crate) fn caret_rect(&self, owner: WindowHandle) -> Option<Rect> {
+        self.matching_caret(Some(owner))
+            .map(|caret| caret.image.rect)
+    }
+
+    pub(crate) fn move_caret_rect(&mut self, owner: WindowHandle, rect: Rect) {
+        if let Some(mut caret) = self.matching_caret(Some(owner)) {
+            caret.image.rect = rect;
+            self.replace_caret(Some(caret));
+        }
     }
 
     fn matching_caret(&self, owner: Option<WindowHandle>) -> Option<CaretState> {
@@ -221,6 +349,29 @@ impl User {
             }
         }
     }
+}
+
+#[inline(never)]
+fn draw_caret(
+    gdi: &mut Gdi<'_>,
+    display: DcHandle,
+    image: CaretImage,
+    origin: Point,
+    visible: &Region,
+) -> Result<(), dcpu32_gdi::Error> {
+    let bounds = local_rect(visible.bounds(), origin);
+    with_client_dc(gdi, display, origin, visible, |gdi, dc| {
+        image.draw(gdi, dc, bounds)
+    })
+}
+
+fn local_rect(screen: Rect, origin: Point) -> Rect {
+    Rect::new(
+        screen.left - origin.x,
+        screen.top - origin.y,
+        screen.right - origin.x,
+        screen.bottom - origin.y,
+    )
 }
 
 impl CaretImage {

@@ -1,9 +1,10 @@
 use dcpu32_gdi::{BackgroundMode, BrushHandle, ColorRef, DcHandle, Gdi, PenHandle, Rop3};
 
 use crate::{
-    Class, ClassHandle, Error, Message, Name, Point, Rect, User, WindowHandle, GRAY_PATTERN,
-    MAX_CLASS_NAME_BYTES, WM_ENABLE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETFOCUS, WM_USER,
+    rects::frame_edges, Class, ClassHandle, Error, Message, Name, Point, Rect, User,
+    WindowHandle, GRAY_PATTERN, HTTRANSPARENT, MAX_CLASS_NAME_BYTES, WM_ENABLE, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_PAINT, WM_SETFOCUS, WM_USER,
 };
 
 pub const BM_GETCHECK: u32 = WM_USER;
@@ -11,6 +12,10 @@ pub const BM_SETCHECK: u32 = WM_USER + 1;
 pub const BM_GETSTATE: u32 = WM_USER + 2;
 pub const BM_SETSTATE: u32 = WM_USER + 3;
 pub const BN_CLICKED: i32 = 0;
+pub const BN_PAINT: i32 = 1;
+pub const BN_HILITE: i32 = 2;
+pub const BN_UNHILITE: i32 = 3;
+pub const BN_DISABLE: i32 = 4;
 const VK_SPACE: u32 = 0x20;
 
 pub(crate) const BUTTON_CLASS: (Name<MAX_CLASS_NAME_BYTES>, Class) = (
@@ -30,12 +35,14 @@ pub enum ButtonKind {
     Radio,
     ThreeState,
     AutoThreeState,
+    GroupBox,
+    UserDefined,
 }
 
 impl ButtonKind {
     fn max_check(self) -> u32 {
         match self {
-            Self::Push | Self::DefaultPush => 0,
+            Self::Push | Self::DefaultPush | Self::GroupBox | Self::UserDefined => 0,
             Self::Check | Self::AutoCheck | Self::Radio => 1,
             Self::ThreeState | Self::AutoThreeState => 2,
         }
@@ -64,6 +71,28 @@ pub(crate) struct Button {
     checked: u32,
     pressed: bool,
     press: Option<Press>,
+    caption_height: i32,
+    notifying_paint: bool,
+}
+
+impl Button {
+    /// The caption and border are opaque. The area below the caption and
+    /// inside the border is left to the dialog and its other controls.
+    pub(crate) fn group_coverage(self, rect: Rect) -> Option<[Rect; 4]> {
+        if self.kind != ButtonKind::GroupBox {
+            return None;
+        }
+        let split = rect
+            .top
+            .saturating_add(self.caption_height)
+            .min(rect.bottom);
+        Some([
+            Rect::new(rect.left, rect.top, rect.right, split),
+            Rect::new(rect.left, split, rect.left + 1, rect.bottom),
+            Rect::new(rect.right - 1, split, rect.right, rect.bottom),
+            Rect::new(rect.left, rect.bottom - 1, rect.right, rect.bottom),
+        ])
+    }
 }
 
 impl User {
@@ -81,6 +110,8 @@ impl User {
             checked: 0,
             pressed: false,
             press: None,
+            caption_height: 14,
+            notifying_paint: false,
         });
         if spec.visible {
             self.show_window(handle, true)?;
@@ -95,11 +126,38 @@ impl User {
             .ok_or(Error::InvalidWindow)
     }
 
-    fn set_button_pressed(&mut self, handle: WindowHandle, pressed: bool) -> Result<(), Error> {
-        let button = self.button_mut(handle)?;
+    fn set_button_pressed(
+        &mut self,
+        handle: WindowHandle,
+        pressed: bool,
+    ) -> Result<(), Error> {
+        let node = self.window_mut(handle)?;
+        let button = node.button.as_mut().ok_or(Error::InvalidWindow)?;
         if button.pressed != pressed {
             button.pressed = pressed;
+            let notify = button.kind == ButtonKind::UserDefined && !node.destroying;
             self.invalidate_rect(handle, None, true)?;
+            if notify {
+                self.notify_control(handle, if pressed { BN_HILITE } else { BN_UNHILITE });
+            }
+        }
+        Ok(())
+    }
+
+    fn notify_user_button_paint(&mut self, handle: WindowHandle) -> Result<(), Error> {
+        if !self.is_window_visible(handle) || self.button_mut(handle)?.notifying_paint {
+            return Ok(());
+        }
+        self.button_mut(handle)?.notifying_paint = true;
+        self.notify_control(handle, BN_PAINT);
+        if self.is_window_visible(handle) && self.button_mut(handle)?.pressed {
+            self.notify_control(handle, BN_HILITE);
+        }
+        if self.is_window_visible(handle) && !self.is_window_enabled(handle) {
+            self.notify_control(handle, BN_DISABLE);
+        }
+        if let Ok(button) = self.button_mut(handle) {
+            button.notifying_paint = false;
         }
         Ok(())
     }
@@ -113,7 +171,11 @@ impl User {
         }
     }
 
-    fn finish_button_press(&mut self, handle: WindowHandle, activate: bool) -> Result<(), Error> {
+    fn finish_button_press(
+        &mut self,
+        handle: WindowHandle,
+        activate: bool,
+    ) -> Result<(), Error> {
         let button = self.button_mut(handle)?;
         let press = button.press.take();
         if activate {
@@ -126,11 +188,11 @@ impl User {
                 button.checked = (button.checked + 1) % states;
             }
         }
-        self.set_button_pressed(handle, false)?;
         if press == Some(Press::Mouse) && self.get_capture() == Some(handle) {
             self.release_capture();
         }
-        if activate {
+        self.set_button_pressed(handle, false)?;
+        if activate && self.is_window_enabled(handle) && self.is_window_visible(handle) {
             self.invalidate_rect(handle, None, true)?;
             self.notify_control(handle, BN_CLICKED);
         }
@@ -143,6 +205,13 @@ impl User {
         msg: Message,
     ) -> Result<Option<i32>, Error> {
         let button = self.window(handle)?.button.ok_or(Error::InvalidWindow)?;
+        if button.kind == ButtonKind::GroupBox {
+            return Ok(match msg.id {
+                WM_NCHITTEST => Some(HTTRANSPARENT),
+                BM_GETCHECK | BM_SETCHECK | BM_GETSTATE | BM_SETSTATE => Some(0),
+                _ => None,
+            });
+        }
         let focused = self.get_focus() == Some(handle);
         let available = self.is_window_enabled(handle) && self.is_window_visible(handle);
         match msg.id {
@@ -162,6 +231,9 @@ impl User {
                 ));
             }
             BM_SETSTATE => self.set_button_pressed(handle, msg.wparam != 0)?,
+            WM_PAINT if button.kind == ButtonKind::UserDefined => {
+                self.notify_user_button_paint(handle)?;
+            }
             WM_SETFOCUS => self.invalidate_rect(handle, None, true)?,
             WM_KILLFOCUS | WM_ENABLE if msg.id == WM_KILLFOCUS || !available => {
                 self.finish_button_press(handle, false)?;
@@ -209,11 +281,15 @@ impl User {
         bounds: Rect,
         gdi: &mut Gdi<'_>,
         dc: DcHandle,
+        colors: crate::control_color::ControlPaint,
     ) -> Result<(), dcpu32_gdi::Error> {
         let window = self.window(handle).unwrap();
         let button = window.button.unwrap();
         let text = window.title.as_bytes();
         let enabled = self.is_window_enabled(handle);
+        if let Some([caption, ..]) = button.group_coverage(bounds) {
+            return render_group_box(bounds, caption, text, enabled, gdi, dc, colors);
+        }
         gdi.set_background_mode(dc, BackgroundMode::Transparent)?;
         let extent = gdi.text_extent(dc, text)?;
         let y = bounds.bottom.saturating_sub(extent.y).max(0) / 2;
@@ -223,10 +299,10 @@ impl User {
             } else {
                 1
             };
-            frame_button(gdi, dc, bounds, width, button.pressed)?;
+            frame_button(gdi, dc, bounds, width, button.pressed, colors)?;
             bounds.right.saturating_sub(extent.x).max(0) / 2
         } else {
-            gdi.pat_blt(dc, bounds, Rop3::WHITENESS)?;
+            colors.erase(gdi, dc, bounds)?;
             let side = bounds.right.min(bounds.bottom).min(12);
             let top = (bounds.bottom - side) / 2;
             let marker = Rect::new(0, top, side, top + side);
@@ -239,7 +315,7 @@ impl User {
                     gdi.ellipse(dc, inset(marker, 2))?;
                 }
             } else {
-                frame_button(gdi, dc, marker, 1, button.pressed)?;
+                frame_button(gdi, dc, marker, 1, button.pressed, colors)?;
                 let check = inset(marker, 3);
                 if button.checked == 1 && !check.is_empty() {
                     gdi.pat_blt(
@@ -261,9 +337,9 @@ impl User {
         let color = if !enabled {
             ColorRef::rgb(85, 85, 85)
         } else if button.kind.max_check() == 0 && button.pressed {
-            ColorRef::WHITE
+            colors.background
         } else {
-            ColorRef::BLACK
+            colors.text
         };
         gdi.set_text_color(dc, color)?;
         if !text.is_empty() {
@@ -272,18 +348,76 @@ impl User {
         let underline = y.saturating_add(extent.y);
         if self.get_focus() == Some(handle) && underline < bounds.bottom - 1 {
             let end = x.saturating_add(extent.x).min(bounds.right);
-            gdi.pat_blt(
-                dc,
-                Rect::new(x, underline, end, underline + 1),
-                if color == ColorRef::WHITE {
-                    Rop3::WHITENESS
-                } else {
-                    Rop3::BLACKNESS
-                },
-            )?;
+            gdi.fill_solid_rect(dc, Rect::new(x, underline, end, underline + 1), color)?;
         }
         Ok(())
     }
+
+    pub(crate) fn prepare_group_box_paint(
+        &mut self,
+        handle: WindowHandle,
+        gdi: &Gdi<'_>,
+        dc: DcHandle,
+    ) -> Result<(), Error> {
+        let button = self.button_mut(handle)?;
+        if button.kind == ButtonKind::GroupBox {
+            let height = gdi.text_metrics(dc)?.height.clamp(1, i32::MAX as u32) as i32;
+            if height != button.caption_height {
+                button.caption_height = height;
+                self.invalidate_desktop();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn render_group_box(
+    bounds: Rect,
+    caption: Rect,
+    text: &[u8],
+    enabled: bool,
+    gdi: &mut Gdi<'_>,
+    dc: DcHandle,
+    colors: crate::control_color::ControlPaint,
+) -> Result<(), dcpu32_gdi::Error> {
+    let line = caption.top + (caption.bottom - caption.top) / 2;
+    let frame = Rect::new(bounds.left, line, bounds.right, bounds.bottom);
+    colors.erase(gdi, dc, caption)?;
+    for edge in frame_edges(frame) {
+        if !edge.is_empty() {
+            gdi.pat_blt(dc, edge, Rop3::BLACKNESS)?;
+        }
+    }
+    if !text.is_empty() && caption.right - caption.left > 2 {
+        let extent = gdi.text_extent(dc, text)?;
+        let x = (caption.left + 6).min(caption.right - 2);
+        let left = (x - 2).max(caption.left + 1);
+        let right = x
+            .saturating_add(extent.x)
+            .saturating_add(2)
+            .min(caption.right - 1);
+        colors.erase(gdi, dc, Rect::new(left, line, right, line + 1))?;
+        gdi.intersect_clip_rect(
+            dc,
+            Rect::new(
+                caption.left + 1,
+                caption.top,
+                caption.right - 1,
+                caption.bottom,
+            ),
+        )?;
+        gdi.set_background_mode(dc, BackgroundMode::Transparent)?;
+        gdi.set_text_color(
+            dc,
+            if enabled {
+                colors.text
+            } else {
+                ColorRef::rgb(85, 85, 85)
+            },
+        )?;
+        gdi.text_out(dc, Point::new(x, caption.top), text)?;
+    }
+    Ok(())
 }
 
 fn button_window_proc(user: &mut User, message: Message) -> i32 {
@@ -312,11 +446,19 @@ fn frame_button(
     rect: Rect,
     width: i32,
     pressed: bool,
+    colors: crate::control_color::ControlPaint,
 ) -> Result<(), dcpu32_gdi::Error> {
-    gdi.pat_blt(dc, rect, Rop3::BLACKNESS)?;
     let inside = inset(rect, width);
-    if !pressed && !inside.is_empty() {
-        gdi.pat_blt(dc, inside, Rop3::WHITENESS)?;
+    if pressed || inside.is_empty() {
+        return gdi.fill_solid_rect(dc, rect, ColorRef::BLACK);
     }
-    Ok(())
+    for edge in [
+        Rect::new(rect.left, rect.top, rect.right, inside.top),
+        Rect::new(rect.left, inside.bottom, rect.right, rect.bottom),
+        Rect::new(rect.left, inside.top, inside.left, inside.bottom),
+        Rect::new(inside.right, inside.top, rect.right, inside.bottom),
+    ] {
+        gdi.fill_solid_rect(dc, edge, ColorRef::BLACK)?;
+    }
+    colors.erase(gdi, dc, inside)
 }

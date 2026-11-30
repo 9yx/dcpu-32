@@ -1,4 +1,4 @@
-use dcpu32_gdi::{BackgroundMode, ColorRef, DcHandle, Gdi, Rop3};
+use dcpu32_gdi::{BackgroundMode, DcHandle, Gdi};
 
 use crate::{
     messages::CONTROL_REPEAT_TIMER,
@@ -764,6 +764,7 @@ impl User {
         bounds: Rect,
         gdi: &mut Gdi<'_>,
         dc: DcHandle,
+        colors: crate::control_color::ControlPaint,
     ) -> Result<(), dcpu32_gdi::Error> {
         let list = self.listbox(window).unwrap();
         let scrollbar = self
@@ -776,7 +777,9 @@ impl User {
         if let Some(strip) = strip {
             bounds.right = strip.left;
         }
-        gdi.pat_blt(dc, bounds, Rop3::WHITENESS)?;
+        let background = colors.background;
+        let ink = colors.text;
+        colors.erase(gdi, dc, bounds)?;
         gdi.set_background_mode(dc, BackgroundMode::Transparent)?;
         let selection = list
             .drag
@@ -786,23 +789,17 @@ impl User {
             let y = (index - list.first) as i32 * list.row_height;
             let selected = selection & (1u32 << index) != 0;
             if selected {
-                gdi.pat_blt(
+                gdi.fill_solid_rect(
                     dc,
                     Rect::new(0, y, bounds.right, y.saturating_add(list.row_height)),
-                    Rop3::BLACKNESS,
+                    ink,
                 )?;
             }
-            gdi.set_text_color(
-                dc,
-                if selected {
-                    ColorRef::WHITE
-                } else {
-                    ColorRef::BLACK
-                },
-            )?;
+            let foreground = if selected { background } else { ink };
+            gdi.set_text_color(dc, foreground)?;
             gdi.text_out(dc, Point::new(2, y), list.items[index].text.as_bytes())?;
             if self.get_focus() == Some(window) && cursor == Some(index) {
-                gdi.pat_blt(
+                gdi.fill_solid_rect(
                     dc,
                     Rect::new(
                         bounds.right - 1,
@@ -810,21 +807,19 @@ impl User {
                         bounds.right,
                         y.saturating_add(list.row_height),
                     ),
-                    if selected {
-                        Rop3::WHITENESS
-                    } else {
-                        Rop3::BLACKNESS
-                    },
+                    foreground,
                 )?;
             }
         }
         if let Some((bar, strip)) = scrollbar.zip(strip) {
             gdi.offset_viewport_origin(dc, Point::new(strip.left, strip.top))?;
             bar.render(
+                self,
                 Rect::new(0, 0, strip.right - strip.left, strip.bottom - strip.top),
                 false,
                 gdi,
                 dc,
+                self.default_control_paint(),
             )?;
         }
         Ok(())

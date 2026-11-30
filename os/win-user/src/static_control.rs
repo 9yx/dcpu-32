@@ -1,9 +1,9 @@
 use dcpu32_gdi::{BackgroundMode, ColorRef, DcHandle, Gdi, Rop3};
 
 use crate::{
-    text_layout::draw_text_contents, Class, ClassHandle, Error, Message, Name, Point, Rect,
-    TextAlignment, TextFormat, User, WindowHandle, GRAY_PATTERN, HTTRANSPARENT,
-    MAX_CLASS_NAME_BYTES, WM_NCHITTEST,
+    rects::frame_edges, text_layout::draw_text_contents, Class, ClassHandle, Error, Message,
+    Name, Point, Rect, TextAlignment, TextFormat, User, WindowHandle, GRAY_PATTERN,
+    HTTRANSPARENT, MAX_CLASS_NAME_BYTES, WM_NCHITTEST,
 };
 
 pub(crate) const STATIC_CLASS: (Name<MAX_CLASS_NAME_BYTES>, Class) = (
@@ -58,16 +58,17 @@ impl User {
         bounds: Rect,
         gdi: &mut Gdi<'_>,
         dc: DcHandle,
+        colors: crate::control_color::ControlPaint,
     ) -> Result<(), dcpu32_gdi::Error> {
         match kind {
             StaticKind::Text(horizontal) => {
                 let text = self.window(handle).unwrap().title.as_bytes();
                 let ink = if self.is_window_enabled(handle) {
-                    ColorRef::BLACK
+                    colors.text
                 } else {
                     ColorRef::rgb(85, 85, 85)
                 };
-                gdi.pat_blt(dc, bounds, Rop3::WHITENESS)?;
+                colors.erase(gdi, dc, bounds)?;
                 gdi.set_background_mode(dc, BackgroundMode::Transparent)?;
                 gdi.set_text_color(dc, ink)?;
                 draw_text_contents(
@@ -99,18 +100,6 @@ fn static_window_proc(user: &mut User, message: Message) -> i32 {
     } else {
         user.def_window_proc(message)
     }
-}
-
-pub(crate) fn frame_edges(rect: Rect) -> [Rect; 4] {
-    if rect.is_empty() {
-        return [Rect::default(); 4];
-    }
-    [
-        Rect::new(rect.left, rect.top, rect.right, rect.top + 1),
-        Rect::new(rect.left, rect.bottom - 1, rect.right, rect.bottom),
-        Rect::new(rect.left, rect.top + 1, rect.left + 1, rect.bottom - 1),
-        Rect::new(rect.right - 1, rect.top + 1, rect.right, rect.bottom - 1),
-    ]
 }
 
 fn fill_static(

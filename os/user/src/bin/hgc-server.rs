@@ -6,7 +6,8 @@ use dcpu32_user::{
     copy_from_caller, copy_to_caller,
     ninep::{FrameSink, GraphicsExport, Session, HGC_STRIDE},
     receive, reply,
-    EIO, EPERM,
+    time::monotonic_micros,
+    EIO, EPERM, GRAPHICS_PROCESS_RESET,
 };
 
 dcpu32_user::entry!(run);
@@ -26,6 +27,9 @@ const PRINTER_CONTROL: usize = 0x3be;
 const SELECT_AND_RELEASE_INIT: u32 = 0x0c;
 const STROBE: u32 = 1;
 static mut FONT_STORAGE: [u8; 256 * 1024] = [0; 256 * 1024];
+static mut MESSAGE_STORAGE: [u8; 64 * 1024] = [0; 64 * 1024];
+static mut CLIPBOARD_STORAGE: [u8; 64 * 1024] = [0; 64 * 1024];
+static mut CLIPBOARD_STAGING: [u8; 64 * 1024] = [0; 64 * 1024];
 // CDMAGDA.DRV mode tables at 1:017A and 1:0186, followed by start address 0.
 const GRAPHICS_TIMING: [u8; 14] = [0x35, 0x2d, 0x2e, 7, 0x5b, 2, 0x57, 0x57, 2, 3, 0, 0, 0, 0];
 const TEXT_TIMING: [u8; 14] = [
@@ -152,15 +156,22 @@ impl FrameSink for Hercules {
 }
 
 fn run() -> i32 {
-    // The graphics service runs once and is the only owner of the catalog storage.
+    // The graphics service runs once per session and owns this storage.
     let fonts = unsafe { &mut *core::ptr::addr_of_mut!(FONT_STORAGE) };
-    let export = GraphicsExport::new(Hercules::start())
+    let messages = unsafe { &mut *core::ptr::addr_of_mut!(MESSAGE_STORAGE) };
+    let clipboard = unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_STORAGE) };
+    let staging = unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_STAGING) };
+    let export = GraphicsExport::new(Hercules::start(), || {
+        monotonic_micros().map(|micros| (micros / 1_000) as u32)
+    })
         .with_fonts(fonts)
+        .with_registered_messages(messages)
+        .with_clipboard(clipboard, staging)
         .with_parallel_port(send_parallel);
     let mut session = Session::new(export, IO_BUFFER_MAX as u32);
     let mut input = [0; IO_BUFFER_MAX];
     let mut output = [0; IO_BUFFER_MAX];
-    while let Some((caller, [request, _, _, capacity])) = receive() {
+    while let Some((caller, [request, origin, _, capacity])) = receive() {
         let request = request as usize;
         let capacity = capacity as usize;
         let result = if caller != SERVER_PID {
@@ -171,8 +182,17 @@ fn run() -> i32 {
             let input = &mut input[..request];
             copy_from_caller(caller, input)
                 .and_then(|()| {
+                    if origin & GRAPHICS_PROCESS_RESET != 0 {
+                        let process = origin & !GRAPHICS_PROCESS_RESET;
+                        if input != [0] || process == 0 {
+                            return Err(EINVAL);
+                        }
+                        session.export_mut().reset_process(process);
+                        output[0] = 0;
+                        return Ok(1);
+                    }
                     session
-                        .handle(input, &mut output[..capacity])
+                        .handle_for_process(input, &mut output[..capacity], origin)
                         .map_err(|_| EINVAL)
                 })
                 .and_then(|size| copy_to_caller(caller, &output[..size]).map(|()| size as u32))

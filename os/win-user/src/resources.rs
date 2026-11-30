@@ -1,7 +1,34 @@
 //! USER's payload formats over resources already loaded by the caller.
+pub use crate::bitmap_resource::{bitmap_resource, load_bitmap, BitmapResource};
 pub use dcpu32_ne_resources::{InvalidResource, ResourceId, Resources};
 
+use crate::Error;
+use dcpu32_gdi::DeviceProfile;
+
 const RT_STRING: ResourceId<'static> = ResourceId::Number(6);
+
+pub(crate) const fn display_bitmap_divisor(profile: DeviceProfile) -> u32 {
+    match profile {
+        // CDMAGDA.DRV OEMBIN 1 gives equal horizontal and vertical divisors.
+        DeviceProfile::Hercules => 2,
+        DeviceProfile::MemoryRgb => 1,
+    }
+}
+
+/// Look in an application module, then in the display driver's resources.
+pub(crate) fn find_display_resource<'a>(
+    application: Option<&Resources<'a>>,
+    display_driver: Option<&Resources<'a>>,
+    kind: ResourceId<'_>,
+    id: ResourceId<'_>,
+) -> Result<Option<&'a [u8]>, Error> {
+    for module in [application, display_driver].into_iter().flatten() {
+        if let Some(data) = module.find(kind, id).map_err(|_| Error::InvalidResource)? {
+            return Ok(Some(data));
+        }
+    }
+    Ok(None)
+}
 
 /// Copy a length-prefixed ANSI resource string into a caller buffer.
 ///

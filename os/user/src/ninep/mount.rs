@@ -604,9 +604,6 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn stat_open(&mut self, handle: RemoteHandle) -> Result<Option<Stat>, u32> {
-        if self.device == DEV_MOUNT_ID {
-            return Ok(None);
-        }
         let file = self.file(handle)?.file;
         match self.client.getattr(file.fid, self.device) {
             Ok((qid, stat)) => Ok(Some(super::placed::mounted_stat(qid, stat))),

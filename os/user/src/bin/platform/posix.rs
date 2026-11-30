@@ -1,9 +1,11 @@
 //! Server entry adapter shared by the direct and 9P boot profiles.
 
 use dcpu32_os_abi::IO_BUFFER_MAX;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
-    exchange_graphics, ninep::{ArchiveMount, Session, StandardDevices, TerminalConnection},
+    exchange_graphics_for_process, ninep::{ArchiveMount, Session, StandardDevices, TerminalConnection},
+    notify_graphics_reset,
     receive_event_until, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
     time::{clock_gettime, monotonic_micros, CLOCK_REALTIME},
     terminal_access, terminal_foreground, terminal_readiness, terminal_session, terminal_signal,
@@ -19,12 +21,15 @@ static mut DEVICE_MOUNT: ArchiveMount<'static> = ArchiveMount::devices(
     exchange_devices,
 ).with_terminal(unsafe { &mut *core::ptr::addr_of_mut!(TERMINAL_CONNECTION) });
 static mut USE_GRAPHICS_ENDPOINT: bool = false;
+// Only the POSIX service dispatches here. The kernel supplies this PID
+// separately from the application's request words.
+static GRAPHICS_CALLER: AtomicU32 = AtomicU32::new(0);
 
 fn exchange_devices(frame: &mut [u8], request: usize) -> Result<usize, u32> {
     // These globals belong to the single POSIX service task. The client
     // request and local server reply occupy separate buffers.
     if unsafe { USE_GRAPHICS_ENDPOINT } {
-        return exchange_graphics(frame, request);
+        return exchange_graphics_for_process(frame, request, GRAPHICS_CALLER.load(Relaxed));
     }
     let session = unsafe { &mut *core::ptr::addr_of_mut!(DEVICE_SESSION) };
     let mut reply = [0; IO_BUFFER_MAX];
@@ -46,12 +51,25 @@ fn get() -> Result<Option<u8>, u32> {
 const UART_ENABLE: *mut u32 = 0xffff_200c as *mut u32;
 const UART_ACK: *mut u32 = 0xffff_2010 as *mut u32;
 
+fn reset_graphics(process: u32) {
+    if unsafe { USE_GRAPHICS_ENDPOINT } {
+        let _ = notify_graphics_reset(process);
+    }
+}
+
+fn prepare_exec(caller: u32, image: &[u8], args: &[u8]) -> Result<(), u32> {
+    exec_caller(caller, image, args)?;
+    // The new image starts only after the POSIX reply commits it.
+    reset_graphics(caller);
+    Ok(())
+}
+
 pub const fn service<'a, D: BlockDevice>(
     disk: D,
     scratch: &'a mut [u8],
     tmpfs: &'a mut [u8],
 ) -> Server<'a, D> {
-    Server::with_process_ops(disk, fork_caller, exec_caller, scratch)
+    Server::with_process_ops(disk, fork_caller, prepare_exec, scratch)
         .with_buffer_copy(copy_to_caller)
         .with_input_copy(copy_from_caller)
         .with_terminal_foreground(terminal_foreground)
@@ -101,7 +119,10 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
         }
         match event {
             ServerEvent::Call(caller, request) => {
-                let sent = match server.request(caller, request, put, |_| get()) {
+                GRAPHICS_CALLER.store(caller, Relaxed);
+                let response = server.request(caller, request, put, |_| get());
+                GRAPHICS_CALLER.store(0, Relaxed);
+                let sent = match response {
                     Some(words) => match server.reply_credentials(caller, request, words) {
                         Some(ids) => reply_with_credentials(caller, ids),
                         None => reply_to_client(caller, words),
@@ -113,7 +134,10 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                     return 1;
                 }
             }
-            ServerEvent::Exit(pid) => server.process_exited(pid),
+            ServerEvent::Exit(pid) => {
+                server.process_exited(pid);
+                reset_graphics(pid);
+            }
             ServerEvent::Interrupt(pid) => {
                 if !server.cancel_io(pid) || !cancel_deferred(pid) {
                     return 1;

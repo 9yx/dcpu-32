@@ -103,7 +103,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [tools/dcpu32-rust](tools/dcpu32-rust) | Сборка Cargo-проекта и генерация машинного кода DCPU-32 |
 | [guest](guest) | Отдельный Cargo workspace с SDK и приложением `hello` |
 | [os/gdi](os/gdi/src) | 32-битные контексты, графические объекты и растеризация GDI в гостевых приложениях |
-| [os/win-user](os/win-user/src) | 32-битные окна, сообщения и перерисовка через GDI · [запуск окна USER](os/win-user.md) |
+| [os/win-user](os/win-user/src) | 32-битные окна и перерисовка через GDI · [запуск USER, межпроцессные сообщения и буфер обмена через 9P](os/win-user.md) |
 | [os/ne-resources](os/ne-resources/src/lib.rs) | Общая таблица ресурсов NE для строк USER и шрифтов GDI |
 | [Каталог шрифтов GDI](os/user/src/ninep/font_session.rs) | Общие регистрации NE-шрифтов через `/dev/gdifontctl` и `/dev/gdifonts` · [гостевой запуск и сценарий](os/gdi.md) |
 | [os](os/README.md) | Микроядро, POSIX-служба, серверы 9P и [запуск гостевой программы](os/README.md#как-запускается-новая-программа) |

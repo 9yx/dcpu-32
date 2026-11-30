@@ -1,72 +1,72 @@
 ordinal	oem_export	oem_entry	implementation	native_entry	remaining
-1	MESSAGEBOX	01:718C	pending		Dialog templates, modality and focus navigation
+1	MESSAGEBOX	01:718C	partial	message_box.rs::message_box	Native dialog, result buttons and icons; system modality across processes and OEM private flags pending
 2	EXITWINDOWS	0A:0000	pending		Graphical session and application lifecycle over existing guest OS services
 3	ENABLEOEMLAYER	0A:01C5	pending		Session input and hardware adapter behavior
 4	DISABLEOEMLAYER	0A:019E	pending		Session input and hardware adapter behavior
 5	INITAPP	01:2FFC	pending		Graphical session and application lifecycle over existing guest OS services
 6	POSTQUITMESSAGE	01:2FB6	partial	messages.rs::post_quit_message	Process-local queue; native wait adapter and per-task/broadcast semantics
-10	SETTIMER	01:5092	partial	messages.rs::set_timer	Native clock port and window timers; application/thread timers and timer callbacks
-11	SETSYSTEMTIMER	01:5096	pending		Establish OEM behavior and implement the corresponding native operation
-12	KILLTIMER	01:511F	partial	messages.rs::kill_timer	Native clock port and window timers; application/thread timers and timer callbacks
-13	GETTICKCOUNT	01:5079	partial	messages.rs::get_tick_count	Native clock port and window timers; application/thread timers and timer callbacks
-14	GETTIMERRESOLUTION	01:5083	pending		Establish OEM behavior and implement the corresponding native operation
-15	GETCURRENTTIME	01:520C	pending		Establish OEM behavior and implement the corresponding native operation
-16	CLIPCURSOR	01:56DA	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
-17	GETCURSORPOS	01:319F	partial	messages.rs::get_cursor_pos	Position from injected mouse input; session cursor and guest input adapter
+10	SETTIMER	01:5092	partial	messages.rs::set_timer_with_proc	Window and application timers with native callbacks and monotonic clock; cross-process timer ownership and OEM clock hardware remain
+11	SETSYSTEMTIMER	01:5096	partial	messages.rs::set_system_timer	Separate WM_SYSTIMER messages and reserved slots; cross-process system ownership and OEM clock hardware remain
+12	KILLTIMER	01:511F	partial	messages.rs::kill_timer_for	Cancels process-local windowless and window timers; cross-process task ownership remains
+13	GETTICKCOUNT	01:5079	partial	messages.rs::get_tick_count	Process-local sample of native monotonic clock; OEM tick hardware remains
+14	GETTIMERRESOLUTION	01:5083	native	messages.rs::get_timer_resolution	
+15	GETCURRENTTIME	01:520C	native	messages.rs::get_current_time	
+16	CLIPCURSOR	01:56DA	native	cursors.rs::clip_cursor	
+17	GETCURSORPOS	01:319F	partial	cursors.rs::get_cursor_pos	Live screen position from guest input and SetCursorPos; physical mouse adapter pending
 18	SETCAPTURE	01:2F51	partial	windows.rs::set_capture	Session-wide routing and window activation policy
 19	RELEASECAPTURE	01:2F6A	partial	windows.rs::release_capture	Session-wide routing and window activation policy
-20	SETDOUBLECLICKTIME	01:2CDA	pending		Session input and hardware adapter behavior
-21	GETDOUBLECLICKTIME	01:2CF8	pending		Session input and hardware adapter behavior
+20	SETDOUBLECLICKTIME	01:2CDA	partial	messages.rs::set_double_click_time	32-bit timing and client click recognition; session-wide setting requires a shared graphical session
+21	GETDOUBLECLICKTIME	01:2CF8	partial	messages.rs::get_double_click_time	Reads the USER instance setting; cross-process visibility pending
 22	SETFOCUS	01:2D1A	partial	windows.rs::set_focus	Session-wide routing and window activation policy
 23	GETFOCUS	01:2D11	partial	windows.rs::get_focus	Session-wide routing and window activation policy
-24	REMOVEPROP	01:0AD7	pending		Window/class metadata and named properties
-25	GETPROP	01:0A96	pending		Window/class metadata and named properties
-26	SETPROP	01:0A11	pending		Window/class metadata and named properties
-27	ENUMPROPS	01:0B3E	pending		Window/class metadata and named properties
+24	REMOVEPROP	01:0AD7	partial	properties.rs::remove_prop	Names and integer atoms; KERNEL string atom handles pending
+25	GETPROP	01:0A96	partial	properties.rs::get_prop	Names and integer atoms; KERNEL string atom handles pending
+26	SETPROP	01:0A11	partial	properties.rs::set_prop	Names and integer atoms; KERNEL string atom handles pending
+27	ENUMPROPS	01:0B3E	native	properties.rs::enum_props	
 28	CLIENTTOSCREEN	01:5AA3	partial	windows.rs::client_to_screen	Client geometry exists; non-client layout and desktop routing are pending
 29	SCREENTOCLIENT	01:5AA9	partial	windows.rs::screen_to_client	Client geometry exists; non-client layout and desktop routing are pending
-30	WINDOWFROMPOINT	01:5A76	partial	windows.rs::window_from_point	Client geometry exists; non-client layout and desktop routing are pending
-31	ISICONIC	01:5B47	pending		Establish OEM behavior and implement the corresponding native operation
-32	GETWINDOWRECT	01:5B28	partial	windows.rs::get_window_rect	Window styles, non-client geometry, minimize and restore semantics
-33	GETCLIENTRECT	01:5ADA	partial	windows.rs::get_client_rect	Window styles, non-client geometry, minimize and restore semantics
+30	WINDOWFROMPOINT	01:5A76	partial	windows.rs::window_from_point	Geometry query and pointer routing resolve framed regions; the immutable WindowFromPoint query uses geometry and stock transparency
+31	ISICONIC	01:5B47	native	iconic.rs::is_iconic	
+32	GETWINDOWRECT	01:5B28	partial	windows.rs::get_window_rect	Outer bounds for framed, iconic and restored windows; remaining window styles and session semantics
+33	GETCLIENTRECT	01:5ADA	partial	windows.rs::get_client_rect	Client geometry accounts for border, caption, menu and the current standard scroll bars
 34	ENABLEWINDOW	01:30F4	partial	windows.rs::enable_window	Process-local window tree; Win16 owner and cross-task semantics
 35	ISWINDOWENABLED	01:5B4B	partial	windows.rs::is_window_enabled	Process-local window tree; Win16 owner and cross-task semantics
-36	GETWINDOWTEXT	01:5B8C	partial	windows.rs::get_window_text	Borrowed window title or single-line EDIT text; custom text message and other controls
-37	SETWINDOWTEXT	01:5BAC	partial	windows.rs::set_window_text	Safe text slice updates window titles and EDIT; custom text message and other controls
-38	GETWINDOWTEXTLENGTH	01:5B70	partial	windows.rs::get_window_text_length	Native byte length and default WM_GETTEXTLENGTH; custom handlers and remaining controls
-39	BEGINPAINT	01:195C	partial	paint.rs::begin_paint	Visible-region rendering exists; native paint lifetime, caret and erase messages
-40	ENDPAINT	01:1A43	partial	paint.rs::paint	Native scoped GDI restore; explicit BeginPaint/EndPaint pairing is pending
-41	CREATEWINDOW	01:022E	partial	windows.rs::create_window	Window styles, non-client geometry, minimize and restore semantics
-42	SHOWWINDOW	01:0E44	partial	windows.rs::show_window	Window styles, non-client geometry, minimize and restore semantics
-43	CLOSEWINDOW	01:0D0A	pending		Establish OEM behavior and implement the corresponding native operation
-44	OPENICON	01:0CEB	pending		Establish OEM behavior and implement the corresponding native operation
+36	GETWINDOWTEXT	01:5B8C	native	windows.rs::get_window_text_into	
+37	SETWINDOWTEXT	01:5BAC	native	windows.rs::set_window_text	
+38	GETWINDOWTEXTLENGTH	01:5B70	native	windows.rs::get_window_text_length	
+39	BEGINPAINT	01:195C	partial	paint.rs::begin_paint_dc	Class DC, update clipping, class brush and caret hiding; non-client paint pending
+40	ENDPAINT	01:1A43	partial	paint.rs::end_paint	Restores visibility and caret, releases destroyed windows' sessions; live geometry pending
+41	CREATEWINDOW	01:022E	partial	windows.rs::create_window	Frame styles available through create_window_with_frame; remaining window styles and session ownership
+42	SHOWWINDOW	01:0E44	partial	iconic.rs::show_window_mode	Typed visibility, open, no-activation, icon slot, fullscreen, zoom peer notifications, swap and column selection; OEM minimums and popup zoom messages pending
+43	CLOSEWINDOW	01:0D0A	partial	iconic.rs::close_window	Icon placement, popup hiding, child exclusion and retiling of managed columns; class icons pending
+44	OPENICON	01:0CEB	partial	iconic.rs::open_icon	Restores and activates in the column over the icon or at retained native geometry; OEM sizing minimums pending
 45	BRINGWINDOWTOTOP	01:1F59	partial	windows.rs::bring_window_to_top	Session-wide routing and window activation policy
 46	GETPARENT	01:1C0F	partial	windows.rs::get_parent	Process-local window tree; Win16 owner and cross-task semantics
 47	ISWINDOW	01:5C6E	partial	windows.rs::is_window	Process-local window tree; Win16 owner and cross-task semantics
 48	ISCHILD	01:5D5D	partial	windows.rs::is_child	Process-local window tree; Win16 owner and cross-task semantics
 49	ISWINDOWVISIBLE	01:0E16	partial	windows.rs::is_window_visible	Process-local window tree; Win16 owner and cross-task semantics
-50	FINDWINDOW	07:0184	pending		Establish OEM behavior and implement the corresponding native operation
+50	FINDWINDOW	07:0184	partial	windows.rs::find_window	Process-local top-level match with OEM single-byte caption folding; session and DBCS pending
 51	ISTWOBYTECHARPREFIX	06:00C9	pending		OEM character conversion and keyboard/locale behavior
-52	ANYPOPUP	01:07C1	pending		Establish OEM behavior and implement the corresponding native operation
+52	ANYPOPUP	01:07C1	partial	windows.rs::any_popup	Visible process-local application popups; session-wide enumeration pending
 53	DESTROYWINDOW	01:07CE	partial	windows.rs::destroy_window	Process-local window tree; Win16 owner and cross-task semantics
-54	ENUMWINDOWS	01:7943	pending		Establish OEM behavior and implement the corresponding native operation
-55	ENUMCHILDWINDOWS	01:795B	pending		Establish OEM behavior and implement the corresponding native operation
+54	ENUMWINDOWS	01:7943	partial	windows.rs::enum_windows	Process-local tiled, iconic and popup lists; session desktop pending
+55	ENUMCHILDWINDOWS	01:795B	native	windows.rs::enum_child_windows	
 56	MOVEWINDOW	01:1F86	partial	windows.rs::move_window	Window styles, non-client geometry, minimize and restore semantics
-57	REGISTERCLASS	07:0000	partial	windows.rs::register_class	Class metadata, instance ownership and standard control text messages
+57	REGISTERCLASS	07:0000	partial	windows.rs::register_class	Common, per-window and class DC styles; remaining class metadata and module ownership
 58	GETCLASSNAME	07:00D9	partial	windows.rs::get_class_name	Class metadata, instance ownership and standard control text messages
 59	SETACTIVEWINDOW	01:2F34	partial	windows.rs::set_active_window	Session-wide routing and window activation policy
 60	GETACTIVEWINDOW	01:67CC	partial	windows.rs::get_active_window	Session-wide routing and window activation policy
-61	SCROLLWINDOW	01:42F1	pending		Standard controls and their window messages
-62	SETSCROLLPOS	08:1077	partial	scrollbar.rs::set_scroll_pos	SB_CTL with 32-bit position and redraw flag; standard window bars pending
-63	GETSCROLLPOS	08:1020	partial	scrollbar.rs::get_scroll_pos	SB_CTL with 32-bit position; standard window bars pending
-64	SETSCROLLRANGE	08:1148	partial	scrollbar.rs::set_scroll_range	SB_CTL with signed 32-bit limits and redraw flag; standard window bars pending
-65	GETSCROLLRANGE	08:10C5	partial	scrollbar.rs::get_scroll_range	SB_CTL with 32-bit bounds; standard window bars pending
-66	GETDC	01:34F6	pending		USER-managed drawing context, lifetime and corresponding GDI operations
-67	GETWINDOWDC	01:3507	pending		USER-managed drawing context, lifetime and corresponding GDI operations
-68	RELEASEDC	01:3517	pending		USER-managed drawing context, lifetime and corresponding GDI operations
-69	SETCURSOR	01:3457	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
-70	SETCURSORPOS	01:316D	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
-71	SHOWCURSOR	01:349B	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+61	SCROLLWINDOW	01:42F1	partial	scroll.rs::scroll_window	Clipped client scrolling, child and caret movement; USER-managed display DC pending
+62	SETSCROLLPOS	08:1077	native	scrollbar.rs::set_scroll_pos_for	Signed 32-bit position, redraw flag and control or window target
+63	GETSCROLLPOS	08:1020	native	scrollbar.rs::get_scroll_pos_for	Signed 32-bit position for controls and standard window scroll bars
+64	SETSCROLLRANGE	08:1148	native	scrollbar.rs::set_scroll_range_for	Signed 32-bit endpoints and dynamic standard window bars
+65	GETSCROLLRANGE	08:10C5	native	scrollbar.rs::get_scroll_range_for	Signed 32-bit endpoints for controls and standard window scroll bars
+66	GETDC	01:34F6	partial	display_dc.rs::get_dc	Common, CS_OWNDC and CS_CLASSDC client DCs; live geometry refresh pending
+67	GETWINDOWDC	01:3507	partial	display_dc.rs::get_window_dc	Common whole-window DC; full non-client chrome and geometry refresh pending
+68	RELEASEDC	01:3517	partial	display_dc.rs::release_dc	Common and persistent DC release; window destruction cleanup at next acquisition
+69	SETCURSOR	01:3457	native	cursors.rs::set_cursor	
+70	SETCURSORPOS	01:316D	partial	cursors.rs::set_cursor_pos	Clamped software position and mouse move; physical input adapter pending
+71	SHOWCURSOR	01:349B	native	cursors.rs::show_cursor	
 72	SETRECT	01:5DCC	native	rects.rs::set_rect	
 73	SETRECTEMPTY	01:5DF7	native	rects.rs::set_rect_empty	
 74	COPYRECT	01:5E19	native	rects.rs::copy_rect	
@@ -76,75 +76,75 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 78	INFLATERECT	01:5ECF	native	rects.rs::inflate_rect	
 79	INTERSECTRECT	01:5EFA	native	rects.rs::intersect_rect	
 80	UNIONRECT	01:5F5B	native	rects.rs::union_rect	
-81	FILLRECT	01:5FE9	pending		USER-managed drawing context, lifetime and corresponding GDI operations
-82	INVERTRECT	01:6032	pending		USER-managed drawing context, lifetime and corresponding GDI operations
-83	FRAMERECT	01:60E9	pending		USER-managed drawing context, lifetime and corresponding GDI operations
-84	DRAWICON	01:32C6	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
-85	DRAWTEXT	0E:0000	partial	text_layout.rs::draw_text	GDI text measurement, alignment, word wrapping, line spacing and clip preservation; tabs, bare CR and exact legacy formatting remain
-86	ICONSIZE	01:3419	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+81	FILLRECT	01:5FE9	native	rects.rs::fill_rect	
+82	INVERTRECT	01:6032	native	rects.rs::invert_rect	
+83	FRAMERECT	01:60E9	native	rects.rs::frame_rect	
+84	DRAWICON	01:32C6	native	icons.rs::draw_icon	
+85	DRAWTEXT	0E:0000	partial	text_layout.rs::draw_text	GDI measurement and drawing, alignment, wrapping, line spacing, CR and LF pairs, fixed tab stops and clip preservation; OEM flag packing and remaining delimiter and alignment quirks
+86	ICONSIZE	01:3419	native	icons.rs::icon_size	
 87	DIALOGBOX	0E:03EE	partial	modal_dialog.rs::dialog_box	Modal loop, nested ownership, focus restoration and quit propagation; OEM message filters, remaining templates and shared-session modality
 88	ENDDIALOG	0E:051E	partial	modal_dialog.rs::end_dialog	Native 32-bit result including during WM_INITDIALOG; OEM enable, hide and activation timing inside the callback remains
-89	CREATEDIALOG	0D:0000	partial	dialog.rs::create_dialog	NE templates, modeless lifetime, WM_INITDIALOG and supported EDIT, BUTTON, STATIC, LISTBOX and named SCROLLBAR styles; remaining classes, custom controls, OEM dialog styles and decorations
-90	ISDIALOGMESSAGE	0D:09D1	partial	dialog.rs::is_dialog_message	Control WM_GETDLGCODE, Tab and Shift-Tab, arrow groups, edit select-all on focus, OEM OK and Cancel keys in dialogs and ordinary windows; remaining keyboard translation and mnemonic routing
+89	CREATEDIALOG	0D:0000	partial	dialog.rs::create_dialog	NE templates, modeless lifetime, WM_INITDIALOG and supported EDIT, BUTTON including GROUPBOX and USERBUTTON, STATIC, LISTBOX and named SCROLLBAR styles; remaining classes, custom controls and OEM decorations
+90	ISDIALOGMESSAGE	0D:09D1	partial	dialog.rs::is_dialog_message	Control WM_GETDLGCODE, Tab and Shift-Tab, arrow groups, edit select-all on focus, OEM OK and Cancel keys in dialogs and ordinary windows; remaining legacy keyboard translation
 91	GETDLGITEM	0D:04B6	native	dialog.rs::get_dlg_item	
-92	SETDLGITEMTEXT	0D:04EB	partial	dialog.rs::set_dlg_item_text	Typed string slice and native text path; custom-control text handlers
-93	GETDLGITEMTEXT	0D:0520	partial	dialog.rs::get_dlg_item_text	NUL-terminated output buffer and native text path; custom-control text handlers
-94	SETDLGITEMINT	0D:0612	pending		Dialog templates, modality and focus navigation
-95	GETDLGITEMINT	0D:06B9	pending		Dialog templates, modality and focus navigation
+92	SETDLGITEMTEXT	0D:04EB	native	dialog.rs::set_dlg_item_text	
+93	GETDLGITEMTEXT	0D:0520	native	dialog.rs::get_dlg_item_text	
+94	SETDLGITEMINT	0D:0612	native	dialog.rs::set_dlg_item_int	
+95	GETDLGITEMINT	0D:06B9	native	dialog.rs::get_dlg_item_int	
 96	CHECKRADIOBUTTON	0D:091F	native	dialog.rs::check_radio_button	
 97	CHECKDLGBUTTON	0D:059C	native	dialog.rs::check_dlg_button	
 98	ISDLGBUTTONCHECKED	0D:05D6	native	dialog.rs::is_dlg_button_checked	
 99	DLGDIRSELECT	1A:0324	partial	directory.rs::dlg_dir_select	POSIX file names and directory names with slash, bounded output; DOS drive and extension syntax pending
 100	DLGDIRLIST	1A:0000	partial	directory.rs::dlg_dir_list	POSIX path and process cwd, leaf pattern, directory navigation, list and caption, user-space POSIX 9P adapter; DOS drive and attribute semantics pending
 101	SENDDLGITEMMESSAGE	0D:055C	native	dialog.rs::send_dlg_item_message	
-102	ADJUSTWINDOWRECT	0D:095B	pending		Establish OEM behavior and implement the corresponding native operation
+102	ADJUSTWINDOWRECT	0D:095B	native	windows.rs::adjust_window_rect	
 103	MAPDIALOGRECT	0D:08A2	native	dialog.rs::map_dialog_rect	
 104	MESSAGEBEEP	01:5D28	pending		Session input and hardware adapter behavior
-105	FLASHWINDOW	01:4862	pending		Establish OEM behavior and implement the corresponding native operation
-106	GETKEYSTATE	01:2D01	pending		Session input and hardware adapter behavior
-107	DEFWINDOWPROC	01:612A	partial	windows.rs::def_window_proc	Close and paint validation, menu clicks and default SC_CLOSE; remaining default messages and system actions are pending
-108	GETMESSAGE	01:21DD	partial	messages.rs::get_message	Process-local queue; native wait adapter and per-task/broadcast semantics
-109	PEEKMESSAGE	01:21D9	partial	messages.rs::peek_message	Process-local queue; native wait adapter and per-task/broadcast semantics
-110	POSTMESSAGE	01:20EB	partial	messages.rs::post_message	Process-local queue; native wait adapter and per-task/broadcast semantics
-111	SENDMESSAGE	01:247D	partial	messages.rs::send_message	Process-local queue; native wait adapter and per-task/broadcast semantics
-112	WAITMESSAGE	01:21A1	pending		Establish OEM behavior and implement the corresponding native operation
+105	FLASHWINDOW	01:4862	partial	windows.rs::flash_window	Synchronous WM_NCACTIVATE, previous visual state, caption, dialog frame, icon and menu-owner suppression; redraw uses the native paint cycle and OEM task switch suppression remains
+106	GETKEYSTATE	01:2D01	native	messages.rs::get_key_state	
+107	DEFWINDOWPROC	01:612A	partial	windows.rs::def_window_proc	Default hit testing, WM_NCACTIVATE, free/tiled caption move, icon drag, scroll bars and size boxes; remaining default actions
+108	GETMESSAGE	01:21DD	partial	messages.rs::get_message	Reads local and imported application posts. POSIX demo pumps nonqueued cross-process calls when waiting with console and timers
+109	PEEKMESSAGE	01:21D9	partial	messages.rs::peek_message	Filters local and imported session posts with optional removal. Session pump supplied by the POSIX adapter
+110	POSTMESSAGE	01:20EB	partial	messages.rs::post_message, programs/src/user_files/window_session.rs::post_window_message	Local posts and directed scalar session posts through 9P implemented. Broadcast and reserved cross-process message types pending
+111	SENDMESSAGE	01:247D	partial	messages.rs::send_message, programs/src/user_files/sent_messages.rs::send_window_message	Immediate local call and directed scalar cross-process call through POSIX and 9P. Clipboard viewer notifications support authenticated forwarding. Other system messages, broadcast and OEM retrieval ordering pending
+112	WAITMESSAGE	01:21A1	native	messages.rs::wait_message	
 113	TRANSLATEMESSAGE	01:22FD	partial	messages.rs::translate_message	Uses injected keyboard map; OEM modifier, dead key and input driver semantics
-114	DISPATCHMESSAGE	01:23B7	partial	windows.rs::dispatch_message	Timer-procedure branch and cross-task dispatch
-115	REPLYMESSAGE	01:214B	pending		Message routing and window procedure semantics
-116	POSTAPPMESSAGE	01:20E7	pending		Message routing and window procedure semantics
+114	DISPATCHMESSAGE	01:23B7	partial	windows.rs::dispatch_message	Window and timer-procedure dispatch; cross-task dispatch remains
+115	REPLYMESSAGE	01:214B	native	messages.rs::reply_message	Releases the innermost waiting cross-process sender and leaves the window procedure running. First reply wins
+116	POSTAPPMESSAGE	01:20E7	partial	programs/src/user_files/window_session.rs::post_app_message	Posts scalar user messages asynchronously to a registered PID. Receiver sees no HWND. Reserved cross-process message types pending
 117	SENDAPPMESSAGE	01:2478	pending		Message routing and window procedure semantics
-118	REGISTERWINDOWMESSAGE	01:30E3	pending		Message routing and window procedure semantics
-119	GETMESSAGEPOS	01:2F98	pending		Message routing and window procedure semantics
-120	GETMESSAGETIME	01:2F77	pending		Message routing and window procedure semantics
+118	REGISTERWINDOWMESSAGE	01:30E3	native	programs/src/user_files.rs::register_window_message	32-bit return value, shared graphical-session registry over POSIX and 9P, OEM case folding and integer atom syntax
+119	GETMESSAGEPOS	01:2F98	partial	messages.rs::get_message_pos	Local messages preserve posting position. Imported posts use the receiving USER cursor until session pointer state is available
+120	GETMESSAGETIME	01:2F77	native	messages.rs::get_message_time	Preserves the queue timestamp for local and imported posts. The graphics service stamps imported posts using the kernel monotonic clock
 121	SETWINDOWSHOOK	01:25ED	pending		Message routing and window procedure semantics
-122	CALLWINDOWPROC	01:2410	pending		Message routing and window procedure semantics
+122	CALLWINDOWPROC	01:2410	native	windows/metadata.rs::call_window_proc	
 123	CALLMSGFILTER	01:5A27	pending		Message routing and window procedure semantics
-124	UPDATEWINDOW	01:31BC	partial	paint.rs::update_window	Visible-region rendering exists; native paint lifetime, caret and erase messages
+124	UPDATEWINDOW	01:31BC	partial	paint.rs::update_window	Synchronous WM_PAINT for visible windows and children; non-client paint integration pending
 125	INVALIDATERECT	01:5279	partial	paint.rs::invalidate_rect	Visible-region rendering exists; native paint lifetime, caret and erase messages
 126	INVALIDATERGN	01:5275	partial	paint.rs::invalidate_rgn	Visible-region rendering exists; native paint lifetime, caret and erase messages
 127	VALIDATERECT	01:5269	partial	paint.rs::validate_rect	Visible-region rendering exists; native paint lifetime, caret and erase messages
 128	VALIDATERGN	01:5265	partial	paint.rs::validate_rgn	Visible-region rendering exists; native paint lifetime, caret and erase messages
-129	GETCLASSWORD	01:5BD2	pending		Window/class metadata and named properties
-130	SETCLASSWORD	01:5C06	pending		Window/class metadata and named properties
-131	GETCLASSLONG	01:5BD2	pending		Window/class metadata and named properties
-132	SETCLASSLONG	01:5C13	pending		Window/class metadata and named properties
-133	GETWINDOWWORD	01:5BCF	pending		Window/class metadata and named properties
-134	SETWINDOWWORD	01:5C03	pending		Window/class metadata and named properties
-135	GETWINDOWLONG	01:5BCF	pending		Window/class metadata and named properties
-136	SETWINDOWLONG	01:5C10	pending		Window/class metadata and named properties
-137	OPENCLIPBOARD	17:0000	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-138	CLOSECLIPBOARD	17:006A	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-139	EMPTYCLIPBOARD	17:00A1	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-140	GETCLIPBOARDOWNER	17:01CC	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-141	SETCLIPBOARDDATA	17:01E2	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-142	GETCLIPBOARDDATA	17:02CC	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-143	COUNTCLIPBOARDFORMATS	17:032B	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-144	ENUMCLIPBOARDFORMATS	17:0341	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-145	REGISTERCLIPBOARDFORMAT	17:03AC	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-146	GETCLIPBOARDFORMATNAME	17:03CC	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-147	SETCLIPBOARDVIEWER	17:03FD	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-148	GETCLIPBOARDVIEWER	17:04B7	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
-149	CHANGECLIPBOARDCHAIN	17:042E	pending		Shared clipboard owner, formats, locking and viewer notifications over guest IPC/9P
+129	GETCLASSWORD	01:5BD2	partial	windows/metadata.rs::get_class_word	Extra bytes, sizes, background, class icon and cursor, native styles; owning module pending
+130	SETCLASSWORD	01:5C06	partial	windows/metadata.rs::set_class_word	Extra bytes, class cursor and double-click style; brush and class icon use typed setters; other class resource and style fields pending
+131	GETCLASSLONG	01:5BD2	partial	windows/metadata.rs::get_class_long	Extra bytes and typed get_class_procedure; class menu resource pending
+132	SETCLASSLONG	01:5C13	partial	windows/metadata.rs::set_class_long	Extra bytes and typed set_class_procedure; class menu resource pending
+133	GETWINDOWWORD	01:5BCF	partial	windows/metadata.rs::get_window_word	Extra bytes, parent and control ID; owning instance and caption handle pending
+134	SETWINDOWWORD	01:5C03	partial	windows/metadata.rs::set_window_word	Extra bytes and control ID; owning instance, parent mutation and caption handle pending
+135	GETWINDOWLONG	01:5BCF	partial	windows/metadata.rs::get_window_long	Extra bytes, typed window procedure and current frame style; remaining window styles
+136	SETWINDOWLONG	01:5C10	partial	windows/metadata.rs::set_window_long	Extra bytes, typed window procedure and transactional changes of frame style; remaining writable styles
+137	OPENCLIPBOARD	17:0000	partial	programs/src/user_files/clipboard.rs::open_clipboard	Session-wide exclusive open fid checks a registered USER window against the authenticated process; OEM same-window reentry pending
+138	CLOSECLIPBOARD	17:006A	partial	programs/src/user_files/clipboard.rs::close_clipboard	Closes the last reference, cancels incomplete transfer and queues a redraw to the first viewer when changed. Initial synchronous delivery pending
+139	EMPTYCLIPBOARD	17:00A1	partial	programs/src/user_files/clipboard.rs::empty_clipboard	Clears data and assigns the open fid's process and window; WM_DESTROYCLIPBOARD pending
+140	GETCLIPBOARDOWNER	17:01CC	native	programs/src/user_files/clipboard.rs::get_clipboard_owner	Returns the registered session window and process. Clears on window destruction, process exit and successful exec
+141	SETCLIPBOARDDATA	17:01E2	partial	programs/src/user_files/clipboard.rs::set_clipboard_data	Publishes complete byte data by format; delayed rendering and typed GDI object ownership pending
+142	GETCLIPBOARDDATA	17:02CC	partial	programs/src/user_files/clipboard.rs::get_clipboard_data	Copies eager data from the selected format; delayed rendering and typed GDI objects pending
+143	COUNTCLIPBOARDFORMATS	17:032B	native	programs/src/user_files/clipboard.rs::count_clipboard_formats	Reads session count regardless of which application has the clipboard open
+144	ENUMCLIPBOARDFORMATS	17:0341	native	programs/src/user_files/clipboard.rs::enum_clipboard_formats	Enumerates the current formats in insertion order while the clipboard is open
+145	REGISTERCLIPBOARDFORMAT	17:03AC	native	programs/src/user_files.rs::register_clipboard_format	Shares RegisterWindowMessage atom identity and OEM integer syntax over POSIX and 9P
+146	GETCLIPBOARDFORMATNAME	17:03CC	native	programs/src/user_files.rs::get_clipboard_format_name	Shared first-spelling lookup, bounded NUL termination, predefined and missing formats, and the OEM 0xbfff boundary
+147	SETCLIPBOARDVIEWER	17:03FD	partial	programs/src/user_files/clipboard.rs::set_clipboard_viewer	Adds an authenticated window to the head, delivers WM_DRAWCLIPBOARD inline and returns the successor. Native duplicate registration is idempotent
+148	GETCLIPBOARDVIEWER	17:04B7	native	programs/src/user_files/clipboard.rs::get_clipboard_viewer	Returns the first registered viewer or no window through 9P
+149	CHANGECLIPBOARDCHAIN	17:042E	partial	programs/src/user_files/clipboard.rs::change_clipboard_chain	Explicit removal notifies the head and supports synchronous forwarding. Window and process cleanup notifies surviving predecessors. Initial service notifications are asynchronous
 150	LOADMENU	05:0000	partial	menus.rs::load_menu	OEM text resources; bitmap and layout flags remain
 151	CREATEMENU	03:094A	native	menus.rs::create_menu	
 152	DESTROYMENU	03:0988	native	menus.rs::destroy_menu	
@@ -168,25 +168,25 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 170	CREATECONVERTWINDOW	06:0000	pending		OEM character conversion and keyboard/locale behavior
 171	SHOWCONVERTWINDOW	06:0057	pending		OEM character conversion and keyboard/locale behavior
 172	SETCONVERTWINDOWHEIGHT	06:0085	pending		OEM character conversion and keyboard/locale behavior
-173	LOADCURSOR	05:0243	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
-174	LOADICON	05:0268	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
-175	LOADBITMAP	05:0582	pending		Resource payloads and cursor/icon rendering through GDI and the input adapter
+173	LOADCURSOR	05:0243	partial	cursors.rs::load_cursor	NE application/display lookup, AND/XOR masks and hotspot; shared module resource handles and lifetime pending
+174	LOADICON	05:0268	partial	icons.rs::load_icon	NE application/display lookup and two masks; shared module resource handles and lifetime pending
+175	LOADBITMAP	05:0582	native	bitmap_resource.rs::load_bitmap	
 176	LOADSTRING	05:028D	native	resources.rs::load_string	
 177	LOADACCELERATORS	03:0272	native	accelerators.rs::load_accelerators	
 178	TRANSLATEACCELERATOR	03:02AD	partial	accelerators.rs::translate_accelerator	Menu initialization and disabled-item dispatch covered; highlight, system menu and session input
-179	GETSYSTEMMETRICS	01:5D12	pending		Establish OEM behavior and implement the corresponding native operation
-180	GETSYSCOLOR	01:2CC5	pending		Establish OEM behavior and implement the corresponding native operation
-181	SETSYSCOLORS	0B:0000	pending		Establish OEM behavior and implement the corresponding native operation
-182	KILLSYSTEMTIMER	01:5123	pending		Establish OEM behavior and implement the corresponding native operation
+179	GETSYSTEMMETRICS	01:5D12	partial	system_metrics.rs::get_system_metrics	32-bit desktop, frame, caption and control geometry, fullscreen handle and input state; unsupported display and session metrics return zero
+180	GETSYSCOLOR	01:2CC5	native	system_colors.rs::get_sys_color	Ten OEM color indices and 32-bit COLORREF values
+181	SETSYSCOLORS	0B:0000	partial	system_colors.rs::set_sys_colors	Atomic process-local palette, top-level notification, and desktop, menu, edit, list box and scrollbar repaint; remaining decorations and session broadcast pending
+182	KILLSYSTEMTIMER	01:5123	partial	messages.rs::kill_system_timer	Cancels system timer entries separately in a USER instance; cross-process task ownership remains
 183	GETCARETPOS	01:7C24	native	caret.rs::get_caret_pos	
 184	SYSHASKANJI	06:0105	pending		OEM character conversion and keyboard/locale behavior
 185	GRAYSTRING	01:48B9	pending		USER-managed drawing context, lifetime and corresponding GDI operations
-186	SWAPMOUSEBUTTON	01:5DBE	pending		Session input and hardware adapter behavior
+186	SWAPMOUSEBUTTON	01:5DBE	partial	messages.rs::swap_mouse_button	Swaps input events and logical button flags per USER desktop and returns previous setting; session-wide adapter pending
 187	ENDMENU	02:1314	partial	menu_popup.rs::end_menu	Cancel the active text dropdown or system menu, release capture and repaint; OEM cancellation notifications and timing remain
-188	SETSYSMODALWINDOW	01:5C50	pending		Establish OEM behavior and implement the corresponding native operation
-189	GETSYSMODALWINDOW	01:5C64	pending		Establish OEM behavior and implement the corresponding native operation
+188	SETSYSMODALWINDOW	01:5C50	partial	modal_dialog.rs::set_sys_modal_window	Input gating and transfer within one USER desktop; session-wide modality across processes pending
+189	GETSYSMODALWINDOW	01:5C64	partial	modal_dialog.rs::get_sys_modal_window	Current system-modal window on this USER desktop; cross-process visibility pending
 190	GETUPDATERECT	01:1B86	partial	paint.rs::get_update_rect	Visible-region rendering exists; native paint lifetime, caret and erase messages
-191	CHILDWINDOWFROMPOINT	01:4ABB	pending		Establish OEM behavior and implement the corresponding native operation
+191	CHILDWINDOWFROMPOINT	01:4ABB	native	windows.rs::child_window_from_point	
 200	OPENCOMM	18:0000	pending		Serial endpoint in the guest namespace, port configuration and async I/O
 201	SETCOMMSTATE	18:00F7	pending		Serial endpoint in the guest namespace, port configuration and async I/O
 202	GETCOMMSTATE	18:012F	pending		Serial endpoint in the guest namespace, port configuration and async I/O
@@ -206,32 +206,32 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 300	USER_FARFRAME	01:7F3F	pending		Establish OEM behavior and implement the corresponding native operation
 301	EDITWNDPROC	0F:02CA	partial	edit.rs::edit_window_proc	Single-line ANSI editing, selection, limits, modified state, caret, focus and parent notices; multiline, font control, clipboard and remaining OEM messages
 302	STATICWNDPROC	15:0000	partial	static_control.rs::static_window_proc	Aligned labels, opaque fills, frames with open interiors, and transparent hit testing; icons, user items and exact OEM control colors remain
-303	BUTTONWNDPROC	14:007E	partial	button.rs::button_window_proc	Push and default buttons, manual and automatic check boxes, radio and three-state controls; group box, user button notices, dialog navigation and OEM drawing details remain
+303	BUTTONWNDPROC	14:007E	partial	button.rs::button_window_proc	Push and default buttons, manual and automatic check boxes, radio and three-state controls, transparent group boxes, USERBUTTON paint and state notifications; OEM raster details and remaining internal messages
 304	SBWNDPROC	08:0C1E	partial	scrollbar.rs::scrollbar_window_proc	Horizontal and vertical control, pointer capture, thumb tracking, OEM keyboard requests and parent notifications; size box and remaining private interactions pending
 305	ICONWNDPROC	09:01E6	pending		Standard controls and their window messages
 306	MENUWNDPROC	02:16B3	partial	menu_popup.rs::dispatch_menu_popup	Text dropdown and system menus receive pointer and keyboard selection, paint through GDI and dispatch commands; OEM notifications and switching remain
 307	LBOXCTLWNDPROC	16:0084	partial	listbox.rs::listbox_window_proc, directory.rs::listbox_directory	Bounded strings, typed directory operations, scalar LB messages, WS_VSCROLL, keyboard and mouse selection with Shift ranges, timed drag autoscroll and GDI feedback; DOS directory semantics and remaining private messages pending
 308	DLGWNDPROC	0D:078C	partial	dialog.rs::dialog_window_proc	Application dialog procedure, initialization focus, default close and modal cancellation; remaining OEM default messages
-309	MESSAGEBOXWNDPROC	01:6AF4	pending		Dialog templates, modality and focus navigation
-310	CONTSCROLL	08:0526	partial	scrollbar.rs::dispatch_scrollbar	Held arrows and track repeat in stand-alone controls and LISTBOX bars via USER timers; standard window bars pending
+309	MESSAGEBOXWNDPROC	01:6AF4	partial	message_box.rs::message_box_window_proc	Native default selection and command handling; remaining OEM private messages
+310	CONTSCROLL	08:0526	partial	scrollbar.rs::dispatch_scrollbar	Held arrows and track repeat in controls, LISTBOX and standard window bars via USER timers; exact OEM repeat timing remains
 311	CARETBLINKPROC	01:7CBC	partial	caret.rs::advance_caret_blink	Uses the native monotonic clock advance and GDI repaint; system timer and cross-process ownership remain
 312	SENDMESSAGE2	01:24DA	pending		Message routing and window procedure semantics
-313	POSTMESSAGE2	01:20ED	pending		Message routing and window procedure semantics
+313	POSTMESSAGE2	01:20ED	partial	messages.rs::post_message, programs/src/user_files/window_session.rs	Shared asynchronous posting path handles window and application destinations. OEM private entry details and broadcast pending
 314	SIGNALPROC	01:1FFA	pending		Graphical session and application lifecycle over existing guest OS services
 315	XCSTODS	01:530D	pending		Establish OEM behavior and implement the corresponding native operation
 316	COMPUPDATERECT	01:5285	pending		USER-managed drawing context, lifetime and corresponding GDI operations
 317	COMPUPDATERGN	01:52CA	pending		USER-managed drawing context, lifetime and corresponding GDI operations
-318	GETWC2	01:5BD4	pending		Window/class metadata and named properties
-319	SETWC2	01:5C15	pending		Window/class metadata and named properties
+318	GETWC2	01:5BD4	partial	windows/metadata.rs::get_window_long	Shared bounds-checked access in GetWindowWord/Long and GetClassWord/Long; remaining OEM fixed fields pending
+319	SETWC2	01:5C15	partial	windows/metadata.rs::set_window_long	Shared bounds-checked access in SetWindowWord/Long and SetClassWord/Long; remaining OEM fixed fields pending
 320	ICONNAMEWNDPROC	09:0B2E	pending		Standard controls and their window messages
 321	DESTROYTASKWINDOWS2	07:029F	pending		Graphical session and application lifecycle over existing guest OS services
 322	POSTSYSERROR	01:2FE0	pending		Graphical session and application lifecycle over existing guest OS services
 323	GETMESSAGE2	01:21E4	partial	messages.rs::get_message	OEM internal helper contract requires identification
 324	FILLWINDOW	01:1AA2	pending		USER-managed drawing context, lifetime and corresponding GDI operations
 325	PAINTRECT	01:1AD7	pending		USER-managed drawing context, lifetime and corresponding GDI operations
-326	GETCONTROLBRUSH	01:1B4F	pending		USER-managed drawing context, lifetime and corresponding GDI operations
-327	KILLTIMER2	01:5126	partial	messages.rs::kill_timer	OEM internal helper contract requires identification
-328	SETTIMER2	01:5099	partial	messages.rs::set_timer	OEM internal helper contract requires identification
+326	GETCONTROLBRUSH	01:1B4F	partial	control_color.rs::get_control_brush	Native WM_CTLCOLOR dispatch, borrowed GDI brush validation and control repaint including message boxes; remaining decorations pending
+327	KILLTIMER2	01:5126	partial	messages.rs::cancel_timer	Shared cancellation keyed by window, ID and timer class; OEM task ownership and raw slot return remain
+328	SETTIMER2	01:5099	partial	messages.rs::arm_timer	Shared timer allocation with ordinary and system selectors; OEM task ownership and raw slot return remain
 329	MENUITEMSTATE	03:09DC	pending		Menu/accelerator model, NE payload decoder and command routing
 330		0C:0760	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 331		09:064F	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
@@ -274,8 +274,8 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 368		02:143A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 369		0C:05F3	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 370		04:09A6	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
-371		0C:04DB	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
-372		09:0959	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+371		0C:04DB	partial	tiling.rs::open_in_column	Internal tiled insertion called by SHOWWINDOW; native column selection and local reflow
+372		09:0959	partial	tiling.rs::reopen_tiled_window	Internal OPENICON path selects the first column whose right edge exceeds the icon x coordinate
 373		01:1205	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 374		08:0B4A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 375		01:131E	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
@@ -303,7 +303,7 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 397		01:3806	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 398		01:3523	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 399		01:1CD6	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
-400		0C:0BD9	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+400		0C:0BD9	partial	tiling.rs::apply_tiled_drop	Applies row, column, swap and icon destinations; native row insertion geometry and empty desktop handling
 401		01:55AE	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 402		01:55AA	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 403		0C:0718	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
@@ -325,7 +325,7 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 419		08:031D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 420		02:0ED6	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 421		02:0BCF	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
-422		0C:1326	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+422		0C:1326	partial	window_move.rs::begin_window_move	OEM move/size entry. Free/tiled move and size and icon move share capture; remaining cursor and zoom behavior
 423		08:06CF	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 424		02:1603	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 425		08:059A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
@@ -426,7 +426,7 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 520		16:10EA	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 521		01:08D2	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 522		01:570A	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
-523		0C:145D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
-524		0C:19A1	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
-525		0C:1DA9	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+523		0C:145D	partial	window_move.rs::dispatch_window_move	OEM size tracking with free and shared tiled edges, guides, atomic apply and cancel; OEM pointer positioning and thresholds for free windows remain
+524		0C:19A1	partial	window_move.rs::dispatch_window_move	Tiled and iconic move with previews, keyboard, accept and cancel; OEM icon strip rules and cursor transitions remain partial
+525		0C:1DA9	partial	window_move.rs::dispatch_window_move	Free and child window move with native capture, commit and OEM eight-pixel keyboard step; physical cursor positioning remains
 526		01:4DAD	unidentified		Identify OEM internal entry through call sites and matching SDK symbols

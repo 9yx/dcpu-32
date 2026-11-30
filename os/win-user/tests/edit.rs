@@ -148,6 +148,18 @@ fn edit_window_paints_selection_and_caret_through_the_window_dc() {
     assert_eq!(user.get_caret_pos(), None);
     assert_eq!(gdi.get_pixel(dc, Point::new(6, 6)), Ok(ColorRef::WHITE));
     assert_eq!(gdi.get_pixel(dc, Point::new(7, 6)), Ok(ColorRef::BLACK));
+    let background = ColorRef::rgb(10, 20, 30);
+    let ink = ColorRef::rgb(40, 50, 60);
+    user.set_sys_colors(&[(COLOR_WINDOW, background), (COLOR_WINDOWTEXT, ink)])
+        .unwrap();
+    paint(&mut user, &mut gdi);
+    assert_eq!(gdi.get_pixel(dc, Point::new(6, 6)), Ok(background));
+    assert_eq!(gdi.get_pixel(dc, Point::new(7, 6)), Ok(ink));
+    user.set_sys_colors(&[
+        (COLOR_WINDOW, ColorRef::WHITE),
+        (COLOR_WINDOWTEXT, ColorRef::BLACK),
+    ])
+    .unwrap();
     user.set_focus(Some(parent)).unwrap();
     paint(&mut user, &mut gdi);
     assert_eq!(gdi.get_pixel(dc, Point::new(6, 6)), Ok(ColorRef::BLACK));

@@ -33,6 +33,119 @@ fn class(user: &mut User) -> ClassHandle {
 }
 
 #[test]
+fn system_and_application_timers_keep_separate_namespaces() {
+    let mut user = User::new(100, 100);
+    let class = class(&mut user);
+    let window = window(&mut user, class, None, Rect::new(0, 0, 60, 80));
+    const ID: u32 = 0x8765_4321;
+    user.set_timer(window, ID, 5).unwrap();
+    assert_eq!(
+        user.set_system_timer(
+            Some(window),
+            ID,
+            3,
+            Some(|user, message| {
+                assert_eq!(
+                    (message.id, message.wparam, message.time),
+                    (WM_SYSTIMER, ID, 23)
+                );
+                assert_eq!(
+                    user.kill_system_timer(message.window, message.wparam),
+                    Ok(true)
+                );
+                19
+            }),
+        ),
+        Ok(ID)
+    );
+    assert_eq!(user.next_timer_timeout(), Some(3));
+    user.advance_time(23).unwrap();
+    let filter = |id| MessageFilter {
+        window: Some(window),
+        range: Some((id, id)),
+    };
+    let system = user.peek_message(filter(WM_SYSTIMER), false).unwrap();
+    assert_eq!(user.peek_message(filter(WM_SYSTIMER), true), Some(system));
+    assert_eq!(user.dispatch_message(system), Ok(19));
+    assert_eq!(user.peek_message(filter(WM_SYSTIMER), true), None);
+    let app = user.peek_message(filter(WM_TIMER), true).unwrap();
+    assert_eq!((app.wparam, app.time, app.timer_proc), (ID, 23, None));
+    assert_eq!(user.peek_message(filter(WM_TIMER), true), None);
+    assert_eq!(user.next_timer_timeout(), Some(2));
+    assert_eq!(user.dispatch_message(app), Ok(0));
+    assert_eq!(user.kill_timer(window, ID), Ok(true));
+    assert_eq!(user.next_timer_timeout(), None);
+}
+
+#[test]
+fn windowless_timer_carries_its_procedure_after_removal() {
+    let mut user = User::new(100, 100);
+    let interval = 0x1_0000;
+    let id = user
+        .set_timer_with_proc(
+            None,
+            0,
+            interval,
+            Some(|_, message| {
+                assert_eq!(
+                    (message.window, message.id, message.time),
+                    (None, WM_TIMER, 0x1_0000)
+                );
+                42
+            }),
+        )
+        .unwrap();
+    assert!(id > 0);
+    assert_eq!(user.get_timer_resolution(), 1_000);
+    assert_eq!(user.next_timer_timeout(), Some(interval));
+    assert_eq!(
+        user.wait_message(|user| user.advance_time(interval).map(|()| true)),
+        Ok(true)
+    );
+    assert_eq!(
+        user.peek_message(
+            MessageFilter {
+                window: Some(WindowHandle::DESKTOP),
+                range: None
+            },
+            true
+        ),
+        None
+    );
+    let message = user.peek_message(MessageFilter::default(), true).unwrap();
+    assert_eq!(message.wparam, id);
+    assert_eq!(user.kill_timer_for(None, id), Ok(true));
+    assert_eq!(user.dispatch_message(message), Ok(42));
+}
+
+#[test]
+fn application_timer_capacity_leaves_two_system_slots() {
+    let mut user = User::new(100, 100);
+    for id in 1..=16 {
+        assert_eq!(user.set_timer_with_proc(None, 0, 10, None), Ok(id));
+    }
+    assert_eq!(
+        user.set_timer_with_proc(None, 0, 1, None),
+        Err(Error::Capacity)
+    );
+    assert_eq!(user.set_system_timer(None, 0, 0, None), Ok(17));
+    assert_eq!(user.set_system_timer(None, 0, 2, None), Ok(18));
+    assert_eq!(
+        user.set_system_timer(None, 0, 1, None),
+        Err(Error::Capacity)
+    );
+    assert_eq!(user.next_timer_timeout(), Some(1));
+    user.advance_time(1).unwrap();
+    assert_eq!(user.kill_system_timer(None, 17), Ok(true));
+    assert_eq!(user.peek_message(MessageFilter::default(), true), None);
+    assert_eq!(
+        user.set_timer_with_proc(None, 0, 1, None),
+        Err(Error::Capacity)
+    );
+    assert_eq!(user.set_system_timer(None, 0, 1, None), Ok(17));
+}
+
+#[test]
 fn queued_and_synchronous_dispatch_keep_their_order_and_destruction_drops_old_messages() {
     let mut user = User::new(100, 100);
     let class = class(&mut user);
@@ -126,6 +239,128 @@ fn input_coordinates_focus_and_timer_wraparound_remain_32_bit() {
     assert_eq!(user.peek_message(timer_filter, false).unwrap().time, 48);
     assert!(user.kill_timer(window, 9).unwrap());
     assert_eq!(user.peek_message(timer_filter, true), None);
+}
+
+#[test]
+fn waiting_leaves_the_message_and_previous_read_metadata_intact() {
+    let mut user = User::new(100, 100);
+    let filter = MessageFilter::default();
+    let mut wakeups = 0;
+    assert_eq!(user.get_message_time(), 0);
+    assert_eq!(user.get_message_pos(), Point::default());
+    assert_eq!(
+        user.wait_message(|user| {
+            wakeups += 1;
+            user.advance_time(10 * wakeups)?;
+            if wakeups == 2 {
+                user.post_mouse(WM_MOUSEMOVE, Point::new(-70_000, 90_000), 0)?;
+                user.post_message(Message::application(WM_USER, 1, 0))?;
+            }
+            Ok::<_, Error>(true)
+        }),
+        Ok(true)
+    );
+    assert_eq!(wakeups, 2);
+    assert_eq!(user.get_message_time(), 0);
+    assert_eq!(user.get_message_pos(), Point::default());
+    assert_eq!(user.wait_message::<Error>(|_| unreachable!()), Ok(true));
+
+    user.advance_time(25).unwrap();
+    user.post_mouse(WM_MOUSEMOVE, Point::new(90_000, -80_000), 0)
+        .unwrap();
+    let first = user.peek_message(filter, false).unwrap();
+    assert_eq!(user.get_message_time(), 20);
+    assert_eq!(user.get_message_pos(), Point::new(-70_000, 90_000));
+    assert_eq!(user.get_cursor_pos(), Point::new(90_000, -80_000));
+    assert_eq!(user.get_tick_count(), 25);
+    assert_eq!(user.wait_message::<Error>(|_| Ok(false)), Ok(false));
+    assert_eq!(
+        user.wait_message(|user| {
+            user.post_message(Message::application(WM_USER, 2, 0))?;
+            Ok::<_, Error>(true)
+        }),
+        Ok(true)
+    );
+    assert_eq!(user.get_message_pos(), first.screen_point);
+    assert_eq!(user.peek_message(filter, true), Some(first));
+    assert_eq!(user.peek_message(filter, true).unwrap().wparam, 2);
+    assert_eq!(user.wait_message::<Error>(|_| Ok(false)), Ok(false));
+    assert_eq!(
+        user.wait_message(|_| Err(Error::Capacity)),
+        Err(Error::Capacity)
+    );
+    assert!(user.peek_message(filter, false).is_none());
+    assert_eq!(user.get_message_time(), 25);
+    assert_eq!(user.get_message_pos(), Point::new(90_000, -80_000));
+}
+
+#[test]
+fn timer_and_quit_use_the_same_wrapping_clock_as_normal_messages() {
+    let mut user = User::new(100, 100);
+    let class = class(&mut user);
+    let window = window(&mut user, class, None, Rect::new(5, 5, 75, 85));
+    for handle in [WindowHandle::DESKTOP, window] {
+        user.validate_rect(handle, None).unwrap();
+    }
+    user.advance_time(0x7fff_ffff).unwrap();
+    user.advance_time(0xffff_fffe).unwrap();
+    user.set_timer(window, 9, 5).unwrap();
+    assert_eq!(
+        user.wait_message(|user| user.advance_time(3).map(|()| true)),
+        Ok(true)
+    );
+    assert_eq!(user.get_message_time(), 0);
+    let timer = user
+        .get_message::<Error>(MessageFilter::default(), |_| unreachable!())
+        .unwrap()
+        .unwrap();
+    assert_eq!((timer.id, timer.wparam, timer.time), (WM_TIMER, 9, 3));
+    assert_eq!(user.get_message_time(), 3);
+
+    user.post_quit_message(-7);
+    user.advance_time(5).unwrap();
+    let quit = user
+        .get_message::<Error>(MessageFilter::default(), |_| unreachable!())
+        .unwrap()
+        .unwrap();
+    assert_eq!((quit.id, quit.wparam as i32, quit.time), (WM_QUIT, -7, 3));
+    assert_eq!(user.get_message_time(), 3);
+    assert_eq!(user.get_tick_count(), 5);
+
+    user.invalidate_rect(window, None, true).unwrap();
+    assert_eq!(user.wait_message::<Error>(|_| unreachable!()), Ok(true));
+    assert_eq!(
+        user.peek_message(MessageFilter::default(), false)
+            .unwrap()
+            .id,
+        WM_PAINT
+    );
+    assert_eq!(user.wait_message::<Error>(|_| Ok(false)), Ok(false));
+    user.invalidate_rect(window, None, true).unwrap();
+    assert_eq!(user.wait_message::<Error>(|_| unreachable!()), Ok(true));
+}
+
+#[test]
+fn current_time_reads_the_boot_clock_on_demand_and_wraps_message_timestamps() {
+    let mut user = User::new(100, 100);
+    let mut samples = [0xffff_fffe_u64, 0x1_0000_0003].into_iter();
+    let mut boot_clock = || samples.next().ok_or(Error::Capacity);
+    let first = get_current_time(&mut boot_clock).unwrap();
+    assert_eq!(first, 0xffff_fffe);
+    user.advance_time(first).unwrap();
+    user.post_message(Message::application(WM_USER, 42, 0))
+        .unwrap();
+
+    let current = get_current_time(&mut boot_clock).unwrap();
+    assert_eq!(current, 3);
+    assert_eq!(get_current_time(boot_clock), Err(Error::Capacity));
+    assert_eq!(user.get_tick_count(), first);
+    user.advance_time(current).unwrap();
+    let posted = user.peek_message(MessageFilter::default(), true).unwrap();
+    assert_eq!(current.wrapping_sub(posted.time), 5);
+    assert_eq!(user.get_message_time(), first);
+    assert_eq!(user.advance_time(2), Err(Error::InvalidParameter));
+    assert_eq!(user.get_tick_count(), 3);
 }
 
 #[test]

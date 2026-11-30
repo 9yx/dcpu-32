@@ -3,16 +3,14 @@ use dcpu32_gdi::{DcHandle, Gdi};
 use crate::{
     load_dialog_template,
     resources::{ResourceId, Resources},
-    ButtonKind, ButtonSpec, Class, ClassHandle, DialogControl, DialogControlClass, DialogTemplate,
-    EditSpec, Error, Message, Name, Rect, StaticColor, StaticKind, StaticSpec, TextAlignment, User,
-    WindowHandle, WindowProc, BM_GETCHECK, BM_SETCHECK, EM_SETSEL, MAX_CLASS_NAME_BYTES,
-    MAX_WINDOWS, WM_CLOSE, WM_COMMAND, WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN,
+    windows::{WS_DISABLED, WS_GROUP, WS_POPUP, WS_TABSTOP, WS_VISIBLE},
+    ButtonKind, ButtonSpec, Class, ClassHandle, DialogControl, DialogControlClass,
+    DialogTemplate, EditSpec, Error, Message, Name, Rect, StaticColor, StaticKind, StaticSpec,
+    TextAlignment, User, WindowHandle, WindowProc, BM_GETCHECK, BM_SETCHECK, EM_SETSEL,
+    MAX_CLASS_NAME_BYTES, MAX_WINDOWS, WM_CLOSE, WM_COMMAND, WM_GETDLGCODE, WM_INITDIALOG,
+    WM_KEYDOWN,
 };
 
-const WS_VISIBLE: u32 = 0x1000_0000;
-const WS_DISABLED: u32 = 0x0800_0000;
-const WS_TABSTOP: u32 = 0x0001_0000;
-const WS_GROUP: u32 = 0x0002_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
 const VK_CANCEL: u32 = 0x03;
 const VK_TAB: u32 = 0x09;
@@ -101,9 +99,8 @@ pub struct DialogSpec {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Dialog {
-    pub(crate) owner: Option<WindowHandle>,
-    units: DialogUnits,
-    procedure: Option<WindowProc>,
+    pub(crate) units: DialogUnits,
+    pub(crate) procedure: Option<WindowProc>,
 }
 
 impl User {
@@ -193,8 +190,10 @@ impl User {
         if template.style & WS_DISABLED != 0 {
             self.enable_window(dialog, false)?;
         }
-        self.window_mut(dialog)?.dialog = Some(Dialog {
-            owner: spec.owner,
+        let node = self.window_mut(dialog)?;
+        node.owner = spec.owner;
+        node.popup = template.style & WS_POPUP != 0;
+        node.dialog = Some(Dialog {
             units: spec.units,
             procedure: spec.procedure,
         });
@@ -313,6 +312,16 @@ impl User {
                     orientation,
                 })?
             }
+            Some(class) if self.is_application_class(class) => self.create_dialog_child(
+                crate::WindowSpec {
+                    class,
+                    parent: Some(dialog),
+                    rect,
+                    title: text,
+                    visible,
+                },
+                control.id,
+            )?,
             _ => return Err(Error::Unsupported),
         };
         self.window_mut(child)?.control_id = Some(control.id);
@@ -338,7 +347,7 @@ impl User {
             return Err(Error::InvalidWindow);
         }
         let node = self.window_mut(window)?;
-        node.dialog_tab = tab_stop && node.static_kind.is_none();
+        node.dialog_tab = tab_stop && !node.is_input_transparent();
         node.dialog_group = group_start;
         Ok(())
     }
@@ -390,8 +399,87 @@ impl User {
         id: u32,
         output: &mut [u8],
     ) -> Result<u32, Error> {
-        let text = self.get_window_text(self.required_dlg_item(window, id)?)?;
-        Ok(crate::resources::copy_c_string(text, output))
+        self.get_window_text_into(self.required_dlg_item(window, id)?, output)
+    }
+
+    /// Store the decimal representation of the value, interpreting its bits
+    /// as i32 when signed is set.
+    pub fn set_dlg_item_int(
+        &mut self,
+        window: WindowHandle,
+        id: u32,
+        value: u32,
+        signed: bool,
+    ) -> Result<(), Error> {
+        let negative = signed && (value as i32).is_negative();
+        let mut magnitude = if negative {
+            value.wrapping_neg()
+        } else {
+            value
+        };
+        let mut text = [0; 11];
+        let mut start = text.len();
+        loop {
+            start -= 1;
+            text[start] = b'0' + (magnitude % 10) as u8;
+            magnitude /= 10;
+            if magnitude == 0 {
+                break;
+            }
+        }
+        if negative {
+            start -= 1;
+            text[start] = b'-';
+        }
+        self.set_dlg_item_text(window, id, &text[start..])
+    }
+
+    /// Return the decimal value and whether the entire string was consumed.
+    /// A suffix leaves the parsed prefix available. Overflow returns zero
+    /// with a false translation flag. Signed values use their u32 bit pattern.
+    pub fn get_dlg_item_int(
+        &self,
+        window: WindowHandle,
+        id: u32,
+        signed: bool,
+    ) -> Result<(u32, bool), Error> {
+        let mut text = self.get_window_text(self.required_dlg_item(window, id)?)?;
+        while let Some(rest) = text.strip_prefix(b" ") {
+            text = rest;
+        }
+        let negative = signed && text.first() == Some(&b'-');
+        if negative {
+            text = &text[1..];
+        }
+        let limit = if signed {
+            i32::MAX as u32 + u32::from(negative)
+        } else {
+            u32::MAX
+        };
+        let mut value = 0u32;
+        let mut translated = true;
+        for &byte in text {
+            if !byte.is_ascii_digit() {
+                translated = false;
+                break;
+            }
+            let Some(next) = value
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(u32::from(byte - b'0')))
+                .filter(|&value| value <= limit)
+            else {
+                return Ok((0, false));
+            };
+            value = next;
+        }
+        Ok((
+            if negative {
+                value.wrapping_neg()
+            } else {
+                value
+            },
+            translated,
+        ))
     }
 
     pub fn send_dlg_item_message(
@@ -420,7 +508,11 @@ impl User {
         Ok(())
     }
 
-    pub fn is_dlg_button_checked(&mut self, window: WindowHandle, id: u32) -> Result<u32, Error> {
+    pub fn is_dlg_button_checked(
+        &mut self,
+        window: WindowHandle,
+        id: u32,
+    ) -> Result<u32, Error> {
         let button = self.required_dlg_item(window, id)?;
         if self.window(button)?.button.is_none() {
             return Err(Error::InvalidWindow);
@@ -493,7 +585,19 @@ impl User {
         if code & DLG_WANTALLKEYS == 0 {
             match message.wparam {
                 VK_RETURN | VK_EXECUTE => {
-                    self.send_message(dialog, WM_COMMAND, IDOK, 0)?;
+                    let command =
+                        self.window(dialog)?
+                            .message_box
+                            .as_ref()
+                            .map_or(IDOK, |box_| {
+                                self.get_focus()
+                                    .filter(|&focus| self.is_child(dialog, focus))
+                                    .and_then(|focus| self.window(focus).ok())
+                                    .filter(|node| node.button.is_some())
+                                    .and_then(|node| node.control_id)
+                                    .unwrap_or(box_.default_button)
+                            });
+                    self.send_message(dialog, WM_COMMAND, command, 0)?;
                     return Ok(true);
                 }
                 VK_ESCAPE | VK_CANCEL => {
@@ -525,7 +629,7 @@ impl User {
             && self.is_window_enabled(window)
             && self
                 .window(window)
-                .is_ok_and(|node| !node.destroying && node.static_kind.is_none())
+                .is_ok_and(|node| !node.destroying && !node.is_input_transparent())
         {
             self.set_focus(Some(window))?;
         }
@@ -561,7 +665,8 @@ impl User {
             (0, all.len())
         } else {
             let at = index.unwrap_or(0);
-            let is_group_start = |&handle| self.window(handle).is_ok_and(|node| node.dialog_group);
+            let is_group_start =
+                |&handle| self.window(handle).is_ok_and(|node| node.dialog_group);
             let start = all[..=at].iter().rposition(is_group_start).unwrap_or(0);
             let end = all[at + 1..]
                 .iter()
@@ -584,7 +689,9 @@ impl User {
             if self.is_window_enabled(handle)
                 && self.is_window_visible(handle)
                 && self.window(handle).is_ok_and(|node| {
-                    !node.destroying && node.static_kind.is_none() && (!tab_only || node.dialog_tab)
+                    !node.destroying
+                        && !node.is_input_transparent()
+                        && (!tab_only || node.dialog_tab)
                 })
             {
                 return self.focus_dialog_control(handle);
@@ -633,6 +740,8 @@ fn button_kind(style: u32) -> Result<ButtonKind, Error> {
         4 => ButtonKind::Radio,
         5 => ButtonKind::ThreeState,
         6 => ButtonKind::AutoThreeState,
+        7 => ButtonKind::GroupBox,
+        8 => ButtonKind::UserDefined,
         _ => return Err(Error::Unsupported),
     })
 }

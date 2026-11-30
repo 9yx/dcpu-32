@@ -1,4 +1,4 @@
-use dcpu32_gdi::{BackgroundMode, ColorRef, DcHandle, Gdi, Rop3};
+use dcpu32_gdi::{BackgroundMode, DcHandle, Gdi};
 
 use crate::{
     CaretShape, Class, ClassHandle, Error, Message, Name, Point, Rect, User, WindowHandle,
@@ -337,6 +337,7 @@ impl User {
         gdi: &mut Gdi<'_>,
         dc: DcHandle,
         damage: Rect,
+        colors: crate::control_color::ControlPaint,
     ) -> Result<(), dcpu32_gdi::Error> {
         let edit = self
             .window(handle)
@@ -344,7 +345,9 @@ impl User {
             .and_then(|window| window.edit.as_ref())
             .unwrap();
         let text = edit.text.as_bytes();
-        gdi.pat_blt(dc, damage, Rop3::WHITENESS)?;
+        let background = colors.background;
+        let ink = colors.text;
+        colors.erase(gdi, dc, damage)?;
         gdi.set_background_mode(dc, BackgroundMode::Transparent)?;
         let first = edit.first.min(text.len());
         let (mut start, mut end) = edit.selection();
@@ -363,20 +366,13 @@ impl User {
                 let x = edit.x_at(from);
                 if selected {
                     let height = edit_height(gdi.text_metrics(dc)?.height);
-                    gdi.pat_blt(
+                    gdi.fill_solid_rect(
                         dc,
                         Rect::new(x, INSET, edit.x_at(until), INSET + height),
-                        Rop3::BLACKNESS,
+                        ink,
                     )?;
                 }
-                gdi.set_text_color(
-                    dc,
-                    if selected {
-                        ColorRef::WHITE
-                    } else {
-                        ColorRef::BLACK
-                    },
-                )?;
+                gdi.set_text_color(dc, if selected { background } else { ink })?;
                 gdi.text_out(dc, Point::new(x, INSET), &text[from..until])?;
             }
         }

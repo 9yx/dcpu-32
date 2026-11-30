@@ -134,6 +134,150 @@ fn space_and_bm_messages_preserve_automatic_and_manual_states() {
 }
 
 #[test]
+fn group_box_only_covers_its_decoration_and_passes_input_to_the_control_below() {
+    let mut user = User::new(120, 60);
+    let owner = parent(&mut user, notice);
+    let checkbox = button(&mut user, owner, ButtonKind::AutoCheck);
+    let frame = user
+        .create_button(ButtonSpec {
+            parent: owner,
+            rect: Rect::new(2, 2, 100, 50),
+            text: b"A",
+            visible: true,
+            id: 99,
+            kind: ButtonKind::GroupBox,
+        })
+        .unwrap();
+    assert_eq!(user.set_focus(Some(frame)), Err(Error::InvalidWindow));
+    assert_eq!(
+        user.send_message(frame, WM_NCHITTEST, 0, 0),
+        Ok(HTTRANSPARENT)
+    );
+    assert_eq!(user.window_from_point(Point::new(2, 15)), Some(owner));
+    let click = Point::new(8, 12);
+    assert_eq!(user.window_from_point(click), Some(checkbox));
+    send_mouse(&mut user, WM_LBUTTONDOWN, click);
+    send_mouse(&mut user, WM_LBUTTONUP, click);
+    assert_eq!(user.window_data(owner), Ok(0x101));
+
+    let mut pixels = [0; 120 * 60];
+    let mut gdi = Gdi::new();
+    let bitmap = gdi.create_bitmap(120, 60, &mut pixels).unwrap();
+    let dc = gdi.create_compatible_dc().unwrap();
+    gdi.select_bitmap(dc, bitmap).unwrap();
+    let font = RasterFont::parse(include_bytes!("../../gdi/tests/fixtures/probe.fnt")).unwrap();
+    let font = gdi.create_raster_font(font).unwrap();
+    gdi.select_font(dc, font).unwrap();
+    user.paint(frame, &mut gdi, dc, |_, _, _| {
+        unreachable!("GROUPBOX owns its drawing")
+    })
+    .unwrap();
+    user.paint(checkbox, &mut gdi, dc, |_, _, _| {
+        unreachable!("BUTTON owns its drawing")
+    })
+    .unwrap();
+    user.paint(owner, &mut gdi, dc, |gdi, dc, _| {
+        gdi.pat_blt(dc, Rect::new(0, 0, 120, 60), dcpu32_gdi::Rop3::WHITENESS)
+    })
+    .unwrap();
+    for (point, color) in [
+        (Point::new(2, 15), ColorRef::BLACK),
+        (Point::new(45, 5), ColorRef::BLACK),
+        (Point::new(75, 30), ColorRef::WHITE),
+        (Point::new(59, 15), ColorRef::WHITE),
+    ] {
+        assert_eq!(gdi.get_pixel(dc, point), Ok(color));
+    }
+}
+
+#[test]
+fn user_button_notifies_the_owner_and_paints_with_the_owner_draw_callback() {
+    let mut user = User::new(120, 60);
+    let owner = parent(&mut user, |user, message| {
+        if message.id == WM_COMMAND {
+            let parent = message.window.unwrap();
+            let sender = message.source_window.unwrap();
+            assert_eq!(user.get_parent(sender), Ok(Some(parent)));
+            assert_eq!(message.wparam, CONTROL_ID);
+            let notices = user.window_data(parent).unwrap();
+            user.set_window_data(parent, (notices << 3) | (message.lparam as u32 + 1))
+                .unwrap();
+            if message.lparam == BN_PAINT {
+                user.send_message(sender, WM_PAINT, 0, 0).unwrap();
+            }
+            if message.lparam == BN_CLICKED {
+                assert_eq!(user.get_capture(), None);
+            }
+        }
+        user.def_window_proc(message)
+    });
+    let custom = button(&mut user, owner, ButtonKind::UserDefined);
+    user.update_window(custom).unwrap();
+    let inside = Point::new(8, 9);
+    send_mouse(&mut user, WM_LBUTTONDOWN, inside);
+    user.update_window(custom).unwrap();
+    send_mouse(&mut user, WM_LBUTTONUP, inside);
+    user.enable_window(custom, false).unwrap();
+    user.update_window(custom).unwrap();
+    let expected = [
+        BN_PAINT,
+        BN_HILITE,
+        BN_PAINT,
+        BN_HILITE,
+        BN_UNHILITE,
+        BN_CLICKED,
+        BN_PAINT,
+        BN_DISABLE,
+    ]
+    .into_iter()
+    .fold(0, |codes, event| (codes << 3) | (event as u32 + 1));
+    assert_eq!(user.window_data(owner), Ok(expected));
+
+    let mut pixels = [0; 120 * 60];
+    let mut gdi = Gdi::new();
+    let bitmap = gdi.create_bitmap(120, 60, &mut pixels).unwrap();
+    let dc = gdi.create_compatible_dc().unwrap();
+    gdi.select_bitmap(dc, bitmap).unwrap();
+    user.paint(custom, &mut gdi, dc, |gdi, dc, _| {
+        gdi.pat_blt(dc, Rect::new(-4, -4, 110, 50), dcpu32_gdi::Rop3::WHITENESS)
+    })
+    .unwrap();
+    assert_eq!(gdi.get_pixel(dc, Point::new(5, 5)), Ok(ColorRef::WHITE));
+    assert_eq!(gdi.get_pixel(dc, Point::new(3, 5)), Ok(ColorRef::BLACK));
+    assert_eq!(user.get_update_rect(custom), Ok(None));
+}
+
+#[test]
+fn user_button_notifications_allow_reentrant_capture_loss_and_destruction() {
+    let mut user = User::new(120, 60);
+    let owner = parent(&mut user, |user, message| {
+        if message.id == WM_COMMAND {
+            let control = message.source_window.unwrap();
+            match message.lparam {
+                BN_UNHILITE => {
+                    user.release_capture();
+                }
+                BN_PAINT => {
+                    user.destroy_window(control).unwrap();
+                }
+                BN_CLICKED => panic!("cancelled capture clicked"),
+                _ => {}
+            }
+        }
+        user.def_window_proc(message)
+    });
+    let custom = button(&mut user, owner, ButtonKind::UserDefined);
+    send_mouse(&mut user, WM_LBUTTONDOWN, Point::new(8, 9));
+    assert_eq!(user.get_capture(), Some(custom));
+    assert_eq!(user.set_capture(owner), Err(Error::InvalidWindow));
+    assert_eq!(user.get_capture(), None);
+    assert_eq!(user.send_message(custom, BM_GETSTATE, 0, 0), Ok(8));
+    send_mouse(&mut user, WM_LBUTTONUP, Point::new(8, 9));
+    assert_eq!(user.send_message(custom, WM_PAINT, 0, 0), Ok(0));
+    assert!(!user.is_window(custom));
+}
+
+#[test]
 fn create_window_button_uses_gdi_and_restores_the_dc() {
     let mut user = User::new(120, 60);
     let parent = parent(&mut user, User::def_window_proc);

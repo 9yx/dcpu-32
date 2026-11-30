@@ -4,7 +4,7 @@ use crate::{
     archive::BlockDevice,
     descriptors::{OpenFile, OPEN_MAX},
     pipe::End,
-    poll::{PollFd, ALWAYS_EVENTS, ENTRY, HEADER, INFINITE, POLLERR, POLLNVAL, POLLOUT, POLLPRI,
+    poll::{PollFd, ALWAYS_EVENTS, ENTRY, HEADER, INFINITE, POLLERR, POLLHUP, POLLNVAL, POLLOUT, POLLPRI,
            READ_EVENTS, WIRE_MAX},
     EAGAIN, EBADF, EINVAL, Message,
 };
@@ -156,10 +156,16 @@ impl<D: BlockDevice> Server<'_, D> {
                         let output = if writable { terminal_write } else if select { POLLOUT } else { 0 };
                         input | output
                     }
-                    Ok((OpenFile::Filesystem(index), None)) => match self.files.file(index).fifo {
-                        Some(fifo) => self.files.pipes.get(fifo.queue).fifo_events(fifo.end),
-                        None => READ_EVENTS | POLLOUT | if select { POLLPRI } else { 0 },
-                    },
+                    Ok((OpenFile::Filesystem(index), None)) => {
+                        let file = self.files.file(index);
+                        if let Some(fifo) = file.fifo {
+                            self.files.pipes.get(fifo.queue).fifo_events(fifo.end)
+                        } else if let Some(events) = self.fs.user_message_poll(file.node, file.can_read()) {
+                            events | if select && events & (POLLERR | POLLHUP) != 0 { READ_EVENTS } else { 0 }
+                        } else {
+                            READ_EVENTS | POLLOUT | if select { POLLPRI } else { 0 }
+                        }
+                    }
                     Ok((OpenFile::Console(..), None)) => unreachable!("console access mode"),
                     Ok((OpenFile::Socket(index), None)) => {
                         let socket = self.files.socket(index);

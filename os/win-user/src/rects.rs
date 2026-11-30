@@ -1,7 +1,53 @@
 //! The rectangle utility exports use the same half-open Rect as GDI.
+use dcpu32_gdi::{BrushHandle, DcHandle, Gdi, Rop3};
+
 use crate::{Error, Point, Rect};
 
 const EMPTY_RECT: Rect = Rect::new(0, 0, 0, 0);
+pub(crate) const FRAME_STROKE: i32 = 1;
+
+pub fn fill_rect(
+    gdi: &mut Gdi<'_>,
+    dc: DcHandle,
+    rect: Rect,
+    brush: BrushHandle,
+) -> Result<(), Error> {
+    Ok(gdi.pat_copy_rects(dc, &[rect], brush)?)
+}
+
+pub fn invert_rect(gdi: &mut Gdi<'_>, dc: DcHandle, rect: Rect) -> Result<(), Error> {
+    if rect.is_empty() {
+        gdi.dc_from_raw(dc.raw())?;
+    } else {
+        gdi.pat_blt(dc, rect, Rop3::DSTINVERT)?;
+    }
+    Ok(())
+}
+
+pub fn frame_rect(
+    gdi: &mut Gdi<'_>,
+    dc: DcHandle,
+    rect: Rect,
+    brush: BrushHandle,
+) -> Result<(), Error> {
+    Ok(gdi.pat_copy_rects(dc, &frame_edges(rect), brush)?)
+}
+
+pub(crate) fn frame_edges(rect: Rect) -> [Rect; 4] {
+    if rect.is_empty() {
+        return [EMPTY_RECT; 4];
+    }
+    let top_end = rect.top + FRAME_STROKE;
+    let bottom_start = (rect.bottom - FRAME_STROKE).max(top_end);
+    let left_end = rect.left + FRAME_STROKE;
+    let right_start = (rect.right - FRAME_STROKE).max(left_end);
+    [
+        Rect::new(rect.left, rect.top, rect.right, top_end),
+        Rect::new(rect.left, bottom_start, rect.right, rect.bottom),
+        Rect::new(rect.left, top_end, left_end, bottom_start),
+        Rect::new(right_start, top_end, rect.right, bottom_start),
+    ]
+}
 
 pub fn set_rect(destination: &mut Rect, left: i32, top: i32, right: i32, bottom: i32) {
     *destination = Rect::new(left, top, right, bottom);

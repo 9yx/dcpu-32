@@ -154,6 +154,14 @@ fn keyboard_scrolls_selection_into_view_for_gdi_paint() {
     .unwrap();
     assert_eq!(gdi.get_pixel(dc, Point::new(5, 4)), Ok(ColorRef::WHITE));
     assert_eq!(gdi.get_pixel(dc, Point::new(5, 10)), Ok(ColorRef::BLACK));
+    let background = ColorRef::rgb(10, 20, 30);
+    let ink = ColorRef::rgb(40, 50, 60);
+    user.set_sys_colors(&[(COLOR_WINDOW, background), (COLOR_WINDOWTEXT, ink)])
+        .unwrap();
+    user.paint(list, &mut gdi, dc, |_, _, _| unreachable!())
+        .unwrap();
+    assert_eq!(gdi.get_pixel(dc, Point::new(5, 4)), Ok(background));
+    assert_eq!(gdi.get_pixel(dc, Point::new(5, 10)), Ok(ink));
     user.send_message(list, LB_SETCURSEL, 0, 0).unwrap();
     for id in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
         user.post_mouse(id, Point::new(5, 16), 0).unwrap();
