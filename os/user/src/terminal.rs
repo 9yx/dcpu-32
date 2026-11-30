@@ -4,6 +4,9 @@ use dcpu32_os_abi::signal::{SIGINT, SIGQUIT, SIGTSTP};
 
 pub(crate) const MAX_CANON: usize = 256;
 pub(crate) const INPUT_BYTES: usize = 1024;
+// Leave room for one full UART receive FIFO after sending STOP.
+const INPUT_STOP_AT: usize = INPUT_BYTES - 256;
+const INPUT_START_AT: usize = INPUT_BYTES / 4;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReadTimer {
@@ -54,6 +57,7 @@ pub(crate) struct Terminal {
     column: usize,
     software_stopped: bool,
     application_stopped: bool,
+    input_restart: Option<u8>,
     pending_echo: [u8; INPUT_BYTES],
     echo_len: usize,
     signal: Option<i32>,
@@ -74,6 +78,7 @@ impl Terminal {
             column: 0,
             software_stopped: false,
             application_stopped: false,
+            input_restart: None,
             pending_echo: [0; INPUT_BYTES],
             echo_len: 0,
             signal: None,
@@ -98,7 +103,7 @@ impl Terminal {
     }
 
     pub(crate) fn monitors_flow(&self) -> bool {
-        self.attrs.c_iflag & IXON != 0
+        self.attrs.c_iflag & (IXON | IXOFF) != 0
     }
 
     pub(crate) fn output_stopped(&self) -> bool {
@@ -115,7 +120,7 @@ impl Terminal {
 
     pub(crate) fn set_attrs(&mut self, attrs: Termios) {
         self.attrs = attrs.supported();
-        if !self.monitors_flow() {
+        if self.attrs.c_iflag & IXON == 0 {
             self.software_stopped = false;
         }
     }
@@ -163,7 +168,7 @@ impl Terminal {
     }
 
     fn process_flow(&mut self, byte: u8) -> bool {
-        if !self.monitors_flow() {
+        if self.attrs.c_iflag & IXON == 0 {
             return false;
         }
         if byte != 0 && byte == self.attrs.c_cc[VSTART] {
@@ -183,6 +188,7 @@ impl Terminal {
     /// Drain one hardware FIFO per iteration. Leave bytes after a signal
     /// character for the next pass so the signal can be posted first.
     pub(crate) fn poll_input(&mut self, mut get: impl FnMut() -> Result<Option<u8>, u32>) -> Result<(), u32> {
+        let report_pressure = self.input_restart.is_none() && self.input_flow_enabled();
         for _ in 0..256 {
             let Some(byte) = get()? else { break; };
             let byte = self.strip_input(byte);
@@ -197,6 +203,9 @@ impl Terminal {
                 self.queued[(self.first + self.count) % INPUT_BYTES] = byte;
                 self.count += 1;
                 self.received = self.received.wrapping_add(1);
+                if report_pressure && self.count == INPUT_STOP_AT {
+                    break;
+                }
             }
         }
         Ok(())
@@ -343,7 +352,42 @@ impl Terminal {
         }
     }
 
-    pub(crate) fn flush_output(&mut self, put: &mut impl FnMut(u8)) {
+    pub(crate) fn service_output(&mut self, put: &mut impl FnMut(u8)) {
+        self.report_input_pressure(put);
+        self.flush_output(put);
+    }
+
+    fn report_input_pressure(&mut self, put: &mut impl FnMut(u8)) {
+        let enabled = self.attrs.c_iflag & IXOFF != 0;
+        if !enabled && self.input_restart.is_none() {
+            return;
+        }
+        let start = self.attrs.c_cc[VSTART];
+        let stop = self.attrs.c_cc[VSTOP];
+        let active = self.input_flow_enabled();
+        if active && self.attrs.c_lflag & ICANON != 0
+            && (self.count >= INPUT_STOP_AT || self.input_restart.is_some())
+        {
+            // Keep accepting the delimiter when the queue only contains
+            // an incomplete record.
+            self.readable(put);
+        }
+        if let Some(restart) = self.input_restart {
+            if !active || self.count <= INPUT_START_AT {
+                self.input_restart = None;
+                put(restart);
+            }
+        } else if active && self.count >= INPUT_STOP_AT {
+            self.input_restart = Some(start);
+            put(stop);
+        }
+    }
+
+    fn input_flow_enabled(&self) -> bool {
+        self.attrs.c_iflag & IXOFF != 0 && self.attrs.c_cc[VSTART] != 0 && self.attrs.c_cc[VSTOP] != 0
+    }
+
+    fn flush_output(&mut self, put: &mut impl FnMut(u8)) {
         if self.output_pending() && !self.output_stopped() {
             let input = &self.pending_echo[..self.echo_len];
             Self::write_processed(self.attrs.c_oflag, &mut self.column, input, put);
@@ -446,6 +490,45 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn ixoff_uses_hysteresis_and_restarts_the_peer_with_the_original_byte() {
+        let mut tty = Terminal::new();
+        let mut attrs = Termios::INITIAL;
+        attrs.c_iflag = IXOFF;
+        attrs.c_lflag = 0;
+        attrs.c_cc[VSTART] = b'>';
+        attrs.c_cc[VSTOP] = b'<';
+        tty.set_attrs(attrs);
+        tty.flow(TCOOFF, |_| unreachable!());
+        let mut wire = std::vec::Vec::new();
+        for _ in 0..2 {
+            tty.poll_input(|| Ok(Some(b'a'))).unwrap();
+            tty.service_output(&mut |byte| wire.push(byte));
+        }
+        let mut uneven_batch = [b'a'; 100].into_iter();
+        tty.poll_input(|| Ok(uneven_batch.next())).unwrap();
+        tty.poll_input(|| Ok(Some(b'a'))).unwrap();
+        assert_eq!(tty.raw_available(), INPUT_STOP_AT);
+        tty.service_output(&mut |byte| wire.push(byte));
+        assert_eq!(&wire, b"<");
+        tty.consume_raw(INPUT_STOP_AT - INPUT_START_AT - 1, |_| unreachable!());
+        tty.service_output(&mut |byte| wire.push(byte));
+        assert_eq!(&wire, b"<");
+        tty.consume_raw(1, |_| unreachable!());
+        tty.service_output(&mut |byte| wire.push(byte));
+        assert_eq!(&wire, b"<>");
+        for _ in 0..2 {
+            tty.poll_input(|| Ok(Some(b'a'))).unwrap();
+        }
+        tty.service_output(&mut |byte| wire.push(byte));
+        assert_eq!(&wire, b"<><");
+        attrs.c_iflag = 0;
+        attrs.c_cc[VSTART] = b'#';
+        tty.set_attrs(attrs);
+        tty.service_output(&mut |byte| wire.push(byte));
+        assert_eq!(&wire, b"<><>");
+    }
 
     #[test]
     fn quit_character_is_configurable_and_obeys_noflsh_and_isig() {

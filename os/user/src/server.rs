@@ -219,9 +219,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
         self.fs.begin_request();
-        self.terminal.flush_output(&mut put);
+        self.terminal.service_output(&mut put);
         let reply = self.dispatch_request(caller, request, &mut put, get);
-        self.terminal.flush_output(&mut put);
+        self.terminal.service_output(&mut put);
         self.fs.close_released(self.files.take_closed_remote());
         reply
     }

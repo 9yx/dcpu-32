@@ -2,6 +2,7 @@
 import select
 import subprocess
 import sys
+import time
 
 
 def expect(process, expected):
@@ -14,6 +15,13 @@ def expect(process, expected):
 def send(process, data):
     assert process.stdin.write(data) == len(data)
     process.stdin.flush()
+
+
+def burst_input(process, byte, chunks):
+    # Give the UART service time to drain each burst before filling its FIFO.
+    for _ in range(chunks):
+        send(process, byte * 64)
+        time.sleep(0.01)
 
 
 emulator, *images = sys.argv[1:]
@@ -68,6 +76,15 @@ for image in images:
                 expect(process, b"ixany resumed\n")
                 expect(process, b"held echo\n")
                 send(process, b"echo\n")
+                expect(process, b"ixoff raw\n")
+                burst_input(process, b"x", 12)
+                assert select.select([process.stdout], [], [], 0.25)[0], "missing STOP at high watermark"
+                assert process.stdout.read(1) == b"<"
+                expect(process, b">input drained\n")
+                expect(process, b"ixoff canonical\n")
+                burst_input(process, b"y", 13)
+                assert not select.select([process.stdout], [], [], 0.03)[0], "stopped before a delimiter"
+                send(process, b"\n")
                 expect(process, b"terminal timing ok\n")
                 expect(process, b"console: stopped\n")
                 assert process.wait(timeout=6) == 0
@@ -77,4 +94,4 @@ for image in images:
                 _, diagnostics = process.communicate()
                 print(diagnostics.decode(errors="replace"), file=sys.stderr)
                 raise
-print("POSIX terminal timing, queue controls, mappings, echo and flow control passed")
+print("POSIX terminal timing, queues, mappings, echo and bidirectional software flow passed")

@@ -243,7 +243,7 @@ impl<D: BlockDevice> Server<'_, D> {
     pub fn next_terminal_output_reply(
         &mut self, mut put: impl FnMut(u8),
     ) -> Option<(u32, Message)> {
-        self.terminal.flush_output(&mut put);
+        self.terminal.service_output(&mut put);
         let mut ready = 0;
         if !self.terminal.output_stopped() {
             ready |= self.terminal_writers;

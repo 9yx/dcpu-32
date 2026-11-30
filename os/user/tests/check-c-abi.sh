@@ -266,7 +266,7 @@ int configure_terminal(struct termios *attrs) {
     attrs->c_oflag = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
     attrs->c_lflag |= ECHOK | ECHONL;
     attrs->c_cc[VQUIT] = 0x1c;
-    attrs->c_iflag |= IXON | IXANY;
+    attrs->c_iflag |= IXON | IXANY | IXOFF;
     attrs->c_cc[VSTART] = 0x11;
     attrs->c_cc[VSTOP] = 0x13;
     return tcsetattr(STDIN_FILENO, TCSANOW, attrs);

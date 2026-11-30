@@ -5,6 +5,7 @@ pub const INLCR: u32 = 4;
 pub const ISTRIP: u32 = 8;
 pub const IXON: u32 = 16;
 pub const IXANY: u32 = 32;
+pub const IXOFF: u32 = 64;
 
 pub const OPOST: u32 = 1;
 pub const ONLCR: u32 = 2;
@@ -49,8 +50,8 @@ pub const NCCS: usize = 11;
 // Old requests omit presence bits for attributes that they do not support.
 const HAS_VSUSP: u32 = 1 << 21;
 const HAS_TOSTOP: u32 = 1 << 23;
-const INPUT_FLAGS: u32 = ICRNL | IGNCR | INLCR | ISTRIP | IXON | IXANY;
-pub(crate) const FLOW_FLAGS: u32 = IXON | IXANY;
+const INPUT_FLAGS: u32 = ICRNL | IGNCR | INLCR | ISTRIP | FLOW_FLAGS;
+pub(crate) const FLOW_FLAGS: u32 = IXON | IXANY | IXOFF;
 const OUTPUT_FLAGS: u32 = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
 pub(crate) const LEGACY_LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH | TOSTOP;
 const LOCAL_FLAGS: u32 = LEGACY_LOCAL_FLAGS | ECHOK | ECHONL;

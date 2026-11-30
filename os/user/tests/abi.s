@@ -340,7 +340,7 @@ _start:
     LDBU A, [SP+44]
     LI B, 0x1c ; default VQUIT
     BNE A, B, fail
-    LI A, 2 ; IGNCR
+    LI A, 66 ; IGNCR | IXOFF
     STW A, [SP+20]
     LI A, 2 ; ONLCR, without OPOST
     STW A, [SP+24]
@@ -357,9 +357,10 @@ _start:
     ADDI B, SP, 20
     CALL tcgetattr
     BNE A, ZERO, fail
-    LI C, 2
+    LI C, 66
     LDW A, [SP+20]
     BNE A, C, fail
+    LI C, 2
     LDW A, [SP+24]
     BNE A, C, fail
     LDW A, [SP+32]

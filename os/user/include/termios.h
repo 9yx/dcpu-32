@@ -10,6 +10,7 @@ typedef unsigned char cc_t;
 #define ISTRIP 8U
 #define IXON 16U
 #define IXANY 32U
+#define IXOFF 64U
 
 #define OPOST 1U
 #define ONLCR 2U

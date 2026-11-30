@@ -6,11 +6,11 @@ use dcpu32_user::{
     tcsetattr, waitpid, write, writev,
     poll::{poll, PollFd, POLLIN, POLLOUT},
     termios::{
-        Termios, ECHO, ECHOK, ECHONL, ICANON, ICRNL, IGNCR, INLCR, ISTRIP, IXANY, IXON,
+        Termios, ECHO, ECHOK, ECHONL, ICANON, ICRNL, IGNCR, INLCR, ISTRIP, IXANY, IXOFF, IXON,
         OCRNL, ONLCR, OPOST, TCIFLUSH, TCIOFF, TCIOFLUSH, TCION, TCOFLUSH, TCOOFF, TCOON,
         TCSANOW, VKILL, VMIN, VSTART, VSTOP, VTIME,
     },
-    time::monotonic_micros,
+    time::{monotonic_micros, nanosleep, Timespec},
     EAGAIN, EBADF, EINVAL, ENOTTY, F_SETFL, O_NONBLOCK,
 };
 
@@ -65,6 +65,7 @@ fn run() -> i32 {
     character_modes();
     echo_modes();
     flow_modes();
+    input_flow();
     write(1, b"terminal timing ok\n").unwrap();
     0
 }
@@ -209,5 +210,40 @@ fn flow_modes() {
     close(reader).unwrap();
 
     tcflow(1, TCOON).unwrap();
+    tcsetattr(0, TCSANOW, &Termios::INITIAL).unwrap();
+}
+
+fn input_flow() {
+    let mut attrs = Termios::INITIAL;
+    attrs.c_lflag = 0;
+    attrs.c_iflag = IXOFF;
+    attrs.c_cc[VSTART] = b'>';
+    attrs.c_cc[VSTOP] = b'<';
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    assert_eq!(tcgetattr(0), Ok(attrs));
+    write(1, b"ixoff raw\n").unwrap();
+    tcflow(1, TCOOFF).unwrap();
+    let interval = Timespec::new(0, 500_000_000);
+    nanosleep(interval, None).unwrap();
+    let mut input = [0; 512];
+    assert_eq!(read(0, &mut input), Ok(512));
+    assert!(input.iter().all(|&byte| byte == b'x'));
+    assert_eq!(read(0, &mut input), Ok(256));
+    assert!(input[..256].iter().all(|&byte| byte == b'x'));
+    tcflow(1, TCOON).unwrap();
+    write(1, b"input drained\n").unwrap();
+
+    attrs.c_lflag = ICANON;
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    write(1, b"ixoff canonical\n").unwrap();
+    nanosleep(interval, None).unwrap();
+    let mut received = 0;
+    while received < 256 {
+        let count = read(0, &mut input[received..256]).unwrap();
+        assert!(count != 0);
+        received += count;
+    }
+    assert!(input[..255].iter().all(|&byte| byte == b'y'));
+    assert_eq!(input[255], b'\n');
     tcsetattr(0, TCSANOW, &Termios::INITIAL).unwrap();
 }
