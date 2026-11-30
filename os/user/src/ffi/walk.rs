@@ -15,7 +15,7 @@ pub unsafe extern "C" fn nftw(path: *const c_char, callback: Option<Callback>, f
         return failure(EINVAL as c_int) as c_int;
     };
     let result = unsafe { bounded_string(path, PATH_MAX, ENAMETOOLONG) }.and_then(|path| {
-        walk::walk(path, flags as u32, |path, stat, visit, mut position| unsafe {
+        walk::walk_with_limit(path, flags as u32, fd_limit as usize, |path, stat, visit, mut position| unsafe {
             let errno = __dcpu_errno_location();
             let initial = if matches!(visit, Visit::Unreadable | Visit::NoStat) { EACCES as c_int } else { 0 };
             let previous = errno.replace(initial);

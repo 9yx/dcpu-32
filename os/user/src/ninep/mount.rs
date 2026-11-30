@@ -45,6 +45,7 @@ pub struct ArchiveMount<'a> {
     root: Option<Fid>,
     root_qid: Option<Qid>,
     mutable_root: bool,
+    root_is_exfat: bool,
     files: [Option<OpenFile>; OPEN_FILES],
     console: Option<[Opened; 2]>,
     device: u32,
@@ -58,6 +59,7 @@ impl<'a> ArchiveMount<'a> {
             root: None,
             root_qid: None,
             mutable_root: false,
+            root_is_exfat: false,
             tmp: None,
             files: [None; OPEN_FILES],
             console: None,
@@ -96,6 +98,9 @@ impl<'a> ArchiveMount<'a> {
         if self.device != DEV_MOUNT_ID {
             self.mutable_root = self.client.getattr(root, self.device)
                 .is_ok_and(|(_, stat)| stat.st_mode & 0o222 != 0);
+            if !self.mutable_root {
+                self.root_is_exfat = self.client.stat_fs(root).is_ok_and(|stat| stat.kind == super::EXFAT_SUPER_MAGIC);
+            }
         }
         self.root = Some(root);
         self.root_qid = Some(qid);
@@ -183,6 +188,11 @@ impl<'a> ArchiveMount<'a> {
         if entry.terminal { Ok(entry.file) } else { Err(EBADF) }
     }
 
+    fn check_open_flags(&self, flags: u32) -> Result<(), u32> {
+        let write = flags & (O_WRONLY | crate::O_RDWR | crate::O_TRUNC) != 0;
+        if write && self.device != DEV_MOUNT_ID && !self.mutable_root { Err(EROFS) } else { Ok(()) }
+    }
+
     fn open_file(
         &mut self, path: &[u8], stat: Stat, directory: bool, flags: u32,
     ) -> Result<RemoteHandle, u32> {
@@ -193,7 +203,19 @@ impl<'a> ArchiveMount<'a> {
             return Ok(RemoteHandle::new(slot));
         }
         let walked = self.walk(path)?;
-        let anchor = directory && self.mutable_root;
+        let live = self.mutable_root || self.root_is_exfat || stat.st_dev == super::placed::DISK_DEVICE;
+        let directory = directory.then(|| if live {
+            Directory::Anchor(walked)
+        } else {
+            Directory::Path(AbsolutePath::from_member(path))
+        });
+        self.open_walked(slot, walked, stat, flags, directory)
+    }
+
+    fn open_walked(
+        &mut self, slot: usize, walked: Fid, stat: Stat, flags: u32, directory: Option<Directory>,
+    ) -> Result<RemoteHandle, u32> {
+        let anchor = matches!(directory, Some(Directory::Anchor(_)));
         let fid = if anchor {
             match self.walk_from(walked, b"") {
                 Ok((clone, _)) => clone,
@@ -223,14 +245,7 @@ impl<'a> ArchiveMount<'a> {
             }
         };
         self.files[slot] = Some(OpenFile {
-            file,
-            directory: directory.then(|| if anchor {
-                Directory::Anchor(walked)
-            } else {
-                Directory::Path(AbsolutePath::from_member(path))
-            }),
-            refs: 1,
-            terminal: false,
+            file, directory, refs: 1, terminal: false,
         });
         Ok(RemoteHandle::new(slot))
     }
@@ -383,13 +398,22 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn open_flags(&mut self, path: &[u8], stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
-        if self.device != DEV_MOUNT_ID && !self.mutable_root {
-            let write = flags & (crate::O_WRONLY | crate::O_RDWR | crate::O_TRUNC) != 0;
-            if write {
-                return Err(EROFS);
-            }
-        }
+        self.check_open_flags(flags)?;
         self.open_file(path, stat, stat.st_mode & S_IFMT == S_IFDIR, flags)
+    }
+
+    fn open_child(&mut self, parent: RemoteHandle, name: &[u8], stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
+        self.check_open_flags(flags)?;
+        let Some(Directory::Anchor(anchor)) = self.file(parent)?.directory else { return Err(EBADF) };
+        let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let (walked, qid) = self.walk_from(anchor, name)?;
+        // Check before Tlopen, since O_TRUNC can change the object.
+        if !qid.is_some_and(|qid| qid.path == stat.st_ino) {
+            let _ = self.client.clunk(walked);
+            return Err(crate::EAGAIN);
+        }
+        let directory = (stat.st_mode & S_IFMT == S_IFDIR).then_some(Directory::Anchor(walked));
+        self.open_walked(slot, walked, stat, flags, directory)
     }
 
     fn create_file(
@@ -501,6 +525,10 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn writable(&self) -> bool {
         self.mutable_root
+    }
+
+    fn has_directory_anchor(&self, handle: RemoteHandle) -> bool {
+        self.file(handle).is_ok_and(|file| matches!(file.directory, Some(Directory::Anchor(_))))
     }
 
     fn stat_open(&mut self, handle: RemoteHandle) -> Result<Option<Stat>, u32> {

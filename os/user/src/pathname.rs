@@ -196,6 +196,12 @@ impl Pathname {
         lookup_entry(fs, base, credentials.effective(), self.consume()?, final_link)
     }
 
+    pub(crate) fn take_open<D: BlockDevice>(
+        &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials, flags: u32,
+    ) -> Result<ResolvedEntry<'_>, u32> {
+        lookup_open(fs, base, credentials.effective(), self.consume()?, flags)
+    }
+
     pub(crate) fn take_stat<D: BlockDevice>(
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
         final_link: FinalLink,
@@ -294,7 +300,7 @@ impl Resolved {
 
 pub(crate) enum ResolvedEntry<'a> {
     Path(Resolved),
-    Temporary { parent: TmpNode, name: &'a [u8], node: Option<TmpNode> },
+    Child { parent: Node, name: &'a [u8], node: Option<Node> },
 }
 
 pub(crate) enum EntryName<'a> {
@@ -306,7 +312,7 @@ impl ResolvedEntry<'_> {
     pub(crate) fn parts(&self) -> (Option<Node>, Node, bool, EntryName<'_>) {
         match self {
             Self::Path(found) => (found.node, found.parent, found.directory, EntryName::Member(found.path.member())),
-            Self::Temporary { parent, name, node } => (node.map(Node::Tmp), Node::Tmp(*parent), false, EntryName::Child(name)),
+            Self::Child { parent, name, node } => (*node, *parent, false, EntryName::Child(name)),
         }
     }
 }
@@ -344,11 +350,29 @@ pub(crate) fn lookup_entry<'a, D: BlockDevice>(
                 Err(error) => return Err(error),
             };
             if !matches!(final_link, FinalLink::Follow) || !node.is_some_and(|node| fs.is_symlink(Node::Tmp(node))) {
-                return Ok(ResolvedEntry::Temporary { parent, name: path, node });
+                return Ok(ResolvedEntry::Child { parent: Node::Tmp(parent), name: path, node: node.map(Node::Tmp) });
             }
         }
     }
     lookup(fs, base, subject, path, final_link).map(ResolvedEntry::Path)
+}
+
+pub(crate) fn lookup_open<'a, D: BlockDevice>(
+    fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, path: &'a [u8], flags: u32,
+) -> Result<ResolvedEntry<'a>, u32> {
+    let final_link = FinalLink::for_open(flags);
+    if let WorkingDirectory::Remote(parent) = base.directory {
+        if flags & O_CREAT == 0 && single_name(path) {
+            base.require_search(fs, subject)?;
+            if let Some(stat) = fs.stat_child(parent, path)? {
+                if !matches!(final_link, FinalLink::Follow) || stat.st_mode & S_IFMT != S_IFLNK {
+                    let node = Some(Node::Remote(stat, None));
+                    return Ok(ResolvedEntry::Child { parent, name: path, node });
+                }
+            }
+        }
+    }
+    lookup_entry(fs, base, subject, path, final_link)
 }
 
 pub(crate) const SYMLOOP_MAX: usize = 40;

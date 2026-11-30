@@ -934,9 +934,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let flags = self.pathname.flags;
             let mode = self.pathname.mode;
             let opened = self.descriptors.open(flags, self.files, |files| {
-                let found = self.pathname.take_entry(
-                    &self.cwd.relative(), self.fs, self.credentials, FinalLink::for_open(flags),
-                )?;
+                let found = self.pathname.take_open(&self.cwd.relative(), self.fs, self.credentials, flags)?;
                 self.fs.open(
                     found, self.credentials, flags, mode,
                     || files.tmp_pins() | self.process_pins,
@@ -1127,7 +1125,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OPENAT => {
                 pathname::validate_open_flags(first)?;
                 let opened = self.descriptors.open(first, self.files, |files| {
-                    let found = pathname::lookup_entry(self.fs, &base, subject, path, FinalLink::for_open(first))?;
+                    let found = pathname::lookup_open(self.fs, &base, subject, path, first)?;
                     self.fs.open(
                         found, self.credentials, first, second,
                         || files.tmp_pins() | self.process_pins,

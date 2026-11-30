@@ -1,8 +1,11 @@
 //! POSIX directory traversal over the guest filesystem client.
 use core::ffi::CStr;
 
+mod buffer;
+
+use buffer::Buffer;
 use crate::{
-    chdir, close, dirent::DirEntry, fstat, fstatat, getcwd, lseek, open, read_dir,
+    chdir, close, dirent::DirEntry, fstat, fstatat, getcwd, lseek, open, openat, read_dir,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT}, EACCES, EAGAIN, EINVAL, EIO, ENAMETOOLONG,
     ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY, PATH_MAX, SEEK_CUR, SEEK_SET,
@@ -45,9 +48,16 @@ pub struct Location {
 /// callback result, or zero after visiting the tree. The reported path starts
 /// with the supplied operand, even when callbacks use FTW_CHDIR.
 pub fn walk(
-    root: &[u8], flags: u32, mut callback: impl FnMut(&CStr, &Stat, Visit, Location) -> i32,
+    root: &[u8], flags: u32, callback: impl FnMut(&CStr, &Stat, Visit, Location) -> i32,
 ) -> Result<i32, u32> {
-    walk_tree(root, flags, false, |path, info, visit, position| {
+    walk_with_limit(root, flags, 1, callback)
+}
+
+pub(crate) fn walk_with_limit(
+    root: &[u8], flags: u32, fd_limit: usize,
+    mut callback: impl FnMut(&CStr, &Stat, Visit, Location) -> i32,
+) -> Result<i32, u32> {
+    traverse(root, flags, false, fd_limit >= 2, |path, info, visit, position| {
         let visit = match visit {
             Visit::Cycle if flags & FTW_DEPTH != 0 => return Control::Continue,
             Visit::Cycle => Visit::Directory,
@@ -59,9 +69,17 @@ pub fn walk(
 }
 
 /// Traversal with pruning, cycle notifications and optional root-only link following.
-/// Pruning is effective on preorder directory visits.
+/// Pruning is effective on preorder directory visits. Reopening a long path
+/// may temporarily require a second directory descriptor.
 pub fn walk_tree(
     root: &[u8], flags: u32, follow_root: bool,
+    callback: impl FnMut(&CStr, &Stat, Visit, Location) -> Control,
+) -> Result<i32, u32> {
+    traverse(root, flags, follow_root, true, callback)
+}
+
+fn traverse(
+    root: &[u8], flags: u32, follow_root: bool, allow_pair: bool,
     callback: impl FnMut(&CStr, &Stat, Visit, Location) -> Control,
 ) -> Result<i32, u32> {
     if flags & !(FTW_PHYS | FTW_MOUNT | FTW_CHDIR | FTW_DEPTH | FTW_XDEV) != 0 || root.contains(&0) {
@@ -74,8 +92,9 @@ pub fn walk_tree(
     let cwd = if flags & FTW_CHDIR != 0 { getcwd(&mut saved_cwd)? } else { &[] };
     let (path, position) = WalkPath::new(root, cwd)?;
     let mut walker = Walker {
-        path, flags, follow_root, root_end: position.end, callback, root_device: 0, depth: 0,
-        levels: [Level::EMPTY; PATH_MAX.div_ceil(2) + 1], directory: None,
+        path, flags, follow_root, root_end: position.end, callback, root_device: 0,
+        allow_long: allow_pair && flags & FTW_CHDIR == 0,
+        levels: Buffer::new(), directory: None,
     };
     let result = walker.run(position);
     drop(walker);
@@ -95,7 +114,7 @@ struct Position {
 }
 
 struct WalkPath {
-    bytes: [u8; PATH_MAX],
+    bytes: Buffer<u8>,
     start: usize,
 }
 
@@ -105,30 +124,33 @@ impl WalkPath {
         let separator = !prefix.is_empty() && !prefix.ends_with(b"/");
         let start = prefix.len() + usize::from(separator);
         let end = start.checked_add(root.len()).filter(|&end| end < PATH_MAX).ok_or(ENAMETOOLONG)?;
-        let mut path = Self { bytes: [0; PATH_MAX], start };
-        path.bytes[..prefix.len()].copy_from_slice(prefix);
+        let mut bytes = Buffer::new();
+        bytes.extend(prefix)?;
         if separator {
-            path.bytes[prefix.len()] = b'/';
+            bytes.extend(b"/")?;
         }
-        path.bytes[start..end].copy_from_slice(root);
+        bytes.extend(root)?;
+        bytes.extend(b"\0")?;
         let name_end = root.iter().rposition(|&byte| byte != b'/').map_or(0, |last| last + 1);
         let base = start + root[..name_end].iter().rposition(|&byte| byte == b'/').map_or(0, |last| last + 1);
-        Ok((path, Position { end, base }))
+        Ok((Self { bytes, start }, Position { end, base }))
     }
 
-    fn child(&mut self, parent: Position, name: &[u8]) -> Result<Position, u32> {
+    fn child(&mut self, parent: Position, name: &[u8], allow_long: bool) -> Result<Position, u32> {
         if name.is_empty() || name.contains(&b'/') {
             return Err(EIO);
         }
         let base = parent.end + usize::from(self.bytes[parent.end - 1] != b'/');
         let end = base + name.len();
-        if end >= PATH_MAX {
+        if end > i32::MAX as usize || (!allow_long && end >= PATH_MAX) {
             return Err(ENAMETOOLONG);
         }
+        self.bytes.truncate(parent.end);
         if base != parent.end {
-            self.bytes[parent.end] = b'/';
+            self.bytes.extend(b"/")?;
         }
-        self.bytes[base..end].copy_from_slice(name);
+        self.bytes.extend(name)?;
+        self.bytes.extend(b"\0")?;
         Ok(Position { end, base })
     }
 }
@@ -149,12 +171,6 @@ struct Level {
     cookie: i64,
 }
 
-impl Level {
-    const EMPTY: Self = Self {
-        path: Position { end: 0, base: 0 }, identity: Identity(0, 0), cookie: 0,
-    };
-}
-
 struct Directory(i32);
 
 impl Drop for Directory {
@@ -170,9 +186,9 @@ struct Walker<F> {
     root_end: usize,
     callback: F,
     root_device: u32,
+    allow_long: bool,
     // The active directory is the last level. Its ancestors have saved cookies.
-    depth: usize,
-    levels: [Level; PATH_MAX.div_ceil(2) + 1],
+    levels: Buffer<Level>,
     directory: Option<Directory>,
 }
 
@@ -214,7 +230,7 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
                     _ => Err(error),
                 }
             }
-            Err(EACCES) if self.depth != 0 => Ok((Stat::default(), Visit::NoStat)),
+            Err(EACCES) if !self.levels.is_empty() => Ok((Stat::default(), Visit::NoStat)),
             Err(error) => Err(error),
         }
     }
@@ -227,20 +243,41 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
         self.path.bytes[path.end] = 0;
         // Each component is NUL-free and every position reserves its terminator.
         let name = unsafe { CStr::from_bytes_with_nul_unchecked(&self.path.bytes[self.path.start..=path.end]) };
-        let location = Location { base: (path.base - self.path.start) as i32, level: self.depth as i32 };
+        let location = Location { base: (path.base - self.path.start) as i32, level: self.levels.len() as i32 };
         Ok((self.callback)(name, info, visit, location))
     }
 
-    fn open_directory(&self, level: Level) -> Result<Directory, u32> {
+    fn open_directory(&self, level: Level, parent: Option<&Directory>) -> Result<Directory, u32> {
         let mut flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
         if self.physical(level.path) {
             flags |= O_NOFOLLOW;
         }
-        let dir = Directory(open(&self.path.bytes[..level.path.end], flags)?);
+        let fd = if let Some(parent) = parent {
+            openat(parent.0, &self.path.bytes[level.path.base..level.path.end], flags, 0)?
+        } else {
+            open(&self.path.bytes[..level.path.end], flags)?
+        };
+        let dir = Directory(fd);
         if Identity::from(fstat(dir.0)?) != level.identity {
             return Err(EAGAIN);
         }
         Ok(dir)
+    }
+
+    fn reopen(&self) -> Result<Directory, u32> {
+        let start = self.levels.iter().rposition(|level| level.path.end < PATH_MAX).ok_or(EIO)?;
+        let mut directory = self.open_directory(self.levels[start], None)?;
+        for &level in &self.levels[start + 1..] {
+            directory = self.open_directory(level, Some(&directory))?;
+        }
+        Ok(directory)
+    }
+
+    fn suspend_directory(&mut self) -> Result<(), u32> {
+        if let Some(parent) = self.directory.take() {
+            self.levels.last_mut().ok_or(EIO)?.cookie = lseek(parent.0, 0, SEEK_CUR)?;
+        }
+        Ok(())
     }
 
     fn physical(&self, path: Position) -> bool {
@@ -249,7 +286,7 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
 
     fn visit(&mut self, path: Position) -> Result<Control, u32> {
         let (info, visit) = self.metadata(path, self.physical(path))?;
-        if self.depth == 0 {
+        if self.levels.is_empty() {
             self.root_device = info.st_dev;
         }
         let other_device = visit != Visit::NoStat && info.st_dev != self.root_device;
@@ -261,40 +298,42 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
         }
         let after = self.flags & FTW_DEPTH != 0;
         let identity = Identity::from(info);
-        if self.levels[..self.depth].iter().any(|level| level.identity == identity) {
+        if self.levels.iter().any(|level| level.identity == identity) {
             return self.report(path, &info, Visit::Cycle);
         }
         if other_device && self.flags & FTW_XDEV != 0 {
             let visit = if after { Visit::DirectoryAfter } else { Visit::Directory };
             return self.report(path, &info, visit);
         }
-        if let Some(parent) = self.directory.take() {
-            self.levels[self.depth - 1].cookie = lseek(parent.0, 0, SEEK_CUR)?;
+        let long = path.end >= PATH_MAX;
+        if !long {
+            self.suspend_directory()?;
         }
         let level = Level { path, identity, cookie: 0 };
-        let directory = match self.open_directory(level) {
+        let directory = match self.open_directory(level, self.directory.as_ref()) {
             Ok(directory) => directory,
-            Err(EACCES) if self.depth != 0 => return self.report(path, &info, Visit::Unreadable),
+            Err(EACCES) if !self.levels.is_empty() => return self.report(path, &info, Visit::Unreadable),
             Err(error) => return Err(error),
         };
+        if long {
+            self.suspend_directory()?;
+        }
         if !after {
             let control = self.report(path, &info, Visit::Directory)?;
             if control != Control::Continue {
                 return Ok(control);
             }
         }
-        self.levels[self.depth] = level;
-        self.depth += 1;
+        self.levels.extend(&[level])?;
         self.directory = Some(directory);
         Ok(Control::Continue)
     }
 
     fn next(&mut self) -> Result<Next, u32> {
         let mut entry = DirEntry::EMPTY;
-        while self.depth != 0 {
-            let level = self.levels[self.depth - 1];
+        while let Some(&level) = self.levels.last() {
             if self.directory.is_none() {
-                let directory = self.open_directory(level)?;
+                let directory = self.reopen()?;
                 lseek(directory.0, level.cookie, SEEK_SET)?;
                 self.directory = Some(directory);
             }
@@ -302,11 +341,11 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
             if read_dir(fd, core::slice::from_mut(&mut entry), 0)? != 0 {
                 let name = entry.name();
                 if !matches!(name, b"." | b"..") {
-                    return self.path.child(level.path, name).map(Next::Visit);
+                    return self.path.child(level.path, name, self.allow_long).map(Next::Visit);
                 }
                 continue;
             }
-            self.depth -= 1;
+            self.levels.truncate(self.levels.len() - 1);
             if self.flags & FTW_DEPTH != 0 {
                 let info = fstat(fd)?;
                 drop(self.directory.take());

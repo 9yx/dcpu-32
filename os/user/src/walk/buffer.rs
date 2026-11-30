@@ -1,0 +1,58 @@
+//! Fallible guest-heap storage shared by the Rust and C traversal entry points.
+use core::{alloc::Layout, ops::{Deref, DerefMut}, ptr::{self, NonNull}, slice};
+
+use crate::{allocator::{release, resize}, ENOMEM};
+
+pub(super) struct Buffer<T: Copy> {
+    data: NonNull<T>,
+    len: usize,
+    capacity: usize,
+}
+
+impl<T: Copy> Buffer<T> {
+    pub(super) const fn new() -> Self {
+        Self { data: NonNull::dangling(), len: 0, capacity: 0 }
+    }
+
+    pub(super) fn extend(&mut self, items: &[T]) -> Result<(), u32> {
+        let end = self.len.checked_add(items.len()).ok_or(ENOMEM)?;
+        if end > self.capacity {
+            let capacity = end.max(8).checked_next_power_of_two().unwrap_or(end);
+            let layout = Layout::array::<T>(capacity).map_err(|_| ENOMEM)?;
+            let old = if self.capacity == 0 { ptr::null_mut() } else { self.data.as_ptr().cast() };
+            let grown = unsafe { resize(old, layout.size(), layout.align()) };
+            self.data = NonNull::new(grown.cast()).ok_or(ENOMEM)?;
+            self.capacity = capacity;
+        }
+        // Only the new tail is written before becoming visible as a slice.
+        unsafe { self.data.as_ptr().add(self.len).copy_from_nonoverlapping(items.as_ptr(), items.len()) };
+        self.len = end;
+        Ok(())
+    }
+
+    pub(super) fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl<T: Copy> Deref for Buffer<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        unsafe { slice::from_raw_parts(self.data.as_ptr(), self.len) }
+    }
+}
+
+impl<T: Copy> DerefMut for Buffer<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        unsafe { slice::from_raw_parts_mut(self.data.as_ptr(), self.len) }
+    }
+}
+
+impl<T: Copy> Drop for Buffer<T> {
+    fn drop(&mut self) {
+        if self.capacity != 0 {
+            unsafe { release(self.data.as_ptr().cast()) };
+        }
+    }
+}

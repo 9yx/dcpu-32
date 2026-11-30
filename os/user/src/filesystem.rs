@@ -6,7 +6,7 @@ use crate::{
     record_locks::LockFile,
     resource::FileSizeLimit,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
-    pathname::{Resolved, ResolvedEntry},
+    pathname::{EntryName, Resolved, ResolvedEntry},
     pipe::{End, FifoId},
     stat::{Stat, TimeUpdate, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     terminal::TerminalDevice,
@@ -93,6 +93,9 @@ pub trait ArchivePort {
         }
         self.open(path, stat, stat.st_mode & S_IFMT == S_IFDIR)
     }
+    fn open_child(&mut self, _parent: RemoteHandle, _name: &[u8], _stat: Stat, _flags: u32) -> Result<RemoteHandle, u32> {
+        Err(crate::ENOTSUP)
+    }
     fn create_file(
         &mut self, _path: &[u8], _access: FileAccess, _flags: u32,
     ) -> Result<(Stat, RemoteHandle), u32> {
@@ -114,6 +117,9 @@ pub trait ArchivePort {
         Ok(self.writable())
     }
     fn writable(&self) -> bool {
+        false
+    }
+    fn has_directory_anchor(&self, _handle: RemoteHandle) -> bool {
         false
     }
     fn stat_open(&mut self, _handle: RemoteHandle) -> Result<Option<Stat>, u32> {
@@ -450,7 +456,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn live_directory(&self, node: Node) -> bool {
         matches!(node, Node::Remote(..)) && !node.is_device_mount()
-            && self.remote.as_ref().is_some_and(|port| port.writable())
+            && self.remote.as_ref().is_some_and(|port| {
+                port.writable() || node.remote_handle().is_some_and(|handle| port.has_directory_anchor(handle))
+            })
     }
 
     pub(crate) fn open_cwd(&mut self, node: Node, path: &[u8]) -> Result<Node, u32> {
@@ -583,7 +591,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
             Node::Remote(stat, _) => {
                 let flags = flags & (O_WRONLY | O_RDWR | O_TRUNC | O_DIRECTORY);
-                let handle = self.mount(false)?.open_flags(name.member()?, stat, flags)?;
+                let mount = self.mount(false)?;
+                let handle = match name {
+                    EntryName::Member(path) => mount.open_flags(path, stat, flags)?,
+                    EntryName::Child(name) => mount.open_child(parent.remote_handle().ok_or(EBADF)?, name, stat, flags)?,
+                };
                 return Ok(OpenTarget::File(Node::Remote(stat, Some(handle))));
             }
             Node::Tmp(node) if truncate => self.temp().resize(node, 0)?,

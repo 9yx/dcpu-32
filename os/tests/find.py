@@ -50,6 +50,18 @@ cases = [
 batch_names = [f"batch/{i:02d}-" + "a" * 89 for i in range(56)]
 cases.append((b"find /batch -type f -exec printf '%s\\n' '{}' +",
               b"".join(f"/{name}\n".encode() for name in batch_names), 0))
+component = b"x" * 220
+setup = [b"component=" + component, b"mkdir /tmp/deep", b"cd /tmp/deep"]
+deep = b"/tmp/deep"
+descendants = [deep]
+for _ in range(4):
+    setup.extend((b'mkdir "$component"', b'cd "$component"'))
+    deep += b"/" + component
+    descendants.append(deep)
+setup.extend((b'mkdir "$component"', b": > after"))
+descendants.extend((deep + b"/after", deep + b"/" + component))
+assert len(descendants[-1]) > 1024
+cases.append((b"sh /find-setup && find /tmp/deep -depth", b"\n".join(reversed(descendants)) + b"\n", 0))
 
 with TemporaryDirectory() as directory:
     path = Path(directory)
@@ -57,8 +69,9 @@ with TemporaryDirectory() as directory:
     events = path / "events"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin")
-        for name in ("find", "printf", "test"):
+        for name in ("find", "mkdir", "printf", "sh", "test"):
             add(archive, f"bin/{name}", data=binary.with_name(name).read_bytes())
+        add(archive, "find-setup", data=b"\n".join(setup) + b"\n", mode=0o644)
         add(archive, "etc")
         add(archive, "etc/passwd", data=b"root:x:0:0:root:/:/bin/sh\n", mode=0o644)
         add(archive, "etc/group", data=b"root:x:0:\n", mode=0o644)

@@ -1,7 +1,7 @@
 use core::ffi::{c_char, c_int, CStr};
 use dcpu32_user::{
     chdir, chmod, close, fstatat, getcwd, lstat, mkdir, mkdirat, open, open_mode, openat, rename,
-    seteuid, stat, symlink, unlinkat,
+    rmdir, seteuid, stat, symlink, unlinkat,
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     stat::{Stat, S_IFLNK, S_IFMT},
@@ -94,10 +94,12 @@ fn relative_metadata() {
 }
 
 fn deep_relative_paths() {
+    let root = b"/tmp/walk-deep";
     let name = [b'x'; 220];
-    let mut directories = [0; 6];
+    let mut directories = [0; 7];
     assert!((directories.len() - 1) * (name.len() + 1) > PATH_MAX);
-    directories[0] = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
+    mkdir(root, 0o755).unwrap();
+    directories[0] = open(root, O_RDONLY | O_DIRECTORY).unwrap();
     for depth in 1..directories.len() {
         let parent = directories[depth - 1];
         mkdirat(parent, &name, 0o755).unwrap();
@@ -107,6 +109,25 @@ fn deep_relative_paths() {
     let leaf = openat(directory, b"leaf", O_CREAT | O_EXCL | O_WRONLY, 0o640).unwrap();
     close(leaf).unwrap();
     assert_eq!(fstatat(directory, b"leaf", 0).unwrap().st_mode & 0o777, 0o640);
+    let parent = directories[directories.len() - 2];
+    close(openat(parent, b"after", O_CREAT | O_EXCL | O_WRONLY, 0o640).unwrap()).unwrap();
+    let mut seen = 0;
+    assert_eq!(walk_tree(root, FTW_PHYS | FTW_DEPTH, false, |path, _, visit, location| {
+        let path = path.to_bytes();
+        if visit == Visit::File {
+            assert!(path.len() > PATH_MAX && path.starts_with(root));
+            let tail = &path[location.base as usize..];
+            match seen {
+                0 => assert_eq!((tail, location.level), (b"leaf".as_slice(), 7)),
+                1 => assert_eq!((tail, location.level), (b"after".as_slice(), 6)),
+                _ => unreachable!(),
+            }
+            seen += 1;
+        }
+        Control::Continue
+    }), Ok(0));
+    assert_eq!(seen, 2);
+    unlinkat(parent, b"after", 0).unwrap();
     unlinkat(directory, b"leaf", 0).unwrap();
     assert_eq!(fstatat(directory, b"leaf", 0), Err(ENOENT));
     for pair in directories.windows(2).rev() {
@@ -114,6 +135,7 @@ fn deep_relative_paths() {
         close(pair[1]).unwrap();
     }
     close(directories[0]).unwrap();
+    rmdir(root).unwrap();
 }
 
 fn physical_with_cwd() {
