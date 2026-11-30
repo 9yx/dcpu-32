@@ -20,7 +20,7 @@ __dcpu32_syscall:
     RET
 .size __dcpu32_syscall, .-__dcpu32_syscall
 
-; Bytewise freestanding memory operations accept unaligned guest addresses.
+; Freestanding memory operations accept unaligned guest addresses.
 .globl memcmp
 .globl bcmp
 .type memcmp,@function
@@ -63,6 +63,67 @@ memmove:
     RET
 memcpy:
     SET X, A
+    LI Z, 16
+    BLTU C, Z, .Lbyte_check
+    XOR Y, B, X
+    ANDI Y, Y, 3
+    BNE Y, ZERO, .Lbyte_check
+    ANDI Y, X, 3
+    BEQ Y, ZERO, .Lword_check
+
+    ; Equal alignment residues let the same byte prefix align both pointers.
+.Lalign_copy:
+    LDBU Y, [B]
+    STB Y, [X]
+    ADDI B, B, 1
+    ADDI X, X, 1
+    ADDI C, C, -1
+    ANDI Y, X, 3
+    BNE Y, ZERO, .Lalign_copy
+.Lword_check:
+    BLTU C, Z, .Lword_tail_check
+.Lword_block:
+    LDW Y, [B]
+    STW Y, [X]
+    LDW Y, [B+4]
+    STW Y, [X+4]
+    LDW Y, [B+8]
+    STW Y, [X+8]
+    LDW Y, [B+12]
+    STW Y, [X+12]
+    ADDI B, B, 16
+    ADDI X, X, 16
+    ADDI C, C, -16
+    BGEU C, Z, .Lword_block
+.Lword_tail_check:
+    LI Z, 4
+    BLTU C, Z, .Lcopy_tail
+.Lword_tail:
+    LDW Y, [B]
+    STW Y, [X]
+    ADDI B, B, 4
+    ADDI X, X, 4
+    ADDI C, C, -4
+    BGEU C, Z, .Lword_tail
+    JMP .Lcopy_tail
+
+.Lbyte_check:
+    LI Z, 4
+    BLTU C, Z, .Lcopy_tail
+.Lbyte_block:
+    LDBU Y, [B]
+    STB Y, [X]
+    LDBU Y, [B+1]
+    STB Y, [X+1]
+    LDBU Y, [B+2]
+    STB Y, [X+2]
+    LDBU Y, [B+3]
+    STB Y, [X+3]
+    ADDI B, B, 4
+    ADDI X, X, 4
+    ADDI C, C, -4
+    BGEU C, Z, .Lbyte_block
+.Lcopy_tail:
     BEQ C, ZERO, .Lcopy_done
 .Lcopy:
     LDBU Y, [B]

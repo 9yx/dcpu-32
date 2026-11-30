@@ -36,10 +36,19 @@ for opt in 0 2; do
         grep -Eq 'Halted .*cause=0x1 ' "$tmp/status"
     done
 done
+LD_PRELOAD="$plugin" "$(dirname -- "$llc")/llvm-mc" -arch=dcpu32 -triple=dcpu32-unknown-none-elf \
+    -filetype=obj "$here/../runtime.s" -o "$tmp/memory-runtime.o"
+"$rustc" --target dcpu32-unknown-none-elf --edition 2021 -C opt-level=2 \
+    -C panic=abort -C link-arg="$tmp/memory-runtime.o" "$here/memory.rs" -o "$tmp/memory.elf"
+printf M > "$tmp/expected-memory"
+"$tools/dcpu32" run "$tmp/handler.bin" 30000000 --user "$tmp/memory.elf" \
+    >"$tmp/stdout" 2>"$tmp/status"
+cmp "$tmp/expected-memory" "$tmp/stdout"
+grep -Eq 'Halted .*cause=0x1 ' "$tmp/status"
 "$here/../build-rust.sh" "$root/guest/hello/src/main.rs" "$tmp/hello.elf"
 printf 'hello: RUST\n' > "$tmp/expected"
 "$tools/dcpu32" run "$tmp/handler.bin" 100000 --user "$tmp/hello.elf" --arg --upper --arg rust \
     > "$tmp/stdout" 2>"$tmp/status"
 cmp "$tmp/expected" "$tmp/stdout"
 grep -Eq 'Halted .*cause=0x1 ' "$tmp/status"
-echo "LLVM IR and Rust native objects passed; the SDK application printed hello: RUST"
+echo "LLVM IR, Rust objects and native memory operations passed. The SDK application printed hello: RUST."
