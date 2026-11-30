@@ -26,7 +26,7 @@ def rx(step, data):
 
 with tempfile.TemporaryDirectory() as tmp:
     events = Path(tmp) / "uart.events"
-    start = 3_000_000
+    start = 3_250_000
     quantum = 5_000
 
     def ticks(lower, upper):

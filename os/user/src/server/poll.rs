@@ -59,7 +59,8 @@ impl<D: BlockDevice> Server<'_, D> {
                     return Some([EBADF, 0, 0, 0]);
                 }
                 terminal |= events & READ_EVENTS != 0
-                    && matches!(file, Ok(OpenFile::Console(_, End::Read)));
+                    && file.ok().and_then(|file| self.files.terminal_access(file))
+                        .is_some_and(|(readable, _)| readable);
             }
         }
         let bit = 1 << slot;
@@ -142,18 +143,25 @@ impl<D: BlockDevice> Server<'_, D> {
             let events = (if item.fd < 0 {
                 0
             } else {
-                match process.descriptors.get(item.fd as u32) {
+                let file = process.descriptors.get(item.fd as u32);
+                match file.map(|file| (file, self.files.terminal_access(file))) {
                     Err(_) => POLLNVAL,
-                    Ok(OpenFile::Filesystem(index)) => match self.files.file(index).fifo {
+                    Ok((_, Some((readable, writable)))) => {
+                        let input = match (readable, select) {
+                            (true, true) if terminal_events & POLLERR != 0 => READ_EVENTS,
+                            (true, _) => terminal_events,
+                            (false, true) => READ_EVENTS,
+                            (false, false) => 0,
+                        };
+                        let output = if writable { terminal_write } else if select { POLLOUT } else { 0 };
+                        input | output
+                    }
+                    Ok((OpenFile::Filesystem(index), None)) => match self.files.file(index).fifo {
                         Some(fifo) => self.files.pipes.get(fifo.queue).fifo_events(fifo.end),
                         None => READ_EVENTS | POLLOUT | if select { POLLPRI } else { 0 },
                     },
-                    Ok(OpenFile::Console(_, End::Write)) => terminal_write | if select { READ_EVENTS } else { 0 },
-                    Ok(OpenFile::Console(_, End::Read)) if select => {
-                        POLLOUT | if terminal_events & POLLERR != 0 { READ_EVENTS } else { terminal_events }
-                    }
-                    Ok(OpenFile::Console(_, End::Read)) => terminal_events,
-                    Ok(OpenFile::Socket(index)) => {
+                    Ok((OpenFile::Console(..), None)) => unreachable!("console access mode"),
+                    Ok((OpenFile::Socket(index), None)) => {
                         let socket = self.files.socket(index);
                         let events = if socket.has_error() {
                             POLLOUT | POLLERR
@@ -167,7 +175,7 @@ impl<D: BlockDevice> Server<'_, D> {
                         // A broken stream write immediately reports its error in select().
                         events | if select && events & POLLERR != 0 { POLLOUT } else { 0 }
                     }
-                    Ok(OpenFile::Pipe(index, end)) => {
+                    Ok((OpenFile::Pipe(index, end), None)) => {
                         let events = self.files.pipes.get(index).poll_events(end);
                         events | match (select, end) {
                             (true, End::Read) => POLLOUT,

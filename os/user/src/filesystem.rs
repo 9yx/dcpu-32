@@ -301,6 +301,12 @@ impl Node {
     pub(crate) fn is_device_mount(self) -> bool {
         matches!(self, Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID)
     }
+
+    pub(crate) fn is_controlling_terminal(self) -> bool {
+        matches!(self, Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID
+            && stat.st_mode & S_IFMT == crate::stat::S_IFCHR
+            && stat.st_rdev == crate::terminal::TTY_RDEV)
+    }
 }
 
 pub(crate) struct FileSystem<'a, D: BlockDevice> {
@@ -451,7 +457,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn open(
         &mut self, found: Resolved, credentials: &Credentials, flags: u32, mode: u32,
-        live: impl Fn() -> u32,
+        live: impl Fn() -> u32, open_terminal: impl FnOnce() -> Result<(), u32>,
     ) -> Result<OpenTarget, u32> {
         let create = flags & O_CREAT != 0;
         let access = flags & O_ACCMODE;
@@ -526,6 +532,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                     O_WRONLY | O_RDWR => access,
                     _ => return Err(EACCES),
                 };
+                if node.is_controlling_terminal() {
+                    open_terminal()?;
+                }
                 let handle = self.mount(true)?.open_flags(path, stat, flags)?;
                 return Ok(OpenTarget::File(Node::Remote(stat, Some(handle.devices()))));
             }
@@ -874,7 +883,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if node.is_device_mount() || self.access(node)?.mode & S_IFMT != S_IFREG {
             return Err(EINVAL);
         }
-        let OpenTarget::File(opened) = self.open(found, credentials, O_WRONLY, 0, || 0)? else {
+        let OpenTarget::File(opened) = self.open(found, credentials, O_WRONLY, 0, || 0, || Err(ENXIO))? else {
             return Err(EINVAL);
         };
         let result = self.resize(opened, length, limit);

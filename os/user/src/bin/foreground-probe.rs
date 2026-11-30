@@ -9,9 +9,9 @@ use dcpu32_user::signal::{
 use dcpu32_user::termios::{WinSize, TCIFLUSH, TCSAFLUSH, TCSANOW, TOSTOP, VINTR, VQUIT, VSUSP};
 use dcpu32_user::time::Timespec;
 use dcpu32_user::{
-    close, dup, exit, fork, getpgrp, getsid, isatty, pipe, read, setpgid, setsid, tcdrain,
+    close, dup, exit, fork, getpgrp, getsid, isatty, open, openat, pipe, read, setpgid, setsid, tcdrain,
     tcflush, tcgetattr, tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize,
-    waitpid, write, EAGAIN, EBADF, EINTR, EIO, ENOTTY, EPERM, WUNTRACED,
+    waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EIO, ENOTTY, ENXIO, EPERM, O_RDWR, WUNTRACED,
 };
 
 dcpu32_user::entry!(run);
@@ -45,7 +45,13 @@ fn run() -> i32 {
     close(output).unwrap();
     let detached = fork().unwrap();
     if detached == 0 {
+        let tty = open(b"/dev/tty", O_RDWR).unwrap();
         let session = setsid().unwrap();
+        assert_eq!(open(b"/dev/tty", O_RDWR), Err(ENXIO));
+        assert_eq!(openat(AT_FDCWD, b"/dev/tty", O_RDWR, 0), Err(ENXIO));
+        assert_eq!(tcgetsid(tty), Err(ENOTTY));
+        assert_eq!(isatty(tty), Ok(true));
+        close(tty).unwrap();
         assert_eq!(tcgetpgrp(0), Err(ENOTTY));
         assert_eq!(tcgetsid(0), Err(ENOTTY));
         assert_eq!(isatty(0), Ok(true));
@@ -173,8 +179,9 @@ fn background_output(shell: i32) {
     let writer = fork().unwrap();
     if writer == 0 {
         let group = setpgid(0, 0).and_then(|()| getpgrp()).unwrap();
+        let tty = open(b"/dev/tty", O_RDWR).unwrap();
         sigaction(SIGTTOU, Some(SigAction::handler(on_ttou, 0, 0))).unwrap();
-        assert_eq!(write(1, b"denied"), Err(EINTR));
+        assert_eq!(write(tty, b"denied"), Err(EINTR));
         assert_eq!(tcsetpgrp(0, group), Err(EINTR));
         assert_eq!(tcsetwinsize(0, &WinSize::INITIAL), Err(EINTR));
         assert_eq!(tcflush(0, TCIFLUSH), Err(EINTR));
@@ -213,15 +220,16 @@ fn background_reader() {
     let reader = fork().unwrap();
     if reader == 0 {
         setpgid(0, 0).unwrap();
+        let tty = open(b"/dev/tty", O_RDWR).unwrap();
         sigaction(SIGTTIN, Some(SigAction::IGNORE)).unwrap();
-        assert_eq!(read(0, &mut [0]), Err(EIO));
+        assert_eq!(read(tty, &mut [0]), Err(EIO));
         sigaction(SIGTTIN, Some(SigAction::DEFAULT)).unwrap();
         let bit = signal_bit(SIGTTIN);
         sigprocmask(SIG_BLOCK, bit).unwrap();
-        assert_eq!(read(0, &mut [0]), Err(EIO));
+        assert_eq!(read(tty, &mut [0]), Err(EIO));
         sigprocmask(SIG_UNBLOCK, bit).unwrap();
         let mut line = [0; 8];
-        assert_eq!(read(0, &mut line), Ok(4));
+        assert_eq!(read(tty, &mut line), Ok(4));
         assert_eq!(&line[..4], b"new\n");
         exit(0);
     }

@@ -69,6 +69,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 pub enum GraphicsNode {
     Root,
     Null,
+    Tty,
     Hgc,
     Control,
     FontCatalog,
@@ -90,6 +91,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
         match name {
             b"null" => Ok(GraphicsNode::Null),
+            b"tty" => Ok(GraphicsNode::Tty),
             b"hgc" => Ok(GraphicsNode::Hgc),
             b"hgcctl" => Ok(GraphicsNode::Control),
             b"gdifonts" if self.fonts.is_some() => Ok(GraphicsNode::FontCatalog),
@@ -104,6 +106,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         let (kind, path) = match node {
             GraphicsNode::Root => return DeviceNode::Root.qid(),
             GraphicsNode::Null => return DeviceNode::Null.qid(),
+            GraphicsNode::Tty => return DeviceNode::Tty.qid(),
             GraphicsNode::Hgc => (0, 2),
             GraphicsNode::Control => (0, 3),
             GraphicsNode::FontCatalog => (0, 4),
@@ -121,6 +124,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         let mode = match node {
             GraphicsNode::Root => return DeviceNode::Root.stat(),
             GraphicsNode::Null => return DeviceNode::Null.stat(),
+            GraphicsNode::Tty => return DeviceNode::Tty.stat(),
             GraphicsNode::Hgc | GraphicsNode::Control => S_IFCHR | 0o200,
             GraphicsNode::FontCatalog => S_IFCHR | 0o444,
             GraphicsNode::FontControl | GraphicsNode::Printer => S_IFCHR | 0o222,
@@ -136,6 +140,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         match node {
             GraphicsNode::Root => DeviceNode::Root.open(flags),
             GraphicsNode::Null => DeviceNode::Null.open(flags),
+            GraphicsNode::Tty => DeviceNode::Tty.open(flags),
             GraphicsNode::Control if flags == O_WRONLY => Ok(()),
             GraphicsNode::Control => Err(EACCES),
             GraphicsNode::FontCatalog if flags == O_RDONLY => {
@@ -173,6 +178,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             }
             GraphicsNode::Root => Err(EISDIR),
             GraphicsNode::Null => StandardDevices.read(DeviceNode::Null, offset, output),
+            GraphicsNode::Tty => StandardDevices.read(DeviceNode::Tty, offset, output),
             _ => Err(EBADF),
         }
     }
@@ -180,6 +186,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     fn write(&mut self, node: Self::Node, offset: u64, bytes: &[u8]) -> Result<usize, u32> {
         if node == GraphicsNode::Null {
             return StandardDevices.write(DeviceNode::Null, offset, bytes);
+        }
+        if node == GraphicsNode::Tty {
+            return StandardDevices.write(DeviceNode::Tty, offset, bytes);
         }
         if node == GraphicsNode::Printer {
             let port = self
@@ -233,10 +242,11 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     }
 
     fn append(&mut self, node: Self::Node, input: &[u8]) -> Result<usize, u32> {
-        if node == GraphicsNode::Null {
-            return StandardDevices.append(DeviceNode::Null, input);
+        match node {
+            GraphicsNode::Null => StandardDevices.append(DeviceNode::Null, input),
+            GraphicsNode::Tty => StandardDevices.append(DeviceNode::Tty, input),
+            _ => Err(crate::EROFS),
         }
-        Err(crate::EROFS)
     }
 
     fn close(&mut self, node: Self::Node) {
@@ -258,7 +268,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         if node != GraphicsNode::Root {
             return Err(ENOTDIR);
         }
-        let entries: [Option<(GraphicsNode, &[u8])>; 6] = [
+        let entries: [Option<(GraphicsNode, &[u8])>; 7] = [
             Some((GraphicsNode::Hgc, b"hgc")),
             Some((GraphicsNode::Control, b"hgcctl")),
             self.fonts
@@ -271,6 +281,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 .as_ref()
                 .map(|_| (GraphicsNode::Printer, b"lpt1".as_slice())),
             Some((GraphicsNode::Null, b"null")),
+            Some((GraphicsNode::Tty, b"tty")),
         ];
         for (index, (node, name)) in entries
             .into_iter()

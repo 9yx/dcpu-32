@@ -2,10 +2,12 @@
 #![no_main]
 
 use dcpu32_user::signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1};
+use dcpu32_user::poll::{poll, PollFd, POLLIN, POLLOUT};
 use dcpu32_user::{
-    chdir, close, dirent::{DirEntry, DT_CHR}, dup, exit, fstat, fork, isatty, open, openat,
-    pipe, read, read_dir, stat, waitpid, write,
-    EBADF, EINTR, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY, WNOHANG,
+    chdir, close, dirent::{DirEntry, DT_CHR}, dup, dup2, exit, fcntl, fstat, fork, isatty, open,
+    openat, pipe, read, read_dir, stat, tcgetattr, tcgetsid, tcgetwinsize, waitpid, write, writev,
+    EAGAIN, EBADF, EINTR, F_SETFL, O_CREAT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR,
+    O_WRONLY, WNOHANG,
 };
 
 dcpu32_user::entry!(run);
@@ -14,29 +16,62 @@ const EROFS: u32 = 30;
 
 fn run() -> i32 {
     null_device();
+    let tty = controlling_terminal();
     let mut bytes = [0; 2];
     // Input edits to "ab\n", followed by a line terminated by EOF and
     // a separate empty EOF. A short read must preserve the first delimiter.
-    if read(0, &mut bytes) != Ok(2) || &bytes != b"ab" {
+    if read(tty, &mut bytes) != Ok(2) || &bytes != b"ab" {
         return 1;
     }
-    if read(0, &mut bytes) != Ok(1) || bytes[0] != b'\n' {
+    if read(tty, &mut bytes) != Ok(1) || bytes[0] != b'\n' {
         return 2;
     }
-    if read(0, &mut bytes) != Ok(1) || bytes[0] != b'q' {
+    if read(tty, &mut bytes) != Ok(1) || bytes[0] != b'q' {
         return 3;
     }
-    if read(0, &mut bytes) != Ok(0) {
+    if read(tty, &mut bytes) != Ok(0) {
         return 4;
     }
     // EOF applies to one read. It does not close stdin.
-    if read(0, &mut bytes) != Ok(2) || &bytes != b"z\n" {
+    if read(tty, &mut bytes) != Ok(2) || &bytes != b"z\n" {
         return 5;
     }
-    assert_eq!(write(1, b"terminal ok\n"), Ok(12));
-    interrupted_reader(0);
-    interrupted_reader(SA_RESTART);
+    assert_eq!(writev(tty, &[b"terminal ", b"ok\n"]), Ok(12));
+    interrupted_reader(tty, 0);
+    interrupted_reader(tty, SA_RESTART);
+    let mut descriptors = [PollFd::new(tty, POLLIN | POLLOUT)];
+    assert_eq!(poll(&mut descriptors, 0), Ok(1));
+    assert_eq!(descriptors[0].revents, POLLOUT);
+    fcntl(tty, F_SETFL, O_NONBLOCK).unwrap();
+    assert_eq!(read(tty, &mut bytes), Err(EAGAIN));
+    close(tty).unwrap();
     0
+}
+
+fn controlling_terminal() -> i32 {
+    let input = open(b"/dev/null", O_RDONLY).unwrap();
+    assert_eq!(dup2(input, 0), Ok(0));
+    close(input).unwrap();
+    assert_eq!(isatty(0), Ok(false));
+
+    let directory = open(b"/dev", O_RDONLY | O_DIRECTORY).unwrap();
+    let terminal = openat(directory, b"tty", O_RDWR, 0).unwrap();
+    close(directory).unwrap();
+    let tty = dup(terminal).unwrap();
+    close(terminal).unwrap();
+    assert_eq!(isatty(tty), Ok(true));
+    assert_eq!(tcgetsid(tty), tcgetsid(1));
+    assert_eq!(tcgetattr(tty), tcgetattr(1));
+    assert_eq!(tcgetwinsize(tty), tcgetwinsize(1));
+    assert_eq!(fstat(tty).unwrap().st_rdev, fstat(1).unwrap().st_rdev);
+
+    let input = open(b"/dev/tty", O_RDONLY).unwrap();
+    assert_eq!(write(input, b"x"), Err(EBADF));
+    close(input).unwrap();
+    let output = open(b"/dev/tty", O_WRONLY).unwrap();
+    assert_eq!(read(output, &mut [0]), Err(EBADF));
+    close(output).unwrap();
+    tty
 }
 
 fn null_device() {
@@ -81,7 +116,7 @@ extern "C" fn caught(number: i32) {
     assert_eq!(write(1, b"[signal]"), Ok(8));
 }
 
-fn interrupted_reader(flags: u32) {
+fn interrupted_reader(tty: i32, flags: u32) {
     let (ready, announce) = pipe().unwrap();
     let child = fork().unwrap();
     if child == 0 {
@@ -91,9 +126,9 @@ fn interrupted_reader(flags: u32) {
         close(announce).unwrap();
         let mut input = [0; 24];
         if flags == 0 {
-            assert_eq!(read(0, &mut input), Err(EINTR));
+            assert_eq!(read(tty, &mut input), Err(EINTR));
         } else {
-            assert_eq!(read(0, &mut input), Ok(2));
+            assert_eq!(read(tty, &mut input), Ok(2));
             assert_eq!(&input[..2], b"x\n");
         }
         exit(0);

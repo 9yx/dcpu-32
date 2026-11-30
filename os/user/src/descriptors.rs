@@ -132,6 +132,19 @@ impl OpenFiles {
         self.sockets[index].as_mut().expect("open socket")
     }
 
+    /// Read and write access to the one console shared by boot descriptors
+    /// and descriptions opened through the controlling-terminal device.
+    pub(crate) fn terminal_access(&self, file: OpenFile) -> Option<(bool, bool)> {
+        match file {
+            OpenFile::Console(_, end) => Some((end == End::Read, end == End::Write)),
+            OpenFile::Filesystem(index) => {
+                let file = self.file[index].as_ref().expect("open file description");
+                file.node.is_controlling_terminal().then(|| (file.can_read(), file.can_write()))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn queue(&mut self, file: OpenFile, direction: End) -> Option<usize> {
         match file {
             OpenFile::Pipe(index, end) if end == direction => Some(index),

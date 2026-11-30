@@ -19,7 +19,7 @@ use crate::{
         TCSANOW, TOSTOP,
     },
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
-    EIO, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, EOVERFLOW, EPERM, ERANGE, ESPIPE,
+    EIO, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, ENXIO, EOVERFLOW, EPERM, ERANGE, ESPIPE,
     NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
     W_OK, X_OK,
 };
@@ -327,8 +327,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         if matches!(operation, READ | READ_BUFFER | READ_VECTOR) {
             let file = process.descriptors.get(request[1]);
-            if let Ok(console @ OpenFile::Console(_, End::Read)) = file {
-                let nonblocking = self.files.is_nonblocking(console);
+            if let Some((file, (readable, _))) =
+                file.ok().and_then(|file| self.files.terminal_access(file).map(|access| (file, access)))
+            {
+                if !readable {
+                    return Some([EBADF, 0, 0, 0]);
+                }
+                let nonblocking = self.files.is_nonblocking(file);
                 return self.begin_terminal_read(slot, request, nonblocking, put, || get(false));
             }
             if operation == READ {
@@ -643,13 +648,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 }
                 let bytes = [lo.to_le_bytes(), hi.to_le_bytes()];
                 let input = &bytes.as_flattened()[..count];
-                match file {
-                    console @ OpenFile::Console(_, End::Write) => {
-                        if self.can_write_terminal(caller, console, count)? {
-                            self.terminal.write(input, &mut put);
-                        }
-                        Ok(count as u32)
+                if let Some((_, writable)) = self.files.terminal_access(file) {
+                    if !writable {
+                        return Err(EBADF);
                     }
+                    if self.can_write_terminal(caller, file, count)? {
+                        self.terminal.write(input, &mut put);
+                    }
+                    return Ok(count as u32);
+                }
+                match file {
                     OpenFile::Filesystem(index) => Self::write_file(
                         self.fs, self.files.file(index), input, &mut self.size_limit,
                     ),
@@ -921,9 +929,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let found = self.pathname.take(
                     &self.cwd.relative(), self.fs, self.credentials, FinalLink::for_open(flags),
                 )?;
-                self.fs.open(found, self.credentials, flags, mode, || {
-                    files.tmp_pins() | self.process_pins
-                })
+                self.fs.open(
+                    found, self.credentials, flags, mode,
+                    || files.tmp_pins() | self.process_pins,
+                    || open_terminal((self.terminal_session)(caller)),
+                )
             })?;
             *self.fifo_wait = opened.waiting;
             return Ok(opened.fd);
@@ -1035,6 +1045,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn node_pathconf(&mut self, node: Node, path: Option<&[u8]>, name: i32) -> Result<u32, u32> {
         let object = if node.is_directory() {
             PathObject::Directory
+        } else if node.is_controlling_terminal() {
+            PathObject::Terminal
         } else if self.fs.stat(node)?.st_mode & S_IFMT == S_IFIFO {
             PathObject::Fifo
         } else {
@@ -1101,9 +1113,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 pathname::validate_open_flags(first)?;
                 let opened = self.descriptors.open(first, self.files, |files| {
                     let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::for_open(first))?;
-                    self.fs.open(found, self.credentials, first, second, || {
-                        files.tmp_pins() | self.process_pins
-                    })
+                    self.fs.open(
+                        found, self.credentials, first, second,
+                        || files.tmp_pins() | self.process_pins,
+                        || open_terminal((self.terminal_session)(caller)),
+                    )
                 })?;
                 *self.fifo_wait = opened.waiting;
                 Ok(opened.fd)
@@ -1498,7 +1512,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OpenFile::Socket(index) => Stat::device(5, index as u64 + 1, S_IFSOCK | 0o600),
             OpenFile::Console(..) => {
                 let mut tty = Stat::device(2, 1, S_IFCHR | 0o600);
-                tty.st_rdev = 1;
+                tty.st_rdev = crate::terminal::TTY_RDEV;
                 tty
             }
         })
@@ -1616,8 +1630,17 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if (!vector && !(1..=capacity).contains(&size)) || size > i32::MAX as usize {
             return Err(EINVAL);
         }
-        let result = match descriptor {
-            OpenFile::Filesystem(index) => {
+        let result = match (descriptor, self.files.terminal_access(descriptor)) {
+            (file, Some((_, writable))) if vector || matches!(file, OpenFile::Filesystem(_)) => {
+                if !writable {
+                    return Err(EBADF);
+                }
+                if !self.can_write_terminal(caller, file, size)? {
+                    return Ok(0);
+                }
+                None
+            }
+            (OpenFile::Filesystem(index), _) => {
                 let file = *self.files.file(index);
                 if !file.can_write() {
                     return Err(EBADF);
@@ -1626,12 +1649,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     return Err(crate::ENOTSUP);
                 }
                 Some((index, file))
-            }
-            console @ OpenFile::Console(_, End::Write) if vector => {
-                if !self.can_write_terminal(caller, console, size)? {
-                    return Ok(0);
-                }
-                None
             }
             _ if vector => return Err(EBADF),
             _ => return Err(crate::ENOTSUP),
@@ -1751,10 +1768,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn check_terminal(&self, fd: u32) -> Result<(), u32> {
-        match self.descriptors.get(fd)? {
-            OpenFile::Filesystem(_) | OpenFile::Pipe(..) | OpenFile::Socket(_) => Err(ENOTTY),
-            _ => Ok(()),
-        }
+        self.files.terminal_access(self.descriptors.get(fd)?).map(|_| ()).ok_or(ENOTTY)
     }
 
     fn set_window_size(&mut self, caller: u32, fd: u32, size: WinSize) -> Result<(), u32> {
@@ -1851,6 +1865,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.terminal.flush_input();
         Ok(())
     }
+}
+
+fn open_terminal(session: Result<u32, u32>) -> Result<(), u32> {
+    session.map(|_| ()).map_err(|errno| if errno == ENOTTY { ENXIO } else { errno })
 }
 
 fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {

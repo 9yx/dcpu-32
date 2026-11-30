@@ -4,6 +4,7 @@ use dcpu32_os_abi::signal::{SIGINT, SIGQUIT, SIGTSTP};
 
 pub(crate) const MAX_CANON: usize = 256;
 pub(crate) const INPUT_BYTES: usize = 1024;
+pub(crate) const TTY_RDEV: u32 = 1;
 // Leave room for one full UART receive FIFO after sending STOP.
 const INPUT_STOP_AT: usize = INPUT_BYTES - 256;
 const INPUT_START_AT: usize = INPUT_BYTES / 4;
