@@ -58,6 +58,8 @@ pub const RECEIVE_EVENT: u32 = 9;
 pub const RECEIVE_UART: u32 = 1;
 /// RECEIVE_EVENT uses an absolute monotonic deadline in C and X.
 pub const RECEIVE_DEADLINE: u32 = 2;
+/// Deliver a due RECEIVE_DEADLINE before queued client calls.
+pub const RECEIVE_DEADLINE_FIRST: u32 = 4;
 /// DEFER_REPLY suppresses SA_RESTART for this request.
 pub const DEFER_INTERRUPTIBLE: u32 = 1;
 /// Kernel event at endpoint zero, with this selector in C.
@@ -68,6 +70,8 @@ pub const EVENT_TTY_RECHECK: u32 = 3;
 pub const EVENT_DEADLINE: u32 = 4;
 /// B and X carry the low and high halves of the set of released mapping leases.
 pub const EVENT_FILE_MAPPING_RELEASE: u32 = 5;
+/// A live shared file mapping may have unreported writes.
+pub const EVENT_FILE_MAPPING_WRITE: u32 = 6;
 pub const CALL_WRITE_BUFFER: u32 = 10;
 pub const COPY_TO_CALLER: u32 = 11;
 pub const CALL_READ_BUFFER: u32 = 12;

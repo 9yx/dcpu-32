@@ -34,6 +34,9 @@ pub const ACK_MAPPED_WRITE_TIMES: u32 = 76;
 /// The POSIX service sends the release bitmap in B/C and receives the
 /// subset needing a timestamp update in B/C.
 pub const RELEASED_WRITE_TIMES: u32 = 77;
+/// POSIX service operation to start a new write period for dirty active mappings.
+/// The pending timestamp bitmap is returned in B/C.
+pub const ACTIVE_WRITE_TIMES: u32 = 78;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
 

@@ -90,7 +90,7 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     // to resume, including a process that just entered a blocking syscall.
     kernel.account_kernel(entered, interrupts::now_low());
     let selected = kernel.selected(write_user);
-    let selected = release_retired_mappings(kernel, unsafe { &mut *memory }, selected);
+    let selected = finish_memory_events(kernel, unsafe { &mut *memory }, selected);
     if timer_irq || kernel.dispatch_quantum() != quantum || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());
     }
@@ -119,7 +119,7 @@ pub extern "C" fn kernel_wake() -> *mut Context {
     }
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
     let selected = kernel.select_after_idle(|root, address, bytes| unsafe { (&mut *memory).write_user(root, address, bytes) });
-    let selected = release_retired_mappings(kernel, unsafe { &mut *memory }, selected);
+    let selected = finish_memory_events(kernel, unsafe { &mut *memory }, selected);
     if timer_irq || kernel.dispatch_quantum() != quantum {
         interrupts::arm(kernel.timer_delay());
     }
@@ -130,14 +130,15 @@ pub extern "C" fn kernel_wake() -> *mut Context {
     selected
 }
 
-fn release_retired_mappings(
+fn finish_memory_events(
     kernel: &mut Kernel, memory: &mut ForkMemory, mut selected: *mut Context,
 ) -> *mut Context {
     loop {
         kernel.release_retired(|root| memory.release_process(root));
         let leases = memory.take_released_mappings();
-        kernel.notify_mapping_releases(leases);
-        if !selected.is_null() || leases == 0 {
+        let dirty = memory.take_mapped_write_notice();
+        kernel.notify_mapping_events(leases, dirty);
+        if !selected.is_null() || (leases == 0 && !dirty) {
             return selected;
         }
         selected = kernel.select_after_idle(|root, address, bytes| memory.write_user(root, address, bytes));

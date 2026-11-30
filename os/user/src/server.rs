@@ -109,6 +109,8 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     shared_leases: file_mapping::SharedLeases,
     acknowledge_write_times: fn(u64) -> Result<(), u32>,
     released_write_times: fn(u64) -> Result<u64, u32>,
+    active_write_times: fn() -> Result<u64, u32>,
+    mapping_write_deadline: Option<u64>,
     pending_mapping_releases: u64,
     mapping_release_deadline: Option<u64>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
@@ -157,6 +159,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             shared_leases: |_, _, _| Err(ENOSYS),
             acknowledge_write_times: |_| Err(ENOSYS),
             released_write_times: |_| Err(ENOSYS),
+            active_write_times: || Err(ENOSYS),
+            mapping_write_deadline: None,
             pending_mapping_releases: 0,
             mapping_release_deadline: None,
             copy_caller: |_, _| Err(ENOSYS),
@@ -560,7 +564,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub fn io_deadline(&self) -> Option<u64> {
         self.poll_deadline().into_iter().chain(self.files.connect_deadline())
-            .chain(self.terminal_deadline()).chain(self.mapping_release_deadline).min()
+            .chain(self.terminal_deadline()).chain(self.mapping_release_deadline)
+            .chain(self.mapping_write_deadline).min()
     }
 
     pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {

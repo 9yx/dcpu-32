@@ -4,7 +4,9 @@ use dcpu32_os_abi::{
     ARCHIVE_PID, GRAPHICS_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
     COPY_TO_CALLER, DEFER_INTERRUPTIBLE, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
-    EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_TTY_RECHECK, EVENT_UART, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, RECEIVE_DEADLINE, RECEIVE_UART, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
+    EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
+    IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_UART,
+    TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -146,6 +148,7 @@ pub enum ServerEvent {
     Call(u32, Message),
     Exit(u32),
     FileMappingRelease(u64),
+    FileMappingWrite,
     Interrupt(u32),
     Uart,
     TerminalRecheck,
@@ -163,9 +166,19 @@ pub fn receive_event_with_uart(watch_uart: bool) -> Option<ServerEvent> {
 
 /// Also wake at the absolute microsecond deadline when one is supplied.
 pub fn receive_event_until(watch_uart: bool, deadline: Option<u64>) -> Option<ServerEvent> {
+    receive_event_with_deadline(watch_uart, deadline, false)
+}
+
+/// Let an expired deadline take precedence over queued client calls.
+pub fn receive_event_with_deadline(
+    watch_uart: bool, deadline: Option<u64>, deadline_first: bool,
+) -> Option<ServerEvent> {
     let mut interest = if watch_uart { RECEIVE_UART } else { 0 };
     if deadline.is_some() {
         interest |= RECEIVE_DEADLINE;
+        if deadline_first {
+            interest |= RECEIVE_DEADLINE_FIRST;
+        }
     }
     let deadline = deadline.unwrap_or(0);
     let reply = invoke(RECEIVE_EVENT, 0, [interest, deadline as u32, (deadline >> 32) as u32, 0]);
@@ -174,6 +187,7 @@ pub fn receive_event_until(watch_uart: bool, deadline: Option<u64>) -> Option<Se
         (0, EVENT_UART) => ServerEvent::Uart,
         (0, EVENT_TTY_RECHECK) => ServerEvent::TerminalRecheck,
         (0, EVENT_DEADLINE) => ServerEvent::Deadline,
+        (0, EVENT_FILE_MAPPING_WRITE) => ServerEvent::FileMappingWrite,
         (0, EVENT_FILE_MAPPING_RELEASE) => {
             ServerEvent::FileMappingRelease(u64::from(reply.words[0]) | (u64::from(reply.words[2]) << 32))
         }

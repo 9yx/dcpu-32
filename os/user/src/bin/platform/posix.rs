@@ -6,7 +6,7 @@ use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
     exchange_graphics_for_process, ninep::{ArchiveMount, Session, StandardDevices, TerminalConnection},
     notify_graphics_reset,
-    receive_event_until, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
+    receive_event_with_deadline, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
     time::{clock_gettime, monotonic_micros, CLOCK_REALTIME},
     terminal_access, terminal_foreground, terminal_readiness, terminal_session, terminal_signal,
     Message, ServerEvent, EINVAL, ENODEV,
@@ -77,6 +77,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_shared_leases(dcpu32_user::vm::shared_leases_caller)
         .with_write_times_ack(dcpu32_user::vm::acknowledge_write_times)
         .with_released_write_times(dcpu32_user::vm::released_write_times)
+        .with_active_write_times(dcpu32_user::vm::active_write_times)
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_session(terminal_session)
         .with_terminal_signal(terminal_signal)
@@ -113,7 +114,9 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
             // The kernel masks the board IRQ whenever this service is runnable.
             unsafe { UART_ENABLE.write_volatile(u32::from(enabled)) };
         }
-        let Some(event) = receive_event_until(watch_uart, server.io_deadline()) else { break; };
+        let deadline = server.io_deadline();
+        let wait_for_mapping_batch = server.is_mapping_write_deadline(deadline);
+        let Some(event) = receive_event_with_deadline(watch_uart, deadline, wait_for_mapping_batch) else { break; };
         if watch_uart {
             if server.poll_terminal(get).is_err() {
                 return 1;
@@ -144,12 +147,14 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 reset_graphics(pid);
             }
             ServerEvent::FileMappingRelease(leases) => server.release_file_mappings(leases),
+            ServerEvent::FileMappingWrite => server.schedule_mapping_write_batch(),
             ServerEvent::Interrupt(pid) => {
                 if !server.cancel_io(pid) || !cancel_deferred(pid) {
                     return 1;
                 }
             }
             ServerEvent::Uart => unsafe { UART_ACK.write_volatile(1) },
+            ServerEvent::Deadline if wait_for_mapping_batch => server.flush_active_mapping_writes(),
             ServerEvent::TerminalRecheck | ServerEvent::Deadline => (),
         }
         if !server.take_terminal_signal().is_none_or(terminal_signal) {

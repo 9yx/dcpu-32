@@ -694,6 +694,7 @@ mod tests {
                 Ok(())
             })
             .with_released_write_times(|bits| Ok(PENDING_TIMES.get() & bits))
+            .with_active_write_times(|| Ok(PENDING_TIMES.get()))
             .with_poll_clock(|| Ok(RETRY_CLOCK.get()));
         let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
         assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR | O_CREAT, 0o600, 0]), [0; 4]);
@@ -758,15 +759,26 @@ mod tests {
         assert_eq!(server.io_deadline(), Some(20_000));
         assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0)]);
         map_again(&mut server);
-        assert_eq!(server.io_deadline(), None);
+        assert_eq!(server.io_deadline(), Some(110_000));
+        assert!(server.is_mapping_write_deadline(server.io_deadline()));
         RETRY_CLOCK.set(20_000);
-        FAIL_TIMES.set(false);
         server.retry_file_mapping_releases();
+        server.schedule_mapping_write_batch();
+        assert_eq!(server.io_deadline(), Some(110_000));
         assert!(WRITE_EVENTS.with_borrow(|events| events.is_empty()));
+        RETRY_CLOCK.set(110_000);
+        server.flush_active_mapping_writes();
         assert_eq!(PENDING_TIMES.get(), 1);
-        server.release_file_mappings(1);
+        assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0)]);
+        assert_eq!(server.io_deadline(), Some(210_000));
+        RETRY_CLOCK.set(210_000);
+        FAIL_TIMES.set(false);
+        server.flush_active_mapping_writes();
         assert_eq!(WRITE_EVENTS.take(), [(TSETATTR, 0)]);
         assert_eq!(PENDING_TIMES.get(), 0);
+        assert_eq!(server.io_deadline(), None);
+        server.release_file_mappings(1);
+        assert!(WRITE_EVENTS.with_borrow(|events| events.is_empty()));
     }
 
     #[test]

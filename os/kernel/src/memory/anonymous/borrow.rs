@@ -174,6 +174,9 @@ mod tests {
         let written = tables(client).ram.write_user(client, writable.address, b"shared", &memory.frames).unwrap();
         assert_eq!(written, 1);
         memory.frames.note_mapped_writes(written);
+        assert!(memory.take_mapped_write_notice());
+        assert!(!memory.take_mapped_write_notice());
+        assert_eq!(memory.frames.active_write_leases(), 1);
         let mut bytes = [0; 6];
         tables(owner).ram.copy_user(owner, START, &mut bytes).unwrap();
         assert_eq!(&bytes, b"shared");
@@ -196,12 +199,14 @@ mod tests {
         assert!(!retry(&mut memory, client, START));
         assert!(retry(&mut memory, client, writable.address));
         assert!(retry(&mut memory, child, writable.address));
+        assert!(!memory.take_mapped_write_notice());
         assert_eq!(tables(client).mapping(writable.address) & WRITE_PTE, WRITE_PTE);
         assert_eq!(memory.begin_write_sync_in(base, 0, &[client, child]), 0);
         assert_eq!(memory.begin_write_sync_in(base, 1, &[client, child]), 1);
         assert_eq!(tables(client).mapping(writable.address) & WRITE_PTE, 0);
         assert_eq!(tables(child).mapping(writable.address) & WRITE_PTE, 0);
         assert!(retry(&mut memory, child, writable.address));
+        assert!(memory.take_mapped_write_notice());
         memory.frames.acknowledge_write_times(1);
         assert_eq!(memory.begin_write_sync_in(base, 1, &[client, child]), 1);
         memory.frames.acknowledge_write_times(1);
@@ -240,6 +245,7 @@ mod tests {
         }, Ok(0));
         assert_eq!(memory.take_released_mappings(), 1);
         assert!(memory.frames.unused_lease(1));
+        assert_eq!(memory.frames.active_write_leases(), 0);
         // The earlier msync ACK can arrive after the last alias disappears.
         // The intervening write must still be published by the release handler.
         memory.frames.acknowledge_write_times(1);

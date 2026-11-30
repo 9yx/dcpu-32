@@ -19,6 +19,7 @@ pub(super) type BorrowShared = fn(u32, u32, SharedMapping, bool) -> Result<u32, 
 pub(super) type SharedLeases = fn(u32, u32, u32) -> Result<(u64, u64), u32>;
 
 const MAPPING_RELEASE_RETRY_US: u64 = 10_000;
+const MAPPING_WRITE_BATCH_US: u64 = 100_000;
 
 impl<D: BlockDevice> Server<'_, D> {
     pub const fn with_mapping_publish(mut self, publish: Publish) -> Self {
@@ -48,6 +49,11 @@ impl<D: BlockDevice> Server<'_, D> {
 
     pub const fn with_released_write_times(mut self, collect: fn(u64) -> Result<u64, u32>) -> Self {
         self.released_write_times = collect;
+        self
+    }
+
+    pub const fn with_active_write_times(mut self, collect: fn() -> Result<u64, u32>) -> Self {
+        self.active_write_times = collect;
         self
     }
 
@@ -180,14 +186,47 @@ impl<D: BlockDevice> Server<'_, D> {
         if result.is_ok() {
             // A new alias revived this lease. The kernel still owns its
             // dirty bits, so a later msync or release can publish them.
-            self.pending_mapping_releases &= !(1 << (lease - 1));
-            if self.pending_mapping_releases == 0 {
-                self.mapping_release_deadline = None;
+            let bit = 1 << (lease - 1);
+            if self.pending_mapping_releases & bit != 0 {
+                self.pending_mapping_releases &= !bit;
+                if self.pending_mapping_releases == 0 {
+                    self.mapping_release_deadline = None;
+                }
+                self.schedule_mapping_write_batch();
             }
         } else if fresh {
             self.files.release_mapping(lease);
         }
         result
+    }
+
+    pub fn schedule_mapping_write_batch(&mut self) {
+        if self.mapping_write_deadline.is_none() {
+            self.mapping_write_deadline = (self.poll_clock)().ok()
+                .map(|now| now.saturating_add(MAPPING_WRITE_BATCH_US));
+        }
+    }
+
+    pub fn is_mapping_write_deadline(&self, deadline: Option<u64>) -> bool {
+        self.mapping_write_deadline.is_some() && self.mapping_write_deadline == deadline
+    }
+
+    pub fn flush_active_mapping_writes(&mut self) {
+        self.mapping_write_deadline = None;
+        let mut pending = match (self.active_write_times)() {
+            Ok(pending) => pending,
+            Err(_) => return self.schedule_mapping_write_batch(),
+        };
+        while pending != 0 {
+            let lease = pending.trailing_zeros() + 1;
+            let bit = pending & pending.wrapping_neg();
+            pending &= pending - 1;
+            if self.files.shared_mapping_node(lease).ok_or(EIO)
+                .and_then(|node| self.publish_write_times(node, bit)).is_err()
+            {
+                self.schedule_mapping_write_batch();
+            }
+        }
     }
 
     pub fn release_file_mappings(&mut self, leases: u64) {

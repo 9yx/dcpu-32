@@ -182,6 +182,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     unsafe { file_mappings() };
     unsafe { shared_tmp_file() };
     unsafe { last_shared_mapping_times() };
+    unsafe { live_shared_mapping_times() };
     unsafe { mapping_file_lifetime() };
     unsafe { check_address_limit() };
     fill_timer_slots();
@@ -565,7 +566,10 @@ unsafe fn last_shared_mapping_times() {
     use dcpu32_user::{close, fstat, open_mode, pwrite, unlink};
     use dcpu32_user::signal::{pause, SIGALRM};
     use dcpu32_user::stat::Timespec;
-    use dcpu32_user::time::{alarm, clock_gettime, clock_settime, CLOCK_REALTIME};
+    use dcpu32_user::time::{
+        clock_gettime, clock_settime, timer_create, timer_settime, Itimerspec,
+        CLOCK_MONOTONIC, CLOCK_REALTIME,
+    };
 
     let path = b"/tmp/vm-unmap-times";
     let fd = open_mode(path, MAPPING_CREATE, 0o600).unwrap();
@@ -579,7 +583,6 @@ unsafe fn last_shared_mapping_times() {
     writable.write_volatile(b'y');
     munmap(writable, PAGE).unwrap();
     assert_eq!(reader.read_volatile(), b'y');
-    assert_eq!(fstat(fd).unwrap().st_mtim, initial.st_mtim);
     munmap(reader, PAGE).unwrap();
     let unmapped = fstat(fd).unwrap();
     assert_ne!(unmapped.st_mtim, initial.st_mtim);
@@ -590,9 +593,13 @@ unsafe fn last_shared_mapping_times() {
     let child = fork().unwrap();
     if child == 0 {
         let writable = mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, fd, 0).unwrap();
-        writable.write_volatile(b'z');
         close(fd).unwrap();
-        alarm(1);
+        let timer = timer_create(CLOCK_MONOTONIC, None).unwrap();
+        writable.write_volatile(b'z');
+        timer_settime(timer, 0, Itimerspec {
+            it_interval: Timespec::new(0, 0),
+            it_value: Timespec::new(0, 10_000_000),
+        }).unwrap();
         let _ = pause();
         exit(99);
     }
@@ -601,6 +608,40 @@ unsafe fn last_shared_mapping_times() {
     assert_ne!(exited.st_mtim, unmapped.st_mtim);
     assert_ne!(exited.st_ctim, unmapped.st_ctim);
     assert_eq!(exited.st_atim, unmapped.st_atim);
+    clock_settime(CLOCK_REALTIME, clock).unwrap();
+    close(fd).unwrap();
+    unlink(path).unwrap();
+}
+
+unsafe fn live_shared_mapping_times() {
+    use dcpu32_user::{close, fstat, open_mode, pwrite, unlink};
+    use dcpu32_user::stat::Timespec;
+    use dcpu32_user::time::{clock_gettime, clock_settime, nanosleep, CLOCK_REALTIME};
+
+    let path = b"/tmp/vm-live-map-times";
+    let fd = open_mode(path, MAPPING_CREATE, 0o600).unwrap();
+    assert_eq!(pwrite(fd, b"x", 0), Ok(1));
+    let map = mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, fd, 0).unwrap();
+    let initial = fstat(fd).unwrap();
+    let clock = clock_gettime(CLOCK_REALTIME).unwrap();
+    let wait = || nanosleep(Timespec::new(0, 250_000_000), None).unwrap();
+    let mut previous = initial;
+    for (step, byte) in [(1, b'y'), (2, b'z')] {
+        clock_settime(CLOCK_REALTIME, Timespec::new(clock.tv_sec + step, 0)).unwrap();
+        map.write_volatile(byte);
+        wait();
+        let written = fstat(fd).unwrap();
+        assert_ne!(written.st_mtim, previous.st_mtim);
+        assert_ne!(written.st_ctim, previous.st_ctim);
+        assert_eq!(written.st_atim, initial.st_atim);
+        previous = written;
+    }
+    wait();
+    let clean = fstat(fd).unwrap();
+    assert_eq!(clean.st_mtim, previous.st_mtim);
+    assert_eq!(clean.st_ctim, previous.st_ctim);
+    assert_eq!(map.read_volatile(), b'z');
+    munmap(map, PAGE).unwrap();
     clock_settime(CLOCK_REALTIME, clock).unwrap();
     close(fd).unwrap();
     unlink(path).unwrap();

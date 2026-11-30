@@ -117,6 +117,10 @@ impl ForkMemory {
         self.frames.take_released_leases()
     }
 
+    pub fn take_mapped_write_notice(&mut self) -> bool {
+        self.frames.take_mapped_write_notice()
+    }
+
     // The root and its tables belong exclusively to this address space.
     unsafe fn release_process_in(&mut self, base: usize, root: u32) {
         let ram = Ram { base, limit: self.limit };
@@ -155,6 +159,10 @@ impl ForkMemory {
             }
             BufferOperation::BeginReleasedWriteSync { leases, output } => {
                 *output = self.frames.begin_released_write_sync(leases)?;
+                Ok(())
+            }
+            BufferOperation::BeginActiveWriteSync { roots, output } => {
+                *output = self.begin_write_sync_in(0, self.frames.active_write_leases(), roots);
                 Ok(())
             }
             BufferOperation::AcknowledgeMappedWriteTimes { leases } => {

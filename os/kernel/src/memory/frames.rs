@@ -20,6 +20,7 @@ pub(super) struct FramePool {
     released_leases: u64,
     written_leases: u64,
     pending_write_times: u64,
+    mapped_write_notice: bool,
     // A user page-table frame may have one lazily allocated grant table.
     grant_tables: [u16; PAGES],
     // Weak index: the last PTE reference removes its frame from the index.
@@ -40,6 +41,7 @@ impl FramePool {
             leases: [0; FILE_MAPPING_SLOTS], read_only_leases: 0, borrowed_leases: 0,
             released_leases: 0, grant_tables: [0; PAGES],
             written_leases: 0, pending_write_times: 0,
+            mapped_write_notice: false,
             cache_buckets: [0; CACHE_BUCKETS], cache_next: [0; PAGES], cache_key: [0; PAGES],
             first: 0, end: 0, next: 0, available: 0,
         }
@@ -57,6 +59,7 @@ impl FramePool {
         self.released_leases = 0;
         self.written_leases = 0;
         self.pending_write_times = 0;
+        self.mapped_write_notice = false;
         self.grant_tables[..self.end as usize].fill(0);
         self.cache_buckets.fill(0);
         self.cache_key[..self.end as usize].fill(0);
@@ -105,7 +108,18 @@ impl FramePool {
 
     pub fn note_mapped_writes(&mut self, leases: u64) {
         debug_assert_eq!(leases & !self.borrowed_leases, 0);
-        self.written_leases |= leases;
+        if leases != 0 {
+            self.mapped_write_notice |= leases & !self.written_leases != 0;
+            self.written_leases |= leases;
+        }
+    }
+
+    pub fn take_mapped_write_notice(&mut self) -> bool {
+        core::mem::take(&mut self.mapped_write_notice)
+    }
+
+    pub fn active_write_leases(&self) -> u64 {
+        self.borrowed_leases & (self.written_leases | self.pending_write_times)
     }
 
     pub fn begin_write_sync(&mut self, leases: u64) -> (u64, u64) {

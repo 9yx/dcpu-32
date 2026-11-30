@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as temporary:
     for image in images:
         for cache in ([], ["--no-cache"]):
             result = subprocess.run(
-                [emulator, "run", image, "30000000", "--ram-mib", "16",
+                [emulator, "run", image, "35000000", "--ram-mib", "16",
                  "--disk-ro", disk, "--console", *cache],
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
             )

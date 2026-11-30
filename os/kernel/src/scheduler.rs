@@ -12,8 +12,9 @@ use dcpu32_os_abi::{
     task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_GRAPHICS,
     CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
-    EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_TTY_RECHECK, EVENT_UART, GETPGID, GETPPID, GETSID, GRAPHICS_PID, GRAPHICS_SLOT, IO_BUFFER_MAX,
-    MASKED_EXCHANGE_BUFFER, MAX_TASKS, RECEIVE_DEADLINE, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
+    EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
+    GETPGID, GETPPID, GETSID, GRAPHICS_PID, GRAPHICS_SLOT, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER,
+    MAX_TASKS, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
     SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
@@ -262,6 +263,7 @@ pub struct Kernel {
     pending_count: usize,
     exited: [u32; MAX_TASKS],
     released_mappings: u64,
+    mapped_write_notice: bool,
     deferred_interrupts: u32,
     foreground_group: u32,
     sleeping: u32,
@@ -273,6 +275,7 @@ pub struct Kernel {
     timers: Timers,
     // Zero is an untimed receive. Only active while the POSIX service waits for events.
     event_deadline: u64,
+    event_deadline_first: bool,
     realtime: u64,
     clock_raw: u64,
     clock_elapsed: u64,
@@ -298,6 +301,7 @@ impl Kernel {
             pending_count: 0,
             exited: [0; MAX_TASKS],
             released_mappings: 0,
+            mapped_write_notice: false,
             deferred_interrupts: 0,
             foreground_group: 1,
             sleeping: 0,
@@ -307,6 +311,7 @@ impl Kernel {
             alarm_time: [0; MAX_TASKS],
             timers: Timers::EMPTY,
             event_deadline: 0,
+            event_deadline_first: false,
             realtime: 0,
             clock_raw: 0,
             clock_elapsed: 0,
@@ -685,9 +690,10 @@ impl Kernel {
         }
     }
 
-    pub fn notify_mapping_releases(&mut self, leases: u64) {
-        if leases != 0 {
+    pub fn notify_mapping_events(&mut self, leases: u64, writes: bool) {
+        if leases != 0 || writes {
             self.released_mappings |= leases;
+            self.mapped_write_notice |= writes;
             self.wake_posix_receiver();
         }
     }
@@ -729,18 +735,25 @@ impl Kernel {
                 self.tasks[server].state = State::Ready;
                 return;
             }
+            if core::mem::take(&mut self.mapped_write_notice) {
+                self.tasks[server].frame.complete(0, 0, [0, EVENT_FILE_MAPPING_WRITE, 0, 0]);
+                self.tasks[server].state = State::Ready;
+                return;
+            }
         }
         let pid = self.tasks[server].pid;
-        if let Some(index) = self.pending[..self.pending_count]
-            .iter()
-            .position(|&caller| self.tasks[caller].frame.regs[A] == pid)
-        {
+        let deadline_due = mode != Receive::Plain && self.event_deadline != 0
+            && self.event_deadline <= self.clock_elapsed;
+        let caller = if deadline_due && self.event_deadline_first {
+            None
+        } else {
+            self.pending[..self.pending_count].iter().position(|&caller| self.tasks[caller].frame.regs[A] == pid)
+        };
+        if let Some(index) = caller {
             let caller = self.pending[index];
             self.remove_pending(index);
             self.deliver(server, caller);
-        } else if mode != Receive::Plain && self.event_deadline != 0
-            && self.event_deadline <= self.clock_elapsed
-        {
+        } else if deadline_due {
             self.tasks[server].frame.complete(0, 0, [0, EVENT_DEADLINE, 0, 0]);
             self.tasks[server].state = State::Ready;
         } else if self.clients_alive(server) {
@@ -1121,6 +1134,14 @@ impl Kernel {
                     Err(error) => self.tasks[SERVER].error(error),
                 }
             }
+            (vm::ACTIVE_WRITE_TIMES, SERVER) => {
+                let roots = self.tasks.each_ref().map(|task| task.frame.root);
+                let mut pending = 0;
+                match transfer(BufferOperation::BeginActiveWriteSync { roots: &roots, output: &mut pending }) {
+                    Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [pending as u32, (pending >> 32) as u32, 0, 0]),
+                    Err(error) => self.tasks[SERVER].error(error),
+                }
+            }
             (1, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 self.call(SERVER, caller)
             }
@@ -1163,7 +1184,9 @@ impl Kernel {
             (2, receiver) if self.is_service(receiver) => self.receive(receiver, Receive::Plain),
             (RECEIVE_EVENT, SERVER) => {
                 let interest = frame.regs[B];
-                if interest & !(RECEIVE_UART | RECEIVE_DEADLINE) != 0 {
+                if interest & !(RECEIVE_UART | RECEIVE_DEADLINE | RECEIVE_DEADLINE_FIRST) != 0
+                    || interest & RECEIVE_DEADLINE_FIRST != 0 && interest & RECEIVE_DEADLINE == 0
+                {
                     return self.tasks[SERVER].error(EINVAL);
                 }
                 self.event_deadline = if interest & RECEIVE_DEADLINE != 0 {
@@ -1171,6 +1194,7 @@ impl Kernel {
                 } else {
                     0
                 };
+                self.event_deadline_first = interest & RECEIVE_DEADLINE_FIRST != 0;
                 let mode = if interest & RECEIVE_UART != 0 { Receive::EventsAndUart } else { Receive::Events };
                 self.receive(SERVER, mode);
             }
@@ -1556,8 +1580,10 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EINVAL);
 
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
-        kernel.notify_mapping_releases((1 << 63) | 1);
+        kernel.notify_mapping_events((1 << 63) | 1, true);
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [1, EVENT_FILE_MAPPING_RELEASE, 1 << 31, 0]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, EVENT_FILE_MAPPING_WRITE, 0, 0]);
     }
 
     #[test]
@@ -1569,7 +1595,7 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
         run(&mut kernel, CLIENT, 1, SERVER_PID, [77; 4]);
         run(&mut kernel, SERVER, 2, 0, [0; 4]);
-        kernel.notify_mapping_releases(released);
+        kernel.notify_mapping_events(released, false);
 
         let mapping = vm::SharedMapping {
             request: vm::SharedMapRequest {
@@ -1745,6 +1771,23 @@ mod tests {
         assert!(k.tasks[SERVER].runnable());
         assert!(!k.has_deadlines());
         assert_eq!(k.tasks[SERVER].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
+    }
+
+    #[test]
+    fn only_a_prioritized_deadline_passes_a_queued_posix_call() {
+        for interest in [RECEIVE_DEADLINE, RECEIVE_DEADLINE | RECEIVE_DEADLINE_FIRST] {
+            let mut kernel = boot();
+            kernel.sample_clock(40);
+            let words = [42; 4];
+            run(&mut kernel, CLIENT, 1, SERVER_PID, words);
+            run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [interest, 40, 0, 0]);
+            if interest & RECEIVE_DEADLINE_FIRST != 0 {
+                assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
+                run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+            }
+            assert_eq!(kernel.tasks[SERVER].frame.payload(), words);
+            assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
+        }
     }
 
     #[test]
