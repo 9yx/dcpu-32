@@ -1,6 +1,8 @@
+use std::cell::Cell;
+
 use dcpu32::board::Board;
 use dcpu32::cpu::{Cpu, RunState, Step};
-use dcpu32::ports::{Bus, Mode, Width};
+use dcpu32::ports::{Bus, BusError, Mode, Width};
 use dcpu32::runtime::Machine;
 
 const USER_PC: u32 = 0x0040_0000;
@@ -138,6 +140,80 @@ fn asid_reuse_and_revocation() {
         invalidate_and_return(&mut m);
         fault(&mut m, 8, DATA, USER_PC);
     }
+}
+
+#[test]
+fn tlbi_preserves_cached_entries_of_other_asids() {
+    struct TracedBoard {
+        board: Board,
+        leaf_reads: Cell<usize>,
+    }
+
+    impl Bus for TracedBoard {
+        fn ram_size(&self) -> usize {
+            self.board.ram_size()
+        }
+
+        fn ram_word(&self, addr: u32) -> Option<u32> {
+            if addr == 0x2004 || addr == 0x6004 {
+                self.leaf_reads.set(self.leaf_reads.get() + 1);
+            }
+            self.board.ram_word(addr)
+        }
+
+        fn read(&mut self, pa: u32, width: Width, mode: Mode) -> Result<u32, BusError> {
+            self.board.read(pa, width, mode)
+        }
+
+        fn write(&mut self, pa: u32, width: Width, value: u32, mode: Mode) -> Result<(), BusError> {
+            self.board.write(pa, width, value, mode)
+        }
+
+        fn pending(&self) -> u32 {
+            self.board.pending()
+        }
+    }
+
+    let mut m = user(true, 0x70040000); // LDW A,[B]
+    for (addr, word) in [
+        (0x100, 0xc0000000), // TLBI
+        (0x4000, 11),
+        (0x5004, 0x6001),
+        (0x6000, 0x301b),
+        (0x6004, 0x7013),
+        (0x7000, 22),
+    ] {
+        put(&mut m, addr, word);
+    }
+    let Machine { mut cpu, bus, .. } = m;
+    let mut bus = TracedBoard {
+        board: bus,
+        leaf_reads: Cell::new(0),
+    };
+    cpu.state.set_reg(1, DATA);
+
+    let load = |cpu: &mut Cpu, bus: &mut TracedBoard, asid, ptbr| {
+        cpu.state.asid = asid;
+        cpu.state.ptbr = ptbr;
+        cpu.state.pc = USER_PC;
+        cpu.state.mode = Mode::User;
+        assert_eq!(cpu.step(bus), Step::Retired);
+        cpu.state.reg(0)
+    };
+    assert_eq!(load(&mut cpu, &mut bus, 7, 0x1000), 11);
+    assert_eq!(load(&mut cpu, &mut bus, 8, 0x5000), 22);
+    assert_eq!(bus.leaf_reads.get(), 2);
+
+    bus.write(0x2004, Width::Word, 0x7013, Mode::Kernel).unwrap();
+    cpu.state.asid = 7;
+    cpu.state.pc = 0x100;
+    cpu.state.mode = Mode::Kernel;
+    assert_eq!(cpu.step(&mut bus), Step::Retired);
+
+    assert_eq!(load(&mut cpu, &mut bus, 8, 0x5000), 22);
+    assert_eq!(bus.leaf_reads.get(), 2);
+    assert_eq!(load(&mut cpu, &mut bus, 7, 0x1000), 22);
+    assert_eq!(bus.leaf_reads.get(), 3);
 }
 
 #[test]

@@ -23,7 +23,7 @@ private theorem low_pte_matrix (kind : Access) (flags : Fin 32) :
 
 private theorem accepts_lower_bits (kind : Access) (pte : Word) :
     kind.accepts pte = kind.accepts (pte &&& 0xfff) := by
-  simp only [Access.accepts, UInt32.and_assoc] <;> rfl
+  simp only [Access.accepts, validUserLeaf, UInt32.and_assoc] <;> rfl
 
 /-- The complete U-mode permission matrix, independent of the physical frame.
     After ruling out reserved bits, kernel reduction checks the five flag bits. -/
@@ -44,7 +44,7 @@ theorem user_pte_matrix (kind : Access) (pte : Word) :
     simpa [Nat.toUInt32] using low_pte_matrix kind ⟨(pte &&& 0x1f).toNat, small⟩
   · constructor
     · intro accepted
-      simp [Access.accepts, reserved] at accepted
+      simp [Access.accepts, validUserLeaf, reserved] at accepted
     · intro listed
       have clear := listed_flags_reserved_clear kind (pte &&& 0xfff) listed
       have masked : (pte &&& 0xfff) &&& 0xfe0 = pte &&& 0xfe0 := by

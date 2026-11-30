@@ -49,13 +49,19 @@ structure Fault where
 def Access.index : Access → Word
   | .fetch => 0 | .read => 1 | .write | .cas => 2
 
-def Access.accepts (k : Access) (pte : Word) : Bool :=
+def validUserLeaf (pte : Word) : Bool :=
   let presentUser := pte &&& 0x11 == 0x11
   let reservedOK := pte &&& 0xfe0 == 0
   let r := pte &&& 2 != 0
   let w := pte &&& 4 != 0
   let x := pte &&& 8 != 0
-  presentUser && reservedOK && (!w || (r && !x)) &&
+  presentUser && reservedOK && (!w || (r && !x))
+
+def Access.accepts (k : Access) (pte : Word) : Bool :=
+  let r := pte &&& 2 != 0
+  let w := pte &&& 4 != 0
+  let x := pte &&& 8 != 0
+  validUserLeaf pte &&
     match k with | .fetch => x | .read => r | .write => w | .cas => r && w
 
 def tableEntry (s : State) (base index : Nat) : Option Word :=

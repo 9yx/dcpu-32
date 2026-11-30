@@ -371,9 +371,9 @@ def user_protection_cases():
     yield Case("kernel-masked-source-decode-fatal", timer_before_decode.format(mask="ZERO"),
         {"phase": 3, "pc": 0x80, "epc": 0x80, "estatus": 3, "kernel": 1, "ie": 0,
          "ip": 0, "cause": 2, "badaddr": 0xffffffff})
-    # ASID 8 maps the same VA to different data. Reuse ASID 7 with root 0x5000,
-    # flush it, then revoke V and flush again. X counts entries via SYS.
-    yield Case("asid-reuse-and-revoke", user_image("""
+    # Map the same VA to different data with a distinct or colliding TLB slot.
+    # Reuse ASID 7 with root 0x5000, flush it, then revoke V and flush again.
+    asid_user = """
         LDW R8,[B]
         SYS
         LDW R9,[B]
@@ -381,7 +381,8 @@ def user_protection_cases():
         LDW R10,[B]
         SYS
         LDW EX,[B]
-    """, handler="""
+    """
+    asid_handler = """
         CSRR Y,CAUSE
         ADDI Z,ZERO,8
         BEQ Y,Z,done
@@ -397,7 +398,7 @@ def user_protection_cases():
     second:
         LI Y,0x5000
         CSRW PTBR,Y
-        ADDI Y,ZERO,8
+        ADDI Y,ZERO,{second_asid}
         CSRW ASID,Y
         ERET
     reuse:
@@ -406,7 +407,8 @@ def user_protection_cases():
         TLBI
         ERET
     done: HALT
-    """, extra="""
+    """
+    asid_pages = """
         .org 0x4000
         .word 0x11111111
         .org 0x5004
@@ -415,8 +417,11 @@ def user_protection_cases():
         .word 0x22222222
         .org 0x7000
         .word 0x301b,0x6013
-    """), {"phase": 2, "X": 3, "cause": 8, "badaddr": 0x401000, "asid": 7,
-            "R8": 0x11111111, "R9": 0x22222222, "R10": 0x22222222, "EX": 0})
+    """
+    for name, second_asid in [("asid-reuse-and-revoke", 8), ("asid-collision-and-revoke", 263)]:
+        yield Case(name, user_image(asid_user, handler=asid_handler.format(second_asid=second_asid),
+            extra=asid_pages), {"phase": 2, "X": 3, "cause": 8, "badaddr": 0x401000, "asid": 7,
+                                "R8": 0x11111111, "R9": 0x22222222, "R10": 0x22222222, "EX": 0})
     yield Case("user-cas-rights-before-compare", user_image("""
         CAS A,B,C
         CAS A,B,C
