@@ -5,8 +5,8 @@ use crate::{
     descriptors::{Descriptors, FifoOpenWait, FileDescription, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE, LEGACY_DIRENT_BYTES},
     exec::ExecTransfer,
-    filesystem::{FileSystem, Node},
-    pathname::{self, AbsolutePath, FinalLink, Pathname, Resolved, SearchBase, WorkingDirectory},
+    filesystem::{FileSystem, Node, RemoteObject},
+    pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
     pipe::End,
     socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOL_SOCKET, SO_ERROR},
     protocol::*,
@@ -1017,8 +1017,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn statvfs(&mut self, operation: u32, fd: u32) -> Result<crate::statvfs::StatVfs, u32> {
         if operation == STATVFS_FETCH {
-            let found = self.take_at(AT_FDCWD, FinalLink::Follow)?;
-            self.fs.statvfs(found.existing()?, Some(found.path.member()))
+            let base = self.take_at_base(AT_FDCWD)?;
+            self.pathname.take_entry(&base, self.fs, self.credentials, FinalLink::Follow, |fs, found| {
+                fs.statvfs(found.existing()?, found.remote_object())
+            })
         } else {
             let node = self.filesystem_node(fd)?;
             self.fs.statvfs(node, None)
@@ -1032,7 +1034,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let object = match self.descriptors.get(fd)? {
                     OpenFile::Filesystem(index) => {
                         let node = self.files.file(index).node;
-                        return self.node_pathconf(node, None, name);
+                        return Self::node_pathconf(self.fs, node, None, name);
                     }
                     OpenFile::Pipe(..) => PathObject::Fifo,
                     OpenFile::Console(..) => PathObject::Terminal,
@@ -1041,23 +1043,27 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 path_value(name, object, |_| Err(EINVAL))
             }
             None => {
-                let found = self.take_at(AT_FDCWD, FinalLink::Follow)?;
-                self.node_pathconf(found.existing()?, Some(found.path.member()), name)
+                let base = self.take_at_base(AT_FDCWD)?;
+                self.pathname.take_entry(&base, self.fs, self.credentials, FinalLink::Follow, |fs, found| {
+                    Self::node_pathconf(fs, found.existing()?, found.remote_object(), name)
+                })
             }
         }
     }
 
-    fn node_pathconf(&mut self, node: Node, path: Option<&[u8]>, name: i32) -> Result<u32, u32> {
+    fn node_pathconf(
+        fs: &mut FileSystem<'_, D>, node: Node, resolved: Option<RemoteObject<'_>>, name: i32,
+    ) -> Result<u32, u32> {
         let object = if node.is_directory() {
             PathObject::Directory
         } else if node.terminal_device().is_some() {
             PathObject::Terminal
-        } else if self.fs.stat(node)?.st_mode & S_IFMT == S_IFIFO {
+        } else if fs.stat(node)?.st_mode & S_IFMT == S_IFIFO {
             PathObject::Fifo
         } else {
             PathObject::Other
         };
-        path_value(name, object, |limit| self.fs.path_limit(node, path, limit))
+        path_value(name, object, |limit| fs.path_limit(node, resolved, limit))
     }
 
     fn readlink_at(&mut self, caller: u32, dirfd: i32, capacity: usize) -> Result<u32, u32> {
@@ -1070,11 +1076,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             (self.copy_caller)(caller, &target[..count])?;
         }
         Ok(count as u32)
-    }
-
-    fn take_at(&mut self, dirfd: i32, final_link: FinalLink) -> Result<Resolved, u32> {
-        let base = self.take_at_base(dirfd)?;
-        self.pathname.take(&base, self.fs, self.credentials, final_link)
     }
 
     fn take_at_base(&mut self, dirfd: i32) -> Result<SearchBase, u32> {
@@ -1117,8 +1118,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if length > i64::MAX as u64 {
                     return Err(EINVAL);
                 }
-                let found = pathname::lookup(self.fs, &base, subject, path, FinalLink::Follow)?;
-                self.fs.truncate_path(found, self.credentials, length, &mut self.size_limit).map(|()| 0)
+                pathname::with_entry(self.fs, &base, subject, path, FinalLink::Follow, |fs, found| {
+                    fs.truncate_path(found, self.credentials, length, &mut self.size_limit).map(|()| 0)
+                })
             }
             OPENAT => {
                 pathname::validate_open_flags(first)?;

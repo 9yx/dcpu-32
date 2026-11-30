@@ -2,7 +2,7 @@ use core::ffi::{c_char, c_int, CStr};
 use dcpu32_user::{
     chdir, chmod, close, faccessat, fchdir, fchmod, fchmodat, fchownat, fstat, fstatat, getcwd,
     linkat, lstat, mkdir, mkdirat, open, open_mode, openat, readlink, readlinkat, rename, renameat,
-    rmdir, seteuid, stat, symlink, symlinkat, unlinkat, utimensat,
+    rmdir, seteuid, stat, symlink, symlinkat, truncate, unlinkat, utimensat,
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     stat::{Stat, Timespec, S_IFLNK, S_IFMT},
@@ -158,6 +158,8 @@ fn deep_creation(directory: i32) {
     let mut target = [0; 11];
     assert_eq!(readlink(b"./new/alias", &mut target), Ok(target.len()));
     assert_eq!(&target, b"../../after");
+    truncate(b"./new/alias", 3).unwrap();
+    assert_eq!(fstatat(directory, b"../after", 0).unwrap().st_size, 3);
     mkdir(b"./legacy/", 0o755).unwrap();
     rmdir(b"./legacy").unwrap();
     chdir(b"/").unwrap();

@@ -692,6 +692,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
         assert_eq!(renameat(parent, &target, parent, b"moved"), Err(EROFS));
         assert_eq!(linkat(parent, &target, parent, b"hard", 0), Err(EROFS));
     }
+    check_deep_volume(parent, writable, payload);
     check_deep_metadata(parent, &target, writable);
     let file = openat(parent, b"via", O_RDONLY, 0).unwrap();
     let info = fstat(file).unwrap();
@@ -753,6 +754,44 @@ fn check_deep_names(parent: i32, source: &[u8; 220], writable: bool) {
     assert_eq!(output[target.len()], 0xa5);
     assert_eq!(readlinkat(parent, &path, &mut []), Ok(0));
     assert_eq!(readlinkat(parent, directory, &mut []), Err(EINVAL));
+}
+
+fn check_deep_volume(parent: i32, writable: bool, payload: &[u8]) {
+    use dcpu32_user::config::{fpathconf, pathconf, PC_FILESIZEBITS};
+    use dcpu32_user::resource::{getrlimit, setrlimit, Rlimit, RLIMIT_FSIZE};
+    use dcpu32_user::signal::{sigprocmask, signal_bit, sigwait, SIGXFSZ, SIG_BLOCK, SIG_SETMASK};
+    use dcpu32_user::{truncate, EFBIG};
+
+    let cwd = open(b".", O_RDONLY | O_DIRECTORY).unwrap();
+    fchdir(parent).unwrap();
+    let path = b"./via";
+    let file = open(path, if writable { O_RDWR } else { O_RDONLY }).unwrap();
+    assert_eq!(statvfs(path).unwrap(), fstatvfs(file).unwrap());
+    let limit = fpathconf(file, PC_FILESIZEBITS).unwrap().unwrap();
+    assert_eq!(pathconf(path, PC_FILESIZEBITS), Ok(Some(limit)));
+    if writable {
+        seteuid(45).unwrap();
+        assert_eq!(truncate(path, 3), Err(EACCES));
+        seteuid(0).unwrap();
+        let old_limit = getrlimit(RLIMIT_FSIZE).unwrap();
+        let bit = signal_bit(SIGXFSZ).unwrap();
+        let old_mask = sigprocmask(SIG_BLOCK, Some(bit)).unwrap();
+        setrlimit(RLIMIT_FSIZE, Rlimit { rlim_cur: 4, ..old_limit }).unwrap();
+        assert_eq!(truncate(path, 5), Err(EFBIG));
+        assert_eq!(sigwait(bit), Ok(SIGXFSZ));
+        assert_eq!(fstat(file).unwrap().st_size, payload.len() as i64);
+        truncate(path, 3).unwrap();
+        assert_eq!(fstat(file).unwrap().st_size, 3);
+        setrlimit(RLIMIT_FSIZE, old_limit).unwrap();
+        sigprocmask(SIG_SETMASK, Some(old_mask)).unwrap();
+        assert_eq!(pwrite(file, payload, 0), Ok(payload.len()));
+        fsync(file).unwrap();
+    } else {
+        assert_eq!(truncate(path, 3), Err(EROFS));
+    }
+    close(file).unwrap();
+    fchdir(cwd).unwrap();
+    close(cwd).unwrap();
 }
 
 fn check_deep_metadata(parent: i32, name: &[u8], writable: bool) {

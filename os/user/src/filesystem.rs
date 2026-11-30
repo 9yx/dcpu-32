@@ -432,7 +432,7 @@ const ROOT_AFTER_TMP: u64 = ROOT_END + 1;
 
 impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn path_limit(
-        &mut self, node: Node, path: Option<&[u8]>, limit: VolumeLimit,
+        &mut self, node: Node, resolved: Option<RemoteObject<'_>>, limit: VolumeLimit,
     ) -> Result<u32, u32> {
         let value = match node {
             Node::Tmp(node) => node.path_limit(limit),
@@ -440,7 +440,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 crate::archive::path_limit(limit)
             }
             _ => self.remote.as_deref_mut().ok_or(EINVAL)?
-                .path_limit(Self::remote_stat_object(node, path)?, limit)?,
+                .path_limit(Self::remote_stat_object(node, resolved)?, limit)?,
         };
         match (limit, value) {
             (_, 0) => Err(EINVAL),
@@ -449,15 +449,17 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn statvfs(&mut self, node: Node, path: Option<&[u8]>) -> Result<crate::statvfs::StatVfs, u32> {
-        let object = Self::remote_stat_object(node, path)?;
+    pub(crate) fn statvfs(
+        &mut self, node: Node, resolved: Option<RemoteObject<'_>>,
+    ) -> Result<crate::statvfs::StatVfs, u32> {
+        let object = Self::remote_stat_object(node, resolved)?;
         self.remote.as_deref_mut().ok_or(crate::ENOTSUP)?.statvfs(object)
     }
 
-    fn remote_stat_object(node: Node, path: Option<&[u8]>) -> Result<RemoteObject<'_>, u32> {
+    fn remote_stat_object(node: Node, resolved: Option<RemoteObject<'_>>) -> Result<RemoteObject<'_>, u32> {
         match node {
             Node::Remote(_, Some(handle)) if !node.is_device_mount() => Ok(RemoteObject::Open(handle)),
-            Node::Remote(..) if !node.is_device_mount() => Ok(RemoteObject::Path(path.ok_or(EBADF)?)),
+            Node::Remote(..) if !node.is_device_mount() => resolved.ok_or(EBADF),
             Node::Archive(file) if file.is_root() => Ok(RemoteObject::Path(b"")),
             _ => Err(crate::ENOTSUP),
         }
@@ -1040,7 +1042,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn truncate_path(
-        &mut self, found: Resolved, credentials: &Credentials, length: u64, limit: &mut FileSizeLimit,
+        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, length: u64, limit: &mut FileSizeLimit,
     ) -> Result<(), u32> {
         let node = found.existing()?;
         if node.is_directory() {
@@ -1049,7 +1051,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if node.is_device_mount() || self.access(node)?.mode & S_IFMT != S_IFREG {
             return Err(EINVAL);
         }
-        let OpenTarget::File(opened) = self.open(ResolvedEntry::Path(found), credentials, O_WRONLY, 0, || 0, || Err(ENXIO))? else {
+        let OpenTarget::File(opened) = self.open(found, credentials, O_WRONLY, 0, || 0, || Err(ENXIO))? else {
             return Err(EINVAL);
         };
         let result = self.resize(opened, length, limit);
