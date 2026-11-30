@@ -15,6 +15,8 @@ use dcpu32_user::{
     O_DIRECTORY, O_DSYNC, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_SET,
 };
 
+const EROFS: u32 = 30;
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     exit(run())
@@ -36,6 +38,14 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 fn run() -> i32 {
+    for (marker, root) in [
+        (b"/deep-create-probe".as_slice(), b"/".as_slice()),
+        (b"/storage/data/deep-create-probe", b"/storage/data"),
+    ] {
+        if stat(marker).is_ok() {
+            return check_deep_create(root);
+        }
+    }
     if let Ok(metadata) = stat(b"/texfat-meta") {
         return check_texfat_metadata(metadata.st_uid);
     }
@@ -241,7 +251,6 @@ fn run() -> i32 {
 }
 
 fn check_texfat_metadata(uid: u32) -> i32 {
-    const EROFS: u32 = 30;
     const ENOTEMPTY: u32 = 39;
     let path = b"/texfat-meta";
     let size = i64::from(statvfs(path).unwrap().f_bsize);
@@ -581,7 +590,7 @@ fn check_placed_mount() -> i32 {
     assert!(contains(b"/storage", b"data"));
     assert!(!contains(b"/storage/data", b"tmp"));
     for directory in [b"/".as_slice(), b"/storage"] {
-        assert_eq!(dcpu32_user::access(directory, dcpu32_user::W_OK), Err(30));
+        assert_eq!(dcpu32_user::access(directory, dcpu32_user::W_OK), Err(EROFS));
     }
     assert_eq!(
         dcpu32_user::access(b"/storage/data", dcpu32_user::W_OK),
@@ -632,6 +641,56 @@ fn check_placed_mount() -> i32 {
         true,
     );
     write(1, b"exFAT nested mount ok\n").unwrap();
+    0
+}
+
+fn check_deep_create(root: &[u8]) -> i32 {
+    use dcpu32_user::{fstatat, mkdirat, symlinkat, EEXIST, PATH_MAX};
+
+    let writable = statvfs(root).unwrap().f_flag & ST_RDONLY == 0;
+    let component = [b'x'; 220];
+    let target = [b'y'; 220];
+    let mut parent = open(root, O_RDONLY | O_DIRECTORY).unwrap();
+    assert!(root.len() + 4 * (component.len() + 1) + target.len() > PATH_MAX);
+    for _ in 0..4 {
+        if writable {
+            mkdirat(parent, &component, 0o755).unwrap();
+        }
+        let child = openat(parent, &component, O_RDONLY | O_DIRECTORY, 0).unwrap();
+        close(parent).unwrap();
+        parent = child;
+    }
+    let payload = b"deep create";
+    if writable {
+        symlinkat(&target, parent, b"via").unwrap();
+        symlinkat(&[b'z'; 220], parent, b"missing").unwrap();
+        assert_eq!(openat(parent, b"via", O_CREAT | O_EXCL | O_RDWR, 0o640), Err(EEXIST));
+        assert_eq!(openat(parent, b"via", O_CREAT | O_NOFOLLOW | O_RDWR, 0o640), Err(ELOOP));
+        seteuid(44).unwrap();
+        assert_eq!(openat(parent, b"via", O_CREAT | O_RDWR, 0o640), Err(EACCES));
+        seteuid(0).unwrap();
+        assert_eq!(fstatat(parent, &target, 0), Err(ENOENT));
+        fchmod(parent, 0o777).unwrap();
+        seteuid(44).unwrap();
+        let file = openat(parent, b"via", O_CREAT | O_RDWR, 0o640).unwrap();
+        assert_eq!(write(file, payload), Ok(payload.len()));
+        fsync(file).unwrap();
+        close(file).unwrap();
+        seteuid(0).unwrap();
+    } else {
+        assert_eq!(openat(parent, b"missing", O_CREAT | O_RDWR, 0o640), Err(EROFS));
+    }
+    let file = openat(parent, b"via", O_RDONLY, 0).unwrap();
+    let info = fstat(file).unwrap();
+    assert_eq!(info, fstatat(parent, &target, 0).unwrap());
+    assert_eq!(info.st_uid, 44);
+    assert_eq!(info.st_mode & 0o777, 0o640);
+    let mut data = [0; 11];
+    assert_eq!(read(file, &mut data), Ok(payload.len()));
+    assert_eq!(&data, payload);
+    close(file).unwrap();
+    close(parent).unwrap();
+    write(1, b"exFAT deep create ok\n").unwrap();
     0
 }
 

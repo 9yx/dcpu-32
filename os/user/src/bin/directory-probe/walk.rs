@@ -127,10 +127,10 @@ fn deep_relative_paths() {
         Control::Continue
     }), Ok(0));
     assert_eq!(seen, 2);
-    deep_links(parent, directory);
-    unlinkat(parent, b"after", 0).unwrap();
     unlinkat(directory, b"leaf", 0).unwrap();
     assert_eq!(fstatat(directory, b"leaf", 0), Err(ENOENT));
+    deep_links(parent, directory);
+    unlinkat(parent, b"after", 0).unwrap();
     for pair in directories.windows(2).rev() {
         unlinkat(pair[0], &name, AT_REMOVEDIR).unwrap();
         close(pair[1]).unwrap();
@@ -166,6 +166,22 @@ fn deep_links(parent: i32, directory: i32) {
     symlinkat(b"via", directory, b"via").unwrap();
     assert_eq!(fstatat(directory, b"via", 0), Err(ELOOP));
     unlinkat(directory, b"via", 0).unwrap();
+
+    symlinkat(b"../created/", directory, b"via").unwrap();
+    assert_eq!(openat(directory, b"via", O_CREAT | O_WRONLY, 0o640), Err(ENOENT));
+    assert_eq!(fstatat(parent, b"created", 0), Err(ENOENT));
+    unlinkat(directory, b"via", 0).unwrap();
+    symlinkat(b"../created", directory, b"via").unwrap();
+    assert_eq!(openat(directory, b"via", O_CREAT | O_EXCL | O_WRONLY, 0o640), Err(EEXIST));
+    assert_eq!(openat(directory, b"via", O_CREAT | O_NOFOLLOW | O_WRONLY, 0o640), Err(ELOOP));
+    assert_eq!(fstatat(parent, b"created", 0), Err(ENOENT));
+    let file = openat(directory, b"via", O_CREAT | O_WRONLY, 0o640).unwrap();
+    let created = fstatat(parent, b"created", 0).unwrap();
+    assert_eq!(fstat(file), Ok(created));
+    assert_eq!(created.st_mode & 0o777, 0o640);
+    close(file).unwrap();
+    unlinkat(directory, b"via", 0).unwrap();
+    unlinkat(parent, b"created", 0).unwrap();
 }
 
 fn physical_with_cwd() {

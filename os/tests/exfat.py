@@ -564,6 +564,23 @@ with TemporaryDirectory() as directory:
              "--events", str(events)], capture_output=True, check=True,
         )
 
+    regular_disk = disk
+    disk = directory / "deep-create.img"
+    disk.write_bytes(regular_disk.read_bytes())
+    result = boot(b": > /deep-create-probe\n/bin/exfat-probe\nexit $?\n", "--disk")
+    assert result.stdout == (b"$ : > /deep-create-probe\n$ /bin/exfat-probe\n"
+                             b"exFAT deep create ok\n$ exit $?\nconsole: stopped\n"), result
+    run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
+    if mounted:
+        prefix, profile = b"/storage/data", mounted[0]
+    else:
+        prefix, profile = b"", image
+    command = prefix + b"/bin/exfat-probe"
+    result = boot(command + b"\nexit $?\n", "--disk-ro", profile)
+    assert result.stdout == (b"$ " + command + b"\nexFAT deep create ok\n"
+                             b"$ exit $?\nconsole: stopped\n"), result
+    disk = regular_disk
+
     if len(mounted) > 1:
         regular_disk = disk
         disk = directory / "nested-texfat-growth.img"

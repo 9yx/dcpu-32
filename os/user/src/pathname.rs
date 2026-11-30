@@ -314,12 +314,14 @@ pub(crate) enum ResolvedEntry<'a> {
     Path(Resolved),
     Child { parent: Node, name: &'a [u8], node: Option<Node> },
     Walked { node: Node, handle: Option<LookupHandle> },
+    Missing { parent: Node, handle: Option<LookupHandle>, name: &'a [u8], directory: bool },
 }
 
 pub(crate) enum EntryName<'a> {
     Member(&'a [u8]),
     Child(&'a [u8]),
     Walked(Option<LookupHandle>),
+    AnchoredChild(LookupHandle, &'a [u8]),
 }
 
 impl ResolvedEntry<'_> {
@@ -328,6 +330,10 @@ impl ResolvedEntry<'_> {
             Self::Path(found) => (found.node, found.parent, found.directory, EntryName::Member(found.path.member())),
             Self::Child { parent, name, node } => (*node, *parent, false, EntryName::Child(name)),
             Self::Walked { node, handle } => (Some(*node), *node, false, EntryName::Walked(*handle)),
+            Self::Missing { parent, handle, name, directory } => {
+                let name = handle.map_or(EntryName::Child(name), |handle| EntryName::AnchoredChild(handle, name));
+                (None, *parent, *directory, name)
+            }
         }
     }
 }
@@ -336,7 +342,7 @@ impl<'a> EntryName<'a> {
     pub(crate) fn basename(&self) -> Result<&'a [u8], u32> {
         match self {
             Self::Member(path) => Ok(path.rsplit(|&byte| byte == b'/').next().unwrap()),
-            Self::Child(name) => Ok(name),
+            Self::Child(name) | Self::AnchoredChild(_, name) => Ok(name),
             Self::Walked(_) => Err(crate::EIO),
         }
     }
@@ -344,7 +350,7 @@ impl<'a> EntryName<'a> {
     pub(crate) fn member(&self) -> Result<&'a [u8], u32> {
         match self {
             Self::Member(path) => Ok(path),
-            Self::Child(_) | Self::Walked(_) => Err(crate::EIO),
+            Self::Child(_) | Self::Walked(_) | Self::AnchoredChild(..) => Err(crate::EIO),
         }
     }
 }
@@ -396,7 +402,7 @@ pub(crate) fn with_open<D: BlockDevice, T>(
     use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
 ) -> Result<T, u32> {
     match lookup_open(fs, base, subject, path, flags) {
-        Err(ENAMETOOLONG) if !path.starts_with(b"/") && flags & O_CREAT == 0 => {
+        Err(ENAMETOOLONG) if !path.starts_with(b"/") => {
             anchored::resolve(fs, base, subject, path, FinalLink::for_open(flags), use_entry)
         }
         result => use_entry(fs, result?),

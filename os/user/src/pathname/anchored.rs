@@ -3,7 +3,7 @@ use super::{
     component, lookup_with_limit, AccessSubject, BlockDevice, FileSystem, FinalLink,
     LinkPath, ResolvedEntry, SearchBase, WorkingDirectory, EXECUTE, PATH_MAX, SYMLOOP_MAX,
 };
-use crate::{ELOOP, ENAMETOOLONG, ENOTDIR};
+use crate::{ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR};
 
 pub(super) fn resolve<D: BlockDevice, T>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, original: &[u8],
@@ -34,7 +34,14 @@ pub(super) fn resolve<D: BlockDevice, T>(
         if name == b"." {
             continue;
         }
-        let child = fs.walk_lookup(&directory, name)?;
+        let child = match fs.walk_lookup(&directory, name) {
+            Err(ENOENT) if part.last => {
+                return use_entry(fs, ResolvedEntry::Missing {
+                    parent: directory.node(), handle: directory.handle(), name, directory: part.trailing,
+                });
+            }
+            result => result?,
+        };
         let node = child.node();
         if final_link.follows(part) && fs.is_symlink(node) {
             let mut target = [0; PATH_MAX - 1];

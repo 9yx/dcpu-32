@@ -142,6 +142,11 @@ pub trait ArchivePort {
     ) -> Result<(Stat, RemoteHandle), u32> {
         Err(EROFS)
     }
+    fn create_lookup(
+        &mut self, _parent: LookupHandle, _name: &[u8], _access: FileAccess, _flags: u32,
+    ) -> Result<(Stat, RemoteHandle), u32> {
+        Err(EROFS)
+    }
     fn create_directory(&mut self, _path: &[u8], _access: FileAccess) -> Result<(), u32> {
         Err(EROFS)
     }
@@ -578,8 +583,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 if parent.is_device_mount() {
                     return Err(EROFS);
                 }
-                let (stat, handle) = self.remote.as_deref_mut().ok_or(EROFS)?
-                    .create_file(name.member()?, access, flags)?;
+                let mount = self.remote.as_deref_mut().ok_or(EROFS)?;
+                let (stat, handle) = match name {
+                    EntryName::AnchoredChild(parent, name) => mount.create_lookup(parent, name, access, flags)?,
+                    _ => mount.create_file(name.member()?, access, flags)?,
+                };
                 return Ok(OpenTarget::File(Node::Remote(stat, Some(handle))));
             }
             None => return Err(ENOENT),
@@ -637,6 +645,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                     EntryName::Member(path) => mount.open_flags(path, stat, flags)?,
                     EntryName::Child(name) => mount.open_child(parent.remote_handle().ok_or(EBADF)?, name, stat, flags)?,
                     EntryName::Walked(handle) => mount.open_lookup(handle.ok_or(EBADF)?, stat, flags)?,
+                    EntryName::AnchoredChild(..) => return Err(crate::EIO),
                 };
                 return Ok(OpenTarget::File(Node::Remote(stat, Some(handle))));
             }

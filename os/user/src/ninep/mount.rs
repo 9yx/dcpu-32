@@ -262,6 +262,34 @@ impl<'a> ArchiveMount<'a> {
         self.client.setattr(fid, super::SetAttributes { uid: Some(uid), ..Default::default() })
     }
 
+    fn create_at_fid(
+        &mut self, slot: usize, parent: Fid, name: &[u8], access: FileAccess, flags: u32,
+    ) -> Result<(Stat, RemoteHandle), u32> {
+        // Tlcreate changes its input fid to the new file. Keep the parent for rollback.
+        let (fid, _) = self.walk_from(parent, b"")?;
+        let flags = flags & (crate::O_WRONLY | crate::O_RDWR | crate::O_TRUNC) | crate::O_EXCL;
+        let file = match self.client.create(fid, name, flags, access.mode, access.gid) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = self.client.clunk(fid);
+                return Err(error);
+            }
+        };
+        let stat = self.set_created_owner(file.fid, access.uid)
+            .and_then(|()| self.client.getattr(file.fid, self.device))
+            .and_then(|(qid, stat)| if qid.path == file.qid.path { Ok(super::placed::mounted_stat(qid, stat)) } else { Err(EPROTO) });
+        let stat = match stat {
+            Ok(stat) => stat,
+            Err(error) => {
+                let _ = self.client.clunk(file.fid);
+                let _ = self.client.unlink(parent, name, 0);
+                return Err(error);
+            }
+        };
+        self.files[slot] = Some(OpenFile { file, directory: None, refs: 1, terminal: false });
+        Ok((stat, RemoteHandle::new(slot)))
+    }
+
     fn own_new_entry(&mut self, parent: Fid, name: &[u8], uid: u32, flags: u32) -> Result<(), u32> {
         if uid == 0 {
             return Ok(());
@@ -459,32 +487,19 @@ impl ArchivePort for ArchiveMount<'_> {
         let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
         let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
         let parent = self.parent(path)?;
-        let result = (|| {
-            let (fid, _) = self.walk_from(parent, b"")?;
-            let flags = flags & (crate::O_WRONLY | crate::O_RDWR | crate::O_TRUNC) | crate::O_EXCL;
-            let file = match self.client.create(fid, name, flags, access.mode, access.gid) {
-                Ok(file) => file,
-                Err(error) => {
-                    let _ = self.client.clunk(fid);
-                    return Err(error);
-                }
-            };
-            let stat = self.set_created_owner(file.fid, access.uid)
-                .and_then(|()| self.client.getattr(file.fid, self.device))
-                .and_then(|(qid, stat)| if qid.path == file.qid.path { Ok(super::placed::mounted_stat(qid, stat)) } else { Err(EPROTO) });
-            let stat = match stat {
-                Ok(stat) => stat,
-                Err(error) => {
-                    let _ = self.client.clunk(file.fid);
-                    let _ = self.client.unlink(parent, name, 0);
-                    return Err(error);
-                }
-            };
-            self.files[slot] = Some(OpenFile { file, directory: None, refs: 1, terminal: false });
-            Ok((stat, RemoteHandle::new(slot)))
-        })();
+        let result = self.create_at_fid(slot, parent, name, access, flags);
         let _ = self.client.clunk(parent);
         result
+    }
+
+    fn create_lookup(
+        &mut self, parent: LookupHandle, name: &[u8], access: FileAccess, flags: u32,
+    ) -> Result<(Stat, RemoteHandle), u32> {
+        if !self.mutable_root {
+            return Err(EROFS);
+        }
+        let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        self.create_at_fid(slot, Fid(parent.0), name, access, flags)
     }
 
     fn create_directory(&mut self, path: &[u8], access: FileAccess) -> Result<(), u32> {
