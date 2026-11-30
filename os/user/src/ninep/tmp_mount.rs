@@ -496,6 +496,7 @@ mod tests {
     use super::*;
     use crate::{archive::NoDisk, ninep::{BootExports, Session}, ESRCH};
     use core::cell::{Cell, RefCell};
+    use super::super::wire::{TLOPEN, TREAD};
 
     std::thread_local! {
         static SERVER: RefCell<Session<BootExports<'static, NoDisk>>> = const {
@@ -503,6 +504,10 @@ mod tests {
         };
         static DEAD: Cell<bool> = const { Cell::new(false) };
         static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+        static NEXT_IOUNIT: Cell<Option<u32>> = const { Cell::new(None) };
+        static READ_EVENTS: RefCell<std::vec::Vec<(u64, u32)>> = const {
+            RefCell::new(std::vec::Vec::new())
+        };
         static WRITE_EVENTS: RefCell<std::vec::Vec<(u8, u32)>> = const {
             RefCell::new(std::vec::Vec::new())
         };
@@ -513,7 +518,11 @@ mod tests {
             return Err(ESRCH);
         }
         let kind = frame[4];
-        if kind == super::super::wire::TWRITE {
+        if kind == TREAD {
+            let offset = u64::from_le_bytes(frame[11..19].try_into().unwrap());
+            let count = u32::from_le_bytes(frame[19..23].try_into().unwrap());
+            READ_EVENTS.with_borrow_mut(|events| events.push((offset, count)));
+        } else if kind == super::super::wire::TWRITE {
             WRITE_EVENTS.with_borrow_mut(|events| events.push((kind, 0)));
         } else if kind == super::super::wire::TFSYNC {
             let datasync = u32::from_le_bytes(frame[11..15].try_into().unwrap());
@@ -526,8 +535,38 @@ mod tests {
         let count = SERVER.with_borrow_mut(|server| {
             server.handle(&frame[..size], &mut reply).unwrap()
         });
+        if kind == TLOPEN {
+            if let Some(iounit) = NEXT_IOUNIT.take() {
+                assert_eq!(reply[4], TLOPEN + 1);
+                reply[20..24].copy_from_slice(&iounit.to_le_bytes());
+            }
+        }
         frame[..count].copy_from_slice(&reply[..count]);
         Ok(count)
+    }
+
+    #[test]
+    fn split_reads_align_intermediate_requests_and_preserve_short_results() {
+        let storage = std::boxed::Box::leak(std::vec![0; crate::TMPFS_BYTES].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let node = mount.create(b"file", FileAccess::root(0o600), false, &|| 0).unwrap();
+        let data: [u8; 1003] = core::array::from_fn(|index| index as u8);
+        assert_eq!(mount.write(node, 0, &data, false), Ok((data.len(), data.len() as u64)));
+
+        let mut output = [0; 1006];
+        assert_eq!(mount.read(node, 0, &mut output), Ok(data.len()));
+        assert_eq!(output[..data.len()], data);
+        assert_eq!(output[data.len()..], [0; 3]);
+        assert_eq!(READ_EVENTS.take(), [(0, 500), (500, 500), (1000, 6)]);
+
+        let anchor = mount.fids(node).unwrap().anchor;
+        NEXT_IOUNIT.set(Some(3));
+        let file = mount.open_clone(anchor, false).unwrap();
+        assert_eq!(mount.read_open(file, 1, &mut output[..8]), Ok(8));
+        assert_eq!(output[..8], data[1..9]);
+        assert_eq!(READ_EVENTS.take(), [(1, 3), (4, 3), (7, 2)]);
     }
 
     #[test]

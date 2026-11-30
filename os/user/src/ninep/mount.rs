@@ -646,9 +646,14 @@ impl ArchivePort for ArchiveMount<'_> {
 impl ArchiveMount<'_> {
     pub(super) fn read_open(&mut self, file: Opened, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         let limit = self.client.transfer_limit(file);
+        // Keep subsequent offsets and destinations word-aligned when the
+        // original read is aligned. The last request can use the full limit.
+        let word = size_of::<u32>();
+        let intermediate = if limit < word { limit } else { limit / word * word };
         let mut done = 0;
         while done < output.len() {
-            let chunk = (output.len() - done).min(limit);
+            let remaining = output.len() - done;
+            let chunk = if remaining > limit { intermediate } else { remaining };
             let position = offset.checked_add(done as u64).ok_or(EOVERFLOW)?;
             let count = match self
                 .client
