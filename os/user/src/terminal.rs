@@ -264,10 +264,7 @@ impl Terminal {
 
     pub(crate) fn consume_raw(&mut self, count: usize, mut put: impl FnMut(u8)) {
         let line = count.min(self.length - self.consumed);
-        self.consumed += line;
-        if self.consumed == self.length {
-            self.discard_line();
-        }
+        self.consume_line(line);
         for _ in line..count {
             self.echo(self.queued[self.first], &mut put);
             self.first = (self.first + 1) % INPUT_BYTES;
@@ -285,45 +282,22 @@ impl Terminal {
         Ok(())
     }
 
-    pub(crate) fn read(
+    pub(crate) fn canonical_line(
         &mut self,
-        output: &mut [u8],
+        capacity: usize,
         mut put: impl FnMut(u8),
         mut get: impl FnMut() -> Result<Option<u8>, u32>,
-    ) -> Result<Option<usize>, u32> {
-        if output.is_empty() {
-            return Ok(Some(0));
+    ) -> Result<Option<&[u8]>, u32> {
+        self.prepare_line(&mut put, &mut get)?;
+        let input = &self.line[self.consumed..self.length];
+        Ok(self.ready.then(|| &input[..input.len().min(capacity)]))
+    }
+
+    pub(crate) fn consume_line(&mut self, count: usize) {
+        self.consumed += count;
+        if self.consumed == self.length {
+            self.discard_line();
         }
-        if self.attrs.c_lflag & ICANON != 0 {
-            self.prepare_line(&mut put, &mut get)?;
-            if !self.ready {
-                return Ok(None);
-            }
-        } else if self.length != 0 {
-            // A mode change can leave an interrupted canonical line pending.
-            self.ready = true;
-        }
-        if self.ready {
-            let count = output.len().min(self.length - self.consumed);
-            output[..count].copy_from_slice(&self.line[self.consumed..self.consumed + count]);
-            self.consumed += count;
-            if self.consumed == self.length {
-                self.discard_line();
-            }
-            return Ok(Some(count));
-        }
-        for (i, dst) in output.iter_mut().enumerate() {
-            match self.read_byte(&mut get) {
-                Ok(Some(byte)) => {
-                    *dst = byte;
-                    self.echo(*dst, &mut put);
-                }
-                Ok(None) | Err(_) if i != 0 => return Ok(Some(i)),
-                Ok(None) => return Ok(None),
-                Err(errno) => return Err(errno),
-            }
-        }
-        Ok(Some(output.len()))
     }
 
     fn strip_input(&self, byte: u8) -> u8 {
@@ -639,12 +613,11 @@ mod tests {
             tty.poll_input(|| Ok(bytes.next())).unwrap();
             assert_eq!(tty.take_signal(), Some(SIGINT));
             tty.poll_input(|| Ok(bytes.next())).unwrap();
-            let mut line = [0; 8];
-            assert_eq!(tty.read(&mut line, |_| {}, || Ok(None)), Ok(Some(4)));
-            assert_eq!(&line[..4], if keep { b"old\n" } else { b"new\n" });
+            let expected = if keep { b"old\n" } else { b"new\n" };
+            assert_eq!(tty.canonical_line(8, |_| {}, || Ok(None)), Ok(Some(&expected[..])));
+            tty.consume_line(4);
             if keep {
-                assert_eq!(tty.read(&mut line, |_| {}, || Ok(None)), Ok(Some(4)));
-                assert_eq!(&line[..4], b"new\n");
+                assert_eq!(tty.canonical_line(8, |_| {}, || Ok(None)), Ok(Some(&b"new\n"[..])));
             }
         }
     }
@@ -657,16 +630,21 @@ mod tests {
         tty.attrs.c_cc[VQUIT] = 0;
         tty.attrs.c_cc[VSUSP] = b'!';
         assert!(tty.monitors_signals());
-        let mut input = [0x1a, b'!'].into_iter();
+        let mut input = Some(0x1a);
         let mut output = [0; 2];
-        assert_eq!(tty.read(&mut output, |_| {}, || Ok(input.next())), Ok(Some(1)));
+        tty.poll_input(|| Ok(input.take())).unwrap();
+        assert_eq!(tty.raw_prefix(&mut output), 1);
         assert_eq!(output[0], 0x1a);
+        tty.consume_raw(1, |_| {});
+        let mut input = Some(b'!');
+        tty.poll_input(|| Ok(input.take())).unwrap();
         assert_eq!(tty.take_signal(), Some(SIGTSTP));
 
         tty.attrs.c_cc[VSUSP] = 0;
         assert!(!tty.monitors_signals());
         let mut input = [0, b'!'].into_iter();
-        assert_eq!(tty.read(&mut output, |_| {}, || Ok(input.next())), Ok(Some(2)));
+        tty.poll_input(|| Ok(input.next())).unwrap();
+        assert_eq!(tty.raw_prefix(&mut output), 2);
         assert_eq!(output, [0, b'!']);
         assert_eq!(tty.take_signal(), None);
     }
@@ -676,15 +654,20 @@ mod tests {
         let mut tty = Terminal::new();
         tty.attrs.c_lflag = ISIG;
         tty.attrs.c_cc[VINTR] = b'!';
-        let mut bytes = [3, b'!'].into_iter();
+        let mut bytes = Some(3);
         let mut data = [0; 2];
-        assert_eq!(tty.read(&mut data, |_| {}, || Ok(bytes.next())), Ok(Some(1)));
+        tty.poll_input(|| Ok(bytes.take())).unwrap();
+        assert_eq!(tty.raw_prefix(&mut data), 1);
         assert_eq!(data[0], 3);
+        tty.consume_raw(1, |_| {});
+        let mut bytes = Some(b'!');
+        tty.poll_input(|| Ok(bytes.take())).unwrap();
         assert_eq!(tty.take_signal(), Some(SIGINT));
 
         tty.attrs.c_lflag = 0;
         let mut bytes = [3, b'!'].into_iter();
-        assert_eq!(tty.read(&mut data, |_| {}, || Ok(bytes.next())), Ok(Some(2)));
+        tty.poll_input(|| Ok(bytes.next())).unwrap();
+        assert_eq!(tty.raw_prefix(&mut data), 2);
         assert_eq!(data, [3, b'!']);
         assert_eq!(tty.take_signal(), None);
     }

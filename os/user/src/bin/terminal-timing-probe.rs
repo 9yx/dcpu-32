@@ -66,6 +66,7 @@ fn run() -> i32 {
     echo_modes();
     flow_modes();
     input_flow();
+    canonical_reads();
     write(1, b"terminal timing ok\n").unwrap();
     0
 }
@@ -237,13 +238,31 @@ fn input_flow() {
     tcsetattr(0, TCSANOW, &attrs).unwrap();
     write(1, b"ixoff canonical\n").unwrap();
     nanosleep(interval, None).unwrap();
-    let mut received = 0;
-    while received < 256 {
-        let count = read(0, &mut input[received..256]).unwrap();
-        assert!(count != 0);
-        received += count;
-    }
+    assert_eq!(read(0, &mut input), Ok(256));
     assert!(input[..255].iter().all(|&byte| byte == b'y'));
     assert_eq!(input[255], b'\n');
     tcsetattr(0, TCSANOW, &Termios::INITIAL).unwrap();
+}
+
+fn canonical_reads() {
+    let attrs = Termios { c_lflag: ICANON, ..Termios::INITIAL };
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    let mut head = [0; 7];
+    let mut tail = [0xa5; 24];
+    fcntl(0, F_SETFL, O_NONBLOCK).unwrap();
+    assert_eq!(readv(0, &mut [&mut head, &mut tail]), Err(EAGAIN));
+    fcntl(0, F_SETFL, 0).unwrap();
+    write(1, b"canonical records\n").unwrap();
+
+    assert_eq!(readv(0, &mut [&mut head, &mut tail]), Ok(21));
+    assert_eq!(&head, b"vector ");
+    assert_eq!(&tail[..14], b"terminal line\n");
+    assert_eq!(&tail[14..], &[0xa5; 10]);
+    assert_eq!(read(0, &mut tail[..9]), Ok(9));
+    assert_eq!(&tail[..9], b"abcdefghi");
+    assert_eq!(read(0, &mut tail), Ok(7));
+    assert_eq!(&tail[..7], b"jklmno\n");
+    assert_eq!(readv(0, &mut [&mut head, &mut tail]), Ok(0));
+    assert_eq!(read(0, &mut tail), Ok(3));
+    assert_eq!(&tail[..3], b"ok\n");
 }

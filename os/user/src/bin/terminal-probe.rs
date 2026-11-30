@@ -45,12 +45,12 @@ fn interrupted_reader(flags: u32) {
         sigaction(SIGUSR1, Some(SigAction::handler(caught, 0, flags))).unwrap();
         assert_eq!(write(announce, b"R"), Ok(1));
         close(announce).unwrap();
-        let mut input = [0; 2];
+        let mut input = [0; 24];
         if flags == 0 {
             assert_eq!(read(0, &mut input), Err(EINTR));
         } else {
             assert_eq!(read(0, &mut input), Ok(2));
-            assert_eq!(input, *b"x\n");
+            assert_eq!(&input[..2], b"x\n");
         }
         exit(0);
     }

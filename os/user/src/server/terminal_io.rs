@@ -4,7 +4,7 @@ use crate::{
     protocol::{Message, INLINE, READ, READ_BUFFER, READ_PIPE, READ_VECTOR},
     terminal::ReadTimer,
     termios::ICANON,
-    EAGAIN, EINVAL, EIO, ENOTSUP,
+    EAGAIN, EINVAL, EIO,
 };
 use dcpu32_os_abi::{signal::RESTART_DEFERRED, IO_BUFFER_MAX};
 
@@ -174,6 +174,37 @@ mod tests {
     }
 
     #[test]
+    fn deferred_canonical_copy_failure_preserves_the_line_and_its_delimiter() {
+        const EFAULT: u32 = 14;
+        let mut server = Server::new().with_buffer_copy(|_, bytes| {
+            assert_eq!(bytes, b"hello terminal\n");
+            Err(EFAULT)
+        });
+        let mut input = b"hello ".iter().copied();
+        assert_eq!(
+            server.request(1, [READ_BUFFER, 0, 0, 30], |_| {}, |_| Ok(input.next())),
+            None,
+        );
+        let mut input = b"terminal\nnext\n".iter().copied();
+        assert_eq!(
+            server.next_terminal_reply(|_| {}, || Ok(input.next())),
+            Some((1, [EFAULT, 0, 0, 0])),
+        );
+        server = server.with_buffer_copy(|_, bytes| {
+            assert_eq!(bytes, b"hello terminal\n");
+            Ok(())
+        });
+        assert_eq!(
+            server.dispatch(1, [READ_VECTOR, 0, 0, 30], |_| {}, |_| Ok(input.next())),
+            [0, 15, 0, 0],
+        );
+        assert_eq!(
+            server.dispatch(1, [READ | 8 << 16, 0, 0, 0], |_| {}, |_| Ok(input.next())),
+            read_reply(5, *b"next\n\0\0\0"),
+        );
+    }
+
+    #[test]
     fn input_flush_discards_cooked_and_device_input() {
         let mut server = Server::new();
         let mut line = b"line\nnext".iter().copied();
@@ -237,6 +268,11 @@ impl TerminalRead {
         };
         Ok(Self { count, delivery, timer: ReadTimer::IDLE })
     }
+
+    fn grant_reply(self, count: usize) -> Message {
+        let flag = if matches!(self.delivery, Delivery::Buffer) { READ_PIPE } else { 0 };
+        [0, count as u32 | flag, 0, 0]
+    }
 }
 
 impl<D: BlockDevice> Server<'_, D> {
@@ -272,9 +308,6 @@ impl<D: BlockDevice> Server<'_, D> {
         };
         if read.count == 0 {
             return Some([0; 4]);
-        }
-        if self.terminal.attrs.c_lflag & ICANON != 0 && !matches!(read.delivery, Delivery::Inline) {
-            return Some([ENOTSUP, 0, 0, 0]);
         }
         let caller = self.processes[slot].pid;
         match (self.terminal_access)(caller, SIGTTIN) {
@@ -347,13 +380,24 @@ impl<D: BlockDevice> Server<'_, D> {
         let mut bytes = [0; INLINE];
         if self.terminal.attrs.c_lflag & ICANON != 0 {
             read.timer = ReadTimer::IDLE;
-            if !matches!(read.delivery, Delivery::Inline) {
-                return Some([ENOTSUP, 0, 0, 0]);
-            }
-            return match self.terminal.read(&mut bytes[..read.count], put, get) {
-                Ok(count) => count.map(|n| read_reply(n as u32, bytes)),
-                Err(errno) => Some([errno, 0, 0, 0]),
+            let input = match self.terminal.canonical_line(read.count, put, get) {
+                Ok(input) => input?,
+                Err(errno) => return Some([errno, 0, 0, 0]),
             };
+            let count = input.len();
+            let reply = if matches!(read.delivery, Delivery::Inline) {
+                bytes[..count].copy_from_slice(input);
+                read_reply(count as u32, bytes)
+            } else {
+                if count != 0 {
+                    if let Err(errno) = (self.copy_caller)(caller, input) {
+                        return Some([errno, 0, 0, 0]);
+                    }
+                }
+                read.grant_reply(count)
+            };
+            self.terminal.consume_line(count);
+            return Some(reply);
         }
 
         if let Err(errno) = self.terminal.poll_input(get) {
@@ -392,7 +436,6 @@ impl<D: BlockDevice> Server<'_, D> {
             }
             self.terminal.consume_raw(count, put);
         }
-        let flag = if matches!(read.delivery, Delivery::Buffer) { READ_PIPE } else { 0 };
-        Some([0, count as u32 | flag, 0, 0])
+        Some(read.grant_reply(count))
     }
 }

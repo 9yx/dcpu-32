@@ -55,7 +55,7 @@ pub(crate) unsafe fn read_raw(fd: i32, vectors: *const IoVec, count: i32) -> Res
     });
     match reply {
         Ok(words) => Ok(words[1] as usize),
-        // The terminal sends its scalar reply inline. Read once so later
+        // Older servers send canonical reads inline. Read once so later
         // vectors cannot turn a short terminal read into a new wait.
         Err(ENOTSUP) => unsafe { read_inline(fd, vectors, count as usize) },
         Err(errno) => Err(errno),

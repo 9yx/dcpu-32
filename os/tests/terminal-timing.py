@@ -85,6 +85,8 @@ for image in images:
                 burst_input(process, b"y", 13)
                 assert not select.select([process.stdout], [], [], 0.03)[0], "stopped before a delimiter"
                 send(process, b"\n")
+                expect(process, b"canonical records\n")
+                send(process, b"vector terminal line\nabcdefghijklmno\n\x04ok\n")
                 expect(process, b"terminal timing ok\n")
                 expect(process, b"console: stopped\n")
                 assert process.wait(timeout=6) == 0
@@ -94,4 +96,4 @@ for image in images:
                 _, diagnostics = process.communicate()
                 print(diagnostics.decode(errors="replace"), file=sys.stderr)
                 raise
-print("POSIX terminal timing, queues, mappings, echo and bidirectional software flow passed")
+print("POSIX terminal buffered reads, timing, queues, mappings, echo and software flow passed")
