@@ -310,11 +310,19 @@ impl Board {
         self.hgc.as_mut()
     }
 
-    pub fn receive(&mut self, byte: u8) {
+    /// Accept a byte when the UART has room. A sender that can wait may
+    /// retry later without setting the overrun flag.
+    pub fn try_receive(&mut self, byte: u8) -> bool {
         if self.uart.rx.len() == 256 {
+            return false;
+        }
+        self.uart.rx.push_back(byte);
+        true
+    }
+
+    pub fn receive(&mut self, byte: u8) {
+        if !self.try_receive(byte) {
             self.uart.overrun = true;
-        } else {
-            self.uart.rx.push_back(byte);
         }
     }
 

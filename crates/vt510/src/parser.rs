@@ -1,5 +1,6 @@
-//! Incremental ECMA-48 lexer. A full control string is never buffered.
-//! Only short DECRQSS requests and bounded CSI/ESC headers are retained.
+//! Incremental ECMA-48 lexer. Only short control headers and the decoded
+//! tab stops from DECRSPS are retained.
+use crate::screen::{TabStops, MAX_COLUMNS};
 
 #[derive(Clone, Copy)]
 pub(super) struct Command {
@@ -42,6 +43,39 @@ pub(super) enum Event {
     Escape(Command),
     Csi(Command),
     StatusRequest([u8; 8], usize),
+    RestoreTabs,
+}
+
+#[derive(Clone, Copy)]
+struct TabRestore {
+    stops: TabStops,
+    column: Option<usize>,
+}
+
+impl TabRestore {
+    fn new() -> Self {
+        Self { stops: [false; MAX_COLUMNS], column: None }
+    }
+
+    fn push(&mut self, byte: u8, width: usize) -> bool {
+        match byte {
+            b'0'..=b'9' => {
+                let column = self.column.unwrap_or(0) * 10 + usize::from(byte - b'0');
+                self.column = Some(column);
+                column <= width
+            }
+            b'/' => self.mark(),
+            _ => false,
+        }
+    }
+
+    fn mark(&mut self) -> bool {
+        let Some(column) = self.column.take().filter(|&column| column != 0) else {
+            return false;
+        };
+        self.stops[column - 1] = true;
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +88,7 @@ pub(super) struct Parser {
     string_esc: bool,
     string: [u8; 8],
     length: usize,
+    restore: Option<TabRestore>,
 }
 impl Default for Parser {
     fn default() -> Self {
@@ -66,6 +101,7 @@ impl Default for Parser {
             string_esc: false,
             string: [0; 8],
             length: 0,
+            restore: None,
         }
     }
 }
@@ -77,20 +113,31 @@ impl Parser {
         self.ignored = false;
         self.string_esc = false;
         self.length = 0;
+        self.restore = None;
     }
     fn string(&mut self, kind: u8) {
         self.start(State::String);
         self.string_kind = kind;
     }
     fn end_string(&mut self) -> Option<Event> {
+        self.state = State::Ground;
+        if let Some(restore) = &mut self.restore {
+            if !self.ignored {
+                restore.mark();
+            }
+            return Some(Event::RestoreTabs);
+        }
         let request = self.string_kind == 0x90
             && !self.ignored
             && self.string[..self.length].starts_with(b"$q");
-        self.state = State::Ground;
         request.then_some(Event::StatusRequest(self.string, self.length))
     }
 
-    pub fn push(&mut self, byte: u8) -> Option<Event> {
+    pub fn take_tab_stops(&mut self) -> TabStops {
+        self.restore.take().expect("restore event requires decoded tabs").stops
+    }
+
+    pub fn push(&mut self, byte: u8, width: usize) -> Option<Event> {
         if matches!(byte, 0x18 | 0x1a) {
             self.start(State::Ground);
             return (byte == 0x1a).then_some(Event::Control(byte));
@@ -107,9 +154,16 @@ impl Parser {
             }
             self.string_esc = byte == 0x1b;
             if !self.string_esc && self.string_kind == 0x90 && !self.ignored {
-                if self.length < self.string.len() {
+                if let Some(restore) = &mut self.restore {
+                    self.ignored = !restore.push(byte, width);
+                } else if self.length < self.string.len() {
                     self.string[self.length] = byte;
                     self.length += 1;
+                    if self.string[..self.length].strip_suffix(b"2$t")
+                        .is_some_and(|prefix| prefix.iter().all(|&b| b == b'0'))
+                    {
+                        self.restore = Some(TabRestore::new());
+                    }
                 } else {
                     self.ignored = true;
                 }

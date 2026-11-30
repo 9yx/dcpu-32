@@ -149,7 +149,7 @@ impl Terminal {
     pub fn feed(&mut self, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for &byte in input {
-            match self.parser.push(byte) {
+            match self.parser.push(byte, self.screen.cols()) {
                 Some(Event::Graphic(b)) => {
                     if let Some(ch) = self.charsets.map(b) {
                         self.editor().put(ch);
@@ -160,6 +160,12 @@ impl Terminal {
                 Some(Event::Escape(command)) => self.escape(command, &mut out),
                 Some(Event::Csi(command)) => self.csi(command, &mut out),
                 Some(Event::StatusRequest(bytes, n)) => self.status_string(&bytes[2..n], &mut out),
+                Some(Event::RestoreTabs) => {
+                    let stops = self.parser.take_tab_stops();
+                    if self.conformance >= 63 {
+                        self.tabs(|screen| screen.restore_tab_stops(&stops));
+                    }
+                }
                 None => {}
             }
         }
@@ -294,6 +300,19 @@ impl Terminal {
         self.prefix(0x90, out);
         out.extend(text.as_bytes());
         self.prefix(0x9c, out);
+    }
+
+    fn tab_stop_report(&self, out: &mut Vec<u8>) {
+        use std::fmt::Write;
+
+        let mut data = String::from("2$u");
+        for column in self.screen.tab_stops() {
+            if data.len() > 3 {
+                data.push('/');
+            }
+            write!(data, "{column}").expect("writing to a String");
+        }
+        self.string_reply(&data, out);
     }
     fn identify(&self, prefix: u8, out: &mut Vec<u8>) {
         match prefix {
@@ -452,6 +471,9 @@ impl Terminal {
                 let status = self.mode(c.private, p);
                 let marker = if c.private == b'?' { "?" } else { "" };
                 self.reply(&format!("{marker}{p};{status}$y"), out);
+            }
+            (0, [b'$', 0], b'w') if self.conformance >= 63 && c.params() == [2] => {
+                self.tab_stop_report(out)
             }
             (0 | b'>' | b'=', [0, 0], b'c') if c.params() == [0] => self.identify(c.private, out),
             (0, [0, 0], b'n') if p == 5 => self.reply("0n", out),
@@ -632,6 +654,44 @@ mod tests {
         assert_eq!(t.display().display_cursor(), (3, 6));
         t.feed(b"\x1b[1$~\x1b[2$~");
         assert_eq!(t.display().cell(24, 1).ch, ' ');
+    }
+
+    #[test]
+    fn tab_stop_report_can_restore_the_visible_ruler() {
+        let mut t = Terminal::default();
+        let original = t.feed(b"\x1b[2$w");
+        assert_eq!(original, b"\x1bP2$u9/17/25/33/41/49/57/65/73\x1b\\");
+        t.feed(b"\x1b[3g");
+        assert_eq!(t.feed(b"\x1b[2$w"), b"\x1bP2$u\x1b\\");
+        let mut restore = original.clone();
+        restore[4] = b't';
+        t.feed(&restore);
+        assert_eq!(t.feed(b"\x1b[2$w"), original);
+    }
+
+    #[test]
+    fn tab_restore_respects_fragmentation_bad_values_and_shared_tabs() {
+        let restore = b"\x902$t4/12/80/81/16\x9c";
+        for split in 0..=restore.len() {
+            let mut t = Terminal::default();
+            t.feed(b"\x1b G\x1b[2$~\x1b[1$}");
+            t.feed(&restore[..split]);
+            t.feed(&restore[split..]);
+            assert_eq!(t.feed(b"\x9b2$w"), b"\x902$u4/12/80\x9c");
+            t.feed(b"\tX\x1b[0$}\tY");
+            assert_eq!(t.display().cell(24, 3).ch, 'X');
+            assert_eq!(text(&t, 0, 4), "   Y");
+        }
+
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[132$|\x1b[98G\x1bH\x1b[80$|\x1bP2$t3/\x18\x1b\\");
+        assert_eq!(t.feed(b"\x1b[2$w"), b"\x1bP2$u9/17/25/33/41/49/57/65/73\x1b\\");
+        t.feed(b"\x1bP2$t2/0/70\x1b\\\x1b[132$|");
+        assert_eq!(t.feed(b"\x1b[2$w"), b"\x1bP2$u2/81/89/97/98/105/113/121/129\x1b\\");
+        t.feed(b"\x1b[61;1\"p\x1bP2$t18\x1b\\");
+        assert!(t.feed(b"\x1b[2$w").is_empty());
+        t.feed(b"\tR");
+        assert_eq!(t.screen.cell(0, 8).unwrap().ch, 'R');
     }
 
     #[test]

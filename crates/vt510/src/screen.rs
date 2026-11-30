@@ -3,6 +3,9 @@
 //! See the [VT510 Programmer Information](https://vt100.net/docs/vt510-rm/).
 use std::ops::Range;
 
+pub(super) const MAX_COLUMNS: usize = 132;
+pub(super) type TabStops = [bool; MAX_COLUMNS];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rendition {
     pub bold: bool,
@@ -94,7 +97,7 @@ pub struct Screen {
     status_reserved: bool,
     single_line: bool,
     view_top: usize,
-    tabs: Vec<bool>,
+    tabs: TabStops,
     row: usize,
     col: usize,
     top: usize,
@@ -122,7 +125,7 @@ impl Default for Screen {
 
 impl Screen {
     pub fn new(cols: usize, rows: usize) -> Self {
-        let cols = cols.clamp(1, 132);
+        let cols = cols.clamp(1, MAX_COLUMNS);
         let rows = rows.clamp(1, 72);
         Self {
             cols,
@@ -136,7 +139,7 @@ impl Screen {
             status_reserved: false,
             single_line: false,
             view_top: 0,
-            tabs: (0..132).map(|c| c != 0 && c % 8 == 0).collect(),
+            tabs: std::array::from_fn(|c| c != 0 && c % 8 == 0),
             row: 0,
             col: 0,
             top: 0,
@@ -501,6 +504,14 @@ impl Screen {
     pub(crate) fn copy_tabs_from(&mut self, other: &Self) {
         self.tabs.copy_from_slice(&other.tabs);
     }
+    pub(super) fn tab_stops(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tabs[..self.cols].iter().enumerate()
+            .filter_map(|(column, &stop)| stop.then_some(column + 1))
+    }
+
+    pub(super) fn restore_tab_stops(&mut self, stops: &TabStops) {
+        self.tabs[..self.cols].copy_from_slice(&stops[..self.cols]);
+    }
     pub fn save_cursor(&mut self) {
         self.saved = Some(Saved {
             row: self.row,
@@ -554,7 +565,7 @@ impl Screen {
     }
     /// DECSCPP and DECSLPP retain the intersection of the old and new page.
     pub fn resize(&mut self, cols: usize, rows: usize) {
-        let cols = cols.clamp(1, 132);
+        let cols = cols.clamp(1, MAX_COLUMNS);
         let rows = rows.clamp(1, 72);
         // Preserve consecutive physical lines across page boundaries. Shrinking
         // columns discards the truncated suffix of each line.
