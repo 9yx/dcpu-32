@@ -9,7 +9,7 @@ use crate::{
     config::{signed_file_size_bits, VolumeLimit},
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, NAME_MAX},
-    filesystem::{LookupHandle, MetadataChange, Node, RemoteEntry, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
+    filesystem::{LinkSource, LookupHandle, MetadataChange, Node, RemoteEntry, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
     pathname::AbsolutePath,
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
@@ -554,15 +554,15 @@ impl ArchivePort for ArchiveMount<'_> {
         self.client.unlink(Fid(parent.0), name, flags)
     }
 
-    fn link(&mut self, source: &[u8], target: &[u8]) -> Result<(), u32> {
+    fn link(&mut self, source: LinkSource<'_>, target: RemoteEntry<'_>) -> Result<(), u32> {
         self.root()?;
         if !self.mutable_root {
             return Err(EROFS);
         }
-        let name = target.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
-        let parent = self.parent(target)?;
-        let result = self.with_fid(source, |client, file| client.link(parent, file, name));
-        result.and(self.client.clunk(parent))
+        self.with_entry_parent(target, |mount, parent, name| match source {
+            LinkSource::Path(path) => mount.with_fid(path, |client, file| client.link(parent, file, name)),
+            LinkSource::Held(file) => mount.client.link(parent, Fid(file.0), name),
+        })
     }
 
     fn rename(&mut self, old: &[u8], new: &[u8]) -> Result<(), u32> {

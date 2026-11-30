@@ -234,7 +234,6 @@ impl Tree for TmpExport<'_> {
     fn link(&mut self, ExportNode(parent): ExportNode, ExportNode(node): ExportNode, name: &[u8]) -> Result<(), u32> {
         let access = self.directory(parent)?;
         self.subject.permits_entry_change(access, None)?;
-        self.fs.entry_path_len(parent, name, TMP_RELATIVE_MAX)?;
         self.fs.link_at(node, parent, name)
     }
 

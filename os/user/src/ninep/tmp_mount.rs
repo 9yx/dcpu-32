@@ -333,10 +333,11 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.client.unlink(parent, name, if directory { AT_REMOVEDIR } else { 0 })
     }
 
-    fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32> {
+    fn link_at(&mut self, target: TmpNode, parent: TmpNode, name: &[u8]) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         let target = self.fids(target)?.anchor;
-        self.resolve_parent(path, |mount, parent, name| mount.client.link(parent, target, name))
+        let parent = self.fids(parent)?.anchor;
+        self.client.link(parent, target, name)
     }
 
     fn rename_at(&mut self, (old, from): (TmpNode, &[u8]), (new, to): (TmpNode, &[u8])) -> Result<(), u32> {

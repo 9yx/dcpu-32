@@ -8,7 +8,7 @@ use dcpu32_user::statvfs::{ST_NOSUID, ST_RDONLY};
 mod file_size;
 use dcpu32_user::{
     chmod, chown, close, dup, execve, exit, fchdir, fchmod, fdatasync, fork, fstat, fstatvfs,
-    fsync, ftruncate, futimens, getcwd, geteuid, lchown, link, lseek, lstat, mkdir, open,
+    fsync, ftruncate, futimens, getcwd, geteuid, lchown, link, linkat, lseek, lstat, mkdir, open,
     open_mode, openat, pread, pwrite, read, read_dir, readlink, rename, renameat, rmdir, seteuid,
     setuid, stat, statvfs, symlink, unlink, utimensat, waitpid, write, AT_FDCWD,
     AT_SYMLINK_NOFOLLOW, CWD_MAX, EACCES, EBADF, ELOOP, ENOENT, EXDEV, O_APPEND, O_CREAT,
@@ -665,6 +665,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
     }
     let payload = b"deep create";
     if writable && fstatat(parent, &target, 0).is_ok() {
+        check_deep_link(parent, &target);
         check_deep_rename(parent, &target);
         return check_deep_unlink(parent, &target, payload);
     }
@@ -688,6 +689,7 @@ fn check_deep_create(root: &[u8]) -> i32 {
         assert_eq!(openat(parent, b"missing", O_CREAT | O_RDWR, 0o640), Err(EROFS));
         assert_eq!(unlinkat(parent, &target, 0), Err(EROFS));
         assert_eq!(renameat(parent, &target, parent, b"moved"), Err(EROFS));
+        assert_eq!(linkat(parent, &target, parent, b"hard", 0), Err(EROFS));
     }
     let file = openat(parent, b"via", O_RDONLY, 0).unwrap();
     let info = fstat(file).unwrap();
@@ -701,6 +703,33 @@ fn check_deep_create(root: &[u8]) -> i32 {
     close(parent).unwrap();
     write(1, b"exFAT deep create ok\n").unwrap();
     0
+}
+
+fn check_deep_link(parent: i32, source: &[u8]) {
+    use dcpu32_user::{fstatat, mkdirat, unlinkat, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, EEXIST};
+
+    mkdirat(parent, b"links", 0o755).unwrap();
+    let dest = openat(parent, b"links", O_RDONLY | O_DIRECTORY, 0).unwrap();
+    let alias = [b'h'; 220];
+    let tmp = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(linkat(parent, source, tmp, b"cross-device", 0), Err(EXDEV));
+    close(tmp).unwrap();
+    seteuid(44).unwrap();
+    assert_eq!(linkat(parent, source, dest, &alias, 0), Err(EACCES));
+    seteuid(0).unwrap();
+    linkat(parent, b"./via", dest, &alias, AT_SYMLINK_FOLLOW).unwrap();
+    let info = fstatat(dest, &alias, 0).unwrap();
+    assert_eq!(info, fstatat(parent, source, 0).unwrap());
+    assert_eq!(info.st_nlink, 2);
+    assert_eq!(linkat(parent, source, dest, &alias, 0), Err(EEXIST));
+    unlinkat(dest, &alias, 0).unwrap();
+    linkat(parent, b"./via", dest, &alias, 0).unwrap();
+    let link = fstatat(dest, &alias, AT_SYMLINK_NOFOLLOW).unwrap();
+    assert_eq!(link, fstatat(parent, b"via", AT_SYMLINK_NOFOLLOW).unwrap());
+    assert_eq!((link.st_mode & S_IFMT, link.st_nlink), (S_IFLNK, 2));
+    unlinkat(dest, &alias, 0).unwrap();
+    close(dest).unwrap();
+    unlinkat(parent, b"links", AT_REMOVEDIR).unwrap();
 }
 
 fn check_deep_rename(parent: i32, source: &[u8]) {

@@ -258,11 +258,6 @@ impl<'a> TmpFs<'a> {
         self.access(node).mode & S_IFMT == S_IFLNK
     }
 
-    pub(crate) fn link(&mut self, node: TmpNode, path: &[u8]) -> Result<(), u32> {
-        let (parent, name) = self.parent_name(path)?;
-        self.link_at(node, parent, name)
-    }
-
     pub(crate) fn link_at(&mut self, node: TmpNode, parent: TmpNode, name: &[u8]) -> Result<(), u32> {
         if node.is_directory() {
             return Err(EPERM);

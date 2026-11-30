@@ -1151,7 +1151,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if remove_dir && pathname::ends_in_dot(path) {
                     return Err(EINVAL);
                 }
-                pathname::with_directory_entry(self.fs, &base, subject, path, |fs, found| {
+                pathname::with_entry(self.fs, &base, subject, path, FinalLink::Entry, |fs, found| {
                     fs.remove(found, self.credentials, remove_dir).map(|()| 0)
                 })
             }
@@ -1257,27 +1257,27 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         let old_base = self.path_base(oldfd, old.starts_with(b"/"))?;
-        if rename {
-            let credentials = &*self.credentials;
-            let (descriptors, files, cwd) = (&*self.descriptors, &*self.files, &*self.cwd);
-            let subject = credentials.effective();
-            return pathname::with_directory_entry(self.fs, &old_base, subject, old, |fs, source| {
-                source.existing()?;
-                let new_base = Self::path_base_for(fs, descriptors, files, cwd, newfd, new.starts_with(b"/"))?;
-                pathname::with_directory_entry(fs, &new_base, subject, new, |fs, target| {
+        let final_link = if rename {
+            FinalLink::Entry
+        } else if flags == AT_SYMLINK_FOLLOW {
+            FinalLink::Follow
+        } else {
+            FinalLink::LinkEntry
+        };
+        let credentials = &*self.credentials;
+        let (descriptors, files, cwd) = (&*self.descriptors, &*self.files, &*self.cwd);
+        let subject = credentials.effective();
+        pathname::with_entry(self.fs, &old_base, subject, old, final_link, |fs, source| {
+            source.existing()?;
+            let new_base = Self::path_base_for(fs, descriptors, files, cwd, newfd, new.starts_with(b"/"))?;
+            pathname::with_entry(fs, &new_base, subject, new, FinalLink::Entry, |fs, target| {
+                if rename {
                     fs.rename(source, target, credentials)
-                })
-            });
-        }
-        let final_link = if flags == AT_SYMLINK_FOLLOW { FinalLink::Follow } else { FinalLink::Entry };
-        let source = pathname::lookup(self.fs, &old_base, self.credentials.effective(), old, final_link)?;
-        source.existing()?;
-        let new_base = self.path_base(newfd, new.starts_with(b"/"))?;
-        let target = pathname::lookup(self.fs, &new_base, self.credentials.effective(), new, FinalLink::Entry)?;
-        if target.directory {
-            target.existing()?;
-        }
-        self.fs.link(source, target, self.credentials)
+                } else {
+                    fs.link(source, target, credentials)
+                }
+            })
+        })
     }
 
     fn ftruncate(&mut self, fd: u32, length: i64) -> Result<(), u32> {

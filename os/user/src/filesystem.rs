@@ -62,6 +62,11 @@ pub enum RemoteEntry<'a> {
     Anchored(LookupHandle, &'a [u8]),
 }
 
+pub enum LinkSource<'a> {
+    Path(&'a [u8]),
+    Held(LookupHandle),
+}
+
 /// An unopened object held by a filesystem adapter during pathname lookup.
 #[derive(Clone, Copy)]
 pub struct LookupHandle(pub(crate) u32);
@@ -161,7 +166,7 @@ pub trait ArchivePort {
     fn unlink_lookup(&mut self, _parent: LookupHandle, _name: &[u8], _directory: bool) -> Result<(), u32> {
         Err(EROFS)
     }
-    fn link(&mut self, _source: &[u8], _target: &[u8]) -> Result<(), u32> {
+    fn link(&mut self, _source: LinkSource<'_>, _target: RemoteEntry<'_>) -> Result<(), u32> {
         Err(EROFS)
     }
     fn rename(&mut self, _old: &[u8], _new: &[u8]) -> Result<(), u32> {
@@ -242,7 +247,7 @@ pub trait TemporaryPort {
         &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32>;
     fn unlink_at(&mut self, parent: TmpNode, name: &[u8], directory: bool) -> Result<(), u32>;
-    fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32>;
+    fn link_at(&mut self, node: TmpNode, parent: TmpNode, name: &[u8]) -> Result<(), u32>;
     fn rename_at(&mut self, old: (TmpNode, &[u8]), new: (TmpNode, &[u8])) -> Result<(), u32>;
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32>;
     fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32>;
@@ -296,7 +301,9 @@ impl TemporaryPort for TmpFs<'_> {
     fn unlink_at(&mut self, parent: TmpNode, name: &[u8], directory: bool) -> Result<(), u32> {
         TmpFs::unlink_at(self, parent, name, directory)
     }
-    fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32> { TmpFs::link(self, target, path) }
+    fn link_at(&mut self, node: TmpNode, parent: TmpNode, name: &[u8]) -> Result<(), u32> {
+        TmpFs::link_at(self, node, parent, name)
+    }
     fn rename_at(&mut self, old: (TmpNode, &[u8]), new: (TmpNode, &[u8])) -> Result<(), u32> {
         TmpFs::rename_at(self, old, new)
     }
@@ -806,27 +813,34 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn link(&mut self, source: Resolved, target: Resolved, credentials: &Credentials) -> Result<(), u32> {
+    pub(crate) fn link(
+        &mut self, source: ResolvedEntry<'_>, target: ResolvedEntry<'_>, credentials: &Credentials,
+    ) -> Result<(), u32> {
         let source_node = source.existing()?;
-        if target.node.is_some() {
+        let (_, _, _, old_name) = source.parts();
+        let (target_node, parent, directory, name) = target.parts();
+        if directory {
+            target.existing()?;
+        }
+        if target_node.is_some() {
             return Err(EEXIST);
         }
         if source_node.is_directory() {
             return Err(EPERM);
         }
-        match (source_node, target.path.member().strip_prefix(TMP_PREFIX)) {
-            (Node::Tmp(node), Some(name)) => {
-                self.change_entry(credentials, target.parent, None)?;
-                self.temp().link(node, name)
+        match (source_node, parent) {
+            (Node::Tmp(node), Node::Tmp(directory)) => {
+                self.change_entry(credentials, parent, None)?;
+                self.temp().link_at(node, directory, name.basename()?)
             }
-            (Node::Remote(..), None) if source_node.is_device_mount() != target.parent.is_device_mount() => Err(EXDEV),
-            (Node::Remote(..), None) if !source_node.is_device_mount()
+            (Node::Tmp(_), _) | (_, Node::Tmp(_)) => Err(EXDEV),
+            (Node::Remote(..), _) if source_node.is_device_mount() != parent.is_device_mount() => Err(EXDEV),
+            (Node::Remote(..), _) if !source_node.is_device_mount()
                 && self.remote.as_ref().is_some_and(|port| port.writable()) => {
-                self.change_entry(credentials, target.parent, None)?;
-                self.mount(false)?.link(source.path.member(), target.path.member())
+                self.change_entry(credentials, parent, None)?;
+                self.mount(false)?.link(old_name.link_source()?, name.remote_entry()?)
             }
-            (Node::Archive(_) | Node::Remote(..), None) => Err(EROFS),
-            _ => Err(EXDEV),
+            _ => Err(EROFS),
         }
     }
 

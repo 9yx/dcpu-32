@@ -1,12 +1,12 @@
 use core::ffi::{c_char, c_int, CStr};
 use dcpu32_user::{
-    chdir, chmod, close, fchmod, fstat, fstatat, getcwd, lstat, mkdir, mkdirat, open, open_mode,
+    chdir, chmod, close, fchmod, fstat, fstatat, getcwd, linkat, lstat, mkdir, mkdirat, open, open_mode,
     openat, rename, renameat, rmdir, seteuid, stat, symlink, symlinkat, unlinkat,
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     stat::{Stat, S_IFLNK, S_IFMT},
     walk::{walk, walk_tree, Control, Location, Visit, FTW_CHDIR, FTW_DEPTH, FTW_MOUNT, FTW_PHYS, FTW_XDEV},
-    AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EEXIST, EINVAL, ELOOP, ENOENT,
+    AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EACCES, EEXIST, EINVAL, ELOOP, ENOENT,
     O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_SEARCH, O_WRONLY, PATH_MAX,
 };
 
@@ -182,10 +182,20 @@ fn deep_links(parent: i32, directory: i32) {
     assert_eq!(fstat(file), Ok(created));
     assert_eq!(created.st_mode & 0o777, 0o640);
     close(file).unwrap();
+    linkat(directory, b"./via", parent, b"./hard-target", AT_SYMLINK_FOLLOW).unwrap();
+    let target = fstatat(parent, b"hard-target", AT_SYMLINK_NOFOLLOW).unwrap();
+    assert_eq!((target.st_ino, target.st_nlink), (created.st_ino, 2));
+    linkat(directory, b"./via", parent, b"./hard-symlink", 0).unwrap();
+    let link = fstatat(parent, b"hard-symlink", AT_SYMLINK_NOFOLLOW).unwrap();
+    assert_eq!(link, fstatat(directory, b"via", AT_SYMLINK_NOFOLLOW).unwrap());
+    assert_eq!((link.st_mode & S_IFMT, link.st_nlink), (S_IFLNK, 2));
+    unlinkat(parent, b"hard-target", 0).unwrap();
+    unlinkat(parent, b"hard-symlink", 0).unwrap();
     renameat(directory, b"./via", parent, b"./moved").unwrap();
     assert_eq!(fstatat(directory, b"via", AT_SYMLINK_NOFOLLOW), Err(ENOENT));
     assert_eq!(fstatat(parent, b"moved", AT_SYMLINK_NOFOLLOW).unwrap().st_mode & S_IFMT, S_IFLNK);
-    assert_eq!(fstatat(parent, b"created", 0), Ok(created));
+    let updated = fstatat(parent, b"created", 0).unwrap();
+    assert_eq!((updated.st_ino, updated.st_nlink), (created.st_ino, 1));
     unlinkat(parent, b"./moved", 0).unwrap();
     unlinkat(parent, b"./created", 0).unwrap();
 }

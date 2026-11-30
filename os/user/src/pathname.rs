@@ -3,7 +3,7 @@
 use crate::{
     archive::{BlockDevice, File},
     credentials::{AccessSubject, Credentials, EXECUTE},
-    filesystem::{FileSystem, LookupHandle, Node, RemoteEntry},
+    filesystem::{FileSystem, LinkSource, LookupHandle, Node, RemoteEntry},
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     stat::{Stat, S_IFLNK, S_IFMT},
     tmpfs::TmpNode,
@@ -209,7 +209,7 @@ impl Pathname {
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
         use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
     ) -> Result<T, u32> {
-        with_directory_entry(fs, base, credentials.effective(), self.consume()?, use_entry)
+        with_entry(fs, base, credentials.effective(), self.consume()?, FinalLink::Entry, use_entry)
     }
 
     pub(crate) fn take_stat<D: BlockDevice>(
@@ -286,6 +286,8 @@ pub(crate) enum FinalLink {
     NoFollow,
     // Namespace mutations act on the named entry, including with a slash.
     Entry,
+    // Tlink needs the fid of the named object, even when it is a symlink.
+    LinkEntry,
 }
 
 impl FinalLink {
@@ -390,6 +392,14 @@ impl<'a> EntryName<'a> {
             _ => Err(crate::EIO),
         }
     }
+
+    pub(crate) fn link_source(&self) -> Result<LinkSource<'a>, u32> {
+        match self {
+            Self::Member(path) => Ok(LinkSource::Path(path)),
+            Self::AnchoredChild { node: Some(fid), .. } => Ok(LinkSource::Held(*fid)),
+            _ => Err(crate::EIO),
+        }
+    }
 }
 
 fn single_name(path: &[u8]) -> bool {
@@ -442,12 +452,12 @@ pub(crate) fn with_open<D: BlockDevice, T>(
     with_relative_fallback(fs, base, subject, path, FinalLink::for_open(flags), result, use_entry)
 }
 
-pub(crate) fn with_directory_entry<D: BlockDevice, T>(
-    fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, path: &[u8],
+pub(crate) fn with_entry<D: BlockDevice, T>(
+    fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, path: &[u8], final_link: FinalLink,
     use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
 ) -> Result<T, u32> {
-    let result = lookup_entry(fs, base, subject, path, FinalLink::Entry);
-    with_relative_fallback(fs, base, subject, path, FinalLink::Entry, result, use_entry)
+    let result = lookup_entry(fs, base, subject, path, final_link);
+    with_relative_fallback(fs, base, subject, path, final_link, result, use_entry)
 }
 
 fn with_relative_fallback<D: BlockDevice, T>(
@@ -489,7 +499,7 @@ impl FinalLink {
         !part.last || match self {
             Self::Follow => true,
             Self::NoFollow => part.trailing,
-            Self::Entry => false,
+            Self::Entry | Self::LinkEntry => false,
         }
     }
 }
