@@ -79,6 +79,9 @@ pub trait ArchivePort {
         Ok(false)
     }
     fn stat(&mut self, path: &[u8]) -> Result<Stat, u32>;
+    fn stat_child(&mut self, _directory: RemoteHandle, _name: &[u8]) -> Result<Option<Stat>, u32> {
+        Ok(None)
+    }
     fn symlink(&mut self, _path: &[u8], _target: &[u8], _access: FileAccess) -> Result<(), u32> {
         Err(EROFS)
     }
@@ -178,6 +181,7 @@ pub trait TemporaryPort {
     fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32>;
     fn rename(&mut self, old: &[u8], new: &[u8], max_path: usize) -> Result<(), u32>;
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32>;
+    fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32>;
     fn is_symlink(&mut self, node: TmpNode) -> bool;
     fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32>;
     fn chmod(&mut self, node: TmpNode, mode: u32) -> Result<(), u32>;
@@ -225,6 +229,9 @@ impl TemporaryPort for TmpFs<'_> {
     fn link(&mut self, target: TmpNode, path: &[u8]) -> Result<(), u32> { TmpFs::link(self, target, path) }
     fn rename(&mut self, old: &[u8], new: &[u8], max_path: usize) -> Result<(), u32> { TmpFs::rename(self, old, new, max_path) }
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32> { Ok(TmpFs::stat(self, node)) }
+    fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32> {
+        Ok(TmpFs::stat(self, self.walk(directory, name)?))
+    }
     fn is_symlink(&mut self, node: TmpNode) -> bool { TmpFs::is_symlink(self, node) }
 
     fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32> {
@@ -956,6 +963,19 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
             Node::Remote(stat, _) => Ok(stat),
             Node::Tmp(node) => self.temp().stat(node),
+        }
+    }
+
+    pub(crate) fn stat_child(&mut self, parent: Node, name: &[u8]) -> Result<Option<Stat>, u32> {
+        match parent {
+            Node::Tmp(directory) => {
+                TmpFs::check_name(name)?;
+                self.temp().stat_child(directory, name).map(Some)
+            }
+            // The global root supplies namespace overlays such as /dev and /tmp.
+            Node::Remote(stat, Some(handle)) if !parent.is_device_mount()
+                && stat.st_ino != File::ROOT.inode() => self.mount(false)?.stat_child(handle, name),
+            _ => Ok(None),
         }
     }
 

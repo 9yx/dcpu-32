@@ -353,6 +353,16 @@ impl TemporaryPort for ArchiveMount<'_> {
         Ok(stat)
     }
 
+    fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32> {
+        let anchor = self.fids(directory)?.anchor;
+        let (qid, mut stat) = self.stat_at_fid(anchor, name, DEVICE)?;
+        if qid.path & TMP_QID == 0 {
+            return Err(EPROTO);
+        }
+        stat.st_ino &= !TMP_QID;
+        Ok(stat)
+    }
+
     fn is_symlink(&mut self, node: TmpNode) -> bool {
         self.fids(node).is_ok_and(|fids| fids.qid.kind & QTSYMLINK != 0)
     }

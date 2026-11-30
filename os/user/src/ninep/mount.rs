@@ -155,6 +155,13 @@ impl<'a> ArchiveMount<'a> {
         result.and_then(|value| closed.map(|()| value))
     }
 
+    pub(super) fn stat_at_fid(&mut self, anchor: Fid, name: &[u8], device: u32) -> Result<(Qid, Stat), u32> {
+        let (fid, _) = self.walk_from(anchor, name)?;
+        let result = self.client.getattr(fid, device);
+        let closed = self.client.clunk(fid);
+        result.and_then(|value| closed.map(|()| value))
+    }
+
     fn open_entry(&self, handle: RemoteHandle) -> Result<OpenFile, u32> {
         self.files
             .get(handle.index())
@@ -352,6 +359,14 @@ impl ArchivePort for ArchiveMount<'_> {
         self.with_fid(path, |client, fid| {
             client.getattr(fid, device).map(|(qid, stat)| super::placed::mounted_stat(qid, stat))
         })
+    }
+
+    fn stat_child(&mut self, directory: RemoteHandle, name: &[u8]) -> Result<Option<Stat>, u32> {
+        let Some(Directory::Anchor(anchor)) = self.file(directory)?.directory else {
+            return Ok(None);
+        };
+        self.stat_at_fid(anchor, name, self.device)
+            .map(|(qid, stat)| Some(super::placed::mounted_stat(qid, stat)))
     }
 
     fn read_link(&mut self, path: &[u8], output: &mut [u8]) -> Result<usize, u32> {

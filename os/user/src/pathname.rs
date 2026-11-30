@@ -5,6 +5,7 @@ use crate::{
     credentials::{AccessSubject, Credentials, EXECUTE},
     filesystem::{FileSystem, Node},
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
+    stat::{Stat, S_IFLNK, S_IFMT},
     tmpfs::TmpNode,
     EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
     O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SEARCH,
@@ -174,11 +175,38 @@ impl Pathname {
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
         final_link: FinalLink,
     ) -> Result<Resolved, u32> {
+        lookup(fs, base, credentials.effective(), self.consume()?, final_link)
+    }
+
+    pub(crate) fn take_stat<D: BlockDevice>(
+        &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
+        final_link: FinalLink,
+    ) -> Result<Stat, u32> {
+        let path = self.consume()?;
+        let subject = credentials.effective();
+        if matches!(base.directory, WorkingDirectory::Temporary(_) | WorkingDirectory::Remote(_))
+            && !path.contains(&b'/') && !matches!(path, b"." | b"..")
+        {
+            let parent = base.directory.node();
+            if !base.search_authorized && !subject.privileged() {
+                fs.require_access(subject, parent, EXECUTE)?;
+            }
+            if let Some(stat) = fs.stat_child(parent, path)? {
+                if !matches!(final_link, FinalLink::Follow) || stat.st_mode & S_IFMT != S_IFLNK {
+                    return Ok(stat);
+                }
+            }
+        }
+        let node = lookup(fs, base, subject, path, final_link)?.existing()?;
+        fs.stat(node)
+    }
+
+    fn consume(&mut self) -> Result<&[u8], u32> {
         let size = core::mem::take(&mut self.size);
         if size == 0 || self.received != size {
             return Err(EINVAL);
         }
-        lookup(fs, base, credentials.effective(), &self.data[..size], final_link)
+        Ok(&self.data[..size])
     }
 
     pub(crate) fn ends_in_dot(&self) -> bool {

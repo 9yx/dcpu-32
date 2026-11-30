@@ -1014,8 +1014,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             AT_SYMLINK_NOFOLLOW => FinalLink::NoFollow,
             _ => return Err(EINVAL),
         };
-        let file = self.take_at(dirfd, final_link)?.existing()?;
-        self.fs.stat(file)
+        let base = self.take_at_base(dirfd)?;
+        self.pathname.take_stat(&base, self.fs, self.credentials, final_link)
     }
 
     fn statvfs(&mut self, operation: u32, fd: u32) -> Result<crate::statvfs::StatVfs, u32> {
@@ -1075,6 +1075,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn take_at(&mut self, dirfd: i32, final_link: FinalLink) -> Result<Resolved, u32> {
+        let base = self.take_at_base(dirfd)?;
+        self.pathname.take(&base, self.fs, self.credentials, final_link)
+    }
+
+    fn take_at_base(&mut self, dirfd: i32) -> Result<SearchBase, u32> {
         if !self.pathname.is_for(STAT_PATH) {
             return Err(EINVAL);
         }
@@ -1086,7 +1091,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 return Err(errno);
             }
         };
-        self.pathname.take(&base, self.fs, self.credentials, final_link)
+        Ok(base)
     }
 
     fn operate_at(&mut self, caller: u32, header: u32, dirfd: i32, total: usize) -> Result<u32, u32> {

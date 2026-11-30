@@ -2,7 +2,8 @@
 use core::ffi::CStr;
 
 use crate::{
-    chdir, close, dirent::DirEntry, fstat, getcwd, lseek, lstat, open, read_dir, stat,
+    chdir, close, dirent::DirEntry, fstat, fstatat, getcwd, lseek, open, read_dir,
+    AT_FDCWD, AT_SYMLINK_NOFOLLOW,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT}, EACCES, EAGAIN, EINVAL, EIO, ENAMETOOLONG,
     ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY, PATH_MAX, SEEK_CUR, SEEK_SET,
 };
@@ -194,8 +195,10 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
     }
 
     fn metadata(&self, path: Position, physical: bool) -> Result<(Stat, Visit), u32> {
-        let path = &self.path.bytes[..path.end];
-        let result = if physical { lstat(path) } else { stat(path) };
+        let (directory, start) = self.directory.as_ref().map_or((AT_FDCWD, 0), |dir| (dir.0, path.base));
+        let path = &self.path.bytes[start..path.end];
+        let flags = if physical { AT_SYMLINK_NOFOLLOW } else { 0 };
+        let result = fstatat(directory, path, flags);
         match result {
             Ok(info) => {
                 let visit = match info.st_mode & S_IFMT {
@@ -206,7 +209,7 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
                 Ok((info, visit))
             }
             Err(error @ (ENOENT | ENOTDIR)) if !physical => {
-                match lstat(path) {
+                match fstatat(directory, path, AT_SYMLINK_NOFOLLOW) {
                     Ok(info) if info.st_mode & S_IFMT == S_IFLNK => Ok((info, Visit::Dangling)),
                     _ => Err(error),
                 }

@@ -1,11 +1,12 @@
 use core::ffi::{c_char, c_int, CStr};
 use dcpu32_user::{
-    chdir, chmod, close, getcwd, lstat, mkdir, open, open_mode, seteuid, stat, symlink,
+    chdir, chmod, close, fstatat, getcwd, lstat, mkdir, open, open_mode, rename, seteuid, stat, symlink,
     ffi::{__dcpu_errno_location, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     stat::{Stat, S_IFLNK, S_IFMT},
     walk::{walk, walk_tree, Control, Location, Visit, FTW_CHDIR, FTW_DEPTH, FTW_MOUNT, FTW_PHYS, FTW_XDEV},
-    EACCES, EINVAL, ENOENT, O_CREAT, O_RDONLY, O_WRONLY, PATH_MAX,
+    AT_SYMLINK_NOFOLLOW, EACCES, EINVAL, ENOENT, O_CREAT, O_DIRECTORY, O_RDONLY, O_SEARCH,
+    O_WRONLY, PATH_MAX,
 };
 
 pub fn check() {
@@ -31,6 +32,7 @@ pub fn check() {
     }), Ok(0));
     assert_eq!(visited, 1);
     setrlimit(RLIMIT_NOFILE, limit).unwrap();
+    relative_metadata();
 
     chmod(b"/tmp/nftw/dir", 0o111).unwrap();
     symlink(b"/tmp/locked/missing", b"/tmp/nftw-mount/no-stat").unwrap();
@@ -56,6 +58,29 @@ pub fn check() {
     }), Ok(0));
     assert!(no_stat);
     seteuid(0).unwrap();
+}
+
+fn relative_metadata() {
+    let path = b"/tmp/nftw/dir";
+    let renamed = b"/tmp/nftw/moved";
+    let ordinary = open(path, O_RDONLY | O_DIRECTORY).unwrap();
+    let searchable = open(path, O_SEARCH | O_DIRECTORY).unwrap();
+    let leaf = stat(b"/tmp/nftw/dir/leaf").unwrap();
+    rename(path, renamed).unwrap();
+    assert_eq!(fstatat(ordinary, b"leaf", 0), Ok(leaf));
+    let link = fstatat(ordinary, b"dangling", AT_SYMLINK_NOFOLLOW).unwrap();
+    assert_eq!(link.st_mode & S_IFMT, S_IFLNK);
+    assert_eq!(fstatat(ordinary, b"dangling", 0), Err(ENOENT));
+    assert_eq!(fstatat(ordinary, b"../zzz", 0), stat(b"/tmp/nftw/zzz"));
+    chmod(renamed, 0o600).unwrap();
+    seteuid(44).unwrap();
+    assert_eq!(fstatat(ordinary, b"leaf", 0), Err(EACCES));
+    assert_eq!(fstatat(searchable, b"leaf", 0), Ok(leaf));
+    seteuid(0).unwrap();
+    chmod(renamed, 0o755).unwrap();
+    rename(renamed, path).unwrap();
+    close(ordinary).unwrap();
+    close(searchable).unwrap();
 }
 
 fn physical_with_cwd() {
