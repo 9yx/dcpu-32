@@ -15,7 +15,7 @@ pub struct SessionMessage {
 }
 
 impl SessionMessage {
-    const EMPTY: Self = Self { process: 0, window: 0, id: 0, wparam: 0, lparam: 0 };
+    pub(crate) const EMPTY: Self = Self { process: 0, window: 0, id: 0, wparam: 0, lparam: 0 };
 
     pub fn from_bytes(bytes: [u8; USER_MESSAGE_BYTES]) -> Self {
         let [process, window, id, wparam, lparam] =

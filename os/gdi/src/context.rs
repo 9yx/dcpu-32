@@ -662,6 +662,15 @@ impl<'a> Gdi<'a> {
         Ok((info.width, info.height))
     }
 
+    /// Validate that a live bitmap can leave this arena after a successful transfer.
+    pub fn bitmap_for_transfer(&self, bitmap: BitmapHandle) -> Result<BitmapInfo, Error> {
+        if bitmap == BitmapHandle::STOCK_MONOCHROME {
+            return Err(Error::InvalidHandle);
+        }
+        self.ensure_unused(Object::Bitmap(bitmap))?;
+        self.bitmap_info(bitmap)
+    }
+
     pub fn set_bitmap_pixels(
         &mut self,
         bitmap: BitmapHandle,

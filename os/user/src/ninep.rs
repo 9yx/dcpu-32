@@ -23,7 +23,10 @@ pub use archive::ArchiveExport;
 pub use boot::{BootExports, BootTrees};
 pub use attributes::SetAttributes;
 pub use client::{Client, DirectoryBatch, Fid, Opened, Walk};
-pub use clipboard_control::{ClipboardCommand, CLIPBOARD_INFO_BYTES, CLIPBOARD_INFO_PATH, CLIPBOARD_PATH};
+pub use clipboard_control::{
+    ClipboardCommand, CLIPBOARD_EMPTY_BYTES, CLIPBOARD_EMPTY_FINISH, CLIPBOARD_EMPTY_START, CLIPBOARD_INFO_BYTES,
+    CLIPBOARD_INFO_PATH, CLIPBOARD_NATIVE_PATH, CLIPBOARD_PATH, CLIPBOARD_RENDER_BYTES, CLIPBOARD_RENDER_REQUEST,
+};
 pub use crate::clipboard::ClipboardOwner;
 pub use viewer_control::{CLIPBOARD_VIEWER_BYTES, CLIPBOARD_VIEWER_PATH, CLIPBOARD_VIEWER_SET_REPLY_BYTES, CLIPBOARD_VIEWER_SET_SYNC};
 pub use devices::StandardDevices;
@@ -34,7 +37,10 @@ pub use graphics::{
     USER_EVENT_PATH,
 };
 pub use crate::session_messages::{PostedSessionMessage, SessionMessage, POSTED_USER_MESSAGE_BYTES, USER_MESSAGE_BYTES};
-pub use crate::session_calls::{USER_SEND_PATH, USER_CALL_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES, USER_VIEWER_SEND_BYTES};
+pub use crate::session_calls::{
+    USER_SEND_PATH, USER_CALL_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES, USER_VIEWER_REMOVE_BYTES, USER_VIEWER_SEND_BYTES,
+    USER_WINDOW_RELEASE, USER_WINDOW_RELEASE_BYTES,
+};
 pub use message_control::{clipboard_name_request, MESSAGE_CONTROL_PATH};
 pub use crate::message_atoms::{FIRST_CLIPBOARD_NAME, MESSAGE_NAME_MAX};
 pub use mount::ArchiveMount;

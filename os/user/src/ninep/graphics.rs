@@ -1,14 +1,21 @@
 //! The framebuffer export, independent of MMIO and kernel transport.
 
 use super::{
-    clipboard_control::ClipboardControl, devices::DeviceNode, font_session::FontSession, message_control::MessageControl,
-    viewer_control::ViewerControl,
+    clipboard_control::{
+        ClipboardControl, CLIPBOARD_EMPTY_BYTES, CLIPBOARD_EMPTY_FINISH, CLIPBOARD_EMPTY_START,
+        CLIPBOARD_RENDER_BYTES, CLIPBOARD_RENDER_REQUEST,
+    },
+    devices::DeviceNode, font_session::FontSession, message_control::MessageControl,
+    viewer_control::{chain_change, ViewerControl},
     DirectoryEntry, Qid, StandardDevices, Tree,
 };
 use crate::{
-    clipboard::{ClipboardOwner, WM_CHANGECBCHAIN, WM_DRAWCLIPBOARD},
+    clipboard::{ClipboardOwner, WM_CHANGECBCHAIN, WM_DESTROYCLIPBOARD, WM_DRAWCLIPBOARD, WM_RENDERFORMAT},
     dirent::DT_CHR,
-    session_calls::{SessionCalls, USER_CALL_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES, USER_SEND_RDEV},
+    session_calls::{
+        CallResult, SessionCalls, USER_CALL_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES, USER_SEND_RDEV,
+        USER_VIEWER_REMOVE_BYTES, USER_VIEWER_SEND_BYTES, USER_WINDOW_RELEASE, USER_WINDOW_RELEASE_BYTES,
+    },
     session_messages::{SessionMessage, SessionMessages, POSTED_USER_MESSAGE_BYTES, USER_EVENT_RDEV, USER_MESSAGE_BYTES},
     session_windows::SessionWindows,
     stat::{Stat, S_IFCHR},
@@ -99,8 +106,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self.events.reset_process(process);
         self.calls.reset_process(process);
         self.discard_viewers(|viewer| viewer.process == process);
-        if let Some(clipboard) = self.clipboard.as_mut() {
-            clipboard.reset_process(process);
+        if self.clipboard.as_mut().is_some_and(|clipboard| clipboard.reset_process(process)) {
+            self.enqueue_clipboard_draw(0);
         }
     }
 
@@ -121,6 +128,66 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     fn check_registration(&self, process: u32, registration: u32) -> Result<(), u32> {
         if self.windows.owns(process, registration) { Ok(()) } else { Err(EBADF) }
+    }
+
+    fn enqueue_clipboard_draw(&mut self, owner: u32) {
+        if let (Some(viewer), Ok(time)) = (self.viewers.chain.head(), (self.message_clock)()) {
+            self.events.draw_clipboard(viewer, owner, time);
+        }
+    }
+
+    fn release_window(&mut self, process: u32, window: u32) -> Result<bool, u32> {
+        if !self.windows.remove(process, window)? {
+            return Ok(false);
+        }
+        self.events.remove_window(window);
+        self.calls.remove_window(window);
+        self.discard_viewers(|viewer| viewer.window == window);
+        if self.windows.first_published(process).is_none() {
+            self.events.reset_process(process);
+        }
+        Ok(self.clipboard.as_mut().is_some_and(|clipboard| clipboard.window_destroyed(window)))
+    }
+
+    fn empty_clipboard(
+        &mut self, slot: u8, process: u32, offset: u64, request: [u8; CLIPBOARD_EMPTY_BYTES],
+    ) -> Result<usize, u32> {
+        let [a, b, c, d, operation] = request;
+        let lease = u32::from_le_bytes([a, b, c, d]);
+        let clipboard = self.clipboard.as_mut().ok_or(ENOENT)?;
+        match operation {
+            CLIPBOARD_EMPTY_START if offset == 0 => {
+                clipboard.begin_empty(process, lease, slot, |owner| {
+                    let message = owner.map(|owner| SessionMessage {
+                        process: owner.process, window: owner.window, id: WM_DESTROYCLIPBOARD, wparam: 0, lparam: 0,
+                    });
+                    self.calls.notify(slot, message, 0)
+                })?;
+            }
+            CLIPBOARD_EMPTY_FINISH => {
+                let result = self.calls.result_size(slot);
+                if result == 0 || offset != (CLIPBOARD_EMPTY_BYTES + result) as u64 {
+                    return Err(EINVAL);
+                }
+                clipboard.finish_empty(process, lease, slot)?;
+            }
+            _ => return Err(EINVAL),
+        }
+        Ok(request.len())
+    }
+
+    fn change_clipboard_chain(&mut self, slot: u8, process: u32, window: u32, next: u32) -> Result<(), u32> {
+        if self.clipboard.is_none() || !self.windows.owns(process, window) {
+            return Err(ENOENT);
+        }
+        let viewer = ClipboardOwner { process, window };
+        let removed = self.viewers.chain.remove(viewer, next, |removed, head| {
+            self.calls.notify(slot, head.map(|head| chain_change(head, window, next)), i32::from(removed))
+        })?;
+        if removed {
+            self.events.cancel_viewer_notifications(window);
+        }
+        Ok(())
     }
 
     fn call_target(&self, process: u32, bytes: &[u8]) -> Result<SessionMessage, u32> {
@@ -158,7 +225,8 @@ pub enum GraphicsNode {
     Printer,
     MessageControl,
     MessageOpen(u8),
-    Clipboard,
+    Clipboard(bool),
+    ClipboardStream { slot: u8, native: bool },
     ClipboardInfo,
     ClipboardViewer,
     ClipboardViewerEdit(u8),
@@ -192,7 +260,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             b"gdifontctl" if self.fonts.is_some() => Ok(GraphicsNode::FontControl),
             b"lpt1" if self.parallel.is_some() => Ok(GraphicsNode::Printer),
             b"usermsg" if self.messages.is_some() => Ok(GraphicsNode::MessageControl),
-            b"userclipboard" if self.clipboard.is_some() => Ok(GraphicsNode::Clipboard),
+            b"userclipboard" if self.clipboard.is_some() => Ok(GraphicsNode::Clipboard(false)),
+            b"userclipopen" if self.clipboard.is_some() => Ok(GraphicsNode::Clipboard(true)),
             b"userclipinfo" if self.clipboard.is_some() => Ok(GraphicsNode::ClipboardInfo),
             b"userclipview" if self.clipboard.is_some() => Ok(GraphicsNode::ClipboardViewer),
             b"userwindow" => Ok(GraphicsNode::WindowIdentity),
@@ -211,7 +280,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::FontControl => 5,
             GraphicsNode::Printer => 6,
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => 7,
-            GraphicsNode::Clipboard => 8,
+            GraphicsNode::Clipboard(false) | GraphicsNode::ClipboardStream { native: false, .. } => 8,
+            GraphicsNode::Clipboard(true) | GraphicsNode::ClipboardStream { native: true, .. } => 14,
             GraphicsNode::ClipboardInfo => 9,
             GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => 10,
             GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost => 11,
@@ -232,7 +302,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::FontCatalog => S_IFCHR | 0o444,
             GraphicsNode::FontControl | GraphicsNode::Printer => S_IFCHR | 0o222,
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => S_IFCHR | 0o666,
-            GraphicsNode::Clipboard => S_IFCHR | 0o666,
+            GraphicsNode::Clipboard(_) | GraphicsNode::ClipboardStream { .. } => S_IFCHR | 0o666,
             GraphicsNode::ClipboardInfo => S_IFCHR | 0o444,
             GraphicsNode::ClipboardViewer | GraphicsNode::ClipboardViewerEdit(_) => S_IFCHR | 0o666,
             GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => S_IFCHR | 0o666,
@@ -262,7 +332,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::SentCall(slot) => {
                 let (process, registration) = self.calls.sender(slot)?;
                 self.check_registration(process, registration)?;
-                if self.calls.result(slot).is_ok() { USER_RESULT_BYTES as i64 } else { 0 }
+                self.calls.result_size(slot) as i64
             }
             _ => stat.st_size,
         };
@@ -297,7 +367,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             }
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => Err(EACCES),
             GraphicsNode::ClipboardInfo if flags == O_RDONLY => Ok(()),
-            GraphicsNode::Clipboard | GraphicsNode::ClipboardInfo => Err(EACCES),
+            GraphicsNode::Clipboard(_) | GraphicsNode::ClipboardStream { .. } | GraphicsNode::ClipboardInfo => Err(EACCES),
             GraphicsNode::ClipboardViewer if flags == O_RDONLY => Ok(()),
             GraphicsNode::ClipboardViewer | GraphicsNode::ClipboardViewerEdit(_) => Err(EACCES),
             GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => Err(EACCES),
@@ -319,9 +389,12 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             let slot = self.messages.as_mut().ok_or(ENOENT)?.open()?;
             return Ok(GraphicsNode::MessageOpen(slot));
         }
-        if node == GraphicsNode::Clipboard && flags == O_RDWR {
-            self.clipboard.as_mut().ok_or(ENOENT)?.open(process)?;
-            return Ok(node);
+        if let GraphicsNode::Clipboard(native) = node {
+            if flags != O_RDWR {
+                return Err(EACCES);
+            }
+            let slot = self.clipboard.as_mut().ok_or(ENOENT)?.open(process, native)?;
+            return Ok(GraphicsNode::ClipboardStream { slot, native });
         }
         if node == GraphicsNode::ClipboardViewer && flags == O_RDWR {
             return self.viewers.open(process, &self.windows).map(GraphicsNode::ClipboardViewerEdit);
@@ -372,7 +445,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::MessageOpen(slot) => {
                 self.messages.as_ref().ok_or(ENOENT)?.read(slot, offset, output)
             }
-            GraphicsNode::Clipboard => self.clipboard.as_mut().ok_or(ENOENT)?.read(offset, output),
+            GraphicsNode::ClipboardStream { slot, .. } => self.clipboard.as_mut().ok_or(ENOENT)?.read(slot, offset, output),
             GraphicsNode::ClipboardInfo => self.clipboard.as_ref().ok_or(ENOENT)?.read_info(offset, output),
             GraphicsNode::ClipboardViewer => self.viewers.read_head(offset, output),
             GraphicsNode::ClipboardViewerEdit(index) => self.viewers.read(index, offset, output),
@@ -400,10 +473,15 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::SentCall(slot) => {
                 let (process, registration) = self.calls.sender(slot)?;
                 self.check_registration(process, registration)?;
-                let record = output.get_mut(..USER_RESULT_BYTES).ok_or(EINVAL)?;
-                let (errno, result) = self.calls.result(slot)?;
-                record[..4].copy_from_slice(&errno.to_le_bytes());
-                record[4..].copy_from_slice(&result.to_le_bytes());
+                let record = output.get_mut(..self.calls.result_size(slot)).ok_or(EINVAL)?;
+                match self.calls.result(slot)? {
+                    CallResult::Returned(errno, result) => {
+                        debug_assert_eq!(record.len(), USER_RESULT_BYTES);
+                        record[..4].copy_from_slice(&errno.to_le_bytes());
+                        record[4..].copy_from_slice(&result.to_le_bytes());
+                    }
+                    CallResult::Local(message) => record.copy_from_slice(&message.to_bytes()),
+                }
                 Ok(record.len())
             }
             _ => Err(EBADF),
@@ -411,9 +489,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     }
 
     fn write(&mut self, node: Self::Node, offset: u64, bytes: &[u8]) -> Result<usize, u32> {
-        if node == GraphicsNode::Clipboard {
+        if let GraphicsNode::ClipboardStream { slot, .. } = node {
             let windows = &self.windows;
-            return self.clipboard.as_mut().ok_or(ENOENT)?.write(offset, bytes, |process, id| windows.owns(process, id));
+            return self.clipboard.as_mut().ok_or(ENOENT)?.write(slot, offset, bytes, |process, id| windows.owns(process, id));
         }
         if let GraphicsNode::ClipboardViewerEdit(index) = node {
             let owner = self.clipboard.as_ref().ok_or(ENOENT)?.owner_window();
@@ -424,16 +502,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 return Err(EINVAL);
             }
             let window = u32::from_le_bytes(bytes.try_into().map_err(|_| EINVAL)?);
-            if self.windows.remove(process, window)? {
-                self.events.remove_window(window);
-                self.calls.remove_window(window);
-                self.discard_viewers(|viewer| viewer.window == window);
-                if self.windows.first_published(process).is_none() {
-                    self.events.reset_process(process);
-                }
-                if let Some(clipboard) = self.clipboard.as_mut() {
-                    clipboard.window_destroyed(window);
-                }
+            if self.release_window(process, window)? {
+                self.enqueue_clipboard_draw(0);
             }
             return Ok(bytes.len());
         }
@@ -457,11 +527,53 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         if let GraphicsNode::SentCall(slot) = node {
             let (process, registration) = self.calls.sender(slot)?;
             self.check_registration(process, registration)?;
+            if let Ok(request) = <[u8; CLIPBOARD_EMPTY_BYTES]>::try_from(bytes) {
+                return self.empty_clipboard(slot, process, offset, request);
+            }
             if offset != 0 {
                 return Err(EINVAL);
             }
-            let message = self.call_target(process, bytes)?;
-            self.calls.initiate(slot, message)?;
+            if bytes.len() == USER_WINDOW_RELEASE_BYTES {
+                let window = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let retained = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                if bytes[8..] != USER_WINDOW_RELEASE.to_le_bytes() || window == retained {
+                    return Err(EINVAL);
+                }
+                self.check_registration(process, retained)?;
+                self.calls.begin_window_release(slot, retained)?;
+                if self.release_window(process, window)? {
+                    if let Some(viewer) = self.viewers.chain.head() {
+                        self.calls.notify_window_released(slot, SessionMessage {
+                            process: viewer.process, window: viewer.window, id: WM_DRAWCLIPBOARD, wparam: 0, lparam: 0,
+                        });
+                    }
+                }
+            } else if bytes.len() == CLIPBOARD_RENDER_BYTES && bytes[8] == CLIPBOARD_RENDER_REQUEST {
+                let lease = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let format = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                let clipboard = self.clipboard.as_mut().ok_or(ENOENT)?;
+                clipboard.begin_render(process, lease, slot, format, |owner| {
+                    let message = owner.map(|owner| SessionMessage {
+                        process: owner.process, window: owner.window, id: WM_RENDERFORMAT, wparam: format, lparam: 0,
+                    });
+                    self.calls.notify(slot, message, 0)
+                })?;
+            } else if let Ok(lease) = <[u8; 4]>::try_from(bytes) {
+                let lease = u32::from_le_bytes(lease);
+                self.clipboard.as_ref().ok_or(ENOENT)?.check_lease(process, lease)?;
+                self.calls.arm_clipboard_close(slot, lease)?;
+            } else if bytes.len() == USER_VIEWER_REMOVE_BYTES {
+                let window = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let next = u32::from_le_bytes(bytes[4..].try_into().unwrap());
+                self.change_clipboard_chain(slot, process, window, next)?;
+            } else {
+                let message = self.call_target(process, bytes)?;
+                if bytes.len() == USER_VIEWER_SEND_BYTES {
+                    self.calls.notify(slot, Some(message), 0)?;
+                } else {
+                    self.calls.initiate(slot, message)?;
+                }
+            }
             return Ok(bytes.len());
         }
         if let GraphicsNode::SentReply { process, registration } = node {
@@ -546,16 +658,28 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::FontControl => self.fonts.as_mut().unwrap().close_writer(),
             GraphicsNode::Printer => self.parallel.as_mut().unwrap().open = false,
             GraphicsNode::MessageOpen(slot) => self.messages.as_mut().unwrap().close(slot),
-            GraphicsNode::Clipboard => {
+            GraphicsNode::ClipboardStream { slot, .. } => {
                 let clipboard = self.clipboard.as_mut().unwrap();
-                if clipboard.close() {
-                    if let (Some(viewer), Ok(time)) = (self.viewers.chain.head(), (self.message_clock)()) {
-                        self.events.draw_clipboard(viewer, clipboard.owner_window(), time);
-                    }
+                let Some((lease, dirty, empty_call)) = clipboard.close(slot) else { return };
+                if let Some(slot) = empty_call {
+                    self.calls.cancel(slot);
+                }
+                let viewer = self.viewers.chain.head().filter(|_| dirty);
+                let owner = clipboard.owner_window();
+                let message = viewer.map(|viewer| SessionMessage {
+                    process: viewer.process, window: viewer.window, id: WM_DRAWCLIPBOARD, wparam: owner, lparam: 0,
+                });
+                if !self.calls.clipboard_closed(lease, message) && dirty {
+                    self.enqueue_clipboard_draw(owner);
                 }
             }
             GraphicsNode::ClipboardViewerEdit(index) => self.viewers.close(index),
-            GraphicsNode::SentCall(slot) => self.calls.close(slot),
+            GraphicsNode::SentCall(slot) => {
+                if let Some(clipboard) = self.clipboard.as_mut() {
+                    clipboard.cancel_call(slot);
+                }
+                self.calls.close(slot);
+            }
             GraphicsNode::WindowRead(id) => self.windows.cancel_reservation(id),
             _ => (),
         }
@@ -570,7 +694,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         if node != GraphicsNode::Standard(DeviceNode::Root) {
             return Err(ENOTDIR);
         }
-        let entries: [Option<(GraphicsNode, &[u8])>; 12] = [
+        let entries: [Option<(GraphicsNode, &[u8])>; 13] = [
             Some((GraphicsNode::Hgc, b"hgc")),
             Some((GraphicsNode::Control, b"hgcctl")),
             self.fonts
@@ -587,7 +711,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 .map(|_| (GraphicsNode::MessageControl, b"usermsg".as_slice())),
             self.clipboard
                 .as_ref()
-                .map(|_| (GraphicsNode::Clipboard, b"userclipboard".as_slice())),
+                .map(|_| (GraphicsNode::Clipboard(false), b"userclipboard".as_slice())),
+            self.clipboard
+                .as_ref()
+                .map(|_| (GraphicsNode::Clipboard(true), b"userclipopen".as_slice())),
             self.clipboard
                 .as_ref()
                 .map(|_| (GraphicsNode::ClipboardInfo, b"userclipinfo".as_slice())),
@@ -667,6 +794,64 @@ mod tests {
             Walk::Complete { fid, .. } => fid,
             other => panic!("unexpected walk result {other:?}"),
         }
+    }
+
+    #[test]
+    fn window_release_reanchors_the_call_before_removing_the_owner() {
+        use crate::ninep::ClipboardCommand;
+
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut bytes = [0; 8];
+        let mut staging = [0; 8];
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19)).with_clipboard(&mut bytes, &mut staging);
+        let owner = export.windows.reserve(10).unwrap();
+        let viewer = export.windows.reserve(10).unwrap();
+        let foreign = export.windows.reserve(20).unwrap();
+        for id in [owner, viewer, foreign] {
+            export.windows.publish(id).unwrap();
+        }
+        let fd = export.open_io(GraphicsNode::Clipboard(false), O_RDWR, 10).unwrap();
+        let [a, b, c, d] = owner.to_le_bytes();
+        assert_eq!(export.write(fd, 0, &[ClipboardCommand::Open as u8, a, b, c, d]), Ok(5));
+        assert_eq!(export.write(fd, 5, &[ClipboardCommand::Empty as u8]), Ok(1));
+        assert_eq!(export.write(fd, 6, &[ClipboardCommand::Defer as u8, 2, 0, 0, 0]), Ok(5));
+        export.close(fd);
+        export.viewers.chain.add(ClipboardOwner { process: 10, window: viewer }, || Ok(())).unwrap();
+
+        let call = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+        let mut request = [0; USER_WINDOW_RELEASE_BYTES];
+        request[..4].copy_from_slice(&owner.to_le_bytes());
+        request[8..].copy_from_slice(&USER_WINDOW_RELEASE.to_le_bytes());
+        request[4..8].copy_from_slice(&foreign.to_le_bytes());
+        assert_eq!(export.write(call, 0, &request), Err(EBADF));
+        assert!(export.windows.owns(10, owner));
+        request[4..8].copy_from_slice(&viewer.to_le_bytes());
+        assert_eq!(export.write(call, 0, &request), Ok(request.len()));
+        assert!(!export.windows.owns(10, owner));
+        let mut reply = [0; USER_MESSAGE_BYTES];
+        assert_eq!(export.read(call, request.len() as u64, &mut reply), Ok(reply.len()));
+        assert_eq!(SessionMessage::from_bytes(reply), SessionMessage {
+            process: 10, window: viewer, id: WM_DRAWCLIPBOARD, wparam: 0, lparam: 0,
+        });
+        export.close(call);
+
+        let call = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+        assert_eq!(export.write(call, 0, &request), Ok(request.len()));
+        let mut reply = [0xff; USER_RESULT_BYTES];
+        assert_eq!(export.read(call, request.len() as u64, &mut reply), Ok(reply.len()));
+        assert_eq!(reply, [0; USER_RESULT_BYTES]);
+        export.close(call);
+
+        let call = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+        request[..4].copy_from_slice(&foreign.to_le_bytes());
+        assert_eq!(export.write(call, 0, &request), Err(EPERM));
+        assert!(export.windows.owns(20, foreign));
     }
 
     #[test]

@@ -127,7 +127,8 @@ pub struct SessionWindow {
 #[derive(Clone, Copy)]
 pub struct WindowSession {
     pub acquire: fn(Option<SessionWindow>) -> Result<SessionWindow, Error>,
-    pub release: fn(SessionWindow) -> Result<(), Error>,
+    pub prepare_release: fn(&mut User, WindowHandle, SessionWindow) -> Result<(), Error>,
+    pub release: fn(Option<&mut User>, SessionWindow) -> Result<(), Error>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,6 +221,7 @@ struct Window {
     paint_session: Option<paint::ActivePaint>,
     visible: bool,
     enabled: bool,
+    preparing_destroy: bool,
     destroying: bool,
     extra: windows::ExtraBytes,
     menu: Option<MenuHandle>,
@@ -289,7 +291,7 @@ impl Drop for User {
     fn drop(&mut self) {
         if let Some(session) = self.window_session {
             for identity in self.windows.iter().flatten().filter_map(|window| window.session_window) {
-                let _ = (session.release)(identity);
+                let _ = (session.release)(None, identity);
             }
         }
     }
@@ -318,6 +320,7 @@ impl User {
             paint_session: None,
             visible: true,
             enabled: true,
+            preparing_destroy: false,
             destroying: false,
             extra: windows::ExtraBytes::DEFAULT_WINDOW,
             menu: None,

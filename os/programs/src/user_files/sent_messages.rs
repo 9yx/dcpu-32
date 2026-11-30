@@ -1,8 +1,12 @@
 use dcpu32_user::{
     close, getpid, open, read, write,
-    ninep::{SessionMessage, USER_CALL_BYTES, USER_MESSAGE_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES, USER_SEND_PATH, USER_VIEWER_SEND_BYTES},
+    ninep::{
+        SessionMessage, CLIPBOARD_EMPTY_FINISH, CLIPBOARD_EMPTY_START, USER_CALL_BYTES, USER_MESSAGE_BYTES,
+        USER_REPLY_BYTES, USER_RESULT_BYTES, USER_SEND_PATH, USER_VIEWER_SEND_BYTES,
+        USER_WINDOW_RELEASE, USER_WINDOW_RELEASE_BYTES,
+    },
     poll::{poll, PollFd, POLLIN},
-    EAGAIN, EINVAL, EIO, ENOENT, EPERM, O_CLOEXEC, O_RDONLY, O_RDWR, O_WRONLY,
+    EAGAIN, EINVAL, EIO, ENOENT, EPERM, ESRCH, O_CLOEXEC, O_RDONLY, O_RDWR, O_WRONLY,
 };
 use dcpu32_win_user::{Error, Message, SessionWindow, User, WindowHandle, WM_CHANGECBCHAIN, WM_DRAWCLIPBOARD};
 
@@ -65,18 +69,82 @@ pub fn forward_clipboard_message(user: &mut User, message: Message, next: Sessio
     call_session(user, &bytes)
 }
 
-fn call_session(user: &mut User, request: &[u8]) -> Result<i32, Error> {
+pub(super) fn call_session(user: &mut User, request: &[u8]) -> Result<i32, Error> {
     let incoming = SentMessageSource::open(user)?;
     let call = SendFile::open(O_RDWR)?;
     call.write(request)?;
+    wait_for_call(user, &incoming, &call)
+}
+
+pub(super) fn release_window_session(user: &mut User, window: u32) -> Result<(), Error> {
+    let desktop = user.session_window(WindowHandle::DESKTOP)?;
+    let call = SendFile::open(O_RDWR)?;
+    let mut request = [0; USER_WINDOW_RELEASE_BYTES];
+    request[..4].copy_from_slice(&window.to_le_bytes());
+    request[4..8].copy_from_slice(&desktop.id.to_le_bytes());
+    request[8..].copy_from_slice(&USER_WINDOW_RELEASE.to_le_bytes());
+    call.write(&request)?;
+    // The release is committed. A failed observer must not leave the local window half-destroyed.
+    if let Ok(incoming) = SentMessageSource::open(user) {
+        let _ = wait_for_call(user, &incoming, &call);
+    }
+    Ok(())
+}
+
+pub(super) fn close_clipboard_session(
+    user: &mut User, lease: u32, close: impl FnOnce() -> Result<(), u32>,
+) -> Result<(), Error> {
+    let incoming = SentMessageSource::open(user)?;
+    let call = SendFile::open(O_RDWR)?;
+    match call.write(&lease.to_le_bytes()) {
+        // An inherited descriptor keeps POSIX close semantics for the other process.
+        Err(Error::WindowSession(EPERM)) => return close().map_err(Error::WindowSession),
+        result => result?,
+    }
+    close().map_err(Error::WindowSession)?;
+    wait_for_clipboard_notification(user, &incoming, &call)
+}
+
+pub(super) fn empty_clipboard_session(user: &mut User, lease: u32) -> Result<(), Error> {
+    let incoming = SentMessageSource::open(user)?;
+    let call = SendFile::open(O_RDWR)?;
+    let [a, b, c, d] = lease.to_le_bytes();
+    call.write(&[a, b, c, d, CLIPBOARD_EMPTY_START])?;
+    wait_for_clipboard_notification(user, &incoming, &call)?;
+    call.write(&[a, b, c, d, CLIPBOARD_EMPTY_FINISH])
+}
+
+fn wait_for_clipboard_notification(user: &mut User, incoming: &SentMessageSource, call: &SendFile) -> Result<(), Error> {
+    match wait_for_call(user, incoming, call) {
+        Ok(_) | Err(Error::InvalidWindow | Error::WindowSession(ENOENT | ESRCH)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn wait_for_call(user: &mut User, incoming: &SentMessageSource, call: &SendFile) -> Result<i32, Error> {
     let mut fds = [PollFd::new(call.0, POLLIN), PollFd::new(incoming.fd(), POLLIN)];
     loop {
         poll(&mut fds, -1).map_err(Error::WindowSession)?;
         if fds[0].revents & POLLIN != 0 {
-            let reply = call.read::<USER_RESULT_BYTES>()?;
-            let errno = u32::from_le_bytes(reply[..4].try_into().unwrap());
-            let result = i32::from_le_bytes(reply[4..].try_into().unwrap());
-            return if errno == 0 { Ok(result) } else { Err(Error::WindowSession(errno)) };
+            let mut reply = [0; USER_MESSAGE_BYTES];
+            match read(call.0, &mut reply) {
+                Ok(USER_RESULT_BYTES) => {
+                    let errno = u32::from_le_bytes(reply[..4].try_into().unwrap());
+                    let result = i32::from_le_bytes(reply[4..USER_RESULT_BYTES].try_into().unwrap());
+                    return if errno == 0 { Ok(result) } else { Err(Error::WindowSession(errno)) };
+                }
+                Ok(USER_MESSAGE_BYTES) => {
+                    let message = SessionMessage::from_bytes(reply);
+                    if message.process != incoming.process {
+                        return Err(Error::WindowSession(EIO));
+                    }
+                    let target = SessionWindow { process: message.process, id: message.window };
+                    return user.send_message(user.session_handle(target)?, message.id, message.wparam, message.lparam);
+                }
+                Err(EAGAIN) => continue,
+                Ok(_) => return Err(Error::WindowSession(EIO)),
+                Err(errno) => return Err(Error::WindowSession(errno)),
+            }
         }
         if fds[1].revents & POLLIN != 0 {
             incoming.dispatch(user)?;

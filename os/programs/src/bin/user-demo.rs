@@ -75,6 +75,13 @@ static mut GDI: Gdi<'static> = Gdi::new();
 static mut PIXELS: [u32; WIDTH * HEIGHT] = [0; WIDTH * HEIGHT];
 static mut FRAME: [u8; HGC_FRAME_BYTES] = [0; HGC_FRAME_BYTES];
 static mut RESOURCE_BITMAP: [u8; 4] = [0; 4];
+const CLIPBOARD_BITMAP_BITS: [u8; 12] = [0x81, 0x40, 0x80, 0, 0x42, 0x20, 0, 0, 0x24, 0x10, 0x80, 0];
+const CLIPBOARD_RENDERED_BITS: [u8; 12] = [0x11, 0x22, 0x80, 0, 0x33, 0x44, 0, 0, 0x55, 0x66, 0x80, 0];
+static mut CLIPBOARD_BITMAP_SOURCE: [u8; 12] = CLIPBOARD_BITMAP_BITS;
+static mut CLIPBOARD_BITMAP_RENDER: [u8; 12] = CLIPBOARD_RENDERED_BITS;
+static mut CLIPBOARD_BITMAP_RECEIVED: [u8; 64] = [0; 64];
+static mut CLIPBOARD_BITMAP_RECEIVED_LATE: [u8; 64] = [0; 64];
+static mut CLIPBOARD_RENDER_GDI: Gdi<'static> = Gdi::new();
 
 dcpu32_programs::entry!(run);
 
@@ -85,6 +92,8 @@ fn run(_: &Startup<'_>) -> i32 {
     let user = unsafe { &mut *core::ptr::addr_of_mut!(WINDOWS) };
     verify_clipboard_data(user);
     let gdi = unsafe { &mut *core::ptr::addr_of_mut!(GDI) };
+    verify_clipboard_bitmap(user, gdi);
+    verify_clipboard_rendering(user);
     let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PIXELS) };
     let frame = unsafe { &mut *core::ptr::addr_of_mut!(FRAME) };
     let mut resource_bitmap = Some(unsafe { &mut *core::ptr::addr_of_mut!(RESOURCE_BITMAP) });
@@ -444,24 +453,84 @@ fn verify_registered_messages() {
 #[inline(never)]
 fn verify_clipboard_data(user: &mut User) {
     use dcpu32_programs::user_files::{count_clipboard_formats, get_clipboard_owner, open_clipboard};
-    use dcpu32_user::{getpid, ninep::{ClipboardOwner, CLIPBOARD_PATH}, write, EBUSY, ENOENT, O_RDWR};
+    use dcpu32_user::{
+        getpid, ninep::{ClipboardCommand, ClipboardOwner, CLIPBOARD_EMPTY_FINISH, CLIPBOARD_EMPTY_START, CLIPBOARD_PATH, USER_SEND_PATH},
+        write, EBUSY, ENOENT, O_RDWR,
+    };
+    use dcpu32_win_user::WM_DESTROYCLIPBOARD;
 
     static PAYLOAD: [u8; 6001] = [0xa7; 6001];
     let format = dcpu32_programs::user_files::register_clipboard_format(b"dcpu32 clipboard demo").unwrap();
-    let identity = user.session_window(WindowHandle::DESKTOP).unwrap();
+    let class = user.register_class(b"ClipboardOwnerProbe", Class { procedure: |user, message| {
+        if message.id == WM_DESTROYCLIPBOARD {
+            let window = message.window.unwrap();
+            let identity = user.session_window(window).unwrap();
+            assert_eq!(get_clipboard_owner(), Ok(Some(ClipboardOwner { process: identity.process, window: identity.id })));
+            assert_eq!(count_clipboard_formats(), Ok(2));
+            assert!(matches!(open_clipboard(None), Err(EBUSY)));
+            assert_eq!((message.wparam, message.lparam), (0, 0));
+            let delivered = user.window_data(window).unwrap();
+            user.set_window_data(window, delivered + 1).unwrap();
+            return 0;
+        }
+        user.def_window_proc(message)
+    } }).unwrap();
+    let window = user.create_window(WindowSpec {
+        class, parent: None, rect: Rect::new(0, 0, 8, 8), title: b"", visible: false,
+    }).unwrap();
+    let identity = user.session_window(window).unwrap();
     let owner = ClipboardOwner { process: getpid().unwrap(), window: identity.id };
     let fd = open(CLIPBOARD_PATH, O_RDWR).unwrap();
     assert_eq!(write(fd, &[1, 99, 0, 0, 0, 1, 0, 0, 0]), Err(EINVAL));
     close(fd).unwrap();
-    let mut writer = open_clipboard(Some((user, WindowHandle::DESKTOP))).unwrap();
+    let mut writer = open_clipboard(Some((user, window))).unwrap();
     assert_eq!(get_clipboard_owner(), Ok(None));
-    writer.empty_clipboard().unwrap();
+    writer.empty_clipboard(user).unwrap();
     assert_eq!(get_clipboard_owner(), Ok(Some(owner)));
     writer.set_clipboard_data(1, b"Text\r\n\0").unwrap();
     writer.set_clipboard_data(format, &PAYLOAD).unwrap();
     assert!(matches!(open_clipboard(None), Err(EBUSY)));
     assert_eq!(count_clipboard_formats(), Ok(2));
-    writer.close_clipboard().unwrap();
+    let mut alias = open_clipboard(Some((user, window))).unwrap();
+    assert_eq!(alias.enum_clipboard_formats(0), Ok(1));
+    assert_eq!(writer.enum_clipboard_formats(1), Ok(format));
+    alias.close_clipboard(user).unwrap();
+    assert_eq!(writer.enum_clipboard_formats(0), Err(dcpu32_user::EBADF));
+    let mut reopened = open_clipboard(Some((user, window))).unwrap();
+    assert_eq!(writer.close_clipboard(user), Err(dcpu32_user::EBADF));
+    assert_eq!(reopened.enum_clipboard_formats(0), Ok(1));
+    let mut writer = reopened;
+    writer.empty_clipboard(user).unwrap();
+    assert_eq!(user.window_data(window), Ok(1));
+    assert_eq!(count_clipboard_formats(), Ok(0));
+    writer.set_clipboard_data(1, b"Text\r\n\0").unwrap();
+    writer.set_clipboard_data(format, &PAYLOAD).unwrap();
+    writer.close_clipboard(user).unwrap();
+
+    for close_clipboard_first in [false, true] {
+        let fd = open(CLIPBOARD_PATH, O_RDWR).unwrap();
+        assert_eq!(write(fd, &[ClipboardCommand::OpenNative as u8, 0, 0, 0, 0]), Ok(5));
+        let mut lease = [0; 4];
+        assert_eq!(read(fd, &mut lease), Ok(4));
+        let [a, b, c, d] = lease;
+        let call = open(USER_SEND_PATH, O_RDWR).unwrap();
+        assert_eq!(write(call, &[a, b, c, d, CLIPBOARD_EMPTY_START]), Ok(5));
+        assert_eq!(write(fd, &[ClipboardCommand::Empty as u8]), Err(EBUSY));
+        assert_eq!(write(call, &[a, b, c, d, CLIPBOARD_EMPTY_FINISH]), Err(EINVAL));
+        if close_clipboard_first {
+            close(fd).unwrap();
+            let mut result = [0; 8];
+            assert_eq!(read(call, &mut result), Ok(8));
+            assert_eq!(result[..4], dcpu32_user::EBADF.to_le_bytes());
+            close(call).unwrap();
+        } else {
+            close(call).unwrap();
+            close(fd).unwrap();
+        }
+        assert_eq!(user.window_data(window), Ok(1));
+        assert_eq!(get_clipboard_owner(), Ok(Some(owner)));
+        assert_eq!(count_clipboard_formats(), Ok(2));
+    }
 
     let child = fork().unwrap();
     if child == 0 {
@@ -477,29 +546,283 @@ fn verify_clipboard_data(user: &mut User) {
         assert_eq!(reader.enum_clipboard_formats(1), Ok(format));
         assert_eq!(reader.enum_clipboard_formats(format), Ok(0));
         let mut data = [0; 6001];
-        assert_eq!(reader.get_clipboard_data(format, &mut data[..1]), Ok(PAYLOAD.len()));
+        assert_eq!(reader.get_clipboard_data(user, format, &mut data[..1]), Ok(PAYLOAD.len()));
         assert_eq!(data[0], 0);
-        assert_eq!(reader.get_clipboard_data(format, &mut data), Ok(PAYLOAD.len()));
+        assert_eq!(reader.get_clipboard_data(user, format, &mut data), Ok(PAYLOAD.len()));
         assert!(data == PAYLOAD);
-        reader.empty_clipboard().unwrap();
+        reader.empty_clipboard(user).unwrap();
         let child_owner = ClipboardOwner { process: getpid().unwrap(), window: child_window.id };
         assert_eq!(get_clipboard_owner(), Ok(Some(child_owner)));
+        assert_eq!(count_clipboard_formats(), Ok(0));
         reader.set_clipboard_data(format, b"retained").unwrap();
         dcpu32_user::exit(0);
     }
+    let incoming = SentMessageSource::open(user).unwrap();
+    assert_eq!(poll(&mut [PollFd::new(incoming.fd(), POLLIN)], -1), Ok(1));
+    assert!(incoming.dispatch(user).unwrap());
+    assert_eq!(user.window_data(window), Ok(2));
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    user.destroy_window(window).unwrap();
     assert_eq!(get_clipboard_owner(), Ok(None));
     assert_eq!(count_clipboard_formats(), Ok(1));
     let mut writer = open_clipboard(None).unwrap();
     let mut retained = [0; 8];
-    assert_eq!(writer.get_clipboard_data(format, &mut retained), Ok(retained.len()));
+    assert_eq!(writer.get_clipboard_data(user, format, &mut retained), Ok(retained.len()));
     assert_eq!(&retained, b"retained");
-    writer.empty_clipboard().unwrap();
+    writer.empty_clipboard(user).unwrap();
     assert_eq!(get_clipboard_owner(), Ok(None));
     assert_eq!(count_clipboard_formats(), Ok(0));
-    assert_eq!(writer.get_clipboard_data(format, &mut []), Err(ENOENT));
-    writer.close_clipboard().unwrap();
+    assert_eq!(writer.get_clipboard_data(user, format, &mut []), Err(ENOENT));
+    let alias = open_clipboard(None).unwrap();
+    alias.close_clipboard(user).unwrap();
+    assert_eq!(writer.close_clipboard(user), Err(dcpu32_user::EBADF));
     write_all(1, b"USER clipboard data verified\n").unwrap();
+}
+
+#[inline(never)]
+fn verify_clipboard_bitmap(user: &mut User, gdi: &mut Gdi<'static>) {
+    use dcpu32_programs::user_files::{open_clipboard, set_rendered_clipboard_bitmap, CF_BITMAP};
+    use dcpu32_user::{pipe, EBADF, EBUSY, ENOSPC};
+    use dcpu32_win_user::WM_RENDERFORMAT;
+
+    let class = user.register_class(b"ClipboardBitmapProbe", Class { procedure: |user, message| {
+        if message.id != WM_RENDERFORMAT {
+            return user.def_window_proc(message);
+        }
+        assert_eq!(message.wparam, CF_BITMAP);
+        // This arena is used only by the single renderer procedure in this test.
+        let renderer = unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_RENDER_GDI) };
+        let source = unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_BITMAP_RENDER) };
+        let bitmap = renderer.create_packed_bitmap(17, 3, 1, 1, source).unwrap();
+        set_rendered_clipboard_bitmap(user, message, renderer, bitmap, &mut [0; 64]).unwrap();
+        assert_eq!(renderer.bitmap_dimensions(bitmap), Err(dcpu32_gdi::Error::InvalidHandle));
+        0
+    } }).unwrap();
+    let window = user.create_window(WindowSpec {
+        class, parent: None, rect: Rect::new(0, 0, 8, 8), title: b"", visible: false,
+    }).unwrap();
+    let source = unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_BITMAP_SOURCE) };
+    let bitmap = gdi.create_packed_bitmap(17, 3, 1, 1, source).unwrap();
+    let mut clipboard = open_clipboard(Some((user, window))).unwrap();
+    clipboard.empty_clipboard(user).unwrap();
+    let dc = gdi.create_compatible_dc().unwrap();
+    gdi.select_bitmap(dc, bitmap).unwrap();
+    let mut scratch = [0; 64];
+    assert_eq!(clipboard.set_clipboard_bitmap(gdi, bitmap, &mut scratch), Err(EBUSY));
+    gdi.select_default_bitmap(dc).unwrap();
+    gdi.delete_dc(dc).unwrap();
+    let alias = open_clipboard(Some((user, window))).unwrap();
+    alias.close_clipboard(user).unwrap();
+    assert_eq!(clipboard.set_clipboard_bitmap(gdi, bitmap, &mut scratch), Err(EBADF));
+    assert_eq!(gdi.bitmap_dimensions(bitmap), Ok((17, 3)));
+    drop(clipboard);
+    let mut clipboard = open_clipboard(Some((user, window))).unwrap();
+    clipboard.set_clipboard_bitmap(gdi, bitmap, &mut scratch).unwrap();
+    assert_eq!(gdi.bitmap_dimensions(bitmap), Err(dcpu32_gdi::Error::InvalidHandle));
+    clipboard.close_clipboard(user).unwrap();
+
+    let (report, announce) = pipe().unwrap();
+    let (receive, resume) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(report).unwrap();
+        close(resume).unwrap();
+        let mut clipboard = open_clipboard(None).unwrap();
+        assert_eq!(clipboard.enum_clipboard_formats(0), Ok(CF_BITMAP));
+        assert_eq!(clipboard.get_clipboard_bitmap(user, gdi, &mut []), Err(ENOSPC));
+        let storage = unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_BITMAP_RECEIVED) };
+        let eager = clipboard.get_clipboard_bitmap(user, gdi, storage).unwrap();
+        assert_ne!(eager, bitmap);
+        assert_eq!(gdi.bitmap_dimensions(eager), Ok((17, 3)));
+        clipboard.close_clipboard(user).unwrap();
+        write_all(announce, &[1]).unwrap();
+        assert_eq!(read(receive, &mut [0]), Ok(1));
+
+        let mut clipboard = open_clipboard(None).unwrap();
+        let storage = unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_BITMAP_RECEIVED_LATE) };
+        let rendered = clipboard.get_clipboard_bitmap(user, gdi, storage).unwrap();
+        assert_ne!(eager, rendered);
+        clipboard.close_clipboard(user).unwrap();
+        let mut bytes = [0; 12];
+        assert_eq!(gdi.get_bitmap_bits(eager, &mut bytes), Ok(12));
+        assert_eq!(bytes, CLIPBOARD_BITMAP_BITS);
+        assert_eq!(gdi.get_bitmap_bits(rendered, &mut bytes), Ok(12));
+        assert_eq!(bytes, CLIPBOARD_RENDERED_BITS);
+        gdi.delete_packed_bitmap(eager).unwrap();
+        gdi.delete_packed_bitmap(rendered).unwrap();
+        dcpu32_user::exit(0);
+    }
+    close(announce).unwrap();
+    close(receive).unwrap();
+    assert_eq!(read(report, &mut [0]), Ok(1));
+    close(report).unwrap();
+    let mut clipboard = open_clipboard(Some((user, window))).unwrap();
+    clipboard.defer_clipboard_data(CF_BITMAP).unwrap();
+    clipboard.close_clipboard(user).unwrap();
+    let incoming = SentMessageSource::open(user).unwrap();
+    write_all(resume, &[1]).unwrap();
+    close(resume).unwrap();
+    assert_eq!(poll(&mut [PollFd::new(incoming.fd(), POLLIN)], -1), Ok(1));
+    assert!(incoming.dispatch(user).unwrap());
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    let mut clipboard = open_clipboard(Some((user, window))).unwrap();
+    clipboard.set_clipboard_data(CF_BITMAP, &[0; 40]).unwrap();
+    let storage = unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_BITMAP_RECEIVED) };
+    assert_eq!(clipboard.get_clipboard_bitmap(user, gdi, storage), Err(EINVAL));
+    clipboard.close_clipboard(user).unwrap();
+    user.destroy_window(window).unwrap();
+    write_all(1, b"USER clipboard bitmap verified\n").unwrap();
+}
+
+#[inline(never)]
+fn verify_clipboard_rendering(user: &mut User) {
+    use dcpu32_programs::user_files::{
+        count_clipboard_formats, get_clipboard_owner, open_clipboard, send_window_message, set_clipboard_viewer,
+        set_rendered_clipboard_data,
+    };
+    use dcpu32_user::{getppid, ninep::{ClipboardCommand, ClipboardOwner, CLIPBOARD_NATIVE_PATH}, pipe, write, EBUSY, ENOENT, EPERM, O_RDWR};
+    use dcpu32_win_user::{Error, SessionWindow, WM_DRAWCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT};
+
+    static PAYLOAD: [u8; 6001] = [0x53; 6001];
+    const RELEASE_ACK: u32 = 0x479;
+    let class = user.register_class(b"ClipboardRenderProbe", Class { procedure: |user, message| {
+        if message.id == RELEASE_ACK {
+            user.set_window_data(message.window.unwrap(), 1).unwrap();
+            return 313;
+        }
+        if message.id == WM_DRAWCLIPBOARD && message.wparam == 0 {
+            assert_eq!(get_clipboard_owner(), Ok(None));
+            assert_eq!(count_clipboard_formats(), Ok(4));
+            let witness = SessionWindow {
+                process: getppid().unwrap() as u32, id: user.window_data(message.window.unwrap()).unwrap(),
+            };
+            assert_eq!(send_window_message(user, witness, RELEASE_ACK, 0, 0), Ok(313));
+            return 0;
+        }
+        if message.id == WM_RENDERALLFORMATS {
+            let window = message.window.unwrap();
+            assert_eq!((message.wparam, message.lparam), (0, 0));
+            assert_eq!(user.destroy_window(window), Err(Error::InvalidWindow));
+            let identity = user.session_window(window).unwrap();
+            let mut clipboard = open_clipboard(Some((user, window))).unwrap();
+            assert_eq!(get_clipboard_owner(), Ok(Some(ClipboardOwner { process: identity.process, window: identity.id })));
+            clipboard.set_clipboard_data(2, b"saved").unwrap();
+            clipboard.close_clipboard(user).unwrap();
+            return 0;
+        }
+        if message.id != WM_RENDERFORMAT {
+            return user.def_window_proc(message);
+        }
+        assert_eq!(message.lparam, 0);
+        assert!(matches!(open_clipboard(None), Err(EBUSY)));
+        let window = message.window.unwrap();
+        if message.wparam == 4 {
+            set_rendered_clipboard_data(user, message, &[]).unwrap();
+            return 0;
+        }
+        assert_eq!(message.wparam, 1);
+        let count = user.window_data(window).unwrap();
+        user.set_window_data(window, count + 1).unwrap();
+        if count == 0 {
+            let owner = user.session_window(window).unwrap();
+            let fd = open(CLIPBOARD_NATIVE_PATH, O_RDWR).unwrap();
+            let mut request = [0; 13];
+            request[0] = ClipboardCommand::Render as u8;
+            request[1..5].copy_from_slice(&owner.id.to_le_bytes());
+            request[5..9].copy_from_slice(&2u32.to_le_bytes());
+            request[9..].copy_from_slice(&2u32.to_le_bytes());
+            assert_eq!(write(fd, &request), Err(EPERM));
+            request[5..9].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(write(fd, &request), Ok(request.len()));
+            assert_eq!(write(fd, b"x"), Ok(1));
+            close(fd).unwrap();
+        } else {
+            set_rendered_clipboard_data(user, message, &PAYLOAD).unwrap();
+            assert_eq!(set_rendered_clipboard_data(user, message, b"overwrite"), Err(EBUSY));
+        }
+        0
+    } }).unwrap();
+    let window = user.create_window(WindowSpec {
+        class, parent: None, rect: Rect::new(0, 0, 8, 8), title: b"", visible: false,
+    }).unwrap();
+    let identity = user.session_window(window).unwrap();
+    let owner = Some(ClipboardOwner { process: identity.process, window: identity.id });
+    let mut clipboard = open_clipboard(Some((user, window))).unwrap();
+    clipboard.empty_clipboard(user).unwrap();
+    clipboard.defer_clipboard_data(1).unwrap();
+    clipboard.defer_clipboard_data(2).unwrap();
+    clipboard.set_clipboard_data(3, b"keep").unwrap();
+    clipboard.defer_clipboard_data(4).unwrap();
+    clipboard.defer_clipboard_data(5).unwrap();
+    assert_eq!(clipboard.get_clipboard_data(user, 4, &mut []), Ok(0));
+    clipboard.close_clipboard(user).unwrap();
+    assert_eq!(count_clipboard_formats(), Ok(5));
+
+    let witness = user.create_window(WindowSpec {
+        class, parent: None, rect: Rect::new(0, 0, 8, 8), title: b"", visible: false,
+    }).unwrap();
+    let witness_id = user.session_window(witness).unwrap().id;
+    let (report, announce) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(report).unwrap();
+        let mut reader = open_clipboard(None).unwrap();
+        assert_eq!(reader.defer_clipboard_data(5), Err(EPERM));
+        assert_eq!(reader.enum_clipboard_formats(0), Ok(1));
+        assert_eq!(reader.enum_clipboard_formats(1), Ok(2));
+        let mut bytes = [0; 6001];
+        assert_eq!(reader.get_clipboard_data(user, 1, &mut bytes), Err(ENOENT));
+        assert_eq!(reader.get_clipboard_data(user, 1, &mut bytes[..1]), Ok(PAYLOAD.len()));
+        assert_eq!(bytes[0], 0);
+        assert_eq!(reader.get_clipboard_data(user, 1, &mut bytes), Ok(PAYLOAD.len()));
+        assert!(bytes == PAYLOAD);
+        assert_eq!(reader.get_clipboard_data(user, 3, &mut bytes), Ok(4));
+        assert_eq!(&bytes[..4], b"keep");
+        assert_eq!(get_clipboard_owner(), Ok(owner));
+        reader.close_clipboard(user).unwrap();
+        let viewer = user.create_window(WindowSpec {
+            class, parent: None, rect: Rect::new(0, 0, 8, 8), title: b"", visible: false,
+        }).unwrap();
+        user.set_window_data(viewer, witness_id).unwrap();
+        assert_eq!(set_clipboard_viewer(user, viewer), Ok(None));
+        let incoming = SentMessageSource::open(user).unwrap();
+        write_all(announce, &[1]).unwrap();
+        close(announce).unwrap();
+        let mut fds = [PollFd::new(incoming.fd(), POLLIN)];
+        for _ in 0..2 {
+            assert_eq!(poll(&mut fds, -1), Ok(1));
+            assert!(incoming.dispatch(user).unwrap());
+        }
+        receive_session_messages(user).unwrap();
+        let filter = MessageFilter { window: Some(viewer), range: Some((WM_DRAWCLIPBOARD, WM_DRAWCLIPBOARD)) };
+        assert!(user.peek_message(filter, true).is_none());
+        user.destroy_window(viewer).unwrap();
+        dcpu32_user::exit(0);
+    }
+    close(announce).unwrap();
+    let incoming = SentMessageSource::open(user).unwrap();
+    let mut fds = [PollFd::new(incoming.fd(), POLLIN)];
+    for _ in 0..2 {
+        assert_eq!(poll(&mut fds, -1), Ok(1));
+        assert!(incoming.dispatch(user).unwrap());
+    }
+    assert_eq!(read(report, &mut [0]), Ok(1));
+    close(report).unwrap();
+    assert_eq!(user.window_data(window), Ok(2));
+    user.destroy_window(window).unwrap();
+    assert_eq!(user.window_data(witness), Ok(1));
+    assert_eq!(get_clipboard_owner(), Ok(None));
+    assert_eq!(count_clipboard_formats(), Ok(4));
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    user.destroy_window(witness).unwrap();
+    let mut reader = open_clipboard(None).unwrap();
+    assert_eq!(reader.get_clipboard_data(user, 5, &mut []), Err(ENOENT));
+    let mut saved = [0; 5];
+    assert_eq!(reader.get_clipboard_data(user, 2, &mut saved), Ok(5));
+    assert_eq!(&saved, b"saved");
+    assert_eq!(reader.get_clipboard_data(user, 1, &mut []), Ok(PAYLOAD.len()));
+    reader.close_clipboard(user).unwrap();
+    write_all(1, b"USER clipboard rendering verified\n").unwrap();
 }
 
 #[inline(never)]
@@ -516,18 +839,18 @@ fn verify_clipboard_window_lifecycle(user: &mut User, class: ClassHandle) {
     }).unwrap();
     let identity = user.session_window(window).unwrap();
     let mut clipboard = open_clipboard(Some((user, window))).unwrap();
-    clipboard.empty_clipboard().unwrap();
+    clipboard.empty_clipboard(user).unwrap();
     clipboard.set_clipboard_data(1, b"x\0").unwrap();
     assert_eq!(get_clipboard_owner(), Ok(Some(ClipboardOwner { process: identity.process, window: identity.id })));
     user.destroy_window(window).unwrap();
     assert_eq!(get_clipboard_owner(), Ok(None));
     assert_eq!(count_clipboard_formats(), Ok(1));
     let mut data = [0; 2];
-    assert_eq!(clipboard.get_clipboard_data(1, &mut data), Ok(2));
+    assert_eq!(clipboard.get_clipboard_data(user, 1, &mut data), Ok(2));
     assert_eq!(&data, b"x\0");
-    clipboard.empty_clipboard().unwrap();
+    clipboard.empty_clipboard(user).unwrap();
     assert_eq!(get_clipboard_owner(), Ok(None));
-    clipboard.close_clipboard().unwrap();
+    clipboard.close_clipboard(user).unwrap();
     let fd = open(CLIPBOARD_PATH, O_RDWR).unwrap();
     let [a, b, c, d] = identity.id.to_le_bytes();
     assert_eq!(write(fd, &[1, a, b, c, d]), Err(ENOENT));
@@ -559,7 +882,7 @@ fn verify_clipboard_exec(user: &mut User) {
 
             let identity = user.session_window(WindowHandle::DESKTOP).unwrap();
             let mut clipboard = open_clipboard(Some((user, WindowHandle::DESKTOP))).unwrap();
-            clipboard.empty_clipboard().unwrap();
+            clipboard.empty_clipboard(user).unwrap();
             clipboard.set_clipboard_data(1, b"exec\0").unwrap();
             if via_fd {
                 let fd = open(MALFORMED, O_RDONLY).unwrap();
@@ -570,7 +893,7 @@ fn verify_clipboard_exec(user: &mut User) {
             }
             assert_eq!(get_clipboard_owner(), Ok(Some(ClipboardOwner { process: identity.process, window: identity.id })));
             let mut retained = [0; 5];
-            assert_eq!(clipboard.get_clipboard_data(1, &mut retained), Ok(retained.len()));
+            assert_eq!(clipboard.get_clipboard_data(user, 1, &mut retained), Ok(retained.len()));
             assert_eq!(&retained, b"exec\0");
 
             let result = if via_fd {
@@ -593,10 +916,10 @@ fn verify_clipboard_exec(user: &mut User) {
         assert_eq!(get_clipboard_owner(), Ok(None));
         let mut clipboard = open_clipboard(None).unwrap();
         let mut retained = [0; 5];
-        assert_eq!(clipboard.get_clipboard_data(1, &mut retained), Ok(retained.len()));
+        assert_eq!(clipboard.get_clipboard_data(user, 1, &mut retained), Ok(retained.len()));
         assert_eq!(&retained, b"exec\0");
-        clipboard.empty_clipboard().unwrap();
-        clipboard.close_clipboard().unwrap();
+        clipboard.empty_clipboard(user).unwrap();
+        clipboard.close_clipboard(user).unwrap();
         close(send).unwrap();
         close(receive).unwrap();
         assert_eq!(waitpid(child, 0), Ok((child, 0)));
@@ -779,7 +1102,7 @@ fn verify_sent_session_messages(user: &mut User) {
 #[inline(never)]
 fn verify_clipboard_viewers(user: &mut User) {
     use dcpu32_programs::user_files::{
-        change_clipboard_chain, forward_clipboard_message, get_clipboard_viewer, open_clipboard,
+        change_clipboard_chain, forward_clipboard_message, get_clipboard_owner, get_clipboard_viewer, open_clipboard,
         send_window_message, set_clipboard_viewer,
     };
     use dcpu32_user::{
@@ -788,7 +1111,13 @@ fn verify_clipboard_viewers(user: &mut User) {
     };
     use dcpu32_win_user::{Error, SessionWindow, WM_CHANGECBCHAIN, WM_DRAWCLIPBOARD};
 
+    const SYNC_PROBE: u32 = u32::MAX - 1;
+    const SYNC_ACK: u32 = 0x475;
     let class = user.register_class(b"ViewerProbe", Class { procedure: |user, message| {
+        if message.id == SYNC_ACK {
+            user.set_window_data(message.window.unwrap(), message.wparam).unwrap();
+            return 97;
+        }
         if message.id == WM_DRAWCLIPBOARD {
             let window = message.window.unwrap();
             if user.window_data(window) == Ok(0) {
@@ -796,10 +1125,32 @@ fn verify_clipboard_viewers(user: &mut User) {
                 // A registration made inside its own notification must not notify again.
                 set_clipboard_viewer(user, window).unwrap();
             }
+            if user.window_data(window) == Ok(SYNC_PROBE) {
+                let mut clipboard = open_clipboard(None).unwrap();
+                let mut data = [0; 5];
+                assert_eq!(clipboard.get_clipboard_data(user, 1, &mut data), Ok(5));
+                assert_eq!(&data, b"sync\0");
+                clipboard.close_clipboard(user).unwrap();
+                let owner = get_clipboard_owner().unwrap().unwrap();
+                assert_eq!(owner.window, message.wparam);
+                let target = SessionWindow { process: owner.process, id: owner.window };
+                assert_eq!(send_window_message(user, target, SYNC_ACK, message.wparam, 0), Ok(97));
+            }
             user.set_window_data(window, message.wparam).unwrap();
+            return (window.raw() ^ message.id ^ message.wparam ^ message.lparam as u32) as i32;
         }
-        if matches!(message.id, WM_DRAWCLIPBOARD | WM_CHANGECBCHAIN) {
-            return (message.window.unwrap().raw() ^ message.id ^ message.wparam ^ message.lparam as u32) as i32;
+        if message.id == WM_CHANGECBCHAIN {
+            let window = message.window.unwrap();
+            let cached_next = user.window_data(window).unwrap();
+            let next = set_clipboard_viewer(user, window).unwrap();
+            user.set_window_data(window, message.wparam).unwrap();
+            if cached_next == message.wparam {
+                assert_eq!(next.map_or(0, |next| next.id), message.lparam as u32);
+                return 0;
+            }
+            let next = next.unwrap();
+            assert_eq!(next.id, cached_next);
+            return forward_clipboard_message(user, message, next).unwrap();
         }
         user.def_window_proc(message)
     } }).unwrap();
@@ -829,8 +1180,8 @@ fn verify_clipboard_viewers(user: &mut User) {
     let first = make_window(user);
     let first_id = user.session_window(first).unwrap();
     let mut clipboard = open_clipboard(Some((user, first))).unwrap();
-    clipboard.empty_clipboard().unwrap();
-    clipboard.close_clipboard().unwrap();
+    clipboard.empty_clipboard(user).unwrap();
+    clipboard.close_clipboard(user).unwrap();
     assert_eq!(set_clipboard_viewer(user, first), Ok(None));
     assert_eq!(user.window_data(first), Ok(first_id.id));
     assert_eq!(get_clipboard_viewer(), Ok(Some(first_id)));
@@ -839,6 +1190,55 @@ fn verify_clipboard_viewers(user: &mut User) {
     assert_eq!(set_clipboard_viewer(user, middle), Ok(Some(first_id)));
     assert_eq!(user.window_data(middle), Ok(first_id.id));
     receive_session_messages(user).unwrap();
+    assert!(user.peek_message(filter, true).is_none());
+
+    let local = make_window(user);
+    let local_id = user.session_window(local).unwrap();
+    assert_eq!(set_clipboard_viewer(user, local), Ok(Some(middle_id)));
+    user.set_window_data(local, middle_id.id).unwrap();
+    assert_eq!(change_clipboard_chain(user, middle, Some(first_id)), Ok(false));
+    assert_eq!(set_clipboard_viewer(user, local), Ok(Some(first_id)));
+    assert_eq!(get_clipboard_viewer(), Ok(Some(local_id)));
+    assert_eq!(change_clipboard_chain(user, local, Some(first_id)), Ok(true));
+    assert_eq!(get_clipboard_viewer(), Ok(Some(first_id)));
+    assert_eq!(change_clipboard_chain(user, local, Some(first_id)), Ok(false));
+    user.destroy_window(local).unwrap();
+    assert_eq!(set_clipboard_viewer(user, middle), Ok(Some(first_id)));
+    receive_session_messages(user).unwrap();
+    assert!(user.peek_message(filter, true).is_none());
+
+    let update = |user: &mut User| {
+        let mut clipboard = open_clipboard(Some((user, first))).unwrap();
+        clipboard.empty_clipboard(user).unwrap();
+        clipboard.set_clipboard_data(1, b"sync\0").unwrap();
+        clipboard
+    };
+    user.set_window_data(middle, SYNC_PROBE).unwrap();
+    let clipboard = update(user);
+    clipboard.close_clipboard(user).unwrap();
+    assert_eq!(user.window_data(middle), Ok(first_id.id));
+    receive_session_messages(user).unwrap();
+    assert!(user.peek_message(filter, true).is_none());
+
+    let clipboard = update(user);
+    let (release, shared) = pipe().unwrap();
+    let holder = fork().unwrap();
+    if holder == 0 {
+        close(shared).unwrap();
+        assert_eq!(read(release, &mut [0]), Ok(1));
+        dcpu32_user::exit(0);
+    }
+    close(release).unwrap();
+    clipboard.close_clipboard(user).unwrap();
+    assert!(matches!(open_clipboard(None), Err(dcpu32_user::EBUSY)));
+    receive_session_messages(user).unwrap();
+    assert!(user.peek_message(filter, true).is_none());
+    write_all(shared, &[1]).unwrap();
+    close(shared).unwrap();
+    assert_eq!(waitpid(holder, 0), Ok((holder, 0)));
+    receive_session_messages(user).unwrap();
+    let draw = user.peek_message(filter, true).unwrap();
+    assert_eq!((draw.window, draw.id, draw.wparam), (Some(middle), WM_DRAWCLIPBOARD, first_id.id));
     assert!(user.peek_message(filter, true).is_none());
 
     let (report, announce) = pipe().unwrap();
@@ -856,6 +1256,11 @@ fn verify_clipboard_viewers(user: &mut User) {
         assert_eq!(user.window_data(second), Ok(u32::MAX));
         assert_eq!(get_clipboard_viewer(), Ok(Some(second_id)));
         assert_eq!(change_clipboard_chain(user, second, None), Err(EINVAL));
+        let fd = open(USER_SEND_PATH, O_RDWR).unwrap();
+        let mut foreign = [0; 8];
+        foreign[..4].copy_from_slice(&first_id.id.to_le_bytes());
+        assert_eq!(write(fd, &foreign), Err(dcpu32_user::ENOENT));
+        close(fd).unwrap();
         receive_session_messages(user).unwrap();
         assert!(user.peek_message(filter, true).is_none());
         write_all(announce, &second_id.id.to_le_bytes()).unwrap();
@@ -889,11 +1294,23 @@ fn verify_clipboard_viewers(user: &mut User) {
         assert_eq!(forward_clipboard_message(user, draw, middle_id), Ok((middle.raw() ^ draw.id ^ draw.wparam) as i32));
         write_all(announce, &[1]).unwrap();
         assert_eq!(read(wait, &mut [0]), Ok(1));
+        user.set_window_data(second, SYNC_PROBE).unwrap();
+        let incoming = SentMessageSource::open(user).unwrap();
+        write_all(announce, &[1]).unwrap();
+        let mut fds = [PollFd::new(incoming.fd(), POLLIN)];
+        assert_eq!(poll(&mut fds, -1), Ok(1));
+        assert!(incoming.dispatch(user).unwrap());
+        assert_eq!(user.window_data(second), Ok(first_id.id));
         receive_session_messages(user).unwrap();
-        let change = user.peek_message(filter, true).unwrap();
-        assert_eq!((change.window, change.id, change.wparam, change.lparam),
-            (Some(second), WM_CHANGECBCHAIN, first_id.id, 0));
-        assert_eq!(forward_clipboard_message(user, change, middle_id), Ok((middle.raw() ^ change.id ^ change.wparam) as i32));
+        assert!(user.peek_message(filter, true).is_none());
+        write_all(announce, &[1]).unwrap();
+        assert_eq!(read(wait, &mut [0]), Ok(1));
+        user.set_window_data(second, middle_id.id).unwrap();
+        write_all(announce, &[1]).unwrap();
+        assert_eq!(poll(&mut fds, -1), Ok(1));
+        assert!(incoming.dispatch(user).unwrap());
+        assert_eq!(user.window_data(second), Ok(first_id.id));
+        receive_session_messages(user).unwrap();
         assert!(user.peek_message(filter, true).is_none());
         dcpu32_user::exit(0);
     }
@@ -911,23 +1328,31 @@ fn verify_clipboard_viewers(user: &mut User) {
         assert_eq!(fds[0].revents, POLLIN);
         assert!(incoming.dispatch(user).unwrap());
     };
-    open_clipboard(None).unwrap().close_clipboard().unwrap();
+    open_clipboard(None).unwrap().close_clipboard(user).unwrap();
     write_all(send, &[1]).unwrap();
     assert_eq!(read(report, &mut [0]), Ok(1));
 
     let mut clipboard = open_clipboard(Some((user, first))).unwrap();
-    clipboard.empty_clipboard().unwrap();
+    clipboard.empty_clipboard(user).unwrap();
     clipboard.set_clipboard_data(1, b"viewer\0").unwrap();
     write_all(send, &[1]).unwrap();
     assert_eq!(read(report, &mut [0]), Ok(1));
-    clipboard.close_clipboard().unwrap();
+    drop(clipboard);
     write_all(send, &[1]).unwrap();
     dispatch_forwarded(user);
     assert_eq!(read(report, &mut [0]), Ok(1));
-    assert_eq!(change_clipboard_chain(user, first, None), Ok(true));
-    assert_eq!(change_clipboard_chain(user, first, None), Ok(false));
+    user.set_window_data(first, 0).unwrap();
     write_all(send, &[1]).unwrap();
-    dispatch_forwarded(user);
+    assert_eq!(read(report, &mut [0]), Ok(1));
+    let clipboard = update(user);
+    clipboard.close_clipboard(user).unwrap();
+    assert_eq!(user.window_data(first), Ok(first_id.id));
+    assert_eq!(read(report, &mut [0]), Ok(1));
+    write_all(send, &[1]).unwrap();
+    assert_eq!(read(report, &mut [0]), Ok(1));
+    assert_eq!(change_clipboard_chain(user, first, None), Ok(false));
+    assert_eq!(set_clipboard_viewer(user, middle), Ok(None));
+    assert_eq!(change_clipboard_chain(user, first, None), Ok(false));
     close(send).unwrap();
     close(report).unwrap();
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
@@ -940,7 +1365,7 @@ fn verify_clipboard_viewers(user: &mut User) {
     assert_eq!(get_clipboard_viewer(), Ok(None));
     receive_session_messages(user).unwrap();
     assert!(user.peek_message(filter, true).is_none());
-    open_clipboard(None).unwrap().empty_clipboard().unwrap();
+    open_clipboard(None).unwrap().empty_clipboard(user).unwrap();
     verify_clipboard_viewer_expiry(user, class);
     write_all(1, b"USER clipboard viewers verified\n").unwrap();
 }

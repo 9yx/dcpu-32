@@ -132,19 +132,19 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 134	SETWINDOWWORD	01:5C03	partial	windows/metadata.rs::set_window_word	Extra bytes and control ID; owning instance, parent mutation and caption handle pending
 135	GETWINDOWLONG	01:5BCF	partial	windows/metadata.rs::get_window_long	Extra bytes, typed window procedure and current frame style; remaining window styles
 136	SETWINDOWLONG	01:5C10	partial	windows/metadata.rs::set_window_long	Extra bytes, typed window procedure and transactional changes of frame style; remaining writable styles
-137	OPENCLIPBOARD	17:0000	partial	programs/src/user_files/clipboard.rs::open_clipboard	Session-wide exclusive open fid checks a registered USER window against the authenticated process; OEM same-window reentry pending
-138	CLOSECLIPBOARD	17:006A	partial	programs/src/user_files/clipboard.rs::close_clipboard	Closes the last reference, cancels incomplete transfer and queues a redraw to the first viewer when changed. Initial synchronous delivery pending
-139	EMPTYCLIPBOARD	17:00A1	partial	programs/src/user_files/clipboard.rs::empty_clipboard	Clears data and assigns the open fid's process and window; WM_DESTROYCLIPBOARD pending
+137	OPENCLIPBOARD	17:0000	partial	programs/src/user_files/clipboard.rs::open_clipboard	Repeated opens for the same window and process share one session lease. A different process cannot reuse the same HWND or NULL as the OEM beta allowed
+138	CLOSECLIPBOARD	17:006A	native	programs/src/user_files/clipboard.rs::close_clipboard	Releases the buffer on the final POSIX reference, cancels incomplete transfers and synchronously notifies the first viewer on an explicit final close
+139	EMPTYCLIPBOARD	17:00A1	native	programs/src/user_files/clipboard.rs::empty_clipboard	Synchronously notifies the old owner before clearing formats and transferring ownership. Bound to the current authenticated clipboard lease
 140	GETCLIPBOARDOWNER	17:01CC	native	programs/src/user_files/clipboard.rs::get_clipboard_owner	Returns the registered session window and process. Clears on window destruction, process exit and successful exec
-141	SETCLIPBOARDDATA	17:01E2	partial	programs/src/user_files/clipboard.rs::set_clipboard_data	Publishes complete byte data by format; delayed rendering and typed GDI object ownership pending
-142	GETCLIPBOARDDATA	17:02CC	partial	programs/src/user_files/clipboard.rs::get_clipboard_data	Copies eager data from the selected format; delayed rendering and typed GDI objects pending
+141	SETCLIPBOARDDATA	17:01E2	partial	programs/src/user_files/clipboard.rs::set_clipboard_data	Publishes byte formats and CF_BITMAP, declares deferred formats, and supports both rendering messages. CF_METAFILEPICT and other typed formats pending
+142	GETCLIPBOARDDATA	17:02CC	partial	programs/src/user_files/clipboard.rs::get_clipboard_data	Reads bytes and CF_BITMAP and synchronously requests unrendered formats. CF_BITMAP reads create local caller-owned copies. Other typed formats pending
 143	COUNTCLIPBOARDFORMATS	17:032B	native	programs/src/user_files/clipboard.rs::count_clipboard_formats	Reads session count regardless of which application has the clipboard open
 144	ENUMCLIPBOARDFORMATS	17:0341	native	programs/src/user_files/clipboard.rs::enum_clipboard_formats	Enumerates the current formats in insertion order while the clipboard is open
 145	REGISTERCLIPBOARDFORMAT	17:03AC	native	programs/src/user_files.rs::register_clipboard_format	Shares RegisterWindowMessage atom identity and OEM integer syntax over POSIX and 9P
 146	GETCLIPBOARDFORMATNAME	17:03CC	native	programs/src/user_files.rs::get_clipboard_format_name	Shared first-spelling lookup, bounded NUL termination, predefined and missing formats, and the OEM 0xbfff boundary
 147	SETCLIPBOARDVIEWER	17:03FD	partial	programs/src/user_files/clipboard.rs::set_clipboard_viewer	Adds an authenticated window to the head, delivers WM_DRAWCLIPBOARD inline and returns the successor. Native duplicate registration is idempotent
 148	GETCLIPBOARDVIEWER	17:04B7	native	programs/src/user_files/clipboard.rs::get_clipboard_viewer	Returns the first registered viewer or no window through 9P
-149	CHANGECLIPBOARDCHAIN	17:042E	partial	programs/src/user_files/clipboard.rs::change_clipboard_chain	Explicit removal notifies the head and supports synchronous forwarding. Window and process cleanup notifies surviving predecessors. Initial service notifications are asynchronous
+149	CHANGECLIPBOARDCHAIN	17:042E	partial	programs/src/user_files/clipboard.rs::change_clipboard_chain	Validates owner and successor. Non-head removal synchronously notifies the head and returns its Boolean result. Native head removal updates the chain; the OEM beta retained the old head
 150	LOADMENU	05:0000	partial	menus.rs::load_menu	OEM text resources; bitmap and layout flags remain
 151	CREATEMENU	03:094A	native	menus.rs::create_menu	
 152	DESTROYMENU	03:0988	native	menus.rs::destroy_menu	
@@ -237,7 +237,7 @@ ordinal	oem_export	oem_entry	implementation	native_entry	remaining
 331		09:064F	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 332		09:051E	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 333		07:032D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
-334		17:0136	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
+334		17:0136	native	programs/src/user_files/window_session.rs::prepare_release	Clipboard owner teardown. Sends WM_RENDERALLFORMATS before unregistering the owner, removes unrendered formats and synchronously notifies the first surviving viewer
 335		0C:0000	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 336		09:057D	unidentified		Identify OEM internal entry through call sites and matching SDK symbols
 337		09:08DB	unidentified		Identify OEM internal entry through call sites and matching SDK symbols

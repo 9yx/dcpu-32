@@ -28,6 +28,8 @@ fn console_event_closes_the_window_and_user_repaints_hercules() {
     let mut registered_messages_verified = false;
     let mut clipboard_formats_verified = false;
     let mut clipboard_data_verified = false;
+    let mut clipboard_bitmap_verified = false;
+    let mut clipboard_rendering_verified = false;
     let mut clipboard_window_lifecycle_verified = false;
     let mut clipboard_exec_lifecycle_verified = false;
     let mut posted_session_messages_verified = false;
@@ -103,6 +105,8 @@ fn console_event_closes_the_window_and_user_repaints_hercules() {
                 assert!(registered_messages_verified);
                 assert!(clipboard_formats_verified);
                 assert!(clipboard_data_verified);
+                assert!(clipboard_bitmap_verified);
+                assert!(clipboard_rendering_verified);
                 assert!(clipboard_window_lifecycle_verified);
                 assert!(clipboard_exec_lifecycle_verified);
                 assert!(posted_session_messages_verified);
@@ -172,9 +176,19 @@ fn console_event_closes_the_window_and_user_repaints_hercules() {
                 assert!(clipboard_formats_verified);
                 clipboard_data_verified = true;
             }
-            if line == b"USER clipboard window lifecycle verified" {
+            if line == b"USER clipboard bitmap verified" {
                 assert_eq!(frames, 0);
                 assert!(clipboard_data_verified);
+                clipboard_bitmap_verified = true;
+            }
+            if line == b"USER clipboard rendering verified" {
+                assert_eq!(frames, 0);
+                assert!(clipboard_bitmap_verified);
+                clipboard_rendering_verified = true;
+            }
+            if line == b"USER clipboard window lifecycle verified" {
+                assert_eq!(frames, 0);
+                assert!(clipboard_rendering_verified);
                 clipboard_window_lifecycle_verified = true;
             }
             if line == b"USER clipboard exec lifecycle verified" {

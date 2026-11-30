@@ -538,6 +538,7 @@ impl User {
             paint_session: None,
             visible: false,
             enabled: true,
+            preparing_destroy: false,
             destroying: false,
             extra,
             menu: None,
@@ -565,19 +566,27 @@ impl User {
     }
 
     pub fn destroy_window(&mut self, handle: WindowHandle) -> Result<(), Error> {
-        if handle == WindowHandle::DESKTOP || self.window(handle)?.destroying {
+        let window = self.window(handle)?;
+        if handle == WindowHandle::DESKTOP || window.preparing_destroy || window.destroying {
             return Err(Error::InvalidWindow);
+        }
+        if let Some(identity) = window.session_window {
+            let session = self.window_session.ok_or(Error::Unsupported)?;
+            self.window_mut(handle)?.preparing_destroy = true;
+            let result = (|| {
+                (session.prepare_release)(self, handle, identity)?;
+                self.tiled_removal(handle)?;
+                (session.release)(Some(self), identity)
+            })();
+            self.window_mut(handle)?.preparing_destroy = false;
+            result?;
+            self.window_mut(handle)?.session_window = None;
         }
         let mut layout = self.tiled_removal(handle)?;
         let previous_zoom = self
             .visible_fullscreen_window()
             .filter(|&owner| owner == handle);
-        if let Some(window) = self.window(handle)?.session_window {
-            let session = self.window_session.ok_or(Error::Unsupported)?;
-            (session.release)(window)?;
-        }
         let window = self.window_mut(handle)?;
-        window.session_window = None;
         window.destroying = true;
         if self.system_modal == Some(handle) {
             self.system_modal = None;
@@ -594,7 +603,7 @@ impl User {
         let order = self.order;
         for child in order.into_iter().flatten().rev() {
             if self.window(child).is_ok_and(|window| {
-                !window.destroying && (window.parent == handle || window.owner == Some(handle))
+                !window.preparing_destroy && !window.destroying && (window.parent == handle || window.owner == Some(handle))
             }) {
                 self.destroy_window(child)?;
             }

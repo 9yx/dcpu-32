@@ -1,6 +1,7 @@
 //! Access USER files and directories through the guest's POSIX namespace.
 mod directory;
 mod clipboard;
+mod clipboard_bitmap;
 mod window_session;
 #[cfg(target_arch = "dcpu32")]
 mod sent_messages;
@@ -16,8 +17,9 @@ use dcpu32_win_user::resources::{InvalidResource, Resources};
 pub use directory::PosixDirectory;
 pub use clipboard::{
     change_clipboard_chain, count_clipboard_formats, get_clipboard_owner, get_clipboard_viewer,
-    open_clipboard, set_clipboard_viewer, OpenClipboard,
+    open_clipboard, set_clipboard_viewer, set_rendered_clipboard_data, OpenClipboard,
 };
+pub use clipboard_bitmap::{set_rendered_clipboard_bitmap, CF_BITMAP};
 pub use window_session::{post_app_message, post_window_message, receive_session_messages, window_session, SessionMessageSource};
 #[cfg(target_arch = "dcpu32")]
 pub use sent_messages::{forward_clipboard_message, send_window_message, SentMessageSource};

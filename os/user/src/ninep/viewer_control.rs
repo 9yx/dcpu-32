@@ -76,12 +76,11 @@ impl ViewerControl {
             }
             &[a, b, c, d] => {
                 let next = u32::from_le_bytes([a, b, c, d]);
-                let removed = self.chain.remove(viewer, next, |head| {
-                    let message = SessionMessage {
-                        process: head.process, window: head.window, id: WM_CHANGECBCHAIN,
-                        wparam: viewer.window, lparam: next as i32,
-                    };
-                    events.post(message, clock()?)
+                let removed = self.chain.remove(viewer, next, |_, head| {
+                    if let Some(head) = head {
+                        events.post(chain_change(head, viewer.window, next), clock()?)?;
+                    }
+                    Ok(())
                 })?;
                 if removed {
                     events.cancel_viewer_notifications(viewer.window);
@@ -114,6 +113,12 @@ impl ViewerControl {
                 Ok(output.len())
             }
         }
+    }
+}
+
+pub(super) fn chain_change(head: ClipboardOwner, removed: u32, next: u32) -> SessionMessage {
+    SessionMessage {
+        process: head.process, window: head.window, id: WM_CHANGECBCHAIN, wparam: removed, lparam: next as i32,
     }
 }
 
