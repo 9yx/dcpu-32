@@ -1,5 +1,5 @@
 //! Free board RAM allocation and reference counts for shared pages.
-use super::{file_end, ASID_LIMIT, ENOMEM, FRAME, PAGE};
+use super::{file_end, PageGrant, ASID_LIMIT, ENOMEM, FRAME, PAGE};
 use dcpu32_os_abi::vm::FILE_MAPPING_SLOTS;
 
 const PAGES: usize = (ASID_LIMIT / PAGE) as usize;
@@ -16,7 +16,10 @@ pub(super) struct FramePool {
     mappings: [u8; PAGES],
     leases: [u32; FILE_MAPPING_SLOTS],
     read_only_leases: u64,
+    borrowed_leases: u64,
     released_leases: u64,
+    // A user page-table frame may have one lazily allocated grant table.
+    grant_tables: [u16; PAGES],
     // Weak index: the last PTE reference removes its frame from the index.
     // Frame zero is reserved. The file page number is stored plus one.
     cache_buckets: [u16; CACHE_BUCKETS],
@@ -32,7 +35,8 @@ impl FramePool {
     pub const fn new() -> Self {
         Self {
             used: [0; WORDS], shared: [0; PAGES], mappings: [0; PAGES],
-            leases: [0; FILE_MAPPING_SLOTS], read_only_leases: 0, released_leases: 0,
+            leases: [0; FILE_MAPPING_SLOTS], read_only_leases: 0, borrowed_leases: 0,
+            released_leases: 0, grant_tables: [0; PAGES],
             cache_buckets: [0; CACHE_BUCKETS], cache_next: [0; PAGES], cache_key: [0; PAGES],
             first: 0, end: 0, next: 0, available: 0,
         }
@@ -46,7 +50,9 @@ impl FramePool {
         self.mappings[..self.end as usize].fill(0);
         self.leases.fill(0);
         self.read_only_leases = 0;
+        self.borrowed_leases = 0;
         self.released_leases = 0;
+        self.grant_tables[..self.end as usize].fill(0);
         self.cache_buckets.fill(0);
         self.cache_key[..self.end as usize].fill(0);
         self.next = self.first;
@@ -101,13 +107,22 @@ impl FramePool {
         lease != 0 && self.read_only_leases & (1 << (lease - 1)) != 0
     }
 
+    pub fn borrowed_lease(&self, lease: u32) -> bool {
+        self.borrowed_leases & (1 << (lease - 1)) != 0
+    }
+
+    pub fn mark_borrowed_lease(&mut self, lease: u32) {
+        debug_assert!(self.unused_lease(lease) || self.borrowed_lease(lease));
+        self.borrowed_leases |= 1 << (lease - 1);
+    }
+
     pub fn retain_lease(&mut self, lease: u32) {
         if lease != 0 {
             self.leases[(lease - 1) as usize] += 1;
         }
     }
 
-    fn release_lease(&mut self, lease: u32) {
+    pub fn release_lease(&mut self, lease: u32) {
         if lease == 0 {
             return;
         }
@@ -115,6 +130,7 @@ impl FramePool {
         *references -= 1;
         if *references == 0 {
             self.read_only_leases &= !(1 << (lease - 1));
+            self.borrowed_leases &= !(1 << (lease - 1));
             self.released_leases |= 1 << (lease - 1);
         }
     }
@@ -177,12 +193,35 @@ impl FramePool {
         }
     }
 
-    pub fn release_entry(&mut self, pte: u32) {
+    pub fn release_entry(&mut self, pte: u32, grant: PageGrant) {
         if file_end(pte) {
             self.release_lease(pte / PAGE);
         } else {
+            self.release_lease(grant.lease());
             self.release(pte & FRAME);
         }
+    }
+
+    pub fn grant_table(&self, table: u32) -> Option<u32> {
+        let frame = u32::from(self.grant_tables[(table / PAGE) as usize]) * PAGE;
+        (frame != 0).then_some(frame)
+    }
+
+    pub fn allocate_grant_table(&mut self, table: u32) -> u32 {
+        debug_assert!(self.grant_table(table).is_none());
+        let frame = self.take().expect("validated page grant capacity");
+        self.grant_tables[(table / PAGE) as usize] = (frame / PAGE) as u16;
+        frame
+    }
+
+    pub fn release_grant_table(&mut self, table: u32) {
+        let grant = core::mem::take(&mut self.grant_tables[(table / PAGE) as usize]);
+        self.release(u32::from(grant) * PAGE);
+    }
+
+    pub fn release_table(&mut self, table: u32) {
+        self.release_grant_table(table);
+        self.release(table);
     }
 
     pub fn take(&mut self) -> Result<u32, u32> {

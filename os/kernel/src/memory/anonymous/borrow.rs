@@ -1,0 +1,241 @@
+//! Share service-owned RAM without transferring its ownership to the caller.
+
+use super::{
+    file_end, protection, range, rounded_length, FramePool, PageGrant, Ram, Tables, VmRequest,
+    EACCES, EFAULT, EINVAL, ENOMEM, ENTRIES, FILE_END, FRAME, PAGE,
+};
+use core::ptr;
+use dcpu32_os_abi::{
+    vm::{FILE_MAPPING_SLOTS, MAP_FIXED, PROT_READ, PROT_WRITE},
+    RLIM_INFINITY,
+};
+
+impl Tables {
+    pub(super) fn borrow_shared(&self, request: VmRequest, frames: &mut FramePool) -> Result<u32, u32> {
+        let backing = request.backing.ok_or(EINVAL)?;
+        let length = rounded_length(request.length)?;
+        let lease = backing.lease;
+        if request.flags & !MAP_FIXED != 0 || backing.bytes > length || backing.offset != 0
+            || !(1..=FILE_MAPPING_SLOTS as u32).contains(&lease)
+            || (!frames.unused_lease(lease) && !frames.borrowed_lease(lease))
+        {
+            return Err(EINVAL);
+        }
+        if request.protection & PROT_WRITE != 0 && !backing.max_write {
+            return Err(EACCES);
+        }
+        if backing.root == self.root {
+            return Err(EFAULT);
+        }
+        let rights = protection(request.protection)?;
+        let target = if request.flags & MAP_FIXED != 0 {
+            range(request.address, length)?
+        } else {
+            self.find(request.address, length)?
+        };
+        let source = Tables {
+            ram: Ram { base: self.ram.base, limit: self.ram.limit },
+            root: self.ram.frame(backing.root)?,
+        };
+        let source_flags = protection(PROT_READ | if backing.max_write { PROT_WRITE } else { 0 })?;
+        if backing.bytes != 0 {
+            let window = range(backing.staging, rounded_length(backing.bytes)?)?;
+            for page in Self::pages(window) {
+                let pte = source.mapping(page);
+                let frame = pte & FRAME;
+                if pte & source_flags != source_flags || frames.shared_refs(frame) == 0
+                    || frames.frame_lease(frame) != 0 || source.grant(page, frames).lease() != 0
+                {
+                    return Err(EFAULT);
+                }
+            }
+        }
+        let mut added = 0;
+        for page in Self::pages(target.clone()) {
+            let pte = self.mapping(page);
+            if pte == 0 {
+                added += 1;
+            } else if !file_end(pte) && !frames.allocated(pte & FRAME) {
+                return Err(EFAULT);
+            }
+        }
+        let missing_grants = Self::directories(&target)
+            .filter(|&index| self.table(index).and_then(|table| frames.grant_table(table)).is_none())
+            .count() as u32;
+        if self.missing_tables(&target) + missing_grants > frames.available()
+            || (added != 0 && request.address_limit != RLIM_INFINITY
+                && self.ram.user_pages(self.root)? + added > request.address_limit / PAGE)
+        {
+            return Err(ENOMEM);
+        }
+
+        self.allocate_tables(&target, frames);
+        for index in Self::directories(&target) {
+            let table = self.table(index).expect("preallocated table");
+            if frames.grant_table(table).is_none() {
+                let grants = frames.allocate_grant_table(table);
+                unsafe { ptr::write_bytes(self.ram.word(grants), 0, ENTRIES as usize) };
+            }
+        }
+        frames.mark_borrowed_lease(lease);
+        // Keep the lease alive even when replacing its last old alias.
+        // The separate owner root keeps every source frame alive.
+        for _ in Self::pages(target.clone()) {
+            frames.retain_lease(lease);
+        }
+        let grant = PageGrant::new(lease, backing.max_write);
+        for page in Self::pages(target.clone()) {
+            let offset = page - target.start;
+            let entry = if offset < backing.bytes {
+                let frame = source.mapping(backing.staging + offset) & FRAME;
+                frames.retain_shared(frame);
+                frame | rights
+            } else {
+                (lease * PAGE) | FILE_END | (rights & 0x0e)
+            };
+            self.replace_mapping(page, entry, grant, frames);
+        }
+        Ok(target.start)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{memory::ForkMemory, scheduler::MappingBacking};
+    use dcpu32_os_abi::vm::{
+        BORROW_SHARED_CALLER, MAP, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROTECT,
+        PROT_NONE, START, UNMAP,
+    };
+    use std::vec;
+
+    #[test]
+    fn service_frames_keep_distinct_alias_rights_after_fork_and_replacement() {
+        let mut memory = ForkMemory::new();
+        let limit = 48 * PAGE;
+        let mut words = vec![0u32; limit as usize / 4];
+        let base = words.as_mut_ptr() as usize;
+        memory.configure(8 * PAGE, limit);
+        let [owner, client] = [PAGE, 2 * PAGE];
+        let tables = |root| Tables { ram: Ram { base, limit }, root };
+        let storage = VmRequest {
+            root: owner, operation: MAP, address: START, length: 2 * PAGE,
+            protection: PROT_READ | PROT_WRITE, flags: MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+            destination: 0, address_limit: RLIM_INFINITY, backing: None,
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, storage) }, Ok(START));
+        let physical = tables(owner).mapping(START) & FRAME;
+        let read_only = VmRequest {
+            root: client, operation: BORROW_SHARED_CALLER, address: START, length: 3 * PAGE,
+            flags: MAP_FIXED, protection: PROT_READ,
+            backing: Some(MappingBacking {
+                root: owner, staging: START, lease: 1, bytes: 2 * PAGE, offset: 0, max_write: false,
+            }),
+            ..storage
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, read_only) }, Ok(START));
+        let writable = VmRequest {
+            address: START + 3 * PAGE,
+            backing: Some(MappingBacking { max_write: true, ..read_only.backing.unwrap() }),
+            ..read_only
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, writable) }, Ok(writable.address));
+        assert_eq!(tables(client).mapping(START), tables(client).mapping(writable.address));
+        assert_eq!(tables(client).mapping(START) & FRAME, physical);
+
+        let upgrade = VmRequest { operation: PROTECT, protection: PROT_READ | PROT_WRITE, ..read_only };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, upgrade) }, Err(EACCES));
+        assert_eq!(unsafe {
+            memory.virtual_memory_in(base, VmRequest { address: writable.address, ..upgrade })
+        }, Ok(0));
+        tables(client).ram.write_user(client, writable.address, b"shared").unwrap();
+        let mut bytes = [0; 6];
+        tables(owner).ram.copy_user(owner, START, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"shared");
+
+        let child = unsafe { memory.clone_in(base, client) }.unwrap();
+        assert_eq!(tables(child).mapping(START) & FRAME, physical);
+        for address in [START, writable.address] {
+            let none = VmRequest { root: child, address, protection: PROT_NONE, ..upgrade };
+            assert_eq!(unsafe { memory.virtual_memory_in(base, none) }, Ok(0));
+        }
+        assert_eq!(unsafe {
+            memory.virtual_memory_in(base, VmRequest { root: child, ..upgrade })
+        }, Err(EACCES));
+        assert_eq!(unsafe {
+            memory.virtual_memory_in(base, VmRequest { root: child, address: writable.address, ..upgrade })
+        }, Ok(0));
+        assert_eq!(unsafe {
+            memory.virtual_memory_in(base, VmRequest { root: child, address: START + 2 * PAGE, length: PAGE, ..upgrade })
+        }, Err(EACCES));
+        let replace = VmRequest {
+            root: child, address: START + PAGE, length: PAGE,
+            flags: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, ..storage
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, replace) }, Ok(START + PAGE));
+        assert_eq!(unsafe {
+            memory.virtual_memory_in(base, VmRequest { root: child, address: START + PAGE, length: PAGE, ..upgrade })
+        }, Ok(0));
+        assert_eq!(unsafe {
+            memory.virtual_memory_in(base, VmRequest { root: child, ..upgrade })
+        }, Err(EACCES));
+
+        unsafe {
+            memory.release_process_in(base, owner);
+            memory.release_process_in(base, child);
+        }
+        let unrelated = VmRequest { root: client, address: START + 7 * PAGE, ..replace };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, unrelated) }, Ok(unrelated.address));
+        assert_eq!(memory.take_released_mappings(), 0);
+        let remove = VmRequest { operation: UNMAP, length: 5 * PAGE, ..read_only };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, remove) }, Ok(0));
+        assert_eq!(memory.take_released_mappings(), 0);
+        assert_eq!(unsafe {
+            memory.virtual_memory_in(base, VmRequest { address: START + 5 * PAGE, length: PAGE, ..remove })
+        }, Ok(0));
+        assert_eq!(memory.take_released_mappings(), 1);
+        assert!(memory.frames.unused_lease(1));
+        let table = tables(client).table(START / (PAGE * ENTRIES)).unwrap();
+        assert_eq!(memory.frames.grant_table(table), None);
+        assert_eq!(unsafe {
+            memory.virtual_memory_in(base, VmRequest { operation: UNMAP, ..unrelated })
+        }, Ok(0));
+        assert_eq!(memory.frames.available(), limit / PAGE - 8);
+    }
+
+    #[test]
+    fn a_private_or_missing_source_cannot_replace_the_destination() {
+        let mut memory = ForkMemory::new();
+        let limit = 16 * PAGE;
+        let mut words = vec![0u32; limit as usize / 4];
+        let base = words.as_mut_ptr() as usize;
+        memory.configure(8 * PAGE, limit);
+        let [owner, client] = [PAGE, 2 * PAGE];
+        let map = VmRequest {
+            root: owner, operation: MAP, address: START, length: PAGE,
+            protection: PROT_READ | PROT_WRITE, flags: MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+            destination: 0, address_limit: RLIM_INFINITY, backing: None,
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, map) }, Ok(START));
+        let destination = VmRequest { root: client, flags: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, ..map };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, destination) }, Ok(START));
+        let tables = Tables { ram: Ram { base, limit }, root: client };
+        let old = tables.mapping(START);
+        let grant = VmRequest {
+            operation: BORROW_SHARED_CALLER, length: 2 * PAGE, flags: MAP_FIXED,
+            backing: Some(MappingBacking {
+                root: owner, staging: START, lease: 1, bytes: 2 * PAGE, offset: 0, max_write: true,
+            }),
+            ..destination
+        };
+        let before = memory.frames.available();
+        assert_eq!(unsafe { memory.virtual_memory_in(base, grant) }, Err(EFAULT));
+        let private = VmRequest { address: START + PAGE, ..destination };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, VmRequest { root: owner, ..private }) }, Ok(START + PAGE));
+        assert_eq!(unsafe { memory.virtual_memory_in(base, grant) }, Err(EFAULT));
+        assert_eq!(memory.frames.available(), before - 1);
+        assert_eq!(tables.mapping(START), old);
+        assert_eq!(tables.mapping(START + PAGE), 0);
+        assert!(memory.frames.unused_lease(1));
+    }
+}

@@ -15,6 +15,12 @@ pub const PUBLISH_FILE_CALLER: u32 = 72;
 /// Map pages of a read-only object for the current POSIX caller. A contains
 /// the caller PID and B points to SharedMapping in the service's address space.
 pub const MAP_SHARED_CALLER: u32 = 73;
+/// Alias shared anonymous frames owned by a filesystem service for the
+/// current POSIX caller. A is the caller PID, B points to SharedMapping,
+/// C selects the source endpoint and X supplies the maximum write permission
+/// (zero or PROT_WRITE). SharedMapping.staging is the source virtual address.
+/// The byte count describes the accessible prefix and offset must be zero.
+pub const BORROW_SHARED_CALLER: u32 = 74;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
 

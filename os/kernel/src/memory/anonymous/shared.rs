@@ -1,7 +1,7 @@
 //! Publish read-only object pages from the POSIX service's staging window.
 
 use super::{
-    file_end, protection, range, rounded_length, FramePool, Ram, Tables, VmRequest, EACCES, EINVAL,
+    file_end, protection, range, rounded_length, FramePool, PageGrant, Ram, Tables, VmRequest, EACCES, EINVAL,
     EFAULT, ENOMEM, FILE_END, FRAME, PAGE,
 };
 use core::ptr;
@@ -118,8 +118,7 @@ impl Tables {
                 frames.cache(frame, lease, key);
                 frame | rights
             };
-            let entry = self.entry(target.start + offset).expect("preallocated table");
-            frames.release_entry(unsafe { entry.replace(pte) });
+            self.replace_mapping(target.start + offset, pte, PageGrant::default(), frames);
         }
         Ok(target.start)
     }

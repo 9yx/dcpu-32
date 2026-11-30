@@ -4,8 +4,8 @@ pub use dcpu32_os_abi::vm::{
     PROT_WRITE,
 };
 use dcpu32_os_abi::vm::{
-    PreparedMapping, SharedMapRequest, SharedMapping, FILE_MAPPING_SLOTS, MAP, MAP_SHARED_CALLER,
-    PROTECT, PUBLISH_FILE_CALLER, UNMAP,
+    PreparedMapping, SharedMapRequest, SharedMapping, BORROW_SHARED_CALLER, FILE_MAPPING_SLOTS,
+    MAP, MAP_SHARED_CALLER, PROTECT, PUBLISH_FILE_CALLER, UNMAP,
 };
 
 use crate::{
@@ -142,6 +142,19 @@ pub fn map_shared_caller(
         .and_then(|()| publish(mapping));
     let _ = unsafe { munmap(staging, mapping.bytes as usize) };
     result
+}
+
+/// Alias a filesystem service's shared RAM into the current POSIX caller.
+/// The service determines the maximum write permission from the open file.
+pub fn borrow_shared_caller(
+    caller: u32, owner: u32, mapping: SharedMapping, writable: bool,
+) -> Result<u32, u32> {
+    let bytes = mapping.to_bytes();
+    let reply = crate::transport::invoke(
+        BORROW_SHARED_CALLER, caller,
+        [bytes.as_ptr() as u32, owner, if writable { PROT_WRITE } else { 0 }, 0],
+    );
+    if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
 }
 
 /// # Safety

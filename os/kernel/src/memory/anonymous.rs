@@ -1,6 +1,6 @@
 //! User mappings and their page table updates.
 use super::{
-    file_end, publish_code, ForkMemory, FramePool, Ram, EFAULT, EINVAL, ENOMEM, ENTRIES,
+    file_end, publish_code, ForkMemory, FramePool, PageGrant, Ram, EFAULT, EINVAL, ENOMEM, ENTRIES,
     FILE_END, FRAME, PAGE,
 };
 use crate::scheduler::VmRequest;
@@ -12,6 +12,7 @@ const EACCES: u32 = 13;
 const ENOTSUP: u32 = 95;
 const TABLE_SIZE: u32 = ENTRIES * PAGE;
 
+mod borrow;
 mod shared;
 
 impl ForkMemory {
@@ -19,7 +20,9 @@ impl ForkMemory {
         // Architectural traps run in supervisor mode with no preemption
         // while this address space is being examined or modified.
         let result = unsafe { self.virtual_memory_in(0, request)? };
-        if let Some(backing) = request.backing.filter(|backing| backing.staging != 0) {
+        if let Some(backing) = request.backing.filter(|backing| {
+            request.operation == MAP_SHARED_CALLER && backing.staging != 0
+        }) {
             publish_code(backing.root);
         }
         publish_code(request.root);
@@ -35,6 +38,7 @@ impl ForkMemory {
             MAP => tables.map(request, &mut self.frames),
             PUBLISH_PRIVATE => tables.publish_private(request, &mut self.frames),
             MAP_SHARED_CALLER => tables.map_shared(request, &mut self.frames),
+            BORROW_SHARED_CALLER => tables.borrow_shared(request, &mut self.frames),
             UNMAP => tables.unmap(range(request.address, rounded_length(request.length)?)?, &mut self.frames),
             PROTECT => {
                 let flags = protection(request.protection)?;
@@ -95,6 +99,30 @@ impl Tables {
         self.entry(address).map_or(0, |entry| unsafe { entry.read() })
     }
 
+    fn grant(&self, address: u32, frames: &FramePool) -> PageGrant {
+        let grants = self.table(address / TABLE_SIZE).and_then(|table| frames.grant_table(table));
+        self.ram.grant(grants, address / PAGE % ENTRIES)
+    }
+
+    fn replace_grant(&self, address: u32, grant: PageGrant, frames: &mut FramePool) -> PageGrant {
+        let table = self.table(address / TABLE_SIZE).expect("preallocated table");
+        let Some(grants) = frames.grant_table(table) else {
+            debug_assert_eq!(grant.lease(), 0);
+            return PageGrant::default();
+        };
+        let previous = self.ram.replace_grant(grants, address / PAGE % ENTRIES, grant);
+        if grant.lease() == 0 && self.ram.grant_table_empty(grants) {
+            frames.release_grant_table(table);
+        }
+        previous
+    }
+
+    fn replace_mapping(&self, address: u32, pte: u32, grant: PageGrant, frames: &mut FramePool) {
+        let entry = self.entry(address).expect("preallocated table");
+        let previous_grant = self.replace_grant(address, grant, frames);
+        frames.release_entry(unsafe { entry.replace(pte) }, previous_grant);
+    }
+
     fn pages(range: Range<u32>) -> impl Iterator<Item = u32> {
         range.step_by(PAGE as usize)
     }
@@ -122,7 +150,7 @@ impl Tables {
     fn release_empty_table(&self, index: u32, table: u32, frames: &mut FramePool) {
         if (0..ENTRIES).all(|entry| unsafe { self.ram.word(table + entry * 4).read() } == 0) {
             unsafe { self.directory(index).write(0) };
-            frames.release(table);
+            frames.release_table(table);
         }
     }
 
@@ -194,11 +222,13 @@ impl Tables {
             let entry = self.entry(page).expect("preallocated table");
             let old = unsafe { entry.read() };
             let previous_frame = old & FRAME;
+            let grant = self.replace_grant(page, PageGrant::default(), frames);
             let frame = if old == 0 || file_end(old) || frames.shared_refs(previous_frame) > 1 {
                 let frame = frames.take().expect("validated mapping capacity");
-                frames.release_entry(old);
+                frames.release_entry(old, grant);
                 frame
             } else {
+                frames.release_lease(grant.lease());
                 frames.detach_lease(previous_frame);
                 previous_frame
             };
@@ -252,7 +282,6 @@ impl Tables {
         for index in 0..length / PAGE {
             let offset = if backwards { length - (index + 1) * PAGE } else { index * PAGE };
             let old = self.entry(source.start + offset).expect("validated source");
-            let new = self.entry(destination.start + offset).expect("preallocated table");
             let frame = unsafe { old.replace(0) } & FRAME;
             let initialized = copied.saturating_sub(offset).min(PAGE);
             let entry = if initialized == 0 {
@@ -274,7 +303,7 @@ impl Tables {
                 }
                 frame | rights
             };
-            frames.release_entry(unsafe { new.replace(entry) });
+            self.replace_mapping(destination.start + offset, entry, PageGrant::default(), frames);
         }
         for index in Self::directories(&source) {
             let table = self.table(index).expect("validated source table");
@@ -289,9 +318,16 @@ impl Tables {
                 let start = index * TABLE_SIZE;
                 let first = target.start.saturating_sub(start) / PAGE;
                 let end = (target.end - start).min(TABLE_SIZE) / PAGE;
+                let grants = frames.grant_table(table);
                 for index in first..end {
                     let entry = self.ram.word(table + index * 4);
-                    frames.release_entry(unsafe { entry.replace(0) });
+                    let grant = grants.map_or(PageGrant::default(), |grants| {
+                        self.ram.replace_grant(grants, index, PageGrant::default())
+                    });
+                    frames.release_entry(unsafe { entry.replace(0) }, grant);
+                }
+                if grants.is_some_and(|grants| self.ram.grant_table_empty(grants)) {
+                    frames.release_grant_table(table);
                 }
                 self.release_empty_table(index, table, frames);
             }
@@ -311,7 +347,7 @@ impl Tables {
                 } else {
                     frames.frame_lease(pte & FRAME)
                 };
-                if frames.read_only_lease(lease) {
+                if frames.read_only_lease(lease) || self.grant(page, frames).read_only() {
                     return Err(EACCES);
                 }
             }
@@ -363,7 +399,7 @@ mod tests {
         let publish = VmRequest {
             operation: MAP_SHARED_CALLER, address: stage, length: 2 * PAGE, protection: PROT_READ,
             flags: MAP_FIXED, backing: Some(MappingBacking {
-                root: server, staging: START, lease: 1, bytes: PAGE, offset: 0,
+                root: server, staging: START, lease: 1, bytes: PAGE, offset: 0, max_write: false,
             }),
             ..mapping
         };
@@ -420,7 +456,7 @@ mod tests {
             root: first, operation: MAP_SHARED_CALLER, address: START, length: PAGE,
             protection: PROT_READ, flags: MAP_FIXED, backing: Some(MappingBacking {
                 root: server, staging: START + PAGE, lease: 1, bytes: PAGE,
-                offset: offset + u64::from(PAGE),
+                offset: offset + u64::from(PAGE), max_write: false,
             }),
             ..staging
         };

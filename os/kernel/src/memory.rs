@@ -33,6 +33,26 @@ const EFAULT: u32 = 14;
 // Dispatch uses the root page number as a 16-bit ASID.
 const ASID_LIMIT: u32 = PAGE * (1 << 16);
 
+/// Software metadata for each alias of a service-owned frame.
+#[derive(Clone, Copy, Default)]
+struct PageGrant(u8);
+
+impl PageGrant {
+    const READ_ONLY: u8 = 0x80;
+
+    fn new(lease: u32, writable: bool) -> Self {
+        Self(lease as u8 | if writable { 0 } else { Self::READ_ONLY })
+    }
+
+    fn lease(self) -> u32 {
+        u32::from(self.0 & !Self::READ_ONLY)
+    }
+
+    fn read_only(self) -> bool {
+        self.0 & Self::READ_ONLY != 0
+    }
+}
+
 pub struct ForkMemory {
     lower: u32,
     limit: u32,
@@ -85,10 +105,12 @@ impl ForkMemory {
         for index in 0..ENTRIES {
             let table = unsafe { ram.word(root + index * 4).read() } & FRAME;
             if table != 0 {
+                let grants = self.frames.grant_table(table);
                 for page in 0..ENTRIES {
-                    self.frames.release_entry(unsafe { ram.word(table + page * 4).read() });
+                    let pte = unsafe { ram.word(table + page * 4).read() };
+                    self.frames.release_entry(pte, ram.grant(grants, page));
                 }
-                self.frames.release(table);
+                self.frames.release_table(table);
             }
         }
         self.frames.release(root);
@@ -264,7 +286,7 @@ impl ForkMemory {
             }
             let table = pde & FRAME;
             source_frame(table)?;
-            frames += 1;
+            frames += 1 + u32::from(self.frames.grant_table(table).is_some());
             for i in 0..ENTRIES {
                 let pte = unsafe { word(table + i * 4).read() };
                 if pte == 0 || file_end(pte) {
@@ -292,6 +314,11 @@ impl ForkMemory {
             }
             let src_table = pde & FRAME;
             let table = self.frames.take().expect("validated clone capacity");
+            let grants = self.frames.grant_table(src_table);
+            if let Some(grants) = grants {
+                let child_grants = self.frames.allocate_grant_table(table);
+                unsafe { ptr::copy_nonoverlapping(word(grants), word(child_grants), ENTRIES as usize) };
+            }
             unsafe {
                 ptr::write_bytes(word(table), 0, ENTRIES as usize);
                 word(root + dir * 4).write(table | 1);
@@ -305,6 +332,8 @@ impl ForkMemory {
                     let source = pte & FRAME;
                     let frame = if self.frames.shared_refs(source) != 0 {
                         self.frames.retain_shared(source);
+                        let grant = Ram { base, limit: self.limit }.grant(grants, i);
+                        self.frames.retain_lease(grant.lease());
                         source
                     } else {
                         let frame = self.frames.take().expect("validated clone capacity");
@@ -337,6 +366,31 @@ fn publish_code(_root: u32) {
 struct Ram {
     base: usize,
     limit: u32,
+}
+
+impl Ram {
+    fn grant(&self, table: Option<u32>, index: u32) -> PageGrant {
+        table.map_or(PageGrant::default(), |table| {
+            PageGrant(unsafe { self.word(table).cast::<u8>().add(index as usize).read() })
+        })
+    }
+
+    fn replace_grant(&self, table: u32, index: u32, grant: PageGrant) -> PageGrant {
+        let previous = unsafe { self.word(table).cast::<u8>().add(index as usize).replace(grant.0) };
+        if (previous == 0) != (grant.0 == 0) {
+            // The tag array occupies the first ENTRIES bytes of the frame.
+            let count = self.word(table + ENTRIES);
+            unsafe {
+                let occupied = count.read() + u32::from(grant.0 != 0) - u32::from(previous != 0);
+                count.write(occupied);
+            }
+        }
+        PageGrant(previous)
+    }
+
+    fn grant_table_empty(&self, table: u32) -> bool {
+        unsafe { self.word(table + ENTRIES).read() == 0 }
+    }
 }
 
 /// Each page-sized IPC buffer touches at most two pages.
