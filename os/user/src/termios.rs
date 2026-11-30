@@ -22,6 +22,7 @@ pub const TOSTOP: u32 = 64;
 pub const ECHOK: u32 = 128;
 pub const ECHONL: u32 = 256;
 pub const IEXTEN: u32 = 512;
+pub const ECHOCTL: u32 = 1024;
 
 pub const TCSANOW: u32 = 0;
 pub const TCSADRAIN: u32 = 1;
@@ -57,7 +58,7 @@ const INPUT_FLAGS: u32 = ICRNL | IGNCR | INLCR | ISTRIP | FLOW_FLAGS;
 pub(crate) const FLOW_FLAGS: u32 = IXON | IXANY | IXOFF;
 const OUTPUT_FLAGS: u32 = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
 const LEGACY_LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH | TOSTOP;
-const LOCAL_FLAGS: u32 = LEGACY_LOCAL_FLAGS | ECHOK | ECHONL | IEXTEN;
+const LOCAL_FLAGS: u32 = LEGACY_LOCAL_FLAGS | ECHOK | ECHONL | IEXTEN | ECHOCTL;
 pub(crate) const READ_CONTROLS_PRESENT: u32 = 1 << 31;
 
 #[repr(C)]
@@ -100,7 +101,7 @@ impl Termios {
         c_iflag: ICRNL,
         c_oflag: 0,
         c_cflag: 0,
-        c_lflag: ICANON | ECHO | ECHOE | ISIG | IEXTEN,
+        c_lflag: ICANON | ECHO | ECHOE | ISIG | IEXTEN | ECHOCTL,
         c_cc: [4, 0x7f, 0x15, 0, 1, 0, 3, 0x1a, 0x1c, 0x11, 0x13, 0x17, 0x16],
     };
 
@@ -131,17 +132,14 @@ impl Termios {
         }
     }
 
-    pub(crate) fn accepts_wire_len(len: usize) -> bool {
-        matches!(len, Self::LEGACY_WIRE_LEN | Self::QUIT_WIRE_LEN | Self::FLOW_WIRE_LEN |
-            Self::WERASE_WIRE_LEN | Self::WIRE_LEN)
-    }
-
-    pub(crate) fn wire_local_flags(len: usize) -> u32 {
-        match len {
-            Self::LEGACY_WIRE_LEN => LEGACY_LOCAL_FLAGS,
-            Self::WERASE_WIRE_LEN | Self::WIRE_LEN => LOCAL_FLAGS,
-            _ => LOCAL_FLAGS & !IEXTEN,
-        }
+    pub(crate) fn wire_local_flags(len: usize, echoctl_supported: bool) -> Option<u32> {
+        Some(match (len, echoctl_supported) {
+            (Self::WIRE_LEN, true) => LOCAL_FLAGS,
+            (Self::WIRE_LEN | Self::WERASE_WIRE_LEN, false) => LOCAL_FLAGS & !ECHOCTL,
+            (Self::FLOW_WIRE_LEN | Self::QUIT_WIRE_LEN, false) => LOCAL_FLAGS & !(ECHOCTL | IEXTEN),
+            (Self::LEGACY_WIRE_LEN, false) => LEGACY_LOCAL_FLAGS,
+            _ => return None,
+        })
     }
 
     pub(crate) fn to_wire(self) -> [u8; Self::WIRE_LEN] {

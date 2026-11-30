@@ -29,6 +29,7 @@ typedef unsigned char cc_t;
 #define ECHOK 128U
 #define ECHONL 256U
 #define IEXTEN 512U
+#define ECHOCTL 1024U
 
 #define TCSANOW 0
 #define TCSADRAIN 1

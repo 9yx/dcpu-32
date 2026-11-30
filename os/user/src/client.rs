@@ -304,7 +304,7 @@ pub fn tcgetattr(fd: i32) -> Result<crate::termios::Termios, u32> {
     use crate::termios::Termios;
     let mut bytes = [0; Termios::WIRE_LEN];
     let count = unsafe {
-        crate::transport::call_buffer(TCGETATTR_BUFFER, fd, bytes.as_mut_ptr(), bytes.len())
+        crate::transport::call_buffer(TCGETATTR_BUFFER | TERMIOS_ECHOCTL, fd, bytes.as_mut_ptr(), bytes.len())
     }?;
     if count != bytes.len() {
         return Err(EIO);
@@ -318,7 +318,7 @@ pub fn tcsetattr(fd: i32, action: u32, attrs: &crate::termios::Termios) -> Resul
     if !matches!(action, TCSANOW | TCSADRAIN | TCSAFLUSH) {
         return Err(crate::EINVAL);
     }
-    crate::transport::call_read_buffer(TCSETATTR_BUFFER | action << 16, fd as u32, &attrs.to_wire())
+    crate::transport::call_read_buffer(TCSETATTR_BUFFER | TERMIOS_ECHOCTL | action << 16, fd as u32, &attrs.to_wire())
         .map(|_| ())
 }
 

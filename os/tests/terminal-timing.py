@@ -72,6 +72,12 @@ for image in images:
                 send(process, b"a~\x03~\x13~\x04~\r~\n")
                 assert not select.select([process.stdout], [], [], 0.03)[0]
                 send(process, b"b\n")
+                expect(process, b"visible control echo\n")
+                send(process, b"a\x16\x1b\x7fb\x16\n\x16\x7f\n")
+                expect(process, b"a^[\x08 \x08\x08 \x08b^J^?\n")
+                expect(process, b"raw control echo\n")
+                send(process, b"q\x16\x1b\n")
+                expect(process, b"q\x1b\n")
                 expect(process, b"<>flow input\n")
                 send(process, b"<a")
                 assert select.select([process.stdout], [], [], 6)[0]

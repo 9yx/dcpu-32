@@ -6,9 +6,9 @@ use dcpu32_user::{
     tcsetattr, waitpid, write, writev,
     poll::{poll, PollFd, POLLIN, POLLOUT},
     termios::{
-        Termios, ECHO, ECHOK, ECHONL, ICANON, ICRNL, IEXTEN, IGNCR, INLCR, ISIG, ISTRIP, IXANY, IXOFF, IXON,
+        Termios, ECHO, ECHOCTL, ECHOK, ECHONL, ICANON, ICRNL, IEXTEN, IGNCR, INLCR, ISIG, ISTRIP, IXANY, IXOFF, IXON,
         OCRNL, ONLCR, OPOST, TCIFLUSH, TCIOFF, TCIOFLUSH, TCION, TCOFLUSH, TCOOFF, TCOON,
-        TCSANOW, VKILL, VLNEXT, VMIN, VSTART, VSTOP, VTIME, VWERASE,
+        TCSADRAIN, TCSANOW, VKILL, VLNEXT, VMIN, VSTART, VSTOP, VTIME, VWERASE,
     },
     time::{monotonic_micros, nanosleep, Timespec},
     EAGAIN, EBADF, EINVAL, ENOTTY, F_SETFL, O_NONBLOCK,
@@ -66,6 +66,7 @@ fn run() -> i32 {
     echo_modes();
     extended_editing();
     literal_next();
+    control_echo();
     flow_modes();
     input_flow();
     canonical_reads();
@@ -186,6 +187,23 @@ fn literal_next() {
     let mut input = [0; 16];
     let count = read(0, &mut input).unwrap();
     assert_eq!(&input[..count], b"a\x03\x13\x04\r\nb\n");
+}
+
+fn control_echo() {
+    let mut attrs = Termios::INITIAL;
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    assert_eq!(tcgetattr(0), Ok(attrs));
+    write(1, b"visible control echo\n").unwrap();
+    let mut input = [0; 16];
+    let count = read(0, &mut input).unwrap();
+    assert_eq!(&input[..count], b"ab\n\x7f\n");
+
+    attrs.c_lflag &= !ECHOCTL;
+    tcsetattr(0, TCSADRAIN, &attrs).unwrap();
+    assert_eq!(tcgetattr(0), Ok(attrs));
+    write(1, b"raw control echo\n").unwrap();
+    let count = read(0, &mut input).unwrap();
+    assert_eq!(&input[..count], b"q\x1b\n");
 }
 
 fn flow_modes() {

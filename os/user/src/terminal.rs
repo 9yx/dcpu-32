@@ -79,6 +79,7 @@ pub(crate) struct Terminal {
     pub attrs: Termios,
     pub window_size: WinSize,
     line: [u8; MAX_CANON],
+    echo_widths: [u8; MAX_CANON],
     length: usize,
     consumed: usize,
     ready: bool,
@@ -102,6 +103,7 @@ impl Terminal {
             attrs: Termios::INITIAL,
             window_size: WinSize::INITIAL,
             line: [0; MAX_CANON],
+            echo_widths: [0; MAX_CANON],
             length: 0,
             consumed: 0,
             ready: false,
@@ -320,7 +322,8 @@ impl Terminal {
         let line = count.min(self.length - self.consumed);
         self.consume_line(line);
         for _ in line..count {
-            self.echo(self.queued[self.first].byte, &mut put);
+            let input = self.queued[self.first];
+            self.echo(input.byte, input.literal, &mut put);
             self.first = (self.first + 1) % INPUT_BYTES;
             self.count -= 1;
         }
@@ -332,7 +335,7 @@ impl Terminal {
         while !self.ready {
             let Some(byte) = self.read_byte(get)? else { break; };
             if byte.literal {
-                self.append_line(byte.byte, put);
+                self.append_line(byte.byte, true, put);
             } else {
                 self.canonical_byte(byte.byte, put);
             }
@@ -474,10 +477,23 @@ impl Terminal {
         }
     }
 
-    fn echo(&mut self, byte: u8, put: &mut impl FnMut(u8)) {
-        if self.attrs.c_lflag & ECHO != 0 {
-            self.write(&[byte], put);
+    fn echo(&mut self, byte: u8, literal: bool, put: &mut impl FnMut(u8)) -> u8 {
+        if self.attrs.c_lflag & ECHO == 0 {
+            return 0;
         }
+        let caret = [b'^', byte ^ 0x40];
+        let shown = if self.attrs.c_lflag & ECHOCTL != 0
+            && byte.is_ascii_control() && byte != b'\t' && (byte != b'\n' || literal)
+        {
+            caret.as_slice()
+        } else {
+            core::slice::from_ref(&byte)
+        };
+        if self.output_stopped() && shown.len() > self.pending_echo.len() - self.echo_len {
+            return 0;
+        }
+        self.write(shown, put);
+        shown.len() as u8
     }
 
     fn canonical_byte(&mut self, byte: u8, put: &mut impl FnMut(u8)) {
@@ -490,20 +506,21 @@ impl Terminal {
             if byte == b'\n' && self.attrs.c_lflag & ECHONL != 0 {
                 self.write(b"\n", put);
             } else {
-                self.echo(byte, put);
+                self.echo(byte, false, put);
             }
         } else if extended && (is(VERASE) || is(VKILL) || is(VEOF))
             && self.line[..self.length].last() == Some(&b'\\')
         {
-            self.line[self.length - 1] = byte;
-            self.echo(byte, put);
+            let index = self.length - 1;
+            self.line[index] = byte;
+            self.echo_widths[index] = self.echo_widths[index].saturating_add(self.echo(byte, true, put));
         } else if is(VEOF) {
             self.ready = true;
         } else if is(VERASE) {
             self.erase_to(self.length.saturating_sub(1), byte, put);
         } else if is(VKILL) {
             self.length = 0;
-            self.echo(byte, put);
+            self.echo(byte, false, put);
             if self.attrs.c_lflag & (ECHO | ECHOK) == (ECHO | ECHOK) {
                 self.write(b"\n", put);
             }
@@ -514,16 +531,16 @@ impl Terminal {
             let word_start = word_end.and_then(|end| line[..end].iter().rposition(|&byte| blank(byte)));
             self.erase_to(word_start.map_or(0, |index| index + 1), byte, put);
         } else {
-            self.append_line(byte, put);
+            self.append_line(byte, false, put);
         }
     }
 
-    fn append_line(&mut self, byte: u8, put: &mut impl FnMut(u8)) {
+    fn append_line(&mut self, byte: u8, literal: bool, put: &mut impl FnMut(u8)) {
         if self.length < MAX_CANON - 1 {
             // Reserve space for the delimiter even when input fills the line.
             self.line[self.length] = byte;
+            self.echo_widths[self.length] = self.echo(byte, literal, put);
             self.length += 1;
-            self.echo(byte, put);
         }
     }
 
@@ -531,14 +548,15 @@ impl Terminal {
         if self.length == length {
             return;
         }
-        let erased = self.length - length;
+        let erased = length..self.length;
         self.length = length;
         if self.attrs.c_lflag & (ECHO | ECHOE) == (ECHO | ECHOE) {
-            for _ in 0..erased {
+            let columns: usize = self.echo_widths[erased].iter().map(|&width| usize::from(width)).sum();
+            for _ in 0..columns {
                 self.write(b"\x08 \x08", put);
             }
         } else {
-            self.echo(byte, put);
+            self.echo(byte, false, put);
         }
     }
 }
@@ -548,6 +566,37 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn control_echo_stays_visible_and_erases_both_columns_after_resume() {
+        let mut tty = Terminal::new();
+        tty.flow(TCOOFF, |_| unreachable!());
+        let mut input = b"a\x16\x1b\x7fb\x16\n\x16\x03\n".iter().copied();
+        assert_eq!(tty.canonical_line(16, |_| unreachable!(), || Ok(input.next())),
+            Ok(Some(b"ab\n\x03\n".as_slice())));
+        assert!(tty.output_pending());
+        assert_eq!(tty.take_signal(), None);
+
+        tty.flow(TCOON, |_| unreachable!());
+        let mut output = std::vec::Vec::new();
+        tty.service_output(&mut |byte| output.push(byte));
+        assert_eq!(&output, b"a^[\x08 \x08\x08 \x08b^J^C\n");
+    }
+
+    #[test]
+    fn erasing_uses_the_echo_width_before_terminal_settings_changed() {
+        let mut tty = Terminal::new();
+        let mut input = b"a\x16\x7f".iter().copied();
+        let mut output = std::vec::Vec::new();
+        assert_eq!(tty.canonical_line(16, |byte| output.push(byte), || Ok(input.next())), Ok(None));
+        assert_eq!(&output, b"a^?");
+
+        tty.set_attrs(Termios { c_lflag: tty.attrs.c_lflag & !ECHOCTL, ..tty.attrs });
+        let mut input = b"\x7f\x16\x1b\n".iter().copied();
+        assert_eq!(tty.canonical_line(16, |byte| output.push(byte), || Ok(input.next())),
+            Ok(Some(b"a\x1b\n".as_slice())));
+        assert_eq!(&output, b"a^?\x08 \x08\x08 \x08\x1b\n");
+    }
 
     #[test]
     fn literal_next_survives_polling_and_quotes_controls_in_both_input_paths() {

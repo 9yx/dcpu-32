@@ -29,10 +29,10 @@ mod tests {
         archive::NoDisk,
         protocol::{
             GETPID, TCDRAIN, TCFLUSH, TCGETATTR, TCGETATTR_BUFFER, TCSETATTR,
-            TCSETATTR_BUFFER, TCSETATTR_TIMED,
+            TCSETATTR_BUFFER, TCSETATTR_TIMED, TERMIOS_ECHOCTL,
         },
         termios::{
-            Termios, ECHONL, IEXTEN, IGNCR, IXOFF, OCRNL, OPOST, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH,
+            Termios, ECHOCTL, ECHONL, IEXTEN, IGNCR, IXOFF, OCRNL, OPOST, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH,
             TCOFLUSH, VLNEXT, VMIN, VQUIT, VTIME, VWERASE,
         },
         EBADF,
@@ -104,7 +104,7 @@ mod tests {
                     attrs.c_lflag |= ECHONL;
                     attrs.c_cc[VQUIT] = b'!';
                 } else {
-                    attrs.c_lflag &= !IEXTEN;
+                    attrs.c_lflag &= !(IEXTEN | ECHOCTL);
                 }
                 assert_eq!(data, &attrs.to_wire()[..data.len()]);
                 Ok(())
@@ -115,7 +115,7 @@ mod tests {
         );
         assert_eq!(server.terminal.attrs, Termios::INITIAL);
         assert_eq!(
-            server.dispatch(1, [TCSETATTR_BUFFER, 0, 0, LEN], |_| {}, |_| panic!()),
+            server.dispatch(1, [TCSETATTR_BUFFER | TERMIOS_ECHOCTL, 0, 0, LEN], |_| {}, |_| panic!()),
             [0; 4],
         );
         assert_eq!(
@@ -133,7 +133,7 @@ mod tests {
             [0; 4],
         );
         assert_eq!(
-            server.dispatch(1, [TCGETATTR_BUFFER, 0, 0, LEN], |_| {}, |_| panic!()),
+            server.dispatch(1, [TCGETATTR_BUFFER | TERMIOS_ECHOCTL, 0, 0, LEN], |_| {}, |_| panic!()),
             [0, LEN, 0, 0],
         );
     }
@@ -152,7 +152,7 @@ mod tests {
             .with_buffer_copy(|_, data| {
                 assert_eq!(data.len(), 27);
                 let flags = u32::from_le_bytes(data[12..16].try_into().unwrap());
-                assert_eq!(flags, Termios::INITIAL.c_lflag & !IEXTEN);
+                assert_eq!(flags, Termios::INITIAL.c_lflag & !(IEXTEN | ECHOCTL));
                 assert_eq!(u32::from_le_bytes(data[..4].try_into().unwrap()), Termios::INITIAL.c_iflag | IXOFF);
                 Ok(())
             });
@@ -186,6 +186,30 @@ mod tests {
         assert_eq!(server.terminal.attrs.c_cc[VWERASE], b'w');
         assert_eq!(server.terminal.attrs.c_cc[VLNEXT], b'v');
         assert_eq!(server.dispatch(1, [TCGETATTR_BUFFER, 0, 0, previous_len], |_| {}, |_| panic!()), [0, previous_len, 0, 0]);
+    }
+
+    #[test]
+    fn same_length_legacy_attributes_preserve_echoctl() {
+        const LEN: u32 = Termios::WIRE_LEN as u32;
+        let mut server = Server::new()
+            .with_input_copy(|_, dst| {
+                let mut requested = Termios::INITIAL;
+                requested.c_lflag &= !ECHOCTL;
+                dst.copy_from_slice(&requested.to_wire());
+                Ok(())
+            })
+            .with_buffer_copy(|_, data| {
+                let local = u32::from_le_bytes(data[12..16].try_into().unwrap());
+                assert_eq!(local, Termios::INITIAL.c_lflag & !ECHOCTL);
+                Ok(())
+            });
+        assert_eq!(server.dispatch(1, [TCGETATTR_BUFFER, 0, 0, LEN], |_| {}, |_| panic!()), [0, LEN, 0, 0]);
+        assert_eq!(server.dispatch(1, [TCSETATTR_BUFFER, 0, 0, LEN], |_| {}, |_| panic!()), [0; 4]);
+        assert_ne!(server.terminal.attrs.c_lflag & ECHOCTL, 0);
+        assert_eq!(server.dispatch(1, [TCSETATTR_BUFFER | TERMIOS_ECHOCTL, 0, 0, LEN - 1], |_| {}, |_| panic!()),
+            [EINVAL, 0, 0, 0]);
+        assert_eq!(server.dispatch(1, [TCSETATTR_BUFFER | TERMIOS_ECHOCTL, 0, 0, LEN], |_| {}, |_| panic!()), [0; 4]);
+        assert_eq!(server.terminal.attrs.c_lflag & ECHOCTL, 0);
     }
 
     #[test]

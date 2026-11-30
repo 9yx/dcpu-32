@@ -12,16 +12,20 @@ const MODES: [&[(&str, u32)]; 3] = [
       ("ixon", IXON), ("ixany", IXANY), ("ixoff", IXOFF)],
     &[("opost", OPOST), ("onlcr", ONLCR), ("ocrnl", OCRNL), ("onocr", ONOCR), ("onlret", ONLRET)],
     &[("icanon", ICANON), ("echo", ECHO), ("echoe", ECHOE), ("echok", ECHOK),
-      ("echonl", ECHONL), ("isig", ISIG), ("noflsh", NOFLSH), ("tostop", TOSTOP), ("iexten", IEXTEN)],
+      ("echonl", ECHONL), ("echoctl", ECHOCTL), ("isig", ISIG), ("noflsh", NOFLSH), ("tostop", TOSTOP),
+      ("iexten", IEXTEN)],
 ];
 const CONTROLS: [(&str, usize); NCCS] = [
     ("eof", VEOF), ("erase", VERASE), ("kill", VKILL), ("eol", VEOL), ("min", VMIN),
     ("time", VTIME), ("intr", VINTR), ("susp", VSUSP), ("quit", VQUIT), ("start", VSTART),
     ("stop", VSTOP), ("werase", VWERASE), ("lnext", VLNEXT),
 ];
-const SAVED_PREFIX: &str = "dcpu32-v3:";
-const SAVED_FORMATS: [(&str, usize); 3] = [
-    ("dcpu32-v1:", VWERASE), ("dcpu32-v2:", VLNEXT), (SAVED_PREFIX, NCCS),
+const SAVED_PREFIX: &str = "dcpu32-v4:";
+const SAVED_FORMATS: [(&str, usize, u32); 4] = [
+    ("dcpu32-v1:", VWERASE, IEXTEN | ECHOCTL),
+    ("dcpu32-v2:", VLNEXT, ECHOCTL),
+    ("dcpu32-v3:", NCCS, ECHOCTL),
+    (SAVED_PREFIX, NCCS, 0),
 ];
 
 fn run(start: &Startup<'_>) -> i32 {
@@ -47,11 +51,11 @@ fn run(start: &Startup<'_>) -> i32 {
             report(&mut output, original, size, first.is_some())
         }
         (_, Some(first)) => {
-            if let Some((saved, controls)) = str::from_utf8(first).ok().and_then(saved_fields) {
+            if let Some((saved, controls, preserved)) = str::from_utf8(first).ok().and_then(saved_fields) {
                 if args.next().is_some() {
                     return error(first, b"saved settings must be the only operand");
                 }
-                let Some(attrs) = restore(saved, controls, original) else {
+                let Some(attrs) = restore(saved, controls, preserved, original) else {
                     return error(first, b"invalid saved settings");
                 };
                 return apply_attrs(original, attrs);
@@ -183,13 +187,13 @@ fn save(out: &mut Report, attrs: Termios) -> fmt::Result {
     out.write_char('\n')
 }
 
-fn saved_fields(operand: &str) -> Option<(&str, usize)> {
-    SAVED_FORMATS.into_iter().find_map(|(prefix, count)| {
-        operand.strip_prefix(prefix).map(|fields| (fields, count))
+fn saved_fields(operand: &str) -> Option<(&str, usize, u32)> {
+    SAVED_FORMATS.into_iter().find_map(|(prefix, count, preserved)| {
+        operand.strip_prefix(prefix).map(|fields| (fields, count, preserved))
     })
 }
 
-fn restore(saved: &str, controls: usize, original: Termios) -> Option<Termios> {
+fn restore(saved: &str, controls: usize, preserved: u32, original: Termios) -> Option<Termios> {
     let mut parts = saved.split(':');
     let mut fields = [0; 3];
     for (field, modes) in fields.iter_mut().zip(MODES) {
@@ -207,13 +211,11 @@ fn restore(saved: &str, controls: usize, original: Termios) -> Option<Termios> {
         }
         *value = u8::from_str_radix(part, 16).ok()?;
     }
-    let [c_iflag, c_oflag, mut c_lflag] = fields;
+    let [c_iflag, c_oflag, c_lflag] = fields;
     if parts.next().is_some() {
         return None;
     }
-    if controls == VWERASE {
-        c_lflag = (c_lflag & !IEXTEN) | (original.c_lflag & IEXTEN);
-    }
+    let c_lflag = (c_lflag & !preserved) | (original.c_lflag & preserved);
     Some(Termios { c_iflag, c_oflag, c_lflag, c_cc, ..original })
 }
 
