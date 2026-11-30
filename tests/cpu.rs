@@ -1,5 +1,5 @@
 use dcpu32::board::Board;
-use dcpu32::cpu::{RunState, Step};
+use dcpu32::cpu::{Cpu, RunState, Step};
 use dcpu32::ports::{Bus, Mode, Width};
 use dcpu32::runtime::Machine;
 
@@ -174,6 +174,59 @@ fn exception_order_and_fatal() {
             (RunState::Fatal, 10, 0x80000000, 0x80000000)
         );
         assert_eq!(m.step(), Step::Idle);
+    }
+}
+
+#[test]
+fn every_user_pte_encoding_matches_the_access_matrix() {
+    const OLD: u32 = 0x1234_5678;
+    const NEW: u32 = 0xfeed_face;
+    for cached in [false, true] {
+        for (name, instruction, allowed, new_data, fault_code) in [
+            ("fetch", 0, &[0x19, 0x1b][..], OLD, 7),
+            ("read", 0x70040000, &[0x13, 0x17, 0x1b][..], OLD, 8),
+            ("write", 0x7c040000, &[0x17][..], NEW, 9),
+            ("cas", 0xa4048000, &[0x17][..], NEW, 9),
+        ] {
+            let mut m = user(cached, instruction);
+            let mut initial = m.cpu.state.clone();
+            initial.set_reg(0, if name == "cas" { OLD } else { NEW });
+            initial.set_reg(1, DATA);
+            initial.set_reg(2, NEW);
+            let (slot, frame, address) = if name == "fetch" {
+                (0x2000, 0x3000, USER_PC)
+            } else {
+                (0x2004, 0x4000, DATA)
+            };
+
+            for flags in 0..0x1000 {
+                let permitted = allowed.contains(&flags);
+                put(&mut m, slot, frame | flags);
+                m.cpu = Cpu::new(cached);
+                for attempt in 0..2 {
+                    // Replay the second access with the same PTE and any TLB entry
+                    // filled by the first access. Only reset architected state and data.
+                    m.cpu.state = initial.clone();
+                    put(&mut m, 0x4000, OLD);
+                    let expected = if permitted { Step::Retired } else { Step::Exception };
+                    assert_eq!(m.step(), expected, "{name}: PTE {flags:#05x}, cached={cached}, attempt={attempt}");
+                    let state = &m.cpu.state;
+                    if permitted {
+                        assert_eq!((state.mode, state.pc), (Mode::User, USER_PC + 4));
+                        if matches!(name, "read" | "cas") {
+                            assert_eq!(state.reg(0), OLD);
+                        }
+                    } else {
+                        assert_eq!(
+                            (state.mode, state.cause, state.epc, state.badaddr, state.reg(0)),
+                            (Mode::Kernel, fault_code, USER_PC, address, initial.reg(0)),
+                        );
+                    }
+                    assert_eq!(m.bus.ram_word(0x4000), Some(if permitted { new_data } else { OLD }));
+                    assert_eq!(m.bus.ram_word(slot), Some(frame | flags));
+                }
+            }
+        }
     }
 }
 

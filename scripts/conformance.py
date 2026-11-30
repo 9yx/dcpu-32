@@ -264,7 +264,7 @@ def suite():
         yield Case(name, code, {"phase": 3, "cause": cause, "badaddr": bad, "L": 0})
 
 
-def user_image(user, handler="HALT", pte=0x4013, tvec="handler", extra="", before_enter=""):
+def user_image(user, handler="HALT", pte=0x4013, tvec="handler", extra="", before_enter="", code_pte=0x301b):
     """Boot a U task at VA 0x400000, mapping code, data, and banked stacks."""
     return f"""
         LI A,{tvec}
@@ -288,7 +288,7 @@ def user_image(user, handler="HALT", pte=0x4013, tvec="handler", extra="", befor
         .org 0x1004
         .word 0x2001
         .org 0x2000
-        .word 0x301b,{pte}
+        .word {code_pte},{pte}
         .org 0x3000
         {user}
         {extra}
@@ -449,6 +449,24 @@ def user_protection_cases():
     ]:
         yield Case(name, user_image(ins, pte=pte),
                    {"phase": 2, "epc": epc, "badaddr": bad, "cause": cause, "L": link})
+    yield Case("user-execute-only-fetch", user_image("SYS", code_pte=0x3019),
+               {"phase": 2, "cause": 1, "epc": 0x400004, "badaddr": 0})
+    yield Case("user-wx-fetch-denied", user_image("SYS", code_pte=0x301f),
+               {"phase": 2, "cause": 7, "epc": 0x400000, "badaddr": 0x400000, "tag": 0})
+    for name, ins, pte, cause in [
+        ("user-execute-only-read-denied", "LDW A,[B]", 0x4019, 8),
+        ("user-reserved-pte-read-denied", "LDW A,[B]", 0x4033, 8),
+        ("user-wx-store-denied", "STW A,[B]", 0x401f, 9),
+        ("user-write-without-read-denied", "STW A,[B]", 0x4015, 9),
+    ]:
+        yield Case(name, user_image(ins, pte=pte),
+                   {"phase": 2, "cause": cause, "epc": 0x400000, "badaddr": 0x401000, "A": 1},
+                   witnesses=({"cause": cause, "epc": 0x400000, "badaddr": 0x401000, "tag": 0},))
+    yield Case("user-rx-mmio-read-denied", user_image("LDW A,[B]", pte=0xffff201b,
+        handler="LI I,0xffff2000\nLDW X,[I]\nHALT"),
+        {"phase": 2, "cause": 11, "epc": 0x400000, "badaddr": 0x401000, "A": 1, "X": 42},
+        events=((0, "rx", 42),),
+        witnesses=({"cause": 11, "epc": 0x400000, "badaddr": 0x401000, "tag": 0},))
     # Query the same UART FIFO after a U-mode bad width; failed MMIO cannot consume a byte.
     yield Case("user-uart-atomic", user_image("LDW Y,[B]\nLDBU Z,[B]", pte=0xffff2017,
         handler="LI I,0xffff2000\nLDW X,[I]\nHALT"),
