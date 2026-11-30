@@ -5,6 +5,49 @@ use dcpu32_user::stat::{
     S_ISGID, S_ISUID, S_ISVTX,
 };
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub enum Layout {
+    #[default]
+    Lines,
+    Columns,
+    Across,
+    Commas,
+    Long,
+}
+
+impl Layout {
+    pub fn uses_width(self) -> bool {
+        matches!(self, Self::Columns | Self::Across | Self::Commas)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Grid {
+    count: usize,
+    columns: usize,
+    pub rows: usize,
+    pub stride: usize,
+    across: bool,
+}
+
+impl Grid {
+    pub fn new(count: usize, longest: usize, width: usize, across: bool) -> Self {
+        let stride = longest + 2;
+        let columns = count.max(1).min((width.saturating_add(2) / stride).max(1));
+        Self { count, columns, rows: count.div_ceil(columns), stride, across }
+    }
+
+    pub fn row(self, row: usize) -> impl Iterator<Item = usize> {
+        (0..self.columns).map(move |column| {
+            if self.across { row * self.columns + column } else { column * self.rows + row }
+        }).take_while(move |&index| index < self.count)
+    }
+}
+
+pub fn block_units(sectors: u64, kibibytes: bool) -> u64 {
+    if kibibytes { sectors.div_ceil(2) } else { sectors }
+}
+
 #[derive(Clone, Copy, Default)]
 pub enum Hidden {
     #[default]
@@ -118,6 +161,27 @@ pub fn permissions(mode: u32) -> [u8; 10] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_orders_entries_in_both_directions_without_empty_cells() {
+        let down = Grid::new(5, 3, 13, false);
+        let across = Grid::new(5, 3, 13, true);
+        assert_eq!(down.rows, 2);
+        assert!(down.row(0).eq([0, 2, 4]));
+        assert!(down.row(1).eq([1, 3]));
+        assert!(across.row(0).eq([0, 1, 2]));
+        assert!(across.row(1).eq([3, 4]));
+        assert_eq!(Grid::new(4, 20, 1, true).rows, 4);
+        assert_eq!(Grid::new(0, 0, 80, false).rows, 0);
+    }
+
+    #[test]
+    fn block_units_round_odd_sector_counts_up_in_kibibytes() {
+        assert_eq!(block_units(0, true), 0);
+        assert_eq!(block_units(1, true), 1);
+        assert_eq!(block_units(3, true), 2);
+        assert_eq!(block_units(3, false), 3);
+    }
 
     #[test]
     fn hidden_entries_distinguish_dot_from_dotfiles() {

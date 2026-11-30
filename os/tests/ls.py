@@ -9,9 +9,11 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 
-def add(archive, name, mode, *, data=None, link=None):
+def add(archive, name, mode, *, data=None, link=None, uid=0, gid=0):
     entry = tarfile.TarInfo(name)
     entry.mode = mode
+    entry.uid = uid
+    entry.gid = gid
     if data is not None:
         entry.size = len(data)
         archive.addfile(entry, BytesIO(data))
@@ -28,20 +30,38 @@ cases = [
     (b"ls -A", b".hidden\nlink\nnested\nrun\nz\n", 0),
     (b"ls -a", b".\n..\n.hidden\nlink\nnested\nrun\nz\n", 0),
     (b"ls -F", b"link@\nnested/\nrun*\nz\n", 0),
+    (b"COLUMNS=14 ls -C", b"link    run\nnested  z\n", 0),
+    (b"COLUMNS=14 ls -x", b"link    nested\nrun     z\n", 0),
+    (b"COLUMNS=14 ls -m", b"link, nested, \nrun, z\n", 0),
+    (b"COLUMNS=2 ls -C", b"link\nnested\nrun\nz\n", 0),
+    (b"COLUMNS=0 ls -C", b"link    nested  run     z\n", 0),
+    (b"COLUMNS=14 ls -lC", b"link    run\nnested  z\n", 0),
+    (b"COLUMNS=14 ls -C1", b"link\nnested\nrun\nz\n", 0),
+    (b"ls -dm z run", b"run, z\n", 0),
     (b"ls -dF link", b"link@\n", 0),
     (b"ls -H link", b"loop\n", 0),
     (b"ls -dHLp link", b"link/\n", 0),
     (b"ls /tree z", b"z\n\n/tree:\nlink\nnested\nrun\nz\n", 0),
     (b"ls -dS z run", b"z\nrun\n", 0),
     (b"ls -dSr z run", b"run\nz\n", 0),
+    (b"ls -dtSc /blocks/two /blocks/one", b"/blocks/one\n/blocks/two\n", 0),
     (b"ls -i z", re.compile(rb"[1-9]\d* z\n"), 0),
     (b"ls -q /quirks", b"a?b\n", 0),
     (b"ls -l link", re.compile(rb"lrwxrwxrwx 1 root root \d+ Jan  1  1970 link -> nested\n"), 0),
     (b"ls -n link", re.compile(rb"lrwxrwxrwx 1 0 0 \d+ Jan  1  1970 link -> nested\n"), 0),
+    (b"ls -Cn1 link", re.compile(rb"lrwxrwxrwx 1 0 0 \d+ Jan  1  1970 link -> nested\n"), 0),
+    (b"ls -ng /blocks/one", b"-rw-r--r-- 1 77 1 Jan  1  1970 /blocks/one\n", 0),
+    (b"ls -no /blocks/one", b"-rw-r--r-- 1 42 1 Jan  1  1970 /blocks/one\n", 0),
+    (b"ls -ngo /blocks/one", b"-rw-r--r-- 1 1 Jan  1  1970 /blocks/one\n", 0),
+    (b"ls -s /blocks", b"total 4\n1 one\n3 two\n", 0),
+    (b"ls -sk /blocks", b"total 2\n1 one\n2 two\n", 0),
+    (b"COLUMNS=13 ls -sC /blocks", b"total 4\n1 one  3 two\n", 0),
     (b"ls -R /tree", b"/tree:\nlink\nnested\nrun\nz\n\n/tree/nested:\nloop\n", 0),
     (b"ls -R /tree/nested", b"/tree/nested:\nloop\n", 0),
     (b"ls -LR /tree/nested", b"/tree/nested:\nloop\nls: /tree/nested/loop: directory cycle\n", 1),
     (b"ls missing z", b"ls: missing: cannot access\nz\n", 1),
+    (b"stty cols 14 && ls -C", b"link    run\nnested  z\n", 0),
+    (b"stty cols 14 && COLUMNS=40 ls -C", b"link    nested  run     z\n", 0),
 ]
 
 with TemporaryDirectory() as directory:
@@ -52,9 +72,13 @@ with TemporaryDirectory() as directory:
         add(archive, "bin", 0o755)
         add(archive, "bin/ls", 0o755, data=binary.read_bytes())
         add(archive, "bin/printf", 0o755, data=binary.with_name("printf").read_bytes())
+        add(archive, "bin/stty", 0o755, data=binary.with_name("stty").read_bytes())
         add(archive, "etc", 0o755)
         add(archive, "etc/passwd", 0o644, data=b"root:x:0:0:root:/:/bin/sh\n")
         add(archive, "etc/group", 0o644, data=b"root:x:0:\n")
+        add(archive, "blocks", 0o755)
+        add(archive, "blocks/one", 0o644, data=b"1", uid=42, gid=77)
+        add(archive, "blocks/two", 0o644, data=bytes(1025))
         add(archive, "quirks", 0o755)
         add(archive, "quirks/a\x01b", 0o644, data=b"")
         add(archive, "tree", 0o755)

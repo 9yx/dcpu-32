@@ -7,12 +7,12 @@ use alloc::{string::String, vec::Vec};
 use dcpu32_programs::{
     accounts, calendar::LocalTime, calendar_format,
     io::{diagnostic, number, write_all},
-    listing::{permissions, Hidden, Mark, Sort, Timestamp},
+    listing::{block_units, permissions, Grid, Hidden, Layout, Mark, Sort, Timestamp},
     startup::Startup,
 };
 use dcpu32_user::{
     allocator::Allocator, close, dirent::DirEntry, fstat, fstatat, isatty, lstat, open, read_dir,
-    readlinkat, stat,
+    readlinkat, stat, tcgetwinsize,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, EIO, ELOOP, ENAMETOOLONG, ENOMEM, O_CLOEXEC, O_DIRECTORY,
@@ -41,9 +41,14 @@ struct Options {
     sort: Sort,
     time: Timestamp,
     follow: Follow,
+    layout: Layout,
+    time_sort: bool,
     directories_as_files: bool,
     inode: bool,
-    long: bool,
+    blocks: bool,
+    kibibytes: bool,
+    omit_user: bool,
+    omit_group: bool,
     numeric: bool,
     quote: bool,
     recursive: bool,
@@ -53,50 +58,65 @@ struct Options {
 impl Options {
     fn flag(&mut self, byte: u8) -> bool {
         match byte {
-            b'1' => (),
+            b'1' if self.long() => (),
+            b'1' => self.layout = Layout::Lines,
             b'a' => self.hidden = Hidden::All,
             b'A' => self.hidden = Hidden::AlmostAll,
-            b'c' => self.time = Timestamp::Changed,
+            b'C' => self.layout = Layout::Columns,
+            b'c' => self.use_time(Timestamp::Changed),
             b'd' => self.directories_as_files = true,
             b'F' => self.mark = Mark::FileType,
             b'H' => self.follow = Follow::Arguments,
             b'L' => self.follow = Follow::All,
             b'f' => self.sort = Sort::DirectoryOrder,
+            b'g' => { self.layout = Layout::Long; self.omit_user = true; }
             b'i' => self.inode = true,
-            b'l' => self.long = true,
-            b'n' => { self.long = true; self.numeric = true; }
+            b'k' => self.kibibytes = true,
+            b'l' => self.layout = Layout::Long,
+            b'm' => self.layout = Layout::Commas,
+            b'n' => { self.layout = Layout::Long; self.numeric = true; }
+            b'o' => { self.layout = Layout::Long; self.omit_group = true; }
             b'p' => self.mark = Mark::Directory,
             b'q' => self.quote = true,
             b'R' => self.recursive = true,
             b'r' => self.reverse = true,
+            b's' => self.blocks = true,
             b'S' if !matches!(self.sort, Sort::DirectoryOrder) => self.sort = Sort::Size,
-            b't' if !matches!(self.sort, Sort::DirectoryOrder) => self.sort = Sort::Time,
+            b't' if !matches!(self.sort, Sort::DirectoryOrder) => {
+                self.time_sort = true;
+                self.sort = Sort::Time;
+            }
             b'S' | b't' => (),
-            b'u' => self.time = Timestamp::Accessed,
+            b'u' => self.use_time(Timestamp::Accessed),
+            b'x' => self.layout = Layout::Across,
             _ => return false,
         }
         true
     }
 
+    fn use_time(&mut self, time: Timestamp) {
+        self.time = time;
+        if self.time_sort && !matches!(self.sort, Sort::DirectoryOrder) {
+            self.sort = Sort::Time;
+        }
+    }
+
+    fn long(&self) -> bool {
+        self.layout == Layout::Long
+    }
+
     fn needs_metadata(&self) -> bool {
-        self.long || self.mark != Mark::None || self.recursive || self.follow == Follow::All
+        self.long() || self.blocks || self.mark != Mark::None || self.recursive || self.follow == Follow::All
             || matches!(self.sort, Sort::Size | Sort::Time)
     }
 
-    fn sort_entries(&self, entries: &mut [Entry], operands: bool) {
+    fn sort_entries(&self, entries: &mut [Entry]) {
         if matches!(self.sort, Sort::DirectoryOrder) {
             return;
         }
         entries.sort_unstable_by(|left, right| {
-            let directories = if operands && !self.directories_as_files {
-                left.is_directory().cmp(&right.is_directory())
-            } else {
-                core::cmp::Ordering::Equal
-            };
-            directories.then_with(|| {
-                let order = self.sort.compare(self.time, (&left.name, &left.info), (&right.name, &right.info));
-                if self.reverse { order.reverse() } else { order }
-            })
+            let order = self.sort.compare(self.time, (&left.name, &left.info), (&right.name, &right.info));
+            if self.reverse { order.reverse() } else { order }
         });
     }
 }
@@ -122,7 +142,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         if !option[1..].iter().all(|&byte| options.flag(byte)) {
             diagnostic(NAME, option, b"unknown option");
-            diagnostic(NAME, b"", b"usage: ls [-1AaFHLRSacdfilnpqrtu] [file...]");
+            diagnostic(NAME, b"", b"usage: ls [-1ACFHLRSacdfgiklmnopqrstux] [file...]");
             return 2;
         }
     }
@@ -130,10 +150,13 @@ fn run(start: &Startup<'_>) -> i32 {
         options.hidden = Hidden::All;
     }
     options.quote |= isatty(1).unwrap_or(false);
+    let width = if options.layout.uses_width() { output_width(start) } else { 0 };
+    let now = if options.long() { clock_gettime(CLOCK_REALTIME).map_or(0, |time| time.tv_sec) } else { 0 };
     let mut listing = Listing {
         options,
         timezone: start.environment().find_map(|item| item.strip_prefix(b"TZ=")).unwrap_or(b"UTC0"),
-        now: clock_gettime(CLOCK_REALTIME).map_or(0, |time| time.tv_sec),
+        width,
+        now,
         line: Vec::new(),
         printed: false,
         status: 0,
@@ -147,9 +170,19 @@ fn run(start: &Startup<'_>) -> i32 {
     listing.status
 }
 
+fn output_width(start: &Startup<'_>) -> usize {
+    start.environment().find_map(|item| item.strip_prefix(b"COLUMNS="))
+        .and_then(|value| core::str::from_utf8(value).ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&width| width != 0)
+        .or_else(|| tcgetwinsize(1).ok().map(|size| usize::from(size.ws_col)).filter(|&width| width != 0))
+        .unwrap_or(80)
+}
+
 struct Listing<'a> {
     options: Options,
     timezone: &'a [u8],
+    width: usize,
     now: i64,
     line: Vec<u8>,
     printed: bool,
@@ -168,20 +201,27 @@ impl Listing<'_> {
     }
 
     fn operands<'a>(&mut self, names: impl Iterator<Item = &'a [u8]>, multiple: bool) -> Result<(), u32> {
-        let mut entries = Vec::new();
+        let mut files = Vec::new();
+        let mut directories = Vec::new();
         for name in names {
             match self.operand_info(name) {
-                Ok(info) => append(&mut entries, Entry { name: copy_name(name)?, info })?,
+                Ok(info) => {
+                    let entry = Entry { name: copy_name(name)?, info };
+                    let group = if entry.is_directory() && !self.options.directories_as_files {
+                        &mut directories
+                    } else {
+                        &mut files
+                    };
+                    append(group, entry)?;
+                }
                 Err(_) => self.error(name, b"cannot access"),
             }
         }
-        self.options.sort_entries(&mut entries, true);
-        for entry in entries {
-            if entry.is_directory() && !self.options.directories_as_files {
-                self.walk(entry.name, multiple)?;
-            } else {
-                self.print_entry(AT_FDCWD, &entry)?;
-            }
+        self.options.sort_entries(&mut files);
+        self.options.sort_entries(&mut directories);
+        self.print_entries(AT_FDCWD, &files)?;
+        for entry in directories {
+            self.walk(entry.name, multiple)?;
         }
         Ok(())
     }
@@ -192,7 +232,7 @@ impl Listing<'_> {
         }
         let info = lstat(name)?;
         if info.st_mode & S_IFMT == S_IFLNK && !self.options.directories_as_files
-            && !self.options.long && self.options.mark != Mark::FileType
+            && !self.options.long() && self.options.mark != Mark::FileType
         {
             if let Ok(target) = stat(name) {
                 if target.st_mode & S_IFMT == S_IFDIR {
@@ -253,7 +293,7 @@ impl Listing<'_> {
             (0, 0)
         };
         let mut entries = self.read_entries(fd)?;
-        self.options.sort_entries(&mut entries, false);
+        self.options.sort_entries(&mut entries);
         if heading || self.options.recursive {
             self.line.clear();
             if self.printed { self.line.push(b'\n'); }
@@ -261,17 +301,15 @@ impl Listing<'_> {
             self.line.extend_from_slice(b":\n");
             self.output()?;
         }
-        if self.options.long {
+        if self.options.long() || self.options.blocks {
             let total = entries.iter().fold(0u64, |sum, entry| sum.saturating_add(entry.info.st_blocks.max(0) as u64));
             self.line.clear();
             self.line.extend_from_slice(b"total ");
-            self.line.extend_from_slice(number(total, &mut [0; 20]));
+            self.line.extend_from_slice(number(block_units(total, self.options.kibibytes), &mut [0; 20]));
             self.line.push(b'\n');
             self.output()?;
         }
-        for entry in &entries {
-            self.print_entry(fd, entry)?;
-        }
+        self.print_entries(fd, &entries)?;
         Ok((identity, entries))
     }
 
@@ -301,18 +339,81 @@ impl Listing<'_> {
         }
     }
 
-    fn print_entry(&mut self, fd: i32, entry: &Entry) -> Result<(), u32> {
-        self.line.clear();
+    fn print_entries(&mut self, fd: i32, entries: &[Entry]) -> Result<(), u32> {
+        match self.options.layout {
+            Layout::Lines | Layout::Long => {
+                for entry in entries {
+                    self.line.clear();
+                    self.append_entry(fd, entry)?;
+                    self.finish_line()?;
+                }
+            }
+            Layout::Columns | Layout::Across => {
+                let longest = entries.iter().map(|entry| self.short_width(entry)).max().unwrap_or(0);
+                let grid = Grid::new(entries.len(), longest, self.width, self.options.layout == Layout::Across);
+                for row in 0..grid.rows {
+                    self.line.clear();
+                    for (column, index) in grid.row(row).enumerate() {
+                        self.line.resize(column * grid.stride, b' ');
+                        self.append_entry(fd, &entries[index])?;
+                    }
+                    self.finish_line()?;
+                }
+            }
+            Layout::Commas => {
+                self.line.clear();
+                for (index, entry) in entries.iter().enumerate() {
+                    if !self.line.is_empty() {
+                        self.line.extend_from_slice(b", ");
+                        let suffix = 2 * usize::from(index + 1 < entries.len());
+                        if self.line.len() + self.short_width(entry) + suffix > self.width {
+                            self.finish_line()?;
+                            self.line.clear();
+                        }
+                    }
+                    self.append_entry(fd, entry)?;
+                }
+                if !entries.is_empty() {
+                    self.finish_line()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn short_width(&self, entry: &Entry) -> usize {
+        let inode = self.options.inode.then(|| number(entry.info.st_ino, &mut [0; 20]).len() + 1);
+        let blocks = self.options.blocks.then(|| number(self.blocks(entry), &mut [0; 20]).len() + 1);
+        entry.name.len() + usize::from(self.mark(entry).is_some()) + inode.unwrap_or(0) + blocks.unwrap_or(0)
+    }
+
+    fn blocks(&self, entry: &Entry) -> u64 {
+        block_units(entry.info.st_blocks.max(0) as u64, self.options.kibibytes)
+    }
+
+    fn mark(&self, entry: &Entry) -> Option<u8> {
+        self.options.mark.suffix(entry.info.st_mode)
+            .filter(|&mark| mark != b'/' || !entry.name.ends_with(b"/"))
+    }
+
+    fn append_entry(&mut self, fd: i32, entry: &Entry) -> Result<(), u32> {
         let info = &entry.info;
         if self.options.inode {
             self.push_number(info.st_ino);
         }
-        if self.options.long {
+        if self.options.blocks {
+            self.push_number(self.blocks(entry));
+        }
+        if self.options.long() {
             self.line.extend_from_slice(&permissions(info.st_mode));
             self.line.push(b' ');
             self.push_number(u64::from(info.st_nlink));
-            self.push_id(info.st_uid, accounts::user_name);
-            self.push_id(info.st_gid, accounts::group_name);
+            if !self.options.omit_user {
+                self.push_id(info.st_uid, accounts::user_name);
+            }
+            if !self.options.omit_group {
+                self.push_id(info.st_gid, accounts::group_name);
+            }
             self.push_number(info.st_size.max(0) as u64);
             let seconds = self.options.time.select(info).tv_sec;
             let format = if (0..180 * 86_400).contains(&self.now.saturating_sub(seconds)) {
@@ -328,16 +429,20 @@ impl Listing<'_> {
             self.line.push(b' ');
         }
         self.push_name(&entry.name);
-        if let Some(mark) = self.options.mark.suffix(info.st_mode) {
-            if mark != b'/' || !entry.name.ends_with(b"/") { self.line.push(mark); }
+        if let Some(mark) = self.mark(entry) {
+            self.line.push(mark);
         }
-        if self.options.long && info.st_mode & S_IFMT == S_IFLNK {
+        if self.options.long() && info.st_mode & S_IFMT == S_IFLNK {
             let mut target = [0u8; PATH_MAX];
             match readlinkat(fd, &entry.name, &mut target) {
                 Ok(len) => { self.line.extend_from_slice(b" -> "); self.push_name(&target[..len]); }
                 Err(_) => self.error(&entry.name, b"cannot read symbolic link"),
             }
         }
+        Ok(())
+    }
+
+    fn finish_line(&mut self) -> Result<(), u32> {
         self.line.push(b'\n');
         self.output()
     }
