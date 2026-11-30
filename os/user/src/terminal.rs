@@ -63,6 +63,18 @@ impl ReadTimer {
     }
 }
 
+#[derive(Clone, Copy)]
+struct InputByte {
+    byte: u8,
+    literal: bool,
+}
+
+enum Received {
+    Data(InputByte),
+    Ignored,
+    Signal,
+}
+
 pub(crate) struct Terminal {
     pub attrs: Termios,
     pub window_size: WinSize,
@@ -70,10 +82,11 @@ pub(crate) struct Terminal {
     length: usize,
     consumed: usize,
     ready: bool,
-    queued: [u8; INPUT_BYTES],
+    queued: [InputByte; INPUT_BYTES],
     first: usize,
     count: usize,
     received: u32,
+    literal_next: bool,
     column: usize,
     software_stopped: bool,
     application_stopped: bool,
@@ -92,10 +105,11 @@ impl Terminal {
             length: 0,
             consumed: 0,
             ready: false,
-            queued: [0; INPUT_BYTES],
+            queued: [InputByte { byte: 0, literal: false }; INPUT_BYTES],
             first: 0,
             count: 0,
             received: 0,
+            literal_next: false,
             column: 0,
             software_stopped: false,
             application_stopped: false,
@@ -109,6 +123,7 @@ impl Terminal {
     pub(crate) fn flush_input(&mut self) {
         self.discard_line();
         self.count = 0;
+        self.literal_next = false;
     }
 
     fn discard_line(&mut self) {
@@ -140,10 +155,36 @@ impl Terminal {
     }
 
     pub(crate) fn set_attrs(&mut self, attrs: Termios) {
+        if attrs.c_cc[VLNEXT] != self.attrs.c_cc[VLNEXT]
+            || attrs.c_lflag & (ICANON | IEXTEN) != (ICANON | IEXTEN)
+        {
+            self.literal_next = false;
+        }
         self.attrs = attrs.supported();
         if self.attrs.c_iflag & IXON == 0 {
             self.software_stopped = false;
         }
+    }
+
+    fn receive_byte(&mut self, byte: u8) -> Received {
+        let byte = self.strip_input(byte);
+        if core::mem::take(&mut self.literal_next) {
+            return Received::Data(InputByte { byte, literal: true });
+        }
+        if self.process_flow(byte) {
+            return Received::Ignored;
+        }
+        if self.process_signal(byte) {
+            return Received::Signal;
+        }
+        let Some(byte) = self.map_input(byte) else { return Received::Ignored; };
+        if byte != 0 && byte == self.attrs.c_cc[VLNEXT]
+            && self.attrs.c_lflag & (ICANON | IEXTEN) == (ICANON | IEXTEN)
+        {
+            self.literal_next = true;
+            return Received::Ignored;
+        }
+        Received::Data(InputByte { byte, literal: false })
     }
 
     pub(crate) fn flow(&mut self, action: u32, mut put: impl FnMut(u8)) {
@@ -212,14 +253,11 @@ impl Terminal {
         let report_pressure = self.input_restart.is_none() && self.input_flow_enabled();
         for _ in 0..256 {
             let Some(byte) = get()? else { break; };
-            let byte = self.strip_input(byte);
-            if self.process_flow(byte) {
-                continue;
-            }
-            if self.process_signal(byte) {
-                break;
-            }
-            let Some(byte) = self.map_input(byte) else { continue; };
+            let byte = match self.receive_byte(byte) {
+                Received::Data(byte) => byte,
+                Received::Ignored => continue,
+                Received::Signal => break,
+            };
             if self.count < INPUT_BYTES {
                 self.queued[(self.first + self.count) % INPUT_BYTES] = byte;
                 self.count += 1;
@@ -232,7 +270,7 @@ impl Terminal {
         Ok(())
     }
 
-    fn read_byte(&mut self, get: &mut impl FnMut() -> Result<Option<u8>, u32>) -> Result<Option<u8>, u32> {
+    fn read_byte(&mut self, get: &mut impl FnMut() -> Result<Option<u8>, u32>) -> Result<Option<InputByte>, u32> {
         if self.count != 0 {
             let byte = self.queued[self.first];
             self.first = (self.first + 1) % INPUT_BYTES;
@@ -240,15 +278,10 @@ impl Terminal {
             return Ok(Some(byte));
         }
         while let Some(byte) = get()? {
-            let byte = self.strip_input(byte);
-            if self.process_flow(byte) {
-                continue;
-            }
-            if self.process_signal(byte) {
-                break;
-            }
-            if let Some(byte) = self.map_input(byte) {
-                return Ok(Some(byte));
+            match self.receive_byte(byte) {
+                Received::Data(byte) => return Ok(Some(byte)),
+                Received::Ignored => (),
+                Received::Signal => break,
             }
         }
         Ok(None)
@@ -278,7 +311,7 @@ impl Terminal {
         output[..line].copy_from_slice(&self.line[self.consumed..self.consumed + line]);
         let queued = (output.len() - line).min(self.count);
         for (index, byte) in output[line..line + queued].iter_mut().enumerate() {
-            *byte = self.queued[(self.first + index) % INPUT_BYTES];
+            *byte = self.queued[(self.first + index) % INPUT_BYTES].byte;
         }
         line + queued
     }
@@ -287,7 +320,7 @@ impl Terminal {
         let line = count.min(self.length - self.consumed);
         self.consume_line(line);
         for _ in line..count {
-            self.echo(self.queued[self.first], &mut put);
+            self.echo(self.queued[self.first].byte, &mut put);
             self.first = (self.first + 1) % INPUT_BYTES;
             self.count -= 1;
         }
@@ -298,7 +331,11 @@ impl Terminal {
     ) -> Result<(), u32> {
         while !self.ready {
             let Some(byte) = self.read_byte(get)? else { break; };
-            self.canonical_byte(byte, put);
+            if byte.literal {
+                self.append_line(byte.byte, put);
+            } else {
+                self.canonical_byte(byte.byte, put);
+            }
         }
         Ok(())
     }
@@ -476,7 +513,13 @@ impl Terminal {
             let word_end = line.iter().rposition(|&byte| !blank(byte));
             let word_start = word_end.and_then(|end| line[..end].iter().rposition(|&byte| blank(byte)));
             self.erase_to(word_start.map_or(0, |index| index + 1), byte, put);
-        } else if self.length < MAX_CANON - 1 {
+        } else {
+            self.append_line(byte, put);
+        }
+    }
+
+    fn append_line(&mut self, byte: u8, put: &mut impl FnMut(u8)) {
+        if self.length < MAX_CANON - 1 {
             // Reserve space for the delimiter even when input fills the line.
             self.line[self.length] = byte;
             self.length += 1;
@@ -505,6 +548,61 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn literal_next_survives_polling_and_quotes_controls_in_both_input_paths() {
+        let mut tty = Terminal::new();
+        tty.attrs.c_iflag |= IXON | ISTRIP;
+        let mut prefix = b"a\x16".iter().copied();
+        tty.poll_input(|| Ok(prefix.next())).unwrap();
+        assert_eq!(tty.raw_available(), 1);
+        assert!(!tty.readable(&mut |_| {}));
+
+        let mut queued = b"\x83\x16\x13".iter().copied();
+        tty.poll_input(|| Ok(queued.next())).unwrap();
+        let mut direct = b"\x16\r\x16\n\x16\x04b\n".iter().copied();
+        assert_eq!(tty.canonical_line(16, |_| {}, || Ok(direct.next())),
+            Ok(Some(b"a\x03\x13\r\n\x04b\n".as_slice())));
+        assert_eq!(tty.take_signal(), None);
+        assert!(!tty.output_stopped());
+        tty.consume_line(8);
+
+        let mut controls = b"\x13\x03z".iter().copied();
+        tty.poll_input(|| Ok(controls.next())).unwrap();
+        assert_eq!(tty.take_signal(), Some(SIGINT));
+        assert!(tty.output_stopped());
+        assert_eq!(controls.next(), Some(b'z'));
+    }
+
+    #[test]
+    fn flushing_or_disabling_literal_next_releases_the_following_byte() {
+        let mut tty = Terminal::new();
+        let mut prefix = Some(0x16);
+        tty.poll_input(|| Ok(prefix.take())).unwrap();
+        tty.flush_input();
+        let mut eof = Some(4);
+        assert_eq!(tty.canonical_line(8, |_| {}, || Ok(eof.take())), Ok(Some(b"".as_slice())));
+        tty.consume_line(0);
+
+        let mut prefix = Some(0x16);
+        tty.poll_input(|| Ok(prefix.take())).unwrap();
+        tty.set_attrs(Termios { c_lflag: IEXTEN | ISIG, ..Termios::INITIAL });
+        let mut interrupt = Some(3);
+        tty.poll_input(|| Ok(interrupt.take())).unwrap();
+        assert_eq!(tty.take_signal(), Some(SIGINT));
+        let mut bytes = b"\x16!".iter().copied();
+        tty.poll_input(|| Ok(bytes.next())).unwrap();
+        let mut raw = [0; 2];
+        assert_eq!(tty.raw_prefix(&mut raw), 2);
+        assert_eq!(&raw, b"\x16!");
+        tty.flush_input();
+
+        let mut attrs = Termios::INITIAL;
+        attrs.c_cc[VLNEXT] = 0;
+        tty.set_attrs(attrs);
+        let mut bytes = b"\0\x16\n".iter().copied();
+        assert_eq!(tty.canonical_line(8, |_| {}, || Ok(bytes.next())), Ok(Some(b"\0\x16\n".as_slice())));
+    }
 
     #[test]
     fn word_erase_removes_trailing_blanks_and_last_word_with_erase_echo() {

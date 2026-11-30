@@ -83,7 +83,7 @@ def check_stty(shell_images, volume, events):
     script = b"""
 initial=$(stty -g </dev/tty) || exit 1
 test -n "$initial" || exit 2
-stty -echo -icanon -icrnl -iexten onlcr ixoff min 0 time 3 intr ^X quit undef werase ^K || exit 3
+stty -echo -icanon -icrnl -iexten onlcr ixoff min 0 time 3 intr ^X quit undef werase ^K lnext ^Y || exit 3
 changed=$(stty -g) || exit 4
 test "$initial" != "$changed" || exit 5
 stty -a > /tmp/modes || exit 6
@@ -107,12 +107,17 @@ stty -g </dev/null > /tmp/out 2> /tmp/error && exit 22
 test ! -s /tmp/out && test -s /tmp/error || exit 23
 stty -g 1>&- 2> /tmp/error && exit 24
 test -s /tmp/error || exit 25
-stty -iexten werase ^K || exit 26
+stty -iexten werase ^K lnext ^Y || exit 26
 extended=$(stty -g) || exit 27
 stty -echo -icanon -icrnl || exit 28
 stty dcpu32-v1:1:0:f:04:7f:15:00:01:00:03:1a:1c:11:13 || exit 29
 test "$(stty -g)" = "$extended" || exit 30
-stty "$initial" || exit 31
+stty iexten || exit 31
+extended=$(stty -g) || exit 32
+stty -iexten werase undef -echo || exit 33
+stty dcpu32-v2:1:0:20f:04:7f:15:00:01:00:03:1a:1c:11:13:0b || exit 34
+test "$(stty -g)" = "$extended" || exit 35
+stty "$initial" || exit 36
 stty -g
 """
     tools = {name: programs[name] for name in ("bin/sh", "bin/cat")}
@@ -120,13 +125,13 @@ stty -g
     disk(volume, tools, {"stty-main": script})
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /stty-main\nexit\n"))
     for image in shell_images:
-        result = run(image, volume, 60_000_000, "--events", events)
+        result = run(image, volume, 70_000_000, "--events", events)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         for line in (b"rows 24 columns 80", b"min = 0;", b"time = 3;", b"intr = ^X;",
-                     b"quit = <undef>;", b"werase = ^K;", b"-iexten", b"-echo", b"-icanon",
+                     b"quit = <undef>;", b"werase = ^K;", b"lnext = ^Y;", b"-iexten", b"-echo", b"-icanon",
                      b"-icrnl", b"onlcr", b"ixoff", b"31 96"):
             assert b"\n" + line + b"\n" in result.stdout, result
-        assert re.search(rb"\ndcpu32-v2:[0-9a-f:]+\n\$ exit\nconsole: stopped\n\Z", result.stdout), result
+        assert re.search(rb"\ndcpu32-v3:[0-9a-f:]+\n\$ exit\nconsole: stopped\n\Z", result.stdout), result
     print("POSIX stty passed with saved settings, window size and rejected changes")
 
 

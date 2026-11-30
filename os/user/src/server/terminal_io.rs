@@ -33,7 +33,7 @@ mod tests {
         },
         termios::{
             Termios, ECHONL, IEXTEN, IGNCR, IXOFF, OCRNL, OPOST, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFLUSH,
-            TCOFLUSH, VMIN, VQUIT, VTIME, VWERASE,
+            TCOFLUSH, VLNEXT, VMIN, VQUIT, VTIME, VWERASE,
         },
         EBADF,
     };
@@ -162,6 +162,30 @@ mod tests {
         assert_eq!(server.terminal.attrs.c_cc[VWERASE], b'#');
         assert_eq!(server.terminal.attrs.c_iflag, Termios::INITIAL.c_iflag | IXOFF);
         assert_eq!(server.dispatch(1, [TCGETATTR_BUFFER, 0, 0, FLOW_LEN], |_| {}, |_| panic!()), [0, FLOW_LEN, 0, 0]);
+    }
+
+    #[test]
+    fn word_erase_wire_clients_preserve_literal_next() {
+        let previous_len = Termios::WERASE_WIRE_LEN as u32;
+        let mut server = Server::new()
+            .with_input_copy(|_, dst| {
+                let mut requested = Termios::INITIAL;
+                requested.c_lflag &= !IEXTEN;
+                requested.c_cc[VWERASE] = b'w';
+                dst.copy_from_slice(&requested.to_wire()[..dst.len()]);
+                Ok(())
+            })
+            .with_buffer_copy(|_, data| {
+                assert_eq!(data.len(), 28);
+                assert_eq!(data[27], b'w');
+                Ok(())
+            });
+        server.terminal.attrs.c_cc[VLNEXT] = b'v';
+        assert_eq!(server.dispatch(1, [TCSETATTR_BUFFER, 0, 0, previous_len], |_| {}, |_| panic!()), [0; 4]);
+        assert_eq!(server.terminal.attrs.c_lflag & IEXTEN, 0);
+        assert_eq!(server.terminal.attrs.c_cc[VWERASE], b'w');
+        assert_eq!(server.terminal.attrs.c_cc[VLNEXT], b'v');
+        assert_eq!(server.dispatch(1, [TCGETATTR_BUFFER, 0, 0, previous_len], |_| {}, |_| panic!()), [0, previous_len, 0, 0]);
     }
 
     #[test]

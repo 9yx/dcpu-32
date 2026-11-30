@@ -6,9 +6,9 @@ use dcpu32_user::{
     tcsetattr, waitpid, write, writev,
     poll::{poll, PollFd, POLLIN, POLLOUT},
     termios::{
-        Termios, ECHO, ECHOK, ECHONL, ICANON, ICRNL, IEXTEN, IGNCR, INLCR, ISTRIP, IXANY, IXOFF, IXON,
+        Termios, ECHO, ECHOK, ECHONL, ICANON, ICRNL, IEXTEN, IGNCR, INLCR, ISIG, ISTRIP, IXANY, IXOFF, IXON,
         OCRNL, ONLCR, OPOST, TCIFLUSH, TCIOFF, TCIOFLUSH, TCION, TCOFLUSH, TCOOFF, TCOON,
-        TCSANOW, VKILL, VMIN, VSTART, VSTOP, VTIME, VWERASE,
+        TCSANOW, VKILL, VLNEXT, VMIN, VSTART, VSTOP, VTIME, VWERASE,
     },
     time::{monotonic_micros, nanosleep, Timespec},
     EAGAIN, EBADF, EINVAL, ENOTTY, F_SETFL, O_NONBLOCK,
@@ -65,6 +65,7 @@ fn run() -> i32 {
     character_modes();
     echo_modes();
     extended_editing();
+    literal_next();
     flow_modes();
     input_flow();
     canonical_reads();
@@ -172,6 +173,19 @@ fn extended_editing() {
     write(1, b"plain editing\n").unwrap();
     let count = read(0, &mut input).unwrap();
     assert_eq!(&input[..count], b"ab#!\n");
+}
+
+fn literal_next() {
+    let mut attrs = Termios::INITIAL;
+    attrs.c_lflag = ICANON | IEXTEN | ISIG;
+    attrs.c_iflag |= IXON;
+    attrs.c_cc[VLNEXT] = b'~';
+    tcsetattr(0, TCSANOW, &attrs).unwrap();
+    assert_eq!(tcgetattr(0), Ok(attrs));
+    write(1, b"literal next\n").unwrap();
+    let mut input = [0; 16];
+    let count = read(0, &mut input).unwrap();
+    assert_eq!(&input[..count], b"a\x03\x13\x04\r\nb\n");
 }
 
 fn flow_modes() {

@@ -55,7 +55,8 @@ typedef unsigned char cc_t;
 #define VSTART 9
 #define VSTOP 10
 #define VWERASE 11
-#define NCCS 12
+#define VLNEXT 12
+#define NCCS 13
 
 struct termios {
     tcflag_t c_iflag;

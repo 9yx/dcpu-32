@@ -17,10 +17,12 @@ const MODES: [&[(&str, u32)]; 3] = [
 const CONTROLS: [(&str, usize); NCCS] = [
     ("eof", VEOF), ("erase", VERASE), ("kill", VKILL), ("eol", VEOL), ("min", VMIN),
     ("time", VTIME), ("intr", VINTR), ("susp", VSUSP), ("quit", VQUIT), ("start", VSTART),
-    ("stop", VSTOP), ("werase", VWERASE),
+    ("stop", VSTOP), ("werase", VWERASE), ("lnext", VLNEXT),
 ];
-const LEGACY_SAVE_PREFIX: &str = "dcpu32-v1:";
-const SAVED_PREFIX: &str = "dcpu32-v2:";
+const SAVED_PREFIX: &str = "dcpu32-v3:";
+const SAVED_FORMATS: [(&str, usize); 3] = [
+    ("dcpu32-v1:", VWERASE), ("dcpu32-v2:", VLNEXT), (SAVED_PREFIX, NCCS),
+];
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands();
@@ -45,12 +47,12 @@ fn run(start: &Startup<'_>) -> i32 {
             report(&mut output, original, size, first.is_some())
         }
         (_, Some(first)) => {
-            if let Some(saved) = str::from_utf8(first).ok().filter(|arg| saved_operand(arg)) {
+            if let Some((saved, controls)) = str::from_utf8(first).ok().and_then(saved_fields) {
                 if args.next().is_some() {
-                    return error(saved.as_bytes(), b"saved settings must be the only operand");
+                    return error(first, b"saved settings must be the only operand");
                 }
-                let Some(attrs) = restore(saved, original) else {
-                    return error(saved.as_bytes(), b"invalid saved settings");
+                let Some(attrs) = restore(saved, controls, original) else {
+                    return error(first, b"invalid saved settings");
                 };
                 return apply_attrs(original, attrs);
             }
@@ -88,7 +90,7 @@ fn configure<'a>(original: Termios, mut args: impl Iterator<Item = &'a [u8]>, ou
                     cols = Some(value);
                 }
             }
-            _ if saved_operand(mode) => return error(arg, b"saved settings must be the only operand"),
+            _ if saved_fields(mode).is_some() => return error(arg, b"saved settings must be the only operand"),
             _ => {
                 if let Some(&(_, index)) = CONTROLS.iter().find(|&&(name, _)| name == mode) {
                     let numeric = matches!(index, VMIN | VTIME);
@@ -181,17 +183,14 @@ fn save(out: &mut Report, attrs: Termios) -> fmt::Result {
     out.write_char('\n')
 }
 
-fn saved_operand(operand: &str) -> bool {
-    operand.starts_with(SAVED_PREFIX) || operand.starts_with(LEGACY_SAVE_PREFIX)
+fn saved_fields(operand: &str) -> Option<(&str, usize)> {
+    SAVED_FORMATS.into_iter().find_map(|(prefix, count)| {
+        operand.strip_prefix(prefix).map(|fields| (fields, count))
+    })
 }
 
-fn restore(saved: &str, original: Termios) -> Option<Termios> {
-    let (fields, legacy) = if let Some(fields) = saved.strip_prefix(LEGACY_SAVE_PREFIX) {
-        (fields, true)
-    } else {
-        (saved.strip_prefix(SAVED_PREFIX)?, false)
-    };
-    let mut parts = fields.split(':');
+fn restore(saved: &str, controls: usize, original: Termios) -> Option<Termios> {
+    let mut parts = saved.split(':');
     let mut fields = [0; 3];
     for (field, modes) in fields.iter_mut().zip(MODES) {
         *field = u32::from_str_radix(parts.next()?, 16).ok()?;
@@ -201,7 +200,6 @@ fn restore(saved: &str, original: Termios) -> Option<Termios> {
         }
     }
     let mut c_cc = original.c_cc;
-    let controls = if legacy { VWERASE } else { NCCS };
     for value in &mut c_cc[..controls] {
         let part = parts.next()?;
         if part.len() != 2 || !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -213,7 +211,7 @@ fn restore(saved: &str, original: Termios) -> Option<Termios> {
     if parts.next().is_some() {
         return None;
     }
-    if legacy {
+    if controls == VWERASE {
         c_lflag = (c_lflag & !IEXTEN) | (original.c_lflag & IEXTEN);
     }
     Some(Termios { c_iflag, c_oflag, c_lflag, c_cc, ..original })
