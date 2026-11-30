@@ -4,7 +4,7 @@ use dcpu32_os_abi::{
     ARCHIVE_PID, GRAPHICS_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
     COPY_TO_CALLER, DEFER_INTERRUPTIBLE, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
-    EVENT_DEADLINE, EVENT_TTY_RECHECK, EVENT_UART, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, RECEIVE_DEADLINE, RECEIVE_UART, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
+    EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_TTY_RECHECK, EVENT_UART, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, RECEIVE_DEADLINE, RECEIVE_UART, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -145,6 +145,7 @@ pub fn receive() -> Option<(u32, Message)> {
 pub enum ServerEvent {
     Call(u32, Message),
     Exit(u32),
+    FileMappingRelease(u64),
     Interrupt(u32),
     Uart,
     TerminalRecheck,
@@ -173,6 +174,9 @@ pub fn receive_event_until(watch_uart: bool, deadline: Option<u64>) -> Option<Se
         (0, EVENT_UART) => ServerEvent::Uart,
         (0, EVENT_TTY_RECHECK) => ServerEvent::TerminalRecheck,
         (0, EVENT_DEADLINE) => ServerEvent::Deadline,
+        (0, EVENT_FILE_MAPPING_RELEASE) => {
+            ServerEvent::FileMappingRelease(u64::from(reply.words[0]) | (u64::from(reply.words[2]) << 32))
+        }
         (0, _) => ServerEvent::Exit(reply.words[0]),
         (pid, _) => ServerEvent::Call(pid, reply.words),
     })

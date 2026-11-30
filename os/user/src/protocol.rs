@@ -170,6 +170,7 @@ pub(crate) const TCSETWINSIZE: u32 = 110;
 // Return a terminal device identity, with and without a descriptor.
 pub(crate) const CTERMID: u32 = 111;
 pub(crate) const TTYNAME: u32 = 112;
+pub(crate) const PUBLISH_FILE_MAPPING: u32 = 113;
 
 pub(crate) const fn terminal_path(device: crate::terminal::TerminalDevice) -> &'static core::ffi::CStr {
     use crate::terminal::TerminalDevice;

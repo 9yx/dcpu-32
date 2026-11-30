@@ -3,7 +3,7 @@ pub use dcpu32_os_abi::vm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ,
     PROT_WRITE,
 };
-use dcpu32_os_abi::vm::{MAP, PROTECT, PUBLISH_PRIVATE, UNMAP};
+use dcpu32_os_abi::vm::{PreparedMapping, FILE_MAPPING_SLOTS, MAP, PROTECT, PUBLISH_FILE_CALLER, UNMAP};
 
 use crate::{
     stat::{S_IFMT, S_IFREG},
@@ -80,8 +80,11 @@ unsafe fn map_file(
             }
             copied += count;
         }
-        let destination = if fixed { address as u32 } else { 0 };
-        invoke(PUBLISH_PRIVATE, staging, [length as u32, protection, copied as u32, destination])
+        let mapping = PreparedMapping {
+            address: staging as u32, length: length as u32, protection, copied: copied as u32,
+            destination: if fixed { address as u32 } else { 0 },
+        };
+        crate::transport::call_read_buffer(crate::protocol::PUBLISH_FILE_MAPPING, fd as u32, &mapping.to_bytes())
             .map(|address| address as *mut u8)
     })();
     if result.is_err() {
@@ -89,6 +92,21 @@ unsafe fn map_file(
         let _ = unsafe { munmap(staging, length) };
     }
     result
+}
+
+/// Publish pages in the current client of the POSIX service.
+pub fn publish_caller(caller: u32, mapping: PreparedMapping, lease: u32) -> Result<u32, u32> {
+    let mask = PAGE_SIZE - 1;
+    if (mapping.address | mapping.destination) & mask != 0
+        || mapping.protection & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
+        || !(1..=FILE_MAPPING_SLOTS as u32).contains(&lease)
+    {
+        return Err(EINVAL);
+    }
+    let reply = crate::transport::invoke(PUBLISH_FILE_CALLER, caller, [
+        mapping.address | mapping.protection, mapping.length, mapping.copied, mapping.destination | lease,
+    ]);
+    if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
 }
 
 /// # Safety

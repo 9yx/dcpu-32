@@ -72,6 +72,7 @@ pub const fn service<'a, D: BlockDevice>(
     Server::with_process_ops(disk, fork_caller, prepare_exec, scratch)
         .with_buffer_copy(copy_to_caller)
         .with_input_copy(copy_from_caller)
+        .with_mapping_publish(dcpu32_user::vm::publish_caller)
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_session(terminal_session)
         .with_terminal_signal(terminal_signal)
@@ -138,6 +139,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 server.process_exited(pid);
                 reset_graphics(pid);
             }
+            ServerEvent::FileMappingRelease(leases) => server.release_file_mappings(leases),
             ServerEvent::Interrupt(pid) => {
                 if !server.cancel_io(pid) || !cancel_deferred(pid) {
                     return 1;

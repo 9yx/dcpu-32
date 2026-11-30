@@ -66,6 +66,8 @@ pub const EVENT_UART: u32 = 2;
 pub const EVENT_TTY_RECHECK: u32 = 3;
 /// The deadline for the POSIX service's event wait has elapsed.
 pub const EVENT_DEADLINE: u32 = 4;
+/// B and X carry the low and high halves of the set of released mapping leases.
+pub const EVENT_FILE_MAPPING_RELEASE: u32 = 5;
 pub const CALL_WRITE_BUFFER: u32 = 10;
 pub const COPY_TO_CALLER: u32 = 11;
 pub const CALL_READ_BUFFER: u32 = 12;

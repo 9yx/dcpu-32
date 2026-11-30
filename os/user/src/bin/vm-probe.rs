@@ -161,6 +161,10 @@ unsafe fn check_altstack(code: *mut u8) {
 unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     if let Some(block) = unsafe { block.as_ref() } {
         let args = unsafe { Args::from_start(block) }.unwrap();
+        if args.get(1) == Some(b"mapping-exec".as_slice()) {
+            assert_tmp_slot_available();
+            exit(0);
+        }
         assert_eq!(args.get(1), Some(b"after-exec".as_slice()));
         assert_eq!(getrlimit(RLIMIT_AS), Ok(EXEC_LIMIT));
         assert_eq!(unsafe { sigaltstack(None) }, Ok(SignalStack::DISABLED));
@@ -176,6 +180,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     unsafe { mappings() };
     unsafe { shared_mappings() };
     unsafe { file_mappings() };
+    unsafe { mapping_file_lifetime() };
     unsafe { check_address_limit() };
     fill_timer_slots();
     match execve(b"/bin/vm-probe", &[b"vm-probe", b"after-exec"], &[]) {
@@ -387,6 +392,65 @@ unsafe fn file_mappings() {
     assert_eq!(mapped.add(PAGE).read_volatile(), b'T');
     close(fd).unwrap();
     munmap(mapped, 3 * PAGE).unwrap();
+}
+
+const MAPPING_SPARE: &[u8] = b"/tmp/vm-spare";
+const MAPPING_CREATE: u32 = dcpu32_user::O_CREAT | dcpu32_user::O_EXCL | dcpu32_user::O_RDWR;
+
+fn assert_tmp_slot_available() {
+    let fd = dcpu32_user::open_mode(MAPPING_SPARE, MAPPING_CREATE, 0o600).unwrap();
+    dcpu32_user::close(fd).unwrap();
+    dcpu32_user::unlink(MAPPING_SPARE).unwrap();
+}
+
+unsafe fn mapping_file_lifetime() {
+    use dcpu32_user::{close, open_mode, unlink, ENOSPC};
+
+    let mut name = *b"/tmp/vm-fill-a";
+    for suffix in b'a'..=b'o' {
+        *name.last_mut().unwrap() = suffix;
+        close(open_mode(&name, MAPPING_CREATE, 0o600).unwrap()).unwrap();
+    }
+    let path = b"/tmp/vm-deleted";
+    for exec in [false, true] {
+        let fd = open_mode(path, MAPPING_CREATE, 0o600).unwrap();
+        assert_eq!(write(fd, b"P"), Ok(1));
+        let mapped = mmap(ptr::null_mut(), 2 * PAGE, RW, MAP_PRIVATE, fd, 0).unwrap();
+        assert_eq!(mapped.read_volatile(), b'P');
+        close(fd).unwrap();
+        unlink(path).unwrap();
+        assert_eq!(open_mode(MAPPING_SPARE, MAPPING_CREATE, 0o600), Err(ENOSPC));
+        // Replace the only resident file page. The EOF page still pins the file.
+        assert_eq!(mmap(mapped, PAGE, RW, PRIVATE | MAP_FIXED, -1, 0), Ok(mapped));
+        assert_eq!(mapped.read_volatile(), 0);
+        assert_eq!(open_mode(MAPPING_SPARE, MAPPING_CREATE, 0o600), Err(ENOSPC));
+
+        let (reader, writer) = pipe().unwrap();
+        let child = fork().unwrap();
+        if child == 0 {
+            close(writer).unwrap();
+            assert_eq!(read(reader, &mut [0]), Ok(1));
+            close(reader).unwrap();
+            if exec {
+                match execve(b"/bin/vm-probe", &[b"vm-probe", b"mapping-exec"], &[]) {
+                    Ok(never) => match never {},
+                    Err(_) => exit(99),
+                }
+            }
+            exit(0);
+        }
+        close(reader).unwrap();
+        munmap(mapped, 2 * PAGE).unwrap();
+        assert_eq!(open_mode(MAPPING_SPARE, MAPPING_CREATE, 0o600), Err(ENOSPC));
+        assert_eq!(write(writer, b"U"), Ok(1));
+        close(writer).unwrap();
+        assert_eq!(waitpid(child, 0), Ok((child, 0)));
+        assert_tmp_slot_available();
+    }
+    for suffix in b'a'..=b'o' {
+        *name.last_mut().unwrap() = suffix;
+        unlink(&name).unwrap();
+    }
 }
 
 unsafe fn shared_mappings() {

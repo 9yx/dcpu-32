@@ -30,6 +30,7 @@ use dcpu32_os_abi::signal::{SIGPIPE, SIGTTIN, SIGTTOU, SIGWINCH, SIGXFSZ};
 pub use crate::filesystem::{ArchivePort, RemoteHandle};
 
 mod locks;
+mod file_mapping;
 mod pipe_io;
 mod poll;
 mod terminal_io;
@@ -102,6 +103,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     files: OpenFiles,
     fork_caller: fn(u32) -> Result<u32, u32>,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
+    publish_mapping: file_mapping::Publish,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
@@ -142,6 +144,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     ) -> Self {
         Self {
             exec_caller,
+            publish_mapping: |_, _, _| Err(ENOSYS),
             copy_caller: |_, _| Err(ENOSYS),
             copy_input: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
@@ -291,6 +294,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if request[0] == FORK {
             return Some(match self.fork(slot, caller) {
                 Ok(child) => [0, child, 0, 0],
+                Err(errno) => [errno, 0, 0, 0],
+            });
+        }
+        if request[0] == PUBLISH_FILE_MAPPING {
+            return Some(match self.publish_file_mapping(slot, caller, request[1], request[3] as usize) {
+                Ok(address) => [0, address, 0, 0],
                 Err(errno) => [errno, 0, 0, 0],
             });
         }

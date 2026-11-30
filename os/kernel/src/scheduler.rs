@@ -12,7 +12,7 @@ use dcpu32_os_abi::{
     task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_GRAPHICS,
     CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
-    EVENT_DEADLINE, EVENT_TTY_RECHECK, EVENT_UART, GETPGID, GETPPID, GETSID, GRAPHICS_PID, GRAPHICS_SLOT, IO_BUFFER_MAX,
+    EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_TTY_RECHECK, EVENT_UART, GETPGID, GETPPID, GETSID, GRAPHICS_PID, GRAPHICS_SLOT, IO_BUFFER_MAX,
     MASKED_EXCHANGE_BUFFER, MAX_TASKS, RECEIVE_DEADLINE, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
     SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
@@ -250,6 +250,7 @@ pub struct Kernel {
     pending: [usize; MAX_TASKS],
     pending_count: usize,
     exited: [u32; MAX_TASKS],
+    released_mappings: u64,
     deferred_interrupts: u32,
     foreground_group: u32,
     sleeping: u32,
@@ -285,6 +286,7 @@ impl Kernel {
             pending: [0; MAX_TASKS],
             pending_count: 0,
             exited: [0; MAX_TASKS],
+            released_mappings: 0,
             deferred_interrupts: 0,
             foreground_group: 1,
             sleeping: 0,
@@ -672,6 +674,13 @@ impl Kernel {
         }
     }
 
+    pub fn notify_mapping_releases(&mut self, leases: u64) {
+        if leases != 0 {
+            self.released_mappings |= leases;
+            self.wake_posix_receiver();
+        }
+    }
+
     fn recheck_terminal(&mut self) {
         self.tty_recheck = true;
         self.wake_posix_receiver();
@@ -683,6 +692,14 @@ impl Kernel {
             return;
         }
         if mode != Receive::Plain {
+            if self.released_mappings != 0 {
+                let leases = core::mem::take(&mut self.released_mappings);
+                self.tasks[server].frame.complete(
+                    0, 0, [leases as u32, EVENT_FILE_MAPPING_RELEASE, (leases >> 32) as u32, 0],
+                );
+                self.tasks[server].state = State::Ready;
+                return;
+            }
             if let Some(pid) = self.exited.iter_mut().find(|pid| **pid != 0) {
                 // Endpoint zero is reserved for events from the kernel.
                 self.tasks[server].frame.complete(0, 0, [core::mem::take(pid), 0, 0, 0]);
@@ -975,6 +992,9 @@ impl Kernel {
             }
             (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE), slot) => {
                 let [length, protection, flags, destination] = frame.payload();
+                if operation == vm::PUBLISH_PRIVATE && destination % vm::PAGE_SIZE != 0 {
+                    return self.tasks[slot].error(EINVAL);
+                }
                 let request = VmRequest {
                     root: frame.root, operation, address: frame.regs[A], length, protection, flags,
                     destination,
@@ -983,6 +1003,20 @@ impl Kernel {
                 match virtual_memory(request) {
                     Ok(address) => self.tasks[slot].frame.complete(0, 0, [address, 0, 0, 0]),
                     Err(error) => self.tasks[slot].error(error),
+                }
+            }
+            (vm::PUBLISH_FILE_CALLER, SERVER) => {
+                let Some(caller) = self.transaction_owner() else { return; };
+                let [source, length, copied, destination] = frame.payload();
+                let page_mask = vm::PAGE_SIZE - 1;
+                let request = VmRequest {
+                    root: self.tasks[caller].frame.root, operation: vm::PUBLISH_PRIVATE,
+                    address: source & !page_mask, length, protection: source & page_mask,
+                    flags: copied, destination, address_limit: self.tasks[caller].address_limit[0],
+                };
+                match virtual_memory(request) {
+                    Ok(address) => self.tasks[SERVER].frame.complete(0, 0, [address, 0, 0, 0]),
+                    Err(error) => self.tasks[SERVER].error(error),
                 }
             }
             (1, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
@@ -1406,6 +1440,22 @@ mod tests {
             [0x5000, 0x400000, 0xa000],
         ], services);
         kernel
+    }
+
+    #[test]
+    fn file_mapping_lease_publication_requires_the_current_posix_transaction() {
+        let mut kernel = boot();
+        let encoded = [vm::START | vm::PROT_READ, vm::PAGE_SIZE, 1, 1];
+        run(&mut kernel, CLIENT, vm::PUBLISH_FILE_CALLER, 1, encoded);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        run(&mut kernel, SERVER, vm::PUBLISH_FILE_CALLER, 1, encoded);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        run(&mut kernel, CLIENT, vm::PUBLISH_PRIVATE, vm::START, [vm::PAGE_SIZE, vm::PROT_READ, 1, 1]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EINVAL);
+
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        kernel.notify_mapping_releases((1 << 63) | 1);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [1, EVENT_FILE_MAPPING_RELEASE, 1 << 31, 0]);
     }
 
     #[test]

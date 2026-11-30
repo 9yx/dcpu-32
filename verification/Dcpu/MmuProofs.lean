@@ -75,15 +75,19 @@ theorem rejected_user_pte (s : State) (kind : Access) (va pte value replacement 
   simp [access, authorize, translate, guard, user, aligned, mapped, denied] <;> rfl
 
 /-- The kernel's file-end marker never authorizes a hardware transaction. -/
-theorem file_end_marker_faults (s : State) (kind : Access) (va value replacement : Word)
+theorem file_end_marker_faults (s : State) (kind : Access) (va pte value replacement : Word)
     (width : Nat) (protection : Fin 8) (user : s.kernel = false)
     (aligned : va.toNat % width = 0)
-    (mapped : leaf s va = some ((0x30 : Word) ||| (protection.val.toUInt32 <<< 1))) :
+    (mapped : leaf s va = some pte)
+    (marker : pte &&& (0xfff : Word) = ((0x30 : Word) ||| (protection.val.toUInt32 <<< (1 : Word)))) :
     access s kind va width value replacement = .error ⟨7 + kind.index, va⟩ := by
-  have denied : kind.accepts ((0x30 : Word) ||| (protection.val.toUInt32 <<< 1)) = false := by
-    clear mapped
+  have denied : kind.accepts ((0x30 : Word) ||| (protection.val.toUInt32 <<< (1 : Word))) = false := by
+    clear marker
     cases kind <;> revert protection <;> decide
-  exact rejected_user_pte s kind va _ value replacement width user aligned mapped denied
+  have rejects : kind.accepts pte = false := by
+    rw [accepts_lower_bits, marker]
+    exact denied
+  exact rejected_user_pte s kind va pte value replacement width user aligned mapped rejects
 
 /-- Even an accepted executable leaf cannot reach a device or a physical hole. -/
 theorem user_executable_outside_ram (s : State) (kind : Access) (va pte value replacement : Word)

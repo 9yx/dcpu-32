@@ -14,12 +14,12 @@ const PAGE: u32 = vm::PAGE_SIZE;
 const _: () = assert!(IO_BUFFER_MAX <= PAGE as usize);
 const ENTRIES: u32 = PAGE / 4;
 const FRAME: u32 = !(PAGE - 1);
-// A reserved, non-present PTE with no frame. Bits 1-3 retain the requested
-// access rights so the trap adapter can distinguish protection from EOF.
+// A reserved, non-present PTE. Bits 1-3 retain the access rights, and the
+// unused physical-page field holds the lease number.
 const FILE_END: u32 = 0x30;
 
 fn file_end(pte: u32) -> bool {
-    pte & !0x0e == FILE_END
+    pte & (!FRAME & !0x0e) == FILE_END
 }
 
 pub enum UserPage {
@@ -75,6 +75,10 @@ impl ForkMemory {
         unsafe { self.release_process_in(0, root) };
     }
 
+    pub fn take_released_mappings(&mut self) -> u64 {
+        self.frames.take_released_leases()
+    }
+
     // The root and its tables belong exclusively to this address space.
     unsafe fn release_process_in(&mut self, base: usize, root: u32) {
         let ram = Ram { base, limit: self.limit };
@@ -82,10 +86,7 @@ impl ForkMemory {
             let table = unsafe { ram.word(root + index * 4).read() } & FRAME;
             if table != 0 {
                 for page in 0..ENTRIES {
-                    let frame = unsafe { ram.word(table + page * 4).read() } & FRAME;
-                    if frame != 0 {
-                        self.frames.release(frame);
-                    }
+                    self.frames.release_entry(unsafe { ram.word(table + page * 4).read() });
                 }
                 self.frames.release(table);
             }
@@ -298,6 +299,7 @@ impl ForkMemory {
             for i in 0..ENTRIES {
                 let pte = unsafe { word(src_table + i * 4).read() };
                 if file_end(pte) {
+                    self.frames.retain_lease(pte / PAGE);
                     unsafe { word(table + i * 4).write(pte) };
                 } else if pte != 0 {
                     let source = pte & FRAME;
@@ -307,6 +309,10 @@ impl ForkMemory {
                     } else {
                         let frame = self.frames.take().expect("validated clone capacity");
                         unsafe { ptr::copy_nonoverlapping(word(source), word(frame), ENTRIES as usize) };
+                        let lease = self.frames.frame_lease(source);
+                        if lease != 0 {
+                            self.frames.attach_lease(frame, lease);
+                        }
                         frame
                     };
                     unsafe { word(table + i * 4).write(frame | (pte & !FRAME)) };

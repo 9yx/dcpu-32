@@ -66,7 +66,7 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     }
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
     // Memory operations are synchronous. Neither borrow escapes the trap.
-    let write_user = |root, address, bytes: &[u8]| unsafe { (&*memory).write_user(root, address, bytes) };
+    let write_user = move |root, address, bytes: &[u8]| unsafe { (&*memory).write_user(root, address, bytes) };
     match cause {
         interrupts::SYSCALL => kernel.syscall_trap(
             frame,
@@ -86,8 +86,15 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     // Apply limits to the process billed for the trap before choosing what
     // to resume, including a process that just entered a blocking syscall.
     kernel.account_kernel(entered, interrupts::now_low());
-    let selected = kernel.selected(write_user);
-    kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
+    let selected = loop {
+        let selected = kernel.selected(write_user);
+        kernel.release_retired(|root| unsafe { (&mut *memory).release_process(root) });
+        let leases = unsafe { (&mut *memory).take_released_mappings() };
+        kernel.notify_mapping_releases(leases);
+        if !selected.is_null() || leases == 0 {
+            break selected;
+        }
+    };
     if timer_irq || kernel.dispatch_quantum() != quantum || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());
     }

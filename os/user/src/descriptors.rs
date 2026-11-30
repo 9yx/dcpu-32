@@ -99,6 +99,7 @@ impl FileDescription {
 /// distinct description can be referenced per descriptor across all tasks.
 pub(crate) struct OpenFiles {
     file: [Option<FileDescription>; OPEN_MAX * MAX_TASKS],
+    mappings: [Option<usize>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
     released_remote: [u32; 2],
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
@@ -115,6 +116,7 @@ impl OpenFiles {
     pub(crate) const fn new() -> Self {
         Self {
             file: [None; OPEN_MAX * MAX_TASKS],
+            mappings: [None; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
             released_remote: [0; 2],
             console: [[false; 2]; MAX_TASKS],
             boot_console: None,
@@ -214,6 +216,22 @@ impl OpenFiles {
     }
 
     fn release(&mut self, file: OpenFile, pid: u32) {
+        self.release_reference(file, Some(pid))
+    }
+
+    pub(crate) fn retain_mapping(&mut self, file: usize) -> Result<u32, u32> {
+        let slot = self.mappings.iter().position(Option::is_none).ok_or(crate::EMFILE)?;
+        self.retain(OpenFile::Filesystem(file));
+        self.mappings[slot] = Some(file);
+        Ok(slot as u32 + 1)
+    }
+
+    pub(crate) fn release_mapping(&mut self, lease: u32) {
+        let file = self.mappings[(lease - 1) as usize].take().expect("active mapping lease");
+        self.release_reference(OpenFile::Filesystem(file), None);
+    }
+
+    fn release_reference(&mut self, file: OpenFile, pid: Option<u32>) {
         match file {
             OpenFile::Filesystem(index) => {
                 let description = self.file(index);
@@ -221,7 +239,9 @@ impl OpenFiles {
                 let description = *description;
                 if !self.locks.is_empty() {
                     if let Some(file) = description.node.locking_file() {
-                        self.locks.clear(file, Owner::Process(pid));
+                        if let Some(pid) = pid {
+                            self.locks.clear(file, Owner::Process(pid));
+                        }
                         if description.refs == 0 {
                             self.locks.clear(file, Owner::Description(index));
                         }
@@ -246,7 +266,7 @@ impl OpenFiles {
                     self.connects.close(index);
                     let socket = self.sockets[index].take().unwrap();
                     for &pending in &socket.pending[..usize::from(socket.count)] {
-                        self.release(OpenFile::Socket(usize::from(pending)), pid);
+                        self.release_reference(OpenFile::Socket(usize::from(pending)), pid);
                     }
                     if let Some((input, output)) = socket.queues {
                         self.pipes.release(input, End::Read);

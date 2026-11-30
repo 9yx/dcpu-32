@@ -183,13 +183,15 @@ impl Tables {
         self.allocate_tables(&target, frames);
         for page in Self::pages(target.clone()) {
             let entry = self.entry(page).expect("preallocated table");
-            let old = unsafe { entry.read() } & FRAME;
-            let frame = if old == 0 || frames.shared_refs(old) > 1 {
+            let old = unsafe { entry.read() };
+            let previous_frame = old & FRAME;
+            let frame = if old == 0 || file_end(old) || frames.shared_refs(previous_frame) > 1 {
                 let frame = frames.take().expect("validated mapping capacity");
-                frames.release(old);
+                frames.release_entry(old);
                 frame
             } else {
-                old
+                frames.detach_lease(previous_frame);
+                previous_frame
             };
             frames.set_shared(frame, flags & MAP_SHARED != 0);
             unsafe {
@@ -203,20 +205,24 @@ impl Tables {
     fn publish_private(&self, request: VmRequest, frames: &mut FramePool) -> Result<u32, u32> {
         let length = rounded_length(request.length)?;
         let copied = request.flags;
-        if copied > length {
+        let lease = request.destination & !FRAME;
+        if copied > length || (lease != 0 && !frames.unused_lease(lease)) {
             return Err(EINVAL);
         }
         let rights = protection(request.protection)?;
         let source = range(request.address, length)?;
-        let destination = if request.destination == 0 {
+        let fixed = request.destination & FRAME;
+        let destination = if fixed == 0 {
             source.clone()
         } else {
-            range(request.destination, length)?
+            range(fixed, length)?
         };
         for page in Self::pages(source.clone()) {
             let pte = self.mapping(page);
             let frame = pte & FRAME;
-            if pte & !FRAME != 0x17 || !frames.allocated(frame) || frames.shared_refs(frame) != 0 {
+            if pte & !FRAME != 0x17 || !frames.allocated(frame)
+                || frames.shared_refs(frame) != 0 || frames.frame_lease(frame) != 0
+            {
                 return Err(EFAULT);
             }
         }
@@ -242,7 +248,8 @@ impl Tables {
             let initialized = copied.saturating_sub(offset).min(PAGE);
             let entry = if initialized == 0 {
                 frames.release(frame);
-                FILE_END | (rights & 0x0e)
+                frames.retain_lease(lease);
+                (lease * PAGE) | FILE_END | (rights & 0x0e)
             } else {
                 if initialized < PAGE {
                     unsafe {
@@ -253,9 +260,12 @@ impl Tables {
                         )
                     };
                 }
+                if lease != 0 {
+                    frames.attach_lease(frame, lease);
+                }
                 frame | rights
             };
-            frames.release(unsafe { new.replace(entry) } & FRAME);
+            frames.release_entry(unsafe { new.replace(entry) });
         }
         for index in Self::directories(&source) {
             let table = self.table(index).expect("validated source table");
@@ -272,7 +282,7 @@ impl Tables {
                 let end = (target.end - start).min(TABLE_SIZE) / PAGE;
                 for index in first..end {
                     let entry = self.ram.word(table + index * 4);
-                    frames.release(unsafe { entry.replace(0) } & FRAME);
+                    frames.release_entry(unsafe { entry.replace(0) });
                 }
                 self.release_empty_table(index, table, frames);
             }
@@ -288,7 +298,7 @@ impl Tables {
             let entry = self.entry(page).expect("validated table");
             let pte = unsafe { entry.read() };
             let changed = if file_end(pte) {
-                FILE_END | (protection & 0x0e)
+                (pte & FRAME) | FILE_END | (protection & 0x0e)
             } else {
                 (pte & FRAME) | protection
             };
@@ -331,7 +341,8 @@ mod tests {
             }
 
             let publish = VmRequest {
-                operation: PUBLISH_PRIVATE, protection: PROT_READ, flags: PAGE + 1, destination, ..staging
+                operation: PUBLISH_PRIVATE, protection: PROT_READ, flags: PAGE + 1,
+                destination: destination | 1, ..staging
             };
             let last = VmRequest { operation: PROTECT, address: source + 2 * PAGE, length: PAGE, ..staging };
             let denied = VmRequest { protection: PROT_READ, ..last };
@@ -363,8 +374,10 @@ mod tests {
             assert!(matches!(ram.user_page(root, beyond), UserPage::FileEnd(PROT_READ)));
             unsafe {
                 memory.release_process_in(base, child);
-                memory.release_process_in(base, root);
             }
+            assert_eq!(memory.take_released_mappings(), 0);
+            unsafe { memory.release_process_in(base, root) };
+            assert_eq!(memory.take_released_mappings(), 1);
             assert_eq!(memory.frames.available(), 40);
         }
     }
