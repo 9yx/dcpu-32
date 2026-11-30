@@ -1441,6 +1441,12 @@ check-cwd --arguments $pattern "$pattern"
 pattern='*.txt'
 check-cwd --arguments $pattern "$pattern"
 check-cwd --arguments /glob/*/sub/file */s*/f?le *//
+(
+    ulimit -S -n 4
+    set -- /glob/[ab]*/s*/f?le
+    ulimit -S -n 16
+    check-cwd --arguments "$@"
+)
 check-cwd --arguments broken* [ab]/sub/*
 cat <literal*.data | wc -c
 cat ?.[t]xt | wc -c
@@ -2313,6 +2319,7 @@ test -f /too-big && test ! -e .mv-* && cat dest
                         b"[A.txt]\n[a space.txt]\n[b.txt]\n[*.txt]\n"
                         b"[/glob/a/sub/file]\n[/glob/b/sub/file]\n[/glob/sym/sub/file]\n"
                         b"[a/sub/file]\n[b/sub/file]\n[sym/sub/file]\n[a//]\n[b//]\n[sym//]\n"
+                        b"[/glob/a/sub/file]\n[/glob/b/sub/file]\n"
                         b"[broken-link]\n[a/sub/file]\n[b/sub/file]\n3\n2\n"
                         b"[A.txt]\n[b.txt]\n[literal*.data]\n[*.txt]\n[f]\n[*.txt]\n[*.txt]\n[f]\n"
                         b"[A.txt]\n[a space.txt]\n[b.txt]\n"

@@ -18,7 +18,7 @@ pub use exec::{execvp, execvp_iter};
 mod filesystem;
 pub mod format;
 #[cfg(target_arch = "dcpu32")]
-mod glob;
+pub mod glob;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod integer;
 pub mod lock;

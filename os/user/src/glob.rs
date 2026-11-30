@@ -5,7 +5,7 @@ use core::ffi::CStr;
 use crate::{
     allocator::Buffer,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_UNKNOWN},
-    pattern::{Component, Pattern, FNM_NOESCAPE, FNM_PERIOD},
+    pattern::{Component, Pattern, FNM_NOESCAPE},
     stat::{S_IFDIR, S_IFMT},
     AT_EACCESS, ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_RDONLY, PATH_MAX, X_OK,
 };
@@ -41,11 +41,30 @@ pub(crate) fn expand(
     on_error: impl FnMut(&CStr, u32) -> bool,
     on_match: impl FnMut(&[u8], bool) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if pattern.is_empty() {
+    let match_flags = if flags & GLOB_NOESCAPE != 0 { FNM_NOESCAPE } else { 0 };
+    search(Pattern::posix(pattern, match_flags), flags, false, on_error, on_match)
+}
+
+/// Visit paths that match a shell field with quote metadata. The caller
+/// handles sorting and unmatched fields. Returns false if traversal ran
+/// out of memory or the visitor asked to stop by returning false.
+pub fn expand_shell(pattern: Pattern<'_>, mut visit: impl FnMut(&[u8]) -> bool) -> bool {
+    search(pattern, 0, true, |_, _| false, |path, _| {
+        if visit(path) { Ok(()) } else { Err(Error::NoSpace) }
+    }).is_ok()
+}
+
+fn search(
+    pattern: Pattern<'_>, flags: i32, shell: bool,
+    on_error: impl FnMut(&CStr, u32) -> bool,
+    on_match: impl FnMut(&[u8], bool) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let bytes = pattern.bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
         return Ok(());
     }
     let mut search = Search {
-        pattern, flags, on_error, on_match, path: [0; PATH_MAX],
+        pattern: pattern.filename(), flags, shell, on_error, on_match, path: [0; PATH_MAX],
         pending: Buffer::new(), branches: Buffer::new(),
     };
     search.follow(0, 0, None)?;
@@ -61,8 +80,9 @@ pub(crate) fn expand(
 }
 
 struct Search<'a, E, M> {
-    pattern: &'a [u8],
+    pattern: Pattern<'a>,
     flags: i32,
+    shell: bool,
     on_error: E,
     on_match: M,
     path: [u8; PATH_MAX],
@@ -76,31 +96,24 @@ where
     M: FnMut(&[u8], bool) -> Result<(), Error>,
 {
     fn follow(&mut self, mut len: usize, mut at: usize, mut kind: Option<u8>) -> Result<(), Error> {
-        let pattern = self.pattern;
-        let no_escape = self.flags & GLOB_NOESCAPE != 0;
-        let match_flags = FNM_PERIOD | if no_escape { FNM_NOESCAPE } else { 0 };
+        let bytes = self.pattern.bytes();
+        let matched_component = kind.is_some();
         loop {
-            let separators = pattern[at..].iter().take_while(|&&byte| byte == b'/').count();
+            let separators = bytes[at..].iter().take_while(|&&byte| byte == b'/').count();
             if len + separators >= PATH_MAX {
                 return Ok(());
             }
             self.path[len..len + separators].fill(b'/');
             len += separators;
             at += separators;
-            if at == pattern.len() {
-                return self.finish(len, kind);
+            if at == bytes.len() {
+                return if self.shell && !matched_component { Ok(()) } else { self.finish(len, kind) };
             }
 
-            let end = pattern[at..].iter().position(|&byte| byte == b'/')
-                .map_or(pattern.len(), |offset| at + offset);
-            let mut component = &pattern[at..end];
-            // A quoted slash still separates pathname components.
-            if end < pattern.len() && !no_escape
-                && component.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 == 1
-            {
-                component = &component[..component.len() - 1];
-            }
-            match Pattern::component(component, match_flags, &mut self.path[len..PATH_MAX - 1]) {
+            let end = bytes[at..].iter().position(|&byte| byte == b'/')
+                .map_or(bytes.len(), |offset| at + offset);
+            let component = self.pattern.slice(at, end);
+            match component.component(end < bytes.len(), &mut self.path[len..PATH_MAX - 1]) {
                 Component::Literal(n) => {
                     if n != 0 {
                         kind = None;
@@ -148,6 +161,7 @@ where
             for entry in &entries[..count] {
                 let name = entry.name();
                 if name.is_empty() || name.contains(&b'/') || len + name.len() >= PATH_MAX
+                    || (self.shell && matches!(name, b"." | b".."))
                     || !matcher.matches(name)
                 {
                     continue;
@@ -155,7 +169,7 @@ where
                 let end = len + name.len();
                 self.path[len..end].copy_from_slice(name);
                 let kind = entry.d_type;
-                if suffix == self.pattern.len() {
+                if suffix == self.pattern.bytes().len() {
                     self.finish(end, Some(kind))?;
                 } else if self.is_directory(end, kind)? {
                     let start = self.pending.len();

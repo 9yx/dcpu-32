@@ -22,7 +22,7 @@ pub struct Pattern<'a> {
 }
 
 impl<'a> Pattern<'a> {
-    fn posix(text: &'a [u8], flags: u32) -> Self {
+    pub(crate) fn posix(text: &'a [u8], flags: u32) -> Self {
         Self { text, quoted: &[], offset: 0, flags }
     }
 
@@ -75,17 +75,29 @@ impl<'a> Pattern<'a> {
         }
     }
 
-    /// Return the unescaped bytes of a component if it has no active wildcard.
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn filename(self) -> Self {
+        Self { flags: self.flags | FNM_PERIOD, ..self }
+    }
+
+    /// Return the literal bytes of a path component if it has no active wildcard.
     /// An incomplete escape represents a pattern that cannot match a name.
     #[cfg(target_arch = "dcpu32")]
-    pub(crate) fn component(text: &'a [u8], flags: u32, dest: &mut [u8]) -> Component<'a> {
-        let pattern = Self::posix(text, flags);
+    pub(crate) fn component(mut self, followed_by_slash: bool, dest: &mut [u8]) -> Component<'a> {
+        // A quoted slash still separates pathname components.
+        if followed_by_slash && self.flags & FNM_NOESCAPE == 0
+            && self.text.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 == 1
+        {
+            self = self.slice(0, self.text.len() - 1);
+        }
         let (mut at, mut len) = (0, 0);
-        while at < text.len() {
-            if matches!(text[at], b'*' | b'?') || (text[at] == b'[' && pattern.bracket(at + 1, 0).is_some()) {
-                return Component::Wildcard(pattern);
+        while at < self.text.len() {
+            if self.unquoted(at) && (matches!(self.text[at], b'*' | b'?')
+                || (self.text[at] == b'[' && self.bracket(at + 1, 0).is_some()))
+            {
+                return Component::Wildcard(self);
             }
-            let Some((byte, next)) = pattern.literal(at) else { return Component::NoMatch; };
+            let Some((byte, next)) = self.literal(at) else { return Component::NoMatch; };
             if let Some(slot) = dest.get_mut(len) {
                 *slot = byte;
             }
