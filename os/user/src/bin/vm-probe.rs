@@ -175,6 +175,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     unsafe { check_virtual_size() };
     unsafe { mappings() };
     unsafe { shared_mappings() };
+    unsafe { file_mappings() };
     unsafe { check_address_limit() };
     fill_timer_slots();
     match execve(b"/bin/vm-probe", &[b"vm-probe", b"after-exec"], &[]) {
@@ -271,7 +272,7 @@ unsafe fn mappings() {
     let hint = 0x4040_0000 as *mut u8;
     assert_eq!(mmap(hint, 0, RW, PRIVATE, -1, 0), Err(EINVAL));
     assert_eq!(mmap(hint, 1, PROT_WRITE | PROT_EXEC, PRIVATE, -1, 0), Err(EACCES));
-    assert_eq!(mmap(hint, PAGE, RW, MAP_PRIVATE, 1, 0), Err(EOPNOTSUPP));
+    assert_eq!(mmap(hint, PAGE, RW, MAP_SHARED, 1, 0), Err(EOPNOTSUPP));
     let base = mmap(ptr::null_mut(), 2 * PAGE + 7, RW, PRIVATE, -1, 0).unwrap();
     assert_eq!(base as u32, START);
     let middle = base.add(PAGE);
@@ -336,6 +337,56 @@ unsafe fn mappings() {
     munmap(code, PAGE).unwrap(); // Holes are harmless.
     assert_eq!(base.read_volatile(), 25);
     // Keep the mapping occupied so successful exec retires it with the old root.
+}
+
+unsafe fn file_mappings() {
+    use dcpu32_user::{close, lseek, open, pread, EBADF, ENODEV, O_RDONLY, SEEK_CUR, SEEK_SET};
+    use dcpu32_user::signal::SIGBUS;
+
+    let path = b"/map-source";
+    let fd = open(path, O_RDONLY).unwrap();
+    assert_eq!(lseek(fd, 37, SEEK_SET), Ok(37));
+    let file_offset = PAGE as i64;
+    let no_hint = ptr::null_mut();
+    assert_eq!(mmap(no_hint, PAGE, RW, MAP_PRIVATE, fd, 1), Err(EINVAL));
+    assert_eq!(mmap(no_hint, PAGE, RW, MAP_PRIVATE, -1, 0), Err(EBADF));
+    let dir = open(b"/bin", O_RDONLY).unwrap();
+    assert_eq!(mmap(no_hint, PAGE, PROT_READ, MAP_PRIVATE, dir, 0), Err(ENODEV));
+    close(dir).unwrap();
+
+    let mapped = mmap(no_hint, 3 * PAGE, RW, MAP_PRIVATE, fd, file_offset).unwrap();
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(37));
+    close(fd).unwrap();
+    assert_eq!(mapped.read_volatile(), b'B');
+    assert_eq!(mapped.add(PAGE - 1).read_volatile(), b'B');
+    assert_eq!(mapped.add(PAGE).read_volatile(), b'T');
+    assert_eq!(mapped.add(PAGE + 12).read_volatile(), b'T');
+    assert_eq!(mapped.add(PAGE + 13).read_volatile(), 0);
+    assert_eq!(mapped.add(2 * PAGE - 1).read_volatile(), 0);
+    mapped.write_volatile(b'P');
+    let eof = mapped.add(2 * PAGE);
+    for (protection, signal) in [(PROT_READ, SIGBUS), (PROT_NONE, SIGSEGV)] {
+        let child = fork().unwrap();
+        if child == 0 {
+            assert_eq!(mapped.read_volatile(), b'P');
+            mprotect(eof, PAGE, protection).unwrap();
+            eof.read_volatile();
+            exit(99);
+        }
+        assert_eq!(waitpid(child, 0), Ok((child, signal)));
+    }
+
+    let fd = open(path, O_RDONLY).unwrap();
+    let mut original = [0];
+    assert_eq!(pread(fd, &mut original, file_offset), Ok(1));
+    assert_eq!(original[0], b'B');
+    assert_eq!(mmap(mapped, PAGE, PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0), Err(EACCES));
+    assert_eq!(mapped.read_volatile(), b'P');
+    assert_eq!(mmap(mapped, PAGE, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0), Ok(mapped));
+    assert_eq!(mapped.read_volatile(), b'A');
+    assert_eq!(mapped.add(PAGE).read_volatile(), b'T');
+    close(fd).unwrap();
+    munmap(mapped, 3 * PAGE).unwrap();
 }
 
 unsafe fn shared_mappings() {

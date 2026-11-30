@@ -1,8 +1,12 @@
-//! Anonymous virtual-memory operations and the reserved user address range.
+//! Virtual-memory operations and the reserved user address range.
 
 pub const MAP: u32 = 43;
 pub const UNMAP: u32 = 44;
 pub const PROTECT: u32 = 45;
+/// Publish prepared private pages. A is the staging address, B the length,
+/// C the requested protection, X the byte count read, and Y the fixed
+/// destination or zero to publish in place.
+pub const PUBLISH_PRIVATE: u32 = 71;
 
 pub const PAGE_SIZE: u32 = 4096;
 pub const START: u32 = 0x4000_0000;

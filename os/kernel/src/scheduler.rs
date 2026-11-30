@@ -233,6 +233,7 @@ pub struct VmRequest {
     pub length: u32,
     pub protection: u32,
     pub flags: u32,
+    pub destination: u32,
     pub address_limit: u32,
 }
 
@@ -972,10 +973,11 @@ impl Kernel {
             (process_abi::READ_ARGUMENTS, caller) if !self.is_service(caller) => {
                 self.read_process_arguments(caller, frame.regs[A], frame.regs[B], frame.regs[C] as usize, &mut transfer);
             }
-            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT), slot) => {
-                let [length, protection, flags, _] = frame.payload();
+            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE), slot) => {
+                let [length, protection, flags, destination] = frame.payload();
                 let request = VmRequest {
                     root: frame.root, operation, address: frame.regs[A], length, protection, flags,
+                    destination,
                     address_limit: self.tasks[slot].address_limit[0],
                 };
                 match virtual_memory(request) {

@@ -1,5 +1,5 @@
 //! Anonymous page mappings owned by the current address space.
-use super::{publish_code, ForkMemory, FramePool, Ram, EFAULT, EINVAL, ENOMEM, ENTRIES, FRAME, PAGE};
+use super::{file_end, publish_code, ForkMemory, FramePool, Ram, EFAULT, EINVAL, ENOMEM, ENTRIES, FILE_END, FRAME, PAGE};
 use crate::scheduler::VmRequest;
 use core::{ops::Range, ptr};
 use dcpu32_os_abi::vm::*;
@@ -25,6 +25,7 @@ impl ForkMemory {
         let tables = Tables { ram, root };
         match request.operation {
             MAP => tables.map(request, &mut self.frames),
+            PUBLISH_PRIVATE => tables.publish_private(request, &mut self.frames),
             UNMAP => tables.unmap(range(request.address, rounded_length(request.length)?)?, &mut self.frames),
             PROTECT => {
                 let flags = protection(request.protection)?;
@@ -93,6 +94,29 @@ impl Tables {
         (range.start / TABLE_SIZE)..range.end.div_ceil(TABLE_SIZE)
     }
 
+    fn missing_tables(&self, range: &Range<u32>) -> u32 {
+        Self::directories(range).filter(|&index| self.table(index).is_none()).count() as u32
+    }
+
+    fn allocate_tables(&self, range: &Range<u32>, frames: &mut FramePool) {
+        for index in Self::directories(range) {
+            if self.table(index).is_none() {
+                let page = frames.take().expect("validated mapping capacity");
+                unsafe {
+                    ptr::write_bytes(self.ram.word(page), 0, ENTRIES as usize);
+                    self.directory(index).write(page | 1);
+                }
+            }
+        }
+    }
+
+    fn release_empty_table(&self, index: u32, table: u32, frames: &mut FramePool) {
+        if (0..ENTRIES).all(|entry| unsafe { self.ram.word(table + entry * 4).read() } == 0) {
+            unsafe { self.directory(index).write(0) };
+            frames.release(table);
+        }
+    }
+
     fn find(&self, hint: u32, length: u32) -> Result<Range<u32>, u32> {
         if let Ok(hint) = range(hint & FRAME, length) {
             if Self::pages(hint.clone()).all(|page| self.mapping(page) == 0) {
@@ -136,6 +160,8 @@ impl Tables {
             let pte = self.mapping(page);
             if pte == 0 {
                 added += 1;
+            } else if fixed && file_end(pte) {
+                replacements += 1;
             } else if !fixed || !frames.allocated(pte & FRAME) {
                 return Err(EFAULT);
             } else if frames.shared_refs(pte & FRAME) > 1 {
@@ -147,22 +173,14 @@ impl Tables {
         {
             return Err(ENOMEM);
         }
-        let tables = Self::directories(&target).filter(|&index| self.table(index).is_none()).count() as u32;
+        let tables = self.missing_tables(&target);
         if tables + added + replacements > frames.available() {
             return Err(ENOMEM);
         }
 
         // All ranges and frame allocations have been validated. In particular,
         // a failing fixed mapping cannot discard an existing page.
-        for index in Self::directories(&target) {
-            if self.table(index).is_none() {
-                let page = frames.take().expect("validated mapping capacity");
-                unsafe {
-                    ptr::write_bytes(self.ram.word(page), 0, ENTRIES as usize);
-                    self.directory(index).write(page | 1);
-                }
-            }
-        }
+        self.allocate_tables(&target, frames);
         for page in Self::pages(target.clone()) {
             let entry = self.entry(page).expect("preallocated table");
             let old = unsafe { entry.read() } & FRAME;
@@ -182,6 +200,70 @@ impl Tables {
         Ok(target.start)
     }
 
+    fn publish_private(&self, request: VmRequest, frames: &mut FramePool) -> Result<u32, u32> {
+        let length = rounded_length(request.length)?;
+        let copied = request.flags;
+        if copied > length {
+            return Err(EINVAL);
+        }
+        let rights = protection(request.protection)?;
+        let source = range(request.address, length)?;
+        let destination = if request.destination == 0 {
+            source.clone()
+        } else {
+            range(request.destination, length)?
+        };
+        for page in Self::pages(source.clone()) {
+            let pte = self.mapping(page);
+            let frame = pte & FRAME;
+            if pte & !FRAME != 0x17 || !frames.allocated(frame) || frames.shared_refs(frame) != 0 {
+                return Err(EFAULT);
+            }
+        }
+        for page in Self::pages(destination.clone()) {
+            let pte = self.mapping(page);
+            if pte != 0 && !file_end(pte) && !frames.allocated(pte & FRAME) {
+                return Err(EFAULT);
+            }
+        }
+        if self.missing_tables(&destination) > frames.available() {
+            return Err(ENOMEM);
+        }
+        self.allocate_tables(&destination, frames);
+
+        // Move in overlap order. Each source is cleared before reuse and no
+        // fallible operations remain once a destination is replaced.
+        let backwards = destination.start > source.start;
+        for index in 0..length / PAGE {
+            let offset = if backwards { length - (index + 1) * PAGE } else { index * PAGE };
+            let old = self.entry(source.start + offset).expect("validated source");
+            let new = self.entry(destination.start + offset).expect("preallocated table");
+            let frame = unsafe { old.replace(0) } & FRAME;
+            let initialized = copied.saturating_sub(offset).min(PAGE);
+            let entry = if initialized == 0 {
+                frames.release(frame);
+                FILE_END | (rights & 0x0e)
+            } else {
+                if initialized < PAGE {
+                    unsafe {
+                        ptr::write_bytes(
+                            self.ram.word(frame).cast::<u8>().add(initialized as usize),
+                            0,
+                            (PAGE - initialized) as usize,
+                        )
+                    };
+                }
+                frame | rights
+            };
+            frames.release(unsafe { new.replace(entry) } & FRAME);
+        }
+        for index in Self::directories(&source) {
+            let table = self.table(index).expect("validated source table");
+            self.release_empty_table(index, table, frames);
+        }
+        Ok(destination.start)
+    }
+
     fn unmap(&self, target: Range<u32>, frames: &mut FramePool) -> Result<u32, u32> {
         for index in Self::directories(&target) {
             if let Some(table) = self.table(index) {
@@ -192,10 +274,7 @@ impl Tables {
                     let entry = self.ram.word(table + index * 4);
                     frames.release(unsafe { entry.replace(0) } & FRAME);
                 }
-                if (0..ENTRIES).all(|entry| unsafe { self.ram.word(table + entry * 4).read() } == 0) {
-                    unsafe { self.directory(index).write(0) };
-                    frames.release(table);
-                }
+                self.release_empty_table(index, table, frames);
             }
         }
         Ok(0)
@@ -207,7 +286,13 @@ impl Tables {
         }
         for page in Self::pages(target) {
             let entry = self.entry(page).expect("validated table");
-            unsafe { entry.write((entry.read() & FRAME) | protection) };
+            let pte = unsafe { entry.read() };
+            let changed = if file_end(pte) {
+                FILE_END | (protection & 0x0e)
+            } else {
+                (pte & FRAME) | protection
+            };
+            unsafe { entry.write(changed) };
         }
         Ok(0)
     }
@@ -216,7 +301,73 @@ impl Tables {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::UserPage;
     use std::vec;
+
+    #[test]
+    fn publishes_private_pages_in_either_overlap_direction() {
+        for (source, destination) in [(START, START + PAGE), (START + PAGE, START)] {
+            let mut memory = ForkMemory::new();
+            let limit = 48 * PAGE;
+            let mut words = vec![0u32; limit as usize / 4];
+            let base = words.as_mut_ptr() as usize;
+            memory.configure(8 * PAGE, limit);
+            let root = PAGE;
+            let ram = Ram { base, limit };
+            let tables = Tables { ram: Ram { base, limit }, root };
+            let staging = VmRequest {
+                root, operation: MAP, address: source, length: 3 * PAGE,
+                protection: PROT_READ | PROT_WRITE, flags: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                destination: 0, address_limit: RLIM_INFINITY,
+            };
+            assert_eq!(unsafe { memory.virtual_memory_in(base, staging) }, Ok(source));
+            let displaced = if destination > source { destination + 2 * PAGE } else { destination };
+            let previous = VmRequest { address: displaced, length: PAGE, ..staging };
+            assert_eq!(unsafe { memory.virtual_memory_in(base, previous) }, Ok(displaced));
+            let previous_frame = tables.mapping(displaced) & FRAME;
+            for index in 0..3 {
+                let frame = tables.mapping(source + index * PAGE) & FRAME;
+                unsafe { ram.word(frame).write(0x4433_2200 | (index + 1)) };
+            }
+
+            let publish = VmRequest {
+                operation: PUBLISH_PRIVATE, protection: PROT_READ, flags: PAGE + 1, destination, ..staging
+            };
+            let last = VmRequest { operation: PROTECT, address: source + 2 * PAGE, length: PAGE, ..staging };
+            let denied = VmRequest { protection: PROT_READ, ..last };
+            assert_eq!(unsafe { memory.virtual_memory_in(base, denied) }, Ok(0));
+            let available = memory.frames.available();
+            assert_eq!(unsafe { memory.virtual_memory_in(base, publish) }, Err(EFAULT));
+            assert_eq!(tables.mapping(displaced) & FRAME, previous_frame);
+            assert_eq!(memory.frames.available(), available);
+            assert_eq!(unsafe { memory.virtual_memory_in(base, last) }, Ok(0));
+
+            assert_eq!(unsafe { memory.virtual_memory_in(base, publish) }, Ok(destination));
+            let first = tables.mapping(destination) & FRAME;
+            let second = tables.mapping(destination + PAGE) & FRAME;
+            assert_eq!(unsafe { ram.word(first).read() }, 0x4433_2201);
+            assert_eq!(unsafe { ram.word(second).read() }, 2);
+            assert!(!memory.frames.allocated(previous_frame));
+            assert_eq!(ram.user_pages(root), Ok(3));
+            let beyond = destination + 2 * PAGE;
+            assert!(matches!(ram.user_page(root, beyond), UserPage::FileEnd(PROT_READ)));
+            assert_eq!(ram.user_frame(root, beyond, false), Err(EFAULT));
+            let child = unsafe { memory.clone_in(base, root) }.unwrap();
+            assert!(matches!(ram.user_page(child, beyond), UserPage::FileEnd(PROT_READ)));
+            let protect = VmRequest { root: child, address: beyond, protection: PROT_NONE, ..last };
+            assert_eq!(unsafe { memory.virtual_memory_in(base, protect) }, Ok(0));
+            assert!(matches!(ram.user_page(child, beyond), UserPage::FileEnd(PROT_NONE)));
+            let replace = VmRequest { root: child, address: beyond, length: PAGE, ..staging };
+            assert_eq!(unsafe { memory.virtual_memory_in(base, replace) }, Ok(beyond));
+            assert!(matches!(ram.user_page(child, beyond), UserPage::Present));
+            assert!(matches!(ram.user_page(root, beyond), UserPage::FileEnd(PROT_READ)));
+            unsafe {
+                memory.release_process_in(base, child);
+                memory.release_process_in(base, root);
+            }
+            assert_eq!(memory.frames.available(), 40);
+        }
+    }
 
     #[test]
     fn shared_frames_survive_fixed_replacement_and_release_with_the_last_mapping() {
@@ -231,7 +382,7 @@ mod tests {
         let mut request = VmRequest {
             root, operation: MAP, address: START, length: 2 * PAGE,
             protection: PROT_READ | PROT_WRITE, flags: MAP_SHARED | MAP_ANONYMOUS,
-            address_limit: RLIM_INFINITY,
+            destination: 0, address_limit: RLIM_INFINITY,
         };
         assert_eq!(unsafe { memory.virtual_memory_in(base, request) }, Ok(START));
         let first = parent.mapping(START) & FRAME;
@@ -279,7 +430,7 @@ mod tests {
         let mut request = VmRequest {
             root, operation: MAP, address: START, length: 1,
             protection: PROT_NONE, flags: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-            address_limit: 2 * PAGE - 1,
+            destination: 0, address_limit: 2 * PAGE - 1,
         };
         let tables = Tables { ram: Ram { base, limit }, root };
         let mut call = |request| unsafe { memory.virtual_memory_in(base, request) };
@@ -318,7 +469,7 @@ mod tests {
         let mut request = VmRequest {
             root, operation: MAP, address: START, length: 2 * PAGE,
             protection: PROT_READ | PROT_WRITE, flags: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-            address_limit: RLIM_INFINITY,
+            destination: 0, address_limit: RLIM_INFINITY,
         };
         let mut call = |request| unsafe { memory.virtual_memory_in(base, request) };
         assert_eq!(call(request), Ok(START));

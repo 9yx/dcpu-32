@@ -78,7 +78,7 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
         interrupts::EXTERNAL_IRQ => kernel.interrupt_trap(frame),
         _ => {
             let fault = interrupts::user_fault(cause, bad_address, frame.pc, |address| unsafe {
-                (&*memory).user_mapping_present(frame.root, address)
+                (&*memory).user_page(frame.root, address)
             });
             kernel.fault_trap(frame, fault, write_user);
         }

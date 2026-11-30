@@ -1,14 +1,19 @@
-//! Guest virtual memory. Anonymous memory is owned by the calling process.
+//! Guest virtual memory. File data is read through the POSIX client.
 pub use dcpu32_os_abi::vm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ,
     PROT_WRITE,
 };
-use dcpu32_os_abi::vm::{MAP, PROTECT, UNMAP};
+use dcpu32_os_abi::vm::{MAP, PROTECT, PUBLISH_PRIVATE, UNMAP};
+
+use crate::{
+    stat::{S_IFMT, S_IFREG},
+    EACCES, EINVAL, ENODEV, ENOMEM, ENOTSUP, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDONLY, O_RDWR,
+};
 
 pub const MAP_ANON: u32 = MAP_ANONYMOUS;
 
-fn invoke(operation: u32, address: *mut u8, length: usize, protection: u32, flags: u32) -> Result<u32, u32> {
-    let reply = crate::transport::invoke(operation, address as u32, [length as u32, protection, flags, 0]);
+fn invoke(operation: u32, address: *mut u8, arguments: [u32; 4]) -> Result<u32, u32> {
+    let reply = crate::transport::invoke(operation, address as u32, arguments);
     if reply.status == 0 {
         Ok(reply.words[0])
     } else {
@@ -21,20 +26,79 @@ fn invoke(operation: u32, address: *mut u8, length: usize, protection: u32, flag
 pub unsafe fn mmap(
     address: *mut u8, length: usize, protection: u32, flags: u32, fd: i32, offset: i64,
 ) -> Result<*mut u8, u32> {
-    if flags & MAP_ANONYMOUS != 0 && (fd != -1 || offset != 0) {
-        return Err(crate::EINVAL);
+    if flags & MAP_ANONYMOUS != 0 {
+        if fd != -1 || offset != 0 {
+            return Err(EINVAL);
+        }
+        return invoke(MAP, address, [length as u32, protection, flags, 0])
+            .map(|address| address as *mut u8);
     }
-    invoke(MAP, address, length, protection, flags).map(|address| address as *mut u8)
+    unsafe { map_file(address, length, protection, flags, fd, offset) }
+}
+
+unsafe fn map_file(
+    address: *mut u8, length: usize, protection: u32, flags: u32, fd: i32, offset: i64,
+) -> Result<*mut u8, u32> {
+    let fixed = flags & MAP_FIXED != 0;
+    let kind = flags & (MAP_PRIVATE | MAP_SHARED);
+    if flags & !(MAP_PRIVATE | MAP_SHARED | MAP_FIXED) != 0
+        || !matches!(kind, MAP_PRIVATE | MAP_SHARED)
+        || length == 0
+        || offset < 0
+        || offset % i64::from(PAGE_SIZE) != 0
+        || (fixed && (address.is_null() || address as u32 % PAGE_SIZE != 0))
+        || protection & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
+    {
+        return Err(EINVAL);
+    }
+    if kind == MAP_SHARED {
+        return Err(ENOTSUP);
+    }
+    if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
+        return Err(EACCES);
+    }
+    if !matches!(crate::fcntl(fd, F_GETFL, 0)? as u32 & O_ACCMODE, O_RDONLY | O_RDWR) {
+        return Err(EACCES);
+    }
+    let info = crate::fstat(fd)?;
+    if info.st_mode & S_IFMT != S_IFREG {
+        return Err(ENODEV);
+    }
+    offset.checked_add(length as i64).ok_or(EOVERFLOW)?;
+    let mask = PAGE_SIZE as usize - 1;
+    let rounded = length.checked_add(mask).ok_or(ENOMEM)? & !mask;
+    let readable = (info.st_size.saturating_sub(offset).max(0) as u64).min(rounded as u64) as usize;
+    let staging = invoke(MAP, address, [length as u32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0])? as *mut u8;
+    let result = (|| {
+        let mut copied = 0;
+        while copied < readable {
+            let count = unsafe {
+                crate::client::pread_into(fd, staging.add(copied), readable - copied, offset + copied as i64)
+            }?;
+            if count == 0 {
+                break;
+            }
+            copied += count;
+        }
+        let destination = if fixed { address as u32 } else { 0 };
+        invoke(PUBLISH_PRIVATE, staging, [length as u32, protection, copied as u32, destination])
+            .map(|address| address as *mut u8)
+    })();
+    if result.is_err() {
+        // The publish operation preserves the staging mapping on failure.
+        let _ = unsafe { munmap(staging, length) };
+    }
+    result
 }
 
 /// # Safety
 /// There must be no live references into the unmapped pages.
 pub unsafe fn munmap(address: *mut u8, length: usize) -> Result<(), u32> {
-    invoke(UNMAP, address, length, 0, 0).map(|_| ())
+    invoke(UNMAP, address, [length as u32, 0, 0, 0]).map(|_| ())
 }
 
 /// # Safety
 /// The new protections must allow all accesses required by live Rust values.
 pub unsafe fn mprotect(address: *mut u8, length: usize, protection: u32) -> Result<(), u32> {
-    invoke(PROTECT, address, length, protection, 0).map(|_| ())
+    invoke(PROTECT, address, [length as u32, protection, 0, 0]).map(|_| ())
 }

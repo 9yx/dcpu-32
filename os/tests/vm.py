@@ -1,4 +1,5 @@
-"""Exercise anonymous memory through both guest profiles and cache modes."""
+"""Exercise anonymous and private file mappings in both profiles and cache modes."""
+import io
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +18,11 @@ with tempfile.TemporaryDirectory() as temporary:
         entry.mode = 0o755
         with open(elf, "rb") as program:
             archive.addfile(entry, program)
+        data = b"A" * 4096 + b"B" * 4096 + b"T" * 13
+        entry = tarfile.TarInfo("map-source")
+        entry.size = len(data)
+        entry.mode = 0o644
+        archive.addfile(entry, io.BytesIO(data))
     for image in images:
         for cache in ([], ["--no-cache"]):
             result = subprocess.run(
@@ -26,4 +32,4 @@ with tempfile.TemporaryDirectory() as temporary:
             assert result.returncode == 0, result
             assert result.stdout == b"vm ok\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("anonymous mappings passed with page protections, IPC, fork and exec")
+print("anonymous and private file mappings passed with page protections, IPC, fork and exec")

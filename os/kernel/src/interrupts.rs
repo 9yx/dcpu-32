@@ -1,5 +1,6 @@
 //! DCPU-32 exception and board IRQ adapter.
-use crate::scheduler::{FaultKind, Kernel, UserFault};
+use crate::{memory::UserPage, scheduler::{FaultKind, Kernel, UserFault}};
+use dcpu32_os_abi::vm::{PROT_EXEC, PROT_READ, PROT_WRITE};
 
 pub const SYSCALL: u32 = 1;
 pub const EXTERNAL_IRQ: u32 = 0x8000_0000;
@@ -14,13 +15,21 @@ const TIMER_COMMAND: *mut u32 = 0xffff_1010 as *mut u32;
 const REALTIME_LO: *const u32 = 0xffff_1018 as *const u32;
 const REALTIME_HI: *const u32 = 0xffff_101c as *const u32;
 
-pub fn user_fault(cause: u32, bad_address: u32, pc: u32, mapped: impl FnOnce(u32) -> bool) -> UserFault {
+pub fn user_fault(
+    cause: u32, bad_address: u32, pc: u32, page: impl FnOnce(u32) -> UserPage,
+) -> UserFault {
     let kind = match cause {
         2 => FaultKind::Illegal,
         3 => FaultKind::Privileged,
         4..=6 => FaultKind::Misaligned,
-        7..=9 if mapped(bad_address) => FaultKind::Protection,
-        7..=9 => FaultKind::Unmapped,
+        7..=9 => {
+            let access = [PROT_EXEC, PROT_READ, PROT_WRITE][(cause - 7) as usize];
+            match page(bad_address) {
+                UserPage::Unmapped => FaultKind::Unmapped,
+                UserPage::FileEnd(protection) if protection & access != 0 => FaultKind::BusAccess,
+                UserPage::Present | UserPage::FileEnd(_) => FaultKind::Protection,
+            }
+        }
         10..=12 => FaultKind::BusAccess,
         _ => FaultKind::Other,
     };

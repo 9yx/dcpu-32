@@ -14,6 +14,19 @@ const PAGE: u32 = vm::PAGE_SIZE;
 const _: () = assert!(IO_BUFFER_MAX <= PAGE as usize);
 const ENTRIES: u32 = PAGE / 4;
 const FRAME: u32 = !(PAGE - 1);
+// A reserved, non-present PTE with no frame. Bits 1-3 retain the requested
+// access rights so the trap adapter can distinguish protection from EOF.
+const FILE_END: u32 = 0x30;
+
+fn file_end(pte: u32) -> bool {
+    pte & !0x0e == FILE_END
+}
+
+pub enum UserPage {
+    Unmapped,
+    Present,
+    FileEnd(u32),
+}
 const ENOMEM: u32 = 12;
 const EINVAL: u32 = 22;
 const EFAULT: u32 = 14;
@@ -112,9 +125,9 @@ impl ForkMemory {
         ram.write_user(root, address, bytes)
     }
 
-    pub fn user_mapping_present(&self, root: u32, address: u32) -> bool {
+    pub fn user_page(&self, root: u32, address: u32) -> UserPage {
         let ram = Ram { base: 0, limit: self.limit };
-        ram.user_mapping_present(root, address)
+        ram.user_page(root, address)
     }
 
     // Safety: base + each physical frame below limit is backed by board RAM.
@@ -253,7 +266,7 @@ impl ForkMemory {
             frames += 1;
             for i in 0..ENTRIES {
                 let pte = unsafe { word(table + i * 4).read() };
-                if pte == 0 {
+                if pte == 0 || file_end(pte) {
                     continue;
                 }
                 // Valid user flags with W => R and W mutually exclusive with X.
@@ -284,7 +297,9 @@ impl ForkMemory {
             }
             for i in 0..ENTRIES {
                 let pte = unsafe { word(src_table + i * 4).read() };
-                if pte != 0 {
+                if file_end(pte) {
+                    unsafe { word(table + i * 4).write(pte) };
+                } else if pte != 0 {
                     let source = pte & FRAME;
                     let frame = if self.frames.shared_refs(source) != 0 {
                         self.frames.retain_shared(source);
@@ -397,7 +412,7 @@ impl Ram {
             for index in 0..ENTRIES {
                 let pte = unsafe { self.word(table + index * 4).read() };
                 // Present user mappings consume address space even with PROT_NONE.
-                pages += u32::from(pte & 0x11 == 0x11);
+                pages += u32::from(pte & 0x11 == 0x11 || file_end(pte));
             }
         }
         Ok(pages)
@@ -412,9 +427,15 @@ impl Ram {
         Ok(unsafe { self.word(table + ((va >> 12) & 1023) * 4).read() })
     }
 
-    fn user_mapping_present(&self, root: u32, va: u32) -> bool {
-        self.frame(root).and_then(|root| self.user_pte(root, va))
-            .is_ok_and(|pte| matches!(pte & !FRAME, 0x11 | 0x13 | 0x17 | 0x19 | 0x1b))
+    fn user_page(&self, root: u32, va: u32) -> UserPage {
+        let pte = self.frame(root).and_then(|root| self.user_pte(root, va)).unwrap_or(0);
+        if file_end(pte) {
+            UserPage::FileEnd((pte & 0x0e) >> 1)
+        } else if matches!(pte & !FRAME, 0x11 | 0x13 | 0x17 | 0x19 | 0x1b) {
+            UserPage::Present
+        } else {
+            UserPage::Unmapped
+        }
     }
 
     /// Translate only ordinary user RAM. Device PTEs may grant user access
