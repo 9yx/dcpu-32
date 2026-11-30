@@ -10,7 +10,7 @@ use crossterm::{
     },
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use dcpu32_vt510::{CursorStyle, Key, LineSize, Screen, Terminal};
+use dcpu32_vt510::{CursorStyle, Display, Key, LineSize, Terminal};
 use std::{
     io::{self, IsTerminal, Stdout, Write},
     marker::PhantomData,
@@ -81,9 +81,9 @@ fn printable(ch: char) -> char {
     }
 }
 
-fn pixel(screen: &Screen, row: usize, x: usize, doubled: bool, blink_on: bool) -> Pixel {
+fn pixel(screen: &Display<'_>, row: usize, x: usize, doubled: bool, blink_on: bool) -> Pixel {
     let col = if doubled { x / 2 } else { x };
-    let cell = screen.display_cells()[row * screen.cols() + col];
+    let cell = screen.cell(row, col);
     let attr = cell.rendition;
     let padding = doubled && x % 2 == 1;
     let hidden = attr.invisible || (attr.blink && !blink_on);
@@ -96,7 +96,7 @@ fn pixel(screen: &Screen, row: usize, x: usize, doubled: bool, blink_on: bool) -
         ink: Ink {
             bold: attr.bold,
             underline: attr.underline && !hidden,
-            inverse: attr.inverse ^ screen.reverse_video,
+            inverse: attr.inverse ^ screen.reverse_video(),
         },
     }
 }
@@ -135,7 +135,7 @@ struct View {
 impl View {
     fn render(
         &mut self,
-        screen: &Screen,
+        screen: &Display<'_>,
         host: (u16, u16),
         blink_on: bool,
         out: &mut impl Write,
@@ -190,8 +190,8 @@ impl View {
         let cursor = (screen.cursor_is_visible() && x < width && y < height).then_some(Cursor {
             x: x as u16,
             y: y as u16,
-            style: screen.cursor_style,
-            blink: screen.cursor_blink,
+            style: screen.cursor_style(),
+            blink: screen.cursor_blink(),
         });
         if resized || moved || cursor != self.cursor {
             if let Some(c) = cursor {
@@ -308,7 +308,7 @@ impl Tty {
     pub fn draw(&mut self, term: &Terminal) -> Result<(), String> {
         let blink_on = (self.epoch.elapsed().as_millis() / 500) % 2 == 0;
         self.view
-            .render(term.screen(), self.size, blink_on, &mut self.out.lock())
+            .render(&term.display(), self.size, blink_on, &mut self.out.lock())
             .map_err(|e| e.to_string())
     }
 }
@@ -332,6 +332,20 @@ impl Drop for Tty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_line_is_drawn_below_the_page_and_can_hold_the_cursor() {
+        let mut terminal = Terminal::default();
+        terminal.feed(b"\x1b[2$~\x1b[1$}STATUS");
+        let mut view = View::default();
+        let mut output = Vec::new();
+        view.render(&terminal.display(), (80, 26), true, &mut output).unwrap();
+        assert!(output.windows(6).any(|window| window == b"STATUS"));
+        assert_eq!(view.cursor.map(|cursor| (cursor.x, cursor.y)), Some((6, 24)));
+        terminal.feed(b"\x1b[0$}");
+        view.render(&terminal.display(), (80, 26), true, &mut output).unwrap();
+        assert_eq!(view.cursor.map(|cursor| (cursor.x, cursor.y)), Some((0, 0)));
+    }
 
     #[test]
     fn keyboard_routes_ctrl_c_and_application_cursor_and_exits_on_ctrl_bracket() {
@@ -375,15 +389,15 @@ mod tests {
         let mut view = View::default();
         let mut bytes = Vec::new();
         term.feed(b"abc");
-        view.render(term.screen(), (12, 3), true, &mut bytes)
+        view.render(&term.display(), (12, 3), true, &mut bytes)
             .unwrap();
         assert!(String::from_utf8(bytes.clone()).unwrap().contains("abc"));
         bytes.clear();
-        view.render(term.screen(), (12, 3), false, &mut bytes)
+        view.render(&term.display(), (12, 3), false, &mut bytes)
             .unwrap();
         assert!(bytes.is_empty());
         term.feed(b"\rX");
-        view.render(term.screen(), (12, 3), true, &mut bytes)
+        view.render(&term.display(), (12, 3), true, &mut bytes)
             .unwrap();
         let changes = String::from_utf8(bytes).unwrap();
         assert!(changes.contains('X'));
@@ -395,7 +409,7 @@ mod tests {
         let mut term = Terminal::default();
         term.feed(b"\x1b#6\x1b[1;4;5;7mAB");
         let mut view = View::default();
-        view.render(term.screen(), (3, 1), true, &mut Vec::new())
+        view.render(&term.display(), (3, 1), true, &mut Vec::new())
             .unwrap();
         let pixels: Vec<_> = view.pixels.iter().map(|p| p.unwrap()).collect();
         assert_eq!(pixels.iter().map(|p| p.ch).collect::<String>(), "A B");
@@ -403,7 +417,7 @@ mod tests {
             .iter()
             .all(|p| p.ink.bold && p.ink.underline && p.ink.inverse));
         assert!(view.cursor.is_none()); // Logical column 3 is outside 3 physical columns.
-        view.render(term.screen(), (3, 1), false, &mut Vec::new())
+        view.render(&term.display(), (3, 1), false, &mut Vec::new())
             .unwrap();
         assert!(view
             .pixels
@@ -421,7 +435,7 @@ mod tests {
         term.feed(b"\x1b[?5hX\x1b[7mY");
         let mut view = View::default();
         let mut out = Vec::new();
-        view.render(term.screen(), (2, 1), true, &mut out).unwrap();
+        view.render(&term.display(), (2, 1), true, &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("\x1b[7mX"));
         assert!(view.pixels[0].unwrap().ink.inverse);
@@ -433,9 +447,9 @@ mod tests {
         let mut term = Terminal::default();
         term.feed(b"text outside");
         let mut view = View::default();
-        view.render(term.screen(), (4, 1), true, &mut Vec::new())
+        view.render(&term.display(), (4, 1), true, &mut Vec::new())
             .unwrap();
-        view.render(term.screen(), (12, 1), true, &mut Vec::new())
+        view.render(&term.display(), (12, 1), true, &mut Vec::new())
             .unwrap();
         assert_eq!(
             view.pixels

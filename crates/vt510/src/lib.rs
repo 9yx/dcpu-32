@@ -4,9 +4,12 @@
 mod keys;
 mod parser;
 pub mod screen;
+mod status;
 pub use keys::Key;
 use parser::{Command, Event, Parser};
 pub use screen::{Cell, CursorStyle, LineSize, Rendition, Screen};
+pub use status::Display;
+use status::{StatusLine, StatusType};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Set {
@@ -64,7 +67,6 @@ impl Charsets {
     }
 }
 
-#[derive(Default)]
 pub struct Terminal {
     pub screen: Screen,
     pub application_cursor: bool,
@@ -78,14 +80,55 @@ pub struct Terminal {
     charsets: Charsets,
     saved_charsets: Charsets,
     last_glyph: Option<char>,
-    vt100_level: bool,
+    conformance: u16,
     lr_mode: bool,
     rectangular: bool,
+    status: StatusLine,
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        let mut screen = Screen::default();
+        screen.reserve_status_line(true);
+        let status = StatusLine::new(&screen);
+        Self {
+            screen,
+            application_cursor: false,
+            application_keypad: false,
+            newline: false,
+            eight_bit_controls: false,
+            backarrow_bs: false,
+            keyboard_locked: false,
+            bell_count: 0,
+            parser: Parser::default(),
+            charsets: Charsets::default(),
+            saved_charsets: Charsets::default(),
+            last_glyph: None,
+            conformance: 64,
+            lr_mode: false,
+            rectangular: false,
+            status,
+        }
+    }
 }
 
 impl Terminal {
     pub fn screen(&self) -> &Screen {
         &self.screen
+    }
+
+    fn editor(&mut self) -> &mut Screen {
+        if self.status.selected { &mut self.status.editor } else { &mut self.screen }
+    }
+
+    fn tabs(&mut self, edit: impl FnOnce(&mut Screen)) {
+        let (active, other) = if self.status.selected {
+            (&mut self.status.editor, &mut self.screen)
+        } else {
+            (&mut self.screen, &mut self.status.editor)
+        };
+        edit(active);
+        other.copy_tabs_from(active);
     }
 
     /// Encode a typed character using the currently invoked right-hand set.
@@ -109,7 +152,7 @@ impl Terminal {
             match self.parser.push(byte) {
                 Some(Event::Graphic(b)) => {
                     if let Some(ch) = self.charsets.map(b) {
-                        self.screen.put(ch);
+                        self.editor().put(ch);
                         self.last_glyph = Some(ch);
                     }
                 }
@@ -126,38 +169,48 @@ impl Terminal {
     fn control(&mut self, b: u8) {
         match b {
             7 => self.bell_count = self.bell_count.wrapping_add(1),
-            8 => self.screen.bs(),
-            9 => self.screen.tab(),
+            8 => self.editor().bs(),
+            9 => self.editor().tab(),
             10..=12 => {
                 if self.newline {
-                    self.screen.cr();
+                    self.editor().cr();
                 }
-                self.screen.lf();
+                self.editor().lf();
             }
-            13 => self.screen.cr(),
+            13 => self.editor().cr(),
             14 => self.charsets.gl = 1,
             15 => self.charsets.gl = 0,
-            0x1a => self.screen.put('⸮'),
-            0x84 => self.screen.lf(),
+            0x1a => self.editor().put('⸮'),
+            0x84 => self.editor().lf(),
             0x85 => {
-                self.screen.cr();
-                self.screen.lf();
+                self.editor().cr();
+                self.editor().lf();
             }
-            0x88 => self.screen.set_tab(),
-            0x8d => self.screen.ri(),
+            0x88 => self.tabs(Screen::set_tab),
+            0x8d => self.editor().ri(),
             0x8e | 0x8f => self.charsets.single = Some(usize::from(b - 0x8c)),
             _ => {}
         }
     }
 
     fn save(&mut self) {
-        self.screen.save_cursor();
-        self.saved_charsets = self.charsets;
+        self.editor().save_cursor();
+        if self.status.selected {
+            self.status.saved_charsets = self.charsets;
+        } else {
+            self.saved_charsets = self.charsets;
+        }
     }
 
     fn restore(&mut self) {
-        self.screen.restore_cursor();
-        self.charsets = self.saved_charsets;
+        self.editor().restore_cursor();
+        if self.status.selected {
+            self.screen.autowrap = self.status.editor.autowrap;
+            self.charsets = self.status.saved_charsets;
+        } else {
+            self.status.editor.autowrap = self.screen.autowrap;
+            self.charsets = self.saved_charsets;
+        }
     }
 
     fn escape(&mut self, c: Command, out: &mut Vec<u8>) {
@@ -165,8 +218,8 @@ impl Terminal {
         match (c.intermediates, f) {
             ([0, 0], b'7') => self.save(),
             ([0, 0], b'8') => self.restore(),
-            ([0, 0], b'6') => self.screen.back_index(),
-            ([0, 0], b'9') => self.screen.forward_index(),
+            ([0, 0], b'6') => self.editor().back_index(),
+            ([0, 0], b'9') => self.editor().forward_index(),
             ([0, 0], b'=' | b'>') => self.application_keypad = f == b'=',
             ([0, 0], b'Z') => self.identify(0, out),
             ([0, 0], b'c') => *self = Self::default(),
@@ -175,12 +228,12 @@ impl Terminal {
             ([0, 0], b'}') => self.charsets.gr = 2,
             ([0, 0], b'|') => self.charsets.gr = 3,
             ([0, 0], 0x40..=0x5f) => self.control(f + 0x40),
-            ([b' ', 0], b'F' | b'G') => self.eight_bit_controls = f == b'G' && !self.vt100_level,
-            ([b'#', 0], b'3') => self.screen.set_line_size(LineSize::DoubleHeightTop),
-            ([b'#', 0], b'4') => self.screen.set_line_size(LineSize::DoubleHeightBottom),
-            ([b'#', 0], b'5') => self.screen.set_line_size(LineSize::Single),
-            ([b'#', 0], b'6') => self.screen.set_line_size(LineSize::DoubleWidth),
-            ([b'#', 0], b'8') => self.screen.alignment_test(),
+            ([b' ', 0], b'F' | b'G') => self.eight_bit_controls = f == b'G' && self.conformance != 61,
+            ([b'#', 0], b'3') => self.editor().set_line_size(LineSize::DoubleHeightTop),
+            ([b'#', 0], b'4') => self.editor().set_line_size(LineSize::DoubleHeightBottom),
+            ([b'#', 0], b'5') => self.editor().set_line_size(LineSize::Single),
+            ([b'#', 0], b'6') => self.editor().set_line_size(LineSize::DoubleWidth),
+            ([b'#', 0], b'8') => self.editor().alignment_test(),
             ([slot @ (b'('..=b'+' | b'-'..=b'/'), 0], _) => {
                 let (index, set) = if slot <= b'+' {
                     (
@@ -213,8 +266,11 @@ impl Terminal {
 
     fn soft_reset(&mut self) {
         self.screen.soft_reset();
+        self.status.editor.soft_reset();
+        self.status.selected = false;
         self.charsets = Charsets::default();
         self.saved_charsets = self.charsets;
+        self.status.saved_charsets = self.charsets;
         self.application_cursor = false;
         self.application_keypad = false;
         self.keyboard_locked = false;
@@ -241,10 +297,10 @@ impl Terminal {
     }
     fn identify(&self, prefix: u8, out: &mut Vec<u8>) {
         match prefix {
-            0 if self.vt100_level => self.reply("?1;0c", out),
+            0 if self.conformance == 61 => self.reply("?1;0c", out),
             0 => self.reply("?64;1;6;21;42c", out),
             b'>' => self.reply(">61;10;1c", out),
-            b'=' if !self.vt100_level => self.string_reply("!|00000000", out),
+            b'=' if self.conformance != 61 => self.string_reply("!|00000000", out),
             _ => {}
         }
     }
@@ -252,7 +308,7 @@ impl Terminal {
     fn csi(&mut self, c: Command, out: &mut Vec<u8>) {
         let p = c.param(0);
         let n = usize::from(p.max(1));
-        let s = &mut self.screen;
+        let s = if self.status.selected { &mut self.status.editor } else { &mut self.screen };
         match (c.private, c.intermediates, c.final_byte) {
             (0, [0, 0], b'A') => s.move_by(-(n as isize), 0),
             (0, [0, 0], b'B' | b'e') => s.move_by(n as isize, 0),
@@ -282,8 +338,8 @@ impl Terminal {
                     s.back_tab();
                 }
             }
-            (0, [0, 0], b'g') => s.clear_tabs(p),
-            (b'?', [0, 0], b'W') if p == 5 => s.reset_tabs(),
+            (0, [0, 0], b'g') => self.tabs(|screen| screen.clear_tabs(p)),
+            (b'?', [0, 0], b'W') if p == 5 => self.tabs(Screen::reset_tabs),
             (0 | b'?', [0, 0], b'J') => s.erase_display(p, c.private == b'?'),
             (0 | b'?', [0, 0], b'K') => s.erase_line(p, c.private == b'?'),
             (0, [0, 0], b'X') => s.erase_chars(n),
@@ -334,8 +390,8 @@ impl Terminal {
             }
             (0, [b'"', 0], b'q') if p <= 2 => s.rendition.protected = p == 1,
             (0, [b' ', 0], b'q') if p <= 6 => {
-                s.cursor_blink = matches!(p, 0 | 1 | 3 | 5);
-                s.cursor_style = match p {
+                self.screen.cursor_blink = matches!(p, 0 | 1 | 3 | 5);
+                self.screen.cursor_style = match p {
                     0..=2 => CursorStyle::Block,
                     3 | 4 => CursorStyle::Underline,
                     _ => CursorStyle::Bar,
@@ -344,14 +400,31 @@ impl Terminal {
             (0, [b'!', 0], b'p') => self.soft_reset(),
             (0, [b'"', 0], b'p') if (61..=64).contains(&p) && c.param(1) <= 2 => {
                 *self = Self::default();
-                self.vt100_level = p == 61;
+                self.conformance = p;
                 self.eight_bit_controls = p != 61 && c.param(1) != 1;
+                if p != 64 {
+                    self.status.set_type(StatusType::Hidden, &mut self.screen);
+                }
+            }
+            (0, [b'$', 0], b'~') if self.conformance == 64 && c.params().len() == 1 => {
+                let mode = match p {
+                    0 => StatusType::Hidden,
+                    1 => StatusType::Indicator,
+                    2 => StatusType::Host,
+                    _ => return,
+                };
+                self.status.set_type(mode, &mut self.screen);
+            }
+            (0, [b'$', 0], b'}') if self.conformance == 64 && c.params().len() == 1 && p <= 1 => {
+                self.status.selected = p == 1 && self.status.mode == StatusType::Host;
             }
             (0, [b'$', 0], b'|') if matches!(p, 0 | 80 | 132) => {
-                s.resize(if p == 132 { 132 } else { 80 }, s.rows())
+                let cols = if p == 132 { 132 } else { 80 };
+                self.screen.resize(cols, self.screen.rows());
+                self.status.editor.resize(cols, 1);
             }
-            (0, [0, 0], b't') => s.set_lines(usize::from(p)),
-            (0, [b'*', 0], b'|') => s.set_screen_lines(p.into()),
+            (0, [0, 0], b't') => self.screen.set_lines(usize::from(p)),
+            (0, [b'*', 0], b'|') => self.screen.set_screen_lines(p.into()),
             (0, [b'*', 0], b'x') if p <= 2 => self.rectangular = p == 2,
             (0, [b'$', 0], b'z' | b'{') => s.erase_rect(rect(&c, 0), c.final_byte == b'{'),
             (0, [b'$', 0], b'x') if (32..=126).contains(&p) || (160..=255).contains(&p) => {
@@ -392,6 +465,7 @@ impl Terminal {
                 self.reply(&position, out);
             }
             (0, [b'"', 0], b'v') => {
+                let s = &self.screen;
                 let (rows, cols, top, page) = (
                     s.display_rows(),
                     s.cols(),
@@ -400,8 +474,8 @@ impl Terminal {
                 );
                 self.reply(&format!("{rows};{cols};1;{top};{page}\"w"), out);
             }
-            (b'?', [0, 0], b'n') if p == 25 && !self.vt100_level => self.reply("?21n", out),
-            (b'?', [0, 0], b'n') if p == 26 && !self.vt100_level => self.reply("?27;0;0;5n", out),
+            (b'?', [0, 0], b'n') if p == 25 && self.conformance != 61 => self.reply("?21n", out),
+            (b'?', [0, 0], b'n') if p == 26 && self.conformance != 61 => self.reply("?27;0;0;5n", out),
             (b'?', [0, 0], b'n') if p == 15 => self.reply("?13n", out), // No printer.
             _ => {}
         }
@@ -410,16 +484,24 @@ impl Terminal {
     fn set_mode(&mut self, private: u8, n: u16, on: bool) {
         match (private, n) {
             (0, 2) => self.keyboard_locked = on,
-            (0, 4) => self.screen.insert_mode = on,
+            (0, 4) => {
+                self.screen.insert_mode = on;
+                self.status.editor.insert_mode = on;
+            }
             (0, 20) => self.newline = on,
             (b'?', 1) => self.application_cursor = on,
             (b'?', 3) => {
-                self.screen.set_columns(if on { 132 } else { 80 });
+                let cols = if on { 132 } else { 80 };
+                self.screen.set_columns(cols);
+                self.status.editor.set_columns(cols);
                 self.lr_mode = false;
             }
             (b'?', 5) => self.screen.reverse_video = on,
-            (b'?', 6) => self.screen.set_origin(on),
-            (b'?', 7) => self.screen.autowrap = on,
+            (b'?', 6) => self.editor().set_origin(on),
+            (b'?', 7) => {
+                self.screen.autowrap = on;
+                self.status.editor.autowrap = on;
+            }
             (b'?', 25) => self.screen.cursor_visible = on,
             (b'?', 61) => self.screen.set_vertical_coupled(on),
             (b'?', 64) => self.screen.set_page_coupled(on),
@@ -441,6 +523,7 @@ impl Terminal {
             (b'?', 1) => self.application_cursor,
             (b'?', 3) => self.screen.cols() == 132,
             (b'?', 5) => self.screen.reverse_video,
+            (b'?', 6) if self.status.selected => self.status.editor.origin_mode,
             (b'?', 6) => self.screen.origin_mode,
             (b'?', 7) => self.screen.autowrap,
             (b'?', 25) => self.screen.cursor_visible,
@@ -459,7 +542,7 @@ impl Terminal {
     }
 
     fn status_string(&self, request: &[u8], out: &mut Vec<u8>) {
-        let s = &self.screen;
+        let s = if self.status.selected { &self.status.editor } else { &self.screen };
         let setting = match request {
             b"m" => {
                 let r = &s.rendition;
@@ -486,23 +569,25 @@ impl Terminal {
                 let (l, r) = s.lr_margins();
                 format!("{l};{r}s")
             }
-            b"$|" => format!("{}$|", s.cols()),
-            b"t" => format!("{}t", s.rows()),
-            b"\x2a|" => format!("{}*|", s.screen_lines()),
+            b"$|" => format!("{}$|", self.screen.cols()),
+            b"$}" if self.conformance == 64 => format!("{}$}}", u8::from(self.status.selected)),
+            b"$~" if self.conformance == 64 => format!("{}$~", self.status.mode as u8),
+            b"t" => format!("{}t", self.screen.rows()),
+            b"\x2a|" => format!("{}*|", self.screen.screen_lines()),
             b"\x2ax" => format!("{}*x", if self.rectangular { 2 } else { 1 }),
             b"\"q" => format!("{}\"q", u8::from(s.rendition.protected)),
             b"\"p" => format!(
                 "{};{}\"p",
-                if self.vt100_level { 61 } else { 64 },
+                self.conformance,
                 if self.eight_bit_controls { 2 } else { 1 }
             ),
             b" q" => {
-                let n = match s.cursor_style {
+                let n = match self.screen.cursor_style {
                     CursorStyle::Block => 1,
                     CursorStyle::Underline => 3,
                     CursorStyle::Bar => 5,
                 };
-                format!("{} q", if s.cursor_blink { n } else { n + 1 })
+                format!("{} q", if self.screen.cursor_blink { n } else { n + 1 })
             }
             _ => {
                 self.string_reply("1$r", out);
@@ -525,6 +610,43 @@ mod tests {
         (0..n)
             .map(|c| term.screen.cell(row, c).unwrap().ch)
             .collect()
+    }
+
+    #[test]
+    fn host_status_writes_preserve_main_page_and_cursor() {
+        let mut t = Terminal::default();
+        t.feed(b"MAIN\x1b[4;7H\x1b[2$~\x1b[1$}\x1b[9;2HSTATUS\x1b[0$}");
+        assert_eq!(t.screen.cursor(), (3, 6));
+        assert_eq!(text(&t, 0, 4), "MAIN");
+        assert_eq!(text(&t, 8, 8), "        ");
+        assert_eq!(t.display().display_rows(), 25);
+        assert_eq!(t.display().cell(24, 1).ch, 'S');
+        assert_eq!(t.display().display_cursor(), (3, 6));
+        assert_eq!(
+            t.feed(b"\x1bP$q$~\x1b\\\x1b[1$}\x1bP$q$}\x1b\\"),
+            b"\x1bP0$r2$~\x1b\\\x1bP0$r1$}\x1b\\",
+        );
+        assert_eq!(t.display().display_cursor(), (24, 7));
+        t.feed(b"\x1b[1m\x1b7\x1b[30G\x1b[0m\x1b8Z\x1b[!p");
+        assert!(t.display().cell(24, 7).rendition.bold);
+        assert_eq!(t.display().display_cursor(), (3, 6));
+        t.feed(b"\x1b[1$~\x1b[2$~");
+        assert_eq!(t.display().cell(24, 1).ch, ' ');
+    }
+
+    #[test]
+    fn status_geometry_and_shared_tab_stops_follow_dec_controls() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[72t\x1b[26*|\x1b[72;1H");
+        assert_eq!((t.display().display_rows(), t.screen.display_rows()), (26, 25));
+        t.feed(b"\x1b[0$~");
+        assert_eq!((t.display().display_rows(), t.screen.display_rows()), (26, 26));
+        t.feed(b"\x1b[3g\x1b[1;5H\x1bH\x1b[2$~\x1b[1$}\t\x1b(0q\x1b[7G\x1bH\x1b[0$}\r\t\tq");
+        assert_eq!(t.display().cell(25, 4).ch, '─');
+        assert_eq!(t.screen.cell(0, 6).unwrap().ch, '─');
+        t.feed(b"\x1b[62;1\"p\x1b[2$~\x1b[1$}A");
+        assert_eq!(t.display().display_rows(), 24);
+        assert_eq!(t.screen.cell(0, 0).unwrap().ch, 'A');
     }
 
     #[test]
@@ -650,7 +772,7 @@ mod tests {
     #[test]
     fn viewport_is_independent_of_physical_page_memory() {
         let mut t = Terminal::default();
-        t.feed(b"\x1b[72t\x1b[1;1HA\x1b[27;1HB\x1b[72;1HC\x1b[26*|");
+        t.feed(b"\x1b[0$~\x1b[72t\x1b[1;1HA\x1b[27;1HB\x1b[72;1HC\x1b[26*|");
         assert_eq!(
             (
                 t.screen.rows(),

@@ -1,5 +1,5 @@
 //! Rasterize page memory into a complete RGB24 frame for the SDL window surface.
-use dcpu32_vt510::screen::{Cell, CursorStyle, LineSize, Screen};
+use dcpu32_vt510::{Cell, CursorStyle, Display, LineSize};
 // Packed public-domain Misc Fixed font. See assets/FONT.md.
 const FONT: &[u8] = include_bytes!("../assets/fixed8x13.bin");
 const GLASS: [u8; 3] = [20, 14, 9];
@@ -26,23 +26,22 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn changed(&mut self, screen: &Screen, light: bool) -> bool {
+    pub fn changed(&mut self, screen: &Display<'_>, light: bool) -> bool {
         let (row, col) = screen.display_cursor();
-        let cursor = (screen.cursor_is_visible() && (light || !screen.cursor_blink)).then_some((
+        let cursor = (screen.cursor_is_visible() && (light || !screen.cursor_blink())).then_some((
             row,
             col,
-            screen.cursor_style,
+            screen.cursor_style(),
         ));
         let blink_phase = light
             && screen
-                .display_cells()
-                .iter()
+                .cells()
                 .any(|c| c.rendition.blink && !c.rendition.invisible);
         if self.cols == screen.cols()
-            && self.reverse == screen.reverse_video
+            && self.reverse == screen.reverse_video()
             && self.cursor == cursor
             && self.blink_phase == blink_phase
-            && screen.display_cells() == self.cells.as_slice()
+            && screen.cells().eq(self.cells.iter().copied())
             && self.sizes.len() == screen.display_rows()
             && self
                 .sizes
@@ -53,13 +52,13 @@ impl Snapshot {
             return false;
         }
         self.cells.clear();
-        self.cells.extend_from_slice(screen.display_cells());
+        self.cells.extend(screen.cells());
         self.sizes.clear();
         self.sizes
             .extend((0..screen.display_rows()).map(|r| screen.display_line_size(r)));
         self.cursor = cursor;
         self.blink_phase = blink_phase;
-        self.reverse = screen.reverse_video;
+        self.reverse = screen.reverse_video();
         self.cols = screen.cols();
         true
     }
@@ -203,7 +202,7 @@ fn add_spans(rects: &mut Vec<Span>, bright: bool, lines: [u8; 16], x: u32, y: u3
     }
 }
 
-fn spans(screen: &Screen, w: u32, h: u32, light: bool) -> Vec<Span> {
+fn spans(screen: &Display<'_>, w: u32, h: u32, light: bool) -> Vec<Span> {
     let (cols, rows) = (screen.cols() as u32, screen.display_rows() as u32);
     let margin = 16.min(w / 20).min(h / 20);
     let cw = ((w - 2 * margin) / cols).max(1);
@@ -216,11 +215,11 @@ fn spans(screen: &Screen, w: u32, h: u32, light: bool) -> Vec<Span> {
         let size = screen.display_line_size(row);
         let sx = if size == LineSize::Single { 1 } else { 2 };
         for col in 0..screen.cols() / sx {
-            let cell = screen.display_cells()[row * screen.cols() + col];
+            let cell = screen.cell(row, col);
             let caret = (screen.cursor_is_visible()
-                && (light || !screen.cursor_blink)
+                && (light || !screen.cursor_blink())
                 && cursor == (row, col))
-                .then_some(screen.cursor_style);
+                .then_some(screen.cursor_style());
             if cell.ch == ' '
                 && !cell.rendition.underline
                 && !cell.rendition.inverse
@@ -243,7 +242,7 @@ fn spans(screen: &Screen, w: u32, h: u32, light: bool) -> Vec<Span> {
 }
 
 pub(crate) fn paint(
-    screen: &Screen,
+    screen: &Display<'_>,
     w: u32,
     h: u32,
     pitch: usize,
@@ -251,7 +250,7 @@ pub(crate) fn paint(
     light: bool,
     bell: bool,
 ) {
-    let background = if screen.reverse_video { AMBER } else { GLASS };
+    let background = if screen.reverse_video() { AMBER } else { GLASS };
     for row in frame.chunks_exact_mut(pitch) {
         for pixel in row[..w as usize * 3].chunks_exact_mut(3) {
             pixel.copy_from_slice(&background);
@@ -268,13 +267,13 @@ pub(crate) fn paint(
             }
         }
     };
-    if !screen.reverse_video {
+    if !screen.reverse_video() {
         for s in &spans {
             fill(s, 1, HALO);
         }
     }
     for s in &spans {
-        let color = if screen.reverse_video {
+        let color = if screen.reverse_video() {
             GLASS
         } else if s.bright {
             BRIGHT
@@ -308,6 +307,24 @@ pub(crate) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_text_invalidates_snapshot_and_renders_in_the_bottom_row() {
+        let mut t = dcpu32_vt510::Terminal::default();
+        t.feed(b"\x1b[?25l\x1b[2$~\x1b[1$}");
+        let mut snapshot = Snapshot::default();
+        assert!(snapshot.changed(&t.display(), true));
+        assert!(!snapshot.changed(&t.display(), true));
+        t.feed(b"STATUS");
+        assert!(snapshot.changed(&t.display(), true));
+        assert!(!snapshot.changed(&t.display(), true));
+        let mut rgb = vec![0; 800 * 480 * 3];
+        paint(&t.display(), 800, 480, 800 * 3, &mut rgb, true, false);
+        let (page, bottom) = rgb.split_at(800 * 432 * 3);
+        assert!(page.chunks_exact(3).all(|pixel| pixel == GLASS));
+        assert!(bottom.chunks_exact(3).any(|pixel| pixel == AMBER));
+    }
+
     #[test]
     fn double_height_halves_reconstruct_bold_underlined_cell() {
         let mut c = Cell {
@@ -349,15 +366,15 @@ mod tests {
         let mut t = dcpu32_vt510::Terminal::default();
         t.feed(b"\x1b[?25lA\x1b[1mB");
         let mut rgb = vec![0; 800 * 480 * 3];
-        paint(t.screen(), 800, 480, 800 * 3, &mut rgb, true, false);
+        paint(&t.display(), 800, 480, 800 * 3, &mut rgb, true, false);
         for color in [GLASS, HALO, AMBER, BRIGHT] {
             assert!(rgb.chunks_exact(3).any(|pixel| pixel == color));
             assert!(color[0] > color[1] && color[1] > color[2]);
         }
         t.feed(b"\x1b[?5h");
-        paint(t.screen(), 800, 480, 800 * 3, &mut rgb, true, false);
+        paint(&t.display(), 800, 480, 800 * 3, &mut rgb, true, false);
         assert_eq!(rgb[..3], AMBER);
-        paint(t.screen(), 800, 480, 800 * 3, &mut rgb, true, true);
+        paint(&t.display(), 800, 480, 800 * 3, &mut rgb, true, true);
         assert_eq!(rgb[..3], BRIGHT);
     }
     #[test]

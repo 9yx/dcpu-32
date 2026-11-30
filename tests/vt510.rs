@@ -38,7 +38,9 @@ fn guest_reads_terminal_report_and_a_key_after_wfi() {
         SYS
     bad:
         JMP bad
-    query: .byte 27,91,52,59,55,72,27,91,54,110,0
+    query: .byte 27,91,52,59,55,72
+           .byte 27,91,50,36,126,27,91,49,36,125,79,75,27,91,48,36,125
+           .byte 27,91,54,110,0
     report: .byte 27,91,52,59,55,82,0
     "#;
     let elf = executable(&assemble_at(program, PROGRAM_BASE).unwrap()).unwrap();
@@ -49,6 +51,8 @@ fn guest_reads_terminal_report_and_a_key_after_wfi() {
     assert_eq!(machine.cpu.state.run, RunState::Waiting);
     let reply = tty.feed(&machine.bus.take_output());
     assert_eq!(reply, b"\x1b[4;7R");
+    assert_eq!(tty.display().cell(24, 0).ch, 'O');
+    assert_eq!(tty.display().cell(24, 1).ch, 'K');
     for byte in reply {
         machine.bus.receive(byte);
     }

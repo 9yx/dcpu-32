@@ -105,7 +105,7 @@ impl Window {
         if !self.open {
             return Ok(());
         }
-        let screen = terminal.screen();
+        let screen = terminal.display();
         let now = Instant::now();
         let light = (now.duration_since(self.opened).as_millis() / 500) % 2 == 0;
         if self.bell_count != terminal.bell_count {
@@ -116,7 +116,7 @@ impl Window {
             self.bell_until = None;
             self.dirty = true;
         }
-        let changed = self.snapshot.changed(screen, light);
+        let changed = self.snapshot.changed(&screen, light);
         if !changed && !self.dirty {
             return Ok(());
         }
@@ -139,7 +139,7 @@ impl Window {
         let pitch = rgb.pitch() as usize;
         rgb.with_lock_mut(|pixels| {
             render::paint(
-                screen,
+                &screen,
                 w,
                 h,
                 pitch,

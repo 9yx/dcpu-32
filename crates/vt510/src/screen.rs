@@ -91,6 +91,8 @@ pub struct Screen {
     pub page_coupled: bool,
     pub vertical_coupled: bool,
     screen_lines: usize,
+    status_reserved: bool,
+    single_line: bool,
     view_top: usize,
     tabs: Vec<bool>,
     row: usize,
@@ -131,6 +133,8 @@ impl Screen {
             page_coupled: true,
             vertical_coupled: true,
             screen_lines: 26,
+            status_reserved: false,
+            single_line: false,
             view_top: 0,
             tabs: (0..132).map(|c| c != 0 && c % 8 == 0).collect(),
             row: 0,
@@ -181,9 +185,20 @@ impl Screen {
         self.vertical_coupled = on;
         self.follow_cursor();
     }
+    pub(crate) fn status_line(cols: usize) -> Self {
+        let mut screen = Self::new(cols, 1);
+        screen.single_line = true;
+        screen.pages.truncate(1);
+        screen
+    }
+
+    pub(crate) fn reserve_status_line(&mut self, visible: bool) {
+        self.status_reserved = visible;
+        self.follow_cursor();
+    }
     /// Operator-visible slice of the displayed logical page, cropped to the viewport.
     pub fn display_rows(&self) -> usize {
-        self.rows.min(self.screen_lines)
+        self.rows.min(self.screen_lines - usize::from(self.status_reserved))
     }
     pub fn viewport_top(&self) -> usize {
         self.view_top
@@ -409,6 +424,9 @@ impl Screen {
     }
     pub fn lf(&mut self) {
         self.wrap_pending = false;
+        if self.single_line {
+            return;
+        }
         if self.row == self.bottom && self.inside() {
             self.scroll_up(1);
         } else {
@@ -419,6 +437,9 @@ impl Screen {
     }
     pub fn ri(&mut self) {
         self.wrap_pending = false;
+        if self.single_line {
+            return;
+        }
         if self.row == self.top && self.inside() {
             self.scroll_down(1);
         } else {
@@ -477,6 +498,9 @@ impl Screen {
             *stop = col != 0 && col % 8 == 0;
         }
     }
+    pub(crate) fn copy_tabs_from(&mut self, other: &Self) {
+        self.tabs.copy_from_slice(&other.tabs);
+    }
     pub fn save_cursor(&mut self) {
         self.saved = Some(Saved {
             row: self.row,
@@ -534,7 +558,8 @@ impl Screen {
         let rows = rows.clamp(1, 72);
         // Preserve consecutive physical lines across page boundaries. Shrinking
         // columns discards the truncated suffix of each line.
-        let mut pages = vec![Page::blank(cols, rows); page_count(rows)];
+        let count = if self.single_line { 1 } else { page_count(rows) };
+        let mut pages = vec![Page::blank(cols, rows); count];
         let line_count = (self.pages.len() * self.rows).min(pages.len() * rows);
         for line in 0..line_count {
             let old = &self.pages[line / self.rows];
