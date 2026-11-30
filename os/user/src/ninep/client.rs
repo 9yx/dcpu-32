@@ -75,25 +75,36 @@ impl<'a> DirectoryBatch<'a> {
 pub struct Client<'a, F> {
     buffer: &'a mut [u8],
     exchange: F,
+    state: ClientState,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ClientState {
     msize: usize,
     tag: u16,
     next_fid: u32,
 }
 
+impl ClientState {
+    pub(super) const NEW: Self = Self { msize: 0, tag: 0, next_fid: 0 };
+}
+
 impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     pub const fn new(buffer: &'a mut [u8], exchange: F) -> Self {
-        Self {
-            buffer,
-            exchange,
-            msize: 0,
-            tag: 0,
-            next_fid: 0,
-        }
+        Self::with_state(buffer, exchange, ClientState::NEW)
+    }
+
+    pub(super) const fn with_state(buffer: &'a mut [u8], exchange: F, state: ClientState) -> Self {
+        Self { buffer, exchange, state }
+    }
+
+    pub(super) fn state(&self) -> ClientState {
+        self.state
     }
 
     pub fn negotiate(&mut self) -> Result<usize, u32> {
         let proposed = u32::try_from(self.buffer.len()).map_err(|_| EOVERFLOW)?;
-        self.msize = 0;
+        self.state.msize = 0;
         let mut reply = self.request(wire::TVERSION, |out| {
             out.u32(proposed)?;
             out.string(VERSION)
@@ -105,7 +116,7 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         {
             return Err(EPROTO);
         }
-        self.msize = size;
+        self.state.msize = size;
         Ok(size)
     }
 
@@ -314,10 +325,10 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
 
     /// Send one write, bounded by the negotiated msize and iounit.
     pub fn write(&mut self, file: Opened, offset: u64, input: &[u8]) -> Result<usize, u32> {
-        if self.msize == 0 {
+        if self.state.msize == 0 {
             return Err(EPROTO);
         }
-        let count = input.len().min(Self::limit(self.msize, wire::WRITE_HEADER, file.iounit));
+        let count = input.len().min(Self::limit(self.state.msize, wire::WRITE_HEADER, file.iounit));
         if count == 0 {
             return Ok(0);
         }
@@ -353,14 +364,14 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
             .map(|data| DirectoryBatch(Reader::new(data)))
     }
 
-    fn read_packet(
+    pub(super) fn read_packet(
         &mut self,
         kind: u8,
         file: Opened,
         offset: u64,
         requested: usize,
     ) -> Result<&[u8], u32> {
-        if self.msize == 0 {
+        if self.state.msize == 0 {
             return Err(EPROTO);
         }
         let cap = requested.min(self.transfer_limit(file));
@@ -381,7 +392,7 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     }
 
     pub(super) fn transfer_limit(&self, file: Opened) -> usize {
-        Self::limit(self.msize, READ_HEADER, file.iounit)
+        Self::limit(self.state.msize, READ_HEADER, file.iounit)
     }
 
     fn limit(msize: usize, header: usize, iounit: u32) -> usize {
@@ -398,8 +409,8 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     }
 
     fn allocate(&mut self) -> Result<Fid, u32> {
-        let fid = Fid(self.next_fid);
-        self.next_fid = self.next_fid.checked_add(1).ok_or(EMFILE)?;
+        let fid = Fid(self.state.next_fid);
+        self.state.next_fid = self.state.next_fid.checked_add(1).ok_or(EMFILE)?;
         Ok(fid)
     }
 
@@ -411,9 +422,9 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         let (tag, limit) = if kind == wire::TVERSION {
             (NOTAG, self.buffer.len())
         } else {
-            let tag = self.tag;
-            self.tag = (self.tag + 1) % NOTAG;
-            (tag, self.msize)
+            let tag = self.state.tag;
+            self.state.tag = (self.state.tag + 1) % NOTAG;
+            (tag, self.state.msize)
         };
         if limit < MIN_MSIZE {
             return Err(EPROTO);

@@ -1,6 +1,7 @@
 //! Terminal requests keep their input queued until a read can complete.
 use super::{read_reply, BlockDevice, Server, SIGTTIN};
 use crate::{
+    filesystem::{FileSystem, RemoteHandle},
     protocol::{Message, INLINE, READ, READ_BUFFER, READ_PIPE, READ_VECTOR},
     terminal::ReadTimer,
     termios::ICANON,
@@ -196,14 +197,43 @@ mod tests {
 
     #[test]
     fn deferred_canonical_copy_failure_preserves_the_line_and_its_delimiter() {
+        extern crate std;
+        use core::cell::RefCell;
+        use crate::{
+            ninep::{ArchiveMount, Session, StandardDevices, TerminalConnection},
+            protocol::{OPEN_BEGIN, OPEN_CHUNK}, O_RDONLY,
+        };
+
+        std::thread_local! {
+            static NAMESPACE: RefCell<Session<StandardDevices>> =
+                const { RefCell::new(Session::new(StandardDevices, 512)) };
+        }
+        fn exchange(frame: &mut [u8], len: usize) -> Result<usize, u32> {
+            let mut output = [0; 512];
+            let len = NAMESPACE.with_borrow_mut(|peer| peer.handle(&frame[..len], &mut output).unwrap());
+            frame[..len].copy_from_slice(&output[..len]);
+            Ok(len)
+        }
+
         const EFAULT: u32 = 14;
-        let mut server = Server::new().with_buffer_copy(|_, bytes| {
-            assert_eq!(bytes, b"hello terminal\n");
-            Err(EFAULT)
-        });
+        let mut frame = [0; 512];
+        let mut terminal = TerminalConnection::new();
+        let mut mount = ArchiveMount::devices(&mut frame, exchange).with_terminal(&mut terminal);
+        let mut server = Server::with_disk(NoDisk, |_| unreachable!())
+            .with_terminal_session(|_| Ok(1))
+            .with_buffer_copy(|_, bytes| {
+                assert_eq!(bytes, b"hello terminal\n");
+                Err(EFAULT)
+            });
+        server.mount_devices(&mut mount);
+        assert_eq!(server.dispatch(1, [OPEN_BEGIN | 8 << 16, O_RDONLY, 0, 0], |_| {}, |_| Ok(None)), [0; 4]);
+        let path = [u32::from_le_bytes(*b"/dev"), u32::from_le_bytes(*b"/tty")];
+        let [0, tty, 0, 0] = server.dispatch(1, [OPEN_CHUNK | 8 << 16, 0, path[0], path[1]], |_| {}, |_| Ok(None)) else {
+            panic!("unable to open /dev/tty")
+        };
         let mut input = b"hello ".iter().copied();
         assert_eq!(
-            server.request(1, [READ_BUFFER, 0, 0, 30], |_| {}, |_| Ok(input.next())),
+            server.request(1, [READ_BUFFER, tty, 0, 30], |_| {}, |_| Ok(input.next())),
             None,
         );
         let mut input = b"terminal\nnext\n".iter().copied();
@@ -216,7 +246,7 @@ mod tests {
             Ok(())
         });
         assert_eq!(
-            server.dispatch(1, [READ_VECTOR, 0, 0, 30], |_| {}, |_| Ok(input.next())),
+            server.dispatch(1, [READ_VECTOR, tty, 0, 30], |_| {}, |_| Ok(input.next())),
             [0, 15, 0, 0],
         );
         assert_eq!(
@@ -271,12 +301,15 @@ pub(super) struct TerminalRead {
     count: usize,
     delivery: Delivery,
     timer: ReadTimer,
+    handle: Option<RemoteHandle>,
 }
 
 impl TerminalRead {
-    pub(super) const EMPTY: Self = Self { count: 0, delivery: Delivery::Inline, timer: ReadTimer::IDLE };
+    pub(super) const EMPTY: Self = Self {
+        count: 0, delivery: Delivery::Inline, timer: ReadTimer::IDLE, handle: None,
+    };
 
-    fn decode([header, _, _, length]: Message) -> Result<Self, u32> {
+    fn decode([header, _, _, length]: Message, handle: Option<RemoteHandle>) -> Result<Self, u32> {
         let (count, delivery) = match header & 0xffff {
             READ if (header >> 16) as usize <= INLINE => ((header >> 16) as usize, Delivery::Inline),
             READ_BUFFER if header == READ_BUFFER && length as usize <= IO_BUFFER_MAX => {
@@ -287,12 +320,36 @@ impl TerminalRead {
             }
             _ => return Err(EINVAL),
         };
-        Ok(Self { count, delivery, timer: ReadTimer::IDLE })
+        Ok(Self { count, delivery, timer: ReadTimer::IDLE, handle })
     }
 
     fn grant_reply(self, count: usize) -> Message {
         let flag = if matches!(self.delivery, Delivery::Buffer) { READ_PIPE } else { 0 };
         [0, count as u32 | flag, 0, 0]
+    }
+
+    fn deliver<D: BlockDevice>(
+        self, fs: &mut FileSystem<'_, D>, ready: &[u8],
+        mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
+    ) -> Result<(usize, Message), u32> {
+        let inline = matches!(self.delivery, Delivery::Inline);
+        let mut bytes = [0; INLINE];
+        let mut deliver = |input: &[u8]| {
+            if inline {
+                bytes[..input.len()].copy_from_slice(input);
+            } else if !input.is_empty() {
+                copy(input)?;
+            }
+            Ok(())
+        };
+        let count = if let Some(handle) = self.handle {
+            fs.read_terminal(handle, self.count, ready, &mut deliver)?
+        } else {
+            deliver(ready)?;
+            ready.len()
+        };
+        let reply = if inline { read_reply(count as u32, bytes) } else { self.grant_reply(count) };
+        Ok((count, reply))
     }
 }
 
@@ -320,10 +377,10 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 
     pub(super) fn begin_terminal_read(
-        &mut self, slot: usize, request: Message, nonblocking: bool,
+        &mut self, slot: usize, request: Message, handle: Option<RemoteHandle>, nonblocking: bool,
         put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
-        let mut read = match TerminalRead::decode(request) {
+        let mut read = match TerminalRead::decode(request, handle) {
             Ok(read) => read,
             Err(errno) => return Some([errno, 0, 0, 0]),
         };
@@ -398,24 +455,16 @@ impl<D: BlockDevice> Server<'_, D> {
         &mut self, caller: u32, read: &mut TerminalRead, nonblocking: bool,
         put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
-        let mut bytes = [0; INLINE];
+        let copy = |input: &[u8]| (self.copy_caller)(caller, input);
         if self.terminal.attrs.c_lflag & ICANON != 0 {
             read.timer = ReadTimer::IDLE;
             let input = match self.terminal.canonical_line(read.count, put, get) {
                 Ok(input) => input?,
                 Err(errno) => return Some([errno, 0, 0, 0]),
             };
-            let count = input.len();
-            let reply = if matches!(read.delivery, Delivery::Inline) {
-                bytes[..count].copy_from_slice(input);
-                read_reply(count as u32, bytes)
-            } else {
-                if count != 0 {
-                    if let Err(errno) = (self.copy_caller)(caller, input) {
-                        return Some([errno, 0, 0, 0]);
-                    }
-                }
-                read.grant_reply(count)
+            let (count, reply) = match read.deliver(&mut self.fs, input, copy) {
+                Ok(result) => result,
+                Err(errno) => return Some([errno, 0, 0, 0]),
             };
             self.terminal.consume_line(count);
             return Some(reply);
@@ -441,22 +490,23 @@ impl<D: BlockDevice> Server<'_, D> {
             Err(errno) => return Some([errno, 0, 0, 0]),
             Ok(true) => (),
         }
-        if matches!(read.delivery, Delivery::Inline) {
-            let count = self.terminal.raw_prefix(&mut bytes[..read.count]);
-            self.terminal.consume_raw(count, put);
-            return Some(read_reply(count as u32, bytes));
-        }
         let count = available.min(read.count);
-        if count != 0 {
-            let Some(output) = self.scratch.get_mut(..count) else {
-                return Some([EIO, 0, 0, 0]);
-            };
-            self.terminal.raw_prefix(output);
-            if let Err(errno) = (self.copy_caller)(caller, output) {
-                return Some([errno, 0, 0, 0]);
-            }
+        let mut inline = [0; INLINE];
+        let output = if matches!(read.delivery, Delivery::Inline) {
+            &mut inline[..count]
+        } else if let Some(output) = self.scratch.get_mut(..count) {
+            output
+        } else {
+            return Some([EIO, 0, 0, 0]);
+        };
+        self.terminal.raw_prefix(output);
+        let (count, reply) = match read.deliver(&mut self.fs, output, copy) {
+            Ok(result) => result,
+            Err(errno) => return Some([errno, 0, 0, 0]),
+        };
+        if count != 0 || matches!(read.delivery, Delivery::Inline) {
             self.terminal.consume_raw(count, put);
         }
-        Some(read.grant_reply(count))
+        Some(reply)
     }
 }

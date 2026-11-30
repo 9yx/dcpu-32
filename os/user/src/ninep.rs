@@ -11,6 +11,7 @@ mod graphics;
 mod mount;
 mod placed;
 mod server;
+mod terminal;
 mod tmp_mount;
 mod tmpfs;
 mod wire;
@@ -28,6 +29,7 @@ pub use graphics::{
 pub use mount::ArchiveMount;
 pub use placed::PlacedTree;
 pub use server::{Create, HandleError, Session, Tree};
+pub use terminal::TerminalConnection;
 pub use tmpfs::TmpExport;
 pub use wire::{DirectoryEntry, Qid, StatFs, MIN_MSIZE};
 

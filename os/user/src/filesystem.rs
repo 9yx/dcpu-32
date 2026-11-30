@@ -133,6 +133,17 @@ pub trait ArchivePort {
         &mut self, handle: RemoteHandle, offset: u64, output: &mut [u8], hide: &[&[u8]],
     ) -> Result<(usize, u64, bool), u32>;
     fn directory<'b>(&mut self, handle: RemoteHandle, output: &'b mut [u8; crate::protocol::ABSOLUTE_MEMBER_MAX]) -> Result<&'b [u8], u32>;
+    fn read_terminal(
+        &mut self, _handle: RemoteHandle, _count: usize, _ready: &[u8],
+        _deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
+    ) -> Result<usize, u32> {
+        Err(ENXIO)
+    }
+    fn write_terminal(
+        &mut self, _handle: RemoteHandle, _input: &[u8], _emit: &mut dyn FnMut(&[u8]),
+    ) -> Result<usize, u32> {
+        Err(ENXIO)
+    }
     fn retain(&mut self, _handle: RemoteHandle) {}
     fn close(&mut self, handle: RemoteHandle);
     fn temporary(&mut self) -> Option<&mut dyn TemporaryPort> {
@@ -942,6 +953,19 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Tmp(node) if node.is_directory() => Err(EISDIR),
             Node::Tmp(node) => self.temp().read(node, offset, output),
         }
+    }
+
+    pub(crate) fn read_terminal(
+        &mut self, handle: RemoteHandle, count: usize, ready: &[u8],
+        deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
+    ) -> Result<usize, u32> {
+        self.mount(handle.mount() != 0)?.read_terminal(handle, count, ready, deliver)
+    }
+
+    pub(crate) fn write_terminal(
+        &mut self, handle: RemoteHandle, input: &[u8], emit: &mut dyn FnMut(&[u8]),
+    ) -> Result<usize, u32> {
+        self.mount(handle.mount() != 0)?.write_terminal(handle, input, emit)
     }
 
     pub(crate) fn read_image(&mut self, mut node: Node, path: Option<&[u8]>, output: &mut [u8]) -> Result<(), u32> {

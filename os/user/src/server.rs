@@ -334,7 +334,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     return Some([EBADF, 0, 0, 0]);
                 }
                 let nonblocking = self.files.is_nonblocking(file);
-                return self.begin_terminal_read(slot, request, nonblocking, put, || get(false));
+                let handle = self.files.named_terminal(file);
+                return self.begin_terminal_read(slot, request, handle, nonblocking, put, || get(false));
             }
             if operation == READ {
                 return Some(self.read_inline_file(file, (request[0] >> 16) as usize));
@@ -653,7 +654,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                         return Err(EBADF);
                     }
                     if self.can_write_terminal(caller, file, count)? {
-                        self.terminal.write(input, &mut put);
+                        let handle = self.files.named_terminal(file);
+                        return Self::send_terminal(self.fs, self.terminal, handle, input, &mut put);
                     }
                     return Ok(count as u32);
                 }
@@ -1654,6 +1656,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             _ => return Err(crate::ENOTSUP),
         };
         let mut offset = result.map_or(0, |(_, file)| file.offset);
+        let terminal = if result.is_none() { self.files.named_terminal(descriptor) } else { None };
         let mut done = 0;
         while done < size {
             let chunk = (size - done).min(capacity);
@@ -1664,8 +1667,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     offset = next;
                     Ok(count as u32)
                 } else {
-                    self.terminal.write(buffer, put);
-                    Ok(chunk as u32)
+                    Self::send_terminal(self.fs, self.terminal, terminal, buffer, put)
                 }
             });
             match count {
@@ -1800,6 +1802,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         self.output_wait = Some(OutputWait::Write);
         Ok(false)
+    }
+
+    fn send_terminal(
+        fs: &mut FileSystem<'_, D>, terminal: &mut Terminal, handle: Option<RemoteHandle>,
+        input: &[u8], put: &mut impl FnMut(u8),
+    ) -> Result<u32, u32> {
+        if let Some(handle) = handle {
+            fs.write_terminal(handle, input, &mut |bytes| terminal.write(bytes, &mut *put))
+                .map(|count| count as u32)
+        } else {
+            terminal.write(input, put);
+            Ok(input.len() as u32)
+        }
     }
 
     fn wait_for_drain(&mut self) -> bool {

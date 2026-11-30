@@ -1,5 +1,5 @@
 use crate::{
-    filesystem::{Node, OpenTarget},
+    filesystem::{Node, OpenTarget, RemoteHandle},
     pipe::{End, FifoEnd, Pipes},
     resource::Rlimit,
     socket::{UnixAddress, SHUT_RD, SHUT_RDWR, SHUT_WR, SOMAXCONN}, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
@@ -143,6 +143,12 @@ impl OpenFiles {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn named_terminal(&self, file: OpenFile) -> Option<RemoteHandle> {
+        let OpenFile::Filesystem(index) = file else { return None; };
+        let node = self.file[index].as_ref()?.node;
+        if node.is_controlling_terminal() { node.remote_handle() } else { None }
     }
 
     pub(crate) fn queue(&mut self, file: OpenFile, direction: End) -> Option<usize> {

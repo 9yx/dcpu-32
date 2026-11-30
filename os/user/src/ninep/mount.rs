@@ -2,18 +2,18 @@
 
 use super::{
     wire::{EPROTO, MAX_WALK},
-    tmp_mount::TmpMount, Client, Fid, Opened, Qid, Walk,
+    tmp_mount::TmpMount, Client, Fid, Opened, Qid, TerminalConnection, Walk,
 };
 use crate::{
     config::{signed_file_size_bits, VolumeLimit},
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, NAME_MAX},
-    filesystem::{MetadataChange, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
+    filesystem::{MetadataChange, Node, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
     pathname::AbsolutePath,
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
     stat::{Stat, S_IFDIR, S_IFMT},
-    EBADF, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, EOVERFLOW, EROFS, O_DIRECTORY, O_RDONLY,
+    EBADF, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, ENXIO, EOVERFLOW, EROFS, O_DIRECTORY, O_RDONLY,
 };
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
@@ -25,6 +25,7 @@ struct OpenFile {
     file: Opened,
     directory: Option<Directory>,
     refs: u8,
+    terminal: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +42,7 @@ pub struct ArchiveMount<'a> {
     mutable_root: bool,
     files: [Option<OpenFile>; OPEN_FILES],
     device: u32,
+    terminal: Option<&'a mut TerminalConnection>,
 }
 
 impl<'a> ArchiveMount<'a> {
@@ -53,6 +55,7 @@ impl<'a> ArchiveMount<'a> {
             tmp: None,
             files: [None; OPEN_FILES],
             device: 1,
+            terminal: None,
         }
     }
 
@@ -64,6 +67,11 @@ impl<'a> ArchiveMount<'a> {
 
     pub fn connect(&mut self) -> Result<(), u32> {
         self.root().map(|_| ())
+    }
+
+    pub const fn with_terminal(mut self, terminal: &'a mut TerminalConnection) -> Self {
+        self.terminal = Some(terminal);
+        self
     }
 
     pub const fn with_tmpfs(mut self) -> Self {
@@ -140,7 +148,7 @@ impl<'a> ArchiveMount<'a> {
         result.and_then(|value| closed.map(|()| value))
     }
 
-    fn file(&self, handle: RemoteHandle) -> Result<OpenFile, u32> {
+    fn open_entry(&self, handle: RemoteHandle) -> Result<OpenFile, u32> {
         self.files
             .get(handle.index())
             .copied()
@@ -148,10 +156,25 @@ impl<'a> ArchiveMount<'a> {
             .ok_or(EBADF)
     }
 
+    fn file(&self, handle: RemoteHandle) -> Result<OpenFile, u32> {
+        let entry = self.open_entry(handle)?;
+        if entry.terminal { Err(EBADF) } else { Ok(entry) }
+    }
+
+    fn terminal_file(&self, handle: RemoteHandle) -> Result<Opened, u32> {
+        let entry = self.open_entry(handle)?;
+        if entry.terminal { Ok(entry.file) } else { Err(EBADF) }
+    }
+
     fn open_file(
         &mut self, path: &[u8], stat: Stat, directory: bool, flags: u32,
     ) -> Result<RemoteHandle, u32> {
         let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        if self.device == DEV_MOUNT_ID && Node::Remote(stat, None).is_controlling_terminal() {
+            let file = self.terminal.as_deref_mut().ok_or(ENXIO)?.open(stat.st_ino, flags)?;
+            self.files[slot] = Some(OpenFile { file, directory: None, refs: 1, terminal: true });
+            return Ok(RemoteHandle::new(slot));
+        }
         let walked = self.walk(path)?;
         let anchor = directory && self.mutable_root;
         let fid = if anchor {
@@ -190,6 +213,7 @@ impl<'a> ArchiveMount<'a> {
                 Directory::Path(AbsolutePath::from_member(path))
             }),
             refs: 1,
+            terminal: false,
         });
         Ok(RemoteHandle::new(slot))
     }
@@ -374,7 +398,7 @@ impl ArchivePort for ArchiveMount<'_> {
                     return Err(error);
                 }
             };
-            self.files[slot] = Some(OpenFile { file, directory: None, refs: 1 });
+            self.files[slot] = Some(OpenFile { file, directory: None, refs: 1, terminal: false });
             Ok((stat, RemoteHandle::new(slot)))
         })();
         let _ = self.client.clunk(parent);
@@ -522,6 +546,21 @@ impl ArchivePort for ArchiveMount<'_> {
         self.read_open(self.file(handle)?.file, offset, output)
     }
 
+    fn read_terminal(
+        &mut self, handle: RemoteHandle, count: usize, ready: &[u8],
+        deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
+    ) -> Result<usize, u32> {
+        let file = self.terminal_file(handle)?;
+        self.terminal.as_deref_mut().ok_or(ENXIO)?.read(file, count, ready, deliver)
+    }
+
+    fn write_terminal(
+        &mut self, handle: RemoteHandle, input: &[u8], emit: &mut dyn FnMut(&[u8]),
+    ) -> Result<usize, u32> {
+        let file = self.terminal_file(handle)?;
+        self.terminal.as_deref_mut().ok_or(ENXIO)?.write(file, input, emit)
+    }
+
     fn read_dir(
         &mut self, handle: RemoteHandle, cursor: u64, output: &mut [u8], hide: &[&[u8]],
     ) -> Result<(usize, u64, bool), u32> {
@@ -560,6 +599,12 @@ impl ArchivePort for ArchiveMount<'_> {
             }
         }
         if let Some(file) = self.files[handle.index()].take() {
+            if file.terminal {
+                if let Some(terminal) = &mut self.terminal {
+                    terminal.close(file.file.fid);
+                }
+                return;
+            }
             let _ = self.client.clunk(file.file.fid);
             if let Some(Directory::Anchor(fid)) = file.directory {
                 let _ = self.client.clunk(fid);

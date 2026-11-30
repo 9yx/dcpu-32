@@ -99,6 +99,21 @@ pub enum HandleError {
     ReplyBufferTooSmall,
 }
 
+pub(super) enum FileIo<'a> {
+    Read(u64, &'a mut [u8]),
+    Write(Option<u64>, &'a [u8]),
+}
+
+impl FileIo<'_> {
+    fn perform<T: Tree>(self, tree: &mut T, node: T::Node) -> Result<usize, u32> {
+        match self {
+            Self::Read(offset, output) => tree.read(node, offset, output),
+            Self::Write(Some(offset), input) => tree.write(node, offset, input),
+            Self::Write(None, input) => tree.append(node, input),
+        }
+    }
+}
+
 /// One connection. The caller supplies a reply buffer at least as large as
 /// the connection's transport limit. The server has no requests in flight
 /// between calls, so flush acknowledges an already completed or absent tag.
@@ -127,6 +142,13 @@ impl<T: Tree> Session<T> {
     }
 
     pub fn handle(&mut self, input: &[u8], output: &mut [u8]) -> Result<usize, HandleError> {
+        self.handle_with_io(input, output, |tree, node, io| io.perform(tree, node))
+    }
+
+    pub(super) fn handle_with_io(
+        &mut self, input: &[u8], output: &mut [u8],
+        io: impl FnMut(&mut T, T::Node, FileIo<'_>) -> Result<usize, u32>,
+    ) -> Result<usize, HandleError> {
         let frame = Frame::decode(input).ok_or(HandleError::InvalidFrame)?;
         let transport_limit = self.transport_limit as usize;
         let limit = if frame.kind == wire::TVERSION {
@@ -142,7 +164,7 @@ impl<T: Tree> Session<T> {
             .filter(|out| out.len() >= MIN_MSIZE)
             .ok_or(HandleError::ReplyBufferTooSmall)?;
         let tag = frame.tag;
-        Ok(match self.dispatch(frame, output) {
+        Ok(match self.dispatch(frame, output, io) {
             Ok(len) => len,
             Err(errno) => {
                 output[HEADER..HEADER + 4].copy_from_slice(&errno.to_le_bytes());
@@ -151,7 +173,10 @@ impl<T: Tree> Session<T> {
         })
     }
 
-    fn dispatch(&mut self, frame: Frame<'_>, out: &mut [u8]) -> Result<usize, u32> {
+    fn dispatch(
+        &mut self, frame: Frame<'_>, out: &mut [u8],
+        mut io: impl FnMut(&mut T, T::Node, FileIo<'_>) -> Result<usize, u32>,
+    ) -> Result<usize, u32> {
         let Frame {
             kind,
             tag,
@@ -395,7 +420,7 @@ impl<T: Tree> Session<T> {
                     }
                     writer.len()
                 } else {
-                    self.tree.read(entry.node, offset, data)?
+                    io(&mut self.tree, entry.node, FileIo::Read(offset, data))?
                 };
                 if read > count {
                     return Err(EIO);
@@ -416,11 +441,8 @@ impl<T: Tree> Session<T> {
                 if flags & wire::ACCESS_MODE == wire::OPEN_READ_ONLY {
                     return Err(EBADF);
                 }
-                let written = if flags & O_APPEND == 0 {
-                    self.tree.write(entry.node, offset, data)?
-                } else {
-                    self.tree.append(entry.node, data)?
-                };
+                let offset = (flags & O_APPEND == 0).then_some(offset);
+                let written = io(&mut self.tree, entry.node, FileIo::Write(offset, data))?;
                 if written > count {
                     return Err(EIO);
                 }

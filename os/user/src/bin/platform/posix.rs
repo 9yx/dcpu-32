@@ -3,7 +3,7 @@
 use dcpu32_os_abi::IO_BUFFER_MAX;
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
-    exchange_graphics, ninep::{ArchiveMount, Session, StandardDevices},
+    exchange_graphics, ninep::{ArchiveMount, Session, StandardDevices, TerminalConnection},
     receive_event_until, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
     time::{clock_gettime, monotonic_micros, CLOCK_REALTIME},
     terminal_access, terminal_foreground, terminal_readiness, terminal_session, terminal_signal,
@@ -13,10 +13,11 @@ use dcpu32_user::{
 static mut DEVICE_FRAME: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
 static mut DEVICE_SESSION: Session<StandardDevices> =
     Session::new(StandardDevices, IO_BUFFER_MAX as u32);
+static mut TERMINAL_CONNECTION: TerminalConnection = TerminalConnection::new();
 static mut DEVICE_MOUNT: ArchiveMount<'static> = ArchiveMount::devices(
     unsafe { &mut *core::ptr::addr_of_mut!(DEVICE_FRAME) },
     exchange_devices,
-);
+).with_terminal(unsafe { &mut *core::ptr::addr_of_mut!(TERMINAL_CONNECTION) });
 static mut USE_GRAPHICS_ENDPOINT: bool = false;
 
 fn exchange_devices(frame: &mut [u8], request: usize) -> Result<usize, u32> {
