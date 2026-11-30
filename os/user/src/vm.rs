@@ -4,12 +4,13 @@ pub use dcpu32_os_abi::vm::{
     PROT_WRITE,
 };
 use dcpu32_os_abi::vm::{
-    PreparedMapping, FILE_MAPPING_SHARED, FILE_MAPPING_SLOTS, MAP, PROTECT, PUBLISH_FILE_CALLER, UNMAP,
+    PreparedMapping, SharedMapRequest, SharedMapping, FILE_MAPPING_SLOTS, MAP, MAP_SHARED_CALLER,
+    PROTECT, PUBLISH_FILE_CALLER, UNMAP,
 };
 
 use crate::{
     stat::{S_IFMT, S_IFREG},
-    EACCES, EINVAL, ENODEV, ENOMEM, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDONLY, O_RDWR,
+    EACCES, EAGAIN, EINVAL, ENODEV, ENOMEM, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDONLY, O_RDWR,
 };
 
 pub const MAP_ANON: u32 = MAP_ANONYMOUS;
@@ -56,10 +57,16 @@ unsafe fn map_file(
     if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
         return Err(EACCES);
     }
+    if kind == MAP_SHARED {
+        let request = SharedMapRequest {
+            address: address as u32, length: length as u32, protection,
+            flags: flags & MAP_FIXED, offset: offset as u64,
+        };
+        return crate::transport::call_read_buffer(crate::protocol::MAP_SHARED_FILE, fd as u32, &request.to_bytes())
+            .map(|address| address as *mut u8);
+    }
     let access = crate::fcntl(fd, F_GETFL, 0)? as u32 & O_ACCMODE;
-    if !matches!(access, O_RDONLY | O_RDWR)
-        || (kind == MAP_SHARED && protection & PROT_WRITE != 0 && access != O_RDWR)
-    {
+    if !matches!(access, O_RDONLY | O_RDWR) {
         return Err(EACCES);
     }
     let info = crate::fstat(fd)?;
@@ -86,12 +93,7 @@ unsafe fn map_file(
             address: staging as u32, length: length as u32, protection, copied: copied as u32,
             destination: if fixed { address as u32 } else { 0 },
         };
-        let operation = if kind == MAP_SHARED {
-            crate::protocol::PUBLISH_SHARED_FILE_MAPPING
-        } else {
-            crate::protocol::PUBLISH_FILE_MAPPING
-        };
-        crate::transport::call_read_buffer(operation, fd as u32, &mapping.to_bytes())
+        crate::transport::call_read_buffer(crate::protocol::PUBLISH_FILE_MAPPING, fd as u32, &mapping.to_bytes())
             .map(|address| address as *mut u8)
     })();
     if result.is_err() {
@@ -102,7 +104,7 @@ unsafe fn map_file(
 }
 
 /// Publish pages in the current client of the POSIX service.
-pub fn publish_caller(caller: u32, mapping: PreparedMapping, lease: u32, shared: bool) -> Result<u32, u32> {
+pub fn publish_caller(caller: u32, mapping: PreparedMapping, lease: u32) -> Result<u32, u32> {
     let mask = PAGE_SIZE - 1;
     if (mapping.address | mapping.destination) & mask != 0
         || mapping.protection & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
@@ -110,11 +112,36 @@ pub fn publish_caller(caller: u32, mapping: PreparedMapping, lease: u32, shared:
     {
         return Err(EINVAL);
     }
-    let mode = if shared { FILE_MAPPING_SHARED } else { 0 };
     let reply = crate::transport::invoke(PUBLISH_FILE_CALLER, caller, [
-        mapping.address | mapping.protection, mapping.length, mapping.copied, mapping.destination | lease | mode,
+        mapping.address | mapping.protection, mapping.length, mapping.copied, mapping.destination | lease,
     ]);
     if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
+}
+
+/// Map resident object pages or transfer missing frames from this service.
+pub fn map_shared_caller(
+    caller: u32, mut mapping: SharedMapping, fill: &mut dyn FnMut(&mut [u8]) -> Result<(), u32>,
+) -> Result<u32, u32> {
+    let publish = |mapping: SharedMapping| {
+        let bytes = mapping.to_bytes();
+        let reply = crate::transport::invoke(MAP_SHARED_CALLER, caller, [bytes.as_ptr() as u32, 0, 0, 0]);
+        if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
+    };
+    match publish(mapping) {
+        Err(EAGAIN) if mapping.bytes != 0 => (),
+        result => return result,
+    }
+    let staging = invoke(
+        MAP, core::ptr::null_mut(),
+        [mapping.bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0],
+    )? as *mut u8;
+    mapping.staging = staging as u32;
+    // The mapping is private to this service. The mutable slice ends before
+    // publish can move any of its physical frames to the client.
+    let result = fill(unsafe { core::slice::from_raw_parts_mut(staging, mapping.bytes as usize) })
+        .and_then(|()| publish(mapping));
+    let _ = unsafe { munmap(staging, mapping.bytes as usize) };
+    result
 }
 
 /// # Safety

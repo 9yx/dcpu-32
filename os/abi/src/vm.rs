@@ -10,12 +10,13 @@ pub const PUBLISH_PRIVATE: u32 = 71;
 /// POSIX service operation for its current caller. A is the caller PID.
 /// B combines the aligned staging address and protection. C is length,
 /// X is the byte count read, and Y combines the aligned destination
-/// (zero to publish in place), the mapping lease, and FILE_MAPPING_SHARED.
+/// (zero to publish in place) and the mapping lease.
 pub const PUBLISH_FILE_CALLER: u32 = 72;
+/// Map pages of a read-only object for the current POSIX caller. A contains
+/// the caller PID and B points to SharedMapping in the service's address space.
+pub const MAP_SHARED_CALLER: u32 = 73;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
-/// A file mapping whose frames are shared at fork and can never be writable.
-pub const FILE_MAPPING_SHARED: u32 = 1 << 8;
 
 #[derive(Clone, Copy)]
 pub struct PreparedMapping {
@@ -40,6 +41,62 @@ impl PreparedMapping {
         Self { address, length, protection, copied, destination }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedMapRequest {
+    pub address: u32,
+    pub length: u32,
+    pub protection: u32,
+    pub flags: u32,
+    pub offset: u64,
+}
+
+impl SharedMapRequest {
+    pub const BYTES: usize = 24;
+
+    pub fn to_bytes(self) -> [u8; Self::BYTES] {
+        [
+            self.address, self.length, self.protection, self.flags,
+            self.offset as u32, (self.offset >> 32) as u32,
+        ].map(u32::to_le_bytes).as_flattened().try_into().expect("six VM words")
+    }
+
+    pub fn from_bytes(bytes: [u8; Self::BYTES]) -> Self {
+        let words: &[[u8; 4]; 6] = bytes.as_chunks::<4>().0.try_into().expect("six VM words");
+        let [address, length, protection, flags, low, high] = words.map(u32::from_le_bytes);
+        Self { address, length, protection, flags, offset: u64::from(low) | (u64::from(high) << 32) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedMapping {
+    pub request: SharedMapRequest,
+    pub lease: u32,
+    pub bytes: u32,
+    /// Zero requests only resident pages. Otherwise this is the service's
+    /// private, writable staging window for the initialized bytes.
+    pub staging: u32,
+}
+
+impl SharedMapping {
+    pub const BYTES: usize = SharedMapRequest::BYTES + 12;
+
+    pub fn to_bytes(self) -> [u8; Self::BYTES] {
+        let mut bytes = [0; Self::BYTES];
+        let (request, backing) = bytes.split_at_mut(SharedMapRequest::BYTES);
+        request.copy_from_slice(&self.request.to_bytes());
+        backing.copy_from_slice([self.lease, self.bytes, self.staging].map(u32::to_le_bytes).as_flattened());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: [u8; Self::BYTES]) -> Self {
+        let (request, backing) = bytes.split_at(SharedMapRequest::BYTES);
+        let words: &[[u8; 4]; 3] = backing.as_chunks::<4>().0.try_into().expect("three VM words");
+        let [lease, bytes, staging] = words.map(u32::from_le_bytes);
+        Self { request: SharedMapRequest::from_bytes(request.try_into().unwrap()), lease, bytes, staging }
+    }
+}
+
 pub const PAGE_SIZE: u32 = 4096;
 pub const START: u32 = 0x4000_0000;
 pub const END: u32 = 0x6000_0000;

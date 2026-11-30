@@ -99,7 +99,7 @@ impl FileDescription {
 /// distinct description can be referenced per descriptor across all tasks.
 pub(crate) struct OpenFiles {
     file: [Option<FileDescription>; OPEN_MAX * MAX_TASKS],
-    mappings: [Option<usize>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
+    mappings: [Option<MappingLease>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
     released_remote: [u32; 2],
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
@@ -110,6 +110,12 @@ pub(crate) struct OpenFiles {
     connects: ConnectQueue,
     pub(crate) locks: RecordLocks,
     pub(crate) pipes: Pipes,
+}
+
+#[derive(Clone, Copy)]
+struct MappingLease {
+    file: usize,
+    object: Option<(u32, u64)>,
 }
 
 impl OpenFiles {
@@ -220,15 +226,28 @@ impl OpenFiles {
     }
 
     pub(crate) fn retain_mapping(&mut self, file: usize) -> Result<u32, u32> {
+        self.add_mapping(file, None)
+    }
+
+    pub(crate) fn retain_shared_mapping(&mut self, file: usize, object: (u32, u64)) -> Result<(u32, bool), u32> {
+        if let Some(slot) = self.mappings.iter().position(|lease| {
+            lease.is_some_and(|lease| lease.object == Some(object))
+        }) {
+            return Ok((slot as u32 + 1, false));
+        }
+        self.add_mapping(file, Some(object)).map(|lease| (lease, true))
+    }
+
+    fn add_mapping(&mut self, file: usize, object: Option<(u32, u64)>) -> Result<u32, u32> {
         let slot = self.mappings.iter().position(Option::is_none).ok_or(crate::EMFILE)?;
         self.retain(OpenFile::Filesystem(file));
-        self.mappings[slot] = Some(file);
+        self.mappings[slot] = Some(MappingLease { file, object });
         Ok(slot as u32 + 1)
     }
 
     pub(crate) fn release_mapping(&mut self, lease: u32) {
-        let file = self.mappings[(lease - 1) as usize].take().expect("active mapping lease");
-        self.release_reference(OpenFile::Filesystem(file), None);
+        let lease = self.mappings[(lease - 1) as usize].take().expect("active mapping lease");
+        self.release_reference(OpenFile::Filesystem(lease.file), None);
     }
 
     fn release_reference(&mut self, file: OpenFile, pid: Option<u32>) {

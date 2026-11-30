@@ -104,6 +104,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     fork_caller: fn(u32) -> Result<u32, u32>,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     publish_mapping: file_mapping::Publish,
+    map_shared: file_mapping::MapShared,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
@@ -144,7 +145,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     ) -> Self {
         Self {
             exec_caller,
-            publish_mapping: |_, _, _, _| Err(ENOSYS),
+            publish_mapping: |_, _, _| Err(ENOSYS),
+            map_shared: |_, _, _| Err(ENOSYS),
             copy_caller: |_, _| Err(ENOSYS),
             copy_input: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
@@ -297,9 +299,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
-        if matches!(request[0], PUBLISH_FILE_MAPPING | PUBLISH_SHARED_FILE_MAPPING) {
-            let shared = request[0] == PUBLISH_SHARED_FILE_MAPPING;
-            return Some(match self.publish_file_mapping(slot, caller, request[1], request[3] as usize, shared) {
+        if matches!(request[0], PUBLISH_FILE_MAPPING | MAP_SHARED_FILE) {
+            let result = if request[0] == MAP_SHARED_FILE {
+                self.map_shared_file(slot, caller, request[1], request[3] as usize)
+            } else {
+                self.publish_file_mapping(slot, caller, request[1], request[3] as usize)
+            };
+            return Some(match result {
                 Ok(address) => [0, address, 0, 0],
                 Err(errno) => [errno, 0, 0, 0],
             });

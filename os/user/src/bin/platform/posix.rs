@@ -73,6 +73,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_buffer_copy(copy_to_caller)
         .with_input_copy(copy_from_caller)
         .with_mapping_publish(dcpu32_user::vm::publish_caller)
+        .with_shared_mapping(dcpu32_user::vm::map_shared_caller)
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_session(terminal_session)
         .with_terminal_signal(terminal_signal)

@@ -4,17 +4,24 @@ use dcpu32_os_abi::vm::FILE_MAPPING_SLOTS;
 
 const PAGES: usize = (ASID_LIMIT / PAGE) as usize;
 const WORDS: usize = PAGES / u32::BITS as usize;
+const CACHE_BUCKETS: usize = 8_192;
+const _: () = assert!(PAGES - 1 <= u16::MAX as usize);
 
 pub(super) struct FramePool {
     used: [u32; WORDS],
     // Zero denotes an ordinary frame. A shared frame stays shared at one reference.
-    shared: [u8; PAGES],
-    // Each private file page owns a lease reference. EOF entries hold their
+    shared: [u32; PAGES],
+    // Each file page owns a lease reference. EOF entries hold their
     // reference in the non-present PTE because they have no physical frame.
     mappings: [u8; PAGES],
     leases: [u32; FILE_MAPPING_SLOTS],
     read_only_leases: u64,
     released_leases: u64,
+    // Weak index: the last PTE reference removes its frame from the index.
+    // Frame zero is reserved. The file page number is stored plus one.
+    cache_buckets: [u16; CACHE_BUCKETS],
+    cache_next: [u16; PAGES],
+    cache_key: [u64; PAGES],
     first: u32,
     end: u32,
     next: u32,
@@ -26,6 +33,7 @@ impl FramePool {
         Self {
             used: [0; WORDS], shared: [0; PAGES], mappings: [0; PAGES],
             leases: [0; FILE_MAPPING_SLOTS], read_only_leases: 0, released_leases: 0,
+            cache_buckets: [0; CACHE_BUCKETS], cache_next: [0; PAGES], cache_key: [0; PAGES],
             first: 0, end: 0, next: 0, available: 0,
         }
     }
@@ -39,6 +47,8 @@ impl FramePool {
         self.leases.fill(0);
         self.read_only_leases = 0;
         self.released_leases = 0;
+        self.cache_buckets.fill(0);
+        self.cache_key[..self.end as usize].fill(0);
         self.next = self.first;
         self.available = self.end.saturating_sub(self.first);
     }
@@ -57,13 +67,13 @@ impl FramePool {
         self.contains(address) && self.used[(page / 32) as usize] & (1 << (page % 32)) != 0
     }
 
-    pub fn shared_refs(&self, address: u32) -> u8 {
+    pub fn shared_refs(&self, address: u32) -> u32 {
         if self.contains(address) { self.shared[(address / PAGE) as usize] } else { 0 }
     }
 
     pub fn set_shared(&mut self, address: u32, shared: bool) {
         debug_assert!(self.allocated(address) && self.shared_refs(address) <= 1);
-        self.shared[(address / PAGE) as usize] = u8::from(shared);
+        self.shared[(address / PAGE) as usize] = u32::from(shared);
     }
 
     pub fn retain_shared(&mut self, address: u32) {
@@ -83,7 +93,7 @@ impl FramePool {
     }
 
     pub fn mark_read_only_lease(&mut self, lease: u32) {
-        debug_assert!(self.unused_lease(lease));
+        debug_assert!(self.unused_lease(lease) || self.read_only_lease(lease));
         self.read_only_leases |= 1 << (lease - 1);
     }
 
@@ -119,10 +129,51 @@ impl FramePool {
         self.retain_lease(lease);
     }
 
+    fn cache_bucket(lease: u32, key: u64) -> usize {
+        let hash = (key as u32) ^ ((key >> 32) as u32).rotate_left(7);
+        let hash = hash.wrapping_mul(0x9e37_79b9).wrapping_add(lease.wrapping_mul(0x85eb_ca6b));
+        (hash >> (u32::BITS - CACHE_BUCKETS.ilog2())) as usize
+    }
+
+    pub fn cached(&self, lease: u32, offset: u64) -> Option<u32> {
+        let key = offset / u64::from(PAGE) + 1;
+        let mut frame = self.cache_buckets[Self::cache_bucket(lease, key)];
+        while frame != 0 {
+            let index = usize::from(frame);
+            if self.mappings[index] == lease as u8 && self.cache_key[index] == key {
+                return Some(u32::from(frame) * PAGE);
+            }
+            frame = self.cache_next[index];
+        }
+        None
+    }
+
+    pub fn cache(&mut self, address: u32, lease: u32, offset: u64) {
+        let frame = address / PAGE;
+        let key = offset / u64::from(PAGE) + 1;
+        let bucket = Self::cache_bucket(lease, key);
+        self.attach_lease(address, lease);
+        self.set_shared(address, true);
+        self.cache_key[frame as usize] = key;
+        self.cache_next[frame as usize] = self.cache_buckets[bucket];
+        self.cache_buckets[bucket] = frame as u16;
+    }
+
     pub fn detach_lease(&mut self, address: u32) {
-        let lease = core::mem::take(&mut self.mappings[(address / PAGE) as usize]);
+        let frame = (address / PAGE) as usize;
+        let lease = u32::from(core::mem::take(&mut self.mappings[frame]));
         if lease != 0 {
-            self.release_lease(u32::from(lease));
+            let key = core::mem::take(&mut self.cache_key[frame]);
+            if key != 0 {
+                let next = self.cache_next[frame];
+                let mut link = &mut self.cache_buckets[Self::cache_bucket(lease, key)];
+                while usize::from(*link) != frame {
+                    debug_assert_ne!(*link, 0);
+                    link = &mut self.cache_next[usize::from(*link)];
+                }
+                *link = next;
+            }
+            self.release_lease(lease);
         }
     }
 

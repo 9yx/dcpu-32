@@ -235,6 +235,16 @@ pub struct VmRequest {
     pub flags: u32,
     pub destination: u32,
     pub address_limit: u32,
+    pub backing: Option<MappingBacking>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MappingBacking {
+    pub root: u32,
+    pub staging: u32,
+    pub lease: u32,
+    pub bytes: u32,
+    pub offset: u64,
 }
 
 enum Prepared {
@@ -999,6 +1009,7 @@ impl Kernel {
                     root: frame.root, operation, address: frame.regs[A], length, protection, flags,
                     destination,
                     address_limit: self.tasks[slot].address_limit[0],
+                    backing: None,
                 };
                 match virtual_memory(request) {
                     Ok(address) => self.tasks[slot].frame.complete(0, 0, [address, 0, 0, 0]),
@@ -1013,9 +1024,41 @@ impl Kernel {
                     root: self.tasks[caller].frame.root, operation: vm::PUBLISH_PRIVATE,
                     address: source & !page_mask, length, protection: source & page_mask,
                     flags: copied, destination, address_limit: self.tasks[caller].address_limit[0],
+                    backing: None,
                 };
                 match virtual_memory(request) {
                     Ok(address) => self.tasks[SERVER].frame.complete(0, 0, [address, 0, 0, 0]),
+                    Err(error) => self.tasks[SERVER].error(error),
+                }
+            }
+            (vm::MAP_SHARED_CALLER, SERVER) => {
+                let Some(caller) = self.transaction_owner() else { return; };
+                let mut bytes = [0; vm::SharedMapping::BYTES];
+                if let Err(error) = transfer(BufferOperation::ReadUser {
+                    root: frame.root, address: frame.regs[B], output: &mut bytes,
+                }) {
+                    return self.tasks[SERVER].error(error);
+                }
+                let vm::SharedMapping { request, lease, bytes, staging } = vm::SharedMapping::from_bytes(bytes);
+                if !(1..=vm::FILE_MAPPING_SLOTS as u32).contains(&lease) {
+                    return self.tasks[SERVER].error(EINVAL);
+                }
+                let request = VmRequest {
+                    root: self.tasks[caller].frame.root, operation: vm::MAP_SHARED_CALLER,
+                    address: request.address, length: request.length,
+                    protection: request.protection, flags: request.flags, destination: 0,
+                    address_limit: self.tasks[caller].address_limit[0],
+                    backing: Some(MappingBacking {
+                        root: frame.root, staging, lease, bytes, offset: request.offset,
+                    }),
+                };
+                match virtual_memory(request) {
+                    Ok(address) => {
+                        // The service cannot receive a release event while it
+                        // owns this reply. A successful remap revives the lease.
+                        self.released_mappings &= !(1 << (lease - 1));
+                        self.tasks[SERVER].frame.complete(0, 0, [address, 0, 0, 0]);
+                    }
                     Err(error) => self.tasks[SERVER].error(error),
                 }
             }
@@ -1456,6 +1499,50 @@ mod tests {
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         kernel.notify_mapping_releases((1 << 63) | 1);
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [1, EVENT_FILE_MAPPING_RELEASE, 1 << 31, 0]);
+    }
+
+    #[test]
+    fn shared_mapping_revives_a_lease_before_its_release_is_delivered() {
+        let mut kernel = boot();
+        let lease = 7;
+        let released = 1 << (lease - 1);
+        run(&mut kernel, CLIENT, vm::MAP_SHARED_CALLER, 1, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [77; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        kernel.notify_mapping_releases(released);
+
+        let mapping = vm::SharedMapping {
+            request: vm::SharedMapRequest {
+                address: vm::START, length: vm::PAGE_SIZE, protection: vm::PROT_READ,
+                flags: vm::MAP_FIXED, offset: 1 << 36,
+            },
+            lease, bytes: 42, staging: vm::START + vm::PAGE_SIZE,
+        };
+        for result in [Err(EAGAIN), Ok(vm::START)] {
+            kernel.current = SERVER;
+            let mut context = kernel.tasks[SERVER].frame;
+            context.complete(vm::MAP_SHARED_CALLER, 1, [0x8000, 0, 0, 0]);
+            kernel.syscall_trap(context, |_, _| unreachable!(), |_| unreachable!(),
+                |operation| {
+                    let BufferOperation::ReadUser { root, address, output } = operation else {
+                        unreachable!()
+                    };
+                    assert_eq!((root, address), (0x3000, 0x8000));
+                    output.copy_from_slice(&mapping.to_bytes());
+                    Ok(())
+                },
+                |request| {
+                    assert_eq!(request.root, 0x2000);
+                    assert_eq!(request.backing, Some(MappingBacking {
+                        root: 0x3000, staging: mapping.staging, lease, bytes: mapping.bytes,
+                        offset: mapping.request.offset,
+                    }));
+                    result
+                },
+            );
+            assert_eq!(kernel.released_mappings, if result.is_err() { released } else { 0 });
+        }
     }
 
     #[test]

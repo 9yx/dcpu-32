@@ -397,6 +397,14 @@ unsafe fn file_mappings() {
     assert_eq!(mmap(no_hint, PAGE, RW, MAP_SHARED, fd, 0), Err(EACCES));
     let shared = mmap(no_hint, 3 * PAGE, PROT_READ, MAP_SHARED, fd, file_offset).unwrap();
     close(fd).unwrap();
+    let independent = open(path, O_RDONLY).unwrap();
+    let cached = mmap(no_hint, PAGE, PROT_READ, MAP_SHARED, independent, file_offset).unwrap();
+    assert_eq!(cached.read_volatile(), b'B');
+    let overlap = mmap(no_hint, 3 * PAGE, PROT_READ, MAP_SHARED, independent, 0).unwrap();
+    close(independent).unwrap();
+    assert_eq!(overlap.read_volatile(), b'A');
+    assert_eq!(overlap.add(PAGE).read_volatile(), b'B');
+    assert_eq!(overlap.add(2 * PAGE).read_volatile(), b'T');
     assert_eq!(shared.read_volatile(), b'B');
     let eof = shared.add(2 * PAGE);
     assert_eq!(mprotect(shared, PAGE, RW), Err(EACCES));
@@ -416,6 +424,10 @@ unsafe fn file_mappings() {
     assert_eq!(shared.read_volatile(), b'B');
     assert_eq!(mprotect(shared, PAGE, RW), Err(EACCES));
     munmap(shared, 3 * PAGE).unwrap();
+    assert_eq!(cached.read_volatile(), b'B');
+    assert_eq!(mprotect(cached, PAGE, RW), Err(EACCES));
+    munmap(cached, PAGE).unwrap();
+    munmap(overlap, 3 * PAGE).unwrap();
 }
 
 const MAPPING_SPARE: &[u8] = b"/tmp/vm-spare";
