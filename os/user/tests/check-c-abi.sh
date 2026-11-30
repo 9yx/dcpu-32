@@ -44,6 +44,8 @@ _Static_assert(_Generic(&strtol, long (*)(const char *, char **, int): 1, defaul
 _Static_assert(_Generic(&strtoul, unsigned long (*)(const char *, char **, int): 1, default: 0), "strtoul ABI");
 _Static_assert(_Generic(&strtoll, long long (*)(const char *, char **, int): 1, default: 0), "strtoll ABI");
 _Static_assert(_Generic(&strtoull, unsigned long long (*)(const char *, char **, int): 1, default: 0), "strtoull ABI");
+_Static_assert(_Generic(&mkstemp, int (*)(char *): 1, default: 0), "mkstemp ABI");
+_Static_assert(_Generic(&mkdtemp, char *(*)(char *): 1, default: 0), "mkdtemp ABI");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
 _Static_assert(sizeof(jmp_buf) == 44 && sizeof(sigjmp_buf) == 44, "jump ABI");
 void check_jump(sigjmp_buf state) {

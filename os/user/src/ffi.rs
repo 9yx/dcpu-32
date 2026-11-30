@@ -7,6 +7,7 @@ mod exec;
 mod integer;
 mod statvfs;
 mod stdio;
+mod temporary;
 mod termination;
 mod vm;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
@@ -18,6 +19,7 @@ pub use integer::{atoi, atol, atoll, strtol, strtoll, strtoul, strtoull};
 pub(crate) use exec::encode_c_arguments;
 pub use termination::{atexit, exit, _Exit};
 pub use stdio::*;
+pub use temporary::{mkdtemp, mkstemp};
 pub use vm::{mmap, mprotect, munmap};
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};

@@ -3,12 +3,13 @@
 
 use core::{ffi::c_char, ptr};
 use dcpu32_user::{
-    close, dup, fstat, lseek, open, pipe, pipe2, read, write, EAGAIN, EILSEQ, EOVERFLOW, ESPIPE, O_NONBLOCK, O_RDWR, O_WRONLY,
+    close, dup, fork, fstat, lseek, open, pipe, pipe2, read, rmdir, stat, umask, unlink, waitpid, write,
+    EAGAIN, EILSEQ, EINVAL, ENOENT, EOVERFLOW, ESPIPE, O_NONBLOCK, O_RDWR, O_WRONLY,
     SEEK_CUR, SEEK_END, SEEK_SET,
     ffi::{
         __dcpu_errno_location, clearerr, fclose, fdopen, feof, ferror, fflush, fgetc, fgetpos, fgets,
         fileno, fopen, fputc, fread, freopen, fseek, fseeko, fsetpos, ftell, ftello, fwrite, rewind,
-        dprintf, fprintf, setvbuf, snprintf, ungetc,
+        dprintf, fprintf, mkdtemp, mkstemp, setvbuf, snprintf, ungetc, _Exit,
     },
 };
 
@@ -24,9 +25,60 @@ fn run() -> i32 {
         append_and_reopen();
         pipe_streams();
         formatted();
+        temporary_names();
     }
     let message = b"stdio ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+unsafe fn temporary_names() {
+    let mut invalid = *b"/tmp/XXXXX\0";
+    assert_eq!(mkstemp(invalid.as_mut_ptr().cast()), -1);
+    assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);
+    assert_eq!(&invalid, b"/tmp/XXXXX\0");
+    let mut absent = *b"/tmp/missing/a-XXXXXX\0";
+    assert!(mkdtemp(absent.as_mut_ptr().cast()).is_null());
+    assert_eq!(__dcpu_errno_location().read(), ENOENT as i32);
+    assert_eq!(&absent, b"/tmp/missing/a-XXXXXX\0");
+
+    let old_mask = umask(0).unwrap();
+    let mut directory = *b"/tmp/stdio-dir-XXXXXX\0";
+    let name = directory.as_mut_ptr().cast();
+    assert_eq!(mkdtemp(name), name);
+    let directory = &directory[..directory.len() - 1];
+    assert_eq!(stat(directory).unwrap().st_mode & 0o777, 0o700);
+    rmdir(directory).unwrap();
+
+    let mut path = *b"/tmp/stdio-file-XXXXXX\0";
+    let (receiver, sender) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(receiver).unwrap();
+        let fd = mkstemp(path.as_mut_ptr().cast());
+        assert!(fd >= 0);
+        close(fd).unwrap();
+        assert_eq!(write(sender, &path), Ok(path.len()));
+        _Exit(0);
+    }
+    close(sender).unwrap();
+    let fd = mkstemp(path.as_mut_ptr().cast());
+    assert!(fd >= 0);
+    assert_eq!(fstat(fd).unwrap().st_mode & 0o777, 0o600);
+    assert_eq!(write(fd, b"x"), Ok(1));
+    lseek(fd, 0, SEEK_SET).unwrap();
+    let mut byte = [0u8];
+    assert_eq!(read(fd, &mut byte), Ok(1));
+    assert_eq!(byte, *b"x");
+    close(fd).unwrap();
+
+    let mut child_path = [0; b"/tmp/stdio-file-XXXXXX\0".len()];
+    assert_eq!(read(receiver, &mut child_path), Ok(child_path.len()));
+    close(receiver).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_ne!(path, child_path);
+    unlink(&path[..path.len() - 1]).unwrap();
+    unlink(&child_path[..child_path.len() - 1]).unwrap();
+    umask(old_mask).unwrap();
 }
 
 unsafe fn formatted() {
