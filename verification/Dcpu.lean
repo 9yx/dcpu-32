@@ -6,6 +6,7 @@ import Dcpu.MmuProofs
 import Dcpu.Tlb
 import Dcpu.DecodeCache
 import Dcpu.Memset
+import Dcpu.Memcmp
 import Dcpu.SharedFrames
 import Dcpu.Cas
 import Dcpu.JumpTable
