@@ -66,6 +66,16 @@ fn failure(errno: c_int) -> isize {
     -1
 }
 
+/// # Safety
+/// A writable pointer must have space for a full `struct utsname`.
+#[no_mangle]
+pub unsafe extern "C" fn uname(name: *mut crate::utsname::Utsname) -> c_int {
+    match unsafe { crate::utsname::read_identity(name) } {
+        Ok(()) => 0,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
     match crate::config::sysconf(name) {

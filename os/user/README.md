@@ -569,6 +569,12 @@ POSIX-служба разрешает компоненты от рабочего
 
 `secure_getenv` возвращает значение, если при запуске образа реальные и эффективные UID совпадали и реальные и эффективные GID совпадали. POSIX-служба запоминает результат после успешного `execve` или `fexecve`, а `fork` наследует его. Например, программа с set-ID запуском продолжает получать `NULL` после сброса привилегий. Если службу нельзя опросить, функция также возвращает `NULL`, сохраняя `errno`. [Снимок идентификаторов](src/credentials.rs) · [Гостевая проверка](src/bin/exec-target.rs) · [POSIX secure_getenv](https://pubs.opengroup.org/onlinepubs/9799919799/functions/secure_getenv.html)
 
+### Идентификация системы
+
+В Rust вызовите `dcpu32_user::utsname::uname()` и прочитайте `machine()` или другое поле результата. В C подключите `<sys/utsname.h>` и передайте адрес `struct utsname` в `uname()`. При успехе функция C возвращает 0 и сохраняет `errno`. Все пять полей содержат строки с завершающим NUL.
+
+Данные принадлежат запущенному микроядру. `sysname` равен `DCPU-32`, `machine` равен `dcpu32`, а `nodename` пока имеет фиксированное имя `dcpu32`. Поле `release` содержит пару major.minor, поле `version` — полную версию пакета ядра. [Rust API](src/utsname.rs) · [Заголовок C](include/sys/utsname.h) · [ABI микроядра](../README.md#abi-загрузочного-образа) · [POSIX uname](https://pubs.opengroup.org/onlinepubs/9799919799/functions/uname.html)
+
 ### Пределы системы
 
 В C подключите `<unistd.h>` и вызовите `sysconf(_SC_OPEN_MAX)`. В Rust используйте `dcpu32_user::config::sysconf(SC_OPEN_MAX)`, импортировав `SC_OPEN_MAX` из того же модуля. В обоих случаях возвращается мягкий лимит дескрипторов текущего процесса. Известный параметр без доступного значения, например `_SC_THREADS`, даёт `-1` с сохранением `errno` или `Ok(None)` в Rust. Неизвестный номер даёт `EINVAL`. [Заголовок C](include/unistd.h) · [Реализация](src/config.rs) · [POSIX sysconf](https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html)

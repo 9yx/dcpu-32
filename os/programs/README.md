@@ -12,7 +12,7 @@ cat sh | wc -c
 exit
 ```
 
-Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `cat`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `tty` и `stty` в `/bin`.
+Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `cat`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
 
 ## Просмотр каталогов
 
@@ -96,6 +96,8 @@ exit
 `ps -l -n /etc/ps-names` берёт подписи `WCHAN` из гостевого текстового файла объёмом до 1024 байт. Строка `child waitchild` заменяет стандартную подпись `child` на `waitchild`. Допустимые категории — `ipc`, `deferred`, `uart`, `child`, `timer`, `signal`, `stop` и `word` для ожидания слова в памяти. Подпись состоит из латинских букв, цифр, точек, подчёркиваний и дефисов. Пустые строки и комментарии с `#` пропускаются. Для остальных категорий действуют встроенные имена. При повторе категории, недопустимой строке или ошибке чтения `ps` выводит диагностику и возвращает код 1. [Парсер namelist](src/bin/ps/namelist.rs)
 
 `getconf OPEN_MAX` показывает действующий лимит дескрипторов процесса, `getconf NAME_MAX /tmp` — предел имён на томе, а `getconf PATH` — стандартный путь поиска программ. Поддерживаются имена из текущих заголовков `<unistd.h>` и числовые константы из `<limits.h>`. Для известного значения, которое ещё недоступно, утилита пишет `undefined` и возвращает 0. Ошибка запроса даёт код 1 и сообщение в stderr. `-v DCPU32_ILP32_OFFBIG` выбирает те же значения, что и профиль по умолчанию. Имена стандартных профилей компиляции POSIX остаются недоступны. [Точка входа](src/bin/getconf.rs) · [Интерфейсы конфигурации](../user/README.md#ограничения-пути-и-дескриптора) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/getconf.html)
+
+`uname` без параметров выводит имя ОС `DCPU-32`. Параметры `-s`, `-n`, `-r`, `-v` и `-m` выбирают имя ОС, имя узла, выпуск, версию и архитектуру. `uname -a` выводит все поля в этом порядке. Утилита установлена в `/bin` стандартного гостевого диска. [Точка входа](src/bin/uname.rs) · [Rust и C API](../user/README.md#идентификация-системы) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/uname.html)
 
 `tty` показывает имя устройства, открытого на stdin. В гостевой консоли команда печатает `/dev/tty` и возвращает 0. Команда `tty </dev/null` печатает `not a tty` и возвращает 1. При ошибке аргументов или ввода-вывода она возвращает 2 и выводит диагностику в stderr. Утилита оставляет входные байты в дескрипторе для следующей команды. [Точка входа](src/bin/tty.rs) · [Запрос имени терминала](../user/src/client.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tty.html)
 

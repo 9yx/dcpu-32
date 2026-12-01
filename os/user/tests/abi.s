@@ -4,6 +4,7 @@
 .type _start,@function
 _start:
     ADDI SP, SP, -976
+    CALL check_uname
     LI A, 1 ; CLOCK_MONOTONIC
     SET B, ZERO
     CALL clock_getres
@@ -1059,6 +1060,70 @@ done:
     SET EX, ZERO
     SYS
 .size _start, .-_start
+check_uname:
+    STW L, [SP+64]
+    CALL __dcpu_errno_location
+    LI B, 6
+    STW B, [A]
+    ADDI A, SP, 81 ; struct utsname is byte-aligned
+    CALL uname
+    BNE A, ZERO, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 6
+    BNE A, B, fail
+    ADDI A, SP, 81
+    LA B, system_name
+    CALL strcmp
+    BNE A, ZERO, fail
+    ADDI A, SP, 146
+    LA B, machine_name
+    CALL strcmp
+    BNE A, ZERO, fail
+    ADDI A, SP, 341
+    LA B, machine_name
+    CALL strcmp
+    BNE A, ZERO, fail
+
+    SET A, ZERO
+    LI B, 8192
+    LI C, 3 ; PROT_READ | PROT_WRITE
+    LI X, 34 ; MAP_PRIVATE | MAP_ANONYMOUS
+    LI Y, -1
+    STW Y, [SP+16] ; fd
+    STW ZERO, [SP+24] ; off_t
+    STW ZERO, [SP+28]
+    CALL mmap
+    LI B, -1
+    BEQ A, B, fail
+    STW A, [SP+68]
+    ADDI A, A, 4096
+    LI B, 4096
+    SET C, ZERO ; PROT_NONE
+    CALL mprotect
+    BNE A, ZERO, fail
+    LDW A, [SP+68]
+    ADDI A, A, 4092
+    LI B, 0x12345678
+    STW B, [A]
+    CALL uname
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 14 ; EFAULT
+    BNE A, B, fail
+    LDW A, [SP+68]
+    ADDI B, A, 4092
+    LDW B, [B]
+    LI C, 0x12345678
+    BNE B, C, fail
+    LI B, 8192
+    CALL munmap
+    BNE A, ZERO, fail
+    LDW L, [SP+64]
+    RET
+
 check_tty_name:
     BEQ A, ZERO, fail
     LA B, tty_path
@@ -1073,6 +1138,10 @@ tty_byte:
 tty_done:
     RET
 .section .rodata
+system_name:
+    .asciz "DCPU-32"
+machine_name:
+    .asciz "dcpu32"
 tty_path:
     .asciz "/dev/tty"
 passed:

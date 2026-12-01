@@ -3,6 +3,7 @@
 //! consumes it; a delivered call blocks the caller until reply or peer death.
 use core::ptr;
 use dcpu32_os_abi::process::{self as process_abi, CommandName, NAME_BYTES};
+use dcpu32_os_abi::utsname::{Utsname, SYSTEM_IDENTITY};
 use dcpu32_os_abi::vm;
 use dcpu32_os_abi::signal::{
     CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, RESTART_DEFERRED, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
@@ -36,6 +37,15 @@ pub use process::LaunchArguments;
 use signal::{InterruptedCall, SignalWait, Signals, UserIds};
 use dcpu32_os_abi::signal::{JUMP_RESTORE, JUMP_STATE, JUMP_WORDS};
 use timers::Timers;
+
+// A prebuilt application reports the release of the kernel it boots with.
+const IDENTITY: Utsname = Utsname::new([
+    b"DCPU-32",
+    b"dcpu32",
+    concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR")).as_bytes(),
+    env!("CARGO_PKG_VERSION").as_bytes(),
+    b"dcpu32",
+]);
 
 const CLIENT: usize = 0;
 const A: usize = 0;
@@ -1016,6 +1026,21 @@ impl Kernel {
         let frame = self.tasks[self.current].frame;
         match (frame.regs[EX], self.current) {
             (0, _) => self.terminate(ChildStatus::Exited(frame.regs[A] as i32)),
+            (SYSTEM_IDENTITY, caller) => {
+                let task = &mut self.tasks[caller];
+                let address = frame.regs[A];
+                if address == 0 {
+                    return task.error(EFAULT);
+                }
+                match transfer(BufferOperation::WriteUser {
+                    root: frame.root,
+                    address,
+                    bytes: IDENTITY.as_bytes(),
+                }) {
+                    Ok(()) => task.frame.complete(0, 0, [0; 4]),
+                    Err(error) => task.error(error),
+                }
+            }
             (process_abi::SNAPSHOT, caller) if !self.is_service(caller) || caller == ARCHIVE_SLOT => {
                 self.snapshot_processes(caller, frame.regs[A], frame.regs[B] as usize, frame.regs[C], &mut transfer);
             }

@@ -45,7 +45,14 @@ trap 'rm -rf "$tmp"' EXIT
 #include <time.h>
 #include <sys/times.h>
 #include <sys/resource.h>
+#include <sys/utsname.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
+_Static_assert(_Generic(&uname, int (*)(struct utsname *): 1, default: 0) &&
+               sizeof(struct utsname) == 325 && _Alignof(struct utsname) == 1 &&
+               __builtin_offsetof(struct utsname, nodename) == 65 &&
+               __builtin_offsetof(struct utsname, release) == 130 &&
+               __builtin_offsetof(struct utsname, version) == 195 &&
+               __builtin_offsetof(struct utsname, machine) == 260, "uname ABI");
 _Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
                "passwd record ABI");
 _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,

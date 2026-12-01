@@ -137,6 +137,8 @@ mod stdio;
 #[cfg(target_arch = "dcpu32")]
 pub mod uio;
 #[cfg(target_arch = "dcpu32")]
+pub mod utsname;
+#[cfg(target_arch = "dcpu32")]
 pub mod vm;
 #[cfg(target_arch = "dcpu32")]
 pub use uio::{preadv, pwritev, readv, writev};
