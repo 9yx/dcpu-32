@@ -91,6 +91,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "readlink"
+test = false
+bench = false
+
+[[bin]]
 name = "find"
 test = false
 bench = false

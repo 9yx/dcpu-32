@@ -12,7 +12,7 @@ cat sh | wc -c
 exit
 ```
 
-Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `realpath`, `cat`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
+Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `realpath`, `readlink`, `cat`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
 
 ## Место на томах
 
@@ -23,6 +23,8 @@ exit
 `cksum [file...]` выводит десятичную сумму CRC по POSIX, размер в байтах и имя каждого файла. Без операндов и для операнда `-` читает стандартный ввод и выводит сумму и размер. Файлы и конвейеры читаются порциями фиксированного размера. [Код](src/bin/cksum.rs) · [Гостевая проверка](../tests/cksum.py)
 
 `realpath [-E|-e] file` выводит абсолютный путь после раскрытия ссылок. По умолчанию и при `-e` путь должен существовать. `-E` допускает отсутствующий конечный компонент, в том числе цель висячей ссылки, если все промежуточные каталоги существуют. При совместном указании действует последний флаг. [Код](src/bin/realpath.rs) · [Гостевая проверка](../tests/realpath.py)
+
+`readlink [-n] file` выводит байты цели символьной ссылки. Цель может отсутствовать. По умолчанию после неё выводится перевод строки, а `-n` его убирает. [Код](src/bin/readlink.rs) · [Гостевая проверка](../tests/readlink.py)
 
 ## Просмотр каталогов
 
