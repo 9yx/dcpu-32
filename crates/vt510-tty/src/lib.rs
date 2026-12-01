@@ -131,6 +131,7 @@ struct View {
     dimensions: Option<(usize, usize)>,
     pixels: Vec<Option<Pixel>>,
     run: String,
+    bell_count: u64,
     cursor: Option<Cursor>,
     ink: Option<Ink>,
 }
@@ -138,11 +139,12 @@ struct View {
 impl View {
     fn render(
         &mut self,
-        screen: &Display<'_>,
+        terminal: &Terminal,
         host: (u16, u16),
         blink_on: bool,
         out: &mut impl Write,
     ) -> io::Result<()> {
+        let screen = terminal.display();
         let width = screen.cols().min(usize::from(host.0));
         let height = screen.display_rows().min(usize::from(host.1));
         let resized = self.dimensions != Some((width, height));
@@ -164,7 +166,7 @@ impl View {
             let mut next_x = None;
             self.run.clear();
             for x in 0..width {
-                let new = pixel(screen, y, x, doubled, blink_on);
+                let new = pixel(&screen, y, x, doubled, blink_on);
                 let old = &mut self.pixels[y * width + x];
                 if *old == Some(new) {
                     continue;
@@ -204,14 +206,22 @@ impl View {
             style: screen.cursor_style(),
             blink: screen.cursor_blink(),
         });
-        if resized || moved || cursor != self.cursor {
+        let cursor_changed = cursor != self.cursor;
+        if resized || moved || cursor_changed {
             if let Some(c) = cursor {
                 c.draw(out)?;
             } else {
                 queue!(out, Hide)?;
             }
             self.cursor = cursor;
+        }
+        let bell = terminal.bell_count != self.bell_count;
+        if bell {
+            out.write_all(b"\x07")?;
+        }
+        if resized || moved || cursor_changed || bell {
             out.flush()?;
+            self.bell_count = terminal.bell_count;
         }
         Ok(())
     }
@@ -346,7 +356,7 @@ impl Tty {
     pub fn draw(&mut self, term: &Terminal) -> Result<(), String> {
         let blink_on = (self.epoch.elapsed().as_millis() / 500) % 2 == 0;
         self.view
-            .render(&term.display(), self.size, blink_on, &mut self.out.lock())
+            .render(term, self.size, blink_on, &mut self.out.lock())
             .map_err(|e| e.to_string())
     }
 }
@@ -415,11 +425,11 @@ mod tests {
         terminal.feed(b"\x1b[2$~\x1b[1$}STATUS");
         let mut view = View::default();
         let mut output = Vec::new();
-        view.render(&terminal.display(), (80, 26), true, &mut output).unwrap();
+        view.render(&terminal, (80, 26), true, &mut output).unwrap();
         assert!(output.windows(6).any(|window| window == b"STATUS"));
         assert_eq!(view.cursor.map(|cursor| (cursor.x, cursor.y)), Some((6, 24)));
         terminal.feed(b"\x1b[0$}");
-        view.render(&terminal.display(), (80, 26), true, &mut output).unwrap();
+        view.render(&terminal, (80, 26), true, &mut output).unwrap();
         assert_eq!(view.cursor.map(|cursor| (cursor.x, cursor.y)), Some((0, 0)));
     }
 
@@ -464,8 +474,26 @@ mod tests {
         let mut term = Terminal::default();
         term.feed(b"\x1b.L\xf0\x1b[12;\x1a!");
         let mut out = Vec::new();
-        View::default().render(&term.display(), (3, 1), true, &mut out).unwrap();
+        View::default().render(&term, (3, 1), true, &mut out).unwrap();
         assert!(String::from_utf8(out).unwrap().contains("№⸮!"));
+    }
+
+    #[test]
+    fn bell_without_screen_changes_is_delivered_once_per_frame() {
+        let mut term = Terminal::default();
+        let mut view = View::default();
+        view.render(&term, (12, 1), true, &mut Vec::new()).unwrap();
+        for (input, expected) in [
+            (&b"\x07\x07"[..], &b"\x07"[..]),
+            (b"", b""),
+            (b"\x1bc", b""),
+            (b"\x07\x1bc", b"\x07"),
+        ] {
+            term.feed(input);
+            let mut out = Vec::new();
+            view.render(&term, (12, 1), true, &mut out).unwrap();
+            assert_eq!(out, expected);
+        }
     }
 
     #[test]
@@ -482,10 +510,10 @@ mod tests {
 
         let mut term = Terminal::default();
         let mut view = View::default();
-        view.render(&term.display(), (12, 1), true, &mut Vec::new()).unwrap();
+        view.render(&term, (12, 1), true, &mut Vec::new()).unwrap();
         term.feed(b"abc\x1b[1mDEF\x1b[9Gxy");
         let mut out = Writes::default();
-        view.render(&term.display(), (12, 1), true, &mut out).unwrap();
+        view.render(&term, (12, 1), true, &mut out).unwrap();
         for run in [&b"abc"[..], b"DEF", b"xy"] {
             assert!(out.0.iter().any(|write| write == run));
         }
@@ -497,15 +525,15 @@ mod tests {
         let mut view = View::default();
         let mut bytes = Vec::new();
         term.feed(b"abc");
-        view.render(&term.display(), (12, 3), true, &mut bytes)
+        view.render(&term, (12, 3), true, &mut bytes)
             .unwrap();
         assert!(String::from_utf8(bytes.clone()).unwrap().contains("abc"));
         bytes.clear();
-        view.render(&term.display(), (12, 3), false, &mut bytes)
+        view.render(&term, (12, 3), false, &mut bytes)
             .unwrap();
         assert!(bytes.is_empty());
         term.feed(b"\rX");
-        view.render(&term.display(), (12, 3), true, &mut bytes)
+        view.render(&term, (12, 3), true, &mut bytes)
             .unwrap();
         let changes = String::from_utf8(bytes).unwrap();
         assert!(changes.contains('X'));
@@ -517,7 +545,7 @@ mod tests {
         let mut term = Terminal::default();
         term.feed(b"\x1b#6\x1b[1;4;5;7mAB");
         let mut view = View::default();
-        view.render(&term.display(), (3, 1), true, &mut Vec::new())
+        view.render(&term, (3, 1), true, &mut Vec::new())
             .unwrap();
         let pixels: Vec<_> = view.pixels.iter().map(|p| p.unwrap()).collect();
         assert_eq!(pixels.iter().map(|p| p.ch).collect::<String>(), "A B");
@@ -525,7 +553,7 @@ mod tests {
             .iter()
             .all(|p| p.ink.bold && p.ink.underline && p.ink.inverse));
         assert!(view.cursor.is_none()); // Logical column 3 is outside 3 physical columns.
-        view.render(&term.display(), (3, 1), false, &mut Vec::new())
+        view.render(&term, (3, 1), false, &mut Vec::new())
             .unwrap();
         assert!(view
             .pixels
@@ -543,7 +571,7 @@ mod tests {
         term.feed(b"\x1b[?5hX\x1b[7mY");
         let mut view = View::default();
         let mut out = Vec::new();
-        view.render(&term.display(), (2, 1), true, &mut out).unwrap();
+        view.render(&term, (2, 1), true, &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("\x1b[7mX"));
         assert!(view.pixels[0].unwrap().ink.inverse);
@@ -555,9 +583,9 @@ mod tests {
         let mut term = Terminal::default();
         term.feed(b"text outside");
         let mut view = View::default();
-        view.render(&term.display(), (4, 1), true, &mut Vec::new())
+        view.render(&term, (4, 1), true, &mut Vec::new())
             .unwrap();
-        view.render(&term.display(), (12, 1), true, &mut Vec::new())
+        view.render(&term, (12, 1), true, &mut Vec::new())
             .unwrap();
         assert_eq!(
             view.pixels

@@ -118,6 +118,7 @@ pub struct Terminal {
     pub eight_bit_controls: bool,
     pub backarrow_bs: bool,
     pub keyboard_locked: bool,
+    /// Number of BEL events over the lifetime of this terminal, wrapping at u64::MAX.
     pub bell_count: u64,
     terminal_id: Option<u16>,
     integrity_reported: bool,
@@ -287,7 +288,7 @@ impl Terminal {
             ([0, 0], b'9') => self.editor().forward_index(),
             ([0, 0], b'=' | b'>') => self.application_keypad = f == b'=',
             ([0, 0], b'Z') => self.identify(0, out),
-            ([0, 0], b'c') => *self = Self::default(),
+            ([0, 0], b'c') => self.hard_reset(),
             ([0, 0], b'n' | b'o') => self.charsets.gl = usize::from(f - b'l'),
             ([0, 0], b'~') => self.charsets.gr = 1,
             ([0, 0], b'}') => self.charsets.gr = 2,
@@ -309,6 +310,10 @@ impl Terminal {
             }
             _ => {}
         }
+    }
+
+    fn hard_reset(&mut self) {
+        *self = Self { bell_count: self.bell_count, ..Self::default() };
     }
 
     fn soft_reset(&mut self) {
@@ -474,7 +479,7 @@ impl Terminal {
                 self.select_emulation(mode, true);
             }
             (0, [b'"', 0], b'p') if (61..=64).contains(&p) && c.params().len() <= 2 && c.param(1) <= 2 => {
-                *self = Self::default();
+                self.hard_reset();
                 self.conformance = if p == 61 { 61 } else { 64 };
                 self.eight_bit_controls = p != 61 && c.param(1) != 1;
                 if p == 61 {
@@ -988,6 +993,15 @@ mod tests {
             assert_eq!(t.screen.cursor(), whole.screen.cursor());
             assert_eq!(bytes, reply);
         }
+    }
+
+    #[test]
+    fn bell_events_survive_resets_between_frames() {
+        let mut t = Terminal::default();
+        t.feed(b"\x07\x1bc\x07\x1b[61\"p");
+        assert_eq!(t.bell_count, 2);
+        t.feed(b"\x1b[?2l\x07\x1b<\x1b[!p");
+        assert_eq!(t.bell_count, 3);
     }
 
     #[test]
