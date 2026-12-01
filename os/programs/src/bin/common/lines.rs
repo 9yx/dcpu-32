@@ -5,37 +5,52 @@ use dcpu32_user::{read, ENOMEM};
 
 const BLOCK: usize = 4096;
 
-/// Visit each input line without its trailing LF.
-pub fn for_each_line(
-    fd: i32,
-    mut visit: impl FnMut(&[u8]) -> Result<(), u32>,
-) -> Result<(), u32> {
-    let mut block = [0; BLOCK];
-    let mut pending = Vec::new();
-    loop {
-        let count = read(fd, &mut block)?;
-        if count == 0 {
-            break;
-        }
-        for chunk in block[..count].split_inclusive(|&byte| byte == b'\n') {
-            let complete = chunk.strip_suffix(b"\n");
-            if pending.is_empty() {
-                if let Some(line) = complete {
-                    visit(line)?;
-                    continue;
+/// Read successive lines without allocating for lines contained in one block.
+pub struct LineReader {
+    block: [u8; BLOCK],
+    start: usize,
+    end: usize,
+    pending: Vec<u8>,
+}
+
+impl LineReader {
+    pub fn new() -> Self {
+        Self { block: [0; BLOCK], start: 0, end: 0, pending: Vec::new() }
+    }
+
+    pub fn next(&mut self, fd: i32) -> Result<Option<&[u8]>, u32> {
+        self.pending.clear();
+        loop {
+            if self.start == self.end {
+                self.end = read(fd, &mut self.block)?;
+                self.start = 0;
+                if self.end == 0 {
+                    return Ok((!self.pending.is_empty()).then_some(self.pending.as_slice()));
                 }
             }
-            let bytes = complete.unwrap_or(chunk);
-            pending.try_reserve(bytes.len()).map_err(|_| ENOMEM)?;
-            pending.extend_from_slice(bytes);
-            if complete.is_some() {
-                visit(&pending)?;
-                pending.clear();
+
+            let bytes = &self.block[self.start..self.end];
+            if let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') {
+                self.start += newline + 1;
+                if self.pending.is_empty() {
+                    return Ok(Some(&bytes[..newline]));
+                }
+                self.pending.try_reserve(newline).map_err(|_| ENOMEM)?;
+                self.pending.extend_from_slice(&bytes[..newline]);
+                return Ok(Some(&self.pending));
             }
+            self.pending.try_reserve(bytes.len()).map_err(|_| ENOMEM)?;
+            self.pending.extend_from_slice(bytes);
+            self.start = self.end;
         }
     }
-    if !pending.is_empty() {
-        visit(&pending)?;
+}
+
+/// Visit each input line without its trailing LF.
+pub fn for_each_line(fd: i32, mut visit: impl FnMut(&[u8]) -> Result<(), u32>) -> Result<(), u32> {
+    let mut reader = LineReader::new();
+    while let Some(line) = reader.next(fd)? {
+        visit(line)?;
     }
     Ok(())
 }

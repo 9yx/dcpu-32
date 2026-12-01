@@ -1,0 +1,98 @@
+"""Verify POSIX sort through the guest shell in both boot profiles."""
+from io import BytesIO
+from pathlib import Path
+from subprocess import run
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+
+emulator, direct, ninep, binaries = sys.argv[1:]
+bins = Path(binaries)
+
+cases = [
+    (b"sort /first /second", b"alpha\nbravo\nbravo\ncharlie\ndelta\n", 0),
+    (b"sort -mr /descending1 /descending2", b"z\ny\nb\na\n", 0),
+    (b"sort -mu /left /right", b"alpha\nbravo\ncharlie\ndelta\n", 0),
+    (b"printf 'z\nb\na' | sort -", b"a\nb\nz\n", 0),
+    (b"sort -n /numbers", b"-9999999999999999999999999\n-.3\n-0\nx\n.001\n2\n10\n", 0),
+    (b"sort -un /zeroes | wc -l", b"1\n", 0),
+    (b"sort -t : -k 2,2n -k 1,1 /accounts", b"bar:2\nfoo:2\nabc:10\n", 0),
+    (b"sort -n -t: -k2,2r /accounts", b"bar:2\nfoo:2\nabc:10\n", 0),
+    (b"sort -t: -k 2,2 /empty-fields", b"z::b\na:a:b\n", 0),
+    (b"sort -k 2.2b,2.2b /characters", b"z     ax\na by\n", 0),
+    (b"sort -b /blanks", b"a\n b\n", 0),
+    (b"sort -df /dictionary", b"A.a\n-b\nz\n", 0),
+    (b"sort -i /nonprintable", b"a\n\tb\nc\n", 0),
+    (b"sort -c /left", b"", 0),
+    (b"sort -c /first", b"sort: /first: disorder or duplicate key at line 2\n", 1),
+    (b"sort -C /first", b"", 1),
+    (b"sort -Cu /duplicates", b"", 1),
+    (b"sort -C /missing", b"sort: /missing: cannot process file\n", 2),
+    (b"sort /long | wc -c", b"10005\n", 0),
+    (b"sort /empty | wc -c", b"0\n", 0),
+    (b"cat /left > /tmp/output", b"", 0),
+    (b"ln /tmp/output /tmp/linked", b"", 0),
+    (b"sort -mu -o /tmp/linked /tmp/output /right", b"", 0),
+    (b"cat /tmp/output", b"alpha\nbravo\ncharlie\ndelta\n", 0),
+    (b"sort -r -o /tmp/output /tmp/output", b"", 0),
+    (b"cat /tmp/linked", b"delta\ncharlie\nbravo\nalpha\n", 0),
+    (b"sort -o /tmp/output /missing", b"sort: /missing: cannot process file\n", 2),
+    (b"cat /tmp/linked", b"delta\ncharlie\nbravo\nalpha\n", 0),
+]
+
+files = {
+    "first": b"bravo\nalpha\n",
+    "second": b"delta\nbravo\ncharlie",
+    "descending1": b"z\na\n",
+    "descending2": b"y\nb\n",
+    "left": b"alpha\nbravo\ndelta\n",
+    "right": b"bravo\ncharlie\n",
+    "accounts": b"foo:2\nabc:10\nbar:2\n",
+    "numbers": b"10\n-0\n.001\n-9999999999999999999999999\n2\nx\n-.3\n",
+    "zeroes": b"-0.00\n0\n000000\nnone\n",
+    "empty-fields": b"a:a:b\nz::b\n",
+    "characters": b"a by\nz     ax\n",
+    "blanks": b" b\na\n",
+    "dictionary": b"z\n-b\nA.a\n",
+    "nonprintable": b"\tb\nc\na\n",
+    "duplicates": b"alpha\nalpha\n",
+    "long": b"x" * 10001 + b"\nyy",
+    "empty": b"",
+}
+
+
+def add(archive, name, contents, mode=0o644):
+    entry = tarfile.TarInfo(name)
+    entry.size = len(contents)
+    entry.mode = mode
+    archive.addfile(entry, BytesIO(contents))
+
+
+with TemporaryDirectory() as temporary:
+    directory = Path(temporary)
+    volume = directory / "sort.ustar"
+    events = directory / "uart.events"
+    checks = b"".join(command + b"\nprintf 'status:%s\\n' \"$?\"\n"
+                      for command, _, _ in cases)
+    expected = b"$ . /checks\n" + b"".join(
+        text + f"status:{status}\n".encode() for _, text, status in cases
+    ) + b"$ exit 0\nconsole: stopped\n"
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        entry = tarfile.TarInfo("bin")
+        entry.type = tarfile.DIRTYPE
+        entry.mode = 0o755
+        archive.addfile(entry)
+        for name in ("sort", "cat", "printf", "wc", "ln"):
+            add(archive, f"bin/{name}", (bins / name).read_bytes(), 0o755)
+        for name, contents in files.items():
+            add(archive, name, contents)
+        add(archive, "checks", checks)
+
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
+    for image in (direct, ninep):
+        result = run([emulator, "run", image, "180000000", "--ram-mib", "16",
+                      "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
+        assert result.returncode == 0 and b"Halted " in result.stderr, result
+        assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
+
+print("sort, merge, C-locale keys and aliased output passed in both boot profiles")

@@ -12,6 +12,7 @@ pub mod hgc;
 pub mod listing;
 pub mod priority;
 pub mod shell;
+pub mod sort;
 pub mod test_expression;
 
 #[cfg(target_arch = "dcpu32")]

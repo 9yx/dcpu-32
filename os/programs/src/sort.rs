@@ -1,0 +1,277 @@
+//! POSIX sort keys and comparison in the C locale.
+use core::{cmp::Ordering, ops::Range};
+
+const BLANKS: u8 = 1 << 0;
+const DICTIONARY: u8 = 1 << 1;
+const FOLD: u8 = 1 << 2;
+const PRINTABLE: u8 = 1 << 3;
+const NUMERIC: u8 = 1 << 4;
+const REVERSE: u8 = 1 << 5;
+
+#[derive(Clone, Copy, Default)]
+pub struct Modifiers(u8);
+
+impl Modifiers {
+    pub fn add(&mut self, flag: u8) -> bool {
+        self.0 |= match flag {
+            b'b' => BLANKS,
+            b'd' => DICTIONARY,
+            b'f' => FOLD,
+            b'i' => PRINTABLE,
+            b'n' => NUMERIC,
+            b'r' => REVERSE,
+            _ => return false,
+        };
+        true
+    }
+
+    fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+
+    fn direction(self, order: Ordering) -> Ordering {
+        if self.has(REVERSE) { order.reverse() } else { order }
+    }
+
+    fn compare(self, left: &[u8], right: &[u8]) -> Ordering {
+        let order = if self.has(NUMERIC) {
+            Decimal::parse(left).cmp(Decimal::parse(right))
+        } else if self.0 & (DICTIONARY | PRINTABLE | FOLD) != 0 {
+            self.characters(left).cmp(self.characters(right))
+        } else {
+            left.cmp(right)
+        };
+        self.direction(order)
+    }
+
+    fn characters(self, bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
+        bytes.iter().copied().filter(move |&byte| {
+            (!self.has(DICTIONARY) || is_blank(byte) || byte.is_ascii_alphanumeric())
+                && (!self.has(PRINTABLE) || (b' '..=b'~').contains(&byte))
+        }).map(move |byte| if self.has(FOLD) { byte.to_ascii_uppercase() } else { byte })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Position {
+    field: usize,
+    character: usize,
+}
+
+pub struct Key {
+    start: Position,
+    end: Option<Position>,
+    local: Modifiers,
+    skip_start: bool,
+    skip_end: bool,
+}
+
+impl Key {
+    pub fn parse(spec: &[u8]) -> Option<Self> {
+        let mut parts = spec.split(|&byte| byte == b',');
+        let (start, start_flags) = position(parts.next()?, 1)?;
+        let (end, end_flags) = if let Some(part) = parts.next() {
+            let (end, flags) = position(part, 0)?;
+            (Some(end), flags)
+        } else {
+            (None, Modifiers::default())
+        };
+        if parts.next().is_some() || start.character == 0 {
+            return None;
+        }
+        Some(Self {
+            start,
+            end,
+            local: Modifiers(start_flags.0 | end_flags.0),
+            skip_start: start_flags.has(BLANKS),
+            skip_end: end_flags.has(BLANKS),
+        })
+    }
+
+    fn extract<'a>(&self, line: &'a [u8], separator: Option<u8>, global: Modifiers) -> &'a [u8] {
+        let bounds = |position: Position, skip: bool| {
+            let mut field = field_range(line, separator, position.field);
+            if skip {
+                let blanks = line[field.clone()].iter().take_while(|&&byte| is_blank(byte)).count();
+                field.start += blanks;
+            }
+            field
+        };
+        let global_skip = self.local.0 == 0 && global.has(BLANKS);
+        let first = bounds(self.start, self.skip_start || global_skip);
+        let start = first.start.saturating_add(self.start.character - 1).min(line.len());
+        let end = match self.end {
+            None => line.len(),
+            Some(position) => {
+                let last = bounds(position, self.skip_end || global_skip);
+                if position.character == 0 {
+                    last.end
+                } else {
+                    last.start.saturating_add(position.character).min(line.len())
+                }
+            }
+        };
+        line.get(start..end).unwrap_or_default()
+    }
+}
+
+fn position(spec: &[u8], default_character: usize) -> Option<(Position, Modifiers)> {
+    let (field, rest) = number(spec)?;
+    if field == 0 {
+        return None;
+    }
+    let (character, flags) = match rest.strip_prefix(b".") {
+        Some(rest) => number(rest)?,
+        None => (default_character, rest),
+    };
+    let mut modifiers = Modifiers::default();
+    for &flag in flags {
+        if !modifiers.add(flag) {
+            return None;
+        }
+    }
+    Some((Position { field, character }, modifiers))
+}
+
+fn number(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let digits = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let number = bytes[..digits].iter().try_fold(0usize, |value, &byte| {
+        value.checked_mul(10)?.checked_add(usize::from(byte - b'0'))
+    })?;
+    Some((number, &bytes[digits..]))
+}
+
+fn is_blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
+fn strip_blanks(line: &[u8]) -> &[u8] {
+    &line[line.iter().take_while(|&&byte| is_blank(byte)).count()..]
+}
+
+fn field_range(line: &[u8], separator: Option<u8>, field: usize) -> Range<usize> {
+    let mut start = 0;
+    if let Some(separator) = separator {
+        for (index, part) in line.split(|&byte| byte == separator).enumerate() {
+            let end = start + part.len();
+            if index + 1 == field {
+                return start..end;
+            }
+            start = end + 1;
+        }
+        return line.len()..line.len();
+    }
+    for index in 1..=field {
+        let blanks = line[start..].iter().take_while(|&&byte| is_blank(byte)).count();
+        let data = start + blanks;
+        let end = data + line[data..].iter().take_while(|&&byte| !is_blank(byte)).count();
+        if index == field {
+            return start..end;
+        }
+        if end == line.len() {
+            break;
+        }
+        // The next field includes the preceding sequence of blanks.
+        start = end;
+    }
+    line.len()..line.len()
+}
+
+/// Centralize the final tie-break and key equality so check, sort and merge agree.
+pub struct Order<'a> {
+    pub modifiers: Modifiers,
+    pub separator: Option<u8>,
+    pub keys: &'a [Key],
+    pub unique: bool,
+}
+
+impl Order<'_> {
+    pub fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
+        let order = if self.keys.is_empty() {
+            let key = |line| if self.modifiers.has(BLANKS) { strip_blanks(line) } else { line };
+            self.modifiers.compare(key(left), key(right))
+        } else {
+            self.keys.iter().map(|key| {
+                let modifiers = if key.local.0 == 0 { self.modifiers } else { key.local };
+                let extract = |line| key.extract(line, self.separator, self.modifiers);
+                modifiers.compare(extract(left), extract(right))
+            }).find(|&order| order != Ordering::Equal).unwrap_or(Ordering::Equal)
+        };
+        if order == Ordering::Equal && !self.unique {
+            self.modifiers.direction(left.cmp(right))
+        } else {
+            order
+        }
+    }
+}
+
+struct Decimal<'a> {
+    negative: bool,
+    integer: &'a [u8],
+    fraction: &'a [u8],
+}
+
+impl<'a> Decimal<'a> {
+    fn parse(bytes: &'a [u8]) -> Self {
+        let blanks = bytes.iter().take_while(|&&byte| is_blank(byte)).count();
+        let text = &bytes[blanks..];
+        let (negative, text) = match text.strip_prefix(b"-") {
+            Some(magnitude) => (true, magnitude),
+            None => (false, text),
+        };
+        let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let integer = &text[..digits];
+        let leading_zeros = integer.iter().take_while(|&&byte| byte == b'0').count();
+        let integer = &integer[leading_zeros..];
+        let fraction = text[digits..].strip_prefix(b".").unwrap_or_default();
+        let digits = fraction.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let length = fraction[..digits].iter().rposition(|&byte| byte != b'0').map_or(0, |i| i + 1);
+        let fraction = &fraction[..length];
+        Self { negative: negative && (!integer.is_empty() || !fraction.is_empty()), integer, fraction }
+    }
+
+    fn cmp(self, other: Self) -> Ordering {
+        let magnitude = || self.integer.len().cmp(&other.integer.len())
+            .then_with(|| self.integer.cmp(other.integer))
+            .then_with(|| self.fraction.cmp(other.fraction));
+        match (self.negative, other.negative) {
+            (true, true) => magnitude().reverse(),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => magnitude(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimals_compare_without_bounded_arithmetic() {
+        let values: &[&[u8]] = &[b"-1000000000000000000000000000001", b"-1.01", b"-.3", b"-.01",
+            b"-0.000", b".000001", b".12", b".1200001", b"10", b"99999999999999999999999999999"];
+        for pair in values.windows(2) {
+            assert_eq!(Decimal::parse(pair[0]).cmp(Decimal::parse(pair[1])), Ordering::Less);
+        }
+        assert_eq!(Decimal::parse(b"\t -000.00").cmp(Decimal::parse(b"none")), Ordering::Equal);
+        assert_eq!(Decimal::parse(b"1.300text").cmp(Decimal::parse(b"001.3")), Ordering::Equal);
+    }
+
+    #[test]
+    fn field_blanks_and_local_overrides_are_independent() {
+        let keys = [Key::parse(b"2.2b,2.2b").unwrap()];
+        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true };
+        assert_eq!(order.compare(b"z    ax", b"a by"), Ordering::Less);
+        assert_eq!(order.compare(b"z\tax", b"a ax"), Ordering::Equal);
+        assert_eq!(field_range(b"word \t", None, 2), 4..6);
+        assert_eq!(field_range(b"word \t", None, 3), 6..6);
+        let keys = [Key::parse(b"2,2").unwrap()];
+        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b':'), unique: true };
+        assert_eq!(order.compare(b"z::x", b"a:a:y"), Ordering::Less);
+        assert_eq!(order.compare(b"z::x", b"a::y"), Ordering::Equal);
+    }
+}
