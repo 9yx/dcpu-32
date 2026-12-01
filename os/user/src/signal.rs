@@ -1,4 +1,5 @@
 //! POSIX signal delivery, actions and masks.
+use core::ffi::CStr;
 use crate::{transport::invoke, EINTR, EINVAL};
 use dcpu32_os_abi::signal::{KILL, SIGNAL_MASK, SIGACTION, SIGMASK, SIGPENDING};
 pub use dcpu32_os_abi::signal::{
@@ -13,6 +14,51 @@ pub use dcpu32_os_abi::signal::{
 use dcpu32_os_abi::signal::{SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIG_DFL, SIG_IGN, SIG_QUERY};
 
 pub type SigSet = u32;
+
+/// Maximum size of a signal name, including its terminating null byte.
+pub const SIG2STR_MAX: usize = b"RTMIN+6\0".len();
+
+// In ABI signal-number order, starting at SIGHUP (1).
+const SIGNAL_NAMES: [&CStr; SIGRTMAX as usize] = [
+    c"HUP", c"INT", c"QUIT", c"ILL", c"TRAP", c"ABRT", c"BUS", c"FPE",
+    c"KILL", c"USR1", c"SEGV", c"USR2", c"PIPE", c"ALRM", c"TERM", c"STOP",
+    c"CONT", c"CHLD", c"TSTP", c"TTIN", c"TTOU", c"XCPU", c"XFSZ", c"WINCH",
+    c"RTMIN", c"RTMIN+1", c"RTMIN+2", c"RTMIN+3", c"RTMIN+4", c"RTMIN+5",
+    c"RTMIN+6", c"RTMAX",
+];
+
+/// Return the POSIX name without the SIG prefix.
+pub fn signal_name(number: i32) -> Option<&'static CStr> {
+    signal_bit(number)?;
+    Some(SIGNAL_NAMES[(number - 1) as usize])
+}
+
+/// Read a POSIX signal name or decimal signal number.
+pub fn signal_number(name: &[u8]) -> Option<i32> {
+    if let Some(index) = SIGNAL_NAMES.iter().position(|label| label.to_bytes() == name) {
+        return Some(index as i32 + 1);
+    }
+    let number = if let Some(offset) = name.strip_prefix(b"RTMIN+") {
+        SIGRTMIN + realtime_offset(offset)?
+    } else if let Some(offset) = name.strip_prefix(b"RTMAX-") {
+        SIGRTMAX - realtime_offset(offset)?
+    } else {
+        decimal_signal(name)?
+    };
+    signal_bit(number).map(|_| number)
+}
+
+fn realtime_offset(bytes: &[u8]) -> Option<i32> {
+    decimal_signal(bytes).filter(|offset| (1..SIGRTMAX - SIGRTMIN).contains(offset))
+}
+
+fn decimal_signal(bytes: &[u8]) -> Option<i32> {
+    if bytes.iter().all(u8::is_ascii_digit) {
+        core::str::from_utf8(bytes).ok()?.parse().ok()
+    } else {
+        None
+    }
+}
 
 #[repr(C)]
 pub union SigValue {

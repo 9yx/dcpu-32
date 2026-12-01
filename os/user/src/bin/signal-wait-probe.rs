@@ -206,7 +206,38 @@ fn check_queued_signals() {
     assert_eq!(sigpending(), Ok(0));
 }
 
+fn check_signal_names() {
+    use dcpu32_user::{ffi, signal::{SIG2STR_MAX, SIGRTMAX, SIGRTMIN, SIGTERM}};
+    let errno = ffi::__dcpu_errno_location();
+    unsafe { errno.write(37) };
+    for number in 1..=SIGRTMAX {
+        let mut name = [b'!'; SIG2STR_MAX + 1];
+        let mut decoded = -1;
+        assert_eq!(unsafe { ffi::sig2str(number, name.as_mut_ptr().cast()) }, 0);
+        assert_eq!(name[SIG2STR_MAX], b'!');
+        assert_eq!(unsafe { ffi::str2sig(name.as_ptr().cast(), &mut decoded) }, 0);
+        assert_eq!(decoded, number);
+    }
+    for (name, expected) in [(c"TERM", SIGTERM), (c"00015", SIGTERM),
+        (c"RTMIN+000000000000001", SIGRTMIN + 1), (c"RTMAX-06", SIGRTMIN + 1)] {
+        let mut decoded = -1;
+        assert_eq!(unsafe { ffi::str2sig(name.as_ptr(), &mut decoded) }, 0);
+        assert_eq!(decoded, expected);
+    }
+    for name in [c"SIGTERM", c"term", c"RTMIN+0", c"RTMAX-7", c"", c"33", c"15x", c"999999999999"] {
+        let mut decoded = -1;
+        assert_eq!(unsafe { ffi::str2sig(name.as_ptr(), &mut decoded) }, -1);
+        assert_eq!(decoded, -1);
+    }
+    let mut name = [b'!'; SIG2STR_MAX];
+    assert_eq!(unsafe { ffi::sig2str(SIGRTMAX + 1, name.as_mut_ptr().cast()) }, -1);
+    assert_eq!(name, [b'!'; SIG2STR_MAX]);
+    assert_eq!(unsafe { errno.read() }, 37);
+    unsafe { errno.write(0) };
+}
+
 fn run() -> i32 {
+    check_signal_names();
     let first = signal_bit(SIGUSR1).unwrap();
     let second = signal_bit(SIGUSR2).unwrap();
     sigaction(SIGUSR1, Some(SigAction::handler(check_mask, 0, SA_RESTART))).unwrap();

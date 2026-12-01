@@ -82,6 +82,7 @@ typedef struct ucontext {
 #define SIGWINCH 24
 #define SIGRTMIN 25
 #define SIGRTMAX 32
+#define SIG2STR_MAX 8
 
 #define CLD_EXITED 1
 #define CLD_KILLED 2
@@ -130,6 +131,8 @@ struct sigaction {
 int kill(pid_t pid, int signal);
 int sigqueue(pid_t pid, int signal, union sigval value);
 int raise(int signal);
+int sig2str(int number, char *name);
+int str2sig(const char *name, int *number);
 void (*signal(int number, void (*handler)(int)))(int);
 int sigaction(int signal, const struct sigaction *action, struct sigaction *previous);
 int sigaltstack(const stack_t *stack, stack_t *previous);

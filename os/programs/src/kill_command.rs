@@ -2,25 +2,15 @@
 use crate::io::{diagnostic, write_all};
 use dcpu32_user::{
     EPERM, ESRCH,
-    signal::{
-        SIGABRT, SIGALRM, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL,
-        SIGPIPE, SIGQUIT, SIGRTMAX, SIGRTMIN, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP,
-        SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, SIGXCPU, SIGXFSZ, kill, signal_bit,
-    },
+    signal::{SIGHUP, SIGRTMAX, SIGTERM, kill, signal_bit, signal_name},
 };
 
 const NAME: &[u8] = b"kill";
-const SIGNALS: &[(i32, &[u8])] = &[
-    (SIGHUP, b"HUP"), (SIGINT, b"INT"), (SIGQUIT, b"QUIT"), (SIGILL, b"ILL"),
-    (SIGTRAP, b"TRAP"), (SIGABRT, b"ABRT"), (SIGBUS, b"BUS"), (SIGFPE, b"FPE"),
-    (SIGKILL, b"KILL"), (SIGUSR1, b"USR1"), (SIGSEGV, b"SEGV"), (SIGUSR2, b"USR2"),
-    (SIGPIPE, b"PIPE"), (SIGALRM, b"ALRM"), (SIGTERM, b"TERM"), (SIGSTOP, b"STOP"),
-    (SIGCONT, b"CONT"), (SIGCHLD, b"CHLD"), (SIGTSTP, b"TSTP"), (SIGTTIN, b"TTIN"),
-    (SIGTTOU, b"TTOU"), (SIGXCPU, b"XCPU"), (SIGXFSZ, b"XFSZ"), (SIGWINCH, b"WINCH"),
-    (SIGRTMIN, b"RTMIN"), (SIGRTMIN + 1, b"RTMIN+1"), (SIGRTMIN + 2, b"RTMIN+2"),
-    (SIGRTMIN + 3, b"RTMIN+3"), (SIGRTMIN + 4, b"RTMIN+4"), (SIGRTMIN + 5, b"RTMIN+5"),
-    (SIGRTMIN + 6, b"RTMIN+6"), (SIGRTMAX, b"RTMAX"),
-];
+
+fn signal_names() -> impl Iterator<Item = (i32, &'static [u8])> {
+    (SIGHUP..=SIGRTMAX)
+        .filter_map(|number| signal_name(number).map(|name| (number, name.to_bytes())))
+}
 
 pub fn run<'a>(
     arguments: impl Iterator<Item = &'a [u8]>,
@@ -90,7 +80,7 @@ fn signal_number(bytes: &[u8]) -> Option<i32> {
         Some(prefix) if prefix.eq_ignore_ascii_case(b"SIG") => &bytes[3..],
         _ => bytes,
     };
-    SIGNALS.iter().find(|(_, label)| name.eq_ignore_ascii_case(label)).map(|&(number, _)| number)
+    signal_names().find(|(_, label)| name.eq_ignore_ascii_case(label)).map(|(number, _)| number)
 }
 
 fn list<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
@@ -99,13 +89,13 @@ fn list<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
             return usage();
         }
         let signal = signed_decimal(operand).map(|value| if value > 128 { value - 128 } else { value });
-        let Some((_, name)) = SIGNALS.iter().find(|&&(number, _)| Some(number) == signal) else {
+        let Some(name) = signal.and_then(signal_name) else {
             diagnostic(NAME, operand, b"unknown signal");
             return 2;
         };
-        write_all(1, name).and_then(|()| write_all(1, b"\n"))
+        write_all(1, name.to_bytes()).and_then(|()| write_all(1, b"\n"))
     } else {
-        SIGNALS.iter().try_for_each(|&(_, name)| {
+        signal_names().try_for_each(|(_, name)| {
             write_all(1, name).and_then(|()| write_all(1, b"\n"))
         })
     };

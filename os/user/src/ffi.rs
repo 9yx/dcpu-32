@@ -758,6 +758,26 @@ pub unsafe extern "C" fn sigwait(set: *const u32, number: *mut c_int) -> c_int {
 }
 
 /// # Safety
+/// `name` points to a writable buffer of at least `SIG2STR_MAX` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sig2str(number: c_int, name: *mut c_char) -> c_int {
+    let Some(label) = crate::signal::signal_name(number) else { return -1 };
+    let bytes = label.to_bytes_with_nul();
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), name.cast(), bytes.len()) };
+    0
+}
+
+/// # Safety
+/// `name` points to a readable C string and `number` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn str2sig(name: *const c_char, number: *mut c_int) -> c_int {
+    let bytes = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
+    let Some(value) = crate::signal::signal_number(bytes) else { return -1 };
+    unsafe { number.write(value) };
+    0
+}
+
+/// # Safety
 /// The set is readable. A non-null info points to writable `siginfo_t`.
 #[no_mangle]
 pub unsafe extern "C" fn sigwaitinfo(set: *const u32, info: *mut crate::signal::SigInfo) -> c_int {
