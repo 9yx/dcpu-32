@@ -1040,6 +1040,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             FALLOCATE if header == FALLOCATE && hi == 16 => {
                 self.fallocate(caller, fd).map(|()| 0)
             }
+            FADVISE if header == FADVISE && hi as usize == FADVISE_BYTES => {
+                self.fadvise(caller, fd).map(|()| 0)
+            }
             LSEEK => {
                 let offset = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 return match self.seek(fd, offset, count as u32) {
@@ -1572,6 +1575,31 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let length = u64::try_from(length).map_err(|_| EINVAL)?;
         self.fs.resize(file.node, length, &mut self.size_limit)
+    }
+
+    fn fadvise(&self, caller: u32, fd: u32) -> Result<(), u32> {
+        use crate::{
+            POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL,
+            POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
+        };
+        match self.descriptors.get(fd)? {
+            OpenFile::Pipe(..) => return Err(ESPIPE),
+            OpenFile::Filesystem(index) if self.files.file_ref(index).fifo.is_some() => return Err(ESPIPE),
+            _ => {}
+        }
+        let mut bytes = [0; FADVISE_BYTES];
+        (self.copy_input)(caller, &mut bytes)?;
+        let offset = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let length = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let advice = i32::from_le_bytes(bytes[16..].try_into().unwrap());
+        if offset < 0 || length < 0 || !matches!(advice,
+            POSIX_FADV_NORMAL | POSIX_FADV_RANDOM | POSIX_FADV_SEQUENTIAL
+            | POSIX_FADV_WILLNEED | POSIX_FADV_DONTNEED | POSIX_FADV_NOREUSE
+        ) {
+            return Err(EINVAL);
+        }
+        // The current filesystems manage their caches independently of open descriptions.
+        Ok(())
     }
 
     fn fallocate(&mut self, caller: u32, fd: u32) -> Result<(), u32> {

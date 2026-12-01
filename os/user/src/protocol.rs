@@ -207,6 +207,9 @@ pub(crate) const SOCKET_RECVFROM: u32 = 124;
 pub(crate) const SOCKET_DISCONNECT: u32 = 125;
 pub(crate) const SEM_OPEN: u32 = 126;
 pub(crate) const SEM_UNLINK: u32 = 127;
+// FADVISE takes an fd in C and a read grant with signed offset, length and advice.
+pub(crate) const FADVISE: u32 = 128;
+pub(crate) const FADVISE_BYTES: usize = 20;
 // Mode, initial value, number of already mapped inodes, inode list, then name.
 pub(crate) const SEM_OPEN_HEADER: usize = 12;
 pub(crate) const SEM_OPEN_BYTES: usize =

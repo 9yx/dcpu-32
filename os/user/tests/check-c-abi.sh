@@ -102,6 +102,9 @@ _Static_assert(_Generic(&optarg, char **: 1, default: 0) &&
                _Generic(&opterr, int *: 1, default: 0) &&
                _Generic(&optopt, int *: 1, default: 0), "getopt globals ABI");
 _Static_assert(sizeof(off_t) == 8, "large file offsets");
+_Static_assert(_Generic(&posix_fadvise, int (*)(int, off_t, off_t, int): 1, default: 0),
+               "posix_fadvise ABI");
+_Static_assert(POSIX_FADV_NORMAL == 0 && POSIX_FADV_NOREUSE == 5, "file advice selectors");
 _Static_assert(sizeof(jmp_buf) == 44 && sizeof(sigjmp_buf) == 44, "jump ABI");
 void check_jump(sigjmp_buf state) {
     if (sigsetjmp(state, 1) == 0) siglongjmp(state, 1);

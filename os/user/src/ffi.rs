@@ -1302,6 +1302,11 @@ pub extern "C" fn ftruncate(fd: c_int, length: i64) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn posix_fadvise(fd: c_int, offset: i64, length: i64, advice: c_int) -> c_int {
+    crate::posix_fadvise(fd, offset, length, advice).map_or_else(|errno| errno as c_int, |()| 0)
+}
+
+#[no_mangle]
 pub extern "C" fn posix_fallocate(fd: c_int, offset: i64, length: i64) -> c_int {
     crate::posix_fallocate(fd, offset, length).map_or_else(|errno| errno as c_int, |()| 0)
 }

@@ -104,6 +104,54 @@ fn check_metadata(fd: i32, path: &[u8]) {
     assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(0));
 }
 
+fn check_file_advice(fd: i32) {
+    use dcpu32_user::{
+        ffi, fstat, mkfifo, open_mode, pipe, posix_fadvise, unlink, EINVAL, ENOENT, ESPIPE, O_CREAT,
+        POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL, POSIX_FADV_RANDOM,
+        POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
+    };
+
+    let before = fstat(fd).unwrap();
+    let alias = dup(fd).unwrap();
+    assert_eq!(lseek(alias, 3, SEEK_SET), Ok(3));
+    for hint in [
+        POSIX_FADV_NORMAL, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL,
+        POSIX_FADV_WILLNEED, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE,
+    ] {
+        assert_eq!(posix_fadvise(fd, 1 << 32, 1 << 33, hint), Ok(()));
+    }
+    let errno = ffi::__dcpu_errno_location();
+    let previous_errno = unsafe { errno.replace(ENOENT as i32) };
+    assert_eq!(ffi::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED), 0);
+    assert_eq!(ffi::posix_fadvise(fd, 0, -(1i64 << 32), POSIX_FADV_WILLNEED), EINVAL as i32);
+    assert_eq!(ffi::posix_fadvise(fd, 0, 0, -1), EINVAL as i32);
+    assert_eq!(ffi::posix_fadvise(fd, -1, 0, POSIX_FADV_NORMAL), EINVAL as i32);
+    assert_eq!(ffi::posix_fadvise(-1, 0, 0, POSIX_FADV_NORMAL), EBADF as i32);
+    assert_eq!(unsafe { errno.replace(previous_errno) }, ENOENT as i32);
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(3));
+    assert_eq!(fstat(fd), Ok(before));
+    assert_eq!(lseek(fd, 0, SEEK_SET), Ok(0));
+    close(alias).unwrap();
+    assert_eq!(posix_fadvise(alias, 0, 0, POSIX_FADV_NORMAL), Err(EBADF));
+
+    let path = b"/tmp/advice-file";
+    let writer = open_mode(path, O_WRONLY | O_CREAT, 0o600).unwrap();
+    assert_eq!(posix_fadvise(writer, 0, 0, POSIX_FADV_SEQUENTIAL), Ok(()));
+    assert_eq!(fstat(writer).unwrap().st_size, 0);
+    close(writer).unwrap();
+    unlink(path).unwrap();
+
+    let (reader, writer) = pipe().unwrap();
+    let path = b"/tmp/advice-fifo";
+    mkfifo(path, 0o600).unwrap();
+    let fifo = open(path, O_RDONLY | O_NONBLOCK).unwrap();
+    unlink(path).unwrap();
+    for stream in [reader, writer, fifo] {
+        assert_eq!(posix_fadvise(stream, 0, 0, POSIX_FADV_NORMAL), Err(ESPIPE));
+        close(stream).unwrap();
+    }
+}
+
 fn check_pathconf() {
     use dcpu32_user::config::*;
     use dcpu32_user::{ffi, fstat, ftruncate, futimens, mkfifo, open_mode, pipe, readlink, symlink,
@@ -406,6 +454,7 @@ fn run() -> i32 {
         Err(_) => return 1,
     };
     check_metadata(first, PATH);
+    check_file_advice(first);
     check_pathconf();
     check_confstr();
     check_descriptor_limit(first, PATH);

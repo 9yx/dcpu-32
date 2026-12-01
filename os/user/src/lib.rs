@@ -149,7 +149,7 @@ pub use client::{
     access, chdir, chmod, chown, close, ctermid, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
     fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, futimens, getcwd, getegid, geteuid, getgid,
     getgroups, getpid, getuid, isatty, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, mkfifo, mkfifoat, open, open_mode,
-    openat, pipe, pipe2, posix_fallocate, pread, pwrite, read, read_dir, readlink, readlinkat, realpath, rename, renameat, rmdir, setegid,
+    openat, pipe, pipe2, posix_fadvise, posix_fallocate, pread, pwrite, read, read_dir, readlink, readlinkat, realpath, rename, renameat, rmdir, setegid,
     seteuid, setgid, setgroups, setuid, shm_open, shm_unlink, stat, symlink, symlinkat, tcdrain, tcflow, tcflush, tcgetattr,
     tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize, ttyname, umask, unlink, utimensat,
     unlinkat, write, fdatasync, fsync,
@@ -199,6 +199,12 @@ pub const F_GETFL: u32 = 3;
 pub const F_SETFL: u32 = 4;
 pub const F_DUPFD_CLOEXEC: u32 = 1030;
 pub const F_DUPFD_CLOFORK: u32 = 1031;
+pub const POSIX_FADV_NORMAL: i32 = 0;
+pub const POSIX_FADV_RANDOM: i32 = 1;
+pub const POSIX_FADV_SEQUENTIAL: i32 = 2;
+pub const POSIX_FADV_WILLNEED: i32 = 3;
+pub const POSIX_FADV_DONTNEED: i32 = 4;
+pub const POSIX_FADV_NOREUSE: i32 = 5;
 pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
 pub const SEEK_END: u32 = 2;

@@ -693,6 +693,16 @@ pub fn ftruncate(fd: i32, length: i64) -> Result<(), u32> {
     call([FTRUNCATE, fd as u32, length as u32, ((length as u64) >> 32) as u32]).map(|_| ())
 }
 
+/// Pass an access-pattern hint for a byte range. A zero length covers the remainder.
+#[cfg(target_arch = "dcpu32")]
+pub fn posix_fadvise(fd: i32, offset: i64, length: i64, advice: i32) -> Result<(), u32> {
+    let mut request = [0; FADVISE_BYTES];
+    request[..8].copy_from_slice(&offset.to_le_bytes());
+    request[8..16].copy_from_slice(&length.to_le_bytes());
+    request[16..].copy_from_slice(&advice.to_le_bytes());
+    crate::transport::call_read_buffer(FADVISE, fd as u32, &request).map(|_| ())
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub fn posix_fallocate(fd: i32, offset: i64, length: i64) -> Result<(), u32> {
     let mut request = [0; 16];

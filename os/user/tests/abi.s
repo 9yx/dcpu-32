@@ -783,6 +783,33 @@ _start:
     LDW A, [SP+112]
     LI B, 9
     BNE A, B, fail
+    ; Offset occupies C/X, length starts in slot 4, and advice is in slot 6.
+    CALL __dcpu_errno_location
+    LI B, 6
+    STW B, [A]
+    LI A, 3
+    SET C, ZERO
+    LI X, 1
+    STW ZERO, [SP+16]
+    STW ZERO, [SP+20]
+    LI B, 3 ; POSIX_FADV_WILLNEED
+    STW B, [SP+24]
+    CALL posix_fadvise
+    BNE A, ZERO, fail
+    LI A, 3
+    SET C, ZERO
+    SET X, ZERO
+    LI B, -1
+    STW ZERO, [SP+16]
+    STW B, [SP+20]
+    STW ZERO, [SP+24] ; POSIX_FADV_NORMAL
+    CALL posix_fadvise
+    LI B, 22 ; EINVAL
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 6
+    BNE A, B, fail
     ; The fourth argument is a 64-bit offset in stack slots 4–5.
     LI A, 3
     LA B, positioned
