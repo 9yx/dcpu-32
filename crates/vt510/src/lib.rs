@@ -119,6 +119,7 @@ pub struct Terminal {
     pub backarrow_bs: bool,
     pub keyboard_locked: bool,
     pub bell_count: u64,
+    integrity_reported: bool,
     answerback: Vec<u8>,
     parser: Parser,
     charsets: Charsets,
@@ -145,6 +146,7 @@ impl Default for Terminal {
             backarrow_bs: false,
             keyboard_locked: false,
             bell_count: 0,
+            integrity_reported: false,
             answerback: Vec::new(),
             parser: Parser::default(),
             charsets: Charsets::default(),
@@ -555,8 +557,12 @@ impl Terminal {
                 );
                 self.reply(&format!("{rows};{cols};1;{top};{page};\"w"), out);
             }
-            (b'?', [0, 0], b'n') if p == 25 && self.conformance != 61 => self.reply("?21n", out),
+            (b'?', [0, 0], b'n') if c.params() == [25] && self.conformance == 64 => self.reply("?21n", out),
             (b'?', [0, 0], b'n') if p == 26 && self.conformance != 61 => self.reply("?27;0;0;5n", out),
+            (b'?', [0, 0], b'n') if c.params() == [75] => {
+                self.reply(if self.integrity_reported { "?70n" } else { "?73n" }, out);
+                self.integrity_reported = true;
+            }
             (b'?', [0, 0], b'n') if p == 15 => self.reply("?13n", out), // No printer.
             _ => {}
         }
@@ -714,6 +720,30 @@ mod tests {
         (0..n)
             .map(|c| term.screen.cell(row, c).unwrap().ch)
             .collect()
+    }
+
+    #[test]
+    fn data_integrity_report_tracks_hard_resets() {
+        let mut t = Terminal::default();
+        assert!(t.feed(b"\x1b[?75;1n\x1b[?75").is_empty());
+        assert_eq!(t.feed(b"n\x1b[?75n"), b"\x1b[?73n\x1b[?70n");
+        assert_eq!(t.feed(b"\x1b[!p\x1b G\x9b?75n"), b"\x9b?70n");
+        assert_eq!(t.feed(b"\x1bc\x1b[?75n"), b"\x1b[?73n");
+        assert_eq!(t.feed(b"\x1b[63;2\"p\x9b?75n"), b"\x9b?73n");
+    }
+
+    #[test]
+    fn programmable_key_lock_report_requires_level_four() {
+        let mut t = Terminal::default();
+        for level in 61..=64 {
+            t.feed(format!("\x1b[{level};1\"p").as_bytes());
+            let reply = t.feed(b"\x1b[?25n");
+            if level == 64 {
+                assert_eq!(reply, b"\x1b[?21n");
+            } else {
+                assert!(reply.is_empty());
+            }
+        }
     }
 
     #[test]
