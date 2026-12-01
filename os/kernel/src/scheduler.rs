@@ -24,6 +24,7 @@ mod process;
 mod signal;
 mod timers;
 mod vectors;
+mod word_wait;
 pub use vectors::{BufferOperation, VectorCopy};
 #[cfg(test)]
 pub(crate) use vectors::VectorSpan;
@@ -106,6 +107,7 @@ enum State {
     WaitingForUart,
     WaitingChild(WaitTarget, u32),
     Sleeping,
+    WaitingWord(u32),
     ForkPending,
     Zombie(ChildStatus),
     Dead,
@@ -402,7 +404,7 @@ impl Kernel {
 
     pub fn can_wait(&self) -> bool {
         self.has_deadlines() || self.waiting_for_uart()
-            || self.tasks.iter().any(|task| matches!(task.state, State::WaitingSignal(_)))
+            || self.tasks.iter().any(|task| matches!(task.state, State::WaitingSignal(_) | State::WaitingWord(_)))
     }
 
     pub fn waiting_for_uart(&self) -> bool {
@@ -1283,6 +1285,12 @@ impl Kernel {
             }
             (dcpu32_os_abi::CLOCK_SLEEP_US, caller) if !self.is_service(caller) => {
                 self.sleep(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
+            }
+            (dcpu32_os_abi::sync::WAIT_WORD, caller) if !self.is_service(caller) => {
+                self.wait_word(caller, frame.regs[A], frame.payload(), &mut transfer);
+            }
+            (dcpu32_os_abi::sync::WAKE_WORD, caller) if !self.is_service(caller) => {
+                self.wake_word(caller, frame.regs[A], frame.regs[B], &mut transfer);
             }
             (ALARM, caller) if !self.is_service(caller) => self.set_alarm(caller, frame.regs[A]),
             (op @ (dcpu32_os_abi::TIMER_CREATE..=dcpu32_os_abi::TIMER_GETOVERRUN), caller)

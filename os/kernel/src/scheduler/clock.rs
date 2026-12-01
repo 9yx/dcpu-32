@@ -3,6 +3,7 @@ use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPER
 use dcpu32_os_abi::{
     signal::{SIGALRM, SIGWAIT_INFO}, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
     process::SNAPSHOT, FORK_CALLER, PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
+    sync::{NO_DEADLINE, WAIT_WORD, WAKE_WORD},
     TIMER_CREATE, TIMER_GETOVERRUN, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
 
@@ -14,12 +15,13 @@ impl Context {
     pub(crate) fn clock_call(&self) -> bool {
         matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_TIMES | FORK_CALLER | SNAPSHOT)
             || (TIMER_CREATE..=TIMER_GETOVERRUN).contains(&self.regs[EX])
-            || self.timed_receive() || self.timed_signal_wait()
+            || self.timed_receive() || self.timed_signal_wait() || self.timed_word_wait()
     }
 
     pub(crate) fn changes_timer(&self) -> bool {
         matches!(self.regs[EX], CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM | TIMER_SET_RELATIVE | TIMER_SET_ABSOLUTE)
-            || self.timed_receive() || self.timed_signal_wait()
+            || self.timed_receive() || self.timed_signal_wait() || self.timed_word_wait()
+            || self.regs[EX] == WAKE_WORD
     }
 
     fn timed_receive(&self) -> bool {
@@ -28,6 +30,10 @@ impl Context {
 
     fn timed_signal_wait(&self) -> bool {
         self.regs[EX] == SIGWAIT_INFO && self.payload()[2] == 1
+    }
+
+    fn timed_word_wait(&self) -> bool {
+        self.regs[EX] == WAIT_WORD && self.regs[super::C] != NO_DEADLINE
     }
 }
 
@@ -88,6 +94,8 @@ impl Kernel {
                         Some(slot),
                     );
                     self.finish_signal_wait(slot, set, info, EAGAIN);
+                } else if matches!(self.tasks[slot].state, State::WaitingWord(_)) {
+                    self.finish_word_wait(slot, super::word_wait::ETIMEDOUT);
                 } else {
                     self.finish_sleep(slot, 0, 0);
                 }

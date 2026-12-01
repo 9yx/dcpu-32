@@ -4,6 +4,7 @@
 
 pub mod process;
 pub mod signal;
+pub mod sync;
 pub mod vm;
 
 pub const MAX_TASKS: usize = 32;

@@ -18,6 +18,7 @@ trap 'rm -rf "$tmp"' EXIT
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
 #include <unistd.h>
 #include <poll.h>
+#include <semaphore.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -42,6 +43,8 @@ trap 'rm -rf "$tmp"' EXIT
 #include <sys/times.h>
 #include <sys/resource.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
+_Static_assert(sizeof(sem_t) == 4 && _Alignof(sem_t) == 4, "semaphore ABI");
+_Static_assert(SEM_VALUE_MAX == INT_MAX, "semaphore value range");
 _Static_assert(sizeof(long) == 4 && sizeof(long long) == 8, "integer conversion widths");
 _Static_assert(_Generic(&strtol, long (*)(const char *, char **, int): 1, default: 0), "strtol ABI");
 _Static_assert(_Generic(&strtoul, unsigned long (*)(const char *, char **, int): 1, default: 0), "strtoul ABI");

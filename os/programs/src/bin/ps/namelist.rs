@@ -3,8 +3,8 @@ use dcpu32_user::process::WaitChannel;
 
 pub const MAX_BYTES: usize = 1024;
 
-const DEFAULTS: [&[u8]; WaitChannel::Stop as usize + 1] = [
-    b"", b"ipc", b"deferred", b"uart", b"child", b"timer", b"signal", b"stop",
+const DEFAULTS: [&[u8]; WaitChannel::Word as usize + 1] = [
+    b"", b"ipc", b"deferred", b"uart", b"child", b"timer", b"signal", b"stop", b"word",
 ];
 
 pub struct Namelist<'a>([&'a [u8]; DEFAULTS.len()]);

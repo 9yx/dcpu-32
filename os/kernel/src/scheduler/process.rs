@@ -128,6 +128,7 @@ fn process_detail(task: &Task) -> ProcessDetail {
         State::WaitingForUart => WaitChannel::Uart,
         State::WaitingChild(..) => WaitChannel::Child,
         State::Sleeping => WaitChannel::Timer,
+        State::WaitingWord(_) => WaitChannel::Word,
         State::WaitingSignal(_) if task.runnable() => WaitChannel::None,
         State::WaitingSignal(_) => WaitChannel::Signal,
     };

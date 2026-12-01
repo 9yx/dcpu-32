@@ -1,0 +1,155 @@
+#![no_std]
+#![no_main]
+
+use core::{mem::MaybeUninit, ptr};
+use dcpu32_os_abi::sync::{NO_DEADLINE, WAIT_WORD, WAKE_WORD};
+use dcpu32_user::{
+    close, exit, ffi, fork, ftruncate, shm_open, shm_unlink, waitpid, write,
+    process::{snapshot_long, ProcessStatus, WaitChannel, MAX_TASKS},
+    semaphore::{Semaphore, SEM_VALUE_MAX},
+    signal::{kill, sigaction, SigAction, SIGUSR1},
+    time::{clock_gettime, monotonic_micros, nanosleep, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME},
+    vm::{mmap, mprotect, munmap, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PAGE_SIZE, PROT_READ, PROT_WRITE},
+    EAGAIN, EINTR, EINVAL, EOVERFLOW, ETIMEDOUT, O_CREAT, O_EXCL, O_RDWR, WNOHANG,
+};
+
+dcpu32_user::entry!(run);
+
+const PAGE: usize = PAGE_SIZE as usize;
+const RW: u32 = PROT_READ | PROT_WRITE;
+const EFAULT: u32 = 14;
+
+fn until_blocked(pid: i32) {
+    let start = monotonic_micros().unwrap();
+    let mut tasks = [ProcessStatus::EMPTY; MAX_TASKS];
+    loop {
+        let count = snapshot_long(&mut tasks).unwrap();
+        if tasks[..count].iter().any(|task|
+            task.pid == pid as u32 && task.detail.is_some_and(|detail| detail.wait == WaitChannel::Word)
+        ) {
+            return;
+        }
+        assert!(monotonic_micros().unwrap() - start < 1_000_000);
+        nanosleep(Timespec::new(0, 1_000_000), None).unwrap();
+    }
+}
+
+fn after_ten_milliseconds(clock: i32) -> Timespec {
+    let now = clock_gettime(clock).unwrap();
+    let nanos = now.tv_nsec + 10_000_000;
+    Timespec::new(now.tv_sec + i64::from(nanos / 1_000_000_000), nanos % 1_000_000_000)
+}
+
+fn try_and_timed_operations() {
+    assert!(matches!(Semaphore::new(SEM_VALUE_MAX + 1), Err(EINVAL)));
+    let max = Semaphore::new(SEM_VALUE_MAX).unwrap();
+    assert_eq!(max.post(), Err(EOVERFLOW));
+    assert_eq!(max.value(), SEM_VALUE_MAX);
+
+    let sem = Semaphore::new(1).unwrap();
+    assert_eq!(sem.timed_wait(Timespec::new(-1, 0)), Ok(()));
+    assert_eq!(sem.try_wait(), Err(EAGAIN));
+    assert_eq!(sem.timed_wait(Timespec::new(-1, 0)), Err(ETIMEDOUT));
+    assert_eq!(sem.timed_wait(Timespec::new(0, 1_000_000_000)), Err(EINVAL));
+    assert_eq!(sem.clock_wait(-1, Timespec::default()), Err(EINVAL));
+    for clock in [CLOCK_MONOTONIC, CLOCK_REALTIME] {
+        let deadline = after_ten_milliseconds(clock);
+        assert_eq!(sem.clock_wait(clock, deadline), Err(ETIMEDOUT));
+        let now = clock_gettime(clock).unwrap();
+        assert!((now.tv_sec, now.tv_nsec) >= (deadline.tv_sec, deadline.tv_nsec));
+    }
+    assert_eq!(sem.post(), Ok(()));
+    assert_eq!(sem.wait(), Ok(()));
+
+    let mut c_sem = MaybeUninit::uninit();
+    let mut value = -1;
+    unsafe {
+        assert_eq!(ffi::sem_init(c_sem.as_mut_ptr(), 0, 1), 0);
+        let sem = c_sem.as_mut_ptr();
+        assert_eq!(ffi::sem_getvalue(sem, &mut value), 0);
+        assert_eq!(value, 1);
+        assert_eq!(ffi::sem_wait(sem), 0);
+        assert_eq!(ffi::sem_trywait(sem), -1);
+        assert_eq!(ffi::__dcpu_errno_location().read(), EAGAIN as i32);
+        assert_eq!(ffi::sem_post(sem), 0);
+        assert_eq!(ffi::sem_clockwait(sem, CLOCK_MONOTONIC, &Timespec::default()), 0);
+        assert_eq!(ffi::sem_timedwait(sem, &Timespec::default()), -1);
+        assert_eq!(ffi::__dcpu_errno_location().read(), ETIMEDOUT as i32);
+        assert_eq!(ffi::sem_destroy(sem), 0);
+    }
+}
+
+extern "C" fn caught(_: i32) {}
+
+fn shared_waits() {
+    let name = b"/semaphore-probe";
+    let fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    ftruncate(fd, PAGE as i64).unwrap();
+    let original = unsafe { mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, fd, 0) }.unwrap();
+    let address = original.cast::<Semaphore>();
+    unsafe { address.write(Semaphore::new(0).unwrap()) };
+    let sem = unsafe { &*address };
+    sigaction(SIGUSR1, Some(SigAction::handler(caught, 0, 0))).unwrap();
+
+    let mut children = [0; 3];
+    for (index, child) in children.iter_mut().enumerate() {
+        *child = fork().unwrap();
+        if *child == 0 {
+            let alias = unsafe { mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, fd, 0) }.unwrap();
+            assert_ne!(alias, original);
+            unsafe { munmap(original, PAGE) }.unwrap();
+            close(fd).unwrap();
+            let parent_sem = unsafe { &*alias.cast::<Semaphore>() };
+            if index == 0 {
+                assert_eq!(parent_sem.wait(), Err(EINTR));
+            } else {
+                assert_eq!(parent_sem.wait(), Ok(()));
+            }
+            unsafe { munmap(alias, PAGE) }.unwrap();
+            exit(0);
+        }
+        until_blocked(*child);
+    }
+    shm_unlink(name).unwrap();
+    close(fd).unwrap();
+    kill(children[0], SIGUSR1).unwrap();
+    assert_eq!(waitpid(children[0], 0), Ok((children[0], 0)));
+    sem.post().unwrap();
+    let (first, status) = waitpid(-1, 0).unwrap();
+    assert_eq!(status, 0);
+    assert!(children[1..].contains(&first));
+    let remaining = if children[1] == first { children[2] } else { children[1] };
+    until_blocked(remaining);
+    assert_eq!(waitpid(remaining, WNOHANG), Ok((0, 0)));
+    sem.post().unwrap();
+    assert_eq!(waitpid(remaining, 0), Ok((remaining, 0)));
+    assert_eq!(sem.value(), 0);
+    unsafe { munmap(original, PAGE) }.unwrap();
+}
+
+fn raw_word_validation() {
+    let page = unsafe { mmap(ptr::null_mut(), PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }.unwrap();
+    let address = page as u32;
+    let compare = unsafe { dcpu32_guest::syscall(WAIT_WORD, address, [1, NO_DEADLINE, 0, 0]) };
+    assert_ne!(compare.status, 0);
+    assert_eq!(compare.words[0], EAGAIN);
+    let misaligned = unsafe { dcpu32_guest::syscall(WAKE_WORD, address + 1, [1, 0, 0, 0]) };
+    assert_ne!(misaligned.status, 0);
+    assert_eq!(misaligned.words[0], EINVAL);
+    unsafe { mprotect(page, PAGE, PROT_READ) }.unwrap();
+    let readonly = unsafe { dcpu32_guest::syscall(WAKE_WORD, address, [1, 0, 0, 0]) };
+    assert_ne!(readonly.status, 0);
+    assert_eq!(readonly.words[0], EFAULT);
+    unsafe { munmap(page, PAGE) }.unwrap();
+    let absent = unsafe { dcpu32_guest::syscall(WAKE_WORD, address, [1, 0, 0, 0]) };
+    assert_ne!(absent.status, 0);
+    assert_eq!(absent.words[0], EFAULT);
+}
+
+fn run() -> i32 {
+    try_and_timed_operations();
+    raw_word_validation();
+    shared_waits();
+    write(1, b"POSIX semaphores ok\n").unwrap();
+    0
+}

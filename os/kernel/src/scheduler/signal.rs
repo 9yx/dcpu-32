@@ -806,6 +806,7 @@ impl Kernel {
                     task.state = State::Ready;
                 }
                 State::Sleeping => self.interrupt_sleep(slot),
+                State::WaitingWord(_) => self.finish_word_wait(slot, EINTR),
                 State::DeferredReply { .. } => self.deferred_interrupts |= 1 << slot,
                 _ => (),
             }

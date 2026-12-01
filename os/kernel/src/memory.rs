@@ -30,6 +30,7 @@ pub enum UserPage {
 const ENOMEM: u32 = 12;
 const EINVAL: u32 = 22;
 const EFAULT: u32 = 14;
+const EAGAIN: u32 = 11;
 // Dispatch uses the root page number as a 16-bit ASID.
 const ASID_LIMIT: u32 = PAGE * (1 << 16);
 
@@ -149,6 +150,10 @@ impl ForkMemory {
         match operation {
             BufferOperation::Copy(request) => unsafe { self.copy_to_caller_in(0, request) },
             BufferOperation::ReadUser { root, address, output } => ram.copy_user(root, address, output),
+            BufferOperation::ResolveWord { root, address, expected, physical } => {
+                *physical = ram.resolve_word(root, address, expected, &self.frames)?;
+                Ok(())
+            }
             BufferOperation::WriteUser { root, address, bytes } => self.write_user(root, address, bytes),
             BufferOperation::CountUserPages { root, output } => {
                 *output = ram.user_pages(root)?;
@@ -586,6 +591,20 @@ impl Ram {
             writes = grant;
         }
         Ok((self.frame(pte & FRAME)?, writes))
+    }
+
+    fn resolve_word(&self, root: u32, address: u32, expected: Option<u32>, frames: &FramePool) -> Result<u32, u32> {
+        if address % 4 != 0 {
+            return Err(EINVAL);
+        }
+        let (frame, _) = self.user_frame(self.frame(root)?, address, Some(frames))?;
+        let physical = frame | (address & !FRAME);
+        if let Some(expected) = expected {
+            if unsafe { self.word(physical).read() } != expected {
+                return Err(EAGAIN);
+            }
+        }
+        Ok(physical)
     }
 
     fn window(&self, root: u32, va: u32, len: u32, write: Option<&FramePool>) -> Result<Window, u32> {

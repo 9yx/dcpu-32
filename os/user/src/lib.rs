@@ -123,6 +123,8 @@ mod client;
 #[cfg(target_arch = "dcpu32")]
 pub mod time;
 #[cfg(target_arch = "dcpu32")]
+pub mod semaphore;
+#[cfg(target_arch = "dcpu32")]
 mod transport;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;

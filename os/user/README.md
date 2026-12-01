@@ -505,6 +505,14 @@ int main(int argc, char *argv[]) {
 
 `make -C os check` запускает гостевую проверку в обоих профилях. [Гостевой тест](src/bin/probes/named_memory.rs) · [POSIX shm_open](https://pubs.opengroup.org/onlinepubs/9699919799/functions/shm_open.html) · [POSIX shm_unlink](https://pubs.opengroup.org/onlinepubs/9699919799/functions/shm_unlink.html)
 
+### Безымянные семафоры POSIX
+
+В Rust создайте `Semaphore::new(0)` из `dcpu32_user::semaphore`. Один процесс вызывает `wait()`, другой — `post()`. В C подключите `<semaphore.h>` и инициализируйте `sem_t` через `sem_init`. Для обмена между процессами поместите семафор в записываемое отображение `MAP_SHARED` и передайте ненулевой `pshared` в C. Инициализируйте объект один раз до его использования другими процессами.
+
+`sem_trywait` возвращает `EAGAIN` при нулевом значении. `sem_timedwait` принимает абсолютный срок по `CLOCK_REALTIME`, а `sem_clockwait` также поддерживает `CLOCK_MONOTONIC`. Истечение срока даёт `ETIMEDOUT`, перехваченный сигнал во время ожидания — `EINTR`. Счётчик хранит до `SEM_VALUE_MAX` жетонов. Переполнение при `sem_post` даёт `EOVERFLOW`.
+
+SDK меняет счётчик через CAS. При нуле ядро проверяет слово и регистрирует ожидание в одной ловушке. Алиасы с разными виртуальными адресами используют общий физический адрес. После первого ожидания `post` проверяет через ядро, есть ли процесс, который нужно пробудить. Гостевой тест создаёт совместное отображение через `shm_open`, включая загрузочный профиль 9P. Именованные семафоры через `sem_open` остаются отдельным интерфейсом для реализации. [Rust SDK](src/semaphore.rs) · [Микроядро](../kernel/src/scheduler/word_wait.rs) · [Гостевой тест](src/bin/semaphore-probe.rs) · [POSIX sem_clockwait](https://pubs.opengroup.org/onlinepubs/9799919799/functions/sem_clockwait.html)
+
 ### Динамическая память
 
 `<stdlib.h>` предоставляет `malloc`, `calloc`, `realloc`, `reallocarray`, `aligned_alloc`, `posix_memalign` и `free`. Неудачный `realloc` сохраняет прежний блок. Успешное выделение нулевого размера возвращает указатель, который можно передать в `free`. Освободившиеся соседние блоки объединяются. Один свободный участок до 16 КиБ остаётся для повторных малых выделений, остальные полностью освободившиеся участки возвращаются ядру.

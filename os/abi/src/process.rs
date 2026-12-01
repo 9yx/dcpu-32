@@ -35,6 +35,7 @@ pub enum WaitChannel {
     Timer = 5,
     Signal = 6,
     Stop = 7,
+    Word = 8,
 }
 
 impl WaitChannel {
@@ -47,6 +48,7 @@ impl WaitChannel {
             5 => Self::Timer,
             6 => Self::Signal,
             7 => Self::Stop,
+            8 => Self::Word,
             _ => Self::None,
         }
     }
