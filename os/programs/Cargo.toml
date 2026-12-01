@@ -91,6 +91,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "cmp"
+test = false
+bench = false
+
+[[bin]]
 name = "realpath"
 test = false
 bench = false
