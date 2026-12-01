@@ -149,11 +149,13 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut edits = Edits::new();
     let mut variables = Variables::new(environment, &mut edits);
     let _ = variables.mark(b"OLDPWD");
-    let mut cwd = [0; CWD_MAX];
-    if let Ok(current) = getcwd(&mut cwd) {
-        let _ = variables.assign(b"PWD", current, true);
-    } else {
-        let _ = variables.unset(b"PWD");
+    if !variables.view().value(b"PWD").is_some_and(crate::pwd::valid_logical) {
+        let mut cwd = [0; CWD_MAX];
+        if let Ok(current) = getcwd(&mut cwd) {
+            let _ = variables.assign(b"PWD", current, true);
+        } else {
+            let _ = variables.unset(b"PWD");
+        }
     }
     let mut jobs = STORAGE.jobs.borrow_mut();
     let mut shell = Shell {

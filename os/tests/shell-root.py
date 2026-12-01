@@ -100,13 +100,21 @@ cdpath_expected = (b"$ mkdir -p /tmp/a/b\n$ ln -s /tmp/a/b /tmp/link\n"
                    b"$ cd -LP ..\n$ pwd\n/tmp/a\n$ touch f\n"
                    b"$ cd f/..\ncd: f/..: cannot change directory\n$ pwd\n/tmp/a\n$ exit\nconsole: stopped\n")
 
+child_pwd_commands = (b"mkdir -p /tmp/a/b\nln -s /tmp/a/b /tmp/link\ncd /tmp/link\n"
+                      b"sh -c 'pwd; /bin/pwd; pwd -P; cd ..; pwd'\n"
+                      b"PWD=/tmp sh -c 'echo \"$PWD\"'\nexit\n")
+child_pwd_expected = (b"$ mkdir -p /tmp/a/b\n$ ln -s /tmp/a/b /tmp/link\n$ cd /tmp/link\n"
+                      b"$ sh -c 'pwd; /bin/pwd; pwd -P; cd ..; pwd'\n/tmp/link\n/tmp/link\n/tmp/a/b\n/tmp\n"
+                      b"$ PWD=/tmp sh -c 'echo \"$PWD\"'\n/tmp/a/b\n$ exit\nconsole: stopped\n")
+
 
 with tempfile.TemporaryDirectory() as directory:
     events = Path(directory) / "uart.events"
     for script, transcript in ((commands, expected), utility_session(b"basename", basename_cases),
                                utility_session(b"dirname", dirname_cases), (echo_commands, echo_expected),
                                (status_commands, status_expected), (pwd_commands, pwd_expected),
-                               (cd_commands, cd_expected), (cdpath_commands, cdpath_expected)):
+                               (cd_commands, cd_expected), (cdpath_commands, cdpath_expected),
+                               (child_pwd_commands, child_pwd_expected)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
             run = subprocess.run(
