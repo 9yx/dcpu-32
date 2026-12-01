@@ -13,6 +13,8 @@ use parser::{Command, Event, Parser};
 use screen::Glyph;
 pub use screen::{Cell, CursorStyle, LineSize, Rendition, Screen};
 pub use status::Display;
+mod supplemental;
+use supplemental::{CYRILLIC, GREEK, HEBREW, LATIN2, LATIN5};
 use status::{StatusLine, StatusType};
 use vt52::{Emulation, Vt52};
 
@@ -24,16 +26,8 @@ enum Set {
     DecSupplemental,
     Preferred(bool),
     Latin1,
-    Supplemental(u8, &'static str),
+    Supplemental(u8, &'static [char; 96]),
 }
-
-// 0xA0..=0xFF in ISO-8859 order. U+FFFD marks unassigned slots.
-// Designation suffixes follow DEC VT510 Programmer Information, SCS.
-const LATIN2: &str = "\u{a0}Ą˘Ł¤ĽŚ§¨ŠŞŤŹ\u{ad}ŽŻ°ą˛ł´ľśˇ¸šşťź˝žżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙";
-const GREEK: &str = "\u{a0}‘’£€₯¦§¨©ͺ«¬\u{ad}�―°±²³΄΅Ά·ΈΉΊ»Ό½ΎΏΐΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡ�ΣΤΥΦΧΨΩΪΫάέήίΰαβγδεζηθικλμνξοπρςστυφχψωϊϋόύώ�";
-const HEBREW: &str = "\u{a0}�¢£¤¥¦§¨©×«¬\u{ad}®¯°±²³´µ¶·¸¹÷»¼½¾��������������������������������‗אבגדהוזחטיךכלםמןנסעףפץצקרשת��\u{200e}\u{200f}�";
-const LATIN5: &str = "\u{a0}¡¢£¤¥¦§¨©ª«¬\u{ad}®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏĞÑÒÓÔÕÖ×ØÙÚÛÜİŞßàáâãäåæçèéêëìíîïğñòóôõö÷øùúûüışÿ";
-const CYRILLIC: &str = "\u{a0}ЁЂЃЄЅІЇЈЉЊЋЌ\u{ad}ЎЏАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя№ёђѓєѕіїјљњћќ§ўџ";
 
 impl Set {
     fn designate(wide: bool, code: &[u8]) -> Option<Self> {
@@ -86,7 +80,7 @@ impl Charsets {
         }
         let ch = match (set, c) {
             (Set::Latin1 | Set::Preferred(_), _) => Some(char::from(c | 128)),
-            (Set::Supplemental(_, table), 32..=127) => table.chars().nth(usize::from(c - 32)),
+            (Set::Supplemental(_, table), 32..=127) => Some(table[usize::from(c - 32)]),
             (_, 0x7f) => None,
             (Set::DecSupplemental, 0x20) => Some(' '),
             (Set::DecSupplemental, _) => Some(match c {
