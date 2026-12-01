@@ -1,7 +1,7 @@
 //! POSIX time interfaces for the board's microsecond clocks.
 pub use crate::stat::Timespec;
 use crate::select::Timeval;
-use crate::{EINTR, EINVAL, EIO, EOVERFLOW, ESRCH};
+use crate::{EINTR, EINVAL, EIO, ENOTSUP, EOVERFLOW, EPERM, ESRCH};
 use dcpu32_os_abi::{
     ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
     PROCESS_CPU_CLOCK, PROCESS_TIMES, PROCESS_USAGE,
@@ -199,6 +199,11 @@ fn clock_micros(clock: i32) -> Result<u64, u32> {
 }
 
 pub fn clock_settime(clock: i32, time: Timespec) -> Result<(), u32> {
+    if let Some(pid) = cpu_clock_pid(clock) {
+        to_micros(time, false).map_err(|_| EINVAL)?;
+        cpu_clock_micros(pid).map_err(clock_error)?;
+        return Err(EPERM);
+    }
     if clock != CLOCK_REALTIME {
         return Err(EINVAL);
     }
@@ -225,13 +230,20 @@ pub fn nanosleep(request: Timespec, remaining: Option<&mut Timespec>) -> Result<
 pub fn clock_nanosleep(
     clock: i32, flags: u32, request: Timespec, remaining: Option<&mut Timespec>,
 ) -> Result<(), u32> {
-    read_operation(clock)?;
+    let cpu_pid = cpu_clock_pid(clock);
+    if cpu_pid.is_none() {
+        read_operation(clock)?;
+    }
     if flags & !TIMER_ABSTIME != 0 {
         return Err(EINVAL);
     }
     let micros = to_micros(request, true).map_err(|error| {
         if flags == TIMER_ABSTIME { EINVAL } else { error }
     })?;
+    if let Some(pid) = cpu_pid {
+        cpu_clock_micros(pid).map_err(clock_error)?;
+        return Err(ENOTSUP);
+    }
     let mode = match (clock, flags) {
         (_, 0) => 0,
         (CLOCK_REALTIME, _) => 2,

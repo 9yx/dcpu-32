@@ -338,6 +338,8 @@ nanosleep(Timespec::new(0, 10_000_000), None)?;
 
 ### Процессорное время
 
+`sysconf(_SC_CPUTIME)`, макрос `_POSIX_CPUTIME` и `getconf _POSIX_CPUTIME` сообщают версию `202405` для часов CPU процессов. Счётчики исполнения доступны только для чтения. `clock_settime` на действующих часах CPU возвращает `EPERM`, а `clock_nanosleep` возвращает `ENOTSUP`. [Параметры SDK](src/config.rs) · [POSIX clock_nanosleep](https://man7.org/linux/man-pages/man3/clock_nanosleep.3p.html)
+
 `clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time)` читает суммарное время CPU текущего процесса. `clock_getcpuclockid(pid, &id)` возвращает часы указанного процесса, а PID 0 выбирает вызывающего. Часы имеют разрешение в одну микросекунду. Ядро сверяет PID с поколением слота и разрешает чтение суперпользователю или процессу с эффективным UID, совпадающим с реальным или эффективным UID цели. Часы завершившегося процесса доступны до получения его статуса. После получения статуса запрос по PID возвращает `ESRCH`, а чтение прежнего ID часов даёт `EINVAL`. C-функция `clock_getcpuclockid` возвращает номер ошибки непосредственно. [Гостевой тест](src/bin/clock-probe.rs) · [POSIX clock_getcpuclockid](https://man7.org/linux/man-pages/man3/clock_getcpuclockid.3p.html)
 
 `timer_create` принимает `CLOCK_PROCESS_CPUTIME_ID` и идентификатор собственных часов из `clock_getcpuclockid`. Относительные, абсолютные и периодические таймеры CPU проверяются после начисления времени на границах исполнения. Сон не продвигает их дедлайн, а работа ядра и файловых служб по запросу процесса учитывается. Для доступных часов другого процесса создание таймера возвращает `ENOTSUP`. [Таймеры ядра](../kernel/src/scheduler/timers.rs) · [POSIX timer_create](https://man7.org/linux/man-pages/man3/timer_create.3p.html)

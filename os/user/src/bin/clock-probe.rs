@@ -341,13 +341,20 @@ fn check_cpu_shares() {
 fn check_cpu_clocks() {
     use dcpu32_user::{
         ffi, waitid, EOPNOTSUPP, ESRCH, P_PID, WEXITED, WNOWAIT,
+        config::{SC_CPUTIME, SC_THREADS, sysconf},
         time::{clock_getcpuclockid, timer_create, timer_delete, CLOCK_PROCESS_CPUTIME_ID},
     };
 
     let own = getpid().unwrap() as i32;
     let parent_clock = clock_getcpuclockid(own).unwrap();
+    assert_eq!(sysconf(SC_CPUTIME), Ok(Some(202405)));
+    assert_eq!(ffi::sysconf(SC_CPUTIME), 202405);
+    assert_eq!(sysconf(SC_THREADS), Ok(None));
     assert_eq!(clock_getcpuclockid(0), Ok(parent_clock));
     assert_eq!(clock_getres(parent_clock), Ok(Timespec::new(0, 1000)));
+    assert_eq!(clock_settime(parent_clock, Timespec::new(0, 0)), Err(EPERM));
+    assert_eq!(clock_settime(CLOCK_PROCESS_CPUTIME_ID, Timespec::new(0, 0)), Err(EPERM));
+    assert_eq!(clock_nanosleep(parent_clock, 0, Timespec::new(1, 0), None), Err(EOPNOTSUPP));
     timer_delete(timer_create(parent_clock, None).unwrap()).unwrap();
     let usage = |clock| {
         let time = clock_gettime(clock).unwrap();
@@ -391,6 +398,8 @@ fn check_cpu_clocks() {
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
     assert_eq!(clock_getcpuclockid(child), Err(ESRCH));
     assert_eq!(clock_gettime(child_clock), Err(EINVAL));
+    assert_eq!(clock_settime(child_clock, Timespec::new(0, 0)), Err(EINVAL));
+    assert_eq!(clock_nanosleep(child_clock, 0, Timespec::new(1, 0), None), Err(EINVAL));
 }
 
 fn check_cpu_timers() {
