@@ -43,6 +43,12 @@ extern "C" {
 
 struct tm *gmtime(const time_t *timer);
 struct tm *gmtime_r(const time_t *timer, struct tm *result);
+struct tm *localtime(const time_t *timer);
+struct tm *localtime_r(const time_t *timer, struct tm *result);
+void tzset(void);
+extern char *tzname[2];
+extern int daylight;
+extern long timezone;
 clock_t clock(void);
 int clock_getcpuclockid(pid_t pid, clockid_t *clock_id);
 int clock_getres(clockid_t clock, struct timespec *res);

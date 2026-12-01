@@ -478,8 +478,67 @@ fn check_utc_calendar() {
     assert_eq!(unsafe { errno.read() }, EOVERFLOW as i32);
 }
 
+fn check_local_calendar() {
+    use core::{ffi::CStr, mem::MaybeUninit};
+    use dcpu32_user::ffi::{
+        self, gmtime, localtime, localtime_r, setenv, tzset, unsetenv, Tm, TZ_HAS_DAYLIGHT,
+        TZ_NAMES, TZ_STANDARD_WEST,
+    };
+    use dcpu32_user::{ENOENT, EOVERFLOW};
+
+    let errno = ffi::__dcpu_errno_location();
+    unsafe {
+        assert_eq!(setenv(c"TZ".as_ptr(), c"EST5EDT,M3.2.0,M11.1.0".as_ptr(), 1), 0);
+        errno.write(ENOENT as i32);
+        tzset();
+        assert_eq!((*(&raw const TZ_STANDARD_WEST), *(&raw const TZ_HAS_DAYLIGHT)), (18_000, 1));
+        assert_eq!(CStr::from_ptr(TZ_NAMES[0]).to_bytes(), b"EST");
+        assert_eq!(CStr::from_ptr(TZ_NAMES[1]).to_bytes(), b"EDT");
+
+        let mut winter = MaybeUninit::<Tm>::uninit();
+        let mut summer = MaybeUninit::<Tm>::uninit();
+        assert_eq!(localtime_r(&1_710_053_999, winter.as_mut_ptr()), winter.as_mut_ptr());
+        assert_eq!(localtime_r(&1_710_054_000, summer.as_mut_ptr()), summer.as_mut_ptr());
+        let winter = winter.assume_init_ref();
+        let summer = summer.assume_init_ref();
+        assert_eq!((winter.tm_hour, winter.tm_min, winter.tm_sec), (1, 59, 59));
+        assert_eq!((summer.tm_hour, summer.tm_min, summer.tm_sec), (3, 0, 0));
+        assert_eq!((winter.tm_gmtoff, winter.tm_isdst), (-18_000, 0));
+        assert_eq!((summer.tm_gmtoff, summer.tm_isdst), (-14_400, 1));
+        assert_eq!(CStr::from_ptr(winter.tm_zone).to_bytes(), b"EST");
+        assert_eq!(CStr::from_ptr(summer.tm_zone).to_bytes(), b"EDT");
+        assert_eq!(errno.read(), ENOENT as i32);
+
+        let utc = gmtime(&0);
+        let local = localtime(&0);
+        assert_eq!(local, utc);
+        assert!(!local.is_null());
+        assert_eq!(((*local).tm_year, (*local).tm_mon, (*local).tm_mday, (*local).tm_hour),
+            (69, 11, 31, 19));
+
+        assert!(localtime(&i64::MAX).is_null());
+        assert_eq!(errno.read(), EOVERFLOW as i32);
+        assert_eq!(setenv(c"TZ".as_ptr(), c"CST6".as_ptr(), 1), 0);
+        assert!(localtime(&i64::MIN).is_null());
+        assert_eq!(errno.read(), EOVERFLOW as i32);
+        assert_eq!((*(&raw const TZ_STANDARD_WEST), *(&raw const TZ_HAS_DAYLIGHT)), (21_600, 0));
+        assert_eq!(CStr::from_ptr(TZ_NAMES[0]).to_bytes(), b"CST");
+
+        assert_eq!(setenv(c"TZ".as_ptr(), c"<+03>-3".as_ptr(), 1), 0);
+        assert_eq!((*localtime(&0)).tm_hour, 3);
+        assert_eq!((*(&raw const TZ_STANDARD_WEST), *(&raw const TZ_HAS_DAYLIGHT)), (-10_800, 0));
+        assert_eq!(CStr::from_ptr(TZ_NAMES[0]).to_bytes(), b"+03");
+
+        assert_eq!(unsetenv(c"TZ".as_ptr()), 0);
+        assert_eq!((*localtime(&0)).tm_hour, 0);
+        assert_eq!((*(&raw const TZ_STANDARD_WEST), *(&raw const TZ_HAS_DAYLIGHT)), (0, 0));
+        assert_eq!(CStr::from_ptr(TZ_NAMES[0]).to_bytes(), b"UTC");
+    }
+}
+
 fn run() -> i32 {
     check_utc_calendar();
+    check_local_calendar();
     check_process_times();
     check_cpu_clocks();
     check_cpu_timers();

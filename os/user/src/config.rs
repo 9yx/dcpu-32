@@ -56,6 +56,7 @@ pub const SC_SYMLOOP_MAX: i32 = 72;
 pub const SC_THREADS: i32 = 89;
 pub const SC_TIMER_MAX: i32 = 91;
 pub const SC_TTY_NAME_MAX: i32 = 93;
+pub const SC_TZNAME_MAX: i32 = 95;
 pub const SC_VERSION: i32 = 104;
 pub const SC_XOPEN_VERSION: i32 = 112;
 pub const SEM_VALUE_MAX: u32 = i32::MAX as u32;
@@ -89,6 +90,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_STREAM_MAX => STREAM_MAX,
         SC_SYMLOOP_MAX => SYMLOOP_MAX,
         SC_TTY_NAME_MAX => crate::TTY_NAME_MAX,
+        SC_TZNAME_MAX => crate::calendar::TZNAME_MAX,
         1..=SC_XOPEN_VERSION => return Ok(None),
         _ => return Err(EINVAL),
     };
@@ -152,6 +154,7 @@ mod tests {
             ("SYMLOOP_MAX", SC_SYMLOOP_MAX),
             ("THREADS", SC_THREADS),
             ("TTY_NAME_MAX", SC_TTY_NAME_MAX),
+            ("TZNAME_MAX", SC_TZNAME_MAX),
             ("VERSION", SC_VERSION),
             ("XOPEN_VERSION", SC_XOPEN_VERSION),
         ] {
@@ -183,6 +186,7 @@ mod tests {
         });
         assert_eq!(maximum, Some(CHILD_MAX));
         assert_eq!(limit_constant(b"HOST_NAME_MAX"), Some(HOST_NAME_MAX as i32));
+        assert_eq!(limit_constant(b"TZNAME_MAX"), Some(crate::calendar::TZNAME_MAX as i32));
         assert_eq!(limit_constant(b"TTY_NAME_MAX"), Some(crate::TTY_NAME_MAX as i32));
 
         let mut selectors = [false; SC_XOPEN_VERSION as usize + 1];

@@ -1,8 +1,6 @@
 //! Gregorian date conversion and POSIX TZ rules for guest utilities.
-use dcpu32_user::calendar::{civil_from_days, days_from_civil, CivilTime, SECONDS_PER_DAY as DAY};
+use dcpu32_user::calendar::{civil_from_days, days_from_civil, month_length, CivilTime, TimeZone, SECONDS_PER_DAY as DAY};
 use dcpu32_user::stat::Timespec;
-
-const MONTH_LENGTHS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 pub fn parse_date(input: &[u8], timezone: &[u8]) -> Option<Timespec> {
     let dash = input.iter().position(|&byte| byte == b'-')?;
@@ -31,14 +29,14 @@ pub fn parse_date(input: &[u8], timezone: &[u8]) -> Option<Timespec> {
     }
     let seconds = match tail {
         b"Z" => local,
-        b"" => Zone::parse(timezone)?.to_utc(local)?,
+        b"" => TimeZone::parse(timezone)?.to_utc(local)?,
         _ => return None,
     };
     Some(Timespec::new(seconds + i64::from(second == 60), nanoseconds))
 }
 
 pub fn parse_compact(input: &[u8], timezone: &[u8], now: i64) -> Option<Timespec> {
-    let zone = Zone::parse(timezone)?;
+    let zone = TimeZone::parse(timezone)?;
     let (fields, seconds) = match input.iter().position(|&byte| byte == b'.') {
         Some(dot) if input.len() == dot + 3 => (&input[..dot], decimal(&input[dot + 1..])?),
         Some(_) => return None,
@@ -99,8 +97,8 @@ impl<'a> LocalTime<'a> {
         if !(-1..=1_000_000_000).contains(&year_at(epoch.div_euclid(DAY))) {
             return None;
         }
-        let zone = Zone::parse(timezone)?;
-        let (west, name) = zone.at(epoch);
+        let zone = TimeZone::parse(timezone)?;
+        let (west, name, _) = zone.at(epoch);
         let CivilTime { days, year, month, day, hour, minute, second, weekday, year_day } =
             CivilTime::from_epoch(epoch - west);
         Some(Self { epoch, days, year, month, day, hour, minute, second, weekday, year_day,
@@ -130,14 +128,6 @@ fn decimal(bytes: &[u8]) -> Option<i64> {
     })
 }
 
-fn leap(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-}
-
-fn month_length(year: i64, month: i64) -> i64 {
-    MONTH_LENGTHS[(month - 1) as usize] + i64::from(month == 2 && leap(year))
-}
-
 fn civil_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
     if !(0..=999_999_999).contains(&year) || !(1..=12).contains(&month)
         || !(1..=month_length(year, month)).contains(&day) || hour > 23 || minute > 59 || second > 60
@@ -149,172 +139,6 @@ fn civil_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second
 
 fn year_at(days: i64) -> i64 {
     civil_from_days(days).0
-}
-
-struct Zone<'a> {
-    standard: (i64, &'a str),
-    daylight: Option<(i64, &'a str, Rule, Rule)>,
-}
-
-impl<'a> Zone<'a> {
-    fn parse(mut input: &'a [u8]) -> Option<Self> {
-        if input == b"GMT" { return Some(Self { standard: (0, "GMT"), daylight: None }); }
-        if matches!(input, b"" | b"UTC" | b":UTC" | b"Etc/UTC") {
-            return Some(Self { standard: (0, "UTC"), daylight: None });
-        }
-        let name = abbreviation(&mut input)?;
-        let standard = (clock_value(&mut input, 24)?, name);
-        if input.is_empty() {
-            return Some(Self { standard, daylight: None });
-        }
-        let name = abbreviation(&mut input)?;
-        let daylight = if matches!(input.first(), Some(b'+' | b'-' | b'0'..=b'9')) {
-            clock_value(&mut input, 24)?
-        } else {
-            standard.0 - 3600
-        };
-        let (start, end) = if input.is_empty() {
-            // Implementation default when a TZ names DST without supplying rules.
-            (Rule(Day::Month(3, 2, 0), 7200), Rule(Day::Month(11, 1, 0), 7200))
-        } else {
-            input = input.strip_prefix(b",")?;
-            let start = Rule::parse(&mut input)?;
-            input = input.strip_prefix(b",")?;
-            let end = Rule::parse(&mut input)?;
-            if !input.is_empty() {
-                return None;
-            }
-            (start, end)
-        };
-        Some(Self { standard, daylight: Some((daylight, name, start, end)) })
-    }
-
-    fn offset_at(&self, utc: i64) -> i64 {
-        self.at(utc).0
-    }
-
-    fn at(&self, utc: i64) -> (i64, &'a str) {
-        let Some((daylight, name, start, end)) = self.daylight else { return self.standard };
-        let year = year_at(utc.div_euclid(DAY));
-        let mut latest = (i64::MIN, false);
-        // A rule time and its UTC offset may place it outside its nominal year.
-        for year in year - 1..=year + 1 {
-            for transition in [(start.seconds(year) + self.standard.0, true), (end.seconds(year) + daylight, false)] {
-                if transition.0 <= utc && transition > latest {
-                    latest = transition;
-                }
-            }
-        }
-        if latest.1 { (daylight, name) } else { self.standard }
-    }
-
-    fn to_utc(&self, local: i64) -> Option<i64> {
-        let standard = local + self.standard.0;
-        let Some((offset, _, _, _)) = self.daylight else { return Some(standard) };
-        let daylight = local + offset;
-        match (self.offset_at(standard) == self.standard.0, self.offset_at(daylight) == offset) {
-            (true, true) => Some(standard.min(daylight)),
-            (true, false) => Some(standard),
-            (false, true) => Some(daylight),
-            (false, false) => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Day {
-    Julian(i64),
-    Ordinal(i64),
-    Month(i64, i64, i64),
-}
-
-#[derive(Clone, Copy)]
-struct Rule(Day, i64);
-
-impl Rule {
-    fn parse(input: &mut &[u8]) -> Option<Self> {
-        let day = if take(input, b'J') {
-            let n = number(input)?;
-            if !(1..=365).contains(&n) {
-                return None;
-            }
-            Day::Julian(n)
-        } else if take(input, b'M') {
-            let month = number(input)?;
-            let week = if take(input, b'.') { number(input)? } else { return None };
-            let weekday = if take(input, b'.') { number(input)? } else { return None };
-            if !(1..=12).contains(&month) || !(1..=5).contains(&week) || weekday > 6 {
-                return None;
-            }
-            Day::Month(month, week, weekday)
-        } else {
-            let n = number(input)?;
-            if n > 365 {
-                return None;
-            }
-            Day::Ordinal(n)
-        };
-        let time = if take(input, b'/') { clock_value(input, 167)? } else { 7200 };
-        Some(Self(day, time))
-    }
-
-    fn seconds(&self, year: i64) -> i64 {
-        let days = match self.0 {
-            Day::Julian(n) => days_from_civil(year, 1, 1) + n - 1 + i64::from(n >= 60 && leap(year)),
-            Day::Ordinal(n) => days_from_civil(year, 1, 1) + n,
-            Day::Month(month, week, weekday) => {
-                let first = days_from_civil(year, month, 1);
-                let first_weekday = (first + 4).rem_euclid(7);
-                let day = 1 + (weekday - first_weekday).rem_euclid(7) + (week - 1) * 7;
-                first + if day <= month_length(year, month) { day - 1 } else { day - 8 }
-            }
-        };
-        days * DAY + self.1
-    }
-}
-
-fn take(input: &mut &[u8], byte: u8) -> bool {
-    if input.first() == Some(&byte) {
-        *input = &input[1..];
-        true
-    } else {
-        false
-    }
-}
-
-fn number(input: &mut &[u8]) -> Option<i64> {
-    let count = input.iter().take_while(|byte| byte.is_ascii_digit()).count();
-    let value = decimal(&input[..count])?;
-    *input = &input[count..];
-    Some(value)
-}
-
-fn abbreviation<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
-    let quoted = take(input, b'<');
-    let count = input.iter().take_while(|&&byte| {
-        byte.is_ascii_alphabetic() || (quoted && (byte.is_ascii_digit() || matches!(byte, b'+' | b'-')))
-    }).count();
-    let (name, rest) = input.split_at(count);
-    *input = rest;
-    if count < 3 || (quoted && !take(input, b'>')) {
-        return None;
-    }
-    core::str::from_utf8(name).ok()
-}
-
-fn clock_value(input: &mut &[u8], max_hour: i64) -> Option<i64> {
-    let sign = if take(input, b'-') { -1 } else { take(input, b'+'); 1 };
-    let hour = number(input)?;
-    let mut minute = 0;
-    let mut second = 0;
-    if take(input, b':') {
-        minute = number(input)?;
-        if take(input, b':') {
-            second = number(input)?;
-        }
-    }
-    (hour <= max_hour && minute <= 59 && second <= 59)
-        .then(|| sign * (hour * 3600 + minute * 60 + second))
 }
 
 #[cfg(test)]

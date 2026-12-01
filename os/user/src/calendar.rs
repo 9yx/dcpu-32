@@ -1,5 +1,11 @@
 //! Proleptic Gregorian calendar arithmetic shared by libc and guest utilities.
 
+mod zone;
+pub use zone::TimeZone;
+
+/// Maximum length of a TZ abbreviation, excluding its terminating NUL.
+pub const TZNAME_MAX: usize = 255;
+
 pub const SECONDS_PER_DAY: i64 = 86_400;
 
 /// A Unix timestamp split into calendar fields at UTC offset zero.
@@ -37,6 +43,16 @@ impl CivilTime {
 }
 
 // Shift the calendar to March so every 400-year era has the same shape.
+fn leap(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// Number of days in the Gregorian month (1 through 12).
+pub fn month_length(year: i64, month: i64) -> i64 {
+    const MONTH_LENGTHS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    MONTH_LENGTHS[(month - 1) as usize] + i64::from(month == 2 && leap(year))
+}
+
 /// Days relative to the Unix epoch for a valid proleptic Gregorian date.
 /// The year must be within the range of an i64 Unix timestamp.
 pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {

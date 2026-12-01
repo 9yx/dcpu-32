@@ -342,6 +342,12 @@ tmpfs использует память, уже выделенную под фа
 
 В Rust используйте `dcpu32_user::calendar::CivilTime::from_epoch(seconds)`. Он возвращает абсолютный год и месяц от 1 до 12 для любого `i64`. Те же расчёты использует `date` после применения смещения выбранной зоны. [Реализация](src/calendar.rs) · [Гостевая проверка](src/bin/clock-probe.rs) · [POSIX gmtime](https://pubs.opengroup.org/onlinepubs/9799919799/functions/gmtime.html)
 
+## Локальное календарное время
+
+`localtime` и `localtime_r` используют `TZ` из окружения приложения. `tzset()` обновляет `tzname[0]` и `tzname[1]`, флаг `daylight` и `timezone` в секундах к западу от UTC. Обе функции преобразования также обновляют эти переменные. `tm_gmtoff` выражен в секундах к востоку от UTC, а `tm_zone` указывает на сокращение для выбранного сезона. После изменения `TZ` получите новый результат. `localtime` и `gmtime` используют общий статический `struct tm`.
+
+Поддерживаются строки с правилами POSIX, например `EST5EDT,M3.2.0,M11.1.0`, и встроенные имена `UTC`, `GMT`, `Etc/UTC`, `:UTC`. Пустое, отсутствующее или неподдерживаемое значение `TZ` означает UTC. База IANA пока не подключена. Модуль `dcpu32_user::calendar::TimeZone` выполняет расчёт с явно переданной зоной, включая правила переходов, которые используют гостевые утилиты. [POSIX localtime](https://pubs.opengroup.org/onlinepubs/9799919799/functions/localtime.html) · [POSIX tzset](https://pubs.opengroup.org/onlinepubs/9799919799/functions/tzset.html)
+
 ## Часы POSIX и ожидание
 
 В Rust используйте `dcpu32_user::time`, в C подключите `<time.h>`. `clock_gettime` поддерживает `CLOCK_MONOTONIC` (время от запуска счётчика платы) и `CLOCK_REALTIME` (время от эпохи Unix). Для обоих `clock_getres` возвращает 1 мкс. `nanosleep` ждёт указанную длительность. `clock_nanosleep` принимает длительность или, с `TIMER_ABSTIME`, момент по выбранным часам. При истёкшем сроке вызов возвращается сразу. Запросы ожидания округляются вверх до целой микросекунды.
