@@ -1,8 +1,13 @@
 use crate::{
     filesystem::{Node, OpenTarget, RemoteHandle},
-    pipe::{End, FifoEnd, Pipes},
+    pipe::{self, End, FifoEnd, Pipes},
     resource::Rlimit,
-    socket::{UnixAddress, SHUT_RD, SHUT_RDWR, SHUT_WR, SOMAXCONN}, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK, F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
+    socket::{
+        UnixAddress, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_STREAM, SOL_SOCKET, SOMAXCONN,
+        SO_ACCEPTCONN, SO_ERROR, SO_RCVBUF, SO_SNDBUF, SO_TYPE,
+    },
+    EAGAIN, EBADF, EINVAL, EMFILE, ENOPROTOOPT, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK,
+    F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
     O_DSYNC, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_WRONLY,
 };
@@ -49,7 +54,17 @@ impl LocalSocket {
         self.connect_error.is_some_and(|(_, unread)| unread)
     }
 
-    pub(crate) fn take_error(&mut self) -> u32 {
+    pub(crate) fn option(&mut self, level: i32, name: i32) -> Result<u32, u32> {
+        match (level, name) {
+            (SOL_SOCKET, SO_TYPE) => Ok(SOCK_STREAM as u32),
+            (SOL_SOCKET, SO_ACCEPTCONN) => Ok(u32::from(self.backlog != 0)),
+            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => Ok(pipe::CAPACITY as u32),
+            (SOL_SOCKET, SO_ERROR) => Ok(self.take_error()),
+            _ => Err(ENOPROTOOPT),
+        }
+    }
+
+    fn take_error(&mut self) -> u32 {
         self.connect_error.as_mut().map_or(0, |(errno, unread)| {
             if core::mem::take(unread) { *errno } else { 0 }
         })
@@ -678,4 +693,25 @@ fn fd_flags(open_flags: u32) -> u8 {
         0
     };
     (exec | fork) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_options_track_listening_without_consuming_the_error() {
+        let mut socket = LocalSocket::new(false, None);
+        assert_eq!(socket.option(SOL_SOCKET, SO_ACCEPTCONN), Ok(0));
+        assert_eq!(socket.option(SOL_SOCKET, SO_TYPE), Ok(SOCK_STREAM as u32));
+        socket.backlog = 1;
+        socket.connect_error = Some((crate::ECONNREFUSED, true));
+        assert_eq!(socket.option(SOL_SOCKET, SO_ACCEPTCONN), Ok(1));
+        for name in [SO_SNDBUF, SO_RCVBUF] {
+            assert_eq!(socket.option(SOL_SOCKET, name), Ok(pipe::CAPACITY as u32));
+        }
+        assert_eq!(socket.option(0, SO_ERROR), Err(ENOPROTOOPT));
+        assert_eq!(socket.option(SOL_SOCKET, SO_ERROR), Ok(crate::ECONNREFUSED));
+        assert_eq!(socket.option(SOL_SOCKET, SO_ERROR), Ok(0));
+    }
 }

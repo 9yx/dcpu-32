@@ -21,7 +21,11 @@
 #define MSG_NOSIGNAL 0x4000
 #define SOMAXCONN 8
 #define SOL_SOCKET 1
+#define SO_TYPE 3
 #define SO_ERROR 4
+#define SO_SNDBUF 7
+#define SO_RCVBUF 8
+#define SO_ACCEPTCONN 30
 
 typedef unsigned short sa_family_t;
 typedef unsigned int socklen_t;

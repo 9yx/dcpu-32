@@ -8,7 +8,7 @@ use crate::{
     filesystem::{FileSystem, Node, RemoteObject},
     pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
     pipe::End,
-    socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOCKET_FLAGS, SOL_SOCKET, SO_ERROR},
+    socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOCKET_FLAGS},
     protocol::*,
     resource::{FileSizeLimit, Rlimit, RLIMIT_FSIZE, RLIMIT_NOFILE},
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
@@ -1608,10 +1608,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn socket_option(&mut self, fd: u32, level: i32, option: i32) -> Result<u32, u32> {
         let index = self.descriptors.socket_index(fd)?;
-        if (level, option) != (SOL_SOCKET, SO_ERROR) {
-            return Err(crate::ENOPROTOOPT);
-        }
-        Ok(self.files.socket(index).take_error())
+        self.files.socket(index).option(level, option)
     }
 
     fn socket_name(&mut self, caller: u32, fd: u32, size: usize, peer: bool) -> Result<u32, u32> {

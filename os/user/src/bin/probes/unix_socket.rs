@@ -11,12 +11,12 @@ use dcpu32_user::{
     socket::{
         accept, accept4, bind, connect, getpeername, getsockname, getsockopt, listen, recv, send,
         socket, UnixAddress, AF_UNIX, SOCK_CLOEXEC, SOCK_CLOFORK, SOCK_NONBLOCK, SOCK_STREAM,
-        SOL_SOCKET, SO_ERROR,
+        SOL_SOCKET, SO_ACCEPTCONN, SO_ERROR, SO_TYPE,
     },
     stat::{S_IFMT, S_IFSOCK},
     time::{monotonic_micros, nanosleep, Timespec},
     EACCES, EADDRINUSE, EAGAIN, EALREADY, EBADF, ECONNREFUSED, EINPROGRESS, EINTR, EINVAL,
-    EISCONN, ENOENT, ENOTCONN, ENOPROTOOPT, ENXIO, ETIMEDOUT, FD_CLOEXEC, FD_CLOFORK,
+    EISCONN, ENOENT, ENOTCONN, ENOPROTOOPT, ENOTSOCK, ENXIO, ETIMEDOUT, FD_CLOEXEC, FD_CLOFORK,
     F_GETFD, F_GETFL, O_NONBLOCK, O_RDWR,
 };
 
@@ -35,6 +35,11 @@ pub fn run() {
     let listener = stream(SOCK_NONBLOCK);
     let duplicate = dup(listener).unwrap();
     let replacement = stream(0);
+    assert_eq!(getsockopt(listener, SOL_SOCKET, SO_TYPE), Ok(SOCK_STREAM));
+    assert_eq!(getsockopt(listener, SOL_SOCKET, SO_ACCEPTCONN), Ok(0));
+    assert_eq!(getsockopt(listener, 0, SO_TYPE), Err(ENOPROTOOPT));
+    assert_eq!(getsockopt(-1, SOL_SOCKET, SO_TYPE), Err(EBADF));
+    assert_eq!(getsockopt(0, SOL_SOCKET, SO_TYPE), Err(ENOTSOCK));
     assert!(getsockname(listener).unwrap().path().is_none());
     assert_eq!(getpeername(listener).err(), Some(ENOTCONN));
     assert_eq!(read(listener, &mut [0; 2]), Err(ENOTCONN));
@@ -57,9 +62,18 @@ pub fn run() {
     close(directory).unwrap();
     assert_eq!(bind(replacement, &original), Err(EADDRINUSE));
     assert_eq!(connect(replacement, &original), Err(ECONNREFUSED));
+    assert_eq!(getsockopt(duplicate, SOL_SOCKET, SO_ACCEPTCONN), Ok(0));
     listen(listener, 1).unwrap();
+    assert_eq!(getsockopt(duplicate, SOL_SOCKET, SO_ACCEPTCONN), Ok(1));
     assert_eq!(accept(duplicate).err(), Some(EAGAIN));
     assert_eq!(accept4(duplicate, SOCK_CLOFORK).err(), Some(EAGAIN));
+    let mut option = [-1_i32; 2];
+    let mut length = core::mem::size_of_val(&option) as u32;
+    assert_eq!(unsafe {
+        ffi::getsockopt(duplicate, SOL_SOCKET, SO_ACCEPTCONN, option.as_mut_ptr().cast(), &mut length)
+    }, 0);
+    assert_eq!(length, core::mem::size_of::<i32>() as u32);
+    assert_eq!(option, [1, -1]);
 
     let child = fork().unwrap();
     if child == 0 {
@@ -110,6 +124,8 @@ pub fn run() {
     close(excess).unwrap();
     assert!(peer.path().is_none());
     assert!(getpeername(accepted).unwrap().path().is_none());
+    assert_eq!(getsockopt(accepted, SOL_SOCKET, SO_ACCEPTCONN), Ok(0));
+    assert_eq!(getsockopt(accepted, SOL_SOCKET, SO_TYPE), Ok(SOCK_STREAM));
     assert_eq!(fcntl(accepted, F_GETFL, 0), Ok(O_RDWR as i32));
     assert_eq!(fcntl(accepted, F_GETFD, 0), Ok(0));
     assert_eq!(getsockname(accepted).unwrap().path(), original.path());
@@ -261,6 +277,7 @@ fn listener_close_wakes_connect() {
     assert_eq!(poll(&mut writer, 1000), Ok(1));
     assert_eq!(writer[0].revents, POLLOUT | POLLERR);
     assert_eq!(getsockopt(next, SOL_SOCKET, -1), Err(ENOPROTOOPT));
+    assert_eq!(getsockopt(alias, SOL_SOCKET, SO_TYPE), Ok(SOCK_STREAM));
 
     // A short C optval receives the prefix and consumes the same error as Rust.
     let mut error = 0_u8;

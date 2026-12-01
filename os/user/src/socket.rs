@@ -35,7 +35,11 @@ pub const MSG_WAITALL: i32 = 0x0100;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
 
 pub const SOL_SOCKET: i32 = 1;
+pub const SO_TYPE: i32 = 3;
 pub const SO_ERROR: i32 = 4;
+pub const SO_SNDBUF: i32 = 7;
+pub const SO_RCVBUF: i32 = 8;
+pub const SO_ACCEPTCONN: i32 = 30;
 pub const SOMAXCONN: usize = 8;
 pub const UNIX_PATH_MAX: usize = 108;
 pub(crate) const ADDRESS_BYTES: usize = 2 + UNIX_PATH_MAX;
@@ -145,7 +149,7 @@ pub fn connect(fd: i32, address: &UnixAddress) -> Result<(), u32> {
     }
 }
 
-/// Read and clear the asynchronous error with `SOL_SOCKET, SO_ERROR`.
+/// Read an integer socket option. `SO_ERROR` also clears the pending error.
 #[cfg(target_arch = "dcpu32")]
 pub fn getsockopt(fd: i32, level: i32, option: i32) -> Result<i32, u32> {
     call([SOCKET_GETOPT, fd as u32, level as u32, option as u32]).map(|value| value as i32)

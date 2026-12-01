@@ -8,9 +8,9 @@ use dcpu32_user::{
     select::{select, FdSet, Timeval},
     signal::{kill, sigaction, SigAction, SIGPIPE, SIGUSR1},
     socket::{
-        recv, send, shutdown, socketpair, AF_UNIX, MSG_EOR, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
+        getsockopt, recv, send, shutdown, socketpair, AF_UNIX, MSG_EOR, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
         MSG_WAITALL, SHUT_RD, SHUT_WR, SOCK_CLOEXEC, SOCK_CLOFORK, SOCK_DGRAM, SOCK_NONBLOCK,
-        SOCK_STREAM,
+        SOCK_STREAM, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
     },
     stat::{S_IFMT, S_IFSOCK},
     time::{nanosleep, Timespec},
@@ -52,8 +52,11 @@ fn flags_and_half_close() {
     assert_eq!(poll(&mut ready, 0), Ok(1));
     assert_eq!(ready[0].revents, POLLOUT);
     let payload = [b'x'; 4096];
+    assert_eq!(getsockopt(a, SOL_SOCKET, SO_SNDBUF), Ok(payload.len() as i32));
+    assert_eq!(getsockopt(b, SOL_SOCKET, SO_RCVBUF), Ok(payload.len() as i32));
     assert_eq!(write(a, &payload), Ok(payload.len()));
     assert_eq!(poll(&mut ready, 0), Ok(0));
+    assert_eq!(getsockopt(b, SOL_SOCKET, SO_RCVBUF), Ok(payload.len() as i32));
     assert_eq!(write(a, b"full"), Err(EAGAIN));
     let mut prefix = [0; 100];
     assert_eq!(read(b, &mut prefix), Ok(prefix.len()));

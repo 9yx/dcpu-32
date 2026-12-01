@@ -2,7 +2,7 @@
 use crate::{poll::{POLLERR, POLLHUP, POLLOUT, READ_EVENTS}, EAGAIN, ENXIO, EPIPE};
 
 pub const PIPE_BUF: usize = 512;
-const CAPACITY: usize = 4096;
+pub(crate) const CAPACITY: usize = 4096;
 const PIPES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

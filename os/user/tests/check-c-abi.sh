@@ -412,6 +412,15 @@ int check_socketpair(void) {
 int check_accept4(int listener, struct sockaddr *address, socklen_t *length) {
     return accept4(listener, address, length, SOCK_NONBLOCK | SOCK_CLOEXEC | SOCK_CLOFORK);
 }
+int check_socket_options(int fd) {
+    const int options[] = {SO_TYPE, SO_ACCEPTCONN, SO_SNDBUF, SO_RCVBUF};
+    for (unsigned i = 0; i < sizeof(options) / sizeof(*options); i++) {
+        int value;
+        socklen_t length = sizeof(value);
+        if (getsockopt(fd, SOL_SOCKET, options[i], &value, &length) < 0) return 0;
+    }
+    return 1;
+}
 int check_select(void) {
     fd_set writes;
     struct timeval delay = {0, 0};
