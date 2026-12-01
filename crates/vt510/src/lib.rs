@@ -7,12 +7,14 @@ mod parser;
 mod presentation;
 pub mod screen;
 mod status;
+mod vt52;
 pub use keys::Key;
 use parser::{Command, Event, Parser};
 use screen::Glyph;
 pub use screen::{Cell, CursorStyle, LineSize, Rendition, Screen};
 pub use status::Display;
 use status::{StatusLine, StatusType};
+use vt52::{Emulation, Vt52};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Set {
@@ -122,6 +124,7 @@ pub struct Terminal {
     saved_charsets: Charsets,
     last_glyph: Option<Glyph>,
     conformance: u16,
+    vt52: Option<Vt52>,
     lr_mode: bool,
     rectangular: bool,
     status: StatusLine,
@@ -146,6 +149,7 @@ impl Default for Terminal {
             saved_charsets: Charsets::default(),
             last_glyph: None,
             conformance: 64,
+            vt52: None,
             lr_mode: false,
             rectangular: false,
             status,
@@ -177,7 +181,7 @@ impl Terminal {
         if ch.is_ascii() {
             return Some(ch as u8);
         }
-        if ch == char::REPLACEMENT_CHARACTER {
+        if self.vt52.is_some() || ch == char::REPLACEMENT_CHARACTER {
             return None;
         }
         let mut sets = self.charsets;
@@ -190,6 +194,10 @@ impl Terminal {
     pub fn feed(&mut self, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for &byte in input {
+            if self.vt52.is_some() {
+                self.vt52_byte(byte, &mut out);
+                continue;
+            }
             match self.parser.push(byte, self.screen.cols()) {
                 Some(Event::Graphic(b)) => {
                     if let Some(glyph) = self.charsets.map(b) {
@@ -444,6 +452,15 @@ impl Terminal {
                 };
             }
             (0, [b'!', 0], b'p') => self.soft_reset(),
+            (0, [b' ', 0], b'~') if c.params().len() == 1 => {
+                let mode = match p {
+                    0 | 1 => Emulation::Level4,
+                    2 => Emulation::Vt100,
+                    3 => Emulation::Vt52,
+                    _ => return,
+                };
+                self.select_emulation(mode, true);
+            }
             (0, [b'"', 0], b'p') if (61..=64).contains(&p) && c.param(1) <= 2 => {
                 *self = Self::default();
                 self.conformance = p;
@@ -550,6 +567,7 @@ impl Terminal {
             }
             (0, 20) => self.newline = on,
             (b'?', 1) => self.application_cursor = on,
+            (b'?', 2) if !on => self.select_emulation(Emulation::Vt52, self.conformance != 61),
             (b'?', 3) => {
                 let cols = if on { 132 } else { 80 };
                 self.screen.set_columns(cols);
@@ -581,6 +599,7 @@ impl Terminal {
             (0, 4) => self.screen.insert_mode,
             (0, 20) => self.newline,
             (b'?', 1) => self.application_cursor,
+            (b'?', 2) => self.vt52.is_none(),
             (b'?', 3) => self.screen.cols() == 132,
             (b'?', 5) => self.screen.reverse_video,
             (b'?', 6) if self.status.selected => self.status.editor.origin_mode,

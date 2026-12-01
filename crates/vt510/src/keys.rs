@@ -43,7 +43,14 @@ impl Terminal {
         } else {
             b"\x1bO"
         };
-        let cursor = if self.application_cursor { ss3 } else { csi };
+        let vt52 = self.vt52.is_some();
+        let cursor: &[u8] = if vt52 {
+            b"\x1b"
+        } else if self.application_cursor {
+            ss3
+        } else {
+            csi
+        };
         let function = |code: u8, modifier: u8| {
             let mut data = csi.to_vec();
             data.extend_from_slice(code.to_string().as_bytes());
@@ -93,13 +100,14 @@ impl Terminal {
                     Right => (b'C', 10),
                     _ => (b'D', 7),
                 };
-                if alt {
+                if alt && !vt52 {
                     function(code, mods(false))
                 } else {
                     [cursor, &[suffix]].concat()
                 }
             }
-            Home | Insert | Delete | End | PageUp | PageDown => {
+            Delete if vt52 => vec![127],
+            Home | Insert | Delete | End | PageUp | PageDown if !vt52 => {
                 let code = match key {
                     Home => 1,
                     Insert => 2,
@@ -110,7 +118,8 @@ impl Terminal {
                 };
                 function(code, mods(false))
             }
-            Function(n @ 1..=20) => {
+            Function(n @ 1..=4) | Pf(n @ 1..=4) if vt52 => vec![27, b'P' + n - 1],
+            Function(n @ 1..=20) if !vt52 => {
                 const CODES: [u8; 20] = [
                     11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29, 31, 32, 33, 34,
                 ];
@@ -127,14 +136,15 @@ impl Terminal {
                     _ => return Vec::new(),
                 };
                 if self.application_keypad {
-                    [ss3, &[suffix]].concat()
+                    let prefix = if vt52 { b"\x1b?" } else { ss3 };
+                    [prefix, &[suffix]].concat()
                 } else if ch == '\r' {
                     self.encode_key(Return)
                 } else {
                     vec![ch as u8]
                 }
             }
-            Function(_) | Pf(_) => Vec::new(),
+            _ => Vec::new(),
         }
     }
 }

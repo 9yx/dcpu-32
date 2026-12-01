@@ -7,6 +7,74 @@ use dcpu32::{
 use dcpu32_vt510::{Key, Rendition, Terminal};
 
 #[test]
+fn guest_uses_vt52_display_keyboard_and_mode_switch_over_uart() {
+    let queries = b"\x1b[?2l\x1bY\"$X\x1bZ";
+    let reply = b"\x1b/Z\x1bA";
+    let bytes = |data: &[u8]| {
+        data.iter()
+            .chain(&[0])
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let program = format!(
+        r#"
+        LA I,query
+    send:
+        LDBU B,[I]
+        BEQ B,ZERO,read
+        ADDI I,I,1
+        LI EX,1
+        SYS
+        JMP send
+    read:
+        LA I,reply
+    check:
+        LDBU J,[I]
+        BEQ J,ZERO,finish
+        ADDI I,I,1
+        LI EX,2
+        SYS
+        BNE B,J,bad
+        JMP check
+    finish:
+        LI B,27
+        LI EX,1
+        SYS
+        LI B,60
+        LI EX,1
+        SYS
+        LI EX,0
+        SYS
+    bad:
+        JMP bad
+    query: .byte {}
+    reply: .byte {}
+    "#,
+        bytes(queries),
+        bytes(reply)
+    );
+    let elf = executable(&assemble_at(&program, PROGRAM_BASE).unwrap()).unwrap();
+    let handler = assemble(include_str!("../examples/handler.s")).unwrap();
+    let mut machine = load(16 << 20, &handler, &elf, &[], &[], true).unwrap();
+    let mut terminal = Terminal::default();
+
+    machine.run(4000);
+    assert_eq!(machine.cpu.state.run, RunState::Waiting);
+    let report = terminal.feed(&machine.bus.take_output());
+    assert_eq!(terminal.screen().cell(2, 4).unwrap().ch, 'X');
+    let key = terminal.encode_key(Key::Up);
+    for byte in report.into_iter().chain(key) {
+        machine.bus.receive(byte);
+    }
+    machine.run(4000);
+    assert_eq!(machine.cpu.state.run, RunState::Halted);
+    terminal.feed(&machine.bus.take_output());
+    assert_eq!(terminal.encode_key(Key::Up), b"\x1b[A");
+    assert_eq!(terminal.feed(b"\x1b[c"), b"\x1b[?1;0c");
+}
+
+#[test]
 fn guest_reads_terminal_report_and_a_key_after_wfi() {
     // Keep the register ABI the same as a Rust guest's dev::write/read_byte.
     let program = r#"
