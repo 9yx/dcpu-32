@@ -125,6 +125,9 @@ check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/semaphore-probe" "$(BINS)/posix-server" "$(OUT)/semaphore.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/semaphore-probe" "$(BINS)/posix-server-9p" "$(OUT)/semaphore-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/semaphore.py "$(EMU)" "$(OUT)/semaphore.bin" "$(OUT)/semaphore-9p.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/strings-probe" "$(BINS)/posix-server" "$(OUT)/strings.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/strings-probe" "$(BINS)/posix-server-9p" "$(OUT)/strings-9p.bin" --archive "$(BINS)/archive-server"
+	python3 tests/strings.py "$(EMU)" "$(OUT)/strings.bin" "$(OUT)/strings-9p.bin"
 	LLVM_CONFIG="$(LLVM_CONFIG)" GUEST_RUSTC="$(GUEST_RUSTC)" OUT="$(OUT)" EMU="$(EMU)" user/tests/check-c-abi.sh
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/vm-probe" "$(BINS)/posix-server" "$(OUT)/vm.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/vm-probe" "$(BINS)/posix-server-9p" "$(OUT)/vm-9p.bin" --archive "$(BINS)/archive-server"

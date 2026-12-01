@@ -31,6 +31,7 @@ main:
     CALL environment_abi
     CALL sysconf_abi
     CALL integer_abi
+    CALL strings_abi
     CALL fnmatch_abi
     CALL nftw_abi
     LA A, boot_handler
@@ -537,6 +538,37 @@ nftw_callback:
     LI A, 47
     RET
 
+strings_abi:
+    ADDI SP, SP, -32
+    STW L, [SP+28]
+    LA A, string_sample
+    CALL strlen
+    LI B, 3
+    BNE A, B, fail
+    ADDI A, SP, 16
+    LA B, string_sample
+    LI C, 6
+    CALL stpncpy
+    ADDI B, SP, 19
+    BNE A, B, fail
+    LDW A, [SP+16]
+    LI B, 0x00636261 ; abc + NUL
+    BNE A, B, fail
+    LDHU A, [SP+20]
+    BNE A, ZERO, fail
+    LI A, 22 ; EINVAL
+    ADDI B, SP, 16
+    LI C, 4
+    CALL strerror_r
+    LI B, 34 ; ERANGE
+    BNE A, B, fail
+    LDW A, [SP+16]
+    LI B, 0x00766e49 ; Inv + NUL
+    BNE A, B, fail
+    LDW L, [SP+28]
+    ADDI SP, SP, 32
+    RET
+
 fnmatch_abi:
     ADDI SP, SP, -32
     STW L, [SP+28]
@@ -559,6 +591,8 @@ fnmatch_done:
     RET
 
 .section .rodata
+string_sample:
+    .asciz "abc"
 .p2align 2
 fnmatch_cases:
     .long fnmatch_range, fnmatch_file, 16, 0

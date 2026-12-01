@@ -56,6 +56,7 @@ int fputc(int ch, FILE *stream);
 int putc(int ch, FILE *stream);
 int putchar(int ch);
 int fputs(const char *text, FILE *stream);
+void perror(const char *prefix);
 int puts(const char *text);
 int fseek(FILE *stream, long offset, int whence);
 int fseeko(FILE *stream, off_t offset, int whence);

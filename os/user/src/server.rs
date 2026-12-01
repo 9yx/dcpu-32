@@ -20,7 +20,7 @@ use crate::{
         TCSANOW, TOSTOP,
     },
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EACCES, EBADF, EINVAL,
-    EIO, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, ENXIO, EOVERFLOW, EPERM, ERANGE, ESPIPE,
+    EIO, ENAMETOOLONG, ENOENT, ENOSYS, ENOTDIR, ENOTTY, ENXIO, EOVERFLOW, EPERM, ERANGE, ESPIPE,
     NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_SEARCH, O_TRUNC,
     R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
     W_OK, X_OK,
@@ -41,7 +41,6 @@ use poll::PollRequest;
 use pipe_io::{PipeRequest, PipeState};
 use terminal_io::{OutputWait, TerminalRead};
 
-const ENOSYS: u32 = 38;
 
 /// Whether a reply should deliver SIGPIPE to its caller.
 pub fn signals_broken_pipe(words: Message) -> bool {

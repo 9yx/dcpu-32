@@ -32,6 +32,8 @@ trap 'rm -rf "$tmp"' EXIT
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 #include <spawn.h>
 #include <dirent.h>
 #include <limits.h>
@@ -47,6 +49,8 @@ _Static_assert(sizeof(sem_t) == 4 && _Alignof(sem_t) == 4, "semaphore ABI");
 _Static_assert(SEM_VALUE_MAX == INT_MAX, "semaphore value range");
 _Static_assert(_Generic(&sem_open, sem_t *(*)(const char *, int, ...): 1, default: 0), "sem_open ABI");
 _Static_assert(_Generic(&sem_close, int (*)(sem_t *): 1, default: 0), "sem_close ABI");
+_Static_assert(_Generic(&strerror_r, int (*)(int, char *, size_t): 1, default: 0), "strerror_r ABI");
+_Static_assert(_Generic(&strtok_r, char *(*)(char *, const char *, char **): 1, default: 0), "strtok_r ABI");
 _Static_assert(sizeof(long) == 4 && sizeof(long long) == 8, "integer conversion widths");
 _Static_assert(_Generic(&strtol, long (*)(const char *, char **, int): 1, default: 0), "strtol ABI");
 _Static_assert(_Generic(&strtoul, unsigned long (*)(const char *, char **, int): 1, default: 0), "strtoul ABI");
