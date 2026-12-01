@@ -71,6 +71,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "df"
+test = false
+bench = false
+
+[[bin]]
 name = "find"
 test = false
 bench = false

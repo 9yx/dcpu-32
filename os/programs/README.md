@@ -12,7 +12,11 @@ cat sh | wc -c
 exit
 ```
 
-Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `cat`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
+Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `cat`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
+
+## Место на томах
+
+`df [-k] [-P|-t] [file...]` выводит свободное место и число доступных inode. Без операндов утилита перечисляет все доступные точки монтирования. Каждый операнд выбирает том, которому принадлежит указанный путь. По умолчанию место измеряется блоками по 512 байт, а `-k` выбирает 1024 байта. `-P` выводит переносимую таблицу POSIX, а `-t` добавляет общую ёмкость к обычной таблице. Точка монтирования также служит именем тома в первой колонке. [Код](src/bin/df.rs) · [Гостевая проверка](../tests/df.py)
 
 ## Просмотр каталогов
 
