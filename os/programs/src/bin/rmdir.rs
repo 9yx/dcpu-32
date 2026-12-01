@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_programs::{io::diagnostic, startup::Startup};
+use dcpu32_programs::{io::diagnostic, path::parent_component, startup::Startup};
 use dcpu32_user::{unlinkat, AT_FDCWD, AT_REMOVEDIR, ENOENT, ENOTDIR, ENOTEMPTY};
 
 dcpu32_programs::entry!(run);
@@ -43,18 +43,11 @@ fn run(start: &Startup<'_>) -> i32 {
             if !parents {
                 break;
             }
-            let Some(parent) = parent(path) else { break; };
+            let Some(parent) = parent_component(path) else { break; };
             path = parent;
         }
     }
     status
-}
-
-fn parent(path: &[u8]) -> Option<&[u8]> {
-    let last = path.iter().rposition(|&byte| byte != b'/')?;
-    let slash = path[..last].iter().rposition(|&byte| byte == b'/')?;
-    let end = path[..slash].iter().rposition(|&byte| byte != b'/')?;
-    Some(&path[..=end])
 }
 
 fn usage() -> i32 {

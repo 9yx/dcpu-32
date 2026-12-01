@@ -3,22 +3,14 @@
 
 use dcpu32_programs::{
     io::{diagnostic, write_all},
+    path::parent_component,
     startup::Startup,
 };
 
 dcpu32_programs::entry!(run);
 
 fn dirname(path: &[u8]) -> &[u8] {
-    let Some(end) = path.iter().rposition(|&b| b != b'/') else {
-        return if path.is_empty() { b"." } else { b"/" };
-    };
-    let Some(separator) = path[..end].iter().rposition(|&b| b == b'/') else {
-        return b".";
-    };
-    match path[..separator].iter().rposition(|&b| b != b'/') {
-        Some(last) => &path[..=last],
-        None => b"/",
-    }
+    parent_component(path).unwrap_or(if path.starts_with(b"/") { b"/" } else { b"." })
 }
 
 fn run(start: &Startup<'_>) -> i32 {

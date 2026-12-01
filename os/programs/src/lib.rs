@@ -6,6 +6,7 @@ pub mod calendar;
 pub mod calendar_format;
 pub mod count;
 pub mod file_mode;
+pub mod path;
 pub mod printf;
 pub mod hgc;
 pub mod listing;
