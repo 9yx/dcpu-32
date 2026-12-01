@@ -3,7 +3,7 @@ use core::{ffi::{c_int, c_uint, c_void}, ptr, slice};
 
 use crate::{
     socket::{getsockopt, recvmsg_from_raw, recvmsg_raw, sendmsg_raw, sendmsg_to_raw,
-        SCM_MAX_FD, SCM_RIGHTS, SOCK_DGRAM, SOL_SOCKET, SO_TYPE},
+        SCM_MAX_FD, SCM_RIGHTS, SOCK_DGRAM, SOCK_SEQPACKET, SOL_SOCKET, SO_TYPE},
     uio::IoVec, EINVAL, EOPNOTSUPP,
 };
 
@@ -123,7 +123,7 @@ pub unsafe extern "C" fn recvmsg(fd: c_int, message: *mut MsgHdr, flags: c_int) 
     };
     let capacity = if control.is_null() { 0 } else { ((control_len - CONTROL_HEADER) / 4).min(SCM_MAX_FD) };
     let mut rights = [0; SCM_MAX_FD];
-    let name = if getsockopt(fd, SOL_SOCKET, SO_TYPE) == Ok(SOCK_DGRAM) {
+    let name = if matches!(getsockopt(fd, SOL_SOCKET, SO_TYPE), Ok(SOCK_DGRAM | SOCK_SEQPACKET)) {
         unsafe { ptr::addr_of!((*message).msg_name).read() }
     } else { ptr::null_mut() };
     let output = if name.is_null() {

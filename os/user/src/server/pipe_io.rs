@@ -10,8 +10,8 @@ use crate::{
 use dcpu32_os_abi::IO_BUFFER_MAX;
 
 const ENOSYS: u32 = 38;
-mod datagram;
-use datagram::{DatagramRead, DatagramWrite};
+mod packet;
+use packet::{PacketRead, PacketWrite};
 
 #[derive(Clone, Copy)]
 pub(super) enum PipeIo {
@@ -24,14 +24,14 @@ pub(super) enum PipeIo {
         index: usize, count: usize, large: bool, stream: bool, no_signal: bool,
         remaining: usize, nonblocking: bool,
     },
-    DatagramRead(DatagramRead),
-    DatagramWrite(DatagramWrite),
+    PacketRead(PacketRead),
+    PacketWrite(PacketWrite),
 }
 
 impl PipeIo {
     pub(super) fn end(self) -> End {
         match self {
-            Self::Write { .. } | Self::DatagramWrite(_) => End::Write,
+            Self::Write { .. } | Self::PacketWrite(_) => End::Write,
             _ => End::Read,
         }
     }
@@ -132,8 +132,8 @@ impl PipeState {
         mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         match io {
-            PipeIo::DatagramRead(read) => read.try_receive(descriptors, files, scratch, copy),
-            PipeIo::DatagramWrite(write) => write.try_send(files, &self.write.bytes, self.rights.as_ref()),
+            PipeIo::PacketRead(read) => read.try_receive(descriptors, files, scratch, copy),
+            PipeIo::PacketWrite(write) => write.try_send(files, &self.write.bytes, self.rights.as_ref()),
             PipeIo::Read { index, count, wait, nonblocking } => {
                 let mut bytes = [0; INLINE];
                 let count = files.pending_rights(index, count).map_or(count, |(limit, _)| limit);
@@ -241,8 +241,8 @@ impl PipeState {
         if matches!(op, READ | WRITE | READ_BUFFER | WRITE_FILE_BUFFER | READ_VECTOR | WRITE_VECTOR
             | SOCKET_SEND | SOCKET_RECV | SOCKET_RECVFROM) {
             if let Ok(OpenFile::Socket(index)) = file {
-                if let Some(socket) = files.datagram_id(index) {
-                    return self.prepare_datagram(request, socket, index, descriptors, files, copy_input);
+                if let Some(socket) = files.packet_id(index) {
+                    return self.prepare_packet(request, socket, index, descriptors, files, copy_input);
                 }
             }
         }

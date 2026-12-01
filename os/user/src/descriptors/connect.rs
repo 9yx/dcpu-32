@@ -1,8 +1,8 @@
 //! Connection attempts retained by the open socket descriptions.
 
 use super::{LocalSocket, OpenFiles, SOCKETS};
-use crate::{pipe::End, socket::timeout_deadline, EAGAIN, EALREADY, ECONNREFUSED, EINPROGRESS, EINVAL, EISCONN,
-    ENFILE, ENOTCONN, ETIMEDOUT};
+use crate::{pipe::End, socket::{timeout_deadline, SocketKind}, EAGAIN, EALREADY, ECONNREFUSED, EINPROGRESS,
+    EINVAL, EISCONN, ENFILE, ENOTCONN, EPROTOTYPE, ETIMEDOUT};
 
 const TIMEOUT_MICROS: u64 = 5_000_000;
 
@@ -57,7 +57,7 @@ impl OpenFiles {
 
     pub(crate) fn check_connect(&mut self, index: usize) -> Result<(), u32> {
         let socket = self.socket(index);
-        if socket.queues.is_some() {
+        if socket.is_connected() {
             return Err(EISCONN);
         }
         if socket.backlog != 0 {
@@ -126,7 +126,7 @@ impl OpenFiles {
             return None;
         }
         let socket = self.socket(index);
-        if socket.queues.is_some() {
+        if socket.is_connected() {
             return Some(Ok(()));
         }
         Some(Err(socket.connect_error.as_mut().map_or(ENOTCONN, |(errno, unread)| {
@@ -138,30 +138,36 @@ impl OpenFiles {
     }
 
     fn try_connect(&mut self, index: usize, inode: u64) -> Result<(), u32> {
-        let listener = self.sockets.iter().position(|entry| entry.is_some_and(|socket| {
-            (socket.backlog != 0 || socket.datagram.is_some()) && socket.binding.is_some_and(|(bound, _)| bound == inode)
-        })).ok_or(ECONNREFUSED)?;
+        let listener = self.bound_socket_index(inode).ok_or(ECONNREFUSED)?;
+        let kind = self.socket(index).kind;
         let acceptor = self.socket(listener);
-        if acceptor.datagram.is_some() {
-            return Err(crate::EPROTOTYPE);
+        if acceptor.kind != kind {
+            return Err(EPROTOTYPE);
+        }
+        if !acceptor.is_listening() {
+            return Err(ECONNREFUSED);
         }
         if acceptor.count >= acceptor.backlog {
             return Err(EAGAIN);
         }
         let address = acceptor.address();
         let accepted = self.sockets.iter().position(Option::is_none).ok_or(ENFILE)?;
-        let (input, output) = self.pipes.create_pair(false)?;
+        let mut server = if kind == SocketKind::SeqPacket {
+            self.connect_packet(index, accepted)?
+        } else {
+            let (input, output) = self.pipes.create_pair(false)?;
+            let client = self.socket(index);
+            client.queues = Some((input, output));
+            let nonblocking = client.nonblocking;
+            *self.pipes.get(input).nonblocking(End::Read) = nonblocking;
+            *self.pipes.get(output).nonblocking(End::Write) = nonblocking;
+            LocalSocket::new(false, Some((output, input)))
+        };
         let client = self.socket(index);
-        let nonblocking = client.nonblocking;
-        let peer = client.address();
-        client.queues = Some((input, output));
         client.peer = address;
-        *self.pipes.get(input).nonblocking(End::Read) = nonblocking;
-        *self.pipes.get(output).nonblocking(End::Write) = nonblocking;
-
-        let mut server = LocalSocket::new(false, Some((output, input)));
         server.binding = Some((inode, address));
-        server.peer = peer;
+        server.peer = client.address();
+        server.accepted = true;
         self.sockets[accepted] = Some(server);
         let acceptor = self.socket(listener);
         acceptor.pending[usize::from(acceptor.count)] = accepted as u8;

@@ -168,17 +168,19 @@ impl<D: BlockDevice> Server<'_, D> {
                     }
                     Ok((OpenFile::Console(..), None)) => unreachable!("console access mode"),
                     Ok((OpenFile::Socket(index), None)) => {
-                        let events = if let Some(datagram) = self.files.datagram_id(index) {
-                            self.files.datagram_events(datagram)
+                        let socket = *self.files.socket(index);
+                        let events = if socket.is_listening() {
+                            if socket.has_pending() { READ_EVENTS } else { 0 }
+                        } else if self.files.connecting(index) {
+                            0
+                        } else if let Some(packet) = self.files.packet_id(index) {
+                            self.files.packet_events(packet)
+                        } else if socket.has_error() {
+                            POLLOUT | POLLERR
+                        } else if let Some((input, output)) = socket.queues {
+                            self.files.pipes.socket_events(input, output)
                         } else {
-                            let socket = self.files.socket(index);
-                            if socket.has_error() {
-                                POLLOUT | POLLERR
-                            } else if socket.has_pending() {
-                                READ_EVENTS
-                            } else if let Some((input, output)) = socket.queues {
-                                self.files.pipes.socket_events(input, output)
-                            } else { 0 }
+                            0
                         };
                         // A broken stream write immediately reports its error in select().
                         events | if select && events & POLLERR != 0 { POLLOUT } else { 0 }

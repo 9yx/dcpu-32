@@ -113,6 +113,7 @@ pub const EADDRINUSE: u32 = 98;
 pub const EISCONN: u32 = 106;
 pub const ENOTCONN: u32 = 107;
 pub const ETIMEDOUT: u32 = 110;
+pub const ECONNRESET: u32 = 104;
 pub const ECONNREFUSED: u32 = 111;
 pub const EALREADY: u32 = 114;
 pub const EINPROGRESS: u32 = 115;

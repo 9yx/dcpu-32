@@ -134,6 +134,7 @@ pub(crate) const SOCKET_RIGHTS_CLOEXEC: i32 = 1 << 8;
 pub(crate) const SOCKET_RIGHTS_CLOFORK: i32 = 1 << 9;
 pub(crate) const SOCKET_DONTWAIT: i32 = 1 << 10;
 pub(crate) const SOCKET_RECV_UNTIL: i32 = 1 << 11;
+pub(crate) const SOCKET_SEND_EOR: i32 = 1 << 11;
 pub(crate) const SOCKET_RECV_UNTIMED: i32 = 1 << 12;
 pub(crate) const SOCKET_RECV_FULL_LENGTH: i32 = 1 << 13;
 pub(crate) const SOCKET_SEND_CAPPED: i32 = 1 << 13;

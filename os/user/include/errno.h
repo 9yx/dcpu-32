@@ -63,6 +63,7 @@ int *__dcpu_errno_location(void);
 #define EISCONN 106
 #define ENOTCONN 107
 #define ETIMEDOUT 110
+#define ECONNRESET 104
 #define ECONNREFUSED 111
 #define EALREADY 114
 #define EINPROGRESS 115

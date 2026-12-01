@@ -200,7 +200,7 @@ impl OpenFiles {
             }
         }
         let queued = self.rights.packets(self.rights.live).map(|packet| &packet.rights)
-            .chain(self.datagrams.all_rights());
+            .chain(self.packets.all_rights());
         for rights in queued {
             for target in rights.sockets() {
                 incoming[target] += 1;
@@ -232,8 +232,8 @@ impl OpenFiles {
                     }
                 }
             }
-            if let Some(datagram) = &socket.datagram {
-                for rights in self.datagrams.inbox_rights(datagram) {
+            if let Some(packet) = &socket.packet {
+                for rights in self.packets.inbox_rights(packet) {
                     for target in rights.sockets() {
                         children |= 1 << target;
                     }
@@ -246,7 +246,7 @@ impl OpenFiles {
             if let Some((input, _)) = self.sockets[index].and_then(|socket| socket.queues) {
                 self.discard_rights(input);
             }
-            self.discard_datagram_inbox(index);
+            self.discard_packet_inbox(index);
         }
         self.rights.needs_collection = false;
     }
@@ -313,14 +313,32 @@ mod tests {
         let (stream_tx, stream_rx) = descriptors.socket_pair(SocketKind::Stream, 0, &mut files).unwrap();
         let (datagram_tx, datagram_rx) = descriptors.socket_pair(SocketKind::Datagram, 0, &mut files).unwrap();
         send_reference(&descriptors, &mut files, stream_tx, datagram_rx);
-        let sender = files.datagram_id(descriptors.socket_index(datagram_tx).unwrap()).unwrap();
-        let target = files.datagram_id(descriptors.socket_index(datagram_rx).unwrap()).unwrap();
+        let sender = files.packet_id(descriptors.socket_index(datagram_tx).unwrap()).unwrap();
+        let target = files.packet_id(descriptors.socket_index(datagram_rx).unwrap()).unwrap();
         let rights = descriptors.resolve_rights(&stream_rx.to_le_bytes()).unwrap();
-        assert_eq!(files.send_datagram(sender, target, b"", false, true, Some(&rights)), Some(Ok(0)));
+        assert_eq!(files.send_packet(sender, target, b"", false, true, Some(&rights)), Some(Ok(0)));
         for fd in [stream_tx, datagram_tx, stream_rx, datagram_rx] {
             descriptors.close(fd, &mut files).unwrap();
         }
         files.collect_socket_rights();
         assert_eq!(files.sockets.iter().flatten().count(), 0);
+    }
+
+    #[test]
+    fn collecting_an_unread_sequenced_record_resets_the_surviving_peer() {
+        use crate::{socket::SocketKind, ECONNRESET};
+        let mut files = OpenFiles::new();
+        let mut descriptors = Descriptors::new();
+        let (a, b) = descriptors.socket_pair(SocketKind::SeqPacket, 0, &mut files).unwrap();
+        let index = descriptors.socket_index(a).unwrap();
+        let sender = files.packet_id(index).unwrap();
+        let target = files.packet_peer(index).unwrap();
+        let rights = descriptors.resolve_rights(&b.to_le_bytes()).unwrap();
+        assert_eq!(files.send_packet(sender, target, b"lost", false, true, Some(&rights)), Some(Ok(4)));
+        descriptors.close(b, &mut files).unwrap();
+        files.collect_socket_rights();
+        assert_eq!(files.sockets.iter().flatten().count(), 1);
+        assert!(matches!(files.peek_packet(sender, true), Some(Err(ECONNRESET))));
+        assert!(matches!(files.peek_packet(sender, true), Some(Ok(None))));
     }
 }

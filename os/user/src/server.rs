@@ -8,7 +8,7 @@ use crate::{
     filesystem::{FileSystem, Node, RemoteObject},
     pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
     pipe::End,
-    socket::{socket_type, UnixAddress, ADDRESS_BYTES, DATAGRAM_METADATA_MAX, DATAGRAM_PREFIX,
+    socket::{socket_type, SocketKind, UnixAddress, ADDRESS_BYTES, DATAGRAM_METADATA_MAX, DATAGRAM_PREFIX,
         MSG_NOSIGNAL, SCM_MAX_FD, SOCKET_FLAGS},
     protocol::*,
     resource::{FileSizeLimit, Rlimit, RLIMIT_FSIZE, RLIMIT_NOFILE},
@@ -423,7 +423,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let result = (|| {
                 let [header, fd, _, aggregate] = request;
                 let flags = ((header & !SOCKET_VECTOR) >> 16) as i32;
-                if header & SOCKET_VECTOR == 0 || flags & !(MSG_NOSIGNAL | SOCKET_DONTWAIT | SOCKET_RIGHTS_MASK) != 0 {
+                if header & SOCKET_VECTOR == 0
+                    || flags & !(MSG_NOSIGNAL | SOCKET_DONTWAIT | SOCKET_RIGHTS_MASK | SOCKET_SEND_EOR) != 0
+                {
                     return Err(EINVAL);
                 }
                 let offered = ((flags & SOCKET_RIGHTS_MASK) >> SOCKET_RIGHTS_SHIFT) as usize;
@@ -436,17 +438,26 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     return Err(crate::EMSGSIZE);
                 }
                 let index = process.descriptors.socket_index(fd)?;
-                let socket = self.files.datagram_id(index).ok_or(crate::EOPNOTSUPP)?;
+                let socket = self.files.packet_id(index).ok_or(crate::EOPNOTSUPP)?;
+                let connected = self.files.socket(index).kind == SocketKind::SeqPacket;
                 let mut prefix = [0; DATAGRAM_METADATA_MAX];
                 copy_input(caller, &mut prefix[..meta_len])?;
-                let address = UnixAddress::decode(prefix[1..DATAGRAM_PREFIX].get(..prefix[0] as usize).ok_or(EINVAL)?)?;
-                let inode = socket_inode(&mut self.fs, &process.cwd, &process.credentials, &address)?;
-                let target = self.files.datagram_target(inode)?;
+                let target = if connected {
+                    self.files.packet_peer(index)?
+                } else {
+                    if flags & SOCKET_SEND_EOR != 0 {
+                        return Err(crate::EOPNOTSUPP);
+                    }
+                    let address = UnixAddress::decode(prefix[1..DATAGRAM_PREFIX].get(..prefix[0] as usize).ok_or(EINVAL)?)?;
+                    let inode = socket_inode(&mut self.fs, &process.cwd, &process.credentials, &address)?;
+                    self.files.datagram_target(inode)?
+                };
                 let rights = if offered == 0 { None } else {
                     Some(process.descriptors.resolve_rights(&prefix[DATAGRAM_PREFIX..meta_len])?)
                 };
                 let nonblocking = flags & SOCKET_DONTWAIT != 0 || self.files.is_nonblocking(OpenFile::Socket(index));
-                Ok(process.pipe.prepare_sendto(socket, target, count, nonblocking, rights, |bytes| copy_input(caller, bytes)))
+                Ok(process.pipe.prepare_sendto(socket, target, count, nonblocking, connected, rights,
+                    |bytes| copy_input(caller, bytes)))
             })();
             match result {
                 Ok(prepared) => prepared,
@@ -1714,7 +1725,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         let socket = self.files.socket(index);
-        if socket.binding.is_some() || socket.queues.is_some() {
+        if socket.binding.is_some() || (socket.kind != SocketKind::Datagram && socket.is_connected()) {
             return Err(EINVAL);
         }
         let address = self.socket_address(caller, size)?;
@@ -1738,7 +1749,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         &mut self, caller: u32, fd: u32, size: usize, clock: fn() -> Result<u64, u32>,
     ) -> Result<Option<usize>, u32> {
         let index = self.descriptors.socket_index(fd)?;
-        let datagram = self.files.datagram_id(index).is_some();
+        let datagram = self.files.socket(index).kind == SocketKind::Datagram;
         if !datagram {
             self.files.check_connect(index)?;
         }
@@ -1760,8 +1771,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn socket_name(&mut self, caller: u32, fd: u32, size: usize, peer: bool) -> Result<u32, u32> {
         let index = self.descriptors.socket_index(fd)?;
-        let address = if peer && self.files.datagram_id(index).is_some() {
-            self.files.datagram_peer_name(index)?
+        let address = if peer && self.files.packet_id(index).is_some() {
+            self.files.packet_peer_name(index)?
         } else if peer {
             let socket = self.files.socket(index);
             socket.queues.ok_or(crate::ENOTCONN)?;

@@ -15,7 +15,7 @@ use crate::{
         READ_PIPE, SHUTDOWN, SOCKET, SOCKETPAIR, SOCKET_ACCEPT, SOCKET_BIND, SOCKET_CONNECT,
         SOCKET_ACCEPT_FLAGS_SHIFT, SOCKET_CONNECT_WAIT, SOCKET_GETOPT, SOCKET_LISTEN, SOCKET_NAME,
         SOCKET_DISCONNECT, SOCKET_DONTWAIT, SOCKET_PEER, SOCKET_RECV, SOCKET_RECV_DEADLINE,
-        SOCKET_RECV_FULL_LENGTH, SOCKET_SEND, SOCKET_SEND_CAPPED, SOCKET_SET_TIMEOUT,
+        SOCKET_RECV_FULL_LENGTH, SOCKET_SEND, SOCKET_SEND_CAPPED, SOCKET_SEND_EOR, SOCKET_SET_TIMEOUT,
     },
     select::Timeval,
     transport::{call, call_buffer, call_buffer_words, call_read_buffer, call_words},
@@ -128,6 +128,17 @@ impl UnixAddress {
 pub(crate) enum SocketKind {
     Stream,
     Datagram,
+    SeqPacket,
+}
+
+impl SocketKind {
+    pub(crate) fn number(self) -> i32 {
+        match self {
+            Self::Stream => SOCK_STREAM,
+            Self::Datagram => SOCK_DGRAM,
+            Self::SeqPacket => SOCK_SEQPACKET,
+        }
+    }
 }
 
 pub(crate) fn socket_type(domain: i32, kind: i32, protocol: i32) -> Result<(SocketKind, u32), u32> {
@@ -141,6 +152,7 @@ pub(crate) fn socket_type(domain: i32, kind: i32, protocol: i32) -> Result<(Sock
     let mode = match (kind & !SOCKET_FLAGS) as i32 {
         SOCK_STREAM => SocketKind::Stream,
         SOCK_DGRAM => SocketKind::Datagram,
+        SOCK_SEQPACKET => SocketKind::SeqPacket,
         _ => return Err(EPROTOTYPE),
     };
     Ok((mode, kind & SOCKET_FLAGS))
@@ -249,7 +261,7 @@ fn full_length_flag(flags: i32) -> i32 {
     if flags & MSG_TRUNC != 0 { SOCKET_RECV_FULL_LENGTH } else { 0 }
 }
 
-/// Send one datagram to the named local destination.
+/// Send one packet. The destination selects a datagram peer and is ignored for a sequenced socket.
 #[cfg(target_arch = "dcpu32")]
 pub fn sendto(fd: i32, bytes: &[u8], flags: i32, address: &UnixAddress) -> Result<usize, u32> {
     if bytes.len() > DATAGRAM_MAX {
@@ -258,7 +270,7 @@ pub fn sendto(fd: i32, bytes: &[u8], flags: i32, address: &UnixAddress) -> Resul
     sendmsg_to(fd, &[bytes], &[], flags, address)
 }
 
-/// Receive one datagram and its source pathname if the sender was bound.
+/// Receive one packet and its source pathname if the sender was bound.
 #[cfg(target_arch = "dcpu32")]
 pub fn recvfrom(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, Option<UnixAddress>), u32> {
     unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }
@@ -309,14 +321,15 @@ pub fn shutdown(fd: i32, how: i32) -> Result<(), u32> {
     call([SHUTDOWN, fd as u32, how as u32, 0]).map(|_| ())
 }
 
-/// Send a prefix of the bytes on a connected stream.
+/// Send bytes on a connected socket. Packet sockets send one complete record.
 #[cfg(target_arch = "dcpu32")]
 pub fn send(fd: i32, bytes: &[u8], flags: i32) -> Result<usize, u32> {
-    if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT) != 0 {
+    if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR) != 0 {
         return Err(EOPNOTSUPP);
     }
     let capped = if bytes.len() > IO_BUFFER_MAX { SOCKET_SEND_CAPPED } else { 0 };
-    let operation = SOCKET_SEND | (((flags & MSG_NOSIGNAL | nonblocking_flag(flags) | capped) as u32) << 16);
+    let eor = if flags & MSG_EOR != 0 { SOCKET_SEND_EOR } else { 0 };
+    let operation = SOCKET_SEND | (((flags & MSG_NOSIGNAL | nonblocking_flag(flags) | capped | eor) as u32) << 16);
     if bytes.is_empty() {
         return call([operation, fd as u32, 0, 0]).map(|count| count as usize);
     }

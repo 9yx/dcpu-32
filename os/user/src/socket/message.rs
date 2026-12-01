@@ -6,13 +6,13 @@ use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, PREFIXED
 use super::{
     full_length_flag, nonblocking_flag, receive_deadline, UnixAddress, DATAGRAM_MAX, DATAGRAM_METADATA_MAX,
     DATAGRAM_PREFIX, MSG_CMSG_CLOEXEC,
-    MSG_CMSG_CLOFORK, MSG_CTRUNC, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SCM_MAX_FD,
+    MSG_CMSG_CLOFORK, MSG_CTRUNC, MSG_DONTWAIT, MSG_EOR, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SCM_MAX_FD,
 };
 use crate::{
     client::restart_deferred,
     protocol::{
         SOCKET_RECORD, SOCKET_RECV, SOCKET_RECV_UNTIMED, SOCKET_RECV_UNTIL, SOCKET_RIGHTS_CLOEXEC, SOCKET_RIGHTS_CLOFORK,
-        SOCKET_RECVFROM, SOCKET_RIGHTS_SHIFT, SOCKET_SEND, SOCKET_SENDTO, SOCKET_VECTOR,
+        SOCKET_RECVFROM, SOCKET_RIGHTS_SHIFT, SOCKET_SEND, SOCKET_SENDTO, SOCKET_SEND_EOR, SOCKET_VECTOR,
     },
     transport::call_vector,
     uio::{after_prefix, call_vector_at, with_read_vectors, with_write_vectors, IoVec, IOV_MAX},
@@ -33,7 +33,7 @@ pub fn sendmsg_with_rights(fd: i32, buffers: &[&[u8]], rights: &[i32], flags: i3
     }).ok_or(EMSGSIZE)?
 }
 
-/// Send one datagram with an explicit destination and optional descriptors.
+/// Send one packet with optional descriptors. Sequenced sockets use the connected peer.
 pub fn sendmsg_to(
     fd: i32, buffers: &[&[u8]], rights: &[i32], flags: i32, address: &UnixAddress,
 ) -> Result<usize, u32> {
@@ -63,7 +63,7 @@ pub fn recvmsg_with_rights(
     }).ok_or(EMSGSIZE)?
 }
 
-/// Receive one datagram with its source pathname and optional descriptors.
+/// Receive one packet with its source pathname and optional descriptors.
 pub fn recvmsg_from(
     fd: i32, buffers: &mut [&mut [u8]], rights: &mut [i32], flags: i32,
 ) -> Result<(ReceivedMessage, Option<UnixAddress>), u32> {
@@ -134,13 +134,14 @@ pub(crate) unsafe fn sendmsg_to_raw(
 }
 
 fn send_operation(operation: u32, flags: i32, count: usize) -> Result<u32, u32> {
-    if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT) != 0 {
+    if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR) != 0 {
         return Err(EOPNOTSUPP);
     }
     if count > SCM_MAX_FD {
         return Err(EINVAL);
     }
-    let flags = ((flags & MSG_NOSIGNAL | nonblocking_flag(flags)) as u32) | ((count as u32) << SOCKET_RIGHTS_SHIFT);
+    let eor = if flags & MSG_EOR != 0 { SOCKET_SEND_EOR } else { 0 };
+    let flags = ((flags & MSG_NOSIGNAL | nonblocking_flag(flags) | eor) as u32) | ((count as u32) << SOCKET_RIGHTS_SHIFT);
     Ok(operation | SOCKET_VECTOR | (flags << 16))
 }
 
@@ -159,7 +160,7 @@ fn received_message(words: Message, capacity: usize, prefix: usize) -> Result<(R
     let record = status & SOCKET_RECORD != 0;
     let (bytes, descriptors, flags) = (bytes as usize, descriptors as usize, (status & !SOCKET_RECORD) as i32);
     let max_bytes = if record { DATAGRAM_MAX } else { IO_BUFFER_MAX.saturating_sub(prefix) };
-    if bytes > max_bytes || descriptors > capacity || flags & !(MSG_CTRUNC | MSG_TRUNC) != 0 {
+    if bytes > max_bytes || descriptors > capacity || flags & !(MSG_CTRUNC | MSG_TRUNC | MSG_EOR) != 0 {
         return Err(EIO);
     }
     Ok((ReceivedMessage { bytes, descriptors, flags }, record))

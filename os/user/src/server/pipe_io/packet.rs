@@ -1,9 +1,9 @@
-//! POSIX datagram requests through the same buffer and wait ports as streams.
+//! Packet-oriented socket requests through the same buffer and wait ports as streams.
 use super::{read_reply, rights_fd_flags, PipeIo, PipeRequest, PipeState, ReceiveControl, ENOSYS};
 use crate::{
-    descriptors::{DatagramId, Descriptors, OpenFile, OpenFiles, RightSet},
+    descriptors::{Descriptors, OpenFile, OpenFiles, PacketSocketId, RightSet},
     protocol::*,
-    socket::{DATAGRAM_MAX, DATAGRAM_PREFIX, MSG_CTRUNC, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, SCM_MAX_FD},
+    socket::{SocketKind, DATAGRAM_MAX, DATAGRAM_PREFIX, MSG_CTRUNC, MSG_EOR, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, SCM_MAX_FD},
     EAGAIN, EINVAL, EMSGSIZE, EOPNOTSUPP, EPIPE,
 };
 use dcpu32_os_abi::IO_BUFFER_MAX;
@@ -16,21 +16,22 @@ enum ReceiveOutput {
 }
 
 #[derive(Clone, Copy)]
-pub(in super::super) struct DatagramRead {
-    socket: DatagramId,
+pub(in super::super) struct PacketRead {
+    socket: PacketSocketId,
     capacity: usize,
     output: ReceiveOutput,
     nonblocking: bool,
     peek: bool,
     full_length: bool,
+    sequenced: bool,
 }
 
-impl DatagramRead {
+impl PacketRead {
     pub(super) fn try_receive(
         self, descriptors: &mut Descriptors, files: &mut OpenFiles, scratch: &mut [u8],
         mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
-        let record = match files.peek_datagram(self.socket, self.nonblocking)? {
+        let record = match files.peek_packet(self.socket, self.nonblocking)? {
             Ok(record) => record,
             Err(errno) => return Some([errno, 0, 0, 0]),
         };
@@ -38,7 +39,13 @@ impl DatagramRead {
         let data = record.map_or(&[][..], |packet| packet.bytes);
         let count = self.capacity.min(data.len());
         let result = if self.full_length { data.len() } else { count } as u32;
-        let status = SOCKET_RECORD | if count < data.len() { MSG_TRUNC as u32 } else { 0 };
+        let status = SOCKET_RECORD | if count < data.len() {
+            MSG_TRUNC as u32
+        } else if queued && self.sequenced {
+            MSG_EOR as u32
+        } else {
+            0
+        };
         let reply = match self.output {
             ReceiveOutput::Inline => {
                 let mut bytes = [0; INLINE];
@@ -93,26 +100,26 @@ impl DatagramRead {
             }
         };
         if queued && !self.peek {
-            files.consume_datagram(self.socket);
+            files.consume_packet(self.socket);
         }
         Some(reply)
     }
 }
 
 #[derive(Clone, Copy)]
-pub(in super::super) struct DatagramWrite {
-    sender: DatagramId,
-    target: DatagramId,
+pub(in super::super) struct PacketWrite {
+    sender: PacketSocketId,
+    target: PacketSocketId,
     count: usize,
     nonblocking: bool,
     connected: bool,
 }
 
-impl DatagramWrite {
+impl PacketWrite {
     pub(super) fn try_send(self, files: &mut OpenFiles, scratch: &[u8], rights: Option<&RightSet>) -> Option<Message> {
         let offset = if self.connected { rights.map_or(0, |rights| rights.len() * 4) } else { 0 };
         let payload = &scratch[offset..offset + self.count];
-        Some(match files.send_datagram(self.sender, self.target, payload, self.nonblocking, self.connected, rights)? {
+        Some(match files.send_packet(self.sender, self.target, payload, self.nonblocking, self.connected, rights)? {
             Ok(count) => [0, count as u32, 0, 0],
             Err(EPIPE) => [EPIPE, 0, NO_SIGPIPE, 0],
             Err(errno) => [errno, 0, 0, 0],
@@ -121,8 +128,8 @@ impl DatagramWrite {
 }
 
 impl PipeState {
-    pub(super) fn prepare_datagram(
-        &mut self, request: Message, socket: DatagramId, index: usize, descriptors: &Descriptors, files: &mut OpenFiles,
+    pub(super) fn prepare_packet(
+        &mut self, request: Message, socket: PacketSocketId, index: usize, descriptors: &Descriptors, files: &mut OpenFiles,
         copy_input: impl FnOnce(&mut [u8]) -> Result<(), u32>,
     ) -> PipeRequest {
         let [header, _, lo, hi] = request;
@@ -130,6 +137,7 @@ impl PipeState {
         let flags = ((header & !SOCKET_VECTOR) >> 16) as i32;
         let vector = header & SOCKET_VECTOR != 0;
         let nonblocking = files.is_nonblocking(OpenFile::Socket(index));
+        let sequenced = files.socket(index).kind == SocketKind::SeqPacket;
         let (count, output) = match op {
             READ if flags as usize <= INLINE => (flags as usize, ReceiveOutput::Inline),
             READ_BUFFER if header == op => (hi as usize, ReceiveOutput::Buffer),
@@ -157,18 +165,20 @@ impl PipeState {
                     ReceiveOutput::Buffer
                 };
                 let Some(capacity) = (hi as usize).checked_sub(prefix) else { return error(EINVAL); };
-                return PipeRequest::Io(PipeIo::DatagramRead(DatagramRead {
+                return PipeRequest::Io(PipeIo::PacketRead(PacketRead {
                     socket, capacity, output, nonblocking: nonblocking || flags & SOCKET_DONTWAIT != 0,
-                    peek: flags & MSG_PEEK != 0, full_length: flags & SOCKET_RECV_FULL_LENGTH != 0,
+                    peek: flags & MSG_PEEK != 0, full_length: flags & SOCKET_RECV_FULL_LENGTH != 0, sequenced,
                 }));
             }
             WRITE if flags as usize <= INLINE => {
                 let bytes = [lo.to_le_bytes(), hi.to_le_bytes()];
                 self.write.bytes[..INLINE].copy_from_slice(bytes.as_flattened());
-                return self.datagram_write(socket, files.datagram_peer(index), flags as usize, nonblocking, true);
+                return self.packet_write(socket, files.packet_peer(index), flags as usize, nonblocking, true);
             }
             WRITE_FILE_BUFFER | WRITE_VECTOR | SOCKET_SEND => {
-                if op == SOCKET_SEND && flags & !(MSG_NOSIGNAL | SOCKET_DONTWAIT | SOCKET_SEND_CAPPED | SOCKET_RIGHTS_MASK) != 0 {
+                let allowed = MSG_NOSIGNAL | SOCKET_DONTWAIT | SOCKET_SEND_CAPPED | SOCKET_RIGHTS_MASK
+                    | if sequenced { SOCKET_SEND_EOR } else { 0 };
+                if op == SOCKET_SEND && flags & !allowed != 0 {
                     return error(EOPNOTSUPP);
                 }
                 let offered = if op == SOCKET_SEND { ((flags & SOCKET_RIGHTS_MASK) >> SOCKET_RIGHTS_SHIFT) as usize } else { 0 };
@@ -191,7 +201,7 @@ impl PipeState {
                         Err(errno) => return error(errno),
                     }
                 }
-                return self.datagram_write(socket, files.datagram_peer(index), count,
+                return self.packet_write(socket, files.packet_peer(index), count,
                     nonblocking || flags & SOCKET_DONTWAIT != 0, true);
             }
             _ => return PipeRequest::Other,
@@ -199,32 +209,34 @@ impl PipeState {
         if count == 0 {
             return PipeRequest::Reply([0; 4]);
         }
-        PipeRequest::Io(PipeIo::DatagramRead(DatagramRead {
-            socket, capacity: count, output, nonblocking, peek: false, full_length: false,
+        PipeRequest::Io(PipeIo::PacketRead(PacketRead {
+            socket, capacity: count, output, nonblocking, peek: false, full_length: false, sequenced,
         }))
     }
 
     pub(in super::super) fn prepare_sendto(
-        &mut self, sender: DatagramId, target: DatagramId, size: usize, nonblocking: bool, rights: Option<RightSet>,
+        &mut self, sender: PacketSocketId, target: PacketSocketId, size: usize, nonblocking: bool, connected: bool,
+        rights: Option<RightSet>,
         copy_input: impl FnOnce(&mut [u8]) -> Result<(), u32>,
     ) -> PipeRequest {
         if size > DATAGRAM_MAX {
             return error(EMSGSIZE);
         }
         if size != 0 {
-            if let Err(errno) = copy_input(&mut self.write.bytes[..size]) {
+            let offset = if connected { rights.as_ref().map_or(0, |rights| rights.len() * 4) } else { 0 };
+            if let Err(errno) = copy_input(&mut self.write.bytes[offset..offset + size]) {
                 return error(errno);
             }
         }
         self.rights = rights;
-        self.datagram_write(sender, Ok(target), size, nonblocking, false)
+        self.packet_write(sender, Ok(target), size, nonblocking, connected)
     }
 
-    fn datagram_write(
-        &self, sender: DatagramId, target: Result<DatagramId, u32>, count: usize, nonblocking: bool, connected: bool,
+    fn packet_write(
+        &self, sender: PacketSocketId, target: Result<PacketSocketId, u32>, count: usize, nonblocking: bool, connected: bool,
     ) -> PipeRequest {
         match target {
-            Ok(target) => PipeRequest::Io(PipeIo::DatagramWrite(DatagramWrite { sender, target, count, nonblocking, connected })),
+            Ok(target) => PipeRequest::Io(PipeIo::PacketWrite(PacketWrite { sender, target, count, nonblocking, connected })),
             Err(errno) => error(errno),
         }
     }
@@ -297,7 +309,7 @@ mod tests {
         }), Some([0, DATAGRAM_MAX as u32, (SCM_MAX_FD - writer as usize) as u32, SOCKET_RECORD | MSG_CTRUNC as u32]));
         assert_eq!(copies, 2);
         assert!(descriptors.get(writer).is_ok());
-        let receiver = files.datagram_id(descriptors.socket_index(receiver).unwrap()).unwrap();
-        assert!(matches!(files.peek_datagram(receiver, true), Some(Err(EAGAIN))));
+        let receiver = files.packet_id(descriptors.socket_index(receiver).unwrap()).unwrap();
+        assert!(matches!(files.peek_packet(receiver, true), Some(Err(EAGAIN))));
     }
 }
