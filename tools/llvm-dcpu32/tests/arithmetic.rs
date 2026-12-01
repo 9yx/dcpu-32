@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+mod soft_float;
+
 #[cfg(not(all(target_arch = "dcpu32", target_os = "none", target_pointer_width = "32",
               target_endian = "little", target_has_atomic = "32")))]
 compile_error!("this guest requires the native DCPU32 Rust target");

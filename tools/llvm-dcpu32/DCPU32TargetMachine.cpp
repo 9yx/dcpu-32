@@ -28,7 +28,8 @@ void DCPU32Subtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
                     impl___mulodi4,     impl___muloti4,
                     impl_fmaximum_numf, impl_fmaximum_num,
                     impl_fminimum_numf, impl_fminimum_num,
-                    impl_fmaf,          impl_fma,
+                    impl_fmaf,          impl_fma,          impl_fmodf,
+                    impl_fmod,
                     impl___addsf3,      impl___adddf3,      impl___subsf3,
                     impl___subdf3,      impl___mulsf3,
                     impl___muldf3,      impl___divsf3,      impl___divdf3,
@@ -40,9 +41,12 @@ void DCPU32Subtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
                     impl___truncdfsf2,  impl___floatsisf,   impl___floatsidf,
                     impl___floatdisf,   impl___floatdidf,   impl___floatunsisf,
                     impl___floatunsidf, impl___floatundisf, impl___floatundidf,
+                    impl___floattisf,   impl___floattidf,   impl___floatuntisf,
+                    impl___floatuntidf,
                     impl___fixsfsi,     impl___fixdfsi,     impl___fixsfdi,
                     impl___fixdfdi,     impl___fixunssfsi,  impl___fixunsdfsi,
-                    impl___fixunssfdi,  impl___fixunsdfdi})
+                    impl___fixunssfdi,  impl___fixunsdfdi,  impl___fixsfti,
+                    impl___fixdfti,     impl___fixunssfti,  impl___fixunsdfti})
     Info.setLibcallImpl(RuntimeLibcallsInfo::getLibcallFromImpl(Impl), Impl);
 }
 

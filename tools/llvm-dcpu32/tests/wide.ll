@@ -21,6 +21,8 @@ define i64 @checked_product(i64 %a, i64 %b, ptr %overflow) {
 @above_one_f64 = global double 0x3ff0000002000000, align 8
 @above_one_f32 = global float 0x3ff0008000000000, align 4
 @negative_zero = global double -0.0, align 8
+@wide_cast_input = global double 0x4630000000000000, align 8
+@remainder_input = global double -7.5, align 8
 declare double @llvm.fma.f64(double, double, double)
 declare float @llvm.fma.f32(float, float, float)
 declare double @llvm.minimumnum.f64(double, double)
@@ -55,7 +57,18 @@ define void @_start() {
   %max_ok = icmp eq i64 %max_bits, 0
   %extrema = and i1 %min_ok, %max_ok
   %integers_and_fma = and i1 %all, %fused
-  %passed = and i1 %integers_and_fma, %extrema
+  %previous_ok = and i1 %integers_and_fma, %extrema
+  %as_double = uitofp i128 %n to double
+  %to_double_ok = fcmp oeq double %as_double, 0x47f0000000000000
+  %source = load volatile double, ptr @wide_cast_input, align 8
+  %as_integer = fptoui double %source to i128
+  %to_integer_ok = icmp eq i128 %as_integer, 1267650600228229401496703205376
+  %casts_ok = and i1 %to_double_ok, %to_integer_ok
+  %dividend = load volatile double, ptr @remainder_input, align 8
+  %remainder = frem double %dividend, 2.0
+  %remainder_ok = fcmp oeq double %remainder, -1.5
+  %soft_ok = and i1 %casts_ok, %remainder_ok
+  %passed = and i1 %previous_ok, %soft_ok
   %c = select i1 %passed, i32 87, i32 78
   call {i32, i32} asm sideeffect "SYS", "={EX},={B},0,1,~{A},~{C},~{X},~{Y},~{memory}"(i32 1, i32 %c)
   call {i32, i32} asm sideeffect "SYS", "={EX},={B},0,1,~{A},~{C},~{X},~{Y},~{memory}"(i32 0, i32 0)

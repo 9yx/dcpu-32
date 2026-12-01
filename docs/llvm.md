@@ -34,6 +34,8 @@ target/release/dcpu32-rust link app.elf input.o support.o
 
 Ассемблерный `memcpy` переносит блоки по четыре 32-битных слова, когда оба указателя выровнены или могут выровняться после одного и того же префикса. При разном выравнивании он копирует по четыре байта за итерацию. `memmove` использует этот путь для копирования вперёд. Линкер выбирает реализации из приложения и `compiler_builtins` раньше запасных реализаций из runtime. [Код runtime](../tools/llvm-dcpu32/runtime.s)
 
+Гостевой sysroot Rust предоставляет преобразования между `i128`, `u128` и `f32`, `f64`, а также остаток `%` для обоих форматов. Модуль LLVM выбирает функции `compiler_builtins`. При отдельной линковке LLVM IR передайте архив `libcompiler_builtins-*.rlib` из каталога, который возвращает `rustc --target dcpu32-unknown-none-elf --print target-libdir`, и объект из `runtime.s`. Штатная сборка через Cargo подключает их автоматически. Преобразования через Rust `as` проверяются на округление к ближайшему чётному и насыщение на границах целого диапазона. Проверка остатка включает субнормальные значения и знак нуля. [Тест Rust](../tools/llvm-dcpu32/tests/soft_float.rs) · [Связка LLVM IR](../tools/llvm-dcpu32/tests/check.sh) · [Правила Rust as](https://doc.rust-lang.org/reference/expressions/operator-expr.html#numeric-cast)
+
 ## Перемещаемые объекты
 
 Формат входа статического линкера — ELFCLASS32, little-endian, System V, `ET_REL = 1`, `EM_NONE = 0`, `e_flags = 0x44430101`. Для адресов используются записи `SHT_RELA` с явным знаковым слагаемым. Пусть S — адрес символа, A — слагаемое, P — адрес исправляемого слова.

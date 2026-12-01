@@ -14,11 +14,13 @@ trap 'rm -rf "$tmp"' EXIT
 printf Y > "$tmp/expected"
 printf W > "$tmp/expected-wide"
 target_lib=$("$rustc" --target dcpu32-unknown-none-elf --print target-libdir)
+LD_PRELOAD="$plugin" "$(dirname -- "$llc")/llvm-mc" -arch=dcpu32 -triple=dcpu32-unknown-none-elf \
+    -filetype=obj "$here/../runtime.s" -o "$tmp/runtime.o"
 for opt in 0 2; do
     "$llc" -load "$plugin" -march=dcpu32 -mtriple=dcpu32-unknown-none-elf \
         -mcpu=generic -O"$opt" -verify-machineinstrs -filetype=obj "$here/wide.ll" -o "$tmp/wide.o"
     "$tools/dcpu32-ld" --gc-sections -o "$tmp/wide.elf" "$tmp/wide.o" \
-        "$target_lib"/libcompiler_builtins-*.rlib
+        "$target_lib"/libcompiler_builtins-*.rlib "$tmp/runtime.o"
     "$tools/dcpu32" run "$tmp/handler.bin" 200000 --user "$tmp/wide.elf" \
         >"$tmp/stdout" 2>"$tmp/status"
     cmp "$tmp/expected-wide" "$tmp/stdout"
@@ -36,10 +38,8 @@ for opt in 0 2; do
         grep -Eq 'Halted .*cause=0x1 ' "$tmp/status"
     done
 done
-LD_PRELOAD="$plugin" "$(dirname -- "$llc")/llvm-mc" -arch=dcpu32 -triple=dcpu32-unknown-none-elf \
-    -filetype=obj "$here/../runtime.s" -o "$tmp/memory-runtime.o"
 "$rustc" --target dcpu32-unknown-none-elf --edition 2021 -C opt-level=2 \
-    -C panic=abort -C link-arg="$tmp/memory-runtime.o" "$here/memory.rs" -o "$tmp/memory.elf"
+    -C panic=abort -C link-arg="$tmp/runtime.o" "$here/memory.rs" -o "$tmp/memory.elf"
 printf M > "$tmp/expected-memory"
 "$tools/dcpu32" run "$tmp/handler.bin" 30000000 --user "$tmp/memory.elf" \
     >"$tmp/stdout" 2>"$tmp/status"
@@ -51,4 +51,4 @@ printf 'hello: RUST\n' > "$tmp/expected"
     > "$tmp/stdout" 2>"$tmp/status"
 cmp "$tmp/expected" "$tmp/stdout"
 grep -Eq 'Halted .*cause=0x1 ' "$tmp/status"
-echo "LLVM IR, Rust objects and native memory operations passed. The SDK application printed hello: RUST."
+echo "LLVM IR, Rust objects, soft-float conversions, remainder and native memory operations passed. The SDK application printed hello: RUST."

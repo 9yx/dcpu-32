@@ -4,6 +4,7 @@ target triple = "unknown-unknown-elf"
 @half = global i16 0, align 2
 declare i32 @rust_mix(i32, i32, i32, i32, i32, i32)
 declare i32 @rust_predicates(i32, i32)
+declare i32 @rust_soft_float()
 
 define i32 @memory(i32 %value) noinline {
   %lo = trunc i32 %value to i8
@@ -38,7 +39,8 @@ define void @_start() {
   %pqs = and i1 %p_ok, %q_ok
   %mm = and i1 %mix_ok, %mem_ok
   %ok = and i1 %pqs, %mm
-  %byte = select i1 %ok, i32 89, i32 78
+  %soft = call i32 @rust_soft_float()
+  %byte = select i1 %ok, i32 %soft, i32 78
   ; Development supervisor, service 1 writes B, service 0 halts.
   call {i32, i32} asm sideeffect "SYS", "={EX},={B},0,1,~{A},~{C},~{X},~{Y},~{memory}"(i32 1, i32 %byte)
   call {i32, i32} asm sideeffect "SYS", "={EX},={B},0,1,~{A},~{C},~{X},~{Y},~{memory}"(i32 0, i32 0)
