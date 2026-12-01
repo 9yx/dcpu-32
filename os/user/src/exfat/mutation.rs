@@ -2537,9 +2537,6 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         parent: Option<Stream>,
         entry: &mut Entry,
     ) -> Result<(), u32> {
-        let Some(parent) = parent else {
-            return Ok(());
-        };
         let texfat = self.geometry().fat_count == 2;
         if (texfat && !self.texfat_writable()) || (!texfat && self.read_only()) {
             return Ok(());
@@ -2547,33 +2544,41 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         let Some(now) = self.now()? else {
             return Ok(());
         };
-        let [access, modified, created] = entry.times();
-        // Use relatime to keep sequential reads from rewriting directory sectors.
-        if now.tv_sec > access.tv_sec
-            && (access.tv_sec <= modified.tv_sec
-                || access.tv_sec <= created.tv_sec
-                || now.tv_sec - access.tv_sec >= 86_400)
-        {
-            let times = [TimeUpdate::Explicit(now), TimeUpdate::Omit];
-            if texfat {
-                let mut updated = *entry;
-                self.apply_times(&mut updated, times)?;
-                if updated != *entry {
-                    if !self.texfat_entry_writable(parent, *entry) {
-                        return self
-                            .update_texfat_entry_sector(parent, entry, updated)?;
-                    }
-                    let size = u64::from(self.cluster_size());
-                    let clusters = (entry.next_offset.div_ceil(size) - entry.offset / size) as u32;
-                    // Avoid staging the allocation pair for an optional update
-                    // when the directory copies cannot fit.
-                    if self.find_free(2, clusters)?.is_some() {
-                        self.rewrite_texfat_entry(Some(parent), entry, updated, None)?;
-                    }
-                }
-            } else {
-                self.set_attributes(Some(parent), entry, None, times, false)?;
+        if entry.is_directory() || entry.is_symlink() {
+            let [access, modified, created] = entry.times();
+            let due = now.tv_sec > access.tv_sec
+                && (access.tv_sec <= modified.tv_sec
+                    || access.tv_sec <= created.tv_sec
+                    || now.tv_sec - access.tv_sec >= 86_400);
+            if parent.is_none() || !due {
+                return Ok(());
             }
+        }
+
+        let times = [TimeUpdate::Explicit(now), TimeUpdate::Omit];
+        let Some(parent) = parent else {
+            // An unlinked file still has metadata on its live fid.
+            return self.apply_times(entry, times);
+        };
+        if !texfat {
+            return self.set_attributes(Some(parent), entry, None, times, false);
+        }
+
+        let mut updated = *entry;
+        self.apply_times(&mut updated, times)?;
+        // Encoding rounds to the exFAT access-time tick. Skip identical entries.
+        if updated == *entry {
+            return Ok(());
+        }
+        if !self.texfat_entry_writable(parent, *entry) {
+            return self.update_texfat_entry_sector(parent, entry, updated)?;
+        }
+        let size = u64::from(self.cluster_size());
+        let clusters = (entry.next_offset.div_ceil(size) - entry.offset / size) as u32;
+        // Avoid staging the allocation pair for an optional update
+        // when the directory copies cannot fit.
+        if self.find_free(2, clusters)?.is_some() {
+            self.rewrite_texfat_entry(Some(parent), entry, updated, None)?;
         }
         Ok(())
     }

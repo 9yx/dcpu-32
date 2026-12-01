@@ -697,7 +697,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
                 Err(error) => return Err(error),
             }
         };
-        if count != 0 {
+        if !output.is_empty() {
             self.record_access(node);
         }
         Ok(count)

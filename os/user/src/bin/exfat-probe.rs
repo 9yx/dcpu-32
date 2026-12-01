@@ -46,6 +46,11 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
                 write(1, b"exFAT FIFO ok\n").unwrap();
                 exit(0);
             }
+            Some(b"--read-times" | b"--read-times-reopen") => {
+                check_read_times(args.get(1) == Some(b"--read-times".as_slice()));
+                write(1, b"exFAT read timestamps ok\n").unwrap();
+                exit(0);
+            }
             Some(b"--map-verify") => {
                 let reader = open(mapped_durable_path(), O_RDONLY).unwrap();
                 check_mapped_contents(reader, MappedSync::from_arg(args.get(2)).data_only());
@@ -497,6 +502,90 @@ fn check_fifo(create: bool) {
     close(dir).unwrap();
 }
 
+fn check_read_times(create: bool) {
+    use dcpu32_user::{
+        fstatat, preadv, readv, unlinkat,
+        time::{clock_settime, CLOCK_REALTIME},
+    };
+
+    let path: &[u8] = if stat(b"/storage/data/hello").is_ok() { b"/storage/data" } else { b"/" };
+    let dir = open(path, O_RDONLY | O_DIRECTORY).unwrap();
+    let name = b"read-times";
+    let now = 1_700_000_000i64;
+    let at = |seconds| Timespec::new(now + seconds, 0);
+    let set_clock = |seconds| clock_settime(CLOCK_REALTIME, at(seconds)).unwrap();
+
+    if !create {
+        let file = openat(dir, name, O_RDONLY, 0).unwrap();
+        let before = fstat(file).unwrap();
+        assert_eq!(before.st_atim, at(20));
+        set_clock(40);
+        assert_eq!(pread(file, &mut [0], 1), Ok(0));
+        assert_eq!(pread(file, &mut [0], 0), Ok(1));
+        assert_eq!(fstat(file).unwrap(), before);
+        close(file).unwrap();
+        close(dir).unwrap();
+        return;
+    }
+
+    set_clock(0);
+    let file = openat(dir, name, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    futimens(file, Some([Timespec::new(1_600_000_000, 0); 2])).unwrap();
+    let before = fstat(file).unwrap();
+    assert_eq!(read(file, &mut []), Ok(0));
+    assert_eq!(fstat(file).unwrap(), before);
+
+    let assert_times = |seconds| {
+        let info = fstat(file).unwrap();
+        assert_eq!(info.st_atim, at(seconds));
+        assert_eq!(info.st_mtim, before.st_mtim);
+        assert_eq!(info.st_ctim, before.st_ctim);
+    };
+    assert_eq!(read(file, &mut [0; 32]), Ok(0));
+    assert_times(0);
+    set_clock(1);
+    assert_eq!(pread(file, &mut [0], 100), Ok(0));
+    assert_times(0);
+
+    set_clock(4);
+    assert_eq!(pread(file, &mut [0], 100), Ok(0));
+    assert_times(4);
+    set_clock(8);
+    assert_eq!(readv(file, &mut [&mut [0], &mut [0]]), Ok(0));
+    assert_times(8);
+    set_clock(12);
+    assert_eq!(preadv(file, &mut [&mut [0], &mut [0]], 2), Ok(0));
+    assert_times(12);
+
+    assert_eq!(write(file, b"x"), Ok(1));
+    let written = fstat(file).unwrap();
+    set_clock(16);
+    assert_eq!(lseek(file, 1, SEEK_SET), Ok(1));
+    assert_eq!(read(file, &mut [0]), Ok(0));
+    assert_eq!(fstat(file).unwrap().st_atim, at(16));
+    set_clock(20);
+    assert_eq!(pread(file, &mut [0], 0), Ok(1));
+    let after = fstatat(dir, name, 0).unwrap();
+    assert_eq!(after.st_atim, at(20));
+    assert_eq!(after.st_mtim, written.st_mtim);
+    assert_eq!(after.st_ctim, written.st_ctim);
+    close(file).unwrap();
+
+    let detached = b"read-times-detached";
+    let file = openat(dir, detached, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    unlinkat(dir, detached, 0).unwrap();
+    let before = fstat(file).unwrap();
+    assert_eq!(before.st_nlink, 0);
+    set_clock(24);
+    assert_eq!(read(file, &mut [0]), Ok(0));
+    let after = fstat(file).unwrap();
+    assert_eq!(after.st_atim, at(24));
+    assert_eq!(after.st_mtim, before.st_mtim);
+    assert_eq!(after.st_ctim, before.st_ctim);
+    close(file).unwrap();
+    close(dir).unwrap();
+}
+
 const MAPPED_PAGE: usize = dcpu32_user::vm::PAGE_SIZE as usize;
 const MAPPED_SIZE: usize = MAPPED_PAGE + 3;
 
@@ -781,13 +870,9 @@ fn check_texfat_metadata(uid: u32) -> i32 {
         let after = fstat(file).unwrap();
         assert_eq!(after.st_mtim, before.st_mtim);
         assert_eq!(after.st_ctim, before.st_ctim);
-        if expected.is_empty() {
+        assert!(after.st_atim.tv_sec >= 1_700_000_000);
+        if uid != 0 {
             assert_eq!(after.st_atim, before.st_atim);
-        } else {
-            assert!(after.st_atim.tv_sec >= 1_700_000_000);
-            if uid != 0 {
-                assert_eq!(after.st_atim, before.st_atim);
-            }
         }
         close(file).unwrap();
     }

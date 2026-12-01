@@ -638,6 +638,17 @@ with TemporaryDirectory() as directory:
             disk.write_bytes(mapped_volume)
             check_mapped_writeback(prefix, profile, option)
             run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
+        disk = directory / "read-times.img"
+        disk.write_bytes(regular_disk.read_bytes())
+        for option, mode in [(b" --read-times", "--disk"), (b" --read-times-reopen", "--disk-ro")]:
+            command = prefix + b"/bin/exfat-probe" + option
+            before = disk.read_bytes() if mode == "--disk-ro" else None
+            result = boot(command + b"\nexit $?\n", mode, profile)
+            assert result.stdout == (b"$ " + command + b"\nexFAT read timestamps ok\n"
+                                     b"$ exit $?\nconsole: stopped\n"), result
+            if before is not None:
+                assert disk.read_bytes() == before
+        run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
         disk = directory / "persistent-fifo.img"
         disk.write_bytes(regular_disk.read_bytes())
         for option, mode in [(b" --fifo-create", "--disk"), (b" --fifo-reopen", "--disk-ro")]:
