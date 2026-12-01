@@ -860,20 +860,44 @@ def check_case(case, rust, lean, directory):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--rust", type=Path, default=ROOT/"target/release/dcpu32")
-    cli.add_argument("--lean", type=Path, default=ROOT/"verification/.lake/build/bin/trace")
+    cli.add_argument("--rust", type=Path, help="override the Rust CLI binary")
+    cli.add_argument("--lean", type=Path, help="override the Lean trace binary")
+    cli.add_argument("--build", action="store_true", help="build the standard Rust and Lean binaries first")
+    cli.add_argument("--case", action="append", default=[], metavar="NAME",
+                     help="run a named scenario (repeatable, defaults to all)")
     args = cli.parse_args()
-    total = count = 0
+    if args.build and (args.rust is not None or args.lean is not None):
+        cli.error("--build uses the standard binaries and cannot be combined with --rust or --lean")
+
+    cases = list(suite())
+    names = {case.name for case in cases}
+    unknown = set(args.case) - names
+    if unknown:
+        cli.error("unknown scenario: " + ", ".join(sorted(unknown)))
+    if args.case:
+        selected = set(args.case)
+        cases = [case for case in cases if case.name in selected]
+
+    if args.build:
+        try:
+            subprocess.run(["cargo", "build", "--release", "--locked", "--bin", "dcpu32"],
+                           cwd=ROOT, check=True)
+            subprocess.run(["lake", "build"], cwd=ROOT/"verification", check=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            sys.exit(f"prepare conformance binaries: {e}")
+
+    rust = (args.rust or ROOT/"target/release/dcpu32").resolve()
+    lean = (args.lean or ROOT/"verification/.lake/build/bin/trace").resolve()
+    total = 0
     with tempfile.TemporaryDirectory(prefix="dcpu32-traces-") as tmp:
-        for case in suite():
+        for case in cases:
             try:
-                steps = check_case(case, args.rust.resolve(), args.lean.resolve(), Path(tmp))
+                steps = check_case(case, rust, lean, Path(tmp))
             except (OSError, ValueError, subprocess.SubprocessError) as e:
                 sys.exit(f"{case.name}: {e}")
             print(f"{case.name}: {steps} steps")
-            count += 1
             total += steps
-    print(f"{count} images, {total} architectural steps matched Lean in both Rust modes")
+    print(f"{len(cases)} images, {total} architectural steps matched Lean in both Rust modes")
 
 
 if __name__ == "__main__":
