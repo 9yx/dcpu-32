@@ -558,7 +558,7 @@ impl Terminal {
                 };
                 self.reply(&position, out);
             }
-            (0, [b'"', 0], b'v') => {
+            (0, [b'"', 0], b'v') if self.conformance == 64 && c.params() == [0] => {
                 let s = &self.screen;
                 let (rows, cols, top, page) = (
                     s.display_rows(),
@@ -603,8 +603,8 @@ impl Terminal {
                 self.status.editor.autowrap = on;
             }
             (b'?', 25) => self.screen.cursor_visible = on,
-            (b'?', 61) => self.screen.set_vertical_coupled(on),
-            (b'?', 64) => self.screen.set_page_coupled(on),
+            (b'?', 61) if self.conformance == 64 => self.screen.set_vertical_coupled(on),
+            (b'?', 64) if self.conformance == 64 => self.screen.set_page_coupled(on),
             (b'?', 66) => self.application_keypad = on,
             (b'?', 67) => self.backarrow_bs = on,
             (b'?', 69) => self.screen.set_lr_mode(on),
@@ -626,8 +626,8 @@ impl Terminal {
             (b'?', 6) => self.screen.origin_mode,
             (b'?', 7) => self.screen.autowrap,
             (b'?', 25) => self.screen.cursor_visible,
-            (b'?', 61) => self.screen.vertical_coupled,
-            (b'?', 64) => self.screen.page_coupled,
+            (b'?', 61) if self.conformance == 64 => self.screen.vertical_coupled,
+            (b'?', 64) if self.conformance == 64 => self.screen.page_coupled,
             (b'?', 66) => self.application_keypad,
             (b'?', 67) => self.backarrow_bs,
             (b'?', 69) => self.screen.lr_mode,
@@ -1087,6 +1087,20 @@ mod tests {
         assert_eq!(t.screen.cell(1, 0).unwrap().ch, 'X');
         t.feed(b"\x1b[ P\x1b[?3h\x1b[2 P");
         assert_eq!(t.screen.cell(1, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn vt100_window_tracks_the_cursor_and_ignores_extent_requests() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[61\"p\x1b[?61;64l\x1b[2 P");
+        assert_eq!(t.screen.displayed_page(), 2);
+        t.feed(b"\x1b[72t\x1b[72;1H");
+        assert!(t.screen.cursor_is_visible());
+        assert!(t.feed(b"\x1b[\"v").is_empty());
+
+        t.feed(b"\x1b[64;1\"p\x1b[?61;64l\x1b[2 P");
+        assert_eq!(t.screen.active_page(), 2);
+        assert_eq!(t.feed(b"\x1b[\"v"), b"\x1b[24;80;1;1;1;\"w");
     }
 
     #[test]
