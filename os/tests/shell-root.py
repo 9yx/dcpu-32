@@ -11,7 +11,7 @@ emulator, volume, direct, ninep = sys.argv[1:]
 with tarfile.open(volume) as archive:
     for path, mode in (
         ("etc/passwd", 0o644), ("etc/group", 0o644), ("root", 0o700),
-        ("bin/uname", 0o755), ("bin/head", 0o755),
+        ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/basename", 0o755),
     ):
         entry = archive.getmember(path)
         assert (entry.uid, entry.gid, entry.mode) == (0, 0, mode), entry
@@ -20,6 +20,16 @@ with tarfile.open(volume) as archive:
 kernel_manifest = Path(__file__).resolve().parents[1] / "kernel" / "Cargo.toml"
 version = re.search(rb'^version = "([^"]+)"$', kernel_manifest.read_bytes(), re.MULTILINE)[1]
 release = b".".join(version.split(b".")[:2])
+basename_cases = (
+    (b"/src/main.rs/// .rs", b"main"),
+    (b"src/main main", b"main"),
+    (b"//// /", b"/"),
+    (b"-- -file", b"-file"),
+    (b"/src/main.rs .c", b"main.rs"),
+    (b"a b c", b"basename: usage: basename string [suffix]"),
+    (b"", b"basename: usage: basename string [suffix]"),
+    (b"''", b""),
+)
 commands = (b"head -c4 /etc/passwd\n"
             b"id\nid -Gn root\ncd\npwd\ncd ~root\npwd\nuname\nuname -a\nuname -vms\n"
             b"uname --\nuname -ax\nprintf '%s\\n' \"$?\"\nuname value\nprintf '%s\\n' \"$?\"\nexit\n")
@@ -31,13 +41,19 @@ expected = (b"$ head -c4 /etc/passwd\nroot"
             b"$ uname -ax\nuname: usage: uname [-amnrsv]\n$ printf '%s\\n' \"$?\"\n2\n"
             b"$ uname value\nuname: usage: uname [-amnrsv]\n$ printf '%s\\n' \"$?\"\n2\n"
             b"$ exit\nconsole: stopped\n")
+session = [(b"basename " + args + b"\n", output) for args, output in basename_cases]
+basename_input = b"".join(command for command, _ in session) + b"exit\n"
+basename_output = b"".join(b"$ " + command + output + b"\n" for command, output in session)
+basename_output += b"$ exit\nconsole: stopped\n"
+
 with tempfile.TemporaryDirectory() as directory:
     events = Path(directory) / "uart.events"
-    events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-    for image in (direct, ninep):
-        run = subprocess.run(
-            [emulator, "run", image, "60000000", "--ram-mib", "16", "--events", events,
-             "--disk-ro", volume], capture_output=True, timeout=20,
-        )
-        assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == expected, run
-print("Default shell archive runs head and uname and resolves root user, group and home in both profiles")
+    for script, transcript in ((commands, expected), (basename_input, basename_output)):
+        events.write_text("".join(f"0 rx {byte}\n" for byte in script))
+        for image in (direct, ninep):
+            run = subprocess.run(
+                [emulator, "run", image, "60000000", "--ram-mib", "16", "--events", events,
+                 "--disk-ro", volume], capture_output=True, timeout=20,
+            )
+            assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == transcript, run
+print("Default shell archive runs basename, head and uname and resolves root user, group and home in both profiles")

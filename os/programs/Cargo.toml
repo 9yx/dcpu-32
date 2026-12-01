@@ -26,6 +26,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "basename"
+test = false
+bench = false
+
+[[bin]]
 name = "head"
 test = false
 bench = false
