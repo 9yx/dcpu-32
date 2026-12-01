@@ -241,6 +241,36 @@ def suite():
         events=tuple((0, "rx", byte) for byte in range(256)) + ((0, "rx", 77),),
         witnesses=tuple({"tag": 2, "pa": 0xffff2000, "value": byte}
                         for byte in [*range(256), MASK]))
+    yield Case("irq-ack-with-three-pending-sources", """
+        LI A,0xffff0000
+        LI B,0xffff1000
+        LI C,0xffff2000
+        LI X,0xffff3000
+        LI I,1
+        STW I,[B+16]
+        STW I,[C+12]
+        STW I,[X+20]
+        LI J,3
+        STW J,[X+8]
+        LDW R8,[A+8]
+        LDW R9,[A+16]
+        LI J,6
+        STW J,[A+12]
+        LDW R10,[A+16]
+        STW I,[A+20]
+        LDW EX,[A+8]
+        LI J,4
+        STW J,[A+20]
+        LDW Y,[A+16]
+        LI J,2
+        STW J,[A+20]
+        LDW Z,[A+16]
+        LDW I,[C]
+        LDW J,[A+16]
+        HALT
+    """, {"phase": 2, "R8": 7, "R9": 0, "R10": 6, "EX": 6,
+          "Y": 2, "Z": 2, "I": 91, "J": 0, "ip": 0},
+        events=((0, "rx", 91),), sectors=1)
     yield Case("timer-wrap", """
         LI A,0xffff1000
         LI B,0xffff0000

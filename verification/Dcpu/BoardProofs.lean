@@ -1,6 +1,35 @@
 import Dcpu.Board
+import Std.Tactic.BVDecide
 
 namespace Dcpu
+
+/-- Each modeled source contributes only its own bit to the masked request. -/
+theorem irq_pending_by_source (b : Board) :
+    b.ip &&& 1 = flag b.timerPending &&& b.mask ∧
+    b.ip &&& 2 = (2 * flag (b.uartIE && (!b.rx.isEmpty || b.overrun))) &&& b.mask ∧
+    b.ip &&& 4 = (4 * flag (b.diskIE && b.done)) &&& b.mask := by
+  unfold Board.ip Board.raw
+  generalize (b.uartIE && (!b.rx.isEmpty || b.overrun)) = uart
+  generalize (b.diskIE && b.done) = disk
+  generalize b.timerPending = timer
+  generalize b.mask = mask
+  unfold flag
+  bv_decide
+
+/-- Writing the interrupt mask changes delivery while preserving all device state. -/
+theorem irq_write_mask (b : Board) (mask : Word) (valid : mask ≤ 7) :
+    b.writePort 0xffff000c mask = some { b with mask := mask } := by
+  simp [Board.writePort, guard, valid]
+
+/-- An ACK may clear any combination of latched requests, regardless of the mask.
+    UART receive bytes and the disk result remain available. -/
+theorem irq_ack_selected (b : Board) (ack : Word) (valid : ack ≤ 7) :
+    b.writePort 0xffff0014 ack =
+      some { b with
+        timerPending := b.timerPending && (ack &&& 1 == 0)
+        overrun := b.overrun && (ack &&& 2 == 0)
+        done := b.done && (ack &&& 4 == 0) } := by
+  simp [Board.writePort, guard, valid]
 
 /-- Reception appends a byte below capacity and preserves the whole FIFO on overflow. -/
 theorem uart_receive (b : Board) (byte : UInt8) :
