@@ -186,6 +186,7 @@ size_t confstr(int name, char *buffer, size_t length);
 #define _PC_SYMLINK_MAX 12
 #define _PC_FILESIZEBITS 13
 #define _PC_TIMESTAMP_RESOLUTION 14
+#define _PC_SYNC_IO 15
 long pathconf(const char *path, int name);
 long fpathconf(int fd, int name);
 

@@ -16,11 +16,12 @@ pub const PC_LINK_MAX: i32 = 11;
 pub const PC_SYMLINK_MAX: i32 = 12;
 pub const PC_FILESIZEBITS: i32 = 13;
 pub const PC_TIMESTAMP_RESOLUTION: i32 = 14;
+pub const PC_SYNC_IO: i32 = 15;
 
 pub(crate) const PATH_CONF_UNAVAILABLE: u32 = u32::MAX;
 
 pub(crate) fn validate_path_variable(name: i32) -> Result<(), u32> {
-    if (PC_NAME_MAX..=PC_TIMESTAMP_RESOLUTION).contains(&name) { Ok(()) } else { Err(EINVAL) }
+    if (PC_NAME_MAX..=PC_SYNC_IO).contains(&name) { Ok(()) } else { Err(EINVAL) }
 }
 
 #[derive(Clone, Copy)]
@@ -61,7 +62,7 @@ pub(crate) fn path_value(
         (PC_VDISABLE, Terminal) => Ok(0),
         (PC_CHOWN_RESTRICTED | PC_NO_TRUNC | PC_2_SYMLINKS, Directory) => Ok(1),
         (PC_CHOWN_RESTRICTED, Other | Fifo) => Ok(1),
-        (PC_ASYNC_IO, _) => Ok(PATH_CONF_UNAVAILABLE),
+        (PC_ASYNC_IO | PC_SYNC_IO, _) => Ok(PATH_CONF_UNAVAILABLE),
         _ => Err(EINVAL),
     }
 }

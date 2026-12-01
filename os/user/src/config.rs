@@ -103,6 +103,8 @@ mod tests {
         assert_eq!(sysconf_selector(b"TTY_NAME_MAX"), Some(SC_TTY_NAME_MAX));
         assert_eq!(sysconf(SC_TTY_NAME_MAX), Ok(Some(crate::TTY_NAME_MAX as i32)));
         assert_eq!(pathconf_selector(b"_POSIX2_SYMLINKS"), Some(PC_2_SYMLINKS));
+        assert_eq!(pathconf_selector(b"_POSIX_SYNC_IO"), Some(PC_SYNC_IO));
+        assert_eq!(pathconf_selector(b"_PC_SYNC_IO"), Some(PC_SYNC_IO));
         assert_eq!(limit_constant(b"POSIX2_LINE_MAX"), Some(2048));
         assert_eq!(confstr_selector(b"PATH"), Some(CS_PATH));
         assert_eq!(confstr_selector(b"V7_ENV"), Some(CS_V7_ENV));

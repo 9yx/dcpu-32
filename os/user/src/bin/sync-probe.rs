@@ -2,6 +2,7 @@
 #![no_main]
 
 use dcpu32_guest::{Args, StartBlock};
+use dcpu32_user::config::{fpathconf, pathconf, PC_SYNC_IO};
 use dcpu32_user::{
     close, dup, exit, fcntl, fdatasync, fork, fsync, lseek, open, open_mode, pipe, pwrite,
     pread, preadv, read, readv, unlink, waitpid, write, writev, EBADF, F_GETFL, F_SETFL, O_APPEND,
@@ -64,6 +65,8 @@ fn run() -> i32 {
         unlink(path).unwrap();
     }
     let fd = open_mode(path, O_CREAT | O_RDWR, 0o600).unwrap();
+    assert_eq!(pathconf(path, PC_SYNC_IO), Ok(Some(1)));
+    assert_eq!(fpathconf(fd, PC_SYNC_IO), Ok(Some(1)));
     assert_eq!(write(fd, b"abcdef"), Ok(6));
     for level in [0, O_DSYNC, O_SYNC] {
         let flags = O_RSYNC | level;
@@ -86,8 +89,12 @@ fn run() -> i32 {
     }
     close(fd).unwrap();
     unlink(path).unwrap();
+    assert_eq!(pathconf(path, PC_SYNC_IO), Err(dcpu32_user::ENOENT));
+    assert_eq!(pathconf(b"/tmp", PC_SYNC_IO), Ok(None));
     assert_eq!(open(b"/tmp", O_RDONLY | O_RSYNC), Err(EINVAL));
     let (input, output) = pipe().unwrap();
+    assert_eq!(fpathconf(input, PC_SYNC_IO), Ok(None));
+    assert_eq!(fpathconf(-1, PC_SYNC_IO), Err(EBADF));
     assert_eq!(fsync(-1), Err(EBADF));
     assert_eq!(fsync(input), Err(EINVAL));
     assert_eq!(fdatasync(output), Err(EINVAL));

@@ -447,6 +447,10 @@ impl Node {
         matches!(self, Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID)
     }
 
+    pub(crate) fn supports_synchronized_io(self, mode: u32) -> bool {
+        mode & S_IFMT == S_IFREG && !self.is_device_mount()
+    }
+
     pub(crate) fn terminal_device(self) -> Option<TerminalDevice> {
         let Self::Remote(stat, _) = self else { return None; };
         if stat.st_dev != DEV_MOUNT_ID || stat.st_mode & S_IFMT != crate::stat::S_IFCHR {
@@ -797,7 +801,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         let metadata = self.access(node)?;
         credentials.effective().permits(metadata, rights)?;
-        if flags & O_RSYNC != 0 && metadata.mode & S_IFMT != S_IFREG {
+        if flags & O_RSYNC != 0 && !node.supports_synchronized_io(metadata.mode) {
             return Err(EINVAL);
         }
         match metadata.mode & S_IFMT {

@@ -1,6 +1,6 @@
 use crate::{
     archive::{BlockDevice, NoDisk},
-    config::{path_value, validate_path_variable, PathObject},
+    config::{path_value, validate_path_variable, PathObject, PATH_CONF_UNAVAILABLE, PC_SYNC_IO},
     credentials::{Credentials, FileAccess, EXECUTE},
     descriptors::{Descriptors, FifoOpenWait, FileDescription, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE, LEGACY_DIRENT_BYTES},
@@ -1338,6 +1338,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn node_pathconf(
         fs: &mut FileSystem<'_, D>, node: Node, resolved: Option<RemoteObject<'_>>, name: i32,
     ) -> Result<u32, u32> {
+        if name == PC_SYNC_IO {
+            return Ok(if node.supports_synchronized_io(fs.stat(node)?.st_mode) {
+                1
+            } else {
+                PATH_CONF_UNAVAILABLE
+            });
+        }
         let object = if node.is_directory() {
             PathObject::Directory
         } else if node.terminal_device().is_some() {
