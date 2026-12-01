@@ -1,7 +1,11 @@
-//! C `msghdr` layout for the local stream socket calls.
+//! C `msghdr` layout for local socket messages.
 use core::{ffi::{c_int, c_uint, c_void}, ptr, slice};
 
-use crate::{socket::{recvmsg_raw, sendmsg_raw, SCM_MAX_FD, SCM_RIGHTS, SOL_SOCKET}, uio::IoVec, EINVAL, EOPNOTSUPP};
+use crate::{
+    socket::{getsockopt, recvmsg_from_raw, recvmsg_raw, sendmsg_raw, sendmsg_to_raw,
+        SCM_MAX_FD, SCM_RIGHTS, SOCK_DGRAM, SOL_SOCKET, SO_TYPE},
+    uio::IoVec, EINVAL, EOPNOTSUPP,
+};
 
 use super::{failure, EFAULT};
 
@@ -44,6 +48,7 @@ fn control_rights(mut control: &[u8], rights: &mut [i32; SCM_MAX_FD]) -> Result<
 
 /// # Safety
 /// The message, its vector table, and all nonempty sources and control data must be readable.
+/// An address supplied to a datagram socket must also be readable.
 #[no_mangle]
 pub unsafe extern "C" fn sendmsg(fd: c_int, message: *const MsgHdr, flags: c_int) -> isize {
     if message.is_null() {
@@ -71,7 +76,26 @@ pub unsafe extern "C" fn sendmsg(fd: c_int, message: *const MsgHdr, flags: c_int
             Err(errno) => return failure(errno as c_int),
         };
     }
-    match unsafe { sendmsg_raw(fd, vectors, count, flags, &rights[..rights_count]) } {
+    // Connected stream callers may leave the name fields unused.
+    let rights = &rights[..rights_count];
+    let address = if getsockopt(fd, SOL_SOCKET, SO_TYPE) == Ok(SOCK_DGRAM) {
+        let name = unsafe { ptr::addr_of!((*message).msg_name).read() };
+        if name.is_null() { None } else {
+            let length = unsafe { ptr::addr_of!((*message).msg_namelen).read() };
+            if length == 0 { None } else {
+                match unsafe { super::unix_address(name, length) } {
+                    Ok(address) => Some(address),
+                    Err(errno) => return failure(errno as c_int),
+                }
+            }
+        }
+    } else { None };
+    let result = if let Some(address) = address {
+        unsafe { sendmsg_to_raw(fd, vectors, count, flags, rights, &address) }
+    } else {
+        unsafe { sendmsg_raw(fd, vectors, count, flags, rights) }
+    };
+    match result {
         Ok(count) => count as isize,
         Err(errno) => failure(errno as c_int),
     }
@@ -79,7 +103,7 @@ pub unsafe extern "C" fn sendmsg(fd: c_int, message: *const MsgHdr, flags: c_int
 
 /// # Safety
 /// The message is readable and writable. The vector table is readable and its
-/// nonempty destinations and supplied control buffer are writable.
+/// nonempty destinations, supplied control buffer, and datagram name buffer are writable.
 #[no_mangle]
 pub unsafe extern "C" fn recvmsg(fd: c_int, message: *mut MsgHdr, flags: c_int) -> isize {
     if message.is_null() {
@@ -99,8 +123,16 @@ pub unsafe extern "C" fn recvmsg(fd: c_int, message: *mut MsgHdr, flags: c_int) 
     };
     let capacity = if control.is_null() { 0 } else { ((control_len - CONTROL_HEADER) / 4).min(SCM_MAX_FD) };
     let mut rights = [0; SCM_MAX_FD];
-    match unsafe { recvmsg_raw(fd, vectors, count, flags, &mut rights[..capacity]) } {
-        Ok(result) => {
+    let name = if getsockopt(fd, SOL_SOCKET, SO_TYPE) == Ok(SOCK_DGRAM) {
+        unsafe { ptr::addr_of!((*message).msg_name).read() }
+    } else { ptr::null_mut() };
+    let output = if name.is_null() {
+        unsafe { recvmsg_raw(fd, vectors, count, flags, &mut rights[..capacity]) }.map(|result| (result, None))
+    } else {
+        unsafe { recvmsg_from_raw(fd, vectors, count, flags, &mut rights[..capacity]) }
+    };
+    match output {
+        Ok((result, source)) => {
             let mut used = 0;
             if result.descriptors != 0 {
                 used = CONTROL_HEADER + result.descriptors * 4;
@@ -112,6 +144,14 @@ pub unsafe extern "C" fn recvmsg(fd: c_int, message: *mut MsgHdr, flags: c_int) 
                 }
             }
             unsafe {
+                if !name.is_null() {
+                    let length = ptr::addr_of_mut!((*message).msg_namelen);
+                    if let Some(source) = source {
+                        super::output_address(name, length, &source);
+                    } else {
+                        length.write(0);
+                    }
+                }
                 ptr::addr_of_mut!((*message).msg_controllen).write(used as u32);
                 ptr::addr_of_mut!((*message).msg_flags).write(result.flags);
             }

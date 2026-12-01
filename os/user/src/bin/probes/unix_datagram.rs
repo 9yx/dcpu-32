@@ -11,10 +11,14 @@ use dcpu32_user::{
     EAGAIN, ECONNREFUSED, EDESTADDRREQ, EMSGSIZE, EOPNOTSUPP, EPERM, EPIPE,
 };
 
+#[path = "unix_datagram_rights.rs"]
+mod rights;
+
 pub(super) fn check() {
     records_and_flags();
     named_endpoints();
     deadlines_and_shutdown();
+    rights::check();
 }
 
 fn records_and_flags() {

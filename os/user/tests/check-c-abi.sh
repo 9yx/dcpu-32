@@ -445,13 +445,14 @@ int check_unix_datagram(int fd, void *data, size_t length, struct sockaddr *addr
     return sendto(fd, data, length, MSG_DONTWAIT, address, capacity) >= 0 &&
            recvfrom(fd, data, length, MSG_TRUNC, address, &capacity) >= 0;
 }
-int check_socket_rights(int fd, int file, void *data, size_t length) {
+int check_socket_rights(int fd, int file, void *data, size_t length, struct sockaddr *name, socklen_t namelen) {
     struct iovec vectors[] = {{data, length}};
     union {
         struct cmsghdr header;
         unsigned char bytes[CMSG_SPACE(sizeof(int))];
     } control;
-    struct msghdr message = {.msg_iov = vectors, .msg_iovlen = 1,
+    struct msghdr message = {.msg_name = name, .msg_namelen = namelen,
+                             .msg_iov = vectors, .msg_iovlen = 1,
                              .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
     struct cmsghdr *header = CMSG_FIRSTHDR(&message);
     header->cmsg_len = CMSG_LEN(sizeof(file));

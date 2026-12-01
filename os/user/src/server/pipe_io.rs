@@ -103,7 +103,7 @@ impl PipeState {
 
     pub(super) fn submit(
         &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, io: PipeIo, scratch: &mut [u8],
-        copy: impl FnOnce(&[u8]) -> Result<(), u32>,
+        copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         // The kernel keeps this process asleep until the server sends a reply.
         // Its pending write therefore retains exclusive use of this buffer.
@@ -120,7 +120,7 @@ impl PipeState {
 
     pub(super) fn resume(
         &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, scratch: &mut [u8],
-        copy: impl FnOnce(&[u8]) -> Result<(), u32>,
+        copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         let reply = self.try_pipe(descriptors, files, self.pending?, scratch, copy)?;
         self.pending = None;
@@ -129,11 +129,11 @@ impl PipeState {
 
     fn try_pipe(
         &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, io: PipeIo, scratch: &mut [u8],
-        copy: impl FnOnce(&[u8]) -> Result<(), u32>,
+        mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         match io {
-            PipeIo::DatagramRead(read) => read.try_receive(files, scratch, copy),
-            PipeIo::DatagramWrite(write) => write.try_send(files, &self.write.bytes),
+            PipeIo::DatagramRead(read) => read.try_receive(descriptors, files, scratch, copy),
+            PipeIo::DatagramWrite(write) => write.try_send(files, &self.write.bytes, self.rights.as_ref()),
             PipeIo::Read { index, count, wait, nonblocking } => {
                 let mut bytes = [0; INLINE];
                 let count = files.pending_rights(index, count).map_or(count, |(limit, _)| limit);
@@ -242,7 +242,7 @@ impl PipeState {
             | SOCKET_SEND | SOCKET_RECV | SOCKET_RECVFROM) {
             if let Ok(OpenFile::Socket(index)) = file {
                 if let Some(socket) = files.datagram_id(index) {
-                    return self.prepare_datagram(request, socket, index, files, copy_input);
+                    return self.prepare_datagram(request, socket, index, descriptors, files, copy_input);
                 }
             }
         }
@@ -324,12 +324,10 @@ impl PipeState {
                     return PipeRequest::Reply([EINVAL, 0, 0, 0]);
                 }
                 let peek = socket_flags & MSG_PEEK != 0;
-                let fd_flags = u32::from(socket_flags & SOCKET_RIGHTS_CLOEXEC != 0) * FD_CLOEXEC
-                    | u32::from(socket_flags & SOCKET_RIGHTS_CLOFORK != 0) * FD_CLOFORK;
                 return PipeRequest::Io(PipeIo::ReadBuffer {
                     index: input, count, peek, vector: socket_vector,
                     nonblocking: socket_flags & SOCKET_DONTWAIT != 0 || nonblocking(files),
-                    control: socket_vector.then_some(ReceiveControl { capacity, fd_flags: fd_flags as u8 }),
+                    control: socket_vector.then_some(ReceiveControl { capacity, fd_flags: rights_fd_flags(socket_flags) }),
                 });
             }
             WRITE_FILE_BUFFER | SOCKET_SEND if header == WRITE_FILE_BUFFER || op == SOCKET_SEND
@@ -422,6 +420,11 @@ impl PipeState {
             Err(errno) => [errno, 0, 0, 0],
         })
     }
+}
+
+fn rights_fd_flags(flags: i32) -> u8 {
+    (u32::from(flags & SOCKET_RIGHTS_CLOEXEC != 0) * FD_CLOEXEC
+        | u32::from(flags & SOCKET_RIGHTS_CLOFORK != 0) * FD_CLOFORK) as u8
 }
 
 fn not_socket(file: Result<OpenFile, u32>) -> PipeRequest {

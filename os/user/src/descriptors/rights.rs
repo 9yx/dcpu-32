@@ -75,7 +75,6 @@ impl Queues {
         let bit = 1 << index;
         self.live |= bit;
         self.by_queue[packet.queue] |= bit;
-        self.socket_references += packet.rights.sockets().count();
         self.packets[index] = Some(packet);
     }
 
@@ -83,7 +82,6 @@ impl Queues {
         let packet = self.packets[index].take()?;
         self.by_queue[packet.queue] &= !(1 << index);
         self.live &= !(1 << index);
-        self.socket_references -= packet.rights.sockets().count();
         Some(packet.rights)
     }
 
@@ -131,10 +129,23 @@ impl OpenFiles {
     }
 
     pub(crate) fn queue_rights(&mut self, queue: usize, first: usize, count: usize, rights: RightSet) {
+        self.retain_queued_rights(&rights);
+        self.rights.insert(Packet { queue, first, past: first + count, rights });
+    }
+
+    pub(super) fn retain_queued_rights(&mut self, rights: &RightSet) {
+        self.rights.socket_references += rights.sockets().count();
         for &file in rights.files() {
             self.retain(file);
         }
-        self.rights.insert(Packet { queue, first, past: first + count, rights });
+    }
+
+    pub(super) fn release_queued_rights(&mut self, rights: &RightSet) {
+        self.rights.socket_references -= rights.sockets().count();
+        for &file in rights.files() {
+            // Closing a queued reference is separate from closing a process fd.
+            self.release_reference(file, None);
+        }
     }
 
     pub(crate) fn pending_rights(&self, queue: usize, count: usize) -> Option<(usize, RightSet)> {
@@ -172,10 +183,7 @@ impl OpenFiles {
     fn release_packets(&mut self, packets: u32) {
         for index in indices(packets) {
             if let Some(rights) = self.rights.take(index) {
-                for &file in rights.files() {
-                    // Closing a queued reference is separate from closing a process fd.
-                    self.release_reference(file, None);
-                }
+                self.release_queued_rights(&rights);
             }
         }
     }
@@ -191,8 +199,10 @@ impl OpenFiles {
                 incoming[usize::from(pending)] += 1;
             }
         }
-        for packet in self.rights.packets(self.rights.live) {
-            for target in packet.rights.sockets() {
+        let queued = self.rights.packets(self.rights.live).map(|packet| &packet.rights)
+            .chain(self.datagrams.all_rights());
+        for rights in queued {
+            for target in rights.sockets() {
                 incoming[target] += 1;
             }
         }
@@ -222,6 +232,13 @@ impl OpenFiles {
                     }
                 }
             }
+            if let Some(datagram) = &socket.datagram {
+                for rights in self.datagrams.inbox_rights(datagram) {
+                    for target in rights.sockets() {
+                        children |= 1 << target;
+                    }
+                }
+            }
             visit |= children & !reachable;
             reachable |= children;
         }
@@ -229,6 +246,7 @@ impl OpenFiles {
             if let Some((input, _)) = self.sockets[index].and_then(|socket| socket.queues) {
                 self.discard_rights(input);
             }
+            self.discard_datagram_inbox(index);
         }
         self.rights.needs_collection = false;
     }
@@ -283,6 +301,25 @@ mod tests {
         files.collect_socket_rights();
         assert_eq!(files.sockets.iter().flatten().count(), 3);
         descriptors.close(root, &mut files).unwrap();
+        files.collect_socket_rights();
+        assert_eq!(files.sockets.iter().flatten().count(), 0);
+    }
+
+    #[test]
+    fn a_mixed_datagram_and_stream_cycle_is_collected() {
+        use crate::socket::SocketKind;
+        let mut files = OpenFiles::new();
+        let mut descriptors = Descriptors::new();
+        let (stream_tx, stream_rx) = descriptors.socket_pair(SocketKind::Stream, 0, &mut files).unwrap();
+        let (datagram_tx, datagram_rx) = descriptors.socket_pair(SocketKind::Datagram, 0, &mut files).unwrap();
+        send_reference(&descriptors, &mut files, stream_tx, datagram_rx);
+        let sender = files.datagram_id(descriptors.socket_index(datagram_tx).unwrap()).unwrap();
+        let target = files.datagram_id(descriptors.socket_index(datagram_rx).unwrap()).unwrap();
+        let rights = descriptors.resolve_rights(&stream_rx.to_le_bytes()).unwrap();
+        assert_eq!(files.send_datagram(sender, target, b"", false, true, Some(&rights)), Some(Ok(0)));
+        for fd in [stream_tx, datagram_tx, stream_rx, datagram_rx] {
+            descriptors.close(fd, &mut files).unwrap();
+        }
         files.collect_socket_rights();
         assert_eq!(files.sockets.iter().flatten().count(), 0);
     }

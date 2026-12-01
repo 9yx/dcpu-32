@@ -370,7 +370,7 @@ impl OpenFiles {
                     self.connects.close(index);
                     let mut socket = self.sockets[index].take().unwrap();
                     if let Some(datagram) = &mut socket.datagram {
-                        self.datagrams.discard(datagram);
+                        self.release_datagram_records(datagram.take_inbox());
                     }
                     for &pending in &socket.pending[..usize::from(socket.count)] {
                         self.release_reference(OpenFile::Socket(usize::from(pending)), pid);

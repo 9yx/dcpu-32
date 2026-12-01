@@ -8,7 +8,8 @@ use crate::{
     filesystem::{FileSystem, Node, RemoteObject},
     pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
     pipe::End,
-    socket::{socket_type, UnixAddress, ADDRESS_BYTES, DATAGRAM_PREFIX, MSG_NOSIGNAL, SOCKET_FLAGS},
+    socket::{socket_type, UnixAddress, ADDRESS_BYTES, DATAGRAM_METADATA_MAX, DATAGRAM_PREFIX,
+        MSG_NOSIGNAL, SCM_MAX_FD, SOCKET_FLAGS},
     protocol::*,
     resource::{FileSizeLimit, Rlimit, RLIMIT_FSIZE, RLIMIT_NOFILE},
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
@@ -422,22 +423,30 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let result = (|| {
                 let [header, fd, _, aggregate] = request;
                 let flags = ((header & !SOCKET_VECTOR) >> 16) as i32;
-                if header & SOCKET_VECTOR == 0 || flags & !(MSG_NOSIGNAL | SOCKET_DONTWAIT) != 0 {
+                if header & SOCKET_VECTOR == 0 || flags & !(MSG_NOSIGNAL | SOCKET_DONTWAIT | SOCKET_RIGHTS_MASK) != 0 {
                     return Err(EINVAL);
                 }
-                let count = (aggregate as usize).checked_sub(DATAGRAM_PREFIX).ok_or(EINVAL)?;
+                let offered = ((flags & SOCKET_RIGHTS_MASK) >> SOCKET_RIGHTS_SHIFT) as usize;
+                if offered > SCM_MAX_FD {
+                    return Err(EINVAL);
+                }
+                let meta_len = DATAGRAM_PREFIX + offered * 4;
+                let count = (aggregate as usize).checked_sub(meta_len).ok_or(EINVAL)?;
                 if count > crate::socket::DATAGRAM_MAX {
                     return Err(crate::EMSGSIZE);
                 }
                 let index = process.descriptors.socket_index(fd)?;
                 let socket = self.files.datagram_id(index).ok_or(crate::EOPNOTSUPP)?;
-                let mut prefix = [0; DATAGRAM_PREFIX];
-                copy_input(caller, &mut prefix)?;
-                let address = UnixAddress::decode(prefix[1..].get(..prefix[0] as usize).ok_or(EINVAL)?)?;
+                let mut prefix = [0; DATAGRAM_METADATA_MAX];
+                copy_input(caller, &mut prefix[..meta_len])?;
+                let address = UnixAddress::decode(prefix[1..DATAGRAM_PREFIX].get(..prefix[0] as usize).ok_or(EINVAL)?)?;
                 let inode = socket_inode(&mut self.fs, &process.cwd, &process.credentials, &address)?;
                 let target = self.files.datagram_target(inode)?;
+                let rights = if offered == 0 { None } else {
+                    Some(process.descriptors.resolve_rights(&prefix[DATAGRAM_PREFIX..meta_len])?)
+                };
                 let nonblocking = flags & SOCKET_DONTWAIT != 0 || self.files.is_nonblocking(OpenFile::Socket(index));
-                Ok(process.pipe.prepare_sendto(socket, target, count, nonblocking, |bytes| copy_input(caller, bytes)))
+                Ok(process.pipe.prepare_sendto(socket, target, count, nonblocking, rights, |bytes| copy_input(caller, bytes)))
             })();
             match result {
                 Ok(prepared) => prepared,
