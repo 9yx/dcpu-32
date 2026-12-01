@@ -638,9 +638,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         if count as u64 != entry.stream.data_length || output[..count].contains(&0) {
             return Err(EIO);
         }
-        if count != 0 {
-            self.record_access(node);
-        }
+        self.record_access(node);
         Ok(count)
     }
 

@@ -164,13 +164,10 @@ impl Tree for TmpExport<'_> {
     }
 
     fn read_link(&mut self, ExportNode(node): ExportNode, output: &mut [u8]) -> Result<usize, u32> {
-        if !self.fs.is_symlink(node) {
-            return Err(EINVAL);
-        }
-        if self.fs.stat(node).st_size as u64 > output.len() as u64 {
+        if self.fs.is_symlink(node) && self.fs.stat(node).st_size as u64 > output.len() as u64 {
             return Err(EOVERFLOW);
         }
-        self.fs.read(node, 0, output)
+        self.fs.read_link(node, output)
     }
 
     fn open(&mut self, ExportNode(node): ExportNode, flags: u32) -> Result<(), u32> {

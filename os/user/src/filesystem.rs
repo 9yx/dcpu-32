@@ -393,7 +393,7 @@ impl TemporaryPort for TmpFs<'_> {
     fn is_symlink(&mut self, node: TmpNode) -> bool { TmpFs::is_symlink(self, node) }
 
     fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32> {
-        if TmpFs::is_symlink(self, node) { TmpFs::read(self, node, 0, output) } else { Err(EINVAL) }
+        TmpFs::read_link(self, node, output)
     }
 
     fn chmod(&mut self, node: TmpNode, mode: u32) -> Result<(), u32> {

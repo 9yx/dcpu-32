@@ -538,6 +538,17 @@ impl<'a> TmpFs<'a> {
         Ok(())
     }
 
+    pub(crate) fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32> {
+        if !self.is_symlink(node) {
+            return Err(EINVAL);
+        }
+        if output.is_empty() {
+            self.mark_accessed(node)?;
+            return Ok(0);
+        }
+        self.read(node, 0, output)
+    }
+
     pub(crate) fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         if output.is_empty() {
             return Ok(0);

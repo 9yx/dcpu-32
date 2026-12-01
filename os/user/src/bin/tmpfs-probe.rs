@@ -1134,6 +1134,19 @@ fn check_automatic_file_times(root: i32) {
     assert_eq!(readlink(b"automatic/sym", &mut [0; 8]), Ok(4));
     assert_eq!(times(lstat(b"automatic/sym").unwrap()), [dir_read, link_created, link_created]);
 
+    let target_time = fstat(file).unwrap().st_atim;
+    let zero_read = clock(12);
+    assert_eq!(readlink(b"automatic/sym", &mut []), Ok(0));
+    assert_eq!(times(lstat(b"automatic/sym").unwrap()), [zero_read, link_created, link_created]);
+    assert_eq!(fstat(file).unwrap().st_atim, target_time);
+
+    symlinkat(b"", dir, b"empty").unwrap();
+    let empty_read = clock(13);
+    let mut buffer = [0xff];
+    assert_eq!(dcpu32_user::readlinkat(dir, b"empty", &mut buffer), Ok(0));
+    assert_eq!(buffer, [0xff]);
+    assert_eq!(times(lstat(b"automatic/empty").unwrap()), [empty_read, zero_read, zero_read]);
+    unlinkat(dir, b"empty", 0).unwrap();
     unlinkat(dir, b"sym", 0).unwrap();
     unlinkat(dir, b"data", 0).unwrap();
     close(file).unwrap();

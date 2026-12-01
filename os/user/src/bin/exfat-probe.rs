@@ -61,6 +61,11 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
                 write(1, b"exFAT sparse copy ok\n").unwrap();
                 exit(0);
             }
+            Some(b"--link-times") => {
+                check_link_times();
+                write(1, b"exFAT link timestamps ok\n").unwrap();
+                exit(0);
+            }
             Some(b"--map-verify") => {
                 let reader = open(mapped_durable_path(), O_RDONLY).unwrap();
                 check_mapped_contents(reader, MappedSync::from_arg(args.get(2)).data_only());
@@ -692,6 +697,35 @@ fn check_sparse_copy(create: bool) {
             close(file).unwrap();
         }
     }
+    close(dir).unwrap();
+}
+
+fn check_link_times() {
+    use dcpu32_user::{
+        fstatat, readlinkat, symlinkat,
+        time::{clock_settime, CLOCK_REALTIME},
+    };
+    let root: &[u8] = if stat(b"/storage/data/hello").is_ok() { b"/storage/data" } else { b"/" };
+    let dir = open(root, O_RDONLY | O_DIRECTORY).unwrap();
+    let link = b"timed-link";
+    let at = |offset: i64| Timespec::new(1_700_000_000 + offset, 0);
+    clock_settime(CLOCK_REALTIME, at(0)).unwrap();
+    symlinkat(b"hello", dir, link).unwrap();
+    let link_stat = || fstatat(dir, link, AT_SYMLINK_NOFOLLOW).unwrap();
+    let existing = link_stat();
+    let target = fstatat(dir, b"hello", 0).unwrap();
+
+    clock_settime(CLOCK_REALTIME, at(4)).unwrap();
+    assert_eq!(readlinkat(dir, link, &mut []), Ok(0));
+    assert_eq!(link_stat().st_atim, at(4));
+    clock_settime(CLOCK_REALTIME, at(8)).unwrap();
+    let mut prefix = [0xff; 4];
+    assert_eq!(readlinkat(dir, link, &mut prefix[..2]), Ok(2));
+    assert_eq!(prefix, [b'h', b'e', 0xff, 0xff]);
+    let read = link_stat();
+    assert_eq!(read.st_atim, at(8));
+    assert_eq!((read.st_mtim, read.st_ctim), (existing.st_mtim, existing.st_ctim));
+    assert_eq!(fstatat(dir, b"hello", 0).unwrap(), target);
     close(dir).unwrap();
 }
 
