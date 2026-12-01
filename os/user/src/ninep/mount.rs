@@ -431,6 +431,11 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn stat(&mut self, path: &[u8]) -> Result<Stat, u32> {
         let device = self.device;
+        if path.is_empty() {
+            let root = self.root()?;
+            let (qid, stat) = self.client.getattr(root, device)?;
+            return Ok(super::placed::mounted_stat(qid, stat));
+        }
         self.with_fid(path, |client, fid| {
             client.getattr(fid, device).map(|(qid, stat)| super::placed::mounted_stat(qid, stat))
         })

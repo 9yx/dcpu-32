@@ -1250,6 +1250,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn stat(&mut self, node: Node) -> Result<Stat, u32> {
         match node {
+            Node::Archive(file) if file.is_root() && self.remote.is_some() => {
+                self.mount(false)?.stat(b"")
+            }
             Node::Archive(file) => Ok(file.stat()),
             Node::Remote(stat, Some(handle)) if !node.is_device_mount() => {
                 Ok(self.mount(false)?.stat_open(handle)?.unwrap_or(stat))

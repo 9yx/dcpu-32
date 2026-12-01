@@ -67,6 +67,12 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
 }
 
 fn check_process_mount() {
+    let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
+    let root_stat = fstat(root).unwrap();
+    assert!(root_stat.st_size > 0);
+    assert_eq!(stat(b"/"), Ok(root_stat));
+    assert_eq!(stat(b"/."), Ok(root_stat));
+
     let proc = stat(b"/proc").unwrap();
     assert_eq!(stat(b"/PrOc"), Ok(proc));
     assert_ne!(proc.st_dev, stat(b"/").unwrap().st_dev);
@@ -83,7 +89,6 @@ fn check_process_mount() {
     assert_eq!(entry[0].name(), b"1");
     close(processes).unwrap();
 
-    let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
     let mut count = 0;
     while read_dir(root, &mut entry, 0).unwrap() == 1 {
         if entry[0].name().eq_ignore_ascii_case(b"proc") {
