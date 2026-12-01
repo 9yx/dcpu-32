@@ -31,6 +31,22 @@ pub(crate) struct Identity {
 impl Identity {
     const ROOT: Self = Self { real: 0, effective: 0, saved: 0 };
 
+    pub(crate) fn values(self) -> [u32; 3] {
+        [self.real, self.effective, self.saved]
+    }
+
+    fn set_all(&mut self, requested: [u32; 3], privileged: bool) -> Result<(), u32> {
+        let current = self.values();
+        if !privileged && requested.iter().any(|id| *id != u32::MAX && !current.contains(id)) {
+            return Err(EPERM);
+        }
+        let [real, effective, saved] = core::array::from_fn(|index| {
+            if requested[index] == u32::MAX { current[index] } else { requested[index] }
+        });
+        *self = Self { real, effective, saved };
+        Ok(())
+    }
+
     fn set(&mut self, id: u32, effective_only: bool, privileged: bool) -> Result<(), u32> {
         if id == u32::MAX {
             return Err(EINVAL);
@@ -65,7 +81,7 @@ impl Credentials {
 
     pub(crate) fn ids(&self) -> dcpu32_os_abi::process::CredentialIds {
         dcpu32_os_abi::process::CredentialIds {
-            user: [self.user.real, self.user.effective, self.user.saved],
+            user: self.user.values(),
             group: [self.group.real, self.group.effective],
         }
     }
@@ -82,6 +98,16 @@ impl Credentials {
     pub(crate) fn set_group(&mut self, id: u32, effective_only: bool) -> Result<(), u32> {
         let privileged = self.privileged();
         self.group.set(id, effective_only, privileged)
+    }
+
+    pub(crate) fn set_user_ids(&mut self, ids: [u32; 3]) -> Result<(), u32> {
+        let privileged = self.privileged();
+        self.user.set_all(ids, privileged)
+    }
+
+    pub(crate) fn set_group_ids(&mut self, ids: [u32; 3]) -> Result<(), u32> {
+        let privileged = self.privileged();
+        self.group.set_all(ids, privileged)
     }
 
     pub(crate) fn after_exec(&mut self, file: FileAccess) {

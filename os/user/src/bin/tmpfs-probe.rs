@@ -596,6 +596,58 @@ fn check_symlinks(root: i32) {
     rmdir(b"links").unwrap();
 }
 
+fn check_saved_ids() {
+    use dcpu32_user::{ffi, getresgid, getresuid, setresgid, setresuid, waitid, P_PID, WEXITED, WNOWAIT, EACCES};
+
+    const KEEP: u32 = u32::MAX;
+    assert_eq!(getresuid(), Ok([0; 3]));
+    assert_eq!(getresgid(), Ok([0; 3]));
+    close(open_mode(b"identity-root", O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap()).unwrap();
+
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(ffi::setresgid(42, 43, 44), 0);
+        assert_eq!(ffi::setresuid(1000, 1001, 1002), 0);
+        assert_eq!(getresuid(), Ok([1000, 1001, 1002]));
+        assert_eq!(getresgid(), Ok([42, 43, 44]));
+        assert_eq!(open(b"identity-root", O_RDONLY), Err(EACCES));
+
+        assert_eq!(setresuid(1002, 0, KEEP), Err(EPERM));
+        assert_eq!(getresuid(), Ok([1000, 1001, 1002]));
+        assert_eq!(setresgid(44, KEEP, 99), Err(EPERM));
+        assert_eq!(getresgid(), Ok([42, 43, 44]));
+        // All fields are interpreted against the original identity.
+        assert_eq!(setresuid(1002, 1000, 1001), Ok(()));
+        assert_eq!(setresgid(44, 42, KEEP), Ok(()));
+        assert_eq!(getresuid(), Ok([1002, 1000, 1001]));
+        assert_eq!(getresgid(), Ok([44, 42, 44]));
+
+        let [mut real, mut effective, mut saved] = [77; 3];
+        unsafe {
+            assert_eq!(ffi::getresuid(&mut real, &mut effective, &mut saved), 0);
+            assert_eq!([real, effective, saved], [1002, 1000, 1001]);
+            assert_eq!(ffi::getresgid(&mut real, &mut effective, &mut saved), 0);
+            assert_eq!([real, effective, saved], [44, 42, 44]);
+            assert_eq!(ffi::getresuid(&mut real, core::ptr::null_mut(), &mut saved), -1);
+            assert_eq!(ffi::__dcpu_errno_location().read(), 14);
+            assert_eq!([real, effective, saved], [44, 42, 44]);
+        }
+
+        let fd = open_mode(b"identity-owner", O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+        let info = fstat(fd).unwrap();
+        assert_eq!((info.st_uid, info.st_gid), (1000, 42));
+        close(fd).unwrap();
+        unlink(b"identity-owner").unwrap();
+        dcpu32_user::exit(0);
+    }
+    let event = waitid(P_PID, child as u32, WEXITED | WNOWAIT).unwrap().unwrap();
+    assert_eq!((event.pid, event.uid, event.status), (child, 1002, 0));
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(getresuid(), Ok([0; 3]));
+    assert_eq!(getresgid(), Ok([0; 3]));
+    unlink(b"identity-root").unwrap();
+}
+
 fn check_permissions(root: i32) {
     use dcpu32_user::{
         access, chmod, chown, faccessat, fchmod, fchmodat, fchown, fchownat, getegid, geteuid,
@@ -990,6 +1042,7 @@ fn run() -> i32 {
     check_at(dir);
     check_symlinks(dir);
     check_permissions(dir);
+    check_saved_ids();
     check_set_id_bits();
     check_positioned_io();
     check_directories();

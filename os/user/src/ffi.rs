@@ -936,6 +936,43 @@ pub extern "C" fn getegid() -> u32 {
     id_result(crate::getegid())
 }
 
+unsafe fn read_ids(
+    outputs: [*mut u32; 3], read: fn() -> Result<[u32; 3], u32>,
+) -> c_int {
+    if outputs.iter().any(|output| output.is_null()) {
+        return failure(EFAULT) as c_int;
+    }
+    status_result(read().map(|ids| {
+        for (output, id) in outputs.into_iter().zip(ids) {
+            unsafe { output.write(id) };
+        }
+    }))
+}
+
+/// # Safety
+/// All non-null outputs must point to writable user ID storage.
+#[no_mangle]
+pub unsafe extern "C" fn getresuid(real: *mut u32, effective: *mut u32, saved: *mut u32) -> c_int {
+    unsafe { read_ids([real, effective, saved], crate::getresuid) }
+}
+
+/// # Safety
+/// All non-null outputs must point to writable group ID storage.
+#[no_mangle]
+pub unsafe extern "C" fn getresgid(real: *mut u32, effective: *mut u32, saved: *mut u32) -> c_int {
+    unsafe { read_ids([real, effective, saved], crate::getresgid) }
+}
+
+#[no_mangle]
+pub extern "C" fn setresuid(real: u32, effective: u32, saved: u32) -> c_int {
+    status_result(crate::setresuid(real, effective, saved))
+}
+
+#[no_mangle]
+pub extern "C" fn setresgid(real: u32, effective: u32, saved: u32) -> c_int {
+    status_result(crate::setresgid(real, effective, saved))
+}
+
 #[no_mangle]
 pub extern "C" fn setuid(uid: u32) -> c_int {
     status_result(crate::setuid(uid))

@@ -379,6 +379,30 @@ pub fn getegid() -> Result<u32, u32> {
     call([GETEGID, 0, 0, 0])
 }
 
+/// Real, effective and saved user IDs from a single POSIX service reply.
+#[cfg(target_arch = "dcpu32")]
+pub fn getresuid() -> Result<[u32; 3], u32> {
+    call_words([GETRESUID, 0, 0, 0]).map(|[_, real, effective, saved]| [real, effective, saved])
+}
+
+/// Real, effective and saved group IDs from a single POSIX service reply.
+#[cfg(target_arch = "dcpu32")]
+pub fn getresgid() -> Result<[u32; 3], u32> {
+    call_words([GETRESGID, 0, 0, 0]).map(|[_, real, effective, saved]| [real, effective, saved])
+}
+
+/// Set the user IDs together. Pass `u32::MAX` to preserve an ID.
+#[cfg(target_arch = "dcpu32")]
+pub fn setresuid(real: u32, effective: u32, saved: u32) -> Result<(), u32> {
+    call([SETRESUID, real, effective, saved]).map(|_| ())
+}
+
+/// Set the group IDs together. Pass `u32::MAX` to preserve an ID.
+#[cfg(target_arch = "dcpu32")]
+pub fn setresgid(real: u32, effective: u32, saved: u32) -> Result<(), u32> {
+    call([SETRESGID, real, effective, saved]).map(|_| ())
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn startup_ids_match() -> Result<bool, u32> {
     match call([STARTUP_IDS_MATCH, 0, 0, 0])? {
