@@ -64,6 +64,54 @@ def suite():
     yield Case("call-rom", ".word 0x9c000001,0xc8000000,0x48700011,0xa3380000",
                {"pc": 8, "phase": 2, "L": 4, "B": 17}, rows=4)
     yield random_alu()
+    # Both virtual addresses map RX to the same physical word. The handler
+    # overwrites the word in K after the first U fetch has warmed the cache.
+    for name, replacement, final, extra in [
+        ("fencei-alias-new-code", 0x48300013,
+         {"A": 19, "cause": 1, "epc": 0x401008, "badaddr": 0},
+         ({"pc": 0x401004, "kernel": 0, "A": 19},)),
+        ("fencei-alias-illegal", 0xffffffff,
+         {"A": 7, "cause": 2, "epc": 0x401000, "badaddr": 0xffffffff},
+         ()),
+    ]:
+        yield Case(name, f"""
+            LI A,handler
+            CSRW TVEC,A
+            LI A,0x1000
+            CSRW PTBR,A
+            LI A,0x400000
+            CSRW EPC,A
+            CSRW ESTATUS,ZERO
+            TLBI
+            ERET
+    .org 0x100
+    handler:
+            ADDI R8,R8,1
+            ADDI X,ZERO,1
+            BNE R8,X,done
+            LI B,0x3000
+            LI C,{replacement}
+            STW C,[B]
+            FENCEI
+            LI B,0x401000
+            CSRW EPC,B
+            ERET
+    done:   HALT
+    .org 0x1004
+            .word 0x2001
+    .org 0x2000
+            .word 0x301b,0x301b
+    .org 0x3000
+            ADDI A,ZERO,7
+            SYS
+        """, {"phase": 2, "R8": 2, **final}, witnesses=(
+            {"pc": 0x400004, "kernel": 0, "A": 7},
+            {"pc": 0x100, "cause": 1, "epc": 0x400008},
+            {"tag": 1, "pa": 0x3000, "width": 4, "value": replacement},
+            {"pc": 0x124, "kernel": 1, "tag": 0},
+            {"pc": 0x401000, "kernel": 0, "A": 7},
+            *extra,
+        ))
     yield Case("cas-register-aliases", """
         ADDI A,ZERO,0x1000
         ADDI B,ZERO,0x2468
