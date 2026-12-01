@@ -4,11 +4,11 @@
 use core::{ffi::c_char, ptr};
 use dcpu32_user::{
     close, dup, fork, fstat, lseek, open, pipe, pipe2, read, rmdir, stat, umask, unlink, waitpid, write,
-    EAGAIN, EILSEQ, EINVAL, ENOENT, EOVERFLOW, ESPIPE, O_NONBLOCK, O_RDWR, O_WRONLY,
+    EAGAIN, EBADF, EILSEQ, EINVAL, ENOENT, ENOSPC, EOVERFLOW, ESPIPE, O_NONBLOCK, O_RDWR, O_WRONLY,
     SEEK_CUR, SEEK_END, SEEK_SET,
     ffi::{
         __dcpu_errno_location, clearerr, fclose, fdopen, feof, ferror, fflush, fgetc, fgetpos, fgets,
-        fileno, fopen, fputc, fread, freopen, fseek, fseeko, fsetpos, ftell, ftello, fwrite, rewind,
+        fileno, fmemopen, fopen, fputc, fread, freopen, fseek, fseeko, fsetpos, ftell, ftello, fwrite, rewind,
         dprintf, fprintf, mkdtemp, mkstemp, setvbuf, snprintf, ungetc, _Exit,
     },
 };
@@ -22,6 +22,7 @@ const NONE: i32 = 2;
 fn run() -> i32 {
     unsafe {
         buffered_file();
+        memory_streams();
         append_and_reopen();
         pipe_streams();
         formatted();
@@ -29,6 +30,89 @@ fn run() -> i32 {
     }
     let message = b"stdio ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+unsafe fn memory_streams() {
+    let mut buffer = *b"a\0bc!";
+    let mut readback = [0; 4];
+    let stream = fmemopen(buffer.as_mut_ptr().cast(), 4, c"rb".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fileno(stream), -1);
+    assert_eq!(__dcpu_errno_location().read(), EBADF as i32);
+    assert_eq!(fread(readback.as_mut_ptr().cast(), 1, 4, stream), 4);
+    assert_eq!(&readback, b"a\0bc");
+    assert_eq!(fgetc(stream), -1);
+    assert_ne!(feof(stream), 0);
+    assert_eq!(fseek(stream, -2, SEEK_END as i32), 0);
+    assert_eq!(fgetc(stream), b'b' as i32);
+    assert_eq!(fclose(stream), 0);
+    assert_eq!(&buffer, b"a\0bc!");
+
+    let stream = fmemopen(buffer.as_mut_ptr().cast(), 4, c"r+b".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fseek(stream, -1, SEEK_END as i32), 0);
+    assert_eq!(fputc(b'X' as i32, stream), b'X' as i32);
+    assert_eq!(fclose(stream), 0);
+    assert_eq!(&buffer, b"a\0bX!");
+
+    let mut buffer = [b'#'; 8];
+    let stream = fmemopen(buffer.as_mut_ptr().cast(), 7, c"w+".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(buffer[0], 0);
+    assert_eq!(fseek(stream, 3, SEEK_SET as i32), 0);
+    assert_eq!(fwrite(b"xy".as_ptr().cast(), 1, 2, stream), 2);
+    assert_eq!(ftell(stream), 5);
+    assert_eq!(fflush(ptr::null_mut()), 0);
+    assert_eq!(&buffer, b"\0\0\0xy\0##");
+    assert_eq!(fseek(stream, -1, SEEK_SET as i32), -1);
+    assert_eq!(fseek(stream, 8, SEEK_SET as i32), -1);
+    assert_eq!(ftell(stream), 5);
+    assert_eq!(fseek(stream, -1, SEEK_END as i32), 0);
+    assert_eq!(fgetc(stream), b'y' as i32);
+    assert_eq!(fclose(stream), 0);
+
+    let mut buffer = *b"ab\0****";
+    let stream = fmemopen(buffer.as_mut_ptr().cast(), buffer.len(), c"ab+".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(ftell(stream), 2);
+    rewind(stream);
+    assert_eq!(fgetc(stream), b'a' as i32);
+    assert_eq!(fseek(stream, 0, SEEK_CUR as i32), 0);
+    assert_eq!(fputc(b'c' as i32, stream), b'c' as i32);
+    assert_eq!(ftell(stream), 3);
+    assert_eq!(fclose(stream), 0);
+    assert_eq!(&buffer, b"abc\0***");
+
+    let mut capacity = *b"###";
+    let stream = fmemopen(capacity.as_mut_ptr().cast(), 2, c"w".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fwrite(b"abc".as_ptr().cast(), 1, 3, stream), 3);
+    assert_eq!(fflush(stream), -1);
+    assert_eq!(__dcpu_errno_location().read(), ENOSPC as i32);
+    assert_ne!(ferror(stream), 0);
+    assert_eq!(fclose(stream), -1);
+    assert_eq!(&capacity, b"ab#");
+
+    let stream = fmemopen(ptr::null_mut(), 16, c"w+".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fprintf(stream, c"%s:%d".as_ptr(), c"data".as_ptr(), 42i32), 7);
+    rewind(stream);
+    assert_eq!(fread(readback.as_mut_ptr().cast(), 1, 4, stream), 4);
+    assert_eq!(&readback, b"data");
+    assert_eq!(freopen(c"/tmp/stream-reopened".as_ptr(), c"w".as_ptr(), stream), stream);
+    assert!(fileno(stream) >= 3);
+    assert_eq!(fclose(stream), 0);
+    unlink(b"/tmp/stream-reopened").unwrap();
+
+    let stream = fmemopen(capacity.as_mut_ptr().cast(), 0, c"r".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fgetc(stream), -1);
+    assert_ne!(feof(stream), 0);
+    assert_eq!(fclose(stream), 0);
+    assert!(fmemopen(ptr::null_mut(), 8, c"r".as_ptr()).is_null());
+    assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);
+    assert!(fmemopen(capacity.as_mut_ptr().cast(), 3, c"wx".as_ptr()).is_null());
+    assert_eq!(&capacity, b"ab#");
 }
 
 unsafe fn temporary_names() {

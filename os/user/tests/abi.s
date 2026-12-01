@@ -5,6 +5,29 @@
 _start:
     ADDI SP, SP, -976
     CALL check_uname
+    SET A, ZERO
+    LI B, 8
+    LA C, memory_mode
+    CALL fmemopen
+    BEQ A, ZERO, fail
+    STW A, [SP+64]
+    SET B, A
+    LI A, 90
+    CALL fputc
+    LI B, 90
+    BNE A, B, fail
+    LDW A, [SP+64]
+    SET B, ZERO
+    SET C, ZERO ; SEEK_SET
+    CALL fseek
+    BNE A, ZERO, fail
+    LDW A, [SP+64]
+    CALL fgetc
+    LI B, 90
+    BNE A, B, fail
+    LDW A, [SP+64]
+    CALL fclose
+    BNE A, ZERO, fail
     LI A, 1 ; CLOCK_MONOTONIC
     SET B, ZERO
     CALL clock_getres
@@ -1169,6 +1192,8 @@ system_name:
     .asciz "DCPU-32"
 machine_name:
     .asciz "dcpu32"
+memory_mode:
+    .asciz "w+"
 tty_path:
     .asciz "/dev/tty"
 passed:

@@ -177,6 +177,8 @@ char *check_secure_environment(void) {
     return secure_getenv("MODE");
 }
 _Static_assert(sizeof(fpos_t) == sizeof(off_t), "stdio positions");
+_Static_assert(_Generic(&fmemopen, FILE *(*)(void *, size_t, const char *): 1, default: 0),
+               "fmemopen ABI");
 int check_formatted(char *text, size_t size, const char *format, ...) {
     va_list args;
     va_start(args, format);
