@@ -158,7 +158,7 @@ pub struct Screen {
     bottom: usize,
     left: usize,
     right: usize,
-    lr_mode: bool,
+    pub(super) lr_mode: bool,
     wrap_pending: bool,
     saved: Option<Saved>,
     pub rendition: Rendition,
@@ -639,9 +639,7 @@ impl Screen {
         self.cursor_visible = true;
         self.top = 0;
         self.bottom = self.rows - 1;
-        self.left = 0;
-        self.right = self.cols - 1;
-        self.wrap_pending = false;
+        self.set_lr_mode(false);
         self.saved = None;
         self.rendition = Rendition::default();
     }

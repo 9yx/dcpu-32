@@ -128,7 +128,6 @@ pub struct Terminal {
     last_glyph: Option<Glyph>,
     conformance: u16,
     vt52: Option<Vt52>,
-    lr_mode: bool,
     rectangular: bool,
     status: StatusLine,
 }
@@ -156,7 +155,6 @@ impl Default for Terminal {
             last_glyph: None,
             conformance: 64,
             vt52: None,
-            lr_mode: false,
             rectangular: false,
             status,
         }
@@ -323,7 +321,6 @@ impl Terminal {
         self.application_cursor = false;
         self.application_keypad = false;
         self.keyboard_locked = false;
-        self.lr_mode = false;
         self.rectangular = false;
         self.last_glyph = None;
     }
@@ -378,6 +375,7 @@ impl Terminal {
     fn csi(&mut self, c: Command, out: &mut Vec<u8>) {
         let p = c.param(0);
         let n = usize::from(p.max(1));
+        let lr_mode = self.screen.lr_mode;
         let s = if self.status.selected { &mut self.status.editor } else { &mut self.screen };
         match (c.private, c.intermediates, c.final_byte) {
             (0, [0, 0], b'A') => s.move_by(-(n as isize), 0),
@@ -429,7 +427,7 @@ impl Terminal {
             (0, [b'\'', 0], b'}') => s.insert_columns(n),
             (0, [b'\'', 0], b'~') => s.delete_columns(n),
             (0, [0, 0], b'r') => s.set_margins(n, usize::from(c.param(1))),
-            (0, [0, 0], b's') if self.lr_mode => s.set_lr_margins(n, usize::from(c.param(1))),
+            (0, [0, 0], b's') if lr_mode => s.set_lr_margins(n, usize::from(c.param(1))),
             (0, [0, 0], b's') if p == 0 => self.save(),
             (0, [0, 0], b'u') if p == 0 => self.restore(),
             (0, [0, 0], b'b') => {
@@ -595,7 +593,6 @@ impl Terminal {
                 let cols = if on { 132 } else { 80 };
                 self.screen.set_columns(cols);
                 self.status.editor.set_columns(cols);
-                self.lr_mode = false;
             }
             (b'?', 5) => self.screen.reverse_video = on,
             (b'?', 6) => self.editor().set_origin(on),
@@ -608,10 +605,7 @@ impl Terminal {
             (b'?', 64) => self.screen.set_page_coupled(on),
             (b'?', 66) => self.application_keypad = on,
             (b'?', 67) => self.backarrow_bs = on,
-            (b'?', 69) => {
-                self.lr_mode = on;
-                self.screen.set_lr_mode(on);
-            }
+            (b'?', 69) => self.screen.set_lr_mode(on),
             _ => {}
         }
     }
@@ -633,7 +627,7 @@ impl Terminal {
             (b'?', 64) => self.screen.page_coupled,
             (b'?', 66) => self.application_keypad,
             (b'?', 67) => self.backarrow_bs,
-            (b'?', 69) => self.lr_mode,
+            (b'?', 69) => self.screen.lr_mode,
             _ => return 0,
         };
         if set {
@@ -1110,6 +1104,17 @@ mod tests {
         assert_eq!((t.screen.page_count(), t.screen.display_rows()), (3, 24));
         t.feed(b"\x1b[3 P");
         assert_eq!(t.screen.cell(23, 0).unwrap().ch, 'C');
+    }
+
+    #[test]
+    fn soft_reset_reenables_double_width_after_margin_mode() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[?69h\x1b[4;12s\x1b#6");
+        assert_eq!(t.screen.line_size(0), LineSize::Single);
+        assert_eq!(t.feed(b"\x1b[!p\x1b[?69$p"), b"\x1b[?69;2$y");
+        assert_eq!(t.screen.lr_margins(), (1, 80));
+        t.feed(b"\x1b#6");
+        assert_eq!(t.screen.line_size(0), LineSize::DoubleWidth);
     }
 
     #[test]
