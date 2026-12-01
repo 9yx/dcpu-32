@@ -310,6 +310,9 @@ impl Tree for TmpExport<'_> {
         if !set_times && !request.ctime && owners.is_none() && mode.is_none() && request.size.is_none() {
             return Ok(());
         }
+        if access.mode & S_IFMT == crate::stat::S_IFIFO && request == SetAttributes::access_now() {
+            return self.fs.mark_accessed(node);
+        }
         let now = self.fs.now()?;
         if let Some(size) = request.size {
             // A size failure must precede ownership or permission changes.

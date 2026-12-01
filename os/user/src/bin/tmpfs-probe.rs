@@ -407,7 +407,9 @@ fn check_path_limit() {
 
 fn check_deep_special(dir: i32) {
     use dcpu32_user::{
-        mkfifoat,
+        futimens, mkfifoat, readv, writev, EAGAIN, WNOHANG,
+        stat::Timespec,
+        time::{clock_settime, CLOCK_REALTIME},
         socket::{accept, bind, connect, listen, socket, UnixAddress, AF_UNIX, SOCK_STREAM},
         stat::{S_IFIFO, S_IFMT},
         symlinkat, EADDRINUSE, O_NONBLOCK,
@@ -420,11 +422,57 @@ fn check_deep_special(dir: i32) {
     assert_eq!(fstatat(dir, pipe, 0).unwrap().st_mode & S_IFMT, S_IFIFO);
     let reader = openat(dir, pipe, O_RDONLY | O_NONBLOCK, 0).unwrap();
     let writer = openat(dir, pipe, O_WRONLY | O_NONBLOCK, 0).unwrap();
+    let now = 1_700_000_000;
+    let old = Timespec::new(now - 100, 0);
+    clock_settime(CLOCK_REALTIME, Timespec::new(now, 0)).unwrap();
+    futimens(reader, Some([old; 2])).unwrap();
+    let before = fstat(reader).unwrap();
     let mut byte = [0];
-    assert_eq!(write(writer, b"p"), Ok(1));
-    assert_eq!(read(reader, &mut byte), Ok(1));
-    assert_eq!(&byte, b"p");
+    assert_eq!(read(reader, &mut []), Ok(0));
+    assert_eq!(read(reader, &mut byte), Err(EAGAIN));
+    assert_eq!(write(writer, b""), Ok(0));
+    assert_eq!(fstat(reader).unwrap(), before);
+
+    clock_settime(CLOCK_REALTIME, Timespec::new(now + 4, 0)).unwrap();
+    assert_eq!(writev(writer, &[b"p", b"q"]), Ok(2));
+    let written = fstat(reader).unwrap();
+    assert_eq!(written.st_atim, old);
+    assert_eq!(written.st_mtim.tv_sec, now + 4);
+    assert_eq!(written.st_ctim.tv_sec, now + 4);
+
+    clock_settime(CLOCK_REALTIME, Timespec::new(now + 8, 0)).unwrap();
+    let mut last = [0];
+    assert_eq!(readv(reader, &mut [&mut byte, &mut last]), Ok(2));
+    assert_eq!((byte, last), (*b"p", *b"q"));
+    let consumed = fstat(reader).unwrap();
+    assert_eq!(consumed.st_atim.tv_sec, now + 8);
+    assert_eq!(consumed.st_mtim, written.st_mtim);
+    assert_eq!(consumed.st_ctim, written.st_ctim);
+
+    fcntl(reader, F_SETFL, 0).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(writer).unwrap();
+        assert_eq!(read(reader, &mut byte), Ok(1));
+        assert_eq!(byte, *b"r");
+        assert_eq!(fstat(reader).unwrap().st_atim.tv_sec, now + 12);
+        exit(0);
+    }
+    for _ in 0..16 {
+        assert_eq!(waitpid(child, WNOHANG), Ok((0, 0)));
+    }
+    assert_eq!(fstat(reader).unwrap(), consumed);
+    clock_settime(CLOCK_REALTIME, Timespec::new(now + 12, 0)).unwrap();
+    assert_eq!(write(writer, b"r"), Ok(1));
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    let resumed = fstat(reader).unwrap();
+
     close(writer).unwrap();
+    clock_settime(CLOCK_REALTIME, Timespec::new(now + 16, 0)).unwrap();
+    assert_eq!(read(reader, &mut byte), Ok(0));
+    let eof = fstat(reader).unwrap();
+    assert_eq!(eof.st_atim.tv_sec, now + 16);
+    assert_eq!(eof.st_ctim, resumed.st_ctim);
     close(reader).unwrap();
     unlinkat(dir, pipe, 0).unwrap();
 

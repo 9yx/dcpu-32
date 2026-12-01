@@ -671,6 +671,11 @@ impl ArchivePort for ArchiveMount<'_> {
         }
     }
 
+    fn mark_accessed(&mut self, handle: RemoteHandle) -> Result<(), u32> {
+        let fid = self.file(handle)?.file.fid;
+        self.client.setattr(fid, super::SetAttributes::access_now())
+    }
+
     fn set_metadata(&mut self, object: RemoteObject<'_>, change: MetadataChange) -> Result<(), u32> {
         let request = super::SetAttributes {
             mode: change.mode,

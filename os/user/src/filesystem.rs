@@ -207,6 +207,10 @@ pub trait ArchivePort {
     fn stat_open(&mut self, _handle: RemoteHandle) -> Result<Option<Stat>, u32> {
         Ok(None)
     }
+    fn mark_accessed(&mut self, _handle: RemoteHandle) -> Result<(), u32> {
+        Err(crate::ENOTSUP)
+    }
+
     fn set_metadata(&mut self, _object: RemoteObject<'_>, _change: MetadataChange) -> Result<(), u32> {
         Err(EROFS)
     }
@@ -286,6 +290,7 @@ pub trait TemporaryPort {
     fn is_symlink(&mut self, node: TmpNode) -> bool;
     fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32>;
     fn chmod(&mut self, node: TmpNode, mode: u32) -> Result<(), u32>;
+    fn mark_accessed(&mut self, node: TmpNode) -> Result<(), u32>;
     fn set_times(&mut self, node: TmpNode, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32>;
     fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) -> Result<(), u32>;
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32>;
@@ -372,6 +377,10 @@ impl TemporaryPort for TmpFs<'_> {
         let now = self.now()?;
         TmpFs::chown(self, node, uid, gid, now);
         Ok(())
+    }
+
+    fn mark_accessed(&mut self, node: TmpNode) -> Result<(), u32> {
+        TmpFs::mark_accessed(self, node)
     }
 
     fn set_times(&mut self, node: TmpNode, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32> {
@@ -1210,6 +1219,21 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         let change = MetadataChange { times, ..MetadataChange::default() };
         self.mount(false)?.set_metadata(remote.ok_or(EROFS)?, change)
+    }
+
+    pub(crate) fn record_fifo_io(&mut self, node: Node, end: End) {
+        let times = [TimeUpdate::Omit, TimeUpdate::Now];
+        // The data transfer has already committed, even if the timestamp update fails.
+        let _ = match (node, end) {
+            (Node::Tmp(node), End::Read) => self.temp().mark_accessed(node),
+            (Node::Tmp(node), End::Write) => self.temp().set_times(node, times),
+            (Node::Remote(_, Some(handle)), End::Read) => self.mount(false)
+                .and_then(|mount| mount.mark_accessed(handle)),
+            (Node::Remote(_, Some(handle)), End::Write) => self.mount(false).and_then(|mount| {
+                mount.set_metadata(RemoteObject::Open(handle), MetadataChange { times, ..Default::default() })
+            }),
+            _ => Ok(()),
+        };
     }
 
     fn metadata_object<'b>(&self, node: Node, resolved: Option<RemoteObject<'b>>) -> Result<RemoteObject<'b>, u32> {

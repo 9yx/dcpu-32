@@ -107,6 +107,11 @@ pub struct SetAttributes {
 }
 
 impl SetAttributes {
+    /// A mounted FIFO uses this request after completing a read in the POSIX service.
+    pub(super) fn access_now() -> Self {
+        Self { times: [TimeUpdate::Now, TimeUpdate::Omit], ..Self::default() }
+    }
+
     pub(super) fn encode(self, body: &mut Writer<'_>) -> Option<()> {
         let [atime, mtime] = self.times;
         let mut valid = time_mask(atime, SET_ATIME, SET_ATIME_VALUE)

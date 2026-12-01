@@ -487,6 +487,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 let reply = process.pipe.submit(&mut process.descriptors, &mut self.files, io, self.scratch, |bytes| {
                     copy_output(caller, bytes)
                 });
+                if let Some((index, end)) = io.completed_fifo_io(reply) {
+                    self.fs.record_fifo_io(self.files.file(index).node, end);
+                }
                 if reply.is_none() {
                     let deadline = if let Some(deadline) = fixed_deadline {
                         Ok(deadline)
@@ -778,9 +781,14 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         self.files.pipes.fifo_opened(wait.fifo, wait.before)
                             .then_some([0, wait.fd, 0, 0])
                     } else {
-                        process.pipe.resume(&mut process.descriptors, &mut self.files, self.scratch, |bytes| {
+                        let pending = process.pipe.pending();
+                        let reply = process.pipe.resume(&mut process.descriptors, &mut self.files, self.scratch, |bytes| {
                             copy(caller, bytes)
-                        })
+                        });
+                        if let Some((index, end)) = pending.and_then(|io| io.completed_fifo_io(reply)) {
+                            self.fs.record_fifo_io(self.files.file(index).node, end);
+                        }
+                        reply
                     }
                 }
             };

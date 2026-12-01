@@ -436,10 +436,16 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.client.setattr(anchor, SetAttributes { uid: Some(uid), gid: Some(gid), ..SetAttributes::default() })
     }
 
+    fn mark_accessed(&mut self, node: TmpNode) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
+        let anchor = self.fids(node)?.anchor;
+        self.client.setattr(anchor, SetAttributes::access_now())
+    }
+
     fn set_times(&mut self, node: TmpNode, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
         let anchor = self.fids(node)?.anchor;
-        self.client.setattr(anchor, SetAttributes { times, ..SetAttributes::default() })
+        self.client.setattr(anchor, SetAttributes { times, ctime: true, ..SetAttributes::default() })
     }
 
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32> {

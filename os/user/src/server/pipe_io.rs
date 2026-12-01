@@ -15,20 +15,35 @@ use packet::{PacketRead, PacketWrite};
 
 #[derive(Clone, Copy)]
 pub(super) enum PipeIo {
-    Read { index: usize, count: usize, wait: bool, nonblocking: bool },
+    Read { index: usize, count: usize, wait: bool, nonblocking: bool, fifo: Option<usize> },
     ReadBuffer {
         index: usize, count: usize, peek: bool, vector: bool, nonblocking: bool,
-        control: Option<ReceiveControl>,
+        control: Option<ReceiveControl>, fifo: Option<usize>,
     },
     Write {
         index: usize, count: usize, large: bool, stream: bool, no_signal: bool,
-        remaining: usize, nonblocking: bool,
+        remaining: usize, nonblocking: bool, fifo: Option<usize>,
     },
     PacketRead(PacketRead),
     PacketWrite(PacketWrite),
 }
 
 impl PipeIo {
+    pub(super) fn completed_fifo_io(self, reply: Option<Message>) -> Option<(usize, End)> {
+        let [errno, transferred, _, _] = reply?;
+        if errno != 0 {
+            return None;
+        }
+        match self {
+            // Inline continuations belong to the read that already marked access.
+            Self::Read { count, fifo, wait: true, .. } | Self::ReadBuffer { count, fifo, .. } if count != 0 => {
+                fifo.map(|index| (index, End::Read))
+            }
+            Self::Write { fifo, .. } if transferred != 0 => fifo.map(|index| (index, End::Write)),
+            _ => None,
+        }
+    }
+
     pub(super) fn end(self) -> End {
         match self {
             Self::Write { .. } | Self::PacketWrite(_) => End::Write,
@@ -114,6 +129,10 @@ impl PipeState {
         reply
     }
 
+    pub(super) fn pending(&self) -> Option<PipeIo> {
+        self.pending
+    }
+
     pub(super) fn cancel(&mut self) -> bool {
         self.pending.take().is_some()
     }
@@ -134,7 +153,7 @@ impl PipeState {
         match io {
             PipeIo::PacketRead(read) => read.try_receive(descriptors, files, scratch, copy),
             PipeIo::PacketWrite(write) => write.try_send(files, &self.write.bytes, self.rights.as_ref()),
-            PipeIo::Read { index, count, wait, nonblocking } => {
+            PipeIo::Read { index, count, wait, nonblocking, .. } => {
                 let mut bytes = [0; INLINE];
                 let count = files.pending_rights(index, count).map_or(count, |(limit, _)| limit);
                 let result = files.pipes.get(index).read(&mut bytes[..count], wait, nonblocking)?;
@@ -146,7 +165,7 @@ impl PipeState {
                     Err(errno) => [errno, 0, 0, 0],
                 })
             }
-            PipeIo::ReadBuffer { index, count, peek, vector, nonblocking, control } => {
+            PipeIo::ReadBuffer { index, count, peek, vector, nonblocking, control, .. } => {
                 let prefix = control.map_or(0, |control| control.capacity * 4);
                 let control_only = count == 0 && prefix != 0;
                 let packet = files.pending_rights(index, count.max(usize::from(control_only)));
@@ -197,7 +216,7 @@ impl PipeState {
                 let status = if placed < offered { MSG_CTRUNC as u32 } else { 0 };
                 Some([0, result, placed as u32, status])
             }
-            PipeIo::Write { index, count, large, stream, no_signal, remaining, nonblocking } => {
+            PipeIo::Write { index, count, large, stream, no_signal, remaining, nonblocking, .. } => {
                 let prefix = self.rights.as_ref().map_or(0, |rights| rights.len() * 4);
                 if prefix != 0 && count != 0 && !files.pipes.get(index).write_disconnected() && files.rights_full() {
                     return Some([ENOBUFS, 0, 0, 0]);
@@ -289,6 +308,7 @@ impl PipeState {
                 if direction == End::Read {
                     return PipeRequest::Io(PipeIo::ReadBuffer {
                         index, count, peek: false, vector: true, nonblocking, control: None,
+                        fifo: fifo_description(files, Ok(file)),
                     });
                 }
                 if let Err(errno) = copy_input(&mut self.write.bytes[..count]) {
@@ -299,6 +319,7 @@ impl PipeState {
                 return PipeRequest::Io(PipeIo::Write {
                     index, count, large, stream, no_signal: false, nonblocking,
                     remaining: if blocking_pipe { size } else { 0 },
+                    fifo: fifo_description(files, Ok(file)),
                 });
             }
             READ_BUFFER | SOCKET_RECV if header == READ_BUFFER || op == SOCKET_RECV => {
@@ -327,7 +348,7 @@ impl PipeState {
                 return PipeRequest::Io(PipeIo::ReadBuffer {
                     index: input, count, peek, vector: socket_vector,
                     nonblocking: socket_flags & SOCKET_DONTWAIT != 0 || nonblocking(files),
-                    control: socket_vector.then_some(ReceiveControl { capacity, fd_flags: rights_fd_flags(socket_flags) }),
+                    control: socket_vector.then_some(ReceiveControl { capacity, fd_flags: rights_fd_flags(socket_flags) }), fifo: None,
                 });
             }
             WRITE_FILE_BUFFER | SOCKET_SEND if header == WRITE_FILE_BUFFER || op == SOCKET_SEND
@@ -363,7 +384,7 @@ impl PipeState {
                 }
                 let no_signal = socket_flags & MSG_NOSIGNAL != 0;
                 return PipeRequest::Io(PipeIo::Write {
-                    index: output, count: size - prefix, large: false, stream, no_signal, remaining: 0,
+                    index: output, count: size - prefix, large: false, stream, no_signal, remaining: 0, fifo: None,
                     nonblocking: socket_flags & SOCKET_DONTWAIT != 0 || nonblocking(files),
                 });
             }
@@ -371,6 +392,7 @@ impl PipeState {
                 Some(index) if count <= INLINE => {
                     return PipeRequest::Io(PipeIo::Read {
                         index, count, wait: op == READ, nonblocking: nonblocking(files),
+                        fifo: fifo_description(files, file),
                     });
                 }
                 _ if op == READ => return PipeRequest::Other,
@@ -382,7 +404,7 @@ impl PipeState {
                     self.write.bytes[..INLINE].copy_from_slice(bytes.as_flattened());
                     return PipeRequest::Io(PipeIo::Write {
                         index, count, large: false, stream, no_signal: false, remaining: 0,
-                        nonblocking: nonblocking(files),
+                        nonblocking: nonblocking(files), fifo: fifo_description(files, file),
                     });
                 }
                 _ => return PipeRequest::Other,
@@ -407,6 +429,7 @@ impl PipeState {
                     return PipeRequest::Io(PipeIo::Write {
                         index, count: size, large, stream: false, no_signal: false, remaining: 0,
                         nonblocking: file.is_ok_and(|file| files.is_nonblocking(file)),
+                        fifo: fifo_description(files, file),
                     });
                 }
                 Ok(false) => Ok(0),
@@ -427,6 +450,11 @@ fn rights_fd_flags(flags: i32) -> u8 {
         | u32::from(flags & SOCKET_RIGHTS_CLOFORK != 0) * FD_CLOFORK) as u8
 }
 
+fn fifo_description(files: &mut OpenFiles, file: Result<OpenFile, u32>) -> Option<usize> {
+    let Ok(OpenFile::Filesystem(index)) = file else { return None };
+    files.file(index).fifo.map(|_| index)
+}
+
 fn not_socket(file: Result<OpenFile, u32>) -> PipeRequest {
     PipeRequest::Reply([file.err().unwrap_or(ENOTSOCK), 0, 0, 0])
 }
@@ -444,7 +472,7 @@ mod tests {
         let mut state = PipeState::new();
         let mut scratch = [0; 32];
         let message = b"socket queue";
-        let io = PipeIo::ReadBuffer { index, count: scratch.len(), peek: false, vector: false, nonblocking: false, control: None };
+        let io = PipeIo::ReadBuffer { index, count: scratch.len(), peek: false, vector: false, nonblocking: false, control: None, fifo: None };
 
         assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| unreachable!()), None);
         assert_eq!(files.pipes.get(index).write(message, false, true, false), Some(Ok(message.len())));

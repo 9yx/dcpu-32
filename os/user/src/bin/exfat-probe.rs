@@ -450,6 +450,29 @@ fn check_fifo(create: bool) {
     let reader = openat(dir, name, O_RDONLY | O_NONBLOCK, 0).unwrap();
     let writer = openat(dir, alias, O_WRONLY | O_NONBLOCK, 0).unwrap();
     if create {
+        use dcpu32_user::time::{clock_settime, CLOCK_REALTIME};
+        let now = 1_700_000_000;
+        let old = Timespec::new(now - 100, 0);
+        futimens(reader, Some([old; 2])).unwrap();
+        let before = fstat(reader).unwrap();
+
+        clock_settime(CLOCK_REALTIME, Timespec::new(now + 4, 0)).unwrap();
+        assert_eq!(write(writer, b"timestamps"), Ok(10));
+        let written = fstat(reader).unwrap();
+        assert_eq!(written.st_atim, old);
+        assert_eq!(written.st_mtim.tv_sec, now + 4);
+        assert_eq!(written.st_ctim.tv_sec, now + 4);
+        assert_ne!(written.st_ctim, before.st_ctim);
+
+        clock_settime(CLOCK_REALTIME, Timespec::new(now + 8, 0)).unwrap();
+        let mut bytes = [0; 10];
+        assert_eq!(read(reader, &mut bytes), Ok(bytes.len()));
+        assert_eq!(&bytes, b"timestamps");
+        let accessed = fstatat(dir, alias, 0).unwrap();
+        assert_eq!(accessed.st_atim.tv_sec, now + 8);
+        assert_eq!(accessed.st_mtim, written.st_mtim);
+        assert_eq!(accessed.st_ctim, written.st_ctim);
+
         unlinkat(dir, alias, 0).unwrap();
         unlinkat(dir, name, 0).unwrap();
         assert_eq!(fstat(reader).unwrap().st_nlink, 0);

@@ -993,8 +993,10 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             mode,
             ..previous
         };
-        let status_changed = request.ctime || request.times != [TimeUpdate::Omit; 2];
-        let other_changed = request.size.is_some() || status_changed;
+        let set_times = request.times != [TimeUpdate::Omit; 2];
+        let access_only = file.entry.is_fifo() && request == SetAttributes::access_now();
+        let status_changed = request.ctime || (set_times && !access_only);
+        let other_changed = request.size.is_some() || set_times || status_changed;
         if unix == previous && !other_changed {
             return Ok(());
         }
@@ -1023,7 +1025,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
                 self.filesystem.validate_texfat_length(size)?;
             }
             let size_changed = request.size.is_some_and(|size| size != file.entry.stream.data_length);
-            let changed = unix != previous || status_changed || size_changed;
+            let changed = unix != previous || status_changed || set_times || size_changed;
             let prepare_parent = changed && !self.texfat_update_can_skip_conversion(file, size_changed);
             self.update_entry(node, prepare_parent, |fs, parent, entry| {
                 fs.set_texfat_attributes(
@@ -1052,7 +1054,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             self.nodes[node.0 as usize].as_mut().unwrap().entry = entry;
         }
         if other_changed {
-            if status_changed || request.size != Some(file.entry.stream.data_length) {
+            if status_changed || request.size.is_some_and(|size| size != file.entry.stream.data_length) {
                 self.ensure_ctime(node)?;
             }
             let parent = file.linked.then(|| self.node(file.parent).entry.stream);

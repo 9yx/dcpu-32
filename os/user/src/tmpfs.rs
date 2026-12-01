@@ -533,7 +533,7 @@ impl<'a> TmpFs<'a> {
         Ok(())
     }
 
-    fn mark_accessed(&mut self, node: TmpNode) -> Result<(), u32> {
+    pub(crate) fn mark_accessed(&mut self, node: TmpNode) -> Result<(), u32> {
         self.inode_mut(node).times[0] = self.now()?;
         Ok(())
     }
