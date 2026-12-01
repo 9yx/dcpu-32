@@ -64,6 +64,28 @@ def suite():
     yield Case("call-rom", ".word 0x9c000001,0xc8000000,0x48700011,0xa3380000",
                {"pc": 8, "phase": 2, "L": 4, "B": 17}, rows=4)
     yield random_alu()
+    yield Case("cas-register-aliases", """
+        ADDI A,ZERO,0x1000
+        ADDI B,ZERO,0x2468
+        STW A,[A]
+        CAS A,A,B
+        CAS A,A,B
+        ADDI I,ZERO,0x1000
+        CAS B,I,B
+        CAS B,I,I
+        LDW X,[I]
+        STW ZERO,[I]
+        CAS ZERO,I,B
+        LDW C,[I]
+        HALT
+    """, {"pc": 52, "phase": 2, "A": 0x2468, "B": 0x2468,
+          "C": 0x2468, "X": 0x1000, "ZERO": 0}, witnesses=(
+        {"pc": 16, "A": 0x1000, "tag": 1, "pa": 0x1000, "width": 4, "value": 0x2468},
+        {"pc": 20, "A": 0x2468, "tag": 0},
+        {"pc": 28, "B": 0x2468, "tag": 1, "pa": 0x1000, "width": 4, "value": 0x2468},
+        {"pc": 32, "B": 0x2468, "tag": 1, "pa": 0x1000, "width": 4, "value": 0x1000},
+        {"pc": 44, "ZERO": 0, "tag": 1, "pa": 0x1000, "width": 4, "value": 0x2468},
+    ), rows=13)
     yield Case("memory-branches", """
         NOP
         LI A,0x8000ffff
@@ -472,6 +494,14 @@ def user_protection_cases():
         {"phase": 2, "cause": 11, "epc": 0x400000, "badaddr": 0x401000, "A": 1, "X": 42},
         events=((0, "rx", 42),),
         witnesses=({"cause": 11, "epc": 0x400000, "badaddr": 0x401000, "tag": 0},))
+    yield Case("user-cas-mmio-no-read", user_image("CAS A,B,C", pte=0xffff2017,
+        handler="LI I,0xffff2000\nLDW X,[I]\nHALT"),
+        {"phase": 2, "cause": 12, "epc": 0x400000, "badaddr": 0x401000, "A": 1, "X": 1},
+        events=((0, "rx", 1),),
+        witnesses=(
+            {"pc": 0x100, "cause": 12, "epc": 0x400000, "badaddr": 0x401000, "A": 1, "tag": 0},
+            {"X": 1, "tag": 2, "pa": 0xffff2000, "width": 4, "value": 1},
+        ))
     # Query the same UART FIFO after a U-mode bad width; failed MMIO cannot consume a byte.
     yield Case("user-uart-atomic", user_image("LDW Y,[B]\nLDBU Z,[B]", pte=0xffff2017,
         handler="LI I,0xffff2000\nLDW X,[I]\nHALT"),
