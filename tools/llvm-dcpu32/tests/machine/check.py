@@ -192,6 +192,35 @@ def main():
         if jump & 0x3ffffff != 0x3fffffe or branch & 0x3ffff != 0x3fffd:
             raise AssertionError("wrapped local targets must encode word displacements -2 and -3")
 
+        # The external symbol lands immediately after the branch. Its RELA
+        # addend therefore equals the byte displacement from the next PC.
+        destination = work / "destination.s"
+        destination.write_text(".text\n.globl destination\ndestination: HALT\n")
+        dest_obj = destination.with_suffix(".o")
+        run(*mc, destination, "-o", dest_obj, env=env)
+        branch_src = work / "branch.s"
+        linked_branch = work / "branch.elf"
+        for instruction, bits in [("BEQ A,B,", 18), ("JMP ", 26)]:
+            span = 1 << (bits + 1)
+            mask = (1 << bits) - 1
+            for delta in [-span, span - 4, -span - 4, span, 2]:
+                branch_src.write_text(f".text\n.globl _start\n_start: {instruction}destination{delta:+}\n")
+                assemble(branch_src)
+                args = [TOOLS / "dcpu32-ld", obj, dest_obj, "-o", linked_branch]
+                if -span <= delta < span and delta % 4 == 0:
+                    run(*args)
+                    previous = linked_branch.read_bytes()
+                    entry, phoff = struct.unpack_from("<II", previous, 24)
+                    _, offset, va = struct.unpack_from("<III", previous, phoff)
+                    encoded, = struct.unpack_from("<I", previous, offset + entry - va)
+                    if encoded & mask != (delta // 4) & mask:
+                        raise AssertionError(f"incorrect PC{bits} field for {delta}")
+                else:
+                    failed = subprocess.run(args, capture_output=True, text=True)
+                    if (failed.returncode <= 0 or f"PC{bits} relocation" not in failed.stderr
+                            or linked_branch.read_bytes() != previous):
+                        raise AssertionError(f"incorrect PC{bits} rejection for {delta}: {failed.stderr}")
+
         invalid = work / "invalid.s"
         for line, message in [("ADDI A,B,131072", "immediate does not fit"),
                               ("STW R16,[SP]", "expected DCPU32 register"),
@@ -284,7 +313,7 @@ def main():
                 if result.stdout != "A" or "Halted" not in result.stderr or "cause=0x1 " not in result.stderr:
                     raise AssertionError(f"unexpected guest output {result.stdout!r}: {result.stderr}")
         check_switch_tables(work, llc, mc, env, emu, handler)
-    print("51 machine encodings, alias layout, 3 assembler errors, and 4 frame ABI runs passed")
+    print("51 machine encodings, alias layout, 10 branch relocation cases, 3 assembler errors, and 4 frame ABI runs passed")
 
 
 if __name__ == "__main__":
