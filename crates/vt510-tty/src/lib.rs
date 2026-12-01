@@ -285,6 +285,13 @@ fn keyboard(term: &Terminal, event: KeyEvent) -> (bool, Vec<u8>) {
     )
 }
 
+fn handle_key(term: &Terminal, event: KeyEvent, halted: bool) -> (bool, Vec<u8>) {
+    if halted && event.code == KeyCode::Enter && event.kind != KeyEventKind::Release {
+        return (false, vec![]);
+    }
+    keyboard(term, event)
+}
+
 /// Owns the alternate screen and raw-input lifetime on the opening thread.
 pub struct Tty {
     out: Stdout,
@@ -330,6 +337,15 @@ impl Tty {
 
     /// Returns (still open, guest input). A bounded poll leaves time for the CPU.
     pub fn poll(&mut self, term: &Terminal) -> Result<(bool, Vec<u8>), String> {
+        self.poll_keys(term, false)
+    }
+
+    /// Keep processing host events after HALT, with Enter as a local exit key.
+    pub fn poll_final(&mut self, term: &Terminal) -> Result<bool, String> {
+        self.poll_keys(term, true).map(|(open, _)| open)
+    }
+
+    fn poll_keys(&mut self, term: &Terminal, halted: bool) -> Result<(bool, Vec<u8>), String> {
         let mut bytes = Vec::new();
         for _ in 0..64 {
             if !event::poll(Duration::ZERO).map_err(|e| e.to_string())? {
@@ -337,7 +353,7 @@ impl Tty {
             }
             match event::read().map_err(|e| e.to_string())? {
                 Event::Key(key) => {
-                    let (open, data) = keyboard(term, key);
+                    let (open, data) = handle_key(term, key, halted);
                     if !open {
                         return Ok((false, bytes));
                     }
@@ -384,6 +400,20 @@ impl Drop for Tty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn halt_exit_uses_the_host_enter_event_even_when_keyboard_is_locked() {
+        let mut term = Terminal::default();
+        term.feed(b"\x1b[2h");
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(handle_key(&term, enter, false), (true, vec![]));
+        assert_eq!(handle_key(&term, enter, true), (false, vec![]));
+        let release = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release);
+        assert!(handle_key(&term, release, true).0);
+        term.feed(b"\x1b[2l");
+        let ctrl_m = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL);
+        assert_eq!(handle_key(&term, ctrl_m, true), (true, vec![13]));
+    }
 
     #[test]
     fn physical_keypad_keeps_its_position_in_application_mode() {

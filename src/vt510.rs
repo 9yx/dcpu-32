@@ -124,8 +124,12 @@ impl Session {
     pub(crate) fn show_final(&mut self) -> Result<(), String> {
         self.frontend.draw(&self.terminal)?;
         loop {
-            let (open, keys) = self.frontend.poll(&self.terminal)?;
-            if !open || (matches!(self.frontend, Frontend::Tty(_)) && keys.contains(&13)) {
+            let open = match &mut self.frontend {
+                Frontend::Tty(tty) => tty.poll_final(&self.terminal)?,
+                #[cfg(feature = "sdl3")]
+                Frontend::Sdl(window) => window.poll(&self.terminal)?.0,
+            };
+            if !open {
                 break;
             }
             self.frontend.draw(&self.terminal)?;
