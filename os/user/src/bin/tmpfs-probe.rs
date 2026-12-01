@@ -998,8 +998,14 @@ fn run() -> i32 {
     assert_eq!(&bytes[..4], &[0; 4]);
     assert_eq!(&bytes[4..], &[0xa5; 9]);
     assert_eq!(lseek(truncate, 65535, SEEK_SET), Ok(65535));
-    assert_eq!(write(truncate, b"end"), Ok(1));
+    let alias = dup(truncate).unwrap();
+    assert_eq!(write(alias, b"end"), Ok(1));
+    assert_eq!(lseek(truncate, 0, SEEK_CUR), Ok(65536));
     assert_eq!(write(truncate, b"x"), Err(EFBIG));
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(65536));
+    close(alias).unwrap();
+    assert_eq!(dcpu32_user::pread(fd, &mut bytes[..3], 65535), Ok(1));
+    assert_eq!(bytes[0], b'e');
     assert_eq!(fstat(fd), stat(b"record"));
     assert_eq!(fstat(fd).unwrap().st_size, 65536);
     check_resize(fd);
