@@ -17,10 +17,12 @@ dcpu32_user::entry!(run);
 
 fn run() -> i32 {
     let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
+    let shared_root = dup(root).unwrap();
     let tmp_inode = stat(b"/tmp").unwrap().st_ino;
     let dev_inode = stat(b"/dev").unwrap().st_ino;
     let proc_inode = stat(b"/proc").unwrap().st_ino;
     let mut entries = [DirEntry::EMPTY; 1];
+    let mut after_proc = None;
     for name in [
         b".".as_slice(),
         b"..",
@@ -32,20 +34,27 @@ fn run() -> i32 {
         b"tmp",
         b"dev",
     ] {
-        assert_eq!(read_dir(root, &mut entries, 0), Ok(1));
+        assert_eq!(read_dir(shared_root, &mut entries, 0), Ok(1));
         assert_eq!(entries[0].name(), name);
         match name {
             b"tmp" => assert_eq!((entries[0].d_ino, entries[0].d_type), (tmp_inode, DT_DIR)),
             b"dev" => assert_eq!((entries[0].d_ino, entries[0].d_type), (dev_inode, DT_DIR)),
             b"proc" => {
                 assert_eq!((entries[0].d_ino, entries[0].d_type), (proc_inode, DT_DIR));
-                let cookie = lseek(root, 0, SEEK_CUR).unwrap();
-                assert_eq!(lseek(root, cookie, SEEK_SET), Ok(cookie));
+                after_proc = Some(lseek(root, 0, SEEK_CUR).unwrap());
             }
             _ => (),
         }
     }
     assert_eq!(read_dir(root, &mut entries, 0), Ok(0));
+    assert_eq!(lseek(root, 0, SEEK_SET), Ok(0));
+    assert_eq!(read_dir(shared_root, &mut entries, 0), Ok(1));
+    assert_eq!(entries[0].name(), b".");
+    let after_proc = after_proc.unwrap();
+    assert_eq!(lseek(root, after_proc, SEEK_SET), Ok(after_proc));
+    assert_eq!(read_dir(shared_root, &mut entries, 0), Ok(1));
+    assert_eq!((entries[0].name(), entries[0].d_ino), (b"tmp".as_slice(), tmp_inode));
+    close(shared_root).unwrap();
     close(root).unwrap();
 
     check_process_files();
