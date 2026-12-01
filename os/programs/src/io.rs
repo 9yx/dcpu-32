@@ -11,9 +11,13 @@ pub fn read_byte(fd: i32) -> Result<Option<u8>, u32> {
 
 /// The affirmative response in the C locale starts with y or Y.
 pub fn read_confirmation() -> Result<bool, u32> {
-    let first = read_byte(0)?;
+    read_confirmation_from(0)
+}
+
+pub fn read_confirmation_from(fd: i32) -> Result<bool, u32> {
+    let first = read_byte(fd)?;
     if !matches!(first, None | Some(b'\n')) {
-        while !matches!(read_byte(0)?, None | Some(b'\n')) {}
+        while !matches!(read_byte(fd)?, None | Some(b'\n')) {}
     }
     Ok(matches!(first, Some(b'y' | b'Y')))
 }
