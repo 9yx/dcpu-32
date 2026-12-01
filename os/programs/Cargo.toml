@@ -21,6 +21,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "tee"
+test = false
+bench = false
+
+[[bin]]
 name = "wc"
 test = false
 bench = false
