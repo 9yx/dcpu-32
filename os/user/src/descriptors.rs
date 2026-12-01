@@ -3,8 +3,9 @@ use crate::{
     pipe::{self, End, FifoEnd, Pipes},
     resource::Rlimit,
     socket::{
-        UnixAddress, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_STREAM, SOL_SOCKET, SOMAXCONN,
-        MAX_SOCKET_TIMEOUT, SO_ACCEPTCONN, SO_ERROR, SO_RCVBUF, SO_RCVTIMEO, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE,
+        SocketKind, UnixAddress, DATAGRAM_MAX, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_DGRAM, SOCK_STREAM,
+        SOL_SOCKET, SOMAXCONN, MAX_SOCKET_TIMEOUT, SO_ACCEPTCONN, SO_ERROR, SO_RCVBUF, SO_RCVTIMEO,
+        SO_SNDBUF, SO_SNDTIMEO, SO_TYPE,
     },
     EAGAIN, EBADF, EDOM, EINVAL, EMFILE, ENOPROTOOPT, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK,
     F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
@@ -14,8 +15,10 @@ use crate::{
 use dcpu32_os_abi::MAX_TASKS;
 
 mod connect;
+mod datagram;
 mod rights;
 use connect::ConnectQueue;
+pub(crate) use datagram::DatagramId;
 pub(crate) use rights::RightSet;
 use crate::record_locks::{LockFile, Owner, RecordLocks};
 
@@ -34,6 +37,7 @@ const SOCKETS: usize = OPEN_MAX;
 #[derive(Clone, Copy)]
 pub(crate) struct LocalSocket {
     pub(crate) queues: Option<(usize, usize)>,
+    datagram: Option<datagram::Datagram>,
     pub(crate) binding: Option<(u64, UnixAddress)>,
     pub(crate) peer: UnixAddress,
     connect_error: Option<(u32, bool)>,
@@ -48,7 +52,7 @@ pub(crate) struct LocalSocket {
 impl LocalSocket {
     fn new(nonblocking: bool, queues: Option<(usize, usize)>) -> Self {
         Self {
-            queues, binding: None, peer: UnixAddress::UNNAMED, connect_error: None, nonblocking,
+            queues, datagram: None, binding: None, peer: UnixAddress::UNNAMED, connect_error: None, nonblocking,
             timeout: [0; 2], refs: 1,
             backlog: 0, pending: [0; SOMAXCONN], count: 0,
         }
@@ -60,8 +64,10 @@ impl LocalSocket {
 
     pub(crate) fn option(&mut self, level: i32, name: i32) -> Result<u64, u32> {
         match (level, name) {
-            (SOL_SOCKET, SO_TYPE) => Ok(SOCK_STREAM as u64),
+            (SOL_SOCKET, SO_TYPE) => Ok(if self.datagram.is_some() { SOCK_DGRAM } else { SOCK_STREAM } as u64),
             (SOL_SOCKET, SO_ACCEPTCONN) => Ok(u64::from(self.backlog != 0)),
+            (SOL_SOCKET, SO_SNDBUF) if self.datagram.is_some() => Ok(DATAGRAM_MAX as u64),
+            (SOL_SOCKET, SO_RCVBUF) if self.datagram.is_some() => Ok(datagram::INBOX_BYTES as u64),
             (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => Ok(pipe::CAPACITY as u64),
             (SOL_SOCKET, SO_ERROR) => Ok(u64::from(self.take_error())),
             (SOL_SOCKET, SO_RCVTIMEO) => Ok(self.timeout(End::Read)),
@@ -145,6 +151,7 @@ pub(crate) struct OpenFiles {
     // The two transport fids live until the device mount shuts down.
     boot_console: Option<[RemoteHandle; 2]>,
     sockets: [Option<LocalSocket>; SOCKETS],
+    datagrams: datagram::Datagrams,
     rights: rights::Queues,
     connects: ConnectQueue,
     pub(crate) locks: RecordLocks,
@@ -167,6 +174,7 @@ impl OpenFiles {
             console: [[false; 2]; MAX_TASKS],
             boot_console: None,
             sockets: [None; SOCKETS],
+            datagrams: datagram::Datagrams::new(),
             rights: rights::Queues::new(),
             connects: ConnectQueue::new(),
             locks: RecordLocks::new(),
@@ -360,7 +368,10 @@ impl OpenFiles {
                 socket.refs -= 1;
                 if socket.refs == 0 {
                     self.connects.close(index);
-                    let socket = self.sockets[index].take().unwrap();
+                    let mut socket = self.sockets[index].take().unwrap();
+                    if let Some(datagram) = &mut socket.datagram {
+                        self.datagrams.discard(datagram);
+                    }
                     for &pending in &socket.pending[..usize::from(socket.count)] {
                         self.release_reference(OpenFile::Socket(usize::from(pending)), pid);
                     }
@@ -596,10 +607,15 @@ impl Descriptors {
         Ok((read as u32, write as u32))
     }
 
-    pub(crate) fn socket(&mut self, flags: u32, files: &mut OpenFiles) -> Result<u32, u32> {
+    pub(crate) fn socket(&mut self, kind: SocketKind, flags: u32, files: &mut OpenFiles) -> Result<u32, u32> {
         let fd = self.free_slot_from(0)?;
         let index = files.sockets.iter().position(Option::is_none).ok_or(crate::ENFILE)?;
-        files.sockets[index] = Some(LocalSocket::new(flags & O_NONBLOCK != 0, None));
+        let nonblocking = flags & O_NONBLOCK != 0;
+        let socket = match kind {
+            SocketKind::Stream => LocalSocket::new(nonblocking, None),
+            SocketKind::Datagram => files.datagrams.socket(index, nonblocking)?,
+        };
+        files.sockets[index] = Some(socket);
         self.slots[fd] = Some(OpenFile::Socket(index));
         self.flags[fd] = fd_flags(flags);
         Ok(fd as u32)
@@ -614,6 +630,9 @@ impl Descriptors {
 
     pub(crate) fn listen(&self, fd: u32, backlog: i32, files: &mut OpenFiles) -> Result<u32, u32> {
         let index = self.socket_index(fd)?;
+        if files.datagram_id(index).is_some() {
+            return Err(crate::EOPNOTSUPP);
+        }
         if files.connecting(index) {
             return Err(EINVAL);
         }
@@ -634,6 +653,9 @@ impl Descriptors {
             Err(errno) => return Some(Err(errno)),
         };
         let socket = files.socket(listener);
+        if socket.datagram.is_some() {
+            return Some(Err(crate::EOPNOTSUPP));
+        }
         if socket.backlog == 0 {
             return Some(Err(EINVAL));
         }
@@ -661,7 +683,7 @@ impl Descriptors {
     }
 
     pub(crate) fn socket_pair(
-        &mut self, flags: u32, files: &mut OpenFiles,
+        &mut self, kind: SocketKind, flags: u32, files: &mut OpenFiles,
     ) -> Result<(u32, u32), u32> {
         let first = self.free_slot_from(0)?;
         let second = self.free_slot_from(first + 1)?;
@@ -669,9 +691,15 @@ impl Descriptors {
         let first_socket = available.next().ok_or(crate::ENFILE)?.0;
         let second_socket = available.next().ok_or(crate::ENFILE)?.0;
         let nonblocking = flags & O_NONBLOCK != 0;
-        let (input, output) = files.pipes.create_pair(nonblocking)?;
-        files.sockets[first_socket] = Some(LocalSocket::new(nonblocking, Some((input, output))));
-        files.sockets[second_socket] = Some(LocalSocket::new(nonblocking, Some((output, input))));
+        let (first_endpoint, second_endpoint) = match kind {
+            SocketKind::Stream => {
+                let (input, output) = files.pipes.create_pair(nonblocking)?;
+                (LocalSocket::new(nonblocking, Some((input, output))), LocalSocket::new(nonblocking, Some((output, input))))
+            }
+            SocketKind::Datagram => files.datagram_pair(first_socket, second_socket, nonblocking)?,
+        };
+        files.sockets[first_socket] = Some(first_endpoint);
+        files.sockets[second_socket] = Some(second_endpoint);
         self.slots[first] = Some(OpenFile::Socket(first_socket));
         self.slots[second] = Some(OpenFile::Socket(second_socket));
         self.flags[first] = fd_flags(flags);
@@ -683,6 +711,10 @@ impl Descriptors {
         let index = self.socket_index(fd)?;
         if !matches!(how, SHUT_RD | SHUT_WR | SHUT_RDWR) {
             return Err(EINVAL);
+        }
+        if files.datagram_id(index).is_some() {
+            files.shutdown_datagram(index, how);
+            return Ok(0);
         }
         let (input, output) = files.socket(index).queues.ok_or(ENOTCONN)?;
         if !files.pipes.peer_connected(input, output) {

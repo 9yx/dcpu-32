@@ -54,7 +54,8 @@ fn write_once(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
         return write_with(fd, bytes, call);
     }
     let input = &bytes[..bytes.len().min(dcpu32_os_abi::IO_BUFFER_MAX)];
-    match crate::transport::call_read_buffer(WRITE_FILE_BUFFER, fd as u32, input) {
+    let capped = if bytes.len() > input.len() { (SOCKET_SEND_CAPPED as u32) << 16 } else { 0 };
+    match crate::transport::call_read_buffer(WRITE_FILE_BUFFER | capped, fd as u32, input) {
         Ok(count) if count <= input.len() => return Ok(count),
         Ok(_) => return Err(EIO),
         Err(crate::ENOTSUP) => (),

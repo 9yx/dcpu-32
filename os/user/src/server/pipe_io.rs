@@ -4,12 +4,14 @@ use crate::{
     descriptors::{Descriptors, OpenFile, OpenFiles, RightSet},
     pipe::{End, PIPE_BUF},
     protocol::*,
-    socket::{stream_flags, MSG_CTRUNC, MSG_NOSIGNAL, MSG_PEEK, SCM_MAX_FD},
+    socket::{socket_type, MSG_CTRUNC, MSG_NOSIGNAL, MSG_PEEK, SCM_MAX_FD},
     EAGAIN, EBADF, EINVAL, ENOBUFS, ENOTCONN, ENOTSOCK, EOPNOTSUPP, EPIPE, FD_CLOEXEC, FD_CLOFORK,
 };
 use dcpu32_os_abi::IO_BUFFER_MAX;
 
 const ENOSYS: u32 = 38;
+mod datagram;
+use datagram::{DatagramRead, DatagramWrite};
 
 #[derive(Clone, Copy)]
 pub(super) enum PipeIo {
@@ -22,12 +24,14 @@ pub(super) enum PipeIo {
         index: usize, count: usize, large: bool, stream: bool, no_signal: bool,
         remaining: usize, nonblocking: bool,
     },
+    DatagramRead(DatagramRead),
+    DatagramWrite(DatagramWrite),
 }
 
 impl PipeIo {
     pub(super) fn end(self) -> End {
         match self {
-            Self::Write { .. } => End::Write,
+            Self::Write { .. } | Self::DatagramWrite(_) => End::Write,
             _ => End::Read,
         }
     }
@@ -128,6 +132,8 @@ impl PipeState {
         copy: impl FnOnce(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         match io {
+            PipeIo::DatagramRead(read) => read.try_receive(files, scratch, copy),
+            PipeIo::DatagramWrite(write) => write.try_send(files, &self.write.bytes),
             PipeIo::Read { index, count, wait, nonblocking } => {
                 let mut bytes = [0; INLINE];
                 let count = files.pending_rights(index, count).map_or(count, |(limit, _)| limit);
@@ -232,6 +238,14 @@ impl PipeState {
             self.rights = None;
         }
         let file = descriptors.get(fd);
+        if matches!(op, READ | WRITE | READ_BUFFER | WRITE_FILE_BUFFER | READ_VECTOR | WRITE_VECTOR
+            | SOCKET_SEND | SOCKET_RECV | SOCKET_RECVFROM) {
+            if let Ok(OpenFile::Socket(index)) = file {
+                if let Some(socket) = files.datagram_id(index) {
+                    return self.prepare_datagram(request, socket, index, files, copy_input);
+                }
+            }
+        }
         let stream = matches!(file, Ok(OpenFile::Socket(_)));
         let nonblocking = |files: &mut OpenFiles| file.is_ok_and(|file| files.is_nonblocking(file));
         let queues = match file {
@@ -248,11 +262,15 @@ impl PipeState {
                 Ok((read, write)) => PipeRequest::Reply([0, read, write, 0]),
                 Err(errno) => PipeRequest::Reply([errno, 0, 0, 0]),
             },
-            SOCKETPAIR if header == SOCKETPAIR => return match stream_flags(fd as i32, lo as i32, hi as i32)
-                .and_then(|flags| descriptors.socket_pair(flags, files))
+            SOCKETPAIR if header == SOCKETPAIR => return match socket_type(fd as i32, lo as i32, hi as i32)
+                .and_then(|(kind, flags)| descriptors.socket_pair(kind, flags, files))
             {
                 Ok((first, second)) => PipeRequest::Reply([0, first, second, 0]),
                 Err(errno) => PipeRequest::Reply([errno, 0, 0, 0]),
+            },
+            SOCKET_RECVFROM => return match file {
+                Ok(OpenFile::Socket(_)) => PipeRequest::Reply([EOPNOTSUPP, 0, 0, 0]),
+                _ => not_socket(file),
             },
             READ_VECTOR | WRITE_VECTOR if header == op => {
                 let Some(file) = file.ok() else {
@@ -314,11 +332,13 @@ impl PipeState {
                     control: socket_vector.then_some(ReceiveControl { capacity, fd_flags: fd_flags as u8 }),
                 });
             }
-            WRITE_FILE_BUFFER | SOCKET_SEND if header == WRITE_FILE_BUFFER || op == SOCKET_SEND => {
+            WRITE_FILE_BUFFER | SOCKET_SEND if header == WRITE_FILE_BUFFER || op == SOCKET_SEND
+                || header == WRITE_FILE_BUFFER | ((SOCKET_SEND_CAPPED as u32) << 16) => {
                 let Some((_, output)) = queues else {
                     return if op == SOCKET_SEND { not_socket(file) } else { PipeRequest::Other };
                 };
-                let allowed = MSG_NOSIGNAL | SOCKET_DONTWAIT | if socket_vector { SOCKET_RIGHTS_MASK } else { 0 };
+                let allowed = MSG_NOSIGNAL | SOCKET_DONTWAIT | SOCKET_SEND_CAPPED
+                    | if socket_vector { SOCKET_RIGHTS_MASK } else { 0 };
                 if socket_flags & !allowed != 0 {
                     return PipeRequest::Reply([EOPNOTSUPP, 0, 0, 0]);
                 }
@@ -438,7 +458,7 @@ mod tests {
     fn socket_vectors_use_the_queue_limit_and_preserve_unconsumed_bytes() {
         let mut descriptors = Descriptors::new();
         let mut files = OpenFiles::new();
-        let (sender, receiver) = descriptors.socket_pair(0, &mut files).unwrap();
+        let (sender, receiver) = descriptors.socket_pair(crate::socket::SocketKind::Stream, 0, &mut files).unwrap();
         let mut state = PipeState::new();
         let mut scratch = [0; IO_BUFFER_MAX];
         let request = [SOCKET_SEND | SOCKET_VECTOR, sender, 0, (IO_BUFFER_MAX + 1) as u32];
@@ -473,7 +493,7 @@ mod tests {
         const EFAULT: u32 = 14;
         let mut descriptors = Descriptors::new();
         let mut files = OpenFiles::new();
-        let (sender, receiver) = descriptors.socket_pair(0, &mut files).unwrap();
+        let (sender, receiver) = descriptors.socket_pair(crate::socket::SocketKind::Stream, 0, &mut files).unwrap();
         let (reader, writer) = descriptors.pipe(0, &mut files).unwrap();
         let mut state = PipeState::new();
         let mut scratch = [0; 32];

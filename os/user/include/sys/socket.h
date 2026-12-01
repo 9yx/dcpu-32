@@ -4,6 +4,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 
+#define AF_UNSPEC 0
 #define AF_UNIX 1
 #define AF_LOCAL AF_UNIX
 #define SOCK_STREAM 1
@@ -18,6 +19,7 @@
 #define MSG_OOB 0x0001
 #define MSG_PEEK 0x0002
 #define MSG_CTRUNC 0x0008
+#define MSG_TRUNC 0x0020
 #define MSG_DONTWAIT 0x0040
 #define MSG_EOR 0x0080
 #define MSG_WAITALL 0x0100
@@ -100,6 +102,8 @@ int setsockopt(int socket, int level, int option, const void *value, socklen_t l
 int socketpair(int domain, int type, int protocol, int fds[2]);
 ssize_t send(int socket, const void *buffer, size_t length, int flags);
 ssize_t recv(int socket, void *buffer, size_t length, int flags);
+ssize_t sendto(int socket, const void *buffer, size_t length, int flags, const struct sockaddr *address, socklen_t address_length);
+ssize_t recvfrom(int socket, void *buffer, size_t length, int flags, struct sockaddr *address, socklen_t *address_length);
 ssize_t sendmsg(int socket, const struct msghdr *message, int flags);
 ssize_t recvmsg(int socket, struct msghdr *message, int flags);
 int shutdown(int socket, int how);

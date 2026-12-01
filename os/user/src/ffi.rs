@@ -457,6 +457,9 @@ pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint)
 /// The address contains a readable family and NUL-terminated pathname.
 #[no_mangle]
 pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
+    if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == crate::socket::AF_UNSPEC as u16 {
+        return status_result(crate::socket::disconnect_datagram(fd));
+    }
     status_result(unsafe { unix_address(address, length) }
         .and_then(|address| crate::socket::connect(fd, &address)))
 }
@@ -636,6 +639,54 @@ pub unsafe extern "C" fn recv(
     }
     match unsafe { crate::socket::recv_into(fd, buffer.cast::<u8>(), len, flags) } {
         Ok(count) => count as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
+/// # Safety
+/// Nonempty payload and address buffers must be readable through their supplied lengths.
+#[no_mangle]
+pub unsafe extern "C" fn sendto(
+    fd: c_int, buffer: *const c_void, len: usize, flags: c_int, address: *const c_void, length: c_uint,
+) -> isize {
+    if address.is_null() {
+        return unsafe { send(fd, buffer, len, flags) };
+    }
+    let bytes = if len == 0 {
+        &[]
+    } else if buffer.is_null() || len > isize::MAX as usize {
+        return failure(EFAULT);
+    } else {
+        unsafe { core::slice::from_raw_parts(buffer.cast(), len) }
+    };
+    match unsafe { unix_address(address, length) }.and_then(|address| crate::socket::sendto(fd, bytes, flags, &address)) {
+        Ok(count) => count as isize,
+        Err(errno) => failure(errno as c_int),
+    }
+}
+
+/// # Safety
+/// The payload and nonnull address destinations must be writable and the
+/// nonnull address length must point to a readable and writable capacity.
+#[no_mangle]
+pub unsafe extern "C" fn recvfrom(
+    fd: c_int, buffer: *mut c_void, len: usize, flags: c_int, address: *mut c_void, length: *mut c_uint,
+) -> isize {
+    if address.is_null() {
+        return unsafe { recv(fd, buffer, len, flags) };
+    }
+    if (buffer.is_null() && len != 0) || length.is_null() {
+        return failure(EFAULT);
+    }
+    match unsafe { crate::socket::recvfrom_into(fd, buffer.cast(), len, flags) } {
+        Ok((count, source)) => {
+            if let Some(source) = source {
+                unsafe { output_address(address, length, &source) };
+            } else {
+                unsafe { length.write(0) };
+            }
+            count as isize
+        }
         Err(errno) => failure(errno as c_int),
     }
 }

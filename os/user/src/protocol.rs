@@ -135,6 +135,9 @@ pub(crate) const SOCKET_RIGHTS_CLOFORK: i32 = 1 << 9;
 pub(crate) const SOCKET_DONTWAIT: i32 = 1 << 10;
 pub(crate) const SOCKET_RECV_UNTIL: i32 = 1 << 11;
 pub(crate) const SOCKET_RECV_UNTIMED: i32 = 1 << 12;
+pub(crate) const SOCKET_RECV_FULL_LENGTH: i32 = 1 << 13;
+pub(crate) const SOCKET_SEND_CAPPED: i32 = 1 << 13;
+pub(crate) const SOCKET_RECORD: u32 = 1 << 31;
 pub(crate) const SOCKET: u32 = 79;
 pub(crate) const SOCKET_BIND: u32 = 80;
 pub(crate) const SOCKET_NAME: u32 = 81;
@@ -196,6 +199,9 @@ pub(crate) const SHM_UNLINK: u32 = 120;
 pub(crate) const SOCKET_SET_TIMEOUT: u32 = 121;
 // Snapshot an absolute receive deadline for a multi-request recv(MSG_WAITALL).
 pub(crate) const SOCKET_RECV_DEADLINE: u32 = 122;
+pub(crate) const SOCKET_SENDTO: u32 = 123;
+pub(crate) const SOCKET_RECVFROM: u32 = 124;
+pub(crate) const SOCKET_DISCONNECT: u32 = 125;
 
 pub(crate) const fn terminal_path(device: crate::terminal::TerminalDevice) -> &'static core::ffi::CStr {
     use crate::terminal::TerminalDevice;

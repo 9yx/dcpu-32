@@ -8,7 +8,7 @@ use crate::{
     filesystem::{FileSystem, Node, RemoteObject},
     pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
     pipe::End,
-    socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOCKET_FLAGS},
+    socket::{socket_type, UnixAddress, ADDRESS_BYTES, DATAGRAM_PREFIX, MSG_NOSIGNAL, SOCKET_FLAGS},
     protocol::*,
     resource::{FileSizeLimit, Rlimit, RLIMIT_FSIZE, RLIMIT_NOFILE},
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
@@ -417,9 +417,36 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             0 => None,
             _ => return Some([EINVAL, 0, 0, 0]),
         };
-        match process.pipe.prepare(request, &mut process.descriptors, &mut self.files, |bytes| {
-            copy_input(caller, bytes)
-        }) {
+        let prepared = if operation == SOCKET_SENDTO {
+            process.pipe.reset();
+            let result = (|| {
+                let [header, fd, _, aggregate] = request;
+                let flags = ((header & !SOCKET_VECTOR) >> 16) as i32;
+                if header & SOCKET_VECTOR == 0 || flags & !(MSG_NOSIGNAL | SOCKET_DONTWAIT) != 0 {
+                    return Err(EINVAL);
+                }
+                let count = (aggregate as usize).checked_sub(DATAGRAM_PREFIX).ok_or(EINVAL)?;
+                if count > crate::socket::DATAGRAM_MAX {
+                    return Err(crate::EMSGSIZE);
+                }
+                let index = process.descriptors.socket_index(fd)?;
+                let socket = self.files.datagram_id(index).ok_or(crate::EOPNOTSUPP)?;
+                let mut prefix = [0; DATAGRAM_PREFIX];
+                copy_input(caller, &mut prefix)?;
+                let address = UnixAddress::decode(prefix[1..].get(..prefix[0] as usize).ok_or(EINVAL)?)?;
+                let inode = socket_inode(&mut self.fs, &process.cwd, &process.credentials, &address)?;
+                let target = self.files.datagram_target(inode)?;
+                let nonblocking = flags & SOCKET_DONTWAIT != 0 || self.files.is_nonblocking(OpenFile::Socket(index));
+                Ok(process.pipe.prepare_sendto(socket, target, count, nonblocking, |bytes| copy_input(caller, bytes)))
+            })();
+            match result {
+                Ok(prepared) => prepared,
+                Err(errno) => return Some([errno, 0, 0, 0]),
+            }
+        } else {
+            process.pipe.prepare(request, &mut process.descriptors, &mut self.files, |bytes| copy_input(caller, bytes))
+        };
+        match prepared {
             PipeRequest::Io(io) => {
                 let reply = process.pipe.submit(&mut process.descriptors, &mut self.files, io, self.scratch, |bytes| {
                     copy_output(caller, bytes)
@@ -876,8 +903,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             GETRLIMIT | SETRLIMIT => Err(EINVAL),
             CLOSE => self.descriptors.close(fd, self.files),
-            SOCKET if header == SOCKET => stream_flags(fd as i32, lo as i32, hi as i32)
-                .and_then(|flags| self.descriptors.socket(flags, self.files)),
+            SOCKET if header == SOCKET => socket_type(fd as i32, lo as i32, hi as i32)
+                .and_then(|(kind, flags)| self.descriptors.socket(kind, flags, self.files)),
+            SOCKET_DISCONNECT if header == SOCKET_DISCONNECT && lo == 0 && hi == 0 => {
+                self.descriptors.socket_index(fd).and_then(|index| self.files.connect_datagram(index, None)).map(|()| 0)
+            }
             SOCKET_BIND if header == SOCKET_BIND => self.bind_socket(caller, fd, hi as usize).map(|()| 0),
             SOCKET_LISTEN if header == SOCKET_LISTEN => self.descriptors.listen(fd, lo as i32, self.files),
             SOCKET_GETOPT if header == SOCKET_GETOPT => return socket_value_reply(self.socket_option(fd, lo as i32, hi as i32)),
@@ -1699,14 +1729,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         &mut self, caller: u32, fd: u32, size: usize, clock: fn() -> Result<u64, u32>,
     ) -> Result<Option<usize>, u32> {
         let index = self.descriptors.socket_index(fd)?;
-        self.files.check_connect(index)?;
+        let datagram = self.files.datagram_id(index).is_some();
+        if !datagram {
+            self.files.check_connect(index)?;
+        }
         let address = self.socket_address(caller, size)?;
-        let inode = pathname::with_entry(
-            self.fs, &self.cwd.relative(), self.credentials.effective(),
-            address.path().ok_or(EINVAL)?, FinalLink::Follow,
-            |fs, found| fs.connect_socket(found, self.credentials),
-        )?;
-        self.files.start_connect(index, inode, clock).map(|wait| wait.then_some(index))
+        let inode = socket_inode(self.fs, self.cwd, self.credentials, &address)?;
+        if datagram {
+            let peer = self.files.datagram_target(inode)?;
+            self.files.connect_datagram(index, Some(peer))?;
+            Ok(None)
+        } else {
+            self.files.start_connect(index, inode, clock).map(|wait| wait.then_some(index))
+        }
     }
 
     fn socket_option(&mut self, fd: u32, level: i32, option: i32) -> Result<u64, u32> {
@@ -1716,12 +1751,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn socket_name(&mut self, caller: u32, fd: u32, size: usize, peer: bool) -> Result<u32, u32> {
         let index = self.descriptors.socket_index(fd)?;
-        let socket = self.files.socket(index);
-        let address = if peer {
+        let address = if peer && self.files.datagram_id(index).is_some() {
+            self.files.datagram_peer_name(index)?
+        } else if peer {
+            let socket = self.files.socket(index);
             socket.queues.ok_or(crate::ENOTCONN)?;
             socket.peer
         } else {
-            socket.address()
+            self.files.socket(index).address()
         };
         let bytes = address.bytes();
         let count = bytes.len().min(size);
@@ -2141,6 +2178,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
 fn open_terminal(session: Result<u32, u32>) -> Result<(), u32> {
     session.map(|_| ()).map_err(|errno| if errno == ENOTTY { ENXIO } else { errno })
+}
+
+fn socket_inode<D: BlockDevice>(
+    fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, credentials: &Credentials, address: &UnixAddress,
+) -> Result<u64, u32> {
+    pathname::with_entry(
+        fs, &cwd.relative(), credentials.effective(), address.path().ok_or(EINVAL)?, FinalLink::Follow,
+        |fs, found| fs.connect_socket(found, credentials),
+    )
 }
 
 fn socket_value_reply(result: Result<u64, u32>) -> Message {

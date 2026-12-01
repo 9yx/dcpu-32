@@ -14,15 +14,19 @@ use crate::{
     protocol::{
         READ_PIPE, SHUTDOWN, SOCKET, SOCKETPAIR, SOCKET_ACCEPT, SOCKET_BIND, SOCKET_CONNECT,
         SOCKET_ACCEPT_FLAGS_SHIFT, SOCKET_CONNECT_WAIT, SOCKET_GETOPT, SOCKET_LISTEN, SOCKET_NAME,
-        SOCKET_DONTWAIT, SOCKET_PEER, SOCKET_RECV, SOCKET_RECV_DEADLINE, SOCKET_SEND, SOCKET_SET_TIMEOUT,
+        SOCKET_DISCONNECT, SOCKET_DONTWAIT, SOCKET_PEER, SOCKET_RECV, SOCKET_RECV_DEADLINE,
+        SOCKET_RECV_FULL_LENGTH, SOCKET_RECVFROM, SOCKET_RECORD, SOCKET_SEND, SOCKET_SEND_CAPPED,
+        SOCKET_SENDTO, SOCKET_SET_TIMEOUT, SOCKET_VECTOR,
     },
     select::Timeval,
-    transport::{call, call_buffer, call_buffer_words, call_read_buffer, call_words},
-    EDOM, EIO, ENOPROTOOPT, EOPNOTSUPP,
+    transport::{call, call_buffer, call_buffer_words, call_read_buffer, call_vector, call_words},
+    uio::IoVec,
+    EDOM, EIO, EMSGSIZE, ENOPROTOOPT, EOPNOTSUPP,
 };
 #[cfg(target_arch = "dcpu32")]
-use dcpu32_os_abi::{signal::RESTART_DEFERRED, IO_BUFFER_MAX};
+use dcpu32_os_abi::{signal::RESTART_DEFERRED, CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, PREFIXED_VECTOR};
 
+pub const AF_UNSPEC: i32 = 0;
 pub const AF_UNIX: i32 = 1;
 pub const AF_LOCAL: i32 = AF_UNIX;
 pub const SOCK_STREAM: i32 = 1;
@@ -38,6 +42,7 @@ pub const SHUT_RDWR: i32 = 2;
 pub const MSG_OOB: i32 = 0x0001;
 pub const MSG_PEEK: i32 = 0x0002;
 pub const MSG_CTRUNC: i32 = 0x0008;
+pub const MSG_TRUNC: i32 = 0x0020;
 pub const MSG_DONTWAIT: i32 = 0x0040;
 pub const MSG_EOR: i32 = 0x0080;
 pub const MSG_WAITALL: i32 = 0x0100;
@@ -58,6 +63,10 @@ pub const SO_ACCEPTCONN: i32 = 30;
 pub const SOMAXCONN: usize = 8;
 pub const UNIX_PATH_MAX: usize = 108;
 pub(crate) const ADDRESS_BYTES: usize = 2 + UNIX_PATH_MAX;
+pub(crate) const DATAGRAM_PREFIX: usize = 1 + ADDRESS_BYTES;
+// Leave space for the largest address or control prefix in one grant copy.
+pub const DATAGRAM_MAX: usize = dcpu32_os_abi::IO_BUFFER_MAX - SCM_MAX_FD * core::mem::size_of::<i32>();
+const _: () = assert!(DATAGRAM_MAX + DATAGRAM_PREFIX <= dcpu32_os_abi::IO_BUFFER_MAX);
 pub(crate) const MAX_SOCKET_TIMEOUT: u64 = i64::MAX as u64;
 
 pub(crate) fn timeout_deadline(timeout: u64, clock: fn() -> Result<u64, u32>) -> Result<Option<u64>, u32> {
@@ -115,17 +124,26 @@ impl UnixAddress {
     }
 }
 
-pub(crate) fn stream_flags(domain: i32, kind: i32, protocol: i32) -> Result<u32, u32> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SocketKind {
+    Stream,
+    Datagram,
+}
+
+pub(crate) fn socket_type(domain: i32, kind: i32, protocol: i32) -> Result<(SocketKind, u32), u32> {
     if domain != AF_UNIX {
         return Err(EAFNOSUPPORT);
     }
     if protocol != 0 {
         return Err(EPROTONOSUPPORT);
     }
-    if kind as u32 & !SOCKET_FLAGS != SOCK_STREAM as u32 {
-        return Err(EPROTOTYPE);
-    }
-    Ok(kind as u32 & SOCKET_FLAGS)
+    let kind = kind as u32;
+    let mode = match (kind & !SOCKET_FLAGS) as i32 {
+        SOCK_STREAM => SocketKind::Stream,
+        SOCK_DGRAM => SocketKind::Datagram,
+        _ => return Err(EPROTOTYPE),
+    };
+    Ok((mode, kind & SOCKET_FLAGS))
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -167,6 +185,12 @@ pub fn connect(fd: i32, address: &UnixAddress) -> Result<(), u32> {
             .map(|_| ()),
         result => result.map(|_| ()),
     }
+}
+
+/// Clear the selected peer of a datagram socket.
+#[cfg(target_arch = "dcpu32")]
+pub fn disconnect_datagram(fd: i32) -> Result<(), u32> {
+    call([SOCKET_DISCONNECT, fd as u32, 0, 0]).map(|_| ())
 }
 
 /// Read an integer socket option. `SO_ERROR` also clears the pending error.
@@ -221,6 +245,66 @@ fn nonblocking_flag(flags: i32) -> i32 {
 }
 
 #[cfg(target_arch = "dcpu32")]
+fn full_length_flag(flags: i32) -> i32 {
+    if flags & MSG_TRUNC != 0 { SOCKET_RECV_FULL_LENGTH } else { 0 }
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn datagram_grant(
+    fd: i32, grant: u32, operation: u32, address: &mut [u8; DATAGRAM_PREFIX], payload: IoVec,
+) -> Result<crate::Message, u32> {
+    let segments = [IoVec { iov_base: address.as_mut_ptr().cast(), iov_len: address.len() }, payload];
+    restart_deferred(|| call_vector(grant, operation | SOCKET_VECTOR, fd, segments.as_ptr() as u32, PREFIXED_VECTOR | 1))
+}
+
+/// Send one datagram to the named local destination.
+#[cfg(target_arch = "dcpu32")]
+pub fn sendto(fd: i32, bytes: &[u8], flags: i32, address: &UnixAddress) -> Result<usize, u32> {
+    if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    if bytes.len() > DATAGRAM_MAX {
+        return Err(EMSGSIZE);
+    }
+    let wire = address.bytes();
+    let mut name = [0; DATAGRAM_PREFIX];
+    name[0] = wire.len() as u8;
+    name[1..1 + wire.len()].copy_from_slice(wire);
+    let payload = IoVec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
+    let operation = SOCKET_SENDTO | (((flags & MSG_NOSIGNAL | nonblocking_flag(flags)) as u32) << 16);
+    let [_, count, _, _] = datagram_grant(fd, CALL_READ_VECTOR, operation, &mut name, payload)?;
+    if count as usize == bytes.len() { Ok(count as usize) } else { Err(EIO) }
+}
+
+/// Receive one datagram and its source pathname if the sender was bound.
+#[cfg(target_arch = "dcpu32")]
+pub fn recvfrom(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, Option<UnixAddress>), u32> {
+    unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) unsafe fn recvfrom_into(
+    fd: i32, bytes: *mut u8, len: usize, flags: i32,
+) -> Result<(usize, Option<UnixAddress>), u32> {
+    if flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL) != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let mut name = [0; DATAGRAM_PREFIX];
+    let payload = IoVec { iov_base: bytes.cast(), iov_len: len.min(DATAGRAM_MAX) };
+    let wire_flags = flags & MSG_PEEK | nonblocking_flag(flags) | full_length_flag(flags);
+    let operation = SOCKET_RECVFROM | ((wire_flags as u32) << 16);
+    let [_, count, _, status] = datagram_grant(fd, CALL_WRITE_VECTOR, operation, &mut name, payload)?;
+    let limit = if flags & MSG_TRUNC != 0 { DATAGRAM_MAX } else { payload.iov_len };
+    if count as usize > limit || status & SOCKET_RECORD == 0 {
+        return Err(EIO);
+    }
+    let source = if name[0] == 0 { None } else {
+        Some(UnixAddress::decode(name[1..].get(..name[0] as usize).ok_or(EIO)?)?)
+    };
+    Ok((count as usize, source))
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn accept(fd: i32) -> Result<(i32, UnixAddress), u32> {
     accept4(fd, 0)
 }
@@ -263,7 +347,8 @@ pub fn send(fd: i32, bytes: &[u8], flags: i32) -> Result<usize, u32> {
     if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT) != 0 {
         return Err(EOPNOTSUPP);
     }
-    let operation = SOCKET_SEND | (((flags & MSG_NOSIGNAL | nonblocking_flag(flags)) as u32) << 16);
+    let capped = if bytes.len() > IO_BUFFER_MAX { SOCKET_SEND_CAPPED } else { 0 };
+    let operation = SOCKET_SEND | (((flags & MSG_NOSIGNAL | nonblocking_flag(flags) | capped) as u32) << 16);
     if bytes.is_empty() {
         return call([operation, fd as u32, 0, 0]).map(|count| count as usize);
     }
@@ -283,23 +368,24 @@ pub fn recv(fd: i32, bytes: &mut [u8], flags: i32) -> Result<usize, u32> {
 pub(crate) unsafe fn recv_into(
     fd: i32, buffer: *mut u8, len: usize, flags: i32,
 ) -> Result<usize, u32> {
-    if flags & !(MSG_PEEK | MSG_WAITALL | MSG_DONTWAIT) != 0 {
+    if flags & !(MSG_PEEK | MSG_WAITALL | MSG_DONTWAIT | MSG_TRUNC) != 0 {
         return Err(EOPNOTSUPP);
     }
     if len > isize::MAX as usize {
         return Err(EINVAL);
     }
     let peek = flags & MSG_PEEK;
-    let operation = SOCKET_RECV | (((peek | nonblocking_flag(flags)) as u32) << 16);
+    let operation = SOCKET_RECV | (((peek | nonblocking_flag(flags) | full_length_flag(flags)) as u32) << 16);
     if len == 0 {
-        return call([operation, fd as u32, 0, 0]).map(|count| count as usize);
+        return call([operation, fd as u32, 0, 0]).map(|count| (count & !READ_PIPE) as usize);
     }
     if flags & MSG_WAITALL != 0 && peek == 0 {
-        let vector = crate::uio::IoVec { iov_base: buffer.cast(), iov_len: len };
+        let vector = IoVec { iov_base: buffer.cast(), iov_len: len };
         return unsafe { recvmsg_raw(fd, &vector, 1, flags, &mut []) }.map(|result| result.bytes);
     }
     let size = len.min(IO_BUFFER_MAX);
     let count = restart_deferred(|| unsafe { call_buffer(operation, fd, buffer, size) })?;
     let count = count & !(READ_PIPE as usize);
-    if count > size { Err(EIO) } else { Ok(count) }
+    let limit = if flags & MSG_TRUNC != 0 { DATAGRAM_MAX } else { size };
+    if count > limit { Err(EIO) } else { Ok(count) }
 }

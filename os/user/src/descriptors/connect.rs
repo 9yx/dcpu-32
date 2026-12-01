@@ -139,9 +139,12 @@ impl OpenFiles {
 
     fn try_connect(&mut self, index: usize, inode: u64) -> Result<(), u32> {
         let listener = self.sockets.iter().position(|entry| entry.is_some_and(|socket| {
-            socket.backlog != 0 && socket.binding.is_some_and(|(bound, _)| bound == inode)
+            (socket.backlog != 0 || socket.datagram.is_some()) && socket.binding.is_some_and(|(bound, _)| bound == inode)
         })).ok_or(ECONNREFUSED)?;
         let acceptor = self.socket(listener);
+        if acceptor.datagram.is_some() {
+            return Err(crate::EPROTOTYPE);
+        }
         if acceptor.count >= acceptor.backlog {
             return Err(EAGAIN);
         }

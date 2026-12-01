@@ -252,12 +252,12 @@ mod tests {
     fn a_listener_and_an_unaccepted_socket_cannot_keep_each_other_alive() {
         let mut files = OpenFiles::new();
         let mut descriptors = Descriptors::new();
-        let listener = descriptors.socket(0, &mut files).unwrap();
+        let listener = descriptors.socket(crate::socket::SocketKind::Stream, 0, &mut files).unwrap();
         let address = UnixAddress::new(b"/listener").unwrap();
         let listener_index = descriptors.socket_index(listener).unwrap();
         files.socket(listener_index).binding = Some((1, address));
         descriptors.listen(listener, 1, &mut files).unwrap();
-        let client = descriptors.socket(0, &mut files).unwrap();
+        let client = descriptors.socket(crate::socket::SocketKind::Stream, 0, &mut files).unwrap();
         let client_index = descriptors.socket_index(client).unwrap();
         assert_eq!(files.start_connect(client_index, 1, || Ok(0)), Ok(false));
         send_reference(&descriptors, &mut files, client, listener);
@@ -273,8 +273,8 @@ mod tests {
     fn a_live_descriptor_keeps_transitively_reachable_socket_rights() {
         let mut files = OpenFiles::new();
         let mut descriptors = Descriptors::new();
-        let (root, a) = descriptors.socket_pair(0, &mut files).unwrap();
-        let (b, c) = descriptors.socket_pair(0, &mut files).unwrap();
+        let (root, a) = descriptors.socket_pair(crate::socket::SocketKind::Stream, 0, &mut files).unwrap();
+        let (b, c) = descriptors.socket_pair(crate::socket::SocketKind::Stream, 0, &mut files).unwrap();
         send_reference(&descriptors, &mut files, a, b);
         send_reference(&descriptors, &mut files, c, a);
         for fd in [a, b, c] {

@@ -11,7 +11,7 @@ use dcpu32_user::{
     socket::{
         getsockopt, recv, recvmsg, send, sendmsg, shutdown, socketpair, AF_UNIX,
         MSG_EOR, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
-        MSG_WAITALL, SHUT_RD, SHUT_WR, SOCK_CLOEXEC, SOCK_CLOFORK, SOCK_DGRAM, SOCK_NONBLOCK,
+        MSG_WAITALL, SHUT_RD, SHUT_WR, SOCK_CLOEXEC, SOCK_CLOFORK, SOCK_NONBLOCK, SOCK_SEQPACKET,
         SOCK_STREAM, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
     },
     stat::{S_IFMT, S_IFSOCK},
@@ -28,6 +28,8 @@ mod unix_socket;
 mod socket_rights;
 #[path = "probes/socket_timeouts.rs"]
 mod socket_timeouts;
+#[path = "probes/unix_datagram.rs"]
+mod unix_datagram;
 
 dcpu32_user::entry!(run);
 static BROKEN_PIPE: AtomicBool = AtomicBool::new(false);
@@ -308,7 +310,7 @@ fn vector_waitall_carries_a_partial_iovec_into_the_next_grant() {
 
 fn run() -> i32 {
     assert_eq!(socketpair(999, SOCK_STREAM, 0), Err(EAFNOSUPPORT));
-    assert_eq!(socketpair(AF_UNIX, SOCK_DGRAM, 0), Err(EPROTOTYPE));
+    assert_eq!(socketpair(AF_UNIX, SOCK_SEQPACKET, 0), Err(EPROTOTYPE));
     assert_eq!(socketpair(AF_UNIX, SOCK_STREAM, 999), Err(EPROTONOSUPPORT));
     assert_eq!(shutdown(0, SHUT_WR), Err(ENOTSOCK));
     sigaction(SIGPIPE, Some(SigAction::handler(mark_pipe, 0, 0))).unwrap();
@@ -321,6 +323,7 @@ fn run() -> i32 {
     vector_waitall_carries_a_partial_iovec_into_the_next_grant();
     socket_rights::check();
     socket_timeouts::check();
+    unix_datagram::check();
 
     let (a, b) = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOFORK, 0).unwrap();
     let child = fork().unwrap();

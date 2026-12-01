@@ -441,6 +441,10 @@ int check_socket_message(int fd, void *data, size_t length) {
     struct msghdr message = {.msg_iov = vectors, .msg_iovlen = 1};
     return sendmsg(fd, &message, MSG_NOSIGNAL) >= 0 && recvmsg(fd, &message, MSG_PEEK) >= 0;
 }
+int check_unix_datagram(int fd, void *data, size_t length, struct sockaddr *address, socklen_t capacity) {
+    return sendto(fd, data, length, MSG_DONTWAIT, address, capacity) >= 0 &&
+           recvfrom(fd, data, length, MSG_TRUNC, address, &capacity) >= 0;
+}
 int check_socket_rights(int fd, int file, void *data, size_t length) {
     struct iovec vectors[] = {{data, length}};
     union {
