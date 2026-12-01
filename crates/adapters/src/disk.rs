@@ -2,7 +2,11 @@
 use crate::board::{Sector, SectorStore, SECTOR_SIZE};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 pub struct MemoryDisk {
@@ -124,10 +128,15 @@ impl SectorStore for FileDisk {
         if let Some(data) = self.dirty.get(&lba) {
             return Ok(*data);
         }
-        self.file
-            .seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
         let mut data = [0; SECTOR_SIZE];
-        self.file.read_exact(&mut data)?;
+        let offset = lba * SECTOR_SIZE as u64;
+        #[cfg(unix)]
+        self.file.read_exact_at(&mut data, offset)?;
+        #[cfg(not(unix))]
+        {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(&mut data)?;
+        }
         Ok(data)
     }
     fn write_sector(&mut self, lba: u64, data: &Sector) -> io::Result<()> {
@@ -158,8 +167,14 @@ impl SectorStore for FileDisk {
                 buffer[used..used + SECTOR_SIZE].copy_from_slice(sector);
                 used += SECTOR_SIZE;
             }
-            self.file.seek(SeekFrom::Start(start * SECTOR_SIZE as u64))?;
-            self.file.write_all(&buffer[..used])?;
+            let offset = start * SECTOR_SIZE as u64;
+            #[cfg(unix)]
+            self.file.write_all_at(&buffer[..used], offset)?;
+            #[cfg(not(unix))]
+            {
+                self.file.seek(SeekFrom::Start(offset))?;
+                self.file.write_all(&buffer[..used])?;
+            }
         }
         self.file.sync_data()?;
         self.dirty.clear();
