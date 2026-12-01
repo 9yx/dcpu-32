@@ -133,6 +133,17 @@ impl Page {
     }
 }
 
+fn shift_slice<T: Copy + Default>(slice: &mut [T], count: usize, toward_end: bool) {
+    let retained = slice.len() - count;
+    if toward_end {
+        slice.copy_within(..retained, count);
+        slice[..count].fill(T::default());
+    } else {
+        slice.copy_within(count.., 0);
+        slice[retained..].fill(T::default());
+    }
+}
+
 // VT510-specific DECSLPP table: 3×24, 2×25/36, 1×41/42/48/52/53/72.
 fn page_count(rows: usize) -> usize {
     (72 / rows).clamp(1, 3)
@@ -802,15 +813,7 @@ impl Screen {
         }
         let n = n.max(1).min(end - start);
         let base = row * self.cols;
-        let slice = &mut self.pages[self.active].cells[base + start..base + end];
-        if right {
-            slice.copy_within(..slice.len() - n, n);
-            slice[..n].fill(Cell::default());
-        } else {
-            slice.copy_within(n.., 0);
-            let from = slice.len() - n;
-            slice[from..].fill(Cell::default());
-        }
+        shift_slice(&mut self.pages[self.active].cells[base + start..base + end], n, right);
     }
     pub fn insert_chars(&mut self, n: usize) {
         self.edit_line(n, true);
@@ -826,28 +829,21 @@ impl Screen {
     }
     fn shift_rows(&mut self, first: usize, last: usize, n: usize, down: bool) {
         let n = n.max(1).min(last - first + 1);
-        let full = self.left == 0 && self.right == self.cols - 1;
-        for idx in 0..=last - first {
-            let dst = if down { last - idx } else { first + idx };
-            let src = if down {
-                dst.checked_sub(n).filter(|&r| r >= first)
-            } else {
-                (dst + n <= last).then_some(dst + n)
-            };
-            let dest = dst * self.cols + self.left;
+        let page = &mut self.pages[self.active];
+        if self.left == 0 && self.right == self.cols - 1 {
+            shift_slice(&mut page.cells[first * self.cols..(last + 1) * self.cols], n * self.cols, down);
+            shift_slice(&mut page.sizes[first..=last], n, down);
+        } else {
             let width = self.right - self.left + 1;
-            if let Some(src) = src {
-                let start = src * self.cols + self.left;
-                self.pages[self.active]
-                    .cells
-                    .copy_within(start..start + width, dest);
-                if full {
-                    self.pages[self.active].sizes[dst] = self.pages[self.active].sizes[src];
-                }
-            } else {
-                self.pages[self.active].cells[dest..dest + width].fill(Cell::default());
-                if full {
-                    self.pages[self.active].sizes[dst] = LineSize::Single;
+            for idx in 0..=last - first {
+                let dst = if down { last - idx } else { first + idx };
+                let dest = dst * self.cols + self.left;
+                if idx + n <= last - first {
+                    let src = if down { dst - n } else { dst + n };
+                    let start = src * self.cols + self.left;
+                    page.cells.copy_within(start..start + width, dest);
+                } else {
+                    page.cells[dest..dest + width].fill(Cell::default());
                 }
             }
         }
@@ -1145,6 +1141,28 @@ mod tests {
         s.ri();
         assert_eq!(row(&s, 1), "B    B");
         assert_eq!(row(&s, 2), "CCCCCC");
+    }
+
+    #[test]
+    fn full_width_scroll_moves_line_sizes_and_preserves_rows_outside_margins() {
+        let mut s = Screen::new(8, 5);
+        for (i, ch) in "ABCDE".chars().enumerate() {
+            s.cup(i + 1, 1);
+            s.put(ch);
+        }
+        s.cup(2, 1);
+        s.set_line_size(LineSize::DoubleWidth);
+        s.set_margins(2, 4);
+        s.scroll_down(2);
+        assert_eq!(s.cell(3, 0).unwrap().ch, 'B');
+        assert_eq!(s.line_size(3), LineSize::DoubleWidth);
+        s.scroll_up(99);
+        for r in 1..4 {
+            assert_eq!(row(&s, r), "        ");
+            assert_eq!(s.line_size(r), LineSize::Single);
+        }
+        assert_eq!(s.cell(0, 0).unwrap().ch, 'A');
+        assert_eq!(s.cell(4, 0).unwrap().ch, 'E');
     }
 
     #[test]
