@@ -98,6 +98,7 @@ fn glyph(ch: char) -> [u8; 16] {
         return out;
     }
     match ch {
+        '\u{200e}' | '\u{200f}' => return out,
         '⎺' | '⎻' | '⎼' | '⎽' => {
             let y = match ch {
                 '⎺' => 1,
@@ -323,6 +324,23 @@ mod tests {
         let (page, bottom) = rgb.split_at(800 * 432 * 3);
         assert!(page.chunks_exact(3).all(|pixel| pixel == GLASS));
         assert!(bottom.chunks_exact(3).any(|pixel| pixel == AMBER));
+    }
+
+    #[test]
+    fn hebrew_direction_marks_occupy_blank_cells_in_the_frame() {
+        let frame = |bytes: &[u8]| {
+            let mut t = dcpu32_vt510::Terminal::default();
+            t.feed(b"\x1b[?25l\x1b.H");
+            t.feed(bytes);
+            assert_eq!(t.screen.cursor(), (0, 4));
+            let mut pixels = vec![0; 800 * 480 * 3];
+            paint(&t.display(), 800, 480, 800 * 3, &mut pixels, true, false);
+            pixels
+        };
+        // Hebrew alef, LRM, underlined RLM, Hebrew bet.
+        let marked = frame(b"\xe0\xfd\x1b[4m\xfe\x1b[0m\xe1");
+        let spaces = frame(b"\xe0 \x1b[4m \x1b[0m\xe1");
+        assert!(marked == spaces);
     }
 
     #[test]
