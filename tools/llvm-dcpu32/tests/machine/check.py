@@ -234,6 +234,19 @@ def main():
         if duplicate.returncode <= 0 or "duplicate definition" not in duplicate.stderr or linked.read_bytes() != binary:
             raise AssertionError("duplicate strong symbol did not preserve the previous ELF")
 
+        # Resolving buffer from the archive also brings in the strong winner.
+        # With section GC enabled the requested entry must point to its RET.
+        archive = work / "libwinner.a"
+        run(bindir / "llvm-ar", "rcs", archive, inputs[1])
+        for lib in ("winner", ":libwinner.a"):
+            run(TOOLS / "dcpu32-ld", "--entry=winner", "--gc-sections", "--undefined=buffer",
+                f"--library-path={work}", f"--library={lib}", inputs[0], "-o", linked)
+            image = linked.read_bytes()
+            start, phoff = struct.unpack_from("<II", image, 24)
+            _, offset, va, _, size = struct.unpack_from("<5I", image, phoff)
+            if start != va or size != 4 or struct.unpack_from("<I", image, offset)[0] != 0xa3380000:
+                raise AssertionError("entry did not select the archive's strong definition")
+
         entry = work / "entry.o"
         run(*mc, HERE / "entry.s", "-o", entry, env=env)
         handler = work / "handler.bin"
