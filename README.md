@@ -111,6 +111,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [os/ne-resources](os/ne-resources/src/lib.rs) | Общая таблица ресурсов NE для строк USER и шрифтов GDI |
 | [Каталог шрифтов GDI](os/user/src/ninep/font_session.rs) | Общие регистрации NE-шрифтов через `/dev/gdifontctl` и `/dev/gdifonts` · [гостевой запуск и сценарий](os/gdi.md) |
 | [os](os/README.md) | Микроядро, POSIX-служба, серверы 9P и [запуск гостевой программы](os/README.md#как-запускается-новая-программа) |
+| [os/rootfs](os/rootfs/etc) | Файлы `/etc` штатного диска гостевой оболочки · [первый запуск](os/README.md#первый-запуск) |
 | [verification](verification/README.md) | Исполняемая модель Lean и доказанные свойства |
 
 Направление зависимостей проверяет Cargo. Контракты портов и порядок загрузки описаны в [архитектуре эмулятора](docs/architecture.md).

@@ -36,6 +36,8 @@ target/release/dcpu32 run target/os/shell-9p.bin 18446744073709551615 --ram-mib 
 
 `make -C os shell-direct` запускает сравнительный профиль с прямым чтением архива. `make -C os run` запускает отдельную проверку микроядра. Она выводит `microkernel: init`, `EBADF ok` и `console: stopped` и сохраняет образ `target/os/system.bin`.
 
+Штатный `shell.ustar` содержит файлы `/etc/passwd` и `/etc/group` с записью `root` для UID и GID 0. В оболочке `id` показывает имя, а `cd ~root` открывает каталог `/root`. Архивный корень доступен для чтения. Для записи используйте `/tmp`. `make -C os check` проверяет этот сценарий на собранном архиве в обоих профилях. [Исходные файлы](rootfs/etc) · [Сквозная проверка](tests/shell-root.py)
+
 ## Как найти нужный код
 
 | Каталог | Что в нём менять |
@@ -48,6 +50,7 @@ target/release/dcpu32 run target/os/shell-9p.bin 18446744073709551615 --ram-mib 
 | [user/src/filesystem.rs](user/src/filesystem.rs) | Пространство имён файлов. Архивный корень обслуживает [archive.rs](user/src/archive.rs), а изменения в `/tmp` выполняет [tmpfs.rs](user/src/tmpfs.rs). |
 | [user/src/ninep/](user/src/ninep.rs) | Кадры 9P2000.L, состояние сессии и экспорт архива. Тест на хосте вызывает обработчик напрямую. |
 | [programs/](programs/README.md) | Оболочка и утилиты, запускаемые как обычные процессы. Здесь находятся `sh`, `cat`, `wc` и `unlink`, их точки входа и проверка команды через канал. |
+| [rootfs/](rootfs/etc) | Исходные файлы `/etc` для штатного диска оболочки. Правила упаковки находятся в [Makefile](Makefile). |
 | [tests/](tests/boot.py) | Сквозные проверки готовых образов и пользовательской изоляции на настоящем пути исполнения эмулятора. |
 
 ## Каталог процессов /proc

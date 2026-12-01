@@ -9,6 +9,9 @@ GUEST = RUSTC="$(GUEST_RUSTC)" LLVM_CONFIG="$(LLVM_CONFIG)" cargo
 FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
 INTERACTIVE_STEPS := 18446744073709551615
+SHELL_ROOT := $(OUT)/shell-root
+SHELL_TOOLS := sh cat wc unlink touch date time nice renice id ps getconf tty stty chmod \
+	test mkdir rmdir ln rm cp mv printf mkfifo ls find
 
 .PHONY: image run check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
 image:
@@ -29,14 +32,14 @@ $(OUT)/shell-9p.bin: image
 
 shell-image: $(OUT)/shell-9p.bin $(OUT)/shell.bin $(OUT)/shell.ustar
 
-$(OUT)/shell.ustar: image
-	install -d "$(OUT)/shell-root/bin"
-	install -m 755 "$(BINS)/sh" "$(BINS)/cat" "$(BINS)/wc" "$(BINS)/unlink" "$(BINS)/touch" "$(BINS)/date" "$(BINS)/time" "$(BINS)/nice" "$(BINS)/renice" "$(BINS)/id" "$(BINS)/ps" "$(BINS)/getconf" "$(BINS)/tty" "$(BINS)/stty" "$(BINS)/chmod" "$(OUT)/shell-root/bin"
-	install -m 755 "$(BINS)/test" "$(OUT)/shell-root/bin/test"
-	install -m 755 "$(BINS)/test" "$(OUT)/shell-root/bin/["
-	install -m 755 "$(BINS)/mkdir" "$(BINS)/rmdir" "$(BINS)/ln" "$(BINS)/rm" "$(BINS)/cp" "$(BINS)/mv" "$(BINS)/printf" "$(BINS)/mkfifo" "$(OUT)/shell-root/bin"
-	install -m 755 "$(BINS)/ls" "$(BINS)/find" "$(OUT)/shell-root/bin"
-	tar --format=ustar --no-recursion -C "$(OUT)/shell-root" -cf "$@" bin bin/sh bin/cat bin/wc bin/unlink bin/touch bin/date bin/time bin/nice bin/renice bin/id bin/ps bin/getconf bin/tty bin/stty bin/test "bin/[" bin/chmod bin/mkdir bin/rmdir bin/ln bin/rm bin/cp bin/mv bin/printf bin/mkfifo bin/ls bin/find
+$(OUT)/shell.ustar: image rootfs/etc/passwd rootfs/etc/group
+	install -d -m 755 "$(SHELL_ROOT)/bin" "$(SHELL_ROOT)/etc"
+	install -d -m 700 "$(SHELL_ROOT)/root"
+	install -m 755 $(foreach program,$(SHELL_TOOLS),"$(BINS)/$(program)") "$(SHELL_ROOT)/bin"
+	install -m 755 "$(BINS)/test" "$(SHELL_ROOT)/bin/["
+	install -m 644 rootfs/etc/passwd rootfs/etc/group "$(SHELL_ROOT)/etc"
+	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$@" \
+	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc etc/passwd etc/group root
 
 shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
@@ -90,8 +93,9 @@ bench-wc: $(OUT)/programs.bin $(OUT)/programs-9p.bin
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
 	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --large --programs-9p-image "$(OUT)/programs-9p.bin"
 
-check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin
+check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin $(OUT)/shell.ustar
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace
+	python3 tests/shell-root.py "$(EMU)" "$(OUT)/shell.ustar" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
 	python3 tests/boot.py "$(EMU)" "$(OUT)/system.bin" "$(OUT)/isolation.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/archive-ipc-probe" "$(OUT)/archive-ipc.bin" --archive "$(BINS)/archive-server"
