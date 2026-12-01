@@ -229,6 +229,7 @@ fn keyboard(term: &Terminal, event: KeyEvent) -> (bool, Vec<u8>) {
         KeyCode::Right => Key::Right,
         KeyCode::Enter if keypad => Key::Keypad('\r'),
         KeyCode::Enter => Key::Return,
+        KeyCode::Pause => Key::Break,
         KeyCode::Backspace => Key::Backspace,
         KeyCode::Tab | KeyCode::BackTab => Key::Tab,
         KeyCode::Esc => Key::Escape,

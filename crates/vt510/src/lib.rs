@@ -119,6 +119,7 @@ pub struct Terminal {
     pub backarrow_bs: bool,
     pub keyboard_locked: bool,
     pub bell_count: u64,
+    answerback: Vec<u8>,
     parser: Parser,
     charsets: Charsets,
     saved_charsets: Charsets,
@@ -144,6 +145,7 @@ impl Default for Terminal {
             backarrow_bs: false,
             keyboard_locked: false,
             bell_count: 0,
+            answerback: Vec::new(),
             parser: Parser::default(),
             charsets: Charsets::default(),
             saved_charsets: Charsets::default(),
@@ -205,6 +207,8 @@ impl Terminal {
                         self.last_glyph = Some(glyph);
                     }
                 }
+                Some(Event::Control(5)) => out.extend_from_slice(&self.answerback),
+                Some(Event::Answerback(message)) => self.answerback = message,
                 Some(Event::Control(b)) => self.control(b),
                 Some(Event::Escape(command)) => self.escape(command, &mut out),
                 Some(Event::Csi(command)) => self.csi(command, &mut out),
@@ -683,6 +687,27 @@ fn rect(c: &Command, offset: usize) -> [usize; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn answerback_survives_fragmentation_and_invalid_replacements() {
+        let mut term = super::Terminal::default();
+        assert!(term.feed(b"\x05").is_empty());
+        for byte in b"\x1bP1v00fF41\x1b\\" {
+            assert!(term.feed(&[*byte]).is_empty());
+        }
+        assert_eq!(term.encode_modified_key(super::Key::Break, false, false, true), [0, 255, 65]);
+        for invalid in [b"\x901v4g\x9c".as_slice(), b"\x901v4\x9c", b"\x902v41\x9c", b"\x901v42\x18"] {
+            term.feed(invalid);
+            assert_eq!(term.feed(b"\x05"), [0, 255, 65]);
+        }
+        term.feed(b"\x901v");
+        term.feed(&[b'1'; 60]);
+        assert_eq!(term.feed(b"\x9c\x05"), [0x11; 30]);
+        term.feed(b"\x901v");
+        term.feed(&[b'2'; 62]);
+        assert_eq!(term.feed(b"\x9c\x05"), [0x11; 30]);
+        assert!(term.feed(b"\x901v\x9c\x05").is_empty());
+    }
+
     use super::*;
 
     fn text(term: &Terminal, row: usize, n: usize) -> String {

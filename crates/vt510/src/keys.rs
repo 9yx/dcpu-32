@@ -10,6 +10,7 @@ pub enum Key {
     Right,
     Return,
     Backspace,
+    Break,
     Tab,
     Escape,
     Delete,
@@ -90,6 +91,8 @@ impl Terminal {
                     vec![13]
                 }
             }
+            Break if control => self.answerback.clone(),
+            Break => Vec::new(),
             Backspace => vec![if self.backarrow_bs { 8 } else { 127 }],
             Tab => vec![9],
             Escape => vec![27],

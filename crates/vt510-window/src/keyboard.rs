@@ -35,6 +35,7 @@ fn special(k: Keycode) -> Option<Key> {
         Left => Key::Left,
         Right => Key::Right,
         Return => Key::Return,
+        Pause => Key::Break,
         Backspace => Key::Backspace,
         Tab => Key::Tab,
         Escape => Key::Escape,

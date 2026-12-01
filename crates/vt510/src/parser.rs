@@ -3,6 +3,8 @@ use crate::screen::{TabStops, MAX_COLUMNS};
 
 const SHORT_STRING_LEN: usize = 8;
 const CURSOR_STRING_LEN: usize = 48;
+const ANSWERBACK_LEN: usize = 30;
+const STRING_LEN: usize = 2 + 2 * ANSWERBACK_LEN;
 
 #[derive(Clone, Copy)]
 pub(super) struct Command {
@@ -45,6 +47,7 @@ pub(super) enum Event {
     Escape(Command),
     Csi(Command),
     StatusRequest([u8; SHORT_STRING_LEN], usize),
+    Answerback(Vec<u8>),
     RestoreTabs,
     RestoreCursor([u8; CURSOR_STRING_LEN], usize),
 }
@@ -89,7 +92,7 @@ pub(super) struct Parser {
     ignored: bool,
     string_kind: u8,
     string_esc: bool,
-    string: [u8; CURSOR_STRING_LEN],
+    string: [u8; STRING_LEN],
     length: usize,
     restore: Option<TabRestore>,
     cursor_payload: Option<usize>,
@@ -103,7 +106,7 @@ impl Default for Parser {
             ignored: false,
             string_kind: 0,
             string_esc: false,
-            string: [0; CURSOR_STRING_LEN],
+            string: [0; STRING_LEN],
             length: 0,
             restore: None,
             cursor_payload: None,
@@ -138,7 +141,18 @@ impl Parser {
         }
         if let Some(start) = self.cursor_payload {
             self.string.copy_within(start..self.length, 0);
-            return Some(Event::RestoreCursor(self.string, self.length - start));
+            return Some(Event::RestoreCursor(*self.string.first_chunk().unwrap(), self.length - start));
+        }
+        if let Some(hex) = self.string[..self.length].strip_prefix(b"1v") {
+            if hex.len() % 2 != 0 {
+                return None;
+            }
+            let message = hex.chunks_exact(2).map(|pair| {
+                let hi = char::from(pair[0]).to_digit(16)?;
+                let lo = char::from(pair[1]).to_digit(16)?;
+                Some((hi * 16 + lo) as u8)
+            }).collect::<Option<Vec<_>>>()?;
+            return Some(Event::Answerback(message));
         }
         let short = self.string.first_chunk::<SHORT_STRING_LEN>().unwrap();
         short[..self.length]
@@ -255,6 +269,8 @@ impl Parser {
     fn push_string_byte(&mut self, byte: u8) {
         let limit = if self.cursor_payload.is_some() {
             CURSOR_STRING_LEN
+        } else if self.string[..self.length].starts_with(b"1v") {
+            STRING_LEN
         } else {
             SHORT_STRING_LEN
         };
