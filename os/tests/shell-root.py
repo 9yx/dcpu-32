@@ -11,7 +11,8 @@ emulator, volume, direct, ninep = sys.argv[1:]
 with tarfile.open(volume) as archive:
     for path, mode in (
         ("etc/passwd", 0o644), ("etc/group", 0o644), ("root", 0o700),
-        ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
+        ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/true", 0o755), ("bin/false", 0o755),
+        ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
     ):
         entry = archive.getmember(path)
         assert (entry.uid, entry.gid, entry.mode) == (0, 0, mode), entry
@@ -68,11 +69,20 @@ echo_expected = (b"$ echo\n\n$ echo -n -- '' end\n-n --  end\n$ echo 'A\\0102\\c
                  b"$ cat /tmp/out\na\nb\n$ x=12345678; x=$x$x$x$x; x=$x$x$x$x; echo $x$x$x$x | wc -c\n"
                  b"513\n$ exit\nconsole: stopped\n")
 
+status_commands = (b"PATH=/missing true ignored && /bin/echo yes\n"
+                   b"PATH=/missing false -- || /bin/echo $?\n"
+                   b"/bin/true ignored; /bin/echo $?\n/bin/false --; /bin/echo $?\nexit\n")
+status_expected = (b"$ PATH=/missing true ignored && /bin/echo yes\nyes\n"
+                   b"$ PATH=/missing false -- || /bin/echo $?\n1\n"
+                   b"$ /bin/true ignored; /bin/echo $?\n0\n$ /bin/false --; /bin/echo $?\n1\n"
+                   b"$ exit\nconsole: stopped\n")
+
 
 with tempfile.TemporaryDirectory() as directory:
     events = Path(directory) / "uart.events"
     for script, transcript in ((commands, expected), utility_session(b"basename", basename_cases),
-                               utility_session(b"dirname", dirname_cases), (echo_commands, echo_expected)):
+                               utility_session(b"dirname", dirname_cases), (echo_commands, echo_expected),
+                               (status_commands, status_expected)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
             run = subprocess.run(

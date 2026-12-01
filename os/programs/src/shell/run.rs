@@ -762,7 +762,8 @@ impl Shell<'_> {
         self.status = match name {
             b"cd" => directory::cd(args, &mut self.variables, temporary),
             b"pwd" => directory::pwd(args),
-            b":" => 0,
+            b":" | b"true" => 0,
+            b"false" => 1,
             b"." => return self.dot(args, terminal, interactive),
             b"eval" => return self.eval(args, interactive),
             b"exec" => return self.exec_builtin(args, interactive),
@@ -1299,7 +1300,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[")
+    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[")
         || is_special_builtin(name)
 }
 

@@ -16,6 +16,16 @@ test = false
 bench = false
 
 [[bin]]
+name = "true"
+test = false
+bench = false
+
+[[bin]]
+name = "false"
+test = false
+bench = false
+
+[[bin]]
 name = "echo"
 test = false
 bench = false
