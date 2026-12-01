@@ -27,7 +27,7 @@ mod walk;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
 pub use array::{bsearch, qsort, qsort_r};
 pub use calendar::{
-    gmtime, gmtime_r, localtime, localtime_r, tzset, Tm, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
+    gmtime, gmtime_r, localtime, localtime_r, mktime, tzset, Tm, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
 };
 pub use command::system;
 pub use directory::*;

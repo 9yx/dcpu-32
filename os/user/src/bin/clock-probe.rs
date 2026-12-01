@@ -536,9 +536,75 @@ fn check_local_calendar() {
     }
 }
 
+fn check_mktime() {
+    use core::{ffi::CStr, mem::MaybeUninit, ptr::addr_of_mut};
+    use dcpu32_user::ffi::{self, mktime, setenv, unsetenv, Tm};
+    use dcpu32_user::{ENOENT, EOVERFLOW};
+
+    // Leave the unused fields uninitialized, as a C caller can.
+    fn input(fields: [i32; 6], dst: i32) -> MaybeUninit<Tm> {
+        let mut tm = MaybeUninit::<Tm>::uninit();
+        let out = tm.as_mut_ptr();
+        let [year, month, day, hour, minute, second] = fields;
+        unsafe {
+            addr_of_mut!((*out).tm_year).write(year);
+            addr_of_mut!((*out).tm_mon).write(month);
+            addr_of_mut!((*out).tm_mday).write(day);
+            addr_of_mut!((*out).tm_hour).write(hour);
+            addr_of_mut!((*out).tm_min).write(minute);
+            addr_of_mut!((*out).tm_sec).write(second);
+            addr_of_mut!((*out).tm_isdst).write(dst);
+            addr_of_mut!((*out).tm_wday).write(-1);
+        }
+        tm
+    }
+
+    let errno = ffi::__dcpu_errno_location();
+    unsafe {
+        assert_eq!(setenv(c"TZ".as_ptr(), c"UTC0".as_ptr(), 1), 0);
+        errno.write(ENOENT as i32);
+        let mut tm = input([99, 14, 0, 1, -120, 3600], 1);
+        assert_eq!(mktime(tm.as_mut_ptr()), 951_782_400);
+        let tm = tm.assume_init_ref();
+        assert_eq!((tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_wday, tm.tm_yday), (100, 1, 29, 2, 59));
+        assert_eq!((tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst), (0, 0, 0, 0));
+        assert_eq!(CStr::from_ptr(tm.tm_zone).to_bytes(), b"UTC");
+
+        let mut before_epoch = input([70, 0, 1, 0, 0, -1], -1);
+        assert_eq!(mktime(before_epoch.as_mut_ptr()), -1);
+        assert_eq!(before_epoch.assume_init_ref().tm_wday, 3);
+        assert_eq!(errno.read(), ENOENT as i32);
+        for fields in [[i32::MAX, 12, 1, 0, 0, 0], [i32::MIN, 0, 0, 0, 0, 0]] {
+            let mut overflow = input(fields, -1);
+            let out = overflow.as_mut_ptr();
+            assert_eq!(mktime(out), -1);
+            assert_eq!(errno.read(), EOVERFLOW as i32);
+            assert_eq!(addr_of_mut!((*out).tm_wday).read(), -1);
+        }
+
+        assert_eq!(setenv(c"TZ".as_ptr(), c"EST5EDT,M3.2.0,M11.1.0".as_ptr(), 1), 0);
+        for (request, dst, seconds, hour, effective_dst, offset) in [
+            ([124, 10, 3, 1, 30, 0],  0, 1_730_615_400, 1, 0, -18_000),
+            ([124, 10, 3, 1, 30, 0],  2, 1_730_611_800, 1, 1, -14_400),
+            ([124, 10, 3, 1, 30, 0], -1, 1_730_611_800, 1, 1, -14_400),
+            ([124,  2, 10, 2, 30, 0], -1, 1_710_055_800, 3, 1, -14_400),
+            ([124,  2, 10, 2, 30, 0],  1, 1_710_052_200, 1, 0, -18_000),
+        ] {
+            let mut tm = input(request, dst);
+            assert_eq!(mktime(tm.as_mut_ptr()), seconds);
+            let tm = tm.assume_init_ref();
+            assert_eq!((tm.tm_hour, tm.tm_min, tm.tm_isdst, tm.tm_gmtoff), (hour, 30, effective_dst, offset));
+            let abbreviation = if effective_dst == 0 { b"EST" } else { b"EDT" };
+            assert_eq!(CStr::from_ptr(tm.tm_zone).to_bytes(), abbreviation);
+        }
+        assert_eq!(unsetenv(c"TZ".as_ptr()), 0);
+    }
+}
+
 fn run() -> i32 {
     check_utc_calendar();
     check_local_calendar();
+    check_mktime();
     check_process_times();
     check_cpu_clocks();
     check_cpu_timers();

@@ -43,6 +43,24 @@ impl CivilTime {
 }
 
 // Shift the calendar to March so every 400-year era has the same shape.
+/// Normalize the six signed POSIX calendar fields to a wall-clock timestamp.
+/// The month is zero-based and the year is relative to 1900. The result
+/// counts seconds from 1970 without applying a timezone offset.
+pub fn normalize_wall_time(
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+) -> i64 {
+    let month = i64::from(month);
+    let year = i64::from(year) + 1900 + month.div_euclid(12);
+    let month_start = days_from_civil(year, month.rem_euclid(12) + 1, 1);
+    let days = month_start + i64::from(day) - 1;
+    days * SECONDS_PER_DAY + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+}
+
 fn leap(year: i64) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }

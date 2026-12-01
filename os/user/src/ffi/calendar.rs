@@ -4,7 +4,7 @@ use core::ffi::{c_char, c_int, c_long};
 use core::mem::MaybeUninit;
 use core::ptr;
 
-use crate::calendar::{CivilTime, TimeZone, TZNAME_MAX};
+use crate::calendar::{normalize_wall_time, CivilTime, TimeZone, TZNAME_MAX};
 use crate::EOVERFLOW;
 
 #[repr(C)]
@@ -104,7 +104,45 @@ pub unsafe extern "C" fn localtime_r(timer: *const i64, result: *mut Tm) -> *mut
     }
     let utc = unsafe { timer.read() };
     let zone = unsafe { caller_zone() };
+    unsafe {
+        publish_zone(&zone);
+        store_local_tm(utc, &zone, result)
+    }
+}
+
+/// # Safety
+/// A non-null input must be aligned and writable for a Tm. Its six calendar
+/// fields and tm_isdst must be initialized.
+#[no_mangle]
+pub unsafe extern "C" fn mktime(input: *mut Tm) -> i64 {
+    if input.is_null() {
+        return super::failure(super::EFAULT) as i64;
+    }
+    // C callers need only initialize the input members, so read them individually.
+    let (local, dst) = unsafe {
+        let local = normalize_wall_time(
+            ptr::addr_of!((*input).tm_year).read(),
+            ptr::addr_of!((*input).tm_mon).read(),
+            ptr::addr_of!((*input).tm_mday).read(),
+            ptr::addr_of!((*input).tm_hour).read(),
+            ptr::addr_of!((*input).tm_min).read(),
+            ptr::addr_of!((*input).tm_sec).read(),
+        );
+        let isdst = ptr::addr_of!((*input).tm_isdst).read();
+        (local, (isdst >= 0).then_some(isdst > 0))
+    };
+    let zone = unsafe { caller_zone() };
     unsafe { publish_zone(&zone) };
+    let Some(utc) = zone.resolve_wall_time(local, dst) else {
+        return super::failure(EOVERFLOW as c_int) as i64;
+    };
+    if unsafe { store_local_tm(utc, &zone, input) }.is_null() {
+        return -1;
+    }
+    utc
+}
+
+unsafe fn store_local_tm(utc: i64, zone: &TimeZone<'_>, result: *mut Tm) -> *mut Tm {
     let (west, _, dst) = zone.at(utc);
     let Some(local) = utc.checked_sub(west) else {
         return tz_error(EOVERFLOW as c_int);

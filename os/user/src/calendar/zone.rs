@@ -71,6 +71,19 @@ impl<'a> TimeZone<'a> {
         if latest.1 { (daylight, name, true) } else { (self.standard.0, self.standard.1, false) }
     }
 
+    /// Convert a wall-clock timestamp using the POSIX mktime DST hint.
+    /// Automatic selection uses the earlier instant in an overlap and the
+    /// standard offset in a gap.
+    pub fn resolve_wall_time(&self, local: i64, dst: Option<bool>) -> Option<i64> {
+        let standard = local.checked_add(self.standard.0);
+        let Some((daylight, _, _, _)) = self.daylight else { return standard };
+        match dst {
+            Some(false) => standard,
+            Some(true) => local.checked_add(daylight),
+            None => self.to_utc(local).or(standard),
+        }
+    }
+
     /// Resolve a local timestamp, choosing the earlier instant in an overlap.
     pub fn to_utc(&self, local: i64) -> Option<i64> {
         let standard = local.checked_add(self.standard.0);
