@@ -9,4 +9,12 @@ struct timeval {
     int __reserved;
 };
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+int utimes(const char *path, const struct timeval times[2]);
+#ifdef __cplusplus
+}
+#endif
+
 #endif

@@ -143,7 +143,7 @@ pub mod vm;
 #[cfg(target_arch = "dcpu32")]
 pub use uio::{preadv, pwritev, readv, writev};
 #[cfg(target_arch = "dcpu32")]
-pub use client::truncate;
+pub use client::{truncate, utimes};
 #[cfg(target_arch = "dcpu32")]
 pub use client::realpath_allow_missing;
 #[cfg(target_arch = "dcpu32")]

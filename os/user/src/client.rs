@@ -508,6 +508,17 @@ pub fn utimensat(dirfd: i32, path: &[u8], times: Option<[Timespec; 2]>, flags: u
     send_file_times(UTIMENSAT | (flags << 16), dirfd, path, times)
 }
 
+/// Set access and modification times with microsecond precision, following symlinks.
+/// Without explicit times, set both to the current time.
+#[cfg(target_arch = "dcpu32")]
+pub fn utimes(path: &[u8], times: Option<[crate::select::Timeval; 2]>) -> Result<(), u32> {
+    let times = match times {
+        Some([access, modification]) => Some([access.timespec()?, modification.timespec()?]),
+        None => None,
+    };
+    utimensat(crate::AT_FDCWD, path, times, 0)
+}
+
 #[cfg(target_arch = "dcpu32")]
 fn send_file_times(op: u32, fd: i32, path: &[u8], times: Option<[Timespec; 2]>) -> Result<(), u32> {
     let mut request = [0; TIMES_HEADER + PATH_MAX - 1];

@@ -1079,6 +1079,19 @@ pub unsafe extern "C" fn utimensat(
     status_result(result)
 }
 
+/// # Safety
+/// Path points to a readable C string. A non-null times points to two
+/// initialized timeval records.
+#[no_mangle]
+pub unsafe extern "C" fn utimes(path: *const c_char, times: *const crate::select::Timeval) -> c_int {
+    let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| {
+            let times = (!times.is_null()).then(|| unsafe { [times.read(), times.add(1).read()] });
+            crate::utimes(path, times)
+        });
+    status_result(result)
+}
+
 unsafe fn read_file_times(times: *const crate::stat::Timespec) -> Option<[crate::stat::Timespec; 2]> {
     if times.is_null() {
         return None;

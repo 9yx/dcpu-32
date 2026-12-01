@@ -51,19 +51,23 @@ pub struct Timeval {
     pub tv_usec: i32,
 }
 
+#[cfg(target_arch = "dcpu32")]
+impl Timeval {
+    pub(crate) fn timespec(self) -> Result<Timespec, u32> {
+        if !(0..1_000_000).contains(&self.tv_usec) {
+            return Err(EINVAL);
+        }
+        Ok(Timespec::new(self.tv_sec, self.tv_usec * 1000))
+    }
+}
+
 /// Select descriptors with a relative timeout in seconds and microseconds.
 #[cfg(target_arch = "dcpu32")]
 pub fn select(
     nfds: i32, read: Option<&mut FdSet>, write: Option<&mut FdSet>,
     exceptions: Option<&mut FdSet>, timeout: Option<Timeval>,
 ) -> Result<usize, u32> {
-    let timeout = match timeout {
-        Some(time) if (0..1_000_000).contains(&time.tv_usec) => {
-            Some(Timespec::new(time.tv_sec, time.tv_usec * 1000))
-        }
-        Some(_) => return Err(EINVAL),
-        None => None,
-    };
+    let timeout = timeout.map(Timeval::timespec).transpose()?;
     pselect(nfds, read, write, exceptions, timeout, None)
 }
 

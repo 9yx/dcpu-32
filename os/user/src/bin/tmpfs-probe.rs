@@ -937,7 +937,8 @@ fn check_set_id_bits() {
 
 fn check_file_times(root: i32) {
     use dcpu32_user::{
-        fchmod, futimens, lstat, setuid, symlinkat, utimensat, EACCES,
+        ffi, fchmod, futimens, lstat, setuid, symlinkat, utimensat, utimes, EACCES,
+        select::Timeval,
         stat::{Timespec, UTIME_NOW, UTIME_OMIT},
         time::{clock_settime, CLOCK_REALTIME},
     };
@@ -973,6 +974,24 @@ fn check_file_times(root: i32) {
     utimensat(root, b"timed-link", Some([omit, update_now]), 0).unwrap();
     assert_eq!(fstat(file).unwrap().st_mtim, now);
 
+    let micros = [
+        Timeval { tv_sec: -13, tv_usec: 456_789 },
+        Timeval { tv_sec: 4_400_000_123, tv_usec: 999_999 },
+    ];
+    let alias = lstat(b"timed-link").unwrap();
+    assert_eq!(unsafe { ffi::utimes(c"timed-link".as_ptr(), micros.as_ptr()) }, 0);
+    let updated = fstat(file).unwrap();
+    assert_eq!(updated.st_atim, Timespec::new(-13, 456_789_000));
+    assert_eq!(updated.st_mtim, Timespec::new(4_400_000_123, 999_999_000));
+    let alias_after = lstat(b"timed-link").unwrap();
+    assert_eq!((alias_after.st_mtim, alias_after.st_ctim), (alias.st_mtim, alias.st_ctim));
+    for invalid in [-1, 1_000_000] {
+        let invalid = [Timeval { tv_sec: 8, tv_usec: 0 }, Timeval { tv_sec: 10, tv_usec: invalid }];
+        assert_eq!(utimes(b"timed-link", Some(invalid)), Err(EINVAL));
+        assert_eq!(fstat(file), Ok(updated));
+    }
+    assert_eq!(utimes(b"/", None), Err(EROFS));
+
     let later = Timespec::new(now.tv_sec + 1, 0);
     clock_settime(CLOCK_REALTIME, later).unwrap();
     futimens(file, keep).unwrap();
@@ -985,9 +1004,13 @@ fn check_file_times(root: i32) {
         assert_eq!(futimens(file, Some([update_now, omit])), Err(EPERM));
         assert_eq!(futimens(private, None), Err(EACCES));
         assert_eq!(futimens(private, keep), Ok(()));
-        futimens(file, None).unwrap();
+        assert_eq!(utimes(b"timed-link", Some(micros)), Err(EPERM));
+        assert_eq!(utimes(b"timed-private", None), Err(EACCES));
+        assert_eq!(unsafe { ffi::utimes(c"timed-link".as_ptr(), core::ptr::null()) }, 0);
         let info = fstat(file).unwrap();
         assert_eq!([info.st_atim, info.st_mtim, info.st_ctim], [later; 3]);
+        futimens(file, None).unwrap();
+        assert_eq!(fstat(file), Ok(info));
         exit(0);
     }
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
