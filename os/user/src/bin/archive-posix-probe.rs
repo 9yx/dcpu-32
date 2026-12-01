@@ -6,8 +6,8 @@ use dcpu32_user::{
     access, close,
     dirent::{DirEntry, DT_DIR},
     dup, exit, fchdir, fork, fstat, fstatvfs, getcwd, getpid, lseek, open, openat, pipe, pread,
-    read, read_dir, setuid, stat, waitpid, write, EACCES, ENOENT,
-    O_DIRECTORY, O_RDONLY, SEEK_CUR, SEEK_SET, W_OK,
+    read, read_dir, setuid, stat, statvfs, waitpid, write, EACCES, EBADF, ENOENT,
+    O_DIRECTORY, O_RDONLY, O_WRONLY, SEEK_CUR, SEEK_SET, W_OK,
     statvfs::{ST_NOSUID, ST_RDONLY},
 };
 
@@ -57,6 +57,7 @@ fn run() -> i32 {
     close(shared_root).unwrap();
     close(root).unwrap();
 
+    check_device_volume();
     check_process_files();
 
     for _ in 0..24 {
@@ -93,6 +94,34 @@ fn run() -> i32 {
 
     let result = b"POSIX over 9P ok\n";
     i32::from(write(1, result) != Ok(result.len()))
+}
+
+fn check_device_volume() {
+    let stats = statvfs(b"/dev").unwrap();
+    assert_eq!(stats.f_fsid, stat(b"/dev").unwrap().st_dev);
+    assert_eq!(stats.f_flag, ST_RDONLY | ST_NOSUID);
+    assert_eq!((stats.f_blocks, stats.f_bfree, stats.f_ffree), (0, 0, 0));
+    assert_eq!(fstatvfs(1), Ok(stats));
+    assert_eq!(statvfs(b"/dev/tty"), Ok(stats));
+    assert_eq!(statvfs(b"/dev/no-such-device"), Err(ENOENT));
+    let tty = open(b"/dev/tty", O_RDONLY).unwrap();
+    assert_eq!(fstatvfs(tty), Ok(stats));
+    close(tty).unwrap();
+    let null = open(b"/dev/null", O_WRONLY).unwrap();
+    assert_eq!(fstatvfs(null), Ok(stats));
+    assert_eq!(write(null, b"discard"), Ok(7));
+    close(null).unwrap();
+    assert_eq!(fstatvfs(null), Err(EBADF));
+
+    let dir = open(b"/dev", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(fstatvfs(dir), Ok(stats));
+    let mut entry = [DirEntry::EMPTY; 1];
+    let mut files = 1; // The root itself is included in f_files.
+    while read_dir(dir, &mut entry, 0).unwrap() == 1 {
+        files += 1;
+    }
+    assert_eq!(stats.f_files, files);
+    close(dir).unwrap();
 }
 
 fn check_process_files() {

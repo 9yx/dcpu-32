@@ -685,6 +685,15 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
     }
 
+    fn stat_fs(&mut self, _: Self::Node) -> Result<super::StatFs, u32> {
+        let mut children = 0;
+        self.visit_directory(GraphicsNode::Standard(DeviceNode::Root), 0, |_| {
+            children += 1;
+            true
+        })?;
+        Ok(super::devices::device_statistics(children))
+    }
+
     fn visit_directory(
         &mut self,
         node: Self::Node,

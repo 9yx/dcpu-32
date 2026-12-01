@@ -1,6 +1,6 @@
 //! The standard device tree used by the text profile and the HGC export.
 
-use super::{DirectoryEntry, Qid, Tree};
+use super::{DirectoryEntry, Qid, StatFs, Tree};
 use crate::{
     dirent::DT_CHR, stat::{Stat, S_IFCHR, S_IFDIR}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
     EACCES, EINVAL, EISDIR, ENOENT, ENOTDIR, ENXIO, EPERM,
@@ -78,6 +78,20 @@ fn terminal_member(device: TerminalDevice) -> &'static [u8] {
 
 pub struct StandardDevices;
 
+pub(super) fn device_statistics(children: usize) -> StatFs {
+    StatFs {
+        kind: u32::from_le_bytes(*b"DEVS"),
+        block_size: dcpu32_os_abi::vm::PAGE_SIZE,
+        blocks: 0,
+        blocks_free: 0,
+        blocks_available: 0,
+        files: children as u64 + 1,
+        files_free: 0,
+        id: u64::from(crate::filesystem::DEV_MOUNT_ID),
+        name_max: crate::dirent::NAME_MAX as u32,
+    }
+}
+
 impl Tree for StandardDevices {
     type Node = DeviceNode;
 
@@ -104,6 +118,10 @@ impl Tree for StandardDevices {
     fn qid(&self, node: DeviceNode) -> Qid { node.qid() }
 
     fn stat(&self, node: DeviceNode) -> Stat { node.stat() }
+
+    fn stat_fs(&mut self, _: DeviceNode) -> Result<StatFs, u32> {
+        Ok(device_statistics(DeviceNode::CHILDREN.len()))
+    }
 
     fn read_link(&mut self, _node: DeviceNode, _output: &mut [u8]) -> Result<usize, u32> {
         Err(EINVAL)

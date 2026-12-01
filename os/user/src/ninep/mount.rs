@@ -403,6 +403,10 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn statvfs(&mut self, object: RemoteObject<'_>) -> Result<crate::statvfs::StatVfs, u32> {
         use crate::statvfs::{ST_NOSUID, ST_RDONLY};
+        if self.device == DEV_MOUNT_ID {
+            let root = self.root()?;
+            return self.client.stat_fs(root)?.posix(ST_RDONLY | ST_NOSUID);
+        }
         let stats = self.file_system_stats(object)?;
         let flags = if stats.kind == super::boot::PROC_SUPER_MAGIC {
             ST_RDONLY | ST_NOSUID

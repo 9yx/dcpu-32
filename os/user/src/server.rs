@@ -1280,8 +1280,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 fs.statvfs(found.existing()?, found.remote_object(), live)
             })
         } else {
-            let node = self.filesystem_node(fd)?;
-            self.fs.statvfs(node, None, live)
+            match self.descriptors.get(fd)? {
+                OpenFile::Filesystem(index) => self.fs.statvfs(self.files.file_ref(index).node, None, live),
+                file @ OpenFile::Console(..) if self.files.terminal_handle(file).is_some() => {
+                    self.fs.device_statvfs()
+                }
+                _ => Err(crate::ENOTSUP),
+            }
         }
     }
 

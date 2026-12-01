@@ -486,8 +486,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if let Node::Tmp(node) = node {
             return self.temp().statvfs(node, live);
         }
+        if node.is_device_mount() {
+            return self.device_statvfs();
+        }
         let object = Self::remote_stat_object(node, resolved)?;
         self.remote.as_deref_mut().ok_or(crate::ENOTSUP)?.statvfs(object)
+    }
+
+    pub(crate) fn device_statvfs(&mut self) -> Result<crate::statvfs::StatVfs, u32> {
+        self.mount(true)?.statvfs(RemoteObject::Path(DEV_MOUNT))
     }
 
     fn remote_stat_object(node: Node, resolved: Option<RemoteObject<'_>>) -> Result<RemoteObject<'_>, u32> {
