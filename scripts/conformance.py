@@ -271,7 +271,7 @@ def suite():
     """, {"phase": 2, "R8": 7, "R9": 0, "R10": 6, "EX": 6,
           "Y": 2, "Z": 2, "I": 91, "J": 0, "ip": 0},
         events=((0, "rx", 91),), sectors=1)
-    yield Case("timer-wrap", """
+    timer_wrap = """
         LI A,0xffff1000
         LI B,0xffff0000
         ADDI C,ZERO,1
@@ -285,8 +285,11 @@ def suite():
         CSRR J,IP
         STW C,[B+20]
         HALT
-    """, {"phase": 2, "Y": 0, "Z": 0, "I": 2, "J": 1, "ip": 0},
-        events=((0, "tick", (1<<64)-2), (9, "tick", 1), (9, "tick", 1)), rows=15)
+    """
+    for name, ticks in [("timer-wrap", (1, 1)), ("timer-wrap-coalesced", (2,))]:
+        yield Case(name, timer_wrap, {"phase": 2, "Y": 0, "Z": 0, "I": 2, "J": 1, "ip": 0},
+                   events=((0, "tick", (1 << 64) - 2),) + tuple((9, "tick", tick) for tick in ticks),
+                   rows=15)
     yield Case("timer-snapshot-across-low-word-wrap", """
         LUI A,0x3fffc4
         LDW X,[A]

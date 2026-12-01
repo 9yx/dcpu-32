@@ -80,6 +80,25 @@ theorem timer_tick_keeps_pending (b : Board) (delta : UInt64) (pending : b.timer
     (b.input (.tick delta)).timerPending = true := by
   simp [Board.input, pending]
 
+private theorem timer_countdown_coalesces (remaining first second : UInt64)
+    (fits : first ≤ first + second) :
+    let afterFirst := if remaining ≤ first then 0 else remaining - first
+    (if afterFirst ≤ second then 0 else afterFirst - second) =
+      (if remaining ≤ first + second then 0 else remaining - (first + second)) ∧
+    ((remaining != 0 && remaining ≤ first) || (afterFirst != 0 && afterFirst ≤ second)) =
+      (remaining != 0 && remaining ≤ first + second) := by
+  simp only [bne]
+  bv_decide
+
+/-- Adjacent timer events are equivalent to one tick when the elapsed sum
+    fits in UInt64. The clock itself may wrap during either execution. -/
+theorem timer_ticks_coalesce (b : Board) (first second : UInt64)
+    (fits : first ≤ first + second) :
+    (b.input (.tick first)).input (.tick second) = b.input (.tick (first + second)) := by
+  obtain ⟨remaining, expired⟩ := timer_countdown_coalesces b.remaining first second fits
+  simp only [Board.input]
+  erw [UInt64.add_assoc, remaining, Bool.or_assoc, expired]
+
 /-- Acknowledgement preserves an armed countdown. Cancellation clears both fields. -/
 theorem timer_acknowledge_and_cancel (b : Board) :
     b.writePort 0xffff1010 3 = some { b with timerPending := false } ∧
