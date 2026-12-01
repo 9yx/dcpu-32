@@ -7,7 +7,7 @@ mod frames;
 
 use crate::scheduler::{BufferCopy, BufferOperation, ExecImage, ExecRequest, VectorCopy};
 use core::{ptr, slice};
-use dcpu32_os_abi::{vm, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_VECTOR_MAX, RLIM_INFINITY};
+use dcpu32_os_abi::{vm, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_GRANT_SPANS_MAX, RLIM_INFINITY};
 use frames::FramePool;
 
 const PAGE: u32 = vm::PAGE_SIZE;
@@ -182,7 +182,7 @@ impl ForkMemory {
                 if address == 0 {
                     return Err(EFAULT);
                 }
-                let mut bytes = [0; IO_VECTOR_MAX * 8];
+                let mut bytes = [0; IO_GRANT_SPANS_MAX * 8];
                 ram.copy_user(root, address, &mut bytes[..spans.len() * 8])?;
                 for (span, entry) in spans.iter_mut().zip(bytes.chunks_exact(8)) {
                     span.address = u32::from_le_bytes(entry[..4].try_into().unwrap());
@@ -220,7 +220,7 @@ impl ForkMemory {
         let ram = Ram { base, limit: self.limit };
         let mut offset = request.offset;
         let mut done = 0;
-        let mut plans = [const { None }; IO_VECTOR_MAX];
+        let mut plans = [const { None }; IO_GRANT_SPANS_MAX];
         for (span, plan) in request.spans.iter().zip(&mut plans) {
             if offset >= span.length {
                 offset -= span.length;
@@ -793,6 +793,42 @@ mod tests {
             Ok([PageGrant::default(); 2]));
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"abc");
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(12 * PAGE), 7) }, b"defghij");
+    }
+
+    #[test]
+    fn a_fault_in_the_last_prefixed_vector_span_leaves_every_destination_unchanged() {
+        use crate::scheduler::VectorSpan;
+
+        let mut words = vec![0u32; 10 * ENTRIES as usize];
+        let base = words.as_mut_ptr() as usize;
+        let at = |address: u32| address as usize / 4;
+        let mut memory = ForkMemory::new();
+        memory.configure(PAGE, 10 * PAGE);
+        words[at(PAGE)] = 2 * PAGE | 1;
+        words[at(2 * PAGE) + 1] = 3 * PAGE | 0x17;
+        words[at(4 * PAGE)] = 5 * PAGE | 1;
+        words[at(5 * PAGE) + 1] = 6 * PAGE | 0x13;
+        let physical = |address: u32| (base + address as usize) as *mut u8;
+        let mut spans = [VectorSpan { address: PAGE, length: 1 }; IO_GRANT_SPANS_MAX];
+        for (index, span) in spans.iter_mut().enumerate() {
+            span.address += index as u32;
+            unsafe { *physical(6 * PAGE + index as u32) = index as u8 + 1 };
+        }
+        spans.last_mut().unwrap().address = 2 * PAGE;
+        let request = || VectorCopy {
+            spans: &spans, offset: 0, count: IO_GRANT_SPANS_MAX as u32,
+            client_root: PAGE, service_root: 4 * PAGE, service_address: PAGE, to_client: true,
+        };
+        assert_eq!(unsafe { memory.copy_vector_in(base, request()) }, Err(EFAULT));
+        assert_eq!(unsafe { core::slice::from_raw_parts(physical(3 * PAGE), IO_GRANT_SPANS_MAX - 1) },
+            &[0; IO_GRANT_SPANS_MAX - 1]);
+
+        words[at(2 * PAGE) + 2] = 7 * PAGE | 0x17;
+        assert_eq!(unsafe { memory.copy_vector_in(base, request()) }, Ok(()));
+        for index in 0..IO_GRANT_SPANS_MAX - 1 {
+            assert_eq!(unsafe { *physical(3 * PAGE + index as u32) }, index as u8 + 1);
+        }
+        assert_eq!(unsafe { *physical(7 * PAGE) }, IO_GRANT_SPANS_MAX as u8);
     }
 
     #[test]

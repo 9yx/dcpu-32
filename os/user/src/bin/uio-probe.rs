@@ -2,7 +2,7 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, POSITIONED_VECTOR, SERVER_PID};
+use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, POSITIONED_VECTOR, PREFIXED_VECTOR, SERVER_PID};
 use dcpu32_user::{
     close, dup, exit, fcntl, fork, lseek, open_mode, pipe, preadv, pwritev, read, readv, unlink, waitpid, write, writev,
     ffi, tcgetattr, tcsetattr, termios::{ECHO, TCSANOW}, uio::{IoVec, IOV_MAX}, EAGAIN, EBADF, F_SETFL, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC,
@@ -30,6 +30,7 @@ fn run() -> i32 {
     assert_eq!(writev(-1, &[b""]), Err(EBADF));
     file_vectors();
     positioned_vectors();
+    prefixed_vectors();
     file_size::check(b"/tmp/file-size-limit");
     pipe_vectors();
     large_pipe_vector();
@@ -119,6 +120,44 @@ fn raw_positioned(call: u32, op: u32, fd: i32, entries: &[[u32; 2]], offset: i64
             op, fd as u32, prefix.as_ptr() as u32, POSITIONED_VECTOR | entries.len() as u32,
         ])
     }.words
+}
+
+fn prefixed_vectors() {
+    fn call(grant: u32, operation: u32, fd: i32, spans: &[[u32; 2]; IOV_MAX + 1]) -> [u32; 4] {
+        unsafe {
+            dcpu32_guest::syscall(grant, SERVER_PID, [
+                operation, fd as u32, spans.as_ptr() as u32, PREFIXED_VECTOR | IOV_MAX as u32,
+            ])
+        }.words
+    }
+
+    let (reader, writer) = pipe().unwrap();
+    let prefix = b"head";
+    let payload: [u8; IOV_MAX] = core::array::from_fn(|index| b'A' + index as u8);
+    let mut source = [[prefix.as_ptr() as u32, prefix.len() as u32]; IOV_MAX + 1];
+    for (span, byte) in source[1..].iter_mut().zip(&payload) {
+        *span = [byte as *const u8 as u32, 1];
+    }
+    let length = (prefix.len() + payload.len()) as u32;
+    assert_eq!(raw_vector(CALL_READ_VECTOR, WRITE_VECTOR, writer, &source)[0], EINVAL);
+    assert_eq!(call(CALL_READ_VECTOR, WRITE_VECTOR, writer, &source)[..2], [0, length]);
+
+    let (mut prefix_out, mut payload_out) = ([0; 4], [0; IOV_MAX]);
+    let mut destination = [[prefix_out.as_mut_ptr() as u32, prefix_out.len() as u32]; IOV_MAX + 1];
+    for (span, byte) in destination[1..].iter_mut().zip(&mut payload_out) {
+        *span = [byte as *mut u8 as u32, 1];
+    }
+    let last = destination[IOV_MAX];
+    destination[IOV_MAX] = [0xffff_f000, 1];
+    assert_eq!(call(CALL_WRITE_VECTOR, READ_VECTOR, reader, &destination)[0], EFAULT);
+    assert_eq!(prefix_out, [0; 4]);
+    assert_eq!(payload_out, [0; IOV_MAX]);
+    destination[IOV_MAX] = last;
+    assert_eq!(call(CALL_WRITE_VECTOR, READ_VECTOR, reader, &destination)[..2], [0, length]);
+    assert_eq!(&prefix_out, prefix);
+    assert_eq!(payload_out, payload);
+    close(reader).unwrap();
+    close(writer).unwrap();
 }
 
 fn positioned_vectors() {

@@ -160,6 +160,9 @@ pub const IO_BUFFER_MAX: usize = 4096;
 /// When set in Y, X points to a little-endian i64 offset and a u32 span table address.
 pub const POSITIONED_VECTOR: u32 = 1 << 31;
 pub const POSITIONED_VECTOR_BYTES: usize = 12;
+/// When set in Y, the span table begins with one extra span before the Y payload spans.
+pub const PREFIXED_VECTOR: u32 = 1 << 30;
+pub const IO_GRANT_SPANS_MAX: usize = IO_VECTOR_MAX + 1;
 /// POSIX service operation. A is the current caller PID, B is one for a
 /// destination vector or zero for a source vector. Returns the offset in B/C.
 pub const CALLER_VECTOR_OFFSET: u32 = 80;

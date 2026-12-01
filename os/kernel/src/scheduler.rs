@@ -25,6 +25,8 @@ mod signal;
 mod timers;
 mod vectors;
 pub use vectors::{BufferOperation, VectorCopy};
+#[cfg(test)]
+pub(crate) use vectors::VectorSpan;
 pub use signal::{FaultKind, UserFault};
 use accounting::{CpuTimes, SystemCharge};
 use vectors::VectorGrant;
@@ -2501,6 +2503,53 @@ mod tests {
             assert_eq!(kernel.tasks[task].state, State::Ready);
             assert_eq!(kernel.tasks[1 - task].frame.payload(), [0; 4]);
         }
+    }
+
+    #[test]
+    fn prefixed_vector_grants_one_extra_span_without_raising_the_payload_limit() {
+        use dcpu32_os_abi::{IO_GRANT_SPANS_MAX, IO_VECTOR_MAX, PREFIXED_VECTOR};
+        use vectors::VectorSpan;
+
+        for count in [IO_GRANT_SPANS_MAX as u32, PREFIXED_VECTOR, PREFIXED_VECTOR | IO_GRANT_SPANS_MAX as u32] {
+            let mut kernel = boot();
+            run(&mut kernel, CLIENT, CALL_WRITE_VECTOR, SERVER_PID, [117, 6, 0x7000, count]);
+            assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
+            assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EINVAL);
+        }
+
+        let mut kernel = boot();
+        kernel.current = CLIENT;
+        kernel.tasks[CLIENT].frame.complete(
+            CALL_WRITE_VECTOR, SERVER_PID, [117, 6, 0x7000, PREFIXED_VECTOR | IO_VECTOR_MAX as u32],
+        );
+        kernel.syscall(
+            |_, _| unreachable!(), |_| unreachable!(),
+            |operation| {
+                let BufferOperation::Describe { address, spans, .. } = operation else { unreachable!() };
+                assert_eq!(address, 0x7000);
+                assert_eq!(spans.len(), IO_GRANT_SPANS_MAX);
+                spans.fill(VectorSpan { address: 0x9000, length: 1 });
+                spans[0].length = 4;
+                spans[IO_VECTOR_MAX].address = 0xa000;
+                Ok(())
+            },
+            |_| unreachable!(),
+        );
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        let total = 4 + IO_VECTOR_MAX as u32;
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [117, 6, 0, total]);
+        kernel.copy_vector(CLIENT, true, 0xb000, total, &mut |operation| {
+            let BufferOperation::Vector(vector) = operation else { unreachable!() };
+            assert_eq!(vector.spans.len(), IO_GRANT_SPANS_MAX);
+            assert_eq!(vector.spans[0].length, 4);
+            assert_eq!(vector.spans[IO_VECTOR_MAX].address, 0xa000);
+            assert_eq!(vector.offset, 0);
+            assert_eq!(vector.count, total);
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        kernel.copy_vector(CLIENT, true, 0xb000, 1, &mut |_| unreachable!());
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
     }
 
     #[test]

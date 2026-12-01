@@ -2,8 +2,8 @@
 
 use super::{BufferCopy, Kernel, EFAULT, EINVAL, EX, SERVER};
 use dcpu32_os_abi::{
-    CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, IO_VECTOR_MAX, POSITIONED_VECTOR,
-    POSITIONED_VECTOR_BYTES,
+    CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, IO_GRANT_SPANS_MAX, IO_VECTOR_MAX,
+    POSITIONED_VECTOR, POSITIONED_VECTOR_BYTES, PREFIXED_VECTOR,
 };
 
 #[derive(Clone, Copy)]
@@ -39,7 +39,7 @@ pub enum BufferOperation<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct VectorGrant {
-    spans: [VectorSpan; IO_VECTOR_MAX],
+    spans: [VectorSpan; IO_GRANT_SPANS_MAX],
     len: usize,
     pub(super) total: u32,
     offset: u32,
@@ -48,7 +48,7 @@ pub(super) struct VectorGrant {
 
 impl VectorGrant {
     pub(super) const EMPTY: Self = Self {
-        spans: [VectorSpan { address: 0, length: 0 }; IO_VECTOR_MAX],
+        spans: [VectorSpan { address: 0, length: 0 }; IO_GRANT_SPANS_MAX],
         len: 0,
         total: 0,
         offset: 0,
@@ -62,10 +62,11 @@ impl Kernel {
     ) {
         let frame = self.tasks[caller].frame;
         let [_, _, mut address, flags_and_count] = frame.payload();
-        let count = (flags_and_count & !POSITIONED_VECTOR) as usize;
-        if !(1..=IO_VECTOR_MAX).contains(&count) {
+        let payload_count = (flags_and_count & !(POSITIONED_VECTOR | PREFIXED_VECTOR)) as usize;
+        if !(1..=IO_VECTOR_MAX).contains(&payload_count) {
             return self.tasks[caller].error(EINVAL);
         }
+        let count = payload_count + usize::from(flags_and_count & PREFIXED_VECTOR != 0);
         let mut grant = VectorGrant { len: count, ..VectorGrant::EMPTY };
         if flags_and_count & POSITIONED_VECTOR != 0 {
             if address == 0 {
