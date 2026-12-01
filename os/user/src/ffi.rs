@@ -24,7 +24,7 @@ mod termios_speeds;
 mod vm;
 mod walk;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
-pub use array::{bsearch, qsort};
+pub use array::{bsearch, qsort, qsort_r};
 pub use command::system;
 pub use directory::*;
 pub(crate) use environment::caller_path;

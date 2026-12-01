@@ -5,6 +5,7 @@ use core::{
 };
 
 type Compare = unsafe extern "C" fn(*const c_void, *const c_void) -> c_int;
+type CompareWithContext = unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void) -> c_int;
 
 /// # Safety
 /// The array must provide writable storage for `count` elements of `width`
@@ -23,6 +24,28 @@ pub unsafe extern "C" fn qsort(
     unsafe {
         sort(base.cast(), count, width, |left, right| {
             compare(left.cast(), right.cast()) < 0
+        });
+    }
+}
+
+/// # Safety
+/// The array and comparison ordering must meet the requirements of [qsort].
+/// The context must be valid for every call to the comparator.
+#[no_mangle]
+pub unsafe extern "C" fn qsort_r(
+    base: *mut c_void,
+    count: usize,
+    width: usize,
+    compare: Option<CompareWithContext>,
+    context: *mut c_void,
+) {
+    let Some(compare) = compare else { return };
+    if count < 2 || !valid_elements(count, width) {
+        return;
+    }
+    unsafe {
+        sort(base.cast(), count, width, |left, right| {
+            compare(left.cast(), right.cast(), context) < 0
         });
     }
 }
