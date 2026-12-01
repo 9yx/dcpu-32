@@ -10,4 +10,4 @@ for image in images:
     )
     assert result.returncode == 0, result
     assert result.stdout == b"sync ok\nconsole: stopped\n", result
-print("POSIX fsync, fdatasync, O_SYNC and O_DSYNC passed with scalar, positioned and vectored writes")
+print("POSIX fsync, fdatasync and synchronized reads and writes passed")

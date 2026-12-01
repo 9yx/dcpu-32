@@ -8,6 +8,7 @@
 #define O_NONBLOCK 0x800
 #define O_DSYNC 0x1000
 #define O_SYNC 0x200000
+#define O_RSYNC 0x400000
 #define O_DIRECTORY 0x10000
 #define O_NOFOLLOW 0x20000
 #define O_SEARCH 0x40000

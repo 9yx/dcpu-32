@@ -14,7 +14,7 @@ use crate::{
     EACCES, EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT,
     ENOTDIR, ENXIO, EOVERFLOW, EPERM, EROFS, EXDEV,
     O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_SEARCH,
-    O_SYNC, O_TRUNC, O_WRONLY,
+    O_RSYNC, O_SYNC, O_TRUNC, O_WRONLY,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -797,6 +797,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         let metadata = self.access(node)?;
         credentials.effective().permits(metadata, rights)?;
+        if flags & O_RSYNC != 0 && metadata.mode & S_IFMT != S_IFREG {
+            return Err(EINVAL);
+        }
         match metadata.mode & S_IFMT {
             S_IFSOCK => return Err(ENXIO),
             S_IFIFO => {

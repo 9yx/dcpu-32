@@ -4,8 +4,8 @@
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::{
     close, dup, exit, fcntl, fdatasync, fork, fsync, lseek, open, open_mode, pipe, pwrite,
-    unlink, waitpid, write, writev, EBADF, F_GETFL, F_SETFL, O_APPEND, O_CREAT, O_DSYNC,
-    O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, SEEK_CUR,
+    pread, preadv, read, readv, unlink, waitpid, write, writev, EBADF, F_GETFL, F_SETFL, O_APPEND,
+    O_CREAT, O_DSYNC, O_RDONLY, O_RDWR, O_RSYNC, O_SYNC, O_TRUNC, SEEK_CUR, SEEK_SET,
 };
 
 const EINVAL: u32 = 22;
@@ -63,6 +63,30 @@ fn run() -> i32 {
         }
         unlink(path).unwrap();
     }
+    let fd = open_mode(path, O_CREAT | O_RDWR, 0o600).unwrap();
+    assert_eq!(write(fd, b"abcdef"), Ok(6));
+    for level in [0, O_DSYNC, O_SYNC] {
+        let flags = O_RSYNC | level;
+        let reader = open(path, O_RDONLY | flags).unwrap();
+        fcntl(reader, F_SETFL, 0).unwrap();
+        assert_eq!(fcntl(reader, F_GETFL, 0), Ok(flags as i32));
+        let mut first = [0; 2];
+        let mut second = [0; 2];
+        assert_eq!(read(reader, &mut first), Ok(2));
+        assert_eq!(&first, b"ab");
+        assert_eq!(pread(reader, &mut first, 4), Ok(2));
+        assert_eq!(&first, b"ef");
+        assert_eq!(preadv(reader, &mut [&mut first, &mut second], 0), Ok(4));
+        assert_eq!((&first, &second), (b"ab", b"cd"));
+        assert_eq!(lseek(reader, 0, SEEK_CUR), Ok(2));
+        assert_eq!(readv(reader, &mut [&mut first, &mut second]), Ok(4));
+        assert_eq!((&first, &second), (b"cd", b"ef"));
+        assert_eq!(lseek(reader, 0, SEEK_SET), Ok(0));
+        close(reader).unwrap();
+    }
+    close(fd).unwrap();
+    unlink(path).unwrap();
+    assert_eq!(open(b"/tmp", O_RDONLY | O_RSYNC), Err(EINVAL));
     let (input, output) = pipe().unwrap();
     assert_eq!(fsync(-1), Err(EBADF));
     assert_eq!(fsync(input), Err(EINVAL));

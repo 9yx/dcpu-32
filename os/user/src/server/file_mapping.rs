@@ -5,8 +5,9 @@ use dcpu32_os_abi::vm::{
 };
 
 use crate::{
-    archive::BlockDevice, descriptors::OpenFile, filesystem::Node, stat::{S_IFMT, S_IFREG, Stat},
-    EACCES, EINVAL, EIO, ENODEV, ENOMEM, ENOTSUP, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDWR,
+    archive::BlockDevice, descriptors::{FileDescription, OpenFile, OpenFiles}, filesystem::{FileSystem, Node},
+    stat::{S_IFMT, S_IFREG, Stat},
+    EACCES, EINVAL, EIO, ENODEV, ENOMEM, ENOTSUP, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDWR, O_RSYNC, O_SYNC,
 };
 
 use super::Server;
@@ -20,6 +21,58 @@ pub(super) type SharedLeases = fn(u32, u32, u32) -> Result<(u64, u64), u32>;
 
 const MAPPING_RELEASE_RETRY_US: u64 = 10_000;
 const MAPPING_WRITE_BATCH_US: u64 = 100_000;
+
+#[derive(Clone, Copy)]
+pub(super) struct MappingWrites {
+    pub(super) active: fn(u64) -> Result<u64, u32>,
+    pub(super) range: fn(u32) -> Result<core::ops::Range<u32>, u32>,
+    pub(super) acknowledge: fn(u64) -> Result<(), u32>,
+}
+
+impl MappingWrites {
+    fn finish<D: BlockDevice>(self, fs: &mut FileSystem<'_, D>, node: Node, bit: u64) -> Result<bool, u32> {
+        let range = if matches!(node, Node::Remote(..)) {
+            Some((self.range)(bit.trailing_zeros() + 1)?)
+        } else {
+            None
+        };
+        let synced = fs.finish_mapped_write(node, range)?;
+        (self.acknowledge)(bit)?;
+        Ok(synced)
+    }
+
+    fn sync<D: BlockDevice>(
+        self, files: &OpenFiles, fs: &mut FileSystem<'_, D>, node: Node, data_only: bool,
+    ) -> Result<(), u32> {
+        let lease = node.locking_file().and_then(|object| files.shared_mapping_lease(object));
+        if let Some(lease) = lease.filter(|&lease| files.mapping_can_write(lease)) {
+            let bit = 1 << (lease - 1);
+            if (self.active)(bit)? & bit != 0 {
+                let pinned_node = files.shared_mapping_node(lease).ok_or(EIO)?;
+                if self.finish(fs, pinned_node, bit)? {
+                    return Ok(());
+                }
+            }
+        }
+        fs.sync(node, data_only)
+    }
+
+    pub(super) fn read<D: BlockDevice>(
+        self, files: &OpenFiles, fs: &mut FileSystem<'_, D>, file: FileDescription,
+        offset: u64, output: &mut [u8],
+    ) -> Result<usize, u32> {
+        if file.flags & O_RSYNC == 0 || output.is_empty() {
+            return fs.read(file.node, offset, output);
+        }
+        let data_only = file.flags & O_SYNC == 0;
+        self.sync(files, fs, file.node, data_only)?;
+        let count = fs.read(file.node, offset, output)?;
+        if !data_only {
+            fs.sync(file.node, false)?;
+        }
+        Ok(count)
+    }
+}
 
 impl<D: BlockDevice> Server<'_, D> {
     pub const fn with_mapping_publish(mut self, publish: Publish) -> Self {
@@ -63,14 +116,15 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 
     fn finish_mapped_write(&mut self, node: Node, bit: u64) -> Result<bool, u32> {
-        let range = if matches!(node, Node::Remote(..)) {
-            Some((self.mapped_write_range)(bit.trailing_zeros() + 1)?)
-        } else {
-            None
-        };
-        let synced = self.fs.finish_mapped_write(node, range)?;
-        (self.acknowledge_write_times)(bit)?;
-        Ok(synced)
+        self.mapping_writes().finish(&mut self.fs, node, bit)
+    }
+
+    pub(super) fn mapping_writes(&self) -> MappingWrites {
+        MappingWrites {
+            active: self.active_write_times,
+            range: self.mapped_write_range,
+            acknowledge: self.acknowledge_write_times,
+        }
     }
 
     pub(super) fn sync_file(&mut self, slot: usize, fd: u32, data_only: bool) -> Result<(), u32> {
@@ -81,17 +135,7 @@ impl<D: BlockDevice> Server<'_, D> {
         if file.fifo.is_some() {
             return Err(EINVAL);
         }
-        let lease = file.node.locking_file().and_then(|object| self.files.shared_mapping_lease(object));
-        if let Some(lease) = lease.filter(|&lease| self.files.mapping_can_write(lease)) {
-            let bit = 1 << (lease - 1);
-            if (self.active_write_times)(bit)? & bit != 0 {
-                let pinned_node = self.files.shared_mapping_node(lease).ok_or(EIO)?;
-                if self.finish_mapped_write(pinned_node, bit)? {
-                    return Ok(());
-                }
-            }
-        }
-        self.fs.sync(file.node, data_only)
+        self.mapping_writes().sync(&self.files, &mut self.fs, file.node, data_only)
     }
 
     pub(super) fn sync_mapped_range(

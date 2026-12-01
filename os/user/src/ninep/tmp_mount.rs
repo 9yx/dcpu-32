@@ -560,6 +560,8 @@ mod tests {
         };
         static DEAD: Cell<bool> = const { Cell::new(false) };
         static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+        static TRACE_SYNC_READ: Cell<bool> = const { Cell::new(false) };
+        static FAIL_AFTER_READ: Cell<bool> = const { Cell::new(false) };
         static FAIL_TIMES: Cell<bool> = const { Cell::new(false) };
         static PENDING_TIMES: Cell<u64> = const { Cell::new(0) };
         static RETRY_CLOCK: Cell<u64> = const { Cell::new(0) };
@@ -591,12 +593,17 @@ mod tests {
             let offset = u64::from_le_bytes(frame[11..19].try_into().unwrap());
             let count = u32::from_le_bytes(frame[19..23].try_into().unwrap());
             READ_EVENTS.with_borrow_mut(|events| events.push((offset, count)));
+            if TRACE_SYNC_READ.get() {
+                WRITE_EVENTS.with_borrow_mut(|events| events.push((kind, 0)));
+            }
         } else if kind == super::super::wire::TWRITE {
             WRITE_EVENTS.with_borrow_mut(|events| events.push((kind, 0)));
         } else if kind == super::super::wire::TFSYNC {
             let datasync = u32::from_le_bytes(frame[11..15].try_into().unwrap());
             WRITE_EVENTS.with_borrow_mut(|events| events.push((kind, datasync)));
-            if FAIL_SYNC.get() {
+            if FAIL_SYNC.get() || (FAIL_AFTER_READ.get()
+                && WRITE_EVENTS.with_borrow(|events| events.contains(&(TREAD, 0))))
+            {
                 return Err(EIO);
             }
         } else if kind == super::super::wire::TSETATTR && MOCK_PAGES.get() {
@@ -812,6 +819,55 @@ mod tests {
         FAIL_SYNC.set(false);
         assert_eq!(call([FSYNC, full, 1, 0]), [0; 4]);
         assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 1)]);
+    }
+
+    #[test]
+    fn synchronized_reads_order_9p_requests_and_preserve_offset_on_error() {
+        use crate::{
+            protocol::{LSEEK, OPEN_BEGIN, OPEN_CHUNK, READ, READ_REGULAR, WRITE},
+            server::Server, O_CREAT, O_DSYNC, O_RSYNC, O_SYNC, SEEK_CUR, SEEK_SET,
+        };
+        use super::super::wire::TFSYNC;
+        use dcpu32_os_abi::IO_BUFFER_MAX;
+
+        let storage = std::boxed::Box::leak(std::vec![0; 2 * 64 * 1024].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
+        let mut frame = [0; 512];
+        let mut scratch = [0; IO_BUFFER_MAX];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_archive(&mut mount);
+        let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
+        let mut open_file = |name: u8, flags: u32| {
+            assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR | O_CREAT | O_RSYNC | flags, 0o600, 0]), [0; 4]);
+            let word = u32::from_le_bytes([b'/', name, 0, 0]);
+            let reply = call([OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"), word]);
+            assert_eq!(reply[0], 0);
+            assert_eq!(call([WRITE | 2 << 16, reply[1], 0x6261, 0]), [0, 2, 0, 0]);
+            assert_eq!(call([LSEEK | SEEK_SET << 16, reply[1], 0, 0]), [0; 4]);
+            reply[1]
+        };
+        let data = open_file(b'd', O_DSYNC);
+        let full = open_file(b'f', O_SYNC);
+        WRITE_EVENTS.take();
+        TRACE_SYNC_READ.set(true);
+
+        assert_eq!(call([READ | 2 << 16, data, 0, 0]), [0, READ_REGULAR | 2, 0x6261, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 1), (TREAD, 0)]);
+        assert_eq!(call([READ | 2 << 16, full, 0, 0]), [0, READ_REGULAR | 2, 0x6261, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 0), (TREAD, 0), (TFSYNC, 0)]);
+
+        assert_eq!(call([LSEEK | SEEK_SET << 16, full, 0, 0]), [0; 4]);
+        FAIL_SYNC.set(true);
+        assert_eq!(call([READ | 2 << 16, full, 0, 0]), [EIO, 0, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 0)]);
+        FAIL_SYNC.set(false);
+        FAIL_AFTER_READ.set(true);
+        assert_eq!(call([READ | 2 << 16, full, 0, 0]), [EIO, 0, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 0), (TREAD, 0), (TFSYNC, 0)]);
+        assert_eq!(call([LSEEK | SEEK_CUR << 16, full, 0, 0]), [0; 4]);
+        FAIL_AFTER_READ.set(false);
+        TRACE_SYNC_READ.set(false);
     }
 
     #[test]

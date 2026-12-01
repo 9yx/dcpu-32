@@ -17,9 +17,9 @@ pub fn mkstemp(template: &mut [u8]) -> Result<i32, u32> {
 /// Like mkstemp, with optional descriptor and file status flags set at open.
 #[cfg(target_arch = "dcpu32")]
 pub fn mkostemp(template: &mut [u8], flags: u32) -> Result<i32, u32> {
-    use crate::{O_APPEND, O_CLOEXEC, O_CLOFORK, O_CREAT, O_DSYNC, O_EXCL, O_RDWR, O_SYNC};
+    use crate::{O_APPEND, O_CLOEXEC, O_CLOFORK, O_CREAT, O_DSYNC, O_EXCL, O_RDWR, O_RSYNC, O_SYNC};
 
-    if flags & !(O_APPEND | O_CLOEXEC | O_CLOFORK | O_DSYNC | O_SYNC) != 0 {
+    if flags & !(O_APPEND | O_CLOEXEC | O_CLOFORK | O_DSYNC | O_RSYNC | O_SYNC) != 0 {
         return Err(EINVAL);
     }
     create_name(template, seed()?, |path| {

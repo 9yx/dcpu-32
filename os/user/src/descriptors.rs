@@ -10,7 +10,7 @@ use crate::{
     EAGAIN, EBADF, EDOM, EINVAL, EMFILE, ENOPROTOOPT, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK,
     F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
-    O_DSYNC, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_WRONLY,
+    O_DSYNC, O_NONBLOCK, O_RDONLY, O_RDWR, O_RSYNC, O_SYNC, O_WRONLY,
 };
 use dcpu32_os_abi::MAX_TASKS;
 
@@ -607,7 +607,7 @@ impl Descriptors {
             node,
             fifo,
             offset: 0,
-            flags: flags & (O_ACCMODE | O_APPEND | O_DSYNC | O_SYNC),
+            flags: flags & (O_ACCMODE | O_APPEND | O_DSYNC | O_RSYNC | O_SYNC),
             nonblocking,
             refs: 1,
         });

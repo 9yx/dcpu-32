@@ -534,6 +534,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             exec_caller: self.exec_caller,
             copy_caller: self.copy_caller,
             copy_input: self.copy_input,
+            mapping_writes: file_mapping::MappingWrites {
+                active: self.active_write_times,
+                range: self.mapped_write_range,
+                acknowledge: self.acknowledge_write_times,
+            },
             vector_offset: self.vector_offset,
             foreground: self.foreground,
             terminal_session: self.terminal_session,
@@ -669,12 +674,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let result = file.and_then(|file| match file {
             OpenFile::Console(..) | OpenFile::Pipe(..) | OpenFile::Socket(_) => Err(EBADF),
             OpenFile::Filesystem(index) => {
-                let description = self.files.file(index);
+                let description = *self.files.file_ref(index);
                 if !description.can_read() {
                     return Err(EBADF);
                 }
-                let read = self.fs.read(description.node, description.offset, output)?;
-                description.offset += read as u64;
+                let read = self.mapping_writes().read(&self.files, &mut self.fs, description, description.offset, output)?;
+                self.files.file(index).offset += read as u64;
                 Ok(read as u32 | READ_REGULAR)
             }
         });
@@ -851,6 +856,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
+    mapping_writes: file_mapping::MappingWrites,
     vector_offset: fn(u32, bool) -> Result<i64, u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
     terminal_session: fn(u32) -> Result<u32, u32>,
@@ -1959,7 +1965,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let (_, file) = self.positioned_file(fd, false)?;
         let data = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
-        let count = self.fs.read(file.node, offset as u64, data)?;
+        let count = self.mapping_writes.read(self.files, self.fs, file, offset as u64, data)?;
         if count != 0 {
             (self.copy_caller)(caller, &data[..count])?;
         }
@@ -2013,7 +2019,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         while done < size {
             let chunk = (size - done).min(capacity);
             let buffer = self.scratch.get_mut(..chunk).ok_or(ENOSYS)?;
-            let result = self.fs.read(description.node, offset, buffer).and_then(|count| {
+            let result = self.mapping_writes.read(self.files, self.fs, description, offset, buffer).and_then(|count| {
                 if count != 0 {
                     (self.copy_caller)(caller, &buffer[..count])?;
                 }
