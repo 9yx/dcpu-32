@@ -10,7 +10,7 @@ FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
-SHELL_TOOLS := sh cat echo pwd true false tee head tail basename dirname wc unlink touch date time sleep nice renice id ps getconf uname tty stty chmod \
+SHELL_TOOLS := sh cat echo pwd true false tee head tail basename dirname wc unlink touch date time sleep kill nice renice id ps getconf uname tty stty chmod \
 	test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink
 
 .PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
@@ -160,6 +160,7 @@ check: run $(OUT)/programs.bin shell-check
 	python3 tests/shell-jobs.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/time.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/sleep.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
+	python3 tests/kill.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/file-probe" "$(BINS)/posix-server" "$(OUT)/file-io.bin"
 	python3 tests/file-io.py "$(EMU)" "$(OUT)/file-io.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/file-probe" "$(BINS)/posix-server-9p" "$(OUT)/file-io-9p.bin" --archive "$(BINS)/archive-server"

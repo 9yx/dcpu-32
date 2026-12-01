@@ -66,6 +66,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "kill"
+test = false
+bench = false
+
+[[bin]]
 name = "tail"
 test = false
 bench = false

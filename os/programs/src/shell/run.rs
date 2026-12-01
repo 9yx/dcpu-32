@@ -799,6 +799,13 @@ impl Shell<'_> {
             }
             b"bg" => foreground::resume_background(&mut self.jobs, terminal, args, &mut self.last_background),
             b"wait" => super::wait::run(&mut self.jobs, args),
+            b"kill" => {
+                foreground::refresh(&mut self.jobs);
+                crate::kill_command::run(args, |operand| {
+                    let job = self.jobs.get(self.jobs.select(operand)?)?;
+                    job.status().is_none().then_some(-job.group?)
+                })
+            }
             _ => unreachable!(),
         };
         if name == b"exit" { Flow::Exit } else { Flow::Continue }
@@ -1253,7 +1260,7 @@ impl Shell<'_> {
         if is_builtin(command) {
             if matches!(command, b"." | b"eval") {
                 self.enter_job_subshell();
-            } else if matches!(command, b"jobs" | b"wait") {
+            } else if matches!(command, b"jobs" | b"wait" | b"kill") {
                 self.jobs.clear();
             }
             self.loop_depth = 0;
@@ -1306,7 +1313,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[")
+    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[")
         || is_special_builtin(name)
 }
 
