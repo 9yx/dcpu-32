@@ -10,7 +10,7 @@ FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
-SHELL_TOOLS := sh cat tee head basename dirname wc unlink touch date time nice renice id ps getconf uname tty stty chmod \
+SHELL_TOOLS := sh cat echo tee head basename dirname wc unlink touch date time nice renice id ps getconf uname tty stty chmod \
 	test mkdir rmdir ln rm cp mv printf mkfifo ls find
 
 .PHONY: image run check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime

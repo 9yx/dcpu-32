@@ -207,7 +207,7 @@ fn escaped_field(spec: Spec, text: &[u8], output: &mut Output<'_>) -> Result<boo
     let mut count = 0;
     let mut stop = false;
     while count < max && !rest.is_empty() {
-        if escape(&mut rest, true).is_none() {
+        if next_operand_byte(&mut rest).is_none() {
             stop = true;
             break;
         }
@@ -222,7 +222,7 @@ fn escaped_field(spec: Spec, text: &[u8], output: &mut Output<'_>) -> Result<boo
     while count != 0 {
         let length = count.min(buffer.len());
         for byte in &mut buffer[..length] {
-            *byte = escape(&mut rest, true).unwrap();
+            *byte = next_operand_byte(&mut rest).unwrap();
         }
         output(&buffer[..length])?;
         count -= length;
@@ -231,6 +231,12 @@ fn escaped_field(spec: Spec, text: &[u8], output: &mut Output<'_>) -> Result<boo
         padding(b' ', width, output)?;
     }
     Ok(stop)
+}
+
+/// Consume a byte or escape from an echo or printf %b operand.
+/// End of input and the cancellation escape both yield None.
+pub fn next_operand_byte(input: &mut &[u8]) -> Option<u8> {
+    if input.is_empty() { None } else { escape(input, true) }
 }
 
 /// Returns one decoded byte, or None at the %b cancellation escape.

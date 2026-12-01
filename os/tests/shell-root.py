@@ -11,7 +11,7 @@ emulator, volume, direct, ninep = sys.argv[1:]
 with tarfile.open(volume) as archive:
     for path, mode in (
         ("etc/passwd", 0o644), ("etc/group", 0o644), ("root", 0o700),
-        ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
+        ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
     ):
         entry = archive.getmember(path)
         assert (entry.uid, entry.gid, entry.mode) == (0, 0, mode), entry
@@ -60,10 +60,19 @@ def utility_session(name, cases):
     return script, transcript + b"$ exit\nconsole: stopped\n"
 
 
+echo_commands = (b"echo\necho -n -- '' end\necho 'A\\0102\\c' ignored\n"
+                 b"echo 'x\\0000y' | wc -c\necho 'a\\nb' >/tmp/out\ncat /tmp/out\n"
+                 b"x=12345678; x=$x$x$x$x; x=$x$x$x$x; echo $x$x$x$x | wc -c\nexit\n")
+echo_expected = (b"$ echo\n\n$ echo -n -- '' end\n-n --  end\n$ echo 'A\\0102\\c' ignored\nAB"
+                 b"$ echo 'x\\0000y' | wc -c\n4\n$ echo 'a\\nb' >/tmp/out\n"
+                 b"$ cat /tmp/out\na\nb\n$ x=12345678; x=$x$x$x$x; x=$x$x$x$x; echo $x$x$x$x | wc -c\n"
+                 b"513\n$ exit\nconsole: stopped\n")
+
+
 with tempfile.TemporaryDirectory() as directory:
     events = Path(directory) / "uart.events"
     for script, transcript in ((commands, expected), utility_session(b"basename", basename_cases),
-                               utility_session(b"dirname", dirname_cases)):
+                               utility_session(b"dirname", dirname_cases), (echo_commands, echo_expected)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
             run = subprocess.run(
@@ -71,4 +80,4 @@ with tempfile.TemporaryDirectory() as directory:
                  "--disk-ro", volume], capture_output=True, timeout=20,
             )
             assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == transcript, run
-print("Default shell archive runs basename, dirname, head and uname and resolves root user, group and home in both profiles")
+print("Default shell archive runs basename, dirname, echo, head and uname and resolves root user, group and home in both profiles")
