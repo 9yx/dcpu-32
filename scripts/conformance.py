@@ -216,6 +216,31 @@ def suite():
         events=((13, "rx", 255),), witnesses=(
             {"phase": 1, "pc": 52}, {"cause": 0x80000000, "epc": 52, "ip": 2},
             {"tag": 3, "pa": 0xffff2004, "value": 255}), rows=19)
+    yield Case("uart-overflow-fifo-and-ack", """
+        LI A,0xffff2000
+        LI B,0xffff0000
+        LI C,2
+        STW C,[B+12]
+        LI X,1
+        STW X,[A+12]
+        LDW R8,[A+8]
+        LDW R9,[B+16]
+        STW C,[B+20]
+        LDW R10,[A+8]
+        LDW EX,[B+16]
+        LDW J,[A]
+        LI I,255
+  pop:  LDW Y,[A]
+        ADDI I,I,-1
+        BNE I,ZERO,pop
+        LDW Z,[A]
+        LDW C,[A+8]
+        HALT
+    """, {"phase": 2, "R8": 7, "R9": 2, "R10": 3, "EX": 2, "J": 0,
+          "Y": 255, "Z": MASK, "C": 2, "ip": 0},
+        events=tuple((0, "rx", byte) for byte in range(256)) + ((0, "rx", 77),),
+        witnesses=tuple({"tag": 2, "pa": 0xffff2000, "value": byte}
+                        for byte in [*range(256), MASK]))
     yield Case("timer-wrap", """
         LI A,0xffff1000
         LI B,0xffff0000

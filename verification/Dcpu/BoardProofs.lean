@@ -2,6 +2,39 @@ import Dcpu.Board
 
 namespace Dcpu
 
+/-- Reception appends a byte below capacity and preserves the whole FIFO on overflow. -/
+theorem uart_receive (b : Board) (byte : UInt8) :
+    b.input (.rx byte) =
+      if b.rx.length < 256 then { b with rx := b.rx ++ [byte] }
+      else { b with overrun := true } := by
+  by_cases room : b.rx.length < 256
+  · simp [Board.input, room, Nat.not_le.mpr room]
+  · simp [Board.input, room, Nat.le_of_not_gt room]
+
+/-- Every reception preserves the hardware limit when the initial queue fits. -/
+theorem uart_receive_bounded (b : Board) (byte : UInt8) (fits : b.rx.length ≤ 256) :
+    (b.input (.rx byte)).rx.length ≤ 256 := by
+  rw [uart_receive]
+  split
+  · simp
+    omega
+  · exact fits
+
+/-- Reading RX_DATA consumes the head only and distinguishes an empty queue from 0xff. -/
+theorem uart_read_data (b : Board) :
+    b.readPort 0xffff2000 =
+      match b.rx with
+      | [] => some (0xffffffff, b)
+      | byte :: rest => some (byte.toUInt32, { b with rx := rest }) := by
+  rfl
+
+/-- Both ways of acknowledging only the UART clear overrun without consuming input. -/
+theorem uart_acknowledge (b : Board) :
+    b.writePort 0xffff0014 2 = some { b with overrun := false } ∧
+    b.writePort 0xffff2010 1 = some { b with overrun := false } := by
+  simp [Board.writePort, guard, show (2 : Word) &&& 1 = 0 by decide,
+    show (2 : Word) &&& 4 = 0 by decide]
+
 private abbrev DiskWords := Std.TreeMap Nat Word
 
 private def storeWord (next : Nat × DiskWords) (word : Word) : Nat × DiskWords :=
