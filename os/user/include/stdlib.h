@@ -24,6 +24,10 @@ int putenv(char *string);
 char *realpath(const char *path, char *resolved);
 int mkstemp(char *path_template);
 char *mkdtemp(char *path_template);
+void qsort(void *base, size_t count, size_t width,
+           int (*compare)(const void *, const void *));
+void *bsearch(const void *key, const void *base, size_t count, size_t width,
+              int (*compare)(const void *, const void *));
 void *malloc(size_t size);
 void *calloc(size_t count, size_t size);
 void *realloc(void *address, size_t size);
