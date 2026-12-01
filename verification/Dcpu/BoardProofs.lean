@@ -266,12 +266,47 @@ theorem pio_flush (b : Board) (idle : b.done = false) (media : b.capacity ≠ 0)
       done := true, result := if b.ioFailure then 4 else 0 } := by
   cases failure : b.ioFailure <;> simp [Board.writePort, Board.diskCommand, guard, idle, media, failure]
 
+/-- A backing-store failure completes an otherwise valid command without modifying
+    the aperture, the stored words, or any of the other device state. -/
+theorem pio_backing_failure (b : Board) (idle : b.done = false) (media : b.capacity ≠ 0)
+    (failure : b.ioFailure = true) (command : Word)
+    (eligible : (command = 1 ∧ b.lba < b.capacity) ∨
+      (command = 2 ∧ b.lba < b.capacity ∧ b.readOnly = false) ∨ command = 3) :
+    b.writePort 0xffff3008 command = some { b with done := true, result := 4 } := by
+  rcases eligible with ⟨rfl, inRange⟩ | ⟨rfl, inRange, writable⟩ | rfl
+  · simp [Board.writePort, Board.diskCommand, guard, idle, media, UInt64.not_le.mpr inRange, failure]
+  · simp [Board.writePort, Board.diskCommand, guard, idle, media, UInt64.not_le.mpr inRange,
+      writable, failure]
+  · simp [pio_flush b idle media, failure]
+
 /-- Both acknowledgements clear DONE and retain the result, LBA and aperture. -/
 theorem pio_acknowledge (b : Board) :
     b.writePort 0xffff3018 1 = some { b with done := false } ∧
     b.writePort 0xffff0014 4 = some { b with done := false } := by
   simp [Board.writePort, guard, show (4 : Word) &&& 1 = 0 by decide,
     show (4 : Word) &&& 2 = 0 by decide]
+
+/-- An accepted command with a failed backing operation raises the disk request
+    according to its enable and IRQ mask. Local ACK clears that request and keeps
+    the failure result and all other state, including the other IRQ sources. -/
+theorem pio_backing_failure_irq (b : Board) (idle : b.done = false) (media : b.capacity ≠ 0)
+    (failure : b.ioFailure = true) (command : Word)
+    (eligible : (command = 1 ∧ b.lba < b.capacity) ∨
+      (command = 2 ∧ b.lba < b.capacity ∧ b.readOnly = false) ∨ command = 3) :
+    ∃ completed acknowledged,
+      b.writePort 0xffff3008 command = some completed ∧
+      completed.readPort 0xffff3010 = some (4, completed) ∧
+      completed.ip &&& 4 = (4 * flag b.diskIE) &&& b.mask ∧
+      completed.writePort 0xffff3018 1 = some acknowledged ∧
+      acknowledged = { b with result := 4 } ∧
+      acknowledged.ip &&& 4 = 0 ∧ acknowledged.readPort 0xffff3010 = some (4, acknowledged) := by
+  let completed := { b with done := true, result := 4 }
+  let acknowledged := { b with result := 4 }
+  refine ⟨completed, acknowledged, pio_backing_failure b idle media failure command eligible,
+    rfl, ?_, ?_, rfl, ?_, rfl⟩
+  · simpa [completed] using (irq_pending_by_source completed).2.2
+  · simpa [completed, acknowledged, idle] using (pio_acknowledge completed).1
+  · simpa [acknowledged, idle, flag] using (irq_pending_by_source acknowledged).2.2
 
 /-- An idle read-only disk rejects WRITE without changing any other device state. -/
 theorem pio_read_only_write (b : Board) (idle : b.done = false)
