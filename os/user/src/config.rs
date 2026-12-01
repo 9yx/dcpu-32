@@ -30,6 +30,7 @@ pub const SC_CHILD_MAX: i32 = 21;
 pub const SC_CLK_TCK: i32 = 22;
 pub const SC_CPUTIME: i32 = 25;
 pub const SC_DELAYTIMER_MAX: i32 = 26;
+pub const SC_FSYNC: i32 = 29;
 pub const SC_IOV_MAX: i32 = 33;
 pub const SC_JOB_CONTROL: i32 = 35;
 pub const SC_MONOTONIC_CLOCK: i32 = 43;
@@ -68,6 +69,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_IOV_MAX => IO_VECTOR_MAX,
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
         SC_CPUTIME | SC_MONOTONIC_CLOCK | SC_SHARED_MEMORY_OBJECTS => 202405,
+        SC_FSYNC => 200809,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
         #[cfg(target_arch = "dcpu32")]
@@ -98,6 +100,8 @@ mod tests {
         assert_eq!(sysconf_selector(b"_POSIX_THREADS"), Some(SC_THREADS));
         assert_eq!(sysconf_selector(b"_POSIX_CPUTIME"), Some(SC_CPUTIME));
         assert_eq!(sysconf(SC_CPUTIME), Ok(Some(202405)));
+        assert_eq!(sysconf_selector(b"_POSIX_FSYNC"), Some(SC_FSYNC));
+        assert_eq!(sysconf(SC_FSYNC), Ok(Some(200809)));
         assert_eq!(sysconf_selector(b"_XOPEN_VERSION"), Some(SC_XOPEN_VERSION));
         assert_eq!(sysconf_selector(b"POSIX2_C_BIND"), Some(1));
         assert_eq!(sysconf_selector(b"TTY_NAME_MAX"), Some(SC_TTY_NAME_MAX));
@@ -122,6 +126,7 @@ mod tests {
             ("CHILD_MAX", SC_CHILD_MAX),
             ("CLK_TCK", SC_CLK_TCK),
             ("CPUTIME", SC_CPUTIME),
+            ("FSYNC", SC_FSYNC),
             ("IOV_MAX", SC_IOV_MAX),
             ("JOB_CONTROL", SC_JOB_CONTROL),
             ("MONOTONIC_CLOCK", SC_MONOTONIC_CLOCK),

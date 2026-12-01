@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_guest::{Args, StartBlock};
-use dcpu32_user::config::{fpathconf, pathconf, PC_SYNC_IO};
+use dcpu32_user::config::{fpathconf, pathconf, sysconf, PC_SYNC_IO, SC_FSYNC};
 use dcpu32_user::{
     close, dup, exit, fcntl, fdatasync, fork, fsync, lseek, open, open_mode, pipe, pwrite,
     pread, preadv, read, readv, unlink, waitpid, write, writev, EBADF, F_GETFL, F_SETFL, O_APPEND,
@@ -34,6 +34,8 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 fn run() -> i32 {
+    assert_eq!(sysconf(SC_FSYNC), Ok(Some(200809)));
+    assert_eq!(dcpu32_user::ffi::sysconf(SC_FSYNC), 200809);
     let path = b"/tmp/sync-test";
     for flags in [O_SYNC, O_DSYNC, O_SYNC | O_DSYNC] {
         let fd = open_mode(path, O_CREAT | O_RDWR | O_TRUNC | flags, 0o600).unwrap();

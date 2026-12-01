@@ -19,6 +19,7 @@ extern "C" {
 #define R_OK 4
 /* Process CPU-time clocks and timers. */
 #define _POSIX_CPUTIME 202405L
+#define _POSIX_FSYNC 200809L
 /* Guest selector values for sysconf. */
 #define _SC_2_C_BIND 1
 #define _SC_2_C_DEV 2

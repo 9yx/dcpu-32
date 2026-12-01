@@ -570,6 +570,7 @@ test "$(getconf LINK_MAX /tmp)" = 18 || exit 21
 test "$(getconf SYMLINK_MAX /)" = 100 || exit 22
 test "$(getconf FILESIZEBITS /tmp)" = 18 || exit 23
 test "$(getconf _POSIX_TIMESTAMP_RESOLUTION /)" = 1000000000 || exit 24
+test "$(getconf _POSIX_FSYNC)" = 200809 || exit 25
 test "$(getconf _POSIX_THREADS)" = undefined || exit 9
 test "$(getconf _POSIX_V8_ILP32_OFFBIG)" = undefined || exit 10
 test "$(getconf POSIX_V8_ILP32_OFFBIG_CFLAGS)" = undefined || exit 11
