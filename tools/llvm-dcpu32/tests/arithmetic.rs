@@ -40,3 +40,10 @@ pub extern "C" fn rust_predicates(x: u32, y: u32) -> u32 {
         | (((a > b) as u32) << 8)
         | (((a >= b) as u32) << 9)
 }
+
+#[no_mangle]
+pub extern "C" fn rust_mul_overflow(x: u32, y: u32) -> u32 {
+    let unsigned = x.checked_mul(y).is_none();
+    let signed = (x as i32).checked_mul(y as i32).is_none();
+    u32::from(unsigned) | (u32::from(signed) << 1)
+}
