@@ -38,6 +38,10 @@ pub trait Tree {
     fn stat_open(&self, node: Self::Node, _io_node: Self::Node) -> Result<Stat, u32> {
         self.getattr(node)
     }
+    fn seek_region(&self, node: Self::Node, offset: u64, whence: u32) -> Result<u64, u32> {
+        crate::filesystem::seek_dense(self.getattr(node)?, offset, whence)
+    }
+
     fn stat_fs(&mut self, _node: Self::Node) -> Result<StatFs, u32> {
         Err(ENOSYS)
     }
@@ -620,6 +624,18 @@ impl<T: Tree> Session<T> {
                 let (_, io_node) = entry.opened.ok_or(EBADF)?;
                 self.tree.sync(io_node, data_only != 0)?;
                 0
+            }
+            wire::TSEEK => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                let offset = body.u64().ok_or(EINVAL)?;
+                let whence = body.u32().ok_or(EINVAL)?;
+                if !body.done() || !matches!(whence, crate::SEEK_DATA | crate::SEEK_HOLE) {
+                    return Err(EINVAL);
+                }
+                let (_, node) = self.entry(fid)?.opened.ok_or(EBADF)?;
+                let position = self.tree.seek_region(node, offset, whence)?;
+                payload[..8].copy_from_slice(&position.to_le_bytes());
+                8
             }
             wire::TALLOCATE => {
                 let fid = body.u32().ok_or(EINVAL)?;

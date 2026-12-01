@@ -22,7 +22,7 @@ use crate::{
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EACCES, EBADF, EINVAL,
     EIO, ENAMETOOLONG, ENOENT, ENOSYS, ENOTDIR, ENOTTY, ENXIO, EOVERFLOW, EPERM, ERANGE, ESPIPE,
     NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_SEARCH, O_TRUNC,
-    R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
+    R_OK, SEEK_CUR, SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET,
     W_OK, X_OK,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
@@ -2225,6 +2225,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         if file.node.is_directory() && !(whence == SEEK_SET || (whence == SEEK_CUR && offset == 0)) {
             return Err(EINVAL);
+        }
+        if matches!(whence, FILE_POSITION_DATA | FILE_POSITION_HOLE) {
+            let start = u64::try_from(offset).map_err(|_| EINVAL)?;
+            let operation = if whence == FILE_POSITION_DATA { SEEK_DATA } else { SEEK_HOLE };
+            let next = self.fs.seek_region(file.node, start, operation)?;
+            let result = i64::try_from(next).map_err(|_| EOVERFLOW)?;
+            file.offset = next;
+            return Ok(result);
         }
         let base = match whence {
             SEEK_SET => 0,

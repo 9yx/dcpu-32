@@ -497,6 +497,21 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Self::empty(reply)
     }
 
+    pub(super) fn seek_region(&mut self, file: Opened, offset: u64, whence: u32) -> Result<Option<u64>, u32> {
+        let mut reply = match self.request(wire::TSEEK, |out| {
+            out.u32(file.fid.0)?;
+            out.u64(offset)?;
+            out.u32(whence)
+        }) {
+            Ok(reply) => reply,
+            Err(38 | crate::ENOTSUP) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let position = reply.u64().filter(|&position| position >= offset).ok_or(EPROTO)?;
+        Self::empty(reply)?;
+        Ok(Some(position))
+    }
+
     pub(super) fn reserve_space(&mut self, file: Opened, range: core::ops::Range<u64>) -> Result<(), u32> {
         let length = range.end.checked_sub(range.start).ok_or(crate::EINVAL)?;
         let reply = self.request(wire::TALLOCATE, |out| {

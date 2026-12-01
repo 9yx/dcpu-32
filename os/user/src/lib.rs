@@ -220,6 +220,8 @@ pub const POSIX_FADV_NOREUSE: i32 = 5;
 pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
 pub const SEEK_END: u32 = 2;
+pub const SEEK_DATA: u32 = 3;
+pub const SEEK_HOLE: u32 = 4;
 #[cfg(target_arch = "dcpu32")]
 pub use transport::{
     cancel_deferred,

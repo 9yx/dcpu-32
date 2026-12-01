@@ -104,6 +104,42 @@ fn check_metadata(fd: i32, path: &[u8]) {
     assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(0));
 }
 
+fn check_seek_regions(fd: i32) {
+    use dcpu32_user::{
+        ffi, fstat, ftruncate, open_mode, pipe, unlink, EINVAL, ENXIO, ESPIPE, O_CREAT, O_EXCL,
+        O_RDWR, SEEK_DATA, SEEK_HOLE,
+    };
+
+    let size = fstat(fd).unwrap().st_size;
+    let alias = dup(fd).unwrap();
+    assert_eq!(lseek(fd, 7, SEEK_DATA), Ok(7));
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(7));
+    assert_eq!(ffi::lseek(alias, 0, SEEK_HOLE as i32), size);
+    for mode in [SEEK_DATA, SEEK_HOLE] {
+        assert_eq!(lseek(fd, size, mode), Err(ENXIO));
+        assert_eq!(lseek(fd, size + 8, mode), Err(ENXIO));
+        assert_eq!(lseek(fd, -1, mode), Err(EINVAL));
+        assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(size));
+    }
+    assert_eq!(lseek(fd, 0, SEEK_SET), Ok(0));
+    close(alias).unwrap();
+
+    let path = b"/tmp/seek-regions";
+    let temporary = open_mode(path, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    assert_eq!(lseek(temporary, 0, SEEK_HOLE), Err(ENXIO));
+    ftruncate(temporary, 1024).unwrap();
+    assert_eq!(lseek(temporary, 1023, SEEK_DATA), Ok(1023));
+    assert_eq!(lseek(temporary, 0, SEEK_HOLE), Ok(1024));
+    assert_eq!(fstat(temporary).unwrap().st_size, 1024);
+    close(temporary).unwrap();
+    unlink(path).unwrap();
+
+    let (reader, writer) = pipe().unwrap();
+    assert_eq!(lseek(reader, 0, SEEK_HOLE), Err(ESPIPE));
+    close(reader).unwrap();
+    close(writer).unwrap();
+}
+
 fn check_file_advice(fd: i32) {
     use dcpu32_user::{
         ffi, fstat, mkfifo, open_mode, pipe, posix_fadvise, unlink, EINVAL, ENOENT, ESPIPE, O_CREAT,
@@ -455,6 +491,7 @@ fn run() -> i32 {
     };
     check_volume(first, PATH);
     check_metadata(first, PATH);
+    check_seek_regions(first);
     check_file_advice(first);
     check_pathconf();
     check_confstr();

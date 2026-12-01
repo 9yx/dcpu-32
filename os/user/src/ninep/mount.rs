@@ -662,6 +662,11 @@ impl ArchivePort for ArchiveMount<'_> {
         self.file(handle).is_ok_and(|file| matches!(file.directory, Some(Directory::Anchor(_))))
     }
 
+    fn seek_region(&mut self, handle: RemoteHandle, offset: u64, whence: u32) -> Result<Option<u64>, u32> {
+        let file = self.file(handle)?.file;
+        self.client.seek_region(file, offset, whence)
+    }
+
     fn stat_open(&mut self, handle: RemoteHandle) -> Result<Option<Stat>, u32> {
         let file = self.file(handle)?.file;
         match self.client.getattr(file.fid, self.device) {

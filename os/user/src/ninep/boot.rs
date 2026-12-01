@@ -145,6 +145,10 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         visit!(self, node, stat)
     }
 
+    fn seek_region(&self, node: Self::Node, offset: u64, whence: u32) -> Result<u64, u32> {
+        visit!(self, node, seek_region, offset, whence)
+    }
+
     fn getattr(&self, node: Self::Node) -> Result<Stat, u32> {
         visit!(self, node, getattr)
     }

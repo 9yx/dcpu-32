@@ -703,6 +703,17 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         Ok(count)
     }
 
+    fn seek_region(&self, node: ExfatNode, offset: u64, whence: u32) -> Result<u64, u32> {
+        let entry = self.node(node).entry;
+        if entry.is_directory() || entry.is_symlink() || entry.is_fifo() {
+            return crate::filesystem::seek_dense(self.stat(node), offset, whence);
+        }
+        let size = entry.stream.data_length;
+        // A writable shared window can contain updates beyond the on-disk prefix.
+        let data_end = if self.has_writable_mapping(node) { size } else { entry.stream.valid_data_length };
+        crate::filesystem::seek_prefix(size, data_end, offset, whence)
+    }
+
     fn shared_extent(&mut self, node: ExfatNode, acquire: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
         if self.node(node).entry.is_fifo() {
             return Err(ENOTSUP);

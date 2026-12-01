@@ -180,6 +180,10 @@ where
         }
     }
 
+    fn seek_region(&self, node: Self::Node, offset: u64, whence: u32) -> Result<u64, u32> {
+        self.tree.seek_region(node.disk(EINVAL)?, offset, whence)
+    }
+
     fn boot_mount(&self, node: Self::Node) -> Result<(&[u8], bool), u32> {
         match node {
             PlacedNode::Ancestor(0) if !self.path.is_empty() => Ok((self.path, false)),

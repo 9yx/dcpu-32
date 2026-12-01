@@ -51,6 +51,11 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
                 write(1, b"exFAT read timestamps ok\n").unwrap();
                 exit(0);
             }
+            Some(b"--seek-regions") => {
+                check_seek_regions();
+                write(1, b"exFAT seek regions ok\n").unwrap();
+                exit(0);
+            }
             Some(b"--map-verify") => {
                 let reader = open(mapped_durable_path(), O_RDONLY).unwrap();
                 check_mapped_contents(reader, MappedSync::from_arg(args.get(2)).data_only());
@@ -583,6 +588,59 @@ fn check_read_times(create: bool) {
     assert_eq!(after.st_mtim, before.st_mtim);
     assert_eq!(after.st_ctim, before.st_ctim);
     close(file).unwrap();
+    close(dir).unwrap();
+}
+
+fn check_seek_regions() {
+    use dcpu32_user::{
+        unlinkat, ENXIO, SEEK_CUR, SEEK_DATA, SEEK_HOLE,
+        vm::{mmap, munmap, MAP_SHARED, PROT_READ, PROT_WRITE},
+    };
+
+    let path: &[u8] = if stat(b"/storage/data/hello").is_ok() { b"/storage/data" } else { b"/" };
+    let dir = open(path, O_RDONLY | O_DIRECTORY).unwrap();
+    let name = b"seek-regions";
+    let file = openat(dir, name, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    let alias = dup(file).unwrap();
+    const LEN: i64 = 8192;
+    ftruncate(file, LEN).unwrap();
+    assert_eq!(lseek(file, 8, SEEK_HOLE), Ok(8));
+    assert_eq!(lseek(alias, 0, SEEK_DATA), Err(ENXIO));
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(8));
+
+    assert_eq!(pwrite(file, b"bytes", 0), Ok(5));
+    assert_eq!(lseek(file, 1, SEEK_DATA), Ok(1));
+    assert_eq!(lseek(alias, 1, SEEK_HOLE), Ok(5));
+    assert_eq!(lseek(file, LEN - 1, SEEK_HOLE), Ok(LEN - 1));
+    assert_eq!(lseek(file, 5, SEEK_DATA), Err(ENXIO));
+    assert_eq!(lseek(file, LEN, SEEK_HOLE), Err(ENXIO));
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(LEN - 1));
+    assert_eq!(fstat(file).unwrap().st_size, LEN);
+
+    let reader = openat(dir, name, O_RDONLY, 0).unwrap();
+    let read_only = unsafe { mmap(core::ptr::null_mut(), LEN as usize, PROT_READ, MAP_SHARED, reader, 0) }.unwrap();
+    assert_eq!(lseek(alias, 0, SEEK_HOLE), Ok(5));
+    unsafe { munmap(read_only, LEN as usize) }.unwrap();
+    close(reader).unwrap();
+    let mapped = unsafe {
+        mmap(core::ptr::null_mut(), LEN as usize, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0)
+    }.unwrap();
+    unsafe { mapped.add(4096).write_volatile(b'x') };
+    // Report the mapped range as data even before any writeback request.
+    assert_eq!(lseek(alias, 4096, SEEK_DATA), Ok(4096));
+    assert_eq!(lseek(alias, 0, SEEK_HOLE), Ok(LEN));
+    unsafe { munmap(mapped, LEN as usize) }.unwrap();
+    let mut byte = [0];
+    assert_eq!(pread(alias, &mut byte, 4096), Ok(1));
+    assert_eq!(byte, *b"x");
+
+    ftruncate(file, 3).unwrap();
+    ftruncate(file, LEN).unwrap();
+    assert_eq!(lseek(file, 0, SEEK_HOLE), Ok(3));
+    assert_eq!(lseek(file, 3, SEEK_DATA), Err(ENXIO));
+    close(alias).unwrap();
+    close(file).unwrap();
+    unlinkat(dir, name, 0).unwrap();
     close(dir).unwrap();
 }
 

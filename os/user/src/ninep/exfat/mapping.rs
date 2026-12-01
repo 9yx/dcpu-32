@@ -109,6 +109,10 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
         result
     }
 
+    pub(super) fn has_writable_mapping(&self, node: ExfatNode) -> bool {
+        self.window(node).is_some_and(|window| window.writable)
+    }
+
     pub(super) fn read_mapping(&self, node: ExfatNode, offset: u64, output: &mut [u8]) -> usize {
         let Some(window) = self.window(node) else { return 0; };
         let length = self.node(node).entry.stream.data_length.min(window.ram.len() as u64);

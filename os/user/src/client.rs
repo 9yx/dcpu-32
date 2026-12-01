@@ -1110,10 +1110,13 @@ pub(crate) fn fexec_encoded(fd: i32, args: &[u8]) -> Result<core::convert::Infal
 
 #[cfg(target_arch = "dcpu32")]
 pub fn lseek(fd: i32, offset: i64, whence: u32) -> Result<i64, u32> {
-    if whence > crate::SEEK_END {
-        return Err(crate::EINVAL);
-    }
-    seek_position(fd, offset as u64, whence).map(|position| position as i64)
+    let mode = match whence {
+        crate::SEEK_SET | crate::SEEK_CUR | crate::SEEK_END => whence,
+        crate::SEEK_DATA => FILE_POSITION_DATA,
+        crate::SEEK_HOLE => FILE_POSITION_HOLE,
+        _ => return Err(crate::EINVAL),
+    };
+    seek_position(fd, offset as u64, mode).map(|position| position as i64)
 }
 
 #[cfg(target_arch = "dcpu32")]

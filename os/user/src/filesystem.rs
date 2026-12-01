@@ -24,6 +24,30 @@ pub(crate) enum Node {
     Tmp(TmpNode),
 }
 
+/// Locate data or a hole when a file has one initialized prefix.
+pub(crate) fn seek_prefix(size: u64, data_end: u64, offset: u64, whence: u32) -> Result<u64, u32> {
+    if offset >= size {
+        return Err(ENXIO);
+    }
+    match whence {
+        crate::SEEK_DATA if offset < data_end => Ok(offset),
+        crate::SEEK_DATA => Err(ENXIO),
+        crate::SEEK_HOLE => Ok(offset.max(data_end)),
+        _ => Err(EINVAL),
+    }
+}
+
+pub(crate) fn seek_dense(stat: Stat, offset: u64, whence: u32) -> Result<u64, u32> {
+    match stat.st_mode & S_IFMT {
+        S_IFREG => {
+            let size = u64::try_from(stat.st_size).map_err(|_| EOVERFLOW)?;
+            seek_prefix(size, size, offset, whence)
+        }
+        S_IFIFO | S_IFSOCK => Err(crate::ESPIPE),
+        _ => Err(EINVAL),
+    }
+}
+
 pub(crate) enum OpenTarget {
     File(Node),
     Fifo(Node, FifoId, End),
@@ -204,6 +228,11 @@ pub trait ArchivePort {
     fn has_directory_anchor(&self, _handle: RemoteHandle) -> bool {
         false
     }
+    /// Query the storage server without changing the open description's offset.
+    fn seek_region(&mut self, _handle: RemoteHandle, _offset: u64, _whence: u32) -> Result<Option<u64>, u32> {
+        Ok(None)
+    }
+
     fn stat_open(&mut self, _handle: RemoteHandle) -> Result<Option<Stat>, u32> {
         Ok(None)
     }
@@ -1378,6 +1407,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Remote(stat, _) => Ok(stat),
             Node::Tmp(node) => self.temp().stat(node),
         }
+    }
+
+    pub(crate) fn seek_region(&mut self, node: Node, offset: u64, whence: u32) -> Result<u64, u32> {
+        if let Node::Remote(_, Some(handle)) = node {
+            if let Some(position) = self.mount(false)?.seek_region(handle, offset, whence)? {
+                return Ok(position);
+            }
+        }
+        seek_dense(self.stat(node)?, offset, whence)
     }
 
     pub(crate) fn immutable_file(&mut self, node: Node) -> Result<bool, u32> {

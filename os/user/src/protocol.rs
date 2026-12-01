@@ -18,6 +18,9 @@ pub(crate) const LSEEK: u32 = 11;
 // Internal LSEEK modes for the unsigned directory cursor stored by getdents.
 pub(crate) const DIR_POSITION_GET: u32 = 3;
 pub(crate) const DIR_POSITION_SET: u32 = 4;
+// POSIX SEEK_DATA and SEEK_HOLE use separate IPC values from directory positions.
+pub(crate) const FILE_POSITION_DATA: u32 = 5;
+pub(crate) const FILE_POSITION_HOLE: u32 = 6;
 pub(crate) const FORK: u32 = 12;
 // EXEC_BEGIN carries path length in B[31:16] and total argument blob length
 // in C. EXEC_PATH and EXEC_ARGS use the OPEN_CHUNK layout. The final
