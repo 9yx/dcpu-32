@@ -34,6 +34,10 @@ enum Set {
 }
 
 impl Set {
+    fn supports_nrc_mode(self) -> bool {
+        matches!(self, Self::Ascii | Self::British | Self::Nrc(..) | Self::Graphics)
+    }
+
     fn has_96_positions(self) -> bool {
         matches!(self, Self::Latin1 | Self::Preferred(true) | Self::Supplemental(..))
     }
@@ -91,11 +95,14 @@ impl Charsets {
         sets
     }
 
-    fn map(&mut self, b: u8, preferred: Set) -> Option<Glyph> {
+    fn map(&mut self, b: u8, preferred: Set, nrc_mode: bool) -> Option<Glyph> {
         let index = self
             .single
             .unwrap_or(if b < 128 { self.gl } else { self.gr });
-        let designation = self.g[index];
+        let mut designation = self.g[index];
+        if nrc_mode && !designation.supports_nrc_mode() {
+            designation = Set::Ascii;
+        }
         let set = match designation {
             Set::Preferred(_) => preferred,
             set => set,
@@ -145,6 +152,7 @@ pub struct Terminal {
     pub application_keypad: bool,
     pub newline: bool,
     pub eight_bit_controls: bool,
+    nrc_mode: bool,
     pub backarrow_bs: bool,
     pub keyboard_locked: bool,
     /// Number of BEL events over the lifetime of this terminal, wrapping at u64::MAX.
@@ -174,6 +182,7 @@ impl Default for Terminal {
             application_keypad: false,
             newline: false,
             eight_bit_controls: false,
+            nrc_mode: false,
             backarrow_bs: false,
             keyboard_locked: false,
             bell_count: 0,
@@ -229,9 +238,12 @@ impl Terminal {
             }
             _ => {}
         }
+        if self.nrc_mode {
+            return None;
+        }
         let mut sets = self.charsets;
         sets.single = None;
-        (0xa0..=0xff).find(|&code| sets.map(code, self.preferred).is_some_and(|glyph| glyph.ch == ch))
+        (0xa0..=0xff).find(|&code| sets.map(code, self.preferred, false).is_some_and(|glyph| glyph.ch == ch))
     }
 
     /// Feed an arbitrary UART fragment. Replies have the selected 7- or
@@ -243,14 +255,15 @@ impl Terminal {
                 self.vt52_byte(byte, &mut out);
                 continue;
             }
+            let byte = if self.nrc_mode { byte & 0x7f } else { byte };
             match self.parser.push(byte, self.screen.cols()) {
                 Some(Event::Graphic(b)) => {
-                    if let Some(glyph) = self.charsets.map(b, self.preferred) {
+                    if let Some(glyph) = self.charsets.map(b, self.preferred, self.nrc_mode) {
                         self.editor().put_glyph(glyph);
                         self.last_glyph = Some(glyph);
                     }
                 }
-                Some(Event::Control(5)) => out.extend_from_slice(&self.answerback),
+                Some(Event::Control(5)) => out.extend(self.answerback_bytes()),
                 Some(Event::Answerback(message)) => self.answerback = message,
                 Some(Event::Control(b)) => self.control(b),
                 Some(Event::Escape(command)) => self.escape(command, &mut out),
@@ -368,6 +381,7 @@ impl Terminal {
     }
 
     fn soft_reset(&mut self) {
+        self.nrc_mode = false;
         self.screen.soft_reset();
         self.status.editor.soft_reset();
         self.status.selected = false;
@@ -382,8 +396,17 @@ impl Terminal {
         self.last_glyph = None;
     }
 
+    fn answerback_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        let mask = if self.nrc_mode { 0x7f } else { 0xff };
+        self.answerback.iter().map(move |byte| *byte & mask)
+    }
+
+    fn sends_eight_bit_controls(&self) -> bool {
+        self.eight_bit_controls && !self.nrc_mode
+    }
+
     fn prefix(&self, c1: u8, out: &mut Vec<u8>) {
-        if self.eight_bit_controls {
+        if self.sends_eight_bit_controls() {
             out.push(c1);
         } else {
             out.extend([0x1b, c1 - 0x40]);
@@ -562,7 +585,7 @@ impl Terminal {
             (0, [b'$', 0], b'x') if self.conformance == 64 && matches!(p, 32..=126 | 160..=255) => {
                 let mut sets = self.charsets;
                 sets.single = None;
-                if let Some(glyph) = sets.map(p as u8, self.preferred) {
+                if let Some(glyph) = sets.map(p as u8, self.preferred, self.nrc_mode) {
                     s.fill_rect_glyph(rect(&c, 1), glyph);
                 }
             }
@@ -666,6 +689,7 @@ impl Terminal {
                 self.status.editor.autowrap = on;
             }
             (b'?', 25) => self.screen.cursor_visible = on,
+            (b'?', 42) if self.conformance == 64 => self.nrc_mode = on,
             (b'?', 61) if self.conformance == 64 => self.screen.set_vertical_coupled(on),
             (b'?', 64) if self.conformance == 64 => self.screen.set_page_coupled(on),
             (b'?', 66) => self.application_keypad = on,
@@ -689,6 +713,7 @@ impl Terminal {
             (b'?', 6) => self.screen.origin_mode,
             (b'?', 7) => self.screen.autowrap,
             (b'?', 25) => self.screen.cursor_visible,
+            (b'?', 42) if self.conformance == 64 => self.nrc_mode,
             (b'?', 61) if self.conformance == 64 => self.screen.vertical_coupled,
             (b'?', 64) if self.conformance == 64 => self.screen.page_coupled,
             (b'?', 66) => self.application_keypad,
@@ -742,7 +767,7 @@ impl Terminal {
             b"\"p" => format!(
                 "{};{}\"p",
                 self.conformance,
-                if self.eight_bit_controls { 2 } else { 1 }
+                if self.sends_eight_bit_controls() { 2 } else { 1 }
             ),
             b" q" => {
                 let n = match self.screen.cursor_style {
@@ -1119,6 +1144,23 @@ mod tests {
         t.feed(b"\x1b[?69h\x1b[3;10s\x1b[2;10r\x1b[?6h\x1b[2;3HZ");
         assert_eq!(t.screen.cell(2, 4).unwrap().ch, 'Z');
         assert_eq!(t.feed(b"\x1bP$qs\x1b\\"), b"\x1bP0$r3;10s\x1b\\");
+    }
+
+    #[test]
+    fn national_character_mode_strips_received_high_bits_and_restricts_transmission() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b G\x1b(K\x1bP1vC1\x1b\\");
+        assert_eq!(t.feed(b"\x1b[?42$p"), b"\x9b?42;2$y");
+        assert_eq!(t.feed(b"\x1b[?42h\xdb\x9b[?42$p"), b"\x1b[?42;1$y");
+        assert_eq!(text(&t, 0, 1), "Ä");
+        assert_eq!(t.encode_key(Key::Character('Ä')), b"[");
+        assert!(t.encode_key(Key::Character('é')).is_empty());
+        assert_eq!(t.encode_key(Key::Up), b"\x1b[A");
+        assert_eq!(t.feed(b"\x05"), b"A");
+        assert_eq!(t.encode_modified_key(Key::Break, false, false, true), b"A");
+        assert_eq!(t.feed(b"\x1b[?42l\xe9\x9b?42$p"), b"\x9b?42;2$y");
+        assert_eq!(text(&t, 0, 2), "Äé");
+        assert_eq!(t.feed(b"\x1b[?42h\x1b[!p\x9b?42$p"), b"\x9b?42;2$y");
     }
 
     #[test]

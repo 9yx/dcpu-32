@@ -34,12 +34,12 @@ impl Terminal {
         if self.keyboard_locked {
             return Vec::new();
         }
-        let csi: &[u8] = if self.eight_bit_controls {
+        let csi: &[u8] = if self.sends_eight_bit_controls() {
             b"\x9b"
         } else {
             b"\x1b["
         };
-        let ss3: &[u8] = if self.eight_bit_controls {
+        let ss3: &[u8] = if self.sends_eight_bit_controls() {
             b"\x8f"
         } else {
             b"\x1bO"
@@ -91,7 +91,7 @@ impl Terminal {
                     vec![13]
                 }
             }
-            Break if control => self.answerback.clone(),
+            Break if control => self.answerback_bytes().collect(),
             Break => Vec::new(),
             Backspace => vec![if self.backarrow_bs { 8 } else { 127 }],
             Tab if shift && !vt52 => [csi, b"Z"].concat(),
