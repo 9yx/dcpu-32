@@ -1030,6 +1030,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.readlink_at(caller, fd as i32, hi as usize)
             }
             GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
+            MOUNT_POINTS if header == MOUNT_POINTS && fd == 0 => self.mount_points(caller, hi as usize),
             REALPATH if header == REALPATH => self.realpath(caller, fd as usize, hi as usize),
             FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
             FCHMOD if header == FCHMOD => self.fchmod(fd, lo).map(|()| 0),
@@ -1784,6 +1785,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         (self.copy_caller)(caller, bytes)?;
         Ok(bytes.len() as u32)
+    }
+
+    fn mount_points(&mut self, caller: u32, size: usize) -> Result<u32, u32> {
+        if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
+            return Err(EINVAL);
+        }
+        let mut output = [0; crate::statvfs::MOUNT_POINTS_MAX];
+        let count = self.fs.mount_points(&mut output)?;
+        if count > size {
+            return Err(ERANGE);
+        }
+        (self.copy_caller)(caller, &output[..count])?;
+        Ok(count as u32)
     }
 
     fn bind_socket(&mut self, caller: u32, fd: u32, size: usize) -> Result<(), u32> {

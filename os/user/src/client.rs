@@ -861,6 +861,23 @@ pub fn getcwd(output: &mut [u8]) -> Result<&[u8], u32> {
     Ok(&output[..len - 1])
 }
 
+/// Return the complete boot mount list as NUL-terminated absolute paths.
+/// A short buffer returns `ERANGE` before any bytes are copied.
+#[cfg(target_arch = "dcpu32")]
+pub fn mount_points(output: &mut [u8]) -> Result<&[u8], u32> {
+    if output.is_empty() {
+        return Err(crate::EINVAL);
+    }
+    let size = output.len().min(crate::statvfs::MOUNT_POINTS_MAX);
+    let count = unsafe { crate::transport::call_buffer(MOUNT_POINTS, 0, output.as_mut_ptr(), size) }?;
+    if count > size {
+        return Err(EIO);
+    }
+    output.get(..count)
+        .filter(|bytes| bytes.starts_with(b"/\0") && bytes.last() == Some(&0))
+        .ok_or(EIO)
+}
+
 /// The destination must remain writable for the duration of the call.
 #[cfg(target_arch = "dcpu32")]
 pub(crate) unsafe fn getcwd_into(buffer: *mut u8, len: usize) -> Result<usize, u32> {

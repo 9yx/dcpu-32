@@ -44,6 +44,8 @@ pub(super) const TPUTPAGES: u8 = 212;
 pub(super) const TWRITEPAGES: u8 = 214;
 /// Reserve storage for a regular file range addressed through a writable fid.
 pub(super) const TALLOCATE: u8 = 216;
+/// Report the configured storage mount and process export of a boot root.
+pub(super) const TBOOTMOUNT: u8 = 218;
 pub(super) const RLERROR: u8 = 7;
 /// Minimum negotiated frame size, including the full Rlopen/Rlcreate reply.
 pub const MIN_MSIZE: usize = 24;

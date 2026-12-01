@@ -41,6 +41,10 @@ pub trait Tree {
     fn stat_fs(&mut self, _node: Self::Node) -> Result<StatFs, u32> {
         Err(ENOSYS)
     }
+    /// Return the storage member path and whether the boot root exports proc.
+    fn boot_mount(&self, _node: Self::Node) -> Result<(&[u8], bool), u32> {
+        Err(ENOSYS)
+    }
     /// Obtain a readable page extent and record the file access.
     fn shared_extent(&mut self, _node: Self::Node, _acquire: bool, _writable: bool) -> Result<SharedExtent, u32> {
         Err(ENOSYS)
@@ -261,6 +265,17 @@ impl<T: Tree> Session<T> {
                 }
                 let node = self.entry(fid)?.node;
                 self.tree.stat_fs(node)?.encode(&mut Writer::new(payload)).ok_or(EOVERFLOW)?
+            }
+            wire::TBOOTMOUNT => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let (member, proc) = self.tree.boot_mount(self.entry(fid)?.node)?;
+                let mut writer = Writer::new(payload);
+                writer.bytes(&[u8::from(proc)]).ok_or(EOVERFLOW)?;
+                writer.string(member).ok_or(EOVERFLOW)?;
+                writer.len()
             }
             wire::TATTACH => {
                 let fid = body.u32().ok_or(EINVAL)?;

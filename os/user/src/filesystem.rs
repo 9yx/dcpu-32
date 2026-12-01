@@ -105,6 +105,11 @@ pub struct MetadataChange {
 
 /// Operations the POSIX service requires from a 9P mount.
 pub trait ArchivePort {
+    /// Copy the absolute storage mount path and report whether proc is mounted.
+    fn boot_mount(&mut self, _output: &mut [u8]) -> Result<(usize, bool), u32> {
+        Err(crate::ENOTSUP)
+    }
+
     fn statvfs(&mut self, _object: RemoteObject<'_>) -> Result<crate::statvfs::StatVfs, u32> {
         Err(crate::ENOTSUP)
     }
@@ -498,6 +503,32 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn device_statvfs(&mut self) -> Result<crate::statvfs::StatVfs, u32> {
         self.mount(true)?.statvfs(RemoteObject::Path(DEV_MOUNT))
+    }
+
+    pub(crate) fn mount_points(&mut self, output: &mut [u8; crate::statvfs::MOUNT_POINTS_MAX]) -> Result<usize, u32> {
+        let mut names = b"/\0/tmp\0".as_slice();
+        if self.devices.is_some() {
+            names = b"/\0/tmp\0/dev\0";
+        }
+        output[..names.len()].copy_from_slice(names);
+        let mut end = names.len();
+        if let Some(port) = self.remote.as_deref_mut() {
+            let (len, proc) = port.boot_mount(&mut output[end..end + dcpu32_os_abi::BOOT_MOUNT_PATH_BYTES])?;
+            if !(1..dcpu32_os_abi::BOOT_MOUNT_PATH_BYTES).contains(&len) {
+                return Err(crate::EIO);
+            }
+            if len > 1 {
+                end += len;
+                output[end] = 0;
+                end += 1;
+            }
+            if proc {
+                let entry = b"/proc\0";
+                output[end..end + entry.len()].copy_from_slice(entry);
+                end += entry.len();
+            }
+        }
+        Ok(end)
     }
 
     fn remote_stat_object(node: Node, resolved: Option<RemoteObject<'_>>) -> Result<RemoteObject<'_>, u32> {

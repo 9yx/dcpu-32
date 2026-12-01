@@ -153,6 +153,12 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         visit!(self, node, stat_fs)
     }
 
+    fn boot_mount(&self, node: Self::Node) -> Result<(&[u8], bool), u32> {
+        let BootNode::Root(node) = node else { return Err(crate::EINVAL); };
+        let (member, _) = self.root.boot_mount(node)?;
+        Ok((member, self.has_proc_child(node)))
+    }
+
     fn shared_extent(&mut self, node: Self::Node, acquire: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
         visit!(self, node, shared_extent, acquire, writable)
     }

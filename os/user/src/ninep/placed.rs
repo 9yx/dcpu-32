@@ -180,6 +180,14 @@ where
         }
     }
 
+    fn boot_mount(&self, node: Self::Node) -> Result<(&[u8], bool), u32> {
+        match node {
+            PlacedNode::Ancestor(0) if !self.path.is_empty() => Ok((self.path, false)),
+            PlacedNode::Disk(node) if self.path.is_empty() && self.root == Some(node) => Ok((b"", false)),
+            _ => Err(EINVAL),
+        }
+    }
+
     fn shared_extent(&mut self, node: Self::Node, acquire: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
         self.tree.shared_extent(node.disk(ENOTSUP)?, acquire, writable)
     }

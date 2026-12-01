@@ -300,6 +300,25 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         StatFs::decode(reply).ok_or(EPROTO)
     }
 
+    pub(super) fn boot_mount(&mut self, fid: Fid, output: &mut [u8]) -> Result<(usize, bool), u32> {
+        let mut reply = self.request(wire::TBOOTMOUNT, |out| out.u32(fid.0))?;
+        let proc = match reply.take(1) {
+            Some([0]) => false,
+            Some([1]) => true,
+            _ => return Err(EPROTO),
+        };
+        let member = reply.string().ok_or(EPROTO)?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        let end = member.len() + 1;
+        let path = output.get_mut(..end).ok_or(crate::EOVERFLOW)?;
+        path[0] = b'/';
+        path[1..].copy_from_slice(member);
+        dcpu32_os_abi::boot_mount_member(path).ok_or(EPROTO)?;
+        Ok((end, proc))
+    }
+
     pub(super) fn shared_extent(&mut self, file: Opened, writer: Option<Opened>) -> Result<crate::SharedExtent, u32> {
         let mut reply = self.request(wire::TGETPAGES, |out| {
             out.u32(file.fid.0)?;

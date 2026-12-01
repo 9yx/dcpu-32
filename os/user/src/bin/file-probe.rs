@@ -502,7 +502,17 @@ fn run() -> i32 {
 }
 
 fn check_volume(file: i32, path: &[u8]) {
-    use dcpu32_user::{fstatvfs, statvfs, statvfs::ST_RDONLY, ENOENT, O_DIRECTORY};
+    use dcpu32_user::{
+        fstatvfs, mount_points, stat, statvfs, statvfs::{MOUNT_POINTS_MAX, ST_RDONLY},
+        ENOENT, ERANGE, O_DIRECTORY,
+    };
+
+    let mut list = [0; MOUNT_POINTS_MAX];
+    let expected = if stat(b"/proc").is_ok() { b"/\0/tmp\0/dev\0/proc\0".as_slice() } else { b"/\0/tmp\0/dev\0" };
+    assert_eq!(mount_points(&mut list), Ok(expected));
+    let mut short = [0xa5; 2];
+    assert_eq!(mount_points(&mut short), Err(ERANGE));
+    assert_eq!(short, [0xa5; 2]);
 
     let stats = statvfs(b"/").unwrap();
     assert_eq!(stats.f_flag, ST_RDONLY);

@@ -40,6 +40,13 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
         Ok(StatFs::from_posix(super::USTAR_SUPER_MAGIC, self.archive.statvfs()))
     }
 
+    fn boot_mount(&self, ArchiveNode(file): ArchiveNode) -> Result<(&[u8], bool), u32> {
+        if !file.is_root() {
+            return Err(EINVAL);
+        }
+        Ok((b"", false))
+    }
+
     fn attach(&mut self, _user: &[u8], uid: u32, export: &[u8]) -> Result<ArchiveNode, u32> {
         if uid != self.uid {
             return Err(EACCES);

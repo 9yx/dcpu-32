@@ -376,6 +376,11 @@ impl<'a> ArchiveMount<'a> {
 }
 
 impl ArchivePort for ArchiveMount<'_> {
+    fn boot_mount(&mut self, output: &mut [u8]) -> Result<(usize, bool), u32> {
+        let root = self.root()?;
+        self.client.boot_mount(root, output)
+    }
+
     fn path_limit(&mut self, object: RemoteObject<'_>, limit: VolumeLimit) -> Result<u32, u32> {
         let stats = self.file_system_stats(object)?;
         match (stats.kind, limit) {
