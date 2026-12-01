@@ -183,8 +183,8 @@ pub fn released_write_times(leases: u64) -> Result<u64, u32> {
     }
 }
 
-pub fn active_write_times() -> Result<u64, u32> {
-    let reply = crate::transport::invoke(ACTIVE_WRITE_TIMES, 0, [0; 4]);
+pub fn active_write_times(leases: u64) -> Result<u64, u32> {
+    let reply = crate::transport::invoke(ACTIVE_WRITE_TIMES, 0, [leases as u32, (leases >> 32) as u32, 0, 0]);
     if reply.status == 0 {
         Ok(u64::from(reply.words[0]) | (u64::from(reply.words[1]) << 32))
     } else {

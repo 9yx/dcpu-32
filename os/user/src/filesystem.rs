@@ -186,10 +186,11 @@ pub trait ArchivePort {
     fn immutable_file(&mut self, _handle: RemoteHandle) -> Result<bool, u32> {
         Ok(false)
     }
-    fn shared_extent(&mut self, _handle: RemoteHandle) -> Result<Option<SharedExtent>, u32> {
+    fn shared_extent(&mut self, _handle: RemoteHandle, _writer: Option<RemoteHandle>) -> Result<Option<SharedExtent>, u32> {
         Ok(None)
     }
     fn release_extent(&mut self, _handle: RemoteHandle) -> Result<(), u32> { Ok(()) }
+    fn write_extent(&mut self, _handle: RemoteHandle) -> Result<(), u32> { Err(crate::ENOTSUP) }
     fn has_directory_anchor(&self, _handle: RemoteHandle) -> bool {
         false
     }
@@ -500,10 +501,12 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(Some((dcpu32_os_abi::SERVER_PID, self.tmp.shared_extent(node)?)))
     }
 
-    pub(crate) fn shared_remote_extent(&mut self, node: Node) -> Result<Option<(u32, SharedExtent)>, u32> {
+    pub(crate) fn shared_remote_extent(
+        &mut self, node: Node, writer: Option<RemoteHandle>,
+    ) -> Result<Option<(u32, SharedExtent)>, u32> {
         match node {
             Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
-                Ok(self.mount(false)?.shared_extent(handle)?.map(|extent| (dcpu32_os_abi::ARCHIVE_PID, extent)))
+                Ok(self.mount(false)?.shared_extent(handle, writer)?.map(|extent| (dcpu32_os_abi::ARCHIVE_PID, extent)))
             }
             _ => Ok(None),
         }
@@ -1149,10 +1152,20 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn mark_mapped_write(&mut self, node: Node) -> Result<(), u32> {
-        let Node::Tmp(node) = node else { return Err(EINVAL); };
-        // The write permission was checked when the alias was created.
-        self.temp().set_times(node, [TimeUpdate::Omit, TimeUpdate::Now])
+    /// Return whether the operation already synchronized the backing file.
+    pub(crate) fn finish_mapped_write(&mut self, node: Node) -> Result<bool, u32> {
+        match node {
+            Node::Tmp(node) => {
+                // The write permission was checked when the alias was created.
+                self.temp().set_times(node, [TimeUpdate::Omit, TimeUpdate::Now])?;
+                Ok(false)
+            }
+            Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
+                self.mount(false)?.write_extent(handle)?;
+                Ok(true)
+            }
+            _ => Err(EINVAL),
+        }
     }
 
     pub(crate) fn finish_write(&mut self, node: Node, flags: u32, count: usize) -> Result<(), u32> {

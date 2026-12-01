@@ -233,7 +233,7 @@ impl ArchiveMount<'_> {
 impl TemporaryPort for ArchiveMount<'_> {
     fn shared_extent(&mut self, node: TmpNode) -> Result<crate::SharedExtent, u32> {
         let file = self.io(node)?;
-        let result = self.client.shared_extent(file);
+        let result = self.client.shared_extent(file, None);
         let extent = match result {
             Err(38) => return Err(crate::ENOTSUP),
             other => other?,
@@ -702,7 +702,7 @@ mod tests {
                 Ok(())
             })
             .with_released_write_times(|bits| Ok(PENDING_TIMES.get() & bits))
-            .with_active_write_times(|| Ok(PENDING_TIMES.get()))
+            .with_active_write_times(|_| Ok(PENDING_TIMES.get()))
             .with_poll_clock(|| Ok(RETRY_CLOCK.get()));
         let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
         assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR | O_CREAT, 0o600, 0]), [0; 4]);

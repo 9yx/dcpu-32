@@ -1135,9 +1135,19 @@ impl Kernel {
                 }
             }
             (vm::ACTIVE_WRITE_TIMES, SERVER) => {
+                let [low, high, x, y] = frame.payload();
+                if x != 0 || y != 0 {
+                    return self.tasks[SERVER].error(EINVAL);
+                }
+                let leases = u64::from(low) | (u64::from(high) << 32);
                 let roots = self.tasks.each_ref().map(|task| task.frame.root);
                 let mut pending = 0;
-                match transfer(BufferOperation::BeginActiveWriteSync { roots: &roots, output: &mut pending }) {
+                let operation = if leases == 0 {
+                    BufferOperation::BeginActiveWriteSync { roots: &roots, output: &mut pending }
+                } else {
+                    BufferOperation::BeginMappedWriteSync { leases, roots: &roots, output: &mut pending }
+                };
+                match transfer(operation) {
                     Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [pending as u32, (pending >> 32) as u32, 0, 0]),
                     Err(error) => self.tasks[SERVER].error(error),
                 }

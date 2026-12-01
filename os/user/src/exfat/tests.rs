@@ -320,13 +320,14 @@ fn shared_exfat_window_keeps_completed_data_after_partial_device_failure() {
     let root = export.attach(b"root", 0, b"").unwrap();
     let file = export.walk(root, "é".as_bytes()).unwrap();
     export.retain(file);
-    let extent = export.shared_extent(file, true).unwrap();
+    let extent = export.shared_extent(file, true, true).unwrap();
     assert_eq!(export.write(file, 510, b"abcd"), Err(EIO));
     assert_eq!(&sectors.borrow().0[heap + 3][510..], b"ab");
     let mut bytes = [0; 4];
     assert_eq!(export.read(file, 510, &mut bytes), Ok(4));
     assert_eq!(bytes, [0x55, 0x55, 0x77, 0]);
-    assert_eq!(export.shared_extent(file, false), Ok(extent));
+    assert!(export.write_extent(file).is_err());
+    assert_eq!(export.shared_extent(file, false, true), Ok(extent));
     export.release_extent(file).unwrap();
     export.release(file);
 }

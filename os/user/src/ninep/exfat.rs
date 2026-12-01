@@ -44,6 +44,7 @@ pub struct ExfatExport<'a, D> {
     windows: &'a mut [Option<mapping::Window>; super::server::MAX_FIDS],
     window_count: usize,
     allocate_window: fn(usize) -> Result<crate::SharedRam, u32>,
+    snapshot: Option<crate::SharedRam>,
 }
 
 pub struct ExfatNodes {
@@ -87,6 +88,7 @@ impl<'a, D: BlockDevice> ExfatExport<'a, D> {
             windows: &mut storage.windows,
             window_count: 0,
             allocate_window: |_| Err(ENOTSUP),
+            snapshot: None,
         }
     }
 
@@ -196,6 +198,32 @@ impl<'a, D: BlockDevice> ExfatExport<'a, D> {
         })?;
         self.mirror_resize(node, file.entry.stream.data_length);
         Ok(())
+    }
+
+    fn write_disk(&mut self, node: ExfatNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
+        let file = self.node(node);
+        let changed = !input.is_empty();
+        if !changed
+            && file.linked
+            && !file.entry.is_directory()
+            && self.texfat_can_write_entry(file.parent, file.entry)
+        {
+            return Ok(0);
+        }
+        if changed && !file.entry.is_directory() {
+            if self.filesystem.texfat_writable()
+                && (file.orphan
+                    || (file.linked && self.texfat_can_write_entry(file.parent, file.entry)))
+            {
+                let end = offset.checked_add(input.len() as u64).ok_or(crate::EFBIG)?;
+                self.filesystem.validate_texfat_length(end)?;
+            }
+            self.ensure_ctime(node)?;
+        }
+        let prepare_parent = changed && !self.texfat_update_can_skip_conversion(file, true);
+        self.update_entry(node, prepare_parent, |fs, parent, entry| {
+            fs.write_data(parent, entry, offset, input)
+        })
     }
 
     fn record_access(&mut self, node: ExfatNode) {
@@ -668,12 +696,16 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         Ok(count)
     }
 
-    fn shared_extent(&mut self, node: ExfatNode, acquire: bool) -> Result<crate::SharedExtent, u32> {
-        self.acquire_mapping(node, acquire)
+    fn shared_extent(&mut self, node: ExfatNode, acquire: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
+        self.acquire_mapping(node, acquire, writable)
     }
 
     fn release_extent(&mut self, node: ExfatNode) -> Result<(), u32> {
         self.release_mapping(node)
+    }
+
+    fn write_extent(&mut self, node: ExfatNode) -> Result<(), u32> {
+        self.write_mapping(node)
     }
 
     fn create(&mut self, parent: ExfatNode, request: Create<'_>) -> Result<ExfatNode, u32> {
@@ -723,30 +755,9 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
     }
 
     fn write(&mut self, node: ExfatNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
-        let file = self.node(node);
-        let changed = !input.is_empty();
-        if !changed
-            && file.linked
-            && !file.entry.is_directory()
-            && self.texfat_can_write_entry(file.parent, file.entry)
-        {
-            return Ok(0);
-        }
-        if changed && !file.entry.is_directory() {
-            if self.filesystem.texfat_writable()
-                && (file.orphan
-                    || (file.linked && self.texfat_can_write_entry(file.parent, file.entry)))
-            {
-                let end = offset.checked_add(input.len() as u64).ok_or(crate::EFBIG)?;
-                self.filesystem.validate_texfat_length(end)?;
-            }
-            self.ensure_ctime(node)?;
-        }
-        let prepare_parent = changed && !self.texfat_update_can_skip_conversion(file, true);
-        let written = self.update_entry(node, prepare_parent, |fs, parent, entry| {
-            fs.write_data(parent, entry, offset, input)
-        })?;
-        self.mirror_write(node, file.entry.stream.data_length, offset, &input[..written]);
+        let old_size = self.node(node).entry.stream.data_length;
+        let written = self.write_disk(node, offset, input)?;
+        self.mirror_write(node, old_size, offset, &input[..written]);
         Ok(written)
     }
 

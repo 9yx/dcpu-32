@@ -595,6 +595,20 @@ with TemporaryDirectory() as directory:
         assert result.stdout == (b"$ " + command + b"\nexFAT coherent shared mappings ok\n"
                                  b"$ exit $?\nconsole: stopped\n"), result
         run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
+        mapped_volume = disk.read_bytes()
+        for option, expected in [(b"", b"A0\n"), (b" fdatasync", b"0B\n")]:
+            disk.write_bytes(mapped_volume)
+            command = prefix + b"/bin/exfat-probe --map-write" + option
+            events.write_text("".join(f"0 rx {byte}\n" for byte in command + b"\n"))
+            result = run([emulator, "run", profile, "55000000", "--ram-mib", "16",
+                          "--rtc-us", "1700000000000000", "--disk", str(disk), "--events", str(events)],
+                         capture_output=True)
+            assert result.returncode == 1 and b"Waiting " in result.stderr, result
+            assert result.stdout == b"$ " + command + b"\nexFAT mapped writes durably synchronized\n", result
+            command = prefix + b"/bin/cat " + prefix + b"/mapped-durable"
+            result = boot(command + b"\nexit $?\n", "--disk-ro", profile)
+            assert result.stdout == b"$ " + command + b"\n" + expected + b"$ exit $?\nconsole: stopped\n", result
+            run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
     disk = regular_disk
 
     if len(mounted) > 1:

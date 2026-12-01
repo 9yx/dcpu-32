@@ -13,8 +13,9 @@ const FULL_SYNC: u32 = 0o04000000;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Effect {
-    SharedExtent(bool),
+    SharedExtent { acquire: bool, writable: bool },
     ReleaseExtent,
+    WriteExtent,
     Write(u64, usize),
     Append(usize),
     Sync(bool),
@@ -59,15 +60,21 @@ impl Tree for TestTree {
         Stat::device(0, self.qid(node).path, mode | 0o700)
     }
 
-    fn shared_extent(&mut self, node: Node, acquire: bool) -> Result<SharedExtent, u32> {
+    fn shared_extent(&mut self, node: Node, acquire: bool, writable: bool) -> Result<SharedExtent, u32> {
         assert!(matches!(node, Node::File));
-        self.effects.push(Effect::SharedExtent(acquire));
+        self.effects.push(Effect::SharedExtent { acquire, writable });
         Ok(SharedExtent { address: 0x4000_0000, bytes: 42 })
     }
 
     fn release_extent(&mut self, node: Node) -> Result<(), u32> {
         assert!(matches!(node, Node::File));
         self.effects.push(Effect::ReleaseExtent);
+        Ok(())
+    }
+
+    fn write_extent(&mut self, node: Node) -> Result<(), u32> {
+        assert!(matches!(node, Node::File));
+        self.effects.push(Effect::WriteExtent);
         Ok(())
     }
 
@@ -125,23 +132,39 @@ fn page_extent_requires_an_open_readable_fid_and_local_session() {
         let readable = client.open(fid, O_RDONLY).unwrap();
         let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };
         let write_only = client.open(fid, O_WRONLY).unwrap();
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };
+        let writer = client.open(fid, O_RDWR).unwrap();
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"device"]).unwrap() else { panic!("walk") };
+        let other = client.open(fid, O_RDWR).unwrap();
         if local {
             let extent = SharedExtent { address: 0x4000_0000, bytes: 42 };
-            assert_eq!(client.shared_extent(readable), Ok(extent));
-            assert_eq!(client.shared_extent(readable), Ok(extent));
-            assert_eq!(client.shared_extent(write_only), Err(EBADF));
+            assert_eq!(client.shared_extent(readable, None), Ok(extent));
+            assert_eq!(client.shared_extent(readable, None), Ok(extent));
+            assert_eq!(client.shared_extent(write_only, None), Err(EBADF));
+            assert_eq!(client.write_extent(readable), Err(crate::EACCES));
+            for unauthorized in [readable, write_only, other] {
+                assert_eq!(client.shared_extent(readable, Some(unauthorized)), Err(crate::EACCES));
+            }
+            assert_eq!(client.shared_extent(readable, Some(writer)), Ok(extent));
+            client.clunk(writer.fid).unwrap();
+            assert_eq!(client.write_extent(readable), Ok(()));
             assert_eq!(client.release_extent(readable), Ok(()));
             assert_eq!(client.release_extent(readable), Ok(()));
-            assert_eq!(client.shared_extent(readable), Ok(extent));
+            assert_eq!(client.write_extent(readable), Err(crate::EACCES));
+            assert_eq!(client.shared_extent(readable, None), Ok(extent));
             client.clunk(readable.fid).unwrap();
-            assert_eq!(client.shared_extent(readable), Err(EBADF));
+            assert_eq!(client.shared_extent(readable, None), Err(EBADF));
         } else {
-            assert_eq!(client.shared_extent(readable), Err(super::ENOSYS));
+            assert_eq!(client.shared_extent(readable, None), Err(super::ENOSYS));
             assert_eq!(client.release_extent(readable), Err(super::ENOSYS));
+            assert_eq!(client.write_extent(readable), Err(super::ENOSYS));
         }
         let expected: &[Effect] = if local { &[
-            Effect::SharedExtent(true), Effect::SharedExtent(false), Effect::ReleaseExtent,
-            Effect::SharedExtent(true), Effect::ReleaseExtent,
+            Effect::SharedExtent { acquire: true, writable: false },
+            Effect::SharedExtent { acquire: false, writable: false },
+            Effect::SharedExtent { acquire: false, writable: true }, Effect::WriteExtent,
+            Effect::ReleaseExtent, Effect::SharedExtent { acquire: true, writable: false },
+            Effect::ReleaseExtent,
         ] } else { &[] };
         assert_eq!(session.export_mut().effects.as_slice(), expected);
     }

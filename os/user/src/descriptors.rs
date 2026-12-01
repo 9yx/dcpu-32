@@ -10,7 +10,7 @@ use dcpu32_os_abi::MAX_TASKS;
 
 mod connect;
 use connect::ConnectQueue;
-use crate::record_locks::{Owner, RecordLocks};
+use crate::record_locks::{LockFile, Owner, RecordLocks};
 
 pub(crate) const OPEN_MAX: usize = 32;
 
@@ -115,7 +115,8 @@ pub(crate) struct OpenFiles {
 #[derive(Clone, Copy)]
 struct MappingLease {
     file: usize,
-    object: Option<(u32, u64)>,
+    object: Option<LockFile>,
+    writable: bool,
 }
 
 impl OpenFiles {
@@ -229,19 +230,23 @@ impl OpenFiles {
         self.add_mapping(file, None)
     }
 
-    pub(crate) fn retain_shared_mapping(&mut self, file: usize, object: (u32, u64)) -> Result<(u32, bool), u32> {
-        if let Some(slot) = self.mappings.iter().position(|lease| {
-            lease.is_some_and(|lease| lease.object == Some(object))
-        }) {
-            return Ok((slot as u32 + 1, false));
+    pub(crate) fn retain_shared_mapping(&mut self, file: usize) -> Result<(u32, bool), u32> {
+        let object = self.file_ref(file).node.locking_file().ok_or(crate::EIO)?;
+        if let Some(lease) = self.shared_mapping_lease(object) {
+            return Ok((lease, false));
         }
         self.add_mapping(file, Some(object)).map(|lease| (lease, true))
     }
 
-    fn add_mapping(&mut self, file: usize, object: Option<(u32, u64)>) -> Result<u32, u32> {
+    pub(crate) fn shared_mapping_lease(&self, object: LockFile) -> Option<u32> {
+        self.mappings.iter().position(|lease| lease.is_some_and(|lease| lease.object == Some(object)))
+            .map(|slot| slot as u32 + 1)
+    }
+
+    fn add_mapping(&mut self, file: usize, object: Option<LockFile>) -> Result<u32, u32> {
         let slot = self.mappings.iter().position(Option::is_none).ok_or(crate::EMFILE)?;
         self.retain(OpenFile::Filesystem(file));
-        self.mappings[slot] = Some(MappingLease { file, object });
+        self.mappings[slot] = Some(MappingLease { file, object, writable: false });
         Ok(slot as u32 + 1)
     }
 
@@ -254,6 +259,14 @@ impl OpenFiles {
         let mapping = self.mappings.get(lease.checked_sub(1)? as usize)?.as_ref()?;
         mapping.object?;
         Some(self.file_ref(mapping.file).node)
+    }
+
+    pub(crate) fn mark_mapping_writable(&mut self, lease: u32) {
+        self.mappings[(lease - 1) as usize].as_mut().expect("active mapping").writable = true;
+    }
+
+    pub(crate) fn mapping_can_write(&self, lease: u32) -> bool {
+        self.mappings[(lease - 1) as usize].is_some_and(|mapping| mapping.writable)
     }
 
     fn release_reference(&mut self, file: OpenFile, pid: Option<u32>) {

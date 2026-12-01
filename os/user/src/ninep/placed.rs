@@ -162,12 +162,16 @@ where
         self.tree.stat_fs(node.disk(ENOTSUP)?)
     }
 
-    fn shared_extent(&mut self, node: Self::Node, acquire: bool) -> Result<crate::SharedExtent, u32> {
-        self.tree.shared_extent(node.disk(ENOTSUP)?, acquire)
+    fn shared_extent(&mut self, node: Self::Node, acquire: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
+        self.tree.shared_extent(node.disk(ENOTSUP)?, acquire, writable)
     }
 
     fn release_extent(&mut self, node: Self::Node) -> Result<(), u32> {
         self.tree.release_extent(node.disk(ENOTSUP)?)
+    }
+
+    fn write_extent(&mut self, node: Self::Node) -> Result<(), u32> {
+        self.tree.write_extent(node.disk(ENOTSUP)?)
     }
 
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {

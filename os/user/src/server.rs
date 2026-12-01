@@ -109,7 +109,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     shared_leases: file_mapping::SharedLeases,
     acknowledge_write_times: fn(u64) -> Result<(), u32>,
     released_write_times: fn(u64) -> Result<u64, u32>,
-    active_write_times: fn() -> Result<u64, u32>,
+    active_write_times: fn(u64) -> Result<u64, u32>,
     mapping_write_deadline: Option<u64>,
     pending_mapping_releases: u64,
     mapping_release_deadline: Option<u64>,
@@ -159,7 +159,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             shared_leases: |_, _, _| Err(ENOSYS),
             acknowledge_write_times: |_| Err(ENOSYS),
             released_write_times: |_| Err(ENOSYS),
-            active_write_times: || Err(ENOSYS),
+            active_write_times: |_| Err(ENOSYS),
             mapping_write_deadline: None,
             pending_mapping_releases: 0,
             mapping_release_deadline: None,
@@ -332,6 +332,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         if request[0] == MSYNC {
             return Some(match self.sync_mapped_range(caller, request[1], request[2], request[3]) {
+                Ok(()) => [0; 4],
+                Err(errno) => [errno, 0, 0, 0],
+            });
+        }
+        if request[0] == FSYNC && request[2] <= 1 && request[3] == 0 {
+            return Some(match self.sync_file(slot, request[1], request[2] != 0) {
                 Ok(()) => [0; 4],
                 Err(errno) => [errno, 0, 0, 0],
             });
@@ -844,7 +850,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let length = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 self.ftruncate(fd, length).map(|()| 0)
             }
-            FSYNC if header == FSYNC && lo <= 1 && hi == 0 => self.fsync(fd, lo != 0).map(|()| 0),
             LSEEK => {
                 let offset = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 return match self.seek(fd, offset, count as u32) {
@@ -1331,17 +1336,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let length = u64::try_from(length).map_err(|_| EINVAL)?;
         self.fs.resize(file.node, length, &mut self.size_limit)
-    }
-
-    fn fsync(&mut self, fd: u32, data_only: bool) -> Result<(), u32> {
-        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
-            return Err(EINVAL);
-        };
-        let file = self.files.file(index);
-        if file.fifo.is_some() {
-            return Err(EINVAL);
-        }
-        self.fs.sync(file.node, data_only)
     }
 
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {

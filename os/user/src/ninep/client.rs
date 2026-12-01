@@ -179,8 +179,14 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         StatFs::decode(reply).ok_or(EPROTO)
     }
 
-    pub(super) fn shared_extent(&mut self, file: Opened) -> Result<crate::SharedExtent, u32> {
-        let mut reply = self.request(wire::TGETPAGES, |out| out.u32(file.fid.0))?;
+    pub(super) fn shared_extent(&mut self, file: Opened, writer: Option<Opened>) -> Result<crate::SharedExtent, u32> {
+        let mut reply = self.request(wire::TGETPAGES, |out| {
+            out.u32(file.fid.0)?;
+            if let Some(writer) = writer {
+                out.u32(writer.fid.0)?;
+            }
+            Some(())
+        })?;
         let address = reply.u32().ok_or(EPROTO)?;
         let bytes = reply.u32().ok_or(EPROTO)?;
         if !reply.done() {
@@ -191,6 +197,11 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
 
     pub(super) fn release_extent(&mut self, file: Opened) -> Result<(), u32> {
         let reply = self.request(wire::TPUTPAGES, |out| out.u32(file.fid.0))?;
+        if reply.done() { Ok(()) } else { Err(EPROTO) }
+    }
+
+    pub(super) fn write_extent(&mut self, file: Opened) -> Result<(), u32> {
+        let reply = self.request(wire::TWRITEPAGES, |out| out.u32(file.fid.0))?;
         if reply.done() { Ok(()) } else { Err(EPROTO) }
     }
 

@@ -52,14 +52,36 @@ impl<D: BlockDevice> Server<'_, D> {
         self
     }
 
-    pub const fn with_active_write_times(mut self, collect: fn() -> Result<u64, u32>) -> Self {
+    pub const fn with_active_write_times(mut self, collect: fn(u64) -> Result<u64, u32>) -> Self {
         self.active_write_times = collect;
         self
     }
 
-    fn publish_write_times(&mut self, node: Node, bit: u64) -> Result<(), u32> {
-        self.fs.mark_mapped_write(node)?;
-        (self.acknowledge_write_times)(bit)
+    fn finish_mapped_write(&mut self, node: Node, bit: u64) -> Result<bool, u32> {
+        let synced = self.fs.finish_mapped_write(node)?;
+        (self.acknowledge_write_times)(bit)?;
+        Ok(synced)
+    }
+
+    pub(super) fn sync_file(&mut self, slot: usize, fd: u32, data_only: bool) -> Result<(), u32> {
+        let OpenFile::Filesystem(index) = self.processes[slot].descriptors.get(fd)? else {
+            return Err(EINVAL);
+        };
+        let file = *self.files.file_ref(index);
+        if file.fifo.is_some() {
+            return Err(EINVAL);
+        }
+        let lease = file.node.locking_file().and_then(|object| self.files.shared_mapping_lease(object));
+        if let Some(lease) = lease.filter(|&lease| self.files.mapping_can_write(lease)) {
+            let bit = 1 << (lease - 1);
+            if (self.active_write_times)(bit)? & bit != 0 {
+                let pinned_node = self.files.shared_mapping_node(lease).ok_or(EIO)?;
+                if self.finish_mapped_write(pinned_node, bit)? {
+                    return Ok(());
+                }
+            }
+        }
+        self.fs.sync(file.node, data_only)
     }
 
     pub(super) fn sync_mapped_range(
@@ -70,17 +92,21 @@ impl<D: BlockDevice> Server<'_, D> {
             return Err(EINVAL);
         }
         let (mapped, pending_times) = (self.shared_leases)(caller, address, length)?;
-        // Data is already in RAM. MS_ASYNC still publishes changed metadata.
         let mut leases = if mode == MS_SYNC { mapped } else { pending_times };
         while leases != 0 {
             let bit = leases & leases.wrapping_neg();
             let lease = leases.trailing_zeros() + 1;
             leases &= leases - 1;
             let node = self.files.shared_mapping_node(lease).ok_or(EIO)?;
-            if pending_times & bit != 0 {
-                self.publish_write_times(node, bit)?;
-            }
-            if mode == MS_SYNC {
+            let synced = if pending_times & bit == 0 {
+                false
+            } else if mode == MS_ASYNC && matches!(node, Node::Remote(..)) {
+                self.schedule_mapping_write_batch();
+                false
+            } else {
+                self.finish_mapped_write(node, bit)?
+            };
+            if mode == MS_SYNC && !synced {
                 self.fs.sync(node, true)?;
             }
         }
@@ -148,7 +174,9 @@ impl<D: BlockDevice> Server<'_, D> {
             return Err(EACCES);
         }
         let (index, stat) = self.mapping_file(slot, fd)?;
-        let node = self.files.file_ref(index).node;
+        let description = *self.files.file_ref(index);
+        let node = description.node;
+        let max_write = description.can_write();
         let rounded = request.length.checked_add(PAGE_SIZE - 1).ok_or(ENOMEM)? & !(PAGE_SIZE - 1);
         if request.flags & MAP_FIXED != 0
             && (request.address < START || request.address % PAGE_SIZE != 0
@@ -157,16 +185,14 @@ impl<D: BlockDevice> Server<'_, D> {
             return Err(EINVAL);
         }
         let temporary = matches!(node, Node::Tmp(_));
-        if writable && !temporary {
-            return Err(if self.fs.immutable_file(node)? { EACCES } else { ENOTSUP });
-        }
-        let (lease, fresh) = self.files.retain_shared_mapping(index, (stat.st_dev, stat.st_ino))?;
+        let (lease, fresh) = self.files.retain_shared_mapping(index)?;
         let result = (|| {
             let borrowed = if temporary {
                 self.fs.shared_tmp_extent(node)?
             } else {
                 let pinned_node = self.files.shared_mapping_node(lease).ok_or(EIO)?;
-                self.fs.shared_remote_extent(pinned_node)?
+                let writer = node.remote_handle().filter(|_| max_write);
+                self.fs.shared_remote_extent(pinned_node, writer)?
             };
             if let Some((owner, extent)) = borrowed {
                 let bytes = u64::from(extent.bytes).saturating_sub(request.offset)
@@ -177,11 +203,17 @@ impl<D: BlockDevice> Server<'_, D> {
                 let mapping = SharedMapping {
                     request: SharedMapRequest { offset: 0, ..request }, lease, bytes, staging,
                 };
-                let max_write = temporary && self.files.file_ref(index).can_write();
-                return (self.borrow_shared)(caller, owner, mapping, max_write);
+                let address = (self.borrow_shared)(caller, owner, mapping, max_write)?;
+                if max_write {
+                    self.files.mark_mapping_writable(lease);
+                }
+                return Ok(address);
             }
             if !self.fs.immutable_file(node)? {
                 return Err(ENOTSUP);
+            }
+            if writable {
+                return Err(EACCES);
             }
             let bytes = (stat.st_size.max(0) as u64).saturating_sub(request.offset)
                 .min(u64::from(rounded)) as u32;
@@ -208,7 +240,7 @@ impl<D: BlockDevice> Server<'_, D> {
                 if self.pending_mapping_releases == 0 {
                     self.mapping_release_deadline = None;
                 }
-                if temporary {
+                if self.files.mapping_can_write(lease) {
                     self.schedule_mapping_write_batch();
                 }
             }
@@ -233,7 +265,7 @@ impl<D: BlockDevice> Server<'_, D> {
 
     pub fn flush_active_mapping_writes(&mut self) {
         self.mapping_write_deadline = None;
-        let mut pending = match (self.active_write_times)() {
+        let mut pending = match (self.active_write_times)(0) {
             Ok(pending) => pending,
             Err(_) => return self.schedule_mapping_write_batch(),
         };
@@ -242,7 +274,7 @@ impl<D: BlockDevice> Server<'_, D> {
             let bit = pending & pending.wrapping_neg();
             pending &= pending - 1;
             if self.files.shared_mapping_node(lease).ok_or(EIO)
-                .and_then(|node| self.publish_write_times(node, bit)).is_err()
+                .and_then(|node| self.finish_mapped_write(node, bit)).is_err()
             {
                 self.schedule_mapping_write_batch();
             }
@@ -281,23 +313,23 @@ impl<D: BlockDevice> Server<'_, D> {
 
     fn finish_mapping_releases(&mut self, mut leases: u64) -> u64 {
         let mut unfinished = 0;
-        let mut tmp_leases = 0;
+        let mut write_leases = 0;
         let mut candidates = leases;
         while candidates != 0 {
             let index = candidates.trailing_zeros();
-            if matches!(self.files.shared_mapping_node(index + 1), Some(Node::Tmp(_))) {
-                tmp_leases |= 1 << index;
+            if self.files.mapping_can_write(index + 1) {
+                write_leases |= 1 << index;
             }
             candidates &= candidates - 1;
         }
-        let pending = if tmp_leases == 0 {
+        let pending = if write_leases == 0 {
             0
         } else {
-            match (self.released_write_times)(tmp_leases) {
+            match (self.released_write_times)(write_leases) {
                 Ok(pending) => pending,
                 Err(_) => {
-                    unfinished = tmp_leases;
-                    leases &= !tmp_leases;
+                    unfinished = write_leases;
+                    leases &= !write_leases;
                     0
                 }
             }
@@ -308,7 +340,7 @@ impl<D: BlockDevice> Server<'_, D> {
             leases &= leases - 1;
             if pending & bit != 0
                 && self.files.shared_mapping_node(index + 1)
-                    .ok_or(EIO).and_then(|node| self.publish_write_times(node, bit)).is_err()
+                    .ok_or(EIO).and_then(|node| self.finish_mapped_write(node, bit)).is_err()
             {
                 unfinished |= bit;
                 continue;
@@ -319,5 +351,96 @@ impl<D: BlockDevice> Server<'_, D> {
         }
         self.fs.close_released(self.files.take_closed_remote());
         unfinished
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::{
+        archive::NoDisk, filesystem::{ArchivePort, OpenTarget, RemoteHandle},
+        protocol::{FSYNC, GETEUID, MSYNC}, O_RDONLY,
+    };
+    use core::cell::{Cell, RefCell};
+
+    std::thread_local! {
+        static DIRTY: Cell<u64> = const { Cell::new(1) };
+        static NOW: Cell<u64> = const { Cell::new(0) };
+        static EVENTS: RefCell<std::vec::Vec<&'static str>> = const { RefCell::new(std::vec::Vec::new()) };
+    }
+
+    struct Backing<'a>(&'a Cell<bool>);
+
+    impl ArchivePort for Backing<'_> {
+        fn stat(&mut self, _: &[u8]) -> Result<Stat, u32> { unreachable!() }
+        fn read_link(&mut self, _: &[u8], _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
+        fn open(&mut self, _: &[u8], _: Stat, _: bool) -> Result<RemoteHandle, u32> { unreachable!() }
+        fn read(&mut self, _: RemoteHandle, _: u64, _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
+        fn read_dir(&mut self, _: RemoteHandle, _: u64, _: &mut [u8], _: &[&[u8]]) -> Result<(usize, u64, bool), u32> {
+            unreachable!()
+        }
+        fn directory<'a>(
+            &mut self, _: RemoteHandle, _: &'a mut [u8; crate::protocol::ABSOLUTE_MEMBER_MAX],
+        ) -> Result<&'a [u8], u32> { unreachable!() }
+        fn close(&mut self, _: RemoteHandle) { unreachable!() }
+        fn write_extent(&mut self, handle: RemoteHandle) -> Result<(), u32> {
+            assert_eq!(handle.index(), 0);
+            EVENTS.with_borrow_mut(|events| events.push("write"));
+            if self.0.get() { Err(EIO) } else { Ok(()) }
+        }
+        fn release_extent(&mut self, handle: RemoteHandle) -> Result<(), u32> {
+            assert_eq!(handle.index(), 0);
+            EVENTS.with_borrow_mut(|events| events.push("release"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_remote_writeback_keeps_dirty_lease_until_successful_retry() {
+        let fail = Cell::new(true);
+        let mut backing = Backing(&fail);
+        let mut scratch = [0; 16];
+        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_archive(&mut backing)
+            .with_poll_clock(|| Ok(NOW.get()))
+            .with_shared_leases(|_, _, _| Ok((1, DIRTY.get())))
+            .with_active_write_times(|leases| {
+                assert_eq!(leases, 1);
+                Ok(DIRTY.get())
+            })
+            .with_released_write_times(|leases| Ok(leases & DIRTY.get()))
+            .with_write_times_ack(|leases| {
+                EVENTS.with_borrow_mut(|events| events.push("ack"));
+                DIRTY.set(DIRTY.get() & !leases);
+                Ok(())
+            });
+        assert_eq!(server.dispatch(1, [GETEUID, 0, 0, 0], |_| {}, |_| Ok(None)), [0; 4]);
+        let stat = Stat::device(3, 42, S_IFREG | 0o600);
+        let descriptors = &mut server.processes[0].descriptors;
+        let open = |descriptors: &mut crate::descriptors::Descriptors, files: &mut crate::descriptors::OpenFiles, handle| {
+            descriptors.open(O_RDONLY, files, |_| {
+                Ok(OpenTarget::File(Node::Remote(stat, Some(RemoteHandle::new(handle)))))
+            }).unwrap().fd
+        };
+        let canonical = open(descriptors, &mut server.files, 0);
+        let other = open(descriptors, &mut server.files, 1);
+        let OpenFile::Filesystem(index) = descriptors.get(canonical).unwrap() else { unreachable!() };
+        assert_eq!(server.files.retain_shared_mapping(index), Ok((1, true)));
+        server.files.mark_mapping_writable(1);
+
+        assert_eq!(server.sync_mapped_range(1, START, PAGE_SIZE, MS_SYNC), Err(EIO));
+        assert_eq!(server.dispatch(1, [FSYNC, other, 1, 0], |_| {}, |_| Ok(None)), [EIO, 0, 0, 0]);
+        server.release_file_mappings(1);
+        assert_eq!(EVENTS.take(), ["write", "write", "write"]);
+        assert_eq!(DIRTY.get(), 1);
+        assert!(server.files.shared_mapping_node(1).is_some());
+        NOW.set(MAPPING_RELEASE_RETRY_US);
+        fail.set(false);
+        server.retry_file_mapping_releases();
+        assert_eq!(EVENTS.take(), ["write", "ack", "release"]);
+        assert_eq!(DIRTY.get(), 0);
+        assert!(server.files.shared_mapping_node(1).is_none());
     }
 }

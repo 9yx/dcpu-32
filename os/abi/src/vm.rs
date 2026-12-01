@@ -27,15 +27,16 @@ pub const BORROW_SHARED_CALLER: u32 = 74;
 /// X is one to start a new write epoch, or zero to only inspect the range.
 /// The reply returns the lease bitmap in B/C and pending write times in X/Y.
 pub const SHARED_LEASES_CALLER: u32 = 75;
-/// Acknowledge successful timestamp updates from the POSIX service.
+/// Acknowledge completed writes from the POSIX service.
 /// The low and high halves of the completed lease bitmap are in B and C.
 pub const ACK_MAPPED_WRITE_TIMES: u32 = 76;
 /// Collect pending timestamps for leases whose last page was released.
 /// The POSIX service sends the release bitmap in B/C and receives the
 /// subset needing a timestamp update in B/C.
 pub const RELEASED_WRITE_TIMES: u32 = 77;
-/// POSIX service operation to start a new write period for dirty active mappings.
-/// The pending timestamp bitmap is returned in B/C.
+/// Start a new write period for the POSIX service. A zero B/C mask selects
+/// active mappings. A nonzero mask selects the given leases, including a
+/// released lease whose file is still retained. Return pending writes in B/C.
 pub const ACTIVE_WRITE_TIMES: u32 = 78;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;

@@ -22,14 +22,18 @@ const EROFS: u32 = 30;
 extern "C" fn _start(start: *const StartBlock) -> ! {
     if let Some(start) = unsafe { start.as_ref() } {
         let args = unsafe { Args::from_start(start) }.unwrap();
-        if args.get(1) == Some(b"--map".as_slice()) {
-            if stat(b"/storage/data/hello").is_ok() {
-                check_shared_mapping(b"/storage/data/map-source", b"/storage/data/map-renamed");
-            } else {
-                check_shared_mapping(b"/map-source", b"/map-renamed");
+        match args.get(1) {
+            Some(b"--map") => {
+                if stat(b"/storage/data/hello").is_ok() {
+                    check_shared_mapping(b"/storage/data/map-source", b"/storage/data/map-renamed");
+                } else {
+                    check_shared_mapping(b"/map-source", b"/map-renamed");
+                }
+                write(1, b"exFAT coherent shared mappings ok\n").unwrap();
+                exit(0);
             }
-            write(1, b"exFAT coherent shared mappings ok\n").unwrap();
-            exit(0);
+            Some(b"--map-write") => check_mapped_writeback(args.get(2) == Some(b"fdatasync".as_slice())),
+            _ => (),
         }
     }
     exit(run())
@@ -265,8 +269,8 @@ fn run() -> i32 {
 
 fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
     use core::ptr;
-    use dcpu32_user::vm::{mmap, mprotect, msync, munmap, MAP_SHARED, MS_SYNC, PROT_READ, PROT_WRITE};
-    use dcpu32_user::{ENOMEM, EOPNOTSUPP};
+    use dcpu32_user::vm::{mmap, mprotect, msync, munmap, MAP_SHARED, MS_ASYNC, MS_SYNC, PROT_READ, PROT_WRITE};
+    use dcpu32_user::ENOMEM;
     const PAGE: usize = dcpu32_os_abi::vm::PAGE_SIZE as usize;
     const OFFSET: i64 = PAGE as i64;
 
@@ -276,10 +280,11 @@ fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
     let map = |fd, length, offset| unsafe { mmap(ptr::null_mut(), length, PROT_READ, MAP_SHARED, fd, offset) };
     let first = map(reader, PAGE * 2, 0).unwrap();
     let second = map(writer, PAGE, OFFSET).unwrap();
-    assert_eq!(unsafe { mprotect(second, PAGE, PROT_READ | PROT_WRITE) }, Err(EACCES));
+    assert_eq!(unsafe { mprotect(first, PAGE, PROT_READ | PROT_WRITE) }, Err(EACCES));
+    unsafe { mprotect(second, PAGE, PROT_READ | PROT_WRITE).unwrap() };
     assert_eq!(unsafe {
-        mmap(ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, writer, OFFSET)
-    }, Err(EOPNOTSUPP));
+        mmap(ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, reader, OFFSET)
+    }, Err(EACCES));
     assert_eq!(unsafe { first.add(PAGE + 1).read_volatile() }, b'A');
     assert_eq!(unsafe { second.add(1).read_volatile() }, b'A');
 
@@ -305,12 +310,18 @@ fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
     assert_eq!(pread(reader, &mut data[..1], beyond_window), Ok(1));
     assert_eq!(data[0], b'Q');
     assert_eq!(map(reader, PAGE, 2 * OFFSET), Err(ENOMEM));
+    unsafe { second.add(1).write_volatile(b'Y') };
+    assert_eq!(pread(reader, &mut data[..1], OFFSET + 1), Ok(1));
+    assert_eq!(data[0], b'Y');
+    assert_eq!(msync(second, PAGE, MS_ASYNC), Ok(()));
     unsafe {
         munmap(first, PAGE * 2).unwrap();
         munmap(second, PAGE).unwrap();
     }
     let latest = map(reader, PAGE, 2 * OFFSET).unwrap();
     assert_eq!(unsafe { latest.add(3).read_volatile() }, b'Q');
+    assert_eq!(pread(reader, &mut data[..1], OFFSET + 1), Ok(1));
+    assert_eq!(data[0], b'Y');
     close(writer).unwrap();
     close(reader).unwrap();
     unlink(renamed).unwrap();
@@ -322,6 +333,45 @@ fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
     assert_eq!(unsafe { latest.add(3).read_volatile() }, b'Q');
     unsafe { munmap(latest, PAGE).unwrap() };
+}
+
+fn check_mapped_writeback(data_only: bool) -> ! {
+    use core::ptr;
+    use dcpu32_user::vm::{mmap, msync, MAP_SHARED, MS_SYNC, PAGE_SIZE, PROT_READ, PROT_WRITE};
+    let path: &[u8] = if stat(b"/storage/data/hello").is_ok() {
+        b"/storage/data/mapped-durable"
+    } else {
+        b"/mapped-durable"
+    };
+    let writer = open_mode(path, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    assert_eq!(pwrite(writer, b"00\n", 0), Ok(3));
+    let reader = open(path, O_RDONLY).unwrap();
+    let view = unsafe {
+        mmap(ptr::null_mut(), PAGE_SIZE as usize, PROT_READ, MAP_SHARED, reader, 0)
+    }.unwrap();
+    let mapped = unsafe {
+        mmap(ptr::null_mut(), PAGE_SIZE as usize, PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0)
+    }.unwrap();
+    close(writer).unwrap();
+    let (offset, byte, expected) = if data_only { (1, b'B', b"0B\n") } else { (0, b'A', b"A0\n") };
+    unsafe {
+        mapped.add(offset).write_volatile(byte);
+        mapped.add(3).write_volatile(b'!');
+    }
+    assert_eq!(unsafe { view.add(offset).read_volatile() }, byte);
+    let mut buffer = [0; 4];
+    assert_eq!(pread(reader, &mut buffer, 0), Ok(3));
+    assert_eq!(&buffer[..3], expected);
+    if data_only {
+        fdatasync(reader).unwrap();
+    } else {
+        msync(view, PAGE_SIZE as usize, MS_SYNC).unwrap();
+    }
+    assert_eq!(fstat(reader).unwrap().st_size, 3);
+    unsafe { mapped.write_volatile(b'X') };
+    write(1, b"exFAT mapped writes durably synchronized\n").unwrap();
+    let _ = read(0, &mut [0]).unwrap();
+    exit(99);
 }
 
 fn check_texfat_metadata(uid: u32) -> i32 {

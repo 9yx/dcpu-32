@@ -39,10 +39,11 @@ pub trait Tree {
         Err(ENOSYS)
     }
     /// Obtain a readable page extent and record the file access.
-    fn shared_extent(&mut self, _node: Self::Node, _acquire: bool) -> Result<SharedExtent, u32> {
+    fn shared_extent(&mut self, _node: Self::Node, _acquire: bool, _writable: bool) -> Result<SharedExtent, u32> {
         Err(ENOSYS)
     }
     fn release_extent(&mut self, _node: Self::Node) -> Result<(), u32> { Ok(()) }
+    fn write_extent(&mut self, _node: Self::Node) -> Result<(), u32> { Err(ENOSYS) }
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32>;
     fn open(&mut self, node: Self::Node, flags: u32) -> Result<(), u32>;
     /// Return the node used for I/O and close on this open fid. Its walked
@@ -105,7 +106,8 @@ struct Fid<N> {
     number: u32,
     node: N,
     opened: Option<(u32, N)>,
-    extent: bool,
+    // The value records permission established when the mapping was made.
+    extent: Option<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -261,7 +263,7 @@ impl<T: Tree> Session<T> {
                 let slot = self.free_fid(fid)?;
                 let node = self.tree.attach(user, uid, export)?;
                 self.tree.qid(node).encode(payload);
-                self.bind(slot, Fid { number: fid, node, opened: None, extent: false });
+                self.bind(slot, Fid { number: fid, node, opened: None, extent: None });
                 Qid::SIZE
             }
             wire::TWALK => {
@@ -328,7 +330,7 @@ impl<T: Tree> Session<T> {
                 self.tree.qid(node).encode(payload);
                 if flags.is_some() {
                     self.bind(slot, Fid {
-                        number: fid, node, opened: flags.map(|flags| (flags, node)), extent: false,
+                        number: fid, node, opened: flags.map(|flags| (flags, node)), extent: None,
                     });
                     payload[Qid::SIZE..Qid::SIZE + 4].fill(0);
                     Qid::SIZE + 4
@@ -427,6 +429,7 @@ impl<T: Tree> Session<T> {
             }
             wire::TGETPAGES if self.local_page_grants => {
                 let fid = body.u32().ok_or(EINVAL)?;
+                let writer = if body.done() { None } else { Some(body.u32().ok_or(EINVAL)?) };
                 if !body.done() {
                     return Err(EINVAL);
                 }
@@ -436,8 +439,18 @@ impl<T: Tree> Session<T> {
                 if flags & wire::ACCESS_MODE == wire::OPEN_WRITE_ONLY {
                     return Err(EBADF);
                 }
-                let extent = self.tree.shared_extent(entry.node, !entry.extent)?;
-                self.fids[slot].as_mut().unwrap().extent = true;
+                if let Some(writer) = writer {
+                    let writer = self.entry(writer)?;
+                    let (flags, _) = writer.opened.ok_or(EBADF)?;
+                    if flags & wire::ACCESS_MODE != wire::OPEN_READ_WRITE
+                        || self.tree.qid(writer.node).path != self.tree.qid(entry.node).path
+                    {
+                        return Err(crate::EACCES);
+                    }
+                }
+                let writable = writer.is_some() || entry.extent == Some(true);
+                let extent = self.tree.shared_extent(entry.node, entry.extent.is_none(), writable)?;
+                self.fids[slot].as_mut().unwrap().extent = Some(writable);
                 let mut out = Writer::new(payload);
                 out.u32(extent.address).and_then(|_| out.u32(extent.bytes)).ok_or(EOVERFLOW)?;
                 out.len()
@@ -452,10 +465,22 @@ impl<T: Tree> Session<T> {
                 if entry.opened.is_none() {
                     return Err(EBADF);
                 }
-                if entry.extent {
+                if entry.extent.is_some() {
                     self.tree.release_extent(entry.node)?;
-                    entry.extent = false;
+                    entry.extent = None;
                 }
+                0
+            }
+            wire::TWRITEPAGES if self.local_page_grants => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let entry = self.entry(fid)?;
+                if entry.extent != Some(true) {
+                    return Err(crate::EACCES);
+                }
+                self.tree.write_extent(entry.node)?;
                 0
             }
             wire::TREADLINK => {
@@ -593,7 +618,7 @@ impl<T: Tree> Session<T> {
             count += 1;
         }
         if count == names.len() {
-            self.bind(new, Fid { number: dst, node, opened: None, extent: false });
+            self.bind(new, Fid { number: dst, node, opened: None, extent: None });
         }
         payload[..2].copy_from_slice(&(count as u16).to_le_bytes());
         Ok(2 + count * Qid::SIZE)
@@ -607,7 +632,7 @@ impl<T: Tree> Session<T> {
 
     fn unbind(&mut self, slot: usize) {
         if let Some(entry) = self.fids[slot].take() {
-            if entry.extent {
+            if entry.extent.is_some() {
                 let _ = self.tree.release_extent(entry.node);
             }
             if let Some((_, io_node)) = entry.opened {

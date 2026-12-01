@@ -40,6 +40,8 @@ pub(super) const TCLUNK: u8 = 120;
 pub(super) const TGETPAGES: u8 = 210;
 /// Release the local page extent held by an opened fid.
 pub(super) const TPUTPAGES: u8 = 212;
+/// Persist a write epoch on a local writable page extent.
+pub(super) const TWRITEPAGES: u8 = 214;
 pub(super) const RLERROR: u8 = 7;
 /// Minimum negotiated frame size, including the full Rlopen/Rlcreate reply.
 pub const MIN_MSIZE: usize = 24;

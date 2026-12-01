@@ -93,12 +93,16 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         visit!(self, node, stat_fs)
     }
 
-    fn shared_extent(&mut self, node: Self::Node, acquire: bool) -> Result<crate::SharedExtent, u32> {
-        visit!(self, node, shared_extent, acquire)
+    fn shared_extent(&mut self, node: Self::Node, acquire: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
+        visit!(self, node, shared_extent, acquire, writable)
     }
 
     fn release_extent(&mut self, node: Self::Node) -> Result<(), u32> {
         visit!(self, node, release_extent)
+    }
+
+    fn write_extent(&mut self, node: Self::Node) -> Result<(), u32> {
+        visit!(self, node, write_extent)
     }
 
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {

@@ -608,14 +608,17 @@ impl ArchivePort for ArchiveMount<'_> {
         }
     }
 
-    fn shared_extent(&mut self, handle: RemoteHandle) -> Result<Option<crate::SharedExtent>, u32> {
+    fn shared_extent(
+        &mut self, handle: RemoteHandle, writer: Option<RemoteHandle>,
+    ) -> Result<Option<crate::SharedExtent>, u32> {
         let file = self.file(handle)?.file;
         if !self.mutable_root && !self.root_is_exfat && file.qid.path & super::placed::DISK_QID == 0 {
             return Ok(None);
         }
+        let writer = writer.map(|handle| self.file(handle).map(|entry| entry.file)).transpose()?;
         // A failed reply can follow an acquired grant. Tputpages is idempotent.
         self.files[handle.index()].as_mut().unwrap().extent = true;
-        match self.client.shared_extent(file) {
+        match self.client.shared_extent(file, writer) {
             Ok(extent) => Ok(Some(extent)),
             Err(38 | crate::ENOTSUP) => {
                 self.files[handle.index()].as_mut().unwrap().extent = false;
@@ -632,6 +635,11 @@ impl ArchivePort for ArchiveMount<'_> {
             self.files[handle.index()].as_mut().unwrap().extent = false;
         }
         Ok(())
+    }
+
+    fn write_extent(&mut self, handle: RemoteHandle) -> Result<(), u32> {
+        let file = self.file(handle)?.file;
+        self.client.write_extent(file)
     }
 
     fn has_directory_anchor(&self, handle: RemoteHandle) -> bool {
