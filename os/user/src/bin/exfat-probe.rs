@@ -15,7 +15,8 @@ use dcpu32_user::{
     open_mode, openat, pread, pwrite, read, read_dir, readlink, rename, renameat, rmdir, seteuid,
     setuid, stat, statvfs, symlink, unlink, utimensat, waitpid, write, AT_FDCWD,
     AT_SYMLINK_NOFOLLOW, CWD_MAX, EACCES, EBADF, ELOOP, ENOENT, EXDEV, O_APPEND, O_CREAT,
-    O_DIRECTORY, O_DSYNC, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_SET,
+    O_DIRECTORY, O_DSYNC, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, O_RSYNC, O_SYNC, O_TRUNC,
+    O_WRONLY, SEEK_SET,
 };
 
 const EROFS: u32 = 30;
@@ -39,10 +40,10 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
                 write(1, b"exFAT coherent shared mappings ok\n").unwrap();
                 exit(0);
             }
-            Some(b"--map-write") => check_mapped_writeback(args.get(2) == Some(b"fdatasync".as_slice())),
+            Some(b"--map-write") => check_mapped_writeback(MappedSync::from_arg(args.get(2))),
             Some(b"--map-verify") => {
                 let reader = open(mapped_durable_path(), O_RDONLY).unwrap();
-                check_mapped_contents(reader, args.get(2) == Some(b"fdatasync".as_slice()));
+                check_mapped_contents(reader, MappedSync::from_arg(args.get(2)).data_only());
                 write(1, b"exFAT mapped contents survived reboot\n").unwrap();
                 exit(0);
             }
@@ -410,6 +411,30 @@ fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
 const MAPPED_PAGE: usize = dcpu32_user::vm::PAGE_SIZE as usize;
 const MAPPED_SIZE: usize = MAPPED_PAGE + 3;
 
+#[derive(Clone, Copy)]
+enum MappedSync {
+    Msync,
+    Fdatasync,
+    ReadData,
+    ReadFile,
+}
+
+impl MappedSync {
+    fn from_arg(arg: Option<&[u8]>) -> Self {
+        match arg {
+            None => Self::Msync,
+            Some(b"fdatasync") => Self::Fdatasync,
+            Some(b"rsync-data") => Self::ReadData,
+            Some(b"rsync-file") => Self::ReadFile,
+            _ => exit(2),
+        }
+    }
+
+    fn data_only(self) -> bool {
+        matches!(self, Self::Fdatasync | Self::ReadData)
+    }
+}
+
 fn mapped_durable_path() -> &'static [u8] {
     if stat(b"/storage/data/hello").is_ok() {
         b"/storage/data/mapped-durable"
@@ -435,10 +460,11 @@ fn check_mapped_contents(reader: i32, data_only: bool) {
     assert_eq!(fstat(reader).unwrap().st_size, MAPPED_SIZE as i64);
 }
 
-fn check_mapped_writeback(data_only: bool) -> ! {
+fn check_mapped_writeback(sync: MappedSync) -> ! {
     use core::ptr;
     use dcpu32_user::vm::{mmap, msync, MAP_SHARED, MS_SYNC, PROT_READ, PROT_WRITE};
     let path = mapped_durable_path();
+    let data_only = sync.data_only();
     let writer = open_mode(path, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
     assert_eq!(pwrite(writer, b"00\n", MAPPED_PAGE as i64), Ok(3));
     if data_only {
@@ -466,11 +492,18 @@ fn check_mapped_writeback(data_only: bool) -> ! {
         }
         assert_eq!(unsafe { view.add(511).read_volatile() }, b'A');
     }
-    check_mapped_contents(reader, data_only);
-    if data_only {
-        fdatasync(reader).unwrap();
-    } else {
-        msync(view, MAPPED_SIZE, MS_SYNC).unwrap();
+    let read_fd = match sync {
+        MappedSync::ReadData | MappedSync::ReadFile => {
+            let level = if data_only { O_DSYNC } else { O_SYNC };
+            open(path, O_RDONLY | O_RSYNC | level).unwrap()
+        }
+        _ => reader,
+    };
+    check_mapped_contents(read_fd, data_only);
+    match sync {
+        MappedSync::Msync => msync(view, MAPPED_SIZE, MS_SYNC).unwrap(),
+        MappedSync::Fdatasync => fdatasync(reader).unwrap(),
+        MappedSync::ReadData | MappedSync::ReadFile => (),
     }
     unsafe { mapped.write_volatile(b'X') };
     write(1, b"exFAT mapped writes durably synchronized\n").unwrap();
