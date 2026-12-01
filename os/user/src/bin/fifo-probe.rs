@@ -20,7 +20,8 @@ const ALIAS: &[u8] = b"/tmp/alias";
 
 fn run() -> i32 {
     let initial_space = statvfs(b"/tmp").unwrap();
-    mkfifo(FIFO, 0o600).unwrap();
+    assert_eq!(unsafe { dcpu32_user::ffi::mknod(c"/tmp/events".as_ptr(), S_IFIFO | 0o600, 0) }, 0);
+    check_mknodat();
     inode_and_stream();
     rendezvous(O_RDONLY);
     rendezvous(O_WRONLY);
@@ -30,6 +31,54 @@ fn run() -> i32 {
     assert_eq!(statvfs(b"/tmp"), Ok(initial_space));
     let message = b"FIFO ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+fn check_mknodat() {
+    use dcpu32_user::{
+        ffi, fstatat, getegid, geteuid, mknodat, setgid, setuid, symlinkat, unlinkat, umask,
+        EEXIST, EPERM, O_SEARCH,
+        stat::S_IFCHR,
+    };
+
+    let dir = open(b"/tmp", O_SEARCH).unwrap();
+    let name = b"relative-fifo";
+    let previous = umask(0o027).unwrap();
+    mknodat(dir, name, S_IFIFO | 0o666, 0).unwrap();
+    umask(previous).unwrap();
+    let node = fstatat(dir, name, 0).unwrap();
+    assert_eq!(node.st_mode, S_IFIFO | 0o640);
+    assert_eq!((node.st_uid, node.st_gid, node.st_rdev), (geteuid().unwrap(), getegid().unwrap(), 0));
+    assert_eq!(mknodat(dir, name, S_IFIFO | 0o600, 0), Err(EEXIST));
+    assert_eq!(fstatat(dir, name, 0).unwrap(), node);
+
+    symlinkat(b"does-not-exist", dir, b"fifo-link").unwrap();
+    assert_eq!(unsafe { ffi::mknodat(dir, c"fifo-link".as_ptr(), S_IFIFO | 0o600, 0) }, -1);
+    assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, EEXIST as i32);
+    assert_eq!(fstatat(dir, b"does-not-exist", 0), Err(ENOENT));
+    assert_eq!(mknodat(-1, b"relative", S_IFIFO | 0o600, 0), Err(EBADF));
+    assert_eq!(mknodat(dir, b"bad-device", S_IFIFO | 0o600, 1), Err(EINVAL));
+    assert_eq!(mknodat(dir, b"bad-type", S_IFCHR | 0o600, 0), Err(EPERM));
+    for name in [b"bad-device".as_slice(), b"bad-type"] {
+        assert_eq!(fstatat(dir, name, 0), Err(ENOENT));
+    }
+
+    mknodat(-1, b"/tmp/absolute-fifo", S_IFIFO | 0o600, 0).unwrap();
+    unlink(b"/tmp/absolute-fifo").unwrap();
+    unlinkat(dir, name, 0).unwrap();
+    unlinkat(dir, b"fifo-link", 0).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        setgid(123).unwrap();
+        setuid(456).unwrap();
+        mknodat(dir, name, S_IFIFO | 0o600, 0).unwrap();
+        let node = fstatat(dir, name, 0).unwrap();
+        assert_eq!((node.st_uid, node.st_gid), (456, 123));
+        assert_eq!(mknodat(dir, b"bad-type", S_IFCHR | 0o600, 0), Err(EPERM));
+        unlinkat(dir, name, 0).unwrap();
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(dir).unwrap();
 }
 
 fn inode_and_stream() {

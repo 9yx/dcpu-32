@@ -143,7 +143,9 @@ close(dir)?;
 
 `open` с `O_NOFOLLOW` возвращает `ELOOP`, если последний компонент именует ссылку. `O_CREAT | O_EXCL` возвращает `EEXIST` даже для ссылки на отсутствующий файл. `rename`, `unlink` и `linkat` без `AT_SYMLINK_FOLLOW` работают с самой ссылкой. Для промежуточного компонента поиск всегда переходит по ссылке. Предел составляет 40 переходов за поиск и 257 байт на цель в `/tmp`. Пустая цель сохраняется как строка и даёт `ENOENT` при переходе. [Поиск пути](src/pathname.rs) · [Гостевой тест](src/bin/tmpfs-probe.rs)
 
-`mkfifo(path, mode)` и `mkfifoat(dirfd, path, mode)` доступны в Rust и в C через `<sys/stat.h>`. Они создают узел в `/tmp` с учётом `umask` и прав родительского каталога. `stat` показывает тип `S_IFIFO`, а `read_dir` и `posix_getdents` — `DT_FIFO`.
+`mkfifo(path, mode)` и `mkfifoat(dirfd, path, mode)` доступны в Rust и в C через `<sys/stat.h>`. Они создают FIFO на tmpfs и exFAT с учётом `umask` и прав родительского каталога. `stat` показывает тип `S_IFIFO`, а `read_dir` и `posix_getdents` — `DT_FIFO`.
+
+XSI-вызовы `mknod(path, S_IFIFO | mode, 0)` и `mknodat(dirfd, path, S_IFIFO | mode, 0)` используют тот же путь создания. Для относительного пути `mknodat` разрешает имя от `dirfd`. Реализация принимает переносимую форму для FIFO и применяет маску прав доступа `0777`. Для `S_IFBLK`, `S_IFCHR`, `S_IFDIR` и `S_IFREG` возвращается `EPERM`. [POSIX mknod и mknodat](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mknod.html)
 
 `open` и `openat` ждут открытия противоположного конца. С `O_NONBLOCK` читатель открывается сразу, а писатель при отсутствии читателя получает `ENXIO`. `O_RDWR` для FIFO возвращает `EINVAL`. Состояние `O_NONBLOCK` принадлежит открытому описанию файла и сохраняется при `dup` и `fork`. FIFO поддерживают `read`, `write`, `readv`, `writev`, `poll` и `select`. `lseek` возвращает `ESPIPE`. Сквозной тест запускается через `make -C os check` с прямым и 9P-доступом к `/tmp`. [Гостевой клиент](src/client.rs) · [Тест FIFO](src/bin/fifo-probe.rs) · [Профиль 9P](../9p.md#загрузочное-пространство-имён)
 

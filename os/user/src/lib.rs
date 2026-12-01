@@ -154,7 +154,7 @@ pub use client::{getresgid, getresuid, setregid, setresgid, setresuid, setreuid}
 pub use client::{
     access, chdir, chmod, chown, close, ctermid, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
     fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, futimens, getcwd, getegid, geteuid, getgid,
-    getgroups, getpid, getuid, isatty, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, mkfifo, mkfifoat, open, open_mode,
+    getgroups, getpid, getuid, isatty, lchown, link, linkat, lseek, lstat, mkdir, mkdirat, mkfifo, mkfifoat, mknod, mknodat, open, open_mode,
     openat, pipe, pipe2, posix_fadvise, posix_fallocate, pread, pwrite, read, read_dir, readlink, readlinkat, realpath, rename, renameat, rmdir, setegid,
     seteuid, setgid, setgroups, setuid, shm_open, shm_unlink, stat, symlink, symlinkat, tcdrain, tcflow, tcflush, tcgetattr,
     tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize, ttyname, umask, unlink, utimensat,

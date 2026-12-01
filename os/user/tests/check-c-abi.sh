@@ -536,8 +536,8 @@ int check_signals(void (*handler)(int)) {
 static int check_fifo(void) {
     struct stat info;
     int dir = open("/tmp", O_RDONLY | O_DIRECTORY);
-    return dir >= 0 && mkfifo("/tmp/c-fifo", 0610) == 0 &&
-           mkfifoat(dir, "at-fifo", 0600) == 0 &&
+    return dir >= 0 && mknod("/tmp/c-fifo", S_IFIFO | 0610, (dev_t)0) == 0 &&
+           mknodat(dir, "at-fifo", S_IFIFO | 0600, (dev_t)0) == 0 &&
            fstatat(dir, "at-fifo", &info, 0) == 0 && S_ISFIFO(info.st_mode) &&
            lstat("/tmp/c-fifo", &info) == 0 && S_ISFIFO(info.st_mode) &&
            unlinkat(dir, "at-fifo", 0) == 0 && unlink("/tmp/c-fifo") == 0 && close(dir) == 0;

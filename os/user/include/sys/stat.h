@@ -67,6 +67,8 @@ int mkdir(const char *path, mode_t mode);
 int mkdirat(int dirfd, const char *path, mode_t mode);
 int mkfifo(const char *path, mode_t mode);
 int mkfifoat(int dirfd, const char *path, mode_t mode);
+int mknod(const char *path, mode_t mode, dev_t dev);
+int mknodat(int dirfd, const char *path, mode_t mode, dev_t dev);
 int fstatat(int dirfd, const char *path, struct stat *output, int flags);
 mode_t umask(mode_t mask);
 int chmod(const char *path, mode_t mode);

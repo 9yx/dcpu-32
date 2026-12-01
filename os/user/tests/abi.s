@@ -5,6 +5,25 @@
 _start:
     ADDI SP, SP, -976
     CALL check_uname
+    LA A, fifo_path
+    LI B, 0x1180 ; S_IFIFO | 0600
+    SET C, ZERO
+    CALL mknod
+    BNE A, ZERO, fail
+    LI A, -1 ; absolute path ignores dirfd
+    LA B, fifo_path
+    LI C, 0x1180
+    SET X, ZERO
+    CALL mknodat
+    LI B, -1
+    BNE A, B, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 17 ; EEXIST
+    BNE A, B, fail
+    LA A, fifo_path
+    CALL unlink
+    BNE A, ZERO, fail
     SET A, ZERO
     LI B, 8
     LA C, memory_mode
@@ -1188,6 +1207,8 @@ tty_byte:
 tty_done:
     RET
 .section .rodata
+fifo_path:
+    .asciz "/tmp/c-abi-fifo"
 system_name:
     .asciz "DCPU-32"
 machine_name:

@@ -850,6 +850,26 @@ pub fn mkfifoat(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
     path_at(MKFIFOAT, dirfd, path, mode, 0).map(|_| ())
 }
 
+/// Create an XSI FIFO using the current working directory for a relative path.
+#[cfg(target_arch = "dcpu32")]
+pub fn mknod(path: &[u8], mode: u32, device: u32) -> Result<(), u32> {
+    mknodat(crate::AT_FDCWD, path, mode, device)
+}
+
+/// Create a FIFO with the same pathname rules as `mkfifoat`.
+#[cfg(target_arch = "dcpu32")]
+pub fn mknodat(dirfd: i32, path: &[u8], mode: u32, device: u32) -> Result<(), u32> {
+    use crate::stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG};
+    if mode & !(S_IFMT | 0o7777) != 0 {
+        return Err(crate::EINVAL);
+    }
+    match mode & S_IFMT {
+        S_IFIFO if device == 0 => mkfifoat(dirfd, path, mode & !S_IFMT),
+        S_IFBLK | S_IFCHR | S_IFDIR | S_IFREG => Err(crate::EPERM),
+        _ => Err(crate::EINVAL),
+    }
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub fn unlinkat(dirfd: i32, path: &[u8], flags: u32) -> Result<(), u32> {
     path_at(UNLINKAT, dirfd, path, flags, 0).map(|_| ())

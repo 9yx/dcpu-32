@@ -415,7 +415,7 @@ fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
 
 fn check_fifo(create: bool) {
     use dcpu32_user::{
-        dirent::DT_FIFO, fstatat, mkfifoat,
+        dirent::DT_FIFO, fstatat, mkfifoat, mknodat,
         stat::S_IFIFO, unlinkat, umask, ENXIO, O_NONBLOCK,
     };
     let path: &[u8] = if stat(b"/storage/data/hello").is_ok() { b"/storage/data" } else { b"/" };
@@ -424,13 +424,17 @@ fn check_fifo(create: bool) {
     let alias = b"channel-alias";
     if create {
         let previous = umask(0o027).unwrap();
-        mkfifoat(dir, name, 0o666).unwrap();
+        mknodat(dir, name, S_IFIFO | 0o666, 0).unwrap();
         umask(previous).unwrap();
         assert_eq!(mkfifoat(dir, name, 0o600), Err(dcpu32_user::EEXIST));
         for _ in 0..20 {
             assert_eq!(openat(dir, name, O_WRONLY | O_NONBLOCK, 0), Err(ENXIO));
         }
         linkat(dir, name, dir, alias, 0).unwrap();
+    } else {
+        let path = b"read-only-fifo";
+        assert_eq!(mknodat(dir, path, S_IFIFO | 0o600, 0), Err(EROFS));
+        assert_eq!(fstatat(dir, path, 0), Err(ENOENT));
     }
 
     let inode = fstatat(dir, name, 0).unwrap();
