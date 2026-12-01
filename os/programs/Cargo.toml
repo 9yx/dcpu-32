@@ -86,6 +86,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "realpath"
+test = false
+bench = false
+
+[[bin]]
 name = "find"
 test = false
 bench = false

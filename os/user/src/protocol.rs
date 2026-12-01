@@ -162,6 +162,7 @@ pub(crate) const GETDENTS_WIDE: u32 = 93;
 pub(crate) const MKFIFOAT: u32 = 94;
 // Exchange an unterminated pathname for its NUL-terminated absolute name.
 pub(crate) const REALPATH: u32 = 95;
+pub(crate) const REALPATH_ALLOW_MISSING: u32 = 1 << 16;
 // Returns whether real and effective user and group IDs matched at startup.
 pub(crate) const STARTUP_IDS_MATCH: u32 = 96;
 // C is the resource selector. X/Y carry soft and hard limits on set and in the get reply.

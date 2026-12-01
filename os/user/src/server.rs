@@ -1031,7 +1031,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
             MOUNT_POINTS if header == MOUNT_POINTS && fd == 0 => self.mount_points(caller, hi as usize),
-            REALPATH if header == REALPATH => self.realpath(caller, fd as usize, hi as usize),
+            REALPATH if header == REALPATH || header == REALPATH | REALPATH_ALLOW_MISSING => {
+                self.realpath(caller, fd as usize, hi as usize, header != REALPATH)
+            }
             FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
             FCHMOD if header == FCHMOD => self.fchmod(fd, lo).map(|()| 0),
             FCHOWN if header == FCHOWN => self.fchown(fd, lo, hi).map(|()| 0),
@@ -1749,7 +1751,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.credentials.set_groups(&groups[..size / 4])
     }
 
-    fn realpath(&mut self, caller: u32, length: usize, capacity: usize) -> Result<u32, u32> {
+    fn realpath(
+        &mut self, caller: u32, length: usize, capacity: usize, allow_missing: bool,
+    ) -> Result<u32, u32> {
         if length == 0 {
             return Err(ENOENT);
         }
@@ -1765,7 +1769,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let found = pathname::lookup(
             self.fs, &self.cwd.relative(), self.credentials.effective(), path, FinalLink::Follow,
         )?;
-        found.existing()?;
+        if !allow_missing || found.node.is_some() {
+            found.existing()?;
+        }
         let canonical = found.path.c_string();
         if canonical.len() > capacity {
             return Err(ERANGE);

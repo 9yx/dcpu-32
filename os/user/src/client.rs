@@ -643,8 +643,19 @@ pub fn readlink(path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
 /// Returns the name without the terminator, or ERANGE if the output is short.
 #[cfg(target_arch = "dcpu32")]
 pub fn realpath<'a>(path: &[u8], output: &'a mut [u8]) -> Result<&'a [u8], u32> {
+    canonical_path(path, output, REALPATH)
+}
+
+/// Resolve a path as in POSIX `realpath -E`, allowing a missing final component.
+#[cfg(target_arch = "dcpu32")]
+pub fn realpath_allow_missing<'a>(path: &[u8], output: &'a mut [u8]) -> Result<&'a [u8], u32> {
+    canonical_path(path, output, REALPATH | REALPATH_ALLOW_MISSING)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn canonical_path<'a>(path: &[u8], output: &'a mut [u8], operation: u32) -> Result<&'a [u8], u32> {
     let mut frame = [0; PATH_MAX];
-    let length = realpath_frame(path, &mut frame)?;
+    let length = canonical_frame(path, &mut frame, operation)?;
     let output = output.get_mut(..length).ok_or(crate::ERANGE)?;
     output.copy_from_slice(&frame[..length]);
     Ok(&output[..length - 1])
@@ -652,9 +663,14 @@ pub fn realpath<'a>(path: &[u8], output: &'a mut [u8]) -> Result<&'a [u8], u32> 
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn realpath_frame(path: &[u8], frame: &mut [u8; PATH_MAX]) -> Result<usize, u32> {
+    canonical_frame(path, frame, REALPATH)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn canonical_frame(path: &[u8], frame: &mut [u8; PATH_MAX], operation: u32) -> Result<usize, u32> {
     check_path(path)?;
     frame[..path.len()].copy_from_slice(path);
-    let length = crate::transport::call_exchange_buffer(REALPATH, frame, path.len())?;
+    let length = crate::transport::call_exchange_buffer(operation, frame, path.len())?;
     if !(2..=frame.len()).contains(&length)
         || frame[0] != b'/' || frame[length - 1] != 0 || frame[..length - 1].contains(&0)
     {
