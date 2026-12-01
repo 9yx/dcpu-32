@@ -194,20 +194,31 @@ impl<D: BlockDevice> Archive<D> {
     /// before a device error are reported in the returned length.
     pub(crate) fn read(&mut self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize, u32> {
         file.regular()?;
+        let length = file.size.saturating_sub(offset).min(buf.len() as u64) as usize;
         let mut position = offset;
         let mut done = 0usize;
-        while done < buf.len() && position < file.size {
+        while done < length {
             let sector = file.start + position / SECTOR as u64;
-            let block = match self.sector(sector) {
-                Ok(block) => block,
+            let in_sector = (position % SECTOR as u64) as usize;
+            let count = (SECTOR - in_sector).min(length - done);
+            let output = &mut buf[done..done + count];
+            // Keep the last sector cached for a follow-up read. Interior
+            // whole sectors can go straight to an aligned output buffer.
+            let direct = if count == SECTOR && done + count < length
+                && self.cached != Some(sector) && output.as_ptr().cast::<u32>().is_aligned()
+            {
+                self.device.read_sector_direct(sector, output.try_into().unwrap())
+            } else {
+                None
+            };
+            let result = direct.unwrap_or_else(|| {
+                self.sector(sector).map(|block| output.copy_from_slice(&block[in_sector..in_sector + count]))
+            });
+            match result {
+                Ok(()) => (),
                 Err(_) if done != 0 => return Ok(done),
                 Err(errno) => return Err(errno),
-            };
-            let in_sector = (position % SECTOR as u64) as usize;
-            let available = SECTOR - in_sector;
-            let remaining = (file.size - position).min(available as u64) as usize;
-            let count = remaining.min(buf.len() - done);
-            buf[done..done + count].copy_from_slice(&block[in_sector..in_sector + count]);
+            }
             done += count;
             position += count as u64;
         }
@@ -771,6 +782,7 @@ mod tests {
 
             fn read_sector(&mut self, lba: u64, block: &mut [u8; 512]) -> Result<(), u32> {
                 if lba == 2 {
+                    block.fill(0xee);
                     return Err(EIO);
                 }
                 self.inner.read_sector(lba, block)
@@ -781,11 +793,62 @@ mod tests {
         let file = archive.lookup(b"hello.txt").unwrap();
         let mut buf = [0u8; 700];
         assert_eq!(archive.read(file, 0, &mut buf), Ok(512));
+        assert_eq!(&buf[512..], &[0; 188]);
         assert_eq!(archive.read(file, 500, &mut buf), Ok(12));
         let mut first = [0u8; 600];
         assert_eq!(archive.read(file, 0, &mut first), Ok(512));
         assert_eq!(first[0], 0);
         assert_eq!(first[511], 255);
+    }
+
+    #[test]
+    fn aligned_interior_sectors_skip_the_cache_and_preserve_unread_bytes() {
+        struct Device {
+            inner: Memory,
+            direct_reads: usize,
+            fail: bool,
+        }
+
+        impl BlockDevice for Device {
+            fn capacity(&self) -> u64 {
+                self.inner.capacity()
+            }
+
+            fn read_sector(&mut self, lba: u64, block: &mut [u8; SECTOR]) -> Result<(), u32> {
+                self.inner.read_sector(lba, block)
+            }
+
+            fn read_sector_direct(&mut self, lba: u64, block: &mut [u8; SECTOR]) -> Option<Result<(), u32>> {
+                self.direct_reads += 1;
+                Some(if self.fail && lba == 3 { Err(EIO) } else { self.read_sector(lba, block) })
+            }
+        }
+
+        #[repr(align(4))]
+        struct Aligned([u8; 4 * SECTOR]);
+
+        let mut disk = image();
+        disk.sectors[..SECTOR].copy_from_slice(&header(b"data", b"", 4 * SECTOR, TYPE_REGULAR));
+        for lba in 1..=4 {
+            disk.sectors[lba * SECTOR..(lba + 1) * SECTOR].fill(lba as u8);
+        }
+        let mut archive = Archive::new(Device { inner: disk, direct_reads: 0, fail: true });
+        let file = archive.lookup(b"data").unwrap();
+        assert_eq!(archive.read(file, 1, &mut [0; 1]), Ok(1));
+        let mut output = Aligned([0xee; 4 * SECTOR]);
+        assert_eq!(archive.read(file, 0, &mut output.0), Ok(2 * SECTOR));
+        assert_eq!(archive.device.direct_reads, 2);
+        assert_eq!(archive.cached, Some(1));
+        assert_eq!(&output.0[..SECTOR], &[1; SECTOR]);
+        assert_eq!(&output.0[SECTOR..2 * SECTOR], &[2; SECTOR]);
+        assert_eq!(&output.0[2 * SECTOR..], &[0xee; 2 * SECTOR]);
+
+        archive.device.fail = false;
+        assert_eq!(archive.read(file, (2 * SECTOR) as u64, &mut output.0[..2 * SECTOR]), Ok(2 * SECTOR));
+        assert_eq!(archive.device.direct_reads, 3);
+        assert_eq!(archive.cached, Some(4));
+        assert_eq!(&output.0[..SECTOR], &[3; SECTOR]);
+        assert_eq!(&output.0[SECTOR..2 * SECTOR], &[4; SECTOR]);
     }
 
     #[test]

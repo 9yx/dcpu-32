@@ -38,6 +38,11 @@ impl BlockDevice for PioDisk {
         Ok(())
     }
 
+    fn read_sector_direct(&mut self, lba: u64, block: &mut [u8; 512]) -> Option<Result<(), u32>> {
+        // The PIO command must succeed before read_sector touches RAM.
+        Some(self.read_sector(lba, block))
+    }
+
     fn read_only(&self) -> bool {
         unsafe { ((DISK + 12) as *const u32).read_volatile() & 2 != 0 }
     }
