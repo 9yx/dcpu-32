@@ -81,6 +81,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "cksum"
+test = false
+bench = false
+
+[[bin]]
 name = "find"
 test = false
 bench = false

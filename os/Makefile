@@ -11,7 +11,7 @@ GRAPHICS_RAM_MIB := 40
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
 SHELL_TOOLS := sh cat echo pwd true false tee head basename dirname wc unlink touch date time nice renice id ps getconf uname tty stty chmod \
-	test mkdir rmdir ln rm cp mv printf mkfifo ls find df du
+	test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum
 
 .PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
 image:
@@ -194,6 +194,7 @@ check: run $(OUT)/programs.bin shell-check
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/df" "$(BINS)/posix-server-9p" "$(OUT)/df-device.bin" --archive "$(BINS)/init" --arg -P --arg /dev/null
 	python3 tests/df.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/df" "$(BINS)/echo" "$(OUT)/df-recovery.bin" "$(OUT)/df-device.bin"
 	python3 tests/du.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/du" "$(BINS)/echo" "$(BINS)/ln" "$(BINS)/mkdir"
+	python3 tests/cksum.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/cksum" "$(BINS)/cat" "$(BINS)/echo"
 	python3 tests/tee.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/head.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/find.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/find"
