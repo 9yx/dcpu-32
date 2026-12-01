@@ -88,16 +88,48 @@ struct Member {
 }
 
 pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Result<(), String> {
+    let runtime = options
+        .runtime
+        .as_ref()
+        .map(|path| {
+            let file = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Object::parse(&file).map_err(|e| format!("{}: {e}", path.display()))
+        })
+        .transpose()?;
+    // Older runtimes use a byte loop in the shared .text section.
+    let optimized_memset = runtime.as_ref().is_some_and(|object| {
+        object.definitions().any(|sym| {
+            sym.name == "memset"
+                && object
+                    .section_map
+                    .get(sym.shndx as usize)
+                    .and_then(|&section| section)
+                    .is_some_and(|index| object.sections[index].name == ".text.memset")
+        })
+    });
     let mut members = Vec::new();
     for input in inputs {
         let path = &input.path;
         let file = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if file.starts_with(b"!<arch>\n") {
+            let compiler_builtins = path.file_name().and_then(|name| name.to_str()).is_some_and(
+                |name| name.starts_with("libcompiler_builtins-") && name.ends_with(".rlib"),
+            );
             for (name, bytes) in
                 crate::archive::members(&file).map_err(|e| format!("{}: {e}", path.display()))?
             {
-                let object =
+                let mut object =
                     Object::parse(bytes).map_err(|e| format!("{}({name}): {e}", path.display()))?;
+                if optimized_memset && compiler_builtins {
+                    // Keep the normal provider search for application symbols.
+                    // Treat the portable weak definition as a reference to memset.
+                    for sym in &mut object.symbols {
+                        if sym.bind == STB_WEAK && sym.shndx != SHN_UNDEF && sym.name == "memset" {
+                            sym.bind = STB_GLOBAL;
+                            sym.shndx = SHN_UNDEF;
+                        }
+                    }
+                }
                 members.push(Member {
                     object,
                     eager: input.whole_archive,
@@ -111,11 +143,9 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
             });
         }
     }
-    if let Some(runtime) = &options.runtime {
-        let file = fs::read(runtime).map_err(|e| format!("{}: {e}", runtime.display()))?;
-        let mut object = Object::parse(&file).map_err(|e| format!("{}: {e}", runtime.display()))?;
+    if let Some(mut object) = runtime {
         // Application definitions and compiler_builtins take precedence over the
-        // syscall/memory fallback even if only one member of the runtime is needed.
+        // remaining fallbacks even if one of the runtime symbols is needed.
         for sym in &mut object.symbols {
             if sym.bind == STB_GLOBAL && sym.shndx != SHN_UNDEF {
                 sym.bind = STB_WEAK;

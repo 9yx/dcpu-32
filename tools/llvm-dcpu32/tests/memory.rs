@@ -1,11 +1,12 @@
 #![no_std]
 #![no_main]
 
-use core::hint::black_box;
+use core::{ffi::c_int, hint::black_box};
 
 unsafe extern "C" {
     fn memcpy(dest: *mut u8, src: *const u8, count: usize) -> *mut u8;
     fn memmove(dest: *mut u8, src: *const u8, count: usize) -> *mut u8;
+    fn memset(dest: *mut u8, value: c_int, count: usize) -> *mut u8;
     fn __dcpu32_syscall(registers: *mut [u32; 6]);
     fn abort() -> !;
 }
@@ -65,10 +66,29 @@ fn check_move() {
     }
 }
 
+fn check_set() {
+    let set = black_box(memset as unsafe extern "C" fn(*mut u8, c_int, usize) -> *mut u8);
+    let invalid = usize::MAX as *mut u8;
+    assert!(unsafe { set(invalid, -1, 0) } == invalid);
+    for dst in 4..8 {
+        for count in 0..=65 {
+            let mut buffer = Aligned([SENTINEL; SIZE]);
+            let out = unsafe { buffer.0.as_mut_ptr().add(dst) };
+            let value = -0x1200 + count as c_int;
+            assert!(unsafe { set(out, value, count) } == out);
+            for (index, byte) in buffer.0.iter().copied().enumerate() {
+                let expected = if (dst..dst + count).contains(&index) { value as u8 } else { SENTINEL };
+                assert!(byte == expected);
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     check_copy();
     check_move();
+    check_set();
     unsafe {
         __dcpu32_syscall(&mut [1, 0, u32::from(b'M'), 0, 0, 0]);
         __dcpu32_syscall(&mut [0; 6]);

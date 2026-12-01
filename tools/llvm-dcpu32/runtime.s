@@ -135,10 +135,49 @@ memcpy:
 .Lcopy_done:
     RET
 
+.section .text.memset,"ax",@progbits
 .globl memset
 .type memset,@function
 memset:
+    BEQ C, ZERO, .Lset_done
     SET X, A
+    ADDI Z, ZERO, 16
+    BLTU C, Z, .Lset
+    ANDI B, B, 255
+    LI Y, 0x01010101
+    MUL B, B, Y
+    ANDI Y, X, 3
+    BEQ Y, ZERO, .Lset_block_check
+.Lset_align:
+    STB B, [X]
+    ADDI X, X, 1
+    ADDI C, C, -1
+    ANDI Y, X, 3
+    BNE Y, ZERO, .Lset_align
+.Lset_block_check:
+    ADDI Z, ZERO, 32
+    BLTU C, Z, .Lset_word_check
+.Lset_block:
+    STW B, [X]
+    STW B, [X+4]
+    STW B, [X+8]
+    STW B, [X+12]
+    STW B, [X+16]
+    STW B, [X+20]
+    STW B, [X+24]
+    STW B, [X+28]
+    ADDI X, X, 32
+    ADDI C, C, -32
+    BGEU C, Z, .Lset_block
+.Lset_word_check:
+    ADDI Z, ZERO, 4
+    BLTU C, Z, .Lset_tail
+.Lset_word:
+    STW B, [X]
+    ADDI X, X, 4
+    ADDI C, C, -4
+    BGEU C, Z, .Lset_word
+.Lset_tail:
     BEQ C, ZERO, .Lset_done
 .Lset:
     STB B, [X]
@@ -147,7 +186,9 @@ memset:
     BNE C, ZERO, .Lset
 .Lset_done:
     RET
+.size memset, .-memset
 
+.text
 .globl strlen
 .type strlen,@function
 strlen:
