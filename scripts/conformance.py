@@ -276,6 +276,7 @@ def suite():
               {"cause": 9, "badaddr": 0x401000, "epc": 0x400000, "kernel": 1},
               {"tag": 1, "pa": 0x5000, "value": 0xfeedface}, {"cause": 1, "epc": 0x40000c}))
     yield from user_protection_cases()
+    yield from user_jump_table_cases()
     for name, code, cause, bad in [
         ("reserved", ".word 0xb0000001", 2, 0xb0000001),
         ("readonly-csr-write", "CSRW CAUSE,A", 2, 0xb8000004),
@@ -315,6 +316,56 @@ def user_image(user, handler="HALT", pte=0x4013, tvec="handler", extra="", befor
         {user}
         {extra}
     """
+
+
+def user_jump_table_cases():
+    link = 0x13572468
+
+    def image(key, table_pte=0x4013, first=0x400080):
+        return user_image(f"""
+            LI L,{link}
+            LI A,{key}
+            ADDI A,A,2
+            ADDI C,ZERO,3
+            BGEU A,C,outside
+            ADD A,A,A
+            ADD A,A,A
+            ADD B,B,A
+            LDW X,[B]
+            JALR ZERO,X,0
+        outside:
+            ADDI R8,ZERO,99
+            SYS
+            .org 0x3080
+            ADDI R8,ZERO,10
+            SYS
+            .org 0x3090
+            ADDI R8,ZERO,30
+            SYS
+        """, pte=table_pte, extra=f".org 0x4000\n.word {first},0x400030,0x400090")
+
+    for key, name, target, result in [
+        (-2, "first", 0x400080, 10), (-1, "hole", 0x400030, 99), (0, "last", 0x400090, 30),
+    ]:
+        yield Case(f"user-jump-table-{name}", image(key),
+                   {"phase": 2, "cause": 1, "epc": target + 8, "L": link, "R8": result},
+                   witnesses=(
+                       {"pc": 0x40002c, "kernel": 0, "B": 0x401000 + 4 * (key + 2), "X": target},
+                       {"pc": target, "kernel": 0, "X": target, "L": link, "tag": 0},
+                   ))
+    # Each rejected key must reach the default without touching the unmapped table.
+    for key, name in [(-3, "below"), (1, "above"), (-(1 << 31), "min"), ((1 << 31) - 1, "max")]:
+        yield Case(f"user-jump-table-{name}", image(key, table_pte=0),
+                   {"phase": 2, "cause": 1, "epc": 0x400038, "L": link, "R8": 99, "X": 0},
+                   witnesses=({
+                       "pc": 0x400030, "kernel": 0, "A": (key + 2) & MASK, "B": 0x401000,
+                   },))
+    yield Case("user-jump-table-unaligned-target", image(-2, first=0x400081),
+               {"phase": 2, "cause": 4, "epc": 0x40002c, "badaddr": 0x400081, "L": link},
+               witnesses=({"pc": 0x40002c, "kernel": 0, "X": 0x400081},))
+    yield Case("user-jump-table-unmapped-target", image(-2, first=0x404000),
+               {"phase": 2, "cause": 7, "epc": 0x404000, "badaddr": 0x404000, "L": link},
+               witnesses=({"pc": 0x404000, "kernel": 0, "L": link, "tag": 0},))
 
 
 def user_protection_cases():

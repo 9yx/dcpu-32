@@ -6,3 +6,4 @@ import Dcpu.MmuProofs
 import Dcpu.Tlb
 import Dcpu.SharedFrames
 import Dcpu.Cas
+import Dcpu.JumpTable
