@@ -648,6 +648,51 @@ fn check_saved_ids() {
     unlink(b"identity-root").unwrap();
 }
 
+fn check_real_effective_ids() {
+    use dcpu32_user::{chown, ffi, getgroups, getresgid, getresuid, setgroups, setregid, setreuid, EACCES};
+
+    const KEEP: u32 = u32::MAX;
+    let path = b"identity-group";
+    close(open_mode(path, O_CREAT | O_EXCL | O_RDWR, 0o040).unwrap()).unwrap();
+    chown(path, KEEP, 50).unwrap();
+
+    let child = fork().unwrap();
+    if child == 0 {
+        setgroups(&[60]).unwrap();
+        assert_eq!(ffi::setregid(40, 50), 0);
+        assert_eq!(ffi::setreuid(1000, 1001), 0);
+        assert_eq!(setregid(50, 99), Err(EPERM));
+        assert_eq!(setreuid(1001, 0), Err(EPERM));
+        assert_eq!(getresgid(), Ok([40, 50, 50]));
+        assert_eq!(getresuid(), Ok([1000, 1001, 1001]));
+        close(open(path, O_RDONLY).unwrap()).unwrap();
+
+        assert_eq!(setregid(KEEP, 40), Ok(()));
+        assert_eq!(setreuid(KEEP, 1000), Ok(()));
+        assert_eq!(getresgid(), Ok([40, 40, 50]));
+        assert_eq!(getresuid(), Ok([1000, 1000, 1001]));
+        assert_eq!(open(path, O_RDONLY), Err(EACCES));
+        assert_eq!(setregid(KEEP, 50), Ok(()));
+        assert_eq!(setreuid(KEEP, 1001), Ok(()));
+        close(open(path, O_RDONLY).unwrap()).unwrap();
+
+        assert_eq!(setregid(40, 40), Ok(()));
+        assert_eq!(setreuid(1000, 1000), Ok(()));
+        assert_eq!(getresgid(), Ok([40; 3]));
+        assert_eq!(getresuid(), Ok([1000; 3]));
+        assert_eq!(setregid(KEEP, 50), Err(EPERM));
+        assert_eq!(setreuid(KEEP, 1001), Err(EPERM));
+        assert_eq!(open(path, O_RDONLY), Err(EACCES));
+        let mut groups = [0];
+        assert_eq!(getgroups(&mut groups), Ok(1));
+        assert_eq!(groups, [60]);
+        dcpu32_user::exit(0);
+    }
+
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    unlink(path).unwrap();
+}
+
 fn check_permissions(root: i32) {
     use dcpu32_user::{
         access, chmod, chown, faccessat, fchmod, fchmodat, fchown, fchownat, getegid, geteuid,
@@ -1043,6 +1088,7 @@ fn run() -> i32 {
     check_symlinks(dir);
     check_permissions(dir);
     check_saved_ids();
+    check_real_effective_ids();
     check_set_id_bits();
     check_positioned_io();
     check_directories();

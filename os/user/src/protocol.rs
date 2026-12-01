@@ -222,6 +222,8 @@ pub(crate) const GETRESUID: u32 = 139;
 pub(crate) const GETRESGID: u32 = 140;
 pub(crate) const SETRESUID: u32 = 141;
 pub(crate) const SETRESGID: u32 = 142;
+pub(crate) const SETREUID: u32 = 143;
+pub(crate) const SETREGID: u32 = 144;
 // Mode, initial value, number of already mapped inodes, inode list, then name.
 pub(crate) const SEM_OPEN_HEADER: usize = 12;
 pub(crate) const SEM_OPEN_BYTES: usize =

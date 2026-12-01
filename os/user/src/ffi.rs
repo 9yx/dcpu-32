@@ -974,6 +974,16 @@ pub extern "C" fn setresgid(real: u32, effective: u32, saved: u32) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn setreuid(real: u32, effective: u32) -> c_int {
+    status_result(crate::setreuid(real, effective))
+}
+
+#[no_mangle]
+pub extern "C" fn setregid(real: u32, effective: u32) -> c_int {
+    status_result(crate::setregid(real, effective))
+}
+
+#[no_mangle]
 pub extern "C" fn setuid(uid: u32) -> c_int {
     status_result(crate::setuid(uid))
 }

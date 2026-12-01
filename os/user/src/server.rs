@@ -294,7 +294,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     /// UID-only publication for older platform adapters.
     pub fn reply_user_ids(&self, caller: u32, request: Message, reply: Message) -> Option<[u32; 3]> {
-        if matches!(request[0] & 0xffff, SETGID | SETEGID | SETRESGID) {
+        if matches!(request[0] & 0xffff, SETGID | SETEGID | SETRESGID | SETREGID) {
             return None;
         }
         self.reply_credentials(caller, request, reply).map(|ids| ids.user)
@@ -303,7 +303,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     /// Snapshot to publish before a successful credential-changing call resumes.
     pub fn reply_credentials(&self, caller: u32, request: Message, reply: Message) -> Option<dcpu32_os_abi::process::CredentialIds> {
         let operation = request[0] & 0xffff;
-        if reply[0] != 0 || !matches!(operation, SETUID | SETEUID | SETGID | SETEGID | SETRESUID | SETRESGID | EXEC_ARGS | FEXECVE) {
+        if reply[0] != 0 || !matches!(operation,
+            SETUID | SETEUID | SETREUID | SETRESUID | SETGID | SETEGID | SETREGID | SETRESGID | EXEC_ARGS | FEXECVE
+        ) {
             return None;
         }
         let process = &self.processes[task_slot(caller)?];
@@ -906,6 +908,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             SETRESUID if header == SETRESUID => self.credentials.set_user_ids([fd, lo, hi]).map(|()| 0),
             SETRESGID if header == SETRESGID => self.credentials.set_group_ids([fd, lo, hi]).map(|()| 0),
+            SETREUID if header == SETREUID && hi == 0 => self.credentials.set_user_pair(fd, lo).map(|()| 0),
+            SETREGID if header == SETREGID && hi == 0 => self.credentials.set_group_pair(fd, lo).map(|()| 0),
             STARTUP_IDS_MATCH if [header, fd, lo, hi] == [STARTUP_IDS_MATCH, 0, 0, 0] => {
                 Ok(u32::from(self.credentials.startup_ids_match()))
             }

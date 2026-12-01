@@ -403,6 +403,18 @@ pub fn setresgid(real: u32, effective: u32, saved: u32) -> Result<(), u32> {
     call([SETRESGID, real, effective, saved]).map(|_| ())
 }
 
+/// Set the real and effective UID. Pass `u32::MAX` to preserve an ID.
+#[cfg(target_arch = "dcpu32")]
+pub fn setreuid(real: u32, effective: u32) -> Result<(), u32> {
+    call([SETREUID, real, effective, 0]).map(|_| ())
+}
+
+/// Set the real and effective GID. Pass `u32::MAX` to preserve an ID.
+#[cfg(target_arch = "dcpu32")]
+pub fn setregid(real: u32, effective: u32) -> Result<(), u32> {
+    call([SETREGID, real, effective, 0]).map(|_| ())
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn startup_ids_match() -> Result<bool, u32> {
     match call([STARTUP_IDS_MATCH, 0, 0, 0])? {

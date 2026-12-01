@@ -47,6 +47,19 @@ impl Identity {
         Ok(())
     }
 
+    fn set_pair(&mut self, real: u32, effective: u32, alternate_real: u32, privileged: bool) -> Result<(), u32> {
+        if !privileged && real != u32::MAX && real != self.real && real != alternate_real {
+            return Err(EPERM);
+        }
+        // An explicitly supplied real ID replaces the saved ID even if unchanged.
+        let saved = if real != u32::MAX || (effective != u32::MAX && effective != self.real) {
+            if effective == u32::MAX { self.effective } else { effective }
+        } else {
+            u32::MAX
+        };
+        self.set_all([real, effective, saved], privileged)
+    }
+
     fn set(&mut self, id: u32, effective_only: bool, privileged: bool) -> Result<(), u32> {
         if id == u32::MAX {
             return Err(EINVAL);
@@ -108,6 +121,16 @@ impl Credentials {
     pub(crate) fn set_group_ids(&mut self, ids: [u32; 3]) -> Result<(), u32> {
         let privileged = self.privileged();
         self.group.set_all(ids, privileged)
+    }
+
+    pub(crate) fn set_user_pair(&mut self, real: u32, effective: u32) -> Result<(), u32> {
+        let privileged = self.privileged();
+        self.user.set_pair(real, effective, self.user.effective, privileged)
+    }
+
+    pub(crate) fn set_group_pair(&mut self, real: u32, effective: u32) -> Result<(), u32> {
+        let privileged = self.privileged();
+        self.group.set_pair(real, effective, self.group.saved, privileged)
     }
 
     pub(crate) fn after_exec(&mut self, file: FileAccess) {

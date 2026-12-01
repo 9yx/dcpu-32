@@ -217,6 +217,8 @@ int getresuid(uid_t *real, uid_t *effective, uid_t *saved);
 int getresgid(gid_t *real, gid_t *effective, gid_t *saved);
 int setresuid(uid_t real, uid_t effective, uid_t saved);
 int setresgid(gid_t real, gid_t effective, gid_t saved);
+int setreuid(uid_t real, uid_t effective);
+int setregid(gid_t real, gid_t effective);
 int setgid(gid_t gid);
 int setegid(gid_t gid);
 int access(const char *path, int mode);

@@ -149,7 +149,7 @@ pub use client::realpath_allow_missing;
 #[cfg(target_arch = "dcpu32")]
 pub use client::remove;
 #[cfg(target_arch = "dcpu32")]
-pub use client::{getresgid, getresuid, setresgid, setresuid};
+pub use client::{getresgid, getresuid, setregid, setresgid, setresuid, setreuid};
 #[cfg(target_arch = "dcpu32")]
 pub use client::{
     access, chdir, chmod, chown, close, ctermid, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
