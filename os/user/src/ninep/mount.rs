@@ -1,6 +1,7 @@
 //! 9P adapter for the POSIX boot filesystem ports.
 
 use super::{
+    client::DirectoryProgress,
     devices::DeviceNode,
     wire::EPROTO,
     tmp_mount::TmpMount, Client, Fid, Opened, Qid, TerminalConnection, Walk,
@@ -827,6 +828,7 @@ impl ArchiveMount<'_> {
         hide: &[&[u8]],
     ) -> Result<(usize, u64, bool), u32> {
         let mut written = 0;
+        let mut progress = DirectoryProgress::new(cursor);
         while output.len() - written >= DIRENT_BYTES {
             let slots = (output.len() - written) / DIRENT_BYTES;
             let limit = slots.saturating_mul(super::DirectoryEntry::HEADER_BYTES + NAME_MAX);
@@ -839,7 +841,8 @@ impl ArchiveMount<'_> {
             while let Some(record) = page.next_entry()? {
                 seen = true;
                 let name = record.name;
-                if record.next == cursor
+                if record.next == 0
+                    || record.next == cursor
                     || name.is_empty()
                     || name.len() > NAME_MAX
                     || name.contains(&b'/')
@@ -865,6 +868,7 @@ impl ArchiveMount<'_> {
             if !seen {
                 return Ok((written, cursor, true));
             }
+            progress.advance(cursor)?;
         }
         Ok((written, cursor, false))
     }

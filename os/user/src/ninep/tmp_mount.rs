@@ -1,5 +1,5 @@
 //! Mount the mutable export through the POSIX inode-storage port.
-use super::{wire::EPROTO, ArchiveMount, Fid, Opened, Qid, SetAttributes};
+use super::{client::DirectoryProgress, wire::EPROTO, ArchiveMount, Fid, Opened, Qid, SetAttributes};
 use crate::{
     credentials::FileAccess,
     dirent::DIRENT_BYTES,
@@ -209,10 +209,7 @@ impl ArchiveMount<'_> {
 
     pub(super) fn child_name(&mut self, parent: Opened, child: Qid, output: &mut [u8]) -> Result<usize, u32> {
         let mut cursor = 0;
-        // Check for a cycle at page boundaries without storing every cookie.
-        let mut checkpoint = cursor;
-        let mut interval = 1u64;
-        let mut remaining = interval;
+        let mut progress = DirectoryProgress::new(cursor);
         loop {
             let mut page = self.client.read_directory(parent, cursor, usize::MAX)?;
             let mut empty = true;
@@ -233,15 +230,7 @@ impl ArchiveMount<'_> {
             if empty {
                 return Err(ENOENT);
             }
-            if cursor == checkpoint {
-                return Err(EPROTO);
-            }
-            remaining -= 1;
-            if remaining == 0 {
-                checkpoint = cursor;
-                interval = interval.saturating_mul(2);
-                remaining = interval;
-            }
+            progress.advance(cursor)?;
         }
     }
 }
@@ -962,6 +951,17 @@ mod tests {
         mount.tmp.as_mut().unwrap().forget_namespace();
         LOOP_REQUESTS.set(Some(0));
         assert_eq!(mount.directory_path(dir, b"tmp", &mut path), Err(EPROTO));
+
+        let anchor = mount.fids(TmpNode::ROOT).unwrap().anchor;
+        let file = mount.open_clone(anchor, true).unwrap();
+        let hidden = [b".".as_slice(), b"..".as_slice()];
+        let mut output = [0; 2 * DIRENT_BYTES];
+        LOOP_REQUESTS.set(Some(0));
+        assert_eq!(mount.list_open(file, 0, &mut output, &hidden), Err(EPROTO));
+        LOOP_REQUESTS.set(None);
+        let (bytes, _, end) = mount.list_open(file, 0, &mut output, &hidden).unwrap();
+        assert_eq!((bytes, end), (DIRENT_BYTES, true));
+        assert!(output[16..].starts_with(b"child\0"));
     }
 
     #[test]

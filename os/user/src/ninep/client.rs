@@ -119,6 +119,32 @@ impl<'a> DirectoryBatch<'a> {
     }
 }
 
+/// Detect repeated page boundaries without treating continuation cookies as offsets.
+pub(super) struct DirectoryProgress {
+    checkpoint: u64,
+    interval: u64,
+    remaining: u64,
+}
+
+impl DirectoryProgress {
+    pub(super) fn new(cursor: u64) -> Self {
+        Self { checkpoint: cursor, interval: 1, remaining: 1 }
+    }
+
+    pub(super) fn advance(&mut self, next: u64) -> Result<(), u32> {
+        if next == self.checkpoint {
+            return Err(EPROTO);
+        }
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            self.checkpoint = next;
+            self.interval = self.interval.saturating_mul(2);
+            self.remaining = self.interval;
+        }
+        Ok(())
+    }
+}
+
 /// The transport replaces the specified request prefix with a reply. A
 /// completed exchange, including an error, must leave no request in flight.
 pub struct Client<'a, F> {
