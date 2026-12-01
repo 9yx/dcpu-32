@@ -28,6 +28,7 @@ impl Terminal {
                 Set::Ascii => b'B',
                 Set::British | Set::Latin1 => b'A',
                 Set::Graphics => b'0',
+                Set::DecTechnical => b'>',
                 Set::DecSupplemental => {
                     designations.push('%');
                     b'5'

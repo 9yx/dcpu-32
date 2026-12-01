@@ -75,6 +75,9 @@ fn printable(ch: char) -> char {
         | '\u{2030}'..='\u{205e}'
         | '\u{20a0}'..='\u{20bf}'
         | '\u{2190}'..='\u{22ff}'
+        | '⌠' | '⌡'
+        | '\u{23a1}'..='\u{23ad}'
+        | '⎷'
         | '\u{23ba}'..='\u{23bd}'
         | '\u{2400}'..='\u{2426}'
         | '\u{2500}'..='\u{25ff}'
@@ -497,6 +500,15 @@ mod tests {
                 (false, vec![])
             );
         }
+    }
+
+    #[test]
+    fn technical_bracket_and_integral_parts_reach_host_output() {
+        let mut term = Terminal::default();
+        term.feed(b"\x1b)>\x0e!$'(B");
+        let mut out = Vec::new();
+        View::default().render(&term, (5, 1), true, &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("⎷⌠⎡⎣∞"));
     }
 
     #[test]

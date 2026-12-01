@@ -24,6 +24,7 @@ enum Set {
     British,
     Graphics,
     DecSupplemental,
+    DecTechnical,
     DecNational(&'static str, &'static [char; 96], &'static [u8; 94]),
     Preferred(bool),
     Latin1,
@@ -41,6 +42,7 @@ impl Set {
             (false, b"B") => Self::Ascii,
             (false, b"A") => Self::British,
             (false, b"0") => Self::Graphics,
+            (false, b">") => Self::DecTechnical,
             (false, b"%5") => Self::DecSupplemental,
             (false, b"&4") => Self::DecNational("&4", DEC_CYRILLIC, DEC_CYRILLIC_MEMORY),
             (false, b"\"?") => Self::DecNational("\"?", DEC_GREEK, DEC_GREEK_MEMORY),
@@ -104,6 +106,7 @@ impl Charsets {
         let ch = match (set, c) {
             (Set::Latin1 | Set::Preferred(_), _) => Some(char::from(c | 128)),
             (Set::Supplemental(_, table) | Set::DecNational(_, table, _), 32..=127) => Some(table[usize::from(c - 32)]),
+            (Set::DecTechnical, 0x20..=0x7e) => Some(DEC_TECHNICAL[usize::from(c - 0x20)]),
             (Set::DecSupplemental, 0x20) => Some(' '),
             (Set::DecSupplemental, _) => Some(match c {
                 0x28 => '¤',
@@ -1097,6 +1100,15 @@ mod tests {
         t.feed(b"\x1b[?69h\x1b[3;10s\x1b[2;10r\x1b[?6h\x1b[2;3HZ");
         assert_eq!(t.screen.cell(2, 4).unwrap().ch, 'Z');
         assert_eq!(t.feed(b"\x1bP$qs\x1b\\"), b"\x1bP0$r3;10s\x1b\\");
+    }
+
+    #[test]
+    fn technical_set_designation_shifts_and_reports() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b)>\x0e?B\x0fB\x1b*>\x1bNB");
+        assert_eq!(text(&t, 0, 4), "∫∞B∞");
+        assert_eq!(t.feed(b"\x1b[1;1;1;1;1;2*y"), b"\x1bP1!~FE29\x1b\\");
+        assert!(t.feed(b"\x1b[1$w").ends_with(b"B>>A\x1b\\"));
     }
 
     #[test]

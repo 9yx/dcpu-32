@@ -44,7 +44,7 @@ pub(super) fn memory_code(set: Set, wire: u8) -> u8 {
     }
     let offset = usize::from(c - 0x20);
     match (set, c) {
-        (Set::British | Set::Graphics | Set::DecSupplemental | Set::DecNational(..), 0x20) => {
+        (Set::British | Set::Graphics | Set::DecSupplemental | Set::DecTechnical | Set::DecNational(..), 0x20) => {
             if wire == 0x20 { b' ' } else { 0x1b }
         }
         (Set::British, b'#') => 0xa3,
@@ -58,6 +58,7 @@ pub(super) fn memory_code(set: Set, wire: u8) -> u8 {
             0x7d => 0xff,
             _ => c | 0x80,
         },
+        (Set::DecTechnical, 0x21..=0x7e) => crate::supplemental::DEC_TECHNICAL_MEMORY[offset - 1],
         (Set::DecNational(_, _, memory), 0x21..=0x7e) => memory[offset - 1],
         (Set::Supplemental(b'B', _), _) => LATIN2[offset],
         (Set::Supplemental(b'F', _), _) => GREEK[offset],
