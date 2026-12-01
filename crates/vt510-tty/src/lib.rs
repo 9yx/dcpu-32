@@ -10,6 +10,8 @@ use crossterm::{
     },
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
+#[cfg(unix)]
+use crossterm::event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use dcpu32_vt510::{CursorStyle, Display, Key, LineSize, Terminal};
 use std::{
     io::{self, IsTerminal, Stdout, Write},
@@ -223,13 +225,28 @@ fn keyboard(term: &Terminal, event: KeyEvent) -> (bool, Vec<u8>) {
     let shift = m.contains(KeyModifiers::SHIFT) || event.code == KeyCode::BackTab;
     let control = m.contains(KeyModifiers::CONTROL);
     let alt = m.contains(KeyModifiers::ALT);
+    let keypad = event.state.contains(KeyEventState::KEYPAD);
     // On Unix crossterm decodes the legacy byte 0x1d as Ctrl+5.
-    if control && !alt && matches!(event.code, KeyCode::Char(']' | '5')) {
+    if control && !alt && !keypad && matches!(event.code, KeyCode::Char(']' | '5')) {
         return (false, vec![]);
     }
-    let keypad = event.state.contains(KeyEventState::KEYPAD);
     let key = match event.code {
-        KeyCode::Char(c) if keypad && matches!(c, '0'..='9' | '+' | ',' | '-' | '.') => {
+        KeyCode::NumLock => Key::Pf(1),
+        KeyCode::Char('/') if keypad => Key::Pf(2),
+        KeyCode::Char('*') if keypad => Key::Pf(3),
+        KeyCode::Char('-') if keypad => Key::Pf(4),
+        KeyCode::Insert if keypad => Key::Keypad('0'),
+        KeyCode::End if keypad => Key::Keypad('1'),
+        KeyCode::Down if keypad => Key::Keypad('2'),
+        KeyCode::PageDown if keypad => Key::Keypad('3'),
+        KeyCode::Left if keypad => Key::Keypad('4'),
+        KeyCode::KeypadBegin => Key::Keypad('5'),
+        KeyCode::Right if keypad => Key::Keypad('6'),
+        KeyCode::Home if keypad => Key::Keypad('7'),
+        KeyCode::Up if keypad => Key::Keypad('8'),
+        KeyCode::PageUp if keypad => Key::Keypad('9'),
+        KeyCode::Delete if keypad => Key::Keypad('.'),
+        KeyCode::Char(c) if keypad && matches!(c, '0'..='9' | '+' | ',' | '.') => {
             Key::Keypad(c)
         }
         KeyCode::Char(c) => Key::Character(c),
@@ -263,6 +280,8 @@ pub struct Tty {
     out: Stdout,
     size: (u16, u16),
     raw_owned: bool,
+    #[cfg(unix)]
+    keyboard_pushed: bool,
     epoch: Instant,
     view: View,
     _thread: PhantomData<Rc<()>>,
@@ -283,11 +302,19 @@ impl Tty {
             out,
             size,
             raw_owned,
+            #[cfg(unix)]
+            keyboard_pushed: false,
             epoch: Instant::now(),
             view: View::default(),
             _thread: PhantomData,
         };
         execute!(tty.out, EnterAlternateScreen, Hide).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            execute!(tty.out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))
+                .map_err(|e| e.to_string())?;
+            tty.keyboard_pushed = true;
+        }
         Ok(tty)
     }
 
@@ -326,6 +353,10 @@ impl Tty {
 
 impl Drop for Tty {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.keyboard_pushed {
+            let _ = execute!(self.out, PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(
             self.out,
             SetAttribute(Attribute::Reset),
@@ -343,6 +374,28 @@ impl Drop for Tty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_keypad_keeps_its_position_in_application_mode() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b=");
+        for (code, expected) in [
+            (KeyCode::Char('/'), &b"\x1bOQ"[..]),
+            (KeyCode::Char('*'), b"\x1bOR"),
+            (KeyCode::Char('-'), b"\x1bOS"),
+            (KeyCode::Left, b"\x1bOt"),
+            (KeyCode::KeypadBegin, b"\x1bOu"),
+            (KeyCode::Delete, b"\x1bOn"),
+        ] {
+            let mut event = KeyEvent::new(code, KeyModifiers::NONE);
+            event.state = KeyEventState::KEYPAD;
+            assert_eq!(keyboard(&t, event), (true, expected.to_vec()));
+        }
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(keyboard(&t, plain(KeyCode::NumLock)).1, b"\x1bOP");
+        assert_eq!(keyboard(&t, plain(KeyCode::Char('/'))).1, b"/");
+        assert_eq!(keyboard(&t, plain(KeyCode::Left)).1, b"\x1b[D");
+    }
 
     #[test]
     fn backtab_uses_the_guest_control_encoding() {
