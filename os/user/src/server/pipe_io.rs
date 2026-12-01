@@ -1,11 +1,11 @@
 //! Assemble pipe and socket I/O and retain requests while a stream is blocked.
 use super::read_reply;
 use crate::{
-    descriptors::{Descriptors, OpenFile, OpenFiles},
-    pipe::{End, Pipes, PIPE_BUF},
+    descriptors::{Descriptors, OpenFile, OpenFiles, RightSet},
+    pipe::{End, PIPE_BUF},
     protocol::*,
-    socket::{stream_flags, MSG_NOSIGNAL, MSG_PEEK},
-    EAGAIN, EBADF, EINVAL, ENOTCONN, ENOTSOCK, EOPNOTSUPP, EPIPE,
+    socket::{stream_flags, MSG_CTRUNC, MSG_NOSIGNAL, MSG_PEEK, SCM_MAX_FD},
+    EAGAIN, EBADF, EINVAL, ENOBUFS, ENOTCONN, ENOTSOCK, EOPNOTSUPP, EPIPE, FD_CLOEXEC, FD_CLOFORK,
 };
 use dcpu32_os_abi::IO_BUFFER_MAX;
 
@@ -14,11 +14,20 @@ const ENOSYS: u32 = 38;
 #[derive(Clone, Copy)]
 pub(super) enum PipeIo {
     Read { index: usize, count: usize, wait: bool, nonblocking: bool },
-    ReadBuffer { index: usize, count: usize, peek: bool, vector: bool, nonblocking: bool },
+    ReadBuffer {
+        index: usize, count: usize, peek: bool, vector: bool, nonblocking: bool,
+        control: Option<ReceiveControl>,
+    },
     Write {
         index: usize, count: usize, large: bool, stream: bool, no_signal: bool,
         remaining: usize, nonblocking: bool,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReceiveControl {
+    capacity: usize,
+    fd_flags: u8,
 }
 
 struct PipeWrite {
@@ -64,26 +73,28 @@ pub(super) enum PipeRequest {
 
 pub(super) struct PipeState {
     write: PipeWrite,
+    rights: Option<RightSet>,
     pending: Option<PipeIo>,
 }
 
 impl PipeState {
     pub(super) const fn new() -> Self {
-        Self { write: PipeWrite::new(), pending: None }
+        Self { write: PipeWrite::new(), rights: None, pending: None }
     }
 
     pub(super) fn reset(&mut self) {
         self.write.begin(0, 0, false);
+        self.rights = None;
         self.pending = None;
     }
 
     pub(super) fn submit(
-        &mut self, pipes: &mut Pipes, io: PipeIo, scratch: &mut [u8],
+        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, io: PipeIo, scratch: &mut [u8],
         copy: impl FnOnce(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         // The kernel keeps this process asleep until the server sends a reply.
         // Its pending write therefore retains exclusive use of this buffer.
-        let reply = self.try_pipe(pipes, io, scratch, copy);
+        let reply = self.try_pipe(descriptors, files, io, scratch, copy);
         if reply.is_none() {
             self.pending = Some(io);
         }
@@ -95,54 +106,97 @@ impl PipeState {
     }
 
     pub(super) fn resume(
-        &mut self, pipes: &mut Pipes, scratch: &mut [u8],
+        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, scratch: &mut [u8],
         copy: impl FnOnce(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
-        let reply = self.try_pipe(pipes, self.pending?, scratch, copy)?;
+        let reply = self.try_pipe(descriptors, files, self.pending?, scratch, copy)?;
         self.pending = None;
         Some(reply)
     }
 
     fn try_pipe(
-        &mut self, pipes: &mut Pipes, io: PipeIo, scratch: &mut [u8],
+        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, io: PipeIo, scratch: &mut [u8],
         copy: impl FnOnce(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         match io {
             PipeIo::Read { index, count, wait, nonblocking } => {
                 let mut bytes = [0; INLINE];
-                let result = pipes.get(index).read(&mut bytes[..count], wait, nonblocking)?;
+                let count = files.pending_rights(index, count).map_or(count, |(limit, _)| limit);
+                let result = files.pipes.get(index).read(&mut bytes[..count], wait, nonblocking)?;
                 Some(match result {
-                    Ok(n) => read_reply(n as u32 | READ_PIPE, bytes),
+                    Ok(n) => {
+                        files.consume_rights(index, n);
+                        read_reply(n as u32 | READ_PIPE, bytes)
+                    }
                     Err(errno) => [errno, 0, 0, 0],
                 })
             }
-            PipeIo::ReadBuffer { index, count, peek, vector, nonblocking } => {
-                let Some(buffer) = scratch.get_mut(..count) else {
+            PipeIo::ReadBuffer { index, count, peek, vector, nonblocking, control } => {
+                let prefix = control.map_or(0, |control| control.capacity * 4);
+                let control_only = count == 0 && prefix != 0;
+                let packet = files.pending_rights(index, count.max(usize::from(control_only)));
+                let count = packet.as_ref().map_or(count, |(limit, _)| count.min(*limit));
+                let Some(buffer) = scratch.get_mut(..prefix + count) else {
                     return Some([ENOSYS, 0, 0, 0]);
                 };
-                let pipe = pipes.get(index);
-                let n = match pipe.peek(buffer, true, nonblocking)? {
+                let mut first_byte = [0];
+                let output = if control_only { &mut first_byte[..] } else { &mut buffer[prefix..] };
+                let available = match files.pipes.get(index).peek(output, true, nonblocking)? {
                     Ok(n) => n,
                     Err(errno) => return Some([errno, 0, 0, 0]),
                 };
-                if n != 0 {
-                    match copy(&buffer[..n]) {
-                        Ok(()) if !peek => pipe.consume(n),
-                        Ok(()) => (),
-                        Err(EAGAIN) => return None,
-                        Err(errno) => return Some([errno, 0, 0, 0]),
+                let n = if control_only { 0 } else { available };
+                let result = n as u32 | if vector { 0 } else { READ_PIPE };
+                if available == 0 || (control_only && packet.is_none()) {
+                    return Some([0, result, 0, 0]);
+                }
+                buffer[..prefix].fill(0);
+                let copied = match packet {
+                    Some((_, rights)) if prefix != 0 => {
+                        let mut slots = [0; SCM_MAX_FD];
+                        let placed = descriptors.receive_slots(&mut slots[..(prefix / 4).min(rights.len())]);
+                        let slots = &slots[..placed];
+                        for (bytes, fd) in buffer[..prefix].chunks_exact_mut(4).zip(slots) {
+                            bytes.copy_from_slice(&fd.to_le_bytes());
+                        }
+                        copy(&buffer[..prefix + n]).map(|()| {
+                            descriptors.install_rights(files, rights, slots, control.unwrap().fd_flags);
+                            (placed, rights.len())
+                        })
+                    }
+                    _ => copy(&buffer[..prefix + n]).map(|()| (0, packet.map_or(0, |(_, rights)| rights.len()))),
+                };
+                let (placed, offered) = match copied {
+                    Ok(counts) => counts,
+                    Err(EAGAIN) => return None,
+                    Err(errno) => return Some([errno, 0, 0, 0]),
+                };
+                if !peek {
+                    if control_only {
+                        files.consume_head_rights(index);
+                    } else {
+                        files.pipes.get(index).consume(n);
+                        files.consume_rights(index, n);
                     }
                 }
-                Some([0, n as u32 | if vector { 0 } else { READ_PIPE }, 0, 0])
+                let status = if placed < offered { MSG_CTRUNC as u32 } else { 0 };
+                Some([0, result, placed as u32, status])
             }
             PipeIo::Write { index, count, large, stream, no_signal, remaining, nonblocking } => {
-                let pipe = pipes.get(index);
-                let result = pipe.write(&self.write.bytes[..count], large, stream, nonblocking)?;
+                let prefix = self.rights.as_ref().map_or(0, |rights| rights.len() * 4);
+                if prefix != 0 && count != 0 && !files.pipes.get(index).write_disconnected() && files.rights_full() {
+                    return Some([ENOBUFS, 0, 0, 0]);
+                }
+                let pipe = files.pipes.get(index);
+                let first = pipe.queued_bytes();
+                let result = pipe.write(&self.write.bytes[prefix..prefix + count], large, stream, nonblocking)?;
                 Some(match result {
-                    Ok(n) => [
-                        0, n as u32,
-                        if n < remaining { WRITE_VECTOR_MORE } else { 0 }, 0,
-                    ],
+                    Ok(n) => {
+                        if let Some(rights) = self.rights.filter(|_| n != 0) {
+                            files.queue_rights(index, first, n, rights);
+                        }
+                        [0, n as u32, if n < remaining { WRITE_VECTOR_MORE } else { 0 }, 0]
+                    }
                     Err(EPIPE) if no_signal || (stream && pipe.local_write_shutdown()) => {
                         [EPIPE, 0, NO_SIGPIPE, 0]
                     }
@@ -166,6 +220,7 @@ impl PipeState {
         let socket_flags = ((header & !SOCKET_VECTOR) >> 16) as i32;
         if op != PIPE_WRITE_CHUNK {
             self.write.begin(0, 0, false);
+            self.rights = None;
         }
         let file = descriptors.get(fd);
         let stream = matches!(file, Ok(OpenFile::Socket(_)));
@@ -206,7 +261,7 @@ impl PipeState {
                 let nonblocking = files.is_nonblocking(file);
                 if direction == End::Read {
                     return PipeRequest::Io(PipeIo::ReadBuffer {
-                        index, count, peek: false, vector: true, nonblocking,
+                        index, count, peek: false, vector: true, nonblocking, control: None,
                     });
                 }
                 if let Err(errno) = copy_input(&mut self.write.bytes[..count]) {
@@ -223,9 +278,17 @@ impl PipeState {
                 let Some((input, _)) = queues else {
                     return if op == SOCKET_RECV { not_socket(file) } else { PipeRequest::Other };
                 };
-                if socket_flags & !MSG_PEEK != 0 {
+                let allowed = MSG_PEEK | if socket_vector {
+                    SOCKET_RIGHTS_MASK | SOCKET_RIGHTS_CLOEXEC | SOCKET_RIGHTS_CLOFORK
+                } else { 0 };
+                if socket_flags & !allowed != 0 {
                     return PipeRequest::Reply([EOPNOTSUPP, 0, 0, 0]);
                 }
+                let capacity = ((socket_flags & SOCKET_RIGHTS_MASK) >> SOCKET_RIGHTS_SHIFT) as usize;
+                if capacity > SCM_MAX_FD || (hi as usize) < capacity * 4 {
+                    return PipeRequest::Reply([EINVAL, 0, 0, 0]);
+                }
+                let count = (hi as usize).min(IO_BUFFER_MAX) - capacity * 4;
                 if hi == 0 && op == SOCKET_RECV {
                     return PipeRequest::Reply([0; 4]);
                 }
@@ -233,16 +296,20 @@ impl PipeState {
                     return PipeRequest::Reply([EINVAL, 0, 0, 0]);
                 }
                 let peek = socket_flags & MSG_PEEK != 0;
+                let fd_flags = u32::from(socket_flags & SOCKET_RIGHTS_CLOEXEC != 0) * FD_CLOEXEC
+                    | u32::from(socket_flags & SOCKET_RIGHTS_CLOFORK != 0) * FD_CLOFORK;
                 return PipeRequest::Io(PipeIo::ReadBuffer {
-                    index: input, count: (hi as usize).min(IO_BUFFER_MAX), peek, vector: socket_vector,
+                    index: input, count, peek, vector: socket_vector,
                     nonblocking: nonblocking(files),
+                    control: socket_vector.then_some(ReceiveControl { capacity, fd_flags: fd_flags as u8 }),
                 });
             }
             WRITE_FILE_BUFFER | SOCKET_SEND if header == WRITE_FILE_BUFFER || op == SOCKET_SEND => {
                 let Some((_, output)) = queues else {
                     return if op == SOCKET_SEND { not_socket(file) } else { PipeRequest::Other };
                 };
-                if socket_flags & !MSG_NOSIGNAL != 0 {
+                let allowed = MSG_NOSIGNAL | if socket_vector { SOCKET_RIGHTS_MASK } else { 0 };
+                if socket_flags & !allowed != 0 {
                     return PipeRequest::Reply([EOPNOTSUPP, 0, 0, 0]);
                 }
                 let size = hi as usize;
@@ -250,14 +317,25 @@ impl PipeState {
                     return PipeRequest::Reply([EINVAL, 0, 0, 0]);
                 }
                 let size = size.min(IO_BUFFER_MAX);
+                let count = ((socket_flags & SOCKET_RIGHTS_MASK) >> SOCKET_RIGHTS_SHIFT) as usize;
+                let prefix = count * 4;
+                if count > SCM_MAX_FD || size < prefix {
+                    return PipeRequest::Reply([EINVAL, 0, 0, 0]);
+                }
                 if size != 0 {
                     if let Err(errno) = copy_input(&mut self.write.bytes[..size]) {
                         return PipeRequest::Reply([errno, 0, 0, 0]);
                     }
                 }
+                if prefix != 0 {
+                    self.rights = match descriptors.resolve_rights(&self.write.bytes[..prefix]) {
+                        Ok(rights) => Some(rights),
+                        Err(errno) => return PipeRequest::Reply([errno, 0, 0, 0]),
+                    };
+                }
                 let no_signal = socket_flags & MSG_NOSIGNAL != 0;
                 return PipeRequest::Io(PipeIo::Write {
-                    index: output, count: size, large: false, stream, no_signal, remaining: 0,
+                    index: output, count: size - prefix, large: false, stream, no_signal, remaining: 0,
                     nonblocking: nonblocking(files),
                 });
             }
@@ -327,22 +405,23 @@ mod tests {
     #[test]
     fn socket_buffer_read_keeps_bytes_when_output_copy_fails() {
         const EFAULT: u32 = 14;
-        let mut pipes = Pipes::new();
-        let index = pipes.create(false).unwrap();
+        let mut descriptors = Descriptors::new();
+        let mut files = OpenFiles::new();
+        let index = files.pipes.create(false).unwrap();
         let mut state = PipeState::new();
         let mut scratch = [0; 32];
         let message = b"socket queue";
-        let io = PipeIo::ReadBuffer { index, count: scratch.len(), peek: false, vector: false, nonblocking: false };
+        let io = PipeIo::ReadBuffer { index, count: scratch.len(), peek: false, vector: false, nonblocking: false, control: None };
 
-        assert_eq!(state.submit(&mut pipes, io, &mut scratch, |_| unreachable!()), None);
-        assert_eq!(pipes.get(index).write(message, false, true, false), Some(Ok(message.len())));
-        assert_eq!(state.resume(&mut pipes, &mut scratch, |_| Err(EAGAIN)), None);
-        assert_eq!(state.resume(&mut pipes, &mut scratch, |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
-        assert_eq!(state.submit(&mut pipes, io, &mut scratch, |data| {
+        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| unreachable!()), None);
+        assert_eq!(files.pipes.get(index).write(message, false, true, false), Some(Ok(message.len())));
+        assert_eq!(state.resume(&mut descriptors, &mut files, &mut scratch, |_| Err(EAGAIN)), None);
+        assert_eq!(state.resume(&mut descriptors, &mut files, &mut scratch, |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
+        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |data| {
             assert_eq!(data, message);
             Ok(())
         }), Some([0, READ_PIPE | message.len() as u32, 0, 0]));
-        assert_eq!(state.submit(&mut pipes, io, &mut scratch, |_| unreachable!()), None);
+        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| unreachable!()), None);
     }
 
     #[test]
@@ -358,14 +437,14 @@ mod tests {
             data.fill(b'x');
             Ok(())
         }) else { panic!("expected vector write") };
-        assert_eq!(state.submit(&mut files.pipes, io, &mut scratch, |_| unreachable!()),
+        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| unreachable!()),
             Some([0, IO_BUFFER_MAX as u32, 0, 0]));
 
         for peek in [0, MSG_PEEK, 0] {
             let request = [SOCKET_RECV | SOCKET_VECTOR | ((peek as u32) << 16), receiver, 0, 2];
             let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
                 else { panic!("expected vector read") };
-            assert_eq!(state.submit(&mut files.pipes, io, &mut scratch, |data| {
+            assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |data| {
                 assert_eq!(data, b"xx");
                 Ok(())
             }), Some([0, 2, 0, 0]));
@@ -373,9 +452,43 @@ mod tests {
         let request = [SOCKET_RECV | SOCKET_VECTOR, receiver, 0, IO_BUFFER_MAX as u32];
         let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
             else { panic!("expected remaining vector data") };
-        assert_eq!(state.submit(&mut files.pipes, io, &mut scratch, |data| {
+        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |data| {
             assert_eq!(data.len(), IO_BUFFER_MAX - 4);
             Ok(())
         }), Some([0, (IO_BUFFER_MAX - 4) as u32, 0, 0]));
+    }
+
+    #[test]
+    fn a_failed_control_copy_changes_neither_the_descriptor_table_nor_the_stream() {
+        const EFAULT: u32 = 14;
+        let mut descriptors = Descriptors::new();
+        let mut files = OpenFiles::new();
+        let (sender, receiver) = descriptors.socket_pair(0, &mut files).unwrap();
+        let (reader, writer) = descriptors.pipe(0, &mut files).unwrap();
+        let mut state = PipeState::new();
+        let mut scratch = [0; 32];
+        let flags = SOCKET_VECTOR | (1 << (16 + SOCKET_RIGHTS_SHIFT));
+        let PipeRequest::Io(io) = state.prepare([SOCKET_SEND | flags, sender, 0, 5], &mut descriptors, &mut files, |data| {
+            data[..4].copy_from_slice(&writer.to_le_bytes());
+            data[4] = b'x';
+            Ok(())
+        }) else { panic!("expected a sendmsg operation") };
+        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| unreachable!()), Some([0, 1, 0, 0]));
+        descriptors.close(writer, &mut files).unwrap();
+
+        let request = [SOCKET_RECV | flags, receiver, 0, 8];
+        let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
+            else { panic!("expected a recvmsg operation") };
+        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
+        assert!(matches!(descriptors.get(writer), Err(EBADF)));
+        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |data| {
+            assert_eq!(data[..4], writer.to_le_bytes());
+            assert_eq!(&data[4..], b"x");
+            Ok(())
+        }), Some([0, 1, 1, 0]));
+        let index = files.queue(descriptors.get(reader).unwrap(), End::Read).unwrap();
+        assert_eq!(files.pipes.get(index).read(&mut [0], true, true), Some(Err(EAGAIN)));
+        descriptors.close(writer, &mut files).unwrap();
+        assert_eq!(files.pipes.get(index).read(&mut [0], true, true), Some(Ok(0)));
     }
 }

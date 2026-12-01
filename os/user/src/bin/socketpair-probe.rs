@@ -24,6 +24,8 @@ use dcpu32_user::{
 
 #[path = "probes/unix_socket.rs"]
 mod unix_socket;
+#[path = "probes/socket_rights.rs"]
+mod socket_rights;
 
 dcpu32_user::entry!(run);
 static BROKEN_PIPE: AtomicBool = AtomicBool::new(false);
@@ -241,7 +243,7 @@ fn vector_messages() {
         msg_flags: -1,
     };
     assert_eq!(unsafe { ffi::sendmsg(b, &header, 0) }, -1);
-    assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, EOPNOTSUPP as i32);
+    assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, dcpu32_user::EINVAL as i32);
     assert_eq!(unsafe { ffi::recvmsg(b, &mut header, 0) }, 6);
     assert_eq!(header.msg_flags, 0);
     assert_eq!(header.msg_namelen, 4);
@@ -315,6 +317,7 @@ fn run() -> i32 {
     waitall_across_wakeups();
     vector_messages();
     vector_waitall_carries_a_partial_iovec_into_the_next_grant();
+    socket_rights::check();
 
     let (a, b) = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOFORK, 0).unwrap();
     let child = fork().unwrap();

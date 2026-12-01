@@ -424,10 +424,29 @@ int check_socket_options(int fd) {
 _Static_assert(sizeof(struct msghdr) == 28 &&
                __builtin_offsetof(struct msghdr, msg_iov) == 8 &&
                __builtin_offsetof(struct msghdr, msg_flags) == 24, "msghdr ABI");
+_Static_assert(sizeof(struct cmsghdr) == 12 && CMSG_LEN(sizeof(int)) == 16 &&
+               CMSG_SPACE(sizeof(int)) == 16, "cmsghdr ABI");
 int check_socket_message(int fd, void *data, size_t length) {
     struct iovec vectors[] = {{data, length}};
     struct msghdr message = {.msg_iov = vectors, .msg_iovlen = 1};
     return sendmsg(fd, &message, MSG_NOSIGNAL) >= 0 && recvmsg(fd, &message, MSG_PEEK) >= 0;
+}
+int check_socket_rights(int fd, int file, void *data, size_t length) {
+    struct iovec vectors[] = {{data, length}};
+    union {
+        struct cmsghdr header;
+        unsigned char bytes[CMSG_SPACE(sizeof(int))];
+    } control;
+    struct msghdr message = {.msg_iov = vectors, .msg_iovlen = 1,
+                             .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_len = CMSG_LEN(sizeof(file));
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    *(int *)CMSG_DATA(header) = file;
+    return CMSG_NXTHDR(&message, header) == 0 && sendmsg(fd, &message, 0) >= 0 &&
+           recvmsg(fd, &message, MSG_CMSG_CLOEXEC | MSG_CMSG_CLOFORK) >= 0 &&
+           !(message.msg_flags & MSG_CTRUNC);
 }
 int check_select(void) {
     fd_set writes;

@@ -14,7 +14,9 @@ use crate::{
 use dcpu32_os_abi::MAX_TASKS;
 
 mod connect;
+mod rights;
 use connect::ConnectQueue;
+pub(crate) use rights::RightSet;
 use crate::record_locks::{LockFile, Owner, RecordLocks};
 
 pub(crate) const OPEN_MAX: usize = 32;
@@ -122,6 +124,7 @@ pub(crate) struct OpenFiles {
     // The two transport fids live until the device mount shuts down.
     boot_console: Option<[RemoteHandle; 2]>,
     sockets: [Option<LocalSocket>; SOCKETS],
+    rights: rights::Queues,
     connects: ConnectQueue,
     pub(crate) locks: RecordLocks,
     pub(crate) pipes: Pipes,
@@ -143,6 +146,7 @@ impl OpenFiles {
             console: [[false; 2]; MAX_TASKS],
             boot_console: None,
             sockets: [None; SOCKETS],
+            rights: rights::Queues::new(),
             connects: ConnectQueue::new(),
             locks: RecordLocks::new(),
             pipes: Pipes::new(),
@@ -323,6 +327,7 @@ impl OpenFiles {
             }
             OpenFile::Pipe(index, end) => self.pipes.release(index, end),
             OpenFile::Socket(index) => {
+                self.rights.socket_released();
                 let socket = self.socket(index);
                 socket.refs -= 1;
                 if socket.refs == 0 {
@@ -332,6 +337,7 @@ impl OpenFiles {
                         self.release_reference(OpenFile::Socket(usize::from(pending)), pid);
                     }
                     if let Some((input, output)) = socket.queues {
+                        self.discard_rights(input);
                         self.pipes.release(input, End::Read);
                         self.pipes.release(output, End::Write);
                     }
@@ -656,6 +662,7 @@ impl Descriptors {
         }
         if how != SHUT_WR {
             files.pipes.get(input).shutdown(End::Read);
+            files.discard_rights(input);
         }
         if how != SHUT_RD {
             files.pipes.get(output).shutdown(End::Write);

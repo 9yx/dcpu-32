@@ -17,11 +17,15 @@
 #define SHUT_RDWR 2
 #define MSG_OOB 0x0001
 #define MSG_PEEK 0x0002
+#define MSG_CTRUNC 0x0008
 #define MSG_EOR 0x0080
 #define MSG_WAITALL 0x0100
 #define MSG_NOSIGNAL 0x4000
+#define MSG_CMSG_CLOFORK 0x20000000
+#define MSG_CMSG_CLOEXEC 0x40000000
 #define SOMAXCONN 8
 #define SOL_SOCKET 1
+#define SCM_RIGHTS 1
 #define SO_TYPE 3
 #define SO_ERROR 4
 #define SO_SNDBUF 7
@@ -45,6 +49,36 @@ struct msghdr {
     socklen_t msg_controllen;
     int msg_flags;
 };
+
+struct cmsghdr {
+    socklen_t cmsg_len;
+    int cmsg_level;
+    int cmsg_type;
+};
+
+#define CMSG_ALIGN(length) (((size_t)(length) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))
+#define CMSG_LEN(length) (CMSG_ALIGN(sizeof(struct cmsghdr)) + (length))
+#define CMSG_SPACE(length) (CMSG_ALIGN(sizeof(struct cmsghdr)) + CMSG_ALIGN(length))
+#define CMSG_DATA(header) ((unsigned char *)(header) + CMSG_LEN(0))
+
+static inline struct cmsghdr *__dcpu_cmsg_firsthdr(const struct msghdr *message) {
+    return message->msg_controllen >= CMSG_LEN(0) ? (struct cmsghdr *)message->msg_control : 0;
+}
+
+static inline struct cmsghdr *__dcpu_cmsg_nxthdr(const struct msghdr *message, const struct cmsghdr *header) {
+    __UINTPTR_TYPE__ base = (__UINTPTR_TYPE__)message->msg_control;
+    __UINTPTR_TYPE__ address = (__UINTPTR_TYPE__)header;
+    if (!base || address < base || address - base > message->msg_controllen)
+        return 0;
+    size_t remaining = message->msg_controllen - (address - base);
+    if (remaining < CMSG_LEN(0) || header->cmsg_len < CMSG_LEN(0) || header->cmsg_len > remaining - CMSG_LEN(0))
+        return 0;
+    size_t next = CMSG_ALIGN(header->cmsg_len);
+    return next <= remaining - CMSG_LEN(0) ? (struct cmsghdr *)((unsigned char *)header + next) : 0;
+}
+
+#define CMSG_FIRSTHDR(message) __dcpu_cmsg_firsthdr(message)
+#define CMSG_NXTHDR(message, header) __dcpu_cmsg_nxthdr(message, header)
 
 #ifdef __cplusplus
 extern "C" {

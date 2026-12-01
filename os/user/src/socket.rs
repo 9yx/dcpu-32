@@ -5,7 +5,7 @@ use crate::{
 #[cfg(target_arch = "dcpu32")]
 mod message;
 #[cfg(target_arch = "dcpu32")]
-pub use message::{recvmsg, sendmsg};
+pub use message::{recvmsg, recvmsg_with_rights, sendmsg, sendmsg_with_rights, ReceivedMessage};
 #[cfg(target_arch = "dcpu32")]
 pub(crate) use message::{recvmsg_raw, sendmsg_raw};
 #[cfg(target_arch = "dcpu32")]
@@ -36,11 +36,16 @@ pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
 pub const MSG_OOB: i32 = 0x0001;
 pub const MSG_PEEK: i32 = 0x0002;
+pub const MSG_CTRUNC: i32 = 0x0008;
 pub const MSG_EOR: i32 = 0x0080;
 pub const MSG_WAITALL: i32 = 0x0100;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
+pub const MSG_CMSG_CLOFORK: i32 = 0x2000_0000;
+pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 
 pub const SOL_SOCKET: i32 = 1;
+pub const SCM_RIGHTS: i32 = 1;
+pub const SCM_MAX_FD: usize = 32;
 pub const SO_TYPE: i32 = 3;
 pub const SO_ERROR: i32 = 4;
 pub const SO_SNDBUF: i32 = 7;
@@ -240,10 +245,10 @@ pub(crate) unsafe fn recv_into(
     loop {
         let size = (len - done).min(IO_BUFFER_MAX);
         let result = restart_deferred(|| unsafe {
-            call_buffer(operation, fd, buffer.add(done), size)
+            call_buffer_words(operation, fd, buffer.add(done), size)
         });
-        let count = match result {
-            Ok(word) => word & !(READ_PIPE as usize),
+        let (count, control) = match result {
+            Ok([_, word, _, status]) => ((word & !READ_PIPE) as usize, status != 0),
             Err(_) if done != 0 => return Ok(done),
             Err(errno) => return Err(errno),
         };
@@ -251,7 +256,7 @@ pub(crate) unsafe fn recv_into(
             return Err(EIO);
         }
         done += count;
-        if !wait_all || count == 0 || done == len {
+        if !wait_all || count == 0 || done == len || control {
             return Ok(done);
         }
     }

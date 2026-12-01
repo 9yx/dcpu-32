@@ -87,6 +87,7 @@ pub const ENOTDIR: u32 = 20;
 pub const ENOTTY: u32 = 25;
 pub const EFBIG: u32 = 27;
 pub const ENOSPC: u32 = 28;
+pub const ENOBUFS: u32 = 105;
 pub const ESPIPE: u32 = 29;
 const EROFS: u32 = 30;
 pub const EMLINK: u32 = 31;

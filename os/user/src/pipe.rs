@@ -3,7 +3,7 @@ use crate::{poll::{POLLERR, POLLHUP, POLLOUT, READ_EVENTS}, EAGAIN, ENXIO, EPIPE
 
 pub const PIPE_BUF: usize = 512;
 pub(crate) const CAPACITY: usize = 4096;
-const PIPES: usize = 16;
+pub(crate) const PIPES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
@@ -69,6 +69,10 @@ impl Pipe {
         self.writers == 0 || self.shut[End::Write as usize]
     }
 
+    pub(crate) fn write_disconnected(&self) -> bool {
+        self.read_closed() || self.write_closed()
+    }
+
     pub(crate) fn local_write_shutdown(&self) -> bool {
         self.shut[End::Write as usize] && !self.read_closed()
     }
@@ -126,12 +130,16 @@ impl Pipe {
         self.len -= count;
     }
 
+    pub(crate) fn queued_bytes(&self) -> usize {
+        self.len
+    }
+
     pub(crate) fn write(&mut self, data: &[u8], large: bool, stream: bool, nonblocking: bool)
         -> Option<Result<usize, u32>> {
         if data.is_empty() && !stream {
             return Some(Ok(0));
         }
-        if self.read_closed() || self.write_closed() {
+        if self.write_disconnected() {
             return Some(Err(EPIPE));
         }
         if data.is_empty() {

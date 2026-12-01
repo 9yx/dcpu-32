@@ -35,6 +35,7 @@ int *__dcpu_errno_location(void);
 #define ENOTTY 25
 #define EFBIG 27
 #define ENOSPC 28
+#define ENOBUFS 105
 #define ESPIPE 29
 #define EROFS 30
 #define EMLINK 31

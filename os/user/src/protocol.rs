@@ -127,6 +127,11 @@ pub(crate) const SOCKET_SEND: u32 = 77;
 pub(crate) const SOCKET_RECV: u32 = 78;
 // A socket request backed by a vector grant carries the aggregate size in Y.
 pub(crate) const SOCKET_VECTOR: u32 = 1 << 31;
+// For vector socket requests, the flags word also encodes the prefix length in fd words.
+pub(crate) const SOCKET_RIGHTS_SHIFT: u32 = 2;
+pub(crate) const SOCKET_RIGHTS_MASK: i32 = 0x3f << SOCKET_RIGHTS_SHIFT;
+pub(crate) const SOCKET_RIGHTS_CLOEXEC: i32 = 1 << 8;
+pub(crate) const SOCKET_RIGHTS_CLOFORK: i32 = 1 << 9;
 pub(crate) const SOCKET: u32 = 79;
 pub(crate) const SOCKET_BIND: u32 = 80;
 pub(crate) const SOCKET_NAME: u32 = 81;

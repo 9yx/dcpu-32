@@ -280,8 +280,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.terminal.service_output(&mut put);
         let reply = self.dispatch_request(caller, request, &mut put, get);
         self.terminal.service_output(&mut put);
-        self.fs.close_released(self.files.take_closed_remote());
+        self.finish_file_releases();
         reply
+    }
+
+    fn finish_file_releases(&mut self) {
+        self.files.collect_socket_rights();
+        self.fs.close_released(self.files.take_closed_remote());
     }
 
     /// UID-only publication for older platform adapters.
@@ -385,7 +390,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             copy_input(caller, bytes)
         }) {
             PipeRequest::Io(io) => {
-                let reply = process.pipe.submit(&mut self.files.pipes, io, self.scratch, |bytes| {
+                let reply = process.pipe.submit(&mut process.descriptors, &mut self.files, io, self.scratch, |bytes| {
                     copy_output(caller, bytes)
                 });
                 if reply.is_none() {
@@ -505,7 +510,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.clear_poll(slot);
             }
         }
-        self.fs.close_released(self.files.take_closed_remote());
+        self.finish_file_releases();
     }
 
     /// Detach a blocked IPC call before acknowledging the kernel event.
@@ -624,7 +629,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         self.files.pipes.fifo_opened(wait.fifo, wait.before)
                             .then_some([0, wait.fd, 0, 0])
                     } else {
-                        process.pipe.resume(&mut self.files.pipes, self.scratch, |bytes| {
+                        process.pipe.resume(&mut process.descriptors, &mut self.files, self.scratch, |bytes| {
                             copy_output(caller, bytes)
                         })
                     }
@@ -636,6 +641,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.lock_wait = None;
                 self.pending_io &= !(1 << slot);
                 self.next_pending = (slot + 1) % MAX_TASKS;
+                self.finish_file_releases();
                 return Some((caller, reply));
             }
         }
