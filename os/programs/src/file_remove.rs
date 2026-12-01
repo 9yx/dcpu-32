@@ -1,10 +1,10 @@
 //! Physical file removal and bounded directory traversal.
 use crate::io::{read_confirmation, write_all};
 use dcpu32_user::{
-    close, dirent::DirEntry, faccessat, fstat, fstatat, lseek, openat, read_dir,
+    close, dirent::{DirEntry, directory_position}, faccessat, fstat, fstatat, openat, read_dir,
     unlinkat, AT_EACCESS, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN,
     ENAMETOOLONG, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW,
-    O_RDONLY, PATH_MAX, SEEK_CUR, SEEK_SET, W_OK,
+    O_RDONLY, PATH_MAX, W_OK,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT},
 };
 
@@ -40,7 +40,7 @@ impl EntryPath {
 struct Level {
     path: EntryPath,
     directory: Identity,
-    cursor: i64,
+    cursor: u64,
     empty: bool,
 }
 
@@ -185,8 +185,7 @@ impl Removal<'_> {
                             continue;
                         }
                     };
-                    let cursor = lseek(*fd, 0, SEEK_CUR);
-                    let cursor = match cursor {
+                    let cursor = match directory_position(*fd, None) {
                         Ok(cursor) => cursor,
                         Err(error) => {
                             let _ = close(next);
@@ -222,7 +221,7 @@ impl Removal<'_> {
             };
             let closed = close(*fd);
             *fd = previous;
-            if let Err(error) = closed.and_then(|()| lseek(*fd, parent.cursor, SEEK_SET).map(|_| ())) {
+            if let Err(error) = closed.and_then(|()| directory_position(*fd, Some(parent.cursor))) {
                 self.report(parent.path, error);
                 return false;
             }
