@@ -140,6 +140,16 @@ impl SavedDescriptors {
         }
         result
     }
+
+    pub(super) fn discard(self) -> Result<(), u32> {
+        let mut result = Ok(());
+        for saved in self.0.into_iter().flatten() {
+            if let Saved::Open { copy, .. } = saved {
+                result = result.and(close(copy));
+            }
+        }
+        result
+    }
 }
 
 fn close_if_open(fd: i32) -> Result<(), u32> {

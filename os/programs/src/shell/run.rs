@@ -4,6 +4,7 @@ mod source;
 mod functions;
 mod exec;
 mod evaluate;
+mod command;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{directory, pathname};
 use super::foreground::{self, Launch, Terminal};
@@ -50,6 +51,12 @@ enum Work<'a> {
     Pipeline(&'a Pipeline),
     Unexpanded(&'a Pipeline),
     AndOr(&'a [u8]),
+    Utility {
+        name: &'a [u8],
+        args: &'a [&'a [u8]],
+        standard_path: bool,
+        temporary: Option<&'a Edits>,
+    },
 }
 
 #[derive(PartialEq, Eq)]
@@ -687,6 +694,8 @@ impl Shell<'_> {
             let has_assignments = assignments.len() != 0;
             if compound.is_some() || function.is_some() || builtin.is_some() || (command.is_none() && has_assignments) {
                 let keep_redirects = builtin == Some(b"exec");
+                let wrapped_exec = builtin == Some(b"command")
+                    && command::keeps_redirects(pipeline.args(0).skip(1));
                 let mut saved = SavedDescriptors::new();
                 let redirected = redirection::apply(pipeline.redirects(0), self.noclobber,
                     |fd| if keep_redirects { Ok(()) } else { saved.save(fd) },
@@ -725,7 +734,12 @@ impl Shell<'_> {
                         flow = Flow::Exit;
                     }
                 }
-                if !keep_redirects && saved.restore().is_err() {
+                let restore = if wrapped_exec && redirected.is_ok() && self.status == 0 {
+                    saved.discard()
+                } else {
+                    saved.restore()
+                };
+                if restore.is_err() {
                     diagnostic(NAME, b"", b"cannot restore descriptors");
                     self.status = 1;
                     return Flow::Exit;
@@ -770,9 +784,10 @@ impl Shell<'_> {
             }
             b":" | b"true" => 0,
             b"false" => 1,
-            b"." => return self.dot(args, terminal, interactive),
-            b"eval" => return self.eval(args, interactive),
-            b"exec" => return self.exec_builtin(args, interactive),
+            b"." => return self.dot(args, terminal, interactive, !interactive),
+            b"eval" => return self.eval(args, interactive, !interactive),
+            b"exec" => return self.exec_builtin(args, interactive, !interactive, temporary),
+            b"command" => return self.command_builtin(args, terminal, temporary, interactive, false),
             b"return" => return self.return_from_call(args, interactive),
             b"read" => {
                 let status = super::read::run(args, &mut self.variables, temporary, self.interactive);
@@ -1019,7 +1034,7 @@ impl Shell<'_> {
                 pipeline.len(),
                 PipelineStatus { pipefail: self.pipefail, negated: pipeline.is_negated() },
             ),
-            Work::AndOr(_) => (1, PipelineStatus::default()),
+            Work::AndOr(_) | Work::Utility { .. } => (1, PipelineStatus::default()),
         };
         let mut endpoints = [(0, 0); MAX_STAGES - 1];
         for i in 0..n - 1 {
@@ -1072,6 +1087,11 @@ impl Shell<'_> {
                             pipeline, line, pipes, stage, background, matches!(work, Work::Unexpanded(_)), here,
                         ),
                         Work::AndOr(source) => self.and_or_child(source, here),
+                        Work::Utility { name, args, standard_path, temporary } => {
+                            let status = self.replace_with_path(name, args.iter().copied(), standard_path, temporary);
+                            exec::report_failure(name, status);
+                            exit(i32::from(status));
+                        }
                     }
                 }
                 Ok(pid) => {
@@ -1258,13 +1278,17 @@ impl Shell<'_> {
             exit(i32::from(self.status));
         }
         if is_builtin(command) {
-            if matches!(command, b"." | b"eval") {
+            if matches!(command, b"." | b"eval" | b"command") {
                 self.enter_job_subshell();
             } else if matches!(command, b"jobs" | b"wait" | b"kill") {
                 self.jobs.clear();
             }
             self.loop_depth = 0;
-            self.builtin(command, args, None, None, false);
+            if command == b"command" {
+                self.command_builtin(args, None, None, false, true);
+            } else {
+                self.builtin(command, args, None, None, false);
+            }
             exit(i32::from(self.status));
         }
         let status = self.replace_utility(command, args);
@@ -1313,7 +1337,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[")
+    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[" | b"command")
         || is_special_builtin(name)
 }
 

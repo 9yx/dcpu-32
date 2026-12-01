@@ -408,8 +408,9 @@ impl Pipeline {
                 present = true;
                 continue;
             }
-            let declaration = !compound && stage.end != stage.first
-                && matches!(self.words[stage.first].get(&self.text), b"export" | b"readonly");
+            let declaration = !compound && declaration_command(
+                self.words[stage.first..stage.end].iter().map(|word| word.get(&self.text)),
+            );
             let assignment = declaration.then(|| assignment_name(&line[lexer.at..])).flatten();
             let token = if let Some(name_len) = assignment {
                 lexer.declaration_assignment(&mut self.text, &mut self.quoted, name_len)?
@@ -679,6 +680,26 @@ impl Fields<'_> {
             Ok(Token::Word(Word { start: self.start as u16, end: end as u16 }))
         } else {
             Ok(Token::Absent)
+        }
+    }
+}
+
+fn declaration_command<'a>(words: impl Iterator<Item = &'a [u8]>) -> bool {
+    let mut words = words.peekable();
+    loop {
+        match words.next() {
+            Some(b"export" | b"readonly") => return true,
+            Some(b"command") => {
+                while let Some(option) = words.next_if(|word| word.len() > 1 && word[0] == b'-') {
+                    if option == b"--" {
+                        break;
+                    }
+                    if !option[1..].iter().all(|&flag| flag == b'p') {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
         }
     }
 }

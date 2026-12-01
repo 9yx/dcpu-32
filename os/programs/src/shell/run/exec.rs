@@ -1,13 +1,22 @@
 //! Replace the current guest process with a non-built-in utility.
 use dcpu32_user::{execvp_iter, ENOENT, ENOTDIR};
+use dcpu32_user::config::{CS_PATH, confstr};
 use dcpu32_user::signal::{sigaction, SigAction, SIGTTIN, SIGTTOU};
-use super::{diagnostic, Flow, Shell, DEFAULT_PATH, MAX_ARGS, NAME};
+use super::{diagnostic, Edits, Flow, Shell, DEFAULT_PATH, MAX_ARGS, NAME};
 
 const TERMINAL_SIGNALS: [i32; 2] = [SIGTTIN, SIGTTOU];
 
 impl Shell<'_> {
     #[inline(never)]
     pub(super) fn replace_utility<'a>(&self, utility: &'a [u8], args: impl Iterator<Item = &'a [u8]>) -> u8 {
+        self.replace_with_path(utility, args, false, None)
+    }
+
+    #[inline(never)]
+    pub(super) fn replace_with_path<'a>(
+        &self, utility: &'a [u8], args: impl Iterator<Item = &'a [u8]>,
+        standard_path: bool, temporary: Option<&Edits>,
+    ) -> u8 {
         let mut argv = [&b""[..]; MAX_ARGS];
         let mut len = 1;
         argv[0] = utility;
@@ -17,7 +26,8 @@ impl Shell<'_> {
             len += 1;
         }
         let view = self.variables.view();
-        let path = view.value(b"PATH").unwrap_or(&DEFAULT_PATH[5..]);
+        let view = if let Some(edits) = temporary { view.with(edits) } else { view };
+        let path = command_path(view.value(b"PATH"), standard_path);
         match execvp_iter(utility, Some(path), argv[..len].iter().copied(), view.environment()) {
             Err(ENOENT | ENOTDIR) => 127,
             Err(_) => 126,
@@ -25,7 +35,10 @@ impl Shell<'_> {
         }
     }
 
-    pub(super) fn exec_builtin<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, interactive: bool) -> Flow {
+    pub(super) fn exec_builtin<'a>(
+        &mut self, args: impl Iterator<Item = &'a [u8]>, interactive: bool, fatal: bool,
+        temporary: Option<&Edits>,
+    ) -> Flow {
         let mut args = args.peekable();
         let explicit_operand = args.next_if_eq(&b"--".as_slice()).is_some();
         let Some(utility) = args.next() else {
@@ -36,16 +49,19 @@ impl Shell<'_> {
             diagnostic(b"exec", utility, b"invalid option");
             self.status = 2;
         } else {
-            self.status = self.exec_from_shell(utility, args, interactive);
+            self.status = self.exec_from_shell(utility, args, interactive, temporary);
             report_failure(utility, self.status);
         }
-        if interactive { Flow::Continue } else { Flow::Exit }
+        if fatal { Flow::Exit } else { Flow::Continue }
     }
 
     #[inline(never)]
-    fn exec_from_shell<'a>(&self, utility: &'a [u8], args: impl Iterator<Item = &'a [u8]>, interactive: bool) -> u8 {
+    fn exec_from_shell<'a>(
+        &self, utility: &'a [u8], args: impl Iterator<Item = &'a [u8]>, interactive: bool,
+        temporary: Option<&Edits>,
+    ) -> u8 {
         if !interactive || self.terminal.is_none() {
-            return self.replace_utility(utility, args);
+            return self.replace_with_path(utility, args, false, temporary);
         }
         // A successful replacement keeps ignored dispositions. Undo the
         // shell's internal job-control ignores before replacing its image.
@@ -57,9 +73,17 @@ impl Shell<'_> {
             };
             *slot = Some(action);
         }
-        let status = self.replace_utility(utility, args);
+        let status = self.replace_with_path(utility, args, false, temporary);
         restore_signals(previous);
         status
+    }
+}
+
+pub(super) fn command_path(path: Option<&[u8]>, standard: bool) -> &[u8] {
+    if standard {
+        confstr(CS_PATH).ok().flatten().unwrap_or(&DEFAULT_PATH[5..])
+    } else {
+        path.unwrap_or(&DEFAULT_PATH[5..])
     }
 }
 

@@ -87,19 +87,19 @@ fn find_script(file: &[u8], path: &[u8]) -> Result<FileInput, u32> {
 impl Shell<'_> {
     #[inline(never)]
     pub(super) fn dot<'a>(
-        &mut self, args: impl Iterator<Item = &'a [u8]>, terminal: Option<Terminal>, interactive: bool,
+        &mut self, args: impl Iterator<Item = &'a [u8]>, terminal: Option<Terminal>, interactive: bool, fatal: bool,
     ) -> Flow {
         let mut args = args.peekable();
         args.next_if_eq(&b"--".as_slice());
         let Some(file) = args.next().filter(|_| args.next().is_none()) else {
             diagnostic(b".", b"", b"expected one file operand");
             self.status = 2;
-            return if interactive { Flow::Continue } else { Flow::Exit };
+            return if fatal { Flow::Exit } else { Flow::Continue };
         };
         if self.source_depth >= MAX_SOURCE_DEPTH || self.execution_depth >= MAX_NESTED_EXECUTION_DEPTH {
             diagnostic(b".", file, b"source nesting limit exceeded");
             self.status = 2;
-            return if interactive { Flow::Continue } else { Flow::Exit };
+            return if fatal { Flow::Exit } else { Flow::Continue };
         }
         let path = self.variables.view().value(b"PATH").unwrap_or(&DEFAULT_PATH[5..]);
         let input = match find_script(file, path) {
@@ -107,7 +107,7 @@ impl Shell<'_> {
             Err(_) => {
                 diagnostic(b".", file, b"cannot open source file");
                 self.status = 1;
-                return if interactive { Flow::Continue } else { Flow::Exit };
+                return if fatal { Flow::Exit } else { Flow::Continue };
             }
         };
         let original_terminal = core::mem::replace(&mut self.terminal, terminal);

@@ -1,0 +1,185 @@
+//! Resolve a command name without invoking a shell function.
+use super::{Edits, Flow, MAX_ARGS, Shell, Terminal, Work, diagnostic, functions,
+            is_builtin, is_special_builtin, write_all};
+use dcpu32_user::{AT_EACCESS, AT_FDCWD, PATH_MAX, X_OK, faccessat, getcwd, stat,
+                   stat::{S_IFMT, S_IFREG}};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Query {
+    Name,
+    Verbose,
+}
+
+impl Shell<'_> {
+    #[inline(never)]
+    pub(super) fn command_builtin<'a>(
+        &mut self, arguments: impl Iterator<Item = &'a [u8]>, terminal: Option<Terminal>,
+        temporary: Option<&Edits>, interactive: bool, replace: bool,
+    ) -> Flow {
+        let mut args = arguments.peekable();
+        let (utility, standard_path, query) = loop {
+            let Some((standard_path, query)) = options(&mut args) else {
+                diagnostic(b"command", b"", b"usage: command [-p] utility [argument...] or command [-p] [-v|-V] name");
+                return self.builtin_result(127, false);
+            };
+            if query.is_some() || args.peek() != Some(&b"command".as_slice()) {
+                break (args.next(), standard_path, query);
+            }
+            args.next();
+        };
+        if let Some(query) = query {
+            let view = self.variables.view();
+            let view = if let Some(edits) = temporary { view.with(edits) } else { view };
+            let path = super::exec::command_path(view.value(b"PATH"), standard_path);
+            let mut failed = utility.is_none();
+            for name in utility.into_iter().chain(args) {
+                failed |= describe(name, path, query).is_err();
+            }
+            return self.builtin_result(u8::from(failed), false);
+        }
+        let Some(utility) = utility else { return self.builtin_result(0, false) };
+        if is_builtin(utility) {
+            // These utilities must keep their normal effects in this shell,
+            // with utility errors handled as for regular builtins.
+            return match utility {
+                b"exec" => self.exec_builtin(args, interactive, false, temporary),
+                b"." => self.dot(args, terminal, interactive, false),
+                b"eval" => self.eval(args, interactive, false),
+                b"export" | b"readonly" => self.declare(utility, args, true),
+                b"unset" => self.unset(args, true),
+                b"return" => self.return_from_call(args, true),
+                _ => self.builtin(utility, &mut args as &mut dyn Iterator<Item = &'a [u8]>,
+                                  terminal, temporary, interactive),
+            };
+        }
+        if replace {
+            let status = self.replace_with_path(utility, args, standard_path, temporary);
+            super::exec::report_failure(utility, status);
+            return self.builtin_result(status, false);
+        }
+        let mut operands = [b"".as_slice(); MAX_ARGS];
+        let mut count = 0;
+        for arg in args {
+            let Some(slot) = operands.get_mut(count) else {
+                diagnostic(b"command", utility, b"too many arguments");
+                return self.builtin_result(127, false);
+            };
+            *slot = arg;
+            count += 1;
+        }
+        let work = Work::Utility { name: utility, args: &operands[..count], standard_path, temporary };
+        self.launch_pipeline(work, utility, false, interactive, None)
+    }
+}
+
+fn options<'a>(args: &mut core::iter::Peekable<impl Iterator<Item = &'a [u8]>>) -> Option<(bool, Option<Query>)> {
+    let mut standard_path = false;
+    let mut query = None;
+    while let Some(option) = args.next_if(|arg| arg.len() > 1 && arg[0] == b'-') {
+        if option == b"--" {
+            break;
+        }
+        for &flag in &option[1..] {
+            match flag {
+                b'p' => standard_path = true,
+                b'v' if query != Some(Query::Verbose) => query = Some(Query::Name),
+                b'V' if query != Some(Query::Name) => query = Some(Query::Verbose),
+                _ => return None,
+            }
+        }
+    }
+    Some((standard_path, query))
+}
+
+pub(super) fn keeps_redirects<'a>(arguments: impl Iterator<Item = &'a [u8]>) -> bool {
+    let mut args = arguments.peekable();
+    loop {
+        if !matches!(options(&mut args), Some((_, None))) {
+            return false;
+        }
+        match args.next() {
+            Some(b"command") => {}
+            Some(b"exec") => {
+                args.next_if_eq(&b"--".as_slice());
+                return args.next().is_none();
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn describe(name: &[u8], path: &[u8], query: Query) -> Result<(), ()> {
+    let kind: &[u8] = if reserved(name) {
+        b" is a reserved word"
+    } else if is_special_builtin(name) {
+        b" is a special shell builtin"
+    } else if functions::defined(name) {
+        b" is a shell function"
+    } else if is_builtin(name) {
+        b" is a shell builtin"
+    } else {
+        let mut buffer = [0; PATH_MAX];
+        let Some(length) = executable(name, path, &mut buffer) else {
+            if query == Query::Verbose {
+                diagnostic(b"command", name, b"not found");
+            }
+            return Err(());
+        };
+        if query == Query::Verbose {
+            write_all(1, name).and_then(|()| write_all(1, b" is an executable at ")).map_err(|_| ())?;
+        }
+        return write_all(1, &buffer[..length]).and_then(|()| write_all(1, b"\n")).map_err(|_| ());
+    };
+    write_all(1, name)
+        .and_then(|()| if query == Query::Verbose { write_all(1, kind) } else { Ok(()) })
+        .and_then(|()| write_all(1, b"\n")).map_err(|_| ())
+}
+
+fn reserved(name: &[u8]) -> bool {
+    matches!(name, b"if" | b"then" | b"else" | b"elif" | b"fi" | b"do" | b"done" |
+        b"case" | b"esac" | b"while" | b"until" | b"for" | b"in" | b"{" | b"}" | b"!")
+}
+
+fn executable(name: &[u8], path: &[u8], output: &mut [u8; PATH_MAX]) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let has_slash = name.contains(&b'/');
+    let candidates = if has_slash { b"".as_slice() } else { path };
+    let mut cwd = [0; PATH_MAX];
+    for directory in candidates.split(|&byte| byte == b':') {
+        let absolute = name.starts_with(b"/") || directory.starts_with(b"/");
+        let cwd = if absolute {
+            b"".as_slice()
+        } else {
+            let Ok(path) = getcwd(&mut cwd) else { continue };
+            path
+        };
+        let mut used = 0;
+        for item in [cwd, directory, name] {
+            if item.is_empty() {
+                continue;
+            }
+            if used != 0 && output[used - 1] != b'/' {
+                let Some(separator) = output.get_mut(used) else { break };
+                *separator = b'/';
+                used += 1;
+            }
+            let Some(destination) = output.get_mut(used..used + item.len()) else {
+                used = 0;
+                break;
+            };
+            destination.copy_from_slice(item);
+            used += item.len();
+        }
+        if used != 0 && used < PATH_MAX {
+            let candidate = &output[..used];
+            if stat(candidate).is_ok_and(|info| info.st_mode & S_IFMT == S_IFREG)
+                && faccessat(AT_FDCWD, candidate, X_OK, AT_EACCESS).is_ok()
+            {
+                return Some(used);
+            }
+        }
+    }
+    None
+}

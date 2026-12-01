@@ -3,23 +3,23 @@ use super::{CommandInput, Error, Flow, InputPass, Shell, MAX_LINE, MAX_NESTED_EX
 
 impl Shell<'_> {
     #[inline(never)]
-    pub(super) fn eval<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, interactive: bool) -> Flow {
+    pub(super) fn eval<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, interactive: bool, fatal: bool) -> Flow {
         let mut source = [0; MAX_LINE];
         let Some(len) = concatenate(args, &mut source) else {
-            return self.eval_limit(interactive);
+            return self.eval_limit(!fatal);
         };
         if source[..len].iter().all(|&byte| byte == b' ') {
             self.status = 0;
             return Flow::Continue;
         }
         if self.execution_depth >= MAX_NESTED_EXECUTION_DEPTH {
-            return self.eval_limit(interactive);
+            return self.eval_limit(!fatal);
         }
 
         let input = || CommandInput::Bytes(source[..len].iter());
         match self.read_input(input(), false, interactive, InputPass::Validate) {
             Flow::Continue | Flow::Empty => (),
-            Flow::Exit if interactive => return Flow::Continue,
+            Flow::Exit if !fatal => return Flow::Continue,
             flow => return flow,
         }
 

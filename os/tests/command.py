@@ -1,0 +1,114 @@
+"""Verify command search and function suppression in both guest profiles."""
+from io import BytesIO
+from pathlib import Path
+from subprocess import run
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+
+emulator, binaries, *images = sys.argv[1:]
+bins = Path(binaries)
+checks = br"""echo() { printf 'function:%s\n' "$1"; }
+echo direct
+command -v echo
+command -V echo
+command -- echo bypass
+command command echo nested
+command echo pipe | cat
+command eval 'command echo eval-pipe' | cat
+command -v printf
+command -V pwd
+command -V export
+command -v if
+PATH=/missing command -v printf
+printf 'query-miss=%s\n' "$?"
+PATH=/missing command -pv printf
+PATH=/missing command -p echo standard
+PATH=/missing MARK=value command -p report
+cd /tools
+PATH=.:/bin command -v report
+command /blocked
+printf 'permission=%s\n' "$?"
+command missing
+printf 'missing=%s\n' "$?"
+command exec /missing
+printf 'exec=%s\n' "$?"
+command . /missing
+printf 'source=%s\n' "$?"
+command exec >/tmp/partial 2>/missing/partial
+printf 'redirect-rollback=%s\n' "$?"
+SOURCE='with spaces'
+command -p export VALUE=$SOURCE
+printf 'value=<%s>\n' "$VALUE"
+sh /redirect
+cat /tmp/redirect
+"""
+expected = b"""$ sh /checks
+function:direct
+echo
+echo is a shell function
+bypass
+nested
+pipe
+eval-pipe
+/bin/printf
+pwd is a shell builtin
+export is a special shell builtin
+if
+query-miss=1
+/bin/printf
+standard
+environment=/missing:value
+/tools/./report
+sh: /blocked: cannot execute
+permission=126
+sh: missing: not found
+missing=127
+sh: /missing: not found
+exec=127
+.: /missing: cannot open source file
+source=1
+sh: /missing/partial: cannot open output
+redirect-rollback=1
+value=<with spaces>
+redirected
+$ exit 0
+console: stopped
+"""
+
+with TemporaryDirectory() as temporary:
+    directory = Path(temporary)
+    volume = directory / "command.ustar"
+    events = directory / "uart.events"
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        for name in ("bin", "usr", "usr/bin", "tools"):
+            entry = tarfile.TarInfo(name)
+            entry.type = tarfile.DIRTYPE
+            entry.mode = 0o755
+            archive.addfile(entry)
+        for name in ("sh", "echo", "printf", "cat"):
+            path = bins / name
+            entry = archive.gettarinfo(path, arcname=f"bin/{name}")
+            entry.mode = 0o755
+            with path.open("rb") as program:
+                archive.addfile(entry, program)
+        report = br"""/bin/printf 'environment=%s:%s\n' "$PATH" "$MARK"
+"""
+        redirect = br"""command exec >/tmp/redirect
+printf 'redirected\n'
+"""
+        for name, contents, mode in (("checks", checks, 0o644), ("usr/bin/report", report, 0o755),
+                                     ("tools/report", report, 0o755), ("redirect", redirect, 0o644),
+                                     ("blocked", b"exit 0\n", 0o644)):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(contents)
+            entry.mode = mode
+            archive.addfile(entry, BytesIO(contents))
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit 0\n"))
+    for image in images:
+        result = run([emulator, "run", image, "200000000", "--ram-mib", "16",
+                      "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
+        assert result.returncode == 0 and b"Halted " in result.stderr, result
+        assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
+
+print("command resolves shell and PATH commands and preserves regular utility errors in both profiles")
