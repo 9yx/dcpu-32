@@ -339,7 +339,7 @@ impl<'a> ArchiveMount<'a> {
         let mut at = origin;
         let mut start = output.len();
         let result: Result<usize, u32> = (|| {
-            while child != root {
+            while child.path != root.path {
                 let (parent, qid) = self.walk_from(at, b"..")?;
                 if at != origin {
                     let _ = self.client.clunk(at);

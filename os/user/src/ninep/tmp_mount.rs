@@ -124,11 +124,11 @@ impl ArchiveMount<'_> {
         let _ = self.client.clunk(fid);
         let qid = qid.filter(|qid| qid.path & TMP_QID != 0).ok_or(EPROTO)?;
         let tmp = self.tmp.as_ref().ok_or(EIO)?;
-        if let Some(root) = tmp.roots.iter().position(|root| root.is_some_and(|root| root.qid == qid)) {
+        if let Some(root) = tmp.roots.iter().position(|root| root.is_some_and(|root| root.qid.path == qid.path)) {
             return Ok(TmpNode(NODES + root));
         }
         tmp.inodes.iter()
-            .position(|entry| entry.is_some_and(|entry| entry.qid == qid))
+            .position(|entry| entry.is_some_and(|entry| entry.qid.path == qid.path))
             .map(TmpNode).ok_or(EPROTO)
     }
 
@@ -222,7 +222,7 @@ impl ArchiveMount<'_> {
                     return Err(EPROTO);
                 }
                 cursor = entry.next;
-                if entry.qid == child && !matches!(entry.name, b"." | b"..") {
+                if entry.qid.path == child.path && !matches!(entry.name, b"." | b"..") {
                     if entry.name.is_empty() || entry.name.contains(&b'/') || entry.name.contains(&0) {
                         return Err(EPROTO);
                     }
@@ -485,7 +485,7 @@ impl TemporaryPort for ArchiveMount<'_> {
         let mut start = output.len();
         let result = (|| {
             for _ in 0..=NODES {
-                if child == root {
+                if child.path == root.path {
                     let length = start.checked_sub(mount.len()).ok_or(ENAMETOOLONG)?;
                     output[length..start].copy_from_slice(mount);
                     return Ok(length);
@@ -851,6 +851,24 @@ mod tests {
         assert_eq!(server.io_deadline(), None);
         server.release_file_mappings(1);
         assert!(WRITE_EVENTS.with_borrow(|events| events.is_empty()));
+    }
+
+    #[test]
+    fn walks_and_directory_paths_survive_qid_version_changes() {
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let root = TmpNode::ROOT;
+        let dir = mount.create_at(root, b"child", FileAccess::root(0o755), true, &|| 0).unwrap();
+        // Keep the original fids but make their saved revisions differ from
+        // the current revisions returned by walk and readdir.
+        let tmp = mount.tmp.as_mut().unwrap();
+        for node in [root, dir] {
+            tmp.entry(node).as_mut().unwrap().qid.version = 42;
+        }
+        assert_eq!(mount.walk_child(root, b"child"), Ok(dir));
+        assert_eq!(mount.walk_child(dir, b".."), Ok(root));
+        let mut path = [0; PATH_MAX];
+        assert_eq!(mount.directory_path(dir, b"tmp", &mut path).unwrap(), b"tmp/child");
     }
 
     #[test]
