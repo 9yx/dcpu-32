@@ -14,10 +14,11 @@ use crate::{
     protocol::{
         READ_PIPE, SHUTDOWN, SOCKET, SOCKETPAIR, SOCKET_ACCEPT, SOCKET_BIND, SOCKET_CONNECT,
         SOCKET_ACCEPT_FLAGS_SHIFT, SOCKET_CONNECT_WAIT, SOCKET_GETOPT, SOCKET_LISTEN, SOCKET_NAME,
-        SOCKET_PEER, SOCKET_RECV, SOCKET_SEND,
+        SOCKET_DONTWAIT, SOCKET_PEER, SOCKET_RECV, SOCKET_RECV_DEADLINE, SOCKET_SEND, SOCKET_SET_TIMEOUT,
     },
+    select::Timeval,
     transport::{call, call_buffer, call_buffer_words, call_read_buffer, call_words},
-    EIO, EOPNOTSUPP,
+    EDOM, EIO, ENOPROTOOPT, EOPNOTSUPP,
 };
 #[cfg(target_arch = "dcpu32")]
 use dcpu32_os_abi::{signal::RESTART_DEFERRED, IO_BUFFER_MAX};
@@ -37,6 +38,7 @@ pub const SHUT_RDWR: i32 = 2;
 pub const MSG_OOB: i32 = 0x0001;
 pub const MSG_PEEK: i32 = 0x0002;
 pub const MSG_CTRUNC: i32 = 0x0008;
+pub const MSG_DONTWAIT: i32 = 0x0040;
 pub const MSG_EOR: i32 = 0x0080;
 pub const MSG_WAITALL: i32 = 0x0100;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
@@ -50,10 +52,17 @@ pub const SO_TYPE: i32 = 3;
 pub const SO_ERROR: i32 = 4;
 pub const SO_SNDBUF: i32 = 7;
 pub const SO_RCVBUF: i32 = 8;
+pub const SO_RCVTIMEO: i32 = 20;
+pub const SO_SNDTIMEO: i32 = 21;
 pub const SO_ACCEPTCONN: i32 = 30;
 pub const SOMAXCONN: usize = 8;
 pub const UNIX_PATH_MAX: usize = 108;
 pub(crate) const ADDRESS_BYTES: usize = 2 + UNIX_PATH_MAX;
+pub(crate) const MAX_SOCKET_TIMEOUT: u64 = i64::MAX as u64;
+
+pub(crate) fn timeout_deadline(timeout: u64, clock: fn() -> Result<u64, u32>) -> Result<Option<u64>, u32> {
+    if timeout == 0 { Ok(None) } else { Ok(Some(clock()?.saturating_add(timeout).min(MAX_SOCKET_TIMEOUT))) }
+}
 
 /// A Unix pathname address, or the family alone for an unnamed socket.
 #[derive(Clone, Copy)]
@@ -163,7 +172,52 @@ pub fn connect(fd: i32, address: &UnixAddress) -> Result<(), u32> {
 /// Read an integer socket option. `SO_ERROR` also clears the pending error.
 #[cfg(target_arch = "dcpu32")]
 pub fn getsockopt(fd: i32, level: i32, option: i32) -> Result<i32, u32> {
+    if level == SOL_SOCKET && matches!(option, SO_RCVTIMEO | SO_SNDTIMEO) {
+        return Err(EINVAL);
+    }
     call([SOCKET_GETOPT, fd as u32, level as u32, option as u32]).map(|value| value as i32)
+}
+
+/// Read a socket I/O timeout. Zero means no timeout.
+#[cfg(target_arch = "dcpu32")]
+pub fn getsockopt_timeval(fd: i32, level: i32, option: i32) -> Result<Timeval, u32> {
+    if level != SOL_SOCKET || !matches!(option, SO_RCVTIMEO | SO_SNDTIMEO) {
+        return Err(ENOPROTOOPT);
+    }
+    let [_, lo, hi, _] = call_words([SOCKET_GETOPT, fd as u32, level as u32, option as u32])?;
+    let micros = u64::from(lo) | (u64::from(hi) << 32);
+    Ok(Timeval { tv_sec: (micros / 1_000_000) as i64, tv_usec: (micros % 1_000_000) as i32 })
+}
+
+/// Set a timeout on the shared socket description.
+#[cfg(target_arch = "dcpu32")]
+pub fn setsockopt_timeval(fd: i32, level: i32, option: i32, time: Timeval) -> Result<(), u32> {
+    if level != SOL_SOCKET || !matches!(option, SO_RCVTIMEO | SO_SNDTIMEO) {
+        return Err(ENOPROTOOPT);
+    }
+    if time.tv_sec < 0 {
+        return Err(EINVAL);
+    }
+    if !(0..1_000_000).contains(&time.tv_usec) {
+        return Err(EDOM);
+    }
+    let micros = (time.tv_sec as u64).checked_mul(1_000_000)
+        .and_then(|seconds| seconds.checked_add(time.tv_usec as u64))
+        .filter(|&value| value <= MAX_SOCKET_TIMEOUT).ok_or(EDOM)?;
+    call([SOCKET_SET_TIMEOUT | ((option as u32) << 16), fd as u32, micros as u32, (micros >> 32) as u32])
+        .map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn receive_deadline(fd: i32) -> Result<Option<u64>, u32> {
+    let [_, lo, hi, _] = call_words([SOCKET_RECV_DEADLINE, fd as u32, 0, 0])?;
+    let deadline = u64::from(lo) | (u64::from(hi) << 32);
+    Ok((deadline != 0).then_some(deadline))
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn nonblocking_flag(flags: i32) -> i32 {
+    if flags & MSG_DONTWAIT != 0 { SOCKET_DONTWAIT } else { 0 }
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -206,10 +260,10 @@ pub fn shutdown(fd: i32, how: i32) -> Result<(), u32> {
 /// Send a prefix of the bytes on a connected stream.
 #[cfg(target_arch = "dcpu32")]
 pub fn send(fd: i32, bytes: &[u8], flags: i32) -> Result<usize, u32> {
-    if flags & !MSG_NOSIGNAL != 0 {
+    if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT) != 0 {
         return Err(EOPNOTSUPP);
     }
-    let operation = SOCKET_SEND | ((flags as u32) << 16);
+    let operation = SOCKET_SEND | (((flags & MSG_NOSIGNAL | nonblocking_flag(flags)) as u32) << 16);
     if bytes.is_empty() {
         return call([operation, fd as u32, 0, 0]).map(|count| count as usize);
     }
@@ -229,35 +283,23 @@ pub fn recv(fd: i32, bytes: &mut [u8], flags: i32) -> Result<usize, u32> {
 pub(crate) unsafe fn recv_into(
     fd: i32, buffer: *mut u8, len: usize, flags: i32,
 ) -> Result<usize, u32> {
-    if flags & !(MSG_PEEK | MSG_WAITALL) != 0 {
+    if flags & !(MSG_PEEK | MSG_WAITALL | MSG_DONTWAIT) != 0 {
         return Err(EOPNOTSUPP);
     }
     if len > isize::MAX as usize {
         return Err(EINVAL);
     }
     let peek = flags & MSG_PEEK;
-    let wait_all = flags & MSG_WAITALL != 0 && peek == 0;
-    let operation = SOCKET_RECV | ((peek as u32) << 16);
+    let operation = SOCKET_RECV | (((peek | nonblocking_flag(flags)) as u32) << 16);
     if len == 0 {
         return call([operation, fd as u32, 0, 0]).map(|count| count as usize);
     }
-    let mut done = 0;
-    loop {
-        let size = (len - done).min(IO_BUFFER_MAX);
-        let result = restart_deferred(|| unsafe {
-            call_buffer_words(operation, fd, buffer.add(done), size)
-        });
-        let (count, control) = match result {
-            Ok([_, word, _, status]) => ((word & !READ_PIPE) as usize, status != 0),
-            Err(_) if done != 0 => return Ok(done),
-            Err(errno) => return Err(errno),
-        };
-        if count > size {
-            return Err(EIO);
-        }
-        done += count;
-        if !wait_all || count == 0 || done == len || control {
-            return Ok(done);
-        }
+    if flags & MSG_WAITALL != 0 && peek == 0 {
+        let vector = crate::uio::IoVec { iov_base: buffer.cast(), iov_len: len };
+        return unsafe { recvmsg_raw(fd, &vector, 1, flags, &mut []) }.map(|result| result.bytes);
     }
+    let size = len.min(IO_BUFFER_MAX);
+    let count = restart_deferred(|| unsafe { call_buffer(operation, fd, buffer, size) })?;
+    let count = count & !(READ_PIPE as usize);
+    if count > size { Err(EIO) } else { Ok(count) }
 }

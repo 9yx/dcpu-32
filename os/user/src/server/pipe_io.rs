@@ -24,6 +24,15 @@ pub(super) enum PipeIo {
     },
 }
 
+impl PipeIo {
+    pub(super) fn end(self) -> End {
+        match self {
+            Self::Write { .. } => End::Write,
+            _ => End::Read,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ReceiveControl {
     capacity: usize,
@@ -278,8 +287,9 @@ impl PipeState {
                 let Some((input, _)) = queues else {
                     return if op == SOCKET_RECV { not_socket(file) } else { PipeRequest::Other };
                 };
-                let allowed = MSG_PEEK | if socket_vector {
+                let allowed = MSG_PEEK | SOCKET_DONTWAIT | if socket_vector {
                     SOCKET_RIGHTS_MASK | SOCKET_RIGHTS_CLOEXEC | SOCKET_RIGHTS_CLOFORK
+                        | SOCKET_RECV_UNTIL | SOCKET_RECV_UNTIMED
                 } else { 0 };
                 if socket_flags & !allowed != 0 {
                     return PipeRequest::Reply([EOPNOTSUPP, 0, 0, 0]);
@@ -300,7 +310,7 @@ impl PipeState {
                     | u32::from(socket_flags & SOCKET_RIGHTS_CLOFORK != 0) * FD_CLOFORK;
                 return PipeRequest::Io(PipeIo::ReadBuffer {
                     index: input, count, peek, vector: socket_vector,
-                    nonblocking: nonblocking(files),
+                    nonblocking: socket_flags & SOCKET_DONTWAIT != 0 || nonblocking(files),
                     control: socket_vector.then_some(ReceiveControl { capacity, fd_flags: fd_flags as u8 }),
                 });
             }
@@ -308,7 +318,7 @@ impl PipeState {
                 let Some((_, output)) = queues else {
                     return if op == SOCKET_SEND { not_socket(file) } else { PipeRequest::Other };
                 };
-                let allowed = MSG_NOSIGNAL | if socket_vector { SOCKET_RIGHTS_MASK } else { 0 };
+                let allowed = MSG_NOSIGNAL | SOCKET_DONTWAIT | if socket_vector { SOCKET_RIGHTS_MASK } else { 0 };
                 if socket_flags & !allowed != 0 {
                     return PipeRequest::Reply([EOPNOTSUPP, 0, 0, 0]);
                 }
@@ -336,7 +346,7 @@ impl PipeState {
                 let no_signal = socket_flags & MSG_NOSIGNAL != 0;
                 return PipeRequest::Io(PipeIo::Write {
                     index: output, count: size - prefix, large: false, stream, no_signal, remaining: 0,
-                    nonblocking: nonblocking(files),
+                    nonblocking: socket_flags & SOCKET_DONTWAIT != 0 || nonblocking(files),
                 });
             }
             READ | PIPE_READ_MORE => match file.ok().and_then(|file| files.queue(file, End::Read)) {

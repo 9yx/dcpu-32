@@ -18,6 +18,7 @@
 #define MSG_OOB 0x0001
 #define MSG_PEEK 0x0002
 #define MSG_CTRUNC 0x0008
+#define MSG_DONTWAIT 0x0040
 #define MSG_EOR 0x0080
 #define MSG_WAITALL 0x0100
 #define MSG_NOSIGNAL 0x4000
@@ -30,6 +31,8 @@
 #define SO_ERROR 4
 #define SO_SNDBUF 7
 #define SO_RCVBUF 8
+#define SO_RCVTIMEO 20
+#define SO_SNDTIMEO 21
 #define SO_ACCEPTCONN 30
 
 typedef unsigned short sa_family_t;
@@ -93,6 +96,7 @@ int accept4(int socket, struct sockaddr *address, socklen_t *length, int flags);
 int getsockname(int socket, struct sockaddr *address, socklen_t *length);
 int getpeername(int socket, struct sockaddr *address, socklen_t *length);
 int getsockopt(int socket, int level, int option, void *value, socklen_t *length);
+int setsockopt(int socket, int level, int option, const void *value, socklen_t length);
 int socketpair(int domain, int type, int protocol, int fds[2]);
 ssize_t send(int socket, const void *buffer, size_t length, int flags);
 ssize_t recv(int socket, void *buffer, size_t length, int flags);

@@ -10,7 +10,7 @@ use crate::{
     client::restart_deferred,
     protocol::{INLINE, PREAD_VECTOR, PWRITE_VECTOR, READ_VECTOR, WRITE_VECTOR, WRITE_VECTOR_MORE},
     transport::{call_vector, invoke},
-    EINVAL, EIO, ENOTSUP,
+    Message, EINVAL, EIO, ENOTSUP,
 };
 
 pub const IOV_MAX: usize = IO_VECTOR_MAX;
@@ -107,13 +107,17 @@ pub(crate) unsafe fn positioned_raw(
     } else {
         (CALL_WRITE_VECTOR, PREAD_VECTOR)
     };
+    let words = call_vector_at(grant, operation, fd, vectors as u32, count, offset as u64)?;
+    Ok(words[1] as usize)
+}
+
+pub(crate) fn call_vector_at(
+    grant: u32, operation: u32, fd: i32, table: u32, count: u32, offset: u64,
+) -> Result<Message, u32> {
     let mut prefix = [0; POSITIONED_VECTOR_BYTES];
     prefix[..8].copy_from_slice(&offset.to_le_bytes());
-    prefix[8..].copy_from_slice(&(vectors as u32).to_le_bytes());
-    let words = restart_deferred(|| {
-        call_vector(grant, operation, fd, prefix.as_ptr() as u32, count | POSITIONED_VECTOR)
-    })?;
-    Ok(words[1] as usize)
+    prefix[8..].copy_from_slice(&table.to_le_bytes());
+    restart_deferred(|| call_vector(grant, operation, fd, prefix.as_ptr() as u32, count | POSITIONED_VECTOR))
 }
 
 /// Read the offset of an authenticated, positioned vector request.

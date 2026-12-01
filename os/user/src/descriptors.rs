@@ -4,9 +4,9 @@ use crate::{
     resource::Rlimit,
     socket::{
         UnixAddress, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_STREAM, SOL_SOCKET, SOMAXCONN,
-        SO_ACCEPTCONN, SO_ERROR, SO_RCVBUF, SO_SNDBUF, SO_TYPE,
+        MAX_SOCKET_TIMEOUT, SO_ACCEPTCONN, SO_ERROR, SO_RCVBUF, SO_RCVTIMEO, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE,
     },
-    EAGAIN, EBADF, EINVAL, EMFILE, ENOPROTOOPT, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK,
+    EAGAIN, EBADF, EDOM, EINVAL, EMFILE, ENOPROTOOPT, ENOTCONN, ENOTSOCK, FD_CLOEXEC, FD_CLOFORK,
     F_DUPFD, F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK,
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
     O_DSYNC, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_WRONLY,
@@ -38,6 +38,7 @@ pub(crate) struct LocalSocket {
     pub(crate) peer: UnixAddress,
     connect_error: Option<(u32, bool)>,
     nonblocking: bool,
+    timeout: [u64; 2],
     refs: usize,
     backlog: u8,
     pending: [u8; SOMAXCONN],
@@ -47,7 +48,8 @@ pub(crate) struct LocalSocket {
 impl LocalSocket {
     fn new(nonblocking: bool, queues: Option<(usize, usize)>) -> Self {
         Self {
-            queues, binding: None, peer: UnixAddress::UNNAMED, connect_error: None, nonblocking, refs: 1,
+            queues, binding: None, peer: UnixAddress::UNNAMED, connect_error: None, nonblocking,
+            timeout: [0; 2], refs: 1,
             backlog: 0, pending: [0; SOMAXCONN], count: 0,
         }
     }
@@ -56,14 +58,33 @@ impl LocalSocket {
         self.connect_error.is_some_and(|(_, unread)| unread)
     }
 
-    pub(crate) fn option(&mut self, level: i32, name: i32) -> Result<u32, u32> {
+    pub(crate) fn option(&mut self, level: i32, name: i32) -> Result<u64, u32> {
         match (level, name) {
-            (SOL_SOCKET, SO_TYPE) => Ok(SOCK_STREAM as u32),
-            (SOL_SOCKET, SO_ACCEPTCONN) => Ok(u32::from(self.backlog != 0)),
-            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => Ok(pipe::CAPACITY as u32),
-            (SOL_SOCKET, SO_ERROR) => Ok(self.take_error()),
+            (SOL_SOCKET, SO_TYPE) => Ok(SOCK_STREAM as u64),
+            (SOL_SOCKET, SO_ACCEPTCONN) => Ok(u64::from(self.backlog != 0)),
+            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => Ok(pipe::CAPACITY as u64),
+            (SOL_SOCKET, SO_ERROR) => Ok(u64::from(self.take_error())),
+            (SOL_SOCKET, SO_RCVTIMEO) => Ok(self.timeout(End::Read)),
+            (SOL_SOCKET, SO_SNDTIMEO) => Ok(self.timeout(End::Write)),
             _ => Err(ENOPROTOOPT),
         }
+    }
+
+    pub(crate) fn timeout(&self, end: End) -> u64 {
+        self.timeout[end as usize]
+    }
+
+    pub(crate) fn set_timeout(&mut self, option: i32, duration: u64) -> Result<(), u32> {
+        let end = match option {
+            SO_RCVTIMEO => End::Read,
+            SO_SNDTIMEO => End::Write,
+            _ => return Err(ENOPROTOOPT),
+        };
+        if duration > MAX_SOCKET_TIMEOUT {
+            return Err(EDOM);
+        }
+        self.timeout[end as usize] = duration;
+        Ok(())
     }
 
     fn take_error(&mut self) -> u32 {
@@ -230,6 +251,13 @@ impl OpenFiles {
 
     pub(crate) fn is_nonblocking(&mut self, file: OpenFile) -> bool {
         *self.status(file)
+    }
+
+    pub(crate) fn socket_timeout(&mut self, file: OpenFile, end: End) -> u64 {
+        match file {
+            OpenFile::Socket(index) if !self.socket(index).nonblocking => self.socket(index).timeout(end),
+            _ => 0,
+        }
     }
 
     fn set_nonblocking(&mut self, file: OpenFile, nonblocking: bool) {
@@ -710,15 +738,15 @@ mod tests {
     fn socket_options_track_listening_without_consuming_the_error() {
         let mut socket = LocalSocket::new(false, None);
         assert_eq!(socket.option(SOL_SOCKET, SO_ACCEPTCONN), Ok(0));
-        assert_eq!(socket.option(SOL_SOCKET, SO_TYPE), Ok(SOCK_STREAM as u32));
+        assert_eq!(socket.option(SOL_SOCKET, SO_TYPE), Ok(SOCK_STREAM as u64));
         socket.backlog = 1;
         socket.connect_error = Some((crate::ECONNREFUSED, true));
         assert_eq!(socket.option(SOL_SOCKET, SO_ACCEPTCONN), Ok(1));
         for name in [SO_SNDBUF, SO_RCVBUF] {
-            assert_eq!(socket.option(SOL_SOCKET, name), Ok(pipe::CAPACITY as u32));
+            assert_eq!(socket.option(SOL_SOCKET, name), Ok(pipe::CAPACITY as u64));
         }
         assert_eq!(socket.option(0, SO_ERROR), Err(ENOPROTOOPT));
-        assert_eq!(socket.option(SOL_SOCKET, SO_ERROR), Ok(crate::ECONNREFUSED));
+        assert_eq!(socket.option(SOL_SOCKET, SO_ERROR), Ok(u64::from(crate::ECONNREFUSED)));
         assert_eq!(socket.option(SOL_SOCKET, SO_ERROR), Ok(0));
     }
 }

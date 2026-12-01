@@ -118,7 +118,9 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
         }
         let deadline = server.io_deadline();
         let wait_for_mapping_batch = server.is_mapping_write_deadline(deadline);
-        let Some(event) = receive_event_with_deadline(watch_uart, deadline, wait_for_mapping_batch) else { break; };
+        let priority_deadline = wait_for_mapping_batch || server.is_socket_io_deadline(deadline);
+        let Some(event) = receive_event_with_deadline(watch_uart, deadline, priority_deadline) else { break; };
+        let deadline_event = matches!(event, ServerEvent::Deadline);
         if watch_uart {
             if server.poll_terminal(get).is_err() {
                 return 1;
@@ -177,7 +179,8 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 return 1;
             }
         }
-        while let Some((caller, words)) = server.next_pipe_reply() {
+        let next_pipe = if deadline_event { Server::next_pipe_deadline_reply } else { Server::next_pipe_reply };
+        while let Some((caller, words)) = next_pipe(server) {
             if !reply_to_client(caller, words) {
                 return 1;
             }

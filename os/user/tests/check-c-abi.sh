@@ -421,6 +421,16 @@ int check_socket_options(int fd) {
     }
     return 1;
 }
+_Static_assert(sizeof(struct timeval) == 16 && __builtin_offsetof(struct timeval, tv_usec) == 8,
+               "socket timeout ABI");
+int check_socket_timeout(int fd) {
+    const struct timeval configured = {0, 250000, 0};
+    struct timeval actual;
+    socklen_t length = sizeof(actual);
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &configured, sizeof(configured)) == 0 &&
+           getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &actual, &length) == 0 &&
+           length == sizeof(actual) && actual.tv_sec == 0 && actual.tv_usec == configured.tv_usec;
+}
 _Static_assert(sizeof(struct msghdr) == 28 &&
                __builtin_offsetof(struct msghdr, msg_iov) == 8 &&
                __builtin_offsetof(struct msghdr, msg_flags) == 24, "msghdr ABI");

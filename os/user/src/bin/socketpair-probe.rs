@@ -26,6 +26,8 @@ use dcpu32_user::{
 mod unix_socket;
 #[path = "probes/socket_rights.rs"]
 mod socket_rights;
+#[path = "probes/socket_timeouts.rs"]
+mod socket_timeouts;
 
 dcpu32_user::entry!(run);
 static BROKEN_PIPE: AtomicBool = AtomicBool::new(false);
@@ -318,6 +320,7 @@ fn run() -> i32 {
     vector_messages();
     vector_waitall_carries_a_partial_iovec_into_the_next_grant();
     socket_rights::check();
+    socket_timeouts::check();
 
     let (a, b) = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOFORK, 0).unwrap();
     let child = fork().unwrap();

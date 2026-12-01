@@ -537,16 +537,51 @@ pub unsafe extern "C" fn getsockopt(
     if value.is_null() || length.is_null() {
         return failure(EFAULT) as c_int;
     }
-    status_result(crate::socket::getsockopt(fd, level, option).map(|result| {
-        let bytes = result.to_ne_bytes();
-        let capacity = unsafe { length.read() } as usize;
+    let write = |bytes: &[u8]| {
         unsafe {
+            let capacity = length.read() as usize;
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast(), capacity.min(bytes.len()));
             if capacity >= bytes.len() {
                 length.write(bytes.len() as c_uint);
             }
         }
-    }))
+    };
+    use crate::socket::{SO_RCVTIMEO, SO_SNDTIMEO, SOL_SOCKET};
+    if level == SOL_SOCKET && matches!(option, SO_RCVTIMEO | SO_SNDTIMEO) {
+        status_result(crate::socket::getsockopt_timeval(fd, level, option).map(|time| {
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&time.tv_sec.to_ne_bytes());
+            bytes[8..12].copy_from_slice(&time.tv_usec.to_ne_bytes());
+            write(&bytes);
+        }))
+    } else {
+        status_result(crate::socket::getsockopt(fd, level, option).map(|value| write(&value.to_ne_bytes())))
+    }
+}
+
+/// # Safety
+/// The option buffer must be readable through the supplied length.
+#[no_mangle]
+pub unsafe extern "C" fn setsockopt(
+    fd: c_int, level: c_int, option: c_int, value: *const c_void, length: c_uint,
+) -> c_int {
+    use crate::{select::Timeval, socket::{SO_RCVTIMEO, SO_SNDTIMEO, SOL_SOCKET}};
+    if level != SOL_SOCKET || !matches!(option, SO_RCVTIMEO | SO_SNDTIMEO) {
+        return failure(crate::ENOPROTOOPT as c_int) as c_int;
+    }
+    if value.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    const _: () = assert!(core::mem::size_of::<Timeval>() == 16);
+    if (length as usize) < core::mem::size_of::<Timeval>() {
+        return failure(crate::EINVAL as c_int) as c_int;
+    }
+    let time = value.cast::<Timeval>();
+    let time = unsafe { Timeval {
+        tv_sec: core::ptr::addr_of!((*time).tv_sec).read_unaligned(),
+        tv_usec: core::ptr::addr_of!((*time).tv_usec).read_unaligned(),
+    } };
+    status_result(crate::socket::setsockopt_timeval(fd, level, option, time))
 }
 
 /// # Safety

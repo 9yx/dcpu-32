@@ -3,12 +3,18 @@ use core::slice;
 
 use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, PREFIXED_VECTOR};
 
-use super::{MSG_CMSG_CLOEXEC, MSG_CMSG_CLOFORK, MSG_CTRUNC, MSG_NOSIGNAL, MSG_PEEK, MSG_WAITALL, SCM_MAX_FD};
+use super::{
+    nonblocking_flag, receive_deadline, MSG_CMSG_CLOEXEC, MSG_CMSG_CLOFORK, MSG_CTRUNC,
+    MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, MSG_WAITALL, SCM_MAX_FD,
+};
 use crate::{
     client::restart_deferred,
-    protocol::{SOCKET_RECV, SOCKET_RIGHTS_CLOEXEC, SOCKET_RIGHTS_CLOFORK, SOCKET_RIGHTS_SHIFT, SOCKET_SEND, SOCKET_VECTOR},
+    protocol::{
+        SOCKET_RECV, SOCKET_RECV_UNTIMED, SOCKET_RECV_UNTIL, SOCKET_RIGHTS_CLOEXEC, SOCKET_RIGHTS_CLOFORK,
+        SOCKET_RIGHTS_SHIFT, SOCKET_SEND, SOCKET_VECTOR,
+    },
     transport::call_vector,
-    uio::{after_prefix, with_read_vectors, with_write_vectors, IoVec, IOV_MAX},
+    uio::{after_prefix, call_vector_at, with_read_vectors, with_write_vectors, IoVec, IOV_MAX},
     Message, EINVAL, EIO, EMSGSIZE, EOPNOTSUPP,
 };
 
@@ -58,10 +64,14 @@ fn validate_vectors(vectors: *const IoVec, count: i32) -> Result<u32, u32> {
 }
 
 unsafe fn submit(
-    grant: u32, operation: u32, fd: i32, vectors: *const IoVec, count: u32, prefix: IoVec,
+    grant: u32, operation: u32, fd: i32, vectors: *const IoVec, count: u32, prefix: IoVec, deadline: Option<u64>,
 ) -> Result<Message, u32> {
     let invoke = |table: *const IoVec, window| {
-        restart_deferred(|| call_vector(grant, operation, fd, table as u32, window))
+        if let Some(deadline) = deadline {
+            call_vector_at(grant, operation, fd, table as u32, window, deadline)
+        } else {
+            restart_deferred(|| call_vector(grant, operation, fd, table as u32, window))
+        }
     };
     if prefix.iov_len == 0 {
         return invoke(vectors, count);
@@ -77,16 +87,16 @@ pub(crate) unsafe fn sendmsg_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &[i32],
 ) -> Result<usize, u32> {
     let count = validate_vectors(vectors, count)?;
-    if flags & !MSG_NOSIGNAL != 0 {
+    if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT) != 0 {
         return Err(EOPNOTSUPP);
     }
     if rights.len() > SCM_MAX_FD {
         return Err(EINVAL);
     }
-    let flags = (flags as u32) | ((rights.len() as u32) << SOCKET_RIGHTS_SHIFT);
+    let flags = ((flags & MSG_NOSIGNAL | nonblocking_flag(flags)) as u32) | ((rights.len() as u32) << SOCKET_RIGHTS_SHIFT);
     let operation = SOCKET_SEND | SOCKET_VECTOR | (flags << 16);
     let prefix = IoVec { iov_base: rights.as_ptr().cast_mut().cast(), iov_len: core::mem::size_of_val(rights) };
-    let words = unsafe { submit(CALL_READ_VECTOR, operation, fd, vectors, count, prefix) }?;
+    let words = unsafe { submit(CALL_READ_VECTOR, operation, fd, vectors, count, prefix, None) }?;
     let written = words[1] as usize;
     if written > IO_BUFFER_MAX - prefix.iov_len { Err(EIO) } else { Ok(written) }
 }
@@ -96,19 +106,28 @@ pub(crate) unsafe fn recvmsg_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &mut [i32],
 ) -> Result<ReceivedMessage, u32> {
     let count = validate_vectors(vectors, count)?;
-    if flags & !(MSG_PEEK | MSG_WAITALL | MSG_CMSG_CLOEXEC | MSG_CMSG_CLOFORK) != 0 {
+    if flags & !(MSG_PEEK | MSG_WAITALL | MSG_DONTWAIT | MSG_CMSG_CLOEXEC | MSG_CMSG_CLOFORK) != 0 {
         return Err(EOPNOTSUPP);
     }
     let peek = flags & MSG_PEEK;
+    let wait_all = flags & MSG_WAITALL != 0 && peek == 0;
+    let (deadline, wait_flag) = if wait_all && flags & MSG_DONTWAIT == 0 {
+        match receive_deadline(fd)? {
+            Some(deadline) => (Some(deadline), SOCKET_RECV_UNTIL),
+            None => (None, SOCKET_RECV_UNTIMED),
+        }
+    } else {
+        (None, 0)
+    };
     let capacity = rights.len().min(SCM_MAX_FD);
     let mut received_rights = [0; SCM_MAX_FD];
-    let socket_flags = (peek as u32) | ((capacity as u32) << SOCKET_RIGHTS_SHIFT)
+    let socket_flags = ((peek | nonblocking_flag(flags) | wait_flag) as u32) | ((capacity as u32) << SOCKET_RIGHTS_SHIFT)
         | u32::from(flags & MSG_CMSG_CLOEXEC != 0) * SOCKET_RIGHTS_CLOEXEC as u32
         | u32::from(flags & MSG_CMSG_CLOFORK != 0) * SOCKET_RIGHTS_CLOFORK as u32;
     let operation = SOCKET_RECV | SOCKET_VECTOR | (socket_flags << 16);
     let mut receive = |vectors, count| {
         let prefix = IoVec { iov_base: received_rights.as_mut_ptr().cast(), iov_len: capacity * 4 };
-        let [_, bytes, descriptors, flags] = unsafe { submit(CALL_WRITE_VECTOR, operation, fd, vectors, count, prefix) }?;
+        let [_, bytes, descriptors, flags] = unsafe { submit(CALL_WRITE_VECTOR, operation, fd, vectors, count, prefix, deadline) }?;
         let (bytes, descriptors, flags) = (bytes as usize, descriptors as usize, flags as i32);
         if bytes > IO_BUFFER_MAX - prefix.iov_len || descriptors > capacity || flags & !MSG_CTRUNC != 0 {
             return Err(EIO);
@@ -116,7 +135,7 @@ pub(crate) unsafe fn recvmsg_raw(
         rights[..descriptors].copy_from_slice(&received_rights[..descriptors]);
         Ok(ReceivedMessage { bytes, descriptors, flags })
     };
-    if flags & MSG_WAITALL == 0 || peek != 0 {
+    if !wait_all {
         return receive(vectors, count);
     }
 

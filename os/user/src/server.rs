@@ -81,6 +81,7 @@ struct ProcessFiles {
     pipe: PipeState,
     poll: PollRequest,
     socket_wait: Option<SocketWait>,
+    socket_deadline: Option<u64>,
     fifo_wait: Option<FifoOpenWait>,
     lock_wait: Option<crate::record_locks::Record>,
 }
@@ -98,6 +99,7 @@ impl ProcessFiles {
             pipe: PipeState::new(),
             poll: PollRequest::new(),
             socket_wait: None,
+            socket_deadline: None,
             fifo_wait: None,
             lock_wait: None,
         }
@@ -373,6 +375,16 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let copy_input = self.copy_input;
         let copy_output = self.copy_caller;
+        if request[0] == SOCKET_RECV_DEADLINE && request[2..] == [0, 0] {
+            let result = process.descriptors.get(request[1]).and_then(|file| {
+                if !matches!(file, OpenFile::Socket(_)) {
+                    return Err(crate::ENOTSOCK);
+                }
+                let timeout = self.files.socket_timeout(file, End::Read);
+                crate::socket::timeout_deadline(timeout, self.poll_clock).map(Option::unwrap_or_default)
+            });
+            return Some(socket_value_reply(result));
+        }
         if operation == SOCKET_ACCEPT {
             let flags = (request[0] & !0xffff) >> SOCKET_ACCEPT_FLAGS_SHIFT;
             if flags & !SOCKET_FLAGS != 0 {
@@ -381,11 +393,30 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let args = AcceptRequest { fd: request[1], size: request[3] as usize, flags };
             let reply = Self::accept_socket(process, &mut self.files, args, copy_output);
             if reply.is_none() {
+                let timeout = process.descriptors.get(args.fd).ok()
+                    .map_or(0, |file| self.files.socket_timeout(file, End::Read));
+                match crate::socket::timeout_deadline(timeout, self.poll_clock) {
+                    Ok(deadline) => process.socket_deadline = deadline,
+                    Err(errno) => return Some([errno, 0, 0, 0]),
+                }
                 process.socket_wait = Some(SocketWait::Accept(args));
                 self.pending_io |= 1 << slot;
             }
             return reply;
         }
+        let receive_wait = if operation == SOCKET_RECV && request[0] & SOCKET_VECTOR != 0 {
+            (request[0] >> 16) as i32 & (SOCKET_RECV_UNTIL | SOCKET_RECV_UNTIMED)
+        } else { 0 };
+        let fixed_deadline = match receive_wait {
+            SOCKET_RECV_UNTIL => match (self.vector_offset)(caller, true) {
+                Ok(deadline) if deadline > 0 => Some(Some(deadline as u64)),
+                Ok(_) => return Some([EINVAL, 0, 0, 0]),
+                Err(errno) => return Some([errno, 0, 0, 0]),
+            },
+            SOCKET_RECV_UNTIMED => Some(None),
+            0 => None,
+            _ => return Some([EINVAL, 0, 0, 0]),
+        };
         match process.pipe.prepare(request, &mut process.descriptors, &mut self.files, |bytes| {
             copy_input(caller, bytes)
         }) {
@@ -394,6 +425,20 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     copy_output(caller, bytes)
                 });
                 if reply.is_none() {
+                    let deadline = if let Some(deadline) = fixed_deadline {
+                        Ok(deadline)
+                    } else {
+                        let timeout = process.descriptors.get(request[1]).ok()
+                            .map_or(0, |file| self.files.socket_timeout(file, io.end()));
+                        crate::socket::timeout_deadline(timeout, self.poll_clock)
+                    };
+                    match deadline {
+                        Ok(deadline) => process.socket_deadline = deadline,
+                        Err(errno) => {
+                            process.pipe.cancel();
+                            return Some([errno, 0, 0, 0]);
+                        }
+                    }
                     self.pending_io |= 1 << slot;
                 }
                 return reply;
@@ -501,6 +546,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.exec.reset(&mut self.fs);
                 process.pipe.reset();
                 process.socket_wait = None;
+                process.socket_deadline = None;
                 process.fifo_wait = None;
                 process.lock_wait = None;
                 self.pending_io &= !(1 << slot);
@@ -524,6 +570,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.terminal_writers &= !(1 << slot);
         self.terminal_drainers &= !(1 << slot);
         self.pending_io &= !(1 << slot);
+        self.processes[slot].socket_deadline = None;
         if let Some(wait) = self.processes[slot].fifo_wait.take() {
             let _ = self.processes[slot].descriptors.close(wait.fd, &mut self.files);
             return true;
@@ -582,7 +629,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     fn accept_socket(
         process: &mut ProcessFiles, files: &mut OpenFiles, args: AcceptRequest,
-        copy: fn(u32, &[u8]) -> Result<(), u32>,
+        copy: impl FnOnce(u32, &[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         let result = process.descriptors.accept(args.fd, args.flags, files, |address| {
             let count = args.size.min(address.len());
@@ -598,15 +645,43 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     pub fn io_deadline(&self) -> Option<u64> {
         self.poll_deadline().into_iter().chain(self.files.connect_deadline())
             .chain(self.terminal_deadline()).chain(self.mapping_release_deadline)
-            .chain(self.mapping_write_deadline).min()
+            .chain(self.mapping_write_deadline).chain(self.socket_io_deadline()).min()
+    }
+
+    fn socket_io_deadline(&self) -> Option<u64> {
+        let mut pending = self.pending_io;
+        let mut earliest = None;
+        while pending != 0 {
+            let slot = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            if let Some(deadline) = self.processes[slot].socket_deadline {
+                earliest = Some(earliest.map_or(deadline, |other: u64| other.min(deadline)));
+            }
+        }
+        earliest
+    }
+
+    pub fn is_socket_io_deadline(&self, deadline: Option<u64>) -> bool {
+        deadline.is_some_and(|deadline| {
+            self.socket_io_deadline() == Some(deadline) || self.files.has_timed_connect_deadline(deadline)
+        })
     }
 
     pub fn next_pipe_reply(&mut self) -> Option<(u32, Message)> {
+        self.next_pipe_completion(false)
+    }
+
+    pub fn next_pipe_deadline_reply(&mut self) -> Option<(u32, Message)> {
+        self.next_pipe_completion(true)
+    }
+
+    fn next_pipe_completion(&mut self, deadline_event: bool) -> Option<(u32, Message)> {
         self.files.advance_connects(self.poll_clock);
         if self.pending_io == 0 {
             return None;
         }
         let copy_output = self.copy_caller;
+        let mut now = None;
         for i in 0..MAX_TASKS {
             let slot = (self.next_pending + i) % MAX_TASKS;
             if self.pending_io & (1 << slot) == 0 {
@@ -614,9 +689,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             let process = &mut self.processes[slot];
             let caller = process.pid;
+            let mut interrupted_copy = false;
+            let mut copy = |pid, bytes: &[u8]| {
+                let result = copy_output(pid, bytes);
+                interrupted_copy = result == Err(crate::EAGAIN);
+                result
+            };
             let reply = match process.socket_wait {
                 Some(SocketWait::Accept(args)) => {
-                    Self::accept_socket(process, &mut self.files, args, copy_output)
+                    Self::accept_socket(process, &mut self.files, args, &mut copy)
                 }
                 Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
                     [result.err().unwrap_or(0), 0, 0, 0]
@@ -630,13 +711,24 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                             .then_some([0, wait.fd, 0, 0])
                     } else {
                         process.pipe.resume(&mut process.descriptors, &mut self.files, self.scratch, |bytes| {
-                            copy_output(caller, bytes)
+                            copy(caller, bytes)
                         })
                     }
                 }
             };
+            let reply = reply.or_else(|| {
+                let deadline = process.socket_deadline.filter(|_| deadline_event && !interrupted_copy)?;
+                let errno = match *now.get_or_insert_with(self.poll_clock) {
+                    Ok(now) if now < deadline => return None,
+                    Ok(_) => crate::EAGAIN,
+                    Err(errno) => errno,
+                };
+                process.pipe.cancel();
+                Some([errno, 0, 0, 0])
+            });
             if let Some(reply) = reply {
                 process.socket_wait = None;
+                process.socket_deadline = None;
                 process.fifo_wait = None;
                 process.lock_wait = None;
                 self.pending_io &= !(1 << slot);
@@ -675,6 +767,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.exec.reset(&mut self.fs);
         old.pipe.reset();
         old.socket_wait = None;
+        old.socket_deadline = None;
         old.fifo_wait = None;
         old.lock_wait = None;
         self.pending_io &= !(1 << slot);
@@ -787,7 +880,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 .and_then(|flags| self.descriptors.socket(flags, self.files)),
             SOCKET_BIND if header == SOCKET_BIND => self.bind_socket(caller, fd, hi as usize).map(|()| 0),
             SOCKET_LISTEN if header == SOCKET_LISTEN => self.descriptors.listen(fd, lo as i32, self.files),
-            SOCKET_GETOPT if header == SOCKET_GETOPT => self.socket_option(fd, lo as i32, hi as i32),
+            SOCKET_GETOPT if header == SOCKET_GETOPT => return socket_value_reply(self.socket_option(fd, lo as i32, hi as i32)),
+            SOCKET_SET_TIMEOUT => self.descriptors.socket_index(fd).and_then(|index| {
+                let duration = u64::from(lo) | (u64::from(hi) << 32);
+                self.files.socket(index).set_timeout((header >> 16) as i32, duration).map(|()| 0)
+            }),
             SOCKET_NAME | SOCKET_PEER if header == (header & 0xffff) => {
                 self.socket_name(caller, fd, hi as usize, header == SOCKET_PEER)
             }
@@ -1612,7 +1709,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.files.start_connect(index, inode, clock).map(|wait| wait.then_some(index))
     }
 
-    fn socket_option(&mut self, fd: u32, level: i32, option: i32) -> Result<u32, u32> {
+    fn socket_option(&mut self, fd: u32, level: i32, option: i32) -> Result<u64, u32> {
         let index = self.descriptors.socket_index(fd)?;
         self.files.socket(index).option(level, option)
     }
@@ -2046,6 +2143,13 @@ fn open_terminal(session: Result<u32, u32>) -> Result<(), u32> {
     session.map(|_| ()).map_err(|errno| if errno == ENOTTY { ENXIO } else { errno })
 }
 
+fn socket_value_reply(result: Result<u64, u32>) -> Message {
+    match result {
+        Ok(value) => [0, value as u32, (value >> 32) as u32, 0],
+        Err(errno) => [errno, 0, 0, 0],
+    }
+}
+
 fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
     let [a, b, c, d, e, f, g, h] = bytes;
     [0, count, u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])]
@@ -2055,6 +2159,40 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn socket_deadline_respects_ready_io_and_does_not_replace_a_pending_interrupt() {
+        use crate::{socket::{AF_UNIX, SOCK_STREAM, SO_RCVTIMEO}, EAGAIN};
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static NOW: AtomicU32 = AtomicU32::new(100);
+        let mut scratch = [0; 32];
+        let mut server = Server::with_process_ops(NoDisk, |_| Ok(3), |_, _, _| unreachable!(), &mut scratch)
+            .with_poll_clock(|| Ok(u64::from(NOW.load(Relaxed))))
+            .with_buffer_copy(|_, _| Err(EAGAIN));
+        let request = |server: &mut Server<'_, NoDisk>, pid, words| {
+            server.request(pid, words, |_| unreachable!(), |_| unreachable!())
+        };
+        let [_, reader, writer, _] = request(&mut server, 1, [SOCKETPAIR, AF_UNIX as u32, SOCK_STREAM as u32, 0]).unwrap();
+        let set = [SOCKET_SET_TIMEOUT | (SO_RCVTIMEO as u32) << 16, reader, 50, 0];
+        assert_eq!(request(&mut server, 1, set), Some([0; 4]));
+        assert_eq!(request(&mut server, 1, [FORK, 0, 0, 0]), Some([0, 3, 0, 0]));
+        assert_eq!(request(&mut server, 1, [READ_BUFFER, reader, 0, 10]), None);
+        assert_eq!(server.io_deadline(), Some(150));
+        assert!(server.has_interruptible_wait(1));
+        NOW.store(150, Relaxed);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(server.next_pipe_deadline_reply(), Some((1, [EAGAIN, 0, 0, 0])));
+        assert_eq!(server.io_deadline(), None);
+
+        assert_eq!(request(&mut server, 1, [READ_BUFFER, reader, 0, 10]), None);
+        assert_eq!(request(&mut server, 3, [WRITE | 1 << 16, writer, u32::from(b'x'), 0]), Some([0, 1, 0, 0]));
+        NOW.store(200, Relaxed);
+        assert_eq!(server.next_pipe_deadline_reply(), None);
+        assert!(server.cancel_io(1));
+        assert_eq!(server.io_deadline(), None);
+        let read = [READ | 1 << 16, reader, 0, 0];
+        assert_eq!(request(&mut server, 1, read), Some(read_reply(READ_PIPE | 1, *b"x\0\0\0\0\0\0\0")));
+    }
 
     #[test]
     fn realpath_checks_exchange_lengths_and_rejects_nul_in_the_request() {

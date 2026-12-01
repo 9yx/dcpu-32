@@ -1,7 +1,7 @@
 //! Connection attempts retained by the open socket descriptions.
 
 use super::{LocalSocket, OpenFiles, SOCKETS};
-use crate::{pipe::End, EAGAIN, EALREADY, ECONNREFUSED, EINPROGRESS, EINVAL, EISCONN,
+use crate::{pipe::End, socket::timeout_deadline, EAGAIN, EALREADY, ECONNREFUSED, EINPROGRESS, EINVAL, EISCONN,
     ENFILE, ENOTCONN, ETIMEDOUT};
 
 const TIMEOUT_MICROS: u64 = 5_000_000;
@@ -11,6 +11,7 @@ struct Attempt {
     socket: usize,
     inode: u64,
     deadline: u64,
+    timed: bool,
 }
 
 /// One attempt per socket, in submission order. A full listener does not
@@ -22,7 +23,7 @@ pub(super) struct ConnectQueue {
 
 impl ConnectQueue {
     pub(super) const fn new() -> Self {
-        Self { attempts: [Attempt { socket: 0, inode: 0, deadline: 0 }; SOCKETS], len: 0 }
+        Self { attempts: [Attempt { socket: 0, inode: 0, deadline: 0, timed: false }; SOCKETS], len: 0 }
     }
 
     fn position(&self, socket: usize) -> Option<usize> {
@@ -44,6 +45,14 @@ impl ConnectQueue {
 impl OpenFiles {
     pub(crate) fn connecting(&self, socket: usize) -> bool {
         self.connects.position(socket).is_some()
+    }
+
+    pub(crate) fn timed_connect(&self, socket: usize) -> bool {
+        self.connects.position(socket).is_some_and(|position| self.connects.attempts[position].timed)
+    }
+
+    pub(crate) fn has_timed_connect_deadline(&self, deadline: u64) -> bool {
+        self.connects.attempts[..self.connects.len].iter().any(|attempt| attempt.timed && attempt.deadline == deadline)
     }
 
     pub(crate) fn check_connect(&mut self, index: usize) -> Result<(), u32> {
@@ -68,11 +77,14 @@ impl OpenFiles {
         match self.try_connect(index, inode) {
             Ok(()) => Ok(false),
             Err(EAGAIN | ENFILE) => {
-                let deadline = clock()?.saturating_add(TIMEOUT_MICROS).min(u64::MAX - 1);
+                let socket = self.socket(index);
+                let nonblocking = socket.nonblocking;
+                let timeout = if nonblocking { 0 } else { socket.timeout(End::Write) };
+                let deadline = timeout_deadline(if timeout == 0 { TIMEOUT_MICROS } else { timeout }, clock)?.unwrap();
                 let queue = &mut self.connects;
-                queue.attempts[queue.len] = Attempt { socket: index, inode, deadline };
+                queue.attempts[queue.len] = Attempt { socket: index, inode, deadline, timed: timeout != 0 };
                 queue.len += 1;
-                if self.socket(index).nonblocking { Err(EINPROGRESS) } else { Ok(true) }
+                if nonblocking { Err(EINPROGRESS) } else { Ok(true) }
             }
             Err(errno) => Err(errno),
         }
@@ -89,14 +101,19 @@ impl OpenFiles {
         let now = clock();
         let mut position = 0;
         while position < self.connects.len {
-            let Attempt { socket, inode, deadline } = self.connects.attempts[position];
+            let Attempt { socket, inode, deadline, timed } = self.connects.attempts[position];
+            let due = now.is_ok_and(|now| now >= deadline);
             let result = now.and_then(|now| {
-                if now >= deadline { Err(ETIMEDOUT) } else { self.try_connect(socket, inode) }
+                if now >= deadline && !timed { Err(ETIMEDOUT) } else { self.try_connect(socket, inode) }
             });
-            if matches!(result, Err(EAGAIN | ENFILE)) && now.is_ok() {
-                position += 1;
-                continue;
-            }
+            let result = match result {
+                Err(EAGAIN | ENFILE) if now.is_ok() && !due => {
+                    position += 1;
+                    continue;
+                }
+                Err(EAGAIN | ENFILE) if due && timed => Err(EAGAIN),
+                other => other,
+            };
             self.connects.remove(position);
             if let Err(errno) = result {
                 self.socket(socket).connect_error = Some((errno, true));

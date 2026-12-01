@@ -132,6 +132,9 @@ pub(crate) const SOCKET_RIGHTS_SHIFT: u32 = 2;
 pub(crate) const SOCKET_RIGHTS_MASK: i32 = 0x3f << SOCKET_RIGHTS_SHIFT;
 pub(crate) const SOCKET_RIGHTS_CLOEXEC: i32 = 1 << 8;
 pub(crate) const SOCKET_RIGHTS_CLOFORK: i32 = 1 << 9;
+pub(crate) const SOCKET_DONTWAIT: i32 = 1 << 10;
+pub(crate) const SOCKET_RECV_UNTIL: i32 = 1 << 11;
+pub(crate) const SOCKET_RECV_UNTIMED: i32 = 1 << 12;
 pub(crate) const SOCKET: u32 = 79;
 pub(crate) const SOCKET_BIND: u32 = 80;
 pub(crate) const SOCKET_NAME: u32 = 81;
@@ -189,6 +192,10 @@ pub(crate) const PWRITE_VECTOR: u32 = 118;
 // The *at grant carries flags, mode, and the shared memory name.
 pub(crate) const SHM_OPEN: u32 = 119;
 pub(crate) const SHM_UNLINK: u32 = 120;
+// Set a SOL_SOCKET timeout. The upper half is the option and X/Y are microseconds.
+pub(crate) const SOCKET_SET_TIMEOUT: u32 = 121;
+// Snapshot an absolute receive deadline for a multi-request recv(MSG_WAITALL).
+pub(crate) const SOCKET_RECV_DEADLINE: u32 = 122;
 
 pub(crate) const fn terminal_path(device: crate::terminal::TerminalDevice) -> &'static core::ffi::CStr {
     use crate::terminal::TerminalDevice;

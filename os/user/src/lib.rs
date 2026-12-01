@@ -78,6 +78,7 @@ pub use pipe::PIPE_BUF;
 pub const EIO: u32 = 5;
 pub const ENXIO: u32 = 6;
 pub const EINVAL: u32 = 22;
+pub const EDOM: u32 = 33;
 pub const EEXIST: u32 = 17;
 pub const EXDEV: u32 = 18;
 pub const ENODEV: u32 = 19;
