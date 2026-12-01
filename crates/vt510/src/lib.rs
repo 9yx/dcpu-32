@@ -370,7 +370,7 @@ impl Terminal {
                 _ => self.reply("?64;1;6;21;42c", out),
             },
             b'>' => self.reply(">61;10;1c", out),
-            b'=' if self.conformance != 61 => self.string_reply("!|00000000", out),
+            b'=' if self.conformance == 64 => self.string_reply("!|00000000", out),
             _ => {}
         }
     }
@@ -749,6 +749,23 @@ mod tests {
         assert_eq!(t.feed(b"\x1b[2,q\x1b G\x9bc"), b"\x1b[?6c");
         assert_eq!(t.feed(b"\x9b5,q\x9bc\x9b>c"), b"\x9b?62;1;2;7;8;9c\x9b>61;10;1c");
         assert_eq!(t.feed(b"\x1bc\x1b[c"), b"\x1b[?64;1;6;21;42c");
+    }
+
+    #[test]
+    fn unit_id_report_follows_operating_level_and_control_encoding() {
+        let mut t = Terminal::default();
+        for level in [64, 63, 62, 61, 64] {
+            for encoding in [1, 2] {
+                t.feed(format!("\x1b[{level};{encoding}\"p\x1b[2,q").as_bytes());
+                let expected: &[u8] = match (level, encoding) {
+                    (64, 1) => b"\x1bP!|00000000\x1b\\",
+                    (64, 2) => b"\x90!|00000000\x9c",
+                    _ => b"",
+                };
+                assert_eq!(t.feed(b"\x1b[=c"), expected);
+                assert_eq!(t.feed(b"\x1b[=0c"), expected);
+            }
+        }
     }
 
     #[test]
