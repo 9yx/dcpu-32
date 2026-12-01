@@ -66,6 +66,11 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
                 write(1, b"exFAT link timestamps ok\n").unwrap();
                 exit(0);
             }
+            Some(b"--dir-times") => {
+                check_directory_read_times();
+                write(1, b"exFAT directory timestamps ok\n").unwrap();
+                exit(0);
+            }
             Some(b"--map-verify") => {
                 let reader = open(mapped_durable_path(), O_RDONLY).unwrap();
                 check_mapped_contents(reader, MappedSync::from_arg(args.get(2)).data_only());
@@ -726,6 +731,63 @@ fn check_link_times() {
     assert_eq!(read.st_atim, at(8));
     assert_eq!((read.st_mtim, read.st_ctim), (existing.st_mtim, existing.st_ctim));
     assert_eq!(fstatat(dir, b"hello", 0).unwrap(), target);
+    close(dir).unwrap();
+}
+
+fn check_directory_read_times() {
+    use dcpu32_user::{
+        ffi::{closedir, fdopendir, readdir, rewinddir}, mkdirat,
+        time::{clock_settime, CLOCK_REALTIME},
+    };
+    let root: &[u8] = if stat(b"/storage/data/hello").is_ok() { b"/storage/data" } else { b"/" };
+    let dir = open(root, O_RDONLY | O_DIRECTORY).unwrap();
+    let at = |offset: i64| Timespec::new(1_700_000_000 + offset, 0);
+    let set = |offset| clock_settime(CLOCK_REALTIME, at(offset)).unwrap();
+    set(0);
+    mkdirat(dir, b"listing", 0o700).unwrap();
+    mkdirat(dir, b"empty-listing", 0o700).unwrap();
+    let fd = openat(dir, b"listing", O_RDONLY | O_DIRECTORY, 0).unwrap();
+    for name in [b"first".as_slice(), b"second"] {
+        close(openat(fd, name, O_CREAT | O_EXCL | O_WRONLY, 0o600).unwrap()).unwrap();
+    }
+    let before = fstat(fd).unwrap();
+    let assert_times = |offset| {
+        let info = fstat(fd).unwrap();
+        assert_eq!(info.st_atim, at(offset));
+        assert_eq!((info.st_mtim, info.st_ctim), (before.st_mtim, before.st_ctim));
+    };
+
+    let stream = fdopendir(fd);
+    assert!(!stream.is_null());
+    set(4);
+    assert_times(0);
+    assert!(!unsafe { readdir(stream) }.is_null());
+    assert_times(4);
+    set(8);
+    assert!(!unsafe { readdir(stream) }.is_null());
+    assert_times(4);
+
+    set(12);
+    unsafe { rewinddir(stream) };
+    assert_times(4);
+    assert!(!unsafe { readdir(stream) }.is_null());
+    assert_times(12);
+
+    // Refill past the last returned entry reads the directory's end marker.
+    assert!(!unsafe { readdir(stream) }.is_null());
+    set(16);
+    assert!(unsafe { readdir(stream) }.is_null());
+    assert_times(16);
+    assert_eq!(unsafe { closedir(stream) }, 0);
+
+    let empty = openat(dir, b"empty-listing", O_RDONLY | O_DIRECTORY, 0).unwrap();
+    let before = fstat(empty).unwrap();
+    set(20);
+    assert_eq!(read_dir(empty, &mut [DirEntry::EMPTY], 0), Ok(0));
+    let after = fstat(empty).unwrap();
+    assert_eq!(after.st_atim, at(20));
+    assert_eq!((after.st_mtim, after.st_ctim), (before.st_mtim, before.st_ctim));
+    close(empty).unwrap();
     close(dir).unwrap();
 }
 

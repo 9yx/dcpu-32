@@ -2544,17 +2544,6 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         let Some(now) = self.now()? else {
             return Ok(());
         };
-        if entry.is_directory() {
-            let [access, modified, created] = entry.times();
-            let due = now.tv_sec > access.tv_sec
-                && (access.tv_sec <= modified.tv_sec
-                    || access.tv_sec <= created.tv_sec
-                    || now.tv_sec - access.tv_sec >= 86_400);
-            if parent.is_none() || !due {
-                return Ok(());
-            }
-        }
-
         let times = [TimeUpdate::Explicit(now), TimeUpdate::Omit];
         let Some(parent) = parent else {
             // An unlinked file still has metadata on its live fid.

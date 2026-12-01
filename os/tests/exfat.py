@@ -642,6 +642,13 @@ with TemporaryDirectory() as directory:
             disk.write_bytes(mapped_volume)
             check_mapped_writeback(prefix, profile, option)
             run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
+        disk = directory / "dir-times.img"
+        disk.write_bytes(regular_disk.read_bytes())
+        command = prefix + b"/bin/exfat-probe --dir-times"
+        result = boot(command + b"\nexit $?\n", "--disk", profile)
+        assert result.stdout == (b"$ " + command + b"\nexFAT directory timestamps ok\n"
+                                 b"$ exit $?\nconsole: stopped\n"), result
+        run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
         disk = directory / "link-times.img"
         disk.write_bytes(regular_disk.read_bytes())
         command = prefix + b"/bin/exfat-probe --link-times"

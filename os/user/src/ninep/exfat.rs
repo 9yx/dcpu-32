@@ -1103,8 +1103,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         if !parent.is_directory() {
             return Err(ENOTDIR);
         }
-        let from_start = offset == 0;
-        let mut emitted = false;
+        let accessed = offset < parent.stream.data_length;
         let mut utf16 = [0; 255];
         let mut utf8 = [0; 255 * 3];
         while let Some(entry) = self
@@ -1129,10 +1128,9 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             }) {
                 break;
             }
-            emitted = true;
         }
-        // An empty listing still reads the directory at its initial offset.
-        if emitted || (from_start && offset == 0) {
+        // A scan can read the end marker without returning any entries.
+        if accessed {
             self.record_access(node);
         }
         Ok(())
