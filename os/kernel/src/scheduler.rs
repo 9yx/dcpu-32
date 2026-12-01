@@ -1170,6 +1170,13 @@ impl Kernel {
                 let [_, _, start, len] = frame.payload();
                 self.call_buffer(SERVER, caller, start, len);
             }
+            (dcpu32_os_abi::CALLER_VECTOR_OFFSET, SERVER) => {
+                let [direction, c, x, y] = frame.payload();
+                if direction > 1 || c != 0 || x != 0 || y != 0 {
+                    return self.tasks[SERVER].error(EINVAL);
+                }
+                self.vector_offset(direction != 0);
+            }
             (CALL_READ_VECTOR | CALL_WRITE_VECTOR, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 self.call_vector(caller, &mut transfer);
             }
@@ -2448,6 +2455,7 @@ mod tests {
             (SERVER, 3, 1),
             (SERVER, 4, 0),
             (CLIENT, 99, 1),
+            (CLIENT, dcpu32_os_abi::CALLER_VECTOR_OFFSET, 1),
         ] {
             let mut kernel = boot();
             kernel.current = task;
@@ -2456,6 +2464,74 @@ mod tests {
             assert_eq!(kernel.tasks[task].state, State::Ready);
             assert_eq!(kernel.tasks[1 - task].frame.payload(), [0; 4]);
         }
+    }
+
+    #[test]
+    fn positioned_vector_offset_is_frozen_and_bound_to_the_active_grant() {
+        use dcpu32_os_abi::{CALLER_VECTOR_OFFSET, POSITIONED_VECTOR};
+        use vectors::VectorSpan;
+
+        let mut kernel = boot();
+        let caller = kernel.tasks[CLIENT].pid;
+        let offset = 0x1234_5678_89ab_cdefu64;
+        let mut prefix = [0; 12];
+        prefix[..8].copy_from_slice(&offset.to_le_bytes());
+        prefix[8..].copy_from_slice(&0x7000u32.to_le_bytes());
+        let mut source = VectorSpan { address: 0x9000, length: 10 };
+        kernel.current = CLIENT;
+        kernel.tasks[CLIENT].frame.complete(
+            CALL_WRITE_VECTOR, SERVER_PID, [117, 6, 0x5ffc, POSITIONED_VECTOR | 1],
+        );
+        kernel.syscall(
+            |_, _| unreachable!(), |_| unreachable!(),
+            |operation| {
+                match operation {
+                    BufferOperation::ReadUser { address: 0x5ffc, output, .. } => output.copy_from_slice(&prefix),
+                    BufferOperation::Describe { address: 0x7000, spans, .. } => spans[0] = source,
+                    _ => unreachable!(),
+                }
+                Ok(())
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(kernel.tasks[CLIENT].state, State::Sending);
+        prefix.fill(0);
+        source.address = 0xa000;
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [117, 6, 0, 10]);
+        for (pid, direction) in [(caller + MAX_TASKS as u32, 1), (caller, 0)] {
+            run(&mut kernel, SERVER, CALLER_VECTOR_OFFSET, pid, [direction, 0, 0, 0]);
+            assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
+            assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+        }
+        run(&mut kernel, SERVER, CALLER_VECTOR_OFFSET, caller, [1, 0, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [offset as u32, (offset >> 32) as u32, 0, 0]);
+        kernel.copy_vector(CLIENT, true, 0xb000, 10, &mut |operation| {
+            let BufferOperation::Vector(vector) = operation else { unreachable!() };
+            assert_ne!(vector.spans[0].address, source.address);
+            assert_eq!(vector.spans[0].address, 0x9000);
+            assert_eq!(vector.offset, 0);
+            Ok(())
+        });
+        run(&mut kernel, SERVER, CALLER_VECTOR_OFFSET, caller, [1, 0, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [offset as u32, (offset >> 32) as u32, 0, 0]);
+
+        run(&mut kernel, SERVER, 3, caller, [0; 4]);
+        kernel.current = CLIENT;
+        kernel.tasks[CLIENT].frame.complete(CALL_WRITE_VECTOR, SERVER_PID, [117, 6, 0x7000, 1]);
+        kernel.syscall(
+            |_, _| unreachable!(), |_| unreachable!(),
+            |operation| {
+                let BufferOperation::Describe { spans, .. } = operation else { unreachable!() };
+                spans[0] = source;
+                Ok(())
+            },
+            |_| unreachable!(),
+        );
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, CALLER_VECTOR_OFFSET, caller, [1, 0, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
     }
 
     fn run(kernel: &mut Kernel, slot: usize, op: u32, a: u32, words: [u32; 4]) {

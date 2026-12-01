@@ -157,6 +157,12 @@ pub const P_PID: u32 = 1;
 pub const P_PGID: u32 = 2;
 pub const IO_VECTOR_MAX: usize = 16;
 pub const IO_BUFFER_MAX: usize = 4096;
+/// When set in Y, X points to a little-endian i64 offset and a u32 span table address.
+pub const POSITIONED_VECTOR: u32 = 1 << 31;
+pub const POSITIONED_VECTOR_BYTES: usize = 12;
+/// POSIX service operation. A is the current caller PID, B is one for a
+/// destination vector or zero for a source vector. Returns the offset in B/C.
+pub const CALLER_VECTOR_OFFSET: u32 = 80;
 pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;
 pub const WCONTINUED: u32 = 4;

@@ -2,11 +2,11 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, SERVER_PID};
+use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, POSITIONED_VECTOR, SERVER_PID};
 use dcpu32_user::{
-    close, dup, exit, fcntl, fork, lseek, open_mode, pipe, read, readv, unlink, waitpid, write, writev,
+    close, dup, exit, fcntl, fork, lseek, open_mode, pipe, preadv, pwritev, read, readv, unlink, waitpid, write, writev,
     ffi, tcgetattr, tcsetattr, termios::{ECHO, TCSANOW}, uio::{IoVec, IOV_MAX}, EAGAIN, EBADF, F_SETFL, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC,
-    PIPE_BUF, SEEK_CUR, SEEK_SET,
+    ESPIPE, O_APPEND, PIPE_BUF, SEEK_CUR, SEEK_SET,
 };
 
 dcpu32_user::entry!(run);
@@ -17,6 +17,8 @@ const EINVAL: u32 = 22;
 const EFAULT: u32 = 14;
 const READ_VECTOR: u32 = 88;
 const WRITE_VECTOR: u32 = 89;
+const PREAD_VECTOR: u32 = 117;
+const PWRITE_VECTOR: u32 = 118;
 const FIRST: usize = IO_BUFFER_MAX + 183;
 const SECOND: usize = IO_BUFFER_MAX + 91;
 const RECORD: usize = FIRST + SECOND;
@@ -27,6 +29,7 @@ fn run() -> i32 {
     assert_eq!(writev(1, &[b"" as &[u8]; IOV_MAX + 1]), Err(EINVAL));
     assert_eq!(writev(-1, &[b""]), Err(EBADF));
     file_vectors();
+    positioned_vectors();
     file_size::check(b"/tmp/file-size-limit");
     pipe_vectors();
     large_pipe_vector();
@@ -109,6 +112,73 @@ fn raw_vector(call: u32, op: u32, fd: i32, entries: &[[u32; 2]]) -> [u32; 4] {
     }.words
 }
 
+fn raw_positioned(call: u32, op: u32, fd: i32, entries: &[[u32; 2]], offset: i64) -> [u32; 4] {
+    let prefix = [offset as u32, ((offset as u64) >> 32) as u32, entries.as_ptr() as u32];
+    unsafe {
+        dcpu32_guest::syscall(call, SERVER_PID, [
+            op, fd as u32, prefix.as_ptr() as u32, POSITIONED_VECTOR | entries.len() as u32,
+        ])
+    }.words
+}
+
+fn positioned_vectors() {
+    let name = b"/tmp/positioned-vector";
+    let file = open_mode(name, O_CREAT | O_RDWR | O_TRUNC | O_APPEND, 0o600).unwrap();
+    let alias = dup(file).unwrap();
+    let (a, b) = ([b'X'; FIRST], [b'Y'; SECOND]);
+    assert_eq!(write(file, b"head"), Ok(4));
+    assert_eq!(lseek(file, 2, SEEK_SET), Ok(2));
+    assert_eq!(pwritev(alias, &[&a, b"", &b], 4), Ok(RECORD));
+    assert_eq!(lseek(file, 0, SEEK_CUR), Ok(2));
+    let (mut prefix, mut first, mut second, mut tail) = ([0; 4], [0; FIRST], [0; SECOND], [0xa5]);
+    assert_eq!(preadv(file, &mut [&mut prefix, &mut first, &mut [], &mut second, &mut tail], 0), Ok(RECORD + 4));
+    assert_eq!(&prefix, b"head");
+    assert_eq!(first, a);
+    assert_eq!(second, b);
+    assert_eq!(tail, [0xa5]);
+    assert_eq!(preadv(alias, &mut [&mut tail], (1 << 32) + 4), Ok(0));
+    assert_eq!(tail, [0xa5]);
+    assert_eq!(preadv(alias, &mut [&mut []], 4), Ok(0));
+    assert_eq!(pwritev(alias, &[b""], 4), Ok(0));
+    assert_eq!(pwritev(file, &[b"bad"], -1), Err(EINVAL));
+    assert_eq!(raw_vector(CALL_WRITE_VECTOR, PREAD_VECTOR, file, &[[1, 0]])[0], EINVAL);
+
+    let inaccessible = 0xffff_f000;
+    let mut buffer = [0xa5; IO_BUFFER_MAX];
+    let same_window = [[buffer.as_mut_ptr() as u32, 2], [inaccessible, 1]];
+    assert_eq!(raw_positioned(CALL_WRITE_VECTOR, PREAD_VECTOR, file, &same_window, 4)[0], EFAULT);
+    assert_eq!(buffer[..2], [0xa5; 2]);
+    assert_eq!(raw_positioned(CALL_READ_VECTOR, PWRITE_VECTOR, file, &same_window, 4)[0], EFAULT);
+    assert_eq!(preadv(file, &mut [&mut prefix], 4), Ok(4));
+    assert_eq!(prefix, [b'X'; 4]);
+    assert_eq!(raw_positioned(CALL_WRITE_VECTOR, PREAD_VECTOR, file, &same_window, -1)[0], EINVAL);
+    let next_window = [[buffer.as_mut_ptr() as u32, IO_BUFFER_MAX as u32], [inaccessible, 1]];
+    let reply = raw_positioned(CALL_WRITE_VECTOR, PREAD_VECTOR, file, &next_window, 4);
+    assert_eq!(reply[..2], [0, IO_BUFFER_MAX as u32]);
+    assert_eq!(buffer, [b'X'; IO_BUFFER_MAX]);
+    buffer.fill(b'Z');
+    let reply = raw_positioned(CALL_READ_VECTOR, PWRITE_VECTOR, file, &next_window, 4);
+    assert_eq!(reply[..2], [0, IO_BUFFER_MAX as u32]);
+    assert_eq!(preadv(alias, &mut [&mut prefix], 4 + IO_BUFFER_MAX as i64 - 2), Ok(4));
+    assert_eq!(&prefix, b"ZZXX");
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(2));
+
+    let entry = IoVec { iov_base: tail.as_mut_ptr().cast(), iov_len: 1 };
+    assert_eq!(unsafe { ffi::readv(file, &entry, i32::MIN + 1) }, -1);
+    assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, EINVAL as i32);
+    assert_eq!(unsafe { ffi::preadv(file, &entry, 1, (1 << 32) + 4) }, 0);
+    assert_eq!(unsafe { ffi::preadv(file, &entry, 1, 4) }, 1);
+    assert_eq!(tail, [b'Z']);
+    tail[0] = b'Q';
+    assert_eq!(unsafe { ffi::pwritev(alias, &entry, 1, 4) }, 1);
+    assert_eq!(preadv(file, &mut [&mut tail], 4), Ok(1));
+    assert_eq!(tail, [b'Q']);
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(2));
+    close(alias).unwrap();
+    close(file).unwrap();
+    unlink(name).unwrap();
+}
+
 fn invalid_ranges(fd: i32) {
     let mut initial = [0xa5; IO_BUFFER_MAX];
     let ptr = initial.as_mut_ptr() as u32;
@@ -143,6 +213,8 @@ fn invalid_ranges(fd: i32) {
 
 fn pipe_vectors() {
     let (reader, writer) = pipe().unwrap();
+    assert_eq!(preadv(reader, &mut [&mut [0]], 0), Err(ESPIPE));
+    assert_eq!(pwritev(writer, &[b"no pipe write"], 0), Err(ESPIPE));
     fcntl(writer, F_SETFL, O_NONBLOCK).unwrap();
     let prefix = [b'p'; IO_BUFFER_MAX - PIPE_BUF + 1];
     assert_eq!(write(writer, &prefix), Ok(prefix.len()));

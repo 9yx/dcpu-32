@@ -128,7 +128,7 @@ pub mod uio;
 #[cfg(target_arch = "dcpu32")]
 pub mod vm;
 #[cfg(target_arch = "dcpu32")]
-pub use uio::{readv, writev};
+pub use uio::{preadv, pwritev, readv, writev};
 #[cfg(target_arch = "dcpu32")]
 pub use client::truncate;
 #[cfg(target_arch = "dcpu32")]

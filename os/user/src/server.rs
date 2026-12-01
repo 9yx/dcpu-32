@@ -116,6 +116,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     mapping_release_deadline: Option<u64>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
+    vector_offset: fn(u32, bool) -> Result<i64, u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
     terminal_session: fn(u32) -> Result<u32, u32>,
     terminal_signal: fn(i32) -> bool,
@@ -167,6 +168,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             mapping_release_deadline: None,
             copy_caller: |_, _| Err(ENOSYS),
             copy_input: |_, _| Err(ENOSYS),
+            vector_offset: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
             terminal_session: |_| Err(ENOSYS),
             terminal_signal: |_| false,
@@ -197,6 +199,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_input_copy(mut self, copy: fn(u32, &mut [u8]) -> Result<(), u32>) -> Self {
         self.copy_input = copy;
+        self
+    }
+
+    pub const fn with_vector_offset(mut self, offset: fn(u32, bool) -> Result<i64, u32>) -> Self {
+        self.vector_offset = offset;
         self
     }
 
@@ -408,6 +415,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             exec_caller: self.exec_caller,
             copy_caller: self.copy_caller,
             copy_input: self.copy_input,
+            vector_offset: self.vector_offset,
             foreground: self.foreground,
             terminal_session: self.terminal_session,
             terminal_signal: self.terminal_signal,
@@ -675,6 +683,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
+    vector_offset: fn(u32, bool) -> Result<i64, u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
     terminal_session: fn(u32) -> Result<u32, u32>,
     terminal_signal: fn(i32) -> bool,
@@ -769,16 +778,20 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
-            READ_BUFFER => self.read_buffer(caller, fd, hi as usize, false),
-            READ_VECTOR if header == READ_VECTOR => self.read_buffer(caller, fd, hi as usize, true),
+            READ_BUFFER => self.read_buffer(caller, fd, hi as usize, false, None),
+            READ_VECTOR if header == READ_VECTOR => self.read_buffer(caller, fd, hi as usize, true, None),
+            PREAD_VECTOR if header == PREAD_VECTOR => self.positioned_vector_offset(caller, true)
+                .and_then(|offset| self.read_buffer(caller, fd, hi as usize, true, Some(offset))),
             PREAD_BUFFER if header == PREAD_BUFFER && fd as usize == PREAD_HEADER => {
                 self.pread_buffer(caller, hi as usize)
             }
             PWRITE_BUFFER if header == PWRITE_BUFFER => self.pwrite_buffer(caller, fd, hi as usize),
             WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => {
-                self.write_buffer(caller, fd, hi as usize, false, &mut put)
+                self.write_buffer(caller, fd, hi as usize, false, None, &mut put)
             }
-            WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, &mut put),
+            WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, None, &mut put),
+            PWRITE_VECTOR if header == PWRITE_VECTOR => self.positioned_vector_offset(caller, false)
+                .and_then(|offset| self.write_buffer(caller, fd, hi as usize, true, Some(offset), &mut put)),
             op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE)
                 if header == op || op == FCHOWNAT =>
             {
@@ -1590,10 +1603,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         })
     }
 
-    fn positioned_file(&mut self, fd: u32, writing: bool) -> Result<FileDescription, u32> {
+    fn positioned_vector_offset(&self, caller: u32, to_client: bool) -> Result<u64, u32> {
+        u64::try_from((self.vector_offset)(caller, to_client)?).map_err(|_| EINVAL)
+    }
+
+    fn positioned_file(&self, fd: u32, writing: bool) -> Result<(usize, FileDescription), u32> {
         match self.descriptors.get(fd)? {
             OpenFile::Filesystem(index) => {
-                let file = *self.files.file(index);
+                let file = *self.files.file_ref(index);
                 if file.node.is_device_mount() && !file.node.is_directory() {
                     return Err(ESPIPE);
                 }
@@ -1604,7 +1621,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if file.fifo.is_some() {
                     return Err(ESPIPE);
                 }
-                Ok(file)
+                Ok((index, file))
             }
             OpenFile::Console(_, end) | OpenFile::Pipe(_, end) => {
                 if (end == End::Write) == writing { Err(ESPIPE) } else { Err(EBADF) }
@@ -1625,7 +1642,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if offset < 0 || size > capacity {
             return Err(EINVAL);
         }
-        let file = self.positioned_file(fd, false)?;
+        let (_, file) = self.positioned_file(fd, false)?;
         let data = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
         let count = self.fs.read(file.node, offset as u64, data)?;
         if count != 0 {
@@ -1638,7 +1655,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if !(PWRITE_HEADER..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
             return Err(EINVAL);
         }
-        let file = self.positioned_file(fd, true)?;
+        let (_, file) = self.positioned_file(fd, true)?;
         let data = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
         (self.copy_input)(caller, data)?;
         let offset = i64::from_le_bytes(data[..PWRITE_HEADER].try_into().unwrap());
@@ -1652,28 +1669,36 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(count as u32)
     }
 
-    fn read_buffer(&mut self, caller: u32, fd: u32, size: usize, vector: bool) -> Result<u32, u32> {
-        let index = match self.descriptors.get(fd)? {
-            OpenFile::Filesystem(index) => index,
-            OpenFile::Console(_, End::Read) | OpenFile::Pipe(_, End::Read) => return Err(crate::ENOTSUP),
-            _ => return Err(EBADF),
+    fn read_buffer(
+        &mut self, caller: u32, fd: u32, size: usize, vector: bool, position: Option<u64>,
+    ) -> Result<u32, u32> {
+        let (index, description) = if position.is_some() {
+            self.positioned_file(fd, false)?
+        } else {
+            let index = match self.descriptors.get(fd)? {
+                OpenFile::Filesystem(index) => index,
+                OpenFile::Console(_, End::Read) | OpenFile::Pipe(_, End::Read) => return Err(crate::ENOTSUP),
+                _ => return Err(EBADF),
+            };
+            let description = *self.files.file_ref(index);
+            if !description.can_read() {
+                return Err(EBADF);
+            }
+            if description.fifo.is_some() {
+                return Err(crate::ENOTSUP);
+            }
+            (index, description)
         };
-        let description = self.files.file(index);
-        if !description.can_read() {
-            return Err(EBADF);
-        }
-        if description.fifo.is_some() {
-            return Err(crate::ENOTSUP);
-        }
         let capacity = dcpu32_os_abi::IO_BUFFER_MAX;
         if (!vector && !(1..=capacity).contains(&size)) || size > i32::MAX as usize {
             return Err(EINVAL);
         }
+        let mut offset = position.unwrap_or(description.offset);
         let mut done = 0;
         while done < size {
             let chunk = (size - done).min(capacity);
             let buffer = self.scratch.get_mut(..chunk).ok_or(ENOSYS)?;
-            let result = self.fs.read(description.node, description.offset, buffer).and_then(|count| {
+            let result = self.fs.read(description.node, offset, buffer).and_then(|count| {
                 if count != 0 {
                     (self.copy_caller)(caller, &buffer[..count])?;
                 }
@@ -1681,7 +1706,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             });
             match result {
                 Ok(count) => {
-                    description.offset += count as u64;
+                    offset += count as u64;
+                    if position.is_none() {
+                        self.files.file(index).offset = offset;
+                    }
                     done += count;
                     if count < chunk {
                         break;
@@ -1695,7 +1723,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn write_buffer(
-        &mut self, caller: u32, fd: u32, size: usize, vector: bool, put: &mut impl FnMut(u8),
+        &mut self, caller: u32, fd: u32, size: usize, vector: bool, position: Option<u64>,
+        put: &mut impl FnMut(u8),
     ) -> Result<u32, u32> {
         let descriptor = self.descriptors.get(fd)?;
         let capacity = dcpu32_os_abi::IO_BUFFER_MAX;
@@ -1703,37 +1732,42 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         let terminal = self.files.terminal_handle(descriptor);
-        let result = match (descriptor, self.files.terminal_access(descriptor)) {
-            (file, Some((_, writable))) if vector || terminal.is_some() => {
-                if !writable {
-                    return Err(EBADF);
+        let result = if position.is_some() {
+            Some(self.positioned_file(fd, true)?)
+        } else {
+            match (descriptor, self.files.terminal_access(descriptor)) {
+                (file, Some((_, writable))) if vector || terminal.is_some() => {
+                    if !writable {
+                        return Err(EBADF);
+                    }
+                    if !self.can_write_terminal(caller, file, size)? {
+                        return Ok(0);
+                    }
+                    None
                 }
-                if !self.can_write_terminal(caller, file, size)? {
-                    return Ok(0);
+                (OpenFile::Filesystem(index), _) => {
+                    let file = *self.files.file_ref(index);
+                    if !file.can_write() {
+                        return Err(EBADF);
+                    }
+                    if file.fifo.is_some() {
+                        return Err(crate::ENOTSUP);
+                    }
+                    Some((index, file))
                 }
-                None
+                _ if vector => return Err(EBADF),
+                _ => return Err(crate::ENOTSUP),
             }
-            (OpenFile::Filesystem(index), _) => {
-                let file = *self.files.file(index);
-                if !file.can_write() {
-                    return Err(EBADF);
-                }
-                if file.fifo.is_some() {
-                    return Err(crate::ENOTSUP);
-                }
-                Some((index, file))
-            }
-            _ if vector => return Err(EBADF),
-            _ => return Err(crate::ENOTSUP),
         };
-        let mut offset = result.map_or(0, |(_, file)| file.offset);
+        let mut offset = position.unwrap_or_else(|| result.map_or(0, |(_, file)| file.offset));
         let mut done = 0;
         while done < size {
             let chunk = (size - done).min(capacity);
             let buffer = self.scratch.get_mut(..chunk).ok_or(ENOSYS)?;
             let count = (self.copy_input)(caller, buffer).and_then(|()| {
                 if let Some((_, file)) = result {
-                    let (count, next) = self.fs.write(file.node, offset, file.flags, buffer, &mut self.size_limit)?;
+                    let flags = if position.is_some() { file.flags & !O_APPEND } else { file.flags };
+                    let (count, next) = self.fs.write(file.node, offset, flags, buffer, &mut self.size_limit)?;
                     offset = next;
                     Ok(count as u32)
                 } else {
@@ -1754,7 +1788,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         if let Some((index, file)) = result {
             self.fs.finish_write(file.node, file.flags, done)?;
-            self.files.file(index).offset = offset;
+            if position.is_none() {
+                self.files.file(index).offset = offset;
+            }
         }
         Ok(done as u32)
     }

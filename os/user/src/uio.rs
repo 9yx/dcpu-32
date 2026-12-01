@@ -2,12 +2,14 @@
 
 use core::{ffi::c_void, ptr};
 
-use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_VECTOR_MAX};
+use dcpu32_os_abi::{
+    CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_VECTOR_MAX, POSITIONED_VECTOR, POSITIONED_VECTOR_BYTES,
+};
 
 use crate::{
     client::restart_deferred,
-    protocol::{INLINE, READ_VECTOR, WRITE_VECTOR, WRITE_VECTOR_MORE},
-    transport::call_vector,
+    protocol::{INLINE, PREAD_VECTOR, PWRITE_VECTOR, READ_VECTOR, WRITE_VECTOR, WRITE_VECTOR_MORE},
+    transport::{call_vector, invoke},
     EINVAL, EIO, ENOTSUP,
 };
 
@@ -31,27 +33,91 @@ const _: () = {
 };
 
 pub fn readv(fd: i32, buffers: &mut [&mut [u8]]) -> Result<usize, u32> {
+    read_buffers(fd, buffers, None)
+}
+
+pub fn preadv(fd: i32, buffers: &mut [&mut [u8]], offset: i64) -> Result<usize, u32> {
+    read_buffers(fd, buffers, Some(offset))
+}
+
+fn read_buffers(fd: i32, buffers: &mut [&mut [u8]], offset: Option<i64>) -> Result<usize, u32> {
     let mut entries = [IoVec::EMPTY; IOV_MAX];
     let vectors = entries.get_mut(..buffers.len()).ok_or(EINVAL)?;
     for (vector, buffer) in vectors.iter_mut().zip(buffers) {
         *vector = IoVec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() };
     }
-    unsafe { read_raw(fd, vectors.as_ptr(), vectors.len() as i32) }
+    let count = vectors.len() as i32;
+    unsafe {
+        match offset {
+            Some(offset) => positioned_raw(fd, vectors.as_ptr(), count, offset, false),
+            None => read_raw(fd, vectors.as_ptr(), count),
+        }
+    }
 }
 
 pub fn writev(fd: i32, buffers: &[&[u8]]) -> Result<usize, u32> {
+    write_buffers(fd, buffers, None)
+}
+
+pub fn pwritev(fd: i32, buffers: &[&[u8]], offset: i64) -> Result<usize, u32> {
+    write_buffers(fd, buffers, Some(offset))
+}
+
+fn write_buffers(fd: i32, buffers: &[&[u8]], offset: Option<i64>) -> Result<usize, u32> {
     let mut entries = [IoVec::EMPTY; IOV_MAX];
     let vectors = entries.get_mut(..buffers.len()).ok_or(EINVAL)?;
     for (vector, buffer) in vectors.iter_mut().zip(buffers) {
         *vector = IoVec { iov_base: buffer.as_ptr().cast_mut().cast(), iov_len: buffer.len() };
     }
-    unsafe { write_raw(fd, vectors.as_ptr(), vectors.len() as i32) }
+    let count = vectors.len() as i32;
+    unsafe {
+        match offset {
+            Some(offset) => positioned_raw(fd, vectors.as_ptr(), count, offset, true),
+            None => write_raw(fd, vectors.as_ptr(), count),
+        }
+    }
+}
+
+fn vector_count(count: i32) -> Result<u32, u32> {
+    if (1..=IOV_MAX as i32).contains(&count) { Ok(count as u32) } else { Err(EINVAL) }
+}
+
+/// The vector table and its nonempty buffers must be valid until the call returns.
+pub(crate) unsafe fn positioned_raw(
+    fd: i32, vectors: *const IoVec, count: i32, offset: i64, writing: bool,
+) -> Result<usize, u32> {
+    let count = vector_count(count)?;
+    if offset < 0 {
+        return Err(EINVAL);
+    }
+    let (grant, operation) = if writing {
+        (CALL_READ_VECTOR, PWRITE_VECTOR)
+    } else {
+        (CALL_WRITE_VECTOR, PREAD_VECTOR)
+    };
+    let mut prefix = [0; POSITIONED_VECTOR_BYTES];
+    prefix[..8].copy_from_slice(&offset.to_le_bytes());
+    prefix[8..].copy_from_slice(&(vectors as u32).to_le_bytes());
+    let words = restart_deferred(|| {
+        call_vector(grant, operation, fd, prefix.as_ptr() as u32, count | POSITIONED_VECTOR)
+    })?;
+    Ok(words[1] as usize)
+}
+
+/// Read the offset of an authenticated, positioned vector request.
+pub fn caller_vector_offset(caller: u32, to_client: bool) -> Result<i64, u32> {
+    let reply = invoke(dcpu32_os_abi::CALLER_VECTOR_OFFSET, caller, [u32::from(to_client), 0, 0, 0]);
+    if reply.status != 0 {
+        return Err(reply.words[0]);
+    }
+    Ok((u64::from(reply.words[0]) | (u64::from(reply.words[1]) << 32)) as i64)
 }
 
 /// The vector table and its nonempty destinations must be valid for the call.
 pub(crate) unsafe fn read_raw(fd: i32, vectors: *const IoVec, count: i32) -> Result<usize, u32> {
+    let count = vector_count(count)?;
     let reply = restart_deferred(|| {
-        call_vector(CALL_WRITE_VECTOR, READ_VECTOR, fd, vectors as u32, count as u32)
+        call_vector(CALL_WRITE_VECTOR, READ_VECTOR, fd, vectors as u32, count)
     });
     match reply {
         Ok(words) => Ok(words[1] as usize),
@@ -83,10 +149,11 @@ unsafe fn read_inline(fd: i32, vectors: *const IoVec, count: usize) -> Result<us
 
 /// The vector table and its nonempty sources must be valid for the call.
 pub(crate) unsafe fn write_raw(fd: i32, vectors: *const IoVec, count: i32) -> Result<usize, u32> {
+    let count = vector_count(count)?;
     let submit = |address: *const IoVec, count: u32| {
         restart_deferred(|| call_vector(CALL_READ_VECTOR, WRITE_VECTOR, fd, address as u32, count))
     };
-    let [_, first, more, _] = submit(vectors, count as u32)?;
+    let [_, first, more, _] = submit(vectors, count)?;
     if more != WRITE_VECTOR_MORE {
         return Ok(first as usize);
     }

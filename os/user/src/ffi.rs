@@ -148,6 +148,22 @@ pub unsafe extern "C" fn writev(fd: c_int, vectors: *const crate::uio::IoVec, co
 }
 
 /// # Safety
+/// The vector table is readable and each nonempty element is a writable range.
+#[no_mangle]
+pub unsafe extern "C" fn preadv(fd: c_int, vectors: *const crate::uio::IoVec, count: c_int, offset: i64) -> isize {
+    unsafe { crate::uio::positioned_raw(fd, vectors, count, offset, false) }
+        .map_or_else(|errno| failure(errno as c_int), |bytes| bytes as isize)
+}
+
+/// # Safety
+/// The vector table and every nonempty element are readable for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pwritev(fd: c_int, vectors: *const crate::uio::IoVec, count: c_int, offset: i64) -> isize {
+    unsafe { crate::uio::positioned_raw(fd, vectors, count, offset, true) }
+        .map_or_else(|errno| failure(errno as c_int), |bytes| bytes as isize)
+}
+
+/// # Safety
 /// A nonzero length requires writable storage for the requested bytes.
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize {

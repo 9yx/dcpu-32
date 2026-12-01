@@ -615,7 +615,7 @@ mod tests {
     #[test]
     fn write_completion_syncs_once_and_reports_storage_failure() {
         use crate::{
-            protocol::{FSYNC, LSEEK, OPEN_BEGIN, OPEN_CHUNK, WRITE, WRITE_VECTOR},
+            protocol::{FSYNC, LSEEK, OPEN_BEGIN, OPEN_CHUNK, PWRITE_VECTOR, WRITE, WRITE_VECTOR},
             server::Server, O_CREAT, O_DSYNC, O_SYNC, SEEK_CUR,
         };
         use dcpu32_os_abi::IO_BUFFER_MAX;
@@ -631,6 +631,10 @@ mod tests {
             .with_input_copy(|_, bytes| {
                 bytes.fill(b'x');
                 Ok(())
+            })
+            .with_vector_offset(|_, writing_to_client| {
+                assert!(!writing_to_client);
+                Ok(10)
             });
         let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
         let mut open_file = |name: u8, flags: u32| {
@@ -653,6 +657,13 @@ mod tests {
         let (last, writes) = events.split_last().unwrap();
         assert_eq!(*last, (TFSYNC, 0));
         assert!(writes.len() > 2 && writes.iter().all(|&(kind, _)| kind == TWRITE));
+
+        assert_eq!(call([PWRITE_VECTOR, full, 0, length]), [0, length, 0, 0]);
+        let events = WRITE_EVENTS.take();
+        let (last, writes) = events.split_last().unwrap();
+        assert_eq!(*last, (TFSYNC, 0));
+        assert!(writes.len() > 2 && writes.iter().all(|&(kind, _)| kind == TWRITE));
+        assert_eq!(call([LSEEK | SEEK_CUR << 16, full, 0, 0]), [0, length, 0, 0]);
 
         FAIL_SYNC.set(true);
         assert_eq!(call([WRITE_VECTOR, full, 0, 20]), [EIO, 0, 0, 0]);

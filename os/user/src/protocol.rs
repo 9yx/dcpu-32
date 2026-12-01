@@ -175,6 +175,8 @@ pub(crate) const MAP_SHARED_FILE: u32 = 114;
 pub(crate) const MSYNC: u32 = 115;
 // Signed 64-bit offset and length in a caller read buffer.
 pub(crate) const FALLOCATE: u32 = 116;
+pub(crate) const PREAD_VECTOR: u32 = 117;
+pub(crate) const PWRITE_VECTOR: u32 = 118;
 
 pub(crate) const fn terminal_path(device: crate::terminal::TerminalDevice) -> &'static core::ffi::CStr {
     use crate::terminal::TerminalDevice;

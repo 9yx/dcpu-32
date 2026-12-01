@@ -1,5 +1,5 @@
 use dcpu32_user::{
-    close, dup, ffi, fstat, lseek, open, open_mode, pipe, posix_fallocate, pread, pwrite, write,
+    close, dup, ffi, fstat, lseek, open, open_mode, pipe, posix_fallocate, pread, preadv, pwritev, write,
     EBADF, EFBIG, EINVAL, ESPIPE, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, SEEK_CUR,
 };
 
@@ -40,7 +40,7 @@ pub fn create(path: &[u8]) {
     let mut tail = [0xff; 8];
     assert_eq!(pread(writer, &mut tail, END - 8), Ok(8));
     assert_eq!(tail, [0; 8]);
-    assert_eq!(pwrite(writer, b"Z", END - 1), Ok(1));
+    assert_eq!(pwritev(writer, &[b"", b"Z"], END - 1), Ok(1));
     close(writer).unwrap();
     verify(path);
 }
@@ -52,7 +52,8 @@ pub fn verify(path: &[u8]) {
     let mut tail = [0xff; 9];
     assert_eq!(pread(fd, &mut prefix, 0), Ok(5));
     assert_eq!(&prefix, b"seed\0");
-    assert_eq!(pread(fd, &mut tail, END - 8), Ok(8));
+    let (a, b) = tail.split_at_mut(4);
+    assert_eq!(preadv(fd, &mut [a, b], END - 8), Ok(8));
     assert_eq!(&tail, b"\0\0\0\0\0\0\0Z\xff");
     close(fd).unwrap();
 }

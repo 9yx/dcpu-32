@@ -1,7 +1,10 @@
 //! Cursor and ownership checks for scatter/gather IPC windows.
 
 use super::{BufferCopy, Kernel, EFAULT, EINVAL, EX, SERVER};
-use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, IO_VECTOR_MAX};
+use dcpu32_os_abi::{
+    CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, IO_VECTOR_MAX, POSITIONED_VECTOR,
+    POSITIONED_VECTOR_BYTES,
+};
 
 #[derive(Clone, Copy)]
 pub struct VectorSpan {
@@ -40,6 +43,7 @@ pub(super) struct VectorGrant {
     len: usize,
     pub(super) total: u32,
     offset: u32,
+    file_offset: Option<u64>,
 }
 
 impl VectorGrant {
@@ -48,6 +52,7 @@ impl VectorGrant {
         len: 0,
         total: 0,
         offset: 0,
+        file_offset: None,
     };
 }
 
@@ -56,12 +61,25 @@ impl Kernel {
         &mut self, caller: usize, transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let frame = self.tasks[caller].frame;
-        let [_, _, address, count] = frame.payload();
-        let count = count as usize;
+        let [_, _, mut address, flags_and_count] = frame.payload();
+        let count = (flags_and_count & !POSITIONED_VECTOR) as usize;
         if !(1..=IO_VECTOR_MAX).contains(&count) {
             return self.tasks[caller].error(EINVAL);
         }
         let mut grant = VectorGrant { len: count, ..VectorGrant::EMPTY };
+        if flags_and_count & POSITIONED_VECTOR != 0 {
+            if address == 0 {
+                return self.tasks[caller].error(EFAULT);
+            }
+            let mut prefix = [0; POSITIONED_VECTOR_BYTES];
+            if let Err(errno) = transfer(BufferOperation::ReadUser {
+                root: frame.root, address, output: &mut prefix,
+            }) {
+                return self.tasks[caller].error(errno);
+            }
+            grant.file_offset = Some(u64::from_le_bytes(prefix[..8].try_into().unwrap()));
+            address = u32::from_le_bytes(prefix[8..].try_into().unwrap());
+        }
         let spans = &mut grant.spans[..count];
         if let Err(errno) = transfer(BufferOperation::Describe { root: frame.root, address, spans }) {
             return self.tasks[caller].error(errno);
@@ -79,6 +97,19 @@ impl Kernel {
         }
         self.tasks[caller].vector = grant;
         self.call(SERVER, caller);
+    }
+
+    pub(super) fn vector_offset(&mut self, to_client: bool) {
+        let Some(caller) = self.transaction_owner() else { return; };
+        let wanted = if to_client { CALL_WRITE_VECTOR } else { CALL_READ_VECTOR };
+        let task = &self.tasks[caller];
+        if task.frame.regs[EX] != wanted {
+            return self.tasks[SERVER].error(EINVAL);
+        }
+        let Some(offset) = task.vector.file_offset else {
+            return self.tasks[SERVER].error(EINVAL);
+        };
+        self.tasks[SERVER].frame.complete(0, 0, [offset as u32, (offset >> 32) as u32, 0, 0]);
     }
 
     pub(super) fn copy_vector(
