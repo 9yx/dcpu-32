@@ -68,6 +68,9 @@ _Static_assert(_Generic(&localtime, struct tm *(*)(const time_t *): 1, default: 
                _Generic(&timezone, long *: 1, default: 0) &&
                _Generic(&daylight, int *: 1, default: 0) &&
                TZNAME_MAX >= _POSIX_TZNAME_MAX, "local calendar ABI");
+_Static_assert(_Generic(&time, time_t (*)(time_t *): 1, default: 0) &&
+               _Generic(&difftime, double (*)(time_t, time_t): 1, default: 0),
+               "calendar timestamp ABI");
 _Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
                "passwd record ABI");
 _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,

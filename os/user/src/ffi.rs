@@ -1943,6 +1943,26 @@ pub unsafe extern "C" fn clock_getcpuclockid(pid: c_int, result: *mut c_int) -> 
 }
 
 /// # Safety
+/// A non-null result must point to a writable, aligned time_t.
+#[no_mangle]
+pub unsafe extern "C" fn time(result: *mut i64) -> i64 {
+    match crate::time::time() {
+        Ok(seconds) => {
+            if !result.is_null() {
+                unsafe { result.write(seconds) };
+            }
+            seconds
+        }
+        Err(error) => failure(error as c_int) as i64,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn difftime(end: i64, start: i64) -> f64 {
+    crate::time::difftime(end, start)
+}
+
+/// # Safety
 /// The result points to writable timespec storage.
 #[no_mangle]
 pub unsafe extern "C" fn clock_gettime(clock: c_int, result: *mut crate::stat::Timespec) -> c_int {

@@ -50,6 +50,8 @@ void tzset(void);
 extern char *tzname[2];
 extern int daylight;
 extern long timezone;
+time_t time(time_t *tloc);
+double difftime(time_t time1, time_t time0);
 clock_t clock(void);
 int clock_getcpuclockid(pid_t pid, clockid_t *clock_id);
 int clock_getres(clockid_t clock, struct timespec *res);

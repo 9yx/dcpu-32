@@ -154,6 +154,16 @@ pub fn clock_gettime(clock: i32) -> Result<Timespec, u32> {
     clock_micros(clock).map(from_micros)
 }
 
+/// Read whole seconds since the Unix epoch from the guest realtime clock.
+pub fn time() -> Result<i64, u32> {
+    clock_gettime(CLOCK_REALTIME).map(|now| now.tv_sec)
+}
+
+/// Return the elapsed seconds, rounding the difference once to binary64.
+pub fn difftime(end: i64, start: i64) -> f64 {
+    (i128::from(end) - i128::from(start)) as f64
+}
+
 /// Obtain a CPU clock bound to the full PID. Zero selects the calling process.
 pub fn clock_getcpuclockid(pid: i32) -> Result<i32, u32> {
     let (_, pid) = cpu_clock_micros(pid as u32)?;

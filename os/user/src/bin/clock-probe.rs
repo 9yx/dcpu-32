@@ -26,6 +26,39 @@ fn monotonic_nanos() -> i64 {
     time.tv_sec * 1_000_000_000 + i64::from(time.tv_nsec)
 }
 
+fn check_calendar_timestamp() {
+    use core::{hint::black_box, ptr};
+    use dcpu32_user::{ffi, time, ENOENT};
+
+    const LATE: i64 = 2_200_000_000;
+    let original = clock_gettime(CLOCK_REALTIME).unwrap();
+    clock_settime(CLOCK_REALTIME, Timespec::new(LATE, 123_456_000)).unwrap();
+
+    let errno = ffi::__dcpu_errno_location();
+    unsafe { errno.write(ENOENT as i32) };
+    let mut stored = -1;
+    let before = time::time().unwrap();
+    let ret = unsafe { ffi::time(&mut stored) };
+    let after = unsafe { ffi::time(ptr::null_mut()) };
+    let current = clock_gettime(CLOCK_REALTIME).unwrap();
+    assert!(LATE <= before && before <= ret && ret <= after && after <= current.tv_sec);
+    assert_eq!(stored, ret);
+    assert_eq!(unsafe { errno.read() }, ENOENT as i32);
+    clock_settime(CLOCK_REALTIME, original).unwrap();
+
+    for (end, start, expected) in [
+        (i64::MAX, i64::MAX - 1, 1.0_f64),
+        (i64::MIN, i64::MIN + 1, -1.0),
+        (i64::MAX, i64::MIN, 18_446_744_073_709_551_616.0),
+        (i64::MIN, i64::MAX, -18_446_744_073_709_551_616.0),
+        (0, 0, 0.0),
+        (2, -3, 5.0),
+    ] {
+        let span = ffi::difftime(black_box(end), black_box(start));
+        assert_eq!(span.to_bits(), expected.to_bits());
+    }
+}
+
 fn check_realtime() {
     const UNIX_SECONDS: i64 = 1_700_000_000;
     assert_eq!(clock_getres(CLOCK_REALTIME), Ok(Timespec::new(0, 1000)));
@@ -605,6 +638,7 @@ fn run() -> i32 {
     check_utc_calendar();
     check_local_calendar();
     check_mktime();
+    check_calendar_timestamp();
     check_process_times();
     check_cpu_clocks();
     check_cpu_timers();
