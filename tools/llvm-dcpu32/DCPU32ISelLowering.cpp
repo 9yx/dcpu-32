@@ -53,6 +53,8 @@ DCPU32TargetLowering::DCPU32TargetLowering(const TargetMachine &TM,
   setMinFunctionAlignment(Align(4));
   setPrefFunctionAlignment(Align(4));
   setMinStackArgumentAlignment(Align(4));
+  // Loading an absolute table entry costs more than a short branch tree.
+  setMinimumJumpTableEntries(32);
 
   // Aligned RAM words are the largest native atomic unit. AtomicExpand uses a
   // masked word compare/exchange for smaller RMWs, preserving adjacent bytes.
@@ -64,7 +66,8 @@ DCPU32TargetLowering::DCPU32TargetLowering(const TargetMachine &TM,
 
   for (unsigned Op :
        {ISD::SELECT, ISD::SELECT_CC, ISD::GlobalAddress, ISD::ExternalSymbol,
-        ISD::BlockAddress, ISD::ConstantPool, ISD::FRAMEADDR, ISD::RETURNADDR})
+        ISD::BlockAddress, ISD::ConstantPool, ISD::JumpTable, ISD::FRAMEADDR,
+        ISD::RETURNADDR})
     setOperationAction(Op, MVT::i32, Custom);
   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
   setOperationAction(ISD::VASTART, MVT::Other, Custom);
@@ -144,6 +147,10 @@ SDValue DCPU32TargetLowering::LowerOperation(SDValue Op,
                                       CP->getAlign(), CP->getOffset());
     break;
   }
+  case ISD::JumpTable:
+    Sym = DAG.getTargetJumpTable(cast<JumpTableSDNode>(Op)->getIndex(),
+                                 MVT::i32);
+    break;
   case ISD::BlockAddress: {
     auto *BA = cast<BlockAddressSDNode>(Op);
     Sym = DAG.getTargetBlockAddress(BA->getBlockAddress(), MVT::i32,

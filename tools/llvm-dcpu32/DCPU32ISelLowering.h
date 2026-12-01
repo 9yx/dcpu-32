@@ -39,7 +39,6 @@ public:
   bool shouldInsertFencesForAtomic(const Instruction *) const override {
     return true;
   }
-  bool areJTsAllowed(const Function *) const override { return false; }
   std::pair<unsigned, const TargetRegisterClass *>
   getRegForInlineAsmConstraint(const TargetRegisterInfo *, StringRef,
                                MVT) const override;

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare native assembler bytes and run the large-frame ABI probe on Linux."""
 import os
+import re
 import struct
 from pathlib import Path
 import subprocess
@@ -17,6 +18,116 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+def switch_sources(count, width, attribute):
+    low, high = -8, -8 + count
+    holes = {-2, 0, 3} if count == 64 else set()
+    keys = [key for key in range(low, high) if key not in holes]
+    answers = {key: 135 + index * 14 for index, key in enumerate(keys)}
+    ir = [f"declare i32 @case{index}()" for index in range(len(keys))]
+    ir.append(f"define i32 @dispatch(i{width} %key) {attribute} {{")
+    ir.append(f"  switch i{width} %key, label %otherwise [")
+    ir.extend(f"    i{width} {key}, label %block{index}" for index, key in enumerate(keys))
+    ir.append("  ]")
+    for index in range(len(keys)):
+        ir.extend((f"block{index}:", f"  %value{index} = call i32 @case{index}()",
+                   f"  ret i32 %value{index}"))
+    ir.extend(("otherwise:", "  ret i32 1", "}"))
+
+    answer_offset = width // 8
+    high_word = "    LDW B,[I+4]" if width == 64 else ""
+    asm = [f""".text
+.globl _start
+_start:
+    ADDI SP,SP,-16
+    LI R8,256
+repeat:
+    LA I,answers
+    LA J,answers_end
+check_case:
+    LDW A,[I]
+{high_word}
+    CALL dispatch
+    LDW B,[I+{answer_offset}]
+    BNE A,B,fail
+    ADDI I,I,{answer_offset + 4}
+    BLTU I,J,check_case
+    ADDI R8,R8,-1
+    BNE R8,ZERO,repeat
+    LI B,89
+    JMP done
+fail:
+    LI B,33
+done:
+    LI EX,1
+    SYS
+    LI EX,0
+    SYS"""]
+    for index, key in enumerate(keys):
+        asm.extend((f".globl case{index}", f"case{index}:", f"    LI A,{answers[key]}", "    RET"))
+    asm.extend((".section .rodata", ".balign 4", "answers:"))
+    boundary = 1 << (width - 1)
+    test_keys = [*range(low, high), low - 1, high, -boundary, boundary - 1]
+    if width == 64:
+        # These would select real cases if the guard used only the low word.
+        test_keys.extend(((1 << 32) + low, -(1 << 32) + high - 1))
+    for key in test_keys:
+        asm.append(f".long {key & 0xffffffff}")
+        if width == 64:
+            asm.append(f".long {key >> 32}")
+        asm.append(f".long {answers.get(key, 1)}")
+    asm.append("answers_end:")
+    return "\n".join(ir) + "\n", "\n".join(asm) + "\n"
+
+
+def check_switch_tables(work, llc, mc, env, emu, handler):
+    def exercise(entry, dispatch):
+        app = work / "switch.elf"
+        run(TOOLS / "dcpu32-ld", "--gc-sections", "-o", app, entry, dispatch)
+        retired_counts = []
+        for mode in ([], ["--no-cache"]):
+            output = run(emu, "run", handler, "3000000", "--user", app, *mode,
+                         capture_output=True, text=True)
+            status = re.search(r"Halted steps=\d+ retired=(\d+)", output.stderr)
+            if output.stdout != "Y" or not status or "cause=0x1 " not in output.stderr:
+                raise AssertionError(f"switch returned {output.stdout!r}: {output.stderr}")
+            retired_counts.append(int(status[1]))
+        if retired_counts[0] != retired_counts[1]:
+            raise AssertionError(f"switch instruction count depends on cache mode: {retired_counts}")
+        return retired_counts[0]
+
+    source = work / "switch.ll"
+    caller = work / "switch-caller.s"
+    entry = work / "switch-caller.o"
+    assembly = work / "switch.s"
+    dispatch = work / "switch.o"
+    baseline = 0
+    for count, width, opt, disabled in (
+        (16, 32, 2, False), (64, 32, 0, False),
+        (64, 32, 2, True), (64, 32, 2, False), (64, 64, 2, False),
+    ):
+        attribute = '"no-jump-tables"="true"' if disabled else ""
+        ir, asm = switch_sources(count, width, attribute)
+        source.write_text(ir)
+        caller.write_text(asm)
+        run(*mc, caller, "-o", entry, env=env)
+        flags = [*llc, f"-O{opt}", "-function-sections", "-data-sections", source]
+        run(*flags, "-filetype=asm", "-o", assembly)
+        table_expected = count >= 32 and not disabled
+        if (".LJTI" in assembly.read_text()) != table_expected:
+            raise AssertionError(f"unexpected jump-table selection for {count=} {width=} {opt=} {disabled=}")
+        run(*flags, "-filetype=obj", "-o", dispatch)
+        retired = exercise(entry, dispatch)
+        if disabled:
+            baseline = retired
+        if table_expected and width == 32 and opt == 2:
+            if not 0 < retired < baseline:
+                raise AssertionError(f"jump table took {retired} instructions, branches took {baseline}")
+            run(*mc, assembly, "-o", dispatch, env=env)
+            if exercise(entry, dispatch) != retired:
+                raise AssertionError("assembling the jump-table listing changed execution")
+            print(f"64-entry switch including holes and default: {baseline} -> {retired} instructions")
+
+
 def main():
     config = os.getenv("LLVM_CONFIG", "llvm-config")
     bindir = Path(run(config, "--bindir", capture_output=True, text=True).stdout.strip())
@@ -25,7 +136,7 @@ def main():
     env["LD_PRELOAD"] = os.pathsep.join(filter(None, [str(PLUGIN), env.get("LD_PRELOAD")]))
     mc = [bindir / "llvm-mc", "-arch=dcpu32", "-triple=unknown-unknown-none-elf", "-filetype=obj"]
     llc = [bindir / "llc", "-load", PLUGIN, "-march=dcpu32", "-mtriple=unknown-unknown-none-elf",
-           "-verify-machineinstrs", "-filetype=obj"]
+           "-verify-machineinstrs"]
     emu = TOOLS / "dcpu32"
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
@@ -106,7 +217,7 @@ def main():
         run(emu, "asm", ROOT / "examples/handler.s", handler)
         for level in (0, 2):
             frame = work / "frame.o"
-            run(*llc, f"-O{level}", HERE / "frame.ll", "-o", frame)
+            run(*llc, f"-O{level}", "-filetype=obj", HERE / "frame.ll", "-o", frame)
             app = work / "frame.elf"
             run(TOOLS / "dcpu32-rust", "link", app, entry, frame)
             for mode in ([], ["--no-cache"]):
@@ -114,6 +225,7 @@ def main():
                              capture_output=True, text=True)
                 if result.stdout != "A" or "Halted" not in result.stderr or "cause=0x1 " not in result.stderr:
                     raise AssertionError(f"unexpected guest output {result.stdout!r}: {result.stderr}")
+        check_switch_tables(work, llc, mc, env, emu, handler)
     print("51 machine encodings, alias layout, 3 assembler errors, and 4 frame ABI runs passed")
 
 
