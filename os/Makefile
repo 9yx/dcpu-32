@@ -13,15 +13,17 @@ SHELL_ROOT := $(OUT)/shell-root
 SHELL_TOOLS := sh cat echo tee head basename dirname wc unlink touch date time nice renice id ps getconf uname tty stty chmod \
 	test mkdir rmdir ln rm cp mv printf mkfifo ls find
 
-.PHONY: image run check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
+.PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
 image:
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bins
 	$(GUEST) build $(FLAGS) -p dcpu32-programs --bins
 	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/posix-server" "$(OUT)/system.bin"
 
-run: image
+emulator:
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
+
+run: image emulator
 	"$(EMU)" run "$(OUT)/system.bin" 500000 --ram-mib 16
 
 $(OUT)/shell.bin: image
@@ -93,9 +95,11 @@ bench-wc: $(OUT)/programs.bin $(OUT)/programs-9p.bin
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
 	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --large --programs-9p-image "$(OUT)/programs-9p.bin"
 
-check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin $(OUT)/shell.ustar
-	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace
+shell-check: shell-image emulator
 	python3 tests/shell-root.py "$(EMU)" "$(OUT)/shell.ustar" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
+
+check: run $(OUT)/programs.bin shell-check
+	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace
 	python3 tests/boot-arguments.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)" "$(OUT)/shell.ustar"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
 	python3 tests/boot.py "$(EMU)" "$(OUT)/system.bin" "$(OUT)/isolation.bin"
