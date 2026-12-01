@@ -177,6 +177,9 @@ impl Parser {
             self.start(State::Ground);
             return (byte == 0x1a).then_some(Event::Control(byte));
         }
+        if byte == 0x7f && self.state != State::Ground {
+            return None;
+        }
         if self.state == State::String {
             if self.string_esc {
                 if byte == b'\\' {
@@ -216,9 +219,6 @@ impl Parser {
         }
         if self.state == State::Ground {
             return Some(Event::Graphic(byte));
-        }
-        if byte == 0x7f {
-            return None;
         }
         if (0x20..=0x2f).contains(&byte) {
             if let Some(slot) = self.command.intermediates.iter_mut().find(|i| **i == 0) {

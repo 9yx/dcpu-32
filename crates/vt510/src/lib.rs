@@ -1111,6 +1111,17 @@ mod tests {
     }
 
     #[test]
+    fn delete_is_ignored_in_dcs_payload_and_terminator_but_can_print_in_ground() {
+        let mut t = Terminal::default();
+        for byte in b"\x1bP1v4\x7f1\x1b\x7f\\" {
+            assert!(t.feed(&[*byte]).is_empty());
+        }
+        assert_eq!(t.feed(b"\x05"), b"A");
+        t.feed(b"\x1b(0\x7f\x1b.A\x1bn\x7f");
+        assert_eq!(text(&t, 0, 2), "ÿ ");
+    }
+
+    #[test]
     fn interrupted_control_strings_resume_at_the_new_command() {
         for introducer in [b"\x1b[".as_slice(), b"\x9b"] {
             let mut t = Terminal::default();
