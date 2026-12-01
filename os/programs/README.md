@@ -12,7 +12,7 @@ cat sh | wc -c
 exit
 ```
 
-Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `cmp`, `realpath`, `readlink`, `cat`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `tail`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
+Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `cmp`, `realpath`, `readlink`, `cat`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `tail`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `sleep`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
 
 ## Место на томах
 
@@ -107,6 +107,8 @@ exit
 `time [-p] utility [argument...]` запускает команду с текущим окружением и ищет имя без косой черты по `PATH`. Например, `time -p cat /sample` выводит файл в stdout, а прошедшее, пользовательское и системное время печатает в stderr строками `real`, `user` и `sys`. По умолчанию используется тот же формат локали C. Время включает команду и потомков, завершение которых она собрала.
 
 `time` передаёт код выхода команды. Для завершения по сигналу используется код `128 + номер сигнала`. Во время ожидания `time` блокирует у себя SIGINT и SIGQUIT, чтобы напечатать статистику после прерывания команды. Ошибка поиска даёт 127, а невозможность запустить найденную команду — 126. [Точка входа](src/bin/time.rs) · [Учёт CPU](../user/README.md#процессорное-время) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/time.html)
+
+`sleep seconds` приостанавливает процесс на указанное целое неотрицательное число секунд по монотонному таймеру микроядра. При получении `SIGALRM` команда завершается досрочно с кодом 0. [Код](src/bin/sleep.rs) · [Гостевая проверка](../tests/sleep.py)
 
 `nice [-n increment] utility [argument...]` меняет значение nice для запускаемой команды. Например, `nice -n 5 wc -l /sample` прибавляет 5 к текущему значению nice. По умолчанию прибавляется 10. Если прав на уменьшение значения не хватает, программа запускается с исходным приоритетом. `nice` передаёт аргументы и окружение, ищет команду по `PATH` и возвращает её код выхода. Коды 126 и 127 означают, соответственно, ошибку запуска найденной команды и отсутствие команды. [Точка входа](src/bin/nice.rs) · [Приоритет процессов](../user/README.md#приоритет-процессов) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nice.html)
 

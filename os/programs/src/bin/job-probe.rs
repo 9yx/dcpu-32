@@ -4,7 +4,7 @@
 use dcpu32_programs::{io::{number, write_all}, startup::Startup};
 use dcpu32_user::signal::{
     kill, raise, sigaction, sigpending, sigprocmask, signal_bit, SigAction,
-    SIGINT, SIGKILL, SIGSTOP, SIG_BLOCK,
+    SIGALRM, SIGINT, SIGKILL, SIGSTOP, SIG_BLOCK,
 };
 use dcpu32_user::termios::{ECHO, ICANON, TCSANOW};
 use dcpu32_user::{getpgid, getpgrp, getppid, read, tcgetattr, tcgetpgrp, tcsetattr};
@@ -18,6 +18,13 @@ fn run(start: &Startup<'_>) -> i32 {
             return 0;
         }
         Some(b"hold-slots") => hold_slots(),
+        Some(b"alarm") => {
+            let pid = start.operands().nth(1).unwrap();
+            let pid: i32 = core::str::from_utf8(pid).unwrap().parse().unwrap();
+            assert!(pid > 1);
+            kill(pid, SIGALRM).unwrap();
+            return 0;
+        }
         _ => {}
     }
     let group = getpgrp().unwrap();
