@@ -6,6 +6,8 @@ root=$(CDPATH='' cd -- "$here/../../.." && pwd)
 llc=${LLC:-"$( "${LLVM_CONFIG:-llvm-config}" --bindir )/llc"}
 rustc=${RUSTC:-rustc}
 plugin=${DCPU32_PLUGIN:-"$root/target/llvm-dcpu32/libDCPU32.so"}
+case "$plugin" in /*) ;; *) plugin="$PWD/$plugin" ;; esac
+export DCPU32_LLVM_PLUGIN="$plugin"
 tools=${DCPU32_TOOLS:-"$root/target/release"}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

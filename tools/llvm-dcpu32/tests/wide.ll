@@ -17,6 +17,8 @@ define i64 @checked_product(i64 %a, i64 %b, ptr %overflow) {
 
 ; (2^128 - 1) / (2^64 + 1) = 2^64 - 1. A checked i64::MAX * 2
 ; reports overflow and leaves -2 in the low word pair.
+@pair_a = global i64 18446744067267100673, align 8
+@pair_b = global i64 8589934591, align 8
 @input = global i128 340282366920938463463374607431768211455, align 16
 @above_one_f64 = global double 0x3ff0000002000000, align 8
 @above_one_f32 = global float 0x3ff0008000000000, align 4
@@ -68,7 +70,16 @@ define void @_start() {
   %remainder = frem double %dividend, 2.0
   %remainder_ok = fcmp oeq double %remainder, -1.5
   %soft_ok = and i1 %casts_ok, %remainder_ok
-  %passed = and i1 %previous_ok, %soft_ok
+  ; Both the carry and borrow from the low word change the high word.
+  %a = load volatile i64, ptr @pair_a
+  %b = load volatile i64, ptr @pair_b
+  %sum = add i64 %a, %b
+  %difference = sub i64 %a, %b
+  %sum_ok = icmp eq i64 %sum, 2147483648
+  %difference_ok = icmp eq i64 %difference, 18446744058677166082
+  %pair_ok = and i1 %sum_ok, %difference_ok
+  %other_ok = and i1 %previous_ok, %soft_ok
+  %passed = and i1 %other_ok, %pair_ok
   %c = select i1 %passed, i32 87, i32 78
   call {i32, i32} asm sideeffect "SYS", "={EX},={B},0,1,~{A},~{C},~{X},~{Y},~{memory}"(i32 1, i32 %c)
   call {i32, i32} asm sideeffect "SYS", "={EX},={B},0,1,~{A},~{C},~{X},~{Y},~{memory}"(i32 0, i32 0)
