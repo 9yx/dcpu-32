@@ -106,12 +106,12 @@ fn guest_reads_terminal_report_and_a_key_after_wfi() {
         SYS
     bad:
         JMP bad
-    query: .byte 27,91,54,49,34,112,27,91,34,118,27,91,63,54,110,27,91,54,110
+    query: .byte 27,99,27,91,54,49,34,112,27,91,34,118,27,91,63,54,110,27,91,54,110
            .byte 27,91,54,50,59,49,34,112,65,66,67,27,91,52,59,55,72
            .byte 27,91,50,36,126,27,91,49,36,125,79,75,27,91,48,36,125
            .byte 27,91,54,110,27,91,63,54,110,27,91,34,118
            .byte 27,91,49,55,59,49,59,49,59,49,59,49,59,51,42,121,0
-    report: .byte 27,91,49,59,49,82
+    report: .byte 19,17,27,91,49,59,49,82
             .byte 27,91,52,59,55,82,27,91,52,59,55,59,49,82
             .byte 27,91,50,52,59,56,48,59,49,59,49,59,49,59,34,119
             .byte 27,80,49,55,33,126,70,70,51,65,27,92,0
@@ -123,7 +123,7 @@ fn guest_reads_terminal_report_and_a_key_after_wfi() {
     machine.run(4000);
     assert_eq!(machine.cpu.state.run, RunState::Waiting);
     let reply = tty.feed(&machine.bus.take_output());
-    assert_eq!(reply, b"\x1b[1;1R\x1b[4;7R\x1b[4;7;1R\x1b[24;80;1;1;1;\"w\x1bP17!~FF3A\x1b\\");
+    assert_eq!(reply, b"\x13\x11\x1b[1;1R\x1b[4;7R\x1b[4;7;1R\x1b[24;80;1;1;1;\"w\x1bP17!~FF3A\x1b\\");
     assert_eq!(tty.display().cell(24, 0).ch, 'O');
     assert_eq!(tty.display().cell(24, 1).ch, 'K');
     for byte in reply {

@@ -288,7 +288,11 @@ impl Terminal {
             ([0, 0], b'9') => self.editor().forward_index(),
             ([0, 0], b'=' | b'>') => self.application_keypad = f == b'=',
             ([0, 0], b'Z') => self.identify(0, out),
-            ([0, 0], b'c') => self.hard_reset(),
+            ([0, 0], b'c') => {
+                out.push(0x13); // XOFF
+                self.hard_reset();
+                out.push(0x11); // XON
+            }
             ([0, 0], b'n' | b'o') => self.charsets.gl = usize::from(f - b'l'),
             ([0, 0], b'~') => self.charsets.gr = 1,
             ([0, 0], b'}') => self.charsets.gr = 2,
@@ -749,7 +753,7 @@ mod tests {
         }
         assert_eq!(t.feed(b"\x1b[2,q\x1b G\x9bc"), b"\x1b[?6c");
         assert_eq!(t.feed(b"\x9b5,q\x9bc\x9b>c"), b"\x9b?62;1;2;7;8;9c\x9b>61;10;1c");
-        assert_eq!(t.feed(b"\x1bc\x1b[c"), b"\x1b[?64;1;6;21;42c");
+        assert_eq!(t.feed(b"\x1bc\x1b[c"), b"\x13\x11\x1b[?64;1;6;21;42c");
     }
 
     #[test]
@@ -791,7 +795,7 @@ mod tests {
         assert!(t.feed(b"\x1b[?75;1n\x1b[?75").is_empty());
         assert_eq!(t.feed(b"n\x1b[?75n"), b"\x1b[?73n\x1b[?70n");
         assert_eq!(t.feed(b"\x1b[!p\x1b G\x9b?75n"), b"\x9b?70n");
-        assert_eq!(t.feed(b"\x1bc\x1b[?75n"), b"\x1b[?73n");
+        assert_eq!(t.feed(b"\x1bc\x1b[?75n"), b"\x13\x11\x1b[?73n");
         assert_eq!(t.feed(b"\x1b[63;2\"p\x9b?75n"), b"\x9b?73n");
     }
 
