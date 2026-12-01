@@ -66,6 +66,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "uniq"
+test = false
+bench = false
+
+[[bin]]
 name = "sleep"
 test = false
 bench = false

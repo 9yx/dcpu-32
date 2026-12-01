@@ -3,14 +3,17 @@
 
 extern crate alloc;
 
+#[path = "common/lines.rs"]
+mod lines;
+
 #[path = "cut/selection.rs"]
 mod selection;
 
-use alloc::vec::Vec;
-use core::ops::Range;
-use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
-use dcpu32_user::{ENOMEM, read};
+use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
+use dcpu32_user::ENOMEM;
 use selection::Mode;
+
+use lines::{BufferedOutput, for_each_line};
 
 dcpu32_programs::entry!(run);
 
@@ -18,7 +21,6 @@ dcpu32_programs::entry!(run);
 static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
 const NAME: &[u8] = b"cut";
-const BLOCK: usize = 4096;
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();
@@ -68,12 +70,14 @@ fn run(start: &Startup<'_>) -> i32 {
 
     let first = args.next().unwrap_or(b"-");
     let mut status = 0;
-    let mut output = Output { bytes: [0; BLOCK], used: 0 };
+    let mut output = BufferedOutput::new(1);
     for file in core::iter::once(first).chain(args) {
         let mut output_error = false;
         let result = input(file, |fd| {
-            filter(fd, &mode, &ranges, |bytes| {
-                output.append(bytes).inspect_err(|_| output_error = true)
+            for_each_line(fd, |line| {
+                selection::line(line, &mode, &ranges, |bytes| {
+                    output.append(bytes).inspect_err(|_| output_error = true)
+                })
             })
         });
         if output_error || output.flush().is_err() {
@@ -93,66 +97,4 @@ fn run(start: &Startup<'_>) -> i32 {
 fn usage() -> i32 {
     diagnostic(NAME, b"", b"usage: cut {-b list [-n] | -c list | -f list [-d delim] [-s]} [file ...]");
     1
-}
-
-fn filter(
-    fd: i32,
-    mode: &Mode,
-    ranges: &[Range<u64>],
-    mut emit: impl FnMut(&[u8]) -> Result<(), u32>,
-) -> Result<(), u32> {
-    let mut block = [0; BLOCK];
-    let mut pending = Vec::new();
-    loop {
-        let count = read(fd, &mut block)?;
-        if count == 0 {
-            break;
-        }
-        for chunk in block[..count].split_inclusive(|&byte| byte == b'\n') {
-            let complete = chunk.strip_suffix(b"\n");
-            if pending.is_empty() {
-                if let Some(line) = complete {
-                    selection::line(line, mode, ranges, &mut emit)?;
-                    continue;
-                }
-            }
-            let bytes = complete.unwrap_or(chunk);
-            pending.try_reserve(bytes.len()).map_err(|_| ENOMEM)?;
-            pending.extend_from_slice(bytes);
-            if complete.is_some() {
-                selection::line(&pending, mode, ranges, &mut emit)?;
-                pending.clear();
-            }
-        }
-    }
-    if !pending.is_empty() {
-        selection::line(&pending, mode, ranges, &mut emit)?;
-    }
-    Ok(())
-}
-
-struct Output {
-    bytes: [u8; BLOCK],
-    used: usize,
-}
-
-impl Output {
-    fn append(&mut self, mut bytes: &[u8]) -> Result<(), u32> {
-        while !bytes.is_empty() {
-            let count = bytes.len().min(self.bytes.len() - self.used);
-            self.bytes[self.used..self.used + count].copy_from_slice(&bytes[..count]);
-            self.used += count;
-            bytes = &bytes[count..];
-            if self.used == self.bytes.len() {
-                self.flush()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), u32> {
-        write_all(1, &self.bytes[..self.used])?;
-        self.used = 0;
-        Ok(())
-    }
 }
