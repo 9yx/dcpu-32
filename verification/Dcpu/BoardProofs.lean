@@ -129,6 +129,36 @@ private theorem store_inside (words : List Word) (base : Nat) (disk : DiskWords)
       rw [show base + (index + 1) = (base + 1) + index by omega]
       exact ih (base + 1) (disk.insert base word) index valid
 
+private theorem lba_low_write_halves (old : UInt64) (value : Word) :
+    let lba := ((old >>> 32) <<< 32) ||| value.toUInt64
+    lba.toUInt32 = value ∧ (lba >>> 32).toUInt32 = (old >>> 32).toUInt32 := by
+  bv_decide
+
+private theorem lba_high_write_halves (old : UInt64) (value : Word) :
+    let lba := (value.toUInt64 <<< 32) ||| old.toUInt32.toUInt64
+    lba.toUInt32 = old.toUInt32 ∧ (lba >>> 32).toUInt32 = value := by
+  bv_decide
+
+/-- Writing LBA_LO replaces exactly the low word reported by the two LBA ports. -/
+theorem pio_lba_low_write (b : Board) (value : Word) :
+    ∃ next, b.writePort 0xffff3004 value = some next ∧
+      next.readPort 0xffff3004 = some (value, next) ∧
+      next.readPort 0xffff3020 = some ((b.lba >>> 32).toUInt32, next) := by
+  let next := { b with lba := ((b.lba >>> 32) <<< 32) ||| value.toUInt64 }
+  obtain ⟨low, high⟩ := lba_low_write_halves b.lba value
+  exact ⟨next, rfl, congrArg (fun word => some (word, next)) low,
+    congrArg (fun word => some (word, next)) high⟩
+
+/-- Writing LBA_HI replaces exactly the high word reported by the two LBA ports. -/
+theorem pio_lba_high_write (b : Board) (value : Word) :
+    ∃ next, b.writePort 0xffff3020 value = some next ∧
+      next.readPort 0xffff3004 = some (b.lba.toUInt32, next) ∧
+      next.readPort 0xffff3020 = some (value, next) := by
+  let next := { b with lba := (value.toUInt64 <<< 32) ||| b.lba.toUInt32.toUInt64 }
+  obtain ⟨low, high⟩ := lba_high_write_halves b.lba value
+  exact ⟨next, rfl, congrArg (fun word => some (word, next)) low,
+    congrArg (fun word => some (word, next)) high⟩
+
 /-- A new command is rejected while the previous result awaits acknowledgement. -/
 theorem pio_rejects_command_while_done (b : Board) (command : Word) (done : b.done = true) :
     b.writePort 0xffff3008 command = none := by

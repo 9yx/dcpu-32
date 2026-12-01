@@ -344,6 +344,40 @@ def suite():
                {**neighbors, "I": 0x13579bdf, "J": 0xfedcba98, "R8": 0, "R9": 5}, sectors=3)
     yield Case("disk-read-only-write", disk_middle,
                {**neighbors, "I": 0, "J": 0, "R8": 3, "R9": 7}, sectors=3, readonly=True)
+    yield Case("disk-sparse-high-lba", """
+        LI A,0xffff3000
+        LI B,1
+        LI C,2
+        STW B,[A+4]
+        LI X,0x44332211
+        STW X,[A+512]
+        STW C,[A+8]
+        STW B,[A+24]
+
+        STW B,[A+32]
+        LI X,0x88776655
+        STW X,[A+512]
+        STW C,[A+8]
+        STW B,[A+24]
+        LI X,3
+        STW X,[A+8]
+        LDW R10,[A+16]
+        STW B,[A+24]
+
+        STW ZERO,[A+32]
+        STW B,[A+8]
+        LDW Y,[A+512]
+        STW B,[A+24]
+        STW B,[A+32]
+        STW B,[A+8]
+        LDW Z,[A+512]
+        LDW I,[A+4]
+        LDW J,[A+32]
+        LDW R8,[A]
+        LDW R9,[A+28]
+        HALT
+    """, {"phase": 2, "Y": 0x44332211, "Z": 0x88776655, "I": 1, "J": 1,
+          "R8": 2, "R9": 1, "R10": 0}, sectors=(1 << 32) + 2)
     yield Case("disk-range-ack-and-flush", """
         LI A,0xffff3000
         LI B,0xffff0000
@@ -778,7 +812,8 @@ def check_case(case, rust, lean, directory):
         command = [rust, "trace", image, str(limit), "--events", events, *flags]
         if case.sectors:
             disk = directory / "disk"
-            disk.write_bytes(bytes(512 * case.sectors))
+            with disk.open("wb") as stream:
+                stream.truncate(512 * case.sectors)
             command.extend(["--disk-ro" if case.readonly else "--disk", disk])
         compare(reference, trace(command), "Rust " + ("uncached" if flags else "cached"))
     return len(reference)
