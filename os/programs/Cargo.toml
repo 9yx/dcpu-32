@@ -26,6 +26,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "pwd"
+test = false
+bench = false
+
+[[bin]]
 name = "echo"
 test = false
 bench = false

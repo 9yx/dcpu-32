@@ -18,6 +18,9 @@ pub mod test_expression;
 pub mod test_command;
 
 #[cfg(target_arch = "dcpu32")]
+pub mod pwd;
+
+#[cfg(target_arch = "dcpu32")]
 pub mod gdi_files;
 #[cfg(target_arch = "dcpu32")]
 pub mod user_files;

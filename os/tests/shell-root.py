@@ -12,7 +12,7 @@ with tarfile.open(volume) as archive:
     for path, mode in (
         ("etc/passwd", 0o644), ("etc/group", 0o644), ("root", 0o700),
         ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/true", 0o755), ("bin/false", 0o755),
-        ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
+        ("bin/pwd", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
     ):
         entry = archive.getmember(path)
         assert (entry.uid, entry.gid, entry.mode) == (0, 0, mode), entry
@@ -77,12 +77,20 @@ status_expected = (b"$ PATH=/missing true ignored && /bin/echo yes\nyes\n"
                    b"$ /bin/true ignored; /bin/echo $?\n0\n$ /bin/false --; /bin/echo $?\n1\n"
                    b"$ exit\nconsole: stopped\n")
 
+pwd_commands = (b"mkdir /tmp/dir\nln -s /tmp/dir /tmp/link\ncd /tmp/dir\n"
+                b"PWD=/tmp/link pwd -PL\nPWD=/tmp/link /bin/pwd\nPWD=/tmp/link pwd -LP\n"
+                b"PWD=/tmp pwd -L\nPWD=/tmp/link/. /bin/pwd -L\nexit\n")
+pwd_expected = (b"$ mkdir /tmp/dir\n$ ln -s /tmp/dir /tmp/link\n$ cd /tmp/dir\n"
+                b"$ PWD=/tmp/link pwd -PL\n/tmp/link\n$ PWD=/tmp/link /bin/pwd\n/tmp/link\n"
+                b"$ PWD=/tmp/link pwd -LP\n/tmp/dir\n$ PWD=/tmp pwd -L\n/tmp/dir\n"
+                b"$ PWD=/tmp/link/. /bin/pwd -L\n/tmp/dir\n$ exit\nconsole: stopped\n")
+
 
 with tempfile.TemporaryDirectory() as directory:
     events = Path(directory) / "uart.events"
     for script, transcript in ((commands, expected), utility_session(b"basename", basename_cases),
                                utility_session(b"dirname", dirname_cases), (echo_commands, echo_expected),
-                               (status_commands, status_expected)):
+                               (status_commands, status_expected), (pwd_commands, pwd_expected)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
             run = subprocess.run(

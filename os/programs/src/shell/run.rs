@@ -761,7 +761,11 @@ impl Shell<'_> {
     ) -> Flow {
         self.status = match name {
             b"cd" => directory::cd(args, &mut self.variables, temporary),
-            b"pwd" => directory::pwd(args),
+            b"pwd" => {
+                let view = self.variables.view();
+                let view = if let Some(edits) = temporary { view.with(edits) } else { view };
+                crate::pwd::run(args, view.value(b"PWD"))
+            }
             b":" | b"true" => 0,
             b"false" => 1,
             b"." => return self.dot(args, terminal, interactive),

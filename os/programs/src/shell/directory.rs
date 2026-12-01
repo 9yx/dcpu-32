@@ -1,5 +1,5 @@
 //! Working-directory builtins and the environment exported to commands.
-use crate::io::{diagnostic, write_all};
+use crate::{io::diagnostic, pwd::print_physical};
 use dcpu32_user::{chdir, getcwd, CWD_MAX, ENAMETOOLONG, ENOENT, ENOTDIR, PATH_MAX};
 
 use super::variables::{Edits, Variables};
@@ -52,15 +52,7 @@ pub(super) fn cd<'a>(
     let mut current = [0; CWD_MAX];
     let current = getcwd(&mut current).ok();
     variables.update_directories(old, current);
-    if print { print_directory(b"cd") } else { 0 }
-}
-
-pub(super) fn pwd<'a>(args: impl Iterator<Item = &'a [u8]>) -> u8 {
-    if !matches!(operand(args), Ok(None)) {
-        diagnostic(b"pwd", b"", b"usage: pwd [-L|-P]");
-        return 2;
-    }
-    print_directory(b"pwd")
+    if print { print_physical(b"cd") } else { 0 }
 }
 
 fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<Option<&'a [u8]>, ()> {
@@ -102,19 +94,4 @@ fn change(path: &[u8], cdpath: Option<&[u8]>) -> Result<bool, u32> {
         }
     }
     chdir(path).map(|()| false)
-}
-
-fn print_directory(command: &[u8]) -> u8 {
-    let mut buffer = [0; CWD_MAX];
-    let result = getcwd(&mut buffer).map(<[u8]>::len).and_then(|len| {
-        buffer[len] = b'\n';
-        write_all(1, &buffer[..=len])
-    });
-    match result {
-        Ok(()) => 0,
-        Err(_) => {
-            diagnostic(command, b"", b"cannot print working directory");
-            1
-        }
-    }
 }
