@@ -3,8 +3,17 @@ use core::{ffi::CStr, mem::MaybeUninit, slice};
 
 use crate::{EIO, ERANGE};
 
+mod group;
+pub use group::Group;
+#[cfg(target_arch = "dcpu32")]
+pub use group::{getgrgid, getgrnam};
+#[cfg(target_arch = "dcpu32")]
+pub(crate) use group::lookup_group;
+
 #[cfg(target_arch = "dcpu32")]
 const PASSWD: &[u8] = b"/etc/passwd";
+#[cfg(target_arch = "dcpu32")]
+const GROUP: &[u8] = b"/etc/group";
 const NAME: u8 = 0;
 const PASSWORD: u8 = 1;
 const UID: u8 = 2;
@@ -58,11 +67,7 @@ fn uninit_bytes(buffer: &mut [u8]) -> &mut [MaybeUninit<u8>] {
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn passwd<'a>(key: Key<'_>, output: &'a mut [MaybeUninit<u8>]) -> Result<Option<Passwd<'a>>, u32> {
-    // A missing database behaves like an empty one. Propagate other I/O errors.
-    match with_database(PASSWD, |fd| scan_passwd(key, output, |buffer| read_block(fd, buffer))) {
-        Err(crate::ENOENT) => Ok(None),
-        result => result,
-    }
+    search_database(PASSWD, |fd| scan_passwd(key, output, |buffer| read_block(fd, buffer)))
 }
 
 fn scan_passwd<'a>(
@@ -111,12 +116,12 @@ pub fn user_name(id: u32, output: &mut [u8]) -> Option<usize> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn group_name(id: u32, output: &mut [u8]) -> Option<usize> {
-    Some(lookup(b"/etc/group", Key::Id(id), GROUP_LAST, Some(NAME), output).ok()??.length)
+    Some(lookup(GROUP, Key::Id(id), GROUP_LAST, Some(NAME), output).ok()??.length)
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub fn gid(name: &[u8]) -> Option<u32> {
-    lookup(b"/etc/group", Key::Login(name), GROUP_LAST, None, &mut []).ok()??.id
+    lookup(GROUP, Key::Login(name), GROUP_LAST, None, &mut []).ok()??.id
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -126,7 +131,7 @@ pub fn has_user(id: u32) -> bool {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn has_group(id: u32) -> bool {
-    lookup(b"/etc/group", Key::Id(id), GROUP_LAST, None, &mut []).ok().flatten().is_some()
+    lookup(GROUP, Key::Id(id), GROUP_LAST, None, &mut []).ok().flatten().is_some()
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -138,8 +143,17 @@ fn lookup(file: &[u8], key: Key<'_>, last: u8, wanted: Option<u8>, output: &mut 
 
 #[cfg(target_arch = "dcpu32")]
 pub fn for_each_group(login: &[u8], mut add: impl FnMut(u32) -> Result<(), u32>) -> Result<(), u32> {
-    match with_database(b"/etc/group", |fd| memberships(login, &mut add, |buffer| read_block(fd, buffer))) {
+    match with_database(GROUP, |fd| memberships(login, &mut add, |buffer| read_block(fd, buffer))) {
         Err(crate::ENOENT) => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn search_database<T>(file: &[u8], visit: impl FnOnce(i32) -> Result<Option<T>, u32>) -> Result<Option<T>, u32> {
+    // A missing database behaves like an empty one. Propagate other I/O errors.
+    match with_database(file, visit) {
+        Err(crate::ENOENT) => Ok(None),
         result => result,
     }
 }
@@ -228,13 +242,29 @@ impl Decimal {
 enum Capture {
     Selected(Option<u8>),
     Passwd,
+    Group { in_member: bool },
 }
 
 impl Capture {
-    fn byte(self, field: u8, event: Event) -> Option<u8> {
+    fn byte(&mut self, field: u8, event: Event) -> Option<u8> {
         match (self, event) {
-            (Self::Selected(Some(wanted)), Event::Byte(byte)) if field == wanted => Some(byte),
+            (Self::Selected(Some(wanted)), Event::Byte(byte)) if field == *wanted => Some(byte),
+            (Self::Group { in_member }, event) if field == GROUP_LAST => match event {
+                Event::Byte(b',') | Event::EndField | Event::EndRecord => {
+                    core::mem::take(in_member).then_some(0)
+                }
+                Event::Byte(byte) => {
+                    *in_member = true;
+                    Some(byte)
+                }
+            },
             (Self::Passwd, event) if matches!(field, NAME | PASSWORD | GECOS | HOME | PASSWD_LAST) => {
+                match event {
+                    Event::Byte(byte) => Some(byte),
+                    Event::EndField | Event::EndRecord => Some(0),
+                }
+            }
+            (Self::Group { .. }, event) if matches!(field, NAME | PASSWORD) => {
                 match event {
                     Event::Byte(byte) => Some(byte),
                     Event::EndField | Event::EndRecord => Some(0),
@@ -246,7 +276,7 @@ impl Capture {
 }
 
 fn scan(
-    key: Key<'_>, last: u8, capture: Capture, output: &mut [MaybeUninit<u8>],
+    key: Key<'_>, last: u8, mut capture: Capture, output: &mut [MaybeUninit<u8>],
     read: impl FnMut(&mut [u8]) -> Result<usize, u32>,
 ) -> Result<Option<Match>, u32> {
     let mut name_len = 0usize;
@@ -270,6 +300,7 @@ fn scan(
                 let complete = match capture {
                     Capture::Selected(_) => true,
                     Capture::Passwd => name_len != 0 && id.get().is_some() && primary_gid.get().is_some(),
+                    Capture::Group { .. } => name_len != 0 && id.get().is_some(),
                 };
                 if valid && field == last && matches && complete {
                     return true;

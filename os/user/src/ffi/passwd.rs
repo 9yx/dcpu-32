@@ -2,14 +2,12 @@
 use core::{
     ffi::{c_char, c_int, CStr},
     mem::MaybeUninit,
-    ptr, slice,
+    ptr,
 };
 
-use crate::{
-    accounts::{self, Key},
-    allocator::release,
-    EINVAL, ENOMEM, ERANGE,
-};
+use crate::accounts::{self, Key};
+
+use super::account;
 
 #[repr(C)]
 pub struct Passwd {
@@ -43,31 +41,8 @@ impl Passwd {
 }
 
 unsafe fn lookup(key: Key<'_>, buffer: *mut c_char, size: usize) -> Result<Option<Passwd>, u32> {
-    let bytes = if size == 0 {
-        &mut []
-    } else {
-        if buffer.is_null() || size > isize::MAX as usize {
-            return Err(EINVAL);
-        }
-        unsafe { slice::from_raw_parts_mut(buffer.cast::<MaybeUninit<u8>>(), size) }
-    };
+    let bytes = unsafe { account::output(buffer, size) }?;
     Ok(accounts::passwd(key, bytes)?.map(|entry| Passwd::new(entry, buffer)))
-}
-
-unsafe fn lookup_r(
-    key: Key<'_>, pwd: *mut Passwd, buffer: *mut c_char, size: usize, result: *mut *mut Passwd,
-) -> c_int {
-    match unsafe { lookup(key, buffer, size) } {
-        Ok(Some(entry)) => {
-            unsafe {
-                pwd.write(entry);
-                result.write(pwd);
-            }
-            0
-        }
-        Ok(None) => 0,
-        Err(error) => error as c_int,
-    }
 }
 
 /// # Safety
@@ -77,15 +52,7 @@ unsafe fn lookup_r(
 pub unsafe extern "C" fn getpwnam_r(
     name: *const c_char, pwd: *mut Passwd, buffer: *mut c_char, size: usize, result: *mut *mut Passwd,
 ) -> c_int {
-    if result.is_null() {
-        return EINVAL as c_int;
-    }
-    unsafe { result.write(ptr::null_mut()) };
-    if name.is_null() || pwd.is_null() {
-        return EINVAL as c_int;
-    }
-    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
-    unsafe { lookup_r(Key::Login(name), pwd, buffer, size, result) }
+    unsafe { account::lookup_r(pwd, result, || lookup(account::name_key(name)?, buffer, size)) }
 }
 
 /// # Safety
@@ -95,14 +62,7 @@ pub unsafe extern "C" fn getpwnam_r(
 pub unsafe extern "C" fn getpwuid_r(
     uid: u32, pwd: *mut Passwd, buffer: *mut c_char, size: usize, result: *mut *mut Passwd,
 ) -> c_int {
-    if result.is_null() {
-        return EINVAL as c_int;
-    }
-    unsafe { result.write(ptr::null_mut()) };
-    if pwd.is_null() {
-        return EINVAL as c_int;
-    }
-    unsafe { lookup_r(Key::Id(uid), pwd, buffer, size, result) }
+    unsafe { account::lookup_r(pwd, result, || lookup(Key::Id(uid), buffer, size)) }
 }
 
 // Each guest address space has one thread. These two entry points are
@@ -110,47 +70,11 @@ pub unsafe extern "C" fn getpwuid_r(
 static mut RECORD: MaybeUninit<Passwd> = MaybeUninit::uninit();
 static mut BUFFER: *mut u8 = ptr::null_mut();
 
-fn lookup_static(key: Key<'_>) -> Result<Option<*mut Passwd>, u32> {
-    // The name can point into the previous result. Keep its storage live until
-    // the lookup has finished and replace it only when a new record is found.
-    let mut buffer = ptr::null_mut();
-    let mut needed = 128;
-    let found = loop {
-        let (grown, size) = match unsafe { super::allocation::grow_buffer(buffer, needed) } {
-            Ok(value) => value,
-            Err(error) => break Err(error),
-        };
-        buffer = grown;
-        match unsafe { lookup(key, buffer.cast(), size) } {
-            Err(ERANGE) if size < isize::MAX as usize => needed = size + 1,
-            Err(ERANGE) => break Err(ENOMEM),
-            result => break result,
-        }
-    };
-    match found {
-        Ok(Some(entry)) => {
-            let record = ptr::addr_of_mut!(RECORD).cast::<Passwd>();
-            unsafe {
-                release(BUFFER);
-                BUFFER = buffer;
-                record.write(entry);
-            }
-            Ok(Some(record))
-        }
-        result => {
-            unsafe { release(buffer) };
-            result.map(|_| None)
-        }
-    }
-}
-
-fn account_pointer(key: Key<'_>) -> *mut Passwd {
-    match lookup_static(key) {
-        Ok(record) => record.unwrap_or(ptr::null_mut()),
-        Err(error) => {
-            super::failure(error as c_int);
-            ptr::null_mut()
-        }
+unsafe fn account_pointer(key: Result<Key<'_>, u32>) -> *mut Passwd {
+    unsafe {
+        account::lookup_owned(key, ptr::addr_of_mut!(RECORD), ptr::addr_of_mut!(BUFFER), |key, buffer, size| {
+            lookup(key, buffer, size)
+        })
     }
 }
 
@@ -159,16 +83,12 @@ fn account_pointer(key: Key<'_>) -> *mut Passwd {
 /// serialize calls to both non-reentrant lookup functions.
 #[no_mangle]
 pub unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut Passwd {
-    if name.is_null() {
-        super::failure(EINVAL as c_int);
-        return ptr::null_mut();
-    }
-    account_pointer(Key::Login(unsafe { CStr::from_ptr(name) }.to_bytes()))
+    unsafe { account_pointer(account::name_key(name)) }
 }
 
 /// # Safety
 /// The caller must serialize calls to both non-reentrant lookup functions.
 #[no_mangle]
 pub unsafe extern "C" fn getpwuid(uid: u32) -> *mut Passwd {
-    account_pointer(Key::Id(uid))
+    unsafe { account_pointer(Ok(Key::Id(uid))) }
 }

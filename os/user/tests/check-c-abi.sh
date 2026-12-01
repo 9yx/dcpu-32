@@ -52,6 +52,11 @@ _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char
                         default: 0) &&
                _Generic(&getpwuid_r, int (*)(uid_t, struct passwd *, char *, size_t, struct passwd **): 1,
                         default: 0), "passwd lookup ABI");
+_Static_assert(sizeof(struct group) == 16 && __builtin_offsetof(struct group, gr_mem) == 12, "group record ABI");
+_Static_assert(_Generic(&getgrnam_r, int (*)(const char *, struct group *, char *, size_t, struct group **): 1,
+                        default: 0) &&
+               _Generic(&getgrgid_r, int (*)(gid_t, struct group *, char *, size_t, struct group **): 1,
+                        default: 0), "group lookup ABI");
 _Static_assert(sizeof(sem_t) == 4 && _Alignof(sem_t) == 4, "semaphore ABI");
 _Static_assert(SEM_VALUE_MAX == INT_MAX, "semaphore value range");
 _Static_assert(_Generic(&sem_open, sem_t *(*)(const char *, int, ...): 1, default: 0), "sem_open ABI");
@@ -578,6 +583,10 @@ LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=
     "$root/os/user/tests/passwd.s" -o "$tmp/passwd.o"
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/passwd" \
     "$tmp/passwd.o" "$out/$target/release/examples/libdcpu32c.a"
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/group.s" -o "$tmp/group.o"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/group" \
+    "$tmp/group.o" "$out/$target/release/examples/libdcpu32c.a"
 
 LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
     "$root/os/user/tests/crt-main.s" -o "$tmp/main.o"
@@ -601,8 +610,13 @@ mkdir "$tmp/etc"
     printf '%0400d' 0
     printf ':/home/wide:/bin/sh\nalice:x:1000:10:Alice:/home/alice:/bin/sh'
 } > "$tmp/etc/passwd"
-chmod 600 "$tmp/etc/passwd"
-tar --format=ustar --owner=0 --group=0 -C "$tmp" -cf "$tmp/passwd.ustar" etc
+{
+    printf 'wide:x:42:'
+    printf '%0400d' 0
+    printf '\nstaff:x:18:,alice,,bob,\nempty::21:'
+} > "$tmp/etc/group"
+chmod 600 "$tmp/etc/passwd" "$tmp/etc/group"
+tar --format=ustar --owner=0 --group=0 -C "$tmp" -cf "$tmp/accounts.ustar" etc
 bins="$out/$target/release"
 for server in posix-server posix-server-9p; do
     set --
@@ -614,11 +628,13 @@ for server in posix-server posix-server-9p; do
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'glob ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
-    "$out/release/os-image" "$bins/microkernel" "$tmp/passwd" "$bins/$server" "$tmp/passwd.bin" "$@"
-    "$emulator" run "$tmp/passwd.bin" 9000000 --ram-mib 16 \
-        --disk-ro "$tmp/passwd.ustar" > "$tmp/out" 2> "$tmp/status"
-    printf 'passwd ok\nconsole: stopped\n' | cmp - "$tmp/out"
-    grep -q 'Halted ' "$tmp/status"
+    for database in passwd group; do
+        "$out/release/os-image" "$bins/microkernel" "$tmp/$database" "$bins/$server" "$tmp/$database.bin" "$@"
+        "$emulator" run "$tmp/$database.bin" 9000000 --ram-mib 16 \
+            --disk-ro "$tmp/accounts.ustar" > "$tmp/out" 2> "$tmp/status"
+        printf '%s ok\nconsole: stopped\n' "$database" | cmp - "$tmp/out"
+        grep -q 'Halted ' "$tmp/status"
+    done
 done
 for server in posix-server posix-server-9p; do
     set --

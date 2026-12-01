@@ -1,10 +1,12 @@
 //! DCPU32 ILP32 C ABI. Rust clients can use the slice-based safe wrappers.
 
+mod account;
 mod allocation;
 mod directory;
 mod environment;
 mod exec;
 mod glob;
+mod group;
 mod integer;
 mod options;
 mod pattern;
@@ -25,6 +27,7 @@ pub(crate) use environment::caller_path;
 pub use environment::{environ, getenv, putenv, secure_getenv, setenv, unsetenv};
 pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
 pub use glob::{glob, globfree, GlobResult};
+pub use group::{getgrgid, getgrgid_r, getgrnam, getgrnam_r, Group};
 pub use integer::{atoi, atol, atoll, strtol, strtoll, strtoul, strtoull};
 pub use options::{getopt, optarg, opterr, optind, optopt};
 pub use passwd::{getpwnam, getpwnam_r, getpwuid, getpwuid_r, Passwd};

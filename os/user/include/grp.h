@@ -7,6 +7,17 @@
 extern "C" {
 #endif
 
+struct group {
+    char *gr_name;
+    char *gr_passwd;
+    gid_t gr_gid;
+    char **gr_mem;
+};
+
+struct group *getgrnam(const char *name);
+struct group *getgrgid(gid_t gid);
+int getgrnam_r(const char *name, struct group *group, char *buf, size_t size, struct group **result);
+int getgrgid_r(gid_t gid, struct group *group, char *buf, size_t size, struct group **result);
 int setgroups(size_t count, const gid_t groups[]);
 
 #ifdef __cplusplus
