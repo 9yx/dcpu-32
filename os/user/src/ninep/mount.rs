@@ -837,7 +837,11 @@ impl ArchiveMount<'_> {
         while output.len() - written >= DIRENT_BYTES {
             let slots = (output.len() - written) / DIRENT_BYTES;
             let limit = slots.saturating_mul(super::DirectoryEntry::HEADER_BYTES + NAME_MAX);
-            let mut page = self.client.read_directory(file, cursor, limit)?;
+            let mut page = match self.client.read_directory(file, cursor, limit) {
+                Ok(page) => page,
+                Err(_) if written != 0 => break,
+                Err(errno) => return Err(errno),
+            };
             let mut seen = false;
             while let Some(record) = page.next_entry()? {
                 seen = true;

@@ -854,6 +854,29 @@ mod tests {
     }
 
     #[test]
+    fn readdir_returns_completed_entries_before_a_later_page_error() {
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let name = b"directory";
+        mount.create_at(TmpNode::ROOT, name, FileAccess::root(0o755), true, &|| 0).unwrap();
+        let anchor = mount.fids(TmpNode::ROOT).unwrap().anchor;
+        // Both dot entries fit separately, but the child's name needs a larger page.
+        NEXT_IOUNIT.set(Some(26));
+        let file = mount.open_clone(anchor, true).unwrap();
+        let mut out = [0; 3 * DIRENT_BYTES];
+        let (bytes, cookie, end) = mount.list_open(file, 0, &mut out, &[]).unwrap();
+        assert_eq!((bytes, end), (2 * DIRENT_BYTES, false));
+        assert!(out[16..].starts_with(b".\0"));
+        assert!(out[DIRENT_BYTES + 16..].starts_with(b"..\0"));
+        assert_eq!(mount.list_open(file, cookie, &mut out, &[]), Err(EOVERFLOW));
+        mount.client.clunk(file.fid).unwrap();
+        let file = mount.open_clone(anchor, true).unwrap();
+        let (bytes, _, end) = mount.list_open(file, cookie, &mut out, &[]).unwrap();
+        assert_eq!((bytes, end), (DIRENT_BYTES, true));
+        assert!(out[16..].starts_with(b"directory\0"));
+    }
+
+    #[test]
     fn walks_and_directory_paths_survive_qid_version_changes() {
         let mut frame = [0; 512];
         let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
