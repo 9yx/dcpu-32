@@ -1,5 +1,6 @@
 import Dcpu.Proofs
 import Dcpu.Multiply
+import Dcpu.Divide
 import Dcpu.Examples
 import Dcpu.NativeRelocations
 import Dcpu.BoardProofs
