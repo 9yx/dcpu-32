@@ -835,7 +835,9 @@ impl ArchiveMount<'_> {
     ) -> Result<(usize, u64, bool), u32> {
         let mut written = 0;
         while output.len() - written >= DIRENT_BYTES {
-            let mut page = self.client.read_directory(file, cursor, usize::MAX)?;
+            let slots = (output.len() - written) / DIRENT_BYTES;
+            let limit = slots.saturating_mul(super::DirectoryEntry::HEADER_BYTES + NAME_MAX);
+            let mut page = self.client.read_directory(file, cursor, limit)?;
             let mut seen = false;
             while let Some(record) = page.next_entry()? {
                 seen = true;

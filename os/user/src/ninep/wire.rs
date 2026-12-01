@@ -111,6 +111,8 @@ impl StatFs {
 }
 
 impl<'a> DirectoryEntry<'a> {
+    pub(super) const HEADER_BYTES: usize = Qid::SIZE + 8 + 1 + 2;
+
     pub(super) fn from_wire(body: &mut Reader<'a>) -> Option<Self> {
         Some(Self {
             qid: Qid::decode(body)?,
@@ -122,7 +124,7 @@ impl<'a> DirectoryEntry<'a> {
 
     pub(super) fn write(self, output: &mut Writer<'_>) -> Option<()> {
         let length = u16::try_from(self.name.len()).ok()?;
-        let record = output.reserve(Qid::SIZE + 8 + 1 + 2 + usize::from(length))?;
+        let record = output.reserve(Self::HEADER_BYTES + usize::from(length))?;
         let mut record = Writer::new(record);
         self.qid.encode(record.reserve(Qid::SIZE)?);
         record.u64(self.next)?;
