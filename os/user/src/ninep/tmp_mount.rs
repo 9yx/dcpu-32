@@ -314,6 +314,24 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.publish(slot, parent, name, access, io)
     }
 
+    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u32) -> Result<TmpNode, u32> {
+        let parent = self.tmp_root(TmpNode::ROOT)?.anchor;
+        let slot = self.reserve_tmp(false, live)?;
+        let (anchor, _) = self.walk_from(parent, b"")?;
+        let result = self.client.create_unnamed(anchor, access.mode, access.uid, access.gid)
+            .and_then(|qid| {
+                if qid.kind != 0 || qid.path & TMP_QID == 0 {
+                    return Err(EPROTO);
+                }
+                *self.tmp.as_mut().ok_or(EIO)?.entry(slot) = Some(InodeFids { anchor, qid, io: None });
+                Ok(slot)
+            });
+        if result.is_err() {
+            let _ = self.client.clunk(anchor);
+        }
+        result
+    }
+
     fn create_socket_at(
         &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<u64, u32> {
@@ -644,6 +662,46 @@ mod tests {
         assert_eq!(mount.client.read_link(fid, &mut output), Err(crate::ERANGE));
         assert_eq!(mount.read_lookup_link(LookupHandle(fid.0), &mut output[..3]), Ok(3));
         assert_eq!(&output, b"tar\xff");
+    }
+
+    #[test]
+    fn unnamed_creation_reply_loss_leaves_no_name_or_pinned_fid() {
+        use super::super::wire::TTMPFILE;
+        std::thread_local! {
+            static DROP_REPLY: Cell<bool> = const { Cell::new(true) };
+        }
+        fn exchange_with_reply_loss(frame: &mut [u8], size: usize) -> Result<usize, u32> {
+            let creation = frame[4] == TTMPFILE;
+            let count = exchange(frame, size)?;
+            if creation && DROP_REPLY.get() {
+                assert_eq!(frame[4], TTMPFILE + 1);
+                return Err(EIO);
+            }
+            Ok(count)
+        }
+        let storage = std::boxed::Box::leak(std::vec![0; crate::TMPFS_BYTES].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96).with_local_page_grants());
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::new(&mut frame, exchange_with_reply_loss).with_tmpfs();
+        let root = TmpNode::ROOT;
+        let access = FileAccess { mode: 0o600, uid: 123, gid: 456 };
+        let mut before = [0; 4 * DIRENT_BYTES];
+        let initial = mount.read_dir(root, 0, &mut before, 1).unwrap();
+        for _ in 0..2 * NODES {
+            assert_eq!(mount.create_unnamed(access, &|| 0), Err(EIO));
+        }
+        let mut after = [0; 4 * DIRENT_BYTES];
+        assert_eq!(mount.read_dir(root, 0, &mut after, 1), Ok(initial));
+        assert_eq!(before, after);
+
+        DROP_REPLY.set(false);
+        let node = mount.create_unnamed(access, &|| 0).unwrap();
+        let stat = mount.stat(node).unwrap();
+        assert_eq!((stat.st_nlink, stat.st_uid, stat.st_gid, stat.st_mode & 0o777), (0, 123, 456, 0o600));
+        assert_eq!(mount.write(node, 0, b"private data", false), Ok((12, 12)));
+        let mut data = [0; 12];
+        assert_eq!(mount.read(node, 0, &mut data), Ok(12));
+        assert_eq!(&data, b"private data");
     }
 
     #[test]

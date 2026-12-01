@@ -261,6 +261,7 @@ pub trait TemporaryPort {
     fn create_at(
         &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
     ) -> Result<TmpNode, u32>;
+    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u32) -> Result<TmpNode, u32>;
     fn create_socket_at(
         &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<u64, u32>;
@@ -293,6 +294,10 @@ pub trait TemporaryPort {
 }
 
 impl TemporaryPort for TmpFs<'_> {
+    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u32) -> Result<TmpNode, u32> {
+        TmpFs::create_unnamed(self, access, live)
+    }
+
     fn shared_extent(&mut self, node: TmpNode) -> Result<SharedExtent, u32> {
         TmpFs::shared_extent(self, node)
     }
@@ -720,6 +725,13 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Err(error) => return Err(error),
         };
         Ok(ResolvedEntry::Child { parent: Node::Tmp(parent), name, node })
+    }
+
+    pub(crate) fn open_unnamed(&mut self, credentials: &Credentials, live: &dyn Fn() -> u32) -> Result<OpenTarget, u32> {
+        let root = Node::Tmp(TmpNode::ROOT);
+        self.change_entry(credentials, root, None)?;
+        let access = credentials.creation_access(0o600, false, self.access(root)?);
+        self.temp().create_unnamed(access, live).map(|node| OpenTarget::File(Node::Tmp(node)))
     }
 
     pub(crate) fn initialize_semaphore(&mut self, node: Node, value: u32) -> Result<(), u32> {

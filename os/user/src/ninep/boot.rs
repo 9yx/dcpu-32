@@ -200,6 +200,13 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         remap!(self, node, create, request)
     }
 
+    fn create_unnamed(&mut self, node: Self::Node, mode: u32, uid: u32, gid: u32) -> Result<Self::Node, u32> {
+        match node {
+            BootNode::Tmp(node) => self.tmp.create_unnamed(node, mode, uid, gid).map(BootNode::Tmp),
+            _ => Err(crate::EOPNOTSUPP),
+        }
+    }
+
     fn unlink(&mut self, node: Self::Node, name: &[u8], directory: bool) -> Result<(), u32> {
         self.protect_proc(node, name)?;
         visit!(self, node, unlink, name, directory)

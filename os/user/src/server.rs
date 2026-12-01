@@ -1389,7 +1389,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 return Err(EINVAL);
             }
             if op == TMPFILE {
-                return self.open_temporary_file(name);
+                return self.open_temporary_file();
             }
             use crate::tmpfs::TmpNode;
             let root = if op == SHM_UNLINK { TmpNode::SHM_ROOT } else { TmpNode::SEM_ROOT };
@@ -1466,20 +1466,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
     }
 
-    fn open_temporary_file(&mut self, name: &[u8]) -> Result<u32, u32> {
-        use crate::{filesystem::OpenTarget, pathname::ResolvedEntry, tmpfs::TmpNode};
-
-        const FLAGS: u32 = O_RDWR | O_CREAT | O_EXCL;
-        // Reserve descriptor slots before creating anything. Ordinary namespace
-        // requests cannot interleave between the exclusive create and unlink.
-        self.descriptors.open(FLAGS, self.files, |files| {
-            let found = self.fs.named_object_entry(TmpNode::ROOT, name)?;
-            let target = self.fs.open(found, self.credentials, FLAGS, 0o600,
-                || files.tmp_pins() | self.process_pins, || Err(EINVAL))?;
-            let OpenTarget::File(node) = target else { return Err(EIO); };
-            let created = ResolvedEntry::Child { parent: Node::Tmp(TmpNode::ROOT), name, node: Some(node) };
-            self.fs.remove(created, self.credentials, false)?;
-            Ok(OpenTarget::File(node))
+    fn open_temporary_file(&mut self) -> Result<u32, u32> {
+        self.descriptors.open(O_RDWR, self.files, |files| {
+            self.fs.open_unnamed(self.credentials, &|| files.tmp_pins() | self.process_pins)
         }).map(|opened| opened.fd)
     }
 

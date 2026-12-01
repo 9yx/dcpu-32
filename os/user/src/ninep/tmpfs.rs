@@ -327,6 +327,20 @@ impl Tree for TmpExport<'_> {
         Ok(())
     }
 
+    fn create_unnamed(&mut self, ExportNode(parent): ExportNode, mode: u32, uid: u32, gid: u32) -> Result<ExportNode, u32> {
+        if parent != TmpNode::ROOT {
+            return Err(crate::EOPNOTSUPP);
+        }
+        if !self.subject.privileged() {
+            return Err(EPERM);
+        }
+        if mode & !0o600 != 0 {
+            return Err(EINVAL);
+        }
+        self.fs.create_unnamed(FileAccess { mode, uid, gid }, || Self::live(&self.references))
+            .map(ExportNode)
+    }
+
     fn unlink(&mut self, ExportNode(parent): ExportNode, name: &[u8], remove_dir: bool) -> Result<(), u32> {
         let access = self.directory(parent)?;
         let entry = self.fs.walk(parent, name)?;

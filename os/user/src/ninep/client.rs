@@ -388,6 +388,20 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Self::opened(fid, reply)
     }
 
+    pub(super) fn create_unnamed(&mut self, fid: Fid, mode: u32, uid: u32, gid: u32) -> Result<Qid, u32> {
+        let mut reply = self.request(wire::TTMPFILE, |out| {
+            out.u32(fid.0)?;
+            out.u32(mode)?;
+            out.u32(uid)?;
+            out.u32(gid)
+        })?;
+        let qid = Qid::decode(&mut reply).ok_or(EPROTO)?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok(qid)
+    }
+
     pub fn mkdir(&mut self, fid: Fid, name: &[u8], mode: u32, gid: u32) -> Result<Qid, u32> {
         let mut reply = self.request(wire::TMKDIR, |out| {
             out.u32(fid.0)?;

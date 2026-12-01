@@ -255,7 +255,7 @@ impl<'a> TmpFs<'a> {
     }
 
     pub(crate) fn create_at(
-        &mut self, parent: TmpNode, name: &[u8], mut access: FileAccess,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess,
         directory: bool, live: impl FnOnce() -> u32,
     ) -> Result<TmpNode, u32> {
         if !parent.is_directory() {
@@ -268,6 +268,18 @@ impl<'a> TmpFs<'a> {
             return Err(EEXIST);
         }
         let entry = self.vacant_entry(name)?;
+        let (node, now) = self.allocate_inode(access, directory, live)?;
+        self.insert_entry(entry, parent, name, node, now);
+        Ok(node)
+    }
+
+    pub(crate) fn create_unnamed(&mut self, access: FileAccess, live: impl FnOnce() -> u32) -> Result<TmpNode, u32> {
+        self.allocate_inode(access, false, live).map(|(node, _)| node)
+    }
+
+    fn allocate_inode(
+        &mut self, mut access: FileAccess, directory: bool, live: impl FnOnce() -> u32,
+    ) -> Result<(TmpNode, Timespec), u32> {
         let range = if directory { FILES..NODES } else { 0..self.file_slots() };
         let slots = &self.nodes[range.clone()];
         let index = slots.iter().position(|entry| !entry.allocated).or_else(|| {
@@ -286,8 +298,7 @@ impl<'a> TmpFs<'a> {
         let now = self.now()?;
         self.next_inode = next;
         self.nodes[index] = Inode { allocated: true, access, number, times: [now; 3], ..Inode::EMPTY };
-        self.insert_entry(entry, parent, name, node, now);
-        Ok(node)
+        Ok((node, now))
     }
 
     pub(crate) fn create_special_at(

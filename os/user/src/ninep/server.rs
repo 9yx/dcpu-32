@@ -68,6 +68,9 @@ pub trait Tree {
     fn create(&mut self, _directory: Self::Node, _request: Create<'_>) -> Result<Self::Node, u32> {
         Err(EROFS)
     }
+    fn create_unnamed(&mut self, _directory: Self::Node, _mode: u32, _uid: u32, _gid: u32) -> Result<Self::Node, u32> {
+        Err(crate::EOPNOTSUPP)
+    }
     fn write(&mut self, _node: Self::Node, _offset: u64, _input: &[u8]) -> Result<usize, u32> {
         Err(EROFS)
     }
@@ -363,6 +366,24 @@ impl<T: Tree> Session<T> {
                 } else {
                     Qid::SIZE
                 }
+            }
+            wire::TTMPFILE if self.local_page_grants => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                let mode = body.u32().ok_or(EINVAL)?;
+                let uid = body.u32().ok_or(EINVAL)?;
+                let gid = body.u32().ok_or(EINVAL)?;
+                if mode & !0o600 != 0 || !body.done() {
+                    return Err(EINVAL);
+                }
+                let slot = self.find_fid(fid).ok_or(EBADF)?;
+                let directory = self.fids[slot].ok_or(EBADF)?;
+                if directory.opened.is_some() {
+                    return Err(EINVAL);
+                }
+                let node = self.tree.create_unnamed(directory.node, mode, uid, gid)?;
+                self.tree.qid(node).encode(payload);
+                self.bind(slot, Fid { number: fid, node, opened: None, extent: None });
+                Qid::SIZE
             }
             wire::TUNLINKAT => {
                 let fid = body.u32().ok_or(EINVAL)?;

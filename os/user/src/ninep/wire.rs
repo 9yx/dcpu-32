@@ -46,6 +46,8 @@ pub(super) const TWRITEPAGES: u8 = 214;
 pub(super) const TALLOCATE: u8 = 216;
 /// Report the configured storage mount and process export of a boot root.
 pub(super) const TBOOTMOUNT: u8 = 218;
+/// Create a nameless inode on the local tmpfs and rebind an unopened fid.
+pub(super) const TTMPFILE: u8 = 220;
 pub(super) const RLERROR: u8 = 7;
 /// Minimum negotiated frame size, including the full Rlopen/Rlcreate reply.
 pub const MIN_MSIZE: usize = 24;
