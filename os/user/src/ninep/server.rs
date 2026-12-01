@@ -202,8 +202,11 @@ impl<T: Tree> Session<T> {
         if input.len() > limit {
             return Err(HandleError::InvalidFrame);
         }
+        // Until Rversion establishes msize, the reply buffer may be smaller
+        // than the server's transport ceiling.
+        let reply_limit = if frame.kind == wire::TVERSION { limit.min(output.len()) } else { limit };
         let output = output
-            .get_mut(..limit)
+            .get_mut(..reply_limit)
             .filter(|out| out.len() >= MIN_MSIZE)
             .ok_or(HandleError::ReplyBufferTooSmall)?;
         let tag = frame.tag;
@@ -231,7 +234,7 @@ impl<T: Tree> Session<T> {
             if tag != NOTAG || !body.done() || (proposed as usize) < MIN_MSIZE {
                 return Err(EINVAL);
             }
-            let msize = proposed.min(self.transport_limit);
+            let msize = proposed.min(out.len() as u32);
             for slot in 0..self.capacity {
                 self.unbind(slot);
             }

@@ -86,7 +86,11 @@ impl Tree for TestTree {
     }
 
     fn read_link(&mut self, _: Node, _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
-    fn read(&mut self, _: Node, _: u64, _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
+    fn read(&mut self, node: Node, _: u64, output: &mut [u8]) -> Result<usize, u32> {
+        assert!(matches!(node, Node::File));
+        output.fill(0x5a);
+        Ok(output.len())
+    }
 
     fn visit_directory(&mut self, _: Node, _: u64, _: impl FnMut(DirectoryEntry<'_>) -> bool) -> Result<(), u32> {
         unreachable!()
@@ -119,6 +123,28 @@ impl Tree for TestTree {
         self.effects.push(Effect::Sync(data_only));
         if data_only { Ok(()) } else { Err(EIO) }
     }
+}
+
+#[test]
+fn negotiation_respects_reply_capacity_on_read_and_write() {
+    // The transport can admit larger requests than this endpoint can reply to.
+    let mut session = Session::new(TestTree { effects: std::vec::Vec::new() }, 256);
+    let mut frame = [0; 128];
+    let mut response = [0; 64];
+    let mut client = Client::new(&mut frame, |buffer, request| {
+        let size = session.handle(&buffer[..request], &mut response).unwrap();
+        buffer[..size].copy_from_slice(&response[..size]);
+        Ok(size)
+    });
+    assert_eq!(client.negotiate(), Ok(64));
+    let (root, _) = client.attach(0, b"root", b"").unwrap();
+    let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };
+    let file = client.open(fid, O_RDWR).unwrap();
+    assert_eq!(client.write(file, 0, &[1; 100]), Ok(41)); // Twrite has 23 header bytes.
+    let mut data = [0; 100];
+    assert_eq!(client.read(file, 0, &mut data), Ok(53)); // Rread has 11 header bytes.
+    assert_eq!(data[..53], [0x5a; 53]);
+    assert_eq!(data[53..], [0; 47]);
 }
 
 #[test]
