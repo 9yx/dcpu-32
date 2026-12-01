@@ -564,6 +564,19 @@ with TemporaryDirectory() as directory:
              "--events", str(events)], capture_output=True, check=True,
         )
 
+    def check_mapped_writeback(prefix, profile, option, steps=55_000_000):
+        command = prefix + b"/bin/exfat-probe --map-write" + option
+        events.write_text("".join(f"0 rx {byte}\n" for byte in command + b"\n"))
+        result = run([emulator, "run", profile, str(steps), "--ram-mib", "16",
+                      "--rtc-us", "1700000000000000", "--disk", str(disk), "--events", str(events)],
+                     capture_output=True)
+        assert result.returncode == 1 and b"Waiting " in result.stderr, result
+        assert result.stdout == b"$ " + command + b"\nexFAT mapped writes durably synchronized\n", result
+        command = prefix + b"/bin/exfat-probe --map-verify" + option
+        result = boot(command + b"\nexit $?\n", "--disk-ro", profile, steps)
+        assert result.stdout == (b"$ " + command + b"\nexFAT mapped contents survived reboot\n"
+                                 b"$ exit $?\nconsole: stopped\n"), result
+
     regular_disk = disk
     disk = directory / "deep-create.img"
     disk.write_bytes(regular_disk.read_bytes())
@@ -596,18 +609,9 @@ with TemporaryDirectory() as directory:
                                  b"$ exit $?\nconsole: stopped\n"), result
         run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
         mapped_volume = disk.read_bytes()
-        for option, expected in [(b"", b"A0\n"), (b" fdatasync", b"0B\n")]:
+        for option in (b"", b" fdatasync"):
             disk.write_bytes(mapped_volume)
-            command = prefix + b"/bin/exfat-probe --map-write" + option
-            events.write_text("".join(f"0 rx {byte}\n" for byte in command + b"\n"))
-            result = run([emulator, "run", profile, "55000000", "--ram-mib", "16",
-                          "--rtc-us", "1700000000000000", "--disk", str(disk), "--events", str(events)],
-                         capture_output=True)
-            assert result.returncode == 1 and b"Waiting " in result.stderr, result
-            assert result.stdout == b"$ " + command + b"\nexFAT mapped writes durably synchronized\n", result
-            command = prefix + b"/bin/cat " + prefix + b"/mapped-durable"
-            result = boot(command + b"\nexit $?\n", "--disk-ro", profile)
-            assert result.stdout == b"$ " + command + b"\n" + expected + b"$ exit $?\nconsole: stopped\n", result
+            check_mapped_writeback(prefix, profile, option)
             run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
     disk = regular_disk
 
@@ -773,6 +777,14 @@ with TemporaryDirectory() as directory:
             b"$ exit $?\nconsole: stopped\n"
         ), result
         assert legacy <= texfat_change_times(disk.read_bytes())
+
+    regular_disk = disk
+    disk = directory / "shared-texfat.img"
+    disk.write_bytes(regular_disk.read_bytes())
+    check_mapped_writeback(b"", image, b"", steps=200_000_000)
+    if len(mounted) > 1:
+        run([mounted[1], "repair-clean", str(disk)], check=True, capture_output=True)
+    disk = regular_disk
 
     if len(mounted) > 1:
         check_unlinked_backing_recovery(mounted[1], disk)

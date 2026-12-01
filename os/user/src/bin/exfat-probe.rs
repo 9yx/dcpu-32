@@ -33,6 +33,12 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
                 exit(0);
             }
             Some(b"--map-write") => check_mapped_writeback(args.get(2) == Some(b"fdatasync".as_slice())),
+            Some(b"--map-verify") => {
+                let reader = open(mapped_durable_path(), O_RDONLY).unwrap();
+                check_mapped_contents(reader, args.get(2) == Some(b"fdatasync".as_slice()));
+                write(1, b"exFAT mapped contents survived reboot\n").unwrap();
+                exit(0);
+            }
             _ => (),
         }
     }
@@ -335,39 +341,55 @@ fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
     unsafe { munmap(latest, PAGE).unwrap() };
 }
 
-fn check_mapped_writeback(data_only: bool) -> ! {
-    use core::ptr;
-    use dcpu32_user::vm::{mmap, msync, MAP_SHARED, MS_SYNC, PAGE_SIZE, PROT_READ, PROT_WRITE};
-    let path: &[u8] = if stat(b"/storage/data/hello").is_ok() {
+const MAPPED_PAGE: usize = dcpu32_user::vm::PAGE_SIZE as usize;
+const MAPPED_SIZE: usize = MAPPED_PAGE + 3;
+
+fn mapped_durable_path() -> &'static [u8] {
+    if stat(b"/storage/data/hello").is_ok() {
         b"/storage/data/mapped-durable"
     } else {
         b"/mapped-durable"
-    };
+    }
+}
+
+fn check_mapped_contents(reader: i32, data_only: bool) {
+    let mut buffer = [0; MAPPED_SIZE + 1];
+    assert_eq!(pread(reader, &mut buffer, 0), Ok(MAPPED_SIZE));
+    let (offset, byte, tail) = if data_only { (512, b'B', b"0B\n") } else { (511, b'A', b"A0\n") };
+    assert_eq!(buffer[offset], byte);
+    buffer[offset] = 0;
+    assert!(buffer[..MAPPED_PAGE].iter().all(|&byte| byte == 0));
+    assert_eq!(&buffer[MAPPED_PAGE..MAPPED_SIZE], tail);
+    assert_eq!(fstat(reader).unwrap().st_size, MAPPED_SIZE as i64);
+}
+
+fn check_mapped_writeback(data_only: bool) -> ! {
+    use core::ptr;
+    use dcpu32_user::vm::{mmap, msync, MAP_SHARED, MS_SYNC, PROT_READ, PROT_WRITE};
+    let path = mapped_durable_path();
     let writer = open_mode(path, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
-    assert_eq!(pwrite(writer, b"00\n", 0), Ok(3));
+    assert_eq!(pwrite(writer, b"00\n", MAPPED_PAGE as i64), Ok(3));
     let reader = open(path, O_RDONLY).unwrap();
     let view = unsafe {
-        mmap(ptr::null_mut(), PAGE_SIZE as usize, PROT_READ, MAP_SHARED, reader, 0)
+        mmap(ptr::null_mut(), MAPPED_SIZE, PROT_READ, MAP_SHARED, reader, 0)
     }.unwrap();
     let mapped = unsafe {
-        mmap(ptr::null_mut(), PAGE_SIZE as usize, PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0)
+        mmap(ptr::null_mut(), MAPPED_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0)
     }.unwrap();
     close(writer).unwrap();
-    let (offset, byte, expected) = if data_only { (1, b'B', b"0B\n") } else { (0, b'A', b"A0\n") };
+    let (offset, tail, byte) = if data_only { (512, 1, b'B') } else { (511, 0, b'A') };
     unsafe {
         mapped.add(offset).write_volatile(byte);
-        mapped.add(3).write_volatile(b'!');
+        mapped.add(MAPPED_PAGE + tail).write_volatile(byte);
+        mapped.add(MAPPED_SIZE).write_volatile(b'!');
     }
     assert_eq!(unsafe { view.add(offset).read_volatile() }, byte);
-    let mut buffer = [0; 4];
-    assert_eq!(pread(reader, &mut buffer, 0), Ok(3));
-    assert_eq!(&buffer[..3], expected);
+    check_mapped_contents(reader, data_only);
     if data_only {
         fdatasync(reader).unwrap();
     } else {
-        msync(view, PAGE_SIZE as usize, MS_SYNC).unwrap();
+        msync(view, MAPPED_SIZE, MS_SYNC).unwrap();
     }
-    assert_eq!(fstat(reader).unwrap().st_size, 3);
     unsafe { mapped.write_volatile(b'X') };
     write(1, b"exFAT mapped writes durably synchronized\n").unwrap();
     let _ = read(0, &mut [0]).unwrap();

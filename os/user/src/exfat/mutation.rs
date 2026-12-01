@@ -6,7 +6,7 @@ use super::{
         attributes_for_mode, checksum16, name_hash, valid_name_unit, ChangeTime, Directory,
     },
     timestamp::{self, Kind, TIMESTAMP_BYTES},
-    volume::{le16, le32, le64},
+    volume::{le16, le32, le64, WriteData},
     Entry, Filesystem, Links, Stream, UnixMetadata, UpcaseTable, Volume,
 };
 use crate::{
@@ -39,7 +39,7 @@ struct RenameSet<'a> {
     extension: [u8; ENTRY_SIZE],
     renamed: Entry,
     metadata_only: bool,
-    patch: Option<(u64, &'a [u8])>,
+    patch: Option<(u64, WriteData<'a>)>,
 }
 
 pub(crate) enum EntryParent<'a> {
@@ -473,7 +473,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
                 valid_data_length: length,
                 ..EMPTY
             };
-            entry.stream = copies.update_file(self, EMPTY, stream, Some((0, target)))?;
+            entry.stream = copies.update_file(self, EMPTY, stream, Some((0, WriteData::Bytes(target))))?;
         }
         Ok(entry.stream)
     }
@@ -1546,7 +1546,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         if entry.attributes & 1 != 0 {
             return Err(EROFS);
         }
-        self.write_data(Some(EntryParent::Stream(parent)), entry, offset, data)
+        self.write_data(Some(EntryParent::Stream(parent)), entry, offset, WriteData::Bytes(data))
     }
 
     pub(crate) fn write_data(
@@ -1554,7 +1554,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         parent: Option<EntryParent<'_>>,
         entry: &mut Entry,
         offset: u64,
-        data: &[u8],
+        data: WriteData<'_>,
     ) -> Result<usize, u32> {
         if self.geometry().fat_count == 2 {
             if entry.is_directory() {
@@ -1608,7 +1608,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
             return Err(ENOSPC);
         }
         let end = end.min(limit);
-        let data = &data[..(end - offset) as usize];
+        let written = (end - offset) as usize;
         let length = old.data_length.max(end);
         let growth = length.div_ceil(size) as u32 - old_clusters;
         let mut updated = *entry;
@@ -1626,7 +1626,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
             )?;
         }
         self.volume
-            .write_bytes(stream, offset, data.len() as u64, Some(data))?;
+            .write_input(stream, offset, written as u64, Some((data, 0)))?;
         stream.valid_data_length = old.valid_data_length.max(end);
         updated.stream = stream;
         if let Some(parent) = parent.as_ref().map(EntryParent::stream) {
@@ -1637,7 +1637,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         }
         self.finish_update()?;
         *entry = updated;
-        Ok(data.len())
+        Ok(written)
     }
 
     pub fn resize_file(
@@ -2164,7 +2164,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         mut parent: Option<EntryParent<'_>>,
         entry: &mut Entry,
         mut updated: Entry,
-        patch: Option<(u64, &'a [u8])>,
+        patch: Option<(u64, WriteData<'a>)>,
     ) -> Result<(), u32> {
         let adds_record = needs_extra_records(*entry, updated);
         if let Some(stream) = parent.as_ref().map(EntryParent::stream) {
@@ -2233,7 +2233,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         parent: Stream,
         entry: &mut Entry,
         mut updated: Entry,
-        patch: Option<(u64, &[u8])>,
+        patch: Option<(u64, WriteData<'_>)>,
     ) -> Result<(), u32> {
         if !self.texfat_data_entry_writable(parent, *entry) {
             return Err(ENOTSUP);
@@ -2324,8 +2324,9 @@ impl<D: BlockDevice> Filesystem<'_, D> {
                         let from = offset.max(start);
                         let to = (offset + len).min(start + patch.len() as u64);
                         if from < to {
-                            data[(from - offset) as usize..(to - offset) as usize].copy_from_slice(
-                                &patch[(from - start) as usize..(to - start) as usize],
+                            patch.copy_into(
+                                (from - start) as usize,
+                                &mut data[(from - offset) as usize..(to - offset) as usize],
                             );
                         }
                     }
@@ -2349,7 +2350,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         parent: Stream,
         entry: &mut Entry,
         mut updated: Entry,
-        patch: Option<(u64, &[u8])>,
+        patch: Option<(u64, WriteData<'_>)>,
     ) -> Result<(), u32> {
         self.build_texfat_entry_sector(parent, *entry, updated, None, None)?;
         if entry.stream.first_cluster != 0 && !entry.stream.contiguous {
@@ -2384,10 +2385,10 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         volume: &mut Volume<D>,
         stream: Stream,
         initialized: u64,
-        (start, data): (u64, &[u8]),
+        (start, data): (u64, WriteData<'_>),
     ) -> Result<(), u32> {
         volume.write_bytes(stream, initialized, start - initialized, None)?;
-        volume.write_bytes(stream, start, data.len() as u64, Some(data))
+        volume.write_input(stream, start, data.len() as u64, Some((data, 0)))
     }
 
     fn texfat_contiguous_prefix_end(

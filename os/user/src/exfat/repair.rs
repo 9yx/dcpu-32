@@ -3,7 +3,7 @@
 use super::{
     directory::{checksum16, read_set, Directory, SetRepair, UpcaseTable},
     mutation::store_entry_records,
-    volume::{le16, le32, le64, BAD_CLUSTER, END_OF_CHAIN},
+    volume::{le16, le32, le64, WriteData, BAD_CLUSTER, END_OF_CHAIN},
     Entry, Filesystem, Links, Stream, UnixMetadata, Volume, LINK_STORE_NAME,
 };
 use crate::{block::BlockDevice, EIO, ENOMEM, ENOSPC, ENOTSUP, EROFS};
@@ -721,7 +721,7 @@ impl ClusterCopies<'_> {
         fs: &mut Filesystem<'_, D>,
         old: Stream,
         mut updated: Stream,
-        patch: Option<(u64, &[u8])>,
+        patch: Option<(u64, WriteData<'_>)>,
     ) -> Result<Stream, u32> {
         let size = u64::from(fs.cluster_size());
         let old_count = fs.volume.stream_clusters(old)?;
@@ -775,13 +775,11 @@ impl ClusterCopies<'_> {
                     let data_start = start.max(offset);
                     let data_end = end.min(offset + data.len() as u64);
                     if data_start < data_end {
-                        fs.volume.write_bytes(
+                        fs.volume.write_input(
                             target,
                             data_start - start,
                             data_end - data_start,
-                            Some(
-                                &data[(data_start - offset) as usize..(data_end - offset) as usize],
-                            ),
+                            Some((data, (data_start - offset) as usize)),
                         )?;
                     }
                 }
@@ -869,7 +867,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         parent: Option<Stream>,
         entry: &mut Entry,
         updated: Entry,
-        patch: Option<(u64, &[u8])>,
+        patch: Option<(u64, WriteData<'_>)>,
     ) -> Result<(), u32> {
         if updated == *entry && patch.is_none() {
             return Ok(());

@@ -1,7 +1,7 @@
 //! Shared windows on the storage server, identified by inode QID.
 
 use super::{BlockDevice, ExfatExport, ExfatNode, EIO};
-use crate::{shared_ram::SharedRam, SharedExtent, ENFILE, ENOMEM, ENOTSUP};
+use crate::{exfat::WriteData, shared_ram::SharedRam, SharedExtent, ENFILE, ENOMEM, ENOTSUP};
 use dcpu32_os_abi::vm::PAGE_SIZE;
 
 pub(super) struct Window {
@@ -35,9 +35,6 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
             if length > capacity {
                 return Err(ENOMEM);
             }
-            if writable {
-                self.reserve_snapshot(capacity)?;
-            }
             let window = self.windows[slot].as_mut().unwrap();
             if acquire {
                 window.holders += 1;
@@ -67,12 +64,6 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
             let _ = ram.release();
             return Err(result.err().unwrap_or(EIO));
         }
-        if writable {
-            if let Err(error) = self.reserve_snapshot(ram.len()) {
-                let _ = ram.release();
-                return Err(error);
-            }
-        }
         let extent = ram.extent(0, length);
         self.windows[self.window_count] = Some(Window { inode: file.qid, holders: 1, writable, ram });
         self.window_count += 1;
@@ -88,51 +79,30 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
             window.ram.release()?;
             self.window_count -= 1;
             self.windows[slot] = self.windows[self.window_count].take();
-            if self.windows[..self.window_count].iter().flatten().all(|window| !window.writable) {
-                if self.snapshot.as_mut().is_some_and(|scratch| scratch.release().is_ok()) {
-                    self.snapshot = None;
-                }
-            }
         } else {
             window.holders -= 1;
         }
         Ok(())
     }
 
-    fn reserve_snapshot(&mut self, bytes: usize) -> Result<(), u32> {
-        if self.snapshot.as_ref().is_some_and(|scratch| scratch.len() >= bytes) {
-            return Ok(());
-        }
-        let mut replacement = (self.allocate_window)(bytes)?;
-        if replacement.len() < bytes {
-            let _ = replacement.release();
-            return Err(ENOMEM);
-        }
-        if let Some(old) = &mut self.snapshot {
-            if let Err(error) = old.release() {
-                let _ = replacement.release();
-                return Err(error);
-            }
-        }
-        self.snapshot = Some(replacement);
-        Ok(())
-    }
-
     pub(super) fn write_mapping(&mut self, node: ExfatNode) -> Result<(), u32> {
-        let mut scratch = self.snapshot.take().ok_or(EIO)?;
+        let file = self.node(node);
+        let slot = self.window_slot(file.qid).ok_or(EIO)?;
+        if !self.windows[slot].as_ref().unwrap().writable {
+            return Err(EIO);
+        }
+        let window = self.windows[slot].take().unwrap();
         let result = (|| {
-            let window = self.window(node).filter(|window| window.writable).ok_or(EIO)?;
-            let length = self.node(node).entry.stream.data_length.min(window.ram.len() as u64) as usize;
-            // This scratch is never granted to the caller. The live pages
-            // may change after the kernel starts a new write period.
-            let bytes = unsafe { scratch.unpublished_bytes(length) };
-            window.ram.read(0, bytes);
-            if !bytes.is_empty() && self.write_disk(node, 0, bytes)? != bytes.len() {
+            let len = file.entry.stream.data_length.min(window.ram.len() as u64) as usize;
+            // Write directly into the filesystem's sector buffer. Later writes
+            // to the live pages remain tracked by the kernel for the next sync.
+            let data = WriteData::Reader { len, copy: &|offset, output| window.ram.read(offset, output) };
+            if len != 0 && self.write_disk(node, 0, data)? != len {
                 return Err(EIO);
             }
             self.filesystem.flush()
         })();
-        self.snapshot = Some(scratch);
+        self.windows[slot] = Some(window);
         result
     }
 

@@ -306,6 +306,16 @@ impl BlockDevice for WriteFailure {
 fn shared_exfat_window_keeps_completed_data_after_partial_device_failure() {
     use crate::ninep::{ExfatExport, ExfatNodes, Tree};
 
+    std::thread_local! {
+        static ALLOCATED: Cell<bool> = const { Cell::new(false) };
+    }
+    fn allocate_once(bytes: usize) -> Result<crate::SharedRam, u32> {
+        if ALLOCATED.replace(true) {
+            return Err(crate::ENOMEM);
+        }
+        crate::SharedRam::allocate(bytes)
+    }
+
     let (disk, heap) = sample();
     let sectors = Rc::new(RefCell::new(disk));
     let device = WriteFailure {
@@ -316,7 +326,7 @@ fn shared_exfat_window_keeps_completed_data_after_partial_device_failure() {
     let mut upcase = Box::new([0; 65536]);
     let fs = Filesystem::mount(device, 0, capacity, &mut upcase).unwrap();
     let mut nodes = Box::new(ExfatNodes::new());
-    let mut export = ExfatExport::new(fs, &mut nodes).with_shared_mappings(crate::SharedRam::allocate);
+    let mut export = ExfatExport::new(fs, &mut nodes).with_shared_mappings(allocate_once);
     let root = export.attach(b"root", 0, b"").unwrap();
     let file = export.walk(root, "é".as_bytes()).unwrap();
     export.retain(file);

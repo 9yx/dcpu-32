@@ -9,6 +9,36 @@ const MAX_CLUSTERS: u32 = 0xffff_fff5;
 pub(super) const END_OF_CHAIN: u32 = u32::MAX;
 pub(super) const BAD_CLUSTER: u32 = 0xffff_fff7;
 
+/// Bytes supplied either by a regular write or by a bounded copy from a mapping.
+#[derive(Clone, Copy)]
+pub(crate) enum WriteData<'a> {
+    Bytes(&'a [u8]),
+    Reader {
+        len: usize,
+        copy: &'a dyn Fn(usize, &mut [u8]),
+    },
+}
+
+impl WriteData<'_> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Reader { len, .. } => len,
+        }
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn copy_into(self, offset: usize, output: &mut [u8]) {
+        match self {
+            Self::Bytes(bytes) => output.copy_from_slice(&bytes[offset..][..output.len()]),
+            Self::Reader { copy, .. } => copy(offset, output),
+        }
+    }
+}
+
 pub(super) fn le16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes(bytes[offset..][..2].try_into().unwrap())
 }
@@ -1037,7 +1067,20 @@ impl<D: BlockDevice> Volume<D> {
         count: u64,
         input: Option<&[u8]>,
     ) -> Result<(), u32> {
+        self.write_input(stream, offset, count, input.map(|bytes| (WriteData::Bytes(bytes), 0)))
+    }
+
+    pub(super) fn write_input(
+        &mut self,
+        stream: Stream,
+        offset: u64,
+        count: u64,
+        input: Option<(WriteData<'_>, usize)>,
+    ) -> Result<(), u32> {
         if offset > stream.data_length || count > stream.data_length - offset {
+            return Err(EIO);
+        }
+        if input.is_some_and(|(data, start)| start > data.len() || count > (data.len() - start) as u64) {
             return Err(EIO);
         }
         if count == 0 {
@@ -1056,9 +1099,8 @@ impl<D: BlockDevice> Volume<D> {
                 self.disk.read_sector(lba, &mut block)?;
             }
             let target = &mut block[start..start + bytes];
-            if let Some(input) = input {
-                let begin = written as usize;
-                target.copy_from_slice(&input[begin..begin + bytes]);
+            if let Some((data, begin)) = input {
+                data.copy_into(begin + written as usize, target);
             } else {
                 target.fill(0);
             }

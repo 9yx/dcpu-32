@@ -9,7 +9,7 @@ use crate::{
     dirent::{DT_DIR, DT_LNK, DT_REG},
     exfat::{
         encode_name, stream_and_checksum_fit_sector, validate_symlink_target, Entry, EntryParent,
-        Filesystem, Links, UnixMetadata,
+        Filesystem, Links, UnixMetadata, WriteData,
     },
     stat::{Stat, TimeUpdate, S_IFDIR, S_IFLNK, S_IFREG},
     EACCES, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENFILE, ENOENT, ENOTDIR, ENOTSUP, EOVERFLOW, EROFS,
@@ -44,7 +44,6 @@ pub struct ExfatExport<'a, D> {
     windows: &'a mut [Option<mapping::Window>; super::server::MAX_FIDS],
     window_count: usize,
     allocate_window: fn(usize) -> Result<crate::SharedRam, u32>,
-    snapshot: Option<crate::SharedRam>,
 }
 
 pub struct ExfatNodes {
@@ -88,7 +87,6 @@ impl<'a, D: BlockDevice> ExfatExport<'a, D> {
             windows: &mut storage.windows,
             window_count: 0,
             allocate_window: |_| Err(ENOTSUP),
-            snapshot: None,
         }
     }
 
@@ -200,7 +198,7 @@ impl<'a, D: BlockDevice> ExfatExport<'a, D> {
         Ok(())
     }
 
-    fn write_disk(&mut self, node: ExfatNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
+    fn write_disk(&mut self, node: ExfatNode, offset: u64, input: WriteData<'_>) -> Result<usize, u32> {
         let file = self.node(node);
         let changed = !input.is_empty();
         if !changed
@@ -756,7 +754,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
 
     fn write(&mut self, node: ExfatNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
         let old_size = self.node(node).entry.stream.data_length;
-        let written = self.write_disk(node, offset, input)?;
+        let written = self.write_disk(node, offset, WriteData::Bytes(input))?;
         self.mirror_write(node, old_size, offset, &input[..written]);
         Ok(written)
     }
