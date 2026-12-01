@@ -72,7 +72,7 @@ public:
     if (Kind >= PC26 && Kind <= LO10) {
       unsigned Bits = getFixupKindInfo(Kind).TargetSize;
       if (Kind == PC26 || Kind == PC18) {
-        int64_t Delta = int64_t(Value - 4);
+        int64_t Delta = SignExtend64<32>(Value - 4);
         if (Delta % 4 || !isIntN(Bits, Delta / 4)) {
           getContext().reportError(
               F.getLoc(),

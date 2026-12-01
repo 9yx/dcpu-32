@@ -684,8 +684,8 @@ fn patch(field: &mut [u8], kind: u32, value: u32, place: u32) -> Result<(), Stri
         1 => value,
         2 | 3 => {
             let bits = if kind == 2 { 26 } else { 18 };
-            let displacement = i64::from(value) - i64::from(place) - 4;
-            let limit = 1i64 << (bits - 1);
+            let displacement = value.wrapping_sub(place.wrapping_add(4)) as i32;
+            let limit = 1i32 << (bits - 1);
             if displacement % 4 != 0 || !(-limit..limit).contains(&(displacement / 4)) {
                 return Err(format!(
                     "PC{bits} relocation at {place:#x} unaligned or out of range"
@@ -884,6 +884,29 @@ mod tests {
             assert_eq!(u32::from_le_bytes(word), 0x9c00_0000 | ((1 << bits) - 2));
             assert!(patch(&mut word, kind, BASE + 2, BASE).is_err());
             assert!(patch(&mut word, kind, BASE + 4 + (2 << bits), BASE).is_err());
+        }
+    }
+
+    #[test]
+    fn relative_relocations_wrap_addresses_before_checking_field_width() {
+        for (kind, bits) in [(2, 26), (3, 18)] {
+            let span = 1u32 << (bits + 1);
+            let mask = (1u32 << bits) - 1;
+            for place in [0u32, 0xffff_fffc] {
+                let next = place.wrapping_add(4);
+                for delta in [0u32, 4, u32::MAX - 3, span.wrapping_neg(), span - 4] {
+                    let mut word = 0xa5a5_a5a5u32.to_le_bytes();
+                    patch(&mut word, kind, next.wrapping_add(delta), place).unwrap();
+                    let encoded = u32::from_le_bytes(word);
+                    assert_eq!(encoded & mask, (delta >> 2) & mask);
+                    assert_eq!(encoded & !mask, 0xa5a5_a5a5 & !mask);
+                }
+                for delta in [span, span.wrapping_neg().wrapping_sub(4), 2] {
+                    let mut word = [0xa5; 4];
+                    assert!(patch(&mut word, kind, next.wrapping_add(delta), place).is_err());
+                    assert_eq!(word, [0xa5; 4]);
+                }
+            }
         }
     }
 

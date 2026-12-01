@@ -171,6 +171,13 @@ def main():
         if words[4] & 0x3ffffff != 1:
             raise AssertionError("JSR displacement does not point to the local label")
 
+        wrapped = work / "wrapped.s"
+        wrapped.write_text("here:\nJMP here+0xfffffffc\nBEQ A,B,here+0xfffffffc\n")
+        assemble(wrapped)
+        jump, branch = struct.unpack("<II", code())
+        if jump & 0x3ffffff != 0x3fffffe or branch & 0x3ffff != 0x3fffd:
+            raise AssertionError("wrapped local targets must encode word displacements -2 and -3")
+
         invalid = work / "invalid.s"
         for line, message in [("ADDI A,B,131072", "immediate does not fit"),
                               ("STW R16,[SP]", "expected DCPU32 register"),
