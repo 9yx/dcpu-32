@@ -378,6 +378,17 @@ def suite():
         HALT
     """, {"phase": 2, "Y": 0x44332211, "Z": 0x88776655, "I": 1, "J": 1,
           "R8": 2, "R9": 1, "R10": 0}, sectors=(1 << 32) + 2)
+    yield Case("disk-busy-command-fault", """
+        LUI A,0x3fffcc
+        ADDI B,ZERO,3
+        STW B,[A+8]
+        LDW X,[A+12]
+        ADDI B,ZERO,1
+        STW B,[A+8]
+    """, {"phase": 3, "pc": 20, "epc": 20, "cause": 12,
+          "badaddr": 0xffff3008, "X": 5, "tag": 0},
+        witnesses=({"tag": 3, "pa": 0xffff3008, "value": 3},),
+        sectors=1, rows=6)
     yield Case("disk-range-ack-and-flush", """
         LI A,0xffff3000
         LI B,0xffff0000

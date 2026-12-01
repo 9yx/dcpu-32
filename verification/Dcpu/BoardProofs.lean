@@ -1,4 +1,4 @@
-import Dcpu.Board
+import Dcpu.Proofs
 import Std.Tactic.BVDecide
 
 namespace Dcpu
@@ -163,6 +163,58 @@ theorem pio_lba_high_write (b : Board) (value : Word) :
 theorem pio_rejects_command_while_done (b : Board) (command : Word) (done : b.done = true) :
     b.writePort 0xffff3008 command = none := by
   simp [Board.writePort, Board.diskCommand, guard, done]
+
+/-- A kernel STW to a busy DISK_CMD faults at the original PC with no bus effect.
+    The fetch hypothesis names the decoded instruction and excludes fetch faults. -/
+theorem step_pio_busy_store (s fetched : State) (word : Word) (insn : Instruction)
+    (kernel : s.kernel = true) (running : s.phase = .running)
+    (noIRQ : (s.ie && s.board.ip != 0) = false)
+    (done : s.board.done = true) (ramLimit : s.board.ramBytes < 0xffff300c)
+    (fetch : access {s with phase := .running, effect := {}} .fetch s.pc 4 =
+      .ok (word, fetched))
+    (decoded : decode word = some insn) (store : insn.op.val = 0x1f)
+    (address : s.reg (insn.payload.val / 262144 % 16) +
+      sx 18 (insn.payload.val % 262144) = 0xffff3008) :
+    step s = some {s with
+      phase := .fatal, ie := false, epc := s.pc, estatus := s.status,
+      cause := 12, badaddr := 0xffff3008, effect := {}} := by
+  apply kernel_fault_stops s ⟨12, 0xffff3008⟩ kernel running noIRQ (by decide)
+  have rejected (value : Word) : s.board.writePort 0xffff3008 value = none :=
+    pio_rejects_command_while_done s.board value done
+  have outside : ¬ (0xffff3008 : Word).toNat + 4 ≤ s.board.ramBytes := by
+    exact Nat.not_le.mpr ramLimit
+  let current : State := { s with phase := .running, effect := {} }
+  let next : State := { current with pc := current.pc + 4 }
+  have decodedStore : instruction current = execute current insn := by
+    have bindOk (f : Word × State → Except Fault State) :
+        (Except.ok (word, fetched) >>= f) = f (word, fetched) := rfl
+    have readInstruction : access current .fetch current.pc 4 = .ok (word, fetched) := fetch
+    simp only [instruction, readInstruction, bindOk, decoded]
+  change instruction current = _
+  rw [decodedStore]
+  have executes : execute current insn = (do
+      let (_, result) ← access next .write 0xffff3008 4 (s.reg (insn.payload.val / 4194304))
+      return result) := by
+    have effectiveAddress : current.reg (insn.payload.val / 262144 % 16) +
+        sx 18 (insn.payload.val % 262144) = 0xffff3008 := address
+    simp [execute, store, effectiveAddress, next]
+    rfl
+  rw [executes]
+  have target : authorize next .write 0xffff3008 4 = .ok (.device 0xffff3008) := by
+    have nextKernel : next.kernel = true := kernel
+    have nextOutside : ¬ 0xffff300c ≤ next.board.ramBytes := outside
+    simp [authorize, translate, classify, nextKernel, nextOutside] <;> rfl
+  have failed : access next .write 0xffff3008 4 (s.reg (insn.payload.val / 4194304)) =
+      .error ⟨12, 0xffff3008⟩ := by
+    unfold access
+    rw [target]
+    change perform next .write (.device 0xffff3008) 0xffff3008 4
+        (s.reg (insn.payload.val / 4194304)) 0 = _
+    have nextRejected (value : Word) : next.board.writePort 0xffff3008 value = none := rejected value
+    simp [perform, nextRejected]
+    rfl
+  rw [failed]
+  rfl
 
 /-- An empty slot reports no media even when the LBA or backing-store state is invalid. -/
 theorem pio_missing_media (b : Board) (idle : b.done = false) (empty : b.capacity = 0)
