@@ -206,10 +206,10 @@ def main():
         first = work / "first.s"
         first.write_text(".text\n.globl _start\n_start:\nJMP winner\nBEQ A,B,winner\n"
                          ".weak winner\nwinner:\nNOP\n.data\n.weak absent\n"
-                         ".long winner+4, local_data, absent\nlocal_data:\n.long 42\n")
+                         ".long winner+4, local_data, absent, buffer\nlocal_data:\n.long 42\n")
         second = work / "second.s"
         second.write_text(".text\n.globl winner\nwinner:\nRET\n"
-                          ".bss\n.balign 16\n.space 1048576\n")
+                          ".bss\n.globl buffer\n.balign 16384\nbuffer: .space 1048576\n")
         inputs = [work / "first.o", work / "second.o"]
         for src, dest in zip([first, second], inputs):
             run(*mc, src, "-o", dest, env=env)
@@ -222,10 +222,12 @@ def main():
         headers = [struct.unpack_from("<8I", binary, phoff + 32 * i) for i in range(phnum)]
         rx, rw = headers
         branches = struct.unpack_from("<II", binary, rx[1])
-        data = struct.unpack_from("<4I", binary, rw[1])
+        data = struct.unpack_from("<5I", binary, rw[1])
+        buffer = data[3]
         if ([branches[0] & 0x3ffffff, branches[1] & 0x3ffff] != [2, 1]
-                or data != (rx[2] + 16, rw[2] + 12, 0, 42)
-                or (rw[4], rw[5]) != (16, 1048592)):
+                or data != (rx[2] + 16, rw[2] + 16, 0, buffer, 42)
+                or buffer % 16384 or buffer < rw[2] + 20
+                or (rw[4], rw[5]) != (20, buffer - rw[2] + 1048576)):
             raise AssertionError(f"bad weak, local or BSS layout: {headers}, {branches}, {data}")
         duplicate = subprocess.run([linker, "link", linked, *inputs, inputs[1]],
                                    capture_output=True, text=True)

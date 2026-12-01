@@ -413,8 +413,8 @@ impl Object {
                     if flags & SHF_ALLOC == 0 {
                         continue;
                     }
-                    if align > PAGE {
-                        return Err(format!("section {name} alignment exceeds a page"));
+                    if align > 1 && !align.is_power_of_two() {
+                        return Err(format!("section {name} has invalid alignment {align}"));
                     }
                     let data = if ty == SHT_NOBITS {
                         Vec::new()
@@ -719,8 +719,13 @@ fn finish(objects: &mut [Object], entry: &str, defs: &Definitions) -> Result<Vec
                 if !sec.live || sec.kind.flags() != flags || (sec.kind == Kind::Bss) != zero_fill {
                     continue;
                 }
-                let offset = align_up(output.size, sec.align)?;
-                sec.addr = base.checked_add(offset).ok_or("section address overflow")?;
+                let end = output.base.checked_add(output.size).ok_or("section address overflow")?;
+                sec.addr = align_up(end, sec.align)?;
+                if output.size == 0 {
+                    // Leave leading alignment gaps unmapped in a fixed-address ELF.
+                    output.base = sec.addr;
+                }
+                let offset = sec.addr - output.base;
                 output.size = offset
                     .checked_add(sec.size)
                     .ok_or("segment size overflow")?;
@@ -730,7 +735,7 @@ fn finish(objects: &mut [Object], entry: &str, defs: &Definitions) -> Result<Vec
                 }
             }
         }
-        cursor = base
+        cursor = output.base
             .checked_add(output.size)
             .ok_or("image exceeds address space")?;
         if output.size > 0 {
