@@ -162,6 +162,8 @@ impl PipeState {
         let [header, fd, lo, hi] = request;
         let op = header & 0xffff;
         let count = (header >> 16) as usize;
+        let socket_vector = header & SOCKET_VECTOR != 0;
+        let socket_flags = ((header & !SOCKET_VECTOR) >> 16) as i32;
         if op != PIPE_WRITE_CHUNK {
             self.write.begin(0, 0, false);
         }
@@ -221,37 +223,39 @@ impl PipeState {
                 let Some((input, _)) = queues else {
                     return if op == SOCKET_RECV { not_socket(file) } else { PipeRequest::Other };
                 };
-                if (count as i32) & !MSG_PEEK != 0 {
+                if socket_flags & !MSG_PEEK != 0 {
                     return PipeRequest::Reply([EOPNOTSUPP, 0, 0, 0]);
                 }
                 if hi == 0 && op == SOCKET_RECV {
                     return PipeRequest::Reply([0; 4]);
                 }
-                if !(1..=IO_BUFFER_MAX).contains(&(hi as usize)) {
+                if !socket_vector && !(1..=IO_BUFFER_MAX).contains(&(hi as usize)) {
                     return PipeRequest::Reply([EINVAL, 0, 0, 0]);
                 }
-                let peek = count as i32 & MSG_PEEK != 0;
+                let peek = socket_flags & MSG_PEEK != 0;
                 return PipeRequest::Io(PipeIo::ReadBuffer {
-                    index: input, count: hi as usize, peek, vector: false, nonblocking: nonblocking(files),
+                    index: input, count: (hi as usize).min(IO_BUFFER_MAX), peek, vector: socket_vector,
+                    nonblocking: nonblocking(files),
                 });
             }
             WRITE_FILE_BUFFER | SOCKET_SEND if header == WRITE_FILE_BUFFER || op == SOCKET_SEND => {
                 let Some((_, output)) = queues else {
                     return if op == SOCKET_SEND { not_socket(file) } else { PipeRequest::Other };
                 };
-                if (count as i32) & !MSG_NOSIGNAL != 0 {
+                if socket_flags & !MSG_NOSIGNAL != 0 {
                     return PipeRequest::Reply([EOPNOTSUPP, 0, 0, 0]);
                 }
                 let size = hi as usize;
-                if size > IO_BUFFER_MAX || (size == 0 && op != SOCKET_SEND) {
+                if (!socket_vector && size > IO_BUFFER_MAX) || (size == 0 && op != SOCKET_SEND) {
                     return PipeRequest::Reply([EINVAL, 0, 0, 0]);
                 }
+                let size = size.min(IO_BUFFER_MAX);
                 if size != 0 {
                     if let Err(errno) = copy_input(&mut self.write.bytes[..size]) {
                         return PipeRequest::Reply([errno, 0, 0, 0]);
                     }
                 }
-                let no_signal = count as i32 & MSG_NOSIGNAL != 0;
+                let no_signal = socket_flags & MSG_NOSIGNAL != 0;
                 return PipeRequest::Io(PipeIo::Write {
                     index: output, count: size, large: false, stream, no_signal, remaining: 0,
                     nonblocking: nonblocking(files),
@@ -339,5 +343,39 @@ mod tests {
             Ok(())
         }), Some([0, READ_PIPE | message.len() as u32, 0, 0]));
         assert_eq!(state.submit(&mut pipes, io, &mut scratch, |_| unreachable!()), None);
+    }
+
+    #[test]
+    fn socket_vectors_use_the_queue_limit_and_preserve_unconsumed_bytes() {
+        let mut descriptors = Descriptors::new();
+        let mut files = OpenFiles::new();
+        let (sender, receiver) = descriptors.socket_pair(0, &mut files).unwrap();
+        let mut state = PipeState::new();
+        let mut scratch = [0; IO_BUFFER_MAX];
+        let request = [SOCKET_SEND | SOCKET_VECTOR, sender, 0, (IO_BUFFER_MAX + 1) as u32];
+        let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |data| {
+            assert_eq!(data.len(), IO_BUFFER_MAX);
+            data.fill(b'x');
+            Ok(())
+        }) else { panic!("expected vector write") };
+        assert_eq!(state.submit(&mut files.pipes, io, &mut scratch, |_| unreachable!()),
+            Some([0, IO_BUFFER_MAX as u32, 0, 0]));
+
+        for peek in [0, MSG_PEEK, 0] {
+            let request = [SOCKET_RECV | SOCKET_VECTOR | ((peek as u32) << 16), receiver, 0, 2];
+            let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
+                else { panic!("expected vector read") };
+            assert_eq!(state.submit(&mut files.pipes, io, &mut scratch, |data| {
+                assert_eq!(data, b"xx");
+                Ok(())
+            }), Some([0, 2, 0, 0]));
+        }
+        let request = [SOCKET_RECV | SOCKET_VECTOR, receiver, 0, IO_BUFFER_MAX as u32];
+        let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
+            else { panic!("expected remaining vector data") };
+        assert_eq!(state.submit(&mut files.pipes, io, &mut scratch, |data| {
+            assert_eq!(data.len(), IO_BUFFER_MAX - 4);
+            Ok(())
+        }), Some([0, (IO_BUFFER_MAX - 4) as u32, 0, 0]));
     }
 }

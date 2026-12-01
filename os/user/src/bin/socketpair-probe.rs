@@ -4,17 +4,21 @@
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use dcpu32_user::{
     close, dup, exit, fcntl, fork, fstat, getpid, lseek, read, waitpid, write,
+    ffi::{self, MsgHdr},
     poll::{poll, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT},
     select::{select, FdSet, Timeval},
     signal::{kill, sigaction, SigAction, SIGPIPE, SIGUSR1},
     socket::{
-        getsockopt, recv, send, shutdown, socketpair, AF_UNIX, MSG_EOR, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
+        getsockopt, recv, recvmsg, send, sendmsg, shutdown, socketpair, AF_UNIX,
+        MSG_EOR, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
         MSG_WAITALL, SHUT_RD, SHUT_WR, SOCK_CLOEXEC, SOCK_CLOFORK, SOCK_DGRAM, SOCK_NONBLOCK,
         SOCK_STREAM, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
     },
     stat::{S_IFMT, S_IFSOCK},
     time::{nanosleep, Timespec},
-    EAFNOSUPPORT, EAGAIN, EBADF, EINTR, ENOTCONN, ENOTSOCK, EOPNOTSUPP, EPIPE, EPROTONOSUPPORT, EPROTOTYPE,
+    uio::IoVec,
+    EAFNOSUPPORT, EAGAIN, EBADF, EINTR, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, EPIPE,
+    EPROTONOSUPPORT, EPROTOTYPE,
     FD_CLOEXEC, FD_CLOFORK, F_GETFD, F_GETFL, F_SETFL, O_NONBLOCK, O_RDWR, SEEK_SET,
 };
 
@@ -203,6 +207,101 @@ fn waitall_across_wakeups() {
     close(a).unwrap();
 }
 
+fn vector_messages() {
+    let (a, b) = socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+    assert_eq!(sendmsg(0, &[b"x"], 0), Err(ENOTSOCK));
+    assert_eq!(sendmsg(-1, &[b"x"], 0), Err(EBADF));
+    assert_eq!(sendmsg(a, &[], 0), Err(EMSGSIZE));
+    assert_eq!(recvmsg(b, &mut [], 0), Err(EMSGSIZE));
+    assert_eq!(sendmsg(a, &[b""], 0), Ok(0));
+    assert_eq!(recvmsg(b, &mut [&mut []], MSG_WAITALL), Ok(0));
+    assert_eq!(sendmsg(a, &[b"ignored"], MSG_OOB), Err(EOPNOTSUPP));
+
+    let mut left = [0; 2];
+    let mut right = [0; 4];
+    assert_eq!(recvmsg(b, &mut [&mut left, &mut right], 0), Err(EAGAIN));
+    assert_eq!(sendmsg(a, &[b"a", b"", b"bcdef"], 0), Ok(6));
+    assert_eq!(recvmsg(b, &mut [&mut left, &mut right], MSG_PEEK | MSG_WAITALL), Ok(6));
+    assert_eq!(left, *b"ab");
+    assert_eq!(right, *b"cdef");
+
+    let mut address = [0x5a_u8; 4];
+    let mut control = [0xa5_u8; 4];
+    let mut iov = [
+        IoVec { iov_base: left.as_mut_ptr().cast(), iov_len: left.len() },
+        IoVec { iov_base: right.as_mut_ptr().cast(), iov_len: right.len() },
+    ];
+    let mut header = MsgHdr {
+        msg_name: address.as_mut_ptr().cast(),
+        msg_namelen: address.len() as u32,
+        msg_iov: iov.as_mut_ptr(),
+        msg_iovlen: iov.len() as i32,
+        msg_control: control.as_mut_ptr().cast(),
+        msg_controllen: control.len() as u32,
+        msg_flags: -1,
+    };
+    assert_eq!(unsafe { ffi::sendmsg(b, &header, 0) }, -1);
+    assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, EOPNOTSUPP as i32);
+    assert_eq!(unsafe { ffi::recvmsg(b, &mut header, 0) }, 6);
+    assert_eq!(header.msg_flags, 0);
+    assert_eq!(header.msg_namelen, 4);
+    assert_eq!(header.msg_controllen, 0);
+    assert_eq!(address, [0x5a; 4]);
+    assert_eq!(control, [0xa5; 4]);
+    assert_eq!(unsafe { ffi::sendmsg(b, &header, 0) }, 6);
+    let mut returned = [0; 6];
+    assert_eq!(recv(a, &mut returned, 0), Ok(6));
+    assert_eq!(returned, *b"abcdef");
+
+    close(b).unwrap();
+    BROKEN_PIPE.store(false, Relaxed);
+    assert_eq!(sendmsg(a, &[b"a", b"b"], MSG_NOSIGNAL), Err(EPIPE));
+    assert!(!BROKEN_PIPE.load(Relaxed));
+    assert_eq!(sendmsg(a, &[b"a", b"b"], 0), Err(EPIPE));
+    assert!(BROKEN_PIPE.load(Relaxed));
+    close(a).unwrap();
+}
+
+fn vector_waitall_carries_a_partial_iovec_into_the_next_grant() {
+    let (a, b) = socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let parent = getpid().unwrap() as i32;
+    let child = fork().unwrap();
+    if child == 0 {
+        close(a).unwrap();
+        assert_eq!(sendmsg(b, &[&[b'A'; 2048], &[b'A'; 3072]], 0), Ok(4096));
+        delay();
+        assert_eq!(sendmsg(b, &[&[b'B'; 512], &[b'B'; 512]], 0), Ok(1024));
+        let mut ready = [0];
+        assert_eq!(recv(b, &mut ready, 0), Ok(1));
+        assert_eq!(sendmsg(b, &[b"part", b"ial"], 0), Ok(7));
+        delay();
+        kill(parent, SIGUSR1).unwrap();
+        assert_eq!(recv(b, &mut ready, 0), Ok(1));
+        assert_eq!(sendmsg(b, &[b"end"], 0), Ok(3));
+        close(b).unwrap();
+        exit(0);
+    }
+    close(b).unwrap();
+    let mut first = [0; 4097];
+    let mut second = [0; 1023];
+    assert_eq!(recvmsg(a, &mut [&mut first, &mut [], &mut second], MSG_WAITALL), Ok(5120));
+    assert!(first[..4096].iter().all(|&byte| byte == b'A'));
+    assert_eq!(first[4096], b'B');
+    assert!(second.iter().all(|&byte| byte == b'B'));
+
+    send(a, b"1", 0).unwrap();
+    let mut short = [0; 32];
+    let mut suffix = [0; 32];
+    assert_eq!(recvmsg(a, &mut [&mut short, &mut suffix], MSG_WAITALL), Ok(7));
+    assert_eq!(&short[..7], b"partial");
+    send(a, b"2", 0).unwrap();
+    assert_eq!(recvmsg(a, &mut [&mut short, &mut suffix], MSG_WAITALL), Ok(3));
+    assert_eq!(&short[..3], b"end");
+    assert_eq!(recvmsg(a, &mut [&mut short], 0), Ok(0));
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(a).unwrap();
+}
+
 fn run() -> i32 {
     assert_eq!(socketpair(999, SOCK_STREAM, 0), Err(EAFNOSUPPORT));
     assert_eq!(socketpair(AF_UNIX, SOCK_DGRAM, 0), Err(EPROTOTYPE));
@@ -214,6 +313,8 @@ fn run() -> i32 {
     blocked_buffers();
     message_flags();
     waitall_across_wakeups();
+    vector_messages();
+    vector_waitall_carries_a_partial_iovec_into_the_next_grant();
 
     let (a, b) = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOFORK, 0).unwrap();
     let child = fork().unwrap();

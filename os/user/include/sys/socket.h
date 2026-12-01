@@ -2,6 +2,7 @@
 #define _DCPU32_SYS_SOCKET_H
 
 #include <sys/types.h>
+#include <sys/uio.h>
 
 #define AF_UNIX 1
 #define AF_LOCAL AF_UNIX
@@ -35,6 +36,16 @@ struct sockaddr {
     char sa_data[14];
 };
 
+struct msghdr {
+    void *msg_name;
+    socklen_t msg_namelen;
+    struct iovec *msg_iov;
+    int msg_iovlen;
+    void *msg_control;
+    socklen_t msg_controllen;
+    int msg_flags;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -51,6 +62,8 @@ int getsockopt(int socket, int level, int option, void *value, socklen_t *length
 int socketpair(int domain, int type, int protocol, int fds[2]);
 ssize_t send(int socket, const void *buffer, size_t length, int flags);
 ssize_t recv(int socket, void *buffer, size_t length, int flags);
+ssize_t sendmsg(int socket, const struct msghdr *message, int flags);
+ssize_t recvmsg(int socket, struct msghdr *message, int flags);
 int shutdown(int socket, int how);
 
 #ifdef __cplusplus

@@ -3,6 +3,12 @@ use crate::{
     EAFNOSUPPORT, EINVAL, EPROTONOSUPPORT, EPROTOTYPE, O_CLOEXEC, O_CLOFORK, O_NONBLOCK,
 };
 #[cfg(target_arch = "dcpu32")]
+mod message;
+#[cfg(target_arch = "dcpu32")]
+pub use message::{recvmsg, sendmsg};
+#[cfg(target_arch = "dcpu32")]
+pub(crate) use message::{recvmsg_raw, sendmsg_raw};
+#[cfg(target_arch = "dcpu32")]
 use crate::{
     client::restart_deferred,
     protocol::{

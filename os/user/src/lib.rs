@@ -98,6 +98,7 @@ pub const EDEADLK: u32 = 35;
 pub const ENOLCK: u32 = 37;
 pub const EOVERFLOW: u32 = 75;
 pub const ENOTSOCK: u32 = 88;
+pub const EMSGSIZE: u32 = 90;
 pub const EILSEQ: u32 = 84;
 pub const EPROTOTYPE: u32 = 91;
 pub const ENOPROTOOPT: u32 = 92;

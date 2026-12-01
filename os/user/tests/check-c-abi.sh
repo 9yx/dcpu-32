@@ -421,6 +421,14 @@ int check_socket_options(int fd) {
     }
     return 1;
 }
+_Static_assert(sizeof(struct msghdr) == 28 &&
+               __builtin_offsetof(struct msghdr, msg_iov) == 8 &&
+               __builtin_offsetof(struct msghdr, msg_flags) == 24, "msghdr ABI");
+int check_socket_message(int fd, void *data, size_t length) {
+    struct iovec vectors[] = {{data, length}};
+    struct msghdr message = {.msg_iov = vectors, .msg_iovlen = 1};
+    return sendmsg(fd, &message, MSG_NOSIGNAL) >= 0 && recvmsg(fd, &message, MSG_PEEK) >= 0;
+}
 int check_select(void) {
     fd_set writes;
     struct timeval delay = {0, 0};

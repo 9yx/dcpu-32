@@ -24,7 +24,7 @@ pub struct IoVec {
 }
 
 impl IoVec {
-    const EMPTY: Self = Self { iov_base: ptr::null_mut(), iov_len: 0 };
+    pub(crate) const EMPTY: Self = Self { iov_base: ptr::null_mut(), iov_len: 0 };
 }
 
 const _: () = {
@@ -41,18 +41,24 @@ pub fn preadv(fd: i32, buffers: &mut [&mut [u8]], offset: i64) -> Result<usize, 
 }
 
 fn read_buffers(fd: i32, buffers: &mut [&mut [u8]], offset: Option<i64>) -> Result<usize, u32> {
-    let mut entries = [IoVec::EMPTY; IOV_MAX];
-    let vectors = entries.get_mut(..buffers.len()).ok_or(EINVAL)?;
-    for (vector, buffer) in vectors.iter_mut().zip(buffers) {
-        *vector = IoVec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() };
-    }
-    let count = vectors.len() as i32;
-    unsafe {
+    with_read_vectors(buffers, |vectors| unsafe {
+        let count = vectors.len() as i32;
         match offset {
             Some(offset) => positioned_raw(fd, vectors.as_ptr(), count, offset, false),
             None => read_raw(fd, vectors.as_ptr(), count),
         }
+    }).ok_or(EINVAL)?
+}
+
+pub(crate) fn with_read_vectors<T>(
+    buffers: &mut [&mut [u8]], call: impl FnOnce(&[IoVec]) -> T,
+) -> Option<T> {
+    let mut entries = [IoVec::EMPTY; IOV_MAX];
+    let vectors = entries.get_mut(..buffers.len())?;
+    for (vector, buffer) in vectors.iter_mut().zip(buffers) {
+        *vector = IoVec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() };
     }
+    Some(call(vectors))
 }
 
 pub fn writev(fd: i32, buffers: &[&[u8]]) -> Result<usize, u32> {
@@ -64,18 +70,24 @@ pub fn pwritev(fd: i32, buffers: &[&[u8]], offset: i64) -> Result<usize, u32> {
 }
 
 fn write_buffers(fd: i32, buffers: &[&[u8]], offset: Option<i64>) -> Result<usize, u32> {
-    let mut entries = [IoVec::EMPTY; IOV_MAX];
-    let vectors = entries.get_mut(..buffers.len()).ok_or(EINVAL)?;
-    for (vector, buffer) in vectors.iter_mut().zip(buffers) {
-        *vector = IoVec { iov_base: buffer.as_ptr().cast_mut().cast(), iov_len: buffer.len() };
-    }
-    let count = vectors.len() as i32;
-    unsafe {
+    with_write_vectors(buffers, |vectors| unsafe {
+        let count = vectors.len() as i32;
         match offset {
             Some(offset) => positioned_raw(fd, vectors.as_ptr(), count, offset, true),
             None => write_raw(fd, vectors.as_ptr(), count),
         }
+    }).ok_or(EINVAL)?
+}
+
+pub(crate) fn with_write_vectors<T>(
+    buffers: &[&[u8]], call: impl FnOnce(&[IoVec]) -> T,
+) -> Option<T> {
+    let mut entries = [IoVec::EMPTY; IOV_MAX];
+    let vectors = entries.get_mut(..buffers.len())?;
+    for (vector, buffer) in vectors.iter_mut().zip(buffers) {
+        *vector = IoVec { iov_base: buffer.as_ptr().cast_mut().cast(), iov_len: buffer.len() };
     }
+    Some(call(vectors))
 }
 
 fn vector_count(count: i32) -> Result<u32, u32> {
@@ -169,15 +181,7 @@ pub(crate) unsafe fn write_raw(fd: i32, vectors: *const IoVec, count: i32) -> Re
     let mut done = first as usize;
     let mut sent = done;
     loop {
-        while let Some(entry) = remaining.first_mut() {
-            if sent < entry.iov_len {
-                entry.iov_len -= sent;
-                entry.iov_base = entry.iov_base.cast::<u8>().wrapping_add(sent).cast();
-                break;
-            }
-            sent -= entry.iov_len;
-            remaining = &mut remaining[1..];
-        }
+        remaining = after_prefix(remaining, sent);
         if remaining.is_empty() {
             return Ok(done);
         }
@@ -192,4 +196,17 @@ pub(crate) unsafe fn write_raw(fd: i32, vectors: *const IoVec, count: i32) -> Re
             _ => return Ok(done),
         }
     }
+}
+
+pub(crate) fn after_prefix(mut entries: &mut [IoVec], mut count: usize) -> &mut [IoVec] {
+    while let Some(entry) = entries.first_mut() {
+        if count < entry.iov_len {
+            entry.iov_len -= count;
+            entry.iov_base = entry.iov_base.cast::<u8>().wrapping_add(count).cast();
+            break;
+        }
+        count -= entry.iov_len;
+        entries = &mut entries[1..];
+    }
+    entries
 }

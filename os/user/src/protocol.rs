@@ -125,6 +125,8 @@ pub(crate) const SHUTDOWN: u32 = 76;
 // Socket-only buffer operations use the upper 16 bits for message flags.
 pub(crate) const SOCKET_SEND: u32 = 77;
 pub(crate) const SOCKET_RECV: u32 = 78;
+// A socket request backed by a vector grant carries the aggregate size in Y.
+pub(crate) const SOCKET_VECTOR: u32 = 1 << 31;
 pub(crate) const SOCKET: u32 = 79;
 pub(crate) const SOCKET_BIND: u32 = 80;
 pub(crate) const SOCKET_NAME: u32 = 81;
