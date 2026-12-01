@@ -345,6 +345,11 @@ pub fn tcdrain(fd: i32) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn tcsendbreak(fd: i32, duration: i32) -> Result<(), u32> {
+    call([TCSENDBREAK, fd as u32, duration as u32, 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn tcflow(fd: i32, action: u32) -> Result<(), u32> {
     call([TCFLOW, fd as u32, action, 0]).map(|_| ())
 }

@@ -1150,6 +1150,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     Ok(0)
                 })
             }
+            TCSENDBREAK if header == TCSENDBREAK && hi == 0 => {
+                self.check_terminal(fd).and_then(|()| {
+                    (self.terminal_access)(caller, SIGTTOU)?;
+                    // The byte-stream console has no serial line on which to send a break.
+                    Ok(0)
+                })
+            }
             TCFLOW if header == TCFLOW && hi == 0 => self.check_terminal(fd).and_then(|()| {
                 if !matches!(lo, TCOOFF | TCOON | TCIOFF | TCION) {
                     return Err(EINVAL);

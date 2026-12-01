@@ -1708,6 +1708,11 @@ pub extern "C" fn tcdrain(fd: c_int) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn tcsendbreak(fd: c_int, duration: c_int) -> c_int {
+    status_result(crate::tcsendbreak(fd, duration))
+}
+
+#[no_mangle]
 pub extern "C" fn tcflow(fd: c_int, action: c_int) -> c_int {
     status_result(crate::tcflow(fd, action as u32))
 }

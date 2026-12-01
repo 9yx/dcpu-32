@@ -105,6 +105,7 @@ int tcgetattr(int fd, struct termios *attrs);
 int tcsetattr(int fd, int action, const struct termios *attrs);
 int tcflush(int fd, int queue_selector);
 int tcdrain(int fd);
+int tcsendbreak(int fd, int duration);
 int tcflow(int fd, int action);
 pid_t tcgetsid(int fd);
 int tcgetwinsize(int fd, struct winsize *size);

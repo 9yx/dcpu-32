@@ -160,6 +160,8 @@ pub use client::{
     tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize, ttyname, umask, unlink, utimensat,
     unlinkat, write, fdatasync, fsync,
 };
+#[cfg(target_arch = "dcpu32")]
+pub use client::tcsendbreak;
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;
 /// Maximum input pathname size, including the final NUL.

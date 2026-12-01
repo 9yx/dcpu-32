@@ -10,7 +10,7 @@ use dcpu32_user::termios::{WinSize, TCIFLUSH, TCSAFLUSH, TCSANOW, TOSTOP, VINTR,
 use dcpu32_user::time::Timespec;
 use dcpu32_user::{
     close, ctermid, dup, exit, fcntl, fork, getpgrp, getsid, isatty, open, openat, pipe, read, setpgid, setsid, tcdrain,
-    tcflush, tcgetattr, tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize,
+    tcflush, tcgetattr, tcgetpgrp, tcgetsid, tcgetwinsize, tcsendbreak, tcsetattr, tcsetpgrp, tcsetwinsize,
     ttyname, waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EIO, ENOTTY, ENXIO, EPERM,
     F_GETFL, O_NOCTTY, O_RDONLY, O_RDWR, O_WRONLY, WUNTRACED,
 };
@@ -45,6 +45,9 @@ fn run() -> i32 {
     assert_eq!(tcgetsid(alias), getsid(0));
     close(alias).unwrap();
     assert_eq!(tcsetpgrp(0, 0), Err(22));
+    assert_eq!(tcsendbreak(1, 0), Ok(()));
+    assert_eq!(dcpu32_user::ffi::tcsendbreak(1, 10), 0);
+    assert_eq!(tcsendbreak(-1, 0), Err(EBADF));
 
     let (input, output) = pipe().unwrap();
     assert_eq!(tcgetpgrp(input), Err(ENOTTY));
@@ -52,6 +55,7 @@ fn run() -> i32 {
     assert_eq!(isatty(input), Ok(false));
     assert_eq!(ttyname(input), Err(ENOTTY));
     assert_eq!(tcgetwinsize(input), Err(ENOTTY));
+    assert_eq!(tcsendbreak(input, 0), Err(ENOTTY));
     assert_eq!(tcgetwinsize(-1), Err(EBADF));
     close(input).unwrap();
     close(output).unwrap();
@@ -197,6 +201,7 @@ fn background_output(shell: i32) {
     assert_eq!(tcsetpgrp(0, shell), Err(EIO));
     assert_eq!(tcflush(0, TCIFLUSH), Err(EIO));
     assert_eq!(tcdrain(1), Err(EIO));
+    assert_eq!(tcsendbreak(1, 0), Err(EIO));
     sigaction(SIGTTOU, Some(SigAction::IGNORE)).unwrap();
     tcsetpgrp(0, shell).unwrap();
 
@@ -210,6 +215,7 @@ fn background_output(shell: i32) {
         assert_eq!(tcsetwinsize(0, &WinSize::INITIAL), Err(EINTR));
         assert_eq!(tcflush(0, TCIFLUSH), Err(EINTR));
         assert_eq!(tcdrain(1), Err(EINTR));
+        assert_eq!(tcsendbreak(1, 0), Err(EINTR));
         sigaction(SIGTTOU, Some(SigAction::handler(ignore_on_ttou, 0, SA_RESTART))).unwrap();
         assert_eq!(write(1, b"restart\n"), Ok(8));
         assert_eq!(write(1, b"ignore\n"), Ok(7));
@@ -218,6 +224,7 @@ fn background_output(shell: i32) {
         sigprocmask(SIG_BLOCK, bit).unwrap();
         assert_eq!(tcflush(0, TCIFLUSH), Ok(()));
         assert_eq!(tcdrain(1), Ok(()));
+        assert_eq!(tcsendbreak(1, 0), Ok(()));
         assert_eq!(write(1, b"blocked\n"), Ok(8));
         sigprocmask(SIG_UNBLOCK, bit).unwrap();
         assert_eq!(write(1, b"resumed\n"), Ok(8));
