@@ -144,6 +144,14 @@ impl<'a> ArchiveMount<'a> {
         }
     }
 
+    pub(super) fn copy_link(client: &mut Client<'_, Exchange>, fid: Fid, output: &mut [u8]) -> Result<usize, u32> {
+        let target = client.link_target(fid)?;
+        if target.len() >= PATH_MAX { return Err(crate::ERANGE); }
+        let count = output.len().min(target.len());
+        output[..count].copy_from_slice(&target[..count]);
+        Ok(count)
+    }
+
     fn with_fid<T>(
         &mut self,
         path: &[u8],
@@ -436,12 +444,7 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn read_link(&mut self, path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
-        self.with_fid(path, |client, fid| {
-            let mut target = [0; PATH_MAX - 1];
-            let count = client.read_link(fid, &mut target)?.min(output.len());
-            output[..count].copy_from_slice(&target[..count]);
-            Ok(count)
-        })
+        self.with_fid(path, |client, fid| Self::copy_link(client, fid, output))
     }
 
     fn open(&mut self, path: &[u8], stat: Stat, directory: bool) -> Result<RemoteHandle, u32> {
@@ -485,7 +488,7 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn read_lookup_link(&mut self, link: LookupHandle, output: &mut [u8]) -> Result<usize, u32> {
-        self.client.read_link(Fid(link.0), output)
+        Self::copy_link(&mut self.client, Fid(link.0), output)
     }
 
     fn open_lookup(&mut self, target: LookupHandle, stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {

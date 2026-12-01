@@ -8,7 +8,7 @@ use crate::{
     stat::Stat,
     tmpfs::{TmpNode, FILES, NODES, ROOTS},
     AT_REMOVEDIR, EBADF, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOSPC,
-    O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, PATH_MAX,
+    O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR,
 };
 
 const DEVICE: u32 = 4;
@@ -393,11 +393,8 @@ impl TemporaryPort for ArchiveMount<'_> {
     }
 
     fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32> {
-        let mut target = [0; PATH_MAX - 1];
         let anchor = self.fids(node)?.anchor;
-        let count = self.client.read_link(anchor, &mut target)?.min(output.len());
-        output[..count].copy_from_slice(&target[..count]);
-        Ok(count)
+        Self::copy_link(&mut self.client, anchor, output)
     }
 
     fn chmod(&mut self, node: TmpNode, mode: u32) -> Result<(), u32> {
@@ -526,7 +523,7 @@ impl TemporaryPort for ArchiveMount<'_> {
 mod tests {
     extern crate std;
     use super::*;
-    use crate::{archive::NoDisk, ninep::{BootExports, Session}, EOVERFLOW, ESRCH};
+    use crate::{archive::NoDisk, ninep::{BootExports, Session}, EOVERFLOW, ESRCH, PATH_MAX};
     use core::cell::{Cell, RefCell};
     use super::super::wire::{TLOPEN, TREAD};
 
@@ -621,6 +618,23 @@ mod tests {
         let (leaf, qid) = mount.walk_from(root, path).unwrap();
         assert_eq!(qid, expected);
         mount.client.clunk(leaf).unwrap();
+    }
+
+    #[test]
+    fn anchored_readlink_copies_only_the_requested_prefix() {
+        use crate::{filesystem::LookupHandle, server::ArchivePort};
+        let storage = std::boxed::Box::leak(std::vec![0; crate::TMPFS_BYTES].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::new(&mut frame, exchange);
+        mount.client.negotiate().unwrap();
+        let (root, _) = mount.client.attach(0, b"root", b"tmp").unwrap();
+        mount.client.symlink(root, b"link", b"target", 0).unwrap();
+        let (fid, _) = mount.walk_from(root, b"link").unwrap();
+        let mut output = [0xff; 4];
+        assert_eq!(mount.client.read_link(fid, &mut output), Err(crate::ERANGE));
+        assert_eq!(mount.read_lookup_link(LookupHandle(fid.0), &mut output[..3]), Ok(3));
+        assert_eq!(&output, b"tar\xff");
     }
 
     #[test]

@@ -305,16 +305,21 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     }
 
     pub fn read_link(&mut self, fid: Fid, output: &mut [u8]) -> Result<usize, u32> {
-        let mut reply = self.request(wire::TREADLINK, |out| out.u32(fid.0))?;
-        let target = reply.string().ok_or(EPROTO)?;
-        if !reply.done() || target.contains(&0) {
-            return Err(EPROTO);
-        }
+        let target = self.link_target(fid)?;
         output
             .get_mut(..target.len())
             .ok_or(ERANGE)?
             .copy_from_slice(target);
         Ok(target.len())
+    }
+
+    pub(super) fn link_target(&mut self, fid: Fid) -> Result<&[u8], u32> {
+        let mut reply = self.request(wire::TREADLINK, |out| out.u32(fid.0))?;
+        let target = reply.string().ok_or(EPROTO)?;
+        if !reply.done() || target.contains(&0) {
+            return Err(EPROTO);
+        }
+        Ok(target)
     }
 
     /// Flags use the Linux bit values defined by 9P2000.L.
