@@ -205,8 +205,19 @@ fn adapter_failure_preserves_window_and_exposes_result_four() {
 #[test]
 fn file_disk_validates_persists_and_reopens() {
     use std::fs;
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::time::{SystemTime, UNIX_EPOCH};
+    const HIGH_LBA: u64 = (1 << 32) + 1;
+    const SECTOR_BYTES: u64 = 512;
+
+    fn read_high_sector(path: &std::path::Path) -> Sector {
+        let mut file = fs::File::open(path).unwrap();
+        file.seek(SeekFrom::Start(HIGH_LBA * SECTOR_BYTES)).unwrap();
+        let mut data = [0; 512];
+        file.read_exact(&mut data).unwrap();
+        data
+    }
+
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -217,18 +228,21 @@ fn file_disk_validates_persists_and_reopens() {
         .write(true)
         .open(&path)
         .unwrap();
-    input.write_all(&[0; 1024]).unwrap();
+    input.set_len((HIGH_LBA + 1) * SECTOR_BYTES).unwrap();
+    input.seek(SeekFrom::Start(SECTOR_BYTES)).unwrap();
+    input.write_all(&[0x33; 512]).unwrap();
     drop(input);
     let mut b = board();
     b.attach_disk(Box::new(FileDisk::open(&path, false).unwrap()))
         .unwrap();
     write(&mut b, PIO + 4, 1);
+    write(&mut b, PIO + 32, 1);
     for offset in (0x200..=0x3fc).step_by(4) {
         write(&mut b, PIO + offset, 0x5a5a5a5a);
     }
     write(&mut b, PIO + 8, 2);
     assert_eq!(read(&mut b, PIO + 16), 0);
-    assert_eq!(fs::read(&path).unwrap()[512], 0);
+    assert_eq!(read_high_sector(&path), [0; 512]);
     assert!(b.write(PIO + 8, Width::Word, 3, Mode::Kernel).is_err());
     write(&mut b, PIO + 24, 1);
     write(&mut b, PIO + 4, u32::MAX);
@@ -236,12 +250,13 @@ fn file_disk_validates_persists_and_reopens() {
     assert_eq!(read(&mut b, PIO + 16), 0);
     assert_eq!(read(&mut b, PIO + 12), 5);
     assert_eq!(read(&mut b, PIO + 0x200), 0x5a5a5a5a);
-    assert_eq!(fs::read(&path).unwrap()[512], 0x5a);
+    assert_eq!(read_high_sector(&path), [0x5a; 512]);
     assert!(FileDisk::open(&path, true).is_err());
     drop(b);
     let mut ro = FileDisk::open(&path, true).unwrap();
     assert_eq!(ro.read_sector(0).unwrap(), [0; 512]);
-    assert_eq!(ro.read_sector(1).unwrap(), [0x5a; 512]);
-    assert!(ro.write_sector(1, &[0; 512]).is_err());
+    assert_eq!(ro.read_sector(1).unwrap(), [0x33; 512]);
+    assert_eq!(ro.read_sector(HIGH_LBA).unwrap(), [0x5a; 512]);
+    assert!(ro.write_sector(HIGH_LBA, &[0; 512]).is_err());
     fs::remove_file(path).unwrap();
 }
