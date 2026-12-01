@@ -984,13 +984,26 @@ pub fn lseek(fd: i32, offset: i64, whence: u32) -> Result<i64, u32> {
     if whence > crate::SEEK_END {
         return Err(crate::EINVAL);
     }
+    seek_position(fd, offset as u64, whence).map(|position| position as i64)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn directory_position(fd: i32, position: Option<u64>) -> Result<u64, u32> {
+    match position {
+        Some(position) => seek_position(fd, position, DIR_POSITION_SET),
+        None => seek_position(fd, 0, DIR_POSITION_GET),
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn seek_position(fd: i32, position: u64, whence: u32) -> Result<u64, u32> {
     let [_, lo, hi, _] = call_words([
         LSEEK | (whence << 16),
         fd as u32,
-        offset as u32,
-        (offset as u64 >> 32) as u32,
+        position as u32,
+        (position >> 32) as u32,
     ])?;
-    Ok((u64::from(lo) | (u64::from(hi) << 32)) as i64)
+    Ok(u64::from(lo) | (u64::from(hi) << 32))
 }
 
 #[cfg(test)]

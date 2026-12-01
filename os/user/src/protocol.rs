@@ -15,6 +15,9 @@ pub(crate) const TCSETATTR: u32 = 8;
 pub(crate) const OPEN_BEGIN: u32 = 9;
 pub(crate) const OPEN_CHUNK: u32 = 10;
 pub(crate) const LSEEK: u32 = 11;
+// Internal LSEEK modes for the unsigned directory cursor stored by getdents.
+pub(crate) const DIR_POSITION_GET: u32 = 3;
+pub(crate) const DIR_POSITION_SET: u32 = 4;
 pub(crate) const FORK: u32 = 12;
 // EXEC_BEGIN carries path length in B[31:16] and total argument blob length
 // in C. EXEC_PATH and EXEC_ARGS use the OPEN_CHUNK layout. The final

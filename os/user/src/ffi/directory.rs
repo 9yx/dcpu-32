@@ -10,10 +10,11 @@ use core::{
 
 use crate::{
     allocator::{allocate, release, ALIGN},
+    client::directory_position,
     dirent::{DirEntry, DIRENT_BYTES},
     stat::{S_IFDIR, S_IFMT},
     EBADF, EINVAL, EIO, ENAMETOOLONG, ENOMEM, ENOTDIR, EOVERFLOW, F_GETFL,
-    O_ACCMODE, O_CLOEXEC, O_DIRECTORY, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_SET,
+    O_ACCMODE, O_CLOEXEC, O_DIRECTORY, O_RDONLY, O_RDWR,
 };
 
 use super::{allocation::grow_buffer, bounded_string, failure};
@@ -22,7 +23,7 @@ const ENTRIES: usize = dcpu32_os_abi::IO_BUFFER_MAX / DIRENT_BYTES;
 
 #[derive(Clone, Copy)]
 struct Position {
-    offset: i64,
+    offset: u64,
     skip: usize,
 }
 
@@ -32,7 +33,7 @@ pub struct Directory {
     entries: [MaybeUninit<DirEntry>; ENTRIES],
     count: usize,
     next: usize,
-    batch_offset: Option<i64>,
+    batch_offset: Option<u64>,
     bookmarks: *mut Position,
     saved: usize,
     bookmark_bytes: usize,
@@ -95,7 +96,7 @@ impl Directory {
 
     fn read(&mut self) -> Result<Option<*mut DirEntry>, u32> {
         if self.next == self.count {
-            let offset = crate::lseek(self.fd, 0, SEEK_CUR)?;
+            let offset = directory_position(self.fd, None)?;
             let count = self.fill(ENTRIES)?;
             if count == 0 {
                 return Ok(None);
@@ -116,7 +117,7 @@ impl Directory {
         }
         let offset = match self.batch_offset {
             Some(offset) => offset,
-            None => crate::lseek(self.fd, 0, SEEK_CUR)?,
+            None => directory_position(self.fd, None)?,
         };
         let location = c_long::try_from(self.saved).map_err(|_| EOVERFLOW)?;
         let bytes = (self.saved + 1)
@@ -150,8 +151,8 @@ impl Directory {
         Ok(())
     }
 
-    fn reset(&mut self, offset: i64) -> Result<(), u32> {
-        crate::lseek(self.fd, offset, SEEK_SET)?;
+    fn reset(&mut self, offset: u64) -> Result<(), u32> {
+        directory_position(self.fd, Some(offset))?;
         self.next = 0;
         self.count = 0;
         self.batch_offset = None;

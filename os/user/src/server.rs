@@ -1044,8 +1044,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.fadvise(caller, fd).map(|()| 0)
             }
             LSEEK => {
-                let offset = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
-                return match self.seek(fd, offset, count as u32) {
+                let offset = u64::from(lo) | (u64::from(hi) << 32);
+                let mode = count as u32;
+                let result = match mode {
+                    DIR_POSITION_GET if offset == 0 => self.directory_position(fd, None),
+                    DIR_POSITION_GET => Err(EINVAL),
+                    DIR_POSITION_SET => self.directory_position(fd, Some(offset)),
+                    _ => self.seek(fd, offset as i64, mode).map(|position| position as u64),
+                };
+                return match result {
                     Ok(offset) => [0, offset as u32, (offset >> 32) as u32, 0],
                     Err(errno) => [errno, 0, 0, 0],
                 };
@@ -2100,6 +2107,23 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(count as u32)
     }
 
+    fn directory_position(&mut self, fd: u32, position: Option<u64>) -> Result<u64, u32> {
+        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+            return Err(ENOTDIR);
+        };
+        let description = self.files.file(index);
+        if !description.node.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if !description.can_read() {
+            return Err(EBADF);
+        }
+        if let Some(position) = position {
+            description.offset = position;
+        }
+        Ok(description.offset)
+    }
+
     fn seek(&mut self, fd: u32, offset: i64, whence: u32) -> Result<i64, u32> {
         let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
             return Err(ESPIPE);
@@ -2278,6 +2302,28 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn directory_position_ipc_preserves_all_cookie_bits() {
+        let mut server = Server::new();
+        let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
+        assert_eq!(call([OPEN_BEGIN | 1 << 16, O_RDONLY | crate::O_DIRECTORY, 0, 0]), [0; 4]);
+        let [0, fd, 0, 0] = call([OPEN_CHUNK | 1 << 16, 0, u32::from(b'/'), 0]) else {
+            panic!("unable to open /")
+        };
+        let [0, alias, 0, 0] = call([DUP, fd, 0, 0]) else {
+            panic!("unable to duplicate directory descriptor")
+        };
+        let get = LSEEK | DIR_POSITION_GET << 16;
+        let set = LSEEK | DIR_POSITION_SET << 16;
+        assert_eq!(call([set, fd, u32::MAX, u32::MAX]), [0, u32::MAX, u32::MAX, 0]);
+        assert_eq!(call([get, alias, 0, 0]), [0, u32::MAX, u32::MAX, 0]);
+        assert_eq!(call([LSEEK | SEEK_CUR << 16, alias, 0, 0]), [EOVERFLOW, 0, 0, 0]);
+        assert_eq!(call([set, alias, 0, 0]), [0; 4]);
+        assert_eq!(call([get, fd, 0, 0]), [0; 4]);
+        assert_eq!(call([get, fd, 1, 0]), [EINVAL, 0, 0, 0]);
+        assert_eq!(call([get, 0, 0, 0]), [ENOTDIR, 0, 0, 0]);
+    }
 
     #[test]
     fn socket_deadline_respects_ready_io_and_does_not_replace_a_pending_interrupt() {
