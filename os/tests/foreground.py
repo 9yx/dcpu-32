@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return "".join(f"{step} tick 10000\n" for step in range(lower, upper, quantum))
 
     prefix = b"free\nrestart\nignore\nblocked\nresumed\nforeground ready\n"
-    for start in range(3_250_000, 4_500_001, 250_000):
+    for start in range(3_250_000, 6_000_001, 250_000):
         before = ticks(quantum, start)
         events.write_text(before)
         probe = run("run", jobs, start, "--events", str(events))
@@ -64,15 +64,16 @@ with tempfile.TemporaryDirectory() as tmp:
 
     prefix = rx(0, b"discard")
     events.write_text(prefix)
-    trace = run("trace", shell, 500_000, "--events", str(events)).stdout.splitlines()
+    shell_budget = 2_500_000
+    trace = run("trace", shell, shell_budget, "--events", str(events)).stdout.splitlines()
     assert trace and trace[-1].split()[1:4] == [b"1", b"0", b"1"], "shell did not wait"
     step = len(trace)
     interrupted = prefix + rx(step, b"\x03")
     events.write_text(interrupted)
-    trace = run("trace", shell, 500_000, "--events", str(events)).stdout.splitlines()
+    trace = run("trace", shell, shell_budget, "--events", str(events)).stdout.splitlines()
     assert len(trace) > step and trace[-1].split()[1:4] == [b"1", b"0", b"1"]
     events.write_text(interrupted + rx(len(trace), b"exit 0\n"))
-    result = run("run", shell, 500_000, "--events", str(events))
+    result = run("run", shell, shell_budget, "--events", str(events))
     assert result.returncode == 0, result
     assert result.stdout == b"$ discard\n$ exit 0\nconsole: stopped\n", result
 

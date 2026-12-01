@@ -9,10 +9,10 @@ use dcpu32_user::signal::{
 use dcpu32_user::termios::{WinSize, TCIFLUSH, TCSAFLUSH, TCSANOW, TOSTOP, VINTR, VQUIT, VSUSP};
 use dcpu32_user::time::Timespec;
 use dcpu32_user::{
-    close, ctermid, dup, exit, fork, getpgrp, getsid, isatty, open, openat, pipe, read, setpgid, setsid, tcdrain,
+    close, ctermid, dup, exit, fcntl, fork, getpgrp, getsid, isatty, open, openat, pipe, read, setpgid, setsid, tcdrain,
     tcflush, tcgetattr, tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize,
     ttyname, waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EIO, ENOTTY, ENXIO, EPERM,
-    O_RDWR, O_WRONLY, WUNTRACED,
+    F_GETFL, O_NOCTTY, O_RDONLY, O_RDWR, O_WRONLY, WUNTRACED,
 };
 
 dcpu32_user::entry!(run);
@@ -32,6 +32,13 @@ fn run() -> i32 {
     assert_eq!(isatty(-1), Err(EBADF));
     assert_eq!(ttyname(-1), Err(EBADF));
     assert_eq!(ctermid(), Ok(c"/dev/tty"));
+    let tty = open(b"/dev/tty", O_RDWR | O_NOCTTY).unwrap();
+    assert_eq!(tcgetsid(tty), getsid(0));
+    assert_eq!(fcntl(tty, F_GETFL, 0), Ok(O_RDWR as i32));
+    close(tty).unwrap();
+    let directory = open(b"/tmp", O_RDONLY | O_NOCTTY).unwrap();
+    assert_eq!(fcntl(directory, F_GETFL, 0), Ok(O_RDONLY as i32));
+    close(directory).unwrap();
     let alias = dup(0).unwrap();
     assert_eq!(isatty(alias), Ok(true));
     assert_eq!(ttyname(alias), Ok(c"/dev/tty"));
@@ -58,8 +65,10 @@ fn run() -> i32 {
         assert_eq!(unsafe { dcpu32_user::ffi::ctermid(name_ptr) }, name_ptr);
         assert_eq!(name[0], 0);
         assert_eq!(open(b"/dev/tty", O_RDWR), Err(ENXIO));
-        assert_eq!(openat(AT_FDCWD, b"/dev/tty", O_RDWR, 0), Err(ENXIO));
-        let console = open(b"/dev/console", O_WRONLY).unwrap();
+        assert_eq!(openat(AT_FDCWD, b"/dev/tty", O_RDWR | O_NOCTTY, 0), Err(ENXIO));
+        let console = unsafe { dcpu32_user::ffi::open(c"/dev/console".as_ptr(), (O_WRONLY | O_NOCTTY) as i32) };
+        assert!(console >= 0);
+        assert_eq!(ctermid(), Err(ENOTTY));
         assert_eq!(tcgetsid(console), Err(ENOTTY));
         assert_eq!(ttyname(console), Ok(c"/dev/console"));
         close(console).unwrap();

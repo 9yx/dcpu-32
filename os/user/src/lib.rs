@@ -191,6 +191,7 @@ pub const O_SEARCH: u32 = 0x40000;
 pub const O_EXEC: u32 = 0x100000;
 pub const O_CREAT: u32 = 0x40;
 pub const O_EXCL: u32 = 0x80;
+pub const O_NOCTTY: u32 = 0x100;
 pub const O_TRUNC: u32 = 0x200;
 pub const O_APPEND: u32 = 0x400;
 pub const O_RDONLY: u32 = 0;

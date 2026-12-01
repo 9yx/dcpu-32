@@ -8,7 +8,7 @@ use crate::{
     stat::{Stat, S_IFLNK, S_IFMT},
     tmpfs::TmpNode,
     EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
-    O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SEARCH,
+    O_CREAT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SEARCH,
     O_RSYNC, O_SYNC, O_TRUNC, O_WRONLY,
 };
 
@@ -250,8 +250,9 @@ impl Pathname {
 }
 
 pub(crate) fn validate_open_flags(flags: u32) -> Result<(), u32> {
+    // Opening a device never assigns a controlling terminal to a session.
     let allowed = O_ACCMODE | O_APPEND | O_CLOEXEC | O_CLOFORK | O_CREAT
-        | O_DIRECTORY | O_DSYNC | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_RSYNC | O_SYNC | O_TRUNC;
+        | O_DIRECTORY | O_DSYNC | O_EXCL | O_NOCTTY | O_NOFOLLOW | O_NONBLOCK | O_RSYNC | O_SYNC | O_TRUNC;
     if flags & !allowed != 0
         || !matches!(flags & O_ACCMODE, O_RDONLY | O_WRONLY | O_RDWR | O_SEARCH | O_EXEC)
     {
