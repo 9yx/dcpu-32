@@ -182,7 +182,7 @@ fn run(start: &Startup<'_>) -> i32 {
         return 0;
     }
     if option == Some(b"--deep-ownership") {
-        check_deep_ownership(start.operands().nth(1) == Some(b"create"));
+        check_deep_metadata(start.operands().nth(1).unwrap());
         return 0;
     }
     if option == Some(b"--chmod-fixture") {
@@ -202,7 +202,8 @@ fn run(start: &Startup<'_>) -> i32 {
     }
     if option == Some(b"--unprivileged-chmod") {
         dcpu32_user::setuid(1000).unwrap();
-        let _ = execve(b"/bin/chmod", &[b"chmod", b"-R", b"a-rwx", b"/tmp/tree/nested"], &[]);
+        let mode = start.operands().nth(1).unwrap_or(b"a-rwx");
+        let _ = execve(b"/bin/chmod", &[b"chmod", b"-R", mode, b"/tmp/tree/nested"], &[]);
         return 126;
     }
     if option == Some(b"--unprivileged-directories") {
@@ -365,10 +366,16 @@ fn run(start: &Startup<'_>) -> i32 {
     (status >> 8) as i32
 }
 
-fn check_deep_ownership(create: bool) {
+fn check_deep_metadata(operation: &[u8]) {
     use dcpu32_user::{close, fstat, fstatat, mkdirat, open, openat, O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY};
 
     let name = [b'd'; 220];
+    let create = operation == b"create";
+    let check = |info: dcpu32_user::stat::Stat| match operation {
+        b"check" => assert_eq!((info.st_uid, info.st_gid), (3000, 3100)),
+        b"check-mode" => assert_eq!(info.st_mode & 0o777, 0o750),
+        _ => unreachable!(),
+    };
     if create {
         mkdir(b"/tmp/deep-owner", 0o755).unwrap();
     }
@@ -381,15 +388,13 @@ fn check_deep_ownership(create: bool) {
         close(directory).unwrap();
         directory = child;
         if !create {
-            let info = fstat(directory).unwrap();
-            assert_eq!((info.st_uid, info.st_gid), (3000, 3100));
+            check(fstat(directory).unwrap());
         }
     }
     if create {
         close(openat(directory, b"leaf", O_CREAT | O_WRONLY, 0o644).unwrap()).unwrap();
     } else {
-        let info = fstatat(directory, b"leaf", 0).unwrap();
-        assert_eq!((info.st_uid, info.st_gid), (3000, 3100));
+        check(fstatat(directory, b"leaf", 0).unwrap());
     }
     close(directory).unwrap();
 }

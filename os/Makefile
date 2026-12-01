@@ -204,6 +204,7 @@ check: run $(OUT)/programs.bin shell-check
 	python3 tests/realpath.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/realpath" "$(BINS)/echo" "$(BINS)/ln" "$(BINS)/mkdir"
 	python3 tests/readlink.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/readlink" "$(BINS)/echo" "$(BINS)/ln" "$(BINS)/mkdir"
 	python3 tests/ownership.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
+	python3 tests/chmod.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/tee.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/head.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/tail.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/tail" "$(BINS)"
