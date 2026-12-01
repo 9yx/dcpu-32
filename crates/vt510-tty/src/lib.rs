@@ -66,6 +66,12 @@ struct Pixel {
 fn printable(ch: char) -> char {
     match ch {
         '\u{ad}' => '-',
+        '\u{e000}' => '┌',
+        '\u{e001}' => '└',
+        '\u{e002}' => '╲',
+        '\u{e003}' => '╱',
+        '\u{e004}' | '\u{e005}' => '─',
+        '\u{e006}' => '>',
         ' '..='~'
         | '\u{a0}'..='\u{2ff}'
         | '\u{370}'..='\u{482}'
@@ -605,6 +611,7 @@ mod tests {
             assert_eq!(printable(bad), ' ');
         }
         assert_eq!(printable('┼'), '┼');
+        assert_eq!(printable('\u{e002}'), '╲');
     }
 
     #[test]

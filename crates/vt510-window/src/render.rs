@@ -66,6 +66,39 @@ impl Snapshot {
 
 /// Sixteen logical scanlines, with the low bit at the left. DEC ruled lines
 /// extend to the cell edges and use the same junction coordinates throughout.
+// A large sigma spans three columns and five rows. Join the strokes at
+// cell boundaries so the pieces stay connected at every integer scale.
+fn sigma_piece(piece: char) -> [u8; 16] {
+    let mut rows = [0; 16];
+    match piece {
+        '\u{e000}' => {
+            rows[7] = 0xff;
+            for (x, row) in rows[8..].iter_mut().enumerate() {
+                *row = 1 << x;
+            }
+        }
+        '\u{e001}' => {
+            rows = sigma_piece('\u{e000}');
+            rows.reverse();
+        }
+        '\u{e002}' | '\u{e003}' => {
+            for (y, row) in rows.iter_mut().enumerate() {
+                let x = y / 2;
+                *row = 1 << if piece == '\u{e002}' { x } else { 7 - x };
+            }
+        }
+        '\u{e004}' => rows[7] = 0xff,
+        '\u{e005}' => rows[8] = 0xff,
+        '\u{e006}' => {
+            for (y, row) in rows.iter_mut().enumerate() {
+                *row = 1 << y.min(15 - y);
+            }
+        }
+        _ => unreachable!("only DEC sigma pieces are rasterized here"),
+    }
+    rows
+}
+
 fn glyph(ch: char) -> [u8; 16] {
     let links = match ch {
         '─' => Some((true, true, false, false)),
@@ -98,6 +131,7 @@ fn glyph(ch: char) -> [u8; 16] {
         return out;
     }
     match ch {
+        '\u{e000}'..='\u{e006}' => return sigma_piece(ch),
         '⸮' => return glyph('?').map(u8::reverse_bits),
         '\u{200e}' | '\u{200f}' => return out,
         '⎺' | '⎻' | '⎼' | '⎽' => {
@@ -309,6 +343,24 @@ pub(crate) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_sigma_pieces_join_across_cell_boundaries() {
+        let mut term = dcpu32_vt510::Terminal::default();
+        term.feed(b"\x1b)>\x0e1234567");
+        let glyphs: Vec<_> = (0..7)
+            .map(|column| glyph(term.screen().cell(0, column).unwrap().ch))
+            .collect();
+        let [top, bottom, down, up, top_right, bottom_right, middle] = glyphs.as_slice() else {
+            unreachable!();
+        };
+        assert_eq!((top[7] >> 7, top_right[7] & 1), (1, 1));
+        assert_eq!((bottom[8] >> 7, bottom_right[8] & 1), (1, 1));
+        for (left, right) in [(top[15], down[0]), (down[15], middle[0]),
+                              (up[0], middle[15]), (bottom[0], up[15])] {
+            assert_eq!((left, right), (0x80, 1));
+        }
+    }
 
     #[test]
     fn status_text_invalidates_snapshot_and_renders_in_the_bottom_row() {
