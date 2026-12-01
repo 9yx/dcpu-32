@@ -19,6 +19,12 @@
 #define MS_INVALIDATE 2
 #define MS_SYNC 4
 
+#define POSIX_MADV_NORMAL 0
+#define POSIX_MADV_RANDOM 1
+#define POSIX_MADV_SEQUENTIAL 2
+#define POSIX_MADV_WILLNEED 3
+#define POSIX_MADV_DONTNEED 4
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -26,6 +32,7 @@ void *mmap(void *address, size_t length, int protection, int flags, int fd, off_
 int munmap(void *address, size_t length);
 int mprotect(void *address, size_t length, int protection);
 int msync(void *address, size_t length, int flags);
+int posix_madvise(void *address, size_t length, int advice);
 int shm_open(const char *name, int oflag, mode_t mode);
 int shm_unlink(const char *name);
 #ifdef __cplusplus

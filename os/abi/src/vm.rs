@@ -41,6 +41,9 @@ pub const ACTIVE_WRITE_TIMES: u32 = 78;
 /// Read the byte interval awaiting acknowledgment for the lease in B.
 /// Only the POSIX service may call this. Returns start and exclusive end in B/C.
 pub const MAPPED_WRITE_RANGE: u32 = 79;
+/// Validate a memory hint in the caller's address space. A is the address,
+/// B is the length in bytes, and C selects a POSIX_MADV_* hint.
+pub const ADVISE: u32 = 84;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
 
@@ -135,6 +138,12 @@ pub const PROT_EXEC: u32 = 4;
 pub const MS_ASYNC: u32 = 1;
 pub const MS_INVALIDATE: u32 = 2;
 pub const MS_SYNC: u32 = 4;
+
+pub const POSIX_MADV_NORMAL: u32 = 0;
+pub const POSIX_MADV_RANDOM: u32 = 1;
+pub const POSIX_MADV_SEQUENTIAL: u32 = 2;
+pub const POSIX_MADV_WILLNEED: u32 = 3;
+pub const POSIX_MADV_DONTNEED: u32 = 4;
 
 pub const MAP_SHARED: u32 = 1;
 pub const MAP_PRIVATE: u32 = 2;

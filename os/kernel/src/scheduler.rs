@@ -1047,7 +1047,7 @@ impl Kernel {
             (process_abi::READ_ARGUMENTS, caller) if !self.is_service(caller) => {
                 self.read_process_arguments(caller, frame.regs[A], frame.regs[B], frame.regs[C] as usize, &mut transfer);
             }
-            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE), slot) => {
+            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE | vm::ADVISE), slot) => {
                 let [length, protection, flags, destination] = frame.payload();
                 if operation == vm::PUBLISH_PRIVATE && destination % vm::PAGE_SIZE != 0 {
                     return self.tasks[slot].error(EINVAL);

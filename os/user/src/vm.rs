@@ -1,11 +1,12 @@
 //! Guest virtual memory. File data is read through the POSIX client.
 pub use dcpu32_os_abi::vm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MS_ASYNC, MS_INVALIDATE, MS_SYNC,
-    PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    PAGE_SIZE, POSIX_MADV_DONTNEED, POSIX_MADV_NORMAL, POSIX_MADV_RANDOM, POSIX_MADV_SEQUENTIAL,
+    POSIX_MADV_WILLNEED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 use dcpu32_os_abi::vm::{
     PreparedMapping, SharedMapRequest, SharedMapping, ACK_MAPPED_WRITE_TIMES, ACTIVE_WRITE_TIMES,
-    BORROW_SHARED_CALLER, FILE_MAPPING_SLOTS,
+    ADVISE, BORROW_SHARED_CALLER, FILE_MAPPING_SLOTS,
     MAP, MAPPED_WRITE_RANGE, MAP_SHARED_CALLER, PROTECT, PUBLISH_FILE_CALLER, RELEASED_WRITE_TIMES,
     SHARED_LEASES_CALLER, UNMAP,
 };
@@ -202,6 +203,11 @@ pub fn mapped_write_range(lease: u32) -> Result<core::ops::Range<u32>, u32> {
 pub fn msync(address: *mut u8, length: usize, flags: u32) -> Result<(), u32> {
     crate::transport::call_words([crate::protocol::MSYNC, address as u32, length as u32, flags])
         .map(|_| ())
+}
+
+/// Validate an advisory hint for mapped pages in the calling process.
+pub fn posix_madvise(address: *const u8, length: usize, advice: u32) -> Result<(), u32> {
+    invoke(ADVISE, address.cast_mut(), [length as u32, advice, 0, 0]).map(|_| ())
 }
 
 /// # Safety

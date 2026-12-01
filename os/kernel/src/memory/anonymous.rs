@@ -1,7 +1,7 @@
 //! User mappings and their page table updates.
 use super::{
     file_end, publish_code, ForkMemory, FramePool, PageGrant, Ram, EFAULT, EINVAL, ENOMEM, ENTRIES,
-    FILE_END, FRAME, PAGE,
+    FILE_END, FRAME, PAGE, UserPage,
 };
 use crate::scheduler::VmRequest;
 use core::{ops::Range, ptr};
@@ -69,6 +69,9 @@ impl ForkMemory {
         // Architectural traps run in supervisor mode with no preemption
         // while this address space is being examined or modified.
         let result = unsafe { self.virtual_memory_in(0, request)? };
+        if request.operation == ADVISE {
+            return Ok(result);
+        }
         if let Some(backing) = request.backing.filter(|backing| {
             request.operation == MAP_SHARED_CALLER && backing.staging != 0
         }) {
@@ -89,6 +92,7 @@ impl ForkMemory {
             MAP_SHARED_CALLER => tables.map_shared(request, &mut self.frames),
             BORROW_SHARED_CALLER => tables.borrow_shared(request, &mut self.frames),
             UNMAP => tables.unmap(range(request.address, rounded_length(request.length)?)?, &mut self.frames),
+            ADVISE => advise(&tables.ram, request),
             PROTECT => {
                 let flags = protection(request.protection)?;
                 tables.protect(range(request.address, rounded_length(request.length)?)?, flags, &self.frames)
@@ -96,6 +100,24 @@ impl ForkMemory {
             _ => Err(EINVAL),
         }
     }
+}
+
+fn advise(ram: &Ram, request: VmRequest) -> Result<u32, u32> {
+    if request.address % PAGE != 0 || !matches!(request.protection,
+        POSIX_MADV_NORMAL | POSIX_MADV_RANDOM | POSIX_MADV_SEQUENTIAL | POSIX_MADV_WILLNEED | POSIX_MADV_DONTNEED
+    ) {
+        return Err(EINVAL);
+    }
+    if request.length == 0 {
+        return Ok(0);
+    }
+    let last = request.address.checked_add(request.length - 1).ok_or(ENOMEM)?;
+    for address in (request.address..=last).step_by(PAGE as usize) {
+        if matches!(ram.user_page(request.root, address), UserPage::Unmapped) {
+            return Err(ENOMEM);
+        }
+    }
+    Ok(0)
 }
 
 fn rounded_length(length: u32) -> Result<u32, u32> {

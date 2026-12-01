@@ -46,3 +46,9 @@ pub extern "C" fn msync(address: *mut c_void, length: usize, flags: c_int) -> c_
     crate::vm::msync(address.cast(), length, flags as u32)
         .map_or_else(|error| super::failure(error as c_int) as c_int, |()| 0)
 }
+
+#[no_mangle]
+pub extern "C" fn posix_madvise(address: *mut c_void, length: usize, advice: c_int) -> c_int {
+    crate::vm::posix_madvise(address.cast(), length, advice as u32)
+        .map_or_else(|error| error as c_int, |()| 0)
+}

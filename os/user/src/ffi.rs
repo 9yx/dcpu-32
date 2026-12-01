@@ -42,7 +42,7 @@ pub use termios_speeds::*;
 pub use stdio::*;
 pub use strings::*;
 pub use temporary::{mkdtemp, mkstemp};
-pub use vm::{mmap, mprotect, munmap, shm_open, shm_unlink};
+pub use vm::{mmap, mprotect, munmap, posix_madvise, shm_open, shm_unlink};
 pub use walk::nftw;
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};

@@ -12,8 +12,10 @@ use dcpu32_user::{
         raise, sigaction, sigaltstack, SigAction, SigInfo, SignalStack, UContext, MINSIGSTKSZ,
         SA_ONSTACK, SEGV_MAPERR, SIGSEGV, SIGSTKSZ, SIGUSR1, SIGUSR2, SS_ONSTACK,
     },
-    vm::{mmap, mprotect, msync, munmap, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED,
-         MS_ASYNC, MS_INVALIDATE, MS_SYNC, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE},
+    vm::{mmap, mprotect, msync, munmap, posix_madvise, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED,
+         MS_ASYNC, MS_INVALIDATE, MS_SYNC, PAGE_SIZE, POSIX_MADV_DONTNEED, POSIX_MADV_NORMAL,
+         POSIX_MADV_RANDOM, POSIX_MADV_SEQUENTIAL, POSIX_MADV_WILLNEED, PROT_EXEC, PROT_NONE,
+         PROT_READ, PROT_WRITE},
 };
 
 #[path = "probes/named_memory.rs"]
@@ -66,6 +68,7 @@ unsafe fn check_fault_signals(code: *mut u8, page: *mut u8) {
                 munmap(page, PAGE).unwrap();
             } else if (number, reason) == (SIGSEGV, SEGV_ACCERR) {
                 mprotect(page, PAGE, PROT_NONE).unwrap();
+                assert_eq!(posix_madvise(page, PAGE, POSIX_MADV_WILLNEED), Ok(()));
             }
             mprotect(code, PAGE, RW).unwrap();
             code.cast::<u32>().write(word);
@@ -302,7 +305,23 @@ unsafe fn mappings() {
     base.write_volatile(19);
     middle.write_volatile(41);
     last.write_volatile(53);
+    for hint in [POSIX_MADV_NORMAL, POSIX_MADV_RANDOM, POSIX_MADV_SEQUENTIAL,
+                 POSIX_MADV_WILLNEED, POSIX_MADV_DONTNEED] {
+        assert_eq!(posix_madvise(base, 2 * PAGE + 1, hint), Ok(()));
+    }
+    assert_eq!(middle.read_volatile(), 41);
+    assert_eq!(posix_madvise(base.add(1), 1, POSIX_MADV_NORMAL), Err(EINVAL));
+    assert_eq!(posix_madvise(base, 1, u32::MAX), Err(EINVAL));
+    assert_eq!(posix_madvise(ptr::null(), 0, POSIX_MADV_NORMAL), Ok(()));
+    assert_eq!(posix_madvise(0xffff_f000 as *const u8, PAGE + 1, POSIX_MADV_NORMAL), Err(ENOMEM));
     munmap(middle, 1).unwrap();
+    assert_eq!(posix_madvise(base, 2 * PAGE + 1, POSIX_MADV_NORMAL), Err(ENOMEM));
+    let errno = dcpu32_user::ffi::__dcpu_errno_location();
+    let saved_errno = errno.read();
+    errno.write(37);
+    assert_eq!(dcpu32_user::ffi::posix_madvise(middle.cast(), PAGE, 0), ENOMEM as i32);
+    assert_eq!(errno.read(), 37);
+    errno.write(saved_errno);
     assert_eq!(mprotect(base, 3 * PAGE, PROT_NONE), Err(ENOMEM));
     base.write_volatile(25);
     assert_eq!(last.read_volatile(), 53);
@@ -385,6 +404,8 @@ unsafe fn file_mappings() {
     assert_eq!(mapped.add(PAGE + 13).read_volatile(), 0);
     assert_eq!(mapped.add(2 * PAGE - 1).read_volatile(), 0);
     mapped.write_volatile(b'P');
+    assert_eq!(posix_madvise(mapped, 3 * PAGE, POSIX_MADV_DONTNEED), Ok(()));
+    assert_eq!(mapped.read_volatile(), b'P');
     assert_eq!(msync(mapped, 3 * PAGE, MS_SYNC | MS_INVALIDATE), Ok(()));
     let eof = mapped.add(2 * PAGE);
     for (protection, signal) in [(PROT_READ, SIGBUS), (PROT_NONE, SIGSEGV)] {
@@ -422,6 +443,8 @@ unsafe fn file_mappings() {
     assert_eq!(overlap.read_volatile(), b'A');
     assert_eq!(overlap.add(PAGE).read_volatile(), b'B');
     assert_eq!(overlap.add(2 * PAGE).read_volatile(), b'T');
+    assert_eq!(shared.read_volatile(), b'B');
+    assert_eq!(posix_madvise(shared, 3 * PAGE, POSIX_MADV_DONTNEED), Ok(()));
     assert_eq!(shared.read_volatile(), b'B');
     let eof = shared.add(2 * PAGE);
     assert_eq!(mprotect(shared, PAGE, RW), Err(EACCES));
