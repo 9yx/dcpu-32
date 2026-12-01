@@ -34,7 +34,7 @@ impl Counter {
     pub fn push(&mut self, data: &[u8], fields: Fields) {
         self.counts.bytes += data.len() as u64;
         if fields.has(Fields::LINES) {
-            self.counts.lines += data.iter().filter(|&&byte| byte == b'\n').count() as u64;
+            self.counts.lines += count_lines(data) as u64;
         }
         if fields.has(Fields::WORDS) {
             let mut starts = 0;
@@ -50,6 +50,30 @@ impl Counter {
     pub fn counts(self) -> Counts {
         self.counts
     }
+}
+
+fn count_lines(data: &[u8]) -> usize {
+    const HIGH: u32 = 0x8080_8080;
+    const ONES: u32 = 0x0101_0101;
+    const NEWLINES: u32 = u32::from_ne_bytes([b'\n'; 4]);
+    // At most four matches per word, so the sum of the lanes fits in a byte.
+    const WORDS_PER_BATCH: usize = u8::MAX as usize / size_of::<u32>();
+
+    // Every bit pattern is a valid u32. Only the aligned interior is read as words.
+    let (prefix, words, suffix) = unsafe { data.align_to::<u32>() };
+    let mut total = prefix.iter().chain(suffix).filter(|&&byte| byte == b'\n').count();
+    for batch in words.chunks(WORDS_PER_BATCH) {
+        let mut lanes = 0;
+        for &word in batch {
+            let difference = word ^ NEWLINES;
+            // Set each high bit before subtracting so no byte borrows from its
+            // neighbor. Its high bit then clears exactly when its low bits were zero.
+            let adjusted = (difference | HIGH).wrapping_sub(ONES);
+            lanes += !((adjusted | difference) >> 7) & ONES;
+        }
+        total += (lanes.wrapping_mul(ONES) >> 24) as usize;
+    }
+    total
 }
 
 impl Counts {
@@ -71,5 +95,27 @@ mod tests {
             counter.push(block, Fields::new(0));
         }
         assert_eq!(counter.counts(), Counts { lines: 1, words: 4, bytes: 14 });
+    }
+
+    #[test]
+    fn line_count_matches_scalar_at_each_alignment_and_batch_boundary() {
+        #[repr(align(4))]
+        struct Aligned([u8; 1024]);
+        let all_lf = Aligned([b'\n'; 1024]);
+        let mut mixed = Aligned(core::array::from_fn(|i| (i as u8).wrapping_mul(73)));
+        for (index, word) in mixed.0.chunks_exact_mut(4).enumerate() {
+            if index % 3 == 0 {
+                word.copy_from_slice(b"\n\x0b\x8a\n");
+            }
+        }
+        for data in [&all_lf.0, &mixed.0] {
+            for offset in 0..4 {
+                for end in offset..=data.len() {
+                    let input = &data[offset..end];
+                    let scalar = input.iter().filter(|&&byte| byte == b'\n').count();
+                    assert_eq!(count_lines(input), scalar, "offset {offset}, end {end}");
+                }
+            }
+        }
     }
 }
