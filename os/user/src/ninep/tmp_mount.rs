@@ -209,11 +209,16 @@ impl ArchiveMount<'_> {
 
     pub(super) fn child_name(&mut self, parent: Opened, child: Qid, output: &mut [u8]) -> Result<usize, u32> {
         let mut cursor = 0;
+        // Check for a cycle at page boundaries without storing every cookie.
+        let mut checkpoint = cursor;
+        let mut interval = 1u64;
+        let mut remaining = interval;
         loop {
             let mut page = self.client.read_directory(parent, cursor, usize::MAX)?;
-            let before = cursor;
+            let mut empty = true;
             while let Some(entry) = page.next_entry()? {
-                if entry.next <= cursor {
+                empty = false;
+                if entry.next == 0 || entry.next == cursor {
                     return Err(EPROTO);
                 }
                 cursor = entry.next;
@@ -225,8 +230,17 @@ impl ArchiveMount<'_> {
                     return Ok(entry.name.len());
                 }
             }
-            if before == cursor {
+            if empty {
                 return Err(ENOENT);
+            }
+            if cursor == checkpoint {
+                return Err(EPROTO);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                checkpoint = cursor;
+                interval = interval.saturating_mul(2);
+                remaining = interval;
             }
         }
     }
@@ -837,6 +851,47 @@ mod tests {
         assert_eq!(server.io_deadline(), None);
         server.release_file_mappings(1);
         assert!(WRITE_EVENTS.with_borrow(|events| events.is_empty()));
+    }
+
+    #[test]
+    fn directory_path_resumes_with_opaque_cookies() {
+        use super::super::wire::{HEADER, TREADDIR};
+        std::thread_local! {
+            static LOOP_REQUESTS: Cell<Option<u8>> = const { Cell::new(None) };
+        }
+        fn descending(frame: &mut [u8], size: usize) -> Result<usize, u32> {
+            if frame[4] != TREADDIR {
+                return exchange(frame, size);
+            }
+            // Translate the server's ordinal cookies in both directions. Zero
+            // still starts the scan. Each reply fits exactly one whole entry.
+            let offset = HEADER + 4;
+            let cookie = u64::from_le_bytes(frame[offset..offset + 8].try_into().unwrap());
+            let mut ordinal = cookie.wrapping_neg();
+            if let Some(requests) = LOOP_REQUESTS.get() {
+                assert!(requests < 8, "directory scan failed to detect a cookie cycle");
+                LOOP_REQUESTS.set(Some(requests + 1));
+                // Repeat the first two pages, so the child is never reached.
+                ordinal %= 2;
+            }
+            frame[offset..offset + 8].copy_from_slice(&ordinal.to_le_bytes());
+            frame[offset + 8..size].copy_from_slice(&32u32.to_le_bytes());
+            let count = exchange(frame, size)?;
+            if frame[4] == TREADDIR + 1 && count > HEADER + 4 {
+                let position = HEADER + 4 + Qid::SIZE;
+                let next = u64::from_le_bytes(frame[position..position + 8].try_into().unwrap());
+                frame[position..position + 8].copy_from_slice(&next.wrapping_neg().to_le_bytes());
+            }
+            Ok(count)
+        }
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::new(&mut frame, descending).with_tmpfs();
+        let dir = mount.create_at(TmpNode::ROOT, b"child", FileAccess::root(0o755), true, &|| 0).unwrap();
+        let mut path = [0; PATH_MAX];
+        assert_eq!(mount.directory_path(dir, b"tmp", &mut path).unwrap(), b"tmp/child");
+        mount.tmp.as_mut().unwrap().forget_namespace();
+        LOOP_REQUESTS.set(Some(0));
+        assert_eq!(mount.directory_path(dir, b"tmp", &mut path), Err(EPROTO));
     }
 
     #[test]
