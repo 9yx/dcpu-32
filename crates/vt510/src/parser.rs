@@ -170,24 +170,25 @@ impl Parser {
             return (byte == 0x1a).then_some(Event::Control(byte));
         }
         if self.state == State::String {
-            if byte == 0x9c
-                || (self.string_esc && byte == b'\\')
-                || (byte == 7 && self.string_kind == 0x9d)
-            {
-                return self.end_string();
-            }
             if self.string_esc {
-                self.ignored = true;
-            }
-            self.string_esc = byte == 0x1b;
-            if !self.string_esc && self.string_kind == 0x90 && !self.ignored {
-                if let Some(restore) = &mut self.restore {
-                    self.ignored = !restore.push(byte, width);
-                } else {
-                    self.push_string_byte(byte);
+                if byte == b'\\' {
+                    return self.end_string();
                 }
+                // ESC starts a new escape sequence unless it forms ST.
+                self.start(State::Escape);
+            } else if byte == 0x9c || (byte == 7 && self.string_kind == 0x9d) {
+                return self.end_string();
+            } else if !(0x80..=0x9f).contains(&byte) {
+                self.string_esc = byte == 0x1b;
+                if !self.string_esc && self.string_kind == 0x90 && !self.ignored {
+                    if let Some(restore) = &mut self.restore {
+                        self.ignored = !restore.push(byte, width);
+                    } else {
+                        self.push_string_byte(byte);
+                    }
+                }
+                return None;
             }
-            return None;
         }
         if byte == 0x1b {
             self.start(State::Escape);

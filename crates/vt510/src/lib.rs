@@ -968,6 +968,23 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_control_strings_resume_at_the_new_command() {
+        for introducer in [b"\x1b[".as_slice(), b"\x9b"] {
+            let mut t = Terminal::default();
+            t.feed(b"A\x1bP$qm");
+            let mut reply = Vec::new();
+            for &byte in introducer.iter().chain(b"6nB") {
+                reply.extend(t.feed(&[byte]));
+            }
+            assert_eq!(reply, b"\x1b[1;2R");
+            assert_eq!(text(&t, 0, 2), "AB");
+        }
+        let mut t = Terminal::default();
+        t.feed(b"\x9dignored\x901v4142\x1b");
+        assert_eq!(t.feed(b"\\\x05"), b"AB");
+    }
+
+    #[test]
     fn designations_shifts_and_saved_mapping() {
         let mut t = Terminal::default();
         t.feed(b"\x1b)0\x0elqk\x0fB\x1b*A\x1bN#\x1b7\x1b(B\x1b)B\x1b8\x0em\x0f\x1b.A\xe9\x1b.L\xd0\x1b.B\xa1");
