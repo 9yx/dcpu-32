@@ -1,0 +1,157 @@
+//! Byte-oriented calendar formatting for the POSIX locale.
+
+use crate::format::{Field, Output};
+use crate::{EINVAL, ERANGE};
+use super::{civil_from_days, days_from_civil};
+
+#[derive(Clone, Copy)]
+pub enum CalendarField { Year, Month, Day, Hour, Minute, Second, Weekday, YearDay }
+
+/// Read only the fields used by the current conversion.
+pub trait CalendarFields {
+    /// Year is absolute, month is one-based, weekday and year day are zero-based.
+    fn get(&self, field: CalendarField) -> i64;
+    fn epoch(&self) -> Result<i64, u32>;
+    fn offset(&self) -> Option<i64>;
+    fn zone(&self) -> &[u8];
+}
+
+const WEEKDAYS: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
+const MONTHS: [&[u8]; 12] = [
+    b"January", b"February", b"March", b"April", b"May", b"June", b"July", b"August",
+    b"September", b"October", b"November", b"December",
+];
+
+pub fn format(
+    out: &mut impl Output<Error = u32>,
+    mut pattern: &[u8],
+    time: &impl CalendarFields,
+) -> Result<(), u32> {
+    use CalendarField::*;
+    while let Some(percent) = pattern.iter().position(|&byte| byte == b'%') {
+        out.bytes(&pattern[..percent])?;
+        let (&first, mut tail) = pattern[percent + 1..].split_first().ok_or(EINVAL)?;
+        let mut conversion = first;
+        let mut width = None;
+        let mut expanded = false;
+        if matches!(conversion, b'+' | b'0') {
+            expanded = conversion == b'+';
+            let digits = tail.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            if digits == 0 {
+                return Err(EINVAL);
+            }
+            width = Some(tail[..digits].iter().try_fold(0_usize, |n, &digit| {
+                n.checked_mul(10).and_then(|n| n.checked_add(usize::from(digit - b'0'))).ok_or(ERANGE)
+            })?);
+            let (&specifier, rest) = tail[digits..].split_first().ok_or(EINVAL)?;
+            conversion = specifier;
+            tail = rest;
+            if !matches!(conversion, b'C' | b'F' | b'G' | b'Y') {
+                return Err(EINVAL);
+            }
+        } else if matches!(conversion, b'E' | b'O') {
+            // The POSIX locale uses the unmodified representations.
+            let (&specifier, rest) = tail.split_first().ok_or(EINVAL)?;
+            conversion = specifier;
+            tail = rest;
+        }
+
+        let get = |field| time.get(field);
+        match conversion {
+            b'a' | b'A' => {
+                let name = WEEKDAYS.get(get(Weekday) as usize).ok_or(EINVAL)?;
+                out.bytes(if conversion == b'a' { &name[..3] } else { name })?;
+            }
+            b'b' | b'B' | b'h' => {
+                let month = get(Month).checked_sub(1).ok_or(EINVAL)?;
+                let name = MONTHS.get(month as usize).ok_or(EINVAL)?;
+                out.bytes(if conversion == b'B' { name } else { &name[..3] })?;
+            }
+            b'c' => format(out, b"%a %b %e %H:%M:%S %Y", time)?,
+            b'C' => year(out, get(Year) / 100, 2, width, expanded)?,
+            b'd' => number(out, get(Day), 2)?,
+            b'D' | b'x' => format(out, b"%m/%d/%y", time)?,
+            b'e' => Field { width: 2, ..Field::default() }.integer(
+                b'd', get(Day).unsigned_abs(), get(Day) < 0, out,
+            )?,
+            b'F' => {
+                year(out, get(Year), 4, width.map(|n| n.saturating_sub(6)), expanded)?;
+                format(out, b"-%m-%d", time)?;
+            }
+            b'g' => number(out, iso_week(time)?.0.rem_euclid(100), 2)?,
+            b'G' => year(out, iso_week(time)?.0, 4, width, expanded)?,
+            b'H' => number(out, get(Hour), 2)?,
+            b'I' => number(out, (get(Hour).rem_euclid(12) + 11) % 12 + 1, 2)?,
+            b'j' => number(out, get(YearDay).checked_add(1).ok_or(EINVAL)?, 3)?,
+            b'm' => number(out, get(Month), 2)?,
+            b'M' => number(out, get(Minute), 2)?,
+            b'n' => out.bytes(b"\n")?,
+            b'p' => out.bytes(if get(Hour) < 12 { b"AM" } else { b"PM" })?,
+            b'r' => format(out, b"%I:%M:%S %p", time)?,
+            b'R' => format(out, b"%H:%M", time)?,
+            b's' => number(out, time.epoch()?, 0)?,
+            b'S' => number(out, get(Second), 2)?,
+            b't' => out.bytes(b"\t")?,
+            b'T' | b'X' => format(out, b"%H:%M:%S", time)?,
+            b'u' => number(out, iso_weekday(get(Weekday)), 0)?,
+            b'U' => number(out, week_offset(get(YearDay), get(Weekday), 7)?, 2)?,
+            b'V' => number(out, iso_week(time)?.1, 2)?,
+            b'w' => number(out, get(Weekday), 0)?,
+            b'W' => number(out, week_offset(get(YearDay), iso_weekday(get(Weekday)), 8)?, 2)?,
+            b'y' => number(out, get(Year).rem_euclid(100), 2)?,
+            b'Y' => year(out, get(Year), 4, width, expanded)?,
+            b'z' => {
+                if let Some(offset) = time.offset() {
+                    let minutes = (offset.unsigned_abs() / 60) as i64;
+                    out.bytes(if offset < 0 { b"-" } else { b"+" })?;
+                    number(out, minutes / 60, 2)?;
+                    number(out, minutes % 60, 2)?;
+                }
+            }
+            b'Z' => out.bytes(time.zone())?,
+            b'%' => out.bytes(b"%")?,
+            _ => return Err(EINVAL),
+        }
+        pattern = tail;
+    }
+    out.bytes(pattern)
+}
+
+fn week_offset(day: i64, weekday: i64, anchor: i64) -> Result<i64, u32> {
+    day.checked_add(anchor).and_then(|n| n.checked_sub(weekday))
+        .map(|n| n / 7).ok_or(EINVAL)
+}
+
+fn iso_weekday(day: i64) -> i64 { if day == 0 { 7 } else { day } }
+
+fn iso_week(time: &impl CalendarFields) -> Result<(i64, i64), u32> {
+    let year = time.get(CalendarField::Year);
+    let day = time.get(CalendarField::YearDay);
+    let weekday = time.get(CalendarField::Weekday);
+    if !(-300_000_000_000..=300_000_000_000).contains(&year)
+        || !(0..=365).contains(&day) || !(0..=6).contains(&weekday) {
+        return Err(EINVAL);
+    }
+    let thursday = days_from_civil(year, 1, 1) + day + 4 - iso_weekday(weekday);
+    let week_year = civil_from_days(thursday).0;
+    Ok((week_year, (thursday - days_from_civil(week_year, 1, 1)) / 7 + 1))
+}
+
+fn number(out: &mut impl Output<Error = u32>, value: i64, width: usize) -> Result<(), u32> {
+    Field { width, zero: true, ..Field::default() }
+        .integer(b'd', value.unsigned_abs(), value < 0, out)
+}
+
+fn year(
+    out: &mut impl Output<Error = u32>,
+    value: i64,
+    default: usize,
+    width: Option<usize>,
+    expanded: bool,
+) -> Result<(), u32> {
+    let width = width.unwrap_or(default);
+    let magnitude = value.unsigned_abs();
+    let digits = magnitude.checked_ilog10().unwrap_or(0) as usize + 1;
+    Field { width, zero: true, plus: expanded && width.max(digits) > default, ..Field::default() }
+        .integer(b'd', magnitude, value < 0, out)
+}

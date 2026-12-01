@@ -79,7 +79,6 @@ pub fn parse_clock_setting(input: &[u8], timezone: &[u8], now: i64) -> Option<Ti
 
 pub struct LocalTime<'a> {
     pub(crate) epoch: i64,
-    pub(crate) days: i64,
     pub(crate) year: i64,
     pub(crate) month: usize,
     pub(crate) day: i64,
@@ -99,20 +98,10 @@ impl<'a> LocalTime<'a> {
         }
         let zone = TimeZone::parse(timezone)?;
         let (west, name, _) = zone.at(epoch);
-        let CivilTime { days, year, month, day, hour, minute, second, weekday, year_day } =
+        let CivilTime { year, month, day, hour, minute, second, weekday, year_day, .. } =
             CivilTime::from_epoch(epoch - west);
-        Some(Self { epoch, days, year, month, day, hour, minute, second, weekday, year_day,
+        Some(Self { epoch, year, month, day, hour, minute, second, weekday, year_day,
             offset: -west, zone: name })
-    }
-
-    pub(crate) fn iso_weekday(&self) -> i64 {
-        if self.weekday == 0 { 7 } else { self.weekday as i64 }
-    }
-
-    pub(crate) fn iso_week(&self) -> (i64, i64) {
-        let thursday = self.days + 4 - self.iso_weekday();
-        let year = year_at(thursday);
-        (year, (thursday - days_from_civil(year, 1, 1)) / 7 + 1)
     }
 }
 

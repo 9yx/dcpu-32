@@ -1,5 +1,6 @@
 //! Proleptic Gregorian calendar arithmetic shared by libc and guest utilities.
 
+pub mod format;
 mod zone;
 pub use zone::TimeZone;
 

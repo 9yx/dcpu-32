@@ -5,7 +5,8 @@ use core::mem::MaybeUninit;
 use core::ptr;
 
 use crate::calendar::{normalize_wall_time, CivilTime, TimeZone, TZNAME_MAX};
-use crate::EOVERFLOW;
+use crate::calendar::format::{self, CalendarField, CalendarFields};
+use crate::{EOVERFLOW, ERANGE};
 
 #[repr(C)]
 pub struct Tm {
@@ -118,7 +119,19 @@ pub unsafe extern "C" fn mktime(input: *mut Tm) -> i64 {
     if input.is_null() {
         return super::failure(super::EFAULT) as i64;
     }
-    // C callers need only initialize the input members, so read them individually.
+    let zone = unsafe { caller_zone() };
+    unsafe { publish_zone(&zone) };
+    let Some(utc) = (unsafe { resolve_tm(input, &zone) }) else {
+        return super::failure(EOVERFLOW as c_int) as i64;
+    };
+    if unsafe { store_local_tm(utc, &zone, input) }.is_null() {
+        return -1;
+    }
+    utc
+}
+
+unsafe fn resolve_tm(input: *const Tm, zone: &TimeZone<'_>) -> Option<i64> {
+    // C callers need only initialize the members used by the conversion.
     let (local, dst) = unsafe {
         let local = normalize_wall_time(
             ptr::addr_of!((*input).tm_year).read(),
@@ -131,15 +144,95 @@ pub unsafe extern "C" fn mktime(input: *mut Tm) -> i64 {
         let isdst = ptr::addr_of!((*input).tm_isdst).read();
         (local, (isdst >= 0).then_some(isdst > 0))
     };
+    zone.resolve_wall_time(local, dst)
+}
+
+struct CalendarInput<'a> {
+    tm: *const Tm,
+    zone: &'a TimeZone<'a>,
+}
+
+impl CalendarFields for CalendarInput<'_> {
+    fn get(&self, field: CalendarField) -> i64 {
+        let tm = self.tm;
+        unsafe {
+            match field {
+                CalendarField::Year => i64::from(ptr::addr_of!((*tm).tm_year).read()) + 1900,
+                CalendarField::Month => i64::from(ptr::addr_of!((*tm).tm_mon).read()) + 1,
+                CalendarField::Day => i64::from(ptr::addr_of!((*tm).tm_mday).read()),
+                CalendarField::Hour => i64::from(ptr::addr_of!((*tm).tm_hour).read()),
+                CalendarField::Minute => i64::from(ptr::addr_of!((*tm).tm_min).read()),
+                CalendarField::Second => i64::from(ptr::addr_of!((*tm).tm_sec).read()),
+                CalendarField::Weekday => i64::from(ptr::addr_of!((*tm).tm_wday).read()),
+                CalendarField::YearDay => i64::from(ptr::addr_of!((*tm).tm_yday).read()),
+            }
+        }
+    }
+
+    fn epoch(&self) -> Result<i64, u32> {
+        unsafe { resolve_tm(self.tm, self.zone) }.ok_or(EOVERFLOW)
+    }
+
+    fn offset(&self) -> Option<i64> {
+        unsafe {
+            (ptr::addr_of!((*self.tm).tm_isdst).read() >= 0)
+                .then(|| i64::from(ptr::addr_of!((*self.tm).tm_gmtoff).read()))
+        }
+    }
+
+    fn zone(&self) -> &[u8] {
+        unsafe {
+            if ptr::addr_of!((*self.tm).tm_isdst).read() < 0 {
+                return b"";
+            }
+            let name = ptr::addr_of!((*self.tm).tm_zone).read();
+            if name.is_null() { b"" } else { core::ffi::CStr::from_ptr(name).to_bytes() }
+        }
+    }
+}
+
+/// # Safety
+/// Pattern must point to a readable C string and time to an aligned Tm
+/// initialized for its conversions. Output must be writable for capacity
+/// bytes and must not overlap the input objects.
+#[no_mangle]
+pub unsafe extern "C" fn strftime(
+    output: *mut c_char,
+    capacity: usize,
+    pattern: *const c_char,
+    time: *const Tm,
+) -> usize {
+    if pattern.is_null() || time.is_null() || (capacity != 0 && output.is_null()) {
+        super::failure(super::EFAULT);
+        return 0;
+    }
     let zone = unsafe { caller_zone() };
     unsafe { publish_zone(&zone) };
-    let Some(utc) = zone.resolve_wall_time(local, dst) else {
-        return super::failure(EOVERFLOW as c_int) as i64;
-    };
-    if unsafe { store_local_tm(utc, &zone, input) }.is_null() {
-        return -1;
+    if capacity == 0 {
+        super::failure(ERANGE as c_int);
+        return 0;
     }
-    utc
+
+    let pattern = unsafe { core::ffi::CStr::from_ptr(pattern) }.to_bytes();
+    let mut used = 0;
+    let mut write = |bytes: &[u8]| {
+        if bytes.len() > capacity - 1 - used {
+            return Err(ERANGE);
+        }
+        unsafe { output.cast::<u8>().add(used).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+        used += bytes.len();
+        Ok(())
+    };
+    match format::format(&mut write, pattern, &CalendarInput { tm: time, zone: &zone }) {
+        Ok(()) => {
+            unsafe { output.add(used).write(0) };
+            used
+        }
+        Err(error) => {
+            super::failure(error as c_int);
+            0
+        }
+    }
 }
 
 unsafe fn store_local_tm(utc: i64, zone: &TimeZone<'_>, result: *mut Tm) -> *mut Tm {

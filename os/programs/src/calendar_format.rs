@@ -1,99 +1,33 @@
-//! POSIX-locale strftime conversions used by date.
+//! Calendar formatting for guest utilities.
 use core::fmt::{self, Write};
+use dcpu32_user::{calendar::format::{self as calendar, CalendarField, CalendarFields}, EIO};
 
 use crate::calendar::LocalTime;
 
-const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const MONTHS: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August",
-    "September", "October", "November", "December",
-];
-
-pub fn format(out: &mut impl Write, mut pattern: &str, time: &LocalTime<'_>) -> fmt::Result {
-    while let Some(percent) = pattern.find('%') {
-        out.write_str(&pattern[..percent])?;
-        let (&first, mut tail) = pattern.as_bytes()[percent + 1..].split_first().ok_or(fmt::Error)?;
-        let mut conversion = first;
-        let mut width = None;
-        let mut expanded = false;
-        if matches!(conversion, b'+' | b'0') {
-            expanded = conversion == b'+';
-            let digits = tail.iter().take_while(|byte| byte.is_ascii_digit()).count();
-            width = Some(core::str::from_utf8(&tail[..digits])
-                .map_err(|_| fmt::Error)?.parse::<usize>().map_err(|_| fmt::Error)?);
-            let (&specifier, rest) = tail[digits..].split_first().ok_or(fmt::Error)?;
-            conversion = specifier;
-            tail = rest;
-            if !matches!(conversion, b'C' | b'F' | b'G' | b'Y') {
-                return Err(fmt::Error);
-            }
-        } else if matches!(conversion, b'E' | b'O') {
-            // The POSIX locale has no alternative representations.
-            let (&specifier, rest) = tail.split_first().ok_or(fmt::Error)?;
-            conversion = specifier;
-            tail = rest;
-        }
-
-        match conversion {
-            b'a' => out.write_str(&WEEKDAYS[time.weekday][..3])?,
-            b'A' => out.write_str(WEEKDAYS[time.weekday])?,
-            b'b' | b'h' => out.write_str(&MONTHS[time.month - 1][..3])?,
-            b'B' => out.write_str(MONTHS[time.month - 1])?,
-            b'c' => format(out, "%a %b %e %H:%M:%S %Y", time)?,
-            b'C' => year(out, time.year / 100, 2, width, expanded)?,
-            b'd' => write!(out, "{:02}", time.day)?,
-            b'D' | b'x' => format(out, "%m/%d/%y", time)?,
-            b'e' => write!(out, "{:2}", time.day)?,
-            b'F' => {
-                year(out, time.year, 4, width.map(|n| n.saturating_sub(6)), expanded)?;
-                format(out, "-%m-%d", time)?;
-            }
-            b'g' => write!(out, "{:02}", time.iso_week().0.rem_euclid(100))?,
-            b'G' => year(out, time.iso_week().0, 4, width, expanded)?,
-            b'H' => write!(out, "{:02}", time.hour)?,
-            b'I' => write!(out, "{:02}", (time.hour + 11) % 12 + 1)?,
-            b'j' => write!(out, "{:03}", time.year_day + 1)?,
-            b'm' => write!(out, "{:02}", time.month)?,
-            b'M' => write!(out, "{:02}", time.minute)?,
-            b'n' => out.write_char('\n')?,
-            b'p' => out.write_str(if time.hour < 12 { "AM" } else { "PM" })?,
-            b'r' => format(out, "%I:%M:%S %p", time)?,
-            b'R' => format(out, "%H:%M", time)?,
-            b's' => write!(out, "{}", time.epoch)?,
-            b'S' => write!(out, "{:02}", time.second)?,
-            b't' => out.write_char('\t')?,
-            b'T' | b'X' => format(out, "%H:%M:%S", time)?,
-            b'u' => write!(out, "{}", time.iso_weekday())?,
-            b'U' => write!(out, "{:02}", (time.year_day + 7 - time.weekday as i64) / 7)?,
-            b'V' => write!(out, "{:02}", time.iso_week().1)?,
-            b'w' => write!(out, "{}", time.weekday)?,
-            b'W' => write!(out, "{:02}", (time.year_day + 8 - time.iso_weekday()) / 7)?,
-            b'y' => write!(out, "{:02}", time.year.rem_euclid(100))?,
-            b'Y' => year(out, time.year, 4, width, expanded)?,
-            b'z' => {
-                let sign = if time.offset < 0 { '-' } else { '+' };
-                let minutes = time.offset.unsigned_abs() / 60;
-                write!(out, "{sign}{:02}{:02}", minutes / 60, minutes % 60)?;
-            }
-            b'Z' => out.write_str(time.zone)?,
-            b'%' => out.write_char('%')?,
-            _ => return Err(fmt::Error),
-        }
-        pattern = pattern.get(pattern.len() - tail.len()..).ok_or(fmt::Error)?;
-    }
-    out.write_str(pattern)
+pub fn format(out: &mut impl Write, pattern: &str, time: &LocalTime<'_>) -> fmt::Result {
+    calendar::format(&mut |bytes: &[u8]| {
+        let text = core::str::from_utf8(bytes).map_err(|_| EIO)?;
+        out.write_str(text).map_err(|_| EIO)
+    }, pattern.as_bytes(), time).map_err(|_| fmt::Error)
 }
 
-fn year(out: &mut impl Write, value: i64, default: usize, width: Option<usize>, expanded: bool) -> fmt::Result {
-    let width = width.unwrap_or(default);
-    let magnitude = value.unsigned_abs();
-    let digits = magnitude.checked_ilog10().unwrap_or(0) as usize + 1;
-    let signed = value < 0 || (expanded && width.max(digits) > default);
-    if signed {
-        out.write_char(if value < 0 { '-' } else { '+' })?;
+impl CalendarFields for LocalTime<'_> {
+    fn get(&self, field: CalendarField) -> i64 {
+        match field {
+            CalendarField::Year => self.year,
+            CalendarField::Month => self.month as i64,
+            CalendarField::Day => self.day,
+            CalendarField::Hour => self.hour,
+            CalendarField::Minute => self.minute,
+            CalendarField::Second => self.second,
+            CalendarField::Weekday => self.weekday as i64,
+            CalendarField::YearDay => self.year_day,
+        }
     }
-    let width = width.saturating_sub(usize::from(signed));
-    write!(out, "{magnitude:0width$}")
+
+    fn epoch(&self) -> Result<i64, u32> { Ok(self.epoch) }
+    fn offset(&self) -> Option<i64> { Some(self.offset) }
+    fn zone(&self) -> &[u8] { self.zone.as_bytes() }
 }
 
 #[cfg(test)]

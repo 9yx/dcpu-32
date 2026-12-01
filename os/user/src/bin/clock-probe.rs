@@ -634,11 +634,65 @@ fn check_mktime() {
     }
 }
 
+fn check_strftime() {
+    use core::{mem::MaybeUninit, ptr::addr_of_mut};
+    use dcpu32_user::ffi::{self, gmtime, localtime, setenv, strftime, unsetenv, Tm};
+    use dcpu32_user::{ENOENT, ERANGE};
+
+    let errno = ffi::__dcpu_errno_location();
+    unsafe {
+        assert_eq!(setenv(c"TZ".as_ptr(), c"UTC0".as_ptr(), 1), 0);
+        errno.write(ENOENT as i32);
+        let mut partial = MaybeUninit::<Tm>::uninit();
+        let partial = partial.as_mut_ptr();
+        addr_of_mut!((*partial).tm_year).write(70);
+        let mut output = [0xa5u8; 100];
+        let out = output.as_mut_ptr().cast();
+        let format = b"\xff%Y\0".as_ptr().cast();
+        assert_eq!(strftime(out, 6, format, partial), 5);
+        assert_eq!(&output[..7], b"\xff1970\0\xa5");
+        assert_eq!(strftime(out, 5, format, partial), 0);
+        assert_eq!(errno.read(), ERANGE as i32);
+        assert_eq!(output[6], 0xa5);
+        errno.write(ENOENT as i32);
+        assert_eq!(strftime(out, 1, c"".as_ptr(), partial), 0);
+        assert_eq!(output[0], 0);
+        assert_eq!(errno.read(), ENOENT as i32);
+        output[0] = 0xa5;
+        assert_eq!(strftime(out, 0, c"".as_ptr(), partial), 0);
+        assert_eq!(output[0], 0xa5);
+        assert_eq!(errno.read(), ERANGE as i32);
+
+        let tm = gmtime(&1_609_459_200);
+        let format = c"%F %G-W%V-%u %U %W %s %z %Z %+13F";
+        let expected = b"2021-01-01 2020-W53-5 00 00 1609459200 +0000 UTC +002021-01-01";
+        let length = strftime(out, output.len(), format.as_ptr(), tm);
+        assert_eq!(length, expected.len());
+        assert_eq!(&output[..length], expected);
+        assert_eq!(output[length], 0);
+
+        assert_eq!(setenv(c"TZ".as_ptr(), c"EST5EDT,M3.2.0,M11.1.0".as_ptr(), 1), 0);
+        let tm = localtime(&1_710_054_000);
+        let format = c"%c %r %Ob %z %Z %s";
+        let expected = b"Sun Mar 10 03:00:00 2024 03:00:00 AM Mar -0400 EDT 1710054000";
+        let length = strftime(out, output.len(), format.as_ptr(), tm);
+        assert_eq!(length, expected.len());
+        assert_eq!(&output[..length], expected);
+        assert_eq!(output[length], 0);
+
+        addr_of_mut!((*partial).tm_isdst).write(-1);
+        assert_eq!(strftime(out, output.len(), c"[%z%Z]".as_ptr(), partial), 2);
+        assert_eq!(&output[..3], b"[]\0");
+        assert_eq!(unsetenv(c"TZ".as_ptr()), 0);
+    }
+}
+
 fn run() -> i32 {
     check_utc_calendar();
     check_local_calendar();
     check_mktime();
     check_calendar_timestamp();
+    check_strftime();
     check_process_times();
     check_cpu_clocks();
     check_cpu_timers();

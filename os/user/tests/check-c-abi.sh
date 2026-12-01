@@ -63,6 +63,7 @@ _Static_assert(_Generic(&gmtime, struct tm *(*)(const time_t *): 1, default: 0) 
 _Static_assert(_Generic(&localtime, struct tm *(*)(const time_t *): 1, default: 0) &&
                _Generic(&localtime_r, struct tm *(*)(const time_t *, struct tm *): 1, default: 0) &&
                _Generic(&mktime, time_t (*)(struct tm *): 1, default: 0) &&
+               _Generic(&strftime, size_t (*)(char *, size_t, const char *, const struct tm *): 1, default: 0) &&
                _Generic(&tzset, void (*)(void): 1, default: 0) &&
                _Generic(&tzname, char *(*)[2]: 1, default: 0) &&
                _Generic(&timezone, long *: 1, default: 0) &&
