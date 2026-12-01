@@ -46,6 +46,7 @@ pub(super) enum Event {
     Control(u8),
     Escape(Command),
     Csi(Command),
+    AssignSupplemental(bool, u8),
     StatusRequest([u8; SHORT_STRING_LEN], usize),
     Answerback(Vec<u8>),
     RestoreTabs,
@@ -153,6 +154,11 @@ impl Parser {
                 Some((hi * 16 + lo) as u8)
             }).collect::<Option<Vec<_>>>()?;
             return Some(Event::Answerback(message));
+        }
+        match &self.string[..self.length] {
+            b"0!u%5" => return Some(Event::AssignSupplemental(false, 0)),
+            [b'1', b'!', b'u', code] => return Some(Event::AssignSupplemental(true, *code)),
+            _ => {}
         }
         let short = self.string.first_chunk::<SHORT_STRING_LEN>().unwrap();
         short[..self.length]

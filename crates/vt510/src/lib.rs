@@ -78,13 +78,17 @@ impl Charsets {
         sets
     }
 
-    fn map(&mut self, b: u8) -> Option<Glyph> {
+    fn map(&mut self, b: u8, preferred: Set) -> Option<Glyph> {
         let index = self
             .single
             .unwrap_or(if b < 128 { self.gl } else { self.gr });
-        let set = self.g[index];
+        let designation = self.g[index];
+        let set = match designation {
+            Set::Preferred(_) => preferred,
+            set => set,
+        };
         let c = b & 127;
-        if c == 0x7f && !set.has_96_positions() {
+        if c == 0x7f && !(designation.has_96_positions() && set.has_96_positions()) {
             return None;
         }
         self.single = None;
@@ -133,6 +137,7 @@ pub struct Terminal {
     parser: Parser,
     charsets: Charsets,
     saved_charsets: Charsets,
+    preferred: Set,
     last_glyph: Option<Glyph>,
     conformance: u16,
     vt52: Option<Vt52>,
@@ -160,6 +165,7 @@ impl Default for Terminal {
             parser: Parser::default(),
             charsets: Charsets::default(),
             saved_charsets: Charsets::unsaved_cursor(),
+            preferred: Set::DecSupplemental,
             last_glyph: None,
             conformance: 64,
             vt52: None,
@@ -198,7 +204,7 @@ impl Terminal {
         }
         let mut sets = self.charsets;
         sets.single = None;
-        (0xa0..=0xff).find(|&code| sets.map(code).is_some_and(|glyph| glyph.ch == ch))
+        (0xa0..=0xff).find(|&code| sets.map(code, self.preferred).is_some_and(|glyph| glyph.ch == ch))
     }
 
     /// Feed an arbitrary UART fragment. Replies have the selected 7- or
@@ -212,7 +218,7 @@ impl Terminal {
             }
             match self.parser.push(byte, self.screen.cols()) {
                 Some(Event::Graphic(b)) => {
-                    if let Some(glyph) = self.charsets.map(b) {
+                    if let Some(glyph) = self.charsets.map(b, self.preferred) {
                         self.editor().put_glyph(glyph);
                         self.last_glyph = Some(glyph);
                     }
@@ -222,6 +228,13 @@ impl Terminal {
                 Some(Event::Control(b)) => self.control(b),
                 Some(Event::Escape(command)) => self.escape(command, &mut out),
                 Some(Event::Csi(command)) => self.csi(command, &mut out),
+                Some(Event::AssignSupplemental(wide, code)) if self.conformance == 64 => {
+                    let set = if wide { Set::designate(true, &[code]) } else { Some(Set::DecSupplemental) };
+                    if let Some(set @ (Set::Latin1 | Set::Supplemental(..) | Set::DecSupplemental)) = set {
+                        self.preferred = set;
+                    }
+                }
+                Some(Event::AssignSupplemental(..)) => {}
                 Some(Event::StatusRequest(bytes, n)) => self.status_string(&bytes[2..n], &mut out),
                 Some(Event::RestoreTabs) => {
                     let stops = self.parser.take_tab_stops();
@@ -332,6 +345,7 @@ impl Terminal {
         self.status.editor.soft_reset();
         self.status.selected = false;
         self.charsets = Charsets::default();
+        self.preferred = Set::DecSupplemental;
         self.saved_charsets = Charsets::unsaved_cursor();
         self.status.saved_charsets = self.saved_charsets;
         self.application_cursor = false;
@@ -521,7 +535,7 @@ impl Terminal {
             (0, [b'$', 0], b'x') if self.conformance == 64 && matches!(p, 32..=126 | 160..=255) => {
                 let mut sets = self.charsets;
                 sets.single = None;
-                if let Some(glyph) = sets.map(p as u8) {
+                if let Some(glyph) = sets.map(p as u8, self.preferred) {
                     s.fill_rect_glyph(rect(&c, 1), glyph);
                 }
             }
@@ -547,6 +561,13 @@ impl Terminal {
                 let status = self.mode(c.private, p);
                 let marker = if c.private == b'?' { "?" } else { "" };
                 self.reply(&format!("{marker}{p};{status}$y"), out);
+            }
+            (0, [b'&', 0], b'u') if self.conformance == 64 && c.params() == [0] => {
+                match self.preferred {
+                    Set::Latin1 => self.string_reply("1!uA", out),
+                    Set::Supplemental(code, _) => self.string_reply(&format!("1!u{}", char::from(code)), out),
+                    _ => self.string_reply("0!u%5", out),
+                }
             }
             (0, [b'$', 0], b'w') if self.conformance == 64 && c.params() == [2] => {
                 self.tab_stop_report(out)
@@ -775,7 +796,7 @@ mod tests {
         t.feed(b"\x1b/A\x1bO\x7fq");
         assert_eq!(text(&t, 0, 4), "─qÿq");
         // UPSS designated as a 94-character set also ignores DEL.
-        t.feed(b"\x1b*<\x1bN\x7fAA");
+        t.feed(b"\x1bP1!uA\x1b\\\x1b*<\x1bN\x7fAA");
         assert_eq!(text(&t, 0, 6), "─qÿqÁA");
     }
 
@@ -1070,6 +1091,18 @@ mod tests {
         t.feed(b"\x1b[?69h\x1b[3;10s\x1b[2;10r\x1b[?6h\x1b[2;3HZ");
         assert_eq!(t.screen.cell(2, 4).unwrap().ch, 'Z');
         assert_eq!(t.feed(b"\x1bP$qs\x1b\\"), b"\x1bP0$r3;10s\x1b\\");
+    }
+
+    #[test]
+    fn preferred_supplemental_set_round_trips_and_drives_input_and_output() {
+        let mut t = Terminal::default();
+        assert_eq!(t.feed(b"\x1b[&u"), b"\x1bP0!u%5\x1b\\");
+        t.feed(b"\x1b*<\xd7\x1bP1!u");
+        assert_eq!(t.feed(b"L\x1b\\\xcf\x1b[&u"), b"\x1bP1!uL\x1b\\");
+        assert_eq!(text(&t, 0, 2), "ŒЯ");
+        assert_eq!(t.encode_key(Key::Character('Я')), [0xcf]);
+        assert_eq!(t.feed(b"\x901!u<\x9c\x1b G\x9b&u"), b"\x901!uL\x9c");
+        assert_eq!(t.feed(b"\x1b[!p\x9b&u"), b"\x900!u%5\x9c");
     }
 
     #[test]

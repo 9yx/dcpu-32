@@ -54,7 +54,7 @@ impl Terminal {
                     if vt52.graphics {
                         sets.g[0] = Set::Graphics;
                     }
-                    if let Some(glyph) = sets.map(byte) {
+                    if let Some(glyph) = sets.map(byte, self.preferred) {
                         self.screen.put_glyph(glyph);
                     }
                 }
