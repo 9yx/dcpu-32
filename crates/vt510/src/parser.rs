@@ -13,6 +13,7 @@ pub(super) struct Command {
     pub final_byte: u8,
     values: [u16; 16],
     len: usize,
+    pub has_parameters: bool,
 }
 impl Command {
     fn new() -> Self {
@@ -22,6 +23,7 @@ impl Command {
             final_byte: 0,
             values: [0; 16],
             len: 1,
+            has_parameters: false,
         }
     }
     pub fn params(&self) -> &[u16] {
@@ -89,7 +91,6 @@ impl TabRestore {
 pub(super) struct Parser {
     state: State,
     command: Command,
-    nums: bool,
     ignored: bool,
     string_kind: u8,
     string_esc: bool,
@@ -103,7 +104,6 @@ impl Default for Parser {
         Self {
             state: State::Ground,
             command: Command::new(),
-            nums: false,
             ignored: false,
             string_kind: 0,
             string_esc: false,
@@ -118,7 +118,6 @@ impl Parser {
     fn start(&mut self, state: State) {
         self.state = state;
         self.command = Command::new();
-        self.nums = false;
         self.ignored = false;
         self.string_esc = false;
         self.length = 0;
@@ -254,7 +253,7 @@ impl Parser {
         }
         match byte {
             b'0'..=b'9' => {
-                self.nums = true;
+                self.command.has_parameters = true;
                 let value = &mut self.command.values[self.command.len - 1];
                 if let Some(n) = value
                     .checked_mul(10)
@@ -267,9 +266,9 @@ impl Parser {
             }
             b';' if self.command.len < 16 => {
                 self.command.len += 1;
-                self.nums = true;
+                self.command.has_parameters = true;
             }
-            b'<'..=b'?' if !self.nums && self.command.private == 0 => self.command.private = byte,
+            b'<'..=b'?' if !self.command.has_parameters && self.command.private == 0 => self.command.private = byte,
             _ => self.ignored = true,
         }
         None

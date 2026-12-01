@@ -552,6 +552,12 @@ impl Terminal {
                 };
             }
             (0, [b'!', 0], b'p') => self.soft_reset(),
+            (0, [b'+', 0], b'p') if c.params().len() == 1 && p <= 16383 => {
+                self.hard_reset();
+                if c.has_parameters {
+                    self.reply(&format!("{p}*q"), out);
+                }
+            }
             (0, [b' ', 0], b'~') if c.params().len() == 1 => {
                 let mode = match p {
                     0 | 1 => Emulation::Level4,
@@ -1086,6 +1092,23 @@ mod tests {
             assert_eq!(t.screen.cursor(), whole.screen.cursor());
             assert_eq!(bytes, reply);
         }
+    }
+
+    #[test]
+    fn host_requested_reset_validates_and_echoes_an_optional_number() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[2 P\x1b[2hSECRET");
+        assert!(t.feed(b"\x1b[16384+p\x1b[1;2+p").is_empty());
+        assert_eq!(text(&t, 0, 6), "SECRET");
+        assert!(t.encode_key(Key::Up).is_empty());
+        assert_eq!(t.feed(b"\x1b[0+p"), b"\x1b[0*q");
+        assert_eq!(t.screen.active_page(), 1);
+        assert_eq!(t.screen.cursor(), (0, 0));
+        t.feed(b"\x1b[2 P");
+        assert_eq!(text(&t, 0, 6), "      ");
+        assert_eq!(t.encode_key(Key::Up), b"\x1b[A");
+        assert!(t.feed(b"\x1b[+p").is_empty());
+        assert_eq!(t.feed(b"\x1b[61\"p\x1b[16383+p"), b"\x1b[16383*q");
     }
 
     #[test]
