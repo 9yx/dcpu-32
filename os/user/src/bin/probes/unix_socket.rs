@@ -9,13 +9,15 @@ use dcpu32_user::{
     poll::{poll, PollFd, POLLERR, POLLIN, POLLOUT},
     signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1},
     socket::{
-        accept, bind, connect, getpeername, getsockname, getsockopt, listen, recv, send, socket, UnixAddress,
-        AF_UNIX, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR,
+        accept, accept4, bind, connect, getpeername, getsockname, getsockopt, listen, recv, send,
+        socket, UnixAddress, AF_UNIX, SOCK_CLOEXEC, SOCK_CLOFORK, SOCK_NONBLOCK, SOCK_STREAM,
+        SOL_SOCKET, SO_ERROR,
     },
     stat::{S_IFMT, S_IFSOCK},
     time::{monotonic_micros, nanosleep, Timespec},
-    EACCES, EADDRINUSE, EAGAIN, EALREADY, ECONNREFUSED, EINPROGRESS, EINTR, EISCONN,
-    ENOENT, ENOTCONN, ENOPROTOOPT, ENXIO, ETIMEDOUT, F_GETFL, O_RDWR,
+    EACCES, EADDRINUSE, EAGAIN, EALREADY, EBADF, ECONNREFUSED, EINPROGRESS, EINTR, EINVAL,
+    EISCONN, ENOENT, ENOTCONN, ENOPROTOOPT, ENXIO, ETIMEDOUT, FD_CLOEXEC, FD_CLOFORK,
+    F_GETFD, F_GETFL, O_NONBLOCK, O_RDWR,
 };
 
 fn stream(flags: i32) -> i32 {
@@ -57,6 +59,7 @@ pub fn run() {
     assert_eq!(connect(replacement, &original), Err(ECONNREFUSED));
     listen(listener, 1).unwrap();
     assert_eq!(accept(duplicate).err(), Some(EAGAIN));
+    assert_eq!(accept4(duplicate, SOCK_CLOFORK).err(), Some(EAGAIN));
 
     let child = fork().unwrap();
     if child == 0 {
@@ -84,18 +87,31 @@ pub fn run() {
     assert_eq!(connect(alias, &renamed), Err(EALREADY));
     let mut writer = [PollFd::new(alias, POLLOUT)];
     assert_eq!(poll(&mut writer, 0), Ok(0));
+    assert_eq!(accept4(duplicate, SOCK_STREAM).err(), Some(EINVAL));
     let (accepted, peer) = accept(duplicate).unwrap();
     assert_eq!(poll(&mut writer, 1000), Ok(1));
     assert_eq!(writer[0].revents, POLLOUT);
     assert_eq!(getsockopt(excess, SOL_SOCKET, SO_ERROR), Ok(0));
     assert_eq!(connect(alias, &renamed), Err(EISCONN));
-    let (second, _) = accept(duplicate).unwrap();
+    let flags = SOCK_NONBLOCK | SOCK_CLOEXEC | SOCK_CLOFORK;
+    let (second, _) = accept4(duplicate, flags).unwrap();
+    assert_eq!(fcntl(second, F_GETFL, 0), Ok((O_RDWR | O_NONBLOCK) as i32));
+    assert_eq!(fcntl(second, F_GETFD, 0), Ok((FD_CLOEXEC | FD_CLOFORK) as i32));
+    assert_eq!(read(second, &mut [0; 1]), Err(EAGAIN));
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(fcntl(second, F_GETFD, 0), Err(EBADF));
+        assert_eq!(fcntl(excess, F_GETFD, 0), Ok(0));
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
     close(second).unwrap();
     close(alias).unwrap();
     close(excess).unwrap();
     assert!(peer.path().is_none());
     assert!(getpeername(accepted).unwrap().path().is_none());
     assert_eq!(fcntl(accepted, F_GETFL, 0), Ok(O_RDWR as i32));
+    assert_eq!(fcntl(accepted, F_GETFD, 0), Ok(0));
     assert_eq!(getsockname(accepted).unwrap().path(), original.path());
 
     // A one-byte C sockaddr buffer receives the prefix and the full length.
@@ -134,8 +150,17 @@ pub fn run() {
         close(client).unwrap();
         exit(0);
     }
-    let accepted = unsafe { ffi::accept(replacement, core::ptr::null_mut(), core::ptr::null_mut()) };
+    let mut address = [0x5a_u8; 2];
+    let mut length = 1;
+    let accepted = unsafe { ffi::accept4(replacement, address.as_mut_ptr().cast(), &mut length, flags) };
     assert!(accepted >= 0);
+    assert_eq!(length, 2);
+    assert_eq!(address, [AF_UNIX as u8, 0x5a]);
+    assert_eq!(fcntl(accepted, F_GETFD, 0), Ok((FD_CLOEXEC | FD_CLOFORK) as i32));
+    assert_eq!(fcntl(accepted, F_GETFL, 0), Ok((O_RDWR | O_NONBLOCK) as i32));
+    let mut readiness = [PollFd::new(accepted, POLLIN)];
+    assert_eq!(poll(&mut readiness, 1000), Ok(1));
+    assert_ne!(readiness[0].revents & POLLIN, 0);
     assert_eq!(recv(accepted, &mut received, 0), Ok(4));
     assert_eq!(&received[..4], b"wake");
     assert_eq!(waitpid(child, 0), Ok((child, 0)));

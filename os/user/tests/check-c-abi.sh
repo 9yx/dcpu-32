@@ -409,6 +409,9 @@ int check_socketpair(void) {
            recv(pair[1], &output, 1, MSG_PEEK) == 1 && output == 'x' &&
            shutdown(pair[0], SHUT_WR) == 0 && close(pair[0]) == 0 && close(pair[1]) == 0;
 }
+int check_accept4(int listener, struct sockaddr *address, socklen_t *length) {
+    return accept4(listener, address, length, SOCK_NONBLOCK | SOCK_CLOEXEC | SOCK_CLOFORK);
+}
 int check_select(void) {
     fd_set writes;
     struct timeval delay = {0, 0};

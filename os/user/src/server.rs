@@ -8,7 +8,7 @@ use crate::{
     filesystem::{FileSystem, Node, RemoteObject},
     pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
     pipe::End,
-    socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOL_SOCKET, SO_ERROR},
+    socket::{stream_flags, UnixAddress, ADDRESS_BYTES, SOCKET_FLAGS, SOL_SOCKET, SO_ERROR},
     protocol::*,
     resource::{FileSizeLimit, Rlimit, RLIMIT_FSIZE, RLIMIT_NOFILE},
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
@@ -59,8 +59,15 @@ pub fn signal_for_reply(words: Message) -> Option<i32> {
 
 #[derive(Clone, Copy)]
 enum SocketWait {
-    Accept(u32, usize),
+    Accept(AcceptRequest),
     Connect(usize),
+}
+
+#[derive(Clone, Copy)]
+struct AcceptRequest {
+    fd: u32,
+    size: usize,
+    flags: u32,
 }
 
 struct ProcessFiles {
@@ -361,11 +368,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let copy_input = self.copy_input;
         let copy_output = self.copy_caller;
-        if request[0] == SOCKET_ACCEPT {
-            let args = (request[1], request[3] as usize);
+        if operation == SOCKET_ACCEPT {
+            let flags = (request[0] & !0xffff) >> SOCKET_ACCEPT_FLAGS_SHIFT;
+            if flags & !SOCKET_FLAGS != 0 {
+                return Some([EINVAL, 0, 0, 0]);
+            }
+            let args = AcceptRequest { fd: request[1], size: request[3] as usize, flags };
             let reply = Self::accept_socket(process, &mut self.files, args, copy_output);
             if reply.is_none() {
-                process.socket_wait = Some(SocketWait::Accept(args.0, args.1));
+                process.socket_wait = Some(SocketWait::Accept(args));
                 self.pending_io |= 1 << slot;
             }
             return reply;
@@ -565,11 +576,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     fn accept_socket(
-        process: &mut ProcessFiles, files: &mut OpenFiles, (fd, size): (u32, usize),
+        process: &mut ProcessFiles, files: &mut OpenFiles, args: AcceptRequest,
         copy: fn(u32, &[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
-        let result = process.descriptors.accept(fd, files, |address| {
-            let count = size.min(address.len());
+        let result = process.descriptors.accept(args.fd, args.flags, files, |address| {
+            let count = args.size.min(address.len());
             if count == 0 { Ok(()) } else { copy(process.pid, &address[..count]) }
         })?;
         match result {
@@ -599,8 +610,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let process = &mut self.processes[slot];
             let caller = process.pid;
             let reply = match process.socket_wait {
-                Some(SocketWait::Accept(fd, size)) => {
-                    Self::accept_socket(process, &mut self.files, (fd, size), copy_output)
+                Some(SocketWait::Accept(args)) => {
+                    Self::accept_socket(process, &mut self.files, args, copy_output)
                 }
                 Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
                     [result.err().unwrap_or(0), 0, 0, 0]

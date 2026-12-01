@@ -7,7 +7,8 @@ use crate::{
     client::restart_deferred,
     protocol::{
         READ_PIPE, SHUTDOWN, SOCKET, SOCKETPAIR, SOCKET_ACCEPT, SOCKET_BIND, SOCKET_CONNECT,
-        SOCKET_CONNECT_WAIT, SOCKET_GETOPT, SOCKET_LISTEN, SOCKET_NAME, SOCKET_PEER, SOCKET_RECV, SOCKET_SEND,
+        SOCKET_ACCEPT_FLAGS_SHIFT, SOCKET_CONNECT_WAIT, SOCKET_GETOPT, SOCKET_LISTEN, SOCKET_NAME,
+        SOCKET_PEER, SOCKET_RECV, SOCKET_SEND,
     },
     transport::{call, call_buffer, call_buffer_words, call_read_buffer, call_words},
     EIO, EOPNOTSUPP,
@@ -23,6 +24,7 @@ pub const SOCK_SEQPACKET: i32 = 5;
 pub const SOCK_NONBLOCK: i32 = O_NONBLOCK as i32;
 pub const SOCK_CLOEXEC: i32 = O_CLOEXEC as i32;
 pub const SOCK_CLOFORK: i32 = O_CLOFORK as i32;
+pub(crate) const SOCKET_FLAGS: u32 = O_CLOEXEC | O_CLOFORK | O_NONBLOCK;
 pub const SHUT_RD: i32 = 0;
 pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
@@ -96,11 +98,10 @@ pub(crate) fn stream_flags(domain: i32, kind: i32, protocol: i32) -> Result<u32,
     if protocol != 0 {
         return Err(EPROTONOSUPPORT);
     }
-    let flags = O_CLOEXEC | O_CLOFORK | O_NONBLOCK;
-    if kind as u32 & !flags != SOCK_STREAM as u32 {
+    if kind as u32 & !SOCKET_FLAGS != SOCK_STREAM as u32 {
         return Err(EPROTOTYPE);
     }
-    Ok(kind as u32 & flags)
+    Ok(kind as u32 & SOCKET_FLAGS)
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -152,9 +153,20 @@ pub fn getsockopt(fd: i32, level: i32, option: i32) -> Result<i32, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn accept(fd: i32) -> Result<(i32, UnixAddress), u32> {
+    accept4(fd, 0)
+}
+
+/// Accept a stream and set its socket flags before publishing the descriptor.
+#[cfg(target_arch = "dcpu32")]
+pub fn accept4(fd: i32, flags: i32) -> Result<(i32, UnixAddress), u32> {
+    let flags = flags as u32;
+    if flags & !SOCKET_FLAGS != 0 {
+        return Err(EINVAL);
+    }
+    let operation = SOCKET_ACCEPT | (flags << SOCKET_ACCEPT_FLAGS_SHIFT);
     let mut bytes = [0; ADDRESS_BYTES];
     let [_, accepted, count, _] = restart_deferred(|| unsafe {
-        call_buffer_words(SOCKET_ACCEPT, fd, bytes.as_mut_ptr(), bytes.len())
+        call_buffer_words(operation, fd, bytes.as_mut_ptr(), bytes.len())
     })?;
     match bytes.get(..count as usize).ok_or(EIO).and_then(UnixAddress::decode) {
         Ok(address) => Ok((accepted as i32, address)),

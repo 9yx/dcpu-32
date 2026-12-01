@@ -40,6 +40,7 @@ int bind(int socket, const struct sockaddr *address, socklen_t length);
 int connect(int socket, const struct sockaddr *address, socklen_t length);
 int listen(int socket, int backlog);
 int accept(int socket, struct sockaddr *address, socklen_t *length);
+int accept4(int socket, struct sockaddr *address, socklen_t *length, int flags);
 int getsockname(int socket, struct sockaddr *address, socklen_t *length);
 int getpeername(int socket, struct sockaddr *address, socklen_t *length);
 int getsockopt(int socket, int level, int option, void *value, socklen_t *length);

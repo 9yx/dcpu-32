@@ -479,10 +479,19 @@ unsafe fn output_address(
 /// With a non-null address, length points to its readable capacity and is writable.
 #[no_mangle]
 pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_uint) -> c_int {
+    unsafe { accept4(fd, address, length, 0) }
+}
+
+/// # Safety
+/// With a non-null address, length points to its readable capacity and is writable.
+#[no_mangle]
+pub unsafe extern "C" fn accept4(
+    fd: c_int, address: *mut c_void, length: *mut c_uint, flags: c_int,
+) -> c_int {
     if !address.is_null() && length.is_null() {
         return failure(EFAULT) as c_int;
     }
-    match crate::socket::accept(fd) {
+    match crate::socket::accept4(fd, flags) {
         Ok((accepted, peer)) => {
             if !address.is_null() {
                 unsafe { output_address(address, length, &peer) };

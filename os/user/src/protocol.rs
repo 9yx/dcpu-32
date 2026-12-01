@@ -131,6 +131,8 @@ pub(crate) const SOCKET_NAME: u32 = 81;
 pub(crate) const SOCKET_LISTEN: u32 = 82;
 pub(crate) const SOCKET_CONNECT: u32 = 83;
 pub(crate) const SOCKET_ACCEPT: u32 = 84;
+// Move the socket file flags above the low 16-bit operation number.
+pub(crate) const SOCKET_ACCEPT_FLAGS_SHIFT: u32 = 5;
 pub(crate) const SOCKET_PEER: u32 = 85;
 pub(crate) const SOCKET_GETOPT: u32 = 86;
 pub(crate) const SOCKET_CONNECT_WAIT: u32 = 87;

@@ -213,6 +213,16 @@ impl OpenFiles {
         *self.status(file)
     }
 
+    fn set_nonblocking(&mut self, file: OpenFile, nonblocking: bool) {
+        *self.status(file) = nonblocking;
+        if let OpenFile::Socket(index) = file {
+            if let Some((input, output)) = self.socket(index).queues {
+                *self.pipes.get(input).nonblocking(End::Read) = nonblocking;
+                *self.pipes.get(output).nonblocking(End::Write) = nonblocking;
+            }
+        }
+    }
+
     fn retain(&mut self, file: OpenFile) {
         match file {
             OpenFile::Filesystem(index) => self.file(index).refs += 1,
@@ -477,14 +487,7 @@ impl Descriptors {
                     })
             }
             F_SETFL => {
-                let nonblocking = arg & O_NONBLOCK != 0;
-                *files.status(file) = nonblocking;
-                if let OpenFile::Socket(index) = file {
-                    if let Some((input, output)) = files.socket(index).queues {
-                        *files.pipes.get(input).nonblocking(End::Read) = nonblocking;
-                        *files.pipes.get(output).nonblocking(End::Write) = nonblocking;
-                    }
-                }
+                files.set_nonblocking(file, arg & O_NONBLOCK != 0);
                 if let OpenFile::Filesystem(index) = file {
                     let description = files.file(index);
                     description.flags = (description.flags & !O_APPEND) | (arg & O_APPEND);
@@ -574,7 +577,8 @@ impl Descriptors {
     }
 
     pub(crate) fn accept(
-        &mut self, fd: u32, files: &mut OpenFiles, copy: impl FnOnce(&[u8]) -> Result<(), u32>,
+        &mut self, fd: u32, flags: u32, files: &mut OpenFiles,
+        copy: impl FnOnce(&[u8]) -> Result<(), u32>,
     ) -> Option<Result<(u32, u32), u32>> {
         let listener = match self.socket_index(fd) {
             Ok(index) => index,
@@ -598,8 +602,10 @@ impl Descriptors {
             let socket = files.socket(listener);
             socket.pending.copy_within(1..usize::from(socket.count), 0);
             socket.count -= 1;
-            self.slots[fd] = Some(OpenFile::Socket(accepted));
-            self.flags[fd] = 0;
+            let file = OpenFile::Socket(accepted);
+            files.set_nonblocking(file, flags & O_NONBLOCK != 0);
+            self.flags[fd] = fd_flags(flags);
+            self.slots[fd] = Some(file);
             Ok((fd as u32, address.bytes().len() as u32))
         })();
         Some(result)
