@@ -23,6 +23,9 @@ pub fn confstr(name: i32) -> Result<Option<&'static [u8]>, u32> {
     }
 }
 
+/// Maximum hostname length, excluding its terminating NUL.
+pub const HOST_NAME_MAX: usize = 255;
+
 // Selector numbers are part of the guest C ABI in <unistd.h>.
 pub const SC_ARG_MAX: i32 = 13;
 pub const SC_ATEXIT_MAX: i32 = 15;
@@ -31,6 +34,7 @@ pub const SC_CLK_TCK: i32 = 22;
 pub const SC_CPUTIME: i32 = 25;
 pub const SC_DELAYTIMER_MAX: i32 = 26;
 pub const SC_FSYNC: i32 = 29;
+pub const SC_HOST_NAME_MAX: i32 = 32;
 pub const SC_IOV_MAX: i32 = 33;
 pub const SC_JOB_CONTROL: i32 = 35;
 pub const SC_MONOTONIC_CLOCK: i32 = 43;
@@ -66,6 +70,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_CLK_TCK => CLK_TCK,
         SC_DELAYTIMER_MAX => i32::MAX as usize,
         SC_TIMER_MAX => TIMER_MAX,
+        SC_HOST_NAME_MAX => HOST_NAME_MAX,
         SC_IOV_MAX => IO_VECTOR_MAX,
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
         SC_CPUTIME | SC_MONOTONIC_CLOCK | SC_SHARED_MEMORY_OBJECTS => 202405,
@@ -104,6 +109,8 @@ mod tests {
         assert_eq!(sysconf(SC_FSYNC), Ok(Some(200809)));
         assert_eq!(sysconf_selector(b"_XOPEN_VERSION"), Some(SC_XOPEN_VERSION));
         assert_eq!(sysconf_selector(b"POSIX2_C_BIND"), Some(1));
+        assert_eq!(sysconf_selector(b"HOST_NAME_MAX"), Some(SC_HOST_NAME_MAX));
+        assert_eq!(sysconf(SC_HOST_NAME_MAX), Ok(Some(HOST_NAME_MAX as i32)));
         assert_eq!(sysconf_selector(b"TTY_NAME_MAX"), Some(SC_TTY_NAME_MAX));
         assert_eq!(sysconf(SC_TTY_NAME_MAX), Ok(Some(crate::TTY_NAME_MAX as i32)));
         assert_eq!(pathconf_selector(b"_POSIX2_SYMLINKS"), Some(PC_2_SYMLINKS));
@@ -127,6 +134,7 @@ mod tests {
             ("CLK_TCK", SC_CLK_TCK),
             ("CPUTIME", SC_CPUTIME),
             ("FSYNC", SC_FSYNC),
+            ("HOST_NAME_MAX", SC_HOST_NAME_MAX),
             ("IOV_MAX", SC_IOV_MAX),
             ("JOB_CONTROL", SC_JOB_CONTROL),
             ("MONOTONIC_CLOCK", SC_MONOTONIC_CLOCK),
@@ -174,6 +182,7 @@ mod tests {
             line.strip_prefix("#define CHILD_MAX ")?.parse::<usize>().ok()
         });
         assert_eq!(maximum, Some(CHILD_MAX));
+        assert_eq!(limit_constant(b"HOST_NAME_MAX"), Some(HOST_NAME_MAX as i32));
         assert_eq!(limit_constant(b"TTY_NAME_MAX"), Some(crate::TTY_NAME_MAX as i32));
 
         let mut selectors = [false; SC_XOPEN_VERSION as usize + 1];

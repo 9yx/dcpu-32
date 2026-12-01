@@ -257,6 +257,40 @@ fn check_pathconf() {
     unlink(path).unwrap();
 }
 
+fn check_hostname() {
+    use dcpu32_user::config::{HOST_NAME_MAX, SC_HOST_NAME_MAX};
+    use dcpu32_user::ffi;
+    use dcpu32_user::utsname::{gethostname, uname};
+
+    let identity = uname().unwrap();
+    let name = identity.nodename();
+    assert_eq!(name, b"dcpu32");
+    assert_eq!(ffi::sysconf(SC_HOST_NAME_MAX), HOST_NAME_MAX as i32);
+    let mut buffer = [0xa5; HOST_NAME_MAX + 1];
+    let errno = ffi::__dcpu_errno_location();
+    unsafe { errno.write(dcpu32_user::ENOENT as i32) };
+
+    assert_eq!(gethostname(&mut buffer[..name.len() + 1]), Ok(()));
+    assert_eq!(&buffer[..name.len()], name);
+    assert_eq!(buffer[name.len()], 0);
+    assert_eq!(buffer[name.len() + 1], 0xa5);
+
+    buffer.fill(0xa5);
+    let output = buffer.as_mut_ptr().cast();
+    assert_eq!(unsafe { ffi::gethostname(output, 0) }, 0);
+    assert_eq!(buffer[0], 0xa5);
+    assert_eq!(unsafe { ffi::gethostname(output, 3) }, 0);
+    assert_eq!(&buffer[..3], &name[..3]);
+    assert_eq!(buffer[3], 0xa5);
+    assert_eq!(unsafe { ffi::gethostname(output, name.len()) }, 0);
+    assert_eq!(&buffer[..name.len()], name);
+    assert_eq!(buffer[name.len()], 0xa5);
+    assert_eq!(unsafe { ffi::gethostname(output, name.len() + 1) }, 0);
+    assert_eq!(buffer[name.len()], 0);
+    assert_eq!(buffer[name.len() + 1], 0xa5);
+    assert_eq!(unsafe { errno.read() }, dcpu32_user::ENOENT as i32);
+}
+
 fn check_confstr() {
     use dcpu32_user::config::{confstr, confstr_selector, CS_PATH};
     use dcpu32_user::{ffi, EINVAL, ENOENT};
@@ -495,6 +529,7 @@ fn run() -> i32 {
     check_file_advice(first);
     check_pathconf();
     check_confstr();
+    check_hostname();
     check_descriptor_limit(first, PATH);
     check_directory(PATH, first);
     require(open(PATH, O_WRONLY) == Err(EROFS));

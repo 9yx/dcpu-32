@@ -53,6 +53,8 @@ _Static_assert(_Generic(&uname, int (*)(struct utsname *): 1, default: 0) &&
                __builtin_offsetof(struct utsname, release) == 130 &&
                __builtin_offsetof(struct utsname, version) == 195 &&
                __builtin_offsetof(struct utsname, machine) == 260, "uname ABI");
+_Static_assert(_Generic(&gethostname, int (*)(char *, size_t): 1, default: 0) &&
+               HOST_NAME_MAX >= _POSIX_HOST_NAME_MAX, "hostname ABI");
 _Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
                "passwd record ABI");
 _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,

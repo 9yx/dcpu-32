@@ -643,6 +643,8 @@ POSIX-служба разрешает компоненты от рабочего
 
 Данные принадлежат запущенному микроядру. `sysname` равен `DCPU-32`, `machine` равен `dcpu32`, а `nodename` пока имеет фиксированное имя `dcpu32`. Поле `release` содержит пару major.minor, поле `version` — полную версию пакета ядра. [Rust API](src/utsname.rs) · [Заголовок C](include/sys/utsname.h) · [ABI микроядра](../README.md#abi-загрузочного-образа) · [POSIX uname](https://pubs.opengroup.org/onlinepubs/9799919799/functions/uname.html)
 
+`gethostname` возвращает имя узла из того же источника, что и `uname`. В C подключите `<unistd.h>`, в Rust вызовите `dcpu32_user::utsname::gethostname(&mut buffer)`. Короткий буфер получает начальные байты имени, а NUL записывается только при наличии места после имени. Нулевой размер оставляет буфер нетронутым. Для буфера с гарантированным завершением выделите `HOST_NAME_MAX + 1` байт. Предел доступен через `sysconf(_SC_HOST_NAME_MAX)`. [POSIX gethostname](https://pubs.opengroup.org/onlinepubs/9799919799/functions/gethostname.html) · [Гостевая проверка](src/bin/file-probe.rs)
+
 ### Пределы системы
 
 В C подключите `<unistd.h>` и вызовите `sysconf(_SC_OPEN_MAX)`. В Rust используйте `dcpu32_user::config::sysconf(SC_OPEN_MAX)`, импортировав `SC_OPEN_MAX` из того же модуля. В обоих случаях возвращается мягкий лимит дескрипторов текущего процесса. Известный параметр без доступного значения, например `_SC_THREADS`, даёт `-1` с сохранением `errno` или `Ok(None)` в Rust. Неизвестный номер даёт `EINVAL`. [Заголовок C](include/unistd.h) · [Реализация](src/config.rs) · [POSIX sysconf](https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html)

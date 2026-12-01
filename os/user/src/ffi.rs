@@ -80,6 +80,19 @@ pub unsafe extern "C" fn uname(name: *mut crate::utsname::Utsname) -> c_int {
     }
 }
 
+/// # Safety
+/// For nonzero length, a non-null name must point to writable storage of that size.
+#[no_mangle]
+pub unsafe extern "C" fn gethostname(name: *mut c_char, length: usize) -> c_int {
+    if length != 0 && name.is_null() {
+        return failure(EFAULT) as c_int;
+    }
+    match unsafe { crate::utsname::copy_hostname(name.cast(), length) } {
+        Ok(()) => 0,
+        Err(errno) => failure(errno as c_int) as c_int,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
     match crate::config::sysconf(name) {
