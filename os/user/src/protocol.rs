@@ -203,6 +203,12 @@ pub(crate) const SOCKET_RECV_DEADLINE: u32 = 122;
 pub(crate) const SOCKET_SENDTO: u32 = 123;
 pub(crate) const SOCKET_RECVFROM: u32 = 124;
 pub(crate) const SOCKET_DISCONNECT: u32 = 125;
+pub(crate) const SEM_OPEN: u32 = 126;
+pub(crate) const SEM_UNLINK: u32 = 127;
+// Mode, initial value, number of already mapped inodes, inode list, then name.
+pub(crate) const SEM_OPEN_HEADER: usize = 12;
+pub(crate) const SEM_OPEN_BYTES: usize =
+    SEM_OPEN_HEADER + 8 * crate::tmpfs::FILES + crate::tmpfs::NAME_BYTES + 1;
 
 pub(crate) const fn terminal_path(device: crate::terminal::TerminalDevice) -> &'static core::ffi::CStr {
     use crate::terminal::TerminalDevice;

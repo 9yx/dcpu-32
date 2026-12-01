@@ -1,4 +1,4 @@
-"""Exercise unnamed semaphores with shared mappings in both boot profiles."""
+"""Exercise unnamed and named POSIX semaphores in both boot profiles."""
 import subprocess
 import sys
 
@@ -10,4 +10,4 @@ for image in images:
     )
     assert result.returncode == 0, result
     assert result.stdout == b"POSIX semaphores ok\nconsole: stopped\n", result
-print("POSIX semaphore fast paths, timed waits, signal interruption and shared wakeups passed")
+print("POSIX semaphore timing, shared wakeups, named lifetime and atomic creation passed")

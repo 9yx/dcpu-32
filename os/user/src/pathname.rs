@@ -331,7 +331,7 @@ pub(crate) enum EntryName<'a> {
     },
 }
 
-pub(crate) fn shared_memory_name(name: &[u8]) -> Result<&[u8], u32> {
+pub(crate) fn named_object_name(name: &[u8]) -> Result<&[u8], u32> {
     let member = name.strip_prefix(b"/").ok_or(EINVAL)?;
     if matches!(member, b"" | b"." | b"..") || member.contains(&b'/') || member.contains(&0) {
         return Err(EINVAL);

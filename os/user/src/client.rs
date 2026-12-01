@@ -564,13 +564,13 @@ pub fn openat(dirfd: i32, path: &[u8], flags: u32, mode: u32) -> Result<i32, u32
 
 #[cfg(target_arch = "dcpu32")]
 pub fn shm_open(name: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
-    crate::pathname::shared_memory_name(name)?;
+    crate::pathname::named_object_name(name)?;
     path_at(SHM_OPEN, crate::AT_FDCWD, name, flags, mode).map(|fd| fd as i32)
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub fn shm_unlink(name: &[u8]) -> Result<(), u32> {
-    crate::pathname::shared_memory_name(name)?;
+    crate::pathname::named_object_name(name)?;
     path_at(SHM_UNLINK, crate::AT_FDCWD, name, 0, 0).map(|_| ())
 }
 
@@ -744,7 +744,7 @@ pub fn unlinkat(dirfd: i32, path: &[u8], flags: u32) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn path_at(op: u32, dirfd: i32, path: &[u8], first: u32, second: u32) -> Result<usize, u32> {
+pub(crate) fn path_at(op: u32, dirfd: i32, path: &[u8], first: u32, second: u32) -> Result<usize, u32> {
     check_path(path)?;
     let mut request = [0; AT_PATH_HEADER + PATH_MAX - 1];
     let len = AT_PATH_HEADER + path.len();

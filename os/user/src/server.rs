@@ -33,6 +33,7 @@ pub use crate::filesystem::{ArchivePort, RemoteHandle};
 
 mod locks;
 mod file_mapping;
+mod named_semaphores;
 mod pipe_io;
 mod poll;
 mod terminal_io;
@@ -319,7 +320,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // Creation may recycle an unnamed inode. Pending executable reads
         // and working directories hold references outside the fd table.
         let operation = request[0] & 0xffff;
-        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT | SHM_OPEN | SYMLINKAT | SOCKET_BIND)
+        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT | SHM_OPEN | SEM_OPEN | SYMLINKAT | SOCKET_BIND)
             || (operation == OPEN_CHUNK && self.processes[slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().fold(0, |pins, process| {
@@ -341,6 +342,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if request[0] == FORK {
             return Some(match self.fork(slot, caller) {
                 Ok(child) => [0, child, 0, 0],
+                Err(errno) => [errno, 0, 0, 0],
+            });
+        }
+        if request[0] == SEM_OPEN {
+            return Some(match self.open_named_semaphore(slot, caller, request[1], request[3] as usize, process_pins) {
+                Ok((address, inode)) => [0, address, inode as u32, (inode >> 32) as u32],
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
@@ -957,7 +964,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, None, &mut put),
             PWRITE_VECTOR if header == PWRITE_VECTOR => self.positioned_vector_offset(caller, false)
                 .and_then(|offset| self.write_buffer(caller, fd, hi as usize, true, Some(offset), &mut put)),
-            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN | SHM_UNLINK)
+            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
+                | SHM_OPEN | SHM_UNLINK | SEM_UNLINK)
                 if header == op || op == FCHOWNAT =>
             {
                 self.operate_at(caller, header, fd as i32, hi as usize)
@@ -1322,7 +1330,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let op = header & 0xffff;
         let mut message = [0; AT_PATH_HEADER + PATH_MAX - 1];
         if total == AT_PATH_HEADER {
-            return Err(if matches!(op, SHM_OPEN | SHM_UNLINK) { EINVAL } else { ENOENT });
+            return Err(if matches!(op, SHM_OPEN | SHM_UNLINK | SEM_UNLINK) { EINVAL } else { ENOENT });
         }
         let input = message.get_mut(..total).ok_or(ENAMETOOLONG)?;
         if input.len() < AT_PATH_HEADER {
@@ -1335,11 +1343,22 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if path.contains(&0) || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN) && second != 0) {
             return Err(EINVAL);
         }
-        if matches!(op, SHM_OPEN | SHM_UNLINK) {
+        if matches!(op, SHM_OPEN | SHM_UNLINK | SEM_UNLINK) {
             if dirfd != AT_FDCWD {
                 return Err(EINVAL);
             }
-            return self.shared_memory(op, pathname::shared_memory_name(path)?, first, second);
+            let name = pathname::named_object_name(path)?;
+            if op == SHM_OPEN {
+                return self.open_shared_memory(name, first, second);
+            }
+            if first != 0 {
+                return Err(EINVAL);
+            }
+            use crate::tmpfs::TmpNode;
+            let root = if op == SHM_UNLINK { TmpNode::SHM_ROOT } else { TmpNode::SEM_ROOT };
+            let found = self.fs.named_object_entry(root, name)?;
+            return self.fs.remove(found, self.credentials, false).map(|()| 0)
+                .map_err(|error| if error == EPERM { EACCES } else { error });
         }
         let base = self.path_base(dirfd, path.starts_with(b"/"))?;
         let subject = self.credentials.effective();
@@ -1410,15 +1429,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
     }
 
-    fn shared_memory(&mut self, op: u32, name: &[u8], flags: u32, mode: u32) -> Result<u32, u32> {
-        if op == SHM_UNLINK {
-            if flags != 0 {
-                return Err(EINVAL);
-            }
-            let found = self.fs.shared_memory_entry(name)?;
-            return self.fs.remove(found, self.credentials, false).map(|()| 0)
-                .map_err(|error| if error == EPERM { EACCES } else { error });
-        }
+    fn open_shared_memory(&mut self, name: &[u8], flags: u32, mode: u32) -> Result<u32, u32> {
         const SUPPORTED: u32 = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC;
         if flags & !SUPPORTED != 0 || !matches!(flags & O_ACCMODE, O_RDONLY | O_RDWR)
             || (flags & O_TRUNC != 0 && flags & O_ACCMODE == O_RDONLY)
@@ -1427,7 +1438,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let flags = flags | O_CLOEXEC;
         self.descriptors.open(flags, self.files, |files| {
-            let found = self.fs.shared_memory_entry(name)?;
+            let found = self.fs.named_object_entry(crate::tmpfs::TmpNode::SHM_ROOT, name)?;
             self.fs.open(found, self.credentials, flags, mode & 0o777,
                          || files.tmp_pins() | self.process_pins, || Err(EINVAL))
         }).map(|opened| opened.fd)

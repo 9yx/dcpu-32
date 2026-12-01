@@ -41,6 +41,8 @@ pub const SC_PAGESIZE: i32 = 51;
 pub const SC_PAGE_SIZE: i32 = SC_PAGESIZE;
 pub const SC_RTSIG_MAX: i32 = 59;
 pub const SC_SAVED_IDS: i32 = 60;
+pub const SC_SEM_NSEMS_MAX: i32 = 61;
+pub const SC_SEM_VALUE_MAX: i32 = 62;
 pub const SC_SHARED_MEMORY_OBJECTS: i32 = 64;
 pub const SC_SIGQUEUE_MAX: i32 = 66;
 pub const SC_STREAM_MAX: i32 = 71;
@@ -50,6 +52,7 @@ pub const SC_TIMER_MAX: i32 = 91;
 pub const SC_TTY_NAME_MAX: i32 = 93;
 pub const SC_VERSION: i32 = 104;
 pub const SC_XOPEN_VERSION: i32 = 112;
+pub const SEM_VALUE_MAX: u32 = i32::MAX as u32;
 
 /// Look up a guest limit or feature. A recognized query without an
 /// available value returns `Ok(None)`. Invalid selector numbers return EINVAL.
@@ -72,6 +75,8 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_OPEN_MAX => OPEN_MAX,
         SC_PAGESIZE => PAGE_SIZE as usize,
         SC_RTSIG_MAX => (SIGRTMAX - SIGRTMIN + 1) as usize,
+        SC_SEM_NSEMS_MAX => crate::tmpfs::FILES,
+        SC_SEM_VALUE_MAX => SEM_VALUE_MAX as usize,
         SC_SIGQUEUE_MAX => SIGQUEUE_MAX,
         SC_STREAM_MAX => STREAM_MAX,
         SC_SYMLOOP_MAX => SYMLOOP_MAX,

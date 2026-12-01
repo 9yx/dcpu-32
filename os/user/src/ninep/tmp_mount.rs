@@ -6,7 +6,7 @@ use crate::{
     filesystem::TemporaryPort,
     pathname::AbsolutePath,
     stat::Stat,
-    tmpfs::{TmpNode, FILES, NODES},
+    tmpfs::{TmpNode, FILES, NODES, ROOTS},
     AT_REMOVEDIR, EBADF, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOSPC, EOVERFLOW,
     O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, PATH_MAX,
 };
@@ -58,7 +58,7 @@ impl<T: Copy, const N: usize> Cache<T, N> {
 }
 
 pub(super) struct TmpMount {
-    roots: [Option<InodeFids>; 2],
+    roots: [Option<InodeFids>; ROOTS],
     inodes: [Option<InodeFids>; NODES],
     names: Cache<Name, 8>,
     attributes: Cache<(TmpNode, Stat), 4>,
@@ -67,7 +67,7 @@ pub(super) struct TmpMount {
 impl TmpMount {
     pub(super) const fn new() -> Self {
         Self {
-            roots: [None; 2], inodes: [None; NODES],
+            roots: [None; ROOTS], inodes: [None; NODES],
             names: Cache::new(),
             attributes: Cache::new(),
         }
@@ -100,7 +100,7 @@ impl ArchiveMount<'_> {
         }
         // The archive and mutable tree share one negotiation and fid space.
         self.root()?;
-        let export = if node == TmpNode::ROOT { b"tmp" } else { b"shm" };
+        let export = node.export().ok_or(EINVAL)?;
         let (anchor, qid) = self.client.attach(0, b"root", export)?;
         if qid.kind & QTDIR == 0 || qid.path & TMP_QID == 0 {
             let _ = self.client.clunk(anchor);

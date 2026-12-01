@@ -111,9 +111,8 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
     type Node = BootNode<A::Node>;
 
     fn attach(&mut self, user: &[u8], uid: u32, export: &[u8]) -> Result<Self::Node, u32> {
-        if matches!(export, b"tmp" | b"shm") {
-            let member = if export == b"tmp" { b"".as_slice() } else { export };
-            self.tmp.attach(user, uid, member).map(BootNode::Tmp)
+        if crate::tmpfs::TmpNode::for_export(export).is_some() {
+            self.tmp.attach(user, uid, export).map(BootNode::Tmp)
         } else {
             let root = self.root.attach(user, uid, export)?;
             self.root_node = Some(root);

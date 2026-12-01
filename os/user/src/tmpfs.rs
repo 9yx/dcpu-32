@@ -18,6 +18,8 @@ pub(crate) const FILE_BYTES: usize = 64 * 1024;
 pub const TMPFS_BYTES: usize = FILES * FILE_BYTES;
 const ENTRIES: usize = 32;
 pub(crate) const NAME_BYTES: usize = 255;
+pub(crate) const ROOTS: usize = 3;
+const EXPORTS: [&[u8]; ROOTS] = [b"tmp", b"shm", b"sem"];
 const DEVICE: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +28,15 @@ pub struct TmpNode(pub(crate) usize);
 impl TmpNode {
     pub(crate) const ROOT: Self = Self(NODES);
     pub(crate) const SHM_ROOT: Self = Self(NODES + 1);
+    pub(crate) const SEM_ROOT: Self = Self(NODES + 2);
+
+    pub(crate) fn for_export(export: &[u8]) -> Option<Self> {
+        EXPORTS.iter().position(|&name| name == export).map(|index| Self(NODES + index))
+    }
+
+    pub(crate) fn export(self) -> Option<&'static [u8]> {
+        EXPORTS.get(self.0.checked_sub(NODES)?).copied()
+    }
 
     pub(crate) fn is_root(self) -> bool {
         self.0 >= NODES
@@ -69,6 +80,7 @@ impl Inode {
     };
     const ROOT: Self = Self { number: 1, access: FileAccess::root(S_IFDIR | 0o777), ..Self::EMPTY };
     const SHM_ROOT: Self = Self { number: 2, access: FileAccess::root(S_IFDIR | 0o1777), ..Self::EMPTY };
+    const SEM_ROOT: Self = Self { number: 3, ..Self::SHM_ROOT };
 
     fn set_modified(&mut self, now: Timespec) {
         self.times[1] = now;
@@ -97,7 +109,7 @@ impl Entry {
 
 pub(crate) struct TmpFs<'a> {
     nodes: [Inode; NODES],
-    roots: [Inode; 2],
+    roots: [Inode; ROOTS],
     entries: [Entry; ENTRIES],
     next_inode: u64,
     ram: Ram<'a>,
@@ -107,8 +119,9 @@ pub(crate) struct TmpFs<'a> {
 impl<'a> TmpFs<'a> {
     pub(crate) const fn new(ram: &'a mut [u8]) -> Self {
         Self {
-            nodes: [Inode::EMPTY; NODES], roots: [Inode::ROOT, Inode::SHM_ROOT], entries: [Entry::EMPTY; ENTRIES],
-            next_inode: 3, ram: Ram::Private(ram), clock: || Ok(Timespec::new(0, 0)),
+            nodes: [Inode::EMPTY; NODES], roots: [Inode::ROOT, Inode::SHM_ROOT, Inode::SEM_ROOT],
+            entries: [Entry::EMPTY; ENTRIES], next_inode: 4, ram: Ram::Private(ram),
+            clock: || Ok(Timespec::new(0, 0)),
         }
     }
 
@@ -555,7 +568,7 @@ impl<'a> TmpFs<'a> {
         }
         let parent_inode = if node == TmpNode::ROOT {
             mount_parent
-        } else if node == TmpNode::SHM_ROOT {
+        } else if node.is_root() {
             self.inode(node).number
         } else {
             self.inode(self.directory_entry(node)?.parent).number

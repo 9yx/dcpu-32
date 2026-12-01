@@ -164,7 +164,12 @@ impl<D: BlockDevice> Server<'_, D> {
         }
         let mut bytes = [0; SharedMapRequest::BYTES];
         (self.copy_input)(caller, &mut bytes)?;
-        let request = SharedMapRequest::from_bytes(bytes);
+        self.map_shared_request(slot, caller, fd, SharedMapRequest::from_bytes(bytes))
+    }
+
+    pub(super) fn map_shared_request(
+        &mut self, slot: usize, caller: u32, fd: u32, request: SharedMapRequest,
+    ) -> Result<u32, u32> {
         if request.length == 0 || request.flags & !MAP_FIXED != 0
             || request.offset % u64::from(PAGE_SIZE) != 0
             || request.protection & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0

@@ -1,7 +1,48 @@
-use core::ffi::{c_int, c_uint};
+use core::{ffi::{c_char, c_int, c_uint}, ptr};
 
 use super::status_result;
-use crate::{semaphore::Semaphore, time::{Timespec, CLOCK_REALTIME}, EINVAL};
+use crate::{
+    semaphore::{close_named, open_named, unlink_named, Semaphore},
+    time::{Timespec, CLOCK_REALTIME}, EINVAL, ENAMETOOLONG, O_CREAT,
+};
+
+/// # Safety
+/// The name is a readable C string. O_CREAT requires mode_t and unsigned arguments.
+#[no_mangle]
+pub unsafe extern "C" fn sem_open(name: *const c_char, flags: c_int, mut args: ...) -> *mut Semaphore {
+    let result = unsafe { super::bounded_string(name, crate::tmpfs::NAME_BYTES + 2, ENAMETOOLONG) }
+        .and_then(|name| {
+            let flags = flags as u32;
+            let (mode, value) = if flags & O_CREAT != 0 {
+                unsafe { (args.next_arg::<c_uint>(), args.next_arg::<c_uint>()) }
+            } else {
+                (0, 0)
+            };
+            open_named(name, flags, mode, value)
+        });
+    match result {
+        Ok(semaphore) => semaphore.as_ptr(),
+        Err(errno) => {
+            super::failure(errno as c_int);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// The caller releases one reference obtained from sem_open.
+#[no_mangle]
+pub unsafe extern "C" fn sem_close(sem: *mut Semaphore) -> c_int {
+    status_result(unsafe { close_named(sem) })
+}
+
+/// # Safety
+/// The name is a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn sem_unlink(name: *const c_char) -> c_int {
+    status_result(unsafe { super::bounded_string(name, crate::tmpfs::NAME_BYTES + 2, ENAMETOOLONG) }
+        .and_then(unlink_named))
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn sem_init(sem: *mut Semaphore, _pshared: c_int, value: c_uint) -> c_int {

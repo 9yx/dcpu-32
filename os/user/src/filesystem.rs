@@ -661,14 +661,21 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn shared_memory_entry<'b>(&mut self, name: &'b [u8]) -> Result<ResolvedEntry<'b>, u32> {
-        let parent = TmpNode::SHM_ROOT;
+    pub(crate) fn named_object_entry<'b>(&mut self, parent: TmpNode, name: &'b [u8]) -> Result<ResolvedEntry<'b>, u32> {
         let node = match self.temp().walk_child(parent, name) {
             Ok(node) => Some(Node::Tmp(node)),
             Err(ENOENT) => None,
             Err(error) => return Err(error),
         };
         Ok(ResolvedEntry::Child { parent: Node::Tmp(parent), name, node })
+    }
+
+    pub(crate) fn initialize_semaphore(&mut self, node: Node, value: u32) -> Result<(), u32> {
+        let Node::Tmp(node) = node else { return Err(EINVAL); };
+        match self.temp().write(node, 0, &value.to_le_bytes(), false)? {
+            (4, 4) => Ok(()),
+            _ => Err(crate::EIO),
+        }
     }
 
     pub(crate) fn open(

@@ -15,6 +15,9 @@ use dcpu32_user::{
 
 dcpu32_user::entry!(run);
 
+#[path = "probes/named_semaphores.rs"]
+mod named_semaphores;
+
 const PAGE: usize = PAGE_SIZE as usize;
 const RW: u32 = PROT_READ | PROT_WRITE;
 const EFAULT: u32 = 14;
@@ -150,6 +153,7 @@ fn run() -> i32 {
     try_and_timed_operations();
     raw_word_validation();
     shared_waits();
+    named_semaphores::check();
     write(1, b"POSIX semaphores ok\n").unwrap();
     0
 }

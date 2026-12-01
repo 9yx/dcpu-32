@@ -1,11 +1,14 @@
-//! POSIX unnamed semaphores in private or shared user memory.
+//! POSIX semaphores in private or shared user memory.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use dcpu32_os_abi::sync::{MONOTONIC, NO_DEADLINE, REALTIME, WAIT_WORD, WAKE_WORD};
 
 use crate::{time::{self, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME}, EAGAIN, EINVAL, EIO, EOVERFLOW};
 
-pub const SEM_VALUE_MAX: u32 = i32::MAX as u32;
+mod named;
+pub use crate::config::SEM_VALUE_MAX;
+pub use named::NamedSemaphore;
+pub(crate) use named::{close_named, open_named, unlink_named};
 const CONTENDED: u32 = 1 << 31;
 
 /// Store this object in a writable shared mapping for interprocess use.

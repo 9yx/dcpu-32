@@ -120,11 +120,10 @@ impl Tree for TmpExport<'_> {
         if uid != self.uid {
             return Err(EACCES);
         }
-        match export {
-            b"" => Ok(ExportNode(TmpNode::ROOT)),
-            b"shm" => Ok(ExportNode(TmpNode::SHM_ROOT)),
-            _ => Err(ENOENT),
+        if export.is_empty() {
+            return Ok(ExportNode(TmpNode::ROOT));
         }
+        TmpNode::for_export(export).map(ExportNode).ok_or(ENOENT)
     }
 
     fn walk(&mut self, ExportNode(parent): ExportNode, name: &[u8]) -> Result<ExportNode, u32> {

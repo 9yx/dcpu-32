@@ -48,10 +48,14 @@ pub(crate) fn call_vector(
 }
 
 pub(crate) fn call_read_buffer(op: u32, arg: u32, bytes: &[u8]) -> Result<usize, u32> {
+    call_read_buffer_words(op, arg, bytes).map(|words| words[1] as usize)
+}
+
+pub(crate) fn call_read_buffer_words(op: u32, arg: u32, bytes: &[u8]) -> Result<Message, u32> {
     let reply = invoke(
         CALL_READ_BUFFER, SERVER_PID, [op, arg, bytes.as_ptr() as u32, bytes.len() as u32],
     );
-    call_result(reply).map(|words| words[1] as usize)
+    call_result(reply)
 }
 
 pub(crate) fn call_exchange_buffer(op: u32, buffer: &mut [u8], request: usize) -> Result<usize, u32> {
