@@ -203,7 +203,7 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         let msize = self.state.msize;
         if msize == 0 { return Err(EPROTO); }
         let mut available = msize - HEADER - 10; // fid, newfid, nwname
-        let max_qids = (msize - HEADER - 2) / Qid::SIZE;
+        let max_qids = self.walk_reply_capacity();
         let mut names = [&[][..]; MAX_WALK];
         let mut count = 0;
         for slot in names.iter_mut().take(max_qids) {
@@ -219,9 +219,19 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         self.walk(source, &names[..count])
     }
 
+    fn walk_reply_capacity(&self) -> usize {
+        self.state.msize.saturating_sub(HEADER + 2) / Qid::SIZE
+    }
+
     pub fn walk(&mut self, source: Fid, names: &[&[u8]]) -> Result<Walk, u32> {
         if names.len() > MAX_WALK {
             return Err(EINVAL);
+        }
+        if self.state.msize == 0 {
+            return Err(EPROTO);
+        }
+        if names.len() > self.walk_reply_capacity() {
+            return Err(EOVERFLOW);
         }
         let fid = self.allocate()?;
         let mut reply = self.request(wire::TWALK, |out| {
@@ -576,5 +586,21 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
             return Err(EPROTO);
         }
         Ok(frame.body)
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+    use crate::EIO;
+
+    #[test]
+    fn walk_rejects_an_oversize_reply_before_sending() {
+        let mut buffer = [0; MIN_MSIZE];
+        let state = ClientState { msize: MIN_MSIZE, ..ClientState::NEW };
+        let mut client = Client::with_state(&mut buffer, |_, _| Err(EIO), state);
+        assert!(matches!(client.walk(Fid(0), &[b"a", b"b"]), Err(EOVERFLOW)));
+        assert_eq!(client.state().next_fid, 0);
+        assert!(matches!(client.walk(Fid(0), &[b"a"]), Err(EIO)));
     }
 }
