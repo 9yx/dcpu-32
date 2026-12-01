@@ -7,7 +7,7 @@ use crate::{
     pathname::AbsolutePath,
     stat::Stat,
     tmpfs::{TmpNode, FILES, NODES, ROOTS},
-    AT_REMOVEDIR, EBADF, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOSPC, EOVERFLOW,
+    AT_REMOVEDIR, EBADF, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOSPC,
     O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, PATH_MAX,
 };
 
@@ -449,16 +449,7 @@ impl TemporaryPort for ArchiveMount<'_> {
         // runs to completion. F_SETFL can change O_APPEND per description.
         let start = if append { TemporaryPort::stat(self, node)?.st_size as u64 } else { offset };
         self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
-        let mut written = 0;
-        while written < input.len() {
-            let position = start.checked_add(written as u64).ok_or(EOVERFLOW)?;
-            match self.client.write(file, position, &input[written..]) {
-                Ok(0) => break,
-                Ok(count) => written += count,
-                Err(_) if written != 0 => break,
-                Err(errno) => return Err(errno),
-            }
-        }
+        let written = self.client.write_file(file, start, input)?;
         Ok((written, start + written as u64))
     }
 
@@ -535,7 +526,7 @@ impl TemporaryPort for ArchiveMount<'_> {
 mod tests {
     extern crate std;
     use super::*;
-    use crate::{archive::NoDisk, ninep::{BootExports, Session}, ESRCH};
+    use crate::{archive::NoDisk, ninep::{BootExports, Session}, EOVERFLOW, ESRCH};
     use core::cell::{Cell, RefCell};
     use super::super::wire::{TLOPEN, TREAD};
 
@@ -630,6 +621,30 @@ mod tests {
         let (leaf, qid) = mount.walk_from(root, path).unwrap();
         assert_eq!(qid, expected);
         mount.client.clunk(leaf).unwrap();
+    }
+
+    #[test]
+    fn short_write_returns_server_count_and_advances_offset_once() {
+        use super::super::wire::{TWRITE, WRITE_HEADER};
+        let storage = std::boxed::Box::leak(std::vec![0; crate::TMPFS_BYTES].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
+        let mut frame = [0; 512];
+        fn short_exchange(frame: &mut [u8], size: usize) -> Result<usize, u32> {
+            if frame[4] == TWRITE && size > WRITE_HEADER + 2 {
+                let size = WRITE_HEADER + 2;
+                frame[..4].copy_from_slice(&(size as u32).to_le_bytes());
+                frame[19..23].copy_from_slice(&2u32.to_le_bytes());
+                return exchange(frame, size);
+            }
+            exchange(frame, size)
+        }
+        let mut mount = ArchiveMount::new(&mut frame, short_exchange).with_tmpfs();
+        let node = mount.create_at(TmpNode::ROOT, b"file", FileAccess::root(0o600), false, &|| 0).unwrap();
+        assert_eq!(mount.write(node, 0, b"hello", false), Ok((2, 2)));
+        assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0)]);
+        let mut bytes = [0; 5];
+        assert_eq!(mount.read(node, 0, &mut bytes), Ok(2));
+        assert_eq!(&bytes[..2], b"he");
     }
 
     #[test]

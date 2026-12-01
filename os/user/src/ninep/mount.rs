@@ -694,17 +694,7 @@ impl ArchivePort for ArchiveMount<'_> {
         if self.device == DEV_MOUNT_ID {
             return self.client.write(file, offset, input);
         }
-        let mut total = 0;
-        while total < input.len() {
-            let position = offset.checked_add(total as u64).ok_or(EOVERFLOW)?;
-            match self.client.write(file, position, &input[total..]) {
-                Ok(0) => break,
-                Ok(count) => total += count,
-                Err(_) if total != 0 => break,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(total)
+        self.client.write_file(file, offset, input)
     }
 
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32> {

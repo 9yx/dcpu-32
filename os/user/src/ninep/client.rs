@@ -458,18 +458,44 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
 
     /// Send one write, bounded by the negotiated msize and iounit.
     pub fn write(&mut self, file: Opened, offset: u64, input: &[u8]) -> Result<usize, u32> {
-        if self.state.msize == 0 {
-            return Err(EPROTO);
+        let limit = self.write_limit(file)?;
+        self.write_packet(file, offset, &input[..input.len().min(limit)])
+    }
+
+    /// Split a regular-file write at transport boundaries. A short Rwrite
+    /// ends the operation even when the caller supplied more data.
+    pub(super) fn write_file(&mut self, file: Opened, offset: u64, input: &[u8]) -> Result<usize, u32> {
+        if input.is_empty() { return Ok(0); }
+        let limit = self.write_limit(file)?;
+        let room = usize::try_from(u64::MAX - offset).unwrap_or(usize::MAX);
+        if room == 0 { return Err(EOVERFLOW); }
+        let mut done = 0;
+        for chunk in input[..input.len().min(room)].chunks(limit) {
+            match self.write_packet(file, offset + done as u64, chunk) {
+                Ok(n) => {
+                    done += n;
+                    if n < chunk.len() { break; }
+                }
+                Err(_) if done != 0 => break,
+                Err(errno) => return Err(errno),
+            }
         }
-        let count = input.len().min(Self::limit(self.state.msize, wire::WRITE_HEADER, file.iounit));
-        if count == 0 {
-            return Ok(0);
-        }
+        Ok(done)
+    }
+
+    fn write_limit(&self, file: Opened) -> Result<usize, u32> {
+        let limit = Self::limit(self.state.msize, wire::WRITE_HEADER, file.iounit);
+        if limit == 0 { Err(EPROTO) } else { Ok(limit) }
+    }
+
+    fn write_packet(&mut self, file: Opened, offset: u64, input: &[u8]) -> Result<usize, u32> {
+        let count = input.len();
+        if count == 0 { return Ok(0); }
         let mut reply = self.request(wire::TWRITE, |out| {
             out.u32(file.fid.0)?;
             out.u64(offset)?;
             out.u32(count as u32)?;
-            out.bytes(&input[..count])
+            out.bytes(input)
         })?;
         let written = reply.u32().ok_or(EPROTO)? as usize;
         if written > count || !reply.done() {
