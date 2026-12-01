@@ -12,7 +12,7 @@ cat sh | wc -c
 exit
 ```
 
-Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `cmp`, `realpath`, `readlink`, `cat`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `tail`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `sleep`, `kill`, `env`, `xargs`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
+Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `cmp`, `realpath`, `readlink`, `cat`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `tail`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `chown`, `chgrp`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `sleep`, `kill`, `env`, `xargs`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
 
 ## Место на томах
 
@@ -80,6 +80,8 @@ exit
 `printf format [argument ...]` выводит строки, байты и 64-разрядные целые числа в локали C. Например, `printf '%2$s %1$04d\n' 7 ready` выводит `ready 0007`. Формат повторяется для оставшихся аргументов. `%b` разбирает escape-последовательности аргумента, а `\c` в нём завершает вывод. Форматы чисел с плавающей запятой и ширина через `*` пока не поддерживаются. [Код форматирования](src/printf.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/printf.html)
 
 `chmod [-R] mode file...` меняет права файлов. Маску можно задать восьмеричными цифрами, например `0640`, или действиями, например `u=rw,g=u,o-rwx`. В действиях без `u`, `g`, `o` или `a` учитывается `umask`. При `-R` права каталога меняются после прав его содержимого. Утилита следует по ссылкам, указанным как операнды, и пропускает ссылки внутри дерева. [Точка входа](src/bin/chmod.rs) · [Разбор прав](src/file_mode.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/chmod.html)
+
+`chown owner[:group] file...` меняет владельца и при необходимости группу одной операцией. `chgrp group file...` меняет только группу. Имена из баз учётных записей имеют приоритет перед числовой интерпретацией. `-h` меняет саму символьную ссылку. При `-R` по умолчанию действует `-P`, а `-H` раскрывает ссылки среди операндов и `-L` раскрывает их по всему дереву. Обход применяет изменения через дескрипторы, в том числе для путей длиннее `PATH_MAX`. [Код](src/ownership.rs) · [Гостевая проверка](../tests/ownership.py)
 
 `mkdir [-p] [-m mode] dir...` создаёт каталоги. `-m` задаёт права конечного каталога восьмеричным или символьным режимом. `-p` принимает существующие каталоги и создаёт отсутствующих родителей с учётом `umask` и с правами записи и поиска для владельца. [Код mkdir](src/bin/mkdir.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mkdir.html)
 

@@ -42,6 +42,14 @@ pub struct Location {
     pub level: i32,
 }
 
+/// An access path valid for the duration of a traversal callback.
+/// The callback must leave any supplied descriptor open.
+#[derive(Clone, Copy)]
+pub enum Target<'a> {
+    Entry { directory: i32, name: &'a [u8] },
+    Directory(i32),
+}
+
 /// Walk a tree with at most one open directory. Return the first nonzero
 /// callback result, or zero after visiting the tree. The reported path starts
 /// with the supplied operand, even when callbacks use FTW_CHDIR.
@@ -55,7 +63,7 @@ pub(crate) fn walk_with_limit(
     root: &[u8], flags: u32, fd_limit: usize,
     mut callback: impl FnMut(&CStr, &Stat, Visit, Location) -> i32,
 ) -> Result<i32, u32> {
-    traverse(root, flags, false, fd_limit >= 2, |path, info, visit, position| {
+    traverse(root, flags, false, fd_limit >= 2, false, |path, info, visit, position, _| {
         let visit = match visit {
             Visit::Cycle if flags & FTW_DEPTH != 0 => return Control::Continue,
             Visit::Cycle => Visit::Directory,
@@ -71,14 +79,24 @@ pub(crate) fn walk_with_limit(
 /// may temporarily require a second directory descriptor.
 pub fn walk_tree(
     root: &[u8], flags: u32, follow_root: bool,
-    callback: impl FnMut(&CStr, &Stat, Visit, Location) -> Control,
+    mut callback: impl FnMut(&CStr, &Stat, Visit, Location) -> Control,
 ) -> Result<i32, u32> {
-    traverse(root, flags, follow_root, true, callback)
+    traverse(root, flags, follow_root, true, false, |path, info, visit, location, _| {
+        callback(path, info, visit, location)
+    })
+}
+
+/// Like `walk_tree`, with descriptor-relative access to the reported entry.
+pub fn walk_tree_at(
+    root: &[u8], flags: u32, follow_root: bool,
+    callback: impl FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control,
+) -> Result<i32, u32> {
+    traverse(root, flags, follow_root, true, true, callback)
 }
 
 fn traverse(
-    root: &[u8], flags: u32, follow_root: bool, allow_pair: bool,
-    callback: impl FnMut(&CStr, &Stat, Visit, Location) -> Control,
+    root: &[u8], flags: u32, follow_root: bool, allow_pair: bool, keep_descriptor: bool,
+    callback: impl FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control,
 ) -> Result<i32, u32> {
     if flags & !(FTW_PHYS | FTW_MOUNT | FTW_CHDIR | FTW_DEPTH | FTW_XDEV) != 0 || root.contains(&0) {
         return Err(EINVAL);
@@ -90,7 +108,7 @@ fn traverse(
     let cwd = if flags & FTW_CHDIR != 0 { getcwd(&mut saved_cwd)? } else { &[] };
     let (path, position) = WalkPath::new(root, cwd)?;
     let mut walker = Walker {
-        path, flags, follow_root, root_end: position.end, callback, root_device: 0,
+        path, flags, follow_root, root_end: position.end, callback, root_device: 0, keep_descriptor,
         allow_long: allow_pair && flags & FTW_CHDIR == 0,
         levels: Buffer::new(), directory: None,
     };
@@ -185,6 +203,7 @@ struct Walker<F> {
     callback: F,
     root_device: u32,
     allow_long: bool,
+    keep_descriptor: bool,
     // The active directory is the last level. Its ancestors have saved cookies.
     levels: Buffer<Level>,
     directory: Option<Directory>,
@@ -195,7 +214,7 @@ enum Next {
     Done(i32),
 }
 
-impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
+impl<F: FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control> Walker<F> {
     fn run(&mut self, mut path: Position) -> Result<i32, u32> {
         loop {
             if let Control::Stop(result) = self.visit(path)? {
@@ -233,7 +252,9 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
         }
     }
 
-    fn report(&mut self, path: Position, info: &Stat, visit: Visit) -> Result<Control, u32> {
+    fn report(
+        &mut self, path: Position, info: &Stat, visit: Visit, opened: Option<i32>,
+    ) -> Result<Control, u32> {
         if self.flags & FTW_CHDIR != 0 {
             let parent = if path.base == 0 { b"/" } else { &self.path.bytes[..path.base] };
             chdir(parent)?;
@@ -242,7 +263,13 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
         // Each component is NUL-free and every position reserves its terminator.
         let name = unsafe { CStr::from_bytes_with_nul_unchecked(&self.path.bytes[self.path.start..=path.end]) };
         let location = Location { base: (path.base - self.path.start) as i32, level: self.levels.len() as i32 };
-        Ok((self.callback)(name, info, visit, location))
+        let target = if let Some(fd) = opened {
+            Target::Directory(fd)
+        } else {
+            let (directory, start) = self.directory.as_ref().map_or((AT_FDCWD, 0), |dir| (dir.0, path.base));
+            Target::Entry { directory, name: &self.path.bytes[start..path.end] }
+        };
+        Ok((self.callback)(name, info, visit, location, target))
     }
 
     fn open_directory(&self, level: Level, parent: Option<&Directory>) -> Result<Directory, u32> {
@@ -297,16 +324,16 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
             return Ok(Control::Continue);
         }
         if visit != Visit::Directory {
-            return self.report(path, &info, visit);
+            return self.report(path, &info, visit, None);
         }
         let after = self.flags & FTW_DEPTH != 0;
         let identity = Identity::from(info);
         if self.levels.iter().any(|level| level.identity == identity) {
-            return self.report(path, &info, Visit::Cycle);
+            return self.report(path, &info, Visit::Cycle, None);
         }
         if other_device && self.flags & FTW_XDEV != 0 {
             let visit = if after { Visit::DirectoryAfter } else { Visit::Directory };
-            return self.report(path, &info, visit);
+            return self.report(path, &info, visit, None);
         }
         let long = path.end >= PATH_MAX;
         let relative = long || (self.allow_long && !self.physical(path) && self.directory.is_some());
@@ -321,14 +348,14 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
         }
         let directory = match opened {
             Ok(directory) => directory,
-            Err(EACCES) if !self.levels.is_empty() => return self.report(path, &info, Visit::Unreadable),
+            Err(EACCES) if !self.levels.is_empty() => return self.report(path, &info, Visit::Unreadable, None),
             Err(error) => return Err(error),
         };
         if relative {
             self.suspend_directory()?;
         }
         if !after {
-            let control = self.report(path, &info, Visit::Directory)?;
+            let control = self.report(path, &info, Visit::Directory, Some(directory.0))?;
             if control != Control::Continue {
                 return Ok(control);
             }
@@ -357,8 +384,14 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location) -> Control> Walker<F> {
             self.levels.truncate(self.levels.len() - 1);
             if self.flags & FTW_DEPTH != 0 {
                 let info = fstat(fd)?;
-                drop(self.directory.take());
-                if let Control::Stop(result) = self.report(level.path, &info, Visit::DirectoryAfter)? {
+                let directory = if self.keep_descriptor {
+                    self.directory.take()
+                } else {
+                    drop(self.directory.take());
+                    None
+                };
+                let descriptor = directory.as_ref().map(|directory| directory.0);
+                if let Control::Stop(result) = self.report(level.path, &info, Visit::DirectoryAfter, descriptor)? {
                     return Ok(Next::Done(result));
                 }
             } else {

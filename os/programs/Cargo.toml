@@ -81,6 +81,16 @@ test = false
 bench = false
 
 [[bin]]
+name = "chown"
+test = false
+bench = false
+
+[[bin]]
+name = "chgrp"
+test = false
+bench = false
+
+[[bin]]
 name = "tail"
 test = false
 bench = false

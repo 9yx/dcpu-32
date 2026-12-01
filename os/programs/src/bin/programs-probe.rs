@@ -172,6 +172,19 @@ fn run(start: &Startup<'_>) -> i32 {
         ]).unwrap();
         return 0;
     }
+    if option == Some(b"--file-owner") {
+        let path = start.operands().nth(1).unwrap();
+        let info = dcpu32_user::lstat(path).unwrap();
+        write_all(1, number(info.st_uid.into(), &mut [0; 20])).unwrap();
+        write_all(1, b":").unwrap();
+        write_all(1, number(info.st_gid.into(), &mut [0; 20])).unwrap();
+        write_all(1, b"\n").unwrap();
+        return 0;
+    }
+    if option == Some(b"--deep-ownership") {
+        check_deep_ownership(start.operands().nth(1) == Some(b"create"));
+        return 0;
+    }
     if option == Some(b"--chmod-fixture") {
         use dcpu32_user::{chown, close, openat, symlink, AT_FDCWD, O_CREAT, O_WRONLY};
 
@@ -350,4 +363,33 @@ fn run(start: &Startup<'_>) -> i32 {
     write_all(2, number((status >> 8) as u64, &mut [0; 20])).unwrap();
     write_all(2, b"\n").unwrap();
     (status >> 8) as i32
+}
+
+fn check_deep_ownership(create: bool) {
+    use dcpu32_user::{close, fstat, fstatat, mkdirat, open, openat, O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY};
+
+    let name = [b'd'; 220];
+    if create {
+        mkdir(b"/tmp/deep-owner", 0o755).unwrap();
+    }
+    let mut directory = open(b"/tmp/deep-owner", O_RDONLY | O_DIRECTORY).unwrap();
+    for _ in 0..6 {
+        if create {
+            mkdirat(directory, &name, 0o755).unwrap();
+        }
+        let child = openat(directory, &name, O_RDONLY | O_DIRECTORY, 0).unwrap();
+        close(directory).unwrap();
+        directory = child;
+        if !create {
+            let info = fstat(directory).unwrap();
+            assert_eq!((info.st_uid, info.st_gid), (3000, 3100));
+        }
+    }
+    if create {
+        close(openat(directory, b"leaf", O_CREAT | O_WRONLY, 0o644).unwrap()).unwrap();
+    } else {
+        let info = fstatat(directory, b"leaf", 0).unwrap();
+        assert_eq!((info.st_uid, info.st_gid), (3000, 3100));
+    }
+    close(directory).unwrap();
 }

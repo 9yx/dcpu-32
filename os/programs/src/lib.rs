@@ -31,6 +31,8 @@ pub mod io;
 #[cfg(target_arch = "dcpu32")]
 pub mod kill_command;
 #[cfg(target_arch = "dcpu32")]
+pub mod ownership;
+#[cfg(target_arch = "dcpu32")]
 pub mod file_copy;
 #[cfg(target_arch = "dcpu32")]
 pub mod file_remove;
