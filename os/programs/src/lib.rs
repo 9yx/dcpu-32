@@ -1,7 +1,7 @@
 #![no_std]
 
-#[cfg(any(target_arch = "dcpu32", test))]
-pub mod accounts;
+#[cfg(target_arch = "dcpu32")]
+pub use dcpu32_user::accounts;
 pub mod calendar;
 pub mod calendar_format;
 pub mod count;

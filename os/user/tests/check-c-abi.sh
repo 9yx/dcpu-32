@@ -28,6 +28,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <ftw.h>
 #include <glob.h>
 #include <grp.h>
+#include <pwd.h>
 #include <signal.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -45,6 +46,12 @@ trap 'rm -rf "$tmp"' EXIT
 #include <sys/times.h>
 #include <sys/resource.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
+_Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
+               "passwd record ABI");
+_Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,
+                        default: 0) &&
+               _Generic(&getpwuid_r, int (*)(uid_t, struct passwd *, char *, size_t, struct passwd **): 1,
+                        default: 0), "passwd lookup ABI");
 _Static_assert(sizeof(sem_t) == 4 && _Alignof(sem_t) == 4, "semaphore ABI");
 _Static_assert(SEM_VALUE_MAX == INT_MAX, "semaphore value range");
 _Static_assert(_Generic(&sem_open, sem_t *(*)(const char *, int, ...): 1, default: 0), "sem_open ABI");
@@ -567,6 +574,10 @@ LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=
     "$root/os/user/tests/glob.s" -o "$tmp/glob.o"
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/glob" \
     "$tmp/glob.o" "$out/$target/release/examples/libdcpu32c.a"
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/passwd.s" -o "$tmp/passwd.o"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/passwd" \
+    "$tmp/passwd.o" "$out/$target/release/examples/libdcpu32c.a"
 
 LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
     "$root/os/user/tests/crt-main.s" -o "$tmp/main.o"
@@ -584,6 +595,14 @@ while [ "$index" -ge 0 ]; do
 done
 ln -s /tmp/stream/new "$tmp/catalog-link"
 tar --format=ustar -C "$tmp" -cf "$tmp/crt.ustar" bin catalog catalog-link
+mkdir "$tmp/etc"
+{
+    printf 'wide:x:2000:10:'
+    printf '%0400d' 0
+    printf ':/home/wide:/bin/sh\nalice:x:1000:10:Alice:/home/alice:/bin/sh'
+} > "$tmp/etc/passwd"
+chmod 600 "$tmp/etc/passwd"
+tar --format=ustar --owner=0 --group=0 -C "$tmp" -cf "$tmp/passwd.ustar" etc
 bins="$out/$target/release"
 for server in posix-server posix-server-9p; do
     set --
@@ -594,6 +613,11 @@ for server in posix-server posix-server-9p; do
     "$emulator" run "$tmp/glob.bin" 5000000 --ram-mib 16 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'glob ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$tmp/passwd" "$bins/$server" "$tmp/passwd.bin" "$@"
+    "$emulator" run "$tmp/passwd.bin" 9000000 --ram-mib 16 \
+        --disk-ro "$tmp/passwd.ustar" > "$tmp/out" 2> "$tmp/status"
+    printf 'passwd ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
 done
 for server in posix-server posix-server-9p; do
