@@ -51,4 +51,25 @@ theorem pc26_destination (pc delta original : Word)
   unfold patch
   bv_decide
 
+/-- Every destination decodable from a PC18 field passes the linker's
+    alignment and signed byte-range checks, including at address wraparound. -/
+theorem pc18_encodable (pc field : Word) :
+    let target := relativeTarget pc 18 (field.toNat % 2^18)
+    let delta := target - (pc + 4)
+    delta &&& 3 = 0 ∧ (delta < 0x80000 ∨ 0xfff80000 ≤ delta) := by
+  dsimp only
+  unfold relativeTarget
+  have h := sx_field (n := 17) (by decide) field
+  bv_decide
+
+/-- PC26 has the same alignment requirement and a signed 28-bit byte range. -/
+theorem pc26_encodable (pc field : Word) :
+    let target := relativeTarget pc 26 (field.toNat % 2^26)
+    let delta := target - (pc + 4)
+    delta &&& 3 = 0 ∧ (delta < 0x8000000 ∨ 0xf8000000 ≤ delta) := by
+  dsimp only
+  unfold relativeTarget
+  have h := sx_field (n := 25) (by decide) field
+  bv_decide
+
 end Dcpu.NativeRelocations
