@@ -76,4 +76,63 @@ theorem memcmp_unequal_word_result (a b c d e f g h : UInt8)
     exact different (by simp [ha, hb, hc, eq])
   simp [hd]
 
+private theorem mismatch_append (m : RAM) (p q count tail : Nat) :
+    firstMismatch m p q (count + tail) =
+      (firstMismatch m p q count).orElse (fun _ =>
+        (firstMismatch m (p+count) (q+count) tail).map (count + ·)) := by
+  induction count generalizing p q with
+  | zero => simp [firstMismatch]
+  | succ k ih =>
+    simp only [Nat.succ_add, firstMismatch]
+    split
+    · rw [ih]
+      cases h : firstMismatch m (p+1) (q+1) k <;>
+        simp [Option.orElse, Option.map_map, Function.comp_def, Nat.add_assoc,
+          Nat.add_comm, Nat.add_left_comm]
+    · rfl
+
+private theorem scan_equal (x n : Nat) : scanWord x x n = none := by
+  induction n generalizing x with
+  | zero => rfl
+  | succ n ih => simp [scanWord, ih]
+
+/-- The aligned path visits successive LDW pairs (four per unrolled block),
+then uses byte comparisons for the remainder. Offsets are relative to p. -/
+private def scanWords (m : RAM) (p q tail : Nat) : Nat → Option Nat
+  | 0 => firstMismatch m p q tail
+  | k+1 =>
+    let x := readBytes m p 4
+    let y := readBytes m q 4
+    if x = y then (scanWords m (p+4) (q+4) tail k).map (4 + ·)
+    else scanWord x y 4
+
+private theorem mismatch_none_equal (m : RAM) (p q n : Nat)
+    (h : firstMismatch m p q n = none) : readBytes m p n = readBytes m q n := by
+  induction n generalizing p q with
+  | zero => rfl
+  | succ n ih =>
+    simp only [firstMismatch] at h
+    split at h
+    next eq =>
+      simp only [Option.map_eq_none_iff] at h
+      simp [readBytes, eq, ih _ _ h]
+    next => contradiction
+
+theorem memcmp_words_and_tail (m : RAM) (p q words tail : Nat) :
+    scanWords m p q tail words = firstMismatch m p q (4*words + tail) := by
+  induction words generalizing p q with
+  | zero => simp [scanWords]
+  | succ k ih =>
+    rw [show 4*(k+1)+tail = 4+(4*k+tail) by omega, mismatch_append]
+    simp only [scanWords]
+    split
+    next eq =>
+      rw [← memcmp_word_first_mismatch, eq, scan_equal, ih]
+      rfl
+    next ne =>
+      rw [memcmp_word_first_mismatch]
+      cases h : firstMismatch m p q 4 with
+      | none => exact False.elim (ne (mismatch_none_equal _ _ _ _ h))
+      | some _ => rfl
+
 end Dcpu
