@@ -957,7 +957,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.pread_buffer(caller, hi as usize)
             }
             PWRITE_BUFFER if header == PWRITE_BUFFER => self.pwrite_buffer(caller, fd, hi as usize),
-            WRITE_FILE_BUFFER if header == WRITE_FILE_BUFFER => {
+            WRITE_FILE_BUFFER if count == 0 || count == SOCKET_SEND_CAPPED as usize => {
                 self.write_buffer(caller, fd, hi as usize, false, None, &mut put)
             }
             WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, None, &mut put),
