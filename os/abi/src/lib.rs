@@ -127,6 +127,8 @@ pub const TIMER_SET_ABSOLUTE: u32 = 55;
 pub const TIMER_GETOVERRUN: u32 = 56;
 /// A selects self or waited descendants. B/C and X/Y carry 64-bit user and system microseconds.
 pub const PROCESS_USAGE: u32 = 59;
+/// A selects zero for self or a full PID. B/C return CPU microseconds and X returns the PID.
+pub const PROCESS_CPU_CLOCK: u32 = 85;
 /// B/C return or supply the soft and hard CPU limits in seconds.
 pub const CPU_LIMIT_GET: u32 = 60;
 pub const CPU_LIMIT_SET: u32 = 61;

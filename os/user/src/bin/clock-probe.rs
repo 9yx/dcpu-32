@@ -338,8 +338,63 @@ fn check_cpu_shares() {
     assert!(low >= 2_000 && high >= 3 * low);
 }
 
+fn check_cpu_clocks() {
+    use dcpu32_user::{
+        ffi, waitid, EOPNOTSUPP, ESRCH, P_PID, WEXITED, WNOWAIT,
+        time::{clock_getcpuclockid, timer_create, CLOCK_PROCESS_CPUTIME_ID},
+    };
+
+    let own = getpid().unwrap() as i32;
+    let parent_clock = clock_getcpuclockid(own).unwrap();
+    assert_eq!(clock_getcpuclockid(0), Ok(parent_clock));
+    assert_eq!(clock_getres(parent_clock), Ok(Timespec::new(0, 1000)));
+    assert_eq!(timer_create(parent_clock, None), Err(EOPNOTSUPP));
+    let usage = |clock| {
+        let time = clock_gettime(clock).unwrap();
+        time.tv_sec * 1_000_000 + i64::from(time.tv_nsec) / 1000
+    };
+    assert!(usage(parent_clock) <= usage(CLOCK_PROCESS_CPUTIME_ID));
+    let mut output = 7;
+    unsafe {
+        ffi::__dcpu_errno_location().write(99);
+        assert_eq!(ffi::clock_getcpuclockid(-1, &mut output), ESRCH as i32);
+        assert_eq!(ffi::__dcpu_errno_location().read(), 99);
+        assert_eq!(output, 7);
+        assert_eq!(ffi::clock_getcpuclockid(0, &mut output), 0);
+    }
+    assert_eq!(output, parent_clock);
+
+    let (reader, writer) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(writer).unwrap();
+        setuid(1000).unwrap();
+        assert_eq!(clock_getcpuclockid(own), Err(EPERM));
+        assert_eq!(clock_gettime(parent_clock), Err(EPERM));
+        assert_eq!(read(reader, &mut [0]), Ok(1));
+        close(reader).unwrap();
+        let start = usage(CLOCK_PROCESS_CPUTIME_ID);
+        while usage(CLOCK_PROCESS_CPUTIME_ID) - start < 1000 {
+            core::hint::spin_loop();
+        }
+        exit(0);
+    }
+    close(reader).unwrap();
+    let child_clock = clock_getcpuclockid(child).unwrap();
+    let before = usage(child_clock);
+    assert_eq!(write(writer, b"x"), Ok(1));
+    close(writer).unwrap();
+    let event = waitid(P_PID, child as u32, WEXITED | WNOWAIT).unwrap().unwrap();
+    assert_eq!(event.status, 0);
+    assert!(usage(child_clock) >= before + 1000);
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(clock_getcpuclockid(child), Err(ESRCH));
+    assert_eq!(clock_gettime(child_clock), Err(EINVAL));
+}
+
 fn run() -> i32 {
     check_process_times();
+    check_cpu_clocks();
     check_realtime();
     check_alarm();
     check_process_timers();

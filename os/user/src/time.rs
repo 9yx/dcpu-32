@@ -1,9 +1,10 @@
 //! POSIX time interfaces for the board's microsecond clocks.
 pub use crate::stat::Timespec;
 use crate::select::Timeval;
-use crate::{EINTR, EINVAL, EIO, EOVERFLOW};
+use crate::{EINTR, EINVAL, EIO, ENOTSUP, EOVERFLOW, ESRCH};
 use dcpu32_os_abi::{
-    ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US, PROCESS_TIMES, PROCESS_USAGE,
+    ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
+    PROCESS_CPU_CLOCK, PROCESS_TIMES, PROCESS_USAGE,
     SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
     TIMER_GETTIME, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
@@ -11,6 +12,7 @@ pub use dcpu32_os_abi::{RUSAGE_CHILDREN, RUSAGE_SELF};
 
 pub const CLOCK_MONOTONIC: i32 = 1;
 pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
 pub const TIMER_ABSTIME: u32 = 1;
 
 pub type TimerId = u32;
@@ -38,6 +40,10 @@ pub struct Itimerspec {
 }
 
 pub fn timer_create(clock: i32, notification: Option<TimerNotification>) -> Result<TimerId, u32> {
+    if let Some(pid) = cpu_clock_pid(clock) {
+        cpu_clock_micros(pid).map_err(clock_error)?;
+        return Err(ENOTSUP);
+    }
     let words = match notification {
         None => [SIGEV_DEFAULT, 0, 0, 0],
         Some(TimerNotification::None) => [SIGEV_NONE, 0, 0, 0],
@@ -141,7 +147,11 @@ fn read_operation(clock: i32) -> Result<u32, u32> {
 }
 
 pub fn clock_getres(clock: i32) -> Result<Timespec, u32> {
-    read_operation(clock)?;
+    if let Some(pid) = cpu_clock_pid(clock) {
+        cpu_clock_micros(pid).map_err(clock_error)?;
+    } else {
+        read_operation(clock)?;
+    }
     Ok(Timespec::new(0, 1000))
 }
 
@@ -149,11 +159,42 @@ pub fn clock_gettime(clock: i32) -> Result<Timespec, u32> {
     clock_micros(clock).map(from_micros)
 }
 
+/// Obtain a CPU clock bound to the full PID. Zero selects the calling process.
+pub fn clock_getcpuclockid(pid: i32) -> Result<i32, u32> {
+    let (_, pid) = cpu_clock_micros(pid as u32)?;
+    let pid = i32::try_from(pid).map_err(|_| EIO)?;
+    if pid == 0 {
+        return Err(EIO);
+    }
+    Ok(-pid)
+}
+
+fn cpu_clock_pid(clock: i32) -> Option<u32> {
+    match clock {
+        CLOCK_PROCESS_CPUTIME_ID => Some(0),
+        clock if clock < 0 => Some(clock.unsigned_abs()),
+        _ => None,
+    }
+}
+
+fn cpu_clock_micros(pid: u32) -> Result<(u64, u32), u32> {
+    let reply = crate::transport::invoke(PROCESS_CPU_CLOCK, pid, [0; 4]);
+    let [lo, hi, pid, _] = reply.words;
+    if reply.status == 0 { Ok((words_to_micros(lo, hi), pid)) } else { Err(errno(lo)) }
+}
+
+fn clock_error(error: u32) -> u32 {
+    if error == ESRCH { EINVAL } else { error }
+}
+
 pub fn monotonic_micros() -> Result<u64, u32> {
     clock_micros(CLOCK_MONOTONIC)
 }
 
 fn clock_micros(clock: i32) -> Result<u64, u32> {
+    if let Some(pid) = cpu_clock_pid(clock) {
+        return cpu_clock_micros(pid).map(|(micros, _)| micros).map_err(clock_error);
+    }
     let reply = crate::transport::invoke(read_operation(clock)?, 0, [0; 4]);
     if reply.status == 0 {
         Ok(words_to_micros(reply.words[0], reply.words[1]))

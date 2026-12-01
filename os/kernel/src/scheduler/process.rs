@@ -172,6 +172,11 @@ pub(super) fn argument_owner(task: &Task) -> Option<u32> {
         .then_some(ids.effective)
 }
 
+pub(super) fn visible_to(task: &Task, euid: u32) -> bool {
+    let ids = task.user_ids;
+    euid == 0 || euid == ids.real || euid == ids.effective
+}
+
 impl Kernel {
     pub(super) fn read_process_arguments(
         &mut self, caller: usize, pid: u32, address: u32, capacity: usize,
@@ -242,10 +247,10 @@ impl Kernel {
             if self.is_service(slot) || !listed(task) {
                 continue;
             }
-            let ids = task.user_ids;
-            if euid != 0 && euid != ids.real && euid != ids.effective {
+            if !visible_to(task, euid) {
                 continue;
             }
+            let ids = task.user_ids;
             if count == capacity {
                 return self.tasks[caller].error(EOVERFLOW);
             }

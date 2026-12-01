@@ -2,7 +2,7 @@
 use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPERM, EX, SERVER};
 use dcpu32_os_abi::{
     signal::{SIGALRM, SIGWAIT_INFO}, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
-    process::SNAPSHOT, FORK_CALLER, PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
+    process::SNAPSHOT, FORK_CALLER, PROCESS_CPU_CLOCK, PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
     sync::{NO_DEADLINE, WAIT_WORD, WAKE_WORD},
     TIMER_CREATE, TIMER_GETOVERRUN, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
@@ -13,7 +13,7 @@ const QUANTUM_US: u32 = 10_000;
 
 impl Context {
     pub(crate) fn clock_call(&self) -> bool {
-        matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_TIMES | FORK_CALLER | SNAPSHOT)
+        matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_CPU_CLOCK | PROCESS_TIMES | FORK_CALLER | SNAPSHOT)
             || (TIMER_CREATE..=TIMER_GETOVERRUN).contains(&self.regs[EX])
             || self.timed_receive() || self.timed_signal_wait() || self.timed_word_wait()
     }

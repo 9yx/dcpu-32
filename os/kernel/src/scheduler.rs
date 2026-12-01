@@ -1286,6 +1286,9 @@ impl Kernel {
             (dcpu32_os_abi::CLOCK_MONOTONIC_US, caller) => self.clock_reply(caller, self.clock_elapsed),
             (dcpu32_os_abi::PROCESS_TIMES, caller) => self.times_reply(caller),
             (dcpu32_os_abi::PROCESS_USAGE, caller) => self.usage_reply(caller, frame.regs[A] as i32),
+            (dcpu32_os_abi::PROCESS_CPU_CLOCK, caller) if !self.is_service(caller) => {
+                self.cpu_clock_reply(caller, frame.regs[A]);
+            }
             (op @ (dcpu32_os_abi::CPU_LIMIT_GET | dcpu32_os_abi::CPU_LIMIT_SET), caller)
                 if !self.is_service(caller) =>
             {

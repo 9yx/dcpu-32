@@ -1,8 +1,9 @@
 //! CPU accounting uses board samples supplied at trap and dispatch boundaries.
-use super::{Kernel, State};
+use super::{process::visible_to, Kernel, State};
 use dcpu32_os_abi::{signal::{SIGKILL, SIGXCPU}, CLK_TCK, CPU_LIMIT_SET, RLIM_INFINITY, RUSAGE_CHILDREN, RUSAGE_SELF};
 
 const EPERM: u32 = 1;
+const ESRCH: u32 = 3;
 const EINVAL: u32 = 22;
 const EOVERFLOW: u32 = 75;
 const MICROS_PER_TICK: u64 = 1_000_000 / CLK_TCK as u64;
@@ -158,6 +159,20 @@ impl Kernel {
             _ => return task.error(EINVAL),
         };
         task.frame.complete(0, 0, [user as u32, (user >> 32) as u32, system as u32, (system >> 32) as u32]);
+    }
+
+    pub(super) fn cpu_clock_reply(&mut self, caller: usize, pid: u32) {
+        let target = if pid == 0 { Some(caller) } else { self.process_slot(pid) };
+        let Some(target) = target else {
+            return self.tasks[caller].error(ESRCH);
+        };
+        let task = &self.tasks[target];
+        if !visible_to(task, self.tasks[caller].user_ids.effective) {
+            return self.tasks[caller].error(EPERM);
+        }
+        let pid = task.pid;
+        let micros = task.cpu_times.total_us();
+        self.tasks[caller].frame.complete(0, 0, [micros as u32, (micros >> 32) as u32, pid, 0]);
     }
 }
 

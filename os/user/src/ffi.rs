@@ -1846,6 +1846,22 @@ pub unsafe extern "C" fn clock_getres(clock: c_int, result: *mut crate::stat::Ti
 }
 
 /// # Safety
+/// A non-null result points to writable clockid_t storage.
+#[no_mangle]
+pub unsafe extern "C" fn clock_getcpuclockid(pid: c_int, result: *mut c_int) -> c_int {
+    if result.is_null() {
+        return EFAULT;
+    }
+    match crate::time::clock_getcpuclockid(pid) {
+        Ok(clock) => {
+            unsafe { result.write(clock) };
+            0
+        }
+        Err(error) => error as c_int,
+    }
+}
+
+/// # Safety
 /// The result points to writable timespec storage.
 #[no_mangle]
 pub unsafe extern "C" fn clock_gettime(clock: c_int, result: *mut crate::stat::Timespec) -> c_int {
