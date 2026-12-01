@@ -63,6 +63,7 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
     let mut dirs = Vec::<PathBuf>::new();
     let mut files = Vec::new();
     let mut whole = false;
+    let mut saved_states = Vec::new();
     let mut groups = 0u32;
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -77,6 +78,8 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             "-l" | "--library" => files.push((value()?, true, whole)),
             "--gc-sections" => opts.gc_sections = true,
             "--no-gc-sections" => opts.gc_sections = false,
+            "--push-state" => saved_states.push(whole),
+            "--pop-state" => whole = saved_states.pop().ok_or("unmatched --pop-state")?,
             "--whole-archive" => whole = true,
             "--no-whole-archive" => whole = false,
             "--start-group" | "-(" => groups += 1,

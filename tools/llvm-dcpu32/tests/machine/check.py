@@ -247,6 +247,21 @@ def main():
             if start != va or size != 4 or struct.unpack_from("<I", image, offset)[0] != 0xa3380000:
                 raise AssertionError("entry did not select the archive's strong definition")
 
+        # The inner pop forces extraction, the outer pop makes the second
+        # occurrence lazy. A second forced extraction would duplicate winner.
+        weak = work / "weak-entry.s"
+        weak.write_text(".text\n.weak winner\nwinner:\nNOP\n")
+        weak_obj = weak.with_suffix(".o")
+        run(*mc, weak, "-o", weak_obj, env=env)
+        run(TOOLS / "dcpu32-ld", "--entry=winner", "--gc-sections", weak_obj,
+            "--push-state", "--whole-archive", "--push-state", "--no-whole-archive",
+            "--pop-state", archive, "--pop-state", archive, "-o", linked)
+        image = linked.read_bytes()
+        phoff = struct.unpack_from("<I", image, 28)[0]
+        offset = struct.unpack_from("<I", image, phoff + 4)[0]
+        if struct.unpack_from("<I", image, offset)[0] != 0xa3380000:
+            raise AssertionError("nested linker state failed to select the strong RET")
+
         entry = work / "entry.o"
         run(*mc, HERE / "entry.s", "-o", entry, env=env)
         handler = work / "handler.bin"
