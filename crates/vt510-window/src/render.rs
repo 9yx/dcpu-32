@@ -327,10 +327,7 @@ mod tests {
 
     #[test]
     fn double_height_halves_reconstruct_bold_underlined_cell() {
-        let mut c = Cell {
-            ch: 'Q',
-            ..Cell::default()
-        };
+        let mut c = Cell::new('Q', Default::default());
         c.rendition.bold = true;
         c.rendition.underline = true;
         let single = paint_cell(c, LineSize::Single, None, true);
@@ -345,10 +342,7 @@ mod tests {
 
     #[test]
     fn blink_hide_cursor_and_reverse_are_compositional() {
-        let mut c = Cell {
-            ch: 'A',
-            ..Cell::default()
-        };
+        let mut c = Cell::new('A', Default::default());
         c.rendition.blink = true;
         assert_eq!(paint_cell(c, LineSize::Single, None, false), [0; 16]);
         c.rendition.inverse = true;

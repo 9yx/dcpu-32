@@ -16,16 +16,70 @@ pub struct Rendition {
     pub protected: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+pub(super) struct Glyph {
+    pub ch: char,
+    pub code: u8,
+}
+
+impl Glyph {
+    fn plain(ch: char) -> Self {
+        Self {
+            ch,
+            code: u8::try_from(ch as u32).unwrap_or(0x1b),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Cell {
     pub ch: char,
     pub rendition: Rendition,
+    // DEC page-memory code. None is an untouched blank, distinct from a written space.
+    code: Option<u8>,
 }
+
+impl Cell {
+    pub fn new(ch: char, rendition: Rendition) -> Self {
+        Self::draw(Glyph::plain(ch), rendition)
+    }
+
+    fn draw(glyph: Glyph, rendition: Rendition) -> Self {
+        Self {
+            ch: glyph.ch,
+            rendition,
+            code: Some(glyph.code),
+        }
+    }
+
+    fn checksum_word(self) -> Option<u16> {
+        let code = self.code?;
+        let r = self.rendition;
+        let attributes = (u16::from(r.protected) << 2)
+            | (u16::from(r.invisible) << 3)
+            | (u16::from(r.underline) << 4)
+            | (u16::from(r.inverse) << 5)
+            | (u16::from(r.blink) << 6)
+            | (u16::from(r.bold) << 7);
+        Some(u16::from(code) + attributes)
+    }
+}
+
+// Renderers compare visible cells to decide whether to redraw the frame.
+impl PartialEq for Cell {
+    fn eq(&self, other: &Self) -> bool {
+        self.ch == other.ch && self.rendition == other.rendition
+    }
+}
+
+impl Eq for Cell {}
+
 impl Default for Cell {
     fn default() -> Self {
         Self {
             ch: ' ',
             rendition: Rendition::default(),
+            code: None,
         }
     }
 }
@@ -452,6 +506,10 @@ impl Screen {
         self.clamp_col();
     }
     pub fn put(&mut self, ch: char) {
+        self.put_glyph(Glyph::plain(ch));
+    }
+
+    pub(super) fn put_glyph(&mut self, glyph: Glyph) {
         if self.wrap_pending && self.autowrap {
             self.cr();
             self.lf();
@@ -460,10 +518,8 @@ impl Screen {
         if self.insert_mode {
             self.insert_chars(1);
         }
-        self.pages[self.active].cells[self.row * self.cols + self.col] = Cell {
-            ch,
-            rendition: self.rendition,
-        };
+        self.pages[self.active].cells[self.row * self.cols + self.col] =
+            Cell::draw(glyph, self.rendition);
         if self.col < self.right_limit() {
             self.col += 1;
         } else {
@@ -665,10 +721,7 @@ impl Screen {
         self.wrap_pending = false;
     }
     pub fn alignment_test(&mut self) {
-        self.pages[self.active].cells.fill(Cell {
-            ch: 'E',
-            rendition: Rendition::default(),
-        });
+        self.pages[self.active].cells.fill(Cell::new('E', Rendition::default()));
         self.pages[self.active].sizes.fill(LineSize::Single);
         self.top = 0;
         self.bottom = self.rows - 1;
@@ -861,6 +914,36 @@ impl Screen {
         };
         (t <= b && l <= r).then_some([t, l, b, r])
     }
+
+    pub(super) fn checksum(&self, page: usize, area: [usize; 4]) -> u16 {
+        let (pages, bounds) = if page == 0 {
+            (&self.pages[..], [0, 0, self.rows - 1, self.cols - 1])
+        } else {
+            let [top, left, bottom, right] = area;
+            if (bottom != 0 && top > bottom) || (right != 0 && left > right) {
+                return 0;
+            }
+            let Some(bounds) = self.rectangle(area) else {
+                return 0;
+            };
+            let page = &self.pages[page.min(self.pages.len()) - 1];
+            (std::slice::from_ref(page), bounds)
+        };
+        let [top, left, bottom, right] = bounds;
+        let mut sum = 0u16;
+        for page in pages {
+            for row in top..=bottom {
+                let end = (right + 1).min(page.width(self.cols, row));
+                let base = row * self.cols;
+                for col in left..end {
+                    if let Some(word) = page.cells[base + col].checksum_word() {
+                        sum = sum.wrapping_sub(word);
+                    }
+                }
+            }
+        }
+        sum
+    }
     fn edit_area(&mut self, area: [usize; 4], rectangular: bool, mut edit: impl FnMut(&mut Cell)) {
         let Some([t, l, b, r]) = self.rectangle(area) else {
             return;
@@ -892,14 +975,16 @@ impl Screen {
                 *cell = Cell::default();
             } else if !cell.rendition.protected {
                 cell.ch = ' ';
+                cell.code = Some(b' ');
             }
         });
     }
     pub fn fill_rect(&mut self, area: [usize; 4], ch: char) {
-        let cell = Cell {
-            ch,
-            rendition: self.rendition,
-        };
+        self.fill_rect_glyph(area, Glyph::plain(ch));
+    }
+
+    pub(super) fn fill_rect_glyph(&mut self, area: [usize; 4], glyph: Glyph) {
+        let cell = Cell::draw(glyph, self.rendition);
         self.edit_area(area, true, |c| *c = cell);
     }
     pub fn copy_rect(&mut self, area: [usize; 4], dst_top: usize, dst_left: usize) {

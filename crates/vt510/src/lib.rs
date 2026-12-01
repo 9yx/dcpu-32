@@ -1,6 +1,7 @@
 //! Stateful byte-oriented DEC VT510 text terminal. The UART, renderer and
 //! keyboard frontend live outside the protocol and page model.
 #![forbid(unsafe_code)]
+mod checksum;
 mod keys;
 mod parser;
 mod presentation;
@@ -8,6 +9,7 @@ pub mod screen;
 mod status;
 pub use keys::Key;
 use parser::{Command, Event, Parser};
+use screen::Glyph;
 pub use screen::{Cell, CursorStyle, LineSize, Rendition, Screen};
 pub use status::Display;
 use status::{StatusLine, StatusType};
@@ -69,14 +71,18 @@ impl Default for Charsets {
 }
 
 impl Charsets {
-    fn map(&mut self, b: u8) -> Option<char> {
+    fn map(&mut self, b: u8) -> Option<Glyph> {
         let index = self
             .single
             .take()
             .unwrap_or(if b < 128 { self.gl } else { self.gr });
         let set = self.g[index];
         let c = b & 127;
-        match (set, c) {
+        if matches!(set, Set::Ascii) {
+            let code = if b == 0xa0 { 0x1b } else { c };
+            return (c != 0x7f).then_some(Glyph { ch: char::from(c), code });
+        }
+        let ch = match (set, c) {
             (Set::Latin1 | Set::Preferred(_), _) => Some(char::from(c | 128)),
             (Set::Supplemental(_, table), 32..=127) => table.chars().nth(usize::from(c - 32)),
             (_, 0x7f) => None,
@@ -97,7 +103,8 @@ impl Charsets {
                 .chars()
                 .nth((c - 0x5f) as usize),
             _ => Some(char::from(c)),
-        }
+        }?;
+        Some(Glyph { ch, code: checksum::memory_code(set, b) })
     }
 }
 
@@ -113,7 +120,7 @@ pub struct Terminal {
     parser: Parser,
     charsets: Charsets,
     saved_charsets: Charsets,
-    last_glyph: Option<char>,
+    last_glyph: Option<Glyph>,
     conformance: u16,
     lr_mode: bool,
     rectangular: bool,
@@ -175,7 +182,7 @@ impl Terminal {
         }
         let mut sets = self.charsets;
         sets.single = None;
-        (0xa0..=0xff).find(|&code| sets.map(code) == Some(ch))
+        (0xa0..=0xff).find(|&code| sets.map(code).is_some_and(|glyph| glyph.ch == ch))
     }
 
     /// Feed an arbitrary UART fragment. Replies have the selected 7- or
@@ -185,9 +192,9 @@ impl Terminal {
         for &byte in input {
             match self.parser.push(byte, self.screen.cols()) {
                 Some(Event::Graphic(b)) => {
-                    if let Some(ch) = self.charsets.map(b) {
-                        self.editor().put(ch);
-                        self.last_glyph = Some(ch);
+                    if let Some(glyph) = self.charsets.map(b) {
+                        self.editor().put_glyph(glyph);
+                        self.last_glyph = Some(glyph);
                     }
                 }
                 Some(Event::Control(b)) => self.control(b),
@@ -402,9 +409,9 @@ impl Terminal {
             (0, [0, 0], b's') if p == 0 => self.save(),
             (0, [0, 0], b'u') if p == 0 => self.restore(),
             (0, [0, 0], b'b') => {
-                if let Some(ch) = self.last_glyph {
+                if let Some(glyph) = self.last_glyph {
                     for _ in 0..n {
-                        s.put(ch);
+                        s.put_glyph(glyph);
                     }
                 }
             }
@@ -467,7 +474,11 @@ impl Terminal {
             (0, [b'*', 0], b'x') if p <= 2 => self.rectangular = p == 2,
             (0, [b'$', 0], b'z' | b'{') => s.erase_rect(rect(&c, 0), c.final_byte == b'{'),
             (0, [b'$', 0], b'x') if (32..=126).contains(&p) || (160..=255).contains(&p) => {
-                s.fill_rect(rect(&c, 1), char::from(p as u8));
+                let mut sets = self.charsets;
+                sets.single = None;
+                if let Some(glyph) = sets.map(p as u8) {
+                    s.fill_rect_glyph(rect(&c, 1), glyph);
+                }
             }
             (0, [b'$', 0], b'v') => s.copy_rect_pages(
                 rect(&c, 0),
@@ -497,6 +508,10 @@ impl Terminal {
             }
             (0, [b'$', 0], b'w') if self.conformance >= 63 && c.params() == [1] => {
                 self.cursor_report(out)
+            }
+            (0, [b'*', 0], b'y') if self.conformance == 64 && c.params().len() <= 6 => {
+                let sum = self.screen.checksum(c.param(1).into(), rect(&c, 2));
+                self.string_reply(&format!("{p}!~{sum:04X}"), out);
             }
             (0 | b'>' | b'=', [0, 0], b'c') if c.params() == [0] => self.identify(c.private, out),
             (0, [0, 0], b'n') if p == 5 => self.reply("0n", out),

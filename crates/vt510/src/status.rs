@@ -81,10 +81,10 @@ impl Display<'_> {
     fn status_cell(&self, col: usize) -> Cell {
         match &self.status {
             Row::Hidden => Cell::default(),
-            Row::Indicator(text) => Cell {
-                ch: text.as_bytes().get(col).map_or(' ', |&byte| char::from(byte)),
-                ..Cell::default()
-            },
+            Row::Indicator(text) => Cell::new(
+                text.as_bytes().get(col).map_or(' ', |&byte| char::from(byte)),
+                Default::default(),
+            ),
             Row::Host(editor) => editor.cells().get(col).copied().unwrap_or_default(),
         }
     }
