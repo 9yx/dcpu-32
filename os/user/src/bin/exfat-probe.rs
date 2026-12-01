@@ -818,18 +818,26 @@ fn check_placed_mount() -> i32 {
     );
     assert!(contains(b"/storage", b"data"));
     assert!(!contains(b"/storage/data", b"tmp"));
+    let namespace = statvfs(b"/").unwrap();
+    assert_eq!(namespace.f_flag, ST_RDONLY);
+    assert_eq!((namespace.f_blocks, namespace.f_bfree, namespace.f_ffree), (0, 0, 0));
+    assert_eq!(namespace.f_files, 2);
     for directory in [b"/".as_slice(), b"/storage"] {
         assert_eq!(dcpu32_user::access(directory, dcpu32_user::W_OK), Err(EROFS));
+        assert_eq!(statvfs(directory), Ok(namespace));
+        assert_eq!(stat(directory).unwrap().st_dev, namespace.f_fsid);
+        let fd = open(directory, O_RDONLY | O_DIRECTORY).unwrap();
+        assert_eq!(fstatvfs(fd), Ok(namespace));
+        close(fd).unwrap();
     }
     assert_eq!(
         dcpu32_user::access(b"/storage/data", dcpu32_user::W_OK),
         Ok(())
     );
     assert_eq!(open(b"/hello", O_RDONLY), Err(ENOENT));
-    assert_eq!(
-        statvfs(b"/storage/data").unwrap().f_flag & ST_NOSUID,
-        ST_NOSUID
-    );
+    let disk = statvfs(b"/storage/data").unwrap();
+    assert_eq!(disk.f_flag, ST_NOSUID);
+    assert!(disk.f_blocks > 0);
     assert_eq!(rmdir(b"/storage/data"), Err(EBUSY));
     assert_eq!(rename(b"/storage/data", b"/storage/other"), Err(EBUSY));
     assert_eq!(link(b"/storage/data/hello", b"/tmp/foreign"), Err(EXDEV));

@@ -3,8 +3,8 @@
 
 use core::ptr::addr_of_mut;
 use dcpu32_user::{
-    close, dup, exit, fcntl, fork, fstat, ftruncate, link, lseek, mkfifo, open, openat, pipe,
-    pread, read, stat, unlink, waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EINVAL, ENXIO,
+    close, dup, exit, fcntl, fork, fstat, fstatvfs, ftruncate, link, lseek, mkfifo, open, openat, pipe,
+    pread, read, stat, statvfs, unlink, waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EINVAL, ENOENT, ENXIO,
     ESPIPE, F_GETFL, F_SETFL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_SET, WNOHANG,
     poll::{poll, PollFd, POLLHUP, POLLIN},
     select::{select, FdSet, Timeval},
@@ -19,6 +19,7 @@ const FIFO: &[u8] = b"/tmp/events";
 const ALIAS: &[u8] = b"/tmp/alias";
 
 fn run() -> i32 {
+    let initial_space = statvfs(b"/tmp").unwrap();
     mkfifo(FIFO, 0o600).unwrap();
     inode_and_stream();
     rendezvous(O_RDONLY);
@@ -26,6 +27,7 @@ fn run() -> i32 {
     interrupted_open(false);
     interrupted_open(true);
     unlink(FIFO).unwrap();
+    assert_eq!(statvfs(b"/tmp"), Ok(initial_space));
     let message = b"FIFO ok\n";
     i32::from(write(1, message) != Ok(message.len()))
 }
@@ -36,6 +38,8 @@ fn inode_and_stream() {
     let input = openat(AT_FDCWD, FIFO, O_RDONLY | O_NONBLOCK | O_TRUNC, 0).unwrap();
     let path = stat(FIFO).unwrap();
     let file = fstat(input).unwrap();
+    let space = fstatvfs(input).unwrap();
+    assert_eq!(statvfs(FIFO), Ok(space));
     assert_eq!(file.st_mode & S_IFMT, S_IFIFO);
     assert_eq!((file.st_dev, file.st_ino), (path.st_dev, path.st_ino));
     assert_eq!(lseek(input, 0, SEEK_SET), Err(ESPIPE));
@@ -62,7 +66,12 @@ fn inode_and_stream() {
 
     unlink(FIFO).unwrap();
     unlink(ALIAS).unwrap();
+    assert_eq!(statvfs(FIFO), Err(ENOENT));
+    assert_eq!(fstatvfs(duplicate), Ok(space));
     mkfifo(FIFO, 0o600).unwrap();
+    let both = fstatvfs(duplicate).unwrap();
+    assert_eq!(both.f_bfree + 1, space.f_bfree);
+    assert_eq!(both.f_ffree + 1, space.f_ffree);
     assert_ne!(stat(FIFO).unwrap().st_ino, file.st_ino);
     assert_eq!(open(FIFO, O_WRONLY | O_NONBLOCK), Err(ENXIO));
     assert_eq!(write(output, &[42; 701]), Ok(701));
@@ -86,6 +95,7 @@ fn inode_and_stream() {
     assert_select_readable(duplicate);
     assert_eq!(read(duplicate, &mut bytes), Ok(0));
     close(duplicate).unwrap();
+    assert_eq!(statvfs(FIFO), Ok(space));
 }
 
 fn assert_ready(fd: i32, events: i16) {

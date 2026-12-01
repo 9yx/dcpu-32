@@ -10,6 +10,7 @@ use crate::{
 pub(super) const DISK_QID: u64 = 1 << 61;
 const ANCESTOR_QID: u64 = 1 << 60;
 pub(super) const DISK_DEVICE: u32 = 3;
+pub(super) const NAMESPACE_SUPER_MAGIC: u32 = u32::from_le_bytes(*b"NMSP");
 
 pub(super) fn mounted_stat(qid: Qid, mut stat: Stat) -> Stat {
     if stat.st_dev == 1 {
@@ -163,7 +164,20 @@ where
     }
 
     fn stat_fs(&mut self, node: Self::Node) -> Result<StatFs, u32> {
-        self.tree.stat_fs(node.disk(ENOTSUP)?)
+        match node {
+            PlacedNode::Disk(node) => self.tree.stat_fs(node),
+            PlacedNode::Ancestor(_) => Ok(StatFs {
+                kind: NAMESPACE_SUPER_MAGIC,
+                block_size: dcpu32_os_abi::vm::PAGE_SIZE,
+                blocks: 0,
+                blocks_free: 0,
+                blocks_available: 0,
+                files: self.path.split(|&byte| byte == b'/').count() as u64,
+                files_free: 0,
+                id: 1,
+                name_max: crate::dirent::NAME_MAX as u32,
+            }),
+        }
     }
 
     fn shared_extent(&mut self, node: Self::Node, acquire: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
