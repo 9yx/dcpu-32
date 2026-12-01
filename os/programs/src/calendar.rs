@@ -1,7 +1,7 @@
 //! Gregorian date conversion and POSIX TZ rules for guest utilities.
+use dcpu32_user::calendar::{civil_from_days, days_from_civil, CivilTime, SECONDS_PER_DAY as DAY};
 use dcpu32_user::stat::Timespec;
 
-const DAY: i64 = 86_400;
 const MONTH_LENGTHS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 pub fn parse_date(input: &[u8], timezone: &[u8]) -> Option<Timespec> {
@@ -101,15 +101,10 @@ impl<'a> LocalTime<'a> {
         }
         let zone = Zone::parse(timezone)?;
         let (west, name) = zone.at(epoch);
-        let local = epoch - west;
-        let days = local.div_euclid(DAY);
-        let within = local.rem_euclid(DAY);
-        let (year, month, day) = civil_from_days(days);
-        Some(Self {
-            epoch, days, year, month: month as usize, day, hour: within / 3600,
-            minute: within % 3600 / 60, second: within % 60, weekday: (days + 4).rem_euclid(7) as usize,
-            year_day: days - days_from_civil(year, 1, 1), offset: -west, zone: name,
-        })
+        let CivilTime { days, year, month, day, hour, minute, second, weekday, year_day } =
+            CivilTime::from_epoch(epoch - west);
+        Some(Self { epoch, days, year, month, day, hour, minute, second, weekday, year_day,
+            offset: -west, zone: name })
     }
 
     pub(crate) fn iso_weekday(&self) -> i64 {
@@ -150,28 +145,6 @@ fn civil_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second
         return None;
     }
     Some(days_from_civil(year, month, day) * DAY + hour * 3600 + minute * 60 + second.min(59))
-}
-
-// Shift the calendar to March so every 400-year era has the same shape.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let within = year.rem_euclid(400);
-    let month = if month > 2 { month - 3 } else { month + 9 };
-    let day_of_year = (153 * month + 2) / 5 + day - 1;
-    era * 146_097 + 365 * within + within / 4 - within / 100 + day_of_year - 719_468
-}
-
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let day = days.rem_euclid(146_097);
-    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
-    let day_of_year = day - (365 * year + year / 4 - year / 100);
-    let march_month = (5 * day_of_year + 2) / 153;
-    let month_day = day_of_year - (153 * march_month + 2) / 5 + 1;
-    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 };
-    (era * 400 + year + i64::from(month <= 2), month, month_day)
 }
 
 fn year_at(days: i64) -> i64 {

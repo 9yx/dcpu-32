@@ -9,6 +9,7 @@ pub mod archive;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod allocator;
 pub mod block;
+pub mod calendar;
 pub mod config;
 mod credentials;
 mod descriptors;

@@ -1,0 +1,62 @@
+//! Proleptic Gregorian calendar arithmetic shared by libc and guest utilities.
+
+pub const SECONDS_PER_DAY: i64 = 86_400;
+
+/// A Unix timestamp split into calendar fields at UTC offset zero.
+pub struct CivilTime {
+    pub days: i64,
+    pub year: i64,
+    pub month: usize,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    /// Sunday is zero.
+    pub weekday: usize,
+    /// The first day of the year is zero.
+    pub year_day: i64,
+}
+
+impl CivilTime {
+    pub fn from_epoch(seconds: i64) -> Self {
+        let days = seconds.div_euclid(SECONDS_PER_DAY);
+        let within = seconds.rem_euclid(SECONDS_PER_DAY);
+        let (year, month, day) = civil_from_days(days);
+        Self {
+            days,
+            year,
+            month: month as usize,
+            day,
+            hour: within / 3600,
+            minute: within % 3600 / 60,
+            second: within % 60,
+            weekday: (days + 4).rem_euclid(7) as usize,
+            year_day: days - days_from_civil(year, 1, 1),
+        }
+    }
+}
+
+// Shift the calendar to March so every 400-year era has the same shape.
+/// Days relative to the Unix epoch for a valid proleptic Gregorian date.
+/// The year must be within the range of an i64 Unix timestamp.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let within = year.rem_euclid(400);
+    let month = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month + 2) / 5 + day - 1;
+    era * 146_097 + 365 * within + within / 4 - within / 100 + day_of_year - 719_468
+}
+
+/// Proleptic Gregorian date for a day in the i64 Unix timestamp range.
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day = days.rem_euclid(146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day_of_year = day - (365 * year + year / 4 - year / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let month_day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 };
+    (era * 400 + year + i64::from(month <= 2), month, month_day)
+}

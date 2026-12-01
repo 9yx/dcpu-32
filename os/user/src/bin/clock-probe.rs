@@ -430,7 +430,56 @@ fn check_cpu_timers() {
     sigprocmask(SIG_SETMASK, Some(old)).unwrap();
 }
 
+fn check_utc_calendar() {
+    use core::{ffi::CStr, mem::MaybeUninit};
+    use dcpu32_user::calendar::{days_from_civil, SECONDS_PER_DAY};
+    use dcpu32_user::ffi::{self, gmtime, gmtime_r, Tm};
+    use dcpu32_user::{ENOENT, EOVERFLOW};
+
+    let errno = ffi::__dcpu_errno_location();
+    unsafe { errno.write(ENOENT as i32) };
+    assert_eq!(core::mem::size_of::<Tm>(), 44);
+    assert_eq!(core::mem::offset_of!(Tm, tm_zone), 40);
+    let mut buffer = MaybeUninit::<Tm>::uninit();
+    let output = buffer.as_mut_ptr();
+    for (time, date, clock, weekday, year_day) in [
+        (-2_203_891_200, (0, 2, 1), (0, 0, 0), 4, 59), // 1900-03-01
+        (-1, (69, 11, 31), (23, 59, 59), 3, 364),
+        (0, (70, 0, 1), (0, 0, 0), 4, 0),
+        (951_782_400, (100, 1, 29), (0, 0, 0), 2, 59), // 2000-02-29
+        (2_147_483_648, (138, 0, 19), (3, 14, 8), 2, 18),
+    ] {
+        assert_eq!(unsafe { gmtime_r(&time, output) }, output);
+        let value = unsafe { &*output };
+        assert_eq!((value.tm_year, value.tm_mon, value.tm_mday), date);
+        assert_eq!((value.tm_hour, value.tm_min, value.tm_sec), clock);
+        assert_eq!((value.tm_wday, value.tm_yday), (weekday, year_day));
+        assert_eq!((value.tm_isdst, value.tm_gmtoff), (0, 0));
+        assert_eq!(unsafe { CStr::from_ptr(value.tm_zone) }.to_bytes(), b"UTC");
+    }
+    let static_output = unsafe { gmtime(&0) };
+    assert!(!static_output.is_null());
+    assert_eq!(unsafe { (*static_output).tm_year }, 70);
+    assert_eq!(unsafe { gmtime(&-1) }, static_output);
+    assert_eq!(unsafe { (*static_output).tm_year }, 69);
+    assert_eq!(unsafe { errno.read() }, ENOENT as i32);
+
+    assert!(unsafe { gmtime_r(&i64::MAX, output) }.is_null());
+    assert_eq!(unsafe { errno.read() }, EOVERFLOW as i32);
+    assert_eq!(unsafe { (*output).tm_year }, 138);
+
+    let year = i64::from(i32::MAX) + 1900;
+    let last = days_from_civil(year + 1, 1, 1) * SECONDS_PER_DAY - 1;
+    assert_eq!(unsafe { gmtime_r(&last, output) }, output);
+    assert_eq!(unsafe { (*output).tm_year }, i32::MAX);
+    assert!(unsafe { gmtime_r(&(last + 1), output) }.is_null());
+    assert_eq!(unsafe { errno.read() }, EOVERFLOW as i32);
+    assert!(unsafe { gmtime(&i64::MIN) }.is_null());
+    assert_eq!(unsafe { errno.read() }, EOVERFLOW as i32);
+}
+
 fn run() -> i32 {
+    check_utc_calendar();
     check_process_times();
     check_cpu_clocks();
     check_cpu_timers();

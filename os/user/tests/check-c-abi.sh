@@ -55,6 +55,11 @@ _Static_assert(_Generic(&uname, int (*)(struct utsname *): 1, default: 0) &&
                __builtin_offsetof(struct utsname, machine) == 260, "uname ABI");
 _Static_assert(_Generic(&gethostname, int (*)(char *, size_t): 1, default: 0) &&
                HOST_NAME_MAX >= _POSIX_HOST_NAME_MAX, "hostname ABI");
+_Static_assert(_Generic(&gmtime, struct tm *(*)(const time_t *): 1, default: 0) &&
+               _Generic(&gmtime_r, struct tm *(*)(const time_t *, struct tm *): 1, default: 0) &&
+               sizeof(struct tm) == 44 && _Alignof(struct tm) == 4 &&
+               __builtin_offsetof(struct tm, tm_gmtoff) == 36 &&
+               __builtin_offsetof(struct tm, tm_zone) == 40, "UTC calendar ABI");
 _Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
                "passwd record ABI");
 _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,
