@@ -35,7 +35,7 @@ impl Terminal {
                 Set::Preferred(_) => b'<',
                 Set::Supplemental(code, _) => code,
             };
-            if matches!(set, Set::Latin1 | Set::Preferred(true) | Set::Supplemental(..)) {
+            if set.has_96_positions() {
                 sizes |= 1 << index;
             }
             designations.push(char::from(code));

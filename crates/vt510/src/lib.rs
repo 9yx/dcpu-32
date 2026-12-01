@@ -30,6 +30,10 @@ enum Set {
 }
 
 impl Set {
+    fn has_96_positions(self) -> bool {
+        matches!(self, Self::Latin1 | Self::Preferred(true) | Self::Supplemental(..))
+    }
+
     fn designate(wide: bool, code: &[u8]) -> Option<Self> {
         Some(match (wide, code) {
             (_, b"<") => Self::Preferred(wide),
@@ -70,18 +74,20 @@ impl Charsets {
     fn map(&mut self, b: u8) -> Option<Glyph> {
         let index = self
             .single
-            .take()
             .unwrap_or(if b < 128 { self.gl } else { self.gr });
         let set = self.g[index];
         let c = b & 127;
+        if c == 0x7f && !set.has_96_positions() {
+            return None;
+        }
+        self.single = None;
         if matches!(set, Set::Ascii) {
             let code = if b == 0xa0 { 0x1b } else { c };
-            return (c != 0x7f).then_some(Glyph { ch: char::from(c), code });
+            return Some(Glyph { ch: char::from(c), code });
         }
         let ch = match (set, c) {
             (Set::Latin1 | Set::Preferred(_), _) => Some(char::from(c | 128)),
             (Set::Supplemental(_, table), 32..=127) => Some(table[usize::from(c - 32)]),
-            (_, 0x7f) => None,
             (Set::DecSupplemental, 0x20) => Some(' '),
             (Set::DecSupplemental, _) => Some(match c {
                 0x28 => '¤',
@@ -743,6 +749,22 @@ mod tests {
         assert_eq!(t.feed(b"\x1b[2,q\x1b G\x9bc"), b"\x1b[?6c");
         assert_eq!(t.feed(b"\x9b5,q\x9bc\x9b>c"), b"\x9b?62;1;2;7;8;9c\x9b>61;10;1c");
         assert_eq!(t.feed(b"\x1bc\x1b[c"), b"\x1b[?64;1;6;21;42c");
+    }
+
+    #[test]
+    fn ignored_delete_preserves_single_shift_until_a_graphic_is_written() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b*0\x1bN\x7f");
+        assert_eq!(t.screen.cursor(), (0, 0));
+        t.feed(b"qq");
+        assert_eq!(text(&t, 0, 2), "─q");
+
+        // A 96-character G3 maps DEL to its last character and consumes SS3.
+        t.feed(b"\x1b/A\x1bO\x7fq");
+        assert_eq!(text(&t, 0, 4), "─qÿq");
+        // UPSS designated as a 94-character set also ignores DEL.
+        t.feed(b"\x1b*<\x1bN\x7fAA");
+        assert_eq!(text(&t, 0, 6), "─qÿqÁA");
     }
 
     #[test]
