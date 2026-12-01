@@ -204,7 +204,8 @@ impl<'a> ArchiveMount<'a> {
             return Ok(RemoteHandle::new(slot));
         }
         let walked = self.walk(path)?;
-        let live = self.mutable_root || self.root_is_exfat || stat.st_dev == super::placed::DISK_DEVICE;
+        let live = self.mutable_root || self.root_is_exfat
+            || matches!(stat.st_dev, super::placed::DISK_DEVICE | super::boot::PROC_DEVICE);
         let directory = directory.then(|| if live {
             Directory::Anchor(walked)
         } else {
@@ -391,7 +392,7 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn nosuid(&mut self, object: RemoteObject<'_>) -> Result<bool, u32> {
         match self.file_system_stats(object) {
-            Ok(stats) => Ok(stats.kind == super::EXFAT_SUPER_MAGIC),
+            Ok(stats) => Ok(matches!(stats.kind, super::EXFAT_SUPER_MAGIC | super::boot::PROC_SUPER_MAGIC)),
             Err(38 | crate::ENOTSUP) => Ok(false), // ENOSYS or EOPNOTSUPP
             Err(error) => Err(error),
         }
@@ -400,12 +401,15 @@ impl ArchivePort for ArchiveMount<'_> {
     fn statvfs(&mut self, object: RemoteObject<'_>) -> Result<crate::statvfs::StatVfs, u32> {
         use crate::statvfs::{StatVfs, ST_NOSUID, ST_RDONLY};
         let stats = self.file_system_stats(object)?;
-        let root = self.root()?;
-        let (_, attributes) = self.client.getattr(root, self.device)?;
-        let mut flags = if attributes.st_mode & 0o222 == 0 { ST_RDONLY } else { 0 };
-        if stats.kind == super::EXFAT_SUPER_MAGIC {
-            flags |= ST_NOSUID;
-        }
+        let flags = if stats.kind == super::boot::PROC_SUPER_MAGIC {
+            ST_RDONLY | ST_NOSUID
+        } else {
+            let root = self.root()?;
+            let (_, attributes) = self.client.getattr(root, self.device)?;
+            let writable = if attributes.st_mode & 0o222 == 0 { ST_RDONLY } else { 0 };
+            let nosuid = if stats.kind == super::EXFAT_SUPER_MAGIC { ST_NOSUID } else { 0 };
+            writable | nosuid
+        };
         Ok(StatVfs {
             f_bsize: stats.block_size,
             f_frsize: stats.block_size,

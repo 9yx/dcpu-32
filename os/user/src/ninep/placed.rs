@@ -12,8 +12,12 @@ const ANCESTOR_QID: u64 = 1 << 60;
 pub(super) const DISK_DEVICE: u32 = 3;
 
 pub(super) fn mounted_stat(qid: Qid, mut stat: Stat) -> Stat {
-    if stat.st_dev == 1 && qid.path & DISK_QID != 0 {
-        stat.st_dev = DISK_DEVICE;
+    if stat.st_dev == 1 {
+        if qid.path & super::boot::PROC_QID != 0 {
+            stat.st_dev = super::boot::PROC_DEVICE;
+        } else if qid.path & DISK_QID != 0 {
+            stat.st_dev = DISK_DEVICE;
+        }
     }
     stat
 }

@@ -31,7 +31,7 @@ with TemporaryDirectory() as directory:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"/bin/cat /alias\nexit $?\n"))
     for data in (b"abc and the first disk\n", b"abc and the second disk\n"):
         with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as archive:
-            for name, mode in (("bin", 0o755), ("locked", 0o700), ("tmp", 0o755)):
+            for name, mode in (("bin", 0o755), ("locked", 0o700), ("tmp", 0o755), ("proc", 0o755)):
                 entry = tarfile.TarInfo(name)
                 entry.type = tarfile.DIRTYPE
                 entry.mode = mode
@@ -39,6 +39,7 @@ with TemporaryDirectory() as directory:
             file(archive, "bin/cat", Path(cat).read_bytes(), 0o755)
             file(archive, "data", data)
             file(archive, "locked/visible", b"public file in a private directory\n")
+            file(archive, "proc/shadow", b"backing file masked by the process export\n")
             alias = tarfile.TarInfo("alias")
             alias.type = tarfile.SYMTYPE
             alias.linkname = "data"
@@ -54,4 +55,4 @@ with TemporaryDirectory() as directory:
         b"$ /bin/cat /alias\nsh: /bin/cat: cannot execute\n$ exit $?\nconsole: stopped\n"
     ), result
 
-print("POSIX cat over isolated 9P, shared descriptions, access checks and archive death passed")
+print("POSIX cat, process status and visibility, shared descriptions and archive recovery over 9P passed")

@@ -1008,7 +1008,7 @@ impl Kernel {
         let frame = self.tasks[self.current].frame;
         match (frame.regs[EX], self.current) {
             (0, _) => self.terminate(ChildStatus::Exited(frame.regs[A] as i32)),
-            (process_abi::SNAPSHOT, caller) if !self.is_service(caller) => {
+            (process_abi::SNAPSHOT, caller) if !self.is_service(caller) || caller == ARCHIVE_SLOT => {
                 self.snapshot_processes(caller, frame.regs[A], frame.regs[B] as usize, frame.regs[C], &mut transfer);
             }
             (process_abi::READ_ARGUMENTS, caller) if !self.is_service(caller) => {
@@ -1982,6 +1982,43 @@ mod tests {
         k.queue_signal(CLIENT, dcpu32_os_abi::signal::SIGUSR1).unwrap();
         run(&mut k, SERVER, COPY_TO_CALLER, pid, [0x70000, 4, 0, 0]);
         assert_eq!(k.tasks[SERVER].frame.payload()[0], EAGAIN);
+    }
+
+    #[test]
+    fn archive_process_snapshot_requires_a_live_application_request() {
+        use process_abi::{ProcessStatus, RECORD_BYTES, SNAPSHOT, SNAPSHOT_WITH_GROUPS, SNAPSHOT_LONG};
+
+        let mut kernel = boot_four_with_archive(true);
+        kernel.tasks[CLIENT].user_ids = UserIds { real: 1000, effective: 1000, saved: 1000 };
+        let request = [MAX_TASKS as u32, SNAPSHOT_WITH_GROUPS, 0, 0];
+        run(&mut kernel, ARCHIVE_SLOT, SNAPSHOT, 0x70000, request);
+        assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload()[0], EPERM);
+
+        run(&mut kernel, CLIENT, CALL_WRITE_BUFFER, SERVER_PID, [42, 0, 0x50000, 16]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [17, 0, 0x60000, 128]);
+        run(&mut kernel, ARCHIVE_SLOT, 2, 0, [0; 4]);
+        run(&mut kernel, ARCHIVE_SLOT, SNAPSHOT, 0x70000, [MAX_TASKS as u32, SNAPSHOT_LONG, 0, 0]);
+        assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload()[0], EPERM);
+
+        kernel.current = ARCHIVE_SLOT;
+        let mut frame = kernel.tasks[ARCHIVE_SLOT].frame;
+        frame.complete(SNAPSHOT, 0x70000, request);
+        let mut copied = false;
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+            let BufferOperation::WriteUser { root, address, bytes } = operation else { unreachable!() };
+            assert_eq!((root, address, bytes.len()), (0x4000, 0x70000, RECORD_BYTES));
+            let row = ProcessStatus::decode(bytes.try_into().unwrap());
+            assert_eq!((row.pid, row.euid), (1, 1000));
+            copied = true;
+            Ok(())
+        });
+        assert!(copied);
+        assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload(), [1, RECORD_BYTES as u32, 0, 0]);
+
+        kernel.reply_owner[SERVER] = None;
+        run(&mut kernel, ARCHIVE_SLOT, SNAPSHOT, 0x70000, request);
+        assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload()[0], EPERM);
     }
 
     #[test]

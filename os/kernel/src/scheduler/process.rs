@@ -1,6 +1,6 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
-use super::{task_slot, BufferOperation, Kernel, State, Task, ECHILD, EINVAL, SERVER};
+use super::{task_slot, BufferOperation, Kernel, State, Task, ARCHIVE_SLOT, ECHILD, EINVAL, SERVER};
 use dcpu32_os_abi::process::{
     ProcessDetail, ProcessStatus, WaitChannel, ARGUMENT_BYTES, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED,
     LEGACY_RECORD_BYTES, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_LONG,
@@ -205,6 +205,24 @@ impl Kernel {
         &mut self, caller: usize, address: u32, capacity: usize, version: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
+        let viewer = if caller == ARCHIVE_SLOT && self.is_service(caller) {
+            if version != SNAPSHOT_WITH_GROUPS {
+                return self.tasks[caller].error(EPERM);
+            }
+            // Only the archive exchange nested inside a live POSIX call may
+            // borrow the application's process visibility.
+            let Some(viewer) = self.reply_owner[SERVER].filter(|&viewer| {
+                self.reply_owner[caller] == Some(SERVER)
+                    && self.tasks[SERVER].state == State::AwaitingReply
+                    && !self.is_service(viewer)
+                    && self.tasks[viewer].state == State::AwaitingReply
+            }) else {
+                return self.tasks[caller].error(EPERM);
+            };
+            viewer
+        } else {
+            caller
+        };
         if capacity > MAX_TASKS {
             return self.tasks[caller].error(EINVAL);
         }
@@ -218,7 +236,7 @@ impl Kernel {
         };
         let mut records = [0; MAX_TASKS * LONG_RECORD_BYTES];
         let mut count = 0;
-        let euid = self.tasks[caller].user_ids.effective;
+        let euid = self.tasks[viewer].user_ids.effective;
         for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
             if self.is_service(slot) || !listed(task) {
                 continue;

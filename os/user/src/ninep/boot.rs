@@ -1,21 +1,33 @@
 //! Dispatch between the boot filesystem exports in one authenticated session.
+use core::cell::RefCell;
+
 use super::{
     tmpfs::ExportNode, ArchiveExport, Create, DirectoryEntry, Qid,
     SetAttributes, StatFs, TmpExport, Tree,
 };
-use crate::{archive::BlockDevice, stat::Stat, EXDEV};
+use crate::{archive::BlockDevice, dirent::DT_DIR, stat::Stat, EBUSY, ENOENT, EXDEV};
+
+mod proc;
+pub(super) use proc::{PROC_DEVICE, PROC_QID, PROC_SUPER_MAGIC};
+use proc::{ProcExport, ProcNode, Snapshot, SnapshotRows};
+
+const PROC_ROOT_COOKIE: u64 = 1 << 62;
 
 #[derive(Clone, Copy)]
 pub enum BootNode<N> {
     Root(N),
     Tmp(ExportNode),
+    Proc(ProcNode),
 }
 
 /// The POSIX service is the sole caller of the boot endpoint. It applies
 /// the individual process credentials before accessing these exports.
 pub struct BootTrees<'a, A: Tree> {
     root: A,
+    root_node: Option<A::Node>,
     tmp: TmpExport<'a>,
+    proc: ProcExport<'a>,
+    case_insensitive: bool,
 }
 
 pub type BootExports<'a, D> = BootTrees<'a, ArchiveExport<'a, D>>;
@@ -34,7 +46,10 @@ impl<'a, A: Tree> BootTrees<'a, A> {
     pub const fn with_root(root: A, ram: &'a mut [u8]) -> Self {
         Self {
             root,
+            root_node: None,
             tmp: TmpExport::new(ram, 0, 0, &[]),
+            proc: ProcExport(None),
+            case_insensitive: false,
         }
     }
 
@@ -47,6 +62,29 @@ impl<'a, A: Tree> BootTrees<'a, A> {
         self.tmp.install_shared_ram(ram)?;
         Ok(self)
     }
+
+    pub fn with_process_snapshot(
+        mut self, snapshot: Snapshot, rows: &'a mut SnapshotRows, case_insensitive: bool,
+    ) -> Self {
+        self.proc = ProcExport(Some((snapshot, RefCell::new(rows))));
+        self.case_insensitive = case_insensitive;
+        self
+    }
+
+    fn has_proc_child(&self, node: A::Node) -> bool {
+        self.proc.0.is_some() && self.root_node.is_some_and(|root| self.root.qid(root).path == self.root.qid(node).path)
+    }
+
+    fn protect_proc(&self, node: BootNode<A::Node>, name: &[u8]) -> Result<(), u32> {
+        if proc_name(name, self.case_insensitive) && matches!(node, BootNode::Root(id) if self.has_proc_child(id)) {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+}
+
+fn proc_name(name: &[u8], case_insensitive: bool) -> bool {
+    name == b"proc" || (case_insensitive && name.eq_ignore_ascii_case(b"proc"))
 }
 
 macro_rules! visit {
@@ -54,6 +92,17 @@ macro_rules! visit {
         match $node {
             BootNode::Root(id) => $self.root.$method(id $(, $arg)*),
             BootNode::Tmp(id) => $self.tmp.$method(id $(, $arg)*),
+            BootNode::Proc(id) => $self.proc.$method(id $(, $arg)*),
+        }
+    };
+}
+
+macro_rules! remap {
+    ($self:ident, $node:ident, $method:ident $(, $arg:expr)*) => {
+        match $node {
+            BootNode::Root(id) => $self.root.$method(id $(, $arg)*).map(BootNode::Root),
+            BootNode::Tmp(id) => $self.tmp.$method(id $(, $arg)*).map(BootNode::Tmp),
+            BootNode::Proc(id) => $self.proc.$method(id $(, $arg)*).map(BootNode::Proc),
         }
     };
 }
@@ -65,20 +114,27 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         if export == b"tmp" {
             self.tmp.attach(user, uid, b"").map(BootNode::Tmp)
         } else {
-            self.root.attach(user, uid, export).map(BootNode::Root)
+            let root = self.root.attach(user, uid, export)?;
+            self.root_node = Some(root);
+            Ok(BootNode::Root(root))
         }
     }
 
     fn walk(&mut self, parent: Self::Node, name: &[u8]) -> Result<Self::Node, u32> {
         match parent {
+            BootNode::Root(id) if proc_name(name, self.case_insensitive) && self.has_proc_child(id) => {
+                Ok(BootNode::Proc(ProcNode::Root))
+            }
             BootNode::Root(id) => self.root.walk(id, name).map(BootNode::Root),
             BootNode::Tmp(id) => self.tmp.walk(id, name).map(BootNode::Tmp),
+            BootNode::Proc(ProcNode::Root) if name == b".." => self.root_node.map(BootNode::Root).ok_or(ENOENT),
+            BootNode::Proc(id) => self.proc.walk(id, name).map(BootNode::Proc),
         }
     }
 
     fn qid(&self, node: Self::Node) -> Qid {
         let mut qid = visit!(self, node, qid);
-        // Qid.path identifies objects across both trees in the session.
+        // Qid.path identifies objects across the exports in the session.
         if matches!(node, BootNode::Tmp(_)) {
             qid.path |= 1 << 63;
         }
@@ -87,6 +143,10 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
 
     fn stat(&self, node: Self::Node) -> Stat {
         visit!(self, node, stat)
+    }
+
+    fn getattr(&self, node: Self::Node) -> Result<Stat, u32> {
+        visit!(self, node, getattr)
     }
 
     fn stat_fs(&mut self, node: Self::Node) -> Result<StatFs, u32> {
@@ -130,53 +190,51 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
     }
 
     fn create(&mut self, node: Self::Node, request: Create<'_>) -> Result<Self::Node, u32> {
-        match node {
-            BootNode::Root(id) => self.root.create(id, request).map(BootNode::Root),
-            BootNode::Tmp(id) => self.tmp.create(id, request).map(BootNode::Tmp),
-        }
+        self.protect_proc(node, request.name)?;
+        remap!(self, node, create, request)
     }
 
     fn unlink(&mut self, node: Self::Node, name: &[u8], directory: bool) -> Result<(), u32> {
+        self.protect_proc(node, name)?;
         visit!(self, node, unlink, name, directory)
     }
 
     fn mknod_socket(
         &mut self, node: Self::Node, name: &[u8], mode: u32, gid: u32,
     ) -> Result<Self::Node, u32> {
-        match node {
-            BootNode::Root(id) => self.root.mknod_socket(id, name, mode, gid).map(BootNode::Root),
-            BootNode::Tmp(id) => self.tmp.mknod_socket(id, name, mode, gid).map(BootNode::Tmp),
-        }
+        self.protect_proc(node, name)?;
+        remap!(self, node, mknod_socket, name, mode, gid)
     }
 
     fn mknod_fifo(
         &mut self, node: Self::Node, name: &[u8], mode: u32, gid: u32,
     ) -> Result<Self::Node, u32> {
-        match node {
-            BootNode::Root(id) => self.root.mknod_fifo(id, name, mode, gid).map(BootNode::Root),
-            BootNode::Tmp(id) => self.tmp.mknod_fifo(id, name, mode, gid).map(BootNode::Tmp),
-        }
+        self.protect_proc(node, name)?;
+        remap!(self, node, mknod_fifo, name, mode, gid)
     }
 
     fn symlink(&mut self, node: Self::Node, name: &[u8], target: &[u8], gid: u32) -> Result<Self::Node, u32> {
-        match node {
-            BootNode::Root(id) => self.root.symlink(id, name, target, gid).map(BootNode::Root),
-            BootNode::Tmp(id) => self.tmp.symlink(id, name, target, gid).map(BootNode::Tmp),
-        }
+        self.protect_proc(node, name)?;
+        remap!(self, node, symlink, name, target, gid)
     }
 
     fn link(&mut self, directory: Self::Node, target: Self::Node, name: &[u8]) -> Result<(), u32> {
+        self.protect_proc(directory, name)?;
         match (directory, target) {
             (BootNode::Tmp(directory), BootNode::Tmp(target)) => self.tmp.link(directory, target, name),
             (BootNode::Root(directory), BootNode::Root(target)) => self.root.link(directory, target, name),
+            (BootNode::Proc(directory), BootNode::Proc(target)) => self.proc.link(directory, target, name),
             _ => Err(EXDEV),
         }
     }
 
     fn rename(&mut self, old: (Self::Node, &[u8]), new: (Self::Node, &[u8])) -> Result<(), u32> {
+        self.protect_proc(old.0, old.1)?;
+        self.protect_proc(new.0, new.1)?;
         match (old, new) {
             ((BootNode::Tmp(old), from), (BootNode::Tmp(new), to)) => self.tmp.rename((old, from), (new, to)),
             ((BootNode::Root(old), from), (BootNode::Root(new), to)) => self.root.rename((old, from), (new, to)),
+            ((BootNode::Proc(old), from), (BootNode::Proc(new), to)) => self.proc.rename((old, from), (new, to)),
             _ => Err(EXDEV),
         }
     }
@@ -205,11 +263,32 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         &mut self, node: Self::Node, offset: u64, mut emit: impl FnMut(DirectoryEntry<'_>) -> bool,
     ) -> Result<(), u32> {
         match node {
+            BootNode::Root(id) if self.has_proc_child(id) => {
+                if offset == PROC_ROOT_COOKIE {
+                    return Ok(());
+                }
+                let mut stopped = false;
+                let case_insensitive = self.case_insensitive;
+                self.root.visit_directory(id, offset, |entry| {
+                    if proc_name(entry.name, case_insensitive) {
+                        return true;
+                    }
+                    stopped = !emit(entry);
+                    !stopped
+                })?;
+                if !stopped {
+                    emit(DirectoryEntry {
+                        qid: self.proc.qid(ProcNode::Root), next: PROC_ROOT_COOKIE, kind: DT_DIR, name: b"proc",
+                    });
+                }
+                Ok(())
+            }
             BootNode::Root(id) => self.root.visit_directory(id, offset, emit),
             BootNode::Tmp(id) => self.tmp.visit_directory(id, offset, |mut entry| {
                 entry.qid.path |= 1 << 63;
                 emit(entry)
             }),
+            BootNode::Proc(id) => self.proc.visit_directory(id, offset, emit),
         }
     }
 }

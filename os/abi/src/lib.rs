@@ -41,7 +41,7 @@ pub fn boot_mount_member(path: &[u8]) -> Option<&[u8]> {
     }
     let mut components = member.split(|&byte| byte == b'/');
     let first = components.next()?;
-    if first.eq_ignore_ascii_case(b"tmp") || first.eq_ignore_ascii_case(b"dev") {
+    if [b"tmp".as_slice(), b"dev", b"proc"].iter().any(|name| first.eq_ignore_ascii_case(name)) {
         return None;
     }
     core::iter::once(first).chain(components)

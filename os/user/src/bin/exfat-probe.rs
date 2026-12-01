@@ -25,6 +25,11 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
     if let Some(start) = unsafe { start.as_ref() } {
         let args = unsafe { Args::from_start(start) }.unwrap();
         match args.get(1) {
+            Some(b"--proc") => {
+                check_process_mount();
+                write(1, b"exFAT /proc overlay ok\n").unwrap();
+                exit(0);
+            }
             Some(b"--map") => {
                 if stat(b"/storage/data/hello").is_ok() {
                     check_shared_mapping(b"/storage/data/map-source", b"/storage/data/map-renamed");
@@ -59,6 +64,43 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
         }
     }
     exit(run())
+}
+
+fn check_process_mount() {
+    let proc = stat(b"/proc").unwrap();
+    assert_eq!(stat(b"/PrOc"), Ok(proc));
+    assert_ne!(proc.st_dev, stat(b"/").unwrap().st_dev);
+    assert_eq!(statvfs(b"/PrOc").unwrap().f_flag & (ST_RDONLY | ST_NOSUID), ST_RDONLY | ST_NOSUID);
+    let file = open(b"/PROC/1/status", O_RDONLY).unwrap();
+    let mut name = [0; 5];
+    assert_eq!(read(file, &mut name), Ok(5));
+    assert_eq!(&name, b"Name:");
+    close(file).unwrap();
+
+    let mut entry = [DirEntry::EMPTY; 1];
+    let processes = open(b"/PROC", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(read_dir(processes, &mut entry, 0), Ok(1));
+    assert_eq!(entry[0].name(), b"1");
+    close(processes).unwrap();
+
+    let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
+    let mut count = 0;
+    while read_dir(root, &mut entry, 0).unwrap() == 1 {
+        if entry[0].name().eq_ignore_ascii_case(b"proc") {
+            assert_eq!(entry[0].name(), b"proc");
+            assert_eq!(entry[0].d_ino, proc.st_ino);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 1);
+    close(root).unwrap();
+
+    let busy = Err(dcpu32_user::EBUSY);
+    assert_eq!(rmdir(b"/pRoC"), busy);
+    assert_eq!(rename(b"/PrOc", b"/proc-moved"), busy);
+    mkdir(b"/proc-other", 0o755).unwrap();
+    assert_eq!(rename(b"/proc-other", b"/PRoC"), busy);
+    rmdir(b"/proc-other").unwrap();
 }
 
 #[panic_handler]

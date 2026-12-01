@@ -12,7 +12,7 @@ from time import monotonic, sleep
 from zlib import crc32
 
 
-def fixture(path, programs, text):
+def fixture(path, programs, text, proc_collision=False):
     with path.open("wb") as disk:
         disk.truncate(16 << 20)
     run(["mkfs.exfat", "-L", "DCPU", str(path)], capture_output=True, check=True)
@@ -55,6 +55,9 @@ def fixture(path, programs, text):
     bin_start = reserve(files + bytes(size - len(files)))
     end = next(i for i in range(root, root + size, 32) if data[i] == 0)
     data[end:end + 192] = entry("bin", bin_start, size, True) + entry("hello", text_start, len(text))
+    if proc_collision:
+        shadow = b"disk entry shadowed by /proc\n"
+        data[end + 192:end + 288] = entry("PrOc", reserve(shadow), len(shadow))
     data[112] = 255
     path.write_bytes(data)
     run(["fsck.exfat", "-n", str(path)], capture_output=True, check=True)
@@ -555,7 +558,8 @@ with TemporaryDirectory() as directory:
     disk = directory / "root.img"
     events = directory / "uart.events"
     text = b"isolated exFAT POSIX read\n"
-    fixture(disk, [("cat", Path(cat).read_bytes()), ("exfat-probe", Path(probe).read_bytes())], text)
+    programs = [("cat", Path(cat).read_bytes()), ("exfat-probe", Path(probe).read_bytes())]
+    fixture(disk, programs, text)
     def boot(commands, mode, image_path=image, steps=55_000_000):
         events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
         return run(
@@ -578,6 +582,19 @@ with TemporaryDirectory() as directory:
                                  b"$ exit $?\nconsole: stopped\n"), result
 
     regular_disk = disk
+    disk = directory / "proc-overlay.img"
+    fixture(disk, programs, text, proc_collision=True)
+    commands = b"/bin/exfat-probe --proc\nexit $?\n"
+    result = boot(commands, "--disk")
+    assert result.stdout == (b"$ /bin/exfat-probe --proc\nexFAT /proc overlay ok\n"
+                             b"$ exit $?\nconsole: stopped\n"), result
+    if mounted:
+        command = b"/storage/data/bin/cat /proc/1/status"
+        result = boot(command + b"\nexit $?\n", "--disk-ro", mounted[0])
+        assert b"\nPid:\t1\n" in result.stdout, result
+        assert result.stdout.endswith(b"$ exit $?\nconsole: stopped\n"), result
+    run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
+    disk = regular_disk
     disk = directory / "deep-create.img"
     disk.write_bytes(regular_disk.read_bytes())
     result = boot(b": > /deep-create-probe\n/bin/exfat-probe\nexit $?\n", "--disk", steps=70_000_000)

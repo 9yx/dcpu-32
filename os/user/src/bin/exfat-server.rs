@@ -5,6 +5,7 @@ use dcpu32_os_abi::{BOOT_ARCHIVE_CONFIG, BOOT_MOUNT_PATH_BYTES};
 use dcpu32_user::{
     exfat::{Filesystem, RepairCursor, UpcaseTable},
     ninep::{BootTrees, ExfatExport, ExfatNodes, PlacedTree},
+    process::{self, ProcessStatus, MAX_TASKS},
     time::{clock_gettime, CLOCK_REALTIME},
     SharedRam, SharedTmpRam,
 };
@@ -20,6 +21,7 @@ static mut UPCASE: UpcaseTable = [0; 65536];
 static mut NODES: ExfatNodes = ExfatNodes::new();
 static mut TEXFAT_OWNERS: [u8; 128 * 1024] = [0; 128 * 1024];
 static mut TEXFAT_STACK: [RepairCursor; 512] = [RepairCursor::new(); 512];
+static mut PROCESS_ROWS: [ProcessStatus; MAX_TASKS] = [ProcessStatus::EMPTY; MAX_TASKS];
 
 fn run() -> i32 {
     let disk = disk::PioDisk;
@@ -44,7 +46,11 @@ fn run() -> i32 {
         Ok(storage) => storage,
         Err(error) => return error as i32,
     };
-    let trees = BootTrees::with_root(storage, &mut []).with_clock(|| clock_gettime(CLOCK_REALTIME));
+    // This single-threaded service lends the rows to its sole session for life.
+    let rows = unsafe { &mut *core::ptr::addr_of_mut!(PROCESS_ROWS) };
+    let trees = BootTrees::with_root(storage, &mut [])
+        .with_clock(|| clock_gettime(CLOCK_REALTIME))
+        .with_process_snapshot(process::snapshot, rows, end == b"/".len());
     let trees = match SharedTmpRam::allocate().and_then(|ram| trees.with_shared_tmpfs(ram)) {
         Ok(trees) => trees,
         Err(error) => return error as i32,

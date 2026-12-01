@@ -45,7 +45,7 @@ fn build_with_clients(
     mount_at: &[u8],
 ) -> Result<Vec<u8>, String> {
     if boot_mount_member(mount_at).is_none() || (mount_at != b"/" && archive.is_none()) {
-        return Err("mount path must be absolute, canonical, outside /tmp and /dev, and backed by --archive".into());
+        return Err("mount path must be absolute, canonical, outside /tmp, /dev and /proc, and backed by --archive".into());
     }
     if graphics.is_some() && archive.is_none() {
         return Err("graphics profile requires the 9P archive profile".into());
@@ -302,6 +302,7 @@ mod tests {
             assert_eq!(pte(&image, root, BOOT_ARCHIVE_CONFIG), 0);
         }
         assert!(build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[], b"/tmp/disk").is_err());
+        assert!(build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[], b"/PROC/disk").is_err());
         assert!(build_with_clients(&elf, &elf, &elf, None, None, &[], path).is_err());
     }
 

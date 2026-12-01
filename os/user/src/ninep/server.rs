@@ -32,8 +32,11 @@ pub trait Tree {
     fn walk(&mut self, parent: Self::Node, name: &[u8]) -> Result<Self::Node, u32>;
     fn qid(&self, node: Self::Node) -> Qid;
     fn stat(&self, node: Self::Node) -> Stat;
-    fn stat_open(&self, node: Self::Node, _io_node: Self::Node) -> Result<Stat, u32> {
+    fn getattr(&self, node: Self::Node) -> Result<Stat, u32> {
         Ok(self.stat(node))
+    }
+    fn stat_open(&self, node: Self::Node, _io_node: Self::Node) -> Result<Stat, u32> {
+        self.getattr(node)
     }
     fn stat_fs(&mut self, _node: Self::Node) -> Result<StatFs, u32> {
         Err(ENOSYS)
@@ -428,7 +431,7 @@ impl<T: Tree> Session<T> {
                 let entry = self.entry(fid)?;
                 let stat = match entry.opened {
                     Some((_, io_node)) => self.tree.stat_open(entry.node, io_node)?,
-                    None => self.tree.stat(entry.node),
+                    None => self.tree.getattr(entry.node)?,
                 };
                 attributes::encode(payload, mask, self.tree.qid(entry.node), stat).ok_or(EOVERFLOW)?
             }
