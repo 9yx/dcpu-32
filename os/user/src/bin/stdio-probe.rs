@@ -23,6 +23,7 @@ fn run() -> i32 {
     unsafe {
         buffered_file();
         memory_streams();
+        growing_memory_stream();
         append_and_reopen();
         pipe_streams();
         formatted();
@@ -115,6 +116,69 @@ unsafe fn memory_streams() {
     assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);
     assert!(fmemopen(capacity.as_mut_ptr().cast(), 3, c"wx".as_ptr()).is_null());
     assert_eq!(&capacity, b"ab#");
+}
+
+unsafe fn growing_memory_stream() {
+    use dcpu32_user::ffi::{free, open_memstream};
+
+    let mut buffer: *mut c_char = ptr::null_mut();
+    let mut length = usize::MAX;
+    assert!(open_memstream(ptr::null_mut(), &mut length).is_null());
+    assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);
+    assert_eq!(length, usize::MAX);
+
+    let stream = open_memstream(&mut buffer, &mut length);
+    assert!(!stream.is_null());
+    assert_eq!(fflush(ptr::null_mut()), 0);
+    assert_eq!(length, 0);
+    assert!(!buffer.is_null());
+    assert_eq!(*buffer, 0);
+    assert_eq!(fileno(stream), -1);
+    assert_eq!(__dcpu_errno_location().read(), EBADF as i32);
+
+    let content = b"hello\0world";
+    assert_eq!(fwrite(content.as_ptr().cast(), 1, content.len(), stream), content.len());
+    assert_eq!(fflush(stream), 0);
+    assert_eq!(length, content.len());
+    assert_eq!(fseeko(stream, 2, SEEK_SET as i32), 0);
+    assert_eq!(fputc(b'!' as i32, stream), b'!' as i32);
+    assert_eq!(fflush(stream), 0);
+    assert_eq!(length, 3);
+    assert_eq!(core::slice::from_raw_parts(buffer.cast::<u8>(), 12), b"he!lo\0world\0");
+
+    assert_eq!(fseeko(stream, 0, SEEK_END as i32), 0);
+    assert_eq!(ftello(stream), 11);
+    assert_eq!(fseeko(stream, 2048, SEEK_SET as i32), 0);
+    assert_eq!(fflush(stream), 0);
+    assert_eq!(length, 11);
+    assert_eq!(fputc(b'Z' as i32, stream), b'Z' as i32);
+    assert_eq!(fclose(stream), 0);
+    assert_eq!(length, 2049);
+    let bytes = core::slice::from_raw_parts(buffer.cast::<u8>(), length + 1);
+    assert_eq!(&bytes[..11], b"he!lo\0world");
+    assert!(bytes[11..2048].iter().all(|&byte| byte == 0));
+    assert_eq!(&bytes[2048..], b"Z\0");
+
+    let file = fopen(c"/tmp/memstream-copy".as_ptr(), c"wb+".as_ptr());
+    assert!(!file.is_null());
+    assert_eq!(fwrite(buffer.cast(), 1, length, file), length);
+    rewind(file);
+    let mut readback = [0; 2049];
+    assert_eq!(fread(readback.as_mut_ptr().cast(), 1, length, file), length);
+    assert_eq!(&readback, &bytes[..length]);
+    assert_eq!(fclose(file), 0);
+    unlink(b"/tmp/memstream-copy").unwrap();
+    free(buffer.cast());
+
+    let stream = open_memstream(&mut buffer, &mut length);
+    assert!(!stream.is_null());
+    assert_eq!(setvbuf(stream, ptr::null_mut(), FULL, 32), 0);
+    assert_eq!(fwrite(content.as_ptr().cast(), 1, content.len(), stream), content.len());
+    assert_eq!(fseeko(stream, 2, SEEK_SET as i32), 0);
+    assert_eq!(fclose(stream), 0);
+    assert_eq!(length, 2);
+    assert_eq!(core::slice::from_raw_parts(buffer.cast::<u8>(), 12), b"hello\0world\0");
+    free(buffer.cast());
 }
 
 unsafe fn temporary_names() {

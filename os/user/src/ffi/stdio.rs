@@ -4,9 +4,11 @@
 //! A caller must keep stream arguments and C data ranges valid for the call.
 mod line;
 mod memory;
+mod memstream;
 mod print;
 pub use line::{getdelim, getline};
 pub use memory::fmemopen;
+pub use memstream::open_memstream;
 pub use print::*;
 
 use core::{
@@ -52,6 +54,7 @@ enum Backing {
     Closed,
     Descriptor(c_int),
     Memory(memory::Memory),
+    Memstream(memstream::Memstream),
 }
 
 /// Opaque C FILE, stored in its owning address space.
@@ -76,6 +79,14 @@ impl File {
             backing, access, mode, used: false, supplied: ptr::null_mut(), capacity: BUFSIZ,
             storage: [0; BUFSIZ], state: Stream::new(),
         }
+    }
+
+    fn flush(&mut self, index: usize) -> Result<(), u32> {
+        self.with_io(index, |state, io, buffer, _| state.flush(io, buffer))?;
+        if let Backing::Memstream(memory) = &self.backing {
+            memory.publish();
+        }
+        Ok(())
     }
 
     fn with_io<T>(
@@ -150,6 +161,7 @@ impl Descriptor for Io<'_> {
                 unsafe { crate::client::read_into(*fd, bytes.as_mut_ptr().cast(), bytes.len()) }
             }
             Backing::Memory(buffer) => buffer.read(bytes),
+            Backing::Memstream(_) => Err(EBADF),
             Backing::Closed => Err(EBADF),
         }
     }
@@ -158,6 +170,7 @@ impl Descriptor for Io<'_> {
         match self.backing {
             Backing::Descriptor(fd) => crate::write(*fd, bytes),
             Backing::Memory(buffer) => buffer.write(bytes),
+            Backing::Memstream(buffer) => buffer.write(bytes),
             Backing::Closed => Err(EBADF),
         }
     }
@@ -166,6 +179,7 @@ impl Descriptor for Io<'_> {
         match self.backing {
             Backing::Descriptor(fd) => crate::lseek(*fd, offset, whence),
             Backing::Memory(buffer) => buffer.seek(offset, whence),
+            Backing::Memstream(buffer) => buffer.seek(offset, whence),
             Backing::Closed => Err(EBADF),
         }
     }
@@ -174,6 +188,7 @@ impl Descriptor for Io<'_> {
         match self.backing {
             Backing::Descriptor(fd) => crate::fstat(*fd).map(|info| info.st_size),
             Backing::Memory(buffer) => buffer.size(),
+            Backing::Memstream(buffer) => Ok(buffer.length() as i64),
             Backing::Closed => Err(EBADF),
         }
     }
@@ -186,11 +201,15 @@ fn flush_streams(lines_only: bool, except: Option<usize>) -> Result<(), u32> {
             continue;
         }
         let file = unsafe { &mut *slot(index) };
-        if !matches!(file.backing, Backing::Closed) && file.used && (!lines_only || file.mode == Buffering::Line) {
-            let result = file.with_io(index, |state, io, buffer, _| {
-                if lines_only { state.flush_output(io, buffer) } else { state.flush(io, buffer) }
-            });
-            status = status.and(result);
+        if matches!(file.backing, Backing::Closed) {
+            continue;
+        }
+        if lines_only {
+            if file.used && file.mode == Buffering::Line {
+                status = status.and(file.with_io(index, |state, io, buffer, _| state.flush_output(io, buffer)));
+            }
+        } else if file.used || matches!(file.backing, Backing::Memstream(_)) {
+            status = status.and(file.flush(index));
         }
     }
     status
@@ -305,11 +324,17 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
 }
 
 fn finish(file: &mut File, index: usize) -> Result<(), u32> {
-    let flushed = file.with_io(index, |state, io, buffer, _| state.flush(io, buffer));
+    let flushed = file.flush(index);
     let closed = match core::mem::replace(&mut file.backing, Backing::Closed) {
         Backing::Descriptor(fd) => crate::close(fd),
         Backing::Memory(buffer) => {
             buffer.close();
+            Ok(())
+        }
+        Backing::Memstream(buffer) => {
+            if flushed.is_err() {
+                buffer.discard();
+            }
             Ok(())
         }
         Backing::Closed => Err(EBADF),
@@ -341,7 +366,7 @@ pub unsafe extern "C" fn fflush(stream: *mut File) -> c_int {
     let result = if stream.is_null() {
         flush_streams(false, None)
     } else {
-        with_file(stream, |file, index| file.with_io(index, |state, io, buffer, _| state.flush(io, buffer)))
+        with_file(stream, File::flush)
     };
     report(result.map(|()| 0), EOF)
 }
@@ -541,6 +566,7 @@ fn tell(stream: *mut File) -> Result<i64, u32> {
         let append = match &file.backing {
             Backing::Descriptor(fd) => crate::fcntl(*fd, F_GETFL, 0)? as u32 & O_APPEND != 0,
             Backing::Memory(buffer) => buffer.append,
+            Backing::Memstream(_) => false,
             Backing::Closed => return Err(EBADF),
         };
         let mut io = Io { backing: &mut file.backing, index, flush_lines: false };
