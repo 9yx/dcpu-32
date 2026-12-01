@@ -432,9 +432,7 @@ impl Terminal {
             (0, [0, 0], b'u') if p == 0 => self.restore(),
             (0, [0, 0], b'b') => {
                 if let Some(glyph) = self.last_glyph {
-                    for _ in 0..n {
-                        s.put_glyph(glyph);
-                    }
+                    s.repeat_glyph(glyph, n);
                 }
             }
             (0, [0, 0], b'm') => {
@@ -950,6 +948,30 @@ mod tests {
         t.feed(b"\x1b[61;1\"p\x1b[2$~\x1b[1$}A");
         assert_eq!(t.display().display_rows(), 24);
         assert_eq!(t.screen.cell(0, 0).unwrap().ch, 'A');
+    }
+
+    #[test]
+    fn repeat_matches_printing_across_margins_and_line_wraps() {
+        for setup in [
+            &b"\x1b[?7l\x1b[79G"[..],
+            b"\x1b[?7h\x1b[24;80H",
+            b"\x1b[?7h\x1b#6\x1b[40G",
+            b"\x1b[4h\x1b[?69h\x1b[4;12s\x1b[?7h\x1b[2G",
+            b"\x1b[4h\x1b[?69h\x1b[4;12s\x1b[?7l\x1b[14G",
+        ] {
+            let mut repeated = Terminal::default();
+            let mut printed = Terminal::default();
+            for terminal in [&mut repeated, &mut printed] {
+                terminal.feed(b"abcdefghijklmnop");
+                terminal.feed(setup);
+                terminal.feed(b"\x1b(0\x1b[1mq");
+            }
+            repeated.feed(b"\x1b[173b");
+            printed.feed(&[b'q'; 173]);
+            let query = b"\x1b[1$w\x1b[1;1*y";
+            assert_eq!(repeated.feed(query), printed.feed(query));
+            assert_eq!(repeated.screen.cells(), printed.screen.cells());
+        }
     }
 
     #[test]

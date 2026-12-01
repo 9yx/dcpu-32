@@ -512,20 +512,37 @@ impl Screen {
     }
 
     pub(super) fn put_glyph(&mut self, glyph: Glyph) {
-        if self.wrap_pending && self.autowrap {
-            self.cr();
-            self.lf();
-        }
-        self.wrap_pending = false;
-        if self.insert_mode {
-            self.insert_chars(1);
-        }
-        self.pages[self.active].cells[self.row * self.cols + self.col] =
-            Cell::draw(glyph, self.rendition);
-        if self.col < self.right_limit() {
-            self.col += 1;
-        } else {
-            self.wrap_pending = self.autowrap;
+        self.repeat_glyph(glyph, 1);
+    }
+
+    pub(super) fn repeat_glyph(&mut self, glyph: Glyph, mut count: usize) {
+        let cell = Cell::draw(glyph, self.rendition);
+        while count > 0 {
+            if self.wrap_pending && self.autowrap {
+                self.cr();
+                self.lf();
+            }
+            self.wrap_pending = false;
+            let right = self.right_limit();
+            let mut run = count.min(right - self.col + 1);
+            if self.insert_mode {
+                // Insertion starts shifting existing cells only inside the margins.
+                if self.col < self.left {
+                    run = run.min(self.left - self.col);
+                }
+                self.insert_chars(run);
+            }
+            let start = self.row * self.cols + self.col;
+            self.pages[self.active].cells[start..start + run].fill(cell);
+            let next = self.col + run;
+            self.col = next.min(right);
+            if next > right {
+                if !self.autowrap {
+                    break;
+                }
+                self.wrap_pending = true;
+            }
+            count -= run;
         }
     }
 
