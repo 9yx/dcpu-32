@@ -64,7 +64,7 @@ DCPU32TargetLowering::DCPU32TargetLowering(const TargetMachine &TM,
 
   for (unsigned Op :
        {ISD::SELECT, ISD::SELECT_CC, ISD::GlobalAddress, ISD::ExternalSymbol,
-        ISD::BlockAddress, ISD::ConstantPool})
+        ISD::BlockAddress, ISD::ConstantPool, ISD::FRAMEADDR, ISD::RETURNADDR})
     setOperationAction(Op, MVT::i32, Custom);
   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
   setOperationAction(ISD::VASTART, MVT::Other, Custom);
@@ -161,6 +161,24 @@ SDValue DCPU32TargetLowering::LowerOperation(SDValue Op,
     auto Cond = DAG.getNode(ISD::AND, DL, MVT::i32, Bit,
                             DAG.getConstant(1, DL, MVT::i32));
     return selectWords(Cond, Op.getOperand(1), Op.getOperand(2), DL, DAG);
+  }
+  case ISD::FRAMEADDR:
+  case ISD::RETURNADDR: {
+    // The DCPU-32 ABI has no mandatory frame chain.
+    if (Op.getConstantOperandVal(0) != 0)
+      return DAG.getConstant(0, DL, MVT::i32);
+    auto &MF = DAG.getMachineFunction();
+    auto &Frame = MF.getFrameInfo();
+    Register Reg;
+    if (Op.getOpcode() == ISD::FRAMEADDR) {
+      Frame.setFrameAddressIsTaken(true);
+      Reg = MF.getSubtarget().getRegisterInfo()->getFrameRegister(MF);
+    } else {
+      Frame.setReturnAddressIsTaken(true);
+      // Capture the incoming link, since a nested CALL redefines L.
+      Reg = MF.addLiveIn(DCPU32::L, &DCPU32::GPRRegClass);
+    }
+    return DAG.getCopyFromReg(DAG.getEntryNode(), DL, Reg, MVT::i32);
   }
   case ISD::VASTART: {
     auto &MF = DAG.getMachineFunction();

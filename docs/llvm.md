@@ -34,6 +34,8 @@ target/release/dcpu32-rust link app.elf input.o support.o
 
 Ассемблерный `memcpy` переносит блоки по четыре 32-битных слова, когда оба указателя выровнены или могут выровняться после одного и того же префикса. При разном выравнивании он копирует по четыре байта за итерацию. `memmove` использует этот путь для копирования вперёд. Линкер выбирает реализации из приложения и `compiler_builtins` раньше запасных реализаций из runtime. [Код runtime](../tools/llvm-dcpu32/runtime.s)
 
+`llvm.frameaddress(0)` возвращает указатель кадра `R10`, который остаётся стабильным при динамическом изменении `SP`. `llvm.returnaddress(0)` возвращает входное значение `L` даже после вложенного вызова. Для глубины выше нуля оба интринсика возвращают нулевой указатель. ABI не задаёт цепочку кадров. [Контракт LLVM](https://llvm.org/docs/LangRef.html#llvm-frameaddress-intrinsic) · [Машинный тест](../tools/llvm-dcpu32/tests/machine/frame.ll)
+
 Гостевой sysroot Rust предоставляет преобразования между `i128`, `u128` и `f32`, `f64`, а также остаток `%` для обоих форматов. Модуль LLVM выбирает функции `compiler_builtins`. При отдельной линковке LLVM IR передайте архив `libcompiler_builtins-*.rlib` из каталога, который возвращает `rustc --target dcpu32-unknown-none-elf --print target-libdir`, и объект из `runtime.s`. Штатная сборка через Cargo подключает их автоматически. Преобразования через Rust `as` проверяются на округление к ближайшему чётному и насыщение на границах целого диапазона. Проверка остатка включает субнормальные значения и знак нуля. [Тест Rust](../tools/llvm-dcpu32/tests/soft_float.rs) · [Связка LLVM IR](../tools/llvm-dcpu32/tests/check.sh) · [Правила Rust as](https://doc.rust-lang.org/reference/expressions/operator-expr.html#numeric-cast)
 
 ## Перемещаемые объекты
