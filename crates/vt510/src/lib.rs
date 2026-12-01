@@ -417,8 +417,8 @@ impl Terminal {
             }
             (0, [0, 0], b'g') => self.tabs(|screen| screen.clear_tabs(p)),
             (b'?', [0, 0], b'W') if p == 5 => self.tabs(Screen::reset_tabs),
-            (0 | b'?', [0, 0], b'J') => s.erase_display(p, c.private == b'?'),
-            (0 | b'?', [0, 0], b'K') => s.erase_line(p, c.private == b'?'),
+            (0 | b'?', [0, 0], b'J') if c.private == 0 || self.conformance == 64 => s.erase_display(p, c.private == b'?'),
+            (0 | b'?', [0, 0], b'K') if c.private == 0 || self.conformance == 64 => s.erase_line(p, c.private == b'?'),
             (0, [0, 0], b'X') => s.erase_chars(n),
             (0, [0, 0], b'@') => s.insert_chars(n),
             (0, [0, 0], b'P') => s.delete_chars(n),
@@ -463,7 +463,7 @@ impl Terminal {
                     }
                 }
             }
-            (0, [b'"', 0], b'q') if p <= 2 => s.rendition.protected = p == 1,
+            (0, [b'"', 0], b'q') if self.conformance == 64 && c.params().len() == 1 && p <= 2 => s.rendition.protected = p == 1,
             (0, [b' ', 0], b'q') if p <= 6 => {
                 self.screen.cursor_blink = matches!(p, 0 | 1 | 3 | 5);
                 self.screen.cursor_style = match p {
@@ -682,7 +682,7 @@ impl Terminal {
             b"t" => format!("{}t", self.screen.rows()),
             b"\x2a|" => format!("{}*|", self.screen.screen_lines()),
             b"*x" if self.conformance == 64 => format!("{}*x", if self.rectangular { 2 } else { 1 }),
-            b"\"q" => format!("{}\"q", u8::from(s.rendition.protected)),
+            b"\"q" if self.conformance == 64 => format!("{}\"q", u8::from(s.rendition.protected)),
             b"\"p" => format!(
                 "{};{}\"p",
                 self.conformance,
@@ -1063,6 +1063,22 @@ mod tests {
         t.feed(b"\x1b[?69h\x1b[3;10s\x1b[2;10r\x1b[?6h\x1b[2;3HZ");
         assert_eq!(t.screen.cell(2, 4).unwrap().ch, 'Z');
         assert_eq!(t.feed(b"\x1bP$qs\x1b\\"), b"\x1bP0$r3;10s\x1b\\");
+    }
+
+    #[test]
+    fn protected_text_and_selective_erase_follow_the_operating_level() {
+        let mut t = Terminal::default();
+        for level in [61, 64] {
+            t.feed(format!("\x1b[{level};1\"p").as_bytes());
+            t.feed(b"\x1b[1\"qA\x1b7\x1b[0\"q\x1b8BCD");
+            assert_eq!(t.screen.cell(0, 1).unwrap().rendition.protected, level == 64);
+            t.feed(b"\x1b[0\"qE\x1b[?2K");
+            assert_eq!(text(&t, 0, 5), if level == 64 { "ABCD " } else { "ABCDE" });
+            t.feed(b"\x1b[2;1HF\x1b[?2J");
+            assert_eq!(text(&t, 1, 1), if level == 64 { " " } else { "F" });
+            t.feed(b"\x1b[2J");
+            assert_eq!(text(&t, 0, 5), "     ");
+        }
     }
 
     #[test]
