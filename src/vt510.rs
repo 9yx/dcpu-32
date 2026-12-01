@@ -88,9 +88,13 @@ impl Session {
                 return Err("--sdl3 requires rebuilding dcpu32 with --features sdl3".into())
             }
         };
+        let mut terminal = Terminal::default();
+        if std::env::var("DCPU32_VT510_SHOW_CONTROLS").as_deref() == Ok("1") {
+            terminal.show_controls();
+        }
         Ok(Self {
             frontend,
-            terminal: Terminal::default(),
+            terminal,
             input: SerialInput::default(),
             next_frame: Instant::now(),
         })
@@ -122,6 +126,7 @@ impl Session {
 
     /// HALT freezes the display. Enter also dismisses the terminal presentation.
     pub(crate) fn show_final(&mut self) -> Result<(), String> {
+        self.terminal.finish_control_display();
         self.frontend.draw(&self.terminal)?;
         loop {
             let open = match &mut self.frontend {

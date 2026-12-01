@@ -153,6 +153,7 @@ pub struct Terminal {
     pub newline: bool,
     pub eight_bit_controls: bool,
     nrc_mode: bool,
+    shown_controls: Option<Vec<u8>>,
     pub backarrow_bs: bool,
     pub keyboard_locked: bool,
     /// Number of BEL events over the lifetime of this terminal, wrapping at u64::MAX.
@@ -183,6 +184,7 @@ impl Default for Terminal {
             newline: false,
             eight_bit_controls: false,
             nrc_mode: false,
+            shown_controls: None,
             backarrow_bs: false,
             keyboard_locked: false,
             bell_count: 0,
@@ -246,12 +248,93 @@ impl Terminal {
         (0xa0..=0xff).find(|&code| sets.map(code, self.preferred, false).is_some_and(|glyph| glyph.ch == ch))
     }
 
+    /// Enable the local Set-Up option for displaying received control bytes.
+    pub fn show_controls(&mut self) {
+        self.shown_controls = Some(Vec::new());
+    }
+
+    /// Display a buffered prefix when the sender has finished.
+    pub fn finish_control_display(&mut self) {
+        if let Some(mut pending) = self.shown_controls.take() {
+            for byte in pending.drain(..) {
+                self.print_control_picture(byte);
+            }
+            self.shown_controls = Some(pending);
+        }
+    }
+
+    fn show_received_byte(&mut self, byte: u8, out: &mut Vec<u8>) {
+        let pending = self.shown_controls.as_mut().unwrap();
+        pending.push(byte);
+        let payload = pending.strip_prefix(b"\x1b[").or_else(|| pending.strip_prefix(b"\x9b"));
+        if pending == b"\x1b" {
+            return;
+        }
+        if let Some(payload) = payload {
+            let digits = payload.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            if digits <= 5 {
+                match &payload[digits..] {
+                    b"" | b"+" => return,
+                    b"+p" if self.vt52.is_none() => {
+                        let number = payload[..digits].iter()
+                            .fold(0u32, |value, byte| value * 10 + u32::from(byte - b'0'));
+                        if number <= 16383 {
+                            self.confirm_reset((digits != 0).then_some(number as u16), out);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut pending = std::mem::take(pending);
+        let restart = pending.len() > 1 && matches!(byte, 0x1b | 0x9b);
+        if restart {
+            pending.pop();
+        }
+        for byte in pending.drain(..) {
+            self.print_control_picture(byte);
+        }
+        if restart {
+            pending.push(byte);
+        }
+        self.shown_controls = Some(pending);
+    }
+
+    fn print_control_picture(&mut self, byte: u8) {
+        let ch = match byte {
+            0x00..=0x1f | 0x80..=0x9f => char::from_u32(0x2400 + u32::from(byte & 0x1f)).unwrap(),
+            0x7f => '␡',
+            _ => {
+                let mut sets = Charsets::default();
+                sets.g[2] = self.preferred;
+                sets.map(byte, self.preferred, false).map_or('�', |glyph| glyph.ch)
+            }
+        };
+        let screen = self.editor();
+        let autowrap = screen.autowrap;
+        let inverse = screen.rendition.inverse;
+        screen.autowrap = true;
+        screen.rendition.inverse ^= (0x80..=0x9f).contains(&byte);
+        screen.put_glyph(Glyph { ch, code: byte });
+        screen.autowrap = autowrap;
+        screen.rendition.inverse = inverse;
+        if matches!(byte, 10..=12) {
+            screen.cr();
+            screen.lf();
+        }
+    }
+
     /// Feed an arbitrary UART fragment. Replies have the selected 7- or
     /// 8-bit C1 encoding, ready to send back to the host in order.
     pub fn feed(&mut self, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for &byte in input {
             let byte = byte & self.character_mask();
+            if self.shown_controls.is_some() {
+                self.show_received_byte(byte, &mut out);
+                continue;
+            }
             if self.vt52.is_some() {
                 self.vt52_byte(byte, &mut out);
                 continue;
@@ -373,6 +456,13 @@ impl Terminal {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn confirm_reset(&mut self, number: Option<u16>, out: &mut Vec<u8>) {
+        self.hard_reset();
+        if let Some(number) = number {
+            self.reply(&format!("{number}*q"), out);
         }
     }
 
@@ -553,10 +643,7 @@ impl Terminal {
             }
             (0, [b'!', 0], b'p') => self.soft_reset(),
             (0, [b'+', 0], b'p') if c.params().len() == 1 && p <= 16383 => {
-                self.hard_reset();
-                if c.has_parameters {
-                    self.reply(&format!("{p}*q"), out);
-                }
+                self.confirm_reset(c.has_parameters.then_some(p), out);
             }
             (0, [b' ', 0], b'~') if c.params().len() == 1 => {
                 let mode = match p {
@@ -1092,6 +1179,27 @@ mod tests {
             assert_eq!(t.screen.cursor(), whole.screen.cursor());
             assert_eq!(bytes, reply);
         }
+    }
+
+    #[test]
+    fn local_control_display_keeps_bytes_visible_until_a_fragmented_reset() {
+        let mut t = Terminal::default();
+        t.show_controls();
+        assert!(t.feed(b"A\x00\x07\x1b[2J\x84\nB").is_empty());
+        assert_eq!(text(&t, 0, 9), "A␀␇␛[2J␄␊");
+        assert!(t.screen.cell(0, 7).unwrap().rendition.inverse);
+        assert_eq!(text(&t, 1, 1), "B");
+        assert_eq!(t.bell_count, 0);
+        assert!(t.feed(b"\x1b").is_empty());
+        assert!(t.feed(b"[17+").is_empty());
+        assert_eq!(t.feed(b"pX\x1b[6n"), b"\x1b[17*q\x1b[1;2R");
+        assert_eq!(text(&t, 0, 2), "X ");
+
+        t.show_controls();
+        t.feed(b"\x1b[16384+p\x1b");
+        t.finish_control_display();
+        assert_eq!(text(&t, 0, 12), "X␛[16384+p␛ ");
+        assert_eq!(t.feed(b"\x9b0+p"), b"\x1b[0*q");
     }
 
     #[test]
