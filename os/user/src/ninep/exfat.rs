@@ -6,12 +6,12 @@ mod mapping;
 use super::{wire::OPEN_LARGEFILE, Create, DirectoryEntry, Qid, SetAttributes, StatFs, Tree};
 use crate::{
     block::BlockDevice,
-    dirent::{DT_DIR, DT_LNK, DT_REG},
+    dirent::{DT_DIR, DT_FIFO, DT_LNK, DT_REG},
     exfat::{
         encode_name, stream_and_checksum_fit_sector, validate_symlink_target, Entry, EntryParent,
         Filesystem, Links, UnixMetadata, WriteData,
     },
-    stat::{Stat, TimeUpdate, S_IFDIR, S_IFLNK, S_IFREG},
+    stat::{Stat, TimeUpdate, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG},
     EACCES, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENFILE, ENOENT, ENOTDIR, ENOTSUP, EOVERFLOW, EROFS,
     O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY,
 };
@@ -570,6 +570,8 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             S_IFDIR
         } else if node.entry.is_symlink() {
             S_IFLNK
+        } else if node.entry.is_fifo() {
+            S_IFIFO
         } else {
             S_IFREG
         };
@@ -658,6 +660,10 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         if flags & O_DIRECTORY != 0 && !entry.is_directory() {
             return Err(ENOTDIR);
         }
+        if entry.is_fifo() {
+            // A read-only fid pins FIFO metadata. The POSIX service owns pipe I/O.
+            return if flags & (O_RDWR | O_WRONLY | O_TRUNC) == 0 { Ok(()) } else { Err(crate::ENXIO) };
+        }
         let texfat_writable = file.linked && self.texfat_can_write_entry(file.parent, entry);
         if writes
             && ((self.filesystem.read_only() && !texfat_writable) || entry.attributes & 1 != 0)
@@ -678,6 +684,9 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         if file.entry.is_directory() {
             return Err(EISDIR);
         }
+        if file.entry.is_fifo() {
+            return Err(crate::ENXIO);
+        }
         let prefix = self.read_mapping(node, offset, output);
         let count = if prefix == output.len() {
             prefix
@@ -695,6 +704,9 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
     }
 
     fn shared_extent(&mut self, node: ExfatNode, acquire: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
+        if self.node(node).entry.is_fifo() {
+            return Err(ENOTSUP);
+        }
         self.acquire_mapping(node, acquire, writable)
     }
 
@@ -752,7 +764,28 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         Ok(ExfatNode(slot as u16))
     }
 
+    fn mknod_fifo(&mut self, parent: ExfatNode, name: &[u8], mode: u32, gid: u32) -> Result<ExfatNode, u32> {
+        let directory = self.node(parent);
+        if !directory.entry.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if !directory.linked {
+            return Err(ENOENT);
+        }
+        let name = core::str::from_utf8(name).map_err(|_| EINVAL)?;
+        let slot = self.free_slot(parent)?;
+        let unix = UnixMetadata { gid, mode: Some((mode & 0o777) as u16), fifo: true, ..Default::default() };
+        let entry = self.create_child(parent, name, |fs, entry, backing| {
+            fs.create_entry(entry, backing, name, false, mode & 0o222 == 0, unix, None)
+        })?;
+        self.install(slot, parent, entry)?;
+        Ok(ExfatNode(slot as u16))
+    }
+
     fn write(&mut self, node: ExfatNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
+        if self.node(node).entry.is_fifo() {
+            return Err(crate::ENXIO);
+        }
         let old_size = self.node(node).entry.stream.data_length;
         let written = self.write_disk(node, offset, WriteData::Bytes(input))?;
         self.mirror_write(node, old_size, offset, &input[..written]);
@@ -974,6 +1007,9 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         if file.entry.is_symlink() && (request.size.is_some() || request.mode.is_some()) {
             return Err(EINVAL);
         }
+        if file.entry.is_fifo() && request.size.is_some() {
+            return Err(EINVAL);
+        }
         if request.size.is_some()
             && (writable == Some(false) || (writable.is_none() && file.entry.attributes & 1 != 0))
         {
@@ -1073,11 +1109,11 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             if entry.links() == Links::Store {
                 continue;
             }
-            let qid = self.dirent_qid(node, entry)?;
+            let (qid, kind) = self.dirent_qid(node, entry)?;
             if !visit(DirectoryEntry {
                 qid,
                 next: offset,
-                kind: if qid.kind == 2 { DT_LNK } else { kind(entry) },
+                kind,
                 name: &utf8[..length],
             }) {
                 break;
@@ -1109,6 +1145,8 @@ fn kind(entry: Entry) -> u8 {
         DT_DIR
     } else if entry.is_symlink() {
         DT_LNK
+    } else if entry.is_fifo() {
+        DT_FIFO
     } else {
         DT_REG
     }

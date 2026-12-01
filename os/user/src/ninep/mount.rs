@@ -543,6 +543,17 @@ impl ArchivePort for ArchiveMount<'_> {
         })
     }
 
+    fn create_fifo(&mut self, entry: RemoteEntry<'_>, access: FileAccess) -> Result<(), u32> {
+        self.root()?;
+        if !self.mutable_root {
+            return Err(EROFS);
+        }
+        self.with_entry_parent(entry, |mount, parent, name| {
+            mount.client.mknod_fifo(parent, name, access.mode, access.gid)?;
+            mount.own_new_entry(parent, name, access.uid, 0)
+        })
+    }
+
     fn symlink(&mut self, entry: RemoteEntry<'_>, target: &[u8], access: FileAccess) -> Result<(), u32> {
         self.root()?;
         if !self.mutable_root {

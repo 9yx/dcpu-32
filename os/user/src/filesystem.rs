@@ -166,6 +166,9 @@ pub trait ArchivePort {
     fn create_directory(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess) -> Result<(), u32> {
         Err(EROFS)
     }
+    fn create_fifo(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess) -> Result<(), u32> {
+        Err(EROFS)
+    }
     fn unlink(&mut self, _path: &[u8], _directory: bool) -> Result<(), u32> {
         Err(EROFS)
     }
@@ -810,15 +813,19 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         match metadata.mode & S_IFMT {
             S_IFSOCK => return Err(ENXIO),
             S_IFIFO => {
-                if !matches!(node, Node::Tmp(_)) {
-                    return Err(ENXIO);
-                }
                 let end = match access {
                     O_RDONLY => End::Read,
                     O_WRONLY => End::Write,
                     _ => return Err(EINVAL),
                 };
                 let stat = self.stat(node)?;
+                let node = match node {
+                    Node::Tmp(_) => node,
+                    Node::Remote(_, _) if !node.is_device_mount() => {
+                        self.open_remote(stat, parent, name, O_RDONLY)?
+                    }
+                    _ => return Err(ENXIO),
+                };
                 return Ok(OpenTarget::Fifo(node, (stat.st_dev, stat.st_ino), end));
             }
             _ if truncate && !writable => return Err(EINVAL),
@@ -844,19 +851,23 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
             Node::Remote(stat, _) => {
                 let flags = flags & (O_WRONLY | O_RDWR | O_TRUNC | O_DIRECTORY);
-                let mount = self.mount(false)?;
-                let handle = match name {
-                    EntryName::Member(path) => mount.open_flags(path, stat, flags)?,
-                    EntryName::Child(name) => mount.open_child(parent.remote_handle().ok_or(EBADF)?, name, stat, flags)?,
-                    EntryName::Walked(handle) => mount.open_lookup(handle.ok_or(EBADF)?, stat, flags)?,
-                    EntryName::AnchoredChild { node, .. } => mount.open_lookup(node.ok_or(EBADF)?, stat, flags)?,
-                };
-                return Ok(OpenTarget::File(Node::Remote(stat, Some(handle))));
+                return self.open_remote(stat, parent, name, flags).map(OpenTarget::File);
             }
             Node::Tmp(node) if truncate => self.temp().resize(node, 0)?,
             _ => (),
         }
         Ok(OpenTarget::File(node))
+    }
+
+    fn open_remote(&mut self, stat: Stat, parent: Node, name: EntryName<'_>, flags: u32) -> Result<Node, u32> {
+        let mount = self.mount(false)?;
+        let handle = match name {
+            EntryName::Member(path) => mount.open_flags(path, stat, flags)?,
+            EntryName::Child(name) => mount.open_child(parent.remote_handle().ok_or(EBADF)?, name, stat, flags)?,
+            EntryName::Walked(handle) => mount.open_lookup(handle.ok_or(EBADF)?, stat, flags)?,
+            EntryName::AnchoredChild { node, .. } => mount.open_lookup(node.ok_or(EBADF)?, stat, flags)?,
+        };
+        Ok(Node::Remote(stat, Some(handle)))
     }
 
     fn open_archive(&mut self, node: Node, path: &[u8]) -> Result<Node, u32> {
@@ -926,10 +937,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if directory {
             return Err(ENOENT);
         }
-        let Node::Tmp(directory) = parent else { return Err(EROFS) };
         self.change_entry(credentials, parent, None)?;
         let access = credentials.creation_access(mode, false, self.access(parent)?);
-        self.temp().create_fifo_at(directory, name.basename()?, access, &live)
+        if let Node::Tmp(directory) = parent {
+            self.temp().create_fifo_at(directory, name.basename()?, access, &live)
+        } else if parent.is_device_mount() {
+            Err(EROFS)
+        } else {
+            self.mount(false)?.create_fifo(name.remote_entry()?, access)
+        }
     }
 
     pub(crate) fn symlink(

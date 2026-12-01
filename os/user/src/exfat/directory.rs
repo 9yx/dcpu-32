@@ -55,6 +55,7 @@ pub struct UnixMetadata {
     pub uid: u32,
     pub gid: u32,
     pub symlink: bool,
+    pub fifo: bool,
     pub links: Links,
     pub mode: Option<u16>,
 }
@@ -80,7 +81,7 @@ impl UnixMetadata {
         // Odd byte 18 denotes the original encoding. Otherwise the spare
         // bits of bytes 18/19 encode a 12-bit mode, including mode zero.
         let mode = match record[18] {
-            1 if record[19] < 8 => None,
+            1 if record[19] < 6 => None,
             byte if byte & 1 == 0 => Some(u16::from(byte >> 1) | (u16::from(record[19] >> 3) << 7)),
             _ => return Err(EIO),
         };
@@ -100,12 +101,15 @@ impl UnixMetadata {
             }
             kind @ 3..=4 if extra != 0 => (kind == 4, Links::Backing(extra)),
             5 if uid == 0 && gid == 0 && extra == 0 => (false, Links::Store),
+            6 if extra == 0 => (false, Links::None),
+            7 if extra != 0 => (false, Links::Backing(extra)),
             _ => return Err(EIO),
         };
         Ok(Self {
             uid,
             gid,
             symlink,
+            fifo: record[19] & 7 >= 6,
             links,
             mode,
         })
@@ -119,14 +123,14 @@ impl UnixMetadata {
         record[20..24].copy_from_slice(&self.uid.to_le_bytes());
         record[24..28].copy_from_slice(&self.gid.to_le_bytes());
         record[19] = match self.links {
-            Links::None => u8::from(self.symlink),
+            Links::None => if self.fifo { 6 } else { u8::from(self.symlink) },
             Links::Alias(inode) => {
                 record[20..28].copy_from_slice(&inode.to_le_bytes());
                 2
             }
             Links::Backing(count) => {
                 record[28..32].copy_from_slice(&count.to_le_bytes());
-                3 + u8::from(self.symlink)
+                if self.fifo { 7 } else { 3 + u8::from(self.symlink) }
             }
             Links::Store => 5,
         };
@@ -167,6 +171,10 @@ impl Entry {
 
     pub fn is_symlink(self) -> bool {
         self.unix.is_some_and(|unix| unix.symlink)
+    }
+
+    pub fn is_fifo(self) -> bool {
+        self.unix.is_some_and(|unix| unix.fifo)
     }
 
     pub fn links(self) -> Links {
@@ -677,6 +685,15 @@ pub(super) fn read_set<D: BlockDevice>(
             || stream.data_length == 0
             || stream.data_length > (crate::PATH_MAX - 1) as u64
             || stream.valid_data_length != stream.data_length)
+    {
+        return Err(EIO);
+    }
+    if unix.is_some_and(|unix| unix.fifo)
+        && (attributes & 0x10 != 0
+            || stream.first_cluster != 0
+            || stream.data_length != 0
+            || stream.valid_data_length != 0
+            || stream.contiguous)
     {
         return Err(EIO);
     }

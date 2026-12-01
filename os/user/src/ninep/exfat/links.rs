@@ -119,21 +119,23 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
         }
     }
 
-    pub(super) fn dirent_qid(&mut self, directory: ExfatNode, entry: Entry) -> Result<Qid, u32> {
+    pub(super) fn dirent_qid(&mut self, directory: ExfatNode, entry: Entry) -> Result<(Qid, u8), u32> {
         if let Links::Alias(inode) = entry.links() {
             let store = self.find_store()?.ok_or(EIO)?;
             let backing = self.backing(store, inode)?;
-            return Ok(Qid::from_dirent(kind(backing), inode));
+            let kind = kind(backing);
+            return Ok((Qid::from_dirent(kind, inode), kind));
         }
+        let kind = kind(entry);
         if let Some(slot) = self.cached(directory, entry) {
-            return Ok(Qid::from_dirent(kind(entry), self.nodes[slot].unwrap().qid));
+            return Ok((Qid::from_dirent(kind, self.nodes[slot].unwrap().qid), kind));
         }
         let location = location_qid(self.node(directory).entry, entry);
         if self.qid_available(location)? {
-            return Ok(Qid::from_dirent(kind(entry), location));
+            return Ok((Qid::from_dirent(kind, location), kind));
         }
         let node = self.intern_visible(directory, entry)?;
-        Ok(Qid::from_dirent(kind(entry), self.node(node).qid))
+        Ok((Qid::from_dirent(kind, self.node(node).qid), kind))
     }
 
     fn backing_parent(&self, parent: ExfatNode) -> Option<Stream> {

@@ -41,6 +41,11 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
                 exit(0);
             }
             Some(b"--map-write") => check_mapped_writeback(MappedSync::from_arg(args.get(2))),
+            Some(b"--fifo-create" | b"--fifo-reopen") => {
+                check_fifo(args.get(1) == Some(b"--fifo-create".as_slice()));
+                write(1, b"exFAT FIFO ok\n").unwrap();
+                exit(0);
+            }
             Some(b"--map-verify") => {
                 let reader = open(mapped_durable_path(), O_RDONLY).unwrap();
                 check_mapped_contents(reader, MappedSync::from_arg(args.get(2)).data_only());
@@ -406,6 +411,63 @@ fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
     assert_eq!(unsafe { latest.add(3).read_volatile() }, b'Q');
     unsafe { munmap(latest, PAGE).unwrap() };
+}
+
+fn check_fifo(create: bool) {
+    use dcpu32_user::{
+        dirent::DT_FIFO, fstatat, mkfifoat,
+        stat::S_IFIFO, unlinkat, umask, ENXIO, O_NONBLOCK,
+    };
+    let path: &[u8] = if stat(b"/storage/data/hello").is_ok() { b"/storage/data" } else { b"/" };
+    let dir = open(path, O_RDONLY | O_DIRECTORY).unwrap();
+    let name = b"channel";
+    let alias = b"channel-alias";
+    if create {
+        let previous = umask(0o027).unwrap();
+        mkfifoat(dir, name, 0o666).unwrap();
+        umask(previous).unwrap();
+        assert_eq!(mkfifoat(dir, name, 0o600), Err(dcpu32_user::EEXIST));
+        for _ in 0..20 {
+            assert_eq!(openat(dir, name, O_WRONLY | O_NONBLOCK, 0), Err(ENXIO));
+        }
+        linkat(dir, name, dir, alias, 0).unwrap();
+    }
+
+    let inode = fstatat(dir, name, 0).unwrap();
+    assert_eq!(inode.st_mode, S_IFIFO | 0o640);
+    assert_eq!(inode.st_nlink, 2);
+    assert_eq!(fstatat(dir, alias, 0).unwrap().st_ino, inode.st_ino);
+    let mut entry = [DirEntry::EMPTY];
+    let mut count = 0;
+    while read_dir(dir, &mut entry, 0).unwrap() == 1 {
+        if entry[0].name() == name || entry[0].name() == alias {
+            assert_eq!(entry[0].d_type, DT_FIFO);
+            assert_eq!(entry[0].d_ino, inode.st_ino);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 2);
+    let reader = openat(dir, name, O_RDONLY | O_NONBLOCK, 0).unwrap();
+    let writer = openat(dir, alias, O_WRONLY | O_NONBLOCK, 0).unwrap();
+    if create {
+        unlinkat(dir, alias, 0).unwrap();
+        unlinkat(dir, name, 0).unwrap();
+        assert_eq!(fstat(reader).unwrap().st_nlink, 0);
+        mkfifoat(dir, name, 0o640).unwrap();
+        let replacement = openat(dir, name, O_RDONLY | O_NONBLOCK, 0).unwrap();
+        assert_ne!(fstat(replacement).unwrap().st_ino, inode.st_ino);
+        assert_eq!(read(replacement, &mut [0]), Ok(0));
+        close(replacement).unwrap();
+        linkat(dir, name, dir, alias, 0).unwrap();
+    }
+    assert_eq!(write(writer, b"f"), Ok(1));
+    let mut byte = [0];
+    assert_eq!(read(reader, &mut byte), Ok(1));
+    assert_eq!(byte, *b"f");
+    close(writer).unwrap();
+    assert_eq!(read(reader, &mut byte), Ok(0));
+    close(reader).unwrap();
+    close(dir).unwrap();
 }
 
 const MAPPED_PAGE: usize = dcpu32_user::vm::PAGE_SIZE as usize;

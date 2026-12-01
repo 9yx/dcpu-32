@@ -265,6 +265,12 @@ impl OpenFiles {
         core::mem::take(&mut self.released_remote)
     }
 
+    fn release_remote_node(&mut self, node: Node) {
+        if let Some(handle) = node.remote_handle() {
+            self.released_remote[handle.mount()] |= 1 << handle.index();
+        }
+    }
+
     fn status(&mut self, file: OpenFile) -> &mut bool {
         match file {
             OpenFile::Filesystem(index) => &mut self.file(index).nonblocking,
@@ -368,14 +374,11 @@ impl OpenFiles {
                     }
                 }
                 if description.refs == 0 {
-                    let handle = description.node.remote_handle();
                     self.file[index] = None;
                     if let Some(fifo) = description.fifo {
                         self.pipes.release(fifo.queue, fifo.end);
                     }
-                    if let Some(handle) = handle {
-                        self.released_remote[handle.mount()] |= 1 << handle.index();
-                    }
+                    self.release_remote_node(description.node);
                 }
             }
             OpenFile::Pipe(index, end) => self.pipes.release(index, end),
@@ -598,7 +601,9 @@ impl Descriptors {
         let (node, fifo, waiting) = match open(files)? {
             OpenTarget::File(node) => (node, None, None),
             OpenTarget::Fifo(node, id, end) => {
-                let (fifo, wait) = files.pipes.open_fifo(id, end, nonblocking)?;
+                let (fifo, wait) = files.pipes.open_fifo(id, end, nonblocking).inspect_err(|_| {
+                    files.release_remote_node(node);
+                })?;
                 let waiting = wait.map(|before| FifoOpenWait { fd: fd as u32, fifo, before });
                 (node, Some(fifo), waiting)
             }

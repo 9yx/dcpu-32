@@ -638,6 +638,14 @@ with TemporaryDirectory() as directory:
             disk.write_bytes(mapped_volume)
             check_mapped_writeback(prefix, profile, option)
             run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
+        disk = directory / "persistent-fifo.img"
+        disk.write_bytes(regular_disk.read_bytes())
+        for option, mode in [(b" --fifo-create", "--disk"), (b" --fifo-reopen", "--disk-ro")]:
+            command = prefix + b"/bin/exfat-probe" + option
+            result = boot(command + b"\nexit $?\n", mode, profile)
+            assert result.stdout == (b"$ " + command + b"\nexFAT FIFO ok\n"
+                                     b"$ exit $?\nconsole: stopped\n"), result
+            run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
     disk = regular_disk
 
     if len(mounted) > 1:

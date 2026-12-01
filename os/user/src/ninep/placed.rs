@@ -230,6 +230,10 @@ where
             .map(PlacedNode::Disk)
     }
 
+    fn mknod_fifo(&mut self, parent: Self::Node, name: &[u8], mode: u32, gid: u32) -> Result<Self::Node, u32> {
+        self.tree.mknod_fifo(parent.disk(EROFS)?, name, mode, gid).map(PlacedNode::Disk)
+    }
+
     fn write(&mut self, node: Self::Node, offset: u64, input: &[u8]) -> Result<usize, u32> {
         self.tree.write(node.disk(EISDIR)?, offset, input)
     }
