@@ -410,6 +410,8 @@ impl ArchivePort for ArchiveMount<'_> {
         let stats = self.file_system_stats(object)?;
         let flags = if stats.kind == super::boot::PROC_SUPER_MAGIC {
             ST_RDONLY | ST_NOSUID
+        } else if stats.kind == super::USTAR_SUPER_MAGIC {
+            ST_RDONLY
         } else {
             let root = self.root()?;
             let (_, attributes) = self.client.getattr(root, self.device)?;

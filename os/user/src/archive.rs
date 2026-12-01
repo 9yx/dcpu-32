@@ -11,6 +11,7 @@ use crate::{
 
 pub(crate) const SECTOR: usize = 512;
 pub(crate) const NAME_MAX: usize = 100;
+const DEVICE: u32 = 1;
 const PREFIX_MAX: usize = 155;
 pub(crate) const MEMBER_PATH_MAX: usize = PREFIX_MAX + 1 + NAME_MAX;
 const MAGIC: &[u8; 6] = b"ustar\0";
@@ -89,7 +90,7 @@ impl File {
     }
 
     pub(crate) fn stat(self) -> Stat {
-        let mut result = Stat::device(1, self.inode(), self.access.mode);
+        let mut result = Stat::device(DEVICE, self.inode(), self.access.mode);
         let time = Timespec::seconds(self.mtime);
         result.st_uid = self.access.uid;
         result.st_gid = self.access.gid;
@@ -134,8 +135,16 @@ impl<D: BlockDevice> Archive<D> {
         }
     }
 
-    pub(crate) fn capacity(&self) -> u64 {
-        self.device.capacity()
+    pub(crate) fn statvfs(&self) -> crate::statvfs::StatVfs {
+        crate::statvfs::StatVfs {
+            f_bsize: SECTOR as u32,
+            f_frsize: SECTOR as u32,
+            f_blocks: self.device.capacity(),
+            f_fsid: DEVICE,
+            f_flag: crate::statvfs::ST_RDONLY,
+            f_namemax: NAME_MAX as u32,
+            ..Default::default()
+        }
     }
 
     /// Finds a regular file by its exact flat path.

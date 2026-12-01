@@ -156,17 +156,7 @@ impl Tree for TmpExport<'_> {
     fn stat_fs(&mut self, _: ExportNode) -> Result<StatFs, u32> {
         const TMPFS_MAGIC: u32 = 0x0102_1994;
         let stats = self.fs.statvfs(Self::live(&self.references));
-        Ok(StatFs {
-            kind: TMPFS_MAGIC,
-            block_size: stats.f_frsize,
-            blocks: stats.f_blocks,
-            blocks_free: stats.f_bfree,
-            blocks_available: stats.f_bavail,
-            files: stats.f_files,
-            files_free: stats.f_ffree,
-            id: u64::from(stats.f_fsid),
-            name_max: stats.f_namemax,
-        })
+        Ok(StatFs::from_posix(TMPFS_MAGIC, stats))
     }
 
     fn shared_extent(&mut self, ExportNode(node): ExportNode, _: bool, _: bool) -> Result<crate::SharedExtent, u32> {

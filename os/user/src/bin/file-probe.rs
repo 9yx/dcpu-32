@@ -453,6 +453,7 @@ fn run() -> i32 {
         Err(EIO) => return i32::from(write(1, b"volume error\n") != Ok(13)),
         Err(_) => return 1,
     };
+    check_volume(first, PATH);
     check_metadata(first, PATH);
     check_file_advice(first);
     check_pathconf();
@@ -498,4 +499,23 @@ fn run() -> i32 {
     }
     check_read_larger_than_one_grant();
     i32::from(write(1, b"file I/O ok\n") != Ok(12))
+}
+
+fn check_volume(file: i32, path: &[u8]) {
+    use dcpu32_user::{fstatvfs, statvfs, statvfs::ST_RDONLY, ENOENT, O_DIRECTORY};
+
+    let stats = statvfs(b"/").unwrap();
+    assert_eq!(stats.f_flag, ST_RDONLY);
+    assert_eq!((stats.f_bsize, stats.f_frsize), (512, 512));
+    assert!(stats.f_blocks > 0);
+    assert_eq!((stats.f_bfree, stats.f_bavail), (0, 0));
+    assert_eq!(stats.f_namemax, 100);
+    assert_eq!(statvfs(path), Ok(stats));
+    assert_eq!(fstatvfs(file), Ok(stats));
+    assert_eq!(statvfs(b"/shortcut"), Ok(stats));
+    assert_eq!(statvfs(b"/docs/missing"), Err(ENOENT));
+    let dir = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(fstatvfs(dir), Ok(stats));
+    close(dir).unwrap();
+    assert_eq!(fstatvfs(dir), Err(EBADF));
 }

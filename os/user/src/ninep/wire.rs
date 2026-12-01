@@ -81,6 +81,20 @@ pub struct StatFs {
 }
 
 impl StatFs {
+    pub(super) fn from_posix(kind: u32, stats: crate::statvfs::StatVfs) -> Self {
+        Self {
+            kind,
+            block_size: stats.f_frsize,
+            blocks: stats.f_blocks,
+            blocks_free: stats.f_bfree,
+            blocks_available: stats.f_bavail,
+            files: stats.f_files,
+            files_free: stats.f_ffree,
+            id: u64::from(stats.f_fsid),
+            name_max: stats.f_namemax,
+        }
+    }
+
     pub(super) fn posix(self, flags: u32) -> Result<crate::statvfs::StatVfs, u32> {
         Ok(crate::statvfs::StatVfs {
             f_bsize: self.block_size,

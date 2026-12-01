@@ -2,7 +2,7 @@
 
 use super::{DirectoryEntry, Qid, StatFs, Tree};
 use crate::{
-    archive::{Archive, BlockDevice, DirectoryVisit, File, MEMBER_PATH_MAX, NAME_MAX, SECTOR},
+    archive::{Archive, BlockDevice, DirectoryVisit, File, MEMBER_PATH_MAX},
     credentials::{AccessSubject, EXECUTE, READ},
     dirent::{DT_DIR, DT_LNK, DT_REG},
     stat::Stat,
@@ -37,17 +37,7 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
     type Node = ArchiveNode;
 
     fn stat_fs(&mut self, _node: ArchiveNode) -> Result<StatFs, u32> {
-        Ok(StatFs {
-            kind: super::USTAR_SUPER_MAGIC,
-            block_size: SECTOR as u32,
-            blocks: self.archive.capacity(),
-            blocks_free: 0,
-            blocks_available: 0,
-            files: 0,
-            files_free: 0,
-            id: 1,
-            name_max: NAME_MAX as u32,
-        })
+        Ok(StatFs::from_posix(super::USTAR_SUPER_MAGIC, self.archive.statvfs()))
     }
 
     fn attach(&mut self, _user: &[u8], uid: u32, export: &[u8]) -> Result<ArchiveNode, u32> {

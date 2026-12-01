@@ -486,6 +486,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if let Node::Tmp(node) = node {
             return self.temp().statvfs(node, live);
         }
+        if matches!(node, Node::Archive(file) if !file.is_root() || self.remote.is_none()) {
+            return Ok(self.archive.statvfs());
+        }
         if node.is_device_mount() {
             return self.device_statvfs();
         }
