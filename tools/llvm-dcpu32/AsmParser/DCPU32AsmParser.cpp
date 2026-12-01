@@ -195,7 +195,9 @@ class DCPU32AsmParser final : public MCTargetAsmParser {
 public:
   DCPU32AsmParser(const MCSubtargetInfo &STI, MCAsmParser &Parser,
                   const MCInstrInfo &MII)
-      : MCTargetAsmParser(STI, MII), P(Parser) {}
+      : MCTargetAsmParser(STI, MII), P(Parser) {
+    P.addAliasForDirective(".word", ".long");
+  }
 };
 } // namespace
 

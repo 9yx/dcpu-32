@@ -172,9 +172,12 @@ def main():
             raise AssertionError("JSR displacement does not point to the local label")
 
         wrapped = work / "wrapped.s"
-        wrapped.write_text("here:\nJMP here+0xfffffffc\nBEQ A,B,here+0xfffffffc\n")
+        wrapped.write_text("here:\nJMP here+0xfffffffc\nBEQ A,B,here+0xfffffffc\n.word 0xc8000000\n")
         assemble(wrapped)
-        jump, branch = struct.unpack("<II", code())
+        run(emu, "asm", wrapped, raw)
+        if raw.read_bytes() != code():
+            raise AssertionError("Rust and LLVM disagree on wrapped label addends")
+        jump, branch = struct.unpack_from("<II", raw.read_bytes())
         if jump & 0x3ffffff != 0x3fffffe or branch & 0x3ffff != 0x3fffd:
             raise AssertionError("wrapped local targets must encode word displacements -2 and -3")
 

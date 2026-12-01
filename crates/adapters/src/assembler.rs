@@ -82,21 +82,48 @@ fn field(n: i64, bits: u32, signed: bool) -> Result<u32, Error> {
     Ok((n as u32) & u32::MAX.wrapping_shr(32 - bits))
 }
 
+/// A label with an optional byte addend represents a 32-bit address.
+fn symbol_address(token: &str, labels: &Labels<'_>) -> Result<Option<u32>, Error> {
+    let split = token.find(['+', '-']).unwrap_or(token.len());
+    let name = token[..split].trim_end();
+    if !identifier(name) {
+        return Ok(None);
+    }
+    let base = *labels.get(name).ok_or_else(|| format!("undefined label {name:?}"))?;
+    let suffix = &token[split..];
+    if suffix.is_empty() {
+        return Ok(Some(base));
+    }
+    let magnitude = suffix[1..].trim_start();
+    if magnitude.starts_with(['+', '-']) {
+        return Err(format!("expected unsigned byte offset in {token:?}"));
+    }
+    let offset = u32::try_from(number(magnitude)?)
+        .map_err(|_| format!("address offset outside 32 bits in {token:?}"))?;
+    Ok(Some(if suffix.starts_with('-') {
+        base.wrapping_sub(offset)
+    } else {
+        base.wrapping_add(offset)
+    }))
+}
+
 fn data_value(token: &str, bits: u32, labels: &Labels<'_>) -> Result<u32, Error> {
-    let n = value(token, labels)?;
+    if let Some(address) = symbol_address(token, labels)? {
+        return field(i64::from(address), bits, false);
+    }
+    let n = number(token)?;
     field(n, bits, n < 0)
 }
 
 fn displacement(token: &str, pc: u64, bits: u32, labels: &Labels<'_>) -> Result<u32, Error> {
-    let mut n = value(token, labels)?;
-    if identifier(token) {
-        n -= (pc + 4) as i64;
+    if let Some(target) = symbol_address(token, labels)? {
+        let n = target.wrapping_sub((pc as u32).wrapping_add(4)) as i32;
         if n % 4 != 0 {
             return Err(format!("unaligned branch target {token:?}"));
         }
-        n /= 4;
+        return field(i64::from(n / 4), bits, true);
     }
-    field(n, bits, true)
+    field(number(token)?, bits, true)
 }
 
 fn memory(s: &str, labels: &Labels<'_>) -> Result<(u32, u32), Error> {
@@ -428,6 +455,19 @@ mod tests {
         assert_eq!(&image[4..12], &assemble("LUI A,0\nORI A,A,20").unwrap());
         assert_eq!(&image[12..16], &assemble("BOR B,A,ZERO").unwrap());
         assert_eq!(&image[16..], &[0, 0, 0, 0, 20, 0, 0, 0, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn label_addends_use_byte_addresses_and_wrap_at_word_size() {
+        let source = "head: LA B,tail + 4\nJMP tail-4\nBEQ A,B,head+8\ntail: .word head-4";
+        assert_eq!(assemble(source).unwrap(), assemble("LI B,20\nJMP 0\nBEQ A,B,-2\n.word -4").unwrap());
+        assert_eq!(assemble("start: LI A,start+0xffffffff\n.byte start+1").unwrap(),
+                   assemble("LI A,-1\n.byte 1").unwrap());
+        assert_eq!(assemble_at("top: JMP top+4", 0xffff_fffc).unwrap(), assemble("JMP 0").unwrap());
+        for invalid in ["JMP target+1", "LA A,target+-2", ".word target+0x100000000",
+                        ".byte target-1", "JMP missing+4"] {
+            assert!(assemble(&format!("target: {invalid}")).is_err());
+        }
     }
 
     #[test]
