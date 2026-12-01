@@ -217,11 +217,11 @@ impl Terminal {
                 Some(Event::StatusRequest(bytes, n)) => self.status_string(&bytes[2..n], &mut out),
                 Some(Event::RestoreTabs) => {
                     let stops = self.parser.take_tab_stops();
-                    if self.conformance >= 63 {
+                    if self.conformance == 64 {
                         self.tabs(|screen| screen.restore_tab_stops(&stops));
                     }
                 }
-                Some(Event::RestoreCursor(bytes, n)) if self.conformance >= 63 => {
+                Some(Event::RestoreCursor(bytes, n)) if self.conformance == 64 => {
                     self.restore_cursor_report(&bytes[..n]);
                 }
                 Some(Event::RestoreCursor(..)) => {}
@@ -475,11 +475,11 @@ impl Terminal {
                 };
                 self.select_emulation(mode, true);
             }
-            (0, [b'"', 0], b'p') if (61..=64).contains(&p) && c.param(1) <= 2 => {
+            (0, [b'"', 0], b'p') if (61..=64).contains(&p) && c.params().len() <= 2 && c.param(1) <= 2 => {
                 *self = Self::default();
-                self.conformance = p;
+                self.conformance = if p == 61 { 61 } else { 64 };
                 self.eight_bit_controls = p != 61 && c.param(1) != 1;
-                if p != 64 {
+                if p == 61 {
                     self.status.set_type(StatusType::Hidden, &mut self.screen);
                 }
             }
@@ -534,10 +534,10 @@ impl Terminal {
                 let marker = if c.private == b'?' { "?" } else { "" };
                 self.reply(&format!("{marker}{p};{status}$y"), out);
             }
-            (0, [b'$', 0], b'w') if self.conformance >= 63 && c.params() == [2] => {
+            (0, [b'$', 0], b'w') if self.conformance == 64 && c.params() == [2] => {
                 self.tab_stop_report(out)
             }
-            (0, [b'$', 0], b'w') if self.conformance >= 63 && c.params() == [1] => {
+            (0, [b'$', 0], b'w') if self.conformance == 64 && c.params() == [1] => {
                 self.cursor_report(out)
             }
             (0, [b'*', 0], b'y') if self.conformance == 64 && c.params().len() <= 6 => {
@@ -549,7 +549,7 @@ impl Terminal {
             }
             (0 | b'>' | b'=', [0, 0], b'c') if c.params() == [0] => self.identify(c.private, out),
             (0, [0, 0], b'n') if p == 5 => self.reply("0n", out),
-            (0 | b'?', [0, 0], b'n') if p == 6 => {
+            (0 | b'?', [0, 0], b'n') if c.params() == [6] && (c.private == 0 || self.conformance == 64) => {
                 let (r, col) = s.reported_cursor();
                 let position = if c.private == b'?' {
                     format!("{r};{col};{}R", s.active_page())
@@ -569,8 +569,8 @@ impl Terminal {
                 self.reply(&format!("{rows};{cols};1;{top};{page};\"w"), out);
             }
             (b'?', [0, 0], b'n') if c.params() == [25] && self.conformance == 64 => self.reply("?21n", out),
-            (b'?', [0, 0], b'n') if c.params() == [26] && self.conformance >= 62 => {
-                self.reply(if self.conformance == 64 { "?27;0;0;5n" } else { "?27;0n" }, out);
+            (b'?', [0, 0], b'n') if c.params() == [26] && self.conformance == 64 => {
+                self.reply("?27;0;0;5n", out);
             }
             (b'?', [0, 0], b'n') if c.params() == [75] => {
                 self.reply(if self.integrity_reported { "?70n" } else { "?73n" }, out);
@@ -772,8 +772,8 @@ mod tests {
             for encoding in [1, 2] {
                 t.feed(format!("\x1b[{level};{encoding}\"p\x1b[2,q").as_bytes());
                 let expected: &[u8] = match (level, encoding) {
-                    (64, 1) => b"\x1bP!|00000000\x1b\\",
-                    (64, 2) => b"\x90!|00000000\x9c",
+                    (62..=64, 1) => b"\x1bP!|00000000\x1b\\",
+                    (62..=64, 2) => b"\x90!|00000000\x9c",
                     _ => b"",
                 };
                 assert_eq!(t.feed(b"\x1b[=c"), expected);
@@ -797,8 +797,8 @@ mod tests {
         let mut t = Terminal::default();
         for (level, expected) in [
             (61, &b""[..]),
-            (62, b"\x1b[?27;0n"),
-            (63, b"\x1b[?27;0n"),
+            (62, b"\x1b[?27;0;0;5n"),
+            (63, b"\x1b[?27;0;0;5n"),
             (64, b"\x1b[?27;0;0;5n"),
         ] {
             t.feed(format!("\x1b[{level};1\"p").as_bytes());
@@ -814,7 +814,7 @@ mod tests {
         for level in 61..=64 {
             t.feed(format!("\x1b[{level};1\"p").as_bytes());
             let reply = t.feed(b"\x1b[?25n");
-            if level == 64 {
+            if level != 61 {
                 assert_eq!(reply, b"\x1b[?21n");
             } else {
                 assert!(reply.is_empty());
@@ -859,11 +859,11 @@ mod tests {
             t.feed(format!("\x1b[{level};1\"pABCD\x1b[2*x").as_bytes());
             for &(command, expected) in edits {
                 t.feed(command);
-                assert_eq!(text(&t, 0, 4), if level == 64 { expected } else { "ABCD" });
+                assert_eq!(text(&t, 0, 4), if level != 61 { expected } else { "ABCD" });
             }
             t.feed(b"\x1b[1;3;1;3;1$r\x1b[1;4;1;4;7$t");
             let report = t.feed(b"\x1bP$q*x\x1b\\");
-            if level == 64 {
+            if level != 61 {
                 assert_eq!(report, b"\x1bP0$r2*x\x1b\\");
                 assert_eq!(text(&t, 0, 4), "  CD");
                 assert!(t.screen.cell(0, 2).unwrap().rendition.bold);
@@ -947,7 +947,7 @@ mod tests {
         t.feed(b"\x1b[3g\x1b[1;5H\x1bH\x1b[2$~\x1b[1$}\t\x1b(0q\x1b[7G\x1bH\x1b[0$}\r\t\tq");
         assert_eq!(t.display().cell(25, 4).ch, '─');
         assert_eq!(t.screen.cell(0, 6).unwrap().ch, '─');
-        t.feed(b"\x1b[62;1\"p\x1b[2$~\x1b[1$}A");
+        t.feed(b"\x1b[61;1\"p\x1b[2$~\x1b[1$}A");
         assert_eq!(t.display().display_rows(), 24);
         assert_eq!(t.screen.cell(0, 0).unwrap().ch, 'A');
     }

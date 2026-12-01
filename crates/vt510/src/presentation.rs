@@ -158,7 +158,7 @@ mod tests {
         terminal.feed(b"\x1b[2 P\x1b[4;7H\x1b[2$~\x1b[1$}\x1bP1$t1;15;1;@;@;@;0;2;L;BBAA\x1b\\");
         assert_eq!(terminal.feed(b"\x1b[1$w"), b"\x1bP1$u1;15;1;@;@;@;0;2;L;BBAA\x1b\\");
         assert_eq!(terminal.feed(b"\x1b[0$}\x1b[1$w"), b"\x1bP1$u4;7;2;@;@;@;0;2;L;BBAA\x1b\\");
-        terminal.feed(b"\x1b[62;1\"p\x1b[4;7H\x1bP1$t10;20;1;O;A;@;0;2;@;BB%5%5\x1b\\");
+        terminal.feed(b"\x1b[61;1\"p\x1b[4;7H\x1bP1$t10;20;1;O;A;@;0;2;@;BB%5%5\x1b\\");
         assert!(terminal.feed(b"\x1b[1$w").is_empty());
         assert_eq!(terminal.screen.cursor(), (3, 6));
     }

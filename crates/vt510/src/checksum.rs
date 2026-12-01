@@ -99,7 +99,7 @@ mod tests {
         assert_eq!(terminal.feed(b"\x9b4;1;1;8;1;8*y"), b"\x904!~FEC2\x9c");
         terminal.feed(b"\x1b[2J");
         assert_eq!(terminal.feed(b"\x9b5;1*y"), b"\x905!~0000\x9c");
-        terminal.feed(b"\x1b[63;1\"p");
+        terminal.feed(b"\x1b[61;1\"p");
         assert!(terminal.feed(b"\x1b[6;1*y").is_empty());
     }
 
