@@ -257,6 +257,15 @@ def suite():
         HALT
     """, {"phase": 2, "Y": 0, "Z": 0, "I": 2, "J": 1, "ip": 0},
         events=((0, "tick", (1<<64)-2), (9, "tick", 1), (9, "tick", 1)), rows=15)
+    yield Case("timer-snapshot-across-low-word-wrap", """
+        LUI A,0x3fffc4
+        LDW X,[A]
+        LDW Y,[A+4]
+        LDW I,[A]
+        LDW J,[A+4]
+        HALT
+    """, {"phase": 2, "X": MASK, "Y": 0, "I": 0, "J": 1},
+        events=((0, "tick", MASK), (2, "tick", 1)), rows=6)
     yield Case("disk-roundtrip", """
         LI A,0xffff3000
         LI B,0xcafef00d

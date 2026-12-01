@@ -35,6 +35,37 @@ theorem uart_acknowledge (b : Board) :
   simp [Board.writePort, guard, show (2 : Word) &&& 1 = 0 by decide,
     show (2 : Word) &&& 4 = 0 by decide]
 
+/-- A tick before the deadline subtracts elapsed time without changing IRQ state. -/
+theorem timer_tick_before_deadline (b : Board) (delta : UInt64) (before : delta < b.remaining) :
+    b.input (.tick delta) = { b with now := b.now + delta, remaining := b.remaining - delta } := by
+  simp [Board.input, UInt64.not_le.mpr before]
+
+/-- At or after a nonzero deadline, the countdown stops and raises the request. -/
+theorem timer_tick_at_deadline (b : Board) (delta : UInt64) (armed : b.remaining ≠ 0)
+    (reached : b.remaining ≤ delta) :
+    b.input (.tick delta) = { b with now := b.now + delta, remaining := 0, timerPending := true } := by
+  simp [Board.input, reached, armed]
+
+/-- A latched timer request survives further ticks until a guest operation clears it. -/
+theorem timer_tick_keeps_pending (b : Board) (delta : UInt64) (pending : b.timerPending = true) :
+    (b.input (.tick delta)).timerPending = true := by
+  simp [Board.input, pending]
+
+/-- Acknowledgement preserves an armed countdown. Cancellation clears both fields. -/
+theorem timer_acknowledge_and_cancel (b : Board) :
+    b.writePort 0xffff1010 3 = some { b with timerPending := false } ∧
+    b.writePort 0xffff0014 1 = some { b with timerPending := false } ∧
+    b.writePort 0xffff1010 2 = some { b with remaining := 0, timerPending := false } := by
+  simp [Board.writePort, guard,
+    show (1 : Word) &&& 2 = 0 by decide, show (1 : Word) &&& 4 = 0 by decide]
+
+/-- The high word read after any one elapsed interval belongs to the latched low word. -/
+theorem timer_snapshot_survives_tick (b : Board) (delta : UInt64) :
+    ∃ latched, b.readPort 0xffff1000 = some (b.now.toUInt32, latched) ∧
+      (latched.input (.tick delta)).readPort 0xffff1004 =
+        some ((b.now >>> 32).toUInt32, latched.input (.tick delta)) := by
+  exact ⟨{ b with snapshot := (b.now >>> 32).toUInt32 }, rfl, rfl⟩
+
 private abbrev DiskWords := Std.TreeMap Nat Word
 
 private def storeWord (next : Nat × DiskWords) (word : Word) : Nat × DiskWords :=
