@@ -344,6 +344,31 @@ def suite():
                {**neighbors, "I": 0x13579bdf, "J": 0xfedcba98, "R8": 0, "R9": 5}, sectors=3)
     yield Case("disk-read-only-write", disk_middle,
                {**neighbors, "I": 0, "J": 0, "R8": 3, "R9": 7}, sectors=3, readonly=True)
+    yield Case("disk-range-ack-and-flush", """
+        LI A,0xffff3000
+        LI B,0xffff0000
+        LI C,1
+        LI X,4
+        STW X,[B+12]
+        STW C,[A+20]
+        STW C,[A+32]
+        LI X,0x12345678
+        STW X,[A+512]
+        STW C,[A+8]
+        LDW R8,[A+16]
+        LDW R9,[B+16]
+        STW C,[A+24]
+        LDW R10,[A+16]
+        LDW EX,[B+16]
+        LDW I,[A+512]
+        LI C,3
+        STW C,[A+8]
+        LDW Y,[A+16]
+        LDW Z,[B+16]
+        LDW J,[A+32]
+        HALT
+    """, {"phase": 2, "R8": 2, "R9": 4, "R10": 2, "EX": 0,
+          "I": 0x12345678, "Y": 0, "Z": 4, "J": 1, "ip": 4}, sectors=1)
     yield Case("cow-asid-sys-privilege", """
         LI A,handler
         CSRW TVEC,A

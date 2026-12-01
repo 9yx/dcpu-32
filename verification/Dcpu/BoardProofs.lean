@@ -129,6 +129,36 @@ private theorem store_inside (words : List Word) (base : Nat) (disk : DiskWords)
       rw [show base + (index + 1) = (base + 1) + index by omega]
       exact ih (base + 1) (disk.insert base word) index valid
 
+/-- A new command is rejected while the previous result awaits acknowledgement. -/
+theorem pio_rejects_command_while_done (b : Board) (command : Word) (done : b.done = true) :
+    b.writePort 0xffff3008 command = none := by
+  simp [Board.writePort, Board.diskCommand, guard, done]
+
+/-- An empty slot reports no media even when the LBA or backing-store state is invalid. -/
+theorem pio_missing_media (b : Board) (idle : b.done = false) (empty : b.capacity = 0)
+    (command : Word) (valid : command = 1 ∨ command = 2 ∨ command = 3) :
+    b.writePort 0xffff3008 command = some { b with done := true, result := 1 } := by
+  rcases valid with rfl | rfl | rfl <;> simp [Board.writePort, Board.diskCommand, guard, idle, empty]
+
+/-- For READ or WRITE, the range error precedes write protection and I/O errors. -/
+theorem pio_out_of_range (b : Board) (idle : b.done = false) (media : b.capacity ≠ 0)
+    (outside : b.capacity ≤ b.lba) (command : Word) (transfer : command = 1 ∨ command = 2) :
+    b.writePort 0xffff3008 command = some { b with done := true, result := 2 } := by
+  rcases transfer with rfl | rfl <;> simp [Board.writePort, Board.diskCommand, guard, idle, media, outside]
+
+/-- FLUSH uses the backing store result and leaves the aperture and disk words intact. -/
+theorem pio_flush (b : Board) (idle : b.done = false) (media : b.capacity ≠ 0) :
+    b.writePort 0xffff3008 3 = some { b with
+      done := true, result := if b.ioFailure then 4 else 0 } := by
+  cases failure : b.ioFailure <;> simp [Board.writePort, Board.diskCommand, guard, idle, media, failure]
+
+/-- Both acknowledgements clear DONE and retain the result, LBA and aperture. -/
+theorem pio_acknowledge (b : Board) :
+    b.writePort 0xffff3018 1 = some { b with done := false } ∧
+    b.writePort 0xffff0014 4 = some { b with done := false } := by
+  simp [Board.writePort, guard, show (4 : Word) &&& 1 = 0 by decide,
+    show (4 : Word) &&& 2 = 0 by decide]
+
 /-- An idle read-only disk rejects WRITE without changing any other device state. -/
 theorem pio_read_only_write (b : Board) (idle : b.done = false)
     (media : b.capacity ≠ 0) (inRange : b.lba < b.capacity) (readonly : b.readOnly = true) :
