@@ -575,6 +575,17 @@ pub fn close(fd: i32) -> Result<(), u32> {
     call([CLOSE, fd as u32, 0, 0]).map(|_| ())
 }
 
+/// Closing a descriptor completes before a caught signal is delivered.
+#[cfg(target_arch = "dcpu32")]
+pub const POSIX_CLOSE_RESTART: i32 = 0;
+
+/// Close the descriptor even if `flags` is invalid.
+#[cfg(target_arch = "dcpu32")]
+pub fn posix_close(fd: i32, flags: i32) -> Result<(), u32> {
+    close(fd)?;
+    if flags == POSIX_CLOSE_RESTART { Ok(()) } else { Err(crate::EINVAL) }
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub fn pipe() -> Result<(i32, i32), u32> {
     pipe2(0)

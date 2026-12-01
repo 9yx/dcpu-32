@@ -1183,6 +1183,11 @@ pub extern "C" fn close(fd: c_int) -> c_int {
     }
 }
 
+#[no_mangle]
+pub extern "C" fn posix_close(fd: c_int, flags: c_int) -> c_int {
+    status_result(crate::posix_close(fd, flags))
+}
+
 /// # Safety
 /// A non-null fds points to two writable C ints.
 #[no_mangle]

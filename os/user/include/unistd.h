@@ -245,6 +245,8 @@ int execve(const char *path, char *const argv[], char *const envp[]);
 int fexecve(int fd, char *const argv[], char *const envp[]);
 void _exit(int status);
 int close(int fd);
+#define POSIX_CLOSE_RESTART 0
+int posix_close(int fd, int flags);
 int pipe(int fildes[2]);
 int pipe2(int fildes[2], int flags);
 int dup(int fd);
