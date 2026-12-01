@@ -116,6 +116,7 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             _ if arg.starts_with("--undefined=") => opts.undefined.push(arg[12..].to_owned()),
             _ if arg.starts_with("--library-path=") => dirs.push(arg[15..].into()),
             _ if arg.starts_with("--library=") => files.push((arg[10..].to_owned(), true, whole)),
+            _ if arg.starts_with("-u") => opts.undefined.push(arg[2..].to_owned()),
             _ if arg.starts_with("-L") => dirs.push(arg[2..].into()),
             _ if arg.starts_with("-l") => files.push((arg[2..].to_owned(), true, whole)),
             _ if arg.starts_with('-') => return Err(format!("unsupported linker argument {arg}")),

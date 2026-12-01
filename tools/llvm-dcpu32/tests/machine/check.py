@@ -238,14 +238,21 @@ def main():
         # With section GC enabled the requested entry must point to its RET.
         archive = work / "libwinner.a"
         run(bindir / "llvm-ar", "rcs", archive, inputs[1])
-        for lib in ("winner", ":libwinner.a"):
-            run(TOOLS / "dcpu32-ld", "--entry=winner", "--gc-sections", "--undefined=buffer",
+        for lib, root in (("winner", "--undefined=buffer"), (":libwinner.a", "-ubuffer")):
+            run(TOOLS / "dcpu32-ld", "--entry=winner", "--gc-sections", root,
                 f"--library-path={work}", f"--library={lib}", inputs[0], "-o", linked)
             image = linked.read_bytes()
             start, phoff = struct.unpack_from("<II", image, 24)
             _, offset, va, _, size = struct.unpack_from("<5I", image, phoff)
             if start != va or size != 4 or struct.unpack_from("<I", image, offset)[0] != 0xa3380000:
                 raise AssertionError("entry did not select the archive's strong definition")
+
+            loads = [struct.unpack_from("<8I", image, phoff + i * 32)
+                     for i in range(struct.unpack_from("<H", image, 44)[0])]
+            writable = [(va, filesz, memsz) for typ, _, va, _, filesz, memsz, flags, _ in loads
+                        if typ == 1 and flags == 6]
+            if len(writable) != 1 or writable[0][0] % 16384 or writable[0][1:] != (0, 1048576):
+                raise AssertionError(f"explicit undefined root lost its aligned BSS: {writable}")
 
         # The inner pop forces extraction, the outer pop makes the second
         # occurrence lazy. A second forced extraction would duplicate winner.
