@@ -1,18 +1,26 @@
-//! Process timers and their deadlines in the scheduler's two clock domains.
-use super::{signal::SignalOrigin, Kernel, EAGAIN, EINVAL, MAX_TASKS};
+//! Process timers driven by wall clocks or by the owner's charged CPU time.
+use super::{signal::SignalOrigin, Kernel, EAGAIN, EINVAL, ESRCH, MAX_TASKS};
 use dcpu32_os_abi::signal::{signal_bit, SIGALRM, SI_TIMER};
 use dcpu32_os_abi::{
-    SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
+    CLOCK_PROCESS_CPUTIME_ID, SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
     TIMER_GETTIME, TIMER_MAX, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
 
 const SYSTEM_TIMERS: usize = 64;
+const ENOTSUP: u32 = 95;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clock {
+    Monotonic,
+    Realtime,
+    Cpu,
+}
 
 #[derive(Clone, Copy)]
 struct Timer {
     id: u32,
     owner: usize,
-    realtime: bool,
+    clock: Clock,
     absolute_realtime: bool,
     signal: i32,
     value: u32,
@@ -24,16 +32,20 @@ struct Timer {
 
 impl Timer {
     const EMPTY: Self = Self {
-        id: 0, owner: 0, realtime: false, absolute_realtime: false, signal: 0, value: 0,
+        id: 0, owner: 0, clock: Clock::Monotonic, absolute_realtime: false, signal: 0, value: 0,
         deadline: 0, period: 0, pending_overruns: 0, last_overruns: 0,
     };
 
-    fn time(self, monotonic: u64, realtime: u64) -> u64 {
-        if self.absolute_realtime { realtime } else { monotonic }
+    fn time(self, monotonic: u64, realtime: u64, cpu: u64) -> u64 {
+        match self.clock {
+            Clock::Cpu => cpu,
+            Clock::Realtime if self.absolute_realtime => realtime,
+            _ => monotonic,
+        }
     }
 
-    fn remaining(self, monotonic: u64, realtime: u64) -> u64 {
-        self.deadline.saturating_sub(self.time(monotonic, realtime))
+    fn remaining(self, monotonic: u64, realtime: u64, cpu: u64) -> u64 {
+        self.deadline.saturating_sub(self.time(monotonic, realtime, cpu))
     }
 
     fn advance(&mut self, now: u64) -> u64 {
@@ -51,12 +63,13 @@ pub(super) struct Timers {
     entries: [Timer; SYSTEM_TIMERS],
     next_id: u32,
     armed: u64,
+    cpu_armed: u64,
     owned: [u64; MAX_TASKS],
 }
 
 impl Timers {
     pub(super) const EMPTY: Self = Self {
-        entries: [Timer::EMPTY; SYSTEM_TIMERS], next_id: 0, armed: 0, owned: [0; MAX_TASKS],
+        entries: [Timer::EMPTY; SYSTEM_TIMERS], next_id: 0, armed: 0, cpu_armed: 0, owned: [0; MAX_TASKS],
     };
 
     fn index(&self, owner: usize, id: u32) -> Result<usize, u32> {
@@ -74,10 +87,7 @@ impl Timers {
         Err(EINVAL)
     }
 
-    fn create(&mut self, owner: usize, clock: u32, [notify, signal, value, _]: [u32; 4]) -> Result<u32, u32> {
-        if clock > 1 {
-            return Err(EINVAL);
-        }
+    fn create(&mut self, owner: usize, clock: Clock, [notify, signal, value, _]: [u32; 4]) -> Result<u32, u32> {
         if self.owned[owner].count_ones() as usize >= TIMER_MAX {
             return Err(EAGAIN);
         }
@@ -89,7 +99,7 @@ impl Timers {
             _ => return Err(EINVAL),
         };
         let index = self.entries.iter().position(|timer| timer.id == 0).ok_or(EAGAIN)?;
-        self.entries[index] = Timer { id, owner, realtime: clock == 0, signal, value, ..Timer::EMPTY };
+        self.entries[index] = Timer { id, owner, clock, signal, value, ..Timer::EMPTY };
         self.owned[owner] |= 1 << index;
         self.next_id = id;
         Ok(id)
@@ -98,11 +108,20 @@ impl Timers {
     fn remove(&mut self, index: usize) {
         self.owned[self.entries[index].owner] &= !(1 << index);
         self.entries[index].id = 0;
+        self.disarm(index);
+    }
+
+    fn disarm(&mut self, index: usize) {
         self.armed &= !(1 << index);
+        self.cpu_armed &= !(1 << index);
     }
 
     pub(super) fn has_deadlines(&self) -> bool {
         self.armed != 0
+    }
+
+    pub(super) fn has_cpu_deadlines(&self, owner: usize) -> bool {
+        self.cpu_armed & self.owned[owner] != 0
     }
 
     pub(super) fn delay(&self, monotonic: u64, realtime: u64, mut delay: u64) -> u64 {
@@ -110,16 +129,35 @@ impl Timers {
         while armed != 0 {
             let index = armed.trailing_zeros() as usize;
             armed &= armed - 1;
-            delay = delay.min(self.entries[index].remaining(monotonic, realtime));
+            delay = delay.min(self.entries[index].remaining(monotonic, realtime, 0));
         }
         delay
     }
 }
 
 impl Kernel {
+    fn timer_clock(&self, owner: usize, clock: i32) -> Result<Clock, u32> {
+        match clock {
+            0 => Ok(Clock::Realtime),
+            1 => Ok(Clock::Monotonic),
+            CLOCK_PROCESS_CPUTIME_ID => Ok(Clock::Cpu),
+            clock if clock < 0 => {
+                let target = self.cpu_clock_target(owner, clock.unsigned_abs())
+                    .map_err(|error| if error == ESRCH { EINVAL } else { error })?;
+                if target == owner { Ok(Clock::Cpu) } else { Err(ENOTSUP) }
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
     pub(super) fn timer_call(&mut self, owner: usize, op: u32, selector: u32, words: [u32; 4]) {
+        if self.timers.has_cpu_deadlines(owner) {
+            self.expire_cpu_timers(owner);
+        }
         let result = if op == TIMER_CREATE {
-            self.timers.create(owner, selector, words).map(|id| [id, 0, 0, 0])
+            self.timer_clock(owner, selector as i32)
+                .and_then(|clock| self.timers.create(owner, clock, words))
+                .map(|id| [id, 0, 0, 0])
         } else {
             self.timers.index(owner, selector).and_then(|index| self.update_timer(owner, index, op, words))
         };
@@ -140,7 +178,8 @@ impl Kernel {
             TIMER_GETOVERRUN => return Ok([timer.last_overruns, 0, 0, 0]),
             _ => (),
         }
-        let remaining = timer.remaining(self.clock_elapsed, self.realtime);
+        let cpu = self.tasks[owner].cpu_times.total_us();
+        let remaining = timer.remaining(self.clock_elapsed, self.realtime, cpu);
         let previous = [remaining as u32, (remaining >> 32) as u32, timer.period as u32, (timer.period >> 32) as u32];
         if op == TIMER_GETTIME {
             return Ok(previous);
@@ -148,16 +187,22 @@ impl Kernel {
         let [lo, hi, period_lo, period_hi] = words;
         let value = u64::from(lo) | (u64::from(hi) << 32);
         let deadline = match op {
-            TIMER_SET_RELATIVE if value != 0 => self.clock_elapsed.checked_add(value).ok_or(EINVAL)?,
+            TIMER_SET_RELATIVE if value != 0 => {
+                let now = if timer.clock == Clock::Cpu { cpu } else { self.clock_elapsed };
+                now.checked_add(value).ok_or(EINVAL)?
+            },
             TIMER_SET_RELATIVE | TIMER_SET_ABSOLUTE => value,
             _ => return Err(EINVAL),
         };
         let timer = &mut self.timers.entries[index];
         timer.deadline = deadline;
-        timer.absolute_realtime = op == TIMER_SET_ABSOLUTE && timer.realtime;
+        timer.absolute_realtime = op == TIMER_SET_ABSOLUTE && timer.clock == Clock::Realtime;
         timer.period = u64::from(period_lo) | (u64::from(period_hi) << 32);
         if deadline == 0 {
-            self.timers.armed &= !(1 << index);
+            self.timers.disarm(index);
+        } else if timer.clock == Clock::Cpu {
+            self.timers.cpu_armed |= 1 << index;
+            self.expire_cpu_timers(owner);
         } else {
             self.timers.armed |= 1 << index;
             self.expire_timers(self.clock_elapsed, self.realtime, Some(owner));
@@ -175,19 +220,29 @@ impl Kernel {
     }
 
     pub(super) fn expire_timers(&mut self, monotonic: u64, realtime: u64, owner: Option<usize>) {
-        let mut armed = self.timers.armed;
+        let mask = owner.map_or(u64::MAX, |owner| self.timers.owned[owner]);
+        self.expire_armed_timers(self.timers.armed & mask, monotonic, realtime, 0);
+    }
+
+    pub(super) fn expire_cpu_timers(&mut self, owner: usize) {
+        let cpu = self.tasks[owner].cpu_times.total_us();
+        self.expire_armed_timers(self.timers.cpu_armed & self.timers.owned[owner], 0, 0, cpu);
+    }
+
+    fn expire_armed_timers(&mut self, mut armed: u64, monotonic: u64, realtime: u64, cpu: u64) {
         let mut notified = false;
         while armed != 0 {
             let index = armed.trailing_zeros() as usize;
             armed &= armed - 1;
             let timer = &mut self.timers.entries[index];
-            let now = timer.time(monotonic, realtime);
-            if owner.is_some_and(|owner| timer.owner != owner) || now < timer.deadline {
+            let now = timer.time(monotonic, realtime, cpu);
+            if now < timer.deadline {
                 continue;
             }
             let count = timer.advance(now);
             if timer.deadline == 0 {
                 self.timers.armed &= !(1 << index);
+                self.timers.cpu_armed &= !(1 << index);
             }
             if timer.signal == 0 {
                 continue;
@@ -220,8 +275,47 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::{B, EX};
+    use crate::scheduler::{ARCHIVE_SLOT, B, CLIENT, EX, SERVER};
     use dcpu32_os_abi::signal::{SIGMASK, SIGRTMIN, SIG_BLOCK};
+
+    #[test]
+    fn cpu_timer_counts_billed_execution_and_excludes_wall_time() {
+        let mut kernel = Kernel::new();
+        kernel.start(
+            &[[0x1000, 0, 0], [0x2000, 0, 0], [0x3000, 0, 0], [0x4000, 0, 0]],
+            dcpu32_os_abi::BOOT_ARCHIVE,
+        );
+        let bit = signal_bit(SIGRTMIN).unwrap();
+        kernel.signal_call(SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        kernel.timer_call(CLIENT, TIMER_CREATE, CLOCK_PROCESS_CPUTIME_ID as u32, [SIGEV_SIGNAL, SIGRTMIN as u32, 42, 0]);
+        let id = kernel.tasks[CLIENT].frame.regs[B];
+        kernel.timer_call(CLIENT, TIMER_SET_RELATIVE, id, [1000, 0, 1000, 0]);
+        assert!(!kernel.has_deadlines());
+        kernel.sample_clock(50_000);
+        kernel.timer_call(CLIENT, TIMER_GETTIME, id, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [1000, 0, 1000, 0]);
+
+        kernel.account_dispatch(50_000);
+        kernel.account_trap(50_500, false);
+        kernel.account_kernel(50_500, 50_500);
+        kernel.timer_call(CLIENT, TIMER_GETTIME, id, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [500, 0, 1000, 0]);
+        kernel.wait_for_pending_signal(CLIENT, bit, true, Ok(Some(0)));
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EAGAIN);
+
+        kernel.reply_owner[ARCHIVE_SLOT] = Some(SERVER);
+        kernel.reply_owner[SERVER] = Some(CLIENT);
+        kernel.current = ARCHIVE_SLOT;
+        kernel.account_dispatch(50_500);
+        kernel.account_trap(54_000, true);
+        kernel.account_kernel(54_000, 55_000);
+        kernel.timer_call(CLIENT, TIMER_GETTIME, id, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [1000, 0, 1000, 0]);
+        kernel.wait_for_pending_signal(CLIENT, bit, true, Ok(Some(0)));
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[..2], [SIGRTMIN as u32, SI_TIMER as u32]);
+        kernel.timer_call(CLIENT, TIMER_GETOVERRUN, id, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 4);
+    }
 
     #[test]
     fn late_sample_preserves_phase_and_one_notification() {

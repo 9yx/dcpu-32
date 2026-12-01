@@ -1,18 +1,17 @@
 //! POSIX time interfaces for the board's microsecond clocks.
 pub use crate::stat::Timespec;
 use crate::select::Timeval;
-use crate::{EINTR, EINVAL, EIO, ENOTSUP, EOVERFLOW, ESRCH};
+use crate::{EINTR, EINVAL, EIO, EOVERFLOW, ESRCH};
 use dcpu32_os_abi::{
     ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
     PROCESS_CPU_CLOCK, PROCESS_TIMES, PROCESS_USAGE,
     SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
     TIMER_GETTIME, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
-pub use dcpu32_os_abi::{RUSAGE_CHILDREN, RUSAGE_SELF};
+pub use dcpu32_os_abi::{CLOCK_PROCESS_CPUTIME_ID, RUSAGE_CHILDREN, RUSAGE_SELF};
 
 pub const CLOCK_MONOTONIC: i32 = 1;
 pub const CLOCK_REALTIME: i32 = 0;
-pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
 pub const TIMER_ABSTIME: u32 = 1;
 
 pub type TimerId = u32;
@@ -40,10 +39,6 @@ pub struct Itimerspec {
 }
 
 pub fn timer_create(clock: i32, notification: Option<TimerNotification>) -> Result<TimerId, u32> {
-    if let Some(pid) = cpu_clock_pid(clock) {
-        cpu_clock_micros(pid).map_err(clock_error)?;
-        return Err(ENOTSUP);
-    }
     let words = match notification {
         None => [SIGEV_DEFAULT, 0, 0, 0],
         Some(TimerNotification::None) => [SIGEV_NONE, 0, 0, 0],

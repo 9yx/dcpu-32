@@ -63,7 +63,7 @@ impl Kernel {
         *charged = charged.saturating_add(u64::from(now.wrapping_sub(self.dispatched_at)));
         self.system_charge = if syscall {
             Some(SystemCharge::Process(bill))
-        } else if times.limit.soft != RLIM_INFINITY {
+        } else if times.limit.soft != RLIM_INFINITY || self.timers.has_cpu_deadlines(bill) {
             Some(SystemCharge::UserSlice(bill))
         } else {
             None
@@ -85,8 +85,16 @@ impl Kernel {
             let charged = if charge_child { &mut time.children_system } else { &mut time.system };
             *charged = charged.saturating_add(u64::from(now.wrapping_sub(entered)));
         }
-        if !charge_child && task.cpu_times.limit.soft != RLIM_INFINITY && task.alive() {
-            self.check_cpu_limit(slot);
+        if !charge_child && task.alive() {
+            if task.cpu_times.limit.soft != RLIM_INFINITY {
+                self.check_cpu_limit(slot);
+            }
+            if self.timers.has_cpu_deadlines(slot) {
+                self.expire_cpu_timers(slot);
+                if !self.tasks[self.current].runnable() {
+                    self.rotate();
+                }
+            }
         }
     }
 
@@ -161,15 +169,20 @@ impl Kernel {
         task.frame.complete(0, 0, [user as u32, (user >> 32) as u32, system as u32, (system >> 32) as u32]);
     }
 
+    pub(super) fn cpu_clock_target(&self, caller: usize, pid: u32) -> Result<usize, u32> {
+        let target = if pid == 0 { caller } else { self.process_slot(pid).ok_or(ESRCH)? };
+        if !visible_to(&self.tasks[target], self.tasks[caller].user_ids.effective) {
+            return Err(EPERM);
+        }
+        Ok(target)
+    }
+
     pub(super) fn cpu_clock_reply(&mut self, caller: usize, pid: u32) {
-        let target = if pid == 0 { Some(caller) } else { self.process_slot(pid) };
-        let Some(target) = target else {
-            return self.tasks[caller].error(ESRCH);
+        let target = match self.cpu_clock_target(caller, pid) {
+            Ok(target) => target,
+            Err(error) => return self.tasks[caller].error(error),
         };
         let task = &self.tasks[target];
-        if !visible_to(task, self.tasks[caller].user_ids.effective) {
-            return self.tasks[caller].error(EPERM);
-        }
         let pid = task.pid;
         let micros = task.cpu_times.total_us();
         self.tasks[caller].frame.complete(0, 0, [micros as u32, (micros >> 32) as u32, pid, 0]);

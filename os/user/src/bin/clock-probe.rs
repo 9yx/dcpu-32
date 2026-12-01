@@ -341,14 +341,14 @@ fn check_cpu_shares() {
 fn check_cpu_clocks() {
     use dcpu32_user::{
         ffi, waitid, EOPNOTSUPP, ESRCH, P_PID, WEXITED, WNOWAIT,
-        time::{clock_getcpuclockid, timer_create, CLOCK_PROCESS_CPUTIME_ID},
+        time::{clock_getcpuclockid, timer_create, timer_delete, CLOCK_PROCESS_CPUTIME_ID},
     };
 
     let own = getpid().unwrap() as i32;
     let parent_clock = clock_getcpuclockid(own).unwrap();
     assert_eq!(clock_getcpuclockid(0), Ok(parent_clock));
     assert_eq!(clock_getres(parent_clock), Ok(Timespec::new(0, 1000)));
-    assert_eq!(timer_create(parent_clock, None), Err(EOPNOTSUPP));
+    timer_delete(timer_create(parent_clock, None).unwrap()).unwrap();
     let usage = |clock| {
         let time = clock_gettime(clock).unwrap();
         time.tv_sec * 1_000_000 + i64::from(time.tv_nsec) / 1000
@@ -381,6 +381,7 @@ fn check_cpu_clocks() {
     }
     close(reader).unwrap();
     let child_clock = clock_getcpuclockid(child).unwrap();
+    assert_eq!(timer_create(child_clock, None), Err(EOPNOTSUPP));
     let before = usage(child_clock);
     assert_eq!(write(writer, b"x"), Ok(1));
     close(writer).unwrap();
@@ -392,9 +393,38 @@ fn check_cpu_clocks() {
     assert_eq!(clock_gettime(child_clock), Err(EINVAL));
 }
 
+fn check_cpu_timers() {
+    use dcpu32_user::{EAGAIN, signal::{sigtimedwait, SIGRTMIN, SI_TIMER}};
+    use dcpu32_user::time::{timer_create, timer_delete, timer_gettime, timer_settime, Itimerspec,
+                            TimerNotification, CLOCK_PROCESS_CPUTIME_ID};
+
+    let bit = signal_bit(SIGRTMIN).unwrap();
+    let old = sigprocmask(SIG_SETMASK, Some(bit)).unwrap();
+    let timer = timer_create(CLOCK_PROCESS_CPUTIME_ID, Some(TimerNotification::Signal {
+        number: SIGRTMIN, value: 17,
+    })).unwrap();
+    let zero = Itimerspec::default();
+    let relative = Itimerspec { it_value: Timespec::new(0, 75_000_000), ..zero };
+    assert_eq!(timer_settime(timer, 0, relative), Ok(zero));
+    nanosleep(Timespec::new(0, 100_000_000), None).unwrap();
+    assert!(matches!(sigtimedwait(bit, Timespec::default()), Err(EAGAIN)));
+    let left = timer_gettime(timer).unwrap().it_value;
+    assert_eq!(left.tv_sec, 0);
+    assert!((1..=75_000_000).contains(&left.tv_nsec));
+
+    let expired = Itimerspec { it_value: Timespec::new(0, 1000), ..zero };
+    timer_settime(timer, TIMER_ABSTIME, expired).unwrap();
+    let event = sigtimedwait(bit, Timespec::default()).unwrap();
+    assert_eq!((event.si_code, unsafe { event.si_value.sival_int }), (SI_TIMER, 17));
+    assert_eq!(timer_gettime(timer), Ok(zero));
+    timer_delete(timer).unwrap();
+    sigprocmask(SIG_SETMASK, Some(old)).unwrap();
+}
+
 fn run() -> i32 {
     check_process_times();
     check_cpu_clocks();
+    check_cpu_timers();
     check_realtime();
     check_alarm();
     check_process_timers();
