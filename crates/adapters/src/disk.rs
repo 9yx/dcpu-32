@@ -145,13 +145,68 @@ impl SectorStore for FileDisk {
         if self.dirty.is_empty() {
             return Ok(());
         }
-        for (&lba, data) in &self.dirty {
-            self.file
-                .seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
-            self.file.write_all(data)?;
+        let mut buffer = [0; 32 * SECTOR_SIZE];
+        let mut dirty = self.dirty.iter().peekable();
+        while let Some((&start, sector)) = dirty.next() {
+            buffer[..SECTOR_SIZE].copy_from_slice(sector);
+            let mut used = SECTOR_SIZE;
+            while used < buffer.len() {
+                let next_lba = start + (used / SECTOR_SIZE) as u64;
+                let Some((_, sector)) = dirty.next_if(|(lba, _)| **lba == next_lba) else {
+                    break;
+                };
+                buffer[used..used + SECTOR_SIZE].copy_from_slice(sector);
+                used += SECTOR_SIZE;
+            }
+            self.file.seek(SeekFrom::Start(start * SECTOR_SIZE as u64))?;
+            self.file.write_all(&buffer[..used])?;
         }
         self.file.sync_data()?;
         self.dirty.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn file_disk_flushes_sparse_runs_and_retains_failed_writes() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "dcpu32-file-disk-flush-{}-{nonce}.img",
+            std::process::id()
+        ));
+        let image = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        image.set_len(80 * SECTOR_SIZE as u64).unwrap();
+        drop(image);
+        let mut disk = FileDisk::open(&path, false).unwrap();
+        let runs = (2..72).chain(76..79);
+        for lba in runs.clone().rev() {
+            disk.write_sector(lba, &[lba as u8; SECTOR_SIZE]).unwrap();
+        }
+
+        // Hold the original image lock while injecting a host write failure.
+        let writable = std::mem::replace(&mut disk.file, File::open(&path).unwrap());
+        assert!(disk.flush().is_err());
+        assert_eq!(disk.read_sector(71).unwrap(), [71; SECTOR_SIZE]);
+        assert_eq!(disk.dirty.len(), 73);
+        disk.file = writable;
+        disk.flush().unwrap();
+        assert!(disk.dirty.is_empty());
+
+        let data = std::fs::read(&path).unwrap();
+        for (lba, sector) in data.chunks_exact(SECTOR_SIZE).enumerate() {
+            let expected = if runs.clone().any(|dirty| dirty == lba as u64) {
+                lba as u8
+            } else {
+                0
+            };
+            assert_eq!(sector, &[expected; SECTOR_SIZE]);
+        }
+        drop(disk);
+        std::fs::remove_file(path).unwrap();
     }
 }
