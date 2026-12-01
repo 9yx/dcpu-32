@@ -5,6 +5,27 @@
 
 typedef unsigned int tcflag_t;
 typedef unsigned char cc_t;
+typedef unsigned int speed_t;
+
+#define B0 0U
+#define B50 1U
+#define B75 2U
+#define B110 3U
+#define B134 4U
+#define B150 5U
+#define B200 6U
+#define B300 7U
+#define B600 8U
+#define B1200 9U
+#define B1800 10U
+#define B2400 11U
+#define B4800 12U
+#define B9600 13U
+#define B19200 14U
+#define B38400 15U
+#define B57600 16U
+#define B115200 17U
+#define B230400 18U
 
 #define ICRNL 1U
 #define IGNCR 2U
@@ -75,6 +96,11 @@ struct winsize {
 #ifdef __cplusplus
 extern "C" {
 #endif
+speed_t cfgetispeed(const struct termios *attrs);
+speed_t cfgetospeed(const struct termios *attrs);
+int cfsetispeed(struct termios *attrs, speed_t speed);
+int cfsetospeed(struct termios *attrs, speed_t speed);
+int cfsetspeed(struct termios *attrs, speed_t speed);
 int tcgetattr(int fd, struct termios *attrs);
 int tcsetattr(int fd, int action, const struct termios *attrs);
 int tcflush(int fd, int queue_selector);

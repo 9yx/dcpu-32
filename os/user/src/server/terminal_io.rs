@@ -98,7 +98,7 @@ mod tests {
                 Ok(())
             })
             .with_buffer_copy(|_, data| {
-                let mut attrs = Termios { c_iflag: IGNCR, c_oflag: OPOST | OCRNL, ..Termios::INITIAL }
+                let mut attrs = Termios { c_iflag: IGNCR, c_oflag: OPOST | OCRNL, c_cflag: 0, ..Termios::INITIAL }
                     .with_read_controls(0x0201);
                 if data.len() == Termios::WIRE_LEN {
                     attrs.c_lflag |= ECHONL;

@@ -20,11 +20,12 @@ const CONTROLS: [(&str, usize); NCCS] = [
     ("time", VTIME), ("intr", VINTR), ("susp", VSUSP), ("quit", VQUIT), ("start", VSTART),
     ("stop", VSTOP), ("werase", VWERASE), ("lnext", VLNEXT),
 ];
-const SAVED_PREFIX: &str = "dcpu32-v4:";
-const SAVED_FORMATS: [(&str, usize, u32); 4] = [
+const SAVED_PREFIX: &str = "dcpu32-v5:";
+const SAVED_FORMATS: [(&str, usize, u32); 5] = [
     ("dcpu32-v1:", VWERASE, IEXTEN | ECHOCTL),
     ("dcpu32-v2:", VLNEXT, ECHOCTL),
     ("dcpu32-v3:", NCCS, ECHOCTL),
+    ("dcpu32-v4:", NCCS, 0),
     (SAVED_PREFIX, NCCS, 0),
 ];
 
@@ -51,11 +52,11 @@ fn run(start: &Startup<'_>) -> i32 {
             report(&mut output, original, size, first.is_some())
         }
         (_, Some(first)) => {
-            if let Some((saved, controls, preserved)) = str::from_utf8(first).ok().and_then(saved_fields) {
+            if let Some((saved, controls, preserved, speeds)) = str::from_utf8(first).ok().and_then(saved_fields) {
                 if args.next().is_some() {
                     return error(first, b"saved settings must be the only operand");
                 }
-                let Some(attrs) = restore(saved, controls, preserved, original) else {
+                let Some(attrs) = restore(saved, controls, preserved, speeds, original) else {
                     return error(first, b"invalid saved settings");
                 };
                 return apply_attrs(original, attrs);
@@ -66,11 +67,13 @@ fn run(start: &Startup<'_>) -> i32 {
     print(result, &output)
 }
 
-fn configure<'a>(original: Termios, mut args: impl Iterator<Item = &'a [u8]>, out: &mut Report) -> i32 {
+fn configure<'a>(original: Termios, args: impl Iterator<Item = &'a [u8]>, out: &mut Report) -> i32 {
+    let mut args = args.peekable();
     let mut attrs = original;
     let mut rows = None;
     let mut cols = None;
     let mut show_size = false;
+    let mut show_speed = false;
     while let Some(arg) = args.next() {
         let Ok(mode) = str::from_utf8(arg) else {
             return error(arg, b"invalid terminal mode");
@@ -84,6 +87,20 @@ fn configure<'a>(original: Termios, mut args: impl Iterator<Item = &'a [u8]>, ou
             "nl" => attrs.c_iflag &= !ICRNL,
             "-nl" => attrs.c_iflag = (attrs.c_iflag & !(INLCR | IGNCR)) | ICRNL,
             "size" => show_size = true,
+            "speed" if !args.peek().is_some_and(|next| number(next).is_some()) => show_speed = true,
+            "speed" | "ispeed" | "ospeed" => {
+                let Some(speed) = args.next().and_then(number).and_then(speed_for_baud) else {
+                    return error(arg, b"expected a supported baud rate");
+                };
+                let set = match mode {
+                    "ispeed" => cfsetispeed,
+                    "ospeed" => cfsetospeed,
+                    _ => cfsetspeed,
+                };
+                if set(&mut attrs, speed).is_err() {
+                    return error(arg, b"invalid baud rate");
+                }
+            }
             "rows" | "cols" => {
                 let Some(value) = args.next().and_then(decimal) else {
                     return error(arg, b"expected a window dimension from 0 to 65535");
@@ -96,7 +113,11 @@ fn configure<'a>(original: Termios, mut args: impl Iterator<Item = &'a [u8]>, ou
             }
             _ if saved_fields(mode).is_some() => return error(arg, b"saved settings must be the only operand"),
             _ => {
-                if let Some(&(_, index)) = CONTROLS.iter().find(|&&(name, _)| name == mode) {
+                if let Some(baud) = number(arg) {
+                    if speed_for_baud(baud).is_none_or(|speed| cfsetspeed(&mut attrs, speed).is_err()) {
+                        return error(arg, b"unsupported baud rate");
+                    }
+                } else if let Some(&(_, index)) = CONTROLS.iter().find(|&&(name, _)| name == mode) {
                     let numeric = matches!(index, VMIN | VTIME);
                     let Some(value) = args.next().and_then(|value| control_value(value, numeric)) else {
                         return error(arg, b"invalid control character or read parameter");
@@ -129,11 +150,18 @@ fn configure<'a>(original: Termios, mut args: impl Iterator<Item = &'a [u8]>, ou
             return error(b"", b"cannot set terminal size");
         }
         if show_size {
-            let result = writeln!(out, "{} {}", size.ws_row, size.ws_col);
-            return print(result, out);
+            if writeln!(out, "{} {}", size.ws_row, size.ws_col).is_err() {
+                return print(Err(fmt::Error), out);
+            }
         }
     }
-    0
+    if show_speed {
+        let output = baud_rate(cfgetospeed(&attrs)).unwrap();
+        if writeln!(out, "{output}").is_err() {
+            return print(Err(fmt::Error), out);
+        }
+    }
+    if show_size || show_speed { print(Ok(()), out) } else { 0 }
 }
 
 fn apply_attrs(original: Termios, attrs: Termios) -> i32 {
@@ -159,11 +187,15 @@ fn set_mode(attrs: &mut Termios, mode: &str) -> bool {
     false
 }
 
-fn decimal(bytes: &[u8]) -> Option<u16> {
+fn number(bytes: &[u8]) -> Option<u32> {
     if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
     str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn decimal(bytes: &[u8]) -> Option<u16> {
+    u16::try_from(number(bytes)?).ok()
 }
 
 fn control_value(bytes: &[u8], numeric: bool) -> Option<u8> {
@@ -180,20 +212,21 @@ fn control_value(bytes: &[u8], numeric: bool) -> Option<u8> {
 }
 
 fn save(out: &mut Report, attrs: Termios) -> fmt::Result {
-    write!(out, "{SAVED_PREFIX}{:x}:{:x}:{:x}", attrs.c_iflag, attrs.c_oflag, attrs.c_lflag)?;
+    write!(out, "{SAVED_PREFIX}{:x}:{:x}:{:x}:{:x}:{:x}",
+           attrs.c_iflag, attrs.c_oflag, attrs.c_lflag, cfgetispeed(&attrs), cfgetospeed(&attrs))?;
     for value in attrs.c_cc {
         write!(out, ":{value:02x}")?;
     }
     out.write_char('\n')
 }
 
-fn saved_fields(operand: &str) -> Option<(&str, usize, u32)> {
+fn saved_fields(operand: &str) -> Option<(&str, usize, u32, bool)> {
     SAVED_FORMATS.into_iter().find_map(|(prefix, count, preserved)| {
-        operand.strip_prefix(prefix).map(|fields| (fields, count, preserved))
+        operand.strip_prefix(prefix).map(|fields| (fields, count, preserved, prefix == SAVED_PREFIX))
     })
 }
 
-fn restore(saved: &str, controls: usize, preserved: u32, original: Termios) -> Option<Termios> {
+fn restore(saved: &str, controls: usize, preserved: u32, speeds: bool, original: Termios) -> Option<Termios> {
     let mut parts = saved.split(':');
     let mut fields = [0; 3];
     for (field, modes) in fields.iter_mut().zip(MODES) {
@@ -202,6 +235,13 @@ fn restore(saved: &str, controls: usize, preserved: u32, original: Termios) -> O
         if *field & !supported != 0 {
             return None;
         }
+    }
+    let mut attrs = original;
+    if speeds {
+        let input = Speed::from_str_radix(parts.next()?, 16).ok()?;
+        let output = Speed::from_str_radix(parts.next()?, 16).ok()?;
+        cfsetispeed(&mut attrs, input).ok()?;
+        cfsetospeed(&mut attrs, output).ok()?;
     }
     let mut c_cc = original.c_cc;
     for value in &mut c_cc[..controls] {
@@ -216,11 +256,18 @@ fn restore(saved: &str, controls: usize, preserved: u32, original: Termios) -> O
         return None;
     }
     let c_lflag = (c_lflag & !preserved) | (original.c_lflag & preserved);
-    Some(Termios { c_iflag, c_oflag, c_lflag, c_cc, ..original })
+    Some(Termios { c_iflag, c_oflag, c_lflag, c_cc, ..attrs })
 }
 
 fn report(out: &mut Report, attrs: Termios, size: WinSize, all: bool) -> fmt::Result {
     writeln!(out, "rows {} columns {}", size.ws_row, size.ws_col)?;
+    let input = baud_rate(cfgetispeed(&attrs)).ok_or(fmt::Error)?;
+    let output = baud_rate(cfgetospeed(&attrs)).ok_or(fmt::Error)?;
+    if input == output {
+        writeln!(out, "speed {output} baud")?;
+    } else {
+        writeln!(out, "ispeed {input} baud, ospeed {output} baud")?;
+    }
     for (name, index) in CONTROLS {
         let value = attrs.c_cc[index];
         if !all && value == Termios::INITIAL.c_cc[index] {

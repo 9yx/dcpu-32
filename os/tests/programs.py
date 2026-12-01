@@ -121,6 +121,21 @@ stty -echo || exit 36
 stty dcpu32-v3:1:0:20f:04:7f:15:00:01:00:03:1a:1c:11:13:0b:19 || exit 37
 test "$(stty -g)" = "$extended" || exit 38
 stty "$initial" || exit 39
+test "$(stty speed)" = 38400 || exit 40
+stty 115200 ispeed 9600 || exit 41
+test "$(stty speed)" = 115200 || exit 42
+stty -a > /tmp/baud || exit 43
+cat /tmp/baud
+speeds=$(stty -g) || exit 44
+stty speed 19200 || exit 45
+test "$(stty speed)" = 19200 || exit 46
+stty "$speeds" || exit 47
+test "$(stty -g)" = "$speeds" || exit 48
+stty ospeed 12345 > /tmp/out 2> /tmp/error && exit 49
+test "$(stty -g)" = "$speeds" || exit 50
+stty dcpu32-v4:1:0:60f:04:7f:15:00:01:00:03:1a:1c:11:13:17:16 || exit 51
+test "$(stty -g)" = "$speeds" || exit 52
+stty "$initial" || exit 53
 stty -g
 """
     tools = {name: programs[name] for name in ("bin/sh", "bin/cat")}
@@ -128,13 +143,13 @@ stty -g
     disk(volume, tools, {"stty-main": script})
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /stty-main\nexit\n"))
     for image in shell_images:
-        result = run(image, volume, 75_000_000, "--events", events)
+        result = run(image, volume, 120_000_000, "--events", events)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         for line in (b"rows 24 columns 80", b"min = 0;", b"time = 3;", b"intr = ^X;",
                      b"quit = <undef>;", b"werase = ^K;", b"lnext = ^Y;", b"-iexten", b"-echo", b"-icanon",
-                     b"-icrnl", b"-echoctl", b"onlcr", b"ixoff", b"31 96"):
+                     b"-icrnl", b"-echoctl", b"onlcr", b"ixoff", b"31 96", b"ispeed 9600 baud, ospeed 115200 baud"):
             assert b"\n" + line + b"\n" in result.stdout, result
-        assert re.search(rb"\ndcpu32-v4:[0-9a-f:]+\n\$ exit\nconsole: stopped\n\Z", result.stdout), result
+        assert re.search(rb"\ndcpu32-v5:[0-9a-f:]+\n\$ exit\nconsole: stopped\n\Z", result.stdout), result
     print("POSIX stty passed with saved settings, window size and rejected changes")
 
 

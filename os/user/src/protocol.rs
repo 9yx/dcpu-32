@@ -179,6 +179,8 @@ pub(crate) const TCGETATTR_BUFFER: u32 = 105;
 pub(crate) const TCSETATTR_BUFFER: u32 = 106;
 // The header bit declares ECHOCTL in c_lflag without changing the buffer layout.
 pub(crate) const TERMIOS_ECHOCTL: u32 = 1 << 31;
+// The header bit declares input and output speed codes in c_cflag.
+pub(crate) const TERMIOS_SPEED: u32 = 1 << 30;
 pub(crate) const TCFLOW: u32 = 107;
 pub(crate) const TCGETSID: u32 = 108;
 pub(crate) const TCGETWINSIZE: u32 = 109;

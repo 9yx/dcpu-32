@@ -304,23 +304,34 @@ pub fn tcsetpgrp(fd: i32, group: i32) -> Result<(), u32> {
 pub fn tcgetattr(fd: i32) -> Result<crate::termios::Termios, u32> {
     use crate::termios::Termios;
     let mut bytes = [0; Termios::WIRE_LEN];
-    let count = unsafe {
-        crate::transport::call_buffer(TCGETATTR_BUFFER | TERMIOS_ECHOCTL, fd, bytes.as_mut_ptr(), bytes.len())
-    }?;
-    if count != bytes.len() {
-        return Err(EIO);
+    let mut read = |features| {
+        let count = unsafe {
+            crate::transport::call_buffer(TCGETATTR_BUFFER | TERMIOS_ECHOCTL | features, fd, bytes.as_mut_ptr(), bytes.len())
+        }?;
+        if count != bytes.len() {
+            return Err(EIO);
+        }
+        Ok(Termios::from_wire(bytes))
+    };
+    match read(TERMIOS_SPEED) {
+        Err(crate::EINVAL) => read(0).map(|attrs| Termios { c_cflag: Termios::INITIAL.c_cflag, ..attrs }),
+        result => result,
     }
-    Ok(Termios::from_wire(bytes))
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub fn tcsetattr(fd: i32, action: u32, attrs: &crate::termios::Termios) -> Result<(), u32> {
-    use crate::termios::{TCSADRAIN, TCSAFLUSH, TCSANOW};
+    use crate::termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW};
     if !matches!(action, TCSANOW | TCSADRAIN | TCSAFLUSH) {
         return Err(crate::EINVAL);
     }
-    crate::transport::call_read_buffer(TCSETATTR_BUFFER | TERMIOS_ECHOCTL | action << 16, fd as u32, &attrs.to_wire())
-        .map(|_| ())
+    let applied = attrs.apply_speeds()?.supported();
+    let header = TCSETATTR_BUFFER | TERMIOS_ECHOCTL | action << 16;
+    let set = |features| crate::transport::call_read_buffer(header | features, fd as u32, &attrs.to_wire()).map(|_| ());
+    match set(TERMIOS_SPEED) {
+        Err(crate::EINVAL) if applied.c_cflag == Termios::INITIAL.c_cflag => set(0),
+        result => result,
+    }
 }
 
 #[cfg(target_arch = "dcpu32")]

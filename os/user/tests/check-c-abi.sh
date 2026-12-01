@@ -303,6 +303,8 @@ _Static_assert(S_ISUID == 04000 && S_ISGID == 02000, "set-ID mode ABI");
 _Static_assert(sizeof(struct termios) == 32 &&
                __builtin_offsetof(struct termios, c_cc) == 16 && VQUIT == 8 && VLNEXT == 12 &&
                ECHOCTL == 1024, "termios ABI");
+_Static_assert(sizeof(speed_t) == 4 && B0 == 0 && B38400 == 15, "terminal speed ABI");
+_Static_assert(_Generic(&cfsetispeed, int (*)(struct termios *, speed_t): 1, default: 0), "cfsetispeed ABI");
 _Static_assert(sizeof(struct winsize) == 4 &&
                __builtin_offsetof(struct winsize, ws_col) == 2 && SIGWINCH == 24,
                "terminal window ABI");

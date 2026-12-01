@@ -61,6 +61,10 @@ const LEGACY_LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH | TOSTOP;
 const LOCAL_FLAGS: u32 = LEGACY_LOCAL_FLAGS | ECHOK | ECHONL | IEXTEN | ECHOCTL;
 pub(crate) const READ_CONTROLS_PRESENT: u32 = 1 << 31;
 
+mod speeds;
+pub use speeds::*;
+use speeds::{INITIAL_SPEEDS, SPEED_FIELDS};
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WinSize {
@@ -100,7 +104,7 @@ impl Termios {
     pub const INITIAL: Self = Self {
         c_iflag: ICRNL,
         c_oflag: 0,
-        c_cflag: 0,
+        c_cflag: INITIAL_SPEEDS,
         c_lflag: ICANON | ECHO | ECHOE | ISIG | IEXTEN | ECHOCTL,
         c_cc: [4, 0x7f, 0x15, 0, 1, 0, 3, 0x1a, 0x1c, 0x11, 0x13, 0x17, 0x16],
     };
@@ -167,7 +171,7 @@ impl Termios {
         Self {
             c_iflag: self.c_iflag & INPUT_FLAGS,
             c_oflag: self.c_oflag & OUTPUT_FLAGS,
-            c_cflag: Self::INITIAL.c_cflag,
+            c_cflag: self.c_cflag & SPEED_FIELDS,
             c_lflag: self.c_lflag & LOCAL_FLAGS,
             ..self
         }

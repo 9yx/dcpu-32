@@ -1055,14 +1055,21 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let (flags, chars) = attrs.encode();
                 return [0, flags, chars, READ_CONTROLS_PRESENT | u32::from(attrs.read_controls())];
             }
-            TCGETATTR_BUFFER if header & !TERMIOS_ECHOCTL == TCGETATTR_BUFFER && lo == 0 => {
+            TCGETATTR_BUFFER if header & !(TERMIOS_ECHOCTL | TERMIOS_SPEED) == TCGETATTR_BUFFER && lo == 0 => {
                 let Some(local) = Termios::wire_local_flags(hi as usize, header & TERMIOS_ECHOCTL != 0) else {
                     return [EINVAL, 0, 0, 0];
                 };
+                let speed = header & TERMIOS_SPEED != 0;
+                if speed && hi as usize != Termios::WIRE_LEN {
+                    return [EINVAL, 0, 0, 0];
+                }
                 self.check_terminal(fd).and_then(|()| {
                     let mut attrs = self.terminal.attrs;
                     if (hi as usize) < Termios::FLOW_WIRE_LEN {
                         attrs.c_iflag &= !FLOW_FLAGS;
+                    }
+                    if !speed {
+                        attrs.c_cflag = 0;
                     }
                     attrs.c_lflag &= local;
                     (self.copy_caller)(caller, &attrs.to_wire()[..hi as usize])?;
@@ -1083,13 +1090,20 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 };
                 let copy_input = self.copy_input;
                 let previous = self.terminal.attrs;
-                let action = (header & !TERMIOS_ECHOCTL) >> 16;
+                let speed = header & TERMIOS_SPEED != 0;
+                if speed && hi as usize != Termios::WIRE_LEN {
+                    return [EINVAL, 0, 0, 0];
+                }
+                let action = (header & !(TERMIOS_ECHOCTL | TERMIOS_SPEED)) >> 16;
                 self.set_attrs(caller, fd, action, || {
                     let mut bytes = previous.to_wire();
                     copy_input(caller, &mut bytes[..hi as usize])?;
                     let mut attrs = Termios::from_wire(bytes);
                     if (hi as usize) < Termios::FLOW_WIRE_LEN {
                         attrs.c_iflag = (attrs.c_iflag & !FLOW_FLAGS) | (previous.c_iflag & FLOW_FLAGS);
+                    }
+                    if !speed {
+                        attrs.c_cflag = previous.c_cflag;
                     }
                     attrs.c_lflag = (attrs.c_lflag & local) | (previous.c_lflag & !local);
                     Ok(attrs)
@@ -2167,7 +2181,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if action != TCSANOW && self.wait_for_drain() {
             return Ok(0);
         }
-        let attrs = attrs()?;
+        let attrs = attrs()?.apply_speeds()?;
         if action == TCSAFLUSH {
             self.discard_terminal_input(get)?;
         }
