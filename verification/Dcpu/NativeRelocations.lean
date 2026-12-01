@@ -21,27 +21,34 @@ theorem symbol_address (lui ori sym addend : Word) (clean : ori &&& 0x3fc00 = 0)
   simp only [patch]
   bv_decide
 
-/-- The CPU sign-extends the word displacement, scales by four, and
-    branches relative to the next PC. -/
-def destination (pc field mask sign : Word) : Word :=
-  let imm := field &&& mask
-  let signed : Word := if imm &&& sign = 0 then imm else imm ||| (~~~mask)
-  pc + (4 : Word) + (signed <<< (2 : Word))
+private theorem sx_field {n : Nat} (width : n < 32) (word : Word) :
+    (sx (n+1) (word.toNat % 2^(n+1))).toBitVec =
+      (word.toBitVec.setWidth (n+1)).signExtend 32 := by
+  apply BitVec.eq_of_toInt_eq
+  rw [BitVec.toInt_signExtend_of_le (by omega)]
+  simpa only [signed, BitVec.toNat_setWidth, UInt32.toNat_toBitVec] using
+    signed_sx width (word.toBitVec.setWidth (n+1))
 
 theorem pc18_destination (pc delta original : Word)
     (aligned : delta &&& 3 = 0)
     (fits : delta < 0x80000 ∨ 0xfff80000 ≤ delta) :
-    destination pc (patch original 0x3ffff (delta >>> 2)) 0x3ffff 0x20000 =
+    relativeTarget pc 18 ((patch original 0x3ffff (delta >>> 2)).toNat % 2^18) =
       pc + 4 + delta := by
-  unfold destination patch
+  apply UInt32.toBitVec_inj.mp
+  simp only [relativeTarget, UInt32.toBitVec_add, UInt32.toBitVec_mul]
+  rw [sx_field (n := 17) (by decide)]
+  unfold patch
   bv_decide
 
 theorem pc26_destination (pc delta original : Word)
     (aligned : delta &&& 3 = 0)
     (fits : delta < 0x8000000 ∨ 0xf8000000 ≤ delta) :
-    destination pc (patch original 0x3ffffff (delta >>> 2)) 0x3ffffff 0x2000000 =
+    relativeTarget pc 26 ((patch original 0x3ffffff (delta >>> 2)).toNat % 2^26) =
       pc + 4 + delta := by
-  unfold destination patch
+  apply UInt32.toBitVec_inj.mp
+  simp only [relativeTarget, UInt32.toBitVec_add, UInt32.toBitVec_mul]
+  rw [sx_field (n := 25) (by decide)]
+  unfold patch
   bv_decide
 
 end Dcpu.NativeRelocations

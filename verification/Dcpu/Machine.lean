@@ -61,7 +61,7 @@ def execute (s : State) (i : Instruction) : Except Fault State := do
     let signedLoad := op == 0x19 || op == 0x1b
     return s'.setReg d (if signedLoad then sx (width*8) r.toNat else r)
   if 0x20 ≤ op && op ≤ 0x25 then
-    return {s with pc := if branch op v x then n+4*sx 18 imm else n}
+    return {s with pc := if branch op v x then relativeTarget s.pc 18 imm else n}
   match op with
   | 0 | 0x2a | 0x2b | 0x30 => return next
   | 0x12 => return next.setReg d ea
@@ -70,8 +70,8 @@ def execute (s : State) (i : Instruction) : Except Fault State := do
   | 0x15 => return next.setReg d (x ^^^ imm.toUInt32)
   | 0x16 => return next.setReg d ((p%4194304).toUInt32 <<< 10)
   | 0x17 => return next.setReg d (s.pc + ((p%4194304).toUInt32 <<< 10))
-  | 0x26 => return {s with pc := n+4*sx 26 p}
-  | 0x27 => return {s.setReg 14 n with pc := n+4*sx 26 p}
+  | 0x26 => return {s with pc := relativeTarget s.pc 26 p}
+  | 0x27 => return {s.setReg 14 n with pc := relativeTarget s.pc 26 p}
   | 0x28 =>
     if ea % 4 != 0 then throw ⟨4,ea⟩
     return {s.setReg d n with pc := ea}

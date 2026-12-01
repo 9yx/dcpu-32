@@ -66,6 +66,10 @@ theorem fieldsU (d : Fin 16) (imm : Fin (2^22)) :
 def sx (width value : Nat) : Word :=
   (if value ≥ 2^(width-1) then value + 2^32 - 2^width else value).toUInt32
 
+/-- Branch displacements count words from the instruction following the branch. -/
+def relativeTarget (pc : Word) (width field : Nat) : Word :=
+  pc + 4 + 4 * sx width field
+
 def signed (v : Word) : Int := v.toBitVec.toInt
 def low (v : Int) : Word := (v % (2^32)).toNat.toUInt32
 def flag (b : Bool) : Word := if b then 1 else 0
