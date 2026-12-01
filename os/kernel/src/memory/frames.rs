@@ -20,6 +20,8 @@ pub(super) struct FramePool {
     released_leases: u64,
     written_leases: u64,
     pending_write_times: u64,
+    written_ranges: [[u32; 2]; FILE_MAPPING_SLOTS],
+    pending_ranges: [[u32; 2]; FILE_MAPPING_SLOTS],
     mapped_write_notice: bool,
     // A user page-table frame may have one lazily allocated grant table.
     grant_tables: [u16; PAGES],
@@ -41,6 +43,8 @@ impl FramePool {
             leases: [0; FILE_MAPPING_SLOTS], read_only_leases: 0, borrowed_leases: 0,
             released_leases: 0, grant_tables: [0; PAGES],
             written_leases: 0, pending_write_times: 0,
+            written_ranges: [[0; 2]; FILE_MAPPING_SLOTS],
+            pending_ranges: [[0; 2]; FILE_MAPPING_SLOTS],
             mapped_write_notice: false,
             cache_buckets: [0; CACHE_BUCKETS], cache_next: [0; PAGES], cache_key: [0; PAGES],
             first: 0, end: 0, next: 0, available: 0,
@@ -106,11 +110,24 @@ impl FramePool {
         core::mem::take(&mut self.released_leases)
     }
 
-    pub fn note_mapped_writes(&mut self, leases: u64) {
-        debug_assert_eq!(leases & !self.borrowed_leases, 0);
-        if leases != 0 {
-            self.mapped_write_notice |= leases & !self.written_leases != 0;
-            self.written_leases |= leases;
+    pub fn note_mapped_writes(&mut self, grants: impl IntoIterator<Item = PageGrant>) {
+        for grant in grants {
+            let bit = grant.lease_bit();
+            if bit == 0 {
+                continue;
+            }
+            debug_assert!(self.borrowed_leases & bit != 0);
+            let index = (grant.lease() - 1) as usize;
+            let start = grant.file_offset();
+            let end = start + PAGE;
+            if self.written_leases & bit == 0 {
+                self.written_ranges[index] = [start, end];
+                self.mapped_write_notice = true;
+                self.written_leases |= bit;
+            } else {
+                let range = &mut self.written_ranges[index];
+                *range = [range[0].min(start), range[1].max(end)];
+            }
         }
     }
 
@@ -124,6 +141,19 @@ impl FramePool {
 
     pub fn begin_write_sync(&mut self, leases: u64) -> (u64, u64) {
         let written = self.written_leases & leases;
+        let mut remaining = written;
+        while remaining != 0 {
+            let index = remaining.trailing_zeros() as usize;
+            let bit = 1 << index;
+            let [start, end] = self.written_ranges[index];
+            let pending = &mut self.pending_ranges[index];
+            *pending = if self.pending_write_times & bit == 0 {
+                [start, end]
+            } else {
+                [pending[0].min(start), pending[1].max(end)]
+            };
+            remaining &= remaining - 1;
+        }
         self.written_leases &= !written;
         self.pending_write_times |= written;
         (written, self.pending_write_times & leases)
@@ -131,6 +161,17 @@ impl FramePool {
 
     pub fn acknowledge_write_times(&mut self, leases: u64) {
         self.pending_write_times &= !leases;
+    }
+
+    pub fn pending_write_range(&self, lease: u32) -> Result<[u32; 2], u32> {
+        if !(1..=FILE_MAPPING_SLOTS as u32).contains(&lease) {
+            return Err(EINVAL);
+        }
+        let index = (lease - 1) as usize;
+        if self.pending_write_times & (1 << index) == 0 {
+            return Err(EINVAL);
+        }
+        Ok(self.pending_ranges[index])
     }
 
     pub fn begin_released_write_sync(&mut self, leases: u64) -> Result<u64, u32> {

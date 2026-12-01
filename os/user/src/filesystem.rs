@@ -190,7 +190,9 @@ pub trait ArchivePort {
         Ok(None)
     }
     fn release_extent(&mut self, _handle: RemoteHandle) -> Result<(), u32> { Ok(()) }
-    fn write_extent(&mut self, _handle: RemoteHandle) -> Result<(), u32> { Err(crate::ENOTSUP) }
+    fn write_extent(&mut self, _handle: RemoteHandle, _range: core::ops::Range<u32>) -> Result<(), u32> {
+        Err(crate::ENOTSUP)
+    }
     fn has_directory_anchor(&self, _handle: RemoteHandle) -> bool {
         false
     }
@@ -1153,7 +1155,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     /// Return whether the operation already synchronized the backing file.
-    pub(crate) fn finish_mapped_write(&mut self, node: Node) -> Result<bool, u32> {
+    pub(crate) fn finish_mapped_write(&mut self, node: Node, range: Option<core::ops::Range<u32>>) -> Result<bool, u32> {
         match node {
             Node::Tmp(node) => {
                 // The write permission was checked when the alias was created.
@@ -1161,7 +1163,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 Ok(false)
             }
             Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
-                self.mount(false)?.write_extent(handle)?;
+                self.mount(false)?.write_extent(handle, range.ok_or(crate::EIO)?)?;
                 Ok(true)
             }
             _ => Err(EINVAL),

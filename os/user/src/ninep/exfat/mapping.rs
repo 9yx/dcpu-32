@@ -85,7 +85,7 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
         Ok(())
     }
 
-    pub(super) fn write_mapping(&mut self, node: ExfatNode) -> Result<(), u32> {
+    pub(super) fn write_mapping(&mut self, node: ExfatNode, range: core::ops::Range<u32>) -> Result<(), u32> {
         let file = self.node(node);
         let slot = self.window_slot(file.qid).ok_or(EIO)?;
         if !self.windows[slot].as_ref().unwrap().writable {
@@ -93,11 +93,14 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
         }
         let window = self.windows[slot].take().unwrap();
         let result = (|| {
-            let len = file.entry.stream.data_length.min(window.ram.len() as u64) as usize;
+            let limit = file.entry.stream.data_length.min(window.ram.len() as u64);
+            let start = range.start as usize;
+            let end = limit.min(u64::from(range.end)) as usize;
+            let len = end.saturating_sub(start);
             // Write directly into the filesystem's sector buffer. Later writes
             // to the live pages remain tracked by the kernel for the next sync.
-            let data = WriteData::Reader { len, copy: &|offset, output| window.ram.read(offset, output) };
-            if len != 0 && self.write_disk(node, 0, data)? != len {
+            let data = WriteData::Reader { len, copy: &|offset, output| window.ram.read(start + offset, output) };
+            if len != 0 && self.write_disk(node, start as u64, data)? != len {
                 return Err(EIO);
             }
             self.filesystem.flush()

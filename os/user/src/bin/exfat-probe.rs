@@ -303,7 +303,10 @@ fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
     assert_eq!(&data, b"Zbcd");
     assert_eq!(msync(second, PAGE, MS_SYNC), Ok(()));
 
+    unsafe { second.add(3).write_volatile(b'!') };
     ftruncate(writer, OFFSET + 2).unwrap();
+    assert_eq!(msync(second, PAGE, MS_SYNC), Ok(()));
+    assert_eq!(fstat(reader).unwrap().st_size, OFFSET + 2);
     ftruncate(writer, OFFSET + 5).unwrap();
     assert_eq!(pread(reader, &mut data, OFFSET + 1), Ok(4));
     assert_eq!(&data, b"Z\0\0\0");
@@ -355,9 +358,15 @@ fn mapped_durable_path() -> &'static [u8] {
 fn check_mapped_contents(reader: i32, data_only: bool) {
     let mut buffer = [0; MAPPED_SIZE + 1];
     assert_eq!(pread(reader, &mut buffer, 0), Ok(MAPPED_SIZE));
-    let (offset, byte, tail) = if data_only { (512, b'B', b"0B\n") } else { (511, b'A', b"A0\n") };
-    assert_eq!(buffer[offset], byte);
-    buffer[offset] = 0;
+    let tail = if data_only {
+        assert_eq!(&buffer[..3], b"0B\n");
+        buffer[..3].fill(0);
+        b"0B\n"
+    } else {
+        assert_eq!(buffer[511], b'A');
+        buffer[511] = 0;
+        b"A0\n"
+    };
     assert!(buffer[..MAPPED_PAGE].iter().all(|&byte| byte == 0));
     assert_eq!(&buffer[MAPPED_PAGE..MAPPED_SIZE], tail);
     assert_eq!(fstat(reader).unwrap().st_size, MAPPED_SIZE as i64);
@@ -369,21 +378,31 @@ fn check_mapped_writeback(data_only: bool) -> ! {
     let path = mapped_durable_path();
     let writer = open_mode(path, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
     assert_eq!(pwrite(writer, b"00\n", MAPPED_PAGE as i64), Ok(3));
+    if data_only {
+        assert_eq!(pwrite(writer, b"0B\n", 0), Ok(3));
+    }
     let reader = open(path, O_RDONLY).unwrap();
+    let (length, offset) = if data_only { (MAPPED_PAGE, MAPPED_PAGE as i64) } else { (MAPPED_SIZE, 0) };
     let view = unsafe {
-        mmap(ptr::null_mut(), MAPPED_SIZE, PROT_READ, MAP_SHARED, reader, 0)
+        mmap(ptr::null_mut(), length, PROT_READ, MAP_SHARED, reader, offset)
     }.unwrap();
     let mapped = unsafe {
-        mmap(ptr::null_mut(), MAPPED_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0)
+        mmap(ptr::null_mut(), length, PROT_READ | PROT_WRITE, MAP_SHARED, writer, offset)
     }.unwrap();
     close(writer).unwrap();
-    let (offset, tail, byte) = if data_only { (512, 1, b'B') } else { (511, 0, b'A') };
-    unsafe {
-        mapped.add(offset).write_volatile(byte);
-        mapped.add(MAPPED_PAGE + tail).write_volatile(byte);
-        mapped.add(MAPPED_SIZE).write_volatile(b'!');
+    if data_only {
+        // A regular file read of this size uses the kernel's IPC copy path.
+        let output = unsafe { core::slice::from_raw_parts_mut(mapped, 16) };
+        assert_eq!(read(reader, output), Ok(16));
+        assert_eq!(unsafe { view.add(1).read_volatile() }, b'B');
+    } else {
+        unsafe {
+            mapped.add(511).write_volatile(b'A');
+            mapped.add(MAPPED_PAGE).write_volatile(b'A');
+            mapped.add(MAPPED_SIZE).write_volatile(b'!');
+        }
+        assert_eq!(unsafe { view.add(511).read_volatile() }, b'A');
     }
-    assert_eq!(unsafe { view.add(offset).read_volatile() }, byte);
     check_mapped_contents(reader, data_only);
     if data_only {
         fdatasync(reader).unwrap();

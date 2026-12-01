@@ -47,7 +47,7 @@ impl ForkMemory {
         if pte & !FRAME != 0x13 {
             return false;
         }
-        self.frames.note_mapped_writes(grant.lease_bit());
+        self.frames.note_mapped_writes([grant]);
         unsafe { entry.write(pte | WRITE_PTE) };
         true
     }

@@ -1152,6 +1152,17 @@ impl Kernel {
                     Err(error) => self.tasks[SERVER].error(error),
                 }
             }
+            (vm::MAPPED_WRITE_RANGE, SERVER) => {
+                let [lease, c, x, y] = frame.payload();
+                if c != 0 || x != 0 || y != 0 {
+                    return self.tasks[SERVER].error(EINVAL);
+                }
+                let mut range = [0; 2];
+                match transfer(BufferOperation::MappedWriteRange { lease, output: &mut range }) {
+                    Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [range[0], range[1], 0, 0]),
+                    Err(error) => self.tasks[SERVER].error(error),
+                }
+            }
             (1, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 self.call(SERVER, caller)
             }

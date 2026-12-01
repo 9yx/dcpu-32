@@ -29,6 +29,7 @@ pub enum BufferOperation<'a> {
     BeginReleasedWriteSync { leases: u64, output: &'a mut u64 },
     BeginActiveWriteSync { roots: &'a [u32], output: &'a mut u64 },
     AcknowledgeMappedWriteTimes { leases: u64 },
+    MappedWriteRange { lease: u32, output: &'a mut [u32; 2] },
     Describe { root: u32, address: u32, spans: &'a mut [VectorSpan] },
     Vector(VectorCopy<'a>),
 }

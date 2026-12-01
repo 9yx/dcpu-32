@@ -78,6 +78,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_write_times_ack(dcpu32_user::vm::acknowledge_write_times)
         .with_released_write_times(dcpu32_user::vm::released_write_times)
         .with_active_write_times(dcpu32_user::vm::active_write_times)
+        .with_mapped_write_range(dcpu32_user::vm::mapped_write_range)
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_session(terminal_session)
         .with_terminal_signal(terminal_signal)

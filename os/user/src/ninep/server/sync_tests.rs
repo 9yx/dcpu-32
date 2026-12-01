@@ -15,7 +15,7 @@ const FULL_SYNC: u32 = 0o04000000;
 enum Effect {
     SharedExtent { acquire: bool, writable: bool },
     ReleaseExtent,
-    WriteExtent,
+    WriteExtent(core::ops::Range<u32>),
     Write(u64, usize),
     Append(usize),
     Sync(bool),
@@ -72,9 +72,9 @@ impl Tree for TestTree {
         Ok(())
     }
 
-    fn write_extent(&mut self, node: Node) -> Result<(), u32> {
+    fn write_extent(&mut self, node: Node, range: core::ops::Range<u32>) -> Result<(), u32> {
         assert!(matches!(node, Node::File));
-        self.effects.push(Effect::WriteExtent);
+        self.effects.push(Effect::WriteExtent(range));
         Ok(())
     }
 
@@ -136,33 +136,38 @@ fn page_extent_requires_an_open_readable_fid_and_local_session() {
         let writer = client.open(fid, O_RDWR).unwrap();
         let Walk::Complete { fid, .. } = client.walk(root, &[b"device"]).unwrap() else { panic!("walk") };
         let other = client.open(fid, O_RDWR).unwrap();
+        let page = dcpu32_os_abi::vm::PAGE_SIZE;
+        let range = page..3 * page;
         if local {
             let extent = SharedExtent { address: 0x4000_0000, bytes: 42 };
             assert_eq!(client.shared_extent(readable, None), Ok(extent));
             assert_eq!(client.shared_extent(readable, None), Ok(extent));
             assert_eq!(client.shared_extent(write_only, None), Err(EBADF));
-            assert_eq!(client.write_extent(readable), Err(crate::EACCES));
+            assert_eq!(client.write_extent(readable, range.clone()), Err(crate::EACCES));
             for unauthorized in [readable, write_only, other] {
                 assert_eq!(client.shared_extent(readable, Some(unauthorized)), Err(crate::EACCES));
             }
             assert_eq!(client.shared_extent(readable, Some(writer)), Ok(extent));
             client.clunk(writer.fid).unwrap();
-            assert_eq!(client.write_extent(readable), Ok(()));
+            for bad_range in [1..page, page..page, page..0, page..(page + 1)] {
+                assert_eq!(client.write_extent(readable, bad_range), Err(EINVAL));
+            }
+            assert_eq!(client.write_extent(readable, range.clone()), Ok(()));
             assert_eq!(client.release_extent(readable), Ok(()));
             assert_eq!(client.release_extent(readable), Ok(()));
-            assert_eq!(client.write_extent(readable), Err(crate::EACCES));
+            assert_eq!(client.write_extent(readable, range.clone()), Err(crate::EACCES));
             assert_eq!(client.shared_extent(readable, None), Ok(extent));
             client.clunk(readable.fid).unwrap();
             assert_eq!(client.shared_extent(readable, None), Err(EBADF));
         } else {
             assert_eq!(client.shared_extent(readable, None), Err(super::ENOSYS));
             assert_eq!(client.release_extent(readable), Err(super::ENOSYS));
-            assert_eq!(client.write_extent(readable), Err(super::ENOSYS));
+            assert_eq!(client.write_extent(readable, range.clone()), Err(super::ENOSYS));
         }
         let expected: &[Effect] = if local { &[
             Effect::SharedExtent { acquire: true, writable: false },
             Effect::SharedExtent { acquire: false, writable: false },
-            Effect::SharedExtent { acquire: false, writable: true }, Effect::WriteExtent,
+            Effect::SharedExtent { acquire: false, writable: true }, Effect::WriteExtent(range),
             Effect::ReleaseExtent, Effect::SharedExtent { acquire: true, writable: false },
             Effect::ReleaseExtent,
         ] } else { &[] };

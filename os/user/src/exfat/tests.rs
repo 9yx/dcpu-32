@@ -336,8 +336,48 @@ fn shared_exfat_window_keeps_completed_data_after_partial_device_failure() {
     let mut bytes = [0; 4];
     assert_eq!(export.read(file, 510, &mut bytes), Ok(4));
     assert_eq!(bytes, [0x55, 0x55, 0x77, 0]);
-    assert!(export.write_extent(file).is_err());
+    assert!(export.write_extent(file, 0..u32::MAX).is_err());
     assert_eq!(export.shared_extent(file, false, true), Ok(extent));
+    export.release_extent(file).unwrap();
+    export.release(file);
+}
+
+#[test]
+fn shared_exfat_writeback_skips_untouched_pages_and_clips_to_eof() {
+    use crate::ninep::{ExfatExport, ExfatNodes, Tree};
+    use dcpu32_os_abi::vm::PAGE_SIZE;
+
+    let (disk, heap) = sample();
+    let sectors = Rc::new(RefCell::new(disk));
+    let device = || WritableDisk { sectors: sectors.clone(), flushes_left: Cell::new(64) };
+    let capacity = device().capacity();
+    let mut upcase = Box::new([0; 65536]);
+    let path = "é";
+    let mut fs = Filesystem::mount(device(), 0, capacity, &mut upcase).unwrap();
+    let root = fs.root();
+    let mut entry = fs.lookup(root, path).unwrap();
+    let contents = [b'F'; PAGE_SIZE as usize + 3];
+    assert_eq!(fs.write_file(root, &mut entry, 0, &contents), Ok(contents.len()));
+    assert_eq!(entry.stream.first_cluster, 5);
+    let tail = fs.volume.cluster_at(entry.stream, PAGE_SIZE / fs.cluster_size()).unwrap();
+    let tail_lba = heap + tail as usize - 2;
+    drop(fs);
+
+    let failing = WriteFailure { disk: device(), sector: Some((heap + 3) as u64) };
+    let fs = Filesystem::mount(failing, 0, capacity, &mut upcase).unwrap();
+    let mut nodes = Box::new(ExfatNodes::new());
+    let mut export = ExfatExport::new(fs, &mut nodes).with_shared_mappings(crate::SharedRam::allocate);
+    let root = export.attach(b"root", 0, b"").unwrap();
+    let file = export.walk(root, path.as_bytes()).unwrap();
+    export.retain(file);
+    export.shared_extent(file, true, true).unwrap();
+    // Let the cache and disk differ so a skipped write cannot pass the test.
+    sectors.borrow_mut().0[tail_lba][..3].fill(0);
+    assert_eq!(export.write_extent(file, PAGE_SIZE..2 * PAGE_SIZE), Ok(()));
+    assert_eq!(&sectors.borrow().0[tail_lba][..3], b"FFF");
+    assert_eq!(export.stat(file).st_size, contents.len() as i64);
+    assert_eq!(export.write_extent(file, 2 * PAGE_SIZE..3 * PAGE_SIZE), Ok(()));
+    assert_eq!(export.write_extent(file, 0..PAGE_SIZE), Err(EIO));
     export.release_extent(file).unwrap();
     export.release(file);
 }

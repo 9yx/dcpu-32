@@ -101,8 +101,8 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         visit!(self, node, release_extent)
     }
 
-    fn write_extent(&mut self, node: Self::Node) -> Result<(), u32> {
-        visit!(self, node, write_extent)
+    fn write_extent(&mut self, node: Self::Node, range: core::ops::Range<u32>) -> Result<(), u32> {
+        visit!(self, node, write_extent, range)
     }
 
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {

@@ -34,40 +34,45 @@ const EFAULT: u32 = 14;
 const ASID_LIMIT: u32 = PAGE * (1 << 16);
 
 /// Software metadata for each alias of a service-owned frame.
-#[derive(Clone, Copy, Default)]
-struct PageGrant(u8);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PageGrant(u32);
 
 impl PageGrant {
-    const LEASE: u8 = 0x3f;
-    const READ_ONLY: u8 = 0x40;
-    const MAY_WRITE: u8 = 0x80;
-    const WANTS_WRITE: u8 = 0xc0;
+    const LEASE: u32 = 0x3f;
+    const READ_ONLY: u32 = 0x40;
+    const MAY_WRITE: u32 = 0x80;
+    const WANTS_WRITE: u32 = 0xc0;
+    const RIGHTS: u32 = 0xc0;
 
-    fn new(lease: u32, writable: bool) -> Self {
-        Self((lease - 1) as u8 | if writable { Self::MAY_WRITE } else { Self::READ_ONLY })
+    fn new(lease: u32, writable: bool, file_page: u32) -> Self {
+        Self((file_page << 8) | (lease - 1) | if writable { Self::MAY_WRITE } else { Self::READ_ONLY })
     }
 
     fn lease(self) -> u32 {
-        if self.0 == 0 { 0 } else { u32::from(self.0 & Self::LEASE) + 1 }
+        if self.0 == 0 { 0 } else { (self.0 & Self::LEASE) + 1 }
     }
 
     fn read_only(self) -> bool {
-        self.0 & !Self::LEASE == Self::READ_ONLY
+        self.0 & Self::RIGHTS == Self::READ_ONLY
     }
 
     fn wants_write(self) -> bool {
-        self.0 & !Self::LEASE == Self::WANTS_WRITE
+        self.0 & Self::RIGHTS == Self::WANTS_WRITE
     }
 
     fn with_write(self, requested: bool) -> Self {
         if self.0 == 0 || self.read_only() {
             return self;
         }
-        Self(self.0 & Self::LEASE | if requested { Self::WANTS_WRITE } else { Self::MAY_WRITE })
+        Self(self.0 & !Self::RIGHTS | if requested { Self::WANTS_WRITE } else { Self::MAY_WRITE })
     }
 
     fn lease_bit(self) -> u64 {
         if self.0 == 0 { 0 } else { 1 << (self.0 & Self::LEASE) }
+    }
+
+    fn file_offset(self) -> u32 {
+        (self.0 >> 8) * PAGE
     }
 }
 
@@ -167,6 +172,10 @@ impl ForkMemory {
             }
             BufferOperation::AcknowledgeMappedWriteTimes { leases } => {
                 self.frames.acknowledge_write_times(leases);
+                Ok(())
+            }
+            BufferOperation::MappedWriteRange { lease, output } => {
+                *output = self.frames.pending_write_range(lease)?;
                 Ok(())
             }
             BufferOperation::Describe { root, address, spans } => {
@@ -415,27 +424,36 @@ struct Ram {
 }
 
 impl Ram {
+    const GRANT_COUNT: u32 = 3 * ENTRIES;
+
     fn grant(&self, table: Option<u32>, index: u32) -> PageGrant {
         table.map_or(PageGrant::default(), |table| {
-            PageGrant(unsafe { self.word(table).cast::<u8>().add(index as usize).read() })
+            let tag = unsafe { self.word(table).cast::<u8>().add(index as usize).read() };
+            if tag == 0 {
+                return PageGrant::default();
+            }
+            let page = unsafe { self.word(table + ENTRIES).cast::<u16>().add(index as usize).read() };
+            PageGrant(u32::from(page) << 8 | u32::from(tag))
         })
     }
 
     fn replace_grant(&self, table: u32, index: u32, grant: PageGrant) -> PageGrant {
-        let previous = unsafe { self.word(table).cast::<u8>().add(index as usize).replace(grant.0) };
-        if (previous == 0) != (grant.0 == 0) {
-            // The tag array occupies the first ENTRIES bytes of the frame.
-            let count = self.word(table + ENTRIES);
-            unsafe {
-                let occupied = count.read() + u32::from(grant.0 != 0) - u32::from(previous != 0);
+        let previous = self.grant(Some(table), index);
+        unsafe {
+            self.word(table).cast::<u8>().add(index as usize).write(grant.0 as u8);
+            self.word(table + ENTRIES).cast::<u16>().add(index as usize).write((grant.0 >> 8) as u16);
+            if (previous.0 == 0) != (grant.0 == 0) {
+                // One byte of flags and two bytes of offset per PTE.
+                let count = self.word(table + Self::GRANT_COUNT);
+                let occupied = count.read() + u32::from(grant.0 != 0) - u32::from(previous.0 != 0);
                 count.write(occupied);
             }
         }
-        PageGrant(previous)
+        previous
     }
 
     fn grant_table_empty(&self, table: u32) -> bool {
-        unsafe { self.word(table + ENTRIES).read() == 0 }
+        unsafe { self.word(table + Self::GRANT_COUNT).read() == 0 }
     }
 }
 
@@ -444,7 +462,7 @@ struct Window {
     start: u32,
     first_len: u32,
     tail: u32,
-    mapped_writes: u64,
+    mapped_writes: [PageGrant; 2],
 }
 
 impl Window {
@@ -552,20 +570,20 @@ impl Ram {
 
     /// Translate only ordinary user RAM. Device PTEs may grant user access
     /// but never yield a frame in the physical RAM window.
-    fn user_frame(&self, root: u32, va: u32, write: Option<&FramePool>) -> Result<(u32, u64), u32> {
+    fn user_frame(&self, root: u32, va: u32, write: Option<&FramePool>) -> Result<(u32, PageGrant), u32> {
         let (table, index) = self.user_entry(root, va)?;
         let pte = unsafe { self.word(table + index * 4).read() };
         let flags = pte & !FRAME;
         if !matches!(flags, 0x13 | 0x17 | 0x1b) {
             return Err(EFAULT);
         }
-        let mut writes = 0;
+        let mut writes = PageGrant::default();
         if let Some(frames) = write {
             let grant = self.grant(frames.grant_table(table), index);
             if flags != 0x17 && !grant.wants_write() {
                 return Err(EFAULT);
             }
-            writes = grant.lease_bit();
+            writes = grant;
         }
         Ok((self.frame(pte & FRAME)?, writes))
     }
@@ -582,13 +600,13 @@ impl Ram {
         let (tail, last_writes) = if first_len < len {
             self.user_frame(root, last, write)?
         } else {
-            (0, 0)
+            (0, PageGrant::default())
         };
         Ok(Window {
             start: first + offset,
             first_len,
             tail,
-            mapped_writes: first_writes | last_writes,
+            mapped_writes: [first_writes, last_writes],
         })
     }
 
@@ -630,7 +648,7 @@ impl Ram {
         Ok(())
     }
 
-    fn write_user(&self, root: u32, address: u32, bytes: &[u8], frames: &FramePool) -> Result<u64, u32> {
+    fn write_user(&self, root: u32, address: u32, bytes: &[u8], frames: &FramePool) -> Result<[PageGrant; 2], u32> {
         let len = u32::try_from(bytes.len()).map_err(|_| EFAULT)?;
         let window = self.window(root, address, len, Some(frames))?;
         let mut done = 0;
@@ -771,7 +789,8 @@ mod tests {
         assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij", &memory.frames), Err(EFAULT));
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"012");
         words[last_pte] = 12 * PAGE | 0x17;
-        assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij", &memory.frames), Ok(0));
+        assert_eq!(ram.write_user(4 * PAGE, 3 * PAGE - 3, b"abcdefghij", &memory.frames),
+            Ok([PageGrant::default(); 2]));
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"abc");
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(12 * PAGE), 7) }, b"defghij");
     }

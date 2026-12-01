@@ -200,8 +200,12 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         if reply.done() { Ok(()) } else { Err(EPROTO) }
     }
 
-    pub(super) fn write_extent(&mut self, file: Opened) -> Result<(), u32> {
-        let reply = self.request(wire::TWRITEPAGES, |out| out.u32(file.fid.0))?;
+    pub(super) fn write_extent(&mut self, file: Opened, range: core::ops::Range<u32>) -> Result<(), u32> {
+        let reply = self.request(wire::TWRITEPAGES, |out| {
+            out.u32(file.fid.0)?;
+            out.u32(range.start)?;
+            out.u32(range.end)
+        })?;
         if reply.done() { Ok(()) } else { Err(EPROTO) }
     }
 

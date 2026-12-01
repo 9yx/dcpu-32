@@ -170,8 +170,8 @@ where
         self.tree.release_extent(node.disk(ENOTSUP)?)
     }
 
-    fn write_extent(&mut self, node: Self::Node) -> Result<(), u32> {
-        self.tree.write_extent(node.disk(ENOTSUP)?)
+    fn write_extent(&mut self, node: Self::Node, range: core::ops::Range<u32>) -> Result<(), u32> {
+        self.tree.write_extent(node.disk(ENOTSUP)?, range)
     }
 
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {

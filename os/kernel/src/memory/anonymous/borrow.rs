@@ -4,6 +4,7 @@ use super::{
     file_end, protection, range, rounded_length, FramePool, PageGrant, Ram, Tables, VmRequest,
     EACCES, EFAULT, EINVAL, ENOMEM, ENTRIES, FILE_END, FRAME, PAGE, WRITE_PTE,
 };
+use crate::memory::ASID_LIMIT;
 use core::ptr;
 use dcpu32_os_abi::{
     vm::{FILE_MAPPING_SLOTS, MAP_FIXED, PROT_READ, PROT_WRITE},
@@ -15,7 +16,7 @@ impl Tables {
         let backing = request.backing.ok_or(EINVAL)?;
         let length = rounded_length(request.length)?;
         let lease = backing.lease;
-        if request.flags & !MAP_FIXED != 0 || backing.bytes > length || backing.offset != 0
+        if request.flags & !MAP_FIXED != 0 || backing.bytes > length || backing.offset % u64::from(PAGE) != 0
             || !(1..=FILE_MAPPING_SLOTS as u32).contains(&lease)
             || (!frames.unused_lease(lease) && !frames.borrowed_lease(lease))
         {
@@ -38,8 +39,16 @@ impl Tables {
             root: self.ram.frame(backing.root)?,
         };
         let source_flags = protection(PROT_READ | if backing.max_write { PROT_WRITE } else { 0 })?;
+        let mut file_page = 0;
         if backing.bytes != 0 {
-            let window = range(backing.staging, rounded_length(backing.bytes)?)?;
+            let rounded = rounded_length(backing.bytes)?;
+            if u64::from(ASID_LIMIT).checked_sub(backing.offset)
+                .is_none_or(|remaining| u64::from(rounded) > remaining)
+            {
+                return Err(EINVAL);
+            }
+            file_page = backing.offset as u32 / PAGE;
+            let window = range(backing.staging, rounded)?;
             let last = window.end - PAGE;
             let partial = backing.bytes % PAGE != 0;
             for page in Self::pages(window) {
@@ -86,7 +95,6 @@ impl Tables {
         for _ in Self::pages(target.clone()) {
             frames.retain_lease(lease);
         }
-        let grant = PageGrant::new(lease, backing.max_write).with_write(rights & WRITE_PTE != 0);
         for page in Self::pages(target.clone()) {
             let offset = page - target.start;
             let entry = if offset < backing.bytes {
@@ -108,6 +116,8 @@ impl Tables {
             } else {
                 (lease * PAGE) | FILE_END | (rights & 0x0e)
             };
+            let position = if offset < backing.bytes { file_page + offset / PAGE } else { 0 };
+            let grant = PageGrant::new(lease, backing.max_write, position).with_write(rights & WRITE_PTE != 0);
             self.replace_mapping(page, entry, grant, frames);
         }
         Ok(target.start)
@@ -144,7 +154,7 @@ mod tests {
             root: client, operation: BORROW_SHARED_CALLER, address: START, length: 3 * PAGE,
             flags: MAP_FIXED, protection: PROT_READ,
             backing: Some(MappingBacking {
-                root: owner, staging: START, lease: 1, bytes: 2 * PAGE, offset: 0, max_write: false,
+                root: owner, staging: START, lease: 1, bytes: 2 * PAGE, offset: 3 * u64::from(PAGE), max_write: false,
             }),
             ..storage
         };
@@ -172,7 +182,8 @@ mod tests {
             memory.virtual_memory_in(base, VmRequest { address: writable.address, ..upgrade })
         }, Ok(0));
         let written = tables(client).ram.write_user(client, writable.address, b"shared", &memory.frames).unwrap();
-        assert_eq!(written, 1);
+        assert_eq!(written[0].lease(), 1);
+        assert_eq!(written[0].file_offset(), 3 * PAGE);
         memory.frames.note_mapped_writes(written);
         assert!(memory.take_mapped_write_notice());
         assert!(!memory.take_mapped_write_notice());
@@ -203,13 +214,21 @@ mod tests {
         assert_eq!(tables(client).mapping(writable.address) & WRITE_PTE, WRITE_PTE);
         assert_eq!(memory.begin_write_sync_in(base, 0, &[client, child]), 0);
         assert_eq!(memory.begin_write_sync_in(base, 1, &[client, child]), 1);
+        assert_eq!(memory.frames.pending_write_range(1), Ok([3 * PAGE, 4 * PAGE]));
         assert_eq!(tables(client).mapping(writable.address) & WRITE_PTE, 0);
         assert_eq!(tables(child).mapping(writable.address) & WRITE_PTE, 0);
-        assert!(retry(&mut memory, child, writable.address));
+        assert!(retry(&mut memory, child, writable.address + PAGE));
         assert!(memory.take_mapped_write_notice());
+        assert_eq!(memory.frames.pending_write_range(1), Ok([3 * PAGE, 4 * PAGE]));
         memory.frames.acknowledge_write_times(1);
         assert_eq!(memory.begin_write_sync_in(base, 1, &[client, child]), 1);
+        assert_eq!(memory.frames.pending_write_range(1), Ok([4 * PAGE, 5 * PAGE]));
+        let written = tables(client).ram.write_user(client, writable.address + PAGE - 1, b"ab", &memory.frames).unwrap();
+        memory.frames.note_mapped_writes(written);
+        assert_eq!(memory.begin_write_sync_in(base, 1, &[client, child]), 1);
+        assert_eq!(memory.frames.pending_write_range(1), Ok([3 * PAGE, 5 * PAGE]));
         memory.frames.acknowledge_write_times(1);
+        assert_eq!(memory.frames.pending_write_range(1), Err(EINVAL));
         assert_eq!(memory.begin_write_sync_in(base, 1, &[client, child]), 0);
         assert_eq!(unsafe {
             memory.virtual_memory_in(base, VmRequest { root: child, address: START + 2 * PAGE, length: PAGE, ..upgrade })
@@ -236,7 +255,7 @@ mod tests {
         assert_eq!(memory.frames.begin_released_write_sync(1), Err(EINVAL));
         assert!(retry(&mut memory, client, writable.address));
         assert_eq!(memory.begin_write_sync_in(base, 1, &[client]), 1);
-        assert!(retry(&mut memory, client, writable.address));
+        assert!(retry(&mut memory, client, writable.address + PAGE));
         let remove = VmRequest { operation: UNMAP, length: 5 * PAGE, ..read_only };
         assert_eq!(unsafe { memory.virtual_memory_in(base, remove) }, Ok(0));
         assert_eq!(memory.take_released_mappings(), 0);
@@ -250,6 +269,7 @@ mod tests {
         // The intervening write must still be published by the release handler.
         memory.frames.acknowledge_write_times(1);
         assert_eq!(memory.frames.begin_released_write_sync(1), Ok(1));
+        assert_eq!(memory.frames.pending_write_range(1), Ok([4 * PAGE, 5 * PAGE]));
         assert_eq!(memory.frames.begin_released_write_sync(1), Ok(1));
         memory.frames.acknowledge_write_times(1);
         assert_eq!(memory.frames.begin_released_write_sync(1), Ok(0));

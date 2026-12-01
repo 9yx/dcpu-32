@@ -702,8 +702,8 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         self.release_mapping(node)
     }
 
-    fn write_extent(&mut self, node: ExfatNode) -> Result<(), u32> {
-        self.write_mapping(node)
+    fn write_extent(&mut self, node: ExfatNode, range: core::ops::Range<u32>) -> Result<(), u32> {
+        self.write_mapping(node, range)
     }
 
     fn create(&mut self, parent: ExfatNode, request: Create<'_>) -> Result<ExfatNode, u32> {

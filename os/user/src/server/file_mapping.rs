@@ -57,8 +57,18 @@ impl<D: BlockDevice> Server<'_, D> {
         self
     }
 
+    pub const fn with_mapped_write_range(mut self, collect: fn(u32) -> Result<core::ops::Range<u32>, u32>) -> Self {
+        self.mapped_write_range = collect;
+        self
+    }
+
     fn finish_mapped_write(&mut self, node: Node, bit: u64) -> Result<bool, u32> {
-        let synced = self.fs.finish_mapped_write(node)?;
+        let range = if matches!(node, Node::Remote(..)) {
+            Some((self.mapped_write_range)(bit.trailing_zeros() + 1)?)
+        } else {
+            None
+        };
+        let synced = self.fs.finish_mapped_write(node, range)?;
         (self.acknowledge_write_times)(bit)?;
         Ok(synced)
     }
@@ -201,7 +211,7 @@ impl<D: BlockDevice> Server<'_, D> {
                     extent.address.checked_add(request.offset as u32).ok_or(EIO)?
                 };
                 let mapping = SharedMapping {
-                    request: SharedMapRequest { offset: 0, ..request }, lease, bytes, staging,
+                    request, lease, bytes, staging,
                 };
                 let address = (self.borrow_shared)(caller, owner, mapping, max_write)?;
                 if max_write {
@@ -361,7 +371,7 @@ mod tests {
     use super::*;
     use crate::{
         archive::NoDisk, filesystem::{ArchivePort, OpenTarget, RemoteHandle},
-        protocol::{FSYNC, GETEUID, MSYNC}, O_RDONLY,
+        protocol::{FSYNC, GETEUID}, O_RDONLY,
     };
     use core::cell::{Cell, RefCell};
 
@@ -385,8 +395,9 @@ mod tests {
             &mut self, _: RemoteHandle, _: &'a mut [u8; crate::protocol::ABSOLUTE_MEMBER_MAX],
         ) -> Result<&'a [u8], u32> { unreachable!() }
         fn close(&mut self, _: RemoteHandle) { unreachable!() }
-        fn write_extent(&mut self, handle: RemoteHandle) -> Result<(), u32> {
+        fn write_extent(&mut self, handle: RemoteHandle, range: core::ops::Range<u32>) -> Result<(), u32> {
             assert_eq!(handle.index(), 0);
+            assert_eq!(range, PAGE_SIZE..2 * PAGE_SIZE);
             EVENTS.with_borrow_mut(|events| events.push("write"));
             if self.0.get() { Err(EIO) } else { Ok(()) }
         }
@@ -411,6 +422,10 @@ mod tests {
                 Ok(DIRTY.get())
             })
             .with_released_write_times(|leases| Ok(leases & DIRTY.get()))
+            .with_mapped_write_range(|lease| {
+                assert_eq!(lease, 1);
+                Ok(PAGE_SIZE..2 * PAGE_SIZE)
+            })
             .with_write_times_ack(|leases| {
                 EVENTS.with_borrow_mut(|events| events.push("ack"));
                 DIRTY.set(DIRTY.get() & !leases);

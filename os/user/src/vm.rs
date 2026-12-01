@@ -6,7 +6,8 @@ pub use dcpu32_os_abi::vm::{
 use dcpu32_os_abi::vm::{
     PreparedMapping, SharedMapRequest, SharedMapping, ACK_MAPPED_WRITE_TIMES, ACTIVE_WRITE_TIMES,
     BORROW_SHARED_CALLER, FILE_MAPPING_SLOTS,
-    MAP, MAP_SHARED_CALLER, PROTECT, PUBLISH_FILE_CALLER, RELEASED_WRITE_TIMES, SHARED_LEASES_CALLER, UNMAP,
+    MAP, MAPPED_WRITE_RANGE, MAP_SHARED_CALLER, PROTECT, PUBLISH_FILE_CALLER, RELEASED_WRITE_TIMES,
+    SHARED_LEASES_CALLER, UNMAP,
 };
 
 use crate::{
@@ -190,6 +191,11 @@ pub fn active_write_times(leases: u64) -> Result<u64, u32> {
     } else {
         Err(reply.words[0])
     }
+}
+
+pub fn mapped_write_range(lease: u32) -> Result<core::ops::Range<u32>, u32> {
+    let reply = crate::transport::invoke(MAPPED_WRITE_RANGE, 0, [lease, 0, 0, 0]);
+    if reply.status == 0 { Ok(reply.words[0]..reply.words[1]) } else { Err(reply.words[0]) }
 }
 
 /// Synchronize whole mapped pages intersecting this range.

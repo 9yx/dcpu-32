@@ -43,7 +43,9 @@ pub trait Tree {
         Err(ENOSYS)
     }
     fn release_extent(&mut self, _node: Self::Node) -> Result<(), u32> { Ok(()) }
-    fn write_extent(&mut self, _node: Self::Node) -> Result<(), u32> { Err(ENOSYS) }
+    fn write_extent(&mut self, _node: Self::Node, _range: core::ops::Range<u32>) -> Result<(), u32> {
+        Err(ENOSYS)
+    }
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32>;
     fn open(&mut self, node: Self::Node, flags: u32) -> Result<(), u32>;
     /// Return the node used for I/O and close on this open fid. Its walked
@@ -473,14 +475,22 @@ impl<T: Tree> Session<T> {
             }
             wire::TWRITEPAGES if self.local_page_grants => {
                 let fid = body.u32().ok_or(EINVAL)?;
-                if !body.done() {
-                    return Err(EINVAL);
-                }
+                let range = if body.done() {
+                    0..u32::MAX
+                } else {
+                    let start = body.u32().ok_or(EINVAL)?;
+                    let end = body.u32().ok_or(EINVAL)?;
+                    let page = dcpu32_os_abi::vm::PAGE_SIZE;
+                    if start >= end || (start | end) & (page - 1) != 0 || !body.done() {
+                        return Err(EINVAL);
+                    }
+                    start..end
+                };
                 let entry = self.entry(fid)?;
                 if entry.extent != Some(true) {
                     return Err(crate::EACCES);
                 }
-                self.tree.write_extent(entry.node)?;
+                self.tree.write_extent(entry.node, range)?;
                 0
             }
             wire::TREADLINK => {

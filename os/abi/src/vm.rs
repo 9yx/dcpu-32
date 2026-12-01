@@ -19,7 +19,7 @@ pub const MAP_SHARED_CALLER: u32 = 73;
 /// current POSIX caller. A is the caller PID, B points to SharedMapping,
 /// C selects the source endpoint and X supplies the maximum write permission
 /// (zero or PROT_WRITE). SharedMapping.staging is the source virtual address.
-/// The byte count describes the accessible prefix and offset must be zero.
+/// The byte count describes the accessible prefix and offset is its file offset.
 /// The final partial page is zeroed beyond the prefix and its source must be writable.
 pub const BORROW_SHARED_CALLER: u32 = 74;
 /// Read the service-owned shared file leases intersecting the current POSIX
@@ -38,6 +38,9 @@ pub const RELEASED_WRITE_TIMES: u32 = 77;
 /// active mappings. A nonzero mask selects the given leases, including a
 /// released lease whose file is still retained. Return pending writes in B/C.
 pub const ACTIVE_WRITE_TIMES: u32 = 78;
+/// Read the byte interval awaiting acknowledgment for the lease in B.
+/// Only the POSIX service may call this. Returns start and exclusive end in B/C.
+pub const MAPPED_WRITE_RANGE: u32 = 79;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
 

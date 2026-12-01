@@ -637,9 +637,9 @@ impl ArchivePort for ArchiveMount<'_> {
         Ok(())
     }
 
-    fn write_extent(&mut self, handle: RemoteHandle) -> Result<(), u32> {
+    fn write_extent(&mut self, handle: RemoteHandle, range: core::ops::Range<u32>) -> Result<(), u32> {
         let file = self.file(handle)?.file;
-        self.client.write_extent(file)
+        self.client.write_extent(file, range)
     }
 
     fn has_directory_anchor(&self, handle: RemoteHandle) -> bool {
