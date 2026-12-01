@@ -550,10 +550,20 @@ fn check_symlinks(root: i32) {
     unlinkat(base, b"empty", 0).unwrap();
     symlinkat(&[b'x'; dcpu32_user::PATH_MAX - 1], base, b"long").unwrap();
     assert_eq!(stat(b"links/long/z"), Err(ENAMETOOLONG));
+    rename(b"links", b"renamed-links").unwrap();
+    mkdir(b"links", 0o755).unwrap();
+    symlink(b"new", b"links/long").unwrap();
+    buffer.fill(0xff);
+    assert_eq!(readlinkat(base, b"long", &mut buffer[..4]), Ok(4));
+    assert_eq!(&buffer, b"xxxx\xff\xff");
+    assert_eq!(readlink(b"links/long", &mut buffer), Ok(3));
+    assert_eq!(&buffer[..3], b"new");
     unlinkat(base, b"long", 0).unwrap();
     close(base).unwrap();
-    unlink(b"links/d/data").unwrap();
-    rmdir(b"links/d").unwrap();
+    unlink(b"renamed-links/d/data").unwrap();
+    rmdir(b"renamed-links/d").unwrap();
+    rmdir(b"renamed-links").unwrap();
+    unlink(b"links/long").unwrap();
     rmdir(b"links").unwrap();
 }
 

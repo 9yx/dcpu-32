@@ -1318,9 +1318,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn readlink_at(&mut self, caller: u32, dirfd: i32, capacity: usize) -> Result<u32, u32> {
         let base = self.take_at_base(dirfd)?;
         let mut target = [0; PATH_MAX - 1];
+        let limit = capacity.min(target.len());
         let count = self.pathname.take_entry(&base, self.fs, self.credentials, FinalLink::NoFollow, |fs, found| {
-            fs.read_entry_link(found, &mut target)
-        })?.min(capacity);
+            fs.read_entry_link(found, &mut target[..limit])
+        })?;
         if count != 0 {
             (self.copy_caller)(caller, &target[..count])?;
         }
