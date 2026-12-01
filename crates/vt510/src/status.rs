@@ -22,7 +22,7 @@ impl StatusLine {
             mode: StatusType::Indicator,
             selected: false,
             editor: Screen::status_line(main.cols()),
-            saved_charsets: Charsets::default(),
+            saved_charsets: Charsets::unsaved_cursor(),
         }
     }
 

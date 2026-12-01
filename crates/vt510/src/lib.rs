@@ -71,6 +71,13 @@ impl Default for Charsets {
 }
 
 impl Charsets {
+    /// DECRC with no preceding DECSC invokes DEC Supplemental in GR.
+    fn unsaved_cursor() -> Self {
+        let mut sets = Self::default();
+        sets.g[sets.gr] = Set::DecSupplemental;
+        sets
+    }
+
     fn map(&mut self, b: u8) -> Option<Glyph> {
         let index = self
             .single
@@ -152,7 +159,7 @@ impl Default for Terminal {
             answerback: Vec::new(),
             parser: Parser::default(),
             charsets: Charsets::default(),
-            saved_charsets: Charsets::default(),
+            saved_charsets: Charsets::unsaved_cursor(),
             last_glyph: None,
             conformance: 64,
             vt52: None,
@@ -325,8 +332,8 @@ impl Terminal {
         self.status.editor.soft_reset();
         self.status.selected = false;
         self.charsets = Charsets::default();
-        self.saved_charsets = self.charsets;
-        self.status.saved_charsets = self.charsets;
+        self.saved_charsets = Charsets::unsaved_cursor();
+        self.status.saved_charsets = self.saved_charsets;
         self.application_cursor = false;
         self.application_keypad = false;
         self.keyboard_locked = false;
@@ -1063,6 +1070,23 @@ mod tests {
         t.feed(b"\x1b[?69h\x1b[3;10s\x1b[2;10r\x1b[?6h\x1b[2;3HZ");
         assert_eq!(t.screen.cell(2, 4).unwrap().ch, 'Z');
         assert_eq!(t.feed(b"\x1bP$qs\x1b\\"), b"\x1bP0$r3;10s\x1b\\");
+    }
+
+    #[test]
+    fn unsaved_cursor_restores_dec_supplemental_independently_on_each_display() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b8\xd7");
+        assert_eq!(text(&t, 0, 1), "Œ");
+        assert_eq!(t.encode_key(Key::Character('Œ')), [0xd7]);
+
+        t.feed(b"\x1b.A\x1b7\x1b[2$~\x1b[1$}\x1b8\xd7");
+        assert_eq!(t.display().cell(24, 0).ch, 'Œ');
+        t.feed(b"\x1b[0$}\x1b8\xd7");
+        assert_eq!(text(&t, 0, 2), "Œ×");
+
+        t.feed(b"\x1b[!p\x1b8\xd7");
+        assert_eq!(t.encode_key(Key::Character('Œ')), [0xd7]);
+        assert_eq!(text(&t, 0, 2), "Œ×");
     }
 
     #[test]
