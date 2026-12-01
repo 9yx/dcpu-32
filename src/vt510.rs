@@ -141,6 +141,59 @@ mod tests {
     use dcpu32::{board::UART, ports::{Bus, Mode, Width}};
 
     #[test]
+    fn guest_reads_binary_answerback_across_fifo_refills() {
+        use dcpu32::{
+            assembler::{assemble, assemble_at},
+            cpu::RunState,
+            user::{executable, load, PROGRAM_BASE},
+        };
+
+        // Include NUL and high bytes so the guest must read by length.
+        let message: Vec<u8> = (0..30u8).map(|i| i.wrapping_mul(17)).collect();
+        let hex: String = message.iter().map(|b| format!("{b:02x}")).collect();
+        let command = format!("\x1bP1v{hex}\x1b\\{}", "\x05".repeat(9));
+        let script = command.bytes().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+        let guest = format!(r#"
+            LA I, script
+            LI J, {length}
+        send:
+            LDBU B,[I]
+            LI EX,1
+            SYS
+            ADDI I,I,1
+            ADDI J,J,-1
+            BNE J,ZERO,send
+            LI J,270
+        echo:
+            LI EX,2
+            SYS
+            LI EX,1
+            SYS
+            ADDI J,J,-1
+            BNE J,ZERO,echo
+            LI EX,0
+            SYS
+        script: .byte {script}
+        "#, length = command.len());
+        let elf = executable(&assemble_at(&guest, PROGRAM_BASE).unwrap()).unwrap();
+        let handler = assemble(include_str!("../examples/handler.s")).unwrap();
+        let mut machine = load(16 << 20, &handler, &elf, &[], &[], true).unwrap();
+        let mut input = SerialInput::default();
+        let mut terminal = Terminal::default();
+        machine.run(20_000);
+        assert_eq!(machine.cpu.state.run, RunState::Waiting);
+        input.send(terminal.feed(&machine.bus.take_output()), &mut machine.bus);
+        assert_eq!(input.pending.len(), 14);
+
+        machine.run(20_000);
+        assert_eq!(machine.cpu.state.run, RunState::Waiting);
+        input.pump(&mut machine.bus);
+        machine.run(20_000);
+        assert_eq!(machine.cpu.state.run, RunState::Halted);
+        assert_eq!(machine.bus.take_output(), message.repeat(9));
+    }
+
+    #[test]
     fn serial_input_keeps_large_responses_and_later_keys_in_order() {
         let mut board = Board::new(16 << 20, &[]).unwrap();
         let mut input = SerialInput::default();
