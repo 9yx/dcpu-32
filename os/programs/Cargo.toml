@@ -61,6 +61,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "cut"
+test = false
+bench = false
+
+[[bin]]
 name = "sleep"
 test = false
 bench = false
