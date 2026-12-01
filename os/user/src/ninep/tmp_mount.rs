@@ -591,6 +591,34 @@ mod tests {
     }
 
     #[test]
+    fn small_msize_splits_walks_at_request_and_reply_boundaries() {
+        let storage = std::boxed::Box::leak(std::vec![0; crate::TMPFS_BYTES].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 3));
+        let mut frame = [0; 64];
+        let mut mount = ArchiveMount::new(&mut frame, exchange);
+        assert_eq!(mount.client.negotiate(), Ok(64));
+        let (root, _) = mount.client.attach(0, b"root", b"tmp").unwrap();
+        let path = b"a/b/c/d/e/abcdefghijklmnopqrstuvwx/ABCDEFGHIJKLMNOPQRSTUVWX";
+        let mut parent = root;
+        let mut expected = None;
+        for name in path.split(|&b| b == b'/') {
+            expected = Some(mount.client.mkdir(parent, name, 0o755, 0).unwrap());
+            let (next, _) = mount.walk_from(parent, name).unwrap();
+            if parent != root { mount.client.clunk(parent).unwrap(); }
+            parent = next;
+        }
+        mount.client.clunk(parent).unwrap();
+        // A single oversized name cannot be split. Release the intermediate fid.
+        let oversized = b"a/b/c/d/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        for _ in 0..4 {
+            assert_eq!(mount.walk_from(root, oversized), Err(EOVERFLOW));
+        }
+        let (leaf, qid) = mount.walk_from(root, path).unwrap();
+        assert_eq!(qid, expected);
+        mount.client.clunk(leaf).unwrap();
+    }
+
+    #[test]
     fn split_reads_align_intermediate_requests_and_preserve_short_results() {
         let storage = std::boxed::Box::leak(std::vec![0; crate::TMPFS_BYTES].into_boxed_slice());
         SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));

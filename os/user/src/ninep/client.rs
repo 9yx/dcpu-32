@@ -196,6 +196,29 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Ok((fid, qid))
     }
 
+    /// Consume the longest prefix for which both Twalk and a full Rwalk fit.
+    pub(super) fn walk_chunk<'b>(
+        &mut self, source: Fid, components: &mut core::iter::Peekable<impl Iterator<Item = &'b [u8]>>,
+    ) -> Result<Walk, u32> {
+        let msize = self.state.msize;
+        if msize == 0 { return Err(EPROTO); }
+        let mut available = msize - HEADER - 10; // fid, newfid, nwname
+        let max_qids = (msize - HEADER - 2) / Qid::SIZE;
+        let mut names = [&[][..]; MAX_WALK];
+        let mut count = 0;
+        for slot in names.iter_mut().take(max_qids) {
+            let Some(name) = components.next_if(|name| name.len() <= u16::MAX as usize
+                && name.len() + 2 <= available) else { break; };
+            *slot = name;
+            available -= 2 + name.len();
+            count += 1;
+        }
+        if count == 0 && components.peek().is_some() {
+            return Err(EOVERFLOW);
+        }
+        self.walk(source, &names[..count])
+    }
+
     pub fn walk(&mut self, source: Fid, names: &[&[u8]]) -> Result<Walk, u32> {
         if names.len() > MAX_WALK {
             return Err(EINVAL);

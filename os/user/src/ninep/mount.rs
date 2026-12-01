@@ -2,7 +2,7 @@
 
 use super::{
     devices::DeviceNode,
-    wire::{EPROTO, MAX_WALK},
+    wire::EPROTO,
     tmp_mount::TmpMount, Client, Fid, Opened, Qid, TerminalConnection, Walk,
 };
 use crate::{
@@ -129,13 +129,7 @@ impl<'a> ArchiveMount<'a> {
             .filter(|part| !part.is_empty())
             .peekable();
         loop {
-            let mut names = [&[][..]; MAX_WALK];
-            let mut count = 0;
-            for part in components.by_ref().take(MAX_WALK) {
-                names[count] = part;
-                count += 1;
-            }
-            let result = self.client.walk(current, &names[..count]);
+            let result = self.client.walk_chunk(current, &mut components);
             if current != root {
                 let _ = self.client.clunk(current);
             }
