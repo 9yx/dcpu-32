@@ -135,4 +135,44 @@ theorem memcmp_words_and_tail (m : RAM) (p q words tail : Nat) :
       | none => exact False.elim (ne (mismatch_none_equal _ _ _ _ h))
       | some _ => rfl
 
+private def alignBytes (p : Nat) : Nat := (4 - p % 4) % 4
+
+/-- The XOR/ANDI test at entry selects addresses with equal low two bits. -/
+theorem memcmp_alignment_test (p q : UInt32) :
+    ((p ^^^ q) &&& 3 = 0) ↔ p % 4 = q % 4 := by bv_decide
+
+/-- Both byte ranges contain the prologue, and each scheduled word access
+is aligned and lies wholly within the byte count. -/
+theorem memcmp_word_access (p q n : Nat) (long : 16 ≤ n) (same : p%4 = q%4) :
+    alignBytes p ≤ n ∧ ∀ i < (n-alignBytes p)/4,
+      (p+alignBytes p+4*i)%4 = 0 ∧ (q+alignBytes p+4*i)%4 = 0 ∧
+      alignBytes p+4*i+4 ≤ n := by
+  unfold alignBytes
+  constructor
+  · omega
+  · intro i bound
+    constructor
+    · omega
+    constructor <;> omega
+
+/-- The byte prologue ends at the first aligned address. The remaining byte
+count determines the number of whole words and the final byte tail. -/
+private def scanBuffer (m : RAM) (p q n : Nat) : Option Nat :=
+  if n < 16 ∨ p%4 ≠ q%4 then firstMismatch m p q n
+  else
+    let k := alignBytes p
+    let rest := n-k
+    (firstMismatch m p q k).orElse (fun _ =>
+      (scanWords m (p+k) (q+k) (rest%4) (rest/4)).map (k + ·))
+
+theorem memcmp_buffer_first_mismatch (m : RAM) (p q n : Nat) :
+    scanBuffer m p q n = firstMismatch m p q n := by
+  unfold scanBuffer
+  split
+  · rfl
+  next fast =>
+    have fits : alignBytes p ≤ n := by unfold alignBytes; omega
+    simp only [memcmp_words_and_tail, Nat.div_add_mod]
+    rw [← mismatch_append, Nat.add_sub_of_le fits]
+
 end Dcpu
