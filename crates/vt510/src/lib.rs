@@ -119,6 +119,7 @@ pub struct Terminal {
     pub backarrow_bs: bool,
     pub keyboard_locked: bool,
     pub bell_count: u64,
+    terminal_id: Option<u16>,
     integrity_reported: bool,
     answerback: Vec<u8>,
     parser: Parser,
@@ -146,6 +147,7 @@ impl Default for Terminal {
             backarrow_bs: false,
             keyboard_locked: false,
             bell_count: 0,
+            terminal_id: None,
             integrity_reported: false,
             answerback: Vec::new(),
             parser: Parser::default(),
@@ -357,8 +359,16 @@ impl Terminal {
     }
     fn identify(&self, prefix: u8, out: &mut Vec<u8>) {
         match prefix {
-            0 if self.conformance == 61 => self.reply("?1;0c", out),
-            0 => self.reply("?64;1;6;21;42c", out),
+            0 => match self.terminal_id {
+                Some(0) => out.extend_from_slice(b"\x1b[?1;2c"),
+                Some(1) => out.extend_from_slice(b"\x1b[?1;0c"),
+                Some(2) => out.extend_from_slice(b"\x1b[?6c"),
+                Some(5) => self.reply("?62;1;2;7;8;9c", out),
+                Some(7) => self.reply("?63;1;2;7;8;9c", out),
+                Some(9) => self.reply("?64;1;2;7;8;9;15;18;21c", out),
+                None if self.conformance == 61 => self.reply("?1;0c", out),
+                _ => self.reply("?64;1;6;21;42c", out),
+            },
             b'>' => self.reply(">61;10;1c", out),
             b'=' if self.conformance != 61 => self.string_reply("!|00000000", out),
             _ => {}
@@ -535,6 +545,9 @@ impl Terminal {
             (0, [b'*', 0], b'y') if self.conformance == 64 && c.params().len() <= 6 => {
                 let sum = self.screen.checksum(c.param(1).into(), rect(&c, 2));
                 self.string_reply(&format!("{p}!~{sum:04X}"), out);
+            }
+            (0, [b',', 0], b'q') if matches!(c.params(), [0..=2 | 5 | 7 | 9 | 10]) => {
+                self.terminal_id = Some(p);
             }
             (0 | b'>' | b'=', [0, 0], b'c') if c.params() == [0] => self.identify(c.private, out),
             (0, [0, 0], b'n') if p == 5 => self.reply("0n", out),
@@ -720,6 +733,22 @@ mod tests {
         (0..n)
             .map(|c| term.screen.cell(row, c).unwrap().ch)
             .collect()
+    }
+
+    #[test]
+    fn terminal_id_selection_changes_only_primary_identification() {
+        let mut t = Terminal::default();
+        for (id, reply) in [
+            (0, "?1;2c"), (1, "?1;0c"), (2, "?6c"),
+            (5, "?62;1;2;7;8;9c"), (7, "?63;1;2;7;8;9c"),
+            (9, "?64;1;2;7;8;9;15;18;21c"), (10, "?64;1;6;21;42c"),
+        ] {
+            let cmd = format!("\x1b[{id},q\x1b[99,q\x1b[c\x1bZ");
+            assert_eq!(t.feed(cmd.as_bytes()), format!("\x1b[{reply}\x1b[{reply}").as_bytes());
+        }
+        assert_eq!(t.feed(b"\x1b[2,q\x1b G\x9bc"), b"\x1b[?6c");
+        assert_eq!(t.feed(b"\x9b5,q\x9bc\x9b>c"), b"\x9b?62;1;2;7;8;9c\x9b>61;10;1c");
+        assert_eq!(t.feed(b"\x1bc\x1b[c"), b"\x1b[?64;1;6;21;42c");
     }
 
     #[test]
