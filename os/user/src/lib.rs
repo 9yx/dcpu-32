@@ -147,6 +147,8 @@ pub use client::truncate;
 #[cfg(target_arch = "dcpu32")]
 pub use client::realpath_allow_missing;
 #[cfg(target_arch = "dcpu32")]
+pub use client::remove;
+#[cfg(target_arch = "dcpu32")]
 pub use client::{
     access, chdir, chmod, chown, close, ctermid, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
     fchown, fchownat, fcntl, fexecve, fork, fstat, fstatat, ftruncate, futimens, getcwd, getegid, geteuid, getgid,

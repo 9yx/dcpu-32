@@ -964,7 +964,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, None, &mut put),
             PWRITE_VECTOR if header == PWRITE_VECTOR => self.positioned_vector_offset(caller, false)
                 .and_then(|offset| self.write_buffer(caller, fd, hi as usize, true, Some(offset), &mut put)),
-            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
+            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | REMOVE | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
                 | SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE)
                 if header == op || op == FCHOWNAT =>
             {
@@ -1437,6 +1437,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 }
                 pathname::with_entry(self.fs, &base, subject, path, FinalLink::Entry, |fs, found| {
                     fs.remove(found, self.credentials, remove_dir).map(|()| 0)
+                })
+            }
+            REMOVE if dirfd == AT_FDCWD && first == 0 => {
+                if pathname::ends_in_dot(path) {
+                    return Err(EINVAL);
+                }
+                pathname::with_entry(self.fs, &base, subject, path, FinalLink::Entry, |fs, found| {
+                    let directory = found.existing()?.is_directory();
+                    fs.remove(found, self.credentials, directory).map(|()| 0)
                 })
             }
             CHMODAT if second & !AT_SYMLINK_NOFOLLOW == 0 => {

@@ -28,6 +28,7 @@ fn run() -> i32 {
         formatted();
         temporary_names();
         temporary_stream();
+        remove_entries();
     }
     let message = b"stdio ok\n";
     i32::from(write(1, message) != Ok(message.len()))
@@ -209,6 +210,43 @@ unsafe fn temporary_stream() {
         assert!(!entry[0].name().starts_with(b".tmpfile-"));
     }
     close(dir).unwrap();
+}
+
+unsafe fn remove_entries() {
+    use dcpu32_user::{mkdir, symlink, EBUSY, ENOTDIR, ENOTEMPTY};
+    use dcpu32_user::ffi::remove;
+
+    let dir = b"/tmp/remove-probe";
+    let dir_c = c"/tmp/remove-probe";
+    let file_c = c"/tmp/remove-probe/file";
+    let link_c = c"/tmp/remove-link";
+    mkdir(dir, 0o700).unwrap();
+    let stream = fopen(file_c.as_ptr(), c"wb+".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fputc(b'X' as i32, stream), b'X' as i32);
+    assert_eq!(fflush(stream), 0);
+    assert_eq!(remove(dir_c.as_ptr()), -1);
+    assert_eq!(__dcpu_errno_location().read(), ENOTEMPTY as i32);
+
+    symlink(dir, link_c.to_bytes()).unwrap();
+    assert_eq!(remove(c"/tmp/remove-link/".as_ptr()), -1);
+    assert_eq!(__dcpu_errno_location().read(), ENOTDIR as i32);
+    assert_eq!(remove(link_c.as_ptr()), 0);
+    assert!(stat(file_c.to_bytes()).is_ok());
+    assert_eq!(stat(link_c.to_bytes()), Err(ENOENT));
+    assert_eq!(dcpu32_user::remove(file_c.to_bytes()), Ok(()));
+    assert_eq!(stat(file_c.to_bytes()), Err(ENOENT));
+    assert_eq!(fstat(fileno(stream)).unwrap().st_nlink, 0);
+    assert_eq!(fseek(stream, 0, SEEK_SET as i32), 0);
+    assert_eq!(fgetc(stream), b'X' as i32);
+    assert_eq!(fclose(stream), 0);
+    assert_eq!(remove(c"/tmp/remove-probe/.".as_ptr()), -1);
+    assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);
+    assert_eq!(remove(c"/tmp/remove-probe/".as_ptr()), 0);
+    assert_eq!(remove(dir_c.as_ptr()), -1);
+    assert_eq!(__dcpu_errno_location().read(), ENOENT as i32);
+    assert_eq!(remove(c"/tmp".as_ptr()), -1);
+    assert_eq!(__dcpu_errno_location().read(), EBUSY as i32);
 }
 
 unsafe fn formatted() {

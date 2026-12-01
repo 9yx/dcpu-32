@@ -270,6 +270,15 @@ pub extern "C" fn tmpfile() -> *mut File {
     })(), ptr::null_mut())
 }
 
+/// # Safety
+/// The pathname points to a readable NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
+    let result = unsafe { super::bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(crate::remove);
+    report(result.map(|()| 0), -1)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     report((|| {

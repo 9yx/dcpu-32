@@ -754,6 +754,12 @@ pub fn mkdir(path: &[u8], mode: u32) -> Result<(), u32> {
     chunks(MKDIR_PATH, path).map(|_| ())
 }
 
+/// Remove a non-directory entry or an empty directory.
+#[cfg(target_arch = "dcpu32")]
+pub fn remove(path: &[u8]) -> Result<(), u32> {
+    path_at(REMOVE, crate::AT_FDCWD, path, 0, 0).map(|_| ())
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub fn rmdir(path: &[u8]) -> Result<(), u32> {
     begin_path(RMDIR_BEGIN, path, 0, 0)?;

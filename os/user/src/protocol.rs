@@ -217,6 +217,7 @@ pub(crate) const FADVISE_BYTES: usize = 20;
 // Copy the complete NUL-separated mount point list to a caller buffer.
 pub(crate) const MOUNT_POINTS: u32 = 136;
 pub(crate) const TMPFILE: u32 = 137;
+pub(crate) const REMOVE: u32 = 138;
 // Mode, initial value, number of already mapped inodes, inode list, then name.
 pub(crate) const SEM_OPEN_HEADER: usize = 12;
 pub(crate) const SEM_OPEN_BYTES: usize =
