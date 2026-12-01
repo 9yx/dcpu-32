@@ -291,8 +291,8 @@ impl Terminal {
         match (c.intermediates, f) {
             ([0, 0], b'7') => self.save(),
             ([0, 0], b'8') => self.restore(),
-            ([0, 0], b'6') => self.editor().back_index(),
-            ([0, 0], b'9') => self.editor().forward_index(),
+            ([0, 0], b'6') if self.conformance == 64 => self.editor().back_index(),
+            ([0, 0], b'9') if self.conformance == 64 => self.editor().forward_index(),
             ([0, 0], b'=' | b'>') => self.application_keypad = f == b'=',
             ([0, 0], b'Z') => self.identify(0, out),
             ([0, 0], b'c') => {
@@ -440,8 +440,8 @@ impl Terminal {
             (0, [0, 0], b'V') => s.select_page(s.active_page().saturating_sub(n), true),
             (0, [b' ', 0], b'@') => s.shift_left(n),
             (0, [b' ', 0], b'A') => s.shift_right(n),
-            (0, [b'\'', 0], b'}') => s.insert_columns(n),
-            (0, [b'\'', 0], b'~') => s.delete_columns(n),
+            (0, [b'\'', 0], b'}') if self.conformance == 64 && c.params().len() == 1 => s.insert_columns(n),
+            (0, [b'\'', 0], b'~') if self.conformance == 64 && c.params().len() == 1 => s.delete_columns(n),
             (0, [0, 0], b'r') => s.set_margins(n, usize::from(c.param(1))),
             (0, [0, 0], b's') if lr_mode => s.set_lr_margins(n, usize::from(c.param(1))),
             (0, [0, 0], b's') if p == 0 => self.save(),
@@ -1087,6 +1087,28 @@ mod tests {
         t.feed(b"\x1b[!p\x1b8\xd7");
         assert_eq!(t.encode_key(Key::Character('Œ')), [0xd7]);
         assert_eq!(text(&t, 0, 2), "Œ×");
+    }
+
+    #[test]
+    fn column_commands_edit_only_the_level_four_scrolling_region() {
+        for level in [61, 64] {
+            let mut t = Terminal::default();
+            t.feed(format!("\x1b[{level};1\"pABCDEFG\x1b[?69h\x1b[2;6s").as_bytes());
+            for (command, expected, col) in [
+                (&b"\x1b[2G\x1b6"[..], "A BCDEG", 2),
+                (b"\x1b[6G\x1b9", "ABCDE G", 6),
+                (b"\x1b[3G\x1b[2'}", "AB  CDG", 3),
+                (b"\x1b[2'~", "ABCD  G", 3),
+            ] {
+                t.feed(command);
+                assert_eq!(text(&t, 0, 7), if level == 64 { expected } else { "ABCDEFG" });
+                assert_eq!(t.screen.reported_cursor(), (1, col));
+            }
+            t.feed(b"\x1b[4G\x1b6");
+            assert_eq!(t.screen.reported_cursor(), (1, if level == 64 { 3 } else { 4 }));
+            t.feed(b"\x1b[4G\x1b9");
+            assert_eq!(t.screen.reported_cursor(), (1, if level == 64 { 5 } else { 4 }));
+        }
     }
 
     #[test]
