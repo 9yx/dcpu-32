@@ -606,6 +606,7 @@ impl Terminal {
             (b'?', 66) => self.application_keypad = on,
             (b'?', 67) => self.backarrow_bs = on,
             (b'?', 69) => self.screen.set_lr_mode(on),
+            (b'?', 95) => self.screen.preserve_on_column_change = on,
             _ => {}
         }
     }
@@ -628,6 +629,7 @@ impl Terminal {
             (b'?', 66) => self.application_keypad,
             (b'?', 67) => self.backarrow_bs,
             (b'?', 69) => self.screen.lr_mode,
+            (b'?', 95) => self.screen.preserve_on_column_change,
             _ => return 0,
         };
         if set {
@@ -1104,6 +1106,28 @@ mod tests {
         assert_eq!((t.screen.page_count(), t.screen.display_rows()), (3, 24));
         t.feed(b"\x1b[3 P");
         assert_eq!(t.screen.cell(23, 0).unwrap().ch, 'C');
+    }
+
+    #[test]
+    fn column_mode_preserves_page_memory_when_requested() {
+        let mut t = Terminal::default();
+        t.feed(b"A\x1b[2 P\x1b[1;80H\x1b[1mB\x1b[?69h\x1b[3;12s\x1b[2;10r");
+        t.feed(b"\x1b[?95h\x1b[?3h");
+        assert_eq!(t.screen.cols(), 132);
+        assert_eq!(t.screen.cell(0, 79).unwrap().ch, 'B');
+        assert!(t.screen.cell(0, 79).unwrap().rendition.bold);
+        assert_eq!(t.screen.cell(0, 80).unwrap().ch, ' ');
+        assert_eq!(t.screen.cursor(), (0, 0));
+        assert_eq!(t.screen.lr_margins(), (1, 132));
+        assert_eq!(t.screen.margins(), (1, t.screen.rows()));
+        assert_eq!(t.feed(b"\x1b[?69$p\x1b[?95$p"), b"\x1b[?69;2$y\x1b[?95;1$y");
+        t.feed(b"\x1b[1 P\x1b[?3l");
+        assert_eq!(text(&t, 0, 1), "A");
+        t.feed(b"\x1b[?95l\x1b[132$|");
+        assert_eq!(text(&t, 0, 1), "A");
+        t.feed(b"\x1b[?3l");
+        assert_eq!(text(&t, 0, 1), " ");
+        assert_eq!(t.feed(b"\x1b[?95$p"), b"\x1b[?95;2$y");
     }
 
     #[test]

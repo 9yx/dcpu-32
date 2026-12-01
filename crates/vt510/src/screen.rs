@@ -159,6 +159,7 @@ pub struct Screen {
     left: usize,
     right: usize,
     pub(super) lr_mode: bool,
+    pub(super) preserve_on_column_change: bool,
     wrap_pending: bool,
     saved: Option<Saved>,
     pub rendition: Rendition,
@@ -201,6 +202,7 @@ impl Screen {
             left: 0,
             right: cols - 1,
             lr_mode: false,
+            preserve_on_column_change: false,
             wrap_pending: false,
             saved: None,
             rendition: Rendition::default(),
@@ -686,7 +688,7 @@ impl Screen {
         self.clamp_col();
         self.wrap_pending = false;
     }
-    /// DECCOLM clears page memory and disables left/right margin mode.
+    /// DECCOLM resets margins and clears page memory unless DECNCSM is set.
     pub fn set_columns(&mut self, cols: usize) {
         if !matches!(cols, 80 | 132) {
             return;
@@ -695,9 +697,11 @@ impl Screen {
         self.set_lr_mode(false);
         self.top = 0;
         self.bottom = self.rows - 1;
-        for p in &mut self.pages {
-            p.cells.fill(Cell::default());
-            p.sizes.fill(LineSize::Single);
+        if !self.preserve_on_column_change {
+            for p in &mut self.pages {
+                p.cells.fill(Cell::default());
+                p.sizes.fill(LineSize::Single);
+            }
         }
         self.home();
     }
