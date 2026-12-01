@@ -31,4 +31,4 @@ mod umask;
 #[cfg(target_arch = "dcpu32")]
 mod wait;
 #[cfg(target_arch = "dcpu32")]
-pub use run::run;
+pub use run::{run, DEFAULT_PATH};

@@ -1,5 +1,5 @@
 //! Replace the current guest process with a non-built-in utility.
-use dcpu32_user::{execvp, ENOENT, ENOTDIR};
+use dcpu32_user::{execvp_iter, ENOENT, ENOTDIR};
 use dcpu32_user::signal::{sigaction, SigAction, SIGTTIN, SIGTTOU};
 use super::{diagnostic, Flow, Shell, DEFAULT_PATH, MAX_ARGS, NAME};
 
@@ -16,16 +16,9 @@ impl Shell<'_> {
             *slot = argument;
             len += 1;
         }
-        let mut environment = [&b""[..]; 128];
-        let mut count = 0;
         let view = self.variables.view();
-        for entry in view.environment() {
-            let Some(slot) = environment.get_mut(count) else { return 126; };
-            *slot = entry;
-            count += 1;
-        }
         let path = view.value(b"PATH").unwrap_or(&DEFAULT_PATH[5..]);
-        match execvp(utility, Some(path), &argv[..len], &environment[..count]) {
+        match execvp_iter(utility, Some(path), argv[..len].iter().copied(), view.environment()) {
             Err(ENOENT | ENOTDIR) => 127,
             Err(_) => 126,
             Ok(never) => match never {},

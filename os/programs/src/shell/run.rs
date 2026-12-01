@@ -20,7 +20,7 @@ use dcpu32_user::{
 };
 
 const MAX_ENTRY_ARGS: usize = 128;
-const DEFAULT_PATH: &[u8] = b"PATH=/bin";
+pub const DEFAULT_PATH: &[u8] = b"PATH=/bin";
 const NAME: &[u8] = b"sh";
 // A function or sourced input can reopen grammar nesting in a live frame.
 const MAX_NESTED_EXECUTION_DEPTH: u8 = MAX_COMPOUND_DEPTH + 1;
@@ -103,7 +103,7 @@ enum Invocation<'a> {
     Stdin(bool),
 }
 
-pub fn run(start: &Startup<'_>) -> i32 {
+pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut args = start.operands().peekable();
     let initial_name = start.name().unwrap_or(NAME);
     let mut noglob = false;
@@ -138,7 +138,7 @@ pub fn run(start: &Startup<'_>) -> i32 {
         Some(file) => (Invocation::File(file), file),
         None => (Invocation::Stdin(isatty(0).unwrap_or(false) && isatty(2).unwrap_or(false)), initial_name),
     };
-    // The ELF process-entry ABI admits at most 128 argv entries.
+    // Shell positional parameters have a separate count limit.
     let mut initial = [&[][..]; MAX_ENTRY_ARGS];
     let mut count = 0;
     for arg in args {
@@ -146,20 +146,8 @@ pub fn run(start: &Startup<'_>) -> i32 {
         *slot = arg;
         count += 1;
     }
-    let mut env = [&b""[..]; 128];
-    let mut len = 0;
-    let mut path = None;
-    for entry in start.environment() {
-        path = path.or_else(|| entry.strip_prefix(b"PATH="));
-        env[len] = entry;
-        len += 1;
-    }
-    if path.is_none() && len < env.len() {
-        env[len] = DEFAULT_PATH;
-        len += 1;
-    }
     let mut edits = Edits::new();
-    let mut variables = Variables::new(&env[..len], &mut edits);
+    let mut variables = Variables::new(environment, &mut edits);
     let _ = variables.mark(b"OLDPWD");
     let mut cwd = [0; CWD_MAX];
     if let Ok(current) = getcwd(&mut cwd) {

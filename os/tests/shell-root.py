@@ -13,9 +13,9 @@ with tarfile.open(volume) as archive:
         assert (entry.uid, entry.gid, entry.mode) == (0, 0, mode), entry
         assert entry.isdir() if path == "root" else entry.isfile(), entry
 
-commands = b"id\nid -Gn root\ncd ~root\npwd\nexit\n"
+commands = b"id\nid -Gn root\ncd\npwd\ncd ~root\npwd\nexit\n"
 expected = (b"$ id\nuid=0(root) gid=0(root)\n$ id -Gn root\nroot\n"
-            b"$ cd ~root\n$ pwd\n/root\n$ exit\nconsole: stopped\n")
+            b"$ cd\n$ pwd\n/root\n$ cd ~root\n$ pwd\n/root\n$ exit\nconsole: stopped\n")
 with tempfile.TemporaryDirectory() as directory:
     events = Path(directory) / "uart.events"
     events.write_text("".join(f"0 rx {byte}\n" for byte in commands))

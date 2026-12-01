@@ -24,6 +24,8 @@ pub type BootTask = [u32; 3];
 pub const BOOT_TASK_COUNT: u32 = BOOT_TASKS + (MAX_BOOT_TASKS * core::mem::size_of::<BootTask>()) as u32;
 pub const BOOT_FREE_RAM: u32 = BOOT_TASK_COUNT + 4;
 pub const BOOT_SERVICES: u32 = BOOT_FREE_RAM + 4;
+/// Optional startup-block virtual address for the first client, zero for legacy entry.
+pub const BOOT_CLIENT_START: u32 = process::BOOT_NAMES + (MAX_BOOT_TASKS * process::NAME_BYTES) as u32;
 pub const BOOT_ARCHIVE: u32 = 1;
 pub const BOOT_GRAPHICS: u32 = 2;
 

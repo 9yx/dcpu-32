@@ -10,9 +10,9 @@ use dcpu32_application::boot::{populate, BootMemory, Region};
 use dcpu32_os_abi::vm;
 use dcpu32_os_abi::process::{command_name, BOOT_NAMES, NAME_BYTES};
 use dcpu32_os_abi::{
-    BootTask, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_FREE_RAM, BOOT_GRAPHICS, BOOT_SERVICES,
+    BootTask, ARCHIVE_SLOT, ARG_MAX, BOOT_ARCHIVE, BOOT_CLIENT_START, BOOT_FREE_RAM, BOOT_GRAPHICS, BOOT_SERVICES,
     BOOT_TASKS, BOOT_TASK_COUNT, GRAPHICS_SLOT, MAX_BOOT_TASKS, SERVER_SLOT,
-    BOOT_ARCHIVE_CONFIG, boot_mount_member,
+    BOOT_ARCHIVE_CONFIG, boot_mount_member, exec_argument_bytes,
 };
 use std::{env, fs, path::Path, process::ExitCode};
 
@@ -32,7 +32,12 @@ fn layout<'a>(file: &'a [u8]) -> Result<Layout<'a>, String> {
 
 #[cfg(test)]
 fn build(kernel: &[u8], client: &[u8], server: &[u8]) -> Result<Vec<u8>, String> {
-    build_with_clients(kernel, client, server, None, None, &[], b"/")
+    build_with_clients(kernel, client, server, None, None, &[], b"/", None)
+}
+
+struct Launch<'a> {
+    argv: &'a [&'a [u8]],
+    envp: &'a [&'a [u8]],
 }
 
 fn build_with_clients(
@@ -43,6 +48,7 @@ fn build_with_clients(
     graphics: Option<&[u8]>,
     extra_clients: &[Vec<u8>],
     mount_at: &[u8],
+    launch: Option<Launch<'_>>,
 ) -> Result<Vec<u8>, String> {
     if boot_mount_member(mount_at).is_none() || (mount_at != b"/" && archive.is_none()) {
         return Err("mount path must be absolute, canonical, outside /tmp, /dev and /proc, and backed by --archive".into());
@@ -57,6 +63,15 @@ fn build_with_clients(
     let kernel = layout(kernel).map_err(|e| format!("kernel: {e}"))?;
     let client = layout(client).map_err(|e| format!("client: {e}"))?;
     let server = layout(server).map_err(|e| format!("server: {e}"))?;
+    let start = if let Some(Launch { argv, envp }) = launch {
+        let text = argv.iter().chain(envp).map(|string| string.len() + 1).sum();
+        if exec_argument_bytes(text, argv.len() + envp.len()) > ARG_MAX {
+            return Err(format!("client arguments and environment exceed {ARG_MAX} bytes"));
+        }
+        Some(client.start_block(argv, envp).map_err(|e| format!("client: {e}"))?)
+    } else {
+        None
+    };
     let isolated_archive = archive.is_some();
     let isolated_graphics = graphics.is_some();
     let mut graphics_pages = vec![HGC_REGS];
@@ -123,7 +138,14 @@ fn build_with_clients(
         }) {
             return Err("archive ELF overlaps its mount configuration page".into());
         }
-        let (root, next) = populate(&mut board, free, code.chain([stack]).chain(config), devices)?;
+        let arguments = start.as_ref().filter(|_| slot == 0).map(|block| Region {
+            address: block.block_va,
+            size: block.bytes.len() as u32,
+            data: &block.bytes,
+            rights: 6,
+        });
+        let regions = code.chain([stack]).chain(config).chain(arguments);
+        let (root, next) = populate(&mut board, free, regions, devices)?;
         let descriptor = BOOT_TASKS + (core::mem::size_of::<BootTask>() * slot) as u32;
         let task: BootTask = [root, process.entry(), process.stack_top()];
         for (i, word) in task.into_iter().enumerate() {
@@ -133,6 +155,9 @@ fn build_with_clients(
     }
     board.load_ram(BOOT_TASK_COUNT, &(count as u32).to_le_bytes())?;
     board.load_ram(BOOT_FREE_RAM, &free.to_le_bytes())?;
+    if let Some(start) = start {
+        board.load_ram(BOOT_CLIENT_START, &start.block_va.to_le_bytes())?;
+    }
     let services = u32::from(isolated_archive) * BOOT_ARCHIVE
         | u32::from(isolated_graphics) * BOOT_GRAPHICS;
     board.load_ram(BOOT_SERVICES, &services.to_le_bytes())?;
@@ -144,7 +169,7 @@ fn build_with_clients(
 fn run() -> Result<(), String> {
     let paths: Vec<_> = env::args_os().skip(1).collect();
     let [kernel, client, server, output, additional @ ..] = paths.as_slice() else {
-        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin [--archive ARCHIVE.elf [--mount-at /DIRECTORY] [--graphics HGC.elf]] [CLIENT.elf ...]".into());
+        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin [--archive ARCHIVE.elf [--mount-at /DIRECTORY] [--graphics HGC.elf]] [--arg VALUE | --env NAME=VALUE]... [CLIENT.elf ...]".into());
     };
     let mut commands = vec![client, server];
     let read = |path| fs::read(path).map_err(|e| format!("{path:?}: {e}"));
@@ -161,7 +186,7 @@ fn run() -> Result<(), String> {
         [flag] if flag == "--mount-at" => return Err("--mount-at requires an absolute path".into()),
         clients => (b"/".as_slice(), clients),
     };
-    let (graphics, additional) = match additional {
+    let (graphics, mut additional) = match additional {
         [flag, graphics, clients @ ..] if flag == "--graphics" => {
             commands.push(graphics);
             (Some(read(graphics)?), clients)
@@ -169,12 +194,32 @@ fn run() -> Result<(), String> {
         [flag] if flag == "--graphics" => return Err("--graphics requires an ELF path".into()),
         clients => (None, clients),
     };
+    let client_name = Path::new(client).file_name().unwrap_or(client.as_os_str());
+    let mut argv = vec![client_name.as_encoded_bytes()];
+    let mut envp = Vec::new();
+    while let Some((flag, rest)) = additional.split_first() {
+        if flag != "--arg" && flag != "--env" {
+            break;
+        }
+        let (value, remaining) = rest.split_first().ok_or_else(|| format!("{flag:?} requires a value"))?;
+        let value = value.as_encoded_bytes();
+        if flag == "--arg" {
+            argv.push(value);
+        } else {
+            if value.starts_with(b"=") || !value.contains(&b'=') {
+                return Err("--env expects NAME=VALUE with a nonempty name".into());
+            }
+            envp.push(value);
+        }
+        additional = remaining;
+    }
+    let launch = (argv.len() > 1 || !envp.is_empty()).then_some(Launch { argv: &argv, envp: &envp });
     if additional.len() + 2 + usize::from(archive.is_some()) + usize::from(graphics.is_some()) > MAX_BOOT_TASKS {
         return Err(format!("image supports at most {MAX_BOOT_TASKS} boot tasks"));
     }
     commands.extend(additional);
     let additional = additional.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-    let mut image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, archive.as_deref(), graphics.as_deref(), &additional, mount_at)?;
+    let mut image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, archive.as_deref(), graphics.as_deref(), &additional, mount_at, launch)?;
     for (slot, path) in commands.into_iter().enumerate() {
         let offset = BOOT_NAMES as usize + slot * NAME_BYTES;
         if let Some(name) = Path::new(path).file_name() {
@@ -233,7 +278,7 @@ mod tests {
         let kernel = example(PROGRAM_BASE, b"boot", PAGE);
         let client = example(PROGRAM_BASE, b"user", PAGE * 2);
         let server = example(PROGRAM_BASE, b"uart", PAGE);
-        let image = build_with_clients(&kernel, &client, &server, None, None, &[client.clone()], b"/").unwrap();
+        let image = build_with_clients(&kernel, &client, &server, None, None, &[client.clone()], b"/", None).unwrap();
         assert!(image.len() < MIN_RAM as usize);
         assert_eq!(word(&image, BOOT_FREE_RAM) as usize, image.len());
         assert_eq!(word(&image, BOOT_FREE_RAM) % PAGE, 0);
@@ -245,6 +290,7 @@ mod tests {
         let server_root = word(&image, BOOT_TASKS + 12);
         let second_client = word(&image, BOOT_TASKS + 24);
         assert_eq!(word(&image, BOOT_TASK_COUNT), 3);
+        assert_eq!(word(&image, BOOT_CLIENT_START), 0);
         assert_ne!(client_root, server_root);
         assert_ne!(client_root, second_client);
         let private = |address, root, rights, expected: &[u8]| {
@@ -272,13 +318,49 @@ mod tests {
             assert_eq!(word(&image, BOOT_TASKS + slot + 8), USER_STACK);
             assert_eq!(pte(&image, root, BOOT_TASKS), 0);
             assert_eq!(pte(&image, root, 0x300000), 0);
+            assert_eq!(pte(&image, root, USER_STACK), 0);
         }
+    }
+
+    #[test]
+    fn client_launch_block_is_private_and_contains_both_vectors() {
+        let elf = example(PROGRAM_BASE, b"test", PAGE);
+        let launch = Launch { argv: &[b"client", b"one two"], envp: &[b"HOME=/root"] };
+        let image = build_with_clients(&elf, &elf, &elf, None, None, &[elf.clone()], b"/", Some(launch)).unwrap();
+        assert_eq!(word(&image, BOOT_CLIENT_START), USER_STACK);
+        let root = word(&image, BOOT_TASKS);
+        let page = pte(&image, root, USER_STACK);
+        assert_eq!(page & (PAGE - 1), 0x17);
+        let frame = page & !(PAGE - 1);
+        let words = (0..9).map(|i| word(&image, frame + i * 4)).collect::<Vec<_>>();
+        assert_eq!(words, [1, 2, USER_STACK + 16, USER_STACK + 28,
+                           USER_STACK + 36, USER_STACK + 43, 0, USER_STACK + 51, 0]);
+        let strings = b"client\0one two\0HOME=/root\0";
+        assert_eq!(&image[frame as usize + 36..frame as usize + 36 + strings.len()], strings);
+        for slot in [1, 2] {
+            let root = word(&image, BOOT_TASKS + 12 * slot);
+            assert_eq!(pte(&image, root, USER_STACK), 0);
+        }
+    }
+
+    #[test]
+    fn client_launch_uses_the_same_byte_limit_as_exec() {
+        let elf = example(PROGRAM_BASE, b"test", PAGE);
+        let mut argument = vec![b'x'; ARG_MAX - exec_argument_bytes(1, 1)];
+        let launch = Launch { argv: &[&argument], envp: &[] };
+        let image = build_with_clients(&elf, &elf, &elf, None, None, &[], b"/", Some(launch)).unwrap();
+        let root = word(&image, BOOT_TASKS);
+        assert_ne!(pte(&image, root, USER_STACK + PAGE), 0);
+        argument.push(b'x');
+        let launch = Launch { argv: &[&argument], envp: &[] };
+        let error = build_with_clients(&elf, &elf, &elf, None, None, &[], b"/", Some(launch)).unwrap_err();
+        assert!(error.contains("arguments and environment exceed"));
     }
 
     #[test]
     fn archive_profile_moves_disk_to_its_service_task() {
         let elf = example(PROGRAM_BASE, b"test", PAGE);
-        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[elf.clone()], b"/").unwrap();
+        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[elf.clone()], b"/", None).unwrap();
         assert_eq!(word(&image, BOOT_SERVICES), BOOT_ARCHIVE);
         assert_eq!(word(&image, BOOT_TASK_COUNT), 4);
         for (slot, devices) in [(0, (0, 0)), (1, (UART | 0x17, 0)), (2, (0, DISK | 0x17)), (3, (0, 0))] {
@@ -291,7 +373,7 @@ mod tests {
     fn mount_configuration_is_private_to_the_archive_server() {
         let elf = example(PROGRAM_BASE, b"test", PAGE);
         let path = b"/storage/data";
-        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[], path).unwrap();
+        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[], path, None).unwrap();
         let root = word(&image, BOOT_TASKS + 12 * ARCHIVE_SLOT as u32);
         let entry = pte(&image, root, BOOT_ARCHIVE_CONFIG);
         assert_eq!(entry & (PAGE - 1), 0x13);
@@ -301,16 +383,16 @@ mod tests {
             let root = word(&image, BOOT_TASKS + 12 * slot as u32);
             assert_eq!(pte(&image, root, BOOT_ARCHIVE_CONFIG), 0);
         }
-        assert!(build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[], b"/tmp/disk").is_err());
-        assert!(build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[], b"/PROC/disk").is_err());
-        assert!(build_with_clients(&elf, &elf, &elf, None, None, &[], path).is_err());
+        assert!(build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[], b"/tmp/disk", None).is_err());
+        assert!(build_with_clients(&elf, &elf, &elf, Some(&elf), None, &[], b"/PROC/disk", None).is_err());
+        assert!(build_with_clients(&elf, &elf, &elf, None, None, &[], path, None).is_err());
     }
 
     #[test]
     fn graphics_aperture_is_mapped_only_into_its_own_nx_process() {
         let elf = example(PROGRAM_BASE, b"test", PAGE);
-        assert!(build_with_clients(&elf, &elf, &elf, None, Some(&elf), &[], b"/").is_err());
-        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), Some(&elf), &[elf.clone()], b"/").unwrap();
+        assert!(build_with_clients(&elf, &elf, &elf, None, Some(&elf), &[], b"/", None).is_err());
+        let image = build_with_clients(&elf, &elf, &elf, Some(&elf), Some(&elf), &[elf.clone()], b"/", None).unwrap();
         assert_eq!(word(&image, BOOT_SERVICES), BOOT_ARCHIVE | BOOT_GRAPHICS);
         assert_eq!(word(&image, BOOT_TASK_COUNT), 5);
         for slot in 0..5 {

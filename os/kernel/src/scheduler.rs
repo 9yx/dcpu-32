@@ -37,7 +37,6 @@ use signal::{InterruptedCall, SignalWait, Signals, UserIds};
 use dcpu32_os_abi::signal::{JUMP_RESTORE, JUMP_STATE, JUMP_WORDS};
 use timers::Timers;
 
-#[cfg(test)]
 const CLIENT: usize = 0;
 const A: usize = 0;
 const B: usize = 1;
@@ -349,6 +348,10 @@ impl Kernel {
                 1
             });
         }
+    }
+
+    pub fn set_boot_client_start(&mut self, start: u32) {
+        self.tasks[CLIENT].frame.regs[A] = start;
     }
 
     pub fn selected(&mut self, mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>) -> *mut Context {

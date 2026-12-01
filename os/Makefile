@@ -25,10 +25,10 @@ run: image
 	"$(EMU)" run "$(OUT)/system.bin" 500000 --ram-mib 16
 
 $(OUT)/shell.bin: image
-	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server" "$@"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server" "$@" --env HOME=/root
 
 $(OUT)/shell-9p.bin: image
-	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server" --env HOME=/root
 
 shell-image: $(OUT)/shell-9p.bin $(OUT)/shell.bin $(OUT)/shell.ustar
 
@@ -96,6 +96,7 @@ bench-wc: $(OUT)/programs.bin $(OUT)/programs-9p.bin
 check: run $(OUT)/programs.bin $(OUT)/shell.bin $(OUT)/shell-9p.bin $(OUT)/shell.ustar
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace
 	python3 tests/shell-root.py "$(EMU)" "$(OUT)/shell.ustar" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
+	python3 tests/boot-arguments.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)" "$(OUT)/shell.ustar"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
 	python3 tests/boot.py "$(EMU)" "$(OUT)/system.bin" "$(OUT)/isolation.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/archive-ipc-probe" "$(OUT)/archive-ipc.bin" --archive "$(BINS)/archive-server"
