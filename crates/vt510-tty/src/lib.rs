@@ -128,6 +128,7 @@ impl Cursor {
 struct View {
     dimensions: Option<(usize, usize)>,
     pixels: Vec<Option<Pixel>>,
+    run: String,
     cursor: Option<Cursor>,
     ink: Option<Ink>,
 }
@@ -159,6 +160,7 @@ impl View {
         for y in 0..height {
             let doubled = screen.display_line_size(y) != LineSize::Single;
             let mut next_x = None;
+            self.run.clear();
             for x in 0..width {
                 let new = pixel(screen, y, x, doubled, blink_on);
                 let old = &mut self.pixels[y * width + x];
@@ -169,6 +171,10 @@ impl View {
                     queue!(out, Hide)?;
                     moved = true;
                 }
+                if (next_x != Some(x) || self.ink != Some(new.ink)) && !self.run.is_empty() {
+                    queue!(out, Print(&self.run))?;
+                    self.run.clear();
+                }
                 if next_x != Some(x) {
                     queue!(out, MoveTo(x as u16, y as u16))?;
                 }
@@ -176,9 +182,12 @@ impl View {
                     new.ink.apply(out)?;
                     self.ink = Some(new.ink);
                 }
-                queue!(out, Print(new.ch))?;
+                self.run.push(new.ch);
                 *old = Some(new);
                 next_x = Some(x + 1);
+            }
+            if !self.run.is_empty() {
+                queue!(out, Print(&self.run))?;
             }
         }
         let (y, col) = screen.display_cursor();
@@ -404,6 +413,29 @@ mod tests {
         let mut out = Vec::new();
         View::default().render(&term.display(), (3, 1), true, &mut out).unwrap();
         assert!(String::from_utf8(out).unwrap().contains("№⸮!"));
+    }
+
+    #[test]
+    fn contiguous_changes_with_the_same_ink_share_a_write() {
+        #[derive(Default)]
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.push(data.to_vec());
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+
+        let mut term = Terminal::default();
+        let mut view = View::default();
+        view.render(&term.display(), (12, 1), true, &mut Vec::new()).unwrap();
+        term.feed(b"abc\x1b[1mDEF\x1b[9Gxy");
+        let mut out = Writes::default();
+        view.render(&term.display(), (12, 1), true, &mut out).unwrap();
+        for run in [&b"abc"[..], b"DEF", b"xy"] {
+            assert!(out.0.iter().any(|write| write == run));
+        }
     }
 
     #[test]
