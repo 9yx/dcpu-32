@@ -717,6 +717,30 @@ mod tests {
     }
 
     #[test]
+    fn rectangle_bounds_are_validated_before_clipping() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[24;80HX");
+        let cursor = t.screen.cursor();
+        for edit in [
+            &b"\x1b[65;26;80;25;80$x"[..],
+            b"\x1b[24;82;24;81$z",
+            b"\x1b[26;80;25;80;1;1;1;1$v",
+            b"\x1b[24;82;24;81;7$r",
+        ] {
+            t.feed(edit);
+            assert_eq!(t.screen.cell(23, 79).unwrap().ch, 'X');
+            assert!(!t.screen.cell(23, 79).unwrap().rendition.inverse);
+            assert_eq!(t.screen.cell(0, 0).unwrap().ch, ' ');
+        }
+        // Ordered oversized bounds still clip; omitted endpoints reach the edge.
+        t.feed(b"\x1b[66;25;81;26;82$x");
+        assert_eq!(t.screen.cell(23, 79).unwrap().ch, 'B');
+        t.feed(b"\x1b[32;24;80$x");
+        assert_eq!(t.screen.cell(23, 79).unwrap().ch, ' ');
+        assert_eq!(t.screen.cursor(), cursor);
+    }
+
+    #[test]
     fn rectangular_editing_requires_level_four() {
         let edits: &[(&[u8], &str)] = &[
             (b"\x1b[90;1;1;1;1$x", "ZBCD"),

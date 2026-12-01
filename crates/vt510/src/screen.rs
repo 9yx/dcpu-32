@@ -892,6 +892,9 @@ impl Screen {
     // coordinates. Omitted bottom/right (encoded as zero) reach the last cell.
     fn rectangle(&self, area: [usize; 4]) -> Option<[usize; 4]> {
         let [t, l, b, r] = area;
+        if (b != 0 && t > b) || (r != 0 && l > r) {
+            return None;
+        }
         let (base_y, base_x, end_y, end_x) = if self.origin_mode {
             (self.top, self.left, self.bottom, self.right)
         } else {
@@ -912,17 +915,13 @@ impl Screen {
         } else {
             coord(r, base_x, end_x)
         };
-        (t <= b && l <= r).then_some([t, l, b, r])
+        Some([t, l, b, r])
     }
 
     pub(super) fn checksum(&self, page: usize, area: [usize; 4]) -> u16 {
         let (pages, bounds) = if page == 0 {
             (&self.pages[..], [0, 0, self.rows - 1, self.cols - 1])
         } else {
-            let [top, left, bottom, right] = area;
-            if (bottom != 0 && top > bottom) || (right != 0 && left > right) {
-                return 0;
-            }
             let Some(bounds) = self.rectangle(area) else {
                 return 0;
             };
