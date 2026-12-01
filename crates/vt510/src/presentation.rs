@@ -32,6 +32,10 @@ impl Terminal {
                     designations.push('%');
                     b'5'
                 }
+                Set::DecNational(code, ..) => {
+                    designations.push_str(code);
+                    continue;
+                }
                 Set::Preferred(_) => b'<',
                 Set::Supplemental(code, _) => code,
             };

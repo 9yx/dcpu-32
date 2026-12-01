@@ -14,7 +14,7 @@ use screen::Glyph;
 pub use screen::{Cell, CursorStyle, LineSize, Rendition, Screen};
 pub use status::Display;
 mod supplemental;
-use supplemental::{CYRILLIC, GREEK, HEBREW, LATIN2, LATIN5};
+use supplemental::*;
 use status::{StatusLine, StatusType};
 use vt52::{Emulation, Vt52};
 
@@ -24,6 +24,7 @@ enum Set {
     British,
     Graphics,
     DecSupplemental,
+    DecNational(&'static str, &'static [char; 96], &'static [u8; 94]),
     Preferred(bool),
     Latin1,
     Supplemental(u8, &'static [char; 96]),
@@ -41,6 +42,10 @@ impl Set {
             (false, b"A") => Self::British,
             (false, b"0") => Self::Graphics,
             (false, b"%5") => Self::DecSupplemental,
+            (false, b"&4") => Self::DecNational("&4", DEC_CYRILLIC, DEC_CYRILLIC_MEMORY),
+            (false, b"\"?") => Self::DecNational("\"?", DEC_GREEK, DEC_GREEK_MEMORY),
+            (false, b"\"4") => Self::DecNational("\"4", DEC_HEBREW, DEC_HEBREW_MEMORY),
+            (false, b"%0") => Self::DecNational("%0", DEC_TURKISH, DEC_TURKISH_MEMORY),
             (true, b"A") => Self::Latin1,
             (true, b"B") => Self::Supplemental(b'B', LATIN2),
             (true, b"F") => Self::Supplemental(b'F', GREEK),
@@ -98,7 +103,7 @@ impl Charsets {
         }
         let ch = match (set, c) {
             (Set::Latin1 | Set::Preferred(_), _) => Some(char::from(c | 128)),
-            (Set::Supplemental(_, table), 32..=127) => Some(table[usize::from(c - 32)]),
+            (Set::Supplemental(_, table) | Set::DecNational(_, table, _), 32..=127) => Some(table[usize::from(c - 32)]),
             (Set::DecSupplemental, 0x20) => Some(' '),
             (Set::DecSupplemental, _) => Some(match c {
                 0x28 => '¤',
@@ -228,9 +233,9 @@ impl Terminal {
                 Some(Event::Control(b)) => self.control(b),
                 Some(Event::Escape(command)) => self.escape(command, &mut out),
                 Some(Event::Csi(command)) => self.csi(command, &mut out),
-                Some(Event::AssignSupplemental(wide, code)) if self.conformance == 64 => {
-                    let set = if wide { Set::designate(true, &[code]) } else { Some(Set::DecSupplemental) };
-                    if let Some(set @ (Set::Latin1 | Set::Supplemental(..) | Set::DecSupplemental)) = set {
+                Some(Event::AssignSupplemental(wide, code, len)) if self.conformance == 64 => {
+                    let set = Set::designate(wide, &code[..len]);
+                    if let Some(set @ (Set::Latin1 | Set::Supplemental(..) | Set::DecSupplemental | Set::DecNational(..))) = set {
                         self.preferred = set;
                     }
                 }
@@ -566,6 +571,7 @@ impl Terminal {
                 match self.preferred {
                     Set::Latin1 => self.string_reply("1!uA", out),
                     Set::Supplemental(code, _) => self.string_reply(&format!("1!u{}", char::from(code)), out),
+                    Set::DecNational(code, ..) => self.string_reply(&format!("0!u{code}"), out),
                     _ => self.string_reply("0!u%5", out),
                 }
             }
@@ -1091,6 +1097,32 @@ mod tests {
         t.feed(b"\x1b[?69h\x1b[3;10s\x1b[2;10r\x1b[?6h\x1b[2;3HZ");
         assert_eq!(t.screen.cell(2, 4).unwrap().ch, 'Z');
         assert_eq!(t.feed(b"\x1bP$qs\x1b\\"), b"\x1bP0$r3;10s\x1b\\");
+    }
+
+    #[test]
+    fn dec_national_sets_work_in_reports_output_and_keyboard_input() {
+        for (code, wire, glyph, checksum) in [
+            ("&4", 0xf1, 'Я', "FFD0"),
+            ("\"?", 0xc1, 'Α', "FF8A"),
+            ("\"4", 0xe0, 'א', "FFAD"),
+            ("%0", 0xd0, 'Ğ', "FFB2"),
+        ] {
+            let mut t = Terminal::default();
+            let assignment = format!("\x1bP0!u{code}\x1b\\");
+            t.feed(assignment.as_bytes());
+            assert_eq!(t.feed(b"\x1b[&u"), assignment.as_bytes());
+            t.feed(b"\x1b*<");
+            t.feed(&[wire]);
+            assert_eq!(t.screen.cell(0, 0).unwrap().ch, glyph);
+            assert_eq!(t.encode_key(Key::Character(glyph)), [wire]);
+            assert_eq!(
+                t.feed(b"\x1b[1;1;1;1;1;1*y"),
+                format!("\x1bP1!~{checksum}\x1b\\").as_bytes()
+            );
+            t.feed(format!("\x1b*{code}").as_bytes());
+            let report = t.feed(b"\x1b[1$w");
+            assert!(report.ends_with(format!("BB{code}A\x1b\\").as_bytes()));
+        }
     }
 
     #[test]
