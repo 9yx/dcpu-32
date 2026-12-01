@@ -12,7 +12,7 @@ cat sh | wc -c
 exit
 ```
 
-Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `realpath`, `readlink`, `cat`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
+Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `realpath`, `readlink`, `cat`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `tail`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
 
 ## Место на томах
 
@@ -71,6 +71,8 @@ exit
 `basename [--] строка [суффикс]` выводит последний компонент пути и удаляет заданный суффикс, если он короче компонента. Например, `basename /src/main.rs .rs` выводит `main`. Для пустой строки выводится пустая строка, для пути из одних косых черт — `/`. [Исходник](src/bin/basename.rs)
 
 `head [-c число|-n число] [файл ...]` копирует первые байты или строки каждого файла. По умолчанию выводятся первые десять строк. Без файлов и с операндом `-` команда читает stdin. При нескольких файлах каждый вывод начинается с заголовка `==> имя <==`. В обычном файле после блочного чтения восстанавливается позиция сразу после выведенных данных. При чтении канала `head -n` останавливается на нужном переводе строки, поэтому `(head -n 1; cat) < файл` и `cat файл | (head -n 1; cat)` сохраняют остаток для `cat`. [Исходник](src/bin/head.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/head.html)
+
+`tail [-f] [-c число|-n число] [файл]` выводит последние байты или строки. По умолчанию выводятся последние десять строк. Знак `+` начинает вывод с указанной позиции от начала, считая с единицы. Без файла и с операндом `-` команда читает stdin. Флаг `-f` ждёт новые данные на открытом дескрипторе обычного файла или именованного FIFO. Для канала или FIFO на stdin этот флаг игнорируется. [Код](src/bin/tail.rs) · [Гостевая проверка](../tests/tail.py)
 
 `printf format [argument ...]` выводит строки, байты и 64-разрядные целые числа в локали C. Например, `printf '%2$s %1$04d\n' 7 ready` выводит `ready 0007`. Формат повторяется для оставшихся аргументов. `%b` разбирает escape-последовательности аргумента, а `\c` в нём завершает вывод. Форматы чисел с плавающей запятой и ширина через `*` пока не поддерживаются. [Код форматирования](src/printf.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/printf.html)
 

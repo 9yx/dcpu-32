@@ -61,6 +61,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "tail"
+test = false
+bench = false
+
+[[bin]]
 name = "wc"
 test = false
 bench = false
