@@ -157,6 +157,17 @@ def main():
         if len(expected) != 51 * 4 or code() != expected:
             raise AssertionError("LLVM and Rust encoders disagree on the 51 ISA instructions")
 
+        alignment = work / "alignment.s"
+        for size in range(1, 9):
+            alignment.write_text("JMP target\n.byte " + ",".join(["17"] * size)
+                                 + "\n.align 16\ntarget: HALT\n")
+            assemble(alignment)
+            run(emu, "asm", alignment, raw)
+            expected = (struct.pack("<I", (38 << 26) | 3) + bytes([17]) * size
+                        + bytes(12 - size) + struct.pack("<I", 50 << 26))
+            if code() != expected or raw.read_bytes() != expected:
+                raise AssertionError(f"incorrect instruction alignment after {size} data bytes")
+
         aliases = work / "aliases.s"
         aliases.write_text("LI A,1\nLA B,target\nJSR target\nRET\ntarget:\nNOP\nSET C,X\n")
         assemble(aliases)

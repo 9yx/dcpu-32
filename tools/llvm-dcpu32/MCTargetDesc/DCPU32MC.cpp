@@ -93,8 +93,8 @@ public:
   }
   bool writeNopData(raw_ostream &OS, uint64_t Count,
                     const MCSubtargetInfo *) const override {
-    if (Count % 4)
-      return false;
+    // A whole zero word is NOP; inline byte data may also need a partial
+    // word of padding before the next aligned instruction.
     OS.write_zeros(Count);
     return true;
   }
