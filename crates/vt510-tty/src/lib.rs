@@ -76,7 +76,7 @@ fn printable(ch: char) -> char {
         | '\u{23ba}'..='\u{23bd}'
         | '\u{2400}'..='\u{2426}'
         | '\u{2500}'..='\u{25ff}'
-        | '\u{fffd}' => ch,
+        | '№' | '⸮' | '\u{fffd}' => ch,
         _ => ' ',
     }
 }
@@ -382,6 +382,15 @@ mod tests {
                 (false, vec![])
             );
         }
+    }
+
+    #[test]
+    fn cyrillic_numero_and_substitute_reach_host_output() {
+        let mut term = Terminal::default();
+        term.feed(b"\x1b.L\xf0\x1b[12;\x1a!");
+        let mut out = Vec::new();
+        View::default().render(&term.display(), (3, 1), true, &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("№⸮!"));
     }
 
     #[test]

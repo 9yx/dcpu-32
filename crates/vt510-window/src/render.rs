@@ -98,6 +98,7 @@ fn glyph(ch: char) -> [u8; 16] {
         return out;
     }
     match ch {
+        '⸮' => return glyph('?').map(u8::reverse_bits),
         '\u{200e}' | '\u{200f}' => return out,
         '⎺' | '⎻' | '⎼' | '⎽' => {
             let y = match ch {
@@ -389,6 +390,11 @@ mod tests {
         paint(&t.display(), 800, 480, 800 * 3, &mut rgb, true, true);
         assert_eq!(rgb[..3], BRIGHT);
     }
+    #[test]
+    fn substitute_mirrors_the_question_mark_on_each_scanline() {
+        assert_eq!(glyph('⸮'), glyph('?').map(u8::reverse_bits));
+    }
+
     #[test]
     fn graphics_joins_and_scans_touch_edges() {
         assert_eq!(glyph('├')[0], 8);
