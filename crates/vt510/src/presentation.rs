@@ -33,7 +33,7 @@ impl Terminal {
                     designations.push('%');
                     b'5'
                 }
-                Set::DecNational(code, ..) => {
+                Set::DecNational(code, ..) | Set::Nrc(code, _) => {
                     designations.push_str(code);
                     continue;
                 }

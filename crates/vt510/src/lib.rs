@@ -4,6 +4,7 @@
 mod checksum;
 mod keys;
 mod parser;
+mod nrc;
 mod presentation;
 pub mod screen;
 mod status;
@@ -22,6 +23,7 @@ use vt52::{Emulation, Vt52};
 enum Set {
     Ascii,
     British,
+    Nrc(&'static str, &'static [(u8, char)]),
     Graphics,
     DecSupplemental,
     DecTechnical,
@@ -54,6 +56,10 @@ impl Set {
             (true, b"H") => Self::Supplemental(b'H', HEBREW),
             (true, b"L") => Self::Supplemental(b'L', CYRILLIC),
             (true, b"M") => Self::Supplemental(b'M', LATIN5),
+            (false, code) => {
+                let (designator, replacements) = nrc::designate(code)?;
+                Self::Nrc(designator, replacements)
+            }
             _ => return None,
         })
     }
@@ -120,6 +126,10 @@ impl Charsets {
                 _ => char::from(c | 128),
             }),
             (Set::British, b'#') => Some('£'),
+            (Set::Nrc(_, replacements), _) => replacements
+                .iter()
+                .find_map(|&(byte, ch)| (byte == c).then_some(ch))
+                .or_else(|| Some(char::from(c))),
             (Set::Graphics, 0x5f..=0x7e) => " ◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·"
                 .chars()
                 .nth((c - 0x5f) as usize),
@@ -202,13 +212,22 @@ impl Terminal {
         other.copy_tabs_from(active);
     }
 
-    /// Encode a typed character using the currently invoked right-hand set.
+    /// Encode typed text using national replacements in GL, then the active GR set.
     pub(crate) fn keyboard_byte(&self, ch: char) -> Option<u8> {
         if ch.is_ascii() {
             return Some(ch as u8);
         }
         if self.vt52.is_some() || ch == char::REPLACEMENT_CHARACTER {
             return None;
+        }
+        match self.charsets.g[self.charsets.gl] {
+            Set::British if ch == '£' => return Some(b'#'),
+            Set::Nrc(_, replacements) => {
+                if let Some(byte) = replacements.iter().find_map(|&(byte, mapped)| (mapped == ch).then_some(byte)) {
+                    return Some(byte);
+                }
+            }
+            _ => {}
         }
         let mut sets = self.charsets;
         sets.single = None;
@@ -1100,6 +1119,22 @@ mod tests {
         t.feed(b"\x1b[?69h\x1b[3;10s\x1b[2;10r\x1b[?6h\x1b[2;3HZ");
         assert_eq!(t.screen.cell(2, 4).unwrap().ch, 'Z');
         assert_eq!(t.feed(b"\x1bP$qs\x1b\\"), b"\x1bP0$r3;10s\x1b\\");
+    }
+
+    #[test]
+    fn national_replacements_use_seven_bit_input_and_preserve_designators() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b)K\x0e[\\]");
+        assert_eq!(t.encode_key(Key::Character('Ä')), b"[");
+        t.feed(b"\x0f[\x1b)Q\x0e[");
+        assert_eq!(text(&t, 0, 5), "ÄÖÜ[â");
+        assert_eq!(t.encode_key(Key::Character('â')), b"[");
+        assert!(t.feed(b"\x1b[1$w").ends_with(b"BQAA\x1b\\"));
+        t.feed(b"\x1b(%6[");
+        assert_eq!(text(&t, 0, 6), "ÄÖÜ[ââ");
+        t.feed(b"\x0f[");
+        assert_eq!(text(&t, 0, 7), "ÄÖÜ[ââÃ");
+        assert_eq!(t.encode_key(Key::Character('Ã')), b"[");
     }
 
     #[test]
