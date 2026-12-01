@@ -8,8 +8,13 @@ def patch (word mask value : Word) : Word :=
 
 theorem preserves_other_bits (word mask value : Word) :
     (patch word mask value &&& (~~~mask)) = (word &&& (~~~mask)) := by
-  unfold patch
-  bv_decide
+  apply UInt32.toBitVec_inj.mp
+  simp [patch, BitVec.and_or_distrib_right, BitVec.and_assoc]
+
+theorem writes_field (word mask value : Word) :
+    (patch word mask value &&& mask) = (value &&& mask) := by
+  apply UInt32.toBitVec_inj.mp
+  simp [patch, BitVec.and_or_distrib_right, BitVec.and_assoc]
 
 /-- LLVM emits a LUI followed by an ORI whose immediate bits 17:10 are zero.
     Read their architectural U22 and I18 fields after applying HI22 and LO10. -/
@@ -18,8 +23,32 @@ theorem symbol_address (lui ori sym addend : Word) (clean : ori &&& 0x3fc00 = 0)
     let hi := patch lui 0x3fffff (addr >>> 10)
     let lo := patch ori 0x3ff addr
     (((hi &&& 0x3fffff) <<< 10) ||| (lo &&& 0x3ffff)) = addr := by
-  simp only [patch]
-  bv_decide
+  dsimp only
+  generalize sym + addend = addr
+  rw [writes_field]
+  have low : patch ori 0x3ff addr &&& 0x3ffff = addr &&& 0x3ff := by
+    apply UInt32.toBitVec_inj.mp
+    have hc := congrArg UInt32.toBitVec clean
+    simp at hc
+    simp [patch, BitVec.and_or_distrib_right, BitVec.and_assoc, hc]
+  rw [low]
+  apply UInt32.toBitVec_inj.mp
+  simp
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have maskBit (width index : Nat) :
+      (BitVec.ofNat 32 (2^width - 1)).getLsbD index =
+        (decide (index < 32) && decide (index < width)) := by
+    simp [BitVec.getLsbD_ofNat]
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_and,
+    BitVec.getLsbD_ushiftRight]
+  rw [maskBit 22 (i-10), maskBit 10 i]
+  by_cases h : i < 10
+  · simp [hi, h]
+  · have j : i - 10 < 22 := by omega
+    have k : i - 10 < 32 := by omega
+    have eq : 10 + (i - 10) = i := by omega
+    simp [hi, h, j, k, eq]
 
 private theorem sx_field {n : Nat} (width : n < 32) (word : Word) :
     (sx (n+1) (word.toNat % 2^(n+1))).toBitVec =
