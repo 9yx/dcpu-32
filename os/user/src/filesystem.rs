@@ -269,6 +269,7 @@ pub trait TemporaryPort {
     fn link_at(&mut self, node: TmpNode, parent: TmpNode, name: &[u8]) -> Result<(), u32>;
     fn rename_at(&mut self, old: (TmpNode, &[u8]), new: (TmpNode, &[u8])) -> Result<(), u32>;
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32>;
+    fn statvfs(&mut self, node: TmpNode, live: u32) -> Result<crate::statvfs::StatVfs, u32>;
     fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32>;
     fn is_symlink(&mut self, node: TmpNode) -> bool;
     fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32>;
@@ -332,6 +333,10 @@ impl TemporaryPort for TmpFs<'_> {
         TmpFs::rename_at(self, old, new)
     }
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32> { Ok(TmpFs::stat(self, node)) }
+
+    fn statvfs(&mut self, _: TmpNode, live: u32) -> Result<crate::statvfs::StatVfs, u32> {
+        Ok(TmpFs::statvfs(self, live))
+    }
     fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32> {
         Ok(TmpFs::stat(self, self.walk(directory, name)?))
     }
@@ -476,8 +481,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn statvfs(
-        &mut self, node: Node, resolved: Option<RemoteObject<'_>>,
+        &mut self, node: Node, resolved: Option<RemoteObject<'_>>, live: u32,
     ) -> Result<crate::statvfs::StatVfs, u32> {
+        if let Node::Tmp(node) = node {
+            return self.temp().statvfs(node, live);
+        }
         let object = Self::remote_stat_object(node, resolved)?;
         self.remote.as_deref_mut().ok_or(crate::ENOTSUP)?.statvfs(object)
     }

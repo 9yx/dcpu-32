@@ -81,6 +81,23 @@ pub struct StatFs {
 }
 
 impl StatFs {
+    pub(super) fn posix(self, flags: u32) -> Result<crate::statvfs::StatVfs, u32> {
+        Ok(crate::statvfs::StatVfs {
+            f_bsize: self.block_size,
+            f_frsize: self.block_size,
+            f_blocks: self.blocks,
+            f_bfree: self.blocks_free,
+            f_bavail: self.blocks_available,
+            f_files: self.files,
+            f_ffree: self.files_free,
+            f_favail: self.files_free,
+            f_fsid: u32::try_from(self.id).map_err(|_| crate::EOVERFLOW)?,
+            f_flag: flags,
+            f_namemax: self.name_max,
+            ..Default::default()
+        })
+    }
+
     pub(super) fn encode(self, writer: &mut Writer<'_>) -> Option<usize> {
         writer.u32(self.kind)?;
         writer.u32(self.block_size)?;

@@ -133,6 +133,34 @@ impl<'a> TmpFs<'a> {
         Ok(())
     }
 
+    fn file_slots(&self) -> usize {
+        FILES.min(self.ram.len() / FILE_BYTES)
+    }
+
+    pub(crate) fn statvfs(&self, live: u32) -> crate::statvfs::StatVfs {
+        let free = |range: core::ops::Range<usize>| {
+            range.filter(|&index| {
+                self.nodes[index].links == 0 && live & TmpNode(index).pin() == 0
+            }).count() as u64
+        };
+        let blocks = self.file_slots();
+        let blocks_free = free(0..blocks);
+        let files_free = blocks_free + free(FILES..NODES);
+        crate::statvfs::StatVfs {
+            f_bsize: FILE_BYTES as u32,
+            f_frsize: FILE_BYTES as u32,
+            f_blocks: blocks as u64,
+            f_bfree: blocks_free,
+            f_bavail: blocks_free,
+            f_files: (blocks + NODES - FILES) as u64,
+            f_ffree: files_free,
+            f_favail: files_free,
+            f_fsid: DEVICE,
+            f_namemax: NAME_BYTES as u32,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn shared_extent(&mut self, node: TmpNode) -> Result<SharedExtent, u32> {
         if node.is_directory() || self.inode(node).access.mode & S_IFMT != S_IFREG {
             return Err(crate::ENODEV);
@@ -240,7 +268,7 @@ impl<'a> TmpFs<'a> {
             return Err(EEXIST);
         }
         let entry = self.vacant_entry(name)?;
-        let range = if directory { FILES..NODES } else { 0..FILES.min(self.ram.len() / FILE_BYTES) };
+        let range = if directory { FILES..NODES } else { 0..self.file_slots() };
         let slots = &self.nodes[range.clone()];
         let index = slots.iter().position(|entry| !entry.allocated).or_else(|| {
             let unlinked = slots.iter().enumerate().filter(|(_, file)| file.links == 0)

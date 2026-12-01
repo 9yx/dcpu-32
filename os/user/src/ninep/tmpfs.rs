@@ -2,7 +2,7 @@
 
 use super::{
     wire::{ACCESS_MODE, OPEN_LARGEFILE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_WRITE_ONLY},
-    Create, DirectoryEntry, Qid, SetAttributes, Tree,
+    Create, DirectoryEntry, Qid, SetAttributes, StatFs, Tree,
 };
 use crate::{
     credentials::{AccessSubject, FileAccess, EXECUTE, READ, WRITE},
@@ -151,6 +151,22 @@ impl Tree for TmpExport<'_> {
 
     fn stat(&self, ExportNode(node): ExportNode) -> Stat {
         self.fs.stat(node)
+    }
+
+    fn stat_fs(&mut self, _: ExportNode) -> Result<StatFs, u32> {
+        const TMPFS_MAGIC: u32 = 0x0102_1994;
+        let stats = self.fs.statvfs(Self::live(&self.references));
+        Ok(StatFs {
+            kind: TMPFS_MAGIC,
+            block_size: stats.f_frsize,
+            blocks: stats.f_blocks,
+            blocks_free: stats.f_bfree,
+            blocks_available: stats.f_bavail,
+            files: stats.f_files,
+            files_free: stats.f_ffree,
+            id: u64::from(stats.f_fsid),
+            name_max: stats.f_namemax,
+        })
     }
 
     fn shared_extent(&mut self, ExportNode(node): ExportNode, _: bool, _: bool) -> Result<crate::SharedExtent, u32> {

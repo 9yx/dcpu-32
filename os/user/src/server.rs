@@ -316,10 +316,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let Some(slot) = task_slot(caller).filter(|&slot| slot != SERVER_SLOT) else {
             return Some([EINVAL, 0, 0, 0]);
         };
-        // Creation may recycle an unnamed inode. Pending executable reads
-        // and working directories hold references outside the fd table.
+        // Allocation and free-space accounting both need the references
+        // held by pending executable reads and working directories.
         let operation = request[0] & 0xffff;
-        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT | SHM_OPEN | SEM_OPEN | SYMLINKAT | SOCKET_BIND)
+        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT
+            | SHM_OPEN | SEM_OPEN | SYMLINKAT | SOCKET_BIND | STATVFS_FETCH | FSTATVFS)
             || (operation == OPEN_CHUNK && self.processes[slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().fold(0, |pins, process| {
@@ -1272,14 +1273,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn statvfs(&mut self, operation: u32, fd: u32) -> Result<crate::statvfs::StatVfs, u32> {
+        let live = self.files.tmp_pins() | self.process_pins;
         if operation == STATVFS_FETCH {
             let base = self.take_at_base(AT_FDCWD)?;
             self.pathname.take_entry(&base, self.fs, self.credentials, FinalLink::Follow, |fs, found| {
-                fs.statvfs(found.existing()?, found.remote_object())
+                fs.statvfs(found.existing()?, found.remote_object(), live)
             })
         } else {
             let node = self.filesystem_node(fd)?;
-            self.fs.statvfs(node, None)
+            self.fs.statvfs(node, None, live)
         }
     }
 

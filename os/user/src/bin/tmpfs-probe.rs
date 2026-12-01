@@ -3,8 +3,8 @@
 
 use dcpu32_os_abi::{CALL_READ_BUFFER, IO_BUFFER_MAX, SERVER_PID};
 use dcpu32_user::{
-    chdir, close, dup, exit, fchdir, fcntl, fork, fstat, fstatat, ftruncate, getcwd, link, linkat,
-    lseek, mkdir, mkdirat, open, open_mode, openat, read, read_dir, rename, renameat, rmdir, stat,
+    chdir, close, dup, exit, fchdir, fcntl, fork, fstat, fstatat, fstatvfs, ftruncate, getcwd, link,
+    linkat, lseek, mkdir, mkdirat, open, open_mode, openat, read, read_dir, rename, renameat, rmdir, stat, statvfs,
     unlink, unlinkat, waitpid, write, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW,
     AT_SYMLINK_NOFOLLOW, EBADF, EBUSY, EEXIST, EFBIG, EMFILE, ENAMETOOLONG, ENOENT, ENOSPC,
     ENOTDIR, ENOTEMPTY, EPERM, EXDEV, F_GETFL, F_SETFL, O_APPEND,
@@ -30,12 +30,41 @@ fn check_mount() {
             if entry.name() == b"tmp" {
                 assert_eq!(entry.d_type, DT_DIR);
                 assert_eq!(entry.d_ino, stat(b"/tmp").unwrap().st_ino);
+                assert_eq!(fstatat(root, b"tmp", 0), stat(b"/tmp"));
                 mounts += 1;
             }
         }
     }
     assert_eq!(mounts, 1);
     close(root).unwrap();
+}
+
+fn check_space(dir: i32) {
+    let initial = fstatvfs(dir).unwrap();
+    assert_eq!(statvfs(b"/tmp"), Ok(initial));
+    assert!(initial.f_frsize != 0 && initial.f_bavail != 0 && initial.f_favail != 0);
+    let file = openat(dir, b"space", O_RDWR | O_CREAT | O_EXCL, 0o600).unwrap();
+    let alias = dup(file).unwrap();
+    let used = fstatvfs(file).unwrap();
+    assert_eq!(used.f_bfree + 1, initial.f_bfree);
+    assert_eq!(used.f_ffree + 1, initial.f_ffree);
+    assert_eq!(used.f_bavail, used.f_bfree);
+    assert_eq!(used.f_favail, used.f_ffree);
+    assert_eq!(statvfs(b"/tmp/space"), Ok(used));
+    unlinkat(dir, b"space", 0).unwrap();
+    assert_eq!(statvfs(b"/tmp/space"), Err(ENOENT));
+    close(file).unwrap();
+    assert_eq!(fstatvfs(alias), Ok(used));
+    assert_eq!(statvfs(b"/tmp"), Ok(used));
+    close(alias).unwrap();
+    assert_eq!(fstatvfs(dir), Ok(initial));
+
+    mkdirat(dir, b"space", 0o700).unwrap();
+    let used = statvfs(b"/tmp/space").unwrap();
+    assert_eq!(used.f_bfree, initial.f_bfree);
+    assert_eq!(used.f_ffree + 1, initial.f_ffree);
+    unlinkat(dir, b"space", AT_REMOVEDIR).unwrap();
+    assert_eq!(fstatvfs(dir), Ok(initial));
 }
 
 fn check_append(fd: i32) {
@@ -948,6 +977,7 @@ fn run() -> i32 {
     const WRITE_FILE_BUFFER: u32 = 32;
     check_mount();
     let dir = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
+    check_space(dir);
     assert_eq!(fchdir(dir), Ok(()));
     assert_eq!(getcwd(&mut [0; 5]).unwrap(), b"/tmp");
     file_allocation::create(b"reserve");

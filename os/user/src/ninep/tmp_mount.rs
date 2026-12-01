@@ -163,17 +163,27 @@ impl ArchiveMount<'_> {
         }
         let pinned = live();
         for slot in TmpMount::range(directory).map(TmpNode).filter(|slot| slot.pin() & pinned == 0) {
-            let entry = self.fids(slot)?;
-            if self.client.getattr(entry.anchor, DEVICE)?.1.st_nlink == 0 {
-                if let Some(io) = entry.io {
-                    self.client.clunk(io.fid)?;
-                }
-                self.client.clunk(entry.anchor)?;
-                *self.tmp.as_mut().ok_or(EIO)?.entry(slot) = None;
+            if self.release_unlinked_tmp(slot)? {
                 return Ok(slot);
             }
         }
         Err(ENOSPC)
+    }
+
+    fn release_unlinked_tmp(&mut self, slot: TmpNode) -> Result<bool, u32> {
+        let Some(entry) = *self.tmp.as_mut().ok_or(EIO)?.entry(slot) else {
+            return Ok(false);
+        };
+        if self.client.getattr(entry.anchor, DEVICE)?.1.st_nlink != 0 {
+            return Ok(false);
+        }
+        if let Some(io) = entry.io {
+            self.client.clunk(io.fid)?;
+            self.tmp.as_mut().ok_or(EIO)?.entry(slot).as_mut().ok_or(EBADF)?.io = None;
+        }
+        self.client.clunk(entry.anchor)?;
+        *self.tmp.as_mut().ok_or(EIO)?.entry(slot) = None;
+        Ok(true)
     }
 
     fn publish(
@@ -365,6 +375,16 @@ impl TemporaryPort for ArchiveMount<'_> {
         stat.st_ino &= !TMP_QID;
         self.tmp.as_mut().ok_or(EIO)?.attributes.put((node, stat));
         Ok(stat)
+    }
+
+    fn statvfs(&mut self, node: TmpNode, live: u32) -> Result<crate::statvfs::StatVfs, u32> {
+        let anchor = self.fids(node)?.anchor;
+        let live = live | node.pin();
+        // Drop idle local fids for unlinked files so the server can reuse their slots.
+        for slot in (0..NODES).map(TmpNode).filter(|slot| slot.pin() & live == 0) {
+            self.release_unlinked_tmp(slot)?;
+        }
+        self.client.stat_fs(anchor)?.posix(0)
     }
 
     fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32> {

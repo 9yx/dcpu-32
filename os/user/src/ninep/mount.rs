@@ -402,7 +402,7 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn statvfs(&mut self, object: RemoteObject<'_>) -> Result<crate::statvfs::StatVfs, u32> {
-        use crate::statvfs::{StatVfs, ST_NOSUID, ST_RDONLY};
+        use crate::statvfs::{ST_NOSUID, ST_RDONLY};
         let stats = self.file_system_stats(object)?;
         let flags = if stats.kind == super::boot::PROC_SUPER_MAGIC {
             ST_RDONLY | ST_NOSUID
@@ -413,20 +413,7 @@ impl ArchivePort for ArchiveMount<'_> {
             let nosuid = if stats.kind == super::EXFAT_SUPER_MAGIC { ST_NOSUID } else { 0 };
             writable | nosuid
         };
-        Ok(StatVfs {
-            f_bsize: stats.block_size,
-            f_frsize: stats.block_size,
-            f_blocks: stats.blocks,
-            f_bfree: stats.blocks_free,
-            f_bavail: stats.blocks_available,
-            f_files: stats.files,
-            f_ffree: stats.files_free,
-            f_favail: stats.files_free,
-            f_fsid: u32::try_from(stats.id).map_err(|_| EOVERFLOW)?,
-            f_flag: flags,
-            f_namemax: stats.name_max,
-            ..StatVfs::default()
-        })
+        stats.posix(flags)
     }
 
     fn stat(&mut self, path: &[u8]) -> Result<Stat, u32> {
@@ -596,7 +583,7 @@ impl ArchivePort for ArchiveMount<'_> {
         if !self.mutable_root {
             return Ok(false);
         }
-        match self.statvfs(object) {
+        match ArchivePort::statvfs(self, object) {
             Ok(info) => Ok(info.f_flag & crate::statvfs::ST_RDONLY == 0),
             Err(38 | crate::ENOTSUP) => Ok(false),
             Err(error) => Err(error),
