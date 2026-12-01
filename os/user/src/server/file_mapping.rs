@@ -323,21 +323,41 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 
     pub fn flush_active_mapping_writes(&mut self) {
+        let _ = self.flush_mapping_writes();
+    }
+
+    pub(super) fn sync_filesystems(&mut self) -> Result<(), u32> {
+        if self.pending_mapping_releases != 0 {
+            self.release_file_mappings(self.pending_mapping_releases);
+        }
+        let mappings = self.flush_mapping_writes();
+        let storage = self.fs.sync_storage();
+        mappings.and(storage)?;
+        if self.pending_mapping_releases == 0 { Ok(()) } else { Err(EIO) }
+    }
+
+    fn flush_mapping_writes(&mut self) -> Result<(), u32> {
         self.mapping_write_deadline = None;
         let mut pending = match (self.active_write_times)(0) {
             Ok(pending) => pending,
-            Err(_) => return self.schedule_mapping_write_batch(),
+            Err(error) => {
+                self.schedule_mapping_write_batch();
+                return Err(error);
+            }
         };
+        let mut result = Ok(());
         while pending != 0 {
             let lease = pending.trailing_zeros() + 1;
             let bit = pending & pending.wrapping_neg();
             pending &= pending - 1;
-            if self.files.shared_mapping_node(lease).ok_or(EIO)
-                .and_then(|node| self.finish_mapped_write(node, bit)).is_err()
+            if let Err(error) = self.files.shared_mapping_node(lease).ok_or(EIO)
+                .and_then(|node| self.finish_mapped_write(node, bit))
             {
                 self.schedule_mapping_write_batch();
+                result = result.and(Err(error));
             }
         }
+        result
     }
 
     pub fn release_file_mappings(&mut self, leases: u64) {

@@ -216,6 +216,9 @@ pub trait ArchivePort {
     fn sync(&mut self, _handle: RemoteHandle, _data_only: bool) -> Result<(), u32> {
         Err(crate::ENOTSUP)
     }
+    fn sync_storage(&mut self) -> Result<(), u32> {
+        Ok(())
+    }
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
     fn write(&mut self, _handle: RemoteHandle, _offset: u64, _input: &[u8]) -> Result<usize, u32> {
         Err(EROFS)
@@ -1260,6 +1263,10 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             self.close_released([1 << handle.index(), 0]);
         }
         result
+    }
+
+    pub(crate) fn sync_storage(&mut self) -> Result<(), u32> {
+        self.remote.as_deref_mut().map_or(Ok(()), ArchivePort::sync_storage)
     }
 
     pub(crate) fn sync(&mut self, node: Node, data_only: bool) -> Result<(), u32> {

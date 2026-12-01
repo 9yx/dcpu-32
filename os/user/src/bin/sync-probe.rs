@@ -108,6 +108,8 @@ fn run() -> i32 {
     assert_eq!(dcpu32_user::ffi::posix_close(output, 0), 0);
     assert_eq!(read(input, &mut [0]), Ok(0));
     close(input).unwrap();
+    assert_eq!(dcpu32_user::sync(), Ok(()));
+    dcpu32_user::ffi::sync();
     assert_eq!(write(1, b"sync ok\n"), Ok(8));
     0
 }

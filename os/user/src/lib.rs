@@ -163,7 +163,7 @@ pub use client::{
 #[cfg(target_arch = "dcpu32")]
 pub use client::tcsendbreak;
 #[cfg(target_arch = "dcpu32")]
-pub use client::{posix_close, POSIX_CLOSE_RESTART};
+pub use client::{posix_close, sync, POSIX_CLOSE_RESTART};
 /// Buffer size sufficient for any current directory, including the final NUL.
 pub const CWD_MAX: usize = PATH_MAX;
 /// Maximum input pathname size, including the final NUL.

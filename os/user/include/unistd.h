@@ -262,6 +262,7 @@ int truncate(const char *path, off_t length);
 int lockf(int fd, int function, off_t length);
 int fsync(int fd);
 int fdatasync(int fd);
+void sync(void);
 int unlink(const char *path);
 int unlinkat(int dirfd, const char *path, int flags);
 int rmdir(const char *path);

@@ -822,6 +822,26 @@ mod tests {
     }
 
     #[test]
+    fn sync_without_descriptors_flushes_the_boot_export() {
+        use crate::{protocol::SYNC, server::Server};
+        use super::super::wire::TFSYNC;
+
+        let mut frame = [0; 512];
+        let mut scratch = [0; 16];
+        let mut mount = ArchiveMount::new(&mut frame, exchange);
+        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_archive(&mut mount)
+            .with_active_write_times(|_| Ok(0));
+        let mut call = || server.dispatch(1, [SYNC, 0, 0, 0], |_| unreachable!(), |_| unreachable!());
+        assert_eq!(call(), [0; 4]);
+        assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 0)]);
+        FAIL_SYNC.set(true);
+        assert_eq!(call(), [EIO, 0, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 0)]);
+        FAIL_SYNC.set(false);
+    }
+
+    #[test]
     fn synchronized_reads_order_9p_requests_and_preserve_offset_on_error() {
         use crate::{
             protocol::{LSEEK, OPEN_BEGIN, OPEN_CHUNK, READ, READ_REGULAR, WRITE},

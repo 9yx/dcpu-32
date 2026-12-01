@@ -805,6 +805,12 @@ pub fn fdatasync(fd: i32) -> Result<(), u32> {
     call([FSYNC, fd as u32, 1, 0]).map(|_| ())
 }
 
+/// Write pending guest filesystem changes and request a storage flush.
+#[cfg(target_arch = "dcpu32")]
+pub fn sync() -> Result<(), u32> {
+    call([SYNC, 0, 0, 0]).map(|_| ())
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub fn unlink(path: &[u8]) -> Result<(), u32> {
     begin_path(UNLINK_BEGIN, path, 0, 0)?;

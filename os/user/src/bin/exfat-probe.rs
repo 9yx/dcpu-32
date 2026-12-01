@@ -417,6 +417,7 @@ enum MappedSync {
     Fdatasync,
     ReadData,
     ReadFile,
+    Filesystems,
 }
 
 impl MappedSync {
@@ -426,6 +427,7 @@ impl MappedSync {
             Some(b"fdatasync") => Self::Fdatasync,
             Some(b"rsync-data") => Self::ReadData,
             Some(b"rsync-file") => Self::ReadFile,
+            Some(b"sync") => Self::Filesystems,
             _ => exit(2),
         }
     }
@@ -504,6 +506,10 @@ fn check_mapped_writeback(sync: MappedSync) -> ! {
         MappedSync::Msync => msync(view, MAPPED_SIZE, MS_SYNC).unwrap(),
         MappedSync::Fdatasync => fdatasync(reader).unwrap(),
         MappedSync::ReadData | MappedSync::ReadFile => (),
+        MappedSync::Filesystems => {
+            close(reader).unwrap();
+            dcpu32_user::sync().unwrap();
+        }
     }
     unsafe { mapped.write_volatile(b'X') };
     write(1, b"exFAT mapped writes durably synchronized\n").unwrap();

@@ -377,6 +377,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
+        if request == [SYNC, 0, 0, 0] {
+            return Some(match self.sync_filesystems() {
+                Ok(()) => [0; 4],
+                Err(errno) => [errno, 0, 0, 0],
+            });
+        }
         if request[0] == FILE_LOCK {
             return self.begin_lock(slot, request[1] as usize, request[3] as usize);
         }

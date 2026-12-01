@@ -693,6 +693,16 @@ impl ArchivePort for ArchiveMount<'_> {
         self.client.sync(file, data_only)
     }
 
+    fn sync_storage(&mut self) -> Result<(), u32> {
+        let root = self.root()?;
+        let mut path = [0; dcpu32_os_abi::BOOT_MOUNT_PATH_BYTES];
+        let (length, _) = self.client.boot_mount(root, &mut path)?;
+        let (fid, _) = self.walk_from(root, &path[1..length])?;
+        let result = self.client.open(fid, O_RDONLY | O_DIRECTORY)
+            .and_then(|file| self.client.sync(file, false));
+        result.and(self.client.clunk(fid))
+    }
+
     fn write(&mut self, handle: RemoteHandle, offset: u64, input: &[u8]) -> Result<usize, u32> {
         if self.device != DEV_MOUNT_ID && !self.mutable_root {
             return Err(EROFS);

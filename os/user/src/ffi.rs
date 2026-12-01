@@ -1417,6 +1417,11 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
     crate::fdatasync(fd).map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
 }
 
+#[no_mangle]
+pub extern "C" fn sync() {
+    let _ = crate::sync();
+}
+
 /// # Safety
 /// The pathname points to a readable C string.
 #[no_mangle]
