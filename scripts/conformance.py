@@ -64,6 +64,26 @@ def suite():
     yield Case("call-rom", ".word 0x9c000001,0xc8000000,0x48700011,0xa3380000",
                {"pc": 8, "phase": 2, "L": 4, "B": 17}, rows=4)
     yield random_alu()
+    yield Case("signed-field-limits", """
+        LI A,0x80007f80
+        LI B,0x21000
+        STW A,[B-131072]
+        LDBS C,[B-131072]
+        LDBS X,[B-131071]
+        LDHS Y,[B-131072]
+        LDHS Z,[B-131070]
+        ADDI I,ZERO,-131072
+        ADDI J,ZERO,131071
+        HALT
+    """, {"phase": 2, "C": 0xffffff80, "X": 127, "Y": 0x7f80,
+          "Z": 0xffff8000, "I": 0xfffe0000, "J": 131071})
+    # Branch from address zero using the most negative encoded word displacement.
+    for name, word, width in [("beq", 0x80020000, 18), ("jal", 0x9e000000, 26)]:
+        target = (4 - 4 * (1 << (width - 1))) & MASK
+        link = 4 if name == "jal" else 0
+        yield Case(f"{name}-minimum-displacement", f".word {word}",
+                   {"phase": 3, "cause": 10, "epc": target, "badaddr": target, "L": link},
+                   witnesses=({"phase": 0, "pc": target, "L": link},), rows=2)
     # Both virtual addresses map RX to the same physical word. The handler
     # overwrites the word in K after the first U fetch has warmed the cache.
     for name, replacement, final, extra in [

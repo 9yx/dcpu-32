@@ -70,6 +70,17 @@ def signed (v : Word) : Int := v.toBitVec.toInt
 def low (v : Int) : Word := (v % (2^32)).toNat.toUInt32
 def flag (b : Bool) : Word := if b then 1 else 0
 
+/-- All nonempty fields up to a full word retain their signed integer value
+    through the extension used by loads, immediates and branch offsets. -/
+theorem signed_sx {n : Nat} (width : n < 32) (field : BitVec (n+1)) :
+    signed (sx (n+1) field.toNat) = field.toInt := by
+  have limit : 2^n ≤ 2^31 := Nat.pow_le_pow_right (by decide) (by omega)
+  have fits := field.isLt
+  rw [Nat.pow_succ] at fits
+  simp only [signed, sx, BitVec.toInt_eq_toNat_cond, UInt32.toNat_toBitVec,
+    Nat.toUInt32, UInt32.toNat_ofNat', Nat.add_sub_cancel, Nat.pow_succ 2 n]
+  split <;> split <;> omega
+
 def alu (op : Nat) (x y : Word) : Word :=
   match op with
   | 1 => x+y | 2 => x-y | 3 => x*y
