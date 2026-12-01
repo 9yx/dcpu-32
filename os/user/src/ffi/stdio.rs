@@ -6,10 +6,12 @@ mod line;
 mod memory;
 mod memstream;
 mod print;
+mod process;
 pub use line::{getdelim, getline};
 pub use memory::fmemopen;
 pub use memstream::open_memstream;
 pub use print::*;
+pub use process::{pclose, popen};
 
 use core::{
     ffi::{c_char, c_int, c_long, c_void, CStr},
@@ -60,6 +62,7 @@ enum Backing {
 /// Opaque C FILE, stored in its owning address space.
 pub struct File {
     backing: Backing,
+    child: c_int,
     access: u8,
     mode: Buffering,
     used: bool,
@@ -76,7 +79,7 @@ impl File {
 
     const fn with_backing(backing: Backing, access: u8, mode: Buffering) -> Self {
         Self {
-            backing, access, mode, used: false, supplied: ptr::null_mut(), capacity: BUFSIZ,
+            backing, child: 0, access, mode, used: false, supplied: ptr::null_mut(), capacity: BUFSIZ,
             storage: [0; BUFSIZ], state: Stream::new(),
         }
     }
@@ -323,7 +326,7 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     })(), ptr::null_mut())
 }
 
-fn finish(file: &mut File, index: usize) -> Result<(), u32> {
+fn finish(file: &mut File, index: usize) -> Result<c_int, u32> {
     let flushed = file.flush(index);
     let closed = match core::mem::replace(&mut file.backing, Backing::Closed) {
         Backing::Descriptor(fd) => crate::close(fd),
@@ -339,7 +342,9 @@ fn finish(file: &mut File, index: usize) -> Result<(), u32> {
         }
         Backing::Closed => Err(EBADF),
     };
-    flushed.and(closed)
+    let child = core::mem::take(&mut file.child);
+    let status = if child == 0 { 0 } else { process::wait(child)? };
+    flushed.and(closed).map(|()| status)
 }
 
 #[no_mangle]
@@ -358,7 +363,7 @@ pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, strea
 
 #[no_mangle]
 pub unsafe extern "C" fn fclose(stream: *mut File) -> c_int {
-    report(with_file(stream, finish).map(|()| 0), EOF)
+    report(with_file(stream, finish).map(|_| 0), EOF)
 }
 
 #[no_mangle]

@@ -26,6 +26,7 @@ fn run() -> i32 {
         growing_memory_stream();
         append_and_reopen();
         pipe_streams();
+        process_streams();
         formatted();
         temporary_names();
         temporary_stream();
@@ -179,6 +180,52 @@ unsafe fn growing_memory_stream() {
     assert_eq!(length, 2);
     assert_eq!(core::slice::from_raw_parts(buffer.cast::<u8>(), 12), b"hello\0world\0");
     free(buffer.cast());
+}
+
+unsafe fn process_streams() {
+    use dcpu32_user::{fcntl, ECHILD, FD_CLOEXEC, F_GETFD, ffi::{pclose, popen, setenv, unsetenv}};
+
+    assert!(popen(c"exit 0".as_ptr(), c"rw".as_ptr()).is_null());
+    assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);
+    assert_eq!(setenv(c"POPEN_MARK".as_ptr(), c"kept".as_ptr(), 1), 0);
+
+    let reader = popen(
+        c"test \"$POPEN_MARK\" = kept && /bin/echo read; exit 23".as_ptr(),
+        c"re".as_ptr(),
+    );
+    assert!(!reader.is_null());
+    assert_eq!(fcntl(fileno(reader), F_GETFD, 0), Ok(FD_CLOEXEC as i32));
+    let mut buffer = [0; 8];
+    assert_eq!(fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), reader), 5);
+    assert_eq!(&buffer[..5], b"read\n");
+    assert_eq!(pclose(reader), 23 << 8);
+    assert_eq!(unsetenv(c"POPEN_MARK".as_ptr()), 0);
+
+    let writer = popen(c"/bin/cat >/tmp/popen-copy".as_ptr(), c"w".as_ptr());
+    assert!(!writer.is_null());
+    assert_eq!(fcntl(fileno(writer), F_GETFD, 0), Ok(0));
+    // The second shell blocks on stdin. The first must see EOF before it exits.
+    let other = popen(c"read line; exit 17".as_ptr(), c"we".as_ptr());
+    assert!(!other.is_null());
+    let bytes = b"a\0b\n";
+    assert_eq!(fwrite(bytes.as_ptr().cast(), 1, bytes.len(), writer), bytes.len());
+    assert_eq!(pclose(writer), 0);
+    assert_eq!(pclose(other), 17 << 8);
+
+    let file = fopen(c"/tmp/popen-copy".as_ptr(), c"rb".as_ptr());
+    assert!(!file.is_null());
+    assert_eq!(fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), file), bytes.len());
+    assert_eq!(&buffer[..bytes.len()], bytes);
+    assert_eq!(fclose(file), 0);
+    unlink(b"/tmp/popen-copy").unwrap();
+
+    let reaped = popen(c"exit 7".as_ptr(), c"r".as_ptr());
+    assert!(!reaped.is_null());
+    assert_eq!(waitpid(-1, 0).unwrap().1, 7 << 8);
+    let fd = fileno(reaped);
+    assert_eq!(pclose(reaped), -1);
+    assert_eq!(__dcpu_errno_location().read(), ECHILD as i32);
+    assert_eq!(fcntl(fd, F_GETFD, 0), Err(EBADF));
 }
 
 unsafe fn temporary_names() {

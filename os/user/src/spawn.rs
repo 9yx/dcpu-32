@@ -194,7 +194,7 @@ pub fn posix_spawnp(
     spawn(file, Some(path.unwrap_or(DEFAULT_PATH)), actions, attrs, &mut args)
 }
 
-fn spawn(
+pub(crate) fn spawn(
     file: &[u8], search: Option<&[u8]>, actions: Option<&FileActions>,
     attrs: Option<&Attributes>, args: &mut Arguments,
 ) -> Result<i32, u32> {
