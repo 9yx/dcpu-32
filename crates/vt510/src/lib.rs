@@ -494,7 +494,7 @@ impl Terminal {
                     s.viewport_top() + 1,
                     s.displayed_page(),
                 );
-                self.reply(&format!("{rows};{cols};1;{top};{page}\"w"), out);
+                self.reply(&format!("{rows};{cols};1;{top};{page};\"w"), out);
             }
             (b'?', [0, 0], b'n') if p == 25 && self.conformance != 61 => self.reply("?21n", out),
             (b'?', [0, 0], b'n') if p == 26 && self.conformance != 61 => self.reply("?27;0;0;5n", out),
@@ -755,7 +755,7 @@ mod tests {
         assert_eq!(text(&t, 0, 2), "PQ");
         assert_eq!(
             t.feed(b"\x1b[?3$p\x1b[\"v"),
-            b"\x1b[?3;1$y\x1b[24;132;1;1;1\"w"
+            b"\x1b[?3;1$y\x1b[24;132;1;1;1;\"w"
         );
         t.feed(b"\x1b[?3l");
         assert_eq!(t.screen.cols(), 80);
@@ -781,7 +781,7 @@ mod tests {
         assert!(!t.screen.cursor_is_visible());
         assert_eq!(
             t.feed(b"\x1b[?6n\x1b[\"v"),
-            b"\x1b[1;1;2R\x1b[24;80;1;1;1\"w"
+            b"\x1b[1;1;2R\x1b[24;80;1;1;1;\"w"
         );
         t.feed(b"X\x1b[?64h");
         assert!(t.screen.cursor_is_visible());
@@ -843,7 +843,8 @@ mod tests {
         );
         assert_eq!(t.screen.display_cursor(), (25, 1));
         assert_eq!(t.screen.display_cells()[25 * 80].ch, 'C');
-        assert_eq!(t.feed(b"\x1b[\"v"), b"\x1b[26;80;1;47;1\"w");
+        assert_eq!(t.feed(b"\x1b[\"v"), b"\x1b[26;80;1;47;1;\"w");
+        assert_eq!(t.feed(b"\x1b G\x9b\"v\x1b F"), b"\x9b26;80;1;47;1;\"w");
         t.feed(b"\x1b[?61l\x1b[1;1H");
         assert_eq!(t.screen.viewport_top(), 46);
         assert!(!t.screen.cursor_is_visible());

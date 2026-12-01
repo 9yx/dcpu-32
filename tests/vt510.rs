@@ -40,8 +40,9 @@ fn guest_reads_terminal_report_and_a_key_after_wfi() {
         JMP bad
     query: .byte 27,91,52,59,55,72
            .byte 27,91,50,36,126,27,91,49,36,125,79,75,27,91,48,36,125
-           .byte 27,91,54,110,0
-    report: .byte 27,91,52,59,55,82,0
+           .byte 27,91,54,110,27,91,34,118,0
+    report: .byte 27,91,52,59,55,82
+            .byte 27,91,50,52,59,56,48,59,49,59,49,59,49,59,34,119,0
     "#;
     let elf = executable(&assemble_at(program, PROGRAM_BASE).unwrap()).unwrap();
     let handler = assemble(include_str!("../examples/handler.s")).unwrap();
@@ -50,7 +51,7 @@ fn guest_reads_terminal_report_and_a_key_after_wfi() {
     machine.run(4000);
     assert_eq!(machine.cpu.state.run, RunState::Waiting);
     let reply = tty.feed(&machine.bus.take_output());
-    assert_eq!(reply, b"\x1b[4;7R");
+    assert_eq!(reply, b"\x1b[4;7R\x1b[24;80;1;1;1;\"w");
     assert_eq!(tty.display().cell(24, 0).ch, 'O');
     assert_eq!(tty.display().cell(24, 1).ch, 'K');
     for byte in reply {
