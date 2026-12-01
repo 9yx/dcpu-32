@@ -3,6 +3,7 @@
 mod account;
 mod allocation;
 mod array;
+mod command;
 mod directory;
 mod environment;
 mod exec;
@@ -24,6 +25,7 @@ mod vm;
 mod walk;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
 pub use array::{bsearch, qsort};
+pub use command::system;
 pub use directory::*;
 pub(crate) use environment::caller_path;
 pub use environment::{environ, getenv, putenv, secure_getenv, setenv, unsetenv};

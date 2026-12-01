@@ -2,6 +2,7 @@
 #define _DCPU32_STDLIB_H
 
 #include <sys/types.h>
+#include <sys/wait.h>
 
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
@@ -21,6 +22,7 @@ char *secure_getenv(const char *name);
 int setenv(const char *name, const char *value, int overwrite);
 int unsetenv(const char *name);
 int putenv(char *string);
+int system(const char *command);
 char *realpath(const char *path, char *resolved);
 int mkstemp(char *path_template);
 char *mkdtemp(char *path_template);

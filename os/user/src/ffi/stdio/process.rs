@@ -3,9 +3,7 @@
 use core::{ffi::{c_char, c_int}, ptr};
 
 use super::{c_string, finish, free_slot, report, slot, with_file, Backing, Buffering, File, EOF, READ, STREAM_MAX, WRITE};
-use crate::{close, pipe2, spawn::{spawn, FileActions}, waitpid, EINTR, EINVAL, O_CLOEXEC};
-
-use crate::ffi::{environment::inherited_environment, exec::encode_c_arguments};
+use crate::{close, ffi::command::spawn_shell, pipe2, spawn::FileActions, EINVAL, O_CLOEXEC};
 
 /// # Safety
 /// Both arguments must be readable NUL-terminated strings. The C environment
@@ -20,11 +18,9 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
             _ => return Err(EINVAL),
         };
         let index = free_slot()?;
-        let argv = [c"sh".as_ptr(), c"-c".as_ptr(), c"--".as_ptr(), command, ptr::null()];
         if command.is_null() {
             return Err(EINVAL);
         }
-        let mut args = unsafe { encode_c_arguments(argv.as_ptr(), inherited_environment()) }?;
         let flags = if mode.len() == 2 { O_CLOEXEC } else { 0 };
         let (reader, writer) = pipe2(flags)?;
         let (parent, child) = if access == READ { (reader, writer) } else { (writer, reader) };
@@ -45,7 +41,7 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
             if child != target {
                 actions.add_close(child)?;
             }
-            spawn(b"/bin/sh", None, Some(&actions), None, &mut args)
+            unsafe { spawn_shell(command, Some(&actions), None) }
         })();
         let _ = close(child);
         let pid = spawned.inspect_err(|_| { let _ = close(parent); })?;
@@ -56,15 +52,6 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
         }
         Ok(file)
     })(), ptr::null_mut())
-}
-
-pub(super) fn wait(pid: c_int) -> Result<c_int, u32> {
-    loop {
-        match waitpid(pid, 0) {
-            Err(EINTR) => continue,
-            result => return result.map(|(_, status)| status),
-        }
-    }
 }
 
 /// # Safety

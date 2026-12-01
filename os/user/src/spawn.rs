@@ -194,7 +194,7 @@ pub fn posix_spawnp(
     spawn(file, Some(path.unwrap_or(DEFAULT_PATH)), actions, attrs, &mut args)
 }
 
-pub(crate) fn spawn(
+fn spawn(
     file: &[u8], search: Option<&[u8]>, actions: Option<&FileActions>,
     attrs: Option<&Attributes>, args: &mut Arguments,
 ) -> Result<i32, u32> {
@@ -202,6 +202,14 @@ pub(crate) fn spawn(
     if file.is_empty() {
         return Err(ENOENT);
     }
+    spawn_with(actions, attrs, || {
+        let _ = exec_path(file, search, args, |_, _| Err(ENOEXEC));
+    })
+}
+
+pub(crate) fn spawn_with(
+    actions: Option<&FileActions>, attrs: Option<&Attributes>, load: impl FnOnce(),
+) -> Result<i32, u32> {
     let attrs = attrs.copied().unwrap_or_default();
     validate_flags(attrs.flags)?;
     if attrs.flags & POSIX_SPAWN_SETPGROUP != 0 && attrs.group < 0 {
@@ -212,8 +220,9 @@ pub(crate) fn spawn(
     let mask = sigprocmask(SIG_BLOCK, Some(sigfillset()))?;
     let pid = crate::fork();
     if pid == Ok(0) {
-        let _ = prepare_child(attrs, mask, actions)
-            .and_then(|()| exec_path(file, search, args, |_, _| Err(ENOEXEC)));
+        if prepare_child(attrs, mask, actions).is_ok() {
+            load();
+        }
         crate::exit(127);
     }
     sigprocmask(SIG_SETMASK, Some(mask))?;

@@ -5,7 +5,7 @@ import sys
 emulator, volume, *images = sys.argv[1:]
 for image in images:
     result = subprocess.run(
-        [emulator, "run", image, "35000000", "--ram-mib", "16", "--disk-ro", volume],
+        [emulator, "run", image, "55000000", "--ram-mib", "16", "--disk-ro", volume],
         capture_output=True, timeout=30,
     )
     assert result.returncode == 0, (image, result)

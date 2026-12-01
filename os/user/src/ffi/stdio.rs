@@ -343,7 +343,7 @@ fn finish(file: &mut File, index: usize) -> Result<c_int, u32> {
         Backing::Closed => Err(EBADF),
     };
     let child = core::mem::take(&mut file.child);
-    let status = if child == 0 { 0 } else { process::wait(child)? };
+    let status = if child == 0 { 0 } else { super::command::wait(child)? };
     flushed.and(closed).map(|()| status)
 }
 

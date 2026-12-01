@@ -27,6 +27,7 @@ fn run() -> i32 {
         append_and_reopen();
         pipe_streams();
         process_streams();
+        system_commands();
         formatted();
         temporary_names();
         temporary_stream();
@@ -226,6 +227,74 @@ unsafe fn process_streams() {
     assert_eq!(pclose(reaped), -1);
     assert_eq!(__dcpu_errno_location().read(), ECHILD as i32);
     assert_eq!(fcntl(fd, F_GETFD, 0), Err(EBADF));
+}
+
+unsafe fn system_commands() {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use dcpu32_user::{
+        ffi::system, getpid,
+        signal::{raise, sigaction, signal_bit, sigprocmask, SigAction, SIGCHLD, SIGINT, SIGQUIT,
+                 SIGUSR1, SIG_SETMASK},
+    };
+
+    static OBSERVED: AtomicU32 = AtomicU32::new(0);
+    const CHILD_BLOCKED: u32 = 1 << 31;
+    extern "C" fn observe(signal: i32) {
+        let mut bits = signal_bit(signal).unwrap();
+        if signal == SIGUSR1
+            && sigprocmask(SIG_SETMASK, None).unwrap() & signal_bit(SIGCHLD).unwrap() != 0
+        {
+            bits |= CHILD_BLOCKED;
+        }
+        OBSERVED.fetch_or(bits, Relaxed);
+    }
+
+    assert_eq!(system(ptr::null()), 1);
+    assert_eq!(system(c"exit 37".as_ptr()), 37 << 8);
+
+    let mask = sigprocmask(SIG_SETMASK, None).unwrap();
+    let handler = SigAction::handler(observe, 0, 0);
+    let old_interrupt = sigaction(SIGINT, Some(handler)).unwrap();
+    let old_quit = sigaction(SIGQUIT, Some(handler)).unwrap();
+    let old_user = sigaction(SIGUSR1, Some(handler)).unwrap();
+
+    let child = fork().unwrap();
+    if child == 0 {
+        _Exit(42);
+    }
+    let pid = getpid().unwrap();
+    let mut command = [0; 192];
+    let length = snprintf(
+        command.as_mut_ptr(), command.len(),
+        c"kill -INT %u; kill -QUIT %u; kill -USR1 %u; /bin/echo complete >/tmp/system-copy; kill -INT $$; exit 31".as_ptr(),
+        pid, pid, pid,
+    );
+    assert!((0..command.len() as i32).contains(&length));
+    assert_eq!(system(command.as_ptr()), SIGINT);
+    assert_eq!(OBSERVED.load(Relaxed), signal_bit(SIGUSR1).unwrap() | CHILD_BLOCKED);
+    assert_eq!(sigprocmask(SIG_SETMASK, None).unwrap(), mask);
+    raise(SIGINT).unwrap();
+    raise(SIGQUIT).unwrap();
+    assert_eq!(
+        OBSERVED.load(Relaxed),
+        signal_bit(SIGUSR1).unwrap() | CHILD_BLOCKED
+            | signal_bit(SIGINT).unwrap() | signal_bit(SIGQUIT).unwrap(),
+    );
+    assert_eq!(waitpid(child, 0), Ok((child, 42 << 8)));
+    sigaction(SIGINT, Some(old_interrupt)).unwrap();
+    sigaction(SIGUSR1, Some(old_user)).unwrap();
+    sigaction(SIGQUIT, Some(SigAction::IGNORE)).unwrap();
+    assert_eq!(system(c"kill -QUIT $$; exit 31".as_ptr()), 31 << 8);
+    assert!(sigaction(SIGQUIT, None).unwrap().is_ignored());
+    sigaction(SIGQUIT, Some(old_quit)).unwrap();
+
+    let file = fopen(c"/tmp/system-copy".as_ptr(), c"rb".as_ptr());
+    assert!(!file.is_null());
+    let mut bytes = [0; 16];
+    assert_eq!(fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), file), 9);
+    assert_eq!(&bytes[..9], b"complete\n");
+    assert_eq!(fclose(file), 0);
+    unlink(b"/tmp/system-copy").unwrap();
 }
 
 unsafe fn temporary_names() {
