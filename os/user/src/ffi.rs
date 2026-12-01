@@ -43,7 +43,7 @@ pub use termination::{atexit, exit, _Exit};
 pub use termios_speeds::*;
 pub use stdio::*;
 pub use strings::*;
-pub use temporary::{mkdtemp, mkstemp};
+pub use temporary::{mkdtemp, mkostemp, mkstemp};
 pub use vm::{mmap, mprotect, munmap, posix_madvise, shm_open, shm_unlink};
 pub use walk::nftw;
 

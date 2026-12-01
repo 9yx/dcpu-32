@@ -25,6 +25,7 @@ int putenv(char *string);
 int system(const char *command);
 char *realpath(const char *path, char *resolved);
 int mkstemp(char *path_template);
+int mkostemp(char *path_template, int flags);
 char *mkdtemp(char *path_template);
 void qsort(void *base, size_t count, size_t width,
            int (*compare)(const void *, const void *));

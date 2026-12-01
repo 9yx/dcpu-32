@@ -10,8 +10,15 @@ unsafe fn template_bytes<'a>(template: *mut c_char) -> Result<&'a mut [u8], u32>
 /// `template` must point to a writable NUL-terminated pathname.
 #[no_mangle]
 pub unsafe extern "C" fn mkstemp(template: *mut c_char) -> c_int {
+    unsafe { mkostemp(template, 0) }
+}
+
+/// # Safety
+/// `template` must point to a writable NUL-terminated pathname.
+#[no_mangle]
+pub unsafe extern "C" fn mkostemp(template: *mut c_char, flags: c_int) -> c_int {
     unsafe { template_bytes(template) }
-        .and_then(crate::temporary::mkstemp)
+        .and_then(|path| crate::temporary::mkostemp(path, flags as u32))
         .unwrap_or_else(|error| failure(error as c_int) as c_int)
 }
 

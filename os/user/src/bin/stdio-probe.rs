@@ -30,6 +30,7 @@ fn run() -> i32 {
         system_commands();
         formatted();
         temporary_names();
+        temporary_file_flags();
         temporary_stream();
         remove_entries();
     }
@@ -345,6 +346,48 @@ unsafe fn temporary_names() {
     unlink(&path[..path.len() - 1]).unwrap();
     unlink(&child_path[..child_path.len() - 1]).unwrap();
     umask(old_mask).unwrap();
+}
+
+unsafe fn temporary_file_flags() {
+    use dcpu32_user::{
+        fcntl, FD_CLOEXEC, FD_CLOFORK, F_GETFD, F_GETFL, O_ACCMODE, O_APPEND, O_CLOEXEC,
+        O_CLOFORK, O_DSYNC, O_SYNC, ffi::mkostemp,
+    };
+
+    let mut path = *b"/tmp/stdio-flags-XXXXXX\0";
+    assert_eq!(mkostemp(path.as_mut_ptr().cast(), O_WRONLY as i32), -1);
+    assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);
+    assert_eq!(&path, b"/tmp/stdio-flags-XXXXXX\0");
+
+    let flags = O_APPEND | O_CLOEXEC | O_CLOFORK | O_DSYNC;
+    let fd = mkostemp(path.as_mut_ptr().cast(), flags as i32);
+    assert!(fd >= 0);
+    assert_eq!(fcntl(fd, F_GETFD, 0), Ok((FD_CLOEXEC | FD_CLOFORK) as i32));
+    let status = fcntl(fd, F_GETFL, 0).unwrap() as u32;
+    assert_eq!(status & (O_ACCMODE | O_APPEND | O_DSYNC), O_RDWR | O_APPEND | O_DSYNC);
+    assert_eq!(write(fd, b"a"), Ok(1));
+    assert_eq!(lseek(fd, 0, SEEK_SET), Ok(0));
+    assert_eq!(write(fd, b"b"), Ok(1));
+    assert_eq!(lseek(fd, 0, SEEK_SET), Ok(0));
+    let mut bytes = [0; 2];
+    assert_eq!(read(fd, &mut bytes), Ok(2));
+    assert_eq!(&bytes, b"ab");
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(fcntl(fd, F_GETFD, 0), Err(EBADF));
+        _Exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(fd).unwrap();
+    unlink(&path[..path.len() - 1]).unwrap();
+
+    let mut path = *b"/tmp/stdio-sync-XXXXXX";
+    let fd = dcpu32_user::temporary::mkostemp(&mut path, O_SYNC).unwrap();
+    let status = fcntl(fd, F_GETFL, 0).unwrap() as u32;
+    assert_eq!(status & O_SYNC, O_SYNC);
+    assert_eq!(write(fd, b"sync"), Ok(4));
+    close(fd).unwrap();
+    unlink(&path).unwrap();
 }
 
 unsafe fn temporary_stream() {

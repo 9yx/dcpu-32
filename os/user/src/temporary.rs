@@ -11,8 +11,19 @@ const STEP: u32 = 0x9e37_79b9;
 /// read/write mode. The requested permissions are `0600`, subject to umask.
 #[cfg(target_arch = "dcpu32")]
 pub fn mkstemp(template: &mut [u8]) -> Result<i32, u32> {
+    mkostemp(template, 0)
+}
+
+/// Like mkstemp, with optional descriptor and file status flags set at open.
+#[cfg(target_arch = "dcpu32")]
+pub fn mkostemp(template: &mut [u8], flags: u32) -> Result<i32, u32> {
+    use crate::{O_APPEND, O_CLOEXEC, O_CLOFORK, O_CREAT, O_DSYNC, O_EXCL, O_RDWR, O_SYNC};
+
+    if flags & !(O_APPEND | O_CLOEXEC | O_CLOFORK | O_DSYNC | O_SYNC) != 0 {
+        return Err(EINVAL);
+    }
     create_name(template, seed()?, |path| {
-        crate::open_mode(path, crate::O_RDWR | crate::O_CREAT | crate::O_EXCL, 0o600)
+        crate::open_mode(path, flags | O_RDWR | O_CREAT | O_EXCL, 0o600)
     })
 }
 
