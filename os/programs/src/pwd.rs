@@ -32,7 +32,7 @@ pub fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>, pwd: Option<&[u8]>) -> 
     print_physical(b"pwd")
 }
 
-fn valid_logical(path: &[u8]) -> bool {
+pub(crate) fn valid_logical(path: &[u8]) -> bool {
     if !path.starts_with(b"/") || path.split(|&byte| byte == b'/').any(|p| matches!(p, b"." | b"..")) {
         return false;
     }
@@ -45,7 +45,7 @@ fn usage() -> u8 {
     2
 }
 
-pub(crate) fn print_physical(command: &[u8]) -> u8 {
+fn print_physical(command: &[u8]) -> u8 {
     let mut buffer = [0; CWD_MAX];
     let result = getcwd(&mut buffer).map(<[u8]>::len).and_then(|len| {
         buffer[len] = b'\n';

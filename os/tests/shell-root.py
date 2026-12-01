@@ -85,12 +85,28 @@ pwd_expected = (b"$ mkdir /tmp/dir\n$ ln -s /tmp/dir /tmp/link\n$ cd /tmp/dir\n"
                 b"$ PWD=/tmp/link pwd -LP\n/tmp/dir\n$ PWD=/tmp pwd -L\n/tmp/dir\n"
                 b"$ PWD=/tmp/link/. /bin/pwd -L\n/tmp/dir\n$ exit\nconsole: stopped\n")
 
+cd_commands = (b"mkdir -p /tmp/a/b\nln -s /tmp/a/b /tmp/link\ncd /tmp/link\npwd\npwd -P\n"
+               b"cd ..\npwd\ncd -\ncd -P ..\npwd\ncd missing/..\npwd\nexit\n")
+cd_expected = (b"$ mkdir -p /tmp/a/b\n$ ln -s /tmp/a/b /tmp/link\n$ cd /tmp/link\n"
+               b"$ pwd\n/tmp/link\n$ pwd -P\n/tmp/a/b\n$ cd ..\n$ pwd\n/tmp\n"
+               b"$ cd -\n/tmp/link\n$ cd -P ..\n$ pwd\n/tmp/a\n"
+               b"$ cd missing/..\ncd: missing/..: cannot change directory\n$ pwd\n/tmp/a\n"
+               b"$ exit\nconsole: stopped\n")
+
+cdpath_commands = (b"mkdir -p /tmp/a/b\nln -s /tmp/a/b /tmp/link\nCDPATH=/tmp cd link\n"
+                   b"echo \"$PWD\"\ncd -LP ..\npwd\ntouch f\ncd f/..\npwd\nexit\n")
+cdpath_expected = (b"$ mkdir -p /tmp/a/b\n$ ln -s /tmp/a/b /tmp/link\n"
+                   b"$ CDPATH=/tmp cd link\n/tmp/link\n$ echo \"$PWD\"\n/tmp/link\n"
+                   b"$ cd -LP ..\n$ pwd\n/tmp/a\n$ touch f\n"
+                   b"$ cd f/..\ncd: f/..: cannot change directory\n$ pwd\n/tmp/a\n$ exit\nconsole: stopped\n")
+
 
 with tempfile.TemporaryDirectory() as directory:
     events = Path(directory) / "uart.events"
     for script, transcript in ((commands, expected), utility_session(b"basename", basename_cases),
                                utility_session(b"dirname", dirname_cases), (echo_commands, echo_expected),
-                               (status_commands, status_expected), (pwd_commands, pwd_expected)):
+                               (status_commands, status_expected), (pwd_commands, pwd_expected),
+                               (cd_commands, cd_expected), (cdpath_commands, cdpath_expected)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
             run = subprocess.run(

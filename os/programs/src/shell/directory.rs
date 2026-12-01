@@ -1,13 +1,14 @@
 //! Working-directory builtins and the environment exported to commands.
-use crate::{io::diagnostic, pwd::print_physical};
-use dcpu32_user::{chdir, getcwd, CWD_MAX, ENAMETOOLONG, ENOENT, ENOTDIR, PATH_MAX};
+use crate::{io::{diagnostic, write_all}, path::logical_path, pwd::valid_logical};
+use dcpu32_user::stat::{S_IFDIR, S_IFMT};
+use dcpu32_user::{chdir, faccessat, getcwd, stat, AT_EACCESS, AT_FDCWD, X_OK, CWD_MAX, ENAMETOOLONG, ENOENT, ENOTDIR, PATH_MAX};
 
 use super::variables::{Edits, Variables};
 
 pub(super) fn cd<'a>(
     args: impl Iterator<Item = &'a [u8]>, variables: &mut Variables<'_>, temporary: Option<&Edits>,
 ) -> u8 {
-    let Ok(operand) = operand(args) else {
+    let Ok((logical, operand)) = operand(args) else {
         diagnostic(b"cd", b"", b"usage: cd [-L|-P] [directory]");
         return 2;
     };
@@ -31,7 +32,14 @@ pub(super) fn cd<'a>(
         return 1;
     }
     let mut old = [0; CWD_MAX];
-    let old = match getcwd(&mut old) {
+    let old = match view.value(b"PWD").filter(|p| p.len() < CWD_MAX && valid_logical(p)) {
+        Some(pwd) => {
+            old[..pwd.len()].copy_from_slice(pwd);
+            Ok(&old[..pwd.len()])
+        }
+        None => getcwd(&mut old),
+    };
+    let old = match old {
         Ok(path) => path,
         Err(ENOENT | ENAMETOOLONG) => &[],
         Err(_) => {
@@ -40,7 +48,23 @@ pub(super) fn cd<'a>(
         }
     };
     let cdpath = if operand == Some(b"-") { None } else { view.value(b"CDPATH") };
-    let print = match change(path, cdpath) {
+    let mut current = [0; CWD_MAX];
+    let mut logical_len = None;
+    let print = match change(path, cdpath, |candidate| {
+        if logical && (candidate.starts_with(b"/") || !old.is_empty()) {
+            let has_parent = candidate.split(|&b| b == b'/').any(|part| part == b"..");
+            match logical_path(old, candidate, &mut current, searchable) {
+                Ok(len) => {
+                    chdir(if has_parent { &current[..len] } else { candidate })?;
+                    logical_len = Some(len);
+                    return Ok(());
+                }
+                Err(ENAMETOOLONG) if !has_parent => (),
+                Err(error) => return Err(error),
+            }
+        }
+        chdir(candidate)
+    }) {
         Ok(print) => print || operand == Some(b"-"),
         Err(_) => {
             diagnostic(b"cd", path, b"cannot change directory");
@@ -49,29 +73,48 @@ pub(super) fn cd<'a>(
     };
     // Capacity for both writes was checked before changing directories.
     // Store a shrinking update first so it frees any space the other needs.
-    let mut current = [0; CWD_MAX];
-    let current = getcwd(&mut current).ok();
+    let current = match logical_len {
+        Some(len) => Some(&current[..len]),
+        None => getcwd(&mut current).ok(),
+    };
     variables.update_directories(old, current);
-    if print { print_physical(b"cd") } else { 0 }
-}
-
-fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<Option<&'a [u8]>, ()> {
-    while let Some(arg) = args.next() {
-        match arg {
-            b"-L" | b"-P" => (), // Both walk the same directory tree on a volume without links.
-            b"--" => {
-                let path = args.next();
-                return if args.next().is_none() { Ok(path) } else { Err(()) };
-            }
-            b"-" => return if args.next().is_none() { Ok(Some(arg)) } else { Err(()) },
-            other if other.starts_with(b"-") => return Err(()),
-            path => return if args.next().is_none() { Ok(Some(path)) } else { Err(()) },
-        }
+    if print && current.is_none_or(|p| write_all(1, p).and_then(|_| write_all(1, b"\n")).is_err()) {
+        diagnostic(b"cd", b"", b"cannot print working directory");
+        return 1;
     }
-    Ok(None)
+    0
 }
 
-fn change(path: &[u8], cdpath: Option<&[u8]>) -> Result<bool, u32> {
+fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<(bool, Option<&'a [u8]>), ()> {
+    let mut logical = true;
+    while let Some(arg) = args.next() {
+        let path = if arg == b"--" {
+            args.next()
+        } else if arg != b"-" && arg.starts_with(b"-") {
+            for option in &arg[1..] {
+                match option {
+                    b'L' => logical = true,
+                    b'P' => logical = false,
+                    _ => return Err(()),
+                }
+            }
+            continue;
+        } else {
+            Some(arg)
+        };
+        return if args.next().is_none() { Ok((logical, path)) } else { Err(()) };
+    }
+    Ok((logical, None))
+}
+
+fn searchable(directory: &[u8]) -> Result<(), u32> {
+    if stat(directory)?.st_mode & S_IFMT != S_IFDIR {
+        return Err(ENOTDIR);
+    }
+    faccessat(AT_FDCWD, directory, X_OK, AT_EACCESS)
+}
+
+fn change(path: &[u8], cdpath: Option<&[u8]>, mut enter: impl FnMut(&[u8]) -> Result<(), u32>) -> Result<bool, u32> {
     let first = path.split(|&byte| byte == b'/').next().unwrap_or(b"");
     if let Some(search) = cdpath.filter(|_| !matches!(first, b"" | b"." | b"..")) {
         let mut candidate = [0; PATH_MAX - 1];
@@ -86,12 +129,12 @@ fn change(path: &[u8], cdpath: Option<&[u8]>) -> Result<bool, u32> {
                 bytes[dir.len()] = b'/';
             }
             bytes[start..].copy_from_slice(path);
-            match chdir(bytes) {
+            match enter(bytes) {
                 Ok(()) => return Ok(!dir.is_empty()),
                 Err(ENOENT | ENOTDIR | ENAMETOOLONG) => (),
                 Err(errno) => return Err(errno),
             }
         }
     }
-    chdir(path).map(|()| false)
+    enter(path).map(|()| false)
 }
