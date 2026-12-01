@@ -50,35 +50,46 @@ theorem symbol_address (lui ori sym addend : Word) (clean : ori &&& 0x3fc00 = 0)
     have eq : 10 + (i - 10) = i := by omega
     simp [hi, h, j, k, eq]
 
-private theorem sx_field {n : Nat} (width : n < 32) (word : Word) :
-    (sx (n+1) (word.toNat % 2^(n+1))).toBitVec =
-      (word.toBitVec.setWidth (n+1)).signExtend 32 := by
-  apply BitVec.eq_of_toInt_eq
-  rw [BitVec.toInt_signExtend_of_le (by omega)]
-  simpa only [signed, BitVec.toNat_setWidth, UInt32.toNat_toBitVec] using
-    signed_sx width (word.toBitVec.setWidth (n+1))
+private theorem patch_mod (w : Nat) (original mask value : Word)
+    (low : mask.toNat = 2^w - 1) :
+    (patch original mask value).toNat % 2^w = value.toNat % 2^w := by
+  simpa only [UInt32.toNat_and, low, Nat.and_two_pow_sub_one_eq_mod] using
+    congrArg UInt32.toNat (writes_field original mask value)
+
+private theorem aligned_mod_four (delta : Word) (aligned : delta &&& 3 = 0) :
+    delta.toNat % 4 = 0 := by
+  have h := congrArg UInt32.toNat aligned
+  rw [UInt32.toNat_and, show (3 : Word).toNat = 2^2 - 1 by decide,
+    Nat.and_two_pow_sub_one_eq_mod] at h
+  exact h
 
 theorem pc18_destination (pc delta original : Word)
     (aligned : delta &&& 3 = 0)
     (fits : delta < 0x80000 ∨ 0xfff80000 ≤ delta) :
     relativeTarget pc 18 ((patch original 0x3ffff (delta >>> 2)).toNat % 2^18) =
       pc + 4 + delta := by
-  apply UInt32.toBitVec_inj.mp
-  simp only [relativeTarget, UInt32.toBitVec_add, UInt32.toBitVec_mul]
-  rw [sx_field (n := 17) (by decide)]
-  unfold patch
-  bv_decide
+  rw [patch_mod 18 _ _ _ (by decide)]
+  apply congrArg (fun x : Word => pc + 4 + x)
+  apply UInt32.toNat_inj.mp
+  have ha := aligned_mod_four delta aligned
+  have bound := delta.toNat_lt
+  simp [UInt32.lt_iff_toNat_lt, UInt32.le_iff_toNat_le] at fits
+  simp [sx, UInt32.toNat_mul, Nat.shiftRight_eq_div_pow]
+  split <;> omega
 
 theorem pc26_destination (pc delta original : Word)
     (aligned : delta &&& 3 = 0)
     (fits : delta < 0x8000000 ∨ 0xf8000000 ≤ delta) :
     relativeTarget pc 26 ((patch original 0x3ffffff (delta >>> 2)).toNat % 2^26) =
       pc + 4 + delta := by
-  apply UInt32.toBitVec_inj.mp
-  simp only [relativeTarget, UInt32.toBitVec_add, UInt32.toBitVec_mul]
-  rw [sx_field (n := 25) (by decide)]
-  unfold patch
-  bv_decide
+  rw [patch_mod 26 _ _ _ (by decide)]
+  apply congrArg (fun x : Word => pc + 4 + x)
+  apply UInt32.toNat_inj.mp
+  have ha := aligned_mod_four delta aligned
+  have bound := delta.toNat_lt
+  simp [UInt32.lt_iff_toNat_lt, UInt32.le_iff_toNat_le] at fits
+  simp [sx, UInt32.toNat_mul, Nat.shiftRight_eq_div_pow]
+  split <;> omega
 
 /-- Every destination decodable from a PC18 field passes the linker's
     alignment and signed byte-range checks, including at address wraparound. -/
