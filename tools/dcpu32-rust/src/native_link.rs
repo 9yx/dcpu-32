@@ -96,17 +96,20 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
             Object::parse(&file).map_err(|e| format!("{}: {e}", path.display()))
         })
         .transpose()?;
-    // Older runtimes use a byte loop in the shared .text section.
-    let optimized_memset = runtime.as_ref().is_some_and(|object| {
-        object.definitions().any(|sym| {
-            sym.name == "memset"
-                && object
-                    .section_map
-                    .get(sym.shndx as usize)
-                    .and_then(|&section| section)
-                    .is_some_and(|index| object.sections[index].name == ".text.memset")
+    // Older runtimes use byte loops in the shared .text section.
+    let optimized: HashSet<_> = runtime
+        .iter()
+        .flat_map(|object| {
+            object.definitions().filter_map(|sym| {
+                let index = object.section_map.get(sym.shndx as usize).copied().flatten()?;
+                matches!(
+                    (sym.name.as_str(), object.sections[index].name.as_str()),
+                    ("memset", ".text.memset") | ("memcmp" | "bcmp", ".text.memcmp")
+                )
+                .then_some(sym.name.as_str())
+            })
         })
-    });
+        .collect();
     let mut members = Vec::new();
     for input in inputs {
         let path = &input.path;
@@ -120,11 +123,14 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
             {
                 let mut object =
                     Object::parse(bytes).map_err(|e| format!("{}({name}): {e}", path.display()))?;
-                if optimized_memset && compiler_builtins {
+                if compiler_builtins && !optimized.is_empty() {
                     // Keep the normal provider search for application symbols.
-                    // Treat the portable weak definition as a reference to memset.
+                    // Treat a portable weak definition as a reference instead.
                     for sym in &mut object.symbols {
-                        if sym.bind == STB_WEAK && sym.shndx != SHN_UNDEF && sym.name == "memset" {
+                        if sym.bind == STB_WEAK
+                            && sym.shndx != SHN_UNDEF
+                            && optimized.contains(sym.name.as_str())
+                        {
                             sym.bind = STB_GLOBAL;
                             sym.shndx = SHN_UNDEF;
                         }

@@ -7,6 +7,8 @@ unsafe extern "C" {
     fn memcpy(dest: *mut u8, src: *const u8, count: usize) -> *mut u8;
     fn memmove(dest: *mut u8, src: *const u8, count: usize) -> *mut u8;
     fn memset(dest: *mut u8, value: c_int, count: usize) -> *mut u8;
+    fn memcmp(left: *const u8, right: *const u8, count: usize) -> c_int;
+    fn bcmp(left: *const u8, right: *const u8, count: usize) -> c_int;
     fn __dcpu32_syscall(registers: *mut [u32; 6]);
     fn abort() -> !;
 }
@@ -14,6 +16,7 @@ unsafe extern "C" {
 const SIZE: usize = 80;
 const SENTINEL: u8 = 0xa5;
 type CopyBytes = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+type CompareBytes = unsafe extern "C" fn(*const u8, *const u8, usize) -> c_int;
 
 #[repr(align(16))]
 struct Aligned([u8; SIZE]);
@@ -84,11 +87,49 @@ fn check_set() {
     }
 }
 
+fn check_compare() {
+    let compare = black_box::<CompareBytes>(memcmp);
+    let equal = black_box::<CompareBytes>(bcmp);
+    assert!(unsafe { compare(1 as *const u8, usize::MAX as *const u8, 0) } == 0);
+    assert!(unsafe { equal(1 as *const u8, usize::MAX as *const u8, 0) } == 0);
+    let source = Aligned([0x80; SIZE]);
+    for src in 4..8 {
+        let left = unsafe { source.0.as_ptr().add(src) };
+        for dst in 4..8 {
+            for count in 0..=65 {
+                let mut other = Aligned([SENTINEL; SIZE]);
+                other.0[dst..dst + count].fill(0x80);
+                let right = unsafe { other.0.as_ptr().add(dst) };
+                assert!(unsafe { compare(left, right, count) } == 0);
+                assert!(unsafe { equal(left, right, count) } == 0);
+            }
+            for count in [1, 4, 15, 16, 19, 32, 63, 65] {
+                for position in [0, 1, 2, 3, 4, count / 2, count - 1] {
+                    if position >= count {
+                        continue;
+                    }
+                    let mut other = Aligned([0x80; SIZE]);
+                    other.0[dst + position] = 0xff;
+                    if position + 1 < count {
+                        // A later difference would give the opposite ordering.
+                        other.0[dst + position + 1] = 0;
+                    }
+                    let right = unsafe { other.0.as_ptr().add(dst) };
+                    assert!(unsafe { compare(left, right, count) } < 0);
+                    assert!(unsafe { compare(right, left, count) } > 0);
+                    assert!(unsafe { equal(left, right, count) } != 0);
+                }
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     check_copy();
     check_move();
     check_set();
+    check_compare();
     unsafe {
         __dcpu32_syscall(&mut [1, 0, u32::from(b'M'), 0, 0, 0]);
         __dcpu32_syscall(&mut [0; 6]);

@@ -21,12 +21,60 @@ __dcpu32_syscall:
 .size __dcpu32_syscall, .-__dcpu32_syscall
 
 ; Freestanding memory operations accept unaligned guest addresses.
+.section .text.memcmp,"ax",@progbits
 .globl memcmp
 .globl bcmp
 .type memcmp,@function
 .type bcmp,@function
 memcmp:
 bcmp:
+    BEQ C, ZERO, .Lequal
+    ADDI Z, ZERO, 16
+    BLTU C, Z, .Lcompare
+    XOR X, A, B
+    ANDI X, X, 3
+    BNE X, ZERO, .Lcompare
+.Lcompare_align:
+    ANDI X, A, 3
+    BEQ X, ZERO, .Lcompare_block_check
+    LDBU X, [A]
+    LDBU Y, [B]
+    BNE X, Y, .Ldifferent
+    ADDI A, A, 1
+    ADDI B, B, 1
+    ADDI C, C, -1
+    JMP .Lcompare_align
+.Lcompare_block_check:
+    BLTU C, Z, .Lcompare_word_check
+.Lcompare_block:
+    LDW X, [A]
+    LDW Y, [B]
+    BNE X, Y, .Ldifferent_word
+    LDW X, [A+4]
+    LDW Y, [B+4]
+    BNE X, Y, .Ldifferent_word
+    LDW X, [A+8]
+    LDW Y, [B+8]
+    BNE X, Y, .Ldifferent_word
+    LDW X, [A+12]
+    LDW Y, [B+12]
+    BNE X, Y, .Ldifferent_word
+    ADDI A, A, 16
+    ADDI B, B, 16
+    ADDI C, C, -16
+    BGEU C, Z, .Lcompare_block
+.Lcompare_word_check:
+    ADDI Z, ZERO, 4
+    BLTU C, Z, .Lcompare_tail
+.Lcompare_word:
+    LDW X, [A]
+    LDW Y, [B]
+    BNE X, Y, .Ldifferent_word
+    ADDI A, A, 4
+    ADDI B, B, 4
+    ADDI C, C, -4
+    BGEU C, Z, .Lcompare_word
+.Lcompare_tail:
     BEQ C, ZERO, .Lequal
 .Lcompare:
     LDBU X, [A]
@@ -42,7 +90,23 @@ bcmp:
 .Ldifferent:
     SUB A, X, Y
     RET
+.Ldifferent_word:
+    ; Little-endian words are ordered by the first differing low byte.
+    ADDI Z, ZERO, 8
+.Lcompare_word_byte:
+    ANDI A, X, 255
+    ANDI B, Y, 255
+    BNE A, B, .Lword_order
+    SHR X, X, Z
+    SHR Y, Y, Z
+    JMP .Lcompare_word_byte
+.Lword_order:
+    SUB A, A, B
+    RET
+.size memcmp, .-memcmp
+.size bcmp, .-bcmp
 
+.text
 .globl memmove
 .globl memcpy
 .type memmove,@function

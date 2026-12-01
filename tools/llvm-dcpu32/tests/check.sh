@@ -60,6 +60,21 @@ retired=$(sed -n 's/^Halted steps=[0-9]* retired=\([0-9]*\) .*cause=0x1 .*/\1/p'
 test -n "$retired"
 test "$retired" -lt 40000
 echo "memset (64 KiB): $retired retired instructions"
+printf C > "$tmp/expected-compare"
+for symbol in memcmp bcmp; do
+    sed "s/CALL memcmp/CALL $symbol/" "$here/memcmp.s" > "$tmp/compare.s"
+    LD_PRELOAD="$plugin" "$(dirname -- "$llc")/llvm-mc" -arch=dcpu32 -triple=dcpu32-unknown-none-elf \
+        -filetype=obj "$tmp/compare.s" -o "$tmp/compare.o"
+    DCPU32_RUNTIME="$tmp/runtime.o" "$tools/dcpu32-ld" --gc-sections -o "$tmp/compare.elf" \
+        "$tmp/compare.o" "$target_lib"/libcompiler_builtins-*.rlib
+    "$tools/dcpu32" run "$tmp/handler.bin" 750000 --user "$tmp/compare.elf" \
+        >"$tmp/stdout" 2>"$tmp/status"
+    cmp "$tmp/expected-compare" "$tmp/stdout"
+    retired=$(sed -n 's/^Halted steps=[0-9]* retired=\([0-9]*\) .*cause=0x1 .*/\1/p' "$tmp/status")
+    test -n "$retired"
+    test "$retired" -lt 100000
+    echo "$symbol (64 KiB): $retired retired instructions"
+done
 cat > "$tmp/override.s" <<'ASM'
 .text
 .globl memset
