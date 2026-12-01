@@ -861,7 +861,8 @@ pub fn getcwd(output: &mut [u8]) -> Result<&[u8], u32> {
     Ok(&output[..len - 1])
 }
 
-/// Return the complete boot mount list as NUL-terminated absolute paths.
+/// Return the boot mount list as NUL-terminated absolute paths.
+/// If the archive service has exited, return the mount points known to POSIX.
 /// A short buffer returns `ERANGE` before any bytes are copied.
 #[cfg(target_arch = "dcpu32")]
 pub fn mount_points(output: &mut [u8]) -> Result<&[u8], u32> {

@@ -513,7 +513,10 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         output[..names.len()].copy_from_slice(names);
         let mut end = names.len();
         if let Some(port) = self.remote.as_deref_mut() {
-            let (len, proc) = port.boot_mount(&mut output[end..end + dcpu32_os_abi::BOOT_MOUNT_PATH_BYTES])?;
+            let (len, proc) = match port.boot_mount(&mut output[end..end + dcpu32_os_abi::BOOT_MOUNT_PATH_BYTES]) {
+                Err(crate::ESRCH) => return Ok(end),
+                result => result?,
+            };
             if !(1..dcpu32_os_abi::BOOT_MOUNT_PATH_BYTES).contains(&len) {
                 return Err(crate::EIO);
             }

@@ -6,7 +6,9 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, direct, ninep, utility, echo = sys.argv[1:]
+emulator, direct, ninep, utility, echo, recovery, device = sys.argv[1:]
+portable = b"Filesystem 512-blocks Used Available Capacity Mounted on\n"
+device_row = b"/dev 0 0 0 0% /dev\n"
 with TemporaryDirectory() as directory:
     directory = Path(directory)
     volume = directory / "df.ustar"
@@ -40,7 +42,6 @@ with TemporaryDirectory() as directory:
     )
     events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
     blocks = (volume.stat().st_size + 1023) // 1024
-    portable = b"Filesystem 512-blocks Used Available Capacity Mounted on\n"
     for image, proc in ((direct, b""), (ninep, b"/proc 0 0 /proc\n")):
         expected = (
             b"$ df\nFilesystem Available(512-blocks) Free-inodes Mounted on\n"
@@ -68,3 +69,14 @@ with TemporaryDirectory() as directory:
         assert result.stdout == expected, (result.stdout, expected, result.stderr)
 
 print("df reports mount lists, path operands, live allocation and diagnostics in both profiles")
+
+for image, diagnostics in (
+    (recovery, b"df: /: cannot read filesystem statistics\n"
+               b"df: /tmp: cannot read filesystem statistics\n"),
+    (device, b""),
+):
+    result = run([emulator, "run", image, "20000000", "--ram-mib", "16"], capture_output=True)
+    assert result.returncode == 0 and b"Halted " in result.stderr, result
+    assert result.stdout == portable + diagnostics + device_row + b"console: stopped\n", result
+
+print("df reports the local device filesystem after the archive service exits")

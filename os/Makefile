@@ -190,7 +190,9 @@ check: run $(OUT)/programs.bin shell-check
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/fifo-probe" "$(BINS)/posix-server-9p" "$(OUT)/fifo-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/fifo.py "$(EMU)" "$(OUT)/fifo.bin" "$(OUT)/fifo-9p.bin"
 	python3 tests/ls.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/ls"
-	python3 tests/df.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/df" "$(BINS)/echo"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/df" "$(BINS)/posix-server-9p" "$(OUT)/df-recovery.bin" --archive "$(BINS)/init" --arg -P
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/df" "$(BINS)/posix-server-9p" "$(OUT)/df-device.bin" --archive "$(BINS)/init" --arg -P --arg /dev/null
+	python3 tests/df.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/df" "$(BINS)/echo" "$(OUT)/df-recovery.bin" "$(OUT)/df-device.bin"
 	python3 tests/tee.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/head.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/find.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/find"
