@@ -2,9 +2,10 @@
 use crate::io::{diagnostic, read_confirmation, write_all};
 use dcpu32_user::{
     close, dirent::DirEntry, fchmod, fchmodat, fchown, fchownat, fstat, fstatat, ftruncate, futimens,
-    mkfifoat, mkdirat, openat, read, read_dir, readlinkat, symlinkat, unlinkat, utimensat,
-    AT_SYMLINK_NOFOLLOW, EACCES, EFBIG, ENOENT, ENOTDIR, ENOSPC, EPERM,
+    lseek, mkfifoat, mkdirat, openat, read, read_dir, readlinkat, symlinkat, unlinkat, utimensat,
+    AT_SYMLINK_NOFOLLOW, EACCES, EFBIG, EINVAL, ENOENT, ENOSPC, ENOSYS, ENOTDIR, EOPNOTSUPP, ENXIO, EPERM, ESPIPE,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_SEARCH, O_WRONLY,
+    SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET,
     stat::{Stat, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_ISGID, S_ISUID},
 };
 
@@ -204,19 +205,72 @@ impl Copier {
                     return Err(Error::Changed);
                 }
                 ftruncate(to, 0)?;
-                loop {
-                    let count = read(from, &mut self.buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    write_all(to, &self.buffer[..count])?;
-                }
+                self.copy_contents(from, to, source.st_size)?;
                 if self.options.preserve {
                     self.metadata(pair.target, preserve(to, src, self.moving))?;
                 }
                 Ok(())
             })
         })
+    }
+
+    fn copy_contents(&mut self, from: i32, to: i32, size: i64) -> Result<(), u32> {
+        // Some virtual regular files advertise zero bytes but return a stream.
+        if size <= 0 {
+            return self.copy_data(from, to, i64::MAX).map(|_| ());
+        }
+
+        let mut position = 0;
+        while position < size {
+            let hole = match lseek(from, position, SEEK_HOLE) {
+                Ok(hole) if (position..size).contains(&hole) => hole,
+                Ok(_) => break,
+                Err(EINVAL | ENOSYS | EOPNOTSUPP | ENXIO | ESPIPE) => {
+                    return self.copy_data(from, to, i64::MAX).map(|_| ());
+                }
+                Err(error) => return Err(error),
+            };
+            if hole != position {
+                lseek(from, position, SEEK_SET)?;
+                if !self.copy_data(from, to, hole - position)? {
+                    return Ok(());
+                }
+            }
+
+            position = match lseek(from, hole, SEEK_DATA) {
+                Ok(data) => data,
+                Err(ENXIO) => {
+                    // A seek alone cannot publish the length of a trailing hole.
+                    let end = lseek(from, 0, SEEK_END)?;
+                    return if end > hole { ftruncate(to, end) } else { Ok(()) };
+                }
+                Err(EINVAL | ENOSYS | EOPNOTSUPP | ESPIPE) => {
+                    return self.copy_data(from, to, i64::MAX).map(|_| ());
+                }
+                Err(error) => return Err(error),
+            };
+            if position == hole {
+                break;
+            }
+            lseek(to, position, SEEK_SET)?;
+        }
+
+        lseek(from, position, SEEK_SET)?;
+        self.copy_data(from, to, i64::MAX).map(|_| ())
+    }
+
+    /// Return whether the requested extent was copied before encountering EOF.
+    fn copy_data(&mut self, from: i32, to: i32, mut length: i64) -> Result<bool, u32> {
+        while length > 0 {
+            let limit = length.min(self.buffer.len() as i64) as usize;
+            let count = read(from, &mut self.buffer[..limit])?;
+            if count == 0 {
+                return Ok(false);
+            }
+            write_all(to, &self.buffer[..count])?;
+            length -= count as i64;
+        }
+        Ok(true)
     }
 
     fn open_target(&self, pair: Pair<'_>, dst: Option<Stat>, mode: u32, dangling: bool)

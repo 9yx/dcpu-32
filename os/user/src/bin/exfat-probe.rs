@@ -56,6 +56,11 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
                 write(1, b"exFAT seek regions ok\n").unwrap();
                 exit(0);
             }
+            Some(b"--copy-source" | b"--copy-check") => {
+                check_sparse_copy(args.get(1) == Some(b"--copy-source".as_slice()));
+                write(1, b"exFAT sparse copy ok\n").unwrap();
+                exit(0);
+            }
             Some(b"--map-verify") => {
                 let reader = open(mapped_durable_path(), O_RDONLY).unwrap();
                 check_mapped_contents(reader, MappedSync::from_arg(args.get(2)).data_only());
@@ -641,6 +646,52 @@ fn check_seek_regions() {
     close(alias).unwrap();
     close(file).unwrap();
     unlinkat(dir, name, 0).unwrap();
+    close(dir).unwrap();
+}
+
+fn check_sparse_copy(create: bool) {
+    use dcpu32_user::{fstatat, ENXIO, SEEK_DATA, SEEK_HOLE};
+    const LENGTH: i64 = 32_768;
+    const PREFIX: &[u8] = b"bytes";
+    let at = Timespec::new(1_600_000_000, 0);
+    let placed = stat(b"/storage/data/hello").is_ok();
+    let root: &[u8] = if placed { b"/storage/data" } else { b"/" };
+    let dir = open(root, O_RDONLY | O_DIRECTORY).unwrap();
+    if create {
+        for (name, data) in [(b"sparse".as_slice(), PREFIX), (b"all-hole", b"")] {
+            let file = openat(dir, name, O_CREAT | O_EXCL | O_RDWR, 0o640).unwrap();
+            assert_eq!(write(file, data), Ok(data.len()));
+            ftruncate(file, LENGTH).unwrap();
+            futimens(file, Some([at; 2])).unwrap();
+            assert_eq!(lseek(file, 0, SEEK_HOLE), Ok(data.len() as i64));
+            close(file).unwrap();
+        }
+    } else {
+        for (name, data) in [(b"sparse-copy".as_slice(), PREFIX), (b"all-hole-copy", b"")] {
+            let file = openat(dir, name, O_RDONLY, 0).unwrap();
+            let info = fstat(file).unwrap();
+            assert_eq!(info.st_size, LENGTH);
+            let mut prefix = [0; 5];
+            assert_eq!(pread(file, &mut prefix[..data.len()], 0), Ok(data.len()));
+            assert_eq!(&prefix[..data.len()], data);
+            let mut end = [0xff; 8];
+            assert_eq!(pread(file, &mut end, LENGTH - 8), Ok(8));
+            assert_eq!(end, [0; 8]);
+            assert_eq!(lseek(file, 0, SEEK_HOLE), Ok(data.len() as i64));
+            assert_eq!(lseek(file, data.len() as i64, SEEK_DATA), Err(ENXIO));
+            close(file).unwrap();
+        }
+        let preserved = fstatat(dir, b"sparse-copy", 0).unwrap();
+        assert_eq!(preserved.st_mtim, at);
+        assert_eq!(preserved.st_mode & 0o777, 0o640);
+        if !placed {
+            let file = open(b"/tmp/proc-copy", O_RDONLY).unwrap();
+            let mut name = [0; 5];
+            assert_eq!(read(file, &mut name), Ok(5));
+            assert_eq!(&name, b"Name:");
+            close(file).unwrap();
+        }
+    }
     close(dir).unwrap();
 }
 

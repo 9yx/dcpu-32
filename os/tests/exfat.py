@@ -553,6 +553,10 @@ def stop_during_update(emulator, image, disk):
 
 
 emulator, image, cat, probe, *mounted = sys.argv[1:]
+copy_binary = None
+if len(mounted) >= 2 and mounted[-2] == "--cp":
+    copy_binary = mounted[-1]
+    del mounted[-2:]
 with TemporaryDirectory() as directory:
     directory = Path(directory)
     disk = directory / "root.img"
@@ -663,6 +667,29 @@ with TemporaryDirectory() as directory:
             result = boot(command + b"\nexit $?\n", mode, profile)
             assert result.stdout == (b"$ " + command + b"\nexFAT FIFO ok\n"
                                      b"$ exit $?\nconsole: stopped\n"), result
+            run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
+    if copy_binary is not None:
+        for prefix, profile in mapping_profiles:
+            disk = directory / "sparse-copy.img"
+            probe_cmd = prefix + b"/bin/exfat-probe"
+            cp = prefix + b"/bin/cp"
+            commands = [
+                (probe_cmd + b" --copy-source", b"exFAT sparse copy ok\n"),
+                (prefix + b"/bin/cat " + prefix + b"/hello >" + prefix + b"/sparse-copy", b""),
+                (cp + b" -p " + prefix + b"/sparse " + prefix + b"/sparse-copy", b""),
+                (cp + b" " + prefix + b"/all-hole " + prefix + b"/all-hole-copy", b""),
+            ]
+            if not prefix:
+                commands.append((cp + b" /proc/1/status /tmp/proc-copy", b""))
+            commands.append((probe_cmd + b" --copy-check", b"exFAT sparse copy ok\n"))
+            script = b"".join(command + b"\n" for command, _ in commands)
+            fixture(disk, programs + [
+                ("cp", Path(copy_binary).read_bytes()), ("copy-checks", script),
+            ], text)
+            command = b". " + prefix + b"/bin/copy-checks"
+            expected = b"$ " + command + b"\n" + b"".join(output for _, output in commands)
+            result = boot(command + b"\nexit $?\n", "--disk", profile)
+            assert result.stdout == expected + b"$ exit $?\nconsole: stopped\n", result
             run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
     disk = regular_disk
 
