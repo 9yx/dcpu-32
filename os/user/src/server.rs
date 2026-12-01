@@ -852,6 +852,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let length = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 self.ftruncate(fd, length).map(|()| 0)
             }
+            FALLOCATE if header == FALLOCATE && hi == 16 => {
+                self.fallocate(caller, fd).map(|()| 0)
+            }
             LSEEK => {
                 let offset = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 return match self.seek(fd, offset, count as u32) {
@@ -1338,6 +1341,27 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let length = u64::try_from(length).map_err(|_| EINVAL)?;
         self.fs.resize(file.node, length, &mut self.size_limit)
+    }
+
+    fn fallocate(&mut self, caller: u32, fd: u32) -> Result<(), u32> {
+        let index = match self.descriptors.get(fd)? {
+            OpenFile::Filesystem(index) => index,
+            OpenFile::Pipe(..) => return Err(crate::ESPIPE),
+            _ => return Err(crate::ENODEV),
+        };
+        let file = *self.files.file_ref(index);
+        if file.fifo.is_some() {
+            return Err(crate::ESPIPE);
+        }
+        if !file.can_write() {
+            return Err(EBADF);
+        }
+        let mut bytes = [0; 16];
+        (self.copy_input)(caller, &mut bytes)?;
+        let offset = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let length = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        let range = crate::resource::allocation_range(offset, length)?;
+        self.fs.allocate(file.node, range, &mut self.size_limit)
     }
 
     fn fchdir(&mut self, fd: u32) -> Result<(), u32> {

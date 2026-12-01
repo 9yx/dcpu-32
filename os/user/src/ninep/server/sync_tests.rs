@@ -16,6 +16,7 @@ enum Effect {
     SharedExtent { acquire: bool, writable: bool },
     ReleaseExtent,
     WriteExtent(core::ops::Range<u32>),
+    Allocate(core::ops::Range<u64>),
     Write(u64, usize),
     Append(usize),
     Sync(bool),
@@ -78,6 +79,12 @@ impl Tree for TestTree {
         Ok(())
     }
 
+    fn allocate(&mut self, node: Node, range: core::ops::Range<u64>) -> Result<(), u32> {
+        assert!(matches!(node, Node::File));
+        self.effects.push(Effect::Allocate(range));
+        Ok(())
+    }
+
     fn read_link(&mut self, _: Node, _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
     fn read(&mut self, _: Node, _: u64, _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
 
@@ -112,6 +119,35 @@ impl Tree for TestTree {
         self.effects.push(Effect::Sync(data_only));
         if data_only { Ok(()) } else { Err(EIO) }
     }
+}
+
+#[test]
+fn allocation_requires_a_writable_regular_fid_and_valid_range() {
+    let mut session = Session::new(TestTree { effects: std::vec::Vec::new() }, 256);
+    let mut frame = [0; 256];
+    let mut response = [0; 256];
+    let mut client = Client::new(&mut frame, |buffer, input_len| {
+        let len = session.handle(&buffer[..input_len], &mut response).unwrap();
+        buffer[..len].copy_from_slice(&response[..len]);
+        Ok(len)
+    });
+    client.negotiate().unwrap();
+    let (root, _) = client.attach(0, b"root", b"").unwrap();
+    let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };
+    let reader = client.open(fid, O_RDONLY).unwrap();
+    assert_eq!(client.reserve_space(reader, 4096..8192), Err(EBADF));
+    let Walk::Complete { fid, .. } = client.walk(root, &[b"device"]).unwrap() else { panic!("walk") };
+    let device = client.open(fid, O_WRONLY).unwrap();
+    assert_eq!(client.reserve_space(device, 4096..8192), Err(crate::ENODEV));
+
+    let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };
+    let writer = client.open(fid, O_WRONLY | O_APPEND).unwrap();
+    assert_eq!(client.reserve_space(writer, 4..4), Err(EINVAL));
+    let limit = i64::MAX as u64;
+    assert_eq!(client.reserve_space(writer, limit..limit + 1), Err(crate::EFBIG));
+    let start = 1 << 35;
+    assert_eq!(client.reserve_space(writer, start..start + 7), Ok(()));
+    assert_eq!(session.export_mut().effects.as_slice(), [Effect::Allocate(start..start + 7)]);
 }
 
 #[test]

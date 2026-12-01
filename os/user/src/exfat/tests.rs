@@ -383,6 +383,46 @@ fn shared_exfat_writeback_skips_untouched_pages_and_clips_to_eof() {
 }
 
 #[test]
+fn reserved_exfat_clusters_remain_writable_after_the_volume_fills() {
+    use crate::ninep::{Create, ExfatExport, ExfatNodes, Tree};
+
+    let (disk, _) = sample();
+    let sectors = Rc::new(RefCell::new(disk));
+    let device = || WritableDisk { sectors: sectors.clone(), flushes_left: Cell::new(64) };
+    let capacity = device().capacity();
+    let mut upcase = Box::new([0; 65536]);
+    let mut nodes = Box::new(ExfatNodes::new());
+    let fs = Filesystem::mount(device(), 0, capacity, &mut upcase).unwrap();
+    let mut export = ExfatExport::new(fs, &mut nodes);
+    let root = export.attach(b"root", 0, b"").unwrap();
+    let name = "é".as_bytes();
+    let target = export.walk(root, name).unwrap();
+    let filler = export.create(root, Create {
+        name: b"filler", mode: 0o600, gid: 0, flags: Some(crate::O_RDWR | crate::O_EXCL),
+    }).unwrap();
+    let end = 1537;
+    export.allocate(target, 1024..end).unwrap();
+    assert_eq!(export.stat(target).st_size, end as i64);
+    let free = export.stat_fs(root).unwrap();
+    export.allocate(filler, 0..free.blocks_free * u64::from(free.block_size)).unwrap();
+    assert_eq!(export.stat_fs(root).unwrap().blocks_free, 0);
+
+    assert_eq!(export.allocate(target, end..end + u64::from(free.block_size)), Err(crate::ENOSPC));
+    assert_eq!(export.stat(target).st_size, end as i64);
+    assert_eq!(export.write(target, end - 1, b"Z"), Ok(1));
+    drop(export);
+
+    let mut fs = Filesystem::mount(device(), 0, capacity, &mut upcase).unwrap();
+    let file = fs.lookup(fs.root(), "é").unwrap();
+    let mut data = [0; 1537];
+    assert_eq!(fs.read(file, 0, &mut data), Ok(data.len()));
+    assert!(data[..512].iter().all(|&byte| byte == 0x55));
+    assert_eq!(data[512], 0x77);
+    assert!(data[513..1536].iter().all(|&byte| byte == 0));
+    assert_eq!(data[1536], b'Z');
+}
+
+#[test]
 fn grows_a_fragmented_file_zeroes_the_gap_and_reclaims_a_truncated_tail() {
     let (disk, _) = sample();
     let sectors = Rc::new(RefCell::new(disk));

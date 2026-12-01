@@ -33,6 +33,15 @@ pub(crate) struct FileSizeLimit {
     pub(crate) exceeded: bool,
 }
 
+pub(crate) fn allocation_range(offset: u64, length: u64) -> Result<core::ops::Range<u64>, u32> {
+    let max = i64::MAX as u64;
+    if offset > max || length == 0 || length > max {
+        return Err(crate::EINVAL);
+    }
+    let end = offset.checked_add(length).filter(|&end| end <= max).ok_or(crate::EFBIG)?;
+    Ok(offset..end)
+}
+
 impl FileSizeLimit {
     pub(crate) fn new(soft: u32) -> Self {
         Self { soft, exceeded: false }

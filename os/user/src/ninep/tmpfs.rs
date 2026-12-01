@@ -145,6 +145,10 @@ impl Tree for TmpExport<'_> {
         Ok(())
     }
 
+    fn allocate(&mut self, ExportNode(node): ExportNode, range: core::ops::Range<u64>) -> Result<(), u32> {
+        self.fs.allocate(node, range.end)
+    }
+
     fn stat(&self, ExportNode(node): ExportNode) -> Stat {
         self.fs.stat(node)
     }

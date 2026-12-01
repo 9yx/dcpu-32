@@ -408,6 +408,12 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.client.setattr(anchor, SetAttributes { size: Some(length), ..SetAttributes::default() })
     }
 
+    fn allocate(&mut self, node: TmpNode, range: core::ops::Range<u64>) -> Result<(), u32> {
+        let file = self.io(node)?;
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
+        self.client.reserve_space(file, range)
+    }
+
     fn sync(&mut self, node: TmpNode, data_only: bool) -> Result<(), u32> {
         let file = self.io(node)?;
         self.client.sync(file, data_only)

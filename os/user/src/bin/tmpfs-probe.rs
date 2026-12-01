@@ -11,6 +11,8 @@ use dcpu32_user::{
     O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use dcpu32_user::{dirent::{DirEntry, DT_DIR}, stat::{S_IFDIR, S_IFREG}};
+#[path = "probes/file_allocation.rs"]
+mod file_allocation;
 
 dcpu32_user::entry!(run);
 
@@ -938,6 +940,11 @@ fn run() -> i32 {
     let dir = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(fchdir(dir), Ok(()));
     assert_eq!(getcwd(&mut [0; 5]).unwrap(), b"/tmp");
+    file_allocation::create(b"reserve");
+    let reserved = open(b"reserve", O_WRONLY).unwrap();
+    assert_eq!(dcpu32_user::posix_fallocate(reserved, 65536, 1), Err(EFBIG));
+    close(reserved).unwrap();
+    unlink(b"reserve").unwrap();
     check_file_times(dir);
     check_automatic_file_times(dir);
     check_at(dir);

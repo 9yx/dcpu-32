@@ -675,6 +675,14 @@ impl ArchivePort for ArchiveMount<'_> {
         self.client.setattr(file.fid, super::SetAttributes { size: Some(length), ..Default::default() })
     }
 
+    fn allocate(&mut self, handle: RemoteHandle, range: core::ops::Range<u64>) -> Result<(), u32> {
+        if !self.mutable_root {
+            return Err(EROFS);
+        }
+        let file = self.file(handle)?.file;
+        self.client.reserve_space(file, range)
+    }
+
     fn sync(&mut self, handle: RemoteHandle, data_only: bool) -> Result<(), u32> {
         let file = self.file(handle)?.file;
         self.client.sync(file, data_only)

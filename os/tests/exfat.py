@@ -601,6 +601,14 @@ with TemporaryDirectory() as directory:
     if mounted:
         mapping_profiles.append((b"/storage/data", mounted[0]))
     for prefix, profile in mapping_profiles:
+        disk = directory / "reservation.img"
+        disk.write_bytes(regular_disk.read_bytes())
+        for option, mode in [(b" --allocate", "--disk"), (b" --allocate-verify", "--disk-ro")]:
+            command = prefix + b"/bin/exfat-probe" + option
+            result = boot(command + b"\nexit $?\n", mode, profile)
+            assert result.stdout == (b"$ " + command + b"\nexFAT reservation ok\n"
+                                     b"$ exit $?\nconsole: stopped\n"), result
+        run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
         disk = directory / "shared-mapping.img"
         disk.write_bytes(regular_disk.read_bytes())
         command = prefix + b"/bin/exfat-probe --map"

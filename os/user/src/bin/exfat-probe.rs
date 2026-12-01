@@ -5,6 +5,8 @@ use dcpu32_user::dirent::DirEntry;
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::stat::{Timespec, S_IFLNK, S_IFMT};
 use dcpu32_user::statvfs::{ST_NOSUID, ST_RDONLY};
+#[path = "probes/file_allocation.rs"]
+mod file_allocation;
 #[path = "probes/file_size.rs"]
 mod file_size;
 use dcpu32_user::{
@@ -37,6 +39,20 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
                 let reader = open(mapped_durable_path(), O_RDONLY).unwrap();
                 check_mapped_contents(reader, args.get(2) == Some(b"fdatasync".as_slice()));
                 write(1, b"exFAT mapped contents survived reboot\n").unwrap();
+                exit(0);
+            }
+            Some(b"--allocate" | b"--allocate-verify") => {
+                let path = if stat(b"/storage/data/hello").is_ok() {
+                    b"/storage/data/reserved".as_slice()
+                } else {
+                    b"/reserved".as_slice()
+                };
+                if args.get(1) == Some(b"--allocate".as_slice()) {
+                    file_allocation::create(path);
+                } else {
+                    file_allocation::verify(path);
+                }
+                write(1, b"exFAT reservation ok\n").unwrap();
                 exit(0);
             }
             _ => (),
@@ -431,6 +447,7 @@ fn check_texfat_metadata(uid: u32) -> i32 {
     let old_time = Timespec::new(1_600_000_000, 0);
     let file = open(path, if uid == 0 { O_RDWR } else { O_RDONLY }).unwrap();
     if uid == 0 {
+        assert_eq!(dcpu32_user::posix_fallocate(file, 0, 1), Err(dcpu32_user::EOPNOTSUPP));
         chown(stable, 1001, 112).unwrap();
         chmod(stable, 0o640).unwrap();
         utimensat(AT_FDCWD, stable, Some([old_time; 2]), 0).unwrap();

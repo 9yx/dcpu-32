@@ -1165,6 +1165,11 @@ pub extern "C" fn ftruncate(fd: c_int, length: i64) -> c_int {
     crate::ftruncate(fd, length).map_or_else(|errno| failure(errno as c_int) as c_int, |()| 0)
 }
 
+#[no_mangle]
+pub extern "C" fn posix_fallocate(fd: c_int, offset: i64, length: i64) -> c_int {
+    crate::posix_fallocate(fd, offset, length).map_or_else(|errno| errno as c_int, |()| 0)
+}
+
 /// # Safety
 /// The path must point to a readable, NUL-terminated string.
 #[no_mangle]

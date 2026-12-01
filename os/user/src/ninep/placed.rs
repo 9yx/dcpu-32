@@ -174,6 +174,10 @@ where
         self.tree.write_extent(node.disk(ENOTSUP)?, range)
     }
 
+    fn allocate(&mut self, node: Self::Node, range: core::ops::Range<u64>) -> Result<(), u32> {
+        self.tree.allocate(node.disk(crate::EOPNOTSUPP)?, range)
+    }
+
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {
         self.tree.read_link(node.disk(EINVAL)?, output)
     }

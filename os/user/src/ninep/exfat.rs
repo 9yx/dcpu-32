@@ -767,6 +767,20 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         self.filesystem.flush()
     }
 
+    fn allocate(&mut self, node: ExfatNode, range: core::ops::Range<u64>) -> Result<(), u32> {
+        // TexFAT may need fresh clusters to replace already allocated data.
+        if self.filesystem.geometry().fat_count != 1 {
+            return Err(crate::EOPNOTSUPP);
+        }
+        if self.filesystem.read_only() {
+            return Err(EROFS);
+        }
+        if range.end > self.node(node).entry.stream.data_length {
+            self.resize(node, range.end)?;
+        }
+        Ok(())
+    }
+
     fn unlink(&mut self, parent: ExfatNode, name: &[u8], directory: bool) -> Result<(), u32> {
         let path = core::str::from_utf8(name).map_err(|_| EINVAL)?;
         let containing = self.node(parent);

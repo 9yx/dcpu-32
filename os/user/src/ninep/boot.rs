@@ -105,6 +105,10 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         visit!(self, node, write_extent, range)
     }
 
+    fn allocate(&mut self, node: Self::Node, range: core::ops::Range<u64>) -> Result<(), u32> {
+        visit!(self, node, allocate, range)
+    }
+
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {
         visit!(self, node, read_link, output)
     }

@@ -2,7 +2,7 @@ use dcpu32_os_abi::IO_BUFFER_MAX;
 use dcpu32_user::resource::{getrlimit, setrlimit, Rlimit, RLIMIT_FSIZE};
 use dcpu32_user::signal::{sigpending, sigprocmask, signal_bit, sigwait, SIGXFSZ, SIG_BLOCK, SIG_SETMASK};
 use dcpu32_user::{
-    close, exit, fork, fstat, ftruncate, lseek, open_mode, pread, pwrite, truncate, unlink,
+    close, exit, fork, fstat, ftruncate, lseek, open_mode, posix_fallocate, pread, pwrite, truncate, unlink,
     waitpid, write, writev, EFBIG, O_APPEND, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR, SEEK_SET,
 };
 
@@ -29,6 +29,12 @@ pub fn check(path: &[u8]) {
     assert_eq!(sigwait(bit), Ok(SIGXFSZ));
     assert_eq!(ftruncate(file, 5), Err(EFBIG));
     assert_eq!(sigwait(bit), Ok(SIGXFSZ));
+    assert_eq!(posix_fallocate(file, 1, 4), Err(EFBIG));
+    assert_eq!(sigwait(bit), Ok(SIGXFSZ));
+    setrlimit(RLIMIT_FSIZE, Rlimit { rlim_cur: 2, ..limit }).unwrap();
+    assert_eq!(posix_fallocate(file, 1, 3), Ok(()));
+    assert_eq!(sigpending().unwrap() & bit, 0);
+    setrlimit(RLIMIT_FSIZE, limit).unwrap();
     assert_eq!(truncate(path, 5), Err(EFBIG));
     assert_eq!(sigwait(bit), Ok(SIGXFSZ));
     assert_eq!(fstat(file).unwrap().st_size, 4);

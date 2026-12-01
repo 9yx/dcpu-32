@@ -205,6 +205,9 @@ pub trait ArchivePort {
     fn resize(&mut self, _handle: RemoteHandle, _length: u64) -> Result<(), u32> {
         Err(EROFS)
     }
+    fn allocate(&mut self, _handle: RemoteHandle, _range: core::ops::Range<u64>) -> Result<(), u32> {
+        Err(crate::EOPNOTSUPP)
+    }
     fn sync(&mut self, _handle: RemoteHandle, _data_only: bool) -> Result<(), u32> {
         Err(crate::ENOTSUP)
     }
@@ -273,6 +276,7 @@ pub trait TemporaryPort {
     fn set_times(&mut self, node: TmpNode, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32>;
     fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) -> Result<(), u32>;
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32>;
+    fn allocate(&mut self, node: TmpNode, range: core::ops::Range<u64>) -> Result<(), u32>;
     fn sync(&mut self, node: TmpNode, data_only: bool) -> Result<(), u32>;
     fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
     fn write(&mut self, node: TmpNode, offset: u64, input: &[u8], append: bool) -> Result<(usize, u64), u32>;
@@ -358,6 +362,10 @@ impl TemporaryPort for TmpFs<'_> {
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32> {
         let now = self.now()?;
         TmpFs::resize(self, node, length, now)
+    }
+
+    fn allocate(&mut self, node: TmpNode, range: core::ops::Range<u64>) -> Result<(), u32> {
+        TmpFs::allocate(self, node, range.end)
     }
 
     fn sync(&mut self, _node: TmpNode, _data_only: bool) -> Result<(), u32> { Ok(()) }
@@ -1122,6 +1130,27 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
             Node::Archive(_) | Node::Remote(..) => Err(EROFS),
             Node::Tmp(_) => Err(EINVAL),
+        }
+    }
+
+    pub(crate) fn allocate(
+        &mut self, node: Node, range: core::ops::Range<u64>, limit: &mut FileSizeLimit,
+    ) -> Result<(), u32> {
+        let stat = self.stat(node)?;
+        match stat.st_mode & S_IFMT {
+            crate::stat::S_IFIFO => return Err(crate::ESPIPE),
+            S_IFREG => (),
+            _ => return Err(crate::ENODEV),
+        }
+        if range.end > stat.st_size.max(0) as u64 {
+            limit.check_length(range.end)?;
+        }
+        match node {
+            Node::Tmp(node) => self.temp().allocate(node, range),
+            Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
+                self.mount(false)?.allocate(handle, range)
+            }
+            _ => Err(crate::EOPNOTSUPP),
         }
     }
 

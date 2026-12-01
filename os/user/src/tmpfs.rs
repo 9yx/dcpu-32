@@ -464,6 +464,17 @@ impl<'a> TmpFs<'a> {
         Ok(())
     }
 
+    pub(crate) fn allocate(&mut self, node: TmpNode, end: u64) -> Result<(), u32> {
+        // Every regular inode already owns a fixed-size storage slot.
+        if end > FILE_BYTES as u64 {
+            return Err(EFBIG);
+        }
+        if end > self.nodes[node.0].size as u64 {
+            self.resize(node, end, self.now()?)?;
+        }
+        Ok(())
+    }
+
     fn mark_accessed(&mut self, node: TmpNode) -> Result<(), u32> {
         self.inode_mut(node).times[0] = self.now()?;
         Ok(())

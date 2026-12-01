@@ -46,6 +46,9 @@ pub trait Tree {
     fn write_extent(&mut self, _node: Self::Node, _range: core::ops::Range<u32>) -> Result<(), u32> {
         Err(ENOSYS)
     }
+    fn allocate(&mut self, _node: Self::Node, _range: core::ops::Range<u64>) -> Result<(), u32> {
+        Err(crate::EOPNOTSUPP)
+    }
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32>;
     fn open(&mut self, node: Self::Node, flags: u32) -> Result<(), u32>;
     /// Return the node used for I/O and close on this open fid. Its walked
@@ -574,6 +577,25 @@ impl<T: Tree> Session<T> {
                 let entry = self.entry(fid)?;
                 let (_, io_node) = entry.opened.ok_or(EBADF)?;
                 self.tree.sync(io_node, data_only != 0)?;
+                0
+            }
+            wire::TALLOCATE => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                let offset = body.u64().ok_or(EINVAL)?;
+                let length = body.u64().ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let (flags, node) = self.entry(fid)?.opened.ok_or(EBADF)?;
+                if flags & wire::ACCESS_MODE == wire::OPEN_READ_ONLY {
+                    return Err(EBADF);
+                }
+                match self.tree.stat(node).st_mode & S_IFMT {
+                    crate::stat::S_IFREG => (),
+                    S_IFIFO => return Err(crate::ESPIPE),
+                    _ => return Err(crate::ENODEV),
+                }
+                self.tree.allocate(node, crate::resource::allocation_range(offset, length)?)?;
                 0
             }
             wire::TCLUNK => {

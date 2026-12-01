@@ -338,6 +338,16 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Self::empty(reply)
     }
 
+    pub(super) fn reserve_space(&mut self, file: Opened, range: core::ops::Range<u64>) -> Result<(), u32> {
+        let length = range.end.checked_sub(range.start).ok_or(crate::EINVAL)?;
+        let reply = self.request(wire::TALLOCATE, |out| {
+            out.u32(file.fid.0)?;
+            out.u64(range.start)?;
+            out.u64(length)
+        }).map_err(|error| if error == 38 { crate::EOPNOTSUPP } else { error })?;
+        Self::empty(reply)
+    }
+
     fn empty(reply: Reader<'_>) -> Result<(), u32> {
         if reply.done() { Ok(()) } else { Err(EPROTO) }
     }
