@@ -512,6 +512,32 @@ impl Screen {
     pub(super) fn restore_tab_stops(&mut self, stops: &TabStops) {
         self.tabs[..self.cols].copy_from_slice(&stops[..self.cols]);
     }
+
+    pub(super) fn restore_report_position(
+        &mut self,
+        row: usize,
+        col: Option<usize>,
+        page: Option<usize>,
+    ) {
+        let col = col.unwrap_or(self.col);
+        self.row = row;
+        if let Some(page) = page {
+            self.select_page(page, false);
+        }
+        self.col = col;
+        self.clamp_col();
+        self.follow_cursor();
+        self.wrap_pending = false;
+    }
+
+    pub(super) fn wrap_pending(&self) -> bool {
+        self.wrap_pending
+    }
+
+    pub(super) fn restore_wrap_pending(&mut self, pending: bool) {
+        self.wrap_pending = pending && self.autowrap && self.col == self.right_limit();
+    }
+
     pub fn save_cursor(&mut self) {
         self.saved = Some(Saved {
             row: self.row,

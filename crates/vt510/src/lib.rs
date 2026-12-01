@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 mod keys;
 mod parser;
+mod presentation;
 pub mod screen;
 mod status;
 pub use keys::Key;
@@ -16,8 +17,10 @@ enum Set {
     Ascii,
     British,
     Graphics,
+    DecSupplemental,
+    Preferred(bool),
     Latin1,
-    Supplemental(&'static str),
+    Supplemental(u8, &'static str),
 }
 
 // 0xA0..=0xFF in ISO-8859 order. U+FFFD marks unassigned slots.
@@ -27,6 +30,25 @@ const GREEK: &str = "\u{a0}‘’£€₯¦§¨©ͺ«¬\u{ad}�―°±²³΄΅�
 const HEBREW: &str = "\u{a0}�¢£¤¥¦§¨©×«¬\u{ad}®¯°±²³´µ¶·¸¹÷»¼½¾��������������������������������‗אבגדהוזחטיךכלםמןנסעףפץצקרשת��\u{200e}\u{200f}�";
 const LATIN5: &str = "\u{a0}¡¢£¤¥¦§¨©ª«¬\u{ad}®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏĞÑÒÓÔÕÖ×ØÙÚÛÜİŞßàáâãäåæçèéêëìíîïğñòóôõö÷øùúûüışÿ";
 const CYRILLIC: &str = "\u{a0}ЁЂЃЄЅІЇЈЉЊЋЌ\u{ad}ЎЏАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя№ёђѓєѕіїјљњћќ§ўџ";
+
+impl Set {
+    fn designate(wide: bool, code: &[u8]) -> Option<Self> {
+        Some(match (wide, code) {
+            (_, b"<") => Self::Preferred(wide),
+            (false, b"B") => Self::Ascii,
+            (false, b"A") => Self::British,
+            (false, b"0") => Self::Graphics,
+            (false, b"%5") => Self::DecSupplemental,
+            (true, b"A") => Self::Latin1,
+            (true, b"B") => Self::Supplemental(b'B', LATIN2),
+            (true, b"F") => Self::Supplemental(b'F', GREEK),
+            (true, b"H") => Self::Supplemental(b'H', HEBREW),
+            (true, b"L") => Self::Supplemental(b'L', CYRILLIC),
+            (true, b"M") => Self::Supplemental(b'M', LATIN5),
+            _ => return None,
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Charsets {
@@ -55,9 +77,21 @@ impl Charsets {
         let set = self.g[index];
         let c = b & 127;
         match (set, c) {
-            (Set::Latin1, _) => Some(char::from(c | 128)),
-            (Set::Supplemental(table), 32..=127) => table.chars().nth(usize::from(c - 32)),
+            (Set::Latin1 | Set::Preferred(_), _) => Some(char::from(c | 128)),
+            (Set::Supplemental(_, table), 32..=127) => table.chars().nth(usize::from(c - 32)),
             (_, 0x7f) => None,
+            (Set::DecSupplemental, 0x20) => Some(' '),
+            (Set::DecSupplemental, _) => Some(match c {
+                0x28 => '¤',
+                0x57 => 'Œ',
+                0x5d => 'Ÿ',
+                0x5f => '_',
+                0x77 => 'œ',
+                0x7d => 'ÿ',
+                0x24 | 0x26 | 0x2c..=0x2f | 0x34 | 0x38 | 0x3e | 0x50 | 0x5e | 0x70 | 0x7e =>
+                    char::REPLACEMENT_CHARACTER,
+                _ => char::from(c | 128),
+            }),
             (Set::British, b'#') => Some('£'),
             (Set::Graphics, 0x5f..=0x7e) => " ◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·"
                 .chars()
@@ -166,6 +200,10 @@ impl Terminal {
                         self.tabs(|screen| screen.restore_tab_stops(&stops));
                     }
                 }
+                Some(Event::RestoreCursor(bytes, n)) if self.conformance >= 63 => {
+                    self.restore_cursor_report(&bytes[..n]);
+                }
+                Some(Event::RestoreCursor(..)) => {}
                 None => {}
             }
         }
@@ -240,31 +278,13 @@ impl Terminal {
             ([b'#', 0], b'5') => self.editor().set_line_size(LineSize::Single),
             ([b'#', 0], b'6') => self.editor().set_line_size(LineSize::DoubleWidth),
             ([b'#', 0], b'8') => self.editor().alignment_test(),
-            ([slot @ (b'('..=b'+' | b'-'..=b'/'), 0], _) => {
-                let (index, set) = if slot <= b'+' {
-                    (
-                        usize::from(slot - b'('),
-                        match f {
-                            b'B' => Set::Ascii,
-                            b'A' => Set::British,
-                            b'<' => Set::Latin1,
-                            b'0' => Set::Graphics,
-                            _ => return,
-                        },
-                    )
-                } else {
-                    let set = match f {
-                        b'A' | b'<' => Set::Latin1,
-                        b'B' => Set::Supplemental(LATIN2),
-                        b'F' => Set::Supplemental(GREEK),
-                        b'H' => Set::Supplemental(HEBREW),
-                        b'L' => Set::Supplemental(CYRILLIC),
-                        b'M' => Set::Supplemental(LATIN5),
-                        _ => return,
-                    };
-                    (usize::from(slot - b','), set)
-                };
-                self.charsets.g[index] = set;
+            ([slot @ (b'('..=b'+' | b'-'..=b'/'), intermediate], _) => {
+                let wide = slot >= b'-';
+                let index = usize::from(slot - if wide { b',' } else { b'(' });
+                let code = [intermediate, f];
+                if let Some(set) = Set::designate(wide, &code[usize::from(intermediate == 0)..]) {
+                    self.charsets.g[index] = set;
+                }
             }
             _ => {}
         }
@@ -474,6 +494,9 @@ impl Terminal {
             }
             (0, [b'$', 0], b'w') if self.conformance >= 63 && c.params() == [2] => {
                 self.tab_stop_report(out)
+            }
+            (0, [b'$', 0], b'w') if self.conformance >= 63 && c.params() == [1] => {
+                self.cursor_report(out)
             }
             (0 | b'>' | b'=', [0, 0], b'c') if c.params() == [0] => self.identify(c.private, out),
             (0, [0, 0], b'n') if p == 5 => self.reply("0n", out),

@@ -4,7 +4,7 @@ use dcpu32::{
     cpu::RunState,
     user::{executable, load, PROGRAM_BASE},
 };
-use dcpu32_vt510::{Key, Terminal};
+use dcpu32_vt510::{Key, Rendition, Terminal};
 
 #[test]
 fn guest_reads_terminal_report_and_a_key_after_wfi() {
@@ -68,4 +68,86 @@ fn guest_reads_terminal_report_and_a_key_after_wfi() {
     assert_eq!(output, b"Q");
     tty.feed(&output);
     assert_eq!(tty.screen().cell(3, 6).unwrap().ch, 'Q');
+}
+
+#[test]
+fn guest_round_trips_vt510_cursor_state_over_uart() {
+    let setup = b"\x1b[2 P\x1b[3;12r\x1b[?69h\x1b[4;10s\x1b[?6h\x1b[?7h\x1b[2;7H\x1b[1;4;5;7m\x1b[1\"q\x1b*0\x1b/MX\x1bN\x1b[1$w";
+    let mutate = b"\x1b[3 P\x1b[?6l\x1b[22;5H\x1b[0m\x1b[0\"q\x1b*B\x1b/A";
+    let report = b"\x1bP1$u4;10;2;O;A;K;0;2;H;BB0M\x1b\\";
+    let script = setup
+        .iter()
+        .chain(mutate)
+        .chain(&[0])
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let program = format!(
+        r#"
+        LA I, script
+    send:
+        LDBU B,[I]
+        BEQ B,ZERO,replay
+        ADDI I,I,1
+        LI EX,1
+        SYS
+        JMP send
+    replay:
+        LI I,0
+        LI J,{}
+        LI Z,4
+    receive:
+        LI EX,2
+        SYS
+        BNE I,Z,echo
+        LI B,116
+    echo:
+        LI EX,1
+        SYS
+        ADDI I,I,1
+        BNE I,J,receive
+        LI B,113
+        LI EX,1
+        SYS
+        LI EX,0
+        SYS
+    script: .byte {script}
+    "#,
+        report.len()
+    );
+    let elf = executable(&assemble_at(&program, PROGRAM_BASE).unwrap()).unwrap();
+    let handler = assemble(include_str!("../examples/handler.s")).unwrap();
+    let mut machine = load(16 << 20, &handler, &elf, &[], &[], true).unwrap();
+    let mut tty = Terminal::default();
+    machine.run(4000);
+    assert_eq!(machine.cpu.state.run, RunState::Waiting);
+    let reply = tty.feed(&machine.bus.take_output());
+    assert_eq!(reply, report);
+    assert_eq!(tty.screen().active_page(), 3);
+    for (index, byte) in reply.into_iter().enumerate() {
+        machine.bus.receive(byte);
+        machine.run(4000);
+        let expected = if index + 1 == report.len() {
+            RunState::Halted
+        } else {
+            RunState::Waiting
+        };
+        assert_eq!(machine.cpu.state.run, expected);
+        assert!(tty.feed(&machine.bus.take_output()).is_empty());
+    }
+    assert_eq!(tty.screen().active_page(), 2);
+    assert_eq!(tty.feed(b"\x1b[6n"), b"\x1b[3;2R");
+    let cell = tty.screen().cell(4, 3).unwrap();
+    assert_eq!(cell.ch, '─');
+    assert_eq!(
+        cell.rendition,
+        Rendition {
+            bold: true,
+            underline: true,
+            blink: true,
+            inverse: true,
+            protected: true,
+            ..Rendition::default()
+        }
+    );
 }

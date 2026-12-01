@@ -1,6 +1,8 @@
-//! Incremental ECMA-48 lexer. Only short control headers and the decoded
-//! tab stops from DECRSPS are retained.
+//! Incremental ECMA-48 lexer with bounded control-string storage.
 use crate::screen::{TabStops, MAX_COLUMNS};
+
+const SHORT_STRING_LEN: usize = 8;
+const CURSOR_STRING_LEN: usize = 48;
 
 #[derive(Clone, Copy)]
 pub(super) struct Command {
@@ -42,8 +44,9 @@ pub(super) enum Event {
     Control(u8),
     Escape(Command),
     Csi(Command),
-    StatusRequest([u8; 8], usize),
+    StatusRequest([u8; SHORT_STRING_LEN], usize),
     RestoreTabs,
+    RestoreCursor([u8; CURSOR_STRING_LEN], usize),
 }
 
 #[derive(Clone, Copy)]
@@ -86,9 +89,10 @@ pub(super) struct Parser {
     ignored: bool,
     string_kind: u8,
     string_esc: bool,
-    string: [u8; 8],
+    string: [u8; CURSOR_STRING_LEN],
     length: usize,
     restore: Option<TabRestore>,
+    cursor_payload: Option<usize>,
 }
 impl Default for Parser {
     fn default() -> Self {
@@ -99,9 +103,10 @@ impl Default for Parser {
             ignored: false,
             string_kind: 0,
             string_esc: false,
-            string: [0; 8],
+            string: [0; CURSOR_STRING_LEN],
             length: 0,
             restore: None,
+            cursor_payload: None,
         }
     }
 }
@@ -114,6 +119,7 @@ impl Parser {
         self.string_esc = false;
         self.length = 0;
         self.restore = None;
+        self.cursor_payload = None;
     }
     fn string(&mut self, kind: u8) {
         self.start(State::String);
@@ -127,10 +133,17 @@ impl Parser {
             }
             return Some(Event::RestoreTabs);
         }
-        let request = self.string_kind == 0x90
-            && !self.ignored
-            && self.string[..self.length].starts_with(b"$q");
-        request.then_some(Event::StatusRequest(self.string, self.length))
+        if self.string_kind != 0x90 || self.ignored {
+            return None;
+        }
+        if let Some(start) = self.cursor_payload {
+            self.string.copy_within(start..self.length, 0);
+            return Some(Event::RestoreCursor(self.string, self.length - start));
+        }
+        let short = self.string.first_chunk::<SHORT_STRING_LEN>().unwrap();
+        short[..self.length]
+            .starts_with(b"$q")
+            .then_some(Event::StatusRequest(*short, self.length))
     }
 
     pub fn take_tab_stops(&mut self) -> TabStops {
@@ -156,16 +169,8 @@ impl Parser {
             if !self.string_esc && self.string_kind == 0x90 && !self.ignored {
                 if let Some(restore) = &mut self.restore {
                     self.ignored = !restore.push(byte, width);
-                } else if self.length < self.string.len() {
-                    self.string[self.length] = byte;
-                    self.length += 1;
-                    if self.string[..self.length].strip_suffix(b"2$t")
-                        .is_some_and(|prefix| prefix.iter().all(|&b| b == b'0'))
-                    {
-                        self.restore = Some(TabRestore::new());
-                    }
                 } else {
-                    self.ignored = true;
+                    self.push_string_byte(byte);
                 }
             }
             return None;
@@ -245,5 +250,29 @@ impl Parser {
             _ => self.ignored = true,
         }
         None
+    }
+
+    fn push_string_byte(&mut self, byte: u8) {
+        let limit = if self.cursor_payload.is_some() {
+            CURSOR_STRING_LEN
+        } else {
+            SHORT_STRING_LEN
+        };
+        if self.length == limit {
+            self.ignored = true;
+            return;
+        }
+        self.string[self.length] = byte;
+        self.length += 1;
+        if self.cursor_payload.is_some() || byte != b't' {
+            return;
+        }
+        let header = &self.string[..self.length];
+        let leading_zeroes = header.iter().take_while(|&&b| b == b'0').count();
+        match &header[leading_zeroes..] {
+            b"1$t" => self.cursor_payload = Some(self.length),
+            b"2$t" => self.restore = Some(TabRestore::new()),
+            _ => {}
+        }
     }
 }
