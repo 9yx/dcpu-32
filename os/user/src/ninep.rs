@@ -63,6 +63,14 @@ impl<const N: usize> ReadFrameBuffer<N> {
     pub const ZERO: Self = Self { padding: [0; READ_PADDING], bytes: [0; N] };
 }
 
+/// Boot archive IPC storage. A frame crosses at most two guest pages.
+#[repr(C, align(4096))]
+pub struct ArchiveFrame(pub ReadFrameBuffer<{ dcpu32_os_abi::ARCHIVE_FRAME_MAX }>);
+
+impl ArchiveFrame {
+    pub const ZERO: Self = Self(ReadFrameBuffer::ZERO);
+}
+
 const EXFAT_SUPER_MAGIC: u32 = 0x2011_bab0;
 const USTAR_SUPER_MAGIC: u32 = u32::from_le_bytes(*b"USTA");
 
@@ -76,5 +84,16 @@ mod tests {
         assert_eq!(buffer.bytes.len(), 4096);
         assert_eq!(wire::READ_HEADER, 11);
         assert_eq!(buffer.bytes[11..].as_ptr().addr() % 4, 0);
+    }
+
+    #[test]
+    fn large_archive_frames_fit_two_pages_and_keep_payloads_aligned() {
+        let buffer = ArchiveFrame::ZERO;
+        let bytes = &buffer.0.bytes;
+        let page = dcpu32_os_abi::vm::PAGE_SIZE as usize;
+        let offset = bytes.as_ptr().addr() % page;
+        assert!(offset + bytes.len() <= 2 * page);
+        assert_eq!(bytes[11..].as_ptr().addr() % 4, 0);
+        assert_eq!(bytes[23..].as_ptr().addr() % 4, 0);
     }
 }

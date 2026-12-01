@@ -93,7 +93,7 @@ impl<'a> ArchiveMount<'a> {
         if let Some(root) = self.root {
             return Ok(root);
         }
-        self.client.negotiate()?;
+        self.client.negotiate_with_fallback(dcpu32_os_abi::IO_BUFFER_MAX)?;
         // The kernel authorizes the POSIX service to speak for its callers.
         let (root, qid) = self.client.attach(0, b"root", b"")?;
         if self.device != DEV_MOUNT_ID {

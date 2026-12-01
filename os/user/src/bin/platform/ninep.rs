@@ -1,35 +1,36 @@
 //! Local IPC entry adapter for a 9P session.
-use dcpu32_os_abi::IO_BUFFER_MAX;
+use dcpu32_os_abi::{ARCHIVE_FRAME_MAX, IO_BUFFER_MAX};
 use dcpu32_user::{
     copy_from_caller, copy_to_caller,
-    ninep::{ReadFrameBuffer, Session, Tree, MIN_MSIZE},
+    ninep::{ArchiveFrame, Session, Tree, MIN_MSIZE},
     receive, reply, EIO,
 };
 
 const EINVAL: u32 = 22;
 
-static mut INPUT: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
-static mut OUTPUT: ReadFrameBuffer<IO_BUFFER_MAX> = ReadFrameBuffer::ZERO;
+static mut INPUT: ArchiveFrame = ArchiveFrame::ZERO;
+static mut OUTPUT: ArchiveFrame = ArchiveFrame::ZERO;
 
 #[allow(dead_code)]
 pub fn serve(tree: impl Tree) -> i32 {
-    run(Session::new(tree, IO_BUFFER_MAX as u32))
+    run(Session::new(tree, IO_BUFFER_MAX as u32), IO_BUFFER_MAX)
 }
 
 #[allow(dead_code)]
 pub fn serve_mounts(tree: impl Tree, capacity: usize) -> i32 {
-    run(Session::with_capacity(tree, IO_BUFFER_MAX as u32, capacity).with_local_page_grants())
+    run(Session::with_capacity(tree, ARCHIVE_FRAME_MAX as u32, capacity).with_local_page_grants(),
+        ARCHIVE_FRAME_MAX)
 }
 
-fn run<T: Tree>(mut session: Session<T>) -> i32 {
+fn run<T: Tree>(mut session: Session<T>, frame_limit: usize) -> i32 {
     // Each service task runs one session for its lifetime, with one request in flight.
-    let input = unsafe { &mut *core::ptr::addr_of_mut!(INPUT) };
-    let output = unsafe { &mut (*core::ptr::addr_of_mut!(OUTPUT)).bytes };
+    let input = unsafe { &mut (*core::ptr::addr_of_mut!(INPUT)).0.bytes };
+    let output = unsafe { &mut (*core::ptr::addr_of_mut!(OUTPUT)).0.bytes };
     while let Some((caller, [request, _, _, capacity])) = receive() {
         let (request, capacity) = (request as usize, capacity as usize);
         let result = input
             .get_mut(..request)
-            .filter(|_| request <= capacity && (MIN_MSIZE..=IO_BUFFER_MAX).contains(&capacity))
+            .filter(|_| request <= capacity && (MIN_MSIZE..=frame_limit).contains(&capacity))
             .ok_or(EINVAL)
             .and_then(|input| copy_from_caller(caller, input))
             .and_then(|()| {

@@ -2,9 +2,10 @@
 #![no_std]
 #![no_main]
 
+use dcpu32_os_abi::{ARCHIVE_FRAME_MAX, IO_BUFFER_MAX};
 use dcpu32_user::{
     exchange_archive,
-    ninep::{Client, Fid, SetAttributes, Walk},
+    ninep::{ArchiveFrame, Client, Fid, SetAttributes, Walk},
     receive, reply,
     server::Server,
     stat::{TimeUpdate, Timespec, S_IFLNK, S_IFMT, S_IFREG},
@@ -20,6 +21,7 @@ const WIRE_DSYNC: u32 = 0o00010000;
 const WIRE_SYNC: u32 = 0o04000000;
 
 static mut SERVICE: Server<'static> = Server::new();
+static mut LARGE_FRAME: ArchiveFrame = ArchiveFrame::ZERO;
 
 fn put(byte: u8) {
     unsafe { (0xffff_2004 as *mut u32).write_volatile(u32::from(byte)) };
@@ -83,6 +85,21 @@ fn walked(client: &mut Connection<'_>, root: Fid, names: &[&[u8]]) -> Fid {
         panic!("partial walk")
     };
     fid
+}
+
+fn read_full_page() {
+    let frame = unsafe { &mut (*core::ptr::addr_of_mut!(LARGE_FRAME)).0.bytes };
+    let mut client = Client::new(frame, exchange_archive as Exchange);
+    assert_eq!(client.negotiate(), Ok(ARCHIVE_FRAME_MAX));
+    let (root, _) = client.attach(0, b"root", b"").unwrap();
+    let fid = walked(&mut client, root, &[b"block"]);
+    let file = client.open(fid, O_RDONLY).unwrap();
+    let mut data = [0; IO_BUFFER_MAX];
+    assert_eq!(client.read(file, 0, &mut data), Ok(IO_BUFFER_MAX));
+    assert!(data.iter().enumerate().all(|(index, &byte)| byte == index as u8));
+    assert_eq!(client.read(file, IO_BUFFER_MAX as u64, &mut data), Ok(0));
+    client.clunk(fid).unwrap();
+    client.clunk(root).unwrap();
 }
 
 fn write_tmp(client: &mut Connection<'_>, root: Fid) {
@@ -271,7 +288,10 @@ fn run() -> i32 {
     assert_eq!(connection.negotiate(), Ok(512));
     match connection.attach(1000, b"guest", b"") {
         Ok((root, _)) => write_tmp(&mut connection, root),
-        Err(EACCES) => read_archive(&mut connection),
+        Err(EACCES) => {
+            read_archive(&mut connection);
+            read_full_page();
+        }
         Err(_) => panic!("attach"),
     }
     let words = service.request(client, request, put, |_| Ok(None)).unwrap();

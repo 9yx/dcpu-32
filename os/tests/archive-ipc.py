@@ -19,12 +19,16 @@ with TemporaryDirectory() as directory:
             link.type = tarfile.SYMTYPE
             link.linkname = entry.name
             archive.addfile(link)
+            page = bytes(range(256)) * 16
+            block = tarfile.TarInfo("block")
+            block.size = len(page)
+            archive.addfile(block, BytesIO(page))
         result = run(
             [emulator, "run", image, "2000000", "--ram-mib", "16", "--disk-ro", str(disk)],
             capture_output=True, check=True,
         )
         assert result.stdout == data + b"microkernel: init\nEBADF ok\narchive IPC stopped\n", result
-print("9P IPC followed a link and read both disk fixtures with an outstanding POSIX call")
+print("9P IPC read a full page in one reply and followed a link with an outstanding POSIX call")
 
 for image in writable_images:
     result = run(

@@ -933,7 +933,8 @@ impl Kernel {
     }
 
     fn call_buffer(&mut self, server: usize, caller: usize, start: u32, len: u32) {
-        if len == 0 || len as usize > IO_BUFFER_MAX {
+        let limit = if server == ARCHIVE_SLOT { dcpu32_os_abi::ARCHIVE_FRAME_MAX } else { IO_BUFFER_MAX };
+        if len == 0 || len as usize > limit {
             self.tasks[caller].error(EINVAL);
         } else if start.checked_add(len - 1).is_none() {
             self.tasks[caller].error(EFAULT);
@@ -2037,7 +2038,8 @@ mod tests {
     #[test]
     fn archive_exchange_keeps_outer_reply_and_hides_its_grant() {
         let mut kernel = boot_four_with_archive(true);
-        let exchange = [17, 0, 0x60000, 128];
+        let exchange = [17, 0, 0x60000, dcpu32_os_abi::ARCHIVE_FRAME_MAX as u32];
+        let reply_len = IO_BUFFER_MAX as u32 + 11;
         run(&mut kernel, CLIENT, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, exchange);
         assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EPERM);
         run(&mut kernel, CLIENT, CALL_WRITE_BUFFER, SERVER_PID, [42, 5, 0x50000, 16]);
@@ -2045,7 +2047,7 @@ mod tests {
         run(&mut kernel, 3, 1, SERVER_PID, [4; 4]);
         run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, exchange);
         run(&mut kernel, ARCHIVE_SLOT, 2, 0, [0; 4]);
-        assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload(), [17, 0, 0, 128]);
+        assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload(), [17, 0, 0, exchange[3]]);
         assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.regs[A], SERVER_PID);
         assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
         assert_eq!(kernel.reply_owner[ARCHIVE_SLOT], Some(SERVER));
@@ -2065,7 +2067,7 @@ mod tests {
                 source_root: 0x3000, source: 0x60000, destination_root: 0x4000, destination: 0x70000, len: 17,
             }),
             (COPY_TO_CALLER, BufferCopy {
-                source_root: 0x4000, source: 0x70000, destination_root: 0x3000, destination: 0x60000, len: 64,
+                source_root: 0x4000, source: 0x70000, destination_root: 0x3000, destination: 0x60000, len: reply_len,
             }),
         ] {
             kernel.current = ARCHIVE_SLOT;
@@ -2080,14 +2082,27 @@ mod tests {
             run(&mut kernel, ARCHIVE_SLOT, op, SERVER_PID, [0x70000, expected.len, 0, 0]);
             assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.regs[EX], u32::MAX);
         }
-        run(&mut kernel, ARCHIVE_SLOT, 3, SERVER_PID, [0, 65, 0, 0]);
+        run(&mut kernel, ARCHIVE_SLOT, 3, SERVER_PID, [0, reply_len + 1, 0, 0]);
         assert_eq!(kernel.tasks[SERVER].state, State::AwaitingReply);
-        run(&mut kernel, ARCHIVE_SLOT, 3, SERVER_PID, [0, 64, 0, 0]);
-        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, 64, 0, 0]);
+        run(&mut kernel, ARCHIVE_SLOT, 3, SERVER_PID, [0, reply_len, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, reply_len, 0, 0]);
         assert_eq!(kernel.tasks[CLIENT].state, State::AwaitingReply);
         run(&mut kernel, SERVER, 3, 1, [0; 4]);
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         assert_eq!(kernel.tasks[SERVER].frame.regs[A], 4);
+    }
+
+    #[test]
+    fn the_larger_frame_limit_is_private_to_the_archive_endpoint() {
+        let mut kernel = boot_four_with_services(BOOT_ARCHIVE | BOOT_GRAPHICS);
+        let extended = IO_BUFFER_MAX as u32 + 1;
+        run(&mut kernel, CLIENT, CALL_WRITE_BUFFER, SERVER_PID, [42, 0, 0x50000, extended]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EINVAL);
+        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, GRAPHICS_PID, [17, 0, 0x60000, extended]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        let oversized = dcpu32_os_abi::ARCHIVE_FRAME_MAX as u32 + 1;
+        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [17, 0, 0x60000, oversized]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
     }
 
     #[test]

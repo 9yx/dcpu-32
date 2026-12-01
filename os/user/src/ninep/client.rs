@@ -23,6 +23,7 @@ pub enum Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dcpu32_os_abi::{ARCHIVE_FRAME_MAX, IO_BUFFER_MAX};
 
     #[test]
     fn negotiation_rejects_invalid_frames() {
@@ -45,6 +46,56 @@ mod tests {
             assert_eq!(client.attach(0, b"", b""), Err(EPROTO));
             assert_eq!(exchanges, 1);
         }
+    }
+
+    #[test]
+    fn archive_negotiation_retries_with_a_consistent_legacy_size() {
+        let mut storage = [0; ARCHIVE_FRAME_MAX];
+        let mut exchanges = 0;
+        let mut client = Client::new(&mut storage, |buffer: &mut [u8], count| {
+            exchanges += 1;
+            assert_eq!(count, 21);
+            assert_eq!(buffer[4], wire::TVERSION);
+            let proposed = u32::from_le_bytes(buffer[7..11].try_into().unwrap()) as usize;
+            assert_eq!(proposed, buffer.len());
+            if exchanges == 1 {
+                assert_eq!(proposed, ARCHIVE_FRAME_MAX);
+                return Err(EINVAL);
+            }
+            assert_eq!(proposed, IO_BUFFER_MAX);
+            buffer[4] = wire::TVERSION + 1;
+            Ok(count)
+        });
+        assert_eq!(client.negotiate_with_fallback(IO_BUFFER_MAX), Ok(IO_BUFFER_MAX));
+        assert_eq!(exchanges, 2);
+    }
+
+    #[test]
+    fn archive_frame_delivers_a_full_page_in_one_read() {
+        let mut storage = [0; ARCHIVE_FRAME_MAX];
+        let mut reads = 0;
+        let mut client = Client::new(&mut storage, |buffer: &mut [u8], request| {
+            assert_eq!(buffer.len(), ARCHIVE_FRAME_MAX);
+            if buffer[4] == wire::TVERSION {
+                buffer[4] += 1;
+                return Ok(request);
+            }
+            reads += 1;
+            assert_eq!(buffer[4], wire::TREAD);
+            assert_eq!(request, 23);
+            assert_eq!(u32::from_le_bytes(buffer[19..23].try_into().unwrap()) as usize, IO_BUFFER_MAX);
+            let tag = u16::from_le_bytes(buffer[5..7].try_into().unwrap());
+            let end = READ_HEADER + IO_BUFFER_MAX;
+            buffer[7..11].copy_from_slice(&(IO_BUFFER_MAX as u32).to_le_bytes());
+            buffer[11..end].fill(0x5a);
+            Ok(wire::header(buffer, wire::TREAD + 1, tag, end - HEADER))
+        });
+        assert_eq!(client.negotiate_with_fallback(IO_BUFFER_MAX), Ok(ARCHIVE_FRAME_MAX));
+        let file = Opened { fid: Fid(1), qid: Qid { kind: 0, version: 0, path: 1 }, iounit: 0 };
+        let mut output = [0; IO_BUFFER_MAX];
+        assert_eq!(client.read(file, 0, &mut output), Ok(IO_BUFFER_MAX));
+        assert_eq!(output, [0x5a; IO_BUFFER_MAX]);
+        assert_eq!(reads, 1);
     }
 }
 
@@ -101,9 +152,20 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     }
 
     pub fn negotiate(&mut self) -> Result<usize, u32> {
-        let proposed = u32::try_from(self.buffer.len()).map_err(|_| EOVERFLOW)?;
+        self.negotiate_limit(self.buffer.len())
+    }
+
+    pub(super) fn negotiate_with_fallback(&mut self, legacy: usize) -> Result<usize, u32> {
+        match self.negotiate() {
+            Err(EINVAL) if self.buffer.len() > legacy => self.negotiate_limit(legacy),
+            result => result,
+        }
+    }
+
+    fn negotiate_limit(&mut self, limit: usize) -> Result<usize, u32> {
+        let proposed = u32::try_from(limit).map_err(|_| EOVERFLOW)?;
         self.state.msize = 0;
-        let mut reply = self.request(wire::TVERSION, |out| {
+        let mut reply = self.exchange_frame(wire::TVERSION, NOTAG, limit, |out| {
             out.u32(proposed)?;
             out.string(VERSION)
         })?;
@@ -457,13 +519,15 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         kind: u8,
         encode: impl FnOnce(&mut Writer<'_>) -> Option<()>,
     ) -> Result<Reader<'_>, u32> {
-        let (tag, limit) = if kind == wire::TVERSION {
-            (NOTAG, self.buffer.len())
-        } else {
-            let tag = self.state.tag;
-            self.state.tag = (self.state.tag + 1) % NOTAG;
-            (tag, self.state.msize)
-        };
+        let tag = self.state.tag;
+        self.state.tag = (tag + 1) % NOTAG;
+        self.exchange_frame(kind, tag, self.state.msize, encode)
+    }
+
+    fn exchange_frame(
+        &mut self, kind: u8, tag: u16, limit: usize,
+        encode: impl FnOnce(&mut Writer<'_>) -> Option<()>,
+    ) -> Result<Reader<'_>, u32> {
         if limit < MIN_MSIZE {
             return Err(EPROTO);
         }

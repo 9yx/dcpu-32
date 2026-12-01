@@ -160,6 +160,8 @@ pub const P_PID: u32 = 1;
 pub const P_PGID: u32 = 2;
 pub const IO_VECTOR_MAX: usize = 16;
 pub const IO_BUFFER_MAX: usize = 4096;
+/// Private POSIX-to-archive exchange, including the 9P header for a full page.
+pub const ARCHIVE_FRAME_MAX: usize = IO_BUFFER_MAX + 24;
 /// When set in Y, X points to a little-endian i64 offset and a u32 span table address.
 pub const POSITIONED_VECTOR: u32 = 1 << 31;
 pub const POSITIONED_VECTOR_BYTES: usize = 12;

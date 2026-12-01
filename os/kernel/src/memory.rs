@@ -7,11 +7,11 @@ mod frames;
 
 use crate::scheduler::{BufferCopy, BufferOperation, ExecImage, ExecRequest, VectorCopy};
 use core::{ptr, slice};
-use dcpu32_os_abi::{vm, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_BUFFER_MAX, IO_GRANT_SPANS_MAX, RLIM_INFINITY};
+use dcpu32_os_abi::{vm, ARCHIVE_FRAME_MAX, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_GRANT_SPANS_MAX, RLIM_INFINITY};
 use frames::FramePool;
 
 const PAGE: u32 = vm::PAGE_SIZE;
-const _: () = assert!(IO_BUFFER_MAX <= PAGE as usize);
+const _: () = assert!(ARCHIVE_FRAME_MAX <= 2 * PAGE as usize);
 const ENTRIES: u32 = PAGE / 4;
 const FRAME: u32 = !(PAGE - 1);
 // A reserved, non-present PTE. Bits 1-3 retain the access rights, and the
@@ -462,7 +462,7 @@ impl Ram {
     }
 }
 
-/// Each page-sized IPC buffer touches at most two pages.
+/// A checked IPC buffer spans at most two pages.
 struct Window {
     start: u32,
     first_len: u32,
@@ -608,12 +608,12 @@ impl Ram {
     }
 
     fn window(&self, root: u32, va: u32, len: u32, write: Option<&FramePool>) -> Result<Window, u32> {
-        if len == 0 || len as usize > IO_BUFFER_MAX {
+        let offset = va & !FRAME;
+        if len == 0 || len as usize > ARCHIVE_FRAME_MAX || offset + len > 2 * PAGE {
             return Err(EFAULT);
         }
         let last = va.checked_add(len - 1).ok_or(EFAULT)?;
         let root = self.frame(root)?;
-        let offset = va & !FRAME;
         let first_len = len.min(PAGE - offset);
         let (first, first_writes) = self.user_frame(root, va, write)?;
         let (tail, last_writes) = if first_len < len {
@@ -812,6 +812,45 @@ mod tests {
             Ok([PageGrant::default(); 2]));
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(destination), 3) }, b"abc");
         assert_eq!(unsafe { core::slice::from_raw_parts(physical(12 * PAGE), 7) }, b"defghij");
+    }
+
+    #[test]
+    fn archive_frame_copy_checks_the_tail_and_rejects_three_page_windows() {
+        let mut words = vec![0u32; 16 * ENTRIES as usize];
+        let base = words.as_mut_ptr() as usize;
+        let at = |address: u32| address as usize / 4;
+        let mut memory = ForkMemory::new();
+        memory.configure(PAGE, 16 * PAGE);
+        words[at(PAGE)] = 2 * PAGE | 1;
+        words[at(2 * PAGE) + 1] = 3 * PAGE | 0x13;
+        words[at(2 * PAGE) + 2] = 7 * PAGE | 0x13;
+        words[at(4 * PAGE)] = 5 * PAGE | 1;
+        words[at(5 * PAGE) + 1] = 9 * PAGE | 0x17;
+        let destination_tail = at(5 * PAGE) + 2;
+        words[destination_tail] = 12 * PAGE | 0x13;
+        let physical = |address: u32| (base + address as usize) as *mut u8;
+        unsafe {
+            ptr::write_bytes(physical(3 * PAGE), 0x11, PAGE as usize);
+            ptr::write_bytes(physical(7 * PAGE), 0x22, PAGE as usize);
+        }
+        let request = BufferCopy {
+            source_root: PAGE, source: PAGE + 1, destination_root: 4 * PAGE,
+            destination: PAGE + 1, len: ARCHIVE_FRAME_MAX as u32,
+        };
+        assert_eq!(unsafe { memory.copy_to_caller_in(base, request) }, Err(EFAULT));
+        words[destination_tail] = 12 * PAGE | 0x17;
+        let three_pages = BufferCopy { destination: 2 * PAGE - 1, ..request };
+        assert_eq!(unsafe { memory.copy_to_caller_in(base, three_pages) }, Err(EFAULT));
+        assert_eq!(unsafe { *physical(9 * PAGE + 1) }, 0);
+        assert_eq!(unsafe { *physical(10 * PAGE - 1) }, 0);
+        assert_eq!(unsafe { *physical(12 * PAGE) }, 0);
+        assert_eq!(unsafe { memory.copy_to_caller_in(base, request) }, Ok(()));
+        let head = unsafe { slice::from_raw_parts(physical(9 * PAGE + 1), PAGE as usize - 1) };
+        let tail = unsafe { slice::from_raw_parts(physical(12 * PAGE), ARCHIVE_FRAME_MAX + 1 - PAGE as usize) };
+        assert!(head.iter().all(|&byte| byte == 0x11));
+        assert!(tail.iter().all(|&byte| byte == 0x22));
+        assert_eq!(unsafe { *physical(9 * PAGE) }, 0);
+        assert_eq!(unsafe { *physical(12 * PAGE + tail.len() as u32) }, 0);
     }
 
     #[test]
