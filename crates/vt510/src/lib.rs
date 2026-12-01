@@ -492,23 +492,23 @@ impl Terminal {
             }
             (0, [0, 0], b't') => self.screen.set_lines(usize::from(p)),
             (0, [b'*', 0], b'|') => self.screen.set_screen_lines(p.into()),
-            (0, [b'*', 0], b'x') if p <= 2 => self.rectangular = p == 2,
-            (0, [b'$', 0], b'z' | b'{') => s.erase_rect(rect(&c, 0), c.final_byte == b'{'),
-            (0, [b'$', 0], b'x') if (32..=126).contains(&p) || (160..=255).contains(&p) => {
+            (0, [b'*', 0], b'x') if self.conformance == 64 && p <= 2 => self.rectangular = p == 2,
+            (0, [b'$', 0], b'z' | b'{') if self.conformance == 64 => s.erase_rect(rect(&c, 0), c.final_byte == b'{'),
+            (0, [b'$', 0], b'x') if self.conformance == 64 && matches!(p, 32..=126 | 160..=255) => {
                 let mut sets = self.charsets;
                 sets.single = None;
                 if let Some(glyph) = sets.map(p as u8) {
                     s.fill_rect_glyph(rect(&c, 1), glyph);
                 }
             }
-            (0, [b'$', 0], b'v') => s.copy_rect_pages(
+            (0, [b'$', 0], b'v') if self.conformance == 64 => s.copy_rect_pages(
                 rect(&c, 0),
                 c.param(4).into(),
                 c.param(5).into(),
                 c.param(6).into(),
                 c.param(7).into(),
             ),
-            (0, [b'$', 0], b'r' | b't') => s.attribute_rect(
+            (0, [b'$', 0], b'r' | b't') if self.conformance == 64 => s.attribute_rect(
                 rect(&c, 0),
                 c.params().get(4..).unwrap_or(&[]),
                 c.final_byte == b't',
@@ -657,7 +657,7 @@ impl Terminal {
             b"$~" if self.conformance == 64 => format!("{}$~", self.status.mode as u8),
             b"t" => format!("{}t", self.screen.rows()),
             b"\x2a|" => format!("{}*|", self.screen.screen_lines()),
-            b"\x2ax" => format!("{}*x", if self.rectangular { 2 } else { 1 }),
+            b"*x" if self.conformance == 64 => format!("{}*x", if self.rectangular { 2 } else { 1 }),
             b"\"q" => format!("{}\"q", u8::from(s.rendition.protected)),
             b"\"p" => format!(
                 "{};{}\"p",
@@ -714,6 +714,37 @@ mod tests {
         (0..n)
             .map(|c| term.screen.cell(row, c).unwrap().ch)
             .collect()
+    }
+
+    #[test]
+    fn rectangular_editing_requires_level_four() {
+        let edits: &[(&[u8], &str)] = &[
+            (b"\x1b[90;1;1;1;1$x", "ZBCD"),
+            (b"\x1b[1;1;1;1;1;1;2;1$v", "ZZCD"),
+            (b"\x1b[1;1;1;1$z", " ZCD"),
+            (b"\x1b[1;2;1;2${", "  CD"),
+        ];
+        for level in 61..=64 {
+            let mut t = Terminal::default();
+            t.feed(format!("\x1b[{level};1\"pABCD\x1b[2*x").as_bytes());
+            for &(command, expected) in edits {
+                t.feed(command);
+                assert_eq!(text(&t, 0, 4), if level == 64 { expected } else { "ABCD" });
+            }
+            t.feed(b"\x1b[1;3;1;3;1$r\x1b[1;4;1;4;7$t");
+            let report = t.feed(b"\x1bP$q*x\x1b\\");
+            if level == 64 {
+                assert_eq!(report, b"\x1bP0$r2*x\x1b\\");
+                assert_eq!(text(&t, 0, 4), "  CD");
+                assert!(t.screen.cell(0, 2).unwrap().rendition.bold);
+                assert!(t.screen.cell(0, 3).unwrap().rendition.inverse);
+            } else {
+                assert_eq!(text(&t, 0, 4), "ABCD");
+                assert!(!t.screen.cell(0, 2).unwrap().rendition.bold);
+                assert!(!t.screen.cell(0, 3).unwrap().rendition.inverse);
+                assert_eq!(report, b"\x1bP1$r\x1b\\");
+            }
+        }
     }
 
     #[test]
