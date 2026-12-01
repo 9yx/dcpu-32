@@ -8,7 +8,7 @@ use dcpu32_vt510::{Key, Rendition, Terminal};
 
 #[test]
 fn guest_uses_vt52_display_keyboard_and_mode_switch_over_uart() {
-    let queries = b"\x1b[?2l\x1bY\"$X\x1bZ";
+    let queries = b"\x1b[?2l\x9b\xd9\xa2\xa4\xd8\x9b\xda";
     let reply = b"\x1b/Z\x1bA";
     let bytes = |data: &[u8]| {
         data.iter()

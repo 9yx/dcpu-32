@@ -46,7 +46,7 @@ impl Terminal {
         match byte {
             0x1b => vt52.state = State::Escape,
             0x18 | 0x1a => vt52.state = State::Ground,
-            5 => out.extend_from_slice(&self.answerback),
+            5 => out.extend(self.answerback_bytes()),
             7..=13 => self.control(byte),
             0x20..=0x7f => match std::mem::take(&mut vt52.state) {
                 State::Ground if byte < 0x7f => {

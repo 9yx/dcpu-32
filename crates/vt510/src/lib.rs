@@ -238,7 +238,7 @@ impl Terminal {
             }
             _ => {}
         }
-        if self.nrc_mode {
+        if self.seven_bit_characters() {
             return None;
         }
         let mut sets = self.charsets;
@@ -251,14 +251,14 @@ impl Terminal {
     pub fn feed(&mut self, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for &byte in input {
+            let byte = byte & self.character_mask();
             if self.vt52.is_some() {
                 self.vt52_byte(byte, &mut out);
                 continue;
             }
-            let byte = if self.nrc_mode { byte & 0x7f } else { byte };
             match self.parser.push(byte, self.screen.cols()) {
                 Some(Event::Graphic(b)) => {
-                    if let Some(glyph) = self.charsets.map(b, self.preferred, self.nrc_mode) {
+                    if let Some(glyph) = self.charsets.map(b, self.preferred, self.seven_bit_characters()) {
                         self.editor().put_glyph(glyph);
                         self.last_glyph = Some(glyph);
                     }
@@ -396,13 +396,21 @@ impl Terminal {
         self.last_glyph = None;
     }
 
+    fn seven_bit_characters(&self) -> bool {
+        self.conformance == 61 || self.nrc_mode
+    }
+
+    fn character_mask(&self) -> u8 {
+        if self.seven_bit_characters() { 0x7f } else { 0xff }
+    }
+
     fn answerback_bytes(&self) -> impl Iterator<Item = u8> + '_ {
-        let mask = if self.nrc_mode { 0x7f } else { 0xff };
+        let mask = self.character_mask();
         self.answerback.iter().map(move |byte| *byte & mask)
     }
 
     fn sends_eight_bit_controls(&self) -> bool {
-        self.eight_bit_controls && !self.nrc_mode
+        self.eight_bit_controls && !self.seven_bit_characters()
     }
 
     fn prefix(&self, c1: u8, out: &mut Vec<u8>) {
@@ -1144,6 +1152,19 @@ mod tests {
         t.feed(b"\x1b[?69h\x1b[3;10s\x1b[2;10r\x1b[?6h\x1b[2;3HZ");
         assert_eq!(t.screen.cell(2, 4).unwrap().ch, 'Z');
         assert_eq!(t.feed(b"\x1bP$qs\x1b\\"), b"\x1bP0$r3;10s\x1b\\");
+    }
+
+    #[test]
+    fn vt100_uses_seven_bit_input_and_vt510_restores_the_full_byte() {
+        let mut t = Terminal::default();
+        t.feed(b"\x1b[61\"p\x1b(K\xdb");
+        assert_eq!(text(&t, 0, 1), "Ä");
+        assert_eq!(t.encode_key(Key::Character('Ä')), b"[");
+        assert!(t.encode_key(Key::Character('é')).is_empty());
+        assert_eq!(t.feed(b"\x9b\xdb6n"), b"\x1b[1;2R");
+        t.feed(b"\x1b[64;1\"p\xe9");
+        assert_eq!(text(&t, 0, 1), "é");
+        assert_eq!(t.encode_key(Key::Character('é')), [0xe9]);
     }
 
     #[test]
