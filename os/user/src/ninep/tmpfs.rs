@@ -120,10 +120,11 @@ impl Tree for TmpExport<'_> {
         if uid != self.uid {
             return Err(EACCES);
         }
-        if !export.is_empty() {
-            return Err(ENOENT);
+        match export {
+            b"" => Ok(ExportNode(TmpNode::ROOT)),
+            b"shm" => Ok(ExportNode(TmpNode::SHM_ROOT)),
+            _ => Err(ENOENT),
         }
-        Ok(ExportNode(TmpNode::ROOT))
     }
 
     fn walk(&mut self, ExportNode(parent): ExportNode, name: &[u8]) -> Result<ExportNode, u32> {
@@ -356,13 +357,13 @@ impl Tree for TmpExport<'_> {
     }
 
     fn retain(&mut self, ExportNode(node): ExportNode) {
-        if node != TmpNode::ROOT {
+        if !node.is_root() {
             self.references[node.pin().trailing_zeros() as usize] += 1;
         }
     }
 
     fn release(&mut self, ExportNode(node): ExportNode) {
-        if node != TmpNode::ROOT {
+        if !node.is_root() {
             self.references[node.pin().trailing_zeros() as usize] -= 1;
         }
     }

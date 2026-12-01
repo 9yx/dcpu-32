@@ -18,9 +18,10 @@ use crate::{
         TCION, TCOFLUSH, TCOOFF, TCOON, TCSADRAIN, TCSAFLUSH,
         TCSANOW, TOSTOP,
     },
-    AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EBADF, EINVAL,
+    AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EACCES, EBADF, EINVAL,
     EIO, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTTY, ENXIO, EOVERFLOW, EPERM, ERANGE, ESPIPE,
-    NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_RDONLY, O_SEARCH, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
+    NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_SEARCH, O_TRUNC,
+    R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
     W_OK, X_OK,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
@@ -303,7 +304,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // Creation may recycle an unnamed inode. Pending executable reads
         // and working directories hold references outside the fd table.
         let operation = request[0] & 0xffff;
-        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT | SYMLINKAT | SOCKET_BIND)
+        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT | SHM_OPEN | SYMLINKAT | SOCKET_BIND)
             || (operation == OPEN_CHUNK && self.processes[slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().fold(0, |pins, process| {
@@ -792,7 +793,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, None, &mut put),
             PWRITE_VECTOR if header == PWRITE_VECTOR => self.positioned_vector_offset(caller, false)
                 .and_then(|offset| self.write_buffer(caller, fd, hi as usize, true, Some(offset), &mut put)),
-            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE)
+            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN | SHM_UNLINK)
                 if header == op || op == FCHOWNAT =>
             {
                 self.operate_at(caller, header, fd as i32, hi as usize)
@@ -1157,7 +1158,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let op = header & 0xffff;
         let mut message = [0; AT_PATH_HEADER + PATH_MAX - 1];
         if total == AT_PATH_HEADER {
-            return Err(ENOENT);
+            return Err(if matches!(op, SHM_OPEN | SHM_UNLINK) { EINVAL } else { ENOENT });
         }
         let input = message.get_mut(..total).ok_or(ENAMETOOLONG)?;
         if input.len() < AT_PATH_HEADER {
@@ -1167,8 +1168,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let first = u32::from_le_bytes(input[..4].try_into().unwrap());
         let second = u32::from_le_bytes(input[4..AT_PATH_HEADER].try_into().unwrap());
         let path = &input[AT_PATH_HEADER..];
-        if path.contains(&0) || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE) && second != 0) {
+        if path.contains(&0) || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN) && second != 0) {
             return Err(EINVAL);
+        }
+        if matches!(op, SHM_OPEN | SHM_UNLINK) {
+            if dirfd != AT_FDCWD {
+                return Err(EINVAL);
+            }
+            return self.shared_memory(op, pathname::shared_memory_name(path)?, first, second);
         }
         let base = self.path_base(dirfd, path.starts_with(b"/"))?;
         let subject = self.credentials.effective();
@@ -1237,6 +1244,29 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             _ => Err(EINVAL),
         }
+    }
+
+    fn shared_memory(&mut self, op: u32, name: &[u8], flags: u32, mode: u32) -> Result<u32, u32> {
+        if op == SHM_UNLINK {
+            if flags != 0 {
+                return Err(EINVAL);
+            }
+            let found = self.fs.shared_memory_entry(name)?;
+            return self.fs.remove(found, self.credentials, false).map(|()| 0)
+                .map_err(|error| if error == EPERM { EACCES } else { error });
+        }
+        const SUPPORTED: u32 = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC;
+        if flags & !SUPPORTED != 0 || !matches!(flags & O_ACCMODE, O_RDONLY | O_RDWR)
+            || (flags & O_TRUNC != 0 && flags & O_ACCMODE == O_RDONLY)
+        {
+            return Err(EINVAL);
+        }
+        let flags = flags | O_CLOEXEC;
+        self.descriptors.open(flags, self.files, |files| {
+            let found = self.fs.shared_memory_entry(name)?;
+            self.fs.open(found, self.credentials, flags, mode & 0o777,
+                         || files.tmp_pins() | self.process_pins, || Err(EINVAL))
+        }).map(|opened| opened.fd)
     }
 
     fn file_times(&mut self, caller: u32, header: u32, fd: u32, length: usize) -> Result<(), u32> {

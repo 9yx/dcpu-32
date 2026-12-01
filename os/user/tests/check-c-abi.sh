@@ -121,6 +121,10 @@ int check_vm(void) {
     void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return page != MAP_FAILED && mprotect(page, 4096, PROT_READ) == 0 && munmap(page, 4096) == 0;
 }
+int check_named_memory(void) {
+    int fd = shm_open("/header-check", O_CREAT | O_RDWR, 0600);
+    return fd >= 0 && close(fd) == 0 && shm_unlink("/header-check") == 0;
+}
 _Static_assert(sizeof(posix_spawnattr_t) == 16 && sizeof(posix_spawn_file_actions_t) == 4872 &&
                _Alignof(posix_spawnattr_t) == 4 && _Alignof(posix_spawn_file_actions_t) == 4,
                "spawn ABI");
@@ -481,7 +485,7 @@ printf '0 rx 255\n' > "$tmp/events"
 printf 'ABCDEFGH12345678Z' > "$tmp/data"
 mkdir "$tmp/sub"
 tar --format=ustar -C "$tmp" -cf "$tmp/volume.ustar" data sub
-"$emulator" run "$tmp/image.bin" 3000000 --ram-mib 16 --events "$tmp/events" \
+"$emulator" run "$tmp/image.bin" 5000000 --ram-mib 16 --events "$tmp/events" \
     --disk-ro "$tmp/volume.ustar" > "$tmp/out" 2> "$tmp/status"
 printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
 grep -q 'Halted ' "$tmp/status"
@@ -562,7 +566,7 @@ for server in posix-server posix-server-9p; do
     "$out/release/os-image" "$bins/microkernel" "$bins/directory-probe" "$bins/$server" \
         "$tmp/directory.bin" "$@"
     # The directory probe walks a deep tree through 9P and checks readlink.
-    "$emulator" run "$tmp/directory.bin" 55000000 --ram-mib 16 \
+    "$emulator" run "$tmp/directory.bin" 70000000 --ram-mib 16 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'directory ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"

@@ -8,6 +8,9 @@ use dcpu32_user::{
 
 const EINVAL: u32 = 22;
 
+static mut INPUT: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
+static mut OUTPUT: ReadFrameBuffer<IO_BUFFER_MAX> = ReadFrameBuffer::ZERO;
+
 #[allow(dead_code)]
 pub fn serve(tree: impl Tree) -> i32 {
     run(Session::new(tree, IO_BUFFER_MAX as u32))
@@ -19,9 +22,9 @@ pub fn serve_mounts(tree: impl Tree, capacity: usize) -> i32 {
 }
 
 fn run<T: Tree>(mut session: Session<T>) -> i32 {
-    let mut input = [0; IO_BUFFER_MAX];
-    let mut storage = ReadFrameBuffer::<IO_BUFFER_MAX>::ZERO;
-    let output = &mut storage.bytes;
+    // Each service task runs one session for its lifetime, with one request in flight.
+    let input = unsafe { &mut *core::ptr::addr_of_mut!(INPUT) };
+    let output = unsafe { &mut (*core::ptr::addr_of_mut!(OUTPUT)).bytes };
     while let Some((caller, [request, _, _, capacity])) = receive() {
         let (request, capacity) = (request as usize, capacity as usize);
         let result = input

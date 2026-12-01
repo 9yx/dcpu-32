@@ -58,7 +58,7 @@ impl<T: Copy, const N: usize> Cache<T, N> {
 }
 
 pub(super) struct TmpMount {
-    root: Option<InodeFids>,
+    roots: [Option<InodeFids>; 2],
     inodes: [Option<InodeFids>; NODES],
     names: Cache<Name, 8>,
     attributes: Cache<(TmpNode, Stat), 4>,
@@ -67,7 +67,7 @@ pub(super) struct TmpMount {
 impl TmpMount {
     pub(super) const fn new() -> Self {
         Self {
-            root: None, inodes: [None; NODES],
+            roots: [None; 2], inodes: [None; NODES],
             names: Cache::new(),
             attributes: Cache::new(),
         }
@@ -85,7 +85,7 @@ impl TmpMount {
     }
 
     fn entry(&mut self, node: TmpNode) -> &mut Option<InodeFids> {
-        if node == TmpNode::ROOT { &mut self.root } else { &mut self.inodes[node.0] }
+        if node.is_root() { &mut self.roots[node.0 - NODES] } else { &mut self.inodes[node.0] }
     }
 
     fn range(directory: bool) -> core::ops::Range<usize> {
@@ -94,25 +94,26 @@ impl TmpMount {
 }
 
 impl ArchiveMount<'_> {
-    fn tmp_root(&mut self) -> Result<InodeFids, u32> {
-        if let Some(root) = self.tmp.as_ref().ok_or(EIO)?.root {
+    fn tmp_root(&mut self, node: TmpNode) -> Result<InodeFids, u32> {
+        if let Some(root) = *self.tmp.as_mut().ok_or(EIO)?.entry(node) {
             return Ok(root);
         }
         // The archive and mutable tree share one negotiation and fid space.
         self.root()?;
-        let (anchor, qid) = self.client.attach(0, b"root", b"tmp")?;
+        let export = if node == TmpNode::ROOT { b"tmp" } else { b"shm" };
+        let (anchor, qid) = self.client.attach(0, b"root", export)?;
         if qid.kind & QTDIR == 0 || qid.path & TMP_QID == 0 {
             let _ = self.client.clunk(anchor);
             return Err(EPROTO);
         }
         let root = InodeFids { anchor, qid, io: None };
-        self.tmp.as_mut().ok_or(EIO)?.root = Some(root);
+        *self.tmp.as_mut().ok_or(EIO)?.entry(node) = Some(root);
         Ok(root)
     }
 
     fn fids(&mut self, node: TmpNode) -> Result<InodeFids, u32> {
-        if node == TmpNode::ROOT {
-            self.tmp_root()
+        if node.is_root() {
+            self.tmp_root(node)
         } else {
             self.tmp.as_mut().ok_or(EIO)?.entry(node).ok_or(EBADF)
         }
@@ -122,10 +123,11 @@ impl ArchiveMount<'_> {
         let (fid, qid) = self.walk_from(parent, path)?;
         let _ = self.client.clunk(fid);
         let qid = qid.filter(|qid| qid.path & TMP_QID != 0).ok_or(EPROTO)?;
-        if self.tmp.as_ref().and_then(|tmp| tmp.root).is_some_and(|root| root.qid == qid) {
-            return Ok(TmpNode::ROOT);
+        let tmp = self.tmp.as_ref().ok_or(EIO)?;
+        if let Some(root) = tmp.roots.iter().position(|root| root.is_some_and(|root| root.qid == qid)) {
+            return Ok(TmpNode(NODES + root));
         }
-        self.tmp.as_ref().ok_or(EIO)?.inodes.iter()
+        tmp.inodes.iter()
             .position(|entry| entry.is_some_and(|entry| entry.qid == qid))
             .map(TmpNode).ok_or(EPROTO)
     }
@@ -266,7 +268,7 @@ impl TemporaryPort for ArchiveMount<'_> {
             }
             self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         }
-        let root = self.tmp_root()?.anchor;
+        let root = self.tmp_root(TmpNode::ROOT)?.anchor;
         let node = self.walk_tmp(root, path)?;
         self.tmp.as_mut().ok_or(EIO)?.remember(path, node);
         Ok(node)
@@ -462,7 +464,7 @@ impl TemporaryPort for ArchiveMount<'_> {
             }
             self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         }
-        let root = self.tmp_root()?.qid;
+        let root = self.tmp_root(TmpNode::ROOT)?.qid;
         let entry = self.fids(node)?;
         let mut anchor = entry.anchor;
         let mut child = entry.qid;

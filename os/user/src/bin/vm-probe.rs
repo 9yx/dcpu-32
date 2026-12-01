@@ -16,6 +16,9 @@ use dcpu32_user::{
          MS_ASYNC, MS_INVALIDATE, MS_SYNC, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE},
 };
 
+#[path = "probes/named_memory.rs"]
+mod named_memory;
+
 const PAGE: usize = PAGE_SIZE as usize;
 const PRIVATE: u32 = MAP_PRIVATE | MAP_ANONYMOUS;
 const RW: u32 = PROT_READ | PROT_WRITE;
@@ -165,6 +168,15 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
             assert_tmp_slot_available();
             exit(0);
         }
+        if args.get(1) == Some(b"shm-cloexec".as_slice()) {
+            named_memory::after_exec();
+            exit(0);
+        }
+        if args.get(1) == Some(b"named-memory".as_slice()) {
+            unsafe { named_memory::check() };
+            let message = b"named memory ok\n";
+            exit(i32::from(write(1, message) != Ok(message.len())));
+        }
         assert_eq!(args.get(1), Some(b"after-exec".as_slice()));
         assert_eq!(getrlimit(RLIMIT_AS), Ok(EXEC_LIMIT));
         assert_eq!(unsafe { sigaltstack(None) }, Ok(SignalStack::DISABLED));
@@ -179,6 +191,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
     unsafe { check_virtual_size() };
     unsafe { mappings() };
     unsafe { shared_mappings() };
+    unsafe { named_memory::check() };
     unsafe { file_mappings() };
     unsafe { shared_tmp_file() };
     unsafe { last_shared_mapping_times() };

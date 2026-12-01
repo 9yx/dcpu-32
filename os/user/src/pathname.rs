@@ -331,6 +331,15 @@ pub(crate) enum EntryName<'a> {
     },
 }
 
+pub(crate) fn shared_memory_name(name: &[u8]) -> Result<&[u8], u32> {
+    let member = name.strip_prefix(b"/").ok_or(EINVAL)?;
+    if matches!(member, b"" | b"." | b"..") || member.contains(&b'/') || member.contains(&0) {
+        return Err(EINVAL);
+    }
+    crate::tmpfs::TmpFs::check_name(member)?;
+    Ok(member)
+}
+
 impl ResolvedEntry<'_> {
     pub(crate) fn existing(&self) -> Result<Node, u32> {
         let (node, _, directory, _) = self.parts();

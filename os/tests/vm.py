@@ -26,11 +26,11 @@ with tempfile.TemporaryDirectory() as temporary:
     for image in images:
         for cache in ([], ["--no-cache"]):
             result = subprocess.run(
-                [emulator, "run", image, "35000000", "--ram-mib", "16",
+                [emulator, "run", image, "45000000", "--ram-mib", "16",
                  "--disk-ro", disk, "--console", *cache],
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
             )
             assert result.returncode == 0, result
             assert result.stdout == b"vm ok\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("anonymous, private file, shared archive and shared tmpfs mappings passed in each profile and cache mode")
+print("anonymous, private file, shared archive, shared tmpfs and POSIX named shared memory passed in each profile and cache mode")

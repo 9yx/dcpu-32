@@ -562,6 +562,18 @@ pub fn openat(dirfd: i32, path: &[u8], flags: u32, mode: u32) -> Result<i32, u32
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn shm_open(name: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
+    crate::pathname::shared_memory_name(name)?;
+    path_at(SHM_OPEN, crate::AT_FDCWD, name, flags, mode).map(|fd| fd as i32)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn shm_unlink(name: &[u8]) -> Result<(), u32> {
+    crate::pathname::shared_memory_name(name)?;
+    path_at(SHM_UNLINK, crate::AT_FDCWD, name, 0, 0).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
     stage_inspection_path(path)?;
     stat_result(STAT_FETCH, 0)

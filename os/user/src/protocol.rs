@@ -177,6 +177,9 @@ pub(crate) const MSYNC: u32 = 115;
 pub(crate) const FALLOCATE: u32 = 116;
 pub(crate) const PREAD_VECTOR: u32 = 117;
 pub(crate) const PWRITE_VECTOR: u32 = 118;
+// The *at grant carries flags, mode, and the shared memory name.
+pub(crate) const SHM_OPEN: u32 = 119;
+pub(crate) const SHM_UNLINK: u32 = 120;
 
 pub(crate) const fn terminal_path(device: crate::terminal::TerminalDevice) -> &'static core::ffi::CStr {
     use crate::terminal::TerminalDevice;

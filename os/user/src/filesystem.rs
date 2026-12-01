@@ -661,6 +661,16 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
+    pub(crate) fn shared_memory_entry<'b>(&mut self, name: &'b [u8]) -> Result<ResolvedEntry<'b>, u32> {
+        let parent = TmpNode::SHM_ROOT;
+        let node = match self.temp().walk_child(parent, name) {
+            Ok(node) => Some(Node::Tmp(node)),
+            Err(ENOENT) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(ResolvedEntry::Child { parent: Node::Tmp(parent), name, node })
+    }
+
     pub(crate) fn open(
         &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, flags: u32, mode: u32,
         live: impl Fn() -> u32, open_terminal: impl FnOnce() -> Result<(), u32>,

@@ -27,7 +27,7 @@ pub(crate) use exec::encode_c_arguments;
 pub use termination::{atexit, exit, _Exit};
 pub use stdio::*;
 pub use temporary::{mkdtemp, mkstemp};
-pub use vm::{mmap, mprotect, munmap};
+pub use vm::{mmap, mprotect, munmap, shm_open, shm_unlink};
 pub use walk::nftw;
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};

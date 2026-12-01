@@ -25,6 +25,11 @@ pub struct TmpNode(pub(crate) usize);
 
 impl TmpNode {
     pub(crate) const ROOT: Self = Self(NODES);
+    pub(crate) const SHM_ROOT: Self = Self(NODES + 1);
+
+    pub(crate) fn is_root(self) -> bool {
+        self.0 >= NODES
+    }
 
     pub(crate) fn path_limit(self, limit: VolumeLimit) -> u32 {
         match limit {
@@ -43,7 +48,7 @@ impl TmpNode {
     }
 
     pub(crate) fn pin(self) -> u32 {
-        if self == Self::ROOT { 0 } else { 1u32 << self.0 }
+        if self.is_root() { 0 } else { 1u32 << self.0 }
     }
 }
 
@@ -63,6 +68,7 @@ impl Inode {
         times: [Timespec::new(0, 0); 3],
     };
     const ROOT: Self = Self { number: 1, access: FileAccess::root(S_IFDIR | 0o777), ..Self::EMPTY };
+    const SHM_ROOT: Self = Self { number: 2, access: FileAccess::root(S_IFDIR | 0o1777), ..Self::EMPTY };
 
     fn set_modified(&mut self, now: Timespec) {
         self.times[1] = now;
@@ -91,7 +97,7 @@ impl Entry {
 
 pub(crate) struct TmpFs<'a> {
     nodes: [Inode; NODES],
-    root: Inode,
+    roots: [Inode; 2],
     entries: [Entry; ENTRIES],
     next_inode: u64,
     ram: Ram<'a>,
@@ -101,8 +107,8 @@ pub(crate) struct TmpFs<'a> {
 impl<'a> TmpFs<'a> {
     pub(crate) const fn new(ram: &'a mut [u8]) -> Self {
         Self {
-            nodes: [Inode::EMPTY; NODES], root: Inode::ROOT, entries: [Entry::EMPTY; ENTRIES],
-            next_inode: 2, ram: Ram::Private(ram), clock: || Ok(Timespec::new(0, 0)),
+            nodes: [Inode::EMPTY; NODES], roots: [Inode::ROOT, Inode::SHM_ROOT], entries: [Entry::EMPTY; ENTRIES],
+            next_inode: 3, ram: Ram::Private(ram), clock: || Ok(Timespec::new(0, 0)),
         }
     }
 
@@ -134,7 +140,7 @@ impl<'a> TmpFs<'a> {
         }
         Self::check_name(name)?;
         if name == b".." {
-            return if parent == TmpNode::ROOT {
+            return if parent.is_root() {
                 Ok(parent)
             } else {
                 self.directory_entry(parent).map(|entry| entry.parent)
@@ -336,7 +342,7 @@ impl<'a> TmpFs<'a> {
     }
 
     fn check_move(&self, node: TmpNode, mut parent: TmpNode) -> Result<(), u32> {
-        while parent != TmpNode::ROOT {
+        while !parent.is_root() {
             if parent == node {
                 return Err(EINVAL);
             }
@@ -346,11 +352,11 @@ impl<'a> TmpFs<'a> {
     }
 
     fn attached(&self, node: TmpNode) -> bool {
-        node == TmpNode::ROOT || self.nodes[node.0].links != 0
+        node.is_root() || self.nodes[node.0].links != 0
     }
 
     fn inode(&self, node: TmpNode) -> &Inode {
-        if node == TmpNode::ROOT { &self.root } else { &self.nodes[node.0] }
+        if node.is_root() { &self.roots[node.0 - NODES] } else { &self.nodes[node.0] }
     }
 
     pub(crate) fn access(&self, node: TmpNode) -> FileAccess {
@@ -358,7 +364,7 @@ impl<'a> TmpFs<'a> {
     }
 
     fn inode_mut(&mut self, node: TmpNode) -> &mut Inode {
-        if node == TmpNode::ROOT { &mut self.root } else { &mut self.nodes[node.0] }
+        if node.is_root() { &mut self.roots[node.0 - NODES] } else { &mut self.nodes[node.0] }
     }
 
     pub(crate) fn chmod(&mut self, node: TmpNode, mode: u32, now: Timespec) {
@@ -437,7 +443,7 @@ impl<'a> TmpFs<'a> {
         &self, mut node: TmpNode, mount: &[u8], output: &'b mut [u8],
     ) -> Result<&'b [u8], u32> {
         let mut start = output.len();
-        while node != TmpNode::ROOT {
+        while !node.is_root() {
             let entry = self.directory_entry(node)?;
             let name = start.checked_sub(entry.len).ok_or(ENAMETOOLONG)?;
             output[name..start].copy_from_slice(&entry.name[..entry.len]);
@@ -549,6 +555,8 @@ impl<'a> TmpFs<'a> {
         }
         let parent_inode = if node == TmpNode::ROOT {
             mount_parent
+        } else if node == TmpNode::SHM_ROOT {
+            self.inode(node).number
         } else {
             self.inode(self.directory_entry(node)?.parent).number
         };

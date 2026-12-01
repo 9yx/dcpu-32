@@ -41,6 +41,7 @@ pub const SC_PAGESIZE: i32 = 51;
 pub const SC_PAGE_SIZE: i32 = SC_PAGESIZE;
 pub const SC_RTSIG_MAX: i32 = 59;
 pub const SC_SAVED_IDS: i32 = 60;
+pub const SC_SHARED_MEMORY_OBJECTS: i32 = 64;
 pub const SC_SIGQUEUE_MAX: i32 = 66;
 pub const SC_STREAM_MAX: i32 = 71;
 pub const SC_SYMLOOP_MAX: i32 = 72;
@@ -62,7 +63,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_TIMER_MAX => TIMER_MAX,
         SC_IOV_MAX => IO_VECTOR_MAX,
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
-        SC_MONOTONIC_CLOCK => 202405,
+        SC_MONOTONIC_CLOCK | SC_SHARED_MEMORY_OBJECTS => 202405,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
         #[cfg(target_arch = "dcpu32")]
@@ -121,6 +122,7 @@ mod tests {
             ("PAGESIZE", SC_PAGESIZE),
             ("RTSIG_MAX", SC_RTSIG_MAX),
             ("SAVED_IDS", SC_SAVED_IDS),
+            ("SHARED_MEMORY_OBJECTS", SC_SHARED_MEMORY_OBJECTS),
             ("SIGQUEUE_MAX", SC_SIGQUEUE_MAX),
             ("STREAM_MAX", SC_STREAM_MAX),
             ("SYMLOOP_MAX", SC_SYMLOOP_MAX),

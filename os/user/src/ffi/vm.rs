@@ -1,5 +1,23 @@
 //! POSIX virtual-memory signatures for the guest C ABI.
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_char, c_int, c_uint, c_void};
+
+/// # Safety
+/// `name` points to a readable NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn shm_open(name: *const c_char, flags: c_int, mode: c_uint) -> c_int {
+    unsafe { super::bounded_string(name, crate::tmpfs::NAME_BYTES + 2, crate::ENAMETOOLONG) }
+        .and_then(|name| crate::shm_open(name, flags as u32, mode))
+        .unwrap_or_else(|error| super::failure(error as c_int) as c_int)
+}
+
+/// # Safety
+/// `name` points to a readable NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    unsafe { super::bounded_string(name, crate::tmpfs::NAME_BYTES + 2, crate::ENAMETOOLONG) }
+        .and_then(crate::shm_unlink)
+        .map_or_else(|error| super::failure(error as c_int) as c_int, |()| 0)
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn mmap(
