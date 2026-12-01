@@ -3,10 +3,11 @@ use core::ffi::CStr;
 
 use crate::{
     allocator::Buffer,
-    chdir, close, dirent::DirEntry, fstat, fstatat, getcwd, lseek, open, openat, read_dir,
+    chdir, client::directory_position, close, dirent::DirEntry, fstat, fstatat, getcwd, open,
+    openat, read_dir,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT}, EACCES, EAGAIN, EINVAL, EIO, EMFILE, ENAMETOOLONG,
-    ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY, PATH_MAX, SEEK_CUR, SEEK_SET,
+    ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY, PATH_MAX,
 };
 
 pub const FTW_PHYS: u32 = 1;
@@ -184,7 +185,7 @@ impl From<Stat> for Identity {
 struct Level {
     path: Position,
     identity: Identity,
-    cookie: i64,
+    cookie: u64,
 }
 
 struct Directory(i32);
@@ -305,7 +306,7 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control> Walker<F> {
 
     fn suspend_directory(&mut self) -> Result<(), u32> {
         if let Some(parent) = self.directory.take() {
-            self.levels.last_mut().ok_or(EIO)?.cookie = lseek(parent.0, 0, SEEK_CUR)?;
+            self.levels.last_mut().ok_or(EIO)?.cookie = directory_position(parent.0, None)?;
         }
         Ok(())
     }
@@ -370,7 +371,7 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control> Walker<F> {
         while let Some(&level) = self.levels.last() {
             if self.directory.is_none() {
                 let directory = self.reopen()?;
-                lseek(directory.0, level.cookie, SEEK_SET)?;
+                directory_position(directory.0, Some(level.cookie))?;
                 self.directory = Some(directory);
             }
             let fd = self.directory.as_ref().unwrap().0;
