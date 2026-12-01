@@ -94,6 +94,7 @@ impl Terminal {
             Break if control => self.answerback.clone(),
             Break => Vec::new(),
             Backspace => vec![if self.backarrow_bs { 8 } else { 127 }],
+            Tab if shift && !vt52 => [csi, b"Z"].concat(),
             Tab => vec![9],
             Escape => vec![27],
             Up | Down | Right | Left => {

@@ -211,6 +211,7 @@ fn keyboard(term: &Terminal, event: KeyEvent) -> (bool, Vec<u8>) {
         return (true, vec![]);
     }
     let m = event.modifiers;
+    let shift = m.contains(KeyModifiers::SHIFT) || event.code == KeyCode::BackTab;
     let control = m.contains(KeyModifiers::CONTROL);
     let alt = m.contains(KeyModifiers::ALT);
     // On Unix crossterm decodes the legacy byte 0x1d as Ctrl+5.
@@ -244,7 +245,7 @@ fn keyboard(term: &Terminal, event: KeyEvent) -> (bool, Vec<u8>) {
     };
     (
         true,
-        term.encode_modified_key(key, m.contains(KeyModifiers::SHIFT), alt, control),
+        term.encode_modified_key(key, shift, alt, control),
     )
 }
 
@@ -333,6 +334,18 @@ impl Drop for Tty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backtab_uses_the_guest_control_encoding() {
+        let mut term = Terminal::default();
+        let event = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(keyboard(&term, event).1, b"\x1b[Z");
+        term.feed(b"\x1b G");
+        assert_eq!(keyboard(&term, event).1, b"\x9bZ");
+        assert_eq!(keyboard(&term, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).1, b"\t");
+        term.feed(b"\x1b[2h");
+        assert!(keyboard(&term, event).1.is_empty());
+    }
 
     #[test]
     fn status_line_is_drawn_below_the_page_and_can_hold_the_cursor() {

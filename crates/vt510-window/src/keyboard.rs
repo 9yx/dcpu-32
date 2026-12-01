@@ -103,6 +103,10 @@ mod tests {
             keydown(&t, Some(Scancode::Kp5), None, Mod::NOMOD),
             Some(b"\x1bOu".to_vec())
         );
+        assert_eq!(
+            keydown(&t, None, Some(Keycode::Tab), Mod::LSHIFTMOD),
+            Some(b"\x1b[Z".to_vec())
+        );
         assert_eq!(keydown(&t, None, Some(Keycode::A), Mod::NOMOD), None);
         assert_eq!(
             keydown(&t, None, Some(Keycode::C), Mod::LCTRLMOD),
