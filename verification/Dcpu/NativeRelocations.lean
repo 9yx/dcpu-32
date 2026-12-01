@@ -57,19 +57,23 @@ theorem pc18_encodable (pc field : Word) :
     let target := relativeTarget pc 18 (field.toNat % 2^18)
     let delta := target - (pc + 4)
     delta &&& 3 = 0 ∧ (delta < 0x80000 ∨ 0xfff80000 ≤ delta) := by
-  dsimp only
-  unfold relativeTarget
-  have h := sx_field (n := 17) (by decide) field
-  bv_decide
+  dsimp only [relativeTarget]
+  rw [UInt32.add_comm (pc + 4), UInt32.add_sub_cancel]
+  rw [← UInt32.toNat_inj, UInt32.lt_iff_toNat_lt, UInt32.le_iff_toNat_le]
+  simp [sx, UInt32.toNat_mul]
+  rw [show (3 : Nat) = 2^2 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]
+  split <;> omega
 
 /-- PC26 has the same alignment requirement and a signed 28-bit byte range. -/
 theorem pc26_encodable (pc field : Word) :
     let target := relativeTarget pc 26 (field.toNat % 2^26)
     let delta := target - (pc + 4)
     delta &&& 3 = 0 ∧ (delta < 0x8000000 ∨ 0xf8000000 ≤ delta) := by
-  dsimp only
-  unfold relativeTarget
-  have h := sx_field (n := 25) (by decide) field
-  bv_decide
+  dsimp only [relativeTarget]
+  rw [UInt32.add_comm (pc + 4), UInt32.add_sub_cancel]
+  rw [← UInt32.toNat_inj, UInt32.lt_iff_toNat_lt, UInt32.le_iff_toNat_le]
+  simp [sx, UInt32.toNat_mul]
+  rw [show (3 : Nat) = 2^2 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]
+  split <;> omega
 
 end Dcpu.NativeRelocations
