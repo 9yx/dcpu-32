@@ -569,7 +569,9 @@ impl Terminal {
                 self.reply(&format!("{rows};{cols};1;{top};{page};\"w"), out);
             }
             (b'?', [0, 0], b'n') if c.params() == [25] && self.conformance == 64 => self.reply("?21n", out),
-            (b'?', [0, 0], b'n') if p == 26 && self.conformance != 61 => self.reply("?27;0;0;5n", out),
+            (b'?', [0, 0], b'n') if c.params() == [26] && self.conformance >= 62 => {
+                self.reply(if self.conformance == 64 { "?27;0;0;5n" } else { "?27;0n" }, out);
+            }
             (b'?', [0, 0], b'n') if c.params() == [75] => {
                 self.reply(if self.integrity_reported { "?70n" } else { "?73n" }, out);
                 self.integrity_reported = true;
@@ -788,6 +790,22 @@ mod tests {
         assert_eq!(t.feed(b"\x1b[!p\x1b G\x9b?75n"), b"\x9b?70n");
         assert_eq!(t.feed(b"\x1bc\x1b[?75n"), b"\x1b[?73n");
         assert_eq!(t.feed(b"\x1b[63;2\"p\x9b?75n"), b"\x9b?73n");
+    }
+
+    #[test]
+    fn keyboard_report_matches_conformance_level() {
+        let mut t = Terminal::default();
+        for (level, expected) in [
+            (61, &b""[..]),
+            (62, b"\x1b[?27;0n"),
+            (63, b"\x1b[?27;0n"),
+            (64, b"\x1b[?27;0;0;5n"),
+        ] {
+            t.feed(format!("\x1b[{level};1\"p").as_bytes());
+            assert_eq!(t.feed(b"\x1b[?26n"), expected);
+            assert!(t.feed(b"\x1b[?26;1n").is_empty());
+        }
+        assert_eq!(t.feed(b"\x1b G\x9b?26n"), b"\x9b?27;0;0;5n");
     }
 
     #[test]
