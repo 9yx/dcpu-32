@@ -9,7 +9,7 @@ use dcpu32_user::{
     ffi::{
         __dcpu_errno_location, clearerr, fclose, fdopen, feof, ferror, fflush, fgetc, fgetpos, fgets,
         fileno, fmemopen, fopen, fputc, fread, freopen, fseek, fseeko, fsetpos, ftell, ftello, fwrite, rewind,
-        dprintf, fprintf, mkdtemp, mkstemp, setvbuf, snprintf, ungetc, _Exit,
+        dprintf, fprintf, mkdtemp, mkstemp, setvbuf, snprintf, tmpfile, ungetc, _Exit,
     },
 };
 
@@ -27,6 +27,7 @@ fn run() -> i32 {
         pipe_streams();
         formatted();
         temporary_names();
+        temporary_stream();
     }
     let message = b"stdio ok\n";
     i32::from(write(1, message) != Ok(message.len()))
@@ -163,6 +164,51 @@ unsafe fn temporary_names() {
     unlink(&path[..path.len() - 1]).unwrap();
     unlink(&child_path[..child_path.len() - 1]).unwrap();
     umask(old_mask).unwrap();
+}
+
+unsafe fn temporary_stream() {
+    use dcpu32_user::{dirent::DirEntry, read_dir, EMFILE, O_RDONLY};
+    use dcpu32_user::resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE};
+
+    let mask = umask(0).unwrap();
+    let a = tmpfile();
+    let b = tmpfile();
+    assert!(!a.is_null() && !b.is_null());
+    let fd = fileno(a);
+    let info = fstat(fd).unwrap();
+    assert_eq!(info.st_mode & 0o777, 0o600);
+    assert_eq!(info.st_nlink, 0);
+    assert_eq!(fstat(fileno(b)).unwrap().st_nlink, 0);
+    assert_ne!(info.st_ino, fstat(fileno(b)).unwrap().st_ino);
+    assert_eq!(fclose(b), 0);
+    umask(mask).unwrap();
+
+    let data = b"abc\0def";
+    assert_eq!(fwrite(data.as_ptr().cast(), 1, data.len(), a), data.len());
+    assert_eq!(fseek(a, 0, SEEK_SET as i32), 0);
+    let mut buffer = [0; 7];
+    assert_eq!(fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), a), buffer.len());
+    assert_eq!(&buffer, data);
+    let alias = dup(fd).unwrap();
+    assert_eq!(fclose(a), 0);
+    assert_eq!(fstat(fd), Err(EBADF));
+    assert_eq!(fstat(alias).unwrap().st_nlink, 0);
+    lseek(alias, 0, SEEK_SET).unwrap();
+    assert_eq!(read(alias, &mut buffer), Ok(buffer.len()));
+    assert_eq!(&buffer, data);
+    close(alias).unwrap();
+
+    let dir = open(b"/tmp", O_RDONLY).unwrap();
+    let limit = getrlimit(RLIMIT_NOFILE).unwrap();
+    setrlimit(RLIMIT_NOFILE, Rlimit { rlim_cur: 3, ..limit }).unwrap();
+    assert!(tmpfile().is_null());
+    assert_eq!(__dcpu_errno_location().read(), EMFILE as i32);
+    setrlimit(RLIMIT_NOFILE, limit).unwrap();
+    let mut entry = [DirEntry::EMPTY];
+    while read_dir(dir, &mut entry, 0).unwrap() != 0 {
+        assert!(!entry[0].name().starts_with(b".tmpfile-"));
+    }
+    close(dir).unwrap();
 }
 
 unsafe fn formatted() {

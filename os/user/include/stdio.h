@@ -37,6 +37,7 @@ extern FILE *stderr;
 
 char *ctermid(char *buffer);
 FILE *fopen(const char *path, const char *mode);
+FILE *tmpfile(void);
 FILE *fmemopen(void *buffer, size_t capacity, const char *mode);
 FILE *fdopen(int fd, const char *mode);
 FILE *freopen(const char *path, const char *mode, FILE *stream);

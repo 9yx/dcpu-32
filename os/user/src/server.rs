@@ -965,7 +965,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             PWRITE_VECTOR if header == PWRITE_VECTOR => self.positioned_vector_offset(caller, false)
                 .and_then(|offset| self.write_buffer(caller, fd, hi as usize, true, Some(offset), &mut put)),
             op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
-                | SHM_OPEN | SHM_UNLINK | SEM_UNLINK)
+                | SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE)
                 if header == op || op == FCHOWNAT =>
             {
                 self.operate_at(caller, header, fd as i32, hi as usize)
@@ -1364,7 +1364,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let op = header & 0xffff;
         let mut message = [0; AT_PATH_HEADER + PATH_MAX - 1];
         if total == AT_PATH_HEADER {
-            return Err(if matches!(op, SHM_OPEN | SHM_UNLINK | SEM_UNLINK) { EINVAL } else { ENOENT });
+            return Err(if matches!(op, SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE) { EINVAL } else { ENOENT });
         }
         let input = message.get_mut(..total).ok_or(ENAMETOOLONG)?;
         if input.len() < AT_PATH_HEADER {
@@ -1377,7 +1377,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if path.contains(&0) || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN) && second != 0) {
             return Err(EINVAL);
         }
-        if matches!(op, SHM_OPEN | SHM_UNLINK | SEM_UNLINK) {
+        if matches!(op, SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE) {
             if dirfd != AT_FDCWD {
                 return Err(EINVAL);
             }
@@ -1387,6 +1387,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             if first != 0 {
                 return Err(EINVAL);
+            }
+            if op == TMPFILE {
+                return self.open_temporary_file(name);
             }
             use crate::tmpfs::TmpNode;
             let root = if op == SHM_UNLINK { TmpNode::SHM_ROOT } else { TmpNode::SEM_ROOT };
@@ -1461,6 +1464,23 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             _ => Err(EINVAL),
         }
+    }
+
+    fn open_temporary_file(&mut self, name: &[u8]) -> Result<u32, u32> {
+        use crate::{filesystem::OpenTarget, pathname::ResolvedEntry, tmpfs::TmpNode};
+
+        const FLAGS: u32 = O_RDWR | O_CREAT | O_EXCL;
+        // Reserve descriptor slots before creating anything. Ordinary namespace
+        // requests cannot interleave between the exclusive create and unlink.
+        self.descriptors.open(FLAGS, self.files, |files| {
+            let found = self.fs.named_object_entry(TmpNode::ROOT, name)?;
+            let target = self.fs.open(found, self.credentials, FLAGS, 0o600,
+                || files.tmp_pins() | self.process_pins, || Err(EINVAL))?;
+            let OpenTarget::File(node) = target else { return Err(EIO); };
+            let created = ResolvedEntry::Child { parent: Node::Tmp(TmpNode::ROOT), name, node: Some(node) };
+            self.fs.remove(created, self.credentials, false)?;
+            Ok(OpenTarget::File(node))
+        }).map(|opened| opened.fd)
     }
 
     fn open_shared_memory(&mut self, name: &[u8], flags: u32, mode: u32) -> Result<u32, u32> {

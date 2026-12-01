@@ -16,6 +16,15 @@ pub fn mkstemp(template: &mut [u8]) -> Result<i32, u32> {
     })
 }
 
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn unnamed_file() -> Result<i32, u32> {
+    let mut name = *b"/.tmpfile-XXXXXX";
+    create_name(&mut name, seed()?, |path| {
+        crate::client::path_at(crate::protocol::TMPFILE, crate::AT_FDCWD, path, 0, 0)
+            .map(|fd| fd as i32)
+    })
+}
+
 /// Replace the last six `X` bytes and create a new directory with requested
 /// permissions `0700`, subject to umask.
 #[cfg(target_arch = "dcpu32")]

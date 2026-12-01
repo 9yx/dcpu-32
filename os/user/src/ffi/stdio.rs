@@ -262,6 +262,15 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
 }
 
 #[no_mangle]
+pub extern "C" fn tmpfile() -> *mut File {
+    report((|| {
+        let index = free_slot()?;
+        let fd = crate::temporary::unnamed_file()?;
+        Ok(from_fd(index, fd, READ | WRITE))
+    })(), ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     report((|| {
         let mode = open_mode(unsafe { c_string(mode) }?)?;
