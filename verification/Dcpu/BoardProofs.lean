@@ -31,6 +31,19 @@ theorem irq_ack_selected (b : Board) (ack : Word) (valid : ack ≤ 7) :
         done := b.done && (ack &&& 4 == 0) } := by
   simp [Board.writePort, guard, valid]
 
+/-- Timer ticks and received bytes update disjoint device state, including on RX overflow. -/
+theorem timer_uart_input_commute (b : Board) (delta : UInt64) (byte : UInt8) :
+    (b.input (.tick delta)).input (.rx byte) = (b.input (.rx byte)).input (.tick delta) := by
+  by_cases full : b.rx.length ≥ 256 <;> simp [Board.input, full]
+
+/-- At one instruction boundary, an adjacent tick and receive can exchange positions
+    inside any event batch without changing the state the CPU observes. -/
+theorem input_batch_timer_uart_commute (s : State) (before after : List Event)
+    (delta : UInt64) (byte : UInt8) :
+    inputs s (before ++ .tick delta :: .rx byte :: after) =
+      inputs s (before ++ .rx byte :: .tick delta :: after) := by
+  simp only [inputs, List.foldl_append, List.foldl_cons, timer_uart_input_commute]
+
 /-- Reception appends a byte below capacity and preserves the whole FIFO on overflow. -/
 theorem uart_receive (b : Board) (byte : UInt8) :
     b.input (.rx byte) =

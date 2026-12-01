@@ -271,6 +271,31 @@ def suite():
     """, {"phase": 2, "R8": 7, "R9": 0, "R10": 6, "EX": 6,
           "Y": 2, "Z": 2, "I": 91, "J": 0, "ip": 0},
         events=((0, "rx", 91),), sectors=1)
+    timer_uart = """
+        LUI A,0x3fffc0
+        LUI B,0x3fffc4
+        LUI C,0x3fffc8
+        ADDI X,ZERO,3
+        STW X,[A+12]
+        ADDI X,ZERO,1
+        STW X,[C+12]
+        STW X,[B+8]
+        STW X,[B+16]
+        LDW R8,[A+16]
+        LDW Y,[C]
+        LDW Z,[C]
+        LDW R9,[A+16]
+        STW X,[A+20]
+        LDW R10,[A+16]
+        HALT
+    """
+    for name, first_events in [
+        ("timer-before-uart-at-boundary", ((9, "tick", 1), (9, "rx", 0x51))),
+        ("uart-before-timer-at-boundary", ((9, "rx", 0x51), (9, "tick", 1))),
+    ]:
+        yield Case(name, timer_uart,
+                   {"phase": 2, "R8": 3, "Y": 0x51, "Z": 0x82, "R9": 1, "R10": 0, "ip": 0},
+                   events=first_events + ((9, "rx", 0x82),), rows=16)
     timer_wrap = """
         LI A,0xffff1000
         LI B,0xffff0000
