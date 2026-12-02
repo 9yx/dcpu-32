@@ -1,53 +1,66 @@
-//! C process termination for the guest's single-threaded address spaces.
-use core::{ffi::{c_char, c_int, c_uint}, ptr};
-use crate::config::ATEXIT_MAX;
+//! Process-local LIFO callbacks shared by the guest's threads.
+use core::{ffi::{c_char, c_int, c_uint}, mem, sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed, Release}}};
+use crate::{allocator::with_heap_lock, config::ATEXIT_MAX};
 
 type Handler = unsafe extern "C" fn();
 
 struct Handlers {
-    entries: [Option<Handler>; ATEXIT_MAX],
-    count: usize,
+    entries: [AtomicUsize; ATEXIT_MAX],
+    count: AtomicUsize,
 }
 
 impl Handlers {
-    const EMPTY: Self = Self { entries: [None; ATEXIT_MAX], count: 0 };
+    const EMPTY: Self = Self {
+        entries: [const { AtomicUsize::new(0) }; ATEXIT_MAX],
+        count: AtomicUsize::new(0),
+    };
 
-    fn push(&mut self, handler: Option<Handler>) -> c_int {
-        if handler.is_none() || self.count == ATEXIT_MAX {
-            return -1;
+    fn push(&self, handler: Option<Handler>) -> c_int {
+        let Some(handler) = handler else { return -1; };
+        // One publisher at a time, including across the fork snapshot. A
+        // terminating thread may pop the old top before we publish our entry.
+        with_heap_lock(|| loop {
+            let count = self.count.load(Acquire);
+            if count == ATEXIT_MAX { return -1; }
+            self.entries[count].store(handler as usize, Relaxed);
+            if self.count.compare_exchange(count, count + 1, Release, Relaxed).is_ok() {
+                return 0;
+            }
+        })
+    }
+
+    fn pop(&self) -> Option<Handler> {
+        loop {
+            let count = self.count.load(Acquire);
+            let top = count.checked_sub(1)?;
+            let address = self.entries[top].load(Relaxed);
+            if self.count.compare_exchange(count, top, Release, Relaxed).is_ok() {
+                // Publication initializes every slot below count with a C function.
+                return Some(unsafe { mem::transmute::<usize, Handler>(address) });
+            }
         }
-        self.entries[self.count] = handler;
-        self.count += 1;
-        0
     }
 
-    fn pop(&mut self) -> Option<Handler> {
-        self.count = self.count.checked_sub(1)?;
-        self.entries[self.count].take()
-    }
-
-    // Keep no reference to the stack across a callback, which may register
-    // another handler to run next.
-    unsafe fn run(stack: *mut Self) {
-        while let Some(handler) = unsafe { (*stack).pop() } {
+    fn run(&self) {
+        while let Some(handler) = self.pop() {
             unsafe { handler() };
         }
     }
 }
 
-static mut EXIT_HANDLERS: Handlers = Handlers::EMPTY;
-static mut QUICK_EXIT_HANDLERS: Handlers = Handlers::EMPTY;
+static EXIT_HANDLERS: Handlers = Handlers::EMPTY;
+static QUICK_EXIT_HANDLERS: Handlers = Handlers::EMPTY;
 
 /// # Safety
 /// A non-null callback must remain callable until normal process termination.
 #[no_mangle]
 pub unsafe extern "C" fn atexit(handler: Option<Handler>) -> c_int {
-    unsafe { (*ptr::addr_of_mut!(EXIT_HANDLERS)).push(handler) }
+    EXIT_HANDLERS.push(handler)
 }
 
 #[no_mangle]
 pub extern "C" fn exit(status: c_int) -> ! {
-    unsafe { Handlers::run(ptr::addr_of_mut!(EXIT_HANDLERS)) };
+    EXIT_HANDLERS.run();
     super::stdio::flush_at_exit();
     _Exit(status)
 }
@@ -56,12 +69,12 @@ pub extern "C" fn exit(status: c_int) -> ! {
 /// A non-null callback must remain callable until quick process termination.
 #[no_mangle]
 pub unsafe extern "C" fn at_quick_exit(handler: Option<Handler>) -> c_int {
-    unsafe { (*ptr::addr_of_mut!(QUICK_EXIT_HANDLERS)).push(handler) }
+    QUICK_EXIT_HANDLERS.push(handler)
 }
 
 #[no_mangle]
 pub extern "C" fn quick_exit(status: c_int) -> ! {
-    unsafe { Handlers::run(ptr::addr_of_mut!(QUICK_EXIT_HANDLERS)) };
+    QUICK_EXIT_HANDLERS.run();
     _Exit(status)
 }
 
