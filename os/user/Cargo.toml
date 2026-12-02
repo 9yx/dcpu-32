@@ -109,6 +109,24 @@ test = false
 bench = false
 
 [[bin]]
+name = "termios-speed-probe"
+path = "src/bin/termios-speed-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "semaphore-probe"
+path = "src/bin/semaphore-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "strings-probe"
+path = "src/bin/strings-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "file-probe"
 path = "src/bin/file-probe.rs"
 test = false
