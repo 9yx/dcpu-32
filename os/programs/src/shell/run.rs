@@ -342,6 +342,22 @@ impl Shell<'_> {
         self.status
     }
 
+    #[inline(never)]
+    fn prompt(&mut self, name: &[u8], default: &[u8]) {
+        let mut expansion = self.expansion(false, None, None);
+        let Bindings::Read(view) = expansion.variables else { unreachable!() };
+        let Some(template) = view.value(name) else {
+            let _ = write_all(2, default);
+            return;
+        };
+        let mut output = [0; MAX_LINE];
+        let text = match syntax::expand_here(template, &mut expansion, &mut output) {
+            Ok(len) => &output[..len],
+            Err(_) => template,
+        };
+        let _ = write_all(2, text);
+    }
+
     fn read_commands(&mut self, input: CommandInput<'_>, prompt: bool, interactive: bool) -> Flow {
         self.read_input(input, prompt, interactive, InputPass::Execute)
     }
@@ -354,7 +370,7 @@ impl Shell<'_> {
             if prompt {
                 INTERRUPTED.store(false, Ordering::Relaxed);
                 foreground::notify(&mut self.jobs);
-                let _ = write_all(2, b"$ ");
+                self.prompt(b"PS1", b"$ ");
             }
             let mut used = 0;
             loop {
@@ -406,7 +422,7 @@ impl Shell<'_> {
                     Err(Error::EscapedNewline) if !eof => {
                         used -= 1;
                         if prompt {
-                            let _ = write_all(2, self.variables.view().value(b"PS2").unwrap_or(b"> "));
+                            self.prompt(b"PS2", b"> ");
                         }
                         continue;
                     }
@@ -414,7 +430,7 @@ impl Shell<'_> {
                         command_line[used] = b'\n';
                         used += 1;
                         if prompt {
-                            let _ = write_all(2, self.variables.view().value(b"PS2").unwrap_or(b"> "));
+                            self.prompt(b"PS2", b"> ");
                         }
                         continue;
                     }

@@ -110,6 +110,10 @@ printf 'job-probe stdin-flags\n' | { job-probe nonblock-stdin; sh -s; job-probe 
 { job-probe nonblock-stdin; sh -c 'job-probe stdin-flags'; job-probe stdin-flags; } </dev/tty
 sh -c 'exit 13' 0<&-
 printf 'closed-input=%s\n' "$?"
+sh -i </prompt-input >/tmp/prompt-out 2>/tmp/prompts
+cat /tmp/prompt-out
+cat /tmp/prompts
+printf '\n'
 """
 expected = b"""$ sh /checks
 function:direct
@@ -181,6 +185,9 @@ nonblocking
 blocking
 blocking
 closed-input=13
+first
+second
+$ [one:0] [one:1] [two:0] more-two> [two:0] $(printf injected)$\x20
 $ exit 0
 console: stopped
 """
@@ -212,6 +219,16 @@ printf 'redirected\n'
                                      ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
                                      ("tools/-local", br"""read line
 printf 'file=<%s> arg=<%s> input=<%s>\n' "$0" "$1" "$line"
+""", 0o644),
+                                     ("prompt-input", br"""LABEL=one PS1='[${LABEL}:$?] ' PS2='more-$LABEL> '
+false
+LABEL=two
+printf '%s\n' 'first
+second'
+PS1='$(printf injected)'
+PS1=''
+unset PS1
+exit
 """, 0o644),
                                      ("input-line", b"payload\n", 0o644),
                                      ("stdin-script", br"""printf 'stdin=<%s>\n' "$1"
