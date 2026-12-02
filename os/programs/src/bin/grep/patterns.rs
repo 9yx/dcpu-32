@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use dcpu32_user::{
     regex::{self, CompileError, MatchOptions, Regex},
-    EINVAL, ENOMEM, EOPNOTSUPP,
+    EINVAL, ENOMEM,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,19 +13,17 @@ pub(super) enum Syntax {
 
 pub(super) enum Error {
     Syntax,
-    BackReference,
     Space,
 }
 
 impl Error {
     pub(super) fn code(&self) -> u32 {
-        match self { Self::Syntax => EINVAL, Self::BackReference => EOPNOTSUPP, Self::Space => ENOMEM }
+        match self { Self::Syntax => EINVAL, Self::Space => ENOMEM }
     }
 
     pub(super) fn message(&self) -> &'static [u8] {
         match self {
             Self::Syntax => b"invalid regular expression",
-            Self::BackReference => b"regular expression backreferences are not supported",
             Self::Space => b"not enough space to compile pattern",
         }
     }
@@ -52,7 +50,6 @@ impl Pattern {
         };
         Regex::compile(line, syntax).map(Self::Regex).map_err(|error| match error {
             CompileError::Syntax(_) => Error::Syntax,
-            CompileError::BackReference => Error::BackReference,
             CompileError::Space => Error::Space,
         })
     }

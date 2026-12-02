@@ -1,4 +1,4 @@
-use super::{Buffer, CompileError, Instruction, Regex, Syntax};
+use super::{references::CAPTURES, Buffer, CompileError, Instruction, Regex, Syntax};
 use crate::regex::{parse, Error, Token};
 
 // Bound expansion of nested intervals before allocating or copying their code.
@@ -10,24 +10,30 @@ struct Group {
     choice: usize,
     exits: usize,
     atom: usize,
+    capture: Option<usize>,
 }
 
 struct Compiler {
     regex: Regex,
     groups: Buffer<Group>,
+    track_captures: bool,
+    last_group: usize,
 }
 
 pub(super) fn compile(pattern: &[u8], syntax: Syntax) -> Result<Regex, CompileError> {
     let mut compiler = Compiler {
-        regex: Regex { code: Buffer::new(), brackets: Buffer::new() },
+        regex: Regex { code: Buffer::new(), brackets: Buffer::new(), references: false },
         groups: Buffer::new(),
+        track_captures: syntax == Syntax::Basic
+            && pattern.windows(2).any(|pair| matches!(pair, [b'\\', b'1'..=b'9'])),
+        last_group: 0,
     };
-    compiler.open_group()?;
+    compiler.open_group(None)?;
     parse(pattern, syntax, |token| compiler.token(token)).map_err(|error| match error {
         Error::Syntax(error) => CompileError::Syntax(error),
         Error::Output(error) => error,
     })?;
-    compiler.close_group();
+    compiler.close_group()?;
     compiler.emit(Instruction::Accept)?;
     Ok(compiler.regex)
 }
@@ -40,12 +46,17 @@ impl Compiler {
         self.regex.code.extend(&[instruction]).map_err(|_| CompileError::Space)
     }
 
-    fn open_group(&mut self) -> Result<(), CompileError> {
+    fn open_group(&mut self, capture: Option<u8>) -> Result<(), CompileError> {
+        let start = self.regex.code.len();
+        if let Some(index) = capture {
+            self.emit(Instruction::CaptureStart { index, clear_to: index + 1, optional: false })?;
+        }
         let choice = self.placeholder()?;
-        self.groups.extend(&[Group { choice, exits: NO_EXIT, atom: 0 }]).map_err(|_| CompileError::Space)
+        self.groups.extend(&[Group { choice, exits: NO_EXIT, atom: 0, capture: capture.map(|_| start) }])
+            .map_err(|_| CompileError::Space)
     }
 
-    fn close_group(&mut self) {
+    fn close_group(&mut self) -> Result<(), CompileError> {
         let group = *self.groups.last().unwrap();
         self.groups.truncate(self.groups.len() - 1);
         let exit = self.regex.code.len();
@@ -57,6 +68,14 @@ impl Compiler {
             self.regex.code[pc] = Instruction::Jump(exit);
             pc = next;
         }
+        if let Some(start) = group.capture {
+            let Instruction::CaptureStart { index, .. } = self.regex.code[start] else { unreachable!() };
+            self.regex.code[start] = Instruction::CaptureStart {
+                index, clear_to: self.last_group.min(CAPTURES) as u8, optional: false,
+            };
+            self.emit(Instruction::CaptureEnd { index, empty_exit: NO_EXIT })?;
+        }
+        Ok(())
     }
 
     fn alternative(&mut self) -> Result<(), CompileError> {
@@ -85,17 +104,19 @@ impl Compiler {
 
     fn token(&mut self, token: Token) -> Result<(), CompileError> {
         let instruction = match token {
-            Token::Open { .. } => {
+            Token::Open { group } => {
+                self.last_group = group;
                 self.atom()?;
-                return self.open_group();
+                let capture = (self.track_captures && group <= CAPTURES).then(|| (group - 1) as u8);
+                return self.open_group(capture);
             }
-            Token::Close => {
-                self.close_group();
-                return Ok(());
-            }
+            Token::Close => return self.close_group(),
             Token::Alternative => return self.alternative(),
             Token::Repeat { min, max, .. } => return self.repeat(min.into(), max.map(usize::from)),
-            Token::BackReference(_) => return Err(CompileError::BackReference),
+            Token::BackReference(group) => {
+                self.regex.references = true;
+                Instruction::Reference(group - 1)
+            }
             Token::Start => return self.emit(Instruction::Start),
             Token::End => return self.emit(Instruction::End),
             Token::Literal(byte) => Instruction::Literal(byte),
@@ -114,7 +135,10 @@ impl Compiler {
         let begin = self.groups.last().unwrap().atom;
         let end = self.regex.code.len();
         let width = end - begin;
-        let copies = max.unwrap_or(min.max(1));
+        let captured = matches!(self.regex.code[begin + 1], Instruction::CaptureStart { .. });
+        // A captured unbounded repetition needs a separate optional copy
+        // so required iterations can still match empty to reach the minimum.
+        let copies = max.unwrap_or_else(|| if captured { min + 1 } else { min.max(1) });
         if copies == 0 {
             self.regex.code[begin] = Instruction::Jump(end);
             return Ok(());
@@ -128,6 +152,9 @@ impl Compiler {
                 let instruction = match self.regex.code[pc] {
                     Instruction::Jump(target) => Instruction::Jump(target + delta),
                     Instruction::Split(target) => Instruction::Split(target + delta),
+                    Instruction::CaptureEnd { index, empty_exit } if empty_exit != NO_EXIT => {
+                        Instruction::CaptureEnd { index, empty_exit: empty_exit + delta }
+                    }
                     instruction => instruction,
                 };
                 self.emit(instruction)?;
@@ -135,14 +162,32 @@ impl Compiler {
         }
         if max.is_some() {
             for optional in min..copies {
-                self.regex.code[begin + optional * width] = Instruction::Split(final_pc);
+                let at = begin + optional * width;
+                self.regex.code[at] = Instruction::Split(final_pc);
+                if captured {
+                    self.optional_capture(at, width, final_pc);
+                }
             }
         } else if min == 0 {
             self.regex.code[begin] = Instruction::Split(final_pc + 1);
+            if captured {
+                self.optional_capture(begin, width, final_pc + 1);
+            }
             self.emit(Instruction::Jump(begin))?;
         } else {
-            self.emit(Instruction::Split(begin + (copies - 1) * width))?;
+            let last = begin + (copies - 1) * width;
+            if captured {
+                self.regex.code[last] = Instruction::Split(final_pc + 1);
+                self.optional_capture(last, width, final_pc + 1);
+            }
+            self.emit(Instruction::Split(last))?;
         }
         Ok(())
+    }
+
+    fn optional_capture(&mut self, at: usize, width: usize, exit: usize) {
+        let Instruction::CaptureStart { index, clear_to, .. } = self.regex.code[at + 1] else { unreachable!() };
+        self.regex.code[at + 1] = Instruction::CaptureStart { index, clear_to, optional: true };
+        self.regex.code[at + width - 1] = Instruction::CaptureEnd { index, empty_exit: exit };
     }
 }

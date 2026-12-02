@@ -43,6 +43,12 @@ grep_expected = (b"$ grep -En '^ro+t:' /etc/passwd\n1:root:*:0:0:root:/root:/bin
                  b"$ echo ROOT | grep -Filx root\n(standard input)\n"
                  b"$ printf '^root:\\n' >/tmp/gpat\n"
                  b"$ grep -vc -e '^none:' -f /tmp/gpat /etc/passwd\n0\n$ exit\nconsole: stopped\n")
+grep_reference_commands = (b"printf 'abAB\\nabcd\\nabab\\n' >/tmp/reps\n"
+                           b"grep -inx '\\(..\\)\\1' /tmp/reps\n"
+                           b"grep -c '\\(root\\).*\\1' /etc/passwd\nexit\n")
+grep_reference_expected = (b"$ printf 'abAB\\nabcd\\nabab\\n' >/tmp/reps\n"
+                           b"$ grep -inx '\\(..\\)\\1' /tmp/reps\n1:abAB\n3:abab\n"
+                           b"$ grep -c '\\(root\\).*\\1' /etc/passwd\n1\n$ exit\nconsole: stopped\n")
 grep_status_commands = (b"grep -qs root /missing /etc/group; echo $?\n"
                         b"grep -qs none /etc/group; echo $?\n"
                         b"grep -s root /missing; echo $?\n"
@@ -138,7 +144,8 @@ with tempfile.TemporaryDirectory() as directory:
                                (status_commands, status_expected), (pwd_commands, pwd_expected),
                                (cd_commands, cd_expected), (cdpath_commands, cdpath_expected),
                                (child_pwd_commands, child_pwd_expected), (logname_commands, logname_expected),
-                               (grep_commands, grep_expected), (grep_status_commands, grep_status_expected)):
+                               (grep_commands, grep_expected), (grep_status_commands, grep_status_expected),
+                               (grep_reference_commands, grep_reference_expected)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
             run = subprocess.run(

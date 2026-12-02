@@ -71,8 +71,49 @@ fn whole_input_requires_one_path_to_cover_both_boundaries() {
 }
 
 #[test]
-fn unsupported_backreferences_and_large_expansion_have_explicit_errors() {
-    assert!(matches!(Regex::compile(br"\(a\)\1", Syntax::Basic), Err(CompileError::BackReference)));
+fn invalid_patterns_and_large_expansion_have_explicit_errors() {
     assert!(matches!(Regex::compile(b"((a{255}){255}){255}", ERE), Err(CompileError::Space)));
     assert!(matches!(Regex::compile(b"a[", ERE), Err(CompileError::Syntax(_))));
+}
+
+#[test]
+fn basic_references_use_the_latest_participating_capture() {
+    for (pattern, yes, no) in [
+        (br"^\(.*\)\1$".as_slice(), b"abcdabcd".as_slice(), b"abcdabc!".as_slice()),
+        (br"^\(a\)*\1$", b"aa", b"a"),
+        (br"^\(a\(b\)*\)*\2$", b"ababb", b"abab"),
+        (br"^\(ab*\)*\1$", b"ababbabb", b"ababbab"),
+        (br"^\(a*\)*\1$", b"", b"a"),
+        (br"^\(a*\)\{0,3\}\1$", b"aaaa", b"a"),
+        (br"^\(a*\)\{2,\}\1$", b"a", b"b"),
+        (br"^\(a\)\1\{2,3\}$", b"aaaa", b"aa"),
+        (br"^\(\(a\)\2\)\1$", b"aaaa", b"aaa"),
+        (br"^\(\(a*\)*\)*\2$", b"", b"b"),
+    ] {
+        assert!(matches(pattern, Syntax::Basic, yes), "{pattern:?} on {yes:?}");
+        assert!(!matches(pattern, Syntax::Basic, no), "{pattern:?} on {no:?}");
+    }
+}
+
+#[test]
+fn reference_matchers_reuse_scratch_and_anchor_the_entire_input() {
+    let regex = Regex::compile(br"\([a-z]\{2\}\)\1", Syntax::Basic).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    let sensitive = MatchOptions::default();
+    let insensitive = MatchOptions { ignore_case: true, ..sensitive };
+    assert!(matcher.is_match(b"x-abAB-y", insensitive).unwrap());
+    assert!(!matcher.is_full_match(b"x-abAB-y", insensitive).unwrap());
+    assert!(!matcher.is_full_match(b"abAB", sensitive).unwrap());
+    assert!(matcher.is_full_match(b"abAB", insensitive).unwrap());
+    assert!(matcher.is_full_match(b"abab", sensitive).unwrap());
+}
+
+#[test]
+fn matchers_can_be_reused_after_exhausting_reference_workspace() {
+    let regex = Regex::compile(br"\(a*\)\1b", Syntax::Basic).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    let options = MatchOptions::default();
+    assert_eq!(matcher.is_match(&[b'a'; 1024], options), Err(crate::ENOMEM));
+    assert_eq!(matcher.is_full_match(b"aab", options), Ok(true));
+    assert_eq!(matcher.is_full_match(b"ab", options), Ok(false));
 }

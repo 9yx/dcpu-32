@@ -1,6 +1,7 @@
-//! Thompson NFA for existence tests. Capture history is immaterial here.
+//! Existence matching with a Thompson NFA and a capture-aware BRE executor.
 
 mod compiler;
+mod references;
 #[cfg(not(target_arch = "dcpu32"))]
 mod host_buffer;
 #[cfg(not(target_arch = "dcpu32"))]
@@ -13,7 +14,6 @@ use super::{Bracket, Syntax, SyntaxError};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompileError {
     Syntax(SyntaxError),
-    BackReference,
     Space,
 }
 
@@ -34,16 +34,20 @@ enum Instruction {
     End,
     Jump(usize),
     Split(usize),
+    CaptureStart { index: u8, clear_to: u8, optional: bool },
+    CaptureEnd { index: u8, empty_exit: usize },
+    Reference(u8),
     Accept,
 }
 
 pub struct Regex {
     code: Buffer<Instruction>,
     brackets: Buffer<Bracket>,
+    references: bool,
 }
 
 impl Regex {
-    /// Compile BRE or ERE without backreferences. Captures affect grouping.
+    /// Compile a BRE or ERE for existence tests.
     pub fn compile(pattern: &[u8], syntax: Syntax) -> Result<Self, CompileError> {
         compiler::compile(pattern, syntax)
     }
@@ -51,10 +55,40 @@ impl Regex {
     /// Keep a matcher to reuse its scratch storage across input records.
     pub fn matcher(&self) -> Result<Matcher<'_>, u32> {
         let mut seen = Buffer::new();
-        for _ in self.code.iter() {
-            seen.extend(&[usize::MAX])?;
+        if !self.references {
+            for _ in self.code.iter() {
+                seen.extend(&[usize::MAX])?;
+            }
         }
-        Ok(Matcher { regex: self, seen, work: Buffer::new(), seeds: Buffer::new() })
+        Ok(Matcher {
+            regex: self, seen, work: Buffer::new(), seeds: Buffer::new(),
+            references: references::Workspace::new(),
+        })
+    }
+
+    fn consumes(&self, instruction: Instruction, byte: Option<u8>, options: MatchOptions) -> bool {
+        let Some(byte) = byte else { return false; };
+        match instruction {
+            Instruction::Literal(literal) => {
+                if options.ignore_case { literal.eq_ignore_ascii_case(&byte) } else { literal == byte }
+            }
+            Instruction::Any => byte != 0 && (!options.newline_sensitive || byte != b'\n'),
+            Instruction::Bracket(index) => {
+                self.brackets[index].matches(byte, options.ignore_case, options.newline_sensitive)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl MatchOptions {
+    fn line_start(self, input: &[u8], position: usize) -> bool {
+        (position == 0 && !self.not_beginning_of_line)
+            || (self.newline_sensitive && position > 0 && input[position - 1] == b'\n')
+    }
+
+    fn line_end(self, byte: Option<u8>) -> bool {
+        (byte.is_none() && !self.not_end_of_line) || (self.newline_sensitive && byte == Some(b'\n'))
     }
 }
 
@@ -63,6 +97,7 @@ pub struct Matcher<'a> {
     seen: Buffer<usize>,
     work: Buffer<usize>,
     seeds: Buffer<usize>,
+    references: references::Workspace,
 }
 
 impl Matcher<'_> {
@@ -78,6 +113,9 @@ impl Matcher<'_> {
     }
 
     fn search(&mut self, input: &[u8], options: MatchOptions, whole: bool) -> Result<bool, u32> {
+        if self.regex.references {
+            return self.references.search(self.regex, input, options, whole);
+        }
         self.seen.fill(usize::MAX);
         self.seeds.truncate(0);
         for position in 0..=input.len() {
@@ -90,10 +128,8 @@ impl Matcher<'_> {
             }
             self.seeds.truncate(0);
             let byte = input.get(position).copied();
-            let start = (position == 0 && !options.not_beginning_of_line)
-                || (options.newline_sensitive && position > 0 && input[position - 1] == b'\n');
-            let end = (byte.is_none() && !options.not_end_of_line)
-                || (options.newline_sensitive && byte == Some(b'\n'));
+            let start = options.line_start(input, position);
+            let end = options.line_end(byte);
 
             while let Some(&pc) = self.work.last() {
                 self.work.truncate(self.work.len() - 1);
@@ -118,16 +154,11 @@ impl Matcher<'_> {
                         enqueue(pc + 1)?;
                         false
                     }
-                    Instruction::Start | Instruction::End => false,
-                    Instruction::Literal(literal) => byte.is_some_and(|byte| {
-                        if options.ignore_case { literal.eq_ignore_ascii_case(&byte) } else { literal == byte }
-                    }),
-                    Instruction::Any => byte.is_some_and(|byte| {
-                        byte != 0 && (!options.newline_sensitive || byte != b'\n')
-                    }),
-                    Instruction::Bracket(index) => byte.is_some_and(|byte| {
-                        self.regex.brackets[index].matches(byte, options.ignore_case, options.newline_sensitive)
-                    }),
+                    Instruction::CaptureStart { .. } | Instruction::CaptureEnd { .. } => {
+                        enqueue(pc + 1)?;
+                        false
+                    }
+                    instruction => self.regex.consumes(instruction, byte, options),
                 };
                 if consumed {
                     self.seeds.extend(&[pc + 1])?;
