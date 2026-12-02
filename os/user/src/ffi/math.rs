@@ -5,6 +5,7 @@ mod exponential;
 mod hyperbolic;
 mod power;
 mod rounding;
+mod special;
 mod trigonometry;
 unsafe extern "C" {
     fn fabs(x: f64) -> f64;

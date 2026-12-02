@@ -391,7 +391,44 @@
     if (dim(prefix##_MAX, -prefix##_MAX) != INFINITY || errno != ERANGE) _Exit(106); \
 } while (0)
 
+#define CHECK_SPECIAL(type, suffix, prefix) do { \
+    type (*volatile error_fn)(type) = erf##suffix; \
+    type (*volatile complement)(type) = erfc##suffix; \
+    type (*volatile gamma_fn)(type) = tgamma##suffix; \
+    const type eps = prefix##_EPSILON; \
+    const type tail = (type)0x1.c74fc41217dfcp-97; \
+    errno = EINVAL; \
+    type zero = error_fn(-0.0); \
+    if (zero != 0 || !signbit(zero) || error_fn(INFINITY) != 1 || error_fn(-INFINITY) != -1 || \
+        complement(0) != 1 || complement(INFINITY) != 0 || complement(-INFINITY) != 2 || \
+        !isnan(error_fn(NAN)) || !isnan(complement(NAN)) || errno != EINVAL) _Exit(107); \
+    if (!(fabs##suffix(error_fn(1) - (type)0x1.af767a741088bp-1) <= 4 * eps) || \
+        !(fabs##suffix(complement(8) - tail) <= 8 * eps * tail)) _Exit(108); \
+    if (gamma_fn(1) != 1 || gamma_fn(5) != 24 || gamma_fn(INFINITY) != INFINITY || \
+        !isnan(gamma_fn(NAN)) || !(fabs##suffix(gamma_fn(0.5) - (type)0x1.c5bf891b4ef6ap+0) <= 12 * eps) || \
+        !(fabs##suffix(gamma_fn(-0.5) + (type)0x1.c5bf891b4ef6bp+1) <= 16 * eps) || \
+        errno != EINVAL) _Exit(109); \
+    errno = 0; \
+    if (complement(100) != 0 || errno != ERANGE) _Exit(110); \
+    errno = 0; \
+    if (!isnan(gamma_fn(-2)) || errno != EDOM) _Exit(111); \
+    errno = 0; \
+    if (!isnan(gamma_fn(-INFINITY)) || errno != EDOM) _Exit(112); \
+    errno = 0; \
+    if (gamma_fn(-0.0) != -INFINITY || errno != ERANGE) _Exit(113); \
+    errno = 0; \
+    if (gamma_fn(0.0) != INFINITY || errno != ERANGE) _Exit(114); \
+    errno = 0; \
+    if (gamma_fn(prefix##_MAX) != INFINITY || errno != ERANGE) _Exit(115); \
+    errno = 0; \
+    zero = gamma_fn(-400.5); \
+    if (zero != 0 || !signbit(zero) || errno != ERANGE) _Exit(116); \
+} while (0)
+
 void _start(void) {
+    CHECK_SPECIAL(float, f, FLT);
+    CHECK_SPECIAL(double, , DBL);
+    CHECK_SPECIAL(long double, l, LDBL);
     CHECK_EXPONENT_DIFFERENCE(float, f, FLT);
     CHECK_EXPONENT_DIFFERENCE(double, , DBL);
     CHECK_EXPONENT_DIFFERENCE(long double, l, LDBL);

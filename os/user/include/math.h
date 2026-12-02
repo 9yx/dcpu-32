@@ -235,6 +235,15 @@ long double logbl(long double x);
 float fdimf(float x, float y);
 double fdim(double x, double y);
 long double fdiml(long double x, long double y);
+float erff(float x);
+double erf(double x);
+long double erfl(long double x);
+float erfcf(float x);
+double erfc(double x);
+long double erfcl(long double x);
+float tgammaf(float x);
+double tgamma(double x);
+long double tgammal(long double x);
 #ifdef __cplusplus
 }
 #endif
