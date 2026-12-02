@@ -5,7 +5,7 @@
 #include <sys/types.h>
 #include <wctype.h>
 
-typedef struct { unsigned int __reserved; } mbstate_t;
+#include <sys/mbstate.h>
 
 #ifndef WCHAR_MAX
 #define WCHAR_MAX __WCHAR_MAX__

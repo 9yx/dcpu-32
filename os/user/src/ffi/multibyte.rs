@@ -2,6 +2,7 @@
 
 use core::ffi::{c_char, c_int};
 use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{encoding::encode_wide, EILSEQ};
 
@@ -12,7 +13,7 @@ pub type Wchar = c_int;
 #[repr(C)]
 #[derive(Default)]
 pub struct MbState {
-    reserved: u32,
+    pending_high: u32,
 }
 
 const ERROR: usize = usize::MAX;
@@ -33,13 +34,14 @@ pub extern "C" fn wctob(wc: Wint) -> c_int {
     u8::try_from(wc).map_or(-1, c_int::from)
 }
 
+/// # Safety
+/// A non-null state points to an initialized conversion state.
 #[no_mangle]
-pub extern "C" fn mbsinit(_state: *const MbState) -> c_int {
-    // All conversions use the initial state in the single-byte C locale.
-    1
+pub unsafe extern "C" fn mbsinit(state: *const MbState) -> c_int {
+    c_int::from(state.is_null() || unsafe { (*state).pending_high == 0 })
 }
 
-unsafe fn decode_character(output: *mut Wchar, input: *const c_char, count: usize) -> usize {
+unsafe fn decode_character<T: From<u8>>(output: *mut T, input: *const c_char, count: usize) -> usize {
     if input.is_null() {
         return 0;
     }
@@ -48,7 +50,7 @@ unsafe fn decode_character(output: *mut Wchar, input: *const c_char, count: usiz
     }
     let byte = unsafe { input.cast::<u8>().read() };
     if !output.is_null() {
-        unsafe { output.write(Wchar::from(byte)) };
+        unsafe { output.write(T::from(byte)) };
     }
     usize::from(byte != 0)
 }
@@ -57,7 +59,7 @@ unsafe fn decode_character(output: *mut Wchar, input: *const c_char, count: usiz
 /// Non-null input is readable for one byte if n is nonzero.
 #[no_mangle]
 pub unsafe extern "C" fn mbrlen(input: *const c_char, n: usize, _state: *mut MbState) -> usize {
-    unsafe { decode_character(ptr::null_mut(), input, n) }
+    unsafe { decode_character(ptr::null_mut::<Wchar>(), input, n) }
 }
 
 /// # Safety
@@ -81,6 +83,54 @@ unsafe fn encode_character(output: *mut c_char, wc: Wchar) -> usize {
 #[no_mangle]
 pub unsafe extern "C" fn wcrtomb(output: *mut c_char, wc: Wchar, _state: *mut MbState) -> usize {
     if output.is_null() { 1 } else { unsafe { encode_character(output, wc) } }
+}
+
+/// # Safety
+/// Non-null input is readable for one byte if n is nonzero. A non-null
+/// output is writable for one UTF-16 code unit.
+#[no_mangle]
+pub unsafe extern "C" fn mbrtoc16(
+    output: *mut u16, input: *const c_char, n: usize, _state: *mut MbState,
+) -> usize {
+    unsafe { decode_character(output, input, n) }
+}
+
+/// # Safety
+/// As for mbrtoc16, with a UTF-32 output code unit.
+#[no_mangle]
+pub unsafe extern "C" fn mbrtoc32(
+    output: *mut u32, input: *const c_char, n: usize, _state: *mut MbState,
+) -> usize {
+    unsafe { decode_character(output, input, n) }
+}
+
+/// # Safety
+/// Non-null output is writable for one byte and a non-null state is initialized
+/// and exclusively accessible to this conversion.
+#[no_mangle]
+pub unsafe extern "C" fn c16rtomb(output: *mut c_char, unit: u16, state: *mut MbState) -> usize {
+    static INTERNAL: AtomicU32 = AtomicU32::new(0);
+    let unit = if output.is_null() { 0 } else { unit };
+    let high = (0xd800..=0xdbff).contains(&unit);
+    let next = if high { u32::from(unit) } else { 0 };
+    let previous = if state.is_null() {
+        INTERNAL.swap(next, Ordering::Relaxed)
+    } else {
+        unsafe { ptr::replace(&raw mut (*state).pending_high, next) }
+    };
+    if previous != 0 {
+        // Every supplementary character is outside the single-byte locale.
+        return invalid_sequence();
+    }
+    if high { return 0; }
+    unsafe { wcrtomb(output, i32::from(unit), state) }
+}
+
+/// # Safety
+/// A non-null output is writable for one byte.
+#[no_mangle]
+pub unsafe extern "C" fn c32rtomb(output: *mut c_char, unit: u32, state: *mut MbState) -> usize {
+    unsafe { wcrtomb(output, unit as Wchar, state) }
 }
 
 // A null destination measures conversion without committing the source cursor.
