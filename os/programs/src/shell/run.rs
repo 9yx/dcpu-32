@@ -160,17 +160,21 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
             (Invocation::Script(script), args.next().unwrap_or(initial_name))
         }
         Some(b"-i") if args.peek().is_none() => (Invocation::Stdin(true), initial_name),
-        Some(b"-" | b"-s") => {
+        Some(b"-s") => {
             args.next_if_eq(&b"--".as_slice());
             (Invocation::Stdin(false), initial_name)
         }
-        Some(b"--") => match args.next() {
-            Some(file) => (Invocation::File(file), file),
-            None => (Invocation::Stdin(false), initial_name),
-        },
-        Some(option) if option.starts_with(b"-") => return usage(),
-        Some(file) => (Invocation::File(file), file),
-        None => (Invocation::Stdin(isatty(0).unwrap_or(false) && isatty(2).unwrap_or(false)), initial_name),
+        operand => {
+            let file = match operand {
+                Some(b"-" | b"--") => args.next(),
+                Some(option) if option.starts_with(b"-") => return usage(),
+                file => file,
+            };
+            match file {
+                Some(file) => (Invocation::File(file), file),
+                None => (Invocation::Stdin(isatty(0).unwrap_or(false) && isatty(2).unwrap_or(false)), initial_name),
+            }
+        }
     };
     // Shell positional parameters have a separate count limit.
     let mut initial = [&[][..]; MAX_ENTRY_ARGS];

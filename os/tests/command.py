@@ -102,6 +102,9 @@ test -f /tmp/noexec
 printf 'file-present=%s\n' "$?"
 sh -n +o noexec -c 'exit 19'
 printf 'execute=%s\n' "$?"
+sh - -local argument </input-line
+sh - </stdin-script
+sh -s -- -local </stdin-script
 """
 expected = b"""$ sh /checks
 function:direct
@@ -163,6 +166,9 @@ invalid=2
 string=0
 file-present=1
 execute=19
+file=<-local> arg=<argument> input=<payload>
+stdin=<>
+stdin=<-local>
 $ exit 0
 console: stopped
 """
@@ -192,6 +198,12 @@ printf 'redirected\n'
                                      ("tools/report", report, 0o755), ("redirect", redirect, 0o644),
                                      ("syntax-check", b"if true; then\n printf '%s' $(printf lost >/tmp/noexec) >/tmp/noexec\nfi\nexit 19\n", 0o644),
                                      ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
+                                     ("tools/-local", br"""read line
+printf 'file=<%s> arg=<%s> input=<%s>\n' "$0" "$1" "$line"
+""", 0o644),
+                                     ("input-line", b"payload\n", 0o644),
+                                     ("stdin-script", br"""printf 'stdin=<%s>\n' "$1"
+""", 0o644),
                                      ("blocked", b"exit 0\n", 0o644)):
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)
@@ -199,7 +211,7 @@ printf 'redirected\n'
             archive.addfile(entry, BytesIO(contents))
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit 0\n"))
     for image in images:
-        result = run([emulator, "run", image, "200000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "250000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
