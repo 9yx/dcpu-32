@@ -38,6 +38,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <spawn.h>
 #include <dirent.h>
 #include <ctype.h>
+#include <wctype.h>
 #include <limits.h>
 #include <locale.h>
 #include <langinfo.h>
@@ -121,6 +122,37 @@ _Static_assert(_Generic(&strcoll_l, int (*)(const char *, const char *, locale_t
                _Generic(&strcasecmp_l, int (*)(const char *, const char *, locale_t): 1, default: 0) &&
                _Generic(&strncasecmp_l, int (*)(const char *, const char *, size_t, locale_t): 1, default: 0) &&
                _Generic(&strerror_l, char *(*)(int, locale_t): 1, default: 0), "localized strings ABI");
+_Static_assert(sizeof(wint_t) == 4 && sizeof(wctype_t) == 4 &&
+               sizeof(wctrans_t) == 4 && WEOF == (wint_t)-1, "wide character types");
+#define CHECK_WCTYPE(name) \
+    _Static_assert(_Generic(&name, int (*)(wint_t): 1, default: 0) && \
+                   _Generic(&name##_l, int (*)(wint_t, locale_t): 1, default: 0), "wide class ABI")
+CHECK_WCTYPE(iswalnum);
+CHECK_WCTYPE(iswalpha);
+CHECK_WCTYPE(iswblank);
+CHECK_WCTYPE(iswcntrl);
+CHECK_WCTYPE(iswdigit);
+CHECK_WCTYPE(iswgraph);
+CHECK_WCTYPE(iswlower);
+CHECK_WCTYPE(iswprint);
+CHECK_WCTYPE(iswpunct);
+CHECK_WCTYPE(iswspace);
+CHECK_WCTYPE(iswupper);
+CHECK_WCTYPE(iswxdigit);
+#undef CHECK_WCTYPE
+_Static_assert(_Generic(&wctype, wctype_t (*)(const char *): 1, default: 0) &&
+               _Generic(&wctype_l, wctype_t (*)(const char *, locale_t): 1, default: 0) &&
+               _Generic(&iswctype, int (*)(wint_t, wctype_t): 1, default: 0) &&
+               _Generic(&iswctype_l, int (*)(wint_t, wctype_t, locale_t): 1, default: 0),
+               "wide descriptor ABI");
+_Static_assert(_Generic(&wctrans, wctrans_t (*)(const char *): 1, default: 0) &&
+               _Generic(&wctrans_l, wctrans_t (*)(const char *, locale_t): 1, default: 0) &&
+               _Generic(&towctrans, wint_t (*)(wint_t, wctrans_t): 1, default: 0) &&
+               _Generic(&towctrans_l, wint_t (*)(wint_t, wctrans_t, locale_t): 1, default: 0) &&
+               _Generic(&towlower, wint_t (*)(wint_t): 1, default: 0) &&
+               _Generic(&towlower_l, wint_t (*)(wint_t, locale_t): 1, default: 0) &&
+               _Generic(&towupper, wint_t (*)(wint_t): 1, default: 0) &&
+               _Generic(&towupper_l, wint_t (*)(wint_t, locale_t): 1, default: 0), "wide case ABI");
 _Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
                "passwd record ABI");
 _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,

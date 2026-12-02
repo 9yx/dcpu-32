@@ -191,9 +191,68 @@ fn character_types_and_locale() {
     }
 }
 
+fn wide_character_types() {
+    type Narrow = extern "C" fn(i32) -> i32;
+    type Wide = extern "C" fn(Wint) -> i32;
+    type LocalWide = extern "C" fn(Wint, *mut Locale) -> i32;
+    let classes: [(&CStr, Narrow, Wide, LocalWide); 12] = [
+        (c"alnum", isalnum, iswalnum, iswalnum_l),
+        (c"alpha", isalpha, iswalpha, iswalpha_l),
+        (c"blank", isblank, iswblank, iswblank_l),
+        (c"cntrl", iscntrl, iswcntrl, iswcntrl_l),
+        (c"digit", isdigit, iswdigit, iswdigit_l),
+        (c"graph", isgraph, iswgraph, iswgraph_l),
+        (c"lower", islower, iswlower, iswlower_l),
+        (c"print", isprint, iswprint, iswprint_l),
+        (c"punct", ispunct, iswpunct, iswpunct_l),
+        (c"space", isspace, iswspace, iswspace_l),
+        (c"upper", isupper, iswupper, iswupper_l),
+        (c"xdigit", isxdigit, iswxdigit, iswxdigit_l),
+    ];
+    let locale = unsafe { newlocale(LC_ALL_MASK, c"C".as_ptr(), ptr::null_mut()) };
+    assert!(!locale.is_null());
+    let descriptors = classes.map(|(name, _, _, _)| unsafe {
+        (wctype(name.as_ptr()), wctype_l(name.as_ptr(), locale))
+    });
+    let lower = unsafe { wctrans_l(c"tolower".as_ptr(), locale) };
+    let upper = unsafe { wctrans(c"toupper".as_ptr()) };
+    assert_ne!(lower, 0);
+    assert_ne!(upper, 0);
+    for wc in (0..=255).chain([0x10441, 0x10461, 0x8000_0041, WEOF]) {
+        for ((_, narrow, wide, local), (desc, explicit)) in classes.into_iter().zip(descriptors) {
+            assert_ne!(desc, 0);
+            assert_ne!(explicit, 0);
+            let expected = if wc <= 255 { narrow(wc as i32) } else { 0 };
+            assert_eq!(wide(wc), expected);
+            assert_eq!(local(wc, locale), expected);
+            assert_eq!(iswctype(wc, desc), expected);
+            assert_eq!(iswctype_l(wc, explicit, locale), expected);
+        }
+        let low = if wc <= 255 { tolower(wc as i32) as Wint } else { wc };
+        let high = if wc <= 255 { toupper(wc as i32) as Wint } else { wc };
+        assert_eq!((towlower(wc), towlower_l(wc, locale), towctrans_l(wc, lower, locale)), (low, low, low));
+        assert_eq!((towupper(wc), towupper_l(wc, locale), towctrans(wc, upper)), (high, high, high));
+    }
+    unsafe {
+        let errno = __dcpu_errno_location();
+        errno.write(ERANGE as i32);
+        assert_eq!(wctype(c"Alpha".as_ptr()), 0);
+        assert_eq!(wctype_l(c"emoji".as_ptr(), locale), 0);
+        assert_eq!(wctrans(c"casefold".as_ptr()), 0);
+        assert_eq!(wctrans_l(c"casefold".as_ptr(), locale), 0);
+        assert_eq!(iswctype(u32::from(b'A'), 0), 0);
+        assert_eq!(iswctype_l(u32::from(b'A'), 0, locale), 0);
+        assert_eq!(towctrans(u32::from(b'A'), 0), u32::from(b'A'));
+        assert_eq!(towctrans_l(WEOF, 0, locale), WEOF);
+        assert_eq!(errno.read(), ERANGE as i32);
+        freelocale(locale);
+    }
+}
+
 fn run() -> i32 {
     copies_and_searches();
     character_types_and_locale();
+    wide_character_types();
     bytes_and_tokenization();
     page_boundary();
     errors();
