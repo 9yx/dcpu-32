@@ -763,7 +763,21 @@ unsafe fn temporary_stream() {
     use dcpu32_user::resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE};
 
     let mask = umask(0).unwrap();
-    let a = tmpfile();
+    extern "C" fn create(_: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        let stream = tmpfile();
+        assert!(!stream.is_null());
+        unsafe { assert_eq!(fputc(65, stream), 65); }
+        stream.cast()
+    }
+    let initial = dcpu32_user::statvfs(b"/tmp").unwrap();
+    let mut thread = 0;
+    assert_eq!(dcpu32_user::ffi::pthread_create(&mut thread, ptr::null(), create, ptr::null_mut()), 0);
+    let mut returned = ptr::null_mut();
+    assert_eq!(dcpu32_user::ffi::pthread_join(thread, &mut returned), 0);
+    let a = returned.cast();
+    assert_eq!(fseek(a, 0, SEEK_SET as i32), 0);
+    assert_eq!(fgetc(a), 65);
+    assert_eq!(fseek(a, 0, SEEK_SET as i32), 0);
     let b = tmpfile();
     assert!(!a.is_null() && !b.is_null());
     let fd = fileno(a);
@@ -789,6 +803,7 @@ unsafe fn temporary_stream() {
     assert_eq!(read(alias, &mut buffer), Ok(buffer.len()));
     assert_eq!(&buffer, data);
     close(alias).unwrap();
+    assert_eq!(dcpu32_user::statvfs(b"/tmp"), Ok(initial));
 
     let dir = open(b"/tmp", O_RDONLY).unwrap();
     let limit = getrlimit(RLIMIT_NOFILE).unwrap();

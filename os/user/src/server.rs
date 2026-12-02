@@ -433,7 +433,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // held by pending executable reads and working directories.
         let operation = request[0] & 0xffff;
         let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT
-            | SHM_OPEN | SEM_OPEN | MQ_OPEN | SYMLINKAT | SOCKET_BIND | STATVFS_FETCH | FSTATVFS)
+            | TMPFILE | SHM_OPEN | SEM_OPEN | MQ_OPEN | SYMLINKAT | SOCKET_BIND | STATVFS_FETCH | FSTATVFS)
             || (operation == OPEN_CHUNK && self.transfers[endpoint_slot].endpoint == caller
                 && self.transfers[endpoint_slot].process == process_id
                 && self.transfers[endpoint_slot].pathname.flags & O_CREAT != 0)
@@ -478,7 +478,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | STATVFS_FETCH | FSTATVFS | PATHCONF_FETCH | FPATHCONF | GETDENTS | GETDENTS_WIDE
             | FCHMOD | CHMODAT | FACCESSAT | FCHOWN | FCHOWNAT | FUTIMENS | UTIMENSAT
             | TRUNCATE | FTRUNCATE | FALLOCATE | FADVISE | FSYNC | SYNC
-            | MAP_SHARED_FILE | PUBLISH_FILE_MAPPING | MSYNC | SHM_OPEN | SHM_UNLINK | SEM_OPEN | SEM_UNLINK
+            | MAP_SHARED_FILE | PUBLISH_FILE_MAPPING | MSYNC | TMPFILE | SHM_OPEN | SHM_UNLINK | SEM_OPEN | SEM_UNLINK
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKFIFOAT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
@@ -1311,6 +1311,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, None, &mut put),
             PWRITE_VECTOR if header == PWRITE_VECTOR => self.positioned_vector_offset(caller, false)
                 .and_then(|offset| self.write_buffer(caller, fd, hi as usize, true, Some(offset), &mut put)),
+            TMPFILE if request == [TMPFILE, 0, 0, 0] => self.open_temporary_file(),
             op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | REMOVE | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
                 | SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE)
                 if header == op || op == FCHOWNAT =>

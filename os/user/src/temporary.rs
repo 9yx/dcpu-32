@@ -74,11 +74,7 @@ pub fn mkostemp(template: &mut [u8], flags: u32) -> Result<i32, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn unnamed_file() -> Result<i32, u32> {
-    let mut name = *b"/.tmpfile-XXXXXX";
-    create_name(&mut name, seed()?, |path| {
-        crate::client::path_at(crate::protocol::TMPFILE, crate::AT_FDCWD, path, 0, 0)
-            .map(|fd| fd as i32)
-    })
+    crate::transport::call([crate::protocol::TMPFILE, 0, 0, 0]).map(|fd| fd as i32)
 }
 
 /// Replace the last six `X` bytes and create a new directory with requested
