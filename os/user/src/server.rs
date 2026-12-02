@@ -808,6 +808,31 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.request(caller, request, put, get).expect("immediate reply")
     }
 
+    /// Handle thread operations that consume the caller's IPC transaction on success.
+    pub fn thread_request(
+        &mut self, caller: u32, request: Message,
+        start: impl FnOnce(u32, Message) -> Result<(), u32>,
+        exit: impl FnOnce(u32, u32) -> Result<(), u32>,
+    ) -> Option<Result<(), u32>> {
+        let [header, first, second, third] = request;
+        match header & 0xffff {
+            THREAD_START => Some(start(caller, [first, second, third, header >> 16])),
+            THREAD_EXIT if header != THREAD_EXIT || second != 0 || third != 0 => Some(Err(EINVAL)),
+            THREAD_EXIT => Some(exit(caller, first).map(|()| {
+                if let Some(slot) = task_slot(caller) {
+                    let transfer = &mut self.transfers[slot];
+                    if transfer.endpoint == caller {
+                        transfer.reset(&mut self.fs, &mut self.files);
+                        self.pending_fifo &= !(1 << slot);
+                        self.pending_io &= !(1 << slot);
+                        self.finish_file_releases();
+                    }
+                }
+            })),
+            _ => None,
+        }
+    }
+
     fn reset_process_transfers(&mut self, pid: u32) {
         for (endpoint_slot, transfer) in self.transfers.iter_mut().enumerate() {
             if transfer.process == pid {
@@ -3200,6 +3225,24 @@ mod tests {
         assert_eq!(call(&mut server, 3, [PIPE_WRITE_CHUNK | 2 << 16, 0, 0x4241, 0]), Some([0, 2, 0, 0]));
         assert_eq!(call(&mut server, 1, [READ | 2 << 16, 6, 0, 0]), Some([0, READ_PIPE | 2, 0x4241, 0]));
         assert_eq!(call(&mut server, 1, read), Some([crate::EAGAIN, 0, 0, 0]));
+    }
+
+    #[test]
+    fn only_a_committed_worker_exit_drops_its_staged_transfer() {
+        let mut server = Server::new();
+        for caller in [1, 3] {
+            let begin = [OPEN_BEGIN | (4 << 16), O_RDONLY, 0, 0];
+            assert_eq!(server.request_for_process(caller, 1, begin, |_| (), |_| Ok(None)), Some([0; 4]));
+        }
+        let exit = [THREAD_EXIT, 73, 0, 0];
+        assert_eq!(server.thread_request(3, exit, |_, _| unreachable!(), |_, _| Err(EPERM)), Some(Err(EPERM)));
+        assert_eq!(server.transfers[2].endpoint, 3);
+        assert_eq!(server.thread_request(3, exit, |_, _| unreachable!(), |caller, value| {
+            assert_eq!((caller, value), (3, 73));
+            Ok(())
+        }), Some(Ok(())));
+        assert_eq!(server.transfers[2].endpoint, 0);
+        assert_eq!(server.transfers[0].endpoint, 1);
     }
 
     #[test]

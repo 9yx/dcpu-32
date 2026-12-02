@@ -34,6 +34,27 @@ pub fn thread_self() -> u32 {
     task_id().unwrap_or(1)
 }
 
+/// Start a native worker on an application-owned stack.
+///
+/// # Safety
+/// The aligned stack must be writable, exclusive to the worker and remain live until exit.
+/// The entry must terminate through `exit_worker` and must never unwind.
+pub unsafe fn start_on_stack(
+    entry: extern "C" fn(u32) -> !, stack_top: *mut u8, argument: u32, detached: bool,
+) -> Result<u32, u32> {
+    let op = crate::protocol::THREAD_START | (u32::from(detached) << 16);
+    crate::transport::call_words([op, entry as usize as u32, stack_top as u32, argument])
+        .map(|reply| reply[1])
+}
+
+/// A successful worker exit consumes the IPC call and never returns.
+pub fn exit_worker(value: u32) -> Result<core::convert::Infallible, u32> {
+    match crate::transport::call_words([crate::protocol::THREAD_EXIT, value, 0, 0]) {
+        Err(errno) => Err(errno),
+        Ok(_) => Err(EIO),
+    }
+}
+
 fn thread_operation(op: u32, thread: u32) -> Result<u32, u32> {
     let reply = invoke(op, thread, [0; 4]);
     match (reply.status, reply.words[0]) {

@@ -158,7 +158,24 @@ fn raw_word_validation() {
     assert_eq!(absent.words[0], EFAULT);
 }
 
+extern "C" fn file_worker(value: u32) -> ! {
+    let fd = dcpu32_user::open(b"/tmp", dcpu32_user::O_RDONLY).unwrap();
+    close(fd).unwrap();
+    match dcpu32_user::pthread::exit_worker(value).unwrap() {}
+}
+
+fn check_worker() {
+    #[repr(align(16))]
+    struct Stack([u8; 16384]);
+    static mut STACK: Stack = Stack([0; 16384]);
+    let top = unsafe { core::ptr::addr_of_mut!(STACK.0).cast::<u8>().add(16384) };
+    assert_eq!(dcpu32_user::pthread::exit_worker(0), Err(dcpu32_user::EPERM));
+    let thread = unsafe { dcpu32_user::pthread::start_on_stack(file_worker, top, 73, false) }.unwrap();
+    assert_eq!(dcpu32_user::pthread::thread_join(thread), Ok(73));
+}
+
 fn run() -> i32 {
+    check_worker();
     try_and_timed_operations();
     raw_word_validation();
     shared_waits();

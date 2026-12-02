@@ -156,7 +156,18 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 return 1;
             }
         }
+        let thread_reply = match event {
+            ServerEvent::Call(caller, request) => server.thread_request(
+                caller, request, dcpu32_user::start_caller_thread, dcpu32_user::exit_caller_thread,
+            ),
+            _ => None,
+        };
         match event {
+            ServerEvent::Call(caller, _) if thread_reply.is_some() => {
+                if let Some(Err(errno)) = thread_reply {
+                    if !reply(caller, [errno, 0, 0, 0]) { return 1; }
+                }
+            }
             ServerEvent::Call(caller, request) => {
                 GRAPHICS_CALLER.store(caller, Relaxed);
                 let response = server.request_for_process(caller, process, request, put, |_| get());

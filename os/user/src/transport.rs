@@ -349,6 +349,24 @@ pub fn exit(status: i32) -> ! {
     }
 }
 
+/// Complete a thread lifecycle operation for the authenticated IPC caller.
+pub fn start_caller_thread(caller: u32, words: Message) -> Result<(), u32> {
+    thread_trap(dcpu32_os_abi::process::START_CALLER_THREAD, caller, words)
+}
+
+pub fn exit_caller_thread(caller: u32, value: u32) -> Result<(), u32> {
+    thread_trap(dcpu32_os_abi::process::EXIT_CALLER_THREAD, caller, [value, 0, 0, 0])
+}
+
+fn thread_trap(op: u32, caller: u32, words: Message) -> Result<(), u32> {
+    let reply = invoke(op, caller, words);
+    match (reply.status, reply.words[0]) {
+        (0, _) => Ok(()),
+        (_, 0) => Err(crate::ENOSYS),
+        (_, errno) => Err(errno),
+    }
+}
+
 /// Private server operation. The kernel authenticates the current IPC caller.
 pub fn fork_caller(caller: u32) -> Result<u32, u32> {
     let reply = invoke(FORK_CALLER, caller, [0; 4]);

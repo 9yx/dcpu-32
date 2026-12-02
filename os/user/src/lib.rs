@@ -280,4 +280,7 @@ macro_rules! entry {
     };
 }
 
+#[cfg(target_arch = "dcpu32")]
+pub use transport::{exit_caller_thread, start_caller_thread};
+
 pub use dcpu32_os_abi::{P_ALL, P_PGID, P_PID, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED, WUNTRACED};
