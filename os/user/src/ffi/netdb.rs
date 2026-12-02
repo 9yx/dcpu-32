@@ -1,6 +1,35 @@
-//! Cursor and C record storage for the guest network databases.
+//! Guest network database ABI and shared record storage.
 use core::{ffi::{c_char, c_int}, mem::{size_of, MaybeUninit}, ptr, slice};
 use crate::{accounts::Cursor, pread, protocols, EOVERFLOW, ERANGE};
+
+pub(super) const EAI_BADFLAGS: c_int = -1;
+pub(super) const EAI_NONAME: c_int = -2;
+pub(super) const EAI_AGAIN: c_int = -3;
+pub(super) const EAI_FAIL: c_int = -4;
+pub(super) const EAI_FAMILY: c_int = -6;
+pub(super) const EAI_SOCKTYPE: c_int = -7;
+pub(super) const EAI_SERVICE: c_int = -8;
+pub(super) const EAI_MEMORY: c_int = -10;
+pub(super) const EAI_SYSTEM: c_int = -11;
+pub(super) const EAI_OVERFLOW: c_int = -12;
+
+/// Return immutable C-locale text, including for codes outside the resolver ABI.
+#[no_mangle]
+pub extern "C" fn gai_strerror(code: c_int) -> *const c_char {
+    match code {
+        EAI_BADFLAGS => c"Invalid address lookup flags",
+        EAI_NONAME => c"Name or service is unknown",
+        EAI_AGAIN => c"Temporary failure in name resolution",
+        EAI_FAIL => c"Unrecoverable name resolution failure",
+        EAI_FAMILY => c"Unsupported address family or invalid address length",
+        EAI_SOCKTYPE => c"Unsupported socket type",
+        EAI_SERVICE => c"Service unavailable for socket type",
+        EAI_MEMORY => c"Memory allocation failure",
+        EAI_SYSTEM => c"System error",
+        EAI_OVERFLOW => c"Result exceeds buffer capacity",
+        _ => c"Unknown address lookup error",
+    }.as_ptr()
+}
 
 pub(super) struct Database<T> {
     cursor: Cursor,

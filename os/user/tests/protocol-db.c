@@ -1,4 +1,5 @@
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netdb.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,24 @@
 static void check(int ok) { if (!ok) _Exit(99); }
 
 void _start(void) {
+    const struct { int code; const char *description; } errors[] = {
+        {EAI_BADFLAGS, "Invalid address lookup flags"},
+        {EAI_NONAME, "Name or service is unknown"},
+        {EAI_AGAIN, "Temporary failure in name resolution"},
+        {EAI_FAIL, "Unrecoverable name resolution failure"},
+        {EAI_FAMILY, "Unsupported address family or invalid address length"},
+        {EAI_SOCKTYPE, "Unsupported socket type"},
+        {EAI_SERVICE, "Service unavailable for socket type"},
+        {EAI_MEMORY, "Memory allocation failure"},
+        {EAI_SYSTEM, "System error"},
+        {EAI_OVERFLOW, "Result exceeds buffer capacity"},
+    };
+    errno = EACCES;
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i)
+        check(!strcmp(gai_strerror(errors[i].code), errors[i].description));
+    check(!strcmp(gai_strerror(0), "Unknown address lookup error"));
+    check(!strcmp(gai_strerror(12345), "Unknown address lookup error") && errno == EACCES);
+
     setprotoent(1);
     struct protoent *entry = getprotoent();
     check(entry && !strcmp(entry->p_name, "ip") && entry->p_proto == 0);
