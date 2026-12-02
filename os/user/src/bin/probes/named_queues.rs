@@ -28,6 +28,7 @@ pub(super) fn check() {
     assert_eq!(mq::mq_receive(old, &mut output), Ok((2, 4)));
     assert_eq!(&output[..4], b"next");
     assert_eq!(mq::mq_receive(old, &mut output), Ok((1, 3)));
+    check_notification(separate);
     with_child(
         || {
             let mut output = [0; 8];
@@ -57,6 +58,47 @@ pub(super) fn check() {
         mq::mq_close(queue).unwrap();
     }
     mq::mq_unlink(name).unwrap();
+}
+
+fn check_notification(queue: i32) {
+    use dcpu32_user::{
+        exit, fork, getuid, waitpid, EBUSY,
+        signal::{signal_bit, sigprocmask, sigtimedwait, sigwaitinfo, SIGRTMIN, SIG_SETMASK, SI_MESGQ},
+    };
+
+    let mask = signal_bit(SIGRTMIN).unwrap();
+    let prior = sigprocmask(SIG_SETMASK, Some(mask)).unwrap();
+    let event = Some(mq::NotifyEvent::Signal { number: SIGRTMIN, value: 0x1234_5678 });
+    mq::mq_notify(queue, event).unwrap();
+    assert_eq!(mq::mq_notify(queue, event), Err(EBUSY));
+    with_child(
+        || assert_eq!(mq::mq_receive(queue, &mut [0; 8]), Ok((1, 1))),
+        |_| mq::mq_send(queue, b"a", 1).unwrap(),
+    );
+    assert_eq!(sigtimedwait(mask, Timespec::default()).err(), Some(EAGAIN));
+
+    let uid = getuid().unwrap();
+    let sender = fork().unwrap();
+    if sender == 0 {
+        mq::mq_notify(queue, None).unwrap(); // Cannot remove the parent's registration.
+        mq::mq_send(queue, b"b", 2).unwrap();
+        exit(0);
+    }
+    assert_eq!(waitpid(sender, 0), Ok((sender, 0)));
+    let info = sigwaitinfo(mask).unwrap();
+    assert_eq!((info.si_signo, info.si_code, info.si_pid, info.si_uid), (SIGRTMIN, SI_MESGQ, sender, uid));
+    assert_eq!(unsafe { info.si_value.sival_int }, 0x1234_5678);
+    let mut output = [0; 8];
+    assert_eq!(mq::mq_receive(queue, &mut output), Ok((2, 1)));
+    assert_eq!(output[0], b'b');
+
+    mq::mq_notify(queue, Some(mq::NotifyEvent::None)).unwrap();
+    mq::mq_send(queue, b"n", 0).unwrap();
+    mq::mq_notify(queue, event).unwrap(); // SIGEV_NONE still consumes the registration.
+    mq::mq_notify(queue, None).unwrap();
+    assert_eq!(mq::mq_receive(queue, &mut output), Ok((0, 1)));
+    assert_eq!(sigtimedwait(mask, Timespec::default()).err(), Some(EAGAIN));
+    sigprocmask(SIG_SETMASK, Some(prior)).unwrap();
 }
 
 fn check_deadlines(queue: i32, output: &mut [u8]) {

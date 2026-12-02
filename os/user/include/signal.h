@@ -93,6 +93,7 @@ typedef struct ucontext {
 #define SI_USER 0
 #define SI_QUEUE (-1)
 #define SI_TIMER (-2)
+#define SI_MESGQ (-3)
 #define SI_KERNEL 128
 #define ILL_ILLOPC 1
 #define ILL_PRVOPC 5

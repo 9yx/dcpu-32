@@ -220,6 +220,17 @@ pub fn defer_reply(caller: u32) -> bool {
     invoke(DEFER_REPLY, caller, [0; 4]).status == 0
 }
 
+pub fn deliver_queue_signal(pid: u32, operation: crate::server::QueueSignal) -> Result<(), u32> {
+    use crate::server::QueueSignal;
+    let words = match operation {
+        QueueSignal::Reserve => [0; 4],
+        QueueSignal::Release => [u32::MAX, 0, 0, 0],
+        QueueSignal::Deliver { number, value, sender, uid } => [number as u32, value, sender, uid],
+    };
+    let reply = invoke(dcpu32_os_abi::signal::SERVICE_SIGNAL, pid, words);
+    if reply.status == 0 { Ok(()) } else { Err(reply.words[0]) }
+}
+
 /// Defer an operation that returns EINTR even with a restarting handler.
 pub fn defer_interruptible_reply(caller: u32) -> bool {
     invoke(DEFER_REPLY, caller, [DEFER_INTERRUPTIBLE, 0, 0, 0]).status == 0

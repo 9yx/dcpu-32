@@ -8,6 +8,7 @@ use dcpu32_user::server::NamedQueueService;
 use dcpu32_user::vm;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use dcpu32_user::{
+    deliver_queue_signal,
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
     exchange_graphics_for_process, ninep::{ArchiveMount, Session, StandardDevices, TerminalConnection},
     notify_graphics_reset,
@@ -23,7 +24,7 @@ static mut DEVICE_SESSION: Session<StandardDevices> =
 static mut TERMINAL_CONNECTION: TerminalConnection = TerminalConnection::new();
 static mut MESSAGE_QUEUES: MessageQueueService = MessageQueueService::new(|| clock_gettime(CLOCK_REALTIME));
 static mut SEMAPHORE_SETS: SemaphoreSetService = SemaphoreSetService::new(|| clock_gettime(CLOCK_REALTIME));
-static mut NAMED_QUEUES: NamedQueueService = NamedQueueService::new(realtime_micros);
+static mut NAMED_QUEUES: NamedQueueService = NamedQueueService::new(realtime_micros).with_signal(deliver_queue_signal);
 static mut SHARED_MEMORY: SharedMemoryService = SharedMemoryService::new(
     || clock_gettime(CLOCK_REALTIME),
     |length| unsafe {
@@ -215,6 +216,9 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
             if !reply_to_client(caller, words) {
                 return 1;
             }
+        }
+        if server.deliver_queue_notifications().is_err() {
+            return 1;
         }
         while let Some((caller, words)) = server.next_poll_reply(put) {
             if !reply_to_client(caller, words) {

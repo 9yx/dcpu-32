@@ -1,5 +1,5 @@
 //! Rust access to POSIX named message queues.
-pub use crate::named_message_queue::{Limits, MESSAGE_BYTES_MAX, PRIORITY_MAX};
+pub use crate::named_message_queue::{Event as NotifyEvent, Limits, MESSAGE_BYTES_MAX, PRIORITY_MAX};
 use crate::{
     client::restart_deferred, protocol::*,
     time::{to_micros, Timespec},
@@ -40,6 +40,18 @@ pub fn mq_unlink(name: &[u8]) -> Result<(), u32> {
 
 pub fn mq_close(fd: i32) -> Result<(), u32> {
     call([MQ_CLOSE, fd as u32, 0, 0]).map(|_| ())
+}
+
+pub fn mq_notify(fd: i32, event: Option<NotifyEvent>) -> Result<(), u32> {
+    let (number, value) = match event {
+        None => (MQ_NOTIFY_REMOVE, 0),
+        Some(NotifyEvent::None) => (0, 0),
+        Some(NotifyEvent::Signal { number, value }) => {
+            dcpu32_os_abi::signal::signal_bit(number).ok_or(EINVAL)?;
+            (number as u32, value)
+        }
+    };
+    call([MQ_NOTIFY, fd as u32, number, value]).map(|_| ())
 }
 
 pub fn mq_getattr(fd: i32) -> Result<MqAttr, u32> {

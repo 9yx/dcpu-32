@@ -1,6 +1,10 @@
 use core::{ffi::{c_char, c_int, CStr}, ptr};
 use super::{failure, status_result, EFAULT};
-use crate::{mqueue::{self as mq, Limits, MqAttr, MESSAGE_BYTES_MAX}, time::Timespec, EMSGSIZE, O_CREAT};
+use crate::{
+    mqueue::{self as mq, Limits, MqAttr, NotifyEvent, MESSAGE_BYTES_MAX},
+    time::{SignalEvent, Timespec}, EINVAL, EMSGSIZE, EOPNOTSUPP, O_CREAT,
+};
+use dcpu32_os_abi::{SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD};
 
 #[no_mangle]
 pub unsafe extern "C" fn mq_open(name: *const c_char, flags: c_int, mut args: ...) -> c_int {
@@ -31,6 +35,25 @@ pub unsafe extern "C" fn mq_unlink(name: *const c_char) -> c_int {
 #[no_mangle]
 pub extern "C" fn mq_close(fd: c_int) -> c_int {
     status_result(mq::mq_close(fd))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mq_notify(fd: c_int, event: *const SignalEvent) -> c_int {
+    let event = if event.is_null() {
+        None
+    } else {
+        let kind = unsafe { ptr::addr_of!((*event).sigev_notify).read_unaligned() } as u32;
+        match kind {
+            SIGEV_NONE => Some(NotifyEvent::None),
+            SIGEV_SIGNAL => Some(NotifyEvent::Signal {
+                number: unsafe { ptr::addr_of!((*event).sigev_signo).read_unaligned() },
+                value: unsafe { ptr::addr_of!((*event).sigev_value.sival_int).read_unaligned() } as u32,
+            }),
+            SIGEV_THREAD => return failure(EOPNOTSUPP as c_int) as c_int,
+            _ => return failure(EINVAL as c_int) as c_int,
+        }
+    };
+    status_result(mq::mq_notify(fd, event))
 }
 
 #[no_mangle]

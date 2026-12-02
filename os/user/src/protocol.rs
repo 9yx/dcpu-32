@@ -274,6 +274,8 @@ pub(crate) const MQ_SEND: u32 = 167;
 pub(crate) const MQ_RECEIVE: u32 = 168;
 pub(crate) const MQ_TIMEDSEND: u32 = 169;
 pub(crate) const MQ_TIMEDRECEIVE: u32 = 170;
+pub(crate) const MQ_NOTIFY: u32 = 171;
+pub(crate) const MQ_NOTIFY_REMOVE: u32 = u32::MAX;
 // Timed transfers pack the fd and value into one word, then carry
 // the absolute deadline in microseconds. The all-ones deadline means EINVAL
 // if the transfer would block.

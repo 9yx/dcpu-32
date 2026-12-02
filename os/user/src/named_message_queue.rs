@@ -65,6 +65,12 @@ pub struct Notification {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sender {
+    pub(crate) pid: u32,
+    pub(crate) uid: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transfer<T> {
     Complete(T),
     Blocked,
@@ -93,6 +99,7 @@ struct Queue {
     count: usize,
     order: [u8; MESSAGES_PER_QUEUE_MAX],
     notification: Option<Registration>,
+    arrival: Option<Sender>,
 }
 
 struct Message {
@@ -141,7 +148,7 @@ impl NamedMessageQueues {
         publish(id)?;
         self.queues[queue_index] = Some(Queue {
             id, linked: true, descriptions: 0, limits, count: 0,
-            order: [0; MESSAGES_PER_QUEUE_MAX], notification: None,
+            order: [0; MESSAGES_PER_QUEUE_MAX], notification: None, arrival: None,
         });
         self.last_queue = id.0;
         self.reserved += limits.messages;
@@ -172,22 +179,29 @@ impl NamedMessageQueues {
     }
 
     pub fn close(&mut self, id: DescriptionId, pid: u32) -> Result<(), u32> {
+        self.close_registration(id, pid).map(|_| ())
+    }
+
+    pub(crate) fn close_registration(&mut self, id: DescriptionId, pid: u32) -> Result<Option<Notification>, u32> {
         let index = self.description_index(id)?;
         let description = self.descriptions[index].as_mut().unwrap();
         let queue_index = description.queue;
         let queue = self.queues[queue_index].as_mut().unwrap();
-        if queue.notification.is_some_and(|registration|
+        let removed = if queue.notification.is_some_and(|registration|
             registration.description == id && registration.notification.pid == pid)
         {
-            queue.notification = None;
-        }
+            queue.arrival = None;
+            queue.notification.take().map(|registration| registration.notification)
+        } else {
+            None
+        };
         description.references -= 1;
         if description.references == 0 {
             self.descriptions[index] = None;
             queue.descriptions -= 1;
             self.reap(queue_index);
         }
-        Ok(())
+        Ok(removed)
     }
 
     pub fn attributes(&self, id: DescriptionId) -> Result<Attributes, u32> {
@@ -204,23 +218,67 @@ impl NamedMessageQueues {
     }
 
     pub fn notify(&mut self, id: DescriptionId, pid: u32, event: Option<Event>) -> Result<(), u32> {
+        self.register(id, pid, event, || Ok(())).map(|_| ())
+    }
+
+    pub(crate) fn register(
+        &mut self, id: DescriptionId, pid: u32, event: Option<Event>,
+        reserve: impl FnOnce() -> Result<(), u32>,
+    ) -> Result<Option<Notification>, u32> {
         let description = self.description(id)?;
         let queue = self.queues[description.queue].as_mut().unwrap();
         if let Some(event) = event {
             if queue.notification.is_some() {
                 return Err(EBUSY);
             }
+            if matches!(event, Event::Signal { .. }) {
+                reserve()?;
+            }
             queue.notification = Some(Registration { description: id, notification: Notification { pid, event } });
         } else if queue.notification.is_some_and(|registration| registration.notification.pid == pid) {
-            queue.notification = None;
+            queue.arrival = None;
+            return Ok(queue.notification.take().map(|registration| registration.notification));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn send(
         &mut self, id: DescriptionId, data: &[u8], priority: u32, receiver_waiting: bool,
         confirm: impl FnOnce() -> Result<(), u32>,
     ) -> Result<Transfer<Option<Notification>>, u32> {
+        Ok(match self.enqueue(id, data, priority, confirm)? {
+            Transfer::Complete(index) => {
+                let queue = self.queues[index].as_mut().unwrap();
+                let notification = if queue.count == 1 && !receiver_waiting {
+                    queue.notification.take().map(|registration| registration.notification)
+                } else {
+                    None
+                };
+                Transfer::Complete(notification)
+            }
+            Transfer::Blocked => Transfer::Blocked,
+        })
+    }
+
+    pub(crate) fn send_from(
+        &mut self, id: DescriptionId, data: &[u8], priority: u32, sender: Sender,
+        confirm: impl FnOnce() -> Result<(), u32>,
+    ) -> Result<Transfer<()>, u32> {
+        Ok(match self.enqueue(id, data, priority, confirm)? {
+            Transfer::Complete(index) => {
+                let queue = self.queues[index].as_mut().unwrap();
+                if queue.count == 1 && queue.notification.is_some() {
+                    queue.arrival = Some(sender);
+                }
+                Transfer::Complete(())
+            }
+            Transfer::Blocked => Transfer::Blocked,
+        })
+    }
+
+    fn enqueue(
+        &mut self, id: DescriptionId, data: &[u8], priority: u32, confirm: impl FnOnce() -> Result<(), u32>,
+    ) -> Result<Transfer<usize>, u32> {
         let description = self.description(id)?;
         if description.access == Access::Read {
             return Err(EBADF);
@@ -249,16 +307,18 @@ impl NamedMessageQueues {
         queue.order.copy_within(index..queue.count, index + 1);
         queue.order[index] = slot as u8;
         queue.count += 1;
-        let notification = if queue.count == 1 && !receiver_waiting {
-            queue.notification.take().map(|registration| registration.notification)
-        } else {
-            None
-        };
-        Ok(Transfer::Complete(notification))
+        Ok(Transfer::Complete(description.queue))
     }
 
     pub fn receive(
         &mut self, id: DescriptionId, capacity: usize,
+        deliver: impl FnOnce(u32, &[u8]) -> Result<(), u32>,
+    ) -> Result<Transfer<usize>, u32> {
+        self.receive_with_wait(id, capacity, false, deliver)
+    }
+
+    pub(crate) fn receive_with_wait(
+        &mut self, id: DescriptionId, capacity: usize, already_waiting: bool,
         deliver: impl FnOnce(u32, &[u8]) -> Result<(), u32>,
     ) -> Result<Transfer<usize>, u32> {
         let description = self.description(id)?;
@@ -277,8 +337,20 @@ impl NamedMessageQueues {
         deliver(message.priority, &message.bytes[..message.size])?;
         queue.order.copy_within(1..queue.count, 0);
         queue.count -= 1;
+        if already_waiting {
+            queue.arrival = None;
+        }
         self.allocated &= !(1 << slot);
         Ok(Transfer::Complete(message.size))
+    }
+
+    /// Resolve arrivals after all deferred readers have had a chance to take the message.
+    pub(crate) fn next_notification(&mut self) -> Option<(Notification, Sender)> {
+        self.queues.iter_mut().flatten().find_map(|queue| {
+            let sender = queue.arrival.take()?;
+            let registration = queue.notification.take().expect("registered queue arrival");
+            Some((registration.notification, sender))
+        })
     }
 
     fn reserve_description(
@@ -337,6 +409,8 @@ mod tests {
     use super::*;
     use crate::EIO;
 
+    const SENDER: Sender = Sender { pid: 7, uid: 100 };
+
     fn create(queues: &mut NamedMessageQueues, limits: Limits) -> (QueueId, DescriptionId) {
         let mut id = QueueId(0);
         let descriptor = queues.create(limits, Access::ReadWrite, false, |published| {
@@ -347,7 +421,7 @@ mod tests {
     }
 
     fn send(queues: &mut NamedMessageQueues, descriptor: DescriptionId, data: &[u8], priority: u32) {
-        assert_eq!(queues.send(descriptor, data, priority, false, || Ok(())), Ok(Transfer::Complete(None)));
+        assert_eq!(queues.send_from(descriptor, data, priority, SENDER, || Ok(())), Ok(Transfer::Complete(())));
     }
 
     #[test]
@@ -357,14 +431,14 @@ mod tests {
         for (priority, message) in [(0, &b"low"[..]), (3, b"one"), (3, b"two"), (31, b"")] {
             send(&mut queues, open, message, priority);
         }
-        assert_eq!(queues.send(open, b"x", 8, false, || panic!()), Ok(Transfer::Blocked));
+        assert_eq!(queues.send_from(open, b"x", 8, SENDER, || panic!()), Ok(Transfer::Blocked));
         for (expected, message) in [(31, &b""[..]), (3, b"one"), (3, b"two"), (0, b"low")] {
-            assert_eq!(queues.receive(open, 4, |priority, bytes| {
+            assert_eq!(queues.receive_with_wait(open, 4, false, |priority, bytes| {
                 assert_eq!((priority, bytes), (expected, message));
                 Ok(())
             }), Ok(Transfer::Complete(message.len())));
         }
-        assert_eq!(queues.receive(open, 4, |_, _| panic!()), Ok(Transfer::Blocked));
+        assert_eq!(queues.receive_with_wait(open, 4, false, |_, _| panic!()), Ok(Transfer::Blocked));
     }
 
     #[test]
@@ -377,8 +451,8 @@ mod tests {
         assert!(queues.attributes(parent).unwrap().nonblocking);
         assert!(!queues.attributes(separate).unwrap().nonblocking);
         queues.close(parent, 5).unwrap();
-        assert_eq!(queues.receive(parent, 1024, |_, _| panic!()), Err(EAGAIN));
-        assert_eq!(queues.receive(separate, 1024, |_, _| panic!()), Ok(Transfer::Blocked));
+        assert_eq!(queues.receive_with_wait(parent, 1024, false, |_, _| panic!()), Err(EAGAIN));
+        assert_eq!(queues.receive_with_wait(separate, 1024, false, |_, _| panic!()), Ok(Transfer::Blocked));
         queues.close(parent, 6).unwrap();
         assert_eq!(queues.attributes(parent), Err(EBADF));
         assert_eq!(queues.attributes(separate).unwrap().limits, Limits::DEFAULT);
@@ -394,7 +468,7 @@ mod tests {
         queues.unlink(old).unwrap();
         assert_eq!(queues.open(old, Access::Read, false), Err(ENOENT));
         assert_eq!(queues.create(limits, Access::Read, false, |_| panic!()), Err(ENOSPC));
-        assert_eq!(queues.receive(open, 4, |_, bytes| {
+        assert_eq!(queues.receive_with_wait(open, 4, false, |_, bytes| {
             assert_eq!(bytes, b"old");
             Ok(())
         }), Ok(Transfer::Complete(3)));
@@ -417,20 +491,20 @@ mod tests {
         let (id, open) = create(&mut queues, Limits { messages: 1, message_bytes: 4 });
         let reader = queues.open(id, Access::Read, true).unwrap();
         let writer = queues.open(id, Access::Write, true).unwrap();
-        queues.notify(reader, 5, Some(Event::None)).unwrap();
-        assert_eq!(queues.send(reader, b"", 0, false, || panic!()), Err(EBADF));
-        assert_eq!(queues.receive(writer, 4, |_, _| panic!()), Err(EBADF));
-        assert_eq!(queues.send(open, b"large", 0, false, || panic!()), Err(EMSGSIZE));
-        assert_eq!(queues.send(open, b"ok", PRIORITY_MAX, false, || panic!()), Err(EINVAL));
-        assert_eq!(queues.send(open, b"ok", 1, false, || Err(EIO)), Err(EIO));
+        queues.register(reader, 5, Some(Event::None), || Ok(())).unwrap();
+        assert_eq!(queues.send_from(reader, b"", 0, SENDER, || panic!()), Err(EBADF));
+        assert_eq!(queues.receive_with_wait(writer, 4, false, |_, _| panic!()), Err(EBADF));
+        assert_eq!(queues.send_from(open, b"large", 0, SENDER, || panic!()), Err(EMSGSIZE));
+        assert_eq!(queues.send_from(open, b"ok", PRIORITY_MAX, SENDER, || panic!()), Err(EINVAL));
+        assert_eq!(queues.send_from(open, b"ok", 1, SENDER, || Err(EIO)), Err(EIO));
         assert_eq!(queues.attributes(open).unwrap().queued, 0);
-        assert_eq!(queues.send(open, b"ok", 1, false, || Ok(())),
-            Ok(Transfer::Complete(Some(Notification { pid: 5, event: Event::None }))));
-        assert_eq!(queues.send(writer, b"", 0, false, || panic!()), Err(EAGAIN));
-        assert_eq!(queues.receive(reader, 2, |_, _| panic!()), Err(EMSGSIZE));
-        assert_eq!(queues.receive(reader, 4, |_, _| Err(EIO)), Err(EIO));
+        send(&mut queues, open, b"ok", 1);
+        assert_eq!(queues.send_from(writer, b"", 0, SENDER, || panic!()), Err(EAGAIN));
+        assert_eq!(queues.receive_with_wait(reader, 2, false, |_, _| panic!()), Err(EMSGSIZE));
+        assert_eq!(queues.receive_with_wait(reader, 4, true, |_, _| Err(EIO)), Err(EIO));
+        assert_eq!(queues.next_notification(), Some((Notification { pid: 5, event: Event::None }, SENDER)));
         assert_eq!(queues.attributes(open).unwrap().queued, 1);
-        assert_eq!(queues.receive(reader, 4, |priority, bytes| {
+        assert_eq!(queues.receive_with_wait(reader, 4, false, |priority, bytes| {
             assert_eq!((priority, bytes), (1, &b"ok"[..]));
             Ok(())
         }), Ok(Transfer::Complete(2)));
@@ -442,22 +516,23 @@ mod tests {
         let (id, open) = create(&mut queues, Limits { messages: 2, message_bytes: 8 });
         let reader = queues.open(id, Access::Read, false).unwrap();
         let event = Event::Signal { number: 10, value: 42 };
-        queues.notify(reader, 5, Some(event)).unwrap();
-        assert_eq!(queues.notify(open, 6, Some(Event::None)), Err(EBUSY));
-        assert_eq!(queues.receive(reader, 8, |_, _| panic!()), Ok(Transfer::Blocked));
-        assert_eq!(queues.send(open, b"a", 1, true, || Ok(())), Ok(Transfer::Complete(None)));
-        assert_eq!(queues.receive(reader, 8, |_, _| Ok(())), Ok(Transfer::Complete(1)));
-        assert_eq!(queues.send(open, b"b", 1, false, || Ok(())),
-            Ok(Transfer::Complete(Some(Notification { pid: 5, event }))));
-        queues.notify(reader, 5, Some(event)).unwrap();
+        queues.register(reader, 5, Some(event), || Ok(())).unwrap();
+        assert_eq!(queues.register(open, 6, Some(Event::None), || Ok(())), Err(EBUSY));
+        assert_eq!(queues.receive_with_wait(reader, 8, false, |_, _| panic!()), Ok(Transfer::Blocked));
+        assert_eq!(queues.send_from(open, b"a", 1, SENDER, || Ok(())), Ok(Transfer::Complete(())));
+        assert_eq!(queues.receive_with_wait(reader, 8, true, |_, _| Ok(())), Ok(Transfer::Complete(1)));
+        assert_eq!(queues.next_notification(), None);
+        send(&mut queues, open, b"b", 1);
+        assert_eq!(queues.next_notification(), Some((Notification { pid: 5, event }, SENDER)));
+        queues.register(reader, 5, Some(event), || Ok(())).unwrap();
         // Registering while nonempty does not send an immediate notification.
         send(&mut queues, open, b"c", 1);
-        assert_eq!(queues.notify(open, 6, Some(Event::None)), Err(EBUSY));
+        assert_eq!(queues.register(open, 6, Some(Event::None), || Ok(())), Err(EBUSY));
         queues.inherit(reader).unwrap();
         queues.close(reader, 6).unwrap(); // Closing the inherited descriptor is not the owner's close.
-        assert_eq!(queues.notify(open, 6, Some(Event::None)), Err(EBUSY));
+        assert_eq!(queues.register(open, 6, Some(Event::None), || Ok(())), Err(EBUSY));
         queues.close(reader, 5).unwrap();
-        queues.notify(open, 6, Some(Event::None)).unwrap();
+        queues.register(open, 6, Some(Event::None), || Ok(())).unwrap();
     }
 
     #[test]

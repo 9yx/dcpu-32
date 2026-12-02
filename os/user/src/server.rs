@@ -39,7 +39,7 @@ pub use semaphore_sets::SemaphoreSetService;
 mod shared_memory;
 pub use shared_memory::SharedMemoryService;
 mod named_queues;
-pub use named_queues::NamedQueueService;
+pub use named_queues::{NamedQueueService, QueueSignal};
 mod file_mapping;
 mod named_semaphores;
 mod pipe_io;
@@ -287,6 +287,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub fn install_named_queues(&mut self, service: &'a mut NamedQueueService) {
         self.named_queues = Some(service);
+    }
+
+    pub fn deliver_queue_notifications(&mut self) -> Result<(), u32> {
+        self.named_queues.as_mut().map_or(Ok(()), |queues| queues.deliver_notifications())
     }
 
     /// Publish lifecycle changes after the kernel accepts the prepared reply.
@@ -895,7 +899,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     [result.err().unwrap_or(0), 0, 0, 0]
                 }),
                 None if self.named_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) => {
-                    self.named_queues.as_mut().unwrap().resume(slot, caller, copy_output)
+                    self.named_queues.as_mut().unwrap().resume(slot, caller, process.credentials.user.real, copy_output)
                 }
                 None if self.semaphore_sets.as_ref().is_some_and(|sets| sets.has_wait(slot)) => {
                     self.semaphore_sets.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)

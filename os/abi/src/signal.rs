@@ -16,10 +16,13 @@ pub const SIGWAIT: u32 = 38;
 /// A selects query (0) or update (1). B/C/X are base, size and flags in both directions.
 pub const SIGALTSTACK: u32 = 48;
 /// A=set, B/C=relative microseconds, X=0 indefinite, 1 timed or 2 invalid duration.
-/// Reply B/C/X/Y carry signal, code, PID and real UID, A the child status or SI_QUEUE value.
+/// Reply B/C/X/Y carry signal, code, PID and real UID, A the child status or sigval.
 pub const SIGWAIT_INFO: u32 = 49;
 /// A=target PID, B=signal number, C=the raw ILP32 union sigval word.
 pub const SIGQUEUE: u32 = 50;
+/// POSIX service only. A is recipient PID. B=0 reserves a queued signal,
+/// B=u32::MAX releases one, otherwise B/C/X/Y give signal, value, sender PID and UID.
+pub const SERVICE_SIGNAL: u32 = 90;
 /// Returns the current signal-handler depth in B and mask in C.
 pub const JUMP_STATE: u32 = 57;
 /// A points to the read-only jump buffer. B is the setjmp return value.
@@ -68,6 +71,7 @@ pub const CLD_CONTINUED: u32 = 6;
 pub const SI_USER: i32 = 0;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
+pub const SI_MESGQ: i32 = -3;
 pub const SI_KERNEL: i32 = 128;
 pub const ILL_ILLOPC: i32 = 1;
 pub const ILL_PRVOPC: i32 = 5;

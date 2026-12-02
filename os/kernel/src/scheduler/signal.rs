@@ -61,7 +61,7 @@ pub(super) struct SignalOrigin {
     pub(super) code: i32,
     pub(super) pid: u32,
     pub(super) uid: u32,
-    // Child status, or the raw application value for SI_QUEUE.
+    // Child status, or the raw application value for queued events.
     pub(super) status: i32,
 }
 
@@ -75,7 +75,7 @@ impl SignalOrigin {
     fn frame(
         self, number: u32, address: u32, saved: &Saved, alt_stack: [u32; 3],
     ) -> [u8; SIGNAL_FRAME_BYTES as usize] {
-        let (status, value) = if matches!(self.code, SI_QUEUE | SI_TIMER) { (0, self.status) } else { (self.status, 0) };
+        let (status, value) = if matches!(self.code, SI_QUEUE | SI_TIMER | SI_MESGQ) { (0, self.status) } else { (self.status, 0) };
         let pid = if self.code == SI_TIMER { 0 } else { self.pid };
         let info = [number, self.code as u32, 0, pid, self.uid, address, status as u32, value as u32];
         let words = info.into_iter().chain([0, saved.mask]).chain(alt_stack)
@@ -99,6 +99,7 @@ struct SignalQueue {
     entries: [QueuedSignal; SIGQUEUE_MAX + TIMER_MAX],
     len: usize,
     mask: u32,
+    reserved: usize,
 }
 
 impl SignalQueue {
@@ -106,6 +107,7 @@ impl SignalQueue {
         entries: [QueuedSignal { bit: 0, origin: SignalOrigin::KERNEL }; SIGQUEUE_MAX + TIMER_MAX],
         len: 0,
         mask: 0,
+        reserved: 0,
     };
 
     fn push(&mut self, bit: u32, origin: SignalOrigin) {
@@ -153,8 +155,8 @@ impl SignalQueue {
             .filter(|event| event.origin.code == SI_QUEUE && event.origin.pid == pid).count()
     }
 
-    fn count_sends(&self) -> usize {
-        self.entries[..self.len].iter().filter(|event| event.origin.code == SI_QUEUE).count()
+    fn userspace_slots(&self) -> usize {
+        self.reserved + self.entries[..self.len].iter().filter(|event| event.origin.code != SI_TIMER).count()
     }
 }
 
@@ -255,6 +257,7 @@ impl Signals {
         self.pending = 0;
         self.queued.len = 0;
         self.queued.mask = 0;
+        self.queued.reserved = 0;
         self.exchange_mask = None;
         self
     }
@@ -726,12 +729,40 @@ impl Kernel {
         if number != SIGSTOP && target.signals.accepts(number, bit) {
             let outstanding: usize = self.tasks.iter().filter(|task| task.alive())
                 .map(|task| task.signals.queued.from_sender(source.pid)).sum();
-            if target.signals.queued.count_sends() >= SIGQUEUE_MAX || outstanding >= SIGQUEUE_MAX {
+            if target.signals.queued.userspace_slots() >= SIGQUEUE_MAX || outstanding >= SIGQUEUE_MAX {
                 return Err(EAGAIN);
             }
         }
         let origin = SignalOrigin { code: SI_QUEUE, status: value as i32, ..SignalOrigin::sender(source) };
         self.queue_signal_from(slot, number, origin)
+    }
+
+    pub(super) fn service_signal(&mut self, pid: u32, [operation, value, source, uid]: [u32; 4]) {
+        let result = (|| {
+            let slot = self.process_slot(pid).filter(|&slot| self.tasks[slot].alive()).ok_or(ESRCH)?;
+            let queue = &mut self.tasks[slot].signals.queued;
+            if operation == 0 {
+                if queue.userspace_slots() >= SIGQUEUE_MAX {
+                    return Err(EAGAIN);
+                }
+                queue.reserved += 1;
+                return Ok(());
+            }
+            if queue.reserved == 0 || (operation != u32::MAX && signal_bit(operation as i32).is_none()) {
+                return Err(EINVAL);
+            }
+            queue.reserved -= 1;
+            if operation != u32::MAX {
+                let origin = SignalOrigin { code: SI_MESGQ, pid: source, uid, status: value as i32 };
+                self.queue_signal_from(slot, operation as i32, origin)?;
+            }
+            Ok(())
+        })();
+        let service = &mut self.tasks[self.current];
+        match result {
+            Ok(()) => service.frame.complete(0, 0, [0; 4]),
+            Err(errno) => service.error(errno),
+        }
     }
 
     pub(super) fn queue_signal_from(&mut self, slot: usize, number: i32, origin: SignalOrigin) -> Result<(), u32> {
@@ -755,7 +786,7 @@ impl Kernel {
             _ => (),
         }
         let signals = &mut self.tasks[slot].signals;
-        if matches!(origin.code, SI_QUEUE | SI_TIMER) {
+        if matches!(origin.code, SI_QUEUE | SI_TIMER | SI_MESGQ) {
             if signals.accepts(number, bit) {
                 signals.queued.push(bit, origin);
             }

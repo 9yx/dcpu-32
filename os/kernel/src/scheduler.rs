@@ -1307,6 +1307,7 @@ impl Kernel {
             (TTY_READERS, SERVER) => self.terminal_readers(frame.regs[B]),
             (TTY_ACCESS, SERVER) => self.terminal_access(frame.regs[B] as i32),
             (DEFER_REPLY, SERVER) => self.defer_reply(frame.regs[B]),
+            (dcpu32_os_abi::signal::SERVICE_SIGNAL, SERVER) => self.service_signal(frame.regs[A], frame.payload()),
             (CANCEL_DEFERRED, SERVER) => self.cancel_deferred(frame.regs[A]),
             (4, SERVER) if self.reply_owner[SERVER].is_some() => {
                 self.tasks[SERVER].state = State::WaitingForUart;
@@ -1916,6 +1917,35 @@ mod tests {
         assert!(k.tasks[SERVER].runnable());
         assert!(!k.has_deadlines());
         assert_eq!(k.tasks[SERVER].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
+    }
+
+    #[test]
+    fn service_signal_reservation_survives_a_full_signal_queue() {
+        use dcpu32_os_abi::signal::{signal_bit, SERVICE_SIGNAL, SIGQUEUE_MAX, SIGRTMIN, SI_MESGQ, SIG_BLOCK};
+
+        let mut kernel = boot();
+        let bit = signal_bit(SIGRTMIN).unwrap();
+        run(&mut kernel, CLIENT, SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        run(&mut kernel, CLIENT, SERVICE_SIGNAL, 1, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        run(&mut kernel, SERVER, SERVICE_SIGNAL, 1, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        for value in 0..SIGQUEUE_MAX - 1 {
+            run(&mut kernel, CLIENT, SIGQUEUE, 1, [SIGRTMIN as u32, value as u32, 0, 0]);
+            assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], 0);
+        }
+        run(&mut kernel, SERVER, SERVICE_SIGNAL, 1, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EAGAIN);
+        run(&mut kernel, CLIENT, SIGQUEUE, 1, [SIGRTMIN as u32, 99, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EAGAIN);
+        run(&mut kernel, SERVER, SERVICE_SIGNAL, 1, [SIGRTMIN as u32, 123, 42, 17]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        for _ in 0..SIGQUEUE_MAX - 1 {
+            run(&mut kernel, CLIENT, SIGWAIT_INFO, bit, [0; 4]);
+        }
+        run(&mut kernel, CLIENT, SIGWAIT_INFO, bit, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [SIGRTMIN as u32, SI_MESGQ as u32, 42, 17]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[A], 123);
     }
 
     #[test]

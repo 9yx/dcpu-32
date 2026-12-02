@@ -254,7 +254,7 @@ pub const SEEK_DATA: u32 = 3;
 pub const SEEK_HOLE: u32 = 4;
 #[cfg(target_arch = "dcpu32")]
 pub use transport::{
-    cancel_deferred,
+    cancel_deferred, deliver_queue_signal,
     copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exchange_archive, exchange_graphics, exchange_graphics_for_process, exec_caller, exit, fork_caller, getpgid, getpgrp, notify_graphics_reset,
     getppid, getsid, receive, receive_event, receive_event_until, receive_event_with_deadline,
     receive_event_with_deadlines, receive_event_with_uart, reply, reply_with_credentials, reply_with_signal, reply_with_uids,
