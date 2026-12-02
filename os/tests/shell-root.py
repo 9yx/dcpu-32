@@ -15,7 +15,7 @@ with tarfile.open(volume) as archive:
         ("bin/pwd", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
         ("bin/iconv", 0o755), ("bin/logname", 0o755), ("etc/console-login", 0o644), ("bin/grep", 0o755),
         ("bin/expr", 0o755), ("bin/paste", 0o755), ("bin/comm", 0o755), ("bin/fold", 0o755),
-        ("bin/expand", 0o755), ("bin/unexpand", 0o755),
+        ("bin/join", 0o755), ("bin/expand", 0o755), ("bin/unexpand", 0o755),
     ):
         entry = archive.getmember(path)
         assert (entry.uid, entry.gid, entry.mode) == (0, 0, mode), entry
@@ -150,6 +150,21 @@ unexpand_cases = (
     (rb"printf '1234567 x  y\n' | unexpand -a", b"1234567 x  y\n"),
 )
 
+join_cases = (
+    (rb"printf 'a x\na y\nb q\nd w\n' >/tmp/a; printf 'a 1\na 2\nc 3\nd 4\n' >/tmp/b", b""),
+    (b"join /tmp/a /tmp/b", b"a x 1\na x 2\na y 1\na y 2\nd w 4\n"),
+    (b"join -a1 -a2 -e? -o0,1.2,2.2 /tmp/a /tmp/b",
+     b"a x 1\na x 2\na y 1\na y 2\nb q ?\nc ? 3\nd w 4\n"),
+    (b"join -v1 -v2 /tmp/a /tmp/b", b"b q\nc 3\n"),
+)
+join_pipe_cases = (
+    (b"join -t: -1 3 -2 3 -o 0,1.1,2.1 /etc/passwd /etc/group", b"0:root:root\n"),
+    (rb"printf 'r:k:\n' >/tmp/right; printf 'k::l\n' | join -t: -2 2 -o '0 1.2 2.1 2.3' -e '?' - /tmp/right",
+     b"k:?:r:?\n"),
+    (b"join -o 1.0 /etc/passwd /etc/group; echo $?",
+     b"join: usage: join [-a file|-v file] [-e string] [-o list] [-t char] [-1 field] [-2 field] file1 file2\n1\n"),
+)
+
 def command_session(cases):
     script = b"".join(command + b"\n" for command, _ in cases) + b"exit\n"
     transcript = b"".join(b"$ " + command + b"\n" + output for command, output in cases)
@@ -246,7 +261,8 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(comm_cases), command_session(comm_pipe_cases),
                                command_session(comm_closed_stdin), command_session(fold_cases),
                                command_session(fold_control_cases), command_session(fold_long_cases),
-                               command_session(expand_cases), command_session(unexpand_cases)):
+                               command_session(expand_cases), command_session(unexpand_cases),
+                               command_session(join_cases), command_session(join_pipe_cases)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
             run = subprocess.run(
@@ -254,4 +270,4 @@ with tempfile.TemporaryDirectory() as directory:
                  "--disk-ro", volume], capture_output=True, timeout=20,
             )
             assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == transcript, run
-print("Default shell archive runs basename, comm, dirname, echo, expand, expr, fold, grep, head, logname, paste, uname and unexpand in both profiles")
+print("Default shell archive runs basename, comm, dirname, echo, expand, expr, fold, grep, head, join, logname, paste, uname and unexpand in both profiles")

@@ -9,6 +9,7 @@ pub mod count;
 pub mod expr;
 pub mod file_mode;
 pub mod fold;
+pub mod join;
 pub mod paste;
 pub mod path;
 pub mod printf;
