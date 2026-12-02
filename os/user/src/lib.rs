@@ -22,6 +22,8 @@ pub mod exfat;
 pub use exec::{execvp, execvp_iter};
 mod filesystem;
 pub mod format;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod float_parse;
 #[cfg(target_arch = "dcpu32")]
 pub mod glob;
 #[cfg(any(target_arch = "dcpu32", test))]

@@ -10,6 +10,8 @@ mod directory;
 mod environment;
 mod exec;
 mod glob;
+mod float_parse;
+pub use float_parse::{strtod, strtof, strtold, wcstod, wcstof, wcstold};
 mod group;
 mod integer;
 mod langinfo;

@@ -217,6 +217,13 @@ _Static_assert(_Generic(&strtol, long (*)(const char *, char **, int): 1, defaul
 _Static_assert(_Generic(&strtoul, unsigned long (*)(const char *, char **, int): 1, default: 0), "strtoul ABI");
 _Static_assert(_Generic(&strtoll, long long (*)(const char *, char **, int): 1, default: 0), "strtoll ABI");
 _Static_assert(_Generic(&strtoull, unsigned long long (*)(const char *, char **, int): 1, default: 0), "strtoull ABI");
+_Static_assert(_Generic(&strtof, float (*)(const char *, char **): 1, default: 0) &&
+               _Generic(&strtod, double (*)(const char *, char **): 1, default: 0) &&
+               _Generic(&strtold, long double (*)(const char *, char **): 1, default: 0) &&
+               _Generic(&wcstof, float (*)(const wchar_t *, wchar_t **): 1, default: 0) &&
+               _Generic(&wcstod, double (*)(const wchar_t *, wchar_t **): 1, default: 0) &&
+               _Generic(&wcstold, long double (*)(const wchar_t *, wchar_t **): 1, default: 0),
+               "floating-point conversion ABI");
 _Static_assert(_Generic(&wcstol, long (*)(const wchar_t *, wchar_t **, int): 1, default: 0) &&
                _Generic(&wcstoll, long long (*)(const wchar_t *, wchar_t **, int): 1, default: 0) &&
                _Generic(&wcstoul, unsigned long (*)(const wchar_t *, wchar_t **, int): 1, default: 0) &&

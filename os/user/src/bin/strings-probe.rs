@@ -448,7 +448,48 @@ fn wide_integer_conversions() {
     }
 }
 
+fn floating_conversions() {
+    unsafe {
+        let errno = __dcpu_errno_location();
+        errno.write(0);
+        let text = c"  -1.25e+tail";
+        let mut end = ptr::null_mut();
+        assert_eq!(strtod(text.as_ptr(), &mut end).to_bits(), (-1.25f64).to_bits());
+        assert_eq!(end, text.as_ptr().add(7).cast_mut());
+        assert_eq!(errno.read(), 0);
+
+        let float = c"1.00000005960464477539062500000000001";
+        assert_eq!(strtof(float.as_ptr(), ptr::null_mut()).to_bits(), 0x3f80_0001);
+        assert_eq!(strtold(c"0x1.8".as_ptr(), ptr::null_mut()).to_bits(), 1.5f64.to_bits());
+        assert_eq!(strtod(c"-0x1p-1075".as_ptr(), ptr::null_mut()).to_bits(), 1u64 << 63);
+        assert_eq!(errno.read(), ERANGE as i32);
+        errno.write(0);
+        assert_eq!(strtof(c"1e500".as_ptr(), ptr::null_mut()).to_bits(), f32::INFINITY.to_bits());
+        assert_eq!(errno.read(), ERANGE as i32);
+
+        let text = [45, 50, 46, 53, 0x0131, 0];
+        let mut wide_end = ptr::null_mut();
+        errno.write(0);
+        assert_eq!(wcstod(text.as_ptr(), &mut wide_end).to_bits(), (-2.5f64).to_bits());
+        assert_eq!(wide_end, text.as_ptr().add(4).cast_mut());
+        assert_eq!(errno.read(), 0);
+
+        let wide = b"0x1.000001p0\0".map(Wchar::from);
+        assert_eq!(wcstof(wide.as_ptr(), ptr::null_mut()).to_bits(), 1.0f32.to_bits());
+        let nan = b"-NAN(tag)rest\0".map(Wchar::from);
+        assert_eq!(wcstold(nan.as_ptr(), &mut wide_end).to_bits(), 0xfff8_0000_0000_0000);
+        assert_eq!(wide_end, nan.as_ptr().add(9).cast_mut());
+
+        let mut long = [48; 160];
+        long[158] = 50;
+        long[159] = 0;
+        assert_eq!(wcstod(long.as_ptr(), &mut wide_end).to_bits(), 2.0f64.to_bits());
+        assert_eq!(wide_end, long.as_ptr().add(159).cast_mut());
+    }
+}
+
 fn run() -> i32 {
+    floating_conversions();
     copies_and_searches();
     character_types_and_locale();
     wide_character_types();
