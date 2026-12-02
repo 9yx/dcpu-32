@@ -134,6 +134,11 @@ fold_control_cases = (
     (rb"printf 'abcd\rXYZ1\n2\n' >/tmp/f-expected", b""),
     (b"cmp /tmp/f /tmp/f-expected; echo $?", b"0\n"),
 )
+fold_stream_cases = (
+    (b"mkfifo /tmp/fold-ack", b""),
+    (b"{ printf '%4096s' x; read ack </tmp/fold-ack; } | fold -w80 | "
+     b"{ head -c 4096 >/dev/null; echo ok >/tmp/fold-ack; wc -c; }", b"51\n"),
+)
 fold_long_cases = (
     (rb"printf '%8193s\n' x | fold -bw4096 | wc -l", b"3\n"),
 )
@@ -320,7 +325,7 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(paste_more_cases), command_session(paste_twelve),
                                command_session(comm_cases), command_session(comm_pipe_cases),
                                command_session(comm_closed_stdin), command_session(comm_long_cases),
-                               command_session(fold_cases),
+                               command_session(fold_cases), command_session(fold_stream_cases),
                                command_session(fold_control_cases), command_session(fold_long_cases),
                                command_session(expand_cases), command_session(unexpand_cases),
                                command_session(join_cases), command_session(join_pipe_cases),

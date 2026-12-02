@@ -45,6 +45,19 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut failed = false;
     for path in args.chain(default.then_some(b"-".as_slice())) {
         let result = input(path, |fd| {
+            if !options.spaces {
+                let mut position = None;
+                let mut block = [0; 4096];
+                loop {
+                    let count = dcpu32_user::read(fd, &mut block)?;
+                    if count == 0 {
+                        return Ok(());
+                    }
+                    options.hard_wrap(&block[..count], &mut position, |part| {
+                        emit(&mut output, &mut output_failed, part)
+                    })?;
+                }
+            }
             let mut reader = LineReader::new();
             while let Some((mut line, terminated)) = reader.next_record(fd)? {
                 while !line.is_empty() {

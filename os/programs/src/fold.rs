@@ -12,6 +12,43 @@ pub struct Fold {
 }
 
 impl Fold {
+    fn advance(self, column: usize, byte: u8) -> usize {
+        match byte {
+            b'\r' if !self.bytes => 0,
+            b'\x08' if !self.bytes => column.saturating_sub(1),
+            b'\t' if !self.bytes => column.saturating_add(tab_padding(column, DEFAULT_TAB_WIDTH)),
+            _ => column.saturating_add(1),
+        }
+    }
+
+    /// Fold a block without word wrapping. Carry the ending column into the next block.
+    pub fn hard_wrap<E>(
+        self,
+        block: &[u8],
+        position: &mut Option<usize>,
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let width = self.width.get();
+        let mut start = 0;
+        for (index, &byte) in block.iter().enumerate() {
+            if byte == b'\n' {
+                *position = None;
+                continue;
+            }
+            let column = position.unwrap_or(0);
+            let next = self.advance(column, byte);
+            if position.is_some() && (column > width || next > width) {
+                emit(&block[start..index])?;
+                emit(b"\n")?;
+                start = index;
+                *position = Some(self.advance(0, byte));
+            } else {
+                *position = Some(next);
+            }
+        }
+        emit(&block[start..])
+    }
+
     /// Largest permitted segment, optionally ending at the last eligible blank.
     pub fn break_at(self, line: &[u8]) -> usize {
         let width = self.width.get();
@@ -21,16 +58,7 @@ impl Fold {
         let mut column = 0usize;
         let mut blank = None;
         for (index, &byte) in line.iter().enumerate() {
-            column = if self.bytes {
-                index.saturating_add(1)
-            } else {
-                match byte {
-                    b'\r' => 0,
-                    b'\x08' => column.saturating_sub(1),
-                    b'\t' => column.saturating_add(tab_padding(column, DEFAULT_TAB_WIDTH)),
-                    _ => column.saturating_add(1),
-                }
-            };
+            column = self.advance(column, byte);
             if column > width {
                 // A tab wider than an empty segment is emitted on its own.
                 return blank.unwrap_or(index.max(1));
@@ -47,10 +75,32 @@ impl Fold {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     fn fold(width: usize, bytes: bool, spaces: bool) -> Fold {
         Fold { width: NonZeroUsize::new(width).unwrap(), bytes, spaces }
+    }
+
+    #[test]
+    fn hard_wrap_preserves_control_bytes_and_unterminated_input_across_blocks() {
+        let input = b"abc\n\nabcD\r\t\x08xy\nend";
+        for (bytes, expected) in [
+            (false, b"abc\n\nabc\nD\r\n\t\n\x08xy\nend".as_slice()),
+            (true, b"abc\n\nabc\nD\r\t\n\x08xy\nend".as_slice()),
+        ] {
+            for size in 1..=input.len() {
+                let mut position = None;
+                let mut output = std::vec::Vec::new();
+                for block in input.chunks(size) {
+                    fold(3, bytes, false).hard_wrap(block, &mut position, |part| {
+                        output.extend_from_slice(part);
+                        Ok::<_, ()>(())
+                    }).unwrap();
+                }
+                assert_eq!(output, expected);
+            }
+        }
     }
 
     #[test]
