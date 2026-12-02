@@ -683,20 +683,21 @@ pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut Fi
         if size <= 0 || output.is_null() {
             return Err(EINVAL);
         }
-        let mut written = 0;
-        while written < size as usize - 1 {
-            let Some(byte) = get_byte(file, index)? else {
-                if written == 0 {
-                    return Ok(ptr::null_mut());
-                }
-                break;
-            };
-            unsafe { output.add(written).write(byte as c_char) };
-            written += 1;
-            if byte == b'\n' {
-                break;
+        let capacity = size as usize - 1;
+        let written = if capacity == 0 {
+            0
+        } else {
+            if file.access & READ == 0 {
+                file.state.error = true;
+                return Err(EBADF);
             }
-        }
+            let bytes = unsafe { slice::from_raw_parts_mut(output.cast::<MaybeUninit<u8>>(), capacity) };
+            let count = file.with_io(index, |state, io, buffer, _| {
+                state.read_until(io, buffer, bytes, Some(b'\n'))
+            }).map_err(|(_, error)| error)?;
+            if count == 0 { return Ok(ptr::null_mut()); }
+            count
+        };
         unsafe { output.add(written).write(0) };
         Ok(output)
     }), ptr::null_mut())

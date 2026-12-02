@@ -1187,11 +1187,17 @@ unsafe fn buffered_file() {
     let mut text = [0 as c_char; 8];
     assert_eq!(fgets(text.as_mut_ptr(), text.len() as i32, stream), text.as_mut_ptr());
     assert_eq!(&text[..5], &[97, 98, 99, 10, 0]);
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(7));
+    assert_eq!(fflush(ptr::null_mut()), 0);
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(4));
     let mut rest = [0u8; 4];
     assert_eq!(fread(rest.as_mut_ptr().cast(), 2, 2, stream), 1);
     assert_eq!(&rest[..3], b"xyz");
     assert_ne!(feof(stream), 0);
     assert_eq!(ferror(stream), 0);
+    text.fill(42);
+    assert!(fgets(text.as_mut_ptr(), text.len() as i32, stream).is_null());
+    assert_eq!(text, [42; 8]);
     assert_eq!(fseek(stream, -1, SEEK_END as i32), 0);
     assert_eq!(feof(stream), 0);
     assert_eq!(fgetc(stream), i32::from(b'z'));
@@ -1201,6 +1207,23 @@ unsafe fn buffered_file() {
     assert_eq!(fclose(stream), 0);
     assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(1));
     close(alias).unwrap();
+
+    // Exercise delimiter search over multiple refills, including embedded NUL.
+    let mut source = *b"1234\0ab\nrest";
+    let stream = fmemopen(source.as_mut_ptr().cast(), source.len(), c"r".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(setvbuf(stream, ptr::null_mut(), FULL, 3), 0);
+    assert_eq!(fgets(text.as_mut_ptr(), 1, stream), text.as_mut_ptr());
+    assert_eq!(text[0], 0);
+    assert_eq!(fgets(text.as_mut_ptr(), 4, stream), text.as_mut_ptr());
+    assert_eq!(&text[..4], &[49, 50, 51, 0]);
+    assert_eq!(ungetc(10, stream), 10);
+    assert_eq!(fgets(text.as_mut_ptr(), 8, stream), text.as_mut_ptr());
+    assert_eq!(&text[..2], &[10, 0]);
+    assert_eq!(fgets(text.as_mut_ptr(), 8, stream), text.as_mut_ptr());
+    assert_eq!(&text[..6], &[52, 0, 97, 98, 10, 0]);
+    assert_eq!(fgetc(stream), i32::from(b'r'));
+    assert_eq!(fclose(stream), 0);
 }
 
 unsafe fn append_and_reopen() {
