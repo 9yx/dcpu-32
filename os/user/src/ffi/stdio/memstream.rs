@@ -106,7 +106,9 @@ pub unsafe extern "C" fn open_memstream(buffer: *mut *mut c_char, length: *mut u
         let file = slot(index);
         unsafe {
             address.write(0);
-            file.write(File::with_backing(Backing::Memstream(memory), WRITE, Buffering::None));
+            let mut stream = File::with_backing(Backing::Memstream(memory), WRITE, Buffering::None);
+            stream.orientation = super::Orientation::Byte;
+            file.write(stream);
         }
         Ok(file)
     })(), ptr::null_mut())

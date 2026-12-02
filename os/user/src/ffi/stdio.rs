@@ -1,4 +1,4 @@
-//! C entry points and backing adapters for byte-oriented streams.
+//! C entry points and backing adapters for C streams.
 //!
 //! As with the rest of this runtime, each address space has one thread.
 //! A caller must keep stream arguments and C data ranges valid for the call.
@@ -7,11 +7,13 @@ mod memory;
 mod memstream;
 mod print;
 mod process;
+mod wide;
 pub use line::{getdelim, getline};
 pub use memory::fmemopen;
 pub use memstream::open_memstream;
 pub use print::*;
 pub use process::{pclose, popen};
+pub use wide::*;
 
 use core::{
     ffi::{c_char, c_int, c_long, c_void, CStr},
@@ -52,6 +54,13 @@ enum Buffering {
     Terminal,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Orientation {
+    Byte = -1,
+    Unoriented = 0,
+    Wide = 1,
+}
+
 enum Backing {
     Closed,
     Descriptor(c_int),
@@ -65,6 +74,7 @@ pub struct File {
     child: c_int,
     access: u8,
     mode: Buffering,
+    orientation: Orientation,
     used: bool,
     supplied: *mut u8,
     capacity: usize,
@@ -79,7 +89,8 @@ impl File {
 
     const fn with_backing(backing: Backing, access: u8, mode: Buffering) -> Self {
         Self {
-            backing, child: 0, access, mode, used: false, supplied: ptr::null_mut(), capacity: BUFSIZ,
+            backing, child: 0, access, mode, orientation: Orientation::Unoriented,
+            used: false, supplied: ptr::null_mut(), capacity: BUFSIZ,
             storage: [0; BUFSIZ], state: Stream::new(),
         }
     }
@@ -146,6 +157,22 @@ fn with_file<T>(file: *mut File, action: impl FnOnce(&mut File, usize) -> Result
         return Err(EBADF);
     }
     action(file, index)
+}
+
+fn with_oriented_file<T>(
+    stream: *mut File,
+    orientation: Orientation,
+    action: impl FnOnce(&mut File, usize) -> Result<T, u32>,
+) -> Result<T, u32> {
+    with_file(stream, |file, index| {
+        if file.orientation == Orientation::Unoriented {
+            file.orientation = orientation;
+        } else if file.orientation != orientation {
+            file.state.error = true;
+            return Err(EINVAL);
+        }
+        action(file, index)
+    })
 }
 
 struct Io<'a> {
@@ -444,7 +471,7 @@ pub unsafe extern "C" fn fread(output: *mut c_void, size: usize, elements: usize
             return Ok(0);
         }
         let output = unsafe { slice::from_raw_parts_mut(output.cast(), length) };
-        with_file(stream, |file, index| Ok(count(read_bytes(file, index, output)) / size))
+        with_oriented_file(stream, Orientation::Byte, |file, index| Ok(count(read_bytes(file, index, output)) / size))
     })(), 0)
 }
 
@@ -456,7 +483,7 @@ pub unsafe extern "C" fn fwrite(input: *const c_void, size: usize, elements: usi
             return Ok(0);
         }
         let input = unsafe { slice::from_raw_parts(input.cast(), length) };
-        with_file(stream, |file, index| Ok(count(write_bytes(file, index, input)) / size))
+        with_oriented_file(stream, Orientation::Byte, |file, index| Ok(count(write_bytes(file, index, input)) / size))
     })(), 0)
 }
 
@@ -471,7 +498,7 @@ fn get_byte(file: &mut File, index: usize) -> Result<Option<u8>, u32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn fgetc(stream: *mut File) -> c_int {
-    report(with_file(stream, get_byte).map(|byte| byte.map_or(EOF, c_int::from)), EOF)
+    report(with_oriented_file(stream, Orientation::Byte, get_byte).map(|byte| byte.map_or(EOF, c_int::from)), EOF)
 }
 
 #[no_mangle]
@@ -489,7 +516,7 @@ pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut File) -> c_int {
     if c == EOF {
         return EOF;
     }
-    report(with_file(stream, |file, _| {
+    report(with_oriented_file(stream, Orientation::Byte, |file, _| {
         if file.access & READ == 0 {
             return Err(EBADF);
         }
@@ -501,7 +528,7 @@ pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut File) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut File) -> *mut c_char {
-    report(with_file(stream, |file, index| {
+    report(with_oriented_file(stream, Orientation::Byte, |file, index| {
         if size <= 0 || output.is_null() {
             return Err(EINVAL);
         }
@@ -526,7 +553,7 @@ pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut Fi
 
 #[no_mangle]
 pub unsafe extern "C" fn fputc(c: c_int, stream: *mut File) -> c_int {
-    report(with_file(stream, |file, index| {
+    report(with_oriented_file(stream, Orientation::Byte, |file, index| {
         write_bytes(file, index, &[c as u8]).map_err(|(_, error)| error)?;
         Ok(c_int::from(c as u8))
     }), EOF)
@@ -546,7 +573,7 @@ pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
 pub unsafe extern "C" fn fputs(input: *const c_char, stream: *mut File) -> c_int {
     report((|| {
         let bytes = unsafe { c_string(input) }?;
-        with_file(stream, |file, index| write_bytes(file, index, bytes).map_err(|(_, error)| error))?;
+        with_oriented_file(stream, Orientation::Byte, |file, index| write_bytes(file, index, bytes).map_err(|(_, error)| error))?;
         Ok(0)
     })(), EOF)
 }

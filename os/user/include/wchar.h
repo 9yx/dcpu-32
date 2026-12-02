@@ -1,6 +1,7 @@
 #ifndef _DCPU32_WCHAR_H
 #define _DCPU32_WCHAR_H
 
+#include <stdio.h>
 #include <sys/types.h>
 #include <wctype.h>
 
@@ -23,6 +24,17 @@ typedef struct { unsigned int __reserved; } mbstate_t;
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+int fwide(FILE *stream, int mode);
+wint_t fgetwc(FILE *stream);
+wint_t getwc(FILE *stream);
+wint_t getwchar(void);
+wchar_t *fgetws(wchar_t *out, int size, FILE *stream);
+wint_t fputwc(wchar_t wc, FILE *stream);
+wint_t putwc(wchar_t wc, FILE *stream);
+wint_t putwchar(wchar_t wc);
+int fputws(const wchar_t *s, FILE *stream);
+wint_t ungetwc(wint_t wc, FILE *stream);
 
 wint_t btowc(int byte);
 int wctob(wint_t wc);

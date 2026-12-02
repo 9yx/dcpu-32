@@ -7,7 +7,7 @@ use crate::{
     EBADF, EINVAL, F_GETFL, O_ACCMODE, O_RDWR, O_WRONLY,
 };
 
-use super::{c_string, report, with_file, write_bytes, Buffering, File, EOF, WRITE};
+use super::{c_string, report, with_oriented_file, write_bytes, Buffering, File, Orientation, EOF, WRITE};
 use crate::ffi::allocation::grow_buffer;
 
 unsafe fn argument(args: &mut VaList<'_>, kind: Kind) -> Argument {
@@ -50,7 +50,10 @@ unsafe fn to_file(
 unsafe fn stream(
     file: *mut File, format: *const c_char, args: &mut VaList<'_>,
 ) -> c_int {
-    report(with_file(file, |file, index| unsafe { to_file(file, index, format, args) }), EOF)
+    let result = with_oriented_file(file, Orientation::Byte, |file, index| unsafe {
+        to_file(file, index, format, args)
+    });
+    report(result, EOF)
 }
 
 unsafe fn descriptor(fd: c_int, format: *const c_char, args: &mut VaList<'_>) -> c_int {

@@ -9,11 +9,30 @@ use dcpu32_user::{
     ffi::{
         __dcpu_errno_location, clearerr, fclose, fdopen, feof, ferror, fflush, fgetc, fgetpos, fgets,
         fileno, fmemopen, fopen, fputc, fread, freopen, fseek, fseeko, fsetpos, ftell, ftello, fwrite, rewind,
-        dprintf, fprintf, mkdtemp, mkstemp, setvbuf, snprintf, tmpfile, ungetc, _Exit,
+        dprintf, fgetwc, fgetws, fprintf, fputwc, fputws, fwide, mkdtemp, mkstemp,
+        setvbuf, snprintf, tmpfile, ungetc, ungetwc, WEOF, _Exit,
     },
 };
 
-dcpu32_user::entry!(run);
+#[no_mangle]
+extern "C" fn _start() -> ! {
+    dcpu32_user::exit(run())
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    use core::fmt::Write;
+
+    struct Diagnostic;
+    impl Write for Diagnostic {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            write(2, text.as_bytes()).map(|_| ()).map_err(|_| core::fmt::Error)
+        }
+    }
+
+    let _ = writeln!(Diagnostic, "{info}");
+    dcpu32_user::exit(127)
+}
 
 const FULL: i32 = 0;
 const LINE: i32 = 1;
@@ -23,6 +42,7 @@ fn run() -> i32 {
     unsafe {
         buffered_file();
         memory_streams();
+        wide_streams();
         growing_memory_stream();
         append_and_reopen();
         pipe_streams();
@@ -36,6 +56,54 @@ fn run() -> i32 {
     }
     let message = b"stdio ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+unsafe fn wide_streams() {
+    let path = c"/tmp/wide-stdio";
+    let stream = fopen(path.as_ptr(), c"w+".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fwide(stream, 0), 0);
+    assert_eq!(fputws([65, 255, 10, 0].as_ptr(), stream), 0);
+    assert!(fwide(stream, -1) > 0);
+    assert_eq!(fputwc(0, stream), 0);
+    assert_eq!(fputwc(256, stream), WEOF);
+    assert_eq!(__dcpu_errno_location().read(), EILSEQ as i32);
+    assert_ne!(ferror(stream), 0);
+    rewind(stream);
+    assert_eq!(ferror(stream), 0);
+    assert_eq!(fgetc(stream), -1);
+    assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);
+    clearerr(stream);
+    let mut line = [9; 6];
+    assert_eq!(fgetws(line.as_mut_ptr(), line.len() as i32, stream), line.as_mut_ptr());
+    assert_eq!(line, [65, 255, 10, 0, 9, 9]);
+    assert_eq!(fgetwc(stream), 0);
+    assert_eq!(fgetwc(stream), WEOF);
+    assert_ne!(feof(stream), 0);
+    assert_eq!(ungetwc(WEOF, stream), WEOF);
+    assert_ne!(feof(stream), 0);
+    assert_eq!(ungetwc(255, stream), 255);
+    assert_eq!(feof(stream), 0);
+    assert_eq!(fgetwc(stream), 255);
+    assert_eq!(ftell(stream), 4);
+    assert_eq!(fgetwc(stream), WEOF);
+
+    assert_eq!(freopen(path.as_ptr(), c"r".as_ptr(), stream), stream);
+    assert_eq!(fwide(stream, 0), 0);
+    let mut bytes = [0u8; 4];
+    assert_eq!(fread(bytes.as_mut_ptr().cast(), 1, 4, stream), 4);
+    assert_eq!(bytes, [65, 255, 10, 0]);
+    assert!(fwide(stream, 1) < 0);
+    assert_eq!(fclose(stream), 0);
+    unlink(path.to_bytes()).unwrap();
+
+    let mut output = ptr::null_mut();
+    let mut length = 0;
+    let stream = dcpu32_user::ffi::open_memstream(&mut output, &mut length);
+    assert!(!stream.is_null());
+    assert!(fwide(stream, 1) < 0);
+    assert_eq!(fclose(stream), 0);
+    dcpu32_user::ffi::free(output.cast());
 }
 
 unsafe fn memory_streams() {

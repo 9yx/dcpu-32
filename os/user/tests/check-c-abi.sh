@@ -154,6 +154,13 @@ _Static_assert(_Generic(&wctrans, wctrans_t (*)(const char *): 1, default: 0) &&
                _Generic(&towlower_l, wint_t (*)(wint_t, locale_t): 1, default: 0) &&
                _Generic(&towupper, wint_t (*)(wint_t): 1, default: 0) &&
                _Generic(&towupper_l, wint_t (*)(wint_t, locale_t): 1, default: 0), "wide case ABI");
+_Static_assert(_Generic(&fwide, int (*)(FILE *, int): 1, default: 0) &&
+               _Generic(&fgetwc, wint_t (*)(FILE *): 1, default: 0) &&
+               _Generic(&fgetws, wchar_t *(*)(wchar_t *, int, FILE *): 1, default: 0) &&
+               _Generic(&fputwc, wint_t (*)(wchar_t, FILE *): 1, default: 0) &&
+               _Generic(&fputws, int (*)(const wchar_t *, FILE *): 1, default: 0) &&
+               _Generic(&ungetwc, wint_t (*)(wint_t, FILE *): 1, default: 0),
+               "wide stream ABI");
 _Static_assert(sizeof(wchar_t) == 4 && sizeof(mbstate_t) == 4 && MB_CUR_MAX == 1, "wide conversion types");
 _Static_assert(_Generic(&btowc, wint_t (*)(int): 1, default: 0) &&
                _Generic(&wctob, int (*)(wint_t): 1, default: 0) &&
