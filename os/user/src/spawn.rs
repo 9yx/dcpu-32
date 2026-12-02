@@ -218,7 +218,7 @@ pub(crate) fn spawn_with(
 
     // Prevent an inherited user handler from running in the intermediate child.
     let mask = sigprocmask(SIG_BLOCK, Some(sigfillset()))?;
-    let pid = crate::fork();
+    let pid = crate::fork_without_handlers();
     if pid == Ok(0) {
         if prepare_child(attrs, mask, actions).is_ok() {
             load();

@@ -235,6 +235,7 @@ int lchown(const char *path, uid_t owner, gid_t group);
 int fchown(int fd, uid_t owner, gid_t group);
 int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags);
 pid_t fork(void);
+pid_t _Fork(void);
 extern char **environ;
 extern char *optarg;
 extern int opterr, optind, optopt;

@@ -23,6 +23,10 @@ extern "C" fn caught(_: i32) {
     os::exit(122)
 }
 
+extern "C" fn unexpected_fork_handler() {
+    os::exit(123)
+}
+
 fn rust_child() {
     assert_eq!(os::getcwd(&mut [0; 16]).unwrap(), b"/tmp");
     assert_eq!(os::getpgrp().unwrap() as u32, os::getpid().unwrap());
@@ -67,6 +71,8 @@ fn check_status(child: i32, status: i32) {
 }
 
 fn parent() {
+    let handler = Some(unexpected_fork_handler as unsafe extern "C" fn());
+    assert_eq!(unsafe { os::ffi::pthread_atfork(handler, handler, handler) }, 0);
     let mut actions = FileActions::new();
     assert_eq!(actions.add_close(-1), Err(EBADF));
     assert_eq!(actions.add_dup2(3, 32), Err(EBADF));

@@ -53,6 +53,7 @@ extern noreturn void check_noreturn(void);
 #include <glob.h>
 #include <grp.h>
 #include <pwd.h>
+#include <pthread.h>
 #include <search.h>
 #include <signal.h>
 
@@ -81,6 +82,10 @@ _Static_assert(_Generic(&psignal, void (*)(int, const char *): 1, default: 0) &&
 #include <sys/resource.h>
 #include <sys/utsname.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
+typedef void (*fork_handler)(void);
+_Static_assert(_Generic(&_Fork, pid_t (*)(void): 1, default: 0) &&
+               _Generic(&pthread_atfork, int (*)(fork_handler, fork_handler, fork_handler): 1,
+                        default: 0), "fork handler ABI");
 _Static_assert(sizeof(iconv_t) == 4 &&
                _Generic(&iconv_open, iconv_t (*)(const char *, const char *): 1, default: 0) &&
                _Generic(&iconv, size_t (*)(iconv_t, char **, size_t *, char **,

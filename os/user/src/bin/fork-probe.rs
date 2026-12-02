@@ -9,7 +9,7 @@ use dcpu32_user::signal::{
     SIGUSR2, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
 use dcpu32_user::{
-    close, exit, fork, getpgid, getpgrp, getpid, getppid, getsid, open, pipe, read, setpgid,
+    close, exit, ffi, fork, getpgid, getpgrp, getpid, getppid, getsid, open, pipe, read, setpgid,
     seteuid, setsid, setuid, waitpid, write, EAGAIN, EBADF, EPERM, ESRCH, O_RDONLY,
 };
 
@@ -19,6 +19,7 @@ static mut PRIVATE: u32 = 0;
 static mut DELIVERIES: u32 = 0;
 static mut CHILD_NOTICES: u32 = 0;
 static mut HANDLER_CHILD: i32 = -1;
+static mut FORK_ORDER: u32 = 0;
 
 extern "C" fn count_signal(number: i32) {
     assert_eq!(number, SIGUSR1);
@@ -35,7 +36,7 @@ extern "C" fn count_signal(number: i32) {
 
 extern "C" fn fork_in_handler(number: i32) {
     assert_eq!(number, SIGUSR2);
-    let pid = fork().unwrap();
+    let pid = ffi::_Fork();
     unsafe { addr_of_mut!(HANDLER_CHILD).write_volatile(pid) };
 }
 
@@ -299,6 +300,53 @@ fn check_groups() {
     assert_eq!(waitpid(session, 0), Ok((session, 32 << 8)));
 }
 
+extern "C" fn record<const DIGIT: u32>() {
+    let order = addr_of_mut!(FORK_ORDER);
+    unsafe { order.write_volatile(order.read_volatile() * 10 + DIGIT) };
+}
+
+extern "C" fn parent_after_failure() {
+    record::<2>();
+    unsafe { ffi::__dcpu_errno_location().write(EBADF as i32) };
+}
+
+fn check_atfork() {
+    // Keep registrations in a subprocess so later probes start clean.
+    let process = fork().unwrap();
+    if process != 0 {
+        assert_eq!(waitpid(process, 0), Ok((process, 0)));
+        return;
+    }
+
+    let order = addr_of_mut!(FORK_ORDER);
+    let errno = ffi::__dcpu_errno_location();
+    unsafe {
+        errno.write(EBADF as i32);
+        assert_eq!(ffi::pthread_atfork(None, None, None), 0);
+        assert_eq!(ffi::pthread_atfork(Some(record::<1>), Some(record::<3>), Some(record::<5>)), 0);
+        assert_eq!(ffi::pthread_atfork(Some(record::<2>), Some(record::<4>), Some(record::<6>)), 0);
+        assert_eq!(errno.read(), EBADF as i32);
+    }
+
+    let raw = ffi::_Fork();
+    assert!(raw >= 0);
+    assert_eq!(unsafe { order.read_volatile() }, 0);
+    if raw == 0 {
+        exit(0);
+    }
+    assert_eq!(waitpid(raw, 0), Ok((raw, 0)));
+
+    let child = ffi::fork();
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(unsafe { order.read_volatile() }, 2156);
+        exit(0);
+    }
+    assert_eq!(unsafe { order.read_volatile() }, 2134);
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    exit(0)
+}
+
 fn check_process_limit() {
     use dcpu32_user::config::{sysconf, SC_CHILD_MAX};
 
@@ -318,6 +366,13 @@ fn check_process_limit() {
         *pid = child;
     }
     assert_eq!(fork(), Err(EAGAIN));
+    unsafe {
+        let order = addr_of_mut!(FORK_ORDER);
+        assert_eq!(ffi::pthread_atfork(Some(record::<1>), Some(parent_after_failure), Some(record::<3>)), 0);
+        assert_eq!(ffi::fork(), -1);
+        assert_eq!(ffi::__dcpu_errno_location().read(), EAGAIN as i32);
+        assert_eq!(order.read_volatile(), 12);
+    }
     close(input).unwrap();
     assert_eq!(write(output, &[1; 24]), Ok(24));
     close(output).unwrap();
@@ -381,6 +436,7 @@ fn run() -> i32 {
     check_orphaned_job();
     check_child_signals();
     check_waitid();
+    check_atfork();
     check_process_limit();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))

@@ -1814,6 +1814,24 @@ pub extern "C" fn fork() -> c_int {
     crate::fork().unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }
 
+#[allow(non_snake_case)]
+#[no_mangle]
+pub extern "C" fn _Fork() -> c_int {
+    crate::fork_without_handlers().unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+/// # Safety
+/// Each callback must remain callable until exec or process exit.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_atfork(
+    prepare: Option<crate::atfork::Handler>,
+    parent: Option<crate::atfork::Handler>,
+    child: Option<crate::atfork::Handler>,
+) -> c_int {
+    unsafe { crate::atfork::register(prepare, parent, child) }
+        .map_or_else(|errno| errno as c_int, |()| 0)
+}
+
 /// # Safety
 /// A non-null status points to writable, aligned storage for an int.
 #[no_mangle]
