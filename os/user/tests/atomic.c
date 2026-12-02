@@ -30,6 +30,10 @@ static void *increment(void *unused) {
 }
 
 void _start(void) {
+    atomic_ullong wide;
+    check(ATOMIC_LLONG_LOCK_FREE == 0 && !atomic_is_lock_free(&wide));
+    check(ATOMIC_INT_LOCK_FREE == 2 && atomic_is_lock_free(&counter));
+    check(atomic_is_lock_free(&halves[0]) && atomic_is_lock_free(&gate.flag));
     check(!take(&gate.flag) && atomic_flag_test_and_set(&gate.flag));
     drop(&gate.flag);
     check(!atomic_flag_test_and_set_explicit(&gate.flag, memory_order_acquire));

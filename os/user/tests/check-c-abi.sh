@@ -963,14 +963,9 @@ bins="$out/$target/release"
 for source in "$root/os/user/tests/math-round.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
-    set --
-    if [ "$name" = atomic ]; then
-        resource_dir=$("${CLANG:-$bindir/clang}" -print-resource-dir)
-        set -- -idirafter "$resource_dir/include"
-    fi
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
     "${CLANG:-$bindir/clang}" -target armv7-unknown-none-eabi -ffreestanding -fno-builtin \
-        -nostdinc -I"$root/os/user/include" "$@" -std=c17 -Wall -Werror -O1 -S -emit-llvm \
+        -nostdinc -I"$root/os/user/include" -std=c17 -Wall -Werror -O1 -S -emit-llvm \
         "$source" -o "$tmp/frontend.ll"
     sed -E 's/^target datalayout = .*/target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"/; s/ "target-(cpu|features)"="[^"]*"//g' \
         "$tmp/frontend.ll" > "$tmp/c-probe.ll"
