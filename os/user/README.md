@@ -356,6 +356,8 @@ tmpfs использует память, уже выделенную под фа
 
 `nl_langinfo` и `nl_langinfo_l` из `<langinfo.h>` возвращают данные локали POSIX. `CODESET` сообщает `US-ASCII`, `RADIXCHAR` — точку, `D_T_FMT` — формат даты и времени, который принимают `strftime` и `strptime`. Неизвестный селектор и необязательные данные, отсутствующие в локали POSIX, дают пустую строку. [Заголовок C](include/langinfo.h) · [POSIX nl_langinfo](https://pubs.opengroup.org/onlinepubs/9799919799/functions/nl_langinfo.html)
 
+`<ctype.h>` предоставляет классы символов и преобразование регистра в локали C. `isspace` включает вертикальную табуляцию, а `isblank` распознаёт пробел и горизонтальную табуляцию. Функции классификации принимают `unsigned char` или `EOF`. Варианты `*_l` принимают явную локаль. Эти же дескрипторы можно передавать в `strcoll_l`, `strxfrm_l`, `strcasecmp_l`, `strncasecmp_l` и `strerror_l`. [Заголовок C](include/ctype.h) · [POSIX ctype.h](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/ctype.h.html)
+
 ## Форматирование календарного времени
 
 C-функция `strftime()` использует локаль POSIX и общий форматтер с утилитой `date`. Она поддерживает календарные поля, недели ISO, зоны и форматы года с шириной. `%z` и `%Z` читают смещение и сокращение зоны из `struct tm`, а `%s` вычисляет секунды как `mktime()` в текущей зоне. При успехе результат завершается NUL, возвращаемая длина этот байт не включает. Если весь результат вместе с NUL не помещается, функция возвращает 0 с `ERANGE`. Для пустого результата она также возвращает 0, записывает NUL и сохраняет `errno`. [Реализация](src/calendar/format.rs) · [POSIX strftime](https://pubs.opengroup.org/onlinepubs/9799919799/functions/strftime.html)

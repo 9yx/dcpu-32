@@ -37,6 +37,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <strings.h>
 #include <spawn.h>
 #include <dirent.h>
+#include <ctype.h>
 #include <limits.h>
 #include <locale.h>
 #include <langinfo.h>
@@ -97,6 +98,29 @@ _Static_assert(sizeof(nl_item) == 4 && CODESET == 1 && D_T_FMT == 2 &&
                ABALTMON_12 == 69 && RADIXCHAR == 75 && CRNCYSTR == 79, "langinfo item ABI");
 _Static_assert(_Generic(&nl_langinfo, char *(*)(nl_item): 1, default: 0) &&
                _Generic(&nl_langinfo_l, char *(*)(nl_item, locale_t): 1, default: 0), "langinfo APIs");
+#define CHECK_CTYPE(name) \
+    _Static_assert(_Generic(&name, int (*)(int): 1, default: 0) && \
+                   _Generic(&name##_l, int (*)(int, locale_t): 1, default: 0), "ctype ABI")
+CHECK_CTYPE(isalnum);
+CHECK_CTYPE(isalpha);
+CHECK_CTYPE(isblank);
+CHECK_CTYPE(iscntrl);
+CHECK_CTYPE(isdigit);
+CHECK_CTYPE(isgraph);
+CHECK_CTYPE(islower);
+CHECK_CTYPE(isprint);
+CHECK_CTYPE(ispunct);
+CHECK_CTYPE(isspace);
+CHECK_CTYPE(isupper);
+CHECK_CTYPE(isxdigit);
+CHECK_CTYPE(tolower);
+CHECK_CTYPE(toupper);
+#undef CHECK_CTYPE
+_Static_assert(_Generic(&strcoll_l, int (*)(const char *, const char *, locale_t): 1, default: 0) &&
+               _Generic(&strxfrm_l, size_t (*)(char *, const char *, size_t, locale_t): 1, default: 0) &&
+               _Generic(&strcasecmp_l, int (*)(const char *, const char *, locale_t): 1, default: 0) &&
+               _Generic(&strncasecmp_l, int (*)(const char *, const char *, size_t, locale_t): 1, default: 0) &&
+               _Generic(&strerror_l, char *(*)(int, locale_t): 1, default: 0), "localized strings ABI");
 _Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
                "passwd record ABI");
 _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,

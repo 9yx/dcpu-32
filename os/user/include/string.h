@@ -2,6 +2,7 @@
 #define _DCPU32_STRING_H
 
 #include <sys/types.h>
+#include <locale.h>
 
 #ifndef NULL
 #ifdef __cplusplus
@@ -29,10 +30,12 @@ char *strcat(char *dst, const char *src);
 char *strchr(const char *string, int byte);
 int strcmp(const char *left, const char *right);
 int strcoll(const char *left, const char *right);
+int strcoll_l(const char *left, const char *right, locale_t locale);
 char *strcpy(char *dst, const char *src);
 size_t strcspn(const char *string, const char *reject);
 char *strdup(const char *src);
 char *strerror(int error);
+char *strerror_l(int error, locale_t locale);
 int strerror_r(int error, char *buffer, size_t capacity);
 size_t strlcat(char *dst, const char *src, size_t capacity);
 size_t strlcpy(char *dst, const char *src, size_t capacity);
@@ -50,6 +53,7 @@ char *strstr(const char *haystack, const char *needle);
 char *strtok(char *string, const char *delimiters);
 char *strtok_r(char *string, const char *delimiters, char **save);
 size_t strxfrm(char *dst, const char *src, size_t capacity);
+size_t strxfrm_l(char *dst, const char *src, size_t capacity, locale_t locale);
 
 #ifdef __cplusplus
 }

@@ -5,8 +5,10 @@ use core::{
     sync::atomic::{AtomicPtr, Ordering::Relaxed},
 };
 
+use super::locale::Locale;
+
 mod errors;
-pub use errors::{perror, strerror, strerror_r, strsignal};
+pub use errors::{perror, strerror, strerror_l, strerror_r, strsignal};
 
 unsafe fn length(string: *const u8, limit: usize) -> usize {
     let mut count = 0;
@@ -59,6 +61,24 @@ pub unsafe extern "C" fn strncasecmp(left: *const c_char, right: *const c_char, 
     unsafe { compare(left, right, limit, |byte| byte.to_ascii_lowercase()) }
 }
 
+/// # Safety
+/// Both strings must be readable through their terminating NUL.
+#[no_mangle]
+pub unsafe extern "C" fn strcasecmp_l(
+    left: *const c_char, right: *const c_char, _locale: *mut Locale,
+) -> c_int {
+    unsafe { strcasecmp(left, right) }
+}
+
+/// # Safety
+/// Both strings must be readable through the lesser of the limit and NUL.
+#[no_mangle]
+pub unsafe extern "C" fn strncasecmp_l(
+    left: *const c_char, right: *const c_char, limit: usize, _locale: *mut Locale,
+) -> c_int {
+    unsafe { strncasecmp(left, right, limit) }
+}
+
 #[no_mangle]
 pub extern "C" fn ffs(value: c_int) -> c_int {
     if value == 0 { 0 } else { value.trailing_zeros() as c_int + 1 }
@@ -76,6 +96,25 @@ pub unsafe extern "C" fn strxfrm(dst: *mut c_char, src: *const c_char, capacity:
         unsafe { ptr::copy_nonoverlapping(src, dst, len + 1) };
     }
     len
+}
+
+/// # Safety
+/// Both strings must be readable through their terminating NUL.
+#[no_mangle]
+pub unsafe extern "C" fn strcoll_l(
+    left: *const c_char, right: *const c_char, _locale: *mut Locale,
+) -> c_int {
+    unsafe { strcoll(left, right) }
+}
+
+/// # Safety
+/// Source must be readable through NUL. For nonzero capacity, destination
+/// must be writable for that size and separate from the source.
+#[no_mangle]
+pub unsafe extern "C" fn strxfrm_l(
+    dst: *mut c_char, src: *const c_char, capacity: usize, _locale: *mut Locale,
+) -> usize {
+    unsafe { strxfrm(dst, src, capacity) }
 }
 
 #[no_mangle]

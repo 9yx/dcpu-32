@@ -5,6 +5,7 @@ mod allocation;
 mod array;
 mod calendar;
 mod command;
+mod ctype;
 mod directory;
 mod environment;
 mod exec;
@@ -33,6 +34,7 @@ pub use calendar::{
     strftime_l, strptime, tzset, Tm, GETDATE_ERR, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
 };
 pub use command::system;
+pub use ctype::*;
 pub use directory::*;
 pub(crate) use environment::caller_path;
 pub use environment::{environ, getenv, putenv, secure_getenv, setenv, unsetenv};

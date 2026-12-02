@@ -2,6 +2,7 @@
 #define _DCPU32_STRINGS_H
 
 #include <sys/types.h>
+#include <locale.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -9,7 +10,9 @@ extern "C" {
 
 int ffs(int value);
 int strcasecmp(const char *left, const char *right);
+int strcasecmp_l(const char *left, const char *right, locale_t locale);
 int strncasecmp(const char *left, const char *right, size_t count);
+int strncasecmp_l(const char *left, const char *right, size_t count, locale_t locale);
 
 #ifdef __cplusplus
 }

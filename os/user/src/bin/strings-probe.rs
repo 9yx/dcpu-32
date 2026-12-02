@@ -141,8 +141,59 @@ fn errors() {
     }
 }
 
+fn character_types_and_locale() {
+    type Class = extern "C" fn(i32) -> i32;
+    type LocalClass = extern "C" fn(i32, *mut Locale) -> i32;
+
+    let classes: [(Class, LocalClass); 12] = [
+        (isalnum, isalnum_l), (isalpha, isalpha_l), (isblank, isblank_l),
+        (iscntrl, iscntrl_l), (isdigit, isdigit_l), (isgraph, isgraph_l),
+        (islower, islower_l), (isprint, isprint_l), (ispunct, ispunct_l),
+        (isspace, isspace_l), (isupper, isupper_l), (isxdigit, isxdigit_l),
+    ];
+    let locale = unsafe { newlocale(LC_ALL_MASK, c"C".as_ptr(), ptr::null_mut()) };
+    assert!(!locale.is_null());
+    for byte in -1..=255 {
+        let lower = (97..=122).contains(&byte);
+        let upper = (65..=90).contains(&byte);
+        let digit = (48..=57).contains(&byte);
+        let alpha = lower || upper;
+        let graph = (33..=126).contains(&byte);
+        let expected = [
+            alpha || digit, alpha, matches!(byte, 9 | 32), matches!(byte, 0..=31 | 127),
+            digit, graph, lower, graph || byte == 32, graph && !(alpha || digit),
+            matches!(byte, 9..=13 | 32), upper, digit || matches!(byte, 65..=70 | 97..=102),
+        ];
+        for ((class, explicit), expected) in classes.into_iter().zip(expected) {
+            assert_eq!(class(byte) != 0, expected);
+            assert_eq!(explicit(byte, locale) != 0, expected);
+        }
+        let low = if upper { byte + 32 } else { byte };
+        let high = if lower { byte - 32 } else { byte };
+        assert_eq!((tolower(byte), tolower_l(byte, locale)), (low, low));
+        assert_eq!((toupper(byte), toupper_l(byte, locale)), (high, high));
+    }
+    unsafe {
+        let errno = __dcpu_errno_location();
+        errno.write(ERANGE as i32);
+        assert!(strcoll_l(c"\xff".as_ptr(), c"z".as_ptr(), locale) > 0);
+        assert_eq!(strcasecmp_l(c"Ab".as_ptr(), c"aB".as_ptr(), locale), 0);
+        assert_eq!(strncasecmp_l(c"AbX".as_ptr(), c"abY".as_ptr(), 2, locale), 0);
+        assert_eq!(strxfrm_l(ptr::null_mut(), c"aB".as_ptr(), 0, locale), 2);
+        let mut key = [b'?'; 4];
+        assert_eq!(strxfrm_l(key.as_mut_ptr().cast(), c"aB".as_ptr(), 3, locale), 2);
+        assert_eq!(&key, b"aB\0?");
+        assert_eq!(CStr::from_ptr(strerror_l(ENOENT as i32, locale)), c"No such file or directory");
+        assert_eq!(errno.read(), ERANGE as i32);
+        assert_eq!(CStr::from_ptr(strerror_l(i32::MAX, locale)), c"Unknown error");
+        assert_eq!(errno.read(), EINVAL as i32);
+        freelocale(locale);
+    }
+}
+
 fn run() -> i32 {
     copies_and_searches();
+    character_types_and_locale();
     bytes_and_tokenization();
     page_boundary();
     errors();

@@ -81,6 +81,16 @@ fn message(code: c_int) -> Option<&'static CStr> {
 /// The returned string has static lifetime and must not be modified.
 #[no_mangle]
 pub extern "C" fn strerror(code: c_int) -> *mut c_char {
+    error_text(code)
+}
+
+/// The returned C-locale string has static lifetime and must not be modified.
+#[no_mangle]
+pub extern "C" fn strerror_l(code: c_int, _locale: *mut super::Locale) -> *mut c_char {
+    error_text(code)
+}
+
+fn error_text(code: c_int) -> *mut c_char {
     message(code).unwrap_or_else(|| {
         unsafe { __dcpu_errno_location().write(EINVAL as c_int) };
         UNKNOWN
