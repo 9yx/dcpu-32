@@ -1,4 +1,5 @@
 #include <float.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -30,7 +31,29 @@ static volatile union { long double value; uint64_t bits; } extended[] = {
     { LDBL_TRUE_MIN }, { LDBL_MIN }, { LDBL_EPSILON }, { LDBL_MAX }
 };
 
+static void classification(void) {
+    volatile float values[] = { NAN, -INFINITY, -0.0F, FLT_TRUE_MIN, FLT_MIN };
+    const int classes[] = { FP_NAN, FP_INFINITE, FP_ZERO, FP_SUBNORMAL, FP_NORMAL };
+    unsigned cursor = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        if (fpclassify(values[cursor++]) != classes[i] || cursor != i + 1) _Exit(98);
+    }
+    if (!isnan(values[0]) || !isinf(values[1]) || !signbit(values[2]) ||
+        !isfinite(values[3]) || isnormal(values[3]) || !isnormal(values[4])) _Exit(97);
+
+    volatile double huge = HUGE_VAL, tiny = DBL_TRUE_MIN;
+    volatile long double zero = 0.0L, negative = -LDBL_TRUE_MIN;
+    if (fpclassify(tiny) != FP_SUBNORMAL || fpclassify(negative) != FP_SUBNORMAL ||
+        signbit(zero) || !isgreaterequal(zero, values[2]) || !islessequal(zero, values[2]) ||
+        !isgreater(huge, tiny) || !isless(negative, tiny) || !islessgreater(negative, tiny)) _Exit(96);
+
+    unsigned left = 0, right = 0;
+    if (!isunordered(values[left++], values[right++]) || left != 1 || right != 1 ||
+        isgreater(values[0], huge) || islessgreater(huge, values[0])) _Exit(95);
+}
+
 void _start(void) {
+    classification();
     const uint32_t bits32[] = { 1, 0x00800000, 0x34000000, 0x7f7fffff };
     const uint64_t bits64[] = {
         1, UINT64_C(0x0010000000000000), UINT64_C(0x3cb0000000000000), UINT64_C(0x7fefffffffffffff)
