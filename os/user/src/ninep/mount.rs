@@ -98,8 +98,8 @@ impl<'a> ArchiveMount<'a> {
         // The kernel authorizes the POSIX service to speak for its callers.
         let (root, qid) = self.client.attach(0, b"root", b"")?;
         if self.device != DEV_MOUNT_ID {
-            self.mutable_root = self.client.getattr(root, self.device)
-                .is_ok_and(|(_, stat)| stat.st_mode & 0o222 != 0);
+            self.mutable_root = self.client.getattr_access(root)
+                .is_ok_and(|(_, access)| access.mode & 0o222 != 0);
             if !self.mutable_root {
                 self.root_is_exfat = self.client.stat_fs(root).is_ok_and(|stat| stat.kind == super::EXFAT_SUPER_MAGIC);
             }
@@ -419,8 +419,8 @@ impl ArchivePort for ArchiveMount<'_> {
             ST_RDONLY
         } else {
             let root = self.root()?;
-            let (_, attributes) = self.client.getattr(root, self.device)?;
-            let writable = if attributes.st_mode & 0o222 == 0 { ST_RDONLY } else { 0 };
+            let (_, access) = self.client.getattr_access(root)?;
+            let writable = if access.mode & 0o222 == 0 { ST_RDONLY } else { 0 };
             let nosuid = if stats.kind == super::EXFAT_SUPER_MAGIC { ST_NOSUID } else { 0 };
             writable | nosuid
         };

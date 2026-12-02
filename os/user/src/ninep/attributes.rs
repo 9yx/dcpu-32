@@ -2,11 +2,14 @@
 
 use super::wire::{Qid, Reader, Writer, EPROTO};
 use crate::{
+    credentials::FileAccess,
     stat::{Stat, TimeUpdate, Timespec},
     EINVAL, ENOTSUP, EOVERFLOW,
 };
 
 pub(super) const BASIC: u64 = 0x7ff;
+// P9_STATS_MODE, P9_STATS_UID, P9_STATS_GID and P9_STATS_INO.
+pub(super) const ACCESS: u64 = 0x10d;
 pub(super) const SIZE: usize = 153;
 
 pub(super) fn encode(out: &mut [u8], mask: u64, qid: Qid, stat: Stat) -> Option<usize> {
@@ -34,16 +37,34 @@ pub(super) fn encode(out: &mut [u8], mask: u64, qid: Qid, stat: Stat) -> Option<
     Some(body.len())
 }
 
-pub(super) fn decode(mut body: Reader<'_>, device: u32) -> Result<(Qid, Stat), u32> {
+fn decode_prefix(body: &mut Reader<'_>, requested: u64) -> Result<(Qid, FileAccess), u32> {
     let valid = body.u64().ok_or(EPROTO)?;
-    if valid & BASIC != BASIC {
+    if valid & requested != requested {
         return Err(EPROTO);
     }
-    let qid = Qid::decode(&mut body).ok_or(EPROTO)?;
-    let mode = body.u32().ok_or(EPROTO)?;
-    let mut stat = Stat::device(device, qid.path, mode);
-    stat.st_uid = body.u32().ok_or(EPROTO)?;
-    stat.st_gid = body.u32().ok_or(EPROTO)?;
+    let qid = Qid::decode(body).ok_or(EPROTO)?;
+    let access = FileAccess {
+        mode: body.u32().ok_or(EPROTO)?,
+        uid: body.u32().ok_or(EPROTO)?,
+        gid: body.u32().ok_or(EPROTO)?,
+    };
+    Ok((qid, access))
+}
+
+pub(super) fn decode_access(mut body: Reader<'_>) -> Result<(Qid, FileAccess), u32> {
+    let value = decode_prefix(&mut body, ACCESS)?;
+    // Rgetattr has a fixed layout, even when only some fields are valid.
+    if body.take(SIZE - (8 + Qid::SIZE + 3 * 4)).is_none() || !body.done() {
+        return Err(EPROTO);
+    }
+    Ok(value)
+}
+
+pub(super) fn decode(mut body: Reader<'_>, device: u32) -> Result<(Qid, Stat), u32> {
+    let (qid, access) = decode_prefix(&mut body, BASIC)?;
+    let mut stat = Stat::device(device, qid.path, access.mode);
+    stat.st_uid = access.uid;
+    stat.st_gid = access.gid;
     stat.st_nlink = body
         .u64()
         .ok_or(EPROTO)?
@@ -191,6 +212,36 @@ fn decode_time(body: &mut Reader<'_>, valid: u32, time: u32, explicit: u32) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_reply_does_not_convert_file_size() {
+        let qid = Qid { kind: 0, version: 3, path: 0x1234_5678_9abc_def0 };
+        let mut stat = Stat::device(42, qid.path, crate::stat::S_IFREG | 0o640);
+        stat.st_uid = 1000;
+        stat.st_gid = 100;
+        let mut bytes = [0; SIZE];
+        assert_eq!(encode(&mut bytes, BASIC, qid, stat), Some(SIZE));
+        // The wire size is unsigned. Set its high bit without changing the identity.
+        let file_size = 8 + Qid::SIZE + 3 * 4 + 2 * 8;
+        bytes[file_size..file_size + 8].copy_from_slice(&(1u64 << 63).to_le_bytes());
+        assert_eq!(decode(Reader::new(&bytes), 42), Err(EOVERFLOW));
+        let (actual, access) = decode_access(Reader::new(&bytes)).unwrap();
+        assert_eq!(actual, qid);
+        assert_eq!((access.mode, access.uid, access.gid), (stat.st_mode, stat.st_uid, stat.st_gid));
+    }
+
+    #[test]
+    fn access_reply_requires_requested_fields_and_exact_length() {
+        let qid = Qid { kind: 0, version: 0, path: 12 };
+        let stat = Stat::device(42, qid.path, crate::stat::S_IFREG | 0o644);
+        let mut bytes = [0; SIZE + 1];
+        assert_eq!(encode(&mut bytes, ACCESS, qid, stat), Some(SIZE));
+        assert!(decode_access(Reader::new(&bytes[..SIZE])).is_ok());
+        assert!(matches!(decode_access(Reader::new(&bytes[..SIZE - 1])), Err(EPROTO)));
+        assert!(matches!(decode_access(Reader::new(&bytes)), Err(EPROTO)));
+        bytes[..8].copy_from_slice(&(ACCESS & !0x100).to_le_bytes());
+        assert!(matches!(decode_access(Reader::new(&bytes[..SIZE])), Err(EPROTO)));
+    }
 
     #[test]
     fn setattr_time_flags_match_dot_l() {

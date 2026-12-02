@@ -295,6 +295,14 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         attributes::decode(reply, device)
     }
 
+    pub(super) fn getattr_access(&mut self, fid: Fid) -> Result<(Qid, crate::credentials::FileAccess), u32> {
+        let reply = self.request(wire::TGETATTR, |out| {
+            out.u32(fid.0)?;
+            out.u64(attributes::ACCESS)
+        })?;
+        attributes::decode_access(reply)
+    }
+
     pub fn stat_fs(&mut self, fid: Fid) -> Result<StatFs, u32> {
         let reply = self.request(wire::TSTATFS, |out| out.u32(fid.0))?;
         StatFs::decode(reply).ok_or(EPROTO)
