@@ -35,6 +35,16 @@ pub unsafe extern "C" fn __dcpu_cleanup_pop(execute: c_int) {
     }
 }
 
+pub(crate) fn for_each_argument(routine: unsafe extern "C" fn(*mut c_void), mut visit: impl FnMut(*mut c_void)) {
+    let mut record = unsafe { head().read() };
+    while !record.is_null() {
+        unsafe {
+            if core::ptr::fn_addr_eq((*record).routine, routine) { visit((*record).argument); }
+            record = (*record).previous;
+        }
+    }
+}
+
 pub(crate) fn run() {
     while !unsafe { head().read() }.is_null() {
         unsafe { __dcpu_cleanup_pop(1); }

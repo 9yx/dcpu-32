@@ -356,7 +356,9 @@ pub fn tcflow(fd: i32, action: u32) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn fork() -> Result<i32, u32> {
-    call([FORK, 0, 0, 0]).map(|pid| pid as i32)
+    let pid = call([FORK, 0, 0, 0])?;
+    if pid == 0 { crate::pthread::once::after_fork(); }
+    Ok(pid as i32)
 }
 
 #[cfg(target_arch = "dcpu32")]

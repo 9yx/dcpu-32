@@ -20,6 +20,8 @@ const DESTROYED: u32 = WAITERS;
 const NORMAL_OWNER: u32 = 1;
 
 mod condition;
+pub(crate) mod once;
+pub use once::Once;
 pub mod keys;
 pub use condition::{CondAttr, Condvar};
 

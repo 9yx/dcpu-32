@@ -432,6 +432,12 @@ pub extern "C" fn pthread_getspecific(key: u32) -> *mut c_void {
     crate::pthread::keys::get(key)
 }
 
+/// The control must have static lifetime and be initialized with PTHREAD_ONCE_INIT.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_once(control: *const crate::pthread::Once, initialize: unsafe extern "C" fn()) -> c_int {
+    unsafe { &*control }.call(|| unsafe { initialize() }).err().unwrap_or(0) as c_int
+}
+
 #[no_mangle]
 pub extern "C" fn pthread_exit(value: *mut c_void) -> ! {
     match crate::pthread::exit_worker(value as u32).expect("POSIX service rejected thread exit") {}
