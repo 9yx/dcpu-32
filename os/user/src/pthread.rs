@@ -59,15 +59,25 @@ fn start(entry: extern "C" fn(u32) -> !, top: *mut u8, argument: u32, flags: u32
         .map(|reply| reply[1])
 }
 
+enum StartFunction {
+    Posix(unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void),
+    C11(unsafe extern "C" fn(*mut core::ffi::c_void) -> i32),
+}
+
 struct StartRoutine {
-    function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
+    function: StartFunction,
     argument: *mut core::ffi::c_void,
 }
 
 extern "C" fn run_start_routine(address: u32) -> ! {
     let routine = unsafe { (address as *const StartRoutine).read() };
-    let result = unsafe { (routine.function)(routine.argument) };
-    match finish_exit(result as u32).expect("POSIX service rejected thread exit") {}
+    let result = unsafe {
+        match routine.function {
+            StartFunction::Posix(function) => function(routine.argument) as u32,
+            StartFunction::C11(function) => function(routine.argument) as u32,
+        }
+    };
+    match finish_exit(result).expect("POSIX service rejected thread exit") {}
 }
 
 /// Run a pthread-style start routine and publish its return value for join.
@@ -81,7 +91,7 @@ pub unsafe fn create_on_stack(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
     argument: *mut core::ffi::c_void, detached: bool,
 ) -> Result<u32, u32> {
-    unsafe { launch_routine(stack, length, StartRoutine { function, argument }, u32::from(detached)) }
+    unsafe { launch_routine(stack, length, StartRoutine { function: StartFunction::Posix(function), argument }, u32::from(detached)) }
 }
 
 unsafe fn launch_routine(stack: *mut u8, length: usize, routine: StartRoutine, flags: u32) -> Result<u32, u32> {
@@ -127,16 +137,32 @@ pub(crate) unsafe fn create_with_size(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
     argument: *mut core::ffi::c_void, detached: bool, stack_size: usize,
 ) -> Result<u32, u32> {
+    let routine = StartRoutine { function: StartFunction::Posix(function), argument };
+    unsafe { create_routine(routine, detached, stack_size) }
+}
+
+pub(crate) unsafe fn create_c11(
+    function: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32,
+    argument: *mut core::ffi::c_void,
+) -> Result<u32, u32> {
+    let routine = StartRoutine { function: StartFunction::C11(function), argument };
+    unsafe { create_routine(routine, false, DEFAULT_STACK_SIZE) }
+}
+
+unsafe fn create_routine(routine: StartRoutine, detached: bool, stack_size: usize) -> Result<u32, u32> {
     use crate::vm::{self, MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE, PROT_NONE, PROT_READ, PROT_WRITE};
     if !(MIN_STACK_SIZE..=MAX_STACK_SIZE).contains(&stack_size) { return Err(EINVAL); }
     let pages = 1 + (stack_size + START_OVERHEAD).div_ceil(PAGE);
     let length = pages * PAGE;
     let mapping = unsafe {
         vm::mmap(core::ptr::null_mut(), length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
-    }.map_err(|_| EAGAIN)?;
+    }.map_err(|error| match routine.function {
+        StartFunction::Posix(_) => EAGAIN,
+        StartFunction::C11(_) => error,
+    })?;
     let result = unsafe { vm::mprotect(mapping, PAGE_SIZE as usize, PROT_NONE) }.and_then(|()| {
         let flags = ((pages as u32) << dcpu32_os_abi::process::START_STACK_PAGES_SHIFT) | u32::from(detached);
-        unsafe { launch_routine(mapping.add(PAGE_SIZE as usize), length - PAGE_SIZE as usize, StartRoutine { function, argument }, flags) }
+        unsafe { launch_routine(mapping.add(PAGE_SIZE as usize), length - PAGE_SIZE as usize, routine, flags) }
     });
     if result.is_err() { unsafe { vm::munmap(mapping, length) }?; }
     result

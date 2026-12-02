@@ -47,6 +47,7 @@ pub use regex::*;
 mod semaphore;
 mod pthread_mutex;
 mod pthread_rwlock;
+mod threads;
 mod pthread_condition;
 mod pthread_barrier;
 mod pthread_spin;
