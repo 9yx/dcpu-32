@@ -186,6 +186,14 @@ mod tests {
             line.strip_prefix("#define L_ctermid ").and_then(|value| value.parse().ok())
                 == Some(crate::L_CTERMID)
         }));
+        for (prefix, value) in [
+            ("#define L_tmpnam ", crate::temporary::L_TMPNAM),
+            ("#define TMP_MAX ", crate::temporary::TMP_MAX),
+        ] {
+            assert!(stdio.lines().any(|line| {
+                line.strip_prefix(prefix).and_then(|value| value.parse::<usize>().ok()) == Some(value)
+            }));
+        }
         let limits = include_str!("../include/limits.h");
         let maximum = limits.lines().find_map(|line| {
             line.strip_prefix("#define ARG_MAX ")?.parse::<usize>().ok()

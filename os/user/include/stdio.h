@@ -8,6 +8,8 @@
 #define BUFSIZ 1024
 #define FOPEN_MAX 32
 #define L_ctermid 9
+#define L_tmpnam 21
+#define TMP_MAX 10000
 #define _IOFBF 0
 #define _IOLBF 1
 #define _IONBF 2
@@ -31,6 +33,7 @@ extern FILE *stderr;
 char *ctermid(char *buffer);
 FILE *fopen(const char *path, const char *mode);
 FILE *tmpfile(void);
+char *tmpnam(char *name);
 FILE *fmemopen(void *buffer, size_t capacity, const char *mode);
 FILE *open_memstream(char **buffer, size_t *length);
 FILE *popen(const char *command, const char *mode);

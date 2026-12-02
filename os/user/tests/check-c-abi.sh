@@ -865,6 +865,8 @@ int check(void) {
            dup2(fd, STDERR_FILENO) == STDERR_FILENO &&
            close(fd) == 0 && write(STDERR_FILENO, "x", 1) == 1 && errno != EBADF;
 }
+_Static_assert(L_tmpnam >= 21 && TMP_MAX >= 10000, "tmpnam limits");
+_Static_assert(_Generic(&tmpnam, char *(*)(char *): 1, default: 0), "tmpnam ABI");
 C
 RUSTC="$rustc" cargo build --manifest-path "$root/os/Cargo.toml" --release --locked \
     --target-dir "$out" --target "$target" -p dcpu32-user --example dcpu32c --example dcpu32crt

@@ -34,3 +34,23 @@ pub unsafe extern "C" fn mkdtemp(template: *mut c_char) -> *mut c_char {
         }
     }
 }
+
+/// # Safety
+/// A non-null buffer must be writable for at least `L_TMPNAM` bytes. Calls
+/// using the library-owned result must be serialized.
+#[no_mangle]
+pub unsafe extern "C" fn tmpnam(buffer: *mut c_char) -> *mut c_char {
+    use crate::temporary::L_TMPNAM;
+
+    static mut NAME: [u8; L_TMPNAM] = [0; L_TMPNAM];
+    let path = match crate::temporary::unused_path() {
+        Ok(path) => path,
+        Err(error) => {
+            failure(error as c_int);
+            return ptr::null_mut();
+        }
+    };
+    let output = if buffer.is_null() { ptr::addr_of_mut!(NAME).cast() } else { buffer };
+    unsafe { ptr::copy_nonoverlapping(path.as_ptr(), output.cast::<u8>(), path.len()) };
+    output
+}

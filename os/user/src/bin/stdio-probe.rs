@@ -462,6 +462,34 @@ unsafe fn system_commands() {
 }
 
 unsafe fn temporary_names() {
+    use core::ffi::CStr;
+    use dcpu32_user::{ENOENT, ffi::tmpnam, lstat, stat::{S_IFLNK, S_IFMT}, symlink};
+
+    let library = tmpnam(ptr::null_mut());
+    assert!(!library.is_null());
+    let first = *library.cast::<[u8; 21]>();
+    assert_eq!(lstat(CStr::from_ptr(library).to_bytes()), Err(ENOENT));
+
+    // The following candidate is occupied by a dangling symlink.
+    let mut blocked = first;
+    assert_eq!(blocked[19], b'0');
+    blocked[19] = b'1';
+    symlink(b"/tmp/tmpnam-missing-target", &blocked[..20]).unwrap();
+    assert_eq!(lstat(&blocked[..20]).unwrap().st_mode & S_IFMT, S_IFLNK);
+
+    let mut owned = [0x5a_u8; 22];
+    let name = owned.as_mut_ptr().cast();
+    assert_eq!(tmpnam(name), name);
+    let next = CStr::from_ptr(name).to_bytes();
+    assert_ne!(next, &first[..20]);
+    assert_ne!(next, &blocked[..20]);
+    assert_eq!(lstat(next), Err(ENOENT));
+    assert_eq!(owned[21], 0x5a);
+    assert_eq!(CStr::from_ptr(library).to_bytes(), &first[..20]);
+    assert_eq!(tmpnam(ptr::null_mut()), library);
+    assert_ne!(CStr::from_ptr(library).to_bytes(), next);
+    unlink(&blocked[..20]).unwrap();
+
     let mut invalid = *b"/tmp/XXXXX\0";
     assert_eq!(mkstemp(invalid.as_mut_ptr().cast()), -1);
     assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);

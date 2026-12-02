@@ -1,4 +1,6 @@
-//! Exclusive creation of temporary files and directories through POSIX.
+//! Temporary path generation and exclusive creation through POSIX.
+
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{EEXIST, EINVAL};
 
@@ -6,6 +8,49 @@ const PLACEHOLDER: &[u8; 6] = b"XXXXXX";
 const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const ATTEMPTS: usize = 128;
 const STEP: u32 = 0x9e37_79b9;
+
+const NAME_TEMPLATE: &[u8] = b"/tmp/.tn000000000000\0";
+pub(crate) const L_TMPNAM: usize = NAME_TEMPLATE.len();
+/// Minimum number of distinct temporary pathname candidates.
+pub const TMP_MAX: usize = 10000;
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn unused_path() -> Result<[u8; L_TMPNAM], u32> {
+    static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+    suggest_name(crate::getpid()?, &SEQUENCE, |path| match crate::lstat(path) {
+        Ok(_) => Ok(true),
+        Err(crate::ENOENT) => Ok(false),
+        Err(error) => Err(error),
+    })
+}
+
+fn suggest_name(
+    pid: u32, sequence: &AtomicU32, mut exists: impl FnMut(&[u8]) -> Result<bool, u32>,
+) -> Result<[u8; L_TMPNAM], u32> {
+    let mut name = [0; L_TMPNAM];
+    name.copy_from_slice(NAME_TEMPLATE);
+    let suffix = L_TMPNAM - 1 - PLACEHOLDER.len();
+    encode_suffix(&mut name[suffix - PLACEHOLDER.len()..suffix], pid);
+    for _ in 0..ATTEMPTS {
+        // Use a distinct suffix even after a collision. Refuse to wrap after
+        // exhausting the sequence so no successful call repeats a name.
+        let candidate = sequence.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        }).map_err(|_| crate::EOVERFLOW)?;
+        encode_suffix(&mut name[suffix..L_TMPNAM - 1], candidate);
+        if !exists(&name[..L_TMPNAM - 1])? {
+            return Ok(name);
+        }
+    }
+    Err(EEXIST)
+}
+
+fn encode_suffix(suffix: &mut [u8], mut value: u32) {
+    for byte in suffix.iter_mut().rev() {
+        *byte = ALPHABET[(value % ALPHABET.len() as u32) as usize];
+        value /= ALPHABET.len() as u32;
+    }
+}
 
 /// Replace the last six `X` bytes with a unique suffix and open a new file in
 /// read/write mode. The requested permissions are `0600`, subject to umask.
@@ -45,8 +90,6 @@ pub fn mkdtemp(template: &mut [u8]) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 fn seed() -> Result<u32, u32> {
-    use core::sync::atomic::{AtomicU32, Ordering};
-
     static SEQUENCE: AtomicU32 = AtomicU32::new(0);
     let pid = crate::getpid()?;
     let time = crate::time::monotonic_micros().unwrap_or(0) as u32;
@@ -62,11 +105,7 @@ fn create_name<T>(
     }
     let mut result = Err(EEXIST);
     for _ in 0..ATTEMPTS {
-        let mut digits = candidate;
-        for byte in template[start..].iter_mut().rev() {
-            *byte = ALPHABET[(digits % ALPHABET.len() as u32) as usize];
-            digits /= ALPHABET.len() as u32;
-        }
+        encode_suffix(&mut template[start..], candidate);
         result = create(template);
         if !matches!(result, Err(EEXIST)) {
             break;
@@ -101,6 +140,20 @@ mod tests {
         }), Ok(3));
         assert_eq!(attempts, 2);
         assert_ne!(&template[12..], PLACEHOLDER);
+    }
+
+    #[test]
+    fn suggested_names_skip_collisions_without_reusing_a_suffix() {
+        let sequence = AtomicU32::new(0);
+        let mut calls = 0;
+        let found = suggest_name(42, &sequence, |path| {
+            calls += 1;
+            assert_eq!(path, if calls == 1 { b"/tmp/.tn00000G000000" } else { b"/tmp/.tn00000G000001" });
+            Ok(calls == 1)
+        }).unwrap();
+        assert_eq!(&found, b"/tmp/.tn00000G000001\0");
+        assert_ne!(suggest_name(42, &sequence, |_| Ok(false)), Ok(found));
+        assert_eq!(suggest_name(42, &AtomicU32::new(u32::MAX), |_| unreachable!()), Err(crate::EOVERFLOW));
     }
 
     #[test]
