@@ -16,6 +16,11 @@ trap 'rm -rf "$tmp"' EXIT
 
 "${CC:-cc}" -m32 -std=c11 -Wall -Werror -nostdinc -ffreestanding \
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
+#include <netinet/in.h>
+_Static_assert(_Generic(&htons, uint16_t (*)(uint16_t): 1, default: 0) &&
+               _Generic(&ntohs, uint16_t (*)(uint16_t): 1, default: 0) &&
+               _Generic(&htonl, uint32_t (*)(uint32_t): 1, default: 0) &&
+               _Generic(&ntohl, uint32_t (*)(uint32_t): 1, default: 0), "netinet byte order ABI");
 #include <unistd.h>
 #include <libgen.h>
 _Static_assert(_Generic(&basename, char *(*)(char *): 1, default: 0) &&
