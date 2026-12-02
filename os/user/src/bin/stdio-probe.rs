@@ -51,6 +51,7 @@ fn run() -> i32 {
         process_streams();
         system_commands();
         abnormal_termination();
+        assertion_diagnostic();
         formatted();
         wide_formatted();
         formatted_input();
@@ -130,6 +131,42 @@ unsafe fn abnormal_termination() {
         }
         assert_eq!(waitpid(child, 0), Ok((child, status)));
     }
+}
+
+unsafe fn assertion_diagnostic() {
+    use dcpu32_user::{dup2, ffi::{__dcpu_assert_fail, stderr}, signal::SIGABRT};
+
+    unsafe fn fail_assertion() -> ! {
+        __dcpu_assert_fail(
+            c"value == 42".as_ptr(), c"probe.c".as_ptr(), 37, c"check_value".as_ptr(),
+        );
+    }
+
+    let child = fork().unwrap();
+    if child == 0 {
+        let stream = freopen(c"/tmp/assertion".as_ptr(), c"wb".as_ptr(), stderr);
+        assert!(!stream.is_null());
+        assert_eq!(setvbuf(stream, ptr::null_mut(), FULL, 96), 0);
+        fail_assertion();
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, SIGABRT)));
+    let fd = open(b"/tmp/assertion", dcpu32_user::O_RDONLY).unwrap();
+    let mut buffer = [0; 96];
+    let length = read(fd, &mut buffer).unwrap();
+    assert_eq!(&buffer[..length], b"probe.c:37: check_value: Assertion `value == 42' failed.\n");
+    close(fd).unwrap();
+    unlink(b"/tmp/assertion").unwrap();
+
+    let (reader, writer) = pipe().unwrap();
+    close(reader).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(dup2(writer, 2), Ok(2));
+        close(writer).unwrap();
+        fail_assertion();
+    }
+    close(writer).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, SIGABRT)));
 }
 
 unsafe fn unlocked_stream() {

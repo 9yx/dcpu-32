@@ -1,5 +1,5 @@
 //! C process termination for the guest's single-threaded address spaces.
-use core::{ffi::c_int, ptr};
+use core::{ffi::{c_char, c_int, c_uint}, ptr};
 use crate::config::ATEXIT_MAX;
 
 type Handler = unsafe extern "C" fn();
@@ -56,6 +56,36 @@ pub extern "C" fn abort() -> ! {
     let _ = raise(SIGABRT);
     let _ = sigprocmask(SIG_UNBLOCK, Some(mask));
     _Exit(127)
+}
+
+/// # Safety
+/// The three string arguments must point to readable NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn __dcpu_assert_fail(
+    expression: *const c_char,
+    file: *const c_char,
+    line: c_uint,
+    function: *const c_char,
+) -> ! {
+    use crate::signal::{signal_bit, sigpending, sigprocmask, sigwait, SIGPIPE, SIG_BLOCK, SIG_UNBLOCK};
+    use super::stdio::{fflush, fprintf, stderr};
+
+    // A closed diagnostic pipe must still lead to SIGABRT.
+    let pipe = signal_bit(SIGPIPE).unwrap();
+    let restore_pipe = sigprocmask(SIG_BLOCK, Some(pipe)).is_ok_and(|mask| mask & pipe == 0);
+    unsafe {
+        let stream = stderr;
+        if fprintf(stream, c"%s:%u: %s: Assertion `%s' failed.\n".as_ptr(), file, line, function, expression) >= 0 {
+            fflush(stream);
+        }
+    }
+    if restore_pipe {
+        if sigpending().is_ok_and(|pending| pending & pipe != 0) {
+            let _ = sigwait(pipe);
+        }
+        let _ = sigprocmask(SIG_UNBLOCK, Some(pipe));
+    }
+    abort()
 }
 
 #[allow(non_snake_case)]
