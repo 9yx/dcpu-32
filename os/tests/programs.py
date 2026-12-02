@@ -50,6 +50,22 @@ def expect(result, stdout):
     assert b"Halted " in result.stderr, result
 
 
+def check_link(shell_images, volume, events, bins):
+    programs = {f"bin/{name}": (bins / name).read_bytes() for name in ("link", "unlink", "cat")}
+    script = b"""cd /tmp
+pwd >saved
+link saved alias || exit 3
+link saved alias && exit 4
+unlink saved || exit 5
+cat alias
+"""
+    disk(volume, programs, {"checks": script})
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
+    for image in shell_images:
+        expect(run(image, volume, 45_000_000, "--events", events),
+               b"$ . /checks\nlink: alias: file exists\n/tmp\n$ exit 0\n")
+
+
 def check_tty(shell_images, volume, events):
     script = b"""
 tty || exit 1
@@ -385,6 +401,7 @@ exit $?
         if shell_images:
             check_tty(shell_images, volume, temp / "tty.events")
             check_stty(shell_images, volume, temp / "stty.events")
+            check_link(shell_images, volume, temp / "link.events", args.bins)
             nice_script = b"""
 test "$(nice check-cwd --nice-value)" = 10 || exit 1
 test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2

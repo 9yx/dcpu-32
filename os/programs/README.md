@@ -12,7 +12,7 @@ cat sh | wc -c
 exit
 ```
 
-Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `cmp`, `realpath`, `readlink`, `cat`, `expr`, `paste`, `comm`, `join`, `tr`, `od`, `nl`, `split`, `fold`, `expand`, `unexpand`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `tail`, `cut`, `sort`, `uniq`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `chown`, `chgrp`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `sleep`, `kill`, `env`, `xargs`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
+Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `cmp`, `realpath`, `readlink`, `cat`, `expr`, `paste`, `comm`, `join`, `tr`, `od`, `nl`, `split`, `fold`, `expand`, `unexpand`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `tail`, `cut`, `sort`, `uniq`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `link`, `unlink`, `touch`, `chmod`, `chown`, `chgrp`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `sleep`, `kill`, `env`, `xargs`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
 
 ## Место на томах
 
@@ -112,6 +112,8 @@ exit
 Время без суффикса `Z` интерпретируется по `TZ`. По умолчанию используется UTC. Поддерживаются строки POSIX со смещением и правилами летнего времени. При отсутствии правил для летнего времени используются переходы `M3.2.0` и `M11.1.0`. Для двусмысленного местного времени выбирается более ранний момент, а пропущенный при переводе часов интервал даёт ошибку. Из географических имён доступно `Etc/UTC`. [Утилита](src/bin/touch.rs) · [Календарные расчёты](src/calendar.rs) · [Файловые метки](../user/README.md#временные-метки-файлов)
 
 `date [-u] [+format]` выводит календарное время гостя. Форматы `strftime` используют локаль POSIX, включая номер недели ISO и данные текущей зоны. `-u` выбирает UTC. Операнд `mmddhhmm[[cc]yy]` устанавливает часы гостя через `clock_settime`, что требует эффективного UID 0. Обе команды используют общий календарь и правила `TZ`. [Утилита](src/bin/date.rs) · [Форматирование](src/calendar_format.rs) · [Часы гостя](../user/README.md#часы-posix-и-ожидание)
+
+`link source target` создаёт жёсткую ссылку с именем `target`. Оба имени обозначают один файл. При существующем назначении команда завершается с ошибкой. [Точка входа](src/bin/link.rs)
 
 `unlink file` удаляет одно имя файла на записываемом томе. Команда завершается с ненулевым статусом при ошибке. [Точка входа](src/bin/unlink.rs) · [Поведение открытых дескрипторов](../user/README.md#запись-в-tmp)
 
