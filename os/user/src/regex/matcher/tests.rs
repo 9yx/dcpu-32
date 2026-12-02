@@ -242,3 +242,39 @@ fn greedy_selection_retains_all_iteration_lengths_before_reporting_the_last() {
     assert_eq!(matcher.find_captures_longest(b"ababbabb", MatchOptions::default(), &mut spans), Ok(true));
     assert_eq!(spans, [Some(0..8), Some(2..5), None]);
 }
+
+#[test]
+fn shortest_repetitions_affect_whole_spans_and_nested_captures() {
+    let options = MatchOptions::default();
+    for (pattern, minimal, input, expected) in [
+        (b".*?c".as_slice(), false, b"abc abc".as_slice(), [Some(0..3), None, None]),
+        (b".*c", true, b"abc abc", [Some(0..3), None, None]),
+        (b".*?c", true, b"abc abc", [Some(0..7), None, None]),
+        (b"(.*?).*", false, b"abcdef", [Some(0..6), Some(0..0), None]),
+        (b"(.*?)(.*)", true, b"abcdef", [Some(0..6), Some(0..6), Some(6..6)]),
+        (b"(a+?)(a*)", false, b"aaaa", [Some(0..4), Some(0..1), Some(1..4)]),
+        (b"(a{1,3}?)(a+)", false, b"aaaa", [Some(0..4), Some(0..1), Some(1..4)]),
+        (b"(a??)a", false, b"aa", [Some(0..1), Some(0..0), None]),
+        (b"b.*?c", false, b"xbaacbc", [Some(1..5), None, None]),
+        (b"a.*?z|ab", false, b"abcz", [Some(0..2), None, None]),
+    ] {
+        let compiled = CaptureRegex::compile(pattern, Syntax::Extended { minimal }).unwrap();
+        let mut matcher = compiled.matcher().unwrap();
+        let mut slots = [None, None, None];
+        assert_eq!(matcher.find_captures(input, options, &mut slots), Ok(true), "{pattern:?}");
+        assert_eq!(slots, expected, "{pattern:?}");
+    }
+
+    let regex = CaptureRegex::compile(b".*?c", ERE).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    let mut one = [None];
+    assert_eq!(matcher.find_captures(b"abc abc", options, &mut one), Ok(true));
+    assert_eq!(one[0], Some(0..3));
+    assert_eq!(matcher.find_captures_longest(b"abc abc", options, &mut one), Ok(true));
+    assert_eq!(one[0], Some(0..7));
+
+    let regex = CaptureRegex::compile(b"^((a+?)(a?))*b$", Syntax::Extended { minimal: true }).unwrap();
+    let mut groups = [None, None, None, None];
+    assert_eq!(regex.matcher().unwrap().find_captures(b"aab", options, &mut groups), Ok(true));
+    assert_eq!(groups, [Some(0..3), Some(1..2), Some(1..2), Some(2..2)]);
+}

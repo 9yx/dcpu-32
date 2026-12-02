@@ -26,6 +26,13 @@ impl CaptureRegex {
 
 pub struct CaptureMatcher<'a>(Matcher<'a>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Preference {
+    Unique,
+    Longest,
+    Pattern,
+}
+
 impl CaptureMatcher<'_> {
     /// Find a leftmost-longest match and report group boundaries when the
     /// paths to that span agree on the requested groups.
@@ -36,7 +43,7 @@ impl CaptureMatcher<'_> {
     pub fn find_unique_captures(
         &mut self, input: &[u8], options: MatchOptions, output: &mut [Option<Range<usize>>],
     ) -> Result<bool, CaptureError> {
-        self.find(input, options, output, false)
+        self.find(input, options, output.len(), Preference::Unique, |i, span| output[i] = span)
     }
 
     /// Find a leftmost-longest match and prefer longer greedy subpatterns in
@@ -44,22 +51,47 @@ impl CaptureMatcher<'_> {
     pub fn find_captures_longest(
         &mut self, input: &[u8], options: MatchOptions, output: &mut [Option<Range<usize>>],
     ) -> Result<bool, CaptureError> {
-        self.find(input, options, output, true)
+        self.find(input, options, output.len(), Preference::Longest, |i, span| output[i] = span)
+    }
+
+    /// Find a match and report its captures using the pattern's repetition
+    /// preferences. The output layout is the same as for `find_unique_captures`.
+    pub fn find_captures(
+        &mut self, input: &[u8], options: MatchOptions, output: &mut [Option<Range<usize>>],
+    ) -> Result<bool, CaptureError> {
+        self.find(input, options, output.len(), Preference::Pattern, |i, span| output[i] = span)
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn find_into(
+        &mut self, input: &[u8], options: MatchOptions, slots: usize,
+        emit: impl FnMut(usize, Option<Range<usize>>),
+    ) -> Result<bool, CaptureError> {
+        self.find(input, options, slots, Preference::Pattern, emit)
     }
 
     fn find(
-        &mut self, input: &[u8], options: MatchOptions, output: &mut [Option<Range<usize>>], ranked: bool,
+        &mut self, input: &[u8], options: MatchOptions, slots: usize, preference: Preference,
+        mut emit: impl FnMut(usize, Option<Range<usize>>),
     ) -> Result<bool, CaptureError> {
-        let Some(span) = self.0.find_longest(input, options).map_err(CaptureError::Resource)? else {
+        if slots == 0 {
+            return self.0.is_match(input, options).map_err(CaptureError::Resource);
+        }
+        let Some(mut span) = self.0.find_longest(input, options).map_err(CaptureError::Resource)? else {
             return Ok(false);
         };
-        let groups = self.0.regex.groups.min(output.len().saturating_sub(1));
-        if groups > 0 {
-            self.0.references.capture(self.0.regex, input, options, &span, &mut output[1..=groups], ranked)?;
+        let groups = self.0.regex.groups.min(slots - 1);
+        if groups > 0 || (preference == Preference::Pattern && self.0.regex.shortest_limit != 0) {
+            span.end = self.0.references.capture(
+                self.0.regex, input, options, &span, groups, preference,
+            )?;
         }
-        if let Some(first) = output.first_mut() {
-            *first = Some(span);
-            output[groups + 1..].fill(None);
+        emit(0, Some(span));
+        for (index, capture) in self.0.references.reported().take(groups).enumerate() {
+            emit(index + 1, capture);
+        }
+        for index in groups + 1..slots {
+            emit(index, None);
         }
         Ok(true)
     }

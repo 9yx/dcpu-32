@@ -40,7 +40,7 @@ enum Instruction {
     Split(usize),
     CaptureStart { index: u16, clear_to: u16, rank: u16, optional: bool },
     CaptureEnd { index: u16, empty_exit: usize },
-    RankStart(u16),
+    RankStart { rank: u16, shortest: bool },
     RankEnd,
     Reference(u8),
     Accept,
@@ -51,6 +51,7 @@ pub struct Regex {
     brackets: Buffer<Bracket>,
     references: bool,
     groups: usize,
+    shortest_limit: usize,
 }
 
 impl Regex {
@@ -117,7 +118,7 @@ impl Regex {
                 Instruction::Start if position.line_start => follow(pc + 1)?,
                 Instruction::End if position.line_end => follow(pc + 1)?,
                 Instruction::CaptureStart { .. } | Instruction::CaptureEnd { .. }
-                | Instruction::RankStart(_) | Instruction::RankEnd => follow(pc + 1)?,
+                | Instruction::RankStart { .. } | Instruction::RankEnd => follow(pc + 1)?,
                 instruction if self.consumes(instruction, position.byte, options) => seed(pc + 1)?,
                 _ => {}
             }

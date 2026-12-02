@@ -49,6 +49,7 @@ extern noreturn void check_noreturn(void);
 #include <termios.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <regex.h>
 #include <ftw.h>
 #include <glob.h>
 #include <grp.h>
@@ -370,6 +371,12 @@ _Static_assert(preorder == 0 && postorder == 1 && endorder == 2 && leaf == 3 &&
 _Static_assert(_Generic(&getopt, int (*)(int, char *const *, const char *): 1, default: 0), "getopt ABI");
 _Static_assert(_Generic(&getsubopt, int (*)(char **, char *const *, char **): 1, default: 0), "getsubopt ABI");
 _Static_assert(_Generic(&fnmatch, int (*)(const char *, const char *, int): 1, default: 0), "fnmatch ABI");
+_Static_assert(_Generic(&regcomp, int (*)(regex_t *, const char *, int): 1, default: 0) &&
+               _Generic(&regexec, int (*)(const regex_t *, const char *, size_t, regmatch_t *, int): 1, default: 0) &&
+               _Generic(&regerror, size_t (*)(int, const regex_t *, char *, size_t): 1, default: 0) &&
+               _Generic(&regfree, void (*)(regex_t *): 1, default: 0) &&
+               sizeof(regoff_t) == 4 && (regoff_t)-1 < 0 && sizeof(regmatch_t) == 8 &&
+               sizeof(regex_t) == 8 && __builtin_offsetof(regex_t, re_nsub) == 0, "regex ABI");
 _Static_assert(FNM_IGNORECASE == FNM_CASEFOLD && FNM_CASEFOLD == 16 && FNM_NOMATCH == 1 &&
                FNM_NOESCAPE == 2 && (FNM_PATHNAME | FNM_PERIOD) == 5, "fnmatch flags");
 typedef int (*visit_file)(const char *, const struct stat *, int, struct FTW *);
@@ -879,6 +886,10 @@ LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/getopt" \
     "$tmp/getopt.o" "$out/$target/release/examples/libdcpu32c.a"
 LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/regex.s" -o "$tmp/regex.o"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/regex" \
+    "$tmp/regex.o" "$out/$target/release/examples/libdcpu32c.a"
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
     "$root/os/user/tests/array.s" -o "$tmp/array.o"
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/array" \
     "$tmp/array.o" "$out/$target/release/examples/libdcpu32c.a"
@@ -968,6 +979,10 @@ for server in posix-server posix-server-9p; do
     "$emulator" run "$tmp/getopt.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
     printf 'getopt-probe: x: illegal option\ngetopt-probe: b: option requires an argument\ngetopt ok\nconsole: stopped\n' |
         cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$tmp/regex" "$bins/$server" "$tmp/regex.bin" "$@"
+    "$emulator" run "$tmp/regex.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+    printf 'regex ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$tmp/bin/crt-test" "$bins/$server" \
         "$tmp/crt.bin" "$@"

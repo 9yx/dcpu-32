@@ -25,6 +25,8 @@ mod options;
 mod pattern;
 mod passwd;
 mod queue;
+mod regex;
+pub use regex::*;
 mod semaphore;
 mod socket_message;
 mod statvfs;

@@ -29,7 +29,7 @@ pub(super) fn compile(pattern: &[u8], syntax: Syntax, capture_all: bool) -> Resu
         else if has_reference_syntax { CAPTURES }
         else { 0 };
     let mut compiler = Compiler {
-        regex: Regex { code: Buffer::new(), brackets: Buffer::new(), references: false, groups: 0 },
+        regex: Regex { code: Buffer::new(), brackets: Buffer::new(), references: false, groups: 0, shortest_limit: 0 },
         groups: Buffer::new(),
         capture_limit,
         rank: capture_all,
@@ -106,7 +106,7 @@ impl Compiler {
 
     fn finish_branch(&mut self, branch: usize) -> Result<(), CompileError> {
         if branch != NO_EXIT {
-            self.regex.code[branch] = Instruction::RankStart(branch as u16);
+            self.regex.code[branch] = Instruction::RankStart { rank: branch as u16, shortest: false };
             self.emit(Instruction::RankEnd)?;
         }
         Ok(())
@@ -137,7 +137,7 @@ impl Compiler {
             }
             Token::Close => return self.close_group(),
             Token::Alternative => return self.alternative(),
-            Token::Repeat { min, max, .. } => return self.repeat(min.into(), max.map(usize::from)),
+            Token::Repeat { min, max, shortest } => return self.repeat(min.into(), max.map(usize::from), shortest),
             Token::BackReference(group) => {
                 self.regex.references = true;
                 Instruction::Reference(group - 1)
@@ -156,7 +156,7 @@ impl Compiler {
         self.emit(instruction)
     }
 
-    fn repeat(&mut self, min: usize, max: Option<usize>) -> Result<(), CompileError> {
+    fn repeat(&mut self, min: usize, max: Option<usize>, shortest: bool) -> Result<(), CompileError> {
         let begin = self.groups.last().unwrap().atom;
         let end = self.regex.code.len();
         let width = end - begin;
@@ -165,7 +165,10 @@ impl Compiler {
         // so required iterations can still match empty to reach the minimum.
         let copies = max.unwrap_or_else(|| if captured { min + 1 } else { min.max(1) });
         if self.rank {
-            self.regex.code[begin - 1] = Instruction::RankStart((begin - 1) as u16);
+            self.regex.code[begin - 1] = Instruction::RankStart { rank: (begin - 1) as u16, shortest };
+            if shortest {
+                self.regex.shortest_limit = self.regex.shortest_limit.max(begin);
+            }
         }
         if copies == 0 {
             self.regex.code[begin] = Instruction::Jump(end);

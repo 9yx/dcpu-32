@@ -1,5 +1,5 @@
 //! A BRE reference uses a capture history particular to each execution path.
-use super::{priority, Buffer, CaptureError, Instruction, MatchOptions, Regex};
+use super::{captures::Preference, priority, Buffer, CaptureError, Instruction, MatchOptions, Regex};
 use core::ops::Range;
 use crate::ENOMEM;
 
@@ -57,16 +57,15 @@ impl State {
 enum Action {
     Open { index: u16, clear_to: u16, rank: u16, start: usize, needs_progress: bool },
     Close { index: u16, end: usize },
-    RankStart { rank: u16, start: usize },
+    RankStart { rank: u16, start: usize, shortest: bool },
     RankEnd(usize),
 }
 
 impl Action {
     fn rank_event(self) -> priority::Event {
         match self {
-            Self::Open { rank, start, .. } | Self::RankStart { rank, start } => {
-                priority::Event::Open { rank, start }
-            }
+            Self::Open { rank, start, .. } => priority::Event::Open { rank, start, shortest: false },
+            Self::RankStart { rank, start, shortest } => priority::Event::Open { rank, start, shortest },
             Self::Close { end, .. } | Self::RankEnd(end) => priority::Event::Close(end),
         }
     }
@@ -130,25 +129,30 @@ impl Workspace {
 
     pub(super) fn capture(
         &mut self, regex: &Regex, input: &[u8], options: MatchOptions, span: &Range<usize>,
-        output: &mut [Option<Range<usize>>], ranked: bool,
-    ) -> Result<(), CaptureError> {
+        groups: usize, preference: Preference,
+    ) -> Result<usize, CaptureError> {
         self.reset();
         self.reported.truncate(0);
+        let ranked = preference != Preference::Unique;
+        let shortest_limit = if preference == Preference::Pattern { regex.shortest_limit } else { 0 };
+        let required_end = (shortest_limit == 0).then_some(span.end);
+        let mut best_end = None;
         self.pending.extend(&[State::new(span.start)]).map_err(CaptureError::Resource)?;
         while let Some(&state) = self.pending.last() {
             self.pending.truncate(self.pending.len() - 1);
-            let Some(state) = self.follow(state, regex, input, options, Some(span.end), true)
+            let Some(state) = self.follow(state, regex, input, options, required_end, true)
                 .map_err(CaptureError::Resource)? else { continue; };
-            let first = self.reported.is_empty();
+            let first = best_end.is_none();
             let preferred = if ranked {
                 let path = Self::tags(&self.history, state.history).map(Action::rank_event);
-                self.priority.consider(first, path).map_err(CaptureError::Resource)?
+                self.priority.consider(first, path, state.position, shortest_limit).map_err(CaptureError::Resource)?
             } else {
                 first
             };
             if preferred {
+                best_end = Some(state.position);
                 self.reported.truncate(0);
-                for index in 0..output.len() {
+                for index in 0..groups {
                     self.reported.extend(&[self.last_capture(state.history, index as u16)])
                         .map_err(CaptureError::Resource)?;
                 }
@@ -158,13 +162,13 @@ impl Workspace {
                 return Err(CaptureError::Ambiguous);
             }
         }
-        if self.reported.is_empty() {
-            return Err(CaptureError::Resource(crate::EIO));
-        }
-        for (out, capture) in output.iter_mut().zip(self.reported.iter()) {
-            *out = (*capture != Capture::UNMATCHED).then_some(capture.start..capture.end);
-        }
-        Ok(())
+        best_end.ok_or(CaptureError::Resource(crate::EIO))
+    }
+
+    pub(super) fn reported(&self) -> impl Iterator<Item = Option<Range<usize>>> + '_ {
+        self.reported.iter().map(|capture| {
+            (*capture != Capture::UNMATCHED).then_some(capture.start..capture.end)
+        })
     }
 
     fn follow(
@@ -210,10 +214,10 @@ impl Workspace {
                         return Ok(None);
                     }
                 }
-                Instruction::RankStart(rank) => {
+                Instruction::RankStart { rank, shortest } => {
                     if record {
                         let start = state.position;
-                        self.record(&mut state, Action::RankStart { rank, start })?;
+                        self.record(&mut state, Action::RankStart { rank, start, shortest })?;
                     }
                 }
                 Instruction::RankEnd => {

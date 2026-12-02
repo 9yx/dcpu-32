@@ -128,6 +128,40 @@ fn regex_matches() {
     assert_eq!(groups, [Some(0..4), Some(4..4), None, None]);
 }
 
+fn regex_c_abi() {
+    use core::mem::MaybeUninit;
+    use dcpu32_user::ffi;
+
+    let mut regex = MaybeUninit::<ffi::RegexResult>::uninit();
+    let mut output = [MaybeUninit::<ffi::RegexMatch>::uninit(); 5];
+    let ptr = output.as_mut_ptr().cast();
+    unsafe {
+        assert_eq!(ffi::regcomp(regex.as_mut_ptr(), c"(.*?)(c)(z)?".as_ptr(), ffi::REG_EXTENDED), 0);
+        assert_eq!((*regex.as_ptr()).re_nsub, 3);
+        assert_eq!(ffi::regexec(regex.as_ptr(), c"abc abc".as_ptr(), 5, ptr, 0), 0);
+        assert_eq!(output.map(|value| {
+            let value = value.assume_init();
+            (value.rm_so, value.rm_eo)
+        }), [(0, 3), (0, 2), (2, 3), (-1, -1), (-1, -1)]);
+        assert_eq!(ffi::regexec(regex.as_ptr(), c"a".as_ptr(), 0, core::ptr::null_mut(), 0), ffi::REG_NOMATCH);
+        let errno = ffi::__dcpu_errno_location();
+        errno.write(37);
+        ffi::regfree(regex.as_mut_ptr());
+        assert_eq!(errno.read(), 37);
+
+        assert_eq!(ffi::regcomp(regex.as_mut_ptr(), c"^abc$".as_ptr(), ffi::REG_NOSUB | ffi::REG_NEWLINE | ffi::REG_ICASE), 0);
+        assert_eq!(ffi::regexec(regex.as_ptr(), c"x\nABC\ny".as_ptr(), 9, core::ptr::null_mut(), ffi::REG_NOTBOL | ffi::REG_NOTEOL), 0);
+        ffi::regfree(regex.as_mut_ptr());
+
+        let code = ffi::regcomp(regex.as_mut_ptr(), c"a{3,1}".as_ptr(), ffi::REG_EXTENDED);
+        assert_eq!(code, ffi::REG_BADBR);
+        let size = ffi::regerror(code, core::ptr::null(), core::ptr::null_mut(), 0);
+        let mut error = [0xffu8; 5];
+        assert_eq!(ffi::regerror(code, regex.as_ptr(), error.as_mut_ptr().cast(), 4), size);
+        assert_eq!(&error, b"Inv\0\xff");
+    }
+}
+
 fn option_arguments() {
     let tokens = [c"ro".as_ptr().cast_mut(), c"size".as_ptr().cast_mut(), ptr::null_mut()];
     let mut buffer = *b"ro,size=64=k,size=,sizeable=guess,extra,ro\0";
@@ -746,6 +780,7 @@ fn run() -> i32 {
     wide_integer_conversions();
     regex_syntax();
     regex_matches();
+    regex_c_abi();
     option_arguments();
     bytes_and_tokenization();
     page_boundary();
