@@ -5,6 +5,7 @@ mod functions;
 mod exec;
 mod evaluate;
 mod command;
+mod read;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{directory, pathname};
 use super::foreground::{self, Launch, Terminal};
@@ -343,9 +344,11 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn prompt(&mut self, name: &[u8], default: &[u8]) {
+    fn prompt(&mut self, name: &[u8], default: &[u8], temporary: Option<&Edits>) {
         let mut expansion = self.expansion(false, None, None);
         let Bindings::Read(view) = expansion.variables else { unreachable!() };
+        let view = temporary.map_or(view, |edits| view.with(edits));
+        expansion.variables = Bindings::Read(view);
         let Some(template) = view.value(name) else {
             let _ = write_all(2, default);
             return;
@@ -370,7 +373,7 @@ impl Shell<'_> {
             if prompt {
                 INTERRUPTED.store(false, Ordering::Relaxed);
                 foreground::notify(&mut self.jobs);
-                self.prompt(b"PS1", b"$ ");
+                self.prompt(b"PS1", b"$ ", None);
             }
             let mut used = 0;
             loop {
@@ -422,7 +425,7 @@ impl Shell<'_> {
                     Err(Error::EscapedNewline) if !eof => {
                         used -= 1;
                         if prompt {
-                            self.prompt(b"PS2", b"> ");
+                            self.prompt(b"PS2", b"> ", None);
                         }
                         continue;
                     }
@@ -430,7 +433,7 @@ impl Shell<'_> {
                         command_line[used] = b'\n';
                         used += 1;
                         if prompt {
-                            self.prompt(b"PS2", b"> ");
+                            self.prompt(b"PS2", b"> ", None);
                         }
                         continue;
                     }
@@ -859,7 +862,7 @@ impl Shell<'_> {
             b"command" => return self.command_builtin(args, terminal, temporary, interactive, false),
             b"return" => return self.return_from_call(args, interactive),
             b"read" => {
-                let status = super::read::run(args, &mut self.variables, temporary, self.interactive);
+                let status = read::run(args, self, temporary);
                 if status == 128 + SIGINT as u8 && self.interrupted() {
                     return Flow::NextLine;
                 }

@@ -114,6 +114,9 @@ sh -i </prompt-input >/tmp/prompt-out 2>/tmp/prompts
 cat /tmp/prompt-out
 cat /tmp/prompts
 printf '\n'
+sh -i </read-script >/tmp/read-out 2>/tmp/read-prompts
+cat /tmp/read-out /tmp/read-prompts
+printf '\n'
 """
 expected = b"""$ sh /checks
 function:direct
@@ -188,6 +191,10 @@ closed-input=13
 first
 second
 $ [one:0] [one:1] [two:0] more-two> [two:0] $(printf injected)$\x20
+input\\
+tail
+inputtail outer
+$ more-local>\x20
 $ exit 0
 console: stopped
 """
@@ -230,6 +237,12 @@ PS1=''
 unset PS1
 exit
 """, 0o644),
+                                     ("read-script", br"""PS1=''
+LABEL=outer
+LABEL=local PS2='more-$LABEL> ' read LINE </dev/tty
+printf '%s %s\n' "$LINE" "$LABEL"
+exit
+""", 0o644),
                                      ("input-line", b"payload\n", 0o644),
                                      ("stdin-script", br"""printf 'stdin=<%s>\n' "$1"
 """, 0o644),
@@ -238,7 +251,7 @@ exit
             entry.size = len(contents)
             entry.mode = mode
             archive.addfile(entry, BytesIO(contents))
-    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit 0\n"))
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
     for image in images:
         result = run([emulator, "run", image, "300000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)

@@ -17,8 +17,6 @@ mod jobs;
 #[cfg(target_arch = "dcpu32")]
 mod pathname;
 #[cfg(target_arch = "dcpu32")]
-mod read;
-#[cfg(target_arch = "dcpu32")]
 mod read_fields;
 #[cfg(target_arch = "dcpu32")]
 mod redirection;

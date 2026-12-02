@@ -1,11 +1,12 @@
 //! Guest stdin and shell variable adapter for the read builtin.
 
-use super::{
+use super::Shell;
+use super::super::{
     read_fields,
     syntax::{MAX_ARGS, MAX_LINE},
-    variables::{valid_name, Edits, Variables},
+    variables::{valid_name, Edits},
 };
-use crate::io::{diagnostic, read_byte, write_all};
+use crate::io::{diagnostic, read_byte};
 use dcpu32_user::{isatty, signal::SIGINT, EINTR};
 
 const NAME: &[u8] = b"read";
@@ -57,7 +58,7 @@ enum InputError {
 fn line(
     options: Options,
     interactive: bool,
-    ps2: &[u8],
+    mut prompt: impl FnMut(),
     bytes: &mut [u8; MAX_LINE],
     escaped: &mut [u8],
 ) -> Result<(usize, bool), InputError> {
@@ -73,7 +74,7 @@ fn line(
         if quoted && (byte == b'\n' || byte == options.delimiter) {
             quoted = false;
             if byte == b'\n' && interactive && isatty(0).unwrap_or(false) {
-                let _ = write_all(2, ps2);
+                prompt();
             }
             continue;
         }
@@ -101,9 +102,8 @@ fn line(
 #[inline(never)]
 pub(super) fn run<'a>(
     args: impl Iterator<Item = &'a [u8]>,
-    variables: &mut Variables<'_>,
+    shell: &mut Shell<'_>,
     temporary: Option<&Edits>,
-    interactive: bool,
 ) -> u8 {
     let mut args = args.peekable();
     let Some(options) = Options::parse(&mut args) else {
@@ -125,12 +125,9 @@ pub(super) fn run<'a>(
         return 2;
     }
 
-    let view = variables.view();
-    let view = temporary.map_or(view, |edits| view.with(edits));
-    let ps2 = view.value(b"PS2").unwrap_or(b"> ");
     let mut bytes = [0; MAX_LINE];
     let mut escaped = [0; MAX_LINE.div_ceil(8)];
-    let (len, terminated) = match line(options, interactive, ps2, &mut bytes, &mut escaped) {
+    let (len, terminated) = match line(options, shell.interactive, || shell.prompt(b"PS2", b"> ", temporary), &mut bytes, &mut escaped) {
         Ok(input) => input,
         Err(InputError::Descriptor(EINTR)) => return 128 + SIGINT as u8,
         Err(error) => {
@@ -145,14 +142,15 @@ pub(super) fn run<'a>(
     };
     let bytes = &bytes[..len];
     let mut fields = [(0, 0); MAX_ARGS];
-    let ifs = view.ifs();
+    let view = shell.variables.view();
+    let ifs = temporary.map_or(view, |edits| view.with(edits)).ifs();
     if ifs.is_empty() {
         fields[0] = (0, len);
     } else {
         read_fields::split(bytes, &escaped, ifs, &mut fields[..count]);
     }
     for (&name, &(start, end)) in names[..count].iter().zip(&fields) {
-        if let Err(error) = variables.assign(name, &bytes[start..end], false) {
+        if let Err(error) = shell.variables.assign(name, &bytes[start..end], false) {
             diagnostic(NAME, name, error.message());
             return 2;
         }
