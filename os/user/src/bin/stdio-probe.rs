@@ -50,6 +50,7 @@ fn run() -> i32 {
         pipe_streams();
         process_streams();
         system_commands();
+        abnormal_termination();
         formatted();
         wide_formatted();
         formatted_input();
@@ -62,6 +63,73 @@ fn run() -> i32 {
     }
     let message = b"stdio ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+unsafe fn abnormal_termination() {
+    use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
+    use dcpu32_user::{
+        ffi::{abort, atexit},
+        signal::{raise, sigaction, signal_bit, sigprocmask, SigAction, SIGABRT, SIGUSR1, SIG_BLOCK},
+    };
+
+    static HANDLER_PIPE: AtomicI32 = AtomicI32::new(-1);
+    unsafe extern "C" fn normal_exit_only() {
+        _Exit(99);
+    }
+    extern "C" fn record_abort(signal: i32) {
+        if write(HANDLER_PIPE.load(Relaxed), &[signal as u8]) != Ok(1) {
+            _Exit(98);
+        }
+    }
+    extern "C" fn exit_from_handler(_: i32) {
+        _Exit(27);
+    }
+    extern "C" fn abort_from_handler(_: i32) {
+        if raise(SIGABRT).is_err() {
+            _Exit(96);
+        }
+        abort();
+    }
+
+    let abort_mask = signal_bit(SIGABRT).unwrap();
+    let (reader, writer) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(reader).unwrap();
+        HANDLER_PIPE.store(writer, Relaxed);
+        assert_eq!(atexit(Some(normal_exit_only)), 0);
+        let stream = fopen(c"/tmp/abort-buffer".as_ptr(), c"wb".as_ptr());
+        assert!(!stream.is_null());
+        assert_eq!(setvbuf(stream, ptr::null_mut(), FULL, 64), 0);
+        assert_eq!(fputc(i32::from(b'x'), stream), i32::from(b'x'));
+        sigaction(SIGABRT, Some(SigAction::handler(record_abort, 0, 0))).unwrap();
+        sigaction(SIGUSR1, Some(SigAction::handler(abort_from_handler, abort_mask, 0))).unwrap();
+        raise(SIGUSR1).unwrap();
+        _Exit(97);
+    }
+    close(writer).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, SIGABRT)));
+    let mut signal = [0; 1];
+    assert_eq!(read(reader, &mut signal), Ok(1));
+    assert_eq!(signal, [SIGABRT as u8]);
+    assert_eq!(read(reader, &mut signal), Ok(0));
+    close(reader).unwrap();
+    assert_eq!(stat(b"/tmp/abort-buffer").unwrap().st_size, 0);
+    unlink(b"/tmp/abort-buffer").unwrap();
+
+    for (action, status) in [
+        (SigAction::DEFAULT, SIGABRT),
+        (SigAction::IGNORE, SIGABRT),
+        (SigAction::handler(exit_from_handler, 0, 0), 27 << 8),
+    ] {
+        let child = fork().unwrap();
+        if child == 0 {
+            sigprocmask(SIG_BLOCK, Some(abort_mask)).unwrap();
+            sigaction(SIGABRT, Some(action)).unwrap();
+            abort();
+        }
+        assert_eq!(waitpid(child, 0), Ok((child, status)));
+    }
 }
 
 unsafe fn unlocked_stream() {

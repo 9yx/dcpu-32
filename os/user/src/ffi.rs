@@ -71,7 +71,7 @@ pub use queue::{insque, remque};
 pub use semaphore::*;
 pub use socket_message::{recvmsg, sendmsg, MsgHdr};
 pub(crate) use exec::encode_c_arguments;
-pub use termination::{atexit, exit, _Exit};
+pub use termination::{abort, atexit, exit, _Exit};
 pub use termios_speeds::*;
 pub use stdio::*;
 pub use strings::*;

@@ -41,6 +41,23 @@ pub extern "C" fn exit(status: c_int) -> ! {
     _Exit(status)
 }
 
+#[no_mangle]
+pub extern "C" fn abort() -> ! {
+    use crate::signal::{raise, sigaction, signal_bit, sigprocmask, SigAction, SIGABRT, SIG_UNBLOCK};
+
+    let mask = signal_bit(SIGABRT).unwrap();
+    // Queue before unblocking so an already pending SIGABRT coalesces with
+    // this raise and a returning handler is called only once.
+    let _ = raise(SIGABRT);
+    let _ = sigprocmask(SIG_UNBLOCK, Some(mask));
+
+    // A handler may return, or SIGABRT may have been ignored.
+    let _ = sigaction(SIGABRT, Some(SigAction::DEFAULT));
+    let _ = raise(SIGABRT);
+    let _ = sigprocmask(SIG_UNBLOCK, Some(mask));
+    _Exit(127)
+}
+
 #[allow(non_snake_case)]
 #[no_mangle]
 pub extern "C" fn _Exit(status: c_int) -> ! {

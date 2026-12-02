@@ -62,6 +62,7 @@ void *aligned_alloc(size_t alignment, size_t size);
 int posix_memalign(void **out, size_t alignment, size_t size);
 void free(void *address);
 int atexit(void (*function)(void));
+void abort(void) __attribute__((__noreturn__));
 void exit(int status) __attribute__((__noreturn__));
 void _Exit(int status) __attribute__((__noreturn__));
 #ifdef __cplusplus
