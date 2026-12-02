@@ -117,6 +117,17 @@ fn page_boundary() {
         assert_eq!(strnlen(string, usize::MAX), 3);
         assert_eq!(strncpy(output.as_mut_ptr().cast(), string, 7), output.as_mut_ptr().cast());
         assert_eq!(&output, b"WXY\0\0\0\0");
+        let wide = edge.cast::<Wchar>();
+        wide.write(0x1042);
+        let sample = [0x1042, 0x1043, 0];
+        let mut copied = [0; 2];
+        assert_eq!(wcsnlen(wide, 1), 1);
+        assert_eq!(wcsnlen(past.cast(), 0), 0);
+        assert_eq!(wcsncmp(wide, sample.as_ptr(), 1), 0);
+        assert_eq!(wcpncpy(copied.as_mut_ptr(), wide, 1), copied.as_mut_ptr().add(1));
+        assert_eq!(copied, [0x1042, 0]);
+        assert!(wmemchr(wide, 0, 1).is_null());
+        assert_eq!(wcslcat(wide, sample.as_ptr(), 1), 3);
         munmap(map, page * 2).unwrap();
     }
 }
@@ -326,11 +337,69 @@ fn multibyte_conversions() {
     }
 }
 
+fn wide_string_operations() {
+    let source = [65, 0x1042, 65, 0];
+    let needle = [0x1042, 65, 0];
+    let mut buffer = [0x999; 8];
+    let dst = buffer.as_mut_ptr();
+    unsafe {
+        assert_eq!(wcpcpy(dst, source.as_ptr()), dst.add(3));
+        assert_eq!(wcslen(dst), 3);
+        assert_eq!(wcschr(dst, 0), dst.add(3));
+        assert_eq!(wcsrchr(dst, 65), dst.add(2));
+        assert_eq!(wcspbrk(dst, needle.as_ptr()), dst);
+        assert_eq!(wcscspn(dst, [0x1042, 0].as_ptr()), 1);
+        assert_eq!(wcsspn(dst, needle.as_ptr()), 3);
+        assert_eq!(wcsstr(dst, needle.as_ptr()), dst.add(1));
+        assert!(wcsstr(dst, [65, 65, 0].as_ptr()).is_null());
+        assert_eq!(wcscasecmp(dst, [97, 0x1042, 97, 0].as_ptr()), 0);
+        assert!(wcscoll(dst, needle.as_ptr()) < 0);
+        assert_eq!(wcsxfrm(ptr::null_mut(), dst, 0), 3);
+        let mut key = [-1; 4];
+        assert_eq!(wcsxfrm(key.as_mut_ptr(), dst, key.len()), 3);
+        assert_eq!(key, source);
+
+        let copy = wcsdup(dst);
+        assert!(!copy.is_null() && copy != dst);
+        assert_eq!(wcscmp(copy, dst), 0);
+        free(copy.cast());
+
+        assert_eq!(wcpncpy(dst, needle.as_ptr(), 4), dst.add(2));
+        assert_eq!(&buffer[..5], &[0x1042, 65, 0, 0, 0x999]);
+        assert_eq!(wcslcpy(dst, source.as_ptr(), 2), 3);
+        assert_eq!(wcslcat(dst, needle.as_ptr(), 3), 3);
+        assert_eq!(&buffer[..3], &[65, 0x1042, 0]);
+
+        assert_eq!(wmemmove(dst.add(1), dst, 3), dst.add(1));
+        assert_eq!(&buffer[..4], &[65, 65, 0x1042, 0]);
+        assert_eq!(wmemmove(dst, dst.add(1), 3), dst);
+        assert_eq!(&buffer[..4], &[65, 0x1042, 0, 0]);
+        assert_eq!(wmemset(dst.add(3), 0x1234, 2), dst.add(3));
+        assert_eq!(wmemchr(dst, 0x1234, 5), dst.add(3));
+        let other = [65, 0x1042, 0, 0x1235, 0];
+        assert!(wmemcmp(dst, other.as_ptr(), 5) < 0);
+        assert_eq!(wcscmp(dst, other.as_ptr()), 0);
+        assert_eq!(wcwidth(0), 0);
+        assert_eq!(wcswidth(dst, 1), 1);
+        assert_eq!(wcswidth(dst, 2), -1);
+
+        let delimiter = [0x1042, 0];
+        let mut saved = ptr::null_mut();
+        let mut tokens = [0x1042, 65, 0x1042, 0x1043, 66, 0];
+        let tokens = tokens.as_mut_ptr();
+        assert_eq!(wcstok(tokens, delimiter.as_ptr(), &mut saved), tokens.add(1));
+        assert_eq!(tokens.add(2).read(), 0);
+        assert_eq!(wcstok(ptr::null_mut(), [0x1043, 0].as_ptr(), &mut saved), tokens.add(4));
+        assert!(wcstok(ptr::null_mut(), delimiter.as_ptr(), &mut saved).is_null());
+    }
+}
+
 fn run() -> i32 {
     copies_and_searches();
     character_types_and_locale();
     wide_character_types();
     multibyte_conversions();
+    wide_string_operations();
     bytes_and_tokenization();
     page_boundary();
     errors();

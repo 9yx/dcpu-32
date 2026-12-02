@@ -29,6 +29,7 @@ mod termios_speeds;
 mod vm;
 mod walk;
 mod wctype;
+mod wide_strings;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
 pub use array::{bsearch, qsort, qsort_r};
 pub use calendar::{
@@ -61,6 +62,7 @@ pub use temporary::{mkdtemp, mkostemp, mkstemp};
 pub use vm::{mmap, mprotect, munmap, posix_madvise, shm_open, shm_unlink};
 pub use walk::nftw;
 pub use wctype::*;
+pub use wide_strings::*;
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::ptr;

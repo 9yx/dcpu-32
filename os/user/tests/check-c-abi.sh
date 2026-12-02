@@ -167,6 +167,13 @@ _Static_assert(_Generic(&mbsrtowcs, size_t (*)(wchar_t *, const char **, size_t,
                _Generic(&wcsrtombs, size_t (*)(char *, const wchar_t **, size_t, mbstate_t *): 1, default: 0) &&
                _Generic(&wcsnrtombs, size_t (*)(char *, const wchar_t **, size_t, size_t, mbstate_t *): 1, default: 0),
                "restartable string conversion ABI");
+_Static_assert(_Generic(&wcsnlen, size_t (*)(const wchar_t *, size_t): 1, default: 0) &&
+               _Generic(&wcslcat, size_t (*)(wchar_t *, const wchar_t *, size_t): 1, default: 0) &&
+               _Generic(&wcstok, wchar_t *(*)(wchar_t *, const wchar_t *, wchar_t **): 1, default: 0) &&
+               _Generic(&wcsxfrm_l, size_t (*)(wchar_t *, const wchar_t *, size_t, locale_t): 1, default: 0) &&
+               _Generic(&wmemmove, wchar_t *(*)(wchar_t *, const wchar_t *, size_t): 1, default: 0) &&
+               _Generic(&wcswidth, int (*)(const wchar_t *, size_t): 1, default: 0),
+               "wide strings and memory ABI");
 _Static_assert(_Generic(&mblen, int (*)(const char *, size_t): 1, default: 0) &&
                _Generic(&mbtowc, int (*)(wchar_t *, const char *, size_t): 1, default: 0) &&
                _Generic(&wctomb, int (*)(char *, wchar_t): 1, default: 0) &&
