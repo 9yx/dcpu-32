@@ -1,4 +1,4 @@
-use super::{CompileError, MatchOptions, Regex, Syntax};
+use super::{CaptureError, CaptureRegex, CompileError, MatchOptions, Regex, Syntax};
 
 const ERE: Syntax = Syntax::Extended { minimal: false };
 
@@ -154,4 +154,57 @@ fn span_offsets_use_input_bytes_with_newline_anchors_and_basic_references() {
     let mut matcher = regex.matcher().unwrap();
     assert_eq!(matcher.find_longest(b"#aaaaab#aaaab", MatchOptions::default()), Ok(Some(2..7)));
     assert_eq!(matcher.find_longest(b"a", MatchOptions::default()), Ok(None));
+}
+
+#[test]
+fn capture_replay_distinguishes_empty_unmatched_and_trailing_slots() {
+    let regex = CaptureRegex::compile(b"^((x)|(y))()$", ERE).unwrap();
+    assert_eq!(regex.capture_count(), 4);
+    let mut matcher = regex.matcher().unwrap();
+    let mut slots = [Some(99..100), None, None, None, None, Some(99..100)];
+    assert_eq!(matcher.find_unique_captures(b"x", MatchOptions::default(), &mut slots), Ok(true));
+    assert_eq!(slots, [Some(0..1), Some(0..1), Some(0..1), None, Some(1..1), None]);
+    let previous = slots.clone();
+    assert_eq!(matcher.find_unique_captures(b"z", MatchOptions::default(), &mut slots), Ok(false));
+    assert_eq!(slots, previous);
+}
+
+#[test]
+fn capture_replay_returns_last_iteration_and_clears_its_unmatched_children() {
+    let regex = CaptureRegex::compile(b"^(a(b)?){2}$", ERE).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    let mut slots = [None, None, None];
+    assert_eq!(matcher.find_unique_captures(b"aba", MatchOptions::default(), &mut slots), Ok(true));
+    assert_eq!(slots, [Some(0..3), Some(2..3), None]);
+    let regex = CaptureRegex::compile(br"^\(ab\)\1\(c\)$", Syntax::Basic).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    assert_eq!(matcher.find_unique_captures(b"ababc", MatchOptions::default(), &mut slots), Ok(true));
+    assert_eq!(slots, [Some(0..5), Some(0..2), Some(4..5)]);
+}
+
+#[test]
+fn capture_replay_tracks_groups_beyond_bre_backreference_numbers() {
+    let regex = CaptureRegex::compile(b"^(a)(b)(c)(d)(e)(f)(g)(h)(i)(j+)(k)$", ERE).unwrap();
+    assert_eq!(regex.capture_count(), 11);
+    let mut slots = core::array::from_fn::<_, 12, _>(|_| None);
+    assert_eq!(regex.matcher().unwrap().find_unique_captures(
+        b"abcdefghijjk", MatchOptions::default(), &mut slots,
+    ), Ok(true));
+    assert_eq!(slots[0], Some(0..12));
+    for (index, span) in slots[1..=9].iter().enumerate() {
+        assert_eq!(*span, Some(index..index + 1));
+    }
+    assert_eq!(slots[10..], [Some(9..11), Some(11..12)]);
+}
+
+#[test]
+fn capture_replay_reports_ambiguity_without_writing_tentative_offsets() {
+    let regex = CaptureRegex::compile(b"(a|aa)(a?)", ERE).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    let options = MatchOptions::default();
+    let mut slots = [Some(77..78), Some(77..78), None];
+    assert_eq!(matcher.find_unique_captures(b"aa", options, &mut slots), Err(CaptureError::Ambiguous));
+    assert_eq!(slots, [Some(77..78), Some(77..78), None]);
+    assert_eq!(matcher.find_unique_captures(b"aa", options, &mut slots[..1]), Ok(true));
+    assert_eq!(slots[0], Some(0..2));
 }

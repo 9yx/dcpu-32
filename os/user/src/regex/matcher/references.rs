@@ -1,5 +1,5 @@
 //! A BRE reference uses a capture history particular to each execution path.
-use super::{Buffer, Instruction, MatchOptions, Regex};
+use super::{Buffer, CaptureError, Instruction, MatchOptions, Regex};
 use core::ops::Range;
 use crate::ENOMEM;
 
@@ -23,11 +23,16 @@ struct State {
     pc: usize,
     position: usize,
     captures: [Capture; CAPTURES],
+    history: usize,
 }
 
 impl State {
+    fn new(position: usize) -> Self {
+        Self { pc: 0, position, captures: [Capture::UNMATCHED; CAPTURES], history: 0 }
+    }
+
     fn hash(self) -> usize {
-        let mut hash = self.pc.wrapping_mul(0x9e37_79b9) ^ self.position;
+        let mut hash = self.pc.wrapping_mul(0x9e37_79b9) ^ self.position ^ self.history.rotate_left(11);
         for capture in self.captures {
             hash = (hash ^ capture.start).rotate_left(5).wrapping_mul(0x85eb_ca6b);
             hash = (hash ^ capture.end).rotate_left(7).wrapping_mul(0xc2b2_ae35);
@@ -48,29 +53,53 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Action {
+    Open { index: u16, clear_to: u16, start: usize, needs_progress: bool },
+    Close { index: u16, end: usize },
+}
+
+#[derive(Clone, Copy)]
+struct Tag {
+    previous: usize,
+    action: Action,
+}
+
 pub(super) struct Workspace {
     pending: Buffer<State>,
     branches: Buffer<State>,
     slots: Buffer<usize>,
+    history: Buffer<Tag>,
+    reported: Buffer<Capture>,
 }
 
 impl Workspace {
     pub(super) const fn new() -> Self {
-        Self { pending: Buffer::new(), branches: Buffer::new(), slots: Buffer::new() }
+        Self {
+            pending: Buffer::new(), branches: Buffer::new(), slots: Buffer::new(),
+            history: Buffer::new(), reported: Buffer::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending.truncate(0);
+        self.branches.truncate(0);
+        self.slots.fill(0);
+        self.history.truncate(0);
     }
 
     pub(super) fn search(
         &mut self, regex: &Regex, input: &[u8], options: MatchOptions, whole: bool, longest: bool,
     ) -> Result<Option<Range<usize>>, u32> {
-        self.pending.truncate(0);
-        self.branches.truncate(0);
-        self.slots.fill(0);
+        self.reset();
+        let required_end = whole.then_some(input.len());
         for position in 0..=if whole { 0 } else { input.len() } {
             let mut best = None;
-            self.pending.extend(&[State { pc: 0, position, captures: [Capture::UNMATCHED; CAPTURES] }])?;
+            self.pending.extend(&[State::new(position)])?;
             while let Some(&state) = self.pending.last() {
                 self.pending.truncate(self.pending.len() - 1);
-                if let Some(end) = self.follow(state, regex, input, options, whole)? {
+                if let Some(state) = self.follow(state, regex, input, options, required_end, false)? {
+                    let end = state.position;
                     if !longest {
                         return Ok(Some(position..end));
                     }
@@ -84,14 +113,51 @@ impl Workspace {
         Ok(None)
     }
 
+    pub(super) fn capture(
+        &mut self, regex: &Regex, input: &[u8], options: MatchOptions, span: &Range<usize>,
+        output: &mut [Option<Range<usize>>],
+    ) -> Result<(), CaptureError> {
+        self.reset();
+        self.reported.truncate(0);
+        self.pending.extend(&[State::new(span.start)]).map_err(CaptureError::Resource)?;
+        while let Some(&state) = self.pending.last() {
+            self.pending.truncate(self.pending.len() - 1);
+            let Some(state) = self.follow(state, regex, input, options, Some(span.end), true)
+                .map_err(CaptureError::Resource)? else { continue; };
+            if self.reported.is_empty() {
+                for index in 0..output.len() {
+                    self.reported.extend(&[self.last_capture(state.history, index as u16)])
+                        .map_err(CaptureError::Resource)?;
+                }
+            } else if self.reported.iter().enumerate().any(|(index, &capture)| {
+                capture != self.last_capture(state.history, index as u16)
+            }) {
+                return Err(CaptureError::Ambiguous);
+            }
+        }
+        if self.reported.is_empty() {
+            return Err(CaptureError::Resource(crate::EIO));
+        }
+        for (out, capture) in output.iter_mut().zip(self.reported.iter()) {
+            *out = (*capture != Capture::UNMATCHED).then_some(capture.start..capture.end);
+        }
+        Ok(())
+    }
+
     fn follow(
-        &mut self, mut state: State, regex: &Regex, input: &[u8], options: MatchOptions, whole: bool,
-    ) -> Result<Option<usize>, u32> {
+        &mut self, mut state: State, regex: &Regex, input: &[u8], options: MatchOptions,
+        required_end: Option<usize>, record: bool,
+    ) -> Result<Option<State>, u32> {
         loop {
+            if required_end.is_some_and(|end| state.position > end) {
+                return Ok(None);
+            }
             let instruction = regex.code[state.pc];
             let byte = input.get(state.position).copied();
             match instruction {
-                Instruction::Accept => return Ok((!whole || byte.is_none()).then_some(state.position)),
+                Instruction::Accept => {
+                    return Ok(required_end.is_none_or(|end| state.position == end).then_some(state));
+                }
                 Instruction::Jump(target) => {
                     state.pc = target;
                     continue;
@@ -107,21 +173,10 @@ impl Workspace {
                 Instruction::Start if options.line_start(input, state.position) => {}
                 Instruction::End if options.line_end(byte) => {}
                 Instruction::CaptureStart { index, clear_to, optional } => {
-                    let index = usize::from(index);
-                    let repeated = state.captures[index] != Capture::UNMATCHED;
-                    state.captures[index + 1..usize::from(clear_to)].fill(Capture::UNMATCHED);
-                    state.captures[index] = Capture {
-                        start: state.position,
-                        end: if optional && repeated { REQUIRE_PROGRESS } else { UNSET },
-                    };
+                    self.open(&mut state, index, clear_to, optional, record)?;
                 }
                 Instruction::CaptureEnd { index, empty_exit } => {
-                    let capture = &mut state.captures[usize::from(index)];
-                    let empty = capture.start == state.position;
-                    if empty && capture.end == REQUIRE_PROGRESS {
-                        return Ok(None);
-                    }
-                    capture.end = state.position;
+                    let Some(empty) = self.close(&mut state, index, record)? else { return Ok(None); };
                     if empty && empty_exit != UNSET {
                         state.pc = empty_exit;
                         continue;
@@ -137,6 +192,82 @@ impl Workspace {
             }
             state.pc += 1;
         }
+    }
+
+    fn open(&mut self, state: &mut State, index: u16, clear_to: u16, optional: bool, record: bool) -> Result<(), u32> {
+        let slot = usize::from(index);
+        let needs_progress = if slot < CAPTURES {
+            let repeated = state.captures[slot] != Capture::UNMATCHED;
+            state.captures[slot + 1..usize::from(clear_to).min(CAPTURES)].fill(Capture::UNMATCHED);
+            let needs_progress = optional && repeated;
+            state.captures[slot] = Capture { start: state.position, end: if needs_progress { REQUIRE_PROGRESS } else { UNSET } };
+            needs_progress
+        } else {
+            record && optional && self.last_capture(state.history, index) != Capture::UNMATCHED
+        };
+        if record {
+            self.record(state, Action::Open { index, clear_to, start: state.position, needs_progress })?;
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, state: &mut State, index: u16, record: bool) -> Result<Option<bool>, u32> {
+        let (start, needs_progress) = if let Some(capture) = state.captures.get_mut(usize::from(index)) {
+            let needs_progress = capture.end == REQUIRE_PROGRESS;
+            capture.end = state.position;
+            (capture.start, needs_progress)
+        } else if record {
+            self.unfinished(state.history, index)
+        } else {
+            return Ok(Some(false));
+        };
+        let empty = start == state.position;
+        if empty && needs_progress {
+            return Ok(None);
+        }
+        if record {
+            self.record(state, Action::Close { index, end: state.position })?;
+        }
+        Ok(Some(empty))
+    }
+
+    fn record(&mut self, state: &mut State, action: Action) -> Result<(), u32> {
+        if self.history.len() == MAX_BRANCH_STATES {
+            return Err(ENOMEM);
+        }
+        self.history.extend(&[Tag { previous: state.history, action }])?;
+        state.history = self.history.len();
+        Ok(())
+    }
+
+    fn tags(&self, mut latest: usize) -> impl Iterator<Item = Action> + '_ {
+        core::iter::from_fn(move || {
+            let tag = self.history.get(latest.checked_sub(1)?)?;
+            latest = tag.previous;
+            Some(tag.action)
+        })
+    }
+
+    fn unfinished(&self, latest: usize, group: u16) -> (usize, bool) {
+        self.tags(latest).find_map(|action| match action {
+            Action::Open { index, start, needs_progress, .. } if index == group => Some((start, needs_progress)),
+            _ => None,
+        }).expect("a capture closes only along a path that entered it")
+    }
+
+    fn last_capture(&self, latest: usize, group: u16) -> Capture {
+        let mut end = None;
+        for action in self.tags(latest) {
+            match action {
+                Action::Close { index, end: offset } if index == group => end = Some(offset),
+                Action::Open { index, start, .. } if index == group => {
+                    return end.map_or(Capture::UNMATCHED, |end| Capture { start, end });
+                }
+                Action::Open { index, clear_to, .. } if index < group && group < clear_to => break,
+                _ => {}
+            }
+        }
+        Capture::UNMATCHED
     }
 
     fn visit_branch(&mut self, state: State) -> Result<bool, u32> {

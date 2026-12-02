@@ -16,20 +16,24 @@ struct Group {
 struct Compiler {
     regex: Regex,
     groups: Buffer<Group>,
-    track_captures: bool,
+    capture_limit: usize,
     last_group: usize,
 }
 
-pub(super) fn compile(pattern: &[u8], syntax: Syntax) -> Result<Regex, CompileError> {
+pub(super) fn compile(pattern: &[u8], syntax: Syntax, capture_all: bool) -> Result<Regex, CompileError> {
+    let has_reference_syntax = syntax == Syntax::Basic
+        && pattern.windows(2).any(|pair| matches!(pair, [b'\\', b'1'..=b'9']));
+    let capture_limit = if capture_all { u16::MAX as usize }
+        else if has_reference_syntax { CAPTURES }
+        else { 0 };
     let mut compiler = Compiler {
-        regex: Regex { code: Buffer::new(), brackets: Buffer::new(), references: false },
+        regex: Regex { code: Buffer::new(), brackets: Buffer::new(), references: false, groups: 0 },
         groups: Buffer::new(),
-        track_captures: syntax == Syntax::Basic
-            && pattern.windows(2).any(|pair| matches!(pair, [b'\\', b'1'..=b'9'])),
+        capture_limit,
         last_group: 0,
     };
     compiler.open_group(None)?;
-    parse(pattern, syntax, |token| compiler.token(token)).map_err(|error| match error {
+    compiler.regex.groups = parse(pattern, syntax, |token| compiler.token(token)).map_err(|error| match error {
         Error::Syntax(error) => CompileError::Syntax(error),
         Error::Output(error) => error,
     })?;
@@ -46,7 +50,7 @@ impl Compiler {
         self.regex.code.extend(&[instruction]).map_err(|_| CompileError::Space)
     }
 
-    fn open_group(&mut self, capture: Option<u8>) -> Result<(), CompileError> {
+    fn open_group(&mut self, capture: Option<u16>) -> Result<(), CompileError> {
         let start = self.regex.code.len();
         if let Some(index) = capture {
             self.emit(Instruction::CaptureStart { index, clear_to: index + 1, optional: false })?;
@@ -71,7 +75,7 @@ impl Compiler {
         if let Some(start) = group.capture {
             let Instruction::CaptureStart { index, .. } = self.regex.code[start] else { unreachable!() };
             self.regex.code[start] = Instruction::CaptureStart {
-                index, clear_to: self.last_group.min(CAPTURES) as u8, optional: false,
+                index, clear_to: self.last_group.min(self.capture_limit) as u16, optional: false,
             };
             self.emit(Instruction::CaptureEnd { index, empty_exit: NO_EXIT })?;
         }
@@ -107,7 +111,7 @@ impl Compiler {
             Token::Open { group } => {
                 self.last_group = group;
                 self.atom()?;
-                let capture = (self.track_captures && group <= CAPTURES).then(|| (group - 1) as u8);
+                let capture = (group <= self.capture_limit).then(|| (group - 1) as u16);
                 return self.open_group(capture);
             }
             Token::Close => return self.close_group(),

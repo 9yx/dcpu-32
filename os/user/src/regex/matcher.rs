@@ -1,7 +1,9 @@
 //! Existence matching with a Thompson NFA and a capture-aware BRE executor.
 
 mod compiler;
+mod captures;
 mod references;
+pub use captures::{CaptureError, CaptureMatcher, CaptureRegex};
 #[cfg(not(target_arch = "dcpu32"))]
 mod host_buffer;
 #[cfg(not(target_arch = "dcpu32"))]
@@ -35,8 +37,8 @@ enum Instruction {
     End,
     Jump(usize),
     Split(usize),
-    CaptureStart { index: u8, clear_to: u8, optional: bool },
-    CaptureEnd { index: u8, empty_exit: usize },
+    CaptureStart { index: u16, clear_to: u16, optional: bool },
+    CaptureEnd { index: u16, empty_exit: usize },
     Reference(u8),
     Accept,
 }
@@ -45,12 +47,18 @@ pub struct Regex {
     code: Buffer<Instruction>,
     brackets: Buffer<Bracket>,
     references: bool,
+    groups: usize,
 }
 
 impl Regex {
     /// Compile a BRE or ERE for byte-oriented searching.
     pub fn compile(pattern: &[u8], syntax: Syntax) -> Result<Self, CompileError> {
-        compiler::compile(pattern, syntax)
+        compiler::compile(pattern, syntax, false)
+    }
+
+    /// Number of parenthesized subexpressions in source order.
+    pub fn capture_count(&self) -> usize {
+        self.groups
     }
 
     /// Keep a matcher to reuse its scratch storage across input records.

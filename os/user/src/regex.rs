@@ -6,7 +6,7 @@ mod matcher;
 
 pub use bracket::Bracket;
 #[cfg(any(target_arch = "dcpu32", test))]
-pub use matcher::{CompileError, MatchOptions, Matcher, Regex};
+pub use matcher::{CaptureError, CaptureMatcher, CaptureRegex, CompileError, MatchOptions, Matcher, Regex};
 
 /// Largest count accepted inside a POSIX interval.
 pub const RE_DUP_MAX: u16 = 255;

@@ -93,7 +93,7 @@ fn regex_syntax() {
 }
 
 fn regex_matches() {
-    use dcpu32_user::regex::{MatchOptions, Regex, Syntax};
+    use dcpu32_user::regex::{CaptureRegex, MatchOptions, Regex, Syntax};
 
     let regex = Regex::compile(b"^([a-z]+[[:digit:]]{2}|end)$", Syntax::Extended { minimal: false }).unwrap();
     let mut matcher = regex.matcher().unwrap();
@@ -113,6 +113,13 @@ fn regex_matches() {
         regex.matcher().unwrap().find_longest(b"#aaaaab", MatchOptions::default()),
         Ok(Some(2..7)),
     );
+
+    let regex = CaptureRegex::compile(b"^(a(b)?){2}()$", Syntax::Extended { minimal: false }).unwrap();
+    let mut groups = [None, None, None, None];
+    assert_eq!(regex.matcher().unwrap().find_unique_captures(
+        b"aba", MatchOptions::default(), &mut groups,
+    ), Ok(true));
+    assert_eq!(groups, [Some(0..3), Some(2..3), None, Some(3..3)]);
 }
 
 fn option_arguments() {
