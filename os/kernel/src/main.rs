@@ -136,7 +136,7 @@ fn finish_memory_events(
     kernel: &mut Kernel, memory: &mut ForkMemory, mut selected: *mut Context,
 ) -> *mut Context {
     loop {
-        kernel.release_retired(|root| memory.release_process(root));
+        kernel.release_retired(|root| memory.release_address_space(root));
         let leases = memory.take_released_mappings();
         let dirty = memory.take_mapped_write_notice();
         kernel.notify_mapping_events(leases, dirty);

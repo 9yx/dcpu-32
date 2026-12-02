@@ -126,7 +126,7 @@ impl ForkMemory {
     }
 
     /// Release a root after the scheduler has ended its last use.
-    pub fn release_process(&mut self, root: u32) {
+    pub fn release_address_space(&mut self, root: u32) {
         unsafe { self.release_process_in(0, root) };
     }
 

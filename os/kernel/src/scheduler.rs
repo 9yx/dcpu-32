@@ -467,8 +467,10 @@ impl Kernel {
         }
     }
 
-    fn retire(&mut self, root: u32) {
-        if root != 0 {
+    fn retire_address_space(&mut self, root: u32) {
+        // A nonzero root remains owned even by a stopped or unpublished task.
+        // Check the contexts only on retirement, never on a context switch.
+        if root != 0 && !self.tasks[..self.slot_end].iter().any(|task| task.frame.root == root) {
             self.retired[self.retired_count] = root;
             self.retired_count += 1;
         }
@@ -477,11 +479,11 @@ impl Kernel {
     fn retire_task(&mut self, slot: usize) {
         self.arguments[slot] = ProcessArguments::EMPTY;
         let root = core::mem::take(&mut self.tasks[slot].frame.root);
-        self.retire(root);
+        self.retire_address_space(root);
     }
 
-    /// The trap adapter drains these after selection. A prepared image
-    /// can be retired in addition to one root per task.
+    /// The trap adapter drains unowned address spaces after selection.
+    /// A discarded prepared image can add one root to those retired by tasks.
     pub fn release_retired(&mut self, mut release: impl FnMut(u32)) {
         let count = core::mem::take(&mut self.retired_count);
         for &root in &self.retired[..count] {
@@ -520,7 +522,7 @@ impl Kernel {
                     self.retire_task(slot);
                     self.tasks[slot].release();
                 }
-                Some(Prepared::Exec(image)) => self.retire(image.root),
+                Some(Prepared::Exec(image)) => self.retire_address_space(image.root),
                 None => {}
             }
         }
@@ -873,7 +875,7 @@ impl Kernel {
                 self.tasks[slot].signals.exec();
             }
             Some(Prepared::Exec(image)) => {
-                self.retire(image.root);
+                self.retire_address_space(image.root);
                 self.tasks[slot].frame.complete(0, SERVER_PID, words);
             }
             _ => self.tasks[slot].frame.complete(0, self.tasks[server].pid, words),
@@ -1469,7 +1471,8 @@ mod tests {
         frame.pc += 4;
         kernel.trap(
             frame,
-            |_, slot| Ok((slot as u32 + 1) << 12),
+            // Mock newly allocated fork roots outside the boot and exec fixtures.
+            |_, slot| Ok(0x10_0000 + (slot as u32) * vm::PAGE_SIZE),
             |_| unreachable!(),
             |_| unreachable!(),
         );
@@ -3360,7 +3363,7 @@ mod tests {
         assert_eq!(k.tasks[2].state, State::Dead);
         let mut retired = std::vec::Vec::new();
         k.release_retired(|root| retired.push(root));
-        assert_eq!(retired, [0x3000]);
+        assert_eq!(retired, [0x10_2000]);
         let (slot, second) = prepare(&mut k, CLIENT);
         assert_ne!(first, second);
         run(&mut k, SERVER, 0, 0, [0; 4]);
@@ -3497,6 +3500,48 @@ mod tests {
         let mut frame = k.tasks[SERVER].frame;
         frame.complete(EXEC_CALLER, pid, [0x420000, 8192, 0x490000, 32]);
         k.trap(frame, |_, _| unreachable!(), load, |_| unreachable!());
+    }
+
+    #[test]
+    fn shared_address_space_retires_once_after_both_contexts_exit() {
+        let sibling = 2;
+        for (first, last) in [(CLIENT, sibling), (sibling, CLIENT)] {
+            let mut k = boot_four();
+            let root = k.tasks[CLIENT].frame.root;
+            k.tasks[sibling].frame.root = root;
+            k.tasks[last].stopped = true;
+
+            run(&mut k, first, 0, 0, [0; 4]);
+            k.release_retired(|_| panic!("stopped context still owns the root"));
+            assert_eq!(k.tasks[last].frame.root, root);
+
+            k.tasks[last].stopped = false;
+            run(&mut k, last, 0, 0, [0; 4]);
+            let mut retired = std::vec::Vec::new();
+            k.release_retired(|address| retired.push(address));
+            assert_eq!(retired, [root]);
+            k.release_retired(|_| panic!("root already retired"));
+        }
+    }
+
+    #[test]
+    fn exec_replaces_one_context_without_retiring_its_shared_root() {
+        let mut k = boot_four();
+        let sibling = 2;
+        let root = k.tasks[CLIENT].frame.root;
+        k.tasks[sibling].frame.root = root;
+        run(&mut k, CLIENT, 1, SERVER_PID, [66, 0, 0, 0]);
+        run(&mut k, SERVER, 2, 0, [0; 4]);
+        exec(&mut k, 1, |_| Ok(NEW_IMAGE));
+        run(&mut k, SERVER, 3, 1, [0; 4]);
+        k.release_retired(|_| panic!("other context still owns the replaced root"));
+        assert_eq!(k.tasks[CLIENT].frame.root, NEW_IMAGE.root);
+        assert_eq!(k.tasks[sibling].frame.root, root);
+
+        run(&mut k, sibling, 0, 0, [0; 4]);
+        let mut retired = std::vec::Vec::new();
+        k.release_retired(|address| retired.push(address));
+        assert_eq!(retired, [root]);
     }
 
     #[test]
