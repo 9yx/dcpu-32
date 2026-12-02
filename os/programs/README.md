@@ -12,7 +12,7 @@ cat sh | wc -c
 exit
 ```
 
-Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `cmp`, `realpath`, `readlink`, `cat`, `expr`, `paste`, `comm`, `join`, `tr`, `od`, `fold`, `expand`, `unexpand`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `tail`, `cut`, `sort`, `uniq`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `chown`, `chgrp`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `sleep`, `kill`, `env`, `xargs`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
+Первая команда `cat` выводит сохранённый путь `/bin`, а конвейер выводит размер ELF оболочки в байтах. `make -C os shell-image` собирает образы `target/os/shell-9p.bin` и `target/os/shell.bin` с общим диском `target/os/shell.ustar`. Штатная команда `shell` загружает первый образ, а `shell-direct` запускает второй. Диск содержит `sh`, `ls`, `find`, `df`, `du`, `cksum`, `cmp`, `realpath`, `readlink`, `cat`, `expr`, `paste`, `comm`, `join`, `tr`, `od`, `nl`, `fold`, `expand`, `unexpand`, `echo`, `pwd`, `true`, `false`, `tee`, `head`, `tail`, `cut`, `sort`, `uniq`, `basename`, `dirname`, `printf`, `test`, `[`, `wc`, `unlink`, `touch`, `chmod`, `chown`, `chgrp`, `mkdir`, `rmdir`, `ln`, `rm`, `cp`, `mv`, `printf`, `mkfifo`, `date`, `time`, `sleep`, `kill`, `env`, `xargs`, `nice`, `renice`, `id`, `ps`, `getconf`, `uname`, `tty` и `stty` в `/bin`.
 
 ## Место на томах
 
@@ -154,6 +154,8 @@ exit
 `expand -t '4,8,16' file` заменяет табуляции пробелами по заданным позициям. По умолчанию шаг равен восьми столбцам. `unexpand file` сжимает отступы, а `-a` и `-t` включают преобразование подходящих пробелов внутри строк. Обе команды работают с файлами и stdin в C-локали. [Код](src/tabs.rs) · [POSIX expand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/expand.html) · [POSIX unexpand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/unexpand.html)
 
 `fold -sw 40 file` переносит длинные строки после последнего подходящего пробела или табуляции. По умолчанию ширина составляет 80 столбцов, а `-b` считает байты. В C-локали табуляция идёт до ближайшей восьмиколоночной позиции, Backspace сдвигает позицию влево, возврат каретки сбрасывает её. [Точка входа](src/bin/fold.rs) · [Гостевая проверка](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/fold.html)
+
+`nl -b 'p^root:' /etc/passwd` нумерует строки, подходящие под BRE. Для заголовка, тела и подвала логической страницы правила задаются отдельно. Нумерация продолжается между секциями одной страницы и сбрасывается при переходе к следующей. `-p` сохраняет сквозную нумерацию. В строках без номера префикс отсутствует. [Точка входа](src/bin/nl.rs) · [POSIX nl](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html)
 
 `od -A x -t x1 -j 4 -N 16 file` выводит до 16 байтов с четвёртого смещения. Утилита объединяет входные файлы в один поток и поддерживает числовые, символьные и плавающие форматы ABI DCPU‑32. Последовательные одинаковые группы сокращаются до `*`, с `-v` выводятся все группы. [Точка входа](src/bin/od.rs) · [POSIX od](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/od.html)
 
