@@ -148,7 +148,8 @@ enum Receive {
 struct Task {
     frame: Context,
     state: State,
-    pid: u32,
+    pid: u32, // Generation-tagged task ID used for IPC and synchronization.
+    process_id: u32,
     parent: u32,
     membership: Membership,
     adopted: bool,
@@ -174,6 +175,7 @@ impl Task {
         frame: Context::EMPTY,
         state: State::Dead,
         pid: 0,
+        process_id: 0,
         parent: 0,
         membership: Membership::new(0),
         adopted: false,
@@ -366,6 +368,7 @@ impl Kernel {
             task.frame = Context::launch(root, pc, stack_top, 0);
             task.state = State::Ready;
             task.pid = slot as u32 + 1;
+            task.process_id = task.pid;
             task.membership = Membership::new(if slot == SERVER || backend_enabled(services, slot) {
                 slot as u32 + 1
             } else {
@@ -651,7 +654,8 @@ impl Kernel {
         frame.complete(0, SERVER_PID, [0; 4]);
         self.tasks[slot] = Task {
             pid,
-            parent: self.tasks[parent].pid,
+            process_id: pid,
+            parent: self.tasks[parent].process_id,
             frame,
             state: State::ForkPending,
             membership: self.tasks[parent].membership,
@@ -1371,6 +1375,10 @@ impl Kernel {
                 let task = &mut self.tasks[caller];
                 task.frame.complete(0, 0, [task.pid, 0, 0, 0]);
             }
+            (process_abi::CURRENT_PROCESS_ID, caller) => {
+                let task = &mut self.tasks[caller];
+                task.frame.complete(0, 0, [task.process_id, 0, 0, 0]);
+            }
             (dcpu32_os_abi::sync::WAIT_WORD_RELEASE, caller) if !self.is_service(caller) => {
                 self.wait_word_releasing(caller, frame.regs[A], &mut transfer);
             }
@@ -1490,6 +1498,30 @@ mod tests {
 
     fn boot_four() -> Kernel {
         boot_four_with_archive(false)
+    }
+
+    #[test]
+    fn process_identity_is_shared_and_task_identity_remains_distinct() {
+        let mut kernel = boot();
+        let parent = kernel.tasks[CLIENT].pid;
+        let (sibling, sibling_id) = fork(&mut kernel, CLIENT);
+        run(&mut kernel, sibling, process_abi::CURRENT_PROCESS_ID, 0, [0; 4]);
+        assert_eq!(kernel.tasks[sibling].frame.payload(), [sibling_id, 0, 0, 0]);
+
+        // Model a second scheduled context within the same process.
+        kernel.tasks[sibling].process_id = parent;
+        kernel.tasks[sibling].frame.root = kernel.tasks[CLIENT].frame.root;
+        for (slot, tid) in [(CLIENT, parent), (sibling, sibling_id)] {
+            run(&mut kernel, slot, process_abi::CURRENT_PROCESS_ID, u32::MAX, [u32::MAX; 4]);
+            assert_eq!(kernel.tasks[slot].frame.regs[EX], 0);
+            assert_eq!(kernel.tasks[slot].frame.payload(), [parent, 0, 0, 0]);
+            run(&mut kernel, slot, dcpu32_os_abi::sync::CURRENT_TASK_ID, 0, [0; 4]);
+            assert_eq!(kernel.tasks[slot].frame.regs[EX], 0);
+            assert_eq!(kernel.tasks[slot].frame.payload(), [tid, 0, 0, 0]);
+        }
+        let (child, child_id) = fork(&mut kernel, sibling);
+        assert_eq!(kernel.tasks[child].parent, parent);
+        assert_eq!(kernel.tasks[child].process_id, child_id);
     }
 
     #[test]

@@ -361,7 +361,12 @@ pub fn fork() -> Result<i32, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn getpid() -> Result<u32, u32> {
-    call([GETPID, 0, 0, 0])
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::CURRENT_PROCESS_ID, 0, [0; 4]);
+    match (reply.status, reply.words[0]) {
+        (0, pid) => Ok(pid),
+        (_, 0) => call([GETPID, 0, 0, 0]), // Older kernels return no errno for an unknown trap.
+        (_, error) => Err(error),
+    }
 }
 
 #[cfg(target_arch = "dcpu32")]

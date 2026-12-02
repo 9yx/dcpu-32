@@ -4,6 +4,8 @@ use crate::{BOOT_SERVICES, IO_BUFFER_MAX, MAX_TASKS};
 pub const SNAPSHOT: u32 = 68;
 pub const REPLY_CREDENTIALS: u32 = 69;
 pub const READ_ARGUMENTS: u32 = 70;
+/// Return the current task's process ID in B.
+pub const CURRENT_PROCESS_ID: u32 = 94;
 pub const ARGUMENT_BYTES: usize = 256;
 pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;
