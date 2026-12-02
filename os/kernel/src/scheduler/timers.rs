@@ -173,7 +173,7 @@ impl Kernel {
         match op {
             TIMER_DELETE => {
                 self.timers.remove(index);
-                self.tasks[owner].signals.discard_timer(timer.id);
+                self.discard_timer_signal(owner, timer.id);
                 return Ok([0; 4]);
             }
             TIMER_GETOVERRUN => return Ok([timer.last_overruns, 0, 0, 0]),
@@ -211,12 +211,19 @@ impl Kernel {
         Ok(previous)
     }
 
+    fn discard_timer_signal(&mut self, owner: usize, id: u32) {
+        let process = self.tasks[owner].process_id;
+        for task in &mut self.tasks[..self.slot_end] {
+            if task.process_id == process { task.signals.discard_timer(id); }
+        }
+    }
+
     pub(super) fn delete_task_timers(&mut self, owner: usize) {
         while self.timers.owned[owner] != 0 {
             let index = self.timers.owned[owner].trailing_zeros() as usize;
             let id = self.timers.entries[index].id;
             self.timers.remove(index);
-            self.tasks[owner].signals.discard_timer(id);
+            self.discard_timer_signal(owner, id);
         }
     }
 
@@ -249,7 +256,7 @@ impl Kernel {
                 continue;
             }
             let (owner, id, signal, value) = (timer.owner, timer.id, timer.signal, timer.value);
-            if self.tasks[owner].signals.has_timer(id) {
+            if self.tasks[..self.slot_end].iter().any(|task| task.process_id == self.tasks[owner].process_id && task.thread_alive() && task.signals.has_timer(id)) {
                 timer.pending_overruns = timer.pending_overruns.saturating_add(count);
             } else {
                 timer.pending_overruns = count - 1;
@@ -265,7 +272,7 @@ impl Kernel {
 
     pub(super) fn record_timer_delivery(&mut self, owner: usize, origin: SignalOrigin) {
         if origin.code == SI_TIMER {
-            if let Ok(index) = self.timers.index(owner, origin.pid) {
+            if let Ok(index) = self.timers.index(self.tasks[owner].leader_slot(), origin.pid) {
                 let timer = &mut self.timers.entries[index];
                 timer.last_overruns = timer.pending_overruns.min(i32::MAX as u64) as u32;
             }

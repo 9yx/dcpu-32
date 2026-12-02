@@ -191,17 +191,34 @@ fn check_last_thread_exit() {
         assert_eq!(write(fd, b"E"), Ok(1));
     }
 
+    extern "C" fn join_initial(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        let initial = argument as u32;
+        let mut result = ptr::null_mut();
+        assert_eq!(unsafe { ffi::pthread_join(initial, &mut result) }, 0);
+        assert_eq!(result as u32, 123);
+        assert_eq!(ffi::getpid(), initial as i32);
+        assert_eq!(ffi::pthread_kill(initial, 0), dcpu32_user::ESRCH as i32);
+        let fd = OUTPUT.load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(write(fd, b"J"), Ok(1));
+        ptr::null_mut()
+    }
+
     let (reader, writer) = dcpu32_user::pipe().unwrap();
     let child = fork().unwrap();
     if child == 0 {
         close(reader).unwrap();
         OUTPUT.store(writer, core::sync::atomic::Ordering::Relaxed);
         assert_eq!(unsafe { ffi::atexit(Some(on_exit)) }, 0);
-        dcpu32_user::pthread::exit_worker(123).unwrap();
+        let initial = ffi::pthread_self();
+        let mut worker = 0;
+        assert_eq!(unsafe { ffi::pthread_create(&mut worker, ptr::null(), join_initial, initial as _) }, 0);
+        ffi::pthread_exit(123 as _);
     }
     close(writer).unwrap();
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
     let mut marker = [0; 1];
+    assert_eq!(dcpu32_user::read(reader, &mut marker), Ok(1));
+    assert_eq!(marker, *b"J");
     assert_eq!(dcpu32_user::read(reader, &mut marker), Ok(1));
     assert_eq!(marker, *b"E");
     assert_eq!(dcpu32_user::read(reader, &mut marker), Ok(0));

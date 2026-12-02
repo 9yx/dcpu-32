@@ -59,7 +59,7 @@ struct StartRoutine {
 extern "C" fn run_start_routine(address: u32) -> ! {
     let routine = unsafe { (address as *const StartRoutine).read() };
     let result = unsafe { (routine.function)(routine.argument) };
-    match exit_worker(result as u32).expect("POSIX service rejected worker exit") {}
+    crate::ffi::pthread_exit(result)
 }
 
 /// Run a pthread-style start routine and publish its return value for join.

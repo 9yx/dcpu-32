@@ -790,6 +790,32 @@ impl Kernel {
         self.queue_signal_from(slot, number, SignalOrigin::KERNEL)
     }
 
+    pub(super) fn live_recipient(&self, slot: usize) -> usize {
+        let task = &self.tasks[slot];
+        if task.pid == task.process_id && matches!(task.state, State::ThreadExited(_)) {
+            if let Some(sibling) = self.tasks[..self.slot_end].iter()
+                .position(|other| other.process_id == task.process_id && other.thread_alive()) {
+                return sibling;
+            }
+        }
+        slot
+    }
+
+    // sigqueue, message queues and POSIX timers target the process. Preserve
+    // their pending notifications when the receiving thread exits.
+    pub(super) fn move_process_queue(&mut self, from: usize, to: usize) {
+        let queue = &mut self.tasks[from].signals.queued;
+        let len = queue.len;
+        if len == 0 { return; }
+        let entries = queue.entries;
+        queue.len = 0;
+        queue.mask = 0;
+        for event in &entries[..len] {
+            self.tasks[to].signals.queued.push(event.bit, event.origin);
+        }
+        self.interrupt_for_signal(to);
+    }
+
     fn signal_thread(&mut self, id: u32, number: i32) -> Result<(), u32> {
         if number != 0 && signal_bit(number).is_none() {
             return Err(EINVAL);
@@ -797,7 +823,7 @@ impl Kernel {
         let source = &self.tasks[self.current];
         let slot = super::task_slot(id).filter(|&slot| {
             let target = &self.tasks[slot];
-            target.pid == id && target.process_id == source.process_id && target.alive()
+            target.pid == id && target.process_id == source.process_id && target.thread_alive()
         }).ok_or(ESRCH)?;
         if number == 0 { return Ok(()); }
         self.queue_signal_from(slot, number, SignalOrigin::sender(source))
@@ -817,7 +843,7 @@ impl Kernel {
         if number != SIGSTOP && target.signals.accepts(number, bit) {
             let outstanding: usize = self.tasks.iter().filter(|task| task.alive())
                 .map(|task| task.signals.queued.from_sender(source.process_id)).sum();
-            if target.signals.queued.userspace_slots() >= SIGQUEUE_MAX || outstanding >= SIGQUEUE_MAX {
+            if self.process_queue_slots(pid) >= SIGQUEUE_MAX || outstanding >= SIGQUEUE_MAX {
                 return Err(EAGAIN);
             }
         }
@@ -825,17 +851,22 @@ impl Kernel {
         self.queue_signal_from(slot, number, origin)
     }
 
+    fn process_queue_slots(&self, pid: u32) -> usize {
+        self.tasks[..self.slot_end].iter().filter(|t| t.process_id == pid)
+            .map(|t| t.signals.queued.userspace_slots()).sum()
+    }
+
     pub(super) fn service_signal(&mut self, pid: u32, [operation, value, source, uid]: [u32; 4]) {
         let result = (|| {
             let slot = self.process_slot(pid).filter(|&slot| self.tasks[slot].alive()).ok_or(ESRCH)?;
-            let queue = &mut self.tasks[slot].signals.queued;
             if operation == 0 {
-                if queue.userspace_slots() >= SIGQUEUE_MAX {
+                if self.process_queue_slots(pid) >= SIGQUEUE_MAX {
                     return Err(EAGAIN);
                 }
-                queue.reserved += 1;
+                self.tasks[slot].signals.queued.reserved += 1;
                 return Ok(());
             }
+            let queue = &mut self.tasks[slot].signals.queued;
             if queue.reserved == 0 || (operation != u32::MAX && signal_bit(operation as i32).is_none()) {
                 return Err(EINVAL);
             }
@@ -854,6 +885,7 @@ impl Kernel {
     }
 
     pub(super) fn queue_signal_from(&mut self, slot: usize, number: i32, origin: SignalOrigin) -> Result<(), u32> {
+        let slot = self.live_recipient(slot);
         let bit = signal_bit(number).ok_or(EINVAL)?;
         if matches!(number, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU | SIGCONT) {
             let discard = if number == SIGCONT { JOB_STOP_BITS } else { CONT_BIT };

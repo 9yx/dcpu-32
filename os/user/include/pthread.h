@@ -30,6 +30,7 @@ int pthread_attr_setdetachstate(pthread_attr_t *attr, int state);
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg);
 pthread_t pthread_self(void);
 int pthread_equal(pthread_t left, pthread_t right);
+void pthread_exit(void *value) __attribute__((__noreturn__));
 int pthread_join(pthread_t thread, void **result);
 int pthread_detach(pthread_t thread);
 int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void));

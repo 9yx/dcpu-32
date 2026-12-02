@@ -236,6 +236,10 @@ impl Task {
     }
 
     fn alive(&self) -> bool {
+        self.thread_alive() || (self.pid == self.process_id && matches!(self.state, State::ThreadExited(_)))
+    }
+
+    fn thread_alive(&self) -> bool {
         !matches!(
             self.state,
             State::Dead | State::Zombie(_) | State::ThreadExited(_) | State::ForkPending
@@ -569,12 +573,11 @@ impl Kernel {
         let Some(slot) = self.transaction_owner() else { return; };
         let id = self.tasks[slot].pid;
         let process = self.tasks[slot].process_id;
-        let has_sibling = self.tasks[..self.slot_end].iter()
-            .any(|task| task.process_id == process && task.pid != id && task.alive());
-        if !has_sibling {
+        let sibling = self.tasks[..self.slot_end].iter()
+            .position(|task| task.process_id == process && task.pid != id && task.thread_alive());
+        let Some(sibling) = sibling else {
             return self.reply(id, [0, process_abi::EXIT_LAST_THREAD, 0, 0], None);
-        }
-        if id == process { return self.tasks[SERVER].error(EPERM); }
+        };
         if let Some((address, length)) = self.tasks[slot].stack_mapping {
             let request = VmRequest {
                 root: self.tasks[slot].frame.root, operation: vm::UNMAP, address, length,
@@ -587,10 +590,18 @@ impl Kernel {
         for target in &mut self.tasks[..self.slot_end] {
             if target.join == JoinStatus::Claimed(id) { target.join = JoinStatus::Joinable; }
         }
-        self.drop_task_execution(slot);
+        if id == process {
+            // The PID still owns the address space, arguments, clocks and timers.
+            self.clear_delay(slot);
+            self.deferred_interrupts &= !(1 << slot);
+            self.close_calls(slot, id);
+        } else {
+            self.drop_task_execution(slot);
+        }
         self.tasks[slot].state = State::ThreadExited(value);
+        self.move_process_queue(slot, sibling);
         match self.tasks[slot].join {
-            JoinStatus::Detached => self.tasks[slot].release(),
+            JoinStatus::Detached => self.release_thread_result(slot),
             JoinStatus::Claimed(owner) => {
                 if let Some(waiter) = task_slot(owner).filter(|&w| {
                     self.tasks[w].pid == owner && self.tasks[w].state == State::WaitingJoin(id)
@@ -603,29 +614,37 @@ impl Kernel {
         self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
     }
 
+    fn release_thread_result(&mut self, slot: usize) {
+        if self.tasks[slot].pid == self.tasks[slot].process_id {
+            self.tasks[slot].join = JoinStatus::Detached;
+        } else {
+            self.tasks[slot].release();
+        }
+    }
+
     fn collect_thread(&mut self, caller: usize, target: usize, value: u32) {
-        self.tasks[target].release();
+        self.release_thread_result(target);
         self.tasks[caller].frame.complete(0, 0, [value, 0, 0, 0]);
         self.tasks[caller].state = State::Ready;
     }
 
-    fn worker_slot(&self, caller: usize, id: u32) -> Result<usize, u32> {
+    fn join_target(&self, caller: usize, id: u32) -> Result<usize, u32> {
         let process = self.tasks[caller].process_id;
-        let slot = task_slot(id).filter(|&slot| {
+        task_slot(id).filter(|&slot| {
             let task = &self.tasks[slot];
-            task.pid == id && task.process_id == process && task.state != State::Dead
-        }).ok_or(ESRCH)?;
-        if id == process { Err(EINVAL) } else { Ok(slot) }
+            task.pid == id && task.process_id == process
+                && (task.thread_alive() || matches!(task.state, State::ThreadExited(_)))
+        }).ok_or(ESRCH)
     }
 
     fn detach_thread(&mut self, caller: usize, id: u32) {
-        let slot = match self.worker_slot(caller, id) {
+        let slot = match self.join_target(caller, id) {
             Ok(slot) => slot,
             Err(error) => return self.tasks[caller].error(error),
         };
         if self.tasks[slot].join != JoinStatus::Joinable { return self.tasks[caller].error(EINVAL); }
         if matches!(self.tasks[slot].state, State::ThreadExited(_)) {
-            self.tasks[slot].release();
+            self.release_thread_result(slot);
         } else {
             self.tasks[slot].join = JoinStatus::Detached;
         }
@@ -635,7 +654,7 @@ impl Kernel {
     fn join_thread(&mut self, caller: usize, id: u32) {
         let owner = self.tasks[caller].pid;
         if id == owner { return self.tasks[caller].error(EDEADLK); }
-        let slot = match self.worker_slot(caller, id) {
+        let slot = match self.join_target(caller, id) {
             Ok(slot) => slot,
             Err(error) => return self.tasks[caller].error(error),
         };
@@ -3978,6 +3997,39 @@ mod tests {
         registers[TP] = NEW_IMAGE.sp - 16;
         registers[SP] = NEW_IMAGE.sp - 32;
         assert_eq!(process.frame.regs, registers);
+    }
+
+    #[test]
+    fn collecting_or_detaching_the_initial_thread_preserves_the_process() {
+        use process_abi::{DETACH_THREAD, EXIT_CALLER_THREAD, JOIN_THREAD};
+        for detached in [false, true] {
+            let mut k = boot();
+            let (leader, pid) = fork(&mut k, CLIENT);
+            let (worker, _) = fork(&mut k, leader);
+            let root = k.tasks[leader].frame.root;
+            k.tasks[worker].process_id = pid;
+            k.tasks[worker].frame.root = root;
+            if detached {
+                run(&mut k, worker, DETACH_THREAD, pid, [0; 4]);
+                assert_eq!(k.tasks[worker].frame.regs[EX], 0);
+            } else {
+                run(&mut k, worker, JOIN_THREAD, pid, [0; 4]);
+                assert_eq!(k.tasks[worker].state, State::WaitingJoin(pid));
+            }
+            run(&mut k, leader, 1, SERVER_PID, [98; 4]);
+            run(&mut k, SERVER, 2, 0, [0; 4]);
+            run(&mut k, SERVER, EXIT_CALLER_THREAD, pid, [73, 0, 0, 0]);
+            assert_eq!(k.tasks[worker].state, State::Ready);
+            if !detached { assert_eq!(k.tasks[worker].frame.payload()[0], 73); }
+            assert_eq!(k.process_slot(pid), Some(leader));
+            assert_eq!(k.tasks[leader].frame.root, root);
+            assert!(!k.tasks[leader].runnable());
+            assert_eq!(k.live_recipient(leader), worker);
+            k.queue_signal(leader, dcpu32_os_abi::signal::SIGSTOP).unwrap();
+            assert!(k.tasks[worker].stopped);
+            k.queue_signal(leader, dcpu32_os_abi::signal::SIGCONT).unwrap();
+            assert!(!k.tasks[worker].stopped);
+        }
     }
 
     #[test]

@@ -407,6 +407,11 @@ pub unsafe extern "C" fn pthread_create(
     }
 }
 
+#[no_mangle]
+pub extern "C" fn pthread_exit(value: *mut c_void) -> ! {
+    match crate::pthread::exit_worker(value as u32).expect("POSIX service rejected thread exit") {}
+}
+
 /// # Safety
 /// A non-null result must point to a writable pointer on successful return.
 #[no_mangle]

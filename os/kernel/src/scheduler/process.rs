@@ -612,15 +612,7 @@ impl Kernel {
         else {
             return;
         };
-        let origin = change.origin(&self.tasks[slot]);
-        self.tasks[parent].signals.child_notification(true, origin);
-        if let State::WaitingChild(want, options) = self.tasks[parent].state {
-            if change.matches(options) && want.matches(&self.tasks[slot]) {
-                self.report_wait(parent, slot, change, options);
-                return;
-            }
-        }
-        self.interrupt_for_signal(parent);
+        self.notify_child_waiters(parent, slot, change);
     }
 
     pub(super) fn record_child_exit(&mut self, child: usize, status: ChildStatus) {
@@ -637,19 +629,32 @@ impl Kernel {
         }
         self.tasks[child].state = State::Zombie(status);
         self.tasks[child].job_change = None;
+        self.notify_child_waiters(parent, child, status);
+    }
+
+    fn notify_child_waiters(&mut self, parent: usize, child: usize, status: ChildStatus) {
+        let pid = self.tasks[parent].process_id;
+        let recipient = self.live_recipient(parent);
         let origin = status.origin(&self.tasks[child]);
-        self.tasks[parent].signals.child_notification(false, origin);
-        if let State::WaitingChild(want, options) = self.tasks[parent].state {
-            if status.matches(options) && want.matches(&self.tasks[child]) {
-                self.report_wait(parent, child, status, options);
-                return;
+        let job_change = !matches!(self.tasks[child].state, State::Zombie(_));
+        self.tasks[recipient].signals.child_notification(job_change, origin);
+        // Observers using WNOWAIT can all inspect an event before one waiter consumes it.
+        for observe in [true, false] {
+            for waiter in 0..self.slot_end {
+                let task = &self.tasks[waiter];
+                let State::WaitingChild(want, options) = task.state else { continue; };
+                if task.process_id == pid && (options & WNOWAIT != 0) == observe
+                    && status.matches(options) && want.matches(&self.tasks[child]) {
+                    self.report_wait(waiter, child, status, options);
+                    if !observe { break; }
+                }
             }
         }
-        self.interrupt_for_signal(parent);
+        self.interrupt_for_signal(recipient);
     }
 
     fn finish_wait(&mut self, parent: usize, payload: [u32; 4]) {
-        let parent_pid = self.tasks[parent].pid;
+        let parent_pid = self.tasks[parent].process_id;
         if self.tasks[parent].signals.blocked_child_signal()
             && !self.tasks.iter().any(|child| {
                 child.parent == parent_pid
@@ -679,6 +684,7 @@ impl Kernel {
             }
         }
         self.finish_wait(parent, payload);
+        if options & WNOWAIT == 0 { self.check_waiting_parent(self.tasks[parent].process_id); }
     }
 
     pub(super) fn waitpid(&mut self, pid: i32, options: u32) {
@@ -709,7 +715,7 @@ impl Kernel {
         let task = &self.tasks[parent];
         let mut children = false;
         for (slot, child) in self.tasks.iter().enumerate() {
-            if child.parent != task.pid || !listed(child) || !want.matches(child) {
+            if child.parent != task.process_id || !listed(child) || !want.matches(child) {
                 continue;
             }
             let status = if let State::Zombie(status) = child.state { Some(status) } else { child.job_change };
@@ -729,10 +735,14 @@ impl Kernel {
     }
 
     fn check_waiting_parent(&mut self, pid: u32) {
-        let Some(slot) = self.process_slot(pid) else { return; };
-        let State::WaitingChild(want, _) = self.tasks[slot].state else { return; };
-        if !self.tasks.iter().any(|child| child.parent == pid && listed(child) && want.matches(child)) {
-            self.tasks[slot].error(ECHILD);
+        for slot in 0..self.slot_end {
+            let task = &self.tasks[slot];
+            let State::WaitingChild(want, _) = task.state else { continue; };
+            if task.process_id == pid && !self.tasks.iter().any(|child|
+                child.parent == pid && listed(child) && want.matches(child)
+            ) {
+                self.tasks[slot].error(ECHILD);
+            }
         }
     }
 }
