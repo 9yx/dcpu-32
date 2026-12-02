@@ -185,6 +185,12 @@ fn check_worker_names(dir: i32) {
     let mut target = [0; 3];
     assert_eq!(readlinkat(subdir, b"sym", &mut target), Ok(3));
     assert_eq!(&target, b"new");
+    let mut resolved = [0; 64];
+    assert_eq!(dcpu32_user::realpath(b"worker-names/sym", &mut resolved).unwrap(), b"/tmp/worker-names/new");
+    assert_eq!(dcpu32_user::realpath(b"worker-names/missing", &mut resolved), Err(dcpu32_user::ENOENT));
+    assert_eq!(dcpu32_user::realpath_allow_missing(b"worker-names/missing", &mut resolved).unwrap(),
+               b"/tmp/worker-names/missing");
+    assert_eq!(dcpu32_user::realpath_allow_missing(b"worker-names/missing/child", &mut resolved), Err(dcpu32_user::ENOENT));
     dcpu32_user::unlink(b"/tmp/worker-names/sym").unwrap();
     unlinkat(subdir, b"new", 0).unwrap();
     dcpu32_user::remove(b"/tmp/worker-names/alias").unwrap();
@@ -362,12 +368,16 @@ fn check_worker() {
     dcpu32_user::setresgid(10, 20, 30).unwrap();
     dcpu32_user::setresuid(11, 0, 31).unwrap();
     let saved_mask = dcpu32_user::umask(0o027).unwrap();
+    let saved_directory = dcpu32_user::open(b".", dcpu32_user::O_DIRECTORY).unwrap();
+    dcpu32_user::chdir(b"/tmp").unwrap();
     let argument = core::ptr::addr_of_mut!(fd).cast();
     assert_eq!(unsafe { dcpu32_user::pthread::create_on_stack(stack, 16, file_worker, argument, false) }, Err(EINVAL));
     let thread = unsafe { dcpu32_user::pthread::create_on_stack(stack, 16384, file_worker, argument, false) }.unwrap();
     let mut result = ptr::null_mut();
     assert_eq!(unsafe { ffi::pthread_join(thread, &mut result) }, 0);
     assert_eq!(result, argument);
+    dcpu32_user::fchdir(saved_directory).unwrap();
+    close(saved_directory).unwrap();
     let grown = dcpu32_user::stat(path).unwrap();
     assert_eq!((grown.st_ino, grown.st_size), (original_inode, 25));
     let mut extension = [0xff; 7];
@@ -388,6 +398,7 @@ fn check_worker() {
         close(reader).unwrap();
         assert_eq!(dcpu32_user::fstat(fd).unwrap().st_size, 25);
         let hidden = b"/tmp/worker-protected/child";
+        assert_eq!(dcpu32_user::realpath_allow_missing(hidden, &mut [0; 64]), Err(dcpu32_user::EACCES));
         assert_eq!(dcpu32_user::mkdir(hidden, 0o700), Err(dcpu32_user::EACCES));
         assert_eq!(dcpu32_user::statvfs(hidden), Err(dcpu32_user::EACCES));
         assert_eq!(dcpu32_user::config::pathconf(hidden, dcpu32_user::config::PC_NAME_MAX), Err(dcpu32_user::EACCES));
