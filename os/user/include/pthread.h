@@ -1,7 +1,7 @@
 #ifndef _DCPU32_PTHREAD_H
 #define _DCPU32_PTHREAD_H
 
-#include <time.h>
+#include <sched.h>
 
 typedef struct { unsigned int __owner, __depth, __kind; } pthread_mutex_t;
 typedef struct { unsigned int __kind, __shared; } pthread_mutexattr_t;
@@ -14,6 +14,10 @@ typedef struct { clockid_t __clock; unsigned int __shared; } pthread_condattr_t;
 
 #define PTHREAD_CREATE_JOINABLE 0
 #define PTHREAD_CREATE_DETACHED 1
+#define PTHREAD_INHERIT_SCHED 0
+#define PTHREAD_EXPLICIT_SCHED 1
+#define PTHREAD_SCOPE_SYSTEM 0
+#define PTHREAD_SCOPE_PROCESS 1
 #define PTHREAD_MUTEX_NORMAL 0
 #define PTHREAD_MUTEX_DEFAULT PTHREAD_MUTEX_NORMAL
 #define PTHREAD_MUTEX_ERRORCHECK 1
@@ -69,6 +73,14 @@ int pthread_attr_getstack(const pthread_attr_t *attr, void **stack, size_t *size
 int pthread_attr_setstack(pthread_attr_t *attr, void *stack, size_t size);
 int pthread_attr_getguardsize(const pthread_attr_t *attr, size_t *size);
 int pthread_attr_setguardsize(pthread_attr_t *attr, size_t size);
+int pthread_attr_getinheritsched(const pthread_attr_t *attr, int *inherit);
+int pthread_attr_setinheritsched(pthread_attr_t *attr, int inherit);
+int pthread_attr_getschedparam(const pthread_attr_t *attr, struct sched_param *param);
+int pthread_attr_setschedparam(pthread_attr_t *attr, const struct sched_param *param);
+int pthread_attr_getschedpolicy(const pthread_attr_t *attr, int *policy);
+int pthread_attr_setschedpolicy(pthread_attr_t *attr, int policy);
+int pthread_attr_getscope(const pthread_attr_t *attr, int *scope);
+int pthread_attr_setscope(pthread_attr_t *attr, int scope);
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg);
 pthread_t pthread_self(void);
 int pthread_equal(pthread_t left, pthread_t right);
@@ -88,6 +100,9 @@ void pthread_exit(void *value) __attribute__((__noreturn__));
 int pthread_join(pthread_t thread, void **result);
 int pthread_detach(pthread_t thread);
 int pthread_getcpuclockid(pthread_t thread, clockid_t *clock_id);
+int pthread_getschedparam(pthread_t thread, int *policy, struct sched_param *param);
+int pthread_setschedparam(pthread_t thread, int policy, const struct sched_param *param);
+int pthread_setschedprio(pthread_t thread, int priority);
 int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void));
 int pthread_mutexattr_init(pthread_mutexattr_t *attr);
 int pthread_mutexattr_destroy(pthread_mutexattr_t *attr);

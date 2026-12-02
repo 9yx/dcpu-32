@@ -51,6 +51,7 @@ mod threads;
 mod pthread_condition;
 mod pthread_barrier;
 mod pthread_spin;
+mod scheduling;
 pub(crate) mod pthread_cleanup;
 mod socket_message;
 mod sysv_semaphore;
@@ -390,7 +391,7 @@ pub struct PthreadAttr {
     stack: *mut u8,
     stack_size: usize,
     guard_size: usize,
-    detach_state: u32,
+    flags: u32,
 }
 
 impl Default for PthreadAttr {
@@ -399,7 +400,7 @@ impl Default for PthreadAttr {
             stack: core::ptr::null_mut(),
             stack_size: crate::pthread::DEFAULT_STACK_SIZE,
             guard_size: crate::pthread::DEFAULT_GUARD_SIZE,
-            detach_state: 0,
+            flags: 0,
         }
     }
 }
@@ -412,31 +413,31 @@ pub unsafe extern "C" fn pthread_attr_init(attr: *mut PthreadAttr) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_destroy(attr: *mut PthreadAttr) -> c_int {
-    unsafe { (*attr).detach_state = u32::MAX };
+    unsafe { (*attr).flags = u32::MAX };
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setdetachstate(attr: *mut PthreadAttr, state: c_int) -> c_int {
-    if !(0..=1).contains(&state) || unsafe { (*attr).detach_state } == u32::MAX {
+    if !(0..=1).contains(&state) || unsafe { (*attr).flags } == u32::MAX {
         return EINVAL as c_int;
     }
-    unsafe { (*attr).detach_state = state as u32 };
+    unsafe { (*attr).flags = ((*attr).flags & !1) | state as u32 };
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_getdetachstate(attr: *const PthreadAttr, state: *mut c_int) -> c_int {
-    let value = unsafe { (*attr).detach_state };
+    let value = unsafe { (*attr).flags };
     if value == u32::MAX { return EINVAL as c_int; }
-    unsafe { state.write(value as c_int) };
+    unsafe { state.write((value & 1) as c_int) };
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_getstacksize(attr: *const PthreadAttr, size: *mut usize) -> c_int {
     let value = unsafe { attr.read() };
-    if value.detach_state == u32::MAX { return EINVAL as c_int; }
+    if value.flags == u32::MAX { return EINVAL as c_int; }
     unsafe { size.write(value.stack_size) };
     0
 }
@@ -444,7 +445,7 @@ pub unsafe extern "C" fn pthread_attr_getstacksize(attr: *const PthreadAttr, siz
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setstacksize(attr: *mut PthreadAttr, size: usize) -> c_int {
     let value = unsafe { &mut *attr };
-    if value.detach_state == u32::MAX || !crate::pthread::valid_stack_size(size)
+    if value.flags == u32::MAX || !crate::pthread::valid_stack_size(size)
         || (!value.stack.is_null() && !crate::pthread::valid_stack_range(value.stack, size))
     {
         return EINVAL as c_int;
@@ -458,7 +459,7 @@ pub unsafe extern "C" fn pthread_attr_getstack(
     attr: *const PthreadAttr, stack: *mut *mut c_void, size: *mut usize,
 ) -> c_int {
     let value = unsafe { attr.read() };
-    if value.detach_state == u32::MAX { return EINVAL as c_int; }
+    if value.flags == u32::MAX { return EINVAL as c_int; }
     unsafe {
         stack.write(value.stack.cast());
         size.write(value.stack_size);
@@ -469,7 +470,7 @@ pub unsafe extern "C" fn pthread_attr_getstack(
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setstack(attr: *mut PthreadAttr, stack: *mut c_void, size: usize) -> c_int {
     let value = unsafe { &mut *attr };
-    if value.detach_state == u32::MAX || !crate::pthread::valid_stack_range(stack.cast(), size) {
+    if value.flags == u32::MAX || !crate::pthread::valid_stack_range(stack.cast(), size) {
         return EINVAL as c_int;
     }
     value.stack = stack.cast();
@@ -480,7 +481,7 @@ pub unsafe extern "C" fn pthread_attr_setstack(attr: *mut PthreadAttr, stack: *m
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_getguardsize(attr: *const PthreadAttr, size: *mut usize) -> c_int {
     let value = unsafe { attr.read() };
-    if value.detach_state == u32::MAX { return EINVAL as c_int; }
+    if value.flags == u32::MAX { return EINVAL as c_int; }
     unsafe { size.write(value.guard_size) };
     0
 }
@@ -488,7 +489,7 @@ pub unsafe extern "C" fn pthread_attr_getguardsize(attr: *const PthreadAttr, siz
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setguardsize(attr: *mut PthreadAttr, size: usize) -> c_int {
     let value = unsafe { &mut *attr };
-    if value.detach_state == u32::MAX { return EINVAL as c_int; }
+    if value.flags == u32::MAX { return EINVAL as c_int; }
     value.guard_size = size;
     0
 }
@@ -503,8 +504,8 @@ pub unsafe extern "C" fn pthread_create(
     argument: *mut c_void,
 ) -> c_int {
     let attr = if attr.is_null() { PthreadAttr::default() } else { unsafe { attr.read() } };
-    if attr.detach_state == u32::MAX { return EINVAL as c_int; }
-    let detached = attr.detach_state != 0;
+    if attr.flags == u32::MAX { return EINVAL as c_int; }
+    let detached = attr.flags & 1 != 0;
     let result = if attr.stack.is_null() {
         unsafe { crate::pthread::create_with_size(start, argument, detached, attr.stack_size, attr.guard_size) }
     } else {

@@ -373,6 +373,33 @@ impl Kernel {
         })
     }
 
+    pub(super) fn scheduling_call(&mut self, caller: usize, id: u32, [op, policy, priority, _]: [u32; 4]) {
+        use dcpu32_os_abi::process::{SCHED_OTHER, SCHED_PROCESS_GET, SCHED_PROCESS_SET, SCHED_THREAD_GET, SCHED_THREAD_SET};
+
+        let target = match op {
+            SCHED_PROCESS_GET | SCHED_PROCESS_SET => {
+                if id == 0 { Ok(self.tasks[caller].leader_slot()) } else {
+                    self.process_slot(id).filter(|&slot| self.tasks[slot].alive()).ok_or(ESRCH)
+                }
+            }
+            SCHED_THREAD_GET | SCHED_THREAD_SET => self.join_target(caller, id)
+                .and_then(|slot| self.tasks[slot].thread_alive().then_some(slot).ok_or(ESRCH)),
+            _ => Err(EINVAL),
+        };
+        let slot = match target {
+            Ok(slot) => slot,
+            Err(error) => return self.tasks[caller].error(error),
+        };
+        if !visible_to(&self.tasks[slot], self.tasks[caller].user_ids.effective) {
+            return self.tasks[caller].error(EPERM);
+        }
+        if matches!(op, SCHED_PROCESS_SET | SCHED_THREAD_SET) && (policy != SCHED_OTHER as u32 || priority != 0) {
+            return self.tasks[caller].error(EINVAL);
+        }
+        let quantum = super::clock::quantum_us(self.tasks[slot].nice);
+        self.tasks[caller].frame.complete(0, 0, [SCHED_OTHER as u32, 0, quantum, 0]);
+    }
+
     fn group_members(&self, group: u32) -> impl Iterator<Item = &Task> {
         self.tasks.iter().filter(move |task| listed(task) && task.membership.group == group)
     }

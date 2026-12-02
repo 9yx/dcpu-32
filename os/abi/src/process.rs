@@ -25,6 +25,16 @@ pub const EXIT_LAST_THREAD: u32 = 1;
 pub const JOIN_THREAD: u32 = 99;
 /// A identifies a thread of the caller's process. Discard its result on exit.
 pub const DETACH_THREAD: u32 = 100;
+/// A selects a PID (zero for self) or a TID. B selects the operation.
+/// A successful reply reports policy, priority and quantum in microseconds.
+pub const SCHEDULING_INFO: u32 = 101;
+pub const SCHED_PROCESS_GET: u32 = 0;
+pub const SCHED_PROCESS_SET: u32 = 1;
+pub const SCHED_THREAD_GET: u32 = 2;
+pub const SCHED_THREAD_SET: u32 = 3;
+pub const SCHED_OTHER: i32 = 0;
+pub const SCHED_FIFO: i32 = 1;
+pub const SCHED_RR: i32 = 2;
 pub const ARGUMENT_BYTES: usize = 256;
 pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;

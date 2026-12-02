@@ -11,6 +11,10 @@ const EINTR: u32 = 4;
 const MICROS_PER_SECOND: u64 = 1_000_000;
 const QUANTUM_US: u32 = 10_000;
 
+pub(super) fn quantum_us(nice: i8) -> u32 {
+    QUANTUM_US.wrapping_add_signed(-400 * i32::from(nice))
+}
+
 impl Context {
     pub(crate) fn clock_call(&self) -> bool {
         matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_CPU_CLOCK | PROCESS_TIMES | FORK_CALLER | SNAPSHOT)
@@ -128,7 +132,7 @@ impl Kernel {
     }
 
     pub fn dispatch_quantum(&self) -> u32 {
-        QUANTUM_US.wrapping_add_signed(-400 * i32::from(self.tasks[self.current].nice))
+        quantum_us(self.tasks[self.current].nice)
     }
 
     pub fn timer_delay(&self) -> u32 {

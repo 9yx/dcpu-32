@@ -17,7 +17,7 @@ typedef struct {
     void *__stack;
     size_t __stacksize;
     size_t __guardsize;
-    unsigned int __detachstate;
+    unsigned int __flags;
 } pthread_attr_t;
 typedef int key_t;
 typedef unsigned int id_t;
