@@ -26,6 +26,7 @@ version = re.search(rb'^version = "([^"]+)"$', kernel_manifest.read_bytes(), re.
 release = b".".join(version.split(b".")[:2])
 basename_cases = (
     (b"/src/main.rs/// .rs", b"main"),
+    (b'"/tmp/$(echo \'a\\0377b.rs\')///" .rs', b"a\xffb"),
     (b"src/main main", b"main"),
     (b"//// /", b"/"),
     (b"-- -file", b"-file"),
@@ -240,6 +241,7 @@ expected = (b"$ head -c4 /etc/passwd\nroot"
             b"$ uname value\nuname: usage: uname [-amnrsv]\n$ printf '%s\\n' \"$?\"\n2\n"
             b"$ exit\nconsole: stopped\n")
 dirname_cases = (
+    (b'"/tmp//$(echo \'a\\0377b\')///leaf/"', b"/tmp//a\xffb"),
     (b"/src//bin///sh///", b"/src//bin"),
     (b"sh", b"."),
     (b"/sh/", b"/"),
