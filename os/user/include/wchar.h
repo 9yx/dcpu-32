@@ -27,6 +27,12 @@ extern "C" {
 
 FILE *open_wmemstream(wchar_t **buffer, size_t *length);
 int fwide(FILE *stream, int mode);
+int fwprintf(FILE *stream, const wchar_t *format, ...);
+int wprintf(const wchar_t *format, ...);
+int swprintf(wchar_t *out, size_t capacity, const wchar_t *format, ...);
+int vfwprintf(FILE *stream, const wchar_t *format, va_list args);
+int vwprintf(const wchar_t *format, va_list args);
+int vswprintf(wchar_t *out, size_t capacity, const wchar_t *format, va_list args);
 struct tm;
 size_t wcsftime(wchar_t *out, size_t capacity, const wchar_t *format, const struct tm *time);
 wint_t fgetwc(FILE *stream);

@@ -1,4 +1,4 @@
-//! POSIX byte format parsing and rendering. Argument acquisition is an ABI port.
+//! POSIX format parsing and rendering. Argument acquisition is an ABI port.
 use core::{ffi::{c_void, CStr}, slice};
 
 use crate::{encoding::encode_wide, format::{Field, Output}, EILSEQ, EINVAL, EOVERFLOW};
@@ -81,11 +81,11 @@ struct Spec {
 }
 
 impl Spec {
-    fn parse(input: &mut &[u8]) -> Result<Self, u32> {
+    fn parse<T: Copy + Into<i32>>(input: &mut &[T]) -> Result<Self, u32> {
         let index = position(input)?;
         let mut field = Field::default();
         while let [flag, rest @ ..] = *input {
-            match flag {
+            match ascii(*flag) {
                 b'-' => field.left = true,
                 b'+' => field.plus = true,
                 b' ' => field.space = true,
@@ -97,25 +97,35 @@ impl Spec {
             *input = rest;
         }
         let width = size(input)?;
-        let precision = if let Some(rest) = input.strip_prefix(b".") {
-            *input = rest;
+        let precision = if take(input, b'.') {
             Some(size(input)?)
         } else {
             None
         };
-        let length = match *input {
-            [b'h', b'h', rest @ ..] => (Length::Byte, rest),
-            [b'h', rest @ ..] => (Length::Short, rest),
-            [b'l', b'l', rest @ ..] => (Length::LongLong, rest),
-            [b'l', rest @ ..] => (Length::Long, rest),
-            [b'j', rest @ ..] => (Length::Max, rest),
-            [b'z', rest @ ..] => (Length::Size, rest),
-            [b't', rest @ ..] => (Length::Difference, rest),
-            [b'L', rest @ ..] => (Length::LongDouble, rest),
-            _ => (Length::Int, *input),
+        let length = match input.first().copied().map(ascii) {
+            Some(b'h') => {
+                *input = &input[1..];
+                if take(input, b'h') { Length::Byte } else { Length::Short }
+            }
+            Some(b'l') => {
+                *input = &input[1..];
+                if take(input, b'l') { Length::LongLong } else { Length::Long }
+            }
+            Some(b'j' | b'z' | b't' | b'L') => {
+                let modifier = ascii(input[0]);
+                *input = &input[1..];
+                match modifier {
+                    b'j' => Length::Max,
+                    b'z' => Length::Size,
+                    b't' => Length::Difference,
+                    _ => Length::LongDouble,
+                }
+            }
+            _ => Length::Int,
         };
-        let (&conversion, rest) = length.1.split_first().ok_or(EINVAL)?;
-        let (conversion, length) = match (conversion, length.0) {
+        let (&conversion, rest) = input.split_first().ok_or(EINVAL)?;
+        let conversion = ascii(conversion);
+        let (conversion, length) = match (conversion, length) {
             (b'C' | b'S', Length::Int) => (conversion.to_ascii_lowercase(), Length::Long),
             (conversion, length) => (conversion, length),
         };
@@ -131,7 +141,8 @@ impl Spec {
             (b'o' | b'u' | b'x' | b'X', Length::Byte | Length::Short) => Int,
             (b'o' | b'u' | b'x' | b'X', length) => if length.wide() { ULongLong } else { UInt },
             (b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A', Length::Int | Length::Long | Length::LongDouble) => Double,
-            (b'c', Length::Int | Length::Long) => Int,
+            (b'c', Length::Int) => Int,
+            (b'c', Length::Long) => UInt,
             (b's', Length::Int) => String,
             (b's', Length::Long) => WideString,
             (b'p', Length::Int) => Pointer,
@@ -145,20 +156,32 @@ impl Spec {
     }
 }
 
-fn decimal(digits: &[u8]) -> Result<usize, u32> {
-    digits.iter().try_fold(0i32, |value, digit| {
-        value.checked_mul(10).and_then(|value| value.checked_add(i32::from(digit - b'0')))
+fn ascii(value: impl Into<i32>) -> u8 {
+    u8::try_from(value.into()).unwrap_or(u8::MAX)
+}
+
+fn take<T: Copy + Into<i32>>(input: &mut &[T], expected: u8) -> bool {
+    if input.first().copied().map(ascii) != Some(expected) {
+        return false;
+    }
+    *input = &input[1..];
+    true
+}
+
+fn decimal<T: Copy + Into<i32>>(digits: &[T]) -> Result<usize, u32> {
+    digits.iter().try_fold(0i32, |value, &digit| {
+        value.checked_mul(10).and_then(|value| value.checked_add(i32::from(ascii(digit) - b'0')))
             .ok_or(EOVERFLOW)
     }).map(|value| value as usize)
 }
 
-fn digit_end(input: &[u8]) -> usize {
-    input.iter().position(|byte| !byte.is_ascii_digit()).unwrap_or(input.len())
+fn digit_end<T: Copy + Into<i32>>(input: &[T]) -> usize {
+    input.iter().position(|&value| !ascii(value).is_ascii_digit()).unwrap_or(input.len())
 }
 
-fn position(input: &mut &[u8]) -> Result<Option<usize>, u32> {
+fn position<T: Copy + Into<i32>>(input: &mut &[T]) -> Result<Option<usize>, u32> {
     let end = digit_end(input);
-    if end == 0 || input.get(end) != Some(&b'$') {
+    if end == 0 || input.get(end).copied().map(ascii) != Some(b'$') {
         return Ok(None);
     }
     let index = decimal(&input[..end])?;
@@ -169,15 +192,74 @@ fn position(input: &mut &[u8]) -> Result<Option<usize>, u32> {
     Ok(Some(index - 1))
 }
 
-fn size(input: &mut &[u8]) -> Result<Size, u32> {
-    if let Some(rest) = input.strip_prefix(b"*") {
-        *input = rest;
+fn size<T: Copy + Into<i32>>(input: &mut &[T]) -> Result<Size, u32> {
+    if take(input, b'*') {
         return Ok(Size::Argument(position(input)?));
     }
     let end = digit_end(input);
     let value = decimal(&input[..end])?;
     *input = &input[end..];
     Ok(Size::Literal(value))
+}
+
+trait PrintOutput: Output<Error = u32> {
+    const WIDE: bool;
+
+    fn wide(&mut self, data: &[i32]) -> Result<(), u32>;
+}
+
+struct ByteOutput<'a, O>(&'a mut O);
+
+impl<O: Output<Error = u32>> Output for ByteOutput<'_, O> {
+    type Error = u32;
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), u32> {
+        self.0.bytes(bytes)
+    }
+
+    fn repeat(&mut self, byte: u8, count: usize) -> Result<(), u32> {
+        self.0.repeat(byte, count)
+    }
+}
+
+impl<O: Output<Error = u32>> PrintOutput for ByteOutput<'_, O> {
+    const WIDE: bool = false;
+
+    fn wide(&mut self, data: &[i32]) -> Result<(), u32> {
+        let mut buffer = [0; 128];
+        for chunk in data.chunks(buffer.len()) {
+            for (dst, &src) in buffer.iter_mut().zip(chunk) {
+                *dst = encode_wide(src).ok_or(EILSEQ)?;
+            }
+            self.bytes(&buffer[..chunk.len()])?;
+        }
+        Ok(())
+    }
+}
+
+struct WideOutput<F>(F);
+
+impl<F: FnMut(&[i32]) -> Result<(), u32>> Output for WideOutput<F> {
+    type Error = u32;
+
+    fn bytes(&mut self, data: &[u8]) -> Result<(), u32> {
+        let mut buffer = [0; 128];
+        for chunk in data.chunks(buffer.len()) {
+            for (dst, &src) in buffer.iter_mut().zip(chunk) {
+                *dst = i32::from(src);
+            }
+            self.wide(&buffer[..chunk.len()])?;
+        }
+        Ok(())
+    }
+}
+
+impl<F: FnMut(&[i32]) -> Result<(), u32>> PrintOutput for WideOutput<F> {
+    const WIDE: bool = true;
+
+    fn wide(&mut self, data: &[i32]) -> Result<(), u32> {
+        (self.0)(data)
+    }
 }
 
 struct Counted<'a, O> {
@@ -207,32 +289,40 @@ impl<O: Output<Error = u32>> Output for Counted<'_, O> {
     }
 }
 
-fn each_spec(
-    mut format: &[u8], mut bytes: impl FnMut(Item<'_>) -> Result<(), u32>,
+impl<O: PrintOutput> Counted<'_, O> {
+    fn wide(&mut self, data: &[i32]) -> Result<(), u32> {
+        self.add(data.len())?;
+        self.out.wide(data)
+    }
+}
+
+fn each_spec<T: Copy + Into<i32>>(
+    mut format: &[T], mut item: impl FnMut(Item<'_, T>) -> Result<(), u32>,
 ) -> Result<(), u32> {
     while !format.is_empty() {
-        let end = format.iter().position(|&byte| byte == b'%').unwrap_or(format.len());
+        let end = format.iter().position(|&value| ascii(value) == b'%').unwrap_or(format.len());
         if end != 0 {
-            bytes(Item::Bytes(&format[..end]))?;
+            item(Item::Literal(&format[..end]))?;
             format = &format[end..];
         }
-        if let Some(rest) = format.strip_prefix(b"%%") {
-            bytes(Item::Bytes(b"%"))?;
-            format = rest;
-        } else if let Some(rest) = format.strip_prefix(b"%") {
-            format = rest;
-            bytes(Item::Conversion(Spec::parse(&mut format)?))?;
+        if take(&mut format, b'%') {
+            if take(&mut format, b'%') {
+                item(Item::Percent)?;
+            } else {
+                item(Item::Conversion(Spec::parse(&mut format)?))?;
+            }
         }
     }
     Ok(())
 }
 
-enum Item<'a> {
-    Bytes(&'a [u8]),
+enum Item<'a, T> {
+    Literal(&'a [T]),
+    Percent,
     Conversion(Spec),
 }
 
-fn kinds(format: &[u8]) -> Result<[Option<Kind>; INDEX_LIMIT], u32> {
+fn kinds<T: Copy + Into<i32>>(format: &[T]) -> Result<[Option<Kind>; INDEX_LIMIT], u32> {
     let mut kinds = [None; INDEX_LIMIT];
     let mut highest = 0;
     let mut sequential = false;
@@ -269,10 +359,24 @@ fn kinds(format: &[u8]) -> Result<[Option<Kind>; INDEX_LIMIT], u32> {
 /// Render byte formats. Pointers supplied by the argument port must be valid
 /// for the corresponding C conversion and its precision.
 pub(crate) unsafe fn format(
-    format: &[u8], mut next: impl FnMut(Kind) -> Argument, out: &mut impl Output<Error = u32>,
+    format: &[u8], next: impl FnMut(Kind) -> Argument, out: &mut impl Output<Error = u32>,
+) -> Result<i32, u32> {
+    unsafe { format_with(format, next, &mut ByteOutput(out), |out, data| out.bytes(data)) }
+}
+
+/// Render wide formats. Argument pointers must satisfy the C conversion contract.
+pub(crate) unsafe fn format_wide(
+    format: &[i32], next: impl FnMut(Kind) -> Argument, out: impl FnMut(&[i32]) -> Result<(), u32>,
+) -> Result<i32, u32> {
+    unsafe { format_with(format, next, &mut WideOutput(out), |out, data| out.wide(data)) }
+}
+
+unsafe fn format_with<T: Copy + Into<i32>, O: PrintOutput>(
+    format: &[T], mut next: impl FnMut(Kind) -> Argument, out: &mut O,
+    literal: impl Fn(&mut Counted<'_, O>, &[T]) -> Result<(), u32>,
 ) -> Result<i32, u32> {
     let mut positional = [Argument::Integer(0); INDEX_LIMIT];
-    if format.contains(&b'$') {
+    if format.iter().any(|&value| ascii(value) == b'$') {
         for (slot, kind) in positional.iter_mut().zip(kinds(format)?) {
             if let Some(kind) = kind {
                 *slot = next(kind);
@@ -282,7 +386,8 @@ pub(crate) unsafe fn format(
     let mut arg = |index: Option<usize>, kind| index.map_or_else(|| next(kind), |index| positional[index]);
     let mut out = Counted { out, count: 0 };
     each_spec(format, |item| match item {
-        Item::Bytes(bytes) => out.bytes(bytes),
+        Item::Literal(data) => literal(&mut out, data),
+        Item::Percent => out.bytes(b"%"),
         Item::Conversion(mut spec) => {
             let kind = spec.kind()?;
             spec.field.width = match spec.width {
@@ -305,8 +410,8 @@ pub(crate) unsafe fn format(
     Ok(out.count as i32)
 }
 
-unsafe fn render(
-    spec: Spec, value: Argument, kind: Kind, out: &mut Counted<'_, impl Output<Error = u32>>,
+unsafe fn render<O: PrintOutput>(
+    spec: Spec, value: Argument, kind: Kind, out: &mut Counted<'_, O>,
 ) -> Result<(), u32> {
     let field = spec.field;
     match spec.conversion {
@@ -333,12 +438,15 @@ unsafe fn render(
         b'p' => field.integer(b'p', value.address() as usize as u64, false, out),
         b'c' => {
             let value = value.integer() as i32;
-            let byte = if matches!(spec.length, Length::Long) {
-                encode_wide(value).ok_or(EILSEQ)?
+            let wide = matches!(spec.length, Length::Long);
+            if O::WIDE || wide {
+                if !wide && encode_wide(value).is_none() {
+                    return Err(EILSEQ);
+                }
+                field.render(b"", 1, false, out, |out| out.wide(&[value]))
             } else {
-                value as u8
-            };
-            field.text(&[byte], out)
+                field.text(&[value as u8], out)
+            }
         }
         b's' if kind == Kind::WideString => unsafe { wide_text(field, value.address().cast(), out) },
         b's' => field.text(unsafe { string(value.address().cast(), field.precision) }, out),
@@ -363,7 +471,7 @@ unsafe fn string<'a>(pointer: *const u8, precision: Option<usize>) -> &'a [u8] {
     }
 }
 
-unsafe fn wide_text(field: Field, pointer: *const i32, out: &mut impl Output<Error = u32>) -> Result<(), u32> {
+unsafe fn wide_text<O: PrintOutput>(field: Field, pointer: *const i32, out: &mut Counted<'_, O>) -> Result<(), u32> {
     if pointer.is_null() {
         return field.text(unsafe { string(core::ptr::null(), field.precision) }, out);
     }
@@ -374,22 +482,13 @@ unsafe fn wide_text(field: Field, pointer: *const i32, out: &mut impl Output<Err
         if value == 0 {
             break;
         }
-        encode_wide(value).ok_or(EILSEQ)?;
+        if !O::WIDE {
+            encode_wide(value).ok_or(EILSEQ)?;
+        }
         length += 1;
     }
-    field.render(b"", length, false, out, |out| {
-        let mut buffer = [0; 128];
-        let mut done = 0;
-        while done < length {
-            let count = buffer.len().min(length - done);
-            for (index, value) in buffer[..count].iter_mut().enumerate() {
-                *value = unsafe { pointer.add(done + index).read() } as u8;
-            }
-            out.bytes(&buffer[..count])?;
-            done += count;
-        }
-        Ok(())
-    })
+    let data = unsafe { slice::from_raw_parts(pointer, length) };
+    field.render(b"", length, false, out, |out| out.wide(data))
 }
 
 unsafe fn store_count(pointer: *mut c_void, kind: Kind, count: usize) -> Result<(), u32> {
@@ -435,6 +534,35 @@ mod tests {
             let result = unsafe { format(invalid, |_| panic!("unvalidated argument"), &mut |_: &[u8]| Ok(())) };
             assert_eq!(result, Err(EINVAL));
         }
+    }
+
+    #[test]
+    fn wide_literals_and_strings_are_counted_in_wide_characters() {
+        let mut pattern = b"_%2$04d:%1$4.2ls%3$n".map(i32::from);
+        pattern[0] = 0x1025;
+        let text = [0x401i32, 0x10348];
+        let mut count = -1;
+        let mut args = [
+            Argument::Address(text.as_ptr().cast_mut().cast()),
+            Argument::Integer(42),
+            Argument::Address((&mut count as *mut i32).cast()),
+        ].into_iter();
+        let mut output = [0; 10];
+        let mut used = 0;
+        let result = unsafe { format_wide(&pattern, |kind| {
+            assert!(matches!(kind, Kind::WideString | Kind::Int | Kind::Count32));
+            args.next().unwrap()
+        }, |data| {
+            output[used..used + data.len()].copy_from_slice(data);
+            used += data.len();
+            Ok(())
+        }) };
+        let mut expected = b"_0042:  __".map(i32::from);
+        expected[0] = 0x1025;
+        expected[8..].copy_from_slice(&text);
+        assert_eq!(result, Ok(10));
+        assert_eq!(count, 10);
+        assert_eq!(output, expected);
     }
 
     #[test]

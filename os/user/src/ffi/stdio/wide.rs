@@ -67,24 +67,32 @@ pub unsafe extern "C" fn fgetws(output: *mut Wchar, size: c_int, stream: *mut Fi
     }), ptr::null_mut())
 }
 
-fn output_byte(file: &mut File, wc: Wchar) -> Result<u8, u32> {
-    encode_wide(wc).ok_or_else(|| {
-        file.state.error = true;
-        EILSEQ
-    })
+pub(super) fn write_wide(file: &mut File, index: usize, data: &[Wchar]) -> Result<(), u32> {
+    if let Backing::WideMemstream(buffer) = &mut file.backing {
+        let result = if data.contains(&(WEOF as Wchar)) { Err(EILSEQ) } else { buffer.write(data) };
+        return result.map(|_| ()).inspect_err(|_| file.state.error = true);
+    }
+    if data.is_empty() {
+        return write_bytes(file, index, &[]).map(|_| ()).map_err(|(_, error)| error);
+    }
+    let mut bytes = [0; 128];
+    for chunk in data.chunks(bytes.len()) {
+        for (dst, &wc) in bytes.iter_mut().zip(chunk) {
+            *dst = encode_wide(wc).ok_or_else(|| {
+                file.state.error = true;
+                EILSEQ
+            })?;
+        }
+        write_bytes(file, index, &bytes[..chunk.len()]).map_err(|(_, error)| error)?;
+    }
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn fputwc(wc: Wchar, stream: *mut File) -> Wint {
     report(with_oriented_file(stream, Orientation::Wide, |file, index| {
-        if let Backing::WideMemstream(buffer) = &mut file.backing {
-            let code = wc as Wint;
-            let result = if code == WEOF { Err(EILSEQ) } else { buffer.write(&[wc]) };
-            return result.map(|_| code).inspect_err(|_| file.state.error = true);
-        }
-        let byte = output_byte(file, wc)?;
-        write_bytes(file, index, &[byte]).map_err(|(_, error)| error)?;
-        Ok(Wint::from(byte))
+        write_wide(file, index, &[wc])?;
+        Ok(wc as Wint)
     }), WEOF)
 }
 
@@ -104,29 +112,8 @@ pub unsafe extern "C" fn fputws(input: *const Wchar, stream: *mut File) -> c_int
         return report(Err(EINVAL), EOF);
     }
     report(with_oriented_file(stream, Orientation::Wide, |file, index| {
-        if let Backing::WideMemstream(buffer) = &mut file.backing {
-            let data = unsafe { slice::from_raw_parts(input, wcslen(input)) };
-            let result = if data.contains(&(WEOF as Wchar)) { Err(EILSEQ) } else { buffer.write(data) };
-            return result.map(|_| 0).inspect_err(|_| file.state.error = true);
-        }
-        let mut cursor = input;
-        let mut bytes = [0; 128];
-        loop {
-            let mut used = 0;
-            while used < bytes.len() {
-                let wc = unsafe { cursor.read() };
-                if wc == 0 {
-                    break;
-                }
-                bytes[used] = output_byte(file, wc)?;
-                used += 1;
-                cursor = unsafe { cursor.add(1) };
-            }
-            write_bytes(file, index, &bytes[..used]).map_err(|(_, error)| error)?;
-            if used < bytes.len() {
-                return Ok(0);
-            }
-        }
+        let data = unsafe { slice::from_raw_parts(input, wcslen(input)) };
+        write_wide(file, index, data).map(|()| 0)
     }), EOF)
 }
 

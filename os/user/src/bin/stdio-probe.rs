@@ -50,6 +50,7 @@ fn run() -> i32 {
         process_streams();
         system_commands();
         formatted();
+        wide_formatted();
         temporary_names();
         temporary_file_flags();
         temporary_stream();
@@ -634,6 +635,61 @@ unsafe fn formatted() {
     assert_eq!(&bytes[..6], b"42 % A");
     close(reader).unwrap();
     assert_eq!(fclose(stream), 0);
+}
+
+unsafe fn wide_formatted() {
+    use dcpu32_user::ffi::{free, fwprintf, open_wmemstream, swprintf, Wchar};
+
+    let mut format = b"_%2$05d:%1$.2ls:%3$.1s%4$n\0".map(Wchar::from);
+    format[0] = 0x1025;
+    let mut output = [-1; 14];
+    let mut count = -1;
+    let text = [0x401, 0x10348];
+    let result = swprintf(
+        output.as_mut_ptr(), 13, format.as_ptr(),
+        text.as_ptr(), 42i32, b"\xff".as_ptr(), &mut count as *mut i32,
+    );
+    let mut expected = b"_00042:__:_\0".map(Wchar::from);
+    expected[0] = 0x1025;
+    expected[7..9].copy_from_slice(&text);
+    expected[10] = 255;
+    assert_eq!(result, 11);
+    assert_eq!(count, result);
+    assert_eq!(output[..12], expected);
+    assert_eq!(output[12..], [-1, -1]);
+
+    let ascii_format = b"%.1f %% %lc\0".map(Wchar::from);
+    assert_eq!(swprintf(output.as_mut_ptr(), 8, ascii_format.as_ptr(), 2.5f64, 0x401u32), 7);
+    assert_eq!(output[..8], [50, 46, 53, 32, 37, 32, 0x401, 0]);
+    output[7] = -1;
+    assert_eq!(swprintf(output.as_mut_ptr(), 7, ascii_format.as_ptr(), 2.5f64, 0x401u32), -1);
+    assert_eq!(__dcpu_errno_location().read(), EOVERFLOW as i32);
+    assert_eq!(output[6..8], [0, -1]);
+    assert_eq!(swprintf(ptr::null_mut(), 0, [0i32].as_ptr()), -1);
+    assert_eq!(__dcpu_errno_location().read(), EOVERFLOW as i32);
+
+    let mut address = ptr::null_mut();
+    let mut length = 0;
+    let stream = open_wmemstream(&mut address, &mut length);
+    assert!(!stream.is_null());
+    assert_eq!(fwprintf(stream, ascii_format.as_ptr(), 2.5f64, 0x401u32), 7);
+    assert_eq!(fclose(stream), 0);
+    assert_eq!(length, 7);
+    assert_eq!(core::slice::from_raw_parts(address, 8), &[50, 46, 53, 32, 37, 32, 0x401, 0]);
+    free(address.cast());
+
+    let path = c"/tmp/wprintf-probe";
+    let stream = fopen(path.as_ptr(), c"w+".as_ptr());
+    assert!(!stream.is_null());
+    let format = b"%d:%c:%s\0".map(Wchar::from);
+    assert_eq!(fwprintf(stream, format.as_ptr(), 7i32, 255i32, c"ok".as_ptr()), 6);
+    assert!(fwide(stream, 0) > 0);
+    assert_eq!(freopen(path.as_ptr(), c"r".as_ptr(), stream), stream);
+    let mut bytes = [0u8; 6];
+    assert_eq!(fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), stream), 6);
+    assert_eq!(&bytes, b"7:\xff:ok");
+    assert_eq!(fclose(stream), 0);
+    unlink(path.to_bytes()).unwrap();
 }
 
 unsafe fn buffered_file() {

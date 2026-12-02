@@ -158,6 +158,10 @@ _Static_assert(_Generic(&wcsftime, size_t (*)(wchar_t *, size_t, const wchar_t *
                "wide calendar format ABI");
 _Static_assert(_Generic(&open_wmemstream, FILE *(*)(wchar_t **, size_t *): 1, default: 0),
                "wide memory stream ABI");
+_Static_assert(_Generic(&fwprintf, int (*)(FILE *, const wchar_t *, ...): 1, default: 0) &&
+               _Generic(&swprintf, int (*)(wchar_t *, size_t, const wchar_t *, ...): 1, default: 0) &&
+               _Generic(&vswprintf, int (*)(wchar_t *, size_t, const wchar_t *, va_list): 1, default: 0),
+               "wide formatted output ABI");
 _Static_assert(_Generic(&fwide, int (*)(FILE *, int): 1, default: 0) &&
                _Generic(&fgetwc, wint_t (*)(FILE *): 1, default: 0) &&
                _Generic(&fgetws, wchar_t *(*)(wchar_t *, int, FILE *): 1, default: 0) &&

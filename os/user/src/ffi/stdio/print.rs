@@ -1,5 +1,5 @@
 //! Variadic C entry points. The renderer works with typed arguments and a byte sink.
-use core::{ffi::{c_char, c_int, c_void, VaList}, ptr};
+use core::{ffi::{c_char, c_int, c_void, VaList}, ptr, slice};
 
 use crate::{
     format::Output,
@@ -8,7 +8,8 @@ use crate::{
 };
 
 use super::{c_string, report, with_oriented_file, write_bytes, Buffering, File, Orientation, EOF, WRITE};
-use crate::ffi::allocation::grow_buffer;
+use crate::ffi::{allocation::grow_buffer, multibyte::Wchar, wide_strings::wcslen};
+use super::wide::write_wide;
 
 unsafe fn argument(args: &mut VaList<'_>, kind: Kind) -> Argument {
     use Argument::{Address, Integer};
@@ -230,4 +231,86 @@ pub unsafe extern "C" fn asprintf(output: *mut *mut c_char, format: *const c_cha
 #[no_mangle]
 pub unsafe extern "C" fn vasprintf(output: *mut *mut c_char, format: *const c_char, mut args: VaList<'_>) -> c_int {
     unsafe { allocated(output, format, &mut args) }
+}
+
+
+unsafe fn render_wide(
+    format: *const Wchar, args: &mut VaList<'_>, out: impl FnMut(&[Wchar]) -> Result<(), u32>,
+) -> Result<c_int, u32> {
+    if format.is_null() {
+        return Err(EINVAL);
+    }
+    let format = unsafe { slice::from_raw_parts(format, wcslen(format)) };
+    unsafe { printf::format_wide(format, |kind| argument(args, kind), out) }
+}
+
+unsafe fn wide_stream(file: *mut File, format: *const Wchar, args: &mut VaList<'_>) -> c_int {
+    let result = with_oriented_file(file, Orientation::Wide, |file, index| {
+        if file.access & WRITE == 0 {
+            file.state.error = true;
+            return Err(EBADF);
+        }
+        unsafe { render_wide(format, args, |data| write_wide(file, index, data)) }
+            .inspect_err(|_| file.state.error = true)
+    });
+    report(result, EOF)
+}
+
+unsafe fn wide_array(
+    output: *mut Wchar, size: usize, format: *const Wchar, args: &mut VaList<'_>,
+) -> c_int {
+    if size == 0 {
+        return report(Err(crate::EOVERFLOW), EOF);
+    }
+    if output.is_null() {
+        return report(Err(EINVAL), EOF);
+    }
+    let mut used = 0;
+    let result = unsafe { render_wide(format, args, |data| {
+        if data.contains(&(crate::ffi::WEOF as Wchar)) {
+            return Err(crate::EILSEQ);
+        }
+        if data.len() > size - 1 - used {
+            return Err(crate::EOVERFLOW);
+        }
+        if !data.is_empty() {
+            ptr::copy_nonoverlapping(data.as_ptr(), output.add(used), data.len());
+            used += data.len();
+        }
+        Ok(())
+    }) };
+    unsafe { output.add(used).write(0) };
+    report(result, EOF)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wprintf(format: *const Wchar, mut args: ...) -> c_int {
+    unsafe { wide_stream(super::stdout, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vwprintf(format: *const Wchar, mut args: VaList<'_>) -> c_int {
+    unsafe { wide_stream(super::stdout, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fwprintf(file: *mut File, format: *const Wchar, mut args: ...) -> c_int {
+    unsafe { wide_stream(file, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vfwprintf(file: *mut File, format: *const Wchar, mut args: VaList<'_>) -> c_int {
+    unsafe { wide_stream(file, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn swprintf(output: *mut Wchar, size: usize, format: *const Wchar, mut args: ...) -> c_int {
+    unsafe { wide_array(output, size, format, &mut args) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vswprintf(
+    output: *mut Wchar, size: usize, format: *const Wchar, mut args: VaList<'_>,
+) -> c_int {
+    unsafe { wide_array(output, size, format, &mut args) }
 }
