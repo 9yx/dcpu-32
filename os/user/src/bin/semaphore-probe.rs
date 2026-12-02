@@ -158,10 +158,26 @@ fn raw_word_validation() {
     assert_eq!(absent.words[0], EFAULT);
 }
 
-extern "C" fn file_worker(value: u32) -> ! {
-    let fd = dcpu32_user::open(b"/tmp", dcpu32_user::O_RDONLY).unwrap();
-    close(fd).unwrap();
-    match dcpu32_user::pthread::exit_worker(value).unwrap() {}
+extern "C" fn file_worker(argument: u32) -> ! {
+    use dcpu32_user::{lseek, pread, pwrite, read, SEEK_SET};
+    let fd = argument as i32;
+    assert_eq!(write(fd, b"worker payload"), Ok(14));
+    assert_eq!(pwrite(fd, b"W", 0), Ok(1));
+    let mut prefix = [0; 6];
+    assert_eq!(pread(fd, &mut prefix, 0), Ok(6));
+    assert_eq!(&prefix, b"Worker");
+    assert_eq!(dcpu32_user::writev(fd, &[b"+", b"end"]), Ok(4));
+    assert_eq!(dcpu32_user::pwritev(fd, &[b"L", b"O"], 10), Ok(2));
+    let mut left = [0; 2];
+    let mut right = [0; 2];
+    assert_eq!(dcpu32_user::preadv(fd, &mut [&mut left, &mut right], 10), Ok(4));
+    assert_eq!((&left, &right), (b"LO", b"ad"));
+    assert_eq!(lseek(fd, 0, dcpu32_user::SEEK_CUR), Ok(18));
+    assert_eq!(lseek(fd, 0, SEEK_SET), Ok(0));
+    let mut bytes = [0; 10];
+    assert_eq!(read(fd, &mut bytes), Ok(10));
+    assert_eq!(&bytes, b"Worker pay");
+    match dcpu32_user::pthread::exit_worker(73).unwrap() {}
 }
 
 fn check_worker() {
@@ -170,8 +186,18 @@ fn check_worker() {
     static mut STACK: Stack = Stack([0; 16384]);
     let top = unsafe { core::ptr::addr_of_mut!(STACK.0).cast::<u8>().add(16384) };
     assert_eq!(dcpu32_user::pthread::exit_worker(0), Err(dcpu32_user::EPERM));
-    let thread = unsafe { dcpu32_user::pthread::start_on_stack(file_worker, top, 73, false) }.unwrap();
+    let path = b"/tmp/worker-io";
+    let fd = dcpu32_user::open(path, O_CREAT | O_EXCL | O_RDWR).unwrap();
+    let thread = unsafe { dcpu32_user::pthread::start_on_stack(file_worker, top, fd as u32, false) }.unwrap();
     assert_eq!(dcpu32_user::pthread::thread_join(thread), Ok(73));
+    assert_eq!(dcpu32_user::lseek(fd, 0, dcpu32_user::SEEK_CUR), Ok(10));
+    let mut tail = [0; 4];
+    assert_eq!(dcpu32_user::read(fd, &mut tail), Ok(4));
+    assert_eq!(&tail, b"LOad");
+    assert_eq!(dcpu32_user::read(fd, &mut tail), Ok(4));
+    assert_eq!(&tail, b"+end");
+    close(fd).unwrap();
+    dcpu32_user::unlink(path).unwrap();
 }
 
 fn run() -> i32 {

@@ -471,16 +471,20 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let sibling = caller != process_id;
         if sibling && !matches!(operation, STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | OPEN_BEGIN | OPEN_CHUNK | OPENAT
-            | PIPE | PIPE_WRITE_CHUNK)
+            | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR)
         {
-            let pipe_io = matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
+            if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
-                && process.descriptors.get(fd).is_ok_and(|file| {
-                    !matches!(file, OpenFile::Socket(_))
-                        && (self.files.queue(file, End::Read).is_some() || self.files.queue(file, End::Write).is_some())
-                });
-            if !pipe_io {
+            {
                 return Some([ENOSYS, 0, 0, 0]);
+            }
+            match process.descriptors.get(fd) {
+                Err(errno) => return Some([errno, 0, 0, 0]),
+                Ok(file) if matches!(file, OpenFile::Socket(_)) || self.files.terminal_access(file).is_some() => {
+                    // Terminal and socket waits still use the process slot.
+                    return Some([ENOSYS, 0, 0, 0]);
+                }
+                Ok(_) => (),
             }
         }
         if NamedQueueService::handles(operation) {
