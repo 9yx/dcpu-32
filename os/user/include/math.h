@@ -157,6 +157,15 @@ long double log10l(long double x);
 float log1pf(float x);
 double log1p(double x);
 long double log1pl(long double x);
+float powf(float x, float y);
+double pow(double x, double y);
+long double powl(long double x, long double y);
+float hypotf(float x, float y);
+double hypot(double x, double y);
+long double hypotl(long double x, long double y);
+float cbrtf(float x);
+double cbrt(double x);
+long double cbrtl(long double x);
 #ifdef __cplusplus
 }
 #endif

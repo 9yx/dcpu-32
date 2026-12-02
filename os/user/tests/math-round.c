@@ -208,7 +208,45 @@
     if (!isnan(ln1p(-2)) || errno != EDOM) _Exit(43); \
 } while (0)
 
+#define CHECK_POWER(type, suffix, prefix) do { \
+    type (*volatile power)(type, type) = pow##suffix; \
+    type (*volatile hypotenuse)(type, type) = hypot##suffix; \
+    type (*volatile cube)(type) = cbrt##suffix; \
+    const type large = ldexp##suffix(1, prefix##_MAX_EXP - 4); \
+    const type tiny = prefix##_TRUE_MIN; \
+    errno = EINVAL; \
+    if (power(-2, 3) != -8 || power(-2, 4) != 16 || power(-2, -3) != -0.125 || \
+        power(NAN, 0) != 1 || power(1, NAN) != 1 || power(-1, INFINITY) != 1 || \
+        !isnan(power(2, NAN)) || power(0.5, INFINITY) != 0 || \
+        power(-INFINITY, 0.5) != INFINITY || errno != EINVAL) _Exit(42); \
+    type zero = power(-0.0, 3); \
+    if (zero != 0 || !signbit(zero) || signbit(power(-0.0, 4)) || \
+        !signbit(power(-INFINITY, -3)) || errno != EINVAL) _Exit(41); \
+    if (hypotenuse(3, -4) != 5 || hypotenuse(3 * large, 4 * large) != 5 * large || \
+        hypotenuse(3 * tiny, 4 * tiny) != 5 * tiny || hypotenuse(NAN, -INFINITY) != INFINITY || \
+        signbit(hypotenuse(-0.0, -0.0)) || !isnan(hypotenuse(NAN, 1)) || errno != EINVAL) _Exit(40); \
+    if (!(fabs##suffix(cube(-27) + 3) <= 4 * prefix##_EPSILON) || \
+        cube(-INFINITY) != -INFINITY || !signbit(cube(-0.0)) || \
+        !isnan(cube(NAN)) || errno != EINVAL) _Exit(39); \
+    errno = 0; \
+    if (!isnan(power(-2, 0.5)) || errno != EDOM) _Exit(38); \
+    errno = 0; \
+    if (power(-0.0, -3) != -INFINITY || errno != ERANGE) _Exit(37); \
+    errno = 0; \
+    if (power(-0.0, -0.5) != INFINITY || errno != ERANGE) _Exit(36); \
+    errno = 0; \
+    if (power(-2, 2 * prefix##_MAX_EXP + 1) != -INFINITY || errno != ERANGE) _Exit(35); \
+    errno = 0; \
+    zero = power(-2, -2 * prefix##_MAX_EXP - 1); \
+    if (zero != 0 || !signbit(zero) || errno != ERANGE) _Exit(34); \
+    errno = 0; \
+    if (hypotenuse(prefix##_MAX, prefix##_MAX) != INFINITY || errno != ERANGE) _Exit(33); \
+} while (0)
+
 void _start(void) {
+    CHECK_POWER(float, f, FLT);
+    CHECK_POWER(double, , DBL);
+    CHECK_POWER(long double, l, LDBL);
     CHECK_EXP_LOG(float, f, FLT);
     CHECK_EXP_LOG(double, , DBL);
     CHECK_EXP_LOG(long double, l, LDBL);
