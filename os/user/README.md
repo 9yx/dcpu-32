@@ -351,7 +351,9 @@ Rust-вызов `waitpid(pid, options)` возвращает пару из PID �
 
 `fsync(fd)` запрашивает сохранение данных файла вместе с метаданными. `fdatasync(fd)` запрашивает данные и метаданные, необходимые для их чтения. Для 9P эти варианты передаются как `Tfsync` на открытом `fid`. Экспорт в RAM подтверждает завершение в памяти.
 
-`sysconf(_SC_FSYNC)`, макрос `_POSIX_FSYNC` в `<unistd.h>` и команда `getconf _POSIX_FSYNC` сообщают значение `200809` для опции синхронизации файлов. [POSIX sysconf](https://man7.org/linux/man-pages/man3/sysconf.3p.html)
+`sysconf(_SC_FSYNC)`, макрос `_POSIX_FSYNC` в `<unistd.h>` и команда `getconf _POSIX_FSYNC` сообщают значение `202405` для опции синхронизации файлов. [POSIX sysconf](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/unistd.h.html)
+
+Приложения могут проверять в `#if` также `_POSIX_MONOTONIC_CLOCK`, `_POSIX_SHARED_MEMORY_OBJECTS`, `_POSIX_JOB_CONTROL` и `_POSIX_SAVED_IDS`. Соответствующие запросы `sysconf()` и `getconf` дают те же значения. [Проверка из гостевого C-приложения](tests/sysconf-options.c)
 
 Флаги `O_SYNC` и `O_DSYNC` действуют на `write`, `pwrite` и `writev`. Флаг хранится в открытом описании и виден через `F_GETFL` после `dup` или `fork`. Если заданы оба, применяется `O_SYNC`. Многоблочный `writev` отправляет один `Tfsync` после принятых данных. При ошибке сброса вызов возвращает ошибку и сохраняет прежнее смещение. Хранилище могло уже принять данные. [Гостевой пример](src/bin/sync-probe.rs) · [POSIX write](https://pubs.opengroup.org/onlinepubs/9799919799/functions/write.html)
 

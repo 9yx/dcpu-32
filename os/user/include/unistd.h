@@ -19,11 +19,15 @@ extern "C" {
 #define X_OK 1
 #define W_OK 2
 #define R_OK 4
-/* Process CPU-time clocks and timers. */
+/* Options available in both guest POSIX server profiles. */
 #define _POSIX_SPIN_LOCKS 202405L
 #define _POSIX_BARRIERS 202405L
 #define _POSIX_CPUTIME 202405L
-#define _POSIX_FSYNC 200809L
+#define _POSIX_FSYNC 202405L
+#define _POSIX_JOB_CONTROL 1
+#define _POSIX_MONOTONIC_CLOCK 202405L
+#define _POSIX_SAVED_IDS 1
+#define _POSIX_SHARED_MEMORY_OBJECTS 202405L
 /* Guest selector values for sysconf. */
 #define _SC_2_C_BIND 1
 #define _SC_2_C_DEV 2

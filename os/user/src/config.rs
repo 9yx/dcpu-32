@@ -89,8 +89,8 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_IOV_MAX => IO_VECTOR_MAX,
         SC_LOGIN_NAME_MAX => LOGIN_NAME_MAX,
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
-        SC_SPIN_LOCKS | SC_BARRIERS | SC_CPUTIME | SC_MONOTONIC_CLOCK | SC_SHARED_MEMORY_OBJECTS => 202405,
-        SC_FSYNC => 200809,
+        SC_SPIN_LOCKS | SC_BARRIERS | SC_CPUTIME | SC_FSYNC | SC_MONOTONIC_CLOCK
+        | SC_SHARED_MEMORY_OBJECTS => 202405,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
         #[cfg(target_arch = "dcpu32")]
@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(sysconf_selector(b"_POSIX_CPUTIME"), Some(SC_CPUTIME));
         assert_eq!(sysconf(SC_CPUTIME), Ok(Some(202405)));
         assert_eq!(sysconf_selector(b"_POSIX_FSYNC"), Some(SC_FSYNC));
-        assert_eq!(sysconf(SC_FSYNC), Ok(Some(200809)));
+        assert_eq!(sysconf(SC_FSYNC), Ok(Some(202405)));
         assert_eq!(sysconf_selector(b"_XOPEN_VERSION"), Some(SC_XOPEN_VERSION));
         assert_eq!(sysconf_selector(b"POSIX2_C_BIND"), Some(1));
         assert_eq!(sysconf_selector(b"HOST_NAME_MAX"), Some(SC_HOST_NAME_MAX));
