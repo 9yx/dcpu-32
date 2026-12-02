@@ -3,6 +3,8 @@
 unsafe extern "C" {
     fn fabs(x: f64) -> f64;
     fn copysign(x: f64, y: f64) -> f64;
+    fn fmin(x: f64, y: f64) -> f64;
+    fn fmax(x: f64, y: f64) -> f64;
     fn ceil(x: f64) -> f64;
     fn floor(x: f64) -> f64;
     fn trunc(x: f64) -> f64;
@@ -37,4 +39,14 @@ pub extern "C" fn truncl(x: f64) -> f64 {
 #[no_mangle]
 pub extern "C" fn roundl(x: f64) -> f64 {
     unsafe { round(x) }
+}
+
+#[no_mangle]
+pub extern "C" fn fminl(x: f64, y: f64) -> f64 {
+    unsafe { fmin(x, y) }
+}
+
+#[no_mangle]
+pub extern "C" fn fmaxl(x: f64, y: f64) -> f64 {
+    unsafe { fmax(x, y) }
 }
