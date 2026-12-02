@@ -24,6 +24,9 @@ struct sockaddr_in6 {
     uint32_t sin6_scope_id;
 };
 
+#define IPPROTO_TCP 6
+#define IPPROTO_UDP 17
+
 #define INADDR_ANY ((in_addr_t)0)
 #define INADDR_BROADCAST ((in_addr_t)0xffffffff)
 #define IN6ADDR_ANY_INIT {{0}}

@@ -2,9 +2,9 @@
 use core::{ffi::{c_char, c_int}, net::{IpAddr, Ipv4Addr, Ipv6Addr}, ptr};
 use super::{
     inet::{AddressText, AF_INET, AF_INET6},
-    netdb::{lookup, EAI_BADFLAGS, EAI_FAMILY, EAI_MEMORY, EAI_NONAME, EAI_OVERFLOW, EAI_SYSTEM},
+    netdb::{lookup, resolve_error, EAI_BADFLAGS, EAI_FAMILY, EAI_NONAME,},
 };
-use crate::{hosts, services, ENOMEM, EOVERFLOW};
+use crate::{hosts, services, EOVERFLOW};
 
 const NUMERICHOST: i32 = 1;
 const NUMERICSERV: i32 = 2;
@@ -59,14 +59,6 @@ fn service_name(port: u16, flags: i32, out: &Output) -> Result<(), i32> {
         Ok(true)
     }).map_err(resolve_error)? { return Ok(()); }
     out.put(AddressText::format(format_args!("{port}")).bytes()).map_err(resolve_error)
-}
-
-fn resolve_error(error: u32) -> i32 {
-    match error {
-        ENOMEM => EAI_MEMORY,
-        EOVERFLOW => EAI_OVERFLOW,
-        _ => { super::failure(error as i32); EAI_SYSTEM }
-    }
 }
 
 /// # Safety

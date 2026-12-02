@@ -3,6 +3,22 @@
 
 #include <sys/socket.h>
 
+#define AI_PASSIVE 1
+#define AI_CANONNAME 2
+#define AI_NUMERICHOST 4
+#define AI_V4MAPPED 8
+#define AI_ALL 16
+#define AI_ADDRCONFIG 32
+#define AI_NUMERICSERV 1024
+
+struct addrinfo {
+    int ai_flags, ai_family, ai_socktype, ai_protocol;
+    socklen_t ai_addrlen;
+    struct sockaddr *ai_addr;
+    char *ai_canonname;
+    struct addrinfo *ai_next;
+};
+
 #define NI_NUMERICHOST 1
 #define NI_NUMERICSERV 2
 #define NI_NOFQDN 4
@@ -37,6 +53,8 @@ struct servent {
 #ifdef __cplusplus
 extern "C" {
 #endif
+int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **result);
+void freeaddrinfo(struct addrinfo *result);
 int getnameinfo(const struct sockaddr *address, socklen_t address_length,
                 char *node, socklen_t node_length, char *service, socklen_t service_length, int flags);
 const char *gai_strerror(int ecode);

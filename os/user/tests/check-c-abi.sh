@@ -967,8 +967,9 @@ cp "$root/os/rootfs/etc/services" "$tmp/protocol-root/etc/services"
 python3 -c 'import sys; sys.stdout.write("stream 1053/tcp\ndatagram 1053/udp\nbad 65536/tcp\nbad 1/\nbad +1/tcp\nbad 1/tcp/udp\ntest-service 65432/test " + "x" * 600 + " # aliases")' >> "$tmp/protocol-root/etc/services"
 cp "$root/os/rootfs/etc/hosts" "$tmp/protocol-root/etc/hosts"
 printf '%s\n' '127.0.0.2 local.example' ':: ignored' '192.0.2.19 guest.example guest' >> "$tmp/protocol-root/etc/hosts"
+python3 -c 'print("192.0.2.23 dual.example dual"); print("#" + "x" * 800); print("2001:db8::23 dual.example dual")' >> "$tmp/protocol-root/etc/hosts"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/protocol-root" -cf "$tmp/protocols.ustar" etc
-for source in "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+for source in "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
@@ -987,7 +988,7 @@ for source in "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/proto
         if [ "$server" = posix-server-9p ]; then set -- --archive "$bins/archive-server"; fi
         "$out/release/os-image" "$bins/microkernel" "$tmp/c-probe" "$bins/$server" "$tmp/image.bin" "$@"
         set --
-        if [ "$name" = protocol-db ] || [ "$name" = nameinfo ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
+        if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 "$@" > "$tmp/out" 2> "$tmp/status"
         printf '%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         grep -q 'Halted ' "$tmp/status"

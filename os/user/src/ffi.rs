@@ -34,6 +34,7 @@ mod pattern;
 mod passwd;
 mod netdb;
 mod nameinfo;
+mod addrinfo;
 mod protocol_db;
 mod service_db;
 mod queue;

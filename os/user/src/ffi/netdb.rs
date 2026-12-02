@@ -1,6 +1,6 @@
 //! Guest network database ABI and shared record storage.
 use core::{ffi::{c_char, c_int}, mem::{size_of, MaybeUninit}, ptr, slice};
-use crate::{accounts::Cursor, close, open, pread, protocols, ENOENT, EOVERFLOW, ERANGE, O_CLOEXEC, O_CLOFORK, O_RDONLY};
+use crate::{accounts::Cursor, close, open, pread, protocols, ENOMEM, ENOENT, EOVERFLOW, ERANGE, O_CLOEXEC, O_CLOFORK, O_RDONLY};
 
 pub(super) const EAI_BADFLAGS: c_int = -1;
 pub(super) const EAI_NONAME: c_int = -2;
@@ -12,6 +12,14 @@ pub(super) const EAI_SERVICE: c_int = -8;
 pub(super) const EAI_MEMORY: c_int = -10;
 pub(super) const EAI_SYSTEM: c_int = -11;
 pub(super) const EAI_OVERFLOW: c_int = -12;
+
+pub(super) fn resolve_error(error: u32) -> i32 {
+    match error {
+        ENOMEM => EAI_MEMORY,
+        EOVERFLOW => EAI_OVERFLOW,
+        _ => { super::failure(error as i32); EAI_SYSTEM }
+    }
+}
 
 /// Return immutable C-locale text, including for codes outside the resolver ABI.
 #[no_mangle]
@@ -104,11 +112,15 @@ pub(super) fn lookup(path: &[u8], mut visit: impl FnMut(&[u8]) -> Result<bool, u
     let mut heap = ptr::null_mut();
     let mut buffer = local.as_mut_ptr();
     let mut size = local.len();
+    let mut resume = 0i64;
     let result = loop {
-        let result = unsafe { scan(fd, 0, buffer.cast(), size, &mut |line, used, _| {
+        let result = unsafe { scan(fd, resume, buffer.cast(), size, &mut |line, used, _| {
             let bytes = slice::from_raw_parts(line.cast(), used);
             let text = bytes.split(|&b| b == b'#').next().unwrap();
-            Ok(visit(text)?.then_some(()))
+            let found = visit(text)?;
+            // On buffer growth restart at the incomplete line, preserving prior results.
+            resume = resume.checked_add(used as i64 + 1).ok_or(EOVERFLOW)?;
+            Ok(found.then_some(()))
         }) };
         match result {
             Err(ERANGE) => match unsafe { super::allocation::grow_buffer(heap, size + 1) } {
