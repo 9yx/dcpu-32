@@ -214,3 +214,103 @@ macro_rules! next_functions {
 next_functions!(f32, nextafterf, nexttowardf);
 next_functions!(f64, nextafter, nexttoward);
 next_functions!(f64, nextafterl, nexttowardl);
+
+// Normalize a positive finite binary64 magnitude into an integer significand
+// and its corresponding power of two.
+fn integer_significand(value: f64) -> (u64, i32) {
+    let fraction_limit = 1u64 << 52;
+    let bits = value.to_bits();
+    let fraction = bits & (fraction_limit - 1);
+    let exponent = (bits >> 52) as i32;
+    if exponent == 0 {
+        let shift = fraction.leading_zeros() - 11;
+        (fraction << shift, -1074 - shift as i32)
+    } else {
+        (fraction_limit | fraction, exponent - 1075)
+    }
+}
+
+fn divide_remainder(x: f64, y: f64, nearest: bool) -> (f64, i32) {
+    if x.is_nan() || y.is_nan() {
+        return (f64::NAN, 0);
+    }
+    if x.is_infinite() || y == 0.0 {
+        super::failure(crate::EDOM as i32);
+        return (f64::NAN, 0);
+    }
+    if x == 0.0 || y.is_infinite() {
+        return (x, 0);
+    }
+
+    let (mut remainder, x_power) = integer_significand(x.abs());
+    let (mut divisor, y_power) = integer_significand(y.abs());
+    let mut quotient = 0u32;
+    let power = if x_power >= y_power {
+        // After subtracting a quotient bit, remainder < divisor. The next
+        // shift can therefore be handled with another single subtraction.
+        for shift in (0..=x_power - y_power).rev() {
+            quotient = (quotient << 1) & 7;
+            if remainder >= divisor {
+                remainder -= divisor;
+                quotient |= 1;
+            }
+            if shift != 0 {
+                remainder <<= 1;
+            }
+        }
+        y_power
+    } else {
+        if !nearest || x_power < y_power - 1 {
+            return (x, 0);
+        }
+        // Only a one-bit exponent difference can round a quotient below 1 up.
+        divisor <<= 1;
+        x_power
+    };
+
+    let twice_remainder = remainder << 1;
+    let round_up = nearest
+        && (twice_remainder > divisor || (twice_remainder == divisor && quotient & 1 != 0));
+    if round_up {
+        remainder = divisor - remainder;
+        quotient = (quotient + 1) & 7;
+    }
+
+    // The integer residue and the scaled result are both exactly representable.
+    let bits = scale_binary((remainder as f64).to_bits(), power, 52, 0x7ff).0;
+    let negative = x.is_sign_negative() ^ round_up;
+    let sign = u64::from(negative) << 63;
+    let signed_quotient = if x.is_sign_negative() == y.is_sign_negative() {
+        quotient as i32
+    } else {
+        -(quotient as i32)
+    };
+    (f64::from_bits(bits | sign), signed_quotient)
+}
+
+macro_rules! remainder_functions {
+    ($float:ty, $fmod:ident, $remainder:ident, $remquo:ident) => {
+        #[no_mangle]
+        pub extern "C" fn $fmod(x: $float, y: $float) -> $float {
+            divide_remainder(f64::from(x), f64::from(y), false).0 as $float
+        }
+
+        #[no_mangle]
+        pub extern "C" fn $remainder(x: $float, y: $float) -> $float {
+            divide_remainder(f64::from(x), f64::from(y), true).0 as $float
+        }
+
+        /// # Safety
+        /// quotient must point to a writable, aligned C int.
+        #[no_mangle]
+        pub unsafe extern "C" fn $remquo(x: $float, y: $float, quotient: *mut i32) -> $float {
+            let (remainder, low_bits) = divide_remainder(f64::from(x), f64::from(y), true);
+            unsafe { quotient.write(low_bits) };
+            remainder as $float
+        }
+    };
+}
+
+remainder_functions!(f32, fmodf, remainderf, remquof);
+remainder_functions!(f64, fmod, remainder, remquo);
+remainder_functions!(f64, fmodl, remainderl, remquol);

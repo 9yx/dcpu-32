@@ -121,6 +121,15 @@ long double nextafterl(long double x, long double y);
 float nexttowardf(float x, long double y);
 double nexttoward(double x, long double y);
 long double nexttowardl(long double x, long double y);
+float fmodf(float x, float y);
+double fmod(double x, double y);
+long double fmodl(long double x, long double y);
+float remainderf(float x, float y);
+double remainder(double x, double y);
+long double remainderl(long double x, long double y);
+float remquof(float x, float y, int *quo);
+double remquo(double x, double y, int *quo);
+long double remquol(long double x, long double y, int *quo);
 #ifdef __cplusplus
 }
 #endif

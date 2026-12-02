@@ -112,7 +112,39 @@
     if (toward(-prefix##_MAX, -INFINITY) != -INFINITY || errno != ERANGE) _Exit(72); \
 } while (0)
 
+#define CHECK_REMAINDER(type, suffix, prefix) do { \
+    type (*volatile modulus)(type, type) = fmod##suffix; \
+    type (*volatile rem)(type, type) = remainder##suffix; \
+    type (*volatile with_quotient)(type, type, int *) = remquo##suffix; \
+    const type tiny = prefix##_TRUE_MIN; \
+    int q = 99; \
+    errno = EINVAL; \
+    if (modulus(-7, 4) != -3 || rem(-7, 4) != 1 || rem(1.75, 2) != -0.25 || \
+        rem(10, -4) != 2 || rem(14, 4) != -2 || rem(1, 2) != 1) _Exit(70); \
+    if (with_quotient(11, -4, &q) != -1 || q != -3 || \
+        with_quotient(30, 4, &q) != -2 || q != 0 || \
+        with_quotient(0x1p100, 3, &q) != 1 || q != 5) _Exit(69); \
+    if (modulus(7 * tiny, 4 * tiny) != 3 * tiny || \
+        with_quotient(7 * tiny, 4 * tiny, &q) != -tiny || q != 2 || \
+        with_quotient(-prefix##_MAX, tiny, &q) != 0 || q != 0) _Exit(68); \
+    type zero = rem(-8, -4); \
+    type equal = with_quotient(-4, 4, &q); \
+    if (equal != 0 || !signbit(equal) || q != -1) _Exit(62); \
+    if (zero != 0 || !signbit(zero) || !signbit(modulus(-0.0, 4)) || \
+        with_quotient(-23, INFINITY, &q) != -23 || q != 0 || errno != EINVAL) _Exit(67); \
+    if (!isnan(modulus(NAN, 0)) || !isnan(with_quotient(INFINITY, NAN, &q)) || errno != EINVAL) _Exit(66); \
+    errno = 0; \
+    if (!isnan(modulus(1, -0.0)) || errno != EDOM) _Exit(65); \
+    errno = 0; \
+    if (!isnan(rem(INFINITY, 2)) || errno != EDOM) _Exit(64); \
+    errno = 0; \
+    if (!isnan(with_quotient(1, 0, &q)) || errno != EDOM) _Exit(63); \
+} while (0)
+
 void _start(void) {
+    CHECK_REMAINDER(float, f, FLT);
+    CHECK_REMAINDER(double, , DBL);
+    CHECK_REMAINDER(long double, l, LDBL);
     CHECK_NEIGHBOR(float, f, FLT);
     CHECK_NEIGHBOR(double, , DBL);
     CHECK_NEIGHBOR(long double, l, LDBL);
