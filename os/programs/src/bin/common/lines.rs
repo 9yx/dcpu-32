@@ -1,7 +1,7 @@
 //! Buffered I/O shared by guest text utilities.
 use alloc::vec::Vec;
 use dcpu32_programs::io::write_all;
-use dcpu32_user::{read, ENOMEM};
+use dcpu32_user::{lseek, read, ENOMEM, ESPIPE, SEEK_CUR};
 
 const BLOCK: usize = 4096;
 
@@ -43,6 +43,18 @@ impl LineReader {
             self.pending.extend_from_slice(bytes);
             self.start = self.end;
         }
+    }
+
+    /// Return read-ahead bytes to a seekable input before stopping early.
+    pub fn rewind_unread(&mut self, fd: i32) -> Result<(), u32> {
+        let unread = self.end - self.start;
+        if unread != 0 {
+            match lseek(fd, -(unread as i64), SEEK_CUR) {
+                Ok(_) | Err(ESPIPE) => self.start = self.end,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 }
 

@@ -69,11 +69,22 @@ impl Matcher<'_> {
     /// Test for a match anywhere in a byte slice. The slice excludes a C
     /// terminator. A NUL byte inside it cannot be consumed by an atom.
     pub fn is_match(&mut self, input: &[u8], options: MatchOptions) -> Result<bool, u32> {
+        self.search(input, options, false)
+    }
+
+    /// Require one match to cover every byte of the input slice.
+    pub fn is_full_match(&mut self, input: &[u8], options: MatchOptions) -> Result<bool, u32> {
+        self.search(input, options, true)
+    }
+
+    fn search(&mut self, input: &[u8], options: MatchOptions, whole: bool) -> Result<bool, u32> {
         self.seen.fill(usize::MAX);
         self.seeds.truncate(0);
         for position in 0..=input.len() {
             self.work.truncate(0);
-            Self::enqueue(&mut self.seen, &mut self.work, position, 0)?;
+            if position == 0 || !whole {
+                Self::enqueue(&mut self.seen, &mut self.work, position, 0)?;
+            }
             for &pc in self.seeds.iter() {
                 Self::enqueue(&mut self.seen, &mut self.work, position, pc)?;
             }
@@ -88,7 +99,8 @@ impl Matcher<'_> {
                 self.work.truncate(self.work.len() - 1);
                 let mut enqueue = |target| Self::enqueue(&mut self.seen, &mut self.work, position, target);
                 let consumed = match self.regex.code[pc] {
-                    Instruction::Accept => return Ok(true),
+                    Instruction::Accept if !whole || byte.is_none() => return Ok(true),
+                    Instruction::Accept => false,
                     Instruction::Jump(target) => {
                         enqueue(target)?;
                         false
@@ -120,6 +132,9 @@ impl Matcher<'_> {
                 if consumed {
                     self.seeds.extend(&[pc + 1])?;
                 }
+            }
+            if whole && self.seeds.is_empty() {
+                break;
             }
         }
         Ok(false)

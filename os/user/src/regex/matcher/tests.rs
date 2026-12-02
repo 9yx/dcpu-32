@@ -57,6 +57,20 @@ fn empty_matches_and_ambiguous_loops_are_bounded_by_input_positions() {
 }
 
 #[test]
+fn whole_input_requires_one_path_to_cover_both_boundaries() {
+    let regex = Regex::compile(b"(a|abc|z)", ERE).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    let options = MatchOptions::default();
+    assert!(matcher.is_full_match(b"abc", options).unwrap());
+    assert!(matcher.is_full_match(b"a", options).unwrap());
+    assert!(!matcher.is_full_match(b"za", options).unwrap());
+    assert!(!matcher.is_full_match(b"xyz", options).unwrap());
+    assert!(matcher.is_match(b"xyz", options).unwrap());
+    let regex = Regex::compile(b"a*", ERE).unwrap();
+    assert!(regex.matcher().unwrap().is_full_match(b"", options).unwrap());
+}
+
+#[test]
 fn unsupported_backreferences_and_large_expansion_have_explicit_errors() {
     assert!(matches!(Regex::compile(br"\(a\)\1", Syntax::Basic), Err(CompileError::BackReference)));
     assert!(matches!(Regex::compile(b"((a{255}){255}){255}", ERE), Err(CompileError::Space)));
