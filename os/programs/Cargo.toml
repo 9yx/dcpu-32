@@ -51,6 +51,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "comm"
+test = false
+bench = false
+
+[[bin]]
 name = "paste"
 test = false
 bench = false
