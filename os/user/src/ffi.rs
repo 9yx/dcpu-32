@@ -1691,6 +1691,15 @@ pub unsafe extern "C" fn stat(path: *const core::ffi::c_char, output: *mut crate
 }
 
 /// # Safety
+/// The path must be a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn ftok(path: *const c_char, id: c_int) -> c_int {
+    unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|path| crate::stat::ftok(path, id))
+        .unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+}
+
+/// # Safety
 /// The path is a readable C string. A non-null output points to a writable Stat.
 #[no_mangle]
 pub unsafe extern "C" fn lstat(path: *const c_char, output: *mut crate::stat::Stat) -> c_int {

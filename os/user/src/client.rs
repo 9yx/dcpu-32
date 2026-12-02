@@ -655,6 +655,16 @@ pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub(crate) fn stat_identity(path: &[u8]) -> Result<(u32, u64), u32> {
+    if path.is_empty() {
+        return Err(crate::ENOENT);
+    }
+    stage_inspection_path(path)?;
+    let stat = stat_result(STAT_FETCH | (STAT_IDENTITY << 16), 0)?;
+    Ok((stat.st_dev, stat.st_ino))
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn fstat(fd: i32) -> Result<crate::stat::Stat, u32> {
     stat_result(FSTAT, fd)
 }

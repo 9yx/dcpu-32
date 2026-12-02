@@ -90,6 +90,9 @@ _Static_assert(_Generic(&swab, void (*)(const void *, void *, ssize_t): 1, defau
 #include <langinfo.h>
 #include <errno.h>
 #include <sys/wait.h>
+#include <sys/ipc.h>
+_Static_assert(_Generic(&ftok, key_t (*)(const char *, int): 1, default: 0) &&
+               sizeof(key_t) == 4 && IPC_PRIVATE == 0, "XSI IPC key ABI");
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <time.h>

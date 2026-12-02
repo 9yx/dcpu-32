@@ -1,16 +1,16 @@
 //! Resolve a relative pathname whose directory has no bounded absolute name.
 use super::{
     component, lookup_with_limit, AccessSubject, BlockDevice, FileSystem, FinalLink,
-    LinkPath, ResolvedEntry, SearchBase, WorkingDirectory, EXECUTE, PATH_MAX, SYMLOOP_MAX,
+    LinkPath, LookupMetadata, ResolvedEntry, SearchBase, WorkingDirectory, EXECUTE, PATH_MAX, SYMLOOP_MAX,
 };
 use crate::{ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR};
 
 pub(super) fn resolve<D: BlockDevice, T>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, original: &[u8],
-    final_link: FinalLink,
+    final_link: FinalLink, metadata: LookupMetadata,
     use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
 ) -> Result<T, u32> {
-    let mut directory = fs.start_lookup(base.directory.node())?.ok_or(ENAMETOOLONG)?;
+    let mut directory = fs.start_lookup(base.directory.node(), metadata)?.ok_or(ENAMETOOLONG)?;
     let mut input = LinkPath::new(original);
     let mut start = 0;
     let mut search_authorized = base.search_authorized;
@@ -20,7 +20,7 @@ pub(super) fn resolve<D: BlockDevice, T>(
             // Re-enter the normal namespace at its root to honor /tmp and /dev overlays.
             let root = WorkingDirectory::ROOT.relative();
             let remaining = if remaining.is_empty() { b"/" } else { remaining };
-            let found = lookup_with_limit(fs, &root, subject, remaining, final_link, SYMLOOP_MAX - input.followed)?;
+            let found = lookup_with_limit(fs, &root, subject, remaining, final_link, SYMLOOP_MAX - input.followed, metadata)?;
             return use_entry(fs, ResolvedEntry::Path(found));
         }
         let Some(part) = component(input.bytes(), start) else {
@@ -34,7 +34,7 @@ pub(super) fn resolve<D: BlockDevice, T>(
         if name == b"." {
             continue;
         }
-        let child = match fs.walk_lookup(&directory, name) {
+        let child = match fs.walk_lookup(&directory, name, metadata) {
             Err(ENOENT) if part.last => {
                 return use_entry(fs, ResolvedEntry::Anchored {
                     parent: directory.node(), parent_handle: directory.handle(), name,

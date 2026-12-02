@@ -47,6 +47,8 @@ pub(crate) const STAT_BEGIN: u32 = 23;
 pub(crate) const STAT_PATH: u32 = 24;
 pub(crate) const STAT_FETCH: u32 = 25;
 pub(crate) const FSTAT: u32 = 26;
+// In B[31:16], request only the file identity through the staged pathname.
+pub(crate) const STAT_IDENTITY: u32 = 0x8000;
 // GETDENTS uses the READ_BUFFER grant, with directory flags in B[31:16].
 pub(crate) const GETDENTS: u32 = 27;
 // CHDIR uses the staged path layout. FCHDIR takes the fd in C.

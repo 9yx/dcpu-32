@@ -605,6 +605,14 @@ fn check_symlinks(root: i32) {
     assert_eq!(lstat(b"links/shortcut"), lstat(b"links/copy"));
     assert_eq!(linkat(base, b"shortcut", base, b"peer", AT_SYMLINK_FOLLOW), Ok(()));
     assert_eq!(lstat(b"links/peer"), fstat(data));
+    let key = dcpu32_user::stat::ftok(b"links/d/data", b'A' as i32).unwrap();
+    assert_eq!(dcpu32_user::stat::ftok(b"links/peer", 0x141), Ok(key));
+    assert_eq!(dcpu32_user::stat::ftok(b"/tmp/links/shortcut", b'A' as i32), Ok(key));
+    assert_ne!(dcpu32_user::stat::ftok(b"links/peer", b'B' as i32), Ok(key));
+    assert_ne!(dcpu32_user::stat::ftok(b"links/d", b'A' as i32), Ok(key));
+    assert_eq!(unsafe { dcpu32_user::ffi::ftok(c"links/peer".as_ptr(), b'A' as i32) }, key);
+    assert_eq!(dcpu32_user::stat::ftok(b"links/peer/", b'A' as i32), Err(ENOTDIR));
+    assert_eq!(dcpu32_user::stat::ftok(b"", b'A' as i32), Err(ENOENT));
     close(data).unwrap();
     assert_eq!(renameat(base, b"door/", base, b"bad"), Err(ENOTDIR));
     assert_eq!(rmdir(b"links/door"), Err(ENOTDIR));
@@ -617,6 +625,7 @@ fn check_symlinks(root: i32) {
     symlinkat(b"b", base, b"a").unwrap();
     symlinkat(b"a", base, b"b").unwrap();
     assert_eq!(stat(b"links/a"), Err(ELOOP));
+    assert_eq!(dcpu32_user::stat::ftok(b"links/a", b'A' as i32), Err(ELOOP));
     assert_eq!(readlinkat(base, b"a", &mut buffer), Ok(1));
     assert_eq!(buffer[0], b'b');
     unlinkat(base, b"a", 0).unwrap();
@@ -797,6 +806,7 @@ fn check_permissions(root: i32) {
         assert_eq!(umask(0o027), Ok(0o027));
         setgid(22).unwrap();
         seteuid(1234).unwrap();
+        assert_eq!(dcpu32_user::stat::ftok(b"gated/alias", b'A' as i32), Err(EACCES));
         assert_eq!((getuid(), geteuid(), getgid(), getegid()), (Ok(0), Ok(1234), Ok(22), Ok(22)));
         assert_eq!(access(b"gated/file", F_OK), Ok(()));
         assert_eq!(faccessat(root, b"gated/file", F_OK, AT_EACCESS), Err(EACCES));

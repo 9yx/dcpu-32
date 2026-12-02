@@ -15,6 +15,20 @@ pub(crate) const SET_ID: u32 = S_ISUID | S_ISGID;
 pub const UTIME_NOW: i32 = (1 << 30) - 1;
 pub const UTIME_OMIT: i32 = (1 << 30) - 2;
 
+/// Derive an XSI IPC key from a file's identity and the low byte of `id`.
+/// Keys can collide, so an application must still validate IPC objects.
+#[cfg(target_arch = "dcpu32")]
+pub fn ftok(path: &[u8], id: i32) -> Result<i32, u32> {
+    let id = u32::from(id as u8);
+    if id == 0 {
+        return Err(crate::EINVAL);
+    }
+    let (device, inode) = crate::client::stat_identity(path)?;
+    let mixed = inode ^ (inode >> 24) ^ (inode >> 48) ^ u64::from(device.rotate_left(11));
+    let key = (id << 24) | (mixed as u32 & 0x00ff_ffff);
+    Ok(if key == u32::MAX { -2 } else { key as i32 })
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Timespec {

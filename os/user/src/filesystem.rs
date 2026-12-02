@@ -24,6 +24,13 @@ pub(crate) enum Node {
     Tmp(TmpNode),
 }
 
+/// Which metadata the pathname consumer needs from a remote mount.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LookupMetadata {
+    Full,
+    Identity,
+}
+
 /// Locate data or a hole when a file has one initialized prefix.
 pub(crate) fn seek_prefix(size: u64, data_end: u64, offset: u64, whence: u32) -> Result<u64, u32> {
     if offset >= size {
@@ -147,6 +154,9 @@ pub trait ArchivePort {
         Ok(false)
     }
     fn stat(&mut self, path: &[u8]) -> Result<Stat, u32>;
+    fn lookup_stat(&mut self, path: &[u8], _metadata: LookupMetadata) -> Result<Stat, u32> {
+        self.stat(path)
+    }
     fn stat_child(&mut self, _directory: RemoteHandle, _name: &[u8]) -> Result<Option<Stat>, u32> {
         Ok(None)
     }
@@ -164,10 +174,10 @@ pub trait ArchivePort {
     fn open_child(&mut self, _parent: RemoteHandle, _name: &[u8], _stat: Stat, _flags: u32) -> Result<RemoteHandle, u32> {
         Err(crate::ENOTSUP)
     }
-    fn start_lookup(&mut self, _directory: RemoteHandle) -> Result<Option<(LookupHandle, Stat, bool)>, u32> {
+    fn start_lookup(&mut self, _directory: RemoteHandle, _metadata: LookupMetadata) -> Result<Option<(LookupHandle, Stat, bool)>, u32> {
         Ok(None)
     }
-    fn walk_lookup(&mut self, _parent: LookupHandle, _name: &[u8]) -> Result<(LookupHandle, Stat, bool), u32> {
+    fn walk_lookup(&mut self, _parent: LookupHandle, _name: &[u8], _metadata: LookupMetadata) -> Result<(LookupHandle, Stat, bool), u32> {
         Err(crate::ENOTSUP)
     }
     fn read_lookup_link(&mut self, _link: LookupHandle, _output: &mut [u8]) -> Result<usize, u32> {
@@ -747,6 +757,10 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn entry(&mut self, path: &[u8]) -> Result<Node, u32> {
+        self.lookup_entry(path, LookupMetadata::Full)
+    }
+
+    pub(crate) fn lookup_entry(&mut self, path: &[u8], metadata: LookupMetadata) -> Result<Node, u32> {
         if path.is_empty() {
             Ok(Node::Archive(File::ROOT))
         } else if path == TMP_MOUNT {
@@ -758,9 +772,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         } else if let Some(port) = self.devices.as_deref_mut()
             .filter(|_| path == DEV_MOUNT || path.starts_with(DEV_PREFIX))
         {
-            port.stat(path).map(|stat| Node::Remote(stat, None))
+            port.lookup_stat(path, metadata).map(|stat| Node::Remote(stat, None))
         } else if let Some(port) = self.remote.as_deref_mut() {
-            port.stat(path).map(|stat| Node::Remote(stat, None))
+            port.lookup_stat(path, metadata).map(|stat| Node::Remote(stat, None))
         } else {
             self.archive.entry(path).map(Node::Archive)
         }
@@ -1406,6 +1420,16 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
+    pub(crate) fn resolved_metadata(&mut self, node: Node, metadata: LookupMetadata) -> Result<Stat, u32> {
+        match (metadata, node) {
+            (LookupMetadata::Identity, Node::Archive(file)) if file.is_root() && self.remote.is_some() => {
+                self.mount(false)?.lookup_stat(b"", metadata)
+            }
+            (LookupMetadata::Identity, Node::Remote(stat, _)) => Ok(stat),
+            _ => self.stat(node),
+        }
+    }
+
     pub(crate) fn seek_region(&mut self, node: Node, offset: u64, whence: u32) -> Result<u64, u32> {
         if let Node::Remote(_, Some(handle)) = node {
             if let Some(position) = self.mount(false)?.seek_region(handle, offset, whence)? {
@@ -1443,22 +1467,22 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.temp().walk_child(parent, name)
     }
 
-    pub(crate) fn start_lookup(&mut self, node: Node) -> Result<Option<LookupNode>, u32> {
+    pub(crate) fn start_lookup(&mut self, node: Node, metadata: LookupMetadata) -> Result<Option<LookupNode>, u32> {
         match node {
             Node::Tmp(node) => Ok(Some(LookupNode::Temporary(node))),
             Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
-                self.mount(false)?.start_lookup(handle)
+                self.mount(false)?.start_lookup(handle, metadata)
                     .map(|found| found.map(|(handle, stat, root)| LookupNode::Remote(handle, stat, root)))
             }
             _ => Ok(None),
         }
     }
 
-    pub(crate) fn walk_lookup(&mut self, parent: &LookupNode, name: &[u8]) -> Result<LookupNode, u32> {
+    pub(crate) fn walk_lookup(&mut self, parent: &LookupNode, name: &[u8], metadata: LookupMetadata) -> Result<LookupNode, u32> {
         match *parent {
             LookupNode::Temporary(TmpNode::ROOT) if name == b".." => Ok(LookupNode::Root),
             LookupNode::Temporary(node) => self.tmp_child(node, name).map(LookupNode::Temporary),
-            LookupNode::Remote(handle, ..) => self.mount(false)?.walk_lookup(handle, name)
+            LookupNode::Remote(handle, ..) => self.mount(false)?.walk_lookup(handle, name, metadata)
                 .map(|(handle, stat, root)| LookupNode::Remote(handle, stat, root)),
             LookupNode::Root => Err(EINVAL),
         }

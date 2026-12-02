@@ -3,7 +3,7 @@
 use crate::{
     archive::{BlockDevice, File},
     credentials::{AccessSubject, Credentials, EXECUTE},
-    filesystem::{FileSystem, LinkSource, LookupHandle, Node, RemoteEntry, RemoteObject},
+    filesystem::{FileSystem, LinkSource, LookupHandle, LookupMetadata, Node, RemoteEntry, RemoteObject},
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     stat::{Stat, S_IFLNK, S_IFMT},
     tmpfs::TmpNode,
@@ -201,11 +201,12 @@ impl Pathname {
 
     pub(crate) fn take_stat<D: BlockDevice>(
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
-        final_link: FinalLink,
+        final_link: FinalLink, metadata: LookupMetadata,
     ) -> Result<Stat, u32> {
         let path = self.consume()?;
         let subject = credentials.effective();
-        if matches!(base.directory, WorkingDirectory::Temporary(_) | WorkingDirectory::Remote(_))
+        if metadata == LookupMetadata::Full
+            && matches!(base.directory, WorkingDirectory::Temporary(_) | WorkingDirectory::Remote(_))
             && single_name(path)
         {
             let parent = base.directory.node();
@@ -216,16 +217,16 @@ impl Pathname {
                 }
             }
         }
-        match lookup(fs, base, subject, path, final_link) {
+        match lookup_with_limit(fs, base, subject, path, final_link, SYMLOOP_MAX, metadata) {
             Err(ENAMETOOLONG) if !path.starts_with(b"/") => {
-                anchored::resolve(fs, base, subject, path, final_link, |fs, entry| {
+                anchored::resolve(fs, base, subject, path, final_link, metadata, |fs, entry| {
                     let (node, _, directory, _) = entry.parts();
                     let node = node.ok_or(ENOENT)?;
                     if directory && !node.is_directory() { return Err(ENOTDIR) }
-                    fs.stat(node)
+                    fs.resolved_metadata(node, metadata)
                 })
             }
-            result => fs.stat(result?.existing()?),
+            result => fs.resolved_metadata(result?.existing()?, metadata),
         }
     }
 
@@ -474,7 +475,7 @@ fn with_relative_fallback<D: BlockDevice, T>(
 ) -> Result<T, u32> {
     match result {
         Err(ENAMETOOLONG) if !path.starts_with(b"/") => {
-            anchored::resolve(fs, base, subject, path, final_link, use_entry)
+            anchored::resolve(fs, base, subject, path, final_link, LookupMetadata::Full, use_entry)
         }
         result => use_entry(fs, result?),
     }
@@ -548,12 +549,12 @@ pub(crate) fn lookup<D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>,
     path: &[u8], final_link: FinalLink,
 ) -> Result<Resolved, u32> {
-    lookup_with_limit(fs, base, subject, path, final_link, SYMLOOP_MAX)
+    lookup_with_limit(fs, base, subject, path, final_link, SYMLOOP_MAX, LookupMetadata::Full)
 }
 
 fn lookup_with_limit<D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>,
-    path: &[u8], final_link: FinalLink, link_limit: usize,
+    path: &[u8], final_link: FinalLink, link_limit: usize, metadata: LookupMetadata,
 ) -> Result<Resolved, u32> {
     if path.is_empty() {
         return Err(ENOENT);
@@ -567,7 +568,7 @@ fn lookup_with_limit<D: BlockDevice>(
     loop {
         let parent = match enclosing {
             Some(node) => node,
-            None => fs.entry(normalized.member())?,
+            None => fs.lookup_entry(normalized.member(), metadata)?,
         };
         let Some(part) = component(input.bytes(), start) else {
             return Ok(Resolved {
@@ -590,7 +591,7 @@ fn lookup_with_limit<D: BlockDevice>(
             _ => (),
         }
         normalized.push(name)?;
-        let node = match fs.entry(normalized.member()) {
+        let node = match fs.lookup_entry(normalized.member(), metadata) {
             Ok(node) => node,
             Err(ENOENT) if part.last => {
                 return Ok(Resolved { node: None, path: normalized, directory: part.trailing, parent });

@@ -10,7 +10,7 @@ use crate::{
     config::{signed_file_size_bits, VolumeLimit},
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, NAME_MAX},
-    filesystem::{LinkSource, LookupHandle, MetadataChange, Node, RemoteEntry, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
+    filesystem::{LinkSource, LookupHandle, LookupMetadata, MetadataChange, Node, RemoteEntry, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
     pathname::AbsolutePath,
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
@@ -21,6 +21,21 @@ use crate::{
 };
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
+
+fn lookup_attributes(
+    client: &mut Client<'_, Exchange>, fid: Fid, device: u32, metadata: LookupMetadata,
+) -> Result<(Qid, Stat), u32> {
+    match metadata {
+        LookupMetadata::Full => client.getattr(fid, device),
+        LookupMetadata::Identity => {
+            let (qid, access) = client.getattr_access(fid)?;
+            let mut stat = Stat::device(device, qid.path, access.mode);
+            stat.st_uid = access.uid;
+            stat.st_gid = access.gid;
+            Ok((qid, stat))
+        }
+    }
+}
 // One root and two walking fids can be live in addition to the open files.
 const OPEN_FILES: usize = 13;
 const BOOT_INPUT: usize = OPEN_FILES;
@@ -428,14 +443,18 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn stat(&mut self, path: &[u8]) -> Result<Stat, u32> {
+        self.lookup_stat(path, LookupMetadata::Full)
+    }
+
+    fn lookup_stat(&mut self, path: &[u8], metadata: LookupMetadata) -> Result<Stat, u32> {
         let device = self.device;
         if path.is_empty() {
             let root = self.root()?;
-            let (qid, stat) = self.client.getattr(root, device)?;
+            let (qid, stat) = lookup_attributes(&mut self.client, root, device, metadata)?;
             return Ok(super::placed::mounted_stat(qid, stat));
         }
         self.with_fid(path, |client, fid| {
-            client.getattr(fid, device).map(|(qid, stat)| super::placed::mounted_stat(qid, stat))
+            lookup_attributes(client, fid, device, metadata).map(|(qid, stat)| super::placed::mounted_stat(qid, stat))
         })
     }
 
@@ -474,14 +493,14 @@ impl ArchivePort for ArchiveMount<'_> {
         self.open_walked(slot, walked, stat, flags, directory)
     }
 
-    fn start_lookup(&mut self, directory: RemoteHandle) -> Result<Option<(LookupHandle, Stat, bool)>, u32> {
+    fn start_lookup(&mut self, directory: RemoteHandle, metadata: LookupMetadata) -> Result<Option<(LookupHandle, Stat, bool)>, u32> {
         let Some(Directory::Anchor(anchor)) = self.file(directory)?.directory else { return Ok(None) };
-        self.walk_lookup(LookupHandle(anchor.0), b"").map(Some)
+        self.walk_lookup(LookupHandle(anchor.0), b"", metadata).map(Some)
     }
 
-    fn walk_lookup(&mut self, parent: LookupHandle, name: &[u8]) -> Result<(LookupHandle, Stat, bool), u32> {
+    fn walk_lookup(&mut self, parent: LookupHandle, name: &[u8], metadata: LookupMetadata) -> Result<(LookupHandle, Stat, bool), u32> {
         let (walked, _) = self.walk_from(Fid(parent.0), name)?;
-        match self.client.getattr(walked, self.device) {
+        match lookup_attributes(&mut self.client, walked, self.device, metadata) {
             Ok((qid, stat)) => Ok((LookupHandle(walked.0), super::placed::mounted_stat(qid, stat),
                                    self.root_qid.is_some_and(|root| root.path == qid.path))),
             Err(error) => {

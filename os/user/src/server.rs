@@ -29,7 +29,7 @@ use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 #[cfg(test)]
 use dcpu32_os_abi::signal::RESTART_DEFERRED;
 use dcpu32_os_abi::signal::{SIGPIPE, SIGTTIN, SIGTTOU, SIGWINCH, SIGXFSZ};
-pub use crate::filesystem::{ArchivePort, RemoteHandle};
+pub use crate::filesystem::{ArchivePort, LookupMetadata, RemoteHandle};
 
 mod locks;
 mod file_mapping;
@@ -1041,7 +1041,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             op @ (STAT_FETCH | FSTAT | FSTATAT_FETCH) if hi as usize == STAT_BYTES => {
                 let metadata = match op {
                     FSTAT if header == op => self.fstat(fd),
-                    STAT_FETCH if header == op => self.stat_at(AT_FDCWD, 0),
+                    STAT_FETCH if count == 0 || count == STAT_IDENTITY as usize => {
+                        self.stat_at(AT_FDCWD, count as u32)
+                    }
                     FSTATAT_FETCH => self.stat_at(fd as i32, count as u32),
                     _ => Err(EINVAL),
                 };
@@ -1305,13 +1307,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn stat_at(&mut self, dirfd: i32, flags: u32) -> Result<Stat, u32> {
-        let final_link = match flags {
-            0 => FinalLink::Follow,
-            AT_SYMLINK_NOFOLLOW => FinalLink::NoFollow,
+        let (final_link, metadata) = match flags {
+            0 => (FinalLink::Follow, LookupMetadata::Full),
+            AT_SYMLINK_NOFOLLOW => (FinalLink::NoFollow, LookupMetadata::Full),
+            STAT_IDENTITY => (FinalLink::Follow, LookupMetadata::Identity),
             _ => return Err(EINVAL),
         };
         let base = self.take_at_base(dirfd)?;
-        self.pathname.take_stat(&base, self.fs, self.credentials, final_link)
+        self.pathname.take_stat(&base, self.fs, self.credentials, final_link, metadata)
     }
 
     fn statvfs(&mut self, operation: u32, fd: u32) -> Result<crate::statvfs::StatVfs, u32> {
