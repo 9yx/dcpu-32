@@ -648,7 +648,8 @@ impl Kernel {
         };
         let uid = self.tasks[parent].user_ids.real;
         let processes = self.tasks.iter().enumerate().filter(|(slot, task)| {
-            !self.is_service(*slot) && task.state != State::Dead && task.user_ids.real == uid
+            !self.is_service(*slot) && task.pid == task.process_id
+                && task.state != State::Dead && task.user_ids.real == uid
         }).count();
         if processes >= dcpu32_os_abi::CHILD_MAX {
             self.tasks[SERVER].error(EAGAIN);
@@ -3622,8 +3623,11 @@ mod tests {
     #[test]
     fn user_process_limit_and_invalid_wait_arguments() {
         let mut k = boot();
+        let (sibling, _) = fork(&mut k, CLIENT);
+        k.tasks[sibling].process_id = k.tasks[CLIENT].pid;
+        k.tasks[sibling].frame.root = k.tasks[CLIENT].frame.root;
         for _ in 1..dcpu32_os_abi::CHILD_MAX {
-            fork(&mut k, CLIENT);
+            fork(&mut k, sibling);
         }
         run(&mut k, CLIENT, 1, SERVER_PID, [77; 4]);
         run(&mut k, SERVER, 2, 0, [0; 4]);
