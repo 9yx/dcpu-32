@@ -32,6 +32,7 @@ mod multibyte;
 mod options;
 mod pattern;
 mod passwd;
+mod protocol_db;
 mod queue;
 mod random;
 pub(crate) use random::reset_random_lock_in_child;

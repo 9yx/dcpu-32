@@ -34,14 +34,14 @@ $(OUT)/shell-9p.bin: image
 
 shell-image: $(OUT)/shell-9p.bin $(OUT)/shell.bin $(OUT)/shell.ustar
 
-$(OUT)/shell.ustar: image rootfs/etc/passwd rootfs/etc/group rootfs/etc/console-login
+$(OUT)/shell.ustar: image rootfs/etc/passwd rootfs/etc/group rootfs/etc/protocols rootfs/etc/console-login
 	install -d -m 755 "$(SHELL_ROOT)/bin" "$(SHELL_ROOT)/etc"
 	install -d -m 700 "$(SHELL_ROOT)/root"
 	install -m 755 $(foreach program,$(SHELL_TOOLS),"$(BINS)/$(program)") "$(SHELL_ROOT)/bin"
 	install -m 755 "$(BINS)/test" "$(SHELL_ROOT)/bin/["
-	install -m 644 rootfs/etc/passwd rootfs/etc/group rootfs/etc/console-login "$(SHELL_ROOT)/etc"
+	install -m 644 rootfs/etc/passwd rootfs/etc/group rootfs/etc/protocols rootfs/etc/console-login "$(SHELL_ROOT)/etc"
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$@" \
-	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc etc/passwd etc/group etc/console-login root
+	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc etc/passwd etc/group etc/protocols etc/console-login root
 
 shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32

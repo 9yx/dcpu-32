@@ -960,7 +960,11 @@ C
 RUSTC="$rustc" cargo build --manifest-path "$root/os/Cargo.toml" --release --locked \
     --target-dir "$out" --target "$target" -p dcpu32-user --example dcpu32c --example dcpu32crt
 bins="$out/$target/release"
-for source in "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+mkdir -p "$tmp/protocol-root/etc"
+cp "$root/os/rootfs/etc/protocols" "$tmp/protocol-root/etc/protocols"
+python3 -c 'import sys; sys.stdout.write("broken nope\nguest-test 222 alias second " + "x" * 600 + " # aliases\nfinal 223")' >> "$tmp/protocol-root/etc/protocols"
+tar --format=ustar --owner=0 --group=0 -C "$tmp/protocol-root" -cf "$tmp/protocols.ustar" etc
+for source in "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
@@ -978,7 +982,9 @@ for source in "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "
         set --
         if [ "$server" = posix-server-9p ]; then set -- --archive "$bins/archive-server"; fi
         "$out/release/os-image" "$bins/microkernel" "$tmp/c-probe" "$bins/$server" "$tmp/image.bin" "$@"
-        "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+        set --
+        if [ "$name" = protocol-db ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
+        "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 "$@" > "$tmp/out" 2> "$tmp/status"
         printf '%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         grep -q 'Halted ' "$tmp/status"
     done

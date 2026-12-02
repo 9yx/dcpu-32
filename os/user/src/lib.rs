@@ -5,6 +5,8 @@
 
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod accounts;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod protocols;
 pub mod archive;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod allocator;
