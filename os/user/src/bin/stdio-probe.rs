@@ -252,6 +252,27 @@ unsafe fn unlocked_stream() {
     __dcpu_errno_location().write(EBADF as i32);
     flockfile(stream);
     assert_eq!(ftrylockfile(stream), 0);
+    let child = fork().unwrap();
+    if child == 0 {
+        _Exit(i32::from(ftrylockfile(stream) != 0));
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+
+    use core::sync::atomic::{AtomicU32, Ordering::{Acquire, Release}};
+    static STEP: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn contend(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        let stream = argument.cast();
+        unsafe {
+            assert_ne!(ftrylockfile(stream), 0);
+            STEP.store(1, Release);
+            assert_eq!(fputc(90, stream), 90);
+            STEP.store(2, Release);
+        }
+        argument
+    }
+    let mut thread = 0;
+    assert_eq!(dcpu32_user::ffi::pthread_create(&mut thread, ptr::null(), contend, stream.cast()), 0);
+    while STEP.load(Acquire) == 0 { dcpu32_user::process::sched_yield().unwrap(); }
     let saved_stdout = stdout;
     stdout = stream;
     let wrote = putchar_unlocked(0x141);
@@ -260,6 +281,8 @@ unsafe fn unlocked_stream() {
     funlockfile(stream);
     assert_eq!(putc_unlocked(0xff, stream), 0xff);
     funlockfile(stream);
+    assert_eq!(dcpu32_user::ffi::pthread_join(thread, ptr::null_mut()), 0);
+    assert_eq!(STEP.load(Acquire), 2);
     assert_eq!(__dcpu_errno_location().read(), EBADF as i32);
 
     assert_eq!(fseek(stream, 0, SEEK_SET as i32), 0);
@@ -270,6 +293,7 @@ unsafe fn unlocked_stream() {
     stdin = saved_stdin;
     assert_eq!(read, i32::from(b'A'));
     assert_eq!(getc_unlocked(stream), 0xff);
+    assert_eq!(getc_unlocked(stream), 90);
     assert_eq!(getc_unlocked(stream), -1);
     assert_ne!(feof(stream), 0);
     assert_eq!(ferror(stream), 0);

@@ -1,9 +1,17 @@
 //! Shell command streams backed by guest pipes and the normal process API.
 
-use core::{ffi::{c_char, c_int}, ptr};
+use core::{ffi::{c_char, c_int}, ptr, sync::atomic::{AtomicI32, Ordering}};
 
-use super::{c_string, finish, free_slot, report, slot, with_closing_file, Backing, Buffering, File, EOF, READ, STREAM_MAX, WRITE};
+use super::{c_string, finish, free_slot, report, with_closing_file, Buffering, File, EOF, READ, STREAM_MAX, WRITE};
 use crate::{close, ffi::command::spawn_shell, pipe2, spawn::FileActions, EINVAL, O_CLOEXEC};
+
+// Spawn actions need only descriptors. Reading a FILE here could block
+// behind a pclose waiting for the very pipe that the child would inherit.
+static PIPE_FDS: [AtomicI32; STREAM_MAX] = [const { AtomicI32::new(-1) }; STREAM_MAX];
+
+pub(super) fn remove_pipe(index: usize) {
+    PIPE_FDS[index].store(-1, Ordering::Release);
+}
 
 /// # Safety
 /// Both arguments must be readable NUL-terminated strings. The C environment
@@ -27,13 +35,9 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
 
         let spawned = (|| {
             let mut actions = FileActions::new();
-            for index in 3..STREAM_MAX {
-                let file = unsafe { &*slot(index) };
-                if let Backing::Descriptor(fd) = file.backing {
-                    if file.child != 0 {
-                        actions.add_close(fd)?;
-                    }
-                }
+            for entry in &PIPE_FDS[3..] {
+                let fd = entry.load(Ordering::Acquire);
+                if fd >= 0 { actions.add_close(fd)?; }
             }
             actions.add_close(parent)?;
             // The same-fd case clears FD_CLOEXEC via the spawn action.
@@ -47,6 +51,7 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
         let pid = spawned.inspect_err(|_| { let _ = close(parent); })?;
         let mut file = File::new(parent, access, Buffering::Full);
         file.child = pid;
+        PIPE_FDS[reservation.0].store(parent, Ordering::Release);
         Ok(reservation.install(file))
     })(), ptr::null_mut())
 }

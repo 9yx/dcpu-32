@@ -230,6 +230,20 @@ impl Mutex {
         Self { owner: AtomicU32::new(0), depth: AtomicU32::new(0), kind: MUTEX_NORMAL }
     }
 
+    pub(crate) const fn recursive() -> Self {
+        Self { kind: MUTEX_RECURSIVE, ..Self::new() }
+    }
+
+    // Only the owner calls this, while closing a recursively locked stream.
+    pub(crate) fn keep_one_acquisition(&self) {
+        self.depth.store(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reset_in_child(&self) {
+        self.depth.store(0, Ordering::Relaxed);
+        self.owner.store(0, Ordering::Release);
+    }
+
     pub fn with_attr(attr: MutexAttr) -> Result<Self, u32> {
         let kind = attr.kind()?;
         Ok(Self { kind, ..Self::new() })

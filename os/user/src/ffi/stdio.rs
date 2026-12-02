@@ -79,7 +79,6 @@ pub struct File {
     mode: Buffering,
     orientation: Orientation,
     used: bool,
-    lock_depth: usize,
     supplied: *mut u8,
     capacity: usize,
     storage: [u8; BUFSIZ],
@@ -94,7 +93,7 @@ impl File {
     const fn with_backing(backing: Backing, access: u8, mode: Buffering) -> Self {
         Self {
             backing, child: 0, access, mode, orientation: Orientation::Unoriented,
-            used: false, lock_depth: 0, supplied: ptr::null_mut(), capacity: BUFSIZ,
+            used: false, supplied: ptr::null_mut(), capacity: BUFSIZ,
             storage: [0; BUFSIZ], state: Stream::new(),
         }
     }
@@ -156,12 +155,35 @@ fn slot(index: usize) -> *mut File {
 // has a backing, and close can block after removing the backing.
 static CLAIMED: [AtomicU32; STREAM_MAX] = [const { AtomicU32::new(0) }; STREAM_MAX];
 
+const OPEN: u32 = 2;
+static LOCKS: [crate::pthread::Mutex; STREAM_MAX] = [const { crate::pthread::Mutex::recursive() }; STREAM_MAX];
+
+pub(crate) fn reset_stream_locks_in_child() {
+    for lock in &LOCKS { lock.reset_in_child(); }
+    for state in &CLAIMED[3..] {
+        let _ = state.compare_exchange(1, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+fn published(index: usize) -> bool {
+    index < 3 || CLAIMED[index].load(Ordering::Acquire) == OPEN
+}
+
+struct StreamGuard(usize);
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        let _ = LOCKS[self.0].unlock();
+    }
+}
+
 struct Reservation(usize);
 
 impl Reservation {
     fn install(self, file: File) -> *mut File {
         let address = slot(self.0);
         unsafe { address.write(file) };
+        CLAIMED[self.0].store(OPEN, Ordering::Release);
         core::mem::forget(self); // The open stream now owns the slot.
         address
     }
@@ -180,7 +202,19 @@ fn free_slot() -> Result<Reservation, u32> {
 }
 
 fn with_file<T>(file: *mut File, action: impl FnOnce(&mut File, usize) -> Result<T, u32>) -> Result<T, u32> {
-    let index = (0..STREAM_MAX).find(|&index| slot(index) == file).ok_or(EINVAL)?;
+    let index = stream_index(file)?;
+    LOCKS[index].lock()?;
+    let _guard = StreamGuard(index);
+    unsafe { with_unlocked(index, action) }
+}
+
+fn stream_index(file: *mut File) -> Result<usize, u32> {
+    (0..STREAM_MAX).find(|&index| slot(index) == file).ok_or(EINVAL)
+}
+
+// The caller owns the stream lock or has exclusive access by contract.
+unsafe fn with_unlocked<T>(index: usize, action: impl FnOnce(&mut File, usize) -> Result<T, u32>) -> Result<T, u32> {
+    if !published(index) { return Err(EBADF); }
     let file = unsafe { &mut *slot(index) };
     if matches!(file.backing, Backing::Closed) {
         return Err(EBADF);
@@ -194,14 +228,19 @@ fn with_oriented_file<T>(
     action: impl FnOnce(&mut File, usize) -> Result<T, u32>,
 ) -> Result<T, u32> {
     with_file(stream, |file, index| {
-        if file.orientation == Orientation::Unoriented {
-            file.orientation = orientation;
-        } else if file.orientation != orientation {
-            file.state.error = true;
-            return Err(EINVAL);
-        }
+        orient(file, orientation)?;
         action(file, index)
     })
+}
+
+fn orient(file: &mut File, orientation: Orientation) -> Result<(), u32> {
+    if file.orientation == Orientation::Unoriented {
+        file.orientation = orientation;
+    } else if file.orientation != orientation {
+        file.state.error = true;
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 struct Io<'a> {
@@ -257,9 +296,22 @@ impl Descriptor for Io<'_> {
 fn flush_streams(lines_only: bool, except: Option<usize>) -> Result<(), u32> {
     let mut status = Ok(());
     for index in 0..STREAM_MAX {
-        if except == Some(index) {
+        if except == Some(index) || !published(index) {
             continue;
         }
+        // A terminal read already holds its input lock. Avoid a cycle with
+        // another reader performing the same implicit line-buffer flush.
+        if lines_only {
+            match LOCKS[index].try_lock() {
+                Ok(()) => (),
+                Err(crate::EBUSY) => continue,
+                Err(error) => return Err(error),
+            }
+        } else {
+            LOCKS[index].lock()?;
+        }
+        let _guard = StreamGuard(index);
+        if !published(index) { continue; }
         let file = unsafe { &mut *slot(index) };
         if matches!(file.backing, Backing::Closed) {
             continue;
@@ -379,6 +431,7 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
 
 fn finish(file: &mut File, index: usize) -> Result<c_int, u32> {
     let flushed = file.flush(index);
+    if file.child != 0 { process::remove_pipe(index); }
     let closed = match core::mem::replace(&mut file.backing, Backing::Closed) {
         Backing::Descriptor(fd) => crate::close(fd),
         Backing::Memory(buffer) => {
@@ -407,18 +460,14 @@ fn finish(file: &mut File, index: usize) -> Result<c_int, u32> {
 // Release only after the operation has stopped borrowing the old File,
 // including when freopen closes the original stream and fails to reopen.
 fn with_closing_file<T>(stream: *mut File, action: impl FnOnce(&mut File, usize) -> Result<T, u32>) -> Result<T, u32> {
-    let mut closed = None;
-    let result = with_file(stream, |file, index| {
+    with_file(stream, |file, index| {
         let result = action(file, index);
         if matches!(file.backing, Backing::Closed) {
-            closed = Some(index);
+            LOCKS[index].keep_one_acquisition();
+            CLAIMED[index].store(0, Ordering::Release);
         }
         result
-    });
-    if let Some(index) = closed {
-        CLAIMED[index].store(0, Ordering::Release);
-    }
-    result
+    })
 }
 
 #[no_mangle]
@@ -444,28 +493,21 @@ pub unsafe extern "C" fn fclose(stream: *mut File) -> c_int {
 /// The stream must be open.
 #[no_mangle]
 pub unsafe extern "C" fn flockfile(stream: *mut File) {
-    // The guest has one thread in each address space, so there is no waiter.
-    let _ = unsafe { ftrylockfile(stream) };
+    let _ = stream_index(stream).and_then(|index| LOCKS[index].lock());
 }
 
 /// # Safety
 /// The stream must be open.
 #[no_mangle]
 pub unsafe extern "C" fn ftrylockfile(stream: *mut File) -> c_int {
-    c_int::from(with_file(stream, |file, _| {
-        file.lock_depth = file.lock_depth.saturating_add(1);
-        Ok(())
-    }).is_err())
+    c_int::from(stream_index(stream).and_then(|index| LOCKS[index].try_lock()).is_err())
 }
 
 /// # Safety
 /// The stream must be open and owned by the caller.
 #[no_mangle]
 pub unsafe extern "C" fn funlockfile(stream: *mut File) {
-    let _ = with_file(stream, |file, _| {
-        file.lock_depth = file.lock_depth.saturating_sub(1);
-        Ok(())
-    });
+    let _ = stream_index(stream).and_then(|index| LOCKS[index].unlock());
 }
 
 #[no_mangle]
@@ -609,7 +651,10 @@ pub unsafe extern "C" fn getchar() -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn getc_unlocked(stream: *mut File) -> c_int {
-    unsafe { fgetc(stream) }
+    report(stream_index(stream).and_then(|index| unsafe { with_unlocked(index, |file, index| {
+        orient(file, Orientation::Byte)?;
+        Ok(get_byte(file, index)?.map_or(EOF, c_int::from))
+    }) }), EOF)
 }
 
 #[no_mangle]
@@ -677,7 +722,11 @@ pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn putc_unlocked(c: c_int, stream: *mut File) -> c_int {
-    unsafe { fputc(c, stream) }
+    report(stream_index(stream).and_then(|index| unsafe { with_unlocked(index, |file, index| {
+        orient(file, Orientation::Byte)?;
+        write_bytes(file, index, &[c as u8]).map_err(|(_, error)| error)?;
+        Ok(c_int::from(c as u8))
+    }) }), EOF)
 }
 
 #[no_mangle]
@@ -696,11 +745,12 @@ pub unsafe extern "C" fn fputs(input: *const c_char, stream: *mut File) -> c_int
 
 #[no_mangle]
 pub unsafe extern "C" fn puts(input: *const c_char) -> c_int {
-    let stream = unsafe { stdout };
-    if unsafe { fputs(input, stream) } == EOF {
-        return EOF;
-    }
-    unsafe { fputc(c_int::from(b'\n'), stream) }
+    report(with_oriented_file(unsafe { stdout }, Orientation::Byte, |file, index| {
+        let bytes = unsafe { c_string(input) }?;
+        write_bytes(file, index, bytes).map_err(|(_, error)| error)?;
+        write_bytes(file, index, b"\n").map_err(|(_, error)| error)?;
+        Ok(c_int::from(b'\n'))
+    }), EOF)
 }
 
 fn seek(stream: *mut File, offset: i64, whence: c_int) -> Result<(), u32> {
@@ -763,8 +813,12 @@ pub unsafe extern "C" fn fsetpos(stream: *mut File, position: *const i64) -> c_i
 
 #[no_mangle]
 pub unsafe extern "C" fn rewind(stream: *mut File) {
-    let _ = unsafe { fseeko(stream, 0, SEEK_SET as c_int) };
-    unsafe { clearerr(stream) };
+    report(with_file(stream, |file, index| {
+        let result = file.with_io(index, |state, io, buffer, _| state.seek(io, buffer, 0, SEEK_SET));
+        file.state.eof = false;
+        file.state.error = false;
+        result
+    }), ());
 }
 
 #[no_mangle]
