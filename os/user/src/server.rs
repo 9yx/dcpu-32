@@ -85,8 +85,6 @@ struct ProcessFiles {
     file_size: Rlimit,
     cwd: WorkingDirectory,
     credentials: Credentials,
-    pathname: Pathname,
-    exec: ExecTransfer,
     pipe: PipeState,
     poll: PollRequest,
     socket_wait: Option<SocketWait>,
@@ -103,8 +101,6 @@ impl ProcessFiles {
             file_size: Rlimit::UNLIMITED,
             cwd: WorkingDirectory::ROOT,
             credentials: Credentials::BOOT,
-            pathname: Pathname::new(),
-            exec: ExecTransfer::new(),
             pipe: PipeState::new(),
             poll: PollRequest::new(),
             socket_wait: None,
@@ -115,10 +111,31 @@ impl ProcessFiles {
     }
 }
 
-/// The kernel authenticates the caller. Descriptors and incomplete pathname
-/// requests belong to that process. Terminal attributes belong to the device.
+struct TaskTransfer {
+    endpoint: u32,
+    process: u32,
+    pathname: Pathname,
+    exec: ExecTransfer,
+}
+
+impl TaskTransfer {
+    const fn new() -> Self {
+        Self { endpoint: 0, process: 0, pathname: Pathname::new(), exec: ExecTransfer::new() }
+    }
+
+    fn reset<D: BlockDevice>(&mut self, fs: &mut FileSystem<'_, D>) {
+        self.endpoint = 0;
+        self.process = 0;
+        self.pathname = Pathname::new();
+        self.exec.reset(fs);
+    }
+}
+
+/// Descriptors and working directories belong to the process.
+/// Multipart transfers belong to the authenticated task.
 pub struct Server<'a, D: BlockDevice = NoDisk> {
     processes: [ProcessFiles; MAX_TASKS],
+    transfers: [TaskTransfer; MAX_TASKS],
     files: OpenFiles,
     fork_caller: fn(u32) -> Result<u32, u32>,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
@@ -200,6 +217,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal_access: |_, _| Ok(()),
             scratch,
             processes: [const { ProcessFiles::new() }; MAX_TASKS],
+            transfers: [const { TaskTransfer::new() }; MAX_TASKS],
             files: OpenFiles::new(),
             fork_caller,
             terminal: Terminal::new(),
@@ -395,15 +413,20 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let Some(slot) = task_slot(process_id).filter(|&slot| slot != SERVER_SLOT) else {
             return Some([EINVAL, 0, 0, 0]);
         };
+        let Some(endpoint_slot) = task_slot(caller).filter(|&slot| slot != SERVER_SLOT) else {
+            return Some([EINVAL, 0, 0, 0]);
+        };
         // Allocation and free-space accounting both need the references
         // held by pending executable reads and working directories.
         let operation = request[0] & 0xffff;
         let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT
             | SHM_OPEN | SEM_OPEN | MQ_OPEN | SYMLINKAT | SOCKET_BIND | STATVFS_FETCH | FSTATVFS)
-            || (operation == OPEN_CHUNK && self.processes[slot].pathname.flags & O_CREAT != 0)
+            || (operation == OPEN_CHUNK && self.transfers[endpoint_slot].endpoint == caller
+                && self.transfers[endpoint_slot].process == process_id
+                && self.transfers[endpoint_slot].pathname.flags & O_CREAT != 0)
         {
-            self.processes.iter().fold(0, |pins, process| {
-                pins | process.exec.tmp_pin() | process.cwd.tmp_pin()
+            self.processes.iter().zip(&self.transfers).fold(0, |pins, (process, transfer)| {
+                pins | transfer.exec.tmp_pin() | process.cwd.tmp_pin()
             })
         } else {
             0
@@ -431,8 +454,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
-        // The remaining handlers still keep in-flight requests in process slots.
-        if caller != process_id {
+        // These requests complete immediately using shared process data and task-local transfers.
+        let sibling = caller != process_id;
+        if sibling && !matches!(operation, STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
+            | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD)
+        {
             return Some([ENOSYS, 0, 0, 0]);
         }
         if NamedQueueService::handles(operation) {
@@ -663,6 +689,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
         }
         let size_limit = FileSizeLimit::new(process.file_size.rlim_cur);
+        let transfer = &mut self.transfers[endpoint_slot];
+        if transfer.endpoint != caller || transfer.process != process_id {
+            transfer.reset(&mut self.fs);
+            transfer.endpoint = caller;
+            transfer.process = process_id;
+        }
         let mut request_context = Request {
             files: &mut self.files,
             descriptors: &mut process.descriptors,
@@ -670,8 +702,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             size_limit,
             cwd: &mut process.cwd,
             credentials: &mut process.credentials,
-            pathname: &mut process.pathname,
-            exec: &mut process.exec,
+            pathname: &mut transfer.pathname,
+            exec: &mut transfer.exec,
             shared_exec_prepared: &mut self.shared_exec_prepared,
             fifo_wait: &mut process.fifo_wait,
             process_pins,
@@ -716,6 +748,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             };
         }
         let reply = request_context.dispatch(caller, request, put, get);
+        if sibling {
+            return Some(reply);
+        }
         if let Some(wait) = request_context.output_wait {
             let pending = match wait {
                 OutputWait::Write => &mut self.terminal_writers,
@@ -748,8 +783,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     self.fs.release_remote(handle);
                 }
                 process.cwd = WorkingDirectory::ROOT;
-                process.pathname = Pathname::new();
-                process.exec.reset(&mut self.fs);
+                for transfer in self.transfers.iter_mut().filter(|transfer| transfer.process == pid) {
+                    transfer.reset(&mut self.fs);
+                }
                 process.pipe.reset();
                 process.socket_wait = None;
                 process.socket_deadline = None;
@@ -1002,8 +1038,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.file_size = file_size;
         old.cwd = cwd;
         old.credentials = credentials;
-        old.pathname = Pathname::new();
-        old.exec.reset(&mut self.fs);
+        self.transfers[slot].reset(&mut self.fs);
         old.pipe.reset();
         old.socket_wait = None;
         old.socket_deadline = None;
@@ -2970,6 +3005,44 @@ mod tests {
         assert_eq!(call(1, 1, [CLOSE, 3, 0, 0]), Some([0; 4]));
         assert_eq!(call(3, 1, [CLOSE, 3, 0, 0]), Some([EBADF, 0, 0, 0]));
         assert_eq!(call(3, 1, [DUP, 2, 0, 0]), Some([0, 3, 0, 0]));
+    }
+
+    #[test]
+    fn sibling_path_transfers_are_independent_and_share_the_working_directory() {
+        let mut ram = [0; 64 * 1024];
+        let mut scratch = [];
+        let mut server = Server::with_process_ops(NoDisk, |_| panic!(), |_, _, _| panic!(), &mut scratch)
+            .with_tmpfs(&mut ram).with_buffer_copy(|endpoint, bytes| {
+                let mode_offset = core::mem::offset_of!(Stat, st_mode);
+                let mode = u32::from_ne_bytes(bytes[mode_offset..mode_offset + 4].try_into().unwrap());
+                assert_eq!(mode & crate::stat::S_IFMT, match endpoint {
+                    1 => crate::stat::S_IFDIR,
+                    3 => crate::stat::S_IFREG,
+                    _ => panic!("unexpected reply endpoint {endpoint}"),
+                });
+                Ok(())
+            });
+        let mut call = |endpoint, request| {
+            server.request_for_process(endpoint, 1, request, |_| panic!(), |_| panic!())
+        };
+        let tmp = u32::from_le_bytes(*b"/tmp");
+        let file = u32::from_le_bytes(*b"file");
+        assert_eq!(call(1, [OPEN_BEGIN | 9 << 16, O_CREAT | crate::O_WRONLY, 0o600, 0]), Some([0; 4]));
+        assert_eq!(call(1, [OPEN_CHUNK | 8 << 16, 0, tmp, u32::from_le_bytes(*b"/fil")]), Some([0; 4]));
+        assert_eq!(call(1, [OPEN_CHUNK | 1 << 16, 8, u32::from(b'e'), 0]), Some([0, 3, 0, 0]));
+        assert_eq!(call(3, [CHDIR_BEGIN | 4 << 16, 0, 0, 0]), Some([0; 4]));
+        assert_eq!(call(3, [CHDIR_PATH | 4 << 16, 0, tmp, 0]), Some([0; 4]));
+
+        assert_eq!(call(1, [STAT_BEGIN | 1 << 16, 0, 0, 0]), Some([0; 4]));
+        assert_eq!(call(3, [STAT_BEGIN | 4 << 16, 0, 0, 0]), Some([0; 4]));
+        assert_eq!(call(1, [STAT_PATH | 1 << 16, 0, u32::from(b'.'), 0]), Some([0; 4]));
+        assert_eq!(call(3, [STAT_PATH | 4 << 16, 0, file, 0]), Some([0; 4]));
+        let fetch = [STAT_FETCH, 0, 0, STAT_BYTES as u32];
+        assert_eq!(call(3, fetch), Some([0; 4]));
+        assert_eq!(call(1, fetch), Some([0; 4]));
+
+        assert_eq!(call(3, [STAT_BEGIN | 4 << 16, 0, 0, 0]), Some([0; 4]));
+        assert_eq!(call(3 + MAX_TASKS as u32, [STAT_PATH | 4 << 16, 0, file, 0]), Some([EINVAL, 0, 0, 0]));
     }
 
     #[test]
