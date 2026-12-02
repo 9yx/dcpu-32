@@ -80,6 +80,72 @@ pub unsafe extern "C" fn bsearch(
     ptr::null_mut()
 }
 
+/// # Safety
+/// The count must be readable. The array must contain that many readable
+/// elements of `width` bytes. The key and elements must be valid for the
+/// comparator, which must preserve the count and storage.
+#[no_mangle]
+pub unsafe extern "C" fn lfind(
+    key: *const c_void,
+    base: *const c_void,
+    count: *mut usize,
+    width: usize,
+    compare: Compare,
+) -> *mut c_void {
+    let count = unsafe { count.read() };
+    if !valid_elements(count, width) {
+        return ptr::null_mut();
+    }
+    unsafe { find_element(key, base, count, width, compare) }.cast_mut()
+}
+
+/// # Safety
+/// The arguments must meet the requirements of [lfind]. The count must
+/// also be writable. In the absence of a match, the array must have room
+/// for one more element, and the key must be readable for `width` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lsearch(
+    key: *const c_void,
+    base: *mut c_void,
+    count: *mut usize,
+    width: usize,
+    compare: Compare,
+) -> *mut c_void {
+    let len = unsafe { count.read() };
+    if !valid_elements(len, width) {
+        return ptr::null_mut();
+    }
+    let found = unsafe { find_element(key, base, len, width, compare) };
+    if !found.is_null() {
+        return found.cast_mut();
+    }
+    if !valid_elements(len + 1, width) {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let entry = base.cast::<u8>().add(len * width);
+        ptr::copy(key.cast::<u8>(), entry, width);
+        count.write(len + 1);
+        entry.cast()
+    }
+}
+
+unsafe fn find_element(
+    key: *const c_void,
+    base: *const c_void,
+    count: usize,
+    width: usize,
+    compare: Compare,
+) -> *const c_void {
+    for index in 0..count {
+        let entry = unsafe { base.cast::<u8>().add(index * width).cast() };
+        if unsafe { compare(key, entry) } == 0 {
+            return entry;
+        }
+    }
+    ptr::null()
+}
+
 fn valid_elements(count: usize, width: usize) -> bool {
     width != 0 && count.checked_mul(width).is_some_and(|bytes| bytes <= isize::MAX as usize)
 }

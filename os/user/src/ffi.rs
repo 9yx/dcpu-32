@@ -22,6 +22,7 @@ mod multibyte;
 mod options;
 mod pattern;
 mod passwd;
+mod queue;
 mod semaphore;
 mod socket_message;
 mod statvfs;
@@ -35,7 +36,7 @@ mod walk;
 mod wctype;
 mod wide_strings;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
-pub use array::{bsearch, qsort, qsort_r};
+pub use array::{bsearch, lfind, lsearch, qsort, qsort_r};
 pub use calendar::{
     asctime, ctime, getdate, gmtime, gmtime_r, localtime, localtime_r, mktime, strftime,
     strftime_l, strptime, tzset, wcsftime, Tm, GETDATE_ERR, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
@@ -59,6 +60,7 @@ pub use multibyte::*;
 pub use options::{getopt, optarg, opterr, optind, optopt};
 pub use passwd::{getpwnam, getpwnam_r, getpwuid, getpwuid_r, Passwd};
 pub use pattern::fnmatch;
+pub use queue::{insque, remque};
 pub use semaphore::*;
 pub use socket_message::{recvmsg, sendmsg, MsgHdr};
 pub(crate) use exec::encode_c_arguments;

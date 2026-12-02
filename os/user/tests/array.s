@@ -1,4 +1,4 @@
-; Independent C ABI caller for qsort, qsort_r and bsearch.
+; Independent C ABI caller for sorting, searching and intrusive queues.
 .text
 .globl _start
 _start:
@@ -72,6 +72,148 @@ found:
     CALL memcmp
     BNE A, ZERO, fail
 
+    ; Empty array. The comparator must not be called.
+    LA A, entry
+    LA B, table
+    LA C, count
+    LI X, 3
+    LA Y, fail
+    STW Y, [SP+16]
+    CALL lfind
+    BNE A, ZERO, fail
+
+    LA A, entry
+    LA B, table
+    LA C, count
+    LI X, 3
+    LA Y, fail
+    STW Y, [SP+16]
+    CALL lsearch
+    LA B, table
+    BNE A, B, fail
+    LA B, count
+    LDW B, [B]
+    LI C, 1
+    BNE B, C, fail
+    LA B, entry
+    LI C, 3
+    CALL memcmp
+    BNE A, ZERO, fail
+
+    ; A nonzero comparator result leaves the count and next slot untouched.
+    LA A, other
+    LA B, table
+    LA C, count
+    LI X, 3
+    LA Y, compare_linear
+    STW Y, [SP+16]
+    CALL lfind
+    BNE A, ZERO, fail
+    LA B, count
+    LDW B, [B]
+    LI C, 1
+    BNE B, C, fail
+    LA B, table
+    LDBU B, [B+3]
+    LI C, 255
+    BNE B, C, fail
+
+    LA A, other
+    LA B, table
+    LA C, count
+    LI X, 3
+    LA Y, compare_linear
+    STW Y, [SP+16]
+    CALL lsearch
+    LA B, table
+    ADDI B, B, 3
+    BNE A, B, fail
+    LA B, other
+    LI C, 3
+    CALL memcmp
+    BNE A, ZERO, fail
+
+    LA A, other
+    LA B, table
+    LA C, count
+    LI X, 3
+    LA Y, compare_linear
+    STW Y, [SP+16]
+    CALL lsearch
+    LA B, table
+    ADDI B, B, 3
+    BNE A, B, fail
+    LA B, count
+    LDW B, [B]
+    LI C, 2
+    BNE B, C, fail
+
+    LA A, other
+    LA B, table
+    LA C, count
+    LI X, 3
+    LA Y, compare_linear
+    STW Y, [SP+16]
+    CALL lfind
+    LA B, table
+    ADDI B, B, 3
+    BNE A, B, fail
+
+    LA A, first
+    SET B, ZERO
+    CALL insque
+    LA A, first
+    LDW B, [A]
+    BNE B, ZERO, fail
+    LDW C, [A+4]
+    BNE C, ZERO, fail
+    LA A, last
+    LA B, first
+    CALL insque
+    LA A, middle
+    LA B, first
+    CALL insque
+    LA A, first
+    LA B, linear
+    LI C, 36
+    CALL memcmp
+    BNE A, ZERO, fail
+    LA A, middle
+    CALL remque
+    LA A, first
+    LDW B, [A]
+    LA C, last
+    BNE B, C, fail
+    LDW B, [C+4]
+    BNE B, A, fail
+    CALL remque
+    LA B, last
+    LDW B, [B+4]
+    BNE B, ZERO, fail
+
+    ; Use the same detached element in a circular list.
+    LA A, middle
+    LA B, ring
+    CALL insque
+    LA A, ring
+    LA B, middle
+    LDW C, [A]
+    BNE C, B, fail
+    LDW C, [A+4]
+    BNE C, B, fail
+    LDW C, [B]
+    BNE C, A, fail
+    LDW C, [B+4]
+    BNE C, A, fail
+    SET A, B
+    CALL remque
+    LA A, ring
+    LDW B, [A]
+    BNE B, A, fail
+    LDW B, [A+4]
+    BNE B, A, fail
+    CALL remque
+
     LI A, 1
     LA B, success
     LI C, 9
@@ -86,6 +228,13 @@ compare_key:
     LA C, key
     BNE A, C, fail
     JMP compare_right
+compare_linear:
+    LA C, other
+    BNE A, C, fail
+    LDBU A, [A]
+    LDBU B, [B]
+    SUB A, A, B
+    RET
 compare_missing:
     LA C, missing
     BNE A, C, fail
@@ -132,6 +281,10 @@ descending:
     .byte 254, 9,91,249, 7,71,250, 7,71,250, 4,41,251, 2,21,252, 0,1,253, 246
 sort_context:
     .byte 1
+entry:
+    .byte 11,12,13
+other:
+    .byte 14,15,16
 
 .data
 before:
@@ -139,3 +292,20 @@ before:
 records:
     .byte 7,71,250, 4,41,251, 9,91,249, 0,1,253, 7,71,250, 2,21,252
     .byte 246
+table:
+    .byte 255,255,255,255,255,255
+.balign 4
+count:
+    .long 0
+first:
+    .long -1, -1, 21
+middle:
+    .long -1, -1, 22
+last:
+    .long -1, -1, 23
+linear:
+    .long middle, 0, 21
+    .long last, first, 22
+    .long 0, middle, 23
+ring:
+    .long ring, ring
