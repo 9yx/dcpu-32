@@ -678,7 +678,7 @@ with TemporaryDirectory() as directory:
         run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
         mapped_volume = disk.read_bytes()
         for option in (b"", b" fdatasync", b" rsync-data", b" rsync-file", b" sync",
-                       b" worker-fsync", b" worker-fdatasync", b" worker-sync"):
+                       b" worker-fsync", b" worker-fdatasync", b" worker-sync", b" worker-msync"):
             disk.write_bytes(mapped_volume)
             check_mapped_writeback(prefix, profile, option)
             run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)

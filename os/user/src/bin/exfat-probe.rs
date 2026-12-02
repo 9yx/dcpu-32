@@ -801,6 +801,7 @@ enum MappedSync {
     WorkerFile,
     WorkerData,
     WorkerFilesystems,
+    WorkerMapping,
     ReadData,
     ReadFile,
     Filesystems,
@@ -814,6 +815,7 @@ impl MappedSync {
             Some(b"worker-fsync") => Self::WorkerFile,
             Some(b"worker-fdatasync") => Self::WorkerData,
             Some(b"worker-sync") => Self::WorkerFilesystems,
+            Some(b"worker-msync") => Self::WorkerMapping,
             Some(b"rsync-data") => Self::ReadData,
             Some(b"rsync-file") => Self::ReadFile,
             Some(b"sync") => Self::Filesystems,
@@ -894,19 +896,35 @@ fn check_mapped_writeback(sync: MappedSync) -> ! {
     match sync {
         MappedSync::Msync => msync(view, MAPPED_SIZE, MS_SYNC).unwrap(),
         MappedSync::Fdatasync => fdatasync(reader).unwrap(),
-        MappedSync::WorkerFile | MappedSync::WorkerData | MappedSync::WorkerFilesystems => {
+        MappedSync::WorkerFile | MappedSync::WorkerData | MappedSync::WorkerFilesystems | MappedSync::WorkerMapping => {
             extern "C" fn flush(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
-                let (mode, fd) = unsafe { *arg.cast::<(MappedSync, i32)>() };
+                let (mode, fd, view) = unsafe { *arg.cast::<(MappedSync, i32, *mut u8)>() };
                 match mode {
                     MappedSync::WorkerFile => fsync(fd),
                     MappedSync::WorkerData => fdatasync(fd),
                     MappedSync::WorkerFilesystems => dcpu32_user::sync(),
+                    MappedSync::WorkerMapping => {
+                        use dcpu32_user::vm::{munmap, MAP_PRIVATE};
+                        let rw = PROT_READ | PROT_WRITE;
+                        unsafe {
+                            assert_eq!(mmap(ptr::null_mut(), MAPPED_SIZE, rw, MAP_SHARED, fd, 0), Err(dcpu32_user::EACCES));
+                            let shared = mmap(ptr::null_mut(), MAPPED_SIZE, PROT_READ, MAP_SHARED, fd, 0).unwrap();
+                            let private = mmap(ptr::null_mut(), MAPPED_SIZE, rw, MAP_PRIVATE, fd, 0).unwrap();
+                            assert_eq!(private.add(511).read_volatile(), b'A');
+                            private.add(511).write_volatile(b'P');
+                            assert_eq!(shared.add(511).read_volatile(), b'A');
+                            assert_eq!(msync(view.add(1), MAPPED_SIZE, MS_SYNC), Err(dcpu32_user::EINVAL));
+                            msync(view, MAPPED_SIZE, MS_SYNC).unwrap();
+                            munmap(private, MAPPED_SIZE).unwrap();
+                            munmap(shared, MAPPED_SIZE)
+                        }
+                    }
                     _ => unreachable!(),
                 }.unwrap();
                 ptr::null_mut()
             }
 
-            let mut args = (sync, reader);
+            let mut args = (sync, reader, view);
             let mut thread = 0;
             unsafe {
                 assert_eq!(dcpu32_user::ffi::pthread_create(&mut thread, ptr::null(), flush, ptr::addr_of_mut!(args).cast()), 0);
