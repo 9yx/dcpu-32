@@ -960,7 +960,7 @@ C
 RUSTC="$rustc" cargo build --manifest-path "$root/os/Cargo.toml" --release --locked \
     --target-dir "$out" --target "$target" -p dcpu32-user --example dcpu32c --example dcpu32crt
 bins="$out/$target/release"
-for source in "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+for source in "$root/os/user/tests/math-round.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     set --

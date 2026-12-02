@@ -31,4 +31,29 @@ typedef double double_t;
 #define islessgreater(x, y) __builtin_islessgreater((x), (y))
 #define isunordered(x, y) __builtin_isunordered((x), (y))
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+float fabsf(float x);
+double fabs(double x);
+long double fabsl(long double x);
+float copysignf(float x, float y);
+double copysign(double x, double y);
+long double copysignl(long double x, long double y);
+float ceilf(float x);
+double ceil(double x);
+long double ceill(long double x);
+float floorf(float x);
+double floor(double x);
+long double floorl(long double x);
+float truncf(float x);
+double trunc(double x);
+long double truncl(long double x);
+float roundf(float x);
+double round(double x);
+long double roundl(long double x);
+#ifdef __cplusplus
+}
+#endif
+
 #endif

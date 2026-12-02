@@ -27,6 +27,7 @@ pub use network_order::{htonl, htons, ntohl, ntohs};
 mod libgen;
 pub use libgen::{basename, dirname};
 mod locale;
+mod math;
 mod multibyte;
 mod options;
 mod pattern;
