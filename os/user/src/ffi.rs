@@ -364,6 +364,26 @@ pub extern "C" fn pthread_equal(left: u32, right: u32) -> c_int {
     c_int::from(left == right)
 }
 
+/// # Safety
+/// A non-null result must point to a writable pointer on successful return.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_join(thread: u32, result: *mut *mut c_void) -> c_int {
+    match crate::pthread::thread_join(thread) {
+        Ok(value) => {
+            if !result.is_null() {
+                unsafe { result.write(value as usize as *mut c_void) };
+            }
+            0
+        }
+        Err(errno) => errno as c_int,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn pthread_detach(thread: u32) -> c_int {
+    crate::pthread::thread_detach(thread).err().unwrap_or(0) as c_int
+}
+
 #[no_mangle]
 pub extern "C" fn getpid() -> c_int {
     match client_getpid() {

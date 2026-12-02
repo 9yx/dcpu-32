@@ -39,6 +39,11 @@ fn check_types() {
         let old_errno = errno.read();
         errno.write(53);
         let thread = ffi::pthread_self();
+        let mut result = errno.cast();
+        assert_eq!(ffi::pthread_join(thread, &mut result), EDEADLK as i32);
+        assert_eq!(result, errno.cast());
+        assert_eq!(ffi::pthread_join(0, ptr::null_mut()), dcpu32_user::ESRCH as i32);
+        assert_eq!(ffi::pthread_detach(0), dcpu32_user::ESRCH as i32);
         assert_ne!(ffi::pthread_equal(thread, dcpu32_user::pthread::thread_self()), 0);
         assert_eq!(errno.read(), 53);
         assert_eq!(ffi::pthread_mutexattr_init(c_attr.as_mut_ptr()), 0);

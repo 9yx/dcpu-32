@@ -34,6 +34,25 @@ pub fn thread_self() -> u32 {
     task_id().unwrap_or(1)
 }
 
+fn thread_operation(op: u32, thread: u32) -> Result<u32, u32> {
+    let reply = invoke(op, thread, [0; 4]);
+    match (reply.status, reply.words[0]) {
+        (0, value) => Ok(value),
+        (_, 0) => Err(crate::ENOSYS),
+        (_, errno) => Err(errno),
+    }
+}
+
+/// Wait for a joinable worker and collect its pointer-sized exit value.
+pub fn thread_join(thread: u32) -> Result<u32, u32> {
+    thread_operation(dcpu32_os_abi::process::JOIN_THREAD, thread)
+}
+
+/// Release the worker's result when it exits, or immediately if it already exited.
+pub fn thread_detach(thread: u32) -> Result<(), u32> {
+    thread_operation(dcpu32_os_abi::process::DETACH_THREAD, thread).map(|_| ())
+}
+
 fn word_clock(clock: i32) -> Result<u32, u32> {
     match clock {
         CLOCK_REALTIME => Ok(REALTIME),
