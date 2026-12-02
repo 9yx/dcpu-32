@@ -3,9 +3,12 @@ import subprocess
 import sys
 
 emulator, image = sys.argv[1:]
+# This probe includes multiple fork and signal round trips. Both kernel
+# receive ABIs can complete successfully after the former 40M-step limit.
+step_limit = "64000000"
 for cache in ([], ["--no-cache"]):
     result = subprocess.run(
-        [emulator, "run", image, "40000000", "--ram-mib", "16", *cache],
+        [emulator, "run", image, step_limit, "--ram-mib", "16", *cache],
         capture_output=True,
     )
     assert result.returncode == 0, result

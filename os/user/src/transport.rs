@@ -195,6 +195,22 @@ pub fn receive_event_with_deadlines(
     watch_uart: bool, deadline: Option<u64>, deadline_first: bool,
     realtime: Option<u64>,
 ) -> Option<ServerEvent> {
+    receive_event_identity(watch_uart, deadline, deadline_first, realtime, false)
+        .map(|(event, _)| event)
+}
+
+/// Return an event and the sender's process ID, or zero for a kernel event.
+pub fn receive_process_event_until(
+    watch_uart: bool, deadline: Option<u64>, deadline_first: bool,
+    realtime: Option<u64>,
+) -> Option<(ServerEvent, u32)> {
+    receive_event_identity(watch_uart, deadline, deadline_first, realtime, true)
+}
+
+fn receive_event_identity(
+    watch_uart: bool, deadline: Option<u64>, deadline_first: bool,
+    realtime: Option<u64>, process_identity: bool,
+) -> Option<(ServerEvent, u32)> {
     let mut interest = u32::from(watch_uart) * RECEIVE_UART;
     if deadline.is_some() {
         interest |= RECEIVE_DEADLINE;
@@ -207,10 +223,25 @@ pub fn receive_event_with_deadlines(
         interest |= RECEIVE_REALTIME_DEADLINE;
     }
     let realtime = realtime.unwrap_or(0);
-    let reply = invoke(RECEIVE_EVENT, (realtime >> 32) as u32, [
+    let args = [
         interest, deadline as u32, (deadline >> 32) as u32, realtime as u32,
-    ]);
-    (reply.status == 0).then(|| match (reply.endpoint, reply.words[1]) {
+    ];
+    let endpoint = (realtime >> 32) as u32;
+    let reply = if process_identity {
+        let reply = invoke(dcpu32_os_abi::process::RECEIVE_PROCESS_EVENT, endpoint, args);
+        if reply.status == -1 && reply.words[0] == 0 {
+            invoke(RECEIVE_EVENT, endpoint, args)
+        } else {
+            reply
+        }
+    } else {
+        invoke(RECEIVE_EVENT, endpoint, args)
+    };
+    if reply.status < 0 {
+        return None;
+    }
+    let process = if reply.status == 0 { reply.endpoint } else { reply.status as u32 };
+    let event = match (reply.endpoint, reply.words[1]) {
         (0, EVENT_INTERRUPT) => ServerEvent::Interrupt(reply.words[0]),
         (0, EVENT_UART) => ServerEvent::Uart,
         (0, EVENT_TTY_RECHECK) => ServerEvent::TerminalRecheck,
@@ -222,7 +253,8 @@ pub fn receive_event_with_deadlines(
         }
         (0, _) => ServerEvent::Exit(reply.words[0]),
         (pid, _) => ServerEvent::Call(pid, reply.words),
-    })
+    };
+    Some((event, process))
 }
 
 pub fn defer_reply(caller: u32) -> bool {

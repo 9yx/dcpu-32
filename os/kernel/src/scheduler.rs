@@ -693,9 +693,15 @@ impl Kernel {
             words[2] = 0;
             words[3] = self.tasks[caller].vector.total;
         }
+        // The receive trap remains in the frame until a call or event completes it.
+        let process = if self.tasks[server].frame.regs[EX] == process_abi::RECEIVE_PROCESS_EVENT {
+            self.tasks[caller].process_id
+        } else {
+            0
+        };
         self.tasks[server]
             .frame
-            .complete(0, self.tasks[caller].pid, words);
+            .complete(process, self.tasks[caller].pid, words);
         self.tasks[server].state = State::Ready;
         self.tasks[caller].state = State::AwaitingReply;
         self.reply_owner[server] = Some(caller);
@@ -1283,7 +1289,7 @@ impl Kernel {
                 }
             }
             (2, receiver) if self.is_service(receiver) => self.receive(receiver, Receive::Plain),
-            (RECEIVE_EVENT, SERVER) => {
+            (RECEIVE_EVENT | process_abi::RECEIVE_PROCESS_EVENT, SERVER) => {
                 use dcpu32_os_abi::RECEIVE_REALTIME_DEADLINE;
                 let interest = frame.regs[B];
                 if interest & !(RECEIVE_UART | RECEIVE_DEADLINE | RECEIVE_DEADLINE_FIRST | RECEIVE_REALTIME_DEADLINE) != 0
@@ -1522,6 +1528,36 @@ mod tests {
         let (child, child_id) = fork(&mut kernel, sibling);
         assert_eq!(kernel.tasks[child].parent, parent);
         assert_eq!(kernel.tasks[child].process_id, child_id);
+    }
+
+    #[test]
+    fn process_event_receive_attests_pid_but_replies_still_target_the_sending_task() {
+        let mut kernel = boot();
+        let process = kernel.tasks[CLIENT].pid;
+        let (sibling, endpoint) = fork(&mut kernel, CLIENT);
+        kernel.tasks[sibling].process_id = process;
+        let request = [11, u32::MAX, 33, 44];
+        for receive_first in [false, true] {
+            if receive_first {
+                run(&mut kernel, SERVER, process_abi::RECEIVE_PROCESS_EVENT, 0, [0; 4]);
+                run(&mut kernel, sibling, 1, SERVER_PID, request);
+            } else {
+                run(&mut kernel, sibling, 1, SERVER_PID, request);
+                run(&mut kernel, SERVER, process_abi::RECEIVE_PROCESS_EVENT, 0, [0; 4]);
+            }
+            assert_eq!(kernel.tasks[SERVER].frame.regs[EX], process);
+            assert_eq!(kernel.tasks[SERVER].frame.regs[A], endpoint);
+            assert_eq!(kernel.tasks[SERVER].frame.payload(), request);
+            run(&mut kernel, SERVER, 3, process, [0; 4]);
+            assert_eq!(kernel.tasks[SERVER].frame.regs[EX], u32::MAX);
+            assert_eq!(kernel.tasks[sibling].state, State::AwaitingReply);
+            run(&mut kernel, SERVER, 3, endpoint, [0, 123, 0, 0]);
+            assert_eq!(kernel.tasks[sibling].frame.payload(), [0, 123, 0, 0]);
+        }
+        run(&mut kernel, sibling, 1, SERVER_PID, request);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[A], endpoint);
     }
 
     #[test]

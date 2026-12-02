@@ -339,13 +339,25 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         &mut self,
         caller: u32,
         request: Message,
+        put: impl FnMut(u8),
+        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+    ) -> Option<Message> {
+        self.request_for_process(caller, caller, request, put, get)
+    }
+
+    /// Handle a call whose endpoint and process ID were supplied by the kernel.
+    pub fn request_for_process(
+        &mut self,
+        caller: u32,
+        process: u32,
+        request: Message,
         mut put: impl FnMut(u8),
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
         self.shared_exec_prepared = None;
         self.fs.begin_request();
         self.terminal.service_output(&mut put);
-        let reply = self.dispatch_request(caller, request, &mut put, get);
+        let reply = self.dispatch_request(caller, process, request, &mut put, get);
         self.terminal.service_output(&mut put);
         self.finish_file_releases();
         reply
@@ -377,10 +389,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     fn dispatch_request(
-        &mut self, caller: u32, request: Message, put: impl FnMut(u8),
+        &mut self, caller: u32, process_id: u32, request: Message, put: impl FnMut(u8),
         mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
-        let Some(slot) = task_slot(caller).filter(|&slot| slot != SERVER_SLOT) else {
+        let Some(slot) = task_slot(process_id).filter(|&slot| slot != SERVER_SLOT) else {
             return Some([EINVAL, 0, 0, 0]);
         };
         // Allocation and free-space accounting both need the references
@@ -399,12 +411,29 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let process = &mut self.processes[slot];
         // Boot tasks have the first PID in their slot; later generations can
         // only enter service after fork has installed their inherited table.
-        if process.pid == 0 && caller == slot as u32 + 1 {
-            process.pid = caller;
+        if process.pid == 0 && process_id == slot as u32 + 1 {
+            process.pid = process_id;
             process.descriptors.bind_console(slot);
         }
-        if process.pid != caller {
+        if process.pid != process_id {
             return Some([EINVAL, 0, 0, 0]);
+        }
+        let fd = request[1];
+        let immediate = match operation {
+            GETPID => Some(Ok(process_id)),
+            CLOSE => Some(process.descriptors.close(fd, &mut self.files)),
+            DUP => Some(process.descriptors.dup(fd, &mut self.files)),
+            _ => None,
+        };
+        if let Some(result) = immediate {
+            return Some(match result {
+                Ok(value) => [0, value, 0, 0],
+                Err(errno) => [errno, 0, 0, 0],
+            });
+        }
+        // The remaining handlers still keep in-flight requests in process slots.
+        if caller != process_id {
+            return Some([ENOSYS, 0, 0, 0]);
         }
         if NamedQueueService::handles(operation) {
             let Some(queues) = &mut self.named_queues else {
@@ -1054,7 +1083,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     _ => Err(EBADF),
                 }
             }),
-            GETPID => Ok(caller),
             GETUID => Ok(self.credentials.user.real),
             GETEUID => Ok(self.credentials.user.effective),
             GETGID => Ok(self.credentials.group.real),
@@ -1099,7 +1127,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 })
             }
             GETRLIMIT | SETRLIMIT => Err(EINVAL),
-            CLOSE => self.descriptors.close(fd, self.files),
             SOCKET if header == SOCKET => socket_type(fd as i32, lo as i32, hi as i32)
                 .and_then(|(kind, flags)| self.descriptors.socket(kind, flags, self.files)),
             SOCKET_DISCONNECT if header == SOCKET_DISCONNECT && lo == 0 && hi == 0 => {
@@ -1116,7 +1143,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.socket_name(caller, fd, hi as usize, header == SOCKET_PEER)
             }
             SHUTDOWN if header == SHUTDOWN => self.descriptors.shutdown(fd, lo as i32, self.files),
-            DUP => self.descriptors.dup(fd, self.files),
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
@@ -2930,6 +2956,20 @@ mod tests {
             server.dispatch(7, [GETPID, 99, 0, 0], |_| panic!(), |_| panic!()),
             [0, 7, 0, 0]
         );
+    }
+
+    #[test]
+    fn authenticated_tasks_share_only_their_own_process_descriptors() {
+        let mut server = Server::new();
+        let mut call = |endpoint, process, request| {
+            server.request_for_process(endpoint, process, request, |_| panic!(), |_| panic!())
+        };
+        assert_eq!(call(3, 1, [GETPID, 99, 0, 0]), Some([0, 1, 0, 0]));
+        assert_eq!(call(3, 1, [DUP, 2, 0, 0]), Some([0, 3, 0, 0]));
+        assert_eq!(call(4, 4, [CLOSE, 3, 0, 0]), Some([EBADF, 0, 0, 0]));
+        assert_eq!(call(1, 1, [CLOSE, 3, 0, 0]), Some([0; 4]));
+        assert_eq!(call(3, 1, [CLOSE, 3, 0, 0]), Some([EBADF, 0, 0, 0]));
+        assert_eq!(call(3, 1, [DUP, 2, 0, 0]), Some([0, 3, 0, 0]));
     }
 
     #[test]
