@@ -36,12 +36,26 @@ impl CaptureMatcher<'_> {
     pub fn find_unique_captures(
         &mut self, input: &[u8], options: MatchOptions, output: &mut [Option<Range<usize>>],
     ) -> Result<bool, CaptureError> {
+        self.find(input, options, output, false)
+    }
+
+    /// Find a leftmost-longest match and prefer longer greedy subpatterns in
+    /// source order. The output layout is the same as for `find_unique_captures`.
+    pub fn find_captures_longest(
+        &mut self, input: &[u8], options: MatchOptions, output: &mut [Option<Range<usize>>],
+    ) -> Result<bool, CaptureError> {
+        self.find(input, options, output, true)
+    }
+
+    fn find(
+        &mut self, input: &[u8], options: MatchOptions, output: &mut [Option<Range<usize>>], ranked: bool,
+    ) -> Result<bool, CaptureError> {
         let Some(span) = self.0.find_longest(input, options).map_err(CaptureError::Resource)? else {
             return Ok(false);
         };
         let groups = self.0.regex.groups.min(output.len().saturating_sub(1));
         if groups > 0 {
-            self.0.references.capture(self.0.regex, input, options, &span, &mut output[1..=groups])?;
+            self.0.references.capture(self.0.regex, input, options, &span, &mut output[1..=groups], ranked)?;
         }
         if let Some(first) = output.first_mut() {
             *first = Some(span);

@@ -1,5 +1,5 @@
 //! A BRE reference uses a capture history particular to each execution path.
-use super::{Buffer, CaptureError, Instruction, MatchOptions, Regex};
+use super::{priority, Buffer, CaptureError, Instruction, MatchOptions, Regex};
 use core::ops::Range;
 use crate::ENOMEM;
 
@@ -55,8 +55,21 @@ impl State {
 
 #[derive(Clone, Copy)]
 enum Action {
-    Open { index: u16, clear_to: u16, start: usize, needs_progress: bool },
+    Open { index: u16, clear_to: u16, rank: u16, start: usize, needs_progress: bool },
     Close { index: u16, end: usize },
+    RankStart { rank: u16, start: usize },
+    RankEnd(usize),
+}
+
+impl Action {
+    fn rank_event(self) -> priority::Event {
+        match self {
+            Self::Open { rank, start, .. } | Self::RankStart { rank, start } => {
+                priority::Event::Open { rank, start }
+            }
+            Self::Close { end, .. } | Self::RankEnd(end) => priority::Event::Close(end),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +84,7 @@ pub(super) struct Workspace {
     slots: Buffer<usize>,
     history: Buffer<Tag>,
     reported: Buffer<Capture>,
+    priority: priority::History,
 }
 
 impl Workspace {
@@ -78,6 +92,7 @@ impl Workspace {
         Self {
             pending: Buffer::new(), branches: Buffer::new(), slots: Buffer::new(),
             history: Buffer::new(), reported: Buffer::new(),
+            priority: priority::History::new(),
         }
     }
 
@@ -115,7 +130,7 @@ impl Workspace {
 
     pub(super) fn capture(
         &mut self, regex: &Regex, input: &[u8], options: MatchOptions, span: &Range<usize>,
-        output: &mut [Option<Range<usize>>],
+        output: &mut [Option<Range<usize>>], ranked: bool,
     ) -> Result<(), CaptureError> {
         self.reset();
         self.reported.truncate(0);
@@ -124,12 +139,20 @@ impl Workspace {
             self.pending.truncate(self.pending.len() - 1);
             let Some(state) = self.follow(state, regex, input, options, Some(span.end), true)
                 .map_err(CaptureError::Resource)? else { continue; };
-            if self.reported.is_empty() {
+            let first = self.reported.is_empty();
+            let preferred = if ranked {
+                let path = Self::tags(&self.history, state.history).map(Action::rank_event);
+                self.priority.consider(first, path).map_err(CaptureError::Resource)?
+            } else {
+                first
+            };
+            if preferred {
+                self.reported.truncate(0);
                 for index in 0..output.len() {
                     self.reported.extend(&[self.last_capture(state.history, index as u16)])
                         .map_err(CaptureError::Resource)?;
                 }
-            } else if self.reported.iter().enumerate().any(|(index, &capture)| {
+            } else if !ranked && self.reported.iter().enumerate().any(|(index, &capture)| {
                 capture != self.last_capture(state.history, index as u16)
             }) {
                 return Err(CaptureError::Ambiguous);
@@ -172,8 +195,8 @@ impl Workspace {
                 }
                 Instruction::Start if options.line_start(input, state.position) => {}
                 Instruction::End if options.line_end(byte) => {}
-                Instruction::CaptureStart { index, clear_to, optional } => {
-                    self.open(&mut state, index, clear_to, optional, record)?;
+                Instruction::CaptureStart { index, clear_to, rank, optional } => {
+                    self.open(&mut state, index, clear_to, rank, optional, record)?;
                 }
                 Instruction::CaptureEnd { index, empty_exit } => {
                     let Some(empty) = self.close(&mut state, index, record)? else { return Ok(None); };
@@ -187,6 +210,18 @@ impl Workspace {
                         return Ok(None);
                     }
                 }
+                Instruction::RankStart(rank) => {
+                    if record {
+                        let start = state.position;
+                        self.record(&mut state, Action::RankStart { rank, start })?;
+                    }
+                }
+                Instruction::RankEnd => {
+                    if record {
+                        let end = state.position;
+                        self.record(&mut state, Action::RankEnd(end))?;
+                    }
+                }
                 instruction if regex.consumes(instruction, byte, options) => state.position += 1,
                 _ => return Ok(None),
             }
@@ -194,7 +229,9 @@ impl Workspace {
         }
     }
 
-    fn open(&mut self, state: &mut State, index: u16, clear_to: u16, optional: bool, record: bool) -> Result<(), u32> {
+    fn open(
+        &mut self, state: &mut State, index: u16, clear_to: u16, rank: u16, optional: bool, record: bool,
+    ) -> Result<(), u32> {
         let slot = usize::from(index);
         let needs_progress = if slot < CAPTURES {
             let repeated = state.captures[slot] != Capture::UNMATCHED;
@@ -206,7 +243,7 @@ impl Workspace {
             record && optional && self.last_capture(state.history, index) != Capture::UNMATCHED
         };
         if record {
-            self.record(state, Action::Open { index, clear_to, start: state.position, needs_progress })?;
+            self.record(state, Action::Open { index, clear_to, rank, start: state.position, needs_progress })?;
         }
         Ok(())
     }
@@ -240,16 +277,16 @@ impl Workspace {
         Ok(())
     }
 
-    fn tags(&self, mut latest: usize) -> impl Iterator<Item = Action> + '_ {
+    fn tags(history: &[Tag], mut latest: usize) -> impl Iterator<Item = Action> + '_ {
         core::iter::from_fn(move || {
-            let tag = self.history.get(latest.checked_sub(1)?)?;
+            let tag = history.get(latest.checked_sub(1)?)?;
             latest = tag.previous;
             Some(tag.action)
         })
     }
 
     fn unfinished(&self, latest: usize, group: u16) -> (usize, bool) {
-        self.tags(latest).find_map(|action| match action {
+        Self::tags(&self.history, latest).find_map(|action| match action {
             Action::Open { index, start, needs_progress, .. } if index == group => Some((start, needs_progress)),
             _ => None,
         }).expect("a capture closes only along a path that entered it")
@@ -257,7 +294,7 @@ impl Workspace {
 
     fn last_capture(&self, latest: usize, group: u16) -> Capture {
         let mut end = None;
-        for action in self.tags(latest) {
+        for action in Self::tags(&self.history, latest) {
             match action {
                 Action::Close { index, end: offset } if index == group => end = Some(offset),
                 Action::Open { index, start, .. } if index == group => {

@@ -2,6 +2,7 @@
 
 mod compiler;
 mod captures;
+mod priority;
 mod references;
 pub use captures::{CaptureError, CaptureMatcher, CaptureRegex};
 #[cfg(not(target_arch = "dcpu32"))]
@@ -37,8 +38,10 @@ enum Instruction {
     End,
     Jump(usize),
     Split(usize),
-    CaptureStart { index: u16, clear_to: u16, optional: bool },
+    CaptureStart { index: u16, clear_to: u16, rank: u16, optional: bool },
     CaptureEnd { index: u16, empty_exit: usize },
+    RankStart(u16),
+    RankEnd,
     Reference(u8),
     Accept,
 }
@@ -113,7 +116,8 @@ impl Regex {
                 }
                 Instruction::Start if position.line_start => follow(pc + 1)?,
                 Instruction::End if position.line_end => follow(pc + 1)?,
-                Instruction::CaptureStart { .. } | Instruction::CaptureEnd { .. } => follow(pc + 1)?,
+                Instruction::CaptureStart { .. } | Instruction::CaptureEnd { .. }
+                | Instruction::RankStart(_) | Instruction::RankEnd => follow(pc + 1)?,
                 instruction if self.consumes(instruction, position.byte, options) => seed(pc + 1)?,
                 _ => {}
             }

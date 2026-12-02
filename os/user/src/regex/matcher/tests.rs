@@ -208,3 +208,37 @@ fn capture_replay_reports_ambiguity_without_writing_tentative_offsets() {
     assert_eq!(matcher.find_unique_captures(b"aa", options, &mut slots[..1]), Ok(true));
     assert_eq!(slots[0], Some(0..2));
 }
+
+#[test]
+fn greedy_capture_selection_ranks_subpatterns_in_source_order() {
+    let options = MatchOptions::default();
+    for (pattern, input, expected) in [
+        (b".*(.*)".as_slice(), b"abcdef".as_slice(), [Some(0..6), Some(6..6), None]),
+        (b"(.*).*", b"abcdef", [Some(0..6), Some(0..6), None]),
+        (b"(a|aa)(a?)", b"aa", [Some(0..2), Some(0..2), Some(2..2)]),
+        (b"(a*)*", b"bc", [Some(0..0), Some(0..0), None]),
+        (b"^(a|aa)*(b)$", b"aaab", [Some(0..4), Some(2..3), Some(3..4)]),
+        (b"^(a+)(a*)$", b"aaa", [Some(0..3), Some(0..3), Some(3..3)]),
+        (b"ab|(a)b", b"ab", [Some(0..2), None, None]),
+    ] {
+        let compiled = CaptureRegex::compile(pattern, ERE).unwrap();
+        let mut matcher = compiled.matcher().unwrap();
+        let mut slots = [None, None, None];
+        assert_eq!(matcher.find_captures_longest(input, options, &mut slots), Ok(true), "{pattern:?}");
+        assert_eq!(slots, expected, "{pattern:?}");
+    }
+}
+
+#[test]
+fn greedy_selection_retains_all_iteration_lengths_before_reporting_the_last() {
+    let regex = CaptureRegex::compile(b"^((a|aa){1,2}b)+$", ERE).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    let mut spans = [None, None, None];
+    assert_eq!(matcher.find_captures_longest(b"aabaaab", MatchOptions::default(), &mut spans), Ok(true));
+    assert_eq!(spans, [Some(0..7), Some(3..7), Some(5..6)]);
+
+    let regex = CaptureRegex::compile(br"^\(ab*\)*\1$", Syntax::Basic).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    assert_eq!(matcher.find_captures_longest(b"ababbabb", MatchOptions::default(), &mut spans), Ok(true));
+    assert_eq!(spans, [Some(0..8), Some(2..5), None]);
+}

@@ -11,12 +11,14 @@ struct Group {
     exits: usize,
     atom: usize,
     capture: Option<usize>,
+    branch: usize,
 }
 
 struct Compiler {
     regex: Regex,
     groups: Buffer<Group>,
     capture_limit: usize,
+    rank: bool,
     last_group: usize,
 }
 
@@ -30,6 +32,7 @@ pub(super) fn compile(pattern: &[u8], syntax: Syntax, capture_all: bool) -> Resu
         regex: Regex { code: Buffer::new(), brackets: Buffer::new(), references: false, groups: 0 },
         groups: Buffer::new(),
         capture_limit,
+        rank: capture_all,
         last_group: 0,
     };
     compiler.open_group(None)?;
@@ -53,16 +56,20 @@ impl Compiler {
     fn open_group(&mut self, capture: Option<u16>) -> Result<(), CompileError> {
         let start = self.regex.code.len();
         if let Some(index) = capture {
-            self.emit(Instruction::CaptureStart { index, clear_to: index + 1, optional: false })?;
+            self.emit(Instruction::CaptureStart { index, clear_to: index + 1, rank: start as u16, optional: false })?;
         }
         let choice = self.placeholder()?;
-        self.groups.extend(&[Group { choice, exits: NO_EXIT, atom: 0, capture: capture.map(|_| start) }])
+        let branch = if self.rank { self.placeholder()? } else { NO_EXIT };
+        self.groups.extend(&[Group { choice, exits: NO_EXIT, atom: 0, capture: capture.map(|_| start), branch }])
             .map_err(|_| CompileError::Space)
     }
 
     fn close_group(&mut self) -> Result<(), CompileError> {
         let group = *self.groups.last().unwrap();
         self.groups.truncate(self.groups.len() - 1);
+        if group.exits != NO_EXIT {
+            self.finish_branch(group.branch)?;
+        }
         let exit = self.regex.code.len();
         let mut pc = group.exits;
         // Each pending jump links the previous alternative until all branches
@@ -73,9 +80,9 @@ impl Compiler {
             pc = next;
         }
         if let Some(start) = group.capture {
-            let Instruction::CaptureStart { index, .. } = self.regex.code[start] else { unreachable!() };
+            let Instruction::CaptureStart { index, rank, .. } = self.regex.code[start] else { unreachable!() };
             self.regex.code[start] = Instruction::CaptureStart {
-                index, clear_to: self.last_group.min(self.capture_limit) as u16, optional: false,
+                index, clear_to: self.last_group.min(self.capture_limit) as u16, rank, optional: false,
             };
             self.emit(Instruction::CaptureEnd { index, empty_exit: NO_EXIT })?;
         }
@@ -83,14 +90,25 @@ impl Compiler {
     }
 
     fn alternative(&mut self) -> Result<(), CompileError> {
-        let jump = self.regex.code.len();
         let group = *self.groups.last().unwrap();
+        self.finish_branch(group.branch)?;
+        let jump = self.regex.code.len();
         self.emit(Instruction::Jump(group.exits))?;
         let choice = self.placeholder()?;
+        let branch = if self.rank { self.placeholder()? } else { NO_EXIT };
         self.regex.code[group.choice] = Instruction::Split(choice);
         let group = self.groups.last_mut().unwrap();
         group.exits = jump;
         group.choice = choice;
+        group.branch = branch;
+        Ok(())
+    }
+
+    fn finish_branch(&mut self, branch: usize) -> Result<(), CompileError> {
+        if branch != NO_EXIT {
+            self.regex.code[branch] = Instruction::RankStart(branch as u16);
+            self.emit(Instruction::RankEnd)?;
+        }
         Ok(())
     }
 
@@ -101,6 +119,9 @@ impl Compiler {
     }
 
     fn atom(&mut self) -> Result<(), CompileError> {
+        if self.rank {
+            self.placeholder()?;
+        }
         let pc = self.placeholder()?;
         self.groups.last_mut().unwrap().atom = pc;
         Ok(())
@@ -143,9 +164,12 @@ impl Compiler {
         // A captured unbounded repetition needs a separate optional copy
         // so required iterations can still match empty to reach the minimum.
         let copies = max.unwrap_or_else(|| if captured { min + 1 } else { min.max(1) });
+        if self.rank {
+            self.regex.code[begin - 1] = Instruction::RankStart((begin - 1) as u16);
+        }
         if copies == 0 {
             self.regex.code[begin] = Instruction::Jump(end);
-            return Ok(());
+            return self.finish_repeat();
         }
         let final_pc = width.checked_mul(copies).and_then(|length| begin.checked_add(length))
             .filter(|&pc| pc < MAX_INSTRUCTIONS)
@@ -186,12 +210,19 @@ impl Compiler {
             }
             self.emit(Instruction::Split(last))?;
         }
-        Ok(())
+        self.finish_repeat()
     }
 
     fn optional_capture(&mut self, at: usize, width: usize, exit: usize) {
-        let Instruction::CaptureStart { index, clear_to, .. } = self.regex.code[at + 1] else { unreachable!() };
-        self.regex.code[at + 1] = Instruction::CaptureStart { index, clear_to, optional: true };
+        let Instruction::CaptureStart { index, clear_to, rank, .. } = self.regex.code[at + 1] else { unreachable!() };
+        self.regex.code[at + 1] = Instruction::CaptureStart { index, clear_to, rank, optional: true };
         self.regex.code[at + width - 1] = Instruction::CaptureEnd { index, empty_exit: exit };
+    }
+
+    fn finish_repeat(&mut self) -> Result<(), CompileError> {
+        if self.rank {
+            self.emit(Instruction::RankEnd)?;
+        }
+        Ok(())
     }
 }

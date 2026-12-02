@@ -120,6 +120,12 @@ fn regex_matches() {
         b"aba", MatchOptions::default(), &mut groups,
     ), Ok(true));
     assert_eq!(groups, [Some(0..3), Some(2..3), None, Some(3..3)]);
+
+    let regex = CaptureRegex::compile(b".*(.*)", Syntax::Extended { minimal: false }).unwrap();
+    assert_eq!(regex.matcher().unwrap().find_captures_longest(
+        b"abcd", MatchOptions::default(), &mut groups,
+    ), Ok(true));
+    assert_eq!(groups, [Some(0..4), Some(4..4), None, None]);
 }
 
 fn option_arguments() {
