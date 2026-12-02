@@ -321,7 +321,7 @@ impl OpenFiles {
         }
     }
 
-    fn retain(&mut self, file: OpenFile) {
+    pub(crate) fn retain(&mut self, file: OpenFile) {
         match file {
             OpenFile::Filesystem(index) => self.file(index).refs += 1,
             OpenFile::Pipe(index, end) => self.pipes.retain(index, end),
@@ -332,6 +332,10 @@ impl OpenFiles {
 
     fn release(&mut self, file: OpenFile, pid: u32) {
         self.release_reference(file, Some(pid))
+    }
+
+    pub(crate) fn release_io(&mut self, file: OpenFile) {
+        self.release_reference(file, None);
     }
 
     pub(crate) fn retain_mapping(&mut self, file: usize) -> Result<u32, u32> {

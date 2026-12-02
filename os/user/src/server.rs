@@ -85,7 +85,6 @@ struct ProcessFiles {
     file_size: Rlimit,
     cwd: WorkingDirectory,
     credentials: Credentials,
-    pipe: PipeState,
     poll: PollRequest,
     socket_wait: Option<SocketWait>,
     socket_deadline: Option<u64>,
@@ -100,7 +99,6 @@ impl ProcessFiles {
             file_size: Rlimit::UNLIMITED,
             cwd: WorkingDirectory::ROOT,
             credentials: Credentials::BOOT,
-            pipe: PipeState::new(),
             poll: PollRequest::new(),
             socket_wait: None,
             socket_deadline: None,
@@ -115,11 +113,16 @@ struct TaskTransfer {
     pathname: Pathname,
     exec: ExecTransfer,
     fifo_wait: Option<FifoOpenWait>,
+    pipe: PipeState,
+    stream_deadline: Option<u64>,
 }
 
 impl TaskTransfer {
     const fn new() -> Self {
-        Self { endpoint: 0, process: 0, pathname: Pathname::new(), exec: ExecTransfer::new(), fifo_wait: None }
+        Self {
+            endpoint: 0, process: 0, pathname: Pathname::new(), exec: ExecTransfer::new(),
+            fifo_wait: None, pipe: PipeState::new(), stream_deadline: None,
+        }
     }
 
     fn reset<D: BlockDevice>(&mut self, fs: &mut FileSystem<'_, D>, files: &mut OpenFiles) {
@@ -127,6 +130,8 @@ impl TaskTransfer {
         self.process = 0;
         self.pathname = Pathname::new();
         self.exec.reset(fs);
+        self.pipe.reset(files);
+        self.stream_deadline = None;
         if let Some(wait) = self.fifo_wait.take() {
             wait.cancel(files);
         }
@@ -458,12 +463,21 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
-        // These requests complete immediately using shared process data and task-local transfers.
+        // These handlers use process resources and endpoint-local transfers.
         let sibling = caller != process_id;
         if sibling && !matches!(operation, STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
-            | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | OPEN_BEGIN | OPEN_CHUNK | OPENAT)
+            | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | OPEN_BEGIN | OPEN_CHUNK | OPENAT
+            | PIPE | PIPE_WRITE_CHUNK)
         {
-            return Some([ENOSYS, 0, 0, 0]);
+            let pipe_io = matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
+                | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
+                && process.descriptors.get(fd).is_ok_and(|file| {
+                    !matches!(file, OpenFile::Socket(_))
+                        && (self.files.queue(file, End::Read).is_some() || self.files.queue(file, End::Write).is_some())
+                });
+            if !pipe_io {
+                return Some([ENOSYS, 0, 0, 0]);
+            }
         }
         if NamedQueueService::handles(operation) {
             let Some(queues) = &mut self.named_queues else {
@@ -598,8 +612,16 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             0 => None,
             _ => return Some([EINVAL, 0, 0, 0]),
         };
+        let transfer = &mut self.transfers[endpoint_slot];
+        if transfer.endpoint != caller || transfer.process != process_id {
+            transfer.reset(&mut self.fs, &mut self.files);
+            self.pending_fifo &= !(1 << endpoint_slot);
+            self.pending_io &= !(1 << endpoint_slot);
+            transfer.endpoint = caller;
+            transfer.process = process_id;
+        }
         let prepared = if operation == SOCKET_SENDTO {
-            process.pipe.reset();
+            transfer.pipe.reset(&mut self.files);
             let result = (|| {
                 let [header, fd, _, aggregate] = request;
                 let flags = ((header & !SOCKET_VECTOR) >> 16) as i32;
@@ -636,7 +658,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     Some(process.descriptors.resolve_rights(&prefix[DATAGRAM_PREFIX..meta_len])?)
                 };
                 let nonblocking = flags & SOCKET_DONTWAIT != 0 || self.files.is_nonblocking(OpenFile::Socket(index));
-                Ok(process.pipe.prepare_sendto(socket, target, count, nonblocking, connected, rights,
+                Ok(transfer.pipe.prepare_sendto(socket, target, count, nonblocking, connected, rights,
                     |bytes| copy_input(caller, bytes)))
             })();
             match result {
@@ -644,17 +666,23 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => return Some([errno, 0, 0, 0]),
             }
         } else {
-            process.pipe.prepare(request, &mut process.descriptors, &mut self.files, |bytes| copy_input(caller, bytes))
+            transfer.pipe.prepare(request, &mut process.descriptors, &mut self.files, |bytes| copy_input(caller, bytes))
         };
         match prepared {
             PipeRequest::Io(io) => {
-                let reply = process.pipe.submit(&mut process.descriptors, &mut self.files, io, self.scratch, |bytes| {
+                let reply = transfer.pipe.submit(&mut process.descriptors, &mut self.files, io, self.scratch, |bytes| {
                     copy_output(caller, bytes)
                 });
                 if let Some((index, end)) = io.completed_fifo_io(reply) {
                     self.fs.record_fifo_io(self.files.file(index).node, end);
                 }
                 if reply.is_none() {
+                    transfer.pipe.hold_rights(&mut self.files);
+                    if operation != PIPE_WRITE_CHUNK {
+                        if let Ok(file) = process.descriptors.get(fd) {
+                            transfer.pipe.hold(file, &mut self.files);
+                        }
+                    }
                     let deadline = if let Some(deadline) = fixed_deadline {
                         Ok(deadline)
                     } else {
@@ -663,13 +691,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         crate::socket::timeout_deadline(timeout, self.poll_clock)
                     };
                     match deadline {
-                        Ok(deadline) => process.socket_deadline = deadline,
+                        Ok(deadline) => transfer.stream_deadline = deadline,
                         Err(errno) => {
-                            process.pipe.cancel();
+                            transfer.pipe.reset(&mut self.files);
                             return Some([errno, 0, 0, 0]);
                         }
                     }
-                    self.pending_io |= 1 << slot;
+                    self.pending_io |= 1 << endpoint_slot;
+                } else {
+                    transfer.pipe.release_hold(&mut self.files);
                 }
                 return reply;
             }
@@ -694,12 +724,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let size_limit = FileSizeLimit::new(process.file_size.rlim_cur);
         let transfer = &mut self.transfers[endpoint_slot];
-        if transfer.endpoint != caller || transfer.process != process_id {
-            transfer.reset(&mut self.fs, &mut self.files);
-            self.pending_fifo &= !(1 << endpoint_slot);
-            transfer.endpoint = caller;
-            transfer.process = process_id;
-        }
         let mut request_context = Request {
             files: &mut self.files,
             descriptors: &mut process.descriptors,
@@ -793,9 +817,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     if transfer.process == pid {
                         transfer.reset(&mut self.fs, &mut self.files);
                         self.pending_fifo &= !(1 << endpoint_slot);
+                        self.pending_io &= !(1 << endpoint_slot);
                     }
                 }
-                process.pipe.reset();
                 process.socket_wait = None;
                 process.socket_deadline = None;
                 process.lock_wait = None;
@@ -834,6 +858,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.finish_file_releases();
                 return true;
             }
+            if transfer.pipe.pending().is_some() {
+                self.pending_io &= !(1 << slot);
+                transfer.pipe.reset(&mut self.files);
+                transfer.stream_deadline = None;
+                self.finish_file_releases();
+                return true;
+            }
         }
         if self.processes[slot].pid != pid {
             return false;
@@ -847,7 +878,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.named_queues.as_mut().is_some_and(|queues| queues.cancel(slot))
             || self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid))
             || self.message_queues.as_mut().is_some_and(|queues| queues.cancel(slot))
-            || terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
+            || terminal || self.clear_poll(slot)
             // POSIX connect keeps its attempt after the calling process receives EINTR.
             || self.processes[slot].socket_wait.take().is_some()
             || self.processes[slot].lock_wait.take().is_some()
@@ -930,7 +961,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         while pending != 0 {
             let slot = pending.trailing_zeros() as usize;
             pending &= pending - 1;
-            if let Some(deadline) = self.processes[slot].socket_deadline {
+            if let Some(deadline) = self.transfers[slot].stream_deadline.or(self.processes[slot].socket_deadline) {
                 earliest = Some(earliest.map_or(deadline, |other: u64| other.min(deadline)));
             }
         }
@@ -979,58 +1010,70 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             if self.pending_io & (1 << slot) == 0 {
                 continue;
             }
-            let process = &mut self.processes[slot];
-            let caller = process.pid;
+            let transfer = &mut self.transfers[slot];
+            let pending_stream = transfer.pipe.pending();
+            let process_slot = pending_stream.map_or(slot, |_| task_slot(transfer.process).unwrap());
+            let process = &mut self.processes[process_slot];
+            let caller = pending_stream.map_or(process.pid, |_| transfer.endpoint);
             let mut interrupted_copy = false;
             let mut copy = |pid, bytes: &[u8]| {
                 let result = copy_output(pid, bytes);
                 interrupted_copy = result == Err(crate::EAGAIN);
                 result
             };
-            let reply = match process.socket_wait {
-                Some(SocketWait::Accept(args)) => {
-                    Self::accept_socket(process, &mut self.files, args, &mut copy)
+            let reply = if let Some(io) = pending_stream {
+                let reply = transfer.pipe.resume(&mut process.descriptors, &mut self.files, self.scratch, |bytes| {
+                    copy(caller, bytes)
+                });
+                if let Some((index, end)) = io.completed_fifo_io(reply) {
+                    self.fs.record_fifo_io(self.files.file(index).node, end);
                 }
-                Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
-                    [result.err().unwrap_or(0), 0, 0, 0]
-                }),
-                None if self.named_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) => {
-                    self.named_queues.as_mut().unwrap().resume(slot, caller, process.credentials.user.real, copy_output)
-                }
-                None if self.semaphore_sets.as_ref().is_some_and(|sets| sets.has_wait(slot)) => {
-                    self.semaphore_sets.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
-                }
-                None if self.message_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) => {
-                    self.message_queues.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
-                }
-                None if process.lock_wait.is_some() => locks::resume(
-                    &mut self.files.locks, process.lock_wait.unwrap(), || copy_output(caller, &[0]),
-                ),
-                None => {
-                    let pending = process.pipe.pending();
-                    let reply = process.pipe.resume(&mut process.descriptors, &mut self.files, self.scratch, |bytes| {
-                        copy(caller, bytes)
-                    });
-                    if let Some((index, end)) = pending.and_then(|io| io.completed_fifo_io(reply)) {
-                        self.fs.record_fifo_io(self.files.file(index).node, end);
+                reply
+            } else {
+                match process.socket_wait {
+                    Some(SocketWait::Accept(args)) => {
+                        Self::accept_socket(process, &mut self.files, args, &mut copy)
                     }
-                    reply
+                    Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
+                        [result.err().unwrap_or(0), 0, 0, 0]
+                    }),
+                    None if self.named_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) => {
+                        self.named_queues.as_mut().unwrap().resume(slot, caller, process.credentials.user.real, copy_output)
+                    }
+                    None if self.semaphore_sets.as_ref().is_some_and(|sets| sets.has_wait(slot)) => {
+                        self.semaphore_sets.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
+                    }
+                    None if self.message_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) => {
+                        self.message_queues.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
+                    }
+                    None if process.lock_wait.is_some() => locks::resume(
+                        &mut self.files.locks, process.lock_wait.unwrap(), || copy_output(caller, &[0]),
+                    ),
+                    None => None,
                 }
             };
             let reply = reply.or_else(|| {
-                let deadline = process.socket_deadline.filter(|_| deadline_event && !interrupted_copy)?;
+                let deadline = if pending_stream.is_some() {
+                    transfer.stream_deadline
+                } else {
+                    process.socket_deadline
+                }.filter(|_| deadline_event && !interrupted_copy)?;
                 let errno = match *now.get_or_insert_with(self.poll_clock) {
                     Ok(now) if now < deadline => return None,
                     Ok(_) => crate::EAGAIN,
                     Err(errno) => errno,
                 };
-                process.pipe.cancel();
                 Some([errno, 0, 0, 0])
             });
             if let Some(reply) = reply {
-                process.socket_wait = None;
-                process.socket_deadline = None;
-                process.lock_wait = None;
+                if pending_stream.is_some() {
+                    transfer.pipe.reset(&mut self.files);
+                    transfer.stream_deadline = None;
+                } else {
+                    process.socket_wait = None;
+                    process.socket_deadline = None;
+                    process.lock_wait = None;
+                }
                 self.pending_io &= !(1 << slot);
                 self.next_pending = (slot + 1) % MAX_TASKS;
                 self.finish_file_releases();
@@ -1065,7 +1108,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.credentials = credentials;
         self.transfers[slot].reset(&mut self.fs, &mut self.files);
         self.pending_fifo &= !(1 << slot);
-        old.pipe.reset();
         old.socket_wait = None;
         old.socket_deadline = None;
         old.lock_wait = None;
@@ -3121,6 +3163,33 @@ mod tests {
         assert_eq!(server.next_pipe_reply(), Some((3, [EMFILE, 0, 0, 0])));
         assert_eq!(call(&mut server, 1, [CLOSE, 31, 0, 0]), Some([0; 4]));
         assert_eq!(call(&mut server, 1, write_open), Some([ENXIO, 0, 0, 0]));
+    }
+
+    #[test]
+    fn sibling_pipe_requests_keep_the_original_open_description() {
+        let mut server = Server::new();
+        let call = |server: &mut Server<'_>, endpoint, request| {
+            server.request_for_process(endpoint, 1, request, |_| panic!(), |_| panic!())
+        };
+        assert_eq!(call(&mut server, 1, [PIPE, 0, 0, 0]), Some([0, 3, 4, 0]));
+        let read = [READ | 1 << 16, 3, 0, 0];
+        assert_eq!(call(&mut server, 3, read), None);
+        assert_eq!(call(&mut server, 4, read), None);
+        assert!(server.cancel_io(4));
+        assert_eq!(call(&mut server, 1, [CLOSE, 3, 0, 0]), Some([0; 4]));
+        assert_eq!(call(&mut server, 1, [PIPE, crate::O_NONBLOCK, 0, 0]), Some([0, 3, 5, 0]));
+        assert_eq!(call(&mut server, 1, [WRITE | 1 << 16, 4, 42, 0]), Some([0, 1, 0, 0]));
+        assert_eq!(server.next_pipe_reply(), Some((3, [0, READ_PIPE | 1, 42, 0])));
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(call(&mut server, 1, read), Some([crate::EAGAIN, 0, 0, 0]));
+
+        assert_eq!(call(&mut server, 1, [PIPE, 0, 0, 0]), Some([0, 6, 7, 0]));
+        assert_eq!(call(&mut server, 3, [PIPE_WRITE_BEGIN | 2 << 16, 7, 0, 0]), Some([0, 1, 0, 0]));
+        assert_eq!(call(&mut server, 1, [CLOSE, 7, 0, 0]), Some([0; 4]));
+        assert_eq!(call(&mut server, 1, [DUP, 5, 0, 0]), Some([0, 7, 0, 0]));
+        assert_eq!(call(&mut server, 3, [PIPE_WRITE_CHUNK | 2 << 16, 0, 0x4241, 0]), Some([0, 2, 0, 0]));
+        assert_eq!(call(&mut server, 1, [READ | 2 << 16, 6, 0, 0]), Some([0, READ_PIPE | 2, 0x4241, 0]));
+        assert_eq!(call(&mut server, 1, read), Some([crate::EAGAIN, 0, 0, 0]));
     }
 
     #[test]

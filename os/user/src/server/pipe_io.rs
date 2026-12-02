@@ -60,7 +60,6 @@ pub(super) struct ReceiveControl {
 
 struct PipeWrite {
     bytes: [u8; IO_BUFFER_MAX],
-    fd: u32,
     size: usize,
     received: usize,
     large: bool,
@@ -68,11 +67,10 @@ struct PipeWrite {
 
 impl PipeWrite {
     const fn new() -> Self {
-        Self { bytes: [0; IO_BUFFER_MAX], fd: 0, size: 0, received: 0, large: false }
+        Self { bytes: [0; IO_BUFFER_MAX], size: 0, received: 0, large: false }
     }
 
-    fn begin(&mut self, fd: u32, size: usize, large: bool) {
-        self.fd = fd;
+    fn begin(&mut self, size: usize, large: bool) {
         self.size = size;
         self.received = 0;
         self.large = large;
@@ -82,7 +80,7 @@ impl PipeWrite {
         if count == 0 || count > INLINE || offset != self.received
             || count > self.size - self.received
         {
-            self.begin(0, 0, false);
+            self.begin(0, false);
             return Err(EINVAL);
         }
         let bytes = words.map(u32::to_le_bytes);
@@ -103,17 +101,47 @@ pub(super) struct PipeState {
     write: PipeWrite,
     rights: Option<RightSet>,
     pending: Option<PipeIo>,
+    held: Option<OpenFile>,
+    rights_held: bool,
 }
 
 impl PipeState {
     pub(super) const fn new() -> Self {
-        Self { write: PipeWrite::new(), rights: None, pending: None }
+        Self { write: PipeWrite::new(), rights: None, pending: None, held: None, rights_held: false }
     }
 
-    pub(super) fn reset(&mut self) {
-        self.write.begin(0, 0, false);
+    pub(super) fn reset(&mut self, files: &mut OpenFiles) {
+        self.write.begin(0, false);
+        self.release_hold(files);
         self.rights = None;
         self.pending = None;
+    }
+
+    pub(super) fn hold(&mut self, file: OpenFile, files: &mut OpenFiles) {
+        if self.held.is_none() {
+            files.retain(file);
+            self.held = Some(file);
+        }
+    }
+
+    pub(super) fn release_hold(&mut self, files: &mut OpenFiles) {
+        if let Some(file) = self.held.take() {
+            files.release_io(file);
+        }
+        if core::mem::take(&mut self.rights_held) {
+            for &file in self.rights.as_ref().unwrap().files() {
+                files.release_io(file);
+            }
+        }
+    }
+
+    pub(super) fn hold_rights(&mut self, files: &mut OpenFiles) {
+        if let Some(rights) = &self.rights {
+            for &file in rights.files() {
+                files.retain(file);
+            }
+            self.rights_held = true;
+        }
     }
 
     pub(super) fn submit(
@@ -133,6 +161,7 @@ impl PipeState {
         self.pending
     }
 
+    #[cfg(test)]
     pub(super) fn cancel(&mut self) -> bool {
         self.pending.take().is_some()
     }
@@ -253,8 +282,7 @@ impl PipeState {
         let socket_vector = header & SOCKET_VECTOR != 0;
         let socket_flags = ((header & !SOCKET_VECTOR) >> 16) as i32;
         if op != PIPE_WRITE_CHUNK {
-            self.write.begin(0, 0, false);
-            self.rights = None;
+            self.reset(files);
         }
         let file = descriptors.get(fd);
         if matches!(op, READ | WRITE | READ_BUFFER | WRITE_FILE_BUFFER | READ_VECTOR | WRITE_VECTOR
@@ -411,7 +439,8 @@ impl PipeState {
             },
             PIPE_WRITE_BEGIN if (1..=PIPE_BUF).contains(&count) && lo <= 1 => match file {
                 Ok(file) if !stream && files.queue(file, End::Write).is_some() => {
-                    self.write.begin(fd, count, lo != 0);
+                    self.write.begin(count, lo != 0);
+                    self.hold(file, files);
                     Ok(1)
                 }
                 Ok(OpenFile::Console(_, End::Write)) => Ok(0),
@@ -421,8 +450,8 @@ impl PipeState {
                 Ok(true) => {
                     let size = self.write.size;
                     let large = self.write.large;
-                    let file = descriptors.get(self.write.fd);
-                    self.write.begin(0, 0, false);
+                    let file = self.held.ok_or(EBADF);
+                    self.write.begin(0, false);
                     let Some(index) = file.ok().and_then(|file| files.queue(file, End::Write)) else {
                         return PipeRequest::Reply([EBADF, 0, 0, 0]);
                     };
@@ -433,7 +462,10 @@ impl PipeState {
                     });
                 }
                 Ok(false) => Ok(0),
-                Err(errno) => Err(errno),
+                Err(errno) => {
+                    self.release_hold(files);
+                    Err(errno)
+                }
             },
             PIPE_WRITE_BEGIN => Err(EINVAL),
             _ => return PipeRequest::Other,

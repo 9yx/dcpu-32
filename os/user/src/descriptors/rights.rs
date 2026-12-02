@@ -20,7 +20,7 @@ impl RightSet {
         self.len
     }
 
-    fn files(&self) -> &[OpenFile] {
+    pub(crate) fn files(&self) -> &[OpenFile] {
         &self.files[..self.len]
     }
 
