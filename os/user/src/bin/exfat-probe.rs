@@ -798,6 +798,9 @@ const MAPPED_SIZE: usize = MAPPED_PAGE + 3;
 enum MappedSync {
     Msync,
     Fdatasync,
+    WorkerFile,
+    WorkerData,
+    WorkerFilesystems,
     ReadData,
     ReadFile,
     Filesystems,
@@ -808,6 +811,9 @@ impl MappedSync {
         match arg {
             None => Self::Msync,
             Some(b"fdatasync") => Self::Fdatasync,
+            Some(b"worker-fsync") => Self::WorkerFile,
+            Some(b"worker-fdatasync") => Self::WorkerData,
+            Some(b"worker-sync") => Self::WorkerFilesystems,
             Some(b"rsync-data") => Self::ReadData,
             Some(b"rsync-file") => Self::ReadFile,
             Some(b"sync") => Self::Filesystems,
@@ -816,7 +822,7 @@ impl MappedSync {
     }
 
     fn data_only(self) -> bool {
-        matches!(self, Self::Fdatasync | Self::ReadData)
+        matches!(self, Self::Fdatasync | Self::WorkerData | Self::ReadData)
     }
 }
 
@@ -888,6 +894,25 @@ fn check_mapped_writeback(sync: MappedSync) -> ! {
     match sync {
         MappedSync::Msync => msync(view, MAPPED_SIZE, MS_SYNC).unwrap(),
         MappedSync::Fdatasync => fdatasync(reader).unwrap(),
+        MappedSync::WorkerFile | MappedSync::WorkerData | MappedSync::WorkerFilesystems => {
+            extern "C" fn flush(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+                let (mode, fd) = unsafe { *arg.cast::<(MappedSync, i32)>() };
+                match mode {
+                    MappedSync::WorkerFile => fsync(fd),
+                    MappedSync::WorkerData => fdatasync(fd),
+                    MappedSync::WorkerFilesystems => dcpu32_user::sync(),
+                    _ => unreachable!(),
+                }.unwrap();
+                ptr::null_mut()
+            }
+
+            let mut args = (sync, reader);
+            let mut thread = 0;
+            unsafe {
+                assert_eq!(dcpu32_user::ffi::pthread_create(&mut thread, ptr::null(), flush, ptr::addr_of_mut!(args).cast()), 0);
+                assert_eq!(dcpu32_user::ffi::pthread_join(thread, ptr::null_mut()), 0);
+            }
+        }
         MappedSync::ReadData | MappedSync::ReadFile => (),
         MappedSync::Filesystems => {
             close(reader).unwrap();
