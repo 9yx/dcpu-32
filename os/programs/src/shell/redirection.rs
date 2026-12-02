@@ -2,7 +2,7 @@
 use super::syntax::{descriptor_number, Error, RedirectKind, Redirection, REDIRECT_FDS};
 use crate::io::{diagnostic, write_all};
 use dcpu32_user::{
-    close, dup2, fcntl, open, pipe, EBADF, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
+    close, dup2, fcntl, fstat, open, pipe, stat, EBADF, EEXIST, ENOENT, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
     O_ACCMODE, O_APPEND, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 
@@ -61,15 +61,35 @@ pub(super) fn document(target: i32, bytes: &[u8]) -> Result<(), Failure> {
     installed.and(close(reader)).map_err(|_| Failure::Io)
 }
 
+fn open_noclobber(path: &[u8]) -> Result<i32, u32> {
+    use dcpu32_user::stat::{S_IFMT, S_IFREG};
+
+    match stat(path) {
+        Ok(info) if info.st_mode & S_IFMT == S_IFREG => return Err(EEXIST),
+        Ok(_) => (),
+        Err(ENOENT) => return open(path, O_WRONLY | O_CREAT | O_EXCL),
+        Err(error) => return Err(error),
+    }
+    // A rename can replace a device or FIFO between stat and open.
+    let fd = open(path, O_WRONLY)?;
+    match fstat(fd) {
+        Ok(info) if info.st_mode & S_IFMT != S_IFREG => Ok(fd),
+        result => {
+            let _ = close(fd);
+            Err(result.err().unwrap_or(EEXIST))
+        }
+    }
+}
+
 impl Redirection<'_> {
     fn apply(self, noclobber: bool) -> Result<(), u32> {
         use RedirectKind::*;
-        let flags = match self.kind {
-            Input => O_RDONLY,
-            Output if noclobber => O_WRONLY | O_CREAT | O_EXCL,
-            Output | Clobber => O_WRONLY | O_CREAT | O_TRUNC,
-            Append => O_WRONLY | O_CREAT | O_APPEND,
-            ReadWrite => O_RDWR | O_CREAT,
+        let fd = match self.kind {
+            Input => open(self.operand, O_RDONLY),
+            Output if noclobber => open_noclobber(self.operand),
+            Output | Clobber => open(self.operand, O_WRONLY | O_CREAT | O_TRUNC),
+            Append => open(self.operand, O_WRONLY | O_CREAT | O_APPEND),
+            ReadWrite => open(self.operand, O_RDWR | O_CREAT),
             HereDocument | HereDocumentTabs => return Err(EBADF),
             DuplicateInput | DuplicateOutput => {
                 if self.operand == b"-" {
@@ -84,8 +104,7 @@ impl Redirection<'_> {
                 }
                 return dup2(source, self.fd).map(|_| ());
             }
-        };
-        let fd = open(self.operand, flags)?;
+        }?;
         if fd == self.fd {
             return Ok(());
         }

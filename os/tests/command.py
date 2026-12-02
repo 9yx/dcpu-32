@@ -74,6 +74,22 @@ sh -C +o noclobber -c 'printf named >/tmp/redirect'
 printf 'named=<%s>\n' "$(cat /tmp/redirect)"
 sh -o noclobber +C -c 'printf short >/tmp/redirect'
 printf 'short=<%s>\n' "$(cat /tmp/redirect)"
+set -C
+printf discarded >/dev/null
+printf 'null=%s\n' "$?"
+ln -s /tmp/redirect /tmp/alias
+printf lost >/tmp/alias
+printf 'link=%s content=<%s>\n' "$?" "$(cat /tmp/redirect)"
+mkfifo /tmp/channel
+cat /tmp/channel >/tmp/received &
+reader=$!
+if printf through >/tmp/channel; then
+    wait "$reader"
+    printf 'fifo=<%s>\n' "$(cat /tmp/received)"
+else
+    kill "$reader"
+    wait "$reader"
+fi
 """
 expected = b"""$ sh /checks
 function:direct
@@ -122,6 +138,10 @@ preserved=<redirected>
 forced=<forced>
 named=<named>
 short=<short>
+null=0
+sh: /tmp/alias: cannot open output
+link=1 content=<short>
+fifo=<through>
 $ exit 0
 console: stopped
 """
@@ -136,7 +156,7 @@ with TemporaryDirectory() as temporary:
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             archive.addfile(entry)
-        for name in ("sh", "echo", "printf", "cat"):
+        for name in ("sh", "echo", "printf", "cat", "ln", "mkfifo"):
             path = bins / name
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
