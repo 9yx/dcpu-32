@@ -9,6 +9,8 @@ typedef unsigned int pthread_t;
 typedef unsigned int pthread_key_t;
 typedef unsigned int pthread_once_t;
 typedef unsigned int pthread_spinlock_t;
+typedef struct { unsigned int __state; } pthread_rwlock_t;
+typedef unsigned int pthread_rwlockattr_t;
 typedef struct { unsigned int __count, __state; } pthread_barrier_t;
 typedef unsigned int pthread_barrierattr_t;
 typedef struct { unsigned int __detached; } pthread_attr_t;

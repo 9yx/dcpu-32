@@ -53,6 +53,7 @@ pub const SC_OPEN_MAX: i32 = 50;
 pub const SC_PAGESIZE: i32 = 51;
 pub const SC_PAGE_SIZE: i32 = SC_PAGESIZE;
 pub const SC_RE_DUP_MAX: i32 = 55;
+pub const SC_READER_WRITER_LOCKS: i32 = 56;
 pub const SC_RTSIG_MAX: i32 = 59;
 pub const SC_SAVED_IDS: i32 = 60;
 pub const SC_SEM_NSEMS_MAX: i32 = 61;
@@ -93,7 +94,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_LOGIN_NAME_MAX => LOGIN_NAME_MAX,
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
         SC_SPIN_LOCKS | SC_BARRIERS | SC_CPUTIME | SC_FSYNC | SC_MONOTONIC_CLOCK
-        | SC_SHARED_MEMORY_OBJECTS | SC_THREAD_ATTR_STACKSIZE => 202405,
+        | SC_SHARED_MEMORY_OBJECTS | SC_THREAD_ATTR_STACKSIZE | SC_READER_WRITER_LOCKS => 202405,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
         #[cfg(target_arch = "dcpu32")]

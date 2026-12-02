@@ -22,6 +22,7 @@ extern "C" {
 /* Options available in both guest POSIX server profiles. */
 #define _POSIX_THREAD_ATTR_STACKSIZE 202405L
 #define _POSIX_SPIN_LOCKS 202405L
+#define _POSIX_READER_WRITER_LOCKS 202405L
 #define _POSIX_BARRIERS 202405L
 #define _POSIX_CPUTIME 202405L
 #define _POSIX_FSYNC 202405L
