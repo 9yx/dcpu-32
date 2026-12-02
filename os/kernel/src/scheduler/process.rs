@@ -120,13 +120,13 @@ fn process_detail(task: &Task) -> ProcessDetail {
         | (if task.adopted { FLAG_ADOPTED } else { 0 })
         | (if task.stopped { FLAG_STOPPED } else { 0 });
     let wait = match task.state {
-        State::Zombie(_) | State::Dead | State::ForkPending => WaitChannel::None,
+        State::Zombie(_) | State::Dead | State::ThreadExited(_) | State::ForkPending => WaitChannel::None,
         _ if task.stopped => WaitChannel::Stop,
         State::Ready => WaitChannel::None,
         State::Sending | State::Receiving(_) | State::AwaitingReply => WaitChannel::Ipc,
         State::DeferredReply { .. } => WaitChannel::Deferred,
         State::WaitingForUart => WaitChannel::Uart,
-        State::WaitingChild(..) => WaitChannel::Child,
+        State::WaitingChild(..) | State::WaitingJoin(_) => WaitChannel::Child,
         State::Sleeping => WaitChannel::Timer,
         State::WaitingWord(_) => WaitChannel::Word,
         State::WaitingSignal(_) if task.runnable() => WaitChannel::None,

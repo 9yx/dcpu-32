@@ -11,6 +11,10 @@ pub const RECEIVE_PROCESS_EVENT: u32 = 95;
 /// POSIX service: A=calling task, B=user entry, C=aligned exclusive stack top,
 /// X=entry argument, Y=zero. Success completes the client reply with its new TID in C.
 pub const START_CALLER_THREAD: u32 = 97;
+/// POSIX service: complete the authenticated nonleader task's exit with B as its result.
+pub const EXIT_CALLER_THREAD: u32 = 98;
+/// A identifies a nonleader task of the caller's process. B returns its exit value once.
+pub const JOIN_THREAD: u32 = 99;
 pub const ARGUMENT_BYTES: usize = 256;
 pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;

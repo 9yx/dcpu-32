@@ -887,6 +887,11 @@ impl Kernel {
                     self.remove_pending(index);
                     self.tasks[slot].error(RESTART_DEFERRED);
                 }
+                State::WaitingJoin(_) => {
+                    // Resume the join syscall when the handler returns, including without SA_RESTART.
+                    task.frame.pc = task.frame.pc.wrapping_sub(4);
+                    task.state = State::Ready;
+                }
                 State::WaitingChild(..) => {
                     task.interrupted = InterruptedCall::Wait;
                     task.state = State::Ready;
