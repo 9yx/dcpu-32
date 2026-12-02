@@ -250,6 +250,12 @@ unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core:
     assert_eq!(dcpu32_user::preadv(fd, &mut [&mut left, &mut right], 10), Ok(4));
     assert_eq!((&left, &right), (b"LO", b"ad"));
     assert_eq!(lseek(fd, 0, dcpu32_user::SEEK_CUR), Ok(18));
+    assert_eq!(pwrite(fd, b"discard", 18), Ok(7));
+    ftruncate(fd, 20).unwrap();
+    assert_eq!(dcpu32_user::fstat(original).unwrap().st_size, 20);
+    dcpu32_user::truncate(b"/tmp/worker-io", 18).unwrap();
+    dcpu32_user::posix_fallocate(fd, 18, 7).unwrap();
+    assert_eq!(lseek(original, 0, dcpu32_user::SEEK_CUR), Ok(18));
     assert_eq!(lseek(fd, 0, SEEK_SET), Ok(0));
     let mut bytes = [0; 10];
     assert_eq!(read(fd, &mut bytes), Ok(10));
@@ -362,7 +368,11 @@ fn check_worker() {
     let mut result = ptr::null_mut();
     assert_eq!(unsafe { ffi::pthread_join(thread, &mut result) }, 0);
     assert_eq!(result, argument);
-    assert_eq!(dcpu32_user::stat(path).unwrap().st_ino, original_inode);
+    let grown = dcpu32_user::stat(path).unwrap();
+    assert_eq!((grown.st_ino, grown.st_size), (original_inode, 25));
+    let mut extension = [0xff; 7];
+    assert_eq!(dcpu32_user::pread(fd, &mut extension, 18), Ok(7));
+    assert_eq!(extension, [0; 7]);
     assert_eq!(dcpu32_user::fstat(fd).unwrap().st_ino, original_inode);
     assert_eq!(dcpu32_user::umask(saved_mask), Ok(0o077));
     dcpu32_user::setresuid(0, 0, 0).unwrap();
@@ -371,6 +381,12 @@ fn check_worker() {
     assert_eq!(dcpu32_user::fstat(fd).unwrap().st_mode & 0o777, 0o604);
     unsafe extern "C" fn nonowner(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
         let fd = unsafe { *argument.cast::<i32>() };
+        assert_eq!(dcpu32_user::truncate(b"/tmp/worker-io", 0), Err(dcpu32_user::EACCES));
+        let reader = dcpu32_user::open(b"/tmp/worker-io", dcpu32_user::O_RDONLY).unwrap();
+        assert_eq!(ftruncate(reader, 0), Err(dcpu32_user::EBADF));
+        assert_eq!(dcpu32_user::posix_fallocate(reader, 0, 40), Err(dcpu32_user::EBADF));
+        close(reader).unwrap();
+        assert_eq!(dcpu32_user::fstat(fd).unwrap().st_size, 25);
         let hidden = b"/tmp/worker-protected/child";
         assert_eq!(dcpu32_user::mkdir(hidden, 0o700), Err(dcpu32_user::EACCES));
         assert_eq!(dcpu32_user::statvfs(hidden), Err(dcpu32_user::EACCES));
