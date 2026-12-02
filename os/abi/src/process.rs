@@ -9,8 +9,10 @@ pub const CURRENT_PROCESS_ID: u32 = 94;
 /// Like RECEIVE_EVENT, with the authenticated sender's process ID in EX on calls.
 pub const RECEIVE_PROCESS_EVENT: u32 = 95;
 /// POSIX service: A=calling task, B=user entry, C=aligned exclusive stack top,
-/// X=entry argument, Y=zero. Success completes the client reply with its new TID in C.
+/// X=entry argument, Y=zero or START_DETACHED. Success completes the client reply with its new TID in C.
 pub const START_CALLER_THREAD: u32 = 97;
+/// Start with no joinable result. The scheduler releases the task slot at exit.
+pub const START_DETACHED: u32 = 1;
 /// POSIX service: complete the authenticated nonleader task's exit with B as its result.
 pub const EXIT_CALLER_THREAD: u32 = 98;
 /// A identifies a nonleader task of the caller's process. B returns its exit value once.

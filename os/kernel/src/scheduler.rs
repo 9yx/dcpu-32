@@ -748,9 +748,9 @@ impl Kernel {
         use dcpu32_os_abi::{ENTRY_ARGUMENT_HOME_BYTES, THREAD_CONTROL_BYTES};
 
         let Some(caller) = self.transaction_owner() else { return; };
-        let [entry, top, argument, reserved] = self.tasks[SERVER].frame.payload();
+        let [entry, top, argument, flags] = self.tasks[SERVER].frame.payload();
         const START_BYTES: u32 = ENTRY_ARGUMENT_HOME_BYTES + THREAD_CONTROL_BYTES;
-        if entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0 || reserved != 0 {
+        if entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0 || flags & !process_abi::START_DETACHED != 0 {
             return self.tasks[SERVER].error(EINVAL);
         }
         let Some((slot, pid)) = self.free_task() else { return self.tasks[SERVER].error(EAGAIN); };
@@ -764,6 +764,7 @@ impl Kernel {
         let owner = source.pid;
         self.tasks[slot] = Task {
             frame, pid, process_id: source.process_id, parent: source.parent, state: State::Ready,
+            join: if flags == process_abi::START_DETACHED { JoinStatus::Detached } else { JoinStatus::Joinable },
             membership: source.membership, signals: source.signals.new_thread(),
             user_ids: source.user_ids, group_ids: source.group_ids,
             cpu_times: source.cpu_times.forked(), address_limit: source.address_limit,
@@ -1677,7 +1678,7 @@ mod tests {
         let mask = signal_bit(SIGUSR1).unwrap();
         run(&mut kernel, CLIENT, SIGMASK, SIG_BLOCK, [mask, 1, 0, 0]);
         run(&mut kernel, CLIENT, SIGRAISE, SIGUSR1 as u32, [0; 4]);
-        let start = [0x402000, 0x9000, 0x1234, 0];
+        let start = [0x402000, 0x9000, 0x1234, process_abi::START_DETACHED];
         run(&mut kernel, CLIENT, START_CALLER_THREAD, 1, start);
         assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
         run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
@@ -1686,6 +1687,9 @@ mod tests {
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
         run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [0x402000, 0x9001, 0, 0]);
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+        run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [start[0], start[1], start[2], 2]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+        assert_eq!(kernel.slot_end, 2);
         for fail in [true, false] {
             kernel.current = SERVER;
             let mut frame = kernel.tasks[SERVER].frame;
@@ -1703,6 +1707,7 @@ mod tests {
         }
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0, 3, 0, 0]);
         let thread = &kernel.tasks[2];
+        assert!(thread.join == JoinStatus::Detached);
         assert_eq!((thread.pid, thread.process_id, thread.frame.root), (3, 1, 0x2000));
         assert_eq!((thread.frame.pc, thread.frame.regs[A], thread.frame.regs[SP], thread.frame.regs[TP]),
                    (0x402000, 0x1234, 0x8fe0, 0x8ff0));
