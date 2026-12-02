@@ -224,6 +224,10 @@ impl Task {
         };
     }
 
+    fn leader_slot(&self) -> usize {
+        task_slot(self.process_id).expect("live task has a process slot")
+    }
+
     fn runnable(&self) -> bool {
         !self.stopped && (self.state == State::Ready
             || matches!(self.state, State::WaitingSignal(wait) if wait.ready(&self.signals)))
@@ -723,7 +727,7 @@ impl Kernel {
             image_len,
             args,
             args_len,
-            address_limit: self.tasks[caller].address_limit[0],
+            address_limit: self.address_limit(caller)[0],
         };
         match load(request) {
             Ok(image) => {
@@ -732,6 +736,10 @@ impl Kernel {
             }
             Err(errno) => self.tasks[SERVER].error(errno),
         }
+    }
+
+    fn address_limit(&self, slot: usize) -> [u32; 2] {
+        self.tasks[self.tasks[slot].leader_slot()].address_limit
     }
 
     fn free_task(&self) -> Option<(usize, u32)> {
@@ -767,7 +775,7 @@ impl Kernel {
             join: if flags == process_abi::START_DETACHED { JoinStatus::Detached } else { JoinStatus::Joinable },
             membership: source.membership, signals: source.signals.new_thread(),
             user_ids: source.user_ids, group_ids: source.group_ids,
-            cpu_times: source.cpu_times.forked(), address_limit: source.address_limit,
+            cpu_times: source.cpu_times.forked(),
             command: source.command, nice: source.nice, executed: source.executed,
             started_us: self.clock_elapsed, started_realtime_us: self.realtime,
             ..Task::EMPTY
@@ -818,7 +826,7 @@ impl Kernel {
             user_ids: self.tasks[parent].user_ids,
             group_ids: self.tasks[parent].group_ids,
             cpu_times: self.tasks[parent].cpu_times.forked(),
-            address_limit: self.tasks[parent].address_limit,
+            address_limit: self.address_limit(parent),
             nice: self.tasks[parent].nice,
             command: self.tasks[parent].command,
             started_us: self.clock_elapsed,
@@ -1238,7 +1246,7 @@ impl Kernel {
                 let request = VmRequest {
                     root: frame.root, operation, address: frame.regs[A], length, protection, flags,
                     destination,
-                    address_limit: self.tasks[slot].address_limit[0],
+                    address_limit: self.address_limit(slot)[0],
                     backing: None,
                 };
                 match virtual_memory(request) {
@@ -1253,7 +1261,7 @@ impl Kernel {
                 let request = VmRequest {
                     root: self.tasks[caller].frame.root, operation: vm::PUBLISH_PRIVATE,
                     address: source & !page_mask, length, protection: source & page_mask,
-                    flags: copied, destination, address_limit: self.tasks[caller].address_limit[0],
+                    flags: copied, destination, address_limit: self.address_limit(caller)[0],
                     backing: None,
                 };
                 match virtual_memory(request) {
@@ -1278,7 +1286,7 @@ impl Kernel {
                 let client = &self.tasks[caller];
                 let request = VmRequest {
                     root: client.frame.root, operation, address, length, protection,
-                    flags: 0, destination: 0, address_limit: client.address_limit[0], backing,
+                    flags: 0, destination: 0, address_limit: self.address_limit(caller)[0], backing,
                 };
                 match virtual_memory(request) {
                     Ok(address) => self.tasks[SERVER].frame.complete(0, 0, [address, 0, 0, 0]),
@@ -1316,7 +1324,7 @@ impl Kernel {
                     root: self.tasks[caller].frame.root, operation,
                     address: request.address, length: request.length,
                     protection: request.protection, flags: request.flags, destination: 0,
-                    address_limit: self.tasks[caller].address_limit[0],
+                    address_limit: self.address_limit(caller)[0],
                     backing: Some(MappingBacking {
                         root, staging, lease, bytes, offset: request.offset, max_write,
                     }),
@@ -1512,19 +1520,19 @@ impl Kernel {
             (op @ (dcpu32_os_abi::AS_LIMIT_GET | dcpu32_os_abi::AS_LIMIT_SET), caller)
                 if !self.is_service(caller) =>
             {
-                let task = &mut self.tasks[caller];
+                let leader = self.tasks[caller].leader_slot();
                 if op == dcpu32_os_abi::AS_LIMIT_SET {
                     let [soft, hard, _, _] = frame.payload();
                     if soft > hard {
-                        return task.error(EINVAL);
+                        return self.tasks[caller].error(EINVAL);
                     }
-                    if hard > task.address_limit[1] && task.user_ids.effective != 0 {
-                        return task.error(EPERM);
+                    if hard > self.tasks[leader].address_limit[1] && self.tasks[caller].user_ids.effective != 0 {
+                        return self.tasks[caller].error(EPERM);
                     }
-                    task.address_limit = [soft, hard];
+                    self.tasks[leader].address_limit = [soft, hard];
                 }
-                let [soft, hard] = task.address_limit;
-                task.frame.complete(0, 0, [soft, hard, 0, 0]);
+                let [soft, hard] = self.tasks[leader].address_limit;
+                self.tasks[caller].frame.complete(0, 0, [soft, hard, 0, 0]);
             }
             (dcpu32_os_abi::CLOCK_REALTIME_US, caller) => self.clock_reply(caller, self.realtime),
             (dcpu32_os_abi::CLOCK_SET_REALTIME_US, caller) => {
@@ -3993,6 +4001,37 @@ mod tests {
         run(&mut k, SERVER, EXIT_CALLER_THREAD, id, [123, 0, 0, 0]);
         run(&mut k, CLIENT, JOIN_THREAD, id, [0; 4]);
         assert_eq!(k.tasks[CLIENT].frame.payload(), [123, 0, 0, 0]);
+    }
+
+    #[test]
+    fn address_limit_is_shared_by_threads_and_inherited_by_fork() {
+        use dcpu32_os_abi::{AS_LIMIT_GET, AS_LIMIT_SET, RLIM_INFINITY};
+        let mut k = boot();
+        let (worker, _) = fork(&mut k, CLIENT);
+        let (other, _) = fork(&mut k, CLIENT);
+        k.tasks[worker].process_id = k.tasks[CLIENT].pid;
+        k.tasks[worker].frame.root = k.tasks[CLIENT].frame.root;
+        run(&mut k, worker, AS_LIMIT_SET, 0, [4096, 8192, 0, 0]);
+        run(&mut k, CLIENT, AS_LIMIT_GET, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [4096, 8192, 0, 0]);
+        k.tasks[CLIENT].user_ids.effective = 1000;
+        run(&mut k, CLIENT, AS_LIMIT_SET, 0, [8192, 16384, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[B], EPERM);
+        run(&mut k, other, AS_LIMIT_GET, 0, [0; 4]);
+        assert_eq!(k.tasks[other].frame.payload(), [RLIM_INFINITY, RLIM_INFINITY, 0, 0]);
+
+        let (child, _) = fork(&mut k, worker);
+        run(&mut k, CLIENT, AS_LIMIT_SET, 0, [2048, 4096, 0, 0]);
+        run(&mut k, child, AS_LIMIT_GET, 0, [0; 4]);
+        assert_eq!(k.tasks[child].frame.payload(), [4096, 8192, 0, 0]);
+        k.current = worker;
+        let mut frame = k.tasks[worker].frame;
+        frame.complete(vm::MAP, 0, [vm::PAGE_SIZE, vm::PROT_READ, 0, 0]);
+        k.syscall_trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!(), |request| {
+            assert_eq!(request.address_limit, 2048);
+            Err(12)
+        });
+        assert_eq!(k.tasks[worker].frame.regs[B], 12);
     }
 
     #[test]
