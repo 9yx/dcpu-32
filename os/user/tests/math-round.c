@@ -43,6 +43,23 @@
     if (!isnan(split(NAN, &whole)) || !isnan(whole)) _Exit(89); \
 } while (0)
 
+#define CHECK_EXPONENT(type, suffix, prefix) do { \
+    type (*volatile decompose)(type, int *) = frexp##suffix; \
+    int exponent = 99; \
+    if (decompose(-12, &exponent) != -0.75 || exponent != 4 || \
+        decompose(0.5, &exponent) != 0.5 || exponent != 0 || \
+        decompose(prefix##_TRUE_MIN, &exponent) != 0.5 || \
+        exponent != prefix##_MIN_EXP - prefix##_MANT_DIG + 1 || \
+        decompose(-prefix##_MIN, &exponent) != -0.5 || exponent != prefix##_MIN_EXP || \
+        decompose(prefix##_MIN - prefix##_TRUE_MIN, &exponent) != 1 - prefix##_EPSILON || \
+        exponent != prefix##_MIN_EXP - 1 || \
+        decompose(prefix##_MAX, &exponent) != 1 - prefix##_EPSILON / 2 || \
+        exponent != prefix##_MAX_EXP) _Exit(87); \
+    type zero = decompose(-0.0, &exponent); \
+    if (zero != 0 || !signbit(zero) || exponent != 0 || \
+        decompose(-INFINITY, &exponent) != -INFINITY || !isnan(decompose(NAN, &exponent))) _Exit(86); \
+} while (0)
+
 void _start(void) {
     volatile float f = -1.75f;
     volatile double d = 2.5;
@@ -56,6 +73,12 @@ void _start(void) {
     double whole64;
     if (__builtin_modff(f, &whole32) != -0.75f || whole32 != -1 ||
         __builtin_modf(d, &whole64) != 0.5 || whole64 != 2) _Exit(88);
+    int exponent;
+    if (__builtin_frexpf(f, &exponent) != -0.875f || exponent != 1 ||
+        __builtin_frexp(d, &exponent) != 0.625 || exponent != 2) _Exit(85);
+    CHECK_EXPONENT(float, f, FLT);
+    CHECK_EXPONENT(double, , DBL);
+    CHECK_EXPONENT(long double, l, LDBL);
     CHECK_SPLIT(float, f, FLT_TRUE_MIN);
     CHECK_SPLIT(double, , DBL_TRUE_MIN);
     CHECK_SPLIT(long double, l, LDBL_TRUE_MIN);

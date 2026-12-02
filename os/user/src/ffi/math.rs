@@ -79,3 +79,43 @@ split_fraction!(modff, f32, truncf);
 pub unsafe extern "C" fn modfl(x: f64, integral: *mut f64) -> f64 {
     unsafe { modf(x, integral) }
 }
+
+/// # Safety
+/// exponent must point to a writable C int.
+#[no_mangle]
+pub unsafe extern "C" fn frexp(x: f64, exponent: *mut i32) -> f64 {
+    let bits = x.to_bits();
+    let fraction_mask = (1u64 << 52) - 1;
+    let fraction = bits & fraction_mask;
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    let (result, power) = if biased == 0x7ff || (biased == 0 && fraction == 0) {
+        (x, 0)
+    } else {
+        let (mantissa, power) = if biased == 0 {
+            // Move the highest set fraction bit into the implicit leading-one position.
+            let shift = fraction.leading_zeros() - 11;
+            ((fraction << shift) & fraction_mask, -1021 - shift as i32)
+        } else {
+            (fraction, biased - 1022)
+        };
+        let sign = bits & (1u64 << 63);
+        (f64::from_bits(sign | (1022u64 << 52) | mantissa), power)
+    };
+    unsafe { exponent.write(power) };
+    result
+}
+
+/// # Safety
+/// exponent must point to a writable C int.
+#[no_mangle]
+pub unsafe extern "C" fn frexpf(x: f32, exponent: *mut i32) -> f32 {
+    // Every binary32 value and its normalized significand fit exactly in binary64.
+    unsafe { frexp(f64::from(x), exponent) as f32 }
+}
+
+/// # Safety
+/// exponent must point to a writable C int.
+#[no_mangle]
+pub unsafe extern "C" fn frexpl(x: f64, exponent: *mut i32) -> f64 {
+    unsafe { frexp(x, exponent) }
+}
