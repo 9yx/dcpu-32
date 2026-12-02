@@ -67,6 +67,7 @@ struct flock {
 #ifdef __cplusplus
 extern "C" {
 #endif
+int creat(const char *path, mode_t mode);
 int open(const char *path, int flags, ...);
 int openat(int dirfd, const char *path, int flags, ...);
 int fcntl(int fd, int cmd, ...);

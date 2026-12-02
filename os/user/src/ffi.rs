@@ -1332,6 +1332,17 @@ pub extern "C" fn lockf(fd: c_int, function: c_int, length: i64) -> c_int {
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
     let flags = flags as u32;
     let mode = if flags & crate::O_CREAT != 0 { unsafe { args.next_arg::<u32>() } } else { 0 };
+    unsafe { open_path(path, flags, mode) }
+}
+
+/// # Safety
+/// The pathname points to a readable C string.
+#[no_mangle]
+pub unsafe extern "C" fn creat(path: *const c_char, mode: u32) -> c_int {
+    unsafe { open_path(path, crate::O_WRONLY | crate::O_CREAT | crate::O_TRUNC, mode) }
+}
+
+unsafe fn open_path(path: *const c_char, flags: u32, mode: u32) -> c_int {
     let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
         .and_then(|bytes| crate::open_mode(bytes, flags, mode));
     result.unwrap_or_else(|errno| failure(errno as c_int) as c_int)

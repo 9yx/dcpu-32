@@ -1154,6 +1154,34 @@ fn check_automatic_file_times(root: i32) {
     unlinkat(root, b"automatic", AT_REMOVEDIR).unwrap();
 }
 
+fn check_creat() {
+    use dcpu32_user::{ffi, symlink, umask, O_ACCMODE};
+
+    symlink(b"created", b"create-link").unwrap();
+    let mask = umask(0o027).unwrap();
+    let writer = unsafe { ffi::creat(c"create-link".as_ptr(), 0o666) };
+    umask(mask).unwrap();
+    assert!(writer >= 0);
+    let created = fstat(writer).unwrap();
+    assert_eq!(created, stat(b"created").unwrap());
+    assert_eq!(created.st_mode, S_IFREG | 0o640);
+    assert_eq!(fcntl(writer, F_GETFL, 0).unwrap() as u32 & O_ACCMODE, O_WRONLY);
+    assert_eq!(read(writer, &mut [0]), Err(EBADF));
+    assert_eq!(write(writer, b"old"), Ok(3));
+    close(writer).unwrap();
+
+    let reader = open(b"created", O_RDONLY).unwrap();
+    let truncate = unsafe { ffi::creat(c"create-link".as_ptr(), 0o777) };
+    assert!(truncate >= 0);
+    let info = fstat(truncate).unwrap();
+    assert_eq!((info.st_ino, info.st_mode, info.st_size), (created.st_ino, created.st_mode, 0));
+    assert_eq!(read(reader, &mut [0]), Ok(0));
+    close(reader).unwrap();
+    close(truncate).unwrap();
+    unlink(b"create-link").unwrap();
+    unlink(b"created").unwrap();
+}
+
 fn run() -> i32 {
     const WRITE_FILE_BUFFER: u32 = 32;
     check_mount();
@@ -1161,6 +1189,7 @@ fn run() -> i32 {
     check_space(dir);
     assert_eq!(fchdir(dir), Ok(()));
     assert_eq!(getcwd(&mut [0; 5]).unwrap(), b"/tmp");
+    check_creat();
     file_allocation::create(b"reserve");
     let reserved = open(b"reserve", O_WRONLY).unwrap();
     assert_eq!(dcpu32_user::posix_fallocate(reserved, 65536, 1), Err(EFBIG));
@@ -1204,6 +1233,13 @@ fn run() -> i32 {
     }
     assert_eq!(open(b"absent", O_CREAT | O_RDWR), Err(EMFILE));
     assert_eq!(open(b"record", O_TRUNC | O_RDWR), Err(EMFILE));
+    unsafe {
+        use dcpu32_user::ffi;
+        for path in [c"absent", c"record"] {
+            assert_eq!(ffi::creat(path.as_ptr(), 0o600), -1);
+            assert_eq!(ffi::__dcpu_errno_location().read(), EMFILE as i32);
+        }
+    }
     assert_eq!(fstat(fd).unwrap().st_size, 132);
     assert_eq!(stat(b"absent"), Err(ENOENT));
     for alias in aliases {

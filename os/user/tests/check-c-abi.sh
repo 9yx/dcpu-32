@@ -82,6 +82,7 @@ _Static_assert(_Generic(&psignal, void (*)(int, const char *): 1, default: 0) &&
 #include <sys/resource.h>
 #include <sys/utsname.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
+_Static_assert(_Generic(&creat, int (*)(const char *, mode_t): 1, default: 0), "creat ABI");
 typedef void (*fork_handler)(void);
 _Static_assert(_Generic(&_Fork, pid_t (*)(void): 1, default: 0) &&
                _Generic(&pthread_atfork, int (*)(fork_handler, fork_handler, fork_handler): 1,
