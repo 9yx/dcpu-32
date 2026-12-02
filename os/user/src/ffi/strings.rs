@@ -8,7 +8,7 @@ use core::{
 use super::locale::Locale;
 
 mod errors;
-pub use errors::{perror, strerror, strerror_l, strerror_r, strsignal};
+pub use errors::{perror, psiginfo, psignal, strerror, strerror_l, strerror_r, strsignal};
 
 unsafe fn length(string: *const u8, limit: usize) -> usize {
     let mut count = 0;

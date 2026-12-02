@@ -131,6 +131,8 @@ struct sigaction {
 int kill(pid_t pid, int signal);
 int sigqueue(pid_t pid, int signal, union sigval value);
 int raise(int signal);
+void psignal(int signal, const char *message);
+void psiginfo(const siginfo_t *info, const char *message);
 int sig2str(int number, char *name);
 int str2sig(const char *name, int *number);
 void (*signal(int number, void (*handler)(int)))(int);

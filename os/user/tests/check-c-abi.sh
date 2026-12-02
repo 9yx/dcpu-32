@@ -53,6 +53,10 @@ extern noreturn void check_noreturn(void);
 #include <grp.h>
 #include <pwd.h>
 #include <signal.h>
+
+_Static_assert(_Generic(&psignal, void (*)(int, const char *): 1, default: 0) &&
+               _Generic(&psiginfo, void (*)(const siginfo_t *, const char *): 1, default: 0),
+               "signal diagnostic ABI");
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>

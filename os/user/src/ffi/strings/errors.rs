@@ -1,7 +1,8 @@
 use core::{ffi::{c_char, c_int, CStr}, ptr};
 
 use crate::{
-    ffi::{__dcpu_errno_location, fputc, fputs, stderr},
+    ffi::{__dcpu_errno_location, stdio::write_diagnostic},
+    signal::SigInfo,
     E2BIG, EACCES, EADDRINUSE, EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, EBUSY, ECHILD,
     ECONNREFUSED, ECONNRESET, EDEADLK, EDESTADDRREQ, EDOM, EEXIST, EFBIG, EILSEQ,
     EINPROGRESS, EINTR, EINVAL, EIO, EISCONN, EISDIR, ELOOP, EMFILE, EMLINK, EMSGSIZE,
@@ -117,27 +118,52 @@ pub unsafe extern "C" fn strerror_r(code: c_int, output: *mut c_char, capacity: 
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn perror(prefix: *const c_char) {
+unsafe fn print_diagnostic(prefix: *const c_char, description: &CStr) {
     let errno = __dcpu_errno_location();
     let saved = unsafe { errno.read() };
-    let stream = unsafe { stderr };
-    unsafe {
-        if !prefix.is_null() && prefix.read() != 0 {
-            fputs(prefix, stream);
-            fputs(c": ".as_ptr(), stream);
-        }
-        fputs(message(saved).unwrap_or(UNKNOWN).as_ptr(), stream);
-        fputc(c_int::from(b'\n'), stream);
-        errno.write(saved);
-    }
+    let prefix = if prefix.is_null() {
+        &[][..]
+    } else {
+        unsafe { CStr::from_ptr(prefix) }.to_bytes()
+    };
+    let separator = if prefix.is_empty() { &[][..] } else { b": " };
+    let result = write_diagnostic(&[prefix, separator, description.to_bytes(), b"\n"]);
+    unsafe { errno.write(result.err().map_or(saved, |error| error as c_int)) };
+}
+
+/// # Safety
+/// A non-null prefix must point to a readable NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn perror(prefix: *const c_char) {
+    let code = unsafe { __dcpu_errno_location().read() };
+    unsafe { print_diagnostic(prefix, message(code).unwrap_or(UNKNOWN)) };
+}
+
+/// # Safety
+/// A non-null prefix must point to a readable NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn psignal(number: c_int, prefix: *const c_char) {
+    unsafe { print_diagnostic(prefix, signal_text(number)) };
+}
+
+/// # Safety
+/// Info must point to a readable siginfo with an initialized signal number.
+/// A non-null prefix must point to a readable NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn psiginfo(info: *const SigInfo, prefix: *const c_char) {
+    let number = unsafe { ptr::addr_of!((*info).si_signo).read() };
+    unsafe { psignal(number, prefix) };
 }
 
 /// The returned string has static lifetime and must not be modified.
 #[no_mangle]
 pub extern "C" fn strsignal(signal: c_int) -> *mut c_char {
+    signal_text(signal).as_ptr().cast_mut()
+}
+
+fn signal_text(signal: c_int) -> &'static CStr {
     use dcpu32_os_abi::signal::*;
-    let text = match signal {
+    match signal {
         SIGHUP => c"Hangup",
         SIGINT => c"Interrupt",
         SIGQUIT => c"Quit",
@@ -163,6 +189,5 @@ pub extern "C" fn strsignal(signal: c_int) -> *mut c_char {
         SIGWINCH => c"Window size changed",
         SIGRTMIN..=SIGRTMAX => c"Real-time signal",
         _ => c"Unknown signal",
-    };
-    text.as_ptr().cast_mut()
+    }
 }

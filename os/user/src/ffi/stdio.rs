@@ -468,6 +468,27 @@ fn write_bytes(file: &mut File, index: usize, input: &[u8]) -> Result<usize, (us
     file.with_io(index, |state, io, buffer, line| state.write(io, buffer, input, line))
 }
 
+/// Diagnostic output uses the stream's backing without choosing its orientation.
+pub(super) fn write_diagnostic(parts: &[&[u8]]) -> Result<(), u32> {
+    with_file(unsafe { stderr }, |file, index| {
+        if matches!(file.backing, Backing::WideMemstream(_)) {
+            let mut wide = [0; 128];
+            let capacity = wide.len();
+            for chunk in parts.iter().flat_map(|part| part.chunks(capacity)) {
+                for (dest, &byte) in wide.iter_mut().zip(chunk) {
+                    *dest = i32::from(byte);
+                }
+                wide::write_wide(file, index, &wide[..chunk.len()])?;
+            }
+        } else {
+            for part in parts.iter().copied().filter(|part| !part.is_empty()) {
+                write_bytes(file, index, part).map_err(|(_, error)| error)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn count(result: Result<usize, (usize, u32)>) -> usize {
     result.unwrap_or_else(|(done, error)| {
         super::failure(error as c_int);

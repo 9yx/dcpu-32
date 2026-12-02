@@ -53,6 +53,7 @@ fn run() -> i32 {
         wide_formatted();
         formatted_input();
         wide_formatted_input();
+        signal_diagnostics();
         temporary_names();
         temporary_file_flags();
         temporary_stream();
@@ -805,6 +806,67 @@ unsafe fn wide_formatted_input() {
     assert_eq!(fgetwc(stream), u32::from(b'!'));
     assert_eq!(fclose(stream), 0);
     unlink(path.to_bytes()).unwrap();
+}
+
+unsafe fn signal_diagnostics() {
+    use dcpu32_user::{
+        ffi::{free, open_wmemstream, perror, psiginfo, psignal, stderr, Wchar},
+        signal::{SigInfo, SIGPIPE, SIGTERM},
+        ERANGE,
+    };
+
+    let original = stderr;
+    let errno = __dcpu_errno_location();
+    let stream = tmpfile();
+    assert!(!stream.is_null());
+    errno.write(ERANGE as i32);
+    stderr = stream;
+    psignal(SIGPIPE, c"pipe".as_ptr());
+    stderr = original;
+    assert_eq!(errno.read(), ERANGE as i32);
+    assert_eq!(fwide(stream, 0), 0);
+    rewind(stream);
+    let mut buffer = [0u8; 18];
+    assert_eq!(fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), stream), buffer.len());
+    assert_eq!(&buffer, b"pipe: Broken pipe\n");
+    assert_eq!(fclose(stream), 0);
+
+    let mut wide: *mut Wchar = ptr::null_mut();
+    let mut length = 0;
+    let stream = open_wmemstream(&mut wide, &mut length);
+    assert!(!stream.is_null());
+    let info = SigInfo { si_signo: SIGTERM, ..SigInfo::EMPTY };
+    errno.write(ENOENT as i32);
+    stderr = stream;
+    psiginfo(&info, ptr::null());
+    psignal(-1, c"".as_ptr());
+    perror(c"open".as_ptr());
+    stderr = original;
+    assert_eq!(errno.read(), ENOENT as i32);
+    assert!(fwide(stream, 0) > 0);
+    assert_eq!(fclose(stream), 0);
+    let expected = b"Terminated\nUnknown signal\nopen: No such file or directory\n\0".map(Wchar::from);
+    assert_eq!(length + 1, expected.len());
+    assert_eq!(core::slice::from_raw_parts(wide, length + 1), &expected);
+    free(wide.cast());
+
+    let mut data = *b"read";
+    let stream = fmemopen(data.as_mut_ptr().cast(), data.len(), c"r".as_ptr());
+    assert!(!stream.is_null());
+    errno.write(EINVAL as i32);
+    stderr = stream;
+    perror(ptr::null());
+    stderr = original;
+    assert_eq!(errno.read(), EBADF as i32);
+    assert_ne!(ferror(stream), 0);
+    assert_eq!(fwide(stream, 0), 0);
+    clearerr(stream);
+    stderr = stream;
+    psignal(SIGPIPE, ptr::null());
+    stderr = original;
+    assert_eq!(errno.read(), EBADF as i32);
+    assert_ne!(ferror(stream), 0);
+    assert_eq!(fclose(stream), 0);
 }
 
 unsafe fn buffered_file() {
