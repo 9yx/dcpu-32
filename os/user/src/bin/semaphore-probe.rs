@@ -158,6 +158,35 @@ fn raw_word_validation() {
     assert_eq!(absent.words[0], EFAULT);
 }
 
+fn check_worker_names(dir: i32) {
+    use dcpu32_user::{fstat, linkat, mkdirat, openat, readlinkat, renameat, symlinkat, unlinkat, AT_REMOVEDIR};
+
+    mkdirat(dir, b"worker-names", 0o755).unwrap();
+    let subdir = openat(dir, b"worker-names", dcpu32_user::O_DIRECTORY, 0).unwrap();
+    renameat(dir, b"worker-io", subdir, b"shared").unwrap();
+    linkat(subdir, b"shared", dir, b"worker-io", 0).unwrap();
+    unlinkat(subdir, b"shared", 0).unwrap();
+    let fd = openat(subdir, b"old", O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    write(fd, b"x").unwrap();
+    renameat(subdir, b"old", subdir, b"new").unwrap();
+    linkat(subdir, b"new", subdir, b"alias", 0).unwrap();
+    assert_eq!(fstat(fd).unwrap().st_nlink, 2);
+    symlinkat(b"new", subdir, b"sym").unwrap();
+    let mut target = [0; 3];
+    assert_eq!(readlinkat(subdir, b"sym", &mut target), Ok(3));
+    assert_eq!(&target, b"new");
+    dcpu32_user::unlink(b"/tmp/worker-names/sym").unwrap();
+    unlinkat(subdir, b"new", 0).unwrap();
+    dcpu32_user::remove(b"/tmp/worker-names/alias").unwrap();
+    assert_eq!(fstat(fd).unwrap().st_nlink, 0);
+    let mut byte = [0];
+    assert_eq!(dcpu32_user::pread(fd, &mut byte, 0), Ok(1));
+    assert_eq!(&byte, b"x");
+    close(fd).unwrap();
+    close(subdir).unwrap();
+    unlinkat(dir, b"worker-names", AT_REMOVEDIR).unwrap();
+}
+
 unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     use dcpu32_user::{lseek, pread, pwrite, read, SEEK_SET};
     assert_eq!((ffi::getuid(), ffi::geteuid()), (11, 0));
@@ -175,6 +204,8 @@ unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core:
     dcpu32_user::fchmod(original, 0o640).unwrap();
     assert_eq!(dcpu32_user::fstat(original).unwrap().st_mode & 0o777, 0o640);
     let dir = dcpu32_user::open(b"/tmp", dcpu32_user::O_SEARCH | dcpu32_user::O_DIRECTORY).unwrap();
+    check_worker_names(dir);
+    dcpu32_user::mkdir(b"/tmp/worker-protected", 0o700).unwrap();
     use dcpu32_user::{access, faccessat, fchown, fchownat, AT_EACCESS, EACCES, R_OK, W_OK};
     assert_eq!(access(b"/tmp/worker-io", R_OK), Err(EACCES));
     assert_eq!(faccessat(dir, b"worker-io", W_OK, 0), Err(EACCES));
@@ -264,6 +295,7 @@ fn check_worker() {
     check_last_thread_exit();
     let path = b"/tmp/worker-io";
     let mut fd = dcpu32_user::open(path, O_CREAT | O_EXCL | O_RDWR).unwrap();
+    let original_inode = dcpu32_user::fstat(fd).unwrap().st_ino;
     dcpu32_user::setgroups(&[42, 43]).unwrap();
     dcpu32_user::setresgid(10, 20, 30).unwrap();
     dcpu32_user::setresuid(11, 0, 31).unwrap();
@@ -274,6 +306,8 @@ fn check_worker() {
     let mut result = ptr::null_mut();
     assert_eq!(unsafe { ffi::pthread_join(thread, &mut result) }, 0);
     assert_eq!(result, argument);
+    assert_eq!(dcpu32_user::stat(path).unwrap().st_ino, original_inode);
+    assert_eq!(dcpu32_user::fstat(fd).unwrap().st_ino, original_inode);
     assert_eq!(dcpu32_user::umask(saved_mask), Ok(0o077));
     dcpu32_user::setresuid(0, 0, 0).unwrap();
     dcpu32_user::setresgid(0, 0, 0).unwrap();
@@ -281,6 +315,7 @@ fn check_worker() {
     assert_eq!(dcpu32_user::fstat(fd).unwrap().st_mode & 0o777, 0o604);
     unsafe extern "C" fn nonowner(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
         let fd = unsafe { *argument.cast::<i32>() };
+        assert_eq!(dcpu32_user::mkdir(b"/tmp/worker-protected/child", 0o700), Err(dcpu32_user::EACCES));
         let before = dcpu32_user::fstat(fd).unwrap();
         let times = Some([Timespec::new(1, 0); 2]);
         assert_eq!(dcpu32_user::futimens(fd, times), Err(dcpu32_user::EPERM));
@@ -302,6 +337,7 @@ fn check_worker() {
     assert_eq!((owned.st_uid, owned.st_mode & 0o777), (11, 0o644));
     dcpu32_user::unlink(b"/tmp/worker-owned").unwrap();
     dcpu32_user::seteuid(0).unwrap();
+    dcpu32_user::rmdir(b"/tmp/worker-protected").unwrap();
     let shared = dcpu32_user::fstat(fd).unwrap();
     assert_eq!((shared.st_uid, shared.st_gid, shared.st_mode & 0o777), (0, 43, 0o604));
 
