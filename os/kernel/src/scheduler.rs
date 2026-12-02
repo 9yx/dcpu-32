@@ -589,6 +589,7 @@ impl Kernel {
             self.tasks[slot].stack_mapping = None;
         }
 
+        self.stop_thread_timers(slot);
         for target in &mut self.tasks[..self.slot_end] {
             if target.join == JoinStatus::Claimed(id) { target.join = JoinStatus::Joinable; }
         }
