@@ -31,6 +31,8 @@ struct ParseState {
     short_year: Option<i64>,
     hour12: Option<i32>,
     pm: bool,
+    template: bool,
+    invalid: bool,
 }
 
 /// Parse a prefix and return the remaining input. Fields use POSIX tm indices.
@@ -45,14 +47,50 @@ pub fn parse<'a>(
     Some((state.finish()?, input))
 }
 
+pub enum TemplateMatch {
+    NoMatch,
+    Invalid,
+    Date(ParsedTime),
+}
+
+/// Match an entire DATEMSK template, ignoring case and extra whitespace.
+pub fn parse_template(mut input: &[u8], pattern: &[u8], zones: [&[u8]; 2]) -> TemplateMatch {
+    let mut state = ParseState { template: true, ..ParseState::default() };
+    if state.directives(&mut input, pattern, zones).is_none() {
+        return TemplateMatch::NoMatch;
+    }
+    skip_space(&mut input);
+    if !input.is_empty() {
+        return TemplateMatch::NoMatch;
+    }
+    if state.invalid {
+        return TemplateMatch::Invalid;
+    }
+    match state.finish() {
+        Some(time) => TemplateMatch::Date(time),
+        None => TemplateMatch::Invalid,
+    }
+}
+
 impl ParseState {
     fn directives(&mut self, input: &mut &[u8], mut format: &[u8], zones: [&[u8]; 2]) -> Option<()> {
         while let Some((&directive, tail)) = format.split_first() {
             format = tail;
+            if self.template {
+                skip_space(input);
+            }
             if space(directive) {
                 skip_space(input);
             } else if directive != b'%' {
-                literal(input, directive)?;
+                if self.template {
+                    let (&byte, rest) = input.split_first()?;
+                    if !byte.eq_ignore_ascii_case(&directive) {
+                        return None;
+                    }
+                    *input = rest;
+                } else {
+                    literal(input, directive)?;
+                }
             } else {
                 if format.first().is_some_and(|b| matches!(b, b'+' | b'0')) {
                     format = &format[1..];
@@ -99,7 +137,7 @@ impl ParseState {
                 if specifier == b'e' {
                     skip_space(input);
                 }
-                self.time.day = Some(ranged(input, 1, 31)?);
+                self.time.day = Some(self.ranged(input, 1, 31)?);
             }
             b'D' | b'x' => self.directives(input, b"%m/%d/%y", zones)?,
             b'F' => {
@@ -111,24 +149,24 @@ impl ParseState {
                 number(input, width.unwrap_or(limit), true)?;
             }
             b'H' => {
-                self.time.hour = Some(ranged(input, 0, 23)?);
+                self.time.hour = Some(self.ranged(input, 0, 23)?);
                 self.hour12 = None;
             }
-            b'I' => self.hour12 = Some(ranged(input, 1, 12)?),
-            b'j' => self.time.year_day = Some(ranged(input, 1, 366)? - 1),
-            b'm' => self.time.month = Some(ranged(input, 1, 12)? - 1),
-            b'M' => self.time.minute = Some(ranged(input, 0, 59)?),
+            b'I' => self.hour12 = Some(self.ranged(input, 1, 12)?),
+            b'j' => self.time.year_day = Some(self.ranged(input, 1, 366)? - 1),
+            b'm' => self.time.month = Some(self.ranged(input, 1, 12)? - 1),
+            b'M' => self.time.minute = Some(self.ranged(input, 0, 59)?),
             b'n' | b't' => skip_space(input),
             b'p' => self.pm = match_name(input, &[b"AM", b"PM"], false)? == 1,
             b'r' => self.directives(input, b"%I:%M:%S %p", zones)?,
             b'R' => self.directives(input, b"%H:%M", zones)?,
             b's' => self.set_epoch(number(input, input.len(), true)?)?,
-            b'S' => self.time.second = Some(ranged(input, 0, 60)?),
+            b'S' => self.time.second = Some(self.ranged(input, 0, 60)?),
             b'T' | b'X' => self.directives(input, b"%H:%M:%S", zones)?,
-            b'u' => self.time.weekday = Some(ranged(input, 1, 7)? % 7),
-            b'U' | b'W' => { ranged(input, 0, 53)?; }
-            b'V' => { ranged(input, 1, 53)?; }
-            b'w' => self.time.weekday = Some(ranged(input, 0, 6)?),
+            b'u' => self.time.weekday = Some(self.ranged(input, 1, 7)? % 7),
+            b'U' | b'W' => { self.ranged(input, 0, 53)?; }
+            b'V' => { self.ranged(input, 1, 53)?; }
+            b'w' => self.time.weekday = Some(self.ranged(input, 0, 6)?),
             b'y' => {
                 self.short_year = Some(number(input, 2, true)?.unsigned_abs() as i64);
                 self.full_year = None;
@@ -149,15 +187,39 @@ impl ParseState {
                 self.time.offset = Some(sign * (hour * 3600 + minute * 60));
             }
             b'Z' => {
-                self.time.zone = Some(match match_name(input, &zones, false)? {
-                    0 => ParsedZone::Standard,
-                    _ => ParsedZone::Daylight,
-                });
+                match match_name(input, &zones, false) {
+                    Some(0) => self.time.zone = Some(ParsedZone::Standard),
+                    Some(_) => self.time.zone = Some(ParsedZone::Daylight),
+                    None if self.template => {
+                        let length = input.iter().take_while(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-')
+                        }).count();
+                        if length == 0 {
+                            return None;
+                        }
+                        *input = &input[length..];
+                        self.invalid = true;
+                    }
+                    None => return None,
+                }
             }
             b'%' => literal(input, b'%')?,
             _ => return None,
         }
         Some(())
+    }
+
+    fn ranged(&mut self, input: &mut &[u8], min: i32, max: i32) -> Option<i32> {
+        let digits = max.ilog10() as usize + 1;
+        let value = number(input, digits, false)? as i32;
+        if (min..=max).contains(&value) {
+            Some(value)
+        } else if self.template {
+            self.invalid = true;
+            Some(min)
+        } else {
+            None
+        }
     }
 
     fn set_year(&mut self, year: i64) {
@@ -243,12 +305,6 @@ fn fixed_pair(input: &mut &[u8]) -> Option<i32> {
         return None;
     }
     Some(number(input, 2, false)? as i32)
-}
-
-fn ranged(input: &mut &[u8], min: i32, max: i32) -> Option<i32> {
-    let digits = max.ilog10() as usize + 1;
-    let value = number(input, digits, false)? as i32;
-    (min..=max).contains(&value).then_some(value)
 }
 
 fn number(input: &mut &[u8], width: usize, signed: bool) -> Option<i64> {

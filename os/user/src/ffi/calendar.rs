@@ -7,6 +7,9 @@ use core::ptr;
 use crate::calendar::{normalize_wall_time, CivilTime, TimeZone, TZNAME_MAX};
 use crate::calendar::format::{self, CalendarField, CalendarFields};
 use crate::calendar::parse::{self, ParsedZone};
+
+mod getdate;
+pub use getdate::{getdate, GETDATE_ERR};
 use crate::{EOVERFLOW, ERANGE};
 
 #[repr(C)]

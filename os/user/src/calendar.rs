@@ -2,6 +2,7 @@
 
 pub mod format;
 pub mod parse;
+pub mod template;
 mod zone;
 pub use zone::TimeZone;
 

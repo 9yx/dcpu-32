@@ -51,6 +51,8 @@ struct tm *localtime_r(const time_t *timer, struct tm *result);
 time_t mktime(struct tm *timeptr);
 size_t strftime(char *s, size_t maxsize, const char *format, const struct tm *timeptr);
 char *strptime(const char *buf, const char *format, struct tm *tm);
+struct tm *getdate(const char *string);
+extern int getdate_err;
 void tzset(void);
 extern char *tzname[2];
 extern int daylight;

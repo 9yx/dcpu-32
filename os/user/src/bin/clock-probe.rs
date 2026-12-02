@@ -772,6 +772,71 @@ fn check_calendar_text() {
     }
 }
 
+fn check_getdate() {
+    use core::ffi::CStr;
+    use dcpu32_user::ffi::{getdate, setenv, unsetenv, GETDATE_ERR};
+    use dcpu32_user::{mkfifo, open_mode, unlink, O_CREAT, O_EXCL, O_WRONLY};
+
+    const MASK: &[u8] = b"/tmp/datemsk";
+    let original = clock_gettime(CLOCK_REALTIME).unwrap();
+    clock_settime(CLOCK_REALTIME, Timespec::new(1_700_000_000, 0)).unwrap();
+    unsafe {
+        let status = &raw const GETDATE_ERR;
+        assert_eq!(unsetenv(c"DATEMSK".as_ptr()), 0);
+        assert!(getdate(c"Wednesday".as_ptr()).is_null());
+        assert_eq!(status.read(), 1);
+        assert_eq!(setenv(c"DATEMSK".as_ptr(), c"/tmp/datemsk".as_ptr(), 1), 0);
+        assert!(getdate(c"Wednesday".as_ptr()).is_null());
+        assert_eq!(status.read(), 2);
+
+        mkfifo(MASK, 0o600).unwrap();
+        assert!(getdate(c"Wednesday".as_ptr()).is_null());
+        assert_eq!(status.read(), 4);
+        unlink(MASK).unwrap();
+
+        let fd = open_mode(MASK, O_WRONLY | O_CREAT | O_EXCL, 0o600).unwrap();
+        let masks = b"%m/%d/%y\n%d/%m/%y\nAt %T\n%A\n%B %a\n%B\n%Y-%m-%d %R %Z";
+        assert_eq!(write(fd, masks), Ok(masks.len()));
+        close(fd).unwrap();
+        assert_eq!(setenv(c"TZ".as_ptr(), c"UTC0".as_ptr(), 1), 0);
+        for (input, date, time) in [
+            (c"03/04/24", (124, 2, 4), (22, 13, 20)),
+            (c"  wEdNeSdAy ", (123, 10, 15), (22, 13, 20)),
+            (c"january", (124, 0, 1), (22, 13, 20)),
+            (c"January FRIDAY", (124, 0, 5), (22, 13, 20)),
+            (c"aT\t9:30:00", (123, 10, 15), (9, 30, 0)),
+        ] {
+            let result = getdate(input.as_ptr());
+            assert!(!result.is_null());
+            let tm = &*result;
+            assert_eq!((tm.tm_year, tm.tm_mon, tm.tm_mday), date);
+            assert_eq!((tm.tm_hour, tm.tm_min, tm.tm_sec), time);
+        }
+        for (input, error) in [
+            (c"unmatched", 7),
+            (c"02/31/24", 8),
+            (c"13/01/24", 8),
+        ] {
+            assert!(getdate(input.as_ptr()).is_null());
+            assert_eq!(status.read(), error);
+        }
+
+        assert_eq!(setenv(c"TZ".as_ptr(), c"EST5EDT,M3.2.0,M11.1.0".as_ptr(), 1), 0);
+        let tm = getdate(c"2024-07-01 09:30 edt".as_ptr());
+        assert!(!tm.is_null());
+        assert_eq!(((*tm).tm_isdst, (*tm).tm_gmtoff), (1, -14_400));
+        assert_eq!(CStr::from_ptr((*tm).tm_zone).to_bytes(), b"EDT");
+        for input in [c"2024-07-01 09:30 EST", c"2024-07-01 09:30 PST"] {
+            assert!(getdate(input.as_ptr()).is_null());
+            assert_eq!(status.read(), 8);
+        }
+        assert_eq!(unsetenv(c"DATEMSK".as_ptr()), 0);
+        assert_eq!(unsetenv(c"TZ".as_ptr()), 0);
+        unlink(MASK).unwrap();
+    }
+    clock_settime(CLOCK_REALTIME, original).unwrap();
+}
+
 fn run() -> i32 {
     check_utc_calendar();
     check_local_calendar();
@@ -780,6 +845,7 @@ fn run() -> i32 {
     check_strftime();
     check_strptime();
     check_calendar_text();
+    check_getdate();
     check_process_times();
     check_cpu_clocks();
     check_cpu_timers();
