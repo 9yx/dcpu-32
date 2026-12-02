@@ -91,8 +91,16 @@ _Static_assert(_Generic(&swab, void (*)(const void *, void *, ssize_t): 1, defau
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/ipc.h>
+#include <sys/msg.h>
 _Static_assert(_Generic(&ftok, key_t (*)(const char *, int): 1, default: 0) &&
                sizeof(key_t) == 4 && IPC_PRIVATE == 0, "XSI IPC key ABI");
+_Static_assert(sizeof(struct msqid_ds) == 64 &&
+               __builtin_offsetof(struct msqid_ds, msg_stime) == 40 &&
+               _Generic(&msgget, int (*)(key_t, int): 1, default: 0) &&
+               _Generic(&msgctl, int (*)(int, int, struct msqid_ds *): 1, default: 0) &&
+               _Generic(&msgsnd, int (*)(int, const void *, size_t, int): 1, default: 0) &&
+               _Generic(&msgrcv, ssize_t (*)(int, void *, size_t, long, int): 1, default: 0),
+               "XSI message queue ABI");
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <time.h>

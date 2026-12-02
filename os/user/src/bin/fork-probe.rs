@@ -13,6 +13,9 @@ use dcpu32_user::{
     seteuid, setsid, setuid, waitpid, write, EAGAIN, EBADF, EPERM, ESRCH, O_RDONLY,
 };
 
+#[path = "probes/message_queues.rs"]
+mod message_queues;
+
 dcpu32_user::entry!(run);
 
 static mut PRIVATE: u32 = 0;
@@ -487,6 +490,7 @@ fn run() -> i32 {
     check_waitid();
     check_atfork();
     check_process_limit();
+    message_queues::check();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))
 }

@@ -89,7 +89,9 @@ impl<D: BlockDevice> Server<'_, D> {
     pub fn has_interruptible_wait(&self, caller: u32) -> bool {
         self.has_pending_poll(caller) || task_slot(caller).is_some_and(|slot| {
             self.processes[slot].pid == caller
-                && (self.processes[slot].lock_wait.is_some() || self.terminal_drainers & (1 << slot) != 0
+                && (self.message_queues.as_ref().is_some_and(|queues| queues.has_wait(slot))
+                    || self.processes[slot].lock_wait.is_some()
+                    || self.terminal_drainers & (1 << slot) != 0
                     || self.processes[slot].socket_deadline.is_some()
                     || matches!(self.processes[slot].socket_wait,
                         Some(super::SocketWait::Connect(index)) if self.files.timed_connect(index)))

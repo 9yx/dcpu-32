@@ -47,6 +47,8 @@ int *__dcpu_errno_location(void);
 #define ENOSYS 38
 #define ENOTEMPTY 39
 #define ELOOP 40
+#define ENOMSG 42
+#define EIDRM 43
 #define EDEADLK 35
 #define ENOLCK 37
 #define EOVERFLOW 75

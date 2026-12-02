@@ -37,6 +37,8 @@ mod record_locks;
 pub mod ninep;
 mod message_atoms;
 pub mod message_queue;
+#[cfg(target_arch = "dcpu32")]
+pub mod sysv_message;
 mod clipboard;
 mod session_messages;
 mod session_calls;

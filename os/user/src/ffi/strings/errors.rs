@@ -56,6 +56,8 @@ fn message(code: c_int) -> Option<&'static CStr> {
         ENOSYS => c"Function not implemented",
         ENOTEMPTY => c"Directory not empty",
         ELOOP => c"Too many levels of symbolic links",
+        crate::message_queue::ENOMSG => c"No message of the requested type",
+        crate::message_queue::EIDRM => c"Identifier removed",
         EOVERFLOW => c"Value too large for defined data type",
         EILSEQ => c"Invalid byte sequence",
         ENOTSOCK => c"Socket operation on non-socket",

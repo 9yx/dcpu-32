@@ -9,7 +9,8 @@ pub const IPC_PRIVATE: i32 = 0;
 pub const IPC_CREAT: u32 = 0o1000;
 pub const IPC_EXCL: u32 = 0o2000;
 pub const ENOMSG: u32 = 42;
-pub const MESSAGE_BYTES_MAX: usize = dcpu32_os_abi::IO_BUFFER_MAX - size_of::<i32>();
+pub const EIDRM: u32 = 43;
+pub const MESSAGE_BYTES_MAX: usize = dcpu32_os_abi::IO_BUFFER_MAX - 2 * size_of::<i32>();
 pub const DEFAULT_QUEUE_BYTES: u32 = 16_384;
 
 const QUEUES: usize = 8;
@@ -28,6 +29,7 @@ pub struct Caller {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct QueuePermissions {
     pub owner: u32,
     pub group: u32,
@@ -65,15 +67,27 @@ impl QueuePermissions {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct QueueStatus {
     pub permissions: QueuePermissions,
     pub message_count: u32,
     pub byte_limit: u32,
     pub last_sender: i32,
     pub last_receiver: i32,
+    reserved: u32,
     pub send_time: i64,
     pub receive_time: i64,
     pub change_time: i64,
+}
+
+pub(crate) const STATUS_BYTES: usize = 64;
+const _: () = assert!(size_of::<QueueStatus>() == STATUS_BYTES);
+
+impl QueueStatus {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // The layout has no implicit padding; the reserved word is initialized.
+        unsafe { core::slice::from_raw_parts(core::ptr::from_ref(self).cast(), STATUS_BYTES) }
+    }
 }
 
 struct Queue {
@@ -165,6 +179,7 @@ impl MessageQueues {
                 byte_limit: DEFAULT_QUEUE_BYTES,
                 last_sender: 0,
                 last_receiver: 0,
+                reserved: 0,
                 send_time: 0,
                 receive_time: 0,
                 change_time: caller.now,
@@ -217,6 +232,13 @@ impl MessageQueues {
     }
 
     pub fn send(&mut self, id: i32, caller: Caller, kind: i32, bytes: &[u8]) -> Result<(), u32> {
+        self.send_with(id, caller, kind, bytes, || Ok(()))
+    }
+
+    pub(crate) fn send_with(
+        &mut self, id: i32, caller: Caller, kind: i32, bytes: &[u8],
+        confirm: impl FnOnce() -> Result<(), u32>,
+    ) -> Result<(), u32> {
         let index = self.queue_index(id)?;
         let queue = self.queues[index].as_mut().unwrap();
         if kind <= 0 || bytes.len() > MESSAGE_BYTES_MAX {
@@ -229,6 +251,7 @@ impl MessageQueues {
         {
             return Err(EAGAIN);
         }
+        confirm()?;
         let slot = self.used.trailing_ones() as usize;
         let message = &mut self.messages[slot];
         message.kind = kind;
@@ -292,7 +315,7 @@ mod tests {
         assert_eq!(queues.get(17, 0, OTHER), Ok(id));
         assert_eq!(queues.status(id, GROUP).unwrap(), QueueStatus {
             permissions: QueuePermissions { owner: 1000, group: 200, creator: 1000, creator_group: 200, mode: 0o640 },
-            message_count: 0, byte_limit: DEFAULT_QUEUE_BYTES, last_sender: 0, last_receiver: 0,
+            message_count: 0, byte_limit: DEFAULT_QUEUE_BYTES, last_sender: 0, last_receiver: 0, reserved: 0,
             send_time: 0, receive_time: 0, change_time: OWNER.now,
         });
         let private = queues.get(IPC_PRIVATE, 0, OWNER).unwrap();

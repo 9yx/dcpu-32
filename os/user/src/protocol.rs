@@ -231,6 +231,14 @@ pub(crate) const SETREUID: u32 = 143;
 pub(crate) const SETREGID: u32 = 144;
 pub(crate) const TCSENDBREAK: u32 = 145;
 pub(crate) const SYNC: u32 = 146;
+pub(crate) const SYSV_MSG_GET: u32 = 147;
+pub(crate) const SYSV_MSG_REMOVE: u32 = 148;
+pub(crate) const SYSV_MSG_STATUS: u32 = 149;
+pub(crate) const SYSV_MSG_SET: u32 = 150;
+pub(crate) const SYSV_MSG_SEND: u32 = 151;
+pub(crate) const SYSV_MSG_RECEIVE: u32 = 152;
+pub(crate) const SYSV_NOWAIT: u32 = 0o4000;
+pub(crate) const SYSV_NOERROR: u32 = 0o10000;
 // Mode, initial value, number of already mapped inodes, inode list, then name.
 pub(crate) const SEM_OPEN_HEADER: usize = 12;
 pub(crate) const SEM_OPEN_BYTES: usize =

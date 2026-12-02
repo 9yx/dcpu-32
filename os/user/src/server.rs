@@ -32,6 +32,8 @@ use dcpu32_os_abi::signal::{SIGPIPE, SIGTTIN, SIGTTOU, SIGWINCH, SIGXFSZ};
 pub use crate::filesystem::{ArchivePort, LookupMetadata, RemoteHandle};
 
 mod locks;
+mod message_queues;
+pub use message_queues::MessageQueueService;
 mod file_mapping;
 mod named_semaphores;
 mod pipe_io;
@@ -138,6 +140,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     fs: FileSystem<'a, D>,
     next_pending: usize,
     pending_io: u32,
+    message_queues: Option<&'a mut MessageQueueService>,
     terminal_waiters: u32,
     terminal_writers: u32,
     terminal_drainers: u32,
@@ -193,6 +196,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             fs: FileSystem::new(disk),
             next_pending: 0,
             pending_io: 0,
+            message_queues: None,
             terminal_waiters: 0,
             terminal_writers: 0,
             terminal_drainers: 0,
@@ -253,6 +257,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {
         self.fs.set_clock(clock);
         self
+    }
+
+    pub fn install_message_queues(&mut self, queues: &'a mut MessageQueueService) {
+        self.message_queues = Some(queues);
     }
 
     pub const fn with_poll_clock(mut self, clock: fn() -> Result<u64, u32>) -> Self {
@@ -341,6 +349,18 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         if process.pid != caller {
             return Some([EINVAL, 0, 0, 0]);
+        }
+        if MessageQueueService::handles(operation) {
+            let Some(queues) = &mut self.message_queues else {
+                return Some([ENOSYS, 0, 0, 0]);
+            };
+            let reply = queues.request(
+                slot, caller, process.credentials, request, self.copy_input, self.copy_caller,
+            );
+            if reply.is_none() {
+                self.pending_io |= 1 << slot;
+            }
+            return reply;
         }
         if request[0] == FORK {
             return Some(match self.fork(slot, caller) {
@@ -620,6 +640,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.socket_deadline = None;
                 process.fifo_wait = None;
                 process.lock_wait = None;
+                if let Some(queues) = &mut self.message_queues {
+                    queues.cancel(slot);
+                }
                 self.pending_io &= !(1 << slot);
                 self.terminal_waiters &= !(1 << slot);
                 self.terminal_writers &= !(1 << slot);
@@ -646,7 +669,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let _ = self.processes[slot].descriptors.close(wait.fd, &mut self.files);
             return true;
         }
-        terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
+        self.message_queues.as_mut().is_some_and(|queues| queues.cancel(slot))
+            || terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
             // POSIX connect keeps its attempt after the calling process receives EINTR.
             || self.processes[slot].socket_wait.take().is_some()
             || self.processes[slot].lock_wait.take().is_some()
@@ -773,6 +797,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
                     [result.err().unwrap_or(0), 0, 0, 0]
                 }),
+                None if self.message_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) => {
+                    self.message_queues.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
+                }
                 None if process.lock_wait.is_some() => locks::resume(
                     &mut self.files.locks, process.lock_wait.unwrap(), || copy_output(caller, &[0]),
                 ),
@@ -846,6 +873,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         old.socket_deadline = None;
         old.fifo_wait = None;
         old.lock_wait = None;
+        if let Some(queues) = &mut self.message_queues {
+            queues.cancel(slot);
+        }
         self.pending_io &= !(1 << slot);
         self.terminal_waiters &= !(1 << slot);
         self.terminal_writers &= !(1 << slot);
