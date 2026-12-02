@@ -3,7 +3,7 @@ mod heap;
 #[cfg(target_arch = "dcpu32")]
 mod buffer;
 #[cfg(target_arch = "dcpu32")]
-pub(crate) use buffer::Buffer;
+pub use buffer::Buffer;
 
 #[cfg(target_arch = "dcpu32")]
 mod guest {

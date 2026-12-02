@@ -3,18 +3,19 @@ use core::{alloc::Layout, ops::{Deref, DerefMut}, ptr::{self, NonNull}, slice};
 
 use crate::{allocator::{release, resize}, ENOMEM};
 
-pub(crate) struct Buffer<T: Copy> {
+/// Growable storage for copyable values in guest applications. Growth can return ENOMEM.
+pub struct Buffer<T: Copy> {
     data: NonNull<T>,
     len: usize,
     capacity: usize,
 }
 
 impl<T: Copy> Buffer<T> {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self { data: NonNull::dangling(), len: 0, capacity: 0 }
     }
 
-    pub(crate) fn extend(&mut self, items: &[T]) -> Result<(), u32> {
+    pub fn extend(&mut self, items: &[T]) -> Result<(), u32> {
         let end = self.len.checked_add(items.len()).ok_or(ENOMEM)?;
         if end > self.capacity {
             let capacity = end.max(8).checked_next_power_of_two().unwrap_or(end);

@@ -43,6 +43,21 @@ printf 'value=<%s>\n' "$VALUE"
 sh /redirect
 cat /tmp/redirect
 set -- kept
+MARK_Z="a'b"
+MARK_A=
+export MARK_UNSET
+command set >&-
+printf 'variables-closed=%s\n' "$?"
+set >/tmp/variables
+while IFS= read -r line; do
+    case "$line" in MARK_*) printf '%s\n' "$line";; esac
+done </tmp/variables
+unset MARK_A MARK_Z
+. /tmp/variables
+printf 'restored=<%s>:<%s>\n' "${MARK_A-missing}" "$MARK_Z"
+MARK_Z=temporary command set >/tmp/shadow
+. /tmp/shadow
+printf 'shadow=<%s>\n' "$MARK_Z"
 set -C -o pipefail
 set +o >/tmp/options
 set +C -f +o pipefail
@@ -81,6 +96,12 @@ sh: /missing/partial: cannot open output
 redirect-rollback=1
 value=<with spaces>
 redirected
+set: cannot write variable list
+variables-closed=1
+MARK_A=''
+MARK_Z='a'\\''b'
+restored=<>:<a'b>
+shadow=<temporary>
 set -o noclobber
 set +o noglob
 set -o pipefail

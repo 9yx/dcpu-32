@@ -224,6 +224,11 @@ impl<'a> View<'a> {
         self.records().filter(|var| var.exported()).map(|var| (var.name(), var.value()))
     }
 
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn defined_names(self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + 'a {
+        self.records().filter_map(|var| Some((var.name(), var.value()?)))
+    }
+
     pub(super) fn environment(self) -> impl Iterator<Item = &'a [u8]> + 'a {
         self.records().filter(|var| var.exported() && var.value().is_some()).map(|var| var.encoded)
     }

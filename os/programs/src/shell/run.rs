@@ -803,7 +803,7 @@ impl Shell<'_> {
             b"test" | b"[" => crate::test_command::run(name, args),
             b"exit" => exit_status(b"exit", args, self.status),
             b"break" | b"continue" => return self.loop_control(name, args),
-            b"set" => self.set_option(args),
+            b"set" => self.set_option(args, temporary),
             b"shift" => self.shift(args),
             b"export" | b"readonly" => return self.declare(name, args, interactive),
             b"unset" => return self.unset(args, interactive),
@@ -953,8 +953,13 @@ impl Shell<'_> {
         if stop { Flow::Exit } else { Flow::Continue }
     }
 
-    fn set_option<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> u8 {
+    fn set_option<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, temporary: Option<&Edits>) -> u8 {
         let mut args = args.peekable();
+        if args.peek().is_none() {
+            let view = self.variables.view();
+            let view = temporary.map_or(view, |edits| view.with(edits));
+            return list_variables(view);
+        }
         let mut noclobber = self.noclobber;
         let mut noglob = self.noglob;
         let mut pipefail = self.pipefail;
@@ -1310,6 +1315,24 @@ impl Shell<'_> {
         exec::report_failure(command, status);
         exit(i32::from(status))
     }
+}
+
+fn list_variables(view: super::variables::View<'_>) -> u8 {
+    let mut variables = dcpu32_user::allocator::Buffer::new();
+    for entry in view.defined_names() {
+        if variables.extend(core::slice::from_ref(&entry)).is_err() {
+            diagnostic(b"set", b"", b"cannot allocate variable list");
+            return 1;
+        }
+    }
+    variables.sort_unstable_by_key(|&(name, _)| name);
+    for &(name, value) in variables.iter() {
+        if write_declaration(b"", name, Some(value)).is_err() {
+            diagnostic(b"set", b"", b"cannot write variable list");
+            return 1;
+        }
+    }
+    0
 }
 
 fn write_declaration(prefix: &[u8], name: &[u8], value: Option<&[u8]>) -> Result<(), u32> {
