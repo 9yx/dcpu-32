@@ -472,7 +472,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         // These handlers use process resources and endpoint-local transfers.
         let sibling = caller != process_id;
-        if sibling && !matches!(operation, STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
+        if sibling && !matches!(operation,
+            GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH
+            | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | OPEN_BEGIN | OPEN_CHUNK | OPENAT
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR)
         {
@@ -2709,6 +2711,36 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn worker_reads_its_process_ids_and_group_list() {
+        let mut server = Server::new();
+        server.copy_caller = |endpoint, bytes| {
+            assert_eq!(endpoint, 3);
+            assert_eq!(bytes, &42u32.to_le_bytes());
+            Ok(())
+        };
+        server.copy_input = |endpoint, bytes| {
+            assert_eq!(endpoint, 1);
+            bytes.copy_from_slice(&42u32.to_le_bytes());
+            Ok(())
+        };
+        let mut call = |task, process, request| {
+            server.request_for_process(task, process, request, |_| panic!(), |_| panic!()).unwrap()
+        };
+        assert_eq!(call(1, 1, [SETGROUPS, 0, 0, 4]), [0; 4]);
+        assert_eq!(call(1, 1, [SETRESGID, 10, 20, 30]), [0; 4]);
+        assert_eq!(call(1, 1, [SETRESUID, 11, 21, 31]), [0; 4]);
+        for (op, value) in [(GETUID, 11), (GETEUID, 21), (GETGID, 10), (GETEGID, 20)] {
+            assert_eq!(call(3, 1, [op, 0, 0, 0]), [0, value, 0, 0]);
+            assert_eq!(call(4, 4, [op, 0, 0, 0]), [0; 4]);
+        }
+        assert_eq!(call(3, 1, [GETRESUID, 0, 0, 0]), [0, 11, 21, 31]);
+        assert_eq!(call(3, 1, [GETRESGID, 0, 0, 0]), [0, 10, 20, 30]);
+        assert_eq!(call(3, 1, [GETGROUPS, 0, 0, 0]), [0, 1, 0, 0]);
+        assert_eq!(call(3, 1, [GETGROUPS, 0, 0, 4]), [0, 1, 0, 0]);
+        assert_eq!(call(3, 1, [STARTUP_IDS_MATCH, 0, 0, 0]), [0, 1, 0, 0]);
+    }
 
     #[test]
     fn querying_umask_leaves_the_process_mask_in_place() {
