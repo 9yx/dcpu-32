@@ -5,6 +5,7 @@ pub use dcpu32_user::accounts;
 pub mod calendar;
 pub mod calendar_format;
 pub mod count;
+pub mod expr;
 pub mod file_mode;
 pub mod path;
 pub mod printf;

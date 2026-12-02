@@ -124,7 +124,7 @@ fn integer(word: &[u8]) -> Option<(bool, &[u8])> {
     Some((negative && !digits.is_empty(), digits))
 }
 
-fn integer_order(left: &[u8], right: &[u8]) -> Option<Ordering> {
+pub(crate) fn integer_order(left: &[u8], right: &[u8]) -> Option<Ordering> {
     let (left_negative, left) = integer(left)?;
     let (right_negative, right) = integer(right)?;
     let magnitude = left.len().cmp(&right.len()).then_with(|| left.cmp(right));

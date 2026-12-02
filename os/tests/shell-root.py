@@ -14,6 +14,7 @@ with tarfile.open(volume) as archive:
         ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/true", 0o755), ("bin/false", 0o755),
         ("bin/pwd", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
         ("bin/iconv", 0o755), ("bin/logname", 0o755), ("etc/console-login", 0o644), ("bin/grep", 0o755),
+        ("bin/expr", 0o755),
     ):
         entry = archive.getmember(path)
         assert (entry.uid, entry.gid, entry.mode) == (0, 0, mode), entry
@@ -60,6 +61,24 @@ grep_status_expected = (b"$ grep -qs root /missing /etc/group; echo $?\n0\n"
                         b"$ printf 'head\\nroot\\ntail\\n' >/tmp/shared\n"
                         b"$ sh -c 'grep -q root; cat' </tmp/shared\ntail\n"
                         b"$ exit\nconsole: stopped\n")
+expr_cases = (
+    (b"expr -- -2 + 3 '*' 4", b"10"),
+    (b"expr 0002 = 2", b"1"),
+    (b"expr 1 '|' 1 / 0", b"1"),
+    (b"expr abc : 'a.*'", b"3"),
+    (b"expr abc : 'b.*'; echo $?", b"0\n1"),
+    (b"expr 1 / 0; echo $?", b"expr: division by zero\n2"),
+    (b"getconf EXPR_NEST_MAX", b"32"),
+    (rb"""expr "$(head -c4 /etc/passwd)" : '\(ro\)..'""", b"ro"),
+    (rb"expr abc : 'a\(z\)*'; echo $?", b"\n1"),
+)
+expr_commands = b"".join(command + b"\n" for command, _ in expr_cases) + b"exit\n"
+expr_deep = b"echo '" + b"( " * 32 + b"1" + b" )" * 32 + b"' | xargs expr"
+expr_deep_commands = expr_deep + b"\nexit\n"
+expr_deep_expected = b"$ " + expr_deep + b"\n1\n$ exit\nconsole: stopped\n"
+expr_expected = b"".join(
+    b"$ " + command + b"\n" + output + b"\n" for command, output in expr_cases
+) + b"$ exit\nconsole: stopped\n"
 commands = (b"head -c4 /etc/passwd\n"
             b"id\nid -Gn root\ncd\npwd\ncd ~root\npwd\nuname\nuname -a\nuname -vms\n"
             b"uname --\nuname -ax\nprintf '%s\\n' \"$?\"\nuname value\nprintf '%s\\n' \"$?\"\nexit\n")
@@ -145,7 +164,8 @@ with tempfile.TemporaryDirectory() as directory:
                                (cd_commands, cd_expected), (cdpath_commands, cdpath_expected),
                                (child_pwd_commands, child_pwd_expected), (logname_commands, logname_expected),
                                (grep_commands, grep_expected), (grep_status_commands, grep_status_expected),
-                               (grep_reference_commands, grep_reference_expected)):
+                               (grep_reference_commands, grep_reference_expected), (expr_commands, expr_expected),
+                               (expr_deep_commands, expr_deep_expected)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
             run = subprocess.run(
@@ -153,4 +173,4 @@ with tempfile.TemporaryDirectory() as directory:
                  "--disk-ro", volume], capture_output=True, timeout=20,
             )
             assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == transcript, run
-print("Default shell archive runs basename, dirname, echo, grep, head, logname and uname in both profiles")
+print("Default shell archive runs basename, dirname, echo, expr, grep, head, logname and uname in both profiles")

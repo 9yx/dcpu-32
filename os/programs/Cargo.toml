@@ -41,6 +41,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "expr"
+test = false
+bench = false
+
+[[bin]]
 name = "grep"
 test = false
 bench = false

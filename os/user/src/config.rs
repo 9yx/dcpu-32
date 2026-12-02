@@ -26,6 +26,7 @@ pub fn confstr(name: i32) -> Result<Option<&'static [u8]>, u32> {
 /// Maximum hostname length, excluding its terminating NUL.
 pub const HOST_NAME_MAX: usize = 255;
 pub const LOGIN_NAME_MAX: usize = 256;
+pub const EXPR_NEST_MAX: usize = 32;
 
 // Selector numbers are part of the guest C ABI in <unistd.h>.
 pub const SC_ARG_MAX: i32 = 13;
@@ -34,6 +35,7 @@ pub const SC_CHILD_MAX: i32 = 21;
 pub const SC_CLK_TCK: i32 = 22;
 pub const SC_CPUTIME: i32 = 25;
 pub const SC_DELAYTIMER_MAX: i32 = 26;
+pub const SC_EXPR_NEST_MAX: i32 = 28;
 pub const SC_FSYNC: i32 = 29;
 pub const SC_HOST_NAME_MAX: i32 = 32;
 pub const SC_IOV_MAX: i32 = 33;
@@ -72,6 +74,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_CHILD_MAX => CHILD_MAX,
         SC_CLK_TCK => CLK_TCK,
         SC_DELAYTIMER_MAX => i32::MAX as usize,
+        SC_EXPR_NEST_MAX => EXPR_NEST_MAX,
         SC_TIMER_MAX => TIMER_MAX,
         SC_HOST_NAME_MAX => HOST_NAME_MAX,
         SC_IOV_MAX => IO_VECTOR_MAX,
@@ -122,6 +125,9 @@ mod tests {
         assert_eq!(pathconf_selector(b"_POSIX_SYNC_IO"), Some(PC_SYNC_IO));
         assert_eq!(pathconf_selector(b"_PC_SYNC_IO"), Some(PC_SYNC_IO));
         assert_eq!(limit_constant(b"POSIX2_LINE_MAX"), Some(2048));
+        assert_eq!(limit_constant(b"EXPR_NEST_MAX"), Some(EXPR_NEST_MAX as i32));
+        assert_eq!(sysconf_selector(b"EXPR_NEST_MAX"), Some(SC_EXPR_NEST_MAX));
+        assert_eq!(sysconf(SC_EXPR_NEST_MAX), Ok(Some(EXPR_NEST_MAX as i32)));
         assert_eq!(confstr_selector(b"PATH"), Some(CS_PATH));
         assert_eq!(confstr_selector(b"V7_ENV"), Some(CS_V7_ENV));
         assert_eq!(confstr(CS_PATH), Ok(Some(DEFAULT_PATH)));
