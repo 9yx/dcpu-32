@@ -56,6 +56,8 @@ impl Tables {
             let previous = self.mapping(page);
             if previous == 0 {
                 added += 1;
+            } else if self.grant(page, frames).is_anonymous_alias() {
+                return Err(EINVAL);
             } else if !file_end(previous) && !frames.allocated(previous & FRAME) {
                 return Err(EFAULT);
             }

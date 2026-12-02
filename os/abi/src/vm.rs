@@ -44,6 +44,15 @@ pub const MAPPED_WRITE_RANGE: u32 = 79;
 /// Validate a memory hint in the caller's address space. A is the address,
 /// B is the length in bytes, and C selects a POSIX_MADV_* hint.
 pub const ADVISE: u32 = 84;
+/// Share anonymous pages owned by the POSIX service with its current caller.
+/// A is the caller PID. B is the service address, C is a page-multiple length,
+/// X is the destination or zero to choose one, and Y is PROT_READ or
+/// PROT_READ | PROT_WRITE. The destination must be empty.
+pub const ALIAS_ANONYMOUS_CALLER: u32 = 86;
+/// Remove a contiguous anonymous alias from the current POSIX caller.
+/// A is the caller PID, B is the alias start, C is its page-multiple length.
+/// X and Y must be zero.
+pub const DETACH_ANONYMOUS_CALLER: u32 = 87;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
 

@@ -1078,6 +1078,30 @@ impl Kernel {
                     Err(error) => self.tasks[SERVER].error(error),
                 }
             }
+            (operation @ (vm::ALIAS_ANONYMOUS_CALLER | vm::DETACH_ANONYMOUS_CALLER), SERVER) => {
+                let Some(caller) = self.transaction_owner() else { return; };
+                let [source, length, destination, protection] = frame.payload();
+                let (address, backing) = if operation == vm::ALIAS_ANONYMOUS_CALLER {
+                    (destination, Some(MappingBacking {
+                        root: frame.root, staging: source, lease: 0, bytes: length, offset: 0,
+                        max_write: protection & vm::PROT_WRITE != 0,
+                    }))
+                } else {
+                    if destination != 0 || protection != 0 {
+                        return self.tasks[SERVER].error(EINVAL);
+                    }
+                    (source, None)
+                };
+                let client = &self.tasks[caller];
+                let request = VmRequest {
+                    root: client.frame.root, operation, address, length, protection,
+                    flags: 0, destination: 0, address_limit: client.address_limit[0], backing,
+                };
+                match virtual_memory(request) {
+                    Ok(address) => self.tasks[SERVER].frame.complete(0, 0, [address, 0, 0, 0]),
+                    Err(error) => self.tasks[SERVER].error(error),
+                }
+            }
             (operation @ (vm::MAP_SHARED_CALLER | vm::BORROW_SHARED_CALLER), SERVER) => {
                 let Some(caller) = self.transaction_owner() else { return; };
                 let (root, max_write) = if operation == vm::BORROW_SHARED_CALLER {
@@ -1728,6 +1752,48 @@ mod tests {
             |_| unreachable!(),
         );
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [2, 1 << 31, 0, 0]);
+    }
+
+    #[test]
+    fn anonymous_vm_operations_cannot_target_another_task() {
+        let mut kernel = boot_four_with_archive(true);
+        let source = vm::START;
+        let destination = source + vm::PAGE_SIZE;
+        let alias = [source, vm::PAGE_SIZE, destination, vm::PROT_READ];
+        let detach = [destination, vm::PAGE_SIZE, 0, 0];
+        for (operation, words) in [(vm::ALIAS_ANONYMOUS_CALLER, alias), (vm::DETACH_ANONYMOUS_CALLER, detach)] {
+            for slot in [CLIENT, ARCHIVE_SLOT] {
+                run(&mut kernel, slot, operation, 1, words);
+                assert_eq!(kernel.tasks[slot].frame.regs[EX], u32::MAX);
+            }
+            run(&mut kernel, SERVER, operation, 1, words);
+            assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        }
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [11; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, vm::ALIAS_ANONYMOUS_CALLER, ARCHIVE_PID, alias);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        run(&mut kernel, SERVER, vm::DETACH_ANONYMOUS_CALLER, 1, [destination, vm::PAGE_SIZE, 1, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        for (operation, words) in [(vm::ALIAS_ANONYMOUS_CALLER, alias), (vm::DETACH_ANONYMOUS_CALLER, detach)] {
+            kernel.current = SERVER;
+            let mut context = kernel.tasks[SERVER].frame;
+            context.complete(operation, 1, words);
+            kernel.syscall_trap(context, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!(),
+                |request| {
+                    assert_eq!((request.root, request.operation, request.address, request.length),
+                        (0x2000, operation, destination, vm::PAGE_SIZE));
+                    if operation == vm::ALIAS_ANONYMOUS_CALLER {
+                        assert_eq!(request.backing.unwrap().root, 0x3000);
+                        assert_eq!(request.backing.unwrap().staging, source);
+                    } else {
+                        assert!(request.backing.is_none());
+                    }
+                    Ok(destination)
+                },
+            );
+            assert_eq!(kernel.tasks[SERVER].frame.payload()[0], destination);
+        }
     }
 
     #[test]

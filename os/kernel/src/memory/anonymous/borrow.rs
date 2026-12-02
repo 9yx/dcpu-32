@@ -67,6 +67,8 @@ impl Tables {
             let pte = self.mapping(page);
             if pte == 0 {
                 added += 1;
+            } else if self.grant(page, frames).is_anonymous_alias() {
+                return Err(EINVAL);
             } else if !file_end(pte) && !frames.allocated(pte & FRAME) {
                 return Err(EFAULT);
             }

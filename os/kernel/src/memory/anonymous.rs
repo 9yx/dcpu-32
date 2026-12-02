@@ -13,6 +13,7 @@ const ENOTSUP: u32 = 95;
 const TABLE_SIZE: u32 = ENTRIES * PAGE;
 const WRITE_PTE: u32 = PROT_WRITE << 1;
 
+mod alias;
 mod borrow;
 mod shared;
 
@@ -91,7 +92,15 @@ impl ForkMemory {
             PUBLISH_PRIVATE => tables.publish_private(request, &mut self.frames),
             MAP_SHARED_CALLER => tables.map_shared(request, &mut self.frames),
             BORROW_SHARED_CALLER => tables.borrow_shared(request, &mut self.frames),
-            UNMAP => tables.unmap(range(request.address, rounded_length(request.length)?)?, &mut self.frames),
+            ALIAS_ANONYMOUS_CALLER => tables.alias_anonymous(request, &mut self.frames),
+            DETACH_ANONYMOUS_CALLER => tables.detach_anonymous(request, &mut self.frames),
+            UNMAP => {
+                let target = range(request.address, rounded_length(request.length)?)?;
+                if tables.has_anonymous_alias(&target, &self.frames) {
+                    return Err(EINVAL);
+                }
+                tables.unmap(target, &mut self.frames)
+            }
             ADVISE => advise(&tables.ram, request),
             PROTECT => {
                 let flags = protection(request.protection)?;
@@ -100,6 +109,7 @@ impl ForkMemory {
             _ => Err(EINVAL),
         }
     }
+
 }
 
 fn advise(ram: &Ram, request: VmRequest) -> Result<u32, u32> {
@@ -221,10 +231,22 @@ impl Tables {
         self.ram.grant(grants, address / PAGE % ENTRIES)
     }
 
+    fn has_anonymous_alias(&self, target: &Range<u32>, frames: &FramePool) -> bool {
+        Self::directories(target).any(|directory| {
+            let Some(tags) = self.table(directory).and_then(|table| frames.grant_table(table)) else {
+                return false;
+            };
+            let start = directory * TABLE_SIZE;
+            let first = target.start.saturating_sub(start) / PAGE;
+            let end = (target.end - start).min(TABLE_SIZE) / PAGE;
+            (first..end).any(|index| self.ram.grant(Some(tags), index).is_anonymous_alias())
+        })
+    }
+
     fn replace_grant(&self, address: u32, grant: PageGrant, frames: &mut FramePool) -> PageGrant {
         let table = self.table(address / TABLE_SIZE).expect("preallocated table");
         let Some(grants) = frames.grant_table(table) else {
-            debug_assert_eq!(grant.lease(), 0);
+            debug_assert_eq!(grant, PageGrant::default());
             return PageGrant::default();
         };
         let previous = self.ram.replace_grant(grants, address / PAGE % ENTRIES, grant);
@@ -314,6 +336,8 @@ impl Tables {
             let pte = self.mapping(page);
             if pte == 0 {
                 added += 1;
+            } else if self.grant(page, frames).is_anonymous_alias() {
+                return Err(EINVAL);
             } else if fixed && file_end(pte) {
                 replacements += 1;
             } else if !fixed || !frames.allocated(pte & FRAME) {
@@ -384,6 +408,9 @@ impl Tables {
         }
         for page in Self::pages(destination.clone()) {
             let pte = self.mapping(page);
+            if self.grant(page, frames).is_anonymous_alias() {
+                return Err(EINVAL);
+            }
             if pte != 0 && !file_end(pte) && !frames.allocated(pte & FRAME) {
                 return Err(EFAULT);
             }
@@ -458,13 +485,17 @@ impl Tables {
             if pte == 0 {
                 return Err(ENOMEM);
             }
+            let grant = self.grant(page, frames);
+            if grant.is_anonymous_alias() && protection & (PROT_EXEC << 1) != 0 {
+                return Err(EACCES);
+            }
             if protection & (PROT_WRITE << 1) != 0 {
                 let lease = if file_end(pte) {
                     pte / PAGE
                 } else {
                     frames.frame_lease(pte & FRAME)
                 };
-                if frames.read_only_lease(lease) || self.grant(page, frames).read_only() {
+                if frames.read_only_lease(lease) || grant.read_only() {
                     return Err(EACCES);
                 }
             }

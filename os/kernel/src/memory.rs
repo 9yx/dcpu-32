@@ -44,17 +44,28 @@ impl PageGrant {
     const MAY_WRITE: u32 = 0x80;
     const WANTS_WRITE: u32 = 0xc0;
     const RIGHTS: u32 = 0xc0;
+    // Tags with no file rights bits are reserved for anonymous aliases.
+    const ALIAS_READ_ONLY: u32 = 1;
+    const ALIAS_READ_WRITE: u32 = 2;
 
     fn new(lease: u32, writable: bool, file_page: u32) -> Self {
         Self((file_page << 8) | (lease - 1) | if writable { Self::MAY_WRITE } else { Self::READ_ONLY })
     }
 
     fn lease(self) -> u32 {
-        if self.0 == 0 { 0 } else { (self.0 & Self::LEASE) + 1 }
+        if self.0 & Self::RIGHTS == 0 { 0 } else { (self.0 & Self::LEASE) + 1 }
+    }
+
+    fn anonymous_alias(writable: bool) -> Self {
+        Self(if writable { Self::ALIAS_READ_WRITE } else { Self::ALIAS_READ_ONLY })
+    }
+
+    fn is_anonymous_alias(self) -> bool {
+        matches!(self.0, Self::ALIAS_READ_ONLY | Self::ALIAS_READ_WRITE)
     }
 
     fn read_only(self) -> bool {
-        self.0 & Self::RIGHTS == Self::READ_ONLY
+        self.0 & Self::RIGHTS == Self::READ_ONLY || self.0 == Self::ALIAS_READ_ONLY
     }
 
     fn wants_write(self) -> bool {
@@ -62,14 +73,14 @@ impl PageGrant {
     }
 
     fn with_write(self, requested: bool) -> Self {
-        if self.0 == 0 || self.read_only() {
+        if self.lease() == 0 || self.read_only() {
             return self;
         }
         Self(self.0 & !Self::RIGHTS | if requested { Self::WANTS_WRITE } else { Self::MAY_WRITE })
     }
 
     fn lease_bit(self) -> u64 {
-        if self.0 == 0 { 0 } else { 1 << (self.0 & Self::LEASE) }
+        if self.lease() == 0 { 0 } else { 1 << (self.0 & Self::LEASE) }
     }
 
     fn file_offset(self) -> u32 {
