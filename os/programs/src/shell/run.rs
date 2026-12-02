@@ -959,6 +959,7 @@ impl Shell<'_> {
         let mut noglob = self.noglob;
         let mut pipefail = self.pipefail;
         let mut applied_option = false;
+        let mut list_options = false;
         let replace = loop {
             match args.peek().copied() {
                 Some(b"--") => {
@@ -979,6 +980,10 @@ impl Shell<'_> {
                         Some(b"noclobber") => noclobber = flag == b"-o",
                         Some(b"noglob") => noglob = flag == b"-o",
                         Some(b"pipefail") => pipefail = flag == b"-o",
+                        None => {
+                            list_options = true;
+                            break false;
+                        }
                         _ => return self.set_usage(),
                     }
                 }
@@ -996,6 +1001,15 @@ impl Shell<'_> {
         self.noclobber = noclobber;
         self.noglob = noglob;
         self.pipefail = pipefail;
+        if list_options {
+            for (name, enabled) in [(b"noclobber\n".as_slice(), noclobber), (b"noglob\n", noglob), (b"pipefail\n", pipefail)] {
+                let prefix = if enabled { b"set -o " } else { b"set +o " };
+                if write_all(1, prefix).and_then(|_| write_all(1, name)).is_err() {
+                    diagnostic(b"set", b"", b"cannot write options");
+                    return 1;
+                }
+            }
+        }
         0
     }
 

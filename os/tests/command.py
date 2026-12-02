@@ -42,6 +42,15 @@ command -p export VALUE=$SOURCE
 printf 'value=<%s>\n' "$VALUE"
 sh /redirect
 cat /tmp/redirect
+set -- kept
+set -C -o pipefail
+set +o >/tmp/options
+set +C -f +o pipefail
+. /tmp/options
+set -o
+printf 'argument=%s\n' "$1"
+command set +o >&-
+printf 'closed=%s\n' "$?"
 """
 expected = b"""$ sh /checks
 function:direct
@@ -72,6 +81,12 @@ sh: /missing/partial: cannot open output
 redirect-rollback=1
 value=<with spaces>
 redirected
+set -o noclobber
+set +o noglob
+set -o pipefail
+argument=kept
+set: cannot write options
+closed=1
 $ exit 0
 console: stopped
 """
