@@ -281,8 +281,8 @@ impl Signals {
     }
 
     fn action(&mut self, number: i32, [handler, mask, flags, trampoline]: [u32; 4]) -> Result<[u32; 4], u32> {
-        let bit = signal_bit(number).ok_or(EINVAL)?;
-        let slot = &mut self.actions[number as usize - 1];
+        signal_bit(number).ok_or(EINVAL)?;
+        let slot = &self.actions[number as usize - 1];
         let previous = [slot.handler, slot.mask, slot.flags, 0];
         if handler == SIG_QUERY {
             return Ok(previous);
@@ -297,11 +297,15 @@ impl Signals {
         if handler > SIG_IGN && (handler & 3 != 0 || trampoline == 0 || trampoline & 3 != 0) {
             return Err(EINVAL);
         }
-        *slot = Action { handler, mask: mask & BLOCKABLE_SIGNALS, flags, trampoline };
-        if handler == SIG_IGN || (matches!(number, SIGCONT | SIGCHLD | SIGWINCH) && handler == SIG_DFL) {
-            self.discard_pending(bit);
-        }
+        self.install_action(number, Action { handler, mask: mask & BLOCKABLE_SIGNALS, flags, trampoline });
         Ok(previous)
+    }
+
+    fn install_action(&mut self, number: i32, action: Action) {
+        self.actions[number as usize - 1] = action;
+        if action.handler == SIG_IGN || (matches!(number, SIGCONT | SIGCHLD | SIGWINCH) && action.handler == SIG_DFL) {
+            self.discard_pending(1 << (number - 1));
+        }
     }
 
     fn set_mask(&mut self, how: u32, mask: u32, update: u32) -> Result<u32, u32> {
@@ -476,7 +480,7 @@ impl Signals {
     fn deliver(
         &mut self, user: &mut Context, interrupted: InterruptedCall, saved_mask: Option<u32>,
         write: &mut impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
-    ) -> Result<Option<SignalOrigin>, u32> {
+    ) -> Result<Option<(SignalOrigin, Option<i32>)>, u32> {
         let ready = self.deliverable();
         if ready == 0 {
             return Ok(None);
@@ -505,13 +509,13 @@ impl Signals {
             }
             _ => user.complete(u32::MAX, 0, [EINTR, 0, 0, 0]),
         }
-        self.enter_handler(user, index, origin, 0, saved_mask, write).map(|()| Some(origin))
+        self.enter_handler(user, index, origin, 0, saved_mask, write).map(|reset| Some((origin, reset)))
     }
 
     fn deliver_fault(
         &mut self, user: &mut Context, fault: UserFault,
         write: &mut impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
-    ) -> Result<(), u32> {
+    ) -> Result<Option<i32>, u32> {
         let (number, code) = fault.kind.signal();
         let index = (number - 1) as usize;
         if self.mask & (1 << index) != 0 || self.actions[index].handler <= SIG_IGN {
@@ -524,7 +528,7 @@ impl Signals {
     fn enter_handler(
         &mut self, user: &mut Context, index: usize, origin: SignalOrigin, fault_address: u32,
         saved_mask: Option<u32>, write: &mut impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
-    ) -> Result<(), u32> {
+    ) -> Result<Option<i32>, u32> {
         let action = self.actions[index];
         let extended = action.flags & SA_SIGINFO != 0;
         let sp = user.regs[SP];
@@ -557,20 +561,48 @@ impl Signals {
         if action.flags & SA_NODEFER == 0 {
             self.mask |= 1 << index;
         }
-        if action.flags & SA_RESETHAND != 0 && !matches!(index as i32 + 1, SIGILL | SIGTRAP) {
-            self.actions[index] = Action::DEFAULT;
+        let number = index as i32 + 1;
+        let reset = action.flags & SA_RESETHAND != 0 && !matches!(number, SIGILL | SIGTRAP);
+        if reset {
+            self.install_action(number, Action::DEFAULT);
         }
         user.pc = action.handler;
         user.regs[SP] = stack;
         user.regs[A] = index as u32 + 1;
         user.regs[LINK] = action.trampoline;
-        Ok(())
+        Ok(reset.then_some(number))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_action_and_one_shot_reset_follow_the_process() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x2000, 0, 0x9000], [0x3000, 0, 0x9000], [0x2000, 0, 0x9000]], 0);
+        kernel.tasks[2].process_id = kernel.tasks[0].pid;
+        let signal = SIGUSR1 as u32;
+        let index = signal as usize - 1;
+        let mask = signal_bit(SIGUSR2).unwrap();
+        kernel.tasks[0].signals.replace_mask(mask);
+        kernel.current = 0;
+        kernel.signal_call(SIGACTION, signal, [0x2000, mask, SA_RESETHAND, 0x3000]);
+        assert_eq!(kernel.tasks[1].signals.actions[index].handler, SIG_DFL);
+        assert_eq!(kernel.tasks[2].signals.actions[index].handler, 0x2000);
+        kernel.current = 2;
+        kernel.tasks[2].signals.raise(SIGUSR1, SignalOrigin::KERNEL).unwrap();
+        assert!(kernel.deliver_user_signal(&mut super::super::no_user_write));
+        assert_eq!((kernel.tasks[2].frame.pc, kernel.tasks[2].frame.regs[LINK]), (0x2000, 0x3000));
+        assert_eq!(kernel.tasks[0].signals.actions[index].handler, SIG_DFL);
+        assert_eq!(kernel.tasks[0].signals.mask, mask);
+        kernel.tasks[0].signals.raise(SIGUSR1, SignalOrigin::KERNEL).unwrap();
+        kernel.signal_call(SIGACTION, signal, [SIG_QUERY, 0, 0, 0]);
+        assert_ne!(kernel.tasks[0].signals.pending(), 0);
+        kernel.signal_call(SIGACTION, signal, [SIG_IGN, 0, 0, 0]);
+        assert_eq!(kernel.tasks[0].signals.pending(), 0);
+    }
 
     #[test]
     fn queue_limit_follows_the_sending_process_across_tasks_and_receivers() {
@@ -708,8 +740,10 @@ impl Kernel {
     ) {
         let task = &mut self.tasks[self.current];
         task.frame = frame;
-        if let Err(signal) = task.signals.deliver_fault(&mut task.frame, fault, &mut write) {
-            self.terminate(super::ChildStatus::Killed(signal as i32));
+        match task.signals.deliver_fault(&mut task.frame, fault, &mut write) {
+            Ok(Some(number)) => self.publish_sibling_action(self.current, number),
+            Ok(None) => (),
+            Err(signal) => self.terminate(super::ChildStatus::Killed(signal as i32)),
         }
         self.rotate();
     }
@@ -904,11 +938,27 @@ impl Kernel {
         }
     }
 
+    fn publish_sibling_action(&mut self, slot: usize, number: i32) {
+        let process = self.tasks[slot].process_id;
+        let action = self.tasks[slot].signals.actions[number as usize - 1];
+        for (index, sibling) in self.tasks.iter_mut().enumerate() {
+            if index != slot && sibling.process_id == process && sibling.alive() {
+                sibling.signals.install_action(number, action);
+            }
+        }
+    }
+
     pub(super) fn signal_call(&mut self, op: u32, number: u32, words: [u32; 4]) {
         let current = self.current;
         let task = &mut self.tasks[current];
         let result = match op {
-            SIGACTION => task.signals.action(number as i32, words),
+            SIGACTION => {
+                let previous = task.signals.action(number as i32, words);
+                if previous.is_ok() && words[0] != SIG_QUERY {
+                    self.publish_sibling_action(current, number as i32);
+                }
+                previous
+            }
             SIGALTSTACK => task.signals.alternate_stack(task.frame.regs[SP], number, words),
             SIGMASK => task.signals.set_mask(number, words[0], words[1]).map(|old| [old, 0, 0, 0]),
             SIGPENDING => Ok([task.signals.pending() & task.signals.mask, 0, 0, 0]),
@@ -1040,7 +1090,12 @@ impl Kernel {
         let task = &mut self.tasks[slot];
         let interrupted = core::mem::replace(&mut task.interrupted, InterruptedCall::None);
         match task.signals.deliver(&mut task.frame, interrupted, saved_mask, write) {
-            Ok(Some(origin)) => self.record_timer_delivery(slot, origin),
+            Ok(Some((origin, reset))) => {
+                if let Some(number) = reset {
+                    self.publish_sibling_action(slot, number);
+                }
+                self.record_timer_delivery(slot, origin);
+            }
             Ok(None) => (),
             Err(signal) => {
                 self.terminate(super::ChildStatus::Killed(signal as i32));
