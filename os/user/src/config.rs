@@ -52,6 +52,7 @@ pub const SC_NSIG: i32 = 49;
 pub const SC_OPEN_MAX: i32 = 50;
 pub const SC_PAGESIZE: i32 = 51;
 pub const SC_PAGE_SIZE: i32 = SC_PAGESIZE;
+pub const SC_RE_DUP_MAX: i32 = 55;
 pub const SC_RTSIG_MAX: i32 = 59;
 pub const SC_SAVED_IDS: i32 = 60;
 pub const SC_SEM_NSEMS_MAX: i32 = 61;
@@ -97,6 +98,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         #[cfg(not(target_arch = "dcpu32"))]
         SC_OPEN_MAX => OPEN_MAX,
         SC_PAGESIZE => PAGE_SIZE as usize,
+        SC_RE_DUP_MAX => usize::from(crate::regex::RE_DUP_MAX),
         SC_RTSIG_MAX => (SIGRTMAX - SIGRTMIN + 1) as usize,
         SC_SEM_NSEMS_MAX => crate::tmpfs::FILES,
         SC_SEM_VALUE_MAX => SEM_VALUE_MAX as usize,
@@ -133,6 +135,8 @@ mod tests {
         assert_eq!(pathconf_selector(b"_POSIX_SYNC_IO"), Some(PC_SYNC_IO));
         assert_eq!(pathconf_selector(b"_PC_SYNC_IO"), Some(PC_SYNC_IO));
         assert_eq!(limit_constant(b"POSIX2_LINE_MAX"), Some(2048));
+        assert_eq!(limit_constant(b"RE_DUP_MAX"), Some(i32::from(crate::regex::RE_DUP_MAX)));
+        assert_eq!(sysconf(SC_RE_DUP_MAX), Ok(limit_constant(b"RE_DUP_MAX")));
         assert_eq!(limit_constant(b"EXPR_NEST_MAX"), Some(EXPR_NEST_MAX as i32));
         assert_eq!(sysconf_selector(b"EXPR_NEST_MAX"), Some(SC_EXPR_NEST_MAX));
         assert_eq!(sysconf(SC_EXPR_NEST_MAX), Ok(Some(EXPR_NEST_MAX as i32)));
@@ -164,6 +168,7 @@ mod tests {
             ("NSIG", SC_NSIG),
             ("OPEN_MAX", SC_OPEN_MAX),
             ("PAGESIZE", SC_PAGESIZE),
+            ("RE_DUP_MAX", SC_RE_DUP_MAX),
             ("RTSIG_MAX", SC_RTSIG_MAX),
             ("SAVED_IDS", SC_SAVED_IDS),
             ("SHARED_MEMORY_OBJECTS", SC_SHARED_MEMORY_OBJECTS),

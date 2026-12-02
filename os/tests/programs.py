@@ -584,6 +584,7 @@ cat /ps-success
 test "$(getconf PATH)" = /bin:/usr/bin || exit 1
 test "$(getconf ARG_MAX)" = 5128 || exit 2
 test "$(getconf _POSIX_ARG_MAX)" = 4096 || exit 3
+test "$(getconf RE_DUP_MAX)" = 255 || exit 26
 test "$(getconf POSIX2_LINE_MAX)" = 2048 || exit 4
 test "$(getconf NPROCESSORS_ONLN)" = 1 || exit 5
 test "$(getconf NAME_MAX /tmp)" = 255 || exit 6
