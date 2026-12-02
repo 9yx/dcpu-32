@@ -62,7 +62,7 @@ pub use integer::{
 pub use langinfo::*;
 pub use locale::*;
 pub use multibyte::*;
-pub use options::{getopt, optarg, opterr, optind, optopt};
+pub use options::{getopt, getsubopt, optarg, opterr, optind, optopt};
 pub use passwd::{getpwnam, getpwnam_r, getpwuid, getpwuid_r, Passwd};
 pub use pattern::fnmatch;
 pub use queue::{insque, remque};

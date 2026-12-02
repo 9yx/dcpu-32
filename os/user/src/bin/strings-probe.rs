@@ -62,6 +62,31 @@ fn copies_and_searches() {
     assert_eq!(ffs(6), 2);
 }
 
+fn option_arguments() {
+    let tokens = [c"ro".as_ptr().cast_mut(), c"size".as_ptr().cast_mut(), ptr::null_mut()];
+    let mut buffer = *b"ro,size=64=k,size=,sizeable=guess,extra,ro\0";
+    let start = buffer.as_mut_ptr().cast::<c_char>();
+    let mut cursor = start;
+    let mut value = ptr::null_mut();
+    unsafe {
+        __dcpu_errno_location().write(ERANGE as i32);
+        for (index, expected) in [
+            (0, None),
+            (1, Some(c"64=k")),
+            (1, Some(c"")),
+            (-1, Some(c"guess")),
+            (-1, None),
+            (0, None),
+        ] {
+            assert_eq!(getsubopt(&mut cursor, tokens.as_ptr(), &mut value), index);
+            assert_eq!((!value.is_null()).then(|| CStr::from_ptr(value)), expected);
+        }
+        assert_eq!(cursor, start.add(buffer.len() - 1));
+        assert_eq!(__dcpu_errno_location().read(), ERANGE as i32);
+    }
+    assert_eq!(&buffer, b"ro\0size=64=k\0size=\0sizeable=guess\0extra\0ro\0");
+}
+
 fn bytes_and_tokenization() {
     let data = b"\0a\xffb\0";
     let mut buffer = [b'!'; 8];
@@ -653,6 +678,7 @@ fn run() -> i32 {
     iconv_conversions();
     wide_string_operations();
     wide_integer_conversions();
+    option_arguments();
     bytes_and_tokenization();
     page_boundary();
     errors();

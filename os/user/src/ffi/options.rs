@@ -1,10 +1,10 @@
-//! C ABI for process-local getopt state and diagnostics.
+//! C option parsing, including getopt state and diagnostics.
 
 use core::ffi::{c_char, c_int, CStr};
 use core::ptr;
 
 use super::stdio;
-use crate::options::{scan, Cursor, Outcome};
+use crate::options::{scan, suboption, Cursor, Outcome};
 
 #[no_mangle]
 pub static mut optarg: *mut c_char = ptr::null_mut();
@@ -73,4 +73,41 @@ unsafe fn report(argv: *const *mut c_char, option: u8, silent: bool, missing: bo
         }
     }
     if silent && missing { b':'.into() } else { b'?'.into() }
+}
+
+/// # Safety
+/// `optionp` points to a cursor into a writable C string, `keys` to a
+/// null-terminated array of readable C strings, and `valuep` to writable
+/// pointer storage. The arguments follow the non-aliasing rules of the C ABI.
+#[no_mangle]
+pub unsafe extern "C" fn getsubopt(
+    optionp: *mut *mut c_char, keys: *const *mut c_char, valuep: *mut *mut c_char,
+) -> c_int {
+    let option = unsafe { optionp.read() };
+    let part = suboption(|index| unsafe { option.add(index).read() as u8 });
+    let key_len = part.equals.unwrap_or(part.end);
+    let index = {
+        let name = unsafe { core::slice::from_raw_parts(option.cast::<u8>(), key_len) };
+        let mut matched = -1;
+        for index in 0..=c_int::MAX {
+            let key = unsafe { keys.add(index as usize).read() };
+            if key.is_null() {
+                break;
+            }
+            if unsafe { CStr::from_ptr(key) }.to_bytes() == name {
+                matched = index;
+                break;
+            }
+        }
+        matched
+    };
+
+    unsafe {
+        if part.has_next {
+            option.add(part.end).write(0);
+        }
+        optionp.write(option.add(part.end + usize::from(part.has_next)));
+        valuep.write(part.equals.map_or(ptr::null_mut(), |index| option.add(index + 1)));
+    }
+    index
 }

@@ -368,6 +368,7 @@ _Static_assert(preorder == 0 && postorder == 1 && endorder == 2 && leaf == 3 &&
                _Generic(&twalk, void (*)(const posix_tnode *, visit_node): 1, default: 0),
                "tree search ABI");
 _Static_assert(_Generic(&getopt, int (*)(int, char *const *, const char *): 1, default: 0), "getopt ABI");
+_Static_assert(_Generic(&getsubopt, int (*)(char **, char *const *, char **): 1, default: 0), "getsubopt ABI");
 _Static_assert(_Generic(&fnmatch, int (*)(const char *, const char *, int): 1, default: 0), "fnmatch ABI");
 _Static_assert(FNM_IGNORECASE == FNM_CASEFOLD && FNM_CASEFOLD == 16 && FNM_NOMATCH == 1 &&
                FNM_NOESCAPE == 2 && (FNM_PATHNAME | FNM_PERIOD) == 5, "fnmatch flags");

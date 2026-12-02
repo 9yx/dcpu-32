@@ -1,4 +1,28 @@
-//! POSIX short-option scanning shared by the C runtime and the shell.
+//! POSIX option parsing shared by the C runtime and the shell.
+
+#[cfg(any(target_arch = "dcpu32", test))]
+pub(crate) struct Suboption {
+    pub end: usize,
+    pub equals: Option<usize>,
+    pub has_next: bool,
+}
+
+/// Find delimiters in just the first field of a NUL-terminated option string.
+#[cfg(any(target_arch = "dcpu32", test))]
+pub(crate) fn suboption(mut byte_at: impl FnMut(usize) -> u8) -> Suboption {
+    let mut end = 0;
+    let mut equals = None;
+    loop {
+        match byte_at(end) {
+            end_marker @ (0 | b',') => {
+                return Suboption { end, equals, has_next: end_marker == b',' };
+            }
+            b'=' if equals.is_none() => equals = Some(end),
+            _ => {}
+        }
+        end += 1;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cursor {
@@ -71,6 +95,14 @@ pub fn scan<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suboption_stops_at_the_first_comma_and_marks_only_the_first_equals() {
+        let field = suboption(|index| b"key==value,"[index]);
+        assert_eq!((field.end, field.equals, field.has_next), (10, Some(3), true));
+        let field = suboption(|index| b"flag\0"[index]);
+        assert_eq!((field.end, field.equals, field.has_next), (4, None, false));
+    }
 
     #[test]
     fn scans_a_group_followed_by_options_with_arguments() {
