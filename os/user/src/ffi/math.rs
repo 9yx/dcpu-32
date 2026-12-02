@@ -119,3 +119,69 @@ pub unsafe extern "C" fn frexpf(x: f32, exponent: *mut i32) -> f32 {
 pub unsafe extern "C" fn frexpl(x: f64, exponent: *mut i32) -> f64 {
     unsafe { frexp(x, exponent) }
 }
+
+// Shift the exponent in integer space so a subnormal result is rounded once
+// in its destination format. The boolean reports a range error.
+fn scale_binary(bits: u64, power: i32, fraction_bits: u32, exponent_mask: u64) -> (u64, bool) {
+    let fraction_limit = 1u64 << fraction_bits;
+    let sign = bits & !((exponent_mask << fraction_bits) | (fraction_limit - 1));
+    let exponent = (bits >> fraction_bits) & exponent_mask;
+    let fraction = bits & (fraction_limit - 1);
+    if exponent == exponent_mask || bits == sign || power == 0 {
+        return (bits, false);
+    }
+
+    let (significand, exponent) = if exponent == 0 {
+        let highest_bit = u64::BITS - 1 - fraction.leading_zeros();
+        let shift = fraction_bits - highest_bit;
+        (fraction << shift, 1 - shift as i32)
+    } else {
+        (fraction_limit | fraction, exponent as i32)
+    };
+    let exponent = exponent.saturating_add(power);
+    if exponent >= exponent_mask as i32 {
+        return (sign | (exponent_mask << fraction_bits), true);
+    }
+    if exponent > 0 {
+        return (sign | (exponent as u64) << fraction_bits | (significand - fraction_limit), false);
+    }
+    if exponent < -(fraction_bits as i32) {
+        return (sign, true);
+    }
+
+    let shift = (1 - exponent) as u32;
+    let mantissa = significand >> shift;
+    let halfway = 1u64 << (shift - 1);
+    let discarded = significand & ((1u64 << shift) - 1);
+    let round_up = discarded > halfway || (discarded == halfway && mantissa & 1 != 0);
+    let rounded = mantissa + u64::from(round_up);
+    (sign | rounded, discarded != 0 && rounded < fraction_limit)
+}
+
+macro_rules! scale_functions {
+    ($float:ty, $fraction:expr, $exp_mask:expr, $ldexp:ident, $scalbn:ident, $scalbln:ident) => {
+        #[no_mangle]
+        pub extern "C" fn $scalbn(value: $float, power: i32) -> $float {
+            let (bits, range_error) = scale_binary(u64::from(value.to_bits()), power, $fraction, $exp_mask);
+            if range_error {
+                super::failure(crate::ERANGE as i32);
+            }
+            <$float>::from_bits(bits as _)
+        }
+
+        #[no_mangle]
+        pub extern "C" fn $ldexp(value: $float, power: i32) -> $float {
+            $scalbn(value, power)
+        }
+
+        #[no_mangle]
+        pub extern "C" fn $scalbln(value: $float, power: i32) -> $float {
+            // C long, like int, has 32 bits on DCPU-32.
+            $scalbn(value, power)
+        }
+    };
+}
+
+scale_functions!(f32, 23, 0xff, ldexpf, scalbnf, scalblnf);
+scale_functions!(f64, 52, 0x7ff, ldexp, scalbn, scalbln);
+scale_functions!(f64, 52, 0x7ff, ldexpl, scalbnl, scalblnl);

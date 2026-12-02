@@ -1,4 +1,6 @@
+#include <errno.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -60,7 +62,38 @@
         decompose(-INFINITY, &exponent) != -INFINITY || !isnan(decompose(NAN, &exponent))) _Exit(86); \
 } while (0)
 
+#define CHECK_SCALE(type, suffix, prefix) do { \
+    type (*volatile scale)(type, int) = scalbn##suffix; \
+    type (*volatile scale_long)(type, long) = scalbln##suffix; \
+    type (*volatile binary)(type, int) = ldexp##suffix; \
+    const type tiny = prefix##_TRUE_MIN; \
+    const type minimum = prefix##_MIN; \
+    errno = EINVAL; \
+    if (binary(-0.75, 4) != -12 || scale_long(12, -4L) != 0.75 || \
+        scale(tiny, prefix##_MANT_DIG - 1) != minimum || \
+        binary(minimum, 1 - prefix##_MANT_DIG) != tiny || errno != EINVAL) _Exit(84); \
+    if (scale(-INFINITY, INT_MIN) != -INFINITY || !isnan(scale(NAN, INT_MAX)) || \
+        !signbit(scale_long(-0.0, LONG_MAX)) || errno != EINVAL) _Exit(83); \
+    errno = 0; \
+    type value = scale(-3 * tiny, -1); \
+    if (value != -2 * tiny || errno != ERANGE) _Exit(82); \
+    errno = 0; \
+    value = binary(5 * tiny, -1); \
+    if (value != 2 * tiny || errno != ERANGE) _Exit(81); \
+    errno = 0; \
+    value = scale_long(-tiny, LONG_MIN); \
+    if (value != 0 || !signbit(value) || errno != ERANGE) _Exit(80); \
+    errno = 0; \
+    value = binary(prefix##_MAX, INT_MAX); \
+    if (value != INFINITY || errno != ERANGE) _Exit(79); \
+    value = scale(2 * minimum - tiny, -1); \
+    if (value != minimum) _Exit(78); \
+} while (0)
+
 void _start(void) {
+    CHECK_SCALE(float, f, FLT);
+    CHECK_SCALE(double, , DBL);
+    CHECK_SCALE(long double, l, LDBL);
     volatile float f = -1.75f;
     volatile double d = 2.5;
     if (__builtin_ceilf(f) != -1 || __builtin_floorf(f) != -2 ||

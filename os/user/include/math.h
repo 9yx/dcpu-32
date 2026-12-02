@@ -49,6 +49,10 @@ typedef double double_t;
 #define M_SQRT1_3 0x1.279a74590331cp-1
 #define M_SQRT1_3l ((long double)M_SQRT1_3)
 
+#define MATH_ERRNO 1
+#define MATH_ERREXCEPT 2
+#define math_errhandling MATH_ERRNO
+
 #define FP_NAN 0
 #define FP_INFINITE 1
 #define FP_ZERO 2
@@ -102,6 +106,15 @@ long double modfl(long double x, long double *integral);
 float roundf(float x);
 double round(double x);
 long double roundl(long double x);
+float ldexpf(float x, int exp);
+double ldexp(double x, int exp);
+long double ldexpl(long double x, int exp);
+float scalbnf(float x, int exp);
+double scalbn(double x, int exp);
+long double scalbnl(long double x, int exp);
+float scalblnf(float x, long exp);
+double scalbln(double x, long exp);
+long double scalblnl(long double x, long exp);
 #ifdef __cplusplus
 }
 #endif
