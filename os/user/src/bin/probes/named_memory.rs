@@ -73,12 +73,22 @@ pub(super) unsafe fn check() {
     assert_eq!(mmap(ptr::null_mut(), PAGE, RW, MAP_SHARED, reader, 0), Err(EACCES));
     close(reader).unwrap();
     close(fd).unwrap();
-    shm_unlink(NAME).unwrap();
-    assert_eq!(shm_open(NAME, O_RDONLY, 0), Err(ENOENT));
-    assert_eq!(page.read_volatile(), 52);
+    extern "C" fn replace(out: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        assert_eq!(shm_open(NAME, CREATE, 0o600), Err(EEXIST));
+        shm_unlink(NAME).unwrap();
+        assert_eq!(shm_open(NAME, O_RDONLY, 0), Err(ENOENT));
+        let fd = unsafe { dcpu32_user::ffi::shm_open(c"/shared-probe".as_ptr(), CREATE as i32, 0o600) };
+        assert!(fd >= 0);
+        unsafe { out.cast::<i32>().write(fd) };
+        ptr::null_mut()
+    }
 
-    let new_fd = dcpu32_user::ffi::shm_open(c"/shared-probe".as_ptr(), CREATE as i32, 0o600);
-    assert!(new_fd >= 0);
+    let mut new_fd = -1i32;
+    let mut thread = 0;
+    assert_eq!(dcpu32_user::ffi::pthread_create(&mut thread, ptr::null(), replace, ptr::addr_of_mut!(new_fd).cast()), 0);
+    assert_eq!(dcpu32_user::ffi::pthread_join(thread, ptr::null_mut()), 0);
+    assert_eq!(page.read_volatile(), 52);
+    assert_eq!(fcntl(new_fd, F_GETFD, 0), Ok(FD_CLOEXEC as i32));
     assert_ne!(fstat(new_fd).unwrap().st_ino, stat.st_ino);
     assert_eq!(fstat(new_fd).unwrap().st_size, 0);
     ftruncate(new_fd, PAGE as i64).unwrap();
