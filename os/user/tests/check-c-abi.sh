@@ -41,6 +41,14 @@ extern noreturn void check_noreturn(void);
 #include <inttypes.h>
 #include <iconv.h>
 #include <stdint.h>
+#include <endian.h>
+#if BYTE_ORDER != LITTLE_ENDIAN || LITTLE_ENDIAN == BIG_ENDIAN
+#error incorrect DCPU-32 byte order
+#endif
+_Static_assert(_Generic(htobe16(0), uint16_t: 1, default: 0) &&
+               _Generic(be32toh(0), uint32_t: 1, default: 0) &&
+               _Generic(htobe64(0), uint64_t: 1, default: 0) &&
+               _Generic(le16toh(0), uint16_t: 1, default: 0), "endian conversion types");
 #include <poll.h>
 #include <semaphore.h>
 #include <sys/select.h>
