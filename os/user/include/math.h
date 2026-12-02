@@ -136,6 +136,27 @@ long double sqrtl(long double x);
 float fmaf(float x, float y, float z);
 double fma(double x, double y, double z);
 long double fmal(long double x, long double y, long double z);
+float expf(float x);
+double exp(double x);
+long double expl(long double x);
+float exp2f(float x);
+double exp2(double x);
+long double exp2l(long double x);
+float expm1f(float x);
+double expm1(double x);
+long double expm1l(long double x);
+float logf(float x);
+double log(double x);
+long double logl(long double x);
+float log2f(float x);
+double log2(double x);
+long double log2l(long double x);
+float log10f(float x);
+double log10(double x);
+long double log10l(long double x);
+float log1pf(float x);
+double log1p(double x);
+long double log1pl(long double x);
 #ifdef __cplusplus
 }
 #endif

@@ -165,7 +165,53 @@
     if (fused(-prefix##_MAX, 2, 0) != -INFINITY || errno != ERANGE) _Exit(55); \
 } while (0)
 
+#define CHECK_EXP_LOG(type, suffix, prefix) do { \
+    type (*volatile e)(type) = exp##suffix; \
+    type (*volatile two)(type) = exp2##suffix; \
+    type (*volatile em1)(type) = expm1##suffix; \
+    type (*volatile ln)(type) = log##suffix; \
+    type (*volatile lg2)(type) = log2##suffix; \
+    type (*volatile lg10)(type) = log10##suffix; \
+    type (*volatile ln1p)(type) = log1p##suffix; \
+    const type eps = prefix##_EPSILON; \
+    const type tiny = prefix##_TRUE_MIN; \
+    const int tiny_exponent = prefix##_MIN_EXP - prefix##_MANT_DIG; \
+    errno = EINVAL; \
+    if (e(-0.0) != 1 || two(-4) != 0.0625 || two(tiny_exponent) != tiny || \
+        !(fabs##suffix(e(1) - (type)M_E) <= 4 * eps) || \
+        !(fabs##suffix(em1(1) - (type)0x1.b7e151628aed3p+0) <= 4 * eps)) _Exit(53); \
+    if (ln(1) != 0 || lg2(tiny) != tiny_exponent || lg2(8) != 3 || \
+        !(fabs##suffix(lg10(100) - 2) <= 4 * eps) || \
+        !(fabs##suffix(ln(2) - (type)M_LN2) <= eps) || \
+        !(fabs##suffix(ln1p(1) - (type)M_LN2) <= eps)) _Exit(52); \
+    if (em1(tiny) != tiny || ln1p(-tiny) != -tiny || \
+        em1(eps / 8) <= 0 || ln1p(-eps / 8) >= 0 || \
+        !signbit(em1(-0.0)) || !signbit(ln1p(-0.0)) || \
+        e(-INFINITY) != 0 || two(INFINITY) != INFINITY || \
+        em1(-INFINITY) != -1 || ln(INFINITY) != INFINITY || \
+        !isnan(ln1p(NAN)) || errno != EINVAL) _Exit(51); \
+    errno = 0; \
+    if (e(prefix##_MAX) != INFINITY || errno != ERANGE) _Exit(50); \
+    errno = 0; \
+    if (two(tiny_exponent - 2) != 0 || errno != ERANGE) _Exit(49); \
+    errno = 0; \
+    if (em1(prefix##_MAX) != INFINITY || errno != ERANGE) _Exit(48); \
+    errno = 0; \
+    if (ln(-0.0) != -INFINITY || errno != ERANGE) _Exit(47); \
+    errno = 0; \
+    if (!isnan(lg2(-1)) || errno != EDOM) _Exit(46); \
+    errno = 0; \
+    if (lg10(0) != -INFINITY || errno != ERANGE) _Exit(45); \
+    errno = 0; \
+    if (ln1p(-1) != -INFINITY || errno != ERANGE) _Exit(44); \
+    errno = 0; \
+    if (!isnan(ln1p(-2)) || errno != EDOM) _Exit(43); \
+} while (0)
+
 void _start(void) {
+    CHECK_EXP_LOG(float, f, FLT);
+    CHECK_EXP_LOG(double, , DBL);
+    CHECK_EXP_LOG(long double, l, LDBL);
     CHECK_ROOT_FUSED(float, f, FLT);
     CHECK_ROOT_FUSED(double, , DBL);
     CHECK_ROOT_FUSED(long double, l, LDBL);
