@@ -160,7 +160,10 @@ fn raw_word_validation() {
 
 extern "C" fn file_worker(argument: u32) -> ! {
     use dcpu32_user::{lseek, pread, pwrite, read, SEEK_SET};
-    let fd = argument as i32;
+    let original = argument as i32;
+    let fd = dcpu32_user::dup3(original, 21, dcpu32_user::O_CLOEXEC).unwrap();
+    assert_eq!(dcpu32_user::fcntl(fd, dcpu32_user::F_GETFD, 0), Ok(dcpu32_user::FD_CLOEXEC as i32));
+    assert_eq!(dcpu32_user::dup2(original, fd), Ok(fd));
     assert_eq!(write(fd, b"worker payload"), Ok(14));
     assert_eq!(pwrite(fd, b"W", 0), Ok(1));
     let mut prefix = [0; 6];
@@ -177,6 +180,7 @@ extern "C" fn file_worker(argument: u32) -> ! {
     let mut bytes = [0; 10];
     assert_eq!(read(fd, &mut bytes), Ok(10));
     assert_eq!(&bytes, b"Worker pay");
+    assert_eq!(dcpu32_user::fcntl(fd, dcpu32_user::F_SETFL, dcpu32_user::O_APPEND), Ok(0));
     match dcpu32_user::pthread::exit_worker(73).unwrap() {}
 }
 
@@ -196,6 +200,10 @@ fn check_worker() {
     assert_eq!(&tail, b"LOad");
     assert_eq!(dcpu32_user::read(fd, &mut tail), Ok(4));
     assert_eq!(&tail, b"+end");
+    assert_eq!(dcpu32_user::fcntl(21, dcpu32_user::F_GETFD, 0), Ok(0));
+    let flags = dcpu32_user::fcntl(fd, dcpu32_user::F_GETFL, 0).unwrap();
+    assert_ne!(flags as u32 & dcpu32_user::O_APPEND, 0);
+    close(21).unwrap();
     close(fd).unwrap();
     dcpu32_user::unlink(path).unwrap();
 }

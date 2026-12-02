@@ -471,7 +471,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let sibling = caller != process_id;
         if sibling && !matches!(operation, STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | OPEN_BEGIN | OPEN_CHUNK | OPENAT
-            | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR)
+            | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR)
         {
             if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
@@ -3278,6 +3278,22 @@ mod tests {
         assert_eq!(call(DUP, u32::MAX, 0), [EBADF, 0, 0, 0]);
         assert_eq!(call(CLOSE, 8, 0), [0; 4]);
         assert_eq!(call(DUP, 2, 0), [0, 8, 0, 0]);
+    }
+
+    #[test]
+    fn worker_duplicates_share_status_flags_and_keep_descriptor_flags_separate() {
+        use crate::{FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFL, O_NONBLOCK};
+        let mut server = Server::new();
+        let mut call = |endpoint, request| {
+            server.request_for_process(endpoint, 1, request, |_| panic!(), |_| panic!()).unwrap()
+        };
+        assert_eq!(call(1, [PIPE, 0, 0, 0]), [0, 3, 4, 0]);
+        assert_eq!(call(3, [DUP3, 4, 5, crate::O_CLOEXEC]), [0, 5, 0, 0]);
+        assert_eq!(call(1, [FCNTL, 5, F_GETFD, 0]), [0, FD_CLOEXEC, 0, 0]);
+        assert_eq!(call(3, [FCNTL, 5, F_SETFL, O_NONBLOCK]), [0; 4]);
+        assert_ne!(call(1, [FCNTL, 4, F_GETFL, 0])[1] & O_NONBLOCK, 0);
+        assert_eq!(call(3, [DUP2, 4, 5, 0]), [0, 5, 0, 0]);
+        assert_eq!(call(1, [FCNTL, 5, F_GETFD, 0]), [0; 4]);
     }
 
     #[test]
