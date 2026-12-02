@@ -933,26 +933,26 @@ C
 RUSTC="$rustc" cargo build --manifest-path "$root/os/Cargo.toml" --release --locked \
     --target-dir "$out" --target "$target" -p dcpu32-user --example dcpu32c --example dcpu32crt
 bins="$out/$target/release"
-for source in "$root"/os/user/tests/pthread-*.c; do
-    name=${source##*/pthread-}
+for source in "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c"; do
+    name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
     "${CLANG:-$bindir/clang}" -target armv7-unknown-none-eabi -ffreestanding -fno-builtin \
         -nostdinc -I"$root/os/user/include" -std=c17 -Wall -Werror -O1 -S -emit-llvm \
         "$source" -o "$tmp/frontend.ll"
     sed -E 's/^target datalayout = .*/target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"/; s/ "target-(cpu|features)"="[^"]*"//g' \
-        "$tmp/frontend.ll" > "$tmp/pthread.ll"
+        "$tmp/frontend.ll" > "$tmp/c-probe.ll"
     LD_PRELOAD="$plugin" "$bindir/llc" -march=dcpu32 -mtriple="$target" -filetype=obj \
-        "$tmp/pthread.ll" -o "$tmp/pthread.o"
-    "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/pthread" \
-        "$tmp/pthread.o" "$bins/examples/libdcpu32c.a"
+        "$tmp/c-probe.ll" -o "$tmp/c-probe.o"
+    "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/c-probe" \
+        "$tmp/c-probe.o" "$bins/examples/libdcpu32c.a"
     for server in posix-server posix-server-9p; do
-        echo "pthread-$name ($server)"
+        echo "$name ($server)"
         set --
         if [ "$server" = posix-server-9p ]; then set -- --archive "$bins/archive-server"; fi
-        "$out/release/os-image" "$bins/microkernel" "$tmp/pthread" "$bins/$server" "$tmp/image.bin" "$@"
+        "$out/release/os-image" "$bins/microkernel" "$tmp/c-probe" "$bins/$server" "$tmp/image.bin" "$@"
         "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
-        printf '%s ok\nconsole: stopped\n' "$name" | cmp - "$tmp/out"
+        printf '%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         grep -q 'Halted ' "$tmp/status"
     done
 done

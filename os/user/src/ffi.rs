@@ -19,6 +19,8 @@ mod integer;
 mod langinfo;
 mod message_queue;
 mod named_message_queue;
+mod network_order;
+pub use network_order::{htonl, htons, ntohl, ntohs};
 mod libgen;
 pub use libgen::{basename, dirname};
 mod locale;
