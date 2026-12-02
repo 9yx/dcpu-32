@@ -1,3 +1,4 @@
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,28 @@ void _start(void) {
     check(!getprotobyname("missing") && !getprotobynumber(-1));
     check(getprotobyname("alias")->p_proto == 222);
     endprotoent();
+    setservent(1);
+    struct servent *svc = getservent();
+    check(svc && !strcmp(svc->s_name, "ssh") && svc->s_port == htons(22));
+    check(getprotobyname("tcp")->p_proto == 6);
+    svc = getservent();
+    check(svc && !strcmp(svc->s_proto, "tcp") && svc->s_port == htons(53));
+    svc = getservbyname(svc->s_aliases[0], "udp");
+    check(svc && !strcmp(svc->s_name, "domain") && !strcmp(svc->s_proto, "udp"));
+    svc = getservbyport(svc->s_port, svc->s_proto);
+    check(svc && !strcmp(svc->s_aliases[0], "nameserver") && !svc->s_aliases[1]);
+    check(!getservbyname("http", "udp") && !getservbyport(-1, 0));
+    svc = getservbyname("www", 0);
+    check(svc && svc->s_port == htons(80));
+    svc = getservbyport(htons(65432), 0);
+    check(svc && !strcmp(svc->s_name, "test-service") && strlen(svc->s_aliases[0]) == 600);
+    check(!getservent() && !getservent());
+    setservent(0);
+    svc = getservent();
+    check(svc && !strcmp(svc->s_name, "ssh"));
+    endservent();
+    check(!getservbyname("bad", 0));
+    endservent();
     write(1, "protocol-db ok\n", 15);
     _Exit(0);
 }

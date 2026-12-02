@@ -1,0 +1,93 @@
+//! Cursor and C record storage for the guest network databases.
+use core::{ffi::{c_char, c_int}, mem::{size_of, MaybeUninit}, ptr, slice};
+use crate::{accounts::Cursor, pread, protocols, EOVERFLOW, ERANGE};
+
+pub(super) struct Database<T> {
+    cursor: Cursor,
+    stay_open: bool,
+    record: MaybeUninit<T>,
+    buffer: *mut u8,
+}
+
+impl<T> Database<T> {
+    pub const fn new(path: &'static [u8]) -> Self {
+        Self { cursor: Cursor::new(path), stay_open: false, record: MaybeUninit::uninit(), buffer: ptr::null_mut() }
+    }
+
+    pub fn reset(&mut self, stay_open: c_int) {
+        self.stay_open = stay_open != 0;
+        super::status_result(self.cursor.rewind());
+    }
+
+    pub fn end(&mut self) {
+        self.stay_open = false;
+        super::status_result(self.cursor.end());
+    }
+
+    pub unsafe fn read(&mut self, lookup: bool,
+        mut parse: impl FnMut(*mut c_char, usize, usize) -> Result<Option<T>, u32>,
+    ) -> *mut T {
+        if lookup {
+            if let Err(e) = self.cursor.rewind() {
+                super::failure(e as c_int);
+                return ptr::null_mut();
+            }
+        }
+        let result = unsafe { super::account::next_owned(&mut self.cursor, &mut self.record, &mut self.buffer,
+            |fd, pos, storage, size| scan(fd, pos, storage, size, &mut parse)) };
+        if lookup && !self.stay_open { let _ = self.cursor.end(); }
+        result
+    }
+}
+
+// Store the aligned, NULL-terminated alias vector after the line. Terminate each field
+// in place once all pointers have been computed.
+pub(super) unsafe fn pack(address: *mut u8, used: usize, capacity: usize, end: usize,
+    aliases_start: usize,
+) -> Result<*mut *mut c_char, u32> {
+    let base = address as usize;
+    let alias_text = unsafe { slice::from_raw_parts(address.add(aliases_start), end - aliases_start) };
+    let width = size_of::<*mut c_char>();
+    let vector = (used + 1).next_multiple_of(width);
+    let count = protocols::words(alias_text).count();
+    if vector > capacity || count + 1 > (capacity - vector) / width { return Err(ERANGE); }
+    unsafe {
+        let aliases = address.add(vector).cast::<*mut c_char>();
+        for (index, alias) in protocols::words(alias_text).enumerate() {
+            aliases.add(index).write(address.add(alias.as_ptr() as usize - base).cast());
+        }
+        aliases.add(count).write(ptr::null_mut());
+        for b in slice::from_raw_parts_mut(address, end) {
+            if b.is_ascii_whitespace() { *b = 0; }
+        }
+        address.add(end).write(0);
+        Ok(aliases)
+    }
+}
+
+unsafe fn scan<T>(fd: i32, start: i64, storage: *mut c_char, size: usize, parse: &mut impl FnMut(*mut c_char, usize, usize) -> Result<Option<T>, u32>)
+    -> Result<Option<(T, i64)>, u32>
+{
+    let mut pos = start;
+    let mut used = 0;
+    let mut block = [0; 512];
+    loop {
+        let count = pread(fd, &mut block, pos)?;
+        for &b in &block[..count] {
+            pos = pos.checked_add(1).ok_or(EOVERFLOW)?;
+            if b != b'\n' {
+                if used + 1 >= size { return Err(ERANGE); }
+                unsafe { storage.add(used).write(b as c_char) };
+                used += 1;
+            } else {
+                if let Some(record) = parse(storage, used, size)? {
+                    return Ok(Some((record, pos - start)));
+                }
+                used = 0;
+            }
+        }
+        if count == 0 {
+            return Ok(parse(storage, used, size)?.map(|record| (record, pos - start)));
+        }
+    }
+}

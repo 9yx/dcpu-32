@@ -1,0 +1,6 @@
+# Service names, decimal ports and transport protocols
+ssh      22/tcp
+domain   53/tcp   nameserver
+domain   53/udp   nameserver
+http     80/tcp   www
+https   443/tcp
