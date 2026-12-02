@@ -2180,6 +2180,11 @@ pub extern "C" fn timer_getoverrun(timer: u32) -> c_int {
     crate::time::timer_getoverrun(timer).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }
 
+#[no_mangle]
+pub extern "C" fn sleep(seconds: c_uint) -> c_uint {
+    crate::time::sleep(seconds)
+}
+
 unsafe fn sleep_timespec(
     clock: c_int, flags: u32, request: *const crate::stat::Timespec, remaining: *mut crate::stat::Timespec,
 ) -> Result<(), u32> {

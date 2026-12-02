@@ -234,6 +234,20 @@ pub fn alarm(seconds: u32) -> u32 {
     crate::transport::invoke(ALARM, seconds, [0; 4]).words[0]
 }
 
+/// Wait for whole seconds, returning the unslept time rounded up.
+pub fn sleep(seconds: u32) -> u32 {
+    if seconds == 0 {
+        return 0;
+    }
+    let request = Timespec::new(i64::from(seconds), 0);
+    let mut remaining = request;
+    match nanosleep(request, Some(&mut remaining)) {
+        Ok(()) => 0,
+        Err(EINTR) => (remaining.tv_sec + i64::from(remaining.tv_nsec != 0)) as u32,
+        Err(_) => seconds,
+    }
+}
+
 pub fn nanosleep(request: Timespec, remaining: Option<&mut Timespec>) -> Result<(), u32> {
     clock_nanosleep(CLOCK_MONOTONIC, 0, request, remaining)
 }

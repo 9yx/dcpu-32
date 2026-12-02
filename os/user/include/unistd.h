@@ -205,6 +205,7 @@ pid_t getppid(void);
 int nice(int increment);
 int pause(void);
 unsigned alarm(unsigned seconds);
+unsigned sleep(unsigned seconds);
 pid_t getpgid(pid_t pid);
 pid_t getpgrp(void);
 int setpgid(pid_t pid, pid_t group);

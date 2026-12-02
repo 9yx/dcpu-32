@@ -174,6 +174,36 @@ fn check_alarm() {
     SIGNAL_SEEN.store(false, Relaxed);
 }
 
+fn check_sleep_seconds() {
+    use dcpu32_user::{ffi, ENOENT};
+    use dcpu32_user::time::{timer_create, timer_delete, timer_settime, Itimerspec, TimerNotification};
+
+    let errno = ffi::__dcpu_errno_location();
+    unsafe { errno.write(ENOENT as i32) };
+    assert_eq!(ffi::sleep(0), 0);
+
+    assert_eq!(alarm(3), 0);
+    let before = monotonic_nanos();
+    assert_eq!(ffi::sleep(1), 0);
+    assert!(monotonic_nanos() - before >= 1_000_000_000);
+    assert_eq!(alarm(0), 2);
+
+    let old = sigaction(SIGUSR1, Some(SigAction::handler(record_signal, 0, SA_RESTART))).unwrap();
+    let timer = timer_create(CLOCK_MONOTONIC, Some(TimerNotification::Signal { number: SIGUSR1, value: 0 })).unwrap();
+    let before = monotonic_nanos();
+    timer_settime(timer, 0, Itimerspec {
+        it_interval: Timespec::default(),
+        it_value: Timespec::new(0, 250_000_000),
+    }).unwrap();
+    assert_eq!(ffi::sleep(u32::MAX), u32::MAX);
+    assert!(SIGNAL_SEEN.load(Relaxed));
+    assert!(monotonic_nanos() - before >= 250_000_000);
+    assert_eq!(unsafe { errno.read() }, ENOENT as i32);
+    timer_delete(timer).unwrap();
+    sigaction(SIGUSR1, Some(old)).unwrap();
+    SIGNAL_SEEN.store(false, Relaxed);
+}
+
 fn check_process_times() {
     use dcpu32_user::select::Timeval;
     use dcpu32_user::signal::SIGCHLD;
@@ -995,6 +1025,7 @@ fn run() -> i32 {
     check_cpu_timers();
     check_realtime();
     check_alarm();
+    check_sleep_seconds();
     check_process_timers();
     check_cpu_limit();
     check_priority();
