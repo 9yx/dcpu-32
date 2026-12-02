@@ -19,6 +19,8 @@ const WAITERS: u32 = 1 << 31;
 const DESTROYED: u32 = WAITERS;
 const NORMAL_OWNER: u32 = 1;
 
+mod barrier;
+pub use barrier::Barrier;
 mod condition;
 pub(crate) mod once;
 pub use once::Once;

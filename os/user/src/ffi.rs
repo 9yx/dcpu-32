@@ -32,6 +32,7 @@ pub use regex::*;
 mod semaphore;
 mod pthread_mutex;
 mod pthread_condition;
+mod pthread_barrier;
 pub(crate) mod pthread_cleanup;
 mod socket_message;
 mod sysv_semaphore;

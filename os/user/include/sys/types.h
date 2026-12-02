@@ -8,6 +8,8 @@ typedef int pid_t;
 typedef unsigned int pthread_t;
 typedef unsigned int pthread_key_t;
 typedef unsigned int pthread_once_t;
+typedef struct { unsigned int __count, __state; } pthread_barrier_t;
+typedef unsigned int pthread_barrierattr_t;
 typedef struct { unsigned int __detached; } pthread_attr_t;
 typedef int key_t;
 typedef unsigned int id_t;

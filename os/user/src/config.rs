@@ -33,6 +33,7 @@ pub const EXPR_NEST_MAX: usize = 32;
 // Selector numbers are part of the guest C ABI in <unistd.h>.
 pub const SC_ARG_MAX: i32 = 13;
 pub const SC_ATEXIT_MAX: i32 = 15;
+pub const SC_BARRIERS: i32 = 16;
 pub const SC_CHILD_MAX: i32 = 21;
 pub const SC_CLK_TCK: i32 = 22;
 pub const SC_CPUTIME: i32 = 25;
@@ -86,7 +87,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_IOV_MAX => IO_VECTOR_MAX,
         SC_LOGIN_NAME_MAX => LOGIN_NAME_MAX,
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
-        SC_CPUTIME | SC_MONOTONIC_CLOCK | SC_SHARED_MEMORY_OBJECTS => 202405,
+        SC_BARRIERS | SC_CPUTIME | SC_MONOTONIC_CLOCK | SC_SHARED_MEMORY_OBJECTS => 202405,
         SC_FSYNC => 200809,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
