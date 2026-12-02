@@ -4,6 +4,33 @@
 .type _start,@function
 _start:
     ADDI SP, SP, -976
+    CALL __dcpu_errno_location
+    BEQ A, ZERO, fail
+    BNE A, TP, fail
+    LDW A, [A]
+    BNE A, ZERO, fail
+    ; Two thread blocks in the same address space own independent errno cells.
+    SET I, TP
+    ADDI TP, SP, 928
+    CALL __dcpu_errno_location
+    BNE A, TP, fail
+    LI B, 17
+    STW B, [A]
+    ADDI TP, SP, 944
+    CALL __dcpu_errno_location
+    BNE A, TP, fail
+    LI B, 14
+    STW B, [A]
+    LDW A, [SP+928]
+    LI B, 17
+    BNE A, B, fail
+    SET TP, ZERO
+    CALL __dcpu_errno_location
+    BEQ A, ZERO, fail
+    BEQ A, I, fail
+    LDW A, [A]
+    BNE A, ZERO, fail
+    SET TP, I
     CALL check_uname
     LA A, fifo_path
     LI B, 0x1180 ; S_IFIFO | 0600

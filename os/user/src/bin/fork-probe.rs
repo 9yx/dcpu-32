@@ -448,9 +448,15 @@ fn run() -> i32 {
     let file = open(b"/fork-data", O_RDONLY).unwrap();
     assert_eq!(close(1), Ok(()));
 
+    let errno = ffi::__dcpu_errno_location();
+    assert_eq!(unsafe { errno.read() }, 0);
+    unsafe { errno.write(17) };
     let mut byte = [0];
     let child = fork().unwrap();
     if child == 0 {
+        assert_eq!(ffi::__dcpu_errno_location(), errno);
+        assert_eq!(unsafe { errno.read() }, 17);
+        unsafe { errno.write(77) };
         assert_eq!((getpgrp(), getsid(0), getppid()), (Ok(1), Ok(1), Ok(1)));
         assert_eq!(unsafe { private.read_volatile() }, 0x28);
         unsafe { private.write_volatile(0x73) };
@@ -465,6 +471,7 @@ fn run() -> i32 {
 
     assert_eq!(waitpid(0, WNOHANG), Ok((0, 0)));
     assert_eq!(waitpid(0, 0), Ok((child, 42 << 8)));
+    assert_eq!(unsafe { errno.read() }, 17);
     assert_eq!(unsafe { private.read_volatile() }, 0x28);
     assert_eq!(waitpid(child, 0), Err(ECHILD));
     assert_eq!(read(file, &mut byte), Ok(1));

@@ -117,6 +117,7 @@ fn run() -> i32 {
         for (index, digit) in pid_env[4..].iter_mut().enumerate() {
             *digit = b"0123456789abcdef"[(pid >> (4 * (7 - index))) as usize & 15];
         }
+        unsafe { ffi::__dcpu_errno_location().write(EBADF as i32) };
         let _ = execve(
             b"./target-program",
             &[b"program name", b"", b"first"],

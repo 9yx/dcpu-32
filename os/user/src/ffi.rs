@@ -98,17 +98,15 @@ use crate::{getpid as client_getpid, write as client_write, EINVAL};
 
 const EFAULT: c_int = 14;
 
-// Each address space currently has one thread. A multithreaded process will
-// need a thread-local cell behind the same public errno macro.
-static mut ERRNO: c_int = 0;
-
+// Guest launchers outside the OS ABI may enter with TP unset.
 #[no_mangle]
-pub extern "C" fn __dcpu_errno_location() -> *mut c_int {
-    ptr::addr_of_mut!(ERRNO)
+static mut __dcpu_errno_legacy: c_int = 0;
+
+unsafe extern "C" {
+    pub safe fn __dcpu_errno_location() -> *mut c_int;
 }
 
 fn failure(errno: c_int) -> isize {
-    // Sole thread in this process; no reference to ERRNO is kept across IPC.
     unsafe { __dcpu_errno_location().write(errno) };
     -1
 }

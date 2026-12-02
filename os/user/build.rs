@@ -4,8 +4,10 @@ use std::{env, fmt::Write, fs, path::{Path, PathBuf}, process::Command};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     configuration_names(&out);
-    let source = "src/ffi/jump.s";
-    println!("cargo:rerun-if-changed={source}");
+    let sources = [("src/ffi/jump.s", "jump.o"), ("src/ffi/errno.s", "errno.o")];
+    for (source, _) in sources {
+        println!("cargo:rerun-if-changed={source}");
+    }
     println!("cargo:rerun-if-env-changed=LLVM_CONFIG");
     println!("cargo:rerun-if-env-changed=DCPU32_LLVM_PLUGIN");
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("dcpu32") {
@@ -20,19 +22,22 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("../../target/llvm-dcpu32/libDCPU32.so"))
         .canonicalize().expect("locate the DCPU32 LLVM plugin");
     println!("cargo:rerun-if-changed={}", plugin.display());
-    let object = out.join("jump.o");
-    let archive = out.join("libdcpu32_c_jump.a");
+    let archive = out.join("libdcpu32_c_abi.a");
     let mc = bin.join("llvm-mc");
     println!("cargo:rerun-if-changed={}", mc.display());
-    assert!(Command::new(mc).env("LD_PRELOAD", &plugin)
-        .args(["-arch=dcpu32", "-triple=dcpu32-unknown-none-elf", "-filetype=obj", source, "-o"])
-        .arg(&object).status().expect("run llvm-mc").success(), "assemble the jump routines");
+    let objects = sources.map(|(source, name)| {
+        let object = out.join(name);
+        assert!(Command::new(&mc).env("LD_PRELOAD", &plugin)
+            .args(["-arch=dcpu32", "-triple=dcpu32-unknown-none-elf", "-filetype=obj", source, "-o"])
+            .arg(&object).status().expect("run llvm-mc").success(), "assemble {source}");
+        object
+    });
     let ar = bin.join("llvm-ar");
     println!("cargo:rerun-if-changed={}", ar.display());
-    assert!(Command::new(ar).arg("crs").arg(&archive).arg(&object)
-        .status().expect("run llvm-ar").success(), "archive the jump routines");
+    assert!(Command::new(ar).arg("crs").arg(&archive).args(&objects)
+        .status().expect("run llvm-ar").success(), "archive the C ABI routines");
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=dcpu32_c_jump");
+    println!("cargo:rustc-link-lib=static=dcpu32_c_abi");
 }
 
 fn configuration_names(out: &Path) {

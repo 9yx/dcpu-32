@@ -20,8 +20,12 @@ pub const GRAPHICS_SLOT: usize = 3;
 pub const GRAPHICS_PID: u32 = GRAPHICS_SLOT as u32 + 1;
 
 pub const BOOT_TASKS: u32 = 0x1000;
-/// The words are PTBR, initial EPC and initial USP in that order.
+/// The words are PTBR, initial EPC and the top of the zeroed user stack.
 pub type BootTask = [u32; 3];
+/// Initial runtime block above the stack pointer, aligned to 16 bytes.
+/// The first word, addressed by TP, holds the guest C errno.
+pub const THREAD_CONTROL_BYTES: u32 = 16;
+pub const ENTRY_ARGUMENT_HOME_BYTES: u32 = 16;
 pub const BOOT_TASK_COUNT: u32 = BOOT_TASKS + (MAX_BOOT_TASKS * core::mem::size_of::<BootTask>()) as u32;
 pub const BOOT_FREE_RAM: u32 = BOOT_TASK_COUNT + 4;
 pub const BOOT_SERVICES: u32 = BOOT_FREE_RAM + 4;

@@ -17,6 +17,7 @@ static mut NEW_IMAGE_DATA: u32 = 0;
 
 #[no_mangle]
 unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
+    assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, 0);
     assert!(!block.is_null());
     let block = unsafe { &*block };
     let args = unsafe { Args::from_start(block) }.unwrap();

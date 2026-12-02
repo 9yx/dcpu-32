@@ -53,6 +53,7 @@ const B: usize = 1;
 const C: usize = 2;
 const Y: usize = 4;
 const EX: usize = 11;
+const TP: usize = 13;
 const SP: usize = 15;
 #[cfg(test)]
 const ANY_CHILD: u32 = u32::MAX;
@@ -90,6 +91,18 @@ impl Context {
         pc: 0,
         root: 0,
     };
+
+    fn launch(root: u32, pc: u32, stack_top: u32, start_block: u32) -> Self {
+        use dcpu32_os_abi::{ENTRY_ARGUMENT_HOME_BYTES, THREAD_CONTROL_BYTES};
+
+        let mut frame = Self { pc, root, ..Self::EMPTY };
+        frame.regs[A] = start_block;
+        if let Some(sp) = stack_top.checked_sub(THREAD_CONTROL_BYTES + ENTRY_ARGUMENT_HOME_BYTES) {
+            frame.regs[TP] = sp + ENTRY_ARGUMENT_HOME_BYTES;
+            frame.regs[SP] = sp;
+        }
+        frame
+    }
 
     fn complete(&mut self, status: u32, sender: u32, payload: [u32; 4]) {
         self.regs[EX] = status;
@@ -349,10 +362,8 @@ impl Kernel {
         }
         self.services = services;
         self.slot_end = entries.len();
-        for (slot, (task, &[root, pc, sp])) in self.tasks.iter_mut().zip(entries).enumerate() {
-            task.frame.pc = pc;
-            task.frame.root = root;
-            task.frame.regs[SP] = sp;
+        for (slot, (task, &[root, pc, stack_top])) in self.tasks.iter_mut().zip(entries).enumerate() {
+            task.frame = Context::launch(root, pc, stack_top, 0);
             task.state = State::Ready;
             task.pid = slot as u32 + 1;
             task.membership = Membership::new(if slot == SERVER || backend_enabled(services, slot) {
@@ -852,14 +863,7 @@ impl Kernel {
             Some(Prepared::Exec(image)) if words[0] == 0 => {
                 self.delete_task_timers(slot);
                 self.retire_task(slot);
-                let mut frame = Context {
-                    pc: image.pc,
-                    root: image.root,
-                    ..Context::EMPTY
-                };
-                frame.regs[A] = image.start_block;
-                frame.regs[SP] = image.sp;
-                self.tasks[slot].frame = frame;
+                self.tasks[slot].frame = Context::launch(image.root, image.pc, image.sp, image.start_block);
                 self.tasks[slot].executed = true;
                 self.tasks[slot].command = image.command;
                 self.arguments[slot] = ProcessArguments {
@@ -2613,7 +2617,7 @@ mod tests {
             let received = kernel.tasks[SERVER].frame;
             assert_eq!((received.regs[EX], received.regs[A]), (0, 1));
             assert_eq!(received.payload(), [1, 2, 3, 4]);
-            assert_eq!(received.regs[SP], 0x8000);
+            assert_eq!((received.regs[SP], received.regs[TP]), (0x7fe0, 0x7ff0));
             assert_eq!(received.root, 0x3000);
             // An invalid reply or premature receive leaves the outstanding call intact.
             for (op, dest) in [(3, 2), (2, 0)] {
@@ -2627,8 +2631,8 @@ mod tests {
             assert_eq!((reply.regs[EX], reply.regs[A]), (0, 2));
             assert_eq!(reply.payload(), [8, 7, 6, 5]);
             assert_eq!(
-                (reply.pc, reply.root, reply.regs[SP]),
-                (0x400004, 0x2000, 0x7000)
+                (reply.pc, reply.root, reply.regs[SP], reply.regs[TP]),
+                (0x400004, 0x2000, 0x6fe0, 0x6ff0)
             );
         }
     }
@@ -3568,7 +3572,8 @@ mod tests {
         );
         let mut registers = [0; 16];
         registers[A] = NEW_IMAGE.start_block;
-        registers[SP] = NEW_IMAGE.sp;
+        registers[TP] = NEW_IMAGE.sp - 16;
+        registers[SP] = NEW_IMAGE.sp - 32;
         assert_eq!(process.frame.regs, registers);
     }
 
