@@ -2,6 +2,7 @@
 
 mod exponential;
 mod power;
+mod trigonometry;
 unsafe extern "C" {
     fn fabs(x: f64) -> f64;
     fn copysign(x: f64, y: f64) -> f64;

@@ -243,7 +243,54 @@
     if (hypotenuse(prefix##_MAX, prefix##_MAX) != INFINITY || errno != ERANGE) _Exit(33); \
 } while (0)
 
+#define CHECK_TRIG(type, suffix, prefix) do { \
+    type (*volatile sine)(type) = sin##suffix; \
+    type (*volatile cosine)(type) = cos##suffix; \
+    type (*volatile tangent)(type) = tan##suffix; \
+    type (*volatile arcsine)(type) = asin##suffix; \
+    type (*volatile arccosine)(type) = acos##suffix; \
+    type (*volatile arctangent)(type) = atan##suffix; \
+    type (*volatile angle)(type, type) = atan2##suffix; \
+    const type pi = (type)M_PI; \
+    const type tolerance = 8 * prefix##_EPSILON; \
+    errno = EINVAL; \
+    if (!signbit(sine(-0.0)) || cosine(-0.0) != 1 || !signbit(tangent(-0.0)) || \
+        !signbit(arcsine(-0.0)) || arccosine(1) != 0 || !signbit(arctangent(-0.0)) || \
+        sine(prefix##_TRUE_MIN) != prefix##_TRUE_MIN || errno != EINVAL) _Exit(32); \
+    if (!(fabs##suffix(sine(0x1p80) - (type)-0x1.b7727fa80ca37p-1) <= tolerance) || \
+        !(fabs##suffix(cosine(0x1p80) - (type)0x1.06bc5dfae2da3p-1) <= tolerance) || \
+        !(fabs##suffix(tangent(0x1p80) - (type)-0x1.ac2e5a4f666cbp+0) <= tolerance)) _Exit(31); \
+    if (!(fabs##suffix(arcsine(1) - pi / 2) <= tolerance) || \
+        !(fabs##suffix(arccosine(-1) - pi) <= tolerance) || \
+        !(fabs##suffix(arctangent(-INFINITY) + pi / 2) <= tolerance)) _Exit(30); \
+    if (!(fabs##suffix(angle(1, 1) - pi / 4) <= tolerance) || \
+        !(fabs##suffix(angle(1, -1) - 3 * pi / 4) <= tolerance) || \
+        !(fabs##suffix(angle(-1, -1) + 3 * pi / 4) <= tolerance) || \
+        !(fabs##suffix(angle(-1, 1) + pi / 4) <= tolerance) || \
+        !(fabs##suffix(angle(-INFINITY, -INFINITY) + 3 * pi / 4) <= tolerance)) _Exit(29); \
+    type zero = angle(-0.0, +0.0); \
+    if (zero != 0 || !signbit(zero) || angle(-0.0, -0.0) != -pi || \
+        angle(+0.0, -0.0) != pi || !signbit(angle(-1, INFINITY)) || \
+        !isnan(angle(NAN, 1)) || !isnan(tangent(NAN)) || errno != EINVAL) _Exit(28); \
+    errno = 0; \
+    if (!isnan(sine(INFINITY)) || errno != EDOM) _Exit(27); \
+    errno = 0; \
+    if (!isnan(cosine(-INFINITY)) || errno != EDOM) _Exit(26); \
+    errno = 0; \
+    if (!isnan(tangent(INFINITY)) || errno != EDOM) _Exit(25); \
+    errno = 0; \
+    if (!isnan(arcsine(-2)) || errno != EDOM) _Exit(24); \
+    errno = 0; \
+    if (!isnan(arccosine(INFINITY)) || errno != EDOM) _Exit(23); \
+    errno = 0; \
+    zero = angle(-prefix##_TRUE_MIN, prefix##_MAX); \
+    if (zero != 0 || !signbit(zero) || errno != ERANGE) _Exit(22); \
+} while (0)
+
 void _start(void) {
+    CHECK_TRIG(float, f, FLT);
+    CHECK_TRIG(double, , DBL);
+    CHECK_TRIG(long double, l, LDBL);
     CHECK_POWER(float, f, FLT);
     CHECK_POWER(double, , DBL);
     CHECK_POWER(long double, l, LDBL);

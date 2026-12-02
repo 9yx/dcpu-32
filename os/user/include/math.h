@@ -166,6 +166,27 @@ long double hypotl(long double x, long double y);
 float cbrtf(float x);
 double cbrt(double x);
 long double cbrtl(long double x);
+float sinf(float x);
+double sin(double x);
+long double sinl(long double x);
+float cosf(float x);
+double cos(double x);
+long double cosl(long double x);
+float tanf(float x);
+double tan(double x);
+long double tanl(long double x);
+float asinf(float x);
+double asin(double x);
+long double asinl(long double x);
+float acosf(float x);
+double acos(double x);
+long double acosl(long double x);
+float atanf(float x);
+double atan(double x);
+long double atanl(long double x);
+float atan2f(float y, float x);
+double atan2(double y, double x);
+long double atan2l(long double y, long double x);
 #ifdef __cplusplus
 }
 #endif
