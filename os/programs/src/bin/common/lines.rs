@@ -19,13 +19,18 @@ impl LineReader {
     }
 
     pub fn next(&mut self, fd: i32) -> Result<Option<&[u8]>, u32> {
+        self.next_record(fd).map(|record| record.map(|(line, _)| line))
+    }
+
+    /// Return the line bytes and whether the input contained a trailing LF.
+    pub fn next_record(&mut self, fd: i32) -> Result<Option<(&[u8], bool)>, u32> {
         self.pending.clear();
         loop {
             if self.start == self.end {
                 self.end = read(fd, &mut self.block)?;
                 self.start = 0;
                 if self.end == 0 {
-                    return Ok((!self.pending.is_empty()).then_some(self.pending.as_slice()));
+                    return Ok((!self.pending.is_empty()).then_some((self.pending.as_slice(), false)));
                 }
             }
 
@@ -33,11 +38,11 @@ impl LineReader {
             if let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') {
                 self.start += newline + 1;
                 if self.pending.is_empty() {
-                    return Ok(Some(&bytes[..newline]));
+                    return Ok(Some((&bytes[..newline], true)));
                 }
                 self.pending.try_reserve(newline).map_err(|_| ENOMEM)?;
                 self.pending.extend_from_slice(&bytes[..newline]);
-                return Ok(Some(&self.pending));
+                return Ok(Some((&self.pending, true)));
             }
             self.pending.try_reserve(bytes.len()).map_err(|_| ENOMEM)?;
             self.pending.extend_from_slice(bytes);
