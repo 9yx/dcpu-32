@@ -154,6 +154,8 @@ _Static_assert(_Generic(&wctrans, wctrans_t (*)(const char *): 1, default: 0) &&
                _Generic(&towlower_l, wint_t (*)(wint_t, locale_t): 1, default: 0) &&
                _Generic(&towupper, wint_t (*)(wint_t): 1, default: 0) &&
                _Generic(&towupper_l, wint_t (*)(wint_t, locale_t): 1, default: 0), "wide case ABI");
+_Static_assert(_Generic(&wcsftime, size_t (*)(wchar_t *, size_t, const wchar_t *, const struct tm *): 1, default: 0),
+               "wide calendar format ABI");
 _Static_assert(_Generic(&open_wmemstream, FILE *(*)(wchar_t **, size_t *): 1, default: 0),
                "wide memory stream ABI");
 _Static_assert(_Generic(&fwide, int (*)(FILE *, int): 1, default: 0) &&

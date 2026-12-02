@@ -1,4 +1,4 @@
-//! Byte-oriented calendar formatting for the POSIX locale.
+//! Calendar formatting for the POSIX locale.
 
 use crate::format::{Field, Output};
 use crate::{EINVAL, ERANGE};
@@ -21,27 +21,65 @@ pub trait CalendarFields {
 
 pub fn format(
     out: &mut impl Output<Error = u32>,
-    mut pattern: &[u8],
+    pattern: &[u8],
     time: &impl CalendarFields,
 ) -> Result<(), u32> {
+    render(out, pattern, time, Output::bytes)
+}
+
+struct WideOutput<F>(F);
+
+impl<F: FnMut(&[i32]) -> Result<(), u32>> Output for WideOutput<F> {
+    type Error = u32;
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), u32> {
+        let mut wide = [0; 32];
+        for chunk in bytes.chunks(wide.len()) {
+            for (dst, &src) in wide.iter_mut().zip(chunk) {
+                *dst = i32::from(src);
+            }
+            (self.0)(&wide[..chunk.len()])?;
+        }
+        Ok(())
+    }
+}
+
+pub fn format_wide(
+    out: impl FnMut(&[i32]) -> Result<(), u32>,
+    pattern: &[i32],
+    time: &impl CalendarFields,
+) -> Result<(), u32> {
+    render(&mut WideOutput(out), pattern, time, |out, literal| (out.0)(literal))
+}
+
+fn syntax(value: impl Into<i32>) -> u8 {
+    u8::try_from(value.into()).unwrap_or(u8::MAX)
+}
+
+fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
+    out: &mut O,
+    mut pattern: &[T],
+    time: &impl CalendarFields,
+    literal: impl Fn(&mut O, &[T]) -> Result<(), u32>,
+) -> Result<(), u32> {
     use CalendarField::*;
-    while let Some(percent) = pattern.iter().position(|&byte| byte == b'%') {
-        out.bytes(&pattern[..percent])?;
+    while let Some(percent) = pattern.iter().position(|&value| syntax(value) == b'%') {
+        literal(out, &pattern[..percent])?;
         let (&first, mut tail) = pattern[percent + 1..].split_first().ok_or(EINVAL)?;
-        let mut conversion = first;
+        let mut conversion = syntax(first);
         let mut width = None;
         let mut expanded = false;
         if matches!(conversion, b'+' | b'0') {
             expanded = conversion == b'+';
-            let digits = tail.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            let digits = tail.iter().take_while(|&&value| syntax(value).is_ascii_digit()).count();
             if digits == 0 {
                 return Err(EINVAL);
             }
             width = Some(tail[..digits].iter().try_fold(0_usize, |n, &digit| {
-                n.checked_mul(10).and_then(|n| n.checked_add(usize::from(digit - b'0'))).ok_or(ERANGE)
+                n.checked_mul(10).and_then(|n| n.checked_add(usize::from(syntax(digit) - b'0'))).ok_or(ERANGE)
             })?);
             let (&specifier, rest) = tail[digits..].split_first().ok_or(EINVAL)?;
-            conversion = specifier;
+            conversion = syntax(specifier);
             tail = rest;
             if !matches!(conversion, b'C' | b'F' | b'G' | b'Y') {
                 return Err(EINVAL);
@@ -49,7 +87,7 @@ pub fn format(
         } else if matches!(conversion, b'E' | b'O') {
             // The POSIX locale uses the unmodified representations.
             let (&specifier, rest) = tail.split_first().ok_or(EINVAL)?;
-            conversion = specifier;
+            conversion = syntax(specifier);
             tail = rest;
         }
 
@@ -113,7 +151,7 @@ pub fn format(
         }
         pattern = tail;
     }
-    out.bytes(pattern)
+    literal(out, pattern)
 }
 
 fn week_offset(day: i64, weekday: i64, anchor: i64) -> Result<i64, u32> {

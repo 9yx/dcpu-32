@@ -27,6 +27,8 @@ extern "C" {
 
 FILE *open_wmemstream(wchar_t **buffer, size_t *length);
 int fwide(FILE *stream, int mode);
+struct tm;
+size_t wcsftime(wchar_t *out, size_t capacity, const wchar_t *format, const struct tm *time);
 wint_t fgetwc(FILE *stream);
 wint_t getwc(FILE *stream);
 wint_t getwchar(void);

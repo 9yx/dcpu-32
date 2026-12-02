@@ -696,6 +696,43 @@ fn check_strftime() {
     }
 }
 
+fn check_wcsftime() {
+    use dcpu32_user::{ffi::{__dcpu_errno_location, gmtime, setenv, unsetenv, wcsftime}, ENOENT, ERANGE};
+
+    const LITERAL: i32 = 0x1025;
+    let mut pattern = b"_%F %z %%\0".map(i32::from);
+    pattern[0] = LITERAL;
+    let mut expected = b"_2021-01-01 +0000 %".map(i32::from);
+    expected[0] = LITERAL;
+    let mut output = [-1; 21];
+    unsafe {
+        assert_eq!(setenv(c"TZ".as_ptr(), c"UTC0".as_ptr(), 1), 0);
+        let tm = gmtime(&1_609_459_200);
+        let errno = __dcpu_errno_location();
+        errno.write(ENOENT as i32);
+        assert_eq!(wcsftime(output.as_mut_ptr(), 20, pattern.as_ptr(), tm), expected.len());
+        assert_eq!(&output[..expected.len()], &expected);
+        assert_eq!(output[19..], [0, -1]);
+        assert_eq!(errno.read(), ENOENT as i32);
+
+        assert_eq!(wcsftime(output.as_mut_ptr(), 19, pattern.as_ptr(), tm), 0);
+        assert_eq!(errno.read(), ERANGE as i32);
+        assert_eq!(output[20], -1);
+        assert_eq!(wcsftime(core::ptr::null_mut(), 0, pattern.as_ptr(), tm), 0);
+        assert_eq!(errno.read(), ERANGE as i32);
+
+        let expanded = b"%+13F\0".map(i32::from);
+        assert_eq!(wcsftime(output.as_mut_ptr(), output.len(), expanded.as_ptr(), tm), 13);
+        assert_eq!(output[..14], b"+002021-01-01\0".map(i32::from));
+
+        errno.write(ENOENT as i32);
+        assert_eq!(wcsftime(output.as_mut_ptr(), 1, [0].as_ptr(), tm), 0);
+        assert_eq!(output[0], 0);
+        assert_eq!(errno.read(), ENOENT as i32);
+        assert_eq!(unsetenv(c"TZ".as_ptr()), 0);
+    }
+}
+
 fn check_strptime() {
     use core::{ffi::CStr, mem::MaybeUninit, ptr::addr_of_mut};
     use dcpu32_user::ffi::{self, mktime, setenv, strptime, unsetenv, Tm};
@@ -947,6 +984,7 @@ fn run() -> i32 {
     check_mktime();
     check_calendar_timestamp();
     check_strftime();
+    check_wcsftime();
     check_strptime();
     check_calendar_text();
     check_getdate();

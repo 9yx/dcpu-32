@@ -2,7 +2,7 @@
 
 use core::ffi::{c_char, c_int, c_long};
 use core::mem::MaybeUninit;
-use core::ptr;
+use core::{ptr, slice};
 
 use crate::calendar::{normalize_wall_time, CivilTime, TimeZone, TZNAME_MAX};
 use crate::calendar::format::{self, CalendarField, CalendarFields};
@@ -11,6 +11,7 @@ use crate::calendar::parse::{self, ParsedZone};
 mod getdate;
 pub use getdate::{getdate, GETDATE_ERR};
 use crate::{EOVERFLOW, ERANGE};
+use super::{multibyte::Wchar, wide_strings::wcslen};
 
 #[repr(C)]
 pub struct Tm {
@@ -229,6 +230,50 @@ pub unsafe extern "C" fn strftime(
         Ok(())
     };
     match format::format(&mut write, pattern, &CalendarInput { tm: time, zone: &zone }) {
+        Ok(()) => {
+            unsafe { output.add(used).write(0) };
+            used
+        }
+        Err(error) => {
+            super::failure(error as c_int);
+            0
+        }
+    }
+}
+
+/// # Safety
+/// Pattern must point to a readable NUL-terminated wide string and time to
+/// an aligned Tm initialized for its conversions. Output must be writable
+/// for capacity wide elements and must not overlap the input objects.
+#[no_mangle]
+pub unsafe extern "C" fn wcsftime(
+    output: *mut Wchar,
+    capacity: usize,
+    pattern: *const Wchar,
+    time: *const Tm,
+) -> usize {
+    if pattern.is_null() || time.is_null() || (capacity != 0 && output.is_null()) {
+        super::failure(super::EFAULT);
+        return 0;
+    }
+    let zone = unsafe { caller_zone() };
+    unsafe { publish_zone(&zone) };
+    if capacity == 0 {
+        super::failure(ERANGE as c_int);
+        return 0;
+    }
+
+    let pattern = unsafe { slice::from_raw_parts(pattern, wcslen(pattern)) };
+    let mut used = 0;
+    let write = |characters: &[Wchar]| {
+        if characters.len() > capacity - 1 - used {
+            return Err(ERANGE);
+        }
+        unsafe { output.add(used).copy_from_nonoverlapping(characters.as_ptr(), characters.len()) };
+        used += characters.len();
+        Ok(())
+    };
+    match format::format_wide(write, pattern, &CalendarInput { tm: time, zone: &zone }) {
         Ok(()) => {
             unsafe { output.add(used).write(0) };
             used
