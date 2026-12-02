@@ -927,12 +927,22 @@ impl Kernel {
         })
     }
 
+    fn publish_credentials(&mut self, slot: usize, user: UserIds, group: [u32; 2]) {
+        let process = self.tasks[slot].process_id;
+        for task in &mut self.tasks[..self.slot_end] {
+            if task.process_id == process && task.alive() {
+                task.user_ids = user;
+                task.group_ids = group;
+            }
+        }
+    }
+
     fn reply_with_uids(&mut self, pid: u32, [real, effective, saved, reserved]: [u32; 4]) {
         let Some(slot) = self.credential_reply_owner(pid).filter(|_| reserved == 0) else {
             self.tasks[SERVER].error(EINVAL);
             return;
         };
-        self.tasks[slot].user_ids = UserIds { real, effective, saved };
+        self.publish_credentials(slot, UserIds { real, effective, saved }, self.tasks[slot].group_ids);
         self.reply(pid, [0; 4], None);
     }
 
@@ -952,8 +962,7 @@ impl Kernel {
         }
         let ids = process_abi::CredentialIds::decode(&bytes);
         let [real, effective, saved] = ids.user;
-        self.tasks[slot].user_ids = UserIds { real, effective, saved };
-        self.tasks[slot].group_ids = ids.group;
+        self.publish_credentials(slot, UserIds { real, effective, saved }, ids.group);
         self.reply(pid, [0; 4], None);
     }
 
@@ -2999,6 +3008,43 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.regs[B], ESRCH);
         run(&mut kernel, CLIENT, PRIO_GET, PRIO_USER as u32, [3000, 0, 0, 0]);
         assert_eq!(kernel.tasks[CLIENT].frame.regs[B], ESRCH);
+    }
+
+    #[test]
+    fn credential_replies_change_permissions_for_every_task_in_the_callers_process() {
+        let mut k = boot_four_with_archive(true);
+        let (sibling, endpoint) = fork(&mut k, CLIENT);
+        let pid = k.tasks[CLIENT].pid;
+        k.tasks[sibling].process_id = pid;
+        let target = k.tasks[3].pid;
+        run(&mut k, sibling, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        k.current = SERVER;
+        let mut frame = k.tasks[SERVER].frame;
+        frame.complete(process_abi::REPLY_CREDENTIALS, endpoint, [0x6000, 0, 0, 0]);
+        k.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |op| {
+            let BufferOperation::ReadUser { output, .. } = op else { unreachable!() };
+            output.copy_from_slice(&process_abi::CredentialIds {
+                user: [1000; 3], group: [41, 42],
+            }.encode());
+            Ok(())
+        });
+        for slot in [CLIENT, sibling] {
+            assert_eq!(k.tasks[slot].group_ids, [41, 42]);
+            run(&mut k, slot, KILL, target, [0; 4]);
+            assert_eq!(k.tasks[slot].frame.payload()[0], EPERM);
+        }
+        run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, REPLY_UIDS, pid, [2000, 2001, 2002, 0]);
+        for slot in [CLIENT, sibling] {
+            let ids = k.tasks[slot].user_ids;
+            assert_eq!([ids.real, ids.effective, ids.saved], [2000, 2001, 2002]);
+            assert_eq!(k.tasks[slot].group_ids, [41, 42]);
+        }
+        let ids = k.tasks[3].user_ids;
+        assert_eq!([ids.real, ids.effective, ids.saved], [0; 3]);
+        assert_eq!(k.tasks[3].group_ids, [0; 2]);
     }
 
     #[test]
