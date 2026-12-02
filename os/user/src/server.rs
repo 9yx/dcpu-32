@@ -38,6 +38,8 @@ mod semaphore_sets;
 pub use semaphore_sets::SemaphoreSetService;
 mod shared_memory;
 pub use shared_memory::SharedMemoryService;
+mod named_queues;
+pub use named_queues::NamedQueueService;
 mod file_mapping;
 mod named_semaphores;
 mod pipe_io;
@@ -147,6 +149,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     message_queues: Option<&'a mut MessageQueueService>,
     semaphore_sets: Option<&'a mut SemaphoreSetService>,
     shared_memory: Option<&'a mut SharedMemoryService>,
+    named_queues: Option<&'a mut NamedQueueService>,
     shared_exec_prepared: Option<u32>,
     terminal_waiters: u32,
     terminal_writers: u32,
@@ -206,6 +209,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             message_queues: None,
             semaphore_sets: None,
             shared_memory: None,
+            named_queues: None,
             shared_exec_prepared: None,
             terminal_waiters: 0,
             terminal_writers: 0,
@@ -281,9 +285,23 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.shared_memory = Some(service);
     }
 
+    pub fn install_named_queues(&mut self, service: &'a mut NamedQueueService) {
+        self.named_queues = Some(service);
+    }
+
     /// Publish lifecycle changes after the kernel accepts the prepared reply.
     pub fn complete_shared_memory_reply(&mut self, caller: u32, request: Message, reply: Message) -> Result<(), u32> {
         let exec = self.shared_exec_prepared.take() == Some(caller);
+        if reply[0] == 0 {
+            if let Some(queues) = &mut self.named_queues {
+                let slot = task_slot(caller).ok_or(EINVAL)?;
+                if request[0] == FORK {
+                    queues.inherit(slot, task_slot(reply[1]).ok_or(EINVAL)?)?;
+                } else if exec {
+                    queues.close_all(slot, caller);
+                }
+            }
+        }
         let Some(service) = &mut self.shared_memory else { return Ok(()) };
         if reply[0] == 0 {
             if request[0] == FORK {
@@ -365,7 +383,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // held by pending executable reads and working directories.
         let operation = request[0] & 0xffff;
         let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT
-            | SHM_OPEN | SEM_OPEN | SYMLINKAT | SOCKET_BIND | STATVFS_FETCH | FSTATVFS)
+            | SHM_OPEN | SEM_OPEN | MQ_OPEN | SYMLINKAT | SOCKET_BIND | STATVFS_FETCH | FSTATVFS)
             || (operation == OPEN_CHUNK && self.processes[slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().fold(0, |pins, process| {
@@ -383,6 +401,19 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         if process.pid != caller {
             return Some([EINVAL, 0, 0, 0]);
+        }
+        if NamedQueueService::handles(operation) {
+            let Some(queues) = &mut self.named_queues else {
+                return Some([ENOSYS, 0, 0, 0]);
+            };
+            let response = queues.request(
+                &mut self.fs, slot, caller, &process.credentials, request,
+                self.files.tmp_pins() | process_pins, self.copy_input, self.copy_caller,
+            );
+            if response.is_none() {
+                self.pending_io |= 1 << slot;
+            }
+            return response;
         }
         if SharedMemoryService::handles(operation) {
             let Some(service) = &mut self.shared_memory else {
@@ -700,6 +731,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 if let Some(service) = &mut self.shared_memory {
                     service.address_space_released(pid, process.credentials);
                 }
+                if let Some(queues) = &mut self.named_queues {
+                    queues.close_all(slot, pid);
+                }
                 self.pending_io &= !(1 << slot);
                 self.terminal_waiters &= !(1 << slot);
                 self.terminal_writers &= !(1 << slot);
@@ -726,7 +760,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let _ = self.processes[slot].descriptors.close(wait.fd, &mut self.files);
             return true;
         }
-        self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid))
+        self.named_queues.as_mut().is_some_and(|queues| queues.cancel(slot))
+            || self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid))
             || self.message_queues.as_mut().is_some_and(|queues| queues.cancel(slot))
             || terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
             // POSIX connect keeps its attempt after the calling process receives EINTR.
@@ -855,6 +890,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
                     [result.err().unwrap_or(0), 0, 0, 0]
                 }),
+                None if self.named_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) => {
+                    self.named_queues.as_mut().unwrap().resume(slot, caller, copy_output)
+                }
                 None if self.semaphore_sets.as_ref().is_some_and(|sets| sets.has_wait(slot)) => {
                     self.semaphore_sets.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
                 }

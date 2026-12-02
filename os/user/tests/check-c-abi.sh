@@ -94,6 +94,11 @@ _Static_assert(_Generic(&swab, void (*)(const void *, void *, ssize_t): 1, defau
 #include <sys/msg.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
+#include <mqueue.h>
+_Static_assert(sizeof(struct mq_attr) == 16 &&
+               _Generic(&mq_open, mqd_t (*)(const char *, int, ...): 1, default: 0) &&
+               _Generic(&mq_receive, ssize_t (*)(mqd_t, char *, size_t, unsigned *): 1, default: 0),
+               "POSIX named queue ABI");
 _Static_assert(_Generic(&ftok, key_t (*)(const char *, int): 1, default: 0) &&
                sizeof(key_t) == 4 && IPC_PRIVATE == 0, "XSI IPC key ABI");
 _Static_assert(sizeof(struct msqid_ds) == 64 &&

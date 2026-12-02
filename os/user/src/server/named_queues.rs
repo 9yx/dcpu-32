@@ -1,0 +1,246 @@
+//! POSIX queue names use the temporary filesystem port.
+use crate::{
+    archive::BlockDevice, credentials::Credentials, filesystem::{FileSystem, Node, OpenTarget},
+    named_message_queue::{Access, Attributes, DescriptionId, Limits, NamedMessageQueues, QueueId, Transfer},
+    pathname::named_object_name, protocol::*, tmpfs::{TmpNode, FILES, NAME_BYTES},
+    EAGAIN, EBADF, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT,
+    O_ACCMODE, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
+};
+use dcpu32_os_abi::{IO_BUFFER_MAX, MAX_TASKS};
+
+const DESCRIPTORS: usize = 8;
+type Read = fn(u32, &mut [u8]) -> Result<(), u32>;
+type Write = fn(u32, &[u8]) -> Result<(), u32>;
+
+#[derive(Clone, Copy)]
+enum Pending {
+    Send(DescriptionId, u32, usize),
+    Receive(DescriptionId, usize),
+}
+
+pub struct NamedQueueService {
+    queues: NamedMessageQueues,
+    names: [Option<QueueId>; FILES],
+    descriptors: [[Option<DescriptionId>; DESCRIPTORS]; MAX_TASKS],
+    pending: [Option<Pending>; MAX_TASKS],
+    bytes: [[u8; IO_BUFFER_MAX]; MAX_TASKS],
+}
+
+impl NamedQueueService {
+    pub const fn new() -> Self {
+        Self {
+            queues: NamedMessageQueues::new(), names: [None; FILES],
+            descriptors: [[None; DESCRIPTORS]; MAX_TASKS], pending: [None; MAX_TASKS],
+            bytes: [[0; IO_BUFFER_MAX]; MAX_TASKS],
+        }
+    }
+
+    pub(super) fn handles(op: u32) -> bool {
+        (MQ_OPEN..=MQ_RECEIVE).contains(&op)
+    }
+
+    pub(super) fn has_wait(&self, slot: usize) -> bool {
+        self.pending[slot].is_some()
+    }
+
+    pub(super) fn cancel(&mut self, slot: usize) -> bool {
+        self.pending[slot].take().is_some()
+    }
+
+    pub(super) fn close_all(&mut self, slot: usize, pid: u32) {
+        self.cancel(slot);
+        for id in self.descriptors[slot].iter_mut().filter_map(Option::take) {
+            self.queues.close(id, pid).expect("live queue description");
+        }
+    }
+
+    pub(super) fn inherit(&mut self, parent: usize, child: usize) -> Result<(), u32> {
+        let descriptions = self.descriptors[parent];
+        for id in descriptions.into_iter().flatten() {
+            self.queues.inherit(id)?;
+        }
+        self.descriptors[child] = descriptions;
+        Ok(())
+    }
+
+    pub(super) fn request<D: BlockDevice>(
+        &mut self, fs: &mut FileSystem<'_, D>, slot: usize, pid: u32, credentials: &Credentials,
+        [header, argument, value, capacity]: Message, live: u32, read: Read, write: Write,
+    ) -> Option<Message> {
+        if matches!(header, MQ_SEND | MQ_RECEIVE) {
+            return match self.read_transfer(slot, pid, header, argument as usize, capacity as usize, read) {
+                Ok(operation) => self.transfer(slot, pid, operation, false, write),
+                Err(error) => Some(reply(Err(error))),
+            };
+        }
+        let result = match header {
+            MQ_OPEN | MQ_UNLINK if value == 0 => {
+                let mut bytes = [0; MQ_OPEN_HEADER + NAME_BYTES + 1];
+                let Some(input) = bytes.get_mut(..capacity as usize).filter(|input| !input.is_empty()) else {
+                    return Some(reply(Err(ENAMETOOLONG)));
+                };
+                read(pid, input).and_then(|()| {
+                    if header == MQ_OPEN {
+                        self.open(fs, slot, credentials, argument, input, live)
+                    } else {
+                        self.unlink(fs, credentials, input).map(|()| 0)
+                    }
+                })
+            }
+            MQ_CLOSE if value == 0 && capacity == 0 => self.close(slot, pid, argument).map(|()| 0),
+            MQ_GETATTR | MQ_SETATTR if value == 0 => self.attributes(slot, pid, header, argument, capacity, read, write),
+            _ => Err(EINVAL),
+        };
+        Some(reply(result))
+    }
+
+    fn open<D: BlockDevice>(
+        &mut self, fs: &mut FileSystem<'_, D>, slot: usize, credentials: &Credentials,
+        flags: u32, input: &[u8], live: u32,
+    ) -> Result<u32, u32> {
+        if input.len() <= MQ_OPEN_HEADER || flags & !(3 | O_CREAT | O_EXCL | O_NONBLOCK) != 0 {
+            return Err(EINVAL);
+        }
+        let access = match flags & O_ACCMODE {
+            O_RDONLY => Access::Read, O_WRONLY => Access::Write, O_RDWR => Access::ReadWrite,
+            _ => return Err(EINVAL),
+        };
+        let fd = self.descriptors[slot].iter().position(Option::is_none).ok_or(EMFILE)?;
+        let nonblocking = flags & O_NONBLOCK != 0;
+        let name = named_object_name(&input[MQ_OPEN_HEADER..])?;
+        let found = fs.named_object_entry(TmpNode::MQUEUE_ROOT, name)?;
+        let description = if found.parts().0.is_some() {
+            let node = fs.open(found, credentials, flags, 0, || live, || Err(EINVAL))?;
+            self.queues.open(self.queue_id(node)?, access, nonblocking)?
+        } else {
+            if flags & O_CREAT == 0 {
+                return Err(ENOENT);
+            }
+            let limits = Limits { messages: word(input, 4) as usize, message_bytes: word(input, 8) as usize };
+            let names = &mut self.names;
+            self.queues.create(limits, access, nonblocking, |id| {
+                let node = fs.open(found, credentials, flags | O_EXCL, word(input, 0), || live, || Err(EINVAL))?;
+                let OpenTarget::File(Node::Tmp(node)) = node else { unreachable!("mqueue file") };
+                names[node.0] = Some(id);
+                Ok(())
+            })?
+        };
+        self.descriptors[slot][fd] = Some(description);
+        Ok(fd as u32)
+    }
+
+    fn queue_id(&self, node: OpenTarget) -> Result<QueueId, u32> {
+        let OpenTarget::File(Node::Tmp(node)) = node else { return Err(EIO) };
+        self.names.get(node.0).copied().flatten().ok_or(EIO)
+    }
+
+    fn unlink<D: BlockDevice>(
+        &mut self, fs: &mut FileSystem<'_, D>, credentials: &Credentials, input: &[u8],
+    ) -> Result<(), u32> {
+        let name = named_object_name(input)?;
+        let found = fs.named_object_entry(TmpNode::MQUEUE_ROOT, name)?;
+        let Node::Tmp(node) = found.existing()? else { return Err(EIO) };
+        let id = self.queue_id(OpenTarget::File(Node::Tmp(node)))?;
+        fs.remove(found, credentials, false)?;
+        self.names[node.0] = None;
+        self.queues.unlink(id)
+    }
+
+    fn descriptor(&self, slot: usize, fd: u32) -> Result<DescriptionId, u32> {
+        self.descriptors[slot].get(fd as usize).copied().flatten().ok_or(EBADF)
+    }
+
+    fn close(&mut self, slot: usize, pid: u32, fd: u32) -> Result<(), u32> {
+        let id = self.descriptor(slot, fd)?;
+        self.queues.close(id, pid)?;
+        self.descriptors[slot][fd as usize] = None;
+        Ok(())
+    }
+
+    fn attributes(&mut self, slot: usize, pid: u32, op: u32, fd: u32, capacity: u32, read: Read, write: Write) -> Result<u32, u32> {
+        if capacity as usize != MQ_ATTR_BYTES {
+            return Err(EINVAL);
+        }
+        if op == MQ_SETATTR {
+            if fd as usize != MQ_ATTR_BYTES {
+                return Err(EINVAL);
+            }
+            let mut input = [0; MQ_ATTR_BYTES];
+            read(pid, &mut input)?;
+            let id = self.descriptor(slot, word(&input, 0))?;
+            write(pid, &encode_attributes(self.queues.attributes(id)?))?;
+            self.queues.set_nonblocking(id, word(&input, 4) & O_NONBLOCK != 0)?;
+        } else {
+            let id = self.descriptor(slot, fd)?;
+            write(pid, &encode_attributes(self.queues.attributes(id)?))?;
+        }
+        Ok(capacity)
+    }
+
+    fn read_transfer(&mut self, slot: usize, pid: u32, op: u32, length: usize, capacity: usize, read: Read) -> Result<Pending, u32> {
+        if length < 8 || length > capacity || capacity > IO_BUFFER_MAX {
+            return Err(EINVAL);
+        }
+        if op == MQ_RECEIVE && length != 8 {
+            return Err(EINVAL);
+        }
+        let input = &mut self.bytes[slot][..length];
+        read(pid, input)?;
+        let fd = word(input, 0);
+        let value = word(input, 4);
+        let id = self.descriptor(slot, fd)?;
+        if op == MQ_SEND {
+            Ok(Pending::Send(id, value, length))
+        } else if (value as usize) <= capacity - 4 {
+            Ok(Pending::Receive(id, value as usize))
+        } else {
+            Err(EINVAL)
+        }
+    }
+
+    pub(super) fn resume(&mut self, slot: usize, pid: u32, write: Write) -> Option<Message> {
+        self.transfer(slot, pid, self.pending[slot]?, true, write)
+    }
+
+    fn transfer(&mut self, slot: usize, pid: u32, operation: Pending, waiting: bool, write: Write) -> Option<Message> {
+        let deliver = |bytes: &[u8]| write(pid, bytes);
+        let buffer = &mut self.bytes[slot];
+        let result = match operation {
+            Pending::Send(id, priority, length) => self.queues.send(
+                id, &buffer[8..length], priority, false, || deliver(&[0]),
+            ).map(|result| match result { Transfer::Complete(_) => Transfer::Complete(0), Transfer::Blocked => Transfer::Blocked }),
+            Pending::Receive(id, capacity) => self.queues.receive(id, capacity, |priority, bytes| {
+                buffer[..4].copy_from_slice(&priority.to_le_bytes());
+                buffer[4..4 + bytes.len()].copy_from_slice(bytes);
+                deliver(&buffer[..4 + bytes.len()])
+            }).map(|result| match result { Transfer::Complete(length) => Transfer::Complete(length as u32), Transfer::Blocked => Transfer::Blocked }),
+        };
+        // A flag change on a shared description affects new calls. A blocked
+        // call also stays pending if the kernel owns its cancellation reply.
+        if result == Ok(Transfer::Blocked) || (waiting && result == Err(EAGAIN)) {
+            self.pending[slot] = Some(operation);
+            None
+        } else {
+            self.pending[slot] = None;
+            Some(reply(result.map(|result| match result { Transfer::Complete(value) => value, Transfer::Blocked => unreachable!() })))
+        }
+    }
+}
+
+fn encode_attributes(attr: Attributes) -> [u8; MQ_ATTR_BYTES] {
+    let values = [if attr.nonblocking { O_NONBLOCK } else { 0 }, attr.limits.messages as u32,
+        attr.limits.message_bytes as u32, attr.queued as u32];
+    let mut bytes = [0; MQ_ATTR_BYTES];
+    for (field, value) in bytes.chunks_exact_mut(4).zip(values) {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn word(input: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(input[offset..offset + 4].try_into().unwrap())
+}
+
+fn reply(result: Result<u32, u32>) -> Message {
+    match result { Ok(value) => [0, value, 0, 0], Err(error) => [error, 0, 0, 0] }
+}

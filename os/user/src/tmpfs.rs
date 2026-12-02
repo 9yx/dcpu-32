@@ -29,6 +29,7 @@ impl TmpNode {
     pub(crate) const ROOT: Self = Self(NODES);
     pub(crate) const SHM_ROOT: Self = Self(NODES + 1);
     pub(crate) const SEM_ROOT: Self = Self(NODES + 2);
+    pub(crate) const MQUEUE_ROOT: Self = Self(NODES + 3);
 
     pub(crate) fn for_export(export: &[u8]) -> Option<Self> {
         EXPORTS.iter().position(|&name| name == export).map(|index| Self(NODES + index))

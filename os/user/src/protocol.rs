@@ -265,6 +265,15 @@ pub(crate) const SYSV_SHM_REMOVE: u32 = 161;
 pub(crate) const SYSV_SHM_RDONLY: u32 = 0o10000;
 pub(crate) const SYSV_SHM_RND: u32 = 0o20000;
 pub(crate) const SYSV_SHM_STATUS_BYTES: usize = 64;
+pub(crate) const MQ_OPEN: u32 = 162;
+pub(crate) const MQ_CLOSE: u32 = 163;
+pub(crate) const MQ_UNLINK: u32 = 164;
+pub(crate) const MQ_GETATTR: u32 = 165;
+pub(crate) const MQ_SETATTR: u32 = 166;
+pub(crate) const MQ_SEND: u32 = 167;
+pub(crate) const MQ_RECEIVE: u32 = 168;
+pub(crate) const MQ_ATTR_BYTES: usize = 16;
+pub(crate) const MQ_OPEN_HEADER: usize = 12;
 // Mode, initial value, number of already mapped inodes, inode list, then name.
 pub(crate) const SEM_OPEN_HEADER: usize = 12;
 pub(crate) const SEM_OPEN_BYTES: usize =

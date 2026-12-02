@@ -17,6 +17,8 @@ use dcpu32_user::{
 mod message_queues;
 #[path = "probes/semaphore_sets.rs"]
 mod semaphore_sets;
+#[path = "probes/named_queues.rs"]
+mod named_queues;
 
 dcpu32_user::entry!(run);
 
@@ -494,6 +496,7 @@ fn run() -> i32 {
     check_process_limit();
     message_queues::check();
     semaphore_sets::check();
+    named_queues::check();
     let result = b"fork and waitpid ok\n";
     i32::from(write(2, result) != Ok(result.len()))
 }

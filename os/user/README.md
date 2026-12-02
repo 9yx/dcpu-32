@@ -195,7 +195,7 @@ C-функции `getpwent` и `getgrent` последовательно чит�
 
 Домен поддерживает восемь очередей, до 16 сообщений в очереди и 32 сообщения суммарно. При создании место резервируется под заданную ёмкость. Приоритеты от 0 до 31. По умолчанию очередь вмещает четыре сообщения до 1024 байт каждое. Уведомление одноразовое и сохраняется, если новое сообщение получает уже ожидающий читатель.
 
-Запустите `cargo test --manifest-path os/Cargo.toml -p dcpu32-user --lib named_message_queue::` из корня проекта. [Экспорт 9P `mqueue`](../9p.md#изменяемый-экспорт-в-ram) уже поддерживает отдельный каталог имён. Связь между ним и доменом очередей, ожидание IPC и гостевые функции `mq_*` пока в работе. [POSIX mq_receive](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mq_receive.html) · [POSIX mq_notify](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mq_notify.html)
+[Rust API](src/mqueue.rs) и [`<mqueue.h>`](include/mqueue.h) предоставляют `mq_open`, `mq_close`, `mq_unlink`, `mq_getattr`, `mq_setattr`, `mq_send` и `mq_receive`. Создайте очередь с именем `/jobs` и флагами `O_CREAT | O_RDWR`. Запись имени проходит через [экспорт 9P `mqueue`](../9p.md#изменяемый-экспорт-в-ram), а заблокированные отправители и читатели ждут через микроядро. [Гостевая проверка](src/bin/probes/named_queues.rs) запускается в прямом и 9P-профилях. Вызовы с абсолютным сроком и отправка уведомлений пока в работе. [POSIX mq_receive](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mq_receive.html) · [POSIX mq_notify](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mq_notify.html)
 
 ## Очереди сообщений System V
 

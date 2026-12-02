@@ -18,6 +18,7 @@ mod iconv;
 mod integer;
 mod langinfo;
 mod message_queue;
+mod named_message_queue;
 mod libgen;
 pub use libgen::{basename, dirname};
 mod locale;
@@ -67,6 +68,7 @@ pub use integer::{
 pub use langinfo::*;
 pub use locale::*;
 pub use message_queue::{msgctl, msgget, msgrcv, msgsnd};
+pub use named_message_queue::{mq_close, mq_getattr, mq_open, mq_receive, mq_send, mq_setattr, mq_unlink};
 pub use multibyte::*;
 pub use options::{getopt, getsubopt, optarg, opterr, optind, optopt};
 pub use passwd::{endpwent, getpwent, getpwnam, getpwnam_r, getpwuid, getpwuid_r, setpwent, Passwd};

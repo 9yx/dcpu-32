@@ -1,0 +1,30 @@
+#ifndef _DCPU32_MQUEUE_H
+#define _DCPU32_MQUEUE_H
+
+#include <fcntl.h>
+#include <sys/types.h>
+
+typedef int mqd_t;
+
+struct mq_attr {
+    long mq_flags;
+    long mq_maxmsg;
+    long mq_msgsize;
+    long mq_curmsgs;
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+mqd_t mq_open(const char *name, int oflag, ...);
+int mq_close(mqd_t mqdes);
+int mq_unlink(const char *name);
+int mq_getattr(mqd_t mqdes, struct mq_attr *mqstat);
+int mq_setattr(mqd_t mqdes, const struct mq_attr *mqstat, struct mq_attr *omqstat);
+int mq_send(mqd_t mqdes, const char *msg_ptr, size_t msg_len, unsigned msg_prio);
+ssize_t mq_receive(mqd_t mqdes, char *msg_ptr, size_t msg_len, unsigned *msg_prio);
+#ifdef __cplusplus
+}
+#endif
+
+#endif
