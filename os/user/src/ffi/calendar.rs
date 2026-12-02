@@ -241,6 +241,24 @@ pub unsafe extern "C" fn strftime(
 }
 
 /// # Safety
+/// Pointers have the same requirements as strftime. Locale must be a live
+/// explicit locale object returned by newlocale or duplocale.
+#[no_mangle]
+pub unsafe extern "C" fn strftime_l(
+    output: *mut c_char,
+    capacity: usize,
+    pattern: *const c_char,
+    time: *const Tm,
+    locale: *mut super::locale::Locale,
+) -> usize {
+    if locale.is_null() || locale == super::locale::LC_GLOBAL_LOCALE {
+        super::failure(crate::EINVAL as c_int);
+        return 0;
+    }
+    unsafe { strftime(output, capacity, pattern, time) }
+}
+
+/// # Safety
 /// Input and pattern must point to readable C strings. Output must be
 /// writable and aligned for a Tm, and must not overlap either string.
 #[no_mangle]

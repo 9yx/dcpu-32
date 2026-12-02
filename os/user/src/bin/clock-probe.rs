@@ -837,6 +837,63 @@ fn check_getdate() {
     clock_settime(CLOCK_REALTIME, original).unwrap();
 }
 
+fn check_locale() {
+    use core::{ffi::{c_char, CStr}, ptr};
+    use dcpu32_user::ffi::{
+        self, duplocale, freelocale, getlocalename_l, gmtime, localeconv, newlocale, setenv, setlocale,
+        strftime_l, unsetenv, uselocale, Lconv, LC_ALL, LC_ALL_MASK, LC_GLOBAL_LOCALE, LC_NUMERIC,
+        LC_TIME, LC_TIME_MASK,
+    };
+    use dcpu32_user::ENOENT;
+
+    unsafe {
+        assert_eq!(CStr::from_ptr(setlocale(LC_ALL, ptr::null())).to_bytes(), b"C");
+        assert_eq!(CStr::from_ptr(setlocale(LC_TIME, c"POSIX".as_ptr())).to_bytes(), b"C");
+        assert!(setlocale(-1, ptr::null()).is_null());
+
+        assert_eq!(setenv(c"LANG".as_ptr(), c"unsupported".as_ptr(), 1), 0);
+        assert!(setlocale(LC_NUMERIC, c"".as_ptr()).is_null());
+        assert_eq!(setenv(c"LC_TIME".as_ptr(), c"POSIX".as_ptr(), 1), 0);
+        assert!(!setlocale(LC_TIME, c"".as_ptr()).is_null());
+        assert!(setlocale(LC_ALL, c"".as_ptr()).is_null());
+        assert_eq!(CStr::from_ptr(setlocale(LC_ALL, ptr::null())).to_bytes(), b"C");
+        assert_eq!(setenv(c"LC_ALL".as_ptr(), c"C".as_ptr(), 1), 0);
+        assert!(!setlocale(LC_ALL, c"".as_ptr()).is_null());
+
+        let first = newlocale(LC_ALL_MASK, c"".as_ptr(), ptr::null_mut());
+        assert!(!first.is_null());
+        let copy = duplocale(LC_GLOBAL_LOCALE);
+        assert!(!copy.is_null());
+        assert_ne!(first, copy);
+        assert_eq!(newlocale(LC_TIME_MASK, c"C".as_ptr(), copy), copy);
+        assert!(newlocale(LC_TIME_MASK, c"unsupported".as_ptr(), copy).is_null());
+        assert_eq!(ffi::__dcpu_errno_location().read(), ENOENT as i32);
+        assert_eq!(CStr::from_ptr(getlocalename_l(LC_ALL, copy)).to_bytes(), b"C");
+        assert_eq!(CStr::from_ptr(getlocalename_l(LC_TIME, LC_GLOBAL_LOCALE)).to_bytes(), b"C");
+
+        assert_eq!(uselocale(first), LC_GLOBAL_LOCALE);
+        assert_eq!(uselocale(ptr::null_mut()), first);
+        assert_eq!(uselocale(copy), first);
+        freelocale(first);
+        let conv = &*localeconv();
+        assert_eq!(core::mem::size_of::<Lconv>(), 56);
+        assert_eq!(CStr::from_ptr(conv.decimal_point).to_bytes(), b".");
+        assert_eq!(CStr::from_ptr(conv.thousands_sep).to_bytes(), b"");
+        assert_eq!(conv.frac_digits, c_char::MAX);
+        assert_eq!(conv.int_n_sign_posn, c_char::MAX);
+        let tm = gmtime(&0);
+        let mut output = [0; 11];
+        assert_eq!(strftime_l(output.as_mut_ptr(), output.len(), c"%F".as_ptr(), tm, copy), 10);
+        assert_eq!(CStr::from_ptr(output.as_ptr()).to_bytes(), b"1970-01-01");
+        assert_eq!(uselocale(LC_GLOBAL_LOCALE), copy);
+        freelocale(copy);
+        assert_eq!(uselocale(ptr::null_mut()), LC_GLOBAL_LOCALE);
+        for name in [c"LC_ALL", c"LC_TIME", c"LANG"] {
+            assert_eq!(unsetenv(name.as_ptr()), 0);
+        }
+    }
+}
+
 fn run() -> i32 {
     check_utc_calendar();
     check_local_calendar();
@@ -846,6 +903,7 @@ fn run() -> i32 {
     check_strptime();
     check_calendar_text();
     check_getdate();
+    check_locale();
     check_process_times();
     check_cpu_clocks();
     check_cpu_timers();

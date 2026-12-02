@@ -2,6 +2,7 @@
 #define _DCPU32_TIME_H
 
 #include <sys/types.h>
+#include <locale.h>
 
 struct tm {
     int tm_sec;
@@ -50,6 +51,7 @@ struct tm *localtime(const time_t *timer);
 struct tm *localtime_r(const time_t *timer, struct tm *result);
 time_t mktime(struct tm *timeptr);
 size_t strftime(char *s, size_t maxsize, const char *format, const struct tm *timeptr);
+size_t strftime_l(char *s, size_t maxsize, const char *format, const struct tm *timeptr, locale_t locale);
 char *strptime(const char *buf, const char *format, struct tm *tm);
 struct tm *getdate(const char *string);
 extern int getdate_err;

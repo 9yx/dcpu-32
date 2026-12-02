@@ -11,6 +11,7 @@ mod exec;
 mod glob;
 mod group;
 mod integer;
+mod locale;
 mod options;
 mod pattern;
 mod passwd;
@@ -27,7 +28,8 @@ mod walk;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
 pub use array::{bsearch, qsort, qsort_r};
 pub use calendar::{
-    asctime, ctime, getdate, gmtime, gmtime_r, localtime, localtime_r, mktime, strftime, strptime, tzset, Tm, GETDATE_ERR, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
+    asctime, ctime, getdate, gmtime, gmtime_r, localtime, localtime_r, mktime, strftime,
+    strftime_l, strptime, tzset, Tm, GETDATE_ERR, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
 };
 pub use command::system;
 pub use directory::*;
@@ -37,6 +39,7 @@ pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
 pub use glob::{glob, globfree, GlobResult};
 pub use group::{getgrgid, getgrgid_r, getgrnam, getgrnam_r, Group};
 pub use integer::{atoi, atol, atoll, strtol, strtoll, strtoul, strtoull};
+pub use locale::*;
 pub use options::{getopt, optarg, opterr, optind, optopt};
 pub use passwd::{getpwnam, getpwnam_r, getpwuid, getpwuid_r, Passwd};
 pub use pattern::fnmatch;

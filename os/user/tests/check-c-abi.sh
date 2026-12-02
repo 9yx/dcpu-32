@@ -38,6 +38,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <spawn.h>
 #include <dirent.h>
 #include <limits.h>
+#include <locale.h>
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -79,6 +80,17 @@ _Static_assert(_Generic(&asctime, char *(*)(const struct tm *): 1, default: 0) &
                _Generic(&ctime, char *(*)(const time_t *): 1, default: 0) &&
                _Generic(&timespec_get, int (*)(struct timespec *, int): 1, default: 0) &&
                TIME_UTC > 0, "C calendar compatibility ABI");
+_Static_assert(sizeof(locale_t) == 4 && sizeof(struct lconv) == 56 &&
+               __builtin_offsetof(struct lconv, int_frac_digits) == 40, "locale ABI");
+_Static_assert(_Generic(&setlocale, char *(*)(int, const char *): 1, default: 0) &&
+               _Generic(&localeconv, struct lconv *(*)(void): 1, default: 0) &&
+               _Generic(&newlocale, locale_t (*)(int, const char *, locale_t): 1, default: 0) &&
+               _Generic(&duplocale, locale_t (*)(locale_t): 1, default: 0) &&
+               _Generic(&freelocale, void (*)(locale_t): 1, default: 0) &&
+               _Generic(&uselocale, locale_t (*)(locale_t): 1, default: 0) &&
+               _Generic(&getlocalename_l, const char *(*)(int, locale_t): 1, default: 0) &&
+               _Generic(&strftime_l, size_t (*)(char *, size_t, const char *, const struct tm *, locale_t): 1, default: 0),
+               "locale APIs");
 _Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
                "passwd record ABI");
 _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,
