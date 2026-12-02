@@ -159,8 +159,18 @@ fn raw_word_validation() {
 }
 
 fn check_worker_names(dir: i32) {
-    use dcpu32_user::{fstat, linkat, mkdirat, openat, readlinkat, renameat, symlinkat, unlinkat, AT_REMOVEDIR};
+    use dcpu32_user::{
+        config::{fpathconf, pathconf, PC_NAME_MAX},
+        fstat, fstatvfs, linkat, mkdirat, openat, readlinkat, renameat, statvfs, symlinkat, unlinkat,
+        AT_REMOVEDIR,
+    };
 
+    let initial = fstatvfs(dir).unwrap();
+    assert_eq!(statvfs(b"/tmp"), Ok(initial));
+    let name_max = Some(initial.f_namemax as i32);
+    assert_eq!(pathconf(b"/tmp", PC_NAME_MAX), Ok(name_max));
+    assert_eq!(fpathconf(dir, PC_NAME_MAX), Ok(name_max));
+    assert_eq!(fpathconf(-1, PC_NAME_MAX), Err(dcpu32_user::EBADF));
     mkdirat(dir, b"worker-names", 0o755).unwrap();
     let subdir = openat(dir, b"worker-names", dcpu32_user::O_DIRECTORY, 0).unwrap();
     renameat(dir, b"worker-io", subdir, b"shared").unwrap();
@@ -179,12 +189,14 @@ fn check_worker_names(dir: i32) {
     unlinkat(subdir, b"new", 0).unwrap();
     dcpu32_user::remove(b"/tmp/worker-names/alias").unwrap();
     assert_eq!(fstat(fd).unwrap().st_nlink, 0);
+    assert_eq!(fstatvfs(fd).unwrap().f_bfree + 1, initial.f_bfree);
     let mut byte = [0];
     assert_eq!(dcpu32_user::pread(fd, &mut byte, 0), Ok(1));
     assert_eq!(&byte, b"x");
     close(fd).unwrap();
     close(subdir).unwrap();
     unlinkat(dir, b"worker-names", AT_REMOVEDIR).unwrap();
+    assert_eq!(fstatvfs(dir), Ok(initial));
 }
 
 unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
@@ -315,7 +327,10 @@ fn check_worker() {
     assert_eq!(dcpu32_user::fstat(fd).unwrap().st_mode & 0o777, 0o604);
     unsafe extern "C" fn nonowner(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
         let fd = unsafe { *argument.cast::<i32>() };
-        assert_eq!(dcpu32_user::mkdir(b"/tmp/worker-protected/child", 0o700), Err(dcpu32_user::EACCES));
+        let hidden = b"/tmp/worker-protected/child";
+        assert_eq!(dcpu32_user::mkdir(hidden, 0o700), Err(dcpu32_user::EACCES));
+        assert_eq!(dcpu32_user::statvfs(hidden), Err(dcpu32_user::EACCES));
+        assert_eq!(dcpu32_user::config::pathconf(hidden, dcpu32_user::config::PC_NAME_MAX), Err(dcpu32_user::EACCES));
         let before = dcpu32_user::fstat(fd).unwrap();
         let times = Some([Timespec::new(1, 0); 2]);
         assert_eq!(dcpu32_user::futimens(fd, times), Err(dcpu32_user::EPERM));
