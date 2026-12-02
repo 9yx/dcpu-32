@@ -6,6 +6,11 @@ pub const WAIT_WORD: u32 = 81;
 /// A is the word address and B the maximum number of tasks to wake.
 /// B returns the number of tasks made ready.
 pub const WAKE_WORD: u32 = 82;
+/// B returns the generation-sensitive identity of the calling task.
+pub const CURRENT_TASK_ID: u32 = 91;
+/// A is the word address, B the expected value. Clear the matching word and
+/// wake all its waiters in one trap. A mismatch returns EAGAIN without waking.
+pub const RELEASE_WORD: u32 = 92;
 
 pub const NO_DEADLINE: u32 = 0;
 pub const MONOTONIC: u32 = 1;

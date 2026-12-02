@@ -1362,7 +1362,14 @@ impl Kernel {
                 self.wait_word(caller, frame.regs[A], frame.payload(), &mut transfer);
             }
             (dcpu32_os_abi::sync::WAKE_WORD, caller) if !self.is_service(caller) => {
-                self.wake_word(caller, frame.regs[A], frame.regs[B], &mut transfer);
+                self.wake_word(caller, frame.regs[A], frame.regs[B], None, &mut transfer);
+            }
+            (dcpu32_os_abi::sync::RELEASE_WORD, caller) if !self.is_service(caller) => {
+                self.wake_word(caller, frame.regs[A], u32::MAX, Some(frame.regs[B]), &mut transfer);
+            }
+            (dcpu32_os_abi::sync::CURRENT_TASK_ID, caller) if !self.is_service(caller) => {
+                let task = &mut self.tasks[caller];
+                task.frame.complete(0, 0, [task.pid, 0, 0, 0]);
             }
             (ALARM, caller) if !self.is_service(caller) => self.set_alarm(caller, frame.regs[A]),
             (op @ (dcpu32_os_abi::TIMER_CREATE..=dcpu32_os_abi::TIMER_GETOVERRUN), caller)

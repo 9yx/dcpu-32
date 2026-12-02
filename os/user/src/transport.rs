@@ -15,6 +15,15 @@ pub(crate) fn invoke(op: u32, endpoint: u32, words: Message) -> dcpu32_guest::Re
     unsafe { dcpu32_guest::syscall(op, endpoint, words) }
 }
 
+pub(crate) fn word_call(word: &core::sync::atomic::AtomicU32, operation: u32, words: Message) -> Result<(), u32> {
+    let reply = invoke(operation, word.as_ptr() as u32, words);
+    match (reply.status, reply.words[0]) {
+        (0, _) => Ok(()),
+        (_, 0) => Err(EIO),
+        (_, errno) => Err(errno),
+    }
+}
+
 pub(crate) fn call_words(words: Message) -> Result<Message, u32> {
     call_result(invoke(1, SERVER_PID, words))
 }

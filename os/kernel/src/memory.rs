@@ -165,6 +165,11 @@ impl ForkMemory {
                 *physical = ram.resolve_word(root, address, expected, &self.frames)?;
                 Ok(())
             }
+            BufferOperation::ReleaseWord { root, address, expected, physical } => {
+                // This entire compare, store and scheduler wake runs in the same trap.
+                *physical = ram.resolve_word(root, address, Some(expected), &self.frames)?;
+                self.write_user(root, address, &0u32.to_le_bytes())
+            }
             BufferOperation::WriteUser { root, address, bytes } => self.write_user(root, address, bytes),
             BufferOperation::CountUserPages { root, output } => {
                 *output = ram.user_pages(root)?;

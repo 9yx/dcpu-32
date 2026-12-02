@@ -41,13 +41,16 @@ impl Kernel {
     }
 
     pub(super) fn wake_word(
-        &mut self, slot: usize, address: u32, limit: u32,
+        &mut self, slot: usize, address: u32, limit: u32, release: Option<u32>,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let mut physical = 0;
-        if let Err(errno) = transfer(BufferOperation::ResolveWord {
-            root: self.tasks[slot].frame.root, address, expected: None, physical: &mut physical,
-        }) {
+        let root = self.tasks[slot].frame.root;
+        let operation = match release {
+            Some(expected) => BufferOperation::ReleaseWord { root, address, expected, physical: &mut physical },
+            None => BufferOperation::ResolveWord { root, address, expected: None, physical: &mut physical },
+        };
+        if let Err(errno) = transfer(operation) {
             return self.tasks[slot].error(errno);
         }
         let mut count = 0;

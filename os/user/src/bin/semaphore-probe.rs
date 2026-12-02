@@ -2,7 +2,7 @@
 #![no_main]
 
 use core::{mem::MaybeUninit, ptr};
-use dcpu32_os_abi::sync::{NO_DEADLINE, WAIT_WORD, WAKE_WORD};
+use dcpu32_os_abi::sync::{NO_DEADLINE, RELEASE_WORD, WAIT_WORD, WAKE_WORD};
 use dcpu32_user::{
     close, exit, ffi, fork, ftruncate, shm_open, shm_unlink, waitpid, write,
     process::{snapshot_long, ProcessStatus, WaitChannel, MAX_TASKS},
@@ -17,6 +17,8 @@ dcpu32_user::entry!(run);
 
 #[path = "probes/named_semaphores.rs"]
 mod named_semaphores;
+#[path = "probes/pthread_mutex.rs"]
+mod pthread_mutex;
 
 const PAGE: usize = PAGE_SIZE as usize;
 const RW: u32 = PROT_READ | PROT_WRITE;
@@ -139,10 +141,15 @@ fn raw_word_validation() {
     let misaligned = unsafe { dcpu32_guest::syscall(WAKE_WORD, address + 1, [1, 0, 0, 0]) };
     assert_ne!(misaligned.status, 0);
     assert_eq!(misaligned.words[0], EINVAL);
+    unsafe { page.cast::<u32>().write_volatile(19) };
     unsafe { mprotect(page, PAGE, PROT_READ) }.unwrap();
     let readonly = unsafe { dcpu32_guest::syscall(WAKE_WORD, address, [1, 0, 0, 0]) };
     assert_ne!(readonly.status, 0);
     assert_eq!(readonly.words[0], EFAULT);
+    let release = unsafe { dcpu32_guest::syscall(RELEASE_WORD, address, [19, 0, 0, 0]) };
+    assert_ne!(release.status, 0);
+    assert_eq!(release.words[0], EFAULT);
+    assert_eq!(unsafe { page.cast::<u32>().read_volatile() }, 19);
     unsafe { munmap(page, PAGE) }.unwrap();
     let absent = unsafe { dcpu32_guest::syscall(WAKE_WORD, address, [1, 0, 0, 0]) };
     assert_ne!(absent.status, 0);
@@ -154,6 +161,7 @@ fn run() -> i32 {
     raw_word_validation();
     shared_waits();
     named_semaphores::check();
+    pthread_mutex::check();
     write(1, b"POSIX semaphores ok\n").unwrap();
     0
 }

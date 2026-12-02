@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use dcpu32_os_abi::sync::{MONOTONIC, NO_DEADLINE, REALTIME, WAIT_WORD, WAKE_WORD};
 
-use crate::{time::{self, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME}, EAGAIN, EINVAL, EIO, EOVERFLOW};
+use crate::{time::{self, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME}, transport::word_call, EAGAIN, EINVAL, EOVERFLOW};
 
 mod named;
 pub use crate::config::SEM_VALUE_MAX;
@@ -56,7 +56,7 @@ impl Semaphore {
         // The bit stays set after contention so that a timed-out or killed
         // waiter cannot remove a new waiter's registration.
         if state & CONTENDED != 0 {
-            self.word_call(WAKE_WORD, [1, 0, 0, 0])?;
+            word_call(&self.state, WAKE_WORD, [1, 0, 0, 0])?;
         }
         Ok(())
     }
@@ -94,19 +94,10 @@ impl Semaphore {
                     continue;
                 }
             }
-            match self.word_call(WAIT_WORD, [CONTENDED, clock, deadline as u32, (deadline >> 32) as u32]) {
+            match word_call(&self.state, WAIT_WORD, [CONTENDED, clock, deadline as u32, (deadline >> 32) as u32]) {
                 Ok(()) | Err(EAGAIN) => (),
                 Err(errno) => return Err(errno),
             }
-        }
-    }
-
-    fn word_call(&self, operation: u32, words: [u32; 4]) -> Result<(), u32> {
-        let reply = crate::transport::invoke(operation, self.state.as_ptr() as u32, words);
-        match (reply.status, reply.words[0]) {
-            (0, _) => Ok(()),
-            (_, 0) => Err(EIO),
-            (_, errno) => Err(errno),
         }
     }
 }

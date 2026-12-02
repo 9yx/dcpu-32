@@ -30,6 +30,7 @@ mod queue;
 mod regex;
 pub use regex::*;
 mod semaphore;
+mod pthread_mutex;
 mod socket_message;
 mod sysv_semaphore;
 mod sysv_shared_memory;
@@ -75,6 +76,7 @@ pub use passwd::{endpwent, getpwent, getpwnam, getpwnam_r, getpwuid, getpwuid_r,
 pub use pattern::fnmatch;
 pub use queue::{insque, remque};
 pub use semaphore::*;
+pub use pthread_mutex::*;
 pub use socket_message::{recvmsg, sendmsg, MsgHdr};
 pub use sysv_semaphore::{semctl, semget, semop, SemBuf};
 pub use sysv_shared_memory::{shmat, shmctl, shmdt, shmget};
