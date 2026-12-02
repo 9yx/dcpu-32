@@ -150,7 +150,8 @@ impl Kernel {
         }
     }
 
-    pub(super) fn timer_call(&mut self, owner: usize, op: u32, selector: u32, words: [u32; 4]) {
+    pub(super) fn timer_call(&mut self, caller: usize, op: u32, selector: u32, words: [u32; 4]) {
+        let owner = self.tasks[caller].leader_slot();
         if self.timers.has_cpu_deadlines(owner) {
             self.expire_cpu_timers(owner);
         }
@@ -162,8 +163,8 @@ impl Kernel {
             self.timers.index(owner, selector).and_then(|index| self.update_timer(owner, index, op, words))
         };
         match result {
-            Ok(words) => self.tasks[owner].frame.complete(0, 0, words),
-            Err(errno) => self.tasks[owner].error(errno),
+            Ok(words) => self.tasks[caller].frame.complete(0, 0, words),
+            Err(errno) => self.tasks[caller].error(errno),
         }
     }
 
@@ -287,14 +288,18 @@ mod tests {
         );
         let bit = signal_bit(SIGRTMIN).unwrap();
         kernel.signal_call(SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
-        kernel.timer_call(CLIENT, TIMER_CREATE, CLOCK_PROCESS_CPUTIME_ID as u32, [SIGEV_SIGNAL, SIGRTMIN as u32, 42, 0]);
-        let id = kernel.tasks[CLIENT].frame.regs[B];
+        let worker = 3;
+        kernel.tasks[worker].process_id = kernel.tasks[CLIENT].pid;
+        kernel.tasks[worker].frame.root = kernel.tasks[CLIENT].frame.root;
+        kernel.timer_call(worker, TIMER_CREATE, CLOCK_PROCESS_CPUTIME_ID as u32, [SIGEV_SIGNAL, SIGRTMIN as u32, 42, 0]);
+        let id = kernel.tasks[worker].frame.regs[B];
         kernel.timer_call(CLIENT, TIMER_SET_RELATIVE, id, [1000, 0, 1000, 0]);
         assert!(!kernel.has_deadlines());
         kernel.sample_clock(50_000);
         kernel.timer_call(CLIENT, TIMER_GETTIME, id, [0; 4]);
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [1000, 0, 1000, 0]);
 
+        kernel.current = worker;
         kernel.account_dispatch(50_000);
         kernel.account_trap(50_500, false);
         kernel.account_kernel(50_500, 50_500);
@@ -304,7 +309,7 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EAGAIN);
 
         kernel.reply_owner[ARCHIVE_SLOT] = Some(SERVER);
-        kernel.reply_owner[SERVER] = Some(CLIENT);
+        kernel.reply_owner[SERVER] = Some(worker);
         kernel.current = ARCHIVE_SLOT;
         kernel.account_dispatch(50_500);
         kernel.account_trap(54_000, true);
@@ -313,8 +318,15 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [1000, 0, 1000, 0]);
         kernel.wait_for_pending_signal(CLIENT, bit, true, Ok(Some(0)));
         assert_eq!(kernel.tasks[CLIENT].frame.payload()[..2], [SIGRTMIN as u32, SI_TIMER as u32]);
-        kernel.timer_call(CLIENT, TIMER_GETOVERRUN, id, [0; 4]);
-        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 4);
+        kernel.timer_call(worker, TIMER_GETOVERRUN, id, [0; 4]);
+        assert_eq!(kernel.tasks[worker].frame.regs[B], 4);
+        kernel.cpu_clock_reply(worker, 0);
+        assert_eq!(kernel.tasks[worker].frame.payload(), [5000, 0, 1, 0]);
+        kernel.usage_reply(CLIENT, dcpu32_os_abi::RUSAGE_SELF);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [500, 0, 4500, 0]);
+        kernel.cpu_limit_call(worker, dcpu32_os_abi::CPU_LIMIT_SET, 2, 4);
+        kernel.cpu_limit_call(CLIENT, dcpu32_os_abi::CPU_LIMIT_GET, 0, 0);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [2, 4, 0, 0]);
     }
 
     #[test]

@@ -515,9 +515,6 @@ impl Kernel {
         let dead = task_slot(process).expect("live task has a process slot");
         debug_assert_eq!(self.tasks[dead].pid, process);
         let linked_jobs = self.linked_stopped_groups();
-        if matches!(self.system_charge, Some(SystemCharge::Process(slot)) if slot == self.current) {
-            self.system_charge = Some(SystemCharge::Process(dead));
-        }
         self.retire_sibling_tasks(dead);
         let adopter = if dead != 0 && self.tasks[0].alive() {
             1
@@ -572,12 +569,6 @@ impl Kernel {
         let process = self.tasks[slot].process_id;
         if id == process { return self.tasks[SERVER].error(EPERM); }
 
-        let leader = task_slot(process).expect("live thread has a process slot");
-        let times = core::mem::replace(&mut self.tasks[slot].cpu_times, CpuTimes::ZERO);
-        self.tasks[leader].cpu_times.merge_task(times);
-        if matches!(self.system_charge, Some(SystemCharge::Process(owner)) if owner == slot) {
-            self.system_charge = Some(SystemCharge::Process(leader));
-        }
         for target in &mut self.tasks[..self.slot_end] {
             if target.join == JoinStatus::Claimed(id) { target.join = JoinStatus::Joinable; }
         }
@@ -650,8 +641,6 @@ impl Kernel {
         let process = self.tasks[leader].process_id;
         for sibling in 0..self.slot_end {
             if sibling != leader && self.tasks[sibling].process_id == process {
-                let times = self.tasks[sibling].cpu_times;
-                self.tasks[leader].cpu_times.merge_task(times);
                 self.drop_task_execution(sibling);
                 self.tasks[sibling].release();
             }
@@ -775,7 +764,6 @@ impl Kernel {
             join: if flags == process_abi::START_DETACHED { JoinStatus::Detached } else { JoinStatus::Joinable },
             membership: source.membership, signals: source.signals.new_thread(),
             user_ids: source.user_ids, group_ids: source.group_ids,
-            cpu_times: source.cpu_times.forked(),
             command: source.command, nice: source.nice, executed: source.executed,
             started_us: self.clock_elapsed, started_realtime_us: self.realtime,
             ..Task::EMPTY
@@ -825,7 +813,7 @@ impl Kernel {
             signals: self.tasks[parent].signals.forked(frame.root),
             user_ids: self.tasks[parent].user_ids,
             group_ids: self.tasks[parent].group_ids,
-            cpu_times: self.tasks[parent].cpu_times.forked(),
+            cpu_times: self.tasks[self.tasks[parent].leader_slot()].cpu_times.forked(),
             address_limit: self.address_limit(parent),
             nice: self.tasks[parent].nice,
             command: self.tasks[parent].command,

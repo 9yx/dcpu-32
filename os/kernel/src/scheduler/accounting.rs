@@ -30,11 +30,6 @@ impl CpuTimes {
     pub(super) fn total_us(self) -> u64 {
         self.user.saturating_add(self.system)
     }
-
-    pub(super) fn merge_task(&mut self, times: Self) {
-        self.user = self.user.saturating_add(times.user);
-        self.system = self.system.saturating_add(times.system);
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -62,7 +57,7 @@ impl Kernel {
         let running = self.current;
         // POSIX and its backend can both serve the same client.
         let client = self.reply_owner[running].map(|owner| self.reply_owner[owner].unwrap_or(owner));
-        let bill = client.unwrap_or(running);
+        let bill = self.tasks[client.unwrap_or(running)].leader_slot();
         let times = &mut self.tasks[bill].cpu_times;
         let charged = if client.is_some() { &mut times.system } else { &mut times.user };
         *charged = charged.saturating_add(u64::from(now.wrapping_sub(self.dispatched_at)));
@@ -117,7 +112,11 @@ impl Kernel {
             self.queue_signal(slot, SIGXCPU).expect("SIGXCPU is valid");
         }
         if kill {
-            self.queue_signal(slot, SIGKILL).expect("SIGKILL is valid");
+            let process = self.tasks[slot].pid;
+            let target = if self.tasks[slot].runnable() { slot } else {
+                self.tasks[..self.slot_end].iter().position(|t| t.process_id == process && t.runnable()).unwrap_or(slot)
+            };
+            self.queue_signal(target, SIGKILL).expect("SIGKILL is valid");
         }
         if !self.tasks[self.current].runnable() {
             self.rotate();
@@ -125,21 +124,23 @@ impl Kernel {
     }
 
     pub(super) fn cpu_limit_call(&mut self, slot: usize, op: u32, soft: u32, hard: u32) {
-        let task = &mut self.tasks[slot];
-        let limit = &mut task.cpu_times.limit;
+        let owner = self.tasks[slot].leader_slot();
+        let limit = self.tasks[owner].cpu_times.limit;
         if op == CPU_LIMIT_SET {
             if soft > hard {
-                return task.error(EINVAL);
+                return self.tasks[slot].error(EINVAL);
             }
-            if hard > limit.hard && task.user_ids.effective != 0 {
-                return task.error(EPERM);
+            if hard > limit.hard && self.tasks[slot].user_ids.effective != 0 {
+                return self.tasks[slot].error(EPERM);
             }
-            *limit = CpuLimit { soft, hard, warned: soft == limit.soft && limit.warned };
+            self.tasks[owner].cpu_times.limit = CpuLimit { soft, hard, warned: soft == limit.soft && limit.warned };
         }
-        task.frame.complete(0, 0, [limit.soft, limit.hard, 0, 0]);
+        let limit = self.tasks[owner].cpu_times.limit;
+        self.tasks[slot].frame.complete(0, 0, [limit.soft, limit.hard, 0, 0]);
     }
 
     pub(super) fn account_reap(&mut self, parent: usize, child: usize) {
+        let parent = self.tasks[parent].leader_slot();
         let child_times = self.tasks[child].cpu_times;
         let parent_times = &mut self.tasks[parent].cpu_times;
         parent_times.children_user = parent_times.children_user
@@ -152,7 +153,7 @@ impl Kernel {
     }
 
     pub(super) fn times_reply(&mut self, slot: usize) {
-        let times = self.tasks[slot].cpu_times;
+        let times = self.tasks[self.tasks[slot].leader_slot()].cpu_times;
         let ticks = [
             times.user, times.system, times.children_user, times.children_system, self.clock_elapsed,
         ].map(|micros| micros / MICROS_PER_TICK);
@@ -164,8 +165,8 @@ impl Kernel {
     }
 
     pub(super) fn usage_reply(&mut self, slot: usize, who: i32) {
+        let times = self.tasks[self.tasks[slot].leader_slot()].cpu_times;
         let task = &mut self.tasks[slot];
-        let times = task.cpu_times;
         let (user, system) = match who {
             RUSAGE_SELF => (times.user, times.system),
             RUSAGE_CHILDREN => (times.children_user, times.children_system),
@@ -175,7 +176,7 @@ impl Kernel {
     }
 
     pub(super) fn cpu_clock_target(&self, caller: usize, pid: u32) -> Result<usize, u32> {
-        let target = if pid == 0 { caller } else { self.process_slot(pid).ok_or(ESRCH)? };
+        let target = if pid == 0 { self.tasks[caller].leader_slot() } else { self.process_slot(pid).ok_or(ESRCH)? };
         if !visible_to(&self.tasks[target], self.tasks[caller].user_ids.effective) {
             return Err(EPERM);
         }
