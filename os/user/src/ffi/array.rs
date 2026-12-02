@@ -4,7 +4,7 @@ use core::{
     ptr,
 };
 
-type Compare = unsafe extern "C" fn(*const c_void, *const c_void) -> c_int;
+pub(super) type Compare = unsafe extern "C" fn(*const c_void, *const c_void) -> c_int;
 type CompareWithContext = unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void) -> c_int;
 
 /// # Safety

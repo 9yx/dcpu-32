@@ -335,6 +335,16 @@ _Static_assert(sizeof(ENTRY) == 8 && _Alignof(ENTRY) == 4 &&
                _Generic(&hcreate, int (*)(size_t): 1, default: 0) &&
                _Generic(&hdestroy, void (*)(void): 1, default: 0) &&
                _Generic(&hsearch, ENTRY *(*)(ENTRY, ACTION): 1, default: 0), "hash search ABI");
+typedef void (*visit_node)(const posix_tnode *, VISIT, int);
+_Static_assert(preorder == 0 && postorder == 1 && endorder == 2 && leaf == 3 &&
+               _Generic(&tfind, posix_tnode *(*)(const void *, posix_tnode *const *,
+                                                compare_element): 1, default: 0) &&
+               _Generic(&tsearch, posix_tnode *(*)(const void *, posix_tnode **,
+                                                  compare_element): 1, default: 0) &&
+               _Generic(&tdelete, void *(*)(const void *, posix_tnode **,
+                                           compare_element): 1, default: 0) &&
+               _Generic(&twalk, void (*)(const posix_tnode *, visit_node): 1, default: 0),
+               "tree search ABI");
 _Static_assert(_Generic(&getopt, int (*)(int, char *const *, const char *): 1, default: 0), "getopt ABI");
 _Static_assert(_Generic(&fnmatch, int (*)(const char *, const char *, int): 1, default: 0), "fnmatch ABI");
 _Static_assert(FNM_IGNORECASE == FNM_CASEFOLD && FNM_CASEFOLD == 16 && FNM_NOMATCH == 1 &&
@@ -850,6 +860,10 @@ LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/array" \
     "$tmp/array.o" "$out/$target/release/examples/libdcpu32c.a"
 LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
+    "$root/os/user/tests/tree-search.s" -o "$tmp/tree-search.o"
+"$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/tree-search" \
+    "$tmp/tree-search.o" "$out/$target/release/examples/libdcpu32c.a"
+LD_PRELOAD="$plugin" "$bindir/llvm-mc" -arch=dcpu32 -triple="$target" -filetype=obj \
     "$root/os/user/tests/glob.s" -o "$tmp/glob.o"
 "$sysroot/lib/rustlib/$host/bin/dcpu32-ld" --gc-sections -o "$tmp/glob" \
     "$tmp/glob.o" "$out/$target/release/examples/libdcpu32c.a"
@@ -922,6 +936,10 @@ for server in posix-server posix-server-9p; do
     "$out/release/os-image" "$bins/microkernel" "$tmp/array" "$bins/$server" "$tmp/array.bin" "$@"
     "$emulator" run "$tmp/array.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
     printf 'array ok\nconsole: stopped\n' | cmp - "$tmp/out"
+    grep -q 'Halted ' "$tmp/status"
+    "$out/release/os-image" "$bins/microkernel" "$tmp/tree-search" "$bins/$server" "$tmp/tree-search.bin" "$@"
+    "$emulator" run "$tmp/tree-search.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+    printf 'tree search ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$tmp/getopt" "$bins/$server" "$tmp/getopt.bin" "$@"
     "$emulator" run "$tmp/getopt.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
