@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 /* Volatile function pointers force the C client to link and call each symbol. */
@@ -425,7 +426,40 @@
     if (zero != 0 || !signbit(zero) || errno != ERANGE) _Exit(116); \
 } while (0)
 
+#define CHECK_LOG_GAMMA(type, suffix, prefix, parse) do { \
+    type (*volatile log_gamma)(type) = lgamma##suffix; \
+    type (*volatile make_nan)(const char *) = nan##suffix; \
+    const type eps = prefix##_EPSILON; \
+    errno = EINVAL; \
+    type value = log_gamma(-0.5); \
+    if (!(fabs##suffix(value - (type)0x1.43f89a3f0edd4p+0) <= 8 * eps) || signgam != -1) _Exit(117); \
+    value = log_gamma(-1.5); \
+    if (!(fabs##suffix(value - (type)0x1.b858151820f88p-1) <= 8 * eps) || signgam != 1) _Exit(118); \
+    value = log_gamma(200); \
+    if (!(fabs##suffix(value - (type)0x1.acf7827e2ba8fp+9) <= 4096 * eps) || signgam != 1) _Exit(119); \
+    value = log_gamma(2); \
+    if (value != 0 || signbit(value) || log_gamma(-INFINITY) != INFINITY || \
+        log_gamma(INFINITY) != INFINITY || signgam != 1 || !isnan(log_gamma(NAN)) || \
+        errno != EINVAL) _Exit(120); \
+    type tagged = make_nan("sample_42"); \
+    type parsed = parse("NaN(sample_42)", 0); \
+    type empty = make_nan(""); \
+    type invalid = make_nan("invalid-tag"); \
+    if (!isnan(tagged) || memcmp(&tagged, &parsed, sizeof(type)) || \
+        memcmp(&empty, &parsed, sizeof(type)) || memcmp(&invalid, &parsed, sizeof(type)) || \
+        errno != EINVAL) _Exit(121); \
+    errno = 0; \
+    if (log_gamma(-2) != INFINITY || errno != ERANGE) _Exit(122); \
+    errno = 0; \
+    if (log_gamma(-0.0) != INFINITY || errno != ERANGE || signgam != -1) _Exit(123); \
+    errno = 0; \
+    if (log_gamma(prefix##_MAX) != INFINITY || errno != ERANGE) _Exit(124); \
+} while (0)
+
 void _start(void) {
+    CHECK_LOG_GAMMA(float, f, FLT, strtof);
+    CHECK_LOG_GAMMA(double, , DBL, strtod);
+    CHECK_LOG_GAMMA(long double, l, LDBL, strtold);
     CHECK_SPECIAL(float, f, FLT);
     CHECK_SPECIAL(double, , DBL);
     CHECK_SPECIAL(long double, l, LDBL);

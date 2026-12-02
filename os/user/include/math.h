@@ -244,6 +244,13 @@ long double erfcl(long double x);
 float tgammaf(float x);
 double tgamma(double x);
 long double tgammal(long double x);
+float lgammaf(float x);
+double lgamma(double x);
+long double lgammal(long double x);
+extern int signgam;
+float nanf(const char *tag);
+double nan(const char *tag);
+long double nanl(const char *tag);
 #ifdef __cplusplus
 }
 #endif
