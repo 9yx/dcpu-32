@@ -205,6 +205,24 @@ long double acoshl(long double x);
 float atanhf(float x);
 double atanh(double x);
 long double atanhl(long double x);
+float rintf(float x);
+double rint(double x);
+long double rintl(long double x);
+float nearbyintf(float x);
+double nearbyint(double x);
+long double nearbyintl(long double x);
+long lrintf(float x);
+long lrint(double x);
+long lrintl(long double x);
+long long llrintf(float x);
+long long llrint(double x);
+long long llrintl(long double x);
+long lroundf(float x);
+long lround(double x);
+long lroundl(long double x);
+long long llroundf(float x);
+long long llround(double x);
+long long llroundl(long double x);
 #ifdef __cplusplus
 }
 #endif

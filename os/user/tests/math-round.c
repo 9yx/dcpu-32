@@ -326,7 +326,54 @@
     if (!isnan(ath(1 + eps)) || errno != EDOM) _Exit(14); \
 } while (0)
 
+#define CHECK_INTEGER_ROUNDING(type, suffix, prefix) do { \
+    type (*volatile ties_even)(type) = rint##suffix; \
+    type (*volatile nearby)(type) = nearbyint##suffix; \
+    long (*volatile to_long_even)(type) = lrint##suffix; \
+    long (*volatile to_long_away)(type) = lround##suffix; \
+    long long (*volatile to_wide_even)(type) = llrint##suffix; \
+    long long (*volatile to_wide_away)(type) = llround##suffix; \
+    errno = EINVAL; \
+    if (ties_even(2.5) != 2 || ties_even(3.5) != 4 || nearby(-2.5) != -2 || \
+        nearby(-3.5) != -4 || !signbit(nearby(-prefix##_TRUE_MIN)) || \
+        !signbit(ties_even(-0.5)) || ties_even(-INFINITY) != -INFINITY || \
+        !isnan(nearby(NAN)) || errno != EINVAL) _Exit(12); \
+    if (to_long_even(-2.5) != -2 || to_long_away(-2.5) != -3 || \
+        to_wide_even(2.5) != 2 || to_wide_away(2.5) != 3 || \
+        to_long_even(-0x1p31) != LONG_MIN || to_long_away(-0x1p31) != LONG_MIN || \
+        to_wide_even(-0x1p63) != LLONG_MIN || to_wide_away(-0x1p63) != LLONG_MIN) _Exit(11); \
+    type largest = nextafter##suffix(0x1p63, 0); \
+    long long expected = LLONG_MAX - ((1LL << (63 - prefix##_MANT_DIG)) - 1); \
+    if (to_wide_even(largest) != expected || to_wide_away(largest) != expected || \
+        errno != EINVAL) _Exit(10); \
+    errno = 0; \
+    (void)to_long_even(0x1p31); \
+    if (errno != EDOM) _Exit(9); \
+    errno = 0; \
+    (void)to_long_away(INFINITY); \
+    if (errno != EDOM) _Exit(8); \
+    errno = 0; \
+    (void)to_wide_even(NAN); \
+    if (errno != EDOM) _Exit(7); \
+    errno = 0; \
+    (void)to_wide_away(0x1p63); \
+    if (errno != EDOM) _Exit(6); \
+    errno = 0; \
+    (void)to_wide_even(nextafter##suffix(-0x1p63, -INFINITY)); \
+    if (errno != EDOM) _Exit(5); \
+} while (0)
+
 void _start(void) {
+    CHECK_INTEGER_ROUNDING(float, f, FLT);
+    CHECK_INTEGER_ROUNDING(double, , DBL);
+    CHECK_INTEGER_ROUNDING(long double, l, LDBL);
+    long (*volatile even_boundary)(double) = lrint;
+    long (*volatile away_boundary)(double) = lround;
+    errno = 0;
+    if (even_boundary(-2147483648.5) != LONG_MIN || errno) _Exit(4);
+    if (away_boundary(2147483647.25) != LONG_MAX || errno) _Exit(3);
+    (void)away_boundary(-2147483648.5);
+    if (errno != EDOM) _Exit(2);
     CHECK_HYPERBOLIC(float, f, FLT, 0x1.1542456b37d43p+3);
     CHECK_HYPERBOLIC(double, , DBL, 0x1.2b708872320e2p+4);
     CHECK_HYPERBOLIC(long double, l, LDBL, 0x1.2b708872320e2p+4);
