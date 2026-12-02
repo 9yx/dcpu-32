@@ -3,69 +3,16 @@
 //! A receive commits after its delivery port accepts the message. An empty
 //! selection or exhausted queue capacity can be retried by the service.
 
-use crate::{E2BIG, EACCES, EAGAIN, EEXIST, EINVAL, ENOENT, ENOSPC, EPERM};
+use crate::{sysv_ipc::{ALTER as WRITE, READ}, E2BIG, EAGAIN, EEXIST, EINVAL, ENOENT, ENOSPC, EPERM};
+pub use crate::sysv_ipc::{Caller, Permissions as QueuePermissions, EIDRM, IPC_CREAT, IPC_EXCL, IPC_PRIVATE};
 
-pub const IPC_PRIVATE: i32 = 0;
-pub const IPC_CREAT: u32 = 0o1000;
-pub const IPC_EXCL: u32 = 0o2000;
 pub const ENOMSG: u32 = 42;
-pub const EIDRM: u32 = 43;
 pub const MESSAGE_BYTES_MAX: usize = dcpu32_os_abi::IO_BUFFER_MAX - 2 * size_of::<i32>();
 pub const DEFAULT_QUEUE_BYTES: u32 = 16_384;
 
 const QUEUES: usize = 8;
 const MESSAGES: usize = u16::BITS as usize;
 const QUEUE_BYTES_MAX: u32 = (MESSAGES * MESSAGE_BYTES_MAX) as u32;
-const READ: u32 = 4;
-const WRITE: u32 = 2;
-
-/// Identity and time supplied by the POSIX adapter for an authenticated request.
-#[derive(Clone, Copy)]
-pub struct Caller {
-    pub pid: i32,
-    pub effective_uid: u32,
-    pub effective_gid: u32,
-    pub now: i64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct QueuePermissions {
-    pub owner: u32,
-    pub group: u32,
-    pub creator: u32,
-    pub creator_group: u32,
-    pub mode: u32,
-}
-
-impl QueuePermissions {
-    fn can_administer(self, caller: Caller) -> bool {
-        caller.effective_uid == 0 || self.user_matches(caller)
-    }
-
-    fn user_matches(self, caller: Caller) -> bool {
-        caller.effective_uid == self.owner || caller.effective_uid == self.creator
-    }
-
-    fn require(self, caller: Caller, rights: u32) -> Result<(), u32> {
-        if caller.effective_uid == 0 {
-            return Ok(());
-        }
-        let shift = if self.user_matches(caller) {
-            6
-        } else if caller.effective_gid == self.group || caller.effective_gid == self.creator_group {
-            3
-        } else {
-            0
-        };
-        if (self.mode >> shift) & rights == rights {
-            Ok(())
-        } else {
-            Err(EACCES)
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct QueueStatus {
@@ -154,8 +101,7 @@ impl MessageQueues {
                 if flags & (IPC_CREAT | IPC_EXCL) == IPC_CREAT | IPC_EXCL {
                     return Err(EEXIST);
                 }
-                let requested = (flags | (flags >> 3) | (flags >> 6)) & (READ | WRITE);
-                queue.status.permissions.require(caller, requested)?;
+                queue.status.permissions.require_requested(caller, flags)?;
                 return Ok(queue.id);
             }
             if flags & IPC_CREAT == 0 {
@@ -168,13 +114,7 @@ impl MessageQueues {
             id,
             key,
             status: QueueStatus {
-                permissions: QueuePermissions {
-                    owner: caller.effective_uid,
-                    group: caller.effective_gid,
-                    creator: caller.effective_uid,
-                    creator_group: caller.effective_gid,
-                    mode: flags & 0o777,
-                },
+                permissions: QueuePermissions::new(caller, flags),
                 message_count: 0,
                 byte_limit: DEFAULT_QUEUE_BYTES,
                 last_sender: 0,
@@ -296,7 +236,7 @@ impl MessageQueues {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EIO;
+    use crate::{EACCES, EIO};
 
     const OWNER: Caller = Caller { pid: 14, effective_uid: 1000, effective_gid: 200, now: 101 };
     const GROUP: Caller = Caller { pid: 15, effective_uid: 1001, effective_gid: 200, now: 102 };
