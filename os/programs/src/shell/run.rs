@@ -797,6 +797,7 @@ impl Shell<'_> {
                 status
             }
             b"getopts" => super::getopts::run(args, self.parameters.view(), &mut self.variables, temporary, self.name),
+            b"times" => process_times(args),
             b"umask" => super::umask::run(args),
             b"ulimit" => super::ulimit::run(args),
             b"test" | b"[" => crate::test_command::run(name, args),
@@ -1342,7 +1343,55 @@ fn is_builtin(name: &[u8]) -> bool {
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {
-    matches!(name, b":" | b"." | b"eval" | b"exec" | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"readonly" | b"unset")
+    matches!(name, b":" | b"." | b"eval" | b"exec" | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"readonly" | b"unset" | b"times")
+}
+
+fn process_times<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
+    use dcpu32_user::{config::{sysconf, SC_CLK_TCK}, time::times};
+
+    match args.next() {
+        None => (),
+        Some(b"--") if args.next().is_none() => (),
+        _ => {
+            diagnostic(b"times", b"", b"usage: times");
+            return 2;
+        }
+    }
+    let (Ok((_, usage)), Ok(Some(rate))) = (times(), sysconf(SC_CLK_TCK)) else {
+        diagnostic(b"times", b"", b"cannot read process times");
+        return 1;
+    };
+    let rate = rate as u64;
+    let counters = [usage.user, usage.system, usage.children_user, usage.children_system];
+    let mut digits = [0; 20];
+    // Each nonnegative 32-bit counter needs at most ten integral digits.
+    let mut report = [0; 96];
+    let mut used = 0;
+    for (index, ticks) in counters.into_iter().enumerate() {
+        let ticks = ticks as u64;
+        let seconds = ticks / rate;
+        for (value, suffix) in [(seconds / 60, b'm'), (seconds % 60, b'.')] {
+            let text = number(value, &mut digits);
+            report[used..used + text.len()].copy_from_slice(text);
+            used += text.len();
+            report[used] = suffix;
+            used += 1;
+        }
+        let mut micros = ticks % rate * 1_000_000 / rate;
+        for digit in report[used..used + 6].iter_mut().rev() {
+            *digit = b'0' + (micros % 10) as u8;
+            micros /= 10;
+        }
+        used += 6;
+        report[used] = b's';
+        report[used + 1] = if index % 2 == 0 { b' ' } else { b'\n' };
+        used += 2;
+    }
+    if write_all(1, &report[..used]).is_err() {
+        diagnostic(b"times", b"", b"cannot write stdout");
+        return 1;
+    }
+    0
 }
 
 fn exit_status<'a>(name: &[u8], mut args: impl Iterator<Item = &'a [u8]>, previous: u8) -> u8 {

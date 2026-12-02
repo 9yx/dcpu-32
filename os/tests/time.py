@@ -8,7 +8,13 @@ import tarfile
 import tempfile
 
 emulator, binaries, *images = sys.argv[1:]
-checks = br"""MODE=kept PATH=/tools /bin/time -p -- timed -q 'two words' >/tmp/result 2>/tmp/timing
+checks = br"""command -V times
+times >/tmp/cpu && /bin/cat /tmp/cpu
+command times bad
+/bin/printf 'invalid=%s\n' "$?"
+command times >&-
+/bin/printf 'closed=%s\n' "$?"
+MODE=kept PATH=/tools /bin/time -p -- timed -q 'two words' >/tmp/result 2>/tmp/timing
 /bin/printf 'status=%s\n' "$?"
 /bin/cat /tmp/result /tmp/timing
 /bin/time /missing 2>/tmp/error
@@ -29,7 +35,9 @@ exit 99
 """
 report = rb"real [0-9]+\.[0-9]{6}\nuser [0-9]+\.[0-9]{6}\nsys [0-9]+\.[0-9]{6}\n"
 expected = (
-    rb"\$ sh /checks\nstatus=37\nchild output\n" + report
+    rb"\$ sh /checks\ntimes is a special shell builtin\n"
+    + (rb"[0-9]+m[0-5]?[0-9]\.[0-9]{6}s [0-9]+m[0-5]?[0-9]\.[0-9]{6}s\n" * 2)
+    + rb"times: usage: times\ninvalid=2\ntimes: cannot write stdout\nclosed=1\nstatus=37\nchild output\n" + report
     + rb"status=127\ntime: /missing: not found\n" + report
     + rb"status=126\ntime: /blocked: cannot execute\n" + report
     + rb"time: -z: invalid option\nstatus=2\nstatus=19\n\$ exit\nconsole: stopped\n"
@@ -59,7 +67,7 @@ with tempfile.TemporaryDirectory() as tmp:
             disk.addfile(entry, io.BytesIO(data))
     for image in images:
         result = subprocess.run(
-            [emulator, "run", image, "35000000", "--ram-mib", "16",
+            [emulator, "run", image, "65000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events],
             capture_output=True, timeout=15,
         )
