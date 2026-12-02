@@ -162,6 +162,11 @@ _Static_assert(_Generic(&fwprintf, int (*)(FILE *, const wchar_t *, ...): 1, def
                _Generic(&swprintf, int (*)(wchar_t *, size_t, const wchar_t *, ...): 1, default: 0) &&
                _Generic(&vswprintf, int (*)(wchar_t *, size_t, const wchar_t *, va_list): 1, default: 0),
                "wide formatted output ABI");
+_Static_assert(_Generic(&wscanf, int (*)(const wchar_t *, ...): 1, default: 0) &&
+               _Generic(&fwscanf, int (*)(FILE *, const wchar_t *, ...): 1, default: 0) &&
+               _Generic(&swscanf, int (*)(const wchar_t *, const wchar_t *, ...): 1, default: 0) &&
+               _Generic(&vswscanf, int (*)(const wchar_t *, const wchar_t *, va_list): 1, default: 0),
+               "wide formatted input ABI");
 _Static_assert(_Generic(&scanf, int (*)(const char *, ...): 1, default: 0) &&
                _Generic(&fscanf, int (*)(FILE *, const char *, ...): 1, default: 0) &&
                _Generic(&sscanf, int (*)(const char *, const char *, ...): 1, default: 0) &&

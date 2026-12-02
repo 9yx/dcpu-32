@@ -52,6 +52,7 @@ fn run() -> i32 {
         formatted();
         wide_formatted();
         formatted_input();
+        wide_formatted_input();
         temporary_names();
         temporary_file_flags();
         temporary_stream();
@@ -752,6 +753,56 @@ unsafe fn formatted_input() {
     assert_eq!(fgetc(stream), i32::from(b'!'));
     assert_eq!(fscanf(stream, c"%d".as_ptr(), &mut a as *mut i32), -1);
     assert_ne!(feof(stream), 0);
+    assert_eq!(fclose(stream), 0);
+    unlink(path.to_bytes()).unwrap();
+}
+
+unsafe fn wide_formatted_input() {
+    use dcpu32_user::ffi::{free, fwscanf, swscanf, Wchar};
+
+    let mut pattern = b"_%1$2ml[_-_]%2$n:%3$lf!\0".map(Wchar::from);
+    pattern[0] = 0x1025;
+    pattern[8] = 0x401;
+    pattern[10] = 0x403;
+    let mut input = b"___:1.25!\0".map(Wchar::from);
+    input[..3].copy_from_slice(&[0x1025, 0x401, 0x403]);
+    let mut data: *mut Wchar = ptr::null_mut();
+    let mut count = 0;
+    let mut number = -1.0f64;
+    assert_eq!(swscanf(input.as_ptr(), pattern.as_ptr(), &mut data as *mut *mut Wchar,
+                       &mut count as *mut i32, &mut number as *mut f64), 2);
+    assert_eq!(count, 3);
+    assert_eq!(number.to_bits(), 1.25f64.to_bits());
+    assert_eq!(core::slice::from_raw_parts(data, 3), [0x401, 0x403, 0]);
+    free(data.cast());
+
+    let input = [0x402i32, 0];
+    let mut byte = b'?' as c_char;
+    __dcpu_errno_location().write(0);
+    assert_eq!(swscanf(input.as_ptr(), b"%c\0".map(Wchar::from).as_ptr(), &mut byte as *mut c_char), -1);
+    assert_eq!(__dcpu_errno_location().read(), EILSEQ as i32);
+    assert_eq!(byte, b'?' as c_char);
+    let mut long = [0x402; 160];
+    long[159] = 0;
+    let mut address: *mut Wchar = ptr::null_mut();
+    assert_eq!(swscanf(long.as_ptr(), b"%mls\0".map(Wchar::from).as_ptr(), &mut address as *mut *mut Wchar), 1);
+    assert_eq!(core::slice::from_raw_parts(address, long.len()), &long);
+    free(address.cast());
+
+    let path = c"/tmp/wscanf-probe";
+    let stream = fopen(path.as_ptr(), c"w+".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fputws(b"100er \xff!\0".map(Wchar::from).as_ptr(), stream), 0);
+    rewind(stream);
+    let mut value = 0.0f32;
+    assert_eq!(fwscanf(stream, b"%f\0".map(Wchar::from).as_ptr(), &mut value as *mut f32), 0);
+    assert_eq!(ftell(stream), 4);
+    assert_eq!(fgetwc(stream), u32::from(b'r'));
+    let mut wc = -1;
+    assert_eq!(fwscanf(stream, b" %lc%n\0".map(Wchar::from).as_ptr(), &mut wc as *mut Wchar, &mut count as *mut i32), 1);
+    assert_eq!(wc, 255);
+    assert_eq!(count, 2);
+    assert_eq!(fgetwc(stream), u32::from(b'!'));
     assert_eq!(fclose(stream), 0);
     unlink(path.to_bytes()).unwrap();
 }

@@ -43,26 +43,25 @@ unsafe fn narrow(input: *const c_char, end: *mut *mut c_char, format: Format) ->
     unsafe { convert(input.cast::<u8>(), end.cast(), input_c.to_bytes(), format, Format::decimal) }
 }
 
-fn wide_decimal(format: Format, text: &[Wchar]) -> Option<u64> {
+pub(super) fn wide_decimal(format: Format, text: &[Wchar]) -> Result<Option<u64>, u32> {
     // The subject scanner has already limited decimal tokens to ASCII.
     let mut stack = [0; 128];
     if text.len() <= stack.len() {
         for (dst, &src) in stack.iter_mut().zip(text) {
             *dst = src as u8;
         }
-        return format.decimal(&stack[..text.len()]);
+        return Ok(format.decimal(&stack[..text.len()]));
     }
     let buffer = malloc(text.len()).cast::<u8>();
     if buffer.is_null() {
-        failure(ENOMEM as i32);
-        return None;
+        return Err(ENOMEM);
     }
     for (index, &src) in text.iter().enumerate() {
         unsafe { buffer.add(index).write(src as u8) };
     }
     let result = format.decimal(unsafe { slice::from_raw_parts(buffer, text.len()) });
     unsafe { free(buffer.cast()) };
-    result
+    Ok(result)
 }
 
 unsafe fn wide(input: *const Wchar, end: *mut *mut Wchar, format: Format) -> u64 {
@@ -71,7 +70,13 @@ unsafe fn wide(input: *const Wchar, end: *mut *mut Wchar, format: Format) -> u64
         return 0;
     }
     let text = unsafe { slice::from_raw_parts(input, wcslen(input)) };
-    unsafe { convert(input, end, text, format, wide_decimal) }
+    unsafe { convert(input, end, text, format, |format, text| match wide_decimal(format, text) {
+        Ok(value) => value,
+        Err(error) => {
+            failure(error as i32);
+            None
+        }
+    }) }
 }
 
 macro_rules! float_entry {

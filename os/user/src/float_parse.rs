@@ -49,6 +49,12 @@ pub(crate) struct Subject {
     kind: Kind,
 }
 
+impl Subject {
+    pub(crate) fn is_decimal(&self) -> bool {
+        matches!(self.kind, Kind::Decimal { .. })
+    }
+}
+
 enum Kind {
     Infinity,
     Nan,

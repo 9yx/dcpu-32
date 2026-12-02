@@ -1,34 +1,34 @@
 //! POSIX formatted input rules, independent of the source and C varargs ABI.
 
-use crate::{EINVAL, EOVERFLOW};
+use crate::{EILSEQ, EINVAL, EOVERFLOW};
 use crate::float_parse::{self, Format};
 mod number;
 
 const POSITION_LIMIT: usize = 64;
 
-pub(crate) trait Scratch {
+pub(crate) trait Scratch<T> {
     fn clear(&mut self);
-    fn push(&mut self, byte: u8) -> Result<(), u32>;
-    fn bytes(&self) -> &[u8];
+    fn push(&mut self, byte: T) -> Result<(), u32>;
+    fn data(&self) -> &[T];
 }
 
-pub(crate) struct Input<F> {
+pub(crate) struct Input<T, F> {
     pull: F,
-    pending: Option<u8>,
+    pending: Option<T>,
     eof: bool,
     consumed: u64,
 }
 
-impl<F: FnMut() -> Result<Option<u8>, u32>> Input<F> {
+impl<T: Copy + Into<i32>, F: FnMut() -> Result<Option<T>, u32>> Input<T, F> {
     pub(crate) fn new(pull: F) -> Self {
         Self { pull, pending: None, eof: false, consumed: 0 }
     }
 
-    pub(crate) fn pending(&self) -> Option<u8> {
+    pub(crate) fn pending(&self) -> Option<T> {
         self.pending
     }
 
-    fn peek(&mut self) -> Result<Option<u8>, u32> {
+    fn peek(&mut self) -> Result<Option<T>, u32> {
         if self.pending.is_none() && !self.eof {
             self.pending = (self.pull)()?;
             self.eof = self.pending.is_none();
@@ -49,8 +49,12 @@ impl<F: FnMut() -> Result<Option<u8>, u32>> Input<F> {
     }
 }
 
-fn whitespace(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t'..=b'\r')
+fn ascii(value: impl Into<i32>) -> u8 {
+    u8::try_from(value.into()).unwrap_or(u8::MAX)
+}
+
+fn whitespace(value: impl Into<i32>) -> bool {
+    matches!(ascii(value), b' ' | b'\t'..=b'\r')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,29 +80,29 @@ impl Target {
     }
 }
 
-pub(crate) enum Value<'a> {
+pub(crate) enum Value<'a, T> {
     Bits(u64),
-    Text(&'a [u8], bool),
+    Text(&'a [T], bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Length { Default, Byte, Short, Long, LongLong, Max, Size, Difference, LongDouble }
 
-struct Spec<'a> {
+struct Spec<'a, T> {
     target: Target,
     position: Option<usize>,
     suppressed: bool,
     width: usize,
     kind: u8,
-    set: &'a [u8],
+    set: &'a [T],
     inverted: bool,
 }
 
-impl<'a> Spec<'a> {
-    fn parse(format: &mut &'a [u8]) -> Result<Self, u32> {
+impl<'a, T: Copy + Into<i32>> Spec<'a, T> {
+    fn parse(format: &mut &'a [T]) -> Result<Self, u32> {
         let first = *format;
-        let digits = first.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        let position = if digits != 0 && first.get(digits) == Some(&b'$') {
+        let digits = first.iter().take_while(|&&value| ascii(value).is_ascii_digit()).count();
+        let position = if digits != 0 && first.get(digits).copied().map(ascii) == Some(b'$') {
             let position = decimal(&first[..digits])?;
             if !(1..=POSITION_LIMIT).contains(&position) {
                 return Err(EINVAL);
@@ -109,37 +113,47 @@ impl<'a> Spec<'a> {
             None
         };
         let suppressed = take(format, b'*');
-        let digits = format.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let digits = format.iter().take_while(|&&value| ascii(value).is_ascii_digit()).count();
         let width = if digits == 0 { usize::MAX } else { decimal(&format[..digits])? };
         if width == 0 || suppressed && position.is_some() {
             return Err(EINVAL);
         }
         *format = &format[digits..];
         let allocate = take(format, b'm');
-        let length = match *format {
-            [b'h', b'h', rest @ ..] => (Length::Byte, rest),
-            [b'h', rest @ ..] => (Length::Short, rest),
-            [b'l', b'l', rest @ ..] => (Length::LongLong, rest),
-            [b'l', rest @ ..] => (Length::Long, rest),
-            [b'j', rest @ ..] => (Length::Max, rest),
-            [b'z', rest @ ..] => (Length::Size, rest),
-            [b't', rest @ ..] => (Length::Difference, rest),
-            [b'L', rest @ ..] => (Length::LongDouble, rest),
-            rest => (Length::Default, rest),
+        let length = match format.first().copied().map(ascii) {
+            Some(b'h') => {
+                *format = &format[1..];
+                if take(format, b'h') { Length::Byte } else { Length::Short }
+            }
+            Some(b'l') => {
+                *format = &format[1..];
+                if take(format, b'l') { Length::LongLong } else { Length::Long }
+            }
+            Some(modifier @ (b'j' | b'z' | b't' | b'L')) => {
+                *format = &format[1..];
+                match modifier {
+                    b'j' => Length::Max,
+                    b'z' => Length::Size,
+                    b't' => Length::Difference,
+                    _ => Length::LongDouble,
+                }
+            }
+            _ => Length::Default,
         };
-        let (&kind, tail) = length.1.split_first().ok_or(EINVAL)?;
+        let (&kind, tail) = format.split_first().ok_or(EINVAL)?;
         *format = tail;
+        let kind = ascii(kind);
         let (kind, length) = match kind {
-            b'C' | b'S' if length.0 == Length::Default => (kind.to_ascii_lowercase(), Length::Long),
-            _ => (kind, length.0),
+            b'C' | b'S' if length == Length::Default => (kind.to_ascii_lowercase(), Length::Long),
+            _ => (kind, length),
         };
         let mut set = &[][..];
         let mut inverted = false;
         if kind == b'[' {
             inverted = take(format, b'^');
-            let initial_close = usize::from(format.first() == Some(&b']'));
+            let initial_close = usize::from(format.first().copied().map(ascii) == Some(b']'));
             let end = format.get(initial_close..).ok_or(EINVAL)?
-                .iter().position(|&b| b == b']').ok_or(EINVAL)? + initial_close;
+                .iter().position(|&value| ascii(value) == b']').ok_or(EINVAL)? + initial_close;
             set = &format[..end];
             *format = &format[end + 1..];
         }
@@ -166,21 +180,24 @@ impl<'a> Spec<'a> {
         Ok(Self { target, position, suppressed, width, kind, set, inverted })
     }
 
-    fn accepts(&self, byte: u8) -> bool {
+    fn accepts(&self, value: T) -> bool {
         if self.kind != b'[' {
-            return self.kind == b'c' || !whitespace(byte);
+            return self.kind == b'c' || !whitespace(value);
         }
+        let value = value.into();
         let mut set = self.set;
         let mut matched = false;
         while let [first, rest @ ..] = set {
-            if let [b'-', last, tail @ ..] = rest {
-                if first <= last {
-                    matched |= (*first..=*last).contains(&byte);
+            let first = (*first).into();
+            if let [dash, last, tail @ ..] = rest {
+                let last = (*last).into();
+                if ascii(*dash) == b'-' && first <= last {
+                    matched |= (first..=last).contains(&value);
                     set = tail;
                     continue;
                 }
             }
-            matched |= *first == byte;
+            matched |= first == value;
             set = rest;
         }
         matched != self.inverted
@@ -202,25 +219,25 @@ fn integer_target(length: Length, signed: bool) -> Result<Target, u32> {
     }
 }
 
-fn take(input: &mut &[u8], byte: u8) -> bool {
-    if input.first() != Some(&byte) {
+fn take<T: Copy + Into<i32>>(input: &mut &[T], byte: u8) -> bool {
+    if input.first().copied().map(ascii) != Some(byte) {
         return false;
     }
     *input = &input[1..];
     true
 }
 
-fn decimal(input: &[u8]) -> Result<usize, u32> {
+fn decimal<T: Copy + Into<i32>>(input: &[T]) -> Result<usize, u32> {
     input.iter().try_fold(0usize, |n, &digit| {
-        n.checked_mul(10).and_then(|n| n.checked_add(usize::from(digit - b'0'))).ok_or(EOVERFLOW)
+        n.checked_mul(10).and_then(|n| n.checked_add(usize::from(ascii(digit) - b'0'))).ok_or(EOVERFLOW)
     })
 }
 
-pub(crate) fn positions(mut format: &[u8]) -> Result<[Option<Target>; POSITION_LIMIT], u32> {
+pub(crate) fn positions<T: Copy + Into<i32>>(mut format: &[T]) -> Result<[Option<Target>; POSITION_LIMIT], u32> {
     let mut result = [None; POSITION_LIMIT];
     let mut sequential = false;
     let mut numbered = false;
-    while let Some(percent) = format.iter().position(|&b| b == b'%') {
+    while let Some(percent) = format.iter().position(|&value| ascii(value) == b'%') {
         format = &format[percent + 1..];
         if take(&mut format, b'%') {
             continue;
@@ -259,17 +276,19 @@ impl From<u32> for Stop {
     }
 }
 
-pub(crate) fn scan<F: FnMut() -> Result<Option<u8>, u32>>(
-    input: &mut Input<F>,
-    mut format: &[u8],
-    scratch: &mut impl Scratch,
-    mut assign: impl FnMut(Option<usize>, Target, Value<'_>) -> Result<(), u32>,
+pub(crate) fn scan<T: Copy + Into<i32>, F: FnMut() -> Result<Option<T>, u32>>(
+    input: &mut Input<T, F>,
+    mut format: &[T],
+    scratch: &mut impl Scratch<T>,
+    mut decimal: impl FnMut(Format, &[T]) -> Result<Option<u64>, u32>,
+    mut assign: impl FnMut(Option<usize>, Target, Value<'_, T>) -> Result<(), u32>,
 ) -> ResultCount {
     let mut result = ResultCount { assigned: 0, completed: false, failure: None };
     let stopped = (|| {
-        while let Some((&byte, rest)) = format.split_first() {
+        while let Some((&value, rest)) = format.split_first() {
             format = rest;
-            if whitespace(byte) {
+            let byte = ascii(value);
+            if whitespace(value) {
                 input.skip_whitespace()?;
                 continue;
             }
@@ -278,7 +297,7 @@ pub(crate) fn scan<F: FnMut() -> Result<Option<u8>, u32>>(
                     input.skip_whitespace()?;
                 }
                 match input.peek()? {
-                    Some(next) if next == byte => input.consume(),
+                    Some(next) if next.into() == value.into() => input.consume(),
                     Some(_) => return Err(Stop::Match),
                     None => return Err(Stop::Input),
                 }
@@ -304,23 +323,29 @@ pub(crate) fn scan<F: FnMut() -> Result<Option<u8>, u32>>(
             let value = match spec.kind {
                 b'c' | b's' | b'[' => {
                     field.take_while(|byte| spec.accepts(byte))?;
-                    let bytes = field.scratch.bytes();
+                    let bytes = field.scratch.data();
                     if bytes.is_empty() {
                         return Err(Stop::Match);
                     }
                     if spec.kind == b'c' && bytes.len() < spec.width {
                         return Err(Stop::Match);
                     }
+                    if matches!(spec.target, Target::Bytes | Target::AllocBytes)
+                        && bytes.iter().any(|&value| u8::try_from(value.into()).is_err())
+                    {
+                        return Err(Stop::Error(EILSEQ));
+                    }
                     Value::Text(bytes, spec.kind != b'c')
                 }
                 b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
                     field.floating()?;
-                    let bytes = field.scratch.bytes();
+                    let bytes = field.scratch.data();
                     let subject = float_parse::subject(bytes).filter(|token| token.end == bytes.len())
                         .ok_or(Stop::Match)?;
                     let format = if spec.target == Target::Float { Format::Single } else { Format::Double };
                     let start = subject.start;
-                    let (bits, _) = format.bits(subject, || format.decimal(&bytes[start..])).ok_or(Stop::Match)?;
+                    let parsed = if subject.is_decimal() { decimal(format, &bytes[start..])? } else { None };
+                    let (bits, _) = format.bits(subject, || parsed).ok_or(Stop::Match)?;
                     Value::Bits(bits)
                 }
                 _ => {
@@ -331,9 +356,9 @@ pub(crate) fn scan<F: FnMut() -> Result<Option<u8>, u32>>(
                         _ => 10,
                     };
                     field.integer(base)?;
-                    let bytes = field.scratch.bytes();
+                    let bytes = field.scratch.data();
                     let (max, signed) = spec.target.integer();
-                    let converted = crate::integer::scan(|index| bytes.get(index).copied().unwrap_or(0), base, max, signed)
+                    let converted = crate::integer::scan(|index| bytes.get(index).copied().map_or(0, ascii), base, max, signed)
                         .filter(|value| value.consumed > 0 && value.consumed == bytes.len())
                         .ok_or(Stop::Match)?;
                     Value::Bits(converted.value)
@@ -366,16 +391,16 @@ mod tests {
     use super::*;
     use self::std::vec::Vec;
 
-    impl Scratch for Vec<u8> {
+    impl<T> Scratch<T> for Vec<T> {
         fn clear(&mut self) { Vec::clear(self); }
-        fn push(&mut self, byte: u8) -> Result<(), u32> {
+        fn push(&mut self, byte: T) -> Result<(), u32> {
             Vec::push(self, byte);
             Ok(())
         }
-        fn bytes(&self) -> &[u8] { self }
+        fn data(&self) -> &[T] { self }
     }
 
-    fn input(bytes: &[u8]) -> Input<impl FnMut() -> Result<Option<u8>, u32> + '_> {
+    fn input(bytes: &[u8]) -> Input<u8, impl FnMut() -> Result<Option<u8>, u32> + '_> {
         let mut bytes = bytes.iter().copied();
         Input::new(move || Ok(bytes.next()))
     }
@@ -391,7 +416,7 @@ mod tests {
             (b"ab", b"%3c", 2, None),
         ] {
             let mut input = input(text);
-            let result = scan(&mut input, format, &mut Vec::new(), |_, _, _| panic!("no assignment"));
+            let result = scan(&mut input, format, &mut Vec::new(), |fmt, data| Ok(fmt.decimal(data)), |_, _, _| panic!("no assignment"));
             assert_eq!(result.assigned, 0, "{text:?}");
             assert_eq!(result.failure, None);
             assert_eq!(input.consumed, count);
@@ -403,7 +428,7 @@ mod tests {
     fn whitespace_width_and_text_count_track_consumed_input() {
         let mut input = input(b"  9:abc!");
         let mut values = 0;
-        let result = scan(&mut input, b"%*d:%3[a-c]%n", &mut Vec::new(), |pos, target, value| {
+        let result = scan(&mut input, b"%*d:%3[a-c]%n", &mut Vec::new(), |fmt, data| Ok(fmt.decimal(data)), |pos, target, value| {
             assert_eq!(pos, None);
             match (target, value) {
                 (Target::Bytes, Value::Text(b"abc", true)) |
@@ -416,6 +441,29 @@ mod tests {
         assert_eq!(result.assigned, 1);
         assert_eq!(input.consumed, 7);
         assert_eq!(input.peek(), Ok(Some(b'!')));
+    }
+
+    #[test]
+    fn wide_literals_and_scansets_use_whole_codes() {
+        let data = [0x1025i32, 0x401, 0x402, 0x23];
+        let mut source = data.into_iter();
+        let mut input = Input::new(|| Ok(source.next()));
+        let mut format = b"_%2l[_-_]%n".map(i32::from);
+        format[0] = 0x1025;
+        format[5] = 0x401;
+        format[7] = 0x402;
+        let mut assignments = 0;
+        let result = scan(&mut input, &format, &mut Vec::new(), |_, _| unreachable!(), |_, target, value| {
+            match (target, value) {
+                (Target::Wide, Value::Text([0x401, 0x402], true)) |
+                (Target::Signed32, Value::Bits(3)) => assignments += 1,
+                _ => panic!("unexpected assignment"),
+            }
+            Ok(())
+        });
+        assert_eq!(assignments, 2);
+        assert_eq!(result.assigned, 1);
+        assert_eq!(input.peek(), Ok(Some(0x23)));
     }
 
     #[test]
