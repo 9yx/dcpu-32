@@ -86,7 +86,29 @@ static void check_socket_mark(void) {
     if (sockatmark(STDOUT_FILENO) != -1 || errno != ENOTTY) _Exit(87);
 }
 
+/* The native DCPU-32 ABI passes an aggregate by address of a caller-owned copy. */
+extern char *native_inet_ntoa(const struct in_addr *copy) __asm__("inet_ntoa");
+
+static void legacy_ipv4(void) {
+    const char *forms[] = {"192.0.2.255", "0300.0.0X2ff", "192.767", "0xc00002ff"};
+    for (unsigned i = 0; i < sizeof forms / sizeof *forms; ++i) {
+        struct in_addr address = {inet_addr(forms[i])};
+        if (ntohl(address.s_addr) != 0xc00002ffU ||
+            strcmp(inet_ntoa(address), "192.0.2.255") ||
+            strcmp(native_inet_ntoa(&address), "192.0.2.255")) _Exit(95);
+    }
+    const char *invalid[] = {"", "0x", "+1", "08", "1..2", "1.", "256.0.0.1",
+                             "1.0x1000000", "1.2.65536", "1.2.3.256",
+                             "1.2.3.4.5", "4294967296"};
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i)
+        if (inet_addr(invalid[i]) != (in_addr_t)-1) _Exit(96);
+    struct in_addr broadcast = {inet_addr("255.255.255.255")};
+    if (broadcast.s_addr != INADDR_BROADCAST ||
+        strcmp(inet_ntoa(broadcast), "255.255.255.255")) _Exit(97);
+}
+
 void _start(void) {
+    legacy_ipv4();
     check_socket_mark();
     check_socket_addresses();
     check_ipv6_classes();

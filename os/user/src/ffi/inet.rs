@@ -78,3 +78,61 @@ pub unsafe extern "C" fn inet_ntop(
     }
     dst
 }
+
+fn network_number(text: &str) -> Option<u32> {
+    let mut parts = text.split('.').peekable();
+    let mut result = 0;
+    let mut bits_left = 32;
+    while let Some(part) = parts.next() {
+        let (digits, radix) = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            (hex, 16)
+        } else if part.starts_with('0') {
+            (part, 8)
+        } else {
+            (part, 10)
+        };
+        if !digits.as_bytes().first()?.is_ascii_hexdigit() {
+            return None;
+        }
+        let value = u32::from_str_radix(digits, radix).ok()?;
+        if parts.peek().is_none() {
+            return (value <= (u32::MAX >> (32 - bits_left))).then_some(result | value);
+        }
+        if bits_left == 8 || value > 255 {
+            return None;
+        }
+        bits_left -= 8;
+        result |= value << bits_left;
+    }
+    None
+}
+
+/// # Safety
+/// src must point to a readable NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn inet_addr(src: *const c_char) -> u32 {
+    unsafe { CStr::from_ptr(src) }.to_str().ok()
+        .and_then(network_number).map(u32::to_be).unwrap_or(u32::MAX)
+}
+
+#[repr(C)]
+pub struct InAddr {
+    pub s_addr: u32,
+}
+
+static mut IPV4_TEXT: [c_char; 16] = [0; 16];
+
+/// # Safety
+/// Callers must serialize access to the shared result buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn inet_ntoa(address: InAddr) -> *mut c_char {
+    unsafe { __dcpu32_inet_ntoa_word(address.s_addr) }
+}
+
+/// # Safety
+/// Callers must serialize access to the shared result buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __dcpu32_inet_ntoa_word(address: u32) -> *mut c_char {
+    let text = ptr::addr_of_mut!(IPV4_TEXT).cast();
+    unsafe { inet_ntop(AF_INET, ptr::addr_of!(address).cast(), text, 16).cast_mut() }
+}
