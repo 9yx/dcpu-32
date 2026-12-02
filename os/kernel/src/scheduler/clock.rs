@@ -3,7 +3,7 @@ use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPER
 use dcpu32_os_abi::{
     signal::{SIGALRM, SIGWAIT_INFO}, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
     process::SNAPSHOT, FORK_CALLER, PROCESS_CPU_CLOCK, PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
-    sync::{NO_DEADLINE, RELEASE_WORD, WAIT_WORD, WAKE_WORD},
+    sync::{NO_DEADLINE, RELEASE_WORD, WAIT_WORD, WAIT_WORD_RELEASE, WAKE_WORD},
     RECEIVE_REALTIME_DEADLINE, TIMER_CREATE, TIMER_GETOVERRUN, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
 
@@ -33,7 +33,8 @@ impl Context {
     }
 
     fn timed_word_wait(&self) -> bool {
-        self.regs[EX] == WAIT_WORD && self.regs[super::C] != NO_DEADLINE
+        self.regs[EX] == WAIT_WORD_RELEASE
+            || (self.regs[EX] == WAIT_WORD && self.regs[super::C] != NO_DEADLINE)
     }
 }
 

@@ -19,6 +19,8 @@ dcpu32_user::entry!(run);
 mod named_semaphores;
 #[path = "probes/pthread_mutex.rs"]
 mod pthread_mutex;
+#[path = "probes/pthread_condition.rs"]
+mod pthread_condition;
 
 const PAGE: usize = PAGE_SIZE as usize;
 const RW: u32 = PROT_READ | PROT_WRITE;
@@ -162,6 +164,7 @@ fn run() -> i32 {
     shared_waits();
     named_semaphores::check();
     pthread_mutex::check();
+    pthread_condition::check();
     write(1, b"POSIX semaphores ok\n").unwrap();
     0
 }

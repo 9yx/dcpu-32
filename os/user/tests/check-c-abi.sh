@@ -67,6 +67,10 @@ _Static_assert(sizeof(pthread_mutex_t) == 12 && _Alignof(pthread_mutex_t) == 4 &
                sizeof(pthread_mutexattr_t) == 8 &&
                _Generic(&pthread_mutex_timedlock, int (*)(pthread_mutex_t *, const struct timespec *): 1, default: 0),
                "POSIX mutex ABI");
+_Static_assert(sizeof(pthread_cond_t) == 8 && _Alignof(pthread_cond_t) == 4 &&
+               sizeof(pthread_condattr_t) == 8 &&
+               _Generic(&pthread_cond_clockwait, int (*)(pthread_cond_t *, pthread_mutex_t *, clockid_t, const struct timespec *): 1, default: 0),
+               "POSIX condition variable ABI");
 #include <sched.h>
 _Static_assert(_Generic(&sched_yield, int (*)(void): 1, default: 0) &&
                sizeof(struct sched_param) == sizeof(int), "base scheduling ABI");

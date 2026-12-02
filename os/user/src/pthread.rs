@@ -19,6 +19,25 @@ const WAITERS: u32 = 1 << 31;
 const DESTROYED: u32 = WAITERS;
 const NORMAL_OWNER: u32 = 1;
 
+mod condition;
+pub use condition::{CondAttr, Condvar};
+
+fn word_clock(clock: i32) -> Result<u32, u32> {
+    match clock {
+        CLOCK_REALTIME => Ok(REALTIME),
+        CLOCK_MONOTONIC => Ok(MONOTONIC),
+        _ => Err(EINVAL),
+    }
+}
+
+fn absolute_micros(deadline: Timespec) -> Result<u64, u32> {
+    match time::to_micros(Timespec::new(deadline.tv_sec.max(0), deadline.tv_nsec), true) {
+        Ok(_) if deadline.tv_sec < 0 => Ok(0),
+        Err(EOVERFLOW) => Ok(u64::MAX),
+        result => result,
+    }
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct MutexAttr {
@@ -98,12 +117,7 @@ impl Mutex {
     }
 
     pub fn clock_lock(&self, clock: i32, deadline: Timespec) -> Result<(), u32> {
-        let clock = match clock {
-            CLOCK_REALTIME => REALTIME,
-            CLOCK_MONOTONIC => MONOTONIC,
-            _ => return Err(EINVAL),
-        };
-        self.acquire(clock, Some(deadline))
+        self.acquire(word_clock(clock)?, Some(deadline))
     }
 
     fn owner_id(&self) -> Result<u32, u32> {
@@ -141,12 +155,7 @@ impl Mutex {
             result => return result,
         }
         let deadline = match deadline {
-            Some(time) => match time::to_micros(Timespec::new(time.tv_sec.max(0), time.tv_nsec), true) {
-                Ok(_) if time.tv_sec < 0 => 0,
-                Ok(value) => value,
-                Err(EOVERFLOW) => u64::MAX,
-                Err(errno) => return Err(errno),
-            },
+            Some(time) => absolute_micros(time)?,
             None => 0,
         };
         loop {

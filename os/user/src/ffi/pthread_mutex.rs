@@ -2,7 +2,7 @@ use core::ffi::c_int;
 
 use crate::{pthread::{Mutex, MutexAttr}, time::{Timespec, CLOCK_REALTIME}, EINVAL};
 
-fn status(result: Result<(), u32>) -> c_int {
+pub(super) fn status(result: Result<(), u32>) -> c_int {
     result.err().unwrap_or(0) as c_int
 }
 
