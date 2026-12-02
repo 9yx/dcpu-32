@@ -40,6 +40,7 @@ pub mod options;
 pub mod pattern;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod scanf;
+pub mod path_component;
 mod pathname;
 mod pipe;
 pub mod poll;

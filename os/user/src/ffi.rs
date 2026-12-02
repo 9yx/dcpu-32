@@ -15,6 +15,8 @@ pub use float_parse::{strtod, strtof, strtold, wcstod, wcstof, wcstold};
 mod group;
 mod integer;
 mod langinfo;
+mod libgen;
+pub use libgen::{basename, dirname};
 mod locale;
 mod multibyte;
 mod options;

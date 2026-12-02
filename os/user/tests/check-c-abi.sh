@@ -17,6 +17,9 @@ trap 'rm -rf "$tmp"' EXIT
 "${CC:-cc}" -m32 -std=c11 -Wall -Werror -nostdinc -ffreestanding \
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
 #include <unistd.h>
+#include <libgen.h>
+_Static_assert(_Generic(&basename, char *(*)(char *): 1, default: 0) &&
+               _Generic(&dirname, char *(*)(char *): 1, default: 0), "libgen function ABI");
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdalign.h>

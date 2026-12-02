@@ -527,7 +527,36 @@ fn max_integer_operations() {
     }
 }
 
+fn pathname_components() {
+    unsafe {
+        let errno = __dcpu_errno_location();
+        errno.write(ERANGE as i32);
+        for function in [basename, dirname as unsafe extern "C" fn(*mut c_char) -> *mut c_char] {
+            assert_eq!(CStr::from_ptr(function(ptr::null_mut())), c".");
+            assert_eq!(CStr::from_ptr(function([0u8].as_mut_ptr().cast())), c".");
+            let mut root = *b"//\0";
+            assert_eq!(CStr::from_ptr(function(root.as_mut_ptr().cast())), c"/");
+        }
+        let mut path = *b"/missing//\xff/../leaf///\0";
+        let result = dirname(path.as_mut_ptr().cast());
+        assert_eq!(result, path.as_mut_ptr().cast::<c_char>());
+        assert_eq!(CStr::from_ptr(result).to_bytes(), b"/missing//\xff/..");
+        let mut path = *b"nonexistent//\xff///\0";
+        let result = basename(path.as_mut_ptr().cast());
+        assert_eq!(result, path.as_mut_ptr().add(13).cast::<c_char>());
+        assert_eq!(CStr::from_ptr(result).to_bytes(), b"\xff");
+        let mut path = *b"leaf///\0";
+        assert_eq!(CStr::from_ptr(dirname(path.as_mut_ptr().cast())), c".");
+        let mut path = *b"///leaf///\0";
+        let root = dirname(path.as_mut_ptr().cast());
+        assert_eq!(root, path.as_mut_ptr().cast::<c_char>());
+        assert_eq!(CStr::from_ptr(root), c"/");
+        assert_eq!(errno.read(), ERANGE as i32);
+    }
+}
+
 fn run() -> i32 {
+    pathname_components();
     max_integer_operations();
     floating_conversions();
     copies_and_searches();

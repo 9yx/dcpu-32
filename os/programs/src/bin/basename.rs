@@ -6,13 +6,14 @@ use dcpu32_programs::{
     startup::Startup,
 };
 
+use dcpu32_user::path_component::last_component;
+
 dcpu32_programs::entry!(run);
 
 fn basename<'a>(path: &'a [u8], suffix: &[u8]) -> &'a [u8] {
-    let Some(end) = path.iter().rposition(|&byte| byte != b'/') else {
+    let Some(name) = last_component(path) else {
         return if path.is_empty() { b"" } else { b"/" };
     };
-    let name = path[..=end].rsplit(|&byte| byte == b'/').next().unwrap();
     if name == suffix {
         name
     } else {

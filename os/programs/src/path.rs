@@ -1,13 +1,6 @@
 //! Byte-oriented pathname operations shared by guest utilities.
 
-/// Return the prefix ending in the preceding component, if one exists.
-/// Keep internal separators and literal dot components for filesystem lookup.
-pub fn parent_component(path: &[u8]) -> Option<&[u8]> {
-    let last = path.iter().rposition(|&byte| byte != b'/')?;
-    let slash = path[..last].iter().rposition(|&byte| byte == b'/')?;
-    let end = path[..slash].iter().rposition(|&byte| byte != b'/')?;
-    Some(&path[..=end])
-}
+pub use dcpu32_user::path_component::parent_component;
 
 /// Build an absolute logical path, checking each directory discarded by `..`.
 /// Reserve the final byte for the pathname terminator.
