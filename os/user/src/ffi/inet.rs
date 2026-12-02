@@ -15,8 +15,8 @@ pub static IN6ADDR_ANY: [u8; 16] = Ipv6Addr::UNSPECIFIED.octets();
 #[unsafe(export_name = "in6addr_loopback")]
 pub static IN6ADDR_LOOPBACK: [u8; 16] = Ipv6Addr::LOCALHOST.octets();
 
-const AF_INET: c_int = 2;
-const AF_INET6: c_int = 10;
+pub(super) const AF_INET: c_int = 2;
+pub(super) const AF_INET6: c_int = 10;
 
 /// # Safety
 /// For a supported family, src is a C string and dst holds the family’s address.
@@ -39,9 +39,19 @@ pub unsafe extern "C" fn inet_pton(family: c_int, src: *const c_char, dst: *mut 
     1
 }
 
-struct AddressText {
-    bytes: [u8; 46],
+pub(super) struct AddressText {
+    bytes: [u8; 64],
     len: usize,
+}
+
+impl AddressText {
+    pub(super) fn format(args: fmt::Arguments<'_>) -> Self {
+        let mut text = Self { bytes: [0; 64], len: 0 };
+        text.write_fmt(args).expect("numeric address and scope fit in 64 bytes");
+        text
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] { &self.bytes[..self.len] }
 }
 
 impl Write for AddressText {
@@ -67,8 +77,8 @@ pub unsafe extern "C" fn inet_ntop(
             return ptr::null();
         }
     };
-    let mut text = AddressText { bytes: [0; 46], len: 0 };
-    if write!(text, "{addr}").is_err() || text.len >= capacity as usize {
+    let text = AddressText::format(format_args!("{addr}"));
+    if text.len >= capacity as usize {
         failure(ENOSPC as c_int);
         return ptr::null();
     }

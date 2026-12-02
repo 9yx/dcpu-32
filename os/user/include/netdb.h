@@ -1,6 +1,15 @@
 #ifndef _DCPU32_NETDB_H
 #define _DCPU32_NETDB_H
 
+#include <sys/socket.h>
+
+#define NI_NUMERICHOST 1
+#define NI_NUMERICSERV 2
+#define NI_NOFQDN 4
+#define NI_NAMEREQD 8
+#define NI_DGRAM 16
+#define NI_NUMERICSCOPE 32
+
 #define EAI_BADFLAGS (-1)
 #define EAI_NONAME (-2)
 #define EAI_AGAIN (-3)
@@ -28,6 +37,8 @@ struct servent {
 #ifdef __cplusplus
 extern "C" {
 #endif
+int getnameinfo(const struct sockaddr *address, socklen_t address_length,
+                char *node, socklen_t node_length, char *service, socklen_t service_length, int flags);
 const char *gai_strerror(int ecode);
 struct servent *getservent(void);
 struct servent *getservbyname(const char *name, const char *proto);

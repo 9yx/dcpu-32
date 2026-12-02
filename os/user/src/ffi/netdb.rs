@@ -1,6 +1,6 @@
 //! Guest network database ABI and shared record storage.
 use core::{ffi::{c_char, c_int}, mem::{size_of, MaybeUninit}, ptr, slice};
-use crate::{accounts::Cursor, pread, protocols, EOVERFLOW, ERANGE};
+use crate::{accounts::Cursor, close, open, pread, protocols, ENOENT, EOVERFLOW, ERANGE, O_CLOEXEC, O_CLOFORK, O_RDONLY};
 
 pub(super) const EAI_BADFLAGS: c_int = -1;
 pub(super) const EAI_NONAME: c_int = -2;
@@ -92,6 +92,35 @@ pub(super) unsafe fn pack(address: *mut u8, used: usize, capacity: usize, end: u
         address.add(end).write(0);
         Ok(aliases)
     }
+}
+
+/// A lookup owns its descriptor and scratch space independently of enumeration.
+pub(super) fn lookup(path: &[u8], mut visit: impl FnMut(&[u8]) -> Result<bool, u32>) -> Result<bool, u32> {
+    let fd = match open(path, O_RDONLY | O_CLOEXEC | O_CLOFORK) {
+        Err(ENOENT) => return Ok(false),
+        result => result?,
+    };
+    let mut local = [0u8; 512];
+    let mut heap = ptr::null_mut();
+    let mut buffer = local.as_mut_ptr();
+    let mut size = local.len();
+    let result = loop {
+        let result = unsafe { scan(fd, 0, buffer.cast(), size, &mut |line, used, _| {
+            let bytes = slice::from_raw_parts(line.cast(), used);
+            let text = bytes.split(|&b| b == b'#').next().unwrap();
+            Ok(visit(text)?.then_some(()))
+        }) };
+        match result {
+            Err(ERANGE) => match unsafe { super::allocation::grow_buffer(heap, size + 1) } {
+                Ok((grown, capacity)) => { heap = grown; buffer = grown; size = capacity; }
+                Err(error) => break Err(error),
+            },
+            result => break result.map(|record| record.is_some()),
+        }
+    };
+    unsafe { crate::allocator::release(heap) };
+    let closed = close(fd);
+    result.and_then(|found| closed.map(|()| found))
 }
 
 unsafe fn scan<T>(fd: i32, start: i64, storage: *mut c_char, size: usize, parse: &mut impl FnMut(*mut c_char, usize, usize) -> Result<Option<T>, u32>)
