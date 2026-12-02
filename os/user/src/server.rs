@@ -324,6 +324,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     pub fn complete_shared_memory_reply(&mut self, caller: u32, request: Message, reply: Message) -> Result<(), u32> {
         let exec = self.shared_exec_prepared.take() == Some(caller);
         if reply[0] == 0 {
+            if exec {
+                self.reset_process_transfers(caller);
+                self.finish_file_releases();
+            }
             if let Some(queues) = &mut self.named_queues {
                 let slot = task_slot(caller).ok_or(EINVAL)?;
                 if request[0] == FORK {
@@ -804,8 +808,21 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.request(caller, request, put, get).expect("immediate reply")
     }
 
+    fn reset_process_transfers(&mut self, pid: u32) {
+        for (endpoint_slot, transfer) in self.transfers.iter_mut().enumerate() {
+            if transfer.process == pid {
+                transfer.reset(&mut self.fs, &mut self.files);
+                self.pending_fifo &= !(1 << endpoint_slot);
+                self.pending_io &= !(1 << endpoint_slot);
+            }
+        }
+    }
+
     pub fn process_exited(&mut self, pid: u32) {
         if let Some(slot) = task_slot(pid) {
+            if self.processes[slot].pid == pid {
+                self.reset_process_transfers(pid);
+            }
             let process = &mut self.processes[slot];
             if process.pid == pid {
                 process.descriptors.close_all(&mut self.files);
@@ -813,13 +830,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     self.fs.release_remote(handle);
                 }
                 process.cwd = WorkingDirectory::ROOT;
-                for (endpoint_slot, transfer) in self.transfers.iter_mut().enumerate() {
-                    if transfer.process == pid {
-                        transfer.reset(&mut self.fs, &mut self.files);
-                        self.pending_fifo &= !(1 << endpoint_slot);
-                        self.pending_io &= !(1 << endpoint_slot);
-                    }
-                }
                 process.socket_wait = None;
                 process.socket_deadline = None;
                 process.lock_wait = None;
@@ -3190,6 +3200,22 @@ mod tests {
         assert_eq!(call(&mut server, 3, [PIPE_WRITE_CHUNK | 2 << 16, 0, 0x4241, 0]), Some([0, 2, 0, 0]));
         assert_eq!(call(&mut server, 1, [READ | 2 << 16, 6, 0, 0]), Some([0, READ_PIPE | 2, 0x4241, 0]));
         assert_eq!(call(&mut server, 1, read), Some([crate::EAGAIN, 0, 0, 0]));
+    }
+
+    #[test]
+    fn accepted_exec_clears_sibling_transfers_and_keeps_process_descriptors() {
+        let mut server = Server::new();
+        let call = |server: &mut Server<'_>, endpoint, request| {
+            server.request_for_process(endpoint, 1, request, |_| panic!(), |_| panic!())
+        };
+        assert_eq!(call(&mut server, 1, [PIPE, 0, 0, 0]), Some([0, 3, 4, 0]));
+        assert_eq!(call(&mut server, 3, [READ | 1 << 16, 3, 0, 0]), None);
+        server.shared_exec_prepared = Some(1);
+        server.complete_shared_memory_reply(1, [EXEC_ARGS, 0, 0, 0], [0; 4]).unwrap();
+        assert!(!server.cancel_io(3));
+        assert_eq!(call(&mut server, 1, [WRITE | 1 << 16, 4, 42, 0]), Some([0, 1, 0, 0]));
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(call(&mut server, 1, [READ | 1 << 16, 3, 0, 0]), Some([0, READ_PIPE | 1, 42, 0]));
     }
 
     #[test]

@@ -30,6 +30,11 @@ impl CpuTimes {
     pub(super) fn total_us(self) -> u64 {
         self.user.saturating_add(self.system)
     }
+
+    pub(super) fn merge_task(&mut self, times: Self) {
+        self.user = self.user.saturating_add(times.user);
+        self.system = self.system.saturating_add(times.system);
+    }
 }
 
 #[derive(Clone, Copy)]

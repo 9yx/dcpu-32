@@ -112,7 +112,7 @@ impl ChildStatus {
 }
 
 pub(super) fn listed(task: &Task) -> bool {
-    !matches!(task.state, State::Dead | State::ForkPending)
+    task.pid == task.process_id && !matches!(task.state, State::Dead | State::ForkPending)
 }
 
 fn process_detail(task: &Task) -> ProcessDetail {

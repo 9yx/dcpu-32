@@ -495,19 +495,21 @@ impl Kernel {
     }
 
     fn terminate(&mut self, status: ChildStatus) {
-        let dead = self.current;
-        self.delete_task_timers(dead);
-        self.clear_delay(dead);
-        self.alarming &= !(1 << dead);
-        let pid = self.tasks[dead].pid;
+        let process = self.tasks[self.current].process_id;
+        let dead = task_slot(process).expect("live task has a process slot");
+        debug_assert_eq!(self.tasks[dead].pid, process);
         let linked_jobs = self.linked_stopped_groups();
+        if matches!(self.system_charge, Some(SystemCharge::Process(slot)) if slot == self.current) {
+            self.system_charge = Some(SystemCharge::Process(dead));
+        }
+        self.retire_sibling_tasks(dead);
         let adopter = if dead != 0 && self.tasks[0].alive() {
             1
         } else {
             0
         };
         for task in &mut self.tasks {
-            if task.parent == pid {
+            if task.parent == process {
                 if matches!(task.state, State::Zombie(_)) {
                     task.release();
                 } else {
@@ -516,19 +518,9 @@ impl Kernel {
                 }
             }
         }
-        self.retire_task(dead);
+        self.drop_task_execution(dead);
         self.record_child_exit(dead, status);
 
-        if dead == SERVER || self.reply_owner[SERVER] == Some(dead) {
-            match self.prepared.take() {
-                Some(Prepared::Fork(slot)) => {
-                    self.retire_task(slot);
-                    self.tasks[slot].release();
-                }
-                Some(Prepared::Exec(image)) => self.retire_address_space(image.root),
-                None => {}
-            }
-        }
         if dead == SERVER {
             self.deferred_interrupts = 0;
             for task in &mut self.tasks {
@@ -537,10 +529,9 @@ impl Kernel {
                 }
             }
         } else if !self.is_service(dead) {
-            self.exited[dead] = pid;
+            self.exited[dead] = process;
         }
 
-        self.close_calls(dead, pid);
         self.notify_orphaned_groups(linked_jobs);
         if !self.is_service(dead) {
             self.wake_posix_receiver();
@@ -557,6 +548,37 @@ impl Kernel {
                 }
             }
         }
+    }
+
+    fn retire_sibling_tasks(&mut self, leader: usize) {
+        let process = self.tasks[leader].process_id;
+        for sibling in 0..self.slot_end {
+            if sibling != leader && self.tasks[sibling].process_id == process {
+                let times = self.tasks[sibling].cpu_times;
+                self.tasks[leader].cpu_times.merge_task(times);
+                self.drop_task_execution(sibling);
+                self.tasks[sibling].release();
+            }
+        }
+    }
+
+    fn drop_task_execution(&mut self, slot: usize) {
+        self.delete_task_timers(slot);
+        self.clear_delay(slot);
+        self.alarming &= !(1 << slot);
+        self.deferred_interrupts &= !(1 << slot);
+        self.retire_task(slot);
+        if slot == SERVER || self.reply_owner[SERVER] == Some(slot) {
+            match self.prepared.take() {
+                Some(Prepared::Fork(child)) => {
+                    self.retire_task(child);
+                    self.tasks[child].release();
+                }
+                Some(Prepared::Exec(image)) => self.retire_address_space(image.root),
+                None => {}
+            }
+        }
+        self.close_calls(slot, self.tasks[slot].pid);
     }
 
     fn close_calls(&mut self, dead: usize, pid: u32) {
@@ -598,6 +620,9 @@ impl Kernel {
         let Some(caller) = self.transaction_owner() else {
             return;
         };
+        if self.tasks[caller].pid != self.tasks[caller].process_id {
+            return self.tasks[SERVER].error(EPERM);
+        }
         let server = &self.tasks[SERVER].frame;
         let [image, image_len, args, args_len] = server.payload();
         let request = ExecRequest {
@@ -873,6 +898,7 @@ impl Kernel {
                 self.tasks[slot].frame.complete(0, SERVER_PID, words);
             }
             Some(Prepared::Exec(image)) if words[0] == 0 => {
+                self.retire_sibling_tasks(slot);
                 self.delete_task_timers(slot);
                 self.retire_task(slot);
                 self.tasks[slot].frame = Context::launch(image.root, image.pc, image.sp, image.start_block);
@@ -3698,6 +3724,66 @@ mod tests {
         registers[TP] = NEW_IMAGE.sp - 16;
         registers[SP] = NEW_IMAGE.sp - 32;
         assert_eq!(process.frame.regs, registers);
+    }
+
+    #[test]
+    fn exit_from_a_sibling_reaps_one_process_and_discards_group_ipc() {
+        let mut kernel = boot();
+        let (leader, pid) = fork(&mut kernel, CLIENT);
+        let (caller, caller_tid) = fork(&mut kernel, CLIENT);
+        let (blocked, blocked_tid) = fork(&mut kernel, CLIENT);
+        let root = kernel.tasks[leader].frame.root;
+        for sibling in [caller, blocked] {
+            kernel.tasks[sibling].process_id = pid;
+            kernel.tasks[sibling].frame.root = root;
+        }
+        assert_eq!(kernel.process_slot(caller_tid), None);
+        run(&mut kernel, blocked, 1, SERVER_PID, [81; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, DEFER_REPLY, blocked_tid, [0; 4]);
+        kernel.deferred_interrupts |= 1 << blocked;
+        run(&mut kernel, leader, 1, SERVER_PID, [82; 4]);
+        assert_eq!(kernel.pending_count, 1);
+        run(&mut kernel, caller, 0, 7, [0; 4]);
+        assert_eq!(kernel.tasks[leader].state, State::Zombie(ChildStatus::Exited(7)));
+        assert_eq!(kernel.tasks[caller].state, State::Dead);
+        assert_eq!(kernel.tasks[blocked].state, State::Dead);
+        assert_eq!((kernel.pending_count, kernel.deferred_interrupts), (0, 0));
+        let mut retired = std::vec::Vec::new();
+        kernel.release_retired(|address| retired.push(address));
+        assert_eq!(retired, [root]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [pid, 0, 0, 0]);
+        assert!(kernel.exited.iter().all(|&id| id == 0));
+        run(&mut kernel, CLIENT, WAITPID, pid, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [pid, 7 << 8, 0, 0]);
+        run(&mut kernel, CLIENT, WAITPID, blocked_tid, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], ECHILD);
+    }
+
+    #[test]
+    fn successful_exec_retires_sibling_contexts_without_a_process_exit() {
+        let mut kernel = boot();
+        let pid = kernel.tasks[CLIENT].pid;
+        let root = kernel.tasks[CLIENT].frame.root;
+        let (sibling, endpoint) = fork(&mut kernel, CLIENT);
+        kernel.tasks[sibling].frame.root = root;
+        kernel.tasks[sibling].process_id = pid;
+        run(&mut kernel, sibling, 1, SERVER_PID, [81; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, DEFER_REPLY, endpoint, [0; 4]);
+
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [66; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        exec(&mut kernel, pid, |_| Ok(NEW_IMAGE));
+        run(&mut kernel, SERVER, 3, pid, [0; 4]);
+        assert_eq!(kernel.tasks[sibling].state, State::Dead);
+        assert_eq!(kernel.tasks[CLIENT].frame.root, NEW_IMAGE.root);
+        assert_eq!(kernel.tasks[CLIENT].process_id, pid);
+        assert!(kernel.exited.iter().all(|&id| id == 0));
+        let mut retired = std::vec::Vec::new();
+        kernel.release_retired(|address| retired.push(address));
+        assert_eq!(retired, [root]);
     }
 
     #[test]
