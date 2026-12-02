@@ -185,3 +185,32 @@ macro_rules! scale_functions {
 scale_functions!(f32, 23, 0xff, ldexpf, scalbnf, scalblnf);
 scale_functions!(f64, 52, 0x7ff, ldexp, scalbn, scalbln);
 scale_functions!(f64, 52, 0x7ff, ldexpl, scalbnl, scalblnl);
+
+macro_rules! next_functions {
+    ($float:ty, $after:ident, $toward:ident) => {
+        #[no_mangle]
+        pub extern "C" fn $after(x: $float, y: $float) -> $float {
+            $toward(x, f64::from(y))
+        }
+
+        #[no_mangle]
+        pub extern "C" fn $toward(x: $float, y: f64) -> $float {
+            use core::cmp::Ordering::*;
+            // long double has binary64 precision, even when x is binary32.
+            let next = match f64::from(x).partial_cmp(&y) {
+                Some(Less) => x.next_up(),
+                Some(Greater) => x.next_down(),
+                Some(Equal) => return y as $float,
+                None => return <$float>::NAN,
+            };
+            if next.is_subnormal() || next == 0.0 || (next.is_infinite() && x.is_finite()) {
+                super::failure(crate::ERANGE as i32);
+            }
+            next
+        }
+    };
+}
+
+next_functions!(f32, nextafterf, nexttowardf);
+next_functions!(f64, nextafter, nexttoward);
+next_functions!(f64, nextafterl, nexttowardl);

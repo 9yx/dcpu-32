@@ -115,6 +115,12 @@ long double scalbnl(long double x, int exp);
 float scalblnf(float x, long exp);
 double scalbln(double x, long exp);
 long double scalblnl(long double x, long exp);
+float nextafterf(float x, float y);
+double nextafter(double x, double y);
+long double nextafterl(long double x, long double y);
+float nexttowardf(float x, long double y);
+double nexttoward(double x, long double y);
+long double nexttowardl(long double x, long double y);
 #ifdef __cplusplus
 }
 #endif

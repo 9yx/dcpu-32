@@ -90,7 +90,35 @@
     if (value != minimum) _Exit(78); \
 } while (0)
 
+#define CHECK_NEIGHBOR(type, suffix, prefix) do { \
+    type (*volatile after)(type, type) = nextafter##suffix; \
+    type (*volatile toward)(type, long double) = nexttoward##suffix; \
+    const type tiny = prefix##_TRUE_MIN; \
+    errno = EINVAL; \
+    if (after(1, INFINITY) != 1 + prefix##_EPSILON || \
+        toward(-1, INFINITY) != -1 + prefix##_EPSILON / 2 || \
+        after(INFINITY, 0) != prefix##_MAX || toward(-INFINITY, 0) != -prefix##_MAX || \
+        !signbit(after(0.0, -0.0)) || signbit(toward(-0.0, 0.0L)) || \
+        !isnan(after(NAN, 1)) || !isnan(toward(1, NAN)) || errno != EINVAL) _Exit(77); \
+    if (after(INFINITY, INFINITY) != INFINITY || errno != EINVAL) _Exit(76); \
+    errno = 0; \
+    if (after(0, -1) != -tiny || errno != ERANGE) _Exit(75); \
+    errno = 0; \
+    type zero = toward(-tiny, 1); \
+    if (zero != 0 || !signbit(zero) || errno != ERANGE) _Exit(74); \
+    errno = 0; \
+    if (after(prefix##_MIN, 0) != prefix##_MIN - tiny || errno != ERANGE) _Exit(73); \
+    errno = 0; \
+    if (toward(-prefix##_MAX, -INFINITY) != -INFINITY || errno != ERANGE) _Exit(72); \
+} while (0)
+
 void _start(void) {
+    CHECK_NEIGHBOR(float, f, FLT);
+    CHECK_NEIGHBOR(double, , DBL);
+    CHECK_NEIGHBOR(long double, l, LDBL);
+    float (*volatile toward_float)(float, long double) = nexttowardf;
+    if (toward_float(1, 0x1.0000000000001p0L) != 1 + FLT_EPSILON ||
+        toward_float(1, 0x1.fffffffffffffp-1L) != 1 - FLT_EPSILON / 2) _Exit(71);
     CHECK_SCALE(float, f, FLT);
     CHECK_SCALE(double, , DBL);
     CHECK_SCALE(long double, l, LDBL);
