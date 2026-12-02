@@ -130,9 +130,15 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut noclobber = false;
     let mut noglob = false;
     let mut pipefail = false;
+    let mut pass = InputPass::Execute;
     while let Some(flag) = args.peek().copied() {
         if apply_short_options(flag, &mut noclobber, &mut noglob) {
             args.next();
+            continue;
+        }
+        if matches!(flag, b"-n" | b"+n") {
+            args.next();
+            pass = if flag == b"-n" { InputPass::Validate } else { InputPass::Execute };
             continue;
         }
         if !matches!(flag, b"-o" | b"+o") {
@@ -141,6 +147,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         args.next();
         match args.next() {
             Some(b"noclobber") => noclobber = flag == b"-o",
+            Some(b"noexec") => pass = if flag == b"-o" { InputPass::Validate } else { InputPass::Execute },
             Some(b"pipefail") => pipefail = flag == b"-o",
             Some(b"noglob") => noglob = flag == b"-o",
             _ => return usage(),
@@ -206,9 +213,9 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         execution_depth: 0,
     };
     let status = match invocation {
-        Invocation::Script(script) => shell.script(script),
-        Invocation::File(file) => shell.file(file),
-        Invocation::Stdin(prompt) => shell.stream(0, prompt),
+        Invocation::Script(script) => shell.script(script, pass),
+        Invocation::File(file) => shell.file(file, pass),
+        Invocation::Stdin(prompt) => shell.stream(0, prompt, pass),
     };
     foreground::hang_up(&mut shell.jobs);
     i32::from(status)
@@ -221,7 +228,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-C] [-f] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
+    diagnostic(NAME, b"", b"usage: sh [-C] [-f] [-n] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
@@ -275,9 +282,9 @@ impl Shell<'_> {
         }
     }
 
-    fn file(&mut self, path: &[u8]) -> u8 {
+    fn file(&mut self, path: &[u8], pass: InputPass) -> u8 {
         match source::open_script(path) {
-            Ok(input) => self.read_commands(CommandInput::File(input), false, false),
+            Ok(input) => self.read_input(CommandInput::File(input), false, false, pass),
             Err(_) => {
                 diagnostic(NAME, path, b"cannot open script");
                 self.status = 127;
@@ -287,12 +294,12 @@ impl Shell<'_> {
         self.status
     }
 
-    fn script(&mut self, script: &[u8]) -> u8 {
-        self.read_commands(CommandInput::Bytes(script.iter()), false, false);
+    fn script(&mut self, script: &[u8], pass: InputPass) -> u8 {
+        self.read_input(CommandInput::Bytes(script.iter()), false, false, pass);
         self.status
     }
 
-    fn stream(&mut self, fd: i32, prompt: bool) -> u8 {
+    fn stream(&mut self, fd: i32, prompt: bool, pass: InputPass) -> u8 {
         if prompt {
             if sigaction(SIGINT, Some(SigAction::handler(interrupt_prompt, 0, 0))).is_err() {
                 return 1;
@@ -305,7 +312,8 @@ impl Shell<'_> {
                 return 1;
             }
         }
-        self.read_commands(CommandInput::Descriptor(fd), prompt, prompt);
+        let pass = if prompt { InputPass::Execute } else { pass };
+        self.read_input(CommandInput::Descriptor(fd), prompt, prompt, pass);
         self.status
     }
 

@@ -92,6 +92,16 @@ else
 fi
 sh -fC -c 'saved=$-; set +Cf; printf "off=<%s>\n" "$-"; set "-$saved" -- -operand; printf "restored=<%s> arg=<%s>\n" "$-" "$1"'
 sh -Cf +fC -c 'printf "startup=<%s>\n" "$-"'
+sh -n /syntax-check
+printf 'valid=%s\n' "$?"
+sh -o noexec -s </syntax-error
+printf 'invalid=%s\n' "$?"
+sh -n -c 'printf lost >/tmp/noexec; exit 19'
+printf 'string=%s\n' "$?"
+test -f /tmp/noexec
+printf 'file-present=%s\n' "$?"
+sh -n +o noexec -c 'exit 19'
+printf 'execute=%s\n' "$?"
 """
 expected = b"""$ sh /checks
 function:direct
@@ -147,6 +157,12 @@ fifo=<through>
 off=<>
 restored=<Cf> arg=<-operand>
 startup=<>
+valid=0
+sh: syntax error: unexpected end of input
+invalid=2
+string=0
+file-present=1
+execute=19
 $ exit 0
 console: stopped
 """
@@ -174,6 +190,8 @@ printf 'redirected\n'
 """
         for name, contents, mode in (("checks", checks, 0o644), ("usr/bin/report", report, 0o755),
                                      ("tools/report", report, 0o755), ("redirect", redirect, 0o644),
+                                     ("syntax-check", b"if true; then\n printf '%s' $(printf lost >/tmp/noexec) >/tmp/noexec\nfi\nexit 19\n", 0o644),
+                                     ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
                                      ("blocked", b"exit 0\n", 0o644)):
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)

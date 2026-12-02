@@ -85,7 +85,7 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         evaluating: context.evaluating,
         execution_depth: context.execution_depth + 1,
     };
-    exit(i32::from(shell.script(source)))
+    exit(i32::from(shell.script(source, super::InputPass::Execute)))
 }
 
 // Keep newlines pending until a following byte proves they aren't trailing.
