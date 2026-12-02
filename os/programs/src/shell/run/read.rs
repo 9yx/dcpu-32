@@ -3,12 +3,13 @@
 use super::Shell;
 use super::super::{
     read_fields,
-    syntax::{MAX_ARGS, MAX_LINE},
+    syntax::MAX_ARGS,
     variables::{valid_name, Edits},
 };
 use crate::io::{diagnostic, read_byte};
 use dcpu32_user::{isatty, signal::SIGINT, EINTR};
 
+const RECORD_BYTES: usize = 2048; // _POSIX2_LINE_MAX
 const NAME: &[u8] = b"read";
 
 struct Options {
@@ -59,7 +60,7 @@ fn line(
     options: Options,
     interactive: bool,
     mut prompt: impl FnMut(),
-    bytes: &mut [u8; MAX_LINE],
+    bytes: &mut [u8; RECORD_BYTES],
     escaped: &mut [u8],
 ) -> Result<(usize, bool), InputError> {
     let mut len = 0;
@@ -125,8 +126,8 @@ pub(super) fn run<'a>(
         return 2;
     }
 
-    let mut bytes = [0; MAX_LINE];
-    let mut escaped = [0; MAX_LINE.div_ceil(8)];
+    let mut bytes = [0; RECORD_BYTES];
+    let mut escaped = [0; RECORD_BYTES.div_ceil(8)];
     let (len, terminated) = match line(options, shell.interactive, || shell.prompt(b"PS2", b"> ", temporary), &mut bytes, &mut escaped) {
         Ok(input) => input,
         Err(InputError::Descriptor(EINTR)) => return 128 + SIGINT as u8,

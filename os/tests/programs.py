@@ -1454,6 +1454,7 @@ unset IFS
 { while IFS= read -r item; do check-cwd --arguments "$item"; done; check-cwd --arguments "$item"; } </read-loop
 { read first; check-cwd --arguments "$first"; read -d : first; check-cwd --arguments "$first"; } </read-continued
 sh -s </read-stdin
+{ IFS= read -r value; check-cwd --arguments "$?" "${#value}"; read tail; check-cwd --arguments "$tail"; } </read-limit
 first=parent
 cat /read-single | { IFS= read -r first; check-cwd --arguments "$first"; }
 check-cwd --arguments "$first"
@@ -1468,7 +1469,8 @@ check-cwd --arguments "$first"
                 "read-loop": b"  first \\\n\nlast with no newline",
                 "read-continued": b"ab\\\ncd\nx\\:y:",
                 "read-stdin": b'IFS= read -r item\na line of data\ncheck-cwd --arguments "$item"\n',
-                "read-long": b"x" * 1025 + b"\nnext\n",
+                "read-limit": b"x" * 2048 + b"\nend\n",
+                "read-long": b"x" * 2049 + b"\nnext\n",
             }
             glob_cases = br"""
 cd /glob
@@ -2343,11 +2345,11 @@ test -f /too-big && test ! -e .mv-* && cat dest
                         b"[]\n[a,b]\n[, c ,]\n[,one,]\n"
                         b"[  left\\ part  middle  tail \t\\ \t]\n[]\n/\n"
                         b"[left\\]\n[a:b\nc]\ntail\n[  first \\]\n[]\n[last with no newline]\n[abcd]\n[xy]\n[a line of data]\n"
-                        b"[,one,]\n[parent]\n"
+                        b"[0]\n[2048]\n[end]\n[,one,]\n[parent]\n"
                         b"read: bad-name: invalid variable name or too many operands\n,one,\n"
                         b"read: input exceeds shell limits\n[parent]\n[next]\n$ exit\n")
             for image in shell_images:
-                expect(run(image, volume, 150_000_000, "--events", events), expected)
+                expect(run(image, volume, 600_000_000, "--events", events), expected)
             print("POSIX read passed with shared stdin, IFS, delimiters, backslashes, EOF and limits")
             commands = b"sh /glob-cases\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
