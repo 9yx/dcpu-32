@@ -53,6 +53,9 @@ typedef double double_t;
 #define MATH_ERREXCEPT 2
 #define math_errhandling MATH_ERRNO
 
+#define FP_ILOGB0 (-__INT_MAX__ - 1)
+#define FP_ILOGBNAN FP_ILOGB0
+
 #define FP_NAN 0
 #define FP_INFINITE 1
 #define FP_ZERO 2
@@ -223,6 +226,15 @@ long lroundl(long double x);
 long long llroundf(float x);
 long long llround(double x);
 long long llroundl(long double x);
+int ilogbf(float x);
+int ilogb(double x);
+int ilogbl(long double x);
+float logbf(float x);
+double logb(double x);
+long double logbl(long double x);
+float fdimf(float x, float y);
+double fdim(double x, double y);
+long double fdiml(long double x, long double y);
 #ifdef __cplusplus
 }
 #endif

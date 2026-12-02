@@ -363,7 +363,38 @@
     if (errno != EDOM) _Exit(5); \
 } while (0)
 
+#define CHECK_EXPONENT_DIFFERENCE(type, suffix, prefix) do { \
+    int (*volatile integer_exp)(type) = ilogb##suffix; \
+    type (*volatile float_exp)(type) = logb##suffix; \
+    type (*volatile dim)(type, type) = fdim##suffix; \
+    const type tiny = prefix##_TRUE_MIN; \
+    const int tiny_exponent = prefix##_MIN_EXP - prefix##_MANT_DIG; \
+    errno = EINVAL; \
+    if (integer_exp(-7) != 2 || float_exp(-7) != 2 || \
+        integer_exp(-tiny) != tiny_exponent || float_exp(3 * tiny) != tiny_exponent + 1 || \
+        integer_exp(prefix##_MAX) != prefix##_MAX_EXP - 1 || \
+        float_exp(prefix##_MIN) != prefix##_MIN_EXP - 1 || \
+        !isnan(float_exp(NAN)) || float_exp(-INFINITY) != INFINITY || errno != EINVAL) _Exit(100); \
+    if (dim(-2, -5) != 3 || dim(3 * tiny, tiny) != 2 * tiny || \
+        dim(2, 4) != 0 || signbit(dim(-0.0, 0.0)) || \
+        dim(-INFINITY, -INFINITY) != 0 || dim(INFINITY, 2) != INFINITY || \
+        !isnan(dim(INFINITY, NAN)) || errno != EINVAL) _Exit(101); \
+    errno = 0; \
+    if (float_exp(-0.0) != -INFINITY || errno != ERANGE) _Exit(102); \
+    errno = 0; \
+    if (integer_exp(0.0) != FP_ILOGB0 || errno != EDOM) _Exit(103); \
+    errno = 0; \
+    if (integer_exp(NAN) != FP_ILOGBNAN || errno != EDOM) _Exit(104); \
+    errno = 0; \
+    if (integer_exp(-INFINITY) != INT_MAX || errno != EDOM) _Exit(105); \
+    errno = 0; \
+    if (dim(prefix##_MAX, -prefix##_MAX) != INFINITY || errno != ERANGE) _Exit(106); \
+} while (0)
+
 void _start(void) {
+    CHECK_EXPONENT_DIFFERENCE(float, f, FLT);
+    CHECK_EXPONENT_DIFFERENCE(double, , DBL);
+    CHECK_EXPONENT_DIFFERENCE(long double, l, LDBL);
     CHECK_INTEGER_ROUNDING(float, f, FLT);
     CHECK_INTEGER_ROUNDING(double, , DBL);
     CHECK_INTEGER_ROUNDING(long double, l, LDBL);

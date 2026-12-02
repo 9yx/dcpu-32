@@ -1,5 +1,6 @@
 //! The DCPU-32 long double ABI is binary64. Reuse the linked binary64 routines.
 
+mod exponent;
 mod exponential;
 mod hyperbolic;
 mod power;
@@ -371,4 +372,25 @@ pub extern "C" fn sqrtl(x: f64) -> f64 {
 #[no_mangle]
 pub extern "C" fn fmal(x: f64, y: f64, z: f64) -> f64 {
     fma(x, y, z)
+}
+
+macro_rules! positive_difference {
+    ($float:ty, $fdim:ident) => {
+        #[no_mangle]
+        pub extern "C" fn $fdim(x: $float, y: $float) -> $float {
+            let result = builtins::$fdim(x, y);
+            if result.is_infinite() && x.is_finite() && y.is_finite() {
+                super::failure(crate::ERANGE as i32);
+            }
+            result
+        }
+    };
+}
+
+positive_difference!(f32, fdimf);
+positive_difference!(f64, fdim);
+
+#[no_mangle]
+pub extern "C" fn fdiml(x: f64, y: f64) -> f64 {
+    fdim(x, y)
 }
