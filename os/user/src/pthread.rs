@@ -117,10 +117,11 @@ pub unsafe fn create(
     result
 }
 
-/// A successful worker exit consumes the IPC call and never returns.
+/// Exit the calling thread. The final thread runs normal process termination.
 pub fn exit_worker(value: u32) -> Result<core::convert::Infallible, u32> {
     match crate::transport::call_words([crate::protocol::THREAD_EXIT, value, 0, 0]) {
         Err(errno) => Err(errno),
+        Ok([0, dcpu32_os_abi::process::EXIT_LAST_THREAD, 0, 0]) => crate::ffi::exit(0),
         Ok(_) => Err(EIO),
     }
 }

@@ -569,6 +569,11 @@ impl Kernel {
         let Some(slot) = self.transaction_owner() else { return; };
         let id = self.tasks[slot].pid;
         let process = self.tasks[slot].process_id;
+        let has_sibling = self.tasks[..self.slot_end].iter()
+            .any(|task| task.process_id == process && task.pid != id && task.alive());
+        if !has_sibling {
+            return self.reply(id, [0, process_abi::EXIT_LAST_THREAD, 0, 0], None);
+        }
         if id == process { return self.tasks[SERVER].error(EPERM); }
         if let Some((address, length)) = self.tasks[slot].stack_mapping {
             let request = VmRequest {

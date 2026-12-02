@@ -184,12 +184,36 @@ unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core:
     argument
 }
 
+fn check_last_thread_exit() {
+    static OUTPUT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+    extern "C" fn on_exit() {
+        let fd = OUTPUT.load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(write(fd, b"E"), Ok(1));
+    }
+
+    let (reader, writer) = dcpu32_user::pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(reader).unwrap();
+        OUTPUT.store(writer, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(unsafe { ffi::atexit(Some(on_exit)) }, 0);
+        dcpu32_user::pthread::exit_worker(123).unwrap();
+    }
+    close(writer).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    let mut marker = [0; 1];
+    assert_eq!(dcpu32_user::read(reader, &mut marker), Ok(1));
+    assert_eq!(marker, *b"E");
+    assert_eq!(dcpu32_user::read(reader, &mut marker), Ok(0));
+    close(reader).unwrap();
+}
+
 fn check_worker() {
     #[repr(align(16))]
     struct Stack([u8; 16384]);
     static mut STACK: Stack = Stack([0; 16384]);
     let stack = unsafe { core::ptr::addr_of_mut!(STACK.0).cast::<u8>() };
-    assert_eq!(dcpu32_user::pthread::exit_worker(0), Err(dcpu32_user::EPERM));
+    check_last_thread_exit();
     let path = b"/tmp/worker-io";
     let mut fd = dcpu32_user::open(path, O_CREAT | O_EXCL | O_RDWR).unwrap();
     let argument = core::ptr::addr_of_mut!(fd).cast();

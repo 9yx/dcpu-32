@@ -17,8 +17,10 @@ pub const START_DETACHED: u32 = 1;
 /// at or above C. Zero leaves stack ownership with the application.
 pub const START_STACK_PAGES_SHIFT: u32 = 8;
 pub const START_STACK_PAGES_MASK: u32 = 0xff << START_STACK_PAGES_SHIFT;
-/// POSIX service: complete the authenticated nonleader task's exit with B as its result.
+/// POSIX service: finish the caller's thread, or return EXIT_LAST_THREAD to its runtime.
 pub const EXIT_CALLER_THREAD: u32 = 98;
+/// Client reply in C: run normal process termination while the final stack is mapped.
+pub const EXIT_LAST_THREAD: u32 = 1;
 /// A identifies a nonleader task of the caller's process. B returns its exit value once.
 pub const JOIN_THREAD: u32 = 99;
 /// A identifies a nonleader task of the caller's process. Discard its result on exit.
