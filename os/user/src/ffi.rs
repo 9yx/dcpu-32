@@ -3,6 +3,7 @@
 mod account;
 mod allocation;
 mod array;
+mod atomic;
 mod calendar;
 mod command;
 mod ctype;
