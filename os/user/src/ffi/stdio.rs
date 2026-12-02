@@ -10,7 +10,7 @@ mod process;
 mod wide;
 pub use line::{getdelim, getline};
 pub use memory::fmemopen;
-pub use memstream::open_memstream;
+pub use memstream::{open_memstream, open_wmemstream};
 pub use print::*;
 pub use process::{pclose, popen};
 pub use wide::*;
@@ -65,7 +65,8 @@ enum Backing {
     Closed,
     Descriptor(c_int),
     Memory(memory::Memory),
-    Memstream(memstream::Memstream),
+    Memstream(memstream::Memstream<u8>),
+    WideMemstream(memstream::Memstream<super::multibyte::Wchar>),
 }
 
 /// Opaque C FILE, stored in its owning address space.
@@ -97,8 +98,10 @@ impl File {
 
     fn flush(&mut self, index: usize) -> Result<(), u32> {
         self.with_io(index, |state, io, buffer, _| state.flush(io, buffer))?;
-        if let Backing::Memstream(memory) = &self.backing {
-            memory.publish();
+        match &self.backing {
+            Backing::Memstream(memory) => memory.publish(),
+            Backing::WideMemstream(memory) => memory.publish(),
+            _ => {}
         }
         Ok(())
     }
@@ -191,8 +194,7 @@ impl Descriptor for Io<'_> {
                 unsafe { crate::client::read_into(*fd, bytes.as_mut_ptr().cast(), bytes.len()) }
             }
             Backing::Memory(buffer) => buffer.read(bytes),
-            Backing::Memstream(_) => Err(EBADF),
-            Backing::Closed => Err(EBADF),
+            Backing::Memstream(_) | Backing::WideMemstream(_) | Backing::Closed => Err(EBADF),
         }
     }
 
@@ -201,7 +203,7 @@ impl Descriptor for Io<'_> {
             Backing::Descriptor(fd) => crate::write(*fd, bytes),
             Backing::Memory(buffer) => buffer.write(bytes),
             Backing::Memstream(buffer) => buffer.write(bytes),
-            Backing::Closed => Err(EBADF),
+            Backing::WideMemstream(_) | Backing::Closed => Err(EBADF),
         }
     }
 
@@ -210,6 +212,7 @@ impl Descriptor for Io<'_> {
             Backing::Descriptor(fd) => crate::lseek(*fd, offset, whence),
             Backing::Memory(buffer) => buffer.seek(offset, whence),
             Backing::Memstream(buffer) => buffer.seek(offset, whence),
+            Backing::WideMemstream(buffer) => buffer.seek(offset, whence),
             Backing::Closed => Err(EBADF),
         }
     }
@@ -219,6 +222,7 @@ impl Descriptor for Io<'_> {
             Backing::Descriptor(fd) => crate::fstat(*fd).map(|info| info.st_size),
             Backing::Memory(buffer) => buffer.size(),
             Backing::Memstream(buffer) => Ok(buffer.length() as i64),
+            Backing::WideMemstream(buffer) => Ok(buffer.length() as i64),
             Backing::Closed => Err(EBADF),
         }
     }
@@ -238,7 +242,7 @@ fn flush_streams(lines_only: bool, except: Option<usize>) -> Result<(), u32> {
             if file.used && file.mode == Buffering::Line {
                 status = status.and(file.with_io(index, |state, io, buffer, _| state.flush_output(io, buffer)));
             }
-        } else if file.used || matches!(file.backing, Backing::Memstream(_)) {
+        } else if file.used || matches!(file.backing, Backing::Memstream(_) | Backing::WideMemstream(_)) {
             status = status.and(file.flush(index));
         }
     }
@@ -367,6 +371,12 @@ fn finish(file: &mut File, index: usize) -> Result<c_int, u32> {
             }
             Ok(())
         }
+        Backing::WideMemstream(buffer) => {
+            if flushed.is_err() {
+                buffer.discard();
+            }
+            Ok(())
+        }
         Backing::Closed => Err(EBADF),
     };
     let child = core::mem::take(&mut file.child);
@@ -406,7 +416,7 @@ pub unsafe extern "C" fn fflush(stream: *mut File) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn setvbuf(stream: *mut File, buffer: *mut c_char, mode: c_int, size: usize) -> c_int {
     report(with_file(stream, |file, _| {
-        if file.used || size > isize::MAX as usize {
+        if file.used || matches!(file.backing, Backing::WideMemstream(_)) || size > isize::MAX as usize {
             return Err(EINVAL);
         }
         file.mode = match mode {
@@ -598,7 +608,7 @@ fn tell(stream: *mut File) -> Result<i64, u32> {
         let append = match &file.backing {
             Backing::Descriptor(fd) => crate::fcntl(*fd, F_GETFL, 0)? as u32 & O_APPEND != 0,
             Backing::Memory(buffer) => buffer.append,
-            Backing::Memstream(_) => false,
+            Backing::Memstream(_) | Backing::WideMemstream(_) => false,
             Backing::Closed => return Err(EBADF),
         };
         let mut io = Io { backing: &mut file.backing, index, flush_lines: false };

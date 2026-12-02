@@ -1,11 +1,11 @@
 //! Wide input and output in the guest's single-byte C locale.
 
-use core::{ffi::c_int, ptr};
+use core::{ffi::c_int, ptr, slice};
 
-use crate::{encoding::encode_wide, ffi::{Wchar, Wint, WEOF}, EBADF, EILSEQ, EINVAL};
+use crate::{encoding::encode_wide, ffi::{wcslen, Wchar, Wint, WEOF}, EBADF, EILSEQ, EINVAL};
 
 use super::{
-    get_byte, report, stdin, stdout, with_file, with_oriented_file, write_bytes, File,
+    get_byte, report, stdin, stdout, with_file, with_oriented_file, write_bytes, Backing, File,
     Orientation, EOF, READ,
 };
 
@@ -77,6 +77,11 @@ fn output_byte(file: &mut File, wc: Wchar) -> Result<u8, u32> {
 #[no_mangle]
 pub unsafe extern "C" fn fputwc(wc: Wchar, stream: *mut File) -> Wint {
     report(with_oriented_file(stream, Orientation::Wide, |file, index| {
+        if let Backing::WideMemstream(buffer) = &mut file.backing {
+            let code = wc as Wint;
+            let result = if code == WEOF { Err(EILSEQ) } else { buffer.write(&[wc]) };
+            return result.map(|_| code).inspect_err(|_| file.state.error = true);
+        }
         let byte = output_byte(file, wc)?;
         write_bytes(file, index, &[byte]).map_err(|(_, error)| error)?;
         Ok(Wint::from(byte))
@@ -99,6 +104,11 @@ pub unsafe extern "C" fn fputws(input: *const Wchar, stream: *mut File) -> c_int
         return report(Err(EINVAL), EOF);
     }
     report(with_oriented_file(stream, Orientation::Wide, |file, index| {
+        if let Backing::WideMemstream(buffer) = &mut file.backing {
+            let data = unsafe { slice::from_raw_parts(input, wcslen(input)) };
+            let result = if data.contains(&(WEOF as Wchar)) { Err(EILSEQ) } else { buffer.write(data) };
+            return result.map(|_| 0).inspect_err(|_| file.state.error = true);
+        }
         let mut cursor = input;
         let mut bytes = [0; 128];
         loop {

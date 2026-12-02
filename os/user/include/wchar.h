@@ -25,6 +25,7 @@ typedef struct { unsigned int __reserved; } mbstate_t;
 extern "C" {
 #endif
 
+FILE *open_wmemstream(wchar_t **buffer, size_t *length);
 int fwide(FILE *stream, int mode);
 wint_t fgetwc(FILE *stream);
 wint_t getwc(FILE *stream);

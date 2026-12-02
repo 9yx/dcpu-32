@@ -44,6 +44,7 @@ fn run() -> i32 {
         memory_streams();
         wide_streams();
         growing_memory_stream();
+        growing_wide_memory_stream();
         append_and_reopen();
         pipe_streams();
         process_streams();
@@ -187,6 +188,59 @@ unsafe fn memory_streams() {
     assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);
     assert!(fmemopen(capacity.as_mut_ptr().cast(), 3, c"wx".as_ptr()).is_null());
     assert_eq!(&capacity, b"ab#");
+}
+
+unsafe fn growing_wide_memory_stream() {
+    use dcpu32_user::ffi::{free, open_wmemstream, Wchar};
+
+    let mut buffer: *mut Wchar = ptr::null_mut();
+    let mut length = usize::MAX;
+    assert!(open_wmemstream(ptr::null_mut(), &mut length).is_null());
+    assert_eq!(__dcpu_errno_location().read(), EINVAL as i32);
+    assert_eq!(length, usize::MAX);
+    let stream = open_wmemstream(&mut buffer, &mut length);
+    assert!(!stream.is_null());
+    assert!(fwide(stream, -1) > 0);
+    assert_eq!(fflush(ptr::null_mut()), 0);
+    assert_eq!(length, 0);
+    assert!(!buffer.is_null());
+    assert_eq!(buffer.read(), 0);
+
+    assert_eq!(fputws([0x401, 0x10348, 0].as_ptr(), stream), 0);
+    assert_eq!(fputwc(0, stream), 0);
+    assert_eq!(fputwc(0x20ac, stream), 0x20ac);
+    assert_eq!(ftello(stream), 4);
+    assert_eq!(fseek(stream, 1, SEEK_SET as i32), 0);
+    assert_eq!(fputwc(0x03a9, stream), 0x03a9);
+    assert_eq!(fflush(stream), 0);
+    assert_eq!(length, 2);
+    assert_eq!(core::slice::from_raw_parts(buffer, 5), &[0x401, 0x03a9, 0, 0x20ac, 0]);
+
+    let mut saved = 0;
+    assert_eq!(fgetpos(stream, &mut saved), 0);
+    assert_eq!(fseeko(stream, 0, SEEK_END as i32), 0);
+    assert_eq!(ftello(stream), 4);
+    assert_eq!(fsetpos(stream, &saved), 0);
+    assert_eq!(ftello(stream), 2);
+
+    let last_position = (isize::MAX as i64 / core::mem::size_of::<Wchar>() as i64) - 1;
+    assert_eq!(fseeko(stream, last_position, SEEK_SET as i32), 0);
+    assert_eq!(fputwc(0x20ac, stream), WEOF);
+    assert_eq!(__dcpu_errno_location().read(), EOVERFLOW as i32);
+    assert_ne!(ferror(stream), 0);
+    assert_eq!(ftello(stream), last_position);
+    clearerr(stream);
+    assert_eq!(fseeko(stream, 1024, SEEK_SET as i32), 0);
+    assert_eq!(fflush(stream), 0);
+    assert_eq!(length, 4);
+    assert_eq!(fputwc(0x1f642, stream), 0x1f642);
+    assert_eq!(fclose(stream), 0);
+    assert_eq!(length, 1025);
+    let result = core::slice::from_raw_parts(buffer, length + 1);
+    assert_eq!(&result[..4], &[0x401, 0x03a9, 0, 0x20ac]);
+    assert!(result[4..1024].iter().all(|&wc| wc == 0));
+    assert_eq!(&result[1024..], &[0x1f642, 0]);
+    free(buffer.cast());
 }
 
 unsafe fn growing_memory_stream() {
