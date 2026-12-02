@@ -187,6 +187,24 @@ long double atanl(long double x);
 float atan2f(float y, float x);
 double atan2(double y, double x);
 long double atan2l(long double y, long double x);
+float sinhf(float x);
+double sinh(double x);
+long double sinhl(long double x);
+float coshf(float x);
+double cosh(double x);
+long double coshl(long double x);
+float tanhf(float x);
+double tanh(double x);
+long double tanhl(long double x);
+float asinhf(float x);
+double asinh(double x);
+long double asinhl(long double x);
+float acoshf(float x);
+double acosh(double x);
+long double acoshl(long double x);
+float atanhf(float x);
+double atanh(double x);
+long double atanhl(long double x);
 #ifdef __cplusplus
 }
 #endif

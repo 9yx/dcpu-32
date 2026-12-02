@@ -287,7 +287,49 @@
     if (zero != 0 || !signbit(zero) || errno != ERANGE) _Exit(22); \
 } while (0)
 
+#define CHECK_HYPERBOLIC(type, suffix, prefix, near_pole) do { \
+    type (*volatile sh)(type) = sinh##suffix; \
+    type (*volatile ch)(type) = cosh##suffix; \
+    type (*volatile th)(type) = tanh##suffix; \
+    type (*volatile ash)(type) = asinh##suffix; \
+    type (*volatile ach)(type) = acosh##suffix; \
+    type (*volatile ath)(type) = atanh##suffix; \
+    const type eps = prefix##_EPSILON; \
+    const type tiny = prefix##_TRUE_MIN; \
+    errno = EINVAL; \
+    if (!(fabs##suffix(sh(1) - (type)0x1.2cd9fc44eb982p+0) <= 4 * eps) || \
+        !(fabs##suffix(ch(1) - (type)0x1.8b07551d9f550p+0) <= 4 * eps) || \
+        !(fabs##suffix(th(1) - (type)0x1.85efab514f394p-1) <= 4 * eps) || \
+        !(fabs##suffix(ash(1) - (type)0x1.c34366179d427p-1) <= 4 * eps) || \
+        !(fabs##suffix(ach(2) - (type)0x1.5124271980434p+0) <= 4 * eps) || \
+        !(fabs##suffix(ath(-0.5) + (type)0x1.193ea7aad030ap-1) <= 4 * eps) || \
+        !(fabs##suffix(ath(1 - eps / 2) - (type)(near_pole)) <= 32 * eps)) _Exit(21); \
+    type large = log##suffix(prefix##_MAX) + 0.25; \
+    if (!isfinite(sh(large)) || !isfinite(ch(large)) || errno != EINVAL) _Exit(13); \
+    if (!signbit(sh(-0.0)) || ch(-0.0) != 1 || !signbit(th(-0.0)) || \
+        !signbit(ash(-0.0)) || ach(1) != 0 || !signbit(ath(-0.0)) || \
+        ath(-tiny) != -tiny || ash(tiny) != tiny || th(tiny) != tiny || \
+        sh(-INFINITY) != -INFINITY || ch(-INFINITY) != INFINITY || \
+        th(-INFINITY) != -1 || ash(INFINITY) != INFINITY || ach(INFINITY) != INFINITY || \
+        !isnan(ath(NAN)) || errno != EINVAL) _Exit(20); \
+    errno = 0; \
+    if (sh(-prefix##_MAX) != -INFINITY || errno != ERANGE) _Exit(19); \
+    errno = 0; \
+    if (ch(prefix##_MAX) != INFINITY || errno != ERANGE) _Exit(18); \
+    errno = 0; \
+    if (!isnan(ach(1 - eps / 2)) || errno != EDOM) _Exit(17); \
+    errno = 0; \
+    if (ath(-1) != -INFINITY || errno != ERANGE) _Exit(16); \
+    errno = 0; \
+    if (ath(1) != INFINITY || errno != ERANGE) _Exit(15); \
+    errno = 0; \
+    if (!isnan(ath(1 + eps)) || errno != EDOM) _Exit(14); \
+} while (0)
+
 void _start(void) {
+    CHECK_HYPERBOLIC(float, f, FLT, 0x1.1542456b37d43p+3);
+    CHECK_HYPERBOLIC(double, , DBL, 0x1.2b708872320e2p+4);
+    CHECK_HYPERBOLIC(long double, l, LDBL, 0x1.2b708872320e2p+4);
     CHECK_TRIG(float, f, FLT);
     CHECK_TRIG(double, , DBL);
     CHECK_TRIG(long double, l, LDBL);
