@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 static void check_ipv6_classes(void) {
@@ -38,7 +39,41 @@ static void check_ipv6_classes(void) {
     }
 }
 
+_Static_assert(sizeof(struct sockaddr_in) == 16 && offsetof(struct sockaddr_in, sin_addr) == 4,
+               "guest IPv4 endpoint ABI");
+_Static_assert(sizeof(struct sockaddr_in6) == 28 && offsetof(struct sockaddr_in6, sin6_addr) == 8 &&
+               offsetof(struct sockaddr_in6, sin6_scope_id) == 24, "guest IPv6 endpoint ABI");
+_Static_assert(sizeof(struct sockaddr_storage) >= sizeof(struct sockaddr_un) &&
+               _Alignof(struct sockaddr_storage) >= _Alignof(struct sockaddr_in6) &&
+               offsetof(struct sockaddr_storage, ss_family) == 0, "generic address storage");
+
+static void check_socket_addresses(void) {
+    static const struct in6_addr any = IN6ADDR_ANY_INIT;
+    static const struct in6_addr loopback = IN6ADDR_LOOPBACK_INIT;
+    if (memcmp(&in6addr_any, &any, sizeof any) ||
+        memcmp(&in6addr_loopback, &loopback, sizeof loopback) ||
+        !IN6_IS_ADDR_LOOPBACK(&in6addr_loopback) || !IN6_IS_ADDR_UNSPECIFIED(&in6addr_any))
+        _Exit(92);
+    struct sockaddr_storage storage;
+    memset(&storage, 0xa5, sizeof storage);
+    socklen_t len = sizeof storage;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0 || getsockname(fd, (struct sockaddr *)&storage, &len) ||
+        storage.ss_family != AF_UNIX || len != offsetof(struct sockaddr_un, sun_path) ||
+        ((const unsigned char *)&storage)[len] != 0xa5)
+        _Exit(91);
+    const struct sockaddr_un named = {.sun_family = AF_UNIX, .sun_path = "/tmp/storage.sock"};
+    const socklen_t address_len = offsetof(struct sockaddr_un, sun_path) + sizeof "/tmp/storage.sock";
+    len = sizeof storage;
+    if (bind(fd, (const struct sockaddr *)&named, address_len) ||
+        getsockname(fd, (struct sockaddr *)&storage, &len) || len != address_len ||
+        memcmp(&storage, &named, address_len) || ((const unsigned char *)&storage)[len] != 0xa5 ||
+        unlink(named.sun_path) || close(fd))
+        _Exit(90);
+}
+
 void _start(void) {
+    check_socket_addresses();
     check_ipv6_classes();
     uint16_t (*volatile encode16)(uint16_t) = htons;
     uint32_t (*volatile encode32)(uint32_t) = htonl;

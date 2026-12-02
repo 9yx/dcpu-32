@@ -47,6 +47,11 @@ struct sockaddr {
     char sa_data[14];
 };
 
+struct __attribute__((__aligned__(8))) sockaddr_storage {
+    sa_family_t ss_family;
+    unsigned char __storage[128 - sizeof(sa_family_t)];
+};
+
 struct msghdr {
     void *msg_name;
     socklen_t msg_namelen;

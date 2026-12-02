@@ -9,6 +9,12 @@ use core::{
 use super::failure;
 use crate::{EAFNOSUPPORT, ENOSPC};
 
+#[unsafe(export_name = "in6addr_any")]
+pub static IN6ADDR_ANY: [u8; 16] = Ipv6Addr::UNSPECIFIED.octets();
+
+#[unsafe(export_name = "in6addr_loopback")]
+pub static IN6ADDR_LOOPBACK: [u8; 16] = Ipv6Addr::LOCALHOST.octets();
+
 const AF_INET: c_int = 2;
 const AF_INET6: c_int = 10;
 
