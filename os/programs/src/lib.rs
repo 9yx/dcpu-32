@@ -20,6 +20,7 @@ pub mod listing;
 pub mod priority;
 pub mod shell;
 pub mod sort;
+pub mod split;
 pub mod tabs;
 pub mod test_expression;
 pub mod tr;

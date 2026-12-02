@@ -66,6 +66,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "split"
+test = false
+bench = false
+
+[[bin]]
 name = "nl"
 test = false
 bench = false
