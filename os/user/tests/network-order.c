@@ -4,7 +4,42 @@
 #include <string.h>
 #include <unistd.h>
 
+static void check_ipv6_classes(void) {
+    enum {
+        UNSPECIFIED = 1, LOOPBACK = 2, V4COMPAT = 4, V4MAPPED = 8, LINKLOCAL = 16,
+        SITELOCAL = 32, MULTICAST = 64, MC_NODELOCAL = 128, MC_LINKLOCAL = 256,
+        MC_SITELOCAL = 512, MC_ORGLOCAL = 1024, MC_GLOBAL = 2048
+    };
+    static const struct { const char *text; unsigned classes; } cases[] = {
+        {"::", UNSPECIFIED}, {"::1", LOOPBACK}, {"::2", V4COMPAT}, {"::1.0.0.0", V4COMPAT},
+        {"::ffff:0.0.0.0", V4MAPPED}, {"fe7f::", 0}, {"fe80::", LINKLOCAL}, {"febf::", LINKLOCAL},
+        {"fec0::", SITELOCAL}, {"feff::", SITELOCAL}, {"ff31::", MULTICAST | MC_NODELOCAL},
+        {"ff02::", MULTICAST | MC_LINKLOCAL}, {"ff15::", MULTICAST | MC_SITELOCAL},
+        {"ff08::", MULTICAST | MC_ORGLOCAL}, {"ff0e::", MULTICAST | MC_GLOBAL},
+        {"ff03::", MULTICAST}, {"2002::", 0}
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        struct in6_addr a;
+        if (inet_pton(AF_INET6, cases[i].text, &a) != 1) _Exit(94);
+        unsigned flags = 0;
+        if (IN6_IS_ADDR_UNSPECIFIED(&a)) flags |= UNSPECIFIED;
+        if (IN6_IS_ADDR_LOOPBACK(&a)) flags |= LOOPBACK;
+        if (IN6_IS_ADDR_V4COMPAT(&a)) flags |= V4COMPAT;
+        if (IN6_IS_ADDR_V4MAPPED(&a)) flags |= V4MAPPED;
+        if (IN6_IS_ADDR_LINKLOCAL(&a)) flags |= LINKLOCAL;
+        if (IN6_IS_ADDR_SITELOCAL(&a)) flags |= SITELOCAL;
+        if (IN6_IS_ADDR_MULTICAST(&a)) flags |= MULTICAST;
+        if (IN6_IS_ADDR_MC_NODELOCAL(&a)) flags |= MC_NODELOCAL;
+        if (IN6_IS_ADDR_MC_LINKLOCAL(&a)) flags |= MC_LINKLOCAL;
+        if (IN6_IS_ADDR_MC_SITELOCAL(&a)) flags |= MC_SITELOCAL;
+        if (IN6_IS_ADDR_MC_ORGLOCAL(&a)) flags |= MC_ORGLOCAL;
+        if (IN6_IS_ADDR_MC_GLOBAL(&a)) flags |= MC_GLOBAL;
+        if (flags != cases[i].classes) _Exit(93);
+    }
+}
+
 void _start(void) {
+    check_ipv6_classes();
     uint16_t (*volatile encode16)(uint16_t) = htons;
     uint32_t (*volatile encode32)(uint32_t) = htonl;
     uint16_t short_word = encode16(0x80ff);
