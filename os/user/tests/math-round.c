@@ -1,3 +1,4 @@
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -25,6 +26,23 @@
         down(-INFINITY) != -INFINITY || !isnan(nearest(NAN))) _Exit(99); \
 } while (0)
 
+#define CHECK_SPLIT(type, suffix, tiny) do { \
+    type (*volatile split)(type, type *) = modf##suffix; \
+    type whole, fraction; \
+    if (split(-3.75, &whole) != -0.75 || whole != -3 || \
+        split(2.5, &whole) != 0.5 || whole != 2) _Exit(95); \
+    fraction = split(-4, &whole); \
+    if (fraction != 0 || !signbit(fraction) || whole != -4) _Exit(94); \
+    fraction = split(-0.0, &whole); \
+    if (fraction != 0 || whole != 0 || !signbit(fraction) || !signbit(whole)) _Exit(93); \
+    fraction = split(-INFINITY, &whole); \
+    if (fraction != 0 || !signbit(fraction) || whole != -INFINITY) _Exit(92); \
+    fraction = split(INFINITY, &whole); \
+    if (fraction != 0 || signbit(fraction) || whole != INFINITY) _Exit(91); \
+    if (split(-(tiny), &whole) != -(tiny) || whole != 0 || !signbit(whole)) _Exit(90); \
+    if (!isnan(split(NAN, &whole)) || !isnan(whole)) _Exit(89); \
+} while (0)
+
 void _start(void) {
     volatile float f = -1.75f;
     volatile double d = 2.5;
@@ -34,6 +52,13 @@ void _start(void) {
         __builtin_trunc(d) != 2 || __builtin_round(d) != 3) _Exit(98);
     if (__builtin_fminf(f, 1.0f) != f || __builtin_fmaxf(f, 1.0f) != 1.0f ||
         __builtin_fmin(d, -1.0) != -1.0 || __builtin_fmax(d, -1.0) != d) _Exit(96);
+    float whole32;
+    double whole64;
+    if (__builtin_modff(f, &whole32) != -0.75f || whole32 != -1 ||
+        __builtin_modf(d, &whole64) != 0.5 || whole64 != 2) _Exit(88);
+    CHECK_SPLIT(float, f, FLT_TRUE_MIN);
+    CHECK_SPLIT(double, , DBL_TRUE_MIN);
+    CHECK_SPLIT(long double, l, LDBL_TRUE_MIN);
     CHECK_FAMILY(float, f);
     CHECK_FAMILY(double, );
     CHECK_FAMILY(long double, l);

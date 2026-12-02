@@ -34,7 +34,7 @@ void DCPU32Subtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
                     impl_fmaximum_numf, impl_fmaximum_num,
                     impl_fminimum_numf, impl_fminimum_num,
                     impl_fmaf,          impl_fma,          impl_fmodf,
-                    impl_fmod,
+                    impl_fmod,          impl_modff,        impl_modf,
                     impl___addsf3,      impl___adddf3,      impl___subsf3,
                     impl___subdf3,      impl___mulsf3,
                     impl___muldf3,      impl___divsf3,      impl___divdf3,
