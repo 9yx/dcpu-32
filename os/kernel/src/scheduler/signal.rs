@@ -69,7 +69,7 @@ impl SignalOrigin {
     pub(super) const KERNEL: Self = Self { code: SI_KERNEL, pid: 0, uid: 0, status: 0 };
 
     fn sender(task: &Task) -> Self {
-        Self { code: SI_USER, pid: task.pid, uid: task.user_ids.real, status: 0 }
+        Self { code: SI_USER, pid: task.process_id, uid: task.user_ids.real, status: 0 }
     }
 
     fn frame(
@@ -567,17 +567,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn queue_limit_follows_the_sender_across_receivers() {
+    fn queue_limit_follows_the_sending_process_across_tasks_and_receivers() {
         let mut kernel = Kernel::new();
-        kernel.start(&[[0x2000, 0, 0], [0x3000, 0, 0], [0x4000, 0, 0], [0x5000, 0, 0]], Default::default());
+        kernel.start(&[
+            [0x2000, 0, 0], [0x3000, 0, 0], [0x4000, 0, 0], [0x5000, 0, 0], [0x2000, 0, 0],
+        ], Default::default());
+        let sibling = 4;
+        let process = kernel.tasks[0].pid;
+        kernel.tasks[sibling].process_id = process;
         let bit = signal_bit(SIGRTMIN).unwrap();
         for value in 0..SIGQUEUE_MAX {
+            kernel.current = if value % 2 == 0 { sibling } else { 0 };
             let pid = 3 + (value & 1) as u32;
             assert_eq!(kernel.send_queued_signal(pid, SIGRTMIN, value as u32), Ok(()));
         }
-        assert_eq!(kernel.send_queued_signal(1, SIGRTMIN, 0), Err(EAGAIN));
-        assert!(kernel.tasks[2].accept_pending_signal(bit, true).is_some());
+        for slot in [0, sibling] {
+            kernel.current = slot;
+            assert_eq!(kernel.send_queued_signal(1, SIGRTMIN, 0), Err(EAGAIN));
+        }
+        let origin = kernel.tasks[2].accept_pending_signal(bit, true).unwrap();
+        assert_eq!((origin.code, origin.pid, origin.status), (SI_QUEUE, process, 0));
         assert_eq!(kernel.send_queued_signal(1, SIGRTMIN, 0), Ok(()));
+        kernel.kill(3, SIGUSR1);
+        let origin = kernel.tasks[2].accept_pending_signal(signal_bit(SIGUSR1).unwrap(), true).unwrap();
+        assert_eq!((origin.code, origin.pid), (SI_USER, process));
+        kernel.current = 0;
         kernel.tasks[0].user_ids.real = 1001;
         kernel.tasks[0].user_ids.effective = 1001;
         assert_eq!(kernel.send_queued_signal(3, 0, 0), Err(EPERM));
@@ -728,7 +742,7 @@ impl Kernel {
         }
         if number != SIGSTOP && target.signals.accepts(number, bit) {
             let outstanding: usize = self.tasks.iter().filter(|task| task.alive())
-                .map(|task| task.signals.queued.from_sender(source.pid)).sum();
+                .map(|task| task.signals.queued.from_sender(source.process_id)).sum();
             if target.signals.queued.userspace_slots() >= SIGQUEUE_MAX || outstanding >= SIGQUEUE_MAX {
                 return Err(EAGAIN);
             }
