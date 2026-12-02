@@ -129,6 +129,7 @@ struct sigaction {
 };
 
 int kill(pid_t pid, int signal);
+int killpg(pid_t pgrp, int signal);
 int sigqueue(pid_t pid, int signal, union sigval value);
 int raise(int signal);
 void psignal(int signal, const char *message);

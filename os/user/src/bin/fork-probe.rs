@@ -76,6 +76,8 @@ fn check_signals() {
 }
 
 fn check_kill() {
+    use dcpu32_user::{signal::killpg, EINVAL};
+
     let (ready, announce) = pipe().unwrap();
     let (release, resume) = pipe().unwrap();
     let bit = signal_bit(SIGUSR1).unwrap();
@@ -90,24 +92,39 @@ fn check_kill() {
         assert_eq!(kill(1, 0), Err(EPERM));
         assert_eq!(kill(0, 0), Ok(()));
         assert_eq!(kill(-1, 0), Ok(()));
-        sigprocmask(SIG_BLOCK, Some(bit)).unwrap();
+        setpgid(0, 0).unwrap();
+        sigprocmask(SIG_BLOCK, Some(bit | signal_bit(SIGUSR2).unwrap())).unwrap();
+        let member = fork().unwrap();
         assert_eq!(write(announce, b"x"), Ok(1));
         assert_eq!(read(release, &mut [0; 1]), Ok(1));
         assert_eq!(sigpending(), Ok(bit));
+        if member == 0 {
+            exit(35);
+        }
+        assert_eq!(waitpid(member, 0), Ok((member, 35 << 8)));
         exit(34);
     }
     close(announce).unwrap();
     close(release).unwrap();
-    assert_eq!(read(ready, &mut [0; 1]), Ok(1));
-    setpgid(child, 0).unwrap();
+    for _ in 0..2 {
+        assert_eq!(read(ready, &mut [0; 1]), Ok(1));
+    }
+    assert_eq!(getpgid(child), Ok(child));
     assert_eq!(kill(child, 0), Ok(()));
     assert_eq!(kill(child, -1), Err(22));
     assert_eq!(kill(2, 0), Err(ESRCH));
-    assert_eq!(kill(-child, SIGUSR1), Ok(()));
+    assert_eq!(killpg(child, 0), Ok(()));
+    assert_eq!(killpg(child, -1), Err(EINVAL));
+    for invalid in [i32::MIN, -child, 0, 1] {
+        assert_eq!(ffi::killpg(invalid, SIGUSR2), -1);
+        assert_eq!(unsafe { ffi::__dcpu_errno_location().read() }, EINVAL as i32);
+    }
+    assert_eq!(ffi::killpg(child, SIGUSR1), 0);
     assert_eq!(sigpending(), Ok(0));
-    assert_eq!(write(resume, b"x"), Ok(1));
+    assert_eq!(write(resume, b"xx"), Ok(2));
     assert_eq!(waitpid(child, 0), Ok((child, 34 << 8)));
     assert_eq!(kill(child, 0), Err(ESRCH));
+    assert_eq!(killpg(child, 0), Err(ESRCH));
     close(ready).unwrap();
     close(resume).unwrap();
 }

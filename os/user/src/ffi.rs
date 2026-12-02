@@ -414,6 +414,11 @@ pub extern "C" fn kill(pid: c_int, number: c_int) -> c_int {
     status_result(crate::signal::kill(pid, number))
 }
 
+#[no_mangle]
+pub extern "C" fn killpg(group: c_int, number: c_int) -> c_int {
+    status_result(crate::signal::killpg(group, number))
+}
+
 /// # Safety
 /// A positive count requires that many pollfd entries with valid input fields
 /// and writable revents fields.

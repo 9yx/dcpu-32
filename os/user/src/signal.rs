@@ -264,6 +264,14 @@ pub fn kill(pid: i32, signal: i32) -> Result<(), u32> {
     trap(KILL, pid as u32, [signal as u32, 0, 0, 0]).map(|_| ())
 }
 
+/// Signal a process group. Values below 2 are outside the POSIX domain.
+pub fn killpg(group: i32, signal: i32) -> Result<(), u32> {
+    if group <= 1 {
+        return Err(EINVAL);
+    }
+    kill(-group, signal)
+}
+
 pub fn raise(signal: i32) -> Result<(), u32> {
     trap(SIGRAISE, signal as u32, [0; 4]).map(|_| ())
 }
