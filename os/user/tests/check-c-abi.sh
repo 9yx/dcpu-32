@@ -346,7 +346,10 @@ _Static_assert(_Generic(&strtol, long (*)(const char *, char **, int): 1, defaul
 _Static_assert(_Generic(&strtoul, unsigned long (*)(const char *, char **, int): 1, default: 0), "strtoul ABI");
 _Static_assert(_Generic(&strtoll, long long (*)(const char *, char **, int): 1, default: 0), "strtoll ABI");
 _Static_assert(_Generic(&strtoull, unsigned long long (*)(const char *, char **, int): 1, default: 0), "strtoull ABI");
-_Static_assert(_Generic(&strtof, float (*)(const char *, char **): 1, default: 0) &&
+_Static_assert(_Generic(&a64l, long (*)(const char *): 1, default: 0) &&
+               _Generic(&l64a, char *(*)(long): 1, default: 0), "radix-64 conversion ABI");
+_Static_assert(_Generic(&atof, double (*)(const char *): 1, default: 0) &&
+               _Generic(&strtof, float (*)(const char *, char **): 1, default: 0) &&
                _Generic(&strtod, double (*)(const char *, char **): 1, default: 0) &&
                _Generic(&strtold, long double (*)(const char *, char **): 1, default: 0) &&
                _Generic(&wcstof, float (*)(const wchar_t *, wchar_t **): 1, default: 0) &&

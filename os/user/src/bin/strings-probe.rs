@@ -280,6 +280,9 @@ fn page_boundary() {
         let mut end = ptr::null_mut();
         assert_eq!(wcstol(prefix, &mut end, 0), 0);
         assert_eq!(end, prefix.add(1));
+        let digits = past.sub(6);
+        ptr::copy_nonoverlapping(b".....0".as_ptr(), digits, 6);
+        assert_eq!(a64l(digits.cast()), i32::MIN);
         munmap(map, page * 2).unwrap();
     }
 }
@@ -600,6 +603,8 @@ fn floating_conversions() {
         let text = c"  -1.25e+tail";
         let mut end = ptr::null_mut();
         assert_eq!(strtod(text.as_ptr(), &mut end).to_bits(), (-1.25f64).to_bits());
+        assert_eq!(atof(text.as_ptr()).to_bits(), (-1.25f64).to_bits());
+        assert_eq!(atof(c"-0x0p0".as_ptr()).to_bits(), 1u64 << 63);
         assert_eq!(end, text.as_ptr().add(7).cast_mut());
         assert_eq!(errno.read(), 0);
 
@@ -630,6 +635,25 @@ fn floating_conversions() {
         long[159] = 0;
         assert_eq!(wcstod(long.as_ptr(), &mut wide_end).to_bits(), 2.0f64.to_bits());
         assert_eq!(wide_end, long.as_ptr().add(159).cast_mut());
+    }
+}
+
+fn radix64_conversions() {
+    let text = l64a(0);
+    for (number, expected) in [
+        (0, c""), (1, c"/"), (2, c"0"), (12, c"A"), (38, c"a"), (63, c"z"),
+        (64, c"./"), (4096, c"../"), (i32::MAX, c"zzzzz/"), (i32::MIN, c".....0"),
+    ] {
+        assert_eq!(l64a(number), text);
+        unsafe {
+            assert_eq!(CStr::from_ptr(text), expected);
+            assert_eq!(a64l(text), number);
+        }
+    }
+    unsafe {
+        assert_eq!(a64l(c"zzzzz/ignored".as_ptr()), i32::MAX);
+        assert_eq!(l64a(1), text);
+        assert_eq!(CStr::from_ptr(text), c"/");
     }
 }
 
@@ -790,6 +814,7 @@ fn iconv_conversions() {
 fn run() -> i32 {
     pathname_components();
     max_integer_operations();
+    radix64_conversions();
     floating_conversions();
     copies_and_searches();
     character_types_and_locale();

@@ -1,6 +1,6 @@
 //! C adapters for byte and wide floating-point conversion.
 
-use core::{ffi::{c_char, CStr}, slice};
+use core::{ffi::{c_char, CStr}, ptr, slice};
 
 use crate::{
     float_parse::{self, Format},
@@ -8,6 +8,13 @@ use crate::{
 };
 
 use super::{failure, free, malloc, multibyte::Wchar, wide_strings::wcslen};
+
+/// # Safety
+/// Input must point to a readable NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn atof(input: *const c_char) -> f64 {
+    unsafe { strtod(input, ptr::null_mut()) }
+}
 
 unsafe fn convert<T: Copy + Into<i32>>(
     input: *const T,

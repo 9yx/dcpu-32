@@ -4,6 +4,44 @@ use core::ptr;
 use crate::{integer::scan, EINVAL, ERANGE};
 use super::{failure, multibyte::Wchar};
 
+const RADIX64_DIGITS: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+static mut RADIX64_TEXT: [u8; 7] = [0; 7];
+
+/// # Safety
+/// Input must be readable through the lesser of six bytes and its terminating NUL.
+#[no_mangle]
+pub unsafe extern "C" fn a64l(input: *const c_char) -> c_long {
+    let mut value = 0u32;
+    for index in 0..6 {
+        let byte = unsafe { input.add(index).read() } as u8;
+        let digit = match byte {
+            b'.' => 0,
+            b'/' => 1,
+            b'0'..=b'9' => byte - b'0' + 2,
+            b'A'..=b'Z' => byte - b'A' + 12,
+            b'a'..=b'z' => byte - b'a' + 38,
+            _ => break,
+        };
+        value |= u32::from(digit) << (6 * index);
+    }
+    value as c_long
+}
+
+#[no_mangle]
+pub extern "C" fn l64a(value: c_long) -> *mut c_char {
+    let output = ptr::addr_of_mut!(RADIX64_TEXT).cast::<u8>();
+    let mut bits = value as u32;
+    let mut length = 0;
+    while bits != 0 {
+        let digit = RADIX64_DIGITS[(bits & 63) as usize];
+        unsafe { output.add(length).write(digit) };
+        bits >>= 6;
+        length += 1;
+    }
+    unsafe { output.add(length).write(0) };
+    output.cast()
+}
+
 unsafe fn convert<T>(
     input: *const T,
     end: *mut *mut T,
