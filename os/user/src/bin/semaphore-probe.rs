@@ -172,6 +172,11 @@ unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core:
     assert_eq!(dcpu32_user::current_umask(), Ok(0o027));
     assert_eq!(ffi::umask(0o077), 0o027);
     let original = unsafe { *argument.cast::<i32>() };
+    dcpu32_user::fchmod(original, 0o640).unwrap();
+    assert_eq!(dcpu32_user::fstat(original).unwrap().st_mode & 0o777, 0o640);
+    let dir = dcpu32_user::open(b"/tmp", dcpu32_user::O_SEARCH | dcpu32_user::O_DIRECTORY).unwrap();
+    dcpu32_user::fchmodat(dir, b"worker-io", 0o604, 0).unwrap();
+    close(dir).unwrap();
     let fd = dcpu32_user::dup3(original, 21, dcpu32_user::O_CLOEXEC).unwrap();
     assert_eq!(dcpu32_user::fcntl(fd, dcpu32_user::F_GETFD, 0), Ok(dcpu32_user::FD_CLOEXEC as i32));
     assert_eq!(dcpu32_user::dup2(original, fd), Ok(fd));
@@ -258,10 +263,25 @@ fn check_worker() {
     dcpu32_user::setresuid(0, 0, 0).unwrap();
     dcpu32_user::setresgid(0, 0, 0).unwrap();
     dcpu32_user::setgroups(&[]).unwrap();
-    extern "C" fn identity(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void { argument }
-    let thread = unsafe { dcpu32_user::pthread::create_on_stack(stack, 16384, identity, ptr::null_mut(), false) }.unwrap();
+    assert_eq!(dcpu32_user::fstat(fd).unwrap().st_mode & 0o777, 0o604);
+    unsafe extern "C" fn nonowner(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        let fd = unsafe { *argument.cast::<i32>() };
+        assert_eq!(dcpu32_user::fchmod(fd, 0o777), Err(dcpu32_user::EPERM));
+        assert_eq!(dcpu32_user::chmod(b"/tmp/worker-io", 0o777), Err(dcpu32_user::EPERM));
+        let own = dcpu32_user::open_mode(b"/tmp/worker-owned", O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+        dcpu32_user::fchmod(own, 0o644).unwrap();
+        close(own).unwrap();
+        ptr::null_mut()
+    }
+    dcpu32_user::seteuid(11).unwrap();
+    let thread = unsafe { dcpu32_user::pthread::create_on_stack(stack, 16384, nonowner, argument, false) }.unwrap();
     assert_eq!(unsafe { ffi::pthread_join(thread, &mut result) }, 0);
     assert!(result.is_null());
+    let owned = dcpu32_user::stat(b"/tmp/worker-owned").unwrap();
+    assert_eq!((owned.st_uid, owned.st_mode & 0o777), (11, 0o644));
+    dcpu32_user::unlink(b"/tmp/worker-owned").unwrap();
+    dcpu32_user::seteuid(0).unwrap();
+    assert_eq!(dcpu32_user::fstat(fd).unwrap().st_mode & 0o777, 0o604);
 
     // Capture an address on the worker stack so we can query its mapping after exit.
     unsafe extern "C" fn capture(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
