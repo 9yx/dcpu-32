@@ -1,8 +1,12 @@
-//! Syntax of POSIX regular expressions in the guest's single-byte C locale.
+//! POSIX regular expressions in the guest's single-byte C locale.
 
 mod bracket;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod matcher;
 
 pub use bracket::Bracket;
+#[cfg(any(target_arch = "dcpu32", test))]
+pub use matcher::{CompileError, MatchOptions, Matcher, Regex};
 
 /// Largest count accepted inside a POSIX interval.
 pub const RE_DUP_MAX: u16 = 255;

@@ -92,6 +92,22 @@ fn regex_syntax() {
     assert!(shortest);
 }
 
+fn regex_matches() {
+    use dcpu32_user::regex::{MatchOptions, Regex, Syntax};
+
+    let regex = Regex::compile(b"^([a-z]+[[:digit:]]{2}|end)$", Syntax::Extended { minimal: false }).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    let flags = MatchOptions { ignore_case: true, newline_sensitive: true, ..MatchOptions::default() };
+    assert!(matcher.is_match(b"xyz\nTaG42\n0", flags).unwrap());
+    assert!(!matcher.is_match(b"TaG4\nending", flags).unwrap());
+    assert!(matcher.is_match(b"END", flags).unwrap());
+
+    let regex = Regex::compile(br"^\(ab\)\{2,3\}$", Syntax::Basic).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    assert!(matcher.is_match(b"ababab", MatchOptions::default()).unwrap());
+    assert!(!matcher.is_match(b"ab", MatchOptions::default()).unwrap());
+}
+
 fn option_arguments() {
     let tokens = [c"ro".as_ptr().cast_mut(), c"size".as_ptr().cast_mut(), ptr::null_mut()];
     let mut buffer = *b"ro,size=64=k,size=,sizeable=guess,extra,ro\0";
@@ -709,6 +725,7 @@ fn run() -> i32 {
     wide_string_operations();
     wide_integer_conversions();
     regex_syntax();
+    regex_matches();
     option_arguments();
     bytes_and_tokenization();
     page_boundary();
