@@ -7,6 +7,8 @@ mod memory;
 mod memstream;
 mod print;
 mod process;
+mod scan;
+pub use scan::*;
 mod wide;
 pub use line::{getdelim, getline};
 pub use memory::fmemopen;

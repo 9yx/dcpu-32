@@ -51,6 +51,7 @@ fn run() -> i32 {
         system_commands();
         formatted();
         wide_formatted();
+        formatted_input();
         temporary_names();
         temporary_file_flags();
         temporary_stream();
@@ -688,6 +689,69 @@ unsafe fn wide_formatted() {
     let mut bytes = [0u8; 6];
     assert_eq!(fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), stream), 6);
     assert_eq!(&bytes, b"7:\xff:ok");
+    assert_eq!(fclose(stream), 0);
+    unlink(path.to_bytes()).unwrap();
+}
+
+unsafe fn formatted_input() {
+    use dcpu32_user::ffi::{free, fscanf, sscanf, Wchar};
+
+    let mut signed = 0i64;
+    let mut unsigned = 0u8;
+    let mut float = 0.0f32;
+    let mut token = [0u8; 4];
+    let mut count = -1;
+    let input = c" -4294967297 077 0x1.8p+0 (abc):tail";
+    let format = c"%lld %hhi %f (%3[a-c])%n";
+    assert_eq!(sscanf(
+        input.as_ptr(), format.as_ptr(), &mut signed as *mut i64,
+        (&mut unsigned as *mut u8).cast::<i8>(), &mut float as *mut f32,
+        token.as_mut_ptr().cast::<c_char>(), &mut count as *mut i32,
+    ), 4);
+    assert_eq!(signed, -4_294_967_297);
+    assert_eq!(unsigned, 63);
+    assert_eq!(float.to_bits(), 1.5f32.to_bits());
+    assert_eq!(&token, b"abc\0");
+    assert_eq!(input.to_bytes()[count as usize], b':');
+
+    let mut a = 0;
+    let mut b = 0;
+    assert_eq!(sscanf(c"8 17,42".as_ptr(), c"%*d %2$d,%1$d".as_ptr(),
+                      &mut a as *mut i32, &mut b as *mut i32), 2);
+    assert_eq!((a, b), (42, 17));
+    assert_eq!(sscanf(c"".as_ptr(), c"%d".as_ptr(), &mut a as *mut i32), -1);
+    assert_eq!(sscanf(c"x".as_ptr(), c"%d".as_ptr(), &mut a as *mut i32), 0);
+    assert_eq!(sscanf(c"ab".as_ptr(), c"%3c".as_ptr(), token.as_mut_ptr().cast::<c_char>()), 0);
+
+    let mut allocated: *mut Wchar = ptr::null_mut();
+    let mut input = [b'x'; 162];
+    input[0] = 255;
+    input[161] = 0;
+    assert_eq!(sscanf(input.as_ptr().cast(), c"%mls".as_ptr(), &mut allocated as *mut *mut Wchar), 1);
+    assert!(!allocated.is_null());
+    let values = core::slice::from_raw_parts(allocated, 162);
+    assert_eq!(values[0], 255);
+    assert!(values[1..161].iter().all(|&value| value == i32::from(b'x')));
+    assert_eq!(values[161], 0);
+    free(allocated.cast());
+
+    let path = c"/tmp/scanf-probe";
+    let stream = fopen(path.as_ptr(), c"w+".as_ptr());
+    assert!(!stream.is_null());
+    let data = b"100er 0xg 123!";
+    assert_eq!(fwrite(data.as_ptr().cast(), 1, data.len(), stream), data.len());
+    rewind(stream);
+    assert_eq!(fscanf(stream, c"%f".as_ptr(), &mut float as *mut f32), 0);
+    assert_eq!(ftell(stream), 4);
+    assert_eq!(fgetc(stream), i32::from(b'r'));
+    assert_eq!(fscanf(stream, c"%i".as_ptr(), &mut a as *mut i32), 0);
+    assert_eq!(fgetc(stream), i32::from(b'g'));
+    assert_eq!(fscanf(stream, c"%2d".as_ptr(), &mut a as *mut i32), 1);
+    assert_eq!(a, 12);
+    assert_eq!(fgetc(stream), i32::from(b'3'));
+    assert_eq!(fgetc(stream), i32::from(b'!'));
+    assert_eq!(fscanf(stream, c"%d".as_ptr(), &mut a as *mut i32), -1);
+    assert_ne!(feof(stream), 0);
     assert_eq!(fclose(stream), 0);
     unlink(path.to_bytes()).unwrap();
 }

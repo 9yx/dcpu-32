@@ -38,6 +38,8 @@ mod session_calls;
 mod session_windows;
 pub mod options;
 pub mod pattern;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod scanf;
 mod pathname;
 mod pipe;
 pub mod poll;
