@@ -355,6 +355,16 @@ pub unsafe extern "C" fn posix_getdents(fd: c_int, buf: *mut c_void, len: usize,
 }
 
 #[no_mangle]
+pub extern "C" fn pthread_self() -> u32 {
+    crate::pthread::thread_self()
+}
+
+#[no_mangle]
+pub extern "C" fn pthread_equal(left: u32, right: u32) -> c_int {
+    c_int::from(left == right)
+}
+
+#[no_mangle]
 pub extern "C" fn getpid() -> c_int {
     match client_getpid() {
         Ok(pid) => pid as c_int,

@@ -5,6 +5,7 @@
 
 typedef ptrdiff_t ssize_t;
 typedef int pid_t;
+typedef unsigned int pthread_t;
 typedef int key_t;
 typedef unsigned int id_t;
 typedef long long off_t;

@@ -38,6 +38,9 @@ fn check_types() {
         let errno = ffi::__dcpu_errno_location();
         let old_errno = errno.read();
         errno.write(53);
+        let thread = ffi::pthread_self();
+        assert_ne!(ffi::pthread_equal(thread, dcpu32_user::pthread::thread_self()), 0);
+        assert_eq!(errno.read(), 53);
         assert_eq!(ffi::pthread_mutexattr_init(c_attr.as_mut_ptr()), 0);
         assert_eq!(ffi::pthread_mutexattr_settype(c_attr.as_mut_ptr(), MUTEX_RECURSIVE as i32), 0);
         assert_eq!(ffi::pthread_mutex_init(c_mutex.as_mut_ptr(), c_attr.as_ptr()), 0);
@@ -75,8 +78,11 @@ fn check_shared() {
     mutex.lock().unwrap();
     sigaction(SIGUSR1, Some(SigAction::handler(caught, 0, 0))).unwrap();
 
+    let parent_thread = ffi::pthread_self();
     let child = fork().unwrap();
     if child == 0 {
+        // DCPU task IDs also distinguish concurrently live tasks across fork.
+        assert_ne!(ffi::pthread_self(), parent_thread);
         let alias = unsafe { mmap(ptr::null_mut(), page, rw, MAP_SHARED, fd, 0) }.unwrap();
         assert_ne!(alias, original);
         unsafe { munmap(original, page) }.unwrap();

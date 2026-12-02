@@ -22,6 +22,18 @@ const NORMAL_OWNER: u32 = 1;
 mod condition;
 pub use condition::{CondAttr, Condvar};
 
+fn task_id() -> Result<u32, u32> {
+    let reply = invoke(CURRENT_TASK_ID, 0, [0; 4]);
+    let id = reply.words[0];
+    if reply.status == 0 && (1..WAITERS).contains(&id) { Ok(id) } else { Err(EIO) }
+}
+
+/// Identity of this thread within the process.
+pub fn thread_self() -> u32 {
+    // Kernels predating CURRENT_TASK_ID support one thread per process.
+    task_id().unwrap_or(1)
+}
+
 fn word_clock(clock: i32) -> Result<u32, u32> {
     match clock {
         CLOCK_REALTIME => Ok(REALTIME),
@@ -124,9 +136,7 @@ impl Mutex {
         if self.kind == MUTEX_NORMAL {
             return Ok(NORMAL_OWNER);
         }
-        let reply = invoke(CURRENT_TASK_ID, 0, [0; 4]);
-        let id = reply.words[0];
-        if reply.status == 0 && (1..WAITERS).contains(&id) { Ok(id) } else { Err(EIO) }
+        task_id()
     }
 
     fn attempt(&self, owner: u32, blocking: bool) -> Result<(), u32> {
