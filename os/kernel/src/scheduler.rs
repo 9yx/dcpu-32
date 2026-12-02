@@ -642,6 +642,48 @@ impl Kernel {
         }
     }
 
+    fn free_task(&self) -> Option<(usize, u32)> {
+        // Init and boot services retain their reserved slots.
+        let (slot, old) = self.tasks.iter().enumerate().skip(2).find(|(slot, task)| {
+            !self.is_service(*slot) && task.state == State::Dead
+                && task.pid <= i32::MAX as u32 - MAX_TASKS as u32
+        })?;
+        let id = if old.pid == 0 { slot as u32 + 1 } else { old.pid + MAX_TASKS as u32 };
+        Some((slot, id))
+    }
+
+    fn start_caller_thread(&mut self, transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
+        use dcpu32_os_abi::{ENTRY_ARGUMENT_HOME_BYTES, THREAD_CONTROL_BYTES};
+
+        let Some(caller) = self.transaction_owner() else { return; };
+        let [entry, top, argument, reserved] = self.tasks[SERVER].frame.payload();
+        const START_BYTES: u32 = ENTRY_ARGUMENT_HOME_BYTES + THREAD_CONTROL_BYTES;
+        if entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0 || reserved != 0 {
+            return self.tasks[SERVER].error(EINVAL);
+        }
+        let Some((slot, pid)) = self.free_task() else { return self.tasks[SERVER].error(EAGAIN); };
+        let source = &self.tasks[caller];
+        let frame = Context::launch(source.frame.root, entry, top, argument);
+        if let Err(errno) = transfer(BufferOperation::WriteUser {
+            root: frame.root, address: frame.regs[SP], bytes: &[0; START_BYTES as usize],
+        }) {
+            return self.tasks[SERVER].error(errno);
+        }
+        let owner = source.pid;
+        self.tasks[slot] = Task {
+            frame, pid, process_id: source.process_id, parent: source.parent, state: State::Ready,
+            membership: source.membership, signals: source.signals.new_thread(),
+            user_ids: source.user_ids, group_ids: source.group_ids,
+            cpu_times: source.cpu_times.forked(), address_limit: source.address_limit,
+            command: source.command, nice: source.nice, executed: source.executed,
+            started_us: self.clock_elapsed, started_realtime_us: self.realtime,
+            ..Task::EMPTY
+        };
+        self.arguments[slot] = self.arguments[caller];
+        self.slot_end = self.slot_end.max(slot + 1);
+        self.reply(owner, [0, pid, 0, 0], None);
+    }
+
     fn fork_caller(&mut self, mut copy: impl FnMut(u32, usize) -> Result<u32, u32>) {
         let Some(parent) = self.transaction_owner() else {
             return;
@@ -655,19 +697,8 @@ impl Kernel {
             self.tasks[SERVER].error(EAGAIN);
             return;
         }
-        // Init and boot services retain their reserved slots.
-        let free = self.tasks.iter().enumerate().skip(2).find(|(slot, task)| {
-            !self.is_service(*slot) && task.state == State::Dead
-                && task.pid <= i32::MAX as u32 - MAX_TASKS as u32
-        });
-        let Some((slot, old)) = free else {
-            self.tasks[SERVER].error(EAGAIN);
-            return;
-        };
-        let pid = if old.pid == 0 {
-            slot as u32 + 1
-        } else {
-            old.pid + MAX_TASKS as u32
+        let Some((slot, pid)) = self.free_task() else {
+            return self.tasks[SERVER].error(EAGAIN);
         };
         let mut frame = self.tasks[parent].frame;
         frame.root = match copy(frame.root, slot) {
@@ -1364,6 +1395,7 @@ impl Kernel {
             (4, SERVER) if self.reply_owner[SERVER].is_some() => {
                 self.tasks[SERVER].state = State::WaitingForUart;
             }
+            (process_abi::START_CALLER_THREAD, SERVER) => self.start_caller_thread(&mut transfer),
             (FORK_CALLER, SERVER) => self.fork_caller(copy),
             (EXEC_CALLER, SERVER) => self.exec_caller(exec),
             (op @ (COPY_TO_CALLER | COPY_FROM_CALLER), server) if self.is_service(server) => {
@@ -1540,6 +1572,52 @@ mod tests {
 
     fn boot_four() -> Kernel {
         boot_four_with_archive(false)
+    }
+
+    #[test]
+    fn thread_start_checks_the_request_before_publishing_a_shared_address_space() {
+        use dcpu32_os_abi::{process::START_CALLER_THREAD, signal::{signal_bit, SIGUSR1, SIG_BLOCK}};
+        let mut kernel = boot();
+        let mask = signal_bit(SIGUSR1).unwrap();
+        run(&mut kernel, CLIENT, SIGMASK, SIG_BLOCK, [mask, 1, 0, 0]);
+        run(&mut kernel, CLIENT, SIGRAISE, SIGUSR1 as u32, [0; 4]);
+        let start = [0x402000, 0x9000, 0x1234, 0];
+        run(&mut kernel, CLIENT, START_CALLER_THREAD, 1, start);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, START_CALLER_THREAD, 3, start);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+        run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [0x402000, 0x9001, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+        for fail in [true, false] {
+            kernel.current = SERVER;
+            let mut frame = kernel.tasks[SERVER].frame;
+            frame.complete(START_CALLER_THREAD, 1, start);
+            kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |op| {
+                let BufferOperation::WriteUser { root, address, bytes } = op else { unreachable!() };
+                assert_eq!((root, address, bytes), (0x2000, 0x8fe0, &[0; 32][..]));
+                if fail { Err(EFAULT) } else { Ok(()) }
+            });
+            if fail {
+                assert_eq!(kernel.tasks[SERVER].frame.regs[B], EFAULT);
+                assert_eq!(kernel.tasks[CLIENT].state, State::AwaitingReply);
+                assert_eq!(kernel.slot_end, 2);
+            }
+        }
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0, 3, 0, 0]);
+        let thread = &kernel.tasks[2];
+        assert_eq!((thread.pid, thread.process_id, thread.frame.root), (3, 1, 0x2000));
+        assert_eq!((thread.frame.pc, thread.frame.regs[A], thread.frame.regs[SP], thread.frame.regs[TP]),
+                   (0x402000, 0x1234, 0x8fe0, 0x8ff0));
+        run(&mut kernel, 2, SIGMASK, 0, [0; 4]);
+        assert_eq!(kernel.tasks[2].frame.regs[B], mask);
+        run(&mut kernel, 2, SIGPENDING, 0, [0; 4]);
+        assert_eq!(kernel.tasks[2].frame.regs[B], 0);
+        run(&mut kernel, CLIENT, SIGPENDING, 0, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], mask);
+        run(&mut kernel, SERVER, START_CALLER_THREAD, 1, start);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
     }
 
     #[test]

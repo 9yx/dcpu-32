@@ -249,6 +249,10 @@ impl Signals {
         alt_stack: AltStack::DISABLED, alt_depth: 0,
     };
 
+    pub(super) fn new_thread(&self) -> Self {
+        Self { actions: self.actions, mask: self.mask, ..Self::EMPTY }
+    }
+
     pub(super) fn forked(mut self, root: u32) -> Self {
         // A child created in a handler returns through its own copied stack.
         for frame in &mut self.frames[..self.depth] {

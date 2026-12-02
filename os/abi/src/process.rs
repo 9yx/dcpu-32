@@ -8,6 +8,9 @@ pub const READ_ARGUMENTS: u32 = 70;
 pub const CURRENT_PROCESS_ID: u32 = 94;
 /// Like RECEIVE_EVENT, with the authenticated sender's process ID in EX on calls.
 pub const RECEIVE_PROCESS_EVENT: u32 = 95;
+/// POSIX service: A=calling task, B=user entry, C=aligned exclusive stack top,
+/// X=entry argument, Y=zero. Success completes the client reply with its new TID in C.
+pub const START_CALLER_THREAD: u32 = 97;
 pub const ARGUMENT_BYTES: usize = 256;
 pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;
