@@ -181,6 +181,8 @@ XSI-вызовы `mknod(path, S_IFIFO | mode, 0)` и `mknodat(dirfd, path, S_IFI
 
 В Rust функции из `dcpu32_user::accounts` возвращают запись со строками из буфера вызывающего. В C варианты `getpwnam_r` и `getpwuid_r` заполняют структуру и буфер вызывающего и возвращают код ошибки напрямую. При отсутствии записи они возвращают 0 и записывают `NULL` в `result`. При `ERANGE` увеличьте буфер и повторите вызов. Варианты без `_r` возвращают указатель на память библиотеки, которую может заменить следующий поиск. [Заголовок C](include/pwd.h) · [Гостевая проверка ABI](tests/passwd.s)
 
+C-функции `getpwent` и `getgrent` последовательно читают те же базы через пространство имён процесса. `setpwent` и `setgrent` начинают обход заново, а `endpwent` и `endgrent` закрывают соответствующий дескриптор. На конце базы возвращается NULL с сохранением `errno`. Результат использует ту же память библиотеки, что и поиск по имени или ID. [Курсор базы](src/accounts/database.rs) · [Проверка C ABI](tests/check-c-abi.sh) · [POSIX getpwent](https://pubs.opengroup.org/onlinepubs/9799919799/functions/getpwent.html) · [POSIX getgrent](https://pubs.opengroup.org/onlinepubs/9799919799/functions/getgrent.html)
+
 `getgrnam` и `getgrgid` ищут группу в гостевом `/etc/group` по имени или GID. Rust-метод `Group::members()` перебирает имена из буфера вызывающего. В C варианты `getgrnam_r` и `getgrgid_r` сохраняют там же выровненный массив `gr_mem` с завершающим `NULL`, в том числе для пустого списка. Ошибки, отсутствие записи и время жизни памяти обрабатываются так же, как при поиске пользователя. [Заголовок C](include/grp.h) · [Гостевая проверка ABI](tests/group.s) · [POSIX getgrnam](https://pubs.opengroup.org/onlinepubs/9799919799/functions/getgrnam.html)
 
 ## Создание процесса и ожидание

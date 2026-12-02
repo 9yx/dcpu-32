@@ -89,6 +89,54 @@ _start:
     LI B, 42
     BNE A, B, fail
 
+    CALL setgrent
+    LDW A, [I]
+    LI B, 33
+    BNE A, B, fail
+    CALL getgrent
+    BEQ A, ZERO, fail
+    LDW A, [A+8]
+    LI B, 42
+    BNE A, B, fail
+    CALL getgrent
+    BEQ A, ZERO, fail
+    LDW B, [A+8]
+    LI C, 18
+    BNE B, C, fail
+    LDW J, [A+12]
+    LDW A, [J]
+    LA B, alice
+    CALL check_string
+    LDW A, [J+4]
+    LA B, bob
+    CALL check_string
+    LDW A, [J+8]
+    BNE A, ZERO, fail
+
+    CALL getgrent
+    BEQ A, ZERO, fail
+    LDW B, [A+8]
+    LI C, 21
+    BNE B, C, fail
+    LDW J, [A+12]
+    LDW A, [J]
+    BNE A, ZERO, fail
+    CALL getgrent
+    BNE A, ZERO, fail
+    LDW A, [I]
+    LI B, 33
+    BNE A, B, fail
+    CALL endgrent
+    LDW A, [I]
+    LI B, 33
+    BNE A, B, fail
+    CALL getgrent
+    BEQ A, ZERO, fail
+    LDW A, [A+8]
+    LI B, 42
+    BNE A, B, fail
+    CALL endgrent
+
     LI A, 1000
     CALL setuid
     BNE A, ZERO, fail
@@ -97,6 +145,13 @@ _start:
     BNE A, ZERO, fail
     LDW A, [I]
     LI B, 13 ; EACCES
+    BNE A, B, fail
+    LI A, 33
+    STW A, [I]
+    CALL getgrent
+    BNE A, ZERO, fail
+    LDW A, [I]
+    LI B, 13
     BNE A, B, fail
 
     LI A, 1

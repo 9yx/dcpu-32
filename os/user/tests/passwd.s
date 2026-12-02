@@ -89,6 +89,45 @@ _start:
     LI B, 33
     BNE A, B, fail
 
+    ; The first record crosses the reader's block and triggers buffer growth.
+    CALL getpwent
+    BEQ A, ZERO, fail
+    LDW A, [A+8]
+    LI B, 2000
+    BNE A, B, fail
+
+    LA A, alice
+    CALL getpwnam
+    BEQ A, ZERO, fail
+    CALL getpwent
+    BEQ A, ZERO, fail
+    LDW A, [A+8]
+    LI B, 1000
+    BNE A, B, fail
+    CALL getpwent
+    BNE A, ZERO, fail
+    CALL getpwent
+    BNE A, ZERO, fail
+    CALL setpwent
+    LDW A, [I]
+    LI B, 33
+    BNE A, B, fail
+    CALL getpwent
+    BEQ A, ZERO, fail
+    LDW A, [A+8]
+    LI B, 2000
+    BNE A, B, fail
+    CALL endpwent
+    LDW A, [I]
+    LI B, 33
+    BNE A, B, fail
+    CALL getpwent
+    BEQ A, ZERO, fail
+    LDW A, [A+8]
+    LI B, 2000
+    BNE A, B, fail
+    CALL endpwent
+
     LI A, 1000
     CALL setuid
     BNE A, ZERO, fail
@@ -108,6 +147,12 @@ _start:
     LA A, alice
     CALL getpwnam
     BNE A, ZERO, fail
+    LDW A, [I]
+    LI B, 13
+    BNE A, B, fail
+    LI A, 33
+    STW A, [I]
+    CALL setpwent
     LDW A, [I]
     LI B, 13
     BNE A, B, fail

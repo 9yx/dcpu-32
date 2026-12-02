@@ -1,7 +1,7 @@
 //! Shared buffer and result handling for C account database lookups.
 use core::{ffi::{c_char, c_int, CStr}, mem::MaybeUninit, ptr, slice};
 
-use crate::{accounts::Key, allocator::release, EINVAL, ENOMEM, ERANGE};
+use crate::{accounts::{Cursor, Key}, allocator::release, EINVAL, ENOMEM, ERANGE};
 
 pub(super) unsafe fn name_key<'a>(name: *const c_char) -> Result<Key<'a>, u32> {
     if name.is_null() {
@@ -55,8 +55,29 @@ pub(super) unsafe fn lookup_owned<T>(
             return ptr::null_mut();
         }
     };
-    // The requested name can point into the previous result. Keep the old
-    // buffer live while looking up the new record.
+    unsafe { read_owned(record, previous, |buffer, size| lookup(key, buffer, size)) }
+}
+
+pub(super) unsafe fn next_owned<T>(
+    cursor: &mut Cursor, record: *mut MaybeUninit<T>, previous: *mut *mut u8,
+    mut scan: impl FnMut(i32, i64, *mut c_char, usize) -> Result<Option<(T, i64)>, u32>,
+) -> *mut T {
+    if cursor.at_end() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        read_owned(record, previous, |buffer, size| cursor.next(|fd, offset| {
+            scan(fd, offset, buffer, size)
+        }))
+    }
+}
+
+unsafe fn read_owned<T>(
+    record: *mut MaybeUninit<T>, previous: *mut *mut u8,
+    mut lookup: impl FnMut(*mut c_char, usize) -> Result<Option<T>, u32>,
+) -> *mut T {
+    // A lookup name can point into the previous result. Keep it alive until
+    // the replacement record and all of its pointers are ready.
     let mut buffer = ptr::null_mut();
     let mut needed = 128;
     let found = loop {
@@ -65,7 +86,7 @@ pub(super) unsafe fn lookup_owned<T>(
             Err(error) => break Err(error),
         };
         buffer = grown;
-        match lookup(key, buffer.cast(), size) {
+        match lookup(buffer.cast(), size) {
             Err(ERANGE) if size < isize::MAX as usize => needed = size + 1,
             Err(ERANGE) => break Err(ENOMEM),
             result => break result,

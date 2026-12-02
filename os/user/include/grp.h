@@ -14,6 +14,9 @@ struct group {
     char **gr_mem;
 };
 
+struct group *getgrent(void);
+void setgrent(void);
+void endgrent(void);
 struct group *getgrnam(const char *name);
 struct group *getgrgid(gid_t gid);
 int getgrnam_r(const char *name, struct group *group, char *buf, size_t size, struct group **result);

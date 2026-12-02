@@ -53,7 +53,7 @@ pub(crate) use environment::caller_path;
 pub use environment::{environ, getenv, putenv, secure_getenv, setenv, unsetenv};
 pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
 pub use glob::{glob, globfree, GlobResult};
-pub use group::{getgrgid, getgrgid_r, getgrnam, getgrnam_r, Group};
+pub use group::{endgrent, getgrent, getgrgid, getgrgid_r, getgrnam, getgrnam_r, setgrent, Group};
 pub use hash_search::{hcreate, hdestroy, hsearch, HashEntry};
 pub use iconv::{iconv, iconv_close, iconv_open};
 pub use integer::{
@@ -65,7 +65,7 @@ pub use langinfo::*;
 pub use locale::*;
 pub use multibyte::*;
 pub use options::{getopt, getsubopt, optarg, opterr, optind, optopt};
-pub use passwd::{getpwnam, getpwnam_r, getpwuid, getpwuid_r, Passwd};
+pub use passwd::{endpwent, getpwent, getpwnam, getpwnam_r, getpwuid, getpwuid_r, setpwent, Passwd};
 pub use pattern::fnmatch;
 pub use queue::{insque, remque};
 pub use semaphore::*;

@@ -5,7 +5,7 @@ use core::{
     ptr,
 };
 
-use crate::accounts::{self, Key};
+use crate::accounts::{self, Cursor, Key};
 
 use super::account;
 
@@ -67,6 +67,7 @@ pub unsafe extern "C" fn getpwuid_r(
 
 // Each guest address space has one thread. These two entry points are
 // non-reentrant and share the lifetime of the last successful lookup.
+static mut CURSOR: Cursor = Cursor::new(accounts::PASSWD);
 static mut RECORD: MaybeUninit<Passwd> = MaybeUninit::uninit();
 static mut BUFFER: *mut u8 = ptr::null_mut();
 
@@ -91,4 +92,32 @@ pub unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut Passwd {
 #[no_mangle]
 pub unsafe extern "C" fn getpwuid(uid: u32) -> *mut Passwd {
     unsafe { account_pointer(Ok(Key::Id(uid))) }
+}
+
+/// # Safety
+/// The caller must serialize access to the non-reentrant database functions.
+#[no_mangle]
+pub unsafe extern "C" fn getpwent() -> *mut Passwd {
+    unsafe {
+        account::next_owned(&mut *ptr::addr_of_mut!(CURSOR), ptr::addr_of_mut!(RECORD),
+            ptr::addr_of_mut!(BUFFER), |fd, offset, buffer, size| {
+                let output = account::output(buffer, size)?;
+                Ok(accounts::passwd_at(fd, offset, output)?
+                    .map(|(entry, consumed)| (Passwd::new(entry, buffer), consumed)))
+            })
+    }
+}
+
+/// # Safety
+/// The caller must serialize access to the non-reentrant database functions.
+#[no_mangle]
+pub unsafe extern "C" fn setpwent() {
+    super::status_result(unsafe { (&mut *ptr::addr_of_mut!(CURSOR)).rewind() });
+}
+
+/// # Safety
+/// The caller must serialize access to the non-reentrant database functions.
+#[no_mangle]
+pub unsafe extern "C" fn endpwent() {
+    super::status_result(unsafe { (&mut *ptr::addr_of_mut!(CURSOR)).end() });
 }

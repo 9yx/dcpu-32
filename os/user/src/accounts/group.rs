@@ -37,13 +37,23 @@ pub fn getgrgid(gid: u32, buffer: &mut [u8]) -> Result<Option<Group<'_>>, u32> {
 pub(crate) fn lookup_group<'a>(
     key: Key<'_>, output: &'a mut [MaybeUninit<u8>],
 ) -> Result<Option<(Group<'a>, &'a mut [MaybeUninit<u8>])>, u32> {
-    super::search_database(super::GROUP, |fd| scan_group(key, output, |buffer| super::read_block(fd, buffer)))
+    super::search_database(super::GROUP, |fd| {
+        scan_group(key, output, |buffer| super::read_block(fd, buffer))
+            .map(|entry| entry.map(|(group, tail, _)| (group, tail)))
+    })
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn group_at(
+    fd: i32, offset: i64, output: &mut [MaybeUninit<u8>],
+) -> Result<Option<(Group<'_>, &mut [MaybeUninit<u8>], i64)>, u32> {
+    scan_group(Key::First, output, super::database::read_at(fd, offset))
 }
 
 pub(super) fn scan_group<'a>(
     key: Key<'_>, output: &'a mut [MaybeUninit<u8>],
     read: impl FnMut(&mut [u8]) -> Result<usize, u32>,
-) -> Result<Option<(Group<'a>, &'a mut [MaybeUninit<u8>])>, u32> {
+) -> Result<Option<(Group<'a>, &'a mut [MaybeUninit<u8>], i64)>, u32> {
     let Some(entry) = scan(key, GROUP_LAST, Capture::Group { in_member: false }, output, read)? else {
         return Ok(None);
     };
@@ -54,7 +64,7 @@ pub(super) fn scan_group<'a>(
     let rest = &bytes[name.to_bytes_with_nul().len()..];
     let password = CStr::from_bytes_until_nul(rest).map_err(|_| EIO)?;
     let members = &rest[password.to_bytes_with_nul().len()..];
-    Ok(Some((Group { name, password, gid: entry.id.ok_or(EIO)?, members }, tail)))
+    Ok(Some((Group { name, password, gid: entry.id.ok_or(EIO)?, members }, tail, entry.consumed)))
 }
 
 #[cfg(test)]
@@ -80,11 +90,11 @@ mod tests {
         let mut output = [MaybeUninit::uninit(); 18];
         let read = || one_byte_at_a_time(fixture);
         assert!(matches!(scan_group(Key::Login(b"staff"), &mut output[..17], read()), Err(ERANGE)));
-        let (group, tail) = scan_group(Key::Id(18), &mut output, read()).unwrap().unwrap();
+        let (group, tail, _) = scan_group(Key::Id(18), &mut output, read()).unwrap().unwrap();
         assert_eq!((group.name, group.password, group.gid), (c"staff", c"x", 18));
         assert!(group.members().eq([c"alice", c"bob"]));
         assert!(tail.is_empty());
-        let (group, tail) = scan_group(Key::Login(b"empty"), &mut output, read()).unwrap().unwrap();
+        let (group, tail, _) = scan_group(Key::Login(b"empty"), &mut output, read()).unwrap().unwrap();
         assert!(group.members().next().is_none());
         assert_eq!(tail.len(), 11);
         assert!(scan_group(Key::Id(99), &mut [], read()).unwrap().is_none());

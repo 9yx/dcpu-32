@@ -4,16 +4,20 @@ use core::{ffi::CStr, mem::MaybeUninit, slice};
 use crate::{EIO, ERANGE};
 
 mod group;
+#[cfg(target_arch = "dcpu32")]
+mod database;
+#[cfg(target_arch = "dcpu32")]
+pub(crate) use database::Cursor;
 pub use group::Group;
 #[cfg(target_arch = "dcpu32")]
 pub use group::{getgrgid, getgrnam};
 #[cfg(target_arch = "dcpu32")]
-pub(crate) use group::lookup_group;
+pub(crate) use group::{group_at, lookup_group};
 
 #[cfg(target_arch = "dcpu32")]
-const PASSWD: &[u8] = b"/etc/passwd";
+pub(crate) const PASSWD: &[u8] = b"/etc/passwd";
 #[cfg(target_arch = "dcpu32")]
-const GROUP: &[u8] = b"/etc/group";
+pub(crate) const GROUP: &[u8] = b"/etc/group";
 const NAME: u8 = 0;
 const PASSWORD: u8 = 1;
 const UID: u8 = 2;
@@ -28,9 +32,11 @@ const GID: u8 = 2;
 pub(crate) enum Key<'a> {
     Login(&'a [u8]),
     Id(u32),
+    First,
 }
 
 struct Match {
+    consumed: i64,
     length: usize,
     id: Option<u32>,
     primary_gid: Option<u32>,
@@ -67,13 +73,22 @@ fn uninit_bytes(buffer: &mut [u8]) -> &mut [MaybeUninit<u8>] {
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn passwd<'a>(key: Key<'_>, output: &'a mut [MaybeUninit<u8>]) -> Result<Option<Passwd<'a>>, u32> {
-    search_database(PASSWD, |fd| scan_passwd(key, output, |buffer| read_block(fd, buffer)))
+    search_database(PASSWD, |fd| {
+        scan_passwd(key, output, |buffer| read_block(fd, buffer)).map(|entry| entry.map(|(entry, _)| entry))
+    })
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn passwd_at(
+    fd: i32, offset: i64, output: &mut [MaybeUninit<u8>],
+) -> Result<Option<(Passwd<'_>, i64)>, u32> {
+    scan_passwd(Key::First, output, database::read_at(fd, offset))
 }
 
 fn scan_passwd<'a>(
     key: Key<'_>, output: &'a mut [MaybeUninit<u8>],
     read: impl FnMut(&mut [u8]) -> Result<usize, u32>,
-) -> Result<Option<Passwd<'a>>, u32> {
+) -> Result<Option<(Passwd<'a>, i64)>, u32> {
     let Some(entry) = scan(key, PASSWD_LAST, Capture::Passwd, output, read)? else {
         return Ok(None);
     };
@@ -81,7 +96,7 @@ fn scan_passwd<'a>(
     let bytes = unsafe { slice::from_raw_parts(output.as_ptr().cast::<u8>(), entry.length) };
     let mut fields = bytes.split_inclusive(|&byte| byte == 0);
     let mut next = || fields.next().and_then(|bytes| CStr::from_bytes_with_nul(bytes).ok()).ok_or(EIO);
-    Ok(Some(Passwd {
+    Ok(Some((Passwd {
         name: next()?,
         password: next()?,
         uid: entry.id.ok_or(EIO)?,
@@ -89,7 +104,7 @@ fn scan_passwd<'a>(
         gecos: next()?,
         home: next()?,
         shell: next()?,
-    }))
+    }, entry.consumed)))
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -188,15 +203,16 @@ enum Event {
 fn records(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, u32>,
     mut visit: impl FnMut(u8, Event) -> bool,
-) -> Result<bool, u32> {
+) -> Result<Option<i64>, u32> {
     let mut block = [0; 512];
+    let mut consumed = 0i64;
     let mut field = 0u8;
     loop {
         let count = read(&mut block)?;
         if count == 0 {
-            return Ok(visit(field, Event::EndRecord));
+            return Ok(visit(field, Event::EndRecord).then_some(consumed));
         }
-        for &byte in &block[..count] {
+        for (index, &byte) in block[..count].iter().enumerate() {
             match byte {
                 b':' => {
                     visit(field, Event::EndField);
@@ -204,13 +220,14 @@ fn records(
                 }
                 b'\n' => {
                     if visit(field, Event::EndRecord) {
-                        return Ok(true);
+                        return consumed.checked_add((index + 1) as i64).map(Some).ok_or(crate::EOVERFLOW);
                     }
                     field = 0;
                 }
                 _ => { visit(field, Event::Byte(byte)); }
             }
         }
+        consumed = consumed.checked_add(count as i64).ok_or(crate::EOVERFLOW)?;
     }
 }
 
@@ -296,6 +313,7 @@ fn scan(
                 let matches = match key {
                     Key::Login(login) => login.len() == name_len,
                     Key::Id(wanted) => id.get() == Some(wanted),
+                    Key::First => true,
                 };
                 let complete = match capture {
                     Capture::Selected(_) => true,
@@ -330,12 +348,11 @@ fn scan(
         }
         false
     })?;
-    if !found {
-        Ok(None)
-    } else if length > output.len() {
+    let Some(consumed) = found else { return Ok(None); };
+    if length > output.len() {
         Err(ERANGE)
     } else {
-        Ok(Some(Match { length, id: id.get(), primary_gid: primary_gid.get() }))
+        Ok(Some(Match { consumed, length, id: id.get(), primary_gid: primary_gid.get() }))
     }
 }
 
@@ -422,13 +439,26 @@ mod tests {
                          user:x:12:34:with\0nul::\nuser:x:12:34::/home:/sh";
         let mut buffer = [MaybeUninit::uninit(); 18];
         assert_eq!(scan_passwd(Key::Login(b"user"), &mut buffer[..17], chunks(contents)), Err(ERANGE));
-        let entry = scan_passwd(Key::Id(12), &mut buffer, chunks(contents)).unwrap().unwrap();
+        let (entry, _) = scan_passwd(Key::Id(12), &mut buffer, chunks(contents)).unwrap().unwrap();
         assert_eq!((entry.uid, entry.gid), (12, 34));
         assert_eq!((entry.name, entry.password, entry.gecos, entry.home, entry.shell),
                    (c"user", c"x", c"", c"/home", c"/sh"));
         assert_eq!(scan_passwd(Key::Id(33), &mut [], chunks(contents)), Err(ERANGE));
         assert_eq!(scan_passwd(Key::Id(99), &mut [], chunks(contents)), Ok(None));
         assert_eq!(scan_passwd(Key::Id(12), &mut buffer, |_| Err(EIO)), Err(EIO));
+    }
+
+    #[test]
+    fn enumeration_position_stops_at_the_matched_newline() {
+        let contents = b"bad:x:::\nalpha:x:11:12::/a:/sh\nbeta:x:21:22::/b:/sh";
+        let mut output = [MaybeUninit::uninit(); 64];
+        let (first, consumed) = scan_passwd(Key::First, &mut output, chunks(contents)).unwrap().unwrap();
+        assert_eq!((first.name, first.uid), (c"alpha", 11));
+        let remaining = &contents[consumed as usize..];
+        assert_eq!(remaining, b"beta:x:21:22::/b:/sh");
+        let (next, consumed) = scan_passwd(Key::First, &mut output, chunks(remaining)).unwrap().unwrap();
+        assert_eq!((next.name, next.uid, consumed), (c"beta", 21, remaining.len() as i64));
+        assert_eq!(scan_passwd(Key::First, &mut output, chunks(b"")), Ok(None));
     }
 
     #[test]

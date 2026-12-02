@@ -258,6 +258,12 @@ _Static_assert(_Generic(&mblen, int (*)(const char *, size_t): 1, default: 0) &&
                "legacy string conversion ABI");
 _Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
                "passwd record ABI");
+_Static_assert(_Generic(&getpwent, struct passwd *(*)(void): 1, default: 0) &&
+               _Generic(&setpwent, void (*)(void): 1, default: 0) &&
+               _Generic(&endpwent, void (*)(void): 1, default: 0), "passwd cursor function ABI");
+_Static_assert(_Generic(&getgrent, struct group *(*)(void): 1, default: 0) &&
+               _Generic(&setgrent, void (*)(void): 1, default: 0) &&
+               _Generic(&endgrent, void (*)(void): 1, default: 0), "group cursor function ABI");
 _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,
                         default: 0) &&
                _Generic(&getpwuid_r, int (*)(uid_t, struct passwd *, char *, size_t, struct passwd **): 1,
@@ -917,6 +923,11 @@ mkdir "$tmp/bin"
     "$tmp/main.o" "$out/$target/release/examples/libdcpu32crt.rlib" \
     "$out/$target/release/examples/libdcpu32c.a"
 chmod 755 "$tmp/bin/crt-test"
+# stdio-probe executes a shell and external commands through popen/system.
+bins="$out/$target/release"
+for utility in sh echo cat; do
+    install -m 755 "$bins/$utility" "$tmp/bin/$utility"
+done
 mkdir "$tmp/catalog"
 index=23
 while [ "$index" -ge 0 ]; do
@@ -929,17 +940,16 @@ tar --format=ustar -C "$tmp" -cf "$tmp/crt.ustar" bin catalog catalog-link
 mkdir "$tmp/etc"
 {
     printf 'wide:x:2000:10:'
-    printf '%0400d' 0
-    printf ':/home/wide:/bin/sh\nalice:x:1000:10:Alice:/home/alice:/bin/sh'
+    printf '%0600d' 0
+    printf ':/home/wide:/bin/sh\nbad:x:err:10:::/bin/sh\nalice:x:1000:10:Alice:/home/alice:/bin/sh'
 } > "$tmp/etc/passwd"
 {
     printf 'wide:x:42:'
-    printf '%0400d' 0
-    printf '\nstaff:x:18:,alice,,bob,\nempty::21:'
+    printf '%0600d' 0
+    printf '\nbad:x:err:\nstaff:x:18:,alice,,bob,\nempty::21:'
 } > "$tmp/etc/group"
 chmod 600 "$tmp/etc/passwd" "$tmp/etc/group"
 tar --format=ustar --owner=0 --group=0 -C "$tmp" -cf "$tmp/accounts.ustar" etc
-bins="$out/$target/release"
 for server in posix-server posix-server-9p; do
     set --
     if [ "$server" = posix-server-9p ]; then
@@ -952,7 +962,7 @@ for server in posix-server posix-server-9p; do
     grep -q 'Halted ' "$tmp/status"
     for database in passwd group; do
         "$out/release/os-image" "$bins/microkernel" "$tmp/$database" "$bins/$server" "$tmp/$database.bin" "$@"
-        "$emulator" run "$tmp/$database.bin" 9000000 --ram-mib 16 \
+        "$emulator" run "$tmp/$database.bin" 30000000 --ram-mib 16 \
             --disk-ro "$tmp/accounts.ustar" > "$tmp/out" 2> "$tmp/status"
         printf '%s ok\nconsole: stopped\n' "$database" | cmp - "$tmp/out"
         grep -q 'Halted ' "$tmp/status"
@@ -992,7 +1002,7 @@ for server in posix-server posix-server-9p; do
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$bins/stdio-probe" "$bins/$server" \
         "$tmp/stdio.bin" "$@"
-    "$emulator" run "$tmp/stdio.bin" 20000000 --ram-mib 16 \
+    "$emulator" run "$tmp/stdio.bin" 80000000 --ram-mib 16 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'stdio ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
