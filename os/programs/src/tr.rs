@@ -1,0 +1,148 @@
+//! POSIX tr transformation tables and streaming state for the C locale.
+
+mod operand;
+
+use operand::{Array, Case, Role};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Invalid;
+
+#[derive(Clone, Copy, Default)]
+pub struct Options {
+    pub complement: bool,
+    pub delete: bool,
+    pub squeeze: bool,
+}
+
+pub struct Translator {
+    translation: [u8; 256],
+    deletion: [bool; 256],
+    squeezing: [bool; 256],
+    previous: Option<u8>,
+}
+
+impl Translator {
+    pub fn new(options: Options, first: &[u8], second: Option<&[u8]>) -> Result<Self, Invalid> {
+        if (options.delete && options.squeeze && second.is_none())
+            || (options.delete && !options.squeeze && second.is_some())
+            || (!options.delete && !options.squeeze && second.is_none())
+        {
+            return Err(Invalid);
+        }
+
+        let first = Array::parse(first, Role::First)?;
+        let mut selected = first.mask(0);
+        if options.complement {
+            selected.iter_mut().for_each(|entry| *entry = !*entry);
+        }
+        let length = if options.complement {
+            selected.iter().filter(|&&included| included).count()
+        } else {
+            first.length
+        };
+        let mut translator = Self {
+            translation: core::array::from_fn(|byte| byte as u8),
+            deletion: if options.delete { selected } else { [false; 256] },
+            squeezing: [false; 256],
+            previous: None,
+        };
+
+        if let Some(second) = second {
+            let role = if options.delete { Role::Squeeze } else { Role::Translation };
+            let second = Array::parse(second, role)?;
+            if options.squeeze {
+                translator.squeezing = second.mask(length);
+            }
+            if !options.delete {
+                let mut targets = second.bytes(length);
+                let mut last = None;
+                let complement = (0..=u8::MAX).filter(|&byte| selected[usize::from(byte)])
+                    .map(|byte| (byte, Case::Plain));
+                let source = complement.take(if options.complement { length } else { 0 })
+                    .chain(first.bytes(0).take(if options.complement { 0 } else { length }));
+                for (byte, case) in source {
+                    let (target, target_case) = targets.next().or(last).ok_or(Invalid)?;
+                    if !target_case.accepts(case) {
+                        return Err(Invalid);
+                    }
+                    translator.translation[usize::from(byte)] = target;
+                    last = Some((target, target_case));
+                }
+            }
+        } else if options.squeeze {
+            translator.squeezing = selected;
+        }
+        Ok(translator)
+    }
+
+    /// Compact a block in place. Squeezing remembers the last output byte.
+    pub fn apply(&mut self, bytes: &mut [u8]) -> usize {
+        let mut used = 0;
+        for index in 0..bytes.len() {
+            let input = usize::from(bytes[index]);
+            if self.deletion[input] {
+                continue;
+            }
+            let byte = self.translation[input];
+            if self.previous == Some(byte) && self.squeezing[usize::from(byte)] {
+                continue;
+            }
+            bytes[used] = byte;
+            used += 1;
+            self.previous = Some(byte);
+        }
+        used
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translation_preserves_relative_case_class_and_duplicate_positions() {
+        let mut translator = Translator::new(Options::default(), b"[:lower:]aa", Some(b"[:upper:]xy")).unwrap();
+        let mut data = *b"azAa";
+        let length = translator.apply(&mut data);
+        assert_eq!(&data[..length], b"yZAy");
+        assert!(Translator::new(Options::default(), b"a", Some(b"[:upper:]")).is_err());
+    }
+
+    #[test]
+    fn complements_and_counted_repeats_are_bounded_by_the_byte_alphabet() {
+        let options = Options { complement: true, ..Options::default() };
+        let mut translator = Translator::new(options, b"a", Some(b"[x*]y")).unwrap();
+        let mut data = [0, b'a', 254, 255];
+        let length = translator.apply(&mut data);
+        assert_eq!(&data[..length], b"xaxy");
+        let mut translator = Translator::new(Options::default(), b"abc", Some(b"[q*1000000000]")).unwrap();
+        let mut data = *b"abc";
+        translator.apply(&mut data);
+        assert_eq!(&data, b"qqq");
+        let mut translator = Translator::new(Options::default(), b"abcde", Some(b"[x*02][y*]z")).unwrap();
+        let mut data = *b"abcde";
+        translator.apply(&mut data);
+        assert_eq!(&data, b"xxyyz");
+    }
+
+    #[test]
+    fn deletion_precedes_squeezing_across_blocks() {
+        let options = Options { delete: true, squeeze: true, ..Options::default() };
+        let mut translator = Translator::new(options, br"[=x=]\000", Some(b"[:digit:]")).unwrap();
+        let mut first = *b"\x00a11x";
+        let mut second = *b"x1b222";
+        let length = translator.apply(&mut first);
+        assert_eq!(&first[..length], b"a1");
+        let length = translator.apply(&mut second);
+        assert_eq!(&second[..length], b"b2");
+    }
+
+    #[test]
+    fn squeezing_uses_the_complement_when_given_one_operand() {
+        let options = Options { complement: true, squeeze: true, ..Options::default() };
+        let mut translator = Translator::new(options, b"a", None).unwrap();
+        let mut data = *b"aabbcc\xff\xff";
+        let length = translator.apply(&mut data);
+        assert_eq!(&data[..length], b"aabc\xff");
+    }
+}

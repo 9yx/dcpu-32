@@ -66,6 +66,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "tr"
+test = false
+bench = false
+
+[[bin]]
 name = "join"
 test = false
 bench = false

@@ -228,7 +228,8 @@ pub(crate) enum Component<'a> {
     NoMatch,
 }
 
-pub(crate) fn character_class(name: &[u8]) -> Option<fn(u8) -> bool> {
+/// Look up a single-byte POSIX character class in the C locale.
+pub fn character_class(name: &[u8]) -> Option<fn(u8) -> bool> {
     Some(match name {
         b"alnum" => |byte| byte.is_ascii_alphanumeric(),
         b"alpha" => |byte| byte.is_ascii_alphabetic(),
