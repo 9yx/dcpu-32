@@ -15,7 +15,7 @@ mod credentials;
 mod descriptors;
 pub mod dirent;
 #[cfg(any(target_arch = "dcpu32", test))]
-mod encoding;
+pub mod encoding;
 mod exec;
 pub mod exfat;
 #[cfg(target_arch = "dcpu32")]

@@ -10,7 +10,7 @@ FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
-SHELL_TOOLS := sh cat echo pwd true false tee head tail cut sort uniq basename dirname wc unlink touch date time sleep kill env xargs nice renice id ps getconf uname tty stty chmod \
+SHELL_TOOLS := sh cat iconv echo pwd true false tee head tail cut sort uniq basename dirname wc unlink touch date time sleep kill env xargs nice renice id ps getconf uname tty stty chmod \
 	test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp
 
 .PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
@@ -97,6 +97,7 @@ bench-wc: $(OUT)/programs.bin $(OUT)/programs-9p.bin
 
 shell-check: shell-image emulator
 	python3 tests/shell-root.py "$(EMU)" "$(OUT)/shell.ustar" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
+	python3 tests/iconv.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 
 check: run $(OUT)/programs.bin shell-check
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace

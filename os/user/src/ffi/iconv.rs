@@ -1,16 +1,13 @@
 //! POSIX conversion descriptor lifetime and C buffer cursors.
 
-mod codec;
-
 use core::{
     ffi::{c_char, c_int, c_void, CStr},
     mem::{size_of, MaybeUninit},
     ptr, slice,
 };
 
-use crate::{E2BIG, EBADF, EINVAL};
+use crate::{encoding::conversion::Converter, E2BIG, EBADF, EINVAL};
 
-use self::codec::Converter;
 use super::{failure, free, malloc};
 
 struct Descriptor {
@@ -116,16 +113,17 @@ pub unsafe extern "C" fn iconv(
     };
     let source = unsafe { slice::from_raw_parts(input.cast(), input_len) };
     let progress = unsafe { (*descriptor).converter }.convert(source, destination);
+    let written = progress.output.len();
     unsafe {
         inbuf.write(input.add(progress.consumed));
         inbytesleft.write(input_len - progress.consumed);
-        if progress.written != 0 {
-            outbuf.write(output.add(progress.written));
-            outbytesleft.write(output_len - progress.written);
+        if written != 0 {
+            outbuf.write(output.add(written));
+            outbytesleft.write(output_len - written);
         }
     }
-    match progress.result {
-        Ok(nonidentical) => nonidentical,
-        Err(errno) => failure(errno as c_int) as usize,
+    match progress.error {
+        None => progress.nonidentical,
+        Some(errno) => failure(errno as c_int) as usize,
     }
 }

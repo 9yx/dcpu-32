@@ -1,0 +1,72 @@
+"""Exercise the installed iconv utility using files and shell pipelines."""
+import io
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+emulator, bins, *images = sys.argv[1:]
+bins = Path(bins)
+
+checks = (
+    (b"iconv -l", b"UTF-8\nUTF8\nISO-8859-1\nISO8859-1\nLATIN1\nASCII\nUS-ASCII\n"),
+    (b"iconv -tUTF-8 /latin1 >/tmp/out && cmp -s /tmp/out /utf8 && echo expanded", b"expanded\n"),
+    (b"iconv -futf8 /boundary >/tmp/out && cmp -s /tmp/out /decoded && echo boundary", b"boundary\n"),
+    (b"cat /latin1 | iconv -t UTF-8 >/tmp/out && cmp -s /tmp/out /utf8 && echo pipe", b"pipe\n"),
+    (b"iconv -f ASCII -t UTF-8 /first - /last </middle", b"first\nmiddle\nlast\n"),
+    (b"iconv -f UTF-8 -t ASCII /malformed; echo status=$?",
+     b"A?B?C?iconv: /malformed: invalid or unrepresentable characters\nstatus=1\n"),
+    (b"iconv -cs -f UTF-8 -t ASCII /malformed; echo status=$?", b"ABCstatus=1\n"),
+    (b"iconv -s -f UTF-8 -t UTF-8 /truncated /continuation; echo status=$?", b"x??ystatus=1\n"),
+    (b"iconv -cs -f UTF-8 -t ASCII /missing; echo status=$?",
+     b"iconv: /missing: cannot read input\nstatus=1\n"),
+)
+
+with tempfile.TemporaryDirectory() as work:
+    directory = Path(work)
+    volume = directory / "iconv.ustar"
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        def add(name, data, mode):
+            entry = tarfile.TarInfo(name)
+            entry.mode = mode
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+
+        folder = tarfile.TarInfo("bin")
+        folder.type = tarfile.DIRTYPE
+        folder.mode = 0o755
+        archive.addfile(folder)
+        for name in ("iconv", "cat", "cmp", "echo"):
+            add(f"bin/{name}", (bins / name).read_bytes(), 0o755)
+        add("checks", b"".join(command + b"\n" for command, _ in checks), 0o644)
+        for name, data in {
+            "latin1": b"\xe9" * 512 + b"\n",
+            "utf8": b"\xc3\xa9" * 512 + b"\n",
+            "boundary": b"x" * 511 + b"\xc3\xa9\n",
+            "decoded": b"x" * 511 + b"\xe9\n",
+            "first": b"first\n",
+            "middle": b"middle\n",
+            "last": b"last\n",
+            "malformed": b"A\xffB\xc3\xa9C\xe2\x82",
+            "truncated": b"x\xc3",
+            "continuation": b"\xa9y",
+        }.items():
+            add(name, data, 0o644)
+
+    commands = b". /checks\nexit\n"
+    expected = b"$ . /checks\n" + b"".join(output for _, output in checks)
+    expected += b"$ exit\nconsole: stopped\n"
+    feed = directory / "uart.events"
+    feed.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+    for image in images:
+        result = subprocess.run(
+            [emulator, "run", image, "180000000", "--ram-mib", "16",
+             "--events", str(feed), "--disk-ro", str(volume)],
+            timeout=30, capture_output=True,
+        )
+        assert result.returncode == 0, (image, result)
+        assert b"Halted " in result.stderr, (image, result)
+        assert result.stdout == expected, (image, result)
+print("iconv file conversion, streaming, recovery and exit statuses passed in both boot profiles")

@@ -41,6 +41,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "iconv"
+test = false
+bench = false
+
+[[bin]]
 name = "tee"
 test = false
 bench = false

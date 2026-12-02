@@ -1,6 +1,6 @@
-//! Stateless decoding and encoding over bounded byte slices.
+//! Stateless conversion shared by libc and guest programs.
 
-use core::mem::MaybeUninit;
+use core::{mem::MaybeUninit, slice};
 
 use crate::{encoding::encode_wide, E2BIG, EILSEQ, EINVAL};
 
@@ -11,6 +11,16 @@ enum Encoding {
     Ascii,
 }
 
+const CODESETS: &[(&[&[u8]], Encoding)] = &[
+    (&[b"UTF-8", b"UTF8"], Encoding::Utf8),
+    (&[b"ISO-8859-1", b"ISO8859-1", b"LATIN1"], Encoding::Latin1),
+    (&[b"ASCII", b"US-ASCII"], Encoding::Ascii),
+];
+
+pub fn supported_names() -> impl Iterator<Item = &'static [u8]> {
+    CODESETS.iter().flat_map(|(names, _)| names.iter().copied())
+}
+
 enum DecodeError {
     Illegal(usize),
     Incomplete,
@@ -18,12 +28,7 @@ enum DecodeError {
 
 impl Encoding {
     fn named(name: &[u8]) -> Option<Self> {
-        let aliases: &[(&[&[u8]], Self)] = &[
-            (&[b"UTF-8", b"UTF8"], Self::Utf8),
-            (&[b"ISO-8859-1", b"ISO8859-1", b"LATIN1"], Self::Latin1),
-            (&[b"ASCII", b"US-ASCII"], Self::Ascii),
-        ];
-        aliases
+        CODESETS
             .iter()
             .find(|(names, _)| names.iter().any(|alias| name.eq_ignore_ascii_case(alias)))
             .map(|&(_, encoding)| encoding)
@@ -73,20 +78,23 @@ enum Nonidentical {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Converter {
+pub struct Converter {
     source: Encoding,
     target: Encoding,
     nonidentical: Nonidentical,
+    recover_invalid: bool,
 }
 
-pub(super) struct Progress {
+pub struct Progress<'a> {
     pub consumed: usize,
-    pub written: usize,
-    pub result: Result<usize, u32>,
+    pub output: &'a [u8],
+    /// Number of replaced or discarded characters before conversion stopped.
+    pub nonidentical: usize,
+    pub error: Option<u32>,
 }
 
 impl Converter {
-    pub(super) fn new(target: &[u8], source: &[u8]) -> Option<Self> {
+    pub fn new(target: &[u8], source: &[u8]) -> Option<Self> {
         let (target, nonidentical) = if let Some(name) = target.strip_suffix(b"//IGNORE") {
             (name, Nonidentical::Ignore)
         } else if let Some(name) = target.strip_suffix(b"//NON_IDENTICAL_DISCARD") {
@@ -100,42 +108,55 @@ impl Converter {
             source: Encoding::named(source)?,
             target: Encoding::named(target)?,
             nonidentical,
+            recover_invalid: false,
         })
     }
 
-    pub(super) fn convert(self, input: &[u8], output: &mut [MaybeUninit<u8>]) -> Progress {
+    /// Recover from malformed input and inexact output using the same policy.
+    /// An incomplete trailing character is still left for a subsequent read.
+    pub fn recover_invalid(mut self, omit: bool) -> Self {
+        self.recover_invalid = true;
+        self.nonidentical = if omit { Nonidentical::Discard } else { Nonidentical::Replace };
+        self
+    }
+
+    pub fn convert<'a>(self, input: &[u8], output: &'a mut [MaybeUninit<u8>]) -> Progress<'a> {
         let mut consumed = 0;
         let mut written = 0;
         let mut nonidentical = 0;
-        let result = loop {
+        let error = loop {
             let remaining = &input[consumed..];
             if remaining.is_empty() {
-                break Ok(nonidentical);
+                break None;
             }
             let (ch, length) = match self.source.decode(remaining) {
-                Ok(character) => character,
-                Err(DecodeError::Incomplete) => break Err(EINVAL),
+                Ok((character, length)) => (Some(character), length),
+                Err(DecodeError::Incomplete) => break Some(EINVAL),
+                Err(DecodeError::Illegal(length)) if self.recover_invalid => (None, length),
                 Err(DecodeError::Illegal(length)) => {
                     if !matches!(self.nonidentical, Nonidentical::Ignore) {
-                        break Err(EILSEQ);
+                        break Some(EILSEQ);
                     }
                     let Some(skipped) = self.next_valid(remaining, length) else {
-                        break Err(EILSEQ);
+                        break Some(EILSEQ);
                     };
                     consumed += skipped;
                     continue;
                 }
             };
             let mut buffer = [0; 4];
-            let encoded = self.target.encode(ch, &mut buffer);
+            let encoded = match ch {
+                Some(ch) => self.target.encode(ch, &mut buffer),
+                None => None,
+            };
             let bytes = encoded.unwrap_or_else(|| match self.nonidentical {
                 Nonidentical::Discard | Nonidentical::Ignore => b"",
                 Nonidentical::Replace => b"?",
-                Nonidentical::Transliterate => transliterate(ch),
+                Nonidentical::Transliterate => transliterate(ch.unwrap_or('?')),
             });
             let available = &mut output[written..];
             if bytes.len() > available.len() {
-                break Err(E2BIG);
+                break Some(E2BIG);
             }
             for (slot, &byte) in available.iter_mut().zip(bytes) {
                 slot.write(byte);
@@ -146,8 +167,10 @@ impl Converter {
         };
         Progress {
             consumed,
-            written,
-            result,
+            // Only the prefix initialized above is exposed to the caller.
+            output: unsafe { slice::from_raw_parts(output.as_ptr().cast(), written) },
+            nonidentical,
+            error,
         }
     }
 

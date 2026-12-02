@@ -13,6 +13,7 @@ with tarfile.open(volume) as archive:
         ("etc/passwd", 0o644), ("etc/group", 0o644), ("root", 0o700),
         ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/true", 0o755), ("bin/false", 0o755),
         ("bin/pwd", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
+        ("bin/iconv", 0o755),
     ):
         entry = archive.getmember(path)
         assert (entry.uid, entry.gid, entry.mode) == (0, 0, mode), entry
