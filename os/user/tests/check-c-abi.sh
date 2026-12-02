@@ -202,6 +202,11 @@ _Static_assert(_Generic(&strtol, long (*)(const char *, char **, int): 1, defaul
 _Static_assert(_Generic(&strtoul, unsigned long (*)(const char *, char **, int): 1, default: 0), "strtoul ABI");
 _Static_assert(_Generic(&strtoll, long long (*)(const char *, char **, int): 1, default: 0), "strtoll ABI");
 _Static_assert(_Generic(&strtoull, unsigned long long (*)(const char *, char **, int): 1, default: 0), "strtoull ABI");
+_Static_assert(_Generic(&wcstol, long (*)(const wchar_t *, wchar_t **, int): 1, default: 0) &&
+               _Generic(&wcstoll, long long (*)(const wchar_t *, wchar_t **, int): 1, default: 0) &&
+               _Generic(&wcstoul, unsigned long (*)(const wchar_t *, wchar_t **, int): 1, default: 0) &&
+               _Generic(&wcstoull, unsigned long long (*)(const wchar_t *, wchar_t **, int): 1, default: 0),
+               "wide integer conversion ABI");
 _Static_assert(_Generic(&mkstemp, int (*)(char *): 1, default: 0), "mkstemp ABI");
 _Static_assert(_Generic(&mkdtemp, char *(*)(char *): 1, default: 0), "mkdtemp ABI");
 typedef int (*compare_element)(const void *, const void *);

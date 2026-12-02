@@ -44,7 +44,9 @@ pub use environment::{environ, getenv, putenv, secure_getenv, setenv, unsetenv};
 pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
 pub use glob::{glob, globfree, GlobResult};
 pub use group::{getgrgid, getgrgid_r, getgrnam, getgrnam_r, Group};
-pub use integer::{atoi, atol, atoll, strtol, strtoll, strtoul, strtoull};
+pub use integer::{
+    atoi, atol, atoll, strtol, strtoll, strtoul, strtoull, wcstol, wcstoll, wcstoul, wcstoull,
+};
 pub use langinfo::*;
 pub use locale::*;
 pub use multibyte::*;

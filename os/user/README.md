@@ -533,6 +533,8 @@ int main(int argc, char *argv[]) {
 
 `strtol`, `strtoul`, `strtoll` и `strtoull` из `<stdlib.h>` читают целочисленный префикс строки в локали C. `long` занимает 32 бита, `long long` — 64. Основание 0 распознаёт десятичную запись, начальный `0` для восьмеричной и `0x` для шестнадцатеричной. Можно явно задать основание от 2 до 36. `endptr` указывает на первый непрочитанный байт и позволяет отличить число 0 от отсутствия цифр. Выход за диапазон возвращает предельное значение и устанавливает `errno` в `ERANGE`. `atoi`, `atol` и `atoll` подходят для десятичных значений, про которые вызывающий уже знает, что они помещаются в тип. [Заголовок](include/stdlib.h) · [POSIX strtol](https://pubs.opengroup.org/onlinepubs/9799919799/functions/strtol.html) · [POSIX strtoul](https://pubs.opengroup.org/onlinepubs/9799919799/functions/strtoul.html)
 
+`wcstol`, `wcstoll`, `wcstoul` и `wcstoull` из `<wchar.h>` используют тот же разбор для строк `wchar_t`. Указатель `endptr` получает адрес первого непрочитанного широкого символа или начало строки, если цифр не было. [Заголовок C](include/wchar.h) · [POSIX wcstol](https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstol.html) · [POSIX wcstoul](https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstoul.html)
+
 [Гостевая проверка](tests/crt-main.s) задаёт только `main` и линкуется с обоими архивами. `make -C os check` проверяет режим загрузки и повторный `execvp` с обычной и 9P-службой, наследование окружения, регистры ABI, 32 регистрации завершения и статус в `waitpid`.
 
 ### Строки и буферы C

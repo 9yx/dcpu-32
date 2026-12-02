@@ -128,6 +128,13 @@ fn page_boundary() {
         assert_eq!(copied, [0x1042, 0]);
         assert!(wmemchr(wide, 0, 1).is_null());
         assert_eq!(wcslcat(wide, sample.as_ptr(), 1), 3);
+        let prefix = wide.sub(2);
+        prefix.write(48);
+        prefix.add(1).write(120);
+        wide.write(0);
+        let mut end = ptr::null_mut();
+        assert_eq!(wcstol(prefix, &mut end, 0), 0);
+        assert_eq!(end, prefix.add(1));
         munmap(map, page * 2).unwrap();
     }
 }
@@ -394,12 +401,60 @@ fn wide_string_operations() {
     }
 }
 
+fn wide_integer_conversions() {
+    fn wide<const N: usize>(bytes: &[u8; N]) -> [Wchar; N] {
+        bytes.map(Wchar::from)
+    }
+
+    unsafe {
+        let errno = __dcpu_errno_location();
+        let mut end = ptr::null_mut();
+        let hex = wide(b" \t-0X7fa!\0");
+        errno.write(0);
+        assert_eq!(wcstol(hex.as_ptr(), &mut end, 0), -0x7fa);
+        assert_eq!(end, hex.as_ptr().add(8).cast_mut());
+        assert_eq!(errno.read(), 0);
+
+        let non_ascii = [52, 0x0131, 0];
+        assert_eq!(wcstol(non_ascii.as_ptr(), &mut end, 10), 4);
+        assert_eq!(end, non_ascii.as_ptr().add(1).cast_mut());
+
+        let invalid = wide(b"  -x\0");
+        assert_eq!(wcstoul(invalid.as_ptr(), &mut end, 10), 0);
+        assert_eq!(end, invalid.as_ptr().cast_mut());
+        assert_eq!(wcstol(hex.as_ptr(), ptr::null_mut(), 1), 0);
+        assert_eq!(errno.read(), EINVAL as i32);
+
+        let overflow = wide(b"21474836480!\0");
+        assert_eq!(wcstol(overflow.as_ptr(), &mut end, 10), i32::MAX);
+        assert_eq!(end, overflow.as_ptr().add(11).cast_mut());
+        assert_eq!(errno.read(), ERANGE as i32);
+
+        let signed_min = wide(b"-9223372036854775808\0");
+        errno.write(0);
+        assert_eq!(wcstoll(signed_min.as_ptr(), ptr::null_mut(), 10), i64::MIN);
+        assert_eq!(errno.read(), 0);
+        let minus_one = wide(b"-1\0");
+        assert_eq!(wcstoul(minus_one.as_ptr(), ptr::null_mut(), 10), u32::MAX);
+        assert_eq!(errno.read(), 0);
+
+        let unsigned_max = wide(b"18446744073709551615\0");
+        assert_eq!(wcstoull(unsigned_max.as_ptr(), ptr::null_mut(), 10), u64::MAX);
+        assert_eq!(errno.read(), 0);
+        let unsigned_overflow = wide(b"184467440737095516160!\0");
+        assert_eq!(wcstoull(unsigned_overflow.as_ptr(), &mut end, 10), u64::MAX);
+        assert_eq!(end, unsigned_overflow.as_ptr().add(21).cast_mut());
+        assert_eq!(errno.read(), ERANGE as i32);
+    }
+}
+
 fn run() -> i32 {
     copies_and_searches();
     character_types_and_locale();
     wide_character_types();
     multibyte_conversions();
     wide_string_operations();
+    wide_integer_conversions();
     bytes_and_tokenization();
     page_boundary();
     errors();
