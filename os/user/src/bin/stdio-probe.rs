@@ -52,6 +52,7 @@ fn run() -> i32 {
         system_commands();
         abnormal_termination();
         assertion_diagnostic();
+        quick_termination();
         formatted();
         wide_formatted();
         formatted_input();
@@ -167,6 +168,77 @@ unsafe fn assertion_diagnostic() {
     }
     close(writer).unwrap();
     assert_eq!(waitpid(child, 0), Ok((child, SIGABRT)));
+}
+
+unsafe fn quick_termination() {
+    use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
+    use dcpu32_user::ffi::{at_quick_exit, atexit, exit, quick_exit};
+
+    static HANDLER_PIPE: AtomicI32 = AtomicI32::new(-1);
+    fn record(byte: u8) {
+        if write(HANDLER_PIPE.load(Relaxed), &[byte]) != Ok(1) {
+            _Exit(98);
+        }
+    }
+    unsafe extern "C" fn first() { record(b'A'); }
+    unsafe extern "C" fn filler() { record(b'x'); }
+    unsafe extern "C" fn added() { record(b'C'); }
+    unsafe extern "C" fn last() {
+        record(b'B');
+        if at_quick_exit(Some(added)) != 0 {
+            _Exit(97);
+        }
+    }
+    unsafe extern "C" fn unexpected() { _Exit(99); }
+    unsafe extern "C" fn stop() { _Exit(29); }
+
+    let (reader, writer) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(reader).unwrap();
+        HANDLER_PIPE.store(writer, Relaxed);
+        assert_eq!(atexit(Some(unexpected)), 0);
+        let stream = fopen(c"/tmp/quick-buffer".as_ptr(), c"wb".as_ptr());
+        assert!(!stream.is_null());
+        assert_eq!(setvbuf(stream, ptr::null_mut(), FULL, 64), 0);
+        assert_eq!(fputc(i32::from(b'x'), stream), i32::from(b'x'));
+
+        assert_eq!(at_quick_exit(Some(first)), 0);
+        for _ in 0..30 {
+            assert_eq!(at_quick_exit(Some(filler)), 0);
+        }
+        assert_eq!(at_quick_exit(Some(last)), 0);
+        assert_ne!(at_quick_exit(Some(unexpected)), 0);
+        quick_exit(0x12a);
+    }
+    close(writer).unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0x2a << 8)));
+    let mut order = [0; 33];
+    assert_eq!(read(reader, &mut order), Ok(order.len()));
+    assert_eq!(&order[..2], b"BC");
+    assert_eq!(&order[2..32], &[b'x'; 30]);
+    assert_eq!(order[32], b'A');
+    let mut tail = [0];
+    assert_eq!(read(reader, &mut tail), Ok(0));
+    close(reader).unwrap();
+    assert_eq!(stat(b"/tmp/quick-buffer").unwrap().st_size, 0);
+    unlink(b"/tmp/quick-buffer").unwrap();
+
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(at_quick_exit(Some(unexpected)), 0);
+        assert_eq!(atexit(Some(stop)), 0);
+        exit(28);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 29 << 8)));
+
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(at_quick_exit(Some(unexpected)), 0);
+        assert_eq!(at_quick_exit(Some(stop)), 0);
+        quick_exit(30);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 29 << 8)));
 }
 
 unsafe fn unlocked_stream() {
