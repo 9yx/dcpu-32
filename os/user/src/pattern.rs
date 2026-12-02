@@ -228,7 +228,7 @@ pub(crate) enum Component<'a> {
     NoMatch,
 }
 
-fn character_class(name: &[u8]) -> Option<fn(u8) -> bool> {
+pub(crate) fn character_class(name: &[u8]) -> Option<fn(u8) -> bool> {
     Some(match name {
         b"alnum" => |byte| byte.is_ascii_alphanumeric(),
         b"alpha" => |byte| byte.is_ascii_alphabetic(),

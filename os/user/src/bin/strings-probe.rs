@@ -62,6 +62,36 @@ fn copies_and_searches() {
     assert_eq!(ffs(6), 2);
 }
 
+fn regex_syntax() {
+    use dcpu32_user::regex::{parse, Syntax, Token};
+
+    let mut at = 0;
+    let pattern = br"\([[:digit:]]\)\1\{1,2\}";
+    assert_eq!(parse(pattern, Syntax::Basic, |token| {
+        match (at, token) {
+            (0, Token::Open { group: 1 }) | (2, Token::Close) | (3, Token::BackReference(1)) => {}
+            (1, Token::Bracket(class)) => {
+                assert!(class.matches(b'5', false, false));
+                assert!(!class.matches(b'A', false, false));
+            }
+            (4, Token::Repeat { min: 1, max: Some(2), shortest: false }) => {}
+            _ => panic!("unexpected BRE token"),
+        }
+        at += 1;
+        Ok::<(), ()>(())
+    }), Ok(1));
+    assert_eq!(at, 5);
+
+    let mut shortest = false;
+    assert_eq!(parse(b"x{2,4}?", Syntax::Extended { minimal: false }, |token| {
+        if let Token::Repeat { min: 2, max: Some(4), shortest: prefer_short } = token {
+            shortest = prefer_short;
+        }
+        Ok::<(), ()>(())
+    }), Ok(0));
+    assert!(shortest);
+}
+
 fn option_arguments() {
     let tokens = [c"ro".as_ptr().cast_mut(), c"size".as_ptr().cast_mut(), ptr::null_mut()];
     let mut buffer = *b"ro,size=64=k,size=,sizeable=guess,extra,ro\0";
@@ -678,6 +708,7 @@ fn run() -> i32 {
     iconv_conversions();
     wide_string_operations();
     wide_integer_conversions();
+    regex_syntax();
     option_arguments();
     bytes_and_tokenization();
     page_boundary();
