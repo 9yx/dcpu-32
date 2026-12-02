@@ -976,12 +976,22 @@ pub unsafe extern "C" fn sigaltstack(
 /// Non-null set and previous pointers address readable and writable masks.
 #[no_mangle]
 pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u32, previous: *mut u32) -> c_int {
+    let error = unsafe { pthread_sigmask(how, set, previous) };
+    if error == 0 { 0 } else { failure(error) as c_int }
+}
+
+/// # Safety
+/// Non-null set and previous pointers address readable and writable masks.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_sigmask(how: c_int, set: *const u32, previous: *mut u32) -> c_int {
     let set = (!set.is_null()).then(|| unsafe { set.read() });
-    status_result(crate::signal::sigprocmask(how as u32, set).map(|old| {
-        if !previous.is_null() {
-            unsafe { previous.write(old) };
+    match crate::signal::sigprocmask(how as u32, set) {
+        Ok(old) => {
+            if !previous.is_null() { unsafe { previous.write(old) }; }
+            0
         }
-    }))
+        Err(error) => error as c_int,
+    }
 }
 
 /// # Safety

@@ -140,6 +140,7 @@ int str2sig(const char *name, int *number);
 void (*signal(int number, void (*handler)(int)))(int);
 int sigaction(int signal, const struct sigaction *action, struct sigaction *previous);
 int sigaltstack(const stack_t *stack, stack_t *previous);
+int pthread_sigmask(int how, const sigset_t *set, sigset_t *previous);
 int sigprocmask(int how, const sigset_t *set, sigset_t *previous);
 int sigpending(sigset_t *set);
 int sigsuspend(const sigset_t *mask);

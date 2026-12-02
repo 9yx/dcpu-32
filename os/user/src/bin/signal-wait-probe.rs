@@ -243,7 +243,21 @@ fn run() -> i32 {
     sigaction(SIGUSR1, Some(SigAction::handler(check_mask, 0, SA_RESTART))).unwrap();
 
     let old = first | second;
-    sigprocmask(SIG_SETMASK, Some(old)).unwrap();
+    unsafe {
+        use dcpu32_user::ffi;
+        use core::ptr::{null, null_mut};
+        let errno = ffi::__dcpu_errno_location();
+        let saved = errno.read();
+        errno.write(37);
+        let mut previous = u32::MAX;
+        assert_eq!(ffi::pthread_sigmask(-1, &old, &mut previous), EINVAL as i32);
+        assert_eq!(previous, u32::MAX);
+        assert_eq!(ffi::pthread_sigmask(-1, null(), &mut previous), 0);
+        assert_eq!(previous, 0);
+        assert_eq!(ffi::pthread_sigmask(SIG_SETMASK as i32, &old, null_mut()), 0);
+        assert_eq!(errno.read(), 37);
+        errno.write(saved);
+    }
     raise(SIGUSR1).unwrap();
     assert_eq!(sigpending(), Ok(first));
     assert_eq!(sigsuspend(0), Err(EINTR));
