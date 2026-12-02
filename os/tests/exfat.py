@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Boot the shell with an independently formatted exFAT root."""
+import argparse
 import os
 import select
 import signal
@@ -7,7 +8,6 @@ from pathlib import Path
 from struct import pack_into, unpack_from
 from subprocess import PIPE, Popen, run
 from tempfile import TemporaryDirectory
-import sys
 from time import monotonic, sleep
 from zlib import crc32
 
@@ -521,6 +521,34 @@ def check_unlinked_backing_recovery(formatter, disk):
     assert image.read_bytes() == volume
 
 
+def check_sync_command(emulator, profile, disk, prefix, boot, text):
+    cat = prefix + b"/bin/cat"
+    saved = prefix + b"/sync-result"
+    command = (b"{ " + cat + b" " + prefix + b"/hello >&3 && " + prefix +
+               b"/bin/sync && pwd; read hold; } 3>" + saved)
+    with Popen([emulator, "run", profile, "1000000000", "--ram-mib", "16",
+                "--disk", str(disk), "--console"], stdin=PIPE, stdout=PIPE,
+               stderr=PIPE, bufsize=0) as process:
+        try:
+            process.stdin.write(command + b"\n")
+            output = bytearray()
+            deadline = monotonic() + 15
+            while b"\n/\n" not in output:
+                ready, _, _ = select.select([process.stdout], [], [], max(0, deadline - monotonic()))
+                assert ready, output
+                chunk = os.read(process.stdout.fileno(), 4096)
+                assert chunk, output
+                output.extend(chunk)
+        finally:
+            process.kill()
+            assert process.wait(timeout=5) == -signal.SIGKILL
+
+    command = cat + b" " + saved
+    result = boot(command + b"\nexit $?\n", "--disk-ro", profile)
+    assert result.stdout == b"$ " + command + b"\n" + text + b"$ exit $?\nconsole: stopped\n", result
+    run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
+
+
 def stop_during_update(emulator, image, disk):
     with disk.open("rb", buffering=0) as backing, Popen(
         [emulator, "run", image, "1000000000", "--ram-mib", "16",
@@ -552,11 +580,18 @@ def stop_during_update(emulator, image, disk):
                 process.kill()
 
 
-emulator, image, cat, probe, *mounted = sys.argv[1:]
-copy_binary = None
-if len(mounted) >= 2 and mounted[-2] == "--cp":
-    copy_binary = mounted[-1]
-    del mounted[-2:]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("emulator")
+parser.add_argument("image")
+parser.add_argument("cat")
+parser.add_argument("probe")
+parser.add_argument("mounted", nargs="*", metavar="MOUNT_IMAGE_OR_FORMATTER")
+parser.add_argument("--cp")
+parser.add_argument("--sync", type=Path)
+args = parser.parse_args()
+emulator, image, cat, probe, mounted = args.emulator, args.image, args.cat, args.probe, args.mounted
+copy_binary = args.cp
+sync_binary = args.sync
 with TemporaryDirectory() as directory:
     directory = Path(directory)
     disk = directory / "root.img"
@@ -622,6 +657,10 @@ with TemporaryDirectory() as directory:
     if mounted:
         mapping_profiles.append((b"/storage/data", mounted[0]))
     for prefix, profile in mapping_profiles:
+        if sync_binary is not None:
+            disk = directory / "sync-command.img"
+            fixture(disk, [("cat", Path(cat).read_bytes()), ("sync", sync_binary.read_bytes())], text)
+            check_sync_command(emulator, profile, disk, prefix, boot, text)
         disk = directory / "reservation.img"
         disk.write_bytes(regular_disk.read_bytes())
         for option, mode in [(b" --allocate", "--disk"), (b" --allocate-verify", "--disk-ro")]:

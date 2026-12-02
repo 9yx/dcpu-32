@@ -55,7 +55,7 @@ shell-direct: $(OUT)/shell.bin $(OUT)/shell.ustar
 
 exfat-image:
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user -p dcpu32-programs \
-		--bin microkernel --bin posix-server-9p --bin exfat-server --bin exfat-probe --bin sh --bin cat --bin cp
+		--bin microkernel --bin posix-server-9p --bin exfat-server --bin exfat-probe --bin sh --bin cat --bin cp --bin sync
 	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$(OUT)/shell-exfat.bin" --archive "$(BINS)/exfat-server"
 
@@ -63,7 +63,7 @@ exfat-check: exfat-image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$(OUT)/shell-exfat-mount.bin" --archive "$(BINS)/exfat-server" --mount-at /storage/data
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
 	cargo build --locked --target-dir "$(OUT)" --release -p dcpu32-user --example exfat-image
-	python3 tests/exfat.py "$(EMU)" "$(OUT)/shell-exfat.bin" "$(BINS)/cat" "$(BINS)/exfat-probe" "$(OUT)/shell-exfat-mount.bin" "$(OUT)/release/examples/exfat-image" --cp "$(BINS)/cp"
+	python3 tests/exfat.py "$(EMU)" "$(OUT)/shell-exfat.bin" "$(BINS)/cat" "$(BINS)/exfat-probe" "$(OUT)/shell-exfat-mount.bin" "$(OUT)/release/examples/exfat-image" --sync "$(BINS)/sync" --cp "$(BINS)/cp"
 
 $(OUT)/graphics.bin: image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/gdi-demo" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
