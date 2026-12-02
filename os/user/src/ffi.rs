@@ -20,6 +20,8 @@ mod langinfo;
 mod message_queue;
 mod named_message_queue;
 mod network_order;
+mod inet;
+pub use inet::{inet_ntop, inet_pton};
 pub use network_order::{htonl, htons, ntohl, ntohs};
 mod libgen;
 pub use libgen::{basename, dirname};
