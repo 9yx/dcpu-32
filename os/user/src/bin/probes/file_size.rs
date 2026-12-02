@@ -2,8 +2,8 @@ use dcpu32_os_abi::IO_BUFFER_MAX;
 use dcpu32_user::resource::{getrlimit, setrlimit, Rlimit, RLIMIT_FSIZE};
 use dcpu32_user::signal::{sigpending, sigprocmask, signal_bit, sigwait, SIGXFSZ, SIG_BLOCK, SIG_SETMASK};
 use dcpu32_user::{
-    close, exit, fork, fstat, ftruncate, lseek, open_mode, posix_fallocate, pread, pwrite, truncate, unlink,
-    waitpid, write, writev, EFBIG, O_APPEND, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR, SEEK_SET,
+    close, exit, ffi, fork, fstat, ftruncate, lseek, open_mode, posix_fallocate, pread, pwrite, truncate,
+    unlink, waitpid, write, writev, EBADF, EFBIG, O_APPEND, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR, SEEK_SET,
 };
 
 pub fn check(path: &[u8]) {
@@ -32,8 +32,18 @@ pub fn check(path: &[u8]) {
     assert_eq!(posix_fallocate(file, 1, 4), Err(EFBIG));
     assert_eq!(sigwait(bit), Ok(SIGXFSZ));
     setrlimit(RLIMIT_FSIZE, Rlimit { rlim_cur: 2, ..limit }).unwrap();
-    assert_eq!(posix_fallocate(file, 1, 3), Ok(()));
+    assert_eq!(posix_fallocate(file, 1, 1), Ok(()));
     assert_eq!(sigpending().unwrap() & bit, 0);
+    let before = fstat(file).unwrap();
+    let errno = ffi::__dcpu_errno_location();
+    unsafe { errno.write(EBADF as i32) };
+    assert_eq!(ffi::posix_fallocate(file, 1, 3), EFBIG as i32);
+    assert_eq!(unsafe { errno.read() }, EBADF as i32);
+    assert_eq!(sigpending().unwrap() & bit, bit);
+    assert_eq!(sigwait(bit), Ok(SIGXFSZ));
+    assert_eq!(fstat(file), Ok(before));
+    assert_eq!(pread(file, &mut data, 0), Ok(4));
+    assert_eq!(&data, b"abcx");
     setrlimit(RLIMIT_FSIZE, limit).unwrap();
     assert_eq!(truncate(path, 5), Err(EFBIG));
     assert_eq!(sigwait(bit), Ok(SIGXFSZ));

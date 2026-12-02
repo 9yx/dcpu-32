@@ -1296,15 +1296,12 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn allocate(
         &mut self, node: Node, range: core::ops::Range<u64>, limit: &mut FileSizeLimit,
     ) -> Result<(), u32> {
-        let stat = self.stat(node)?;
-        match stat.st_mode & S_IFMT {
+        match self.stat(node)?.st_mode & S_IFMT {
             crate::stat::S_IFIFO => return Err(crate::ESPIPE),
             S_IFREG => (),
             _ => return Err(crate::ENODEV),
         }
-        if range.end > stat.st_size.max(0) as u64 {
-            limit.check_length(range.end)?;
-        }
+        limit.check_length(range.end)?;
         match node {
             Node::Tmp(node) => self.temp().allocate(node, range),
             Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
