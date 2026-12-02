@@ -158,9 +158,9 @@ fn raw_word_validation() {
     assert_eq!(absent.words[0], EFAULT);
 }
 
-extern "C" fn file_worker(argument: u32) -> ! {
+unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     use dcpu32_user::{lseek, pread, pwrite, read, SEEK_SET};
-    let original = argument as i32;
+    let original = unsafe { *argument.cast::<i32>() };
     let fd = dcpu32_user::dup3(original, 21, dcpu32_user::O_CLOEXEC).unwrap();
     assert_eq!(dcpu32_user::fcntl(fd, dcpu32_user::F_GETFD, 0), Ok(dcpu32_user::FD_CLOEXEC as i32));
     assert_eq!(dcpu32_user::dup2(original, fd), Ok(fd));
@@ -181,19 +181,27 @@ extern "C" fn file_worker(argument: u32) -> ! {
     assert_eq!(read(fd, &mut bytes), Ok(10));
     assert_eq!(&bytes, b"Worker pay");
     assert_eq!(dcpu32_user::fcntl(fd, dcpu32_user::F_SETFL, dcpu32_user::O_APPEND), Ok(0));
-    match dcpu32_user::pthread::exit_worker(73).unwrap() {}
+    argument
 }
 
 fn check_worker() {
     #[repr(align(16))]
     struct Stack([u8; 16384]);
     static mut STACK: Stack = Stack([0; 16384]);
-    let top = unsafe { core::ptr::addr_of_mut!(STACK.0).cast::<u8>().add(16384) };
+    let stack = unsafe { core::ptr::addr_of_mut!(STACK.0).cast::<u8>() };
     assert_eq!(dcpu32_user::pthread::exit_worker(0), Err(dcpu32_user::EPERM));
     let path = b"/tmp/worker-io";
-    let fd = dcpu32_user::open(path, O_CREAT | O_EXCL | O_RDWR).unwrap();
-    let thread = unsafe { dcpu32_user::pthread::start_on_stack(file_worker, top, fd as u32, false) }.unwrap();
-    assert_eq!(dcpu32_user::pthread::thread_join(thread), Ok(73));
+    let mut fd = dcpu32_user::open(path, O_CREAT | O_EXCL | O_RDWR).unwrap();
+    let argument = core::ptr::addr_of_mut!(fd).cast();
+    assert_eq!(unsafe { dcpu32_user::pthread::create_on_stack(stack, 16, file_worker, argument, false) }, Err(EINVAL));
+    let thread = unsafe { dcpu32_user::pthread::create_on_stack(stack, 16384, file_worker, argument, false) }.unwrap();
+    let mut result = ptr::null_mut();
+    assert_eq!(unsafe { ffi::pthread_join(thread, &mut result) }, 0);
+    assert_eq!(result, argument);
+    extern "C" fn identity(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void { argument }
+    let thread = unsafe { dcpu32_user::pthread::create_on_stack(stack, 16384, identity, ptr::null_mut(), false) }.unwrap();
+    assert_eq!(unsafe { ffi::pthread_join(thread, &mut result) }, 0);
+    assert!(result.is_null());
     assert_eq!(dcpu32_user::lseek(fd, 0, dcpu32_user::SEEK_CUR), Ok(10));
     let mut tail = [0; 4];
     assert_eq!(dcpu32_user::read(fd, &mut tail), Ok(4));

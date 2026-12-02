@@ -47,6 +47,46 @@ pub unsafe fn start_on_stack(
         .map(|reply| reply[1])
 }
 
+struct StartRoutine {
+    function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
+    argument: *mut core::ffi::c_void,
+}
+
+extern "C" fn run_start_routine(address: u32) -> ! {
+    let routine = unsafe { (address as *const StartRoutine).read() };
+    let result = unsafe { (routine.function)(routine.argument) };
+    match exit_worker(result as u32).expect("POSIX service rejected worker exit") {}
+}
+
+/// Run a pthread-style start routine and publish its return value for join.
+///
+/// # Safety
+/// The stack range must be exclusive, writable, and large enough for the routine and
+/// runtime. Keep it allocated until the worker exits. The argument must satisfy
+/// the routine's contract, including any data it accesses while other threads run.
+pub unsafe fn create_on_stack(
+    stack: *mut u8, length: usize,
+    function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
+    argument: *mut core::ffi::c_void, detached: bool,
+) -> Result<u32, u32> {
+    use dcpu32_os_abi::{ENTRY_ARGUMENT_HOME_BYTES, THREAD_CONTROL_BYTES};
+
+    let base = stack.addr();
+    let address = base.checked_add(length)
+        .and_then(|end| end.checked_sub(core::mem::size_of::<StartRoutine>()))
+        .ok_or(EINVAL)? & !15;
+    let launch_bytes = (ENTRY_ARGUMENT_HOME_BYTES + THREAD_CONTROL_BYTES) as usize;
+    if stack.is_null() || address.checked_sub(base).is_none_or(|space| space <= launch_bytes) {
+        return Err(EINVAL);
+    }
+    // The stack grows downward. The record stays above the kernel's initial TCB and frame.
+    let top = stack.with_addr(address);
+    unsafe {
+        top.cast::<StartRoutine>().write(StartRoutine { function, argument });
+        start_on_stack(run_start_routine, top, address as u32, detached)
+    }
+}
+
 /// A successful worker exit consumes the IPC call and never returns.
 pub fn exit_worker(value: u32) -> Result<core::convert::Infallible, u32> {
     match crate::transport::call_words([crate::protocol::THREAD_EXIT, value, 0, 0]) {
