@@ -126,6 +126,42 @@ pub unsafe extern "C" fn gethostname(name: *mut c_char, length: usize) -> c_int 
     }
 }
 
+static mut LOGIN_NAME: [u8; crate::config::LOGIN_NAME_MAX] = [0; crate::config::LOGIN_NAME_MAX];
+
+#[no_mangle]
+pub extern "C" fn getlogin() -> *mut c_char {
+    let output = ptr::addr_of_mut!(LOGIN_NAME).cast::<c_char>();
+    let error = unsafe { getlogin_r(output, crate::config::LOGIN_NAME_MAX) };
+    if error == 0 {
+        output
+    } else {
+        failure(error);
+        ptr::null_mut()
+    }
+}
+
+/// # Safety
+/// A non-null destination must be writable for the supplied capacity.
+#[no_mangle]
+pub unsafe extern "C" fn getlogin_r(output: *mut c_char, capacity: usize) -> c_int {
+    let mut buffer = [0; crate::config::LOGIN_NAME_MAX + 1];
+    let name = match crate::login::read_name(&mut buffer) {
+        Ok(name) => name,
+        Err(error) => return error as c_int,
+    };
+    if capacity <= name.len() {
+        return crate::ERANGE as c_int;
+    }
+    if output.is_null() {
+        return EFAULT;
+    }
+    unsafe {
+        output.cast::<u8>().copy_from_nonoverlapping(name.as_ptr(), name.len());
+        output.add(name.len()).write(0);
+    }
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
     match crate::config::sysconf(name) {

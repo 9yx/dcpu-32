@@ -25,6 +25,7 @@ pub fn confstr(name: i32) -> Result<Option<&'static [u8]>, u32> {
 
 /// Maximum hostname length, excluding its terminating NUL.
 pub const HOST_NAME_MAX: usize = 255;
+pub const LOGIN_NAME_MAX: usize = 256;
 
 // Selector numbers are part of the guest C ABI in <unistd.h>.
 pub const SC_ARG_MAX: i32 = 13;
@@ -37,6 +38,7 @@ pub const SC_FSYNC: i32 = 29;
 pub const SC_HOST_NAME_MAX: i32 = 32;
 pub const SC_IOV_MAX: i32 = 33;
 pub const SC_JOB_CONTROL: i32 = 35;
+pub const SC_LOGIN_NAME_MAX: i32 = 37;
 pub const SC_MONOTONIC_CLOCK: i32 = 43;
 pub const SC_NGROUPS_MAX: i32 = 46;
 pub const SC_NPROCESSORS_CONF: i32 = 47;
@@ -73,6 +75,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_TIMER_MAX => TIMER_MAX,
         SC_HOST_NAME_MAX => HOST_NAME_MAX,
         SC_IOV_MAX => IO_VECTOR_MAX,
+        SC_LOGIN_NAME_MAX => LOGIN_NAME_MAX,
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
         SC_CPUTIME | SC_MONOTONIC_CLOCK | SC_SHARED_MEMORY_OBJECTS => 202405,
         SC_FSYNC => 200809,
@@ -139,6 +142,7 @@ mod tests {
             ("HOST_NAME_MAX", SC_HOST_NAME_MAX),
             ("IOV_MAX", SC_IOV_MAX),
             ("JOB_CONTROL", SC_JOB_CONTROL),
+            ("LOGIN_NAME_MAX", SC_LOGIN_NAME_MAX),
             ("MONOTONIC_CLOCK", SC_MONOTONIC_CLOCK),
             ("NGROUPS_MAX", SC_NGROUPS_MAX),
             ("NPROCESSORS_CONF", SC_NPROCESSORS_CONF),

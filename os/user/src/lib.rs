@@ -31,6 +31,8 @@ pub mod glob;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod integer;
 pub mod lock;
+#[cfg(target_arch = "dcpu32")]
+pub mod login;
 mod record_locks;
 pub mod ninep;
 mod message_atoms;

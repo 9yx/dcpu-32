@@ -10,7 +10,7 @@ FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
-SHELL_TOOLS := sh cat iconv echo pwd true false tee head tail cut sort uniq basename dirname wc unlink touch date time sleep kill env xargs nice renice id ps getconf uname tty stty chmod \
+SHELL_TOOLS := sh cat iconv echo pwd true false tee head tail cut sort uniq basename dirname wc unlink touch date time sleep kill env xargs nice renice id logname ps getconf uname tty stty chmod \
 	test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp
 
 .PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
@@ -34,14 +34,14 @@ $(OUT)/shell-9p.bin: image
 
 shell-image: $(OUT)/shell-9p.bin $(OUT)/shell.bin $(OUT)/shell.ustar
 
-$(OUT)/shell.ustar: image rootfs/etc/passwd rootfs/etc/group
+$(OUT)/shell.ustar: image rootfs/etc/passwd rootfs/etc/group rootfs/etc/console-login
 	install -d -m 755 "$(SHELL_ROOT)/bin" "$(SHELL_ROOT)/etc"
 	install -d -m 700 "$(SHELL_ROOT)/root"
 	install -m 755 $(foreach program,$(SHELL_TOOLS),"$(BINS)/$(program)") "$(SHELL_ROOT)/bin"
 	install -m 755 "$(BINS)/test" "$(SHELL_ROOT)/bin/["
-	install -m 644 rootfs/etc/passwd rootfs/etc/group "$(SHELL_ROOT)/etc"
+	install -m 644 rootfs/etc/passwd rootfs/etc/group rootfs/etc/console-login "$(SHELL_ROOT)/etc"
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$@" \
-	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc etc/passwd etc/group root
+	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc etc/passwd etc/group etc/console-login root
 
 shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32

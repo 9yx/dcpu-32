@@ -13,7 +13,7 @@ with tarfile.open(volume) as archive:
         ("etc/passwd", 0o644), ("etc/group", 0o644), ("root", 0o700),
         ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/true", 0o755), ("bin/false", 0o755),
         ("bin/pwd", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
-        ("bin/iconv", 0o755),
+        ("bin/iconv", 0o755), ("bin/logname", 0o755), ("etc/console-login", 0o644),
     ):
         entry = archive.getmember(path)
         assert (entry.uid, entry.gid, entry.mode) == (0, 0, mode), entry
@@ -32,6 +32,9 @@ basename_cases = (
     (b"", b"basename: usage: basename string [suffix]"),
     (b"''", b""),
 )
+logname_commands = b"LOGNAME=spoof logname\nlogname </dev/null\nlogname value\nexit\n"
+logname_expected = (b"$ LOGNAME=spoof logname\nroot\n$ logname </dev/null\nroot\n"
+                    b"$ logname value\nlogname: usage: logname\n$ exit\nconsole: stopped\n")
 commands = (b"head -c4 /etc/passwd\n"
             b"id\nid -Gn root\ncd\npwd\ncd ~root\npwd\nuname\nuname -a\nuname -vms\n"
             b"uname --\nuname -ax\nprintf '%s\\n' \"$?\"\nuname value\nprintf '%s\\n' \"$?\"\nexit\n")
@@ -115,7 +118,7 @@ with tempfile.TemporaryDirectory() as directory:
                                utility_session(b"dirname", dirname_cases), (echo_commands, echo_expected),
                                (status_commands, status_expected), (pwd_commands, pwd_expected),
                                (cd_commands, cd_expected), (cdpath_commands, cdpath_expected),
-                               (child_pwd_commands, child_pwd_expected)):
+                               (child_pwd_commands, child_pwd_expected), (logname_commands, logname_expected)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
             run = subprocess.run(
@@ -123,4 +126,4 @@ with tempfile.TemporaryDirectory() as directory:
                  "--disk-ro", volume], capture_output=True, timeout=20,
             )
             assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == transcript, run
-print("Default shell archive runs basename, dirname, echo, head and uname and resolves root user, group and home in both profiles")
+print("Default shell archive runs basename, dirname, echo, head, logname and uname in both profiles")

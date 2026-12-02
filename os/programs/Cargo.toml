@@ -206,6 +206,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "logname"
+test = false
+bench = false
+
+[[bin]]
 name = "tty"
 test = false
 bench = false

@@ -107,6 +107,9 @@ _Static_assert(_Generic(&uname, int (*)(struct utsname *): 1, default: 0) &&
                __builtin_offsetof(struct utsname, machine) == 260, "uname ABI");
 _Static_assert(_Generic(&gethostname, int (*)(char *, size_t): 1, default: 0) &&
                HOST_NAME_MAX >= _POSIX_HOST_NAME_MAX, "hostname ABI");
+_Static_assert(_Generic(&getlogin, char *(*)(void): 1, default: 0) &&
+               _Generic(&getlogin_r, int (*)(char *, size_t): 1, default: 0) &&
+               LOGIN_NAME_MAX >= _POSIX_LOGIN_NAME_MAX, "login name ABI");
 _Static_assert(_Generic(&gmtime, struct tm *(*)(const time_t *): 1, default: 0) &&
                _Generic(&gmtime_r, struct tm *(*)(const time_t *, struct tm *): 1, default: 0) &&
                sizeof(struct tm) == 44 && _Alignof(struct tm) == 4 &&

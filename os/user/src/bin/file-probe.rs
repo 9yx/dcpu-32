@@ -257,6 +257,51 @@ fn check_pathconf() {
     unlink(path).unwrap();
 }
 
+fn check_login() {
+    use dcpu32_user::{
+        config::{LOGIN_NAME_MAX, SC_LOGIN_NAME_MAX},
+        exit, ffi, fork, login::getlogin, setsid, setuid, waitpid, ENOENT, ENXIO, ERANGE, O_RDWR,
+    };
+
+    let expected = b"console-alias";
+    let mut buffer = [0xa5; LOGIN_NAME_MAX];
+    assert_eq!(ffi::sysconf(SC_LOGIN_NAME_MAX), LOGIN_NAME_MAX as i32);
+    assert_eq!(getlogin(&mut buffer), Ok(expected.as_slice()));
+    assert_eq!(buffer[expected.len()], 0);
+
+    let errno = ffi::__dcpu_errno_location();
+    unsafe { errno.write(ENOENT as i32) };
+    buffer.fill(0xa5);
+    let output = buffer.as_mut_ptr().cast();
+    assert_eq!(unsafe { ffi::getlogin_r(output, expected.len()) }, ERANGE as i32);
+    assert_eq!(buffer[0], 0xa5);
+    assert_eq!(unsafe { ffi::getlogin_r(output, expected.len() + 1) }, 0);
+    assert_eq!(&buffer[..=expected.len()], b"console-alias\0");
+    assert_eq!(buffer[expected.len() + 1], 0xa5);
+    assert_eq!(unsafe { errno.read() }, ENOENT as i32);
+    let name = ffi::getlogin();
+    assert!(!name.is_null());
+    assert_eq!(unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes(), expected);
+
+    let child = fork().unwrap();
+    if child == 0 {
+        let null = open(b"/dev/null", O_RDWR).unwrap();
+        for fd in 0..=2 {
+            assert_eq!(dup2(null, fd), Ok(fd));
+        }
+        close(null).unwrap();
+        setuid(1234).unwrap();
+        assert_eq!(getlogin(&mut buffer), Ok(expected.as_slice()));
+        setsid().unwrap();
+        assert_eq!(getlogin(&mut buffer), Err(ENXIO));
+        assert_eq!(unsafe { ffi::getlogin_r(output, buffer.len()) }, ENXIO as i32);
+        assert!(ffi::getlogin().is_null());
+        assert_eq!(unsafe { errno.read() }, ENXIO as i32);
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+}
+
 fn check_hostname() {
     use dcpu32_user::config::{HOST_NAME_MAX, SC_HOST_NAME_MAX};
     use dcpu32_user::ffi;
@@ -519,7 +564,11 @@ fn run() -> i32 {
     let mut bytes = [0; 8];
     let first = match open(PATH, O_RDONLY) {
         Ok(fd) => fd,
-        Err(ENOENT) => return i32::from(write(1, b"no volume\n") != Ok(10)),
+        Err(ENOENT) => {
+            let mut login = [0; dcpu32_user::config::LOGIN_NAME_MAX];
+            assert_eq!(dcpu32_user::login::getlogin(&mut login), Err(ENOENT));
+            return i32::from(write(1, b"no volume\n") != Ok(10));
+        }
         Err(EIO) => return i32::from(write(1, b"volume error\n") != Ok(13)),
         Err(_) => return 1,
     };
@@ -530,6 +579,7 @@ fn run() -> i32 {
     check_pathconf();
     check_confstr();
     check_hostname();
+    check_login();
     check_descriptor_limit(first, PATH);
     check_directory(PATH, first);
     require(open(PATH, O_WRONLY) == Err(EROFS));

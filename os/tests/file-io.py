@@ -35,6 +35,14 @@ with tempfile.TemporaryDirectory() as tmp:
             info.type = tarfile.SYMTYPE
             info.linkname = target
             archive.addfile(info)
+        info = tarfile.TarInfo("etc")
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        archive.addfile(info)
+        login = b"console-alias\n"
+        info = tarfile.TarInfo("etc/console-login")
+        info.size = len(login)
+        archive.addfile(info, io.BytesIO(login))
     broken = Path(tmp) / "broken.ustar"
     contents = bytearray(volume.read_bytes())
     contents[0] ^= 1
@@ -48,4 +56,4 @@ with tempfile.TemporaryDirectory() as tmp:
             assert result.returncode == 0, result
             assert result.stdout == expected + b"\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("ustar read, directory enumeration, symbolic links and stat/fstat passed in both cache modes")
+print("ustar file I/O and console login identity passed in both cache modes")

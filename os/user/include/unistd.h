@@ -198,6 +198,8 @@ ssize_t read(int fd, void *buf, size_t count);
 ssize_t pread(int fd, void *buf, size_t count, off_t offset);
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset);
 int gethostname(char *name, size_t namelen);
+char *getlogin(void);
+int getlogin_r(char *name, size_t namesize);
 pid_t getpid(void);
 pid_t getppid(void);
 int nice(int increment);

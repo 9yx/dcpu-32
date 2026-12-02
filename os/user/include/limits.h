@@ -79,6 +79,7 @@
 #define CHILD_MAX 25
 #define DELAYTIMER_MAX INT_MAX
 #define HOST_NAME_MAX 255
+#define LOGIN_NAME_MAX 256
 #define NZERO 20
 #define PATH_MAX 1024
 #define RTSIG_MAX 8
