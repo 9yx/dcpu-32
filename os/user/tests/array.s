@@ -214,6 +214,93 @@ found:
     BNE B, A, fail
     CALL remque
 
+    LI A, -1
+    CALL hcreate
+    BNE A, ZERO, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 12
+    BNE A, B, fail
+
+    LI A, 2
+    CALL hcreate
+    BEQ A, ZERO, fail
+    LA A, hash_a
+    SET B, ZERO
+    SET C, ZERO
+    CALL hash_call
+    BNE A, ZERO, fail
+    LA A, hash_a
+    LI B, 121
+    LI C, 1
+    CALL hash_call
+    BEQ A, ZERO, fail
+    SET I, A
+    LDW B, [A]
+    LA C, hash_a
+    BNE B, C, fail
+    LDW B, [A+4]
+    LI C, 121
+    BNE B, C, fail
+
+    ; "a" and "e" hash to the same initial slot in a four-slot table.
+    LA A, hash_e
+    SET B, ZERO
+    LI C, 1
+    CALL hash_call
+    BEQ A, ZERO, fail
+    BEQ A, I, fail
+    SET J, A
+    LA A, hash_e
+    SET B, ZERO
+    SET C, ZERO
+    CALL hash_call
+    BNE A, J, fail
+    LDW B, [A+4]
+    BNE B, ZERO, fail
+
+    ; An equal key at a different address must find the original entry.
+    LA A, hash_equal
+    LI B, 122
+    LI C, 1
+    CALL hash_call
+    BNE A, I, fail
+    LDW B, [A+4]
+    LI C, 121
+    BNE B, C, fail
+
+    CALL __dcpu_errno_location
+    STW ZERO, [A]
+    LA A, hash_missing
+    SET B, ZERO
+    LI C, 1
+    CALL hash_call
+    BNE A, ZERO, fail
+    CALL __dcpu_errno_location
+    LDW A, [A]
+    LI B, 12
+    BNE A, B, fail
+
+    LI A, 1
+    CALL hcreate
+    BNE A, ZERO, fail
+    LA A, hash_a
+    SET B, ZERO
+    SET C, ZERO
+    CALL hash_call
+    BNE A, I, fail
+
+    CALL hdestroy
+    LI A, 1
+    CALL hcreate
+    BEQ A, ZERO, fail
+    LA A, hash_a
+    SET B, ZERO
+    SET C, ZERO
+    CALL hash_call
+    BNE A, ZERO, fail
+    CALL hdestroy
+
     LI A, 1
     LA B, success
     LI C, 9
@@ -223,6 +310,14 @@ found:
 fail:
     LI A, 1
     CALL _Exit
+
+hash_call:
+    ; ENTRY is passed by value through a copy in the caller's stack frame.
+    STW A, [SP+16]
+    STW B, [SP+20]
+    ADDI A, SP, 16
+    SET B, C
+    JMP hsearch
 
 compare_key:
     LA C, key
@@ -285,6 +380,14 @@ entry:
     .byte 11,12,13
 other:
     .byte 14,15,16
+hash_a:
+    .asciz "a"
+hash_equal:
+    .asciz "a"
+hash_e:
+    .asciz "e"
+hash_missing:
+    .asciz "i"
 
 .data
 before:

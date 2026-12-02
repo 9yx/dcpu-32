@@ -7,6 +7,17 @@
 extern "C" {
 #endif
 
+typedef struct entry {
+    char *key;
+    void *data;
+} ENTRY;
+
+typedef enum { FIND, ENTER } ACTION;
+
+int hcreate(size_t count);
+void hdestroy(void);
+ENTRY *hsearch(ENTRY item, ACTION action);
+
 void *lfind(const void *key, const void *base, size_t *count, size_t width,
             int (*compare)(const void *, const void *));
 void *lsearch(const void *key, void *base, size_t *count, size_t width,

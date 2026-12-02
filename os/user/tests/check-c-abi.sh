@@ -329,6 +329,12 @@ _Static_assert(_Generic(&lfind, void *(*)(const void *, const void *, size_t *,
                                            size_t, compare_element): 1, default: 0) &&
                _Generic(&insque, void (*)(void *, void *): 1, default: 0) &&
                _Generic(&remque, void (*)(void *): 1, default: 0), "search ABI");
+_Static_assert(sizeof(ENTRY) == 8 && _Alignof(ENTRY) == 4 &&
+               offsetof(ENTRY, key) == 0 && offsetof(ENTRY, data) == 4 &&
+               FIND == 0 && ENTER == 1 &&
+               _Generic(&hcreate, int (*)(size_t): 1, default: 0) &&
+               _Generic(&hdestroy, void (*)(void): 1, default: 0) &&
+               _Generic(&hsearch, ENTRY *(*)(ENTRY, ACTION): 1, default: 0), "hash search ABI");
 _Static_assert(_Generic(&getopt, int (*)(int, char *const *, const char *): 1, default: 0), "getopt ABI");
 _Static_assert(_Generic(&fnmatch, int (*)(const char *, const char *, int): 1, default: 0), "fnmatch ABI");
 _Static_assert(FNM_IGNORECASE == FNM_CASEFOLD && FNM_CASEFOLD == 16 && FNM_NOMATCH == 1 &&
