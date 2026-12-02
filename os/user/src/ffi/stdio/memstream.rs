@@ -1,7 +1,7 @@
 //! Dynamically allocated backing for byte and wide memory streams.
 use core::{ffi::c_char, mem::size_of, ptr};
 
-use super::{free_slot, report, slot, Backing, Buffering, File, Orientation, WRITE};
+use super::{free_slot, report, Backing, Buffering, File, Orientation, WRITE};
 use crate::{
     allocator::{allocate, release, resize, ALIGN},
     ffi::Wchar, EINVAL, ENOMEM, EOVERFLOW, SEEK_CUR, SEEK_END, SEEK_SET,
@@ -111,7 +111,7 @@ fn open_memory_stream<T: Copy + Default>(
     if buffer.is_null() || length.is_null() {
         return Err(EINVAL);
     }
-    let index = free_slot()?;
+    let reservation = free_slot()?;
     let address = allocate(size_of::<T>(), ALIGN).cast::<T>();
     if address.is_null() {
         return Err(ENOMEM);
@@ -122,10 +122,6 @@ fn open_memory_stream<T: Copy + Default>(
     };
     let mut stream = File::with_backing(backing(memory), WRITE, Buffering::None);
     stream.orientation = orientation;
-    let file = slot(index);
-    unsafe {
-        address.write(T::default());
-        file.write(stream);
-    }
-    Ok(file)
+    unsafe { address.write(T::default()) };
+    Ok(reservation.install(stream))
 }

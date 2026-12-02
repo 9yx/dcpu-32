@@ -1,6 +1,5 @@
 //! C entry points and backing adapters for C streams.
 //!
-//! As with the rest of this runtime, each address space has one thread.
 //! A caller must keep stream arguments and C data ranges valid for the call.
 mod line;
 mod memory;
@@ -22,6 +21,7 @@ use core::{
     mem::MaybeUninit,
     ptr,
     slice,
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use crate::{
@@ -152,8 +152,31 @@ fn slot(index: usize) -> *mut File {
     ptr::addr_of_mut!(FILES).cast::<File>().wrapping_add(index)
 }
 
-fn free_slot() -> Result<usize, u32> {
-    (3..STREAM_MAX).find(|&index| unsafe { matches!((*slot(index)).backing, Backing::Closed) }).ok_or(EMFILE)
+// Keep ownership separate from File: a creator can block in IPC before it
+// has a backing, and close can block after removing the backing.
+static CLAIMED: [AtomicU32; STREAM_MAX] = [const { AtomicU32::new(0) }; STREAM_MAX];
+
+struct Reservation(usize);
+
+impl Reservation {
+    fn install(self, file: File) -> *mut File {
+        let address = slot(self.0);
+        unsafe { address.write(file) };
+        core::mem::forget(self); // The open stream now owns the slot.
+        address
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        CLAIMED[self.0].store(0, Ordering::Release);
+    }
+}
+
+fn free_slot() -> Result<Reservation, u32> {
+    (3..STREAM_MAX).find(|&index| {
+        CLAIMED[index].compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }).map(Reservation).ok_or(EMFILE)
 }
 
 fn with_file<T>(file: *mut File, action: impl FnOnce(&mut File, usize) -> Result<T, u32>) -> Result<T, u32> {
@@ -300,29 +323,23 @@ fn open_mode(mode: &[u8]) -> Result<OpenMode, u32> {
     Ok(OpenMode { access, flags })
 }
 
-fn from_fd(index: usize, fd: c_int, access: u8) -> *mut File {
-    let file = slot(index);
-    unsafe { file.write(File::new(fd, access, Buffering::Terminal)) };
-    file
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut File {
     report((|| {
         let path = unsafe { c_string(path) }?;
         let mode = open_mode(unsafe { c_string(mode) }?)?;
-        let index = free_slot()?;
+        let reservation = free_slot()?;
         let fd = crate::open_mode(path, mode.flags, 0o666)?;
-        Ok(from_fd(index, fd, mode.access))
+        Ok(reservation.install(File::new(fd, mode.access, Buffering::Terminal)))
     })(), ptr::null_mut())
 }
 
 #[no_mangle]
 pub extern "C" fn tmpfile() -> *mut File {
     report((|| {
-        let index = free_slot()?;
+        let reservation = free_slot()?;
         let fd = crate::temporary::unnamed_file()?;
-        Ok(from_fd(index, fd, READ | WRITE))
+        Ok(reservation.install(File::new(fd, READ | WRITE, Buffering::Terminal)))
     })(), ptr::null_mut())
 }
 
@@ -342,7 +359,7 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
         if mode.flags & O_EXCL != 0 {
             return Err(EINVAL);
         }
-        let index = free_slot()?;
+        let reservation = free_slot()?;
         let flags = crate::fcntl(fd, F_GETFL, 0)? as u32;
         let access = match flags & O_ACCMODE {
             O_RDONLY => READ,
@@ -356,7 +373,7 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
         if mode.flags & O_APPEND != 0 && flags & O_APPEND == 0 {
             crate::fcntl(fd, F_SETFL, flags | O_APPEND)?;
         }
-        Ok(from_fd(index, fd, mode.access))
+        Ok(reservation.install(File::new(fd, mode.access, Buffering::Terminal)))
     })(), ptr::null_mut())
 }
 
@@ -387,9 +404,26 @@ fn finish(file: &mut File, index: usize) -> Result<c_int, u32> {
     flushed.and(closed).map(|()| status)
 }
 
+// Release only after the operation has stopped borrowing the old File,
+// including when freopen closes the original stream and fails to reopen.
+fn with_closing_file<T>(stream: *mut File, action: impl FnOnce(&mut File, usize) -> Result<T, u32>) -> Result<T, u32> {
+    let mut closed = None;
+    let result = with_file(stream, |file, index| {
+        let result = action(file, index);
+        if matches!(file.backing, Backing::Closed) {
+            closed = Some(index);
+        }
+        result
+    });
+    if let Some(index) = closed {
+        CLAIMED[index].store(0, Ordering::Release);
+    }
+    result
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, stream: *mut File) -> *mut File {
-    let result = with_file(stream, |file, index| {
+    let result = with_closing_file(stream, |file, index| {
         let _ = finish(file, index);
         let path = unsafe { c_string(path) }?;
         let mode = open_mode(unsafe { c_string(mode) }?)?;
@@ -403,7 +437,7 @@ pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, strea
 
 #[no_mangle]
 pub unsafe extern "C" fn fclose(stream: *mut File) -> c_int {
-    report(with_file(stream, finish).map(|_| 0), EOF)
+    report(with_closing_file(stream, finish).map(|_| 0), EOF)
 }
 
 /// # Safety

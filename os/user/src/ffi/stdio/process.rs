@@ -2,7 +2,7 @@
 
 use core::{ffi::{c_char, c_int}, ptr};
 
-use super::{c_string, finish, free_slot, report, slot, with_file, Backing, Buffering, File, EOF, READ, STREAM_MAX, WRITE};
+use super::{c_string, finish, free_slot, report, slot, with_closing_file, Backing, Buffering, File, EOF, READ, STREAM_MAX, WRITE};
 use crate::{close, ffi::command::spawn_shell, pipe2, spawn::FileActions, EINVAL, O_CLOEXEC};
 
 /// # Safety
@@ -17,7 +17,7 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
             b"w" | b"we" => (WRITE, 0),
             _ => return Err(EINVAL),
         };
-        let index = free_slot()?;
+        let reservation = free_slot()?;
         if command.is_null() {
             return Err(EINVAL);
         }
@@ -45,12 +45,9 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
         })();
         let _ = close(child);
         let pid = spawned.inspect_err(|_| { let _ = close(parent); })?;
-        let file = slot(index);
-        unsafe {
-            file.write(File::new(parent, access, Buffering::Full));
-            (*file).child = pid;
-        }
-        Ok(file)
+        let mut file = File::new(parent, access, Buffering::Full);
+        file.child = pid;
+        Ok(reservation.install(file))
     })(), ptr::null_mut())
 }
 
@@ -58,7 +55,7 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
 /// The stream must be open and must have been created by popen.
 #[no_mangle]
 pub unsafe extern "C" fn pclose(stream: *mut File) -> c_int {
-    report(with_file(stream, |file, index| {
+    report(with_closing_file(stream, |file, index| {
         if file.child == 0 {
             return Err(EINVAL);
         }

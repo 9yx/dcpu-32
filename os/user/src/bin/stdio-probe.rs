@@ -770,16 +770,23 @@ unsafe fn temporary_stream() {
         stream.cast()
     }
     let initial = dcpu32_user::statvfs(b"/tmp").unwrap();
+    // A failed open must relinquish its reservation even before a FILE exists.
+    for _ in 0..64 {
+        assert!(fdopen(-1, c"r".as_ptr()).is_null());
+        assert_eq!(__dcpu_errno_location().read(), EBADF as i32);
+    }
     let mut thread = 0;
     assert_eq!(dcpu32_user::ffi::pthread_create(&mut thread, ptr::null(), create, ptr::null_mut()), 0);
+    let b = tmpfile();
+    assert!(!b.is_null());
     let mut returned = ptr::null_mut();
     assert_eq!(dcpu32_user::ffi::pthread_join(thread, &mut returned), 0);
-    let a = returned.cast();
+    let a = returned.cast::<dcpu32_user::ffi::File>();
+    assert!(!a.is_null());
+    assert_ne!(a, b);
     assert_eq!(fseek(a, 0, SEEK_SET as i32), 0);
     assert_eq!(fgetc(a), 65);
     assert_eq!(fseek(a, 0, SEEK_SET as i32), 0);
-    let b = tmpfile();
-    assert!(!a.is_null() && !b.is_null());
     let fd = fileno(a);
     let info = fstat(fd).unwrap();
     assert_eq!(info.st_mode & 0o777, 0o600);

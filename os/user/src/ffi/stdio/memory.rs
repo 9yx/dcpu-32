@@ -1,7 +1,7 @@
 //! Fixed-capacity memory backing for C streams.
 use core::{ffi::{c_char, c_void}, mem::MaybeUninit, ptr};
 
-use super::{c_string, free_slot, open_mode, report, slot, Backing, Buffering, File, READ, WRITE};
+use super::{c_string, free_slot, open_mode, report, Backing, Buffering, File, READ, WRITE};
 use crate::{
     allocator::{allocate, release, ALIGN},
     stdio::Descriptor,
@@ -91,7 +91,7 @@ pub unsafe extern "C" fn fmemopen(buffer: *mut c_void, capacity: usize, mode: *c
         {
             return Err(EINVAL);
         }
-        let index = free_slot()?;
+        let reservation = free_slot()?;
         let address: *mut u8 = if owned {
             let address = allocate(capacity.max(1), ALIGN);
             if address.is_null() {
@@ -116,8 +116,6 @@ pub unsafe extern "C" fn fmemopen(buffer: *mut c_void, capacity: usize, mode: *c
         let memory = Memory {
             address, capacity, position: if append { end } else { 0 }, end, append, owned,
         };
-        let file = slot(index);
-        unsafe { file.write(File::with_backing(Backing::Memory(memory), mode.access, Buffering::Full)) };
-        Ok(file)
+        Ok(reservation.install(File::with_backing(Backing::Memory(memory), mode.access, Buffering::Full)))
     })(), ptr::null_mut())
 }
