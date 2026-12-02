@@ -2,7 +2,7 @@
 
 use crate::format::{Field, Output};
 use crate::{EINVAL, ERANGE};
-use super::{civil_from_days, days_from_civil};
+use super::{civil_from_days, days_from_civil, MONTHS, WEEKDAYS};
 
 #[derive(Clone, Copy)]
 pub enum CalendarField { Year, Month, Day, Hour, Minute, Second, Weekday, YearDay }
@@ -15,12 +15,6 @@ pub trait CalendarFields {
     fn offset(&self) -> Option<i64>;
     fn zone(&self) -> &[u8];
 }
-
-const WEEKDAYS: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
-const MONTHS: [&[u8]; 12] = [
-    b"January", b"February", b"March", b"April", b"May", b"June", b"July", b"August",
-    b"September", b"October", b"November", b"December",
-];
 
 pub fn format(
     out: &mut impl Output<Error = u32>,

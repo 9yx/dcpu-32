@@ -687,12 +687,66 @@ fn check_strftime() {
     }
 }
 
+fn check_strptime() {
+    use core::{ffi::CStr, mem::MaybeUninit, ptr::addr_of_mut};
+    use dcpu32_user::ffi::{self, mktime, setenv, strptime, unsetenv, Tm};
+    use dcpu32_user::ENOENT;
+
+    unsafe {
+        let tm = MaybeUninit::<Tm>::zeroed().assume_init();
+        let mut tm = Tm { tm_isdst: -1, ..tm };
+        let errno = ffi::__dcpu_errno_location();
+        assert_eq!(setenv(c"TZ".as_ptr(), c"UTC0".as_ptr(), 1), 0);
+        errno.write(ENOENT as i32);
+        let input = c"tUEsDaY,\x0b29 fEbRuArY 2000 12:01:02 am;tail";
+        let pattern = c"%A, %d %B %Y %r";
+        let end = strptime(input.as_ptr(), pattern.as_ptr(), &mut tm);
+        assert!(!end.is_null());
+        assert_eq!(CStr::from_ptr(end).to_bytes(), b";tail");
+        assert_eq!((tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_wday, tm.tm_yday), (100, 1, 29, 2, 59));
+        assert_eq!((tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst), (0, 1, 2, -1));
+        assert_eq!(mktime(&mut tm), 951_782_462);
+        assert_eq!(errno.read(), ENOENT as i32);
+
+        assert!(!strptime(c"04 20 060".as_ptr(), c"%y %C %j".as_ptr(), &mut tm).is_null());
+        assert_eq!((tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_yday), (104, 1, 29, 59));
+        assert!(!strptime(c"2104".as_ptr(), c"%C%y".as_ptr(), &mut tm).is_null());
+        assert_eq!(tm.tm_year, 204);
+        for (text, year) in [(c"69", 69), (c"68", 168)] {
+            assert!(!strptime(text.as_ptr(), c"%y".as_ptr(), &mut tm).is_null());
+            assert_eq!(tm.tm_year, year);
+        }
+        let end = strptime(c"+002024-03-10!".as_ptr(), c"%+13F".as_ptr(), &mut tm);
+        assert!(!end.is_null());
+        assert_eq!(CStr::from_ptr(end).to_bytes(), b"!");
+        assert_eq!((tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_wday, tm.tm_yday), (124, 2, 10, 0, 69));
+
+        assert_eq!(setenv(c"TZ".as_ptr(), c"EST5EDT,M3.2.0,M11.1.0".as_ptr(), 1), 0);
+        assert!(!strptime(c"edt -0400".as_ptr(), c"%Z %z".as_ptr(), &mut tm).is_null());
+        assert_eq!((tm.tm_isdst, tm.tm_gmtoff), (1, -14_400));
+        assert_eq!(CStr::from_ptr(tm.tm_zone).to_bytes(), b"EDT");
+        assert!(!strptime(c"-1".as_ptr(), c"%s".as_ptr(), &mut tm).is_null());
+        assert_eq!((tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_sec, tm.tm_isdst), (69, 11, 31, 59, 0));
+        assert_eq!(CStr::from_ptr(tm.tm_zone).to_bytes(), b"UTC");
+
+        let mut partial = MaybeUninit::<Tm>::uninit();
+        let out = partial.as_mut_ptr();
+        addr_of_mut!((*out).tm_isdst).write(-1);
+        assert!(strptime(c"2024-99-08".as_ptr(), c"%F".as_ptr(), out).is_null());
+        assert!(!strptime(c"11".as_ptr(), c"%m".as_ptr(), out).is_null());
+        assert_eq!(addr_of_mut!((*out).tm_mon).read(), 10);
+        assert_eq!(addr_of_mut!((*out).tm_isdst).read(), -1);
+        assert_eq!(unsetenv(c"TZ".as_ptr()), 0);
+    }
+}
+
 fn run() -> i32 {
     check_utc_calendar();
     check_local_calendar();
     check_mktime();
     check_calendar_timestamp();
     check_strftime();
+    check_strptime();
     check_process_times();
     check_cpu_clocks();
     check_cpu_timers();

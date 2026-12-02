@@ -1,0 +1,291 @@
+//! Byte-oriented calendar parsing for the POSIX locale.
+
+use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime, MONTHS, WEEKDAYS};
+
+#[derive(Default)]
+pub struct ParsedTime {
+    pub year: Option<i32>,
+    pub month: Option<i32>,
+    pub day: Option<i32>,
+    pub hour: Option<i32>,
+    pub minute: Option<i32>,
+    pub second: Option<i32>,
+    pub weekday: Option<i32>,
+    pub year_day: Option<i32>,
+    pub offset: Option<i32>,
+    pub zone: Option<ParsedZone>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ParsedZone {
+    Utc,
+    Standard,
+    Daylight,
+}
+
+#[derive(Default)]
+struct ParseState {
+    time: ParsedTime,
+    full_year: Option<i64>,
+    century: Option<(i64, bool)>,
+    short_year: Option<i64>,
+    hour12: Option<i32>,
+    pm: bool,
+}
+
+/// Parse a prefix and return the remaining input. Fields use POSIX tm indices.
+/// Zone names, in standard and daylight order, match the process TZ names.
+pub fn parse<'a>(
+    mut input: &'a [u8],
+    pattern: &[u8],
+    zones: [&[u8]; 2],
+) -> Option<(ParsedTime, &'a [u8])> {
+    let mut state = ParseState::default();
+    state.directives(&mut input, pattern, zones)?;
+    Some((state.finish()?, input))
+}
+
+impl ParseState {
+    fn directives(&mut self, input: &mut &[u8], mut format: &[u8], zones: [&[u8]; 2]) -> Option<()> {
+        while let Some((&directive, tail)) = format.split_first() {
+            format = tail;
+            if space(directive) {
+                skip_space(input);
+            } else if directive != b'%' {
+                literal(input, directive)?;
+            } else {
+                if format.first().is_some_and(|b| matches!(b, b'+' | b'0')) {
+                    format = &format[1..];
+                }
+                let mut width = None;
+                while let Some((&digit, rest)) = format.split_first().filter(|(b, _)| b.is_ascii_digit()) {
+                    let current = width.unwrap_or(0_usize);
+                    width = Some(current.saturating_mul(10).saturating_add(usize::from(digit - b'0')));
+                    format = rest;
+                }
+                if format.first().is_some_and(|b| matches!(b, b'E' | b'O')) {
+                    format = &format[1..];
+                }
+                let (&specifier, rest) = format.split_first()?;
+                format = rest;
+                let original = *input;
+                let mut field = &original[..width.unwrap_or(original.len()).min(original.len())];
+                self.conversion(&mut field, specifier, width, zones)?;
+                let consumed = width.unwrap_or(original.len()).min(original.len()) - field.len();
+                *input = &original[consumed..];
+            }
+        }
+        Some(())
+    }
+
+    fn conversion(
+        &mut self,
+        input: &mut &[u8],
+        specifier: u8,
+        width: Option<usize>,
+        zones: [&[u8]; 2],
+    ) -> Option<()> {
+        match specifier {
+            b'a' | b'A' => self.time.weekday = Some(match_name(input, &WEEKDAYS, true)? as i32),
+            b'b' | b'B' | b'h' => self.time.month = Some(match_name(input, &MONTHS, true)? as i32),
+            b'c' => self.directives(input, b"%a %b %e %T %Y", zones)?,
+            b'C' => {
+                let negative = input.first() == Some(&b'-');
+                let century = number(input, width.unwrap_or(2), true)?;
+                self.century = Some((century, negative));
+                self.full_year = None;
+            }
+            b'd' | b'e' => {
+                if specifier == b'e' {
+                    skip_space(input);
+                }
+                self.time.day = Some(ranged(input, 1, 31)?);
+            }
+            b'D' | b'x' => self.directives(input, b"%m/%d/%y", zones)?,
+            b'F' => {
+                self.set_year(number(input, input.len(), true)?);
+                self.directives(input, b"-%m-%d", zones)?;
+            }
+            b'g' | b'G' => {
+                let limit = if specifier == b'g' { 2 } else { input.len() };
+                number(input, width.unwrap_or(limit), true)?;
+            }
+            b'H' => {
+                self.time.hour = Some(ranged(input, 0, 23)?);
+                self.hour12 = None;
+            }
+            b'I' => self.hour12 = Some(ranged(input, 1, 12)?),
+            b'j' => self.time.year_day = Some(ranged(input, 1, 366)? - 1),
+            b'm' => self.time.month = Some(ranged(input, 1, 12)? - 1),
+            b'M' => self.time.minute = Some(ranged(input, 0, 59)?),
+            b'n' | b't' => skip_space(input),
+            b'p' => self.pm = match_name(input, &[b"AM", b"PM"], false)? == 1,
+            b'r' => self.directives(input, b"%I:%M:%S %p", zones)?,
+            b'R' => self.directives(input, b"%H:%M", zones)?,
+            b's' => self.set_epoch(number(input, input.len(), true)?)?,
+            b'S' => self.time.second = Some(ranged(input, 0, 60)?),
+            b'T' | b'X' => self.directives(input, b"%H:%M:%S", zones)?,
+            b'u' => self.time.weekday = Some(ranged(input, 1, 7)? % 7),
+            b'U' | b'W' => { ranged(input, 0, 53)?; }
+            b'V' => { ranged(input, 1, 53)?; }
+            b'w' => self.time.weekday = Some(ranged(input, 0, 6)?),
+            b'y' => {
+                self.short_year = Some(number(input, 2, true)?.unsigned_abs() as i64);
+                self.full_year = None;
+            }
+            b'Y' => self.set_year(number(input, width.unwrap_or(4), true)?),
+            b'z' => {
+                let sign = match input.first()? {
+                    b'+' => 1,
+                    b'-' => -1,
+                    _ => return None,
+                };
+                *input = &input[1..];
+                let hour = fixed_pair(input)?;
+                let minute = fixed_pair(input)?;
+                if hour > 23 || minute > 59 {
+                    return None;
+                }
+                self.time.offset = Some(sign * (hour * 3600 + minute * 60));
+            }
+            b'Z' => {
+                self.time.zone = Some(match match_name(input, &zones, false)? {
+                    0 => ParsedZone::Standard,
+                    _ => ParsedZone::Daylight,
+                });
+            }
+            b'%' => literal(input, b'%')?,
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn set_year(&mut self, year: i64) {
+        self.full_year = Some(year);
+        self.century = None;
+        self.short_year = None;
+    }
+
+    fn set_epoch(&mut self, seconds: i64) -> Option<()> {
+        let date = CivilTime::from_epoch(seconds);
+        i32::try_from(date.year - 1900).ok()?;
+        self.set_year(date.year);
+        self.hour12 = None;
+        self.time = ParsedTime {
+            month: Some(date.month as i32 - 1),
+            day: Some(date.day as i32),
+            hour: Some(date.hour as i32),
+            minute: Some(date.minute as i32),
+            second: Some(date.second as i32),
+            weekday: Some(date.weekday as i32),
+            year_day: Some(date.year_day as i32),
+            offset: Some(0),
+            zone: Some(ParsedZone::Utc),
+            ..ParsedTime::default()
+        };
+        Some(())
+    }
+
+    fn finish(mut self) -> Option<ParsedTime> {
+        if let Some(hour) = self.hour12 {
+            self.time.hour = Some(hour % 12 + if self.pm { 12 } else { 0 });
+        }
+        let year = if let Some(year) = self.full_year {
+            year
+        } else if let Some((century, negative)) = self.century {
+            let digits = self.short_year.unwrap_or(0);
+            century.checked_mul(100)?.checked_add(if negative { -digits } else { digits })?
+        } else if let Some(last) = self.short_year {
+            last + if last < 69 { 2000 } else { 1900 }
+        } else {
+            return Some(self.time);
+        };
+
+        self.time.year = Some(i32::try_from(year.checked_sub(1900)?).ok()?);
+        self.complete_date(year);
+        Some(self.time)
+    }
+
+    fn complete_date(&mut self, year: i64) {
+        let first = days_from_civil(year, 1, 1);
+        let days = match (self.time.month, self.time.day, self.time.year_day) {
+            (Some(month), Some(day), _) if i64::from(day) <= month_length(year, i64::from(month) + 1) =>
+                days_from_civil(year, i64::from(month) + 1, i64::from(day)),
+            (None, None, Some(ordinal)) if ordinal < 365 + i32::from(leap(year)) => {
+                let days = first + i64::from(ordinal);
+                let (_, month, day) = civil_from_days(days);
+                self.time.month = Some(month as i32 - 1);
+                self.time.day = Some(day as i32);
+                days
+            }
+            _ => return,
+        };
+        self.time.weekday.get_or_insert((days + 4).rem_euclid(7) as i32);
+        self.time.year_day.get_or_insert((days - first) as i32);
+    }
+}
+
+fn space(byte: u8) -> bool { matches!(byte, b' ' | 9..=13) }
+
+fn skip_space(input: &mut &[u8]) {
+    let n = input.iter().take_while(|&&byte| space(byte)).count();
+    *input = &input[n..];
+}
+
+fn literal(input: &mut &[u8], byte: u8) -> Option<()> {
+    *input = input.strip_prefix(&[byte])?;
+    Some(())
+}
+
+fn fixed_pair(input: &mut &[u8]) -> Option<i32> {
+    let pair = input.get(..2)?;
+    if !pair.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(number(input, 2, false)? as i32)
+}
+
+fn ranged(input: &mut &[u8], min: i32, max: i32) -> Option<i32> {
+    let digits = max.ilog10() as usize + 1;
+    let value = number(input, digits, false)? as i32;
+    (min..=max).contains(&value).then_some(value)
+}
+
+fn number(input: &mut &[u8], width: usize, signed: bool) -> Option<i64> {
+    let mut scanned = &input[..input.len().min(width)];
+    let negative = signed && scanned.first() == Some(&b'-');
+    if signed && matches!(scanned.first(), Some(b'+' | b'-')) {
+        scanned = &scanned[1..];
+    }
+    let sign_bytes = input.len().min(width) - scanned.len();
+    let mut count = 0;
+    let mut value = 0_i64;
+    for &byte in scanned.iter().take_while(|byte| byte.is_ascii_digit()) {
+        let digit = i64::from(byte - b'0');
+        value = value.checked_mul(10)?.checked_add(if negative { -digit } else { digit })?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    *input = &input[sign_bytes + count..];
+    Some(value)
+}
+
+fn match_name(input: &mut &[u8], names: &[&[u8]], abbreviated: bool) -> Option<usize> {
+    let mut best = (0, 0);
+    for (index, &name) in names.iter().enumerate() {
+        let variants = [name, if abbreviated { &name[..3] } else { b"" }];
+        for variant in variants {
+            if variant.len() > best.1 && input.get(..variant.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(variant)) {
+                best = (index, variant.len());
+            }
+        }
+    }
+    if best.1 == 0 {
+        return None;
+    }
+    *input = &input[best.1..];
+    Some(best.0)
+}

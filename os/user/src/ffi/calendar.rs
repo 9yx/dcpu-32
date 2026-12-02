@@ -6,6 +6,7 @@ use core::ptr;
 
 use crate::calendar::{normalize_wall_time, CivilTime, TimeZone, TZNAME_MAX};
 use crate::calendar::format::{self, CalendarField, CalendarFields};
+use crate::calendar::parse::{self, ParsedZone};
 use crate::{EOVERFLOW, ERANGE};
 
 #[repr(C)]
@@ -232,6 +233,68 @@ pub unsafe extern "C" fn strftime(
             super::failure(error as c_int);
             0
         }
+    }
+}
+
+/// # Safety
+/// Input and pattern must point to readable C strings. Output must be
+/// writable and aligned for a Tm, and must not overlap either string.
+#[no_mangle]
+pub unsafe extern "C" fn strptime(
+    input: *const c_char,
+    pattern: *const c_char,
+    output: *mut Tm,
+) -> *mut c_char {
+    if input.is_null() || pattern.is_null() || output.is_null() {
+        return ptr::null_mut();
+    }
+
+    let zone = unsafe { caller_zone() };
+    let (standard, daylight, _) = zone.standard_info();
+    let zones = [standard.as_bytes(), daylight.unwrap_or("").as_bytes()];
+    let bytes = unsafe { core::ffi::CStr::from_ptr(input) }.to_bytes();
+    let pattern = unsafe { core::ffi::CStr::from_ptr(pattern) }.to_bytes();
+    let Some((parsed, remaining)) = parse::parse(bytes, pattern, zones) else {
+        return ptr::null_mut();
+    };
+    let consumed = bytes.len() - remaining.len();
+
+    // Write only fields set by a conversion. In particular, tm_isdst is
+    // left alone unless the input supplies a timezone or an epoch value.
+    unsafe {
+        macro_rules! field {
+            ($source:ident, $target:ident) => {
+                if let Some(value) = parsed.$source {
+                    ptr::addr_of_mut!((*output).$target).write(value);
+                }
+            };
+        }
+        field!(year, tm_year);
+        field!(month, tm_mon);
+        field!(day, tm_mday);
+        field!(hour, tm_hour);
+        field!(minute, tm_min);
+        field!(second, tm_sec);
+        field!(weekday, tm_wday);
+        field!(year_day, tm_yday);
+        field!(offset, tm_gmtoff);
+        if let Some(parsed_zone) = parsed.zone {
+            let (dst, name) = match parsed_zone {
+                ParsedZone::Utc => (0, c"UTC".as_ptr()),
+                ParsedZone::Standard | ParsedZone::Daylight => {
+                    let dst = c_int::from(matches!(parsed_zone, ParsedZone::Daylight));
+                    publish_zone(&zone);
+                    (dst, TZ_NAMES[dst as usize].cast_const())
+                }
+            };
+            if parsed.offset.is_none() {
+                let west = zone.resolve_wall_time(0, Some(dst != 0)).unwrap_or(0);
+                ptr::addr_of_mut!((*output).tm_gmtoff).write(-west as c_long);
+            }
+            ptr::addr_of_mut!((*output).tm_isdst).write(dst);
+            ptr::addr_of_mut!((*output).tm_zone).write(name);
+        }
+        input.add(consumed).cast_mut()
     }
 }
 
