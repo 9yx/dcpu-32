@@ -147,8 +147,16 @@ enum Receive {
     EventsAndUart,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinStatus {
+    Joinable,
+    Claimed(u32),
+    Detached,
+}
+
 #[derive(Clone, Copy)]
 struct Task {
+    join: JoinStatus,
     frame: Context,
     state: State,
     pid: u32, // Generation-tagged task ID used for IPC and synchronization.
@@ -175,6 +183,7 @@ struct Task {
 
 impl Task {
     const EMPTY: Self = Self {
+        join: JoinStatus::Joinable,
         frame: Context::EMPTY,
         state: State::Dead,
         pid: 0,
@@ -565,10 +574,21 @@ impl Kernel {
         if matches!(self.system_charge, Some(SystemCharge::Process(owner)) if owner == slot) {
             self.system_charge = Some(SystemCharge::Process(leader));
         }
+        for target in &mut self.tasks[..self.slot_end] {
+            if target.join == JoinStatus::Claimed(id) { target.join = JoinStatus::Joinable; }
+        }
         self.drop_task_execution(slot);
         self.tasks[slot].state = State::ThreadExited(value);
-        if let Some(waiter) = self.tasks[..self.slot_end].iter().position(|t| t.state == State::WaitingJoin(id)) {
-            self.collect_thread(waiter, slot, value);
+        match self.tasks[slot].join {
+            JoinStatus::Detached => self.tasks[slot].release(),
+            JoinStatus::Claimed(owner) => {
+                if let Some(waiter) = task_slot(owner).filter(|&w| {
+                    self.tasks[w].pid == owner && self.tasks[w].state == State::WaitingJoin(id)
+                }) {
+                    self.collect_thread(waiter, slot, value);
+                }
+            }
+            JoinStatus::Joinable => {}
         }
         self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
     }
@@ -579,15 +599,40 @@ impl Kernel {
         self.tasks[caller].state = State::Ready;
     }
 
-    fn join_thread(&mut self, caller: usize, id: u32) {
+    fn worker_slot(&self, caller: usize, id: u32) -> Result<usize, u32> {
         let process = self.tasks[caller].process_id;
-        if id == self.tasks[caller].pid { return self.tasks[caller].error(EDEADLK); }
-        let Some(slot) = task_slot(id).filter(|&slot| {
-            let t = &self.tasks[slot];
-            t.pid == id && t.process_id == process && t.state != State::Dead
-        }) else { return self.tasks[caller].error(ESRCH); };
-        if id == process || self.tasks[..self.slot_end].iter().any(|t| t.state == State::WaitingJoin(id)) {
-            return self.tasks[caller].error(EINVAL);
+        let slot = task_slot(id).filter(|&slot| {
+            let task = &self.tasks[slot];
+            task.pid == id && task.process_id == process && task.state != State::Dead
+        }).ok_or(ESRCH)?;
+        if id == process { Err(EINVAL) } else { Ok(slot) }
+    }
+
+    fn detach_thread(&mut self, caller: usize, id: u32) {
+        let slot = match self.worker_slot(caller, id) {
+            Ok(slot) => slot,
+            Err(error) => return self.tasks[caller].error(error),
+        };
+        if self.tasks[slot].join != JoinStatus::Joinable { return self.tasks[caller].error(EINVAL); }
+        if matches!(self.tasks[slot].state, State::ThreadExited(_)) {
+            self.tasks[slot].release();
+        } else {
+            self.tasks[slot].join = JoinStatus::Detached;
+        }
+        self.tasks[caller].frame.complete(0, 0, [0; 4]);
+    }
+
+    fn join_thread(&mut self, caller: usize, id: u32) {
+        let owner = self.tasks[caller].pid;
+        if id == owner { return self.tasks[caller].error(EDEADLK); }
+        let slot = match self.worker_slot(caller, id) {
+            Ok(slot) => slot,
+            Err(error) => return self.tasks[caller].error(error),
+        };
+        match self.tasks[slot].join {
+            JoinStatus::Joinable => self.tasks[slot].join = JoinStatus::Claimed(owner),
+            JoinStatus::Claimed(waiter) if waiter == owner => {}
+            _ => return self.tasks[caller].error(EINVAL),
         }
         if let State::ThreadExited(value) = self.tasks[slot].state {
             self.collect_thread(caller, slot, value);
@@ -762,6 +807,7 @@ impl Kernel {
             parent: self.tasks[parent].process_id,
             frame,
             state: State::ForkPending,
+            join: JoinStatus::Joinable,
             membership: self.tasks[parent].membership,
             adopted: false,
             executed: false,
@@ -1443,6 +1489,7 @@ impl Kernel {
                 self.tasks[SERVER].state = State::WaitingForUart;
             }
             (process_abi::EXIT_CALLER_THREAD, SERVER) => self.exit_caller_thread(frame.regs[B]),
+            (process_abi::DETACH_THREAD, caller) if !self.is_service(caller) => self.detach_thread(caller, frame.regs[A]),
             (process_abi::JOIN_THREAD, caller) if !self.is_service(caller) => self.join_thread(caller, frame.regs[A]),
             (process_abi::START_CALLER_THREAD, SERVER) => self.start_caller_thread(&mut transfer),
             (FORK_CALLER, SERVER) => self.fork_caller(copy),
@@ -3901,6 +3948,46 @@ mod tests {
         registers[TP] = NEW_IMAGE.sp - 16;
         registers[SP] = NEW_IMAGE.sp - 32;
         assert_eq!(process.frame.regs, registers);
+    }
+
+    #[test]
+    fn detach_reclaims_the_worker_before_or_after_exit_and_respects_a_join_claim() {
+        use process_abi::{DETACH_THREAD, EXIT_CALLER_THREAD, JOIN_THREAD};
+        for detach_first in [true, false] {
+            let mut k = boot();
+            let (worker, id) = fork(&mut k, CLIENT);
+            k.tasks[worker].process_id = k.tasks[CLIENT].pid;
+            k.tasks[worker].frame.root = k.tasks[CLIENT].frame.root;
+            if detach_first {
+                run(&mut k, worker, DETACH_THREAD, id, [0; 4]);
+                assert_eq!(k.tasks[worker].frame.regs[EX], 0);
+                run(&mut k, CLIENT, JOIN_THREAD, id, [0; 4]);
+                assert_eq!(k.tasks[CLIENT].frame.regs[B], EINVAL);
+            }
+            run(&mut k, worker, 1, SERVER_PID, [98; 4]);
+            run(&mut k, SERVER, 2, 0, [0; 4]);
+            run(&mut k, SERVER, EXIT_CALLER_THREAD, id, [123, 0, 0, 0]);
+            if !detach_first {
+                run(&mut k, CLIENT, DETACH_THREAD, id, [0; 4]);
+                assert_eq!(k.tasks[CLIENT].frame.regs[EX], 0);
+            }
+            assert_eq!(k.tasks[worker].state, State::Dead);
+            run(&mut k, CLIENT, DETACH_THREAD, id, [0; 4]);
+            assert_eq!(k.tasks[CLIENT].frame.regs[B], ESRCH);
+        }
+        let mut k = boot();
+        let (worker, id) = fork(&mut k, CLIENT);
+        k.tasks[worker].process_id = k.tasks[CLIENT].pid;
+        run(&mut k, CLIENT, JOIN_THREAD, id, [0; 4]);
+        k.queue_signal(CLIENT, dcpu32_os_abi::signal::SIGUSR1).unwrap();
+        assert_eq!(k.tasks[CLIENT].state, State::Ready);
+        run(&mut k, worker, DETACH_THREAD, id, [0; 4]);
+        assert_eq!(k.tasks[worker].frame.regs[B], EINVAL);
+        run(&mut k, worker, 1, SERVER_PID, [98; 4]);
+        run(&mut k, SERVER, 2, 0, [0; 4]);
+        run(&mut k, SERVER, EXIT_CALLER_THREAD, id, [123, 0, 0, 0]);
+        run(&mut k, CLIENT, JOIN_THREAD, id, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [123, 0, 0, 0]);
     }
 
     #[test]

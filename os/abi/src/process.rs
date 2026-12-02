@@ -15,6 +15,8 @@ pub const START_CALLER_THREAD: u32 = 97;
 pub const EXIT_CALLER_THREAD: u32 = 98;
 /// A identifies a nonleader task of the caller's process. B returns its exit value once.
 pub const JOIN_THREAD: u32 = 99;
+/// A identifies a nonleader task of the caller's process. Discard its result on exit.
+pub const DETACH_THREAD: u32 = 100;
 pub const ARGUMENT_BYTES: usize = 256;
 pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;
