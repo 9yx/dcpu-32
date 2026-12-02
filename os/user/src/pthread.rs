@@ -42,8 +42,12 @@ pub fn thread_self() -> u32 {
 pub unsafe fn start_on_stack(
     entry: extern "C" fn(u32) -> !, stack_top: *mut u8, argument: u32, detached: bool,
 ) -> Result<u32, u32> {
-    let op = crate::protocol::THREAD_START | (u32::from(detached) << 16);
-    crate::transport::call_words([op, entry as usize as u32, stack_top as u32, argument])
+    start(entry, stack_top, argument, u32::from(detached))
+}
+
+fn start(entry: extern "C" fn(u32) -> !, top: *mut u8, argument: u32, flags: u32) -> Result<u32, u32> {
+    let op = crate::protocol::THREAD_START | (flags << 16);
+    crate::transport::call_words([op, entry as usize as u32, top as u32, argument])
         .map(|reply| reply[1])
 }
 
@@ -69,6 +73,10 @@ pub unsafe fn create_on_stack(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
     argument: *mut core::ffi::c_void, detached: bool,
 ) -> Result<u32, u32> {
+    unsafe { launch_routine(stack, length, StartRoutine { function, argument }, u32::from(detached)) }
+}
+
+unsafe fn launch_routine(stack: *mut u8, length: usize, routine: StartRoutine, flags: u32) -> Result<u32, u32> {
     use dcpu32_os_abi::{ENTRY_ARGUMENT_HOME_BYTES, THREAD_CONTROL_BYTES};
 
     let base = stack.addr();
@@ -82,9 +90,31 @@ pub unsafe fn create_on_stack(
     // The stack grows downward. The record stays above the kernel's initial TCB and frame.
     let top = stack.with_addr(address);
     unsafe {
-        top.cast::<StartRoutine>().write(StartRoutine { function, argument });
-        start_on_stack(run_start_routine, top, address as u32, detached)
+        top.cast::<StartRoutine>().write(routine);
+        start(run_start_routine, top, address as u32, flags)
     }
+}
+
+/// Create a worker on a private 64 KiB stack with an inaccessible guard page.
+///
+/// # Safety
+/// The argument must satisfy the start routine's contract through termination.
+pub unsafe fn create(
+    function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
+    argument: *mut core::ffi::c_void, detached: bool,
+) -> Result<u32, u32> {
+    use crate::vm::{self, MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE, PROT_NONE, PROT_READ, PROT_WRITE};
+    const PAGES: u32 = 17;
+    let length = (PAGES * PAGE_SIZE) as usize;
+    let mapping = unsafe {
+        vm::mmap(core::ptr::null_mut(), length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    }.map_err(|_| EAGAIN)?;
+    let result = unsafe { vm::mprotect(mapping, PAGE_SIZE as usize, PROT_NONE) }.and_then(|()| {
+        let flags = (PAGES << dcpu32_os_abi::process::START_STACK_PAGES_SHIFT) | u32::from(detached);
+        unsafe { launch_routine(mapping.add(PAGE_SIZE as usize), length - PAGE_SIZE as usize, StartRoutine { function, argument }, flags) }
+    });
+    if result.is_err() { unsafe { vm::munmap(mapping, length) }?; }
+    result
 }
 
 /// A successful worker exit consumes the IPC call and never returns.

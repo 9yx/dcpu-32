@@ -364,6 +364,49 @@ pub extern "C" fn pthread_equal(left: u32, right: u32) -> c_int {
     c_int::from(left == right)
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_init(attr: *mut u32) -> c_int {
+    unsafe { attr.write(0) };
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_destroy(attr: *mut u32) -> c_int {
+    unsafe { attr.write(u32::MAX) };
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setdetachstate(attr: *mut u32, state: c_int) -> c_int {
+    if !(0..=1).contains(&state) { return EINVAL as c_int; }
+    unsafe { attr.write(state as u32) };
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getdetachstate(attr: *const u32, state: *mut c_int) -> c_int {
+    let value = unsafe { attr.read() };
+    if value > 1 { return EINVAL as c_int; }
+    unsafe { state.write(value as c_int) };
+    0
+}
+
+/// # Safety
+/// The thread output and optional attributes must be valid. The callback
+/// and its argument must remain valid while the worker is running.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_create(
+    thread: *mut u32, attr: *const u32, start: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    argument: *mut c_void,
+) -> c_int {
+    let state = if attr.is_null() { 0 } else { unsafe { attr.read() } };
+    if state > 1 { return EINVAL as c_int; }
+    match unsafe { crate::pthread::create(start, argument, state == 1) } {
+        Ok(id) => { unsafe { thread.write(id) }; 0 }
+        Err(errno) => errno as c_int,
+    }
+}
+
 /// # Safety
 /// A non-null result must point to a writable pointer on successful return.
 #[no_mangle]

@@ -157,6 +157,7 @@ enum JoinStatus {
 #[derive(Clone, Copy)]
 struct Task {
     join: JoinStatus,
+    stack_mapping: Option<(u32, u32)>,
     frame: Context,
     state: State,
     pid: u32, // Generation-tagged task ID used for IPC and synchronization.
@@ -184,6 +185,7 @@ struct Task {
 impl Task {
     const EMPTY: Self = Self {
         join: JoinStatus::Joinable,
+        stack_mapping: None,
         frame: Context::EMPTY,
         state: State::Dead,
         pid: 0,
@@ -563,11 +565,19 @@ impl Kernel {
         }
     }
 
-    fn exit_caller_thread(&mut self, value: u32) {
+    fn exit_caller_thread(&mut self, value: u32, virtual_memory: &mut impl FnMut(VmRequest) -> Result<u32, u32>) {
         let Some(slot) = self.transaction_owner() else { return; };
         let id = self.tasks[slot].pid;
         let process = self.tasks[slot].process_id;
         if id == process { return self.tasks[SERVER].error(EPERM); }
+        if let Some((address, length)) = self.tasks[slot].stack_mapping {
+            let request = VmRequest {
+                root: self.tasks[slot].frame.root, operation: vm::UNMAP, address, length,
+                protection: 0, flags: 0, destination: 0, address_limit: self.address_limit(slot)[0], backing: None,
+            };
+            if let Err(errno) = virtual_memory(request) { return self.tasks[SERVER].error(errno); }
+            self.tasks[slot].stack_mapping = None;
+        }
 
         for target in &mut self.tasks[..self.slot_end] {
             if target.join == JoinStatus::Claimed(id) { target.join = JoinStatus::Joinable; }
@@ -747,9 +757,17 @@ impl Kernel {
         let Some(caller) = self.transaction_owner() else { return; };
         let [entry, top, argument, flags] = self.tasks[SERVER].frame.payload();
         const START_BYTES: u32 = ENTRY_ARGUMENT_HOME_BYTES + THREAD_CONTROL_BYTES;
-        if entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0 || flags & !process_abi::START_DETACHED != 0 {
+        if entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0 || flags & !(process_abi::START_DETACHED | process_abi::START_STACK_PAGES_MASK) != 0 {
             return self.tasks[SERVER].error(EINVAL);
         }
+        let length = (flags >> process_abi::START_STACK_PAGES_SHIFT) * vm::PAGE_SIZE;
+        let stack_mapping = if length == 0 { None } else {
+            let Some(end) = top.checked_next_multiple_of(vm::PAGE_SIZE).filter(|&end| end <= vm::END)
+                else { return self.tasks[SERVER].error(EINVAL); };
+            let Some(base) = end.checked_sub(length).filter(|&base| base >= vm::START && top - START_BYTES >= base)
+                else { return self.tasks[SERVER].error(EINVAL); };
+            Some((base, length))
+        };
         let Some((slot, pid)) = self.free_task() else { return self.tasks[SERVER].error(EAGAIN); };
         let source = &self.tasks[caller];
         let frame = Context::launch(source.frame.root, entry, top, argument);
@@ -761,7 +779,8 @@ impl Kernel {
         let owner = source.pid;
         self.tasks[slot] = Task {
             frame, pid, process_id: source.process_id, parent: source.parent, state: State::Ready,
-            join: if flags == process_abi::START_DETACHED { JoinStatus::Detached } else { JoinStatus::Joinable },
+            stack_mapping,
+            join: if flags & process_abi::START_DETACHED != 0 { JoinStatus::Detached } else { JoinStatus::Joinable },
             membership: source.membership, signals: source.signals.new_thread(),
             user_ids: source.user_ids, group_ids: source.group_ids,
             command: source.command, nice: source.nice, executed: source.executed,
@@ -805,6 +824,7 @@ impl Kernel {
             frame,
             state: State::ForkPending,
             join: JoinStatus::Joinable,
+            stack_mapping: None,
             membership: self.tasks[parent].membership,
             adopted: false,
             executed: false,
@@ -1485,7 +1505,7 @@ impl Kernel {
             (4, SERVER) if self.reply_owner[SERVER].is_some() => {
                 self.tasks[SERVER].state = State::WaitingForUart;
             }
-            (process_abi::EXIT_CALLER_THREAD, SERVER) => self.exit_caller_thread(frame.regs[B]),
+            (process_abi::EXIT_CALLER_THREAD, SERVER) => self.exit_caller_thread(frame.regs[B], &mut virtual_memory),
             (process_abi::DETACH_THREAD, caller) if !self.is_service(caller) => self.detach_thread(caller, frame.regs[A]),
             (process_abi::JOIN_THREAD, caller) if !self.is_service(caller) => self.join_thread(caller, frame.regs[A]),
             (process_abi::START_CALLER_THREAD, SERVER) => self.start_caller_thread(&mut transfer),
@@ -1685,6 +1705,10 @@ mod tests {
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
         run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [start[0], start[1], start[2], 2]);
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+        for top in [0x9000, vm::START + 16, vm::END + vm::PAGE_SIZE, 0xfffffff0] {
+            run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [start[0], top, 0, 1 << process_abi::START_STACK_PAGES_SHIFT]);
+            assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+        }
         assert_eq!(kernel.slot_end, 2);
         for fail in [true, false] {
             kernel.current = SERVER;
@@ -4020,6 +4044,36 @@ mod tests {
             Err(12)
         });
         assert_eq!(k.tasks[worker].frame.regs[B], 12);
+    }
+
+    #[test]
+    fn managed_stack_unmap_precedes_exit_and_can_be_retried() {
+        let mut kernel = boot();
+        let (worker, id) = fork(&mut kernel, CLIENT);
+        let root = kernel.tasks[CLIENT].frame.root;
+        kernel.tasks[worker].process_id = kernel.tasks[CLIENT].pid;
+        kernel.tasks[worker].frame.root = root;
+        let length = 2 * vm::PAGE_SIZE;
+        kernel.tasks[worker].stack_mapping = Some((vm::START, length));
+        run(&mut kernel, CLIENT, process_abi::JOIN_THREAD, id, [0; 4]);
+        run(&mut kernel, worker, 1, SERVER_PID, [98; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        for fail in [true, false] {
+            kernel.current = SERVER;
+            let mut frame = kernel.tasks[SERVER].frame;
+            frame.complete(process_abi::EXIT_CALLER_THREAD, id, [73, 0, 0, 0]);
+            kernel.syscall_trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!(), |request| {
+                assert_eq!((request.operation, request.root, request.address, request.length), (vm::UNMAP, root, vm::START, length));
+                if fail { Err(EINVAL) } else { Ok(0) }
+            });
+            if fail {
+                assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+                assert_eq!(kernel.tasks[worker].stack_mapping, Some((vm::START, length)));
+                assert_eq!(kernel.tasks[CLIENT].state, State::WaitingJoin(id));
+            }
+        }
+        assert_eq!(kernel.tasks[worker].state, State::Dead);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [73, 0, 0, 0]);
     }
 
     #[test]

@@ -202,6 +202,36 @@ fn check_worker() {
     let thread = unsafe { dcpu32_user::pthread::create_on_stack(stack, 16384, identity, ptr::null_mut(), false) }.unwrap();
     assert_eq!(unsafe { ffi::pthread_join(thread, &mut result) }, 0);
     assert!(result.is_null());
+
+    // Capture an address on the worker stack so we can query its mapping after exit.
+    unsafe extern "C" fn capture(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        let local = 1u32;
+        unsafe { (*arg.cast::<core::sync::atomic::AtomicUsize>()).store(core::ptr::addr_of!(local).addr(), core::sync::atomic::Ordering::Release) };
+        arg
+    }
+    let mut address = core::sync::atomic::AtomicUsize::new(0);
+    let arg = core::ptr::addr_of_mut!(address).cast();
+    let mut tid = 0;
+    let mut attr = 0;
+    unsafe {
+        assert_eq!(ffi::pthread_attr_init(&mut attr), 0);
+        for detached in [false, true] {
+            assert_eq!(ffi::pthread_attr_setdetachstate(&mut attr, i32::from(detached)), 0);
+            let attributes = if detached { &attr as *const u32 } else { ptr::null() };
+            assert_eq!(ffi::pthread_create(&mut tid, attributes, capture, arg), 0);
+            if detached {
+                while dcpu32_user::signal::pthread_kill(tid, 0).is_ok() { dcpu32_user::process::sched_yield().unwrap(); }
+            } else {
+                assert_eq!(ffi::pthread_join(tid, &mut result), 0);
+                assert_eq!(result, arg);
+            }
+            let observed = address.swap(0, core::sync::atomic::Ordering::Acquire);
+            assert_ne!(observed, 0);
+            let page = observed & !(PAGE - 1);
+            assert_eq!(mprotect(page as *mut u8, PAGE, PROT_READ), Err(dcpu32_user::ENOMEM));
+        }
+        assert_eq!(ffi::pthread_attr_destroy(&mut attr), 0);
+    }
     assert_eq!(dcpu32_user::lseek(fd, 0, dcpu32_user::SEEK_CUR), Ok(10));
     let mut tail = [0; 4];
     assert_eq!(dcpu32_user::read(fd, &mut tail), Ok(4));

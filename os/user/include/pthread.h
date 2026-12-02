@@ -8,6 +8,8 @@ typedef struct { unsigned int __kind, __shared; } pthread_mutexattr_t;
 typedef struct { unsigned int __word; clockid_t __clock; } pthread_cond_t;
 typedef struct { clockid_t __clock; unsigned int __shared; } pthread_condattr_t;
 
+#define PTHREAD_CREATE_JOINABLE 0
+#define PTHREAD_CREATE_DETACHED 1
 #define PTHREAD_MUTEX_NORMAL 0
 #define PTHREAD_MUTEX_DEFAULT PTHREAD_MUTEX_NORMAL
 #define PTHREAD_MUTEX_ERRORCHECK 1
@@ -21,6 +23,11 @@ typedef struct { clockid_t __clock; unsigned int __shared; } pthread_condattr_t;
 extern "C" {
 #endif
 
+int pthread_attr_init(pthread_attr_t *attr);
+int pthread_attr_destroy(pthread_attr_t *attr);
+int pthread_attr_getdetachstate(const pthread_attr_t *attr, int *state);
+int pthread_attr_setdetachstate(pthread_attr_t *attr, int state);
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg);
 pthread_t pthread_self(void);
 int pthread_equal(pthread_t left, pthread_t right);
 int pthread_join(pthread_t thread, void **result);

@@ -9,10 +9,14 @@ pub const CURRENT_PROCESS_ID: u32 = 94;
 /// Like RECEIVE_EVENT, with the authenticated sender's process ID in EX on calls.
 pub const RECEIVE_PROCESS_EVENT: u32 = 95;
 /// POSIX service: A=calling task, B=user entry, C=aligned exclusive stack top,
-/// X=entry argument, Y=zero or START_DETACHED. Success completes the client reply with its new TID in C.
+/// X=entry argument, Y=detach flag and optional stack mapping page count. Success completes the client reply with its new TID in C.
 pub const START_CALLER_THREAD: u32 = 97;
 /// Start with no joinable result. The scheduler releases the task slot at exit.
 pub const START_DETACHED: u32 = 1;
+/// Bits 8..15 count pages owned by the worker, ending at the page boundary
+/// at or above C. Zero leaves stack ownership with the application.
+pub const START_STACK_PAGES_SHIFT: u32 = 8;
+pub const START_STACK_PAGES_MASK: u32 = 0xff << START_STACK_PAGES_SHIFT;
 /// POSIX service: complete the authenticated nonleader task's exit with B as its result.
 pub const EXIT_CALLER_THREAD: u32 = 98;
 /// A identifies a nonleader task of the caller's process. B returns its exit value once.
