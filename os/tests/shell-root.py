@@ -11,7 +11,7 @@ emulator, volume, direct, ninep = sys.argv[1:]
 with tarfile.open(volume) as archive:
     for path, mode in (
         ("etc/passwd", 0o644), ("etc/group", 0o644), ("root", 0o700),
-        ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/true", 0o755), ("bin/false", 0o755),
+        ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/sync", 0o755), ("bin/true", 0o755), ("bin/false", 0o755),
         ("bin/pwd", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
         ("bin/iconv", 0o755), ("bin/logname", 0o755), ("etc/console-login", 0o644), ("bin/grep", 0o755),
         ("bin/expr", 0o755), ("bin/paste", 0o755), ("bin/comm", 0o755), ("bin/fold", 0o755),
@@ -118,6 +118,11 @@ comm_closed_stdin = (
     (b"comm /etc/group - 0<&-; echo $?", b"comm: cannot compare inputs or write output\n1\n"),
 )
 
+sync_cases = (
+    (b"printf payload >/tmp/sync-data && sync && cat /tmp/sync-data", b"payload"),
+    (b"sync --; echo $?", b"0\n"),
+    (b"sync unexpected; echo $?", b"sync: usage: sync\n2\n"),
+)
 cat_unbuffered_cases = (
     (b"printf '%8192s' x >/tmp/cat-input", b""),
     (b"cat -u /tmp/cat-input >/tmp/cat-copy && cmp /tmp/cat-input /tmp/cat-copy; echo $?", b"0\n"),
@@ -332,7 +337,7 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(paste_more_cases), command_session(paste_twelve),
                                command_session(comm_cases), command_session(comm_pipe_cases),
                                command_session(comm_closed_stdin), command_session(comm_long_cases),
-                               command_session(cat_unbuffered_cases), command_session(fold_cases), command_session(fold_stream_cases),
+                               command_session(sync_cases), command_session(cat_unbuffered_cases), command_session(fold_cases), command_session(fold_stream_cases),
                                command_session(fold_control_cases), command_session(fold_long_cases),
                                command_session(expand_cases), command_session(unexpand_cases),
                                command_session(join_cases), command_session(join_pipe_cases),
