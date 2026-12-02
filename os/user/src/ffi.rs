@@ -14,6 +14,7 @@ mod float_parse;
 pub use float_parse::{strtod, strtof, strtold, wcstod, wcstof, wcstold};
 mod group;
 mod hash_search;
+mod iconv;
 mod integer;
 mod langinfo;
 mod libgen;
@@ -52,6 +53,7 @@ pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
 pub use glob::{glob, globfree, GlobResult};
 pub use group::{getgrgid, getgrgid_r, getgrnam, getgrnam_r, Group};
 pub use hash_search::{hcreate, hdestroy, hsearch, HashEntry};
+pub use iconv::{iconv, iconv_close, iconv_open};
 pub use integer::{
     abs, atoi, atol, atoll, div, imaxabs, imaxdiv, labs, ldiv, llabs, lldiv,
     strtoimax, strtol, strtoll, strtoumax, strtoul, strtoull, wcstoimax, wcstol, wcstoll,

@@ -555,6 +555,93 @@ fn pathname_components() {
     }
 }
 
+fn iconv_conversions() {
+    use core::{ffi::c_void, mem::MaybeUninit};
+    use dcpu32_user::{E2BIG, EBADF, EILSEQ};
+
+    fn convert(cd: *mut c_void, input: &[u8], output: &mut [u8]) -> (usize, usize, usize) {
+        let start = input.as_ptr().cast::<c_char>().cast_mut();
+        let destination = output.as_mut_ptr().cast::<c_char>();
+        let (mut source, mut target) = (start, destination);
+        let (mut remaining, mut capacity) = (input.len(), output.len());
+        let result = unsafe { iconv(cd, &mut source, &mut remaining, &mut target, &mut capacity) };
+        let consumed = input.len() - remaining;
+        let written = output.len() - capacity;
+        assert_eq!(source, start.wrapping_add(consumed));
+        assert_eq!(target, destination.wrapping_add(written));
+        (result, consumed, written)
+    }
+
+    let errno = __dcpu_errno_location();
+    unsafe {
+        assert_eq!(iconv_open(c"UTF-32".as_ptr(), c"UTF-8".as_ptr()) as usize, usize::MAX);
+        assert_eq!(errno.read(), EINVAL as i32);
+        assert_eq!(iconv_open(c"ASCII//UNKNOWN".as_ptr(), c"UTF-8".as_ptr()) as usize, usize::MAX);
+        assert_eq!(errno.read(), EINVAL as i32);
+
+        let to_utf8 = iconv_open(c"utf8".as_ptr(), c"ISO-8859-1".as_ptr());
+        let to_latin1 = iconv_open(c"LATIN1".as_ptr(), c"UTF-8".as_ptr());
+        assert_ne!(to_utf8 as usize, usize::MAX);
+        assert_ne!(to_latin1 as usize, usize::MAX);
+        let mut output = [0xffu8; 12];
+        let input = b"A\xe9\0";
+        assert_eq!(convert(to_utf8, input, &mut output[..2]), (usize::MAX, 1, 1));
+        assert_eq!(errno.read(), E2BIG as i32);
+        assert_eq!(&output[..2], b"A\xff");
+        assert_eq!(convert(to_utf8, &input[1..], &mut output[1..]), (0, 2, 3));
+        assert_eq!(&output[..4], b"A\xc3\xa9\0");
+
+        assert_eq!(convert(to_latin1, b"x\xe2\x82", &mut output), (usize::MAX, 1, 1));
+        assert_eq!(errno.read(), EINVAL as i32);
+        assert_eq!(convert(to_latin1, b"x\xe0\x80", &mut output), (usize::MAX, 1, 1));
+        assert_eq!(errno.read(), EILSEQ as i32);
+        assert_eq!(convert(to_latin1, "é€".as_bytes(), &mut output), (1, 5, 2));
+        assert_eq!(&output[..2], b"\xe9?");
+        let mut null_input = ptr::null_mut();
+        assert_eq!(iconv(to_latin1, &mut null_input, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()), 0);
+
+        assert_eq!(iconv_close(to_utf8), 0);
+        assert_eq!(iconv_close(to_utf8), -1);
+        assert_eq!(errno.read(), EBADF as i32);
+        assert_eq!(iconv(to_utf8, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()), usize::MAX);
+        assert_eq!(errno.read(), EBADF as i32);
+        assert_eq!(iconv_close(to_latin1), 0);
+
+        let discard = iconv_open(c"ASCII//NON_IDENTICAL_DISCARD".as_ptr(), c"UTF-8".as_ptr());
+        assert_eq!(convert(discard, "é€".as_bytes(), &mut []), (2, 5, 0));
+        assert_eq!(convert(discard, b"\xffx", &mut output), (usize::MAX, 0, 0));
+        assert_eq!(errno.read(), EILSEQ as i32);
+        assert_eq!(iconv_close(discard), 0);
+
+        let ignore = iconv_open(c"ASCII//IGNORE".as_ptr(), c"UTF-8".as_ptr());
+        assert_eq!(convert(ignore, b"\xff\xc3\xa9x", &mut output), (1, 4, 1));
+        assert_eq!(output[0], b'x');
+        assert_eq!(convert(ignore, b"x\xff", &mut output), (usize::MAX, 1, 1));
+        assert_eq!(errno.read(), EILSEQ as i32);
+        assert_eq!(convert(ignore, b"\xe2\x82", &mut output), (usize::MAX, 0, 0));
+        assert_eq!(errno.read(), EINVAL as i32);
+        assert_eq!(iconv_close(ignore), 0);
+
+        let translit = iconv_open(c"US-ASCII//TRANSLIT".as_ptr(), c"UTF-8".as_ptr());
+        assert_eq!(convert(translit, "€".as_bytes(), &mut output[..2]), (usize::MAX, 0, 0));
+        assert_eq!(errno.read(), E2BIG as i32);
+        assert_eq!(convert(translit, "é€".as_bytes(), &mut output), (2, 5, 4));
+        assert_eq!(&output[..4], b"eEUR");
+        assert_eq!(iconv_close(translit), 0);
+
+        let utf8 = iconv_open(c"UTF-8".as_ptr(), c"UTF-8".as_ptr());
+        let source = "😀".as_bytes();
+        let mut uninitialized = [MaybeUninit::<u8>::uninit(); 4];
+        let mut source_cursor = source.as_ptr().cast::<c_char>().cast_mut();
+        let mut target_cursor = uninitialized.as_mut_ptr().cast::<c_char>();
+        let (mut remaining, mut capacity) = (source.len(), uninitialized.len());
+        assert_eq!(iconv(utf8, &mut source_cursor, &mut remaining, &mut target_cursor, &mut capacity), 0);
+        assert_eq!((remaining, capacity), (0, 0));
+        assert_eq!(uninitialized.map(|byte| byte.assume_init()), source);
+        assert_eq!(iconv_close(utf8), 0);
+    }
+}
+
 fn run() -> i32 {
     pathname_components();
     max_integer_operations();
@@ -563,6 +650,7 @@ fn run() -> i32 {
     character_types_and_locale();
     wide_character_types();
     multibyte_conversions();
+    iconv_conversions();
     wide_string_operations();
     wide_integer_conversions();
     bytes_and_tokenization();

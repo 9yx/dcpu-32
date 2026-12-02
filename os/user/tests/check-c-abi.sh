@@ -39,6 +39,7 @@ _Static_assert(alignof(max_align_t) == 8 && sizeof(max_align_t) % 8 == 0 &&
                "stddef alignment and offsets");
 extern noreturn void check_noreturn(void);
 #include <inttypes.h>
+#include <iconv.h>
 #include <stdint.h>
 #include <poll.h>
 #include <semaphore.h>
@@ -80,6 +81,11 @@ _Static_assert(_Generic(&psignal, void (*)(int, const char *): 1, default: 0) &&
 #include <sys/resource.h>
 #include <sys/utsname.h>
 _Static_assert(sizeof(ssize_t) == 4 && sizeof(size_t) == 4, "ILP32");
+_Static_assert(sizeof(iconv_t) == 4 &&
+               _Generic(&iconv_open, iconv_t (*)(const char *, const char *): 1, default: 0) &&
+               _Generic(&iconv, size_t (*)(iconv_t, char **, size_t *, char **,
+                                            size_t *): 1, default: 0) &&
+               _Generic(&iconv_close, int (*)(iconv_t): 1, default: 0), "iconv ABI");
 _Static_assert(_Generic(&uname, int (*)(struct utsname *): 1, default: 0) &&
                sizeof(struct utsname) == 325 && _Alignof(struct utsname) == 1 &&
                __builtin_offsetof(struct utsname, nodename) == 65 &&
