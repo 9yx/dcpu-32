@@ -7,7 +7,7 @@ use dcpu32_os_abi::utsname::{Utsname, SYSTEM_IDENTITY};
 use dcpu32_os_abi::vm;
 use dcpu32_os_abi::signal::{
     CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, RESTART_DEFERRED, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
-    SIGALTSTACK, SIGPENDING, SIGQUEUE, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIGWAIT_INFO,
+    SIGALTSTACK, SIGPENDING, SIGQUEUE, THREAD_KILL, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIGWAIT_INFO,
 };
 use dcpu32_os_abi::{
     task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_GRAPHICS,
@@ -1468,7 +1468,7 @@ impl Kernel {
                 self.wait_for_pending_signal(caller, frame.regs[A], true, timeout);
             }
             (KILL, caller) if !self.is_service(caller) => self.kill(frame.regs[A] as i32, frame.regs[B] as i32),
-            (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGQUEUE | SIGRAISE | SIGRETURN | SIGALTSTACK), caller)
+            (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGQUEUE | THREAD_KILL | SIGRAISE | SIGRETURN | SIGALTSTACK), caller)
                 if !self.is_service(caller) =>
             {
                 self.signal_call(op, frame.regs[A], frame.payload());

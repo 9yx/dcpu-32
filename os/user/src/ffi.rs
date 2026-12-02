@@ -430,6 +430,11 @@ fn status_result(result: Result<(), u32>) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn pthread_kill(thread: u32, number: c_int) -> c_int {
+    crate::signal::pthread_kill(thread, number).err().unwrap_or(0) as c_int
+}
+
+#[no_mangle]
 pub extern "C" fn kill(pid: c_int, number: c_int) -> c_int {
     status_result(crate::signal::kill(pid, number))
 }

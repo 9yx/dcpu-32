@@ -255,10 +255,13 @@ fn run() -> i32 {
         assert_eq!(ffi::pthread_sigmask(-1, null(), &mut previous), 0);
         assert_eq!(previous, 0);
         assert_eq!(ffi::pthread_sigmask(SIG_SETMASK as i32, &old, null_mut()), 0);
+        let thread = ffi::pthread_self();
+        assert_eq!(ffi::pthread_kill(thread, 0), 0);
+        assert_eq!(ffi::pthread_kill(thread, -1), EINVAL as i32);
+        assert_eq!(ffi::pthread_kill(thread, SIGUSR1), 0);
         assert_eq!(errno.read(), 37);
         errno.write(saved);
     }
-    raise(SIGUSR1).unwrap();
     assert_eq!(sigpending(), Ok(first));
     assert_eq!(sigsuspend(0), Err(EINTR));
     assert_eq!(HANDLER_MASK.load(Relaxed), first);

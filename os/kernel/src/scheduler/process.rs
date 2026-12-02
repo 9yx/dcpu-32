@@ -514,7 +514,7 @@ impl Kernel {
     fn signal_group(&mut self, membership: Membership, signal: i32) {
         for slot in 0..self.tasks.len() {
             let task = &self.tasks[slot];
-            if !self.is_service(slot) && task.alive()
+            if !self.is_service(slot) && listed(task) && task.alive()
                 && task.membership.same_session(membership) && task.membership.group == membership.group
             {
                 self.queue_signal(slot, signal).expect("valid console signal");
@@ -588,14 +588,23 @@ impl Kernel {
     }
 
     pub(super) fn set_stopped(&mut self, slot: usize, signal: Option<i32>) {
-        let task = &mut self.tasks[slot];
-        if task.stopped == signal.is_some() {
-            return;
+        let process = self.tasks[slot].process_id;
+        let Some(slot) = self.process_slot(process) else { return; };
+        let stopped = signal.is_some();
+        if self.tasks[slot].stopped == stopped { return; }
+        if stopped && self.tasks[..self.slot_end].iter().any(|task|
+            task.process_id == process && task.alive() && task.signals.kill_pending()
+        ) { return; }
+        let mut recheck = false;
+        for task in &mut self.tasks[..self.slot_end] {
+            if task.process_id == process && task.alive() {
+                task.stopped = stopped;
+                recheck |= !stopped && matches!(task.state, State::DeferredReply { .. });
+            }
         }
-        task.stopped = signal.is_some();
         let change = signal.map_or(ChildStatus::Continued, ChildStatus::Stopped);
-        task.job_change = Some(change);
-        if signal.is_none() && matches!(task.state, State::DeferredReply { .. }) {
+        self.tasks[slot].job_change = Some(change);
+        if recheck {
             self.recheck_terminal();
         }
         let Some(parent) = self.process_slot(self.tasks[slot].parent)

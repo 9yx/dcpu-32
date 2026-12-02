@@ -264,6 +264,14 @@ pub fn kill(pid: i32, signal: i32) -> Result<(), u32> {
     trap(KILL, pid as u32, [signal as u32, 0, 0, 0]).map(|_| ())
 }
 
+/// Signal one live thread in this process. Signal zero only checks the ID.
+pub fn pthread_kill(thread: u32, signal: i32) -> Result<(), u32> {
+    match trap(dcpu32_os_abi::signal::THREAD_KILL, thread, [signal as u32, 0, 0, 0]) {
+        Err(0) => Err(crate::ENOSYS),
+        result => result.map(|_| ()),
+    }
+}
+
 /// Signal a process group. Values below 2 are outside the POSIX domain.
 pub fn killpg(group: i32, signal: i32) -> Result<(), u32> {
     if group <= 1 {

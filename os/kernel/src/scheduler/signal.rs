@@ -319,6 +319,8 @@ impl Signals {
         self.discard_unblocked_defaults();
     }
 
+    pub(super) fn kill_pending(&self) -> bool { self.pending() & KILL_BIT != 0 }
+
     fn accepts(&self, number: i32, bit: u32) -> bool {
         let handler = self.actions[number as usize - 1].handler;
         handler != SIG_IGN
@@ -598,6 +600,27 @@ mod tests {
     }
 
     #[test]
+    fn thread_signal_checks_generation_and_process_and_targets_one_queue() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x2000, 0, 0], [0x3000, 0, 0], [0x2000, 0, 0], [0x4000, 0, 0]], 0);
+        kernel.tasks[2].process_id = 1;
+        assert_eq!(kernel.signal_thread(4, 0), Err(ESRCH));
+        assert_eq!(kernel.signal_thread(3 + dcpu32_os_abi::MAX_TASKS as u32, 0), Err(ESRCH));
+        assert_eq!(kernel.signal_thread(3, -1), Err(EINVAL));
+        assert_eq!(kernel.signal_thread(3, 0), Ok(()));
+        assert_eq!(kernel.tasks[2].signals.pending(), 0);
+        kernel.signal_thread(3, SIGUSR1).unwrap();
+        assert_eq!(kernel.tasks[0].signals.pending(), 0);
+        assert_eq!(kernel.tasks[2].signals.pending(), signal_bit(SIGUSR1).unwrap());
+        kernel.signal_thread(3, SIGSTOP).unwrap();
+        assert!(kernel.tasks[0].stopped && kernel.tasks[2].stopped);
+        assert!(kernel.tasks[0].job_change.is_some() && kernel.tasks[2].job_change.is_none());
+        kernel.queue_signal(2, SIGCONT).unwrap();
+        assert!(!kernel.tasks[0].stopped && !kernel.tasks[2].stopped);
+        assert_eq!(kernel.tasks[0].job_change, Some(super::super::ChildStatus::Continued));
+    }
+
+    #[test]
     fn alternate_stack_keeps_its_bounds_in_nested_and_forked_handlers() {
         let mut signals = Signals::EMPTY;
         let base = 0x8000;
@@ -729,6 +752,19 @@ impl Kernel {
         self.queue_signal_from(slot, number, SignalOrigin::KERNEL)
     }
 
+    fn signal_thread(&mut self, id: u32, number: i32) -> Result<(), u32> {
+        if number != 0 && signal_bit(number).is_none() {
+            return Err(EINVAL);
+        }
+        let source = &self.tasks[self.current];
+        let slot = super::task_slot(id).filter(|&slot| {
+            let target = &self.tasks[slot];
+            target.pid == id && target.process_id == source.process_id && target.alive()
+        }).ok_or(ESRCH)?;
+        if number == 0 { return Ok(()); }
+        self.queue_signal_from(slot, number, SignalOrigin::sender(source))
+    }
+
     fn send_queued_signal(&mut self, pid: u32, number: i32, value: u32) -> Result<(), u32> {
         let bit = if number == 0 { 0 } else { signal_bit(number).ok_or(EINVAL)? };
         let slot = self.process_slot(pid).ok_or(ESRCH)?;
@@ -781,20 +817,21 @@ impl Kernel {
 
     pub(super) fn queue_signal_from(&mut self, slot: usize, number: i32, origin: SignalOrigin) -> Result<(), u32> {
         let bit = signal_bit(number).ok_or(EINVAL)?;
+        if matches!(number, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU | SIGCONT) {
+            let discard = if number == SIGCONT { JOB_STOP_BITS } else { CONT_BIT };
+            let process = self.tasks[slot].process_id;
+            for member in &mut self.tasks[..self.slot_end] {
+                if member.process_id == process && member.alive() {
+                    member.signals.discard_pending(discard);
+                }
+            }
+        }
         match number {
             SIGSTOP => {
-                let signals = &mut self.tasks[slot].signals;
-                signals.discard_pending(CONT_BIT);
-                if signals.pending() & KILL_BIT == 0 {
-                    self.set_stopped(slot, Some(SIGSTOP));
-                }
+                self.set_stopped(slot, Some(SIGSTOP));
                 return Ok(());
             }
-            SIGTSTP | SIGTTIN | SIGTTOU => self.tasks[slot].signals.discard_pending(CONT_BIT),
-            SIGCONT => {
-                self.tasks[slot].signals.discard_pending(JOB_STOP_BITS);
-                self.set_stopped(slot, None);
-            }
+            SIGCONT => self.set_stopped(slot, None),
             // A stopped process can be killed without a continue report.
             SIGKILL => self.tasks[slot].stopped = false,
             _ => (),
@@ -866,6 +903,7 @@ impl Kernel {
             SIGALTSTACK => task.signals.alternate_stack(task.frame.regs[SP], number, words),
             SIGMASK => task.signals.set_mask(number, words[0], words[1]).map(|old| [old, 0, 0, 0]),
             SIGPENDING => Ok([task.signals.pending() & task.signals.mask, 0, 0, 0]),
+            THREAD_KILL => self.signal_thread(number, words[0] as i32).map(|()| [0; 4]),
             SIGQUEUE => self.send_queued_signal(number, words[0] as i32, words[1]).map(|()| [0; 4]),
             SIGRAISE => {
                 let origin = SignalOrigin::sender(task);
@@ -880,7 +918,7 @@ impl Kernel {
             },
             _ => unreachable!(),
         };
-        if matches!(op, SIGRAISE | SIGQUEUE) && self.deferred_interrupts != 0 {
+        if matches!(op, SIGRAISE | SIGQUEUE | THREAD_KILL) && self.deferred_interrupts != 0 {
             self.wake_posix_receiver();
         }
         let task = &mut self.tasks[current];

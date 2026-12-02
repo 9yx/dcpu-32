@@ -129,6 +129,7 @@ struct sigaction {
     int sa_flags;
 };
 
+int pthread_kill(pthread_t thread, int signal);
 int kill(pid_t pid, int signal);
 int killpg(pid_t pgrp, int signal);
 int sigqueue(pid_t pid, int signal, union sigval value);

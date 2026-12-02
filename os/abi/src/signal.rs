@@ -2,6 +2,8 @@
 pub const SIGACTION: u32 = 19;
 pub const SIGMASK: u32 = 20;
 pub const SIGPENDING: u32 = 21;
+/// A is a task ID in the caller's process, B is the signal (zero probes liveness).
+pub const THREAD_KILL: u32 = 96;
 pub const SIGRAISE: u32 = 22;
 pub const SIGRETURN: u32 = 23;
 pub const REPLY_SIGNAL: u32 = 24;
