@@ -7,12 +7,16 @@
 
 #define MB_CUR_MAX ((size_t)1)
 
+#define RAND_MAX 2147483647
+
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+int rand(void);
+void srand(unsigned seed);
 int mblen(const char *s, size_t n);
 int mbtowc(wchar_t *out, const char *s, size_t n);
 int wctomb(char *out, wchar_t wc);

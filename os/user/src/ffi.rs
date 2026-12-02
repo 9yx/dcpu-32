@@ -32,6 +32,7 @@ mod options;
 mod pattern;
 mod passwd;
 mod queue;
+mod random;
 mod regex;
 pub use regex::*;
 mod semaphore;
