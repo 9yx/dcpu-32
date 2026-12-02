@@ -299,12 +299,56 @@ fn check_last_thread_exit() {
     close(reader).unwrap();
 }
 
+fn check_worker_directory(stack: *mut u8) {
+    use dcpu32_user::{dirent::DirEntry, read_dir};
+
+    unsafe extern "C" fn enumerate(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        use dcpu32_os_abi::{CALL_WRITE_BUFFER, SERVER_PID};
+
+        let fd = unsafe { *argument.cast::<i32>() };
+        let mut entry = DirEntry::EMPTY;
+        let size = core::mem::size_of_val(&entry);
+        let count = unsafe { ffi::posix_getdents(fd, ptr::addr_of_mut!(entry).cast(), size, 0) };
+        assert_eq!(count, size as isize);
+        assert_eq!(entry.name(), b".");
+        // The original ABI returns one 272-byte record from the same directory position.
+        const LEGACY_GETDENTS: u32 = 27;
+        let mut record = [0u8; 272];
+        let reply = unsafe { dcpu32_guest::syscall(CALL_WRITE_BUFFER, SERVER_PID, [
+            LEGACY_GETDENTS, fd as u32, record.as_mut_ptr() as u32, record.len() as u32,
+        ]) };
+        assert_eq!(reply.words[..2], [0, record.len() as u32]);
+        assert_eq!(&record[16..19], b"..\0");
+        ptr::null_mut()
+    }
+
+    let path = b"/tmp/worker-enumerate";
+    dcpu32_user::mkdir(path, 0o700).unwrap();
+    let dir = dcpu32_user::open(path, dcpu32_user::O_DIRECTORY).unwrap();
+    let child = dcpu32_user::openat(dir, b"child", O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    close(child).unwrap();
+    let mut alias = dcpu32_user::dup(dir).unwrap();
+    let thread = unsafe {
+        dcpu32_user::pthread::create_on_stack(stack, 16384, enumerate, ptr::addr_of_mut!(alias).cast(), false)
+    }.unwrap();
+    assert_eq!(unsafe { ffi::pthread_join(thread, ptr::null_mut()) }, 0);
+    let mut entry = DirEntry::EMPTY;
+    assert_eq!(read_dir(dir, core::slice::from_mut(&mut entry), 0), Ok(1));
+    assert_eq!(entry.name(), b"child");
+    assert_eq!(read_dir(dir, core::slice::from_mut(&mut entry), 0), Ok(0));
+    dcpu32_user::unlinkat(dir, b"child", 0).unwrap();
+    close(alias).unwrap();
+    close(dir).unwrap();
+    dcpu32_user::rmdir(path).unwrap();
+}
+
 fn check_worker() {
     #[repr(align(16))]
     struct Stack([u8; 16384]);
     static mut STACK: Stack = Stack([0; 16384]);
     let stack = unsafe { core::ptr::addr_of_mut!(STACK.0).cast::<u8>() };
     check_last_thread_exit();
+    check_worker_directory(stack);
     let path = b"/tmp/worker-io";
     let mut fd = dcpu32_user::open(path, O_CREAT | O_EXCL | O_RDWR).unwrap();
     let original_inode = dcpu32_user::fstat(fd).unwrap().st_ino;
