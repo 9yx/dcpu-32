@@ -106,6 +106,7 @@ int getsockname(int socket, struct sockaddr *address, socklen_t *length);
 int getpeername(int socket, struct sockaddr *address, socklen_t *length);
 int getsockopt(int socket, int level, int option, void *value, socklen_t *length);
 int setsockopt(int socket, int level, int option, const void *value, socklen_t length);
+int sockatmark(int socket);
 int socketpair(int domain, int type, int protocol, int fds[2]);
 ssize_t send(int socket, const void *buffer, size_t length, int flags);
 ssize_t recv(int socket, void *buffer, size_t length, int flags);

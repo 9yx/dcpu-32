@@ -72,7 +72,22 @@ static void check_socket_addresses(void) {
         _Exit(90);
 }
 
+static void check_socket_mark(void) {
+    const int types[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
+    for (unsigned i = 0; i < sizeof types / sizeof types[0]; ++i) {
+        int fds[2];
+        char byte = 0;
+        if (socketpair(AF_UNIX, types[i], 0, fds) || sockatmark(fds[1]) != 0 ||
+            send(fds[0], "x", 1, 0) != 1 || sockatmark(fds[1]) != 0 ||
+            recv(fds[1], &byte, 1, 0) != 1 || byte != 'x' || close(fds[0]) || close(fds[1]))
+            _Exit(89);
+        if (sockatmark(fds[1]) != -1 || errno != EBADF) _Exit(88);
+    }
+    if (sockatmark(STDOUT_FILENO) != -1 || errno != ENOTTY) _Exit(87);
+}
+
 void _start(void) {
+    check_socket_mark();
     check_socket_addresses();
     check_ipv6_classes();
     uint16_t (*volatile encode16)(uint16_t) = htons;

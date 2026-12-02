@@ -287,6 +287,8 @@ Rust-вызов `waitpid(pid, options)` возвращает пару из PID �
 
 ### Локальные потоковые сокеты
 
+`sockatmark(fd)` возвращает 0 для локальных сокетов, поскольку в их очередях отсутствуют метки внеполосных данных. Проверка сохраняет очередь приёма. Для открытого дескриптора другого типа возвращается ошибка `ENOTTY`, для недействительного — `EBADF`.
+
 `socketpair(AF_UNIX, SOCK_STREAM, 0)` создаёт два соединённых дескриптора. Оба направления передают байты через `read` и `write`, в том числе буферными вызовами IPC. `SOCK_NONBLOCK`, `SOCK_CLOEXEC` и `SOCK_CLOFORK` устанавливаются при создании. `dup` и `fork` разделяют состояние конца сокета. `shutdown(SHUT_WR)` прекращает запись, а другой конец дочитывает очередь и получает EOF. `SHUT_RD` прекращает чтение и освобождает очередь приёма. Готовность отражается в `poll` и `select`, а `fstat` сообщает тип сокета. Rust API находится в `dcpu32_user::socket`, C API — в `<sys/socket.h>`. [Гостевой пример](src/bin/socketpair-probe.rs) · [POSIX socketpair](https://pubs.opengroup.org/onlinepubs/9799919799/functions/socketpair.html)
 
 `send` и `recv` используют тот же буферный обмен. `MSG_NOSIGNAL` возвращает `EPIPE` без сигнала. `MSG_PEEK` копирует доступные байты, сохраняя их в очереди. `MSG_WAITALL` продолжает чтение через границы буферов IPC до заданной длины и возвращает прочитанную часть при EOF, прерывании или неблокирующем ожидании. При сочетании `MSG_PEEK | MSG_WAITALL` возвращаются доступные байты. Неподдерживаемые флаги дают `EOPNOTSUPP`. [POSIX send](https://pubs.opengroup.org/onlinepubs/9799919799/functions/send.html) · [POSIX recv](https://pubs.opengroup.org/onlinepubs/9799919799/functions/recv.html)

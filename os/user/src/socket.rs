@@ -205,6 +205,17 @@ pub fn disconnect_datagram(fd: i32) -> Result<(), u32> {
     call([SOCKET_DISCONNECT, fd as u32, 0, 0]).map(|_| ())
 }
 
+/// Local sockets have no out-of-band marks. SO_TYPE validates the descriptor
+/// without consuming input or clearing a pending socket error.
+#[cfg(target_arch = "dcpu32")]
+pub fn sockatmark(fd: i32) -> Result<bool, u32> {
+    match getsockopt(fd, SOL_SOCKET, SO_TYPE) {
+        Ok(_) => Ok(false),
+        Err(crate::ENOTSOCK) => Err(crate::ENOTTY),
+        Err(error) => Err(error),
+    }
+}
+
 /// Read an integer socket option. `SO_ERROR` also clears the pending error.
 #[cfg(target_arch = "dcpu32")]
 pub fn getsockopt(fd: i32, level: i32, option: i32) -> Result<i32, u32> {

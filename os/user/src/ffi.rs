@@ -780,6 +780,11 @@ pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *m
     unsafe { get_socket_address(fd, address, length, crate::socket::getpeername) }
 }
 
+#[no_mangle]
+pub extern "C" fn sockatmark(fd: c_int) -> c_int {
+    crate::socket::sockatmark(fd).map_or_else(|error| failure(error as c_int) as c_int, c_int::from)
+}
+
 /// # Safety
 /// The value buffer is writable up to its supplied capacity. Length is readable and writable.
 #[no_mangle]
