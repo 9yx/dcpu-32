@@ -20,6 +20,7 @@ const DESTROYED: u32 = WAITERS;
 const NORMAL_OWNER: u32 = 1;
 
 mod condition;
+pub mod keys;
 pub use condition::{CondAttr, Condvar};
 
 fn task_id() -> Result<u32, u32> {
@@ -124,6 +125,7 @@ pub fn exit_worker(value: u32) -> Result<core::convert::Infallible, u32> {
 }
 
 fn finish_exit(value: u32) -> Result<core::convert::Infallible, u32> {
+    keys::destroy_values();
     match crate::transport::call_words([crate::protocol::THREAD_EXIT, value, 0, 0]) {
         Err(errno) => Err(errno),
         Ok([0, dcpu32_os_abi::process::EXIT_LAST_THREAD, 0, 0]) => crate::ffi::exit(0),

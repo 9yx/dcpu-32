@@ -8,6 +8,8 @@ use dcpu32_os_abi::{signal::{SIGNALS, SIGQUEUE_MAX, SIGRTMAX, SIGRTMIN}, vm::PAG
 
 use crate::{descriptors::OPEN_MAX, pathname::SYMLOOP_MAX, EINVAL, NGROUPS_MAX};
 
+pub const PTHREAD_KEYS_MAX: usize = 128;
+pub const PTHREAD_DESTRUCTOR_ITERATIONS: usize = 4;
 pub(crate) const ATEXIT_MAX: usize = 32;
 pub(crate) const STREAM_MAX: usize = OPEN_MAX;
 pub(crate) const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin";
@@ -57,6 +59,8 @@ pub const SC_SHARED_MEMORY_OBJECTS: i32 = 64;
 pub const SC_SIGQUEUE_MAX: i32 = 66;
 pub const SC_STREAM_MAX: i32 = 71;
 pub const SC_SYMLOOP_MAX: i32 = 72;
+pub const SC_THREAD_DESTRUCTOR_ITERATIONS: i32 = 77;
+pub const SC_THREAD_KEYS_MAX: i32 = 78;
 pub const SC_THREADS: i32 = 89;
 pub const SC_TIMER_MAX: i32 = 91;
 pub const SC_TTY_NAME_MAX: i32 = 93;
@@ -75,6 +79,8 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_CLK_TCK => CLK_TCK,
         SC_DELAYTIMER_MAX => i32::MAX as usize,
         SC_EXPR_NEST_MAX => EXPR_NEST_MAX,
+        SC_THREAD_DESTRUCTOR_ITERATIONS => PTHREAD_DESTRUCTOR_ITERATIONS,
+        SC_THREAD_KEYS_MAX => PTHREAD_KEYS_MAX,
         SC_TIMER_MAX => TIMER_MAX,
         SC_HOST_NAME_MAX => HOST_NAME_MAX,
         SC_IOV_MAX => IO_VECTOR_MAX,

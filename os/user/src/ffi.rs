@@ -408,6 +408,30 @@ pub unsafe extern "C" fn pthread_create(
     }
 }
 
+/// The output pointer must be writable and the destructor callable until key deletion.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_key_create(out: *mut u32, destructor: Option<crate::pthread::keys::Destructor>) -> c_int {
+    match unsafe { crate::pthread::keys::create(destructor) } {
+        Ok(key) => { unsafe { out.write(key) }; 0 }
+        Err(errno) => errno as c_int,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn pthread_key_delete(key: u32) -> c_int {
+    crate::pthread::keys::delete(key).err().unwrap_or(0) as c_int
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_setspecific(key: u32, value: *const c_void) -> c_int {
+    unsafe { crate::pthread::keys::set(key, value) }.err().unwrap_or(0) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn pthread_getspecific(key: u32) -> *mut c_void {
+    crate::pthread::keys::get(key)
+}
+
 #[no_mangle]
 pub extern "C" fn pthread_exit(value: *mut c_void) -> ! {
     match crate::pthread::exit_worker(value as u32).expect("POSIX service rejected thread exit") {}
