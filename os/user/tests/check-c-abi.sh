@@ -938,7 +938,7 @@ C
 RUSTC="$rustc" cargo build --manifest-path "$root/os/Cargo.toml" --release --locked \
     --target-dir "$out" --target "$target" -p dcpu32-user --example dcpu32c --example dcpu32crt
 bins="$out/$target/release"
-for source in "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c"; do
+for source in "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
