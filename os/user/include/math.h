@@ -11,6 +11,44 @@ typedef double double_t;
 #define INFINITY  __builtin_inff()
 #define NAN       __builtin_nanf("")
 
+/* DCPU-32 represents both double and long double as binary64. */
+#define M_E 0x1.5bf0a8b145769p+1
+#define M_El ((long double)M_E)
+#define M_EGAMMA 0x1.2788cfc6fb619p-1
+#define M_EGAMMAl ((long double)M_EGAMMA)
+#define M_LOG2E 0x1.71547652b82fep+0
+#define M_LOG2El ((long double)M_LOG2E)
+#define M_LOG10E 0x1.bcb7b1526e50ep-2
+#define M_LOG10El ((long double)M_LOG10E)
+#define M_LN2 0x1.62e42fefa39efp-1
+#define M_LN2l ((long double)M_LN2)
+#define M_LN10 0x1.26bb1bbb55516p+1
+#define M_LN10l ((long double)M_LN10)
+#define M_PHI 0x1.9e3779b97f4a8p+0
+#define M_PHIl ((long double)M_PHI)
+#define M_PI 0x1.921fb54442d18p+1
+#define M_PIl ((long double)M_PI)
+#define M_PI_2 0x1.921fb54442d18p+0
+#define M_PI_2l ((long double)M_PI_2)
+#define M_PI_4 0x1.921fb54442d18p-1
+#define M_PI_4l ((long double)M_PI_4)
+#define M_1_PI 0x1.45f306dc9c883p-2
+#define M_1_PIl ((long double)M_1_PI)
+#define M_1_SQRTPI 0x1.20dd750429b6dp-1
+#define M_1_SQRTPIl ((long double)M_1_SQRTPI)
+#define M_2_PI 0x1.45f306dc9c883p-1
+#define M_2_PIl ((long double)M_2_PI)
+#define M_2_SQRTPI 0x1.20dd750429b6dp+0
+#define M_2_SQRTPIl ((long double)M_2_SQRTPI)
+#define M_SQRT2 0x1.6a09e667f3bcdp+0
+#define M_SQRT2l ((long double)M_SQRT2)
+#define M_SQRT3 0x1.bb67ae8584caap+0
+#define M_SQRT3l ((long double)M_SQRT3)
+#define M_SQRT1_2 0x1.6a09e667f3bcdp-1
+#define M_SQRT1_2l ((long double)M_SQRT1_2)
+#define M_SQRT1_3 0x1.279a74590331cp-1
+#define M_SQRT1_3l ((long double)M_SQRT1_3)
+
 #define FP_NAN 0
 #define FP_INFINITE 1
 #define FP_ZERO 2
