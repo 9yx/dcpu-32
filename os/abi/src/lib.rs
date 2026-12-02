@@ -138,6 +138,11 @@ pub const PROCESS_USAGE: u32 = 59;
 pub const PROCESS_CPU_CLOCK: u32 = 85;
 /// Public clock ID for the calling process's CPU time.
 pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+/// B selects the caller's thread group for PROCESS_CPU_CLOCK. A is a full
+/// thread ID, or zero to select the calling thread.
+pub const CPU_CLOCK_THREAD: u32 = 1;
+/// Dedicated thread clocks encode the full thread ID above this base.
+pub const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
 /// B/C return or supply the soft and hard CPU limits in seconds.
 pub const CPU_LIMIT_GET: u32 = 60;
 pub const CPU_LIMIT_SET: u32 = 61;

@@ -1,6 +1,6 @@
 //! CPU accounting uses board samples supplied at trap and dispatch boundaries.
 use super::{process::visible_to, Kernel, State};
-use dcpu32_os_abi::{signal::{SIGKILL, SIGXCPU}, CLK_TCK, CPU_LIMIT_SET, RLIM_INFINITY, RUSAGE_CHILDREN, RUSAGE_SELF};
+use dcpu32_os_abi::{signal::{SIGKILL, SIGXCPU}, CLK_TCK, CPU_CLOCK_THREAD, CPU_LIMIT_SET, RLIM_INFINITY, RUSAGE_CHILDREN, RUSAGE_SELF};
 
 const EPERM: u32 = 1;
 const ESRCH: u32 = 3;
@@ -42,7 +42,7 @@ struct CpuLimit {
 #[derive(Clone, Copy)]
 pub(super) enum SystemCharge {
     UserSlice(usize),
-    Process(usize),
+    Process { leader: usize, thread: usize },
     ReapedChildOf(usize),
 }
 
@@ -57,12 +57,15 @@ impl Kernel {
         let running = self.current;
         // POSIX and its backend can both serve the same client.
         let client = self.reply_owner[running].map(|owner| self.reply_owner[owner].unwrap_or(owner));
-        let bill = self.tasks[client.unwrap_or(running)].leader_slot();
+        let thread = client.unwrap_or(running);
+        let bill = self.tasks[thread].leader_slot();
+        let elapsed = u64::from(now.wrapping_sub(self.dispatched_at));
+        self.tasks[thread].thread_cpu_us = self.tasks[thread].thread_cpu_us.saturating_add(elapsed);
         let times = &mut self.tasks[bill].cpu_times;
         let charged = if client.is_some() { &mut times.system } else { &mut times.user };
-        *charged = charged.saturating_add(u64::from(now.wrapping_sub(self.dispatched_at)));
+        *charged = charged.saturating_add(elapsed);
         self.system_charge = if syscall {
-            Some(SystemCharge::Process(bill))
+            Some(SystemCharge::Process { leader: bill, thread })
         } else if times.limit.soft != RLIM_INFINITY || self.timers.has_cpu_deadlines(bill) {
             Some(SystemCharge::UserSlice(bill))
         } else {
@@ -74,16 +77,23 @@ impl Kernel {
         let Some(charge) = self.system_charge.take() else {
             return;
         };
+        let elapsed = u64::from(now.wrapping_sub(entered));
+        if let SystemCharge::Process { thread, .. } = charge {
+            let task = &mut self.tasks[thread];
+            if task.thread_alive() {
+                task.thread_cpu_us = task.thread_cpu_us.saturating_add(elapsed);
+            }
+        }
         let (slot, system, charge_child) = match charge {
             SystemCharge::UserSlice(slot) => (slot, false, false),
-            SystemCharge::Process(slot) => (slot, true, false),
+            SystemCharge::Process { leader, .. } => (leader, true, false),
             SystemCharge::ReapedChildOf(slot) => (slot, true, true),
         };
         let task = &mut self.tasks[slot];
         if system && task.state != State::Dead {
             let time = &mut task.cpu_times;
             let charged = if charge_child { &mut time.children_system } else { &mut time.system };
-            *charged = charged.saturating_add(u64::from(now.wrapping_sub(entered)));
+            *charged = charged.saturating_add(elapsed);
         }
         if !charge_child && task.alive() {
             if task.cpu_times.limit.soft != RLIM_INFINITY {
@@ -147,7 +157,7 @@ impl Kernel {
             .saturating_add(child_times.user).saturating_add(child_times.children_user);
         parent_times.children_system = parent_times.children_system
             .saturating_add(child_times.system).saturating_add(child_times.children_system);
-        if matches!(self.system_charge, Some(SystemCharge::Process(slot) | SystemCharge::ReapedChildOf(slot)) if slot == child) {
+        if matches!(self.system_charge, Some(SystemCharge::Process { leader: slot, .. } | SystemCharge::ReapedChildOf(slot)) if slot == child) {
             self.system_charge = Some(SystemCharge::ReapedChildOf(parent));
         }
     }
@@ -183,15 +193,23 @@ impl Kernel {
         Ok(target)
     }
 
-    pub(super) fn cpu_clock_reply(&mut self, caller: usize, pid: u32) {
-        let target = match self.cpu_clock_target(caller, pid) {
+    pub(super) fn cpu_clock_reply(&mut self, caller: usize, id: u32, kind: u32) {
+        let target = match kind {
+            0 => self.cpu_clock_target(caller, id),
+            CPU_CLOCK_THREAD if id == 0 => Ok(caller),
+            CPU_CLOCK_THREAD => self.join_target(caller, id).and_then(|slot| {
+                self.tasks[slot].thread_alive().then_some(slot).ok_or(ESRCH)
+            }),
+            _ => Err(EINVAL),
+        };
+        let target = match target {
             Ok(target) => target,
             Err(error) => return self.tasks[caller].error(error),
         };
         let task = &self.tasks[target];
-        let pid = task.pid;
-        let micros = task.cpu_times.total_us();
-        self.tasks[caller].frame.complete(0, 0, [micros as u32, (micros >> 32) as u32, pid, 0]);
+        let id = task.pid;
+        let micros = if kind == CPU_CLOCK_THREAD { task.thread_cpu_us } else { task.cpu_times.total_us() };
+        self.tasks[caller].frame.complete(0, 0, [micros as u32, (micros >> 32) as u32, id, 0]);
     }
 }
 

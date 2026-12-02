@@ -173,6 +173,7 @@ struct Task {
     user_ids: UserIds,
     group_ids: [u32; 2],
     cpu_times: CpuTimes,
+    thread_cpu_us: u64,
     address_limit: [u32; 2],
     nice: i8,
     command: CommandName,
@@ -200,6 +201,7 @@ impl Task {
         user_ids: UserIds::ROOT,
         group_ids: [0; 2],
         cpu_times: CpuTimes::ZERO,
+        thread_cpu_us: 0,
         address_limit: [dcpu32_os_abi::RLIM_INFINITY; 2],
         nice: 0,
         command: [0; NAME_BYTES],
@@ -769,7 +771,7 @@ impl Kernel {
         // Init and boot services retain their reserved slots.
         let (slot, old) = self.tasks.iter().enumerate().skip(2).find(|(slot, task)| {
             !self.is_service(*slot) && task.state == State::Dead
-                && task.pid <= i32::MAX as u32 - MAX_TASKS as u32
+                && task.pid <= i32::MAX as u32 - dcpu32_os_abi::CLOCK_THREAD_CPUTIME_ID as u32 - MAX_TASKS as u32
         })?;
         let id = if old.pid == 0 { slot as u32 + 1 } else { old.pid + MAX_TASKS as u32 };
         Some((slot, id))
@@ -858,6 +860,7 @@ impl Kernel {
             user_ids: self.tasks[parent].user_ids,
             group_ids: self.tasks[parent].group_ids,
             cpu_times: self.tasks[self.tasks[parent].leader_slot()].cpu_times.forked(),
+            thread_cpu_us: 0,
             address_limit: self.address_limit(parent),
             nice: self.tasks[parent].nice,
             command: self.tasks[parent].command,
@@ -1542,7 +1545,7 @@ impl Kernel {
             (dcpu32_os_abi::PROCESS_TIMES, caller) => self.times_reply(caller),
             (dcpu32_os_abi::PROCESS_USAGE, caller) => self.usage_reply(caller, frame.regs[A] as i32),
             (dcpu32_os_abi::PROCESS_CPU_CLOCK, caller) if !self.is_service(caller) => {
-                self.cpu_clock_reply(caller, frame.regs[A]);
+                self.cpu_clock_reply(caller, frame.regs[A], frame.regs[B]);
             }
             (op @ (dcpu32_os_abi::CPU_LIMIT_GET | dcpu32_os_abi::CPU_LIMIT_SET), caller)
                 if !self.is_service(caller) =>

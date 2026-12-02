@@ -83,6 +83,7 @@ void __dcpu_cleanup_pop(int);
 void pthread_exit(void *value) __attribute__((__noreturn__));
 int pthread_join(pthread_t thread, void **result);
 int pthread_detach(pthread_t thread);
+int pthread_getcpuclockid(pthread_t thread, clockid_t *clock_id);
 int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void));
 int pthread_mutexattr_init(pthread_mutexattr_t *attr);
 int pthread_mutexattr_destroy(pthread_mutexattr_t *attr);

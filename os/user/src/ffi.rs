@@ -487,6 +487,22 @@ pub extern "C" fn pthread_exit(value: *mut c_void) -> ! {
 }
 
 /// # Safety
+/// result must point to writable clock ID storage.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_getcpuclockid(thread: u32, result: *mut c_int) -> c_int {
+    if result.is_null() {
+        return EINVAL as c_int;
+    }
+    match crate::time::pthread_getcpuclockid(thread) {
+        Ok(clock) => {
+            unsafe { result.write(clock) };
+            0
+        }
+        Err(error) => error as c_int,
+    }
+}
+
+/// # Safety
 /// A non-null result must point to a writable pointer on successful return.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_join(thread: u32, result: *mut *mut c_void) -> c_int {

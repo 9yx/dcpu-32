@@ -327,8 +327,16 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.payload()[..2], [SIGRTMIN as u32, SI_TIMER as u32]);
         kernel.timer_call(worker, TIMER_GETOVERRUN, id, [0; 4]);
         assert_eq!(kernel.tasks[worker].frame.regs[B], 4);
-        kernel.cpu_clock_reply(worker, 0);
+        kernel.cpu_clock_reply(worker, 0, 0);
         assert_eq!(kernel.tasks[worker].frame.payload(), [5000, 0, 1, 0]);
+        let thread_id = kernel.tasks[worker].pid;
+        let thread_clock = dcpu32_os_abi::CPU_CLOCK_THREAD;
+        kernel.cpu_clock_reply(CLIENT, thread_id, thread_clock);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [5000, 0, thread_id, 0]);
+        kernel.cpu_clock_reply(CLIENT, 0, thread_clock);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0, 0, kernel.tasks[CLIENT].pid, 0]);
+        kernel.cpu_clock_reply(CLIENT, thread_id + dcpu32_os_abi::MAX_TASKS as u32, thread_clock);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], ESRCH);
         kernel.usage_reply(CLIENT, dcpu32_os_abi::RUSAGE_SELF);
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [500, 0, 4500, 0]);
         kernel.cpu_limit_call(worker, dcpu32_os_abi::CPU_LIMIT_SET, 2, 4);
