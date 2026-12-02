@@ -124,6 +124,23 @@ fn apply_short_options(word: &[u8], noclobber: &mut bool, noglob: &mut bool) -> 
     true
 }
 
+fn prepare_stdin() -> Result<(), u32> {
+    use dcpu32_user::{fcntl, fstat, stat::{S_IFCHR, S_IFIFO, S_IFMT}, EBADF, F_GETFL, F_SETFL, O_NONBLOCK};
+
+    let flags = match fcntl(0, F_GETFL, 0) {
+        Ok(flags) => flags as u32,
+        Err(EBADF) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if flags & O_NONBLOCK != 0 {
+        let kind = fstat(0)?.st_mode & S_IFMT;
+        if kind == S_IFIFO || (kind == S_IFCHR && isatty(0)?) {
+            fcntl(0, F_SETFL, flags & !O_NONBLOCK)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut args = start.operands().peekable();
     let initial_name = start.name().unwrap_or(NAME);
@@ -176,6 +193,10 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
             }
         }
     };
+    if prepare_stdin().is_err() {
+        diagnostic(NAME, b"", b"cannot prepare standard input");
+        return 1;
+    }
     // Shell positional parameters have a separate count limit.
     let mut initial = [&[][..]; MAX_ENTRY_ARGS];
     let mut count = 0;

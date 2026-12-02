@@ -105,6 +105,11 @@ printf 'execute=%s\n' "$?"
 sh - -local argument </input-line
 sh - </stdin-script
 sh -s -- -local </stdin-script
+printf 'job-probe stdin-flags\n' | { job-probe nonblock-stdin; sh -s; job-probe stdin-flags; }
+{ job-probe nonblock-stdin; sh -c 'job-probe stdin-flags'; job-probe stdin-flags; } </input-line
+{ job-probe nonblock-stdin; sh -c 'job-probe stdin-flags'; job-probe stdin-flags; } </dev/tty
+sh -c 'exit 13' 0<&-
+printf 'closed-input=%s\n' "$?"
 """
 expected = b"""$ sh /checks
 function:direct
@@ -169,6 +174,13 @@ execute=19
 file=<-local> arg=<argument> input=<payload>
 stdin=<>
 stdin=<-local>
+blocking
+blocking
+nonblocking
+nonblocking
+blocking
+blocking
+closed-input=13
 $ exit 0
 console: stopped
 """
@@ -183,7 +195,7 @@ with TemporaryDirectory() as temporary:
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             archive.addfile(entry)
-        for name in ("sh", "echo", "printf", "cat", "ln", "mkfifo"):
+        for name in ("sh", "echo", "printf", "cat", "ln", "mkfifo", "job-probe"):
             path = bins / name
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
@@ -211,7 +223,7 @@ printf 'file=<%s> arg=<%s> input=<%s>\n' "$0" "$1" "$line"
             archive.addfile(entry, BytesIO(contents))
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit 0\n"))
     for image in images:
-        result = run([emulator, "run", image, "250000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "300000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

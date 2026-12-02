@@ -13,6 +13,17 @@ dcpu32_programs::entry!(run);
 
 fn run(start: &Startup<'_>) -> i32 {
     match start.operands().next() {
+        Some(mode @ (b"nonblock-stdin" | b"stdin-flags")) => {
+            use dcpu32_user::{fcntl, F_GETFL, F_SETFL, O_NONBLOCK};
+            let flags = fcntl(0, F_GETFL, 0).unwrap() as u32;
+            if mode == b"nonblock-stdin" {
+                fcntl(0, F_SETFL, flags | O_NONBLOCK).unwrap();
+            } else {
+                let state = if flags & O_NONBLOCK == 0 { b"blocking\n".as_slice() } else { b"nonblocking\n" };
+                write_all(1, state).unwrap();
+            }
+            return 0;
+        }
         Some(b"self-stop") => {
             raise(SIGSTOP).unwrap();
             return 0;
