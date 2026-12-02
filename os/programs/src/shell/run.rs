@@ -110,23 +110,40 @@ enum Invocation<'a> {
     Stdin(bool),
 }
 
+fn apply_short_options(word: &[u8], noclobber: &mut bool, noglob: &mut bool) -> bool {
+    let [sign @ (b'-' | b'+'), flags @ ..] = word else { return false };
+    if flags.is_empty() || !flags.iter().all(|flag| matches!(flag, b'C' | b'f')) {
+        return false;
+    }
+    if flags.contains(&b'C') {
+        *noclobber = *sign == b'-';
+    }
+    if flags.contains(&b'f') {
+        *noglob = *sign == b'-';
+    }
+    true
+}
+
 pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut args = start.operands().peekable();
     let initial_name = start.name().unwrap_or(NAME);
     let mut noclobber = false;
     let mut noglob = false;
     let mut pipefail = false;
-    while let Some(flag @ (b"-C" | b"+C" | b"-f" | b"+f" | b"-o" | b"+o")) = args.peek().copied() {
+    while let Some(flag) = args.peek().copied() {
+        if apply_short_options(flag, &mut noclobber, &mut noglob) {
+            args.next();
+            continue;
+        }
+        if !matches!(flag, b"-o" | b"+o") {
+            break;
+        }
         args.next();
-        match flag {
-            b"-C" | b"+C" => noclobber = flag == b"-C",
-            b"-f" | b"+f" => noglob = flag == b"-f",
-            _ => match args.next() {
-                Some(b"noclobber") => noclobber = flag == b"-o",
-                Some(b"pipefail") => pipefail = flag == b"-o",
-                Some(b"noglob") => noglob = flag == b"-o",
-                _ => return usage(),
-            },
+        match args.next() {
+            Some(b"noclobber") => noclobber = flag == b"-o",
+            Some(b"pipefail") => pipefail = flag == b"-o",
+            Some(b"noglob") => noglob = flag == b"-o",
+            _ => return usage(),
         }
     }
     let (invocation, name) = match args.next() {
@@ -974,13 +991,8 @@ impl Shell<'_> {
                     args.next();
                     break true;
                 }
-                Some(flag @ (b"-C" | b"+C")) => {
+                Some(flag) if apply_short_options(flag, &mut noclobber, &mut noglob) => {
                     args.next();
-                    noclobber = flag == b"-C";
-                }
-                Some(flag @ (b"-f" | b"+f")) => {
-                    args.next();
-                    noglob = flag == b"-f";
                 }
                 Some(flag @ (b"-o" | b"+o")) => {
                     args.next();

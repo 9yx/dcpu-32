@@ -90,6 +90,8 @@ else
     kill "$reader"
     wait "$reader"
 fi
+sh -fC -c 'saved=$-; set +Cf; printf "off=<%s>\n" "$-"; set "-$saved" -- -operand; printf "restored=<%s> arg=<%s>\n" "$-" "$1"'
+sh -Cf +fC -c 'printf "startup=<%s>\n" "$-"'
 """
 expected = b"""$ sh /checks
 function:direct
@@ -142,6 +144,9 @@ null=0
 sh: /tmp/alias: cannot open output
 link=1 content=<short>
 fifo=<through>
+off=<>
+restored=<Cf> arg=<-operand>
+startup=<>
 $ exit 0
 console: stopped
 """
