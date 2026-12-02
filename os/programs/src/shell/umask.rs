@@ -34,13 +34,6 @@ fn display(mask: u32, symbolic: bool, out: &mut [u8; 18]) -> &[u8] {
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn current_mask() -> Result<u32, u32> {
-    let mask = dcpu32_user::umask(0)?;
-    dcpu32_user::umask(mask)?;
-    Ok(mask)
-}
-
-#[cfg(target_arch = "dcpu32")]
 pub(super) fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
     use crate::io::{diagnostic, write_all};
 
@@ -70,7 +63,7 @@ pub(super) fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
         let mask = if mode.first().is_some_and(u8::is_ascii_digit) {
             Ok(octal_mask(mode))
         } else {
-            current_mask().map(|mask| symbolic_mask(mode, mask))
+            dcpu32_user::current_umask().map(|mask| symbolic_mask(mode, mask))
         };
         match mask {
             Ok(Some(mask)) => dcpu32_user::umask(mask).map(|_| ()),
@@ -81,7 +74,7 @@ pub(super) fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
             Err(error) => Err(error),
         }
     } else {
-        current_mask().and_then(|mask| write_all(1, display(mask, symbolic, &mut [0; 18])))
+        dcpu32_user::current_umask().and_then(|mask| write_all(1, display(mask, symbolic, &mut [0; 18])))
     };
     if result.is_err() {
         diagnostic(b"umask", b"", b"operation failed");

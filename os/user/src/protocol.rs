@@ -97,6 +97,7 @@ pub(crate) const SETEUID: u32 = 55;
 pub(crate) const SETGID: u32 = 56;
 pub(crate) const SETEGID: u32 = 57;
 pub(crate) const UMASK: u32 = 58;
+pub(crate) const UMASK_QUERY: u32 = UMASK | (1 << 16);
 pub(crate) const CHMODAT: u32 = 59;
 pub(crate) const FCHMOD: u32 = 60;
 // Group lists use a kernel buffer grant of Y bytes, or no grant at size zero.

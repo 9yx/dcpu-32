@@ -457,6 +457,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let fd = request[1];
         let immediate = match operation {
             GETPID => Some(Ok(process_id)),
+            UMASK if request == [UMASK_QUERY, 0, 0, 0] => Some(Ok(process.credentials.mask)),
+            UMASK if request[0] == UMASK => Some(Ok(core::mem::replace(&mut process.credentials.mask, fd & 0o777))),
+            UMASK => Some(Err(EINVAL)),
             CLOSE => Some(process.descriptors.close(fd, &mut self.files)),
             DUP => Some(process.descriptors.dup(fd, &mut self.files)),
             _ => None,
@@ -1248,7 +1251,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             op @ (SETGID | SETEGID) if header == op => {
                 self.credentials.set_group(fd, op == SETEGID).map(|()| 0)
             }
-            UMASK if header == UMASK => Ok(core::mem::replace(&mut self.credentials.mask, fd & 0o777)),
             GETRLIMIT if [header, fd, lo, hi] == [GETRLIMIT, RLIMIT_NOFILE as u32, 0, 0] => {
                 let Rlimit { rlim_cur, rlim_max } = self.descriptors.open_limit();
                 return [0, rlim_cur, rlim_max, 0];
@@ -2707,6 +2709,20 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn querying_umask_leaves_the_process_mask_in_place() {
+        let mut server = Server::new();
+        let mut call = |task, process, request| {
+            server.request_for_process(task, process, request, |_| panic!(), |_| panic!()).unwrap()
+        };
+        assert_eq!(call(1, 1, [UMASK, 0o027, 0, 0]), [0; 4]);
+        assert_eq!(call(3, 1, [UMASK_QUERY, 0, 0, 0]), [0, 0o027, 0, 0]);
+        assert_eq!(call(4, 4, [UMASK_QUERY, 0, 0, 0]), [0; 4]);
+        assert_eq!(call(3, 1, [UMASK_QUERY, 0o777, 0, 0]), [EINVAL, 0, 0, 0]);
+        assert_eq!(call(3, 1, [UMASK, 0o077, 0, 0]), [0, 0o027, 0, 0]);
+        assert_eq!(call(1, 1, [UMASK_QUERY, 0, 0, 0]), [0, 0o077, 0, 0]);
+    }
 
     #[test]
     fn directory_position_ipc_preserves_all_cookie_bits() {

@@ -160,6 +160,8 @@ fn raw_word_validation() {
 
 unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     use dcpu32_user::{lseek, pread, pwrite, read, SEEK_SET};
+    assert_eq!(dcpu32_user::current_umask(), Ok(0o027));
+    assert_eq!(ffi::umask(0o077), 0o027);
     let original = unsafe { *argument.cast::<i32>() };
     let fd = dcpu32_user::dup3(original, 21, dcpu32_user::O_CLOEXEC).unwrap();
     assert_eq!(dcpu32_user::fcntl(fd, dcpu32_user::F_GETFD, 0), Ok(dcpu32_user::FD_CLOEXEC as i32));
@@ -233,12 +235,14 @@ fn check_worker() {
     check_last_thread_exit();
     let path = b"/tmp/worker-io";
     let mut fd = dcpu32_user::open(path, O_CREAT | O_EXCL | O_RDWR).unwrap();
+    let saved_mask = dcpu32_user::umask(0o027).unwrap();
     let argument = core::ptr::addr_of_mut!(fd).cast();
     assert_eq!(unsafe { dcpu32_user::pthread::create_on_stack(stack, 16, file_worker, argument, false) }, Err(EINVAL));
     let thread = unsafe { dcpu32_user::pthread::create_on_stack(stack, 16384, file_worker, argument, false) }.unwrap();
     let mut result = ptr::null_mut();
     assert_eq!(unsafe { ffi::pthread_join(thread, &mut result) }, 0);
     assert_eq!(result, argument);
+    assert_eq!(dcpu32_user::umask(saved_mask), Ok(0o077));
     extern "C" fn identity(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void { argument }
     let thread = unsafe { dcpu32_user::pthread::create_on_stack(stack, 16384, identity, ptr::null_mut(), false) }.unwrap();
     assert_eq!(unsafe { ffi::pthread_join(thread, &mut result) }, 0);

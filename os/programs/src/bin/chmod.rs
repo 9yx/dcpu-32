@@ -5,7 +5,7 @@ use dcpu32_programs::{
     file_mode::{octal_mode, symbolic_mode}, io::diagnostic, startup::Startup,
 };
 use dcpu32_user::{
-    fchmod, fchmodat, fstatat, stat::{S_IFDIR, S_IFMT}, umask,
+    fchmod, fchmodat, fstatat, stat::{S_IFDIR, S_IFMT}, current_umask,
     walk::{Control, FTW_DEPTH, FTW_PHYS, Target, Visit, walk_tree_at},
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, EACCES,
 };
@@ -39,7 +39,7 @@ fn run(start: &Startup<'_>) -> i32 {
             diagnostic(b"chmod", expression, b"invalid mode");
             return 2;
         }
-        match umask(0) {
+        match current_umask() {
             Ok(current) => mask = current,
             Err(_) => {
                 diagnostic(b"chmod", b"", b"cannot read umask");

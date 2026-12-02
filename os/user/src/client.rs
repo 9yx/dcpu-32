@@ -486,6 +486,12 @@ pub fn setgroups(groups: &[u32]) -> Result<(), u32> {
     crate::transport::call_read_buffer(SETGROUPS, 0, &bytes[..groups.len() * 4]).map(|_| ())
 }
 
+/// Read the process file creation mask without replacing it.
+#[cfg(target_arch = "dcpu32")]
+pub fn current_umask() -> Result<u32, u32> {
+    call([UMASK_QUERY, 0, 0, 0])
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub fn umask(mask: u32) -> Result<u32, u32> {
     call([UMASK, mask, 0, 0])
