@@ -47,7 +47,40 @@ static void check_rand48(void) {
     check(mrand48() == -1202453516L);
 }
 
+static void check_random_states(void) {
+    long first = random();
+    long second = random();
+    srandom(1);
+    check(random() == first && random() == second);
+    check(first == 1804289383L && second == 846930886L);
+    char states[2][258];
+    char *a = states[0] + 1;
+    char *b = states[1] + 1;
+    const size_t sizes[] = {8, 31, 32, 63, 64, 127, 128, 255, 256, 257};
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        char *original = initstate(1234, a, sizes[i]);
+        check(original && setstate(a) == a);
+        first = random();
+        check(initstate(1234, b, sizes[i]) == a);
+        check(random() == first);
+        second = random();
+        check(setstate(a) == b && random() == second);
+        check(!initstate(5, b, 7));
+        check(setstate(b) == a);
+        if (sizes[i] == 256) {
+            pid_t child = fork();
+            check(child >= 0);
+            if (!child) _Exit((int)(random() & 63));
+            int status;
+            check(waitpid(child, &status, 0) == child);
+            check(WIFEXITED(status) && WEXITSTATUS(status) == (random() & 63));
+        }
+        check(setstate(original) == b);
+    }
+}
+
 void _start(void) {
+    check_random_states();
     check_rand48();
     int sequence[32];
     for (unsigned i = 0; i < 32; ++i) {

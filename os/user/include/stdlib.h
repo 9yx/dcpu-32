@@ -17,6 +17,10 @@ extern "C" {
 #endif
 int rand(void);
 void srand(unsigned seed);
+long random(void);
+void srandom(unsigned seed);
+char *initstate(unsigned seed, char *state, size_t size);
+char *setstate(char *state);
 double drand48(void);
 double erand48(unsigned short state[3]);
 long lrand48(void);
