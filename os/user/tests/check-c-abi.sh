@@ -17,6 +17,8 @@ trap 'rm -rf "$tmp"' EXIT
 "${CC:-cc}" -m32 -std=c11 -Wall -Werror -nostdinc -ffreestanding \
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
 #include <unistd.h>
+#include <inttypes.h>
+#include <stdint.h>
 #include <poll.h>
 #include <semaphore.h>
 #include <sys/select.h>
@@ -222,6 +224,44 @@ _Static_assert(_Generic(&sem_open, sem_t *(*)(const char *, int, ...): 1, defaul
 _Static_assert(_Generic(&sem_close, int (*)(sem_t *): 1, default: 0), "sem_close ABI");
 _Static_assert(_Generic(&strerror_r, int (*)(int, char *, size_t): 1, default: 0), "strerror_r ABI");
 _Static_assert(_Generic(&strtok_r, char *(*)(char *, const char *, char **): 1, default: 0), "strtok_r ABI");
+_Static_assert(sizeof(int8_t) == 1 && sizeof(int16_t) == 2 &&
+               sizeof(int32_t) == 4 && sizeof(int64_t) == 8, "stdint exact widths");
+_Static_assert(sizeof(int_least8_t) == 1 && sizeof(uint_least16_t) == 2 &&
+               sizeof(int_fast8_t) == 4 && sizeof(uint_fast16_t) == 4 &&
+               sizeof(int_fast64_t) == 8, "stdint least and fast widths");
+_Static_assert(sizeof(intptr_t) == sizeof(void *) && sizeof(uintptr_t) == sizeof(void *) &&
+               sizeof(intmax_t) == 8 && sizeof(imaxdiv_t) == 16 &&
+               __builtin_offsetof(imaxdiv_t, rem) == 8, "inttypes ABI widths");
+_Static_assert(INT64_MIN == -INT64_C(9223372036854775807) - 1 &&
+               UINTMAX_MAX == UINTMAX_C(18446744073709551615) && INTPTR_MAX == INT32_MAX &&
+               SIZE_MAX == UINT32_MAX && SIG_ATOMIC_MAX == INT32_MAX && WINT_MAX == UINT32_MAX,
+               "stdint limits");
+_Static_assert(_Generic(UINT8_C(1), int: 1, default: 0) &&
+               _Generic(UINT32_C(1), unsigned int: 1, default: 0) &&
+               _Generic(INTMAX_C(1), long long: 1, default: 0), "stdint constant types");
+_Static_assert(_Generic(&imaxdiv, imaxdiv_t (*)(intmax_t, intmax_t): 1, default: 0) &&
+               _Generic(&imaxabs, intmax_t (*)(intmax_t): 1, default: 0) &&
+               _Generic(&strtoimax, intmax_t (*)(const char *, char **, int): 1, default: 0) &&
+               _Generic(&strtoumax, uintmax_t (*)(const char *, char **, int): 1, default: 0) &&
+               _Generic(&wcstoimax, intmax_t (*)(const wchar_t *, wchar_t **, int): 1, default: 0) &&
+               _Generic(&wcstoumax, uintmax_t (*)(const wchar_t *, wchar_t **, int): 1, default: 0),
+               "inttypes function ABI");
+
+extern void check_integer_print(const char *, ...) __attribute__((format(printf, 1, 2)));
+extern void check_integer_scan(const char *, ...) __attribute__((format(scanf, 1, 2)));
+static void check_integer_formats(void) {
+    int8_t a = 0;
+    uint_least16_t b = 0;
+    int_fast16_t c = 0;
+    uint64_t d = 0;
+    intmax_t e = 0;
+    uintptr_t f = 0;
+    check_integer_print("%" PRId8 " %" PRIuLEAST16 " %" PRIdFAST16 " %" PRIX64 " %" PRIdMAX " %" PRIxPTR,
+                        a, b, c, d, e, f);
+    check_integer_scan("%" SCNd8 " %" SCNuLEAST16 " %" SCNdFAST16 " %" SCNx64 " %" SCNdMAX " %" SCNxPTR,
+                       &a, &b, &c, &d, &e, &f);
+}
+
 _Static_assert(sizeof(long) == 4 && sizeof(long long) == 8, "integer conversion widths");
 _Static_assert(_Generic(&strtol, long (*)(const char *, char **, int): 1, default: 0), "strtol ABI");
 _Static_assert(_Generic(&strtoul, unsigned long (*)(const char *, char **, int): 1, default: 0), "strtoul ABI");

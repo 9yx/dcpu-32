@@ -113,6 +113,53 @@ pub unsafe extern "C" fn wcstoul(
     unsafe { convert(input, end, integer_byte, base, c_ulong::MAX as u64, false) as c_ulong }
 }
 
+#[repr(C)]
+pub struct ImaxDiv {
+    pub quot: i64,
+    pub rem: i64,
+}
+
+#[no_mangle]
+pub extern "C" fn imaxabs(value: i64) -> i64 {
+    value.wrapping_abs()
+}
+
+#[no_mangle]
+pub extern "C" fn imaxdiv(numerator: i64, denominator: i64) -> ImaxDiv {
+    ImaxDiv {
+        quot: numerator / denominator,
+        rem: numerator % denominator,
+    }
+}
+
+/// # Safety
+/// `input` must be a readable C string. A non-null `end` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn strtoimax(input: *const c_char, end: *mut *mut c_char, base: c_int) -> i64 {
+    unsafe { strtoll(input, end, base) }
+}
+
+/// # Safety
+/// `input` must be a readable C string. A non-null `end` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn strtoumax(input: *const c_char, end: *mut *mut c_char, base: c_int) -> u64 {
+    unsafe { strtoull(input, end, base) }
+}
+
+/// # Safety
+/// `input` must be a readable NUL-terminated wide string. A non-null `end` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn wcstoimax(input: *const Wchar, end: *mut *mut Wchar, base: c_int) -> i64 {
+    unsafe { wcstoll(input, end, base) }
+}
+
+/// # Safety
+/// `input` must be a readable NUL-terminated wide string. A non-null `end` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn wcstoumax(input: *const Wchar, end: *mut *mut Wchar, base: c_int) -> u64 {
+    unsafe { wcstoull(input, end, base) }
+}
+
 /// # Safety
 /// `input` must be a readable NUL-terminated wide string. A non-null `end` must be writable.
 #[no_mangle]

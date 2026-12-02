@@ -488,7 +488,35 @@ fn floating_conversions() {
     }
 }
 
+fn max_integer_operations() {
+    let result = imaxdiv(core::hint::black_box(-4_294_967_297), core::hint::black_box(3));
+    assert_eq!((result.quot, result.rem), (-1_431_655_765, -2));
+    assert_eq!(imaxabs(-4_294_967_297), 4_294_967_297);
+    unsafe {
+        let errno = __dcpu_errno_location();
+        errno.write(0);
+        let text = c"-9223372036854775808!";
+        let mut end = ptr::null_mut();
+        assert_eq!(strtoimax(text.as_ptr(), &mut end, 10), i64::MIN);
+        assert_eq!(end, text.as_ptr().add(20).cast_mut());
+        assert_eq!(strtoumax(c"0xffffffffffffffff".as_ptr(), ptr::null_mut(), 0), u64::MAX);
+        assert_eq!(errno.read(), 0);
+
+        let wide = b"184467440737095516160!\0".map(Wchar::from);
+        let mut wide_end = ptr::null_mut();
+        assert_eq!(wcstoumax(wide.as_ptr(), &mut wide_end, 10), u64::MAX);
+        assert_eq!(wide_end, wide.as_ptr().add(21).cast_mut());
+        assert_eq!(errno.read(), ERANGE as i32);
+        let wide = b" -0x8000000000000000!\0".map(Wchar::from);
+        errno.write(0);
+        assert_eq!(wcstoimax(wide.as_ptr(), &mut wide_end, 0), i64::MIN);
+        assert_eq!(wide_end, wide.as_ptr().add(20).cast_mut());
+        assert_eq!(errno.read(), 0);
+    }
+}
+
 fn run() -> i32 {
+    max_integer_operations();
     floating_conversions();
     copies_and_searches();
     character_types_and_locale();

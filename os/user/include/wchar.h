@@ -18,8 +18,12 @@ typedef __WCHAR_TYPE__ wchar_t;
 #endif
 typedef struct { unsigned int __reserved; } mbstate_t;
 
-#define WCHAR_MIN (-WCHAR_MAX - 1)
+#ifndef WCHAR_MAX
 #define WCHAR_MAX __WCHAR_MAX__
+#endif
+#ifndef WCHAR_MIN
+#define WCHAR_MIN (-WCHAR_MAX - 1)
+#endif
 
 #ifdef __cplusplus
 extern "C" {
