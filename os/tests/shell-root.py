@@ -14,7 +14,7 @@ with tarfile.open(volume) as archive:
         ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/true", 0o755), ("bin/false", 0o755),
         ("bin/pwd", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
         ("bin/iconv", 0o755), ("bin/logname", 0o755), ("etc/console-login", 0o644), ("bin/grep", 0o755),
-        ("bin/expr", 0o755),
+        ("bin/expr", 0o755), ("bin/paste", 0o755),
     ):
         entry = archive.getmember(path)
         assert (entry.uid, entry.gid, entry.mode) == (0, 0, mode), entry
@@ -79,6 +79,27 @@ expr_deep_expected = b"$ " + expr_deep + b"\n1\n$ exit\nconsole: stopped\n"
 expr_expected = b"".join(
     b"$ " + command + b"\n" + output + b"\n" for command, output in expr_cases
 ) + b"$ exit\nconsole: stopped\n"
+paste_cases = (
+    (rb"printf 'a\nb\n' >/tmp/a; printf 'x\n' >/tmp/b", b""),
+    (b"paste -d , /tmp/a /tmp/b", b"a,x\nb,\n"),
+    (b"touch /tmp/empty; paste -s /tmp/empty /tmp/a", b"\na\tb\n"),
+    (rb"printf '\nb\nc\n' | paste -d '\0,' - - -", b"b,c\n"),
+    (rb"printf 'x\n' | paste - -", b"x\t\n"),
+    (b"paste /tmp/a /missing; echo $?", b"paste: /missing: cannot open input\n1\n"),
+)
+paste_more_cases = (
+    (b"paste -d, /etc/passwd /etc/group", b"root:*:0:0:root:/root:/bin/sh,root:*:0:\n"),
+    (rb"printf 'a\nb\n' | paste -s - -", b"a\tb\n\n"),
+    (b"paste -s /missing /etc/group; echo $?", b"paste: /missing: cannot open input\nroot:*:0:\n1\n"),
+    (rb"printf '%8193s\n' x | paste - - | wc -c", b"8195\n"),
+)
+paste_twelve = ((b"paste" + b" /etc/group" * 12 + b" | wc -c", b"120\n"),)
+
+def paste_session(cases):
+    script = b"".join(command + b"\n" for command, _ in cases) + b"exit\n"
+    transcript = b"".join(b"$ " + command + b"\n" + output for command, output in cases)
+    return script, transcript + b"$ exit\nconsole: stopped\n"
+
 commands = (b"head -c4 /etc/passwd\n"
             b"id\nid -Gn root\ncd\npwd\ncd ~root\npwd\nuname\nuname -a\nuname -vms\n"
             b"uname --\nuname -ax\nprintf '%s\\n' \"$?\"\nuname value\nprintf '%s\\n' \"$?\"\nexit\n")
@@ -165,7 +186,8 @@ with tempfile.TemporaryDirectory() as directory:
                                (child_pwd_commands, child_pwd_expected), (logname_commands, logname_expected),
                                (grep_commands, grep_expected), (grep_status_commands, grep_status_expected),
                                (grep_reference_commands, grep_reference_expected), (expr_commands, expr_expected),
-                               (expr_deep_commands, expr_deep_expected)):
+                               (expr_deep_commands, expr_deep_expected), paste_session(paste_cases),
+                               paste_session(paste_more_cases), paste_session(paste_twelve)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
             run = subprocess.run(
@@ -173,4 +195,4 @@ with tempfile.TemporaryDirectory() as directory:
                  "--disk-ro", volume], capture_output=True, timeout=20,
             )
             assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == transcript, run
-print("Default shell archive runs basename, dirname, echo, expr, grep, head, logname and uname in both profiles")
+print("Default shell archive runs basename, dirname, echo, expr, grep, head, logname, paste and uname in both profiles")
