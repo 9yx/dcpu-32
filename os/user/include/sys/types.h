@@ -13,7 +13,12 @@ typedef struct { unsigned int __state; } pthread_rwlock_t;
 typedef unsigned int pthread_rwlockattr_t;
 typedef struct { unsigned int __count, __state; } pthread_barrier_t;
 typedef unsigned int pthread_barrierattr_t;
-typedef struct { unsigned int __detached; } pthread_attr_t;
+typedef struct {
+    void *__stack;
+    size_t __stacksize;
+    size_t __guardsize;
+    unsigned int __detachstate;
+} pthread_attr_t;
 typedef int key_t;
 typedef unsigned int id_t;
 typedef long long off_t;

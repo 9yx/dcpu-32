@@ -459,12 +459,12 @@ fn check_worker() {
     let mut address = core::sync::atomic::AtomicUsize::new(0);
     let arg = core::ptr::addr_of_mut!(address).cast();
     let mut tid = 0;
-    let mut attr = 0;
+    let mut attr = ffi::PthreadAttr::default();
     unsafe {
         assert_eq!(ffi::pthread_attr_init(&mut attr), 0);
         for detached in [false, true] {
             assert_eq!(ffi::pthread_attr_setdetachstate(&mut attr, i32::from(detached)), 0);
-            let attributes = if detached { &attr as *const u32 } else { ptr::null() };
+            let attributes = if detached { &raw const attr } else { ptr::null() };
             assert_eq!(ffi::pthread_create(&mut tid, attributes, capture, arg), 0);
             if detached {
                 while dcpu32_user::signal::pthread_kill(tid, 0).is_ok() { dcpu32_user::process::sched_yield().unwrap(); }

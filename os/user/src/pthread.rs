@@ -114,13 +114,22 @@ unsafe fn launch_routine(stack: *mut u8, length: usize, routine: StartRoutine, f
 }
 
 pub(crate) const DEFAULT_STACK_SIZE: usize = 64 * 1024;
-pub(crate) const MIN_STACK_SIZE: usize = 16 * 1024;
+pub(crate) const DEFAULT_GUARD_SIZE: usize = PAGE;
 const PAGE: usize = crate::vm::PAGE_SIZE as usize;
 const START_OVERHEAD: usize = core::mem::size_of::<StartRoutine>().next_multiple_of(16)
     + (dcpu32_os_abi::ENTRY_ARGUMENT_HOME_BYTES + dcpu32_os_abi::THREAD_CONTROL_BYTES) as usize;
 const MAX_MAPPING_PAGES: usize = (dcpu32_os_abi::process::START_STACK_PAGES_MASK
     >> dcpu32_os_abi::process::START_STACK_PAGES_SHIFT) as usize;
-pub(crate) const MAX_STACK_SIZE: usize = (MAX_MAPPING_PAGES - 1) * PAGE - START_OVERHEAD;
+const MAX_STACK_SIZE: usize = (MAX_MAPPING_PAGES - 1) * PAGE - START_OVERHEAD;
+
+pub(crate) fn valid_stack_size(size: usize) -> bool {
+    (crate::config::PTHREAD_STACK_MIN..=MAX_STACK_SIZE).contains(&size)
+}
+
+pub(crate) fn valid_stack_range(stack: *mut u8, size: usize) -> bool {
+    !stack.is_null() && valid_stack_size(size) && stack.addr() % 16 == 0
+        && stack.addr().checked_add(size).is_some_and(|end| end % 16 == 0)
+}
 
 /// Create a worker on a private 64 KiB stack with an inaccessible guard page.
 ///
@@ -130,15 +139,15 @@ pub unsafe fn create(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
     argument: *mut core::ffi::c_void, detached: bool,
 ) -> Result<u32, u32> {
-    unsafe { create_with_size(function, argument, detached, DEFAULT_STACK_SIZE) }
+    unsafe { create_with_size(function, argument, detached, DEFAULT_STACK_SIZE, DEFAULT_GUARD_SIZE) }
 }
 
 pub(crate) unsafe fn create_with_size(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
-    argument: *mut core::ffi::c_void, detached: bool, stack_size: usize,
+    argument: *mut core::ffi::c_void, detached: bool, stack_size: usize, guard_size: usize,
 ) -> Result<u32, u32> {
     let routine = StartRoutine { function: StartFunction::Posix(function), argument };
-    unsafe { create_routine(routine, detached, stack_size) }
+    unsafe { create_routine(routine, detached, stack_size, guard_size) }
 }
 
 pub(crate) unsafe fn create_c11(
@@ -146,13 +155,16 @@ pub(crate) unsafe fn create_c11(
     argument: *mut core::ffi::c_void,
 ) -> Result<u32, u32> {
     let routine = StartRoutine { function: StartFunction::C11(function), argument };
-    unsafe { create_routine(routine, false, DEFAULT_STACK_SIZE) }
+    unsafe { create_routine(routine, false, DEFAULT_STACK_SIZE, DEFAULT_GUARD_SIZE) }
 }
 
-unsafe fn create_routine(routine: StartRoutine, detached: bool, stack_size: usize) -> Result<u32, u32> {
-    use crate::vm::{self, MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE, PROT_NONE, PROT_READ, PROT_WRITE};
-    if !(MIN_STACK_SIZE..=MAX_STACK_SIZE).contains(&stack_size) { return Err(EINVAL); }
-    let pages = 1 + (stack_size + START_OVERHEAD).div_ceil(PAGE);
+unsafe fn create_routine(routine: StartRoutine, detached: bool, stack_size: usize, guard_size: usize) -> Result<u32, u32> {
+    use crate::vm::{self, MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
+    if !valid_stack_size(stack_size) { return Err(EINVAL); }
+    let guard_pages = guard_size.div_ceil(PAGE);
+    let pages = guard_pages + (stack_size + START_OVERHEAD).div_ceil(PAGE);
+    if pages > MAX_MAPPING_PAGES { return Err(EINVAL); }
+    let guard_length = guard_pages * PAGE;
     let length = pages * PAGE;
     let mapping = unsafe {
         vm::mmap(core::ptr::null_mut(), length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
@@ -160,9 +172,12 @@ unsafe fn create_routine(routine: StartRoutine, detached: bool, stack_size: usiz
         StartFunction::Posix(_) => EAGAIN,
         StartFunction::C11(_) => error,
     })?;
-    let result = unsafe { vm::mprotect(mapping, PAGE_SIZE as usize, PROT_NONE) }.and_then(|()| {
+    let protection = if guard_length == 0 { Ok(()) } else {
+        unsafe { vm::mprotect(mapping, guard_length, PROT_NONE) }
+    };
+    let result = protection.and_then(|()| {
         let flags = ((pages as u32) << dcpu32_os_abi::process::START_STACK_PAGES_SHIFT) | u32::from(detached);
-        unsafe { launch_routine(mapping.add(PAGE_SIZE as usize), length - PAGE_SIZE as usize, routine, flags) }
+        unsafe { launch_routine(mapping.add(guard_length), length - guard_length, routine, flags) }
     });
     if result.is_err() { unsafe { vm::munmap(mapping, length) }?; }
     result

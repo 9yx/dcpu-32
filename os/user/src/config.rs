@@ -8,6 +8,7 @@ use dcpu32_os_abi::{signal::{SIGNALS, SIGQUEUE_MAX, SIGRTMAX, SIGRTMIN}, vm::PAG
 
 use crate::{descriptors::OPEN_MAX, pathname::SYMLOOP_MAX, EINVAL, NGROUPS_MAX};
 
+pub(crate) const PTHREAD_STACK_MIN: usize = 16 * 1024;
 pub const PTHREAD_KEYS_MAX: usize = 128;
 pub const PTHREAD_DESTRUCTOR_ITERATIONS: usize = 4;
 pub(crate) const ATEXIT_MAX: usize = 32;
@@ -64,6 +65,7 @@ pub const SC_SPIN_LOCKS: i32 = 68;
 pub const SC_STREAM_MAX: i32 = 71;
 pub const SC_SYMLOOP_MAX: i32 = 72;
 pub const SC_THREAD_DESTRUCTOR_ITERATIONS: i32 = 77;
+pub const SC_THREAD_ATTR_STACKADDR: i32 = 74;
 pub const SC_THREAD_ATTR_STACKSIZE: i32 = 75;
 pub const SC_THREAD_STACK_MIN: i32 = 87;
 pub const SC_THREAD_KEYS_MAX: i32 = 78;
@@ -86,7 +88,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_DELAYTIMER_MAX => i32::MAX as usize,
         SC_EXPR_NEST_MAX => EXPR_NEST_MAX,
         SC_THREAD_DESTRUCTOR_ITERATIONS => PTHREAD_DESTRUCTOR_ITERATIONS,
-        SC_THREAD_STACK_MIN => crate::pthread::MIN_STACK_SIZE,
+        SC_THREAD_STACK_MIN => PTHREAD_STACK_MIN,
         SC_THREAD_KEYS_MAX => PTHREAD_KEYS_MAX,
         SC_TIMER_MAX => TIMER_MAX,
         SC_HOST_NAME_MAX => HOST_NAME_MAX,
@@ -94,7 +96,8 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_LOGIN_NAME_MAX => LOGIN_NAME_MAX,
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
         SC_SPIN_LOCKS | SC_BARRIERS | SC_CPUTIME | SC_FSYNC | SC_MONOTONIC_CLOCK
-        | SC_SHARED_MEMORY_OBJECTS | SC_THREAD_ATTR_STACKSIZE | SC_READER_WRITER_LOCKS => 202405,
+        | SC_SHARED_MEMORY_OBJECTS | SC_THREAD_ATTR_STACKADDR | SC_THREAD_ATTR_STACKSIZE
+        | SC_READER_WRITER_LOCKS => 202405,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
         #[cfg(target_arch = "dcpu32")]
