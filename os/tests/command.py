@@ -66,6 +66,14 @@ set -o
 printf 'argument=%s\n' "$1"
 command set +o >&-
 printf 'closed=%s\n' "$?"
+sh -C -c 'printf lost >/tmp/redirect; printf "guarded=%s\n" "$?"'
+printf 'preserved=<%s>\n' "$(cat /tmp/redirect)"
+sh -o noclobber -c 'printf forced >|/tmp/redirect'
+printf 'forced=<%s>\n' "$(cat /tmp/redirect)"
+sh -C +o noclobber -c 'printf named >/tmp/redirect'
+printf 'named=<%s>\n' "$(cat /tmp/redirect)"
+sh -o noclobber +C -c 'printf short >/tmp/redirect'
+printf 'short=<%s>\n' "$(cat /tmp/redirect)"
 """
 expected = b"""$ sh /checks
 function:direct
@@ -108,6 +116,12 @@ set -o pipefail
 argument=kept
 set: cannot write options
 closed=1
+sh: /tmp/redirect: cannot open output
+guarded=1
+preserved=<redirected>
+forced=<forced>
+named=<named>
+short=<short>
 $ exit 0
 console: stopped
 """

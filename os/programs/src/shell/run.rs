@@ -113,13 +113,16 @@ enum Invocation<'a> {
 pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut args = start.operands().peekable();
     let initial_name = start.name().unwrap_or(NAME);
+    let mut noclobber = false;
     let mut noglob = false;
     let mut pipefail = false;
-    while let Some(flag @ (b"-f" | b"+f" | b"-o" | b"+o")) = args.peek().copied() {
+    while let Some(flag @ (b"-C" | b"+C" | b"-f" | b"+f" | b"-o" | b"+o")) = args.peek().copied() {
         args.next();
         match flag {
+            b"-C" | b"+C" => noclobber = flag == b"-C",
             b"-f" | b"+f" => noglob = flag == b"-f",
             _ => match args.next() {
+                Some(b"noclobber") => noclobber = flag == b"-o",
                 Some(b"pipefail") => pipefail = flag == b"-o",
                 Some(b"noglob") => noglob = flag == b"-o",
                 _ => return usage(),
@@ -167,7 +170,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut jobs = STORAGE.jobs.borrow_mut();
     let mut shell = Shell {
         variables, status: 0,
-        noclobber: false,
+        noclobber,
         noglob,
         pipefail,
         terminal: None,
@@ -201,7 +204,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-f] [-o pipefail] [-i | -s [args] | file [args] | -c command [name [args]]]");
+    diagnostic(NAME, b"", b"usage: sh [-C] [-f] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
