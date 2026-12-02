@@ -35,12 +35,15 @@ typedef int clockid_t;
 #define CLOCK_MONOTONIC 1
 #define CLOCK_PROCESS_CPUTIME_ID 2
 #define TIMER_ABSTIME 1
+#define TIME_UTC 1
 #define CLOCKS_PER_SEC ((clock_t)1000000)
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+char *asctime(const struct tm *timeptr);
+char *ctime(const time_t *timer);
 struct tm *gmtime(const time_t *timer);
 struct tm *gmtime_r(const time_t *timer, struct tm *result);
 struct tm *localtime(const time_t *timer);
@@ -53,6 +56,7 @@ extern char *tzname[2];
 extern int daylight;
 extern long timezone;
 time_t time(time_t *tloc);
+int timespec_get(struct timespec *ts, int base);
 double difftime(time_t time1, time_t time0);
 clock_t clock(void);
 int clock_getcpuclockid(pid_t pid, clockid_t *clock_id);

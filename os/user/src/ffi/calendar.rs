@@ -25,6 +25,7 @@ pub struct Tm {
 }
 
 static mut BROKEN_DOWN_TIME: MaybeUninit<Tm> = MaybeUninit::uninit();
+static mut CALENDAR_TEXT: [u8; 26] = [0; 26];
 static mut STANDARD_NAME: [u8; TZNAME_MAX + 1] = {
     let mut name = [0; TZNAME_MAX + 1];
     name[0] = b'U';
@@ -296,6 +297,49 @@ pub unsafe extern "C" fn strptime(
         }
         input.add(consumed).cast_mut()
     }
+}
+
+/// # Safety
+/// A non-null time must be aligned with the calendar fields initialized.
+#[no_mangle]
+pub unsafe extern "C" fn asctime(time: *const Tm) -> *mut c_char {
+    if time.is_null() {
+        return ptr::null_mut();
+    }
+
+    use CalendarField::*;
+    let input = CalendarInput { tm: time, zone: &TimeZone::UTC };
+    for (field, min, max) in [
+        (Year, 1000, 9999), (Month, 1, 12), (Day, 1, 31), (Weekday, 0, 6),
+        (Hour, 0, 23), (Minute, 0, 59), (Second, 0, 60),
+    ] {
+        if !(min..=max).contains(&input.get(field)) {
+            return ptr::null_mut();
+        }
+    }
+
+    let mut buffer = [0; 26];
+    let mut used = 0;
+    let mut output = |bytes: &[u8]| {
+        let chunk = buffer.get_mut(used..used + bytes.len()).ok_or(ERANGE)?;
+        chunk.copy_from_slice(bytes);
+        used += bytes.len();
+        Ok(())
+    };
+    if format::format(&mut output, b"%a %b %e %T %Y\n", &input).is_err() || used != 25 {
+        return ptr::null_mut();
+    }
+
+    let text = ptr::addr_of_mut!(CALENDAR_TEXT).cast::<u8>();
+    unsafe { text.copy_from_nonoverlapping(buffer.as_ptr(), buffer.len()) };
+    text.cast()
+}
+
+/// # Safety
+/// A non-null timer must point to a readable, aligned i64.
+#[no_mangle]
+pub unsafe extern "C" fn ctime(timer: *const i64) -> *mut c_char {
+    unsafe { asctime(localtime(timer)) }
 }
 
 unsafe fn store_local_tm(utc: i64, zone: &TimeZone<'_>, result: *mut Tm) -> *mut Tm {

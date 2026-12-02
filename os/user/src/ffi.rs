@@ -27,7 +27,7 @@ mod walk;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
 pub use array::{bsearch, qsort, qsort_r};
 pub use calendar::{
-    gmtime, gmtime_r, localtime, localtime_r, mktime, strftime, strptime, tzset, Tm, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
+    asctime, ctime, gmtime, gmtime_r, localtime, localtime_r, mktime, strftime, strptime, tzset, Tm, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
 };
 pub use command::system;
 pub use directory::*;
@@ -1960,6 +1960,20 @@ pub unsafe extern "C" fn time(result: *mut i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn difftime(end: i64, start: i64) -> f64 {
     crate::time::difftime(end, start)
+}
+
+/// # Safety
+/// A non-null result must point to a writable, aligned timespec.
+#[no_mangle]
+pub unsafe extern "C" fn timespec_get(result: *mut crate::stat::Timespec, base: c_int) -> c_int {
+    if base != crate::time::TIME_UTC || result.is_null() {
+        return 0;
+    }
+    let Ok(value) = crate::time::clock_gettime(crate::time::CLOCK_REALTIME) else {
+        return 0;
+    };
+    unsafe { result.write(value) };
+    base
 }
 
 /// # Safety

@@ -44,6 +44,15 @@ fn check_calendar_timestamp() {
     assert!(LATE <= before && before <= ret && ret <= after && after <= current.tv_sec);
     assert_eq!(stored, ret);
     assert_eq!(unsafe { errno.read() }, ENOENT as i32);
+    let mut spec = Timespec::new(1, 2);
+    assert_eq!(unsafe { ffi::timespec_get(&mut spec, 0) }, 0);
+    assert_eq!(spec, Timespec::new(1, 2));
+    assert_eq!(unsafe { ffi::timespec_get(&mut spec, time::TIME_UTC) }, time::TIME_UTC);
+    let later = clock_gettime(CLOCK_REALTIME).unwrap();
+    assert!((current.tv_sec, current.tv_nsec) <= (spec.tv_sec, spec.tv_nsec));
+    assert!((spec.tv_sec, spec.tv_nsec) <= (later.tv_sec, later.tv_nsec));
+    assert_eq!(spec.tv_nsec % 1000, 0);
+    assert_eq!(unsafe { errno.read() }, ENOENT as i32);
     clock_settime(CLOCK_REALTIME, original).unwrap();
 
     for (end, start, expected) in [
@@ -740,6 +749,29 @@ fn check_strptime() {
     }
 }
 
+fn check_calendar_text() {
+    use core::{ffi::CStr, ptr, slice};
+    use dcpu32_user::ffi::{asctime, ctime, gmtime, setenv, unsetenv};
+
+    unsafe {
+        let tm = gmtime(&1_710_054_000);
+        let text = asctime(tm);
+        assert!(!text.is_null());
+        assert_eq!(slice::from_raw_parts(text.cast::<u8>(), 26), b"Sun Mar 10 07:00:00 2024\n\0");
+        assert_eq!(setenv(c"TZ".as_ptr(), c"EST5EDT,M3.2.0,M11.1.0".as_ptr(), 1), 0);
+        let local = ctime(&1_710_054_000);
+        assert_eq!(local, text);
+        assert_eq!(CStr::from_ptr(local).to_bytes(), b"Sun Mar 10 03:00:00 2024\n");
+        assert_eq!((*tm).tm_hour, 3);
+
+        (*tm).tm_year = 8100;
+        assert!(asctime(tm).is_null());
+        assert_eq!(CStr::from_ptr(local).to_bytes(), b"Sun Mar 10 03:00:00 2024\n");
+        assert!(asctime(ptr::null()).is_null());
+        assert_eq!(unsetenv(c"TZ".as_ptr()), 0);
+    }
+}
+
 fn run() -> i32 {
     check_utc_calendar();
     check_local_calendar();
@@ -747,6 +779,7 @@ fn run() -> i32 {
     check_calendar_timestamp();
     check_strftime();
     check_strptime();
+    check_calendar_text();
     check_process_times();
     check_cpu_clocks();
     check_cpu_timers();

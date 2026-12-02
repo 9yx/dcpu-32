@@ -12,6 +12,7 @@ pub use dcpu32_os_abi::{CLOCK_PROCESS_CPUTIME_ID, RUSAGE_CHILDREN, RUSAGE_SELF};
 
 pub const CLOCK_MONOTONIC: i32 = 1;
 pub const CLOCK_REALTIME: i32 = 0;
+pub const TIME_UTC: i32 = 1;
 pub const TIMER_ABSTIME: u32 = 1;
 
 pub type TimerId = u32;
