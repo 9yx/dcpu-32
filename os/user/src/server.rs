@@ -34,6 +34,8 @@ pub use crate::filesystem::{ArchivePort, LookupMetadata, RemoteHandle};
 mod locks;
 mod message_queues;
 pub use message_queues::MessageQueueService;
+mod semaphore_sets;
+pub use semaphore_sets::SemaphoreSetService;
 mod file_mapping;
 mod named_semaphores;
 mod pipe_io;
@@ -141,6 +143,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     next_pending: usize,
     pending_io: u32,
     message_queues: Option<&'a mut MessageQueueService>,
+    semaphore_sets: Option<&'a mut SemaphoreSetService>,
     terminal_waiters: u32,
     terminal_writers: u32,
     terminal_drainers: u32,
@@ -197,6 +200,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             next_pending: 0,
             pending_io: 0,
             message_queues: None,
+            semaphore_sets: None,
             terminal_waiters: 0,
             terminal_writers: 0,
             terminal_drainers: 0,
@@ -261,6 +265,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub fn install_message_queues(&mut self, queues: &'a mut MessageQueueService) {
         self.message_queues = Some(queues);
+    }
+
+    pub fn install_semaphore_sets(&mut self, sets: &'a mut SemaphoreSetService) {
+        self.semaphore_sets = Some(sets);
     }
 
     pub const fn with_poll_clock(mut self, clock: fn() -> Result<u64, u32>) -> Self {
@@ -349,6 +357,16 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         if process.pid != caller {
             return Some([EINVAL, 0, 0, 0]);
+        }
+        if SemaphoreSetService::handles(operation) {
+            let Some(sets) = &mut self.semaphore_sets else {
+                return Some([ENOSYS, 0, 0, 0]);
+            };
+            let reply = sets.request(slot, caller, process.credentials, request, self.copy_input, self.copy_caller);
+            if reply.is_none() {
+                self.pending_io |= 1 << slot;
+            }
+            return reply;
         }
         if MessageQueueService::handles(operation) {
             let Some(queues) = &mut self.message_queues else {
@@ -643,6 +661,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 if let Some(queues) = &mut self.message_queues {
                     queues.cancel(slot);
                 }
+                if let Some(sets) = &mut self.semaphore_sets {
+                    sets.process_exited(pid);
+                }
                 self.pending_io &= !(1 << slot);
                 self.terminal_waiters &= !(1 << slot);
                 self.terminal_writers &= !(1 << slot);
@@ -669,7 +690,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let _ = self.processes[slot].descriptors.close(wait.fd, &mut self.files);
             return true;
         }
-        self.message_queues.as_mut().is_some_and(|queues| queues.cancel(slot))
+        self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid))
+            || self.message_queues.as_mut().is_some_and(|queues| queues.cancel(slot))
             || terminal || self.clear_poll(slot) || self.processes[slot].pipe.cancel()
             // POSIX connect keeps its attempt after the calling process receives EINTR.
             || self.processes[slot].socket_wait.take().is_some()
@@ -797,6 +819,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
                     [result.err().unwrap_or(0), 0, 0, 0]
                 }),
+                None if self.semaphore_sets.as_ref().is_some_and(|sets| sets.has_wait(slot)) => {
+                    self.semaphore_sets.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
+                }
                 None if self.message_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) => {
                     self.message_queues.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
                 }

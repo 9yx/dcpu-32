@@ -2,6 +2,7 @@
 
 use dcpu32_os_abi::IO_BUFFER_MAX;
 use dcpu32_user::server::MessageQueueService;
+use dcpu32_user::server::SemaphoreSetService;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
@@ -18,6 +19,7 @@ static mut DEVICE_SESSION: Session<StandardDevices> =
     Session::new(StandardDevices, IO_BUFFER_MAX as u32);
 static mut TERMINAL_CONNECTION: TerminalConnection = TerminalConnection::new();
 static mut MESSAGE_QUEUES: MessageQueueService = MessageQueueService::new(|| clock_gettime(CLOCK_REALTIME));
+static mut SEMAPHORE_SETS: SemaphoreSetService = SemaphoreSetService::new(|| clock_gettime(CLOCK_REALTIME));
 static mut DEVICE_MOUNT: ArchiveMount<'static> = ArchiveMount::devices(
     unsafe { &mut *core::ptr::addr_of_mut!(DEVICE_FRAME) },
     exchange_devices,
@@ -100,6 +102,7 @@ fn reply_to_client(caller: u32, words: Message) -> bool {
 
 pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool) -> i32 {
     server.install_message_queues(unsafe { &mut *core::ptr::addr_of_mut!(MESSAGE_QUEUES) });
+    server.install_semaphore_sets(unsafe { &mut *core::ptr::addr_of_mut!(SEMAPHORE_SETS) });
     let devices = unsafe { &mut *core::ptr::addr_of_mut!(DEVICE_MOUNT) };
     if graphics_boot {
         unsafe { USE_GRAPHICS_ENDPOINT = true };

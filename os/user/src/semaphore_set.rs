@@ -163,6 +163,12 @@ impl SemaphoreSets {
         Ok(&set.values[..set.status.count as usize])
     }
 
+    pub(crate) fn alter_count(&self, id: i32, caller: Caller) -> Result<usize, u32> {
+        let set = self.set(id)?;
+        set.status.permissions.require(caller, ALTER)?;
+        Ok(set.status.count as usize)
+    }
+
     pub fn set_value(&mut self, id: i32, index: usize, value: u16, caller: Caller) -> Result<(), u32> {
         let set = self.set_mut(id)?;
         set.status.permissions.require(caller, ALTER)?;

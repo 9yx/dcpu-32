@@ -76,7 +76,7 @@ pub(super) fn check() {
 
 extern "C" fn ignore(_: i32) {}
 
-fn with_child(child_operation: impl FnOnce(), parent_operation: impl FnOnce(i32)) {
+pub(super) fn with_child(child_operation: impl FnOnce(), parent_operation: impl FnOnce(i32)) {
     let (ready, announce) = pipe().unwrap();
     let child = fork().unwrap();
     if child == 0 {
@@ -100,5 +100,5 @@ fn with_child(child_operation: impl FnOnce(), parent_operation: impl FnOnce(i32)
         }
         sched_yield().unwrap();
     }
-    panic!("message queue operation did not block");
+    panic!("IPC operation did not block");
 }

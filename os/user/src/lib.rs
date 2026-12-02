@@ -38,6 +38,8 @@ pub mod ninep;
 mod message_atoms;
 pub mod message_queue;
 pub mod semaphore_set;
+#[cfg(target_arch = "dcpu32")]
+pub mod sysv_semaphore;
 mod sysv_ipc;
 #[cfg(target_arch = "dcpu32")]
 pub mod sysv_message;
