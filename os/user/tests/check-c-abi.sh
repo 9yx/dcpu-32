@@ -357,6 +357,19 @@ _Static_assert(sizeof(int8_t) == 1 && sizeof(int16_t) == 2 &&
 _Static_assert(sizeof(int_least8_t) == 1 && sizeof(uint_least16_t) == 2 &&
                sizeof(int_fast8_t) == 4 && sizeof(uint_fast16_t) == 4 &&
                sizeof(int_fast64_t) == 8, "stdint least and fast widths");
+#define CHECK_LIMITS(family, bits) \
+    _Static_assert(INT_##family##_MIN == INT##bits##_MIN && \
+                   INT_##family##_MAX == INT##bits##_MAX && \
+                   UINT_##family##_MAX == UINT##bits##_MAX, #family " limits")
+CHECK_LIMITS(LEAST8, 8);
+CHECK_LIMITS(LEAST16, 16);
+CHECK_LIMITS(LEAST32, 32);
+CHECK_LIMITS(LEAST64, 64);
+CHECK_LIMITS(FAST8, 32);
+CHECK_LIMITS(FAST16, 32);
+CHECK_LIMITS(FAST32, 32);
+CHECK_LIMITS(FAST64, 64);
+#undef CHECK_LIMITS
 _Static_assert(sizeof(intptr_t) == sizeof(void *) && sizeof(uintptr_t) == sizeof(void *) &&
                sizeof(intmax_t) == 8 && sizeof(imaxdiv_t) == 16 &&
                __builtin_offsetof(imaxdiv_t, rem) == 8, "inttypes ABI widths");
