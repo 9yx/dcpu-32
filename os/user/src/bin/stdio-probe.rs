@@ -494,6 +494,8 @@ unsafe fn formatted() {
     assert_eq!(&bytes[..3], b"AB\0");
     assert_eq!(snprintf(address, bytes.len(), c"%C:%.2S".as_ptr(), 67i32, [65i32, 66].as_ptr()), 4);
     assert_eq!(&bytes[..5], b"C:AB\0");
+    assert_eq!(snprintf(address, bytes.len(), c"%lc:%.2ls".as_ptr(), 0xffi32, [0x80i32, 0xfe].as_ptr()), 4);
+    assert_eq!(&bytes[..5], b"\xff:\x80\xfe\0");
     assert_eq!(snprintf(address, bytes.len(), c"%lc".as_ptr(), 0x100i32), -1);
     assert_eq!(__dcpu_errno_location().read(), EILSEQ as i32);
 

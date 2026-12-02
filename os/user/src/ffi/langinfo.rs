@@ -29,7 +29,7 @@ pub const NOEXPR: c_int = 78;
 
 fn value(item: c_int) -> &'static CStr {
     match item {
-        CODESET => c"US-ASCII",
+        CODESET => c"ISO-8859-1",
         D_T_FMT => DATE_TIME,
         D_FMT => DATE,
         T_FMT => TIME,

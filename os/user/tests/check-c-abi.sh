@@ -39,6 +39,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <dirent.h>
 #include <ctype.h>
 #include <wctype.h>
+#include <wchar.h>
 #include <limits.h>
 #include <locale.h>
 #include <langinfo.h>
@@ -153,6 +154,25 @@ _Static_assert(_Generic(&wctrans, wctrans_t (*)(const char *): 1, default: 0) &&
                _Generic(&towlower_l, wint_t (*)(wint_t, locale_t): 1, default: 0) &&
                _Generic(&towupper, wint_t (*)(wint_t): 1, default: 0) &&
                _Generic(&towupper_l, wint_t (*)(wint_t, locale_t): 1, default: 0), "wide case ABI");
+_Static_assert(sizeof(wchar_t) == 4 && sizeof(mbstate_t) == 4 && MB_CUR_MAX == 1, "wide conversion types");
+_Static_assert(_Generic(&btowc, wint_t (*)(int): 1, default: 0) &&
+               _Generic(&wctob, int (*)(wint_t): 1, default: 0) &&
+               _Generic(&mbsinit, int (*)(const mbstate_t *): 1, default: 0) &&
+               _Generic(&mbrlen, size_t (*)(const char *, size_t, mbstate_t *): 1, default: 0) &&
+               _Generic(&mbrtowc, size_t (*)(wchar_t *, const char *, size_t, mbstate_t *): 1, default: 0) &&
+               _Generic(&wcrtomb, size_t (*)(char *, wchar_t, mbstate_t *): 1, default: 0),
+               "single character conversion ABI");
+_Static_assert(_Generic(&mbsrtowcs, size_t (*)(wchar_t *, const char **, size_t, mbstate_t *): 1, default: 0) &&
+               _Generic(&mbsnrtowcs, size_t (*)(wchar_t *, const char **, size_t, size_t, mbstate_t *): 1, default: 0) &&
+               _Generic(&wcsrtombs, size_t (*)(char *, const wchar_t **, size_t, mbstate_t *): 1, default: 0) &&
+               _Generic(&wcsnrtombs, size_t (*)(char *, const wchar_t **, size_t, size_t, mbstate_t *): 1, default: 0),
+               "restartable string conversion ABI");
+_Static_assert(_Generic(&mblen, int (*)(const char *, size_t): 1, default: 0) &&
+               _Generic(&mbtowc, int (*)(wchar_t *, const char *, size_t): 1, default: 0) &&
+               _Generic(&wctomb, int (*)(char *, wchar_t): 1, default: 0) &&
+               _Generic(&mbstowcs, size_t (*)(wchar_t *, const char *, size_t): 1, default: 0) &&
+               _Generic(&wcstombs, size_t (*)(char *, const wchar_t *, size_t): 1, default: 0),
+               "legacy string conversion ABI");
 _Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
                "passwd record ABI");
 _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,

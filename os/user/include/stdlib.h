@@ -3,6 +3,9 @@
 
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <wchar.h>
+
+#define MB_CUR_MAX ((size_t)1)
 
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
@@ -10,6 +13,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+int mblen(const char *s, size_t n);
+int mbtowc(wchar_t *out, const char *s, size_t n);
+int wctomb(char *out, wchar_t wc);
+size_t mbstowcs(wchar_t *out, const char *s, size_t len);
+size_t wcstombs(char *out, const wchar_t *ws, size_t len);
 int atoi(const char *input);
 long atol(const char *input);
 long long atoll(const char *input);

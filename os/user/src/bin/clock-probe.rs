@@ -909,7 +909,7 @@ fn check_langinfo() {
         let errno = ffi::__dcpu_errno_location();
         errno.write(ENOENT as i32);
         for (item, expected) in [
-            (CODESET, b"US-ASCII".as_slice()),
+            (CODESET, b"ISO-8859-1".as_slice()),
             (DAY_7, b"Saturday"),
             (ABDAY_1, b"Sun"),
             (MON_1, b"January"),

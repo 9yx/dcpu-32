@@ -249,10 +249,88 @@ fn wide_character_types() {
     }
 }
 
+fn multibyte_conversions() {
+    let mut state = MbState::default();
+    let mut wide = -1;
+    let mut one = b'?';
+    unsafe {
+        let errno = __dcpu_errno_location();
+        errno.write(ERANGE as i32);
+        for byte in 0..=255u8 {
+            let input = &byte as *const u8;
+            let wc = i32::from(byte);
+            assert_eq!(btowc(wc), wc as Wint);
+            assert_eq!(wctob(wc as Wint), wc);
+            assert_eq!(mbrtowc(&mut wide, input.cast(), 1, &mut state), usize::from(byte != 0));
+            assert_eq!(wide, wc);
+            assert_eq!(wcrtomb((&mut one as *mut u8).cast(), wide, &mut state), 1);
+            assert_eq!(one, byte);
+        }
+        assert_eq!(btowc(-1), WEOF);
+        assert_eq!(wctob(WEOF), -1);
+        assert_eq!(wctob(256), -1);
+        wide = -1;
+        assert_eq!(mbrtowc(&mut wide, c"A".as_ptr(), 0, &mut state), usize::MAX - 1);
+        assert_eq!(mbrlen(c"A".as_ptr(), 0, &mut state), usize::MAX - 1);
+        assert_eq!(mblen(c"A".as_ptr(), 0), -1);
+        assert_eq!(mbtowc(&mut wide, c"A".as_ptr(), 0), -1);
+        assert_eq!(errno.read(), ERANGE as i32);
+        assert_eq!(mbrtowc(&mut wide, ptr::null(), 0, &mut state), 0);
+        assert_eq!(wide, -1);
+        assert_eq!(wcrtomb(ptr::null_mut(), 0x100, &mut state), 1);
+        assert_eq!(mbsinit(&state), 1);
+        assert_eq!(mbsinit(ptr::null()), 1);
+
+        let input = b"A\xff\0";
+        let mut cursor = input.as_ptr().cast::<c_char>();
+        let mut decoded = [-1; 4];
+        assert_eq!(mbsrtowcs(ptr::null_mut(), &mut cursor, 0, &mut state), 2);
+        assert_eq!(cursor, input.as_ptr().cast());
+        assert_eq!(mbsnrtowcs(decoded.as_mut_ptr(), &mut cursor, 1, 4, &mut state), 1);
+        assert_eq!(cursor, input.as_ptr().add(1).cast());
+        assert_eq!(mbsrtowcs(decoded.as_mut_ptr().add(1), &mut cursor, 1, &mut state), 1);
+        assert_eq!(cursor, input.as_ptr().add(2).cast());
+        assert_eq!(mbsrtowcs(decoded.as_mut_ptr().add(2), &mut cursor, 1, &mut state), 0);
+        assert!(cursor.is_null());
+        assert_eq!(decoded, [65, 255, 0, -1]);
+        assert_eq!(mbstowcs(ptr::null_mut(), input.as_ptr().cast(), 0), 2);
+        assert_eq!(mbstowcs(decoded.as_mut_ptr(), input.as_ptr().cast(), 2), 2);
+        assert_eq!(mblen(input.as_ptr().add(1).cast(), 1), 1);
+        assert_eq!(mbtowc(&mut wide, input.as_ptr().add(1).cast(), 1), 1);
+        assert_eq!(wide, 255);
+        assert_eq!(wctomb(ptr::null_mut(), 0x100), 0);
+
+        let mut source = decoded.as_ptr();
+        let mut output = [b'?'; 4];
+        assert_eq!(wcsrtombs(ptr::null_mut(), &mut source, 0, &mut state), 2);
+        assert_eq!(source, decoded.as_ptr());
+        let target = output.as_mut_ptr().cast::<c_char>();
+        assert_eq!(wcsnrtombs(target, &mut source, 1, 4, &mut state), 1);
+        assert_eq!(source, decoded.as_ptr().add(1));
+        assert_eq!(wcsrtombs(target.add(1), &mut source, 2, &mut state), 1);
+        assert!(source.is_null());
+        assert_eq!(&output, b"A\xff\0?");
+        assert_eq!(wcstombs(ptr::null_mut(), decoded.as_ptr(), 0), 2);
+        assert_eq!(wcstombs(target, decoded.as_ptr(), 3), 2);
+        assert_eq!(errno.read(), ERANGE as i32);
+
+        let invalid = [65, 256, 0];
+        let mut source = invalid.as_ptr();
+        assert_eq!(wcsrtombs(ptr::null_mut(), &mut source, 0, &mut state), usize::MAX);
+        assert_eq!(source, invalid.as_ptr());
+        assert_eq!(errno.read(), dcpu32_user::EILSEQ as i32);
+        assert_eq!(wcsrtombs(target, &mut source, 4, &mut state), usize::MAX);
+        assert_eq!(source, invalid.as_ptr().add(1));
+        assert_eq!(wcrtomb(target, -1, &mut state), usize::MAX);
+        assert_eq!(errno.read(), dcpu32_user::EILSEQ as i32);
+    }
+}
+
 fn run() -> i32 {
     copies_and_searches();
     character_types_and_locale();
     wide_character_types();
+    multibyte_conversions();
     bytes_and_tokenization();
     page_boundary();
     errors();

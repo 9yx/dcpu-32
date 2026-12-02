@@ -1,7 +1,7 @@
 //! POSIX byte format parsing and rendering. Argument acquisition is an ABI port.
 use core::{ffi::{c_void, CStr}, slice};
 
-use crate::{format::{Field, Output}, EILSEQ, EINVAL, EOVERFLOW};
+use crate::{encoding::encode_wide, format::{Field, Output}, EILSEQ, EINVAL, EOVERFLOW};
 
 mod float;
 
@@ -332,11 +332,13 @@ unsafe fn render(
         }
         b'p' => field.integer(b'p', value.address() as usize as u64, false, out),
         b'c' => {
-            let value = value.integer() as u32;
-            if matches!(spec.length, Length::Long) && value > 127 {
-                return Err(EILSEQ);
-            }
-            field.text(&[value as u8], out)
+            let value = value.integer() as i32;
+            let byte = if matches!(spec.length, Length::Long) {
+                encode_wide(value).ok_or(EILSEQ)?
+            } else {
+                value as u8
+            };
+            field.text(&[byte], out)
         }
         b's' if kind == Kind::WideString => unsafe { wide_text(field, value.address().cast(), out) },
         b's' => field.text(unsafe { string(value.address().cast(), field.precision) }, out),
@@ -372,9 +374,7 @@ unsafe fn wide_text(field: Field, pointer: *const i32, out: &mut impl Output<Err
         if value == 0 {
             break;
         }
-        if !(1..=127).contains(&value) {
-            return Err(EILSEQ);
-        }
+        encode_wide(value).ok_or(EILSEQ)?;
         length += 1;
     }
     field.render(b"", length, false, out, |out| {
