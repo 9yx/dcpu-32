@@ -36,6 +36,8 @@ mod message_queues;
 pub use message_queues::MessageQueueService;
 mod semaphore_sets;
 pub use semaphore_sets::SemaphoreSetService;
+mod shared_memory;
+pub use shared_memory::SharedMemoryService;
 mod file_mapping;
 mod named_semaphores;
 mod pipe_io;
@@ -144,6 +146,8 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     pending_io: u32,
     message_queues: Option<&'a mut MessageQueueService>,
     semaphore_sets: Option<&'a mut SemaphoreSetService>,
+    shared_memory: Option<&'a mut SharedMemoryService>,
+    shared_exec_prepared: Option<u32>,
     terminal_waiters: u32,
     terminal_writers: u32,
     terminal_drainers: u32,
@@ -201,6 +205,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             pending_io: 0,
             message_queues: None,
             semaphore_sets: None,
+            shared_memory: None,
+            shared_exec_prepared: None,
             terminal_waiters: 0,
             terminal_writers: 0,
             terminal_drainers: 0,
@@ -271,6 +277,25 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.semaphore_sets = Some(sets);
     }
 
+    pub fn install_shared_memory(&mut self, service: &'a mut SharedMemoryService) {
+        self.shared_memory = Some(service);
+    }
+
+    /// Publish lifecycle changes after the kernel accepts the prepared reply.
+    pub fn complete_shared_memory_reply(&mut self, caller: u32, request: Message, reply: Message) -> Result<(), u32> {
+        let exec = self.shared_exec_prepared.take() == Some(caller);
+        let Some(service) = &mut self.shared_memory else { return Ok(()) };
+        if reply[0] == 0 {
+            if request[0] == FORK {
+                service.inherit(caller, reply[1])?;
+            } else if exec {
+                let slot = task_slot(caller).ok_or(EINVAL)?;
+                service.address_space_released(caller, self.processes[slot].credentials);
+            }
+        }
+        Ok(())
+    }
+
     pub const fn with_poll_clock(mut self, clock: fn() -> Result<u64, u32>) -> Self {
         self.poll_clock = clock;
         self
@@ -295,6 +320,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         mut put: impl FnMut(u8),
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
+        self.shared_exec_prepared = None;
         self.fs.begin_request();
         self.terminal.service_output(&mut put);
         let reply = self.dispatch_request(caller, request, &mut put, get);
@@ -357,6 +383,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         if process.pid != caller {
             return Some([EINVAL, 0, 0, 0]);
+        }
+        if SharedMemoryService::handles(operation) {
+            let Some(service) = &mut self.shared_memory else {
+                return Some([ENOSYS, 0, 0, 0]);
+            };
+            return Some(service.request(caller, process.credentials, request, self.copy_input, self.copy_caller));
         }
         if SemaphoreSetService::handles(operation) {
             let Some(sets) = &mut self.semaphore_sets else {
@@ -576,6 +608,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             credentials: &mut process.credentials,
             pathname: &mut process.pathname,
             exec: &mut process.exec,
+            shared_exec_prepared: &mut self.shared_exec_prepared,
             fifo_wait: &mut process.fifo_wait,
             process_pins,
             exec_caller: self.exec_caller,
@@ -663,6 +696,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 }
                 if let Some(sets) = &mut self.semaphore_sets {
                     sets.process_exited(pid);
+                }
+                if let Some(service) = &mut self.shared_memory {
+                    service.address_space_released(pid, process.credentials);
                 }
                 self.pending_io &= !(1 << slot);
                 self.terminal_waiters &= !(1 << slot);
@@ -920,6 +956,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     credentials: &'a mut Credentials,
     pathname: &'a mut Pathname,
     exec: &'a mut ExecTransfer,
+    shared_exec_prepared: &'a mut Option<u32>,
     fifo_wait: &'a mut Option<FifoOpenWait>,
     process_pins: u32,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
@@ -1281,7 +1318,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 (self.exec_caller)(caller, elf, args)
             })?;
             if let Some(file) = prepared {
-                self.commit_exec(file);
+                self.commit_exec(caller, file);
             }
             return Ok(0);
         }
@@ -1351,11 +1388,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             file, args, self.fs, self.credentials, self.scratch,
             |elf, args| (self.exec_caller)(caller, elf, args),
         )?;
-        self.commit_exec(identity);
+        self.commit_exec(caller, identity);
         Ok(())
     }
 
-    fn commit_exec(&mut self, file: FileAccess) {
+    fn commit_exec(&mut self, caller: u32, file: FileAccess) {
+        *self.shared_exec_prepared = Some(caller);
         self.descriptors.close_on_exec(self.files);
         self.credentials.after_exec(file);
         self.exec.reset(self.fs);

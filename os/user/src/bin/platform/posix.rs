@@ -3,6 +3,8 @@
 use dcpu32_os_abi::IO_BUFFER_MAX;
 use dcpu32_user::server::MessageQueueService;
 use dcpu32_user::server::SemaphoreSetService;
+use dcpu32_user::server::SharedMemoryService;
+use dcpu32_user::vm;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
@@ -20,6 +22,18 @@ static mut DEVICE_SESSION: Session<StandardDevices> =
 static mut TERMINAL_CONNECTION: TerminalConnection = TerminalConnection::new();
 static mut MESSAGE_QUEUES: MessageQueueService = MessageQueueService::new(|| clock_gettime(CLOCK_REALTIME));
 static mut SEMAPHORE_SETS: SemaphoreSetService = SemaphoreSetService::new(|| clock_gettime(CLOCK_REALTIME));
+static mut SHARED_MEMORY: SharedMemoryService = SharedMemoryService::new(
+    || clock_gettime(CLOCK_REALTIME),
+    |length| unsafe {
+        vm::mmap(core::ptr::null_mut(), length as usize, vm::PROT_READ | vm::PROT_WRITE,
+            vm::MAP_SHARED | vm::MAP_ANONYMOUS, -1, 0)
+    }.map(|address| address as u32),
+    |storage, length| unsafe { vm::munmap(storage as *mut u8, length as usize) },
+    |caller, mapping| vm::alias_anonymous_caller(
+        caller, mapping.storage, mapping.length, mapping.address, mapping.writable,
+    ),
+    vm::detach_anonymous_caller,
+);
 static mut DEVICE_MOUNT: ArchiveMount<'static> = ArchiveMount::devices(
     unsafe { &mut *core::ptr::addr_of_mut!(DEVICE_FRAME) },
     exchange_devices,
@@ -103,6 +117,7 @@ fn reply_to_client(caller: u32, words: Message) -> bool {
 pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool) -> i32 {
     server.install_message_queues(unsafe { &mut *core::ptr::addr_of_mut!(MESSAGE_QUEUES) });
     server.install_semaphore_sets(unsafe { &mut *core::ptr::addr_of_mut!(SEMAPHORE_SETS) });
+    server.install_shared_memory(unsafe { &mut *core::ptr::addr_of_mut!(SHARED_MEMORY) });
     let devices = unsafe { &mut *core::ptr::addr_of_mut!(DEVICE_MOUNT) };
     if graphics_boot {
         unsafe { USE_GRAPHICS_ENDPOINT = true };
@@ -150,6 +165,11 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 };
                 if !sent {
                     return 1;
+                }
+                if let Some(words) = response {
+                    if server.complete_shared_memory_reply(caller, request, words).is_err() {
+                        return 1;
+                    }
                 }
             }
             ServerEvent::Exit(pid) => {

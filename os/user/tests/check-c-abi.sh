@@ -93,6 +93,7 @@ _Static_assert(_Generic(&swab, void (*)(const void *, void *, ssize_t): 1, defau
 #include <sys/ipc.h>
 #include <sys/msg.h>
 #include <sys/sem.h>
+#include <sys/shm.h>
 _Static_assert(_Generic(&ftok, key_t (*)(const char *, int): 1, default: 0) &&
                sizeof(key_t) == 4 && IPC_PRIVATE == 0, "XSI IPC key ABI");
 _Static_assert(sizeof(struct msqid_ds) == 64 &&
@@ -110,6 +111,14 @@ _Static_assert(sizeof(struct sembuf) == 6 &&
                _Generic(&semop, int (*)(int, struct sembuf *, size_t): 1, default: 0) &&
                _Generic(&semctl, int (*)(int, int, int, ...): 1, default: 0),
                "XSI semaphore ABI");
+_Static_assert(sizeof(struct shmid_ds) == 64 &&
+               __builtin_offsetof(struct shmid_ds, shm_nattch) == 32 &&
+               __builtin_offsetof(struct shmid_ds, shm_atime) == 40 &&
+               _Generic(&shmget, int (*)(key_t, size_t, int): 1, default: 0) &&
+               _Generic(&shmat, void *(*)(int, const void *, int): 1, default: 0) &&
+               _Generic(&shmdt, int (*)(const void *): 1, default: 0) &&
+               _Generic(&shmctl, int (*)(int, int, struct shmid_ds *): 1, default: 0),
+               "XSI shared memory ABI");
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <time.h>

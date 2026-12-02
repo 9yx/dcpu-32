@@ -256,6 +256,15 @@ pub(crate) const SEM_SETALL: u32 = 17;
 pub(crate) const SEM_ALTER_COUNT: u32 = 18;
 pub(crate) const SEM_STATUS_BYTES: usize = 40;
 pub(crate) const SEM_OP_BYTES: usize = 6;
+pub(crate) const SYSV_SHM_GET: u32 = 156;
+pub(crate) const SYSV_SHM_ATTACH: u32 = 157;
+pub(crate) const SYSV_SHM_DETACH: u32 = 158;
+pub(crate) const SYSV_SHM_STATUS: u32 = 159;
+pub(crate) const SYSV_SHM_SET: u32 = 160;
+pub(crate) const SYSV_SHM_REMOVE: u32 = 161;
+pub(crate) const SYSV_SHM_RDONLY: u32 = 0o10000;
+pub(crate) const SYSV_SHM_RND: u32 = 0o20000;
+pub(crate) const SYSV_SHM_STATUS_BYTES: usize = 64;
 // Mode, initial value, number of already mapped inodes, inode list, then name.
 pub(crate) const SEM_OPEN_HEADER: usize = 12;
 pub(crate) const SEM_OPEN_BYTES: usize =

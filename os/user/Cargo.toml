@@ -151,6 +151,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "shm-probe"
+path = "src/bin/shm-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "exec-probe"
 path = "src/bin/exec-probe.rs"
 test = false

@@ -160,6 +160,19 @@ pub fn borrow_shared_caller(
     if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
 }
 
+pub fn alias_anonymous_caller(
+    caller: u32, source: u32, length: u32, destination: Option<u32>, writable: bool,
+) -> Result<u32, u32> {
+    invoke(
+        dcpu32_os_abi::vm::ALIAS_ANONYMOUS_CALLER, caller as *mut u8,
+        [source, length, destination.unwrap_or(0), PROT_READ | if writable { PROT_WRITE } else { 0 }],
+    )
+}
+
+pub fn detach_anonymous_caller(caller: u32, address: u32, length: u32) -> Result<(), u32> {
+    invoke(dcpu32_os_abi::vm::DETACH_ANONYMOUS_CALLER, caller as *mut u8, [address, length, 0, 0]).map(|_| ())
+}
+
 /// Inspect the caller's mappings and collect pending file timestamp updates.
 pub fn shared_leases_caller(caller: u32, address: u32, length: u32) -> Result<(u64, u64), u32> {
     let reply = crate::transport::invoke(SHARED_LEASES_CALLER, caller, [address, length, 1, 0]);

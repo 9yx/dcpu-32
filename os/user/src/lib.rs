@@ -40,6 +40,8 @@ pub mod message_queue;
 pub mod semaphore_set;
 pub mod shared_memory;
 #[cfg(target_arch = "dcpu32")]
+pub mod sysv_shared_memory;
+#[cfg(target_arch = "dcpu32")]
 pub mod sysv_semaphore;
 mod sysv_ipc;
 #[cfg(target_arch = "dcpu32")]
