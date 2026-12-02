@@ -403,6 +403,37 @@ fn check_process_limit() {
     assert_eq!(waitpid(recycled, 0), Ok((recycled, 0)));
 }
 
+fn check_sched_yield() {
+    use core::{ptr, sync::atomic::{AtomicU32, Ordering::SeqCst}};
+    use dcpu32_user::{
+        process::sched_yield,
+        vm::{mmap, munmap, MAP_ANONYMOUS, MAP_SHARED, PAGE_SIZE, PROT_READ, PROT_WRITE},
+    };
+
+    let length = PAGE_SIZE as usize;
+    let shared = unsafe {
+        mmap(ptr::null_mut(), length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0)
+    }.unwrap();
+    let phase = unsafe { &*shared.cast::<AtomicU32>() };
+    let child = fork().unwrap();
+    if child == 0 {
+        while phase.load(SeqCst) == 0 {
+            sched_yield().unwrap();
+        }
+        phase.store(2, SeqCst);
+        assert_eq!(ffi::sched_yield(), 0);
+        exit(0);
+    }
+
+    assert_eq!(phase.load(SeqCst), 0);
+    phase.store(1, SeqCst);
+    assert_eq!(ffi::sched_yield(), 0);
+    assert_eq!(phase.load(SeqCst), 2);
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(sched_yield(), Ok(()));
+    unsafe { munmap(shared, length) }.unwrap();
+}
+
 fn run() -> i32 {
     const ECHILD: u32 = 10;
     let private = addr_of_mut!(PRIVATE);
@@ -446,6 +477,7 @@ fn run() -> i32 {
     assert_eq!(waitpid(child, WNOHANG), Err(ECHILD));
     assert_eq!(waitpid(-1, 0), Ok((second, 11)));
     assert_eq!(waitpid(-1, WNOHANG), Err(ECHILD));
+    check_sched_yield();
     check_groups();
     check_signals();
     check_kill();

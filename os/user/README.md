@@ -789,6 +789,8 @@ POSIX-служба разрешает компоненты от рабочего
 
 ## Приоритет процессов
 
+`sched_yield()` из `<sched.h>` добровольно передаёт процессор следующей готовой задаче. Если других готовых задач нет, вызов сразу возвращается. В Rust используйте `dcpu32_user::process::sched_yield`. Задержка не ставится в очередь таймера. [Гостевая проверка](src/bin/fork-probe.rs) · [POSIX sched_yield](https://pubs.opengroup.org/onlinepubs/9799919799/functions/sched_yield.html)
+
 `getpriority` и `setpriority` доступны в C через `<sys/resource.h>`, а `nice` через `<unistd.h>`. В Rust все три функции находятся в `dcpu32_user::resource`. Селекторы `PRIO_PROCESS`, `PRIO_PGRP` и `PRIO_USER` выбирают процесс, группу или эффективный UID. Идентификатор 0 означает текущий процесс, его группу или его эффективный UID. Для нескольких процессов `getpriority` возвращает наименьшее значение nice. В C обнулите `errno` перед `getpriority` или `nice`, чтобы отличить успешный результат `-1` от ошибки. [POSIX getpriority](https://pubs.opengroup.org/onlinepubs/9799919799/functions/getpriority.html) · [POSIX nice](https://pubs.opengroup.org/onlinepubs/9799919799/functions/nice.html)
 
 Значение nice начинается с 0 и ограничено диапазоном от −20 до 19. Меньшее число даёт более длинный квант. Процесс с эффективным UID 0 может уменьшать nice, а обычный процесс может повышать его для целей, чей эффективный UID совпадает с его реальным или эффективным UID. `fork` наследует nice, `exec` сохраняет его. Квант составляет от 2400 до 18000 мкс, а ближайший срок таймера может его сократить. [Правила выбора процесса](../kernel/src/scheduler/process.rs) · [Расчёт кванта](../kernel/src/scheduler/clock.rs) · [Гостевой тест](src/bin/clock-probe.rs)

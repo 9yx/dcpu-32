@@ -419,6 +419,11 @@ pub extern "C" fn killpg(group: c_int, number: c_int) -> c_int {
     status_result(crate::signal::killpg(group, number))
 }
 
+#[no_mangle]
+pub extern "C" fn sched_yield() -> c_int {
+    status_result(crate::process::sched_yield())
+}
+
 /// # Safety
 /// A positive count requires that many pollfd entries with valid input fields
 /// and writable revents fields.

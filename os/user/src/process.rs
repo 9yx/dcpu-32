@@ -1,4 +1,4 @@
-//! Process snapshots obtained without walking live task slots one at a time.
+//! Process scheduling and snapshots.
 pub use dcpu32_os_abi::{process::ProcessStatus, MAX_TASKS};
 pub use dcpu32_os_abi::process::{ProcessDetail, WaitChannel, ARGUMENT_BYTES, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED};
 #[cfg(target_arch = "dcpu32")]
@@ -30,6 +30,13 @@ pub fn arguments(pid: u32, output: &mut [u8]) -> Result<usize, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn snapshot(output: &mut [ProcessStatus]) -> Result<usize, u32> {
     snapshot_inner(output, SNAPSHOT_WITH_GROUPS, RECORD_BYTES)
+}
+
+/// Give the next runnable task a turn without arming a timer.
+#[cfg(target_arch = "dcpu32")]
+pub fn sched_yield() -> Result<(), u32> {
+    // The kernel rotates on syscall return even for a zero-duration sleep.
+    crate::time::nanosleep(crate::stat::Timespec::default(), None)
 }
 
 /// Include the mapped virtual address space size in each returned record.

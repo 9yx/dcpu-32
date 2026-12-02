@@ -63,6 +63,9 @@ _Static_assert(_Generic(htobe16(0), uint16_t: 1, default: 0) &&
 #include <grp.h>
 #include <pwd.h>
 #include <pthread.h>
+#include <sched.h>
+_Static_assert(_Generic(&sched_yield, int (*)(void): 1, default: 0) &&
+               sizeof(struct sched_param) == sizeof(int), "base scheduling ABI");
 #include <search.h>
 #include <signal.h>
 
