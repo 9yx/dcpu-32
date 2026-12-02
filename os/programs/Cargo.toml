@@ -141,6 +141,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "tsort"
+test = false
+bench = false
+
+[[bin]]
 name = "uniq"
 test = false
 bench = false
