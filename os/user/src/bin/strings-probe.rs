@@ -60,6 +60,26 @@ fn copies_and_searches() {
     assert_eq!(ffs(0), 0);
     assert_eq!(ffs(i32::MIN), 32);
     assert_eq!(ffs(6), 2);
+    for (value, bit) in [(0, 0), (i32::MIN, 32), (6, 2)] {
+        assert_eq!(ffsl(core::hint::black_box(value)), bit);
+    }
+    for (value, bit) in [(0, 0), (i64::MIN, 64), (1 << 32, 33), (6, 2), (-12, 3)] {
+        assert_eq!(ffsll(core::hint::black_box(value)), bit);
+    }
+
+    #[repr(align(2))]
+    struct Aligned([u8; 8]);
+    let source = Aligned(*b"!abcdef!");
+    let mut swapped = Aligned(*b"!!!!!!!!");
+    unsafe {
+        swab(source.0.as_ptr().add(1).cast(), swapped.0.as_mut_ptr().add(1).cast(), 5);
+        assert_eq!(&swapped.0, b"!badc!!!");
+        swab(source.0.as_ptr().add(1).cast(), swapped.0.as_mut_ptr().add(1).cast(), 6);
+        assert_eq!(&swapped.0, b"!badcfe!");
+        for count in [isize::MIN, -1, 0, 1] {
+            swab(ptr::null(), ptr::null_mut(), core::hint::black_box(count));
+        }
+    }
 }
 
 fn regex_syntax() {

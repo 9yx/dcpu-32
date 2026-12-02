@@ -74,6 +74,9 @@ _Static_assert(_Generic(&psignal, void (*)(int, const char *): 1, default: 0) &&
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+_Static_assert(_Generic(&swab, void (*)(const void *, void *, ssize_t): 1, default: 0) &&
+               _Generic(&ffsl, int (*)(long): 1, default: 0) &&
+               _Generic(&ffsll, int (*)(long long): 1, default: 0), "swab and bit scan ABI");
 #include <spawn.h>
 #include <dirent.h>
 #include <ctype.h>

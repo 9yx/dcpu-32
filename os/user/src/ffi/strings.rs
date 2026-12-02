@@ -1,6 +1,6 @@
 //! Byte-oriented C string functions and C-locale comparisons.
 use core::{
-    ffi::{c_char, c_int, c_void},
+    ffi::{c_char, c_int, c_long, c_longlong, c_void},
     ptr, slice,
     sync::atomic::{AtomicPtr, Ordering::Relaxed},
 };
@@ -82,6 +82,35 @@ pub unsafe extern "C" fn strncasecmp_l(
 #[no_mangle]
 pub extern "C" fn ffs(value: c_int) -> c_int {
     if value == 0 { 0 } else { value.trailing_zeros() as c_int + 1 }
+}
+
+#[no_mangle]
+pub extern "C" fn ffsl(value: c_long) -> c_int {
+    ffs(value)
+}
+
+#[no_mangle]
+pub extern "C" fn ffsll(value: c_longlong) -> c_int {
+    if value == 0 { 0 } else { value.trailing_zeros() as c_int + 1 }
+}
+
+/// # Safety
+/// For a count of at least two, the complete byte pairs must be readable in
+/// the source and writable in the destination. The ranges must not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn swab(src: *const c_void, dst: *mut c_void, count: isize) {
+    if count < 2 {
+        return;
+    }
+    let src = src.cast::<u8>();
+    let dst = dst.cast::<u8>();
+    let count = (count as usize) & !1;
+    for offset in (0..count).step_by(2) {
+        unsafe {
+            dst.add(offset).write(src.add(offset + 1).read());
+            dst.add(offset + 1).write(src.add(offset).read());
+        }
+    }
 }
 
 #[no_mangle]
