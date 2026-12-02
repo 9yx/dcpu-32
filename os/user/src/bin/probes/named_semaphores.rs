@@ -47,6 +47,45 @@ fn lifecycle_and_permissions() {
     shm_unlink(name).unwrap();
 }
 
+fn thread_references() {
+    const NAME: &[u8] = b"/thread-semaphore";
+    extern "C" fn reopen(expected: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        for _ in 0..24 {
+            let reference = NamedSemaphore::open(NAME, 0, 0, 0).unwrap();
+            assert!(ptr::eq(&*reference, expected.cast::<Semaphore>()));
+            reference.post().unwrap();
+        }
+        ptr::null_mut()
+    }
+    extern "C" fn replace(_: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        NamedSemaphore::unlink(NAME).unwrap();
+        let replacement = NamedSemaphore::open(NAME, CREATE, 0o600, 7).unwrap();
+        assert_eq!(replacement.value(), 7);
+        ptr::null_mut()
+    }
+
+    let original = NamedSemaphore::open(NAME, CREATE, 0o600, 0).unwrap();
+    let address = ptr::from_ref(&*original).cast_mut().cast();
+    let mut threads = [0; 2];
+    unsafe {
+        for thread in &mut threads {
+            assert_eq!(ffi::pthread_create(thread, ptr::null(), reopen, address), 0);
+        }
+        for thread in threads {
+            assert_eq!(ffi::pthread_join(thread, ptr::null_mut()), 0);
+        }
+        let mut thread = 0;
+        assert_eq!(ffi::pthread_create(&mut thread, ptr::null(), replace, ptr::null_mut()), 0);
+        assert_eq!(ffi::pthread_join(thread, ptr::null_mut()), 0);
+    }
+    let replacement = NamedSemaphore::open(NAME, 0, 0, 0).unwrap();
+    assert!(!ptr::eq(&*replacement, &*original));
+    assert_eq!(original.value(), 48);
+    original.try_wait().unwrap();
+    assert_eq!(replacement.value(), 7);
+    NamedSemaphore::unlink(NAME).unwrap();
+}
+
 fn c_open_close_and_wait() {
     let name = c"/variadic-semaphore";
     unsafe {
@@ -117,6 +156,7 @@ pub(super) fn check() {
     assert_eq!(sysconf(SC_SEM_VALUE_MAX), Ok(Some(SEM_VALUE_MAX as i32)));
     assert_eq!(sysconf(SC_SEM_NSEMS_MAX), Ok(Some(16)));
     lifecycle_and_permissions();
+    thread_references();
     c_open_close_and_wait();
     exclusive_and_failed_creation();
 }

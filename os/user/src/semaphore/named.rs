@@ -55,15 +55,14 @@ impl Entry {
 
 struct Registry(UnsafeCell<[Entry; FILES]>);
 
-// Guests have one thread per address space. The helper masks signals for the
-// duration of each borrow, including when a syscall schedules another process.
+// with_registry serializes all borrows with each other and with the fork snapshot.
 unsafe impl Sync for Registry {}
 
 static REGISTRY: Registry = Registry(UnsafeCell::new([Entry::EMPTY; FILES]));
 
 fn with_registry<T>(operation: impl FnOnce(&mut [Entry; FILES]) -> Result<T, u32>) -> Result<T, u32> {
     let previous = sigprocmask(SIG_BLOCK, Some(sigfillset()))?;
-    let result = operation(unsafe { &mut *REGISTRY.0.get() });
+    let result = crate::allocator::with_heap_lock(|| operation(unsafe { &mut *REGISTRY.0.get() }));
     sigprocmask(SIG_SETMASK, Some(previous)).expect("restore named semaphore signal mask");
     result
 }
