@@ -9,7 +9,7 @@ use crate::{
     dirent::{DT_DIR, DT_LNK, DT_REG},
     stat::{Stat, TimeUpdate, Timespec, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, S_ISGID},
     tmpfs::{TmpFs, TmpNode},
-    EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTSUP, ENXIO, EOVERFLOW, EPERM,
+    EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENXIO, EOVERFLOW, EPERM,
     O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_TRUNC,
 };
 
@@ -278,9 +278,6 @@ impl Tree for TmpExport<'_> {
             None
         };
         let mode = if let Some(mode) = request.mode {
-            if self.fs.is_symlink(node) {
-                return Err(ENOTSUP);
-            }
             let access = FileAccess { gid: owners.map_or(access.gid, |(_, gid)| gid), ..access };
             Some(self.subject.change_mode(access, mode)?)
         } else {

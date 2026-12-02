@@ -1015,10 +1015,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         if file.entry.is_directory() && request.size.is_some() {
             return Err(EISDIR);
         }
-        if file.entry.is_symlink() && (request.size.is_some() || request.mode.is_some()) {
-            return Err(EINVAL);
-        }
-        if file.entry.is_fifo() && request.size.is_some() {
+        if request.size.is_some() && (file.entry.is_symlink() || file.entry.is_fifo()) {
             return Err(EINVAL);
         }
         if request.size.is_some()

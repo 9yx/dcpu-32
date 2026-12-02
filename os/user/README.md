@@ -171,7 +171,7 @@ XSI-вызовы `mknod(path, S_IFIFO | mode, 0)` и `mknodat(dirfd, path, S_IFI
 
 `access(path, R_OK | W_OK)` проверяет права на момент вызова. Для проверки существования передайте `F_OK`. `access` и `faccessat` без флагов используют реальные UID и GID для всего пути. `faccessat` с `AT_EACCESS` использует эффективные идентификаторы.
 
-В Rust функции экспортирует `dcpu32_user`. В C работа с идентификаторами и `access` объявлены в [unistd.h](include/unistd.h), `setgroups` в [grp.h](include/grp.h), режимы файлов и `umask` в [sys/stat.h](include/sys/stat.h), а `O_SEARCH` и `AT_EACCESS` в [fcntl.h](include/fcntl.h). Изменение режима символьной ссылки пока отсутствует. [Правила доступа](src/credentials.rs) · [Гостевые проверки](src/bin/tmpfs-probe.rs)
+В Rust функции экспортирует `dcpu32_user`. В C работа с идентификаторами и `access` объявлены в [unistd.h](include/unistd.h), `setgroups` в [grp.h](include/grp.h), режимы файлов и `umask` в [sys/stat.h](include/sys/stat.h), а `O_SEARCH` и `AT_EACCESS` в [fcntl.h](include/fcntl.h). `fchmodat(dirfd, path, mode, AT_SYMLINK_NOFOLLOW)` меняет режим и `ctime` самой символьной ссылки на tmpfs и записываемом exFAT. Права проверяются по владельцу ссылки, метаданные цели сохраняются. Режим ссылки виден через `lstat()` и не влияет на переход к цели. [Правила доступа](src/credentials.rs) · [Гостевые проверки](src/bin/tmpfs-probe.rs)
 
 ### Поиск учётной записи
 

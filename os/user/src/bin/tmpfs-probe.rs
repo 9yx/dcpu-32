@@ -1044,10 +1044,27 @@ fn check_file_times(root: i32) {
     clock_settime(CLOCK_REALTIME, later).unwrap();
     futimens(file, keep).unwrap();
     assert_eq!(fstat(file).unwrap().st_ctim, now);
+    let before_chmod = lstat(b"timed-link").unwrap();
+    assert_eq!(
+        unsafe { ffi::fchmodat(root, c"timed-link".as_ptr(), 0, AT_SYMLINK_NOFOLLOW as i32) },
+        0,
+    );
+    let restricted_link = lstat(b"timed-link").unwrap();
+    assert_eq!(restricted_link.st_mode, dcpu32_user::stat::S_IFLNK);
+    assert_eq!(restricted_link.st_atim, before_chmod.st_atim);
+    assert_eq!(restricted_link.st_mtim, before_chmod.st_mtim);
+    assert_eq!(restricted_link.st_ctim, later);
+    assert_eq!(stat(b"timed-link"), Ok(updated));
 
     let child = fork().unwrap();
     if child == 0 {
         setuid(1234).unwrap();
+        assert_eq!(
+            dcpu32_user::fchmodat(root, b"timed-link", 0o777, AT_SYMLINK_NOFOLLOW),
+            Err(EPERM),
+        );
+        let link = lstat(b"timed-link").unwrap();
+        assert_eq!((link.st_mode, link.st_ctim), (restricted_link.st_mode, later));
         assert_eq!(futimens(file, Some(explicit)), Err(EPERM));
         assert_eq!(futimens(file, Some([update_now, omit])), Err(EPERM));
         assert_eq!(futimens(private, None), Err(EACCES));

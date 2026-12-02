@@ -1497,11 +1497,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             CHMODAT if second & !AT_SYMLINK_NOFOLLOW == 0 => {
                 let policy = if second == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
                 pathname::with_entry(self.fs, &base, subject, path, policy, |fs, found| {
-                    let node = found.existing()?;
-                    if fs.is_symlink(node) {
-                        return Err(crate::ENOTSUP);
-                    }
-                    fs.chmod(node, found.remote_object(), self.credentials, first).map(|()| 0)
+                    fs.chmod(found.existing()?, found.remote_object(), self.credentials, first)
+                        .map(|()| 0)
                 })
             }
             FCHOWNAT if (header >> 16) & !AT_SYMLINK_NOFOLLOW == 0 => {
