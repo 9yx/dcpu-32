@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
-use dcpu32_user::{read, PIPE_BUF};
+use dcpu32_user::read;
 
 const NAME: &[u8] = b"cat";
 
@@ -10,7 +10,7 @@ dcpu32_programs::entry!(run);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();
-    let mut buffer = [0; PIPE_BUF];
+    let mut buffer = [0; 4096];
     let mut unbuffered = false;
     while let Some(option) = args.peek().copied().filter(|arg| arg.len() > 1 && arg[0] == b'-') {
         args.next();

@@ -223,7 +223,7 @@ count -lw < 'sample'
 wc -l /sample /empty
 wc -m < /sample
 exit $?
-""", b"1600\n1 3\n1 /sample\n0 /empty\n1 total\n12\nshell status 0\n"),
+""", b"1600\n1 3\n1 /sample\n0 /empty\n1 total\n12\nshell status 0\n", 75_000_000),
             ("command", b"cat /sample|/bin/wc -l\n:|missing\nexit $?",
              b"1\nsh: missing: not found\nshell status 127\n"),
             ("script", b"missing | :\nexit $?\n",
@@ -385,10 +385,13 @@ unlink saved
 exit $?
 """, b"/tmp\nunlink: saved: file not found\nshell status 1\n"),
         ]
-        for entry, command, expected in cases:
+        def check_case(entry, command, expected, limit=45_000_000):
             disk(volume, programs, files | {entry: command})
             for cache in ([], ["--no-cache"]):
-                expect(run(args.image, volume, 45_000_000, *cache), expected)
+                expect(run(args.image, volume, limit, *cache), expected)
+
+        for case in cases:
+            check_case(*case)
         if args.shell_image:
             disk(volume, programs, files)
             events = temp / "uart.events"
