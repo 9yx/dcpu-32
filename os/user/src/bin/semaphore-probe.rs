@@ -184,6 +184,13 @@ unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core:
     assert_eq!(access(b"/tmp/worker-io", W_OK), Err(EACCES));
     fchownat(dir, b"worker-io", u32::MAX, 43, 0).unwrap();
     dcpu32_user::fchmodat(dir, b"worker-io", 0o604, 0).unwrap();
+    let accessed = Timespec::new(-7, 123);
+    let modified = Timespec::new(4_400_000_123, 456);
+    dcpu32_user::futimens(original, Some([accessed; 2])).unwrap();
+    let omit = Timespec::new(0, dcpu32_user::stat::UTIME_OMIT);
+    dcpu32_user::utimensat(dir, b"worker-io", Some([omit, modified]), 0).unwrap();
+    let metadata = dcpu32_user::fstat(original).unwrap();
+    assert_eq!((metadata.st_atim, metadata.st_mtim), (accessed, modified));
     close(dir).unwrap();
     let fd = dcpu32_user::dup3(original, 21, dcpu32_user::O_CLOEXEC).unwrap();
     assert_eq!(dcpu32_user::fcntl(fd, dcpu32_user::F_GETFD, 0), Ok(dcpu32_user::FD_CLOEXEC as i32));
@@ -274,6 +281,10 @@ fn check_worker() {
     assert_eq!(dcpu32_user::fstat(fd).unwrap().st_mode & 0o777, 0o604);
     unsafe extern "C" fn nonowner(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
         let fd = unsafe { *argument.cast::<i32>() };
+        let before = dcpu32_user::fstat(fd).unwrap();
+        let times = Some([Timespec::new(1, 0); 2]);
+        assert_eq!(dcpu32_user::futimens(fd, times), Err(dcpu32_user::EPERM));
+        assert_eq!(dcpu32_user::fstat(fd).unwrap(), before);
         assert_eq!(dcpu32_user::fchown(fd, 11, u32::MAX), Err(dcpu32_user::EPERM));
         assert_eq!(dcpu32_user::chown(b"/tmp/worker-io", 11, u32::MAX), Err(dcpu32_user::EPERM));
         assert_eq!(dcpu32_user::fchmod(fd, 0o777), Err(dcpu32_user::EPERM));
