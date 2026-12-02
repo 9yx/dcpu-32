@@ -19,18 +19,14 @@ fn run(start: &Startup<'_>) -> i32 {
     let (Some(operand), None) = (args.next(), args.next()) else {
         return usage();
     };
-    let seconds = core::str::from_utf8(operand)
-        .ok()
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|_| !operand.starts_with(b"-"));
-    let Some(seconds) = seconds else {
+    let Some(duration) = duration(operand) else {
         return usage();
     };
     if sigaction(SIGALRM, Some(SigAction::handler(alarm_received, 0, 0))).is_err() {
         diagnostic(b"sleep", b"", b"cannot install alarm handler");
         return 1;
     }
-    match nanosleep(Timespec::new(seconds, 0), None) {
+    match nanosleep(duration, None) {
         Ok(()) => 0,
         Err(EOVERFLOW) => {
             diagnostic(b"sleep", operand, b"duration is too large");
@@ -41,6 +37,36 @@ fn run(start: &Startup<'_>) -> i32 {
             1
         }
     }
+}
+
+fn duration(operand: &[u8]) -> Option<Timespec> {
+    let digits = operand.strip_prefix(b"+").unwrap_or(operand);
+    let mut parts = digits.splitn(2, |&byte| byte == b'.');
+    let whole = parts.next()?;
+    let fraction = parts.next().unwrap_or_default();
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut seconds = 0i64;
+    for &byte in whole {
+        if !byte.is_ascii_digit() { return None; }
+        seconds = seconds.checked_mul(10)?.checked_add(i64::from(byte - b'0'))?;
+    }
+    let mut nanos = 0;
+    let mut place = 100_000_000;
+    let mut round_up = false;
+    for &byte in fraction {
+        if !byte.is_ascii_digit() { return None; }
+        nanos += i32::from(byte - b'0') * place;
+        round_up |= place == 0 && byte != b'0';
+        place /= 10;
+    }
+    nanos += i32::from(round_up);
+    if nanos == 1_000_000_000 {
+        seconds = seconds.checked_add(1)?;
+        nanos = 0;
+    }
+    Some(Timespec::new(seconds, nanos))
 }
 
 extern "C" fn alarm_received(_: i32) {

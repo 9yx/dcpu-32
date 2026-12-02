@@ -21,6 +21,10 @@ sleep 1 2
 printf 'extra=%s\n' "$?"
 sleep 9223372036854775807
 printf 'overflow=%s\n' "$?"
+sleep 0.1.2
+printf 'bad-fraction=%s\n' "$?"
+time -p sleep .1250000001
+printf 'fraction=%s\n' "$?"
 time -p sleep 1
 printf 'timed=%s\n' "$?"
 sleep 2147483647 &
@@ -72,12 +76,13 @@ with TemporaryDirectory() as temporary:
                     os.write(master, b". /checks\n")
                     output = receive(master, b"checks-complete\r\n")
                     for line in (b"zero=0", b"negative=2", b"extra=2",
-                                 b"overflow=1", b"timed=0", b"signal=0", b"alarm=0"):
+                                 b"overflow=1", b"bad-fraction=2", b"fraction=0", b"timed=0", b"signal=0", b"alarm=0"):
                         assert line in output.splitlines(), (image, line, output)
-                    timing = re.search(rb"real ([\d.]+)\nuser ([\d.]+)\nsys ([\d.]+)\n", output)
-                    assert timing, (image, output)
-                    real, user, system = map(float, timing.groups())
-                    assert real >= 1.0 and user + system < 0.1, (image, timing.groups())
+                    timings = re.findall(rb"real ([\d.]+)\nuser ([\d.]+)\nsys ([\d.]+)\n", output)
+                    assert len(timings) == 2, (image, output)
+                    for values, minimum in zip(timings, (0.125000001, 1.0)):
+                        real, user, system = map(float, values)
+                        assert real >= minimum and user + system < 0.1, (image, values)
                     os.write(master, b"exit 0\n")
                     _, error = guest.communicate(timeout=10)
                     assert guest.returncode == 0 and b"Halted " in error, error
