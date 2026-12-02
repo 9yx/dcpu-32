@@ -36,6 +36,7 @@ pub mod login;
 mod record_locks;
 pub mod ninep;
 mod message_atoms;
+pub mod message_queue;
 mod clipboard;
 mod session_messages;
 mod session_calls;
