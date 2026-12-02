@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -7,6 +8,40 @@
 #include <unistd.h>
 
 static void check(int ok) { if (!ok) _Exit(99); }
+
+static void host_database(void) {
+    int fd = dup(0);
+    check(fd >= 0 && close(fd) == 0);
+    sethostent(1);
+    int flags = fcntl(fd, F_GETFD);
+    check(flags >= 0 && (flags & FD_CLOEXEC));
+    struct hostent *h = gethostent();
+    unsigned char ip[16];
+    check(h && !strcmp(h->h_name, "localhost") && !h->h_aliases[0]);
+    check(h->h_addrtype == AF_INET && h->h_length == 4 && !h->h_addr_list[1]);
+    check(inet_pton(AF_INET, "127.0.0.1", ip) == 1 && !memcmp(h->h_addr_list[0], ip, 4));
+    struct addrinfo *resolved;
+    check(!getaddrinfo("guest", "http", 0, &resolved));
+    freeaddrinfo(resolved);
+    h = gethostent();
+    check(h && !strcmp(h->h_name, "localhost") && h->h_addrtype == AF_INET6 && h->h_length == 16);
+    check(inet_pton(AF_INET6, "::1", ip) == 1 && !memcmp(h->h_addr_list[0], ip, 16));
+    int seen = 0;
+    while ((h = gethostent())) {
+        check(strcmp(h->h_name, "invalid-record"));
+        if (strcmp(h->h_name, "enumeration.example")) continue;
+        check(!strcmp(h->h_aliases[0], "alias") && strlen(h->h_aliases[1]) == 700 && !h->h_aliases[2]);
+        check(inet_pton(AF_INET6, "2001:db8::fe", ip) == 1 && !memcmp(h->h_addr_list[0], ip, 16));
+        check(!h->h_addr_list[1]);
+        seen++;
+    }
+    check(seen == 1 && !gethostent());
+    sethostent(0);
+    h = gethostent();
+    check(h && h->h_addrtype == AF_INET && !strcmp(h->h_name, "localhost"));
+    endhostent();
+    check(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+}
 
 static void *addresses(void *argument) {
     struct addrinfo hints = {.ai_flags = AI_CANONNAME};
@@ -37,6 +72,7 @@ static void *addresses(void *argument) {
 }
 
 void _start(void) {
+    host_database();
     struct addrinfo h = {.ai_family = AF_INET6, .ai_socktype = SOCK_STREAM, .ai_flags = AI_V4MAPPED};
     struct addrinfo *r;
     check(!getaddrinfo("dual", "www", &h, &r) && !r->ai_next);

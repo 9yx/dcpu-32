@@ -10,7 +10,7 @@ pub(crate) fn lookup_address(ip: IpAddr) -> Option<IpAddr> {
     }
 }
 
-fn record(line: &[u8]) -> Option<(IpAddr, &[u8], impl Iterator<Item = &[u8]>)> {
+pub(crate) fn record(line: &[u8]) -> Option<(IpAddr, &[u8], impl Iterator<Item = &[u8]>)> {
     if line.contains(&0) { return None; }
     let mut fields = words(line);
     let ip = core::str::from_utf8(fields.next()?).ok()?.parse::<IpAddr>().ok()?;

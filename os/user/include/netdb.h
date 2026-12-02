@@ -37,6 +37,14 @@ struct addrinfo {
 #define EAI_SYSTEM (-11)
 #define EAI_OVERFLOW (-12)
 
+struct hostent {
+    char *h_name;
+    char **h_aliases;
+    int h_addrtype;
+    int h_length;
+    char **h_addr_list;
+};
+
 struct protoent {
     char *p_name;
     char **p_aliases;
@@ -63,6 +71,9 @@ struct servent *getservbyname(const char *name, const char *proto);
 struct servent *getservbyport(int port, const char *proto);
 void setservent(int stayopen);
 void endservent(void);
+struct hostent *gethostent(void);
+void sethostent(int stayopen);
+void endhostent(void);
 struct protoent *getprotoent(void);
 struct protoent *getprotobyname(const char *name);
 struct protoent *getprotobynumber(int number);
