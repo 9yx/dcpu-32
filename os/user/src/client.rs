@@ -359,6 +359,7 @@ pub fn fork() -> Result<i32, u32> {
     let pid = call([FORK, 0, 0, 0])?;
     if pid == 0 {
         crate::ffi::reset_stream_locks_in_child();
+        crate::ffi::reset_random_lock_in_child();
         crate::pthread::once::after_fork();
     }
     Ok(pid as i32)

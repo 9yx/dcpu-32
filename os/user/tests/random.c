@@ -16,7 +16,39 @@ static int compare_ints(const void *left, const void *right) {
     return (a > b) - (a < b);
 }
 
+static void check_rand48(void) {
+    unsigned short a[3] = {0x330e, 0x5678, 0x1234};
+    unsigned short b[3] = {0x330e, 0x5678, 0x1234};
+    srand48(0x12345678);
+    check(drand48() == 0x1.70a807e8a2020p-1);
+    check(jrand48(a) == -1202453516L);
+    check(a[0] == 0x5101 && a[1] == 0x03f4 && a[2] == 0xb854);
+    check(nrand48(a) == 132701532L && erand48(b) == 0x1.70a807e8a2020p-1);
+    check(lrand48() == 132701532L && mrand48() == 43045613L);
+
+    unsigned short params[7] = {0xffff, 0xffff, 0xffff, 2, 0, 0, 3};
+    lcong48(params);
+    check(drand48() == 0x1p-48);
+    unsigned short independent[3] = {7, 0, 0};
+    check(erand48(independent) == 17 * 0x1p-48);
+    unsigned short *old = seed48(b);
+    check(old[0] == 1 && old[1] == 0 && old[2] == 0);
+    check(lrand48() == 132701532L);
+    /* Restore directly from the saved buffer, which seed48 also overwrites. */
+    old = seed48(old);
+    check(old[0] == 0x6378 && old[1] == 0xbab9 && old[2] == 0x0fd1);
+    check(drand48() == 0x5deece678ULL * 0x1p-48);
+    unsigned short all_bits[3] = {0xffff, 0xffff, 0xffff};
+    unsigned short constant[7] = {0xffff, 0xffff, 0xffff, 1, 0, 0, 0};
+    lcong48(constant);
+    check(erand48(all_bits) == 0x1.fffffffffffep-1);
+    check(lrand48() == 2147483647L && mrand48() == -1L);
+    srand48(0x12345678);
+    check(mrand48() == -1202453516L);
+}
+
 void _start(void) {
+    check_rand48();
     int sequence[32];
     for (unsigned i = 0; i < 32; ++i) {
         sequence[i] = rand();
@@ -33,15 +65,18 @@ void _start(void) {
     check(rand() != zero);
 
     srand(1);
+    srand48(0x12345678);
     pid_t child = fork();
     check(child >= 0);
     if (!child) {
+        check(lrand48() == 1546256890L);
         for (unsigned i = 0; i < 32; ++i) check(rand() == sequence[i]);
         _Exit(0);
     }
     int status;
     check(waitpid(child, &status, 0) == child && status == 0);
     check(rand() == sequence[0]);
+    check(lrand48() == 1546256890L);
 
     srand(1);
     pthread_t worker;

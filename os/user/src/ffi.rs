@@ -34,6 +34,7 @@ mod pattern;
 mod passwd;
 mod queue;
 mod random;
+pub(crate) use random::reset_random_lock_in_child;
 mod regex;
 pub use regex::*;
 mod semaphore;

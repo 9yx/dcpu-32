@@ -17,6 +17,15 @@ extern "C" {
 #endif
 int rand(void);
 void srand(unsigned seed);
+double drand48(void);
+double erand48(unsigned short state[3]);
+long lrand48(void);
+long nrand48(unsigned short state[3]);
+long mrand48(void);
+long jrand48(unsigned short state[3]);
+void srand48(long seed);
+unsigned short *seed48(unsigned short seed[3]);
+void lcong48(unsigned short params[7]);
 int mblen(const char *s, size_t n);
 int mbtowc(wchar_t *out, const char *s, size_t n);
 int wctomb(char *out, wchar_t wc);
