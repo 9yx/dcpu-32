@@ -314,3 +314,56 @@ macro_rules! remainder_functions {
 remainder_functions!(f32, fmodf, remainderf, remquof);
 remainder_functions!(f64, fmod, remainder, remquo);
 remainder_functions!(f64, fmodl, remainderl, remquol);
+
+// Call the Rust implementations in the pinned guest sysroot directly. Calling
+// their weak C entry points here would recurse into our public libc symbols.
+extern crate compiler_builtins;
+use compiler_builtins::math::full_availability as builtins;
+
+macro_rules! sqrt_fma_functions {
+    ($float:ty, $sqrt:ident, $fma:ident) => {
+        #[no_mangle]
+        pub extern "C" fn $sqrt(x: $float) -> $float {
+            if x < 0.0 {
+                super::failure(crate::EDOM as i32);
+                return <$float>::NAN;
+            }
+            builtins::$sqrt(x)
+        }
+
+        #[no_mangle]
+        pub extern "C" fn $fma(x: $float, y: $float, z: $float) -> $float {
+            if x.is_nan() || y.is_nan() || z.is_nan() {
+                return <$float>::NAN;
+            }
+
+            let infinite_product = x.is_infinite() || y.is_infinite();
+            let negative_product = x.is_sign_negative() ^ y.is_sign_negative();
+            if infinite_product
+                && (x == 0.0 || y == 0.0 || (z.is_infinite() && z.is_sign_negative() != negative_product))
+            {
+                super::failure(crate::EDOM as i32);
+                return <$float>::NAN;
+            }
+
+            let value = builtins::$fma(x, y, z);
+            if value.is_infinite() && !infinite_product && z.is_finite() {
+                super::failure(crate::ERANGE as i32);
+            }
+            value
+        }
+    };
+}
+
+sqrt_fma_functions!(f32, sqrtf, fmaf);
+sqrt_fma_functions!(f64, sqrt, fma);
+
+#[no_mangle]
+pub extern "C" fn sqrtl(x: f64) -> f64 {
+    sqrt(x)
+}
+
+#[no_mangle]
+pub extern "C" fn fmal(x: f64, y: f64, z: f64) -> f64 {
+    fma(x, y, z)
+}

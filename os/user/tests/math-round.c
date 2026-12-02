@@ -141,7 +141,37 @@
     if (!isnan(with_quotient(1, 0, &q)) || errno != EDOM) _Exit(63); \
 } while (0)
 
+#define CHECK_ROOT_FUSED(type, suffix, prefix) do { \
+    type (*volatile root)(type) = sqrt##suffix; \
+    type (*volatile fused)(type, type, type) = fma##suffix; \
+    const type eps = prefix##_EPSILON; \
+    errno = EINVAL; \
+    if (root(4) != 2 || root(INFINITY) != INFINITY || !signbit(root(-0.0)) || \
+        !isnan(root(NAN)) || errno != EINVAL) _Exit(61); \
+    if (fused(1 + eps, 1 - eps, -1) != -eps * eps || \
+        fused(prefix##_MAX, 2, -prefix##_MAX) != prefix##_MAX || \
+        fused(prefix##_TRUE_MIN, 1, prefix##_TRUE_MIN) != 2 * prefix##_TRUE_MIN || \
+        fused(INFINITY, 2, INFINITY) != INFINITY || \
+        !isnan(fused(INFINITY, 0, NAN)) || errno != EINVAL) _Exit(60); \
+    errno = 0; \
+    if (!isnan(root(-1)) || errno != EDOM) _Exit(59); \
+    errno = 0; \
+    if (!isnan(root(-INFINITY)) || errno != EDOM) _Exit(58); \
+    errno = 0; \
+    if (!isnan(fused(-INFINITY, 2, INFINITY)) || errno != EDOM) _Exit(57); \
+    errno = 0; \
+    if (!isnan(fused(0, INFINITY, 1)) || errno != EDOM) _Exit(56); \
+    errno = 0; \
+    if (fused(-prefix##_MAX, 2, 0) != -INFINITY || errno != ERANGE) _Exit(55); \
+} while (0)
+
 void _start(void) {
+    CHECK_ROOT_FUSED(float, f, FLT);
+    CHECK_ROOT_FUSED(double, , DBL);
+    CHECK_ROOT_FUSED(long double, l, LDBL);
+    float (*volatile root32)(float) = sqrtf;
+    double (*volatile root64)(double) = sqrt;
+    if (root32(2 * FLT_TRUE_MIN) != 0x1p-74f || root64(DBL_TRUE_MIN) != 0x1p-537) _Exit(54);
     CHECK_REMAINDER(float, f, FLT);
     CHECK_REMAINDER(double, , DBL);
     CHECK_REMAINDER(long double, l, LDBL);

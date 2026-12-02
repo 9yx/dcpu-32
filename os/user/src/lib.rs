@@ -1,5 +1,6 @@
 #![no_std]
 #![cfg_attr(target_arch = "dcpu32", feature(c_variadic_experimental_arch))]
+#![cfg_attr(target_arch = "dcpu32", feature(rustc_private))]
 
 //! User-side interfaces for the DCPU-32 microkernel.
 

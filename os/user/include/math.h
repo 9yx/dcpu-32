@@ -130,6 +130,12 @@ long double remainderl(long double x, long double y);
 float remquof(float x, float y, int *quo);
 double remquo(double x, double y, int *quo);
 long double remquol(long double x, long double y, int *quo);
+float sqrtf(float x);
+double sqrt(double x);
+long double sqrtl(long double x);
+float fmaf(float x, float y, float z);
+double fma(double x, double y, double z);
+long double fmal(long double x, long double y, long double z);
 #ifdef __cplusplus
 }
 #endif
