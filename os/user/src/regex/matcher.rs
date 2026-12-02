@@ -10,6 +10,7 @@ use host_buffer::Buffer;
 use crate::allocator::Buffer;
 
 use super::{Bracket, Syntax, SyntaxError};
+use core::{mem, ops::Range};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompileError {
@@ -47,7 +48,7 @@ pub struct Regex {
 }
 
 impl Regex {
-    /// Compile a BRE or ERE for existence tests.
+    /// Compile a BRE or ERE for byte-oriented searching.
     pub fn compile(pattern: &[u8], syntax: Syntax) -> Result<Self, CompileError> {
         compiler::compile(pattern, syntax)
     }
@@ -62,6 +63,7 @@ impl Regex {
         }
         Ok(Matcher {
             regex: self, seen, work: Buffer::new(), seeds: Buffer::new(),
+            spans: [Buffer::new(), Buffer::new()],
             references: references::Workspace::new(),
         })
     }
@@ -79,6 +81,37 @@ impl Regex {
             _ => false,
         }
     }
+
+    fn advance(
+        &self, seen: &mut [usize], work: &mut Buffer<usize>, position: Position,
+        options: MatchOptions, accept: bool, stop_at_match: bool,
+        mut seed: impl FnMut(usize) -> Result<(), u32>,
+    ) -> Result<bool, u32> {
+        let mut matched = false;
+        while let Some(&pc) = work.last() {
+            work.truncate(work.len() - 1);
+            let mut follow = |pc| enqueue(seen, work, position.offset, pc);
+            match self.code[pc] {
+                Instruction::Accept if accept => {
+                    if stop_at_match {
+                        return Ok(true);
+                    }
+                    matched = true;
+                }
+                Instruction::Jump(target) => follow(target)?,
+                Instruction::Split(target) => {
+                    follow(target)?;
+                    follow(pc + 1)?;
+                }
+                Instruction::Start if position.line_start => follow(pc + 1)?,
+                Instruction::End if position.line_end => follow(pc + 1)?,
+                Instruction::CaptureStart { .. } | Instruction::CaptureEnd { .. } => follow(pc + 1)?,
+                instruction if self.consumes(instruction, position.byte, options) => seed(pc + 1)?,
+                _ => {}
+            }
+        }
+        Ok(matched)
+    }
 }
 
 impl MatchOptions {
@@ -92,11 +125,35 @@ impl MatchOptions {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Position {
+    offset: usize,
+    byte: Option<u8>,
+    line_start: bool,
+    line_end: bool,
+}
+
+impl Position {
+    fn new(input: &[u8], offset: usize, options: MatchOptions) -> Self {
+        let byte = input.get(offset).copied();
+        Self {
+            offset, byte, line_start: options.line_start(input, offset), line_end: options.line_end(byte),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Origin {
+    pc: usize,
+    start: usize,
+}
+
 pub struct Matcher<'a> {
     regex: &'a Regex,
     seen: Buffer<usize>,
     work: Buffer<usize>,
     seeds: Buffer<usize>,
+    spans: [Buffer<Origin>; 2],
     references: references::Workspace,
 }
 
@@ -112,57 +169,73 @@ impl Matcher<'_> {
         self.search(input, options, true)
     }
 
+    /// Return the leftmost, longest whole match as byte offsets.
+    ///
+    /// The result covers the entire match. This explicit selection rule also
+    /// applies to EREs containing shortest-repetition modifiers.
+    pub fn find_longest(
+        &mut self, input: &[u8], options: MatchOptions,
+    ) -> Result<Option<Range<usize>>, u32> {
+        if self.regex.references {
+            return self.references.search(self.regex, input, options, false, true);
+        }
+        self.seen.fill(usize::MAX);
+        self.work.truncate(0);
+        let [current, next] = &mut self.spans;
+        current.truncate(0);
+        next.truncate(0);
+        let mut best: Option<Range<usize>> = None;
+        for offset in 0..=input.len() {
+            let position = Position::new(input, offset, options);
+            if best.is_none() {
+                current.extend(&[Origin { pc: 0, start: offset }])?;
+            }
+            // The input frontier is sorted by start. Each epsilon closure
+            // appends its survivors before the next closure runs, so a shared
+            // state is always first reached from its earliest possible start.
+            for &Origin { pc, start } in current.iter() {
+                if best.as_ref().is_some_and(|best| start > best.start) {
+                    break;
+                }
+                enqueue(&mut self.seen, &mut self.work, offset, pc)?;
+                let matched = self.regex.advance(
+                    &mut self.seen, &mut self.work, position, options, true, false,
+                    |pc| next.extend(&[Origin { pc, start }]),
+                )?;
+                if matched {
+                    best = Some(start..offset);
+                }
+            }
+            current.truncate(0);
+            mem::swap(current, next);
+            if best.is_some() && current.is_empty() {
+                break;
+            }
+        }
+        Ok(best)
+    }
+
     fn search(&mut self, input: &[u8], options: MatchOptions, whole: bool) -> Result<bool, u32> {
         if self.regex.references {
-            return self.references.search(self.regex, input, options, whole);
+            return self.references.search(self.regex, input, options, whole, false).map(|result| result.is_some());
         }
         self.seen.fill(usize::MAX);
         self.seeds.truncate(0);
-        for position in 0..=input.len() {
+        for offset in 0..=input.len() {
             self.work.truncate(0);
-            if position == 0 || !whole {
-                Self::enqueue(&mut self.seen, &mut self.work, position, 0)?;
+            if offset == 0 || !whole {
+                enqueue(&mut self.seen, &mut self.work, offset, 0)?;
             }
             for &pc in self.seeds.iter() {
-                Self::enqueue(&mut self.seen, &mut self.work, position, pc)?;
+                enqueue(&mut self.seen, &mut self.work, offset, pc)?;
             }
             self.seeds.truncate(0);
-            let byte = input.get(position).copied();
-            let start = options.line_start(input, position);
-            let end = options.line_end(byte);
-
-            while let Some(&pc) = self.work.last() {
-                self.work.truncate(self.work.len() - 1);
-                let mut enqueue = |target| Self::enqueue(&mut self.seen, &mut self.work, position, target);
-                let consumed = match self.regex.code[pc] {
-                    Instruction::Accept if !whole || byte.is_none() => return Ok(true),
-                    Instruction::Accept => false,
-                    Instruction::Jump(target) => {
-                        enqueue(target)?;
-                        false
-                    }
-                    Instruction::Split(target) => {
-                        enqueue(target)?;
-                        enqueue(pc + 1)?;
-                        false
-                    }
-                    Instruction::Start if start => {
-                        enqueue(pc + 1)?;
-                        false
-                    }
-                    Instruction::End if end => {
-                        enqueue(pc + 1)?;
-                        false
-                    }
-                    Instruction::CaptureStart { .. } | Instruction::CaptureEnd { .. } => {
-                        enqueue(pc + 1)?;
-                        false
-                    }
-                    instruction => self.regex.consumes(instruction, byte, options),
-                };
-                if consumed {
-                    self.seeds.extend(&[pc + 1])?;
-                }
+            let position = Position::new(input, offset, options);
+            if self.regex.advance(
+                &mut self.seen, &mut self.work, position, options, !whole || position.byte.is_none(),
+                true, |pc| self.seeds.extend(&[pc]),
+            )? {
+                return Ok(true);
             }
             if whole && self.seeds.is_empty() {
                 break;
@@ -170,16 +243,14 @@ impl Matcher<'_> {
         }
         Ok(false)
     }
+}
 
-    fn enqueue(
-        seen: &mut [usize], work: &mut Buffer<usize>, position: usize, pc: usize,
-    ) -> Result<(), u32> {
-        if seen[pc] != position {
-            seen[pc] = position;
-            work.extend(&[pc])?;
-        }
-        Ok(())
+fn enqueue(seen: &mut [usize], work: &mut Buffer<usize>, position: usize, pc: usize) -> Result<(), u32> {
+    if seen[pc] != position {
+        seen[pc] = position;
+        work.extend(&[pc])?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -101,11 +101,18 @@ fn regex_matches() {
     assert!(matcher.is_match(b"xyz\nTaG42\n0", flags).unwrap());
     assert!(!matcher.is_match(b"TaG4\nending", flags).unwrap());
     assert!(matcher.is_match(b"END", flags).unwrap());
+    assert_eq!(matcher.find_longest(b"xyz\nTaG42\n0", flags), Ok(Some(4..9)));
 
     let regex = Regex::compile(br"^\(ab\)\{2,3\}$", Syntax::Basic).unwrap();
     let mut matcher = regex.matcher().unwrap();
     assert!(matcher.is_match(b"ababab", MatchOptions::default()).unwrap());
     assert!(!matcher.is_match(b"ab", MatchOptions::default()).unwrap());
+
+    let regex = Regex::compile(br"\(a*\)\1b", Syntax::Basic).unwrap();
+    assert_eq!(
+        regex.matcher().unwrap().find_longest(b"#aaaaab", MatchOptions::default()),
+        Ok(Some(2..7)),
+    );
 }
 
 fn option_arguments() {

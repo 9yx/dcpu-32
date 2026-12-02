@@ -1,5 +1,6 @@
 //! A BRE reference uses a capture history particular to each execution path.
 use super::{Buffer, Instruction, MatchOptions, Regex};
+use core::ops::Range;
 use crate::ENOMEM;
 
 pub(super) const CAPTURES: usize = 9;
@@ -59,31 +60,38 @@ impl Workspace {
     }
 
     pub(super) fn search(
-        &mut self, regex: &Regex, input: &[u8], options: MatchOptions, whole: bool,
-    ) -> Result<bool, u32> {
+        &mut self, regex: &Regex, input: &[u8], options: MatchOptions, whole: bool, longest: bool,
+    ) -> Result<Option<Range<usize>>, u32> {
         self.pending.truncate(0);
         self.branches.truncate(0);
         self.slots.fill(0);
         for position in 0..=if whole { 0 } else { input.len() } {
+            let mut best = None;
             self.pending.extend(&[State { pc: 0, position, captures: [Capture::UNMATCHED; CAPTURES] }])?;
             while let Some(&state) = self.pending.last() {
                 self.pending.truncate(self.pending.len() - 1);
-                if self.follow(state, regex, input, options, whole)? {
-                    return Ok(true);
+                if let Some(end) = self.follow(state, regex, input, options, whole)? {
+                    if !longest {
+                        return Ok(Some(position..end));
+                    }
+                    best = Some(best.map_or(end, |previous: usize| previous.max(end)));
                 }
             }
+            if let Some(end) = best {
+                return Ok(Some(position..end));
+            }
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn follow(
         &mut self, mut state: State, regex: &Regex, input: &[u8], options: MatchOptions, whole: bool,
-    ) -> Result<bool, u32> {
+    ) -> Result<Option<usize>, u32> {
         loop {
             let instruction = regex.code[state.pc];
             let byte = input.get(state.position).copied();
             match instruction {
-                Instruction::Accept => return Ok(!whole || byte.is_none()),
+                Instruction::Accept => return Ok((!whole || byte.is_none()).then_some(state.position)),
                 Instruction::Jump(target) => {
                     state.pc = target;
                     continue;
@@ -92,7 +100,7 @@ impl Workspace {
                     // Every loop goes through a split. Merging identical
                     // histories here is sufficient to stop zero-width cycles.
                     if !self.visit_branch(state)? {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     self.pending.extend(&[State { pc: target, ..state }])?;
                 }
@@ -111,7 +119,7 @@ impl Workspace {
                     let capture = &mut state.captures[usize::from(index)];
                     let empty = capture.start == state.position;
                     if empty && capture.end == REQUIRE_PROGRESS {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     capture.end = state.position;
                     if empty && empty_exit != UNSET {
@@ -121,11 +129,11 @@ impl Workspace {
                 }
                 Instruction::Reference(index) => {
                     if !state.reference(usize::from(index), input, options.ignore_case) {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
                 instruction if regex.consumes(instruction, byte, options) => state.position += 1,
-                _ => return Ok(false),
+                _ => return Ok(None),
             }
             state.pc += 1;
         }

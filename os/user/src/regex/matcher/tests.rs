@@ -117,3 +117,41 @@ fn matchers_can_be_reused_after_exhausting_reference_workspace() {
     assert_eq!(matcher.is_full_match(b"aab", options), Ok(true));
     assert_eq!(matcher.is_full_match(b"ab", options), Ok(false));
 }
+
+#[test]
+fn span_search_prefers_earlier_starts_even_when_they_accept_later() {
+    let options = MatchOptions::default();
+    for (pattern, input, expected) in [
+        (b"ab.*z|bc".as_slice(), b"abcxyz".as_slice(), Some(0..6)),
+        (b"ab.*q|bc", b"abcxyz", Some(1..3)),
+        (b"(b|bb)", b"abbb", Some(1..3)),
+        (b"a*|z", b"zaaa", Some(0..1)),
+        (b"b*", b"abbb", Some(0..0)),
+        (b"a+", b"", None),
+        (b"a*", b"", Some(0..0)),
+        (b"[^x]+", b"x\xff\xffx", Some(1..3)),
+    ] {
+        let regex = Regex::compile(pattern, ERE).unwrap();
+        let mut matcher = regex.matcher().unwrap();
+        assert_eq!(matcher.find_longest(input, options), Ok(expected.clone()), "{pattern:?}");
+        assert_eq!(matcher.is_match(input, options), Ok(expected.is_some()));
+        assert_eq!(matcher.find_longest(input, options), Ok(expected));
+    }
+}
+
+#[test]
+fn span_offsets_use_input_bytes_with_newline_anchors_and_basic_references() {
+    let regex = Regex::compile(b"^[a-z]+$", ERE).unwrap();
+    let options = MatchOptions {
+        ignore_case: true, newline_sensitive: true,
+        not_beginning_of_line: true, not_end_of_line: true,
+    };
+    assert_eq!(
+        regex.matcher().unwrap().find_longest(b"X\nMiX\nlast", options),
+        Ok(Some(2..5)),
+    );
+    let regex = Regex::compile(br"\(a*\)\1b", Syntax::Basic).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    assert_eq!(matcher.find_longest(b"#aaaaab#aaaab", MatchOptions::default()), Ok(Some(2..7)));
+    assert_eq!(matcher.find_longest(b"a", MatchOptions::default()), Ok(None));
+}
