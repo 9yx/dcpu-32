@@ -51,6 +51,16 @@ test = false
 bench = false
 
 [[bin]]
+name = "expand"
+test = false
+bench = false
+
+[[bin]]
+name = "unexpand"
+test = false
+bench = false
+
+[[bin]]
 name = "fold"
 test = false
 bench = false

@@ -2,6 +2,8 @@
 
 use core::num::NonZeroUsize;
 
+use crate::tabs::{DEFAULT_TAB_WIDTH, tab_padding};
+
 #[derive(Clone, Copy)]
 pub struct Fold {
     pub width: NonZeroUsize,
@@ -25,7 +27,7 @@ impl Fold {
                 match byte {
                     b'\r' => 0,
                     b'\x08' => column.saturating_sub(1),
-                    b'\t' => column.saturating_add(8 - column % 8),
+                    b'\t' => column.saturating_add(tab_padding(column, DEFAULT_TAB_WIDTH)),
                     _ => column.saturating_add(1),
                 }
             };
