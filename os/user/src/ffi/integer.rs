@@ -113,24 +113,30 @@ pub unsafe extern "C" fn wcstoul(
     unsafe { convert(input, end, integer_byte, base, c_ulong::MAX as u64, false) as c_ulong }
 }
 
-#[repr(C)]
-pub struct ImaxDiv {
-    pub quot: i64,
-    pub rem: i64,
+macro_rules! signed_arithmetic {
+    ($integer:ty, $absolute:ident, $divide:ident, $result:ident) => {
+        #[repr(C)]
+        pub struct $result {
+            pub quot: $integer,
+            pub rem: $integer,
+        }
+
+        #[no_mangle]
+        pub extern "C" fn $absolute(value: $integer) -> $integer {
+            value.wrapping_abs()
+        }
+
+        #[no_mangle]
+        pub extern "C" fn $divide(numerator: $integer, denominator: $integer) -> $result {
+            $result { quot: numerator / denominator, rem: numerator % denominator }
+        }
+    };
 }
 
-#[no_mangle]
-pub extern "C" fn imaxabs(value: i64) -> i64 {
-    value.wrapping_abs()
-}
-
-#[no_mangle]
-pub extern "C" fn imaxdiv(numerator: i64, denominator: i64) -> ImaxDiv {
-    ImaxDiv {
-        quot: numerator / denominator,
-        rem: numerator % denominator,
-    }
-}
+signed_arithmetic!(c_int, abs, div, Div);
+signed_arithmetic!(c_long, labs, ldiv, Ldiv);
+signed_arithmetic!(c_longlong, llabs, lldiv, Lldiv);
+signed_arithmetic!(i64, imaxabs, imaxdiv, ImaxDiv);
 
 /// # Safety
 /// `input` must be a readable C string. A non-null `end` must be writable.

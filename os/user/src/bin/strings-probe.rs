@@ -489,6 +489,18 @@ fn floating_conversions() {
 }
 
 fn max_integer_operations() {
+    use core::hint::black_box;
+
+    assert_eq!(abs(black_box(-123)), 123);
+    assert_eq!(labs(black_box(-2_000_000_000)), 2_000_000_000);
+    assert_eq!(llabs(black_box(-4_294_967_297)), 4_294_967_297);
+    let result = div(black_box(-11), black_box(-3));
+    assert_eq!((result.quot, result.rem), (3, -2));
+    let result = ldiv(black_box(11), black_box(-3));
+    assert_eq!((result.quot, result.rem), (-3, 2));
+    let result = lldiv(black_box(-4_294_967_297), black_box(3));
+    assert_eq!((result.quot, result.rem), (-1_431_655_765, -2));
+
     let result = imaxdiv(core::hint::black_box(-4_294_967_297), core::hint::black_box(3));
     assert_eq!((result.quot, result.rem), (-1_431_655_765, -2));
     assert_eq!(imaxabs(-4_294_967_297), 4_294_967_297);

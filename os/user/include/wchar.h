@@ -5,17 +5,6 @@
 #include <sys/types.h>
 #include <wctype.h>
 
-#ifndef NULL
-#ifdef __cplusplus
-#define NULL 0
-#else
-#define NULL ((void *)0)
-#endif
-#endif
-
-#ifndef __cplusplus
-typedef __WCHAR_TYPE__ wchar_t;
-#endif
 typedef struct { unsigned int __reserved; } mbstate_t;
 
 #ifndef WCHAR_MAX

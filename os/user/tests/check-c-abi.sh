@@ -17,6 +17,24 @@ trap 'rm -rf "$tmp"' EXIT
 "${CC:-cc}" -m32 -std=c11 -Wall -Werror -nostdinc -ffreestanding \
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
 #include <unistd.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdalign.h>
+#include <stdnoreturn.h>
+
+#if !__bool_true_false_are_defined || !true || false || !__alignas_is_defined || !__alignof_is_defined
+#error invalid standard macro definitions
+#endif
+
+struct basic_type_layout { bool flag; alignas(8) unsigned char storage; };
+_Static_assert(_Generic(sizeof(bool), size_t: 1, default: 0) &&
+               _Generic((char *)0 - (char *)0, ptrdiff_t: 1, default: 0), "stddef expression types");
+_Static_assert(alignof(max_align_t) == 8 && sizeof(max_align_t) % 8 == 0 &&
+               alignof(struct basic_type_layout) == 8 &&
+               offsetof(struct basic_type_layout, storage) == 8 &&
+               _Generic(offsetof(struct basic_type_layout, storage), size_t: 1, default: 0),
+               "stddef alignment and offsets");
+extern noreturn void check_noreturn(void);
 #include <inttypes.h>
 #include <stdint.h>
 #include <poll.h>
@@ -239,6 +257,16 @@ _Static_assert(INT64_MIN == -INT64_C(9223372036854775807) - 1 &&
 _Static_assert(_Generic(UINT8_C(1), int: 1, default: 0) &&
                _Generic(UINT32_C(1), unsigned int: 1, default: 0) &&
                _Generic(INTMAX_C(1), long long: 1, default: 0), "stdint constant types");
+_Static_assert(sizeof(div_t) == 8 && sizeof(ldiv_t) == 8 && sizeof(lldiv_t) == 16 &&
+               offsetof(div_t, rem) == 4 && offsetof(ldiv_t, rem) == 4 && offsetof(lldiv_t, rem) == 8,
+               "stdlib division result layout");
+_Static_assert(_Generic(&abs, int (*)(int): 1, default: 0) &&
+               _Generic(&labs, long (*)(long): 1, default: 0) &&
+               _Generic(&llabs, long long (*)(long long): 1, default: 0) &&
+               _Generic(&div, div_t (*)(int, int): 1, default: 0) &&
+               _Generic(&ldiv, ldiv_t (*)(long, long): 1, default: 0) &&
+               _Generic(&lldiv, lldiv_t (*)(long long, long long): 1, default: 0),
+               "stdlib signed arithmetic ABI");
 _Static_assert(_Generic(&imaxdiv, imaxdiv_t (*)(intmax_t, intmax_t): 1, default: 0) &&
                _Generic(&imaxabs, intmax_t (*)(intmax_t): 1, default: 0) &&
                _Generic(&strtoimax, intmax_t (*)(const char *, char **, int): 1, default: 0) &&

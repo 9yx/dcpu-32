@@ -47,8 +47,9 @@ pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
 pub use glob::{glob, globfree, GlobResult};
 pub use group::{getgrgid, getgrgid_r, getgrnam, getgrnam_r, Group};
 pub use integer::{
-    atoi, atol, atoll, imaxabs, imaxdiv, strtoimax, strtol, strtoll, strtoumax, strtoul,
-    strtoull, wcstoimax, wcstol, wcstoll, wcstoumax, wcstoul, wcstoull, ImaxDiv,
+    abs, atoi, atol, atoll, div, imaxabs, imaxdiv, labs, ldiv, llabs, lldiv,
+    strtoimax, strtol, strtoll, strtoumax, strtoul, strtoull, wcstoimax, wcstol, wcstoll,
+    wcstoumax, wcstoul, wcstoull, Div, ImaxDiv, Ldiv, Lldiv,
 };
 pub use langinfo::*;
 pub use locale::*;
