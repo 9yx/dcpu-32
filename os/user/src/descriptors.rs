@@ -135,9 +135,29 @@ pub(crate) struct Opened {
 }
 
 pub(crate) struct FifoOpenWait {
-    pub(crate) fd: u32,
-    pub(crate) fifo: FifoEnd,
-    pub(crate) before: u64,
+    file: OpenFile,
+    fifo: FifoEnd,
+    before: u64,
+    flags: u8,
+}
+
+impl FifoOpenWait {
+    pub(crate) fn ready(&self, files: &OpenFiles) -> bool {
+        files.pipes.fifo_opened(self.fifo, self.before)
+    }
+
+    pub(crate) fn cancel(self, files: &mut OpenFiles) {
+        files.release_reference(self.file, None);
+    }
+
+    pub(crate) fn complete(self, descriptors: &mut Descriptors, files: &mut OpenFiles) -> Result<u32, u32> {
+        let fd = descriptors.free_slot_from(0).inspect_err(|_| {
+            files.release_reference(self.file, None);
+        })?;
+        descriptors.slots[fd] = Some(self.file);
+        descriptors.flags[fd] = self.flags;
+        Ok(fd as u32)
+    }
 }
 
 impl FileDescription {
@@ -598,13 +618,15 @@ impl Descriptors {
             .position(Option::is_none)
             .ok_or(EMFILE)?;
         let nonblocking = flags & O_NONBLOCK != 0;
+        let file = OpenFile::Filesystem(index);
+        let descriptor_flags = fd_flags(flags);
         let (node, fifo, waiting) = match open(files)? {
             OpenTarget::File(node) => (node, None, None),
             OpenTarget::Fifo(node, id, end) => {
                 let (fifo, wait) = files.pipes.open_fifo(id, end, nonblocking).inspect_err(|_| {
                     files.release_remote_node(node);
                 })?;
-                let waiting = wait.map(|before| FifoOpenWait { fd: fd as u32, fifo, before });
+                let waiting = wait.map(|before| FifoOpenWait { file, fifo, before, flags: descriptor_flags });
                 (node, Some(fifo), waiting)
             }
         };
@@ -616,8 +638,10 @@ impl Descriptors {
             nonblocking,
             refs: 1,
         });
-        self.slots[fd] = Some(OpenFile::Filesystem(index));
-        self.flags[fd] = fd_flags(flags);
+        if waiting.is_none() {
+            self.slots[fd] = Some(file);
+            self.flags[fd] = descriptor_flags;
+        }
         Ok(Opened { fd: fd as u32, waiting })
     }
 
