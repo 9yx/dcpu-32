@@ -39,6 +39,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <dirent.h>
 #include <limits.h>
 #include <locale.h>
+#include <langinfo.h>
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -91,6 +92,11 @@ _Static_assert(_Generic(&setlocale, char *(*)(int, const char *): 1, default: 0)
                _Generic(&getlocalename_l, const char *(*)(int, locale_t): 1, default: 0) &&
                _Generic(&strftime_l, size_t (*)(char *, size_t, const char *, const struct tm *, locale_t): 1, default: 0),
                "locale APIs");
+_Static_assert(sizeof(nl_item) == 4 && CODESET == 1 && D_T_FMT == 2 &&
+               DAY_1 == 8 && ABDAY_7 == 21 && MON_1 == 22 && ABMON_12 == 57 &&
+               ABALTMON_12 == 69 && RADIXCHAR == 75 && CRNCYSTR == 79, "langinfo item ABI");
+_Static_assert(_Generic(&nl_langinfo, char *(*)(nl_item): 1, default: 0) &&
+               _Generic(&nl_langinfo_l, char *(*)(nl_item, locale_t): 1, default: 0), "langinfo APIs");
 _Static_assert(sizeof(struct passwd) == 28 && __builtin_offsetof(struct passwd, pw_gid) == 12,
                "passwd record ABI");
 _Static_assert(_Generic(&getpwnam_r, int (*)(const char *, struct passwd *, char *, size_t, struct passwd **): 1,

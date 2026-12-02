@@ -894,6 +894,53 @@ fn check_locale() {
     }
 }
 
+fn check_langinfo() {
+    use core::{ffi::CStr, mem::MaybeUninit, ptr};
+    use dcpu32_user::ffi::{
+        self, freelocale, gmtime, localeconv, newlocale, nl_langinfo, nl_langinfo_l, strftime_l,
+        strptime, Tm, ABDAY_1, ABMON_12, AM_STR, CODESET, DAY_7, D_T_FMT, LC_ALL_MASK, MON_1,
+        NOEXPR, PM_STR, RADIXCHAR, YESEXPR,
+    };
+    use dcpu32_user::ENOENT;
+
+    unsafe {
+        let locale = newlocale(LC_ALL_MASK, c"C".as_ptr(), ptr::null_mut());
+        assert!(!locale.is_null());
+        let errno = ffi::__dcpu_errno_location();
+        errno.write(ENOENT as i32);
+        for (item, expected) in [
+            (CODESET, b"US-ASCII".as_slice()),
+            (DAY_7, b"Saturday"),
+            (ABDAY_1, b"Sun"),
+            (MON_1, b"January"),
+            (ABMON_12, b"Dec"),
+            (AM_STR, b"AM"),
+            (PM_STR, b"PM"),
+            (YESEXPR, b"^[yY]"),
+            (NOEXPR, b"^[nN]"),
+            (RADIXCHAR, b"."),
+            (RADIXCHAR - 1, b""), // ALT_DIGITS
+            (RADIXCHAR + 1, b""), // THOUSEP
+            (-1, b""),
+        ] {
+            assert_eq!(CStr::from_ptr(nl_langinfo(item)).to_bytes(), expected);
+            assert_eq!(CStr::from_ptr(nl_langinfo_l(item, locale)).to_bytes(), expected);
+        }
+        assert_eq!(CStr::from_ptr(nl_langinfo(RADIXCHAR)), CStr::from_ptr((*localeconv()).decimal_point));
+        let format = nl_langinfo_l(D_T_FMT, locale);
+        assert_eq!(CStr::from_ptr(format).to_bytes(), b"%a %b %e %T %Y");
+        let mut output = [0; 25];
+        let time = gmtime(&0);
+        assert_eq!(strftime_l(output.as_mut_ptr(), output.len(), format, time, locale), 24);
+        assert_eq!(CStr::from_ptr(output.as_ptr()).to_bytes(), b"Thu Jan  1 00:00:00 1970");
+        let mut parsed = MaybeUninit::<Tm>::zeroed().assume_init();
+        assert_eq!(strptime(output.as_ptr(), format, &mut parsed), output.as_mut_ptr().add(24));
+        assert_eq!((parsed.tm_year, parsed.tm_mon, parsed.tm_mday, parsed.tm_wday), (70, 0, 1, 4));
+        assert_eq!(errno.read(), ENOENT as i32);
+        freelocale(locale);
+    }
+}
+
 fn run() -> i32 {
     check_utc_calendar();
     check_local_calendar();
@@ -904,6 +951,7 @@ fn run() -> i32 {
     check_calendar_text();
     check_getdate();
     check_locale();
+    check_langinfo();
     check_process_times();
     check_cpu_clocks();
     check_cpu_timers();

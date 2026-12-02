@@ -1,0 +1,65 @@
+//! POSIX locale data exposed by <langinfo.h>.
+
+use core::ffi::{c_char, c_int, CStr};
+
+use crate::calendar::locale::{
+    AM, DATE, DATE_TIME, MONTHS, PM, SHORT_MONTHS, SHORT_WEEKDAYS, TIME, TIME_AMPM, WEEKDAYS,
+};
+
+use super::locale::{Locale, LC_GLOBAL_LOCALE, NUMERIC_RADIX};
+
+pub const CODESET: c_int = 1;
+pub const D_T_FMT: c_int = 2;
+pub const D_FMT: c_int = 3;
+pub const T_FMT: c_int = 4;
+pub const T_FMT_AMPM: c_int = 5;
+pub const AM_STR: c_int = 6;
+pub const PM_STR: c_int = 7;
+pub const DAY_1: c_int = 8;
+pub const DAY_7: c_int = 14;
+pub const ABDAY_1: c_int = 15;
+pub const ABDAY_7: c_int = 21;
+pub const MON_1: c_int = 22;
+pub const MON_12: c_int = 33;
+pub const ABMON_1: c_int = 46;
+pub const ABMON_12: c_int = 57;
+pub const RADIXCHAR: c_int = 75;
+pub const YESEXPR: c_int = 77;
+pub const NOEXPR: c_int = 78;
+
+fn value(item: c_int) -> &'static CStr {
+    match item {
+        CODESET => c"US-ASCII",
+        D_T_FMT => DATE_TIME,
+        D_FMT => DATE,
+        T_FMT => TIME,
+        T_FMT_AMPM => TIME_AMPM,
+        AM_STR => AM,
+        PM_STR => PM,
+        DAY_1..=DAY_7 => WEEKDAYS[(item - DAY_1) as usize],
+        ABDAY_1..=ABDAY_7 => SHORT_WEEKDAYS[(item - ABDAY_1) as usize],
+        MON_1..=MON_12 => MONTHS[(item - MON_1) as usize],
+        ABMON_1..=ABMON_12 => SHORT_MONTHS[(item - ABMON_1) as usize],
+        RADIXCHAR => NUMERIC_RADIX,
+        YESEXPR => c"^[yY]",
+        NOEXPR => c"^[nN]",
+        // The POSIX locale has no alternative months, digits, era,
+        // grouping separator, or currency symbol.
+        _ => c"",
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nl_langinfo(item: c_int) -> *mut c_char {
+    value(item).as_ptr().cast_mut()
+}
+
+/// # Safety
+/// Locale must be a live explicit locale object returned by libc.
+#[no_mangle]
+pub unsafe extern "C" fn nl_langinfo_l(item: c_int, locale: *mut Locale) -> *mut c_char {
+    if locale.is_null() || locale == LC_GLOBAL_LOCALE {
+        return c"".as_ptr().cast_mut();
+    }
+    nl_langinfo(item)
+}

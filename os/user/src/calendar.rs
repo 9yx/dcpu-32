@@ -1,6 +1,7 @@
 //! Proleptic Gregorian calendar arithmetic shared by libc and guest utilities.
 
 pub mod format;
+pub(crate) mod locale;
 pub mod parse;
 pub mod template;
 mod zone;
@@ -10,12 +11,6 @@ pub use zone::TimeZone;
 pub const TZNAME_MAX: usize = 255;
 
 pub const SECONDS_PER_DAY: i64 = 86_400;
-
-const WEEKDAYS: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
-const MONTHS: [&[u8]; 12] = [
-    b"January", b"February", b"March", b"April", b"May", b"June", b"July", b"August",
-    b"September", b"October", b"November", b"December",
-];
 
 /// A Unix timestamp split into calendar fields at UTC offset zero.
 pub struct CivilTime {

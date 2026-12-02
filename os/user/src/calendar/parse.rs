@@ -1,6 +1,8 @@
 //! Byte-oriented calendar parsing for the POSIX locale.
 
-use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime, MONTHS, WEEKDAYS};
+use core::ffi::CStr;
+use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime};
+use super::locale::{AM, DATE, DATE_TIME, MONTHS, PM, TIME, TIME_AMPM, WEEKDAYS};
 
 #[derive(Default)]
 pub struct ParsedTime {
@@ -124,9 +126,9 @@ impl ParseState {
         zones: [&[u8]; 2],
     ) -> Option<()> {
         match specifier {
-            b'a' | b'A' => self.time.weekday = Some(match_name(input, &WEEKDAYS, true)? as i32),
-            b'b' | b'B' | b'h' => self.time.month = Some(match_name(input, &MONTHS, true)? as i32),
-            b'c' => self.directives(input, b"%a %b %e %T %Y", zones)?,
+            b'a' | b'A' => self.time.weekday = Some(match_name(input, &WEEKDAYS.map(CStr::to_bytes), true)? as i32),
+            b'b' | b'B' | b'h' => self.time.month = Some(match_name(input, &MONTHS.map(CStr::to_bytes), true)? as i32),
+            b'c' => self.directives(input, DATE_TIME.to_bytes(), zones)?,
             b'C' => {
                 let negative = input.first() == Some(&b'-');
                 let century = number(input, width.unwrap_or(2), true)?;
@@ -139,7 +141,7 @@ impl ParseState {
                 }
                 self.time.day = Some(self.ranged(input, 1, 31)?);
             }
-            b'D' | b'x' => self.directives(input, b"%m/%d/%y", zones)?,
+            b'D' | b'x' => self.directives(input, DATE.to_bytes(), zones)?,
             b'F' => {
                 self.set_year(number(input, input.len(), true)?);
                 self.directives(input, b"-%m-%d", zones)?;
@@ -157,12 +159,12 @@ impl ParseState {
             b'm' => self.time.month = Some(self.ranged(input, 1, 12)? - 1),
             b'M' => self.time.minute = Some(self.ranged(input, 0, 59)?),
             b'n' | b't' => skip_space(input),
-            b'p' => self.pm = match_name(input, &[b"AM", b"PM"], false)? == 1,
-            b'r' => self.directives(input, b"%I:%M:%S %p", zones)?,
+            b'p' => self.pm = match_name(input, &[AM.to_bytes(), PM.to_bytes()], false)? == 1,
+            b'r' => self.directives(input, TIME_AMPM.to_bytes(), zones)?,
             b'R' => self.directives(input, b"%H:%M", zones)?,
             b's' => self.set_epoch(number(input, input.len(), true)?)?,
             b'S' => self.time.second = Some(self.ranged(input, 0, 60)?),
-            b'T' | b'X' => self.directives(input, b"%H:%M:%S", zones)?,
+            b'T' | b'X' => self.directives(input, TIME.to_bytes(), zones)?,
             b'u' => self.time.weekday = Some(self.ranged(input, 1, 7)? % 7),
             b'U' | b'W' => { self.ranged(input, 0, 53)?; }
             b'V' => { self.ranged(input, 1, 53)?; }

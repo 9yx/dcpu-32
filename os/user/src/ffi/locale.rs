@@ -30,7 +30,7 @@ static mut CURRENT_LOCALE: *mut Locale = LC_GLOBAL_LOCALE;
 
 const POSIX_NAME: &CStr = c"C";
 const EMPTY: *mut c_char = c"".as_ptr().cast_mut();
-const RADIX: *mut c_char = c".".as_ptr().cast_mut();
+pub(super) const NUMERIC_RADIX: &CStr = c".";
 const LOCALE_ENV: [&CStr; LC_ALL as usize] = [c"LC_CTYPE", c"LC_NUMERIC", c"LC_TIME",
     c"LC_COLLATE", c"LC_MONETARY", c"LC_MESSAGES"];
 
@@ -63,7 +63,7 @@ pub struct Lconv {
 }
 
 static mut CONVENTIONS: Lconv = Lconv {
-    decimal_point: RADIX,
+    decimal_point: NUMERIC_RADIX.as_ptr().cast_mut(),
     thousands_sep: EMPTY,
     grouping: EMPTY,
     int_curr_symbol: EMPTY,

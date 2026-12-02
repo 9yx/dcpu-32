@@ -2,7 +2,10 @@
 
 use crate::format::{Field, Output};
 use crate::{EINVAL, ERANGE};
-use super::{civil_from_days, days_from_civil, MONTHS, WEEKDAYS};
+use super::{civil_from_days, days_from_civil};
+use super::locale::{
+    AM, DATE, DATE_TIME, MONTHS, PM, SHORT_MONTHS, SHORT_WEEKDAYS, TIME, TIME_AMPM, WEEKDAYS,
+};
 
 #[derive(Clone, Copy)]
 pub enum CalendarField { Year, Month, Day, Hour, Minute, Second, Weekday, YearDay }
@@ -53,18 +56,20 @@ pub fn format(
         let get = |field| time.get(field);
         match conversion {
             b'a' | b'A' => {
-                let name = WEEKDAYS.get(get(Weekday) as usize).ok_or(EINVAL)?;
-                out.bytes(if conversion == b'a' { &name[..3] } else { name })?;
+                let names = if conversion == b'a' { &SHORT_WEEKDAYS } else { &WEEKDAYS };
+                let name = names.get(get(Weekday) as usize).ok_or(EINVAL)?;
+                out.bytes(name.to_bytes())?;
             }
             b'b' | b'B' | b'h' => {
                 let month = get(Month).checked_sub(1).ok_or(EINVAL)?;
-                let name = MONTHS.get(month as usize).ok_or(EINVAL)?;
-                out.bytes(if conversion == b'B' { name } else { &name[..3] })?;
+                let names = if conversion == b'B' { &MONTHS } else { &SHORT_MONTHS };
+                let name = names.get(month as usize).ok_or(EINVAL)?;
+                out.bytes(name.to_bytes())?;
             }
-            b'c' => format(out, b"%a %b %e %H:%M:%S %Y", time)?,
+            b'c' => format(out, DATE_TIME.to_bytes(), time)?,
             b'C' => year(out, get(Year) / 100, 2, width, expanded)?,
             b'd' => number(out, get(Day), 2)?,
-            b'D' | b'x' => format(out, b"%m/%d/%y", time)?,
+            b'D' | b'x' => format(out, DATE.to_bytes(), time)?,
             b'e' => Field { width: 2, ..Field::default() }.integer(
                 b'd', get(Day).unsigned_abs(), get(Day) < 0, out,
             )?,
@@ -80,13 +85,13 @@ pub fn format(
             b'm' => number(out, get(Month), 2)?,
             b'M' => number(out, get(Minute), 2)?,
             b'n' => out.bytes(b"\n")?,
-            b'p' => out.bytes(if get(Hour) < 12 { b"AM" } else { b"PM" })?,
-            b'r' => format(out, b"%I:%M:%S %p", time)?,
+            b'p' => out.bytes(if get(Hour) < 12 { AM.to_bytes() } else { PM.to_bytes() })?,
+            b'r' => format(out, TIME_AMPM.to_bytes(), time)?,
             b'R' => format(out, b"%H:%M", time)?,
             b's' => number(out, time.epoch()?, 0)?,
             b'S' => number(out, get(Second), 2)?,
             b't' => out.bytes(b"\t")?,
-            b'T' | b'X' => format(out, b"%H:%M:%S", time)?,
+            b'T' | b'X' => format(out, TIME.to_bytes(), time)?,
             b'u' => number(out, iso_weekday(get(Weekday)), 0)?,
             b'U' => number(out, week_offset(get(YearDay), get(Weekday), 7)?, 2)?,
             b'V' => number(out, iso_week(time)?.1, 2)?,
