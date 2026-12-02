@@ -118,6 +118,13 @@ comm_closed_stdin = (
     (b"comm /etc/group - 0<&-; echo $?", b"comm: cannot compare inputs or write output\n1\n"),
 )
 
+cat_unbuffered_cases = (
+    (b"printf '%8192s' x >/tmp/cat-input", b""),
+    (b"cat -u /tmp/cat-input >/tmp/cat-copy && cmp /tmp/cat-input /tmp/cat-copy; echo $?", b"0\n"),
+    (b"mkfifo /tmp/cat-ack", b""),
+    (b"{ printf x; read ack </tmp/cat-ack; printf y; } | cat -u | "
+     b"{ head -c 1; echo ok >/tmp/cat-ack; cat; }", b"xy"),
+)
 fold_cases = (
     (b"fold -w10 /etc/passwd", b"root:*:0:0\n:root:/roo\nt:/bin/sh\n"),
     (rb"printf 'ab cd ef\n\n' | fold -sw4", b"ab \ncd \nef\n\n"),
@@ -325,7 +332,7 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(paste_more_cases), command_session(paste_twelve),
                                command_session(comm_cases), command_session(comm_pipe_cases),
                                command_session(comm_closed_stdin), command_session(comm_long_cases),
-                               command_session(fold_cases), command_session(fold_stream_cases),
+                               command_session(cat_unbuffered_cases), command_session(fold_cases), command_session(fold_stream_cases),
                                command_session(fold_control_cases), command_session(fold_long_cases),
                                command_session(expand_cases), command_session(unexpand_cases),
                                command_session(join_cases), command_session(join_pipe_cases),
