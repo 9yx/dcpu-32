@@ -19,6 +19,8 @@ const WAITERS: u32 = 1 << 31;
 const DESTROYED: u32 = WAITERS;
 const NORMAL_OWNER: u32 = 1;
 
+mod spin;
+pub use spin::SpinLock;
 mod barrier;
 pub use barrier::Barrier;
 mod condition;

@@ -20,6 +20,7 @@ extern "C" {
 #define W_OK 2
 #define R_OK 4
 /* Process CPU-time clocks and timers. */
+#define _POSIX_SPIN_LOCKS 202405L
 #define _POSIX_BARRIERS 202405L
 #define _POSIX_CPUTIME 202405L
 #define _POSIX_FSYNC 200809L

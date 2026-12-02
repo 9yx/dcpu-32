@@ -33,6 +33,7 @@ mod semaphore;
 mod pthread_mutex;
 mod pthread_condition;
 mod pthread_barrier;
+mod pthread_spin;
 pub(crate) mod pthread_cleanup;
 mod socket_message;
 mod sysv_semaphore;
