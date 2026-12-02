@@ -16,6 +16,15 @@ trap 'rm -rf "$tmp"' EXIT
 
 "${CC:-cc}" -m32 -std=c11 -Wall -Werror -nostdinc -ffreestanding \
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
+#include <tar.h>
+#include <cpio.h>
+_Static_assert(sizeof(TMAGIC) == TMAGLEN && sizeof(TVERSION) - 1 == TVERSLEN &&
+               sizeof(MAGIC) == 7, "archive signature lengths");
+_Static_assert(REGTYPE == '0' && AREGTYPE == 0 && DIRTYPE == '5' && CONTTYPE == '7',
+               "ustar type flags");
+_Static_assert(C_ISREG == 0100000 && C_ISDIR == 0040000 && C_ISLNK == 0120000 &&
+               C_IRUSR == TUREAD && C_IWGRP == TGWRITE && C_IXOTH == TOEXEC,
+               "archive mode bits");
 #include <netinet/in.h>
 _Static_assert(_Generic(&htons, uint16_t (*)(uint16_t): 1, default: 0) &&
                _Generic(&ntohs, uint16_t (*)(uint16_t): 1, default: 0) &&
