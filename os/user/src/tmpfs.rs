@@ -18,8 +18,8 @@ pub(crate) const FILE_BYTES: usize = 64 * 1024;
 pub const TMPFS_BYTES: usize = FILES * FILE_BYTES;
 const ENTRIES: usize = 32;
 pub(crate) const NAME_BYTES: usize = 255;
-pub(crate) const ROOTS: usize = 3;
-const EXPORTS: [&[u8]; ROOTS] = [b"tmp", b"shm", b"sem"];
+pub(crate) const ROOTS: usize = 4;
+const EXPORTS: [&[u8]; ROOTS] = [b"tmp", b"shm", b"sem", b"mqueue"];
 const DEVICE: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +81,7 @@ impl Inode {
     const ROOT: Self = Self { number: 1, access: FileAccess::root(S_IFDIR | 0o777), ..Self::EMPTY };
     const SHM_ROOT: Self = Self { number: 2, access: FileAccess::root(S_IFDIR | 0o1777), ..Self::EMPTY };
     const SEM_ROOT: Self = Self { number: 3, ..Self::SHM_ROOT };
+    const MQUEUE_ROOT: Self = Self { number: 4, ..Self::SHM_ROOT };
 
     fn set_modified(&mut self, now: Timespec) {
         self.times[1] = now;
@@ -119,8 +120,8 @@ pub(crate) struct TmpFs<'a> {
 impl<'a> TmpFs<'a> {
     pub(crate) const fn new(ram: &'a mut [u8]) -> Self {
         Self {
-            nodes: [Inode::EMPTY; NODES], roots: [Inode::ROOT, Inode::SHM_ROOT, Inode::SEM_ROOT],
-            entries: [Entry::EMPTY; ENTRIES], next_inode: 4, ram: Ram::Private(ram),
+            nodes: [Inode::EMPTY; NODES], roots: [Inode::ROOT, Inode::SHM_ROOT, Inode::SEM_ROOT, Inode::MQUEUE_ROOT],
+            entries: [Entry::EMPTY; ENTRIES], next_inode: ROOTS as u64 + 1, ram: Ram::Private(ram),
             clock: || Ok(Timespec::new(0, 0)),
         }
     }

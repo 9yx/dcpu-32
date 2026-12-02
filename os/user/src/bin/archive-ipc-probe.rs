@@ -175,10 +175,36 @@ fn write_tmp(client: &mut Connection<'_>, root: Fid) {
     client.unlink(root, b"data", AT_REMOVEDIR).unwrap();
     client.clunk(parent).unwrap();
     tmp_metadata(client, root);
+    check_queue_namespace(client, root);
     client.clunk(root).unwrap();
     for &byte in b"9P tmpfs writes and fid lifetimes OK\n" {
         put(byte);
     }
+}
+
+fn check_queue_namespace(client: &mut Connection<'_>, tmp: Fid) {
+    let (root, qid) = client.attach(1000, b"writer", b"mqueue").unwrap();
+    assert_ne!(client.getattr(tmp, 4).unwrap().0.path, qid.path);
+    assert_eq!(client.getattr(root, 4).unwrap().1.st_mode & 0o7777, 0o1777);
+
+    let name = b"jobs";
+    let old = walked(client, root, &[]);
+    let old = client.create(old, name, O_RDWR | O_EXCL, 0o640, 200).unwrap();
+    assert_eq!(client.walk(tmp, &[name]), Err(ENOENT));
+    assert_eq!(client.write(old, 0, b"old"), Ok(3));
+    client.unlink(root, name, 0).unwrap();
+    assert_eq!(client.walk(root, &[name]), Err(ENOENT));
+    let new = walked(client, root, &[]);
+    let new = client.create(new, name, O_RDWR | O_EXCL, 0o640, 200).unwrap();
+    assert_ne!(new.qid.path, old.qid.path);
+    let mut buffer = [0; 3];
+    assert_eq!(client.read(new, 0, &mut buffer), Ok(0));
+    assert_eq!(client.read(old, 0, &mut buffer), Ok(3));
+    assert_eq!(&buffer, b"old");
+    client.clunk(old.fid).unwrap();
+    client.clunk(new.fid).unwrap();
+    client.unlink(root, name, 0).unwrap();
+    client.clunk(root).unwrap();
 }
 
 fn tmp_metadata(client: &mut Connection<'_>, root: Fid) {

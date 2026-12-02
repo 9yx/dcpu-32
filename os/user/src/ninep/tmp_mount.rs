@@ -633,6 +633,41 @@ mod tests {
     }
 
     #[test]
+    fn message_queue_export_is_a_separate_namespace() {
+        let storage = std::boxed::Box::leak(std::vec![0; crate::TMPFS_BYTES].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 16));
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let queues = TmpNode::for_export(b"mqueue").unwrap();
+        let access = FileAccess { uid: 1000, gid: 200, mode: 0o640 };
+        let queue_root = mount.stat(queues).unwrap();
+        assert_eq!((queue_root.st_uid, queue_root.st_mode & 0o7777), (0, 0o1777));
+        assert_eq!(mount.walk_child(queues, b".."), Ok(queues));
+        let other_roots = [TmpNode::ROOT, TmpNode::SHM_ROOT, TmpNode::SEM_ROOT];
+        for root in other_roots {
+            assert_ne!(mount.stat(root).unwrap().st_ino, queue_root.st_ino);
+        }
+        let name = b"jobs";
+        assert_eq!(mount.walk_child(queues, name), Err(ENOENT));
+        let old = mount.create_at(queues, name, access, false, &|| 0).unwrap();
+        let inode = mount.stat(old).unwrap();
+        assert_eq!((inode.st_uid, inode.st_gid, inode.st_mode & 0o777), (1000, 200, 0o640));
+        for root in other_roots {
+            assert_eq!(mount.walk_child(root, name), Err(ENOENT));
+        }
+        let ordinary = mount.create_at(TmpNode::ROOT, name, access, false, &|| 0).unwrap();
+        assert_ne!(mount.stat(ordinary).unwrap().st_ino, inode.st_ino);
+        assert_eq!(mount.walk_child(queues, name), Ok(old));
+        mount.unlink_at(queues, name, false).unwrap();
+        assert_eq!(mount.walk_child(queues, name), Err(ENOENT));
+        assert_eq!(mount.stat(old).unwrap().st_nlink, 0);
+        let fresh = mount.create_at(queues, name, access, false, &|| old.pin()).unwrap();
+        assert_ne!(fresh, old);
+        assert_ne!(mount.stat(fresh).unwrap().st_ino, inode.st_ino);
+        assert_eq!(mount.walk_child(TmpNode::ROOT, name), Ok(ordinary));
+    }
+
+    #[test]
     fn small_msize_splits_walks_at_request_and_reply_boundaries() {
         let storage = std::boxed::Box::leak(std::vec![0; crate::TMPFS_BYTES].into_boxed_slice());
         SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 3));
