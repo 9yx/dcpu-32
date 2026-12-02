@@ -1,7 +1,7 @@
 //! Records from the guest /etc/protocols database.
-pub(crate) struct Entry<'a> {
+pub(crate) struct Entry<'a, T> {
     pub name: &'a [u8],
-    pub number: i32,
+    pub number: T,
     pub aliases: &'a [u8],
 }
 
@@ -9,15 +9,21 @@ pub(crate) fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     text.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty())
 }
 
-pub(crate) fn parse(text: &[u8]) -> Option<Entry<'_>> {
+pub(crate) fn parse_numbered<T>(text: &[u8], decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<Entry<'_, T>> {
     if text.contains(&0) { return None; }
     let mut fields = words(text);
     let name = fields.next()?;
-    let digits = fields.next()?;
-    if !digits.iter().all(u8::is_ascii_digit) { return None; }
-    let number = core::str::from_utf8(digits).ok()?.parse().ok()?;
-    let after_number = digits.as_ptr() as usize - text.as_ptr() as usize + digits.len();
-    Some(Entry { name, number, aliases: &text[after_number..] })
+    let field = fields.next()?;
+    let number = decode(field)?;
+    let end = field.as_ptr() as usize - text.as_ptr() as usize + field.len();
+    Some(Entry { name, number, aliases: &text[end..] })
+}
+
+pub(crate) fn parse(text: &[u8]) -> Option<Entry<'_, i32>> {
+    parse_numbered(text, |digits| {
+        if !digits.iter().all(u8::is_ascii_digit) { return None; }
+        core::str::from_utf8(digits).ok()?.parse().ok()
+    })
 }
 
 #[cfg(test)]

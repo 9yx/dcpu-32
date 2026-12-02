@@ -27,6 +27,25 @@ void _start(void) {
     check(!strcmp(gai_strerror(12345), "Unknown address lookup error") && errno == EACCES);
 
     setprotoent(1);
+    check(getprotoent()->p_proto == 0);
+    setnetent(1);
+    struct netent *net = getnetent();
+    check(net && net->n_addrtype == AF_INET && net->n_net == 127);
+    check(!strcmp(net->n_name, "loopback") && !strcmp(net->n_aliases[0], "loop"));
+    net = getnetbyname(net->n_aliases[0]);
+    check(net && net->n_net == 127 && !net->n_aliases[1]);
+    net = getnetent();
+    check(net && net->n_net == 0xac10 && !strcmp(net->n_name, "private"));
+    net = getnetbyaddr(0xc00002, AF_INET);
+    check(net && !strcmp(net->n_aliases[0], "sample-net") && strlen(net->n_aliases[1]) == 650);
+    net = getnetent();
+    check(net && net->n_net == UINT32_MAX && !net->n_aliases[0]);
+    check(!getnetent() && !getnetent() && !getnetbyaddr(127, AF_INET6));
+    setnetent(0);
+    check(getnetent()->n_net == 127);
+    endnetent();
+    check(!getnetbyname("missing") && getprotoent()->p_proto == 1);
+    setprotoent(1);
     struct protoent *entry = getprotoent();
     check(entry && !strcmp(entry->p_name, "ip") && entry->p_proto == 0);
     entry = getprotobyname("UDP");

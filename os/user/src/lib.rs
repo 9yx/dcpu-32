@@ -8,6 +8,8 @@ pub mod accounts;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod protocols;
 #[cfg(any(target_arch = "dcpu32", test))]
+mod networks;
+#[cfg(any(target_arch = "dcpu32", test))]
 mod services;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod hosts;

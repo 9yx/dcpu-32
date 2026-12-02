@@ -1,6 +1,7 @@
 #ifndef _DCPU32_NETDB_H
 #define _DCPU32_NETDB_H
 
+#include <stdint.h>
 #include <sys/socket.h>
 
 #define AI_PASSIVE 1
@@ -45,6 +46,13 @@ struct hostent {
     char **h_addr_list;
 };
 
+struct netent {
+    char *n_name;
+    char **n_aliases;
+    int n_addrtype;
+    uint32_t n_net;
+};
+
 struct protoent {
     char *p_name;
     char **p_aliases;
@@ -74,6 +82,11 @@ void endservent(void);
 struct hostent *gethostent(void);
 void sethostent(int stayopen);
 void endhostent(void);
+struct netent *getnetent(void);
+struct netent *getnetbyaddr(uint32_t net, int type);
+struct netent *getnetbyname(const char *name);
+void setnetent(int stayopen);
+void endnetent(void);
 struct protoent *getprotoent(void);
 struct protoent *getprotobyname(const char *name);
 struct protoent *getprotobynumber(int number);

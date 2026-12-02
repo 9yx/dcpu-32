@@ -969,6 +969,8 @@ cp "$root/os/rootfs/etc/hosts" "$tmp/protocol-root/etc/hosts"
 printf '%s\n' '127.0.0.2 local.example' ':: ignored' '192.0.2.19 guest.example guest' >> "$tmp/protocol-root/etc/hosts"
 python3 -c 'print("192.0.2.23 dual.example dual"); print("#" + "x" * 800); print("2001:db8::23 dual.example dual")' >> "$tmp/protocol-root/etc/hosts"
 python3 -c 'import sys; sys.stdout.write("bad-address invalid-record\n2001:db8::fe enumeration.example alias " + "x" * 700 + " # aliases")' >> "$tmp/protocol-root/etc/hosts"
+cp "$root/os/rootfs/etc/networks" "$tmp/protocol-root/etc/networks"
+python3 -c 'import sys; sys.stdout.write("broken 256\nprivate 172.16 corp\nsample 192.0.2 sample-net " + "x" * 650 + "\nlast 255.255.255.255")' >> "$tmp/protocol-root/etc/networks"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/protocol-root" -cf "$tmp/protocols.ustar" etc
 for source in "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}

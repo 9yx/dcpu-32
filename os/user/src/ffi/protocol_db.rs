@@ -1,8 +1,8 @@
 //! Non-reentrant C protocol database over the guest file namespace.
-use core::{ffi::{c_char, c_int, CStr}, ptr, slice};
+use core::{ffi::{c_char, c_int, CStr}, ptr};
 
 use crate::{protocols, EINVAL};
-use super::netdb::Database;
+use super::netdb::{numbered, Database, Query};
 
 #[repr(C)]
 pub struct Protoent {
@@ -13,30 +13,10 @@ pub struct Protoent {
 
 static mut DATABASE: Database<Protoent> = Database::new(b"/etc/protocols");
 
-enum Query<'a> { Next, Name(&'a [u8]), Number(c_int) }
-
-// The text and the aligned, NULL-terminated alias vector share the owned buffer.
-unsafe fn parse(storage: *mut c_char, used: usize, capacity: usize, query: &Query<'_>) -> Result<Option<Protoent>, u32> {
-    let address = storage.cast::<u8>();
-    let line = unsafe { slice::from_raw_parts(address, used) };
-    let end = line.iter().position(|&b| b == b'#').unwrap_or(line.len());
-    let Some(entry) = protocols::parse(&line[..end]) else { return Ok(None) };
-    let base = address as usize;
-    let offset = entry.name.as_ptr() as usize - base;
-    let proto = entry.number;
-    match query {
-        Query::Number(n) if *n != proto => return Ok(None),
-        Query::Name(q) if *q != entry.name && !protocols::words(entry.aliases).any(|a| a == *q) => return Ok(None),
-        _ => {}
-    }
-    let alias_start = entry.aliases.as_ptr() as usize - base;
-    let aliases = unsafe { super::netdb::pack(address, used, capacity, end, alias_start) }?;
-    Ok(Some(Protoent { p_name: unsafe { address.add(offset).cast() }, p_aliases: aliases, p_proto: proto }))
-}
-
-unsafe fn read(query: Query<'_>) -> *mut Protoent {
+unsafe fn read(query: Query<'_, c_int>) -> *mut Protoent {
     unsafe { (&mut *(&raw mut DATABASE)).read(!matches!(query, Query::Next),
-        |storage, used, size| parse(storage, used, size, &query)) }
+        |storage, used, size| Ok(numbered(storage, used, size, &query, protocols::parse)?
+            .map(|(p_name, p_aliases, p_proto)| Protoent { p_name, p_aliases, p_proto }))) }
 }
 
 /// # Safety
