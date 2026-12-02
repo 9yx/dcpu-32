@@ -1,4 +1,4 @@
-//! Allocation entry points for the single-threaded C runtime.
+//! Allocation entry points for the guest C runtime.
 use core::{ffi::{c_int, c_void}, mem::size_of, ptr};
 
 use crate::{allocator::{allocate, release, resize, ALIGN}, EINVAL, ENOMEM};

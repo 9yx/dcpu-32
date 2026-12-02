@@ -11,6 +11,16 @@ mod guest {
     use core::{alloc::{GlobalAlloc, Layout}, ptr::{self, NonNull}};
 
     pub(crate) use super::heap::ALIGN;
+    // Also serializes publication of fork callbacks and the address-space snapshot.
+    static HEAP_LOCK: crate::pthread::Mutex = crate::pthread::Mutex::new();
+
+    pub(crate) fn with_heap_lock<T>(operation: impl FnOnce() -> T) -> T {
+        HEAP_LOCK.lock().expect("lock guest heap");
+        let result = operation();
+        HEAP_LOCK.unlock().expect("unlock guest heap");
+        result
+    }
+
     static mut HEAP: Heap = Heap::new();
 
     struct GuestPages;
@@ -30,16 +40,15 @@ mod guest {
     }
 
     pub(crate) fn allocate(size: usize, alignment: usize) -> *mut u8 {
-        // The guest runs one thread per address space. Allocations may
-        // not be made from an async signal handler.
-        let heap = unsafe { &mut *ptr::addr_of_mut!(HEAP) };
-        heap.allocate(size, alignment, &mut GuestPages).map_or(ptr::null_mut(), NonNull::as_ptr)
+        with_heap_lock(|| {
+            let heap = unsafe { &mut *ptr::addr_of_mut!(HEAP) };
+            heap.allocate(size, alignment, &mut GuestPages).map_or(ptr::null_mut(), NonNull::as_ptr)
+        })
     }
 
     pub(crate) unsafe fn release(address: *mut u8) {
         if let Some(address) = NonNull::new(address) {
-            let heap = unsafe { &mut *ptr::addr_of_mut!(HEAP) };
-            unsafe { heap.release(address, &mut GuestPages) };
+            with_heap_lock(|| unsafe { (*ptr::addr_of_mut!(HEAP)).release(address, &mut GuestPages) });
         }
     }
 
@@ -47,12 +56,13 @@ mod guest {
         let Some(address) = NonNull::new(address) else {
             return allocate(size, alignment);
         };
-        let heap = unsafe { &mut *ptr::addr_of_mut!(HEAP) };
-        unsafe { heap.resize(address, size, alignment, &mut GuestPages) }
-            .map_or(ptr::null_mut(), NonNull::as_ptr)
+        with_heap_lock(|| unsafe {
+            (*ptr::addr_of_mut!(HEAP)).resize(address, size, alignment, &mut GuestPages)
+                .map_or(ptr::null_mut(), NonNull::as_ptr)
+        })
     }
 
-    /// Install with `#[global_allocator]` in a single-threaded guest.
+    /// Install with `#[global_allocator]` in a guest application.
     /// Rust and C share the process's heap.
     pub struct Allocator;
 
@@ -74,4 +84,4 @@ mod guest {
 #[cfg(target_arch = "dcpu32")]
 pub use guest::Allocator;
 #[cfg(target_arch = "dcpu32")]
-pub(crate) use guest::{allocate, release, resize, ALIGN};
+pub(crate) use guest::{allocate, release, resize, with_heap_lock, ALIGN};

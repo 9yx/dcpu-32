@@ -2,7 +2,7 @@
 
 use core::{mem::size_of, ptr};
 
-use crate::{allocator::{allocate, ALIGN}, fork_without_handlers, ENOMEM};
+use crate::{allocator::{allocate, with_heap_lock, ALIGN}, fork_without_handlers, ENOMEM};
 
 pub(crate) type Handler = unsafe extern "C" fn();
 
@@ -14,8 +14,7 @@ struct Registration {
     next: *mut Registration,
 }
 
-// Registrations last until exec or process exit. The guest has one thread
-// per address space, and registration is not async-signal-safe.
+// Registrations are appended under the heap lock and live until exec or exit.
 static mut FIRST: *mut Registration = ptr::null_mut();
 static mut LAST: *mut Registration = ptr::null_mut();
 
@@ -33,7 +32,7 @@ pub(crate) unsafe fn register(
     if node.is_null() {
         return Err(ENOMEM);
     }
-    unsafe {
+    with_heap_lock(|| unsafe {
         let previous = LAST;
         node.write(Registration {
             prepare,
@@ -48,15 +47,15 @@ pub(crate) unsafe fn register(
             (*previous).next = node;
         }
         LAST = node;
-    }
+    });
     Ok(())
 }
 
 /// Duplicate the calling process, running any registered fork callbacks.
 pub fn fork() -> Result<i32, u32> {
-    let last = unsafe { LAST };
+    let last = with_heap_lock(|| unsafe { LAST });
     if last.is_null() {
-        return fork_without_handlers();
+        return with_heap_lock(fork_without_handlers);
     }
 
     // Both branches use the same registration boundary. A callback can
@@ -71,7 +70,7 @@ pub fn fork() -> Result<i32, u32> {
         }
     }
 
-    let result = fork_without_handlers();
+    let result = with_heap_lock(fork_without_handlers);
     unsafe {
         let mut node = FIRST;
         loop {
