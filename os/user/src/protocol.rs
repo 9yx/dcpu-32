@@ -272,6 +272,13 @@ pub(crate) const MQ_GETATTR: u32 = 165;
 pub(crate) const MQ_SETATTR: u32 = 166;
 pub(crate) const MQ_SEND: u32 = 167;
 pub(crate) const MQ_RECEIVE: u32 = 168;
+pub(crate) const MQ_TIMEDSEND: u32 = 169;
+pub(crate) const MQ_TIMEDRECEIVE: u32 = 170;
+// Timed transfers pack the fd and value into one word, then carry
+// the absolute deadline in microseconds. The all-ones deadline means EINVAL
+// if the transfer would block.
+pub(crate) const MQ_TIMED_HEADER: usize = 12;
+pub(crate) const MQ_INVALID_DEADLINE: u64 = u64::MAX;
 pub(crate) const MQ_ATTR_BYTES: usize = 16;
 pub(crate) const MQ_OPEN_HEADER: usize = 12;
 // Mode, initial value, number of already mapped inodes, inode list, then name.

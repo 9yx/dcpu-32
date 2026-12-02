@@ -3,7 +3,7 @@ use crate::{
     archive::BlockDevice, credentials::Credentials, filesystem::{FileSystem, Node, OpenTarget},
     named_message_queue::{Access, Attributes, DescriptionId, Limits, NamedMessageQueues, QueueId, Transfer},
     pathname::named_object_name, protocol::*, tmpfs::{TmpNode, FILES, NAME_BYTES},
-    EAGAIN, EBADF, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT,
+    EAGAIN, EBADF, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT, ETIMEDOUT,
     O_ACCMODE, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
 };
 use dcpu32_os_abi::{IO_BUFFER_MAX, MAX_TASKS};
@@ -14,33 +14,45 @@ type Write = fn(u32, &[u8]) -> Result<(), u32>;
 
 #[derive(Clone, Copy)]
 enum Pending {
-    Send(DescriptionId, u32, usize),
+    Send(DescriptionId, u32, usize, usize),
     Receive(DescriptionId, usize),
+}
+
+#[derive(Clone, Copy)]
+struct Wait {
+    operation: Pending,
+    deadline: Option<u64>,
 }
 
 pub struct NamedQueueService {
     queues: NamedMessageQueues,
     names: [Option<QueueId>; FILES],
     descriptors: [[Option<DescriptionId>; DESCRIPTORS]; MAX_TASKS],
-    pending: [Option<Pending>; MAX_TASKS],
+    pending: [Option<Wait>; MAX_TASKS],
     bytes: [[u8; IO_BUFFER_MAX]; MAX_TASKS],
+    realtime: fn() -> Result<u64, u32>,
 }
 
 impl NamedQueueService {
-    pub const fn new() -> Self {
+    pub const fn new(realtime: fn() -> Result<u64, u32>) -> Self {
         Self {
             queues: NamedMessageQueues::new(), names: [None; FILES],
             descriptors: [[None; DESCRIPTORS]; MAX_TASKS], pending: [None; MAX_TASKS],
             bytes: [[0; IO_BUFFER_MAX]; MAX_TASKS],
+            realtime,
         }
     }
 
     pub(super) fn handles(op: u32) -> bool {
-        (MQ_OPEN..=MQ_RECEIVE).contains(&op)
+        (MQ_OPEN..=MQ_TIMEDRECEIVE).contains(&op)
     }
 
     pub(super) fn has_wait(&self, slot: usize) -> bool {
         self.pending[slot].is_some()
+    }
+
+    pub(super) fn deadline(&self) -> Option<u64> {
+        self.pending.iter().flatten().filter_map(|wait| wait.deadline).min()
     }
 
     pub(super) fn cancel(&mut self, slot: usize) -> bool {
@@ -67,7 +79,7 @@ impl NamedQueueService {
         &mut self, fs: &mut FileSystem<'_, D>, slot: usize, pid: u32, credentials: &Credentials,
         [header, argument, value, capacity]: Message, live: u32, read: Read, write: Write,
     ) -> Option<Message> {
-        if matches!(header, MQ_SEND | MQ_RECEIVE) {
+        if matches!(header, MQ_SEND | MQ_RECEIVE | MQ_TIMEDSEND | MQ_TIMEDRECEIVE) {
             return match self.read_transfer(slot, pid, header, argument as usize, capacity as usize, read) {
                 Ok(operation) => self.transfer(slot, pid, operation, false, write),
                 Err(error) => Some(reply(Err(error))),
@@ -177,37 +189,58 @@ impl NamedQueueService {
         Ok(capacity)
     }
 
-    fn read_transfer(&mut self, slot: usize, pid: u32, op: u32, length: usize, capacity: usize, read: Read) -> Result<Pending, u32> {
-        if length < 8 || length > capacity || capacity > IO_BUFFER_MAX {
+    fn read_transfer(&mut self, slot: usize, pid: u32, op: u32, length: usize, capacity: usize, read: Read) -> Result<Wait, u32> {
+        let timed = matches!(op, MQ_TIMEDSEND | MQ_TIMEDRECEIVE);
+        let send = matches!(op, MQ_SEND | MQ_TIMEDSEND);
+        let header = if timed { MQ_TIMED_HEADER } else { 8 };
+        if length < header || length > capacity || capacity > IO_BUFFER_MAX {
             return Err(EINVAL);
         }
-        if op == MQ_RECEIVE && length != 8 {
+        if !send && length != header {
             return Err(EINVAL);
         }
         let input = &mut self.bytes[slot][..length];
         read(pid, input)?;
-        let fd = word(input, 0);
-        let value = word(input, 4);
-        let id = self.descriptor(slot, fd)?;
-        if op == MQ_SEND {
-            Ok(Pending::Send(id, value, length))
-        } else if (value as usize) <= capacity - 4 {
-            Ok(Pending::Receive(id, value as usize))
+        let first = word(input, 0);
+        let (fd, value, deadline) = if timed {
+            let deadline = u64::from_le_bytes(input[4..header].try_into().unwrap());
+            (first & 0xffff, first >> 16, Some(deadline))
         } else {
-            Err(EINVAL)
-        }
+            (first, word(input, 4), None)
+        };
+        let id = self.descriptor(slot, fd)?;
+        let operation = if send {
+            Pending::Send(id, value, header, length)
+        } else if (value as usize) <= capacity - 4 {
+            Pending::Receive(id, value as usize)
+        } else {
+            return Err(EINVAL);
+        };
+        Ok(Wait { operation, deadline })
     }
 
     pub(super) fn resume(&mut self, slot: usize, pid: u32, write: Write) -> Option<Message> {
         self.transfer(slot, pid, self.pending[slot]?, true, write)
     }
 
-    fn transfer(&mut self, slot: usize, pid: u32, operation: Pending, waiting: bool, write: Write) -> Option<Message> {
+    fn transfer(&mut self, slot: usize, pid: u32, wait: Wait, waiting: bool, write: Write) -> Option<Message> {
         let deliver = |bytes: &[u8]| write(pid, bytes);
+        if waiting {
+            if let Err(errno) = self.check_deadline(wait.deadline) {
+                // Cancellation owns the reply if the kernel revoked this grant.
+                return match deliver(&[0]) {
+                    Err(EAGAIN) => None,
+                    result => {
+                        self.pending[slot] = None;
+                        Some(reply(result.and(Err(errno))))
+                    }
+                };
+            }
+        }
         let buffer = &mut self.bytes[slot];
-        let result = match operation {
-            Pending::Send(id, priority, length) => self.queues.send(
-                id, &buffer[8..length], priority, false, || deliver(&[0]),
+        let result = match wait.operation {
+            Pending::Send(id, priority, start, end) => self.queues.send(
+                id, &buffer[start..end], priority, false, || deliver(&[0]),
             ).map(|result| match result { Transfer::Complete(_) => Transfer::Complete(0), Transfer::Blocked => Transfer::Blocked }),
             Pending::Receive(id, capacity) => self.queues.receive(id, capacity, |priority, bytes| {
                 buffer[..4].copy_from_slice(&priority.to_le_bytes());
@@ -217,12 +250,28 @@ impl NamedQueueService {
         };
         // A flag change on a shared description affects new calls. A blocked
         // call also stays pending if the kernel owns its cancellation reply.
-        if result == Ok(Transfer::Blocked) || (waiting && result == Err(EAGAIN)) {
-            self.pending[slot] = Some(operation);
-            None
-        } else {
-            self.pending[slot] = None;
-            Some(reply(result.map(|result| match result { Transfer::Complete(value) => value, Transfer::Blocked => unreachable!() })))
+        let result = match result {
+            Ok(Transfer::Blocked) if waiting => return None,
+            Ok(Transfer::Blocked) => match self.check_deadline(wait.deadline) {
+                Ok(()) => {
+                    self.pending[slot] = Some(wait);
+                    return None;
+                }
+                Err(errno) => Err(errno),
+            },
+            Err(EAGAIN) if waiting => return None,
+            Ok(Transfer::Complete(value)) => Ok(value),
+            Err(errno) => Err(errno),
+        };
+        self.pending[slot] = None;
+        Some(reply(result))
+    }
+
+    fn check_deadline(&self, deadline: Option<u64>) -> Result<(), u32> {
+        match deadline {
+            Some(MQ_INVALID_DEADLINE) => Err(EINVAL),
+            Some(deadline) if (self.realtime)()? >= deadline => Err(ETIMEDOUT),
+            _ => Ok(()),
         }
     }
 }
@@ -243,4 +292,27 @@ fn word(input: &[u8], offset: usize) -> u32 {
 
 fn reply(result: Result<u32, u32>) -> Message {
     match result { Ok(value) => [0, value, 0, 0], Err(error) => [error, 0, 0, 0] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_timed_receive_leaves_message_waiting() {
+        let mut service = NamedQueueService::new(|| Ok(200));
+        let id = service.queues.create(Limits::DEFAULT, Access::ReadWrite, false, |_| Ok(())).unwrap();
+        service.pending[0] = Some(Wait {
+            operation: Pending::Receive(id, Limits::DEFAULT.message_bytes),
+            deadline: Some(200),
+        });
+        service.queues.send(id, b"preserve", 0, false, || Ok(())).unwrap();
+
+        assert_eq!(service.resume(0, 1, |_, _| Err(EAGAIN)), None);
+        assert_eq!(service.deadline(), Some(200));
+        assert_eq!(service.queues.attributes(id).unwrap().queued, 1);
+        assert!(service.cancel(0));
+        assert_eq!(service.deadline(), None);
+        assert_eq!(service.queues.attributes(id).unwrap().queued, 1);
+    }
 }

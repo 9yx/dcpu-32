@@ -1,6 +1,6 @@
 use core::{ffi::{c_char, c_int, CStr}, ptr};
 use super::{failure, status_result, EFAULT};
-use crate::{mqueue::{self as mq, Limits, MqAttr, MESSAGE_BYTES_MAX}, EMSGSIZE, O_CREAT};
+use crate::{mqueue::{self as mq, Limits, MqAttr, MESSAGE_BYTES_MAX}, time::Timespec, EMSGSIZE, O_CREAT};
 
 #[no_mangle]
 pub unsafe extern "C" fn mq_open(name: *const c_char, flags: c_int, mut args: ...) -> c_int {
@@ -50,16 +50,36 @@ pub unsafe extern "C" fn mq_setattr(fd: c_int, input: *const MqAttr, old: *mut M
 
 #[no_mangle]
 pub unsafe extern "C" fn mq_send(fd: c_int, data: *const c_char, length: usize, priority: u32) -> c_int {
+    unsafe { send(fd, data, length, priority, None) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mq_timedsend(fd: c_int, data: *const c_char, length: usize, priority: u32, timeout: *const Timespec) -> c_int {
+    if timeout.is_null() { return failure(EFAULT) as c_int; }
+    unsafe { send(fd, data, length, priority, Some(timeout.read_unaligned())) }
+}
+
+unsafe fn send(fd: c_int, data: *const c_char, length: usize, priority: u32, deadline: Option<Timespec>) -> c_int {
     if length > MESSAGE_BYTES_MAX { return failure(EMSGSIZE as c_int) as c_int; }
     if data.is_null() && length != 0 { return failure(EFAULT) as c_int; }
     let bytes = if length == 0 { &[] } else { unsafe { core::slice::from_raw_parts(data.cast(), length) } };
-    status_result(mq::mq_send(fd, bytes, priority))
+    status_result(mq::send(fd, bytes, priority, deadline))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mq_receive(fd: c_int, data: *mut c_char, capacity: usize, priority: *mut u32) -> isize {
+    unsafe { receive(fd, data, capacity, priority, None) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mq_timedreceive(fd: c_int, data: *mut c_char, capacity: usize, priority: *mut u32, timeout: *const Timespec) -> isize {
+    if timeout.is_null() { return failure(EFAULT); }
+    unsafe { receive(fd, data, capacity, priority, Some(timeout.read_unaligned())) }
+}
+
+unsafe fn receive(fd: c_int, data: *mut c_char, capacity: usize, priority: *mut u32, deadline: Option<Timespec>) -> isize {
     if data.is_null() { return failure(EFAULT); }
-    mq::receive(fd, capacity, |prio, bytes| unsafe {
+    mq::receive(fd, capacity, deadline, |prio, bytes| unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len());
         if !priority.is_null() { priority.write_unaligned(prio); }
     }).map_or_else(|errno| failure(errno as c_int), |(_, count)| count as isize)

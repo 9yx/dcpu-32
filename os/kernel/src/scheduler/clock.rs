@@ -4,7 +4,7 @@ use dcpu32_os_abi::{
     signal::{SIGALRM, SIGWAIT_INFO}, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
     process::SNAPSHOT, FORK_CALLER, PROCESS_CPU_CLOCK, PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
     sync::{NO_DEADLINE, WAIT_WORD, WAKE_WORD},
-    TIMER_CREATE, TIMER_GETOVERRUN, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
+    RECEIVE_REALTIME_DEADLINE, TIMER_CREATE, TIMER_GETOVERRUN, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
 
 const EINTR: u32 = 4;
@@ -25,7 +25,7 @@ impl Context {
     }
 
     fn timed_receive(&self) -> bool {
-        self.regs[EX] == RECEIVE_EVENT && self.regs[B] & RECEIVE_DEADLINE != 0
+        self.regs[EX] == RECEIVE_EVENT && self.regs[B] & (RECEIVE_DEADLINE | RECEIVE_REALTIME_DEADLINE) != 0
     }
 
     fn timed_signal_wait(&self) -> bool {
@@ -56,7 +56,7 @@ impl Kernel {
     fn event_wait(&self) -> Option<Receive> {
         match self.tasks[SERVER].state {
             State::Receiving(mode @ (Receive::Events | Receive::EventsAndUart))
-                if self.event_deadline != 0 => Some(mode),
+                if self.event_deadline != 0 || self.event_realtime_deadline.is_some() => Some(mode),
             _ => None,
         }
     }
@@ -111,7 +111,7 @@ impl Kernel {
                 self.fire_alarm(slot);
             }
         }
-        if self.event_deadline <= self.clock_elapsed {
+        if self.event_delay() == Some(0) {
             if let Some(mode) = self.event_wait() {
                 self.receive(SERVER, mode);
             }
@@ -144,10 +144,19 @@ impl Kernel {
             alarms &= alarms - 1;
             delay = delay.min(self.alarm_time[slot]);
         }
-        if self.event_wait().is_some() {
-            delay = delay.min(self.event_deadline.saturating_sub(self.clock_elapsed));
+        if let Some(event_delay) = self.event_delay() {
+            delay = delay.min(event_delay);
         }
         self.timers.delay(self.clock_elapsed, self.realtime, delay) as u32
+    }
+
+    fn event_delay(&self) -> Option<u64> {
+        self.event_wait()?;
+        let monotonic = (self.event_deadline != 0)
+            .then(|| self.event_deadline.saturating_sub(self.clock_elapsed));
+        monotonic.into_iter()
+            .chain(self.event_realtime_deadline.map(|deadline| deadline.saturating_sub(self.realtime)))
+            .min()
     }
 
     fn delay_for(&self, slot: usize) -> u64 {

@@ -7,6 +7,7 @@ use dcpu32_os_abi::{
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
     IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_UART,
     TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
+    EVENT_REALTIME_DEADLINE, RECEIVE_REALTIME_DEADLINE,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -157,6 +158,7 @@ pub enum ServerEvent {
     Uart,
     TerminalRecheck,
     Deadline,
+    RealtimeDeadline,
 }
 
 pub fn receive_event() -> Option<ServerEvent> {
@@ -177,7 +179,14 @@ pub fn receive_event_until(watch_uart: bool, deadline: Option<u64>) -> Option<Se
 pub fn receive_event_with_deadline(
     watch_uart: bool, deadline: Option<u64>, deadline_first: bool,
 ) -> Option<ServerEvent> {
-    let mut interest = if watch_uart { RECEIVE_UART } else { 0 };
+    receive_event_with_deadlines(watch_uart, deadline, deadline_first, None)
+}
+
+pub fn receive_event_with_deadlines(
+    watch_uart: bool, deadline: Option<u64>, deadline_first: bool,
+    realtime: Option<u64>,
+) -> Option<ServerEvent> {
+    let mut interest = u32::from(watch_uart) * RECEIVE_UART;
     if deadline.is_some() {
         interest |= RECEIVE_DEADLINE;
         if deadline_first {
@@ -185,12 +194,19 @@ pub fn receive_event_with_deadline(
         }
     }
     let deadline = deadline.unwrap_or(0);
-    let reply = invoke(RECEIVE_EVENT, 0, [interest, deadline as u32, (deadline >> 32) as u32, 0]);
+    if realtime.is_some() {
+        interest |= RECEIVE_REALTIME_DEADLINE;
+    }
+    let realtime = realtime.unwrap_or(0);
+    let reply = invoke(RECEIVE_EVENT, (realtime >> 32) as u32, [
+        interest, deadline as u32, (deadline >> 32) as u32, realtime as u32,
+    ]);
     (reply.status == 0).then(|| match (reply.endpoint, reply.words[1]) {
         (0, EVENT_INTERRUPT) => ServerEvent::Interrupt(reply.words[0]),
         (0, EVENT_UART) => ServerEvent::Uart,
         (0, EVENT_TTY_RECHECK) => ServerEvent::TerminalRecheck,
         (0, EVENT_DEADLINE) => ServerEvent::Deadline,
+        (0, EVENT_REALTIME_DEADLINE) => ServerEvent::RealtimeDeadline,
         (0, EVENT_FILE_MAPPING_WRITE) => ServerEvent::FileMappingWrite,
         (0, EVENT_FILE_MAPPING_RELEASE) => {
             ServerEvent::FileMappingRelease(u64::from(reply.words[0]) | (u64::from(reply.words[2]) << 32))

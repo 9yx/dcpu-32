@@ -836,6 +836,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             .chain(self.mapping_write_deadline).chain(self.socket_io_deadline()).min()
     }
 
+    pub fn realtime_io_deadline(&self) -> Option<u64> {
+        self.named_queues.as_ref()?.deadline()
+    }
+
     fn socket_io_deadline(&self) -> Option<u64> {
         let mut pending = self.pending_io;
         let mut earliest = None;

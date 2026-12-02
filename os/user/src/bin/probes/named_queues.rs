@@ -1,6 +1,7 @@
 use dcpu32_user::{
     mqueue::{self as mq, Limits},
-    EAGAIN, ENOENT, EMSGSIZE, O_CREAT, O_EXCL, O_NONBLOCK, O_RDWR,
+    time::{clock_gettime, Timespec, CLOCK_REALTIME},
+    EAGAIN, EINVAL, ENOENT, EMSGSIZE, ETIMEDOUT, O_CREAT, O_EXCL, O_NONBLOCK, O_RDWR,
 };
 
 use super::message_queues::with_child;
@@ -13,6 +14,7 @@ pub(super) fn check() {
     let attr = mq::mq_getattr(old).unwrap();
     assert_eq!((attr.mq_flags, attr.mq_maxmsg, attr.mq_msgsize, attr.mq_curmsgs), (0, 2, 8, 0));
     let mut output = [0; 8];
+    check_deadlines(old, &mut output);
     mq::mq_send(old, b"low", 1).unwrap();
     mq::mq_send(old, b"high", 9).unwrap();
     assert_eq!(mq::mq_receive(old, &mut output[..7]), Err(EMSGSIZE));
@@ -29,7 +31,9 @@ pub(super) fn check() {
     with_child(
         || {
             let mut output = [0; 8];
-            assert_eq!(mq::mq_receive(old, &mut output), Ok((2, 1)));
+            let now = clock_gettime(CLOCK_REALTIME).unwrap();
+            let later = Timespec::new(now.tv_sec + 10, now.tv_nsec);
+            assert_eq!(mq::mq_timedreceive(old, &mut output, later), Ok((2, 1)));
             assert_eq!(output[0], b'x');
             assert_eq!(mq::mq_getattr(old).unwrap().mq_flags, O_NONBLOCK as i32);
         },
@@ -53,4 +57,18 @@ pub(super) fn check() {
         mq::mq_close(queue).unwrap();
     }
     mq::mq_unlink(name).unwrap();
+}
+
+fn check_deadlines(queue: i32, output: &mut [u8]) {
+    let past = Timespec::new(0, 0);
+    let invalid = Timespec::new(0, 1_000_000_000);
+    assert_eq!(mq::mq_timedreceive(queue, output, past), Err(ETIMEDOUT));
+    assert_eq!(mq::mq_timedreceive(queue, output, invalid), Err(EINVAL));
+    mq::mq_timedsend(queue, b"x", 1, past).unwrap();
+    assert_eq!(mq::mq_timedreceive(queue, output, invalid), Ok((1, 1)));
+    assert_eq!(output[0], b'x');
+
+    mq::mq_setattr(queue, O_NONBLOCK as i32).unwrap();
+    assert_eq!(mq::mq_timedreceive(queue, output, invalid), Err(EAGAIN));
+    mq::mq_setattr(queue, 0).unwrap();
 }

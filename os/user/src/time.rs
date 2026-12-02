@@ -197,6 +197,10 @@ pub fn monotonic_micros() -> Result<u64, u32> {
     clock_micros(CLOCK_MONOTONIC)
 }
 
+pub fn realtime_micros() -> Result<u64, u32> {
+    clock_micros(CLOCK_REALTIME)
+}
+
 fn clock_micros(clock: i32) -> Result<u64, u32> {
     if let Some(pid) = cpu_clock_pid(clock) {
         return cpu_clock_micros(pid).map(|(micros, _)| micros).map_err(clock_error);

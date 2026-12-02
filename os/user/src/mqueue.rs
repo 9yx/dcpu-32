@@ -2,8 +2,9 @@
 pub use crate::named_message_queue::{Limits, MESSAGE_BYTES_MAX, PRIORITY_MAX};
 use crate::{
     client::restart_deferred, protocol::*,
+    time::{to_micros, Timespec},
     transport::{call, call_buffer, call_exchange_buffer, call_read_buffer},
-    EINVAL, EIO, EMSGSIZE, ENAMETOOLONG,
+    EBADF, EINVAL, EIO, EMSGSIZE, ENAMETOOLONG,
 };
 use dcpu32_os_abi::IO_BUFFER_MAX;
 
@@ -58,32 +59,64 @@ pub fn mq_setattr(fd: i32, flags: i32) -> Result<MqAttr, u32> {
 }
 
 pub fn mq_send(fd: i32, data: &[u8], priority: u32) -> Result<(), u32> {
+    send(fd, data, priority, None)
+}
+
+pub fn mq_timedsend(fd: i32, data: &[u8], priority: u32, deadline: Timespec) -> Result<(), u32> {
+    send(fd, data, priority, Some(deadline))
+}
+
+pub(crate) fn send(fd: i32, data: &[u8], priority: u32, deadline: Option<Timespec>) -> Result<(), u32> {
     if data.len() > MESSAGE_BYTES_MAX { return Err(EMSGSIZE); }
     let mut buffer = [0; IO_BUFFER_MAX];
-    buffer[..4].copy_from_slice(&fd.to_le_bytes());
-    buffer[4..8].copy_from_slice(&priority.to_le_bytes());
-    let length = 8 + data.len();
-    buffer[8..length].copy_from_slice(data);
-    restart_deferred(|| call_exchange_buffer(MQ_SEND, &mut buffer[..length], length)).map(|_| ())
+    let start = encode_transfer(&mut buffer, fd, priority, deadline)?;
+    let length = start + data.len();
+    buffer[start..length].copy_from_slice(data);
+    let op = if deadline.is_some() { MQ_TIMEDSEND } else { MQ_SEND };
+    restart_deferred(|| call_exchange_buffer(op, &mut buffer[..length], length)).map(|_| ())
 }
 
 pub fn mq_receive(fd: i32, output: &mut [u8]) -> Result<(u32, usize), u32> {
-    receive(fd, output.len(), |_, data| output[..data.len()].copy_from_slice(data))
+    receive(fd, output.len(), None, |_, data| output[..data.len()].copy_from_slice(data))
+}
+
+pub fn mq_timedreceive(fd: i32, output: &mut [u8], deadline: Timespec) -> Result<(u32, usize), u32> {
+    receive(fd, output.len(), Some(deadline), |_, data| output[..data.len()].copy_from_slice(data))
 }
 
 pub(crate) fn receive(
-    fd: i32, capacity: usize, deliver: impl FnOnce(u32, &[u8]),
+    fd: i32, capacity: usize, deadline: Option<Timespec>, deliver: impl FnOnce(u32, &[u8]),
 ) -> Result<(u32, usize), u32> {
     let capacity = capacity.min(MESSAGE_BYTES_MAX);
     let mut buffer = [0; IO_BUFFER_MAX];
-    buffer[..4].copy_from_slice(&fd.to_le_bytes());
-    buffer[4..8].copy_from_slice(&(capacity as u32).to_le_bytes());
-    let length = (4 + capacity).max(8);
-    let count = restart_deferred(|| call_exchange_buffer(MQ_RECEIVE, &mut buffer[..length], 8))?;
+    let header = encode_transfer(&mut buffer, fd, capacity as u32, deadline)?;
+    let length = (4 + capacity).max(header);
+    let op = if deadline.is_some() { MQ_TIMEDRECEIVE } else { MQ_RECEIVE };
+    let count = restart_deferred(|| call_exchange_buffer(op, &mut buffer[..length], header))?;
     if count > capacity { return Err(EIO); }
     let priority = u32::from_le_bytes(buffer[..4].try_into().unwrap());
     deliver(priority, &buffer[4..4 + count]);
     Ok((priority, count))
+}
+
+fn encode_transfer(buffer: &mut [u8], fd: i32, value: u32, deadline: Option<Timespec>) -> Result<usize, u32> {
+    let Some(deadline) = deadline else {
+        buffer[..4].copy_from_slice(&fd.to_le_bytes());
+        buffer[4..8].copy_from_slice(&value.to_le_bytes());
+        return Ok(8);
+    };
+    let fd = u16::try_from(fd).map_err(|_| EBADF)?;
+    let value = u16::try_from(value).map_err(|_| EINVAL)?;
+    buffer[..2].copy_from_slice(&fd.to_le_bytes());
+    buffer[2..4].copy_from_slice(&value.to_le_bytes());
+    let micros = if !(0..1_000_000_000).contains(&deadline.tv_nsec) {
+        MQ_INVALID_DEADLINE
+    } else {
+        let adjusted = Timespec::new(deadline.tv_sec.max(0), if deadline.tv_sec < 0 { 0 } else { deadline.tv_nsec });
+        to_micros(adjusted, true).unwrap_or(MQ_INVALID_DEADLINE - 1).min(MQ_INVALID_DEADLINE - 1)
+    };
+    buffer[4..MQ_TIMED_HEADER].copy_from_slice(&micros.to_le_bytes());
+    Ok(MQ_TIMED_HEADER)
 }
 
 fn decode(bytes: [u8; MQ_ATTR_BYTES]) -> MqAttr {

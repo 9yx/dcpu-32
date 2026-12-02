@@ -1008,6 +1008,38 @@ fn check_langinfo() {
     }
 }
 
+fn check_message_queue_timeouts() {
+    use dcpu32_user::{mqueue as mq, ETIMEDOUT, O_CREAT, O_EXCL, O_RDWR};
+
+    fn realtime() -> (i64, i32) {
+        let now = clock_gettime(CLOCK_REALTIME).unwrap();
+        (now.tv_sec, now.tv_nsec)
+    }
+
+    fn deadline() -> Timespec {
+        let (seconds, nanos) = realtime();
+        let nanos = nanos + 20_000_000;
+        Timespec::new(seconds + i64::from(nanos / 1_000_000_000), nanos % 1_000_000_000)
+    }
+
+    let name = b"/clock-mq";
+    let queue = mq::mq_open(name, O_CREAT | O_EXCL | O_RDWR, 0o600,
+        Some(mq::Limits { messages: 1, message_bytes: 8 })).unwrap();
+    let mut output = [0; 8];
+    let receive_until = deadline();
+    assert_eq!(mq::mq_timedreceive(queue, &mut output, receive_until), Err(ETIMEDOUT));
+    assert!(realtime() >= (receive_until.tv_sec, receive_until.tv_nsec));
+
+    mq::mq_send(queue, b"keep", 1).unwrap();
+    let send_until = deadline();
+    assert_eq!(mq::mq_timedsend(queue, b"discard", 3, send_until), Err(ETIMEDOUT));
+    assert!(realtime() >= (send_until.tv_sec, send_until.tv_nsec));
+    assert_eq!(mq::mq_receive(queue, &mut output), Ok((1, 4)));
+    assert_eq!(&output[..4], b"keep");
+    mq::mq_close(queue).unwrap();
+    mq::mq_unlink(name).unwrap();
+}
+
 fn run() -> i32 {
     check_utc_calendar();
     check_local_calendar();
@@ -1024,6 +1056,7 @@ fn run() -> i32 {
     check_cpu_clocks();
     check_cpu_timers();
     check_realtime();
+    check_message_queue_timeouts();
     check_alarm();
     check_sleep_seconds();
     check_process_timers();

@@ -51,6 +51,7 @@ const CLIENT: usize = 0;
 const A: usize = 0;
 const B: usize = 1;
 const C: usize = 2;
+const Y: usize = 4;
 const EX: usize = 11;
 const SP: usize = 15;
 #[cfg(test)]
@@ -288,6 +289,7 @@ pub struct Kernel {
     timers: Timers,
     // Zero is an untimed receive. Only active while the POSIX service waits for events.
     event_deadline: u64,
+    event_realtime_deadline: Option<u64>,
     event_deadline_first: bool,
     realtime: u64,
     clock_raw: u64,
@@ -324,6 +326,7 @@ impl Kernel {
             alarm_time: [0; MAX_TASKS],
             timers: Timers::EMPTY,
             event_deadline: 0,
+            event_realtime_deadline: None,
             event_deadline_first: false,
             realtime: 0,
             clock_raw: 0,
@@ -761,7 +764,9 @@ impl Kernel {
         let pid = self.tasks[server].pid;
         let deadline_due = mode != Receive::Plain && self.event_deadline != 0
             && self.event_deadline <= self.clock_elapsed;
-        let caller = if deadline_due && self.event_deadline_first {
+        let realtime_due = mode != Receive::Plain
+            && self.event_realtime_deadline.is_some_and(|deadline| deadline <= self.realtime);
+        let caller = if realtime_due || (deadline_due && self.event_deadline_first) {
             None
         } else {
             self.pending[..self.pending_count].iter().position(|&caller| self.tasks[caller].frame.regs[A] == pid)
@@ -770,8 +775,9 @@ impl Kernel {
             let caller = self.pending[index];
             self.remove_pending(index);
             self.deliver(server, caller);
-        } else if deadline_due {
-            self.tasks[server].frame.complete(0, 0, [0, EVENT_DEADLINE, 0, 0]);
+        } else if realtime_due || deadline_due {
+            let event = if realtime_due { dcpu32_os_abi::EVENT_REALTIME_DEADLINE } else { EVENT_DEADLINE };
+            self.tasks[server].frame.complete(0, 0, [0, event, 0, 0]);
             self.tasks[server].state = State::Ready;
         } else if self.clients_alive(server) {
             self.tasks[server].state = State::Receiving(mode);
@@ -1268,8 +1274,9 @@ impl Kernel {
             }
             (2, receiver) if self.is_service(receiver) => self.receive(receiver, Receive::Plain),
             (RECEIVE_EVENT, SERVER) => {
+                use dcpu32_os_abi::RECEIVE_REALTIME_DEADLINE;
                 let interest = frame.regs[B];
-                if interest & !(RECEIVE_UART | RECEIVE_DEADLINE | RECEIVE_DEADLINE_FIRST) != 0
+                if interest & !(RECEIVE_UART | RECEIVE_DEADLINE | RECEIVE_DEADLINE_FIRST | RECEIVE_REALTIME_DEADLINE) != 0
                     || interest & RECEIVE_DEADLINE_FIRST != 0 && interest & RECEIVE_DEADLINE == 0
                 {
                     return self.tasks[SERVER].error(EINVAL);
@@ -1280,6 +1287,8 @@ impl Kernel {
                     0
                 };
                 self.event_deadline_first = interest & RECEIVE_DEADLINE_FIRST != 0;
+                self.event_realtime_deadline = (interest & RECEIVE_REALTIME_DEADLINE != 0)
+                    .then(|| u64::from(frame.regs[Y]) | (u64::from(frame.regs[A]) << 32));
                 let mode = if interest & RECEIVE_UART != 0 { Receive::EventsAndUart } else { Receive::Events };
                 self.receive(SERVER, mode);
             }
@@ -1907,6 +1916,30 @@ mod tests {
         assert!(k.tasks[SERVER].runnable());
         assert!(!k.has_deadlines());
         assert_eq!(k.tasks[SERVER].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
+    }
+
+    #[test]
+    fn realtime_receive_tracks_clock_changes_without_changing_monotonic_deadlines() {
+        use dcpu32_os_abi::{CLOCK_SET_REALTIME_US, EVENT_REALTIME_DEADLINE, RECEIVE_REALTIME_DEADLINE};
+
+        let mut kernel = boot();
+        let target = (2u64 << 32) + 60;
+        kernel.init_realtime(target - 30);
+        let interest = RECEIVE_DEADLINE | RECEIVE_REALTIME_DEADLINE;
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 2, [interest, 80, 0, 60]);
+        assert_eq!(kernel.timer_delay(), 30);
+        kernel.sample_clock(10);
+        run(&mut kernel, CLIENT, CLOCK_SET_REALTIME_US, 0, [0, 2, 0, 0]);
+        assert_eq!(kernel.timer_delay(), 60);
+        kernel.sample_clock(30);
+        assert!(!kernel.tasks[SERVER].runnable());
+        run(&mut kernel, CLIENT, CLOCK_SET_REALTIME_US, 0, [60, 2, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, EVENT_REALTIME_DEADLINE, 0, 0]);
+
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 80, 0, 0]);
+        assert_eq!(kernel.timer_delay(), 50);
+        kernel.sample_clock(80);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
     }
 
     #[test]

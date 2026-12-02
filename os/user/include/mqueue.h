@@ -3,6 +3,7 @@
 
 #include <fcntl.h>
 #include <sys/types.h>
+#include <time.h>
 
 typedef int mqd_t;
 
@@ -23,6 +24,8 @@ int mq_getattr(mqd_t mqdes, struct mq_attr *mqstat);
 int mq_setattr(mqd_t mqdes, const struct mq_attr *mqstat, struct mq_attr *omqstat);
 int mq_send(mqd_t mqdes, const char *msg_ptr, size_t msg_len, unsigned msg_prio);
 ssize_t mq_receive(mqd_t mqdes, char *msg_ptr, size_t msg_len, unsigned *msg_prio);
+int mq_timedsend(mqd_t mqdes, const char *msg_ptr, size_t msg_len, unsigned msg_prio, const struct timespec *abstime);
+ssize_t mq_timedreceive(mqd_t mqdes, char *msg_ptr, size_t msg_len, unsigned *msg_prio, const struct timespec *abstime);
 #ifdef __cplusplus
 }
 #endif

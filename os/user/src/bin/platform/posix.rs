@@ -11,8 +11,8 @@ use dcpu32_user::{
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
     exchange_graphics_for_process, ninep::{ArchiveMount, Session, StandardDevices, TerminalConnection},
     notify_graphics_reset,
-    receive_event_with_deadline, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
-    time::{clock_gettime, monotonic_micros, CLOCK_REALTIME},
+    receive_event_with_deadlines, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
+    time::{clock_gettime, monotonic_micros, realtime_micros, CLOCK_REALTIME},
     terminal_access, terminal_foreground, terminal_readiness, terminal_session, terminal_signal,
     Message, ServerEvent, EINVAL, ENODEV,
 };
@@ -23,7 +23,7 @@ static mut DEVICE_SESSION: Session<StandardDevices> =
 static mut TERMINAL_CONNECTION: TerminalConnection = TerminalConnection::new();
 static mut MESSAGE_QUEUES: MessageQueueService = MessageQueueService::new(|| clock_gettime(CLOCK_REALTIME));
 static mut SEMAPHORE_SETS: SemaphoreSetService = SemaphoreSetService::new(|| clock_gettime(CLOCK_REALTIME));
-static mut NAMED_QUEUES: NamedQueueService = NamedQueueService::new();
+static mut NAMED_QUEUES: NamedQueueService = NamedQueueService::new(realtime_micros);
 static mut SHARED_MEMORY: SharedMemoryService = SharedMemoryService::new(
     || clock_gettime(CLOCK_REALTIME),
     |length| unsafe {
@@ -143,7 +143,9 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
         let deadline = server.io_deadline();
         let wait_for_mapping_batch = server.is_mapping_write_deadline(deadline);
         let priority_deadline = wait_for_mapping_batch || server.is_socket_io_deadline(deadline);
-        let Some(event) = receive_event_with_deadline(watch_uart, deadline, priority_deadline) else { break; };
+        let Some(event) = receive_event_with_deadlines(
+            watch_uart, deadline, priority_deadline, server.realtime_io_deadline(),
+        ) else { break; };
         let deadline_event = matches!(event, ServerEvent::Deadline);
         if watch_uart {
             if server.poll_terminal(get).is_err() {
@@ -188,7 +190,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
             }
             ServerEvent::Uart => unsafe { UART_ACK.write_volatile(1) },
             ServerEvent::Deadline if wait_for_mapping_batch => server.flush_active_mapping_writes(),
-            ServerEvent::TerminalRecheck | ServerEvent::Deadline => (),
+            ServerEvent::TerminalRecheck | ServerEvent::Deadline | ServerEvent::RealtimeDeadline => (),
         }
         if !server.take_terminal_signal().is_none_or(terminal_signal) {
             return 1;
