@@ -32,6 +32,7 @@ pub use regex::*;
 mod semaphore;
 mod pthread_mutex;
 mod pthread_condition;
+pub(crate) mod pthread_cleanup;
 mod socket_message;
 mod sysv_semaphore;
 mod sysv_shared_memory;
@@ -104,7 +105,7 @@ const EFAULT: c_int = 14;
 
 // Guest launchers outside the OS ABI may enter with TP unset.
 #[no_mangle]
-static mut __dcpu_errno_legacy: c_int = 0;
+static mut __dcpu_errno_legacy: [u32; 4] = [0; 4];
 
 unsafe extern "C" {
     pub safe fn __dcpu_errno_location() -> *mut c_int;

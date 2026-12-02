@@ -59,7 +59,7 @@ struct StartRoutine {
 extern "C" fn run_start_routine(address: u32) -> ! {
     let routine = unsafe { (address as *const StartRoutine).read() };
     let result = unsafe { (routine.function)(routine.argument) };
-    crate::ffi::pthread_exit(result)
+    match finish_exit(result as u32).expect("POSIX service rejected thread exit") {}
 }
 
 /// Run a pthread-style start routine and publish its return value for join.
@@ -119,6 +119,11 @@ pub unsafe fn create(
 
 /// Exit the calling thread. The final thread runs normal process termination.
 pub fn exit_worker(value: u32) -> Result<core::convert::Infallible, u32> {
+    crate::ffi::pthread_cleanup::run();
+    finish_exit(value)
+}
+
+fn finish_exit(value: u32) -> Result<core::convert::Infallible, u32> {
     match crate::transport::call_words([crate::protocol::THREAD_EXIT, value, 0, 0]) {
         Err(errno) => Err(errno),
         Ok([0, dcpu32_os_abi::process::EXIT_LAST_THREAD, 0, 0]) => crate::ffi::exit(0),

@@ -30,6 +30,18 @@ int pthread_attr_setdetachstate(pthread_attr_t *attr, int state);
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg);
 pthread_t pthread_self(void);
 int pthread_equal(pthread_t left, pthread_t right);
+struct __dcpu_cleanup {
+    struct __dcpu_cleanup *__previous;
+    void (*__routine)(void *);
+    void *__argument;
+};
+void __dcpu_cleanup_push(struct __dcpu_cleanup *, void (*)(void *), void *);
+void __dcpu_cleanup_pop(int);
+#define pthread_cleanup_push(routine, argument) do { \
+    struct __dcpu_cleanup __dcpu_record; \
+    __dcpu_cleanup_push(&__dcpu_record, (routine), (argument));
+#define pthread_cleanup_pop(execute) __dcpu_cleanup_pop((execute)); } while (0)
+
 void pthread_exit(void *value) __attribute__((__noreturn__));
 int pthread_join(pthread_t thread, void **result);
 int pthread_detach(pthread_t thread);
