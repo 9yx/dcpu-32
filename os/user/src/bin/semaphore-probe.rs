@@ -205,6 +205,28 @@ fn check_worker_names(dir: i32) {
     assert_eq!(fstatvfs(dir), Ok(initial));
 }
 
+fn check_worker_advice(dir: i32, file: i32) {
+    use dcpu32_user::{mkfifoat, openat, read, unlinkat, O_NONBLOCK, O_RDONLY, O_WRONLY, POSIX_FADV_NORMAL};
+
+    mkfifoat(dir, b"worker-fifo", 0o666).unwrap();
+    let reader = openat(dir, b"worker-fifo", O_RDONLY | O_NONBLOCK, 0).unwrap();
+    let writer = openat(dir, b"worker-fifo", O_WRONLY | O_NONBLOCK, 0).unwrap();
+    unlinkat(dir, b"worker-fifo", 0).unwrap();
+    let errno = ffi::__dcpu_errno_location();
+    let saved = unsafe { errno.replace(dcpu32_user::ENOENT as i32) };
+    assert_eq!(ffi::posix_fadvise(file, 1 << 32, 1 << 33, POSIX_FADV_NORMAL), 0);
+    assert_eq!(ffi::posix_fadvise(file, 0, -(1i64 << 32), POSIX_FADV_NORMAL), EINVAL as i32);
+    assert_eq!(ffi::posix_fadvise(reader, 0, 0, POSIX_FADV_NORMAL), dcpu32_user::ESPIPE as i32);
+    assert_eq!(write(writer, b"F"), Ok(1));
+    let mut byte = [0];
+    assert_eq!(read(reader, &mut byte), Ok(1));
+    assert_eq!(byte, *b"F");
+    close(reader).unwrap();
+    assert_eq!(ffi::posix_fadvise(reader, 0, 0, POSIX_FADV_NORMAL), dcpu32_user::EBADF as i32);
+    assert_eq!(unsafe { errno.replace(saved) }, dcpu32_user::ENOENT as i32);
+    close(writer).unwrap();
+}
+
 unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     use dcpu32_user::{lseek, pread, pwrite, read, SEEK_SET};
     assert_eq!((ffi::getuid(), ffi::geteuid()), (11, 0));
@@ -223,6 +245,7 @@ unsafe extern "C" fn file_worker(argument: *mut core::ffi::c_void) -> *mut core:
     assert_eq!(dcpu32_user::fstat(original).unwrap().st_mode & 0o777, 0o640);
     let dir = dcpu32_user::open(b"/tmp", dcpu32_user::O_SEARCH | dcpu32_user::O_DIRECTORY).unwrap();
     check_worker_names(dir);
+    check_worker_advice(dir, original);
     dcpu32_user::mkdir(b"/tmp/worker-protected", 0o700).unwrap();
     use dcpu32_user::{access, faccessat, fchown, fchownat, AT_EACCESS, EACCES, R_OK, W_OK};
     assert_eq!(access(b"/tmp/worker-io", R_OK), Err(EACCES));
