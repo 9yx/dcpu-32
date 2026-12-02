@@ -56,14 +56,17 @@ def check_link(shell_images, volume, events, bins):
 pwd >saved
 link saved alias || exit 3
 link saved alias && exit 4
+cat missing /tail >>saved && exit 6
+cat alias /tail >>saved && exit 7
 unlink saved || exit 5
 cat alias
 """
-    disk(volume, programs, {"checks": script})
+    disk(volume, programs, {"checks": script, "tail": b"tail\n"})
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
     for image in shell_images:
         expect(run(image, volume, 45_000_000, "--events", events),
-               b"$ . /checks\nlink: alias: file exists\n/tmp\n$ exit 0\n")
+               b"$ . /checks\nlink: alias: file exists\ncat: missing: cannot read input\n"
+               b"cat: alias: input is output file\n/tmp\ntail\ntail\n$ exit 0\n")
 
 
 def check_tty(shell_images, volume, events):
