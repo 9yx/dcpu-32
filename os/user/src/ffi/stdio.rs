@@ -79,6 +79,7 @@ pub struct File {
     mode: Buffering,
     orientation: Orientation,
     used: bool,
+    lock_depth: usize,
     supplied: *mut u8,
     capacity: usize,
     storage: [u8; BUFSIZ],
@@ -93,7 +94,7 @@ impl File {
     const fn with_backing(backing: Backing, access: u8, mode: Buffering) -> Self {
         Self {
             backing, child: 0, access, mode, orientation: Orientation::Unoriented,
-            used: false, supplied: ptr::null_mut(), capacity: BUFSIZ,
+            used: false, lock_depth: 0, supplied: ptr::null_mut(), capacity: BUFSIZ,
             storage: [0; BUFSIZ], state: Stream::new(),
         }
     }
@@ -405,6 +406,34 @@ pub unsafe extern "C" fn fclose(stream: *mut File) -> c_int {
     report(with_file(stream, finish).map(|_| 0), EOF)
 }
 
+/// # Safety
+/// The stream must be open.
+#[no_mangle]
+pub unsafe extern "C" fn flockfile(stream: *mut File) {
+    // The guest has one thread in each address space, so there is no waiter.
+    let _ = unsafe { ftrylockfile(stream) };
+}
+
+/// # Safety
+/// The stream must be open.
+#[no_mangle]
+pub unsafe extern "C" fn ftrylockfile(stream: *mut File) -> c_int {
+    c_int::from(with_file(stream, |file, _| {
+        file.lock_depth = file.lock_depth.saturating_add(1);
+        Ok(())
+    }).is_err())
+}
+
+/// # Safety
+/// The stream must be open and owned by the caller.
+#[no_mangle]
+pub unsafe extern "C" fn funlockfile(stream: *mut File) {
+    let _ = with_file(stream, |file, _| {
+        file.lock_depth = file.lock_depth.saturating_sub(1);
+        Ok(())
+    });
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fflush(stream: *mut File) -> c_int {
     let result = if stream.is_null() {
@@ -545,6 +574,16 @@ pub unsafe extern "C" fn getchar() -> c_int {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn getc_unlocked(stream: *mut File) -> c_int {
+    unsafe { fgetc(stream) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getchar_unlocked() -> c_int {
+    unsafe { getc_unlocked(stdin) }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut File) -> c_int {
     if c == EOF {
         return EOF;
@@ -600,6 +639,16 @@ pub unsafe extern "C" fn putc(c: c_int, stream: *mut File) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
     unsafe { fputc(c, stdout) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putc_unlocked(c: c_int, stream: *mut File) -> c_int {
+    unsafe { fputc(c, stream) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putchar_unlocked(c: c_int) -> c_int {
+    unsafe { putc_unlocked(c, stdout) }
 }
 
 #[no_mangle]

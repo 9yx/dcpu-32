@@ -41,6 +41,7 @@ const NONE: i32 = 2;
 fn run() -> i32 {
     unsafe {
         buffered_file();
+        unlocked_stream();
         memory_streams();
         wide_streams();
         growing_memory_stream();
@@ -61,6 +62,42 @@ fn run() -> i32 {
     }
     let message = b"stdio ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+unsafe fn unlocked_stream() {
+    use dcpu32_user::ffi::{
+        flockfile, ftrylockfile, funlockfile, getc_unlocked, getchar_unlocked, putc_unlocked,
+        putchar_unlocked, stdin, stdout,
+    };
+
+    let stream = tmpfile();
+    assert!(!stream.is_null());
+    __dcpu_errno_location().write(EBADF as i32);
+    flockfile(stream);
+    assert_eq!(ftrylockfile(stream), 0);
+    let saved_stdout = stdout;
+    stdout = stream;
+    let wrote = putchar_unlocked(0x141);
+    stdout = saved_stdout;
+    assert_eq!(wrote, i32::from(b'A'));
+    funlockfile(stream);
+    assert_eq!(putc_unlocked(0xff, stream), 0xff);
+    funlockfile(stream);
+    assert_eq!(__dcpu_errno_location().read(), EBADF as i32);
+
+    assert_eq!(fseek(stream, 0, SEEK_SET as i32), 0);
+    flockfile(stream);
+    let saved_stdin = stdin;
+    stdin = stream;
+    let read = getchar_unlocked();
+    stdin = saved_stdin;
+    assert_eq!(read, i32::from(b'A'));
+    assert_eq!(getc_unlocked(stream), 0xff);
+    assert_eq!(getc_unlocked(stream), -1);
+    assert_ne!(feof(stream), 0);
+    assert_eq!(ferror(stream), 0);
+    funlockfile(stream);
+    assert_eq!(fclose(stream), 0);
 }
 
 unsafe fn wide_streams() {
