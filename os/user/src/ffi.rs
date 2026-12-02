@@ -391,15 +391,39 @@ pub unsafe extern "C" fn pthread_attr_destroy(attr: *mut u32) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setdetachstate(attr: *mut u32, state: c_int) -> c_int {
     if !(0..=1).contains(&state) { return EINVAL as c_int; }
-    unsafe { attr.write(state as u32) };
+    let value = unsafe { attr.read() };
+    if value == u32::MAX { return EINVAL as c_int; }
+    unsafe { attr.write((value & !1) | state as u32) };
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_getdetachstate(attr: *const u32, state: *mut c_int) -> c_int {
     let value = unsafe { attr.read() };
-    if value > 1 { return EINVAL as c_int; }
-    unsafe { state.write(value as c_int) };
+    if value == u32::MAX { return EINVAL as c_int; }
+    unsafe { state.write((value & 1) as c_int) };
+    0
+}
+
+fn attr_stack_size(value: u32) -> usize {
+    if value <= 1 { crate::pthread::DEFAULT_STACK_SIZE } else { (value >> 1) as usize }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getstacksize(attr: *const u32, size: *mut usize) -> c_int {
+    let value = unsafe { attr.read() };
+    if value == u32::MAX { return EINVAL as c_int; }
+    unsafe { size.write(attr_stack_size(value)) };
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setstacksize(attr: *mut u32, size: usize) -> c_int {
+    let value = unsafe { attr.read() };
+    if value == u32::MAX || !(crate::pthread::MIN_STACK_SIZE..=crate::pthread::MAX_STACK_SIZE).contains(&size) {
+        return EINVAL as c_int;
+    }
+    unsafe { attr.write(((size as u32) << 1) | (value & 1)) };
     0
 }
 
@@ -412,8 +436,8 @@ pub unsafe extern "C" fn pthread_create(
     argument: *mut c_void,
 ) -> c_int {
     let state = if attr.is_null() { 0 } else { unsafe { attr.read() } };
-    if state > 1 { return EINVAL as c_int; }
-    match unsafe { crate::pthread::create(start, argument, state == 1) } {
+    if state == u32::MAX { return EINVAL as c_int; }
+    match unsafe { crate::pthread::create_with_size(start, argument, state & 1 != 0, attr_stack_size(state)) } {
         Ok(id) => { unsafe { thread.write(id) }; 0 }
         Err(errno) => errno as c_int,
     }

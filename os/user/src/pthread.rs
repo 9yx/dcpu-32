@@ -102,6 +102,15 @@ unsafe fn launch_routine(stack: *mut u8, length: usize, routine: StartRoutine, f
     }
 }
 
+pub(crate) const DEFAULT_STACK_SIZE: usize = 64 * 1024;
+pub(crate) const MIN_STACK_SIZE: usize = 16 * 1024;
+const PAGE: usize = crate::vm::PAGE_SIZE as usize;
+const START_OVERHEAD: usize = core::mem::size_of::<StartRoutine>().next_multiple_of(16)
+    + (dcpu32_os_abi::ENTRY_ARGUMENT_HOME_BYTES + dcpu32_os_abi::THREAD_CONTROL_BYTES) as usize;
+const MAX_MAPPING_PAGES: usize = (dcpu32_os_abi::process::START_STACK_PAGES_MASK
+    >> dcpu32_os_abi::process::START_STACK_PAGES_SHIFT) as usize;
+pub(crate) const MAX_STACK_SIZE: usize = (MAX_MAPPING_PAGES - 1) * PAGE - START_OVERHEAD;
+
 /// Create a worker on a private 64 KiB stack with an inaccessible guard page.
 ///
 /// # Safety
@@ -110,14 +119,22 @@ pub unsafe fn create(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
     argument: *mut core::ffi::c_void, detached: bool,
 ) -> Result<u32, u32> {
+    unsafe { create_with_size(function, argument, detached, DEFAULT_STACK_SIZE) }
+}
+
+pub(crate) unsafe fn create_with_size(
+    function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
+    argument: *mut core::ffi::c_void, detached: bool, stack_size: usize,
+) -> Result<u32, u32> {
     use crate::vm::{self, MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE, PROT_NONE, PROT_READ, PROT_WRITE};
-    const PAGES: u32 = 17;
-    let length = (PAGES * PAGE_SIZE) as usize;
+    if !(MIN_STACK_SIZE..=MAX_STACK_SIZE).contains(&stack_size) { return Err(EINVAL); }
+    let pages = 1 + (stack_size + START_OVERHEAD).div_ceil(PAGE);
+    let length = pages * PAGE;
     let mapping = unsafe {
         vm::mmap(core::ptr::null_mut(), length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     }.map_err(|_| EAGAIN)?;
     let result = unsafe { vm::mprotect(mapping, PAGE_SIZE as usize, PROT_NONE) }.and_then(|()| {
-        let flags = (PAGES << dcpu32_os_abi::process::START_STACK_PAGES_SHIFT) | u32::from(detached);
+        let flags = ((pages as u32) << dcpu32_os_abi::process::START_STACK_PAGES_SHIFT) | u32::from(detached);
         unsafe { launch_routine(mapping.add(PAGE_SIZE as usize), length - PAGE_SIZE as usize, StartRoutine { function, argument }, flags) }
     });
     if result.is_err() { unsafe { vm::munmap(mapping, length) }?; }
