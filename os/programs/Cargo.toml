@@ -276,6 +276,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "pathchk"
+test = false
+bench = false
+
+[[bin]]
 name = "uname"
 test = false
 bench = false

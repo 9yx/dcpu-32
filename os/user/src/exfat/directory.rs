@@ -453,6 +453,9 @@ impl<'a, D: BlockDevice> Filesystem<'a, D> {
         let mut wanted = [0; MAX_NAME];
         let mut length = 0;
         for unit in name.encode_utf16() {
+            if !valid_name_unit(unit) {
+                return Err(EINVAL);
+            }
             *wanted.get_mut(length).ok_or(ENAMETOOLONG)? = self.upcase[unit as usize];
             length += 1;
         }

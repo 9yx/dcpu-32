@@ -10,7 +10,7 @@ FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
-SHELL_TOOLS := sh cat expr grep paste comm join tr od nl split fold expand unexpand iconv echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time sleep kill env xargs nice renice id logname ps getconf uname tty stty chmod \
+SHELL_TOOLS := sh cat expr grep paste comm join tr od nl split fold expand unexpand iconv echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time sleep kill env xargs nice renice id logname ps getconf pathchk uname tty stty chmod \
 	test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp
 
 .PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
@@ -55,7 +55,7 @@ shell-direct: $(OUT)/shell.bin $(OUT)/shell.ustar
 
 exfat-image:
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user -p dcpu32-programs \
-		--bin microkernel --bin posix-server-9p --bin exfat-server --bin exfat-probe --bin sh --bin cat --bin cp --bin sync
+		--bin microkernel --bin posix-server-9p --bin exfat-server --bin exfat-probe --bin sh --bin cat --bin cp --bin sync --bin pathchk
 	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$(OUT)/shell-exfat.bin" --archive "$(BINS)/exfat-server"
 
@@ -64,6 +64,7 @@ exfat-check: exfat-image
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
 	cargo build --locked --target-dir "$(OUT)" --release -p dcpu32-user --example exfat-image
 	python3 tests/exfat.py "$(EMU)" "$(OUT)/shell-exfat.bin" "$(BINS)/cat" "$(BINS)/exfat-probe" "$(OUT)/shell-exfat-mount.bin" "$(OUT)/release/examples/exfat-image" --sync "$(BINS)/sync" --cp "$(BINS)/cp"
+	python3 tests/pathchk.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)" "$(OUT)/release/examples/exfat-image"
 
 $(OUT)/graphics.bin: image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/gdi-demo" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
@@ -98,6 +99,7 @@ bench-wc: $(OUT)/programs.bin $(OUT)/programs-9p.bin
 shell-check: shell-image emulator
 	python3 tests/shell-root.py "$(EMU)" "$(OUT)/shell.ustar" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/iconv.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
+	python3 tests/pathchk.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)"
 
 check: run $(OUT)/programs.bin shell-check
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace
