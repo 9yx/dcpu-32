@@ -45,6 +45,9 @@ pub struct NamedQueueService {
     names: [Option<QueueId>; FILES],
     descriptors: [[Option<DescriptionId>; DESCRIPTORS]; MAX_TASKS],
     pending: [Option<Wait>; MAX_TASKS],
+    arrived: [u64; MAX_TASKS],
+    sequence: u64,
+    priority: fn(u32) -> u32,
     bytes: [[u8; IO_BUFFER_MAX]; MAX_TASKS],
     realtime: fn() -> Result<u64, u32>,
     signal: fn(u32, QueueSignal) -> Result<(), u32>,
@@ -55,6 +58,7 @@ impl NamedQueueService {
         Self {
             queues: NamedMessageQueues::new(), names: [None; FILES],
             descriptors: [[None; DESCRIPTORS]; MAX_TASKS], pending: [None; MAX_TASKS],
+            arrived: [0; MAX_TASKS], sequence: 0, priority: |mask| mask,
             bytes: [[0; IO_BUFFER_MAX]; MAX_TASKS],
             realtime, signal: |_, _| Err(crate::ENOSYS),
         }
@@ -62,6 +66,11 @@ impl NamedQueueService {
 
     pub const fn with_signal(mut self, signal: fn(u32, QueueSignal) -> Result<(), u32>) -> Self {
         self.signal = signal;
+        self
+    }
+
+    pub const fn with_priority(mut self, priority: fn(u32) -> u32) -> Self {
+        self.priority = priority;
         self
     }
 
@@ -126,7 +135,7 @@ impl NamedQueueService {
             let sender = Sender { pid, uid: credentials.user.real };
             let endpoint = task_slot(caller).expect("authenticated caller");
             return match self.read_transfer(slot, endpoint, caller, sender, header, argument as usize, capacity as usize, read) {
-                Ok(wait) => self.transfer(endpoint, wait, false, write),
+                Ok(wait) => self.transfer(endpoint, wait, false, write, &mut None),
                 Err(error) => Some(reply(Err(error))),
             };
         }
@@ -300,15 +309,44 @@ impl NamedQueueService {
         Ok(Wait { caller, sender, operation, deadline })
     }
 
-    pub(super) fn resume(&mut self, slot: usize, write: Write) -> Option<(u32, Message)> {
-        let wait = self.pending[slot]?;
-        self.transfer(slot, wait, true, write).map(|reply| (wait.caller, reply))
+    pub(super) fn resume_next(&mut self, candidates: u32, write: Write) -> Option<(usize, u32, Message)> {
+        let mut candidates = candidates;
+        let mut ready = 0;
+        let mut now = None;
+        while candidates != 0 {
+            let slot = candidates.trailing_zeros() as usize;
+            let bit = 1 << slot;
+            candidates &= !bit;
+            if let Some(wait) = self.pending[slot] {
+                let can_transfer = self.queues.attributes(wait.description()).map_or(true, |attr| match wait.operation {
+                    Pending::Send(..) => attr.queued < attr.limits.messages,
+                    Pending::Receive(..) => attr.queued != 0,
+                });
+                if can_transfer || self.check_deadline(wait.deadline, &mut now).is_err() {
+                    ready |= bit;
+                }
+            }
+        }
+
+        while ready != 0 {
+            let highest = if ready.is_power_of_two() { ready } else { (self.priority)(ready) & ready };
+            let slot = (0..MAX_TASKS).filter(|&slot| highest & (1 << slot) != 0)
+                .max_by_key(|&slot| self.sequence.wrapping_sub(self.arrived[slot]))?;
+            ready &= !(1 << slot);
+            let wait = self.pending[slot].expect("ready queue waiter");
+            if let Some(reply) = self.transfer(slot, wait, true, write, &mut now) {
+                return Some((slot, wait.caller, reply));
+            }
+        }
+        None
     }
 
-    fn transfer(&mut self, slot: usize, wait: Wait, waiting: bool, write: Write) -> Option<Message> {
+    fn transfer(
+        &mut self, slot: usize, wait: Wait, waiting: bool, write: Write, now: &mut Option<Result<u64, u32>>,
+    ) -> Option<Message> {
         let deliver = |bytes: &[u8]| write(wait.caller, bytes);
         if waiting {
-            if let Err(errno) = self.check_deadline(wait.deadline) {
+            if let Err(errno) = self.check_deadline(wait.deadline, now) {
                 // Cancellation owns the reply if the kernel revoked this grant.
                 return match deliver(&[0]) {
                     Err(EAGAIN) => None,
@@ -334,11 +372,13 @@ impl NamedQueueService {
         // call also stays pending if the kernel owns its cancellation reply.
         let result = match result {
             Ok(Transfer::Blocked) if waiting => return None,
-            Ok(Transfer::Blocked) => match self.check_deadline(wait.deadline)
+            Ok(Transfer::Blocked) => match self.check_deadline(wait.deadline, now)
                 .and_then(|()| self.queues.inherit(wait.description()))
             {
                 Ok(()) => {
                     self.pending[slot] = Some(wait);
+                    self.arrived[slot] = self.sequence;
+                    self.sequence = self.sequence.wrapping_add(1);
                     return None;
                 }
                 Err(errno) => Err(errno),
@@ -351,10 +391,10 @@ impl NamedQueueService {
         Some(reply(result))
     }
 
-    fn check_deadline(&self, deadline: Option<u64>) -> Result<(), u32> {
+    fn check_deadline(&self, deadline: Option<u64>, now: &mut Option<Result<u64, u32>>) -> Result<(), u32> {
         match deadline {
             Some(MQ_INVALID_DEADLINE) => Err(EINVAL),
-            Some(deadline) if (self.realtime)()? >= deadline => Err(ETIMEDOUT),
+            Some(deadline) if (*now.get_or_insert_with(self.realtime))? >= deadline => Err(ETIMEDOUT),
             _ => Ok(()),
         }
     }
@@ -387,6 +427,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ready_waiters_use_current_priority_then_arrival_order() {
+        let mut service = NamedQueueService::new(|| Ok(0)).with_priority(|mask| {
+            let higher = mask & (1 << 5);
+            if higher != 0 { higher } else { mask }
+        });
+        let id = service.queues.create(Limits::DEFAULT, Access::ReadWrite, false, |_| Ok(())).unwrap();
+        let sender = Sender { pid: 3, uid: 0 };
+        let mut pending = 0;
+        for slot in [4, 1, 5] {
+            let wait = Wait {
+                caller: slot as u32 + 1, sender, deadline: None,
+                operation: Pending::Receive(id, Limits::DEFAULT.message_bytes),
+            };
+            assert_eq!(service.transfer(slot, wait, false, |_, _| unreachable!(), &mut None), None);
+            pending |= 1 << slot;
+        }
+        assert_eq!(service.resume_next(pending, |_, _| unreachable!()), None);
+        for expected in [5, 4, 1] {
+            service.queues.send_from(id, b"x", 0, sender, || Ok(())).unwrap();
+            let (slot, caller, reply) = service.resume_next(pending, |_, _| Ok(())).unwrap();
+            assert_eq!((slot, caller, reply), (expected, expected as u32 + 1, [0, 1, 0, 0]));
+            pending &= !(1 << slot);
+        }
+    }
+
+    #[test]
     fn cancelled_receive_releases_the_last_reference_to_an_unlinked_queue() {
         let mut service = NamedQueueService::new(|| Ok(0));
         let mut queue = None;
@@ -399,7 +465,7 @@ mod tests {
             operation: Pending::Receive(id, Limits::DEFAULT.message_bytes),
             deadline: None,
         };
-        assert_eq!(service.transfer(0, wait, false, |_, _| unreachable!()), None);
+        assert_eq!(service.transfer(0, wait, false, |_, _| unreachable!(), &mut None), None);
         service.queues.unlink(queue.unwrap()).unwrap();
         service.queues.close(id, 3).unwrap();
         assert!(service.queues.attributes(id).is_ok());
@@ -420,7 +486,7 @@ mod tests {
         });
         service.queues.send_from(id, b"preserve", 0, Sender { pid: 2, uid: 0 }, || Ok(())).unwrap();
 
-        assert_eq!(service.resume(0, |_, _| Err(EAGAIN)), None);
+        assert_eq!(service.resume_next(1, |_, _| Err(EAGAIN)), None);
         assert_eq!(service.deadline(), Some(200));
         assert_eq!(service.queues.attributes(id).unwrap().queued, 1);
         assert!(service.cancel(1));

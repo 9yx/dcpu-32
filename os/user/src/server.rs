@@ -1124,6 +1124,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return None;
         }
         let copy_output = self.copy_caller;
+        if let Some((slot, caller, reply)) = self.named_queues.as_mut()
+            .and_then(|queues| queues.resume_next(self.pending_io, copy_output))
+        {
+            self.pending_io &= !(1 << slot);
+            self.next_pending = (slot + 1) % MAX_TASKS;
+            return Some((caller, reply));
+        }
         let mut now = None;
         for i in 0..MAX_TASKS {
             let slot = (self.next_pending + i) % MAX_TASKS;
@@ -1158,12 +1165,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 }
                 continue;
             }
-            if let Some(queues) = self.named_queues.as_mut().filter(|queues| queues.has_wait(slot)) {
-                if let Some(reply) = queues.resume(slot, copy_output) {
-                    self.pending_io &= !(1 << slot);
-                    self.next_pending = (slot + 1) % MAX_TASKS;
-                    return Some(reply);
-                }
+            if self.named_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) {
                 continue;
             }
             if let Some(queues) = &mut self.message_queues {

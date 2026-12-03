@@ -341,6 +341,13 @@ pub fn terminal_signal(signal: i32) -> bool {
     invoke(TTY_INTERRUPT, 0, [signal as u32, 0, 0, 0]).status == 0
 }
 
+/// Return the highest-priority group among deferred POSIX callers.
+pub fn deferred_priority_mask(candidates: u32) -> u32 {
+    use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_DEFERRED_PRIORITY};
+    let reply = invoke(SCHEDULING_INFO, SCHED_DEFERRED_PRIORITY, [candidates, 0, 0, 0]);
+    if reply.status == 0 { reply.words[0] } else { 0 }
+}
+
 pub fn terminal_readers() -> u32 {
     terminal_readiness(0).0
 }

@@ -55,6 +55,28 @@ impl RealtimeQueue {
 type Rank = (u8, core::cmp::Reverse<i64>);
 
 impl Kernel {
+    pub(super) fn highest_deferred_priority(&self, candidates: u32) -> u32 {
+        let mut candidates = candidates & !self.deferred_interrupts;
+        let mut selected = 0;
+        let mut priority = 0;
+        while candidates != 0 {
+            let slot = candidates.trailing_zeros() as usize;
+            let bit = 1 << slot;
+            candidates &= !bit;
+            let task = &self.tasks[slot];
+            if matches!(task.state, State::DeferredReply { .. }) {
+                if task.scheduling.priority > priority {
+                    priority = task.scheduling.priority;
+                    selected = 0;
+                }
+                if task.scheduling.priority == priority {
+                    selected |= bit;
+                }
+            }
+        }
+        selected
+    }
+
     pub(super) fn set_scheduling(&mut self, slot: usize, scheduling: Scheduling, change_priority_only: bool) {
         let old = self.tasks[slot].scheduling;
         if change_priority_only && old.priority == scheduling.priority {

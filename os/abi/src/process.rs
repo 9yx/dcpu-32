@@ -48,6 +48,8 @@ pub const SCHED_THREAD_GET: u32 = 2;
 pub const SCHED_THREAD_SET: u32 = 3;
 pub const SCHED_PROCESS_PRIORITY: u32 = 4;
 pub const SCHED_THREAD_PRIORITY: u32 = 5;
+/// POSIX service only. B is a candidate task mask. B returns its highest-priority deferred clients.
+pub const SCHED_DEFERRED_PRIORITY: u32 = 6;
 pub const SCHED_YIELD: u32 = 102;
 pub const SCHED_OTHER: i32 = 0;
 pub const SCHED_FIFO: i32 = 1;

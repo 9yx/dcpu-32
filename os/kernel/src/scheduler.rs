@@ -1597,6 +1597,10 @@ impl Kernel {
                 self.realtime_tail(caller);
                 self.tasks[caller].frame.complete(0, 0, [0; 4]);
             }
+            (process_abi::SCHEDULING_INFO, SERVER) if frame.regs[A] == process_abi::SCHED_DEFERRED_PRIORITY => {
+                let ready = self.highest_deferred_priority(frame.regs[B]);
+                self.tasks[SERVER].frame.complete(0, 0, [ready, 0, 0, 0]);
+            }
             (process_abi::SCHEDULING_INFO, caller) if !self.is_service(caller) => {
                 self.scheduling_call(caller, frame.regs[A], frame.payload());
             }
@@ -2854,6 +2858,29 @@ mod tests {
         assert_eq!(k.tasks[CLIENT].frame.payload()[0], bit);
         run(&mut k, CLIENT, SIGMASK, SIG_BLOCK, [0; 4]);
         assert_eq!(k.tasks[CLIENT].frame.payload()[0], bit);
+    }
+
+    #[test]
+    fn posix_service_reads_the_current_top_priority_of_deferred_clients() {
+        use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_DEFERRED_PRIORITY, SCHED_FIFO};
+        let mut k = boot_four();
+        for slot in [CLIENT, 3] {
+            k.tasks[slot].state = State::DeferredReply { restart: true };
+        }
+        let candidates = (1 << CLIENT) | (1 << 3);
+        let request = [candidates | (1 << SERVER), 0, 0, 0];
+        let query = |k: &mut Kernel| {
+            run(k, SERVER, SCHEDULING_INFO, SCHED_DEFERRED_PRIORITY, request);
+            k.tasks[SERVER].frame.payload()[0]
+        };
+        assert_eq!(query(&mut k), candidates);
+        k.set_scheduling(3, Scheduling::new(SCHED_FIFO, 2).unwrap(), false);
+        assert_eq!(query(&mut k), 1 << 3);
+        k.deferred_interrupts = 1 << 3;
+        assert_eq!(query(&mut k), 1 << CLIENT);
+        k.tasks[CLIENT].state = State::Ready;
+        run(&mut k, CLIENT, SCHEDULING_INFO, SCHED_DEFERRED_PRIORITY, request);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], u32::MAX);
     }
 
     #[test]
