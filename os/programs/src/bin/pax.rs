@@ -480,9 +480,6 @@ fn read_archive(
                     reader.extended(b"gname"),
                 );
             }
-            if options.verbose {
-                print_name(2, &member.name)?;
-            }
             let tar_archive = matches!(reader, Reader::Tar(_));
             let original = tar_archive.then(|| tar_link_key(&member.name)).flatten();
             let group = if tar_archive {
@@ -646,6 +643,9 @@ fn write_archive(
             if let Some(header) = global_pending.take() {
                 tar::write_global(&mut writer, header)?;
             }
+            if options.verbose {
+                write_all(2, &member.name)?;
+            }
             let written = if cpio {
                 cpio_encoder.write(
                     &mut writer,
@@ -657,11 +657,14 @@ fn write_archive(
             } else {
                 tar::write(&mut writer, &member, source, pax.as_ref())
             };
+            let progress = if options.verbose {
+                write_all(2, b"\n")
+            } else {
+                Ok(())
+            };
             written
                 .inspect_err(|_| diagnostic(NAME, &member.name, b"cannot write archive member"))?;
-            if options.verbose {
-                print_name(2, &member.name)?;
-            }
+            progress?;
             Ok(true)
         })
     })?;
@@ -736,9 +739,6 @@ fn copy_tree(
                     (_, Some(_)) => Err(EINVAL),
                     (_, None) => Ok(()),
                 })?;
-            if options.verbose {
-                print_name(2, &member.name)?;
-            }
             Ok(installed)
         })
     })?;

@@ -6,7 +6,7 @@ use super::{
     stream::Fd,
 };
 use alloc::{format, vec::Vec};
-use dcpu32_programs::io::diagnostic;
+use dcpu32_programs::io::{diagnostic, write_all};
 use dcpu32_user::{
     AT_FDCWD, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EEXIST, EINVAL, ENOENT, ENOSPC, O_CLOEXEC,
     O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_SEARCH, O_WRONLY, current_umask, fchmodat,
@@ -48,6 +48,7 @@ pub(super) struct Extractor<'a> {
     serial: u32,
     pid: u32,
     mask: u32,
+    progress_pending: bool,
     pub failed: bool,
 }
 
@@ -67,6 +68,7 @@ impl<'a> Extractor<'a> {
             serial: 0,
             pid: getpid()?,
             mask: current_umask()?,
+            progress_pending: false,
             failed: false,
         })
     }
@@ -92,6 +94,19 @@ impl<'a> Extractor<'a> {
     }
 
     pub fn receive(
+        &mut self,
+        member: &Member,
+        source: Option<&Source<'_>>,
+        data: impl FnOnce(Option<i32>) -> Result<(), u32>,
+    ) -> Result<bool, u32> {
+        let received = self.receive_member(member, source, data);
+        let progress = self.finish_progress();
+        let installed = received?;
+        progress?;
+        Ok(installed)
+    }
+
+    fn receive_member(
         &mut self,
         member: &Member,
         source: Option<&Source<'_>>,
@@ -130,6 +145,10 @@ impl<'a> Extractor<'a> {
             if self.options.keep || self.options.update && !newer(member.mtime, info.st_mtim) {
                 return data(None).map(|()| false);
             }
+        }
+        if self.options.verbose {
+            write_all(2, &member.name)?;
+            self.progress_pending = true;
         }
         if member.kind == Kind::Directory {
             data(None)?;
@@ -357,7 +376,15 @@ impl<'a> Extractor<'a> {
         result
     }
 
+    fn finish_progress(&mut self) -> Result<(), u32> {
+        if core::mem::take(&mut self.progress_pending) {
+            write_all(2, b"\n")?;
+        }
+        Ok(())
+    }
+
     fn error(&mut self, name: &[u8], message: &[u8]) {
+        let _ = self.finish_progress();
         diagnostic(NAME, name, message);
         self.failed = true;
     }

@@ -155,6 +155,36 @@ printf 'header names passed\n'
 """.encode().replace(b"BAD_TEMPLATE", b"x" * 101)
 
 
+progress_script = rb"""set -e
+cd /tmp
+mkfifo archive-stream progress-log release-data
+{ cat /progress-header; read ready <release-data; cat /progress-tail; } >archive-stream &
+producer=$!
+pax -rv -f archive-stream 2>progress-log &
+consumer=$!
+exec 3<progress-log
+exec 4>progress-log
+head -c 13 <&3 >progress-name
+cmp progress-name /progress-name-expected
+printf '|' >&4
+printf 'ready\n' >release-data
+exec 4>&-
+cat <&3 >progress-end
+exec 3<&-
+wait "$producer"
+wait "$consumer"
+cmp progress-end /progress-end-expected
+cmp progress-file /local
+pax -wv -s '#^progress-file$#written#' -f produced.tar progress-file 2>write-log
+cmp write-log /progress-write-expected
+mkdir copies
+pax -rwv -s '#^progress-file$#copied#' progress-file copies 2>copy-log
+cmp copy-log /progress-copy-expected
+cmp copies/copied /local
+printf 'archive progress passed\n'
+"""
+
+
 verbose_script = rb"""set -e
 cd /tmp
 TZ=EST5 pax -v -f /verbose.tar >verbose-tar
@@ -178,7 +208,7 @@ pax -wt -x pax -f first.tar source
 pax -wt -x pax -f second.tar source
 pax -f second.tar -o 'listopt=%F %(atime)s %(mtime)s' >time-list
 cmp time-list /atime-expected
-if (ulimit -f 2; trap '' XFSZ; pax -wt -b 512 -f partial.tar source/file); then exit 113; fi
+if (ulimit -f 2; trap '' XFSZ; pax -wtv -b 512 -f partial.tar source/file); then exit 113; fi
 if cat partial.tar; then exit 114; fi
 pax -wt -x pax -f after-failure.tar source
 pax -f after-failure.tar -o 'listopt=%F %(atime)s %(mtime)s' >time-list
@@ -747,6 +777,7 @@ with TemporaryDirectory() as directory:
     cpio = which("cpio")
     cpio_data = input_cpio(work, cpio)
     cpio_inode = odc_members(cpio_data)[b"package/alias"][0][1]
+    progress_tar = fixture(tarfile.USTAR_FORMAT, lambda tar: add(tar, "progress-file", b"local\n"))
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin", mode=0o755, kind=tarfile.DIRTYPE)
         add(archive, "boundary-remote", mode=0o755, kind=tarfile.DIRTYPE)
@@ -754,7 +785,7 @@ with TemporaryDirectory() as directory:
         add(archive, "etc", mode=0o755, kind=tarfile.DIRTYPE)
         add(archive, "etc/passwd", b"paxuser:x:123:456:Archive user:/:/bin/sh\n")
         add(archive, "etc/group", b"paxgroup:x:456:\n")
-        for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf", "rm", "ln"):
+        for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf", "rm", "ln", "head", "mkfifo"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in {
             "checks": script,
@@ -773,6 +804,13 @@ with TemporaryDirectory() as directory:
             "override-defaults": b"old/a:77:cli\nold/b:987:local\n",
             "override-forced": b"old/b:12::forced\n",
             "expected-ownership": b"123:456\n",
+            "progress-checks": progress_script,
+            "progress-header": progress_tar[:512],
+            "progress-tail": progress_tar[512:2048],
+            "progress-name-expected": b"progress-file",
+            "progress-end-expected": b"|\n",
+            "progress-write-expected": b"written\n",
+            "progress-copy-expected": b"copied\n",
             "verbose-checks": verbose_script,
             "verbose.tar": fixture(tarfile.PAX_FORMAT, lambda tar: (
                 add(tar, "report", b"data", mode=0o640,
@@ -992,11 +1030,14 @@ with TemporaryDirectory() as directory:
             result = subprocess.run([host_tar, "-tf", "-"], input=named, capture_output=True, check=True)
             assert result.stdout.splitlines() == [b"renamed/path", b"local", b"another"]
 
+        archive_progress = run(image, "progress-checks")
+        assert archive_progress.endswith(b"archive progress passed\n$ exit\nconsole: stopped\n"), (image, archive_progress[:2000])
+
         archive_verbose = run(image, "verbose-checks")
         assert archive_verbose.endswith(b"archive verbose listing passed\n$ exit\nconsole: stopped\n"), (image, archive_verbose[:2000])
 
         archive_atime = run(image, "atime-checks")
-        assert b"source/file: cannot write archive member" in archive_atime, (image, archive_atime[:2000])
+        assert b"\nsource/file\npax: source/file: cannot write archive member" in archive_atime, (image, archive_atime[:2000])
         assert archive_atime.endswith(b"archive access times passed\n$ exit\nconsole: stopped\n"), (image, archive_atime[:2000])
 
         archive_update = run(image, "update-write-checks")
