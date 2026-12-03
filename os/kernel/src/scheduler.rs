@@ -12,7 +12,7 @@ use dcpu32_os_abi::signal::{
 use dcpu32_os_abi::{
     task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_GRAPHICS,
     CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
-    CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
+    CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_CANCEL_RETURN, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
     GETPGID, GETPPID, GETSID, GRAPHICS_PID, GRAPHICS_SLOT, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER,
     MAX_TASKS, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
@@ -1173,13 +1173,13 @@ impl Kernel {
     }
 
     fn defer_reply(&mut self, flags: u32) {
-        if flags & !(DEFER_INTERRUPTIBLE | DEFER_CANCELLABLE) != 0 {
+        if flags & !(DEFER_INTERRUPTIBLE | DEFER_CANCELLABLE | DEFER_CANCEL_RETURN) != 0 {
             return self.tasks[SERVER].error(EINVAL);
         }
         if let Some(slot) = self.transaction_owner() {
             self.reply_owner[SERVER] = None;
             self.tasks[slot].state = State::DeferredReply { restart: flags & DEFER_INTERRUPTIBLE == 0 };
-            self.tasks[slot].cancellation.deferred_point = flags & DEFER_CANCELLABLE != 0;
+            self.tasks[slot].cancellation.deferred = flags & (DEFER_CANCELLABLE | DEFER_CANCEL_RETURN);
             self.interrupt_for_signal(slot);
             self.notify_deferred_cancellation(slot);
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
@@ -1197,8 +1197,8 @@ impl Kernel {
         // Only the server can acknowledge cancellation. It has already dropped
         // the pending I/O, so the client can run a handler or submit a new call.
         self.deferred_interrupts &= !(1 << slot);
-        if self.tasks[slot].cancellation.deferred_point && self.take_cancellation(slot) {
-            self.tasks[slot].error(process_abi::CANCEL_PENDING);
+        if let Some(error) = self.acknowledge_deferred_cancellation(slot) {
+            self.tasks[slot].error(error);
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
             return;
         }

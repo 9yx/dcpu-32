@@ -9,6 +9,7 @@
 #define check(condition) do { \
     if (!(condition)) { \
         static const char message[] = "cancel read failed at line " LINE_TEXT(__LINE__) "\n"; \
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL); \
         write(1, message, sizeof(message) - 1); \
         _Exit(1); \
     } \
@@ -26,9 +27,9 @@ static void *reader(void *arg) {
     enum operation operation = *(enum operation *)arg;
     char buffer[32];
     pthread_cleanup_push(cleanup, NULL);
+    check(write(entered[1], "x", 1) == 1);
     if (operation == EARLY)
         check(pthread_cancel(pthread_self()) == 0);
-    check(write(entered[1], "x", 1) == 1);
     if (operation == VECTOR_READ) {
         struct iovec vec[] = {{ buffer, 12 }, { buffer + 12, 20 }};
         readv(data[0], vec, 2);

@@ -1,6 +1,7 @@
 //! Deferred thread cancellation owned by the scheduler.
 
-use super::{JoinStatus, Kernel, State, EINVAL};
+use super::{signal::EINTR, JoinStatus, Kernel, State, EINVAL};
+use dcpu32_os_abi::{DEFER_CANCELLABLE, DEFER_CANCEL_RETURN};
 use dcpu32_os_abi::process::{CANCEL_DISABLE, CANCEL_ENABLE, CANCEL_PENDING, CANCEL_REQUEST, CANCEL_SET_STATE, CANCEL_TEST};
 
 #[derive(Clone, Copy)]
@@ -8,11 +9,11 @@ pub(super) struct Cancellation {
     enabled: bool,
     pending: bool,
     delivering: bool,
-    pub(super) deferred_point: bool,
+    pub(super) deferred: u32,
 }
 
 impl Cancellation {
-    pub const DEFAULT: Self = Self { enabled: true, pending: false, delivering: false, deferred_point: false };
+    pub const DEFAULT: Self = Self { enabled: true, pending: false, delivering: false, deferred: 0 };
 
     pub fn forked(self) -> Self {
         Self { enabled: self.enabled, ..Self::DEFAULT }
@@ -85,9 +86,20 @@ impl Kernel {
 
     pub(super) fn notify_deferred_cancellation(&mut self, slot: usize) {
         let state = self.tasks[slot].cancellation;
-        if state.deferred_point && state.requested() {
+        if state.deferred != 0 && state.requested() {
             self.deferred_interrupts |= 1 << slot;
         }
+    }
+
+    pub(super) fn acknowledge_deferred_cancellation(&mut self, slot: usize) -> Option<u32> {
+        let state = self.tasks[slot].cancellation;
+        if state.deferred & DEFER_CANCEL_RETURN != 0 && state.requested() {
+            return Some(EINTR);
+        }
+        if state.deferred & DEFER_CANCELLABLE != 0 && self.take_cancellation(slot) {
+            return Some(CANCEL_PENDING);
+        }
+        None
     }
 
     pub(super) fn take_cancellation(&mut self, slot: usize) -> bool {

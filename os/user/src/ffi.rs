@@ -140,7 +140,7 @@ use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::ptr;
 use core::slice;
 
-use crate::{getpid as client_getpid, write as client_write, EINVAL};
+use crate::{getpid as client_getpid, EINVAL};
 
 const EFAULT: c_int = 14;
 
@@ -283,6 +283,7 @@ pub extern "C" fn fpathconf(fd: c_int, name: c_int) -> c_long {
 /// for length zero. Each request copies its bytes into the IPC registers.
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: usize) -> isize {
+    crate::pthread::cancellation::pthread_testcancel();
     if len > isize::MAX as usize {
         return failure(EINVAL as c_int);
     }
@@ -293,7 +294,7 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: usize) -> isi
     } else {
         unsafe { slice::from_raw_parts(buf.cast(), len) }
     };
-    match client_write(fd, bytes) {
+    match crate::client::write_with_cancellation(fd, bytes, crate::protocol::CANCELLABLE_IO) {
         Ok(done) => done as isize,
         Err(errno) => failure(errno as c_int),
     }
@@ -343,7 +344,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize 
         return failure(EFAULT);
     }
     // C permits an uninitialized destination.
-    let result = unsafe { crate::client::read_into(fd, buf.cast(), len, crate::protocol::CANCELLABLE_READ) };
+    let result = unsafe { crate::client::read_into(fd, buf.cast(), len, crate::protocol::CANCELLABLE_IO) };
     match result {
         Ok(done) => done as isize,
         Err(errno) => failure(errno as c_int),

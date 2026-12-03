@@ -7,8 +7,8 @@ use dcpu32_os_abi::{
 };
 
 use crate::{
-    client::restart_deferred,
-    protocol::{CANCELLABLE_READ, INLINE, PREAD_VECTOR, PWRITE_VECTOR, READ_VECTOR, WRITE_VECTOR, WRITE_VECTOR_MORE},
+    client::{restart_deferred, write_cancel_flag},
+    protocol::{CANCELLABLE_IO, INLINE, PREAD_VECTOR, PWRITE_VECTOR, READ_VECTOR, WRITE_VECTOR, WRITE_VECTOR_MORE},
     transport::{call_vector, invoke},
     Message, EINVAL, EIO, ENOTSUP,
 };
@@ -134,7 +134,7 @@ pub(crate) unsafe fn read_raw(fd: i32, vectors: *const IoVec, count: i32) -> Res
     crate::pthread::cancellation::pthread_testcancel();
     let count = vector_count(count)?;
     let reply = restart_deferred(|| {
-        call_vector(CALL_WRITE_VECTOR, READ_VECTOR | CANCELLABLE_READ, fd, vectors as u32, count)
+        call_vector(CALL_WRITE_VECTOR, READ_VECTOR | CANCELLABLE_IO, fd, vectors as u32, count)
     });
     match reply {
         Ok(words) => Ok(words[1] as usize),
@@ -166,11 +166,13 @@ unsafe fn read_inline(fd: i32, vectors: *const IoVec, count: usize) -> Result<us
 
 /// The vector table and its nonempty sources must be valid for the call.
 pub(crate) unsafe fn write_raw(fd: i32, vectors: *const IoVec, count: i32) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     let count = vector_count(count)?;
-    let submit = |address: *const IoVec, count: u32| {
-        restart_deferred(|| call_vector(CALL_READ_VECTOR, WRITE_VECTOR, fd, address as u32, count))
+    let submit = |address: *const IoVec, count: u32, written: usize| {
+        let operation = WRITE_VECTOR | write_cancel_flag(CANCELLABLE_IO, written);
+        restart_deferred(|| call_vector(CALL_READ_VECTOR, operation, fd, address as u32, count))
     };
-    let [_, first, more, _] = submit(vectors, count)?;
+    let [_, first, more, _] = submit(vectors, count, 0)?;
     if more != WRITE_VECTOR_MORE {
         return Ok(first as usize);
     }
@@ -190,7 +192,7 @@ pub(crate) unsafe fn write_raw(fd: i32, vectors: *const IoVec, count: i32) -> Re
         if remaining.is_empty() {
             return Ok(done);
         }
-        match submit(remaining.as_ptr(), remaining.len() as u32) {
+        match submit(remaining.as_ptr(), remaining.len() as u32, done) {
             Ok([_, count, more, _]) if count != 0 => {
                 sent = count as usize;
                 done += sent;

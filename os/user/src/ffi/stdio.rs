@@ -266,7 +266,7 @@ impl Descriptor for Io<'_> {
 
     fn write(&mut self, bytes: &[u8]) -> Result<usize, u32> {
         match self.backing {
-            Backing::Descriptor(fd) => crate::write(*fd, bytes),
+            Backing::Descriptor(fd) => crate::client::write_with_cancellation(*fd, bytes, 0),
             Backing::Memory(buffer) => buffer.write(bytes),
             Backing::Memstream(buffer) => buffer.write(bytes),
             Backing::WideMemstream(_) | Backing::Closed => Err(EBADF),

@@ -2,7 +2,7 @@ use crate::{Message, EINVAL, EIO};
 use dcpu32_os_abi::signal::{CANCEL_DEFERRED, EVENT_INTERRUPT};
 use dcpu32_os_abi::{
     ARCHIVE_PID, GRAPHICS_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
-    COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_INTERRUPTIBLE, DEFER_REPLY,
+    COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_CANCEL_RETURN, DEFER_INTERRUPTIBLE, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
     IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_UART,
@@ -259,22 +259,26 @@ fn receive_event_identity(
     Some((event, process))
 }
 
-/// Extract the cancellation flag only from requests that support it.
-pub fn decode_cancellable_read(request: &mut Message) -> bool {
-    use crate::protocol::{CANCELLABLE_READ, READ, READ_BUFFER, READ_VECTOR};
-    let operation = request[0] & 0xffff;
-    if operation & CANCELLABLE_READ != 0 &&
-        matches!(operation & !CANCELLABLE_READ, READ | READ_BUFFER | READ_VECTOR)
-    {
-        request[0] &= !CANCELLABLE_READ;
-        true
-    } else {
-        false
-    }
+/// Extract an I/O cancellation mode, preserving the operation and its arguments.
+pub fn decode_io_defer(request: &mut Message) -> u32 {
+    use crate::protocol::{
+        CANCELLABLE_IO, IO_WITH_PROGRESS, PIPE_WRITE_CHUNK, READ, READ_BUFFER, READ_VECTOR,
+        WRITE, WRITE_FILE_BUFFER, WRITE_VECTOR,
+    };
+    let flags = request[0] & (CANCELLABLE_IO | IO_WITH_PROGRESS);
+    let operation = (request[0] & 0xffff) & !flags;
+    let writing = matches!(operation, WRITE | WRITE_FILE_BUFFER | PIPE_WRITE_CHUNK | WRITE_VECTOR);
+    let mode = match flags {
+        CANCELLABLE_IO if writing || matches!(operation, READ | READ_BUFFER | READ_VECTOR) => DEFER_CANCELLABLE,
+        IO_WITH_PROGRESS if writing => DEFER_CANCEL_RETURN,
+        _ => return 0,
+    };
+    request[0] &= !flags;
+    mode
 }
 
-pub fn defer_cancellable_reply(caller: u32) -> bool {
-    invoke(DEFER_REPLY, caller, [DEFER_CANCELLABLE, 0, 0, 0]).status == 0
+pub fn defer_io_reply(caller: u32, mode: u32) -> bool {
+    invoke(DEFER_REPLY, caller, [mode, 0, 0, 0]).status == 0
 }
 
 pub fn defer_reply(caller: u32) -> bool {

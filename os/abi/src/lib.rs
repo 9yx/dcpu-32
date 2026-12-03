@@ -75,6 +75,8 @@ pub const RECEIVE_REALTIME_DEADLINE: u32 = 16;
 pub const DEFER_INTERRUPTIBLE: u32 = 1;
 /// The receiver can discard this pending request to acknowledge thread cancellation.
 pub const DEFER_CANCELLABLE: u32 = 2;
+/// End the deferred call with EINTR, leaving the thread cancellation pending.
+pub const DEFER_CANCEL_RETURN: u32 = 4;
 /// Kernel event at endpoint zero, with this selector in C.
 pub const EVENT_UART: u32 = 2;
 /// A resumed or regrouped process may have a pending console read.

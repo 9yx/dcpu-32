@@ -9,12 +9,14 @@ use dcpu32_os_abi::signal::RESTART_DEFERRED;
 fn write_with(
     fd: i32,
     bytes: &[u8],
+    cancel_flag: u32,
     mut call: impl FnMut(Message) -> Result<u32, u32>,
 ) -> Result<usize, u32> {
     let mut written = 0;
     loop {
         let n = INLINE.min(bytes.len() - written);
-        let mut words = [WRITE | ((n as u32) << 16), fd as u32, 0, 0];
+        let operation = WRITE | write_cancel_flag(cancel_flag, written);
+        let mut words = [operation | ((n as u32) << 16), fd as u32, 0, 0];
         for (i, &byte) in bytes[written..written + n].iter().enumerate() {
             words[2 + i / 4] |= u32::from(byte) << ((i % 4) * 8);
         }
@@ -41,21 +43,31 @@ pub(crate) fn restart_deferred<T>(mut attempt: impl FnMut() -> Result<T, u32>) -
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
-pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
-    // A deferred write can be the final message of a multipart upload.
-    // Retrying the whole attempt is safe only before any bytes were written.
-    restart_deferred(|| write_once(fd, bytes))
+pub(crate) fn write_cancel_flag(initial: u32, written: usize) -> u32 {
+    if initial != 0 && written != 0 { IO_WITH_PROGRESS } else { initial }
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn write_once(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
+pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
+    write_with_cancellation(fd, bytes, CANCELLABLE_IO)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn write_with_cancellation(fd: i32, bytes: &[u8], cancel_flag: u32) -> Result<usize, u32> {
+    // A deferred write can be the final message of a multipart upload.
+    // Retrying the whole attempt is safe only before any bytes were written.
+    restart_deferred(|| write_once(fd, bytes, cancel_flag))
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn write_once(fd: i32, bytes: &[u8], cancel_flag: u32) -> Result<usize, u32> {
     if bytes.len() <= INLINE {
-        return write_with(fd, bytes, call);
+        return write_with(fd, bytes, cancel_flag, call);
     }
     let input = &bytes[..bytes.len().min(dcpu32_os_abi::IO_BUFFER_MAX)];
     let capped = if bytes.len() > input.len() { (SOCKET_SEND_CAPPED as u32) << 16 } else { 0 };
-    match crate::transport::call_read_buffer(WRITE_FILE_BUFFER | capped, fd as u32, input) {
+    match crate::transport::call_read_buffer(WRITE_FILE_BUFFER | capped | cancel_flag, fd as u32, input) {
         Ok(count) if count <= input.len() => return Ok(count),
         Ok(_) => return Err(EIO),
         Err(crate::ENOTSUP) => (),
@@ -65,20 +77,21 @@ fn write_once(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
     let large = u32::from(bytes.len() > block);
     let begin = |n: usize| call([PIPE_WRITE_BEGIN | ((n as u32) << 16), fd as u32, large, 0]);
     match begin(block.min(bytes.len()))? {
-        0 => return write_with(fd, bytes, call),
+        0 => return write_with(fd, bytes, cancel_flag, call),
         1 => (),
         _ => return Err(EIO),
     }
     let mut written = 0;
     for part in bytes.chunks(block) {
+        let operation = PIPE_WRITE_CHUNK | write_cancel_flag(cancel_flag, written);
         let result = if written == 0 {
-            chunks(PIPE_WRITE_CHUNK, part)
+            chunks(operation, part)
         } else {
             begin(part.len()).and_then(|kind| {
                 if kind != 1 {
                     return Err(EIO);
                 }
-                chunks(PIPE_WRITE_CHUNK, part)
+                chunks(operation, part)
             })
         };
         match result {
@@ -99,7 +112,7 @@ fn write_once(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
     crate::pthread::cancellation::pthread_testcancel();
-    unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len(), CANCELLABLE_READ) }
+    unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len(), CANCELLABLE_IO) }
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -1222,16 +1235,16 @@ mod tests {
                 Err(errno)
             }
         };
-        assert_eq!(write_with(2, input, &mut call), Ok(input.len()));
-        assert_eq!(write_with(-1, &[], &mut call), Err(EBADF));
-        assert_eq!(write_with(1, &[], call), Ok(0));
+        assert_eq!(write_with(2, input, 0, &mut call), Ok(input.len()));
+        assert_eq!(write_with(-1, &[], 0, &mut call), Err(EBADF));
+        assert_eq!(write_with(1, &[], 0, call), Ok(0));
         assert_eq!(&output, input);
     }
 
     #[test]
     fn partial_success_survives_peer_failure() {
         let mut calls = 0;
-        let result = write_with(1, &[1; INLINE + 1], |_| {
+        let result = write_with(1, &[1; INLINE + 1], 0, |_| {
             calls += 1;
             if calls == 1 {
                 Ok(INLINE as u32)
@@ -1240,7 +1253,7 @@ mod tests {
             }
         });
         assert_eq!(result, Ok(INLINE));
-        assert_eq!(write_with(1, &[1; 3], |_| Ok(1)), Ok(1));
-        assert_eq!(write_with(1, &[], |_| Ok(1)), Err(EIO));
+        assert_eq!(write_with(1, &[1; 3], 0, |_| Ok(1)), Ok(1));
+        assert_eq!(write_with(1, &[], 0, |_| Ok(1)), Err(EIO));
     }
 }

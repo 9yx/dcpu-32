@@ -9,7 +9,7 @@ use dcpu32_user::vm;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use dcpu32_user::{
     deliver_queue_signal,
-    archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, decode_cancellable_read, defer_cancellable_reply,
+    archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, decode_io_defer, defer_io_reply,
     defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
     exchange_graphics_for_process, ninep::{ArchiveMount, Session, StandardDevices, TerminalConnection},
     notify_graphics_reset,
@@ -182,7 +182,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 }
             }
             ServerEvent::Call(caller, mut request) => {
-                let cancellable = decode_cancellable_read(&mut request);
+                let defer_mode = decode_io_defer(&mut request);
                 GRAPHICS_CALLER.store(caller, Relaxed);
                 let response = server.request_for_process(caller, process, request, put, |_| get());
                 GRAPHICS_CALLER.store(0, Relaxed);
@@ -191,7 +191,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                         Some(ids) => reply_with_credentials(caller, ids),
                         None => reply_to_client(caller, words),
                     },
-                    None if cancellable => defer_cancellable_reply(caller),
+                    None if defer_mode != 0 => defer_io_reply(caller, defer_mode),
                     None if server.has_interruptible_wait(caller) => defer_interruptible_reply(caller),
                     None => defer_reply(caller),
                 };
