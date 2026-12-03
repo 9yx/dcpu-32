@@ -10,6 +10,9 @@ pub(super) trait Io {
     fn load(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>>;
     fn save(&mut self, path: &[u8], bytes: &[u8]) -> Result<()>;
     fn recover_input(&mut self) -> bool;
+    fn hung_up(&self) -> bool;
+    fn save_recovery(&mut self, filename: &[u8], bytes: &[u8]) -> Result<()>;
+    fn recovery_error(&mut self, error: &str);
     fn shell(&mut self, command: &[u8], mode: ShellIo<'_>) -> Result<Vec<u8>>;
 }
 
@@ -79,16 +82,26 @@ impl<'a> Editor<'a> {
         if let Some(file) = file {
             self.filename = file.to_vec();
             if let Err(message) = self.edit(io, file, true) {
+                if io.hung_up() {
+                    return self.finish_hangup(io);
+                }
                 if self.report(io, message).is_err() || !io.recover_input() {
                     return 1;
                 }
             }
         }
         loop {
-            if self.prompting && io.output(self.prompt).is_err() {
-                return 1;
+            if io.hung_up() {
+                return self.finish_hangup(io);
             }
-            let input = match io.line() {
+            if self.prompting && io.output(self.prompt).is_err() {
+                return if io.hung_up() { self.finish_hangup(io) } else { 1 };
+            }
+            let input = io.line();
+            if io.hung_up() {
+                return self.finish_hangup(io);
+            }
+            let input = match input {
                 Ok(input) => input,
                 Err(message) => {
                     let _ = self.report(io, message);
@@ -96,7 +109,11 @@ impl<'a> Editor<'a> {
                 }
             };
             let command = input.as_deref().unwrap_or(b"q");
-            match self.command(io, command, None) {
+            let result = self.command(io, command, None);
+            if io.hung_up() {
+                return self.finish_hangup(io);
+            }
+            match result {
                 Ok(true) => return i32::from(self.error.is_some()),
                 Ok(false) => {}
                 Err(message) => {
@@ -106,6 +123,31 @@ impl<'a> Editor<'a> {
                 }
             }
         }
+    }
+
+    fn finish_hangup(&self, io: &mut impl Io) -> i32 {
+        if !self.buffer.lines.is_empty() && self.buffer.revision != self.saved_revision {
+            let result = self.contents(0..self.buffer.lines.len())
+                .and_then(|bytes| io.save_recovery(&self.filename, &bytes));
+            if let Err(error) = result {
+                io.recovery_error(error);
+            }
+        }
+        1
+    }
+
+    fn contents(&self, range: Range<usize>) -> Result<Vec<u8>> {
+        let lines = &self.buffer.lines[range];
+        let size = lines.iter().try_fold(0usize, |size, line| {
+            size.checked_add(line.bytes.len())?.checked_add(1)
+        }).ok_or("buffer is too large")?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).map_err(|_| "cannot allocate output buffer")?;
+        for line in lines {
+            data.extend_from_slice(&line.bytes);
+            data.push(b'\n');
+        }
+        Ok(data)
     }
 
     fn report(&mut self, io: &mut impl Io, message: &'static str) -> Result<()> {
@@ -123,6 +165,9 @@ impl<'a> Editor<'a> {
         mut input: &[u8],
         mut list: Option<&mut core::slice::Iter<'_, Vec<u8>>>,
     ) -> Result<bool> {
+        if io.hung_up() {
+            return Err("terminal disconnected");
+        }
         let original_current = self.buffer.current;
         let (first, last, count) = self.addresses(&mut input)?;
         let explicit = count > 0;
@@ -346,15 +391,14 @@ impl<'a> Editor<'a> {
                         if !(len == 0 && !explicit) {
                             valid()?;
                         }
-                        let mut data = Vec::new();
-                        for line in &self.buffer.lines[range] {
-                            data.extend_from_slice(&line.bytes);
-                            data.push(b'\n');
-                        }
+                        let data = self.contents(range)?;
                         if let Some(source) = shell {
                             self.run_shell(io, source, ShellIo::Feed(&data))?;
                         } else {
                             io.save(&file, &data)?;
+                            if io.hung_up() {
+                                return Err("terminal disconnected");
+                            }
                             if start == usize::from(len != 0) && end == len {
                                 self.saved_revision = self.buffer.revision;
                                 self.warned = false;
@@ -809,11 +853,17 @@ impl<'a> Editor<'a> {
             self.filename = file.to_vec();
             return Err("file does not exist");
         };
+        if io.hung_up() {
+            return Err("terminal disconnected");
+        }
         self.filename = file.to_vec();
         self.replace_buffer(io, &data)
     }
 
     fn replace_buffer(&mut self, io: &mut impl Io, data: &[u8]) -> Result<()> {
+        if io.hung_up() {
+            return Err("terminal disconnected");
+        }
         let lines = self.file_lines(data);
         self.revision += 1;
         self.buffer = Buffer {

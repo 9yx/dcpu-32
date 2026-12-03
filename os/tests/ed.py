@@ -37,6 +37,7 @@ ed -s /lines < /split-incomplete
 printf 'substitute-incomplete:%s\n' "$?"
 ed -s /lines < /split-in-global
 printf 'substitute-global-split:%s\n' "$?"
+sh /hangup
 ed -s /lines < /edit
 printf 'edit:%s\n' "$?"
 cat /tmp/edited
@@ -73,6 +74,48 @@ f
 !exit 7
 q
 """,
+    "hangup": br"""mkdir /tmp/here /tmp/home
+mkfifo /tmp/hup-commands /tmp/hup-ready
+cp /lines /tmp/hup-original
+ln -s /tmp/hup-original /tmp/here/ed.hup
+hangup() {
+    ( cd "$1" && HOME=/tmp/home exec ed -s "${4:-/tmp/hup-original}" ) </tmp/hup-commands >/tmp/hup-ready &
+    editor=$!
+    exec 3>/tmp/hup-commands 4</tmp/hup-ready
+    printf '%s\n' "$2" >&3
+    read -r ready <&4
+    printf '%s-ready:%s\n' "$3" "$ready"
+    kill -HUP "$editor"
+    wait "$editor"
+    printf '%s-exit:%s\n' "$3" "$?"
+    exec 3>&- 4<&-
+}
+hangup /tmp/here 'a
+recover me
+.
+=' local-hup
+cmp /hup-result /tmp/here/ed.hup; printf 'local-hup-saved:%s\n' "$?"
+test ! -L /tmp/here/ed.hup; printf 'local-hup-replaced-link:%s\n' "$?"
+cmp /lines /tmp/hup-original; printf 'local-hup-original:%s\n' "$?"
+hangup /bin 'a
+recover me
+.
+=' home-hup
+cmp /hup-result /tmp/home/ed.hup; printf 'home-hup-saved:%s\n' "$?"
+mkdir /tmp/same /tmp/clean
+cp /lines /tmp/same/ed.hup
+hangup /tmp/same 'a
+recover again
+.
+=' same-hup ed.hup
+cmp /lines /tmp/same/ed.hup; printf 'same-hup-original:%s\n' "$?"
+cmp /hup-second-result /tmp/home/ed.hup; printf 'same-hup-saved:%s\n' "$?"
+hangup /tmp/clean '=' clean-hup
+test ! -e /tmp/clean/ed.hup; printf 'clean-hup-skipped:%s\n' "$?"
+rm /tmp/hup-commands /tmp/hup-ready /tmp/hup-original /tmp/here/ed.hup /tmp/home/ed.hup /tmp/same/ed.hup
+""",
+    "hup-result": b"alpha\nbeta\ngamma\nbeta\nrecover me\n",
+    "hup-second-result": b"alpha\nbeta\ngamma\nbeta\nrecover again\n",
     "split": br"""2ka
 2,$s/\(beta\)/left \1\
 right &/n
@@ -208,6 +251,21 @@ substitute-saved:0
 substitute-incomplete:1
 ?
 substitute-global-split:1
+local-hup-ready:5
+local-hup-exit:1
+local-hup-saved:0
+local-hup-replaced-link:0
+local-hup-original:0
+home-hup-ready:5
+home-hup-exit:1
+home-hup-saved:0
+same-hup-ready:5
+same-hup-exit:1
+same-hup-original:0
+same-hup-saved:0
+clean-hup-ready:4
+clean-hup-exit:1
+clean-hup-skipped:0
 2\talpha
 gamma
 alpha
@@ -296,17 +354,17 @@ with TemporaryDirectory() as directory:
         entry = tarfile.TarInfo("bin")
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
-        for name in ("sh", "ed", "diff", "cp", "cmp", "cat", "printf", "ln", "echo"):
+        for name in ("sh", "ed", "diff", "cp", "cmp", "cat", "printf", "ln", "echo", "mkfifo", "mkdir", "kill", "rm"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in fixtures.items():
             add(archive, name, data)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "500000000", "--ram-mib", "16",
+            [emulator, "run", image, "650000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
         assert result.stdout == expected, (image, result.stdout, expected)
 
-print("POSIX ed passed diff round-trip, global commands, shell I/O, line splitting, addressed editing and saves in both profiles")
+print("POSIX ed passed diff round-trip, global commands, shell I/O, line splitting, hangup recovery, addressed editing and saves in both profiles")

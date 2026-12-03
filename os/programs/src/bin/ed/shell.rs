@@ -3,12 +3,12 @@ use alloc::vec::Vec;
 use dcpu32_programs::io::{diagnostic, read_byte};
 use dcpu32_user::{
     EINTR, O_CLOEXEC, close, dup2, execve, exit, fork, pipe, pipe2, waitpid, write,
-    signal::{SIGCHLD, SIGPIPE, SigAction, sigaction},
+    signal::{SIGCHLD, SIGHUP, SIGPIPE, SigAction, kill, sigaction},
 };
 
 use super::{
     editor::{Result, ShellIo},
-    read_contents,
+    hung_up, read_contents, write_interruptible,
 };
 
 pub(super) fn run(command: &[u8], mode: ShellIo<'_>, environment: &[&[u8]]) -> Result<Vec<u8>> {
@@ -79,6 +79,9 @@ fn run_child(
     let _ = close(status_write);
     // Successful exec closes the status pipe before the shell starts I/O.
     let started = loop {
+        if hung_up() {
+            break Err("terminal disconnected");
+        }
         match read_byte(status_read) {
             Ok(None) => break Ok(()),
             Ok(Some(_)) => break Err("cannot start shell"),
@@ -101,6 +104,11 @@ fn run_child(
     };
     // A shell's nonzero exit status is not itself an editor error.
     let waited = loop {
+        if hung_up() {
+            // The editor must exit even if the command handles SIGHUP.
+            let _ = kill(child, SIGHUP);
+            break Err("terminal disconnected");
+        }
         match waitpid(child, 0) {
             Ok(_) => break Ok(()),
             Err(EINTR) => continue,
@@ -110,21 +118,11 @@ fn run_child(
     result.and_then(|output| waited.map(|()| output))
 }
 
-fn feed(fd: i32, mut bytes: &[u8]) -> Result<()> {
+fn feed(fd: i32, bytes: &[u8]) -> Result<()> {
     // Change only the editor's disposition, after the shell has forked.
     let previous = sigaction(SIGPIPE, Some(SigAction::IGNORE))
         .map_err(|_| "cannot prepare shell input")?;
-    let result = loop {
-        if bytes.is_empty() {
-            break Ok(());
-        }
-        match write(fd, bytes) {
-            Ok(0) => break Err("cannot write shell input"),
-            Ok(count) => bytes = &bytes[count..],
-            Err(EINTR) => continue,
-            Err(_) => break Err("cannot write shell input"),
-        }
-    };
+    let result = write_interruptible(fd, bytes).map_err(|_| "cannot write shell input");
     let restored = sigaction(SIGPIPE, Some(previous)).map_err(|_| "cannot restore SIGPIPE");
     result.and(restored.map(|_| ()))
 }

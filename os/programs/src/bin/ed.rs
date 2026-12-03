@@ -3,23 +3,41 @@
 
 extern crate alloc;
 
+#[path = "common/atomic_file.rs"]
+mod atomic_file;
 #[path = "ed/editor.rs"]
 mod editor;
 #[path = "ed/shell.rs"]
 mod shell;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use dcpu32_programs::{
-    io::{diagnostic, read_byte, write_all},
+    io::{diagnostic, read_byte},
     startup::Startup,
 };
-use dcpu32_user::{ENOENT, EINTR, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, close, isatty, open, open_mode, read, tcflush, termios::TCIFLUSH};
+use dcpu32_user::{
+    EINTR, EIO, ENOENT, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, close, isatty, lstat, open,
+    open_mode, read, tcflush, write,
+    signal::{SIGHUP, SigAction, sigaction},
+    termios::TCIFLUSH,
+};
 use editor::{Editor, Io, Result, ShellIo};
 
 dcpu32_programs::entry!(run);
 
 #[global_allocator]
 static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
+static HUNG_UP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn note_hangup(_: i32) {
+    HUNG_UP.store(true, Ordering::Relaxed);
+}
+
+fn hung_up() -> bool {
+    HUNG_UP.load(Ordering::Relaxed)
+}
 
 struct GuestIo<'a> {
     environment: Vec<&'a [u8]>,
@@ -29,6 +47,9 @@ impl Io for GuestIo<'_> {
     fn line(&mut self) -> Result<Option<Vec<u8>>> {
         let mut line = Vec::new();
         loop {
+            if hung_up() {
+                return Err("terminal disconnected");
+            }
             match read_byte(0) {
                 Ok(Some(b'\n')) => return Ok(Some(line)),
                 Ok(Some(byte)) => line.push(byte),
@@ -40,7 +61,7 @@ impl Io for GuestIo<'_> {
     }
 
     fn output(&mut self, bytes: &[u8]) -> Result<()> {
-        write_all(1, bytes).map_err(|_| "cannot write standard output")
+        write_interruptible(1, bytes).map_err(|_| "cannot write standard output")
     }
 
     fn load(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -70,9 +91,43 @@ impl Io for GuestIo<'_> {
     fn save(&mut self, path: &[u8], bytes: &[u8]) -> Result<()> {
         let fd = open_mode(path, O_WRONLY | O_CREAT | O_TRUNC, 0o666)
             .map_err(|_| "cannot open output file")?;
-        let result = write_all(fd, bytes).map_err(|_| "cannot write file");
+        let result = write_interruptible(fd, bytes).map_err(|_| "cannot write file");
         let closed = close(fd).map_err(|_| "cannot close file");
         result.and(closed)
+    }
+    fn hung_up(&self) -> bool {
+        hung_up()
+    }
+
+    fn save_recovery(&mut self, filename: &[u8], bytes: &[u8]) -> Result<()> {
+        sigaction(SIGHUP, Some(SigAction::IGNORE)).map_err(|_| "cannot prepare recovery")?;
+        let original = if filename.is_empty() { None } else { lstat(filename).ok() };
+        let publish = |path: &[u8]| {
+            if let (Some(original), Ok(target)) = (&original, lstat(path)) {
+                if (original.st_dev, original.st_ino) == (target.st_dev, target.st_ino) {
+                    return Err("recovery path names the original file");
+                }
+            }
+            atomic_file::publish(path, Some(0o600), bytes, b".ed-hup.XXXXXX")
+                .map_err(|_| "cannot save ed.hup")
+        };
+        if publish(b"./ed.hup").is_ok() {
+            return Ok(());
+        }
+        let home = self.environment.iter()
+            .find_map(|value| value.strip_prefix(b"HOME="))
+            .filter(|home| !home.is_empty())
+            .ok_or("cannot save ed.hup")?;
+        let mut path = home.to_vec();
+        if !path.ends_with(b"/") {
+            path.push(b'/');
+        }
+        path.extend_from_slice(b"ed.hup");
+        publish(path.as_slice())
+    }
+
+    fn recovery_error(&mut self, error: &str) {
+        diagnostic(b"ed", b"", error.as_bytes());
     }
 }
 
@@ -80,6 +135,9 @@ fn read_contents(fd: i32) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     let mut buffer = [0; 4096];
     loop {
+        if hung_up() {
+            return Err("terminal disconnected");
+        }
         match read(fd, &mut buffer) {
             Ok(0) => return Ok(data),
             Ok(count) => {
@@ -90,6 +148,21 @@ fn read_contents(fd: i32) -> Result<Vec<u8>> {
             Err(_) => return Err("cannot read file"),
         }
     }
+}
+
+fn write_interruptible(fd: i32, mut bytes: &[u8]) -> core::result::Result<(), u32> {
+    while !bytes.is_empty() {
+        if hung_up() {
+            return Err(EINTR);
+        }
+        match write(fd, bytes) {
+            Ok(0) => return Err(EIO),
+            Ok(count) => bytes = &bytes[count..],
+            Err(EINTR) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn run(start: &Startup<'_>) -> i32 {
@@ -119,6 +192,17 @@ fn run(start: &Startup<'_>) -> i32 {
     let file = args.next();
     if args.next().is_some() {
         return usage();
+    }
+    let install_handler = || {
+        let current = sigaction(SIGHUP, None)?;
+        if !current.is_ignored() {
+            sigaction(SIGHUP, Some(SigAction::handler(note_hangup, 0, 0)))?;
+        }
+        Ok::<(), u32>(())
+    };
+    if install_handler().is_err() {
+        diagnostic(b"ed", b"", b"cannot install hangup handler");
+        return 1;
     }
     let mut io = GuestIo { environment: start.environment().collect() };
     Editor::new(silent, prompt).run(&mut io, file)
