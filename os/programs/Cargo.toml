@@ -7,6 +7,7 @@ license = "MIT"
 [dependencies]
 dcpu32-guest = { path = "../../guest/sdk" }
 dcpu32-user = { path = "../user" }
+miniz_oxide = "0.8.9"
 dcpu32-gdi = { path = "../gdi" }
 dcpu32-win-user = { path = "../win-user" }
 
@@ -112,6 +113,21 @@ bench = false
 
 [[bin]]
 name = "what"
+test = false
+bench = false
+
+[[bin]]
+name = "compress"
+test = false
+bench = false
+
+[[bin]]
+name = "uncompress"
+test = false
+bench = false
+
+[[bin]]
+name = "zcat"
 test = false
 bench = false
 
