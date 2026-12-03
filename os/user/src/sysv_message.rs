@@ -15,6 +15,7 @@ pub fn msgget(key: i32, flags: u32) -> Result<i32, u32> {
 }
 
 pub fn msgsnd(id: i32, kind: i32, bytes: &[u8], flags: u32) -> Result<(), u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     if kind <= 0 || bytes.len() > MESSAGE_BYTES_MAX || flags & !IPC_NOWAIT != 0 {
         return Err(EINVAL);
     }
@@ -23,7 +24,7 @@ pub fn msgsnd(id: i32, kind: i32, bytes: &[u8], flags: u32) -> Result<(), u32> {
     buffer[4..8].copy_from_slice(&kind.to_le_bytes());
     let end = 8 + bytes.len();
     buffer[8..end].copy_from_slice(bytes);
-    call_exchange_buffer(SYSV_MSG_SEND | flags << 16, &mut buffer[..end], end).map(|_| ())
+    call_exchange_buffer(SYSV_MSG_SEND | CANCELLABLE_IO | flags << 16, &mut buffer[..end], end).map(|_| ())
 }
 
 pub fn msgrcv(id: i32, kind: i32, bytes: &mut [u8], flags: u32) -> Result<(i32, usize), u32> {
@@ -33,6 +34,7 @@ pub fn msgrcv(id: i32, kind: i32, bytes: &mut [u8], flags: u32) -> Result<(i32, 
 pub(crate) fn receive(
     id: i32, kind: i32, capacity: usize, flags: u32, deliver: impl FnOnce(i32, &[u8]),
 ) -> Result<(i32, usize), u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     if flags & !(IPC_NOWAIT | MSG_NOERROR) != 0 {
         return Err(EINVAL);
     }
@@ -42,7 +44,7 @@ pub(crate) fn receive(
     buffer[4..8].copy_from_slice(&kind.to_le_bytes());
     buffer[8..12].copy_from_slice(&(capacity as u32).to_le_bytes());
     let end = (4 + capacity).max(12);
-    let count = call_exchange_buffer(SYSV_MSG_RECEIVE | flags << 16, &mut buffer[..end], 12)?;
+    let count = call_exchange_buffer(SYSV_MSG_RECEIVE | CANCELLABLE_IO | flags << 16, &mut buffer[..end], 12)?;
     if count > capacity {
         return Err(EIO);
     }

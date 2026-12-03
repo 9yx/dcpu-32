@@ -506,7 +506,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | TCFLUSH | TCDRAIN | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
         ) && process.descriptors.get(if operation == TCSETATTR_TIMED { fd & 0xffff } else { fd })
             .ok().is_none_or(|file| self.files.terminal_access(file).is_none());
-        if sibling && !sibling_terminal_request && !NamedQueueService::handles(operation) && !matches!(operation,
+        if sibling && !sibling_terminal_request
+            && !NamedQueueService::handles(operation) && !MessageQueueService::handles(operation) && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
             | STATVFS_FETCH | FSTATVFS | PATHCONF_FETCH | FPATHCONF | GETDENTS | GETDENTS_WIDE
@@ -574,10 +575,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 return Some([ENOSYS, 0, 0, 0]);
             };
             let reply = queues.request(
-                slot, caller, process.credentials, request, self.copy_input, self.copy_caller,
+                endpoint_slot, caller, process_id, process.credentials, request, self.copy_input, self.copy_caller,
             );
             if reply.is_none() {
-                self.pending_io |= 1 << slot;
+                self.pending_io |= 1 << endpoint_slot;
             }
             return reply;
         }
@@ -911,6 +912,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if let Some(queues) = &mut self.named_queues {
             self.pending_io &= !queues.cancel_process(pid);
         }
+        if let Some(queues) = &mut self.message_queues {
+            self.pending_io &= !queues.cancel_process(pid);
+        }
         for (endpoint_slot, transfer) in self.transfers.iter_mut().enumerate() {
             if transfer.process == pid {
                 transfer.reset(&mut self.fs, &mut self.files);
@@ -934,9 +938,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.cwd = WorkingDirectory::ROOT;
                 process.socket_wait = None;
                 process.socket_deadline = None;
-                if let Some(queues) = &mut self.message_queues {
-                    queues.cancel(slot);
-                }
                 if let Some(sets) = &mut self.semaphore_sets {
                     sets.process_exited(pid);
                 }
@@ -964,7 +965,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if self.has_pending_poll(pid) {
             return self.clear_poll(slot);
         }
-        if self.named_queues.as_mut().is_some_and(|queues| queues.cancel(pid)) {
+        if self.named_queues.as_mut().is_some_and(|queues| queues.cancel(pid))
+            || self.message_queues.as_mut().is_some_and(|queues| queues.cancel(pid))
+        {
             self.pending_io &= !(1 << slot);
             return true;
         }
@@ -999,7 +1002,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.pending_io &= !(1 << slot);
         self.processes[slot].socket_deadline = None;
         self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid))
-            || self.message_queues.as_mut().is_some_and(|queues| queues.cancel(slot))
             || terminal
             // POSIX connect keeps its attempt after the calling process receives EINTR.
             || self.processes[slot].socket_wait.take().is_some()
@@ -1164,6 +1166,23 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 }
                 continue;
             }
+            if let Some(queues) = &mut self.message_queues {
+                if let Some((caller, process)) = queues.waiting(slot) {
+                    let Some(owner) = task_slot(process).map(|slot| &self.processes[slot])
+                        .filter(|owner| owner.pid == process)
+                    else {
+                        queues.cancel(caller);
+                        self.pending_io &= !(1 << slot);
+                        continue;
+                    };
+                    if let Some(reply) = queues.resume(slot, owner.credentials, copy_output) {
+                        self.pending_io &= !(1 << slot);
+                        self.next_pending = (slot + 1) % MAX_TASKS;
+                        return Some((caller, reply));
+                    }
+                    continue;
+                }
+            }
             let pending_stream = transfer.pipe.pending();
             let process_slot = pending_stream.map_or(slot, |_| task_slot(transfer.process).unwrap());
             let process = &mut self.processes[process_slot];
@@ -1198,9 +1217,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     }),
                     None if self.semaphore_sets.as_ref().is_some_and(|sets| sets.has_wait(slot)) => {
                         self.semaphore_sets.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
-                    }
-                    None if self.message_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) => {
-                        self.message_queues.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
                     }
                     None => None,
                 }
@@ -1262,9 +1278,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.pending_fifo &= !(1 << slot);
         old.socket_wait = None;
         old.socket_deadline = None;
-        if let Some(queues) = &mut self.message_queues {
-            queues.cancel(slot);
-        }
         self.pending_io &= !(1 << slot);
         self.terminal_waiters &= !(1 << slot);
         self.terminal_writers &= !(1 << slot);
