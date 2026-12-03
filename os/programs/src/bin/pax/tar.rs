@@ -3,11 +3,12 @@ use super::{
     archive::{Kind, Member},
     stream::{self, Writer},
 };
-use alloc::{format, vec::Vec};
+use alloc::{collections::BTreeMap, format, vec::Vec};
 use dcpu32_user::{EINVAL, EIO, EOVERFLOW, stat::Timespec};
 
 pub(super) const BLOCK: usize = 512;
 pub(super) const ZERO: [u8; BLOCK] = [0; BLOCK];
+const EXTENDED_LIMIT: usize = 64 * 1024;
 
 pub(super) struct Reader {
     fd: i32,
@@ -15,8 +16,9 @@ pub(super) struct Reader {
     pub offset: u64,
     pub has_global: bool,
     pub has_extended: bool,
-    global: Overrides,
-    local: Overrides,
+    global: BTreeMap<Vec<u8>, Vec<u8>>,
+    local: Vec<(Vec<u8>, Vec<u8>)>,
+    last_header: [u8; BLOCK],
 }
 
 impl Reader {
@@ -27,13 +29,15 @@ impl Reader {
             offset: 0,
             has_global: false,
             has_extended: false,
-            global: Overrides::default(),
-            local: Overrides::default(),
+            global: BTreeMap::new(),
+            local: Vec::new(),
+            last_header: ZERO,
         }
     }
 
     pub fn header(&mut self) -> Result<Option<Member>, u32> {
-        let mut block = [0; BLOCK];
+        let mut block = ZERO;
+        self.local.clear();
         loop {
             let mut used = if let Some(first) = self.first.take() {
                 block[..first.len()].copy_from_slice(&first);
@@ -57,38 +61,53 @@ impl Reader {
             if !matches!(&block[257..263], b"ustar\0" | b"ustar ") || stored != checksum(&block) {
                 return Err(EINVAL);
             }
-            let size = octal(&block[124..136])?;
             let flag = block[156];
             if matches!(flag, b'x' | b'g') {
+                let size = octal(&block[124..136])?;
                 self.has_extended = true;
                 // All supported override fields fit well within the guest path limits.
                 let length = usize::try_from(size).map_err(|_| EOVERFLOW)?;
-                if length > 64 * 1024 {
+                if length > EXTENDED_LIMIT {
                     return Err(EOVERFLOW);
                 }
                 let mut data = alloc::vec![0; length];
                 stream::exact(self.fd, &mut data)?;
                 self.finish_data(size)?;
-                let target = if flag == b'g' {
+                let records = parse_records(&data)?;
+                if flag == b'g' {
                     self.has_global = true;
-                    &mut self.global
+                    for (key, value) in records {
+                        if value.is_empty() {
+                            self.global.remove(&key);
+                        } else {
+                            self.global.insert(key, value);
+                        }
+                    }
+                    check_record_budget(self.global.iter())?;
                 } else {
-                    &mut self.local
-                };
-                target.read(&data)?;
+                    self.local.extend(records);
+                    check_record_budget(self.local.iter().map(|(key, value)| (key, value)))?;
+                }
                 continue;
             }
 
             let prefix = field(&block[345..500]);
             let base = field(&block[..100]);
-            let name = if prefix.is_empty() {
-                base.to_vec()
-            } else {
-                [prefix, b"/", base].concat()
-            };
-            let mut member = Member {
-                name,
-                target: field(&block[157..257]).to_vec(),
+            let member = Member {
+                name: self.value(b"path").map_or_else(
+                    || {
+                        if prefix.is_empty() {
+                            base.to_vec()
+                        } else {
+                            [prefix, b"/", base].concat()
+                        }
+                    },
+                    |path| path.to_vec(),
+                ),
+                target: self
+                    .value(b"linkpath")
+                    .unwrap_or_else(|| field(&block[157..257]))
+                    .to_vec(),
                 kind: match flag {
                     0 | b'0' | b'7' => Kind::File,
                     b'1' => Kind::Hardlink,
@@ -97,23 +116,73 @@ impl Reader {
                     b'6' => Kind::Fifo,
                     _ => Kind::Unsupported,
                 },
-                size,
+                size: self
+                    .value(b"size")
+                    .map_or_else(|| octal(&block[124..136]), decimal)?,
                 mode: octal(&block[100..108])? as u32 & 0o7777,
-                uid: u32::try_from(octal(&block[108..116])?).map_err(|_| EOVERFLOW)?,
-                gid: u32::try_from(octal(&block[116..124])?).map_err(|_| EOVERFLOW)?,
-                mtime: Timespec::new(
-                    i64::try_from(octal(&block[136..148])?).map_err(|_| EOVERFLOW)?,
-                    0,
-                ),
-                atime: None,
+                uid: self
+                    .value(b"uid")
+                    .map_or_else(|| octal(&block[108..116]).map(|n| n as u32), decimal)?,
+                gid: self
+                    .value(b"gid")
+                    .map_or_else(|| octal(&block[116..124]).map(|n| n as u32), decimal)?,
+                mtime: self.value(b"mtime").map_or_else(
+                    || octal(&block[136..148]).map(|n| Timespec::new(n as i64, 0)),
+                    time,
+                )?,
+                atime: self.value(b"atime").map(time).transpose()?,
             };
-            self.global.apply(&mut member);
-            core::mem::take(&mut self.local).apply(&mut member);
+            self.last_header = block;
             if member.name.is_empty() {
                 return Err(EINVAL);
             }
             return Ok(Some(member));
         }
+    }
+
+    fn value(&self, key: &[u8]) -> Option<&[u8]> {
+        self.local
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+            .or_else(|| self.global.get(key))
+            .map(Vec::as_slice)
+            .filter(|value| !value.is_empty())
+    }
+
+    pub fn copy_member(&mut self, writer: &mut Writer, size: u64) -> Result<(), u32> {
+        let mut deleted_through = BTreeMap::new();
+        for (index, (key, value)) in self.local.iter().enumerate() {
+            let previous = deleted_through.entry(key.as_slice()).or_insert(0);
+            if value.is_empty() {
+                *previous = index + 1;
+            }
+        }
+        let mut extended = Vec::new();
+        for (key, value) in &self.global {
+            if !deleted_through.contains_key(key.as_slice()) {
+                record(&mut extended, key, value);
+            }
+        }
+        // Keep local record order for extensions with repeated keys.
+        for (index, (key, value)) in self.local.iter().enumerate() {
+            if index >= deleted_through[key.as_slice()] {
+                record(&mut extended, key, value);
+            }
+        }
+        if !extended.is_empty() {
+            write_extension(
+                writer,
+                b"PaxHeaders.append",
+                b"PaxHeaders.append",
+                &extended,
+            )?;
+        }
+        writer.bytes(&self.last_header)?;
+        writer.payload(self.fd, size)?;
+        self.finish_data(size)?;
+        writer.bytes(&ZERO[..padding(size)])
     }
 
     pub fn payload(&mut self, size: u64, output: Option<i32>) -> Result<(), u32> {
@@ -191,18 +260,7 @@ pub(super) fn write(
             });
         let pax_dir = format!("PaxHeaders.{pid}");
         let path = [directory, b"/", pax_dir.as_bytes(), b"/", base].concat();
-        let mut header = ZERO;
-        if !path.is_ascii() || put_name(&mut header, &path).is_err() {
-            put_name(&mut header, pax_dir.as_bytes())?;
-        }
-        put_octal(&mut header[100..108], 0o644)?;
-        put_octal(&mut header[108..116], 0)?;
-        put_octal(&mut header[116..124], 0)?;
-        put_octal(&mut header[124..136], extended.len() as u64)?;
-        put_octal(&mut header[136..148], 0)?;
-        seal(writer, &mut header, b'x')?;
-        writer.bytes(&extended)?;
-        writer.bytes(&ZERO[..padding(extended.len() as u64)])?;
+        write_extension(writer, &path, pax_dir.as_bytes(), &extended)?;
     } else {
         put_name(&mut block, &member.name)?;
         put_octal(&mut block[108..116], u64::from(member.uid))?;
@@ -249,6 +307,29 @@ fn put_name(block: &mut [u8; BLOCK], name: &[u8]) -> Result<(), u32> {
         .ok_or(EOVERFLOW)?;
     put(&mut block[345..500], &name[..split])?;
     put(&mut block[..100], &name[split + 1..])
+}
+
+fn write_extension(
+    writer: &mut Writer,
+    name: &[u8],
+    fallback: &[u8],
+    data: &[u8],
+) -> Result<(), u32> {
+    if data.len() > EXTENDED_LIMIT {
+        return Err(EOVERFLOW);
+    }
+    let mut header = ZERO;
+    if !name.is_ascii() || put_name(&mut header, name).is_err() {
+        put_name(&mut header, fallback)?;
+    }
+    put_octal(&mut header[100..108], 0o644)?;
+    put_octal(&mut header[108..116], 0)?;
+    put_octal(&mut header[116..124], 0)?;
+    put_octal(&mut header[124..136], data.len() as u64)?;
+    put_octal(&mut header[136..148], 0)?;
+    seal(writer, &mut header, b'x')?;
+    writer.bytes(data)?;
+    writer.bytes(&ZERO[..padding(data.len() as u64)])
 }
 
 fn seal(writer: &mut Writer, block: &mut [u8; BLOCK], kind: u8) -> Result<(), u32> {
@@ -355,67 +436,39 @@ fn put_octal(field: &mut [u8], mut value: u64) -> Result<(), u32> {
     if value == 0 { Ok(()) } else { Err(EOVERFLOW) }
 }
 
-#[derive(Default)]
-struct Overrides {
-    name: Option<Vec<u8>>,
-    target: Option<Vec<u8>>,
-    size: Option<u64>,
-    uid: Option<u32>,
-    gid: Option<u32>,
-    mtime: Option<Timespec>,
-    atime: Option<Timespec>,
+fn check_record_budget<'a>(
+    records: impl Iterator<Item = (&'a Vec<u8>, &'a Vec<u8>)>,
+) -> Result<(), u32> {
+    let len = records
+        .map(|(key, value)| key.len() + value.len() + 3)
+        .sum::<usize>();
+    if len <= EXTENDED_LIMIT {
+        Ok(())
+    } else {
+        Err(EOVERFLOW)
+    }
 }
 
-impl Overrides {
-    fn read(&mut self, mut input: &[u8]) -> Result<(), u32> {
-        while !input.is_empty() {
-            let space = input.iter().position(|&byte| byte == b' ').ok_or(EINVAL)?;
-            let length = decimal::<usize>(&input[..space])?;
-            let (record, rest) = input.split_at_checked(length).ok_or(EINVAL)?;
-            let record = record
-                .get(space + 1..)
-                .and_then(|record| record.strip_suffix(b"\n"))
-                .ok_or(EINVAL)?;
-            let equal = record.iter().position(|&byte| byte == b'=').ok_or(EINVAL)?;
-            let (key, value) = (&record[..equal], &record[equal + 1..]);
-            match key {
-                b"path" => self.name = optional(value, |value| Ok(value.to_vec()))?,
-                b"linkpath" => self.target = optional(value, |value| Ok(value.to_vec()))?,
-                b"size" => self.size = optional(value, decimal)?,
-                b"uid" => self.uid = optional(value, decimal)?,
-                b"gid" => self.gid = optional(value, decimal)?,
-                b"mtime" => self.mtime = optional(value, time)?,
-                b"atime" => self.atime = optional(value, time)?,
-                _ => {}
-            }
-            input = rest;
-        }
-        Ok(())
+fn parse_records(mut input: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, u32> {
+    let mut records = Vec::new();
+    while !input.is_empty() {
+        let space = input.iter().position(|&byte| byte == b' ').ok_or(EINVAL)?;
+        let length = decimal::<usize>(&input[..space])?;
+        let (record, rest) = input.split_at_checked(length).ok_or(EINVAL)?;
+        let record = record
+            .get(space + 1..)
+            .and_then(|record| record.strip_suffix(b"\n"))
+            .ok_or(EINVAL)?;
+        let equal = record
+            .iter()
+            .position(|&byte| byte == b'=')
+            .filter(|&i| i > 0)
+            .ok_or(EINVAL)?;
+        let (key, value) = (&record[..equal], &record[equal + 1..]);
+        records.push((key.to_vec(), value.to_vec()));
+        input = rest;
     }
-
-    fn apply(&self, member: &mut Member) {
-        if let Some(name) = &self.name {
-            member.name.clone_from(name);
-        }
-        if let Some(target) = &self.target {
-            member.target.clone_from(target);
-        }
-        if let Some(size) = self.size {
-            member.size = size;
-        }
-        if let Some(uid) = self.uid {
-            member.uid = uid;
-        }
-        if let Some(gid) = self.gid {
-            member.gid = gid;
-        }
-        if let Some(time) = self.mtime {
-            member.mtime = time;
-        }
-        if self.atime.is_some() {
-            member.atime = self.atime;
-        }
-    }
+    Ok(records)
 }
 
 fn decimal<T: core::str::FromStr>(input: &[u8]) -> Result<T, u32> {
@@ -423,17 +476,6 @@ fn decimal<T: core::str::FromStr>(input: &[u8]) -> Result<T, u32> {
         .map_err(|_| EINVAL)?
         .parse()
         .map_err(|_| EINVAL)
-}
-
-fn optional<T>(
-    input: &[u8],
-    parse: impl FnOnce(&[u8]) -> Result<T, u32>,
-) -> Result<Option<T>, u32> {
-    if input.is_empty() {
-        Ok(None)
-    } else {
-        parse(input).map(Some)
-    }
 }
 
 fn time(input: &[u8]) -> Result<Timespec, u32> {

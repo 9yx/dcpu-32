@@ -301,19 +301,16 @@ impl ArchiveFile {
                 times.insert(name, member.mtime);
             }
         }
-        let (offset, existing_format, max_id) = match reader {
+        let (offset, existing_format, max_id, normalize) = match reader {
             Reader::Tar(reader) => {
-                if reader.has_global {
-                    return Err(EINVAL);
-                }
                 let existing = (reader.offset != 0).then_some(if reader.has_extended {
                     Format::Pax
                 } else {
                     Format::Ustar
                 });
-                (reader.offset, existing, 0)
+                (reader.offset, existing, 0, reader.has_global)
             }
-            Reader::Cpio(reader) => (reader.offset, Some(Format::Cpio), reader.max_id),
+            Reader::Cpio(reader) => (reader.offset, Some(Format::Cpio), reader.max_id, false),
         };
         if let Some(existing) = existing_format {
             if format.is_some_and(|requested| requested != existing) {
@@ -326,9 +323,17 @@ impl ArchiveFile {
             }
             *format = Some(existing);
         }
-        // Keep only the original records, excluding the end marker and padding.
         dcpu32_user::lseek(fd.0, 0, dcpu32_user::SEEK_SET)?;
-        writer.payload(fd.0, offset)?;
+        if normalize {
+            // Limit each global attribute to the original members it governs.
+            let mut reader = tar::Reader::new(fd.0, None);
+            while let Some(member) = reader.header()? {
+                reader.copy_member(writer, member.size)?;
+            }
+        } else {
+            // Keep the original records, excluding the end marker and padding.
+            writer.payload(fd.0, offset)?;
+        }
         Ok((times, max_id))
     }
 

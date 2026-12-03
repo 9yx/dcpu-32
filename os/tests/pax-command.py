@@ -81,6 +81,29 @@ printf 'extended pax passed\n'
 """
 
 
+global_script = b"""set -e
+cd /tmp
+cat /global.tar >continued.tar
+pax -r -f continued.tar
+cmp old/a /payload
+cmp old/b /local
+cmp old/c /payload
+pax -r -f /extended.tar
+if pax -aw -x ustar -f continued.tar extended; then exit 103; fi
+cmp continued.tar /global.tar
+pax -auw -f continued.tar old/a extended
+mkdir restored
+(cd restored && pax -r -f ../continued.tar)
+cmp restored/old/a /payload
+cmp restored/old/c /payload
+cmp restored/extended/path /payload
+printf 'GLOBAL_START\n'
+cat continued.tar
+printf 'GLOBAL_END\n'
+printf 'global pax passed\n'
+"""
+
+
 cpio_script = b"""set -e
 cd /tmp
 cat /input.cpio | pax -r
@@ -141,6 +164,30 @@ def pax_paths(archive):
     add(archive, "metadata/link", kind=tarfile.SYMTYPE, target=long_name)
     add(archive, f"metadata/{binary_name}", b"binary name")
 
+
+
+def global_pax():
+    def global_header(fields):
+        return tarfile.TarInfo.create_pax_global_header(fields)
+
+    def member(name, data, fields=None, stored_size=None):
+        info = tarfile.TarInfo(name)
+        info.uid, info.gid = 12, 13
+        info.size = len(data) if stored_size is None else stored_size
+        info.pax_headers = fields or {}
+        return info.tobuf(tarfile.PAX_FORMAT) + data + b"\0" * (-len(data) % 512)
+
+    return b"".join((
+        global_header({"uid": "1234", "gid": "1235", "uname": "other", "mtime": "23.125", "comment": "first"}),
+        member("old/a", payload),
+        member("old/b", b"local\n", {"uid": "987", "mtime": "", "comment": "local"}),
+        global_header({
+            "uid": "", "uname": "", "mtime": "40.5", "comment": "second",
+            "path": "old/c", "size": str(len(payload)),
+        }),
+        member("placeholder", payload, stored_size=0),
+        b"\0" * 1024,
+    ))
 
 
 def regular(archive):
@@ -216,6 +263,8 @@ with TemporaryDirectory() as directory:
             "checks": script,
             "extended-checks": extended_script,
             "cpio-checks": cpio_script,
+            "global-checks": global_script,
+            "global.tar": global_pax(),
             "input.cpio": input_cpio(work, cpio),
             "expected-cpio-list": b"package\npackage/sub\npackage/sub/file\npackage/link\npackage/alias\n",
             "input.tar": fixture(tarfile.USTAR_FORMAT, regular),
@@ -272,6 +321,23 @@ with TemporaryDirectory() as directory:
             binary = tar.getmember(f"metadata/{binary_name}")
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
+
+        before, separator, data = run(image, "global-checks").partition(b"GLOBAL_START\n")
+        assert separator and b"append format does not match archive" in before, (image, before[:2000])
+        continued, separator, after = data.partition(b"GLOBAL_END\n")
+        assert separator and after == b"global pax passed\n$ exit\nconsole: stopped\n", (image, after[:2000])
+        with tarfile.open(fileobj=BytesIO(continued)) as tar:
+            assert tar.getnames() == ["old/a", "old/b", "old/c", "extended", "extended/path"]
+            a, b, c, _, new = tar.getmembers()
+            assert (a.uid, a.gid, a.uname, a.mtime, a.pax_headers["comment"]) == (1234, 1235, "other", 23.125, "first")
+            assert (b.uid, b.gid, b.uname, b.mtime, b.pax_headers["comment"]) == (987, 1235, "other", 0, "local")
+            assert (c.uid, c.gid, c.uname, c.mtime, c.pax_headers["comment"]) == (12, 1235, "", 40.5, "second")
+            assert (new.uid, new.gid, new.uname, new.mtime) == (0, 0, "", 123.25)
+            assert "comment" not in new.pax_headers
+            assert tar.extractfile(a).read() == tar.extractfile(c).read() == tar.extractfile(new).read() == payload
+        if host_tar := which("tar"):
+            result = subprocess.run([host_tar, "-tf", "-"], input=continued, capture_output=True, check=True)
+            assert result.stdout.splitlines() == [b"old/a", b"old/b", b"old/c", b"extended", b"extended/path"]
 
         before, separator, data = run(image, "cpio-checks").partition(b"CPIO_START\n")
         assert separator and b"append format does not match archive" in before, (image, before[:2000])
