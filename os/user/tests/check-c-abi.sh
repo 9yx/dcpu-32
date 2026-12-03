@@ -39,6 +39,7 @@ _Static_assert(_Generic(&j0, double (*)(double): 1, default: 0) &&
                _Generic(&y1, double (*)(double): 1, default: 0) &&
                _Generic(&yn, double (*)(int, double): 1, default: 0), "Bessel function ABI");
 #include <complex.h>
+#include <tgmath.h>
 _Static_assert(sizeof(float complex) == 8 && sizeof(double complex) == 16 &&
                sizeof(long double complex) == 2 * sizeof(long double), "guest complex representations");
 _Static_assert(_Generic(&csqrtf, float complex (*)(float complex): 1, default: 0) &&
@@ -988,7 +989,7 @@ python3 -c 'import sys; sys.stdout.write("bad-address invalid-record\n2001:db8::
 cp "$root/os/rootfs/etc/networks" "$tmp/protocol-root/etc/networks"
 python3 -c 'import sys; sys.stdout.write("broken 256\nprivate 172.16 corp\nsample 192.0.2 sample-net " + "x" * 650 + "\nlast 255.255.255.255")' >> "$tmp/protocol-root/etc/networks"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/protocol-root" -cf "$tmp/protocols.ustar" etc
-for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
