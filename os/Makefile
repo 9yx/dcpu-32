@@ -102,6 +102,7 @@ shell-check: shell-image emulator
 	python3 tests/strings-command.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/dd.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/gencat.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
+	python3 tests/errexit.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/iconv.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/pathchk.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)"
 

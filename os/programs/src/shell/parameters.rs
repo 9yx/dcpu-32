@@ -51,6 +51,8 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub noclobber: bool,
     pub noglob: bool,
     pub pipefail: bool,
+    pub errexit: bool,
+    pub testing_status: bool,
     pub variables: &'a mut Bindings<'env>,
     pub command_depth: u8,
     pub source_depth: u8,
@@ -79,6 +81,8 @@ pub(super) struct Expansion<'a> {
     pub noclobber: bool,
     pub noglob: bool,
     pub pipefail: bool,
+    pub errexit: bool,
+    pub testing_status: bool,
     pub checking: bool,
     pub wordexp: Option<WordExpansion>,
     pub parameter_error: Option<fn(&[u8], &[u8])>,
@@ -98,7 +102,8 @@ impl<'a> Expansion<'a> {
     pub(super) const fn new(status: u8, last_background: Option<i32>) -> Self {
         Self {
             status, last_background, name: b"sh", pid: 0,
-            values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, checking: false,
+            values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, errexit: false, testing_status: false,
+            checking: false,
             variables: Bindings::Read(View::EMPTY), wordexp: None, parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
             function_depth: 0, evaluating: false, execution_depth: 0, here: None,
@@ -120,6 +125,7 @@ impl<'a> Expansion<'a> {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.values,
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, pipefail: self.pipefail,
+            errexit: self.errexit, testing_status: self.testing_status,
             variables: &mut self.variables, command_depth: self.command_depth, source_depth: self.source_depth,
             function_depth: self.function_depth,
             evaluating: self.evaluating,
@@ -160,7 +166,7 @@ impl<'a> Expansion<'a> {
             b"#" => self.values.len() as u32,
             b"-" => {
                 let mut used = 0;
-                for (enabled, flag) in [(self.noclobber, b'C'), (self.noglob, b'f'), (self.interactive, b'i')] {
+                for (enabled, flag) in [(self.noclobber, b'C'), (self.errexit, b'e'), (self.noglob, b'f'), (self.interactive, b'i')] {
                     if enabled {
                         buffer[used] = flag;
                         used += 1;

@@ -113,13 +113,16 @@ enum Invocation<'a> {
     Stdin(bool),
 }
 
-fn apply_short_options(word: &[u8], noclobber: &mut bool, noglob: &mut bool) -> bool {
+fn apply_short_options(word: &[u8], noclobber: &mut bool, noglob: &mut bool, errexit: &mut bool) -> bool {
     let [sign @ (b'-' | b'+'), flags @ ..] = word else { return false };
-    if flags.is_empty() || !flags.iter().all(|flag| matches!(flag, b'C' | b'f')) {
+    if flags.is_empty() || !flags.iter().all(|flag| matches!(flag, b'C' | b'e' | b'f')) {
         return false;
     }
     if flags.contains(&b'C') {
         *noclobber = *sign == b'-';
+    }
+    if flags.contains(&b'e') {
+        *errexit = *sign == b'-';
     }
     if flags.contains(&b'f') {
         *noglob = *sign == b'-';
@@ -153,11 +156,24 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut noclobber = false;
     let mut noglob = false;
     let mut pipefail = false;
+    let mut errexit = false;
     let mut pass = InputPass::Execute;
+    let mut command_mode = false;
     while let Some(flag) = args.peek().copied() {
-        if apply_short_options(flag, &mut noclobber, &mut noglob) {
+        if apply_short_options(flag, &mut noclobber, &mut noglob, &mut errexit) {
             args.next();
             continue;
+        }
+        if let Some(flags) = flag.strip_prefix(b"-").filter(|flags| {
+            flags.iter().filter(|&&flag| flag == b'c').count() == 1
+                && flags.iter().all(|flag| matches!(flag, b'C' | b'e' | b'f' | b'c'))
+        }) {
+            for &flag in flags.iter().filter(|&&flag| flag != b'c') {
+                apply_short_options(&[b'-', flag], &mut noclobber, &mut noglob, &mut errexit);
+            }
+            args.next();
+            command_mode = true;
+            break;
         }
         if matches!(flag, b"-n" | b"+n") {
             args.next();
@@ -172,11 +188,12 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
             Some(b"noclobber") => noclobber = flag == b"-o",
             Some(b"noexec") => pass = if flag == b"-o" { InputPass::Validate } else { InputPass::Execute },
             Some(b"pipefail") => pipefail = flag == b"-o",
+            Some(b"errexit") => errexit = flag == b"-o",
             Some(b"noglob") => noglob = flag == b"-o",
             _ => return usage(),
         }
     }
-    let (invocation, name) = match args.next() {
+    let (invocation, name) = match if command_mode { Some(b"-c".as_slice()) } else { args.next() } {
         Some(b"-c") => {
             args.next_if_eq(&b"--".as_slice());
             let Some(script) = args.next() else { return usage(); };
@@ -228,6 +245,9 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         noclobber,
         noglob,
         pipefail,
+        errexit,
+        testing_status: false,
+        status_tested: false,
         terminal: None,
         jobs: &mut jobs,
         last_background: None,
@@ -267,7 +287,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-C] [-f] [-n] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
+    diagnostic(NAME, b"", b"usage: sh [-Cef] [-n] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
@@ -277,6 +297,10 @@ struct Shell<'a> {
     noclobber: bool,
     noglob: bool,
     pipefail: bool,
+    errexit: bool,
+    testing_status: bool,
+    // The last status can come from an exempt command inside a compound list.
+    status_tested: bool,
     terminal: Option<Terminal>,
     jobs: &'a mut Jobs,
     last_background: Option<i32>,
@@ -306,7 +330,8 @@ impl Shell<'_> {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.parameters.view(),
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
-            pipefail: self.pipefail, checking: false, wordexp: None,
+            pipefail: self.pipefail, errexit: self.errexit, testing_status: self.testing_status,
+            checking: false, wordexp: None,
             variables,
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
             user_home: Some(if evaluate {
@@ -524,7 +549,8 @@ impl Shell<'_> {
                 if !self.noglob {
                     pipeline.expand_paths(pathname::lookup)?;
                 }
-                Ok(Some(self.execute(&pipeline, &line[..boundary.end], boundary.link == Link::Background, interactive, None)))
+                Ok(Some(self.execute_pipeline(&pipeline, &line[..boundary.end], boundary.link == Link::Background,
+                    interactive, None, false)))
             }
             // Find the execution scope before performing expansion effects.
             Ok(_) | Err(Error::Parameter) => Ok(None),
@@ -547,7 +573,7 @@ impl Shell<'_> {
                 self.run_clause(command, background, interactive, here)?
             } else if background {
                 self.status = self.launch(Work::AndOr(command), command, true, interactive, here).0;
-                Flow::Continue
+                self.finish_pipeline(Flow::Continue, false)
             } else {
                 self.run_chain(command, interactive, here)?
             };
@@ -591,7 +617,7 @@ impl Shell<'_> {
         };
         while let Some(branch) = branches.next()? {
             if let Some(condition) = branch.condition {
-                let flow = self.run_list(condition, interactive, here)?;
+                let flow = self.with_tested_status(true, |shell| shell.run_list(condition, interactive, here))?;
                 if flow != Flow::Continue {
                     return Ok(flow);
                 }
@@ -608,23 +634,23 @@ impl Shell<'_> {
     #[inline(never)]
     fn run_case(&mut self, mut case: CaseArms<'_>, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
         let mut selected = case.select(&mut self.expansion(true, None, here))?;
-        let mut result = 0;
+        let mut result = (0, false);
         while let Some(arm) = selected {
             result = if arm.body.is_empty() {
-                0
+                (0, false)
             } else {
                 let flow = self.run_list(arm.body, interactive, here)?;
                 if flow != Flow::Continue {
                     return Ok(flow);
                 }
-                self.status
+                (self.status, self.status_tested)
             };
             if !arm.fall_through {
                 break;
             }
             selected = case.next()?;
         }
-        self.status = result;
+        (self.status, self.status_tested) = result;
         Ok(Flow::Continue)
     }
 
@@ -639,12 +665,12 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_loop(&mut self, lists: LoopLists<'_>, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
-        let mut last_body_status = 0;
+        let mut last_body_status = (0, false);
         loop {
             if interactive && self.interrupted() {
                 return Ok(Flow::NextLine);
             }
-            let mut flow = self.run_list(lists.condition, interactive, here)?;
+            let mut flow = self.with_tested_status(true, |shell| shell.run_list(lists.condition, interactive, here))?;
             if interactive && self.interrupted() {
                 return Ok(Flow::NextLine);
             }
@@ -653,7 +679,7 @@ impl Shell<'_> {
                     break;
                 }
                 flow = self.run_list(lists.body, interactive, here)?;
-                last_body_status = self.status;
+                last_body_status = (self.status, self.status_tested);
             }
             match flow.next_iteration() {
                 Ok(true) => (),
@@ -661,7 +687,7 @@ impl Shell<'_> {
                 Err(interrupted) => return Ok(interrupted),
             }
         }
-        self.status = last_body_status;
+        (self.status, self.status_tested) = last_body_status;
         Ok(Flow::Continue)
     }
 
@@ -671,21 +697,21 @@ impl Shell<'_> {
             .ok_or(Error::Limit)?;
         let lookup = (!self.noglob).then_some(pathname::lookup as super::syntax::PathLookup);
         items.load(spec.words, &mut self.expansion(true, None, here), lookup)?;
-        let mut result = 0;
+        let mut result = (0, false);
         for value in items.values() {
             if interactive && self.interrupted() {
                 return Ok(Flow::NextLine);
             }
             self.variables.assign(spec.name, value, false)?;
             let flow = self.run_list(spec.body, interactive, here)?;
-            result = self.status;
+            result = (self.status, self.status_tested);
             match flow.next_iteration() {
                 Ok(true) => (),
                 Ok(false) => break,
                 Err(interrupted) => return Ok(interrupted),
             }
         }
-        self.status = result;
+        (self.status, self.status_tested) = result;
         Ok(Flow::Continue)
     }
 
@@ -694,7 +720,9 @@ impl Shell<'_> {
         let mut list = CommandList::new(line, here);
         while let Some(clause) = list.next()? {
             if previous.allows(self.status) {
-                let flow = self.run_clause(clause.text(line), false, interactive, here)?;
+                let flow = self.with_tested_status(clause.link.conditional(), |shell| {
+                    shell.run_clause(clause.text(line), false, interactive, here)
+                })?;
                 if flow != Flow::Continue {
                     return Ok(flow);
                 }
@@ -711,22 +739,25 @@ impl Shell<'_> {
             return Ok(pending);
         }
         let mut pipeline = Pipeline::empty();
-        match pipeline.load_single(command, &mut self.expansion(false, None, here)) {
-            Ok(()) => (),
+        let unexpanded = match pipeline.load_single(command, &mut self.expansion(false, None, here)) {
+            Ok(()) => false,
             Err(Error::Parameter) => {
                 // Find the original stage boundaries without evaluating any words.
                 pipeline.load_single(command, &mut Expansion::syntax_at(0, here))?;
-                if background || pipeline.len() > 1 {
-                    return Ok(self.launch_pipeline(Work::Unexpanded(&pipeline), command, background, interactive, here));
+                let deferred = background || pipeline.len() > 1;
+                if !deferred {
+                    self.with_tested_status(pipeline.is_negated(), |shell| {
+                        pipeline.load_single(command, &mut shell.expansion(true, None, here))
+                    })?;
                 }
-                pipeline.load_single(command, &mut self.expansion(true, None, here))?;
+                deferred
             }
             Err(error) => return Err(error),
-        }
-        if !self.noglob {
+        };
+        if !unexpanded && !self.noglob {
             pipeline.expand_paths(pathname::lookup)?;
         }
-        let flow = self.execute(&pipeline, command, background, interactive, here);
+        let flow = self.execute_pipeline(&pipeline, command, background, interactive, here, unexpanded);
         if flow != Flow::Exit {
             let pending = self.run_pending_traps(interactive);
             if pending != Flow::Continue {
@@ -783,6 +814,42 @@ impl Shell<'_> {
         };
         diagnostic(NAME, b"", message);
         !interactive
+    }
+
+    fn with_tested_status<T>(&mut self, tested: bool, execute: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.testing_status;
+        self.testing_status |= tested;
+        let result = execute(self);
+        self.testing_status = saved;
+        result
+    }
+
+    fn finish_pipeline(&mut self, flow: Flow, inherited_test: bool) -> Flow {
+        self.status_tested = self.status != 0 && (self.testing_status || inherited_test);
+        if matches!(flow, Flow::Continue | Flow::NextLine)
+            && self.errexit && self.status != 0 && !self.status_tested
+        {
+            Flow::Exit
+        } else {
+            flow
+        }
+    }
+
+    fn execute_pipeline(
+        &mut self, pipeline: &Pipeline, line: &[u8], background: bool, interactive: bool,
+        here: Option<Here<'_>>, unexpanded: bool,
+    ) -> Flow {
+        let inline_compound = pipeline.len() == 1 && !background
+            && pipeline.compound(0, line).is_some_and(|source| !Compound::requires_subshell(source));
+        self.with_tested_status(pipeline.is_negated(), |shell| {
+            shell.status_tested = false;
+            let flow = if unexpanded {
+                shell.launch_pipeline(Work::Unexpanded(pipeline), line, background, interactive, here)
+            } else {
+                shell.execute(pipeline, line, background, interactive, here)
+            };
+            shell.finish_pipeline(flow, inline_compound && shell.status_tested)
+        })
     }
 
     fn execute(&mut self, pipeline: &Pipeline, line: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> Flow {
@@ -1076,6 +1143,7 @@ impl Shell<'_> {
         let mut noclobber = self.noclobber;
         let mut noglob = self.noglob;
         let mut pipefail = self.pipefail;
+        let mut errexit = self.errexit;
         let mut applied_option = false;
         let mut list_options = false;
         let replace = loop {
@@ -1084,7 +1152,7 @@ impl Shell<'_> {
                     args.next();
                     break true;
                 }
-                Some(flag) if apply_short_options(flag, &mut noclobber, &mut noglob) => {
+                Some(flag) if apply_short_options(flag, &mut noclobber, &mut noglob, &mut errexit) => {
                     args.next();
                 }
                 Some(flag @ (b"-o" | b"+o")) => {
@@ -1093,6 +1161,7 @@ impl Shell<'_> {
                         Some(b"noclobber") => noclobber = flag == b"-o",
                         Some(b"noglob") => noglob = flag == b"-o",
                         Some(b"pipefail") => pipefail = flag == b"-o",
+                        Some(b"errexit") => errexit = flag == b"-o",
                         None => {
                             list_options = true;
                             break false;
@@ -1114,8 +1183,10 @@ impl Shell<'_> {
         self.noclobber = noclobber;
         self.noglob = noglob;
         self.pipefail = pipefail;
+        self.errexit = errexit;
         if list_options {
-            for (name, enabled) in [(b"noclobber\n".as_slice(), noclobber), (b"noglob\n", noglob), (b"pipefail\n", pipefail)] {
+            for (name, enabled) in [(b"noclobber\n".as_slice(), noclobber), (b"noglob\n", noglob),
+                                    (b"pipefail\n", pipefail), (b"errexit\n", errexit)] {
                 let prefix = if enabled { b"set -o " } else { b"set +o " };
                 if write_all(1, prefix).and_then(|_| write_all(1, name)).is_err() {
                     diagnostic(b"set", b"", b"cannot write options");
@@ -1127,7 +1198,7 @@ impl Shell<'_> {
     }
 
     fn set_usage(&self) -> u8 {
-        diagnostic(NAME, b"set", b"expected positional parameters, noclobber, noglob or pipefail option");
+        diagnostic(NAME, b"set", b"expected positional parameters or an errexit, noclobber, noglob or pipefail option");
         2
     }
 

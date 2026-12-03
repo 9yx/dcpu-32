@@ -156,6 +156,7 @@ shadow=<temporary>
 set -o noclobber
 set +o noglob
 set -o pipefail
+set +o errexit
 argument=kept
 set: cannot write options
 closed=1

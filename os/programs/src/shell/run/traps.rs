@@ -293,6 +293,7 @@ impl Shell<'_> {
             action.len()
         };
         let status = self.status;
+        let status_tested = self.status_tested;
         let running = core::mem::replace(&mut self.running_trap, true);
         let child_trap = RUNNING_CHILD_TRAP.swap(signal as i32 == SIGCHLD, Ordering::Relaxed);
         let flow = self.eval(core::iter::once(&source[..length]), interactive, !interactive);
@@ -300,6 +301,7 @@ impl Shell<'_> {
         self.running_trap = running;
         if flow != Flow::Exit {
             self.status = status;
+            self.status_tested = status_tested;
         }
         flow
     }

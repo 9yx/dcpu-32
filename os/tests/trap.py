@@ -32,11 +32,13 @@ trap 12
 sh -c 'trap ":" TERM; trap 15; kill -TERM "$$"; echo should-not-survive'
 echo default-status:$?
 trap 'echo on-wait:$?' USR1
-sleep 2 &
+sh -c 'while [ ! -f /tmp/wait-release ]; do sleep .02; done' &
 job=$!
-sh -c 'sleep .4; kill -USR1 "$1"' sender "$$" &
+sh -c 'while [ ! -f /tmp/wait-armed ]; do sleep .02; done; sleep .4; kill -USR1 "$1"' sender "$$" &
+: >/tmp/wait-armed
 wait "$job"
 echo wait-status:$?
+: >/tmp/wait-release
 wait "$job"
 echo waited-again:$?
 wait
