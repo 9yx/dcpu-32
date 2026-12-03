@@ -526,6 +526,12 @@ impl<T: Tree> Session<T> {
                     Some(2) => PtyControl::Unlock,
                     Some(3) => PtyControl::Events,
                     Some(4) => PtyControl::Consume { count: body.u32().ok_or(EINVAL)? },
+                    Some(5) => PtyControl::WindowSize,
+                    Some(6) => PtyControl::SetWindowSize(crate::termios::WinSize::decode(body.u32().ok_or(EINVAL)?)),
+                    Some(7) => PtyControl::Flush { queue: body.u32().ok_or(EINVAL)? },
+                    Some(8) => PtyControl::Flow { action: body.u32().ok_or(EINVAL)? },
+                    Some(9) => PtyControl::Drain,
+                    Some(10) => PtyControl::SendBreak,
                     _ => return Err(EINVAL),
                 };
                 if !body.done() || payload.len() < 4 { return Err(EINVAL); }

@@ -93,6 +93,106 @@ static void check_read_timing(int master, int slave) {
     CHECK(tcsetattr(slave, TCSANOW, &original) == 0);
 }
 
+static void *check_window_from_thread(void *payload) {
+    struct winsize size;
+    CHECK(tcgetwinsize(*(int *)payload, &size) == 0 && size.ws_row == 42 && size.ws_col == 120);
+    CHECK(tcflush(-1, TCIOFLUSH) == -1 && errno == EBADF);
+    int fd = open("/dev/null", O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(tcflow(fd, TCOOFF) == -1 && errno == ENOTTY && close(fd) == 0);
+    return payload;
+}
+
+static void check_terminal_controls(int master, int slave) {
+    struct winsize console, size, observed;
+    CHECK(tcgetwinsize(STDIN_FILENO, &console) == 0);
+    CHECK(tcgetwinsize(slave, &size) == 0);
+    size.ws_row = 42;
+    size.ws_col = 120;
+    CHECK(tcsetwinsize(master, &size) == 0);
+    CHECK(tcgetwinsize(slave, &observed) == 0 && observed.ws_row == 42 && observed.ws_col == 120);
+    CHECK(tcgetwinsize(STDIN_FILENO, &observed) == 0 &&
+          observed.ws_row == console.ws_row && observed.ws_col == console.ws_col);
+    pthread_t thread;
+    void *result;
+    CHECK(pthread_create(&thread, NULL, check_window_from_thread, &slave) == 0);
+    CHECK(pthread_join(thread, &result) == 0 && result == &slave);
+
+    char data[256] = {0};
+    struct pollfd read_end = {master, POLLIN, 0};
+    CHECK(tcsendbreak(slave, 0) == 0 && poll(&read_end, 1, 0) == 0);
+    CHECK(tcflush(slave, -1) == -1 && errno == EINVAL);
+    CHECK(tcflow(slave, -1) == -1 && errno == EINVAL);
+
+    CHECK(write(master, "in", 2) == 2 && write(slave, "out", 3) == 3);
+    CHECK(tcflush(slave, TCIFLUSH) == 0);
+    CHECK(read(slave, data, sizeof data) == -1 && errno == EAGAIN);
+    CHECK(tcdrain(slave) == 0);
+    CHECK(read(master, data, sizeof data) == 3 && memcmp(data, "out", 3) == 0);
+    CHECK(write(master, "hold", 4) == 4 && write(slave, "discard", 7) == 7);
+    CHECK(tcflush(master, TCIFLUSH) == 0 && poll(&read_end, 1, 0) == 0);
+    CHECK(read(slave, data, sizeof data) == 4 && memcmp(data, "hold", 4) == 0);
+    CHECK(write(master, "a", 1) == 1 && write(slave, "b", 1) == 1);
+    CHECK(tcflush(slave, TCIOFLUSH) == 0 && poll(&read_end, 1, 0) == 0);
+    CHECK(read(slave, data, sizeof data) == -1 && errno == EAGAIN);
+    CHECK(write(slave, "c", 1) == 1 && tcflush(slave, TCOFLUSH) == 0);
+    CHECK(poll(&read_end, 1, 0) == 0);
+    CHECK(write(master, "d", 1) == 1 && tcflush(master, TCOFLUSH) == 0);
+    CHECK(read(slave, data, sizeof data) == -1 && errno == EAGAIN);
+
+    struct termios attrs;
+    CHECK(tcgetattr(slave, &attrs) == 0);
+    CHECK(tcflow(slave, TCOOFF) == 0);
+    CHECK(write(slave, "blocked", 7) == -1 && errno == EAGAIN);
+    CHECK(tcflow(slave, TCIOFF) == 0 && tcflow(slave, TCION) == 0);
+    CHECK(read(master, data, sizeof data) == 2 &&
+          data[0] == attrs.c_cc[VSTOP] && data[1] == attrs.c_cc[VSTART]);
+    CHECK(tcflow(slave, TCOON) == 0);
+    CHECK(tcflow(master, TCOOFF) == 0);
+    struct pollfd write_end = {master, POLLOUT, 0};
+    CHECK(poll(&write_end, 1, 0) == 0);
+    CHECK(tcflow(master, TCOON) == 0 && poll(&write_end, 1, 0) == 1);
+
+    int sync[2], status;
+    const struct timespec delay = {0, 20000000};
+    CHECK(fcntl(slave, F_SETFL, 0) == 0 && tcflow(slave, TCOOFF) == 0);
+    CHECK(pipe(sync) == 0);
+    pid_t writer = fork();
+    CHECK(writer >= 0);
+    if (writer == 0) {
+        CHECK(close(sync[0]) == 0 && write(sync[1], "w", 1) == 1 && close(sync[1]) == 0);
+        CHECK(write(slave, "w", 1) == 1);
+        _Exit(0);
+    }
+    CHECK(close(sync[1]) == 0 && read(sync[0], data, 1) == 1 && close(sync[0]) == 0);
+    CHECK(nanosleep(&delay, NULL) == 0 && waitpid(writer, &status, WNOHANG) == 0);
+    CHECK(tcflow(slave, TCOON) == 0);
+    CHECK(read(master, data, 1) == 1 && data[0] == 'w');
+    CHECK(waitpid(writer, &status, 0) == writer && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(fcntl(slave, F_SETFL, O_NONBLOCK) == 0);
+
+    // Priority characters bypass a suspended output path. When the peer's
+    // receive queue is full, the request waits for the peer to make room.
+    memset(data, 0, sizeof data);
+    for (unsigned index = 0; index < 4096 / sizeof data; index++)
+        CHECK(write(slave, data, sizeof data) == sizeof data);
+    CHECK(pipe(sync) == 0);
+    writer = fork();
+    CHECK(writer >= 0);
+    if (writer == 0) {
+        CHECK(close(sync[0]) == 0 && write(sync[1], "w", 1) == 1 && close(sync[1]) == 0);
+        CHECK(tcflow(slave, TCIOFF) == 0);
+        _Exit(0);
+    }
+    CHECK(close(sync[1]) == 0 && read(sync[0], data, 1) == 1 && close(sync[0]) == 0);
+    CHECK(nanosleep(&delay, NULL) == 0 && waitpid(writer, &status, WNOHANG) == 0);
+    CHECK(read(master, data, sizeof data) == sizeof data);
+    CHECK(waitpid(writer, &status, 0) == writer && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    for (unsigned index = 1; index < 4096 / sizeof data; index++)
+        CHECK(read(master, data, sizeof data) == sizeof data);
+    CHECK(read(master, data, 1) == 1 && data[0] == attrs.c_cc[VSTOP]);
+}
+
 void _start(void) {
     CHECK(posix_openpt(O_RDONLY) == -1 && errno == EINVAL);
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_CLOFORK);
@@ -252,6 +352,7 @@ void _start(void) {
     CHECK(read(slave, &byte, 1) == 1 && byte == '!');
 
     check_read_timing(duplicate, slave);
+    check_terminal_controls(duplicate, slave);
 
     CHECK(isatty(slave) == 1 && isatty(duplicate) == 1);
     struct termios raw, cooked, shared;
@@ -310,6 +411,11 @@ void _start(void) {
     CHECK(read(slave, cooked_data, sizeof cooked_data) == -1 && errno == EAGAIN);
 
     CHECK(tcsetattr(slave, TCSANOW, &cooked) == 0);
+    CHECK(write(duplicate, "line\rnext", 9) == 9);
+    CHECK(tcflush(slave, TCIOFLUSH) == 0);
+    CHECK(read(slave, cooked_data, sizeof cooked_data) == -1 && errno == EAGAIN);
+    CHECK(poll(&echo, 1, 0) == 0);
+
     CHECK(write(duplicate, "lost\n", 5) == 5);
     CHECK(tcsetattr(slave, TCSAFLUSH, &raw) == 0);
     CHECK(read(slave, bytes, sizeof bytes) == -1 && errno == EAGAIN);

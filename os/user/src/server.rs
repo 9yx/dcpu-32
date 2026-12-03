@@ -8,6 +8,7 @@ use crate::{
     filesystem::{FileSystem, Node, RemoteObject},
     pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
     pipe::End,
+    pty::PtyControl,
     socket::{socket_type, SocketKind, UnixAddress, ADDRESS_BYTES, DATAGRAM_METADATA_MAX, DATAGRAM_PREFIX,
         MSG_NOSIGNAL, SCM_MAX_FD, SOCKET_FLAGS},
     protocol::*,
@@ -472,13 +473,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         // These handlers use process resources and endpoint-local transfers.
         let sibling = caller != process_id;
-        let sibling_pty_attrs = sibling && matches!(operation,
+        // Console controls use process-local waits.
+        let sibling_terminal_request = sibling && matches!(operation,
             TCGETATTR | TCGETATTR_BUFFER | TCSETATTR | TCSETATTR_TIMED | TCSETATTR_BUFFER
-        ) && match process.descriptors.get(if operation == TCSETATTR_TIMED { fd & 0xffff } else { fd }) {
-            Ok(OpenFile::Filesystem(index)) => self.files.file_ref(index).node.is_pty(),
-            _ => false,
-        };
-        if sibling && !sibling_pty_attrs && !matches!(operation,
+            | TCFLUSH | TCDRAIN | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
+        ) && process.descriptors.get(if operation == TCSETATTR_TIMED { fd & 0xffff } else { fd })
+            .ok().is_none_or(|file| self.files.terminal_access(file).is_none());
+        if sibling && !sibling_terminal_request && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
             | STATVFS_FETCH | FSTATVFS | PATHCONF_FETCH | FPATHCONF | GETDENTS | GETDENTS_WIDE
@@ -1545,18 +1546,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             TCGETATTR_BUFFER | TCSETATTR_BUFFER => Err(EINVAL),
             TCFLUSH if header == TCFLUSH && hi == 0 => self.flush_terminal(caller, fd, lo, get),
             TCDRAIN if header == TCDRAIN && lo == 0 && hi == 0 => {
-                self.check_terminal(fd).and_then(|()| {
-                    (self.terminal_access)(caller, SIGTTOU)?;
-                    self.wait_for_drain();
-                    Ok(0)
-                })
+                self.drain_terminal(caller, fd)
             }
             TCSENDBREAK if header == TCSENDBREAK && hi == 0 => {
-                self.check_terminal(fd).and_then(|()| {
-                    (self.terminal_access)(caller, SIGTTOU)?;
-                    // The byte-stream console has no serial line on which to send a break.
-                    Ok(0)
-                })
+                self.send_terminal_break(caller, fd)
             }
             TCFLOW if header == TCFLOW && hi == 0 => self.check_terminal(fd).and_then(|()| {
                 if !matches!(lo, TCOOFF | TCOON | TCIOFF | TCION) {
@@ -1583,7 +1576,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             TTYNAME if header == TTYNAME && lo == 0 && hi == 0 => self.terminal_name(fd),
             TCGETWINSIZE if header == TCGETWINSIZE && lo == 0 && hi == 0 => {
-                self.check_terminal(fd).map(|()| self.terminal.window_size.encode())
+                self.get_window_size(fd)
             }
             TCSETWINSIZE if header == TCSETWINSIZE && hi == 0 => {
                 self.set_window_size(caller, fd, WinSize::decode(lo)).map(|()| 0)
@@ -2167,7 +2160,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn pty_control(&mut self, fd: u32, operation: u32) -> Result<u32, u32> {
-        use crate::pty::PtyControl;
         let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
             return Err(EINVAL);
         };
@@ -2717,7 +2709,17 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
     }
 
+    fn get_window_size(&mut self, fd: u32) -> Result<u32, u32> {
+        if let Some(node) = self.pty_description(fd)? {
+            return self.fs.pty_control(node, PtyControl::WindowSize);
+        }
+        self.check_terminal(fd).map(|()| self.terminal.window_size.encode())
+    }
+
     fn set_window_size(&mut self, caller: u32, fd: u32, size: WinSize) -> Result<(), u32> {
+        if let Some(node) = self.pty_description(fd)? {
+            return self.fs.pty_control(node, PtyControl::SetWindowSize(size)).map(|_| ());
+        }
         self.check_terminal(fd)?;
         (self.terminal_access)(caller, SIGTTOU)?;
         let previous = self.terminal.window_size;
@@ -2822,6 +2824,26 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(0)
     }
 
+    fn drain_terminal(&mut self, caller: u32, fd: u32) -> Result<u32, u32> {
+        if let Some(node) = self.pty_description(fd)? {
+            return self.fs.pty_control(node, PtyControl::Drain);
+        }
+        self.check_terminal(fd)?;
+        (self.terminal_access)(caller, SIGTTOU)?;
+        self.wait_for_drain();
+        Ok(0)
+    }
+
+    fn send_terminal_break(&mut self, caller: u32, fd: u32) -> Result<u32, u32> {
+        if let Some(node) = self.pty_description(fd)? {
+            return self.fs.pty_control(node, PtyControl::SendBreak);
+        }
+        self.check_terminal(fd)?;
+        (self.terminal_access)(caller, SIGTTOU)?;
+        // The byte-stream console has no serial line on which to send a break.
+        Ok(0)
+    }
+
     fn flush_terminal(
         &mut self,
         caller: u32,
@@ -2829,6 +2851,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         queue: u32,
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<u32, u32> {
+        if let Some(node) = self.pty_description(fd)? {
+            return self.fs.pty_control(node, PtyControl::Flush { queue });
+        }
         self.check_terminal(fd)?;
         if !matches!(queue, TCIFLUSH | TCOFLUSH | TCIOFLUSH) {
             return Err(EINVAL);

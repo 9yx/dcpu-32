@@ -6,6 +6,7 @@ use crate::{
     filesystem::FileSystem,
     pipe::{End, PIPE_BUF},
     protocol::*,
+    pty::PtyControl,
     terminal::ReadTimer,
     socket::{socket_type, MSG_CTRUNC, MSG_NOSIGNAL, MSG_PEEK, SCM_MAX_FD},
     EAGAIN, EBADF, EINVAL, ENOBUFS, ENOTCONN, ENOTSOCK, EOPNOTSUPP, EPIPE, FD_CLOEXEC, FD_CLOFORK,
@@ -38,6 +39,7 @@ pub(super) enum PtyTransfer {
     ReadBuffer,
     ReadVector,
     Write,
+    Flow(u32),
 }
 
 impl PtyTransfer {
@@ -69,7 +71,7 @@ impl PipeIo {
     pub(super) fn end(self) -> End {
         match self {
             Self::Write { .. } | Self::PacketWrite(_)
-            | Self::Pty { transfer: PtyTransfer::Write, .. } => End::Write,
+            | Self::Pty { transfer: PtyTransfer::Write | PtyTransfer::Flow(_), .. } => End::Write,
             _ => End::Read,
         }
     }
@@ -217,7 +219,7 @@ impl PipeState {
         match io {
             PipeIo::Pty { index, transfer, count, nonblocking } => {
                 let node = files.file_ref(index).node;
-                if !nonblocking && !matches!(transfer, PtyTransfer::Write) {
+                if !nonblocking && matches!(transfer, PtyTransfer::ReadInline | PtyTransfer::ReadBuffer | PtyTransfer::ReadVector) {
                     match fs.pty_read_state(node) {
                         Ok(Some(state)) => match self.pty_timer.ready(
                             // MIN counts received bytes, independent of the caller's buffer size.
@@ -242,6 +244,7 @@ impl PipeState {
                         result
                     }),
                     PtyTransfer::Write => fs.write_pty(node, &self.write.bytes[..count]),
+                    PtyTransfer::Flow(action) => fs.pty_control(node, PtyControl::Flow { action }).map(|_| 0),
                 };
                 match result {
                     Ok(n) => Some(transfer.completed(n, inline)),
@@ -399,10 +402,16 @@ impl PipeState {
             self.reset(files);
         }
         let file = descriptors.get(fd);
-        if matches!(op, READ | WRITE | READ_BUFFER | WRITE_FILE_BUFFER | READ_VECTOR | WRITE_VECTOR) {
+        if matches!(op, READ | WRITE | READ_BUFFER | WRITE_FILE_BUFFER | READ_VECTOR | WRITE_VECTOR | TCFLOW) {
             if let Ok(description @ OpenFile::Filesystem(index)) = file {
                 let file = *files.file_ref(index);
                 if file.node.is_pty() {
+                    if header == TCFLOW && hi == 0 {
+                        // Explicit flow bytes use the existing stream wait when the peer queue is full.
+                        return PipeRequest::Io(PipeIo::Pty {
+                            index, transfer: PtyTransfer::Flow(lo), count: 0, nonblocking: false,
+                        });
+                    }
                     let nonblocking = files.is_nonblocking(description);
                     return self.prepare_pty(index, file, nonblocking, request, copy_input);
                 }

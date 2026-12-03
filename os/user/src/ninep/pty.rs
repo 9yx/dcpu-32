@@ -210,7 +210,7 @@ impl Tree for PtyExport {
             (PtyControl::Name, End::Master) => self.0.master_mut(id).map(|_| id.number()),
             (PtyControl::Grant { uid, gid }, End::Master) => self.grant(id, uid, gid).map(|()| 0),
             (PtyControl::Unlock, End::Master) => self.unlock(id).map(|()| 0),
-            (_, End::Slave) => Err(crate::ENOTTY),
+            (control, _) => self.0.get_mut(id)?.terminal_control(end, control),
         }
     }
 
@@ -312,6 +312,11 @@ mod tests {
         assert_eq!(client.open(slave_fid, O_RDWR), Err(EACCES));
         assert_eq!(client.pty_control(master, PtyControl::Unlock), Ok(0));
         let slave = client.open(slave_fid, O_RDWR).unwrap();
+        let window = crate::termios::WinSize { ws_row: 42, ws_col: 120 };
+        assert_eq!(client.pty_control(master, PtyControl::SetWindowSize(window)), Ok(0));
+        assert_eq!(client.pty_control(slave, PtyControl::WindowSize), Ok(window.encode()));
+        assert_eq!(client.pty_control(directory, PtyControl::Flush { queue: crate::termios::TCIOFLUSH }), Err(crate::ENOTTY));
+        assert_eq!(client.pty_control(unopened, PtyControl::Flow { action: crate::termios::TCOON }), Err(crate::EBADF));
         let (_, stat) = client.getattr(slave_fid, DEV_MOUNT_ID).unwrap();
         assert_eq!((stat.st_uid, stat.st_gid, stat.st_mode), (17, 23, S_IFCHR | 0o600));
         let mut bytes = [0; 8];

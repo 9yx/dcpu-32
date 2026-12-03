@@ -2,7 +2,10 @@
 use crate::{
     pipe::{Pipe, CAPACITY},
     terminal::Terminal,
-    termios::{Termios, ECHO, ICANON, ISIG, NOFLSH, ONLCR, OPOST, TCSAFLUSH},
+    termios::{
+        Termios, WinSize, ECHO, ICANON, ISIG, NOFLSH, ONLCR, OPOST, TCIFLUSH, TCIOFF, TCIOFLUSH,
+        TCION, TCOFLUSH, TCOOFF, TCOON, TCSAFLUSH, VSTART, VSTOP,
+    },
     EACCES, EAGAIN, EINVAL, EIO, ENOENT, ENOSPC,
 };
 
@@ -62,6 +65,12 @@ pub enum PtyControl {
     Unlock,
     Events,
     Consume { count: u32 },
+    WindowSize,
+    SetWindowSize(WinSize),
+    Flush { queue: u32 },
+    Flow { action: u32 },
+    Drain,
+    SendBreak,
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +93,7 @@ pub(crate) struct Pair {
     unlocked: bool,
     slaves: usize,
     opened_slave: bool,
+    master_output_stopped: bool,
     to_master: Pipe,
     to_slave: Pipe,
     terminal: Terminal,
@@ -96,6 +106,7 @@ impl Pair {
         terminal.set_attrs(Termios { c_iflag: 0, c_oflag: 0, c_lflag: 0, ..Termios::INITIAL });
         Self {
             id, owner: None, master: true, unlocked: false, slaves: 0, opened_slave: false,
+            master_output_stopped: false,
             to_master: Pipe::device_stream(), to_slave: Pipe::device_stream(), terminal, received: 0,
         }
     }
@@ -131,12 +142,81 @@ impl Pair {
         }
         let attrs = attrs.apply_speeds()?;
         if action == TCSAFLUSH {
-            self.terminal.flush_input();
-            self.to_slave.consume(self.to_slave.queued_bytes());
+            self.flush_slave_input();
         }
         self.terminal.set_pty_attrs(attrs);
         self.service_input();
         self.resume_echo();
+        Ok(())
+    }
+
+    pub(crate) fn terminal_control(&mut self, end: End, control: PtyControl) -> Result<u32, u32> {
+        match control {
+            PtyControl::WindowSize => return Ok(self.terminal.window_size.encode()),
+            PtyControl::SetWindowSize(size) => self.terminal.window_size = size,
+            PtyControl::Flush { queue } => self.flush(end, queue)?,
+            PtyControl::Flow { action } => self.flow(end, action)?,
+            // Successful PTY writes are already available to the peer. A byte
+            // stream also has no serial line on which to transmit a break.
+            PtyControl::Drain | PtyControl::SendBreak => (),
+            _ => return Err(crate::ENOTTY),
+        }
+        Ok(0)
+    }
+
+    fn flush_slave_input(&mut self) {
+        self.terminal.flush_input();
+        self.to_slave.consume(self.to_slave.queued_bytes());
+    }
+
+    fn flush(&mut self, end: End, queue: u32) -> Result<(), u32> {
+        let (input, output) = match queue {
+            TCIFLUSH => (true, false),
+            TCOFLUSH => (false, true),
+            TCIOFLUSH => (true, true),
+            _ => return Err(EINVAL),
+        };
+        let (slave_input, slave_output) = match end {
+            End::Master => (output, input),
+            End::Slave => (input, output),
+        };
+        if slave_input {
+            self.flush_slave_input();
+        }
+        if slave_output {
+            self.to_master.consume(self.to_master.queued_bytes());
+            self.terminal.discard_output();
+            self.service_input();
+        }
+        Ok(())
+    }
+
+    fn flow(&mut self, end: End, action: u32) -> Result<(), u32> {
+        match action {
+            TCOOFF | TCOON => match end {
+                End::Master => self.master_output_stopped = action == TCOOFF,
+                End::Slave => {
+                    self.terminal.flow(action, |_| unreachable!("output flow emits no byte"));
+                    self.resume_echo();
+                    self.service_input();
+                }
+            },
+            TCIOFF | TCION => {
+                let cc = if action == TCIOFF { VSTOP } else { VSTART };
+                let byte = self.terminal.attrs.c_cc[cc];
+                if byte != 0 {
+                    if self.peer_hung_up(end) {
+                        return Err(EIO);
+                    }
+                    match end {
+                        End::Master => self.write_master(&[byte])?,
+                        End::Slave => self.to_master.write(&[byte], false, true, true)
+                            .expect("nonblocking PTY queue")?,
+                    };
+                }
+            }
+            _ => return Err(EINVAL),
+        }
         Ok(())
     }
 
@@ -250,6 +330,7 @@ impl Pair {
                 } else {
                     0
                 };
+                let write = if self.master_output_stopped { 0 } else { write };
                 self.to_master.poll_events(PipeEnd::Read) | write
             }
             End::Slave => {
@@ -362,37 +443,8 @@ impl Pair {
             return Err(EIO);
         }
         let written = match end {
-            End::Master => {
-                if self.canonical() {
-                    return self.write_canonical(input);
-                }
-                let attrs = self.terminal.attrs;
-                if attrs.c_iflag == 0 && attrs.c_lflag & (ECHO | ISIG) == 0 {
-                    let count = self.to_slave.write(input, false, true, true).expect("nonblocking PTY queue")?;
-                    self.received = self.received.wrapping_add(count as u32);
-                    return Ok(count);
-                }
-                let mut count = 0;
-                for &byte in input {
-                    if self.to_slave.queued_bytes() == CAPACITY
-                        || CAPACITY - self.to_master.queued_bytes() < self.terminal.pty_echo_space(byte)
-                    {
-                        break;
-                    }
-                    let output = &mut self.to_master;
-                    if let Some(byte) = self.terminal.pty_raw_input(byte, &mut |b| Self::echo_to(output, b)) {
-                        Self::echo_to(&mut self.to_slave, byte);
-                        self.received = self.received.wrapping_add(1);
-                    }
-                    if self.terminal.take_signal().is_some() && attrs.c_lflag & NOFLSH == 0 {
-                        self.to_slave.consume(self.to_slave.queued_bytes());
-                        output.consume(output.queued_bytes());
-                    }
-                    count += 1;
-                }
-                self.resume_echo();
-                count
-            }
+            End::Master if self.master_output_stopped => return Err(EAGAIN),
+            End::Master => return self.write_master(input),
             End::Slave => {
                 self.resume_echo();
                 let output = &mut self.to_master;
@@ -405,6 +457,38 @@ impl Pair {
             }
         };
         if written == 0 { Err(EAGAIN) } else { Ok(written) }
+    }
+
+    fn write_master(&mut self, input: &[u8]) -> Result<usize, u32> {
+        if self.canonical() {
+            return self.write_canonical(input);
+        }
+        let attrs = self.terminal.attrs;
+        if attrs.c_iflag == 0 && attrs.c_lflag & (ECHO | ISIG) == 0 {
+            let count = self.to_slave.write(input, false, true, true).expect("nonblocking PTY queue")?;
+            self.received = self.received.wrapping_add(count as u32);
+            return Ok(count);
+        }
+        let mut count = 0;
+        for &byte in input {
+            if self.to_slave.queued_bytes() == CAPACITY
+                || CAPACITY - self.to_master.queued_bytes() < self.terminal.pty_echo_space(byte)
+            {
+                break;
+            }
+            let output = &mut self.to_master;
+            if let Some(byte) = self.terminal.pty_raw_input(byte, &mut |b| Self::echo_to(output, b)) {
+                Self::echo_to(&mut self.to_slave, byte);
+                self.received = self.received.wrapping_add(1);
+            }
+            if self.terminal.take_signal().is_some() && attrs.c_lflag & NOFLSH == 0 {
+                self.to_slave.consume(self.to_slave.queued_bytes());
+                output.consume(output.queued_bytes());
+            }
+            count += 1;
+        }
+        self.resume_echo();
+        if count == 0 { Err(EAGAIN) } else { Ok(count) }
     }
 }
 

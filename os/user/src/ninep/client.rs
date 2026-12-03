@@ -345,6 +345,21 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
                     out.u32(4)?;
                     out.u32(count)
                 }
+                PtyControl::WindowSize => out.u32(5),
+                PtyControl::SetWindowSize(size) => {
+                    out.u32(6)?;
+                    out.u32(size.encode())
+                }
+                PtyControl::Flush { queue } => {
+                    out.u32(7)?;
+                    out.u32(queue)
+                }
+                PtyControl::Flow { action } => {
+                    out.u32(8)?;
+                    out.u32(action)
+                }
+                PtyControl::Drain => out.u32(9),
+                PtyControl::SendBreak => out.u32(10),
             }
         })?;
         let value = reply.u32().ok_or(EPROTO)?;
