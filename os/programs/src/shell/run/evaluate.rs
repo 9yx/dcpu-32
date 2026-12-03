@@ -16,8 +16,8 @@ impl Shell<'_> {
             return self.eval_limit(!fatal);
         }
 
-        let input = || CommandInput::Bytes(source[..len].iter());
-        match self.read_input(input(), false, interactive, InputPass::Validate) {
+        let input = |echo_input| CommandInput::Bytes { bytes: source[..len].iter(), echo_input };
+        match self.read_input(input(false), false, interactive, InputPass::Validate) {
             Flow::Continue | Flow::Empty => (),
             Flow::Exit if !fatal => return Flow::Continue,
             flow => return flow,
@@ -25,7 +25,7 @@ impl Shell<'_> {
 
         let previous = core::mem::replace(&mut self.evaluating, true);
         self.execution_depth += 1;
-        let flow = self.read_commands(input(), false, interactive);
+        let flow = self.read_commands(input(true), false, interactive);
         self.execution_depth -= 1;
         self.evaluating = previous;
         if flow == Flow::Empty {

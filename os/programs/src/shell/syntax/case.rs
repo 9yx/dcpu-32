@@ -77,12 +77,17 @@ impl<'a> CaseArms<'a> {
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
+    pub(in crate::shell) fn expand_subject(
+        &self, expansion: &mut Expansion<'_>, subject: &mut [u8],
+    ) -> Result<usize, Error> {
+        decode(self.subject, 0, expansion, subject, None).map(|(_, length)| length)
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
     #[inline(never)]
     pub(in crate::shell) fn select(
-        &mut self, expansion: &mut Expansion<'_>,
+        &mut self, subject: &[u8], expansion: &mut Expansion<'_>,
     ) -> Result<Option<CaseArm<'a>>, Error> {
-        let mut subject = [0; MAX_LINE];
-        let (_, length) = decode(self.subject, 0, expansion, &mut subject, None)?;
         let mut bytes = [0; MAX_LINE];
         let mut quoted = [0; MAX_LINE.div_ceil(8)];
         while let Some(arm) = self.next()? {
@@ -90,7 +95,7 @@ impl<'a> CaseArms<'a> {
             while at < arm.patterns.len() {
                 quoted.fill(0);
                 let (end, used) = decode(arm.patterns, at, expansion, &mut bytes, Some(&mut quoted))?;
-                if pattern::Pattern::new(&bytes[..used], &quoted).matches(&subject[..length]) {
+                if pattern::Pattern::new(&bytes[..used], &quoted).matches(subject) {
                     return Ok(Some(arm));
                 }
                 let separator = skip_layout(arm.patterns, end, false);

@@ -584,7 +584,7 @@ impl Pipeline {
         self.stages[index].capture_status
     }
 
-    pub fn args(&self, index: usize) -> impl ExactSizeIterator<Item = &[u8]> {
+    pub fn args(&self, index: usize) -> impl ExactSizeIterator<Item = &[u8]> + Clone {
         let stage = self.stages[index];
         self.words[stage.first..stage.end].iter().map(|word| word.get(&self.text))
     }
@@ -1297,7 +1297,10 @@ mod tests {
         let pipeline = Pipeline::parse(source, 0).unwrap();
         let Compound::Case(mut case) = Compound::parse(pipeline.compound(0, source).unwrap(), None).unwrap()
             else { panic!("expected case stage"); };
-        let arm = case.select(&mut Expansion::new(0, None)).unwrap().unwrap();
+        let mut expansion = Expansion::new(0, None);
+        let mut subject = [0; MAX_LINE];
+        let length = case.expand_subject(&mut expansion, &mut subject).unwrap();
+        let arm = case.select(&subject[..length], &mut expansion).unwrap().unwrap();
         assert_eq!(arm.body.trim_ascii(), b"pwd");
         assert!(arm.fall_through);
         let arm = case.next().unwrap().unwrap();

@@ -54,6 +54,8 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub errexit: bool,
     pub nounset: bool,
     pub testing_status: bool,
+    pub verbose: bool,
+    pub xtrace: bool,
     pub variables: &'a mut Bindings<'env>,
     pub command_depth: u8,
     pub source_depth: u8,
@@ -109,6 +111,8 @@ pub(super) struct Expansion<'a> {
     pub nounset: bool,
     pub testing_status: bool,
     pub allexport: bool,
+    pub verbose: bool,
+    pub xtrace: bool,
     pub checking: bool,
     pub wordexp: Option<WordExpansion>,
     pub parameter_error: Option<fn(&[u8], &[u8])>,
@@ -129,7 +133,7 @@ impl<'a> Expansion<'a> {
         Self {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, errexit: false,
-            nounset: false, testing_status: false, allexport: false,
+            nounset: false, testing_status: false, allexport: false, verbose: false, xtrace: false,
             checking: false,
             variables: Bindings::Read(View::EMPTY), wordexp: None, parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
@@ -153,6 +157,7 @@ impl<'a> Expansion<'a> {
             name: self.name, pid: self.pid, values: self.values,
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, pipefail: self.pipefail,
             errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
+            verbose: self.verbose, xtrace: self.xtrace,
             variables: &mut self.variables, command_depth: self.command_depth, source_depth: self.source_depth,
             function_depth: self.function_depth,
             evaluating: self.evaluating,
@@ -208,6 +213,7 @@ impl<'a> Expansion<'a> {
                 for (enabled, flag) in [
                     (self.allexport, b'a'), (self.noclobber, b'C'), (self.errexit, b'e'),
                     (self.noglob, b'f'), (self.interactive, b'i'), (self.nounset, b'u'),
+                    (self.verbose, b'v'), (self.xtrace, b'x'),
                 ] {
                     if enabled {
                         buffer[used] = flag;

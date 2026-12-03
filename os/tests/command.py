@@ -159,6 +159,8 @@ set -o pipefail
 set +o errexit
 set +o nounset
 set +o allexport
+set +o verbose
+set +o xtrace
 argument=kept
 set: cannot write options
 closed=1
@@ -256,7 +258,7 @@ exit
             archive.addfile(entry, BytesIO(contents))
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
     for image in images:
-        result = run([emulator, "run", image, "300000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "320000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

@@ -8,6 +8,7 @@ mod command;
 mod read;
 pub(super) mod traps;
 mod wordexp;
+mod trace;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{directory, pathname};
 use super::foreground::{self, Launch, Terminal};
@@ -86,7 +87,7 @@ impl Flow {
 }
 
 enum CommandInput<'a> {
-    Bytes(core::slice::Iter<'a, u8>),
+    Bytes { bytes: core::slice::Iter<'a, u8>, echo_input: bool },
     Descriptor(i32),
     File(source::FileInput),
 }
@@ -98,9 +99,13 @@ enum InputPass {
 }
 
 impl CommandInput<'_> {
+    fn echoes_input(&self) -> bool {
+        !matches!(self, Self::Bytes { echo_input: false, .. })
+    }
+
     fn byte(&mut self) -> Result<Option<u8>, u32> {
         match self {
-            Self::Bytes(bytes) => Ok(bytes.next().copied()),
+            Self::Bytes { bytes, .. } => Ok(bytes.next().copied()),
             Self::Descriptor(fd) => read_byte(*fd),
             Self::File(file) => file.byte(),
         }
@@ -120,10 +125,12 @@ struct ShortOptions {
     errexit: bool,
     noglob: bool,
     nounset: bool,
+    verbose: bool,
+    xtrace: bool,
 }
 
 impl ShortOptions {
-    const FLAGS: &'static [u8] = b"aCefu";
+    const FLAGS: &'static [u8] = b"aCefuvx";
 
     fn apply(&mut self, word: &[u8]) -> bool {
         let [sign @ (b'-' | b'+'), flags @ ..] = word else { return false };
@@ -143,6 +150,8 @@ impl ShortOptions {
             b'e' => &mut self.errexit,
             b'f' => &mut self.noglob,
             b'u' => &mut self.nounset,
+            b'v' => &mut self.verbose,
+            b'x' => &mut self.xtrace,
             _ => unreachable!("validated short shell option"),
         };
         *option = enabled;
@@ -155,6 +164,8 @@ impl ShortOptions {
             b"errexit" => b'e',
             b"noglob" => b'f',
             b"nounset" => b'u',
+            b"verbose" => b'v',
+            b"xtrace" => b'x',
             _ => return false,
         };
         self.set(flag, enabled);
@@ -276,6 +287,8 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         pipefail,
         errexit: short.errexit,
         nounset: short.nounset,
+        verbose: short.verbose,
+        xtrace: short.xtrace,
         testing_status: false,
         status_tested: false,
         terminal: None,
@@ -300,7 +313,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         return 1;
     }
     let status = match invocation {
-        Invocation::Script(script) => shell.script(script, pass),
+        Invocation::Script(script) => shell.script(script, pass, true),
         Invocation::File(file) => shell.file(file, pass),
         Invocation::Stdin(prompt) => shell.stream(0, prompt, pass),
     };
@@ -317,7 +330,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-aCefu] [-n] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
+    diagnostic(NAME, b"", b"usage: sh [-aCefuvx] [-n] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
@@ -329,6 +342,8 @@ struct Shell<'a> {
     pipefail: bool,
     errexit: bool,
     nounset: bool,
+    verbose: bool,
+    xtrace: bool,
     testing_status: bool,
     // The last status can come from an exempt command inside a compound list.
     status_tested: bool,
@@ -363,7 +378,7 @@ impl Shell<'_> {
             name: self.name, pid: self.pid, values: self.parameters.view(),
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
             pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
-            allexport, checking: false, wordexp: None,
+            allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, wordexp: None,
             variables,
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
             user_home: Some(if evaluate {
@@ -392,8 +407,8 @@ impl Shell<'_> {
         self.status
     }
 
-    fn script(&mut self, script: &[u8], pass: InputPass) -> u8 {
-        self.read_input(CommandInput::Bytes(script.iter()), false, false, pass);
+    fn script(&mut self, script: &[u8], pass: InputPass, echo_input: bool) -> u8 {
+        self.read_input(CommandInput::Bytes { bytes: script.iter(), echo_input }, false, false, pass);
         self.status
     }
 
@@ -416,14 +431,20 @@ impl Shell<'_> {
         self.status
     }
 
-    #[inline(never)]
     fn prompt(&mut self, name: &[u8], default: &[u8], temporary: Option<&Edits>) {
+        self.with_prompt(name, default, temporary, |text| { let _ = write_all(2, text); });
+    }
+
+    #[inline(never)]
+    fn with_prompt(
+        &mut self, name: &[u8], default: &[u8], temporary: Option<&Edits>, emit: impl FnOnce(&[u8]),
+    ) {
         let mut expansion = self.expansion(false, None, None);
         let Bindings::Read(view) = expansion.variables else { unreachable!() };
         let view = temporary.map_or(view, |edits| view.with(edits));
         expansion.variables = Bindings::Read(view);
         let Some(template) = view.value(name) else {
-            let _ = write_all(2, default);
+            emit(default);
             return;
         };
         let mut output = [0; MAX_LINE];
@@ -431,7 +452,7 @@ impl Shell<'_> {
             Ok(len) => &output[..len],
             Err(_) => template,
         };
-        let _ = write_all(2, text);
+        emit(text);
     }
 
     fn read_commands(&mut self, input: CommandInput<'_>, prompt: bool, interactive: bool) -> Flow {
@@ -457,8 +478,13 @@ impl Shell<'_> {
             let mut used = 0;
             loop {
                 let mut overflow = false;
+                let mut input_trace = (self.verbose && input.echoes_input()).then(trace::Input::new);
                 let eof = loop {
-                    match input.byte() {
+                    let byte = input.byte();
+                    if let (Some(trace), Ok(Some(byte))) = (&mut input_trace, &byte) {
+                        trace.push(*byte);
+                    }
+                    match byte {
                         Ok(None) => break true,
                         Ok(Some(b'\n')) => break false,
                         Ok(Some(byte)) => match command_line.get_mut(used) {
@@ -488,6 +514,7 @@ impl Shell<'_> {
                         }
                     }
                 };
+                drop(input_trace);
                 if interactive && self.interrupted() {
                     let _ = write_all(2, b"\n");
                     if !prompt {
@@ -665,7 +692,13 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_case(&mut self, mut case: CaseArms<'_>, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
-        let mut selected = case.select(&mut self.expansion(true, None, here))?;
+        let mut subject = [0; MAX_LINE];
+        let length = case.expand_subject(&mut self.expansion(true, None, here), &mut subject)?;
+        let subject = &subject[..length];
+        if self.xtrace {
+            self.trace_words(Some(2), [b"case".as_slice(), subject, b"in"].into_iter());
+        }
+        let mut selected = case.select(subject, &mut self.expansion(true, None, here))?;
         let mut result = (0, false);
         while let Some(arm) = selected {
             result = if arm.body.is_empty() {
@@ -729,6 +762,9 @@ impl Shell<'_> {
             .ok_or(Error::Limit)?;
         let lookup = (!self.noglob).then_some(pathname::lookup as super::syntax::PathLookup);
         items.load(spec.words, &mut self.expansion(true, None, here), lookup)?;
+        if self.xtrace {
+            self.trace_words(Some(2), [b"for".as_slice(), spec.name, b"in"].into_iter().chain(items.values()));
+        }
         let mut result = (0, false);
         for value in items.values() {
             if interactive && self.interrupted() {
@@ -907,6 +943,9 @@ impl Shell<'_> {
                 let keep_redirects = builtin == Some(b"exec");
                 let wrapped_exec = builtin == Some(b"command")
                     && command::keeps_redirects(pipeline.args(0).skip(1));
+                let trace = trace::Target::new(self.xtrace, || {
+                    pipeline.redirections(0).any(|redirect| redirect.fd == 2)
+                });
                 let mut saved = SavedDescriptors::new();
                 let redirected = redirection::apply(pipeline.redirects(0), self.noclobber,
                     |fd| if keep_redirects { Ok(()) } else { saved.save(fd) },
@@ -920,9 +959,12 @@ impl Shell<'_> {
                         });
                     } else {
                         let result = if let Some(name) = builtin.filter(|name| has_assignments && !is_special_builtin(name)) {
-                            self.temporary_builtin(name, args, terminal, assignments, here)
+                            self.temporary_builtin(name, args, terminal, assignments, here, trace.fd)
                         } else {
-                            self.assign(assignments, keep_redirects, here).map(|capture_status| {
+                            self.assign(assignments, keep_redirects, here, trace.fd).map(|capture_status| {
+                                if command.is_some() {
+                                    self.trace_words(trace.fd, pipeline.args(0));
+                                }
                                 if let Some(name) = function {
                                     self.invoke_function(name, args, terminal, interactive)
                                 } else if let Some(name) = builtin {
@@ -1062,7 +1104,10 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn assign<'a>(&mut self, words: impl ExactSizeIterator<Item = &'a [u8]>, export: bool, here: Option<Here<'_>>) -> Result<Option<u8>, Error> {
+    fn assign<'a>(
+        &mut self, words: impl ExactSizeIterator<Item = &'a [u8]>, export: bool,
+        here: Option<Here<'_>>, trace_fd: Option<i32>,
+    ) -> Result<Option<u8>, Error> {
         if words.len() == 0 {
             return Ok(None);
         }
@@ -1072,6 +1117,7 @@ impl Shell<'_> {
             let mut expansion = self.expansion(true, None, here);
             let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;
             capture_status = expansion.capture_status.or(capture_status);
+            self.trace_assignment(trace_fd, name, value);
             self.variables.assign(name, value, export)?;
         }
         Ok(capture_status)
@@ -1079,8 +1125,9 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn temporary_builtin<'a, 'b>(
-        &mut self, name: &[u8], args: impl Iterator<Item = &'a [u8]>,
-        terminal: Option<Terminal>, assignments: impl Iterator<Item = &'b [u8]>, here: Option<Here<'_>>,
+        &mut self, name: &'a [u8], args: impl Iterator<Item = &'a [u8]> + Clone,
+        terminal: Option<Terminal>, assignments: impl Iterator<Item = &'b [u8]>,
+        here: Option<Here<'_>>, trace_fd: Option<i32>,
     ) -> Result<Flow, Error> {
         let mut edits = Edits::new();
         let mut buffer = [0; MAX_LINE];
@@ -1088,7 +1135,9 @@ impl Shell<'_> {
             let mut expansion = self.expansion(true, Some(&mut edits), here);
             let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;
             expansion.variables.assign(name, value, true)?;
+            self.trace_assignment(trace_fd, name, value);
         }
+        self.trace_words(trace_fd, core::iter::once(name).chain(args.clone()));
         Ok(self.builtin(name, args, terminal, Some(&edits), self.interactive))
     }
 
@@ -1175,6 +1224,7 @@ impl Shell<'_> {
         let mut short = ShortOptions {
             allexport: self.variables.allexport, noclobber: self.noclobber,
             errexit: self.errexit, noglob: self.noglob, nounset: self.nounset,
+            verbose: self.verbose, xtrace: self.xtrace,
         };
         let mut pipefail = self.pipefail;
         let mut applied_option = false;
@@ -1217,11 +1267,13 @@ impl Shell<'_> {
         self.pipefail = pipefail;
         self.errexit = short.errexit;
         self.nounset = short.nounset;
+        self.verbose = short.verbose;
+        self.xtrace = short.xtrace;
         if list_options {
             for (name, enabled) in [
                 (b"noclobber\n".as_slice(), short.noclobber), (b"noglob\n", short.noglob),
                 (b"pipefail\n", pipefail), (b"errexit\n", short.errexit), (b"nounset\n", short.nounset),
-                (b"allexport\n", short.allexport),
+                (b"allexport\n", short.allexport), (b"verbose\n", short.verbose), (b"xtrace\n", short.xtrace),
             ] {
                 let prefix = if enabled { b"set -o " } else { b"set +o " };
                 if write_all(1, prefix).and_then(|_| write_all(1, name)).is_err() {
@@ -1479,6 +1531,9 @@ impl Shell<'_> {
             self.define_function(name, body, here, false);
             exit(i32::from(self.status));
         }
+        let trace = trace::Target::new(self.xtrace, || {
+            pipeline.redirections(stage).any(|redirect| redirect.fd == 2)
+        });
         let document_status = match redirection::apply(pipeline.redirects(stage), self.noclobber,
             |_| Ok(()), |fd, key| self.install_document(fd, key, here))
         {
@@ -1504,6 +1559,7 @@ impl Shell<'_> {
             pipeline.assignments(stage, line),
             !function && command.is_some_and(|name| name == b"exec" || !is_special_builtin(name)),
             here,
+            trace.fd,
         ) {
             Ok(status) => status,
             Err(error) => {
@@ -1514,6 +1570,8 @@ impl Shell<'_> {
         let Some(command) = command else {
             exit(i32::from(capture_status.or(document_status).or(pipeline.capture_status(stage)).unwrap_or(0)));
         };
+        self.trace_words(trace.fd, pipeline.args(stage));
+        drop(trace);
         if function {
             self.enter_job_subshell();
             self.invoke_function(command, args, None, false);
