@@ -478,6 +478,7 @@ impl<T: Tree> Session<T> {
                         gid: body.u32().ok_or(EINVAL)?,
                     },
                     Some(2) => PtyControl::Unlock,
+                    Some(3) => PtyControl::Events,
                     _ => return Err(EINVAL),
                 };
                 if !body.done() || payload.len() < 4 { return Err(EINVAL); }

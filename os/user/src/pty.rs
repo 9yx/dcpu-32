@@ -5,7 +5,7 @@ const PAIRS: usize = 8;
 const ID_MASK: u32 = 0x0fff_ffff;
 pub(crate) const SLAVE_PREFIX: &[u8] = b"/dev/pts/";
 pub(crate) const NAME_CAPACITY: usize = SLAVE_PREFIX.len() + ID_MASK.ilog10() as usize + 2;
-const MASTER_DEVICE: u32 = 0x2000_0000;
+pub(crate) const MASTER_DEVICE: u32 = 0x2000_0000;
 const SLAVE_DEVICE: u32 = 0x3000_0000;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -34,6 +34,10 @@ impl PtyId {
         (number != 0 && number <= ID_MASK).then_some(Self(number))
     }
 
+    pub(crate) fn is_pty_device(device: u32) -> bool {
+        matches!(device & !ID_MASK, MASTER_DEVICE | SLAVE_DEVICE)
+    }
+
     pub(crate) fn device(self, end: End) -> u32 {
         match end {
             End::Master => MASTER_DEVICE | self.0,
@@ -47,6 +51,7 @@ pub enum PtyControl {
     Name,
     Grant { uid: u32, gid: u32 },
     Unlock,
+    Events,
 }
 
 #[derive(Clone, Copy)]
@@ -94,16 +99,41 @@ impl Pair {
         Ok(())
     }
 
+    fn peer_hung_up(&self, end: End) -> bool {
+        match end {
+            End::Master => self.opened_slave && self.slaves == 0,
+            End::Slave => !self.master,
+        }
+    }
+
+    pub(crate) fn poll_events(&self, end: End) -> i16 {
+        use crate::{pipe::End as PipeEnd, poll::{POLLHUP, READ_EVENTS}};
+        if self.peer_hung_up(end) {
+            // A read can drain pending bytes or immediately return EOF or EIO.
+            return READ_EVENTS | POLLHUP;
+        }
+        let (input, output) = match end {
+            End::Master => (&self.to_master, &self.to_slave),
+            End::Slave => (&self.to_slave, &self.to_master),
+        };
+        input.poll_events(PipeEnd::Read) | output.poll_events(PipeEnd::Write)
+    }
+
     pub(crate) fn read(&mut self, end: End, output: &mut [u8]) -> Result<usize, u32> {
         if output.is_empty() {
             return Ok(0);
         }
-        let (queue, hangup) = match end {
-            End::Master => (&mut self.to_master, (self.opened_slave && self.slaves == 0).then_some(Err(EIO))),
-            End::Slave => (&mut self.to_slave, (!self.master).then_some(Ok(0))),
+        let hung_up = self.peer_hung_up(end);
+        let queue = match end {
+            End::Master => &mut self.to_master,
+            End::Slave => &mut self.to_slave,
         };
         if queue.queued_bytes() == 0 {
-            return hangup.unwrap_or(Err(EAGAIN));
+            return match (hung_up, end) {
+                (true, End::Master) => Err(EIO),
+                (true, End::Slave) => Ok(0),
+                (false, _) => Err(EAGAIN),
+            };
         }
         queue.read(output, true, true).expect("nonblocking PTY queue")
     }
@@ -112,10 +142,12 @@ impl Pair {
         if input.is_empty() {
             return Ok(0);
         }
+        if self.peer_hung_up(end) {
+            return Err(EIO);
+        }
         let queue = match end {
-            End::Master if !self.opened_slave || self.slaves != 0 => &mut self.to_slave,
-            End::Slave if self.master => &mut self.to_master,
-            _ => return Err(EIO),
+            End::Master => &mut self.to_slave,
+            End::Slave => &mut self.to_master,
         };
         queue.write(input, false, true, true).expect("nonblocking PTY queue")
     }

@@ -684,6 +684,18 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(console)
     }
 
+    pub(crate) fn pty_poll(&mut self, node: Node) -> Option<i16> {
+        use crate::{poll::POLLERR, pty::{PtyControl, PtyId}};
+        let Node::Remote(stat, Some(_)) = node else { return None };
+        if !node.is_device_mount() || stat.st_mode & S_IFMT != crate::stat::S_IFCHR
+            || !PtyId::is_pty_device(stat.st_rdev)
+        {
+            return None;
+        }
+        Some(self.pty_control(node, PtyControl::Events).ok()
+            .and_then(|events| i16::try_from(events).ok()).unwrap_or(POLLERR))
+    }
+
     pub(crate) fn user_message_poll(&mut self, node: Node, readable: bool) -> Option<i16> {
         use crate::poll::{POLLERR, POLLHUP, POLLOUT, READ_EVENTS};
         use crate::session_messages::USER_EVENT_RDEV;

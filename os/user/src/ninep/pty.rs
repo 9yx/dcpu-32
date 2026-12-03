@@ -3,7 +3,7 @@ use super::{devices::device_statistics, DirectoryEntry, Qid, StatFs, Tree};
 use crate::{
     dirent::{DT_CHR, DT_DIR},
     filesystem::DEV_MOUNT_ID,
-    pty::{End, PtyControl, PtyId, Ptys},
+    pty::{End, PtyControl, PtyId, Ptys, MASTER_DEVICE},
     stat::{Stat, S_IFCHR, S_IFDIR},
     EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
 };
@@ -86,7 +86,11 @@ impl Tree for PtyExport {
         let inode = self.qid(node).path;
         match node {
             PtyNode::Root | PtyNode::Slaves => Stat::device(DEV_MOUNT_ID, inode, S_IFDIR | 0o755),
-            PtyNode::Multiplexer => Stat::device(DEV_MOUNT_ID, inode, S_IFCHR | 0o666),
+            PtyNode::Multiplexer => {
+                let mut stat = Stat::device(DEV_MOUNT_ID, inode, S_IFCHR | 0o666);
+                stat.st_rdev = MASTER_DEVICE;
+                stat
+            }
             PtyNode::Master(id) => {
                 let mut stat = self.stat(PtyNode::Multiplexer);
                 stat.st_rdev = id.device(End::Master);
@@ -178,11 +182,13 @@ impl Tree for PtyExport {
     }
 
     fn pty_control(&mut self, node: PtyNode, control: PtyControl) -> Result<u32, u32> {
-        let PtyNode::Master(id) = node else { return Err(crate::ENOTTY); };
-        match control {
-            PtyControl::Name => self.0.master_mut(id).map(|_| id.number()),
-            PtyControl::Grant { uid, gid } => self.grant(id, uid, gid).map(|()| 0),
-            PtyControl::Unlock => self.unlock(id).map(|()| 0),
+        let (id, end) = stream(node).map_err(|_| crate::ENOTTY)?;
+        match (control, end) {
+            (PtyControl::Events, _) => self.0.get(id).map(|pair| pair.poll_events(end) as u32),
+            (PtyControl::Name, End::Master) => self.0.master_mut(id).map(|_| id.number()),
+            (PtyControl::Grant { uid, gid }, End::Master) => self.grant(id, uid, gid).map(|()| 0),
+            (PtyControl::Unlock, End::Master) => self.unlock(id).map(|()| 0),
+            (_, End::Slave) => Err(crate::ENOTTY),
         }
     }
 
@@ -233,6 +239,7 @@ fn stream(node: PtyNode) -> Result<(PtyId, End), u32> {
 mod tests {
     use super::*;
     use crate::{ninep::{Client, Fid, Session, Walk}, EACCES, EAGAIN, EIO, ENOSPC};
+    use crate::poll::{POLLHUP, POLLOUT, READ_EVENTS};
     use core::cell::RefCell;
 
     fn walked(
@@ -273,6 +280,11 @@ mod tests {
         let slave_fid = walked(&mut client, root, &[b"pts", name]);
         let stale_fid = walked(&mut client, root, &[b"pts", name]);
         assert_eq!(client.open(slave_fid, O_RDWR), Err(EACCES));
+        assert_eq!(client.pty_control(master, PtyControl::Events), Ok(POLLOUT as u32));
+        let mut unopened = master;
+        unopened.fid = stale_fid;
+        assert_eq!(client.pty_control(unopened, PtyControl::Events), Err(crate::EBADF));
+        assert_eq!(client.pty_control(directory, PtyControl::Events), Err(crate::ENOTTY));
         assert_eq!(client.pty_control(master, PtyControl::Name), Ok(id.number()));
         assert_eq!(client.pty_control(master, PtyControl::Grant { uid: 17, gid: 23 }), Ok(0));
         assert_eq!(client.open(slave_fid, O_RDWR), Err(EACCES));
@@ -295,6 +307,8 @@ mod tests {
             assert_eq!(client.write(master, 0, &block), Ok(block.len()));
         }
         assert_eq!(client.write(master, 0, b"full"), Err(EAGAIN));
+        assert_eq!(client.pty_control(master, PtyControl::Events), Ok(0));
+        assert_eq!(client.pty_control(slave, PtyControl::Events), Ok((READ_EVENTS | POLLOUT) as u32));
         let mut read_block = [0; 256];
         for _ in 0..blocks {
             assert_eq!(client.read(slave, 0, &mut read_block), Ok(read_block.len()));
@@ -317,6 +331,8 @@ mod tests {
         assert_eq!(client.read(slave, 0, &mut bytes), Ok(3));
         assert_eq!(&bytes[..3], b"end");
         assert_eq!(client.read(slave, 0, &mut bytes), Ok(0));
+        assert_eq!(client.pty_control(slave, PtyControl::Events), Ok((READ_EVENTS | POLLHUP) as u32));
+        assert_eq!(client.pty_control(master, PtyControl::Events), Err(crate::EBADF));
         assert_eq!(client.write(slave, 0, b"lost"), Err(EIO));
         client.clunk(slave_fid).unwrap();
 

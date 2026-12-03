@@ -160,6 +160,26 @@ impl<D: BlockDevice> Server<'_, D> {
                         let file = self.files.file(index);
                         if let Some(fifo) = file.fifo {
                             self.files.pipes.get(fifo.queue).fifo_events(fifo.end)
+                        } else if let Some(mut events) = self.fs.pty_poll(file.node) {
+                            if !file.can_read() {
+                                events &= !READ_EVENTS;
+                            }
+                            if !file.can_write() {
+                                events &= !POLLOUT;
+                            } else if events & POLLHUP != 0 {
+                                // Writes to a disconnected PTY fail with EIO.
+                                events |= POLLERR;
+                            }
+                            if select {
+                                // EOF and immediate read/write errors cannot block select().
+                                if !file.can_read() || events & (POLLERR | POLLHUP) != 0 {
+                                    events |= READ_EVENTS;
+                                }
+                                if !file.can_write() || events & (POLLERR | POLLHUP) != 0 {
+                                    events |= POLLOUT;
+                                }
+                            }
+                            events
                         } else if let Some(events) = self.fs.user_message_poll(file.node, file.can_read()) {
                             events | if select && events & (POLLERR | POLLHUP) != 0 { READ_EVENTS } else { 0 }
                         } else {
