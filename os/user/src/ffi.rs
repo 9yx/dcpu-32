@@ -9,6 +9,7 @@ mod command;
 mod ctype;
 mod devctl;
 mod directory;
+mod entropy;
 mod environment;
 mod exec;
 mod glob;

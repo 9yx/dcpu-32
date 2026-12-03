@@ -754,6 +754,29 @@ impl ArchivePort for ArchiveMount<'_> {
         self.client.write_file(file, offset, input)
     }
 
+    fn read_entropy(&mut self, output: &mut [u8]) -> Result<(), u32> {
+        if self.device != DEV_MOUNT_ID {
+            return Err(crate::ENOSYS);
+        }
+        let root = self.root()?;
+        let node = DeviceNode::Entropy;
+        let Walk::Complete { fid, .. } = self.client.walk(root, &[node.name()]).map_err(|error| if error == ENOENT { crate::ENOSYS } else { error })? else {
+            return Err(crate::ENOSYS);
+        };
+        let result = self.client.open(fid, O_RDONLY).and_then(|file| {
+            if file.qid != node.qid() {
+                return Err(crate::ENOSYS);
+            }
+            if self.read_open(file, 0, output)? == output.len() {
+                Ok(())
+            } else {
+                Err(crate::ENOSYS)
+            }
+        });
+        let closed = self.client.clunk(fid);
+        result.and(closed)
+    }
+
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         self.read_open(self.file(handle)?.file, offset, output)
     }
@@ -924,5 +947,49 @@ impl ArchiveMount<'_> {
             progress.advance(cursor)?;
         }
         Ok((written, cursor, false))
+    }
+}
+
+#[cfg(test)]
+mod entropy_tests {
+    extern crate std;
+
+    use super::*;
+    use crate::ninep::{Session, StandardDevices};
+    use std::cell::{Cell, RefCell};
+
+    std::thread_local! {
+        static FAIL: Cell<bool> = const { Cell::new(false) };
+        static SERVER: RefCell<Session<StandardDevices>> = const {
+            RefCell::new(Session::new(StandardDevices::with_entropy(source), 512))
+        };
+    }
+
+    fn source(bytes: &mut [u8]) -> Result<(), u32> {
+        bytes.fill(0x5a);
+        if FAIL.with(Cell::get) { Err(crate::ENOSYS) } else { Ok(()) }
+    }
+
+    fn exchange(frame: &mut [u8], request: usize) -> Result<usize, u32> {
+        let mut reply = [0; 512];
+        let size = SERVER.with(|server| server.borrow_mut().handle(&frame[..request], &mut reply))
+            .map_err(|_| EPROTO)?;
+        frame[..size].copy_from_slice(&reply[..size]);
+        Ok(size)
+    }
+
+    #[test]
+    fn entropy_reads_the_device_export_and_clunks_on_source_failure() {
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::devices(&mut frame, exchange);
+        let mut bytes = [0; crate::protocol::ENTROPY_MAX];
+        FAIL.with(|fail| fail.set(true));
+        for _ in 0..128 {
+            assert_eq!(mount.read_entropy(&mut bytes), Err(crate::ENOSYS));
+            assert_eq!(bytes, [0; crate::protocol::ENTROPY_MAX]);
+        }
+        FAIL.with(|fail| fail.set(false));
+        assert_eq!(mount.read_entropy(&mut bytes), Ok(()));
+        assert_eq!(bytes, [0x5a; crate::protocol::ENTROPY_MAX]);
     }
 }

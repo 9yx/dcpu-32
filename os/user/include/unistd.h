@@ -297,6 +297,8 @@ int chdir(const char *path);
 int fchdir(int fd);
 char *getcwd(char *buf, size_t size);
 
+int getentropy(void *buffer, size_t length);
+
 #ifdef __cplusplus
 }
 #endif

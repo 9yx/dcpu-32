@@ -279,6 +279,9 @@ pub(crate) const MQ_NOTIFY: u32 = 171;
 // THREAD_START carries entry, aligned stack top and argument. Bit 16 requests detach.
 pub(crate) const THREAD_START: u32 = 172;
 pub(crate) const THREAD_EXIT: u32 = 173;
+// Y is the size of the writable caller grant.
+pub(crate) const GETENTROPY_BUFFER: u32 = 174;
+pub(crate) const ENTROPY_MAX: usize = 256;
 pub(crate) const MQ_NOTIFY_REMOVE: u32 = u32::MAX;
 // Timed transfers pack the fd and value into one word, then carry
 // the absolute deadline in microseconds. The all-ones deadline means EINVAL

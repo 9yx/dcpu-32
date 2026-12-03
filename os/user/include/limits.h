@@ -83,6 +83,7 @@
 #define ARG_MAX 5128
 #define CHILD_MAX 25
 #define DELAYTIMER_MAX INT_MAX
+#define GETENTROPY_MAX 256
 #define HOST_NAME_MAX 255
 #define LOGIN_NAME_MAX 256
 #define NZERO 20

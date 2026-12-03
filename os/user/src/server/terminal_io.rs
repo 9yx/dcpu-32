@@ -282,7 +282,7 @@ mod tests {
 
         std::thread_local! {
             static NAMESPACE: RefCell<Session<StandardDevices>> =
-                const { RefCell::new(Session::new(StandardDevices, 512)) };
+                const { RefCell::new(Session::new(StandardDevices::EMPTY, 512)) };
         }
         fn exchange(frame: &mut [u8], len: usize) -> Result<usize, u32> {
             let mut output = [0; 512];

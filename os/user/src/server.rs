@@ -479,7 +479,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | FCHMOD | CHMODAT | FACCESSAT | FCHOWN | FCHOWNAT | FUTIMENS | UTIMENSAT
             | TRUNCATE | FTRUNCATE | FALLOCATE | FADVISE | FSYNC | SYNC
             | MAP_SHARED_FILE | PUBLISH_FILE_MAPPING | MSYNC | TMPFILE | SHM_OPEN | SHM_UNLINK | SEM_OPEN | SEM_UNLINK
-            | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
+            | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | GETENTROPY_BUFFER | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKFIFOAT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR)
@@ -1379,6 +1379,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             READLINKAT_FETCH if header == READLINKAT_FETCH => {
                 self.readlink_at(caller, fd as i32, hi as usize)
             }
+            GETENTROPY_BUFFER if [header, fd, lo] == [GETENTROPY_BUFFER, 0, 0] => {
+                self.getentropy(caller, hi as usize)
+            }
             GETCWD if header == GETCWD => self.getcwd(caller, hi as usize),
             MOUNT_POINTS if header == MOUNT_POINTS && fd == 0 => self.mount_points(caller, hi as usize),
             REALPATH if header == REALPATH || header == REALPATH | REALPATH_ALLOW_MISSING => {
@@ -2159,6 +2162,20 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         (self.copy_caller)(caller, canonical)?;
         Ok(canonical.len() as u32)
+    }
+
+    fn getentropy(&mut self, caller: u32, length: usize) -> Result<u32, u32> {
+        if length > ENTROPY_MAX {
+            return Err(EINVAL);
+        }
+        if length == 0 {
+            return Ok(0);
+        }
+        let mut bytes = [0; ENTROPY_MAX];
+        let output = &mut bytes[..length];
+        self.fs.read_entropy(output)?;
+        (self.copy_caller)(caller, output)?;
+        Ok(length as u32)
     }
 
     fn getcwd(&mut self, caller: u32, size: usize) -> Result<u32, u32> {

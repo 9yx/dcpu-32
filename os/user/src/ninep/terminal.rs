@@ -31,7 +31,7 @@ impl TerminalConnection {
             request: [0; FRAME_BYTES],
             reply: [0; FRAME_BYTES],
             client: ClientState::NEW,
-            server: Session::new(StandardDevices, FRAME_BYTES as u32),
+            server: Session::new(StandardDevices::EMPTY, FRAME_BYTES as u32),
             root: None,
         }
     }

@@ -136,6 +136,10 @@ pub struct MetadataChange {
 
 /// Operations the POSIX service requires from a 9P mount.
 pub trait ArchivePort {
+    fn read_entropy(&mut self, _output: &mut [u8]) -> Result<(), u32> {
+        Err(crate::ENOSYS)
+    }
+
     /// Copy the absolute storage mount path and report whether proc is mounted.
     fn boot_mount(&mut self, _output: &mut [u8]) -> Result<(usize, bool), u32> {
         Err(crate::ENOTSUP)
@@ -702,6 +706,10 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     fn mount(&mut self, devices: bool) -> Result<&mut (dyn ArchivePort + 'a), u32> {
         let mount = if devices { &mut self.devices } else { &mut self.remote };
         mount.as_deref_mut().ok_or(EBADF)
+    }
+
+    pub(crate) fn read_entropy(&mut self, output: &mut [u8]) -> Result<(), u32> {
+        self.devices.as_deref_mut().ok_or(crate::ENOSYS)?.read_entropy(output)
     }
 
     pub(crate) fn close_released(&mut self, released: [u32; 2]) {

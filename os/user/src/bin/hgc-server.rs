@@ -155,6 +155,9 @@ impl FrameSink for Hercules {
     }
 }
 
+#[path = "platform/entropy.rs"]
+mod entropy;
+
 fn run() -> i32 {
     // The graphics service runs once per session and owns this storage.
     let fonts = unsafe { &mut *core::ptr::addr_of_mut!(FONT_STORAGE) };
@@ -164,6 +167,7 @@ fn run() -> i32 {
     let export = GraphicsExport::new(Hercules::start(), || {
         monotonic_micros().map(|micros| (micros / 1_000) as u32)
     })
+        .with_entropy(entropy::fill)
         .with_fonts(fonts)
         .with_registered_messages(messages)
         .with_clipboard(clipboard, staging)

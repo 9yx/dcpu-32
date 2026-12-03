@@ -50,6 +50,7 @@ pub trait FrameSink {
 }
 
 pub struct GraphicsExport<'a, D> {
+    standard: StandardDevices,
     display: D,
     // The single writer owns this stream offset until its fid is clunked.
     writer: Option<u64>,
@@ -72,6 +73,7 @@ struct ParallelPort {
 impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     pub const fn new(display: D, message_clock: fn() -> Result<u32, u32>) -> Self {
         Self {
+            standard: StandardDevices::EMPTY,
             display,
             writer: None,
             fonts: None,
@@ -84,6 +86,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             message_clock,
             parallel: None,
         }
+    }
+
+    pub const fn with_entropy(mut self, source: super::EntropySource) -> Self {
+        self.standard = StandardDevices::with_entropy(source);
+        self
     }
 
     pub fn with_fonts(mut self, storage: &'a mut [u8]) -> Self {
@@ -246,7 +253,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     type Node = GraphicsNode;
 
     fn attach(&mut self, user: &[u8], uid: u32, export: &[u8]) -> Result<Self::Node, u32> {
-        StandardDevices.attach(user, uid, export).map(GraphicsNode::Standard)
+        self.standard.attach(user, uid, export).map(GraphicsNode::Standard)
     }
 
     fn walk(&mut self, parent: Self::Node, name: &[u8]) -> Result<Self::Node, u32> {
@@ -267,7 +274,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             b"userwindow" => Ok(GraphicsNode::WindowIdentity),
             b"userevent" => Ok(GraphicsNode::UserEvent),
             b"usersend" => Ok(GraphicsNode::UserSend),
-            _ => StandardDevices.walk(DeviceNode::Root, name).map(GraphicsNode::Standard),
+            _ => self.standard.walk(DeviceNode::Root, name).map(GraphicsNode::Standard),
         }
     }
 
@@ -441,7 +448,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::FontCatalog => {
                 Ok(self.fonts.as_ref().ok_or(ENOENT)?.read(offset, output))
             }
-            GraphicsNode::Standard(node) => StandardDevices.read(node, offset, output),
+            GraphicsNode::Standard(node) => self.standard.read(node, offset, output),
             GraphicsNode::MessageOpen(slot) => {
                 self.messages.as_ref().ok_or(ENOENT)?.read(slot, offset, output)
             }
@@ -591,7 +598,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             return self.messages.as_mut().ok_or(ENOENT)?.write(slot, offset, bytes);
         }
         if let GraphicsNode::Standard(node) = node {
-            return StandardDevices.write(node, offset, bytes);
+            return self.standard.write(node, offset, bytes);
         }
         if node == GraphicsNode::Printer {
             let port = self
@@ -646,7 +653,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn append(&mut self, node: Self::Node, input: &[u8]) -> Result<usize, u32> {
         match node {
-            GraphicsNode::Standard(node) => StandardDevices.append(node, input),
+            GraphicsNode::Standard(node) => self.standard.append(node, input),
             _ => Err(crate::EROFS),
         }
     }
@@ -734,9 +741,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             Some((GraphicsNode::UserEvent, b"userevent")),
             Some((GraphicsNode::UserSend, b"usersend")),
         ];
-        let standard = DeviceNode::CHILDREN.into_iter()
+        let standard = self.standard.children().iter().copied()
             .map(|node| (GraphicsNode::Standard(node), node.name()));
-        let max_offset = (entries.len() + DeviceNode::CHILDREN.len()) as u64;
+        let max_offset = (entries.len() + self.standard.children().len()) as u64;
         for (index, (node, name)) in entries
             .into_iter()
             .flatten()

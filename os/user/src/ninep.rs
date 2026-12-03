@@ -29,7 +29,7 @@ pub use clipboard_control::{
 };
 pub use crate::clipboard::ClipboardOwner;
 pub use viewer_control::{CLIPBOARD_VIEWER_BYTES, CLIPBOARD_VIEWER_PATH, CLIPBOARD_VIEWER_SET_REPLY_BYTES, CLIPBOARD_VIEWER_SET_SYNC};
-pub use devices::StandardDevices;
+pub use devices::{EntropySource, StandardDevices};
 pub use exfat::{ExfatExport, ExfatNodes};
 pub use font_session::{FontRecordHeader, FONT_CATALOG_PATH, FONT_COMMAND_BYTES, FONT_CONTROL_PATH, FONT_RECORD_BYTES};
 pub use graphics::{
