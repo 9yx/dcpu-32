@@ -296,6 +296,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "ed"
+test = false
+bench = false
+
+[[bin]]
 name = "nice"
 test = false
 bench = false

@@ -1,0 +1,778 @@
+use alloc::{format, rc::Rc, vec::Vec};
+use core::ops::Range;
+use dcpu32_user::regex::{CaptureRegex, MatchOptions, Syntax};
+
+pub(super) type Result<T> = core::result::Result<T, &'static str>;
+
+pub(super) trait Io {
+    fn line(&mut self) -> Result<Option<Vec<u8>>>;
+    fn output(&mut self, bytes: &[u8]) -> Result<()>;
+    fn load(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>>;
+    fn save(&mut self, path: &[u8], bytes: &[u8]) -> Result<()>;
+    fn recover_input(&mut self) -> bool;
+}
+
+#[derive(Clone)]
+struct Line {
+    id: u64,
+    bytes: Rc<[u8]>,
+}
+
+#[derive(Clone, Default)]
+struct Buffer {
+    lines: Vec<Line>,
+    current: usize,
+    marks: [Option<u64>; 26],
+    revision: u64,
+}
+
+pub(super) struct Editor<'a> {
+    buffer: Buffer,
+    undo: Option<Buffer>,
+    next_id: u64,
+    revision: u64,
+    saved_revision: u64,
+    warned: bool,
+    silent: bool,
+    prompt: &'a [u8],
+    prompting: bool,
+    filename: Vec<u8>,
+    pattern: Option<CaptureRegex>,
+    replacement: Option<Vec<Replacement>>,
+    error: Option<&'static str>,
+    help: bool,
+    global: bool,
+}
+
+impl<'a> Editor<'a> {
+    pub(super) fn new(silent: bool, prompt: Option<&'a [u8]>) -> Self {
+        Self {
+            buffer: Buffer::default(),
+            undo: None,
+            next_id: 0,
+            revision: 0,
+            saved_revision: 0,
+            warned: false,
+            silent,
+            prompt: prompt.unwrap_or(b"*"),
+            prompting: prompt.is_some(),
+            filename: Vec::new(),
+            pattern: None,
+            replacement: None,
+            error: None,
+            help: false,
+            global: false,
+        }
+    }
+
+    pub(super) fn run(mut self, io: &mut impl Io, file: Option<&[u8]>) -> i32 {
+        if let Some(file) = file {
+            self.filename = file.to_vec();
+            if let Err(message) = self.edit(io, file, true) {
+                if self.report(io, message).is_err() || !io.recover_input() {
+                    return 1;
+                }
+            }
+        }
+        loop {
+            if self.prompting && io.output(self.prompt).is_err() {
+                return 1;
+            }
+            let input = match io.line() {
+                Ok(input) => input,
+                Err(message) => {
+                    let _ = self.report(io, message);
+                    return 1;
+                }
+            };
+            let command = input.as_deref().unwrap_or(b"q");
+            match self.command(io, command) {
+                Ok(true) => return i32::from(self.error.is_some()),
+                Ok(false) => {}
+                Err(message) => {
+                    if self.report(io, message).is_err() || input.is_none() || !io.recover_input() {
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn report(&mut self, io: &mut impl Io, message: &'static str) -> Result<()> {
+        self.error = Some(message);
+        io.output(b"?\n")?;
+        if self.help {
+            output_line(io, message.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, io: &mut impl Io, mut input: &[u8]) -> Result<bool> {
+        let (first, last, count) = self.addresses(&mut input)?;
+        let explicit = count > 0;
+        let (command, args) = input.split_first().map_or((b'\n', &[][..]), |(&cmd, args)| (cmd, args));
+        let current = self.buffer.current;
+        let len = self.buffer.lines.len();
+        if explicit && matches!(command, b'e' | b'E' | b'f' | b'h' | b'H' | b'P' | b'q' | b'Q' | b'u') {
+            return Err("unexpected address");
+        }
+        if self.global && matches!(command, b'a' | b'c' | b'i' | b'e' | b'E' | b'q' | b'Q' | b'u' | b'g' | b'v') {
+            return Err("command is unavailable inside global");
+        }
+        let whole = matches!(command, b'g' | b'v' | b'w');
+        let default = match command {
+            b'r' | b'=' => len,
+            b'\n' if self.global => current,
+            b'\n' => current + 1,
+            _ if whole => len,
+            _ => current,
+        };
+        let end = last.unwrap_or(default);
+        let start = if count >= 2 { first.unwrap_or(end) } else if whole && !explicit {
+            usize::from(len != 0)
+        } else {
+            end
+        };
+        let range = start.saturating_sub(1)..end;
+        let valid = || {
+            if start == 0 || start > end || end > len {
+                Err("invalid line address")
+            } else {
+                Ok(())
+            }
+        };
+        match command {
+            b'a' | b'i' | b'c' => {
+                let display = suffix(args)?;
+                let replaced = match command {
+                    b'c' => { valid()?; range }
+                    b'i' => end.saturating_sub(1)..end.saturating_sub(1),
+                    _ => end..end,
+                };
+                if end > len {
+                    return Err("invalid line address");
+                }
+                let mut lines = Vec::new();
+                while let Some(line) = io.line()? {
+                    if line == b"." {
+                        break;
+                    }
+                    lines.push(self.new_line(line.as_slice()));
+                }
+                let after = replaced.start + lines.len();
+                if !lines.is_empty() || !replaced.is_empty() {
+                    self.changed();
+                    self.buffer.lines.splice(replaced, lines);
+                }
+                self.buffer.current = if command == b'c' && after < self.buffer.lines.len()
+                    && after == start - 1
+                {
+                    after + 1
+                } else {
+                    after
+                };
+                self.print_suffix(io, display)?;
+            }
+            b'd' => {
+                valid()?;
+                let display = suffix(args)?;
+                self.changed();
+                self.buffer.lines.drain(range);
+                self.buffer.current = start.min(self.buffer.lines.len());
+                self.print_suffix(io, display)?;
+            }
+            b'j' => {
+                let display = suffix(args)?;
+                let end = if count < 2 { end.saturating_add(1).min(len) } else { end };
+                if start == 0 || end < start || end > len {
+                    return Err("invalid line address");
+                }
+                if end > start {
+                    let mut joined = Vec::new();
+                    for line in &self.buffer.lines[start - 1..end] {
+                        joined.extend_from_slice(&line.bytes);
+                    }
+                    self.changed();
+                    self.buffer.lines[start - 1].bytes = Rc::from(joined);
+                    self.buffer.lines.drain(start..end);
+                }
+                self.buffer.current = start;
+                self.print_suffix(io, display)?;
+            }
+            b'm' | b't' => {
+                valid()?;
+                let mut args = args;
+                let destination = self.address(&mut args)?.ok_or("missing destination")?;
+                let display = suffix(args)?;
+                if destination > len || (command == b'm' && (start..=end).contains(&destination)) {
+                    return Err("invalid destination");
+                }
+                if command == b'm' {
+                    self.changed();
+                    if destination < start {
+                        self.buffer.lines[destination..end].rotate_right(range.len());
+                        self.buffer.current = destination + range.len();
+                    } else {
+                        self.buffer.lines[range.start..destination].rotate_left(range.len());
+                        self.buffer.current = destination;
+                    }
+                } else {
+                    let sources = self.buffer.lines[range].to_vec();
+                    let copies = sources.into_iter().map(|mut line| {
+                        self.next_id += 1;
+                        line.id = self.next_id;
+                        line
+                    }).collect::<Vec<_>>();
+                    let current = destination + copies.len();
+                    self.changed();
+                    self.buffer.lines.splice(destination..destination, copies);
+                    self.buffer.current = current;
+                }
+                self.print_suffix(io, display)?;
+            }
+            b'k' => {
+                valid()?;
+                let (&mark, rest) = args.split_first().ok_or("missing mark")?;
+                let slot = mark_index(mark)?;
+                let display = suffix(rest)?;
+                self.buffer.marks[slot] = Some(self.buffer.lines[end - 1].id);
+                self.print_suffix(io, display)?;
+            }
+            b'p' | b'n' | b'l' | b'\n' => {
+                valid()?;
+                let display = suffix(args)?.or(Some(if command == b'\n' { b'p' } else { command })).unwrap();
+                self.print(io, range, display)?;
+            }
+            b'=' => {
+                if end > len {
+                    return Err("invalid line address");
+                }
+                let display = suffix(args)?;
+                number_line(io, end)?;
+                self.print_suffix(io, display)?;
+            }
+            b's' => {
+                valid()?;
+                self.substitute(io, range, args)?;
+            }
+            b'g' | b'v' => {
+                valid()?;
+                self.global(io, range, args, command == b'g')?;
+            }
+            b'e' | b'E' | b'f' | b'r' | b'w' => {
+                let args = trim_start(args);
+                if args.first() == Some(&b'!') {
+                    return Err("shell commands are unavailable");
+                }
+                let file = if args.is_empty() { self.filename.clone() } else { args.to_vec() };
+                if file.is_empty() {
+                    return Err("no current file");
+                }
+                match command {
+                    b'f' => {
+                        output_line(io, &file)?;
+                        self.filename = file;
+                    }
+                    b'e' | b'E' => self.edit(io, &file, command == b'E')?,
+                    b'r' => {
+                        if end > len {
+                            return Err("invalid line address");
+                        }
+                        let data = io.load(&file)?.ok_or("file does not exist")?;
+                        let lines = self.file_lines(&data);
+                        if !lines.is_empty() {
+                            self.changed();
+                            self.buffer.current = end + lines.len();
+                            self.buffer.lines.splice(end..end, lines);
+                        }
+                        if self.filename.is_empty() {
+                            self.filename = file;
+                        }
+                        self.count(io, data.len())?;
+                    }
+                    b'w' => {
+                        if !(len == 0 && !explicit) {
+                            valid()?;
+                        }
+                        let mut data = Vec::new();
+                        for line in &self.buffer.lines[range] {
+                            data.extend_from_slice(&line.bytes);
+                            data.push(b'\n');
+                        }
+                        io.save(&file, &data)?;
+                        if start == usize::from(len != 0) && end == len {
+                            self.saved_revision = self.buffer.revision;
+                            self.warned = false;
+                        }
+                        if self.filename.is_empty() {
+                            self.filename = file;
+                        }
+                        self.count(io, data.len())?;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            b'u' => {
+                let display = suffix(args)?;
+                let undo = self.undo.as_mut().ok_or("nothing to undo")?;
+                core::mem::swap(&mut self.buffer, undo);
+                self.warned = false;
+                self.print_suffix(io, display)?;
+            }
+            b'h' | b'H' | b'P' => {
+                let display = suffix(args)?;
+                match command {
+                    b'H' => self.help = !self.help,
+                    b'P' => self.prompting = !self.prompting,
+                    _ => {}
+                }
+                if command == b'h' || (command == b'H' && self.help) {
+                    if let Some(message) = self.error {
+                        output_line(io, message.as_bytes())?;
+                    }
+                }
+                self.print_suffix(io, display)?;
+            }
+            b'q' | b'Q' => {
+                suffix(args)?;
+                if command == b'q' {
+                    self.confirm_discard()?;
+                }
+                return Ok(true);
+            }
+            _ => return Err("unknown command"),
+        }
+        Ok(false)
+    }
+
+    fn addresses(&mut self, input: &mut &[u8]) -> Result<(Option<usize>, Option<usize>, usize)> {
+        let mut last = self.address(input)?;
+        let mut first = None;
+        let mut count = usize::from(last.is_some());
+        while let Some((&separator @ (b',' | b';'), rest)) = trim_start(input).split_first() {
+            let default = if separator == b';' { self.buffer.current } else { 1 };
+            first = Some(last.unwrap_or(default));
+            if separator == b';' {
+                let line = first.unwrap();
+                if line > self.buffer.lines.len() {
+                    return Err("invalid line address");
+                }
+                self.buffer.current = line;
+            }
+            *input = rest;
+            last = self.address(input)?.or(if count == 0 { Some(self.buffer.lines.len()) } else { first });
+            count += 2 - usize::from(count > 0);
+        }
+        *input = trim_start(input);
+        Ok((first, last, count))
+    }
+
+    fn address(&mut self, input: &mut &[u8]) -> Result<Option<usize>> {
+        *input = trim_start(input);
+        let Some((&first, rest)) = input.split_first() else { return Ok(None); };
+        let mut line = match first {
+            b'0'..=b'9' => decimal(input)?.unwrap(),
+            b'.' | b'$' => {
+                *input = rest;
+                if first == b'.' { self.buffer.current } else { self.buffer.lines.len() }
+            }
+            b'\'' => {
+                let (&mark, rest) = rest.split_first().ok_or("missing mark")?;
+                *input = rest;
+                let id = self.buffer.marks[mark_index(mark)?].ok_or("mark is unset")?;
+                self.buffer.lines.iter().position(|line| line.id == id).ok_or("mark is unset")? + 1
+            }
+            b'/' | b'?' => {
+                *input = rest;
+                let (pattern, _) = delimited(input, first, true);
+                self.search(&pattern, first == b'/')?
+            }
+            b'+' | b'-' => self.buffer.current,
+            _ => return Ok(None),
+        };
+        loop {
+            *input = trim_start(input);
+            match input.split_first() {
+                Some((&sign @ (b'+' | b'-'), rest)) => {
+                    *input = trim_start(rest);
+                    let count = decimal(input)?.unwrap_or(1);
+                    line = if sign == b'+' { line.checked_add(count) } else { line.checked_sub(count) }
+                        .ok_or("invalid line address")?;
+                }
+                Some((b'0'..=b'9', _)) => {
+                    line = line.checked_add(decimal(input)?.unwrap()).ok_or("invalid line address")?;
+                }
+                _ => break,
+            }
+        }
+        if line > self.buffer.lines.len() {
+            return Err("invalid line address");
+        }
+        Ok(Some(line))
+    }
+
+    fn set_pattern(&mut self, bytes: &[u8]) -> Result<()> {
+        if !bytes.is_empty() {
+            self.pattern = Some(CaptureRegex::compile(bytes, Syntax::Basic).map_err(|_| "invalid regular expression")?);
+        }
+        self.pattern.as_ref().map(|_| ()).ok_or("no previous regular expression")
+    }
+
+    fn search(&mut self, pattern: &[u8], forward: bool) -> Result<usize> {
+        self.set_pattern(pattern)?;
+        let mut matcher = self.pattern.as_ref().unwrap().matcher().map_err(|_| "cannot prepare regular expression")?;
+        let len = self.buffer.lines.len();
+        let current = self.buffer.current;
+        for offset in 0..len {
+            let index = if forward {
+                (current + offset) % len
+            } else {
+                (current.saturating_sub(1) + len - 1 - offset) % len
+            };
+            if matcher.find_captures_longest(&self.buffer.lines[index].bytes, MatchOptions::default(), &mut [])
+                .map_err(|_| "regular expression failed")?
+            {
+                return Ok(index + 1);
+            }
+        }
+        Err("no match")
+    }
+
+    fn substitute(&mut self, io: &mut impl Io, range: Range<usize>, mut input: &[u8]) -> Result<()> {
+        let (&delimiter, rest) = input.split_first().ok_or("missing substitution")?;
+        if !valid_delimiter(delimiter) {
+            return Err("invalid substitution delimiter");
+        }
+        input = rest;
+        let (pattern, closed) = delimited(&mut input, delimiter, true);
+        if !closed {
+            return Err("missing replacement");
+        }
+        let (replacement, closed) = delimited(&mut input, delimiter, false);
+        let occurrence = decimal(&mut input)?;
+        let all = input.first() == Some(&b'g');
+        if all {
+            input = &input[1..];
+        }
+        if occurrence == Some(0) || (all && occurrence.is_some()) {
+            return Err("invalid occurrence");
+        }
+        let display = suffix(input)?.or(if closed { None } else { Some(b'p') });
+        self.set_pattern(&pattern)?;
+        if replacement != b"%" {
+            self.replacement = Some(replacement_parts(&replacement));
+        }
+        let replacement = self.replacement.as_ref().ok_or("no previous replacement")?;
+        let regex = self.pattern.as_ref().unwrap();
+        let highest = replacement.iter().filter_map(|part| match part {
+            Replacement::Capture(group) => Some(*group),
+            Replacement::Byte(_) => None,
+        }).max().unwrap_or(0);
+        if highest > regex.capture_count() {
+            return Err("invalid back-reference");
+        }
+        let mut matcher = regex.matcher().map_err(|_| "cannot prepare regular expression")?;
+        let mut edits = Vec::new();
+        for index in range {
+            let bytes = &self.buffer.lines[index].bytes;
+            let mut captures: [Option<Range<usize>>; 10] = Default::default();
+            let (mut search, mut copied, mut matches) = (0, 0, 0);
+            let mut nonempty_end = None;
+            let mut output = None::<Vec<u8>>;
+            while search <= bytes.len() {
+                let options = MatchOptions { not_beginning_of_line: search != 0, ..Default::default() };
+                if !matcher.find_captures_longest(&bytes[search..], options, &mut captures[..=highest])
+                    .map_err(|_| "regular expression failed")?
+                {
+                    break;
+                }
+                let whole = captures[0].as_ref().unwrap();
+                let (start, end) = (search + whole.start, search + whole.end);
+                let empty = start == end;
+                if !empty || nonempty_end != Some(start) {
+                    matches += 1;
+                    if matches >= occurrence.unwrap_or(1) {
+                        let output = output.get_or_insert_with(Vec::new);
+                        output.extend_from_slice(&bytes[copied..start]);
+                        for part in replacement {
+                            match *part {
+                                Replacement::Byte(byte) => output.push(byte),
+                                Replacement::Capture(group) => {
+                                    if let Some(span) = &captures[group] {
+                                        output.extend_from_slice(&bytes[search + span.start..search + span.end]);
+                                    }
+                                }
+                            }
+                        }
+                        copied = end;
+                        if !all { break; }
+                    }
+                }
+                if !empty { nonempty_end = Some(end); }
+                search = end + usize::from(empty);
+            }
+            if let Some(mut output) = output {
+                output.extend_from_slice(&bytes[copied..]);
+                edits.push((index, Rc::from(output)));
+            }
+        }
+        if edits.is_empty() {
+            return if self.global { Ok(()) } else { Err("no match") };
+        }
+        self.changed();
+        for (index, bytes) in edits {
+            self.buffer.lines[index].bytes = bytes;
+            self.buffer.current = index + 1;
+        }
+        self.print_suffix(io, display)
+    }
+
+    fn global(&mut self, io: &mut impl Io, range: Range<usize>, mut input: &[u8], positive: bool) -> Result<()> {
+        let (&delimiter, rest) = input.split_first().ok_or("missing regular expression")?;
+        if !valid_delimiter(delimiter) {
+            return Err("invalid global delimiter");
+        }
+        input = rest;
+        let (pattern, _) = delimited(&mut input, delimiter, true);
+        self.set_pattern(&pattern)?;
+        let mut matcher = self.pattern.as_ref().unwrap().matcher().map_err(|_| "cannot prepare regular expression")?;
+        let mut selected = Vec::new();
+        for line in &self.buffer.lines[range] {
+            let matched = matcher.find_captures_longest(&line.bytes, MatchOptions::default(), &mut [])
+                .map_err(|_| "regular expression failed")?;
+            if matched == positive {
+                selected.push(line.id);
+            }
+        }
+        let before = self.buffer.clone();
+        let old_warned = self.warned;
+        self.global = true;
+        let result = (|| {
+            for id in selected {
+                if let Some(index) = self.buffer.lines.iter().position(|line| line.id == id) {
+                    self.buffer.current = index + 1;
+                    self.command(io, input)?;
+                }
+            }
+            Ok(())
+        })();
+        self.global = false;
+        if before.revision != self.buffer.revision {
+            self.undo = Some(before);
+        } else {
+            self.warned = old_warned;
+        }
+        result
+    }
+
+    fn new_line(&mut self, bytes: &[u8]) -> Line {
+        self.next_id += 1;
+        Line { id: self.next_id, bytes: Rc::from(bytes) }
+    }
+
+    fn file_lines(&mut self, data: &[u8]) -> Vec<Line> {
+        data.strip_suffix(b"\n").unwrap_or(data)
+            .split(|&byte| byte == b'\n')
+            .take(if data.is_empty() { 0 } else { usize::MAX })
+            .map(|bytes| self.new_line(bytes))
+            .collect()
+    }
+
+    fn changed(&mut self) {
+        if !self.global {
+            self.undo = Some(self.buffer.clone());
+        }
+        self.revision += 1;
+        self.buffer.revision = self.revision;
+        self.warned = false;
+    }
+
+    fn confirm_discard(&mut self) -> Result<()> {
+        if self.buffer.revision != self.saved_revision && !self.warned {
+            self.warned = true;
+            return Err("buffer modified");
+        }
+        Ok(())
+    }
+
+    fn edit(&mut self, io: &mut impl Io, file: &[u8], force: bool) -> Result<()> {
+        if !force { self.confirm_discard()?; }
+        let Some(data) = io.load(file)? else {
+            self.filename = file.to_vec();
+            return Err("file does not exist");
+        };
+        let lines = self.file_lines(&data);
+        self.buffer = Buffer { current: lines.len(), lines, ..Default::default() };
+        self.undo = None;
+        self.saved_revision = self.buffer.revision;
+        self.warned = false;
+        self.filename = file.to_vec();
+        self.count(io, data.len())
+    }
+
+    fn count(&self, io: &mut impl Io, value: usize) -> Result<()> {
+        if !self.silent { number_line(io, value)?; }
+        Ok(())
+    }
+
+    fn print_suffix(&mut self, io: &mut impl Io, display: Option<u8>) -> Result<()> {
+        if let Some(display) = display {
+            let current = self.buffer.current;
+            if current == 0 { return Err("invalid line address"); }
+            self.print(io, current - 1..current, display)?;
+        }
+        Ok(())
+    }
+
+    fn print(&mut self, io: &mut impl Io, range: Range<usize>, display: u8) -> Result<()> {
+        for index in range {
+            let bytes = &self.buffer.lines[index].bytes;
+            if display == b'n' {
+                io.output(format!("{}\t", index + 1).as_bytes())?;
+            }
+            if display == b'l' {
+                list(io, bytes)?;
+            } else {
+                output_line(io, bytes)?;
+            }
+            self.buffer.current = index + 1;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Replacement {
+    Byte(u8),
+    Capture(usize),
+}
+
+fn replacement_parts(mut input: &[u8]) -> Vec<Replacement> {
+    let mut parts = Vec::new();
+    while let Some((&byte, rest)) = input.split_first() {
+        input = rest;
+        parts.push(match byte {
+            b'&' => Replacement::Capture(0),
+            b'\\' if !input.is_empty() => {
+                let escaped = input[0];
+                input = &input[1..];
+                match escaped {
+                    b'1'..=b'9' => Replacement::Capture(usize::from(escaped - b'0')),
+                    _ => Replacement::Byte(escaped),
+                }
+            }
+            _ => Replacement::Byte(byte),
+        });
+    }
+    parts
+}
+
+fn trim_start(input: &[u8]) -> &[u8] {
+    input.trim_ascii_start()
+}
+
+fn decimal(input: &mut &[u8]) -> Result<Option<usize>> {
+    let mut number = None::<usize>;
+    while let Some((&digit @ b'0'..=b'9', rest)) = input.split_first() {
+        let value = number.unwrap_or(0).checked_mul(10)
+            .and_then(|value| value.checked_add(usize::from(digit - b'0'))).ok_or("number too large")?;
+        number = Some(value);
+        *input = rest;
+    }
+    Ok(number)
+}
+
+fn delimited(input: &mut &[u8], delimiter: u8, regex: bool) -> (Vec<u8>, bool) {
+    let mut part = Vec::new();
+    let mut bracket_start = None;
+    while let Some((&byte, rest)) = input.split_first() {
+        *input = rest;
+        if byte == delimiter && bracket_start.is_none() {
+            return (part, true);
+        }
+        if let Some(start) = bracket_start {
+            if byte == b'[' {
+                if let Some(&kind @ (b':' | b'.' | b'=')) = rest.first() {
+                    if let Some(end) = rest.windows(2).position(|pair| pair == [kind, b']']) {
+                        part.push(byte);
+                        part.extend_from_slice(&rest[..end + 2]);
+                        *input = &rest[end + 2..];
+                        continue;
+                    }
+                }
+            }
+            if byte == b']' && !matches!(&part[start..], b"[" | b"[^") {
+                bracket_start = None;
+            }
+        } else if regex && byte == b'[' {
+            bracket_start = Some(part.len());
+        }
+        match (byte, rest.split_first()) {
+            (b'\\', Some((&escaped, tail))) => {
+                if escaped != delimiter || if regex {
+                    bracket_start.is_none() && b".[*^$".contains(&delimiter)
+                } else {
+                    b"&%".contains(&delimiter)
+                } {
+                    part.push(byte);
+                }
+                part.push(escaped);
+                *input = tail;
+            }
+            _ => part.push(byte),
+        }
+    }
+    (part, false)
+}
+
+fn valid_delimiter(byte: u8) -> bool {
+    byte != b'\\' && !byte.is_ascii_whitespace() && !byte.is_ascii_alphanumeric()
+}
+
+fn suffix(input: &[u8]) -> Result<Option<u8>> {
+    match input.trim_ascii() {
+        [] => Ok(None),
+        [byte @ (b'p' | b'n' | b'l')] => Ok(Some(*byte)),
+        _ => Err("invalid command suffix"),
+    }
+}
+
+fn mark_index(mark: u8) -> Result<usize> {
+    if mark.is_ascii_lowercase() { Ok(usize::from(mark - b'a')) } else { Err("invalid mark") }
+}
+
+fn output_line(io: &mut impl Io, line: &[u8]) -> Result<()> {
+    io.output(line)?;
+    io.output(b"\n")
+}
+
+fn number_line(io: &mut impl Io, value: usize) -> Result<()> {
+    io.output(format!("{value}\n").as_bytes())
+}
+
+fn list(io: &mut impl Io, bytes: &[u8]) -> Result<()> {
+    let mut output = Vec::new();
+    let mut column = 0;
+    for &byte in bytes {
+        let octal = [b'\\', b'0' + (byte >> 6), b'0' + ((byte >> 3) & 7), b'0' + (byte & 7)];
+        let repr: &[u8] = match byte {
+            b'\\' => b"\\\\",
+            7 => b"\\a",
+            8 => b"\\b",
+            b'\t' => b"\\t",
+            11 => b"\\v",
+            12 => b"\\f",
+            b'\r' => b"\\r",
+            b' '..=b'~' => core::slice::from_ref(&byte),
+            _ => &octal,
+        };
+        if column + repr.len() > 71 {
+            output.extend_from_slice(b"\\\n");
+            column = 0;
+        }
+        output.extend_from_slice(repr);
+        column += repr.len();
+    }
+    output.extend_from_slice(b"$\n");
+    io.output(&output)
+}
