@@ -1,0 +1,254 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+#[path = "locale/keywords.rs"]
+mod keywords;
+#[path = "common/lines.rs"]
+#[allow(dead_code)]
+mod lines;
+
+use alloc::ffi::CString;
+use core::ffi::{CStr, c_char};
+use dcpu32_programs::{io::{diagnostic, number}, startup::Startup};
+use dcpu32_user::ffi::{CODESET, Lconv, localeconv, setlocale};
+use keywords::{CATEGORIES, Category, Keyword, Kind, langinfo};
+use lines::BufferedOutput;
+
+dcpu32_programs::entry!(run);
+
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
+const NAME: &[u8] = b"locale";
+
+#[derive(Clone, Copy, Default)]
+struct Selection {
+    category: bool,
+    keywords: u32,
+}
+
+fn run(start: &Startup<'_>) -> i32 {
+    let mut args = start.operands().peekable();
+    let mut list_locales = false;
+    let mut list_charmaps = false;
+    let mut show_categories = false;
+    let mut show_keywords = false;
+    while let Some(word) = args.next_if(|word| word.len() > 1 && word[0] == b'-') {
+        if word == b"--" { break; }
+        for &flag in &word[1..] {
+            match flag {
+                b'a' => list_locales = true,
+                b'm' => list_charmaps = true,
+                b'c' => show_categories = true,
+                b'k' => show_keywords = true,
+                _ => return usage(),
+            }
+        }
+    }
+
+    let mut output = BufferedOutput::new(1);
+    let environment = Environment { start, all: environment(start, b"LC_ALL"), lang: environment(start, b"LANG") };
+    let mut status = 0;
+    let result = if list_locales || list_charmaps {
+        if list_locales && list_charmaps || show_categories || show_keywords || args.next().is_some() {
+            return usage();
+        }
+        if list_locales {
+            output.append(b"C\nPOSIX\n")
+        } else {
+            output.append(langinfo(CODESET)).and_then(|()| output.append(b"\n"))
+        }
+    } else if args.peek().is_none() {
+        if show_categories || show_keywords { return usage(); }
+        environment.write(&mut output)
+    } else {
+        let selections = select(args, &mut status);
+        query(&environment, &selections, show_categories, show_keywords, &mut status, &mut output)
+    };
+
+    if result.and_then(|()| output.flush()).is_err() {
+        diagnostic(NAME, b"", b"cannot write stdout");
+        return 1;
+    }
+    status
+}
+
+fn usage() -> i32 {
+    diagnostic(NAME, b"", b"usage: locale [-a|-m] | locale [-ck] name ...");
+    2
+}
+
+fn environment<'a>(start: &Startup<'a>, name: &[u8]) -> Option<&'a [u8]> {
+    start.environment().find_map(|value| value.strip_prefix(name)?.strip_prefix(b"="))
+}
+
+struct Environment<'a, 'b> {
+    start: &'b Startup<'a>,
+    all: Option<&'a [u8]>,
+    lang: Option<&'a [u8]>,
+}
+
+impl<'a> Environment<'a, '_> {
+    fn effective(&self, explicit: Option<&'a [u8]>) -> &'a [u8] {
+        [self.all, explicit, self.lang].into_iter().flatten()
+            .find(|value| !value.is_empty()).unwrap_or(b"C")
+    }
+
+    fn write(&self, output: &mut BufferedOutput) -> Result<(), u32> {
+        assignment(output, b"LANG", self.lang.unwrap_or_default(), false)?;
+        let overridden = self.all.is_some_and(|value| !value.is_empty());
+        for category in CATEGORIES {
+            let explicit = environment(self.start, category.name);
+            if let Some(value) = explicit.filter(|_| !overridden) {
+                assignment(output, category.name, value, false)?;
+            } else {
+                let name = self.effective(explicit);
+                let name = if activate(category, name) { name } else { b"C" };
+                assignment(output, category.name, name, true)?;
+            }
+        }
+        assignment(output, b"LC_ALL", self.all.unwrap_or_default(), false)
+    }
+}
+
+fn activate(category: &Category, name: &[u8]) -> bool {
+    let Ok(name) = CString::new(name) else { return false; };
+    // The Rust guest entry point passes its initial environment separately
+    // from the C runtime. Resolve precedence above and pass the name directly.
+    !unsafe { setlocale(category.id, name.as_ptr()) }.is_null()
+}
+
+fn assignment(output: &mut BufferedOutput, name: &[u8], value: &[u8], implied: bool) -> Result<(), u32> {
+    output.append(name)?;
+    output.append(b"=")?;
+    if implied {
+        // setlocale accepts only POSIX names and portable catalog names.
+        output.append(b"\"")?;
+        output.append(value)?;
+        output.append(b"\"")?;
+    } else if value.iter().all(|byte| byte.is_ascii_alphanumeric() || b"_.@-".contains(byte)) {
+        output.append(value)?;
+    } else {
+        output.append(b"'")?;
+        for (index, word) in value.split(|&byte| byte == b'\'').enumerate() {
+            if index != 0 { output.append(b"'\\''")?; }
+            output.append(word)?;
+        }
+        output.append(b"'")?;
+    }
+    output.append(b"\n")
+}
+
+fn select<'a>(names: impl Iterator<Item = &'a [u8]>, status: &mut i32) -> [Selection; CATEGORIES.len()] {
+    let mut selections = [Selection::default(); CATEGORIES.len()];
+    for name in names {
+        let mut found = false;
+        for (category, selection) in CATEGORIES.iter().zip(&mut selections) {
+            if name == category.name {
+                selection.category = true;
+                selection.keywords = (1 << category.keywords.len()) - 1;
+                found = true;
+            } else if let Some(index) = category.keywords.iter().position(|keyword| name == keyword.name) {
+                selection.category = true;
+                selection.keywords |= 1 << index;
+                found = true;
+            }
+        }
+        if !found {
+            diagnostic(NAME, name, b"unknown category or keyword");
+            *status = 1;
+        }
+    }
+    selections
+}
+
+fn query(
+    environment: &Environment<'_, '_>, selections: &[Selection], show_categories: bool,
+    show_keywords: bool, status: &mut i32, output: &mut BufferedOutput,
+) -> Result<(), u32> {
+    for (category, selection) in CATEGORIES.iter().zip(selections) {
+        if !selection.category { continue; }
+        let name = environment.effective(self::environment(environment.start, category.name));
+        if !activate(category, name) {
+            diagnostic(NAME, category.name, b"unsupported locale");
+            *status = 1;
+            continue;
+        }
+        if show_categories {
+            output.append(category.name)?;
+            output.append(b"\n")?;
+        }
+        // Single-threaded utility, no locale changes during formatting.
+        let conventions = unsafe { &*localeconv() };
+        for (index, keyword) in category.keywords.iter().enumerate() {
+            if selection.keywords & (1 << index) != 0 {
+                write_keyword(output, keyword, conventions, show_keywords)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_keyword(
+    output: &mut BufferedOutput, keyword: &Keyword, conventions: &Lconv, show_name: bool,
+) -> Result<(), u32> {
+    let numeric = matches!(keyword.kind, Kind::Number(_) | Kind::Grouping(_));
+    if show_name {
+        output.append(keyword.name)?;
+        output.append(if numeric { b"=" } else { b"=\"" })?;
+    }
+    match keyword.kind {
+        Kind::Text(item) => text(output, langinfo(item))?,
+        Kind::TextList(first, count) => {
+            for index in 0..count {
+                if index != 0 { output.append(b";")?; }
+                text(output, langinfo(first + index))?;
+            }
+        }
+        Kind::Convention(field) => text(output, convention_text(conventions, field))?,
+        Kind::Number(field) => convention_number(output, field(conventions))?,
+        Kind::Grouping(field) => {
+            let groups = convention_text(conventions, field);
+            if groups.is_empty() {
+                output.append(b"-1")?;
+            } else {
+                for (index, &group) in groups.iter().enumerate() {
+                    if index != 0 { output.append(b";")?; }
+                    convention_number(output, group as c_char)?;
+                }
+                if groups.last() != Some(&(c_char::MAX as u8)) {
+                    output.append(b";0")?;
+                }
+            }
+        }
+        Kind::Empty => {}
+    }
+    if show_name && !numeric { output.append(b"\"")?; }
+    output.append(b"\n")
+}
+
+fn convention_text(conventions: &Lconv, field: fn(&Lconv) -> *const c_char) -> &[u8] {
+    // libc owns the NUL-terminated localeconv strings.
+    unsafe { CStr::from_ptr(field(conventions)) }.to_bytes()
+}
+
+fn convention_number(output: &mut BufferedOutput, value: c_char) -> Result<(), u32> {
+    if value == c_char::MAX {
+        output.append(b"-1")
+    } else {
+        output.append(number(value as u64, &mut [0; 20]))
+    }
+}
+
+fn text(output: &mut BufferedOutput, value: &[u8]) -> Result<(), u32> {
+    for &byte in value {
+        match byte {
+            b';' | b'\\' | b'"' => output.append(&[b'\\', byte])?,
+            0..=31 | 127 => output.append(&[b'\\', b'0' + (byte >> 6), b'0' + ((byte >> 3) & 7), b'0' + (byte & 7)])?,
+            _ => output.append(&[byte])?,
+        }
+    }
+    Ok(())
+}

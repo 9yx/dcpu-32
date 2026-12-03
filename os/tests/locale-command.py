@@ -1,0 +1,121 @@
+"""Verify POSIX locale reporting from the guest shell."""
+from io import BytesIO
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+
+emulator, direct, ninep, binaries = sys.argv[1:]
+script = br"""set -e
+unset LANG LC_ALL LC_CTYPE LC_COLLATE LC_TIME LC_NUMERIC LC_MONETARY LC_MESSAGES
+locale
+LANG=POSIX LC_MESSAGES=fr LC_TIME= locale
+LANG=C LC_ALL=POSIX LC_MESSAGES=fr locale
+LANG="one'two \$three" LC_MESSAGES=C locale >/tmp/locale-env
+. /tmp/locale-env
+printf '<%s> <%s> <%s>\n' "$LANG" "$LC_MESSAGES" "$LC_NUMERIC"
+unset LANG LC_ALL LC_CTYPE LC_COLLATE LC_TIME LC_NUMERIC LC_MONETARY LC_MESSAGES
+locale -a
+locale -m
+locale charmap
+locale -ck LC_NUMERIC charmap
+locale -ck abday day abmon am_pm t_fmt d_t_fmt ab_alt_mon era
+locale -k currency_symbol mon_grouping frac_digits int_n_sign_posn
+LC_MESSAGES=fr locale -ck LC_MESSAGES
+LC_ALL=C LC_NUMERIC=invalid locale -k decimal_point
+locale -c LC_COLLATE
+if LC_NUMERIC=invalid locale -k decimal_point; then exit 90; fi
+if locale missing-keyword; then exit 91; fi
+if locale -am; then exit 92; fi
+printf 'locale passed\n'
+"""
+expected = b"""$ sh /checks
+LANG=
+LC_CTYPE="C"
+LC_COLLATE="C"
+LC_TIME="C"
+LC_NUMERIC="C"
+LC_MONETARY="C"
+LC_MESSAGES="C"
+LC_ALL=
+LANG=POSIX
+LC_CTYPE="POSIX"
+LC_COLLATE="POSIX"
+LC_TIME=
+LC_NUMERIC="POSIX"
+LC_MONETARY="POSIX"
+LC_MESSAGES=fr
+LC_ALL=
+LANG=C
+LC_CTYPE="POSIX"
+LC_COLLATE="POSIX"
+LC_TIME="POSIX"
+LC_NUMERIC="POSIX"
+LC_MONETARY="POSIX"
+LC_MESSAGES="POSIX"
+LC_ALL=POSIX
+<one'two $three> <C> <C>
+C
+POSIX
+ISO-8859-1
+ISO-8859-1
+LC_CTYPE
+charmap="ISO-8859-1"
+LC_NUMERIC
+decimal_point="."
+thousands_sep=""
+grouping=-1
+LC_TIME
+abday="Sun;Mon;Tue;Wed;Thu;Fri;Sat"
+day="Sunday;Monday;Tuesday;Wednesday;Thursday;Friday;Saturday"
+abmon="Jan;Feb;Mar;Apr;May;Jun;Jul;Aug;Sep;Oct;Nov;Dec"
+am_pm="AM;PM"
+d_t_fmt="%a %b %e %T %Y"
+t_fmt="%H:%M:%S"
+era=""
+ab_alt_mon="Jan;Feb;Mar;Apr;May;Jun;Jul;Aug;Sep;Oct;Nov;Dec"
+currency_symbol=""
+mon_grouping=-1
+frac_digits=-1
+int_n_sign_posn=-1
+LC_MESSAGES
+yesexpr="^[yY]"
+noexpr="^[nN]"
+decimal_point="."
+LC_COLLATE
+locale: LC_NUMERIC: unsupported locale
+locale: missing-keyword: unknown category or keyword
+locale: usage: locale [-a|-m] | locale [-ck] name ...
+locale passed
+$ exit
+console: stopped
+"""
+
+
+def add(archive, name, data, mode=0o644):
+    entry = tarfile.TarInfo(name)
+    entry.size, entry.mode = len(data), mode
+    archive.addfile(entry, BytesIO(data))
+
+
+with TemporaryDirectory() as directory:
+    volume = Path(directory) / "locale.ustar"
+    events = Path(directory) / "uart.events"
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        entry = tarfile.TarInfo("bin")
+        entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(entry)
+        for name in ("sh", "locale", "printf"):
+            add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
+        add(archive, "checks", script)
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
+    for image in direct, ninep:
+        result = subprocess.run(
+            [emulator, "run", image, "350000000", "--ram-mib", "16",
+             "--disk-ro", volume, "--events", events], capture_output=True, timeout=60,
+        )
+        assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
+        assert result.stdout == expected, (image, result.stdout, expected)
+
+print("POSIX locale reported guest environment, categories and libc data in both profiles")
