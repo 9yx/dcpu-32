@@ -113,9 +113,11 @@ enum Invocation<'a> {
     Stdin(bool),
 }
 
-fn apply_short_options(word: &[u8], noclobber: &mut bool, noglob: &mut bool, errexit: &mut bool) -> bool {
+fn apply_short_options(
+    word: &[u8], noclobber: &mut bool, noglob: &mut bool, errexit: &mut bool, nounset: &mut bool,
+) -> bool {
     let [sign @ (b'-' | b'+'), flags @ ..] = word else { return false };
-    if flags.is_empty() || !flags.iter().all(|flag| matches!(flag, b'C' | b'e' | b'f')) {
+    if flags.is_empty() || !flags.iter().all(|flag| matches!(flag, b'C' | b'e' | b'f' | b'u')) {
         return false;
     }
     if flags.contains(&b'C') {
@@ -126,6 +128,9 @@ fn apply_short_options(word: &[u8], noclobber: &mut bool, noglob: &mut bool, err
     }
     if flags.contains(&b'f') {
         *noglob = *sign == b'-';
+    }
+    if flags.contains(&b'u') {
+        *nounset = *sign == b'-';
     }
     true
 }
@@ -157,19 +162,20 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut noglob = false;
     let mut pipefail = false;
     let mut errexit = false;
+    let mut nounset = false;
     let mut pass = InputPass::Execute;
     let mut command_mode = false;
     while let Some(flag) = args.peek().copied() {
-        if apply_short_options(flag, &mut noclobber, &mut noglob, &mut errexit) {
+        if apply_short_options(flag, &mut noclobber, &mut noglob, &mut errexit, &mut nounset) {
             args.next();
             continue;
         }
         if let Some(flags) = flag.strip_prefix(b"-").filter(|flags| {
             flags.iter().filter(|&&flag| flag == b'c').count() == 1
-                && flags.iter().all(|flag| matches!(flag, b'C' | b'e' | b'f' | b'c'))
+                && flags.iter().all(|flag| matches!(flag, b'C' | b'e' | b'f' | b'u' | b'c'))
         }) {
             for &flag in flags.iter().filter(|&&flag| flag != b'c') {
-                apply_short_options(&[b'-', flag], &mut noclobber, &mut noglob, &mut errexit);
+                apply_short_options(&[b'-', flag], &mut noclobber, &mut noglob, &mut errexit, &mut nounset);
             }
             args.next();
             command_mode = true;
@@ -189,6 +195,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
             Some(b"noexec") => pass = if flag == b"-o" { InputPass::Validate } else { InputPass::Execute },
             Some(b"pipefail") => pipefail = flag == b"-o",
             Some(b"errexit") => errexit = flag == b"-o",
+            Some(b"nounset") => nounset = flag == b"-o",
             Some(b"noglob") => noglob = flag == b"-o",
             _ => return usage(),
         }
@@ -246,6 +253,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         noglob,
         pipefail,
         errexit,
+        nounset,
         testing_status: false,
         status_tested: false,
         terminal: None,
@@ -287,7 +295,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-Cef] [-n] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
+    diagnostic(NAME, b"", b"usage: sh [-Cefu] [-n] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
@@ -298,6 +306,7 @@ struct Shell<'a> {
     noglob: bool,
     pipefail: bool,
     errexit: bool,
+    nounset: bool,
     testing_status: bool,
     // The last status can come from an exempt command inside a compound list.
     status_tested: bool,
@@ -330,7 +339,7 @@ impl Shell<'_> {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.parameters.view(),
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
-            pipefail: self.pipefail, errexit: self.errexit, testing_status: self.testing_status,
+            pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
             checking: false, wordexp: None,
             variables,
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
@@ -1144,6 +1153,7 @@ impl Shell<'_> {
         let mut noglob = self.noglob;
         let mut pipefail = self.pipefail;
         let mut errexit = self.errexit;
+        let mut nounset = self.nounset;
         let mut applied_option = false;
         let mut list_options = false;
         let replace = loop {
@@ -1152,7 +1162,7 @@ impl Shell<'_> {
                     args.next();
                     break true;
                 }
-                Some(flag) if apply_short_options(flag, &mut noclobber, &mut noglob, &mut errexit) => {
+                Some(flag) if apply_short_options(flag, &mut noclobber, &mut noglob, &mut errexit, &mut nounset) => {
                     args.next();
                 }
                 Some(flag @ (b"-o" | b"+o")) => {
@@ -1162,6 +1172,7 @@ impl Shell<'_> {
                         Some(b"noglob") => noglob = flag == b"-o",
                         Some(b"pipefail") => pipefail = flag == b"-o",
                         Some(b"errexit") => errexit = flag == b"-o",
+                        Some(b"nounset") => nounset = flag == b"-o",
                         None => {
                             list_options = true;
                             break false;
@@ -1184,9 +1195,10 @@ impl Shell<'_> {
         self.noglob = noglob;
         self.pipefail = pipefail;
         self.errexit = errexit;
+        self.nounset = nounset;
         if list_options {
             for (name, enabled) in [(b"noclobber\n".as_slice(), noclobber), (b"noglob\n", noglob),
-                                    (b"pipefail\n", pipefail), (b"errexit\n", errexit)] {
+                                    (b"pipefail\n", pipefail), (b"errexit\n", errexit), (b"nounset\n", nounset)] {
                 let prefix = if enabled { b"set -o " } else { b"set +o " };
                 if write_all(1, prefix).and_then(|_| write_all(1, name)).is_err() {
                     diagnostic(b"set", b"", b"cannot write options");
@@ -1198,7 +1210,7 @@ impl Shell<'_> {
     }
 
     fn set_usage(&self) -> u8 {
-        diagnostic(NAME, b"set", b"expected positional parameters or an errexit, noclobber, noglob or pipefail option");
+        diagnostic(NAME, b"set", b"expected positional parameters or a supported shell option");
         2
     }
 

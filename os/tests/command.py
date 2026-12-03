@@ -157,6 +157,7 @@ set -o noclobber
 set +o noglob
 set -o pipefail
 set +o errexit
+set +o nounset
 argument=kept
 set: cannot write options
 closed=1

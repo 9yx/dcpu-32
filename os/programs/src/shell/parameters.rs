@@ -52,6 +52,7 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub noglob: bool,
     pub pipefail: bool,
     pub errexit: bool,
+    pub nounset: bool,
     pub testing_status: bool,
     pub variables: &'a mut Bindings<'env>,
     pub command_depth: u8,
@@ -63,6 +64,29 @@ pub(super) struct CaptureContext<'a, 'env> {
 
 pub(super) trait CommandCapture {
     fn run(&mut self, context: CaptureContext<'_, '_>, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error>;
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum UnsetPolicy {
+    Ignore,
+    Wordexp,
+    Shell(Option<fn(&[u8], &[u8])>),
+}
+
+impl UnsetPolicy {
+    pub(super) fn check(self, name: &[u8]) -> Result<(), Error> {
+        match self {
+            Self::Ignore => Ok(()),
+            Self::Wordexp => Err(Error::BadValue),
+            Self::Shell(report) => {
+                if let Some(report) = report {
+                    report(name, b"parameter is unset");
+                }
+                // During preview, defer the failure to the executing shell.
+                Err(Error::Parameter)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +106,7 @@ pub(super) struct Expansion<'a> {
     pub noglob: bool,
     pub pipefail: bool,
     pub errexit: bool,
+    pub nounset: bool,
     pub testing_status: bool,
     pub checking: bool,
     pub wordexp: Option<WordExpansion>,
@@ -102,7 +127,8 @@ impl<'a> Expansion<'a> {
     pub(super) const fn new(status: u8, last_background: Option<i32>) -> Self {
         Self {
             status, last_background, name: b"sh", pid: 0,
-            values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, errexit: false, testing_status: false,
+            values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, errexit: false,
+            nounset: false, testing_status: false,
             checking: false,
             variables: Bindings::Read(View::EMPTY), wordexp: None, parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
@@ -125,7 +151,7 @@ impl<'a> Expansion<'a> {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.values,
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, pipefail: self.pipefail,
-            errexit: self.errexit, testing_status: self.testing_status,
+            errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
             variables: &mut self.variables, command_depth: self.command_depth, source_depth: self.source_depth,
             function_depth: self.function_depth,
             evaluating: self.evaluating,
@@ -152,10 +178,22 @@ impl<'a> Expansion<'a> {
         &'b self, name: &[u8], buffer: &'b mut [u8; 10],
     ) -> Result<Option<&'b [u8]>, Error> {
         let value = self.scalar(name, buffer);
-        if value.is_none() && self.wordexp.is_some_and(|mode| mode.require_defined) {
-            return Err(Error::BadValue);
+        if value.is_none() {
+            self.unset_policy().check(name)?;
         }
         Ok(value)
+    }
+
+    pub(super) fn unset_policy(&self) -> UnsetPolicy {
+        if self.checking {
+            UnsetPolicy::Ignore
+        } else if self.nounset {
+            UnsetPolicy::Shell(self.parameter_error)
+        } else if self.wordexp.is_some_and(|mode| mode.require_defined) {
+            UnsetPolicy::Wordexp
+        } else {
+            UnsetPolicy::Ignore
+        }
     }
 
     pub(super) fn scalar<'b>(&'b self, name: &[u8], buffer: &'b mut [u8; 10]) -> Option<&'b [u8]> {
@@ -166,7 +204,7 @@ impl<'a> Expansion<'a> {
             b"#" => self.values.len() as u32,
             b"-" => {
                 let mut used = 0;
-                for (enabled, flag) in [(self.noclobber, b'C'), (self.errexit, b'e'), (self.noglob, b'f'), (self.interactive, b'i')] {
+                for (enabled, flag) in [(self.noclobber, b'C'), (self.errexit, b'e'), (self.noglob, b'f'), (self.interactive, b'i'), (self.nounset, b'u')] {
                     if enabled {
                         buffer[used] = flag;
                         used += 1;

@@ -62,6 +62,9 @@ impl Lexer<'_, '_, '_> {
                 let start = self.used;
                 let mut pattern_bits = [0; dcpu32_user::wordexp::MAX_BYTES.div_ceil(8)];
 
+                if self.expansion.nounset {
+                    self.expansion.required_scalar(key, &mut value_buffer)?;
+                }
                 // Expand at the end of the output area, then reclaim that space.
                 self.word_until(data, Some(&mut pattern_bits), None, WordMode { depth: depth + 1, ..WordMode::TOKEN })?;
                 if self.peek() != Some(b'}') {

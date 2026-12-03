@@ -19,8 +19,8 @@ impl Lexer<'_, '_, '_> {
         }
         let start = self.used;
         self.arithmetic_body(Some(data), depth + 1)?;
-        let require_defined = self.expansion.wordexp.is_some_and(|mode| mode.require_defined);
-        let value = arithmetic::evaluate(&data[start..self.used], &mut self.expansion.variables, require_defined)?;
+        let unset = self.expansion.unset_policy();
+        let value = arithmetic::evaluate(&data[start..self.used], &mut self.expansion.variables, unset)?;
         self.used = start;
         let split = !quoted && fields.arguments.is_some();
         Self::value(data, &mut self.used, fields,
