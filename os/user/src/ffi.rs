@@ -12,6 +12,7 @@ mod environment;
 mod exec;
 mod glob;
 mod float_parse;
+mod fmtmsg;
 pub use float_parse::{atof, strtod, strtof, strtold, wcstod, wcstof, wcstold};
 mod group;
 mod hash_search;

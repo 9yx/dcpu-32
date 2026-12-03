@@ -31,6 +31,8 @@ _Static_assert(_Generic(&htons, uint16_t (*)(uint16_t): 1, default: 0) &&
                _Generic(&htonl, uint32_t (*)(uint32_t): 1, default: 0) &&
                _Generic(&ntohl, uint32_t (*)(uint32_t): 1, default: 0), "netinet byte order ABI");
 #include <unistd.h>
+#include <fmtmsg.h>
+_Static_assert(_Generic(&fmtmsg, int (*)(long, const char *, int, const char *, const char *, const char *): 1, default: 0), "fmtmsg ABI");
 #include <libgen.h>
 _Static_assert(_Generic(&basename, char *(*)(char *): 1, default: 0) &&
                _Generic(&dirname, char *(*)(char *): 1, default: 0), "libgen function ABI");
@@ -972,7 +974,7 @@ python3 -c 'import sys; sys.stdout.write("bad-address invalid-record\n2001:db8::
 cp "$root/os/rootfs/etc/networks" "$tmp/protocol-root/etc/networks"
 python3 -c 'import sys; sys.stdout.write("broken 256\nprivate 172.16 corp\nsample 192.0.2 sample-net " + "x" * 650 + "\nlast 255.255.255.255")' >> "$tmp/protocol-root/etc/networks"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/protocol-root" -cf "$tmp/protocols.ustar" etc
-for source in "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
@@ -994,7 +996,11 @@ for source in "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/proto
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         if [ "$name" = pthread-cpu-clock ] || [ "$name" = pthread-scheduling ]; then set -- --console; fi
         "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"
-        printf '%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
+        if [ "$name" = fmtmsg ]; then
+            printf 'DCPU:probe: ERROR: disk read\nTO FIX: retry DCPU:probe:1\nINFO: console only\nfmtmsg ok\nconsole: stopped\n' | cmp - "$tmp/out"
+        else
+            printf '%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
+        fi
         grep -q 'Halted ' "$tmp/status"
     done
 done

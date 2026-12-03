@@ -167,6 +167,8 @@ pub mod semaphore;
 pub mod pthread;
 #[cfg(target_arch = "dcpu32")]
 mod transport;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod fmtmsg;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
 #[cfg(any(target_arch = "dcpu32", test))]
