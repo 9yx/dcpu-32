@@ -6,13 +6,16 @@ use core::{
 };
 
 use super::{Client, Fid, Opened, Walk};
-use crate::{server::NetworkPort, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR};
+use crate::{server::{NetworkPort, STREAM_BYTES}, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR};
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
 
 #[derive(Clone, Copy)]
 struct Connection {
     control: Opened,
+    data: Option<Opened>,
+    read_start: usize,
+    read_end: usize,
     name: [u8; 11],
     name_length: usize,
     reported_error: bool,
@@ -29,11 +32,12 @@ pub struct NetworkMount<'a> {
     root: Option<Fid>,
     connections: [Option<Connection>; 4],
     pending: [Option<(Connection, SocketAddrV4)>; 4],
+    received: [[u8; STREAM_BYTES]; 4],
 }
 
 impl<'a> NetworkMount<'a> {
     pub const fn new(frame: &'a mut [u8], exchange: Exchange) -> Self {
-        Self { client: Client::new(frame, exchange), root: None, connections: [None; 4], pending: [None; 4] }
+        Self { client: Client::new(frame, exchange), root: None, connections: [None; 4], pending: [None; 4], received: [[0; STREAM_BYTES]; 4] }
     }
 
     fn open_file(&mut self, path: &[&[u8]], flags: u32) -> Result<Opened, u32> {
@@ -73,12 +77,22 @@ impl<'a> NetworkMount<'a> {
             Ok(id.len())
         });
         match result {
-            Ok(name_length) => Ok(Connection { control, name, name_length, reported_error: false }),
+            Ok(name_length) => Ok(Connection { control, data: None, read_start: 0, read_end: 0, name, name_length, reported_error: false }),
             Err(error) => {
                 let _ = self.client.clunk(control.fid);
                 Err(error)
             }
         }
+    }
+
+    fn data(&mut self, handle: u8) -> Result<Opened, u32> {
+        let connection = self.connection(handle)?;
+        if let Some(data) = connection.data {
+            return Ok(data);
+        }
+        let data = self.open_file(&[b"tcp", connection.name(), b"data"], O_RDWR)?;
+        self.connections[handle as usize].as_mut().expect("active socket").data = Some(data);
+        Ok(data)
     }
 
     fn control(&mut self, handle: u8, command: fmt::Arguments<'_>) -> Result<(), u32> {
@@ -102,6 +116,9 @@ impl NetworkPort for NetworkMount<'_> {
             let _ = self.client.clunk(pending.control.fid);
         }
         if let Some(connection) = self.connections[handle as usize].take() {
+            if let Some(data) = connection.data {
+                let _ = self.client.clunk(data.fid);
+            }
             let _ = self.client.clunk(connection.control.fid);
         }
     }
@@ -132,6 +149,35 @@ impl NetworkPort for NetworkMount<'_> {
         self.pending[listener] = None;
         self.connections[slot] = Some(connection);
         Ok(slot as u8)
+    }
+
+    fn receive(
+        &mut self, handle: u8, count: usize, peek: bool,
+        deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
+    ) -> Result<usize, u32> {
+        let data = self.data(handle)?;
+        let slot = handle as usize;
+        let connection = self.connections[slot].as_mut().expect("active socket");
+        if connection.read_start == connection.read_end {
+            let limit = count.min(STREAM_BYTES);
+            let received = self.client.read(data, 0, &mut self.received[slot][..limit])?;
+            connection.read_start = 0;
+            connection.read_end = received;
+        }
+        let end = (connection.read_start + count).min(connection.read_end);
+        let bytes = &self.received[slot][connection.read_start..end];
+        if !bytes.is_empty() {
+            deliver(bytes)?;
+        }
+        if !peek {
+            connection.read_start = end;
+        }
+        Ok(bytes.len())
+    }
+
+    fn send(&mut self, handle: u8, bytes: &[u8]) -> Result<usize, u32> {
+        let data = self.data(handle)?;
+        self.client.write(data, 0, bytes)
     }
 
     fn connect(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32> {

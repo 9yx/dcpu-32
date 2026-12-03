@@ -153,6 +153,10 @@ pub(super) struct PipeState {
 }
 
 impl PipeState {
+    pub(super) fn internet_buffer(&mut self) -> &mut [u8] {
+        &mut self.write.bytes
+    }
+
     pub(super) const fn new() -> Self {
         Self {
             write: PipeWrite::new(), rights: None, pending: None, held: None, rights_held: false,

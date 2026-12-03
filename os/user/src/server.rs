@@ -46,6 +46,7 @@ mod file_mapping;
 mod named_semaphores;
 mod network;
 pub use network::NetworkPort;
+pub(crate) use network::STREAM_BYTES;
 mod pipe_io;
 mod poll;
 mod terminal_io;
@@ -111,12 +112,13 @@ impl ProcessFiles {
 enum InternetOperation {
     Accept(AcceptRequest),
     Connect,
+    Stream(network::StreamRequest),
 }
 
 impl InternetOperation {
     fn pending_errno(self) -> u32 {
         match self {
-            Self::Accept(_) => crate::EAGAIN,
+            Self::Accept(_) | Self::Stream(_) => crate::EAGAIN,
             Self::Connect => crate::EINPROGRESS,
         }
     }
@@ -549,7 +551,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         // These handlers use process resources and endpoint-local transfers.
         let sibling = caller != process_id;
-        let internet_operation = if matches!(operation, SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT) {
+        let internet_operation = if matches!(operation, SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT)
+            || network::StreamRequest::handles(operation)
+        {
             process.descriptors.socket_index(fd).ok().and_then(|index| {
                 self.files.socket(index).internet.map(|handle| (OpenFile::Socket(index), handle))
             })
@@ -702,7 +706,36 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         if let Some((file, handle)) = internet_operation {
             let OpenFile::Socket(index) = file else { unreachable!() };
-            let (action, timeout_kind, result) = if operation == SOCKET_ACCEPT {
+            let mut forced_nonblocking = false;
+            let (action, timeout_kind, result) = if network::StreamRequest::handles(operation) {
+                let (stream, dont_wait) = match network::StreamRequest::parse(request) {
+                    Ok(result) => result,
+                    Err(errno) => return Some([errno, 0, 0, 0]),
+                };
+                forced_nonblocking = dont_wait;
+                let transfer = &mut self.transfers[endpoint_slot];
+                if transfer.endpoint != caller || transfer.process != process_id {
+                    transfer.reset(&mut self.fs, &mut self.files);
+                    transfer.endpoint = caller;
+                    transfer.process = process_id;
+                }
+                if let network::StreamRequest::Send { count, inline, .. } = stream {
+                    if count != 0 {
+                        let staged = transfer.pipe.internet_buffer();
+                        if inline {
+                            let bytes = [request[2].to_le_bytes(), request[3].to_le_bytes()];
+                            staged[..count].copy_from_slice(&bytes.as_flattened()[..count]);
+                        } else if let Err(errno) = copy_input(caller, &mut staged[..count]) {
+                            return Some([errno, 0, 0, 0]);
+                        }
+                    }
+                }
+                let Some(network) = self.network.as_mut() else { return Some([crate::ENODEV, 0, 0, 0]); };
+                let result = stream.execute(&mut **network, handle, transfer.pipe.internet_buffer(), |bytes| {
+                    copy_output(caller, bytes)
+                });
+                (InternetOperation::Stream(stream), stream.end(), result)
+            } else if operation == SOCKET_ACCEPT {
                 let flags = (request[0] & !0xffff) >> SOCKET_ACCEPT_FLAGS_SHIFT;
                 if flags & !SOCKET_FLAGS != 0 || !self.files.socket(index).is_listening() {
                     return Some([EINVAL, 0, 0, 0]);
@@ -733,7 +766,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 }
                 (InternetOperation::Connect, End::Write, Self::internet_connect_status(&mut self.network, handle))
             };
-            if result[0] != action.pending_errno() || self.files.is_nonblocking(file) {
+            if result[0] != action.pending_errno() || forced_nonblocking || self.files.is_nonblocking(file) {
                 return Some(result);
             }
             let now = match (self.poll_clock)() {
@@ -1352,6 +1385,14 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                                 )
                             }
                             InternetOperation::Connect => Self::internet_connect_status(&mut self.network, wait.handle),
+                            InternetOperation::Stream(stream) => match self.network.as_mut() {
+                                Some(network) => stream.execute(&mut **network, wait.handle, transfer.pipe.internet_buffer(), |bytes| {
+                                    let result = copy_output(caller, bytes);
+                                    interrupted = result == Err(crate::EAGAIN);
+                                    result
+                                }),
+                                None => [crate::ENODEV, 0, 0, 0],
+                            },
                         };
                         if interrupted || (!expired && reply[0] == wait.operation.pending_errno()) {
                             wait.retry_at = now.saturating_add(INTERNET_POLL_US);

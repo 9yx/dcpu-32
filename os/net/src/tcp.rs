@@ -347,6 +347,11 @@ impl<'a> Sessions<'a> {
         if !entry.started || entry.backlog != 0 {
             return Err(ENOTCONN);
         }
+        if let Outbound::Done(errno) = entry.outbound {
+            if errno != 0 {
+                return Err(errno);
+            }
+        }
         Ok(self.sockets.get_mut::<Socket>(entry.handle))
     }
 

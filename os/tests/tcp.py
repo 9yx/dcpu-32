@@ -113,9 +113,7 @@ def handshake(peer, guest, port):
     return local + 1, remote
 
 
-def exchange(peer, guest, port, local, remote):
-    payload = f"TCP echo across DCPU-32 Ethernet PIO from {port}".encode()
-
+def echo(peer, guest, port, local, remote, payload):
     def read_payload(frame):
         state = receive_tcp(frame, port)
         return state if state is not None and state[3] else None
@@ -125,9 +123,10 @@ def exchange(peer, guest, port, local, remote):
     )
     assert (echoed, acknowledged, data) == (remote, local + len(payload), payload)
     assert flags & ACK
-    local += len(payload)
-    remote = (remote + len(payload)) & 0xFFFFFFFF
+    return local + len(payload), (remote + len(payload)) & 0xFFFFFFFF
 
+
+def finish(peer, guest, port, local, remote):
     def read_fin(frame):
         state = receive_tcp(frame, port)
         return state if state is not None and state[2] & FIN else None
@@ -135,6 +134,12 @@ def exchange(peer, guest, port, local, remote):
     fin, acknowledged, _, _ = wait_for(peer, guest, tcp_frame(port, local, remote, ACK | FIN), read_fin)
     assert (fin, acknowledged) == (remote, local + 1)
     peer.sendto(tcp_frame(port, local + 1, (fin + 1) & 0xFFFFFFFF, ACK), guest)
+
+
+def exchange(peer, guest, port, local, remote):
+    payload = f"TCP echo across DCPU-32 Ethernet PIO from {port}".encode()
+    local, remote = echo(peer, guest, port, local, remote, payload)
+    finish(peer, guest, port, local, remote)
 
 
 if __name__ == "__main__":
