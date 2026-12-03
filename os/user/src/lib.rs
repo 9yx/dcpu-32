@@ -77,6 +77,8 @@ pub mod process;
 pub mod resource;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod printf;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod monetary;
 mod protocol;
 pub mod select;
 pub mod socket;

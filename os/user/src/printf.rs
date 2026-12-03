@@ -4,6 +4,7 @@ use core::{ffi::{c_void, CStr}, slice};
 use crate::{encoding::encode_wide, format::{Field, Output}, EILSEQ, EINVAL, EOVERFLOW};
 
 mod float;
+pub(crate) use float::with_fixed_decimal;
 
 const INDEX_LIMIT: usize = 64;
 

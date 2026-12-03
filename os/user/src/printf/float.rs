@@ -79,8 +79,7 @@ pub(super) fn write_float(
             scientific(&mut digits, value, precision)?
         });
     } else {
-        digits.end = 0;
-        write!(&mut digits, "{:.*}", precision.min(EXACT_DECIMALS), value).map_err(|_| EOVERFLOW)?;
+        fixed(&mut digits, value, precision)?;
     }
 
     let body = if exponent.is_some() { decode_exponent(digits.encoded()).0 } else { digits.encoded() };
@@ -101,6 +100,19 @@ pub(super) fn write_float(
         exponent_bytes(&mut suffix, exp, if upper { b'E' } else { b'e' }, 2)
     });
     numeric(field, sign, body, point, zeros, suffix, out)
+}
+
+fn fixed(digits: &mut Digits, value: f64, precision: usize) -> Result<(), u32> {
+    digits.end = 0;
+    write!(digits, "{:.*}", precision.min(EXACT_DECIMALS), value).map_err(|_| EOVERFLOW)
+}
+
+pub(crate) fn with_fixed_decimal<T>(
+    value: f64, precision: usize, consume: impl FnOnce(&[u8], usize) -> Result<T, u32>,
+) -> Result<T, u32> {
+    let mut digits = Digits::new();
+    fixed(&mut digits, value, precision)?;
+    consume(digits.encoded(), precision.saturating_sub(EXACT_DECIMALS))
 }
 
 fn scientific(digits: &mut Digits, value: f64, precision: usize) -> Result<i32, u32> {
