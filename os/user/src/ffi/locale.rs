@@ -26,7 +26,6 @@ pub struct Locale {
 }
 
 pub const LC_GLOBAL_LOCALE: *mut Locale = ptr::without_provenance_mut(usize::MAX);
-static mut CURRENT_LOCALE: *mut Locale = LC_GLOBAL_LOCALE;
 
 const POSIX_NAME: &CStr = c"C";
 const EMPTY: *mut c_char = c"".as_ptr().cast_mut();
@@ -189,12 +188,14 @@ pub unsafe extern "C" fn freelocale(locale: *mut Locale) {
 /// A non-null handle must name a live locale or the global locale.
 #[no_mangle]
 pub unsafe extern "C" fn uselocale(locale: *mut Locale) -> *mut Locale {
-    // Each guest process currently has one thread in its address space.
-    let previous = unsafe { CURRENT_LOCALE };
+    // The fourth word in the thread control block is the selected locale.
+    let current = unsafe { super::__dcpu_errno_location().add(3).cast::<*mut Locale>() };
+    let previous = unsafe { current.read() };
     if !locale.is_null() {
-        unsafe { CURRENT_LOCALE = locale };
+        let selected = if locale == LC_GLOBAL_LOCALE { ptr::null_mut() } else { locale };
+        unsafe { current.write(selected) };
     }
-    previous
+    if previous.is_null() { LC_GLOBAL_LOCALE } else { previous }
 }
 
 /// # Safety

@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <limits.h>
+#include <locale.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -32,7 +33,40 @@ static void *worker(void *explicit_exit) {
     return 0;
 }
 
+static void *locale_worker(void *argument) {
+    locale_t locale = argument;
+    check(uselocale(NULL) == LC_GLOBAL_LOCALE);
+    check(uselocale(locale) == LC_GLOBAL_LOCALE);
+    check(uselocale(NULL) == locale);
+    return NULL;
+}
+
+static void check_thread_locales(void) {
+    locale_t parent = newlocale(LC_ALL_MASK, "C", NULL);
+    locale_t worker = duplocale(LC_GLOBAL_LOCALE);
+    check(parent && worker && parent != worker);
+    check(uselocale(parent) == LC_GLOBAL_LOCALE);
+    pthread_t thread;
+    check(pthread_create(&thread, NULL, locale_worker, worker) == 0);
+    check(pthread_join(thread, NULL) == 0);
+    check(uselocale(NULL) == parent);
+    freelocale(worker);
+
+    pid_t child = fork();
+    check(child >= 0);
+    if (child == 0) {
+        check(uselocale(NULL) == parent);
+        check(uselocale(LC_GLOBAL_LOCALE) == parent);
+        _Exit(0);
+    }
+    int status;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    check(uselocale(LC_GLOBAL_LOCALE) == parent);
+    freelocale(parent);
+}
+
 void _start(void) {
+    check_thread_locales();
     pthread_key_t keys[PTHREAD_KEYS_MAX], extra;
     check(sysconf(_SC_THREAD_KEYS_MAX) == PTHREAD_KEYS_MAX);
     check(sysconf(_SC_THREAD_DESTRUCTOR_ITERATIONS) == PTHREAD_DESTRUCTOR_ITERATIONS);
