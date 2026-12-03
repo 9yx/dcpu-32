@@ -86,6 +86,9 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             "-shared" | "--shared" => opts.shared = true,
             "-soname" | "--soname" => opts.soname = Some(value()?),
             "--needed" => inputs_in_order.push((Argument::Needed(value()?), whole)),
+            "-E" | "--export-dynamic" => opts.export_dynamic = true,
+            "--no-export-dynamic" => opts.export_dynamic = false,
+            "--export-dynamic-symbol" => opts.export_symbols.push(value()?),
             "--gc-sections" => opts.gc_sections = true,
             "--no-gc-sections" => opts.gc_sections = false,
             "--push-state" => saved_states.push((whole, static_only)),
@@ -122,6 +125,9 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             _ if arg.starts_with("--entry=") => opts.entry = arg[8..].into(),
             _ if arg.starts_with("--output=") => output = arg[9..].into(),
             _ if arg.starts_with("--undefined=") => opts.undefined.push(arg[12..].to_owned()),
+            _ if arg.starts_with("--export-dynamic-symbol=") => {
+                opts.export_symbols.push(arg["--export-dynamic-symbol=".len()..].to_owned());
+            }
             _ if arg.starts_with("--library-path=") => dirs.push(arg[15..].into()),
             _ if arg.starts_with("--library=") => inputs_in_order.push((
                 Argument::Library { name: arg[10..].to_owned(), static_only }, whole,

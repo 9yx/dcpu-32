@@ -9,6 +9,9 @@ dcpu32_user::entry!(run);
 
 extern "C" fn hook() -> u32 { 91 }
 
+#[no_mangle]
+extern "C" fn program_hook() -> u32 { 101 }
+
 fn free_region() -> *mut u8 {
     let length = 128 * 1024;
     let address = unsafe { vm::mmap(ptr::null_mut(), length, vm::PROT_READ, vm::MAP_PRIVATE | vm::MAP_ANONYMOUS, -1, 0) }.unwrap();
@@ -106,6 +109,24 @@ fn check_needed() {
     }
 }
 
+fn check_program_exports() {
+    unsafe {
+        let process = ffi::dlopen(ptr::null(), NOW);
+        assert!(!process.is_null());
+        let hook = ffi::dlsym(process, c"program_hook".as_ptr());
+        assert!(!hook.is_null());
+        let library = ffi::dlopen(c"/libprogram.so".as_ptr(), NOW | LOCAL);
+        assert!(!library.is_null());
+        let slot = ffi::dlsym(library, c"program_hook_slot".as_ptr()).cast::<u32>();
+        assert!(!slot.is_null());
+        assert_eq!(slot.read(), hook as u32);
+        let invoke = core::mem::transmute::<u32, extern "C" fn() -> u32>(slot.read());
+        assert_eq!(invoke(), 101);
+        assert_eq!(ffi::dlclose(library), 0);
+        assert_eq!(ffi::dlclose(process), 0);
+    }
+}
+
 fn run() -> i32 {
     let baseline = free_region();
     for _ in 0..3 {
@@ -136,6 +157,7 @@ fn run() -> i32 {
     assert_eq!(free_region(), baseline);
     check_dlfcn();
     check_needed();
+    check_program_exports();
     assert_eq!(free_region(), baseline);
     write(1, b"9P shared object loaded and executed\n").unwrap();
     0

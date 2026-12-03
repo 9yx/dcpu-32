@@ -1,6 +1,6 @@
 //! Process symbol scopes and lifetime of mapped shared objects.
 
-use super::{mapping::{File, Library}, Error};
+use super::{mapping::{File, Library}, program, Error};
 use crate::{pthread::{self, Mutex}, PATH_MAX};
 use dcpu32_os_abi::{task_slot, MAX_TASKS};
 
@@ -221,15 +221,20 @@ impl Registry {
             let mut library = self.modules[slot].as_mut().unwrap().library.take().unwrap();
             let mut imports = 0;
             let mut failure = None;
-            let result = library.link(|name| match self.resolve(name, scope) {
-                Ok(Some((index, address))) => {
-                    imports |= 1 << index;
-                    Some(address)
+            let result = library.link(|name| {
+                if let Some(address) = program::symbol(name) {
+                    return Some(address);
                 }
-                Ok(None) => None,
-                Err(error) => {
-                    failure = Some(error);
-                    None
+                match self.resolve(name, scope) {
+                    Ok(Some((index, address))) => {
+                        imports |= 1 << index;
+                        Some(address)
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        failure = Some(error);
+                        None
+                    }
                 }
             });
             if let Some(error) = failure { return Err(error); }
@@ -279,6 +284,9 @@ impl Registry {
     pub(crate) fn symbol(&self, handle: usize, name: &[u8]) -> Result<u32, Failure> {
         if name.is_empty() { return Err(Failure::InvalidName); }
         if handle == PROCESS && self.process_opens != 0 {
+            if let Some(address) = program::symbol(name) {
+                return Ok(address);
+            }
             return self.resolve(name, self.global_mask())?.map(|(_, address)| address).ok_or(Failure::NotFound);
         }
         let root = self.modules.iter().position(|m| m.as_ref().is_some_and(|m| m.token == handle && m.opens != 0))

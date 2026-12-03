@@ -24,6 +24,7 @@ use std::{
 
 use dcpu32::elf::{self, Image, LoadOptions, Segment};
 mod dynamic;
+mod program_exports;
 
 use dcpu32::user::PROGRAM_BASE as BASE;
 const PAGE: u32 = 4096;
@@ -71,6 +72,8 @@ pub struct LinkOptions {
     pub shared: bool,
     pub soname: Option<String>,
     pub forbid_text_relocations: bool,
+    pub export_dynamic: bool,
+    pub export_symbols: Vec<String>,
     pub undefined: Vec<String>,
     pub runtime: Option<PathBuf>,
 }
@@ -83,6 +86,8 @@ impl Default for LinkOptions {
             shared: false,
             soname: None,
             forbid_text_relocations: false,
+            export_dynamic: false,
+            export_symbols: Vec::new(),
             undefined: Vec::new(),
             runtime: None,
         }
@@ -95,6 +100,9 @@ struct Member {
 }
 
 pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Result<(), String> {
+    if options.shared && (options.export_dynamic || !options.export_symbols.is_empty()) {
+        return Err("program export options require an executable".into());
+    }
     let runtime = options
         .runtime
         .as_ref()
@@ -224,6 +232,7 @@ fn extract(members: Vec<Member>, options: &LinkOptions) -> Vec<Object> {
         needed.push_back(options.entry.as_str());
     }
     needed.extend(options.undefined.iter().map(String::as_str));
+    needed.extend(options.export_symbols.iter().map(String::as_str));
     fn activate<'a>(
         object: &'a Object,
         needed: &mut VecDeque<&'a str>,
@@ -654,12 +663,18 @@ fn collect_sections(
         objects[i].section_map[s.shndx as usize].map(|section| (i, section))
     };
     let mut queue = VecDeque::new();
-    if options.shared {
+    if options.shared || options.export_dynamic || !options.export_symbols.is_empty() {
         for &(object, index) in defs.values() {
             let symbol = &objects[object].symbols[index];
-            if dynamic::exported(symbol) {
+            if (options.shared && dynamic::exported(symbol)) || program_exports::selected(options, symbol) {
                 queue.extend(section_of(object, symbol));
             }
+        }
+    }
+    for name in &options.export_symbols {
+        let export = defs.get(name.as_str()).map(|&(object, index)| &objects[object].symbols[index]);
+        if !export.is_some_and(program_exports::eligible) {
+            return Err(format!("cannot export program symbol {name}"));
         }
     }
     for name in (!options.shared).then_some(&options.entry).into_iter().chain(&options.undefined) {
@@ -826,6 +841,13 @@ fn finish(
         start
     };
     let mut dynamic = options.shared.then(dynamic::Tables::new);
+    let program_exports = if options.shared {
+        None
+    } else {
+        program_exports::layout(objects, defs, options, cursor, |object, symbol| {
+            address(object, symbol).map(|(value, _)| value)
+        })?
+    };
     if let Some(tables) = dynamic.as_mut() {
         let mut exports: Vec<_> = defs.values().copied().collect();
         exports.sort_by_key(|&(o, s)| &objects[o].symbols[s].name);
@@ -864,6 +886,9 @@ fn finish(
             };
             let (addr, relative) = match definition {
                 Some((object, symbol)) => (address(object, symbol)?.0, symbol.shndx != SHN_ABS),
+                None if sym.name == program_exports::ANCHOR && program_exports.is_some() => {
+                    (program_exports.as_ref().unwrap().base, false)
+                }
                 None if sym.bind == STB_WEAK || dynamic.is_some() => (0, false),
                 None => return Err(format!("undefined symbol {}", sym.name)),
             };
@@ -895,6 +920,7 @@ fn finish(
             )?;
         }
     }
+    outputs.extend(program_exports);
     let segments = outputs
         .iter()
         .map(|s| Segment {

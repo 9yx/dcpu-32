@@ -13,6 +13,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("dcpu32") {
         return;
     }
+    println!("cargo:rustc-link-arg-bin=dynamic-loader-probe=--export-dynamic-symbol=program_hook");
 
     let config = env::var_os("LLVM_CONFIG").unwrap_or_else(|| "llvm-config".into());
     let bin = Command::new(config).arg("--bindir").output().expect("run llvm-config");
