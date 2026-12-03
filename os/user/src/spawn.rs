@@ -2,7 +2,7 @@
 use crate::{
     client::encode_arguments,
     exec::{exec_path, Arguments, DEFAULT_PATH},
-    descriptors::OPEN_MAX,
+    config::{sysconf, SC_OPEN_MAX},
     process::{self, SchedParam},
     signal::{sigaction, sigfillset, signal_bit, sigprocmask, SigAction, SigSet, SIGKILL,
              SIGSTOP, SIG_BLOCK, SIG_SETMASK},
@@ -104,18 +104,16 @@ impl FileActions {
     }
 
     pub fn add_close(&mut self, fd: i32) -> Result<(), u32> {
-        check_fd(fd)?;
-        self.push(Entry::new(CLOSE, fd), b"")
+        self.add_descriptor_action(CLOSE, fd)
     }
 
     pub fn add_dup2(&mut self, fd: i32, target: i32) -> Result<(), u32> {
-        check_fd(fd)?;
-        check_fd(target)?;
+        check_open_range(&[fd, target])?;
         self.push(Entry { target, ..Entry::new(DUP2, fd) }, b"")
     }
 
     pub fn add_open(&mut self, fd: i32, path: &[u8], flags: u32, mode: u32) -> Result<(), u32> {
-        check_fd(fd)?;
+        check_open_range(&[fd])?;
         self.push(Entry { flags, mode, ..Entry::new(OPEN, fd) }, path)
     }
 
@@ -124,8 +122,14 @@ impl FileActions {
     }
 
     pub fn add_fchdir(&mut self, fd: i32) -> Result<(), u32> {
-        check_fd(fd)?;
-        self.push(Entry::new(FCHDIR, fd), b"")
+        self.add_descriptor_action(FCHDIR, fd)
+    }
+
+    fn add_descriptor_action(&mut self, action: u32, fd: i32) -> Result<(), u32> {
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        self.push(Entry::new(action, fd), b"")
     }
 
     fn apply(&self) -> Result<(), u32> {
@@ -134,7 +138,10 @@ impl FileActions {
             let path = &self.paths[start..start + entry.len as usize];
             let fd = entry.fd;
             match entry.action {
-                CLOSE => close_if_open(fd)?,
+                CLOSE => match crate::close(fd) {
+                    Err(EBADF) => check_open_range(&[fd])?,
+                    result => result?,
+                },
                 DUP2 if fd == entry.target => {
                     let flags = crate::fcntl(fd, F_GETFD, 0)? as u32;
                     crate::fcntl(fd, F_SETFD, flags & !FD_CLOEXEC)?;
@@ -159,8 +166,15 @@ impl FileActions {
     }
 }
 
-fn check_fd(fd: i32) -> Result<(), u32> {
-    if (0..OPEN_MAX as i32).contains(&fd) { Ok(()) } else { Err(EBADF) }
+fn check_open_range(descriptors: &[i32]) -> Result<(), u32> {
+    if descriptors.iter().any(|&fd| fd < 0) {
+        return Err(EBADF);
+    }
+    let limit = sysconf(SC_OPEN_MAX)?.ok_or(EINVAL)?;
+    if descriptors.iter().any(|&fd| fd >= limit) {
+        return Err(EBADF);
+    }
+    Ok(())
 }
 
 fn close_if_open(fd: i32) -> Result<(), u32> {

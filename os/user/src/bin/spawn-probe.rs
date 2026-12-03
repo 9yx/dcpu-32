@@ -6,6 +6,7 @@ use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::{
     self as os,
     process::{self, SchedParam, SCHED_FIFO, SCHED_OTHER, SCHED_RR},
+    resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     signal::{sigaction, signal_bit, sigprocmask, SigAction, SIGUSR1, SIGUSR2, SIG_SETMASK},
     spawn::{
         ffi, posix_spawn, posix_spawnp, Attributes, FileActions, POSIX_SPAWN_RESETIDS,
@@ -57,6 +58,10 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
             Some(b"inherited fifo") => expect_schedule(SCHED_FIFO, 7),
             Some(b"changed priority") => expect_schedule(SCHED_FIFO, 11),
             Some(b"explicit rr") => expect_schedule(SCHED_RR, 15),
+            Some(b"descriptor actions") => {
+                assert_eq!(os::getcwd(&mut [0; 16]).unwrap(), b"/");
+                assert_eq!(os::fcntl(19, F_GETFD, 0), Err(EBADF));
+            }
             Some(b"full table") => {
                 assert_eq!(os::dup(4), Err(EMFILE));
             }
@@ -129,6 +134,7 @@ fn parent() {
     let invalid_flags = Attributes { flags: POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP, ..Default::default() };
     assert_eq!(posix_spawn(EXE, None, Some(&invalid_flags), ARGS, ENV), Err(EINVAL));
 
+    descriptor_actions();
     unsafe { c_spawn() };
     scheduling_spawn();
     // Fill the descriptor table with references to one 9P file.
@@ -141,6 +147,31 @@ fn parent() {
     check_status(posix_spawn(EXE, None, None, &[b"spawn-probe", b"full table"], ENV).unwrap(), 0);
 
     assert_eq!(os::write(1, b"spawn ok\n"), Ok(9));
+}
+
+fn descriptor_actions() {
+    let args = &[b"spawn-probe".as_slice(), b"descriptor actions".as_slice()];
+    let original = getrlimit(RLIMIT_NOFILE).unwrap();
+    setrlimit(RLIMIT_NOFILE, Rlimit { rlim_cur: 20, ..original }).unwrap();
+
+    let mut actions = FileActions::new();
+    assert_eq!(actions.add_open(20, b"/tmp", O_RDONLY, 0), Err(EBADF));
+    assert_eq!(actions.add_dup2(20, 4), Err(EBADF));
+    assert_eq!(actions.add_dup2(4, 20), Err(EBADF));
+    assert_eq!(actions.add_fchdir(-1), Err(EBADF));
+    actions.add_close(19).unwrap();
+    check_status(posix_spawn(EXE, Some(&actions), None, args, ENV).unwrap(), 0);
+
+    for fd in [20, i32::MAX] {
+        let mut close = FileActions::new();
+        assert_eq!(unsafe { ffi::posix_spawn_file_actions_addclose(&mut close, fd) }, 0);
+        check_status(posix_spawn(EXE, Some(&close), None, args, ENV).unwrap(), 127);
+        let mut chdir = FileActions::new();
+        assert_eq!(unsafe { ffi::posix_spawn_file_actions_addfchdir(&mut chdir, fd) }, 0);
+        check_status(posix_spawn(EXE, Some(&chdir), None, args, ENV).unwrap(), 127);
+    }
+
+    setrlimit(RLIMIT_NOFILE, original).unwrap();
 }
 
 fn expect_schedule(policy: i32, priority: i32) {
