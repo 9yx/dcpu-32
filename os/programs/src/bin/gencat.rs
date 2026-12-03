@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+#[path = "common/atomic_file.rs"]
+mod atomic_file;
 #[path = "gencat/catalog.rs"]
 mod catalog;
 #[path = "gencat/source.rs"]
@@ -11,9 +13,9 @@ mod source;
 use alloc::vec::Vec;
 use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
 use dcpu32_user::{
-    close, current_umask, fchmod, fstat, fsync, open, read, realpath_allow_missing, rename,
-    stat::{S_IFMT, S_IFREG}, temporary::mkstemp, unlink,
-    EINVAL, ENOENT, ENOMEM, ENAMETOOLONG, O_NONBLOCK, O_RDONLY, PATH_MAX,
+    close, fstat, open, read, realpath_allow_missing,
+    stat::{S_IFMT, S_IFREG},
+    EINVAL, ENOENT, ENOMEM, O_NONBLOCK, O_RDONLY, PATH_MAX,
 };
 
 dcpu32_programs::entry!(run);
@@ -70,7 +72,7 @@ fn run(start: &Startup<'_>) -> i32 {
         Err(_) => return fail(catalog, b"cannot encode catalog"),
     };
     let written = match path {
-        Some(path) => publish(path, existing.as_ref().map(|(_, mode)| *mode), &bytes),
+        Some(path) => atomic_file::publish(path, existing.as_ref().map(|(_, mode)| *mode), &bytes, b".gencat.XXXXXX"),
         None => write_all(1, &bytes),
     };
     if written.is_err() { fail(catalog, b"cannot write catalog") } else { 0 }
@@ -109,27 +111,4 @@ fn load(path: &[u8]) -> Result<Option<(Vec<u8>, u32)>, u32> {
     })();
     let closed = close(fd);
     result.and_then(|catalog| closed.map(|()| catalog))
-}
-
-fn publish(path: &[u8], mode: Option<u32>, bytes: &[u8]) -> Result<(), u32> {
-    let mode = match mode {
-        Some(mode) => mode,
-        None => 0o666 & !current_umask()?,
-    };
-    let parent_length = path.iter().rposition(|&byte| byte == b'/').ok_or(EINVAL)? + 1;
-    let suffix = b".gencat.XXXXXX";
-    let length = parent_length + suffix.len();
-    let mut temporary = [0; PATH_MAX - 1];
-    let temporary = temporary.get_mut(..length).ok_or(ENAMETOOLONG)?;
-    temporary[..parent_length].copy_from_slice(&path[..parent_length]);
-    temporary[parent_length..].copy_from_slice(suffix);
-
-    let fd = mkstemp(temporary)?;
-    let result = write_all(fd, bytes).and_then(|()| fchmod(fd, mode)).and_then(|()| fsync(fd));
-    let closed = close(fd);
-    let result = result.and(closed).and_then(|()| rename(temporary, path));
-    if result.is_err() {
-        let _ = unlink(temporary);
-    }
-    result
 }
