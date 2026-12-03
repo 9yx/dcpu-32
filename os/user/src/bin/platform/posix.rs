@@ -11,7 +11,8 @@ use dcpu32_user::{
     deferred_priority_mask, deliver_queue_signal,
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, decode_io_defer, defer_io_reply,
     defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
-    exchange_graphics_for_process, ninep::{ArchiveMount, Session, StandardDevices, TerminalConnection},
+    exchange_graphics_for_process, exchange_network_broker,
+    ninep::{ArchiveMount, NetworkMount, Session, StandardDevices, TerminalConnection},
     notify_graphics_reset,
     receive_process_event_until, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
     time::{clock_gettime, monotonic_micros, realtime_micros, CLOCK_REALTIME},
@@ -21,6 +22,10 @@ use dcpu32_user::{
 
 #[path = "entropy.rs"]
 mod entropy;
+
+static mut NETWORK_FRAME: [u8; 1536] = [0; 1536];
+static mut NETWORK: NetworkMount<'static> =
+    NetworkMount::new(unsafe { &mut *core::ptr::addr_of_mut!(NETWORK_FRAME) }, exchange_network_broker);
 
 static mut DEVICE_FRAME: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
 static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyExport::new();
@@ -132,6 +137,7 @@ fn reply_to_client(caller: u32, words: Message) -> bool {
 }
 
 pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool) -> i32 {
+    server.install_network(unsafe { &mut *core::ptr::addr_of_mut!(NETWORK) });
     server.install_message_queues(unsafe { &mut *core::ptr::addr_of_mut!(MESSAGE_QUEUES) });
     server.install_semaphore_sets(unsafe { &mut *core::ptr::addr_of_mut!(SEMAPHORE_SETS) });
     server.install_shared_memory(unsafe { &mut *core::ptr::addr_of_mut!(SHARED_MEMORY) });

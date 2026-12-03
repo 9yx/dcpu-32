@@ -865,6 +865,15 @@ unsafe fn unix_address(
 /// The address contains a readable family and NUL-terminated pathname.
 #[no_mangle]
 pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
+    use crate::socket::{bind_raw, AF_INET, IPV4_ADDRESS_BYTES};
+    if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == AF_INET as u16 {
+        if length as usize != IPV4_ADDRESS_BYTES {
+            return failure(crate::EINVAL as c_int) as c_int;
+        }
+        return status_result(bind_raw(fd, unsafe {
+            core::slice::from_raw_parts(address.cast::<u8>(), IPV4_ADDRESS_BYTES)
+        }));
+    }
     status_result(unsafe { unix_address(address, length) }
         .and_then(|address| crate::socket::bind(fd, &address)))
 }
@@ -925,26 +934,31 @@ pub unsafe extern "C" fn accept4(
 
 unsafe fn get_socket_address(
     fd: c_int, address: *mut c_void, length: *mut c_uint,
-    get: fn(c_int) -> Result<crate::socket::UnixAddress, u32>,
+    peer: bool,
 ) -> c_int {
     if address.is_null() || length.is_null() {
         return failure(EFAULT) as c_int;
     }
-    status_result(get(fd).map(|result| unsafe { output_address(address, length, &result) }))
+    let mut bytes = [0; crate::socket::ADDRESS_BYTES];
+    status_result(crate::socket::socket_address_raw(fd, peer, &mut bytes).map(|count| unsafe {
+        let capacity = length.read() as usize;
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), address.cast(), count.min(capacity));
+        length.write(count as c_uint);
+    }))
 }
 
 /// # Safety
 /// Address is writable through the capacity supplied by the writable length.
 #[no_mangle]
 pub unsafe extern "C" fn getsockname(fd: c_int, address: *mut c_void, length: *mut c_uint) -> c_int {
-    unsafe { get_socket_address(fd, address, length, crate::socket::getsockname) }
+    unsafe { get_socket_address(fd, address, length, false) }
 }
 
 /// # Safety
 /// Address is writable through the capacity supplied by the writable length.
 #[no_mangle]
 pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *mut c_uint) -> c_int {
-    unsafe { get_socket_address(fd, address, length, crate::socket::getpeername) }
+    unsafe { get_socket_address(fd, address, length, true) }
 }
 
 #[no_mangle]

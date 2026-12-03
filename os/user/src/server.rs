@@ -44,6 +44,8 @@ mod named_queues;
 pub use named_queues::{NamedQueueService, QueueSignal};
 mod file_mapping;
 mod named_semaphores;
+mod network;
+pub use network::NetworkPort;
 mod pipe_io;
 mod poll;
 mod terminal_io;
@@ -174,6 +176,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     terminal_access: fn(u32, i32) -> Result<(), u32>,
     scratch: &'a mut [u8],
     terminal: Terminal,
+    network: Option<&'a mut dyn NetworkPort>,
     fs: FileSystem<'a, D>,
     next_pending: usize,
     pending_io: u32,
@@ -238,6 +241,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             files: OpenFiles::new(),
             fork_caller,
             terminal: Terminal::new(),
+            network: None,
             fs: FileSystem::new(disk),
             next_pending: 0,
             pending_io: 0,
@@ -379,6 +383,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
+    pub fn install_network(&mut self, network: &'a mut dyn NetworkPort) {
+        self.network = Some(network);
+    }
+
     pub fn mount_devices(&mut self, devices: &'a mut dyn ArchivePort) -> Result<(), u32> {
         let console = self.fs.set_devices(devices)?;
         self.files.mount_boot_console(console);
@@ -425,6 +433,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let _ = control(0, [dcpu32_os_abi::terminal::HANGUP, id, 0, 0]);
         });
         self.fs.close_released(self.files.take_closed_remote());
+        let mut closed = self.files.take_closed_network();
+        if let Some(network) = &mut self.network {
+            while closed != 0 {
+                network.close(closed.trailing_zeros() as u8);
+                closed &= closed - 1;
+            }
+        }
     }
 
     /// UID-only publication for older platform adapters.
@@ -827,6 +842,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             scratch: self.scratch,
             terminal: &mut self.terminal,
             output_wait: None,
+            network: &mut self.network,
             fs: &mut self.fs,
         };
         if matches!(request[0], SOCKET_CONNECT | SOCKET_CONNECT_WAIT) {
@@ -1057,6 +1073,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         process: &mut ProcessFiles, files: &mut OpenFiles, args: AcceptRequest,
         copy: impl FnOnce(u32, &[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
+        if let Ok(index) = process.descriptors.socket_index(args.fd) {
+            if files.socket(index).internet.is_some() {
+                return Some([crate::EOPNOTSUPP, 0, 0, 0]);
+            }
+        }
         let result = process.descriptors.accept(args.fd, args.flags, files, |address| {
             let count = args.size.min(address.len());
             if count == 0 { Ok(()) } else { copy(process.pid, &address[..count]) }
@@ -1338,6 +1359,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     scratch: &'a mut [u8],
     terminal: &'a mut Terminal,
     output_wait: Option<OutputWait>,
+    network: &'a mut Option<&'ram mut dyn NetworkPort>,
     fs: &'a mut FileSystem<'ram, D>,
 }
 
@@ -1418,13 +1440,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 })
             }
             GETRLIMIT | SETRLIMIT => Err(EINVAL),
-            SOCKET if header == SOCKET => socket_type(fd as i32, lo as i32, hi as i32)
-                .and_then(|(kind, flags)| self.descriptors.socket(kind, flags, self.files)),
+            SOCKET if header == SOCKET => self.create_socket(fd as i32, lo as i32, hi as i32),
             SOCKET_DISCONNECT if header == SOCKET_DISCONNECT && lo == 0 && hi == 0 => {
                 self.descriptors.socket_index(fd).and_then(|index| self.files.connect_datagram(index, None)).map(|()| 0)
             }
             SOCKET_BIND if header == SOCKET_BIND => self.bind_socket(caller, fd, hi as usize).map(|()| 0),
-            SOCKET_LISTEN if header == SOCKET_LISTEN => self.descriptors.listen(fd, lo as i32, self.files),
+            SOCKET_LISTEN if header == SOCKET_LISTEN => self.listen_socket(fd, lo as i32),
             SOCKET_GETOPT if header == SOCKET_GETOPT => return socket_value_reply(self.socket_option(fd, lo as i32, hi as i32)),
             SOCKET_SET_TIMEOUT => self.descriptors.socket_index(fd).and_then(|index| {
                 let duration = u64::from(lo) | (u64::from(hi) << 32);
@@ -2383,8 +2404,41 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(count as u32)
     }
 
+    fn create_socket(&mut self, domain: i32, kind: i32, protocol: i32) -> Result<u32, u32> {
+        if domain != crate::socket::AF_INET {
+            let (kind, flags) = socket_type(domain, kind, protocol)?;
+            return self.descriptors.socket(kind, flags, self.files);
+        }
+        let (kind, flags) = crate::socket::socket_kind(kind)?;
+        if kind != SocketKind::Stream || !matches!(protocol, 0 | crate::socket::IPPROTO_TCP) {
+            return Err(crate::EPROTONOSUPPORT);
+        }
+        let network = self.network.as_mut().ok_or(crate::EAFNOSUPPORT)?;
+        self.descriptors.internet_socket(flags, self.files, || network.open())
+    }
+
+    fn listen_socket(&mut self, fd: u32, backlog: i32) -> Result<u32, u32> {
+        let index = self.descriptors.socket_index(fd)?;
+        if let Some(handle) = self.files.socket(index).internet {
+            self.network.as_mut().ok_or(crate::ENODEV)?.listen(handle, backlog)?;
+            self.files.socket(index).internet_listening();
+            Ok(0)
+        } else {
+            self.descriptors.listen(fd, backlog, self.files)
+        }
+    }
+
     fn bind_socket(&mut self, caller: u32, fd: u32, size: usize) -> Result<(), u32> {
         let index = self.descriptors.socket_index(fd)?;
+        if let Some(handle) = self.files.socket(index).internet {
+            let mut bytes = [0; crate::socket::IPV4_ADDRESS_BYTES];
+            if size != bytes.len() {
+                return Err(EINVAL);
+            }
+            (self.copy_input)(caller, &mut bytes)?;
+            let address = crate::socket::decode_ipv4(&bytes)?;
+            return self.network.as_mut().ok_or(crate::ENODEV)?.bind(handle, address);
+        }
         if self.files.connecting(index) {
             return Err(EINVAL);
         }
@@ -2413,6 +2467,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         &mut self, caller: u32, fd: u32, size: usize, clock: fn() -> Result<u64, u32>,
     ) -> Result<Option<usize>, u32> {
         let index = self.descriptors.socket_index(fd)?;
+        if self.files.socket(index).internet.is_some() {
+            return Err(crate::EOPNOTSUPP);
+        }
         let datagram = self.files.socket(index).kind == SocketKind::Datagram;
         if !datagram {
             self.files.check_connect(index)?;
@@ -2435,6 +2492,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn socket_name(&mut self, caller: u32, fd: u32, size: usize, peer: bool) -> Result<u32, u32> {
         let index = self.descriptors.socket_index(fd)?;
+        if let Some(handle) = self.files.socket(index).internet {
+            let endpoint = self.network.as_mut().ok_or(crate::ENODEV)?.endpoint(handle, peer)?;
+            let bytes = crate::socket::encode_ipv4(endpoint);
+            let count = size.min(bytes.len());
+            if count != 0 {
+                (self.copy_caller)(caller, &bytes[..count])?;
+            }
+            return Ok(bytes.len() as u32);
+        }
         let address = if peer && self.files.packet_id(index).is_some() {
             self.files.packet_peer_name(index)?
         } else if peer {

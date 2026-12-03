@@ -302,7 +302,7 @@ pub use transport::{
 };
 
 #[cfg(target_arch = "dcpu32")]
-pub use transport::exchange_network;
+pub use transport::{exchange_network, exchange_network_broker};
 
 #[macro_export]
 macro_rules! entry {

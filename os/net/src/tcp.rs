@@ -161,8 +161,12 @@ impl<'a> Sessions<'a> {
     }
 
     pub fn listen_queue(&mut self, id: u32, port: u16, backlog: usize) -> Result<(), u32> {
-        self.listen(id, port)?;
         let index = self.entry(id)?;
+        if self.entries[index].backlog == 0 {
+            self.listen(id, port)?;
+        } else if self.entries[index].local.is_none_or(|local| local.port != port) {
+            return Err(EINVAL);
+        }
         let entry = &mut self.entries[index];
         entry.backlog = backlog.clamp(1, SESSIONS - 1);
         self.sockets.get_mut::<Socket>(entry.handle).set_timeout(Some(HANDSHAKE_TIMEOUT));

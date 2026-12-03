@@ -1546,8 +1546,11 @@ impl Kernel {
                         }
                         // Store the actual destination so receive and exit can match queued IPC.
                         self.tasks[caller].frame.regs[A] = self.tasks[backend].pid;
-                        let process = self.reply_owner[SERVER]
-                            .map_or(0, |owner| self.tasks[owner].process_id);
+                        let process = if frame.regs[C] == dcpu32_os_abi::NETWORK_BROKER {
+                            SERVER_PID
+                        } else {
+                            self.reply_owner[SERVER].map_or(0, |owner| self.tasks[owner].process_id)
+                        };
                         self.tasks[caller].frame.regs[C] = process;
                         self.call_buffer(backend, caller, start, capacity);
                     }
@@ -2423,6 +2426,13 @@ mod tests {
         run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 40, 0, 0]);
         run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, [7, 42, 0x60000, 128]);
         assert_eq!(kernel.tasks[backend].frame.payload(), [7, 0, 0, 128]);
+        run(&mut kernel, backend, 3, SERVER_PID, [EINVAL, 0, 0, 0]);
+        run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 40, 0, 0]);
+        let request = [7, dcpu32_os_abi::NETWORK_BROKER, 0x60000, 128];
+        run(&mut kernel, CLIENT, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, request);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EPERM);
+        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, request);
+        assert_eq!(kernel.tasks[backend].frame.payload(), [7, SERVER_PID, 0, 128]);
         run(&mut kernel, backend, 3, SERVER_PID, [EINVAL, 0, 0, 0]);
         run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 40, 0, 0]);
         run(&mut kernel, SERVER, 0, 0, [0; 4]);

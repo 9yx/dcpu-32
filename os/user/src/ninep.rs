@@ -11,6 +11,7 @@ mod font_session;
 mod graphics;
 mod message_control;
 mod mount;
+mod network_mount;
 mod placed;
 mod pty;
 mod server;
@@ -45,6 +46,7 @@ pub use crate::session_calls::{
 pub use message_control::{clipboard_name_request, MESSAGE_CONTROL_PATH};
 pub use crate::message_atoms::{FIRST_CLIPBOARD_NAME, MESSAGE_NAME_MAX};
 pub use mount::ArchiveMount;
+pub use network_mount::NetworkMount;
 pub use crate::pty::PtyId;
 pub use placed::PlacedTree;
 pub use pty::{PtyExport, PtyNode};

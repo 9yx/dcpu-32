@@ -41,6 +41,7 @@ pub(crate) struct LocalSocket {
     packet: Option<packet::PacketSocket>,
     pub(crate) binding: Option<(u64, UnixAddress)>,
     pub(crate) peer: UnixAddress,
+    pub(crate) internet: Option<u8>,
     connect_error: Option<(u32, bool)>,
     nonblocking: bool,
     timeout: [u64; 2],
@@ -55,10 +56,14 @@ impl LocalSocket {
     fn new(nonblocking: bool, queues: Option<(usize, usize)>) -> Self {
         Self {
             kind: SocketKind::Stream, queues, packet: None, binding: None, peer: UnixAddress::UNNAMED,
-            connect_error: None, nonblocking, accepted: false,
+            connect_error: None, nonblocking, accepted: false, internet: None,
             timeout: [0; 2], refs: 1,
             backlog: 0, pending: [0; SOMAXCONN], count: 0,
         }
+    }
+
+    pub(crate) fn internet_listening(&mut self) {
+        self.backlog = 1;
     }
 
     pub(crate) fn has_error(&self) -> bool {
@@ -176,6 +181,7 @@ pub(crate) struct OpenFiles {
     file: [Option<FileDescription>; OPEN_MAX * MAX_TASKS],
     mappings: [Option<MappingLease>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
     released_remote: [u32; 2],
+    released_network: u32,
     released_pty_masters: u32,
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
@@ -203,6 +209,7 @@ impl OpenFiles {
             file: [None; OPEN_MAX * MAX_TASKS],
             mappings: [None; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
             released_remote: [0; 2],
+            released_network: 0,
             released_pty_masters: 0,
             console: [[false; 2]; MAX_TASKS],
             boot_console: None,
@@ -281,6 +288,10 @@ impl OpenFiles {
 
     pub(crate) fn tmp_pins(&self) -> u32 {
         self.file.iter().flatten().fold(0, |pins, file| pins | file.node.tmp_pin())
+    }
+
+    pub(crate) fn take_closed_network(&mut self) -> u32 {
+        core::mem::take(&mut self.released_network)
     }
 
     pub(crate) fn take_closed_remote(&mut self) -> [u32; 2] {
@@ -424,6 +435,9 @@ impl OpenFiles {
                 if socket.refs == 0 {
                     self.connects.close(index);
                     let mut socket = self.sockets[index].take().unwrap();
+                    if let Some(handle) = socket.internet {
+                        self.released_network |= 1 << handle;
+                    }
                     if let Some(packet) = &mut socket.packet {
                         self.notify_packet_close(socket.kind, *packet, false);
                         self.release_packet_records(packet.take_inbox());
@@ -725,6 +739,20 @@ impl Descriptors {
             SocketKind::Stream => LocalSocket::new(nonblocking, None),
             SocketKind::Datagram | SocketKind::SeqPacket => files.packets.socket(index, kind, nonblocking)?,
         };
+        files.sockets[index] = Some(socket);
+        self.slots[fd] = Some(OpenFile::Socket(index));
+        self.flags[fd] = fd_flags(flags);
+        Ok(fd as u32)
+    }
+
+    pub(crate) fn internet_socket(
+        &mut self, flags: u32, files: &mut OpenFiles, open: impl FnOnce() -> Result<u8, u32>,
+    ) -> Result<u32, u32> {
+        let fd = self.free_slot_from(0)?;
+        let index = files.sockets.iter().position(Option::is_none).ok_or(crate::ENFILE)?;
+        let handle = open()?;
+        let mut socket = LocalSocket::new(flags & O_NONBLOCK != 0, None);
+        socket.internet = Some(handle);
         files.sockets[index] = Some(socket);
         self.slots[fd] = Some(OpenFile::Socket(index));
         self.flags[fd] = fd_flags(flags);

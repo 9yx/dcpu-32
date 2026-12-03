@@ -28,6 +28,26 @@ use dcpu32_os_abi::{signal::RESTART_DEFERRED, IO_BUFFER_MAX};
 pub const AF_UNSPEC: i32 = 0;
 pub const AF_UNIX: i32 = 1;
 pub const AF_LOCAL: i32 = AF_UNIX;
+pub const AF_INET: i32 = 2;
+pub const IPPROTO_TCP: i32 = 6;
+pub(crate) const IPV4_ADDRESS_BYTES: usize = 16;
+
+pub(crate) fn decode_ipv4(bytes: &[u8]) -> Result<core::net::SocketAddrV4, u32> {
+    let bytes: &[u8; IPV4_ADDRESS_BYTES] = bytes.try_into().map_err(|_| EINVAL)?;
+    if u16::from_le_bytes([bytes[0], bytes[1]]) != AF_INET as u16 {
+        return Err(EAFNOSUPPORT);
+    }
+    let ip = core::net::Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
+    Ok(core::net::SocketAddrV4::new(ip, u16::from_be_bytes([bytes[2], bytes[3]])))
+}
+
+pub(crate) fn encode_ipv4(address: core::net::SocketAddrV4) -> [u8; IPV4_ADDRESS_BYTES] {
+    let mut bytes = [0; IPV4_ADDRESS_BYTES];
+    bytes[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    bytes[2..4].copy_from_slice(&address.port().to_be_bytes());
+    bytes[4..8].copy_from_slice(&address.ip().octets());
+    bytes
+}
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_SEQPACKET: i32 = 5;
@@ -148,6 +168,10 @@ pub(crate) fn socket_type(domain: i32, kind: i32, protocol: i32) -> Result<(Sock
     if protocol != 0 {
         return Err(EPROTONOSUPPORT);
     }
+    socket_kind(kind)
+}
+
+pub(crate) fn socket_kind(kind: i32) -> Result<(SocketKind, u32), u32> {
     let kind = kind as u32;
     let mode = match (kind & !SOCKET_FLAGS) as i32 {
         SOCK_STREAM => SocketKind::Stream,
@@ -165,7 +189,17 @@ pub fn socket(domain: i32, kind: i32, protocol: i32) -> Result<i32, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn bind(fd: i32, address: &UnixAddress) -> Result<(), u32> {
-    call_read_buffer(SOCKET_BIND, fd as u32, address.bytes()).map(|_| ())
+    bind_raw(fd, address.bytes())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn bind_ipv4(fd: i32, address: core::net::SocketAddrV4) -> Result<(), u32> {
+    bind_raw(fd, &encode_ipv4(address))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn bind_raw(fd: i32, bytes: &[u8]) -> Result<(), u32> {
+    call_read_buffer(SOCKET_BIND, fd as u32, bytes).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -181,8 +215,22 @@ pub fn getpeername(fd: i32) -> Result<UnixAddress, u32> {
 #[cfg(target_arch = "dcpu32")]
 fn socket_address(fd: i32, op: u32) -> Result<UnixAddress, u32> {
     let mut bytes = [0; ADDRESS_BYTES];
-    let count = unsafe { call_buffer(op, fd, bytes.as_mut_ptr(), bytes.len()) }?;
-    UnixAddress::decode(bytes.get(..count).ok_or(EIO)?)
+    let length = socket_address_raw(fd, op == SOCKET_PEER, &mut bytes)?;
+    UnixAddress::decode(&bytes[..length])
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn getsockname_ipv4(fd: i32) -> Result<core::net::SocketAddrV4, u32> {
+    let mut bytes = [0; ADDRESS_BYTES];
+    let length = socket_address_raw(fd, false, &mut bytes)?;
+    decode_ipv4(&bytes[..length])
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn socket_address_raw(fd: i32, peer: bool, bytes: &mut [u8; ADDRESS_BYTES]) -> Result<usize, u32> {
+    let op = if peer { SOCKET_PEER } else { SOCKET_NAME };
+    let length = unsafe { call_buffer(op, fd, bytes.as_mut_ptr(), bytes.len()) }?;
+    if length <= bytes.len() { Ok(length) } else { Err(EIO) }
 }
 
 #[cfg(target_arch = "dcpu32")]

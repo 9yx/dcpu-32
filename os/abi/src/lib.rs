@@ -37,6 +37,8 @@ pub const BOOT_GRAPHICS: u32 = 2;
 pub const BOOT_NETWORK: u32 = 4;
 /// Logical IPC address for the boot network service, outside the PID range.
 pub const NETWORK_ENDPOINT: u32 = 0x8000_0000;
+/// Ask the network endpoint to act under the POSIX broker's own authority.
+pub const NETWORK_BROKER: u32 = u32::MAX;
 
 pub const fn network_slot(services: u32) -> Option<usize> {
     if services & BOOT_NETWORK == 0 {

@@ -99,6 +99,11 @@ pub fn exchange_network(buffer: &mut [u8], request: usize) -> Result<usize, u32>
     exchange(NETWORK_ENDPOINT, buffer, request, 0, IO_BUFFER_MAX)
 }
 
+/// Use POSIX-owned network fids across requests, process exits, and inherited descriptors.
+pub fn exchange_network_broker(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
+    exchange(NETWORK_ENDPOINT, buffer, request, dcpu32_os_abi::NETWORK_BROKER, IO_BUFFER_MAX)
+}
+
 pub fn exchange_graphics(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
     exchange_graphics_for_process(buffer, request, 0)
 }
