@@ -81,6 +81,38 @@ printf 'extended pax passed\n'
 """
 
 
+rename_script = r"""set -e
+cd /tmp
+pax -f /input.tar -s '#^\(tree\)/#stage/\1/#p' tree/sub/file >substitution
+cmp substitution /expected-substitution
+pax -f /input.tar -s '/[ae]/&_/g' tree/sub/file >global-substitution
+cmp global-substitution /expected-global-substitution
+pax -f /input.tar -s '§^tree§other§' tree/sub/file >utf8-delimiter
+cmp utf8-delimiter /expected-utf8-delimiter
+pax -rn -f /updates.tar pick
+pax -run -f /updates.tar -s '#^pick$#chosen#' pick
+cmp pick /local
+cmp chosen /payload
+if pax -s '/x/\9/' -f /input.tar; then exit 104; fi
+if pax -r -f /input.tar -s '#^tree#../escape#' tree; then exit 105; fi
+if cat /escape/sub/file; then exit 106; fi
+pax -r -f /input.tar -s '#^tree#mapped#' tree
+cmp mapped/sub/file /payload
+cmp mapped/alias /payload
+printf 'local\n' >mapped/alias
+cmp mapped/sub/file /local
+mkdir copied
+pax -rw -s '#file$#item#S' mapped copied
+cmp copied/mapped/sub/item /local
+cmp copied/mapped/link /local
+pax -w -f renamed.tar -s '#^mapped/link$##' -s '#^mapped#bundle#' -s '#^bundle#wrong#' mapped
+printf 'RENAME_START\n'
+cat renamed.tar
+printf 'RENAME_END\n'
+printf 'rename pax passed\n'
+""".encode()
+
+
 global_script = b"""set -e
 cd /tmp
 cat /global.tar >continued.tar
@@ -164,6 +196,11 @@ def pax_paths(archive):
     add(archive, "metadata/link", kind=tarfile.SYMTYPE, target=long_name)
     add(archive, f"metadata/{binary_name}", b"binary name")
 
+
+
+def updates(archive):
+    add(archive, "pick", b"local\n")
+    add(archive, "pick", payload, headers={"mtime": "123"})
 
 
 def global_pax():
@@ -263,6 +300,11 @@ with TemporaryDirectory() as directory:
             "checks": script,
             "extended-checks": extended_script,
             "cpio-checks": cpio_script,
+            "rename-checks": rename_script,
+            "expected-substitution": b"stage/tree/sub/file\n",
+            "expected-global-substitution": b"tre_e_/sub/file_\n",
+            "expected-utf8-delimiter": b"other/sub/file\n",
+            "updates.tar": fixture(tarfile.PAX_FORMAT, updates),
             "global-checks": global_script,
             "global.tar": global_pax(),
             "input.cpio": input_cpio(work, cpio),
@@ -321,6 +363,17 @@ with TemporaryDirectory() as directory:
             binary = tar.getmember(f"metadata/{binary_name}")
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
+
+        before, separator, data = run(image, "rename-checks").partition(b"RENAME_START\n")
+        assert separator and b"tree/sub/file >> stage/tree/sub/file" in before, (image, before[:2000])
+        assert b"invalid pathname substitution" in before and b"unsafe archive pathname" in before, (image, before[:2000])
+        renamed, separator, after = data.partition(b"RENAME_END\n")
+        assert separator and after == b"rename pax passed\n$ exit\nconsole: stopped\n", (image, after[:2000])
+        with tarfile.open(fileobj=BytesIO(renamed)) as tar:
+            assert all(member.name == "bundle" or member.name.startswith("bundle/") for member in tar)
+            assert "bundle/link" not in tar.getnames()
+            assert tar.getmember("bundle/alias").islnk() or tar.getmember("bundle/sub/file").islnk()
+            assert tar.extractfile("bundle/alias").read() == tar.extractfile("bundle/sub/file").read() == b"local\n"
 
         before, separator, data = run(image, "global-checks").partition(b"GLOBAL_START\n")
         assert separator and b"append format does not match archive" in before, (image, before[:2000])

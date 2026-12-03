@@ -69,6 +69,15 @@ impl<'a> Extractor<'a> {
         })
     }
 
+    pub fn newer_than_destination(&self, member: &Member) -> bool {
+        clean(&member.name, false)
+            .and_then(|name| {
+                let (dir, base) = parent(self.root.0, &name, false)?;
+                fstatat(dir.0, base, AT_SYMLINK_NOFOLLOW)
+            })
+            .map_or(true, |info| newer(member.mtime, info.st_mtim))
+    }
+
     pub fn file_identity(&self, name: &[u8]) -> Option<Identity> {
         let name = clean(name, false).ok()?;
         let (dir, base) = parent(self.root.0, &name, false).ok()?;

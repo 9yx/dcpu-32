@@ -14,6 +14,8 @@ mod extract;
 #[path = "common/lines.rs"]
 #[allow(dead_code)]
 mod lines;
+#[path = "pax/rename.rs"]
+mod rename;
 #[path = "pax/stream.rs"]
 mod stream;
 #[path = "pax/tar.rs"]
@@ -54,6 +56,7 @@ struct Options {
     one_device: bool,
     directory_only: bool,
     reset_atime: bool,
+    substitutions: Vec<rename::Rule>,
     keep: bool,
     update: bool,
     owner: bool,
@@ -100,7 +103,7 @@ impl Options {
                     }
                     b'L' => options.follow_all = true,
                     b'X' => options.one_device = true,
-                    b'f' | b'b' | b'x' | b'p' => {
+                    b'f' | b'b' | b'x' | b'p' | b's' => {
                         let rest = &arg[index + 2..];
                         let value = if rest.is_empty() {
                             args.next().ok_or(b"missing option argument".as_slice())?
@@ -109,6 +112,11 @@ impl Options {
                         };
                         match flag {
                             b'f' => options.archive = Some(value.to_vec()),
+                            b's' => {
+                                let rule = rename::Rule::parse(value, options.substitutions.last())
+                                    .map_err(|()| b"invalid pathname substitution".as_slice())?;
+                                options.substitutions.push(rule);
+                            }
                             b'b' => {
                                 options.block = block_size(value)
                                     .ok_or(b"invalid USTAR block size".as_slice())?
@@ -254,6 +262,11 @@ fn read_archive(options: &Options, patterns: &[&[u8]]) -> Result<(), u32> {
     let mut directories = Vec::<Vec<u8>>::new();
     let mut links = BTreeMap::<u64, (Vec<u8>, create::Identity)>::new();
     while let Some(mut member) = reader.header()? {
+        let eligible = !options.update
+            || (!options.first && options.substitutions.is_empty())
+            || extractor
+                .as_ref()
+                .is_none_or(|extractor| extractor.newer_than_destination(&member));
         let name = member.name.strip_suffix(b"/").unwrap_or(&member.name);
         let mut selected = patterns.is_empty();
         for (index, pattern) in patterns.iter().enumerate() {
@@ -263,15 +276,18 @@ fn read_archive(options: &Options, patterns: &[&[u8]]) -> Result<(), u32> {
                         .strip_prefix(b"./")
                         .is_some_and(|plain| fnmatch(pattern, plain, 0)))
             {
-                selected = true;
-                matched[index] = true;
-                if !options.directory_only && member.kind == Kind::Directory {
+                selected |= eligible;
+                matched[index] |= eligible || !options.first;
+                if eligible && !options.directory_only && member.kind == Kind::Directory {
                     directories.push([name, b"/"].concat());
                 }
             }
         }
         selected |= directories.iter().any(|dir| name.starts_with(dir));
-        if selected == options.invert {
+        if !eligible
+            || selected == options.invert
+            || !rename::apply(&options.substitutions, &mut member)?
+        {
             reader.payload(member.size, None)?;
         } else if let Some(extractor) = &mut extractor {
             if options.verbose {
@@ -356,10 +372,13 @@ fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
             {
                 return Ok(false);
             }
+            let Some(member) = rename::rewritten(&options.substitutions, member)? else {
+                return Ok(false);
+            };
             let written = if cpio {
-                cpio_encoder.write(&mut writer, member, source, identity(info), info.st_nlink)
+                cpio_encoder.write(&mut writer, &member, source, identity(info), info.st_nlink)
             } else {
-                tar::write(&mut writer, member, source, pax_pid)
+                tar::write(&mut writer, &member, source, pax_pid)
             };
             written
                 .inspect_err(|_| diagnostic(NAME, &member.name, b"cannot write archive member"))?;
@@ -388,7 +407,10 @@ fn copy_tree(options: &Options, operands: &[&[u8]], destination: &[u8]) -> Resul
     let mut walker = Walker::new(options, [Some(identity(&stat(destination)?)), None], true);
     paths(operands, |path| {
         walker.walk(path, &mut |member, source, info| {
-            extractor.receive(member, Some(identity(info)), |out| match (source, out) {
+            let Some(member) = rename::rewritten(&options.substitutions, member)? else {
+                return Ok(false);
+            };
+            extractor.receive(&member, Some(identity(info)), |out| match (source, out) {
                 (Some(source), Some(out)) => stream::copy(source, Some(out), member.size),
                 (_, Some(_)) => Err(EINVAL),
                 (_, None) => Ok(()),
