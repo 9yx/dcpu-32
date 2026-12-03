@@ -7,6 +7,7 @@ mod atomic;
 mod calendar;
 mod command;
 mod ctype;
+mod devctl;
 mod directory;
 mod environment;
 mod exec;

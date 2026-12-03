@@ -39,6 +39,7 @@ pub const SC_CHILD_MAX: i32 = 21;
 pub const SC_CLK_TCK: i32 = 22;
 pub const SC_CPUTIME: i32 = 25;
 pub const SC_DELAYTIMER_MAX: i32 = 26;
+pub const SC_DEVICE_CONTROL: i32 = 27;
 pub const SC_EXPR_NEST_MAX: i32 = 28;
 pub const SC_FSYNC: i32 = 29;
 pub const SC_HOST_NAME_MAX: i32 = 32;
@@ -101,7 +102,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_SPIN_LOCKS | SC_BARRIERS | SC_CPUTIME | SC_FSYNC | SC_MONOTONIC_CLOCK
         | SC_SHARED_MEMORY_OBJECTS | SC_THREAD_ATTR_STACKADDR | SC_THREAD_ATTR_STACKSIZE
         | SC_READER_WRITER_LOCKS | SC_PRIORITY_SCHEDULING | SC_THREAD_PRIORITY_SCHEDULING
-        | SC_THREAD_CPUTIME => 202405,
+        | SC_THREAD_CPUTIME | SC_DEVICE_CONTROL => 202405,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
         #[cfg(target_arch = "dcpu32")]
