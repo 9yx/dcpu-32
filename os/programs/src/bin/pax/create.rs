@@ -119,9 +119,7 @@ impl<'a> Walker<'a> {
                 return Ok(());
             }
         };
-        if self.excluded.contains(&Some(identity(&info)))
-            || self.options.one_device && root_dev.is_some_and(|dev| dev != info.st_dev)
-        {
+        if self.excluded.contains(&Some(identity(&info))) {
             return Ok(());
         }
         let kind = match info.st_mode & S_IFMT {
@@ -192,7 +190,8 @@ impl<'a> Walker<'a> {
             }
         }
 
-        if kind == Kind::Directory && !self.options.directory_only {
+        let may_descend = !self.options.one_device || root_dev.is_none_or(|dev| dev == info.st_dev);
+        if kind == Kind::Directory && !self.options.directory_only && may_descend {
             let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | if follow { 0 } else { O_NOFOLLOW };
             let Ok(dir) = open(path, flags).map(Fd) else {
                 self.error(path, b"cannot open source directory");

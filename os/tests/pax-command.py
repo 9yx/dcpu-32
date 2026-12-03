@@ -155,6 +155,27 @@ printf 'header names passed\n'
 """.encode().replace(b"BAD_TEMPLATE", b"x" * 101)
 
 
+boundary_script = rb"""set -e
+cd /tmp
+mkdir cross copied
+cat /local >cross/local
+ln -s /boundary-remote cross/mounted
+ln -s /local cross/imported
+pax -wXL -f boundary.tar cross
+pax -f boundary.tar -o 'listopt=%.1M %F' >boundary-list
+cmp boundary-list /boundary-expected
+pax -wXL -f separate.tar cross/mounted
+pax -f separate.tar -o 'listopt=%.1M %F' >separate-list
+cmp separate-list /boundary-separate
+pax -rwXL cross copied
+cmp copied/cross/imported /local
+pax -w -f copied.tar copied/cross
+pax -f copied.tar -s '#^copied/##' -o 'listopt=%.1M %F' >copied-list
+cmp copied-list /boundary-expected
+printf 'archive boundary passed\n'
+"""
+
+
 modes_script = rb"""set -e
 cd /tmp
 umask 077
@@ -651,6 +672,8 @@ with TemporaryDirectory() as directory:
     cpio_inode = odc_members(cpio_data)[b"package/alias"][0][1]
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin", mode=0o755, kind=tarfile.DIRTYPE)
+        add(archive, "boundary-remote", mode=0o755, kind=tarfile.DIRTYPE)
+        add(archive, "boundary-remote/remote", b"other filesystem\n")
         add(archive, "etc", mode=0o755, kind=tarfile.DIRTYPE)
         add(archive, "etc/passwd", b"paxuser:x:123:456:Archive user:/:/bin/sh\n")
         add(archive, "etc/group", b"paxgroup:x:456:\n")
@@ -673,6 +696,9 @@ with TemporaryDirectory() as directory:
             "override-defaults": b"old/a:77:cli\nold/b:987:local\n",
             "override-forced": b"old/b:12::forced\n",
             "expected-ownership": b"123:456\n",
+            "boundary-checks": boundary_script,
+            "boundary-expected": b"d cross\n- cross/local\nd cross/mounted\n- cross/imported\n",
+            "boundary-separate": b"d cross/mounted\n- cross/mounted/remote\n",
             "mode-checks": modes_script,
             "modes.tar": fixture(tarfile.USTAR_FORMAT, lambda tar: (
                 add(tar, "shared", mode=0o1777, kind=tarfile.DIRTYPE),
@@ -828,6 +854,9 @@ with TemporaryDirectory() as directory:
         if host_tar := which("tar"):
             result = subprocess.run([host_tar, "-tf", "-"], input=named, capture_output=True, check=True)
             assert result.stdout.splitlines() == [b"renamed/path", b"local", b"another"]
+
+        archive_boundary = run(image, "boundary-checks")
+        assert archive_boundary.endswith(b"archive boundary passed\n$ exit\nconsole: stopped\n"), (image, archive_boundary[:2000])
 
         archive_modes = run(image, "mode-checks")
         assert archive_modes.endswith(b"archive modes passed\n$ exit\nconsole: stopped\n"), (image, archive_modes[:2000])
