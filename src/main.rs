@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #[cfg(unix)]
 mod console;
+mod ethernet;
 #[cfg(feature = "sdl3")]
 mod hgc_monitor;
 mod vt510;
@@ -11,13 +12,14 @@ use dcpu32::runtime::Machine;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 const HELP: &str = "dcpu32 asm SOURCE IMAGE
 dcpu32 asm-elf SOURCE APPLICATION
-dcpu32 run IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--console | --vt510 | --sdl3] [--hgc [--hgc-printer NEW_FILE]] [--disk FILE | --disk-ro FILE]
+dcpu32 run IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--console | --vt510 | --sdl3] [--hgc [--hgc-printer NEW_FILE]] [--disk FILE | --disk-ro FILE] [--ethernet LOCAL_ADDR PEER_ADDR]
 dcpu32 trace IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--disk FILE | --disk-ro FILE]
 Use --rtc-us UNIX_MICROSECONDS to fix the initial calendar clock for run or trace.
 Both run and trace accept --user APPLICATION [--arg VALUE] [--env NAME=VALUE]. In this mode IMAGE is the trap handler.
@@ -35,6 +37,7 @@ struct Options {
     hgc_printer: Option<PathBuf>,
     rtc_us: Option<u64>,
     disk: Option<(PathBuf, bool)>,
+    ethernet: Option<(SocketAddr, SocketAddr)>,
     events: Option<PathBuf>,
     user: Option<PathBuf>,
     args: Vec<String>,
@@ -54,6 +57,7 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
         hgc_printer: None,
         rtc_us: None,
         disk: None,
+        ethernet: None,
         events: None,
         user: None,
         args: vec![],
@@ -98,6 +102,11 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
             "--disk" | "--disk-ro" if result.disk.is_none() => {
                 result.disk = Some((i.next().ok_or(HELP)?.into(), flag == "--disk-ro"));
             }
+            "--ethernet" if !trace && result.ethernet.is_none() => {
+                let local = i.next().ok_or(HELP)?.parse().map_err(|_| "invalid local Ethernet address")?;
+                let peer = i.next().ok_or(HELP)?.parse().map_err(|_| "invalid remote Ethernet address")?;
+                result.ethernet = Some((local, peer));
+            }
             "--events" if result.events.is_none() => {
                 result.events = Some(i.next().ok_or(HELP)?.into())
             }
@@ -106,6 +115,9 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
     }
     if (result.console || result.display.is_some()) && result.events.is_some() {
         return Err("choose a replay file or the live console".into());
+    }
+    if result.ethernet.is_some() && result.events.is_some() {
+        return Err("choose event replay or a live Ethernet link".into());
     }
     if result.hgc_printer.is_some() && !result.hgc {
         return Err("--hgc-printer requires --hgc".into());
@@ -202,7 +214,7 @@ fn kernel_image(path: &Path, ram: usize) -> Result<Vec<u8>, String> {
 
 fn execute(opts: Options, trace: bool) -> Result<(), String> {
     let replay = opts.events.is_some();
-    let live = !replay && (opts.console || opts.display.is_some() || opts.hgc);
+    let live = !replay && (opts.console || opts.display.is_some() || opts.hgc || opts.ethernet.is_some());
     let mut events = read_events(opts.events)?;
     let kernel = kernel_image(&opts.image, opts.ram)?;
     let mut m = if let Some(path) = &opts.user {
@@ -225,6 +237,12 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
         let disk = FileDisk::open(path, ro).map_err(|e| e.to_string())?;
         m.bus.attach_disk(Box::new(disk))?;
     }
+    let ethernet = opts.ethernet.map(|(local, peer)| {
+        let link = ethernet::Link::bind(local, peer)
+            .map_err(|error| format!("Ethernet {local} -> {peer}: {error}"))?;
+        m.bus.attach_ethernet();
+        Ok::<_, String>(link)
+    }).transpose()?;
     #[cfg(feature = "sdl3")]
     let mut monitor = opts.hgc.then(hgc_monitor::Monitor::open).transpose()?;
     if opts.hgc {
@@ -283,6 +301,9 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
                     m.bus.receive(b);
                 }
             }
+            if let Some(link) = &ethernet {
+                link.receive(&mut m.bus)?;
+            }
             let next = events
                 .front()
                 .map_or(opts.limit, |(at, _)| (*at).min(opts.limit));
@@ -297,6 +318,9 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
             };
             steps += count;
             retired += done;
+            if let Some(link) = &ethernet {
+                link.transmit(&mut m.bus)?;
+            }
             if let Some(hgc) = m.bus.hgc_mut() {
                 let printed = hgc.take_printed();
                 if let Some(printer) = &mut printer {

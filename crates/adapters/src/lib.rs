@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod assembler;
 pub mod board;
+mod ethernet;
 mod disk;
 mod entropy;
 pub mod elf;

@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use std::io;
 
 pub use crate::disk::{FileDisk, MemoryDisk};
+pub use crate::ethernet::{FRAME_MAX as ETHERNET_FRAME_MAX, FRAME_MIN as ETHERNET_FRAME_MIN};
+use crate::ethernet::Ethernet;
 use dcpu32_application::boot::BootMemory;
 
 use dcpu32_domain::ports::{Bus, BusError, Mode, Width};
@@ -17,9 +19,11 @@ pub const UART: u32 = 0xffff_2000;
 pub const DISK: u32 = 0xffff_3000;
 pub const HGC_REGS: u32 = 0xffff_4000;
 pub const ENTROPY: u32 = 0xffff_6000;
+pub const ETHERNET: u32 = 0xffff_7000;
 pub const HGC_VRAM: u32 = 0xfffe_0000;
 const HGC_VRAM_END: u32 = HGC_VRAM + VRAM_SIZE as u32;
 const HGC_PRINTER_IRQ: u32 = 1 << 3;
+pub const ETHERNET_IRQ: u32 = 1 << 5;
 
 /// Geometry is fixed at attachment. A failed write leaves the old sector intact.
 pub trait SectorStore {
@@ -221,6 +225,7 @@ pub struct Board {
     timer: Timer,
     uart: Uart,
     disk: Disk,
+    ethernet: Option<Ethernet>,
     hgc: Option<Hgc>,
     entropy: crate::entropy::Entropy,
 }
@@ -258,6 +263,7 @@ impl Board {
             timer: Timer::default(),
             uart: Uart::default(),
             disk: Disk::default(),
+            ethernet: None,
             hgc: None,
             entropy: crate::entropy::Entropy::default(),
         })
@@ -297,6 +303,31 @@ impl Board {
         self.timer.tick(delta);
         if let Some(hgc) = &mut self.hgc {
             hgc.tick(delta);
+        }
+    }
+
+    /// Install the Ethernet device during cold-start configuration.
+    pub fn attach_ethernet(&mut self) {
+        self.ethernet.get_or_insert_with(Ethernet::default);
+    }
+
+    pub fn ethernet_can_receive(&self) -> bool {
+        self.ethernet.as_ref().is_some_and(Ethernet::can_receive)
+    }
+
+    /// Offer a complete frame at an instruction boundary.
+    pub fn receive_ethernet(&mut self, frame: &[u8]) -> bool {
+        self.ethernet.as_mut().is_some_and(|port| port.receive(frame))
+    }
+
+    /// Leave the frame in its slot until the host transport accepts it.
+    pub fn ethernet_transmit(&self) -> Option<&[u8]> {
+        self.ethernet.as_ref()?.transmit()
+    }
+
+    pub fn complete_ethernet_transmit(&mut self) {
+        if let Some(port) = &mut self.ethernet {
+            port.complete_transmit();
         }
     }
 
@@ -341,10 +372,12 @@ impl Board {
             | (u32::from(uart) << 1)
             | (u32::from(disk) << 2)
             | (u32::from(printer) * HGC_PRINTER_IRQ)
+            | (u32::from(self.ethernet.as_ref().is_some_and(Ethernet::irq)) * ETHERNET_IRQ)
     }
 
     fn allowed_irq_mask(&self) -> u32 {
         7 | (u32::from(self.hgc.is_some()) * HGC_PRINTER_IRQ)
+            | (u32::from(self.ethernet.is_some()) * ETHERNET_IRQ)
     }
 
     fn acknowledge(&mut self, mask: u32) {
@@ -356,6 +389,11 @@ impl Board {
         }
         if mask & 4 != 0 {
             self.disk.done = false;
+        }
+        if mask & ETHERNET_IRQ != 0 {
+            if let Some(port) = &mut self.ethernet {
+                port.acknowledge();
+            }
         }
         if mask & HGC_PRINTER_IRQ != 0 {
             if let Some(hgc) = &mut self.hgc {
@@ -430,6 +468,7 @@ impl Bus for Board {
             (UART, offset) => self.uart.read(offset),
             (DISK, offset) => self.disk.read(offset),
             (ENTROPY, 0) => Ok(self.entropy.read()),
+            (ETHERNET, offset) => self.ethernet.as_ref().ok_or(BusError)?.read(offset),
             (HGC_REGS, offset) => self
                 .hgc
                 .as_ref()
@@ -475,6 +514,7 @@ impl Bus for Board {
             (TIMER, offset) => self.timer.write(offset, value),
             (UART, offset) => self.uart.write(offset, value),
             (DISK, offset) => self.disk.write(offset, value),
+            (ETHERNET, offset) => self.ethernet.as_mut().ok_or(BusError)?.write(offset, value),
             (HGC_REGS, offset) => {
                 let byte = u8::try_from(value).map_err(|_| BusError)?;
                 let hgc = self.hgc.as_mut().ok_or(BusError)?;
