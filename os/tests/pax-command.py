@@ -81,6 +81,29 @@ printf 'extended pax passed\n'
 """
 
 
+interactive_script = b"""set -e
+cd /tmp
+if pax -i -f /input.tar; then exit 109; fi
+cat /input.tar | pax -ri -s '#^tree#changed#' tree/sub/file tree/link
+cmp renamed /payload
+if cat changed/link; then exit 110; fi
+pax -ri -f /tty-control.tar
+printf 'renamed\n' | pax -wi -f interactive.tar
+ln renamed alias
+pax -wid -f hardlinks.tar renamed alias
+mkdir copies
+pax -rwi renamed copies
+cmp 'copies/ copy name' /payload
+cat interactive.tar >reference.tar
+if pax -awi -f interactive.tar renamed; then exit 111; fi
+cmp interactive.tar reference.tar
+printf 'INTERACTIVE_START\n'
+cat hardlinks.tar
+printf 'INTERACTIVE_END\n'
+printf 'interactive pax passed\n'
+"""
+
+
 link_script = b"""set -e
 cd /tmp
 mkdir source linked referred followed fallback kept
@@ -337,6 +360,8 @@ with TemporaryDirectory() as directory:
             "cpio-checks": cpio_script,
             "rename-checks": rename_script,
             "link-checks": link_script,
+            "interactive-checks": interactive_script,
+            "tty-control.tar": fixture(tarfile.USTAR_FORMAT, lambda tar: add(tar, "embed\x1btest", b"x")),
             "expected-substitution": b"stage/tree/sub/file\n",
             "expected-global-substitution": b"tre_e_/sub/file_\n",
             "expected-utf8-delimiter": b"other/sub/file\n",
@@ -361,8 +386,9 @@ with TemporaryDirectory() as directory:
             "appended": b"extended\nextended/path\n",
         }.items():
             add(archive, name, data)
-    def run(image, test):
-        events.write_text("".join(f"0 rx {byte}\n" for byte in f"sh /{test}\nexit\n".encode()))
+    def run(image, test, responses=b""):
+        commands = f"sh /{test}\n".encode() + responses + b"exit\n"
+        events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
         result = subprocess.run(
             [emulator, "run", image, "850000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=90,
@@ -399,6 +425,19 @@ with TemporaryDirectory() as directory:
             binary = tar.getmember(f"metadata/{binary_name}")
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
+
+        responses = b"renamed\n\n\n.\nlinked-file\n.\n copy name\n\x04"
+        before, separator, data = run(image, "interactive-checks", responses).partition(b"INTERACTIVE_START\n")
+        assert separator and b"rename changed/sub/file? " in before, (image, before[:2000])
+        assert b"rename changed/link? " in before and b"end of input while renaming" in before, (image, before[:2000])
+        assert b"rename embed\\x1btest? " in before and b"embed\x1btest" not in before, (image, before[:2000])
+        interactive, separator, after = data.partition(b"INTERACTIVE_END\n")
+        assert separator and after == b"interactive pax passed\n$ exit\nconsole: stopped\n", (image, after[:2000])
+        with tarfile.open(fileobj=BytesIO(interactive)) as tar:
+            assert tar.getnames() == ["linked-file", "alias"]
+            assert tar.getmember("alias").islnk()
+            assert tar.getmember("alias").linkname == "linked-file"
+            assert tar.extractfile("alias").read() == payload
 
         before, separator, data = run(image, "link-checks").partition(b"LINK_START\n")
         assert separator and b"-l requires copy mode" in before, (image, before[:2000])

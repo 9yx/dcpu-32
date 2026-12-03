@@ -31,6 +31,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{EINVAL, EIO, O_CLOEXEC, O_RDONLY, fstat, open, pattern::fnmatch, stat};
 use extract::Extractor;
+use rename::Naming;
 use stream::{Fd, Writer};
 
 dcpu32_programs::entry!(run);
@@ -58,6 +59,7 @@ struct Options {
     reset_atime: bool,
     substitutions: Vec<rename::Rule>,
     keep: bool,
+    interactive: bool,
     link_copy: bool,
     update: bool,
     owner: bool,
@@ -94,6 +96,7 @@ impl Options {
                     b'c' => options.invert = true,
                     b'd' => options.directory_only = true,
                     b'k' => options.keep = true,
+                    b'i' => options.interactive = true,
                     b'l' => options.link_copy = true,
                     b'n' => options.first = true,
                     b't' => options.reset_atime = true,
@@ -154,6 +157,9 @@ impl Options {
                 }
             }
         }
+        if options.interactive && !(options.read || options.write) {
+            return Err(b"-i requires read, write or copy mode");
+        }
         if options.link_copy && !(options.read && options.write) {
             return Err(b"-l requires copy mode (-rw)");
         }
@@ -190,17 +196,24 @@ fn run(start: &Startup<'_>) -> i32 {
             return 1;
         }
     };
-    let result = match (options.read, options.write) {
-        (true, true) => match operands.pop() {
-            Some(destination) => copy_tree(&options, &operands, destination),
-            None => {
-                diagnostic(NAME, b"", b"missing destination directory");
-                return 1;
-            }
-        },
-        (_, true) => write_archive(&options, &operands),
-        (_, false) => read_archive(&options, &operands),
+    let destination = if options.read && options.write {
+        let Some(destination) = operands.pop() else {
+            diagnostic(NAME, b"", b"missing destination directory");
+            return 1;
+        };
+        Some(destination)
+    } else {
+        None
     };
+    let result = Naming::new(&options.substitutions, options.interactive).and_then(|mut naming| {
+        if let Some(destination) = destination {
+            copy_tree(&options, &operands, destination, &mut naming)
+        } else if options.write {
+            write_archive(&options, &operands, &mut naming)
+        } else {
+            read_archive(&options, &operands, &mut naming)
+        }
+    });
     match result {
         Ok(()) => 0,
         Err(error) => {
@@ -252,7 +265,7 @@ fn list(member: &Member, verbose: bool) -> Result<(), u32> {
     print_name(1, &member.name)
 }
 
-fn read_archive(options: &Options, patterns: &[&[u8]]) -> Result<(), u32> {
+fn read_archive(options: &Options, patterns: &[&[u8]], naming: &mut Naming<'_>) -> Result<(), u32> {
     let input = match options.archive.as_deref() {
         Some(path) if path != b"-" => Some(Fd(open(path, O_RDONLY | O_CLOEXEC)?)),
         _ => None,
@@ -268,7 +281,7 @@ fn read_archive(options: &Options, patterns: &[&[u8]]) -> Result<(), u32> {
     let mut links = BTreeMap::<u64, (Vec<u8>, create::Identity)>::new();
     while let Some(mut member) = reader.header()? {
         let eligible = !options.update
-            || (!options.first && options.substitutions.is_empty())
+            || (!options.first && options.substitutions.is_empty() && !options.interactive)
             || extractor
                 .as_ref()
                 .is_none_or(|extractor| extractor.newer_than_destination(&member));
@@ -289,10 +302,7 @@ fn read_archive(options: &Options, patterns: &[&[u8]]) -> Result<(), u32> {
             }
         }
         selected |= directories.iter().any(|dir| name.starts_with(dir));
-        if !eligible
-            || selected == options.invert
-            || !rename::apply(&options.substitutions, &mut member)?
-        {
+        if !eligible || selected == options.invert || !naming.apply(&mut member)? {
             reader.payload(member.size, None)?;
         } else if let Some(extractor) = &mut extractor {
             if options.verbose {
@@ -342,7 +352,11 @@ fn paths(operands: &[&[u8]], mut visit: impl FnMut(&[u8]) -> Result<(), u32>) ->
     Ok(())
 }
 
-fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
+fn write_archive(
+    options: &Options,
+    operands: &[&[u8]],
+    naming: &mut Naming<'_>,
+) -> Result<(), u32> {
     let output = options
         .archive
         .as_deref()
@@ -377,7 +391,7 @@ fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
             {
                 return Ok(false);
             }
-            let Some(member) = rename::rewritten(&options.substitutions, member)? else {
+            let Some(member) = naming.rewritten(member)? else {
                 return Ok(false);
             };
             let written = if cpio {
@@ -413,12 +427,17 @@ fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
     Ok(())
 }
 
-fn copy_tree(options: &Options, operands: &[&[u8]], destination: &[u8]) -> Result<(), u32> {
+fn copy_tree(
+    options: &Options,
+    operands: &[&[u8]],
+    destination: &[u8],
+    naming: &mut Naming<'_>,
+) -> Result<(), u32> {
     let mut extractor = Extractor::new(destination, options)?;
     let mut walker = Walker::new(options, [Some(identity(&stat(destination)?)), None], true);
     paths(operands, |path| {
         walker.walk(path, &mut |member, source, origin| {
-            let Some(member) = rename::rewritten(&options.substitutions, member)? else {
+            let Some(member) = naming.rewritten(member)? else {
                 return Ok(false);
             };
             let installed =

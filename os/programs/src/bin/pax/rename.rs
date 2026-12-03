@@ -1,10 +1,14 @@
 //! POSIX pax pathname substitutions over the guest's BRE engine.
-use super::archive::{Kind, Member};
-use alloc::{borrow::Cow, rc::Rc, vec::Vec};
+use super::{
+    NAME,
+    archive::{Kind, Member},
+    stream::{self, Fd},
+};
+use alloc::{borrow::Cow, collections::BTreeMap, rc::Rc, vec::Vec};
 use core::ops::Range;
-use dcpu32_programs::io::write_all;
+use dcpu32_programs::io::{diagnostic, write_all};
 use dcpu32_user::{
-    EINVAL, ENAMETOOLONG, PATH_MAX,
+    EINVAL, EIO, ENAMETOOLONG, O_CLOEXEC, O_NOCTTY, O_RDWR, PATH_MAX, open,
     regex::{CaptureError, CaptureRegex, MatchOptions, Syntax},
 };
 
@@ -149,7 +153,7 @@ fn append(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), u32> {
     Ok(())
 }
 
-pub(super) fn apply(rules: &[Rule], member: &mut Member) -> Result<bool, u32> {
+fn apply(rules: &[Rule], member: &mut Member) -> Result<bool, u32> {
     if rules.is_empty() {
         return Ok(true);
     }
@@ -172,15 +176,95 @@ pub(super) fn apply(rules: &[Rule], member: &mut Member) -> Result<bool, u32> {
     Ok(true)
 }
 
-pub(super) fn rewritten<'a>(
-    rules: &[Rule],
-    member: &'a Member,
-) -> Result<Option<Cow<'a, Member>>, u32> {
-    if rules.is_empty() {
-        return Ok(Some(Cow::Borrowed(member)));
+pub(super) struct Naming<'a> {
+    rules: &'a [Rule],
+    prompt: Option<Prompt>,
+}
+
+impl<'a> Naming<'a> {
+    pub fn new(rules: &'a [Rule], interactive: bool) -> Result<Self, u32> {
+        let prompt = if interactive {
+            let tty = open(b"/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC).inspect_err(|_| {
+                diagnostic(NAME, b"/dev/tty", b"cannot open terminal for renaming")
+            })?;
+            Some(Prompt {
+                tty: Fd(tty),
+                changed: BTreeMap::new(),
+            })
+        } else {
+            None
+        };
+        Ok(Self { rules, prompt })
     }
-    let mut renamed = member.clone();
-    Ok(apply(rules, &mut renamed)?.then_some(Cow::Owned(renamed)))
+
+    pub fn apply(&mut self, member: &mut Member) -> Result<bool, u32> {
+        let Some(prompt) = &mut self.prompt else {
+            return apply(self.rules, member);
+        };
+        let original = member.name.clone();
+        let target = (member.kind == Kind::Hardlink).then(|| member.target.clone());
+        if !apply(self.rules, member)? {
+            return Ok(false);
+        }
+        let answer = prompt.ask(&member.name)?;
+        if answer.is_empty() {
+            return Ok(false);
+        }
+        if let Some(changed) = target.as_deref().and_then(|path| prompt.changed.get(path)) {
+            member.target.clone_from(changed);
+        }
+        if answer != b"." && answer != member.name {
+            prompt.changed.insert(original, answer.clone());
+            member.name = answer;
+        } else {
+            prompt.changed.remove(&original);
+        }
+        Ok(true)
+    }
+
+    pub fn rewritten<'m>(&mut self, member: &'m Member) -> Result<Option<Cow<'m, Member>>, u32> {
+        if self.rules.is_empty() && self.prompt.is_none() {
+            return Ok(Some(Cow::Borrowed(member)));
+        }
+        let mut renamed = member.clone();
+        Ok(self.apply(&mut renamed)?.then_some(Cow::Owned(renamed)))
+    }
+}
+
+struct Prompt {
+    tty: Fd,
+    changed: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl Prompt {
+    fn ask(&self, name: &[u8]) -> Result<Vec<u8>, u32> {
+        write_all(self.tty.0, b"rename ")?;
+        if core::str::from_utf8(name).is_ok_and(|text| !text.chars().any(char::is_control)) {
+            write_all(self.tty.0, name)?;
+        } else {
+            let printable: Vec<_> = name
+                .iter()
+                .copied()
+                .flat_map(core::ascii::escape_default)
+                .collect();
+            write_all(self.tty.0, &printable)?;
+        }
+        write_all(self.tty.0, b"? ")?;
+        let mut line = Vec::new();
+        let mut byte = [0];
+        // Do not read ahead into the next prompt or the parent shell.
+        loop {
+            if stream::read_some(self.tty.0, &mut byte)? == 0 {
+                diagnostic(NAME, b"/dev/tty", b"end of input while renaming");
+                return Err(EIO);
+            }
+            match byte[0] {
+                b'\n' => return Ok(line),
+                0 => return Err(EINVAL),
+                _ => append(&mut line, &byte)?,
+            }
+        }
+    }
 }
 
 fn replace(rules: &[Rule], name: &mut Vec<u8>, symlink: bool, print: bool) -> Result<(), u32> {
