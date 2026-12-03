@@ -269,6 +269,9 @@ pub trait ArchivePort {
     fn sync_storage(&mut self) -> Result<(), u32> {
         Ok(())
     }
+    fn pty_read_state(&mut self, _handle: RemoteHandle) -> Result<Option<crate::pty::PtyReadState>, u32> {
+        Err(crate::ENOTTY)
+    }
     fn pty_attrs(
         &mut self, _handle: RemoteHandle, _change: Option<(u32, crate::termios::Termios)>,
     ) -> Result<crate::termios::Termios, u32> {
@@ -1541,6 +1544,14 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 mount.close_lookup(handle);
             }
         }
+    }
+
+    pub(crate) fn pty_read_state(&mut self, node: Node) -> Result<Option<crate::pty::PtyReadState>, u32> {
+        let Node::Remote(stat, Some(handle)) = node else { return Err(crate::ENOTTY) };
+        if !crate::pty::PtyId::is_slave_device(stat.st_rdev) {
+            return Ok(None);
+        }
+        self.mount(true)?.pty_read_state(handle)
     }
 
     pub(crate) fn pty_attrs(

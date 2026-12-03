@@ -214,6 +214,11 @@ impl Tree for StandardDevices {
         }
     }
 
+    fn pty_read_state(&self, node: DeviceNode) -> Result<Option<crate::pty::PtyReadState>, u32> {
+        let DeviceNode::Pty(node) = node else { return Err(crate::ENOTTY) };
+        self.ptys.as_ref().unwrap().pty_read_state(node)
+    }
+
     fn pty_attrs(
         &mut self, node: DeviceNode, change: Option<(u32, crate::termios::Termios)>,
     ) -> Result<crate::termios::Termios, u32> {

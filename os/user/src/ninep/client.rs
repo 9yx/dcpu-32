@@ -295,6 +295,20 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         attributes::decode(reply, device)
     }
 
+    pub(crate) fn pty_read_state(&mut self, file: Opened) -> Result<Option<crate::pty::PtyReadState>, u32> {
+        let mut reply = self.request(wire::TPTYREADSTATE, |out| out.u32(file.fid.0))?;
+        if reply.done() {
+            return Ok(None);
+        }
+        let controls = reply.u16().ok_or(EPROTO)?;
+        let available = reply.u32().ok_or(EPROTO)? as usize;
+        let received = reply.u32().ok_or(EPROTO)?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok(Some(crate::pty::PtyReadState { controls, available, received }))
+    }
+
     pub(crate) fn pty_attrs(
         &mut self, file: Opened, change: Option<(u32, crate::termios::Termios)>,
     ) -> Result<crate::termios::Termios, u32> {

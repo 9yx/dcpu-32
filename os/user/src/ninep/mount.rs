@@ -391,6 +391,11 @@ impl<'a> ArchiveMount<'a> {
 }
 
 impl ArchivePort for ArchiveMount<'_> {
+    fn pty_read_state(&mut self, handle: RemoteHandle) -> Result<Option<crate::pty::PtyReadState>, u32> {
+        let file = self.file(handle)?.file;
+        self.client.pty_read_state(file)
+    }
+
     fn pty_attrs(
         &mut self, handle: RemoteHandle, change: Option<(u32, crate::termios::Termios)>,
     ) -> Result<crate::termios::Termios, u32> {
@@ -1064,6 +1069,10 @@ mod pty_tests {
         let slave = mount.open_flags(slave_name, stat, O_RDWR).unwrap();
         let writer = mount.open_flags(slave_name, stat, O_WRONLY).unwrap();
         assert_eq!(ArchivePort::write(&mut mount, master, 0, b"preserve"), Ok(8));
+        assert!(matches!(mount.pty_read_state(writer), Err(EBADF)));
+        assert!(mount.pty_read_state(master).unwrap().is_none());
+        let state = mount.pty_read_state(slave).unwrap().unwrap();
+        assert_eq!((state.controls, state.available, state.received), (1, 8, 8));
         assert_eq!(mount.read_pty(writer, 8, &mut |_| unreachable!()), Err(EBADF));
         assert_eq!(mount.pty_control(writer, PtyControl::Consume { count: 8 }), Err(EBADF));
         assert_eq!(mount.read_pty(slave, 8, &mut |_| Err(EAGAIN)), Err(EAGAIN));
@@ -1078,5 +1087,7 @@ mod pty_tests {
             Ok(())
         }), Ok(5));
         assert_eq!(mount.read_pty(slave, 8, &mut |_| unreachable!()), Err(EAGAIN));
+        let state = mount.pty_read_state(slave).unwrap().unwrap();
+        assert_eq!((state.available, state.received), (0, 8));
     }
 }

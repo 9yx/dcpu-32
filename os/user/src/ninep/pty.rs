@@ -181,6 +181,11 @@ impl Tree for PtyExport {
         }
     }
 
+    fn pty_read_state(&self, node: PtyNode) -> Result<Option<crate::pty::PtyReadState>, u32> {
+        let (id, end) = stream(node).map_err(|_| crate::ENOTTY)?;
+        Ok(self.0.get(id)?.read_state(end))
+    }
+
     fn pty_attrs(
         &mut self, node: PtyNode, change: Option<(u32, crate::termios::Termios)>,
     ) -> Result<crate::termios::Termios, u32> {

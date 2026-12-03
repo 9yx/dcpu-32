@@ -6,6 +6,7 @@ use crate::{
     filesystem::FileSystem,
     pipe::{End, PIPE_BUF},
     protocol::*,
+    terminal::ReadTimer,
     socket::{socket_type, MSG_CTRUNC, MSG_NOSIGNAL, MSG_PEEK, SCM_MAX_FD},
     EAGAIN, EBADF, EINVAL, ENOBUFS, ENOTCONN, ENOTSOCK, EOPNOTSUPP, EPIPE, FD_CLOEXEC, FD_CLOFORK,
 };
@@ -37,6 +38,16 @@ pub(super) enum PtyTransfer {
     ReadBuffer,
     ReadVector,
     Write,
+}
+
+impl PtyTransfer {
+    fn completed(self, count: usize, inline: [u8; INLINE]) -> Message {
+        match self {
+            Self::ReadInline => read_reply(count as u32, inline),
+            Self::ReadBuffer => [0, READ_PIPE | count as u32, 0, 0],
+            _ => [0, count as u32, 0, 0],
+        }
+    }
 }
 
 impl PipeIo {
@@ -115,11 +126,15 @@ pub(super) struct PipeState {
     pending: Option<PipeIo>,
     held: Option<OpenFile>,
     rights_held: bool,
+    pty_timer: ReadTimer,
 }
 
 impl PipeState {
     pub(super) const fn new() -> Self {
-        Self { write: PipeWrite::new(), rights: None, pending: None, held: None, rights_held: false }
+        Self {
+            write: PipeWrite::new(), rights: None, pending: None, held: None, rights_held: false,
+            pty_timer: ReadTimer::IDLE,
+        }
     }
 
     pub(super) fn reset(&mut self, files: &mut OpenFiles) {
@@ -127,6 +142,7 @@ impl PipeState {
         self.release_hold(files);
         self.rights = None;
         self.pending = None;
+        self.pty_timer = ReadTimer::IDLE;
     }
 
     pub(super) fn hold(&mut self, file: OpenFile, files: &mut OpenFiles) {
@@ -158,12 +174,12 @@ impl PipeState {
 
     pub(super) fn submit<D: BlockDevice>(
         &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>,
-        io: PipeIo, scratch: &mut [u8],
+        io: PipeIo, scratch: &mut [u8], clock: fn() -> Result<u64, u32>,
         copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         // The kernel keeps this process asleep until the server sends a reply.
         // Its pending write therefore retains exclusive use of this buffer.
-        let reply = self.try_pipe(descriptors, files, fs, io, scratch, copy);
+        let reply = self.try_pipe(descriptors, files, fs, io, scratch, clock, copy);
         if reply.is_none() {
             self.pending = Some(io);
         }
@@ -174,28 +190,48 @@ impl PipeState {
         self.pending
     }
 
+    pub(super) fn pty_deadline(&self) -> Option<u64> {
+        self.pending.and(self.pty_timer.deadline)
+    }
+
     #[cfg(test)]
     pub(super) fn cancel(&mut self) -> bool {
         self.pending.take().is_some()
     }
 
     pub(super) fn resume<D: BlockDevice>(
-        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>, scratch: &mut [u8],
+        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>,
+        scratch: &mut [u8], clock: fn() -> Result<u64, u32>,
         copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
-        let reply = self.try_pipe(descriptors, files, fs, self.pending?, scratch, copy)?;
+        let reply = self.try_pipe(descriptors, files, fs, self.pending?, scratch, clock, copy)?;
         self.pending = None;
         Some(reply)
     }
 
     fn try_pipe<D: BlockDevice>(
         &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>,
-        io: PipeIo, scratch: &mut [u8],
+        io: PipeIo, scratch: &mut [u8], clock: fn() -> Result<u64, u32>,
         mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         match io {
             PipeIo::Pty { index, transfer, count, nonblocking } => {
                 let node = files.file_ref(index).node;
+                if !nonblocking && !matches!(transfer, PtyTransfer::Write) {
+                    match fs.pty_read_state(node) {
+                        Ok(Some(state)) => match self.pty_timer.ready(
+                            // MIN counts received bytes, independent of the caller's buffer size.
+                            state.controls, usize::MAX, state.available, state.received, clock,
+                        ) {
+                            Ok(false) => return None,
+                            Ok(true) if state.available == 0 => return Some(transfer.completed(0, [0; INLINE])),
+                            Ok(true) => (),
+                            Err(error) => return Some([error, 0, 0, 0]),
+                        },
+                        Ok(None) => self.pty_timer = ReadTimer::IDLE,
+                        Err(error) => return Some([error, 0, 0, 0]),
+                    }
+                }
                 let mut interrupted = false;
                 let mut inline = [0; INLINE];
                 let result = match transfer {
@@ -208,11 +244,7 @@ impl PipeState {
                     PtyTransfer::Write => fs.write_pty(node, &self.write.bytes[..count]),
                 };
                 match result {
-                    Ok(n) => Some(match transfer {
-                        PtyTransfer::ReadInline => read_reply(n as u32, inline),
-                        PtyTransfer::ReadBuffer => [0, READ_PIPE | n as u32, 0, 0],
-                        _ => [0, n as u32, 0, 0],
-                    }),
+                    Ok(n) => Some(transfer.completed(n, inline)),
                     Err(EAGAIN) if !nonblocking || interrupted => None,
                     Err(errno) => Some([errno, 0, 0, 0]),
                 }
@@ -598,15 +630,15 @@ mod tests {
         let message = b"socket queue";
         let io = PipeIo::ReadBuffer { index, count: scratch.len(), peek: false, vector: false, nonblocking: false, control: None, fifo: None };
 
-        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| unreachable!()), None);
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |_| unreachable!()), None);
         assert_eq!(files.pipes.get(index).write(message, false, true, false), Some(Ok(message.len())));
-        assert_eq!(state.resume(&mut descriptors, &mut files, &mut fs, &mut scratch, |_| Err(EAGAIN)), None);
-        assert_eq!(state.resume(&mut descriptors, &mut files, &mut fs, &mut scratch, |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
-        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |data| {
+        assert_eq!(state.resume(&mut descriptors, &mut files, &mut fs, &mut scratch, || unreachable!(), |_| Err(EAGAIN)), None);
+        assert_eq!(state.resume(&mut descriptors, &mut files, &mut fs, &mut scratch, || unreachable!(), |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |data| {
             assert_eq!(data, message);
             Ok(())
         }), Some([0, READ_PIPE | message.len() as u32, 0, 0]));
-        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| unreachable!()), None);
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |_| unreachable!()), None);
     }
 
     #[test]
@@ -623,14 +655,14 @@ mod tests {
             data.fill(b'x');
             Ok(())
         }) else { panic!("expected vector write") };
-        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| unreachable!()),
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |_| unreachable!()),
             Some([0, IO_BUFFER_MAX as u32, 0, 0]));
 
         for peek in [0, MSG_PEEK, 0] {
             let request = [SOCKET_RECV | SOCKET_VECTOR | ((peek as u32) << 16), receiver, 0, 2];
             let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
                 else { panic!("expected vector read") };
-            assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |data| {
+            assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |data| {
                 assert_eq!(data, b"xx");
                 Ok(())
             }), Some([0, 2, 0, 0]));
@@ -638,7 +670,7 @@ mod tests {
         let request = [SOCKET_RECV | SOCKET_VECTOR, receiver, 0, IO_BUFFER_MAX as u32];
         let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
             else { panic!("expected remaining vector data") };
-        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |data| {
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |data| {
             assert_eq!(data.len(), IO_BUFFER_MAX - 4);
             Ok(())
         }), Some([0, (IO_BUFFER_MAX - 4) as u32, 0, 0]));
@@ -660,15 +692,15 @@ mod tests {
             data[4] = b'x';
             Ok(())
         }) else { panic!("expected a sendmsg operation") };
-        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| unreachable!()), Some([0, 1, 0, 0]));
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |_| unreachable!()), Some([0, 1, 0, 0]));
         descriptors.close(writer, &mut files).unwrap();
 
         let request = [SOCKET_RECV | flags, receiver, 0, 8];
         let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
             else { panic!("expected a recvmsg operation") };
-        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
         assert!(matches!(descriptors.get(writer), Err(EBADF)));
-        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |data| {
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |data| {
             assert_eq!(data[..4], writer.to_le_bytes());
             assert_eq!(&data[4..], b"x");
             Ok(())

@@ -274,7 +274,7 @@ mod tests {
             data.fill(b'd');
             Ok(())
         }) else { panic!("expected a datagram send") };
-        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| unreachable!()),
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |_| unreachable!()),
             Some([0, DATAGRAM_MAX as u32, 0, 0]));
         descriptors.close(writer, &mut files).unwrap();
 
@@ -283,7 +283,7 @@ mod tests {
             else { panic!("expected a datagram receive") };
         for errno in [EFAULT, EAGAIN] {
             let mut copies = 0;
-            let reply = state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |bytes| {
+            let reply = state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |bytes| {
                 copies += 1;
                 if copies == 1 {
                     assert_eq!(bytes.len(), DATAGRAM_METADATA_MAX);
@@ -301,7 +301,7 @@ mod tests {
         }
 
         let mut copies = 0;
-        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |bytes| {
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |bytes| {
             copies += 1;
             if copies == 2 {
                 assert!(bytes.iter().all(|&byte| byte == b'd'));

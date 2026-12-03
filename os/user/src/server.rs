@@ -702,7 +702,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         };
         match prepared {
             PipeRequest::Io(io) => {
-                let reply = transfer.pipe.submit(&mut process.descriptors, &mut self.files, &mut self.fs, io, self.scratch, |bytes| {
+                let reply = transfer.pipe.submit(&mut process.descriptors, &mut self.files, &mut self.fs, io, self.scratch, self.poll_clock, |bytes| {
                     copy_output(caller, bytes)
                 });
                 if let Some((index, end)) = io.completed_fifo_io(reply) {
@@ -1010,12 +1010,25 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub fn io_deadline(&self) -> Option<u64> {
         self.poll_deadline().into_iter().chain(self.files.connect_deadline())
-            .chain(self.terminal_deadline()).chain(self.mapping_release_deadline)
+            .chain(self.terminal_deadline()).chain(self.pty_read_deadline()).chain(self.mapping_release_deadline)
             .chain(self.mapping_write_deadline).chain(self.socket_io_deadline()).min()
     }
 
     pub fn realtime_io_deadline(&self) -> Option<u64> {
         self.named_queues.as_ref()?.deadline()
+    }
+
+    fn pty_read_deadline(&self) -> Option<u64> {
+        let mut pending = self.pending_io;
+        let mut earliest = None;
+        while pending != 0 {
+            let slot = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            if let Some(deadline) = self.transfers[slot].pipe.pty_deadline() {
+                earliest = Some(earliest.map_or(deadline, |other: u64| other.min(deadline)));
+            }
+        }
+        earliest
     }
 
     fn socket_io_deadline(&self) -> Option<u64> {
@@ -1085,7 +1098,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 result
             };
             let reply = if let Some(io) = pending_stream {
-                let reply = transfer.pipe.resume(&mut process.descriptors, &mut self.files, &mut self.fs, self.scratch, |bytes| {
+                let reply = transfer.pipe.resume(&mut process.descriptors, &mut self.files, &mut self.fs, self.scratch, self.poll_clock, |bytes| {
                     copy(caller, bytes)
                 });
                 if let Some((index, end)) = io.completed_fifo_io(reply) {

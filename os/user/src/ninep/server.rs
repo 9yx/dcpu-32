@@ -86,6 +86,9 @@ pub trait Tree {
         Err(ENOSYS)
     }
     fn close(&mut self, _node: Self::Node) {}
+    fn pty_read_state(&self, _node: Self::Node) -> Result<Option<crate::pty::PtyReadState>, u32> {
+        Err(crate::ENOTTY)
+    }
     fn pty_attrs(
         &mut self, _io_node: Self::Node, _change: Option<(u32, crate::termios::Termios)>,
     ) -> Result<crate::termios::Termios, u32> {
@@ -475,6 +478,23 @@ impl<T: Tree> Session<T> {
                 let writable = entry.opened.map(|(flags, _)| flags & wire::ACCESS_MODE != wire::OPEN_READ_ONLY);
                 self.tree.setattr(entry.node, request, writable)?;
                 0
+            }
+            wire::TPTYREADSTATE => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let (flags, node) = self.entry(fid)?.opened.ok_or(EBADF)?;
+                if flags & wire::ACCESS_MODE == wire::OPEN_WRITE_ONLY {
+                    return Err(EBADF);
+                }
+                let mut out = Writer::new(payload);
+                if let Some(state) = self.tree.pty_read_state(node)? {
+                    out.u16(state.controls).ok_or(EOVERFLOW)?;
+                    out.u32(state.available as u32).ok_or(EOVERFLOW)?;
+                    out.u32(state.received).ok_or(EOVERFLOW)?;
+                }
+                out.len()
             }
             wire::TPTYATTR => {
                 use crate::termios::Termios;

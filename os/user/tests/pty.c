@@ -25,6 +25,74 @@ static void *check_canonical(void *payload) {
     return tcgetattr(*(int *)payload, &attrs) == 0 && (attrs.c_lflag & ICANON) ? payload : NULL;
 }
 
+static long elapsed_ms(struct timespec start, struct timespec end) {
+    return (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+}
+
+static void check_read_timing(int master, int slave) {
+    struct termios original, attrs;
+    struct timespec start, end;
+    const struct timespec gap = {0, 60000000};
+    const struct timespec before_first = {0, 240000000};
+    char bytes[8], large[32];
+    int status;
+    CHECK(tcgetattr(slave, &original) == 0);
+    CHECK(fcntl(slave, F_SETFL, 0) == 0);
+    attrs = original;
+    attrs.c_cc[VMIN] = 0;
+    attrs.c_cc[VTIME] = 0;
+    CHECK(tcsetattr(slave, TCSANOW, &attrs) == 0);
+    CHECK(read(slave, large, sizeof large) == 0);
+    CHECK(write(master, "m", 1) == 1 && read(slave, bytes, 2) == 1 && bytes[0] == 'm');
+
+    attrs.c_cc[VMIN] = 2;
+    CHECK(tcsetattr(slave, TCSANOW, &attrs) == 0);
+    CHECK(write(master, "n", 1) == 1);
+    struct pollfd ready = {slave, POLLIN, 0};
+    CHECK(poll(&ready, 1, 0) == 0);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    pid_t writer = fork();
+    CHECK(writer >= 0);
+    if (writer == 0) {
+        CHECK(nanosleep(&gap, NULL) == 0 && write(master, "o", 1) == 1);
+        CHECK(nanosleep(&gap, NULL) == 0 && write(master, "b", 1) == 1);
+        _Exit(0);
+    }
+    CHECK(read(slave, bytes, 1) == 1 && bytes[0] == 'n');
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0 && elapsed_ms(start, end) >= 60);
+    struct iovec vec[] = {{bytes, 1}, {large, sizeof large}};
+    CHECK(readv(slave, vec, 2) == 2 && bytes[0] == 'o' && large[0] == 'b');
+    CHECK(waitpid(writer, &status, 0) == writer && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    attrs.c_cc[VMIN] = 0;
+    attrs.c_cc[VTIME] = 1;
+    CHECK(tcsetattr(slave, TCSANOW, &attrs) == 0);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    CHECK(read(slave, bytes, sizeof bytes) == 0);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0 && elapsed_ms(start, end) >= 100);
+    CHECK(write(master, "t", 1) == 1 && read(slave, large, sizeof large) == 1 && large[0] == 't');
+
+    attrs.c_cc[VMIN] = 3;
+    attrs.c_cc[VTIME] = 2;
+    CHECK(tcsetattr(slave, TCSANOW, &attrs) == 0);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    writer = fork();
+    CHECK(writer >= 0);
+    if (writer == 0) {
+        CHECK(nanosleep(&before_first, NULL) == 0 && write(master, "c", 1) == 1);
+        CHECK(nanosleep(&gap, NULL) == 0 && write(master, "d", 1) == 1);
+        _Exit(0);
+    }
+    CHECK(read(slave, large, sizeof large) == 2 && memcmp(large, "cd", 2) == 0);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0 && elapsed_ms(start, end) >= 500);
+    CHECK(waitpid(writer, &status, 0) == writer && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    CHECK(fcntl(slave, F_SETFL, O_NONBLOCK) == 0);
+    CHECK(read(slave, bytes, sizeof bytes) == -1 && errno == EAGAIN);
+    CHECK(write(master, "z", 1) == 1 && read(slave, large, sizeof large) == 1 && large[0] == 'z');
+    CHECK(tcsetattr(slave, TCSANOW, &original) == 0);
+}
+
 void _start(void) {
     CHECK(posix_openpt(O_RDONLY) == -1 && errno == EINVAL);
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_CLOFORK);
@@ -182,6 +250,8 @@ void _start(void) {
         CHECK(read(slave, block, sizeof block) == sizeof block);
     CHECK(read(slave, bytes, sizeof bytes) == sizeof bytes && memcmp(bytes, "buffered", 8) == 0);
     CHECK(read(slave, &byte, 1) == 1 && byte == '!');
+
+    check_read_timing(duplicate, slave);
 
     CHECK(isatty(slave) == 1 && isatty(duplicate) == 1);
     struct termios raw, cooked, shared;

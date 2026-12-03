@@ -681,6 +681,11 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
     }
 
+    fn pty_read_state(&self, node: Self::Node) -> Result<Option<crate::pty::PtyReadState>, u32> {
+        let GraphicsNode::Standard(node) = node else { return Err(crate::ENOTTY) };
+        self.standard.pty_read_state(node)
+    }
+
     fn pty_attrs(
         &mut self, node: Self::Node, change: Option<(u32, crate::termios::Termios)>,
     ) -> Result<crate::termios::Termios, u32> {
