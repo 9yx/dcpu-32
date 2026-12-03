@@ -3,12 +3,17 @@
 
 extern crate alloc;
 
+#[path = "common/ar_archive.rs"]
+mod ar_archive;
 #[path = "ar/archive.rs"]
 mod archive;
 #[path = "common/atomic_file.rs"]
 mod atomic_file;
-#[path = "ar/elf.rs"]
-mod elf;
+#[path = "common/object_file.rs"]
+mod object_file;
+#[path = "common/elf32.rs"]
+#[allow(dead_code)]
+mod elf32;
 
 use alloc::{borrow::Cow, format, string::String, vec::Vec};
 use dcpu32_programs::{
@@ -16,11 +21,10 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{
-    EINTR, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, O_NONBLOCK, O_RDONLY,
-    PATH_MAX, close, fstat, getcwd, open, read, realpath_allow_missing,
-    stat, stat::{S_IFMT, S_IFREG, Stat},
+    EINVAL, ENAMETOOLONG, ENOENT, PATH_MAX, getcwd, realpath_allow_missing, stat,
 };
-use archive::{Member, Metadata};
+use ar_archive::{Member, Metadata};
+use object_file::load;
 
 dcpu32_programs::entry!(run);
 
@@ -60,7 +64,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         Err(_) => return fail(archive_name, b"cannot read archive"),
     };
-    let Some(mut members) = archive::decode(&source) else {
+    let Some(mut members) = ar_archive::decode(&source) else {
         return fail(archive_name, b"invalid regular ar archive");
     };
     let mut status = 0;
@@ -158,30 +162,7 @@ fn parse<'a>(start: &Startup<'a>) -> Option<Request<'a>> {
 
 fn basename(path: &[u8]) -> Option<&[u8]> {
     let name = path.rsplit(|&byte| byte == b'/').next()?;
-    archive::valid_name(name).then_some(name)
-}
-
-fn load(path: &[u8]) -> Result<(Vec<u8>, Stat), u32> {
-    let fd = open(path, O_RDONLY | O_NONBLOCK)?;
-    let result = (|| {
-        let info = fstat(fd)?;
-        if info.st_mode & S_IFMT != S_IFREG { return Err(EINVAL); }
-        let mut bytes = Vec::new();
-        let mut block = [0; 8192];
-        loop {
-            match read(fd, &mut block) {
-                Ok(0) => return Ok((bytes, info)),
-                Ok(count) => {
-                    bytes.try_reserve(count).map_err(|_| ENOMEM)?;
-                    bytes.extend_from_slice(&block[..count]);
-                }
-                Err(EINTR) => {}
-                Err(error) => return Err(error),
-            }
-        }
-    })();
-    let closed = close(fd);
-    result.and_then(|data| closed.map(|()| data))
+    ar_archive::valid_name(name).then_some(name)
 }
 
 fn find(members: &[Member<'_>], name: &[u8]) -> Option<usize> {
@@ -328,7 +309,7 @@ fn extract(member: &Member<'_>, request: &Request<'_>) -> Result<(), u32> {
         &member.name
     };
     if name.len() > max as usize { return Err(ENAMETOOLONG); }
-    if !archive::valid_name(name) { return Err(EINVAL); }
+    if !ar_archive::valid_name(name) { return Err(EINVAL); }
     let mode = member.metadata.mode & 0o777;
     if let (Ok(source), Ok(destination)) = (stat(request.archive), stat(name)) {
         if (source.st_dev, source.st_ino) == (destination.st_dev, destination.st_ino) {
