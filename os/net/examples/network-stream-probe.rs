@@ -10,6 +10,8 @@ mod guest {
     use core::{ffi::{c_int, c_void}, net::{Ipv4Addr, SocketAddrV4}};
     use dcpu32_user::{
         close, dup, read, write, EAGAIN,
+        poll::{poll, PollFd, POLLIN, POLLOUT},
+        select::{select, FdSet, Timeval},
         socket::{accept4_ipv4, bind_ipv4, listen, recv, send, socket, AF_INET, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, SOCK_STREAM},
         uio::{readv, writev},
     };
@@ -28,7 +30,11 @@ mod guest {
         let listener = socket(AF_INET, SOCK_STREAM, 0).unwrap();
         bind_ipv4(listener, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080)).unwrap();
         listen(listener, 1).unwrap();
+        let mut ready = [PollFd::new(listener, POLLIN)];
+        assert_eq!(poll(&mut ready, 2), Ok(0));
         write(1, b"POSIX stream listen ready\n").unwrap();
+        assert_eq!(poll(&mut ready, -1), Ok(1));
+        assert_eq!(ready[0].revents, POLLIN);
         let (stream, _) = accept4_ipv4(listener, 0).unwrap();
         close(listener).unwrap();
         let alias = dup(stream).unwrap();
@@ -37,16 +43,30 @@ mod guest {
         // write grant on one descriptor must leave that byte for the duplicate.
         assert_eq!(unsafe { c_read(stream, READ_ONLY.as_ptr().cast_mut().cast(), READ_ONLY.len()) }, -1);
         assert_eq!(unsafe { *__dcpu_errno_location() }, 14);
+        ready[0] = PollFd::new(alias, POLLIN | POLLOUT);
+        assert_eq!(poll(&mut ready, 0), Ok(1));
+        assert_eq!(ready[0].revents, POLLIN | POLLOUT);
         let mut marker = [0xff; 16];
         assert_eq!(read(alias, &mut marker), Ok(1));
         assert_eq!(marker[0], 0);
         assert_eq!(recv(alias, &mut marker, MSG_DONTWAIT), Err(EAGAIN));
+        let mut input = FdSet::new();
+        input.insert(alias);
+        let timeout = Timeval { tv_sec: 0, tv_usec: 2_000 };
+        assert_eq!(select(alias + 1, Some(&mut input), None, None, Some(timeout)), Ok(0));
+        assert!(!input.contains(alias));
         write(1, b"POSIX stream receive ready\n").unwrap();
+        input.insert(alias);
+        assert_eq!(select(alias + 1, Some(&mut input), None, None, None), Ok(1));
+        assert!(input.contains(alias));
 
         let expected: [u8; 400] = core::array::from_fn(|index| (index % 251) as u8);
         let mut peek = [0xff; 400];
         assert_eq!(recv(alias, &mut peek, MSG_PEEK), Ok(expected.len()));
         assert_eq!(peek, expected);
+        let mut aliases = [PollFd::new(stream, POLLIN), PollFd::new(alias, POLLIN)];
+        assert_eq!(poll(&mut aliases, 0), Ok(2));
+        assert!(aliases.iter().all(|fd| fd.revents == POLLIN));
         let mut first = [0xff; 128];
         let mut second = [0xff; 272];
         assert_eq!(readv(stream, &mut [&mut first, &mut second]), Ok(expected.len()));
@@ -62,6 +82,12 @@ mod guest {
         assert_eq!(&scalar[..count], b"scalar send and recv");
         assert_eq!(send(stream, &scalar[..count], MSG_NOSIGNAL), Ok(count));
         close(stream).unwrap();
+        ready[0] = PollFd::new(alias, POLLIN);
+        assert_eq!(poll(&mut ready, -1), Ok(1));
+        assert_eq!(ready[0].revents, POLLIN);
+        ready[0].events = POLLIN | POLLOUT;
+        assert_eq!(poll(&mut ready, 0), Ok(1));
+        assert_eq!(ready[0].revents, POLLIN | POLLOUT);
         assert_eq!(read(alias, &mut marker), Ok(0));
         close(alias).unwrap();
         write(1, b"POSIX stream over 9P complete\n").unwrap();

@@ -10,6 +10,7 @@ mod guest {
     use core::{ffi::{c_int, c_uint, c_void}, net::{Ipv4Addr, SocketAddrV4}};
     use dcpu32_user::{
         close, fcntl, write, EAGAIN, FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFL, O_NONBLOCK,
+        poll::{poll, PollFd, POLLIN},
         select::Timeval,
         socket::{accept4_ipv4, bind_ipv4, getsockname_ipv4, listen, setsockopt_timeval, socket,
             AF_INET, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_RCVTIMEO},
@@ -44,6 +45,10 @@ mod guest {
         assert_eq!(result, -1);
         assert_eq!(unsafe { *__dcpu_errno_location() }, 14);
         assert_eq!(length, 16);
+        let mut ready = [PollFd::new(listener, POLLIN)];
+        assert_eq!(poll(&mut ready, 0), Ok(1));
+        assert_eq!(ready[0].revents, POLLIN);
+        write(1, b"POSIX staged accept ready\n").unwrap();
 
         let mut address = [0xffu8; 16];
         length = 8;

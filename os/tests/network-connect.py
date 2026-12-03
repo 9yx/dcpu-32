@@ -75,4 +75,4 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX connect over 9P complete\n" in out, (out, errors)
-print("Stock POSIX connect passed outbound TCP, EINPROGRESS, EALREADY and one-shot SO_ERROR")
+print("Stock POSIX connect passed outbound TCP, EINPROGRESS, EALREADY, poll and one-shot SO_ERROR")

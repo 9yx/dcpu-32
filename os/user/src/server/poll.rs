@@ -1,5 +1,5 @@
 //! Descriptor readiness and deferred polling. Time and device input are ports.
-use super::Server;
+use super::{Server, INTERNET_POLL_US};
 use dcpu32_os_abi::task_slot;
 use crate::{
     archive::BlockDevice,
@@ -14,6 +14,7 @@ pub(super) struct PollRequest {
     caller: u32,
     process: u32,
     deadline: u64,
+    network_probe: Option<u64>,
     count: usize,
     select: bool,
     fds: [PollFd; OPEN_MAX],
@@ -21,7 +22,7 @@ pub(super) struct PollRequest {
 
 impl PollRequest {
     pub(super) const fn new() -> Self {
-        Self { caller: 0, process: 0, deadline: 0, count: 0, select: false, fds: [PollFd::new(-1, 0); OPEN_MAX] }
+        Self { caller: 0, process: 0, deadline: 0, network_probe: None, count: 0, select: false, fds: [PollFd::new(-1, 0); OPEN_MAX] }
     }
 
     fn entries(&self) -> &[PollFd] {
@@ -89,6 +90,7 @@ impl<D: BlockDevice> Server<'_, D> {
         self.terminal_pollers &= !bit;
         self.polls[slot].caller = 0;
         self.polls[slot].process = 0;
+        self.polls[slot].network_probe = None;
         waiting
     }
 
@@ -115,7 +117,8 @@ impl<D: BlockDevice> Server<'_, D> {
         while waiters != 0 {
             let slot = waiters.trailing_zeros() as usize;
             waiters &= waiters - 1;
-            deadline = deadline.min(self.polls[slot].deadline);
+            let poll = &self.polls[slot];
+            deadline = deadline.min(poll.deadline).min(poll.network_probe.unwrap_or(INFINITE));
         }
         (deadline != INFINITE).then_some(deadline)
     }
@@ -163,6 +166,8 @@ impl<D: BlockDevice> Server<'_, D> {
         let extras = if select { 0 } else { ALWAYS_EVENTS };
         let mut output = [0; OPEN_MAX * 2];
         let mut ready = 0;
+        let mut network_events = [None; 32];
+        let mut watches_network = false;
         for (item, bytes) in poll.entries().iter().zip(output.chunks_exact_mut(2)) {
             let events = (if item.fd < 0 {
                 0
@@ -211,6 +216,18 @@ impl<D: BlockDevice> Server<'_, D> {
                         }
                     }
                     Ok((OpenFile::Console(..), None)) => unreachable!("console access mode"),
+                    Ok((OpenFile::Socket(index), None)) if self.files.socket(index).internet.is_some() => {
+                        let handle = self.files.socket(index).internet.unwrap();
+                        watches_network = true;
+                        let events = *network_events[handle as usize].get_or_insert_with(|| {
+                            self.network.as_mut().and_then(|network| network.events(handle).ok())
+                                .unwrap_or(POLLERR | POLLHUP)
+                        });
+                        let select_error = select && events & POLLERR != 0;
+                        let select_closed = select && events & (POLLERR | POLLHUP) != 0;
+                        events | if select_error { POLLPRI } else { 0 }
+                            | if select_closed { READ_EVENTS | POLLOUT } else { 0 }
+                    }
                     Ok((OpenFile::Socket(index), None)) => {
                         let socket = *self.files.socket(index);
                         let events = if socket.is_listening() {
@@ -243,11 +260,15 @@ impl<D: BlockDevice> Server<'_, D> {
             ready += u32::from(events != 0);
         }
         if ready == 0 && deadline != 0 {
-            if deadline == INFINITE {
+            if deadline == INFINITE && !watches_network {
                 return None;
             }
             match *now.get_or_insert_with(self.poll_clock) {
-                Ok(time) if time < deadline => return None,
+                Ok(time) if time < deadline => {
+                    self.polls[slot].network_probe = watches_network
+                        .then(|| time.saturating_add(INTERNET_POLL_US));
+                    return None;
+                },
                 Err(errno) => {
                     self.clear_poll(slot);
                     return Some([errno, 0, 0, 0]);

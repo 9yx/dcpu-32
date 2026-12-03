@@ -34,6 +34,14 @@ struct Entry {
     outbound: Outbound,
 }
 
+#[derive(Default)]
+pub(crate) struct Readiness {
+    pub read: bool,
+    pub write: bool,
+    pub hangup: bool,
+    pub error: bool,
+}
+
 pub(crate) struct Sessions<'a> {
     pub sockets: SocketSet<'a>,
     entries: [Entry; SESSIONS],
@@ -301,6 +309,27 @@ impl<'a> Sessions<'a> {
             Outbound::Idle => ENOTCONN,
             Outbound::Waiting(_) => EINPROGRESS,
             Outbound::Done(errno) => errno,
+        })
+    }
+
+    pub fn readiness(&self, id: u32) -> Result<Readiness, u32> {
+        let entry = self.entries[self.entry(id)?];
+        if entry.backlog != 0 {
+            return Ok(Readiness { read: self.pending_count(id) != 0, ..Readiness::default() });
+        }
+        let socket = self.sockets.get::<Socket>(entry.handle);
+        if !entry.started || Self::pending(socket) {
+            return Ok(Readiness::default());
+        }
+        if matches!(entry.outbound, Outbound::Done(errno) if errno != 0) {
+            return Ok(Readiness { read: true, hangup: true, error: true, ..Readiness::default() });
+        }
+        let hangup = matches!(socket.state(), State::Closed | State::TimeWait);
+        Ok(Readiness {
+            read: socket.can_recv() || !socket.may_recv(),
+            write: !hangup && (socket.can_send() || !socket.may_send()),
+            hangup,
+            error: false,
         })
     }
 

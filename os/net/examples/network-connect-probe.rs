@@ -12,8 +12,8 @@ mod guest {
         close, dup, write, EALREADY, ECONNREFUSED, EINPROGRESS, EISCONN,
         socket::{connect_ipv4, getpeername_ipv4, getsockname_ipv4, getsockopt, socket,
             AF_INET, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR},
-        stat::Timespec,
-        time::nanosleep,
+        poll::{poll, PollFd, POLLERR, POLLHUP, POLLOUT},
+        select::{select, FdSet, Timeval},
     };
 
     dcpu32_user::entry!(run);
@@ -42,16 +42,22 @@ mod guest {
         let survivor = dup(second).unwrap();
         close(second).unwrap();
         write(1, b"POSIX connect refusal ready\n").unwrap();
-        loop {
-            let error = getsockopt(survivor, SOL_SOCKET, SO_ERROR).unwrap();
-            if error == 0 {
-                nanosleep(Timespec::new(0, 1_000_000), None).unwrap();
-            } else {
-                assert_eq!(error as u32, ECONNREFUSED);
-                break;
-            }
-        }
+        let mut ready = [PollFd::new(survivor, POLLOUT)];
+        assert_eq!(poll(&mut ready, -1), Ok(1));
+        assert_eq!(ready[0].revents, POLLERR | POLLHUP);
+        let mut output = FdSet::new();
+        let mut exceptions = FdSet::new();
+        output.insert(survivor);
+        exceptions.insert(survivor);
+        let immediate = Some(Timeval { tv_sec: 0, tv_usec: 0 });
+        assert_eq!(select(survivor + 1, None, Some(&mut output), Some(&mut exceptions), immediate), Ok(2));
+        assert!(output.contains(survivor) && exceptions.contains(survivor));
+        assert_eq!(getsockopt(survivor, SOL_SOCKET, SO_ERROR), Ok(ECONNREFUSED as i32));
         assert_eq!(getsockopt(survivor, SOL_SOCKET, SO_ERROR), Ok(0));
+        assert_eq!(poll(&mut ready, 0), Ok(1));
+        assert_eq!(ready[0].revents, POLLHUP);
+        assert_eq!(select(survivor + 1, None, None, Some(&mut exceptions), immediate), Ok(0));
+        assert!(!exceptions.contains(survivor));
         assert_eq!(getsockname_ipv4(survivor), Ok(SocketAddrV4::new(local, 49153)));
         close(survivor).unwrap();
         close(first).unwrap();

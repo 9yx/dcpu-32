@@ -6,7 +6,7 @@ use core::{
 };
 
 use super::{Client, Fid, Opened, Walk};
-use crate::{server::{NetworkPort, STREAM_BYTES}, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR};
+use crate::{poll::{POLLERR, READ_EVENTS}, server::{NetworkPort, STREAM_BYTES}, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR};
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
 
@@ -14,6 +14,7 @@ type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
 struct Connection {
     control: Opened,
     data: Option<Opened>,
+    events: Option<Opened>,
     read_start: usize,
     read_end: usize,
     name: [u8; 11],
@@ -77,7 +78,7 @@ impl<'a> NetworkMount<'a> {
             Ok(id.len())
         });
         match result {
-            Ok(name_length) => Ok(Connection { control, data: None, read_start: 0, read_end: 0, name, name_length, reported_error: false }),
+            Ok(name_length) => Ok(Connection { control, data: None, events: None, read_start: 0, read_end: 0, name, name_length, reported_error: false }),
             Err(error) => {
                 let _ = self.client.clunk(control.fid);
                 Err(error)
@@ -118,6 +119,9 @@ impl NetworkPort for NetworkMount<'_> {
         if let Some(connection) = self.connections[handle as usize].take() {
             if let Some(data) = connection.data {
                 let _ = self.client.clunk(data.fid);
+            }
+            if let Some(events) = connection.events {
+                let _ = self.client.clunk(events.fid);
             }
             let _ = self.client.clunk(connection.control.fid);
         }
@@ -208,6 +212,31 @@ impl NetworkPort for NetworkMount<'_> {
                 Ok(error)
             }
         }
+    }
+
+    fn events(&mut self, handle: u8) -> Result<i16, u32> {
+        let connection = self.connection(handle)?;
+        let slot = handle as usize;
+        let file = match connection.events {
+            Some(file) => file,
+            None => {
+                let file = self.open_file(&[b"tcp", connection.name(), b"events"], O_RDONLY)?;
+                self.connections[slot].as_mut().expect("active socket").events = Some(file);
+                file
+            }
+        };
+        let mut bytes = [0; 2];
+        if self.client.read(file, 0, &mut bytes)? != bytes.len() {
+            return Err(EIO);
+        }
+        let mut events = i16::from_le_bytes(bytes);
+        if connection.read_start != connection.read_end || self.pending[slot].is_some() {
+            events |= READ_EVENTS;
+        }
+        if connection.reported_error {
+            events &= !POLLERR;
+        }
+        Ok(events)
     }
 
     fn bind(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32> {

@@ -38,4 +38,4 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX stream over 9P complete\n" in out, (out, errors)
-print("Stock POSIX TCP stream passed EFAULT recovery, peek, scalar and vector I/O, duplicate descriptors and EOF")
+print("Stock POSIX TCP stream passed poll/select, EFAULT recovery, peek, scalar and vector I/O, duplicate descriptors and EOF")

@@ -27,8 +27,9 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
     ) as process:
         try:
             wait_for_output(process, b"POSIX accept ready\n")
-            for port in [SOURCE_PORT, SOURCE_PORT + 1]:
-                handshake(peer, guest, port)
+            handshake(peer, guest, SOURCE_PORT)
+            wait_for_output(process, b"POSIX staged accept ready\n")
+            handshake(peer, guest, SOURCE_PORT + 1)
             out, errors = process.communicate(timeout=5)
         finally:
             if process.poll() is None:

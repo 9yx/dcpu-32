@@ -4,6 +4,7 @@ use core::{net::Ipv4Addr, str};
 use dcpu32_user::{
     dirent::{DT_CHR, DT_DIR, DT_REG},
     ninep::{DirectoryEntry, Qid, Tree},
+    poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM},
     stat::{Stat, S_IFCHR, S_IFDIR, S_IFREG},
     EADDRNOTAVAIL, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
 };
@@ -33,6 +34,7 @@ pub enum Node {
     Local(u32),
     Remote(u32),
     ConnectResult(u32),
+    Events(u32),
 }
 
 impl Node {
@@ -45,13 +47,13 @@ impl Node {
     }
 
     fn read_only(self) -> bool {
-        matches!(self, Self::Local(_) | Self::Remote(_) | Self::Status(_) | Self::ConnectResult(_))
+        matches!(self, Self::Local(_) | Self::Remote(_) | Self::Status(_) | Self::ConnectResult(_) | Self::Events(_))
     }
 
     fn id(self) -> Option<u32> {
         match self {
             Self::Control(id) | Self::Data(id) | Self::Status(id) | Self::Accept(id)
-            | Self::Connection(id) | Self::Local(id) | Self::Remote(id) | Self::ConnectResult(id) => Some(id),
+            | Self::Connection(id) | Self::Local(id) | Self::Remote(id) | Self::ConnectResult(id) | Self::Events(id) => Some(id),
             _ => None,
         }
     }
@@ -142,6 +144,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 b"local" => Ok(Node::Local(id)),
                 b"remote" => Ok(Node::Remote(id)),
                 b"connect-result" => Ok(Node::ConnectResult(id)),
+                b"events" => Ok(Node::Events(id)),
                 _ => Err(ENOENT),
             },
             (Node::Root | Node::Connection(_), _) => Err(ENOENT),
@@ -162,6 +165,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::Local(id) => (2 << 34) | u64::from(id),
             Node::Remote(id) => (3 << 34) | u64::from(id),
             Node::ConnectResult(id) => (4 << 34) | u64::from(id),
+            Node::Events(id) => (5 << 34) | u64::from(id),
         };
         Qid::from_dirent(node.kind(), (u64::from(DEVICE) << 32) | path)
     }
@@ -176,6 +180,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         stat.st_size = match node {
             Node::Local(_) | Node::Remote(_) => ENDPOINT_BYTES as i64,
             Node::ConnectResult(_) => 4,
+            Node::Events(_) => 2,
             _ => stat.st_size,
         };
         stat
@@ -217,7 +222,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         match node {
             Node::Clone => Ok(Node::Control(self.sessions.allocate(process)?)),
             Node::Accept(id) => Ok(Node::Control(self.sessions.accept(id, process)?)),
-            Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id) | Node::ConnectResult(id) => {
+            Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id) | Node::ConnectResult(id) | Node::Events(id) => {
                 self.sessions.open(id, process)?;
                 Ok(node)
             }
@@ -230,7 +235,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
     }
 
     fn close(&mut self, node: Node) {
-        if let Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id) | Node::ConnectResult(id) = node {
+        if let Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id) | Node::ConnectResult(id) | Node::Events(id) = node {
             self.sessions.close(id);
         }
     }
@@ -239,6 +244,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         let mut digits = [0; 11];
         let mut endpoint = [0; ENDPOINT_BYTES];
         let connect_result;
+        let event_bytes;
         let content = match node {
             Node::Data(id) => return self.sessions.read(id, output),
             Node::Control(id) => {
@@ -258,6 +264,15 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::ConnectResult(id) => {
                 connect_result = self.sessions.connect_status(id)?.to_le_bytes();
                 &connect_result
+            }
+            Node::Events(id) => {
+                let ready = self.sessions.readiness(id)?;
+                let flags = (if ready.read { POLLIN | POLLRDNORM } else { 0 })
+                    | (if ready.write { POLLOUT } else { 0 })
+                    | (if ready.hangup { POLLHUP } else { 0 })
+                    | (if ready.error { POLLERR } else { 0 });
+                event_bytes = flags.to_le_bytes();
+                &event_bytes
             }
             Node::Status(id) => self.sessions.listener_status(id)
                 .unwrap_or(state_name(self.sessions.state(id)?)),
@@ -312,6 +327,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                     (Node::Local(id), b"local"),
                     (Node::Remote(id), b"remote"),
                     (Node::ConnectResult(id), b"connect-result"),
+                    (Node::Events(id), b"events"),
                 ].into_iter().enumerate() {
                     let next = index as u64 + 1;
                     if next > offset && !entry(file, next, name) { break; }
