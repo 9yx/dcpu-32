@@ -7,4 +7,4 @@ pub use queue::Cancellation;
 #[cfg(target_arch = "dcpu32")]
 pub use worker::{cancel, status, submit, take, wait, Operation};
 #[cfg(target_arch = "dcpu32")]
-pub(crate) use worker::reset_in_child;
+pub(crate) use worker::{reset_in_child, wait_keys};

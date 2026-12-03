@@ -65,10 +65,19 @@ impl Drop for Unlock {
     }
 }
 
-fn with_state<T>(operation: impl FnOnce(&mut State) -> T) -> Result<T, u32> {
+fn with_lock<T>(operation: impl FnOnce(&mut State) -> T) -> Result<T, u32> {
     RUNTIME.lock.lock()?;
     let _unlock = Unlock;
     Ok(operation(unsafe { &mut *RUNTIME.state.get() }))
+}
+
+fn with_state<T>(operation: impl FnOnce(&mut State) -> T) -> Result<T, u32> {
+    // A handler may query or consume a result in the interrupted thread.
+    // Defer delivery until after the queue lock is released.
+    let mask = sigprocmask(SIG_SETMASK, Some(sigfillset()))?;
+    let result = with_lock(operation);
+    sigprocmask(SIG_SETMASK, Some(mask)).expect("restore caller's signal mask");
+    result
 }
 
 fn completed() {
@@ -97,22 +106,16 @@ pub unsafe fn submit(key: usize, fd: i32, operation: Operation) -> Result<(), u3
         Operation::Write { buffer, len, offset } => validate(buffer, len, offset)?,
         Operation::Sync { .. } => (),
     }
-    let mut previous_mask = None;
-    let result = with_state(|state| {
+    with_state(|state| {
         let slot = state.queue.check_submit(key)?;
         let file = FileIoPin::from_fd(fd)?;
         if !state.worker {
-            // A library worker inherits this mask and cannot receive application signals.
-            previous_mask = Some(sigprocmask(SIG_SETMASK, Some(sigfillset()))?);
+            // A library worker inherits the blocked signal mask.
             unsafe { pthread::create(run, core::ptr::null_mut(), true) }?;
             state.worker = true;
         }
         state.queue.submit(slot, key, Job { file, operation })
-    });
-    if let Some(mask) = previous_mask {
-        sigprocmask(SIG_SETMASK, Some(mask)).expect("restore submitter's signal mask");
-    }
-    result?
+    })?
 }
 
 fn validate(buffer: *const u8, len: usize, offset: i64) -> Result<(), u32> {
@@ -123,7 +126,7 @@ fn validate(buffer: *const u8, len: usize, offset: i64) -> Result<(), u32> {
 }
 
 unsafe extern "C" fn run(_: *mut c_void) -> *mut c_void {
-    while let Some((key, job)) = with_state(|state| {
+    while let Some((key, job)) = with_lock(|state| {
         let next = state.queue.start();
         if next.is_none() {
             state.worker = false;
@@ -140,7 +143,7 @@ unsafe extern "C" fn run(_: *mut c_void) -> *mut c_void {
             Operation::Sync { data_only } => job.file.sync(data_only).map(|()| 0),
         };
         drop(job);
-        with_state(|state| state.queue.finish(key, result)).expect("publish AIO result");
+        with_lock(|state| state.queue.finish(key, result)).expect("publish AIO result");
         completed();
     }
     core::ptr::null_mut()
@@ -168,6 +171,12 @@ pub fn cancel(key: usize) -> Result<Cancellation, u32> {
 
 /// Wait for a listed request to complete. A zero key is ignored.
 pub fn wait(keys: &[usize], timeout: Option<Timespec>) -> Result<(), u32> {
+    wait_keys(keys.iter().copied(), timeout)
+}
+
+pub(crate) fn wait_keys(
+    keys: impl Iterator<Item = usize> + Clone, timeout: Option<Timespec>,
+) -> Result<(), u32> {
     let (clock, deadline) = match timeout {
         Some(duration) => {
             let duration = time::to_micros(duration, true)?;
@@ -180,7 +189,7 @@ pub fn wait(keys: &[usize], timeout: Option<Timespec>) -> Result<(), u32> {
         let expected = RUNTIME.completion.load(Ordering::Acquire);
         let done = with_state(|state| -> Result<bool, u32> {
             let mut done = false;
-            for &key in keys.iter().filter(|&&key| key != 0) {
+            for key in keys.clone().filter(|&key| key != 0) {
                 done |= state.queue.status(key)? != EINPROGRESS;
             }
             Ok(done)

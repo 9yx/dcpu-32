@@ -2,6 +2,7 @@
 
 mod account;
 mod allocation;
+mod aio;
 mod array;
 mod atomic;
 mod calendar;
