@@ -591,7 +591,7 @@ fn write_archive(
     let mut format = options.format;
     let mut max_id = 0;
     if let Some(file) = &output {
-        if options.append {
+        if options.append || options.update {
             (times, max_id) = file.append(&mut writer, &mut format)?;
         }
     }

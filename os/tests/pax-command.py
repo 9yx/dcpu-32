@@ -155,6 +155,32 @@ printf 'header names passed\n'
 """.encode().replace(b"BAD_TEMPLATE", b"x" * 101)
 
 
+update_archive_script = rb"""set -e
+cd /tmp
+mkdir restored
+pax -r -f /update-before.tar
+pax -w -x pax -f update.tar batch/input batch/skip
+pax -r -f /update-after.tar batch outside
+pax -wu -f update.tar batch/input batch/skip outside
+pax -f update.tar -o 'listopt=%F %(mtime)s' >updated-entries
+cmp updated-entries /updated-expected
+pax -wu -f update.tar batch/input
+pax -f update.tar -o 'listopt=%F %(mtime)s' >updated-entries
+cmp updated-entries /updated-expected
+(cd restored && pax -r -f ../update.tar)
+cmp restored/batch/input /payload
+cmp restored/batch/skip /local
+cmp restored/outside /payload
+cat update.tar >previous.tar
+if pax -wu -f update.tar outside missing; then exit 113; fi
+cmp update.tar previous.tar
+pax -wu -f new.tar outside
+pax -f new.tar >created
+cmp created /update-created
+printf 'archive update write passed\n'
+"""
+
+
 update_selection_script = rb"""set -e
 cd /tmp
 mkdir selected excluded
@@ -715,6 +741,12 @@ with TemporaryDirectory() as directory:
             "override-defaults": b"old/a:77:cli\nold/b:987:local\n",
             "override-forced": b"old/b:12::forced\n",
             "expected-ownership": b"123:456\n",
+            "update-write-checks": update_archive_script,
+            "updated-expected": (
+                b"batch/input 10.000000000\nbatch/skip 10.000000000\n"
+                b"batch/input 11.000000000\noutside 0.000000000\n"
+            ),
+            "update-created": b"outside\n",
             "update-selection-checks": update_selection_script,
             "update-before.tar": fixture(tarfile.PAX_FORMAT, lambda tar: (
                 add(tar, "batch", mode=0o755, kind=tarfile.DIRTYPE, headers={"mtime": "20"}),
@@ -885,6 +917,10 @@ with TemporaryDirectory() as directory:
         if host_tar := which("tar"):
             result = subprocess.run([host_tar, "-tf", "-"], input=named, capture_output=True, check=True)
             assert result.stdout.splitlines() == [b"renamed/path", b"local", b"another"]
+
+        archive_update = run(image, "update-write-checks")
+        assert b"missing: cannot stat source member" in archive_update, (image, archive_update[:2000])
+        assert archive_update.endswith(b"archive update write passed\n$ exit\nconsole: stopped\n"), (image, archive_update[:2000])
 
         archive_selection = run(image, "update-selection-checks")
         assert b"missing: pattern did not match" in archive_selection, (image, archive_selection[:2000])
