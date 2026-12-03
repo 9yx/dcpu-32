@@ -1,0 +1,114 @@
+"""Check the XSI civil calendar in the direct and 9P shell profiles."""
+from calendar import month_name
+from io import BytesIO
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+
+emulator, direct, ninep, binaries = sys.argv[1:]
+script = br"""cal 9 1752
+cal 2 1700
+cal 2 1900
+cal 2 2000
+cal 1 1
+cal 12 9999
+cal -- 83
+cal 1752
+date -u 010100002024 >/dev/null || exit 99
+TZ=UTC0 cal
+TZ=EST5 cal
+cal 0 2024; printf 'invalid-month:%s\n' "$?"
+cal 10000; printf 'invalid-year:%s\n' "$?"
+cal +2024; printf 'invalid-decimal:%s\n' "$?"
+cal 1 2024 2; printf 'extra-operand:%s\n' "$?"
+"""
+
+WEEK = "Su Mo Tu We Th Fr Sa"
+
+
+def centered(text, width):
+    return " " * ((width - len(text)) // 2) + text
+
+
+def grid(year, month):
+    slots = ["  "] * 42
+    for day in range(1, 32):
+        julian = (year, month, day) <= (1752, 9, 2)
+        if (1752, 9, 2) < (year, month, day) < (1752, 9, 14):
+            continue
+        leap = year % 4 == 0 and (julian or year % 100 != 0 or year % 400 == 0)
+        limit = (31, 28 + leap, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[month - 1]
+        if day > limit:
+            break
+
+        shift = (14 - month) // 12
+        y, m = year + 4800 - shift, month + 12 * shift - 3
+        jdn = day + (153 * m + 2) // 5 + 365 * y + y // 4
+        jdn += -32083 if julian else -(y // 100) + y // 400 - 32045
+        if day == 1:
+            first = jdn
+            offset = (jdn + 1) % 7
+        slot = offset + jdn - first
+        slots[slot] = f"{day:2d}"
+
+    rows = [" ".join(slots[start:start + 7]).rstrip() for start in range(0, 42, 7)]
+    return [row for row in rows if row]
+
+
+def month_view(year, month):
+    return [centered(f"{month_name[month]} {year}", 20), WEEK, *grid(year, month)]
+
+
+def year_view(year):
+    rows = [centered(str(year), 64)]
+    for first in range(1, 13, 3):
+        months = range(first, first + 3)
+        rows.extend(("", "  ".join(centered(month_name[m], 20).ljust(20) for m in months).rstrip(),
+                     "  ".join([WEEK] * 3)))
+        grids = [grid(year, month) for month in months]
+        for week in range(max(map(len, grids))):
+            rows.append("  ".join((days[week] if week < len(days) else "").ljust(20) for days in grids).rstrip())
+    return rows
+
+
+expected = ["$ sh /checks"]
+for year, month in [(1752, 9), (1700, 2), (1900, 2), (2000, 2), (1, 1), (9999, 12)]:
+    expected += month_view(year, month)
+expected += year_view(83) + year_view(1752) + month_view(2024, 1) + month_view(2023, 12)
+for label in ("invalid-month", "invalid-year", "invalid-decimal", "extra-operand"):
+    expected += ["cal: usage: cal [[month] year]", f"{label}:2"]
+expected += ["$ exit", "console: stopped", ""]
+expected = "\n".join(expected).encode()
+
+
+def add(archive, name, data, mode=0o644):
+    entry = tarfile.TarInfo(name)
+    entry.size, entry.mode = len(data), mode
+    archive.addfile(entry, BytesIO(data))
+
+
+with TemporaryDirectory() as directory:
+    volume = Path(directory) / "cal.ustar"
+    events = Path(directory) / "uart.events"
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
+        entry = tarfile.TarInfo("bin")
+        entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(entry)
+        for name in ("sh", "cal", "date", "printf"):
+            add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
+        add(archive, "checks", script)
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
+    for image in direct, ninep:
+        result = subprocess.run(
+            [emulator, "run", image, "350000000", "--ram-mib", "16",
+             "--disk-ro", volume, "--events", events], capture_output=True, timeout=60,
+        )
+        assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
+        if result.stdout != expected:
+            from difflib import unified_diff
+            diff = "".join(unified_diff(expected.decode().splitlines(True), result.stdout.decode().splitlines(True)))
+            raise AssertionError((image, diff))
+
+print("XSI cal passed calendar reform, leap years, year bounds and TZ in both profiles")
