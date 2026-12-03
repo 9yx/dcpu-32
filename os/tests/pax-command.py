@@ -54,6 +54,31 @@ printf 'ARCHIVE_END\n'
 printf 'pax passed\n'
 """
 
+extended_script = b"""set -e
+cd /tmp
+pax -r -f /extended.tar
+pax -r -f /pax-paths.tar
+if pax -w -x ustar -f unsupported.tar metadata; then exit 98; fi
+if cat unsupported.tar; then exit 99; fi
+pax -w -x pax -f portable.tar metadata
+cat portable.tar >portable-copy.tar
+if pax -aw -x ustar -f portable.tar extended; then exit 100; fi
+cmp portable.tar portable-copy.tar
+pax -w -f plain.tar extended
+cat plain.tar >plain-copy.tar
+if pax -aw -x pax -f plain.tar extended; then exit 101; fi
+cmp plain.tar plain-copy.tar
+pax -aw -f portable.tar extended
+mkdir restored
+(cd restored && cat ../portable.tar | pax -r)
+cmp restored/metadata/link /payload
+cmp restored/extended/path /payload
+printf 'PAX_START\n'
+cat portable.tar
+printf 'PAX_END\n'
+printf 'extended pax passed\n'
+"""
+
 
 def add(archive, name, data=b"", mode=0o644, kind=tarfile.REGTYPE, target="", headers=None):
     entry = tarfile.TarInfo(name)
@@ -72,6 +97,18 @@ def fixture(fmt, write):
 
 payload = b"pax data\x00\n" * 1234
 component = "p" * 85 + "/" + "f" * 30
+long_name = "é" + "l" * 125
+binary_name = "byte-\udcff"
+mtime = "-0.125000001"
+atime = "456.000000123"
+
+
+def pax_paths(archive):
+    add(archive, "metadata", mode=0o755, kind=tarfile.DIRTYPE)
+    add(archive, f"metadata/{long_name}", payload, headers={"mtime": mtime, "atime": atime})
+    add(archive, "metadata/link", kind=tarfile.SYMTYPE, target=long_name)
+    add(archive, f"metadata/{binary_name}", b"binary name")
+
 
 
 def regular(archive):
@@ -101,8 +138,10 @@ with TemporaryDirectory() as directory:
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in {
             "checks": script,
+            "extended-checks": extended_script,
             "input.tar": fixture(tarfile.USTAR_FORMAT, regular),
             "hostile.tar": fixture(tarfile.USTAR_FORMAT, hostile),
+            "pax-paths.tar": fixture(tarfile.PAX_FORMAT, pax_paths),
             "truncated.tar": fixture(tarfile.USTAR_FORMAT, lambda tar: add(
                 tar, "truncated-file", payload,
             ))[:1024],
@@ -116,14 +155,17 @@ with TemporaryDirectory() as directory:
             "appended": b"extended\nextended/path\n",
         }.items():
             add(archive, name, data)
-    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
-    for image in direct, ninep:
+    def run(image, test):
+        events.write_text("".join(f"0 rx {byte}\n" for byte in f"sh /{test}\nexit\n".encode()))
         result = subprocess.run(
             [emulator, "run", image, "850000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=90,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout[:2000])
-        before, separator, data = result.stdout.partition(b"ARCHIVE_START\n")
+        return result.stdout
+
+    for image in direct, ninep:
+        before, separator, data = run(image, "checks").partition(b"ARCHIVE_START\n")
         assert separator and b"cannot open destination directory" in before, (image, before[:2000])
         assert before.count(b"unsafe archive pathname") == 2, (image, before[:2000])
         archive, separator, after = data.partition(b"ARCHIVE_END\n")
@@ -135,4 +177,21 @@ with TemporaryDirectory() as directory:
             assert tar.extractfile("tree/" + component).read() == payload
             assert tar.extractfile("extended/path").read() == payload
 
-print("pax passed archive exchange, copy and confined extraction in both guest profiles")
+        before, separator, data = run(image, "extended-checks").partition(b"PAX_START\n")
+        assert separator and before.count(b"append format does not match archive") == 2, (image, before[:2000])
+        extended, separator, after = data.partition(b"PAX_END\n")
+        assert separator and after == b"extended pax passed\n$ exit\nconsole: stopped\n", (image, after[:2000])
+        with tarfile.open(fileobj=BytesIO(extended)) as tar:
+            long_path = f"metadata/{long_name}"
+            member = tar.getmember(long_path)
+            assert member.pax_headers["mtime"] == mtime, (image, member.pax_headers)
+            assert member.pax_headers["atime"] == atime, (image, member.pax_headers)
+            assert tar.getmember("metadata/link").linkname == long_name
+            assert tar.extractfile(long_path).read() == payload
+            assert tar.extractfile("extended/path").read() == payload
+            assert tar.getmember("extended/path").pax_headers["mtime"] == "123.250000000"
+            binary = tar.getmember(f"metadata/{binary_name}")
+            assert binary.pax_headers["hdrcharset"] == "BINARY"
+            assert tar.extractfile(binary).read() == b"binary name"
+
+print("pax passed USTAR and PAX archive exchange, copy and confined extraction in both guest profiles")

@@ -276,7 +276,11 @@ impl ArchiveFile {
         })
     }
 
-    pub fn append(&self, writer: &mut Writer) -> Result<BTreeMap<Vec<u8>, Timespec>, u32> {
+    pub fn append(
+        &self,
+        writer: &mut Writer,
+        extended: &mut Option<bool>,
+    ) -> Result<BTreeMap<Vec<u8>, Timespec>, u32> {
         let mut times = BTreeMap::new();
         let fd = match open(&self.destination, O_RDONLY | O_CLOEXEC | O_NONBLOCK) {
             Ok(fd) => Fd(fd),
@@ -295,6 +299,17 @@ impl ArchiveFile {
         }
         if reader.has_global {
             return Err(EINVAL);
+        }
+        if reader.offset != 0 {
+            if extended.is_some_and(|requested| requested != reader.has_extended) {
+                diagnostic(
+                    NAME,
+                    &self.destination,
+                    b"append format does not match archive",
+                );
+                return Err(EINVAL);
+            }
+            *extended = Some(reader.has_extended);
         }
         // Keep only the original records, excluding the end marker and padding.
         dcpu32_user::lseek(fd.0, 0, dcpu32_user::SEEK_SET)?;

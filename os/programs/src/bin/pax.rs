@@ -39,6 +39,7 @@ struct Options {
     read: bool,
     write: bool,
     append: bool,
+    extended: Option<bool>,
     archive: Option<Vec<u8>>,
     block: usize,
     invert: bool,
@@ -108,9 +109,11 @@ impl Options {
                                 options.block = block_size(value)
                                     .ok_or(b"invalid USTAR block size".as_slice())?
                             }
-                            b'x' if value != b"ustar" => {
-                                return Err(b"only USTAR output is supported");
-                            }
+                            b'x' => match value {
+                                b"pax" => options.extended = Some(true),
+                                b"ustar" => options.extended = Some(false),
+                                _ => return Err(b"archive format must be ustar or pax"),
+                            },
                             b'p' => {
                                 for &attribute in value {
                                     match attribute {
@@ -307,15 +310,20 @@ fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
         .transpose()?;
     let mut writer = Writer::new(output.as_ref().map_or(1, |file| file.fd.0), options.block);
     let mut times = BTreeMap::new();
+    let mut extended = options.extended;
     if let Some(file) = &output {
         if options.append {
-            times = file.append(&mut writer)?;
+            times = file.append(&mut writer, &mut extended)?;
         }
     }
     let excluded = output.as_ref().map_or_else(
         || [fstat(1).ok().map(|info| identity(&info)), None],
         |file| file.excludes,
     );
+    let pax_pid = extended
+        .unwrap_or(false)
+        .then(dcpu32_user::getpid)
+        .transpose()?;
     let mut walker = Walker::new(options, excluded);
     paths(operands, |path| {
         walker.walk(path, &mut |member, source, _| {
@@ -326,8 +334,8 @@ fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
             {
                 return Ok(false);
             }
-            tar::write(&mut writer, member, source).inspect_err(|_| {
-                diagnostic(NAME, &member.name, b"cannot write USTAR member");
+            tar::write(&mut writer, member, source, pax_pid).inspect_err(|_| {
+                diagnostic(NAME, &member.name, b"cannot write archive member");
             })?;
             if options.verbose {
                 print_name(2, &member.name)?;

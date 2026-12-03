@@ -1,6 +1,6 @@
 //! Streaming USTAR framing, including standard pax input overrides.
 use super::stream::{self, Writer};
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 use dcpu32_user::{EINVAL, EIO, EOVERFLOW, stat::Timespec};
 
 pub(super) const BLOCK: usize = 512;
@@ -33,6 +33,7 @@ pub(super) struct Reader {
     pub fd: i32,
     pub offset: u64,
     pub has_global: bool,
+    pub has_extended: bool,
     global: Overrides,
     local: Overrides,
 }
@@ -43,6 +44,7 @@ impl Reader {
             fd,
             offset: 0,
             has_global: false,
+            has_extended: false,
             global: Overrides::default(),
             local: Overrides::default(),
         }
@@ -71,6 +73,7 @@ impl Reader {
             let size = octal(&block[124..136])?;
             let flag = block[156];
             if matches!(flag, b'x' | b'g') {
+                self.has_extended = true;
                 // All supported override fields fit well within the guest path limits.
                 let length = usize::try_from(size).map_err(|_| EOVERFLOW)?;
                 if length > 64 * 1024 {
@@ -143,38 +146,89 @@ impl Reader {
     }
 }
 
-pub(super) fn write(writer: &mut Writer, member: &Member, source: Option<i32>) -> Result<(), u32> {
+pub(super) fn write(
+    writer: &mut Writer,
+    member: &Member,
+    source: Option<i32>,
+    pax_pid: Option<u32>,
+) -> Result<(), u32> {
     let mut block = ZERO;
-    if member.name.len() > 100 {
-        let index = member
+    let mut extended = Vec::new();
+    if let Some(pid) = pax_pid {
+        let path_needs_extension =
+            !member.name.is_ascii() || put_name(&mut block, &member.name).is_err();
+        let link_needs_extension = !member.target.is_ascii() || member.target.len() > 100;
+        if core::str::from_utf8(&member.name).is_err()
+            || core::str::from_utf8(&member.target).is_err()
+        {
+            record(&mut extended, b"hdrcharset", b"BINARY");
+        }
+        if path_needs_extension {
+            record(&mut extended, b"path", &member.name);
+            put_name(&mut block, b"PaxFile")?;
+        }
+        if link_needs_extension {
+            record(&mut extended, b"linkpath", &member.target);
+        } else {
+            put(&mut block[157..257], &member.target)?;
+        }
+        extended_number(
+            &mut block[108..116],
+            &mut extended,
+            b"uid",
+            u64::from(member.uid),
+        )?;
+        extended_number(
+            &mut block[116..124],
+            &mut extended,
+            b"gid",
+            u64::from(member.gid),
+        )?;
+        extended_number(&mut block[124..136], &mut extended, b"size", member.size)?;
+        record_time(&mut extended, b"mtime", member.mtime);
+        if let Some(time) = member.atime {
+            record_time(&mut extended, b"atime", time);
+        }
+        let seconds = u64::try_from(member.mtime.tv_sec).unwrap_or(0);
+        put_octal(
+            &mut block[136..148],
+            if seconds < 1 << 33 { seconds } else { 0 },
+        )?;
+
+        let (directory, base) = member
             .name
             .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, &byte)| {
-                (byte == b'/'
-                    && index != 0
-                    && index <= 155
-                    && member.name.len() - index - 1 <= 100
-                    && index + 1 < member.name.len())
-                .then_some(index)
-            })
-            .ok_or(EOVERFLOW)?;
-        put(&mut block[345..500], &member.name[..index])?;
-        put(&mut block[0..100], &member.name[index + 1..])?;
+            .rposition(|&byte| byte == b'/')
+            .map_or((b".".as_slice(), member.name.as_slice()), |split| {
+                (&member.name[..split], &member.name[split + 1..])
+            });
+        let pax_dir = format!("PaxHeaders.{pid}");
+        let path = [directory, b"/", pax_dir.as_bytes(), b"/", base].concat();
+        let mut header = ZERO;
+        if !path.is_ascii() || put_name(&mut header, &path).is_err() {
+            put_name(&mut header, pax_dir.as_bytes())?;
+        }
+        put_octal(&mut header[100..108], 0o644)?;
+        put_octal(&mut header[108..116], 0)?;
+        put_octal(&mut header[116..124], 0)?;
+        put_octal(&mut header[124..136], extended.len() as u64)?;
+        put_octal(&mut header[136..148], 0)?;
+        seal(writer, &mut header, b'x')?;
+        writer.bytes(&extended)?;
+        writer.bytes(&ZERO[..padding(extended.len() as u64)])?;
     } else {
-        put(&mut block[0..100], &member.name)?;
+        put_name(&mut block, &member.name)?;
+        put_octal(&mut block[108..116], u64::from(member.uid))?;
+        put_octal(&mut block[116..124], u64::from(member.gid))?;
+        put_octal(&mut block[124..136], member.size)?;
+        put_octal(
+            &mut block[136..148],
+            u64::try_from(member.mtime.tv_sec).map_err(|_| EOVERFLOW)?,
+        )?;
+        put(&mut block[157..257], &member.target)?;
     }
     put_octal(&mut block[100..108], u64::from(member.mode))?;
-    put_octal(&mut block[108..116], u64::from(member.uid))?;
-    put_octal(&mut block[116..124], u64::from(member.gid))?;
-    put_octal(&mut block[124..136], member.size)?;
-    put_octal(
-        &mut block[136..148],
-        u64::try_from(member.mtime.tv_sec).map_err(|_| EOVERFLOW)?,
-    )?;
-    put(&mut block[157..257], &member.target)?;
-    block[156] = match member.kind {
+    let kind = match member.kind {
         Kind::File => b'0',
         Kind::Hardlink => b'1',
         Kind::Symlink => b'2',
@@ -182,16 +236,80 @@ pub(super) fn write(writer: &mut Writer, member: &Member, source: Option<i32>) -
         Kind::Fifo => b'6',
         Kind::Unsupported => return Err(EINVAL),
     };
-    block[257..265].copy_from_slice(b"ustar\x0000");
-    let sum = checksum(&block);
-    put_octal(&mut block[148..155], sum)?;
-    block[155] = b' ';
-    writer.bytes(&block)?;
+    seal(writer, &mut block, kind)?;
     if member.size != 0 {
         writer.payload(source.ok_or(EINVAL)?, member.size)?;
         writer.bytes(&ZERO[..padding(member.size)])?;
     }
     Ok(())
+}
+
+fn put_name(block: &mut [u8; BLOCK], name: &[u8]) -> Result<(), u32> {
+    if name.len() <= 100 {
+        return put(&mut block[..100], name);
+    }
+    let split = name
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, &byte)| {
+            (byte == b'/'
+                && index != 0
+                && index <= 155
+                && (1..=100).contains(&(name.len() - index - 1)))
+            .then_some(index)
+        })
+        .ok_or(EOVERFLOW)?;
+    put(&mut block[345..500], &name[..split])?;
+    put(&mut block[..100], &name[split + 1..])
+}
+
+fn seal(writer: &mut Writer, block: &mut [u8; BLOCK], kind: u8) -> Result<(), u32> {
+    block[156] = kind;
+    block[257..265].copy_from_slice(b"ustar\x0000");
+    let sum = checksum(block);
+    put_octal(&mut block[148..155], sum)?;
+    block[155] = b' ';
+    writer.bytes(block)
+}
+
+fn extended_number(
+    field: &mut [u8],
+    extended: &mut Vec<u8>,
+    key: &[u8],
+    number: u64,
+) -> Result<(), u32> {
+    if put_octal(field, number).is_err() {
+        record(extended, key, format!("{number}").as_bytes());
+        put_octal(field, 0)?;
+    }
+    Ok(())
+}
+
+fn record_time(extended: &mut Vec<u8>, key: &[u8], time: Timespec) {
+    // Normalize negative fractional instants from the POSIX timespec representation.
+    let sign = if time.tv_sec < 0 { "-" } else { "" };
+    let mut seconds = time.tv_sec.unsigned_abs();
+    let mut nanos = time.tv_nsec;
+    if time.tv_sec < 0 && nanos != 0 {
+        seconds -= 1;
+        nanos = 1_000_000_000 - nanos;
+    }
+    let value = format!("{sign}{seconds}.{nanos:09}");
+    record(extended, key, value.as_bytes());
+}
+
+fn record(output: &mut Vec<u8>, key: &[u8], value: &[u8]) {
+    let body = key.len() + value.len() + 3;
+    let mut length = body + 1;
+    while length != body + length.ilog10() as usize + 1 {
+        length = body + length.ilog10() as usize + 1;
+    }
+    output.extend_from_slice(format!("{length} ").as_bytes());
+    output.extend_from_slice(key);
+    output.push(b'=');
+    output.extend_from_slice(value);
+    output.push(b'\n');
 }
 
 fn padding(size: u64) -> usize {
