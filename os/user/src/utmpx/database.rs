@@ -2,7 +2,7 @@
 
 use super::{Utmpx, RECORD_BYTES};
 use crate::{
-    lock::{fcntl_lock, Flock, F_OFD_SETLKW, F_RDLCK, F_WRLCK},
+    lock::{fcntl_lock_request, Flock, F_OFD_SETLKW, F_RDLCK, F_WRLCK},
     stat::{S_IFDIR, S_IFMT, S_IFREG},
     EACCES, EEXIST, EFBIG, EILSEQ, EINTR, EIO, ENOENT, EPERM, O_CLOEXEC, O_CLOFORK, O_CREAT,
     O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, SEEK_SET,
@@ -64,7 +64,7 @@ impl Database {
         {
             return Err(EACCES);
         }
-        fcntl_lock(fd.0, F_OFD_SETLKW, &mut lock)?;
+        fcntl_lock_request(fd.0, F_OFD_SETLKW, &mut lock, 0)?;
         let length = crate::fstat(fd.0)?.st_size;
         if length < 0 {
             return Err(EILSEQ);

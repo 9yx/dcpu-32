@@ -89,7 +89,6 @@ struct ProcessFiles {
     credentials: Credentials,
     socket_wait: Option<SocketWait>,
     socket_deadline: Option<u64>,
-    lock_wait: Option<crate::record_locks::Record>,
 }
 
 impl ProcessFiles {
@@ -102,7 +101,6 @@ impl ProcessFiles {
             credentials: Credentials::BOOT,
             socket_wait: None,
             socket_deadline: None,
-            lock_wait: None,
         }
     }
 }
@@ -113,6 +111,7 @@ struct TaskTransfer {
     pathname: Pathname,
     exec: ExecTransfer,
     fifo_wait: Option<FifoOpenWait>,
+    lock_wait: Option<locks::LockWait>,
     pipe: PipeState,
     stream_deadline: Option<u64>,
 }
@@ -121,7 +120,7 @@ impl TaskTransfer {
     const fn new() -> Self {
         Self {
             endpoint: 0, process: 0, pathname: Pathname::new(), exec: ExecTransfer::new(),
-            fifo_wait: None, pipe: PipeState::new(), stream_deadline: None,
+            fifo_wait: None, lock_wait: None, pipe: PipeState::new(), stream_deadline: None,
         }
     }
 
@@ -135,6 +134,13 @@ impl TaskTransfer {
         if let Some(wait) = self.fifo_wait.take() {
             wait.cancel(files);
         }
+        self.clear_lock_wait(files);
+    }
+
+    fn clear_lock_wait(&mut self, files: &mut OpenFiles) -> bool {
+        let Some(wait) = self.lock_wait.take() else { return false };
+        files.release_io(wait.file);
+        true
     }
 }
 
@@ -510,7 +516,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | GETENTROPY_BUFFER | SYSLOG_WRITE | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKFIFOAT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
-            | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
+            | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
             | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP)
         {
@@ -621,9 +627,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
-        if request[0] == FILE_LOCK {
-            return self.begin_lock(slot, request[1] as usize, request[3] as usize);
-        }
         if operation == POLL {
             let select = request[0] & POLL_SELECT != 0;
             return self.begin_poll(endpoint_slot, slot, caller, request[1] as usize, select, put, || get(false));
@@ -679,6 +682,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             self.pending_io &= !(1 << endpoint_slot);
             transfer.endpoint = caller;
             transfer.process = process_id;
+        }
+        if request[0] == FILE_LOCK {
+            return self.begin_lock(slot, endpoint_slot, request[1] as usize, request[3] as usize);
         }
         let prepared = if operation == SOCKET_SENDTO {
             transfer.pipe.reset(&mut self.files);
@@ -925,7 +931,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 process.cwd = WorkingDirectory::ROOT;
                 process.socket_wait = None;
                 process.socket_deadline = None;
-                process.lock_wait = None;
                 if let Some(queues) = &mut self.message_queues {
                     queues.cancel(slot);
                 }
@@ -964,6 +969,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.finish_file_releases();
                 return true;
             }
+            if transfer.clear_lock_wait(&mut self.files) {
+                self.pending_io &= !(1 << slot);
+                self.finish_file_releases();
+                return true;
+            }
             if transfer.pipe.pending().is_some() {
                 self.pending_io &= !(1 << slot);
                 transfer.pipe.reset(&mut self.files);
@@ -987,7 +997,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             || terminal
             // POSIX connect keeps its attempt after the calling process receives EINTR.
             || self.processes[slot].socket_wait.take().is_some()
-            || self.processes[slot].lock_wait.take().is_some()
     }
 
     #[inline]
@@ -1130,6 +1139,17 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 continue;
             }
             let transfer = &mut self.transfers[slot];
+            if let Some(wait) = transfer.lock_wait {
+                let caller = transfer.endpoint;
+                if let Some(reply) = locks::resume(&mut self.files.locks, wait.request, || copy_output(caller, &[0])) {
+                    transfer.clear_lock_wait(&mut self.files);
+                    self.pending_io &= !(1 << slot);
+                    self.next_pending = (slot + 1) % MAX_TASKS;
+                    self.finish_file_releases();
+                    return Some((caller, reply));
+                }
+                continue;
+            }
             let pending_stream = transfer.pipe.pending();
             let process_slot = pending_stream.map_or(slot, |_| task_slot(transfer.process).unwrap());
             let process = &mut self.processes[process_slot];
@@ -1171,9 +1191,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     None if self.message_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) => {
                         self.message_queues.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
                     }
-                    None if process.lock_wait.is_some() => locks::resume(
-                        &mut self.files.locks, process.lock_wait.unwrap(), || copy_output(caller, &[0]),
-                    ),
                     None => None,
                 }
             };
@@ -1197,7 +1214,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 } else {
                     process.socket_wait = None;
                     process.socket_deadline = None;
-                    process.lock_wait = None;
                 }
                 self.pending_io &= !(1 << slot);
                 self.next_pending = (slot + 1) % MAX_TASKS;
@@ -1235,7 +1251,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.pending_fifo &= !(1 << slot);
         old.socket_wait = None;
         old.socket_deadline = None;
-        old.lock_wait = None;
         if let Some(queues) = &mut self.message_queues {
             queues.cancel(slot);
         }

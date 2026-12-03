@@ -14,9 +14,15 @@ use dcpu32_os_abi::task_slot;
 
 use super::Server;
 
+#[derive(Clone, Copy)]
+pub(super) struct LockWait {
+    pub file: OpenFile,
+    pub request: Record,
+}
+
 impl<D: BlockDevice> Server<'_, D> {
-    pub(super) fn begin_lock(&mut self, slot: usize, input: usize, output: usize) -> Option<Message> {
-        let caller = self.processes[slot].pid;
+    pub(super) fn begin_lock(&mut self, slot: usize, endpoint: usize, input: usize, output: usize) -> Option<Message> {
+        let caller = self.transfers[endpoint].endpoint;
         let mut frame = [0; LOCK_HEADER + FLOCK_BYTES];
         let result = (|| {
             if input != frame.len() || output != frame.len() {
@@ -57,7 +63,7 @@ impl<D: BlockDevice> Server<'_, D> {
                 _ => return Err(EINVAL),
             };
             let range = Range::normalize(base, args.l_start, args.l_len)?;
-            let owner = if ofd { Owner::Description(index) } else { Owner::Process(caller) };
+            let owner = if ofd { Owner::Description(index) } else { Owner::Process(self.processes[slot].pid) };
             let request = Record { file: key, owner, range, kind: args.l_type };
 
             if query {
@@ -72,8 +78,10 @@ impl<D: BlockDevice> Server<'_, D> {
                     if self.deadlocked(slot, request) {
                         return Err(EDEADLK);
                     }
-                    self.processes[slot].lock_wait = Some(request);
-                    self.pending_io |= 1 << slot;
+                    let file = OpenFile::Filesystem(index);
+                    self.files.retain(file);
+                    self.transfers[endpoint].lock_wait = Some(LockWait { file, request });
+                    self.pending_io |= 1 << endpoint;
                     Ok(None)
                 }
                 result => result.map(|()| Some(0)),
@@ -88,10 +96,10 @@ impl<D: BlockDevice> Server<'_, D> {
 
     pub fn has_interruptible_wait(&self, caller: u32) -> bool {
         self.has_pending_poll(caller) || task_slot(caller).is_some_and(|slot| {
-            (self.transfers[slot].endpoint == caller && self.transfers[slot].stream_deadline.is_some())
+            let transfer = &self.transfers[slot];
+            (transfer.endpoint == caller && (transfer.stream_deadline.is_some() || transfer.lock_wait.is_some()))
                 || self.processes[slot].pid == caller
                 && (self.message_queues.as_ref().is_some_and(|queues| queues.has_wait(slot))
-                    || self.processes[slot].lock_wait.is_some()
                     || self.terminal_drainers & (1 << slot) != 0
                     || self.processes[slot].socket_deadline.is_some()
                     || matches!(self.processes[slot].socket_wait,
@@ -110,8 +118,11 @@ impl<D: BlockDevice> Server<'_, D> {
             }
             pending &= !bit;
             visited |= bit;
-            if let Some(wait) = self.processes[blocked_by].lock_wait {
-                pending |= self.process_blockers(wait) & !visited;
+            let process = self.processes[blocked_by].pid;
+            for transfer in self.transfers.iter().filter(|transfer| transfer.process == process) {
+                if let Some(wait) = transfer.lock_wait {
+                    pending |= self.process_blockers(wait.request) & !visited;
+                }
             }
         }
         false

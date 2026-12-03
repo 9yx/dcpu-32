@@ -2,7 +2,7 @@
 
 #[cfg(target_arch = "dcpu32")]
 use crate::{
-    client::restart_deferred, protocol::FILE_LOCK, transport::call_exchange_buffer, EINVAL, EIO,
+    client::restart_deferred, protocol::{CANCELLABLE_IO, FILE_LOCK}, transport::call_exchange_buffer, EINVAL, EIO,
 };
 
 pub const F_RDLCK: i16 = 0;
@@ -60,6 +60,17 @@ impl Flock {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn fcntl_lock(fd: i32, command: u32, lock: &mut Flock) -> Result<(), u32> {
+    let flag = if matches!(command, F_SETLKW | F_OFD_SETLKW) {
+        crate::pthread::cancellation::pthread_testcancel();
+        CANCELLABLE_IO
+    } else {
+        0
+    };
+    fcntl_lock_request(fd, command, lock, flag)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn fcntl_lock_request(fd: i32, command: u32, lock: &mut Flock, flag: u32) -> Result<(), u32> {
     if !matches!(command, F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) {
         return Err(EINVAL);
     }
@@ -71,7 +82,7 @@ pub fn fcntl_lock(fd: i32, command: u32, lock: &mut Flock) -> Result<(), u32> {
         frame[4..LOCK_HEADER].copy_from_slice(&command.to_le_bytes());
         frame[LOCK_HEADER..].copy_from_slice(&request);
         let size = frame.len();
-        call_exchange_buffer(FILE_LOCK, &mut frame, size)
+        call_exchange_buffer(FILE_LOCK | flag, &mut frame, size)
     })?;
     if transferred != if query { FLOCK_BYTES } else { 0 } {
         return Err(EIO);
