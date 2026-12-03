@@ -38,6 +38,16 @@ pub unsafe extern "C" fn pthread_mutexattr_setpshared(attr: *mut MutexAttr, shar
     status(unsafe { attr.as_mut() }.ok_or(EINVAL).and_then(|attr| attr.set_process_shared(shared as u32)))
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_getprotocol(attr: *const MutexAttr, protocol: *mut c_int) -> c_int {
+    status(unsafe { get_attr(attr, protocol, MutexAttr::protocol) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_setprotocol(attr: *mut MutexAttr, protocol: c_int) -> c_int {
+    status(unsafe { attr.as_mut() }.ok_or(EINVAL).and_then(|attr| attr.set_protocol(protocol as u32)))
+}
+
 unsafe fn get_attr(
     attr: *const MutexAttr, output: *mut c_int, get: impl FnOnce(&MutexAttr) -> Result<u32, u32>,
 ) -> Result<(), u32> {

@@ -5,7 +5,7 @@ use dcpu32_os_abi::sync::{CURRENT_TASK_ID, MONOTONIC, NO_DEADLINE, REALTIME, REL
 use crate::{
     time::{self, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME},
     transport::{invoke, word_call},
-    EAGAIN, EBUSY, EDEADLK, EINTR, EINVAL, EIO, EOVERFLOW, EPERM,
+    EAGAIN, EBUSY, EDEADLK, EINTR, EINVAL, EIO, ENOTSUP, EOVERFLOW, EPERM,
 };
 
 pub const MUTEX_NORMAL: u32 = 0;
@@ -13,6 +13,9 @@ pub const MUTEX_ERRORCHECK: u32 = 1;
 pub const MUTEX_RECURSIVE: u32 = 2;
 pub const PROCESS_PRIVATE: u32 = 0;
 pub const PROCESS_SHARED: u32 = 1;
+pub const PRIO_NONE: u32 = 0;
+pub const PRIO_INHERIT: u32 = 1;
+pub const PRIO_PROTECT: u32 = 2;
 
 const WAITERS: u32 = 1 << 31;
 // WAITERS without a live owner cannot occur on an initialized mutex.
@@ -275,6 +278,19 @@ impl MutexAttr {
         if shared > PROCESS_SHARED { return Err(EINVAL); }
         self.shared = shared;
         Ok(())
+    }
+
+    pub fn protocol(&self) -> Result<u32, u32> {
+        self.validate().map(|()| PRIO_NONE)
+    }
+
+    pub fn set_protocol(&mut self, protocol: u32) -> Result<(), u32> {
+        self.validate()?;
+        match protocol {
+            PRIO_NONE => Ok(()),
+            PRIO_INHERIT | PRIO_PROTECT => Err(ENOTSUP),
+            _ => Err(EINVAL),
+        }
     }
 
     pub fn destroy(&mut self) -> Result<(), u32> {

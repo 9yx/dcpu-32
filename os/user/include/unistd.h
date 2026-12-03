@@ -37,6 +37,9 @@ extern "C" {
 #define _POSIX_MONOTONIC_CLOCK 202405L
 #define _POSIX_SAVED_IDS 1
 #define _POSIX_SHARED_MEMORY_OBJECTS 202405L
+/* Optional mutex priority protocols are unavailable. */
+#define _POSIX_THREAD_PRIO_INHERIT (-1)
+#define _POSIX_THREAD_PRIO_PROTECT (-1)
 /* Guest selector values for sysconf. */
 #define _SC_2_C_BIND 1
 #define _SC_2_C_DEV 2
