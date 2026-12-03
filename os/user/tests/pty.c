@@ -217,14 +217,29 @@ void _start(void) {
     char stop = cooked.c_cc[VSTOP], start = cooked.c_cc[VSTART];
     CHECK(write(duplicate, &stop, 1) == 1);
     CHECK(write(slave, "x", 1) == -1 && errno == EAGAIN);
-    CHECK(write(duplicate, "q", 1) == 1);
+    CHECK(write(duplicate, "q\r", 2) == 2);
     struct pollfd echo = {duplicate, POLLIN, 0};
     CHECK(poll(&echo, 1, 0) == 0);
     CHECK(write(duplicate, &start, 1) == 1);
     CHECK(poll(&echo, 1, 0) == 1 && echo.revents == POLLIN);
-    CHECK(read(duplicate, bytes, sizeof bytes) == 1 && bytes[0] == 'q');
+    CHECK(read(duplicate, bytes, sizeof bytes) == 3 && memcmp(bytes, "q\r\n", 3) == 0);
+    // The writer resumes before either completed line has been read.
     CHECK(write(slave, "x\n", 2) == 2);
     CHECK(read(duplicate, bytes, sizeof bytes) == 3 && memcmp(bytes, "x\r\n", 3) == 0);
+    CHECK(write(duplicate, "second\r", 7) == 7);
+    CHECK(read(slave, bytes, sizeof bytes) == 2 && memcmp(bytes, "q\n", 2) == 0);
+    CHECK(read(slave, bytes, sizeof bytes) == 7 && memcmp(bytes, "second\n", 7) == 0);
+    CHECK(read(duplicate, bytes, sizeof bytes) == 8 && memcmp(bytes, "second\r\n", 8) == 0);
+
+    struct termios no_echo = cooked;
+    no_echo.c_lflag &= ~ECHO;
+    CHECK(tcsetattr(slave, TCSANOW, &no_echo) == 0);
+    CHECK(write(duplicate, "one\rnext", 8) == 8);
+    CHECK(tcsetattr(slave, TCSANOW, &raw) == 0);
+    CHECK(read(slave, cooked_data, sizeof cooked_data) == 8 && memcmp(cooked_data, "one\nnext", 8) == 0);
+    CHECK(read(slave, cooked_data, sizeof cooked_data) == -1 && errno == EAGAIN);
+
+    CHECK(tcsetattr(slave, TCSANOW, &cooked) == 0);
     CHECK(write(duplicate, "lost\n", 5) == 5);
     CHECK(tcsetattr(slave, TCSAFLUSH, &raw) == 0);
     CHECK(read(slave, bytes, sizeof bytes) == -1 && errno == EAGAIN);

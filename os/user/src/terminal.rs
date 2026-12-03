@@ -314,20 +314,43 @@ impl Terminal {
         self.ready.then(|| &self.line[self.consumed..self.length])
     }
 
-    /// Maximum output from the next input byte, including any resumed echo.
+    fn is_pty_flow_byte(&self, byte: u8) -> bool {
+        !self.literal_next && self.attrs.c_iflag & IXON != 0
+            && byte != 0 && (byte == self.attrs.c_cc[VSTART] || byte == self.attrs.c_cc[VSTOP])
+    }
+
+    pub(crate) fn pty_input_room(&self) -> bool {
+        self.count < INPUT_BYTES
+    }
+
+    /// Accept flow control even if the input queue cannot hold another byte.
+    pub(crate) fn pty_receive(&mut self, byte: u8) -> bool {
+        if !self.pty_input_room() {
+            let byte = self.strip_input(byte);
+            return self.is_pty_flow_byte(byte) && self.process_flow(byte);
+        }
+        let mut input = Some(byte);
+        self.poll_input(|| Ok(input.take())).expect("in-memory PTY input");
+        true
+    }
+
+    /// Raw input is echoed as it arrives, with room reserved for its expansion.
     pub(crate) fn pty_echo_space(&self, byte: u8) -> usize {
         let byte = self.strip_input(byte);
-        if !self.literal_next && self.attrs.c_iflag & IXON != 0
-            && byte != 0 && (byte == self.attrs.c_cc[VSTART] || byte == self.attrs.c_cc[VSTOP])
-        {
+        if self.is_pty_flow_byte(byte) {
             return 0;
         }
+        let byte = self.map_input(byte).unwrap_or(0);
+        self.pty_cooked_echo_space(InputByte { byte, literal: self.literal_next })
+    }
+
+    fn pty_cooked_echo_space(&self, input: InputByte) -> usize {
+        let InputByte { byte, literal } = input;
         let queued = 2 * self.echo_len;
         if self.attrs.c_lflag & ECHO == 0 {
             return queued + usize::from(self.attrs.c_lflag & ECHONL != 0) * 2;
         }
-        let byte = self.map_input(byte).unwrap_or(0);
-        if self.attrs.c_lflag & (ICANON | ECHOE) == ICANON | ECHOE
+        if !literal && self.attrs.c_lflag & (ICANON | ECHOE) == ICANON | ECHOE
             && byte != 0 && (byte == self.attrs.c_cc[VWERASE] || byte == self.attrs.c_cc[VERASE])
         {
             let erase = 3 * self.echo_widths[..self.length].iter().map(|&n| usize::from(n)).sum::<usize>();
@@ -335,6 +358,34 @@ impl Terminal {
         } else {
             queued + 4
         }
+    }
+
+    pub(crate) fn pty_cook(&mut self, space: usize, mut put: impl FnMut(u8)) -> bool {
+        if self.ready || self.count == 0 {
+            return false;
+        }
+        let input = self.queued[self.first];
+        let queued_echo = 2 * self.echo_len;
+        let space = if self.output_stopped() {
+            INPUT_BYTES - self.echo_len
+        } else {
+            space.saturating_sub(queued_echo)
+        };
+        if space < self.pty_cooked_echo_space(input) - queued_echo {
+            return false;
+        }
+        self.first = (self.first + 1) % INPUT_BYTES;
+        self.count -= 1;
+        self.cook_byte(input, &mut put);
+        true
+    }
+
+    /// Retire the bytes exposed by raw_prefix after switching out of canonical mode.
+    pub(crate) fn pty_consume_raw(&mut self, count: usize) {
+        let line = count.min(self.length - self.consumed);
+        self.consume_line(line);
+        self.first = (self.first + count - line) % INPUT_BYTES;
+        self.count -= count - line;
     }
 
     pub(crate) fn pty_raw_input(&mut self, byte: u8, put: &mut impl FnMut(u8)) -> Option<u8> {
@@ -413,13 +464,17 @@ impl Terminal {
     ) -> Result<(), u32> {
         while !self.ready {
             let Some(byte) = self.read_byte(get)? else { break; };
-            if byte.literal {
-                self.append_line(byte.byte, true, put);
-            } else {
-                self.canonical_byte(byte.byte, put);
-            }
+            self.cook_byte(byte, put);
         }
         Ok(())
+    }
+
+    fn cook_byte(&mut self, input: InputByte, put: &mut impl FnMut(u8)) {
+        if input.literal {
+            self.append_line(input.byte, true, put);
+        } else {
+            self.canonical_byte(input.byte, put);
+        }
     }
 
     pub(crate) fn canonical_line(
@@ -645,6 +700,33 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn pty_flow_can_resume_with_full_input_and_respects_literal_next() {
+        let mut tty = Terminal::new();
+        tty.attrs.c_iflag |= IXON;
+        let [start, stop, literal_next] = [tty.attrs.c_cc[VSTART], tty.attrs.c_cc[VSTOP], tty.attrs.c_cc[VLNEXT]];
+        assert!(tty.pty_receive(stop));
+        assert!(tty.output_stopped());
+        for _ in 0..INPUT_BYTES {
+            assert!(tty.pty_receive(b'a'));
+        }
+        assert!(!tty.pty_receive(b'b'));
+        assert!(tty.pty_receive(start));
+        assert!(!tty.output_stopped());
+        assert_eq!(tty.raw_available(), INPUT_BYTES);
+
+        tty.flush_input();
+        assert!(tty.pty_receive(stop));
+        assert!(tty.pty_receive(literal_next));
+        assert!(tty.pty_receive(start));
+        assert!(tty.output_stopped());
+        let mut quoted = [0];
+        assert_eq!(tty.raw_prefix(&mut quoted), 1);
+        assert_eq!(quoted, [start]);
+        assert!(tty.pty_receive(start));
+        assert!(!tty.output_stopped());
+    }
 
     #[test]
     fn control_echo_stays_visible_and_erases_both_columns_after_resume() {

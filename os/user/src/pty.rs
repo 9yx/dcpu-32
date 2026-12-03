@@ -142,32 +142,60 @@ impl Pair {
         self.terminal.pty_resume_echo(CAPACITY - output.queued_bytes(), &mut |byte| Self::echo_to(output, byte));
     }
 
+    fn receive_canonical(&mut self, byte: u8) -> bool {
+        if !self.terminal.pty_receive(byte) {
+            return false;
+        }
+        if self.terminal.take_signal().is_some() && self.terminal.attrs.c_lflag & NOFLSH == 0 {
+            self.to_master.consume(self.to_master.queued_bytes());
+        }
+        true
+    }
+
     fn service_input(&mut self) {
         if !self.canonical() {
             return;
         }
-        while self.terminal.ready_line().is_none() {
+        self.resume_echo();
+        loop {
+            let live = self.master;
+            let output = &mut self.to_master;
+            let space = if live { CAPACITY - output.queued_bytes() } else { usize::MAX };
+            if self.terminal.pty_cook(space, |byte| {
+                if live { Self::echo_to(output, byte); }
+            }) {
+                continue;
+            }
+
+            // Only a switch from raw mode can leave bytes in this queue.
+            // Admit them before accepting any new bytes from the master.
             let mut input = [0];
             if self.to_slave.queued_bytes() == 0 {
                 break;
             }
             self.to_slave.peek(&mut input, false, true).expect("PTY input queue").expect("queued byte");
-            let credit = self.terminal.pty_echo_space(input[0]);
-            if self.master && CAPACITY - self.to_master.queued_bytes() < credit {
+            if !self.receive_canonical(input[0]) {
                 break;
             }
             self.to_slave.consume(1);
-            let mut byte = Some(input[0]);
-            let output = &mut self.to_master;
-            let live = self.master;
-            self.terminal.canonical_line(0, |byte| {
-                if live { Self::echo_to(output, byte); }
-            }, || Ok(byte.take())).expect("in-memory PTY input");
-            if self.terminal.take_signal().is_some() && self.terminal.attrs.c_lflag & NOFLSH == 0 {
-                output.consume(output.queued_bytes());
-            }
+            self.resume_echo();
         }
-        self.resume_echo();
+    }
+
+    fn write_canonical(&mut self, input: &[u8]) -> Result<usize, u32> {
+        self.service_input();
+        if self.to_slave.queued_bytes() != 0 {
+            return Err(EAGAIN);
+        }
+        let mut count = 0;
+        for &byte in input {
+            if !self.receive_canonical(byte) {
+                break;
+            }
+            self.service_input();
+            count += 1;
+        }
+        if count == 0 { Err(EAGAIN) } else { Ok(count) }
     }
 
     fn peer_hung_up(&self, end: End) -> bool {
@@ -186,7 +214,13 @@ impl Pair {
         match end {
             End::Master => {
                 let room = CAPACITY - self.to_master.queued_bytes();
-                let write = if self.canonical() || room >= self.terminal.pty_echo_space(0) {
+                let write = if self.canonical() {
+                    if self.to_slave.queued_bytes() == 0 && self.terminal.pty_input_room() {
+                        crate::poll::POLLOUT
+                    } else {
+                        0
+                    }
+                } else if room >= self.terminal.pty_echo_space(0) {
                     self.to_slave.poll_events(PipeEnd::Write)
                 } else {
                     0
@@ -258,16 +292,20 @@ impl Pair {
     pub(crate) fn consume(&mut self, end: End, count: usize) -> Result<(), u32> {
         if let End::Slave = end {
             if self.canonical() || self.terminal.raw_available() != 0 {
-                let available = if self.canonical() && self.master {
-                    self.terminal.ready_line().map_or(0, <[u8]>::len)
-                } else {
-                    self.terminal.raw_available()
+                let available = match (self.canonical(), self.terminal.ready_line()) {
+                    (true, Some(line)) => line.len(),
+                    (true, None) if self.master => 0,
+                    _ => self.terminal.raw_available(),
                 };
                 if count > available {
                     return Err(EINVAL);
                 }
                 if available != 0 || self.terminal.ready_line().is_some() {
-                    self.terminal.consume_line(count);
+                    if self.canonical() && self.terminal.ready_line().is_some() {
+                        self.terminal.consume_line(count);
+                    } else {
+                        self.terminal.pty_consume_raw(count);
+                    }
                     self.service_input();
                 }
                 return Ok(());
@@ -298,13 +336,11 @@ impl Pair {
         let written = match end {
             End::Master => {
                 if self.canonical() {
-                    self.service_input();
+                    return self.write_canonical(input);
                 }
                 let attrs = self.terminal.attrs;
-                if self.canonical() || (attrs.c_iflag == 0 && attrs.c_lflag & (ECHO | ISIG) == 0) {
-                    let count = self.to_slave.write(input, false, true, true).expect("nonblocking PTY queue")?;
-                    self.service_input();
-                    return Ok(count);
+                if attrs.c_iflag == 0 && attrs.c_lflag & (ECHO | ISIG) == 0 {
+                    return self.to_slave.write(input, false, true, true).expect("nonblocking PTY queue");
                 }
                 let mut count = 0;
                 for &byte in input {
@@ -384,6 +420,8 @@ impl Ptys {
         match end {
             End::Master => {
                 pair.master = false;
+                pair.terminal.discard_output();
+                pair.terminal.flow(crate::termios::TCOON, |_| {});
                 pair.service_input();
             }
             End::Slave => pair.slaves = pair.slaves.saturating_sub(1),
