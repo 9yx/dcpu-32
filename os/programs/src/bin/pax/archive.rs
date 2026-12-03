@@ -71,6 +71,21 @@ impl Reader {
         }
     }
 
+    pub fn keyword<'a>(&'a self, member: &'a Member, key: &[u8]) -> Option<&'a [u8]> {
+        match self {
+            Self::Tar(reader) => reader.keyword(key),
+            Self::Cpio(_) if key == b"c_name" => Some(&member.name),
+            Self::Cpio(reader) => reader.keyword(key),
+        }
+    }
+
+    pub fn extended(&self, key: &[u8]) -> Option<&[u8]> {
+        match self {
+            Self::Tar(reader) => reader.value(key),
+            Self::Cpio(_) => None,
+        }
+    }
+
     pub fn group(&self) -> Option<u64> {
         match self {
             Self::Cpio(reader) => reader.group,

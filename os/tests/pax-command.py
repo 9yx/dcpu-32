@@ -81,6 +81,26 @@ printf 'extended pax passed\n'
 """
 
 
+listopt_script = rb"""set -e
+cd /tmp
+cat /input.tar | pax -o 'listopt=%(size)0' -o 'listopt=5d\t%.1M\t%(mtime=%Y-%m-%d)T\t%F' tree/sub/file >fields
+cmp fields /list-fields
+pax -v -f /input.tar -o 'listopt=%(prefix,name)F' 'tree/*/*' >paths
+cmp paths /list-paths
+pax -f /input.tar -o 'listopt=%L|%D|%(uid)D|%%' tree/link >links
+cmp links /list-links
+pax -f /global.tar -o 'listopt=%F:%(name)s:%(comment)s:%(uid)u:%(mtime)s' old/c >global
+cmp global /list-global
+pax -f /input.cpio -o 'listopt=%(c_magic)s %(c_ino)x %(c_nlink)u %(c_filesize)u %(c_name)s' package/alias >cpio-fields
+cmp cpio-fields /list-cpio
+pax -f /devices.tar -o 'listopt=%.1M %D %F' >devices
+cmp devices /list-devices
+if pax -o 'listopt=%(name' -f /input.tar; then exit 112; fi
+printf 'listopt passed
+'
+"""
+
+
 interactive_script = b"""set -e
 cd /tmp
 if pax -i -f /input.tar; then exit 109; fi
@@ -256,6 +276,16 @@ def pax_paths(archive):
 
 
 
+def devices(archive):
+    for name, kind, major, minor in (
+        ("character", tarfile.CHRTYPE, 12, 34),
+        ("block", tarfile.BLKTYPE, 7, 1),
+    ):
+        entry = tarfile.TarInfo(name)
+        entry.type, entry.devmajor, entry.devminor = kind, major, minor
+        archive.addfile(entry)
+
+
 def updates(archive):
     add(archive, "pick", b"local\n")
     add(archive, "pick", payload, headers={"mtime": "123"})
@@ -350,6 +380,8 @@ with TemporaryDirectory() as directory:
     volume = work / "fixtures.ustar"
     events = work / "uart.events"
     cpio = which("cpio")
+    cpio_data = input_cpio(work, cpio)
+    cpio_inode = odc_members(cpio_data)[b"package/alias"][0][1]
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin", mode=0o755, kind=tarfile.DIRTYPE)
         for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf", "rm", "ln"):
@@ -361,6 +393,14 @@ with TemporaryDirectory() as directory:
             "rename-checks": rename_script,
             "link-checks": link_script,
             "interactive-checks": interactive_script,
+            "listopt-checks": listopt_script,
+            "list-fields": f"{len(payload):05d}\t-\t1970-01-01\ttree/sub/file\n".encode(),
+            "list-paths": f"tree/sub/file\ntree/{component}\n".encode(),
+            "list-links": b"tree/link -> sub/file| |0|%\n",
+            "devices.tar": fixture(tarfile.USTAR_FORMAT, devices),
+            "list-devices": b"c 12,34 character\nb 7,1 block\n",
+            "list-global": b"old/c:placeholder:second:12:40.5\n",
+            "list-cpio": f"070707 {cpio_inode:x} 2 {len(payload)} package/alias\n".encode(),
             "tty-control.tar": fixture(tarfile.USTAR_FORMAT, lambda tar: add(tar, "embed\x1btest", b"x")),
             "expected-substitution": b"stage/tree/sub/file\n",
             "expected-global-substitution": b"tre_e_/sub/file_\n",
@@ -368,7 +408,7 @@ with TemporaryDirectory() as directory:
             "updates.tar": fixture(tarfile.PAX_FORMAT, updates),
             "global-checks": global_script,
             "global.tar": global_pax(),
-            "input.cpio": input_cpio(work, cpio),
+            "input.cpio": cpio_data,
             "expected-cpio-list": b"package\npackage/sub\npackage/sub/file\npackage/link\npackage/alias\n",
             "input.tar": fixture(tarfile.USTAR_FORMAT, regular),
             "hostile.tar": fixture(tarfile.USTAR_FORMAT, hostile),
@@ -425,6 +465,10 @@ with TemporaryDirectory() as directory:
             binary = tar.getmember(f"metadata/{binary_name}")
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
+
+        listing = run(image, "listopt-checks")
+        assert b"invalid listopt format" in listing, (image, listing[:2000])
+        assert listing.endswith(b"listopt passed\n$ exit\nconsole: stopped\n"), (image, listing[:2000])
 
         responses = b"renamed\n\n\n.\nlinked-file\n.\n copy name\n\x04"
         before, separator, data = run(image, "interactive-checks", responses).partition(b"INTERACTIVE_START\n")

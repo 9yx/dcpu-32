@@ -140,7 +140,37 @@ impl Reader {
         }
     }
 
-    fn value(&self, key: &[u8]) -> Option<&[u8]> {
+    pub fn keyword(&self, key: &[u8]) -> Option<&[u8]> {
+        self.value(key).or_else(|| {
+            let range = match key {
+                b"name" => 0..100,
+                b"mode" => 100..108,
+                b"uid" => 108..116,
+                b"gid" => 116..124,
+                b"size" => 124..136,
+                b"mtime" => 136..148,
+                b"chksum" => 148..156,
+                b"typeflag" => 156..157,
+                b"linkname" => 157..257,
+                b"magic" => 257..263,
+                b"version" => 263..265,
+                b"uname" => 265..297,
+                b"gname" => 297..329,
+                b"devmajor" => 329..337,
+                b"devminor" => 337..345,
+                b"prefix" => 345..500,
+                _ => return None,
+            };
+            let value = field(&self.last_header[range]);
+            Some(if key == b"chksum" {
+                value.trim_ascii_end()
+            } else {
+                value
+            })
+        })
+    }
+
+    pub fn value(&self, key: &[u8]) -> Option<&[u8]> {
         self.local
             .iter()
             .rev()
@@ -478,7 +508,7 @@ fn decimal<T: core::str::FromStr>(input: &[u8]) -> Result<T, u32> {
         .map_err(|_| EINVAL)
 }
 
-fn time(input: &[u8]) -> Result<Timespec, u32> {
+pub(super) fn time(input: &[u8]) -> Result<Timespec, u32> {
     let mut fractions = input.splitn(2, |&byte| byte == b'.');
     let mut seconds = decimal::<i64>(fractions.next().unwrap())?;
     let mut nanos = 0;

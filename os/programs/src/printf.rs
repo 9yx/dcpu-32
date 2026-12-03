@@ -23,7 +23,7 @@ pub fn format(
         let mut numbered = None;
         while !rest.is_empty() {
             match rest[0] {
-                b'\\' => output(&[escape(&mut rest, false).unwrap()])?,
+                b'\\' => output(&[next_format_byte(&mut rest).unwrap()])?,
                 b'%' if rest.starts_with(b"%%") => {
                     output(b"%")?;
                     rest = &rest[2..];
@@ -39,27 +39,14 @@ pub fn format(
                     let index = spec.position.map_or(consumed, |position| position - 1);
                     consumed = consumed.max(index + 1);
                     let arg = arguments.get(base + index).copied().unwrap_or_default();
-                    match spec.kind {
-                        b'b' => {
-                            if escaped_field(spec, arg, output)? {
-                                return Ok(valid);
-                            }
-                        }
-                        b'c' => text_field(spec, &arg[..arg.len().min(1)], output)?,
-                        b's' => {
-                            let count = arg.len().min(spec.field.precision.unwrap_or(arg.len()));
-                            text_field(spec, &arg[..count], output)?;
-                        }
-                        _ => {
-                            let number = Integer::parse(arg, matches!(spec.kind, b'd' | b'i'));
-                            if !number.valid {
-                                invalid(arg);
-                                valid = false;
-                            }
-                            number_field(spec, number, output)?;
-                        }
+                    if spec.write(arg, output, &mut |arg| {
+                        invalid(arg);
+                        valid = false;
+                    })? {
+                        return Ok(valid);
                     }
                 }
+
                 _ => {
                     let end = rest.iter().position(|&byte| matches!(byte, b'%' | b'\\'))
                         .unwrap_or(rest.len());
@@ -76,7 +63,7 @@ pub fn format(
 }
 
 #[derive(Clone, Copy, Default)]
-struct Spec {
+pub struct Spec {
     kind: u8,
     position: Option<usize>,
     field: Field,
@@ -84,6 +71,13 @@ struct Spec {
 
 impl Spec {
     fn parse(input: &mut &[u8]) -> Result<Self, Error> {
+        let spec = Self::modifiers(input)?;
+        let Some((&kind, rest)) = input.split_first() else { return Err(Error::Format) };
+        *input = rest;
+        spec.conversion(kind)
+    }
+
+    pub fn modifiers(input: &mut &[u8]) -> Result<Self, Error> {
         let mut spec = Self::default();
         let digits = input.iter().take_while(|byte| byte.is_ascii_digit()).count();
         if digits != 0 && input.get(digits) == Some(&b'$') {
@@ -110,13 +104,35 @@ impl Spec {
             *input = rest;
             spec.field.precision = Some(take_decimal(input)?);
         }
-        let Some((&kind, rest)) = input.split_first() else { return Err(Error::Format) };
+        Ok(spec)
+    }
+
+    pub fn conversion(mut self, kind: u8) -> Result<Self, Error> {
         if !matches!(kind, b'b' | b'c' | b's' | b'd' | b'i' | b'o' | b'u' | b'x' | b'X') {
             return Err(Error::Format);
         }
-        *input = rest;
-        spec.kind = kind;
-        Ok(spec)
+        self.kind = kind;
+        Ok(self)
+    }
+
+    /// Format a single argument. A true result denotes the %b stop escape.
+    pub fn write(
+        self, arg: &[u8], output: &mut Output<'_>, invalid: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, Error> {
+        match self.kind {
+            b'b' => return escaped_field(self, arg, output),
+            b'c' => text_field(self, &arg[..arg.len().min(1)], output)?,
+            b's' => {
+                let count = arg.len().min(self.field.precision.unwrap_or(arg.len()));
+                text_field(self, &arg[..count], output)?;
+            }
+            _ => {
+                let number = Integer::parse(arg, matches!(self.kind, b'd' | b'i'));
+                if !number.valid { invalid(arg); }
+                number_field(self, number, output)?;
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -237,6 +253,11 @@ fn escaped_field(spec: Spec, text: &[u8], output: &mut Output<'_>) -> Result<boo
 /// End of input and the cancellation escape both yield None.
 pub fn next_operand_byte(input: &mut &[u8]) -> Option<u8> {
     if input.is_empty() { None } else { escape(input, true) }
+}
+
+/// Consume a literal byte or a backslash escape from a printf format.
+pub fn next_format_byte(input: &mut &[u8]) -> Option<u8> {
+    if input.is_empty() { None } else { escape(input, false) }
 }
 
 /// Returns one decoded byte, or None at the %b cancellation escape.

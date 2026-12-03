@@ -22,6 +22,7 @@ pub(super) struct Reader {
     pub offset: u64,
     pub group: Option<u64>,
     pub max_id: u64,
+    last_header: [u8; HEADER_SIZE],
 }
 
 impl Reader {
@@ -32,6 +33,7 @@ impl Reader {
             offset: 0,
             group: None,
             max_id: 0,
+            last_header: [0; HEADER_SIZE],
         }
     }
 
@@ -95,7 +97,26 @@ impl Reader {
         } else if matches!(kind, Kind::Directory | Kind::Fifo) && size != 0 {
             return Err(EINVAL);
         }
+        self.last_header = header;
         Ok(Some(member))
+    }
+
+    pub fn keyword(&self, key: &[u8]) -> Option<&[u8]> {
+        let range = match key {
+            b"c_magic" => 0..6,
+            b"c_dev" => 6..12,
+            b"c_ino" => 12..18,
+            b"c_mode" => 18..24,
+            b"c_uid" => 24..30,
+            b"c_gid" => 30..36,
+            b"c_nlink" => 36..42,
+            b"c_rdev" => 42..48,
+            b"c_mtime" => 48..59,
+            b"c_namesize" => 59..65,
+            b"c_filesize" => 65..76,
+            _ => return None,
+        };
+        Some(&self.last_header[range])
     }
 
     pub fn payload(&mut self, size: u64, output: Option<i32>) -> Result<(), u32> {

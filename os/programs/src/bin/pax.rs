@@ -14,6 +14,8 @@ mod extract;
 #[path = "common/lines.rs"]
 #[allow(dead_code)]
 mod lines;
+#[path = "pax/listopt.rs"]
+mod listopt;
 #[path = "pax/rename.rs"]
 mod rename;
 #[path = "pax/stream.rs"]
@@ -52,6 +54,7 @@ struct Options {
     invert: bool,
     first: bool,
     verbose: bool,
+    list_format: Option<listopt::ListFormat>,
     follow_operand: bool,
     follow_all: bool,
     one_device: bool,
@@ -79,6 +82,7 @@ impl Options {
             ..Self::default()
         };
         let mut operands = Vec::new();
+        let mut list_source = None::<Vec<u8>>;
         while let Some(arg) = args.next() {
             if arg == b"--" {
                 operands.extend(args);
@@ -108,7 +112,7 @@ impl Options {
                     }
                     b'L' => options.follow_all = true,
                     b'X' => options.one_device = true,
-                    b'f' | b'b' | b'x' | b'p' | b's' => {
+                    b'f' | b'b' | b'x' | b'p' | b's' | b'o' => {
                         let rest = &arg[index + 2..];
                         let value = if rest.is_empty() {
                             args.next().ok_or(b"missing option argument".as_slice())?
@@ -117,6 +121,15 @@ impl Options {
                         };
                         match flag {
                             b'f' => options.archive = Some(value.to_vec()),
+                            b'o' => {
+                                let format = value
+                                    .trim_ascii_start()
+                                    .strip_prefix(b"listopt=")
+                                    .ok_or(b"unsupported -o keyword".as_slice())?;
+                                list_source
+                                    .get_or_insert_with(Vec::new)
+                                    .extend_from_slice(format);
+                            }
                             b's' => {
                                 let rule = rename::Rule::parse(value, options.substitutions.last())
                                     .map_err(|()| b"invalid pathname substitution".as_slice())?;
@@ -156,6 +169,15 @@ impl Options {
                     _ => return Err(b"unsupported option"),
                 }
             }
+        }
+        if let Some(format) = list_source {
+            if options.read || options.write {
+                return Err(b"listopt requires list mode");
+            }
+            options.list_format = Some(
+                listopt::ListFormat::parse(&format)
+                    .map_err(|()| b"invalid listopt format".as_slice())?,
+            );
         }
         if options.interactive && !(options.read || options.write) {
             return Err(b"-i requires read, write or copy mode");
@@ -205,13 +227,17 @@ fn run(start: &Startup<'_>) -> i32 {
     } else {
         None
     };
+    let timezone = start
+        .environment()
+        .find_map(|entry| entry.strip_prefix(b"TZ="))
+        .unwrap_or(b"UTC0");
     let result = Naming::new(&options.substitutions, options.interactive).and_then(|mut naming| {
         if let Some(destination) = destination {
             copy_tree(&options, &operands, destination, &mut naming)
         } else if options.write {
             write_archive(&options, &operands, &mut naming)
         } else {
-            read_archive(&options, &operands, &mut naming)
+            read_archive(&options, &operands, &mut naming, timezone)
         }
     });
     match result {
@@ -265,7 +291,12 @@ fn list(member: &Member, verbose: bool) -> Result<(), u32> {
     print_name(1, &member.name)
 }
 
-fn read_archive(options: &Options, patterns: &[&[u8]], naming: &mut Naming<'_>) -> Result<(), u32> {
+fn read_archive(
+    options: &Options,
+    patterns: &[&[u8]],
+    naming: &mut Naming<'_>,
+    timezone: &[u8],
+) -> Result<(), u32> {
     let input = match options.archive.as_deref() {
         Some(path) if path != b"-" => Some(Fd(open(path, O_RDONLY | O_CLOEXEC)?)),
         _ => None,
@@ -279,6 +310,7 @@ fn read_archive(options: &Options, patterns: &[&[u8]], naming: &mut Naming<'_>) 
     let mut matched = vec![false; patterns.len()];
     let mut directories = Vec::<Vec<u8>>::new();
     let mut links = BTreeMap::<u64, (Vec<u8>, create::Identity)>::new();
+    let mut failed = false;
     while let Some(mut member) = reader.header()? {
         let eligible = !options.update
             || (!options.first && options.substitutions.is_empty() && !options.interactive)
@@ -324,11 +356,14 @@ fn read_archive(options: &Options, patterns: &[&[u8]], naming: &mut Naming<'_>) 
                 }
             }
         } else {
-            list(&member, options.verbose)?;
+            if let Some(format) = &options.list_format {
+                failed |= !format.write(&reader, &member, timezone)?;
+            } else {
+                list(&member, options.verbose)?;
+            }
             reader.payload(member.size, None)?;
         }
     }
-    let mut failed = false;
     for (pattern, found) in patterns.iter().zip(matched) {
         if !found {
             diagnostic(NAME, pattern, b"pattern did not match");
