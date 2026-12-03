@@ -7,6 +7,8 @@ extern crate alloc;
 mod atomic_file;
 #[path = "common/c_escape.rs"]
 mod c_escape;
+#[path = "common/po_string.rs"]
+mod po_string;
 #[path = "msgfmt/format.rs"]
 mod format;
 #[path = "msgfmt/mo.rs"]

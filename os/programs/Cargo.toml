@@ -316,6 +316,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "xgettext"
+test = false
+bench = false
+
+[[bin]]
 name = "gettext"
 test = false
 bench = false
