@@ -58,15 +58,63 @@ macro_rules! complex_functions {
 
         #[no_mangle]
         pub extern "C" fn $log(re: $real, im: $real) -> $complex {
-            $complex(log_magnitude(f64::from(re), f64::from(im)) as $real, libm::$atan2(im, re))
+            $complex(
+                log_magnitude(f64::from(re), f64::from(im)) as $real,
+                libm::$atan2(im, re),
+            )
         }
     };
 }
 
-complex_functions!(f32, Complex32, cabsf, cargf, crealf, cimagf, conjf, cprojf, csqrtf, cexpf, clogf, hypotf, atan2f);
-complex_functions!(f64, Complex64, cabs, carg, creal, cimag, conj, cproj, csqrt, cexp, clog, hypot, atan2);
+complex_functions!(
+    f32, Complex32, cabsf, cargf, crealf, cimagf, conjf, cprojf, csqrtf, cexpf, clogf, hypotf,
+    atan2f
+);
+complex_functions!(
+    f64, Complex64, cabs, carg, creal, cimag, conj, cproj, csqrt, cexp, clog, hypot, atan2
+);
 // Guest long double has the same binary64 representation as double.
-complex_functions!(f64, Complex64, cabsl, cargl, creall, cimagl, conjl, cprojl, csqrtl, cexpl, clogl, hypot, atan2);
+complex_functions!(
+    f64, Complex64, cabsl, cargl, creall, cimagl, conjl, cprojl, csqrtl, cexpl, clogl, hypot, atan2
+);
+
+// C circular functions rotate the argument to the hyperbolic functions.
+macro_rules! complex_trig {
+    ($real:ty, $complex:ident; $($name:ident => $implementation:ident),+ $(,)?) => {
+        $(
+            #[no_mangle]
+            pub extern "C" fn $name(re: $real, im: $real) -> $complex {
+                let Complex64(re, im) = $implementation(f64::from(re), f64::from(im));
+                $complex(re as $real, im as $real)
+            }
+        )+
+    };
+}
+
+complex_trig!(f32, Complex32;
+    ccosf => cosine,
+    csinf => sine,
+    ctanf => tangent,
+    ccoshf => hyperbolic_cosine,
+    csinhf => hyperbolic_sine,
+    ctanhf => hyperbolic_tangent,
+);
+complex_trig!(f64, Complex64;
+    ccos => cosine,
+    csin => sine,
+    ctan => tangent,
+    ccosh => hyperbolic_cosine,
+    csinh => hyperbolic_sine,
+    ctanh => hyperbolic_tangent,
+);
+complex_trig!(f64, Complex64;
+    ccosl => cosine,
+    csinl => sine,
+    ctanl => tangent,
+    ccoshl => hyperbolic_cosine,
+    csinhl => hyperbolic_sine,
+    ctanhl => hyperbolic_tangent,
+);
 
 fn principal_root(re: f64, im: f64) -> Complex64 {
     if im.is_infinite() {
@@ -74,9 +122,19 @@ fn principal_root(re: f64, im: f64) -> Complex64 {
     }
     if re.is_infinite() {
         return if re.is_sign_positive() {
-            Complex64(re, if im.is_nan() { im } else { 0.0_f64.copysign(im) })
+            Complex64(
+                re,
+                if im.is_nan() {
+                    im
+                } else {
+                    0.0_f64.copysign(im)
+                },
+            )
         } else {
-            Complex64(if im.is_nan() { im } else { 0.0 }, f64::INFINITY.copysign(im))
+            Complex64(
+                if im.is_nan() { im } else { 0.0 },
+                f64::INFINITY.copysign(im),
+            )
         };
     }
     if re.is_nan() || im.is_nan() {
@@ -151,32 +209,129 @@ fn exponential(re: f64, im: f64) -> Complex64 {
     }
 
     let (sin, cos) = libm::sincos(im);
-    // Beyond these bounds every nonzero binary64 component overflows
-    // or rounds to zero, even with the smallest possible trig factor.
-    if re > 1500.0 {
-        let overflow = |part: f64| {
-            if part == 0.0 { part } else { f64::INFINITY.copysign(part) }
-        };
-        return Complex64(overflow(cos), overflow(sin));
-    }
     if re < -750.0 {
         return Complex64(0.0_f64.copysign(cos), 0.0_f64.copysign(sin));
     }
-    if !re.is_finite() || re.abs() <= 700.0 {
+    if re.is_nan() || re.abs() <= 700.0 {
         let magnitude = libm::exp(re);
         return Complex64(magnitude * cos, magnitude * sin);
+    }
+    scaled_exponential(re, cos, sin, 0)
+}
+
+// Scale both components by exp(real) * 2^shift. The large-argument
+// hyperbolic functions use shift = -1 for the factor of one half.
+fn scaled_exponential(real: f64, first: f64, second: f64, shift: i32) -> Complex64 {
+    if real > 1500.0 {
+        let overflow = |part: f64| {
+            if part == 0.0 {
+                part
+            } else {
+                f64::INFINITY.copysign(part)
+            }
+        };
+        return Complex64(overflow(first), overflow(second));
     }
 
     // Split the exponent before multiplication so each component rounds
     // at its own scale. Split ln(2) keeps the reduced exponent accurate.
     const LN2_HIGH: f64 = 6.931_471_803_691_238e-1;
     const LN2_LOW: f64 = 1.908_214_929_270_587_7e-10;
-    let exponent = (re * core::f64::consts::LOG2_E) as i32;
+    let exponent = (real * core::f64::consts::LOG2_E) as i32;
     let n = f64::from(exponent);
-    let magnitude = libm::exp((re - n * LN2_HIGH) - n * LN2_LOW);
+    let magnitude = libm::exp((real - n * LN2_HIGH) - n * LN2_LOW);
     let scale = |part: f64| {
         let (fraction, power) = libm::frexp(part);
-        libm::scalbn(magnitude * fraction, exponent + power)
+        libm::scalbn(magnitude * fraction, exponent + power + shift)
     };
-    Complex64(scale(cos), scale(sin))
+    Complex64(scale(first), scale(second))
+}
+
+fn cosine(re: f64, im: f64) -> Complex64 {
+    hyperbolic_cosine(-im, re)
+}
+
+fn sine(re: f64, im: f64) -> Complex64 {
+    let Complex64(x, y) = hyperbolic_sine(-im, re);
+    Complex64(y, -x)
+}
+
+fn tangent(re: f64, im: f64) -> Complex64 {
+    let Complex64(x, y) = hyperbolic_tangent(-im, re);
+    Complex64(y, -x)
+}
+
+fn hyperbolic_cosine(re: f64, im: f64) -> Complex64 {
+    if im == 0.0 {
+        let zero = if re.is_sign_negative() { -im } else { im };
+        return Complex64(libm::cosh(re), zero);
+    }
+    if !im.is_finite() {
+        return match re.abs() {
+            0.0 => Complex64(f64::NAN, re),
+            f64::INFINITY => Complex64(f64::INFINITY, f64::NAN),
+            _ => Complex64(f64::NAN, f64::NAN),
+        };
+    }
+
+    let (sin, cos) = libm::sincos(im);
+    if re.abs() > 700.0 {
+        let sin = if re.is_sign_negative() { -sin } else { sin };
+        return scaled_exponential(re.abs(), cos, sin, -1);
+    }
+    Complex64(libm::cosh(re) * cos, libm::sinh(re) * sin)
+}
+
+fn hyperbolic_sine(re: f64, im: f64) -> Complex64 {
+    if im == 0.0 {
+        return Complex64(libm::sinh(re), im);
+    }
+    if !im.is_finite() {
+        let real = if re == 0.0 || re.is_infinite() {
+            re
+        } else {
+            f64::NAN
+        };
+        return Complex64(real, f64::NAN);
+    }
+
+    let (sin, cos) = libm::sincos(im);
+    if re.abs() > 700.0 {
+        let cos = if re.is_sign_negative() { -cos } else { cos };
+        return scaled_exponential(re.abs(), cos, sin, -1);
+    }
+    Complex64(libm::sinh(re) * cos, libm::cosh(re) * sin)
+}
+
+fn hyperbolic_tangent(re: f64, im: f64) -> Complex64 {
+    if im == 0.0 {
+        return Complex64(libm::tanh(re), im);
+    }
+    if !im.is_finite() {
+        return if re.is_infinite() {
+            Complex64(1.0_f64.copysign(re), 0.0)
+        } else {
+            Complex64(f64::NAN, f64::NAN)
+        };
+    }
+    if re == 0.0 {
+        return Complex64(re, libm::tan(im));
+    }
+
+    let (sin, cos) = libm::sincos(im);
+    let x = re.abs();
+    if x >= 350.0 {
+        // Form exp(-2x) in two steps to preserve a subnormal imaginary part.
+        let decay = libm::exp(-x);
+        return Complex64(1.0_f64.copysign(re), ((4.0 * sin * cos) * decay) * decay);
+    }
+
+    // Multiply the usual denominator by 2 exp(-2x). Express the result
+    // as a sum of squares so a small distance to a pole is not lost.
+    let decay = libm::exp(-2.0 * x);
+    let delta = libm::expm1(-2.0 * x);
+    let denom = delta * delta + (4.0 * decay * cos) * cos;
+    let real = -libm::expm1(-4.0 * x) / denom;
+    let imag = (4.0 * decay * sin * cos) / denom;
+    Complex64(real.copysign(re), imag)
 }

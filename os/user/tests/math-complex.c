@@ -66,6 +66,28 @@ _Static_assert(sizeof(long double complex) == 16, "guest long double is binary64
     CHECK(isnan(creal##suffix(z)) && cimag##suffix(z) == 0 && signbit(cimag##suffix(z))); \
 } while (0)
 
+#define CHECK_TRIG(type, suffix, construct, epsilon) do { \
+    type complex arg = construct(0.5, -0.75); \
+    type complex z = ccos##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 1.1361914738033483) <= 4 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) - 0.3942396421115833) <= 4 * epsilon); \
+    z = csin##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 0.6207042310780551) <= 4 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 0.7216508242975646) <= 4 * epsilon); \
+    z = ctan##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 0.2908934618296180) <= 4 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 0.7360841705511909) <= 4 * epsilon); \
+    z = ccosh##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 0.8250713669946073) <= 4 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 0.3551987578907385) <= 4 * epsilon); \
+    z = csinh##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 0.3812796346521782) <= 4 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 0.7686335646933926) <= 4 * epsilon); \
+    z = ctanh##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 0.7282118012804724) <= 4 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 0.6180963948062024) <= 4 * epsilon); \
+} while (0)
+
 void _start(void) {
     errno = EBUSY;
     CHECK(crealf(I) == 0 && cimagf(I) == 1);
@@ -102,6 +124,33 @@ void _start(void) {
     CHECK(creal(z) == DBL_TRUE_MIN && cimag(z) == -DBL_TRUE_MIN);
     float complex f = cexpf(CMPLXF(100, 0x1p-30f));
     CHECK(crealf(f) == INFINITY && isfinite(cimagf(f)) && cimagf(f) > 0);
+    CHECK_TRIG(float, f, CMPLXF, FLT_EPSILON);
+    CHECK_TRIG(double, , CMPLX, DBL_EPSILON);
+    CHECK_TRIG(long double, l, CMPLXL, LDBL_EPSILON);
+
+    z = ccosh(CMPLX(710, -DBL_TRUE_MIN));
+    CHECK(fabs(creal(z) / 0x1.3e21a464507f9p+1023 - 1) <= 4 * DBL_EPSILON);
+    CHECK(fabs(cimag(z) / -0x1.3e21a464507f9p-51 - 1) <= 4 * DBL_EPSILON);
+    z = csinh(CMPLX(-1450, DBL_TRUE_MIN));
+    CHECK(creal(z) == -INFINITY);
+    CHECK(fabs(cimag(z) / 0x1.e04e460d5f564p+1016 - 1) <= 8 * DBL_EPSILON);
+    z = ctanh(CMPLX(0x1p-54, M_PI / 2));
+    CHECK(fabs(creal(z) / 8126491953878936.0 - 1) <= 8 * DBL_EPSILON);
+    CHECK(fabs(cimag(z) / 8964038881264123.0 - 1) <= 8 * DBL_EPSILON);
+    z = ctanh(CMPLX(372.5, -0.5));
+    CHECK(creal(z) == 1 && cimag(z) == -DBL_TRUE_MIN);
+    z = ctan(CMPLX(-1, INFINITY));
+    CHECK(creal(z) == 0 && signbit(creal(z)) && cimag(z) == 1);
+    z = ccos(CMPLX(-0.0, -0.0));
+    CHECK(creal(z) == 1 && cimag(z) == 0 && signbit(cimag(z)));
+    z = csin(CMPLX(0.0, -0.0));
+    CHECK(creal(z) == 0 && !signbit(creal(z)) && cimag(z) == 0 && signbit(cimag(z)));
+    z = csinh(CMPLX(-0.0, INFINITY));
+    CHECK(creal(z) == 0 && isnan(cimag(z)));
+    z = ccosh(CMPLX(INFINITY, NAN));
+    CHECK(creal(z) == INFINITY && isnan(cimag(z)));
+    z = ctanh(CMPLX(NAN, -0.0));
+    CHECK(isnan(creal(z)) && cimag(z) == 0 && signbit(cimag(z)));
     CHECK(errno == EBUSY);
     CHECK(write(1, "math-complex ok\n", 16) == 16);
     _Exit(0);

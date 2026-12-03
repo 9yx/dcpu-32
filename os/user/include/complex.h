@@ -49,6 +49,30 @@ float complex clogf(float complex z);
 double complex clog(double complex z);
 long double complex clogl(long double complex z);
 
+float complex ccosf(float complex z);
+double complex ccos(double complex z);
+long double complex ccosl(long double complex z);
+
+float complex csinf(float complex z);
+double complex csin(double complex z);
+long double complex csinl(long double complex z);
+
+float complex ctanf(float complex z);
+double complex ctan(double complex z);
+long double complex ctanl(long double complex z);
+
+float complex ccoshf(float complex z);
+double complex ccosh(double complex z);
+long double complex ccoshl(long double complex z);
+
+float complex csinhf(float complex z);
+double complex csinh(double complex z);
+long double complex csinhl(long double complex z);
+
+float complex ctanhf(float complex z);
+double complex ctanh(double complex z);
+long double complex ctanhl(long double complex z);
+
 #ifdef __cplusplus
 }
 #endif
