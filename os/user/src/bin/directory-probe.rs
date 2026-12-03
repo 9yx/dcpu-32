@@ -10,7 +10,8 @@ use dcpu32_user::{
     exit, fcntl,
     ffi::{self, __dcpu_errno_location, alphasort, closedir, dirfd, fdopendir, free, opendir,
           readdir, readdir_r, rewinddir, scandir, seekdir, telldir},
-    chdir, close, getcwd, mkdir, open, open_mode, read_dir, realpath, seteuid, stat, symlink,
+    chdir, close, fstat, futimens, getcwd, mkdir, open, open_mode, read_dir, realpath, seteuid, stat, symlink,
+    stat::{Timespec, UTIME_OMIT},
     write, EACCES, EBADF, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ERANGE, FD_CLOEXEC, F_GETFD,
     PATH_MAX,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY,
@@ -110,9 +111,19 @@ unsafe fn streams() {
     close(open(b"/tmp/stream/new", O_WRONLY | O_CREAT).unwrap()).unwrap();
     rewinddir(dir);
     assert_eq!(readdir(dir).read().name(), b".");
+    let fd = dirfd(dir);
+    let atime = Timespec::new(12345, 600);
+    let mtime = fstat(fd).unwrap().st_mtim;
+    futimens(fd, Some([atime, Timespec::new(0, UTIME_OMIT)])).unwrap();
     assert_eq!(readdir(dir).read().name(), b"..");
     assert_eq!(readdir(dir).read().name(), b"new");
+    assert_eq!(fstat(fd).unwrap().st_atim, atime, "buffered directory entries");
+    __dcpu_errno_location().write(73);
     assert!(readdir(dir).is_null());
+    assert_eq!(__dcpu_errno_location().read(), 73);
+    let info = fstat(fd).unwrap();
+    assert_ne!(info.st_atim, atime, "actual directory read at EOF");
+    assert_eq!(info.st_mtim, mtime);
     assert_eq!(closedir(dir), 0);
 }
 

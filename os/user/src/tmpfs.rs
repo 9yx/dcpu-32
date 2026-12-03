@@ -653,7 +653,8 @@ impl<'a> TmpFs<'a> {
             read_entry = true;
             cursor += 1;
         }
-        if read_entry {
+        // A request at EOF is still a directory read.
+        if read_entry || cursor == end {
             self.mark_accessed(node)?;
         }
         Ok(cursor)
