@@ -286,7 +286,7 @@ impl<'a> Editor<'a> {
             }
             b's' => {
                 valid()?;
-                self.substitute(io, range, args)?;
+                self.substitute(io, range, args, list.is_some())?;
             }
             b'g' | b'G' | b'v' | b'V' => {
                 if len != 0 || explicit {
@@ -497,7 +497,13 @@ impl<'a> Editor<'a> {
         Err("no match")
     }
 
-    fn substitute(&mut self, io: &mut impl Io, range: Range<usize>, mut input: &[u8]) -> Result<()> {
+    fn substitute(
+        &mut self,
+        io: &mut impl Io,
+        range: Range<usize>,
+        mut input: &[u8],
+        in_list: bool,
+    ) -> Result<()> {
         let (&delimiter, rest) = input.split_first().ok_or("missing substitution")?;
         if !valid_delimiter(delimiter) {
             return Err("invalid substitution delimiter");
@@ -507,7 +513,24 @@ impl<'a> Editor<'a> {
         if !closed {
             return Err("missing replacement");
         }
-        let (replacement, closed) = delimited(&mut input, delimiter, false);
+        let mut tail = input;
+        let mut next;
+        let mut replacement = Vec::new();
+        let closed = loop {
+            let segment = tail;
+            let (part, closed) = delimited(&mut tail, delimiter, false);
+            replacement.extend_from_slice(&part);
+            if closed || segment.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 == 0 {
+                break closed;
+            }
+            if in_list {
+                return Err("line splitting is unavailable in a global command list");
+            }
+            replacement.push(b'\n');
+            next = io.line()?.ok_or("incomplete substitution replacement")?;
+            tail = &next;
+        };
+        let mut input = tail;
         let occurrence = decimal(&mut input)?;
         let all = input.first() == Some(&b'g');
         if all {
@@ -522,6 +545,10 @@ impl<'a> Editor<'a> {
             self.replacement = Some(replacement_parts(&replacement));
         }
         let replacement = self.replacement.as_ref().ok_or("no previous replacement")?;
+        let splits = replacement.iter().any(|part| matches!(part, Replacement::Byte(b'\n')));
+        if in_list && splits {
+            return Err("line splitting is unavailable in a global command list");
+        }
         let regex = self.pattern.as_ref().unwrap();
         let highest = replacement.iter().filter_map(|part| match part {
             Replacement::Capture(group) => Some(*group),
@@ -572,20 +599,45 @@ impl<'a> Editor<'a> {
             }
             if let Some(mut output) = output {
                 output.extend_from_slice(&bytes[copied..]);
-                edits.push((index, Rc::from(output)));
+                edits.push((index, output));
             }
         }
         if edits.is_empty() {
             return if self.global { Ok(()) } else { Err("no match") };
         }
         self.changed();
-        for (index, bytes) in edits {
-            let line = &mut self.buffer.lines[index];
-            line.bytes = bytes;
-            line.selected = false;
-            self.buffer.current = index + 1;
+        if splits {
+            self.apply_split_edits(edits);
+        } else {
+            for (index, bytes) in edits {
+                let line = &mut self.buffer.lines[index];
+                line.bytes = Rc::from(bytes);
+                line.selected = false;
+                self.buffer.current = index + 1;
+            }
         }
         self.print_suffix(io, display)
+    }
+
+    fn apply_split_edits(&mut self, edits: Vec<(usize, Vec<u8>)>) {
+        let added = edits.iter().map(|(_, bytes)| bytes.iter().filter(|&&byte| byte == b'\n').count()).sum::<usize>();
+        let mut lines = Vec::with_capacity(self.buffer.lines.len() + added);
+        let mut old = core::mem::take(&mut self.buffer.lines).into_iter();
+        let mut copied = 0;
+        for (index, bytes) in edits {
+            lines.extend(old.by_ref().take(index - copied));
+            let mut first = old.next().unwrap();
+            let mut parts = bytes.split(|&byte| byte == b'\n');
+            // Keep the original line identity on the first fragment.
+            first.bytes = Rc::from(parts.next().unwrap());
+            first.selected = false;
+            lines.push(first);
+            lines.extend(parts.map(|part| self.new_line(part)));
+            self.buffer.current = lines.len();
+            copied = index + 1;
+        }
+        lines.extend(old);
+        self.buffer.lines = lines;
     }
 
     fn global(
@@ -599,7 +651,7 @@ impl<'a> Editor<'a> {
         let interactive = matches!(command, b'G' | b'V');
         let positive = matches!(command, b'g' | b'G');
         let (&delimiter, rest) = input.split_first().ok_or("missing regular expression")?;
-        if matches!(delimiter, b'\\' | b' ' | b'\n') {
+        if !valid_delimiter(delimiter) {
             return Err("invalid global delimiter");
         }
         input = rest;
@@ -914,7 +966,7 @@ fn delimited(input: &mut &[u8], delimiter: u8, regex: bool) -> (Vec<u8>, bool) {
 }
 
 fn valid_delimiter(byte: u8) -> bool {
-    byte != b'\\' && !byte.is_ascii_whitespace() && !byte.is_ascii_alphanumeric()
+    !matches!(byte, b'\\' | b' ' | b'\n')
 }
 
 fn suffix(input: &[u8]) -> Result<Option<u8>> {

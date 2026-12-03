@@ -30,6 +30,13 @@ printf 'shell-launch-failure:%s\n' "$?"
 cmp /lines /tmp/launch-target; printf 'shell-launch-preserved:%s\n' "$?"
 printf 'a\nchanged\n.\nw !cat > /tmp/changed\nq\n' | ed -s
 printf 'shell-unsaved:%s\n' "$?"
+ed -s /lines < /split
+printf 'substitute-split:%s\n' "$?"
+cmp /split-result /tmp/split-saved; printf 'substitute-saved:%s\n' "$?"
+ed -s /lines < /split-incomplete
+printf 'substitute-incomplete:%s\n' "$?"
+ed -s /lines < /split-in-global
+printf 'substitute-global-split:%s\n' "$?"
 ed -s /lines < /edit
 printf 'edit:%s\n' "$?"
 cat /tmp/edited
@@ -65,6 +72,30 @@ f
 ,p
 !exit 7
 q
+""",
+    "split": br"""2ka
+2,$s/\(beta\)/left \1\
+right &/n
+'an
+,p
+u
+'an
+,p
+1s/alpha/\
+/n
+2s/^$/%/n
+,p
+4s/beta/after\\
+4p
+w /tmp/split-saved
+q
+""",
+    "split-result": b"\n\n\nafter\\\ngamma\nbeta\n",
+    "split-incomplete": b"1s/alpha/left\\\n",
+    "split-in-global": br"""1s/alpha/split\
+replacement/
+g/^beta/s/beta/%/
+Q
 """,
     "global": br"""g/^beta/a\
 added\
@@ -148,6 +179,35 @@ shell-launch-failure:1
 shell-launch-preserved:0
 ?
 shell-unsaved:1
+6\tright beta
+2\tleft beta
+alpha
+left beta
+right beta
+gamma
+left beta
+right beta
+2\tbeta
+alpha
+beta
+gamma
+beta
+2\t
+3\t
+
+
+
+beta
+gamma
+beta
+after\\
+after\\
+substitute-split:0
+substitute-saved:0
+?
+substitute-incomplete:1
+?
+substitute-global-split:1
 2\talpha
 gamma
 alpha
@@ -249,4 +309,4 @@ with TemporaryDirectory() as directory:
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
         assert result.stdout == expected, (image, result.stdout, expected)
 
-print("POSIX ed passed diff round-trip, global commands, shell I/O, addressed editing and saves in both profiles")
+print("POSIX ed passed diff round-trip, global commands, shell I/O, line splitting, addressed editing and saves in both profiles")
