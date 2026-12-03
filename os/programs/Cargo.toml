@@ -106,6 +106,16 @@ test = false
 bench = false
 
 [[bin]]
+name = "ipcrm"
+test = false
+bench = false
+
+[[bin]]
+name = "ipcrm-probe"
+test = false
+bench = false
+
+[[bin]]
 name = "tr"
 test = false
 bench = false
