@@ -2,11 +2,42 @@
 use super::{
     foreground::{self, WAIT_CHANGES},
     jobs::{Jobs, WaitStatus, WaitTarget},
+    run::traps,
 };
 use crate::io::diagnostic;
-use dcpu32_user::{signal::SIGINT, waitpid, EINTR};
+use dcpu32_user::{
+    signal::{sigaction, signal_bit, sigprocmask, sigtimedwait, sigwaitinfo, SigSet,
+             SIGCHLD, SIGINT, SIG_BLOCK, SIG_SETMASK},
+    time::Timespec, waitpid, EAGAIN, EINTR, WNOHANG,
+};
 
-pub(super) fn run<'a>(jobs: &mut Jobs, mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
+pub(super) fn run<'a>(jobs: &mut Jobs, args: impl Iterator<Item = &'a [u8]>) -> u8 {
+    let caught = traps::caught_mask();
+    if caught == 0 {
+        return wait_for_jobs(jobs, args, None);
+    }
+    let watched = caught | signal_bit(SIGCHLD).unwrap();
+    let Ok(previous) = sigprocmask(SIG_BLOCK, Some(watched)) else { return wait_error() };
+    let signals = WaitSignals {
+        caught,
+        watched,
+        // An explicitly ignored SIGCHLD does not notify sigwaitinfo.
+        child_ignored: sigaction(SIGCHLD, None).is_ok_and(|action| action.is_ignored()),
+    };
+    let status = wait_for_jobs(jobs, args, Some(signals));
+    if sigprocmask(SIG_SETMASK, Some(previous)).is_ok() { status } else { wait_error() }
+}
+
+#[derive(Clone, Copy)]
+struct WaitSignals {
+    caught: SigSet,
+    watched: SigSet,
+    child_ignored: bool,
+}
+
+fn wait_for_jobs<'a>(
+    jobs: &mut Jobs, mut args: impl Iterator<Item = &'a [u8]>, signals: Option<WaitSignals>,
+) -> u8 {
     foreground::refresh(jobs);
     let first = match args.next() {
         Some(b"--") => args.next(),
@@ -14,7 +45,7 @@ pub(super) fn run<'a>(jobs: &mut Jobs, mut args: impl Iterator<Item = &'a [u8]>)
     };
     let Some(first) = first else {
         while jobs.has_unfinished_known_jobs() {
-            if let Err(status) = receive(jobs, -1, WAIT_CHANGES) {
+            if let Err(status) = receive(jobs, -1, WAIT_CHANGES, signals) {
                 return status;
             }
         }
@@ -48,7 +79,7 @@ pub(super) fn run<'a>(jobs: &mut Jobs, mut args: impl Iterator<Item = &'a [u8]>)
                     // A partially reaped pipeline can still have other live
                     // stages, including ones that changed process groups.
                     let (pid, options) = child.map_or((-1, WAIT_CHANGES), |pid| (pid, 0));
-                    if let Err(code) = receive(jobs, pid, options) {
+                    if let Err(code) = receive(jobs, pid, options, signals) {
                         return code;
                     }
                 }
@@ -58,16 +89,52 @@ pub(super) fn run<'a>(jobs: &mut Jobs, mut args: impl Iterator<Item = &'a [u8]>)
     status
 }
 
-fn receive(jobs: &mut Jobs, pid: i32, options: u32) -> Result<(), u8> {
+fn receive(jobs: &mut Jobs, pid: i32, options: u32, signals: Option<WaitSignals>) -> Result<(), u8> {
+    if let Some(signals) = signals {
+        return receive_with_signals(jobs, pid, options, signals);
+    }
     match waitpid(pid, options) {
         Ok((pid, status)) => {
             jobs.record(pid, status);
             Ok(())
         }
         Err(EINTR) => Err(128 + SIGINT as u8),
-        Err(_) => {
-            diagnostic(b"sh", b"wait", b"cannot wait for child");
-            Err(1)
+        Err(_) => Err(wait_error()),
+    }
+}
+
+fn receive_with_signals(jobs: &mut Jobs, pid: i32, options: u32, signals: WaitSignals) -> Result<(), u8> {
+    loop {
+        if let Some(signal) = traps::pending(signals.caught) {
+            return Err(128 + signal as u8);
+        }
+        match waitpid(pid, options | WNOHANG) {
+            Ok((0, _)) => (),
+            Ok((pid, status)) => {
+                jobs.record(pid, status);
+                return Ok(());
+            }
+            Err(EINTR) => return Err(128 + SIGINT as u8),
+            Err(_) => return Err(wait_error()),
+        }
+        let received = if signals.child_ignored {
+            sigtimedwait(signals.watched, Timespec::new(0, 100_000_000))
+        } else {
+            sigwaitinfo(signals.watched)
+        };
+        match received {
+            Ok(info) if signal_bit(info.si_signo).is_some_and(|bit| signals.caught & bit != 0) => {
+                traps::record(info.si_signo);
+                return Err(128 + info.si_signo as u8);
+            }
+            Ok(_) | Err(EAGAIN) => (),
+            Err(EINTR) => return Err(128 + SIGINT as u8),
+            Err(_) => return Err(wait_error()),
         }
     }
+}
+
+fn wait_error() -> u8 {
+    diagnostic(b"sh", b"wait", b"cannot wait for child");
+    1
 }

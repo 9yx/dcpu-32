@@ -98,6 +98,7 @@ bench-wc: $(OUT)/programs.bin $(OUT)/programs-9p.bin
 
 shell-check: shell-image emulator
 	python3 tests/shell-root.py "$(EMU)" "$(OUT)/shell.ustar" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
+	python3 tests/trap.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/iconv.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/pathchk.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)"
 

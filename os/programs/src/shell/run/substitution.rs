@@ -2,7 +2,7 @@
 use core::sync::atomic::Ordering;
 use dcpu32_user::{close, dup2, exit, fork, pipe, read, waitpid, EINTR};
 use dcpu32_user::signal::{sigaction, SigAction, SIGINT};
-use super::{Error, Jobs, Positionals, Shell, INTERRUPTED, MAX_NESTED_EXECUTION_DEPTH};
+use super::{traps, Error, Jobs, Positionals, Shell, INTERRUPTED, MAX_NESTED_EXECUTION_DEPTH};
 use crate::{io::diagnostic, shell::{jobs, parameters::{CaptureContext, CommandCapture}}};
 
 impl CommandCapture for Jobs {
@@ -58,7 +58,9 @@ impl CommandCapture for Jobs {
 #[inline(never)]
 fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut Jobs) -> ! {
     INTERRUPTED.store(false, Ordering::Relaxed);
-    if context.interactive && sigaction(SIGINT, Some(SigAction::DEFAULT)).is_err() {
+    if traps::enter_child().is_err()
+        || (context.interactive && !traps::ignored(SIGINT) && sigaction(SIGINT, Some(SigAction::DEFAULT)).is_err())
+    {
         exit(1);
     }
     let mut shell = Shell {
@@ -84,8 +86,12 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         function_depth: context.function_depth,
         evaluating: context.evaluating,
         execution_depth: context.execution_depth + 1,
+        signal_prompt: false,
+        running_trap: false,
     };
-    exit(i32::from(shell.script(source, super::InputPass::Execute)))
+    shell.script(source, super::InputPass::Execute);
+    shell.run_exit_trap();
+    exit(i32::from(shell.status))
 }
 
 // Keep newlines pending until a following byte proves they aren't trailing.

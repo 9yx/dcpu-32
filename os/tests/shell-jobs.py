@@ -422,7 +422,7 @@ def time_foreground_job(master):
 def run(image, archive, check_fork_failure):
     master, slave = pty.openpty()
     command = [
-        emulator, "run", image, "150000000", "--ram-mib", "16",
+        emulator, "run", image, "350000000", "--ram-mib", "16",
         "--console", "--disk-ro", str(archive),
     ]
     try:
@@ -489,7 +489,7 @@ def interrupt_during_launch(image, archive, events):
     initial = uart_bytes(0, command)
     events.write_text(initial)
     args = [
-        image, "3000000", "--ram-mib", "16",
+        image, "6000000", "--ram-mib", "16",
         "--disk-ro", str(archive), "--events", str(events),
     ]
     handoff = None

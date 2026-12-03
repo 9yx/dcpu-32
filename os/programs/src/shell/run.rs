@@ -6,6 +6,7 @@ mod exec;
 mod evaluate;
 mod command;
 mod read;
+pub(super) mod traps;
 mod wordexp;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{directory, pathname};
@@ -241,14 +242,22 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         function_depth: 0,
         evaluating: false,
         execution_depth: 0,
+        signal_prompt: false,
+        running_trap: false,
     };
+    if traps::initialize(shell.interactive).is_err() {
+        diagnostic(NAME, b"", b"cannot read signal dispositions");
+        return 1;
+    }
     let status = match invocation {
         Invocation::Script(script) => shell.script(script, pass),
         Invocation::File(file) => shell.file(file, pass),
         Invocation::Stdin(prompt) => shell.stream(0, prompt, pass),
     };
+    shell.status = status;
+    shell.run_exit_trap();
     foreground::hang_up(&mut shell.jobs);
-    i32::from(status)
+    i32::from(shell.status)
 }
 
 extern "C" fn interrupt_prompt(signal: i32) {
@@ -282,6 +291,8 @@ struct Shell<'a> {
     function_depth: u8,
     evaluating: bool,
     execution_depth: u8,
+    signal_prompt: bool,
+    running_trap: bool,
 }
 
 impl Shell<'_> {
@@ -334,6 +345,7 @@ impl Shell<'_> {
             if sigaction(SIGINT, Some(SigAction::handler(interrupt_prompt, 0, 0))).is_err() {
                 return 1;
             }
+            self.signal_prompt = true;
             self.terminal = Terminal::owned_by_shell(fd);
             if self.terminal.is_some()
                 && (sigaction(SIGTSTP, Some(SigAction::handler(interrupt_prompt, 0, SA_RESTART))).is_err()
@@ -374,6 +386,12 @@ impl Shell<'_> {
         let mut command_line = [0; MAX_LINE];
         let mut executed = false;
         'command: loop {
+            if pass == InputPass::Execute {
+                let flow = self.run_pending_traps(interactive);
+                if flow != Flow::Continue {
+                    return flow;
+                }
+            }
             if prompt {
                 INTERRUPTED.store(false, Ordering::Relaxed);
                 foreground::notify(&mut self.jobs);
@@ -393,6 +411,12 @@ impl Shell<'_> {
                             }
                             None => overflow = true,
                         },
+                        Err(EINTR) if traps::pending(u32::MAX).is_some() => {
+                            let flow = self.run_pending_traps(interactive);
+                            if flow != Flow::Continue {
+                                return flow;
+                            }
+                        }
                         Err(EINTR) if prompt => {
                             INTERRUPTED.store(false, Ordering::Relaxed);
                             self.status = 128 + SIGINT as u8;
@@ -682,6 +706,10 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_clause(&mut self, command: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
+        let pending = self.run_pending_traps(interactive);
+        if pending != Flow::Continue {
+            return Ok(pending);
+        }
         let mut pipeline = Pipeline::empty();
         match pipeline.load_single(command, &mut self.expansion(false, None, here)) {
             Ok(()) => (),
@@ -699,6 +727,12 @@ impl Shell<'_> {
             pipeline.expand_paths(pathname::lookup)?;
         }
         let flow = self.execute(&pipeline, command, background, interactive, here);
+        if flow != Flow::Exit {
+            let pending = self.run_pending_traps(interactive);
+            if pending != Flow::Continue {
+                return Ok(pending);
+            }
+        }
         if interactive && self.loop_depth != 0 && self.interrupted() {
             return Ok(Flow::NextLine);
         }
@@ -876,6 +910,7 @@ impl Shell<'_> {
             }
             b"getopts" => super::getopts::run(args, self.parameters.view(), &mut self.variables, temporary, self.name),
             b"times" => process_times(args),
+            b"trap" => self.trap_builtin(args),
             b"umask" => super::umask::run(args),
             b"ulimit" => super::ulimit::run(args),
             b"test" | b"[" => crate::test_command::run(name, args),
@@ -1158,17 +1193,22 @@ impl Shell<'_> {
         for stage in (0..n).rev() {
             match fork() {
                 Ok(0) => {
+                    if traps::enter_child().is_err() {
+                        exit(1);
+                    }
+                    self.signal_prompt = false;
+                    self.running_trap = false;
                     if background && self.terminal.is_none() {
                         if [SIGINT, SIGQUIT].into_iter()
                             .any(|signal| sigaction(signal, Some(SigAction::IGNORE)).is_err())
                         {
                             exit(1);
                         }
-                    } else if interactive && sigaction(SIGINT, Some(SigAction::DEFAULT)).is_err() {
+                    } else if interactive && !traps::ignored(SIGINT) && sigaction(SIGINT, Some(SigAction::DEFAULT)).is_err() {
                         exit(1);
                     }
                     if self.terminal.is_some() && [SIGTSTP, SIGTTIN, SIGTTOU].into_iter()
-                        .any(|signal| sigaction(signal, Some(SigAction::DEFAULT)).is_err())
+                        .any(|signal| !traps::ignored(signal) && sigaction(signal, Some(SigAction::DEFAULT)).is_err())
                     {
                         exit(1);
                     }
@@ -1283,6 +1323,7 @@ impl Shell<'_> {
         if let Err(error) = self.run_chain(source, false, here) {
             self.parse_error(error, false);
         }
+        self.run_exit_trap();
         exit(i32::from(self.status));
     }
 
@@ -1346,6 +1387,7 @@ impl Shell<'_> {
             if let Err(error) = self.run_compound(source, false, here) {
                 self.parse_error(error, false);
             }
+            self.run_exit_trap();
             exit(i32::from(self.status));
         }
         let mut args = pipeline.args(stage);
@@ -1368,6 +1410,7 @@ impl Shell<'_> {
         if function {
             self.enter_job_subshell();
             self.invoke_function(command, args, None, false);
+            self.run_exit_trap();
             exit(i32::from(self.status));
         }
         if is_builtin(command) {
@@ -1382,6 +1425,7 @@ impl Shell<'_> {
             } else {
                 self.builtin(command, args, None, None, false);
             }
+            self.run_exit_trap();
             exit(i32::from(self.status));
         }
         let status = self.replace_utility(command, args);
@@ -1453,7 +1497,7 @@ fn is_builtin(name: &[u8]) -> bool {
 }
 
 fn is_special_builtin(name: &[u8]) -> bool {
-    matches!(name, b":" | b"." | b"eval" | b"exec" | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"readonly" | b"unset" | b"times")
+    matches!(name, b":" | b"." | b"eval" | b"exec" | b"return" | b"exit" | b"set" | b"break" | b"continue" | b"shift" | b"export" | b"readonly" | b"unset" | b"times" | b"trap")
 }
 
 fn process_times<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> u8 {

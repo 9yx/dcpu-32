@@ -2,7 +2,7 @@
 use dcpu32_user::{execvp_iter, ENOENT, ENOTDIR};
 use dcpu32_user::config::{CS_PATH, confstr};
 use dcpu32_user::signal::{sigaction, SigAction, SIGTTIN, SIGTTOU};
-use super::{diagnostic, Edits, Flow, Shell, DEFAULT_PATH, MAX_ARGS, NAME};
+use super::{diagnostic, traps, Edits, Flow, Shell, DEFAULT_PATH, MAX_ARGS, NAME};
 
 const TERMINAL_SIGNALS: [i32; 2] = [SIGTTIN, SIGTTOU];
 
@@ -67,6 +67,9 @@ impl Shell<'_> {
         // shell's internal job-control ignores before replacing its image.
         let mut previous = [None; TERMINAL_SIGNALS.len()];
         for (slot, signal) in previous.iter_mut().zip(TERMINAL_SIGNALS) {
+            if traps::ignored(signal) {
+                continue;
+            }
             let Ok(action) = sigaction(signal, Some(SigAction::DEFAULT)) else {
                 restore_signals(previous);
                 return 126;
