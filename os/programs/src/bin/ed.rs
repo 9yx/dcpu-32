@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "ed/editor.rs"]
 mod editor;
+#[path = "ed/shell.rs"]
+mod shell;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{
@@ -12,16 +14,18 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{ENOENT, EINTR, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, close, isatty, open, open_mode, read, tcflush, termios::TCIFLUSH};
-use editor::{Editor, Io, Result};
+use editor::{Editor, Io, Result, ShellIo};
 
 dcpu32_programs::entry!(run);
 
 #[global_allocator]
 static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
-struct GuestIo;
+struct GuestIo<'a> {
+    environment: Vec<&'a [u8]>,
+}
 
-impl Io for GuestIo {
+impl Io for GuestIo<'_> {
     fn line(&mut self) -> Result<Option<Vec<u8>>> {
         let mut line = Vec::new();
         loop {
@@ -45,18 +49,13 @@ impl Io for GuestIo {
             Err(ENOENT) => return Ok(None),
             Err(_) => return Err("cannot open file"),
         };
-        let mut data = Vec::new();
-        let mut buffer = [0; 4096];
-        let result = loop {
-            match read(fd, &mut buffer) {
-                Ok(0) => break Ok(Some(data)),
-                Ok(count) => data.extend_from_slice(&buffer[..count]),
-                Err(EINTR) => continue,
-                Err(_) => break Err("cannot read file"),
-            }
-        };
+        let result = read_contents(fd).map(Some);
         let closed = close(fd).map_err(|_| "cannot close file");
         result.and_then(|data| closed.map(|()| data))
+    }
+
+    fn shell(&mut self, command: &[u8], mode: ShellIo<'_>) -> Result<Vec<u8>> {
+        shell::run(command, mode, &self.environment)
     }
 
     fn recover_input(&mut self) -> bool {
@@ -74,6 +73,22 @@ impl Io for GuestIo {
         let result = write_all(fd, bytes).map_err(|_| "cannot write file");
         let closed = close(fd).map_err(|_| "cannot close file");
         result.and(closed)
+    }
+}
+
+fn read_contents(fd: i32) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        match read(fd, &mut buffer) {
+            Ok(0) => return Ok(data),
+            Ok(count) => {
+                data.try_reserve(count).map_err(|_| "cannot allocate input buffer")?;
+                data.extend_from_slice(&buffer[..count]);
+            }
+            Err(EINTR) => continue,
+            Err(_) => return Err("cannot read file"),
+        }
     }
 }
 
@@ -105,7 +120,8 @@ fn run(start: &Startup<'_>) -> i32 {
     if args.next().is_some() {
         return usage();
     }
-    Editor::new(silent, prompt).run(&mut GuestIo, file)
+    let mut io = GuestIo { environment: start.environment().collect() };
+    Editor::new(silent, prompt).run(&mut io, file)
 }
 
 fn usage() -> i32 {

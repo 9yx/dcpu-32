@@ -10,6 +10,13 @@ pub(super) trait Io {
     fn load(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>>;
     fn save(&mut self, path: &[u8], bytes: &[u8]) -> Result<()>;
     fn recover_input(&mut self) -> bool;
+    fn shell(&mut self, command: &[u8], mode: ShellIo<'_>) -> Result<Vec<u8>>;
+}
+
+pub(super) enum ShellIo<'a> {
+    Inherit,
+    Capture,
+    Feed(&'a [u8]),
 }
 
 #[derive(Clone)]
@@ -38,6 +45,7 @@ pub(super) struct Editor<'a> {
     prompt: &'a [u8],
     prompting: bool,
     filename: Vec<u8>,
+    shell_command: Option<Vec<u8>>,
     pattern: Option<CaptureRegex>,
     replacement: Option<Vec<Replacement>>,
     error: Option<&'static str>,
@@ -58,6 +66,7 @@ impl<'a> Editor<'a> {
             prompt: prompt.unwrap_or(b"*"),
             prompting: prompt.is_some(),
             filename: Vec::new(),
+            shell_command: None,
             pattern: None,
             replacement: None,
             error: None,
@@ -120,11 +129,14 @@ impl<'a> Editor<'a> {
         let (command, args) = input.split_first().map_or((b'\n', &[][..]), |(&cmd, args)| (cmd, args));
         let current = self.buffer.current;
         let len = self.buffer.lines.len();
-        if explicit && matches!(command, b'e' | b'E' | b'f' | b'h' | b'H' | b'P' | b'q' | b'Q' | b'u') {
+        if explicit && matches!(command, b'e' | b'E' | b'f' | b'h' | b'H' | b'P' | b'q' | b'Q' | b'u' | b'!') {
             return Err("unexpected address");
         }
         let global = matches!(command, b'g' | b'G' | b'v' | b'V');
-        if self.global && (global || (list.is_none() && matches!(command, b'a' | b'c' | b'i'))) {
+        if self.global && (global
+            || (list.is_none() && matches!(command, b'a' | b'c' | b'i'))
+            || (list.is_some() && command == b'!'))
+        {
             return Err("command is unavailable inside global");
         }
         let whole = global || command == b'w';
@@ -282,13 +294,17 @@ impl<'a> Editor<'a> {
                 }
                 return self.global(io, range, args, command, original_current);
             }
+            b'!' => {
+                self.run_shell(io, args, ShellIo::Inherit)?;
+                if !self.silent {
+                    io.output(b"!\n")?;
+                }
+            }
             b'e' | b'E' | b'f' | b'r' | b'w' => {
                 let args = trim_start(args);
-                if args.first() == Some(&b'!') {
-                    return Err("shell commands are unavailable");
-                }
+                let shell = if command == b'f' { None } else { args.strip_prefix(b"!") };
                 let file = if args.is_empty() { self.filename.clone() } else { args.to_vec() };
-                if file.is_empty() {
+                if shell.is_none() && file.is_empty() {
                     return Err("no current file");
                 }
                 match command {
@@ -296,19 +312,32 @@ impl<'a> Editor<'a> {
                         output_line(io, &file)?;
                         self.filename = file;
                     }
-                    b'e' | b'E' => self.edit(io, &file, command == b'E')?,
+                    b'e' | b'E' => {
+                        if let Some(source) = shell {
+                            if command == b'e' {
+                                self.confirm_discard()?;
+                            }
+                            let data = self.run_shell(io, source, ShellIo::Capture)?;
+                            self.replace_buffer(io, &data)?;
+                        } else {
+                            self.edit(io, &file, command == b'E')?;
+                        }
+                    }
                     b'r' => {
                         if end > len {
                             return Err("invalid line address");
                         }
-                        let data = io.load(&file)?.ok_or("file does not exist")?;
+                        let data = match shell {
+                            Some(source) => self.run_shell(io, source, ShellIo::Capture)?,
+                            None => io.load(&file)?.ok_or("file does not exist")?,
+                        };
                         let lines = self.file_lines(&data);
                         if !lines.is_empty() {
                             self.changed();
                             self.buffer.current = end + lines.len();
                             self.buffer.lines.splice(end..end, lines);
                         }
-                        if self.filename.is_empty() {
+                        if shell.is_none() && self.filename.is_empty() {
                             self.filename = file;
                         }
                         self.count(io, data.len())?;
@@ -322,13 +351,17 @@ impl<'a> Editor<'a> {
                             data.extend_from_slice(&line.bytes);
                             data.push(b'\n');
                         }
-                        io.save(&file, &data)?;
-                        if start == usize::from(len != 0) && end == len {
-                            self.saved_revision = self.buffer.revision;
-                            self.warned = false;
-                        }
-                        if self.filename.is_empty() {
-                            self.filename = file;
+                        if let Some(source) = shell {
+                            self.run_shell(io, source, ShellIo::Feed(&data))?;
+                        } else {
+                            io.save(&file, &data)?;
+                            if start == usize::from(len != 0) && end == len {
+                                self.saved_revision = self.buffer.revision;
+                                self.warned = false;
+                            }
+                            if self.filename.is_empty() {
+                                self.filename = file;
+                            }
                         }
                         self.count(io, data.len())?;
                     }
@@ -679,13 +712,57 @@ impl<'a> Editor<'a> {
         Ok(())
     }
 
+    fn run_shell(&mut self, io: &mut impl Io, mut input: &[u8], mode: ShellIo<'_>) -> Result<Vec<u8>> {
+        let mut command = Vec::new();
+        let mut expanded = false;
+        if let Some(tail) = input.strip_prefix(b"!") {
+            command.extend_from_slice(
+                self.shell_command.as_deref().ok_or("no previous shell command")?,
+            );
+            input = tail;
+            expanded = true;
+        }
+        while let Some((&byte, rest)) = input.split_first() {
+            input = rest;
+            match byte {
+                b'%' => {
+                    if self.filename.is_empty() {
+                        return Err("no current file");
+                    }
+                    command.extend_from_slice(&self.filename);
+                    expanded = true;
+                }
+                b'\\' if !input.is_empty() => {
+                    let escaped = input[0];
+                    input = &input[1..];
+                    if escaped != b'%' {
+                        command.push(byte);
+                    }
+                    command.push(escaped);
+                }
+                _ => command.push(byte),
+            }
+        }
+        if expanded {
+            output_line(io, &command)?;
+        }
+        let result = io.shell(&command, mode);
+        self.shell_command = Some(command);
+        result
+    }
+
     fn edit(&mut self, io: &mut impl Io, file: &[u8], force: bool) -> Result<()> {
         if !force { self.confirm_discard()?; }
         let Some(data) = io.load(file)? else {
             self.filename = file.to_vec();
             return Err("file does not exist");
         };
-        let lines = self.file_lines(&data);
+        self.filename = file.to_vec();
+        self.replace_buffer(io, &data)
+    }
+
+    fn replace_buffer(&mut self, io: &mut impl Io, data: &[u8]) -> Result<()> {
+        let lines = self.file_lines(data);
         self.revision += 1;
         self.buffer = Buffer {
             current: lines.len(),
@@ -698,7 +775,6 @@ impl<'a> Editor<'a> {
         }
         self.saved_revision = self.buffer.revision;
         self.warned = false;
-        self.filename = file.to_vec();
         self.count(io, data.len())
     }
 

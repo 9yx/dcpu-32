@@ -15,6 +15,21 @@ cp /lines /tmp/linked
 ln /tmp/linked /tmp/alias
 printf '1c\nupdated\n.\nw\nq\n' | ed -s /tmp/linked
 cmp /tmp/linked /tmp/alias; printf 'hard-link:%s\n' "$?"
+ED_TEST=guest ed /lines < /shell-escape
+printf 'shell-escape:%s\n' "$?"
+cat /tmp/piped
+printf 'r !cat /large\nw /tmp/captured\nq\n' | ed -s
+cmp /large /tmp/captured; printf 'shell-capture:%s\n' "$?"
+printf 'w !cat > /tmp/fed\nq\n' | ed -s /large
+cmp /large /tmp/fed; printf 'shell-feed:%s\n' "$?"
+printf 'w !exit 0\nq\n' | ed -s /large
+printf 'shell-broken-pipe:%s\n' "$?"
+cp /lines /tmp/launch-target
+ed -s /tmp/launch-target < /launch-failure
+printf 'shell-launch-failure:%s\n' "$?"
+cmp /lines /tmp/launch-target; printf 'shell-launch-preserved:%s\n' "$?"
+printf 'a\nchanged\n.\nw !cat > /tmp/changed\nq\n' | ed -s
+printf 'shell-unsaved:%s\n' "$?"
 ed -s /lines < /edit
 printf 'edit:%s\n' "$?"
 cat /tmp/edited
@@ -36,6 +51,21 @@ fixtures = {
     "old": b"remove\nsame\nwrong\nend\n",
     "new": b"same\n.\nright\nend\n.\n",
     "lines": b"alpha\nbeta\ngamma\nbeta\n",
+    "launch-failure": b"E !echo " + b"x" * 6000 + b"\nw\nq\n",
+    "large": (b"x" * 511 + b"\n") * 18,
+    "shell-escape": br"""!echo %
+!!
+!echo \%
+!read value; echo "$value/$ED_TEST"
+stdin
+0r !echo first
+1,2w !cat > /tmp/piped
+E !echo replacement
+f
+,p
+!exit 7
+q
+""",
     "global": br"""g/^beta/a\
 added\
 .\
@@ -88,6 +118,36 @@ expected = b"""$ sh /checks
 diff-ed:0
 equal:0
 hard-link:0
+22
+echo /lines
+/lines
+!
+echo /lines
+/lines
+!
+%
+!
+stdin/guest
+!
+6
+12
+12
+/lines
+replacement
+!
+shell-escape:0
+first
+alpha
+shell-capture:0
+shell-feed:0
+?
+shell-broken-pipe:1
+ed: cannot execute /bin/sh
+?
+shell-launch-failure:1
+shell-launch-preserved:0
+?
+shell-unsaved:1
 2\talpha
 gamma
 alpha
@@ -176,17 +236,17 @@ with TemporaryDirectory() as directory:
         entry = tarfile.TarInfo("bin")
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
-        for name in ("sh", "ed", "diff", "cp", "cmp", "cat", "printf", "ln"):
+        for name in ("sh", "ed", "diff", "cp", "cmp", "cat", "printf", "ln", "echo"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in fixtures.items():
             add(archive, name, data)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "350000000", "--ram-mib", "16",
+            [emulator, "run", image, "500000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
         assert result.stdout == expected, (image, result.stdout, expected)
 
-print("POSIX ed passed diff round-trip, global commands, addressed editing and save checks in both profiles")
+print("POSIX ed passed diff round-trip, global commands, shell I/O, addressed editing and saves in both profiles")
