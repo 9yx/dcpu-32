@@ -179,34 +179,43 @@ fn apply(rules: &[Rule], member: &mut Member) -> Result<bool, u32> {
 pub(super) struct Naming<'a> {
     rules: &'a [Rule],
     prompt: Option<Prompt>,
+    interactive: bool,
 }
 
 impl<'a> Naming<'a> {
     pub fn new(rules: &'a [Rule], interactive: bool) -> Result<Self, u32> {
         let prompt = if interactive {
-            let tty = open(b"/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC).inspect_err(|_| {
-                diagnostic(NAME, b"/dev/tty", b"cannot open terminal for renaming")
-            })?;
-            Some(Prompt {
-                tty: Fd(tty),
-                changed: BTreeMap::new(),
-            })
+            Some(Prompt::open()?)
         } else {
             None
         };
-        Ok(Self { rules, prompt })
+        Ok(Self {
+            rules,
+            prompt,
+            interactive,
+        })
+    }
+
+    pub fn repair(&mut self, name: &[u8], target: bool) -> Result<Option<Vec<u8>>, u32> {
+        if self.prompt.is_none() {
+            self.prompt = Some(Prompt::open()?);
+        }
+        let prompt = self.prompt.as_ref().ok_or(EIO)?;
+        let answer = prompt.ask(name, target)?;
+        Ok((!answer.is_empty()).then_some(answer))
     }
 
     pub fn apply(&mut self, member: &mut Member) -> Result<bool, u32> {
-        let Some(prompt) = &mut self.prompt else {
+        if !self.interactive {
             return apply(self.rules, member);
-        };
+        }
+        let prompt = self.prompt.as_mut().ok_or(EIO)?;
         let original = member.name.clone();
         let target = (member.kind == Kind::Hardlink).then(|| member.target.clone());
         if !apply(self.rules, member)? {
             return Ok(false);
         }
-        let answer = prompt.ask(&member.name)?;
+        let answer = prompt.ask(&member.name, false)?;
         if answer.is_empty() {
             return Ok(false);
         }
@@ -223,7 +232,7 @@ impl<'a> Naming<'a> {
     }
 
     pub fn rewritten<'m>(&mut self, member: &'m Member) -> Result<Option<Cow<'m, Member>>, u32> {
-        if self.rules.is_empty() && self.prompt.is_none() {
+        if self.rules.is_empty() && !self.interactive {
             return Ok(Some(Cow::Borrowed(member)));
         }
         let mut renamed = member.clone();
@@ -237,8 +246,24 @@ struct Prompt {
 }
 
 impl Prompt {
-    fn ask(&self, name: &[u8]) -> Result<Vec<u8>, u32> {
-        write_all(self.tty.0, b"rename ")?;
+    fn open() -> Result<Self, u32> {
+        let tty = open(b"/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC)
+            .inspect_err(|_| diagnostic(NAME, b"/dev/tty", b"cannot open terminal for renaming"))?;
+        Ok(Self {
+            tty: Fd(tty),
+            changed: BTreeMap::new(),
+        })
+    }
+
+    fn ask(&self, name: &[u8], target: bool) -> Result<Vec<u8>, u32> {
+        write_all(
+            self.tty.0,
+            if target {
+                b"replace link target "
+            } else {
+                b"rename "
+            },
+        )?;
         if core::str::from_utf8(name).is_ok_and(|text| !text.chars().any(char::is_control)) {
             write_all(self.tty.0, name)?;
         } else {

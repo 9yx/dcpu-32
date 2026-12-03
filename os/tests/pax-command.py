@@ -81,6 +81,32 @@ printf 'extended pax passed\n'
 """
 
 
+invalid_script = r"""set -e
+cd /tmp
+mkdir skipped binary written renamed fallback kept
+if (cd skipped && cat /malformed.tar | pax -r); then exit 121; fi
+cmp skipped/tail /local
+raw=$(printf 'bad-\377')
+if cat "skipped/$raw"; then exit 122; fi
+if (cd binary && pax -r -f /malformed.tar -o invalid=binary); then exit 123; fi
+cmp "binary/$raw" /payload
+cmp binary/tail /local
+(cd written && pax -r -f /malformed.tar -o invalid=write)
+cmp 'written/bad-�' /payload
+cmp 'written/nul�name' /local
+cat /local >'kept/bad-�'
+(cd kept && pax -rk -f /malformed.tar -o invalid=write)
+cmp 'kept/bad-�' /local
+(cd renamed && pax -r -f /malformed.tar -o invalid=rename)
+cmp renamed/new-file /payload
+cmp renamed/new-null /local
+cmp renamed/sym /local
+(cd fallback && pax -r -f /unknown-charset.tar -o invalid=UTF-8)
+cmp 'fallback/café' /local
+printf 'invalid options passed\n'
+""".encode()
+
+
 global_options_script = rb"""set -e
 cd /tmp
 pax -f /global.tar -o 'uid=77,comment=cli,listopt=%F:%(uid)u:%(comment)s' old/a old/b >defaults
@@ -425,6 +451,34 @@ def deletion_input():
     )
 
 
+def raw_pax_record(key, value):
+    body = b" " + key + b"=" + value + b"\n"
+    length = len(body) + 1
+    while length != len(body) + len(str(length)):
+        length = len(body) + len(str(length))
+    return str(length).encode() + body
+
+
+def raw_pax_member(name, data, fields, kind=tarfile.REGTYPE, target=""):
+    extended = tarfile.TarInfo("PaxHeaders/raw")
+    extended.type = tarfile.XHDTYPE
+    records = b"".join(raw_pax_record(key, value) for key, value in fields.items())
+    extended.size = len(records)
+    member = tarfile.TarInfo(name)
+    member.type, member.size, member.linkname = kind, len(data), target
+    return (extended.tobuf(tarfile.USTAR_FORMAT) + records + b"\0" * (-len(records) % 512)
+            + member.tobuf(tarfile.USTAR_FORMAT) + data + b"\0" * (-len(data) % 512))
+
+
+def malformed_archive():
+    return b"".join((
+        raw_pax_member("base", payload, {b"path": b"bad-\xff"}),
+        raw_pax_member("base", b"local\n", {b"path": b"nul\0name"}),
+        raw_pax_member("sym", b"", {b"linkpath": b"tail\0discard"}, tarfile.SYMTYPE, "tail"),
+        fixture(tarfile.USTAR_FORMAT, lambda tar: add(tar, "tail", b"local\n")),
+    ))
+
+
 def tar_records(data, include_extensions=False):
     offset = 0
     size_override = None
@@ -555,6 +609,11 @@ with TemporaryDirectory() as directory:
             "interactive-checks": interactive_script,
             "header-name-checks": header_name_script,
             "global-options-checks": global_options_script,
+            "invalid-checks": invalid_script,
+            "malformed.tar": malformed_archive(),
+            "unknown-charset.tar": raw_pax_member(
+                "base", b"local\n", {b"path": "café".encode(), b"hdrcharset": b"X-LEGACY"},
+            ) + b"\0" * 1024,
             "override-defaults": b"old/a:77:cli\nold/b:987:local\n",
             "override-forced": b"old/b:12::forced\n",
             "expected-ownership": b"123:456\n",
@@ -638,6 +697,11 @@ with TemporaryDirectory() as directory:
             binary = tar.getmember(f"metadata/{binary_name}")
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
+
+        invalid = run(image, "invalid-checks", b"new-file\nnew-null\ntail\n")
+        assert invalid.endswith(b"invalid options passed\n$ exit\nconsole: stopped\n"), (image, invalid[:2000])
+        assert b"invalid archive pathname encoding or length" in invalid, (image, invalid[:2000])
+        assert b"replace link target tail\\x00discard? " in invalid, (image, invalid[:2000])
 
         before, separator, data = run(image, "global-options-checks").partition(b"GLOBAL_INITIAL_START\n")
         assert separator and b"cannot write archive member" in before, (image, before[:2000])

@@ -69,6 +69,10 @@ impl<'a> Extractor<'a> {
         })
     }
 
+    pub fn name_limits(&self) -> (usize, usize) {
+        super::invalid::limits(self.root.0)
+    }
+
     pub fn newer_than_destination(&self, member: &Member) -> bool {
         clean(&member.name, false)
             .and_then(|name| {

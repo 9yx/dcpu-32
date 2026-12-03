@@ -11,6 +11,8 @@ mod cpio;
 mod create;
 #[path = "pax/extract.rs"]
 mod extract;
+#[path = "pax/invalid.rs"]
+mod invalid;
 #[path = "common/lines.rs"]
 #[allow(dead_code)]
 mod lines;
@@ -63,6 +65,7 @@ struct Options {
     substitutions: Vec<rename::Rule>,
     keep: bool,
     interactive: bool,
+    invalid: invalid::Policy,
     link_copy: bool,
     link_data: bool,
     extension_name: Option<Vec<u8>>,
@@ -145,6 +148,10 @@ impl Options {
                                         keyword.strip_prefix(b"globexthdr.name=")
                                     {
                                         options.global_name = Some(template.to_vec());
+                                    } else if let Some(action) = keyword.strip_prefix(b"invalid=") {
+                                        options.invalid = invalid::Policy::parse(action).ok_or(
+                                            b"unsupported invalid naming policy".as_slice(),
+                                        )?;
                                     } else if keyword.trim_ascii_end() == b"linkdata" {
                                         options.link_data = true;
                                     } else {
@@ -413,6 +420,7 @@ fn read_archive(
     } else {
         None
     };
+    let limits = extractor.as_ref().map(Extractor::name_limits);
     let mut matched = vec![false; patterns.len()];
     let mut directories = Vec::<Vec<u8>>::new();
     let mut links = BTreeMap::<LinkKey, (Vec<u8>, create::Identity)>::new();
@@ -443,6 +451,18 @@ fn read_archive(
         if !eligible || selected == options.invert || !naming.apply(&mut member)? {
             reader.payload(member.size, None)?;
         } else if let Some(extractor) = &mut extractor {
+            let (component, symlink) = limits.ok_or(EINVAL)?;
+            match options
+                .invalid
+                .prepare(Some(&reader), &mut member, component, symlink, naming)?
+            {
+                invalid::Outcome::Use => {}
+                outcome => {
+                    failed |= matches!(outcome, invalid::Outcome::Reject);
+                    reader.payload(member.size, None)?;
+                    continue;
+                }
+            }
             if options.owner {
                 tar::named_owner(
                     &mut member,
@@ -648,6 +668,8 @@ fn copy_tree(
     let delete_mtime = tar::deleted(&options.fields.delete, b"mtime");
     let assign_fields = !options.fields.defaults.is_empty() || !options.fields.forced.is_empty();
     let mut extractor = Extractor::new(destination, options)?;
+    let (component, symlink) = extractor.name_limits();
+    let mut invalid_name = false;
     let mut walker = Walker::new(options, [Some(identity(&stat(destination)?)), None], true);
     paths(operands, |path| {
         walker.walk(path, &mut |member, source, origin| {
@@ -667,6 +689,17 @@ fn copy_tree(
             }
             if assign_fields {
                 tar::copy_fields(member.to_mut(), &options.fields)?;
+            }
+            // A native source name is already in the guest filesystem's byte encoding.
+            if !invalid::native_valid(&member, component, symlink) {
+                let prepared =
+                    options
+                        .invalid
+                        .prepare(None, member.to_mut(), component, symlink, naming)?;
+                if !matches!(prepared, invalid::Outcome::Use) {
+                    invalid_name |= matches!(prepared, invalid::Outcome::Reject);
+                    return Ok(false);
+                }
             }
             let installed =
                 extractor.receive(&member, Some(origin), |out| match (source, out) {
@@ -689,7 +722,7 @@ fn copy_tree(
         })
     })?;
     extractor.finish();
-    if extractor.failed || walker.failed {
+    if extractor.failed || walker.failed || invalid_name {
         Err(EIO)
     } else {
         Ok(())
