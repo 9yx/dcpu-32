@@ -35,6 +35,10 @@ _Static_assert(_Generic(&htons, uint16_t (*)(uint16_t): 1, default: 0) &&
                _Generic(&ntohl, uint32_t (*)(uint32_t): 1, default: 0), "netinet byte order ABI");
 #include <unistd.h>
 #include <math.h>
+#include <fenv.h>
+_Static_assert(_Generic(FE_DFL_ENV, const fenv_t *: 1, default: 0) &&
+               _Generic(&fegetexceptflag, int (*)(fexcept_t *, int): 1, default: 0) &&
+               _Generic(&feupdateenv, int (*)(const fenv_t *): 1, default: 0), "fenv ABI");
 _Static_assert(_Generic(&j0, double (*)(double): 1, default: 0) &&
                _Generic(&j1, double (*)(double): 1, default: 0) &&
                _Generic(&jn, double (*)(int, double): 1, default: 0) &&
@@ -1047,13 +1051,15 @@ mkdir -p "$tmp/wordexp-root/bin" "$tmp/wordexp-root/wordexp"
 install -m 755 "$bins/sh" "$tmp/wordexp-root/bin/sh"
 touch "$tmp/wordexp-root/wordexp/a.dat" "$tmp/wordexp-root/wordexp/b.dat"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/wordexp-root" -cf "$tmp/wordexp.ustar" bin wordexp
-for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/memory-lock.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/memory-lock.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/fenv.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
     frontend=armv7-unknown-none-eabi
     # wasm32 emits byval arguments for datum, matching the DCPU-32 C ABI.
     if [ "$name" = ndbm ]; then frontend=wasm32-unknown-unknown; fi
+    # i386 Clang emits constrained operations for FENV_ACCESS. Code generation remains DCPU-32.
+    if [ "$name" = fenv ]; then frontend=i386-unknown-none; fi
     "${CLANG:-$bindir/clang}" -target "$frontend" -ffreestanding -fno-builtin \
         -nostdinc -I"$root/os/user/include" -std=c17 -Wall -Werror -O1 -S -emit-llvm \
         "$source" -o "$tmp/frontend.ll"

@@ -14,6 +14,7 @@ mod directory;
 mod entropy;
 mod environment;
 mod exec;
+mod fenv;
 mod glob;
 mod float_parse;
 mod fmtmsg;
