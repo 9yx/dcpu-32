@@ -17,7 +17,19 @@ use dcpu32_user::{
     stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG},
 };
 
-pub(super) struct ListFormat(Vec<Item>);
+const FILE_DATA: &[u8] = b"c_filedata";
+
+pub(super) struct ListFormat {
+    items: Vec<Item>,
+    payload: Payload,
+}
+
+#[derive(Clone, Copy)]
+enum Payload {
+    Unused,
+    Once { index: usize, limit: u64 },
+    Replay(u64),
+}
 
 enum Item {
     Literal(Vec<u8>),
@@ -65,17 +77,52 @@ impl ListFormat {
         if !literal.is_empty() {
             items.push(Item::Literal(literal));
         }
-        Ok(Self(items))
+        let mut payload = Payload::Unused;
+        for (index, item) in items.iter().enumerate() {
+            if let Item::Conversion { spec, key, kind } = item {
+                if let Some(limit) = data_limit(*spec, key, *kind) {
+                    payload = match payload {
+                        Payload::Unused
+                            if key.as_slice() == FILE_DATA && matches!(kind, b's' | b'c') =>
+                        {
+                            Payload::Once { index, limit }
+                        }
+                        Payload::Unused => Payload::Replay(limit),
+                        Payload::Once {
+                            limit: previous, ..
+                        }
+                        | Payload::Replay(previous) => Payload::Replay(previous.max(limit)),
+                    };
+                }
+            }
+        }
+        Ok(Self { items, payload })
+    }
+
+    pub fn uses_file_data(&self) -> bool {
+        !matches!(self.payload, Payload::Unused)
     }
 
     pub fn write(
         &self,
-        reader: &Reader<'_>,
+        reader: &mut Reader<'_>,
         member: &Member,
         timezone: &[u8],
+        original_link: Option<&[u8]>,
     ) -> Result<bool, u32> {
+        let mut consumed = false;
+        let bytes = match (&mut *reader, self.payload) {
+            (Reader::Cpio(_), _) if member.kind == Kind::Symlink => {
+                Cow::Borrowed(original_link.unwrap_or(&member.target))
+            }
+            (Reader::Cpio(reader), Payload::Replay(limit)) => {
+                consumed = true;
+                Cow::Owned(reader.payload_prefix(member.size, limit)?)
+            }
+            _ => Cow::Borrowed(b"".as_slice()),
+        };
         let mut valid = true;
-        for item in &self.0 {
+        for (index, item) in self.items.iter().enumerate() {
             let (spec, key, kind) = match item {
                 Item::Literal(bytes) => {
                     write_all(1, bytes)?;
@@ -83,17 +130,35 @@ impl ListFormat {
                 }
                 Item::Conversion { spec, key, kind } => (spec, key, kind),
             };
+            if let (Reader::Cpio(cpio), Payload::Once { index: at, limit }) =
+                (&mut *reader, self.payload)
+            {
+                if index == at && member.kind != Kind::Symlink {
+                    let count = member.size.min(limit);
+                    spec.stream_text(count, &mut |bytes: &[u8]| write_all(1, bytes), || {
+                        cpio.payload(count, Some(1))
+                    })?;
+                    cpio.payload(member.size - count, None)?;
+                    consumed = true;
+                    continue;
+                }
+            }
             let mut spec = *spec;
+            let entry = Entry {
+                reader,
+                member,
+                payload: &bytes,
+            };
             let value = match kind {
-                b'M' => Cow::Owned(permissions(mode(reader, member, key)?).to_vec()),
-                b'T' => Cow::Owned(date(reader, member, key, timezone)?.into_bytes()),
-                b'F' | b'L' => pathname(reader, member, key, *kind),
-                b'D' if matches!(mode(reader, member, b"")? & S_IFMT, S_IFBLK | S_IFCHR) => {
+                b'M' => Cow::Owned(permissions(mode(&entry, key)?).to_vec()),
+                b'T' => Cow::Owned(date(&entry, key, timezone)?.into_bytes()),
+                b'F' | b'L' => pathname(&entry, key, *kind),
+                b'D' if matches!(mode(&entry, b"")? & S_IFMT, S_IFBLK | S_IFCHR) => {
                     spec = spec.conversion(b's').map_err(|_| EINVAL)?;
-                    Cow::Owned(device(reader, member)?.into_bytes())
+                    Cow::Owned(device(&entry)?.into_bytes())
                 }
                 b'D' if key.is_empty() => Cow::Borrowed(b" ".as_slice()),
-                _ => argument(reader, member, key, *kind)?,
+                _ => argument(&entry, key, *kind)?,
             };
             let mut error = None;
             let stop = spec
@@ -115,18 +180,43 @@ impl ListFormat {
                 break;
             }
         }
+        if !consumed {
+            reader.payload(member.size, None)?;
+        }
         write_all(1, b"\n")?;
         Ok(valid)
     }
 }
 
-fn argument<'a>(
-    reader: &'a Reader<'_>,
+fn data_limit(spec: Spec, key: &[u8], kind: u8) -> Option<u64> {
+    if kind == b'T' && key.split(|&byte| byte == b'=').next() == Some(FILE_DATA)
+        || matches!(kind, b'F' | b'L')
+            && key.split(|&byte| byte == b',').any(|key| key == FILE_DATA)
+    {
+        return Some(u64::MAX);
+    }
+    (key == FILE_DATA).then(|| spec.text_limit().unwrap_or(u64::MAX))
+}
+
+struct Entry<'a, 'r> {
+    reader: &'a Reader<'r>,
     member: &'a Member,
-    key: &[u8],
-    kind: u8,
-) -> Result<Cow<'a, [u8]>, u32> {
-    let value = reader.keyword(member, key).unwrap_or_default();
+    payload: &'a [u8],
+}
+
+impl<'a> Entry<'a, '_> {
+    fn keyword(&self, key: &[u8]) -> Option<&'a [u8]> {
+        if key == FILE_DATA && matches!(self.reader, Reader::Cpio(_)) {
+            Some(self.payload)
+        } else {
+            self.reader.keyword(self.member, key)
+        }
+    }
+}
+
+fn argument<'a>(entry: &Entry<'a, '_>, key: &[u8], kind: u8) -> Result<Cow<'a, [u8]>, u32> {
+    let value = entry.keyword(key).unwrap_or_default();
+    let reader = entry.reader;
     if !matches!(kind, b'd' | b'i' | b'o' | b'u' | b'x' | b'X' | b'D') {
         return Ok(Cow::Borrowed(value));
     }
@@ -184,18 +274,14 @@ fn keyword<'a>(input: &mut &'a [u8]) -> Result<Option<&'a [u8]>, ()> {
     Ok(Some(&rest[..close]))
 }
 
-fn pathname<'a>(
-    reader: &'a Reader<'_>,
-    member: &'a Member,
-    keys: &[u8],
-    kind: u8,
-) -> Cow<'a, [u8]> {
+fn pathname<'a>(entry: &Entry<'a, '_>, keys: &[u8], kind: u8) -> Cow<'a, [u8]> {
+    let member = entry.member;
     let path = if keys.is_empty() {
         Cow::Borrowed(member.name.as_slice())
     } else {
         let fields = keys
             .split(|&byte| byte == b',')
-            .filter_map(|key| reader.keyword(member, key))
+            .filter_map(|key| entry.keyword(key))
             .filter(|value| !value.is_empty())
             .collect::<Vec<_>>();
         Cow::Owned(fields.join(&b'/'))
@@ -206,11 +292,12 @@ fn pathname<'a>(
     path
 }
 
-fn mode(reader: &Reader<'_>, member: &Member, key: &[u8]) -> Result<u32, u32> {
+fn mode(entry: &Entry<'_, '_>, key: &[u8]) -> Result<u32, u32> {
+    let member = entry.member;
     let stored = if key.is_empty() {
         member.mode
     } else {
-        tar::octal(reader.keyword(member, key).unwrap_or_default())? as u32
+        tar::octal(entry.keyword(key).unwrap_or_default())? as u32
     };
     if stored & S_IFMT != 0 {
         return Ok(stored);
@@ -220,45 +307,40 @@ fn mode(reader: &Reader<'_>, member: &Member, key: &[u8]) -> Result<u32, u32> {
         Kind::Symlink => S_IFLNK,
         Kind::Fifo => S_IFIFO,
         Kind::File | Kind::Hardlink => S_IFREG,
-        Kind::Unsupported => match reader.keyword(member, b"typeflag") {
+        Kind::Unsupported => match entry.keyword(b"typeflag") {
             Some(b"3") => S_IFCHR,
             Some(b"4") => S_IFBLK,
-            _ => {
-                reader
-                    .keyword(member, b"c_mode")
-                    .map_or(Ok(0), tar::octal)? as u32
-                    & S_IFMT
-            }
+            _ => entry.keyword(b"c_mode").map_or(Ok(0), tar::octal)? as u32 & S_IFMT,
         },
     };
     Ok(stored | kind)
 }
 
-fn device(reader: &Reader<'_>, member: &Member) -> Result<String, u32> {
-    if let Some(raw) = reader.keyword(member, b"c_rdev") {
+fn device(entry: &Entry<'_, '_>) -> Result<String, u32> {
+    if let Some(raw) = entry.keyword(b"c_rdev") {
         return Ok(format!("{}", tar::octal(raw)?));
     }
-    let major = tar::octal(reader.keyword(member, b"devmajor").unwrap_or_default())?;
-    let minor = tar::octal(reader.keyword(member, b"devminor").unwrap_or_default())?;
+    let major = tar::octal(entry.keyword(b"devmajor").unwrap_or_default())?;
+    let minor = tar::octal(entry.keyword(b"devminor").unwrap_or_default())?;
     Ok(format!("{major},{minor}"))
 }
 
-fn date(reader: &Reader<'_>, member: &Member, key: &[u8], timezone: &[u8]) -> Result<String, u32> {
+fn date(entry: &Entry<'_, '_>, key: &[u8], timezone: &[u8]) -> Result<String, u32> {
     let (key, pattern) = match key.iter().position(|&byte| byte == b'=') {
         Some(split) => (&key[..split], &key[split + 1..]),
         None => (key, b"%b %e %H:%M %Y".as_slice()),
     };
     let checked_key = if key.is_empty() { b"mtime" } else { key };
-    if reader.removed(checked_key) {
+    if entry.reader.removed(checked_key) {
         return Ok(String::new());
     }
     let epoch = match key {
-        b"" | b"mtime" => Some(member.mtime.tv_sec),
-        b"atime" => member.atime.map(|time| time.tv_sec),
-        _ => match reader.extended(key) {
+        b"" | b"mtime" => Some(entry.member.mtime.tv_sec),
+        b"atime" => entry.member.atime.map(|time| time.tv_sec),
+        _ => match entry.reader.extended(key) {
             Some(bytes) => Some(tar::time(bytes)?.tv_sec),
-            None => reader
-                .keyword(member, key)
+            None => entry
+                .keyword(key)
                 .map(tar::octal)
                 .transpose()?
                 .map(|time| time as i64),

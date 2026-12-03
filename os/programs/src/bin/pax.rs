@@ -448,6 +448,14 @@ fn read_archive(
             }
         }
         selected |= directories.iter().any(|dir| name.starts_with(dir));
+        let original_link = (options
+            .list_format
+            .as_ref()
+            .is_some_and(listopt::ListFormat::uses_file_data)
+            && matches!(reader, Reader::Cpio(_))
+            && member.kind == Kind::Symlink
+            && !options.substitutions.is_empty())
+        .then(|| member.target.clone());
         if !eligible || selected == options.invert || !naming.apply(&mut member)? {
             reader.payload(member.size, None)?;
         } else if let Some(extractor) = &mut extractor {
@@ -520,11 +528,12 @@ fn read_archive(
             }
         } else {
             if let Some(format) = &options.list_format {
-                failed |= !format.write(&reader, &member, timezone)?;
+                failed |=
+                    !format.write(&mut reader, &member, timezone, original_link.as_deref())?;
             } else {
                 list(&member, options.verbose)?;
+                reader.payload(member.size, None)?;
             }
-            reader.payload(member.size, None)?;
         }
     }
     for (pattern, found) in patterns.iter().zip(matched) {

@@ -7,7 +7,7 @@ use super::{
 };
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use dcpu32_user::{
-    EINVAL, EOVERFLOW, PATH_MAX,
+    EINVAL, ENOMEM, EOVERFLOW, PATH_MAX,
     stat::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Timespec},
 };
 
@@ -122,6 +122,26 @@ impl Reader {
     pub fn payload(&mut self, size: u64, output: Option<i32>) -> Result<(), u32> {
         stream::copy(self.fd, output, size)?;
         self.advance(size)
+    }
+
+    pub fn payload_prefix(&mut self, size: u64, limit: u64) -> Result<Vec<u8>, u32> {
+        let mut bytes = Vec::new();
+        let wanted = size.min(limit);
+        if wanted > isize::MAX as u64 {
+            return Err(EOVERFLOW);
+        }
+        let mut left = wanted;
+        let mut block = [0; 8192];
+        while left > 0 {
+            let count = left.min(block.len() as u64) as usize;
+            stream::exact(self.fd, &mut block[..count])?;
+            bytes.try_reserve(count).map_err(|_| ENOMEM)?;
+            bytes.extend_from_slice(&block[..count]);
+            left -= count as u64;
+        }
+        stream::copy(self.fd, None, size - wanted)?;
+        self.advance(size)?;
+        Ok(bytes)
     }
 
     fn advance(&mut self, size: u64) -> Result<(), u32> {

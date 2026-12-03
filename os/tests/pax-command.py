@@ -222,6 +222,23 @@ printf 'linkdata passed\n'
 """
 
 
+filedata_script = rb"""set -e
+cd /tmp
+cat /input.cpio | pax -o 'listopt=[%(c_filedata)12.8s]%(c_name)s' package/sub/file package/link >prefix
+cmp prefix /filedata-prefix
+cat /input.cpio | pax -o 'listopt=%(c_filedata)s' package/sub/file >raw
+cmp raw /filedata-raw
+cat /input.cpio | pax -o 'listopt=%(c_filedata).2s/%(c_filedata)c/%(c_filedata)-10.8s' package/sub/file >replay
+cmp replay /filedata-replay
+pax -o 'listopt=%(c_filedata)d:%(c_filedata)s:%(c_name,c_filedata)F' -f /data-fields.cpio number >mixed
+cmp mixed /filedata-mixed
+pax -o 'listopt=%(c_filedata)b' -f /data-fields.cpio escape >escapes
+cmp escapes /filedata-escapes
+pax -s '#file$#item#S' -o 'listopt=%(c_filedata)s|%L' -f /input.cpio package/link >literal-link
+cmp literal-link /filedata-link
+printf 'filedata passed\n'
+"""
+
 listopt_script = rb"""set -e
 cd /tmp
 cat /input.tar | pax -o 'listopt=%(size)0' -o 'listopt=5d\t%.1M\t%(mtime=%Y-%m-%d)T\t%F' tree/sub/file >fields
@@ -625,6 +642,16 @@ with TemporaryDirectory() as directory:
             "linkdata-checks": linkdata_script,
             "forward-link.tar": fixture(tarfile.PAX_FORMAT, forward_link),
             "empty": b"",
+            "filedata-checks": filedata_script,
+            "data-fields.cpio": odc("number", 0o100644, 1, b"42")
+            + odc("escape", 0o100644, 2, b"\\0141\\n")
+            + odc("TRAILER!!!", 0, 0),
+            "filedata-prefix": b"[    pax data]package/sub/file\n[    sub/file]package/link\n",
+            "filedata-raw": payload + b"\n",
+            "filedata-replay": b"pa/p/pax data  \n",
+            "filedata-mixed": b"42:42:number/42\n",
+            "filedata-escapes": b"a\n\n",
+            "filedata-link": b"sub/file|package/link -> sub/item\n",
             "listopt-checks": listopt_script,
             "list-fields": f"{len(payload):05d}\t-\t1970-01-01\ttree/sub/file\n".encode(),
             "list-paths": f"tree/sub/file\ntree/{component}\n".encode(),
@@ -774,6 +801,9 @@ with TemporaryDirectory() as directory:
         listing = run(image, "listopt-checks")
         assert b"invalid listopt format" in listing, (image, listing[:2000])
         assert listing.endswith(b"listopt passed\n$ exit\nconsole: stopped\n"), (image, listing[:2000])
+
+        data_listing = run(image, "filedata-checks")
+        assert data_listing.endswith(b"filedata passed\n$ exit\nconsole: stopped\n"), (image, data_listing[:2000])
 
         responses = b"renamed\n\n\n.\nlinked-file\n.\n copy name\n\x04"
         before, separator, data = run(image, "interactive-checks", responses).partition(b"INTERACTIVE_START\n")

@@ -115,6 +115,24 @@ impl Spec {
         Ok(self)
     }
 
+    /// Largest input prefix used by a string or character conversion.
+    pub fn text_limit(self) -> Option<u64> {
+        match self.kind {
+            b'c' => Some(1),
+            b's' => Some(self.field.precision.map_or(u64::MAX, |precision| precision as u64)),
+            _ => None,
+        }
+    }
+
+    /// Format a text field whose length is known without buffering its bytes.
+    pub fn stream_text<E>(
+        self, length: u64, output: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+        body: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let width_length = usize::try_from(length).unwrap_or(usize::MAX);
+        self.field.render(b"", width_length, false, output, |_| body())
+    }
+
     /// Format a single argument. A true result denotes the %b stop escape.
     pub fn write(
         self, arg: &[u8], output: &mut Output<'_>, invalid: &mut dyn FnMut(&[u8]),
