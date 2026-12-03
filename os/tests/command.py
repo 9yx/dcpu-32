@@ -20,6 +20,10 @@ command -v printf
 command -V pwd
 command -V export
 command -v if
+type if export echo pwd printf type
+PATH=/missing type printf pwd
+printf 'type-miss=%s\n' "$?"
+command -v type
 PATH=/missing command -v printf
 printf 'query-miss=%s\n' "$?"
 PATH=/missing command -pv printf
@@ -130,6 +134,16 @@ eval-pipe
 pwd is a shell builtin
 export is a special shell builtin
 if
+if is a reserved word
+export is a special shell builtin
+echo is a shell function
+pwd is a shell builtin
+printf is an executable at /bin/printf
+type is a shell builtin
+type: printf: not found
+pwd is a shell builtin
+type-miss=1
+type
 query-miss=1
 /bin/printf
 standard

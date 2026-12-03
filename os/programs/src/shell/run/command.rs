@@ -28,14 +28,9 @@ impl Shell<'_> {
             args.next();
         };
         if let Some(query) = query {
-            let view = self.variables.view();
-            let view = if let Some(edits) = temporary { view.with(edits) } else { view };
-            let path = super::exec::command_path(view.value(b"PATH"), standard_path);
-            let mut failed = utility.is_none();
-            for name in utility.into_iter().chain(args) {
-                failed |= describe(name, path, query).is_err();
-            }
-            return self.builtin_result(u8::from(failed), false);
+            let status = self.describe_commands(b"command", utility.into_iter().chain(args),
+                                                standard_path, query, temporary);
+            return self.builtin_result(status, false);
         }
         let Some(utility) = utility else { return self.builtin_result(0, false) };
         if is_builtin(utility) {
@@ -69,6 +64,29 @@ impl Shell<'_> {
         }
         let work = Work::Utility { name: utility, args: &operands[..count], standard_path, temporary };
         self.launch_pipeline(work, utility, false, interactive, None)
+    }
+
+    pub(super) fn type_builtin<'a>(
+        &self, args: impl Iterator<Item = &'a [u8]>, temporary: Option<&Edits>,
+    ) -> u8 {
+        let mut args = args.peekable();
+        args.next_if_eq(&b"--".as_slice());
+        self.describe_commands(b"type", args, false, Query::Verbose, temporary)
+    }
+
+    fn describe_commands<'a>(
+        &self, utility: &[u8], args: impl Iterator<Item = &'a [u8]>, standard_path: bool,
+        query: Query, temporary: Option<&Edits>,
+    ) -> u8 {
+        let view = self.variables.view();
+        let view = if let Some(edits) = temporary { view.with(edits) } else { view };
+        let path = super::exec::command_path(view.value(b"PATH"), standard_path);
+        let mut args = args.peekable();
+        let mut failed = args.peek().is_none();
+        for name in args {
+            failed |= describe(utility, name, path, query).is_err();
+        }
+        u8::from(failed)
     }
 }
 
@@ -108,7 +126,7 @@ pub(super) fn keeps_redirects<'a>(arguments: impl Iterator<Item = &'a [u8]>) -> 
     }
 }
 
-fn describe(name: &[u8], path: &[u8], query: Query) -> Result<(), ()> {
+fn describe(utility: &[u8], name: &[u8], path: &[u8], query: Query) -> Result<(), ()> {
     let kind: &[u8] = if reserved(name) {
         b" is a reserved word"
     } else if is_special_builtin(name) {
@@ -121,7 +139,7 @@ fn describe(name: &[u8], path: &[u8], query: Query) -> Result<(), ()> {
         let mut buffer = [0; PATH_MAX];
         let Some(length) = executable(name, path, &mut buffer) else {
             if query == Query::Verbose {
-                diagnostic(b"command", name, b"not found");
+                diagnostic(utility, name, b"not found");
             }
             return Err(());
         };

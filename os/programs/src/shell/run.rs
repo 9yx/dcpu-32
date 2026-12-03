@@ -1045,6 +1045,7 @@ impl Shell<'_> {
             b"eval" => return self.eval(args, interactive, !interactive),
             b"exec" => return self.exec_builtin(args, interactive, !interactive, temporary),
             b"command" => return self.command_builtin(args, terminal, temporary, interactive, false),
+            b"type" => self.type_builtin(args, temporary),
             b"return" => return self.return_from_call(args, interactive),
             b"read" => {
                 let status = read::run(args, self, temporary);
@@ -1662,7 +1663,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[" | b"command")
+    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[" | b"command" | b"type")
         || is_special_builtin(name)
 }
 
