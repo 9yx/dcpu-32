@@ -2,6 +2,9 @@
 
 use crate::select::Timeval;
 
+#[cfg(target_arch = "dcpu32")]
+pub(crate) mod database;
+
 pub const EMPTY: i16 = 0;
 pub const BOOT_TIME: i16 = 2;
 pub const NEW_TIME: i16 = 3;
@@ -80,6 +83,16 @@ impl Utmpx {
     pub(crate) fn matches_line(self, line: [u8; 32]) -> bool {
         login_record(self.ut_type) && text(&self.ut_line) == text(&line)
     }
+
+    pub(crate) fn matches_session(&self, session: i32, path: &[u8]) -> bool {
+        let line = text(&self.ut_line);
+        self.ut_type == USER_PROCESS && self.ut_pid == session
+            && line.strip_prefix(b"/dev/").unwrap_or(line) == path.strip_prefix(b"/dev/").unwrap_or(path)
+    }
+
+    pub(crate) fn login_name(&self) -> &[u8] {
+        text(&self.ut_user)
+    }
 }
 
 pub(crate) const fn process_record(kind: i16) -> bool {
@@ -123,5 +136,20 @@ mod tests {
         record.ut_type = BOOT_TIME;
         assert!(record.matches_id(BOOT_TIME, *b"none"));
         assert!(!record.matches_id(EMPTY, *b"none"));
+    }
+
+    #[test]
+    fn login_identity_matches_an_active_session_and_its_device() {
+        let mut record = Utmpx { ut_type: USER_PROCESS, ut_pid: 37, ..Utmpx::EMPTY };
+        record.ut_line[..5].copy_from_slice(b"pts/1");
+        record.ut_user[..5].copy_from_slice(b"alias");
+        assert_eq!(record.login_name(), b"alias");
+        assert!(record.matches_session(37, b"/dev/pts/1"));
+        assert!(!record.matches_session(38, b"/dev/pts/1"));
+        assert!(!record.matches_session(37, b"/dev/pts/10"));
+        record.ut_line[..10].copy_from_slice(b"/dev/pts/1");
+        assert!(record.matches_session(37, b"/dev/pts/1"));
+        record.ut_type = DEAD_PROCESS;
+        assert!(!record.matches_session(37, b"/dev/pts/1"));
     }
 }

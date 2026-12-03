@@ -1,19 +1,20 @@
-//! Login identity for the initial console session.
+//! Login identity associated with the caller's controlling terminal.
 
 use crate::{
     config::LOGIN_NAME_MAX,
     stat::{S_IFMT, S_IFREG},
-    close, ctermid, fstat, getsid, open, read, ENOENT, ENOTTY, ENXIO, ERANGE, O_NOFOLLOW,
-    O_NONBLOCK, O_RDONLY,
+    utmpx::database::Database,
+    close, ctermid, fstat, getsid, open, read, tcgetsid, ttyname, ENODEV, ENOENT, ENOTTY, ENXIO,
+    ERANGE, O_CLOEXEC, O_CLOFORK, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, TTY_NAME_MAX,
 };
 
 const BOOT_CONSOLE_SESSION: i32 = 1;
 const RECORD: &[u8] = b"/etc/console-login";
 
 pub(crate) fn read_name(buffer: &mut [u8; LOGIN_NAME_MAX + 1]) -> Result<&[u8], u32> {
-    ctermid().map_err(|error| if error == ENOTTY { ENXIO } else { error })?;
+    let terminal = ctermid().map_err(no_terminal)?;
     if getsid(0)? != BOOT_CONSOLE_SESSION {
-        return Err(ENOENT);
+        return read_session_name(terminal.to_bytes(), buffer);
     }
 
     let fd = open(RECORD, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)?;
@@ -37,7 +38,37 @@ pub(crate) fn read_name(buffer: &mut [u8; LOGIN_NAME_MAX + 1]) -> Result<&[u8], 
     closed?;
 
     let record = &buffer[..length];
-    let name = record.strip_suffix(b"\n").unwrap_or(record);
+    checked_name(record.strip_suffix(b"\n").unwrap_or(record))
+}
+
+fn read_session_name<'a>(terminal: &[u8], buffer: &'a mut [u8]) -> Result<&'a [u8], u32> {
+    let fd = open(terminal, O_RDONLY | O_NOCTTY | O_CLOEXEC | O_CLOFORK).map_err(no_terminal)?;
+    let result = (|| {
+        let session = tcgetsid(fd).map_err(no_terminal)?;
+        let mut path = [0; TTY_NAME_MAX];
+        let path = ttyname(fd, &mut path).map_err(no_terminal)?;
+        let (_, record) = Database::open(false)?
+            .find(0, |entry| entry.matches_session(session, path.to_bytes()))?
+            .ok_or(ENOENT)?;
+        let name = checked_name(record.login_name())?;
+        // The last master may have closed while the accounting file was read.
+        if tcgetsid(fd).map_err(no_terminal)? != session {
+            return Err(ENXIO);
+        }
+        buffer[..name.len()].copy_from_slice(name);
+        Ok(name.len())
+    })();
+    let closed = close(fd);
+    let length = result?;
+    closed?;
+    Ok(&buffer[..length])
+}
+
+fn no_terminal(error: u32) -> u32 {
+    if matches!(error, ENOTTY | ENODEV) { ENXIO } else { error }
+}
+
+fn checked_name(name: &[u8]) -> Result<&[u8], u32> {
     if name.is_empty()
         || name.len() >= LOGIN_NAME_MAX
         || !name

@@ -15,6 +15,7 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <utmpx.h>
 
 #define CHECK(condition) do { if (!(condition)) _Exit(__LINE__); } while (0)
 
@@ -41,6 +42,55 @@ static void *check_slave_name(void *payload) {
     char name[TTY_NAME_MAX];
     return ttyname_r(fd, name, sizeof name) == 0 && strncmp(name, "/dev/pts/", 9) == 0
         ? payload : NULL;
+}
+
+static void check_pty_login(const char *path) {
+    struct utmpx record = {0};
+    record.ut_type = USER_PROCESS;
+    record.ut_pid = getppid();
+    memcpy(record.ut_id, "old", sizeof "old");
+    strcpy(record.ut_line, path);
+    strcpy(record.ut_user, "stale");
+    setutxent();
+    CHECK(pututxline(&record) != NULL);
+
+    char name[LOGIN_NAME_MAX];
+    CHECK(getlogin_r(name, sizeof name) == ENOENT);
+    record.ut_pid = getsid(0);
+    memcpy(record.ut_id, "pty", sizeof "pty");
+    strcpy(record.ut_line, path + sizeof "/dev/" - 1);
+    strcpy(record.ut_user, "operator");
+    CHECK(pututxline(&record) != NULL);
+
+    setutxent();
+    struct utmpx *entry = getutxent();
+    CHECK(entry && strcmp(entry->ut_user, "stale") == 0);
+    name[0] = '!';
+    errno = EBUSY;
+    CHECK(getlogin_r(name, sizeof "operator" - 1) == ERANGE && name[0] == '!' && errno == EBUSY);
+    CHECK(getlogin_r(name, sizeof "operator") == 0 && strcmp(name, "operator") == 0 && errno == EBUSY);
+    char *shared = getlogin();
+    CHECK(shared && strcmp(shared, "operator") == 0);
+    CHECK(strcmp(entry->ut_user, "stale") == 0);
+    entry = getutxent();
+    CHECK(entry && strcmp(entry->ut_user, "operator") == 0);
+
+    pid_t caller = fork();
+    CHECK(caller >= 0);
+    if (caller == 0) {
+        int null = open("/dev/null", O_RDWR);
+        CHECK(null >= 0 && dup2(null, 0) == 0 && dup2(null, 1) == 1 && dup2(null, 2) == 2);
+        CHECK(close(null) == 0 && setuid(17) == 0);
+        CHECK(getlogin_r(name, sizeof name) == 0 && strcmp(name, "operator") == 0);
+        CHECK(setsid() == getpid() && getlogin_r(name, sizeof name) == ENXIO);
+        _Exit(0);
+    }
+    int status;
+    CHECK(waitpid(caller, &status, 0) == caller && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    record.ut_type = DEAD_PROCESS;
+    CHECK(pututxline(&record) != NULL);
+    CHECK(getlogin_r(name, sizeof name) == ENOENT);
+    endutxent();
 }
 
 static void check_background_pty(int slave, int alias) {
@@ -130,6 +180,7 @@ static void check_controlling_pty(void) {
         CHECK(tcgetsid(alias) == getsid(0));
         CHECK(tcsetpgrp(alias, getppid()) == -1 && errno == EPERM);
         CHECK(tcsetpgrp(alias, 0) == -1 && errno == EINVAL);
+        check_pty_login(path);
         check_background_pty(slave, alias);
         struct termios attrs;
         CHECK(tcgetattr(slave, &attrs) == 0);
