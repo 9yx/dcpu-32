@@ -25,6 +25,66 @@ static void reap(int signal)
         aio_error(&request) == 0 && aio_return(&request) == 6;
 }
 
+static void check_list(int fd)
+{
+    char bytes[6];
+    struct aiocb read = {
+        .aio_fildes = fd, .aio_offset = 4, .aio_buf = bytes, .aio_nbytes = sizeof(bytes),
+        .aio_lio_opcode = LIO_READ,
+    };
+    struct aiocb invalid = read;
+    invalid.aio_fildes = -1;
+    struct aiocb noop = { .aio_fildes = -1, .aio_lio_opcode = LIO_NOP };
+    struct aiocb *mixed[] = { &invalid, NULL, &noop, &read };
+    struct sigevent ignored = { .sigev_notify = SIGEV_SIGNAL };
+    errno = 0;
+    CHECK(lio_listio(LIO_WAIT, mixed, 4, &ignored) == -1 && errno == EIO);
+    CHECK(aio_error(&invalid) == EBADF && aio_return(&invalid) == -1);
+    CHECK(aio_error(&read) == 0 && aio_return(&read) == sizeof(bytes));
+    CHECK(memcmp(bytes, "async!", sizeof(bytes)) == 0);
+
+    invalid.aio_lio_opcode = -1;
+    errno = 0;
+    CHECK(lio_listio(LIO_NOWAIT, mixed, 4, NULL) == -1 && errno == EINVAL);
+    CHECK(aio_error(&read) == -1 && errno == EINVAL);
+
+    struct aiocb pending[8];
+    char buffers[8][6];
+    struct aiocb *batch[8];
+    for (size_t i = 0; i < 8; ++i) {
+        pending[i] = read;
+        pending[i].aio_buf = buffers[i];
+        batch[i] = &pending[i];
+    }
+    struct sigevent none = { .sigev_notify = SIGEV_NONE };
+    CHECK(lio_listio(LIO_NOWAIT, batch, 8, &none) == 0);
+    struct aiocb *extra[] = { &read };
+    errno = 0;
+    CHECK(lio_listio(LIO_NOWAIT, extra, 1, NULL) == -1 && errno == EAGAIN);
+    CHECK(aio_error(&read) == -1 && errno == EINVAL);
+    for (size_t i = 0; i < 8; ++i) {
+        const struct aiocb *waiting[] = { batch[i] };
+        CHECK(aio_suspend(waiting, 1, NULL) == 0);
+        CHECK(aio_error(batch[i]) == 0 && aio_return(batch[i]) == sizeof(bytes));
+        CHECK(memcmp(buffers[i], "async!", sizeof(bytes)) == 0);
+    }
+    CHECK(lio_listio(LIO_WAIT, extra, 1, NULL) == 0);
+    CHECK(aio_return(&read) == sizeof(bytes));
+
+    int writer = open("/tmp/c-aio", O_WRONLY);
+    CHECK(writer >= 0);
+    struct aiocb write = read;
+    write.aio_fildes = writer;
+    write.aio_offset = 12;
+    write.aio_lio_opcode = LIO_WRITE;
+    struct aiocb *writes[] = { &write };
+    const struct aiocb *wait_write[] = { &write };
+    CHECK(lio_listio(LIO_NOWAIT, writes, 1, NULL) == 0 && close(writer) == 0);
+    CHECK(aio_suspend(wait_write, 1, NULL) == 0 && aio_return(&write) == sizeof(bytes));
+    CHECK(pread(fd, bytes, sizeof(bytes), 12) == sizeof(bytes));
+    CHECK(memcmp(bytes, "async!", sizeof(bytes)) == 0);
+}
+
 void _start(void)
 {
     const char *path = "/tmp/c-aio";
@@ -102,6 +162,7 @@ void _start(void)
     CHECK(canceled != AIO_CANCELED || canceled_reads > 0);
     CHECK(canceled != AIO_ALLDONE || canceled_reads == 0);
     CHECK(aio_cancel(fd, NULL) == AIO_ALLDONE);
+    check_list(fd);
     CHECK(close(fd) == 0 && unlink(path) == 0);
     CHECK(write(1, "aio ok\n", 7) == 7);
     _Exit(0);

@@ -1,7 +1,7 @@
 //! Request state and FIFO dispatch for one process.
 use crate::{EAGAIN, EBUSY, ECANCELED, EINPROGRESS, EINVAL};
 
-const CAPACITY: usize = 8;
+pub(crate) const CAPACITY: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cancellation {
@@ -50,11 +50,34 @@ impl<Job> Queue<Job> {
         self.entries.iter().position(Option::is_none).ok_or(EAGAIN)
     }
 
+    pub(super) fn check_batch(&self, keys: impl ExactSizeIterator<Item = usize> + Clone) -> Result<(), u32> {
+        for (index, key) in keys.clone().enumerate() {
+            if key == 0 || keys.clone().take(index).any(|earlier| earlier == key) || self.index(key).is_ok() {
+                return Err(EINVAL);
+            }
+        }
+        if self.entries.iter().filter(|entry| entry.is_none()).count() < keys.len()
+            || self.order.checked_add(keys.len() as u64).is_none()
+        {
+            return Err(EAGAIN);
+        }
+        Ok(())
+    }
+
     pub(super) fn submit(&mut self, slot: usize, key: usize, target: Target, job: Job) -> Result<(), u32> {
         let order = self.order.checked_add(1).ok_or(EAGAIN)?;
         self.entries[slot] = Some(Entry { key, target, order, state: State::Pending(job) });
         self.order = order;
         Ok(())
+    }
+
+    pub(super) fn fail_submission(&mut self, slot: usize, key: usize, error: u32) {
+        self.entries[slot] = Some(Entry {
+            key,
+            target: Target { fd: -1, description: 0 },
+            order: 0,
+            state: State::Done(Err(error)),
+        });
     }
 
     pub(super) fn start(&mut self) -> Option<(usize, Job)> {

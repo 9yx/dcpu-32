@@ -5,6 +5,8 @@ mod worker;
 
 pub use queue::Cancellation;
 #[cfg(target_arch = "dcpu32")]
+pub(crate) use queue::CAPACITY as LIST_MAX;
+#[cfg(target_arch = "dcpu32")]
 pub use worker::{cancel, status, submit, take, wait, Operation};
 #[cfg(target_arch = "dcpu32")]
-pub(crate) use worker::{cancel_fd, reset_in_child, wait_keys};
+pub(crate) use worker::{cancel_fd, reset_in_child, submit_batch, wait_all, wait_keys, BatchRequest};

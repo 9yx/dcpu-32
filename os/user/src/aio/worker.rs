@@ -17,13 +17,20 @@ use crate::{
     signal::{sigfillset, sigprocmask, SIG_SETMASK},
     time::{self, Timespec, CLOCK_MONOTONIC},
     transport::word_call,
-    EAGAIN, EINPROGRESS, EINVAL, ETIMEDOUT,
+    EAGAIN, EINPROGRESS, EINVAL, EIO, ETIMEDOUT,
 };
 
+#[derive(Clone, Copy)]
 pub enum Operation {
     Read { buffer: *mut u8, len: usize, offset: i64 },
     Write { buffer: *const u8, len: usize, offset: i64 },
     Sync { data_only: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BatchRequest {
+    pub key: usize,
+    pub operation: Result<(i32, Operation), u32>,
 }
 
 struct Job {
@@ -101,25 +108,53 @@ pub(crate) fn reset_in_child() {
 /// buffers must stay readable and immutable, until completion or cancellation.
 /// The request key must identify this operation until its result is taken.
 pub unsafe fn submit(key: usize, fd: i32, operation: Operation) -> Result<(), u32> {
-    match operation {
-        Operation::Read { buffer, len, offset } => validate(buffer, len, offset)?,
-        Operation::Write { buffer, len, offset } => validate(buffer, len, offset)?,
-        Operation::Sync { .. } => (),
-    }
+    validate_operation(operation)?;
     with_state(|state| {
         let slot = state.queue.check_submit(key)?;
-        let file = FileIoPin::from_fd(fd)?;
-        let target = Target { fd, description: file.description };
-        if !state.worker {
-            // A library worker inherits the blocked signal mask.
-            unsafe { pthread::create(run, core::ptr::null_mut(), true) }?;
-            state.worker = true;
-        }
-        state.queue.submit(slot, key, target, Job { file, operation })
+        submit_locked(state, slot, key, fd, operation)
     })?
 }
 
-fn validate(buffer: *const u8, len: usize, offset: i64) -> Result<(), u32> {
+fn submit_locked(state: &mut State, slot: usize, key: usize, fd: i32, operation: Operation) -> Result<(), u32> {
+    let file = FileIoPin::from_fd(fd)?;
+    let target = Target { fd, description: file.description };
+    if !state.worker {
+        // A library worker inherits the blocked signal mask.
+        unsafe { pthread::create(run, core::ptr::null_mut(), true) }?;
+        state.worker = true;
+    }
+    state.queue.submit(slot, key, target, Job { file, operation })
+}
+
+/// Submit operations with the same buffer lifetime requirements as `submit`.
+/// The inner result summarizes errors recorded for admitted controls.
+pub(crate) unsafe fn submit_batch(requests: &[BatchRequest]) -> Result<Result<(), u32>, u32> {
+    with_state(|state| {
+        state.queue.check_batch(requests.iter().map(|request| request.key))?;
+        let mut outcome = Ok(());
+        for &BatchRequest { key, operation } in requests {
+            let slot = state.queue.check_submit(key).expect("reserved AIO slot");
+            let result = operation.and_then(|(fd, operation)| {
+                validate_operation(operation)?;
+                submit_locked(state, slot, key, fd, operation)
+            });
+            if let Err(error) = result {
+                state.queue.fail_submission(slot, key, error);
+                if error == EAGAIN || outcome.is_ok() {
+                    outcome = Err(if error == EAGAIN { EAGAIN } else { EIO });
+                }
+            }
+        }
+        Ok(outcome)
+    })?
+}
+
+fn validate_operation(operation: Operation) -> Result<(), u32> {
+    let (buffer, len, offset) = match operation {
+        Operation::Read { buffer, len, offset } => (buffer.cast_const(), len, offset),
+        Operation::Write { buffer, len, offset } => (buffer, len, offset),
+        Operation::Sync { .. } => return Ok(()),
+    };
     if offset < 0 || len > isize::MAX as usize || (len != 0 && buffer.is_null()) {
         return Err(EINVAL);
     }
@@ -208,16 +243,37 @@ pub(crate) fn wait_keys(
         }
         None => (NO_DEADLINE, 0),
     };
+    wait_until(clock, deadline, |queue| {
+        let mut done = false;
+        for key in keys.clone().filter(|&key| key != 0) {
+            done |= queue.status(key)? != EINPROGRESS;
+        }
+        Ok(done.then_some(()))
+    })
+}
+
+pub(crate) fn wait_all(keys: &[usize]) -> Result<bool, u32> {
+    wait_until(NO_DEADLINE, 0, |queue| {
+        let mut failed = false;
+        for &key in keys {
+            match queue.status(key)? {
+                EINPROGRESS => return Ok(None),
+                0 => (),
+                _ => failed = true,
+            }
+        }
+        Ok(Some(failed))
+    })
+}
+
+fn wait_until<T>(
+    clock: u32, deadline: u64, check: impl Fn(&Queue<Job>) -> Result<Option<T>, u32>,
+) -> Result<T, u32> {
     loop {
         let expected = RUNTIME.completion.load(Ordering::Acquire);
-        let done = with_state(|state| -> Result<bool, u32> {
-            let mut done = false;
-            for key in keys.clone().filter(|&key| key != 0) {
-                done |= state.queue.status(key)? != EINPROGRESS;
-            }
-            Ok(done)
-        })??;
-        if done { return Ok(()); }
+        if let Some(result) = with_state(|state| check(&state.queue))?? {
+            return Ok(result);
+        }
         match word_call(&RUNTIME.completion, WAIT_WORD, [
             expected, clock, deadline as u32, (deadline >> 32) as u32,
         ]) {
