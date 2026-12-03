@@ -12,6 +12,7 @@ mod graphics;
 mod message_control;
 mod mount;
 mod placed;
+mod pty;
 mod server;
 mod terminal;
 mod viewer_control;
@@ -44,7 +45,9 @@ pub use crate::session_calls::{
 pub use message_control::{clipboard_name_request, MESSAGE_CONTROL_PATH};
 pub use crate::message_atoms::{FIRST_CLIPBOARD_NAME, MESSAGE_NAME_MAX};
 pub use mount::ArchiveMount;
+pub use crate::pty::PtyId;
 pub use placed::PlacedTree;
+pub use pty::{PtyExport, PtyNode};
 pub use server::{Create, HandleError, Session, Tree};
 pub use terminal::TerminalConnection;
 pub use tmpfs::TmpExport;

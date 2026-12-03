@@ -1,0 +1,330 @@
+//! A 9P export for the PTY clone device and its slave directory.
+use super::{devices::device_statistics, DirectoryEntry, Qid, StatFs, Tree};
+use crate::{
+    dirent::{DT_CHR, DT_DIR},
+    filesystem::DEV_MOUNT_ID,
+    pty::{End, PtyId, Ptys},
+    stat::{Stat, S_IFCHR, S_IFDIR},
+    EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
+};
+
+const QID_BASE: u64 = 0x5054_5900_0000_0000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PtyNode {
+    Root,
+    Multiplexer,
+    Slaves,
+    Master(PtyId),
+    Slave(PtyId),
+}
+
+/// Device nodes for composition under /dev by the authenticated POSIX adapter.
+/// Grant and unlock calls require the adapter to resolve the application's
+/// master descriptor first. They act on the clone identified by its rdev.
+pub struct PtyExport(Ptys);
+
+impl PtyExport {
+    pub const fn new() -> Self {
+        Self(Ptys::new())
+    }
+
+    pub fn grant(&mut self, master: PtyId, uid: u32, gid: u32) -> Result<(), u32> {
+        self.0.master_mut(master)?.grant(uid, gid);
+        Ok(())
+    }
+
+    pub fn unlock(&mut self, master: PtyId) -> Result<(), u32> {
+        self.0.master_mut(master)?.unlock();
+        Ok(())
+    }
+}
+
+impl Tree for PtyExport {
+    type Node = PtyNode;
+
+    fn attach(&mut self, user: &[u8], uid: u32, export: &[u8]) -> Result<PtyNode, u32> {
+        if uid != 0 || user != b"root" {
+            return Err(EPERM);
+        }
+        if !export.is_empty() {
+            return Err(ENOENT);
+        }
+        Ok(PtyNode::Root)
+    }
+
+    fn walk(&mut self, parent: PtyNode, name: &[u8]) -> Result<PtyNode, u32> {
+        match (parent, name) {
+            (PtyNode::Root | PtyNode::Slaves, b"..") => Ok(PtyNode::Root),
+            (PtyNode::Root, b"ptmx") => Ok(PtyNode::Multiplexer),
+            (PtyNode::Root, b"pts") => Ok(PtyNode::Slaves),
+            (PtyNode::Root, _) => Err(ENOENT),
+            (PtyNode::Slaves, name) => {
+                if !matches!(name.first(), Some(b'1'..=b'9')) || !name.iter().all(u8::is_ascii_digit) {
+                    return Err(ENOENT);
+                }
+                let number = core::str::from_utf8(name).map_err(|_| ENOENT)?.parse().map_err(|_| ENOENT)?;
+                let id = PtyId::from_number(number).ok_or(ENOENT)?;
+                self.0.master_mut(id)?;
+                Ok(PtyNode::Slave(id))
+            }
+            _ => Err(ENOTDIR),
+        }
+    }
+
+    fn qid(&self, node: PtyNode) -> Qid {
+        let (kind, path) = match node {
+            PtyNode::Root => (DT_DIR, 0),
+            PtyNode::Slaves => (DT_DIR, 1),
+            PtyNode::Multiplexer => (DT_CHR, 2),
+            PtyNode::Master(id) => (DT_CHR, 0x100 + u64::from(id.number()) * 2),
+            PtyNode::Slave(id) => (DT_CHR, 0x101 + u64::from(id.number()) * 2),
+        };
+        Qid::from_dirent(kind, QID_BASE | path)
+    }
+
+    fn stat(&self, node: PtyNode) -> Stat {
+        let inode = self.qid(node).path;
+        match node {
+            PtyNode::Root | PtyNode::Slaves => Stat::device(DEV_MOUNT_ID, inode, S_IFDIR | 0o755),
+            PtyNode::Multiplexer => Stat::device(DEV_MOUNT_ID, inode, S_IFCHR | 0o666),
+            PtyNode::Master(id) => {
+                let mut stat = self.stat(PtyNode::Multiplexer);
+                stat.st_rdev = id.device(End::Master);
+                stat
+            }
+            PtyNode::Slave(id) => {
+                let owner = self.0.get(id).ok().and_then(|pair| pair.owner);
+                let mut stat = Stat::device(DEV_MOUNT_ID, inode, S_IFCHR | if owner.is_some() { 0o600 } else { 0 });
+                if let Some((uid, gid)) = owner {
+                    stat.st_uid = uid;
+                    stat.st_gid = gid;
+                }
+                stat.st_rdev = id.device(End::Slave);
+                stat
+            }
+        }
+    }
+
+    fn getattr(&self, node: PtyNode) -> Result<Stat, u32> {
+        if let PtyNode::Slave(id) = node {
+            if !self.0.get(id)?.master {
+                return Err(ENOENT);
+            }
+        }
+        Ok(self.stat(node))
+    }
+
+    fn stat_open(&self, _: PtyNode, io: PtyNode) -> Result<Stat, u32> {
+        Ok(self.stat(io))
+    }
+
+    fn stat_fs(&mut self, _: PtyNode) -> Result<StatFs, u32> {
+        let mut count = 2;
+        let mut cookie = 0;
+        while let Some(id) = self.0.visible_after(cookie) {
+            count += 1;
+            cookie = u64::from(id.number());
+        }
+        Ok(device_statistics(count))
+    }
+
+    fn read_link(&mut self, _: PtyNode, _: &mut [u8]) -> Result<usize, u32> {
+        Err(EINVAL)
+    }
+
+    fn open(&mut self, node: PtyNode, flags: u32) -> Result<(), u32> {
+        if matches!(node, PtyNode::Root | PtyNode::Slaves) {
+            return if flags & O_ACCMODE == O_RDONLY { Ok(()) } else { Err(EISDIR) };
+        }
+        if flags & O_DIRECTORY != 0 {
+            return Err(ENOTDIR);
+        }
+        if node == PtyNode::Multiplexer && flags & O_ACCMODE != O_RDWR {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
+    fn open_io(&mut self, node: PtyNode, flags: u32, _: u32) -> Result<PtyNode, u32> {
+        self.open(node, flags)?;
+        match node {
+            PtyNode::Multiplexer => self.0.allocate().map(PtyNode::Master),
+            PtyNode::Slave(id) => {
+                self.0.get_mut(id)?.open_slave()?;
+                Ok(node)
+            }
+            _ => Ok(node),
+        }
+    }
+
+    fn read(&mut self, node: PtyNode, _: u64, output: &mut [u8]) -> Result<usize, u32> {
+        let (id, end) = stream(node)?;
+        self.0.get_mut(id)?.read(end, output)
+    }
+
+    fn write(&mut self, node: PtyNode, _: u64, input: &[u8]) -> Result<usize, u32> {
+        let (id, end) = stream(node)?;
+        self.0.get_mut(id)?.write(end, input)
+    }
+
+    fn append(&mut self, node: PtyNode, input: &[u8]) -> Result<usize, u32> {
+        self.write(node, 0, input)
+    }
+
+    fn close(&mut self, node: PtyNode) {
+        if let Ok((id, end)) = stream(node) {
+            self.0.close(id, end);
+        }
+    }
+
+    fn visit_directory(
+        &mut self, node: PtyNode, offset: u64, mut visit: impl FnMut(DirectoryEntry<'_>) -> bool,
+    ) -> Result<(), u32> {
+        match node {
+            PtyNode::Root => {
+                for (index, (node, kind, name)) in [
+                    (PtyNode::Multiplexer, DT_CHR, b"ptmx".as_slice()),
+                    (PtyNode::Slaves, DT_DIR, b"pts".as_slice()),
+                ].into_iter().enumerate() {
+                    let next = index as u64 + 1;
+                    if next > offset && !visit(DirectoryEntry { qid: self.qid(node), next, kind, name }) {
+                        break;
+                    }
+                }
+            }
+            PtyNode::Slaves => {
+                let mut cookie = offset;
+                while let Some(id) = self.0.visible_after(cookie) {
+                    cookie = u64::from(id.number());
+                    let mut digits = [0; 10];
+                    if !visit(DirectoryEntry {
+                        qid: self.qid(PtyNode::Slave(id)), next: cookie,
+                        kind: DT_CHR, name: decimal(id.number(), &mut digits),
+                    }) {
+                        break;
+                    }
+                }
+            }
+            _ => return Err(ENOTDIR),
+        }
+        Ok(())
+    }
+}
+
+fn stream(node: PtyNode) -> Result<(PtyId, End), u32> {
+    match node {
+        PtyNode::Master(id) => Ok((id, End::Master)),
+        PtyNode::Slave(id) => Ok((id, End::Slave)),
+        PtyNode::Multiplexer => Err(EINVAL),
+        _ => Err(EISDIR),
+    }
+}
+
+fn decimal(mut value: u32, digits: &mut [u8; 10]) -> &[u8] {
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 { return &digits[start..]; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ninep::{Client, Fid, Session, Walk}, EACCES, EAGAIN, EIO, ENOSPC};
+    use core::cell::RefCell;
+
+    fn walked(
+        client: &mut Client<'_, impl FnMut(&mut [u8], usize) -> Result<usize, u32>>,
+        root: Fid, names: &[&[u8]],
+    ) -> Fid {
+        let Walk::Complete { fid, .. } = client.walk(root, names).unwrap() else {
+            panic!("expected a complete walk");
+        };
+        fid
+    }
+
+    #[test]
+    fn clone_streams_preserve_open_fids_and_retire_slave_paths() {
+        let session = RefCell::new(Session::new(PtyExport::new(), 512));
+        let mut reply = [0; 512];
+        let mut exchange = |bytes: &mut [u8], size| {
+            let len = session.borrow_mut().handle(&bytes[..size], &mut reply).unwrap();
+            bytes[..len].copy_from_slice(&reply[..len]);
+            Ok(len)
+        };
+        let mut frame = [0; 512];
+        let mut client = Client::new(&mut frame, &mut exchange);
+        client.negotiate().unwrap();
+        let (root, _) = client.attach(0, b"root", b"").unwrap();
+        let clone = walked(&mut client, root, &[b"ptmx"]);
+        let master = client.open(clone, O_RDWR).unwrap();
+        let (_, master_stat) = client.getattr(clone, DEV_MOUNT_ID).unwrap();
+        let id = PtyId::from_master_device(master_stat.st_rdev).unwrap();
+        let mut name = [0; 10];
+        let name = decimal(id.number(), &mut name);
+        let directory = walked(&mut client, root, &[b"pts"]);
+        let directory = client.open(directory, O_RDONLY | O_DIRECTORY).unwrap();
+        let mut entries = client.read_directory(directory, 0, 256).unwrap();
+        let listed = entries.next_entry().unwrap().unwrap();
+        assert_eq!((listed.name, listed.next), (name, u64::from(id.number())));
+        assert!(entries.next_entry().unwrap().is_none());
+        let slave_fid = walked(&mut client, root, &[b"pts", name]);
+        let stale_fid = walked(&mut client, root, &[b"pts", name]);
+        assert_eq!(client.open(slave_fid, O_RDWR), Err(EACCES));
+        session.borrow_mut().export_mut().grant(id, 17, 23).unwrap();
+        assert_eq!(client.open(slave_fid, O_RDWR), Err(EACCES));
+        session.borrow_mut().export_mut().unlock(id).unwrap();
+        let slave = client.open(slave_fid, O_RDWR).unwrap();
+        let (_, stat) = client.getattr(slave_fid, DEV_MOUNT_ID).unwrap();
+        assert_eq!((stat.st_uid, stat.st_gid, stat.st_mode), (17, 23, S_IFCHR | 0o600));
+        let mut bytes = [0; 8];
+        assert_eq!(client.read(master, 0, &mut bytes), Err(EAGAIN));
+        assert_eq!(client.write(master, 99, b"input"), Ok(5));
+        assert_eq!(client.read(slave, 0, &mut bytes), Ok(5));
+        assert_eq!(&bytes[..5], b"input");
+        assert_eq!(client.write(slave, 0, b"output"), Ok(6));
+        assert_eq!(client.read(master, 12, &mut bytes), Ok(6));
+        assert_eq!(&bytes[..6], b"output");
+
+        let block = [0x5a; 256];
+        let blocks = crate::pipe::CAPACITY / block.len();
+        for _ in 0..blocks {
+            assert_eq!(client.write(master, 0, &block), Ok(block.len()));
+        }
+        assert_eq!(client.write(master, 0, b"full"), Err(EAGAIN));
+        let mut read_block = [0; 256];
+        for _ in 0..blocks {
+            assert_eq!(client.read(slave, 0, &mut read_block), Ok(read_block.len()));
+            assert_eq!(read_block, block);
+        }
+
+        for _ in 1..8 {
+            let other = walked(&mut client, root, &[b"ptmx"]);
+            client.open(other, O_RDWR).unwrap();
+        }
+        let replacement = walked(&mut client, root, &[b"ptmx"]);
+        assert_eq!(client.open(replacement, O_RDWR), Err(ENOSPC));
+
+        assert_eq!(client.write(master, 0, b"end"), Ok(3));
+        client.clunk(clone).unwrap();
+        assert_eq!(client.open(stale_fid, O_RDWR), Err(ENOENT));
+        assert_eq!(client.open(replacement, O_RDWR), Err(ENOSPC));
+        let listed = client.read_directory(directory, 0, 256).unwrap().next_entry().unwrap().unwrap();
+        assert!(listed.next > u64::from(id.number()));
+        assert_eq!(client.read(slave, 0, &mut bytes), Ok(3));
+        assert_eq!(&bytes[..3], b"end");
+        assert_eq!(client.read(slave, 0, &mut bytes), Ok(0));
+        assert_eq!(client.write(slave, 0, b"lost"), Err(EIO));
+        client.clunk(slave_fid).unwrap();
+
+        client.open(replacement, O_RDWR).unwrap();
+        let (_, new_master) = client.getattr(replacement, DEV_MOUNT_ID).unwrap();
+        assert_ne!(master_stat.st_rdev, new_master.st_rdev);
+        assert!(matches!(client.walk(root, &[b"pts", name]), Ok(Walk::Partial { count: 1 })));
+        assert_eq!(client.open(stale_fid, O_RDWR), Err(ENOENT));
+    }
+}

@@ -50,6 +50,11 @@ impl Pipe {
         arrivals: [0; 2],
     };
 
+    /// Byte storage for a device that owns its endpoint lifetime separately.
+    pub(crate) const fn device_stream() -> Self {
+        Self { readers: 1, writers: 1, ..Self::EMPTY }
+    }
+
     fn refs(&mut self, end: End) -> &mut usize {
         match end {
             End::Read => &mut self.readers,

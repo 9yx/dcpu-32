@@ -74,6 +74,7 @@ mod scanf;
 pub mod path_component;
 mod pathname;
 mod pipe;
+mod pty;
 pub mod poll;
 pub mod process;
 pub mod resource;
