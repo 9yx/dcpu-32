@@ -29,6 +29,16 @@ pub const EXIT_LAST_THREAD: u32 = 1;
 pub const JOIN_THREAD: u32 = 99;
 /// A identifies a thread of the caller's process. Discard its result on exit.
 pub const DETACH_THREAD: u32 = 100;
+/// A carries the target TID or new state. B selects the cancellation operation.
+pub const THREAD_CANCEL: u32 = 109;
+pub const CANCEL_REQUEST: u32 = 0;
+pub const CANCEL_SET_STATE: u32 = 1;
+pub const CANCEL_TEST: u32 = 2;
+pub const CANCEL_ENABLE: u32 = 0;
+pub const CANCEL_DISABLE: u32 = 1;
+pub const CANCELED_VALUE: u32 = u32::MAX;
+/// Internal cancellation-point result, consumed by the calling runtime.
+pub const CANCEL_PENDING: u32 = 125;
 /// A selects a PID (zero for self) or a TID. B selects the operation.
 /// A successful reply reports policy, priority and quantum in microseconds.
 pub const SCHEDULING_INFO: u32 = 101;

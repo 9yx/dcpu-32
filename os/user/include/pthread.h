@@ -16,6 +16,11 @@ typedef struct { clockid_t __clock; unsigned int __shared; } pthread_condattr_t;
 #define PTHREAD_CREATE_DETACHED 1
 #define PTHREAD_INHERIT_SCHED 0
 #define PTHREAD_EXPLICIT_SCHED 1
+#define PTHREAD_CANCEL_ENABLE 0
+#define PTHREAD_CANCEL_DISABLE 1
+#define PTHREAD_CANCEL_DEFERRED 0
+#define PTHREAD_CANCEL_ASYNCHRONOUS 1
+#define PTHREAD_CANCELED ((void *)-1)
 #define PTHREAD_SCOPE_SYSTEM 0
 #define PTHREAD_SCOPE_PROCESS 1
 #define PTHREAD_MUTEX_NORMAL 0
@@ -102,6 +107,10 @@ void __dcpu_cleanup_pop(int);
 void pthread_exit(void *value) __attribute__((__noreturn__));
 int pthread_join(pthread_t thread, void **result);
 int pthread_detach(pthread_t thread);
+int pthread_cancel(pthread_t thread);
+int pthread_setcancelstate(int state, int *oldstate);
+int pthread_setcanceltype(int type, int *oldtype);
+void pthread_testcancel(void);
 int pthread_getcpuclockid(pthread_t thread, clockid_t *clock_id);
 int pthread_getschedparam(pthread_t thread, int *policy, struct sched_param *param);
 int pthread_setschedparam(pthread_t thread, int policy, const struct sched_param *param);

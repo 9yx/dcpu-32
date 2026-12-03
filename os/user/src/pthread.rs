@@ -23,6 +23,7 @@ const DESTROYED: u32 = WAITERS;
 const NORMAL_OWNER: u32 = 1;
 
 pub(crate) mod rwlock;
+pub(crate) mod cancellation;
 mod spin;
 pub use spin::SpinLock;
 mod barrier;
@@ -220,7 +221,7 @@ fn thread_operation(op: u32, thread: u32) -> Result<u32, u32> {
 
 /// Wait for a joinable worker and collect its pointer-sized exit value.
 pub fn thread_join(thread: u32) -> Result<u32, u32> {
-    thread_operation(dcpu32_os_abi::process::JOIN_THREAD, thread)
+    cancellation::checkpoint(thread_operation(dcpu32_os_abi::process::JOIN_THREAD, thread))
 }
 
 /// Release the worker's result when it exits, or immediately if it already exited.

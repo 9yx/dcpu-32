@@ -1,0 +1,131 @@
+//! Deferred thread cancellation owned by the scheduler.
+
+use super::{JoinStatus, Kernel, State, EINVAL};
+use dcpu32_os_abi::process::{CANCEL_DISABLE, CANCEL_ENABLE, CANCEL_PENDING, CANCEL_REQUEST, CANCEL_SET_STATE, CANCEL_TEST};
+
+#[derive(Clone, Copy)]
+pub(super) struct Cancellation {
+    enabled: bool,
+    pending: bool,
+    delivering: bool,
+}
+
+impl Cancellation {
+    pub const DEFAULT: Self = Self { enabled: true, pending: false, delivering: false };
+
+    pub fn forked(self) -> Self {
+        Self { pending: false, delivering: false, ..self }
+    }
+
+    fn set_state(&mut self, state: u32) -> Result<u32, u32> {
+        let previous = if self.enabled { CANCEL_ENABLE } else { CANCEL_DISABLE };
+        self.enabled = match state {
+            CANCEL_ENABLE => true,
+            CANCEL_DISABLE => false,
+            _ => return Err(EINVAL),
+        };
+        Ok(previous)
+    }
+
+    pub(super) fn take(&mut self) -> bool {
+        if self.enabled && self.pending && !self.delivering {
+            // Cleanup and thread exit must run to completion even if canceled again.
+            *self = Self { enabled: false, pending: false, delivering: true };
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Kernel {
+    pub(super) fn cancellation_call(&mut self, caller: usize, operation: u32, argument: u32) {
+        let result = match operation {
+            CANCEL_REQUEST => self.request_cancellation(caller, argument).map(|()| 0),
+            CANCEL_SET_STATE => self.tasks[caller].cancellation.set_state(argument),
+            CANCEL_TEST if argument == 0 => {
+                if self.take_cancellation(caller) { Err(CANCEL_PENDING) } else { Ok(0) }
+            }
+            _ => Err(EINVAL),
+        };
+        match result {
+            Ok(value) => self.tasks[caller].frame.complete(0, 0, [value, 0, 0, 0]),
+            Err(error) => self.tasks[caller].error(error),
+        }
+    }
+
+    fn request_cancellation(&mut self, caller: usize, thread: u32) -> Result<(), u32> {
+        let slot = self.join_target(caller, thread)?;
+        if let State::ThreadExited(_) = self.tasks[slot].state {
+            return Ok(());
+        }
+        self.tasks[slot].cancellation.pending = true;
+        if matches!(self.tasks[slot].state, State::WaitingJoin(_)) && self.take_cancellation(slot) {
+            self.tasks[slot].error(CANCEL_PENDING);
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_cancellation(&mut self, slot: usize) -> bool {
+        if !self.tasks[slot].cancellation.take() {
+            return false;
+        }
+        // A signal handler can reach a cancellation point while an interrupted join still holds its claim.
+        self.release_join_claims(self.tasks[slot].pid);
+        true
+    }
+
+    pub(super) fn release_join_claims(&mut self, thread: u32) {
+        for task in &mut self.tasks[..self.slot_end] {
+            if task.join == JoinStatus::Claimed(thread) {
+                task.join = JoinStatus::Joinable;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::CLIENT;
+    use dcpu32_os_abi::BOOT_ARCHIVE;
+
+    #[test]
+    fn cancel_parked_join_releases_claim_without_collecting_target() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
+        let (waiter, target) = (3, 4);
+        let process = kernel.tasks[CLIENT].process_id;
+        kernel.tasks[waiter].process_id = process;
+        kernel.tasks[target].process_id = process;
+        let (waiter_id, target_id) = (kernel.tasks[waiter].pid, kernel.tasks[target].pid);
+
+        kernel.join_thread(waiter, target_id);
+        assert_eq!(kernel.tasks[waiter].state, State::WaitingJoin(target_id));
+        assert!(kernel.tasks[target].join == JoinStatus::Claimed(waiter_id));
+        kernel.cancellation_call(CLIENT, CANCEL_REQUEST, waiter_id);
+        assert_eq!(kernel.tasks[waiter].state, State::Ready);
+        assert_eq!(kernel.tasks[waiter].frame.payload()[0], CANCEL_PENDING);
+        assert!(kernel.tasks[target].join == JoinStatus::Joinable);
+        kernel.tasks[target].state = State::ThreadExited(42);
+        kernel.join_thread(CLIENT, target_id);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], 42);
+    }
+
+    #[test]
+    fn cancellation_point_in_signal_handler_releases_interrupted_join() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
+        kernel.tasks[4].process_id = kernel.tasks[CLIENT].process_id;
+        let target = kernel.tasks[4].pid;
+        let waiter = kernel.tasks[CLIENT].pid;
+        kernel.join_thread(CLIENT, target);
+        // Signal delivery makes the thread ready and keeps the join claimed for restart.
+        kernel.tasks[CLIENT].state = State::Ready;
+        kernel.cancellation_call(CLIENT, CANCEL_REQUEST, waiter);
+        assert!(kernel.tasks[4].join == JoinStatus::Claimed(waiter));
+        kernel.cancellation_call(CLIENT, CANCEL_TEST, 0);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], CANCEL_PENDING);
+        assert!(kernel.tasks[4].join == JoinStatus::Joinable);
+    }
+}

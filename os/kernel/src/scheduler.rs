@@ -20,6 +20,7 @@ use dcpu32_os_abi::{
 };
 
 mod accounting;
+mod cancellation;
 mod clock;
 mod process;
 mod realtime;
@@ -162,6 +163,7 @@ struct Task {
     stack_mapping: Option<(u32, u32)>,
     frame: Context,
     state: State,
+    cancellation: cancellation::Cancellation,
     pid: u32, // Generation-tagged task ID used for IPC and synchronization.
     process_id: u32,
     parent: u32,
@@ -192,6 +194,7 @@ impl Task {
         stack_mapping: None,
         frame: Context::EMPTY,
         state: State::Dead,
+        cancellation: cancellation::Cancellation::DEFAULT,
         pid: 0,
         process_id: 0,
         parent: 0,
@@ -605,9 +608,7 @@ impl Kernel {
         }
 
         self.stop_thread_timers(slot);
-        for target in &mut self.tasks[..self.slot_end] {
-            if target.join == JoinStatus::Claimed(id) { target.join = JoinStatus::Joinable; }
-        }
+        self.release_join_claims(id);
         if id == process {
             // The PID still owns the address space, arguments, clocks and timers.
             self.clear_delay(slot);
@@ -670,6 +671,9 @@ impl Kernel {
     }
 
     fn join_thread(&mut self, caller: usize, id: u32) {
+        if self.take_cancellation(caller) {
+            return self.tasks[caller].error(process_abi::CANCEL_PENDING);
+        }
         let owner = self.tasks[caller].pid;
         if id == owner { return self.tasks[caller].error(EDEADLK); }
         let slot = match self.join_target(caller, id) {
@@ -878,6 +882,7 @@ impl Kernel {
             parent: self.tasks[parent].process_id,
             frame,
             state: State::ForkPending,
+            cancellation: self.tasks[parent].cancellation.forked(),
             join: JoinStatus::Joinable,
             stack_mapping: None,
             membership: self.tasks[parent].membership,
@@ -1109,6 +1114,7 @@ impl Kernel {
                     owner: process::argument_owner(&self.tasks[slot]),
                 };
                 self.tasks[slot].signals.exec();
+                self.tasks[slot].cancellation = cancellation::Cancellation::DEFAULT;
             }
             Some(Prepared::Exec(image)) => {
                 self.retire_address_space(image.root);
@@ -1567,6 +1573,9 @@ impl Kernel {
             (process_abi::EXIT_CALLER_THREAD, SERVER) => self.exit_caller_thread(frame.regs[B], &mut virtual_memory),
             (process_abi::DETACH_THREAD, caller) if !self.is_service(caller) => self.detach_thread(caller, frame.regs[A]),
             (process_abi::JOIN_THREAD, caller) if !self.is_service(caller) => self.join_thread(caller, frame.regs[A]),
+            (process_abi::THREAD_CANCEL, caller) if !self.is_service(caller) => {
+                self.cancellation_call(caller, frame.regs[B], frame.regs[A]);
+            }
             (process_abi::START_CALLER_THREAD, SERVER) => self.start_caller_thread(&mut transfer),
             (FORK_CALLER, SERVER) => self.fork_caller(copy),
             (EXEC_CALLER, SERVER) => self.exec_caller(exec),
