@@ -177,6 +177,10 @@ pub struct Session<T: Tree> {
 }
 
 impl<T: Tree> Session<T> {
+    pub fn tree_mut(&mut self) -> &mut T {
+        &mut self.tree
+    }
+
     pub const fn new(tree: T, transport_limit: u32) -> Self {
         Self::with_capacity(tree, transport_limit, DEFAULT_FIDS)
     }

@@ -4,3 +4,5 @@
 
 #[cfg(target_arch = "dcpu32")]
 pub mod ethernet;
+pub mod ninep;
+mod tcp;

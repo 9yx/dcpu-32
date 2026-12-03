@@ -80,8 +80,15 @@ def handshake(peer, guest):
     )
     wait_for(peer, guest, arp, lambda frame: True if frame == expected_arp else None)
     sequence = 1000
-    remote, acknowledged, flags, _ = wait_for(peer, guest, tcp_frame(sequence, 0, SYN), receive_tcp)
-    assert (acknowledged, flags & (SYN | ACK)) == (sequence + 1, SYN | ACK)
+
+    def read_syn(frame):
+        packet = receive_tcp(frame)
+        # ARP may respond while the guest is still opening its 9P listener.
+        if packet is not None and (packet[1], packet[2] & (SYN | ACK)) == (sequence + 1, SYN | ACK):
+            return packet
+        return None
+
+    remote, _, _, _ = wait_for(peer, guest, tcp_frame(sequence, 0, SYN), read_syn)
     return sequence + 1, (remote + 1) & 0xFFFFFFFF
 
 
@@ -131,5 +138,5 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
         finally:
             if process.poll() is None:
                 process.kill()
-        assert process.returncode == 0 and b"guest TCP echo complete\n" in out, (out, errors)
-print("Guest ARP, TCP handshake, payload echo and FIN passed over Ethernet PIO")
+        assert process.returncode == 0 and b"guest TCP echo through 9P complete\n" in out, (out, errors)
+print("9P TCP session ownership, ARP, TCP handshake, payload echo and FIN passed")

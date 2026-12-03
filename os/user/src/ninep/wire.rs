@@ -179,7 +179,8 @@ impl<'a> DirectoryEntry<'a> {
 impl Qid {
     pub(super) const SIZE: usize = 13;
 
-    pub(super) fn from_dirent(kind: u8, path: u64) -> Self {
+    /// Build a QID from a directory entry's file type and a stable object ID.
+    pub fn from_dirent(kind: u8, path: u64) -> Self {
         let kind = match kind {
             crate::dirent::DT_DIR => 0x80,
             crate::dirent::DT_LNK => 0x02,

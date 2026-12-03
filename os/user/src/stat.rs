@@ -106,7 +106,8 @@ const _: () = {
 };
 
 impl Stat {
-    pub(crate) fn device(dev: u32, ino: u64, mode: u32) -> Self {
+    /// Metadata for a synthetic filesystem node with one link.
+    pub fn device(dev: u32, ino: u64, mode: u32) -> Self {
         Self {
             st_dev: dev,
             st_ino: ino,

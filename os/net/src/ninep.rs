@@ -1,0 +1,340 @@
+//! 9P2000.L entry adapter for a userspace TCP stack.
+
+use core::{net::Ipv4Addr, str};
+use dcpu32_user::{
+    dirent::{DT_CHR, DT_DIR, DT_REG},
+    ninep::{DirectoryEntry, Qid, Tree},
+    stat::{Stat, S_IFCHR, S_IFDIR, S_IFREG},
+    EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
+};
+use smoltcp::{iface::{Interface, SocketStorage}, phy::Device, socket::tcp::State, time::Instant, wire::IpEndpoint};
+
+use crate::tcp::Sessions;
+pub use crate::tcp::{BUFFER_BYTES, SESSIONS};
+
+const DEVICE: u32 = 0x4e45_5400;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Node {
+    Root,
+    Tcp,
+    Clone,
+    Connection(u32),
+    Control(u32),
+    Data(u32),
+    Status(u32),
+}
+
+impl Node {
+    fn kind(self) -> u8 {
+        match self {
+            Self::Root | Self::Tcp | Self::Connection(_) => DT_DIR,
+            Self::Data(_) => DT_CHR,
+            _ => DT_REG,
+        }
+    }
+
+    fn id(self) -> Option<u32> {
+        match self {
+            Self::Control(id) | Self::Data(id) | Self::Status(id) | Self::Connection(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+pub struct TcpExport<'a, D> {
+    sessions: Sessions<'a>,
+    interface: Interface,
+    device: D,
+}
+
+impl<'a, D: Device> TcpExport<'a, D> {
+    pub fn new(
+        interface: Interface, device: D,
+        storage: &'a mut [SocketStorage<'a>; SESSIONS],
+        receive: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
+        transmit: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
+    ) -> Self {
+        Self { sessions: Sessions::new(storage, receive, transmit), interface, device }
+    }
+
+    pub fn poll(&mut self, now: Instant) {
+        self.interface.poll(now, &mut self.device, &mut self.sessions.sockets);
+    }
+
+    fn control(&mut self, id: u32, input: &[u8]) -> Result<(), u32> {
+        let mut words = str::from_utf8(input).map_err(|_| EINVAL)?.split_ascii_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some("announce"), Some(port), None) => self.sessions.listen(id, port.parse().map_err(|_| EINVAL)?),
+            (Some("connect"), Some(endpoint), None) => {
+                let (ip, port) = endpoint.split_once('!').ok_or(EINVAL)?;
+                let ip: Ipv4Addr = ip.parse().map_err(|_| EINVAL)?;
+                let port = port.parse().map_err(|_| EINVAL)?;
+                self.sessions.connect(id, IpEndpoint::new(ip.into(), port), self.interface.context())
+            }
+            (Some("hangup"), None, None) => self.sessions.hangup(id),
+            _ => Err(EINVAL),
+        }
+    }
+}
+
+impl<D: Device> Tree for TcpExport<'_, D> {
+    type Node = Node;
+
+    fn attach(&mut self, user: &[u8], uid: u32, export: &[u8]) -> Result<Node, u32> {
+        if uid != 0 || user != b"root" {
+            return Err(EPERM);
+        }
+        if !export.is_empty() {
+            return Err(ENOENT);
+        }
+        Ok(Node::Root)
+    }
+
+    fn walk(&mut self, parent: Node, name: &[u8]) -> Result<Node, u32> {
+        match (parent, name) {
+            (Node::Root | Node::Tcp, b"..") => Ok(Node::Root),
+            (Node::Root, b"tcp") => Ok(Node::Tcp),
+            (Node::Tcp, b"clone") => Ok(Node::Clone),
+            (Node::Tcp, name) => {
+                if !matches!(name.first(), Some(b'1'..=b'9')) || !name.iter().all(u8::is_ascii_digit) {
+                    return Err(ENOENT);
+                }
+                let id = str::from_utf8(name).map_err(|_| ENOENT)?.parse().map_err(|_| ENOENT)?;
+                self.sessions.exists(id).then_some(Node::Connection(id)).ok_or(ENOENT)
+            }
+            (Node::Connection(id), name) if self.sessions.exists(id) => match name {
+                b".." => Ok(Node::Tcp),
+                b"ctl" => Ok(Node::Control(id)),
+                b"data" => Ok(Node::Data(id)),
+                b"status" => Ok(Node::Status(id)),
+                _ => Err(ENOENT),
+            },
+            (Node::Root | Node::Connection(_), _) => Err(ENOENT),
+            _ => Err(ENOTDIR),
+        }
+    }
+
+    fn qid(&self, node: Node) -> Qid {
+        let path = match node {
+            Node::Root => 0,
+            Node::Tcp => 1,
+            Node::Clone => 2,
+            Node::Connection(id) => u64::from(id) * 4,
+            Node::Control(id) => u64::from(id) * 4 + 1,
+            Node::Data(id) => u64::from(id) * 4 + 2,
+            Node::Status(id) => u64::from(id) * 4 + 3,
+        };
+        Qid::from_dirent(node.kind(), (u64::from(DEVICE) << 32) | path)
+    }
+
+    fn stat(&self, node: Node) -> Stat {
+        let mode = match node.kind() {
+            DT_DIR => S_IFDIR | 0o755,
+            DT_CHR => S_IFCHR | 0o600,
+            _ => S_IFREG | if matches!(node, Node::Status(_)) { 0o400 } else { 0o600 },
+        };
+        Stat::device(DEVICE, self.qid(node).path, mode)
+    }
+
+    fn getattr(&self, node: Node) -> Result<Stat, u32> {
+        if node.id().is_some_and(|id| !self.sessions.exists(id)) {
+            return Err(ENOENT);
+        }
+        Ok(self.stat(node))
+    }
+
+    fn read_link(&mut self, _: Node, _: &mut [u8]) -> Result<usize, u32> {
+        Err(EINVAL)
+    }
+
+    fn open(&mut self, node: Node, flags: u32) -> Result<(), u32> {
+        self.getattr(node)?;
+        let access = flags & O_ACCMODE;
+        if node.kind() == DT_DIR {
+            return if access == O_RDONLY { Ok(()) } else { Err(EISDIR) };
+        }
+        if flags & O_DIRECTORY != 0 {
+            return Err(ENOTDIR);
+        }
+        if (node == Node::Clone && access != O_RDWR)
+            || (matches!(node, Node::Status(_)) && access != O_RDONLY)
+        {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
+    fn open_io(&mut self, node: Node, flags: u32, process: u32) -> Result<Node, u32> {
+        self.open(node, flags)?;
+        if process == 0 && node.kind() != DT_DIR {
+            return Err(EPERM);
+        }
+        match node {
+            Node::Clone => Ok(Node::Control(self.sessions.allocate(process)?)),
+            Node::Control(id) | Node::Data(id) | Node::Status(id) => {
+                self.sessions.open(id, process)?;
+                Ok(node)
+            }
+            _ => Ok(node),
+        }
+    }
+
+    fn stat_open(&self, _: Node, io: Node) -> Result<Stat, u32> {
+        self.getattr(io)
+    }
+
+    fn close(&mut self, node: Node) {
+        if let Node::Control(id) | Node::Data(id) | Node::Status(id) = node {
+            self.sessions.close(id);
+        }
+    }
+
+    fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+        let mut digits = [0; 11];
+        let content = match node {
+            Node::Data(id) => return self.sessions.read(id, output),
+            Node::Control(id) => {
+                if !self.sessions.exists(id) {
+                    return Err(ENOENT);
+                }
+                digits[10] = b'\n';
+                let start = decimal(id, &mut digits[..10]);
+                &digits[start..]
+            }
+            Node::Status(id) => state_name(self.sessions.state(id)?),
+            _ => return Err(EISDIR),
+        };
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(content.len());
+        let length = output.len().min(content.len() - start);
+        output[..length].copy_from_slice(&content[start..start + length]);
+        Ok(length)
+    }
+
+    fn write(&mut self, node: Node, _: u64, input: &[u8]) -> Result<usize, u32> {
+        match node {
+            Node::Control(id) => self.control(id, input).map(|()| input.len()),
+            Node::Data(id) => self.sessions.write(id, input),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn append(&mut self, node: Node, input: &[u8]) -> Result<usize, u32> {
+        self.write(node, 0, input)
+    }
+
+    fn visit_directory(
+        &mut self, node: Node, offset: u64, mut visit: impl FnMut(DirectoryEntry<'_>) -> bool,
+    ) -> Result<(), u32> {
+        let mut entry = |node: Node, next, name: &[u8]| {
+            visit(DirectoryEntry { qid: self.qid(node), next, kind: node.kind(), name })
+        };
+        match node {
+            Node::Root => {
+                if offset == 0 { entry(Node::Tcp, 1, b"tcp"); }
+            }
+            Node::Tcp => {
+                if offset == 0 && !entry(Node::Clone, 1, b"clone") {
+                    return Ok(());
+                }
+                let mut cookie = offset.max(1);
+                while let Some(id) = self.sessions.ids().filter(|&id| u64::from(id) + 1 > cookie).min() {
+                    let mut digits = [0; 10];
+                    let start = decimal(id, &mut digits);
+                    cookie = u64::from(id) + 1;
+                    if !entry(Node::Connection(id), cookie, &digits[start..]) { break; }
+                }
+            }
+            Node::Connection(id) if self.sessions.exists(id) => {
+                for (index, (file, name)) in [
+                    (Node::Control(id), b"ctl".as_slice()),
+                    (Node::Data(id), b"data"),
+                    (Node::Status(id), b"status"),
+                ].into_iter().enumerate() {
+                    let next = index as u64 + 1;
+                    if next > offset && !entry(file, next, name) { break; }
+                }
+            }
+            Node::Connection(_) => return Err(ENOENT),
+            _ => return Err(ENOTDIR),
+        }
+        Ok(())
+    }
+}
+
+fn decimal(mut value: u32, digits: &mut [u8]) -> usize {
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 { return at; }
+    }
+}
+
+fn state_name(state: State) -> &'static [u8] {
+    match state {
+        State::Closed => b"closed\n",
+        State::Listen => b"listen\n",
+        State::SynSent | State::SynReceived => b"connecting\n",
+        State::Established => b"established\n",
+        State::CloseWait => b"close-wait\n",
+        State::FinWait1 | State::FinWait2 | State::Closing | State::LastAck | State::TimeWait => b"closing\n",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smoltcp::{iface::Config, phy::{DeviceCapabilities, Medium, RxToken, TxToken}, wire::{EthernetAddress, IpCidr}};
+
+    struct IdleDevice;
+    enum NoFrame {}
+
+    impl RxToken for NoFrame {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, _: F) -> R { match self {} }
+    }
+
+    impl TxToken for NoFrame {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, _: usize, _: F) -> R { match self {} }
+    }
+
+    impl Device for IdleDevice {
+        type RxToken<'a> = NoFrame;
+        type TxToken<'a> = NoFrame;
+
+        fn receive(&mut self, _: Instant) -> Option<(NoFrame, NoFrame)> { None }
+        fn transmit(&mut self, _: Instant) -> Option<NoFrame> { None }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut capabilities = DeviceCapabilities::default();
+            capabilities.medium = Medium::Ethernet;
+            capabilities.max_transmission_unit = 1514;
+            capabilities
+        }
+    }
+
+    #[test]
+    fn connect_parses_ipv4_and_starts_a_single_outbound_connection() {
+        let mut device = IdleDevice;
+        let config = Config::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into());
+        let mut interface = Interface::new(config, &mut device, Instant::from_micros(0));
+        interface.update_ip_addrs(|addresses| {
+            addresses.push(IpCidr::new(Ipv4Addr::new(10, 77, 0, 2).into(), 24)).unwrap();
+        });
+        let mut storage = [SocketStorage::EMPTY; SESSIONS];
+        let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
+        let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
+        let mut export = TcpExport::new(interface, device, &mut storage, &mut rx, &mut tx);
+        assert!(matches!(export.open_io(Node::Clone, O_RDWR, 0), Err(EPERM)));
+        let control = export.open_io(Node::Clone, O_RDWR, 7).unwrap();
+        assert_eq!(export.write(control, 0, b"connect 10.77.0.1!0"), Err(EINVAL));
+        let connect = b"connect 10.77.0.1!8080";
+        assert_eq!(export.write(control, 0, connect), Ok(connect.len()));
+        assert_eq!(export.write(control, 0, connect), Err(EINVAL));
+        let mut status = [0; 32];
+        let id = control.id().unwrap();
+        let size = export.read(Node::Status(id), 0, &mut status).unwrap();
+        assert_eq!(&status[..size], b"connecting\n");
+    }
+}

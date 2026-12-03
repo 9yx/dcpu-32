@@ -6,15 +6,20 @@ fn main() {}
 
 #[cfg(target_arch = "dcpu32")]
 mod guest {
-    use core::ffi::{c_int, c_void};
-    use dcpu32_net::ethernet::PioEthernet;
-    use dcpu32_user::{stat::Timespec, time::{clock_gettime, nanosleep, CLOCK_MONOTONIC}, write};
-    use smoltcp::iface::{Config, Interface, SocketSet, SocketStorage};
-    use smoltcp::socket::tcp::{Socket, SocketBuffer, State};
+    use core::{cell::Cell, ffi::{c_int, c_void}};
+    use dcpu32_net::{ethernet::PioEthernet, ninep::{TcpExport, BUFFER_BYTES, SESSIONS}};
+    use dcpu32_user::{
+        ninep::{Client, Fid, Session, Walk}, stat::Timespec,
+        time::{clock_gettime, nanosleep, CLOCK_MONOTONIC}, write, EAGAIN, EIO, EPERM, O_RDONLY, O_RDWR,
+    };
+    use smoltcp::iface::{Config, Interface, SocketStorage};
     use smoltcp::time::Instant;
     use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address};
 
     dcpu32_user::entry!(run);
+
+    static mut RX: [[u8; BUFFER_BYTES]; SESSIONS] = [[0; BUFFER_BYTES]; SESSIONS];
+    static mut TX: [[u8; BUFFER_BYTES]; SESSIONS] = [[0; BUFFER_BYTES]; SESSIONS];
 
     unsafe extern "C" {
         fn getentropy(buffer: *mut c_void, length: usize) -> c_int;
@@ -23,6 +28,15 @@ mod guest {
     fn now() -> Instant {
         let time = clock_gettime(CLOCK_MONOTONIC).unwrap();
         Instant::from_micros(time.tv_sec * 1_000_000 + i64::from(time.tv_nsec) / 1000)
+    }
+
+    fn wait() {
+        nanosleep(Timespec::new(0, 1_000_000), None).unwrap();
+    }
+
+    fn walked(walk: Result<Walk, u32>) -> Fid {
+        let Walk::Complete { fid, .. } = walk.unwrap() else { panic!("partial 9P walk"); };
+        fid
     }
 
     fn run() -> i32 {
@@ -39,35 +53,71 @@ mod guest {
             addresses.push(IpCidr::new(Ipv4Address::new(10, 77, 0, 2).into(), 24)).unwrap();
         });
 
-        let mut rx = [0; 4096];
-        let mut tx = [0; 4096];
-        let mut storage = [SocketStorage::EMPTY; 1];
-        let mut sockets = SocketSet::new(&mut storage[..]);
-        let mut socket = Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..]));
-        socket.listen(8080).unwrap();
-        let handle = sockets.add(socket);
-        let mut received = 0;
+        // This single-threaded task owns the socket storage and the Ethernet page.
+        let rx = unsafe { &mut *core::ptr::addr_of_mut!(RX) };
+        let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX) };
+        let mut storage = [SocketStorage::EMPTY; SESSIONS];
+        let export = TcpExport::new(iface, device, &mut storage, rx, tx);
+        let mut session = Session::new(export, 1536);
+        let mut frame = [0; 1536];
+        let mut response = [0; 1536];
+        let owner = Cell::new(1);
+        let mut client = Client::new(&mut frame, |wire: &mut [u8], request| {
+            session.tree_mut().poll(now());
+            let count = session.handle_for_process(&wire[..request], &mut response, owner.get())
+                .map_err(|_| EIO)?;
+            wire[..count].copy_from_slice(&response[..count]);
+            Ok(count)
+        });
+        client.negotiate().unwrap();
+        let (root, _) = client.attach(0, b"root", b"").unwrap();
+        let clone = walked(client.walk(root, &[b"tcp", b"clone"]));
+        let control = client.open(clone, O_RDWR).unwrap();
+        let mut number = [0; 11];
+        let length = client.read(control, 0, &mut number).unwrap();
+        let id = number[..length].strip_suffix(b"\n").unwrap();
+        let command = b"announce 8080";
+        assert_eq!(client.write(control, 0, command).unwrap(), command.len());
+        let data = walked(client.walk(root, &[b"tcp", id, b"data"]));
+        owner.set(2);
+        assert_eq!(client.open(data, O_RDWR), Err(EPERM));
+        owner.set(1);
+        let data = client.open(data, O_RDWR).unwrap();
+        client.clunk(control.fid).unwrap();
+
         let mut buffer = [0; 1024];
         loop {
-            iface.poll(now(), &mut device, &mut sockets);
-            let socket = sockets.get_mut::<Socket>(handle);
-            if socket.can_recv() && socket.can_send() {
-                let length = (socket.send_capacity() - socket.send_queue()).min(buffer.len());
-                let count = socket.recv_slice(&mut buffer[..length]).unwrap();
-                assert_eq!(socket.send_slice(&buffer[..count]).unwrap(), count);
-                received += count;
-            }
-            if socket.state() == State::CloseWait && socket.recv_queue() == 0 {
-                socket.close();
-            }
-            if socket.state() == State::Closed {
-                if received == 0 {
-                    return 2;
+            match client.read(data, 0, &mut buffer) {
+                Err(EAGAIN) => wait(),
+                Ok(0) => break,
+                Ok(count) => {
+                    let mut remaining = &buffer[..count];
+                    while !remaining.is_empty() {
+                        match client.write(data, 0, remaining) {
+                            Err(EAGAIN) => wait(),
+                            Ok(written) if written != 0 => remaining = &remaining[written..],
+                            _ => return 2,
+                        }
+                    }
                 }
-                write(1, b"guest TCP echo complete\n").unwrap();
-                return 0;
+                Err(_) => return 2,
             }
-            nanosleep(Timespec::new(0, 1_000_000), None).unwrap();
         }
+        let ctl = walked(client.walk(root, &[b"tcp", id, b"ctl"]));
+        let ctl = client.open(ctl, O_RDWR).unwrap();
+        client.write(ctl, 0, b"hangup").unwrap();
+        let status = walked(client.walk(root, &[b"tcp", id, b"status"]));
+        let status = client.open(status, O_RDONLY).unwrap();
+        loop {
+            let length = client.read(status, 0, &mut buffer).unwrap();
+            if &buffer[..length] == b"closed\n" { break; }
+            wait();
+        }
+        for file in [ctl, data, status] {
+            client.clunk(file.fid).unwrap();
+        }
+        assert!(matches!(client.walk(root, &[b"tcp", id]), Ok(Walk::Partial { count: 1 })));
+        write(1, b"guest TCP echo through 9P complete\n").unwrap();
+        0
     }
 }
