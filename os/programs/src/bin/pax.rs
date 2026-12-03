@@ -408,6 +408,12 @@ enum LinkKey {
     Cpio(u64),
 }
 
+#[derive(Clone, Default)]
+struct PatternMatch {
+    found: bool,
+    selected: bool,
+}
+
 fn tar_link_key(path: &[u8]) -> Option<LinkKey> {
     extract::clean(path, false).ok().map(LinkKey::Tar)
 }
@@ -429,7 +435,7 @@ fn read_archive(
         None
     };
     let limits = extractor.as_ref().map(Extractor::name_limits);
-    let mut matched = vec![false; patterns.len()];
+    let mut matches = vec![PatternMatch::default(); patterns.len()];
     let mut directories = Vec::<Vec<u8>>::new();
     let mut links = BTreeMap::<LinkKey, (Vec<u8>, create::Identity)>::new();
     let mut failed = false;
@@ -441,16 +447,17 @@ fn read_archive(
                 .is_none_or(|extractor| extractor.newer_than_destination(&member));
         let name = member.name.strip_suffix(b"/").unwrap_or(&member.name);
         let mut selected = patterns.is_empty();
-        for (index, pattern) in patterns.iter().enumerate() {
-            if (!options.first || !matched[index])
+        for (pattern, matched) in patterns.iter().zip(&mut matches) {
+            if (!options.first || !matched.selected)
                 && (fnmatch(pattern, name, 0)
                     || name
                         .strip_prefix(b"./")
                         .is_some_and(|plain| fnmatch(pattern, plain, 0)))
             {
-                selected |= eligible;
-                matched[index] |= eligible || !options.first;
-                if eligible && !options.directory_only && member.kind == Kind::Directory {
+                selected = true;
+                matched.found = true;
+                matched.selected |= eligible;
+                if !options.directory_only && member.kind == Kind::Directory {
                     directories.push([name, b"/"].concat());
                 }
             }
@@ -544,8 +551,8 @@ fn read_archive(
             }
         }
     }
-    for (pattern, found) in patterns.iter().zip(matched) {
-        if !found {
+    for (pattern, matched) in patterns.iter().zip(matches) {
+        if !matched.found {
             diagnostic(NAME, pattern, b"pattern did not match");
             failed = true;
         }

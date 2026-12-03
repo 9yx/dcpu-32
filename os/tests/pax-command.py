@@ -155,6 +155,25 @@ printf 'header names passed\n'
 """.encode().replace(b"BAD_TEMPLATE", b"x" * 101)
 
 
+update_selection_script = rb"""set -e
+cd /tmp
+mkdir selected excluded
+(cd selected && pax -r -f /update-before.tar)
+(cd excluded && pax -r -f /update-before.tar)
+(cd selected && pax -run -f /update-after.tar batch)
+cmp selected/batch/input /payload
+cmp selected/batch/skip /local
+(cd selected && pax -run -f /update-after.tar batch/skip)
+cmp selected/batch/skip /local
+(cd excluded && pax -rcun -f /update-after.tar batch)
+cmp excluded/batch/input /local
+cmp excluded/batch/skip /local
+cmp excluded/outside /payload
+if (cd selected && pax -run -f /update-after.tar missing); then exit 113; fi
+printf 'archive update selection passed\n'
+"""
+
+
 boundary_script = rb"""set -e
 cd /tmp
 mkdir cross copied
@@ -696,6 +715,18 @@ with TemporaryDirectory() as directory:
             "override-defaults": b"old/a:77:cli\nold/b:987:local\n",
             "override-forced": b"old/b:12::forced\n",
             "expected-ownership": b"123:456\n",
+            "update-selection-checks": update_selection_script,
+            "update-before.tar": fixture(tarfile.PAX_FORMAT, lambda tar: (
+                add(tar, "batch", mode=0o755, kind=tarfile.DIRTYPE, headers={"mtime": "20"}),
+                add(tar, "batch/input", b"local\n", headers={"mtime": "10"}),
+                add(tar, "batch/skip", b"local\n", headers={"mtime": "10"}),
+            )),
+            "update-after.tar": fixture(tarfile.PAX_FORMAT, lambda tar: (
+                add(tar, "batch", mode=0o755, kind=tarfile.DIRTYPE, headers={"mtime": "1"}),
+                add(tar, "batch/input", payload, headers={"mtime": "11"}),
+                add(tar, "batch/skip", payload, headers={"mtime": "9"}),
+                add(tar, "outside", payload),
+            )),
             "boundary-checks": boundary_script,
             "boundary-expected": b"d cross\n- cross/local\nd cross/mounted\n- cross/imported\n",
             "boundary-separate": b"d cross/mounted\n- cross/mounted/remote\n",
@@ -854,6 +885,10 @@ with TemporaryDirectory() as directory:
         if host_tar := which("tar"):
             result = subprocess.run([host_tar, "-tf", "-"], input=named, capture_output=True, check=True)
             assert result.stdout.splitlines() == [b"renamed/path", b"local", b"another"]
+
+        archive_selection = run(image, "update-selection-checks")
+        assert b"missing: pattern did not match" in archive_selection, (image, archive_selection[:2000])
+        assert archive_selection.endswith(b"archive update selection passed\n$ exit\nconsole: stopped\n"), (image, archive_selection[:2000])
 
         archive_boundary = run(image, "boundary-checks")
         assert archive_boundary.endswith(b"archive boundary passed\n$ exit\nconsole: stopped\n"), (image, archive_boundary[:2000])
