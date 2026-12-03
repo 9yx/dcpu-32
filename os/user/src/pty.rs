@@ -1,5 +1,10 @@
 //! Pseudo-terminal pair lifetime and byte transport.
-use crate::{pipe::Pipe, EACCES, EAGAIN, EIO, ENOENT, ENOSPC};
+use crate::{
+    pipe::{Pipe, CAPACITY},
+    terminal::Terminal,
+    termios::{Termios, ECHO, ICANON, ISIG, NOFLSH, ONLCR, OPOST, TCSAFLUSH},
+    EACCES, EAGAIN, EINVAL, EIO, ENOENT, ENOSPC,
+};
 
 const PAIRS: usize = 8;
 const ID_MASK: u32 = 0x0fff_ffff;
@@ -70,13 +75,16 @@ pub(crate) struct Pair {
     opened_slave: bool,
     to_master: Pipe,
     to_slave: Pipe,
+    terminal: Terminal,
 }
 
 impl Pair {
     fn new(id: PtyId) -> Self {
+        let mut terminal = Terminal::new();
+        terminal.set_attrs(Termios { c_iflag: 0, c_oflag: 0, c_lflag: 0, ..Termios::INITIAL });
         Self {
             id, owner: None, master: true, unlocked: false, slaves: 0, opened_slave: false,
-            to_master: Pipe::device_stream(), to_slave: Pipe::device_stream(),
+            to_master: Pipe::device_stream(), to_slave: Pipe::device_stream(), terminal,
         }
     }
 
@@ -100,6 +108,68 @@ impl Pair {
         Ok(())
     }
 
+    pub(crate) fn attrs(&self) -> Termios {
+        self.terminal.attrs
+    }
+
+    pub(crate) fn set_attrs(&mut self, action: u32, attrs: Termios) -> Result<(), u32> {
+        use crate::termios::{TCSADRAIN, TCSANOW};
+        if !matches!(action, TCSANOW | TCSADRAIN | TCSAFLUSH) {
+            return Err(EINVAL);
+        }
+        let attrs = attrs.apply_speeds()?;
+        if action == TCSAFLUSH {
+            self.terminal.flush_input();
+            self.to_slave.consume(self.to_slave.queued_bytes());
+        }
+        self.terminal.set_pty_attrs(attrs);
+        self.service_input();
+        self.resume_echo();
+        Ok(())
+    }
+
+    fn canonical(&self) -> bool {
+        self.terminal.attrs.c_lflag & ICANON != 0
+    }
+
+    fn echo_to(output: &mut Pipe, byte: u8) {
+        let written = output.write(&[byte], false, true, true);
+        debug_assert_eq!(written, Some(Ok(1)));
+    }
+
+    fn resume_echo(&mut self) {
+        let output = &mut self.to_master;
+        self.terminal.pty_resume_echo(CAPACITY - output.queued_bytes(), &mut |byte| Self::echo_to(output, byte));
+    }
+
+    fn service_input(&mut self) {
+        if !self.canonical() {
+            return;
+        }
+        while self.terminal.ready_line().is_none() {
+            let mut input = [0];
+            if self.to_slave.queued_bytes() == 0 {
+                break;
+            }
+            self.to_slave.peek(&mut input, false, true).expect("PTY input queue").expect("queued byte");
+            let credit = self.terminal.pty_echo_space(input[0]);
+            if self.master && CAPACITY - self.to_master.queued_bytes() < credit {
+                break;
+            }
+            self.to_slave.consume(1);
+            let mut byte = Some(input[0]);
+            let output = &mut self.to_master;
+            let live = self.master;
+            self.terminal.canonical_line(0, |byte| {
+                if live { Self::echo_to(output, byte); }
+            }, || Ok(byte.take())).expect("in-memory PTY input");
+            if self.terminal.take_signal().is_some() && self.terminal.attrs.c_lflag & NOFLSH == 0 {
+                output.consume(output.queued_bytes());
+            }
+        }
+        self.resume_echo();
+    }
+
     fn peer_hung_up(&self, end: End) -> bool {
         match end {
             End::Master => self.opened_slave && self.slaves == 0,
@@ -113,14 +183,40 @@ impl Pair {
             // A read can drain pending bytes or immediately return EOF or EIO.
             return READ_EVENTS | POLLHUP;
         }
-        let (input, output) = match end {
-            End::Master => (&self.to_master, &self.to_slave),
-            End::Slave => (&self.to_slave, &self.to_master),
-        };
-        input.poll_events(PipeEnd::Read) | output.poll_events(PipeEnd::Write)
+        match end {
+            End::Master => {
+                let room = CAPACITY - self.to_master.queued_bytes();
+                let write = if self.canonical() || room >= self.terminal.pty_echo_space(0) {
+                    self.to_slave.poll_events(PipeEnd::Write)
+                } else {
+                    0
+                };
+                self.to_master.poll_events(PipeEnd::Read) | write
+            }
+            End::Slave => {
+                let read = if self.canonical() {
+                    if self.terminal.ready_line().is_some() { READ_EVENTS } else { 0 }
+                } else if self.terminal.raw_available() != 0 {
+                    READ_EVENTS
+                } else {
+                    self.to_slave.poll_events(PipeEnd::Read)
+                };
+                let room = CAPACITY - self.to_master.queued_bytes();
+                let minimum = if self.terminal.attrs.c_oflag & (OPOST | ONLCR) == OPOST | ONLCR { 2 } else { 1 };
+                let write = if !self.terminal.output_stopped() && !self.terminal.output_pending() && room >= minimum {
+                    crate::poll::POLLOUT
+                } else {
+                    0
+                };
+                read | write
+            }
+        }
     }
 
     pub(crate) fn read(&mut self, end: End, output: &mut [u8]) -> Result<usize, u32> {
+        if output.is_empty() {
+            return Ok(0);
+        }
         let count = self.peek(end, output)?;
         self.consume(end, count)?;
         Ok(count)
@@ -133,7 +229,21 @@ impl Pair {
         let hung_up = self.peer_hung_up(end);
         let queue = match end {
             End::Master => &self.to_master,
-            End::Slave => &self.to_slave,
+            End::Slave => {
+                if self.canonical() {
+                    if let Some(line) = self.terminal.ready_line() {
+                        let count = output.len().min(line.len());
+                        output[..count].copy_from_slice(&line[..count]);
+                        return Ok(count);
+                    }
+                    return if hung_up { Ok(self.terminal.raw_prefix(output)) } else { Err(EAGAIN) };
+                }
+                let prefix = self.terminal.raw_prefix(output);
+                if prefix != 0 {
+                    return Ok(prefix);
+                }
+                &self.to_slave
+            }
         };
         if queue.queued_bytes() == 0 {
             return match (hung_up, end) {
@@ -146,6 +256,23 @@ impl Pair {
     }
 
     pub(crate) fn consume(&mut self, end: End, count: usize) -> Result<(), u32> {
+        if let End::Slave = end {
+            if self.canonical() || self.terminal.raw_available() != 0 {
+                let available = if self.canonical() && self.master {
+                    self.terminal.ready_line().map_or(0, <[u8]>::len)
+                } else {
+                    self.terminal.raw_available()
+                };
+                if count > available {
+                    return Err(EINVAL);
+                }
+                if available != 0 || self.terminal.ready_line().is_some() {
+                    self.terminal.consume_line(count);
+                    self.service_input();
+                }
+                return Ok(());
+            }
+        }
         let queue = match end {
             End::Master => &mut self.to_master,
             End::Slave => &mut self.to_slave,
@@ -154,6 +281,10 @@ impl Pair {
             return Err(crate::EINVAL);
         }
         queue.consume(count);
+        if let End::Master = end {
+            self.resume_echo();
+            self.service_input();
+        }
         Ok(())
     }
 
@@ -164,11 +295,49 @@ impl Pair {
         if self.peer_hung_up(end) {
             return Err(EIO);
         }
-        let queue = match end {
-            End::Master => &mut self.to_slave,
-            End::Slave => &mut self.to_master,
+        let written = match end {
+            End::Master => {
+                if self.canonical() {
+                    self.service_input();
+                }
+                let attrs = self.terminal.attrs;
+                if self.canonical() || (attrs.c_iflag == 0 && attrs.c_lflag & (ECHO | ISIG) == 0) {
+                    let count = self.to_slave.write(input, false, true, true).expect("nonblocking PTY queue")?;
+                    self.service_input();
+                    return Ok(count);
+                }
+                let mut count = 0;
+                for &byte in input {
+                    if self.to_slave.queued_bytes() == CAPACITY
+                        || CAPACITY - self.to_master.queued_bytes() < self.terminal.pty_echo_space(byte)
+                    {
+                        break;
+                    }
+                    let output = &mut self.to_master;
+                    if let Some(byte) = self.terminal.pty_raw_input(byte, &mut |b| Self::echo_to(output, b)) {
+                        Self::echo_to(&mut self.to_slave, byte);
+                    }
+                    if self.terminal.take_signal().is_some() && attrs.c_lflag & NOFLSH == 0 {
+                        self.to_slave.consume(self.to_slave.queued_bytes());
+                        output.consume(output.queued_bytes());
+                    }
+                    count += 1;
+                }
+                self.resume_echo();
+                count
+            }
+            End::Slave => {
+                self.resume_echo();
+                let output = &mut self.to_master;
+                if self.terminal.attrs.c_oflag & OPOST == 0
+                    && !self.terminal.output_stopped() && !self.terminal.output_pending()
+                {
+                    return output.write(input, false, true, true).expect("nonblocking PTY queue");
+                }
+                self.terminal.pty_write(input, CAPACITY - output.queued_bytes(), |byte| Self::echo_to(output, byte))
+            }
         };
-        queue.write(input, false, true, true).expect("nonblocking PTY queue")
+        if written == 0 { Err(EAGAIN) } else { Ok(written) }
     }
 }
 
@@ -213,7 +382,10 @@ impl Ptys {
             else { return; };
         let pair = slot.as_mut().unwrap();
         match end {
-            End::Master => pair.master = false,
+            End::Master => {
+                pair.master = false;
+                pair.service_input();
+            }
             End::Slave => pair.slaves = pair.slaves.saturating_sub(1),
         }
         if !pair.master && pair.slaves == 0 {

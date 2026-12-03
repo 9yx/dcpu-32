@@ -300,6 +300,85 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn set_pty_attrs(&mut self, attrs: Termios) {
+        if self.consumed != 0 {
+            self.line.copy_within(self.consumed..self.length, 0);
+            self.echo_widths.copy_within(self.consumed..self.length, 0);
+            self.length -= self.consumed;
+            self.consumed = 0;
+        }
+        self.set_attrs(attrs);
+    }
+
+    pub(crate) fn ready_line(&self) -> Option<&[u8]> {
+        self.ready.then(|| &self.line[self.consumed..self.length])
+    }
+
+    /// Maximum output from the next input byte, including any resumed echo.
+    pub(crate) fn pty_echo_space(&self, byte: u8) -> usize {
+        let byte = self.strip_input(byte);
+        if !self.literal_next && self.attrs.c_iflag & IXON != 0
+            && byte != 0 && (byte == self.attrs.c_cc[VSTART] || byte == self.attrs.c_cc[VSTOP])
+        {
+            return 0;
+        }
+        let queued = 2 * self.echo_len;
+        if self.attrs.c_lflag & ECHO == 0 {
+            return queued + usize::from(self.attrs.c_lflag & ECHONL != 0) * 2;
+        }
+        let byte = self.map_input(byte).unwrap_or(0);
+        if self.attrs.c_lflag & (ICANON | ECHOE) == ICANON | ECHOE
+            && byte != 0 && (byte == self.attrs.c_cc[VWERASE] || byte == self.attrs.c_cc[VERASE])
+        {
+            let erase = 3 * self.echo_widths[..self.length].iter().map(|&n| usize::from(n)).sum::<usize>();
+            queued + erase.max(4)
+        } else {
+            queued + 4
+        }
+    }
+
+    pub(crate) fn pty_raw_input(&mut self, byte: u8, put: &mut impl FnMut(u8)) -> Option<u8> {
+        let Received::Data(input) = self.receive_byte(byte) else { return None };
+        self.echo(input.byte, input.literal, put);
+        Some(input.byte)
+    }
+
+    /// Write as many source bytes as fit after output processing.
+    pub(crate) fn pty_write(
+        &mut self, input: &[u8], mut space: usize, mut put: impl FnMut(u8),
+    ) -> usize {
+        if self.output_stopped() || self.output_pending() {
+            return 0;
+        }
+        // The caller flushes pending echo before supplying the remaining space.
+        let mut written = 0;
+        for &byte in input {
+            let mut column = self.column;
+            let mut bytes = [0; 2];
+            let mut len = 0;
+            Self::write_processed(self.attrs.c_oflag, &mut column, &[byte], &mut |out| {
+                bytes[len] = out;
+                len += 1;
+            });
+            if len > space {
+                break;
+            }
+            bytes[..len].iter().copied().for_each(&mut put);
+            space -= len;
+            self.column = column;
+            written += 1;
+        }
+        written
+    }
+
+    pub(crate) fn pty_resume_echo(&mut self, space: usize, put: &mut impl FnMut(u8)) -> bool {
+        if space < 2 * self.echo_len {
+            return false;
+        }
+        self.flush_output(put);
+        !self.output_pending()
+    }
+
     pub(crate) fn raw_available(&self) -> usize {
         self.length - self.consumed + self.count
     }

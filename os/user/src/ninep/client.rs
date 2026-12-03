@@ -295,6 +295,25 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         attributes::decode(reply, device)
     }
 
+    pub(crate) fn pty_attrs(
+        &mut self, file: Opened, change: Option<(u32, crate::termios::Termios)>,
+    ) -> Result<crate::termios::Termios, u32> {
+        use crate::termios::Termios;
+        let mut reply = self.request(wire::TPTYATTR, |out| {
+            out.u32(file.fid.0)?;
+            if let Some((action, attrs)) = change {
+                out.u32(action)?;
+                out.bytes(&attrs.to_wire())?;
+            }
+            Some(())
+        })?;
+        let bytes = reply.take(Termios::WIRE_LEN).ok_or(EPROTO)?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok(Termios::from_wire(bytes.try_into().unwrap()))
+    }
+
     pub(crate) fn pty_control(&mut self, file: Opened, control: crate::pty::PtyControl) -> Result<u32, u32> {
         use crate::pty::PtyControl;
         let mut reply = self.request(wire::TPTYCONTROL, |out| {

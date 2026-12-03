@@ -86,6 +86,11 @@ pub trait Tree {
         Err(ENOSYS)
     }
     fn close(&mut self, _node: Self::Node) {}
+    fn pty_attrs(
+        &mut self, _io_node: Self::Node, _change: Option<(u32, crate::termios::Termios)>,
+    ) -> Result<crate::termios::Termios, u32> {
+        Err(crate::ENOTTY)
+    }
     fn pty_peek(&mut self, _io_node: Self::Node, _output: &mut [u8]) -> Result<usize, u32> {
         Err(crate::ENOTTY)
     }
@@ -470,6 +475,24 @@ impl<T: Tree> Session<T> {
                 let writable = entry.opened.map(|(flags, _)| flags & wire::ACCESS_MODE != wire::OPEN_READ_ONLY);
                 self.tree.setattr(entry.node, request, writable)?;
                 0
+            }
+            wire::TPTYATTR => {
+                use crate::termios::Termios;
+                let fid = body.u32().ok_or(EINVAL)?;
+                let change = if body.done() {
+                    None
+                } else {
+                    let action = body.u32().ok_or(EINVAL)?;
+                    let bytes = body.take(Termios::WIRE_LEN).ok_or(EINVAL)?;
+                    Some((action, Termios::from_wire(bytes.try_into().unwrap())))
+                };
+                if !body.done() || payload.len() < Termios::WIRE_LEN {
+                    return Err(EINVAL);
+                }
+                let (_, node) = self.entry(fid)?.opened.ok_or(EBADF)?;
+                let attrs = self.tree.pty_attrs(node, change)?;
+                payload[..Termios::WIRE_LEN].copy_from_slice(&attrs.to_wire());
+                Termios::WIRE_LEN
             }
             wire::TPTYCONTROL => {
                 use crate::pty::PtyControl;

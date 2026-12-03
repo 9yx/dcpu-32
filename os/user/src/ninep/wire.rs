@@ -53,6 +53,7 @@ pub(super) const TSEEK: u8 = 222;
 /// Manage a PTY through the already-open master fid.
 pub(super) const TPTYCONTROL: u8 = 224;
 pub(super) const TPTYPEEK: u8 = 226;
+pub(super) const TPTYATTR: u8 = 228;
 pub(super) const RLERROR: u8 = 7;
 /// Minimum negotiated frame size, including the full Rlopen/Rlcreate reply.
 pub const MIN_MSIZE: usize = 24;

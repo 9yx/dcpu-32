@@ -391,18 +391,29 @@ impl<'a> ArchiveMount<'a> {
 }
 
 impl ArchivePort for ArchiveMount<'_> {
+    fn pty_attrs(
+        &mut self, handle: RemoteHandle, change: Option<(u32, crate::termios::Termios)>,
+    ) -> Result<crate::termios::Termios, u32> {
+        let file = self.file(handle)?.file;
+        self.client.pty_attrs(file, change)
+    }
+
     fn read_pty(
         &mut self, handle: RemoteHandle, count: usize,
         deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
     ) -> Result<usize, u32> {
         let file = self.file(handle)?.file;
+        if count == 0 {
+            return Ok(0);
+        }
         let bytes = self.client.read_packet(super::wire::TPTYPEEK, file, 0, count)?;
         let count = bytes.len();
         if count != 0 {
             // The broker serializes device requests, including this copy and consume.
             deliver(bytes)?;
-            self.client.pty_control(file, crate::pty::PtyControl::Consume { count: count as u32 })?;
         }
+        // A zero-byte canonical record is an input EOF character, not a closed stream.
+        self.client.pty_control(file, crate::pty::PtyControl::Consume { count: count as u32 })?;
         Ok(count)
     }
 

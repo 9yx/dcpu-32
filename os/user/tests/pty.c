@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -17,6 +19,11 @@
 
 static volatile sig_atomic_t caught;
 static void interrupt_read(int signal) { caught = signal; }
+
+static void *check_canonical(void *payload) {
+    struct termios attrs;
+    return tcgetattr(*(int *)payload, &attrs) == 0 && (attrs.c_lflag & ICANON) ? payload : NULL;
+}
 
 void _start(void) {
     CHECK(posix_openpt(O_RDONLY) == -1 && errno == EINVAL);
@@ -175,6 +182,53 @@ void _start(void) {
         CHECK(read(slave, block, sizeof block) == sizeof block);
     CHECK(read(slave, bytes, sizeof bytes) == sizeof bytes && memcmp(bytes, "buffered", 8) == 0);
     CHECK(read(slave, &byte, 1) == 1 && byte == '!');
+
+    CHECK(isatty(slave) == 1 && isatty(duplicate) == 1);
+    struct termios raw, cooked, shared;
+    CHECK(tcgetattr(slave, &raw) == 0 && (raw.c_lflag & ICANON) == 0);
+    cooked = raw;
+    cooked.c_iflag |= ICRNL | IXON;
+    cooked.c_oflag |= OPOST | ONLCR;
+    cooked.c_lflag |= ICANON | ECHO | ECHOE;
+    CHECK(tcsetattr(slave, TCSANOW, &cooked) == 0);
+    CHECK(tcgetattr(duplicate, &shared) == 0 && shared.c_lflag == cooked.c_lflag);
+    pthread_t thread;
+    void *result;
+    CHECK(pthread_create(&thread, NULL, check_canonical, &slave) == 0);
+    CHECK(pthread_join(thread, &result) == 0 && result == &slave);
+    CHECK(write(duplicate, "ab", 2) == 2);
+    CHECK(read(slave, bytes, sizeof bytes) == -1 && errno == EAGAIN);
+    CHECK(poll(&ends[1], 1, 0) == 1 && ends[1].revents == POLLOUT);
+    CHECK(read(duplicate, bytes, sizeof bytes) == 2 && memcmp(bytes, "ab", 2) == 0);
+    CHECK(write(duplicate, "\177c\r", 3) == 3);
+    CHECK(read(slave, bytes, sizeof bytes) == 3 && memcmp(bytes, "ac\n", 3) == 0);
+    CHECK(read(duplicate, bytes, sizeof bytes) == 6 && memcmp(bytes, "\b \bc\r\n", 6) == 0);
+
+    // Empty canonical EOF is a record. Reading it once leaves the line waiting.
+    char eof = cooked.c_cc[VEOF];
+    char cooked_data[32];
+    CHECK(write(duplicate, &eof, 1) == 1);
+    CHECK(read(slave, cooked_data, sizeof cooked_data) == 0);
+    CHECK(read(slave, cooked_data, sizeof cooked_data) == -1 && errno == EAGAIN);
+    CHECK(write(duplicate, "e", 1) == 1 && write(duplicate, &eof, 1) == 1);
+    CHECK(read(slave, bytes, sizeof bytes) == 1 && bytes[0] == 'e');
+    CHECK(read(duplicate, bytes, sizeof bytes) == 1 && bytes[0] == 'e');
+
+    char stop = cooked.c_cc[VSTOP], start = cooked.c_cc[VSTART];
+    CHECK(write(duplicate, &stop, 1) == 1);
+    CHECK(write(slave, "x", 1) == -1 && errno == EAGAIN);
+    CHECK(write(duplicate, "q", 1) == 1);
+    struct pollfd echo = {duplicate, POLLIN, 0};
+    CHECK(poll(&echo, 1, 0) == 0);
+    CHECK(write(duplicate, &start, 1) == 1);
+    CHECK(poll(&echo, 1, 0) == 1 && echo.revents == POLLIN);
+    CHECK(read(duplicate, bytes, sizeof bytes) == 1 && bytes[0] == 'q');
+    CHECK(write(slave, "x\n", 2) == 2);
+    CHECK(read(duplicate, bytes, sizeof bytes) == 3 && memcmp(bytes, "x\r\n", 3) == 0);
+    CHECK(write(duplicate, "lost\n", 5) == 5);
+    CHECK(tcsetattr(slave, TCSAFLUSH, &raw) == 0);
+    CHECK(read(slave, bytes, sizeof bytes) == -1 && errno == EAGAIN);
+    CHECK(read(duplicate, bytes, sizeof bytes) == 6 && memcmp(bytes, "lost\r\n", 6) == 0);
 
     int others[7];
     for (unsigned i = 0; i < sizeof others / sizeof others[0]; i++) {

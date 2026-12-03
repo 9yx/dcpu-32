@@ -681,6 +681,13 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
     }
 
+    fn pty_attrs(
+        &mut self, node: Self::Node, change: Option<(u32, crate::termios::Termios)>,
+    ) -> Result<crate::termios::Termios, u32> {
+        let GraphicsNode::Standard(node) = node else { return Err(crate::ENOTTY) };
+        self.standard.pty_attrs(node, change)
+    }
+
     fn pty_peek(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {
         let GraphicsNode::Standard(node) = node else { return Err(crate::ENOTTY) };
         self.standard.pty_peek(node, output)

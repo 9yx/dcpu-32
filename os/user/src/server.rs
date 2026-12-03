@@ -472,7 +472,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         // These handlers use process resources and endpoint-local transfers.
         let sibling = caller != process_id;
-        if sibling && !matches!(operation,
+        let sibling_pty_attrs = sibling && matches!(operation,
+            TCGETATTR | TCGETATTR_BUFFER | TCSETATTR | TCSETATTR_TIMED | TCSETATTR_BUFFER
+        ) && match process.descriptors.get(if operation == TCSETATTR_TIMED { fd & 0xffff } else { fd }) {
+            Ok(OpenFile::Filesystem(index)) => self.files.file_ref(index).node.is_pty(),
+            _ => false,
+        };
+        if sibling && !sibling_pty_attrs && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
             | STATVFS_FETCH | FSTATVFS | PATHCONF_FETCH | FPATHCONF | GETDENTS | GETDENTS_WIDE
@@ -1463,10 +1469,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 };
             }
             TCGETATTR => {
-                if let Err(errno) = self.check_terminal(fd) {
-                    return [errno, 0, 0, 0];
-                }
-                let attrs = self.terminal.attrs;
+                let attrs = match self.get_terminal_attrs(fd) {
+                    Ok(attrs) => attrs,
+                    Err(errno) => return [errno, 0, 0, 0],
+                };
                 let (flags, chars) = attrs.encode();
                 return [0, flags, chars, READ_CONTROLS_PRESENT | u32::from(attrs.read_controls())];
             }
@@ -1478,8 +1484,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if speed && hi as usize != Termios::WIRE_LEN {
                     return [EINVAL, 0, 0, 0];
                 }
-                self.check_terminal(fd).and_then(|()| {
-                    let mut attrs = self.terminal.attrs;
+                self.get_terminal_attrs(fd).and_then(|mut attrs| {
                     if (hi as usize) < Termios::FLOW_WIRE_LEN {
                         attrs.c_iflag &= !FLOW_FLAGS;
                     }
@@ -1495,22 +1500,22 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let timed = header & 0xffff == TCSETATTR_TIMED;
                 let controls = timed.then_some((fd >> 16) as u16);
                 let fd = if timed { fd & 0xffff } else { fd };
-                let attrs = Termios::decode(lo, hi, self.terminal.attrs);
-                let attrs = controls.map_or(attrs, |value| attrs.with_read_controls(value));
-                self.set_attrs(caller, fd, count as u32, || Ok(attrs), get)
+                self.set_attrs(caller, fd, count as u32, |previous| {
+                    let attrs = Termios::decode(lo, hi, previous);
+                    Ok(controls.map_or(attrs, |value| attrs.with_read_controls(value)))
+                }, get)
             }
             TCSETATTR_BUFFER if lo == 0 => {
                 let Some(local) = Termios::wire_local_flags(hi as usize, header & TERMIOS_ECHOCTL != 0) else {
                     return [EINVAL, 0, 0, 0];
                 };
                 let copy_input = self.copy_input;
-                let previous = self.terminal.attrs;
                 let speed = header & TERMIOS_SPEED != 0;
                 if speed && hi as usize != Termios::WIRE_LEN {
                     return [EINVAL, 0, 0, 0];
                 }
                 let action = (header & !(TERMIOS_ECHOCTL | TERMIOS_SPEED)) >> 16;
-                self.set_attrs(caller, fd, action, || {
+                self.set_attrs(caller, fd, action, |previous| {
                     let mut bytes = previous.to_wire();
                     copy_input(caller, &mut bytes[..hi as usize])?;
                     let mut attrs = Termios::from_wire(bytes);
@@ -2751,17 +2756,44 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         true
     }
 
+    fn pty_description(&self, fd: u32) -> Result<Option<Node>, u32> {
+        let file = self.descriptors.get(fd)?;
+        Ok(match file {
+            OpenFile::Filesystem(index) => {
+                let node = self.files.file_ref(index).node;
+                node.is_pty().then_some(node)
+            }
+            _ => None,
+        })
+    }
+
+    fn get_terminal_attrs(&mut self, fd: u32) -> Result<Termios, u32> {
+        if let Some(node) = self.pty_description(fd)? {
+            return self.fs.pty_attrs(node, None);
+        }
+        self.check_terminal(fd)?;
+        Ok(self.terminal.attrs)
+    }
+
     fn set_attrs(
         &mut self,
         caller: u32,
         fd: u32,
         action: u32,
-        attrs: impl FnOnce() -> Result<Termios, u32>,
+        attrs: impl FnOnce(Termios) -> Result<Termios, u32>,
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<u32, u32> {
-        self.check_terminal(fd)?;
+        let pty = self.pty_description(fd)?;
+        if pty.is_none() {
+            self.check_terminal(fd)?;
+        }
         if !matches!(action, TCSANOW | TCSADRAIN | TCSAFLUSH) {
             return Err(EINVAL);
+        }
+        if let Some(node) = pty {
+            let previous = self.fs.pty_attrs(node, None)?;
+            self.fs.pty_attrs(node, Some((action, attrs(previous)?)))?;
+            return Ok(0);
         }
         // A background caller may retry the original trap. Keep its grant
         // intact until the terminal access check succeeds.
@@ -2769,7 +2801,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if action != TCSANOW && self.wait_for_drain() {
             return Ok(0);
         }
-        let attrs = attrs()?.apply_speeds()?;
+        let attrs = attrs(self.terminal.attrs)?.apply_speeds()?;
         if action == TCSAFLUSH {
             self.discard_terminal_input(get)?;
         }

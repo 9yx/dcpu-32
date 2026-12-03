@@ -181,6 +181,17 @@ impl Tree for PtyExport {
         }
     }
 
+    fn pty_attrs(
+        &mut self, node: PtyNode, change: Option<(u32, crate::termios::Termios)>,
+    ) -> Result<crate::termios::Termios, u32> {
+        let (id, _) = stream(node).map_err(|_| crate::ENOTTY)?;
+        let pair = self.0.get_mut(id)?;
+        if let Some((action, attrs)) = change {
+            pair.set_attrs(action, attrs)?;
+        }
+        Ok(pair.attrs())
+    }
+
     fn pty_peek(&mut self, node: PtyNode, output: &mut [u8]) -> Result<usize, u32> {
         let (id, end) = stream(node).map_err(|_| crate::ENOTTY)?;
         self.0.get(id)?.peek(end, output)
