@@ -58,6 +58,32 @@ pub unsafe extern "C" fn pthread_mutexattr_setprotocol(attr: *mut MutexAttr, pro
     status(unsafe { attr.as_mut() }.ok_or(EINVAL).and_then(|attr| attr.set_protocol(protocol as u32)))
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_getprioceiling(attr: *const MutexAttr, ceiling: *mut c_int) -> c_int {
+    status(unsafe { get_attr(attr, ceiling, MutexAttr::priority_ceiling) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_setprioceiling(attr: *mut MutexAttr, ceiling: c_int) -> c_int {
+    status(unsafe { attr.as_mut() }.ok_or(EINVAL).and_then(|attr| attr.set_priority_ceiling(ceiling as u32)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutex_getprioceiling(mutex: *const Mutex, ceiling: *mut c_int) -> c_int {
+    status(unsafe { mutex.as_ref().zip(ceiling.as_mut()) }.ok_or(EINVAL).and_then(|(mutex, output)| {
+        *output = mutex.priority_ceiling()? as c_int;
+        Ok(())
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutex_setprioceiling(mutex: *mut Mutex, ceiling: c_int, old: *mut c_int) -> c_int {
+    status(unsafe { mutex.as_ref().zip(old.as_mut()) }.ok_or(EINVAL).and_then(|(mutex, output)| {
+        *output = mutex.set_priority_ceiling(ceiling as u32)? as c_int;
+        Ok(())
+    }))
+}
+
 unsafe fn get_attr(
     attr: *const MutexAttr, output: *mut c_int, get: impl FnOnce(&MutexAttr) -> Result<u32, u32>,
 ) -> Result<(), u32> {

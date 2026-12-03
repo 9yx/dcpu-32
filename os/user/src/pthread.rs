@@ -1,6 +1,8 @@
 //! POSIX mutex state and its wait-word transport.
 use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
+use dcpu32_os_abi::process::SCHED_RT_MAX;
 use dcpu32_os_abi::sync::{
+    ACQUIRE_CEILING, CHANGE_CEILING, MUTEX_CEILING_MASK, MUTEX_CEILING_SHIFT, RELEASE_CEILING,
     CURRENT_TASK_ID, MONOTONIC, MUTEX_WAITERS as WAITERS, NO_DEADLINE, REALTIME, RELEASE_WORD, ROBUST_CHECK,
     ROBUST_NOT_RECOVERABLE, WAIT_INHERIT, WAIT_ROBUST, WAIT_ROBUST_INHERIT, WAIT_WORD,
 };
@@ -8,7 +10,7 @@ use dcpu32_os_abi::sync::{
 use crate::{
     time::{absolute_micros, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME},
     transport::{invoke, word_call},
-    EAGAIN, EBUSY, EDEADLK, EINTR, EINVAL, EIO, ENOTRECOVERABLE, ENOTSUP, EOWNERDEAD, EPERM,
+    EAGAIN, EBUSY, EDEADLK, EINTR, EINVAL, EIO, ENOTRECOVERABLE, EOWNERDEAD, EPERM,
 };
 
 pub const MUTEX_NORMAL: u32 = 0;
@@ -17,7 +19,8 @@ pub const MUTEX_RECURSIVE: u32 = 2;
 pub const MUTEX_STALLED: u32 = 0;
 pub const MUTEX_ROBUST: u32 = 1;
 const ATTR_ROBUST: u32 = 2;
-const ATTR_INHERIT: u32 = 4;
+const ATTR_PROTOCOL_SHIFT: u32 = 2;
+const ATTR_PROTOCOL_MASK: u32 = 3 << ATTR_PROTOCOL_SHIFT;
 const ROBUST_KIND: u32 = 4;
 const INHERIT_KIND: u32 = 8;
 const INCONSISTENT: u32 = 1 << 31;
@@ -257,7 +260,9 @@ impl MutexAttr {
     pub const DEFAULT: Self = Self { kind: MUTEX_NORMAL, shared: PROCESS_PRIVATE };
 
     fn validate(&self) -> Result<(), u32> {
-        if self.kind <= MUTEX_RECURSIVE && self.shared <= (PROCESS_SHARED | ATTR_ROBUST | ATTR_INHERIT) { Ok(()) } else { Err(EINVAL) }
+        if self.kind <= MUTEX_RECURSIVE && self.shared & !(PROCESS_SHARED | ATTR_ROBUST | ATTR_PROTOCOL_MASK | MUTEX_CEILING_MASK) == 0
+            && (self.shared & ATTR_PROTOCOL_MASK) >> ATTR_PROTOCOL_SHIFT <= PRIO_PROTECT
+            && (self.shared & MUTEX_CEILING_MASK) >> MUTEX_CEILING_SHIFT <= SCHED_RT_MAX as u32 { Ok(()) } else { Err(EINVAL) }
     }
 
     pub fn kind(&self) -> Result<u32, u32> {
@@ -294,19 +299,30 @@ impl MutexAttr {
     }
 
     pub fn protocol(&self) -> Result<u32, u32> {
-        self.validate().map(|()| u32::from(self.shared & ATTR_INHERIT != 0))
+        self.validate().map(|()| (self.shared & ATTR_PROTOCOL_MASK) >> ATTR_PROTOCOL_SHIFT)
     }
 
     pub fn set_protocol(&mut self, protocol: u32) -> Result<(), u32> {
         self.validate()?;
         match protocol {
-            PRIO_NONE | PRIO_INHERIT => {
-                self.shared = (self.shared & !ATTR_INHERIT) | protocol * ATTR_INHERIT;
+            PRIO_NONE | PRIO_INHERIT | PRIO_PROTECT => {
+                self.shared = (self.shared & !ATTR_PROTOCOL_MASK) | (protocol << ATTR_PROTOCOL_SHIFT);
                 Ok(())
             }
-            PRIO_PROTECT => Err(ENOTSUP),
             _ => Err(EINVAL),
         }
+    }
+
+    pub fn priority_ceiling(&self) -> Result<u32, u32> {
+        self.validate()?;
+        Ok(((self.shared & MUTEX_CEILING_MASK) >> MUTEX_CEILING_SHIFT).max(1))
+    }
+
+    pub fn set_priority_ceiling(&mut self, ceiling: u32) -> Result<(), u32> {
+        self.validate()?;
+        check_ceiling(ceiling)?;
+        self.shared = (self.shared & !MUTEX_CEILING_MASK) | (ceiling << MUTEX_CEILING_SHIFT);
+        Ok(())
     }
 
     pub fn destroy(&mut self) -> Result<(), u32> {
@@ -316,21 +332,25 @@ impl MutexAttr {
     }
 }
 
+fn check_ceiling(ceiling: u32) -> Result<(), u32> {
+    if (1..=SCHED_RT_MAX as u32).contains(&ceiling) { Ok(()) } else { Err(EINVAL) }
+}
+
 /// Store a process-shared mutex in writable shared RAM.
 #[repr(C)]
 pub struct Mutex {
     owner: AtomicU32,
     depth: AtomicU32,
-    kind: u32,
+    kind: AtomicU32,
 }
 
 impl Mutex {
     pub const fn new() -> Self {
-        Self { owner: AtomicU32::new(0), depth: AtomicU32::new(0), kind: MUTEX_NORMAL }
+        Self { owner: AtomicU32::new(0), depth: AtomicU32::new(0), kind: AtomicU32::new(MUTEX_NORMAL) }
     }
 
     pub(crate) const fn recursive() -> Self {
-        Self { kind: MUTEX_RECURSIVE, ..Self::new() }
+        Self { kind: AtomicU32::new(MUTEX_RECURSIVE), ..Self::new() }
     }
 
     // Only the owner calls this, while closing a recursively locked stream.
@@ -344,7 +364,12 @@ impl Mutex {
     }
 
     pub fn with_attr(attr: MutexAttr) -> Result<Self, u32> {
-        let kind = attr.kind()? | attr.robust()? * ROBUST_KIND | attr.protocol()? * INHERIT_KIND;
+        let config = match attr.protocol()? {
+            PRIO_INHERIT => INHERIT_KIND,
+            PRIO_PROTECT => attr.priority_ceiling()? << MUTEX_CEILING_SHIFT,
+            _ => 0,
+        };
+        let kind = AtomicU32::new(attr.kind()? | attr.robust()? * ROBUST_KIND | config);
         Ok(Self { kind, ..Self::new() })
     }
 
@@ -373,11 +398,40 @@ impl Mutex {
     }
 
     fn kind(&self) -> u32 {
-        self.kind & !(ROBUST_KIND | INHERIT_KIND)
+        self.kind.load(Ordering::Relaxed) & !(ROBUST_KIND | INHERIT_KIND | MUTEX_CEILING_MASK)
     }
 
     fn robust(&self) -> bool {
-        self.kind & ROBUST_KIND != 0
+        self.kind.load(Ordering::Relaxed) & ROBUST_KIND != 0
+    }
+
+    fn ceiling(&self) -> u32 {
+        (self.kind.load(Ordering::Relaxed) & MUTEX_CEILING_MASK) >> MUTEX_CEILING_SHIFT
+    }
+
+    pub fn priority_ceiling(&self) -> Result<u32, u32> {
+        let ceiling = self.ceiling();
+        if self.owner.load(Ordering::Relaxed) == DESTROYED || ceiling == 0 {
+            return Err(EINVAL);
+        }
+        Ok(ceiling)
+    }
+
+    pub fn set_priority_ceiling(&self, new: u32) -> Result<u32, u32> {
+        check_ceiling(new)?;
+        self.priority_ceiling()?;
+        // EOWNERDEAD transfers ownership without applying the requested change.
+        self.lock()?;
+        let old = self.ceiling();
+        let change = loop {
+            let owner = self.owner.load(Ordering::Relaxed);
+            let result = word_call(&self.owner, CHANGE_CEILING, [old, new, owner, 0]);
+            if result != Err(EAGAIN) || self.owner.load(Ordering::Relaxed) == owner {
+                break result;
+            }
+        };
+        let released = self.unlock();
+        change.and(released).map(|()| old)
     }
 
     fn depth(&self) -> u32 {
@@ -416,8 +470,17 @@ impl Mutex {
     fn recover(&self, dead: u32, owner: u32) -> Result<(), u32> {
         if dead == ROBUST_NOT_RECOVERABLE { return Err(ENOTRECOVERABLE); }
         if dead == DESTROYED { return Err(EINVAL); }
-        self.owner.compare_exchange(dead, owner | dead & WAITERS, Ordering::Acquire, Ordering::Relaxed)
-            .map_err(|_| EAGAIN)?;
+        let ceiling = self.ceiling();
+        if ceiling != 0 {
+            match word_call(&self.owner, ACQUIRE_CEILING, [dead, ceiling, 0, 0]) {
+                Err(EOWNERDEAD) => compiler_fence(Ordering::Acquire),
+                Err(error) => return Err(error),
+                Ok(()) => return Err(EIO),
+            }
+        } else {
+            self.owner.compare_exchange(dead, owner | dead & WAITERS, Ordering::Acquire, Ordering::Relaxed)
+                .map_err(|_| EAGAIN)?;
+        }
         self.depth.store(INCONSISTENT | 1, Ordering::Relaxed);
         Err(EOWNERDEAD)
     }
@@ -435,14 +498,34 @@ impl Mutex {
     }
 
     fn owner_id(&self) -> Result<u32, u32> {
-        if self.kind == MUTEX_NORMAL {
+        if self.kind.load(Ordering::Relaxed) == MUTEX_NORMAL {
             return Ok(NORMAL_OWNER);
         }
         task_id()
     }
 
     fn attempt(&self, owner: u32, blocking: bool) -> Result<(), u32> {
-        match self.owner.compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed) {
+        let compare = if self.ceiling() != 0 {
+            loop {
+                let ceiling = self.ceiling();
+                match word_call(&self.owner, ACQUIRE_CEILING, [0, ceiling, 0, 0]) {
+                    Ok(()) => {
+                        compiler_fence(Ordering::Acquire);
+                        break Ok(0);
+                    }
+                    Err(EAGAIN) => {
+                        let state = self.owner.load(Ordering::Relaxed);
+                        if state != 0 && self.ceiling() == ceiling {
+                            break Err(state);
+                        }
+                    }
+                    Err(errno) => return Err(errno),
+                }
+            }
+        } else {
+            self.owner.compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed)
+        };
+        match compare {
             Ok(_) => {
                 if self.robust() || self.kind() == MUTEX_RECURSIVE {
                     self.depth.store(1, Ordering::Relaxed);
@@ -487,7 +570,7 @@ impl Mutex {
             if self.owner.compare_exchange(state, marked, Ordering::Relaxed, Ordering::Relaxed).is_err() {
                 continue;
             }
-            let operation = match (self.kind & INHERIT_KIND != 0, self.robust()) {
+            let operation = match (self.kind.load(Ordering::Relaxed) & INHERIT_KIND != 0, self.robust()) {
                 (true, true) => WAIT_ROBUST_INHERIT,
                 (true, false) => WAIT_INHERIT,
                 (false, true) => WAIT_ROBUST,
@@ -518,6 +601,18 @@ impl Mutex {
             return Ok(());
         }
         let release = self.release_value();
+        let ceiling = self.ceiling();
+        if ceiling != 0 {
+            compiler_fence(Ordering::Release);
+            loop {
+                let state = self.owner.load(Ordering::Relaxed);
+                if state & !WAITERS != owner { return Err(EPERM); }
+                match word_call(&self.owner, RELEASE_CEILING, [state, release, ceiling, 0]) {
+                    Err(EAGAIN) => continue,
+                    result => return result,
+                }
+            }
+        }
         match self.owner.compare_exchange(owner, release, Ordering::Release, Ordering::Relaxed) {
             Ok(_) => Ok(()),
             Err(state) if state == owner | WAITERS => {

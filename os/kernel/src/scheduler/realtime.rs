@@ -84,13 +84,22 @@ impl Kernel {
         if change_priority_only && old.priority == scheduling.priority {
             return;
         }
+        let preserve_order = old.priority != scheduling.priority && {
+            let (_, inherited) = self.inherited_mutex_priorities();
+            self.mutex_priority_floor(slot).max(inherited[slot]) > old.priority
+        };
+        let scheduling = if preserve_order {
+            Scheduling { order: old.order, ..scheduling }
+        } else {
+            scheduling
+        };
         self.tasks[slot].scheduling = scheduling;
         if scheduling.priority == 0 {
             self.realtime_queue.tasks &= !(1 << slot);
             return;
         }
         self.realtime_queue.tasks |= 1 << slot;
-        if self.tasks[slot].runnable() {
+        if !preserve_order && self.tasks[slot].runnable() {
             if change_priority_only && scheduling.priority < old.priority {
                 self.realtime_queue.head -= 1;
                 self.tasks[slot].scheduling.order = self.realtime_queue.head;

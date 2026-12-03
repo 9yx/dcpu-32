@@ -3,7 +3,8 @@
 use super::{BufferOperation, Kernel, EAGAIN, EINVAL, EPERM, MAX_TASKS};
 use dcpu32_os_abi::{
     process::SCHED_RT_MAX,
-    sync::{MUTEX_WAITERS, ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD},
+    sync::{MUTEX_CEILING_MASK, MUTEX_CEILING_SHIFT, MUTEX_KIND_OFFSET, MUTEX_WAITERS,
+        ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD},
     task_slot,
 };
 
@@ -68,6 +69,54 @@ impl Kernel {
         self.tasks[slot].scheduling.priority.max(self.priority_ceiling.max(slot))
     }
 
+    fn ceiling_kind(
+        &self, slot: usize, address: u32, ceiling: u32,
+        transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+    ) -> Result<(u32, u32), u32> {
+        let address = address.checked_add(MUTEX_KIND_OFFSET).ok_or(EINVAL)?;
+        let mut bytes = [0; 4];
+        transfer(BufferOperation::ReadUser { root: self.tasks[slot].frame.root, address, output: &mut bytes })?;
+        let kind = u32::from_le_bytes(bytes);
+        if (kind & MUTEX_CEILING_MASK) >> MUTEX_CEILING_SHIFT != ceiling {
+            return Err(EAGAIN);
+        }
+        Ok((address, kind))
+    }
+
+    pub(super) fn change_ceiling(
+        &mut self, slot: usize, address: u32, [old, new, expected, _]: [u32; 4],
+        transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+    ) {
+        let result = (|| {
+            let from = level(old)?;
+            let to = level(new)?;
+            let task = &self.tasks[slot];
+            if expected & !MUTEX_WAITERS != task.pid
+                || (new > task.scheduling.priority as u32 && task.user_ids.effective != 0)
+            {
+                return Err(EPERM);
+            }
+            let held = &self.priority_ceiling.held[slot];
+            if held.counts[from] == 0 { return Err(EINVAL); }
+            if from != to && held.counts[to] == u32::MAX { return Err(EAGAIN); }
+
+            let root = task.frame.root;
+            transfer(BufferOperation::ResolveWord { root, address, expected: Some(expected), physical: &mut 0 })?;
+            let (kind_address, kind) = self.ceiling_kind(slot, address, old, transfer)?;
+            if from != to {
+                let updated = (kind & !MUTEX_CEILING_MASK) | (new << MUTEX_CEILING_SHIFT);
+                transfer(BufferOperation::WriteUser { root, address: kind_address, bytes: &updated.to_le_bytes() })?;
+                self.priority_ceiling.leave(slot, from);
+                self.priority_ceiling.enter(slot, to);
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.tasks[slot].frame.complete(0, 0, [0; 4]),
+            Err(error) => self.tasks[slot].error(error),
+        }
+    }
+
     pub(super) fn acquire_ceiling(
         &mut self, slot: usize, address: u32, expected: u32, ceiling: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
@@ -75,6 +124,7 @@ impl Kernel {
         let result = (|| {
             let priority = self.tasks[slot].scheduling.priority as u32;
             let index = level(ceiling)?;
+            self.ceiling_kind(slot, address, ceiling, transfer)?;
             if ceiling < priority {
                 return Err(EINVAL);
             }
@@ -156,12 +206,23 @@ mod tests {
         let (owner, medium) = (2, 3);
         kernel.set_scheduling(medium, Scheduling::new(SCHED_FIFO, 10).unwrap(), false);
         kernel.tasks[owner].user_ids.effective = 1000;
-        kernel.acquire_ceiling(owner, 0, 0, 20, &mut |_| panic!("unprivileged acquire touched RAM"));
+        kernel.acquire_ceiling(owner, 0, 0, 20, &mut |operation| match operation {
+            BufferOperation::ReadUser { output, .. } => {
+                output.copy_from_slice(&(20u32 << MUTEX_CEILING_SHIFT).to_le_bytes());
+                Ok(())
+            }
+            _ => panic!("unprivileged acquire tried to write"),
+        });
         assert_eq!(kernel.tasks[owner].frame.payload()[0], EPERM);
         kernel.tasks[owner].user_ids.effective = 0;
 
         let mut words = [0; 3];
         let mut access = |operation: BufferOperation<'_>| match operation {
+            BufferOperation::ReadUser { address, output, .. } => {
+                let ceiling = if address == MUTEX_KIND_OFFSET { 8u32 } else { 20 };
+                output.copy_from_slice(&(ceiling << MUTEX_CEILING_SHIFT).to_le_bytes());
+                Ok(())
+            }
             BufferOperation::ReleaseWord { address, expected, replacement, physical, .. } => {
                 let word = &mut words[address as usize];
                 if *word != expected { return Err(EAGAIN); }
@@ -190,6 +251,32 @@ mod tests {
     }
 
     #[test]
+    fn changing_base_priority_while_protected_retains_the_fifo_position() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 4], 0);
+        let (owner, medium) = (2, 3);
+        kernel.set_scheduling(owner, Scheduling::new(SCHED_FIFO, 8).unwrap(), false);
+        kernel.set_scheduling(medium, Scheduling::new(SCHED_FIFO, 10).unwrap(), false);
+        let mut access = |operation: BufferOperation<'_>| match operation {
+            BufferOperation::ReadUser { output, .. } => {
+                output.copy_from_slice(&(20u32 << MUTEX_CEILING_SHIFT).to_le_bytes());
+                Ok(())
+            }
+            BufferOperation::ReleaseWord { .. } => Ok(()),
+            _ => panic!("unexpected memory operation"),
+        };
+        let pid = kernel.tasks[owner].pid;
+        kernel.acquire_ceiling(owner, 0x2000, 0, 19, &mut access);
+        assert_eq!(kernel.tasks[owner].frame.payload()[0], EAGAIN);
+        assert_eq!(kernel.realtime_next(), Some(medium));
+        kernel.acquire_ceiling(owner, 0x2000, 0, 20, &mut access);
+        assert_eq!(kernel.realtime_next(), Some(owner));
+        kernel.set_scheduling(owner, Scheduling::new(SCHED_FIFO, 10).unwrap(), true);
+        kernel.release_ceiling(owner, 0x2000, [pid, 0, 20, 0], &mut access);
+        assert_eq!(kernel.realtime_next(), Some(owner));
+    }
+
+    #[test]
     fn condition_wait_releases_the_word_and_its_ceiling_together() {
         use dcpu32_os_abi::sync::{CANCELABLE_CONDITION, NO_DEADLINE, RELEASE_CEILING_SHIFT};
         use crate::scheduler::State;
@@ -204,6 +291,10 @@ mod tests {
                 if word != expected { return Err(EAGAIN); }
                 word = replacement;
                 *physical = 0x3000;
+                Ok(())
+            }
+            BufferOperation::ReadUser { address: 0x2008, output, .. } => {
+                output.copy_from_slice(&(20u32 << MUTEX_CEILING_SHIFT).to_le_bytes());
                 Ok(())
             }
             BufferOperation::ReadUser { address: 0x5000, output, .. } => {

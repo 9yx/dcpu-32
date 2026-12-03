@@ -1,6 +1,6 @@
 //! POSIX condition variables backed by the scheduler's wait-word queue.
 use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
-use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{CANCELABLE_CONDITION, CANCELABLE_ROBUST_RELEASE, NO_DEADLINE, WAIT_WORD_RELEASE, WAKE_WORD}};
+use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{CANCELABLE_CONDITION, CANCELABLE_ROBUST_RELEASE, NO_DEADLINE, RELEASE_CEILING_SHIFT, WAIT_WORD_RELEASE, WAKE_WORD}};
 
 use super::{absolute_micros, word_clock, Mutex, DESTROYED, MUTEX_RECURSIVE, PROCESS_PRIVATE, PROCESS_SHARED, WAITERS};
 use crate::{
@@ -136,6 +136,8 @@ impl CondWait {
             } else {
                 CANCELABLE_CONDITION
             };
+            let ceiling = if recursive { 0 } else { mutex.ceiling() };
+            let flags = flags | (ceiling << RELEASE_CEILING_SHIFT);
             let reply = invoke(WAIT_WORD_RELEASE, request.as_ptr() as u32, [flags, 0, 0, 0]);
             match (reply.status, reply.words[0]) {
                 (0, _) | (_, EINTR) => break Ok(()),

@@ -88,6 +88,81 @@ static void check_shared_mutex(pthread_mutexattr_t *attr, int inherit) {
     check(munmap(parent, sizeof(*parent)) == 0);
 }
 
+static void *abandon_ceiling_mutex(void *arg) {
+    check(pthread_mutex_lock(arg) == 0);
+    return 0;
+}
+
+static void check_ceiling_mutex(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutex_t mutex;
+    int ceiling, old;
+    check(pthread_mutexattr_init(&attr) == 0);
+    check(pthread_mutexattr_getprioceiling(&attr, &ceiling) == 0);
+    check(ceiling == sched_get_priority_min(SCHED_FIFO));
+    check(pthread_mutexattr_setprioceiling(&attr, 0) == EINVAL);
+    check(pthread_mutexattr_setprioceiling(&attr, 20) == 0);
+    check(pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) == 0);
+    check(pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_PROTECT) == 0);
+    check(pthread_mutex_init(&mutex, &attr) == 0);
+    check(pthread_mutex_getprioceiling(&mutex, &ceiling) == 0 && ceiling == 20);
+    check(pthread_mutex_lock(&mutex) == 0);
+    check(pthread_mutex_trylock(&mutex) == 0);
+    check(pthread_mutex_setprioceiling(&mutex, 15, &old) == 0 && old == 20);
+    check(pthread_mutex_unlock(&mutex) == 0);
+    check(pthread_mutex_getprioceiling(&mutex, &ceiling) == 0 && ceiling == 15);
+
+    pthread_attr_t thread_attr;
+    struct sched_param medium_priority = {10};
+    pthread_t medium;
+    check(pthread_attr_init(&thread_attr) == 0);
+    check(pthread_attr_setinheritsched(&thread_attr, PTHREAD_EXPLICIT_SCHED) == 0);
+    check(pthread_attr_setschedpolicy(&thread_attr, SCHED_FIFO) == 0);
+    check(pthread_attr_setschedparam(&thread_attr, &medium_priority) == 0);
+    atomic_store(&ran, 0);
+    check(pthread_create(&medium, &thread_attr, competitor, 0) == 0);
+    check(pthread_attr_destroy(&thread_attr) == 0 && !atomic_load(&ran));
+
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    struct timespec past = {0, 0};
+    check(pthread_cond_timedwait(&cond, &mutex, &past) == ETIMEDOUT);
+    check(atomic_load(&ran));
+    check(pthread_mutex_unlock(&mutex) == 0);
+    check(pthread_join(medium, 0) == 0);
+    check(pthread_cond_destroy(&cond) == 0);
+
+    struct sched_param high = {17};
+    check(sched_setscheduler(0, SCHED_FIFO, &high) == SCHED_OTHER);
+    check(pthread_mutex_trylock(&mutex) == EINVAL);
+    high.sched_priority = 0;
+    check(sched_setscheduler(0, SCHED_OTHER, &high) == SCHED_FIFO);
+    pid_t child = fork();
+    check(child >= 0);
+    if (!child) {
+        check(setuid(2000) == 0);
+        check(pthread_mutex_trylock(&mutex) == EPERM);
+        _Exit(0);
+    }
+    int status;
+    check(waitpid(child, &status, 0) == child && status == 0);
+    check(pthread_mutex_destroy(&mutex) == 0);
+
+    check(pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) == 0);
+    check(pthread_mutex_init(&mutex, &attr) == 0);
+    pthread_t owner;
+    check(pthread_create(&owner, 0, abandon_ceiling_mutex, &mutex) == 0);
+    check(pthread_join(owner, 0) == 0);
+    old = -1;
+    check(pthread_mutex_setprioceiling(&mutex, 15, &old) == EOWNERDEAD && old == -1);
+    check(pthread_mutex_getprioceiling(&mutex, &ceiling) == 0 && ceiling == 20);
+    check(pthread_mutex_consistent(&mutex) == 0);
+    check(pthread_mutex_unlock(&mutex) == 0);
+    check(pthread_mutex_destroy(&mutex) == 0);
+
+    check_shared_mutex(&attr, 0);
+    check(pthread_mutexattr_destroy(&attr) == 0);
+}
+
 void _start(void) {
     pthread_mutexattr_t attr;
     int protocol = -1;
@@ -96,12 +171,13 @@ void _start(void) {
     check(pthread_mutexattr_getprotocol(&attr, &protocol) == 0 && protocol == PTHREAD_PRIO_NONE);
     check(pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_NONE) == 0);
     check(pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT) == 0);
-    check(pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_PROTECT) == ENOTSUP);
+    check(pthread_mutexattr_setprotocol(&attr, 42) == EINVAL);
     check(pthread_mutexattr_setprotocol(&attr, -1) == EINVAL);
     check(pthread_mutexattr_getprotocol(&attr, &protocol) == 0 && protocol == PTHREAD_PRIO_INHERIT);
     check(sysconf(_SC_THREAD_ROBUST_PRIO_INHERIT) == _POSIX_THREAD_ROBUST_PRIO_INHERIT);
     check(sysconf(_SC_THREAD_PRIO_INHERIT) == _POSIX_THREAD_PRIO_INHERIT);
     check(sysconf(_SC_THREAD_PRIO_PROTECT) == _POSIX_THREAD_PRIO_PROTECT);
+    check(sysconf(_SC_THREAD_ROBUST_PRIO_PROTECT) == _POSIX_THREAD_ROBUST_PRIO_PROTECT);
     check(errno == EBUSY);
 
     check_shared_mutex(&attr, 1);
@@ -110,6 +186,7 @@ void _start(void) {
     check(pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_NONE) == 0);
     check_shared_mutex(&attr, 0);
     check(pthread_mutexattr_destroy(&attr) == 0);
+    check_ceiling_mutex();
     static const char message[] = "mutex-protocol ok\n";
     check(write(1, message, sizeof(message) - 1) == sizeof(message) - 1);
     _Exit(0);

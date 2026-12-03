@@ -1660,6 +1660,9 @@ impl Kernel {
             (dcpu32_os_abi::sync::ACQUIRE_CEILING, caller) if !self.is_service(caller) => {
                 self.acquire_ceiling(caller, frame.regs[A], frame.regs[B], frame.regs[C], &mut transfer);
             }
+            (dcpu32_os_abi::sync::CHANGE_CEILING, caller) if !self.is_service(caller) => {
+                self.change_ceiling(caller, frame.regs[A], frame.payload(), &mut transfer);
+            }
             (dcpu32_os_abi::sync::RELEASE_CEILING, caller) if !self.is_service(caller) => {
                 self.release_ceiling(caller, frame.regs[A], frame.payload(), &mut transfer);
             }

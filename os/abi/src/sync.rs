@@ -49,6 +49,13 @@ pub const ACQUIRE_CEILING: u32 = 113;
 /// A identifies the owned word. B is its expected value, C its replacement
 /// (zero or ROBUST_NOT_RECOVERABLE), X the ceiling to drop on successful release.
 pub const RELEASE_CEILING: u32 = 114;
+/// A identifies an owned mutex. B is its current ceiling, C its new ceiling,
+/// X the expected owner word. Update the stored ceiling and its contribution together.
+pub const CHANGE_CEILING: u32 = 115;
+/// The ABI of a ceiling mutex places its kind and ceiling in the third word.
+pub const MUTEX_KIND_OFFSET: u32 = 8;
+pub const MUTEX_CEILING_SHIFT: u32 = 8;
+pub const MUTEX_CEILING_MASK: u32 = 0x3f << MUTEX_CEILING_SHIFT;
 /// For an atomic condition wait that releases a ceiling mutex, add the ceiling
 /// to the WAIT_WORD_RELEASE flags by shifting it left by this many bits.
 pub const RELEASE_CEILING_SHIFT: u32 = 8;
