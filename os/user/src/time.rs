@@ -322,6 +322,15 @@ pub(crate) fn to_micros(time: Timespec, round_up: bool) -> Result<u64, u32> {
         .ok_or(EOVERFLOW)
 }
 
+/// Convert an absolute synchronization deadline to the kernel clock range.
+pub(crate) fn absolute_micros(deadline: Timespec) -> Result<u64, u32> {
+    match to_micros(Timespec::new(deadline.tv_sec.max(0), deadline.tv_nsec), true) {
+        Ok(_) if deadline.tv_sec < 0 => Ok(0),
+        Err(EOVERFLOW) => Ok(u64::MAX),
+        result => result,
+    }
+}
+
 fn errno(value: u32) -> u32 {
     if value == 0 { EIO } else { value }
 }

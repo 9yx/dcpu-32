@@ -3,9 +3,9 @@ use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
 use dcpu32_os_abi::sync::{CURRENT_TASK_ID, MONOTONIC, NO_DEADLINE, REALTIME, RELEASE_WORD, WAIT_WORD};
 
 use crate::{
-    time::{self, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME},
+    time::{absolute_micros, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME},
     transport::{invoke, word_call},
-    EAGAIN, EBUSY, EDEADLK, EINTR, EINVAL, EIO, ENOTSUP, EOVERFLOW, EPERM,
+    EAGAIN, EBUSY, EDEADLK, EINTR, EINVAL, EIO, ENOTSUP, EPERM,
 };
 
 pub const MUTEX_NORMAL: u32 = 0;
@@ -233,14 +233,6 @@ fn word_clock(clock: i32) -> Result<u32, u32> {
         CLOCK_REALTIME => Ok(REALTIME),
         CLOCK_MONOTONIC => Ok(MONOTONIC),
         _ => Err(EINVAL),
-    }
-}
-
-fn absolute_micros(deadline: Timespec) -> Result<u64, u32> {
-    match time::to_micros(Timespec::new(deadline.tv_sec.max(0), deadline.tv_nsec), true) {
-        Ok(_) if deadline.tv_sec < 0 => Ok(0),
-        Err(EOVERFLOW) => Ok(u64::MAX),
-        result => result,
     }
 }
 

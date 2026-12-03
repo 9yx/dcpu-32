@@ -30,6 +30,10 @@ fn until_blocked(pid: i32) {
     let start = monotonic_micros().unwrap();
     let mut tasks = [ProcessStatus::EMPTY; MAX_TASKS];
     loop {
+        if waitpid(pid, WNOHANG) != Ok((0, 0)) {
+            let _ = write(2, b"waiter exited before blocking\n");
+            panic!();
+        }
         let count = snapshot_long(&mut tasks).unwrap();
         if tasks[..count].iter().any(|task|
             task.pid == pid as u32 && task.detail.is_some_and(|detail| detail.wait == WaitChannel::Word)
@@ -107,10 +111,11 @@ fn shared_waits() {
             unsafe { munmap(original, PAGE) }.unwrap();
             close(fd).unwrap();
             let parent_sem = unsafe { &*alias.cast::<Semaphore>() };
-            if index == 0 {
-                assert_eq!(parent_sem.wait(), Err(EINTR));
-            } else {
-                assert_eq!(parent_sem.wait(), Ok(()));
+            let distant = Timespec::new(i64::MAX, 999_999_999);
+            match index {
+                0 => assert_eq!(parent_sem.clock_wait(CLOCK_MONOTONIC, distant), Ok(())),
+                1 => assert_eq!(parent_sem.wait(), Err(EINTR)),
+                _ => assert_eq!(unsafe { ffi::sem_timedwait(parent_sem, &distant) }, 0),
             }
             unsafe { munmap(alias, PAGE) }.unwrap();
             exit(0);
@@ -119,13 +124,14 @@ fn shared_waits() {
     }
     shm_unlink(name).unwrap();
     close(fd).unwrap();
-    kill(children[0], SIGUSR1).unwrap();
-    assert_eq!(waitpid(children[0], 0), Ok((children[0], 0)));
+    let [monotonic, interrupted, realtime] = children;
+    kill(interrupted, SIGUSR1).unwrap();
+    assert_eq!(waitpid(interrupted, 0), Ok((interrupted, 0)));
     sem.post().unwrap();
     let (first, status) = waitpid(-1, 0).unwrap();
     assert_eq!(status, 0);
-    assert!(children[1..].contains(&first));
-    let remaining = if children[1] == first { children[2] } else { children[1] };
+    assert!(first == monotonic || first == realtime);
+    let remaining = if first == monotonic { realtime } else { monotonic };
     until_blocked(remaining);
     assert_eq!(waitpid(remaining, WNOHANG), Ok((0, 0)));
     sem.post().unwrap();

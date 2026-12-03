@@ -78,10 +78,7 @@ impl Semaphore {
         if self.try_wait().is_ok() {
             return Ok(());
         }
-        // Negative epochs are already due. Validate the subsecond field
-        // even in this case, and round future deadlines up to a clock tick.
-        let time = time::to_micros(Timespec::new(deadline.tv_sec.max(0), deadline.tv_nsec), true)?;
-        self.wait_contended(clock, if deadline.tv_sec < 0 { 0 } else { time })
+        self.wait_contended(clock, time::absolute_micros(deadline)?)
     }
 
     fn wait_contended(&self, clock: u32, deadline: u64) -> Result<(), u32> {
