@@ -81,6 +81,43 @@ printf 'extended pax passed\n'
 """
 
 
+linkdata_script = b"""set -e
+cd /tmp
+mkdir src chosen complete forward
+cat /payload >src/file
+ln src/file src/alias0
+ln src/file src/alias1
+: >src/empty
+ln src/empty src/empty-alias
+if pax -w -x ustar -o linkdata -f invalid.tar src/file; then exit 113; fi
+if pax -w -o linkdata -f invalid.tar src/file; then exit 114; fi
+if cat invalid.tar; then exit 115; fi
+pax -w -x pax -o linkdata -f data.tar src/file src/alias0 src/alias1 src/empty src/empty-alias /local
+mkdir chosen/src
+cat /local >chosen/src/file
+(cd chosen && cat ../data.tar | pax -r 'src/alias*' src/empty-alias local)
+cmp chosen/src/alias0 /payload
+cmp chosen/src/alias1 /payload
+cmp chosen/src/empty-alias /empty
+cmp chosen/local /local
+printf 'local\n' >chosen/src/alias0
+cmp chosen/src/alias1 /local
+cmp chosen/src/file /local
+(cd complete && pax -r -f ../data.tar)
+printf 'local\n' >complete/src/alias0
+cmp complete/src/file /local
+cmp complete/src/alias1 /local
+(cd forward && pax -r -f /forward-link.tar)
+cmp forward/alias /payload
+printf 'local\n' >forward/file
+cmp forward/alias /local
+printf 'LINKDATA_START\n'
+cat data.tar
+printf 'LINKDATA_END\n'
+printf 'linkdata passed\n'
+"""
+
+
 listopt_script = rb"""set -e
 cd /tmp
 cat /input.tar | pax -o 'listopt=%(size)0' -o 'listopt=5d\t%.1M\t%(mtime=%Y-%m-%d)T\t%F' tree/sub/file >fields
@@ -291,6 +328,32 @@ def updates(archive):
     add(archive, "pick", payload, headers={"mtime": "123"})
 
 
+def forward_link(archive):
+    add(archive, "alias", payload, kind=tarfile.LNKTYPE, target="file", headers={"size": str(len(payload))})
+    add(archive, "file", payload)
+
+
+def tar_records(data):
+    offset = 0
+    size_override = None
+    while data[offset:offset + 512] != b"\0" * 512:
+        header = tarfile.TarInfo.frombuf(data[offset:offset + 512], "utf-8", "strict")
+        start = offset + 512
+        size = header.size if header.type == tarfile.XHDTYPE or size_override is None else size_override
+        body = data[start:start + size]
+        offset = start + size + (-size % 512)
+        if header.type == tarfile.XHDTYPE:
+            while body:
+                length = int(body.split(b" ", 1)[0])
+                field = body[:length].split(b" ", 1)[1]
+                if field.startswith(b"size="):
+                    size_override = int(field[5:])
+                body = body[length:]
+        else:
+            yield header, body, size_override
+            size_override = None
+
+
 def global_pax():
     def global_header(fields):
         return tarfile.TarInfo.create_pax_global_header(fields)
@@ -393,6 +456,9 @@ with TemporaryDirectory() as directory:
             "rename-checks": rename_script,
             "link-checks": link_script,
             "interactive-checks": interactive_script,
+            "linkdata-checks": linkdata_script,
+            "forward-link.tar": fixture(tarfile.PAX_FORMAT, forward_link),
+            "empty": b"",
             "listopt-checks": listopt_script,
             "list-fields": f"{len(payload):05d}\t-\t1970-01-01\ttree/sub/file\n".encode(),
             "list-paths": f"tree/sub/file\ntree/{component}\n".encode(),
@@ -465,6 +531,21 @@ with TemporaryDirectory() as directory:
             binary = tar.getmember(f"metadata/{binary_name}")
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
+
+        before, separator, data = run(image, "linkdata-checks").partition(b"LINKDATA_START\n")
+        assert separator and b"linkdata requires" in before, (image, before[:2000])
+        linked_data, separator, after = data.partition(b"LINKDATA_END\n")
+        assert separator and after == b"linkdata passed\n$ exit\nconsole: stopped\n", (image, after[:2000])
+        records = {header.name: (header, body, size) for header, body, size in tar_records(linked_data)}
+        for name in ("src/alias0", "src/alias1"):
+            header, body, size = records[name]
+            assert header.islnk() and header.linkname == "src/file" and body == payload and size == len(payload)
+        header, body, size = records["src/empty-alias"]
+        assert header.islnk() and header.linkname == "src/empty" and body == b"" and size == 0
+        assert records["local"][1] == b"local\n"
+        if host_tar := which("tar"):
+            result = subprocess.run([host_tar, "-tf", "-"], input=linked_data, capture_output=True, check=True)
+            assert result.stdout.splitlines() == [name.encode() for name in records]
 
         listing = run(image, "listopt-checks")
         assert b"invalid listopt format" in listing, (image, listing[:2000])

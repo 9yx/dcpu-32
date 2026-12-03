@@ -237,6 +237,7 @@ pub(super) fn write(
     member: &Member,
     source: Option<i32>,
     pax_pid: Option<u32>,
+    link_data: bool,
 ) -> Result<(), u32> {
     let mut block = ZERO;
     let mut extended = Vec::new();
@@ -270,7 +271,19 @@ pub(super) fn write(
             b"gid",
             u64::from(member.gid),
         )?;
-        extended_number(&mut block[124..136], &mut extended, b"size", member.size)?;
+        if member.kind == Kind::Hardlink && link_data {
+            // The explicit size distinguishes a zero-byte copy from a plain link.
+            if put_octal(&mut block[124..136], member.size).is_err() {
+                put_octal(&mut block[124..136], 0)?;
+            }
+            record(
+                &mut extended,
+                b"size",
+                format!("{}", member.size).as_bytes(),
+            );
+        } else {
+            extended_number(&mut block[124..136], &mut extended, b"size", member.size)?;
+        }
         record_time(&mut extended, b"mtime", member.mtime);
         if let Some(time) = member.atime {
             record_time(&mut extended, b"atime", time);

@@ -160,7 +160,7 @@ impl<'a> Extractor<'a> {
         if member.kind == Kind::Hardlink {
             data(None)?;
             match self.hardlink(parent.0, base, &member.target) {
-                Ok(()) => {}
+                Ok(installed) => return Ok(installed),
                 Err(ENOENT) => {
                     let mut member = member.clone();
                     member.name = name;
@@ -225,7 +225,7 @@ impl<'a> Extractor<'a> {
                 let restored = parent(self.root.0, &member.name, false)
                     .and_then(|(dir, base)| self.hardlink(dir.0, base, &member.target));
                 match restored {
-                    Ok(()) => false,
+                    Ok(_) => false,
                     Err(ENOENT) => true,
                     Err(_) => {
                         self.error(&member.name, b"cannot restore hard link");
@@ -288,16 +288,21 @@ impl<'a> Extractor<'a> {
         success
     }
 
-    fn hardlink(&mut self, parent_fd: i32, name: &[u8], target: &[u8]) -> Result<(), u32> {
+    fn hardlink(&mut self, parent_fd: i32, name: &[u8], target: &[u8]) -> Result<bool, u32> {
         let target = clean(target, false)?;
         let (source, base) = parent(self.root.0, &target, false)?;
         let info = fstatat(source.0, base, AT_SYMLINK_NOFOLLOW)?;
         if !matches!(info.st_mode & S_IFMT, S_IFREG | S_IFLNK | S_IFIFO) {
             return Err(EINVAL);
         }
+        if fstatat(parent_fd, name, AT_SYMLINK_NOFOLLOW)
+            .is_ok_and(|existing| identity(&existing) == identity(&info))
+        {
+            return Ok(true);
+        }
         let (temporary, ()) =
             self.stage(|temporary| linkat(source.0, base, parent_fd, temporary, 0))?;
-        self.publish(parent_fd, &temporary, name).map(|_| ())
+        self.publish(parent_fd, &temporary, name)
     }
 
     fn stage_source_link(&mut self, source: &Source<'_>, dir: i32) -> Result<Vec<u8>, u32> {

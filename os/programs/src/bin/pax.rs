@@ -64,6 +64,7 @@ struct Options {
     keep: bool,
     interactive: bool,
     link_copy: bool,
+    link_data: bool,
     update: bool,
     owner: bool,
     mode: bool,
@@ -122,13 +123,27 @@ impl Options {
                         match flag {
                             b'f' => options.archive = Some(value.to_vec()),
                             b'o' => {
-                                let format = value
-                                    .trim_ascii_start()
-                                    .strip_prefix(b"listopt=")
-                                    .ok_or(b"unsupported -o keyword".as_slice())?;
-                                list_source
-                                    .get_or_insert_with(Vec::new)
-                                    .extend_from_slice(format);
+                                let mut remaining = value.trim_ascii_start();
+                                while !remaining.is_empty() {
+                                    if let Some(format) = remaining.strip_prefix(b"listopt=") {
+                                        list_source
+                                            .get_or_insert_with(Vec::new)
+                                            .extend_from_slice(format);
+                                        break;
+                                    }
+                                    let end = remaining
+                                        .iter()
+                                        .position(|&byte| byte == b',')
+                                        .unwrap_or(remaining.len());
+                                    if remaining[..end].trim_ascii_end() != b"linkdata" {
+                                        return Err(b"unsupported -o keyword");
+                                    }
+                                    options.link_data = true;
+                                    remaining = remaining
+                                        .get(end + 1..)
+                                        .unwrap_or_default()
+                                        .trim_ascii_start();
+                                }
                             }
                             b's' => {
                                 let rule = rename::Rule::parse(value, options.substitutions.last())
@@ -181,6 +196,13 @@ impl Options {
         }
         if options.interactive && !(options.read || options.write) {
             return Err(b"-i requires read, write or copy mode");
+        }
+        if options.link_data
+            && (options.read
+                || !options.write
+                || options.format.is_some_and(|format| format != Format::Pax))
+        {
+            return Err(b"linkdata requires pax archive write mode");
         }
         if options.link_copy && !(options.read && options.write) {
             return Err(b"-l requires copy mode (-rw)");
@@ -291,6 +313,16 @@ fn list(member: &Member, verbose: bool) -> Result<(), u32> {
     print_name(1, &member.name)
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum LinkKey {
+    Tar(Vec<u8>),
+    Cpio(u64),
+}
+
+fn tar_link_key(path: &[u8]) -> Option<LinkKey> {
+    extract::clean(path, false).ok().map(LinkKey::Tar)
+}
+
 fn read_archive(
     options: &Options,
     patterns: &[&[u8]],
@@ -309,7 +341,7 @@ fn read_archive(
     };
     let mut matched = vec![false; patterns.len()];
     let mut directories = Vec::<Vec<u8>>::new();
-    let mut links = BTreeMap::<u64, (Vec<u8>, create::Identity)>::new();
+    let mut links = BTreeMap::<LinkKey, (Vec<u8>, create::Identity)>::new();
     let mut failed = false;
     while let Some(mut member) = reader.header()? {
         let eligible = !options.update
@@ -340,19 +372,49 @@ fn read_archive(
             if options.verbose {
                 print_name(2, &member.name)?;
             }
-            let group = reader.group();
-            if let Some((path, _)) = group
-                .and_then(|key| links.get(&key))
-                .filter(|(path, id)| extractor.file_identity(path) == Some(*id))
-            {
+            let tar_archive = matches!(reader, Reader::Tar(_));
+            let original = tar_archive.then(|| tar_link_key(&member.name)).flatten();
+            let group = if tar_archive {
+                match member.kind {
+                    Kind::File => original.clone(),
+                    Kind::Hardlink => tar_link_key(&member.target),
+                    _ => None,
+                }
+            } else {
+                reader.group().map(LinkKey::Cpio)
+            };
+            let known = group
+                .as_ref()
+                .and_then(|key| links.get(key))
+                .filter(|(path, id)| {
+                    (!tar_archive || tar_link_key(path) != original)
+                        && extractor.file_identity(path) == Some(*id)
+                });
+            if let Some((path, _)) = known {
                 member.kind = Kind::Hardlink;
                 member.target.clone_from(path);
+            } else if group.is_some() && member.kind == Kind::Hardlink && reader.link_data(&member)
+            {
+                // A data-bearing link is independently extractable when its target was skipped.
+                member.kind = Kind::File;
             }
             if extractor.receive(&member, None, |fd| reader.payload(member.size, fd))? {
-                if let Some((key, id)) =
-                    group.and_then(|key| extractor.file_identity(&member.name).map(|id| (key, id)))
+                if let Some(id) = group
+                    .as_ref()
+                    .and_then(|_| extractor.file_identity(&member.name))
                 {
-                    links.insert(key, (member.name, id));
+                    // Preserve the canonical path for the group and also index an alias
+                    // in case a later tar header links to it instead.
+                    if let Some(key) = original {
+                        links.insert(key, (member.name.clone(), id));
+                    }
+                    if let Some(key) = group {
+                        if !tar_archive || member.kind == Kind::File {
+                            links.insert(key, (member.name, id));
+                        } else {
+                            links.entry(key).or_insert((member.name, id));
+                        }
+                    }
                 }
             }
         } else {
@@ -407,6 +469,14 @@ fn write_archive(
             (times, max_id) = file.append(&mut writer, &mut format)?;
         }
     }
+    if options.link_data && format != Some(Format::Pax) {
+        diagnostic(
+            NAME,
+            b"",
+            b"linkdata requires -x pax or an existing pax archive",
+        );
+        return Err(EINVAL);
+    }
     let excluded = output.as_ref().map_or_else(
         || [fstat(1).ok().map(|info| identity(&info)), None],
         |file| file.excludes,
@@ -438,7 +508,7 @@ fn write_archive(
                     origin.info.st_nlink,
                 )
             } else {
-                tar::write(&mut writer, &member, source, pax_pid)
+                tar::write(&mut writer, &member, source, pax_pid, options.link_data)
             };
             written
                 .inspect_err(|_| diagnostic(NAME, &member.name, b"cannot write archive member"))?;

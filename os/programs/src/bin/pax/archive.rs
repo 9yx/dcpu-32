@@ -71,6 +71,10 @@ impl Reader {
         }
     }
 
+    pub fn link_data(&self, member: &Member) -> bool {
+        matches!(self, Self::Tar(_)) && (member.size != 0 || self.extended(b"size").is_some())
+    }
+
     pub fn keyword<'a>(&'a self, member: &'a Member, key: &[u8]) -> Option<&'a [u8]> {
         match self {
             Self::Tar(reader) => reader.keyword(key),
