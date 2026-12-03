@@ -308,6 +308,8 @@ fn each_spec<T: Copy + Into<i32>>(
         if take(&mut format, b'%') {
             if take(&mut format, b'%') {
                 item(Item::Percent)?;
+            } else if take(&mut format, b'm') {
+                item(Item::Errno)?;
             } else {
                 item(Item::Conversion(Spec::parse(&mut format)?))?;
             }
@@ -319,6 +321,7 @@ fn each_spec<T: Copy + Into<i32>>(
 enum Item<'a, T> {
     Literal(&'a [T]),
     Percent,
+    Errno,
     Conversion(Spec),
 }
 
@@ -361,18 +364,27 @@ fn kinds<T: Copy + Into<i32>>(format: &[T]) -> Result<[Option<Kind>; INDEX_LIMIT
 pub(crate) unsafe fn format(
     format: &[u8], next: impl FnMut(Kind) -> Argument, out: &mut impl Output<Error = u32>,
 ) -> Result<i32, u32> {
-    unsafe { format_with(format, next, &mut ByteOutput(out), |out, data| out.bytes(data)) }
+    unsafe { format_with(format, next, &mut ByteOutput(out), None, |out, data| out.bytes(data)) }
+}
+
+/// Render the POSIX syslog extension using the caller's saved error text.
+pub(crate) unsafe fn format_syslog(
+    format: &[u8], next: impl FnMut(Kind) -> Argument, error: &[u8],
+    out: &mut impl Output<Error = u32>,
+) -> Result<i32, u32> {
+    unsafe { format_with(format, next, &mut ByteOutput(out), Some(error), |out, data| out.bytes(data)) }
 }
 
 /// Render wide formats. Argument pointers must satisfy the C conversion contract.
 pub(crate) unsafe fn format_wide(
     format: &[i32], next: impl FnMut(Kind) -> Argument, out: impl FnMut(&[i32]) -> Result<(), u32>,
 ) -> Result<i32, u32> {
-    unsafe { format_with(format, next, &mut WideOutput(out), |out, data| out.wide(data)) }
+    unsafe { format_with(format, next, &mut WideOutput(out), None, |out, data| out.wide(data)) }
 }
 
 unsafe fn format_with<T: Copy + Into<i32>, O: PrintOutput>(
     format: &[T], mut next: impl FnMut(Kind) -> Argument, out: &mut O,
+    error: Option<&[u8]>,
     literal: impl Fn(&mut Counted<'_, O>, &[T]) -> Result<(), u32>,
 ) -> Result<i32, u32> {
     let mut positional = [Argument::Integer(0); INDEX_LIMIT];
@@ -388,6 +400,7 @@ unsafe fn format_with<T: Copy + Into<i32>, O: PrintOutput>(
     each_spec(format, |item| match item {
         Item::Literal(data) => literal(&mut out, data),
         Item::Percent => out.bytes(b"%"),
+        Item::Errno => out.bytes(error.ok_or(EINVAL)?),
         Item::Conversion(mut spec) => {
             let kind = spec.kind()?;
             spec.field.width = match spec.width {

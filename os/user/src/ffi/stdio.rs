@@ -13,6 +13,7 @@ pub use line::{getdelim, getline};
 pub use memory::fmemopen;
 pub use memstream::{open_memstream, open_wmemstream};
 pub use print::*;
+pub(super) use print::render_syslog;
 pub use process::{pclose, popen};
 pub use wide::*;
 

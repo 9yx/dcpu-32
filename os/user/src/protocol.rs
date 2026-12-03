@@ -282,6 +282,9 @@ pub(crate) const THREAD_EXIT: u32 = 173;
 // Y is the size of the writable caller grant.
 pub(crate) const GETENTROPY_BUFFER: u32 = 174;
 pub(crate) const ENTROPY_MAX: usize = 256;
+// The console log record is passed in a read-only caller grant.
+pub(crate) const SYSLOG_WRITE: u32 = 175;
+pub(crate) const LOG_RECORD_MAX: usize = 1024;
 pub(crate) const MQ_NOTIFY_REMOVE: u32 = u32::MAX;
 // Timed transfers pack the fd and value into one word, then carry
 // the absolute deadline in microseconds. The all-ones deadline means EINVAL

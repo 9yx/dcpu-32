@@ -37,6 +37,13 @@ unsafe fn render(
     unsafe { printf::format(format, |kind| argument(args, kind), out) }
 }
 
+pub(in crate::ffi) unsafe fn render_syslog(
+    format: *const c_char, args: &mut VaList<'_>, error: &[u8], out: &mut impl Output<Error = u32>,
+) -> Result<(), u32> {
+    let format = unsafe { c_string(format) }?;
+    unsafe { printf::format_syslog(format, |kind| argument(args, kind), error, out) }.map(|_| ())
+}
+
 unsafe fn to_file(
     file: &mut File, index: usize, format: *const c_char, args: &mut VaList<'_>,
 ) -> Result<c_int, u32> {

@@ -64,6 +64,8 @@ mod stdio;
 mod strings;
 mod temporary;
 mod termination;
+mod syslog;
+pub(crate) use syslog::reset_lock_in_child as reset_syslog_lock_in_child;
 mod termios_speeds;
 mod tree_search;
 mod vm;
