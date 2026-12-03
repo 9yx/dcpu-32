@@ -88,6 +88,28 @@ _Static_assert(sizeof(long double complex) == 16, "guest long double is binary64
     CHECK(fabs((double)cimag##suffix(z) + 0.6180963948062024) <= 4 * epsilon); \
 } while (0)
 
+#define CHECK_INVERSE(type, suffix, construct, epsilon) do { \
+    type complex arg = construct(0.5, -0.75); \
+    type complex z = cacos##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 1.172518453256588) <= 5 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) - 0.7433204263252785) <= 5 * epsilon); \
+    z = casin##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 0.3982778735383082) <= 5 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 0.7433204263252785) <= 5 * epsilon); \
+    z = catan##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 0.6927241883996009) <= 5 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 0.5902135002795054) <= 5 * epsilon); \
+    z = cacosh##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 0.7433204263252785) <= 5 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 1.172518453256588) <= 5 * epsilon); \
+    z = casinh##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 0.6063349998873513) <= 5 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 0.6822039655834322) <= 5 * epsilon); \
+    z = catanh##suffix(arg); \
+    CHECK(fabs((double)creal##suffix(z) - 0.3104282830771958) <= 5 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 0.7232206661240675) <= 5 * epsilon); \
+} while (0)
+
 void _start(void) {
     errno = EBUSY;
     CHECK(crealf(I) == 0 && cimagf(I) == 1);
@@ -151,6 +173,51 @@ void _start(void) {
     CHECK(creal(z) == INFINITY && isnan(cimag(z)));
     z = ctanh(CMPLX(NAN, -0.0));
     CHECK(isnan(creal(z)) && cimag(z) == 0 && signbit(cimag(z)));
+    CHECK_INVERSE(float, f, CMPLXF, FLT_EPSILON);
+    CHECK_INVERSE(double, , CMPLX, DBL_EPSILON);
+    CHECK_INVERSE(long double, l, CMPLXL, LDBL_EPSILON);
+
+    const double acosh_two = 1.3169578969248167;
+    const double half_log_three = 0.54930614433405485;
+    z = cacos(CMPLX(-2, -0.0));
+    CHECK(creal(z) == M_PI && fabs(cimag(z) - acosh_two) <= DBL_EPSILON);
+    z = cacos(CMPLX(-2, 0.0));
+    CHECK(creal(z) == M_PI && fabs(cimag(z) + acosh_two) <= DBL_EPSILON);
+    z = casin(CMPLX(2, -0.0));
+    CHECK(creal(z) == M_PI / 2 && fabs(cimag(z) + acosh_two) <= DBL_EPSILON);
+    z = cacosh(CMPLX(-0.5, -0.0));
+    CHECK(creal(z) == 0 && !signbit(creal(z)) && fabs(cimag(z) + 2 * M_PI / 3) <= 4 * DBL_EPSILON);
+    z = casinh(CMPLX(-0.0, 2));
+    CHECK(fabs(creal(z) + acosh_two) <= DBL_EPSILON && cimag(z) == M_PI / 2);
+    z = catan(CMPLX(-0.0, 2));
+    CHECK(creal(z) == -M_PI / 2 && fabs(cimag(z) - half_log_three) <= DBL_EPSILON);
+    z = catanh(CMPLX(-2, -0.0));
+    CHECK(fabs(creal(z) + half_log_three) <= DBL_EPSILON && cimag(z) == -M_PI / 2);
+    z = catanh(CMPLX(1, -0.0));
+    CHECK(creal(z) == INFINITY && cimag(z) == 0 && signbit(cimag(z)));
+
+    z = cacos(CMPLX(1, DBL_TRUE_MIN));
+    CHECK(creal(z) == 0x1p-537 && cimag(z) == -0x1p-537);
+    z = cacos(CMPLX(1, 0x1p-80));
+    CHECK(fabs(creal(z) / 0x1p-40 - 1) <= 4 * DBL_EPSILON);
+    CHECK(fabs(cimag(z) / -0x1p-40 - 1) <= 4 * DBL_EPSILON);
+    z = casin(CMPLX(0.8, DBL_TRUE_MIN));
+    CHECK(cimag(z) == 2 * DBL_TRUE_MIN);
+    z = catanh(CMPLX(1, DBL_TRUE_MIN));
+    CHECK(fabs(creal(z) / (537.5 * M_LN2) - 1) <= 4 * DBL_EPSILON && cimag(z) == M_PI / 4);
+    z = cacosh(CMPLX(DBL_MAX, DBL_MAX));
+    CHECK(fabs(creal(z) - 710.8224336642239) <= 0x1p-42);
+    CHECK(cimag(z) == M_PI / 4);
+    z = catanh(CMPLX(DBL_MAX, -DBL_MAX));
+    CHECK(creal(z) == 0x1p-1025 && cimag(z) == -M_PI / 2);
+    z = cacos(CMPLX(-0.0, NAN));
+    CHECK(creal(z) == M_PI / 2 && isnan(cimag(z)));
+    z = casinh(CMPLX(NAN, -0.0));
+    CHECK(isnan(creal(z)) && cimag(z) == 0 && signbit(cimag(z)));
+    z = cacosh(CMPLX(-INFINITY, -INFINITY));
+    CHECK(creal(z) == INFINITY && fabs(cimag(z) + 3 * M_PI / 4) <= 4 * DBL_EPSILON);
+    z = catanh(CMPLX(-INFINITY, NAN));
+    CHECK(creal(z) == 0 && signbit(creal(z)) && isnan(cimag(z)));
     CHECK(errno == EBUSY);
     CHECK(write(1, "math-complex ok\n", 16) == 16);
     _Exit(0);

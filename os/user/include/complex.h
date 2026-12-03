@@ -73,6 +73,30 @@ float complex ctanhf(float complex z);
 double complex ctanh(double complex z);
 long double complex ctanhl(long double complex z);
 
+float complex cacosf(float complex z);
+double complex cacos(double complex z);
+long double complex cacosl(long double complex z);
+
+float complex casinf(float complex z);
+double complex casin(double complex z);
+long double complex casinl(long double complex z);
+
+float complex catanf(float complex z);
+double complex catan(double complex z);
+long double complex catanl(long double complex z);
+
+float complex cacoshf(float complex z);
+double complex cacosh(double complex z);
+long double complex cacoshl(long double complex z);
+
+float complex casinhf(float complex z);
+double complex casinh(double complex z);
+long double complex casinhl(long double complex z);
+
+float complex catanhf(float complex z);
+double complex catanh(double complex z);
+long double complex catanhl(long double complex z);
+
 #ifdef __cplusplus
 }
 #endif

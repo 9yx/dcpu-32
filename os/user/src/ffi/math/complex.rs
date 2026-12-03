@@ -78,7 +78,6 @@ complex_functions!(
     f64, Complex64, cabsl, cargl, creall, cimagl, conjl, cprojl, csqrtl, cexpl, clogl, hypot, atan2
 );
 
-// C circular functions rotate the argument to the hyperbolic functions.
 macro_rules! complex_trig {
     ($real:ty, $complex:ident; $($name:ident => $implementation:ident),+ $(,)?) => {
         $(
@@ -98,6 +97,12 @@ complex_trig!(f32, Complex32;
     ccoshf => hyperbolic_cosine,
     csinhf => hyperbolic_sine,
     ctanhf => hyperbolic_tangent,
+    cacosf => inverse_cosine,
+    casinf => inverse_sine,
+    catanf => inverse_tangent,
+    cacoshf => inverse_hyperbolic_cosine,
+    casinhf => inverse_hyperbolic_sine,
+    catanhf => inverse_hyperbolic_tangent,
 );
 complex_trig!(f64, Complex64;
     ccos => cosine,
@@ -106,6 +111,12 @@ complex_trig!(f64, Complex64;
     ccosh => hyperbolic_cosine,
     csinh => hyperbolic_sine,
     ctanh => hyperbolic_tangent,
+    cacos => inverse_cosine,
+    casin => inverse_sine,
+    catan => inverse_tangent,
+    cacosh => inverse_hyperbolic_cosine,
+    casinh => inverse_hyperbolic_sine,
+    catanh => inverse_hyperbolic_tangent,
 );
 complex_trig!(f64, Complex64;
     ccosl => cosine,
@@ -114,6 +125,12 @@ complex_trig!(f64, Complex64;
     ccoshl => hyperbolic_cosine,
     csinhl => hyperbolic_sine,
     ctanhl => hyperbolic_tangent,
+    cacosl => inverse_cosine,
+    casinl => inverse_sine,
+    catanl => inverse_tangent,
+    cacoshl => inverse_hyperbolic_cosine,
+    casinhl => inverse_hyperbolic_sine,
+    catanhl => inverse_hyperbolic_tangent,
 );
 
 fn principal_root(re: f64, im: f64) -> Complex64 {
@@ -334,4 +351,115 @@ fn hyperbolic_tangent(re: f64, im: f64) -> Complex64 {
     let real = -libm::expm1(-4.0 * x) / denom;
     let imag = (4.0 * decay * sin * cos) / denom;
     Complex64(real.copysign(re), imag)
+}
+
+fn inverse_cosine(re: f64, im: f64) -> Complex64 {
+    let (height, perpendicular) = inverse_ellipse(re, im);
+    let angle = if re == 0.0 && im.is_nan() {
+        core::f64::consts::FRAC_PI_2
+    } else {
+        libm::atan2(perpendicular, re)
+    };
+    Complex64(angle, -height.copysign(im))
+}
+
+fn inverse_sine(re: f64, im: f64) -> Complex64 {
+    let (height, perpendicular) = inverse_ellipse(re, im);
+    let angle = if re == 0.0 && im.is_nan() {
+        re
+    } else {
+        libm::atan2(re, perpendicular)
+    };
+    Complex64(angle, height.copysign(im))
+}
+
+fn inverse_hyperbolic_cosine(re: f64, im: f64) -> Complex64 {
+    let (height, perpendicular) = inverse_ellipse(re, im);
+    Complex64(height, libm::atan2(perpendicular, re).copysign(im))
+}
+
+fn inverse_hyperbolic_sine(re: f64, im: f64) -> Complex64 {
+    let Complex64(angle, height) = inverse_sine(-im, re);
+    Complex64(height, -angle)
+}
+
+// For A = (|z+1| + |z-1|)/2, return acosh(A) and sqrt(A² - re²).
+// The second component combines with re in atan2 to recover asin(re/A)
+// or acos(re/A) without rounding the ratio to ±1 near the cuts.
+fn inverse_ellipse(re: f64, im: f64) -> (f64, f64) {
+    const LARGE: f64 = 18_014_398_509_481_984.0; // 2^54
+    const TINY: f64 = f64::from_bits(523 << 52); // 2^-500
+    let x = re.abs();
+    let y = im.abs();
+    if !x.is_finite() || !y.is_finite() || x.max(y) >= LARGE {
+        return (log_magnitude(x, y) + core::f64::consts::LN_2, y);
+    }
+    if y < TINY {
+        // At this scale the first-order terms suffice. Keep y out of
+        // intermediate products to preserve subnormals on either side.
+        let distance = libm::sqrt((x - 1.0).abs() * (x + 1.0));
+        return if x < 1.0 {
+            (y / distance, distance)
+        } else if x > 1.0 {
+            (libm::acosh(x), (y / distance) * x)
+        } else {
+            let root = libm::sqrt(y);
+            (root, root)
+        };
+    }
+
+    let plus = x + 1.0;
+    let minus = (x - 1.0).abs();
+    // Rationalize hypot(u,y)-u to avoid subtracting two nearly equal values.
+    let r = libm::hypot(plus, y);
+    let s = libm::hypot(minus, y);
+    let root_delta = y
+        * (core::f64::consts::FRAC_1_SQRT_2
+            * libm::hypot(1.0 / libm::sqrt(r + plus), 1.0 / libm::sqrt(s + minus)));
+    let delta = root_delta * root_delta;
+    let a = x.max(1.0) + delta;
+    let a_minus_one = (x - 1.0).max(0.0) + delta;
+    let h = libm::log1p(
+        a_minus_one + libm::hypot(libm::sqrt((x - 1.0).max(0.0)), root_delta) * libm::sqrt(a + 1.0),
+    );
+    let perpendicular = libm::hypot(libm::sqrt((1.0 - x).max(0.0)), root_delta) * libm::sqrt(a + x);
+    (h, perpendicular)
+}
+
+fn inverse_tangent(re: f64, im: f64) -> Complex64 {
+    let Complex64(x, y) = inverse_hyperbolic_tangent(-im, re);
+    Complex64(y, -x)
+}
+
+fn inverse_hyperbolic_tangent(re: f64, im: f64) -> Complex64 {
+    let x = re.abs();
+    let y = im.abs();
+    let half_pi = core::f64::consts::FRAC_PI_2;
+    if x.is_infinite() || y.is_infinite() {
+        let angle = if y.is_nan() { y } else { half_pi };
+        return Complex64(0.0_f64.copysign(re), angle.copysign(im));
+    }
+    if x.is_nan() || y.is_nan() {
+        let real = if x == 0.0 { re } else { f64::NAN };
+        return Complex64(real, f64::NAN);
+    }
+    let largest = x.max(y);
+    if largest >= 18_014_398_509_481_984.0 {
+        // The real part approaches re / |z|². Scale the squared norm.
+        let sx = x / largest;
+        let sy = y / largest;
+        let real = (sx / (sx * sx + sy * sy)) / largest;
+        return Complex64(real.copysign(re), half_pi.copysign(im));
+    }
+
+    let signed_distance = 1.0 - x;
+    let distance = libm::hypot(signed_distance, y);
+    let real = if distance < 0.5 {
+        // Squaring a subnormal distance next to the pole may give zero.
+        0.5 * (libm::log(libm::hypot(1.0 + x, y)) - libm::log(distance))
+    } else {
+        0.25 * libm::log1p((4.0 * x) / (distance * distance))
+    };
+    let angle = 0.5 * libm::atan2(2.0 * y, signed_distance * (1.0 + x) - y * y);
+    Complex64(real.copysign(re), angle.copysign(im))
 }
