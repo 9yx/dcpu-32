@@ -92,6 +92,13 @@ fn parent() {
     assert_eq!(execvp(b"", None, ARGS, ENV), Err(ENOENT));
     check_status(posix_spawnp(b"check", Some(b"/scripts"), None, None, ARGS, ENV).unwrap(), 127);
 
+    os::mkfifo(b"/tmp/check", 0o755).unwrap();
+    assert_eq!(execve(b"/tmp/check", ARGS, ENV), Err(EACCES));
+    replace(71, || {
+        let _ = execvp(b"check", Some(b"/tmp:/scripts"), ARGS, ENV);
+    });
+    os::unlink(b"/tmp/check").unwrap();
+
     replace(71, || {
         let _ = execvp(b"check", Some(b"/denied:/missing:/scripts"), ARGS, ENV);
     });

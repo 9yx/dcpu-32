@@ -3,6 +3,7 @@
 use crate::{
     archive::BlockDevice, credentials::{Credentials, FileAccess, EXECUTE}, filesystem::{FileSystem, Node},
     pathname::ResolvedEntry,
+    stat::{Stat, S_IFMT, S_IFREG},
     E2BIG, EACCES, EINVAL, ENOMEM,
 };
 use dcpu32_os_abi::{exec_argument_bytes, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX, EXEC_IMAGE_MAX};
@@ -98,6 +99,15 @@ pub(crate) struct ExecTransfer {
     file: Option<Node>,
 }
 
+fn executable_access(stat: Stat, credentials: &Credentials) -> Result<FileAccess, u32> {
+    if stat.st_mode & S_IFMT != S_IFREG {
+        return Err(EACCES);
+    }
+    let access = FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid };
+    credentials.effective().permits(access, EXECUTE)?;
+    Ok(access)
+}
+
 impl ExecTransfer {
     pub(crate) const fn new() -> Self {
         Self { bytes: [0; EXEC_ARG_MAX], size: 0, received: 0, file: None }
@@ -136,11 +146,9 @@ impl ExecTransfer {
         &mut self, found: ResolvedEntry<'_>, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
     ) -> Result<(), u32> {
         let file = found.existing()?;
-        if file.is_directory() {
-            return Err(EACCES);
-        }
-        fs.require_access(credentials.effective(), file, EXECUTE)?;
-        if fs.stat(file)?.st_size > EXEC_IMAGE_MAX as i64 {
+        let stat = fs.stat(file)?;
+        executable_access(stat, credentials)?;
+        if stat.st_size > EXEC_IMAGE_MAX as i64 {
             return Err(ENOMEM);
         }
         self.file = Some(fs.pin_executable(file, found.remote_object())?);
@@ -187,8 +195,7 @@ impl ExecTransfer {
             return Err(EINVAL);
         }
         let stat = fs.stat(file)?;
-        let mut identity = FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid };
-        credentials.effective().permits(identity, EXECUTE)?;
+        let mut identity = executable_access(stat, credentials)?;
         identity.mode = fs.exec_mode(file, identity.mode)?;
         let elf = image.get_mut(..stat.st_size as usize).ok_or(ENOMEM)?;
         fs.read_image(file, elf)?;
