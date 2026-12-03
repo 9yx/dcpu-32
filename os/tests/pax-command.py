@@ -155,6 +155,25 @@ printf 'header names passed\n'
 """.encode().replace(b"BAD_TEMPLATE", b"x" * 101)
 
 
+modes_script = rb"""set -e
+cd /tmp
+umask 077
+mkdir modes omitted copied default
+(cd modes && pax -r -pp -f /modes.tar)
+(cd omitted && pax -r -pe -f /modes.tar -o 'uid:=')
+(cd default && pax -r -f /modes.tar)
+pax -rwd -pp modes/shared copied
+pax -wd -f restored-modes.tar modes/shared modes/prog omitted/shared omitted/prog default/shared default/prog copied/modes/shared
+pax -f restored-modes.tar -o 'listopt=%(mode)o' >mode-list
+cmp mode-list /mode-expected
+(cd modes && pax -r -pe -f /modes.tar -o 'uid:=123,gid:=456' prog)
+pax -w -f owner-mode.tar modes/prog
+pax -f owner-mode.tar -o 'listopt=%(mode)o %(uid)u %(gid)u' >owner-mode
+cmp owner-mode /owner-mode-expected
+printf 'archive modes passed\n'
+"""
+
+
 times_script = rb"""set -e
 cd /tmp
 pax -r -f /time-source.tar
@@ -654,6 +673,13 @@ with TemporaryDirectory() as directory:
             "override-defaults": b"old/a:77:cli\nold/b:987:local\n",
             "override-forced": b"old/b:12::forced\n",
             "expected-ownership": b"123:456\n",
+            "mode-checks": modes_script,
+            "modes.tar": fixture(tarfile.USTAR_FORMAT, lambda tar: (
+                add(tar, "shared", mode=0o1777, kind=tarfile.DIRTYPE),
+                add(tar, "prog", b"program", mode=0o6755),
+            )),
+            "mode-expected": b"1777\n755\n1777\n755\n700\n700\n1777\n",
+            "owner-mode-expected": b"6755 123 456\n",
             "time-checks": times_script,
             "time-source.tar": (
                 raw_pax_member("early", b"e", {b"atime": b"-0.9999999991", b"mtime": b"-0.0000000001"})
@@ -802,6 +828,9 @@ with TemporaryDirectory() as directory:
         if host_tar := which("tar"):
             result = subprocess.run([host_tar, "-tf", "-"], input=named, capture_output=True, check=True)
             assert result.stdout.splitlines() == [b"renamed/path", b"local", b"another"]
+
+        archive_modes = run(image, "mode-checks")
+        assert archive_modes.endswith(b"archive modes passed\n$ exit\nconsole: stopped\n"), (image, archive_modes[:2000])
 
         archive_times = run(image, "time-checks")
         assert archive_times.count(b"times requires") == 2, (image, archive_times[:2000])

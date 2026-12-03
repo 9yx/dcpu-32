@@ -11,7 +11,9 @@ use dcpu32_user::{
     AT_FDCWD, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EEXIST, EINVAL, ENOENT, ENOSPC, O_CLOEXEC,
     O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_SEARCH, O_WRONLY, current_umask, fchmodat,
     fchownat, fstatat, getpid, linkat, mkdirat, mkfifoat, openat, renameat,
-    stat::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Timespec, UTIME_OMIT},
+    stat::{
+        S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_ISGID, S_ISUID, S_ISVTX, Timespec, UTIME_OMIT,
+    },
     symlinkat, unlinkat, utimensat,
 };
 
@@ -260,13 +262,15 @@ impl<'a> Extractor<'a> {
     fn metadata(&self, parent: i32, name: &[u8], member: &Member) -> bool {
         let mut success = true;
         let mut mode = member.mode & 0o777;
+        if self.options.mode && member.kind == Kind::Directory {
+            mode |= member.mode & S_ISVTX;
+        }
         if self.options.owner {
-            if fchownat(parent, name, member.uid, member.gid, AT_SYMLINK_NOFOLLOW).is_ok() {
-                if self.options.mode {
-                    mode |= member.mode & 0o7000;
-                }
-            } else {
-                success = false;
+            let restored =
+                fchownat(parent, name, member.uid, member.gid, AT_SYMLINK_NOFOLLOW).is_ok();
+            success &= restored;
+            if restored && self.options.mode && member.uid != u32::MAX && member.gid != u32::MAX {
+                mode |= member.mode & (S_ISUID | S_ISGID);
             }
         }
         if !self.options.mode {
