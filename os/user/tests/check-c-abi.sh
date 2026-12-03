@@ -549,7 +549,7 @@ int check_named_memory(void) {
     int fd = shm_open("/header-check", O_CREAT | O_RDWR, 0600);
     return fd >= 0 && close(fd) == 0 && shm_unlink("/header-check") == 0;
 }
-_Static_assert(sizeof(posix_spawnattr_t) == 16 && sizeof(posix_spawn_file_actions_t) == 4872 &&
+_Static_assert(sizeof(posix_spawnattr_t) == 24 && sizeof(posix_spawn_file_actions_t) == 4872 &&
                _Alignof(posix_spawnattr_t) == 4 && _Alignof(posix_spawn_file_actions_t) == 4,
                "spawn ABI");
 int check_termination(void (*cleanup)(void)) {

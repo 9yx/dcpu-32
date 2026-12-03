@@ -2,10 +2,12 @@
 use super::{spawn, validate_flags, Attributes, FileActions, DEFAULT_PATH};
 use crate::{
     ffi::{bounded_string, caller_path, encode_c_arguments},
+    process::{SchedParam, SCHED_FIFO, SCHED_OTHER, SCHED_RR},
     signal::SigSet,
-    ENAMETOOLONG, PATH_MAX,
+    EINVAL, ENAMETOOLONG, PATH_MAX,
 };
 use core::ffi::{c_char, c_int, c_short};
+use dcpu32_os_abi::process::SCHED_RT_MAX;
 
 pub use crate::ffi::environ;
 
@@ -139,6 +141,41 @@ pub unsafe extern "C" fn posix_spawnattr_setflags(attrs: *mut Attributes, flags:
     status(validate_flags(flags as u32).map(|()| unsafe { (*attrs).flags = flags as u32 }))
 }
 
+/// # Safety
+/// The attribute object is initialized and the output is writable.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_getschedpolicy(attrs: *const Attributes, out: *mut c_int) -> c_int {
+    unsafe { out.write((*attrs).sched_policy) };
+    0
+}
+
+/// # Safety
+/// The attribute object is initialized and writable.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_setschedpolicy(attrs: *mut Attributes, policy: c_int) -> c_int {
+    if !matches!(policy, SCHED_OTHER | SCHED_FIFO | SCHED_RR) { return EINVAL as c_int; }
+    unsafe { (*attrs).sched_policy = policy };
+    0
+}
+
+/// # Safety
+/// The attribute object is initialized and the output is writable.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_getschedparam(attrs: *const Attributes, out: *mut SchedParam) -> c_int {
+    unsafe { out.write((*attrs).sched_param) };
+    0
+}
+
+/// # Safety
+/// The attribute object is initialized and writable. The parameters are readable.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_setschedparam(attrs: *mut Attributes, param: *const SchedParam) -> c_int {
+    let param = unsafe { param.read() };
+    if !(0..=SCHED_RT_MAX).contains(&param.sched_priority) { return EINVAL as c_int; }
+    unsafe { (*attrs).sched_param = param };
+    0
+}
+
 macro_rules! spawn_entry {
     ($name:ident, $search:expr) => {
         /// # Safety
@@ -179,5 +216,5 @@ macro_rules! spawn_entry {
 spawn_entry!(posix_spawn, false);
 spawn_entry!(posix_spawnp, true);
 
-const _: () = assert!(core::mem::size_of::<Attributes>() == 16);
+const _: () = assert!(core::mem::size_of::<Attributes>() == 24);
 const _: () = assert!(core::mem::size_of::<FileActions>() == 4872);

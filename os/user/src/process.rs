@@ -32,6 +32,50 @@ pub fn snapshot(output: &mut [ProcessStatus]) -> Result<usize, u32> {
     snapshot_inner(output, SNAPSHOT_WITH_GROUPS, RECORD_BYTES)
 }
 
+pub use dcpu32_os_abi::process::{SCHED_FIFO, SCHED_OTHER, SCHED_RR};
+
+/// POSIX scheduling parameters for processes and threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct SchedParam {
+    pub sched_priority: i32,
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn scheduling_info(id: u32, op: u32, policy: i32, priority: i32) -> Result<[u32; 4], u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::SCHEDULING_INFO, id, [op, policy as u32, priority as u32, 0]);
+    match (reply.status, reply.words[0]) {
+        (0, _) => Ok(reply.words),
+        (_, 0) => Err(crate::ENOSYS),
+        (_, error) => Err(error),
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn process_scheduling(pid: i32) -> Result<[u32; 4], u32> {
+    if pid < 0 { return Err(crate::ESRCH); }
+    scheduling_info(pid as u32, dcpu32_os_abi::process::SCHED_PROCESS_GET, SCHED_OTHER, 0)
+}
+
+/// Query the policy and parameters of a process. Zero selects the calling process.
+#[cfg(target_arch = "dcpu32")]
+pub fn scheduling(pid: i32) -> Result<(i32, SchedParam), u32> {
+    let words = process_scheduling(pid)?;
+    Ok((words[0] as i32, SchedParam { sched_priority: words[1] as i32 }))
+}
+
+/// Change the parameters and optionally the policy, returning the previous policy.
+#[cfg(target_arch = "dcpu32")]
+pub fn set_scheduling(pid: i32, policy: Option<i32>, param: SchedParam) -> Result<i32, u32> {
+    use dcpu32_os_abi::process::{SCHED_PROCESS_PRIORITY, SCHED_PROCESS_SET};
+    if pid < 0 { return Err(crate::ESRCH); }
+    let (op, policy) = match policy {
+        Some(policy) => (SCHED_PROCESS_SET, policy),
+        None => (SCHED_PROCESS_PRIORITY, 0),
+    };
+    scheduling_info(pid as u32, op, policy, param.sched_priority).map(|words| words[0] as i32)
+}
+
 /// Give the next runnable task a turn without arming a timer.
 #[cfg(target_arch = "dcpu32")]
 pub fn sched_yield() -> Result<(), u32> {

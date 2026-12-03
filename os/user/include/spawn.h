@@ -3,16 +3,19 @@
 
 #include <sys/types.h>
 #include <signal.h>
+#include <sched.h>
 
 /* Storage for initialized objects. Use the functions below to access it. */
 typedef struct { unsigned int _storage[1218]; } posix_spawn_file_actions_t;
-typedef struct { unsigned int _storage[4]; } posix_spawnattr_t;
+typedef struct { unsigned int _storage[6]; } posix_spawnattr_t;
 
 #define POSIX_SPAWN_RESETIDS 1
 #define POSIX_SPAWN_SETPGROUP 2
 #define POSIX_SPAWN_SETSIGDEF 4
 #define POSIX_SPAWN_SETSIGMASK 8
 #define POSIX_SPAWN_SETSID 16
+#define POSIX_SPAWN_SETSCHEDPARAM 32
+#define POSIX_SPAWN_SETSCHEDULER 64
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +43,10 @@ int posix_spawnattr_getsigdefault(const posix_spawnattr_t *, sigset_t *);
 int posix_spawnattr_setsigdefault(posix_spawnattr_t *, const sigset_t *);
 int posix_spawnattr_getsigmask(const posix_spawnattr_t *, sigset_t *);
 int posix_spawnattr_setsigmask(posix_spawnattr_t *, const sigset_t *);
+int posix_spawnattr_getschedpolicy(const posix_spawnattr_t *, int *);
+int posix_spawnattr_setschedpolicy(posix_spawnattr_t *, int);
+int posix_spawnattr_getschedparam(const posix_spawnattr_t *, struct sched_param *);
+int posix_spawnattr_setschedparam(posix_spawnattr_t *, const struct sched_param *);
 #ifdef __cplusplus
 }
 #endif

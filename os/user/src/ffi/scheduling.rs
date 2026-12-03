@@ -1,18 +1,13 @@
 //! POSIX scheduling over the microkernel.
 use super::{pid_result, PthreadAttr};
-use crate::{stat::Timespec, EINVAL, ENOSYS, EOPNOTSUPP, ESRCH};
+use crate::{process::{process_scheduling, scheduling_info, set_scheduling, SchedParam}, stat::Timespec, EINVAL, EOPNOTSUPP};
 use core::ffi::c_int;
 use dcpu32_os_abi::process::{
-    SCHEDULING_INFO, SCHED_FIFO, SCHED_OTHER, SCHED_PROCESS_GET, SCHED_PROCESS_PRIORITY, SCHED_PROCESS_SET, SCHED_RR, SCHED_RT_MAX,
+    SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_RT_MAX,
     SCHED_THREAD_GET, SCHED_THREAD_PRIORITY, SCHED_THREAD_SET, START_SCHEDULING_SHIFT,
 };
 
 const EXPLICIT_SCHED: u32 = 1 << 1;
-
-#[repr(C)]
-pub struct SchedParam {
-    sched_priority: c_int,
-}
 
 const POLICY_SHIFT: u32 = 2;
 const POLICY_MASK: u32 = 3 << POLICY_SHIFT;
@@ -54,20 +49,6 @@ pub(super) fn start_flags(attr: &PthreadAttr) -> Result<u32, u32> {
     Ok((code << START_SCHEDULING_SHIFT) | (attr.flags & 1))
 }
 
-fn scheduling_info(id: u32, op: u32, policy: c_int, priority: c_int) -> Result<[u32; 4], u32> {
-    let reply = crate::transport::invoke(SCHEDULING_INFO, id, [op, policy as u32, priority as u32, 0]);
-    match (reply.status, reply.words[0]) {
-        (0, _) => Ok(reply.words),
-        (_, 0) => Err(ENOSYS),
-        (_, error) => Err(error),
-    }
-}
-
-fn process_info(pid: c_int) -> Result<[u32; 4], u32> {
-    if pid < 0 { return Err(ESRCH); }
-    scheduling_info(pid as u32, SCHED_PROCESS_GET, SCHED_OTHER, 0)
-}
-
 #[no_mangle]
 pub extern "C" fn sched_get_priority_min(policy: c_int) -> c_int {
     pid_result(match policy { SCHED_OTHER => Ok(0), SCHED_FIFO | SCHED_RR => Ok(1), _ => Err(EINVAL) })
@@ -80,13 +61,13 @@ pub extern "C" fn sched_get_priority_max(policy: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn sched_getscheduler(pid: c_int) -> c_int {
-    pid_result(process_info(pid).map(|words| words[0] as c_int))
+    pid_result(process_scheduling(pid).map(|words| words[0] as c_int))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sched_getparam(pid: c_int, param: *mut SchedParam) -> c_int {
     if param.is_null() { return pid_result(Err(EINVAL)); }
-    pid_result(process_info(pid).map(|words| {
+    pid_result(process_scheduling(pid).map(|words| {
         unsafe { param.write(SchedParam { sched_priority: words[1] as c_int }) };
         0
     }))
@@ -95,7 +76,7 @@ pub unsafe extern "C" fn sched_getparam(pid: c_int, param: *mut SchedParam) -> c
 #[no_mangle]
 pub unsafe extern "C" fn sched_rr_get_interval(pid: c_int, interval: *mut Timespec) -> c_int {
     if interval.is_null() { return pid_result(Err(EINVAL)); }
-    pid_result(process_info(pid).map(|words| {
+    pid_result(process_scheduling(pid).map(|words| {
         unsafe { interval.write(Timespec::new(0, words[2] as i32 * 1000)) };
         0
     }))
@@ -104,17 +85,13 @@ pub unsafe extern "C" fn sched_rr_get_interval(pid: c_int, interval: *mut Timesp
 #[no_mangle]
 pub unsafe extern "C" fn sched_setscheduler(pid: c_int, policy: c_int, param: *const SchedParam) -> c_int {
     if param.is_null() { return pid_result(Err(EINVAL)); }
-    if pid < 0 { return pid_result(Err(ESRCH)); }
-    let priority = unsafe { (*param).sched_priority };
-    pid_result(scheduling_info(pid as u32, SCHED_PROCESS_SET, policy, priority).map(|words| words[0] as c_int))
+    pid_result(set_scheduling(pid, Some(policy), unsafe { param.read() }))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sched_setparam(pid: c_int, param: *const SchedParam) -> c_int {
     if param.is_null() { return pid_result(Err(EINVAL)); }
-    if pid < 0 { return pid_result(Err(ESRCH)); }
-    let priority = unsafe { (*param).sched_priority };
-    pid_result(scheduling_info(pid as u32, SCHED_PROCESS_PRIORITY, 0, priority).map(|_| 0))
+    pid_result(set_scheduling(pid, None, unsafe { param.read() }).map(|_| 0))
 }
 
 #[no_mangle]

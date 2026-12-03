@@ -30,4 +30,4 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.returncode == 0, result
         assert result.stdout == b"spawn ok\nconsole: stopped\n", result
         assert b"Halted " in result.stderr, result
-print("POSIX spawn passed with ordered actions, PATH, attributes, child errors and a full descriptor table")
+print("POSIX spawn passed with ordered actions, PATH, scheduling, child errors and a full descriptor table")

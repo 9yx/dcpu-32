@@ -3,7 +3,7 @@
 .globl _start
 .type _start,@function
 _start:
-    ADDI SP, SP, -976
+    ADDI SP, SP, -1008
     CALL __dcpu_errno_location
     BEQ A, ZERO, fail
     BNE A, TP, fail
@@ -611,7 +611,7 @@ _start:
     BNE C, B, fail
 
     ; The pointer vectors for arguments 5 and 6 occupy stack slots 4 and 5.
-    ADDI A, SP, 64
+    ADDI A, SP, 976
     CALL posix_spawnattr_init
     BNE A, ZERO, fail
     ADDI Y, SP, 24
@@ -621,7 +621,7 @@ _start:
     ADDI A, SP, 40
     LA B, missing
     SET C, ZERO
-    ADDI X, SP, 64
+    ADDI X, SP, 976
     CALL posix_spawn
     BNE A, ZERO, fail
     LDW I, [SP+40]

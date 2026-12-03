@@ -5,10 +5,11 @@ use core::{ffi::CStr, panic::PanicInfo, ptr};
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::{
     self as os,
+    process::{self, SchedParam, SCHED_FIFO, SCHED_OTHER, SCHED_RR},
     signal::{sigaction, signal_bit, sigprocmask, SigAction, SIGUSR1, SIGUSR2, SIG_SETMASK},
     spawn::{
         ffi, posix_spawn, posix_spawnp, Attributes, FileActions, POSIX_SPAWN_RESETIDS,
-        POSIX_SPAWN_SETPGROUP, POSIX_SPAWN_SETSID, POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK,
+        POSIX_SPAWN_SETSCHEDULER, POSIX_SPAWN_SETSCHEDPARAM, POSIX_SPAWN_SETPGROUP, POSIX_SPAWN_SETSID, POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK,
     },
     EBADF, EMFILE, FD_CLOEXEC, F_GETFD, O_CLOEXEC, O_CLOFORK, O_CREAT, O_DIRECTORY,
     O_RDONLY, O_TRUNC, O_WRONLY,
@@ -53,6 +54,9 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
                 assert_eq!(os::getcwd(&mut [0; 16]).unwrap(), b"/tmp");
                 assert_eq!(os::getsid(0).unwrap() as u32, os::getpid().unwrap());
             }
+            Some(b"inherited fifo") => expect_schedule(SCHED_FIFO, 7),
+            Some(b"changed priority") => expect_schedule(SCHED_FIFO, 11),
+            Some(b"explicit rr") => expect_schedule(SCHED_RR, 15),
             Some(b"full table") => {
                 assert_eq!(os::dup(4), Err(EMFILE));
             }
@@ -103,6 +107,7 @@ fn parent() {
         group: 0,
         signal_default: bit2,
         signal_mask: bit2,
+        ..Attributes::default()
     };
     check_status(posix_spawnp(b"spawn-probe", Some(b"../missing:../bin"), Some(&actions), Some(&attrs), ARGS, ENV).unwrap(), 0);
     assert_eq!(os::getcwd(&mut [0; 16]).unwrap(), b"/");
@@ -125,6 +130,7 @@ fn parent() {
     assert_eq!(posix_spawn(EXE, None, Some(&invalid_flags), ARGS, ENV), Err(EINVAL));
 
     unsafe { c_spawn() };
+    scheduling_spawn();
     // Fill the descriptor table with references to one 9P file.
     for fd in 7..32 {
         assert_eq!(os::dup(4), Ok(fd));
@@ -135,6 +141,41 @@ fn parent() {
     check_status(posix_spawn(EXE, None, None, &[b"spawn-probe", b"full table"], ENV).unwrap(), 0);
 
     assert_eq!(os::write(1, b"spawn ok\n"), Ok(9));
+}
+
+fn expect_schedule(policy: i32, priority: i32) {
+    assert_eq!(process::scheduling(0), Ok((policy, SchedParam { sched_priority: priority })));
+}
+
+fn scheduling_spawn() {
+    let params = |sched_priority| SchedParam { sched_priority };
+    let mut attrs = Attributes {
+        flags: POSIX_SPAWN_SETSCHEDULER,
+        sched_policy: SCHED_RR,
+        sched_param: params(15),
+        ..Attributes::default()
+    };
+    let explicit = &[b"spawn-probe".as_slice(), b"explicit rr".as_slice()];
+    check_status(posix_spawn(EXE, None, Some(&attrs), explicit, ENV).unwrap(), 127);
+
+    os::seteuid(0).unwrap();
+    // Check an invalid policy/parameter combination while we have permission.
+    attrs.sched_param = params(0);
+    check_status(posix_spawn(EXE, None, Some(&attrs), explicit, ENV).unwrap(), 127);
+    attrs.sched_param = params(15);
+    check_status(posix_spawn(EXE, None, Some(&attrs), explicit, ENV).unwrap(), 0);
+
+    assert_eq!(process::set_scheduling(0, Some(SCHED_FIFO), params(7)), Ok(SCHED_OTHER));
+    check_status(posix_spawn(EXE, None, None, &[b"spawn-probe", b"inherited fifo"], ENV).unwrap(), 0);
+    attrs.flags = POSIX_SPAWN_SETSCHEDPARAM;
+    attrs.sched_param = params(11);
+    check_status(posix_spawn(EXE, None, Some(&attrs), &[b"spawn-probe", b"changed priority"], ENV).unwrap(), 0);
+    attrs.flags |= POSIX_SPAWN_SETSCHEDULER;
+    attrs.sched_param = params(15);
+    check_status(posix_spawn(EXE, None, Some(&attrs), explicit, ENV).unwrap(), 0);
+    expect_schedule(SCHED_FIFO, 7);
+    assert_eq!(process::set_scheduling(0, Some(SCHED_OTHER), params(0)), Ok(SCHED_FIFO));
+    os::seteuid(1001).unwrap();
 }
 
 unsafe fn c_spawn() {
@@ -149,7 +190,20 @@ unsafe fn c_spawn() {
         assert_eq!(ffi::posix_spawn_file_actions_init(actions.as_mut_ptr()), 0);
         assert_eq!(ffi::posix_spawnattr_init(attrs.as_mut_ptr()), 0);
         assert_eq!(ffi::posix_spawn_file_actions_addchdir(actions.as_mut_ptr(), c"/tmp".as_ptr()), 0);
-        assert_eq!(ffi::posix_spawnattr_setflags(attrs.as_mut_ptr(), POSIX_SPAWN_SETSID as i16), 0);
+        let mut policy = -1;
+        let mut param = SchedParam { sched_priority: -1 };
+        assert_eq!(ffi::posix_spawnattr_setschedpolicy(attrs.as_mut_ptr(), -1), EINVAL as i32);
+        assert_eq!(ffi::posix_spawnattr_setschedpolicy(attrs.as_mut_ptr(), SCHED_OTHER), 0);
+        assert_eq!(ffi::posix_spawnattr_getschedpolicy(attrs.as_ptr(), &mut policy), 0);
+        assert_eq!(policy, SCHED_OTHER);
+        assert_eq!(ffi::posix_spawnattr_setschedparam(attrs.as_mut_ptr(), &param), EINVAL as i32);
+        param.sched_priority = 0;
+        assert_eq!(ffi::posix_spawnattr_setschedparam(attrs.as_mut_ptr(), &param), 0);
+        param.sched_priority = -1;
+        assert_eq!(ffi::posix_spawnattr_getschedparam(attrs.as_ptr(), &mut param), 0);
+        assert_eq!(param.sched_priority, 0);
+        let flags = (POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSCHEDULER) as i16;
+        assert_eq!(ffi::posix_spawnattr_setflags(attrs.as_mut_ptr(), flags), 0);
         assert_eq!(ffi::posix_spawnp(&mut child, c"spawn-probe".as_ptr(), actions.as_ptr(),
                                     attrs.as_ptr(), argv.as_ptr(), envp.as_ptr()), 0);
         check_status(child, 0);

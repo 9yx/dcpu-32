@@ -3,6 +3,7 @@ use crate::{
     client::encode_arguments,
     exec::{exec_path, Arguments, DEFAULT_PATH},
     descriptors::OPEN_MAX,
+    process::{self, SchedParam},
     signal::{sigaction, sigfillset, signal_bit, sigprocmask, SigAction, SigSet, SIGKILL,
              SIGSTOP, SIG_BLOCK, SIG_SETMASK},
     EBADF, EINVAL, ENAMETOOLONG, ENOENT, ENOEXEC, ENOMEM, FD_CLOEXEC, F_GETFD, F_SETFD, PATH_MAX,
@@ -16,8 +17,10 @@ pub const POSIX_SPAWN_SETPGROUP: u32 = 2;
 pub const POSIX_SPAWN_SETSIGDEF: u32 = 4;
 pub const POSIX_SPAWN_SETSIGMASK: u32 = 8;
 pub const POSIX_SPAWN_SETSID: u32 = 16;
+pub const POSIX_SPAWN_SETSCHEDPARAM: u32 = 32;
+pub const POSIX_SPAWN_SETSCHEDULER: u32 = 64;
 const FLAGS: u32 = POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF
-    | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSID;
+    | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_SETSCHEDULER;
 const GROUP_OR_SESSION: u32 = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSID;
 const MAX_ACTIONS: usize = 32;
 const PATH_BYTES: usize = 4096;
@@ -29,6 +32,8 @@ pub struct Attributes {
     pub group: i32,
     pub signal_default: SigSet,
     pub signal_mask: SigSet,
+    pub sched_policy: i32,
+    pub sched_param: SchedParam,
 }
 
 fn validate_flags(flags: u32) -> Result<(), u32> {
@@ -235,6 +240,10 @@ fn prepare_child(attrs: Attributes, mask: SigSet, actions: Option<&FileActions>)
     }
     if attrs.flags & POSIX_SPAWN_SETPGROUP != 0 {
         crate::setpgid(0, attrs.group)?;
+    }
+    if attrs.flags & (POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM) != 0 {
+        let policy = (attrs.flags & POSIX_SPAWN_SETSCHEDULER != 0).then_some(attrs.sched_policy);
+        process::set_scheduling(0, policy, attrs.sched_param)?;
     }
     if attrs.flags & POSIX_SPAWN_RESETIDS != 0 {
         crate::setegid(crate::getgid()?)?;
