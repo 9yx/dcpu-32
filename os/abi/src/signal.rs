@@ -8,6 +8,8 @@ pub const SIGRAISE: u32 = 22;
 pub const SIGRETURN: u32 = 23;
 pub const REPLY_SIGNAL: u32 = 24;
 pub const KILL: u32 = 26;
+/// Signal the other processes in the caller's process group. B is the signal.
+pub const KILL_GROUP_OTHERS: u32 = 106;
 pub const REPLY_UIDS: u32 = 27;
 /// The POSIX server has dropped a deferred operation without transferring bytes.
 pub const CANCEL_DEFERRED: u32 = 28;

@@ -265,6 +265,11 @@ pub fn kill(pid: i32, signal: i32) -> Result<(), u32> {
     trap(KILL, pid as u32, [signal as u32, 0, 0, 0]).map(|_| ())
 }
 
+/// Signal the other processes in the caller's process group.
+pub fn kill_group_others(signal: i32) -> Result<(), u32> {
+    trap(dcpu32_os_abi::signal::KILL_GROUP_OTHERS, 0, [signal as u32, 0, 0, 0]).map(|_| ())
+}
+
 /// Signal one live thread in this process. Signal zero only checks the ID.
 pub fn pthread_kill(thread: u32, signal: i32) -> Result<(), u32> {
     match trap(dcpu32_os_abi::signal::THREAD_KILL, thread, [signal as u32, 0, 0, 0]) {

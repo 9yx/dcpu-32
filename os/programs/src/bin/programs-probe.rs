@@ -98,6 +98,49 @@ fn check_renice() {
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
 }
 
+fn timeout_target<'a>(mut args: impl Iterator<Item = &'a [u8]>) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use dcpu32_user::{
+        close, open_mode, rename, stat, O_CREAT, O_TRUNC, O_WRONLY,
+        signal::{sigaction, SigAction, SIGTERM}, time::{nanosleep, Timespec},
+    };
+
+    static SIGNALED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn mark_signal(_: i32) {
+        SIGNALED.store(true, Ordering::Relaxed);
+    }
+
+    let ready = args.next().unwrap();
+    let release = args.next();
+    let action = if release.is_some() {
+        SigAction::handler(mark_signal, 0, 0)
+    } else {
+        SigAction::IGNORE
+    };
+    sigaction(SIGTERM, Some(action)).unwrap();
+    close(open_mode(ready, O_CREAT | O_WRONLY, 0o600).unwrap()).unwrap();
+
+    let Some(release) = release else {
+        nanosleep(Timespec::new(5, 0), None).unwrap();
+        return;
+    };
+    let result = args.next().unwrap();
+    let message: &[u8] = loop {
+        if SIGNALED.load(Ordering::Relaxed) {
+            break b"signal\n";
+        }
+        if stat(release).is_ok() {
+            break b"survived\n";
+        }
+        let _ = nanosleep(Timespec::new(0, 50_000_000), None);
+    };
+    let staging = b"/tmp/timeout-result";
+    let fd = open_mode(staging, O_CREAT | O_WRONLY | O_TRUNC, 0o600).unwrap();
+    write_all(fd, message).unwrap();
+    close(fd).unwrap();
+    rename(staging, result).unwrap();
+}
+
 fn run(start: &Startup<'_>) -> i32 {
     let option = start.operands().next();
     if option == Some(b"--ps-snapshot") {
@@ -118,6 +161,20 @@ fn run(start: &Startup<'_>) -> i32 {
         dcpu32_user::seteuid(1000).unwrap();
         let _ = execve(b"/bin/sh", &[b"sh", b"/id-live"], &[b"PATH=/bin"]);
         return 126;
+    }
+    if option == Some(b"--timeout-wait-status") {
+        let child = fork().unwrap();
+        if child == 0 {
+            let args: &[&[u8]] = &[b"timeout", b"-fp", b"-s", b"uSr1", b".3s", b"sleep", b"4"];
+            let _ = execve(b"/bin/timeout", args, &[b"PATH=/bin"]);
+            exit(126);
+        }
+        assert_eq!(waitpid(child, 0), Ok((child, dcpu32_user::signal::SIGUSR1)));
+        return 0;
+    }
+    if option == Some(b"--timeout-target") {
+        timeout_target(start.operands().skip(1));
+        return 0;
     }
     if option == Some(b"--nice-value") {
         use dcpu32_user::resource::{getpriority, PRIO_PROCESS};

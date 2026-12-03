@@ -1676,7 +1676,12 @@ impl Kernel {
                 };
                 self.wait_for_pending_signal(caller, frame.regs[A], true, timeout);
             }
-            (KILL, caller) if !self.is_service(caller) => self.kill(frame.regs[A] as i32, frame.regs[B] as i32),
+            (KILL, caller) if !self.is_service(caller) => {
+                self.kill(frame.regs[A] as i32, frame.regs[B] as i32, false);
+            }
+            (dcpu32_os_abi::signal::KILL_GROUP_OTHERS, caller) if !self.is_service(caller) => {
+                self.kill(0, frame.regs[B] as i32, true);
+            }
             (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGQUEUE | THREAD_KILL | SIGRAISE | SIGRETURN | SIGALTSTACK | AIO_SIGNAL), caller)
                 if !self.is_service(caller) =>
             {

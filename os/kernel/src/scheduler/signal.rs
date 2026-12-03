@@ -631,7 +631,7 @@ mod tests {
         let origin = kernel.tasks[2].accept_pending_signal(bit, true).unwrap();
         assert_eq!((origin.code, origin.pid, origin.status), (SI_QUEUE, process, 0));
         assert_eq!(kernel.send_queued_signal(1, SIGRTMIN, 0), Ok(()));
-        kernel.kill(3, SIGUSR1);
+        kernel.kill(3, SIGUSR1, false);
         let origin = kernel.tasks[2].accept_pending_signal(signal_bit(SIGUSR1).unwrap(), true).unwrap();
         assert_eq!((origin.code, origin.pid), (SI_USER, process));
         kernel.current = 0;
@@ -753,13 +753,14 @@ impl Kernel {
         self.rotate();
     }
 
-    pub(super) fn kill(&mut self, pid: i32, number: i32) {
+    pub(super) fn kill(&mut self, pid: i32, number: i32, exclude_caller: bool) {
         let caller = self.current;
         if number != 0 && signal_bit(number).is_none() {
             self.tasks[caller].error(EINVAL);
             return;
         }
         let source = &self.tasks[caller];
+        let process = source.process_id;
         let origin = SignalOrigin::sender(source);
         let target = WaitTarget::new(pid, source);
         let mut result = Err(ESRCH);
@@ -768,7 +769,7 @@ impl Kernel {
                 continue;
             }
             let task = &self.tasks[slot];
-            if !listed(task) || !target.matches(task) {
+            if !listed(task) || !target.matches(task) || (exclude_caller && task.process_id == process) {
                 continue;
             }
             if !self.tasks[caller].can_signal(task, number) {
