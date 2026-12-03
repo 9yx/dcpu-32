@@ -34,6 +34,7 @@ pub use libgen::{basename, dirname};
 mod locale;
 mod math;
 mod monetary;
+mod ndbm;
 mod multibyte;
 mod options;
 mod pattern;
