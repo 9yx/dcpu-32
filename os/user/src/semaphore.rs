@@ -3,7 +3,8 @@
 use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
 use dcpu32_os_abi::sync::{MONOTONIC, NO_DEADLINE, POST_SEMAPHORE, REALTIME, SEM_CONTENDED, WAIT_SEMAPHORE};
 
-use crate::{time::{self, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME}, transport::word_call, EAGAIN, EINVAL, EOVERFLOW};
+use crate::{pthread::cancellation::{checkpoint, pthread_testcancel}, time::{self, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME},
+            transport::word_call, EAGAIN, EINVAL, EOVERFLOW};
 
 mod named;
 pub use crate::config::SEM_VALUE_MAX;
@@ -63,7 +64,8 @@ impl Semaphore {
     }
 
     pub fn wait(&self) -> Result<(), u32> {
-        self.try_wait().or_else(|_| self.wait_contended(NO_DEADLINE, 0))
+        pthread_testcancel();
+        self.wait_contended(NO_DEADLINE, 0)
     }
 
     pub fn timed_wait(&self, deadline: Timespec) -> Result<(), u32> {
@@ -71,6 +73,7 @@ impl Semaphore {
     }
 
     pub fn clock_wait(&self, clock: i32, deadline: Timespec) -> Result<(), u32> {
+        pthread_testcancel();
         let clock = match clock {
             CLOCK_REALTIME => REALTIME,
             CLOCK_MONOTONIC => MONOTONIC,
@@ -99,7 +102,7 @@ impl Semaphore {
                     return Ok(());
                 }
                 Err(EAGAIN) => (),
-                Err(errno) => return Err(errno),
+                Err(errno) => return checkpoint(Err(errno)),
             }
         }
     }

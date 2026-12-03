@@ -18,9 +18,13 @@ pub const RELEASE_WORD: u32 = 92;
 /// and then wait on the first word in one trap. EINTR and ETIMEDOUT indicate
 /// that the release completed. EAGAIN leaves both words unchanged.
 pub const WAIT_WORD_RELEASE: u32 = 93;
+/// B flag for condition waits. ECANCELED also indicates that the release completed.
+/// A zero release address with this flag waits without unlocking a recursive mutex.
+pub const CANCELABLE_CONDITION: u32 = 1;
 
 /// A is the semaphore word address. C, X and Y carry the clock and deadline.
 /// A successful return delivers one token directly from POST_SEMAPHORE.
+/// Deferred cancellation returns ECANCELED without taking a token.
 pub const WAIT_SEMAPHORE: u32 = 107;
 /// A is the semaphore word address and B its expected contended value.
 /// Deliver one token to a waiting task or increment the available count.

@@ -62,6 +62,10 @@ impl Kernel {
         self.tasks[slot].cancellation.pending = true;
         if matches!(self.tasks[slot].state, State::WaitingJoin(_)) && self.take_cancellation(slot) {
             self.tasks[slot].error(CANCEL_PENDING);
+        } else if matches!(self.tasks[slot].state, State::WaitingWord(_))
+            && self.word_wait_order.cancelable(slot) && self.take_cancellation(slot)
+        {
+            self.finish_word_wait(slot, CANCEL_PENDING);
         }
         Ok(())
     }

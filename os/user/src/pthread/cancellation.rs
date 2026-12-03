@@ -4,7 +4,7 @@ use core::ffi::c_int;
 use dcpu32_os_abi::process::{CANCELED_VALUE, CANCEL_PENDING, CANCEL_REQUEST, CANCEL_SET_STATE, CANCEL_TEST, THREAD_CANCEL};
 use crate::{EINVAL, ENOTSUP};
 
-pub(super) fn checkpoint<T>(result: Result<T, u32>) -> Result<T, u32> {
+pub(crate) fn checkpoint<T>(result: Result<T, u32>) -> Result<T, u32> {
     if matches!(result, Err(CANCEL_PENDING)) {
         match super::exit_worker(CANCELED_VALUE).expect("POSIX service rejected canceled thread exit") {}
     }

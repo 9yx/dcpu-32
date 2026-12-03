@@ -1,6 +1,6 @@
 //! POSIX condition variables backed by the scheduler's wait-word queue.
 use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
-use dcpu32_os_abi::sync::{NO_DEADLINE, WAIT_WORD, WAIT_WORD_RELEASE, WAKE_WORD};
+use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{CANCELABLE_CONDITION, NO_DEADLINE, WAIT_WORD_RELEASE, WAKE_WORD}};
 
 use super::{absolute_micros, word_clock, Mutex, DESTROYED, MUTEX_RECURSIVE, PROCESS_PRIVATE, PROCESS_SHARED, WAITERS};
 use crate::{
@@ -120,35 +120,30 @@ impl CondWait {
 
     fn wait_until(self, mutex: &Mutex, clock: u32, deadline: u64) -> Result<(), u32> {
         let owner = mutex.owner_id()?;
+        let recursive = mutex.kind == MUTEX_RECURSIVE && mutex.depth.load(Ordering::Relaxed) > 1;
         let result = loop {
             let state = mutex.owner.load(Ordering::Relaxed);
             if state == DESTROYED { return Err(EINVAL); }
             if state & !WAITERS != owner { return Err(EPERM); }
-            if mutex.kind == MUTEX_RECURSIVE && mutex.depth.load(Ordering::Relaxed) > 1 {
-                // A recursive lock taken more than once remains owned.
-                let reply = invoke(WAIT_WORD, self.address, [0, clock, deadline as u32, (deadline >> 32) as u32]);
-                return match (reply.status, reply.words[0]) {
-                    (0, _) | (_, EINTR) => Ok(()),
-                    (_, EAGAIN) => Err(EINVAL),
-                    (_, 0) => Err(EIO),
-                    (_, errno) => Err(errno),
-                };
-            }
+            let release = if recursive { 0 } else { mutex.owner.as_ptr() as u32 };
             let request = [
-                self.address, mutex.owner.as_ptr() as u32, state,
+                self.address, release, state,
                 clock, deadline as u32, (deadline >> 32) as u32,
             ];
             compiler_fence(Ordering::Release);
-            let reply = invoke(WAIT_WORD_RELEASE, request.as_ptr() as u32, [0; 4]);
+            let reply = invoke(WAIT_WORD_RELEASE, request.as_ptr() as u32, [CANCELABLE_CONDITION, 0, 0, 0]);
             match (reply.status, reply.words[0]) {
                 (0, _) | (_, EINTR) => break Ok(()),
-                (_, ETIMEDOUT) => break Err(ETIMEDOUT),
+                (_, error @ (ETIMEDOUT | CANCEL_PENDING)) => break Err(error),
+                (_, EAGAIN) if recursive => return Err(EINVAL),
                 (_, EAGAIN) => (), // A contender may have marked the mutex.
                 (_, 0) => return Err(EIO),
                 (_, errno) => return Err(errno),
             }
         };
-        mutex.lock()?;
-        result
+        if !recursive {
+            mutex.lock()?;
+        }
+        super::cancellation::checkpoint(result)
     }
 }

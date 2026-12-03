@@ -1648,7 +1648,7 @@ impl Kernel {
                 task.frame.complete(0, 0, [task.process_id, 0, 0, 0]);
             }
             (dcpu32_os_abi::sync::WAIT_WORD_RELEASE, caller) if !self.is_service(caller) => {
-                self.wait_word_releasing(caller, frame.regs[A], &mut transfer);
+                self.wait_word_releasing(caller, frame.regs[A], frame.regs[B], &mut transfer);
             }
             (ALARM, caller) if !self.is_service(caller) => self.set_alarm(caller, frame.regs[A]),
             (op @ (dcpu32_os_abi::TIMER_CREATE..=dcpu32_os_abi::TIMER_GETOVERRUN), caller)

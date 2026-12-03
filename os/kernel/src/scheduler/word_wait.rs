@@ -1,7 +1,7 @@
 //! Scheduler policy for blocking on a validated user word.
 
 use super::{BufferOperation, Kernel, State, EFAULT, EINVAL, MAX_TASKS};
-use dcpu32_os_abi::sync::{MONOTONIC, NO_DEADLINE, REALTIME, SEM_CONTENDED};
+use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{CANCELABLE_CONDITION, MONOTONIC, NO_DEADLINE, REALTIME, SEM_CONTENDED}};
 
 pub(super) const ETIMEDOUT: u32 = 110;
 const EOVERFLOW: u32 = 75;
@@ -10,15 +10,36 @@ pub(super) struct WaitOrder {
     sequence: u64,
     arrived: [u64; MAX_TASKS],
     semaphore_addresses: [Option<u32>; MAX_TASKS],
+    cancelable: u32,
+}
+
+enum WaitKind {
+    Ordinary,
+    Condition,
+    Semaphore(u32),
+}
+
+impl WaitKind {
+    fn cancelable(&self) -> bool {
+        !matches!(self, Self::Ordinary)
+    }
 }
 
 impl WaitOrder {
-    pub const EMPTY: Self = Self { sequence: 0, arrived: [0; MAX_TASKS], semaphore_addresses: [None; MAX_TASKS] };
+    pub const EMPTY: Self = Self { sequence: 0, arrived: [0; MAX_TASKS], semaphore_addresses: [None; MAX_TASKS], cancelable: 0 };
 
-    fn enqueue(&mut self, slot: usize, semaphore: Option<u32>) {
+    fn enqueue(&mut self, slot: usize, kind: WaitKind) {
         self.arrived[slot] = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
-        self.semaphore_addresses[slot] = semaphore;
+        self.cancelable = (self.cancelable & !(1 << slot)) | (u32::from(kind.cancelable()) << slot);
+        self.semaphore_addresses[slot] = match kind {
+            WaitKind::Semaphore(address) => Some(address),
+            _ => None,
+        };
+    }
+
+    pub(super) fn cancelable(&self, slot: usize) -> bool {
+        self.cancelable & (1 << slot) != 0
     }
 
     fn age(&self, slot: usize) -> u64 {
@@ -48,14 +69,20 @@ impl Kernel {
         }) {
             return self.tasks[slot].error(errno);
         }
-        self.park_on_word(slot, physical, clock, deadline, delay, semaphore.then_some(address));
+        let kind = if semaphore { WaitKind::Semaphore(address) } else { WaitKind::Ordinary };
+        self.park_on_word(slot, physical, clock, deadline, delay, kind);
     }
 
     pub(super) fn wait_word_releasing(
-        &mut self, slot: usize, request: u32,
+        &mut self, slot: usize, request: u32, flags: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let result = (|| {
+            let kind = match flags {
+                0 => WaitKind::Ordinary,
+                CANCELABLE_CONDITION => WaitKind::Condition,
+                _ => return Err(EINVAL),
+            };
             let root = self.tasks[slot].frame.root;
             let mut input = [0; 24];
             transfer(BufferOperation::ReadUser { root, address: request, output: &mut input })?;
@@ -63,17 +90,20 @@ impl Kernel {
                 core::array::from_fn(|i| u32::from_le_bytes(input[i * 4..i * 4 + 4].try_into().unwrap()));
             let deadline = u64::from(lo) | (u64::from(hi) << 32);
             let delay = self.word_delay(clock, deadline)?;
+            let keep_mutex = matches!(kind, WaitKind::Condition) && release == 0;
             let mut waiting_on = 0;
             transfer(BufferOperation::ResolveWord {
-                root, address, expected: None, physical: &mut waiting_on,
+                root, address, expected: keep_mutex.then_some(0), physical: &mut waiting_on,
             })?;
-            let mut released = 0;
-            transfer(BufferOperation::ReleaseWord {
-                root, address: release, expected, physical: &mut released,
-            })?;
-            // No other task can run between release and registration.
-            self.wake_word_waiters(slot, released, u32::MAX);
-            self.park_on_word(slot, waiting_on, clock, deadline, delay, None);
+            if !keep_mutex {
+                let mut released = 0;
+                transfer(BufferOperation::ReleaseWord {
+                    root, address: release, expected, physical: &mut released,
+                })?;
+                // No other task can run between release and registration.
+                self.wake_word_waiters(slot, released, u32::MAX);
+            }
+            self.park_on_word(slot, waiting_on, clock, deadline, delay, kind);
             Ok(())
         })();
         if let Err(errno) = result {
@@ -91,8 +121,11 @@ impl Kernel {
     }
 
     fn park_on_word(
-        &mut self, slot: usize, physical: u32, clock: u32, deadline: u64, delay: Option<u64>, semaphore: Option<u32>,
+        &mut self, slot: usize, physical: u32, clock: u32, deadline: u64, delay: Option<u64>, kind: WaitKind,
     ) {
+        if kind.cancelable() && self.take_cancellation(slot) {
+            return self.tasks[slot].error(CANCEL_PENDING);
+        }
         if let Some(delay) = delay {
             if delay == 0 {
                 return self.tasks[slot].error(ETIMEDOUT);
@@ -106,7 +139,7 @@ impl Kernel {
         }
         // The trap serializes compare and enqueue. The blocked task owns
         // its mapping until it wakes or terminates, keeping the frame alive.
-        self.word_wait_order.enqueue(slot, semaphore);
+        self.word_wait_order.enqueue(slot, kind);
         self.tasks[slot].state = State::WaitingWord(physical);
         self.interrupt_for_signal(slot);
     }
@@ -211,13 +244,34 @@ mod tests {
     use dcpu32_os_abi::{process::{SCHED_FIFO, SCHED_RR}, BOOT_ARCHIVE};
 
     #[test]
+    fn cancellation_clears_condition_and_semaphore_waits_and_their_timers() {
+        use crate::scheduler::CLIENT;
+        use dcpu32_os_abi::process::{CANCEL_REQUEST, CANCEL_TEST};
+
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
+        for (slot, kind) in [(3, WaitKind::Condition), (4, WaitKind::Semaphore(0x2000))] {
+            kernel.tasks[slot].process_id = kernel.tasks[CLIENT].process_id;
+            kernel.park_on_word(slot, 0x3000, MONOTONIC, 100, Some(100), kind);
+            assert_ne!(kernel.sleeping & (1 << slot), 0);
+            let id = kernel.tasks[slot].pid;
+            kernel.cancellation_call(CLIENT, CANCEL_REQUEST, id);
+            assert_eq!(kernel.tasks[slot].state, State::Ready);
+            assert_eq!(kernel.tasks[slot].frame.payload()[0], CANCEL_PENDING);
+            assert_eq!(kernel.sleeping & (1 << slot), 0);
+            kernel.cancellation_call(slot, CANCEL_TEST, 0);
+            assert_eq!(kernel.tasks[slot].frame.payload()[0], 0);
+        }
+    }
+
+    #[test]
     fn limited_wake_uses_current_priority_then_wait_order() {
         let mut kernel = Kernel::new();
         kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
         let physical = 0x1000;
         for (slot, policy, priority) in [(2, SCHED_FIFO, 5), (4, SCHED_RR, 1), (3, SCHED_FIFO, 10)] {
             kernel.set_scheduling(slot, Scheduling::new(policy, priority).unwrap(), false);
-            kernel.park_on_word(slot, physical, NO_DEADLINE, 0, None, None);
+            kernel.park_on_word(slot, physical, NO_DEADLINE, 0, None, WaitKind::Ordinary);
         }
         kernel.set_scheduling(4, Scheduling::new(SCHED_RR, 10).unwrap(), true);
         assert_eq!(kernel.wake_word_waiters(1, physical, 1), 1);
@@ -236,9 +290,9 @@ mod tests {
         let mut kernel = Kernel::new();
         kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
         let physical = 0x1000;
-        kernel.park_on_word(2, physical, NO_DEADLINE, 0, None, Some(0x2000));
-        kernel.park_on_word(3, physical, NO_DEADLINE, 0, None, Some(0x3000));
-        kernel.park_on_word(4, physical, NO_DEADLINE, 0, None, None);
+        kernel.park_on_word(2, physical, NO_DEADLINE, 0, None, WaitKind::Semaphore(0x2000));
+        kernel.park_on_word(3, physical, NO_DEADLINE, 0, None, WaitKind::Semaphore(0x3000));
+        kernel.park_on_word(4, physical, NO_DEADLINE, 0, None, WaitKind::Ordinary);
 
         let count = Cell::new(SEM_CONTENDED);
         let mut transfer = |operation: BufferOperation<'_>| match operation {
