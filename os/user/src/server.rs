@@ -482,7 +482,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | GETENTROPY_BUFFER | SYSLOG_WRITE | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKFIFOAT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
-            | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR)
+            | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
+            | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC)
         {
             if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
@@ -568,8 +569,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
-        if request[0] == FSYNC && request[2] <= 1 && request[3] == 0 {
-            return Some(match self.sync_file(slot, request[1], request[2] != 0) {
+        if matches!(request[0], FSYNC | IO_PIN_SYNC) && request[2] <= 1 && request[3] == 0 {
+            let file = if request[0] == IO_PIN_SYNC {
+                FileTarget::Pinned(request[1])
+            } else {
+                FileTarget::Descriptor(request[1])
+            };
+            return Some(match self.sync_file(slot, file, request[2] != 0) {
                 Ok(()) => [0; 4],
                 Err(errno) => [errno, 0, 0, 0],
             });
@@ -1173,6 +1179,21 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FileTarget {
+    Descriptor(u32),
+    Pinned(u32),
+}
+
+impl FileTarget {
+    fn resolve(self, descriptors: &Descriptors) -> Result<OpenFile, u32> {
+        match self {
+            Self::Descriptor(fd) => descriptors.get(fd),
+            Self::Pinned(key) => descriptors.pinned_file(key),
+        }
+    }
+}
+
 /// A request can modify only its caller's file table and shared devices.
 struct Request<'a, 'ram, D: BlockDevice> {
     files: &'a mut OpenFiles,
@@ -1297,20 +1318,26 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
-            READ_BUFFER => self.read_buffer(caller, fd, hi as usize, false, None),
-            READ_VECTOR if header == READ_VECTOR => self.read_buffer(caller, fd, hi as usize, true, None),
+            IO_PIN if [header, lo, hi] == [IO_PIN, 0, 0] => self.pin_regular_file(fd),
+            IO_UNPIN if [header, lo, hi] == [IO_UNPIN, 0, 0] => self.descriptors.unpin_io(fd, self.files),
+            IO_PIN_READ if header == IO_PIN_READ => self.positioned_vector_offset(caller, true)
+                .and_then(|offset| self.read_buffer(caller, FileTarget::Pinned(fd), hi as usize, true, Some(offset))),
+            IO_PIN_WRITE if header == IO_PIN_WRITE => self.positioned_vector_offset(caller, false)
+                .and_then(|offset| self.write_buffer(caller, FileTarget::Pinned(fd), hi as usize, true, Some(offset), &mut put)),
+            READ_BUFFER => self.read_buffer(caller, FileTarget::Descriptor(fd), hi as usize, false, None),
+            READ_VECTOR if header == READ_VECTOR => self.read_buffer(caller, FileTarget::Descriptor(fd), hi as usize, true, None),
             PREAD_VECTOR if header == PREAD_VECTOR => self.positioned_vector_offset(caller, true)
-                .and_then(|offset| self.read_buffer(caller, fd, hi as usize, true, Some(offset))),
+                .and_then(|offset| self.read_buffer(caller, FileTarget::Descriptor(fd), hi as usize, true, Some(offset))),
             PREAD_BUFFER if header == PREAD_BUFFER && fd as usize == PREAD_HEADER => {
                 self.pread_buffer(caller, hi as usize)
             }
             PWRITE_BUFFER if header == PWRITE_BUFFER => self.pwrite_buffer(caller, fd, hi as usize),
             WRITE_FILE_BUFFER if count == 0 || count == SOCKET_SEND_CAPPED as usize => {
-                self.write_buffer(caller, fd, hi as usize, false, None, &mut put)
+                self.write_buffer(caller, FileTarget::Descriptor(fd), hi as usize, false, None, &mut put)
             }
-            WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, fd, hi as usize, true, None, &mut put),
+            WRITE_VECTOR if header == WRITE_VECTOR => self.write_buffer(caller, FileTarget::Descriptor(fd), hi as usize, true, None, &mut put),
             PWRITE_VECTOR if header == PWRITE_VECTOR => self.positioned_vector_offset(caller, false)
-                .and_then(|offset| self.write_buffer(caller, fd, hi as usize, true, Some(offset), &mut put)),
+                .and_then(|offset| self.write_buffer(caller, FileTarget::Descriptor(fd), hi as usize, true, Some(offset), &mut put)),
             TMPFILE if request == [TMPFILE, 0, 0, 0] => self.open_temporary_file(),
             op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | REMOVE | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
                 | SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE)
@@ -2312,8 +2339,20 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         u64::try_from((self.vector_offset)(caller, to_client)?).map_err(|_| EINVAL)
     }
 
-    fn positioned_file(&self, fd: u32, writing: bool) -> Result<(usize, FileDescription), u32> {
-        match self.descriptors.get(fd)? {
+    fn pin_regular_file(&mut self, fd: u32) -> Result<u32, u32> {
+        let file = self.descriptors.get(fd)?;
+        let OpenFile::Filesystem(index) = file else { return Err(ESPIPE); };
+        let description = *self.files.file_ref(index);
+        if description.fifo.is_some()
+            || self.fs.stat(description.node)?.st_mode & crate::stat::S_IFMT != crate::stat::S_IFREG
+        {
+            return Err(ESPIPE);
+        }
+        self.descriptors.pin_io(file, self.files)
+    }
+
+    fn positioned_file(&self, file: OpenFile, writing: bool) -> Result<(usize, FileDescription), u32> {
+        match file {
             OpenFile::Filesystem(index) => {
                 let file = *self.files.file_ref(index);
                 if file.node.is_device_mount() && !file.node.is_directory() {
@@ -2347,7 +2386,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if offset < 0 || size > capacity {
             return Err(EINVAL);
         }
-        let (_, file) = self.positioned_file(fd, false)?;
+        let (_, file) = self.positioned_file(self.descriptors.get(fd)?, false)?;
         let data = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
         let count = self.mapping_writes.read(self.files, self.fs, file, offset as u64, data)?;
         if count != 0 {
@@ -2360,7 +2399,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if !(PWRITE_HEADER..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
             return Err(EINVAL);
         }
-        let (_, file) = self.positioned_file(fd, true)?;
+        let (_, file) = self.positioned_file(self.descriptors.get(fd)?, true)?;
         let data = self.scratch.get_mut(..size).ok_or(ENOSYS)?;
         (self.copy_input)(caller, data)?;
         let offset = i64::from_le_bytes(data[..PWRITE_HEADER].try_into().unwrap());
@@ -2375,12 +2414,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn read_buffer(
-        &mut self, caller: u32, fd: u32, size: usize, vector: bool, position: Option<u64>,
+        &mut self, caller: u32, target: FileTarget, size: usize, vector: bool, position: Option<u64>,
     ) -> Result<u32, u32> {
+        let descriptor = target.resolve(self.descriptors)?;
         let (index, description) = if position.is_some() {
-            self.positioned_file(fd, false)?
+            self.positioned_file(descriptor, false)?
         } else {
-            let index = match self.descriptors.get(fd)? {
+            let index = match descriptor {
                 OpenFile::Filesystem(index) => index,
                 OpenFile::Console(_, End::Read) | OpenFile::Pipe(_, End::Read) => return Err(crate::ENOTSUP),
                 _ => return Err(EBADF),
@@ -2428,17 +2468,17 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn write_buffer(
-        &mut self, caller: u32, fd: u32, size: usize, vector: bool, position: Option<u64>,
+        &mut self, caller: u32, target: FileTarget, size: usize, vector: bool, position: Option<u64>,
         put: &mut impl FnMut(u8),
     ) -> Result<u32, u32> {
-        let descriptor = self.descriptors.get(fd)?;
+        let descriptor = target.resolve(self.descriptors)?;
         let capacity = dcpu32_os_abi::IO_BUFFER_MAX;
         if (!vector && !(1..=capacity).contains(&size)) || size > i32::MAX as usize {
             return Err(EINVAL);
         }
         let terminal = self.files.terminal_handle(descriptor);
         let result = if position.is_some() {
-            Some(self.positioned_file(fd, true)?)
+            Some(self.positioned_file(descriptor, true)?)
         } else {
             match (descriptor, self.files.terminal_access(descriptor)) {
                 (file, Some((_, writable))) if vector || terminal.is_some() => {
@@ -2471,7 +2511,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let buffer = self.scratch.get_mut(..chunk).ok_or(ENOSYS)?;
             let count = (self.copy_input)(caller, buffer).and_then(|()| {
                 if let Some((_, file)) = result {
-                    let flags = if position.is_some() { file.flags & !O_APPEND } else { file.flags };
+                    // Queued writes obey the description's append status.
+                    let flags = if position.is_some() && matches!(target, FileTarget::Descriptor(_)) {
+                        file.flags & !O_APPEND
+                    } else {
+                        file.flags
+                    };
                     let (count, next) = self.fs.write(file.node, offset, flags, buffer, &mut self.size_limit)?;
                     offset = next;
                     Ok(count as u32)

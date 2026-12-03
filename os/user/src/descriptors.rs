@@ -438,10 +438,20 @@ impl OpenFiles {
     }
 }
 
+const IO_PINS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct IoPin {
+    key: u32,
+    file: OpenFile,
+}
+
 /// Per-process descriptor numbers. Copying a reference requires retaining its
 /// open description, so the table deliberately has no Clone or Copy impl.
 pub(crate) struct Descriptors {
     slots: [Option<OpenFile>; OPEN_MAX],
+    io_pins: [Option<IoPin>; IO_PINS],
+    last_io_key: u32,
     flags: [u8; OPEN_MAX],
     pid: u32,
     open_limit: Rlimit,
@@ -451,6 +461,8 @@ impl Descriptors {
     pub(crate) const fn new() -> Self {
         Self {
             slots: [None; OPEN_MAX],
+            io_pins: [None; IO_PINS],
+            last_io_key: 0,
             flags: [0; OPEN_MAX],
             pid: 0,
             open_limit: Rlimit { rlim_cur: OPEN_MAX as u32, rlim_max: OPEN_MAX as u32 },
@@ -465,7 +477,9 @@ impl Descriptors {
     }
 
     pub(crate) fn inherited(&self, files: &mut OpenFiles, pid: u32) -> Self {
-        let mut inherited = Self { pid, open_limit: self.open_limit, ..Self::new() };
+        let mut inherited = Self {
+            pid, open_limit: self.open_limit, last_io_key: self.last_io_key, ..Self::new()
+        };
         for (fd, file) in self.slots.iter().copied().enumerate() {
             if let Some(file) = file.filter(|_| u32::from(self.flags[fd]) & FD_CLOFORK == 0) {
                 files.retain(file);
@@ -496,6 +510,34 @@ impl Descriptors {
             }
         }
         self.flags.fill(0);
+        self.release_io_pins(files);
+    }
+
+    pub(crate) fn pin_io(&mut self, file: OpenFile, files: &mut OpenFiles) -> Result<u32, u32> {
+        let slot = self.io_pins.iter_mut().find(|entry| entry.is_none()).ok_or(EAGAIN)?;
+        let key = self.last_io_key.checked_add(1).ok_or(crate::EOVERFLOW)?;
+        self.last_io_key = key;
+        files.retain(file);
+        *slot = Some(IoPin { key, file });
+        Ok(key)
+    }
+
+    pub(crate) fn pinned_file(&self, key: u32) -> Result<OpenFile, u32> {
+        self.io_pins.iter().flatten().find(|pin| pin.key == key).map(|pin| pin.file).ok_or(EBADF)
+    }
+
+    pub(crate) fn unpin_io(&mut self, key: u32, files: &mut OpenFiles) -> Result<u32, u32> {
+        let entry = self.io_pins.iter_mut().find(|entry| entry.is_some_and(|pin| pin.key == key)).ok_or(EBADF)?;
+        files.release_io(entry.take().expect("located I/O pin").file);
+        Ok(0)
+    }
+
+    fn release_io_pins(&mut self, files: &mut OpenFiles) {
+        for entry in &mut self.io_pins {
+            if let Some(pin) = entry.take() {
+                files.release_io(pin.file);
+            }
+        }
     }
 
     pub(crate) fn get(&self, fd: u32) -> Result<OpenFile, u32> {
@@ -788,6 +830,7 @@ impl Descriptors {
     }
 
     pub(crate) fn close_on_exec(&mut self, files: &mut OpenFiles) {
+        self.release_io_pins(files);
         for fd in 0..OPEN_MAX {
             if u32::from(self.flags[fd]) & FD_CLOEXEC != 0 {
                 self.close(fd as u32, files)
@@ -822,6 +865,38 @@ fn fd_flags(open_flags: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_descriptions_have_separate_capacity_and_end_on_exec() {
+        let mut files = OpenFiles::new();
+        let mut parent = Descriptors::new();
+        let fd = parent.open(O_RDONLY, &mut files, |_| {
+            Ok(OpenTarget::File(Node::Tmp(crate::tmpfs::TmpNode(0))))
+        }).unwrap().fd;
+        let file = parent.get(fd).unwrap();
+        let OpenFile::Filesystem(index) = file else { unreachable!() };
+        let keys: [u32; IO_PINS] = core::array::from_fn(|_| parent.pin_io(file, &mut files).unwrap());
+        assert_eq!(files.file_ref(index).refs, IO_PINS + 1);
+        assert_eq!(parent.pin_io(file, &mut files), Err(EAGAIN));
+        let mut child = parent.inherited(&mut files, 2);
+        for key in keys {
+            assert!(matches!(child.pinned_file(key), Err(EBADF)));
+        }
+        let child_key = child.pin_io(file, &mut files).unwrap();
+        assert!(!keys.contains(&child_key));
+        child.close_all(&mut files);
+
+        parent.close_on_exec(&mut files);
+        assert_eq!(files.file_ref(index).refs, 1);
+        for key in keys {
+            assert!(matches!(parent.pinned_file(key), Err(EBADF)));
+        }
+        let new_key = parent.pin_io(file, &mut files).unwrap();
+        assert!(!keys.contains(&new_key));
+        assert_eq!(parent.unpin_io(new_key, &mut files), Ok(0));
+        parent.close_all(&mut files);
+        assert!(files.file[index].is_none());
+    }
 
     #[test]
     fn socket_options_track_listening_without_consuming_the_error() {

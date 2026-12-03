@@ -1,0 +1,49 @@
+//! A reference to a regular file description for delayed I/O.
+use core::ffi::c_void;
+
+use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR};
+
+use crate::{
+    protocol::{IO_PIN, IO_PIN_READ, IO_PIN_SYNC, IO_PIN_WRITE, IO_UNPIN},
+    transport::call_words,
+    uio::{call_vector_at, IoVec},
+    EINVAL,
+};
+
+/// An open description held by the POSIX service. The reference stays valid
+/// after the original descriptor is closed and is scoped to the current process.
+pub struct FileIoPin(u32);
+
+impl FileIoPin {
+    pub fn from_fd(fd: i32) -> Result<Self, u32> {
+        call_words([IO_PIN, fd as u32, 0, 0]).map(|words| Self(words[1]))
+    }
+
+    pub fn read_at(&self, output: &mut [u8], offset: i64) -> Result<usize, u32> {
+        self.transfer(output.as_mut_ptr().cast(), output.len(), offset, CALL_WRITE_VECTOR, IO_PIN_READ)
+    }
+
+    /// Write at an explicit offset, or append if the open description uses O_APPEND.
+    pub fn write_at(&self, input: &[u8], offset: i64) -> Result<usize, u32> {
+        self.transfer(input.as_ptr().cast_mut().cast(), input.len(), offset, CALL_READ_VECTOR, IO_PIN_WRITE)
+    }
+
+    pub fn sync(&self, data_only: bool) -> Result<(), u32> {
+        call_words([IO_PIN_SYNC, self.0, u32::from(data_only), 0]).map(|_| ())
+    }
+
+    fn transfer(
+        &self, buffer: *mut c_void, len: usize, offset: i64, grant: u32, operation: u32,
+    ) -> Result<usize, u32> {
+        let offset = u64::try_from(offset).map_err(|_| EINVAL)?;
+        let vector = IoVec { iov_base: buffer, iov_len: len };
+        call_vector_at(grant, operation, self.0 as i32, (&raw const vector) as u32, 1, offset)
+            .map(|words| words[1] as usize)
+    }
+}
+
+impl Drop for FileIoPin {
+    fn drop(&mut self) {
+        let _ = call_words([IO_UNPIN, self.0, 0, 0]);
+    }
+}

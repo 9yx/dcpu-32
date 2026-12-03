@@ -284,6 +284,13 @@ pub(crate) const GETENTROPY_BUFFER: u32 = 174;
 pub(crate) const ENTROPY_MAX: usize = 256;
 // The console log record is passed in a read-only caller grant.
 pub(crate) const SYSLOG_WRITE: u32 = 175;
+// The POSIX service owns pinned descriptions until explicitly released,
+// or until the process exits or executes a new image.
+pub(crate) const IO_PIN: u32 = 176;
+pub(crate) const IO_UNPIN: u32 = 177;
+pub(crate) const IO_PIN_READ: u32 = 178;
+pub(crate) const IO_PIN_WRITE: u32 = 179;
+pub(crate) const IO_PIN_SYNC: u32 = 180;
 pub(crate) const LOG_RECORD_MAX: usize = 1024;
 pub(crate) const MQ_NOTIFY_REMOVE: u32 = u32::MAX;
 // Timed transfers pack the fd and value into one word, then carry

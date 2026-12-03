@@ -140,6 +140,52 @@ fn check_seek_regions(fd: i32) {
     close(writer).unwrap();
 }
 
+fn check_pinned_io() {
+    use dcpu32_user::{
+        file_io::FileIoPin, lock::{fcntl_lock, Flock, F_SETLK, F_WRLCK},
+        open_mode, unlink, EAGAIN, EBADF, O_APPEND, O_CREAT, O_EXCL, O_RDWR,
+    };
+
+    let path = b"/tmp/io-pin";
+    let next = b"/tmp/io-pin-new";
+    let fd = open_mode(path, O_CREAT | O_EXCL | O_RDWR | O_APPEND, 0o600).unwrap();
+    let pin = FileIoPin::from_fd(fd).unwrap();
+    let mut lock = Flock {
+        l_type: F_WRLCK, l_whence: SEEK_SET as i16, l_start: 0, l_len: 0, l_pid: 0,
+    };
+    require(fcntl_lock(fd, F_SETLK, &mut lock) == Ok(()));
+    drop(FileIoPin::from_fd(fd).unwrap());
+    require(pin.write_at(b"abc", 100) == Ok(3));
+
+    let child = dcpu32_user::fork().unwrap();
+    if child == 0 {
+        require(pin.read_at(&mut [0; 1], 0) == Err(EBADF));
+        require(fcntl_lock(fd, F_SETLK, &mut lock) == Err(EAGAIN));
+        let own = FileIoPin::from_fd(fd).unwrap();
+        require(pin.read_at(&mut [0; 1], 0) == Err(EBADF));
+        require(own.read_at(&mut [0; 1], 0) == Ok(1));
+        drop(own);
+        dcpu32_user::exit(0);
+    }
+    require(dcpu32_user::waitpid(child, 0) == Ok((child, 0)));
+
+    require(close(fd) == Ok(()));
+    require(unlink(path) == Ok(()));
+    let reused = open_mode(next, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    require(fd == reused);
+
+    let data = [b'z'; 5000];
+    require(pin.write_at(&data, 0) == Ok(data.len()));
+    require(pin.sync(true) == Ok(()));
+    let mut result = [0; 5003];
+    require(pin.read_at(&mut result, 0) == Ok(result.len()));
+    require(&result[..3] == b"abc" && result[3..] == data);
+    require(dcpu32_user::fstat(reused).unwrap().st_size == 0);
+    drop(pin);
+    require(close(reused) == Ok(()));
+    require(unlink(next) == Ok(()));
+}
+
 fn check_file_advice(fd: i32) {
     use dcpu32_user::{
         ffi, fstat, mkfifo, open_mode, pipe, posix_fadvise, unlink, EINVAL, ENOENT, ESPIPE, O_CREAT,
@@ -576,6 +622,7 @@ fn run() -> i32 {
     check_metadata(first, PATH);
     check_seek_regions(first);
     check_file_advice(first);
+    check_pinned_io();
     check_pathconf();
     check_confstr();
     check_hostname();

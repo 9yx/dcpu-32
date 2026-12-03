@@ -185,6 +185,8 @@ mod stdio;
 #[cfg(target_arch = "dcpu32")]
 pub mod uio;
 #[cfg(target_arch = "dcpu32")]
+pub mod file_io;
+#[cfg(target_arch = "dcpu32")]
 pub mod utsname;
 #[cfg(target_arch = "dcpu32")]
 pub mod vm;

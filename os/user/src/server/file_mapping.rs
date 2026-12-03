@@ -127,8 +127,8 @@ impl<D: BlockDevice> Server<'_, D> {
         }
     }
 
-    pub(super) fn sync_file(&mut self, slot: usize, fd: u32, data_only: bool) -> Result<(), u32> {
-        let OpenFile::Filesystem(index) = self.processes[slot].descriptors.get(fd)? else {
+    pub(super) fn sync_file(&mut self, slot: usize, target: super::FileTarget, data_only: bool) -> Result<(), u32> {
+        let OpenFile::Filesystem(index) = target.resolve(&self.processes[slot].descriptors)? else {
             return Err(EINVAL);
         };
         let file = *self.files.file_ref(index);
