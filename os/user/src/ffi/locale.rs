@@ -3,7 +3,7 @@
 use core::ffi::{c_char, c_int, CStr};
 use core::ptr;
 
-use crate::{EINVAL, ENOENT};
+use crate::{pthread::Mutex, EINVAL, ENOENT};
 
 pub const LC_CTYPE: c_int = 0;
 pub const LC_NUMERIC: c_int = 1;
@@ -22,7 +22,7 @@ pub const LC_ALL_MASK: c_int = (1 << LC_ALL) - 1;
 
 #[repr(C)]
 pub struct Locale {
-    reserved: u8,
+    messages: MessageName,
 }
 
 pub const LC_GLOBAL_LOCALE: *mut Locale = ptr::without_provenance_mut(usize::MAX);
@@ -96,8 +96,48 @@ fn category_mask(category: c_int) -> Option<c_int> {
     }
 }
 
-fn is_supported(name: &[u8]) -> bool {
-    matches!(name, b"C" | b"POSIX")
+const MESSAGE_LIMIT: usize = 64;
+const COMPOSITE: &[u8] = b"LC_CTYPE=C;LC_NUMERIC=C;LC_TIME=C;LC_COLLATE=C;LC_MONETARY=C;LC_MESSAGES=";
+
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct MessageName {
+    bytes: [u8; MESSAGE_LIMIT],
+}
+
+impl MessageName {
+    const C: Self = {
+        let mut bytes = [0; MESSAGE_LIMIT];
+        bytes[0] = b'C';
+        Self { bytes }
+    };
+
+    pub(super) fn new(name: &[u8]) -> Option<Self> {
+        if matches!(name, b"C" | b"POSIX") {
+            return Some(Self::C);
+        }
+        if name.is_empty() || name.len() >= MESSAGE_LIMIT || matches!(name, b"." | b"..")
+            || !name.iter().all(|byte| byte.is_ascii_alphanumeric() || b"_.@-".contains(byte))
+        {
+            return None;
+        }
+        let mut bytes = [0; MESSAGE_LIMIT];
+        bytes[..name.len()].copy_from_slice(name);
+        Some(Self { bytes })
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        let end = self.bytes.iter().position(|&byte| byte == 0).unwrap();
+        &self.bytes[..end]
+    }
+}
+
+static LOCALE_LOCK: Mutex = Mutex::new();
+static mut MESSAGES: MessageName = MessageName::C;
+static mut COMPOSITE_NAME: [u8; COMPOSITE.len() + MESSAGE_LIMIT] = [0; COMPOSITE.len() + MESSAGE_LIMIT];
+
+pub(crate) fn reset_lock_in_child() {
+    LOCALE_LOCK.reset_in_child();
 }
 
 unsafe fn environment_value<'a>(name: &CStr) -> Option<&'a [u8]> {
@@ -108,20 +148,45 @@ unsafe fn environment_value<'a>(name: &CStr) -> Option<&'a [u8]> {
     Some(unsafe { CStr::from_ptr(value) }.to_bytes())
 }
 
-unsafe fn available(mask: c_int, name: &CStr) -> bool {
-    if !name.to_bytes().is_empty() {
-        return mask == 0 || is_supported(name.to_bytes());
+unsafe fn selected(mask: c_int, name: &CStr, mut messages: MessageName) -> Option<MessageName> {
+    let name = name.to_bytes();
+    if mask == LC_ALL_MASK {
+        if let Some(message) = name.strip_prefix(COMPOSITE) {
+            return MessageName::new(message);
+        }
     }
-    if mask == 0 {
-        return true;
+    let all = name.is_empty().then(|| unsafe { environment_value(c"LC_ALL") }).flatten();
+    let lang = if name.is_empty() {
+        unsafe { environment_value(c"LANG") }.unwrap_or(b"C")
+    } else {
+        name
+    };
+    for (index, variable) in LOCALE_ENV.iter().enumerate() {
+        if mask & (1 << index) == 0 {
+            continue;
+        }
+        let value = if name.is_empty() {
+            all.or_else(|| unsafe { environment_value(variable) }).unwrap_or(lang)
+        } else {
+            lang
+        };
+        if index == LC_MESSAGES as usize {
+            messages = MessageName::new(value)?;
+        } else if !matches!(value, b"C" | b"POSIX") {
+            return None;
+        }
     }
-    if let Some(all) = unsafe { environment_value(c"LC_ALL") } {
-        return is_supported(all);
+    Some(messages)
+}
+
+pub(super) unsafe fn message_locale(locale: *mut Locale) -> Option<MessageName> {
+    if !locale.is_null() && locale != LC_GLOBAL_LOCALE {
+        return Some(unsafe { (*locale).messages });
     }
-    let lang = unsafe { environment_value(c"LANG") }.unwrap_or(b"C");
-    LOCALE_ENV.iter().enumerate().all(|(index, variable)| {
-        mask & (1 << index) == 0 || is_supported(unsafe { environment_value(variable) }.unwrap_or(lang))
-    })
+    LOCALE_LOCK.lock().ok()?;
+    let result = unsafe { MESSAGES };
+    let _ = LOCALE_LOCK.unlock();
+    Some(result)
 }
 
 /// # Safety
@@ -129,10 +194,29 @@ unsafe fn available(mask: c_int, name: &CStr) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut c_char {
     let Some(mask) = category_mask(category) else { return ptr::null_mut() };
-    if !name.is_null() && !unsafe { available(mask, CStr::from_ptr(name)) } {
+    if LOCALE_LOCK.lock().is_err() {
         return ptr::null_mut();
     }
-    POSIX_NAME.as_ptr().cast_mut()
+    let result = (|| {
+        if !name.is_null() {
+            let messages = unsafe { selected(mask, CStr::from_ptr(name), MESSAGES) }?;
+            let mut composite = [0; COMPOSITE.len() + MESSAGE_LIMIT];
+            composite[..COMPOSITE.len()].copy_from_slice(COMPOSITE);
+            composite[COMPOSITE.len()..COMPOSITE.len() + messages.bytes().len()].copy_from_slice(messages.bytes());
+            unsafe {
+                MESSAGES = messages;
+                COMPOSITE_NAME = composite;
+            }
+        }
+        let pointer = match category {
+            LC_MESSAGES => (&raw mut MESSAGES).cast::<c_char>(),
+            LC_ALL if unsafe { MESSAGES }.bytes() != b"C" => (&raw mut COMPOSITE_NAME).cast::<c_char>(),
+            _ => POSIX_NAME.as_ptr().cast_mut(),
+        };
+        Some(pointer)
+    })();
+    let _ = LOCALE_LOCK.unlock();
+    result.unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -140,10 +224,10 @@ pub extern "C" fn localeconv() -> *mut Lconv {
     ptr::addr_of_mut!(CONVENTIONS)
 }
 
-fn allocate_locale() -> *mut Locale {
+fn allocate_locale(messages: MessageName) -> *mut Locale {
     let locale = super::malloc(core::mem::size_of::<Locale>()).cast::<Locale>();
     if !locale.is_null() {
-        unsafe { locale.write(Locale { reserved: 0 }) };
+        unsafe { locale.write(Locale { messages }) };
     }
     locale
 }
@@ -157,11 +241,17 @@ pub unsafe extern "C" fn newlocale(mask: c_int, name: *const c_char, base: *mut 
         super::failure(EINVAL as c_int);
         return ptr::null_mut();
     }
-    if !unsafe { available(mask, CStr::from_ptr(name)) } {
+    let previous = if base.is_null() { MessageName::C } else { unsafe { (*base).messages } };
+    let Some(messages) = (unsafe { selected(mask, CStr::from_ptr(name), previous) }) else {
         super::failure(ENOENT as c_int);
         return ptr::null_mut();
+    };
+    if base.is_null() {
+        allocate_locale(messages)
+    } else {
+        unsafe { (*base).messages = messages; }
+        base
     }
-    if base.is_null() { allocate_locale() } else { base }
 }
 
 /// # Safety
@@ -172,7 +262,8 @@ pub unsafe extern "C" fn duplocale(locale: *mut Locale) -> *mut Locale {
         super::failure(EINVAL as c_int);
         return ptr::null_mut();
     }
-    allocate_locale()
+    let Some(messages) = (unsafe { message_locale(locale) }) else { return ptr::null_mut(); };
+    allocate_locale(messages)
 }
 
 /// # Safety
@@ -204,6 +295,12 @@ pub unsafe extern "C" fn uselocale(locale: *mut Locale) -> *mut Locale {
 pub unsafe extern "C" fn getlocalename_l(category: c_int, locale: *mut Locale) -> *const c_char {
     if category_mask(category).is_none() || locale.is_null() {
         return ptr::null();
+    }
+    if category == LC_MESSAGES {
+        if locale == LC_GLOBAL_LOCALE {
+            return unsafe { setlocale(LC_MESSAGES, ptr::null()) };
+        }
+        return unsafe { (&raw const (*locale).messages).cast() };
     }
     POSIX_NAME.as_ptr()
 }

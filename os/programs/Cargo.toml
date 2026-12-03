@@ -446,6 +446,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "gettext-probe"
+test = false
+bench = false
+
+[[bin]]
 name = "gdi-demo"
 test = false
 bench = false

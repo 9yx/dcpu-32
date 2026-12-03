@@ -1,6 +1,8 @@
 //! GNU gencat catalogs: native-endian header, two index planes, then strings.
 
 pub const DEFAULT_SET: u32 = 1;
+pub(crate) mod mo;
+
 pub const SET_MAX: u32 = i32::MAX as u32;
 pub const MESSAGE_MAX: u32 = i32::MAX as u32;
 pub const TEXT_MAX: usize = 65_535;
