@@ -832,6 +832,7 @@ fn decimal<T: core::str::FromStr>(input: &[u8]) -> Result<T, u32> {
 pub(super) fn time(input: &[u8]) -> Result<Timespec, u32> {
     let mut fractions = input.splitn(2, |&byte| byte == b'.');
     let mut seconds = decimal::<i64>(fractions.next().unwrap())?;
+    let negative = input.starts_with(b"-");
     let mut nanos = 0;
     if let Some(digits) = fractions.next() {
         if !digits.iter().all(u8::is_ascii_digit) {
@@ -840,8 +841,16 @@ pub(super) fn time(input: &[u8]) -> Result<Timespec, u32> {
         for index in 0..9 {
             nanos = nanos * 10 + i32::from(digits.get(index).copied().unwrap_or(b'0') - b'0');
         }
+        // The restored time must not be later than the archived time.
+        if negative
+            && digits
+                .get(9..)
+                .is_some_and(|rest| rest.iter().any(|&byte| byte != b'0'))
+        {
+            nanos += 1;
+        }
     }
-    if input.starts_with(b"-") && nanos != 0 {
+    if negative && nanos != 0 {
         seconds = seconds.checked_sub(1).ok_or(EOVERFLOW)?;
         nanos = 1_000_000_000 - nanos;
     }

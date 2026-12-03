@@ -155,6 +155,26 @@ printf 'header names passed\n'
 """.encode().replace(b"BAD_TEMPLATE", b"x" * 101)
 
 
+times_script = rb"""set -e
+cd /tmp
+pax -r -f /time-source.tar
+pax -wt -x pax -f rounded.tar early late integral
+pax -f rounded.tar -o 'listopt=%F %(atime)s %(mtime)s' >time-list
+cmp time-list /time-expected
+pax -w -x pax -o times -f times.tar early late integral
+pax -f times.tar -o 'listopt=%F %(atime)s %(mtime)s' >time-list
+cmp time-list /time-expected
+mkdir time-copy
+pax -rw -x pax -o 'times,mtime:=7' early time-copy
+pax -aw -o 'times,delete=atime' -f times.tar time-copy/early
+pax -f times.tar -o 'listopt=%F %(atime)s %(mtime)s' time-copy/early >time-copy-list
+cmp time-copy-list /time-copy-expected
+if pax -w -x ustar -o times -f bad-times.tar early; then exit 113; fi
+if pax -o times -f times.tar; then exit 114; fi
+printf 'archive times passed\n'
+"""
+
+
 delete_script = rb"""set -e
 cd /tmp
 pax -f /filtered.tar -o 'delete=vendor\,marker,delete=meta.*' -o 'delete=path,delete=size,listopt=%F %(size)u %(meta.note)s %(vendor,marker)s' >filtered-list
@@ -634,6 +654,19 @@ with TemporaryDirectory() as directory:
             "override-defaults": b"old/a:77:cli\nold/b:987:local\n",
             "override-forced": b"old/b:12::forced\n",
             "expected-ownership": b"123:456\n",
+            "time-checks": times_script,
+            "time-source.tar": (
+                raw_pax_member("early", b"e", {b"atime": b"-0.9999999991", b"mtime": b"-0.0000000001"})
+                + raw_pax_member("late", b"l", {b"atime": b"4.1234567899", b"mtime": b"-123.4567890129"})
+                + raw_pax_member("integral", b"i", {b"atime": b"-2.0000000000", b"mtime": b"7"})
+                + b"\0" * 1024
+            ),
+            "time-expected": (
+                b"early -1.000000000 -0.000000001\n"
+                b"late 4.123456789 -123.456789013\n"
+                b"integral -2.000000000 7.000000000\n"
+            ),
+            "time-copy-expected": b"time-copy/early  7.000000000\n",
             "delete-checks": delete_script,
             "filtered.tar": deletion_input(),
             "delete-list": b"base 3  \ntail 6  \n",
@@ -769,6 +802,10 @@ with TemporaryDirectory() as directory:
         if host_tar := which("tar"):
             result = subprocess.run([host_tar, "-tf", "-"], input=named, capture_output=True, check=True)
             assert result.stdout.splitlines() == [b"renamed/path", b"local", b"another"]
+
+        archive_times = run(image, "time-checks")
+        assert archive_times.count(b"times requires") == 2, (image, archive_times[:2000])
+        assert archive_times.endswith(b"archive times passed\n$ exit\nconsole: stopped\n"), (image, archive_times[:2000])
 
         before, separator, data = run(image, "delete-checks").partition(b"DELETE_START\n")
         assert separator and b"cannot write archive member" in before, (image, before[:2000])

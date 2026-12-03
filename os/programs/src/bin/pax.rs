@@ -68,6 +68,7 @@ struct Options {
     invalid: invalid::Policy,
     link_copy: bool,
     link_data: bool,
+    times: bool,
     extension_name: Option<Vec<u8>>,
     fields: tar::HeaderFields,
     global_name: Option<Vec<u8>>,
@@ -154,6 +155,8 @@ impl Options {
                                         )?;
                                     } else if keyword.trim_ascii_end() == b"linkdata" {
                                         options.link_data = true;
+                                    } else if keyword.trim_ascii_end() == b"times" {
+                                        options.times = true;
                                     } else {
                                         assign_header(&mut options.fields, &keyword)?;
                                     }
@@ -232,6 +235,11 @@ impl Options {
                 || options.format.is_some_and(|format| format != Format::Pax))
         {
             return Err(b"linkdata requires pax archive write mode");
+        }
+        if options.times
+            && (!options.write || options.format.is_some_and(|format| format != Format::Pax))
+        {
+            return Err(b"times requires pax archive write or copy mode");
         }
         if options.link_copy && !(options.read && options.write) {
             return Err(b"-l requires copy mode (-rw)");
@@ -581,6 +589,7 @@ fn write_archive(
         }
     }
     if (options.link_data
+        || options.times
         || !options.fields.delete.is_empty()
         || !options.fields.defaults.is_empty()
         || !options.fields.forced.is_empty()
@@ -593,6 +602,8 @@ fn write_archive(
             b"",
             if options.link_data {
                 b"linkdata requires -x pax or an existing pax archive"
+            } else if options.times {
+                b"times requires -x pax or an existing pax archive"
             } else {
                 b"extended header options require -x pax or an existing pax archive"
             },
