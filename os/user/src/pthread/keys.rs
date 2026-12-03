@@ -5,10 +5,23 @@ use crate::{config::{PTHREAD_DESTRUCTOR_ITERATIONS, PTHREAD_KEYS_MAX}, vm, EAGAI
 pub type Destructor = unsafe extern "C" fn(*mut c_void);
 // Guest instruction addresses are nonzero and four-byte aligned.
 const NO_DESTRUCTOR: usize = 1;
+const RETIRED: usize = 2;
+const INDEX_BITS: u32 = PTHREAD_KEYS_MAX.trailing_zeros();
+const INDEX_MASK: u32 = (PTHREAD_KEYS_MAX - 1) as u32;
+const LAST_GENERATION: u32 = u32::MAX >> INDEX_BITS;
+const _: () = assert!(PTHREAD_KEYS_MAX.is_power_of_two());
 
 struct Key {
     callback: AtomicUsize,
     generation: AtomicU32,
+}
+
+impl Key {
+    fn callback(&self, generation: u32) -> Option<usize> {
+        let callback = self.callback.load(Acquire);
+        (callback != 0 && callback != RETIRED && self.generation.load(Acquire) == generation)
+            .then_some(callback)
+    }
 }
 
 static KEYS: [Key; PTHREAD_KEYS_MAX] = [const {
@@ -26,36 +39,42 @@ fn thread_values() -> *mut *mut Value {
     unsafe { crate::ffi::__dcpu_errno_location().add(2).cast() }
 }
 
+fn decode(key: u32) -> (usize, u32) {
+    ((key & INDEX_MASK) as usize, key >> INDEX_BITS)
+}
+
 /// # Safety
 /// The callback must stay callable while threads may run destructors for this key.
 pub unsafe fn create(destructor: Option<Destructor>) -> Result<u32, u32> {
     let callback = destructor.map_or(NO_DESTRUCTOR, |f| f as usize);
     for (index, key) in KEYS.iter().enumerate() {
         if key.callback.compare_exchange(0, callback, AcqRel, Relaxed).is_ok() {
-            return Ok(index as u32);
+            return Ok((key.generation.load(Relaxed) << INDEX_BITS) | index as u32);
         }
     }
     Err(EAGAIN)
 }
 
-pub fn delete(index: u32) -> Result<(), u32> {
-    let Some(key) = KEYS.get(index as usize) else { return Err(EINVAL); };
-    if key.callback.load(Acquire) == 0 { return Err(EINVAL); }
+pub fn delete(handle: u32) -> Result<(), u32> {
+    let (index, generation) = decode(handle);
+    let key = &KEYS[index];
+    let callback = key.callback(generation).ok_or(EINVAL)?;
     // Never wrap a generation back to a value a long-lived thread could hold.
-    if key.generation.load(Relaxed) < u32::MAX {
-        key.generation.fetch_add(1, Relaxed);
+    if generation < LAST_GENERATION {
+        key.generation.compare_exchange(generation, generation + 1, AcqRel, Relaxed).map_err(|_| EINVAL)?;
         key.callback.store(0, Release);
     } else {
-        key.callback.store(NO_DESTRUCTOR, Release);
+        key.callback.compare_exchange(callback, RETIRED, AcqRel, Relaxed).map_err(|_| EINVAL)?;
     }
     Ok(())
 }
 
 /// # Safety
 /// A non-null value must satisfy the key destructor’s contract until replaced or destroyed.
-pub unsafe fn set(index: u32, data: *const c_void) -> Result<(), u32> {
-    let Some(key) = KEYS.get(index as usize) else { return Err(EINVAL); };
-    if key.callback.load(Acquire) == 0 { return Err(EINVAL); }
+pub unsafe fn set(handle: u32, data: *const c_void) -> Result<(), u32> {
+    let (index, generation) = decode(handle);
+    let key = &KEYS[index];
+    key.callback(generation).ok_or(EINVAL)?;
     let head = thread_values();
     unsafe {
         let mut values = head.read();
@@ -66,17 +85,17 @@ pub unsafe fn set(index: u32, data: *const c_void) -> Result<(), u32> {
             values = page.cast();
             head.write(values);
         }
-        values.add(index as usize).write(Value { generation: key.generation.load(Acquire), data: data.cast_mut() });
+        values.add(index).write(Value { generation, data: data.cast_mut() });
     }
     Ok(())
 }
 
-pub fn get(index: u32) -> *mut c_void {
-    let Some(key) = KEYS.get(index as usize) else { return ptr::null_mut(); };
+pub fn get(handle: u32) -> *mut c_void {
+    let (index, generation) = decode(handle);
     let values = unsafe { thread_values().read() };
-    if values.is_null() || key.callback.load(Acquire) == 0 { return ptr::null_mut(); }
-    let value = unsafe { values.add(index as usize).read() };
-    if value.generation == key.generation.load(Acquire) { value.data } else { ptr::null_mut() }
+    if values.is_null() || KEYS[index].callback(generation).is_none() { return ptr::null_mut(); }
+    let value = unsafe { values.add(index).read() };
+    if value.generation == generation { value.data } else { ptr::null_mut() }
 }
 
 const _: () = assert!(PTHREAD_KEYS_MAX * mem::size_of::<Value>() <= vm::PAGE_SIZE as usize);
@@ -91,8 +110,8 @@ pub(crate) fn destroy_values() {
             let slot = unsafe { values.add(index) };
             let value = unsafe { slot.read() };
             if value.data.is_null() { continue; }
-            let callback = key.callback.load(Acquire);
-            if callback <= NO_DESTRUCTOR || key.generation.load(Acquire) != value.generation { continue; }
+            let Some(callback) = key.callback(value.generation) else { continue };
+            if callback == NO_DESTRUCTOR { continue; }
             unsafe {
                 (*slot).data = ptr::null_mut();
                 let destructor: Destructor = mem::transmute(callback);

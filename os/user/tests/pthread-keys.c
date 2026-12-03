@@ -92,6 +92,19 @@ void _start(void) {
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     check(pthread_getspecific(key) == &main_value);
     check(pthread_key_delete(key) == 0 && calls == PTHREAD_DESTRUCTOR_ITERATIONS);
+    pthread_key_t replacement;
+    check(pthread_key_create(&replacement, 0) == 0);
+    if (replacement == key) {
+        write(2, "deleted key was reused\n", sizeof("deleted key was reused\n") - 1);
+        _Exit(1);
+    }
+    check(pthread_getspecific(replacement) == 0);
+    check(pthread_setspecific(replacement, &worker_value) == 0);
+    check(pthread_getspecific(key) == 0);
+    check(pthread_setspecific(key, &main_value) == EINVAL);
+    check(pthread_key_delete(key) == EINVAL);
+    check(pthread_getspecific(replacement) == &worker_value);
+    check(pthread_key_delete(replacement) == 0);
     for (int i = 0; i < PTHREAD_KEYS_MAX; ++i) {
         check(pthread_key_create(&keys[i], 0) == 0);
         check(pthread_getspecific(keys[i]) == 0);
