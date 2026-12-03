@@ -75,7 +75,7 @@ impl SignalOrigin {
     fn frame(
         self, number: u32, address: u32, saved: &Saved, alt_stack: [u32; 3],
     ) -> [u8; SIGNAL_FRAME_BYTES as usize] {
-        let (status, value) = if matches!(self.code, SI_QUEUE | SI_TIMER | SI_MESGQ) { (0, self.status) } else { (self.status, 0) };
+        let (status, value) = if matches!(self.code, SI_QUEUE | SI_TIMER | SI_MESGQ | SI_ASYNCIO) { (0, self.status) } else { (self.status, 0) };
         let pid = if self.code == SI_TIMER { 0 } else { self.pid };
         let info = [number, self.code as u32, 0, pid, self.uid, address, status as u32, value as u32];
         let words = info.into_iter().chain([0, saved.mask]).chain(alt_stack)
@@ -100,6 +100,7 @@ struct SignalQueue {
     len: usize,
     mask: u32,
     reserved: usize,
+    aio_reserved: usize,
 }
 
 impl SignalQueue {
@@ -108,6 +109,7 @@ impl SignalQueue {
         len: 0,
         mask: 0,
         reserved: 0,
+        aio_reserved: 0,
     };
 
     fn push(&mut self, bit: u32, origin: SignalOrigin) {
@@ -156,7 +158,8 @@ impl SignalQueue {
     }
 
     fn userspace_slots(&self) -> usize {
-        self.reserved + self.entries[..self.len].iter().filter(|event| event.origin.code != SI_TIMER).count()
+        self.reserved + self.aio_reserved
+            + self.entries[..self.len].iter().filter(|event| event.origin.code != SI_TIMER).count()
     }
 }
 
@@ -262,11 +265,13 @@ impl Signals {
         self.queued.len = 0;
         self.queued.mask = 0;
         self.queued.reserved = 0;
+        self.queued.aio_reserved = 0;
         self.exchange_mask = None;
         self
     }
 
     pub(super) fn exec(&mut self) {
+        self.queued.aio_reserved = 0;
         for action in &mut self.actions {
             if action.handler != SIG_IGN {
                 *action = Action::DEFAULT;
@@ -856,6 +861,39 @@ impl Kernel {
             .map(|t| t.signals.queued.userspace_slots()).sum()
     }
 
+    fn aio_signal(&mut self, operation: u32, value: u32) -> Result<(), u32> {
+        let source = &self.tasks[self.current];
+        let pid = source.process_id;
+        let leader = self.process_slot(pid).ok_or(ESRCH)?;
+        if operation == 0 {
+            if self.process_queue_slots(pid) >= SIGQUEUE_MAX {
+                return Err(EAGAIN);
+            }
+            self.tasks[leader].signals.queued.aio_reserved += 1;
+            return Ok(());
+        }
+        let bit = if operation == u32::MAX {
+            0
+        } else {
+            signal_bit(operation as i32).ok_or(EINVAL)?
+        };
+        let origin = SignalOrigin { code: SI_ASYNCIO, status: value as i32, ..SignalOrigin::sender(source) };
+        let reserved = &mut self.tasks[leader].signals.queued.aio_reserved;
+        *reserved = reserved.checked_sub(1).ok_or(EINVAL)?;
+        if bit == 0 {
+            return Ok(());
+        }
+        let recipient = self.tasks[..self.slot_end].iter().position(|task| {
+            task.process_id == pid && task.thread_alive()
+                && matches!(task.state, State::WaitingSignal(SignalWait::Accept { set, .. }) if set & bit != 0)
+        }).or_else(|| {
+            self.tasks[..self.slot_end].iter().position(|task| {
+                task.process_id == pid && task.thread_alive() && task.signals.mask & bit == 0
+            })
+        }).unwrap_or(leader);
+        self.queue_signal_from(recipient, operation as i32, origin)
+    }
+
     pub(super) fn service_signal(&mut self, pid: u32, [operation, value, source, uid]: [u32; 4]) {
         let result = (|| {
             let slot = self.process_slot(pid).filter(|&slot| self.tasks[slot].alive()).ok_or(ESRCH)?;
@@ -907,7 +945,7 @@ impl Kernel {
             _ => (),
         }
         let signals = &mut self.tasks[slot].signals;
-        if matches!(origin.code, SI_QUEUE | SI_TIMER | SI_MESGQ) {
+        if matches!(origin.code, SI_QUEUE | SI_TIMER | SI_MESGQ | SI_ASYNCIO) {
             if signals.accepts(number, bit) {
                 signals.queued.push(bit, origin);
             }
@@ -996,6 +1034,7 @@ impl Kernel {
             SIGPENDING => Ok([task.signals.pending() & task.signals.mask, 0, 0, 0]),
             THREAD_KILL => self.signal_thread(number, words[0] as i32).map(|()| [0; 4]),
             SIGQUEUE => self.send_queued_signal(number, words[0] as i32, words[1]).map(|()| [0; 4]),
+            AIO_SIGNAL => self.aio_signal(number, words[0]).map(|()| [0; 4]),
             SIGRAISE => {
                 let origin = SignalOrigin::sender(task);
                 self.queue_signal_from(current, number as i32, origin).map(|()| [0; 4])
@@ -1009,7 +1048,7 @@ impl Kernel {
             },
             _ => unreachable!(),
         };
-        if matches!(op, SIGRAISE | SIGQUEUE | THREAD_KILL) && self.deferred_interrupts != 0 {
+        if matches!(op, SIGRAISE | SIGQUEUE | THREAD_KILL | AIO_SIGNAL) && self.deferred_interrupts != 0 {
             self.wake_posix_receiver();
         }
         let task = &mut self.tasks[current];

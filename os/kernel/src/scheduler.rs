@@ -7,7 +7,7 @@ use dcpu32_os_abi::utsname::{Utsname, SYSTEM_IDENTITY};
 use dcpu32_os_abi::vm;
 use dcpu32_os_abi::signal::{
     CANCEL_DEFERRED, EVENT_INTERRUPT, KILL, RESTART_DEFERRED, REPLY_SIGNAL, REPLY_UIDS, SIGACTION, SIGMASK,
-    SIGALTSTACK, SIGPENDING, SIGQUEUE, THREAD_KILL, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIGWAIT_INFO,
+    AIO_SIGNAL, SIGALTSTACK, SIGPENDING, SIGQUEUE, THREAD_KILL, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIGWAIT_INFO,
 };
 use dcpu32_os_abi::{
     task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_GRAPHICS,
@@ -1673,7 +1673,7 @@ impl Kernel {
                 self.wait_for_pending_signal(caller, frame.regs[A], true, timeout);
             }
             (KILL, caller) if !self.is_service(caller) => self.kill(frame.regs[A] as i32, frame.regs[B] as i32),
-            (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGQUEUE | THREAD_KILL | SIGRAISE | SIGRETURN | SIGALTSTACK), caller)
+            (op @ (SIGACTION | SIGMASK | SIGPENDING | SIGQUEUE | THREAD_KILL | SIGRAISE | SIGRETURN | SIGALTSTACK | AIO_SIGNAL), caller)
                 if !self.is_service(caller) =>
             {
                 self.signal_call(op, frame.regs[A], frame.payload());
@@ -2326,6 +2326,38 @@ mod tests {
         run(&mut kernel, CLIENT, SIGWAIT_INFO, bit, [0; 4]);
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [SIGRTMIN as u32, SI_MESGQ as u32, 42, 17]);
         assert_eq!(kernel.tasks[CLIENT].frame.regs[A], 123);
+    }
+
+    #[test]
+    fn aio_signal_reserves_capacity_and_uses_its_own_origin() {
+        use dcpu32_os_abi::signal::{signal_bit, SIG_BLOCK, SIGQUEUE_MAX, SIGRTMIN, SI_ASYNCIO};
+
+        let mut kernel = boot();
+        let bit = signal_bit(SIGRTMIN).unwrap();
+        run(&mut kernel, CLIENT, SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        run(&mut kernel, CLIENT, AIO_SIGNAL, SIGRTMIN as u32, [55, 0, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EINVAL);
+        run(&mut kernel, CLIENT, AIO_SIGNAL, 0, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], 0);
+        for value in 0..SIGQUEUE_MAX - 1 {
+            run(&mut kernel, CLIENT, SIGQUEUE, 1, [SIGRTMIN as u32, value as u32, 0, 0]);
+            assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], 0);
+        }
+        run(&mut kernel, CLIENT, AIO_SIGNAL, 0, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EAGAIN);
+        run(&mut kernel, CLIENT, AIO_SIGNAL, SIGRTMIN as u32, [123, 0, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], 0);
+        for _ in 0..SIGQUEUE_MAX - 1 {
+            run(&mut kernel, CLIENT, SIGWAIT_INFO, bit, [0; 4]);
+        }
+        run(&mut kernel, CLIENT, SIGWAIT_INFO, bit, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[..3], [SIGRTMIN as u32, SI_ASYNCIO as u32, 1]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[A], 123);
+        run(&mut kernel, CLIENT, AIO_SIGNAL, 0, [0; 4]);
+        run(&mut kernel, CLIENT, AIO_SIGNAL, u32::MAX, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], 0);
+        run(&mut kernel, CLIENT, AIO_SIGNAL, u32::MAX, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EINVAL);
     }
 
     #[test]

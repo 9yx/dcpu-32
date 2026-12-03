@@ -2,7 +2,7 @@ use core::{ffi::{c_int, c_void}, ptr, slice};
 
 use super::{failure, read_timespec, status_result, EFAULT};
 use crate::{
-    aio::{self, BatchRequest, Cancellation, Operation},
+    aio::{self, BatchRequest, Cancellation, Operation, SignalNotification},
     time::{SignalEvent, Timespec},
     EINVAL, EIO, EOPNOTSUPP, O_DSYNC, O_SYNC,
 };
@@ -36,19 +36,25 @@ pub extern "C" fn aio_cancel(fd: c_int, request: *mut Aiocb) -> c_int {
     }
 }
 
-unsafe fn check_notification(event: *const SignalEvent) -> Result<(), u32> {
+unsafe fn notification(event: *const SignalEvent) -> Result<Option<SignalNotification>, u32> {
+    if event.is_null() { return Ok(None); }
     let notify = unsafe { ptr::addr_of!((*event).sigev_notify).read() } as u32;
     match notify {
-        SIGEV_NONE => Ok(()),
-        SIGEV_SIGNAL | SIGEV_THREAD => Err(EOPNOTSUPP),
+        SIGEV_NONE => Ok(None),
+        SIGEV_SIGNAL => unsafe {
+            let number = ptr::addr_of!((*event).sigev_signo).read();
+            let value = ptr::addr_of!((*event).sigev_value.sival_int).read() as u32;
+            SignalNotification::new(number, value).map(Some)
+        },
+        SIGEV_THREAD => Err(EOPNOTSUPP),
         _ => Err(EINVAL),
     }
 }
 
 unsafe fn submit(request: *mut Aiocb, operation: Operation) -> Result<(), u32> {
-    unsafe { check_notification(ptr::addr_of!((*request).aio_sigevent)) }?;
+    let signal = unsafe { notification(ptr::addr_of!((*request).aio_sigevent)) }?;
     let fd = unsafe { ptr::addr_of!((*request).aio_fildes).read() };
-    unsafe { aio::submit(request.addr(), fd, operation) }
+    unsafe { aio::submit_notified(request.addr(), fd, operation, signal) }
 }
 
 unsafe fn transfer_operation(request: *mut Aiocb, writing: bool) -> Result<Operation, u32> {
@@ -127,14 +133,14 @@ unsafe fn submit_list(
     if !matches!(mode, LIO_WAIT | LIO_NOWAIT) || count < 0 || count as usize > aio::LIST_MAX {
         return Err(EINVAL);
     }
-    if mode == LIO_NOWAIT && !event.is_null() {
-        unsafe { check_notification(event) }?;
-    }
-    if count == 0 { return Ok(()); }
-    if list.is_null() { return Err(EFAULT as u32); }
-    let list = unsafe { slice::from_raw_parts(list, count as usize) };
-    let mut keys = [0; aio::LIST_MAX];
-    let mut requests = [BatchRequest { key: 0, operation: Err(EINVAL) }; aio::LIST_MAX];
+    let group_signal = if mode == LIO_NOWAIT { unsafe { notification(event) }? } else { None };
+    let list = if count == 0 {
+        &[]
+    } else {
+        if list.is_null() { return Err(EFAULT as u32); }
+        unsafe { slice::from_raw_parts(list, count as usize) }
+    };
+    let mut requests = [BatchRequest { key: 0, operation: Err(EINVAL), signal: None }; aio::LIST_MAX];
     let mut len = 0;
     for &request in list.iter().filter(|request| !request.is_null()) {
         let writing = match unsafe { ptr::addr_of!((*request).aio_lio_opcode).read() } {
@@ -143,20 +149,24 @@ unsafe fn submit_list(
             LIO_WRITE => true,
             _ => return Err(EINVAL),
         };
-        let operation = unsafe {
-            check_notification(ptr::addr_of!((*request).aio_sigevent))
-                .and_then(|()| transfer_operation(request, writing))
-                .map(|operation| (ptr::addr_of!((*request).aio_fildes).read(), operation))
+        let (operation, signal) = match unsafe { notification(ptr::addr_of!((*request).aio_sigevent)) } {
+            Ok(signal) => {
+                let operation = unsafe { transfer_operation(request, writing)
+                    .map(|operation| (ptr::addr_of!((*request).aio_fildes).read(), operation)) };
+                (operation, signal)
+            }
+            Err(error) => (Err(error), None),
         };
-        keys[len] = request.addr();
-        requests[len] = BatchRequest { key: keys[len], operation };
+        requests[len] = BatchRequest { key: request.addr(), operation, signal };
         len += 1;
     }
-    let outcome = unsafe { aio::submit_batch(&requests[..len]) }?;
-    if mode == LIO_WAIT && aio::wait_all(&keys[..len])? {
-        return outcome.and(Err(EIO));
+    let batch = unsafe { aio::submit_batch(&requests[..len], group_signal, mode == LIO_WAIT) }?;
+    if let Some(waiter) = batch.waiter {
+        if aio::wait_batch(waiter)? {
+            return batch.outcome.and(Err(EIO));
+        }
     }
-    outcome
+    batch.outcome
 }
 
 #[no_mangle]

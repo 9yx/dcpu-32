@@ -25,6 +25,9 @@ pub const SIGQUEUE: u32 = 50;
 /// POSIX service only. A is recipient PID. B=0 reserves a queued signal,
 /// B=u32::MAX releases one, otherwise B/C/X/Y give signal, value, sender PID and UID.
 pub const SERVICE_SIGNAL: u32 = 90;
+/// Own process only. A=0 reserves a slot, A=u32::MAX releases it,
+/// otherwise A is the signal and B the value to deliver with SI_ASYNCIO.
+pub const AIO_SIGNAL: u32 = 104;
 /// Returns the current signal-handler depth in B and mask in C.
 pub const JUMP_STATE: u32 = 57;
 /// A points to the read-only jump buffer. B is the setjmp return value.
@@ -74,6 +77,7 @@ pub const SI_USER: i32 = 0;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
 pub const SI_MESGQ: i32 = -3;
+pub const SI_ASYNCIO: i32 = -4;
 pub const SI_KERNEL: i32 = 128;
 pub const ILL_ILLOPC: i32 = 1;
 pub const ILL_PRVOPC: i32 = 5;

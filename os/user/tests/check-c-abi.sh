@@ -1091,7 +1091,7 @@ for source in "$root/os/user/tests/aio.c" "$root/os/user/tests/fmtmsg.c" "$root/
             steps=500000000
         fi
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
-        if [ "$name" = pthread-cpu-clock ] || [ "$name" = pthread-scheduling ]; then set -- --console; fi
+        if [ "$name" = aio ] || [ "$name" = pthread-cpu-clock ] || [ "$name" = pthread-scheduling ]; then set -- --console; fi
         "$emulator" run "$tmp/image.bin" "$steps" --ram-mib 16 "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"
         if [ "$name" = fmtmsg ]; then
             printf 'DCPU:probe: ERROR: disk read\nTO FIX: retry DCPU:probe:1\nINFO: console only\nfmtmsg ok\nconsole: stopped\n' | cmp - "$tmp/out"

@@ -25,6 +25,79 @@ static void reap(int signal)
         aio_error(&request) == 0 && aio_return(&request) == 6;
 }
 
+static int wait_aio_signal(const sigset_t *set)
+{
+    siginfo_t info;
+    struct timespec deadline = { .tv_sec = 1 };
+    CHECK(sigtimedwait(set, &info, &deadline) == SIGRTMIN);
+    CHECK(info.si_code == SI_ASYNCIO && info.si_signo == SIGRTMIN);
+    return info.si_value.sival_int;
+}
+
+static struct aiocb *signal_request;
+static volatile sig_atomic_t signal_result;
+
+static void reap_aio_signal(int number, siginfo_t *info, void *context)
+{
+    (void)context;
+    if (number == SIGUSR2 && info->si_code == SI_ASYNCIO && info->si_value.sival_int == 31 &&
+        aio_error(signal_request) == 0 && aio_return(signal_request) == 6) {
+        signal_result = 1;
+    } else {
+        signal_result = -1;
+    }
+}
+
+static void check_signals(int fd)
+{
+    sigset_t set, prior;
+    CHECK(sigemptyset(&set) == 0 && sigaddset(&set, SIGRTMIN) == 0);
+    CHECK(sigprocmask(SIG_BLOCK, &set, &prior) == 0);
+    char bytes[2][6];
+    struct aiocb reads[2] = {
+        { .aio_fildes = fd, .aio_offset = 4, .aio_buf = bytes[0], .aio_nbytes = 6,
+          .aio_lio_opcode = LIO_READ,
+          .aio_sigevent = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGRTMIN,
+                            .sigev_value.sival_int = 17 } },
+        { .aio_fildes = fd, .aio_offset = 4, .aio_buf = bytes[1], .aio_nbytes = 6,
+          .aio_lio_opcode = LIO_READ },
+    };
+    CHECK(aio_read(&reads[0]) == 0 && wait_aio_signal(&set) == 17);
+    CHECK(aio_error(&reads[0]) == 0 && aio_return(&reads[0]) == 6);
+
+    struct aiocb *list[] = { &reads[0], &reads[1] };
+    struct sigevent group = reads[0].aio_sigevent;
+    group.sigev_value.sival_int = 29;
+    CHECK(lio_listio(LIO_NOWAIT, list, 2, &group) == 0);
+    int canceled = aio_cancel(fd, &reads[0]);
+    CHECK(canceled == AIO_CANCELED || canceled == AIO_NOTCANCELED || canceled == AIO_ALLDONE);
+    CHECK(wait_aio_signal(&set) == 17);
+    int status = aio_error(&reads[0]);
+    CHECK(status == (canceled == AIO_CANCELED ? ECANCELED : 0));
+    CHECK(aio_return(&reads[0]) == (canceled == AIO_CANCELED ? -1 : 6));
+    CHECK(wait_aio_signal(&set) == 29);
+    CHECK(aio_error(&reads[1]) == 0 && aio_return(&reads[1]) == 6);
+    CHECK(memcmp(bytes[1], "async!", 6) == 0);
+    CHECK(lio_listio(LIO_NOWAIT, NULL, 0, &group) == 0 && wait_aio_signal(&set) == 29);
+
+    CHECK(sigprocmask(SIG_SETMASK, &prior, NULL) == 0);
+
+    struct sigaction action = { .sa_sigaction = reap_aio_signal, .sa_flags = SA_SIGINFO };
+    struct sigaction previous;
+    CHECK(sigemptyset(&action.sa_mask) == 0);
+    CHECK(sigaction(SIGUSR2, &action, &previous) == 0);
+    reads[0].aio_sigevent.sigev_signo = SIGUSR2;
+    reads[0].aio_sigevent.sigev_value.sival_int = 31;
+    signal_request = &reads[0];
+    int result = lio_listio(LIO_WAIT, list, 1, NULL);
+    CHECK(result == 0 || (result == -1 && errno == EINTR));
+    struct timespec delay = { .tv_nsec = 1000000 };
+    for (int i = 0; i < 10 && signal_result == 0; ++i)
+        nanosleep(&delay, NULL);
+    CHECK(signal_result == 1 && memcmp(bytes[0], "async!", 6) == 0);
+    CHECK(sigaction(SIGUSR2, &previous, NULL) == 0);
+}
+
 static void check_list(int fd)
 {
     char bytes[6];
@@ -163,6 +236,7 @@ void _start(void)
     CHECK(canceled != AIO_ALLDONE || canceled_reads == 0);
     CHECK(aio_cancel(fd, NULL) == AIO_ALLDONE);
     check_list(fd);
+    check_signals(fd);
     CHECK(close(fd) == 0 && unlink(path) == 0);
     CHECK(write(1, "aio ok\n", 7) == 7);
     _Exit(0);

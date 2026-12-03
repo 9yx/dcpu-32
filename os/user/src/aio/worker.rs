@@ -9,7 +9,10 @@ use dcpu32_os_abi::{
     CALL_READ_VECTOR, CALL_WRITE_VECTOR,
 };
 
-use super::queue::{Cancellation, Queue, Target};
+use super::{
+    notification::{ReservedSignal, SignalNotification},
+    queue::{Cancellation, Queue, Target, CAPACITY},
+};
 use crate::{
     file_io::FileIoPin,
     protocol::{IO_PIN_READ, IO_PIN_WRITE},
@@ -31,21 +34,32 @@ pub enum Operation {
 pub(crate) struct BatchRequest {
     pub key: usize,
     pub operation: Result<(i32, Operation), u32>,
+    pub signal: Option<SignalNotification>,
 }
 
 struct Job {
     file: FileIoPin,
     operation: Operation,
+    signal: Option<ReservedSignal>,
+    group: Option<usize>,
+}
+
+struct Group {
+    remaining: usize,
+    failed: bool,
+    wait: bool,
+    signal: Option<ReservedSignal>,
 }
 
 struct State {
     queue: Queue<Job>,
     worker: bool,
+    groups: [Option<Group>; CAPACITY],
 }
 
 impl State {
     const fn new() -> Self {
-        Self { queue: Queue::new(), worker: false }
+        Self { queue: Queue::new(), worker: false, groups: [const { None }; CAPACITY] }
     }
 }
 
@@ -108,45 +122,94 @@ pub(crate) fn reset_in_child() {
 /// buffers must stay readable and immutable, until completion or cancellation.
 /// The request key must identify this operation until its result is taken.
 pub unsafe fn submit(key: usize, fd: i32, operation: Operation) -> Result<(), u32> {
+    unsafe { submit_notified(key, fd, operation, None) }
+}
+
+pub(crate) unsafe fn submit_notified(
+    key: usize, fd: i32, operation: Operation, signal: Option<SignalNotification>,
+) -> Result<(), u32> {
     validate_operation(operation)?;
     with_state(|state| {
         let slot = state.queue.check_submit(key)?;
-        submit_locked(state, slot, key, fd, operation)
+        submit_locked(state, slot, key, fd, operation, signal, None)
     })?
 }
 
-fn submit_locked(state: &mut State, slot: usize, key: usize, fd: i32, operation: Operation) -> Result<(), u32> {
+fn submit_locked(
+    state: &mut State, slot: usize, key: usize, fd: i32, operation: Operation,
+    signal: Option<SignalNotification>, group: Option<usize>,
+) -> Result<(), u32> {
     let file = FileIoPin::from_fd(fd)?;
     let target = Target { fd, description: file.description };
+    let signal = signal.map(SignalNotification::reserve).transpose()?;
     if !state.worker {
         // A library worker inherits the blocked signal mask.
         unsafe { pthread::create(run, core::ptr::null_mut(), true) }?;
         state.worker = true;
     }
-    state.queue.submit(slot, key, target, Job { file, operation })
+    state.queue.submit(slot, key, target, Job { file, operation, signal, group })
+}
+
+pub(crate) struct Batch {
+    pub outcome: Result<(), u32>,
+    pub waiter: Option<usize>,
 }
 
 /// Submit operations with the same buffer lifetime requirements as `submit`.
-/// The inner result summarizes errors recorded for admitted controls.
-pub(crate) unsafe fn submit_batch(requests: &[BatchRequest]) -> Result<Result<(), u32>, u32> {
+pub(crate) unsafe fn submit_batch(
+    requests: &[BatchRequest], signal: Option<SignalNotification>, wait: bool,
+) -> Result<Batch, u32> {
     with_state(|state| {
         state.queue.check_batch(requests.iter().map(|request| request.key))?;
+        let group = if signal.is_some() || wait {
+            let index = state.groups.iter().position(Option::is_none).ok_or(EAGAIN)?;
+            let signal = signal.map(SignalNotification::reserve).transpose()?;
+            state.groups[index] = Some(Group { remaining: requests.len(), failed: false, wait, signal });
+            Some(index)
+        } else {
+            None
+        };
         let mut outcome = Ok(());
-        for &BatchRequest { key, operation } in requests {
+        for &BatchRequest { key, operation, signal } in requests {
             let slot = state.queue.check_submit(key).expect("reserved AIO slot");
             let result = operation.and_then(|(fd, operation)| {
                 validate_operation(operation)?;
-                submit_locked(state, slot, key, fd, operation)
+                submit_locked(state, slot, key, fd, operation, signal, group)
             });
             if let Err(error) = result {
                 state.queue.fail_submission(slot, key, error);
+                finish_group(&mut state.groups, group, true);
                 if error == EAGAIN || outcome.is_ok() {
                     outcome = Err(if error == EAGAIN { EAGAIN } else { EIO });
                 }
             }
         }
-        Ok(outcome)
+        if requests.is_empty() {
+            notify_group(&mut state.groups, group);
+        }
+        Ok(Batch { outcome, waiter: group.filter(|_| wait) })
     })?
+}
+
+fn finish_group(groups: &mut [Option<Group>], index: Option<usize>, failed: bool) {
+    if let Some(group) = index.and_then(|index| groups[index].as_mut()) {
+        group.remaining -= 1;
+        group.failed |= failed;
+    }
+    notify_group(groups, index);
+}
+
+fn notify_group(groups: &mut [Option<Group>], index: Option<usize>) {
+    let Some(slot) = index.map(|index| &mut groups[index]) else { return; };
+    let group = slot.as_mut().expect("registered AIO group");
+    if group.remaining == 0 {
+        if let Some(signal) = group.signal.take() {
+            signal.send();
+        }
+        if !group.wait {
+            *slot = None;
+        }
+    }
 }
 
 fn validate_operation(operation: Operation) -> Result<(), u32> {
@@ -180,8 +243,13 @@ unsafe extern "C" fn run(_: *mut c_void) -> *mut c_void {
         };
         with_lock(|state| {
             // Keep the description live as long as cancellation can see Running.
-            drop(job);
+            let Job { file, signal, group, .. } = job;
+            drop(file);
             state.queue.finish(key, result);
+            if let Some(signal) = signal {
+                signal.send();
+            }
+            finish_group(&mut state.groups, group, result.is_err());
         }).expect("publish AIO result");
         completed();
     }
@@ -202,23 +270,28 @@ pub fn take(key: usize) -> Result<Result<usize, u32>, u32> {
 pub fn cancel(key: usize) -> Result<Cancellation, u32> {
     with_state(|state| {
         state.queue.status(key)?;
-        Ok(cancel_matching(&mut state.queue, |candidate, _| candidate == key))
+        Ok(cancel_matching(state, |candidate, _| candidate == key))
     })?
 }
 
 pub(crate) fn cancel_fd(fd: i32, key: Option<usize>) -> Result<Cancellation, u32> {
     with_state(|state| {
         let target = Target { fd, description: FileIoPin::description_of(fd)? };
-        Ok(cancel_matching(&mut state.queue, |candidate, file| {
+        Ok(cancel_matching(state, |candidate, file| {
             file == target && key.is_none_or(|key| key == candidate)
         }))
     })?
 }
 
-fn cancel_matching(queue: &mut Queue<Job>, matches: impl Fn(usize, Target) -> bool) -> Cancellation {
+fn cancel_matching(state: &mut State, matches: impl Fn(usize, Target) -> bool) -> Cancellation {
     let mut canceled = false;
-    let outcome = queue.cancel_matching(matches, |job| {
-        drop(job);
+    let outcome = state.queue.cancel_matching(matches, |job| {
+        let Job { file, signal, group, .. } = job;
+        drop(file);
+        if let Some(signal) = signal {
+            signal.send();
+        }
+        finish_group(&mut state.groups, group, true);
         canceled = true;
     });
     if canceled {
@@ -243,35 +316,33 @@ pub(crate) fn wait_keys(
         }
         None => (NO_DEADLINE, 0),
     };
-    wait_until(clock, deadline, |queue| {
+    wait_until(clock, deadline, |state| {
         let mut done = false;
         for key in keys.clone().filter(|&key| key != 0) {
-            done |= queue.status(key)? != EINPROGRESS;
+            done |= state.queue.status(key)? != EINPROGRESS;
         }
         Ok(done.then_some(()))
     })
 }
 
-pub(crate) fn wait_all(keys: &[usize]) -> Result<bool, u32> {
-    wait_until(NO_DEADLINE, 0, |queue| {
-        let mut failed = false;
-        for &key in keys {
-            match queue.status(key)? {
-                EINPROGRESS => return Ok(None),
-                0 => (),
-                _ => failed = true,
-            }
-        }
-        Ok(Some(failed))
-    })
+pub(crate) fn wait_batch(index: usize) -> Result<bool, u32> {
+    let result = wait_until(NO_DEADLINE, 0, |state| {
+        let group = state.groups[index].as_ref().expect("registered AIO waiter");
+        Ok((group.remaining == 0).then_some(group.failed))
+    });
+    with_state(|state| {
+        state.groups[index].as_mut().expect("registered AIO waiter").wait = false;
+        notify_group(&mut state.groups, Some(index));
+    })?;
+    result
 }
 
 fn wait_until<T>(
-    clock: u32, deadline: u64, check: impl Fn(&Queue<Job>) -> Result<Option<T>, u32>,
+    clock: u32, deadline: u64, check: impl Fn(&State) -> Result<Option<T>, u32>,
 ) -> Result<T, u32> {
     loop {
         let expected = RUNTIME.completion.load(Ordering::Acquire);
-        if let Some(result) = with_state(|state| check(&state.queue))?? {
+        if let Some(result) = with_state(|state| check(state))?? {
             return Ok(result);
         }
         match word_call(&RUNTIME.completion, WAIT_WORD, [
