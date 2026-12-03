@@ -27,6 +27,7 @@ mod message_queue;
 mod named_message_queue;
 mod network_order;
 mod inet;
+mod interfaces;
 pub use inet::{inet_ntop, inet_pton};
 pub use network_order::{htonl, htons, ntohl, ntohs};
 mod libgen;
@@ -168,6 +169,11 @@ pub unsafe extern "C" fn gethostname(name: *mut c_char, length: usize) -> c_int 
         Ok(()) => 0,
         Err(errno) => failure(errno as c_int) as c_int,
     }
+}
+
+#[no_mangle]
+pub extern "C" fn gethostid() -> core::ffi::c_long {
+    crate::utsname::gethostid() as core::ffi::c_long
 }
 
 static mut LOGIN_NAME: [u8; crate::config::LOGIN_NAME_MAX] = [0; crate::config::LOGIN_NAME_MAX];

@@ -26,6 +26,9 @@ _Static_assert(C_ISREG == 0100000 && C_ISDIR == 0040000 && C_ISLNK == 0120000 &&
                C_IRUSR == TUREAD && C_IWGRP == TGWRITE && C_IXOTH == TOEXEC,
                "archive mode bits");
 #include <netinet/in.h>
+#include <net/if.h>
+_Static_assert(sizeof(struct if_nameindex) == 8 && IF_NAMESIZE >= 16 &&
+               _Generic(&if_indextoname, char *(*)(unsigned, char *): 1, default: 0), "interface ABI");
 _Static_assert(_Generic(&htons, uint16_t (*)(uint16_t): 1, default: 0) &&
                _Generic(&ntohs, uint16_t (*)(uint16_t): 1, default: 0) &&
                _Generic(&htonl, uint32_t (*)(uint32_t): 1, default: 0) &&
@@ -212,6 +215,7 @@ _Static_assert(_Generic(&uname, int (*)(struct utsname *): 1, default: 0) &&
                __builtin_offsetof(struct utsname, version) == 195 &&
                __builtin_offsetof(struct utsname, machine) == 260, "uname ABI");
 _Static_assert(_Generic(&gethostname, int (*)(char *, size_t): 1, default: 0) &&
+               _Generic(&gethostid, long (*)(void): 1, default: 0) &&
                HOST_NAME_MAX >= _POSIX_HOST_NAME_MAX, "hostname ABI");
 _Static_assert(_Generic(&getlogin, char *(*)(void): 1, default: 0) &&
                _Generic(&getlogin_r, int (*)(char *, size_t): 1, default: 0) &&
@@ -1025,7 +1029,13 @@ default.mkdir(parents=True)
 (default / "catalog.cat").write_bytes(catalog)
 PY_CATALOG
 tar --format=ustar --owner=0 --group=0 -C "$tmp/protocol-root" -cf "$tmp/protocols.ustar" etc usr
-for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+mkdir -p "$tmp/hostid-root/etc"
+printf '\230\272\334\376' > "$tmp/hostid-root/etc/hostid"
+chmod 0644 "$tmp/hostid-root/etc/hostid"
+tar --format=ustar --owner=0 --group=0 -C "$tmp/hostid-root" -cf "$tmp/hostid.ustar" etc
+chmod 0666 "$tmp/hostid-root/etc/hostid"
+tar --format=ustar --owner=0 --group=0 -C "$tmp/hostid-root" -cf "$tmp/untrusted-hostid.ustar" etc
+for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
@@ -1046,7 +1056,17 @@ for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$
         set --
         if [ "$server" = posix-server-9p ]; then set -- --archive "$bins/archive-server"; fi
         "$out/release/os-image" "$bins/microkernel" "$tmp/c-probe" "$bins/$server" "$tmp/image.bin" "$@"
+        if [ "$name" = host-identity ]; then
+            "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 < /dev/null > "$tmp/out" 2> "$tmp/status"
+            printf 'host-identity default ok\nconsole: stopped\n' | cmp - "$tmp/out"
+            grep -q 'Halted ' "$tmp/status"
+            "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 --disk-ro "$tmp/untrusted-hostid.ustar" \
+                < /dev/null > "$tmp/out" 2> "$tmp/status"
+            printf 'host-identity untrusted ok\nconsole: stopped\n' | cmp - "$tmp/out"
+            grep -q 'Halted ' "$tmp/status"
+        fi
         set --
+        if [ "$name" = host-identity ]; then set -- --disk-ro "$tmp/hostid.ustar"; fi
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         if [ "$name" = pthread-cpu-clock ] || [ "$name" = pthread-scheduling ]; then set -- --console; fi
         "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"

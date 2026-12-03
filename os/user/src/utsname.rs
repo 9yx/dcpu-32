@@ -11,6 +11,48 @@ pub fn uname() -> Result<Utsname, u32> {
     }
 }
 
+/// Return the configured 32-bit host ID or a stable ID derived from the node name.
+pub fn gethostid() -> u32 {
+    configured_hostid().unwrap_or_else(|| uname().map_or(0, |identity| {
+        identity.nodename().iter().fold(2_166_136_261_u32, |hash, &byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+        })
+    }))
+}
+
+fn configured_hostid() -> Option<u32> {
+    use crate::{stat::{S_IFMT, S_IFREG}, O_CLOEXEC, O_CLOFORK, O_NOFOLLOW, O_NONBLOCK, O_RDONLY};
+
+    let fd = crate::open(b"/etc/hostid", O_RDONLY | O_CLOEXEC | O_CLOFORK | O_NOFOLLOW | O_NONBLOCK).ok()?;
+    let result = (|| {
+        let stat = crate::fstat(fd).ok()?;
+        if stat.st_uid != 0 || stat.st_mode & S_IFMT != S_IFREG || stat.st_mode & 0o022 != 0 || stat.st_size != 4 {
+            return None;
+        }
+        let mut bytes = [0; 4];
+        let mut used = 0;
+        while used < bytes.len() {
+            match crate::read(fd, &mut bytes[used..]) {
+                Ok(0) => return None,
+                Ok(count) => used += count,
+                Err(crate::EINTR) => continue,
+                Err(_) => return None,
+            }
+        }
+        // Confirm EOF in case the file grew after fstat.
+        let mut end = [0];
+        loop {
+            match crate::read(fd, &mut end) {
+                Ok(0) => return Some(u32::from_le_bytes(bytes)),
+                Err(crate::EINTR) => continue,
+                _ => return None,
+            }
+        }
+    })();
+    let _ = crate::close(fd);
+    result
+}
+
 /// Copy the guest's hostname, with a NUL if there is room after the name.
 pub fn gethostname(output: &mut [u8]) -> Result<(), u32> {
     // The slice supplies a writable pointer and its capacity.
