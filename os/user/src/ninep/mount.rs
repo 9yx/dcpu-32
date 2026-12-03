@@ -391,6 +391,12 @@ impl<'a> ArchiveMount<'a> {
 }
 
 impl ArchivePort for ArchiveMount<'_> {
+    fn pty_control(&mut self, handle: RemoteHandle, control: crate::pty::PtyControl) -> Result<u32, u32> {
+        let file = self.file(handle)?.file;
+        self.client.pty_control(file, control).map_err(|error| {
+            if error == crate::ENOTTY { EINVAL } else { error }
+        })
+    }
     fn boot_mount(&mut self, output: &mut [u8]) -> Result<(usize, bool), u32> {
         let root = self.root()?;
         self.client.boot_mount(root, output)

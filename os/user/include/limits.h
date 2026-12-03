@@ -91,7 +91,7 @@
 #define RTSIG_MAX 8
 #define SIGQUEUE_MAX 32
 #define TIMER_MAX 32
-#define TTY_NAME_MAX 13
+#define TTY_NAME_MAX 19
 #define TZNAME_MAX 255
 #define SSIZE_MAX __PTRDIFF_MAX__
 

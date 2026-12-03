@@ -3,6 +3,8 @@ use crate::{pipe::Pipe, EACCES, EAGAIN, EIO, ENOENT, ENOSPC};
 
 const PAIRS: usize = 8;
 const ID_MASK: u32 = 0x0fff_ffff;
+pub(crate) const SLAVE_PREFIX: &[u8] = b"/dev/pts/";
+pub(crate) const NAME_CAPACITY: usize = SLAVE_PREFIX.len() + ID_MASK.ilog10() as usize + 2;
 const MASTER_DEVICE: u32 = 0x2000_0000;
 const SLAVE_DEVICE: u32 = 0x3000_0000;
 
@@ -17,6 +19,17 @@ impl PtyId {
 
     pub fn number(self) -> u32 { self.0 }
 
+    pub(crate) fn name(self, digits: &mut [u8; 10]) -> &[u8] {
+        let mut value = self.0;
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 { return &digits[start..]; }
+        }
+    }
+
     pub(crate) fn from_number(number: u32) -> Option<Self> {
         (number != 0 && number <= ID_MASK).then_some(Self(number))
     }
@@ -27,6 +40,13 @@ impl PtyId {
             End::Slave => SLAVE_DEVICE | self.0,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum PtyControl {
+    Name,
+    Grant { uid: u32, gid: u32 },
+    Unlock,
 }
 
 #[derive(Clone, Copy)]

@@ -70,6 +70,7 @@ mod statvfs;
 mod stdio;
 mod strings;
 mod temporary;
+mod pseudo_terminal;
 mod termination;
 mod syslog;
 pub(crate) use syslog::reset_lock_in_child as reset_syslog_lock_in_child;

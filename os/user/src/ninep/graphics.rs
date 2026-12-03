@@ -93,6 +93,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self
     }
 
+    pub const fn with_ptys(mut self, ptys: &'static mut super::PtyExport) -> Self {
+        self.standard = self.standard.with_ptys(ptys);
+        self
+    }
+
     pub fn with_fonts(mut self, storage: &'a mut [u8]) -> Self {
         self.fonts = Some(FontSession::new(storage));
         self
@@ -257,6 +262,11 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     }
 
     fn walk(&mut self, parent: Self::Node, name: &[u8]) -> Result<Self::Node, u32> {
+        if let GraphicsNode::Standard(node) = parent {
+            if node != DeviceNode::Root {
+                return self.standard.walk(node, name).map(GraphicsNode::Standard);
+            }
+        }
         if parent != GraphicsNode::Standard(DeviceNode::Root) {
             return Err(ENOTDIR);
         }
@@ -280,7 +290,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn qid(&self, node: Self::Node) -> Qid {
         let path = match node {
-            GraphicsNode::Standard(node) => return node.qid(),
+            GraphicsNode::Standard(node) => return self.standard.qid(node),
             GraphicsNode::Hgc => 2,
             GraphicsNode::Control => 3,
             GraphicsNode::FontCatalog => 4,
@@ -304,7 +314,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn stat(&self, node: Self::Node) -> Stat {
         let mode = match node {
-            GraphicsNode::Standard(node) => return node.stat(),
+            GraphicsNode::Standard(node) => return self.standard.stat(node),
             GraphicsNode::Hgc | GraphicsNode::Control => S_IFCHR | 0o200,
             GraphicsNode::FontCatalog => S_IFCHR | 0o444,
             GraphicsNode::FontControl | GraphicsNode::Printer => S_IFCHR | 0o222,
@@ -325,7 +335,17 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         stat
     }
 
+    fn getattr(&self, node: Self::Node) -> Result<Stat, u32> {
+        match node {
+            GraphicsNode::Standard(node) => self.standard.getattr(node),
+            _ => Ok(self.stat(node)),
+        }
+    }
+
     fn stat_open(&self, node: Self::Node, io_node: Self::Node) -> Result<Stat, u32> {
+        if let (GraphicsNode::Standard(node), GraphicsNode::Standard(io)) = (node, io_node) {
+            return self.standard.stat_open(node, io);
+        }
         let mut stat = self.stat(node);
         stat.st_size = match io_node {
             GraphicsNode::EventRead { process, lease } => {
@@ -352,7 +372,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn open(&mut self, node: Self::Node, flags: u32) -> Result<(), u32> {
         match node {
-            GraphicsNode::Standard(node) => node.open(flags),
+            GraphicsNode::Standard(node) => self.standard.open(node, flags),
             GraphicsNode::Control if flags == O_WRONLY => Ok(()),
             GraphicsNode::Control => Err(EACCES),
             GraphicsNode::FontCatalog if flags == O_RDONLY => {
@@ -392,6 +412,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     }
 
     fn open_io(&mut self, node: Self::Node, flags: u32, process: u32) -> Result<Self::Node, u32> {
+        if let GraphicsNode::Standard(node) = node {
+            return self.standard.open_io(node, flags, process).map(GraphicsNode::Standard);
+        }
         if node == GraphicsNode::MessageControl && flags == O_RDWR {
             let slot = self.messages.as_mut().ok_or(ENOENT)?.open()?;
             return Ok(GraphicsNode::MessageOpen(slot));
@@ -658,8 +681,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
     }
 
+    fn pty_control(&mut self, node: Self::Node, control: crate::pty::PtyControl) -> Result<u32, u32> {
+        let GraphicsNode::Standard(node) = node else { return Err(crate::ENOTTY) };
+        self.standard.pty_control(node, control)
+    }
+
     fn close(&mut self, node: Self::Node) {
         match node {
+            GraphicsNode::Standard(node) => self.standard.close(node),
             GraphicsNode::Hgc => self.writer = None,
             GraphicsNode::FontCatalog => self.fonts.as_mut().unwrap().close_reader(),
             GraphicsNode::FontControl => self.fonts.as_mut().unwrap().close_writer(),
@@ -708,7 +737,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         mut visit: impl FnMut(DirectoryEntry<'_>) -> bool,
     ) -> Result<(), u32> {
         if node != GraphicsNode::Standard(DeviceNode::Root) {
-            return Err(ENOTDIR);
+            return match node {
+                GraphicsNode::Standard(node) => self.standard.visit_directory(node, offset, visit),
+                _ => Err(ENOTDIR),
+            };
         }
         let entries: [Option<(GraphicsNode, &[u8])>; 13] = [
             Some((GraphicsNode::Hgc, b"hgc")),
@@ -741,9 +773,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             Some((GraphicsNode::UserEvent, b"userevent")),
             Some((GraphicsNode::UserSend, b"usersend")),
         ];
-        let standard = self.standard.children().iter().copied()
+        let standard = self.standard.children()
             .map(|node| (GraphicsNode::Standard(node), node.name()));
-        let max_offset = (entries.len() + self.standard.children().len()) as u64;
+        let max_offset = (entries.len() + self.standard.children().count()) as u64;
         for (index, (node, name)) in entries
             .into_iter()
             .flatten()
@@ -754,7 +786,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             if !visit(DirectoryEntry {
                 qid: self.qid(node),
                 next: index as u64 + 1,
-                kind: DT_CHR,
+                kind: if self.qid(node).kind == 0x80 { crate::dirent::DT_DIR } else { DT_CHR },
                 name,
             }) {
                 break;

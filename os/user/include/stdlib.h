@@ -66,6 +66,11 @@ int getsubopt(char **optionp, char *const *keylistp, char **valuep);
 int system(const char *command);
 char *realpath(const char *path, char *resolved);
 int mkstemp(char *path_template);
+int posix_openpt(int flags);
+int grantpt(int fd);
+int unlockpt(int fd);
+char *ptsname(int fd);
+int ptsname_r(int fd, char *name, size_t namesize);
 int mkostemp(char *path_template, int flags);
 char *mkdtemp(char *path_template);
 void qsort(void *base, size_t count, size_t width,

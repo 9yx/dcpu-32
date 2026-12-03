@@ -26,6 +26,7 @@ const PRINTER_STATUS: usize = 0x3bd;
 const PRINTER_CONTROL: usize = 0x3be;
 const SELECT_AND_RELEASE_INIT: u32 = 0x0c;
 const STROBE: u32 = 1;
+static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyExport::new();
 static mut FONT_STORAGE: [u8; 256 * 1024] = [0; 256 * 1024];
 static mut MESSAGE_STORAGE: [u8; 64 * 1024] = [0; 64 * 1024];
 static mut CLIPBOARD_STORAGE: [u8; 64 * 1024] = [0; 64 * 1024];
@@ -168,6 +169,7 @@ fn run() -> i32 {
         monotonic_micros().map(|micros| (micros / 1_000) as u32)
     })
         .with_entropy(entropy::fill)
+        .with_ptys(unsafe { &mut *core::ptr::addr_of_mut!(PTY_EXPORT) })
         .with_fonts(fonts)
         .with_registered_messages(messages)
         .with_clipboard(clipboard, staging)

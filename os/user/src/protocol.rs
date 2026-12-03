@@ -292,6 +292,10 @@ pub(crate) const IO_PIN_READ: u32 = 178;
 pub(crate) const IO_PIN_WRITE: u32 = 179;
 pub(crate) const IO_PIN_SYNC: u32 = 180;
 pub(crate) const IO_DESCRIPTION: u32 = 181;
+pub(crate) const PTY_CONTROL: u32 = 182;
+pub(crate) const PTY_NAME: u32 = 0;
+pub(crate) const PTY_GRANT: u32 = 1;
+pub(crate) const PTY_UNLOCK: u32 = 2;
 pub(crate) const LOG_RECORD_MAX: usize = 1024;
 pub(crate) const MQ_NOTIFY_REMOVE: u32 = u32::MAX;
 // Timed transfers pack the fd and value into one word, then carry

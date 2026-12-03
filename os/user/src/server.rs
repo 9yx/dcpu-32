@@ -483,7 +483,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKFIFOAT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
-            | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION)
+            | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
+            | PTY_CONTROL)
         {
             if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
@@ -1332,6 +1333,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     Err(error) => [error, 0, 0, 0],
                 };
             }
+            PTY_CONTROL if header == PTY_CONTROL && hi == 0 => self.pty_control(fd, lo),
             IO_DESCRIPTION if [header, lo, hi] == [IO_DESCRIPTION, 0, 0] => {
                 self.descriptors.get(fd).map(io_description)
             }
@@ -2144,6 +2146,23 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OpenFile::Filesystem(index) => Ok(self.files.file(index).node),
             _ => Err(crate::ENOTSUP),
         }
+    }
+
+    fn pty_control(&mut self, fd: u32, operation: u32) -> Result<u32, u32> {
+        use crate::pty::PtyControl;
+        let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+            return Err(EINVAL);
+        };
+        let control = match operation {
+            PTY_NAME => PtyControl::Name,
+            PTY_GRANT => PtyControl::Grant {
+                uid: self.credentials.user.real,
+                gid: self.credentials.group.real,
+            },
+            PTY_UNLOCK => PtyControl::Unlock,
+            _ => return Err(EINVAL),
+        };
+        self.fs.pty_control(self.files.file_ref(index).node, control)
     }
 
     fn getgroups(&self, caller: u32, capacity: usize) -> Result<u32, u32> {

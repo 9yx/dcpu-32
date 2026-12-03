@@ -1,8 +1,8 @@
 //! The standard device tree used by the text profile and the HGC export.
 
-use super::{DirectoryEntry, Qid, StatFs, Tree};
+use super::{pty::{PtyExport, PtyNode}, DirectoryEntry, Qid, StatFs, Tree};
 use crate::{
-    dirent::DT_CHR, stat::{Stat, S_IFCHR, S_IFDIR}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
+    dirent::{DT_CHR, DT_DIR}, pty::PtyControl, stat::{Stat, S_IFCHR, S_IFDIR}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
     EACCES, EINVAL, EISDIR, ENOENT, ENOTDIR, ENXIO, EPERM,
     O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -14,6 +14,7 @@ pub enum DeviceNode {
     Tty,
     Console,
     Entropy,
+    Pty(PtyNode),
 }
 
 impl DeviceNode {
@@ -29,6 +30,9 @@ impl DeviceNode {
     pub(super) fn name(self) -> &'static [u8] {
         match self {
             Self::Root => b"",
+            Self::Pty(PtyNode::Multiplexer) => b"ptmx",
+            Self::Pty(PtyNode::Slaves) => b"pts",
+            Self::Pty(_) => unreachable!(),
             Self::Null => b"null",
             Self::Entropy => b"urandom",
             Self::Tty => terminal_member(TerminalDevice::Controlling),
@@ -43,6 +47,7 @@ impl DeviceNode {
             Self::Tty => (0, 8),
             Self::Console => (0, 9),
             Self::Entropy => (0, 0x1_0000),
+            Self::Pty(_) => unreachable!(),
         };
         Qid { kind, version: 0, path }
     }
@@ -53,6 +58,7 @@ impl DeviceNode {
             Self::Null | Self::Tty => S_IFCHR | 0o666,
             Self::Console => S_IFCHR | 0o200,
             Self::Entropy => S_IFCHR | 0o444,
+            Self::Pty(_) => unreachable!(),
         };
         let mut stat = Stat::device(0, self.qid().path, mode);
         stat.st_rdev = match self {
@@ -83,20 +89,30 @@ fn terminal_member(device: TerminalDevice) -> &'static [u8] {
 
 pub struct StandardDevices {
     entropy: Option<EntropySource>,
+    ptys: Option<&'static mut PtyExport>,
 }
 
 pub type EntropySource = fn(&mut [u8]) -> Result<(), u32>;
 
 impl StandardDevices {
-    pub const EMPTY: Self = Self { entropy: None };
+    pub const EMPTY: Self = Self { entropy: None, ptys: None };
 
     pub const fn with_entropy(entropy: EntropySource) -> Self {
-        Self { entropy: Some(entropy) }
+        Self { entropy: Some(entropy), ptys: None }
     }
 
-    pub(super) fn children(&self) -> &'static [DeviceNode] {
+    pub const fn with_ptys(mut self, ptys: &'static mut PtyExport) -> Self {
+        self.ptys = Some(ptys);
+        self
+    }
+
+    pub(super) fn children(&self) -> impl Iterator<Item = DeviceNode> + '_ {
         let count = DeviceNode::CHILDREN.len() - usize::from(self.entropy.is_none());
-        &DeviceNode::CHILDREN[..count]
+        let ptys = self.ptys.is_some().then_some([
+            DeviceNode::Pty(PtyNode::Multiplexer),
+            DeviceNode::Pty(PtyNode::Slaves),
+        ]);
+        DeviceNode::CHILDREN[..count].iter().copied().chain(ptys.into_iter().flatten())
     }
 }
 
@@ -128,21 +144,49 @@ impl Tree for StandardDevices {
     }
 
     fn walk(&mut self, parent: DeviceNode, name: &[u8]) -> Result<DeviceNode, u32> {
+        if let DeviceNode::Pty(parent) = parent {
+            let node = self.ptys.as_mut().unwrap().walk(parent, name)?;
+            return Ok(if node == PtyNode::Root { DeviceNode::Root } else { DeviceNode::Pty(node) });
+        }
         if parent != DeviceNode::Root {
             return Err(ENOTDIR);
         }
         if name == b".." {
             return Ok(DeviceNode::Root);
         }
-        self.children().iter().copied().find(|node| node.name() == name).ok_or(ENOENT)
+        self.children().find(|node| node.name() == name).ok_or(ENOENT)
     }
 
-    fn qid(&self, node: DeviceNode) -> Qid { node.qid() }
+    fn qid(&self, node: DeviceNode) -> Qid {
+        match node {
+            DeviceNode::Pty(node) => self.ptys.as_ref().unwrap().qid(node),
+            _ => node.qid(),
+        }
+    }
 
-    fn stat(&self, node: DeviceNode) -> Stat { node.stat() }
+    fn stat(&self, node: DeviceNode) -> Stat {
+        match node {
+            DeviceNode::Pty(node) => self.ptys.as_ref().unwrap().stat(node),
+            _ => node.stat(),
+        }
+    }
+
+    fn getattr(&self, node: DeviceNode) -> Result<Stat, u32> {
+        match node {
+            DeviceNode::Pty(node) => self.ptys.as_ref().unwrap().getattr(node),
+            _ => Ok(self.stat(node)),
+        }
+    }
+
+    fn stat_open(&self, node: DeviceNode, io: DeviceNode) -> Result<Stat, u32> {
+        match (node, io) {
+            (DeviceNode::Pty(node), DeviceNode::Pty(io)) => self.ptys.as_ref().unwrap().stat_open(node, io),
+            _ => self.getattr(node),
+        }
+    }
 
     fn stat_fs(&mut self, _: DeviceNode) -> Result<StatFs, u32> {
-        Ok(device_statistics(self.children().len()))
+        Ok(device_statistics(self.children().count()))
     }
 
     fn read_link(&mut self, _node: DeviceNode, _output: &mut [u8]) -> Result<usize, u32> {
@@ -150,11 +194,34 @@ impl Tree for StandardDevices {
     }
 
     fn open(&mut self, node: DeviceNode, flags: u32) -> Result<(), u32> {
-        node.open(flags)
+        match node {
+            DeviceNode::Pty(node) => self.ptys.as_mut().unwrap().open(node, flags),
+            _ => node.open(flags),
+        }
     }
 
-    fn read(&mut self, node: DeviceNode, _offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+    fn open_io(&mut self, node: DeviceNode, flags: u32, process: u32) -> Result<DeviceNode, u32> {
+        if let DeviceNode::Pty(node) = node {
+            return self.ptys.as_mut().unwrap().open_io(node, flags, process).map(DeviceNode::Pty);
+        }
+        self.open(node, flags)?;
+        Ok(node)
+    }
+
+    fn close(&mut self, node: DeviceNode) {
+        if let DeviceNode::Pty(node) = node {
+            self.ptys.as_mut().unwrap().close(node);
+        }
+    }
+
+    fn pty_control(&mut self, node: DeviceNode, control: PtyControl) -> Result<u32, u32> {
+        let DeviceNode::Pty(node) = node else { return Err(crate::ENOTTY) };
+        self.ptys.as_mut().unwrap().pty_control(node, control)
+    }
+
+    fn read(&mut self, node: DeviceNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
+            DeviceNode::Pty(node) => self.ptys.as_mut().unwrap().read(node, offset, output),
             DeviceNode::Null => Ok(0),
             DeviceNode::Entropy => {
                 self.entropy.ok_or(crate::ENOSYS)?(output)?;
@@ -165,8 +232,9 @@ impl Tree for StandardDevices {
         }
     }
 
-    fn write(&mut self, node: DeviceNode, _offset: u64, input: &[u8]) -> Result<usize, u32> {
+    fn write(&mut self, node: DeviceNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
         match node {
+            DeviceNode::Pty(node) => self.ptys.as_mut().unwrap().write(node, offset, input),
             DeviceNode::Null => Ok(input.len()),
             DeviceNode::Entropy => Err(EACCES),
             DeviceNode::Tty | DeviceNode::Console => Err(ENXIO),
@@ -181,12 +249,18 @@ impl Tree for StandardDevices {
     fn visit_directory(
         &mut self, node: DeviceNode, offset: u64, mut visit: impl FnMut(DirectoryEntry<'_>) -> bool,
     ) -> Result<(), u32> {
+        if let DeviceNode::Pty(node) = node {
+            return self.ptys.as_mut().unwrap().visit_directory(node, offset, visit);
+        }
         if node != DeviceNode::Root {
             return Err(ENOTDIR);
         }
-        let entries = self.children();
-        for (index, node) in entries.iter().copied().enumerate().skip(offset.min(entries.len() as u64) as usize) {
-            if !visit(DirectoryEntry { qid: node.qid(), next: index as u64 + 1, kind: DT_CHR, name: node.name() }) {
+        for (index, node) in self.children().enumerate() {
+            if (index as u64) < offset {
+                continue;
+            }
+            let kind = if node == DeviceNode::Pty(PtyNode::Slaves) { DT_DIR } else { DT_CHR };
+            if !visit(DirectoryEntry { qid: self.qid(node), next: index as u64 + 1, kind, name: node.name() }) {
                 break;
             }
         }

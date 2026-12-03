@@ -50,6 +50,8 @@ pub(super) const TBOOTMOUNT: u8 = 218;
 pub(super) const TTMPFILE: u8 = 220;
 /// DCPU-32 extension to query data and hole boundaries on an open fid.
 pub(super) const TSEEK: u8 = 222;
+/// Manage a PTY through the already-open master fid.
+pub(super) const TPTYCONTROL: u8 = 224;
 pub(super) const RLERROR: u8 = 7;
 /// Minimum negotiated frame size, including the full Rlopen/Rlcreate reply.
 pub const MIN_MSIZE: usize = 24;

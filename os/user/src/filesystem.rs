@@ -269,6 +269,9 @@ pub trait ArchivePort {
     fn sync_storage(&mut self) -> Result<(), u32> {
         Ok(())
     }
+    fn pty_control(&mut self, _handle: RemoteHandle, _control: crate::pty::PtyControl) -> Result<u32, u32> {
+        Err(EINVAL)
+    }
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
     fn write(&mut self, _handle: RemoteHandle, _offset: u64, _input: &[u8]) -> Result<usize, u32> {
         Err(EROFS)
@@ -1510,6 +1513,14 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 mount.close_lookup(handle);
             }
         }
+    }
+
+    pub(crate) fn pty_control(&mut self, node: Node, control: crate::pty::PtyControl) -> Result<u32, u32> {
+        let Node::Remote(_, Some(handle)) = node else { return Err(EINVAL) };
+        if !node.is_device_mount() || node.terminal_device().is_some() {
+            return Err(EINVAL);
+        }
+        self.mount(true)?.pty_control(handle, control)
     }
 
     pub(crate) fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {

@@ -3,7 +3,7 @@ use super::{devices::device_statistics, DirectoryEntry, Qid, StatFs, Tree};
 use crate::{
     dirent::{DT_CHR, DT_DIR},
     filesystem::DEV_MOUNT_ID,
-    pty::{End, PtyId, Ptys},
+    pty::{End, PtyControl, PtyId, Ptys},
     stat::{Stat, S_IFCHR, S_IFDIR},
     EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
 };
@@ -20,8 +20,7 @@ pub enum PtyNode {
 }
 
 /// Device nodes for composition under /dev by the authenticated POSIX adapter.
-/// Grant and unlock calls require the adapter to resolve the application's
-/// master descriptor first. They act on the clone identified by its rdev.
+/// Control requests act on the pair bound to an open master fid.
 pub struct PtyExport(Ptys);
 
 impl PtyExport {
@@ -178,6 +177,15 @@ impl Tree for PtyExport {
         }
     }
 
+    fn pty_control(&mut self, node: PtyNode, control: PtyControl) -> Result<u32, u32> {
+        let PtyNode::Master(id) = node else { return Err(crate::ENOTTY); };
+        match control {
+            PtyControl::Name => self.0.master_mut(id).map(|_| id.number()),
+            PtyControl::Grant { uid, gid } => self.grant(id, uid, gid).map(|()| 0),
+            PtyControl::Unlock => self.unlock(id).map(|()| 0),
+        }
+    }
+
     fn visit_directory(
         &mut self, node: PtyNode, offset: u64, mut visit: impl FnMut(DirectoryEntry<'_>) -> bool,
     ) -> Result<(), u32> {
@@ -200,7 +208,7 @@ impl Tree for PtyExport {
                     let mut digits = [0; 10];
                     if !visit(DirectoryEntry {
                         qid: self.qid(PtyNode::Slave(id)), next: cookie,
-                        kind: DT_CHR, name: decimal(id.number(), &mut digits),
+                        kind: DT_CHR, name: id.name(&mut digits),
                     }) {
                         break;
                     }
@@ -218,16 +226,6 @@ fn stream(node: PtyNode) -> Result<(PtyId, End), u32> {
         PtyNode::Slave(id) => Ok((id, End::Slave)),
         PtyNode::Multiplexer => Err(EINVAL),
         _ => Err(EISDIR),
-    }
-}
-
-fn decimal(mut value: u32, digits: &mut [u8; 10]) -> &[u8] {
-    let mut start = digits.len();
-    loop {
-        start -= 1;
-        digits[start] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 { return &digits[start..]; }
     }
 }
 
@@ -265,7 +263,7 @@ mod tests {
         let (_, master_stat) = client.getattr(clone, DEV_MOUNT_ID).unwrap();
         let id = PtyId::from_master_device(master_stat.st_rdev).unwrap();
         let mut name = [0; 10];
-        let name = decimal(id.number(), &mut name);
+        let name = id.name(&mut name);
         let directory = walked(&mut client, root, &[b"pts"]);
         let directory = client.open(directory, O_RDONLY | O_DIRECTORY).unwrap();
         let mut entries = client.read_directory(directory, 0, 256).unwrap();
@@ -275,9 +273,10 @@ mod tests {
         let slave_fid = walked(&mut client, root, &[b"pts", name]);
         let stale_fid = walked(&mut client, root, &[b"pts", name]);
         assert_eq!(client.open(slave_fid, O_RDWR), Err(EACCES));
-        session.borrow_mut().export_mut().grant(id, 17, 23).unwrap();
+        assert_eq!(client.pty_control(master, PtyControl::Name), Ok(id.number()));
+        assert_eq!(client.pty_control(master, PtyControl::Grant { uid: 17, gid: 23 }), Ok(0));
         assert_eq!(client.open(slave_fid, O_RDWR), Err(EACCES));
-        session.borrow_mut().export_mut().unlock(id).unwrap();
+        assert_eq!(client.pty_control(master, PtyControl::Unlock), Ok(0));
         let slave = client.open(slave_fid, O_RDWR).unwrap();
         let (_, stat) = client.getattr(slave_fid, DEV_MOUNT_ID).unwrap();
         assert_eq!((stat.st_uid, stat.st_gid, stat.st_mode), (17, 23, S_IFCHR | 0o600));

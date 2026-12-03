@@ -22,8 +22,13 @@ use dcpu32_user::{
 mod entropy;
 
 static mut DEVICE_FRAME: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
+static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyExport::new();
 static mut DEVICE_SESSION: Session<StandardDevices> =
-    Session::new(StandardDevices::with_entropy(entropy::fill), IO_BUFFER_MAX as u32);
+    Session::new(
+        StandardDevices::with_entropy(entropy::fill)
+            .with_ptys(unsafe { &mut *core::ptr::addr_of_mut!(PTY_EXPORT) }),
+        IO_BUFFER_MAX as u32,
+    );
 static mut TERMINAL_CONNECTION: TerminalConnection = TerminalConnection::new();
 static mut MESSAGE_QUEUES: MessageQueueService = MessageQueueService::new(|| clock_gettime(CLOCK_REALTIME));
 static mut SEMAPHORE_SETS: SemaphoreSetService = SemaphoreSetService::new(|| clock_gettime(CLOCK_REALTIME));

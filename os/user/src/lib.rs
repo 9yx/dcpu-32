@@ -75,6 +75,8 @@ pub mod path_component;
 mod pathname;
 mod pipe;
 mod pty;
+#[cfg(target_arch = "dcpu32")]
+pub mod pseudo_terminal;
 pub mod poll;
 pub mod process;
 pub mod resource;
@@ -229,7 +231,7 @@ pub const PATH_MAX: usize = protocol::PATH_MAX;
 /// Bytes required for the controlling-terminal name, including NUL.
 pub const L_CTERMID: usize = protocol::terminal_path(terminal::TerminalDevice::Controlling).to_bytes_with_nul().len();
 /// Maximum terminal pathname size, including NUL.
-pub const TTY_NAME_MAX: usize = protocol::terminal_path(terminal::TerminalDevice::SystemConsole).to_bytes_with_nul().len();
+pub const TTY_NAME_MAX: usize = pty::NAME_CAPACITY;
 pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 pub const AT_REMOVEDIR: u32 = 0x200;

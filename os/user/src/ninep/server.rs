@@ -86,6 +86,9 @@ pub trait Tree {
         Err(ENOSYS)
     }
     fn close(&mut self, _node: Self::Node) {}
+    fn pty_control(&mut self, _io_node: Self::Node, _control: crate::pty::PtyControl) -> Result<u32, u32> {
+        Err(crate::ENOTTY)
+    }
     fn unlink(&mut self, _directory: Self::Node, _name: &[u8], _remove_dir: bool) -> Result<(), u32> {
         Err(EROFS)
     }
@@ -464,6 +467,23 @@ impl<T: Tree> Session<T> {
                 let writable = entry.opened.map(|(flags, _)| flags & wire::ACCESS_MODE != wire::OPEN_READ_ONLY);
                 self.tree.setattr(entry.node, request, writable)?;
                 0
+            }
+            wire::TPTYCONTROL => {
+                use crate::pty::PtyControl;
+                let fid = body.u32().ok_or(EINVAL)?;
+                let control = match body.u32() {
+                    Some(0) => PtyControl::Name,
+                    Some(1) => PtyControl::Grant {
+                        uid: body.u32().ok_or(EINVAL)?,
+                        gid: body.u32().ok_or(EINVAL)?,
+                    },
+                    Some(2) => PtyControl::Unlock,
+                    _ => return Err(EINVAL),
+                };
+                if !body.done() || payload.len() < 4 { return Err(EINVAL); }
+                let (_, node) = self.entry(fid)?.opened.ok_or(EBADF)?;
+                payload[..4].copy_from_slice(&self.tree.pty_control(node, control)?.to_le_bytes());
+                4
             }
             wire::TGETATTR => {
                 let fid = body.u32().ok_or(EINVAL)?;

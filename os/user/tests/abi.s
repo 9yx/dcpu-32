@@ -507,7 +507,7 @@ _start:
     CALL check_tty_name
     LI A, 93 ; _SC_TTY_NAME_MAX
     CALL sysconf
-    LI B, 13
+    LI B, 19
     BNE A, B, fail
     SET A, ZERO
     ADDI B, SP, 48

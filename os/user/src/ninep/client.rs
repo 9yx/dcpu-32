@@ -295,6 +295,25 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         attributes::decode(reply, device)
     }
 
+    pub(crate) fn pty_control(&mut self, file: Opened, control: crate::pty::PtyControl) -> Result<u32, u32> {
+        use crate::pty::PtyControl;
+        let mut reply = self.request(wire::TPTYCONTROL, |out| {
+            out.u32(file.fid.0)?;
+            match control {
+                PtyControl::Name => out.u32(0),
+                PtyControl::Grant { uid, gid } => {
+                    out.u32(1)?;
+                    out.u32(uid)?;
+                    out.u32(gid)
+                }
+                PtyControl::Unlock => out.u32(2),
+            }
+        })?;
+        let value = reply.u32().ok_or(EPROTO)?;
+        if !reply.done() { return Err(EPROTO); }
+        Ok(value)
+    }
+
     pub(super) fn getattr_access(&mut self, fid: Fid) -> Result<(Qid, crate::credentials::FileAccess), u32> {
         let reply = self.request(wire::TGETATTR, |out| {
             out.u32(fid.0)?;
