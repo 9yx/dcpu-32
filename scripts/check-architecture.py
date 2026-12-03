@@ -37,7 +37,7 @@ check(root / "os", {
     "dcpu32-ne-resources": set(),
     "dcpu32-gdi": {"dcpu32-ne-resources"},
     "dcpu32-win-user": {"dcpu32-gdi", "dcpu32-ne-resources"},
-    "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi", "dcpu32-gdi"},
+    "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi", "dcpu32-gdi", "libm"},
     "dcpu32-programs": {"dcpu32-guest", "dcpu32-user", "dcpu32-gdi", "dcpu32-win-user"},
     "os-image": {"dcpu32-adapters", "dcpu32-application", "dcpu32-os-abi"},
 })

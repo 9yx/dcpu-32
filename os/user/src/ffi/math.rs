@@ -1,5 +1,6 @@
 //! The DCPU-32 long double ABI is binary64. Reuse the linked binary64 routines.
 
+mod bessel;
 mod exponent;
 mod exponential;
 mod hyperbolic;
