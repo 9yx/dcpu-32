@@ -290,7 +290,7 @@ pub use transport::{
     receive_event_with_deadlines, receive_event_with_uart, receive_process_event_until, reply, reply_with_credentials, reply_with_signal, reply_with_uids,
     setpgid, setsid, wait_for_uart,
     terminal_access, terminal_foreground, terminal_interrupt, terminal_readers, terminal_readiness,
-    terminal_session, terminal_signal, waitid, waitpid, ServerEvent, WaitInfo, GRAPHICS_PROCESS_RESET,
+    terminal_control, terminal_session, terminal_signal, waitid, waitpid, ServerEvent, WaitInfo, GRAPHICS_PROCESS_RESET,
 };
 
 #[macro_export]

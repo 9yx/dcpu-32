@@ -162,6 +162,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     vector_offset: fn(u32, bool) -> Result<i64, u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
+    terminal_control: fn(u32, Message) -> Result<Message, u32>,
     terminal_session: fn(u32) -> Result<u32, u32>,
     terminal_signal: fn(i32) -> bool,
     terminal_readers: fn(u32) -> (u32, u32),
@@ -220,6 +221,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             copy_input: |_, _| Err(ENOSYS),
             vector_offset: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
+            terminal_control: |_, _| Err(ENOSYS),
             terminal_session: |_| Err(ENOSYS),
             terminal_signal: |_| false,
             terminal_readers: |waiters| (waiters, 0),
@@ -266,6 +268,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_terminal_foreground(mut self, foreground: fn(u32, u32) -> Result<u32, u32>) -> Self {
         self.foreground = foreground;
+        self
+    }
+
+    pub const fn with_terminal_control(mut self, control: fn(u32, Message) -> Result<Message, u32>) -> Self {
+        self.terminal_control = control;
         self
     }
 
@@ -397,6 +404,14 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     fn finish_file_releases(&mut self) {
         self.files.collect_socket_rights();
+        self.close_released_files();
+    }
+
+    fn close_released_files(&mut self) {
+        let control = self.terminal_control;
+        self.fs.close_pty_masters(self.files.take_closed_pty_masters(), |id| {
+            let _ = control(0, [dcpu32_os_abi::terminal::HANGUP, id, 0, 0]);
+        });
         self.fs.close_released(self.files.take_closed_remote());
     }
 
@@ -491,7 +506,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
-            | PTY_CONTROL | TTYNAME)
+            | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP)
         {
             if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
@@ -779,6 +794,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             },
             vector_offset: self.vector_offset,
             foreground: self.foreground,
+            terminal_control: self.terminal_control,
             terminal_session: self.terminal_session,
             terminal_signal: self.terminal_signal,
             terminal_access: self.terminal_access,
@@ -1242,6 +1258,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     mapping_writes: file_mapping::MappingWrites,
     vector_offset: fn(u32, bool) -> Result<i64, u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
+    terminal_control: fn(u32, Message) -> Result<Message, u32>,
     terminal_session: fn(u32) -> Result<u32, u32>,
     terminal_signal: fn(i32) -> bool,
     terminal_access: fn(u32, i32) -> Result<(), u32>,
@@ -1559,20 +1576,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.terminal.flow(lo, &mut put);
                 Ok(0)
             }),
-            TCGETPGRP | TCSETPGRP => self.check_terminal(fd).and_then(|()| {
-                if header == TCGETPGRP {
-                    (self.foreground)(caller, 0)
-                } else if header == TCSETPGRP && lo != 0 {
-                    (self.foreground)(caller, lo)
-                } else {
-                    Err(EINVAL)
-                }
-            }),
+            TCGETPGRP | TCSETPGRP => self.terminal_group(caller, fd, header, lo),
             TCGETSID if header == TCGETSID && lo == 0 && hi == 0 => {
-                self.check_terminal(fd).and_then(|()| (self.terminal_session)(caller))
+                self.terminal_group(caller, fd, header, 0)
             }
             CTERMID if request == [CTERMID, 0, 0, 0] => {
-                (self.terminal_session)(caller).map(|_| crate::terminal::TTY_RDEV)
+                controlling_pty(self.terminal_control, self.terminal_session, caller)
+                    .map(|_| crate::terminal::TTY_RDEV)
             }
             TTYNAME if header == TTYNAME && lo == 0 && hi == 0 => self.terminal_name(fd),
             TCGETWINSIZE if header == TCGETWINSIZE && lo == 0 && hi == 0 => {
@@ -1620,10 +1630,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let opened = self.descriptors.open(flags, self.files, |files| {
                 self.pathname.take_open(&self.cwd.relative(), self.fs, self.credentials, flags, |fs, found| {
                     fs.open(found, self.credentials, flags, mode, || files.tmp_pins() | self.process_pins,
-                            || open_terminal((self.terminal_session)(caller)))
+                            || open_terminal(self.terminal_control, self.terminal_session, caller))
                 })
             })?;
             *self.fifo_wait = opened.waiting;
+            self.attach_pty(caller, opened.fd, flags);
             return Ok(opened.fd);
         }
         if op == MKDIR_PATH {
@@ -1842,10 +1853,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let opened = self.descriptors.open(first, self.files, |files| {
                     pathname::with_open(self.fs, &base, subject, path, first, |fs, found| {
                         fs.open(found, self.credentials, first, second, || files.tmp_pins() | self.process_pins,
-                                || open_terminal((self.terminal_session)(caller)))
+                                || open_terminal(self.terminal_control, self.terminal_session, caller))
                     })
                 })?;
                 *self.fifo_wait = opened.waiting;
+                self.attach_pty(caller, opened.fd, first);
                 Ok(opened.fd)
             }
             MKDIRAT => {
@@ -2699,6 +2711,37 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.files.terminal_access(self.descriptors.get(fd)?).map(|_| ()).ok_or(ENOTTY)
     }
 
+    fn attach_pty(&self, caller: u32, fd: u32, flags: u32) {
+        if flags & crate::O_NOCTTY == 0 {
+            if let Ok(Some(slave)) = self.pty_description(fd).map(|node| node.and_then(Node::pty_slave)) {
+                let _ = (self.terminal_control)(caller, [dcpu32_os_abi::terminal::ATTACH, slave.number(), 0, 0]);
+            }
+        }
+    }
+
+    fn terminal_group(&self, caller: u32, fd: u32, operation: u32, group: u32) -> Result<u32, u32> {
+        use dcpu32_os_abi::terminal::{GET, SET_FOREGROUND};
+        if let Some(node) = self.pty_description(fd)? {
+            let slave = node.pty_slave().ok_or(ENOTTY)?;
+            let control = match operation {
+                TCSETPGRP => SET_FOREGROUND,
+                TCGETPGRP | TCGETSID => GET,
+                _ => return Err(EINVAL),
+            };
+            let [_, session, foreground, _] = (self.terminal_control)(
+                caller, [control, slave.number(), if control == GET { 0 } else { group }, 0],
+            )?;
+            return Ok(if operation == TCGETSID { session } else { foreground });
+        }
+        self.check_terminal(fd)?;
+        match operation {
+            TCGETSID => (self.terminal_session)(caller),
+            TCGETPGRP => (self.foreground)(caller, 0),
+            TCSETPGRP if group != 0 => (self.foreground)(caller, group),
+            _ => Err(EINVAL),
+        }
+    }
+
     fn terminal_name(&mut self, fd: u32) -> Result<u32, u32> {
         match self.descriptors.get(fd)? {
             OpenFile::Console(..) => Ok(crate::terminal::TTY_RDEV),
@@ -2898,8 +2941,20 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 }
 
-fn open_terminal(session: Result<u32, u32>) -> Result<(), u32> {
-    session.map(|_| ()).map_err(|errno| if errno == ENOTTY { ENXIO } else { errno })
+fn controlling_pty(
+    control: fn(u32, Message) -> Result<Message, u32>, console: fn(u32) -> Result<u32, u32>, caller: u32,
+) -> Result<Option<crate::pty::PtyId>, u32> {
+    match control(caller, [dcpu32_os_abi::terminal::GET, 0, 0, 0]) {
+        Ok([id, _, _, _]) => crate::pty::PtyId::from_number(id).map(Some).ok_or(EIO),
+        Err(ENOTTY | ENOSYS) => console(caller).map(|_| None),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_terminal(
+    control: fn(u32, Message) -> Result<Message, u32>, console: fn(u32) -> Result<u32, u32>, caller: u32,
+) -> Result<Option<crate::pty::PtyId>, u32> {
+    controlling_pty(control, console, caller).map_err(|error| if error == ENOTTY { ENXIO } else { error })
 }
 
 fn socket_inode<D: BlockDevice>(

@@ -28,6 +28,13 @@ const CONSOLE_SESSION: u32 = 1;
 const WAIT_INFO: u32 = 1 << 31;
 
 #[derive(Clone, Copy)]
+pub(super) struct TerminalSession {
+    terminal: u32,
+    session: u32,
+    foreground: u32,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Membership {
     group: u32,
     session: u32,
@@ -517,6 +524,89 @@ impl Kernel {
         }
     }
 
+    pub(super) fn terminal_control(&mut self, [operation, terminal, group, reserved]: [u32; 4]) {
+        use dcpu32_os_abi::terminal::{ATTACH, GET, HANGUP, SET_FOREGROUND};
+
+        if reserved != 0 || (operation != SET_FOREGROUND && group != 0) {
+            return self.tasks[SERVER].error(EINVAL);
+        }
+        if operation == HANGUP {
+            if terminal == 0 || self.tasks[SERVER].frame.regs[super::A] != 0 {
+                return self.tasks[SERVER].error(EINVAL);
+            }
+            if let Some(slot) = self.terminal_sessions.iter()
+                .position(|entry| entry.is_some_and(|entry| entry.terminal == terminal))
+            {
+                self.end_terminal_session(slot, true);
+            }
+            return self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+        }
+        let Some(caller) = self.transaction_owner() else { return; };
+        let membership = self.tasks[caller].membership;
+        let result = match operation {
+            ATTACH => self.attach_terminal(caller, terminal).map(|()| [0; 4]),
+            GET | SET_FOREGROUND => (|| {
+                let slot = task_slot(membership.session).ok_or(ENOTTY)?;
+                let attached = self.terminal_sessions[slot]
+                    .filter(|entry| entry.session == membership.session)
+                    .filter(|entry| entry.terminal == terminal || (terminal == 0 && operation == GET))
+                    .ok_or(ENOTTY)?;
+                if operation == GET {
+                    return Ok([attached.terminal, attached.session, attached.foreground, 0]);
+                }
+                if group == 0 || group > i32::MAX as u32 {
+                    return Err(EINVAL);
+                }
+                if !self.group_members(group).any(|task| {
+                    task.alive() && task.membership.session == attached.session
+                }) {
+                    return Err(EPERM);
+                }
+                if membership.group != attached.foreground {
+                    self.background_terminal_access(caller, SIGTTOU)?;
+                }
+                self.terminal_sessions[slot] = Some(TerminalSession { foreground: group, ..attached });
+                Ok([0; 4])
+            })(),
+            _ => Err(EINVAL),
+        };
+        match result {
+            Ok(words) => self.tasks[SERVER].frame.complete(0, 0, words),
+            Err(error) => self.tasks[SERVER].error(error),
+        }
+    }
+
+    fn attach_terminal(&mut self, caller: usize, terminal: u32) -> Result<(), u32> {
+        if terminal == 0 {
+            return Err(EINVAL);
+        }
+        let task = &self.tasks[caller];
+        let session = task.membership.session;
+        if session != task.process_id || (session == CONSOLE_SESSION && self.tasks[0].alive()) {
+            return Err(EPERM);
+        }
+        let slot = task_slot(session).ok_or(EPERM)?;
+        if self.terminal_sessions[slot].is_some()
+            || self.terminal_sessions.iter().flatten().any(|entry| entry.terminal == terminal)
+        {
+            return Err(EPERM);
+        }
+        self.terminal_sessions[slot] = Some(TerminalSession {
+            terminal, session, foreground: task.membership.group,
+        });
+        Ok(())
+    }
+
+    pub(super) fn end_terminal_session(&mut self, slot: usize, resume_foreground: bool) {
+        if let Some(attached) = self.terminal_sessions[slot].take() {
+            let foreground = Membership { session: attached.session, group: attached.foreground };
+            self.signal_group(foreground, SIGHUP);
+            if resume_foreground {
+                self.signal_group(foreground, SIGCONT);
+            }
+        }
+    }
+
     pub(super) fn orphaned_group(&self, membership: Membership) -> bool {
         !self.group_members(membership.group).any(|task| {
             // PID 1 may also be a shell. Its real children still link jobs;
@@ -575,6 +665,11 @@ impl Kernel {
         if !self.in_console_background(task.membership) {
             return Ok(());
         }
+        self.background_terminal_access(slot, signal)
+    }
+
+    fn background_terminal_access(&mut self, slot: usize, signal: i32) -> Result<(), u32> {
+        let task = &self.tasks[slot];
         if task.signals.blocks_or_ignores(signal) {
             return if signal == SIGTTIN { Err(EIO) } else { Ok(()) };
         }

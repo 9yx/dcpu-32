@@ -287,6 +287,11 @@ pub fn terminal_foreground(caller: u32, group: u32) -> Result<u32, u32> {
     if response.status == 0 { Ok(response.words[0]) } else { Err(response.words[0]) }
 }
 
+pub fn terminal_control(caller: u32, words: Message) -> Result<Message, u32> {
+    let response = invoke(dcpu32_os_abi::terminal::CONTROL, caller, words);
+    if response.status == 0 { Ok(response.words) } else { Err(response.words[0]) }
+}
+
 pub fn terminal_session(caller: u32) -> Result<u32, u32> {
     const ENOSYS: u32 = 38;
     let response = invoke(TTY_FOREGROUND, caller, [0; 4]);

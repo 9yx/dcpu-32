@@ -14,7 +14,7 @@ use dcpu32_user::{
     notify_graphics_reset,
     receive_process_event_until, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
     time::{clock_gettime, monotonic_micros, realtime_micros, CLOCK_REALTIME},
-    terminal_access, terminal_foreground, terminal_readiness, terminal_session, terminal_signal,
+    terminal_access, terminal_control, terminal_foreground, terminal_readiness, terminal_session, terminal_signal,
     Message, ServerEvent, EINVAL, ENODEV,
 };
 
@@ -110,6 +110,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_active_write_times(dcpu32_user::vm::active_write_times)
         .with_mapped_write_range(dcpu32_user::vm::mapped_write_range)
         .with_terminal_foreground(terminal_foreground)
+        .with_terminal_control(terminal_control)
         .with_terminal_session(terminal_session)
         .with_terminal_signal(terminal_signal)
         .with_terminal_access(terminal_access, terminal_readiness)

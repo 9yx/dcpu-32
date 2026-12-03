@@ -5,6 +5,7 @@
 pub mod process;
 pub mod signal;
 pub mod sync;
+pub mod terminal;
 pub mod utsname;
 pub mod vm;
 

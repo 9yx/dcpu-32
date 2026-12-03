@@ -176,6 +176,7 @@ pub(crate) struct OpenFiles {
     file: [Option<FileDescription>; OPEN_MAX * MAX_TASKS],
     mappings: [Option<MappingLease>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
     released_remote: [u32; 2],
+    released_pty_masters: u32,
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
     console: [[bool; 2]; MAX_TASKS],
@@ -202,6 +203,7 @@ impl OpenFiles {
             file: [None; OPEN_MAX * MAX_TASKS],
             mappings: [None; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
             released_remote: [0; 2],
+            released_pty_masters: 0,
             console: [[false; 2]; MAX_TASKS],
             boot_console: None,
             sockets: [None; SOCKETS],
@@ -285,9 +287,18 @@ impl OpenFiles {
         core::mem::take(&mut self.released_remote)
     }
 
+    pub(crate) fn take_closed_pty_masters(&mut self) -> u32 {
+        core::mem::take(&mut self.released_pty_masters)
+    }
+
     fn release_remote_node(&mut self, node: Node) {
         if let Some(handle) = node.remote_handle() {
-            self.released_remote[handle.mount()] |= 1 << handle.index();
+            let bit = 1 << handle.index();
+            if node.is_pty() && node.pty_slave().is_none() {
+                self.released_pty_masters |= bit;
+            } else {
+                self.released_remote[handle.mount()] |= bit;
+            }
         }
     }
 

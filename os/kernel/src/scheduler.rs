@@ -323,6 +323,7 @@ pub struct Kernel {
     mapped_write_notice: bool,
     deferred_interrupts: u32,
     foreground_group: u32,
+    terminal_sessions: [Option<process::TerminalSession>; MAX_TASKS],
     sleeping: u32,
     // Elapsed-time countdowns, or Unix deadlines for slots in realtime_sleeping.
     sleep_time: [u64; MAX_TASKS],
@@ -363,6 +364,7 @@ impl Kernel {
             mapped_write_notice: false,
             deferred_interrupts: 0,
             foreground_group: 1,
+            terminal_sessions: [None; MAX_TASKS],
             sleeping: 0,
             sleep_time: [0; MAX_TASKS],
             realtime_sleeping: 0,
@@ -551,6 +553,7 @@ impl Kernel {
         }
         self.drop_task_execution(dead);
         self.record_child_exit(dead, status);
+        self.end_terminal_session(dead, false);
 
         if dead == SERVER {
             self.deferred_interrupts = 0;
@@ -1549,6 +1552,7 @@ impl Kernel {
                 self.reply_with_credentials(frame.regs[A], frame.regs[B], &mut transfer)
             }
             (TTY_FOREGROUND, SERVER) => self.terminal_foreground(frame.regs[B]),
+            (dcpu32_os_abi::terminal::CONTROL, SERVER) => self.terminal_control(frame.payload()),
             (TTY_INTERRUPT, SERVER) => self.terminal_interrupt(frame.regs[B]),
             (TTY_READERS, SERVER) => self.terminal_readers(frame.regs[B]),
             (TTY_ACCESS, SERVER) => self.terminal_access(frame.regs[B] as i32),
@@ -3487,6 +3491,44 @@ mod tests {
         assert_eq!(k.foreground_group, child);
         run(&mut k, SERVER, TTY_FOREGROUND, 1, [0; 4]);
         assert_eq!(k.tasks[SERVER].frame.payload(), [child, 1, 0, 0]);
+    }
+
+    #[test]
+    fn terminal_control_authenticates_the_session_and_releases_it_on_exit() {
+        use dcpu32_os_abi::terminal::{ATTACH, CONTROL, GET};
+        let mut kernel = boot();
+        let (leader_slot, leader) = fork(&mut kernel, CLIENT);
+        run(&mut kernel, leader_slot, SETSID, 0, [0; 4]);
+        let (other_slot, other) = fork(&mut kernel, CLIENT);
+        run(&mut kernel, other_slot, SETSID, 0, [0; 4]);
+
+        run(&mut kernel, leader_slot, CONTROL, leader, [ATTACH, 7, 0, 0]);
+        assert_eq!(kernel.tasks[leader_slot].frame.regs[EX], u32::MAX);
+        run(&mut kernel, leader_slot, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, CONTROL, other, [ATTACH, 7, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        run(&mut kernel, SERVER, CONTROL, leader, [ATTACH, 7, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut kernel, SERVER, 3, leader, [0; 4]);
+
+        run(&mut kernel, other_slot, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, CONTROL, other, [ATTACH, 7, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], 1); // EPERM
+        run(&mut kernel, SERVER, CONTROL, other, [GET, 7, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], 25); // ENOTTY
+        run(&mut kernel, SERVER, 3, other, [0; 4]);
+
+        kernel.current = leader_slot;
+        kernel.terminate(ChildStatus::Exited(0));
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, other_slot, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, CONTROL, other, [ATTACH, 7, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut kernel, SERVER, CONTROL, other, [GET, 0, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [7, other, other, 0]);
     }
 
     #[test]

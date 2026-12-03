@@ -428,7 +428,7 @@ impl<D: BlockDevice> Server<'_, D> {
                 unfinished |= bit;
             }
         }
-        self.fs.close_released(self.files.take_closed_remote());
+        self.close_released_files();
         unfinished
     }
 }

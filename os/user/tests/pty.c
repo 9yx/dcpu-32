@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
@@ -30,6 +31,83 @@ static void *check_slave_name(void *payload) {
     char name[TTY_NAME_MAX];
     return ttyname_r(fd, name, sizeof name) == 0 && strncmp(name, "/dev/pts/", 9) == 0
         ? payload : NULL;
+}
+
+static void check_controlling_pty(void) {
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
+    char path[TTY_NAME_MAX];
+    CHECK(ptsname_r(master, path, sizeof path) == 0);
+    int resume[2];
+    CHECK(pipe(resume) == 0);
+    pid_t session = fork();
+    CHECK(session >= 0);
+    if (session == 0) {
+        CHECK(close(master) == 0 && close(resume[1]) == 0);
+        CHECK(setsid() == getpid());
+        int unassociated = open(path, O_RDWR | O_NOCTTY);
+        CHECK(unassociated >= 0 && tcgetsid(unassociated) == -1 && errno == ENOTTY);
+        CHECK(open("/dev/tty", O_RDWR) == -1 && errno == ENXIO);
+        int slave = openat(AT_FDCWD, path, O_RDWR);
+        CHECK(slave >= 0 && tcgetsid(slave) == getsid(0));
+        CHECK(close(unassociated) == 0);
+        CHECK(tcgetpgrp(slave) == getpgrp());
+        char name[TTY_NAME_MAX];
+        CHECK(strcmp(ctermid(name), "/dev/tty") == 0);
+        int alias = open("/dev/tty", O_RDWR | O_NOCTTY);
+        CHECK(alias >= 0 && ttyname_r(alias, name, sizeof name) == 0 && strcmp(name, path) == 0);
+        CHECK(tcgetsid(alias) == getsid(0));
+        CHECK(tcsetpgrp(alias, getppid()) == -1 && errno == EPERM);
+        CHECK(tcsetpgrp(alias, 0) == -1 && errno == EINVAL);
+
+        int end_job[2];
+        CHECK(pipe(end_job) == 0);
+        pid_t job = fork();
+        CHECK(job >= 0);
+        if (job == 0) {
+            char byte;
+            CHECK(close(end_job[1]) == 0);
+            CHECK(tcgetsid(alias) == getsid(0));
+            CHECK(read(end_job[0], &byte, 1) == 1);
+            _Exit(0);
+        }
+        CHECK(close(end_job[0]) == 0 && setpgid(job, job) == 0);
+        CHECK(tcsetpgrp(alias, job) == 0 && tcgetpgrp(slave) == job);
+        CHECK(signal(SIGTTOU, SIG_IGN) != SIG_ERR);
+        CHECK(tcsetpgrp(slave, getpgrp()) == 0);
+        CHECK(write(end_job[1], "x", 1) == 1 && close(end_job[1]) == 0);
+        int status;
+        CHECK(waitpid(job, &status, 0) == job && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+        caught = 0;
+        CHECK(signal(SIGHUP, interrupt_read) != SIG_ERR);
+        CHECK(write(alias, "r", 1) == 1);
+        char byte;
+        CHECK(read(resume[0], &byte, 1) == 1 && byte == 'p');
+        CHECK(caught == 0 && tcgetpgrp(slave) == getpgrp());
+        CHECK(write(alias, "p", 1) == 1);
+        ssize_t count;
+        do {
+            count = read(resume[0], &byte, 1);
+        } while (count == -1 && errno == EINTR);
+        CHECK(count == 1 && caught == SIGHUP);
+        CHECK(tcgetpgrp(slave) == -1 && errno == ENOTTY);
+        CHECK(open("/dev/tty", O_RDWR) == -1 && errno == ENXIO);
+        _Exit(0);
+    }
+
+    CHECK(close(resume[0]) == 0);
+    char byte;
+    CHECK(read(master, &byte, 1) == 1 && byte == 'r');
+    CHECK(tcgetpgrp(master) == -1 && errno == ENOTTY);
+    int duplicate = dup(master);
+    CHECK(duplicate >= 0 && close(master) == 0);
+    CHECK(write(resume[1], "p", 1) == 1);
+    CHECK(read(duplicate, &byte, 1) == 1 && byte == 'p');
+    CHECK(close(duplicate) == 0);
+    CHECK(write(resume[1], "x", 1) == 1 && close(resume[1]) == 0);
+    int status;
+    CHECK(waitpid(session, &status, 0) == session && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static long elapsed_ms(struct timespec start, struct timespec end) {
@@ -201,6 +279,7 @@ static void check_terminal_controls(int master, int slave) {
 }
 
 void _start(void) {
+    check_controlling_pty();
     CHECK(posix_openpt(O_RDONLY) == -1 && errno == EINVAL);
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_CLOFORK);
     CHECK(master >= 0);

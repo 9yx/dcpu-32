@@ -526,6 +526,13 @@ impl Node {
             && crate::pty::PtyId::is_pty_device(stat.st_rdev))
     }
 
+    pub(crate) fn pty_slave(self) -> Option<crate::pty::PtyId> {
+        match self {
+            Self::Remote(stat, _) if self.is_pty() => crate::pty::PtyId::from_slave_device(stat.st_rdev),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_device_mount(self) -> bool {
         matches!(self, Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID)
     }
@@ -758,6 +765,19 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
+    pub(crate) fn close_pty_masters(&mut self, mut masters: u32, mut hangup: impl FnMut(u32)) {
+        let Ok(port) = self.mount(true) else { return; };
+        while masters != 0 {
+            let handle = RemoteHandle::new(masters.trailing_zeros() as usize);
+            masters &= masters - 1;
+            let id = port.pty_control(handle, crate::pty::PtyControl::Name);
+            port.close(handle);
+            if let Ok(id) = id {
+                hangup(id);
+            }
+        }
+    }
+
     pub(crate) fn live_directory(&self, node: Node) -> bool {
         matches!(node, Node::Remote(..)) && !node.is_device_mount()
             && self.remote.as_ref().is_some_and(|port| {
@@ -848,7 +868,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn open(
         &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, flags: u32, mode: u32,
-        live: impl Fn() -> u32, open_terminal: impl FnOnce() -> Result<(), u32>,
+        live: impl Fn() -> u32, open_terminal: impl FnOnce() -> Result<Option<crate::pty::PtyId>, u32>,
     ) -> Result<OpenTarget, u32> {
         let (node, parent, requires_directory, name) = found.parts();
         let create = flags & O_CREAT != 0;
@@ -934,7 +954,17 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                     _ => return Err(EACCES),
                 };
                 if node.terminal_device() == Some(TerminalDevice::Controlling) {
-                    open_terminal()?;
+                    if let Some(slave) = open_terminal()? {
+                        let mut buffer = [0; crate::TTY_NAME_MAX];
+                        let path = &slave.slave_path(&mut buffer)?.to_bytes()[1..];
+                        let port = self.mount(true)?;
+                        let stat = port.stat(path).map_err(|error| if error == ENOENT { ENXIO } else { error })?;
+                        if Node::Remote(stat, None).pty_slave() != Some(slave) {
+                            return Err(ENXIO);
+                        }
+                        let handle = port.open_flags(path, stat, flags)?;
+                        return Ok(OpenTarget::File(Node::Remote(stat, Some(handle.devices()))));
+                    }
                 }
                 let handle = self.mount(true)?.open_flags(path, stat, flags)?;
                 return Ok(OpenTarget::File(Node::Remote(stat, Some(handle.devices()))));
