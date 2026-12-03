@@ -250,9 +250,6 @@ pub fn alarm(seconds: u32) -> u32 {
 
 /// Wait for whole seconds, returning the unslept time rounded up.
 pub fn sleep(seconds: u32) -> u32 {
-    if seconds == 0 {
-        return 0;
-    }
     let request = Timespec::new(i64::from(seconds), 0);
     let mut remaining = request;
     match nanosleep(request, Some(&mut remaining)) {
@@ -308,7 +305,7 @@ pub fn clock_nanosleep(
             };
         }
     }
-    Err(error)
+    crate::pthread::cancellation::checkpoint(Err(error))
 }
 
 pub(crate) fn to_micros(time: Timespec, round_up: bool) -> Result<u64, u32> {

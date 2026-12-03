@@ -388,7 +388,7 @@ pub fn waitpid(pid: i32, options: u32) -> Result<(i32, i32), u32> {
     if reply.status == 0 {
         Ok((reply.words[0] as i32, reply.words[1] as i32))
     } else {
-        Err(reply.words[0])
+        crate::pthread::cancellation::checkpoint(Err(reply.words[0]))
     }
 }
 
@@ -405,7 +405,7 @@ pub fn waitid(idtype: u32, id: u32, options: u32) -> Result<Option<WaitInfo>, u3
     let reply = invoke(dcpu32_os_abi::WAITID, id, [options, idtype, 0, 0]);
     let [pid, code, status, uid] = reply.words;
     if reply.status != 0 {
-        return Err(pid);
+        return crate::pthread::cancellation::checkpoint(Err(pid));
     }
     Ok((pid != 0).then_some(WaitInfo { pid: pid as i32, code, status: status as i32, uid }))
 }

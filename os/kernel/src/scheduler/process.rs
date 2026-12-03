@@ -910,6 +910,9 @@ impl Kernel {
 
     fn wait_for(&mut self, want: WaitTarget, options: u32) {
         let parent = self.current;
+        if self.take_cancellation(parent) {
+            return self.tasks[parent].error(dcpu32_os_abi::process::CANCEL_PENDING);
+        }
         let task = &self.tasks[parent];
         let mut children = false;
         for (slot, child) in self.tasks.iter().enumerate() {

@@ -204,6 +204,9 @@ impl Kernel {
     }
 
     pub(super) fn sleep(&mut self, slot: usize, flags: u32, lo: u32, hi: u32) {
+        if self.take_cancellation(slot) {
+            return self.tasks[slot].error(dcpu32_os_abi::process::CANCEL_PENDING);
+        }
         let value = u64::from(lo) | (u64::from(hi) << 32);
         let duration = match flags {
             0 => value,

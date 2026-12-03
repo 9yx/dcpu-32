@@ -60,12 +60,14 @@ impl Kernel {
             return Ok(());
         }
         self.tasks[slot].cancellation.pending = true;
-        if matches!(self.tasks[slot].state, State::WaitingJoin(_)) && self.take_cancellation(slot) {
+        let blocked_at_point = match self.tasks[slot].state {
+            State::WaitingJoin(_) | State::WaitingChild(..) | State::Sleeping => true,
+            State::WaitingWord(_) => self.word_wait_order.cancelable(slot),
+            _ => false,
+        };
+        if blocked_at_point && self.take_cancellation(slot) {
+            self.clear_delay(slot);
             self.tasks[slot].error(CANCEL_PENDING);
-        } else if matches!(self.tasks[slot].state, State::WaitingWord(_))
-            && self.word_wait_order.cancelable(slot) && self.take_cancellation(slot)
-        {
-            self.finish_word_wait(slot, CANCEL_PENDING);
         }
         Ok(())
     }
@@ -131,5 +133,45 @@ mod tests {
         kernel.cancellation_call(CLIENT, CANCEL_TEST, 0);
         assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], CANCEL_PENDING);
         assert!(kernel.tasks[4].join == JoinStatus::Joinable);
+    }
+
+    #[test]
+    fn cancel_process_wait_leaves_the_child_for_another_waiter() {
+        use crate::scheduler::ChildStatus;
+
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
+        let (waiter, child) = (3, 4);
+        let parent = kernel.tasks[CLIENT].process_id;
+        kernel.tasks[waiter].process_id = parent;
+        kernel.tasks[child].parent = parent;
+        let id = kernel.tasks[child].pid;
+        kernel.current = waiter;
+        kernel.waitpid(id as i32, 0);
+        assert!(matches!(kernel.tasks[waiter].state, State::WaitingChild(..)));
+        kernel.cancellation_call(CLIENT, CANCEL_REQUEST, kernel.tasks[waiter].pid);
+        assert_eq!(kernel.tasks[waiter].frame.payload()[0], CANCEL_PENDING);
+        assert_eq!(kernel.tasks[waiter].state, State::Ready);
+        assert_eq!(kernel.tasks[child].state, State::Ready);
+
+        kernel.tasks[child].state = State::Zombie(ChildStatus::Exited(23));
+        kernel.current = CLIENT;
+        kernel.waitpid(id as i32, 0);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[..2], [id, 23 << 8]);
+    }
+
+    #[test]
+    fn cancel_absolute_sleep_disarms_its_clock() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
+        let sleeper = 3;
+        kernel.tasks[sleeper].process_id = kernel.tasks[CLIENT].process_id;
+        kernel.sleep(sleeper, 2, 0, u32::MAX);
+        let mask = 1 << sleeper;
+        assert_eq!(kernel.realtime_sleeping & mask, mask);
+        kernel.cancellation_call(CLIENT, CANCEL_REQUEST, kernel.tasks[sleeper].pid);
+        assert_eq!(kernel.tasks[sleeper].frame.payload()[0], CANCEL_PENDING);
+        assert_eq!(kernel.sleeping & mask, 0);
+        assert_eq!(kernel.realtime_sleeping & mask, 0);
     }
 }
