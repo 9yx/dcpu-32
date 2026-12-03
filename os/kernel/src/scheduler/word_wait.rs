@@ -1,7 +1,10 @@
 //! Scheduler policy for blocking on a validated user word.
 
 use super::{BufferOperation, Kernel, State, EFAULT, EINVAL, MAX_TASKS};
-use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{CANCELABLE_CONDITION, MONOTONIC, NO_DEADLINE, REALTIME, SEM_CONTENDED}};
+use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{
+    CANCELABLE_CONDITION, CANCELABLE_ROBUST_RELEASE, MONOTONIC, NO_DEADLINE, REALTIME, ROBUST_CHECK,
+    ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD, SEM_CONTENDED, WAIT_ROBUST, WAIT_SEMAPHORE,
+}, task_slot};
 
 pub(super) const ETIMEDOUT: u32 = 110;
 const EOVERFLOW: u32 = 75;
@@ -10,6 +13,7 @@ pub(super) struct WaitOrder {
     sequence: u64,
     arrived: [u64; MAX_TASKS],
     semaphore_addresses: [Option<u32>; MAX_TASKS],
+    robust_owners: [u32; MAX_TASKS],
     cancelable: u32,
 }
 
@@ -17,20 +21,28 @@ enum WaitKind {
     Ordinary,
     Condition,
     Semaphore(u32),
+    Robust(u32),
 }
 
 impl WaitKind {
     fn cancelable(&self) -> bool {
-        !matches!(self, Self::Ordinary)
+        matches!(self, Self::Condition | Self::Semaphore(_))
     }
 }
 
 impl WaitOrder {
-    pub const EMPTY: Self = Self { sequence: 0, arrived: [0; MAX_TASKS], semaphore_addresses: [None; MAX_TASKS], cancelable: 0 };
+    pub const EMPTY: Self = Self {
+        sequence: 0, arrived: [0; MAX_TASKS], semaphore_addresses: [None; MAX_TASKS],
+        robust_owners: [0; MAX_TASKS], cancelable: 0,
+    };
 
     fn enqueue(&mut self, slot: usize, kind: WaitKind) {
         self.arrived[slot] = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
+        self.robust_owners[slot] = match kind {
+            WaitKind::Robust(owner) => owner,
+            _ => 0,
+        };
         self.cancelable = (self.cancelable & !(1 << slot)) | (u32::from(kind.cancelable()) << slot);
         self.semaphore_addresses[slot] = match kind {
             WaitKind::Semaphore(address) => Some(address),
@@ -54,11 +66,14 @@ impl WaitOrder {
 impl Kernel {
     pub(super) fn wait_word(
         &mut self, slot: usize, address: u32, [expected, clock, lo, hi]: [u32; 4],
-        semaphore: bool,
+        operation: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
+        let robust = operation == WAIT_ROBUST;
+        let check_only = robust && clock == ROBUST_CHECK;
+        let semaphore = operation == WAIT_SEMAPHORE;
         let deadline = u64::from(lo) | (u64::from(hi) << 32);
-        let delay = match self.word_delay(clock, deadline) {
+        let delay = match self.word_delay(if check_only { NO_DEADLINE } else { clock }, deadline) {
             Ok(delay) => delay,
             Err(errno) => return self.tasks[slot].error(errno),
         };
@@ -69,7 +84,23 @@ impl Kernel {
         }) {
             return self.tasks[slot].error(errno);
         }
-        let kind = if semaphore { WaitKind::Semaphore(address) } else { WaitKind::Ordinary };
+        let kind = if robust {
+            let owner = expected & i32::MAX as u32;
+            if !task_slot(owner).is_some_and(|index| {
+                self.tasks[index].pid == owner && self.tasks[index].thread_alive()
+            }) {
+                return self.tasks[slot].error(ROBUST_OWNER_DEAD);
+            }
+            if check_only {
+                self.tasks[slot].frame.complete(0, 0, [0; 4]);
+                return;
+            }
+            WaitKind::Robust(owner)
+        } else if semaphore {
+            WaitKind::Semaphore(address)
+        } else {
+            WaitKind::Ordinary
+        };
         self.park_on_word(slot, physical, clock, deadline, delay, kind);
     }
 
@@ -80,7 +111,7 @@ impl Kernel {
         let result = (|| {
             let kind = match flags {
                 0 => WaitKind::Ordinary,
-                CANCELABLE_CONDITION => WaitKind::Condition,
+                CANCELABLE_CONDITION | CANCELABLE_ROBUST_RELEASE => WaitKind::Condition,
                 _ => return Err(EINVAL),
             };
             let root = self.tasks[slot].frame.root;
@@ -98,7 +129,9 @@ impl Kernel {
             if !keep_mutex {
                 let mut released = 0;
                 transfer(BufferOperation::ReleaseWord {
-                    root, address: release, expected, physical: &mut released,
+                    root, address: release, expected,
+                    replacement: if flags == CANCELABLE_ROBUST_RELEASE { ROBUST_NOT_RECOVERABLE } else { 0 },
+                    physical: &mut released,
                 })?;
                 // No other task can run between release and registration.
                 self.wake_word_waiters(slot, released, u32::MAX);
@@ -181,13 +214,15 @@ impl Kernel {
     }
 
     pub(super) fn wake_word(
-        &mut self, slot: usize, address: u32, limit: u32, release: Option<u32>,
+        &mut self, slot: usize, address: u32, limit: u32, release: Option<(u32, u32)>,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let mut physical = 0;
         let root = self.tasks[slot].frame.root;
         let operation = match release {
-            Some(expected) => BufferOperation::ReleaseWord { root, address, expected, physical: &mut physical },
+            Some((expected, replacement @ (0 | ROBUST_NOT_RECOVERABLE))) =>
+                BufferOperation::ReleaseWord { root, address, expected, replacement, physical: &mut physical },
+            Some(_) => return self.tasks[slot].error(EINVAL),
             None => BufferOperation::ResolveWord { root, address, expected: None, physical: &mut physical },
         };
         if let Err(errno) = transfer(operation) {
@@ -222,6 +257,16 @@ impl Kernel {
             .filter(|&waiter| self.tasks[waiter].state == State::WaitingWord(physical)
                 && self.word_wait_order.semaphore(waiter) == semaphore)
             .max_by_key(|&waiter| (self.tasks[waiter].scheduling.priority, self.word_wait_order.age(waiter)))
+    }
+
+    pub(super) fn wake_robust_waiters(&mut self, owner: u32) {
+        if owner == 0 { return; }
+        for slot in 0..self.slot_end {
+            if self.word_wait_order.robust_owners[slot] == owner && matches!(self.tasks[slot].state, State::WaitingWord(_)) {
+                self.finish_word_wait(slot, 0);
+                self.realtime_tail(slot);
+            }
+        }
     }
 
     pub(super) fn finish_word_wait(&mut self, slot: usize, errno: u32) {

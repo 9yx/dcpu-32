@@ -26,7 +26,7 @@ pub enum BufferOperation<'a> {
     Copy(BufferCopy),
     ReadUser { root: u32, address: u32, output: &'a mut [u8] },
     ResolveWord { root: u32, address: u32, expected: Option<u32>, physical: &'a mut u32 },
-    ReleaseWord { root: u32, address: u32, expected: u32, physical: &'a mut u32 },
+    ReleaseWord { root: u32, address: u32, expected: u32, replacement: u32, physical: &'a mut u32 },
     WriteUser { root: u32, address: u32, bytes: &'a [u8] },
     CountUserPages { root: u32, output: &'a mut u32 },
     SharedMappingLeases { root: u32, address: u32, length: u32, invalidate: bool, output: &'a mut u64 },

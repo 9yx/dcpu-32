@@ -10,7 +10,8 @@ pub const WAKE_WORD: u32 = 82;
 /// B returns the generation-sensitive identity of the calling task.
 pub const CURRENT_TASK_ID: u32 = 91;
 /// A is the word address, B the expected value. Clear the matching word and
-/// wake all its waiters in one trap. A mismatch returns EAGAIN without waking.
+/// wake all its waiters in one trap. C can specify ROBUST_NOT_RECOVERABLE instead of zero.
+/// A mismatch returns EAGAIN without waking.
 pub const RELEASE_WORD: u32 = 92;
 /// A points to six words: wait address, release address, expected release
 /// value, deadline clock and absolute microseconds (low and high).
@@ -21,6 +22,8 @@ pub const WAIT_WORD_RELEASE: u32 = 93;
 /// B flag for condition waits. ECANCELED also indicates that the release completed.
 /// A zero release address with this flag waits without unlocking a recursive mutex.
 pub const CANCELABLE_CONDITION: u32 = 1;
+/// Like CANCELABLE_CONDITION, with a robust mutex released as unrecoverable.
+pub const CANCELABLE_ROBUST_RELEASE: u32 = 3;
 
 /// A is the semaphore word address. C, X and Y carry the clock and deadline.
 /// A successful return delivers one token directly from POST_SEMAPHORE.
@@ -30,6 +33,14 @@ pub const WAIT_SEMAPHORE: u32 = 107;
 /// Deliver one token to a waiting task or increment the available count.
 pub const POST_SEMAPHORE: u32 = 108;
 pub const SEM_CONTENDED: u32 = 1 << 31;
+
+/// Like WAIT_WORD. The low 31 bits of B identify the mutex owner.
+/// C = ROBUST_CHECK checks the owner without sleeping. A dead owner returns EOWNERDEAD.
+pub const WAIT_ROBUST: u32 = 110;
+pub const ROBUST_CHECK: u32 = u32::MAX;
+/// No allocated task ID can produce this word, including with the waiter bit set.
+pub const ROBUST_NOT_RECOVERABLE: u32 = u32::MAX;
+pub const ROBUST_OWNER_DEAD: u32 = 130;
 
 pub const NO_DEADLINE: u32 = 0;
 pub const MONOTONIC: u32 = 1;

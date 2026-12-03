@@ -611,6 +611,7 @@ impl Kernel {
         self.release_join_claims(id);
         if id == process {
             // The PID still owns the address space, arguments, clocks and timers.
+            self.wake_robust_waiters(id);
             self.clear_delay(slot);
             self.deferred_interrupts &= !(1 << slot);
             self.close_calls(slot, id);
@@ -704,6 +705,7 @@ impl Kernel {
     }
 
     fn drop_task_execution(&mut self, slot: usize) {
+        self.wake_robust_waiters(self.tasks[slot].pid);
         self.delete_task_timers(slot);
         self.clear_delay(slot);
         self.alarming &= !(1 << slot);
@@ -1636,11 +1638,10 @@ impl Kernel {
             (dcpu32_os_abi::CLOCK_SLEEP_US, caller) if !self.is_service(caller) => {
                 self.sleep(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
             }
-            (op @ (dcpu32_os_abi::sync::WAIT_WORD | dcpu32_os_abi::sync::WAIT_SEMAPHORE), caller)
+            (op @ (dcpu32_os_abi::sync::WAIT_WORD | dcpu32_os_abi::sync::WAIT_SEMAPHORE | dcpu32_os_abi::sync::WAIT_ROBUST), caller)
                 if !self.is_service(caller) =>
             {
-                self.wait_word(caller, frame.regs[A], frame.payload(),
-                               op == dcpu32_os_abi::sync::WAIT_SEMAPHORE, &mut transfer);
+                self.wait_word(caller, frame.regs[A], frame.payload(), op, &mut transfer);
             }
             (dcpu32_os_abi::sync::POST_SEMAPHORE, caller) if !self.is_service(caller) => {
                 self.post_semaphore(caller, frame.regs[A], frame.regs[B], &mut transfer);
@@ -1649,7 +1650,7 @@ impl Kernel {
                 self.wake_word(caller, frame.regs[A], frame.regs[B], None, &mut transfer);
             }
             (dcpu32_os_abi::sync::RELEASE_WORD, caller) if !self.is_service(caller) => {
-                self.wake_word(caller, frame.regs[A], u32::MAX, Some(frame.regs[B]), &mut transfer);
+                self.wake_word(caller, frame.regs[A], u32::MAX, Some((frame.regs[B], frame.regs[C])), &mut transfer);
             }
             (dcpu32_os_abi::sync::CURRENT_TASK_ID, caller) if !self.is_service(caller) => {
                 let task = &mut self.tasks[caller];

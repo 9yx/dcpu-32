@@ -19,6 +19,16 @@ pub unsafe extern "C" fn pthread_mutexattr_destroy(attr: *mut MutexAttr) -> c_in
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_getrobust(attr: *const MutexAttr, robust: *mut c_int) -> c_int {
+    status(unsafe { get_attr(attr, robust, MutexAttr::robust) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_setrobust(attr: *mut MutexAttr, robust: c_int) -> c_int {
+    status(unsafe { attr.as_mut() }.ok_or(EINVAL).and_then(|attr| attr.set_robust(robust as u32)))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn pthread_mutexattr_gettype(attr: *const MutexAttr, kind: *mut c_int) -> c_int {
     status(unsafe { get_attr(attr, kind, MutexAttr::kind) })
 }
@@ -63,6 +73,11 @@ pub unsafe extern "C" fn pthread_mutex_init(mutex: *mut Mutex, attr: *const Mute
     if mutex.is_null() { return EINVAL as c_int; }
     let attr = unsafe { attr.as_ref() }.copied().unwrap_or(MutexAttr::DEFAULT);
     status(Mutex::with_attr(attr).map(|value| unsafe { mutex.write(value) }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutex_consistent(mutex: *mut Mutex) -> c_int {
+    status(unsafe { mutex.as_ref() }.ok_or(EINVAL).and_then(Mutex::consistent))
 }
 
 #[no_mangle]

@@ -71,5 +71,7 @@ int *__dcpu_errno_location(void);
 #define EALREADY 114
 #define EINPROGRESS 115
 #define ECANCELED 125
+#define EOWNERDEAD 130
+#define ENOTRECOVERABLE 131
 
 #endif

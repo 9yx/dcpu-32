@@ -1,6 +1,6 @@
 //! POSIX condition variables backed by the scheduler's wait-word queue.
 use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
-use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{CANCELABLE_CONDITION, NO_DEADLINE, WAIT_WORD_RELEASE, WAKE_WORD}};
+use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{CANCELABLE_CONDITION, CANCELABLE_ROBUST_RELEASE, NO_DEADLINE, WAIT_WORD_RELEASE, WAKE_WORD}};
 
 use super::{absolute_micros, word_clock, Mutex, DESTROYED, MUTEX_RECURSIVE, PROCESS_PRIVATE, PROCESS_SHARED, WAITERS};
 use crate::{
@@ -120,7 +120,7 @@ impl CondWait {
 
     fn wait_until(self, mutex: &Mutex, clock: u32, deadline: u64) -> Result<(), u32> {
         let owner = mutex.owner_id()?;
-        let recursive = mutex.kind == MUTEX_RECURSIVE && mutex.depth.load(Ordering::Relaxed) > 1;
+        let recursive = mutex.kind() == MUTEX_RECURSIVE && mutex.depth() > 1;
         let result = loop {
             let state = mutex.owner.load(Ordering::Relaxed);
             if state == DESTROYED { return Err(EINVAL); }
@@ -131,7 +131,12 @@ impl CondWait {
                 clock, deadline as u32, (deadline >> 32) as u32,
             ];
             compiler_fence(Ordering::Release);
-            let reply = invoke(WAIT_WORD_RELEASE, request.as_ptr() as u32, [CANCELABLE_CONDITION, 0, 0, 0]);
+            let flags = if !recursive && mutex.release_value() != 0 {
+                CANCELABLE_ROBUST_RELEASE
+            } else {
+                CANCELABLE_CONDITION
+            };
+            let reply = invoke(WAIT_WORD_RELEASE, request.as_ptr() as u32, [flags, 0, 0, 0]);
             match (reply.status, reply.words[0]) {
                 (0, _) | (_, EINTR) => break Ok(()),
                 (_, error @ (ETIMEDOUT | CANCEL_PENDING)) => break Err(error),
@@ -141,9 +146,10 @@ impl CondWait {
                 (_, errno) => return Err(errno),
             }
         };
-        if !recursive {
-            mutex.lock()?;
+        let reacquired = if recursive { Ok(()) } else { mutex.lock() };
+        if result == Err(CANCEL_PENDING) {
+            return super::cancellation::checkpoint(result);
         }
-        super::cancellation::checkpoint(result)
+        reacquired.and(result)
     }
 }

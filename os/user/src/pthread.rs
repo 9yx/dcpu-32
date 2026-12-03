@@ -1,16 +1,24 @@
 //! POSIX mutex state and its wait-word transport.
 use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
-use dcpu32_os_abi::sync::{CURRENT_TASK_ID, MONOTONIC, NO_DEADLINE, REALTIME, RELEASE_WORD, WAIT_WORD};
+use dcpu32_os_abi::sync::{
+    CURRENT_TASK_ID, MONOTONIC, NO_DEADLINE, REALTIME, RELEASE_WORD, ROBUST_CHECK,
+    ROBUST_NOT_RECOVERABLE, WAIT_ROBUST, WAIT_WORD,
+};
 
 use crate::{
     time::{absolute_micros, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME},
     transport::{invoke, word_call},
-    EAGAIN, EBUSY, EDEADLK, EINTR, EINVAL, EIO, ENOTSUP, EPERM,
+    EAGAIN, EBUSY, EDEADLK, EINTR, EINVAL, EIO, ENOTRECOVERABLE, ENOTSUP, EOWNERDEAD, EPERM,
 };
 
 pub const MUTEX_NORMAL: u32 = 0;
 pub const MUTEX_ERRORCHECK: u32 = 1;
 pub const MUTEX_RECURSIVE: u32 = 2;
+pub const MUTEX_STALLED: u32 = 0;
+pub const MUTEX_ROBUST: u32 = 1;
+const ATTR_ROBUST: u32 = 2;
+const ROBUST_KIND: u32 = 4;
+const INCONSISTENT: u32 = 1 << 31;
 pub const PROCESS_PRIVATE: u32 = 0;
 pub const PROCESS_SHARED: u32 = 1;
 pub const PRIO_NONE: u32 = 0;
@@ -248,7 +256,7 @@ impl MutexAttr {
     pub const DEFAULT: Self = Self { kind: MUTEX_NORMAL, shared: PROCESS_PRIVATE };
 
     fn validate(&self) -> Result<(), u32> {
-        if self.kind <= MUTEX_RECURSIVE && self.shared <= PROCESS_SHARED { Ok(()) } else { Err(EINVAL) }
+        if self.kind <= MUTEX_RECURSIVE && self.shared <= (PROCESS_SHARED | ATTR_ROBUST) { Ok(()) } else { Err(EINVAL) }
     }
 
     pub fn kind(&self) -> Result<u32, u32> {
@@ -263,13 +271,24 @@ impl MutexAttr {
     }
 
     pub fn process_shared(&self) -> Result<u32, u32> {
-        self.validate().map(|()| self.shared)
+        self.validate().map(|()| self.shared & PROCESS_SHARED)
     }
 
     pub fn set_process_shared(&mut self, shared: u32) -> Result<(), u32> {
         self.validate()?;
         if shared > PROCESS_SHARED { return Err(EINVAL); }
-        self.shared = shared;
+        self.shared = (self.shared & ATTR_ROBUST) | shared;
+        Ok(())
+    }
+
+    pub fn robust(&self) -> Result<u32, u32> {
+        self.validate().map(|()| u32::from(self.shared & ATTR_ROBUST != 0))
+    }
+
+    pub fn set_robust(&mut self, robust: u32) -> Result<(), u32> {
+        self.validate()?;
+        if robust > MUTEX_ROBUST { return Err(EINVAL); }
+        self.shared = (self.shared & PROCESS_SHARED) | robust * ATTR_ROBUST;
         Ok(())
     }
 
@@ -321,17 +340,82 @@ impl Mutex {
     }
 
     pub fn with_attr(attr: MutexAttr) -> Result<Self, u32> {
-        let kind = attr.kind()?;
+        let kind = attr.kind()? | attr.robust()? * ROBUST_KIND;
         Ok(Self { kind, ..Self::new() })
     }
 
     pub fn destroy(&self) -> Result<(), u32> {
-        self.owner.compare_exchange(0, DESTROYED, Ordering::AcqRel, Ordering::Relaxed)
+        let state = self.owner.load(Ordering::Relaxed);
+        if state != 0 && state != ROBUST_NOT_RECOVERABLE {
+            return Err(if state == DESTROYED { EINVAL } else { EBUSY });
+        }
+        self.owner.compare_exchange(state, DESTROYED, Ordering::AcqRel, Ordering::Relaxed)
             .map(|_| ()).map_err(|state| if state == DESTROYED { EINVAL } else { EBUSY })
     }
 
     pub fn try_lock(&self) -> Result<(), u32> {
-        self.attempt(self.owner_id()?, false)
+        let owner = self.owner_id()?;
+        self.try_acquire(owner, false)
+    }
+
+    pub fn consistent(&self) -> Result<(), u32> {
+        if !self.robust() || self.owner.load(Ordering::Relaxed) & !WAITERS != self.owner_id()? {
+            return Err(EINVAL);
+        }
+        let depth = self.depth.load(Ordering::Relaxed);
+        if depth & INCONSISTENT == 0 { return Err(EINVAL); }
+        self.depth.store(depth & !INCONSISTENT, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn kind(&self) -> u32 {
+        self.kind & !ROBUST_KIND
+    }
+
+    fn robust(&self) -> bool {
+        self.kind & ROBUST_KIND != 0
+    }
+
+    fn depth(&self) -> u32 {
+        let depth = self.depth.load(Ordering::Relaxed);
+        if self.robust() { depth & !INCONSISTENT } else { depth }
+    }
+
+    fn release_value(&self) -> u32 {
+        if self.robust() && self.depth.load(Ordering::Relaxed) & INCONSISTENT != 0 {
+            ROBUST_NOT_RECOVERABLE
+        } else {
+            0
+        }
+    }
+
+    fn try_acquire(&self, owner: u32, blocking: bool) -> Result<(), u32> {
+        loop {
+            let state = self.owner.load(Ordering::Relaxed);
+            match self.attempt(owner, blocking) {
+                Err(EBUSY) if self.robust() => (),
+                result => return result,
+            }
+            if state == 0 { continue; }
+            match word_call(&self.owner, WAIT_ROBUST, [state, ROBUST_CHECK, 0, 0]) {
+                Err(EAGAIN) => (),
+                Err(EOWNERDEAD) => match self.recover(state, owner) {
+                    Err(EAGAIN) => (),
+                    result => return result,
+                },
+                Ok(()) => return Err(EBUSY),
+                Err(errno) => return Err(errno),
+            }
+        }
+    }
+
+    fn recover(&self, dead: u32, owner: u32) -> Result<(), u32> {
+        if dead == ROBUST_NOT_RECOVERABLE { return Err(ENOTRECOVERABLE); }
+        if dead == DESTROYED { return Err(EINVAL); }
+        self.owner.compare_exchange(dead, owner | dead & WAITERS, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| EAGAIN)?;
+        self.depth.store(INCONSISTENT | 1, Ordering::Relaxed);
+        Err(EOWNERDEAD)
     }
 
     pub fn lock(&self) -> Result<(), u32> {
@@ -356,25 +440,27 @@ impl Mutex {
     fn attempt(&self, owner: u32, blocking: bool) -> Result<(), u32> {
         match self.owner.compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed) {
             Ok(_) => {
-                if self.kind == MUTEX_RECURSIVE {
+                if self.robust() || self.kind() == MUTEX_RECURSIVE {
                     self.depth.store(1, Ordering::Relaxed);
                 }
                 Ok(())
             }
             Err(DESTROYED) => Err(EINVAL),
-            Err(state) if state & !WAITERS == owner && self.kind == MUTEX_RECURSIVE => {
+            Err(ROBUST_NOT_RECOVERABLE) => Err(ENOTRECOVERABLE),
+            Err(state) if state & !WAITERS == owner && self.kind() == MUTEX_RECURSIVE => {
+                if self.robust() && self.depth() == INCONSISTENT - 1 { return Err(EAGAIN); }
                 let depth = self.depth.load(Ordering::Relaxed).checked_add(1).ok_or(EAGAIN)?;
                 self.depth.store(depth, Ordering::Relaxed);
                 Ok(())
             }
-            Err(state) if state & !WAITERS == owner && self.kind == MUTEX_ERRORCHECK && blocking => Err(EDEADLK),
+            Err(state) if state & !WAITERS == owner && self.kind() == MUTEX_ERRORCHECK && blocking => Err(EDEADLK),
             Err(_) => Err(EBUSY),
         }
     }
 
     fn acquire(&self, clock: u32, deadline: Option<Timespec>) -> Result<(), u32> {
         let owner = self.owner_id()?;
-        match self.attempt(owner, true) {
+        match self.try_acquire(owner, true) {
             Err(EBUSY) => (),
             result => return result,
         }
@@ -397,8 +483,13 @@ impl Mutex {
             if self.owner.compare_exchange(state, marked, Ordering::Relaxed, Ordering::Relaxed).is_err() {
                 continue;
             }
-            match word_call(&self.owner, WAIT_WORD, [marked, clock, deadline as u32, (deadline >> 32) as u32]) {
+            let operation = if self.robust() { WAIT_ROBUST } else { WAIT_WORD };
+            match word_call(&self.owner, operation, [marked, clock, deadline as u32, (deadline >> 32) as u32]) {
                 Ok(()) | Err(EAGAIN | EINTR) => (),
+                Err(EOWNERDEAD) if self.robust() => match self.recover(marked, owner) {
+                    Err(EAGAIN) => (),
+                    result => return result,
+                },
                 Err(errno) => return Err(errno),
             }
         }
@@ -413,18 +504,16 @@ impl Mutex {
         if state & !WAITERS != owner {
             return Err(EPERM);
         }
-        if self.kind == MUTEX_RECURSIVE {
-            let depth = self.depth.load(Ordering::Relaxed);
-            if depth > 1 {
-                self.depth.store(depth - 1, Ordering::Relaxed);
-                return Ok(());
-            }
+        if self.kind() == MUTEX_RECURSIVE && self.depth() > 1 {
+            self.depth.fetch_sub(1, Ordering::Relaxed);
+            return Ok(());
         }
-        match self.owner.compare_exchange(owner, 0, Ordering::Release, Ordering::Relaxed) {
+        let release = self.release_value();
+        match self.owner.compare_exchange(owner, release, Ordering::Release, Ordering::Relaxed) {
             Ok(_) => Ok(()),
             Err(state) if state == owner | WAITERS => {
                 compiler_fence(Ordering::Release);
-                word_call(&self.owner, RELEASE_WORD, [state, 0, 0, 0])
+                word_call(&self.owner, RELEASE_WORD, [state, release, 0, 0])
             }
             Err(_) => Err(EPERM),
         }
