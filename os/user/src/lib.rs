@@ -85,6 +85,7 @@ mod ndbm;
 pub mod utmpx;
 mod protocol;
 pub mod select;
+pub mod wordexp;
 pub mod socket;
 pub mod stat;
 pub mod statvfs;

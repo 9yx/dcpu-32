@@ -92,8 +92,8 @@ impl Operator {
     }
 }
 
-pub(super) fn evaluate(text: &[u8], variables: &mut Bindings<'_>) -> Result<i32, Error> {
-    let mut parser = Parser { tail: text, variables };
+pub(super) fn evaluate(text: &[u8], variables: &mut Bindings<'_>, require_defined: bool) -> Result<i32, Error> {
+    let mut parser = Parser { tail: text, variables, require_defined };
     let value = parser.expression(ASSIGNMENT, true, 0)?;
     if !parser.tail.trim_ascii().is_empty() {
         return Err(Error::Arithmetic);
@@ -103,6 +103,7 @@ pub(super) fn evaluate(text: &[u8], variables: &mut Bindings<'_>) -> Result<i32,
 
 struct Parser<'text, 'borrow, 'env> {
     tail: &'text [u8],
+    require_defined: bool,
     variables: &'borrow mut Bindings<'env>,
 }
 
@@ -221,7 +222,11 @@ impl<'text> Parser<'text, '_, '_> {
             Value::Integer(n) => Ok(n),
             Value::Variable(name) => {
                 let view = self.variables.view();
-                let digits = view.value(name).unwrap_or_default().trim_ascii();
+                let value = view.value(name);
+                if value.is_none() && self.require_defined {
+                    return Err(Error::BadValue);
+                }
+                let digits = value.unwrap_or_default().trim_ascii();
                 if digits.is_empty() { Ok(0) } else { integer(digits) }
             }
         }
@@ -282,7 +287,7 @@ mod tests {
             (b"1 ? 8 : 0 ? 2 : 9", 8),
             (b"0 ? 8 : 0 ? 2 : 9", 9),
         ] {
-            assert_eq!(evaluate(text, &mut bindings), Ok(expected), "{text:?}");
+            assert_eq!(evaluate(text, &mut bindings, false), Ok(expected), "{text:?}");
         }
         assert_eq!(signed_decimal(i32::MIN, &mut [0; 11]), b"-2147483648");
     }
@@ -306,13 +311,13 @@ mod tests {
             (b"0 ? bad : (x >>= 1)", 8),
             (b"x + y + unset", 15),
         ] {
-            assert_eq!(evaluate(text, &mut bindings), Ok(expected), "{text:?}");
+            assert_eq!(evaluate(text, &mut bindings, false), Ok(expected), "{text:?}");
         }
         for text in [
             b"bad".as_slice(), b"1 || 08", b"1 || (1 = 2)", b"x / 0", b"x << -1",
             b"1 ? 2", b"++x", b"1 2", b"0x", b"\"1\"", b"",
         ] {
-            assert_eq!(evaluate(text, &mut bindings), Err(Error::Arithmetic), "{text:?}");
+            assert_eq!(evaluate(text, &mut bindings, false), Err(Error::Arithmetic), "{text:?}");
         }
         assert_eq!(bindings.view().value(b"x"), Some(b"8".as_slice()));
     }

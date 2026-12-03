@@ -42,6 +42,9 @@ pub(super) const REDIRECT_FDS: usize = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Syntax,
+    BadCharacter,
+    BadValue,
+    CommandSubstitution,
     Arithmetic,
     Capture,
     Interrupted,
@@ -891,6 +894,11 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
             if byte == 0 {
                 return Err(Error::Syntax);
             }
+            if self.expansion.wordexp.is_some() && mode.depth == 0 && quote == 0
+                && matches!(byte, b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')' | b'{' | b'}')
+            {
+                return Err(Error::BadCharacter);
+            }
             let end = if mode.depth == 0 { word_break(byte) } else { byte == b'}' };
             if quote == 0 && end {
                 break;
@@ -1071,7 +1079,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
             }
             _ => {
                 let mut buffer = [0; 10];
-                if let Some(value) = expansion.scalar(parameter, &mut buffer) {
+                if let Some(value) = expansion.required_scalar(parameter, &mut buffer)? {
                     Self::value(data, &mut self.used, fields, value, ifs)?;
                 }
             }

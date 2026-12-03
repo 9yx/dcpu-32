@@ -6,6 +6,7 @@ mod exec;
 mod evaluate;
 mod command;
 mod read;
+mod wordexp;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{directory, pathname};
 use super::foreground::{self, Launch, Terminal};
@@ -144,6 +145,9 @@ fn prepare_stdin() -> Result<(), u32> {
 
 pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut args = start.operands().peekable();
+    if args.next_if_eq(&dcpu32_user::wordexp::HELPER_OPTION).is_some() {
+        return wordexp::run(environment, args);
+    }
     let initial_name = start.name().unwrap_or(NAME);
     let mut noclobber = false;
     let mut noglob = false;
@@ -291,7 +295,7 @@ impl Shell<'_> {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.parameters.view(),
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
-            pipefail: self.pipefail, checking: false,
+            pipefail: self.pipefail, checking: false, wordexp: None,
             variables,
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
             user_home: Some(if evaluate {
@@ -735,7 +739,9 @@ impl Shell<'_> {
             Error::Capture => b"cannot capture command output".as_slice(),
             Error::Parameter => return !interactive,
             Error::Readonly => b"readonly variable".as_slice(),
-            Error::Syntax => b"syntax error".as_slice(),
+            Error::Syntax | Error::BadCharacter => b"syntax error".as_slice(),
+            Error::BadValue => b"undefined shell variable",
+            Error::CommandSubstitution => b"command substitution is disabled",
             Error::Arithmetic => b"invalid arithmetic expression",
             Error::Incomplete | Error::EscapedNewline => b"syntax error: unexpected end of input",
             Error::Limit => b"command exceeds shell limits",

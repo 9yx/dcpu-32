@@ -1,6 +1,6 @@
 //! Braced parameter references, length and POSIX pattern removal.
 use super::{
-    name_byte, pattern::{self, Pattern}, Error, Fields, Lexer, WordMode, QUOTE_BYTES,
+    name_byte, pattern::{self, Pattern}, Error, Fields, Lexer, WordMode,
 };
 use crate::shell::parameters::decimal;
 
@@ -33,7 +33,7 @@ impl Lexer<'_, '_, '_> {
                 let key = &rest[..len];
                 let length = match key {
                     b"@" | b"*" => self.expansion.values.len(),
-                    _ => self.expansion.scalar(key, &mut value_buffer).map_or(0, <[u8]>::len),
+                    _ => self.expansion.required_scalar(key, &mut value_buffer)?.map_or(0, <[u8]>::len),
                 };
                 let value = decimal(length as u32, &mut value_buffer);
                 Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;
@@ -60,7 +60,7 @@ impl Lexer<'_, '_, '_> {
                 let longest = self.peek() == Some(operator);
                 self.at += usize::from(longest);
                 let start = self.used;
-                let mut pattern_bits = [0; QUOTE_BYTES];
+                let mut pattern_bits = [0; dcpu32_user::wordexp::MAX_BYTES.div_ceil(8)];
 
                 // Expand at the end of the output area, then reclaim that space.
                 self.word_until(data, Some(&mut pattern_bits), None, WordMode { depth: depth + 1, ..WordMode::TOKEN })?;
@@ -69,7 +69,7 @@ impl Lexer<'_, '_, '_> {
                 }
                 self.at += 1;
                 let pattern = Pattern::new(&data[..self.used], &pattern_bits).slice(start, self.used);
-                let value = self.expansion.scalar(key, &mut value_buffer).unwrap_or_default();
+                let value = self.expansion.required_scalar(key, &mut value_buffer)?.unwrap_or_default();
                 let value = pattern::remove(pattern, value, operator == b'#', longest);
                 self.used = start;
                 Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;

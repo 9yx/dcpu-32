@@ -9,9 +9,9 @@ use super::{path_arguments, PathLookup, Token, Word};
 
 // The process-entry ABI admits 128 arguments and 4096 bytes of argv/envp.
 #[cfg(any(target_arch = "dcpu32", test))]
-const ITEM_COUNT: usize = 128;
+const ITEM_COUNT: usize = dcpu32_user::wordexp::MAX_WORDS;
 #[cfg(any(target_arch = "dcpu32", test))]
-const ITEM_BYTES: usize = 4096;
+const ITEM_BYTES: usize = dcpu32_user::wordexp::MAX_BYTES;
 
 #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
 pub(in crate::shell) struct ForLoop<'a> {

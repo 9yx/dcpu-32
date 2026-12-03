@@ -50,6 +50,9 @@ _Static_assert(_Generic(&posix_devctl, int (*)(int, int, void *, size_t, int *):
 #include <monetary.h>
 #include <ndbm.h>
 #include <utmpx.h>
+#include <wordexp.h>
+_Static_assert(sizeof(wordexp_t) == 12 &&
+               _Generic(&wordexp, int (*)(const char *, wordexp_t *, int): 1, default: 0), "wordexp ABI");
 _Static_assert(sizeof(struct utmpx) == 96 && __builtin_offsetof(struct utmpx, ut_tv) == 80 &&
                _Generic(&pututxline, struct utmpx *(*)(const struct utmpx *): 1, default: 0), "utmpx ABI");
 _Static_assert(sizeof(datum) == 8 &&
@@ -1035,7 +1038,11 @@ chmod 0644 "$tmp/hostid-root/etc/hostid"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/hostid-root" -cf "$tmp/hostid.ustar" etc
 chmod 0666 "$tmp/hostid-root/etc/hostid"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/hostid-root" -cf "$tmp/untrusted-hostid.ustar" etc
-for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+mkdir -p "$tmp/wordexp-root/bin" "$tmp/wordexp-root/wordexp"
+install -m 755 "$bins/sh" "$tmp/wordexp-root/bin/sh"
+touch "$tmp/wordexp-root/wordexp/a.dat" "$tmp/wordexp-root/wordexp/b.dat"
+tar --format=ustar --owner=0 --group=0 -C "$tmp/wordexp-root" -cf "$tmp/wordexp.ustar" bin wordexp
+for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
@@ -1067,9 +1074,14 @@ for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$
         fi
         set --
         if [ "$name" = host-identity ]; then set -- --disk-ro "$tmp/hostid.ustar"; fi
+        steps=50000000
+        if [ "$name" = wordexp ]; then
+            set -- --disk-ro "$tmp/wordexp.ustar"
+            steps=500000000
+        fi
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         if [ "$name" = pthread-cpu-clock ] || [ "$name" = pthread-scheduling ]; then set -- --console; fi
-        "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"
+        "$emulator" run "$tmp/image.bin" "$steps" --ram-mib 16 "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"
         if [ "$name" = fmtmsg ]; then
             printf 'DCPU:probe: ERROR: disk read\nTO FIX: retry DCPU:probe:1\nINFO: console only\nfmtmsg ok\nconsole: stopped\n' | cmp - "$tmp/out"
         elif [ "$name" = syslog ]; then

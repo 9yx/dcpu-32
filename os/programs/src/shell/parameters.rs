@@ -63,6 +63,12 @@ pub(super) trait CommandCapture {
     fn run(&mut self, context: CaptureContext<'_, '_>, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error>;
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WordExpansion {
+    pub no_command: bool,
+    pub require_defined: bool,
+}
+
 pub(super) struct Expansion<'a> {
     pub status: u8,
     pub last_background: Option<i32>,
@@ -74,6 +80,7 @@ pub(super) struct Expansion<'a> {
     pub noglob: bool,
     pub pipefail: bool,
     pub checking: bool,
+    pub wordexp: Option<WordExpansion>,
     pub parameter_error: Option<fn(&[u8], &[u8])>,
     pub variables: Bindings<'a>,
     pub user_home: Option<HomeLookup>,
@@ -92,7 +99,7 @@ impl<'a> Expansion<'a> {
         Self {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, checking: false,
-            variables: Bindings::Read(View::EMPTY), parameter_error: None, user_home: None,
+            variables: Bindings::Read(View::EMPTY), wordexp: None, parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
             function_depth: 0, evaluating: false, execution_depth: 0, here: None,
         }
@@ -133,6 +140,16 @@ impl<'a> Expansion<'a> {
 
     pub(super) fn ifs(&self, split: bool) -> &[u8] {
         if split { self.variables.view().ifs() } else { &[] }
+    }
+
+    pub(super) fn required_scalar<'b>(
+        &'b self, name: &[u8], buffer: &'b mut [u8; 10],
+    ) -> Result<Option<&'b [u8]>, Error> {
+        let value = self.scalar(name, buffer);
+        if value.is_none() && self.wordexp.is_some_and(|mode| mode.require_defined) {
+            return Err(Error::BadValue);
+        }
+        Ok(value)
     }
 
     pub(super) fn scalar<'b>(&'b self, name: &[u8], buffer: &'b mut [u8; 10]) -> Option<&'b [u8]> {

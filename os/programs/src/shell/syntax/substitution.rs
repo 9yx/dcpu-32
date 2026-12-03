@@ -5,6 +5,9 @@ pub(super) const MAX_GRAMMAR_DEPTH: u8 = 6;
 
 impl<'line> Lexer<'line, '_, '_> {
     pub(super) fn command_source(&mut self) -> Result<&'line [u8], Error> {
+        if self.expansion.wordexp.is_some_and(|mode| mode.no_command) {
+            return Err(Error::CommandSubstitution);
+        }
         if self.grammar_depth >= MAX_GRAMMAR_DEPTH {
             return Err(Error::Limit);
         }
@@ -41,6 +44,9 @@ impl<'line> Lexer<'line, '_, '_> {
     // The opening backquote has been consumed. Decode only the backslashes
     // that belong to this layer before the child parses the resulting script.
     pub(super) fn backquote_source(&mut self, mut output: Option<&mut [u8]>, quoted: bool) -> Result<usize, Error> {
+        if self.expansion.wordexp.is_some_and(|mode| mode.no_command) {
+            return Err(Error::CommandSubstitution);
+        }
         if self.grammar_depth >= MAX_GRAMMAR_DEPTH {
             return Err(Error::Limit);
         }
