@@ -5,7 +5,7 @@ use dcpu32_user::{
     dirent::{DT_CHR, DT_DIR, DT_REG},
     ninep::{DirectoryEntry, Qid, Tree},
     stat::{Stat, S_IFCHR, S_IFDIR, S_IFREG},
-    EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
+    EADDRNOTAVAIL, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
 };
 use smoltcp::{iface::{Interface, SocketStorage}, phy::Device, socket::tcp::State, time::Instant, wire::IpEndpoint};
 
@@ -13,6 +13,12 @@ use crate::tcp::Sessions;
 pub use crate::tcp::{BUFFER_BYTES, SESSIONS};
 
 const DEVICE: u32 = 0x4e45_5400;
+const ENDPOINT_BYTES: usize = 6;
+
+fn address_and_port(endpoint: &str) -> Result<(Ipv4Addr, u16), u32> {
+    let (address, port) = endpoint.split_once('!').ok_or(EINVAL)?;
+    Ok((address.parse().map_err(|_| EINVAL)?, port.parse().map_err(|_| EINVAL)?))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Node {
@@ -24,6 +30,8 @@ pub enum Node {
     Data(u32),
     Status(u32),
     Accept(u32),
+    Local(u32),
+    Remote(u32),
 }
 
 impl Node {
@@ -35,9 +43,14 @@ impl Node {
         }
     }
 
+    fn read_only(self) -> bool {
+        matches!(self, Self::Local(_) | Self::Remote(_) | Self::Status(_))
+    }
+
     fn id(self) -> Option<u32> {
         match self {
-            Self::Control(id) | Self::Data(id) | Self::Status(id) | Self::Accept(id) | Self::Connection(id) => Some(id),
+            Self::Control(id) | Self::Data(id) | Self::Status(id) | Self::Accept(id)
+            | Self::Connection(id) | Self::Local(id) | Self::Remote(id) => Some(id),
             _ => None,
         }
     }
@@ -67,15 +80,24 @@ impl<'a, D: Device> TcpExport<'a, D> {
     fn control(&mut self, id: u32, input: &[u8]) -> Result<(), u32> {
         let mut words = str::from_utf8(input).map_err(|_| EINVAL)?.split_ascii_whitespace();
         match (words.next(), words.next(), words.next(), words.next()) {
+            (Some("bind"), Some(endpoint), None, None) => {
+                let (address, port) = address_and_port(endpoint)?;
+                let address = if address.is_unspecified() {
+                    None
+                } else if self.interface.has_ip_addr(address) {
+                    Some(address.into())
+                } else {
+                    return Err(EADDRNOTAVAIL);
+                };
+                self.sessions.bind(id, address, port)
+            }
             (Some("listen"), Some(port), Some(backlog), None) => self.sessions.listen_queue(
                 id, port.parse().map_err(|_| EINVAL)?, backlog.parse().map_err(|_| EINVAL)?,
             ),
             (Some("announce"), Some(port), None, None) => self.sessions.listen(id, port.parse().map_err(|_| EINVAL)?),
             (Some("connect"), Some(endpoint), None, None) => {
-                let (ip, port) = endpoint.split_once('!').ok_or(EINVAL)?;
-                let ip: Ipv4Addr = ip.parse().map_err(|_| EINVAL)?;
-                let port = port.parse().map_err(|_| EINVAL)?;
-                self.sessions.connect(id, IpEndpoint::new(ip.into(), port), self.interface.context())
+                let (address, port) = address_and_port(endpoint)?;
+                self.sessions.connect(id, IpEndpoint::new(address.into(), port), self.interface.context())
             }
             (Some("hangup"), None, None, None) => self.sessions.hangup(id),
             _ => Err(EINVAL),
@@ -114,6 +136,8 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 b"data" => Ok(Node::Data(id)),
                 b"status" => Ok(Node::Status(id)),
                 b"accept" => Ok(Node::Accept(id)),
+                b"local" => Ok(Node::Local(id)),
+                b"remote" => Ok(Node::Remote(id)),
                 _ => Err(ENOENT),
             },
             (Node::Root | Node::Connection(_), _) => Err(ENOENT),
@@ -131,6 +155,8 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::Data(id) => u64::from(id) * 4 + 2,
             Node::Status(id) => u64::from(id) * 4 + 3,
             Node::Accept(id) => (1 << 34) | u64::from(id),
+            Node::Local(id) => (2 << 34) | u64::from(id),
+            Node::Remote(id) => (3 << 34) | u64::from(id),
         };
         Qid::from_dirent(node.kind(), (u64::from(DEVICE) << 32) | path)
     }
@@ -139,9 +165,13 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         let mode = match node.kind() {
             DT_DIR => S_IFDIR | 0o755,
             DT_CHR => S_IFCHR | 0o600,
-            _ => S_IFREG | if matches!(node, Node::Status(_)) { 0o400 } else { 0o600 },
+            _ => S_IFREG | if node.read_only() { 0o400 } else { 0o600 },
         };
-        Stat::device(DEVICE, self.qid(node).path, mode)
+        let mut stat = Stat::device(DEVICE, self.qid(node).path, mode);
+        if matches!(node, Node::Local(_) | Node::Remote(_)) {
+            stat.st_size = ENDPOINT_BYTES as i64;
+        }
+        stat
     }
 
     fn getattr(&self, node: Node) -> Result<Stat, u32> {
@@ -165,7 +195,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             return Err(ENOTDIR);
         }
         if (matches!(node, Node::Clone | Node::Accept(_)) && access != O_RDWR)
-            || (matches!(node, Node::Status(_)) && access != O_RDONLY)
+            || (node.read_only() && access != O_RDONLY)
         {
             return Err(EINVAL);
         }
@@ -180,7 +210,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         match node {
             Node::Clone => Ok(Node::Control(self.sessions.allocate(process)?)),
             Node::Accept(id) => Ok(Node::Control(self.sessions.accept(id, process)?)),
-            Node::Control(id) | Node::Data(id) | Node::Status(id) => {
+            Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id) => {
                 self.sessions.open(id, process)?;
                 Ok(node)
             }
@@ -193,13 +223,14 @@ impl<D: Device> Tree for TcpExport<'_, D> {
     }
 
     fn close(&mut self, node: Node) {
-        if let Node::Control(id) | Node::Data(id) | Node::Status(id) = node {
+        if let Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id) = node {
             self.sessions.close(id);
         }
     }
 
     fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         let mut digits = [0; 11];
+        let mut endpoint = [0; ENDPOINT_BYTES];
         let content = match node {
             Node::Data(id) => return self.sessions.read(id, output),
             Node::Control(id) => {
@@ -209,6 +240,12 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 digits[10] = b'\n';
                 let start = decimal(id, &mut digits[..10]);
                 &digits[start..]
+            }
+            Node::Local(id) | Node::Remote(id) => {
+                let address = self.sessions.endpoint(id, matches!(node, Node::Remote(_)))?;
+                endpoint[..4].copy_from_slice(&address.ip().octets());
+                endpoint[4..].copy_from_slice(&address.port().to_be_bytes());
+                &endpoint
             }
             Node::Status(id) => self.sessions.listener_status(id)
                 .unwrap_or(state_name(self.sessions.state(id)?)),
@@ -260,6 +297,8 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                     (Node::Data(id), b"data"),
                     (Node::Status(id), b"status"),
                     (Node::Accept(id), b"accept"),
+                    (Node::Local(id), b"local"),
+                    (Node::Remote(id), b"remote"),
                 ].into_iter().enumerate() {
                     let next = index as u64 + 1;
                     if next > offset && !entry(file, next, name) { break; }
@@ -339,11 +378,20 @@ mod tests {
         assert!(matches!(export.open_io(Node::Clone, O_RDWR, 0), Err(EPERM)));
         let control = export.open_io(Node::Clone, O_RDWR, 7).unwrap();
         assert_eq!(export.write(control, 0, b"connect 10.77.0.1!0"), Err(EINVAL));
+        let id = control.id().unwrap();
+        assert_eq!(export.write(control, 0, b"bind 10.77.0.3!0"), Err(EADDRNOTAVAIL));
+        let bind = b"bind 10.77.0.2!0";
+        assert_eq!(export.write(control, 0, bind), Ok(bind.len()));
+        let mut endpoint = [0; 6];
+        assert_eq!(export.read(Node::Local(id), 0, &mut endpoint), Ok(6));
+        assert_eq!(endpoint, [10, 77, 0, 2, 0xc0, 0]);
+        assert_eq!(export.read(Node::Remote(id), 0, &mut endpoint), Err(dcpu32_user::ENOTCONN));
         let connect = b"connect 10.77.0.1!8080";
         assert_eq!(export.write(control, 0, connect), Ok(connect.len()));
         assert_eq!(export.write(control, 0, connect), Err(EINVAL));
         let mut status = [0; 32];
-        let id = control.id().unwrap();
+        assert_eq!(export.read(Node::Local(id), 4, &mut endpoint), Ok(2));
+        assert_eq!(&endpoint[..2], &[0xc0, 0]);
         let size = export.read(Node::Status(id), 0, &mut status).unwrap();
         assert_eq!(&status[..size], b"connecting\n");
     }

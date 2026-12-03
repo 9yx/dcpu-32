@@ -63,6 +63,7 @@ int *__dcpu_errno_location(void);
 #define EOPNOTSUPP ENOTSUP
 #define EAFNOSUPPORT 97
 #define EADDRINUSE 98
+#define EADDRNOTAVAIL 99
 #define EISCONN 106
 #define ENOTCONN 107
 #define ETIMEDOUT 110

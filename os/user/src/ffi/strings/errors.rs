@@ -3,7 +3,7 @@ use core::{ffi::{c_char, c_int, CStr}, ptr};
 use crate::{
     ffi::{__dcpu_errno_location, stdio::write_diagnostic},
     signal::SigInfo,
-    E2BIG, EACCES, EADDRINUSE, EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, EBUSY, ECHILD,
+    E2BIG, EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, EBUSY, ECHILD,
     ECONNREFUSED, ECONNRESET, EDEADLK, EDESTADDRREQ, EDOM, EEXIST, EFBIG, EILSEQ,
     EINPROGRESS, EINTR, EINVAL, EIO, EISCONN, EISDIR, ELOOP, EMFILE, EMLINK, EMSGSIZE,
     ENAMETOOLONG, ENFILE, ENOBUFS, ENODEV, ENOENT, ENOEXEC, ENOLCK, ENOMEM, ENOPROTOOPT,
@@ -69,6 +69,7 @@ fn message(code: c_int) -> Option<&'static CStr> {
         EOPNOTSUPP => c"Operation not supported",
         EAFNOSUPPORT => c"Address family not supported",
         EADDRINUSE => c"Address already in use",
+        EADDRNOTAVAIL => c"Cannot assign requested address",
         ECONNRESET => c"Connection reset by peer",
         ENOBUFS => c"No buffer space available",
         EISCONN => c"Socket is already connected",

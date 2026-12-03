@@ -76,6 +76,8 @@ mod guest {
         let mut number = [0; 11];
         let length = client.read(control, 0, &mut number).unwrap();
         let id = number[..length].strip_suffix(b"\n").unwrap();
+        let bind = b"bind 0.0.0.0!8080";
+        assert_eq!(client.write(control, 0, bind).unwrap(), bind.len());
         let command = b"listen 8080 2";
         assert_eq!(client.write(control, 0, command).unwrap(), command.len());
         let accept = walked(client.walk(root, &[b"tcp", id, b"accept"]));
@@ -102,9 +104,20 @@ mod guest {
         client.clunk(control.fid).unwrap();
         assert!(matches!(client.walk(root, &[b"tcp", id]), Ok(Walk::Partial { count: 1 })));
 
-        for (stream, number, length) in connections.map(Option::unwrap) {
+        for (index, (stream, number, length)) in connections.map(Option::unwrap).into_iter().enumerate() {
             let accepted = number[..length].strip_suffix(b"\n").unwrap();
             assert_ne!(id, accepted);
+            for (name, expected) in [
+                (b"local".as_slice(), [10, 77, 0, 2, 0x1f, 0x90]),
+                (b"remote".as_slice(), [10, 77, 0, 1, 0x7d, index as u8]),
+            ] {
+                let address = walked(client.walk(root, &[b"tcp", accepted, name]));
+                let address = client.open(address, O_RDONLY).unwrap();
+                let mut bytes = [0; 6];
+                assert_eq!(client.read(address, 0, &mut bytes), Ok(bytes.len()));
+                assert_eq!(bytes, expected);
+                client.clunk(address.fid).unwrap();
+            }
             let data = walked(client.walk(root, &[b"tcp", accepted, b"data"]));
             owner.set(2);
             assert_eq!(client.open(data, O_RDWR), Err(EPERM));

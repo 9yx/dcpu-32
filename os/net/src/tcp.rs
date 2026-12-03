@@ -1,10 +1,12 @@
 //! Bounded TCP sessions independent of the file protocol.
 
+use core::net::{Ipv4Addr, SocketAddrV4};
+
 use dcpu32_user::{EADDRINUSE, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, EOVERFLOW, EPERM, EPIPE};
 use smoltcp::iface::{Context, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::tcp::{Socket, SocketBuffer, State};
 use smoltcp::time::Duration;
-use smoltcp::wire::IpEndpoint;
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
 
 pub const SESSIONS: usize = 4;
 pub const BUFFER_BYTES: usize = 4096;
@@ -17,7 +19,8 @@ struct Entry {
     id: u32,
     owner: u32,
     opens: u16,
-    port: Option<u16>,
+    local: Option<IpListenEndpoint>,
+    started: bool,
     backlog: usize,
     queued_for: u32,
 }
@@ -39,7 +42,7 @@ impl<'a> Sessions<'a> {
         let entries = core::array::from_fn(|_| {
             let (rx, tx) = buffers.next().unwrap();
             let handle = sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])));
-            Entry { handle, id: 0, owner: 0, opens: 0, port: None, backlog: 0, queued_for: 0 }
+            Entry { handle, id: 0, owner: 0, opens: 0, local: None, started: false, backlog: 0, queued_for: 0 }
         });
         Self { sockets, entries, next: 1 }
     }
@@ -73,7 +76,7 @@ impl<'a> Sessions<'a> {
         let id = self.next_id()?;
         let entry = &mut self.entries[index];
         self.sockets.get_mut::<Socket>(entry.handle).set_timeout(None);
-        *entry = Entry { id, owner, opens: 1, port: None, backlog: 0, queued_for: 0, ..*entry };
+        *entry = Entry { id, owner, opens: 1, local: None, started: false, backlog: 0, queued_for: 0, ..*entry };
         Ok(id)
     }
 
@@ -102,18 +105,41 @@ impl<'a> Sessions<'a> {
         }
     }
 
-    fn port_busy(&self, port: u16) -> bool {
-        self.entries.iter().any(|entry| entry.port == Some(port)
-            && ((entry.opens != 0 && entry.backlog != 0)
-                || self.sockets.get::<Socket>(entry.handle).state() != State::Closed))
+    fn binding_busy(&self, address: Option<IpAddress>, port: u16) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.local.is_some_and(|local| local.port == port
+                && (local.addr.is_none() || address.is_none() || local.addr == address))
+                && (entry.opens != 0 || self.sockets.get::<Socket>(entry.handle).state() != State::Closed)
+        })
     }
 
     fn start(&self, id: u32) -> Result<usize, u32> {
         let index = self.entry(id)?;
-        if self.entries[index].port.is_some() {
+        if self.entries[index].started {
             return Err(EINVAL);
         }
         Ok(index)
+    }
+
+    fn ephemeral_port(&self, address: Option<IpAddress>) -> Result<u16, u32> {
+        (EPHEMERAL..EPHEMERAL + SESSIONS as u16)
+            .find(|&port| !self.binding_busy(address, port)).ok_or(EADDRINUSE)
+    }
+
+    pub fn bind(&mut self, id: u32, address: Option<IpAddress>, port: u16) -> Result<(), u32> {
+        let index = self.start(id)?;
+        if self.entries[index].local.is_some() {
+            return Err(EINVAL);
+        }
+        let port = if port == 0 {
+            self.ephemeral_port(address)?
+        } else if self.binding_busy(address, port) {
+            return Err(EADDRINUSE);
+        } else {
+            port
+        };
+        self.entries[index].local = Some(IpListenEndpoint { addr: address, port });
+        Ok(())
     }
 
     pub fn listen(&mut self, id: u32, port: u16) -> Result<(), u32> {
@@ -121,11 +147,16 @@ impl<'a> Sessions<'a> {
         if port == 0 {
             return Err(EINVAL);
         }
-        if self.port_busy(port) {
-            return Err(EADDRINUSE);
-        }
-        self.sockets.get_mut::<Socket>(self.entries[index].handle).listen(port).map_err(|_| EINVAL)?;
-        self.entries[index].port = Some(port);
+        let local = match self.entries[index].local {
+            Some(local) if local.port == port => local,
+            Some(_) => return Err(EINVAL),
+            None if self.binding_busy(None, port) => return Err(EADDRINUSE),
+            None => IpListenEndpoint::from(port),
+        };
+        let entry = &mut self.entries[index];
+        self.sockets.get_mut::<Socket>(entry.handle).listen(local).map_err(|_| EINVAL)?;
+        entry.local = Some(local);
+        entry.started = true;
         Ok(())
     }
 
@@ -180,10 +211,12 @@ impl<'a> Sessions<'a> {
             if matches!(state, State::Established | State::CloseWait) {
                 let Ok(id) = self.next_id() else { continue; };
                 // Move the handle, leaving the connection's TCP state and buffers in place.
-                self.sockets.get_mut::<Socket>(listener.handle).set_timeout(None);
+                let socket = self.sockets.get_mut::<Socket>(listener.handle);
+                socket.set_timeout(None);
+                let local = socket.local_endpoint().map(Into::into);
                 self.entries[index].handle = self.entries[free].handle;
                 self.entries[free] = Entry {
-                    id, opens: 1, backlog: 0, queued_for: listener.id, ..listener
+                    id, opens: 1, local, backlog: 0, queued_for: listener.id, ..listener
                 };
                 if self.pending_count(listener.id) >= listener.backlog || self.free_entry().is_none() {
                     continue;
@@ -194,7 +227,7 @@ impl<'a> Sessions<'a> {
             let handle = self.entries[index].handle;
             let socket = self.sockets.get_mut::<Socket>(handle);
             socket.set_timeout(Some(HANDSHAKE_TIMEOUT));
-            socket.listen(listener.port.expect("listener port")).expect("closed listener socket");
+            socket.listen(listener.local.expect("listener binding")).expect("closed listener socket");
         }
     }
 
@@ -213,13 +246,37 @@ impl<'a> Sessions<'a> {
 
     pub fn connect(&mut self, id: u32, remote: IpEndpoint, context: &mut Context) -> Result<(), u32> {
         let index = self.start(id)?;
-        let port = (EPHEMERAL..=EPHEMERAL + SESSIONS as u16)
-            .find(|&port| !self.port_busy(port))
-            .ok_or(EADDRINUSE)?;
-        self.sockets.get_mut::<Socket>(self.entries[index].handle)
-            .connect(context, remote, port).map_err(|_| EINVAL)?;
-        self.entries[index].port = Some(port);
+        let local = match self.entries[index].local {
+            Some(local) => local,
+            None => IpListenEndpoint::from(self.ephemeral_port(None)?),
+        };
+        let entry = &mut self.entries[index];
+        let socket = self.sockets.get_mut::<Socket>(entry.handle);
+        socket.connect(context, remote, local).map_err(|_| EINVAL)?;
+        entry.local = Some(socket.local_endpoint().map_or(local, Into::into));
+        entry.started = true;
         Ok(())
+    }
+
+    pub fn endpoint(&self, id: u32, peer: bool) -> Result<SocketAddrV4, u32> {
+        let entry = &self.entries[self.entry(id)?];
+        let socket = self.sockets.get::<Socket>(entry.handle);
+        if peer {
+            if entry.backlog != 0
+                || matches!(socket.state(), State::Closed | State::Listen | State::SynSent | State::SynReceived)
+            {
+                return Err(ENOTCONN);
+            }
+            return socket.remote_endpoint().map(ipv4_endpoint).ok_or(ENOTCONN);
+        }
+        if entry.started && entry.backlog == 0 {
+            if let Some(local) = socket.local_endpoint() {
+                return Ok(ipv4_endpoint(local));
+            }
+        }
+        let local = entry.local.unwrap_or_default();
+        let address = local.addr.unwrap_or(IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED));
+        Ok(ipv4_endpoint(IpEndpoint::new(address, local.port)))
     }
 
     pub fn state(&self, id: u32) -> Result<State, u32> {
@@ -241,7 +298,7 @@ impl<'a> Sessions<'a> {
     fn connected(&mut self, id: u32) -> Result<&mut Socket<'a>, u32> {
         let index = self.entry(id)?;
         let entry = &self.entries[index];
-        if entry.port.is_none() || entry.backlog != 0 {
+        if !entry.started || entry.backlog != 0 {
             return Err(ENOTCONN);
         }
         Ok(self.sockets.get_mut::<Socket>(entry.handle))
@@ -278,9 +335,38 @@ impl<'a> Sessions<'a> {
     }
 }
 
+fn ipv4_endpoint(endpoint: IpEndpoint) -> SocketAddrV4 {
+    let IpAddress::Ipv4(address) = endpoint.addr;
+    SocketAddrV4::new(address, endpoint.port)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_reserves_a_port_before_connect_or_listen_and_releases_it_on_close() {
+        let mut storage = [SocketStorage::EMPTY; SESSIONS];
+        let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
+        let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
+        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx);
+        let first = sessions.allocate(7).unwrap();
+        let other = sessions.allocate(8).unwrap();
+        assert_eq!(sessions.endpoint(first, false).unwrap().port(), 0);
+        sessions.bind(first, None, 8080).unwrap();
+        assert_eq!(sessions.bind(other, None, 8080), Err(EADDRINUSE));
+        assert_eq!(sessions.listen(first, 8081), Err(EINVAL));
+        assert_eq!(sessions.read(first, &mut [0; 1]), Err(ENOTCONN));
+        assert_eq!(sessions.endpoint(first, true), Err(ENOTCONN));
+        assert_eq!(sessions.endpoint(first, false), Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080)));
+        sessions.close(first);
+        sessions.bind(other, Some(IpAddress::v4(10, 77, 0, 2)), 8080).unwrap();
+        sessions.listen_queue(other, 8080, 1).unwrap();
+        assert_eq!(sessions.endpoint(other, false), Ok(SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 2), 8080)));
+        let distinct = sessions.allocate(7).unwrap();
+        assert_eq!(sessions.bind(distinct, None, 8080), Err(EADDRINUSE));
+        assert_eq!(sessions.bind(distinct, Some(IpAddress::v4(10, 77, 0, 3)), 8080), Ok(()));
+    }
 
     #[test]
     fn open_handles_keep_the_listener_and_last_close_allows_port_reuse() {

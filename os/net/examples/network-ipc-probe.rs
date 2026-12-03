@@ -8,7 +8,7 @@ fn main() {}
 #[cfg(target_arch = "dcpu32")]
 mod guest {
     use dcpu32_user::{
-        exchange_network, getpid, ninep::{Client, Walk}, receive, reply, write, EAGAIN, EPERM, O_RDWR,
+        exchange_network, getpid, ninep::{Client, Walk}, receive, reply, write, EAGAIN, EPERM, O_RDONLY, O_RDWR,
     };
 
     dcpu32_user::entry!(run);
@@ -34,11 +34,21 @@ mod guest {
         // The kernel authenticates the application for operations on its TCP session.
         let (caller, _) = receive().unwrap();
         let control = client.open(fid, O_RDWR).unwrap();
+        let bind = b"bind 10.77.0.2!8080";
+        assert_eq!(client.write(control, 0, bind).unwrap(), bind.len());
         let command = b"listen 8080 2";
         assert_eq!(client.write(control, 0, command).unwrap(), command.len());
         let mut number = [0; 11];
         let size = client.read(control, 0, &mut number).unwrap();
         let id = number[..size].strip_suffix(b"\n").unwrap();
+        let Walk::Complete { fid: local, .. } = client.walk(root, &[b"tcp", id, b"local"]).unwrap() else {
+            return 1;
+        };
+        let local = client.open(local, O_RDONLY).unwrap();
+        let mut endpoint = [0; 6];
+        assert_eq!(client.read(local, 0, &mut endpoint), Ok(endpoint.len()));
+        assert_eq!(endpoint, [10, 77, 0, 2, 0x1f, 0x90]);
+        client.clunk(local.fid).unwrap();
         let Walk::Complete { fid: accept, .. } = client.walk(root, &[b"tcp", id, b"accept"]).unwrap() else {
             return 1;
         };
