@@ -1,9 +1,10 @@
 //! Walk source trees and write archives without publishing incomplete output.
 use super::{
     NAME, Options,
+    archive::{Format, Kind, Member, Reader},
     extract::clean,
     stream::{Fd, Writer},
-    tar::{self, Kind, Member, Reader},
+    tar,
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 use dcpu32_programs::io::diagnostic;
@@ -31,15 +32,17 @@ enum Task {
 pub(super) struct Walker<'a> {
     options: &'a Options,
     seen: BTreeMap<Identity, Vec<u8>>,
+    encode_links: bool,
     excluded: [Option<Identity>; 2],
     pub failed: bool,
 }
 
 impl<'a> Walker<'a> {
-    pub fn new(options: &'a Options, excluded: [Option<Identity>; 2]) -> Self {
+    pub fn new(options: &'a Options, excluded: [Option<Identity>; 2], encode_links: bool) -> Self {
         Self {
             options,
             seen: BTreeMap::new(),
+            encode_links,
             excluded,
             failed: false,
         }
@@ -48,7 +51,7 @@ impl<'a> Walker<'a> {
     pub fn walk(
         &mut self,
         root: &[u8],
-        emit: &mut impl FnMut(&Member, Option<i32>, Identity) -> Result<bool, u32>,
+        emit: &mut impl FnMut(&Member, Option<i32>, &Stat) -> Result<bool, u32>,
     ) -> Result<(), u32> {
         let name = match clean(root, true) {
             Ok(name) => name,
@@ -78,7 +81,7 @@ impl<'a> Walker<'a> {
         name: &[u8],
         tasks: &mut Vec<Task>,
         parents: &mut Vec<Identity>,
-        emit: &mut impl FnMut(&Member, Option<i32>, Identity) -> Result<bool, u32>,
+        emit: &mut impl FnMut(&Member, Option<i32>, &Stat) -> Result<bool, u32>,
     ) -> Result<(), u32> {
         let root_dev = parents.first().map(|id| id.0);
         let follow = self.options.follow_all || self.options.follow_operand && root_dev.is_none();
@@ -144,7 +147,8 @@ impl<'a> Walker<'a> {
             diagnostic(NAME, path, b"directory cycle");
             return Err(ELOOP);
         }
-        if emit(&member, source.as_ref().map(|fd| fd.0), identity(&info))?
+        if emit(&member, source.as_ref().map(|fd| fd.0), &info)?
+            && self.encode_links
             && member.kind == Kind::File
             && info.st_nlink > 1
         {
@@ -279,29 +283,40 @@ impl ArchiveFile {
     pub fn append(
         &self,
         writer: &mut Writer,
-        extended: &mut Option<bool>,
-    ) -> Result<BTreeMap<Vec<u8>, Timespec>, u32> {
+        format: &mut Option<Format>,
+    ) -> Result<(BTreeMap<Vec<u8>, Timespec>, u64), u32> {
         let mut times = BTreeMap::new();
         let fd = match open(&self.destination, O_RDONLY | O_CLOEXEC | O_NONBLOCK) {
             Ok(fd) => Fd(fd),
-            Err(ENOENT) => return Ok(times),
+            Err(ENOENT) => return Ok((times, 0)),
             Err(error) => return Err(error),
         };
         if fstat(fd.0)?.st_mode & S_IFMT != S_IFREG {
             return Err(EINVAL);
         }
-        let mut reader = Reader::new(fd.0);
+        let mut reader = Reader::new(fd.0)?;
         while let Some(member) = reader.header()? {
             reader.payload(member.size, None)?;
             if let Ok(name) = clean(&member.name, false) {
                 times.insert(name, member.mtime);
             }
         }
-        if reader.has_global {
-            return Err(EINVAL);
-        }
-        if reader.offset != 0 {
-            if extended.is_some_and(|requested| requested != reader.has_extended) {
+        let (offset, existing_format, max_id) = match reader {
+            Reader::Tar(reader) => {
+                if reader.has_global {
+                    return Err(EINVAL);
+                }
+                let existing = (reader.offset != 0).then_some(if reader.has_extended {
+                    Format::Pax
+                } else {
+                    Format::Ustar
+                });
+                (reader.offset, existing, 0)
+            }
+            Reader::Cpio(reader) => (reader.offset, Some(Format::Cpio), reader.max_id),
+        };
+        if let Some(existing) = existing_format {
+            if format.is_some_and(|requested| requested != existing) {
                 diagnostic(
                     NAME,
                     &self.destination,
@@ -309,12 +324,12 @@ impl ArchiveFile {
                 );
                 return Err(EINVAL);
             }
-            *extended = Some(reader.has_extended);
+            *format = Some(existing);
         }
         // Keep only the original records, excluding the end marker and padding.
         dcpu32_user::lseek(fd.0, 0, dcpu32_user::SEEK_SET)?;
-        writer.payload(fd.0, reader.offset)?;
-        Ok(times)
+        writer.payload(fd.0, offset)?;
+        Ok((times, max_id))
     }
 
     pub fn publish(mut self) -> Result<(), u32> {

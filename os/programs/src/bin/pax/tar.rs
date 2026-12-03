@@ -1,36 +1,17 @@
 //! Streaming USTAR framing, including standard pax input overrides.
-use super::stream::{self, Writer};
+use super::{
+    archive::{Kind, Member},
+    stream::{self, Writer},
+};
 use alloc::{format, vec::Vec};
 use dcpu32_user::{EINVAL, EIO, EOVERFLOW, stat::Timespec};
 
 pub(super) const BLOCK: usize = 512;
 pub(super) const ZERO: [u8; BLOCK] = [0; BLOCK];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
-    File,
-    Directory,
-    Symlink,
-    Hardlink,
-    Fifo,
-    Unsupported,
-}
-
-#[derive(Clone)]
-pub(super) struct Member {
-    pub name: Vec<u8>,
-    pub target: Vec<u8>,
-    pub kind: Kind,
-    pub size: u64,
-    pub mode: u32,
-    pub uid: u32,
-    pub gid: u32,
-    pub mtime: Timespec,
-    pub atime: Option<Timespec>,
-}
-
 pub(super) struct Reader {
-    pub fd: i32,
+    fd: i32,
+    first: Option<[u8; super::cpio::HEADER_SIZE]>,
     pub offset: u64,
     pub has_global: bool,
     pub has_extended: bool,
@@ -39,9 +20,10 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub fn new(fd: i32) -> Self {
+    pub fn new(fd: i32, first: Option<[u8; super::cpio::HEADER_SIZE]>) -> Self {
         Self {
             fd,
+            first,
             offset: 0,
             has_global: false,
             has_extended: false,
@@ -53,7 +35,12 @@ impl Reader {
     pub fn header(&mut self) -> Result<Option<Member>, u32> {
         let mut block = [0; BLOCK];
         loop {
-            let mut used = stream::read_some(self.fd, &mut block)?;
+            let mut used = if let Some(first) = self.first.take() {
+                block[..first.len()].copy_from_slice(&first);
+                first.len()
+            } else {
+                stream::read_some(self.fd, &mut block)?
+            };
             if used == 0 && self.offset == 0 {
                 return Ok(None);
             }
@@ -325,7 +312,7 @@ fn checksum(block: &[u8; BLOCK]) -> u64 {
         + 8 * u64::from(b' ')
 }
 
-fn octal(bytes: &[u8]) -> Result<u64, u32> {
+pub(super) fn octal(bytes: &[u8]) -> Result<u64, u32> {
     let bytes = bytes.trim_ascii_start();
     let end = bytes
         .iter()

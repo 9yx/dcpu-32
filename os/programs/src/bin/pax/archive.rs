@@ -1,0 +1,80 @@
+//! Shared archive member contract and input format detection.
+use super::{cpio, stream, tar};
+use alloc::vec::Vec;
+use dcpu32_user::stat::Timespec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    File,
+    Directory,
+    Symlink,
+    Hardlink,
+    Fifo,
+    Unsupported,
+}
+
+#[derive(Clone)]
+pub(super) struct Member {
+    pub name: Vec<u8>,
+    pub target: Vec<u8>,
+    pub kind: Kind,
+    pub size: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime: Timespec,
+    pub atime: Option<Timespec>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format {
+    Ustar,
+    Pax,
+    Cpio,
+}
+
+pub(super) enum Reader {
+    Tar(tar::Reader),
+    Cpio(cpio::Reader),
+}
+
+impl Reader {
+    pub fn new(fd: i32) -> Result<Self, u32> {
+        let mut first = [0; cpio::HEADER_SIZE];
+        let count = stream::read_some(fd, &mut first)?;
+        if count == 0 {
+            return Ok(Self::Tar(tar::Reader::new(fd, None)));
+        }
+        stream::exact(fd, &mut first[count..])?;
+        Ok(
+            if first.starts_with(&cpio::MAGIC)
+                && first[6..].iter().all(|&b| matches!(b, b'0'..=b'7'))
+            {
+                Self::Cpio(cpio::Reader::new(fd, first))
+            } else {
+                Self::Tar(tar::Reader::new(fd, Some(first)))
+            },
+        )
+    }
+
+    pub fn header(&mut self) -> Result<Option<Member>, u32> {
+        match self {
+            Self::Tar(reader) => reader.header(),
+            Self::Cpio(reader) => reader.header(),
+        }
+    }
+
+    pub fn payload(&mut self, size: u64, output: Option<i32>) -> Result<(), u32> {
+        match self {
+            Self::Tar(reader) => reader.payload(size, output),
+            Self::Cpio(reader) => reader.payload(size, output),
+        }
+    }
+
+    pub fn group(&self) -> Option<u64> {
+        match self {
+            Self::Cpio(reader) => reader.group,
+            Self::Tar(_) => None,
+        }
+    }
+}

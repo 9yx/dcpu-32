@@ -3,6 +3,10 @@
 
 extern crate alloc;
 
+#[path = "pax/archive.rs"]
+mod archive;
+#[path = "pax/cpio.rs"]
+mod cpio;
 #[path = "pax/create.rs"]
 mod create;
 #[path = "pax/extract.rs"]
@@ -16,6 +20,7 @@ mod stream;
 mod tar;
 
 use alloc::{collections::BTreeMap, format, vec, vec::Vec};
+use archive::{Format, Kind, Member, Reader};
 use create::{ArchiveFile, Walker, identity};
 use dcpu32_programs::{
     io::{diagnostic, write_all},
@@ -25,7 +30,6 @@ use dcpu32_programs::{
 use dcpu32_user::{EINVAL, EIO, O_CLOEXEC, O_RDONLY, fstat, open, pattern::fnmatch, stat};
 use extract::Extractor;
 use stream::{Fd, Writer};
-use tar::{Kind, Member, Reader};
 
 dcpu32_programs::entry!(run);
 
@@ -39,7 +43,7 @@ struct Options {
     read: bool,
     write: bool,
     append: bool,
-    extended: Option<bool>,
+    format: Option<Format>,
     archive: Option<Vec<u8>>,
     block: usize,
     invert: bool,
@@ -110,9 +114,10 @@ impl Options {
                                     .ok_or(b"invalid USTAR block size".as_slice())?
                             }
                             b'x' => match value {
-                                b"pax" => options.extended = Some(true),
-                                b"ustar" => options.extended = Some(false),
-                                _ => return Err(b"archive format must be ustar or pax"),
+                                b"pax" => options.format = Some(Format::Pax),
+                                b"ustar" => options.format = Some(Format::Ustar),
+                                b"cpio" => options.format = Some(Format::Cpio),
+                                _ => return Err(b"archive format must be ustar, pax or cpio"),
                             },
                             b'p' => {
                                 for &attribute in value {
@@ -239,7 +244,7 @@ fn read_archive(options: &Options, patterns: &[&[u8]]) -> Result<(), u32> {
         Some(path) if path != b"-" => Some(Fd(open(path, O_RDONLY | O_CLOEXEC)?)),
         _ => None,
     };
-    let mut reader = Reader::new(input.as_ref().map_or(0, |fd| fd.0));
+    let mut reader = Reader::new(input.as_ref().map_or(0, |fd| fd.0))?;
     let mut extractor = if options.read {
         Some(Extractor::new(b".", options)?)
     } else {
@@ -247,7 +252,8 @@ fn read_archive(options: &Options, patterns: &[&[u8]]) -> Result<(), u32> {
     };
     let mut matched = vec![false; patterns.len()];
     let mut directories = Vec::<Vec<u8>>::new();
-    while let Some(member) = reader.header()? {
+    let mut links = BTreeMap::<u64, (Vec<u8>, create::Identity)>::new();
+    while let Some(mut member) = reader.header()? {
         let name = member.name.strip_suffix(b"/").unwrap_or(&member.name);
         let mut selected = patterns.is_empty();
         for (index, pattern) in patterns.iter().enumerate() {
@@ -271,7 +277,21 @@ fn read_archive(options: &Options, patterns: &[&[u8]]) -> Result<(), u32> {
             if options.verbose {
                 print_name(2, &member.name)?;
             }
-            extractor.receive(&member, None, |fd| reader.payload(member.size, fd))?;
+            let group = reader.group();
+            if let Some((path, _)) = group
+                .and_then(|key| links.get(&key))
+                .filter(|(path, id)| extractor.file_identity(path) == Some(*id))
+            {
+                member.kind = Kind::Hardlink;
+                member.target.clone_from(path);
+            }
+            if extractor.receive(&member, None, |fd| reader.payload(member.size, fd))? {
+                if let Some((key, id)) =
+                    group.and_then(|key| extractor.file_identity(&member.name).map(|id| (key, id)))
+                {
+                    links.insert(key, (member.name, id));
+                }
+            }
         } else {
             list(&member, options.verbose)?;
             reader.payload(member.size, None)?;
@@ -310,23 +330,25 @@ fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
         .transpose()?;
     let mut writer = Writer::new(output.as_ref().map_or(1, |file| file.fd.0), options.block);
     let mut times = BTreeMap::new();
-    let mut extended = options.extended;
+    let mut format = options.format;
+    let mut max_id = 0;
     if let Some(file) = &output {
         if options.append {
-            times = file.append(&mut writer, &mut extended)?;
+            (times, max_id) = file.append(&mut writer, &mut format)?;
         }
     }
     let excluded = output.as_ref().map_or_else(
         || [fstat(1).ok().map(|info| identity(&info)), None],
         |file| file.excludes,
     );
-    let pax_pid = extended
-        .unwrap_or(false)
+    let cpio = format == Some(Format::Cpio);
+    let pax_pid = (format == Some(Format::Pax))
         .then(dcpu32_user::getpid)
         .transpose()?;
-    let mut walker = Walker::new(options, excluded);
+    let mut cpio_encoder = cpio::Encoder::new(max_id);
+    let mut walker = Walker::new(options, excluded, !cpio);
     paths(operands, |path| {
-        walker.walk(path, &mut |member, source, _| {
+        walker.walk(path, &mut |member, source, info| {
             if options.update
                 && times.get(&member.name).is_some_and(|old| {
                     (member.mtime.tv_sec, member.mtime.tv_nsec) <= (old.tv_sec, old.tv_nsec)
@@ -334,16 +356,24 @@ fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
             {
                 return Ok(false);
             }
-            tar::write(&mut writer, member, source, pax_pid).inspect_err(|_| {
-                diagnostic(NAME, &member.name, b"cannot write archive member");
-            })?;
+            let written = if cpio {
+                cpio_encoder.write(&mut writer, member, source, identity(info), info.st_nlink)
+            } else {
+                tar::write(&mut writer, member, source, pax_pid)
+            };
+            written
+                .inspect_err(|_| diagnostic(NAME, &member.name, b"cannot write archive member"))?;
             if options.verbose {
                 print_name(2, &member.name)?;
             }
             Ok(true)
         })
     })?;
-    create::finish(writer)?;
+    if cpio {
+        cpio::finish(writer)?;
+    } else {
+        create::finish(writer)?;
+    }
     if walker.failed {
         return Err(EIO);
     }
@@ -355,10 +385,10 @@ fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
 
 fn copy_tree(options: &Options, operands: &[&[u8]], destination: &[u8]) -> Result<(), u32> {
     let mut extractor = Extractor::new(destination, options)?;
-    let mut walker = Walker::new(options, [Some(identity(&stat(destination)?)), None]);
+    let mut walker = Walker::new(options, [Some(identity(&stat(destination)?)), None], true);
     paths(operands, |path| {
-        walker.walk(path, &mut |member, source, id| {
-            extractor.receive(member, Some(id), |out| match (source, out) {
+        walker.walk(path, &mut |member, source, info| {
+            extractor.receive(member, Some(identity(info)), |out| match (source, out) {
                 (Some(source), Some(out)) => stream::copy(source, Some(out), member.size),
                 (_, Some(_)) => Err(EINVAL),
                 (_, None) => Ok(()),

@@ -1,9 +1,9 @@
 //! Restore entries below a directory descriptor without following parent symlinks.
 use super::{
     NAME, Options,
+    archive::{Kind, Member},
     create::{Identity, identity},
     stream::Fd,
-    tar::{Kind, Member},
 };
 use alloc::{format, vec::Vec};
 use dcpu32_programs::io::diagnostic;
@@ -69,27 +69,34 @@ impl<'a> Extractor<'a> {
         })
     }
 
+    pub fn file_identity(&self, name: &[u8]) -> Option<Identity> {
+        let name = clean(name, false).ok()?;
+        let (dir, base) = parent(self.root.0, &name, false).ok()?;
+        let info = fstatat(dir.0, base, AT_SYMLINK_NOFOLLOW).ok()?;
+        (info.st_mode & S_IFMT == S_IFREG).then_some(identity(&info))
+    }
+
     pub fn receive(
         &mut self,
         member: &Member,
         source: Option<Identity>,
         data: impl FnOnce(Option<i32>) -> Result<(), u32>,
-    ) -> Result<(), u32> {
+    ) -> Result<bool, u32> {
         let name = match clean(&member.name, false) {
             Ok(name) => name,
             Err(_) => {
                 self.error(&member.name, b"unsafe archive pathname");
-                return data(None);
+                return data(None).map(|()| false);
             }
         };
         if member.kind == Kind::Directory && name == b"." {
-            return data(None);
+            return data(None).map(|()| false);
         }
         let (parent, base) = match parent(self.root.0, &name, true) {
             Ok(path) => path,
             Err(_) => {
                 self.error(&member.name, b"cannot open destination directory");
-                return data(None);
+                return data(None).map(|()| false);
             }
         };
         let existing = match fstatat(parent.0, base, AT_SYMLINK_NOFOLLOW) {
@@ -97,16 +104,16 @@ impl<'a> Extractor<'a> {
             Err(ENOENT) => None,
             Err(_) => {
                 self.error(&member.name, b"cannot stat destination");
-                return data(None);
+                return data(None).map(|()| false);
             }
         };
         if let Some(info) = existing {
             if source == Some(identity(&info)) {
                 self.error(&member.name, b"source and destination are the same file");
-                return data(None);
+                return data(None).map(|()| false);
             }
             if self.options.keep || self.options.update && !newer(member.mtime, info.st_mtim) {
-                return data(None);
+                return data(None).map(|()| false);
             }
         }
         if member.kind == Kind::Directory {
@@ -114,14 +121,14 @@ impl<'a> Extractor<'a> {
             if existing.is_none_or(|info| info.st_mode & S_IFMT != S_IFDIR) {
                 if mkdirat(parent.0, base, 0o777).is_err() {
                     self.error(&member.name, b"cannot create directory");
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             let mut member = member.clone();
             member.name = name;
             self.directories.retain(|entry| entry.name != member.name);
             self.directories.push(member);
-            return Ok(());
+            return Ok(false);
         }
         if member.kind == Kind::Hardlink {
             data(None)?;
@@ -134,7 +141,7 @@ impl<'a> Extractor<'a> {
                 }
                 Err(_) => self.error(&member.name, b"cannot restore hard link"),
             }
-            return Ok(());
+            return Ok(false);
         }
         if (member.kind == Kind::Fifo
             && existing.is_some_and(|info| info.st_mode & S_IFMT == S_IFIFO))
@@ -143,7 +150,7 @@ impl<'a> Extractor<'a> {
             if member.kind == Kind::Unsupported {
                 self.error(&member.name, b"unsupported file type");
             }
-            return data(None);
+            return data(None).map(|()| false);
         }
 
         let (temporary, fd) = match self.stage(|name| match member.kind {
@@ -161,7 +168,7 @@ impl<'a> Extractor<'a> {
             Ok(stage) => stage,
             Err(_) => {
                 self.error(&member.name, b"cannot create destination member");
-                return data(None);
+                return data(None).map(|()| false);
             }
         };
         let consumed = data(fd.as_ref().map(|fd| fd.0));
@@ -170,8 +177,9 @@ impl<'a> Extractor<'a> {
             if !self.metadata(parent.0, &temporary, member) {
                 self.error(&member.name, b"cannot preserve all file attributes");
             }
-            if self.publish(parent.0, &temporary, base).is_err() {
-                self.error(&member.name, b"cannot publish destination member");
+            match self.publish(parent.0, &temporary, base) {
+                Ok(published) => return Ok(published && member.kind == Kind::File),
+                Err(_) => self.error(&member.name, b"cannot publish destination member"),
             }
         } else {
             if closed.is_err() {
@@ -179,7 +187,7 @@ impl<'a> Extractor<'a> {
             }
             let _ = unlinkat(parent.0, &temporary, 0);
         }
-        consumed
+        consumed.map(|()| false)
     }
 
     pub fn finish(&mut self) {
@@ -262,7 +270,7 @@ impl<'a> Extractor<'a> {
         }
         let (temporary, ()) =
             self.stage(|temporary| linkat(source.0, base, parent_fd, temporary, 0))?;
-        self.publish(parent_fd, &temporary, name)
+        self.publish(parent_fd, &temporary, name).map(|_| ())
     }
 
     fn stage<T>(
@@ -281,14 +289,14 @@ impl<'a> Extractor<'a> {
         Err(EEXIST)
     }
 
-    fn publish(&self, dir: i32, temporary: &[u8], name: &[u8]) -> Result<(), u32> {
+    fn publish(&self, dir: i32, temporary: &[u8], name: &[u8]) -> Result<bool, u32> {
         let result = if self.options.keep {
             match linkat(dir, temporary, dir, name, 0) {
-                Err(EEXIST) => Ok(()),
-                result => result,
+                Err(EEXIST) => Ok(false),
+                result => result.map(|()| true),
             }
         } else {
-            renameat(dir, temporary, dir, name)
+            renameat(dir, temporary, dir, name).map(|()| true)
         };
         if self.options.keep || result.is_err() {
             let _ = unlinkat(dir, temporary, 0);

@@ -1,6 +1,7 @@
 """Exchange archives with the guest and exercise confined extraction."""
 from io import BytesIO
 from pathlib import Path
+from shutil import which
 import subprocess
 import sys
 import tarfile
@@ -80,6 +81,37 @@ printf 'extended pax passed\n'
 """
 
 
+cpio_script = b"""set -e
+cd /tmp
+cat /input.cpio | pax -r
+cmp package/sub/file /payload
+cmp package/alias /payload
+cmp package/link /payload
+pax -w -x cpio -f backup.cpio package
+mkdir selected
+(cd selected && pax -r -f ../backup.cpio package/alias)
+cmp selected/package/alias /payload
+rm selected/package/alias
+mkdir selected/package/sub
+printf 'local\n' >selected/package/sub/file
+(cd selected && pax -rk -f ../backup.cpio package)
+cmp selected/package/sub/file /local
+cmp selected/package/alias /payload
+cat backup.cpio >backup-copy.cpio
+if pax -aw -x ustar -f backup.cpio package; then exit 102; fi
+cmp backup.cpio backup-copy.cpio
+pax -aw -f backup.cpio selected
+printf 'local\n' >package/alias
+cmp package/sub/file /local
+pax -f backup.cpio package >/tmp/cpio-list
+cmp /tmp/cpio-list /expected-cpio-list
+printf 'CPIO_START\n'
+cat backup.cpio
+printf 'CPIO_END\n'
+printf 'cpio passed\n'
+"""
+
+
 def add(archive, name, data=b"", mode=0o644, kind=tarfile.REGTYPE, target="", headers=None):
     entry = tarfile.TarInfo(name)
     entry.size, entry.mode, entry.type, entry.linkname = len(data), mode, kind, target
@@ -128,17 +160,64 @@ def hostile(archive):
     add(archive, "intact", payload)
 
 
+def odc(name, mode, ino, data=b"", links=1):
+    path = name.encode() + b"\0"
+    header = f"070707{0:06o}{ino:06o}{mode:06o}{0:06o}{0:06o}{links:06o}{0:06o}{0:011o}{len(path):06o}{len(data):011o}"
+    return header.encode() + path + data
+
+
+def input_cpio(work, cpio):
+    if cpio:
+        package = work / "package"
+        (package / "sub").mkdir(parents=True)
+        (package / "sub/file").write_bytes(payload)
+        (package / "alias").hardlink_to(package / "sub/file")
+        (package / "link").symlink_to("sub/file")
+        return subprocess.run(
+            [cpio, "--quiet", "-o", "-H", "odc"], cwd=work, check=True, capture_output=True,
+            input=b"package\npackage/sub\npackage/sub/file\npackage/link\npackage/alias\n",
+        ).stdout
+    return b"".join((
+        odc("package", 0o40755, 1),
+        odc("package/sub", 0o40755, 2),
+        odc("package/sub/file", 0o100644, 3, payload, links=2),
+        odc("package/link", 0o120777, 4, b"sub/file"),
+        odc("package/alias", 0o100644, 3, payload, links=2),
+        odc("TRAILER!!!", 0, 0),
+    ))
+
+
+def odc_members(data):
+    members = {}
+    while data:
+        assert data[:6] == b"070707"
+        fields = tuple(int(data[a:b], 8) for a, b in ((6, 12), (12, 18), (18, 24), (36, 42), (59, 65), (65, 76)))
+        start = 76 + fields[-2]
+        stop = start + fields[-1]
+        name = data[76:start]
+        assert name.endswith(b"\0")
+        if name == b"TRAILER!!!\0":
+            return members
+        members[name[:-1]] = (fields, data[start:stop])
+        data = data[stop:]
+    raise AssertionError("missing cpio trailer")
+
+
 with TemporaryDirectory() as directory:
     work = Path(directory)
     volume = work / "fixtures.ustar"
     events = work / "uart.events"
+    cpio = which("cpio")
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin", mode=0o755, kind=tarfile.DIRTYPE)
-        for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf"):
+        for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf", "rm"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in {
             "checks": script,
             "extended-checks": extended_script,
+            "cpio-checks": cpio_script,
+            "input.cpio": input_cpio(work, cpio),
+            "expected-cpio-list": b"package\npackage/sub\npackage/sub/file\npackage/link\npackage/alias\n",
             "input.tar": fixture(tarfile.USTAR_FORMAT, regular),
             "hostile.tar": fixture(tarfile.USTAR_FORMAT, hostile),
             "pax-paths.tar": fixture(tarfile.PAX_FORMAT, pax_paths),
@@ -194,4 +273,20 @@ with TemporaryDirectory() as directory:
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
 
-print("pax passed USTAR and PAX archive exchange, copy and confined extraction in both guest profiles")
+        before, separator, data = run(image, "cpio-checks").partition(b"CPIO_START\n")
+        assert separator and b"append format does not match archive" in before, (image, before[:2000])
+        encoded, separator, after = data.partition(b"CPIO_END\n")
+        assert separator and after == b"cpio passed\n$ exit\nconsole: stopped\n", (image, after[:2000])
+        members = odc_members(encoded)
+        assert members[b"package/sub/file"][1] == members[b"package/alias"][1] == payload
+        assert members[b"package/sub/file"][0][:2] == members[b"package/alias"][0][:2]
+        assert members[b"package/link"][1] == b"sub/file"
+        assert members[b"selected/package/alias"][1] == payload
+        if cpio:
+            with TemporaryDirectory() as restored:
+                subprocess.run([cpio, "--quiet", "-idm"], cwd=restored, input=encoded, capture_output=True, check=True)
+                root = Path(restored)
+                assert (root / "package/sub/file").samefile(root / "package/alias")
+                assert (root / "package/link").read_bytes() == payload
+
+print("pax passed USTAR, PAX and portable ASCII CPIO archive exchange, copy and confined extraction in both guest profiles")
