@@ -7,6 +7,9 @@
 #if _POSIX_MONOTONIC_CLOCK != 202405L || _POSIX_SHARED_MEMORY_OBJECTS != 202405L || _POSIX_FSYNC != 202405L
 #error Missing Issue 8 options in unistd.h
 #endif
+#if _POSIX_PRIORITY_SCHEDULING != 202405L || _POSIX_THREAD_PRIORITY_SCHEDULING != 202405L || _POSIX_THREAD_CPUTIME != 202405L
+#error Missing scheduling or thread CPU-time options in unistd.h
+#endif
 #if _POSIX_JOB_CONTROL <= 0 || _POSIX_SAVED_IDS <= 0
 #error Missing job control or saved IDs in unistd.h
 #endif
@@ -15,6 +18,9 @@ void _start(void) {
     if (sysconf(_SC_MONOTONIC_CLOCK) != _POSIX_MONOTONIC_CLOCK ||
         sysconf(_SC_SHARED_MEMORY_OBJECTS) != _POSIX_SHARED_MEMORY_OBJECTS ||
         sysconf(_SC_FSYNC) != _POSIX_FSYNC ||
+        sysconf(_SC_PRIORITY_SCHEDULING) != _POSIX_PRIORITY_SCHEDULING ||
+        sysconf(_SC_THREAD_PRIORITY_SCHEDULING) != _POSIX_THREAD_PRIORITY_SCHEDULING ||
+        sysconf(_SC_THREAD_CPUTIME) != _POSIX_THREAD_CPUTIME ||
         sysconf(_SC_JOB_CONTROL) != _POSIX_JOB_CONTROL ||
         sysconf(_SC_SAVED_IDS) != _POSIX_SAVED_IDS) _Exit(91);
 

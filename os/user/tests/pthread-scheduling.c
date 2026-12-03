@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -62,6 +63,11 @@ static void realtime(void) {
     char bytes[2];
     check(read(fd, bytes, sizeof(bytes)) == 2 && bytes[0] == '9' && bytes[1] == 'P');
     check(close(fd) == 0 && unlink("/tmp/realtime-scheduling") == 0);
+    int pipefd[2];
+    check(pipe(pipefd) == 0);
+    struct pollfd watch = {pipefd[0], POLLIN, 0};
+    check(poll(&watch, 1, 5) == 0 && watch.revents == 0);
+    check(close(pipefd[0]) == 0 && close(pipefd[1]) == 0);
     atomic_store(&stop, 1);
     check(pthread_join(tid, 0) == 0);
     check(pthread_attr_destroy(&attr) == 0);

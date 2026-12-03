@@ -37,6 +37,9 @@ static void *spend_cpu(void *arg) {
 void _start(void) {
     clockid_t self;
     check(pthread_getcpuclockid(pthread_self(), &self) == 0);
+    const struct timespec nap = {0, 1000000};
+    check(clock_nanosleep(CLOCK_THREAD_CPUTIME_ID, 0, &nap, 0) == EINVAL);
+    check(clock_nanosleep(self, 0, &nap, 0) == EINVAL);
     long long named = cpu_ns(CLOCK_THREAD_CPUTIME_ID);
     check(named <= cpu_ns(self));
     long long before = cpu_ns(CLOCK_PROCESS_CPUTIME_ID);
@@ -47,7 +50,7 @@ void _start(void) {
     check(pthread_getcpuclockid(tid, &worker) == 0 && worker != self);
     struct timespec resolution;
     check(clock_getres(worker, &resolution) == 0 && resolution.tv_sec == 0 && resolution.tv_nsec == 1000);
-    const struct timespec nap = {0, 1000000};
+    check(clock_nanosleep(worker, 0, &nap, 0) == ENOTSUP);
     while (!atomic_load(&ready)) check(nanosleep(&nap, 0) == 0);
     long long worker_time = cpu_ns(worker);
     check(worker_time >= 5000000);

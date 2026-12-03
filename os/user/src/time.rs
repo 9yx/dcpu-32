@@ -281,7 +281,8 @@ pub fn clock_nanosleep(
     })?;
     if let Some((id, kind)) = cpu {
         cpu_clock_micros(id, kind).map_err(clock_error)?;
-        return Err(if kind == CPU_CLOCK_THREAD && id == 0 { EINVAL } else { ENOTSUP });
+        let own_thread_clock = kind == CPU_CLOCK_THREAD && (id == 0 || id == crate::pthread::thread_self());
+        return Err(if own_thread_clock { EINVAL } else { ENOTSUP });
     }
     let mode = match (clock, flags) {
         (_, 0) => 0,

@@ -53,6 +53,7 @@ pub const SC_NSIG: i32 = 49;
 pub const SC_OPEN_MAX: i32 = 50;
 pub const SC_PAGESIZE: i32 = 51;
 pub const SC_PAGE_SIZE: i32 = SC_PAGESIZE;
+pub const SC_PRIORITY_SCHEDULING: i32 = 53;
 pub const SC_RE_DUP_MAX: i32 = 55;
 pub const SC_READER_WRITER_LOCKS: i32 = 56;
 pub const SC_RTSIG_MAX: i32 = 59;
@@ -67,6 +68,8 @@ pub const SC_SYMLOOP_MAX: i32 = 72;
 pub const SC_THREAD_DESTRUCTOR_ITERATIONS: i32 = 77;
 pub const SC_THREAD_ATTR_STACKADDR: i32 = 74;
 pub const SC_THREAD_ATTR_STACKSIZE: i32 = 75;
+pub const SC_THREAD_CPUTIME: i32 = 76;
+pub const SC_THREAD_PRIORITY_SCHEDULING: i32 = 81;
 pub const SC_THREAD_STACK_MIN: i32 = 87;
 pub const SC_THREAD_KEYS_MAX: i32 = 78;
 pub const SC_THREADS: i32 = 89;
@@ -97,7 +100,8 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
         SC_SPIN_LOCKS | SC_BARRIERS | SC_CPUTIME | SC_FSYNC | SC_MONOTONIC_CLOCK
         | SC_SHARED_MEMORY_OBJECTS | SC_THREAD_ATTR_STACKADDR | SC_THREAD_ATTR_STACKSIZE
-        | SC_READER_WRITER_LOCKS => 202405,
+        | SC_READER_WRITER_LOCKS | SC_PRIORITY_SCHEDULING | SC_THREAD_PRIORITY_SCHEDULING
+        | SC_THREAD_CPUTIME => 202405,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
         #[cfg(target_arch = "dcpu32")]
@@ -130,6 +134,14 @@ mod tests {
         assert_eq!(sysconf_selector(b"_POSIX_THREADS"), Some(SC_THREADS));
         assert_eq!(sysconf_selector(b"_POSIX_CPUTIME"), Some(SC_CPUTIME));
         assert_eq!(sysconf(SC_CPUTIME), Ok(Some(202405)));
+        for (name, selector) in [
+            (b"_POSIX_PRIORITY_SCHEDULING".as_slice(), SC_PRIORITY_SCHEDULING),
+            (b"_POSIX_THREAD_PRIORITY_SCHEDULING", SC_THREAD_PRIORITY_SCHEDULING),
+            (b"_POSIX_THREAD_CPUTIME", SC_THREAD_CPUTIME),
+        ] {
+            assert_eq!(sysconf_selector(name), Some(selector));
+            assert_eq!(sysconf(selector), Ok(Some(202405)));
+        }
         assert_eq!(sysconf_selector(b"_POSIX_FSYNC"), Some(SC_FSYNC));
         assert_eq!(sysconf(SC_FSYNC), Ok(Some(202405)));
         assert_eq!(sysconf_selector(b"_XOPEN_VERSION"), Some(SC_XOPEN_VERSION));
@@ -175,6 +187,7 @@ mod tests {
             ("NSIG", SC_NSIG),
             ("OPEN_MAX", SC_OPEN_MAX),
             ("PAGESIZE", SC_PAGESIZE),
+            ("PRIORITY_SCHEDULING", SC_PRIORITY_SCHEDULING),
             ("RE_DUP_MAX", SC_RE_DUP_MAX),
             ("RTSIG_MAX", SC_RTSIG_MAX),
             ("SAVED_IDS", SC_SAVED_IDS),
@@ -182,6 +195,8 @@ mod tests {
             ("SIGQUEUE_MAX", SC_SIGQUEUE_MAX),
             ("STREAM_MAX", SC_STREAM_MAX),
             ("SYMLOOP_MAX", SC_SYMLOOP_MAX),
+            ("THREAD_CPUTIME", SC_THREAD_CPUTIME),
+            ("THREAD_PRIORITY_SCHEDULING", SC_THREAD_PRIORITY_SCHEDULING),
             ("THREADS", SC_THREADS),
             ("TTY_NAME_MAX", SC_TTY_NAME_MAX),
             ("TZNAME_MAX", SC_TZNAME_MAX),

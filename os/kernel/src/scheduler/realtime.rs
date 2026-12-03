@@ -131,6 +131,7 @@ impl Kernel {
                 // Capture the position for IPC donation before requeuing on wake.
                 if !task.stopped
                     && (self.reply_owner[SERVER] == Some(slot)
+                        || matches!(task.state, State::DeferredReply { .. })
                         || (task.state == State::Sending && self.pending[..self.pending_count].contains(&slot)))
                 {
                     service_rank = service_rank.max(self.rank(slot));
@@ -234,6 +235,11 @@ mod tests {
         k.tasks[SERVER].state = State::Ready;
         assert_eq!(k.realtime_next(), Some(SERVER));
         k.reply_owner[SERVER] = None;
+        k.tasks[CLIENT].state = State::DeferredReply { restart: false };
+        k.tasks[SERVER].state = State::Receiving(super::super::Receive::Plain);
+        assert_eq!(k.realtime_next(), Some(peer));
+        k.tasks[SERVER].state = State::Ready;
+        assert_eq!(k.realtime_next(), Some(SERVER));
         k.tasks[CLIENT].state = State::Ready;
         assert_eq!(k.realtime_next(), Some(CLIENT));
     }
