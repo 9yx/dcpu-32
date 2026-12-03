@@ -55,14 +55,21 @@ fn expand(args: Vec<String>, depth: usize, out: &mut Vec<String>) -> Result<(), 
 }
 
 pub fn link_args(args: Vec<String>) -> Result<(), String> {
+    enum Argument {
+        File(String),
+        Library { name: String, static_only: bool },
+        Needed(String),
+    }
+
     let mut expanded = Vec::new();
     expand(args, 0, &mut expanded)?;
     let mut args = expanded.into_iter();
     let mut output = PathBuf::from("a.out");
     let mut opts = LinkOptions::default();
     let mut dirs = Vec::<PathBuf>::new();
-    let mut files = Vec::new();
+    let mut inputs_in_order = Vec::new();
     let mut whole = false;
+    let mut static_only = false;
     let mut saved_states = Vec::new();
     let mut groups = 0u32;
     while let Some(arg) = args.next() {
@@ -75,14 +82,14 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             "-e" | "--entry" => opts.entry = value()?,
             "-u" | "--undefined" => opts.undefined.push(value()?),
             "-L" | "--library-path" => dirs.push(value()?.into()),
-            "-l" | "--library" => files.push((value()?, true, whole)),
+            "-l" | "--library" => inputs_in_order.push((Argument::Library { name: value()?, static_only }, whole)),
             "-shared" | "--shared" => opts.shared = true,
             "-soname" | "--soname" => opts.soname = Some(value()?),
-            "--needed" => opts.needed.push(value()?),
+            "--needed" => inputs_in_order.push((Argument::Needed(value()?), whole)),
             "--gc-sections" => opts.gc_sections = true,
             "--no-gc-sections" => opts.gc_sections = false,
-            "--push-state" => saved_states.push(whole),
-            "--pop-state" => whole = saved_states.pop().ok_or("unmatched --pop-state")?,
+            "--push-state" => saved_states.push((whole, static_only)),
+            "--pop-state" => (whole, static_only) = saved_states.pop().ok_or("unmatched --pop-state")?,
             "--whole-archive" => whole = true,
             "--no-whole-archive" => whole = false,
             "--start-group" | "-(" => groups += 1,
@@ -95,12 +102,10 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
                 "noexecstack" | "norelro" | "now" => {}
                 other => return Err(format!("unsupported -z {other}")),
             },
-            // GNU search/driver hints have no side effects for a static-only, stripped image.
-            "-Bstatic"
-            | "-Bdynamic"
-            | "-static"
-            | "--static"
-            | "--as-needed"
+            "-Bstatic" | "-static" | "--static" => static_only = true,
+            "-Bdynamic" => static_only = false,
+            // The profile records all direct dynamic inputs in encounter order.
+            "--as-needed"
             | "--no-as-needed"
             | "--no-undefined"
             | "--no-dynamic-linker"
@@ -118,38 +123,47 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             _ if arg.starts_with("--output=") => output = arg[9..].into(),
             _ if arg.starts_with("--undefined=") => opts.undefined.push(arg[12..].to_owned()),
             _ if arg.starts_with("--library-path=") => dirs.push(arg[15..].into()),
-            _ if arg.starts_with("--library=") => files.push((arg[10..].to_owned(), true, whole)),
+            _ if arg.starts_with("--library=") => inputs_in_order.push((
+                Argument::Library { name: arg[10..].to_owned(), static_only }, whole,
+            )),
             _ if arg.starts_with("-u") => opts.undefined.push(arg[2..].to_owned()),
             _ if arg.starts_with("-L") => dirs.push(arg[2..].into()),
-            _ if arg.starts_with("-l") => files.push((arg[2..].to_owned(), true, whole)),
+            _ if arg.starts_with("-l") => inputs_in_order.push((
+                Argument::Library { name: arg[2..].to_owned(), static_only }, whole,
+            )),
             _ if arg.starts_with('-') => return Err(format!("unsupported linker argument {arg}")),
-            _ => files.push((arg, false, whole)),
+            _ => inputs_in_order.push((Argument::File(arg), whole)),
         }
     }
     if groups != 0 {
         return Err("unclosed --start-group".into());
     }
-    if (opts.soname.is_some() || !opts.needed.is_empty()) && !opts.shared {
-        return Err("soname and needed entries require -shared".into());
+    if opts.soname.is_some() && !opts.shared {
+        return Err("soname requires -shared".into());
     }
     let mut inputs = Vec::new();
-    for (name, library, whole) in files {
-        let path = if library {
-            let file = name
-                .strip_prefix(':')
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("lib{name}.a"));
-            dirs.iter()
-                .map(|d| d.join(&file))
-                .find(|p| p.is_file())
-                .ok_or_else(|| format!("static library {file} not found in -L paths"))?
-        } else {
-            name.into()
+    for (arg, whole_archive) in inputs_in_order {
+        let path = match arg {
+            Argument::File(name) => name.into(),
+            Argument::Needed(name) => {
+                inputs.push(Input::Needed(name));
+                continue;
+            }
+            Argument::Library { name, static_only } => {
+                let names = match name.strip_prefix(':') {
+                    Some(exact) => vec![exact.to_owned()],
+                    None if opts.shared && !static_only => {
+                        vec![format!("lib{name}.so"), format!("lib{name}.a")]
+                    }
+                    None => vec![format!("lib{name}.a")],
+                };
+                dirs.iter()
+                    .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+                    .find(|path| path.is_file())
+                    .ok_or_else(|| format!("library {name} not found in -L paths"))?
+            }
         };
-        inputs.push(Input {
-            path,
-            whole_archive: whole,
-        });
+        inputs.push(Input::File { path, whole_archive });
     }
     opts.runtime = if let Some(path) = env::var_os("DCPU32_RUNTIME") {
         Some(path.into())

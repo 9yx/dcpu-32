@@ -1,7 +1,7 @@
 //! ELF32 tables for the DCPU32 shared-object profile.
-use super::{Symbol, PF_R, PF_W, PF_X, SHN_UNDEF, STB_GLOBAL, STB_WEAK};
+use super::{c_string, half, region, word, Symbol, PF_R, PF_W, PF_X, SHN_UNDEF, STB_GLOBAL, STB_WEAK};
 use dcpu32::elf::{self, Segment};
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 const DT_NULL: u32 = 0;
 const DT_NEEDED: u32 = 1;
@@ -20,6 +20,64 @@ const R_RELATIVE: u32 = 6;
 const R_RELATIVE_HI22: u32 = 7;
 const R_RELATIVE_LO10: u32 = 8;
 const SHF_ALLOC: u32 = 2;
+
+pub(super) fn dependency_name(file: &[u8], path: &Path) -> Result<String, String> {
+    let header = file.get(..52).ok_or("truncated shared ELF header")?;
+    if &header[..9] != b"\x7fELF\x01\x01\x01\x00\x00"
+        || half(header, 16) != 3
+        || half(header, 18) != 0
+        || word(header, 20) != 1
+        || word(header, 36) != elf::SHARED_PROFILE_FLAGS
+        || half(header, 40) != 52
+        || half(header, 42) != 32
+    {
+        return Err("expected a DCPU32 ELF32 shared object".into());
+    }
+
+    let headers = region(file, word(header, 28), u32::from(half(header, 44)) * 32)?;
+    let mut segments = headers.chunks_exact(32).filter(|ph| word(ph, 0) == 2);
+    let dynamic = segments.next().ok_or("missing PT_DYNAMIC")?;
+    if segments.next().is_some() || word(dynamic, 16) % 8 != 0 {
+        return Err("invalid PT_DYNAMIC".into());
+    }
+    let tags = region(file, word(dynamic, 4), word(dynamic, 16))?;
+    let mut soname = None;
+    let mut strtab = None;
+    let mut strsz = None;
+    let mut entries = tags.chunks_exact(8);
+    loop {
+        let tag = entries.next().ok_or("unterminated PT_DYNAMIC")?;
+        match word(tag, 0) {
+            DT_NULL => break,
+            DT_SONAME => soname = Some(word(tag, 4)),
+            DT_STRTAB => strtab = Some(word(tag, 4)),
+            DT_STRSZ => strsz = Some(word(tag, 4)),
+            _ => {}
+        }
+    }
+    let Some(offset) = soname else {
+        return path.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .ok_or_else(|| "shared library has no UTF-8 filename".into());
+    };
+    let address = strtab.ok_or("missing DT_STRTAB")?;
+    let size = strsz.ok_or("missing DT_STRSZ")?;
+    let strings = headers.chunks_exact(32).filter(|ph| word(ph, 0) == 1)
+        .find_map(|ph| {
+            let relative = address.checked_sub(word(ph, 8))?;
+            if relative.checked_add(size)? > word(ph, 16) {
+                return None;
+            }
+            word(ph, 4).checked_add(relative)
+        })
+        .ok_or("DT_STRTAB outside file-backed PT_LOAD")?;
+    let name = c_string(region(file, strings, size)?, offset as usize, "DT_SONAME")?;
+    if name.is_empty() {
+        return Err("empty DT_SONAME".into());
+    }
+    Ok(name)
+}
 
 pub(super) fn exported(symbol: &Symbol) -> bool {
     matches!(symbol.bind, STB_GLOBAL | STB_WEAK) && matches!(symbol.visibility, 0 | 3)
@@ -306,7 +364,28 @@ fn write_sections(file: &mut Vec<u8>, sections: Vec<Section>) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{half, word};
+
+    #[test]
+    fn dependency_name_uses_program_headers_and_checks_soname_bounds() {
+        let path = Path::new("build/libinput.so");
+        let build = |soname| {
+            let code = Segment { va: 0x1000, file: &[0; 4], mem_len: 4, elf_flags: PF_R | PF_X };
+            Tables::new().finish(vec![code], 0x2000, 0x1000, soname, &[]).unwrap()
+        };
+        assert_eq!(dependency_name(&build(None), path).unwrap(), "libinput.so");
+
+        let mut file = build(Some("libguest.so"));
+        file[32..36].fill(0);
+        file[46..52].fill(0);
+        assert_eq!(dependency_name(&file, path).unwrap(), "libguest.so");
+        let ph = 52 + 2 * 32;
+        let offset = word(&file, ph + 4);
+        let size = word(&file, ph + 16);
+        let tags = &mut file[offset as usize..(offset + size) as usize];
+        let name = tags.chunks_exact_mut(8).find(|tag| word(tag, 0) == DT_SONAME).unwrap();
+        name[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(dependency_name(&file, path).is_err());
+    }
 
     #[test]
     fn relative_relocations_and_imports_are_indexed_without_moving_local_branches() {

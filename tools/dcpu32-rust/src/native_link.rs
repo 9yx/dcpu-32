@@ -51,14 +51,14 @@ const PF_R: u32 = 4;
 const PF_W: u32 = 2;
 const PF_X: u32 = 1;
 
-pub struct Input {
-    pub path: PathBuf,
-    pub whole_archive: bool,
+pub enum Input {
+    File { path: PathBuf, whole_archive: bool },
+    Needed(String),
 }
 
 impl Input {
     pub fn file(path: impl Into<PathBuf>) -> Self {
-        Self {
+        Self::File {
             path: path.into(),
             whole_archive: false,
         }
@@ -70,7 +70,6 @@ pub struct LinkOptions {
     pub gc_sections: bool,
     pub shared: bool,
     pub soname: Option<String>,
-    pub needed: Vec<String>,
     pub forbid_text_relocations: bool,
     pub undefined: Vec<String>,
     pub runtime: Option<PathBuf>,
@@ -83,7 +82,6 @@ impl Default for LinkOptions {
             gc_sections: false,
             shared: false,
             soname: None,
-            needed: Vec::new(),
             forbid_text_relocations: false,
             undefined: Vec::new(),
             runtime: None,
@@ -120,10 +118,32 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
         })
         .collect();
     let mut members = Vec::new();
+    let mut needed = Vec::new();
+    let mut seen_dependencies = HashSet::new();
     for input in inputs {
-        let path = &input.path;
+        let (path, whole_archive) = match input {
+            Input::File { path, whole_archive } => (path, *whole_archive),
+            Input::Needed(name) => {
+                if !options.shared {
+                    return Err("needed entries require -shared".into());
+                }
+                if seen_dependencies.insert(name.clone()) {
+                    needed.push(name.clone());
+                }
+                continue;
+            }
+        };
         let file = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if file.starts_with(b"!<arch>\n") {
+        if file.starts_with(b"\x7fELF") && file.get(16..18) == Some(&[3, 0]) {
+            if !options.shared {
+                return Err(format!("{}: shared library inputs require -shared", path.display()));
+            }
+            let name = dynamic::dependency_name(&file, path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            if seen_dependencies.insert(name.clone()) {
+                needed.push(name);
+            }
+        } else if file.starts_with(b"!<arch>\n") {
             let compiler_builtins = path.file_name().and_then(|name| name.to_str()).is_some_and(
                 |name| name.starts_with("libcompiler_builtins-") && name.ends_with(".rlib"),
             );
@@ -147,7 +167,7 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
                 }
                 members.push(Member {
                     object,
-                    eager: input.whole_archive,
+                    eager: whole_archive,
                 });
             }
         } else {
@@ -184,7 +204,7 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
     }
     let definitions = resolve_globals(&objects)?;
     collect_sections(&mut objects, options, &definitions)?;
-    let bytes = finish(&mut objects, options, &definitions)?;
+    let bytes = finish(&mut objects, options, &definitions, &needed)?;
     fs::write(output, bytes).map_err(|e| format!("{}: {e}", output.display()))
 }
 
@@ -726,7 +746,9 @@ fn patch(field: &mut [u8], kind: u32, value: u32, place: u32) -> Result<(), Stri
     Ok(())
 }
 
-fn finish(objects: &mut [Object], options: &LinkOptions, defs: &Definitions) -> Result<Vec<u8>, String> {
+fn finish(
+    objects: &mut [Object], options: &LinkOptions, defs: &Definitions, needed: &[String],
+) -> Result<Vec<u8>, String> {
     let mut cursor = if options.shared { PAGE } else { BASE };
     let mut outputs = Vec::new();
     for flags in [PF_R | PF_X, PF_R, PF_R | PF_W] {
@@ -888,7 +910,7 @@ fn finish(objects: &mut [Object], options: &LinkOptions, defs: &Definitions) -> 
         if options.forbid_text_relocations && tables.has_text_relocations() {
             return Err("read-only dynamic relocations are forbidden by -z text".into());
         }
-        return tables.finish(segments, align_up(cursor, PAGE)?, alignment, options.soname.as_deref(), &options.needed);
+        return tables.finish(segments, align_up(cursor, PAGE)?, alignment, options.soname.as_deref(), needed);
     }
     let file = elf::executable(start, &segments)?;
     Image::parse(&file)

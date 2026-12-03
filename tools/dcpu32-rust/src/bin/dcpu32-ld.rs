@@ -7,7 +7,7 @@ fn main() -> ExitCode {
             println!("DCPU32 ELF linker {}", env!("CARGO_PKG_VERSION"));
         }
         [arg] if arg == "--help" => {
-            println!("dcpu32-ld [-o FILE] [-e SYMBOL] [-shared [-soname NAME] [--needed NAME]...] [-L DIR] [-l NAME] [--gc-sections] INPUT.o|LIB.a|LIB.rlib ...");
+            println!("dcpu32-ld [-o FILE] [-e SYMBOL] [-shared [-soname NAME] [--needed NAME]...] [-L DIR] [-l NAME] [--gc-sections] INPUT.o|LIB.a|LIB.rlib|LIB.so ...");
         }
         _ => {
             if let Err(err) = dcpu32_rust::link_args(args) {
