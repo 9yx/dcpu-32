@@ -55,6 +55,14 @@ fn check_dlfcn() {
         assert!(!hook.is_null());
         let object = ffi::dlopen(c"/libfixture.so".as_ptr(), NOW);
         assert!(!object.is_null());
+        let earlier_counter = ffi::dlsym(provider, c"counter".as_ptr()).cast::<u32>();
+        let own_counter = ffi::dlsym(object, c"counter".as_ptr()).cast::<u32>();
+        assert!(!earlier_counter.is_null() && !own_counter.is_null() && own_counter != earlier_counter);
+        let address = ffi::dlsym(object, c"address".as_ptr());
+        assert!(!address.is_null());
+        let getter = core::mem::transmute::<*mut c_void, extern "C" fn() -> *mut u32>(address);
+        assert_eq!(getter(), earlier_counter);
+        assert_eq!(earlier_counter.read(), 37);
         assert_eq!(ffi::dlclose(provider), 0);
         assert_eq!(ffi::dlclose(alias), 0);
         assert_eq!(ffi::dlsym(object, c"library_hook".as_ptr()), hook);
@@ -115,14 +123,19 @@ fn check_program_exports() {
         assert!(!process.is_null());
         let hook = ffi::dlsym(process, c"program_hook".as_ptr());
         assert!(!hook.is_null());
-        let library = ffi::dlopen(c"/libprogram.so".as_ptr(), NOW | LOCAL);
-        assert!(!library.is_null());
-        let slot = ffi::dlsym(library, c"program_hook_slot".as_ptr()).cast::<u32>();
-        assert!(!slot.is_null());
-        assert_eq!(slot.read(), hook as u32);
-        let invoke = core::mem::transmute::<u32, extern "C" fn() -> u32>(slot.read());
-        assert_eq!(invoke(), 101);
-        assert_eq!(ffi::dlclose(library), 0);
+        for (path, symbolic) in [(c"/libprogram.so", false), (c"/libprogram-symbolic.so", true)] {
+            let library = ffi::dlopen(path.as_ptr(), NOW | LOCAL);
+            assert!(!library.is_null());
+            let own = ffi::dlsym(library, c"program_hook".as_ptr());
+            assert!(!own.is_null() && own != hook);
+            let slot = ffi::dlsym(library, c"program_hook_slot".as_ptr()).cast::<u32>();
+            assert!(!slot.is_null());
+            let expected = if symbolic { own } else { hook };
+            assert_eq!(slot.read(), expected as u32);
+            let invoke = core::mem::transmute::<u32, extern "C" fn() -> u32>(slot.read());
+            assert_eq!(invoke(), if symbolic { 102 } else { 101 });
+            assert_eq!(ffi::dlclose(library), 0);
+        }
         assert_eq!(ffi::dlclose(process), 0);
     }
 }

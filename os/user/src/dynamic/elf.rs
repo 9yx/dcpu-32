@@ -223,7 +223,7 @@ impl<'a> Image<'a> {
     }
 
     pub fn relocate(
-        &self, memory: &mut [u8], bias: u32, mut resolve: impl FnMut(&[u8]) -> Option<u32>,
+        &self, memory: &mut [u8], bias: u32, mut resolve: impl FnMut(&[u8], bool) -> Option<u32>,
     ) -> Result<(), Error> {
         if memory.len() != (self.end - self.start) as usize {
             return Err(InvalidImage);
@@ -244,12 +244,17 @@ impl<'a> Image<'a> {
                 1..=5 if index != 0 => {
                     let symbol = self.tables.symbol(index)?;
                     if symbol.section != 0 {
-                        self.value(&symbol, bias)?
+                        let own = self.value(&symbol, bias)?;
+                        if !self.tables.symbolic && matches!(symbol.bind, 1 | 2) && symbol.visibility == 0 {
+                            resolve(string(self.tables.strings, symbol.name)?, true).unwrap_or(own)
+                        } else {
+                            own
+                        }
                     } else {
                         if !matches!(symbol.bind, 1 | 2) || symbol.visibility != 0 {
                             return Err(InvalidImage);
                         }
-                        match resolve(string(self.tables.strings, symbol.name)?) {
+                        match resolve(string(self.tables.strings, symbol.name)?, false) {
                             Some(value) => value,
                             None if symbol.bind == 2 => 0,
                             None => return Err(UndefinedSymbol),
@@ -296,6 +301,7 @@ struct Tags {
     rela_entry: Option<u32>,
     soname: Option<u32>,
     textrel: bool,
+    symbolic: bool,
 }
 
 struct Tables<'a> {
@@ -306,6 +312,7 @@ struct Tables<'a> {
     symbol_count: u32,
     relocations: &'a [u8],
     textrel: bool,
+    symbolic: bool,
 }
 
 struct Symbol {
@@ -320,7 +327,8 @@ struct Symbol {
 
 impl<'a> Tables<'a> {
     const EMPTY: Self = Self {
-        strings: &[], symbols: &[], hash: &[], buckets: 0, symbol_count: 0, relocations: &[], textrel: false,
+        strings: &[], symbols: &[], hash: &[], buckets: 0, symbol_count: 0, relocations: &[],
+        textrel: false, symbolic: false,
     };
 
     fn parse(image: &Image<'a>, bytes: &[u8]) -> Result<Self, Error> {
@@ -340,7 +348,7 @@ impl<'a> Tables<'a> {
                 10 => &mut tags.str_size,
                 11 => &mut tags.sym_entry,
                 14 => &mut tags.soname,
-                16 => continue, // DT_SYMBOLIC, internal definitions take precedence.
+                16 => { tags.symbolic = true; continue; }
                 22 => { tags.textrel = true; continue; }
                 _ => return Err(Unsupported),
             };
@@ -370,7 +378,10 @@ impl<'a> Tables<'a> {
                 image.read_only_bytes(address, length)?,
             _ => return Err(InvalidImage),
         };
-        Ok(Self { strings, symbols, hash, buckets, symbol_count, relocations, textrel: tags.textrel })
+        Ok(Self {
+            strings, symbols, hash, buckets, symbol_count, relocations,
+            textrel: tags.textrel, symbolic: tags.symbolic,
+        })
     }
 
     fn symbol(&self, index: u32) -> Result<Symbol, Error> {
@@ -445,8 +456,8 @@ mod tests {
             memory[at..at + source.len()].copy_from_slice(source);
         }
         let bias = 0x4000_0000;
-        assert_eq!(image.relocate(&mut memory, bias, |_| None), Err(UndefinedSymbol));
-        image.relocate(&mut memory, bias, |name| (name == b"hook").then_some(0x7000)).unwrap();
+        assert_eq!(image.relocate(&mut memory, bias, |_, _| None), Err(UndefinedSymbol));
+        image.relocate(&mut memory, bias, |name, _| (name == b"hook").then_some(0x7000)).unwrap();
         assert_eq!(image.lookup(b"entry", bias), Ok(Some(0x4000_1000)));
         assert_eq!(image.lookup(b"hook", bias), Ok(None));
         assert_eq!(word(&memory, 0), 0x5800_0000 | (0x4000_2000 >> 10));
@@ -489,6 +500,6 @@ mod tests {
         let mut file = original;
         fields(&mut file, DYNAMIC + 64, &[0, 0]);
         let mut memory = [0; 0x3000];
-        assert_eq!(Image::parse(&file).unwrap().relocate(&mut memory, 0, |_| None), Err(InvalidImage));
+        assert_eq!(Image::parse(&file).unwrap().relocate(&mut memory, 0, |_, _| None), Err(InvalidImage));
     }
 }

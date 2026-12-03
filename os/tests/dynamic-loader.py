@@ -5,7 +5,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, image, library, provider, needed, cycle, broken, program = sys.argv[1:]
+emulator, image, library, provider, needed, cycle, broken, program, symbolic = sys.argv[1:]
 with TemporaryDirectory() as work:
     disk = Path(work) / "shared.ustar"
     with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as archive:
@@ -14,6 +14,7 @@ with TemporaryDirectory() as work:
         archive.add(needed, arcname="libneeded.so")
         archive.add(broken, arcname="libbroken.so")
         archive.add(program, arcname="libprogram.so")
+        archive.add(symbolic, arcname="libprogram-symbolic.so")
         library_dir = tarfile.TarInfo("lib")
         library_dir.type = tarfile.DIRTYPE
         library_dir.mode = 0o755
@@ -30,4 +31,4 @@ with TemporaryDirectory() as work:
     assert result.returncode == 0, result
     assert result.stdout == b"9P shared object loaded and executed\nconsole: stopped\n", result
     assert b"Halted " in result.stderr, result
-print("9P shared object mapping, C handles, cyclic dependencies, rollback and program exports passed")
+print("9P shared object mapping, C handles, cyclic dependencies, rollback and symbol binding passed")

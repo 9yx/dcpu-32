@@ -107,6 +107,8 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             },
             "-Bstatic" | "-static" | "--static" => static_only = true,
             "-Bdynamic" => static_only = false,
+            "-Bsymbolic" => opts.symbolic = true,
+            "-Bno-symbolic" => opts.symbolic = false,
             // The profile records all direct dynamic inputs in encounter order.
             "--as-needed"
             | "--no-as-needed"

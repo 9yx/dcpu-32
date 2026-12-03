@@ -147,7 +147,8 @@ dynamic-loader-check: image emulator
 	"$(OUT)/release/dcpu32-ld" -shared --gc-sections -o "$(OUT)/libbroken.so" "$(OUT)/dynamic-loader.o" "$(OUT)/libcycle_link.so" --needed missing.so
 	LD_PRELOAD="$(ROOT)/target/llvm-dcpu32/libDCPU32.so" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared-program.s" -o "$(OUT)/dynamic-program.o"
 	"$(OUT)/release/dcpu32-ld" -shared --gc-sections -o "$(OUT)/libprogram.so" "$(OUT)/dynamic-program.o"
-	python3 tests/dynamic-loader.py "$(EMU)" "$(OUT)/dynamic-loader.bin" "$(OUT)/libfixture.so" "$(OUT)/libprovider.so" "$(OUT)/libneeded.so" "$(OUT)/libcycle_link.so" "$(OUT)/libbroken.so" "$(OUT)/libprogram.so"
+	"$(OUT)/release/dcpu32-ld" -shared -Bsymbolic --gc-sections -o "$(OUT)/libprogram-symbolic.so" "$(OUT)/dynamic-program.o"
+	python3 tests/dynamic-loader.py "$(EMU)" "$(OUT)/dynamic-loader.bin" "$(OUT)/libfixture.so" "$(OUT)/libprovider.so" "$(OUT)/libneeded.so" "$(OUT)/libcycle_link.so" "$(OUT)/libbroken.so" "$(OUT)/libprogram.so" "$(OUT)/libprogram-symbolic.so"
 
 check: run $(OUT)/programs.bin shell-check dynamic-loader-check
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace

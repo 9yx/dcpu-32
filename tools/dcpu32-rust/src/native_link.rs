@@ -72,6 +72,7 @@ pub struct LinkOptions {
     pub shared: bool,
     pub soname: Option<String>,
     pub forbid_text_relocations: bool,
+    pub symbolic: bool,
     pub export_dynamic: bool,
     pub export_symbols: Vec<String>,
     pub undefined: Vec<String>,
@@ -86,6 +87,7 @@ impl Default for LinkOptions {
             shared: false,
             soname: None,
             forbid_text_relocations: false,
+            symbolic: false,
             export_dynamic: false,
             export_symbols: Vec::new(),
             undefined: Vec::new(),
@@ -840,7 +842,7 @@ fn finish(
         }
         start
     };
-    let mut dynamic = options.shared.then(dynamic::Tables::new);
+    let mut dynamic = options.shared.then(|| dynamic::Tables::new(options.symbolic));
     let program_exports = if options.shared {
         None
     } else {
@@ -907,8 +909,7 @@ fn finish(
                 .unwrap();
             let offset = (place - output.base) as usize;
             if let Some(tables) = dynamic.as_mut() {
-                let value = addr.wrapping_add(reloc.addend as u32);
-                if tables.relocation(sym, definition.is_some(), relative, place, reloc.kind, value, output.flags)? {
+                if tables.relocation(sym, definition.is_some(), relative, place, reloc.kind, addr, reloc.addend as u32, output.flags)? {
                     continue;
                 }
             }

@@ -134,8 +134,8 @@ impl Registry {
         })
     }
 
-    fn resolve(&self, name: &[u8], mask: u32) -> Result<Option<(usize, u32)>, Failure> {
-        for (index, module) in self.ordered(mask) {
+    fn resolve(&self, name: &[u8], mask: u32, before: usize) -> Result<Option<(usize, u32)>, Failure> {
+        for (index, module) in self.ordered(mask).take_while(|(_, module)| module.token < before) {
             if let Some(library) = &module.library {
                 if let Some(symbol) = library.symbol(name)? {
                     return Ok(Some((index, symbol as u32)));
@@ -218,14 +218,19 @@ impl Registry {
         for &slot in &graph.slots[..graph.len] {
             let slot = slot as usize;
             if created & (1 << slot) == 0 { continue; }
-            let mut library = self.modules[slot].as_mut().unwrap().library.take().unwrap();
+            let module = self.modules[slot].as_mut().unwrap();
+            let token = module.token;
+            let mut library = module.library.take().unwrap();
             let mut imports = 0;
             let mut failure = None;
-            let result = library.link(|name| {
+            let result = library.link(|name, defined| {
                 if let Some(address) = program::symbol(name) {
                     return Some(address);
                 }
-                match self.resolve(name, scope) {
+                // The defining module is temporarily out of the search. An
+                // earlier module may preempt it; otherwise its own value wins.
+                let before = if defined { token } else { usize::MAX };
+                match self.resolve(name, scope, before) {
                     Ok(Some((index, address))) => {
                         imports |= 1 << index;
                         Some(address)
@@ -287,7 +292,8 @@ impl Registry {
             if let Some(address) = program::symbol(name) {
                 return Ok(address);
             }
-            return self.resolve(name, self.global_mask())?.map(|(_, address)| address).ok_or(Failure::NotFound);
+            return self.resolve(name, self.global_mask(), usize::MAX)?
+                .map(|(_, address)| address).ok_or(Failure::NotFound);
         }
         let root = self.modules.iter().position(|m| m.as_ref().is_some_and(|m| m.token == handle && m.opens != 0))
             .ok_or(Failure::InvalidHandle)?;

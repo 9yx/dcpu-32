@@ -72,13 +72,13 @@ impl Library {
 
     /// Resolve imports from a caller-owned symbol scope. The resolver is
     /// called before any executable pages in the new object are published.
-    pub fn open_with(path: &[u8], resolve: impl FnMut(&[u8]) -> Option<u32>) -> Result<Self, Error> {
+    pub fn open_with(path: &[u8], mut resolve: impl FnMut(&[u8]) -> Option<u32>) -> Result<Self, Error> {
         let (file, info) = File::open(path)?;
         let mut library = Self::prepare(file, info)?;
         if library.needed()?.next().is_some() {
             return Err(Error::Unsupported);
         }
-        library.link(resolve)?;
+        library.link(|name, defined| if defined { None } else { resolve(name) })?;
         Ok(library)
     }
 
@@ -109,7 +109,7 @@ impl Library {
         Ok(Image::parse(self.source.bytes())?.needed())
     }
 
-    pub(super) fn link(&mut self, resolve: impl FnMut(&[u8]) -> Option<u32>) -> Result<(), Error> {
+    pub(super) fn link(&mut self, resolve: impl FnMut(&[u8], bool) -> Option<u32>) -> Result<(), Error> {
         let elf = Image::parse(self.source.bytes())?;
         let image = &mut self.image;
         let padding = (self.bias.wrapping_add(elf.start) - image.pointer as u32) as usize;

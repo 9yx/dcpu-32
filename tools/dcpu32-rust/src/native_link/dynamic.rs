@@ -98,16 +98,18 @@ pub(super) struct Tables {
     indices: HashMap<String, u32>,
     relocations: Vec<u8>,
     textrel: bool,
+    symbolic: bool,
 }
 
 impl Tables {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(symbolic: bool) -> Self {
         Self {
             strings: vec![0],
             symbols: Vec::new(),
             indices: HashMap::new(),
             relocations: Vec::new(),
             textrel: false,
+            symbolic,
         }
     }
 
@@ -150,20 +152,30 @@ impl Tables {
     // PC-relative values are invariant under the load bias.
     pub(super) fn relocation(
         &mut self, symbol: &Symbol, defined: bool, relative: bool, place: u32,
-        kind: u32, value: u32, flags: u32,
+        kind: u32, address: u32, addend: u32, flags: u32,
     ) -> Result<bool, String> {
-        let (index, kind) = match (defined, relative, kind) {
-            (false, _, 1..=5) => {
+        let preemptible = if defined && !self.symbolic && symbol.bind != super::STB_LOCAL && symbol.visibility == 0 {
+            self.indices.get(&symbol.name).copied().filter(|&index| {
+                let entry = &self.symbols[index as usize - 1];
+                entry.section != SHN_UNDEF && entry.visibility == 0
+            })
+        } else {
+            None
+        };
+        let value = address.wrapping_add(addend);
+        let (index, kind, value) = match (defined, relative, kind, preemptible) {
+            (true, _, 1..=5, Some(index)) => (index, kind, addend),
+            (false, _, 1..=5, _) => {
                 if symbol.visibility != 0 {
                     return Err(format!("undefined non-default symbol {}", symbol.name));
                 }
-                (self.symbol(symbol, 0, SHN_UNDEF)?, kind)
+                (self.symbol(symbol, 0, SHN_UNDEF)?, kind, addend)
             }
-            (true, true, 1) => (0, R_RELATIVE),
-            (true, true, 4) => (0, R_RELATIVE_HI22),
-            (true, true, 5) => (0, R_RELATIVE_LO10),
-            (true, false, 2 | 3) => (0, kind), // Absolute S represented by the addend.
-            (true, _, 1..=5) => return Ok(false),
+            (true, true, 1, None) => (0, R_RELATIVE, value),
+            (true, true, 4, None) => (0, R_RELATIVE_HI22, value),
+            (true, true, 5, None) => (0, R_RELATIVE_LO10, value),
+            (true, false, 2 | 3, None) => (0, kind, value),
+            (true, _, 1..=5, None) => return Ok(false),
             _ => return Err(format!("unsupported DCPU32 relocation {kind}")),
         };
         self.textrel |= flags & PF_W == 0;
@@ -258,7 +270,7 @@ impl Tables {
         }
         for (tag, value) in [
             (DT_HASH, hash), (DT_STRTAB, strtab), (DT_SYMTAB, symtab),
-            (DT_STRSZ, size(strings)?), (DT_SYMENT, 16), (DT_SYMBOLIC, 0),
+            (DT_STRSZ, size(strings)?), (DT_SYMENT, 16),
         ] {
             words(&mut tags, [tag, value]);
         }
@@ -267,6 +279,9 @@ impl Tables {
         }
         if let Some(soname) = soname {
             words(&mut tags, [DT_SONAME, soname]);
+        }
+        if self.symbolic {
+            words(&mut tags, [DT_SYMBOLIC, 0]);
         }
         if self.textrel {
             words(&mut tags, [DT_TEXTREL, 0]);
@@ -366,11 +381,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_exports_keep_named_relocations_and_protected_exports_bind_locally() {
+        let mut symbol = Symbol {
+            name: "hook".into(), bind: STB_GLOBAL, kind: 2, visibility: 0,
+            shndx: 1, value: 0, size: 4,
+        };
+        let mut tables = Tables::new(false);
+        assert_eq!(tables.symbol(&symbol, 0x1000, 1).unwrap(), 1);
+        assert!(tables.relocation(&symbol, true, true, 0x2000, 1, 0x1000, 4, PF_W).unwrap());
+        assert_eq!(word(&tables.relocations, 4), (1 << 8) | 1);
+        assert_eq!(word(&tables.relocations, 8), 4);
+
+        symbol.name = "protected_hook".into();
+        symbol.visibility = 3;
+        tables.symbol(&symbol, 0x1000, 1).unwrap();
+        assert!(tables.relocation(&symbol, true, true, 0x2004, 1, 0x1000, 4, PF_W).unwrap());
+        assert_eq!(word(&tables.relocations, 16), R_RELATIVE);
+        assert_eq!(word(&tables.relocations, 20), 0x1004);
+    }
+
+    #[test]
     fn dependency_name_uses_program_headers_and_checks_soname_bounds() {
         let path = Path::new("build/libinput.so");
         let build = |soname| {
             let code = Segment { va: 0x1000, file: &[0; 4], mem_len: 4, elf_flags: PF_R | PF_X };
-            Tables::new().finish(vec![code], 0x2000, 0x1000, soname, &[]).unwrap()
+            Tables::new(false).finish(vec![code], 0x2000, 0x1000, soname, &[]).unwrap()
         };
         assert_eq!(dependency_name(&build(None), path).unwrap(), "libinput.so");
 
@@ -397,18 +432,18 @@ mod tests {
             name: "external".into(), bind: STB_WEAK, kind: 0, visibility: 0,
             shndx: SHN_UNDEF, value: 0, size: 0,
         };
-        let mut tables = Tables::new();
+        let mut tables = Tables::new(true);
         assert_eq!(tables.symbol(&local, 0x1000, 1).unwrap(), 1);
-        assert!(!tables.relocation(&local, true, true, 0x1000, 2, 0x1000, PF_X).unwrap());
+        assert!(!tables.relocation(&local, true, true, 0x1000, 2, 0x1000, 0, PF_X).unwrap());
         for (place, original, expected) in [(0x1004, 4, 7), (0x1008, 5, 8), (0x2000, 1, 6)] {
             let flags = if place < 0x2000 { PF_R | PF_X } else { PF_R | PF_W };
-            assert!(tables.relocation(&local, true, true, place, original, 0x1000, flags).unwrap());
+            assert!(tables.relocation(&local, true, true, place, original, 0x1000, 0, flags).unwrap());
             let record = &tables.relocations[tables.relocations.len() - 12..];
             assert_eq!([word(record, 0), word(record, 4), word(record, 8)], [place, expected, 0x1000]);
         }
-        assert!(tables.relocation(&import, false, false, 0x2004, 1, 0, PF_R | PF_W).unwrap());
+        assert!(tables.relocation(&import, false, false, 0x2004, 1, 0, 0, PF_R | PF_W).unwrap());
         import.bind = STB_GLOBAL;
-        assert!(tables.relocation(&import, false, false, 0x2008, 1, 4, PF_R | PF_W).unwrap());
+        assert!(tables.relocation(&import, false, false, 0x2008, 1, 0, 4, PF_R | PF_W).unwrap());
         assert_eq!(word(&tables.relocations, 40), (2 << 8) | 1);
         assert_eq!(word(&tables.relocations, 52), (2 << 8) | 1);
         assert_eq!(tables.symbols[1].info >> 4, STB_GLOBAL);
