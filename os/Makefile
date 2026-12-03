@@ -141,7 +141,11 @@ dynamic-loader-check: image emulator
 	LD_PRELOAD="$(ROOT)/target/llvm-dcpu32/libDCPU32.so" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared-provider.s" -o "$(OUT)/dynamic-provider.o"
 	"$(OUT)/release/dcpu32-ld" -shared -soname libprovider.so --gc-sections -o "$(OUT)/libprovider.so" "$(OUT)/dynamic-provider.o"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/dynamic-loader-probe" "$(BINS)/posix-server-9p" "$(OUT)/dynamic-loader.bin" --archive "$(BINS)/archive-server"
-	python3 tests/dynamic-loader.py "$(EMU)" "$(OUT)/dynamic-loader.bin" "$(OUT)/libfixture.so" "$(OUT)/libprovider.so"
+	LD_PRELOAD="$(ROOT)/target/llvm-dcpu32/libDCPU32.so" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared-cycle.s" -o "$(OUT)/dynamic-cycle.o"
+	"$(OUT)/release/dcpu32-ld" -shared -soname libneeded.so --needed libcycle.so --gc-sections -o "$(OUT)/libneeded.so" "$(OUT)/dynamic-loader.o"
+	"$(OUT)/release/dcpu32-ld" -shared -soname libcycle.so --needed /libneeded.so --gc-sections -o "$(OUT)/libcycle.so" "$(OUT)/dynamic-cycle.o"
+	"$(OUT)/release/dcpu32-ld" -shared --needed libcycle.so --needed missing.so --gc-sections -o "$(OUT)/libbroken.so" "$(OUT)/dynamic-loader.o"
+	python3 tests/dynamic-loader.py "$(EMU)" "$(OUT)/dynamic-loader.bin" "$(OUT)/libfixture.so" "$(OUT)/libprovider.so" "$(OUT)/libneeded.so" "$(OUT)/libcycle.so" "$(OUT)/libbroken.so"
 
 check: run $(OUT)/programs.bin shell-check dynamic-loader-check
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace

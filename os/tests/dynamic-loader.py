@@ -5,12 +5,19 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, image, library, provider = sys.argv[1:]
+emulator, image, library, provider, needed, cycle, broken = sys.argv[1:]
 with TemporaryDirectory() as work:
     disk = Path(work) / "shared.ustar"
     with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as archive:
         archive.add(library, arcname="libfixture.so")
         archive.add(provider, arcname="libprovider.so")
+        archive.add(needed, arcname="libneeded.so")
+        archive.add(broken, arcname="libbroken.so")
+        library_dir = tarfile.TarInfo("lib")
+        library_dir.type = tarfile.DIRTYPE
+        library_dir.mode = 0o755
+        archive.addfile(library_dir)
+        archive.add(cycle, arcname="lib/libcycle.so")
         alias = tarfile.TarInfo("libalias.so")
         alias.type = tarfile.SYMTYPE
         alias.linkname = "libprovider.so"
@@ -22,4 +29,4 @@ with TemporaryDirectory() as work:
     assert result.returncode == 0, result
     assert result.stdout == b"9P shared object loaded and executed\nconsole: stopped\n", result
     assert b"Halted " in result.stderr, result
-print("9P shared object mapping, relocation, call, C handles and rollback passed")
+print("9P shared object mapping, C handles, cyclic dependencies and rollback passed")

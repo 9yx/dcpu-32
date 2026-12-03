@@ -70,6 +70,7 @@ pub struct LinkOptions {
     pub gc_sections: bool,
     pub shared: bool,
     pub soname: Option<String>,
+    pub needed: Vec<String>,
     pub forbid_text_relocations: bool,
     pub undefined: Vec<String>,
     pub runtime: Option<PathBuf>,
@@ -82,6 +83,7 @@ impl Default for LinkOptions {
             gc_sections: false,
             shared: false,
             soname: None,
+            needed: Vec::new(),
             forbid_text_relocations: false,
             undefined: Vec::new(),
             runtime: None,
@@ -886,7 +888,7 @@ fn finish(objects: &mut [Object], options: &LinkOptions, defs: &Definitions) -> 
         if options.forbid_text_relocations && tables.has_text_relocations() {
             return Err("read-only dynamic relocations are forbidden by -z text".into());
         }
-        return tables.finish(segments, align_up(cursor, PAGE)?, alignment, options.soname.as_deref());
+        return tables.finish(segments, align_up(cursor, PAGE)?, alignment, options.soname.as_deref(), &options.needed);
     }
     let file = elf::executable(start, &segments)?;
     Image::parse(&file)

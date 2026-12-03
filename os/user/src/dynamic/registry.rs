@@ -32,7 +32,7 @@ struct Report {
 }
 
 struct Module {
-    library: Library,
+    library: Option<Library>,
     path: [u8; PATH_MAX],
     device: u32,
     inode: u64,
@@ -40,6 +40,32 @@ struct Module {
     opens: u32,
     global: bool,
     imports: u32,
+    dependencies: Queue,
+}
+
+#[derive(Clone, Copy)]
+struct Queue {
+    slots: [u8; MODULES],
+    len: usize,
+    mask: u32,
+}
+
+impl Queue {
+    const EMPTY: Self = Self { slots: [0; MODULES], len: 0, mask: 0 };
+
+    fn push(&mut self, slot: usize) {
+        if self.mask & (1 << slot) == 0 {
+            self.slots[self.len] = slot as u8;
+            self.len += 1;
+            self.mask |= 1 << slot;
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        for &slot in &other.slots[..other.len] {
+            self.push(slot as usize);
+        }
+    }
 }
 
 pub(crate) struct Description {
@@ -89,19 +115,130 @@ impl Registry {
         if report.thread == thread { report.error.take() } else { None }
     }
 
-    fn globals(&self, name: &[u8]) -> Result<Option<(usize, u32)>, Failure> {
+    fn ordered(&self, mask: u32) -> impl Iterator<Item = (usize, &Module)> {
         let mut after = 0;
-        while let Some((index, module)) = self.modules.iter().enumerate()
-            .filter_map(|(i, m)| m.as_ref().map(|m| (i, m)))
-            .filter(|(_, module)| module.global && module.token > after)
-            .min_by_key(|(_, module)| module.token)
-        {
-            if let Some(symbol) = module.library.symbol(name)? {
-                return Ok(Some((index, symbol as u32)));
+        core::iter::from_fn(move || {
+            let item = self.modules.iter().enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .filter_map(|(i, m)| m.as_ref().map(|m| (i, m)))
+                .filter(|(_, module)| module.token > after)
+                .min_by_key(|(_, module)| module.token)?;
+            after = item.1.token;
+            Some(item)
+        })
+    }
+
+    fn global_mask(&self) -> u32 {
+        self.modules.iter().enumerate().fold(0, |mask, (index, module)| {
+            if module.as_ref().is_some_and(|module| module.global) { mask | (1 << index) } else { mask }
+        })
+    }
+
+    fn resolve(&self, name: &[u8], mask: u32) -> Result<Option<(usize, u32)>, Failure> {
+        for (index, module) in self.ordered(mask) {
+            if let Some(library) = &module.library {
+                if let Some(symbol) = library.symbol(name)? {
+                    return Ok(Some((index, symbol as u32)));
+                }
             }
-            after = module.token;
         }
         Ok(None)
+    }
+
+    fn stage(&mut self, path: &[u8], created: &mut u32) -> Result<usize, Failure> {
+        if path.is_empty() || path.len() >= PATH_MAX {
+            return Err(Failure::InvalidName);
+        }
+        let (file, stat) = File::open(path)?;
+        if let Some(index) = self.modules.iter().position(|m| m.as_ref()
+            .is_some_and(|m| m.device == stat.st_dev && m.inode == stat.st_ino))
+        {
+            return Ok(index);
+        }
+
+        let slot = self.modules.iter().position(Option::is_none).ok_or(Failure::Full)?;
+        let token = self.next;
+        let next = token.checked_add(1).ok_or(Failure::Full)?;
+        let library = Library::prepare(file, stat)?;
+        let mut saved_path = [0; PATH_MAX];
+        saved_path[..path.len()].copy_from_slice(path);
+        self.modules[slot] = Some(Module {
+            library: Some(library), path: saved_path, device: stat.st_dev, inode: stat.st_ino, token,
+            opens: 0, global: false, imports: 0, dependencies: Queue::EMPTY,
+        });
+        *created |= 1 << slot;
+        self.next = next;
+        Ok(slot)
+    }
+
+    fn stage_dependency(&mut self, name: &[u8], created: &mut u32) -> Result<usize, Failure> {
+        if name.contains(&b'/') {
+            return self.stage(name, created);
+        }
+        let mut path = [0; PATH_MAX];
+        for directory in [b"/lib/".as_slice(), b"/usr/lib/"] {
+            let length = directory.len() + name.len();
+            if length >= PATH_MAX { return Err(Failure::InvalidName); }
+            path[..directory.len()].copy_from_slice(directory);
+            path[directory.len()..length].copy_from_slice(name);
+            match self.stage(&path[..length], created) {
+                Err(Failure::Module(Error::System(error))) if error == crate::ENOENT => (),
+                result => return result,
+            }
+        }
+        Err(Failure::Module(Error::System(crate::ENOENT)))
+    }
+
+    fn stage_graph(&mut self, root: usize, created: &mut u32) -> Result<Queue, Failure> {
+        let mut graph = Queue::EMPTY;
+        graph.push(root);
+        let mut cursor = 0;
+        while cursor < graph.len {
+            let slot = graph.slots[cursor] as usize;
+            if *created & (1 << slot) != 0 {
+                // Keep the module's inode in the table while reading its
+                // dependencies so a cycle can resolve back to this slot.
+                let library = self.modules[slot].as_mut().unwrap().library.take().unwrap();
+                let mut dependencies = Queue::EMPTY;
+                for dependency in library.needed()? {
+                    dependencies.push(self.stage_dependency(dependency?, created)?);
+                }
+                let module = self.modules[slot].as_mut().unwrap();
+                module.library = Some(library);
+                module.dependencies = dependencies;
+            }
+            graph.extend(self.modules[slot].as_ref().unwrap().dependencies);
+            cursor += 1;
+        }
+        Ok(graph)
+    }
+
+    fn link_graph(&mut self, graph: Queue, created: u32) -> Result<(), Failure> {
+        let scope = self.global_mask() | graph.mask;
+        for &slot in &graph.slots[..graph.len] {
+            let slot = slot as usize;
+            if created & (1 << slot) == 0 { continue; }
+            let mut library = self.modules[slot].as_mut().unwrap().library.take().unwrap();
+            let mut imports = 0;
+            let mut failure = None;
+            let result = library.link(|name| match self.resolve(name, scope) {
+                Ok(Some((index, address))) => {
+                    imports |= 1 << index;
+                    Some(address)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    failure = Some(error);
+                    None
+                }
+            });
+            if let Some(error) = failure { return Err(error); }
+            result?;
+            let module = self.modules[slot].as_mut().unwrap();
+            module.library = Some(library);
+            module.imports = imports;
+        }
+        Ok(())
     }
 
     pub(crate) fn open(&mut self, path: Option<&[u8]>, mode: i32) -> Result<usize, Failure> {
@@ -114,78 +251,61 @@ impl Registry {
             self.process_opens = self.process_opens.checked_add(1).ok_or(Failure::Full)?;
             return Ok(PROCESS);
         };
-        if path.is_empty() || path.len() >= PATH_MAX {
-            return Err(Failure::InvalidName);
-        }
-        let (file, stat) = File::open(path)?;
-        if let Some(module) = self.modules.iter_mut().flatten()
-            .find(|m| m.device == stat.st_dev && m.inode == stat.st_ino)
-        {
+        let mut created = 0;
+        let saved_next = self.next;
+        let result = (|| {
+            let root = self.stage(path, &mut created)?;
+            let graph = self.stage_graph(root, &mut created)?;
+            self.link_graph(graph, created)?;
+            let module = self.modules[root].as_mut().unwrap();
             module.opens = module.opens.checked_add(1).ok_or(Failure::Full)?;
-            module.global |= mode & GLOBAL != 0;
-            return Ok(module.token);
+            let token = module.token;
+            if mode & GLOBAL != 0 {
+                for &slot in &graph.slots[..graph.len] {
+                    self.modules[slot as usize].as_mut().unwrap().global = true;
+                }
+            }
+            Ok(token)
+        })();
+        if result.is_err() {
+            for (slot, module) in self.modules.iter_mut().enumerate() {
+                if created & (1 << slot) != 0 { *module = None; }
+            }
+            self.next = saved_next;
         }
-
-        let slot = self.modules.iter().position(Option::is_none).ok_or(Failure::Full)?;
-        let token = self.next;
-        let next = token.checked_add(1).ok_or(Failure::Full)?;
-        let mut imports = 0;
-        let mut failure = None;
-        let loaded = Library::from_file(file, stat, |name| match self.globals(name) {
-            Ok(Some((index, address))) => {
-                imports |= 1 << index;
-                Some(address)
-            }
-            Ok(None) => None,
-            Err(error) => {
-                failure = Some(error);
-                None
-            }
-        });
-        if let Some(error) = failure { return Err(error); }
-        let library = loaded?;
-        let mut saved_path = [0; PATH_MAX];
-        saved_path[..path.len()].copy_from_slice(path);
-        self.modules[slot] = Some(Module {
-            library, path: saved_path, device: stat.st_dev, inode: stat.st_ino, token,
-            opens: 1, global: mode & GLOBAL != 0, imports,
-        });
-        self.next = next;
-        Ok(token)
+        result
     }
 
     pub(crate) fn symbol(&self, handle: usize, name: &[u8]) -> Result<u32, Failure> {
         if name.is_empty() { return Err(Failure::InvalidName); }
         if handle == PROCESS && self.process_opens != 0 {
-            return self.globals(name)?.map(|(_, address)| address).ok_or(Failure::NotFound);
+            return self.resolve(name, self.global_mask())?.map(|(_, address)| address).ok_or(Failure::NotFound);
         }
         let root = self.modules.iter().position(|m| m.as_ref().is_some_and(|m| m.token == handle && m.opens != 0))
             .ok_or(Failure::InvalidHandle)?;
-        let mut current = 1 << root;
-        let mut visited = current;
-        while current != 0 {
-            let mut next = 0;
-            while current != 0 {
-                let (index, module) = self.modules.iter().enumerate()
-                    .filter(|(index, _)| current & (1 << index) != 0)
-                    .filter_map(|(index, module)| module.as_ref().map(|module| (index, module)))
-                    .min_by_key(|(_, module)| module.token)
-                    .ok_or(Failure::InvalidHandle)?;
-                current &= !(1 << index);
-                if let Some(address) = module.library.symbol(name)? {
-                    return Ok(address as u32);
-                }
-                next |= module.imports;
+        let mut queue = Queue::EMPTY;
+        queue.push(root);
+        let mut cursor = 0;
+        while cursor < queue.len {
+            let index = queue.slots[cursor] as usize;
+            let module = self.modules[index].as_ref().ok_or(Failure::InvalidHandle)?;
+            let library = module.library.as_ref().ok_or(Failure::InvalidHandle)?;
+            if let Some(address) = library.symbol(name)? {
+                return Ok(address as u32);
             }
-            current = next & !visited;
-            visited |= current;
+            queue.extend(module.dependencies);
+            for (provider, _) in self.ordered(module.imports) {
+                queue.push(provider);
+            }
+            cursor += 1;
         }
         Err(Failure::NotFound)
     }
 
     pub(crate) fn address(&self, address: u32) -> Result<Description, Failure> {
         for module in self.modules.iter().flatten() {
-            if let Some(description) = module.library.describe(address)? {
+            let library = module.library.as_ref().ok_or(Failure::InvalidHandle)?;
+            if let Some(description) = library.describe(address)? {
                 let (name, value) = description.symbol.map_or((core::ptr::null(), 0), |(name, value)| (name.as_ptr(), value));
                 return Ok(Description { path: module.path.as_ptr(), base: description.base, name, address: value });
             }
@@ -201,13 +321,20 @@ impl Registry {
         let module = self.modules.iter_mut().flatten().find(|m| m.token == handle && m.opens != 0)
             .ok_or(Failure::InvalidHandle)?;
         module.opens -= 1;
-        loop {
-            let imported = self.modules.iter().flatten().fold(0, |mask, module| mask | module.imports);
-            let dead = self.modules.iter().enumerate().position(|(slot, module)| {
-                module.as_ref().is_some_and(|module| module.opens == 0 && imported & (1 << slot) == 0)
-            });
-            let Some(slot) = dead else { break };
-            self.modules[slot] = None;
+        let mut live = Queue::EMPTY;
+        for (slot, module) in self.modules.iter().enumerate() {
+            if module.as_ref().is_some_and(|module| module.opens != 0) { live.push(slot); }
+        }
+        let mut cursor = 0;
+        while cursor < live.len {
+            let slot = live.slots[cursor] as usize;
+            let module = self.modules[slot].as_ref().unwrap();
+            live.extend(module.dependencies);
+            for (provider, _) in self.ordered(module.imports) { live.push(provider); }
+            cursor += 1;
+        }
+        for (slot, module) in self.modules.iter_mut().enumerate() {
+            if live.mask & (1 << slot) == 0 { *module = None; }
         }
         Ok(())
     }

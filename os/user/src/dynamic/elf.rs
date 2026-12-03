@@ -78,6 +78,7 @@ pub(super) struct Image<'a> {
     pub end: u32,
     pub alignment: u32,
     tables: Tables<'a>,
+    dynamic: &'a [u8],
 }
 
 impl<'a> Image<'a> {
@@ -126,15 +127,28 @@ impl<'a> Image<'a> {
             return Err(InvalidImage);
         }
         let mut image = Self {
-            file, headers, start: start.ok_or(InvalidImage)?, end, alignment, tables: Tables::EMPTY,
+            file, headers, start: start.ok_or(InvalidImage)?, end, alignment,
+            tables: Tables::EMPTY, dynamic: region(file, dynamic.offset, dynamic.file_size)?,
         };
         let host = image.segments().find(|s| s.flags == 4 && s.covers(dynamic.address, dynamic.file_size, true))
             .ok_or(InvalidImage)?;
         if host.offset.checked_add(dynamic.address - host.address) != Some(dynamic.offset) {
             return Err(InvalidImage);
         }
-        image.tables = Tables::parse(&image, region(file, dynamic.offset, dynamic.file_size)?)?;
+        image.tables = Tables::parse(&image, image.dynamic)?;
+        for name in image.needed() { name?; }
         Ok(image)
+    }
+
+    pub fn needed(&self) -> impl Iterator<Item = Result<&'a [u8], Error>> + use<'a> {
+        let strings = self.tables.strings;
+        self.dynamic.chunks_exact(8)
+            .take_while(|entry| word(entry, 0) != 0)
+            .filter(|entry| word(entry, 0) == 1)
+            .map(move |entry| {
+                let name = string(strings, word(entry, 4))?;
+                if name.is_empty() { Err(InvalidImage) } else { Ok(name) }
+            })
     }
 
     pub fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
@@ -316,6 +330,7 @@ impl<'a> Tables<'a> {
             let value = word(entry, 4);
             let field = match word(entry, 0) {
                 0 => { ended = true; break; }
+                1 => continue, // DT_NEEDED is inspected in file order.
                 4 => &mut tags.hash,
                 5 => &mut tags.strings,
                 6 => &mut tags.symbols,
@@ -438,6 +453,22 @@ mod tests {
         assert_eq!(word(&memory, 4), 0x5000_0000);
         assert_eq!(word(&memory, 0x1000), 0x4000_1000);
         assert_eq!(word(&memory, 0x1004), 0x7007);
+    }
+
+    #[test]
+    fn reads_needed_names_in_order_and_rejects_bad_string_offsets() {
+        let mut file = fixture();
+        file.copy_within(DYNAMIC..DYNAMIC + 80, DYNAMIC + 16);
+        fields(&mut file, HEADER + 3 * PHDR + 16, &[96, 96]);
+        fields(&mut file, DYNAMIC, &[1, 7, 1, 1]);
+        let image = Image::parse(&file).unwrap();
+        let mut names = image.needed();
+        assert_eq!(names.next(), Some(Ok(b"hook".as_slice())));
+        assert_eq!(names.next(), Some(Ok(b"entry".as_slice())));
+        assert_eq!(names.next(), None);
+        drop(names);
+        put(&mut file, DYNAMIC + 12, 0xffff_ffff);
+        assert!(matches!(Image::parse(&file), Err(InvalidImage)));
     }
 
     #[test]

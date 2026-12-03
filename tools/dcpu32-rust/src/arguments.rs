@@ -78,6 +78,7 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             "-l" | "--library" => files.push((value()?, true, whole)),
             "-shared" | "--shared" => opts.shared = true,
             "-soname" | "--soname" => opts.soname = Some(value()?),
+            "--needed" => opts.needed.push(value()?),
             "--gc-sections" => opts.gc_sections = true,
             "--no-gc-sections" => opts.gc_sections = false,
             "--push-state" => saved_states.push(whole),
@@ -128,8 +129,8 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
     if groups != 0 {
         return Err("unclosed --start-group".into());
     }
-    if opts.soname.is_some() && !opts.shared {
-        return Err("soname requires -shared".into());
+    if (opts.soname.is_some() || !opts.needed.is_empty()) && !opts.shared {
+        return Err("soname and needed entries require -shared".into());
     }
     let mut inputs = Vec::new();
     for (name, library, whole) in files {

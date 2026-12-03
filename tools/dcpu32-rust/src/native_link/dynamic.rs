@@ -4,6 +4,7 @@ use dcpu32::elf::{self, Segment};
 use std::collections::HashMap;
 
 const DT_NULL: u32 = 0;
+const DT_NEEDED: u32 = 1;
 const DT_HASH: u32 = 4;
 const DT_STRTAB: u32 = 5;
 const DT_SYMTAB: u32 = 6;
@@ -140,12 +141,17 @@ impl Tables {
     }
 
     pub(super) fn finish(
-        mut self, segments: Vec<Segment<'_>>, base: u32, alignment: u32, soname: Option<&str>,
+        mut self, segments: Vec<Segment<'_>>, base: u32, alignment: u32, soname: Option<&str>, needed: &[String],
     ) -> Result<Vec<u8>, String> {
         if segments.is_empty() {
             return Err("shared object has no loadable sections".into());
         }
         let soname = soname.map(|name| self.string(name)).transpose()?;
+        let mut dependencies = Vec::new();
+        for name in needed {
+            if name.is_empty() { return Err("empty needed name".into()); }
+            dependencies.push(self.string(name)?);
+        }
         let symbols = self.symbol_bytes();
         let hash = self.hash();
         let strings = &self.strings;
@@ -189,6 +195,9 @@ impl Tables {
         let start = str_index as usize - 1;
         let [strtab, symtab, hash, rela] = core::array::from_fn(|i| sections[start + i].address);
         let mut tags = Vec::new();
+        for dependency in dependencies {
+            words(&mut tags, [DT_NEEDED, dependency]);
+        }
         for (tag, value) in [
             (DT_HASH, hash), (DT_STRTAB, strtab), (DT_SYMTAB, symtab),
             (DT_STRSZ, size(strings)?), (DT_SYMENT, 16), (DT_SYMBOLIC, 0),
@@ -328,7 +337,7 @@ mod tests {
         let file = tables.finish(vec![
             Segment { va: 0x1000, file: &[0; 12], mem_len: 12, elf_flags: PF_R | PF_X },
             Segment { va: 0x2000, file: &[0; 12], mem_len: 16, elf_flags: PF_R | PF_W },
-        ], 0x3000, 0x1000, Some("libfixture.so")).unwrap();
+        ], 0x3000, 0x1000, Some("libfixture.so"), &[]).unwrap();
         assert_eq!(half(&file, 16), 3);
         assert_eq!(half(&file, 44), 4);
         assert_eq!(word(&file, 36), elf::SHARED_PROFILE_FLAGS);

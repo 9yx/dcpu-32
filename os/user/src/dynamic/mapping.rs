@@ -59,7 +59,7 @@ impl Drop for Mapping {
 
 /// A loaded ELF32 shared object. Dropping it invalidates its exported addresses.
 pub struct Library {
-    _image: Mapping,
+    image: Mapping,
     source: Mapping,
     bias: u32,
 }
@@ -74,10 +74,15 @@ impl Library {
     /// called before any executable pages in the new object are published.
     pub fn open_with(path: &[u8], resolve: impl FnMut(&[u8]) -> Option<u32>) -> Result<Self, Error> {
         let (file, info) = File::open(path)?;
-        Self::from_file(file, info, resolve)
+        let mut library = Self::prepare(file, info)?;
+        if library.needed()?.next().is_some() {
+            return Err(Error::Unsupported);
+        }
+        library.link(resolve)?;
+        Ok(library)
     }
 
-    pub(super) fn from_file(file: File, info: Stat, resolve: impl FnMut(&[u8]) -> Option<u32>) -> Result<Self, Error> {
+    pub(super) fn prepare(file: File, info: Stat) -> Result<Self, Error> {
         let length = usize::try_from(info.st_size).map_err(|_| Error::InvalidImage)?;
         let source = Mapping::new(file.0, length, PROT_READ)?;
         drop(file);
@@ -96,7 +101,23 @@ impl Library {
                 let data = segment.file(&elf);
                 staging[start..start + data.len()].copy_from_slice(data);
             }
-            elf.relocate(staging, bias, resolve)?;
+        }
+        Ok(Self { image, source, bias })
+    }
+
+    pub(super) fn needed(&self) -> Result<impl Iterator<Item = Result<&[u8], Error>>, Error> {
+        Ok(Image::parse(self.source.bytes())?.needed())
+    }
+
+    pub(super) fn link(&mut self, resolve: impl FnMut(&[u8]) -> Option<u32>) -> Result<(), Error> {
+        let elf = Image::parse(self.source.bytes())?;
+        let image = &mut self.image;
+        let padding = (self.bias.wrapping_add(elf.start) - image.pointer as u32) as usize;
+        let length = image.length;
+        {
+            let span = (elf.end - elf.start) as usize;
+            let staging = unsafe { slice::from_raw_parts_mut(image.pointer.add(padding), span) };
+            elf.relocate(staging, self.bias, resolve)?;
         }
         let mut previous = 0;
         for segment in elf.segments() {
@@ -111,7 +132,7 @@ impl Library {
             previous = end;
         }
         image.protect(previous, length - previous, PROT_NONE)?;
-        Ok(Self { _image: image, source, bias })
+        Ok(())
     }
 
     pub(super) fn describe(&self, address: u32) -> Result<Option<super::elf::Address<'_>>, Error> {

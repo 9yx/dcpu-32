@@ -76,6 +76,36 @@ fn check_dlfcn() {
     }
 }
 
+fn check_needed() {
+    unsafe {
+        let baseline = free_region();
+        let process = ffi::dlopen(ptr::null(), NOW);
+        assert!(!process.is_null());
+        for _ in 0..3 {
+            assert!(ffi::dlopen(c"/libbroken.so".as_ptr(), NOW).is_null());
+            assert!(!ffi::dlerror().is_null());
+            assert_eq!(free_region(), baseline);
+        }
+        let library = ffi::dlopen(c"/libneeded.so".as_ptr(), NOW | LOCAL);
+        assert!(!library.is_null());
+        assert!(ffi::dlsym(process, c"library_hook".as_ptr()).is_null());
+        assert!(!ffi::dlerror().is_null());
+        let counter = ffi::dlsym(library, c"counter".as_ptr());
+        let alias = ffi::dlsym(library, c"counter_alias".as_ptr()).cast::<u32>();
+        assert!(!counter.is_null() && !alias.is_null());
+        assert_eq!(alias.read(), counter as u32);
+        let hook = ffi::dlsym(library, c"library_hook".as_ptr());
+        let table = ffi::dlsym(library, c"function_table".as_ptr()).cast::<u32>();
+        assert!(!hook.is_null() && !table.is_null());
+        assert_eq!(table.add(1).read(), hook as u32);
+        let hook = core::mem::transmute::<*mut c_void, extern "C" fn() -> u32>(hook);
+        assert_eq!(hook(), 93);
+        assert_eq!(ffi::dlclose(library), 0);
+        assert_eq!(free_region(), baseline);
+        assert_eq!(ffi::dlclose(process), 0);
+    }
+}
+
 fn run() -> i32 {
     let baseline = free_region();
     for _ in 0..3 {
@@ -105,6 +135,7 @@ fn run() -> i32 {
     drop(library);
     assert_eq!(free_region(), baseline);
     check_dlfcn();
+    check_needed();
     assert_eq!(free_region(), baseline);
     write(1, b"9P shared object loaded and executed\n").unwrap();
     0
