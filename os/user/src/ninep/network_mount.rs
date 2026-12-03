@@ -15,6 +15,7 @@ struct Connection {
     control: Opened,
     name: [u8; 11],
     name_length: usize,
+    reported_error: bool,
 }
 
 impl Connection {
@@ -72,7 +73,7 @@ impl<'a> NetworkMount<'a> {
             Ok(id.len())
         });
         match result {
-            Ok(name_length) => Ok(Connection { control, name, name_length }),
+            Ok(name_length) => Ok(Connection { control, name, name_length, reported_error: false }),
             Err(error) => {
                 let _ = self.client.clunk(control.fid);
                 Err(error)
@@ -131,6 +132,36 @@ impl NetworkPort for NetworkMount<'_> {
         self.pending[listener] = None;
         self.connections[slot] = Some(connection);
         Ok(slot as u8)
+    }
+
+    fn connect(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32> {
+        self.control(handle, format_args!("connect {}!{}", address.ip(), address.port()))
+    }
+
+    fn connect_status(&mut self, handle: u8) -> Result<u32, u32> {
+        let connection = self.connection(handle)?;
+        let file = self.open_file(&[b"tcp", connection.name(), b"connect-result"], O_RDONLY)?;
+        let mut bytes = [0; 4];
+        let result = self.client.read(file, 0, &mut bytes);
+        let release = self.client.clunk(file.fid);
+        if result? != bytes.len() {
+            return Err(EIO);
+        }
+        release?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn socket_error(&mut self, handle: u8) -> Result<u32, u32> {
+        if self.connection(handle)?.reported_error {
+            return Ok(0);
+        }
+        match self.connect_status(handle)? {
+            0 | crate::ENOTCONN | crate::EINPROGRESS => Ok(0),
+            error => {
+                self.connections[handle as usize].as_mut().expect("active socket").reported_error = true;
+                Ok(error)
+            }
+        }
     }
 
     fn bind(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32> {

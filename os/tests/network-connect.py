@@ -1,0 +1,78 @@
+"""Receive and answer real outbound TCP packets from the stock POSIX server."""
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+from tcp import ACK, GUEST_IP, GUEST_MAC, HOST_IP, HOST_MAC, RST, SYN, receive_tcp, tcp_frame, wait_for, wait_for_output
+
+
+def receive_syn(peer, guest, local, remote):
+    deadline = time.monotonic() + 5
+    request = (
+        b"\xff" * 6 + GUEST_MAC + b"\x08\x06"
+        + struct.pack("!HHBBH", 1, 0x800, 6, 4, 1)
+        + GUEST_MAC + GUEST_IP
+    )
+    reply = (
+        GUEST_MAC + HOST_MAC + b"\x08\x06"
+        + struct.pack("!HHBBH", 1, 0x800, 6, 4, 2)
+        + HOST_MAC + HOST_IP + GUEST_MAC + GUEST_IP
+    )
+    while time.monotonic() < deadline:
+        try:
+            frame, sender = peer.recvfrom(1514)
+        except TimeoutError:
+            continue
+        if sender != guest:
+            continue
+        if frame.startswith(request) and frame[38:42] == HOST_IP:
+            peer.sendto(reply, guest)
+            continue
+        syn = receive_tcp(frame, remote, source_port=local)
+        if syn is not None and (syn[2] & (SYN | ACK)) == SYN:
+            return (syn[0] + 1) & 0xFFFFFFFF
+    raise AssertionError(f"TCP SYN from guest port {local} did not arrive")
+
+
+emulator, image_builder, kernel, probe, posix, network, *archive = sys.argv[1:]
+profile = ["--archive", archive[0]] if archive else []
+with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+    image = str(Path(work) / "posix-connect.bin")
+    subprocess.run(
+        [image_builder, kernel, probe, posix, image, *profile, "--network-service", network],
+        check=True,
+    )
+    peer.bind(("127.0.0.1", 0))
+    peer.settimeout(0.1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        guest = reservation.getsockname()
+    ethernet = ["--ethernet", f"{guest[0]}:{guest[1]}", f"127.0.0.1:{peer.getsockname()[1]}"]
+    with subprocess.Popen(
+        [emulator, "run", image, "50000000", "--ram-mib", "16", *ethernet],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+    ) as process:
+        try:
+            wait_for_output(process, b"POSIX connect blocking ready\n")
+            acknowledged = receive_syn(peer, guest, 49152, 8080)
+            syn_ack = tcp_frame(8080, 2000, acknowledged, SYN | ACK, destination_port=49152)
+
+            def read_ack(frame):
+                packet = receive_tcp(frame, 8080, source_port=49152)
+                return packet if packet is not None and packet[1] == 2001 and packet[2] == ACK else None
+
+            wait_for(peer, guest, syn_ack, read_ack)
+            wait_for_output(process, b"POSIX connect refusal ready\n")
+            acknowledged = receive_syn(peer, guest, 49153, 8081)
+            reset = tcp_frame(8081, 0, acknowledged, RST | ACK, destination_port=49153)
+            peer.sendto(reset, guest)
+            out, errors = process.communicate(timeout=6)
+        finally:
+            if process.poll() is None:
+                process.kill()
+        assert process.returncode == 0 and b"POSIX connect over 9P complete\n" in out, (out, errors)
+print("Stock POSIX connect passed outbound TCP, EINPROGRESS, EALREADY and one-shot SO_ERROR")

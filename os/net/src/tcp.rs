@@ -2,16 +2,24 @@
 
 use core::net::{Ipv4Addr, SocketAddrV4};
 
-use dcpu32_user::{EADDRINUSE, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, EOVERFLOW, EPERM, EPIPE};
+use dcpu32_user::{EADDRINUSE, EAGAIN, EALREADY, EBADF, ECONNREFUSED, EINPROGRESS, EINVAL, EISCONN,
+    EMFILE, ENOTCONN, EOVERFLOW, EPERM, EPIPE, ETIMEDOUT};
 use smoltcp::iface::{Context, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::tcp::{Socket, SocketBuffer, State};
-use smoltcp::time::Duration;
+use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
 
 pub const SESSIONS: usize = 4;
 pub const BUFFER_BYTES: usize = 4096;
 const EPHEMERAL: u16 = 49152;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+enum Outbound {
+    Idle,
+    Waiting(Instant),
+    Done(u32),
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -23,6 +31,7 @@ struct Entry {
     started: bool,
     backlog: usize,
     queued_for: u32,
+    outbound: Outbound,
 }
 
 pub(crate) struct Sessions<'a> {
@@ -42,7 +51,7 @@ impl<'a> Sessions<'a> {
         let entries = core::array::from_fn(|_| {
             let (rx, tx) = buffers.next().unwrap();
             let handle = sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])));
-            Entry { handle, id: 0, owner: 0, opens: 0, local: None, started: false, backlog: 0, queued_for: 0 }
+            Entry { handle, id: 0, owner: 0, opens: 0, local: None, started: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
         });
         Self { sockets, entries, next: 1 }
     }
@@ -76,7 +85,7 @@ impl<'a> Sessions<'a> {
         let id = self.next_id()?;
         let entry = &mut self.entries[index];
         self.sockets.get_mut::<Socket>(entry.handle).set_timeout(None);
-        *entry = Entry { id, owner, opens: 1, local: None, started: false, backlog: 0, queued_for: 0, ..*entry };
+        *entry = Entry { id, owner, opens: 1, local: None, started: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
         Ok(id)
     }
 
@@ -198,9 +207,21 @@ impl<'a> Sessions<'a> {
         Ok(pending.id)
     }
 
-    pub fn maintain_listeners(&mut self) {
+    pub fn maintain(&mut self, now: Instant) {
         for entry in &mut self.entries {
-            if entry.queued_for != 0 && self.sockets.get::<Socket>(entry.handle).state() == State::Closed {
+            let socket = self.sockets.get_mut::<Socket>(entry.handle);
+            let state = socket.state();
+            if let Outbound::Waiting(deadline) = entry.outbound {
+                if matches!(state, State::Established | State::CloseWait) {
+                    entry.outbound = Outbound::Done(0);
+                } else if state == State::Closed {
+                    entry.outbound = Outbound::Done(ECONNREFUSED);
+                } else if now >= deadline {
+                    socket.abort();
+                    entry.outbound = Outbound::Done(ETIMEDOUT);
+                }
+            }
+            if entry.queued_for != 0 && state == State::Closed {
                 entry.opens = 0;
                 entry.queued_for = 0;
             }
@@ -248,8 +269,19 @@ impl<'a> Sessions<'a> {
         }
     }
 
-    pub fn connect(&mut self, id: u32, remote: IpEndpoint, context: &mut Context) -> Result<(), u32> {
-        let index = self.start(id)?;
+    pub fn connect(&mut self, id: u32, remote: IpEndpoint, context: &mut Context, now: Instant) -> Result<(), u32> {
+        let index = self.entry(id)?;
+        match self.entries[index].outbound {
+            Outbound::Waiting(_) => return Err(EALREADY),
+            Outbound::Done(0) => return Err(EISCONN),
+            Outbound::Done(errno) => return Err(errno),
+            Outbound::Idle => (),
+        }
+        let socket = self.sockets.get::<Socket>(self.entries[index].handle);
+        if matches!(socket.state(), State::Established | State::CloseWait) {
+            return Err(EISCONN);
+        }
+        self.start(id)?;
         let local = match self.entries[index].local {
             Some(local) => local,
             None => IpListenEndpoint::from(self.ephemeral_port(None)?),
@@ -259,7 +291,17 @@ impl<'a> Sessions<'a> {
         socket.connect(context, remote, local).map_err(|_| EINVAL)?;
         entry.local = Some(socket.local_endpoint().map_or(local, Into::into));
         entry.started = true;
+        entry.outbound = Outbound::Waiting(now + HANDSHAKE_TIMEOUT);
         Ok(())
+    }
+
+    pub fn connect_status(&self, id: u32) -> Result<u32, u32> {
+        let entry = self.entries[self.entry(id)?];
+        Ok(match entry.outbound {
+            Outbound::Idle => ENOTCONN,
+            Outbound::Waiting(_) => EINPROGRESS,
+            Outbound::Done(errno) => errno,
+        })
     }
 
     pub fn endpoint(&self, id: u32, peer: bool) -> Result<SocketAddrV4, u32> {

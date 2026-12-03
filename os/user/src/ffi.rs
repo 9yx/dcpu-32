@@ -885,6 +885,15 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
     if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == crate::socket::AF_UNSPEC as u16 {
         return status_result(crate::socket::disconnect_datagram(fd));
     }
+    use crate::socket::{connect_raw, AF_INET, IPV4_ADDRESS_BYTES};
+    if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == AF_INET as u16 {
+        if length as usize != IPV4_ADDRESS_BYTES {
+            return failure(crate::EINVAL as c_int) as c_int;
+        }
+        return status_result(connect_raw(fd, unsafe {
+            core::slice::from_raw_parts(address.cast::<u8>(), IPV4_ADDRESS_BYTES)
+        }));
+    }
     status_result(unsafe { unix_address(address, length) }
         .and_then(|address| crate::socket::connect(fd, &address)))
 }

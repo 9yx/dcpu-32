@@ -227,6 +227,13 @@ pub fn getsockname_ipv4(fd: i32) -> Result<core::net::SocketAddrV4, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn getpeername_ipv4(fd: i32) -> Result<core::net::SocketAddrV4, u32> {
+    let mut bytes = [0; ADDRESS_BYTES];
+    let length = socket_address_raw(fd, true, &mut bytes)?;
+    decode_ipv4(&bytes[..length])
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub(crate) fn socket_address_raw(fd: i32, peer: bool, bytes: &mut [u8; ADDRESS_BYTES]) -> Result<usize, u32> {
     let op = if peer { SOCKET_PEER } else { SOCKET_NAME };
     let length = unsafe { call_buffer(op, fd, bytes.as_mut_ptr(), bytes.len()) }?;
@@ -240,7 +247,17 @@ pub fn listen(fd: i32, backlog: i32) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn connect(fd: i32, address: &UnixAddress) -> Result<(), u32> {
-    match call_read_buffer(SOCKET_CONNECT, fd as u32, address.bytes()) {
+    connect_raw(fd, address.bytes())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn connect_ipv4(fd: i32, address: core::net::SocketAddrV4) -> Result<(), u32> {
+    connect_raw(fd, &encode_ipv4(address))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn connect_raw(fd: i32, address: &[u8]) -> Result<(), u32> {
+    match call_read_buffer(SOCKET_CONNECT, fd as u32, address) {
         Err(RESTART_DEFERRED) => restart_deferred(|| call([SOCKET_CONNECT_WAIT, fd as u32, 0, 0]))
             .map(|_| ()),
         result => result.map(|_| ()),

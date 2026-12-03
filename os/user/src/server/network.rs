@@ -8,6 +8,9 @@ pub trait NetworkPort {
     fn accept(
         &mut self, listener: u8, deliver_peer: &mut dyn FnMut(SocketAddrV4) -> Result<(), u32>,
     ) -> Result<u8, u32>;
+    fn connect(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32>;
+    fn connect_status(&mut self, handle: u8) -> Result<u32, u32>;
+    fn socket_error(&mut self, handle: u8) -> Result<u32, u32>;
     fn bind(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32>;
     fn listen(&mut self, handle: u8, backlog: i32) -> Result<(), u32>;
     fn endpoint(&mut self, handle: u8, peer: bool) -> Result<SocketAddrV4, u32>;

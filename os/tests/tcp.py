@@ -1,5 +1,6 @@
 """Talk TCP to the userspace driver through its Ethernet PIO page."""
 from pathlib import Path
+import select
 import socket
 import struct
 import subprocess
@@ -13,7 +14,7 @@ GUEST_MAC = bytes.fromhex("020000000002")
 HOST_IP = socket.inet_aton("10.77.0.1")
 GUEST_IP = socket.inet_aton("10.77.0.2")
 SOURCE_PORT, DESTINATION_PORT = 32000, 8080
-SYN, ACK, FIN, PSH = 2, 16, 1, 8
+SYN, ACK, FIN, PSH, RST = 2, 16, 1, 8, 4
 
 
 def checksum(data):
@@ -25,8 +26,8 @@ def checksum(data):
     return (~total) & 0xFFFF
 
 
-def tcp_frame(port, sequence, acknowledged, flags, payload=b""):
-    tcp = struct.pack("!HHIIBBHHH", port, DESTINATION_PORT, sequence,
+def tcp_frame(port, sequence, acknowledged, flags, payload=b"", *, destination_port=DESTINATION_PORT):
+    tcp = struct.pack("!HHIIBBHHH", port, destination_port, sequence,
                       acknowledged, 0x50, flags, 8192, 0, 0) + payload
     pseudo = HOST_IP + GUEST_IP + struct.pack("!BBH", 0, 6, len(tcp))
     tcp = tcp[:16] + struct.pack("!H", checksum(pseudo + tcp)) + tcp[18:]
@@ -36,7 +37,7 @@ def tcp_frame(port, sequence, acknowledged, flags, payload=b""):
     return GUEST_MAC + HOST_MAC + b"\x08\x00" + ip + tcp
 
 
-def receive_tcp(frame, port):
+def receive_tcp(frame, port, *, source_port=DESTINATION_PORT):
     if frame[:14] != HOST_MAC + GUEST_MAC + b"\x08\x00":
         return None
     ip = frame[14:]
@@ -48,9 +49,20 @@ def receive_tcp(frame, port):
     pseudo = GUEST_IP + HOST_IP + struct.pack("!BBH", 0, 6, len(tcp))
     assert checksum(pseudo + tcp) == 0
     source, destination, sequence, acknowledged, offset, flags = struct.unpack_from("!HHIIBB", tcp)
-    if (source, destination) != (DESTINATION_PORT, port):
+    if (source, destination) != (source_port, port):
         return None
     return sequence, acknowledged, flags, tcp[(offset >> 4) * 4:]
+
+
+def wait_for_output(process, marker):
+    prefix = bytearray()
+    deadline = time.monotonic() + 8
+    while marker not in prefix:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0 and select.select([process.stdout], [], [], remaining)[0], bytes(prefix)
+        chunk = process.stdout.read(1)
+        assert chunk, (bytes(prefix), process.stderr.read())
+        prefix.extend(chunk)
 
 
 def wait_for(peer, guest, packet, decode):
