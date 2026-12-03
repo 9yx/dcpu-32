@@ -263,3 +263,9 @@ name = "dcpu32crt"
 path = "examples/crt0.rs"
 crate-type = ["rlib"]
 test = false
+
+[[bin]]
+name = "dynamic-loader-probe"
+path = "src/bin/dynamic-loader-probe.rs"
+test = false
+bench = false

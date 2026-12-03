@@ -1,0 +1,112 @@
+use core::{ptr, slice};
+
+use super::{elf::Image, Error};
+use crate::{
+    close, fstat, open,
+    stat::{S_IFMT, S_IFREG},
+    vm::{self, MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE},
+    O_CLOEXEC, O_RDONLY,
+};
+
+struct File(i32);
+impl Drop for File {
+    fn drop(&mut self) { let _ = close(self.0); }
+}
+
+struct Mapping {
+    pointer: *mut u8,
+    length: usize,
+}
+
+impl Mapping {
+    fn new(fd: i32, length: usize, protection: u32) -> Result<Self, Error> {
+        let flags = MAP_PRIVATE | if fd < 0 { MAP_ANONYMOUS } else { 0 };
+        let pointer = unsafe { vm::mmap(ptr::null_mut(), length, protection, flags, fd, 0) }
+            .map_err(Error::System)?;
+        Ok(Self { pointer, length })
+    }
+
+    fn protect(&self, offset: usize, length: usize, mode: u32) -> Result<(), Error> {
+        if length == 0 { return Ok(()); }
+        if offset.checked_add(length).is_none_or(|end| end > self.length) {
+            return Err(Error::InvalidImage);
+        }
+        // No Rust references to these pages survive the staging scope.
+        unsafe { vm::mprotect(self.pointer.add(offset), length, mode) }.map_err(Error::System)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.pointer, self.length) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let _ = unsafe { vm::munmap(self.pointer, self.length) };
+    }
+}
+
+/// A loaded ELF32 shared object. Dropping it invalidates its exported addresses.
+pub struct Library {
+    _image: Mapping,
+    source: Mapping,
+    bias: u32,
+}
+
+impl Library {
+    /// Load a library without strong imports through the process filesystem.
+    pub fn open(path: &[u8]) -> Result<Self, Error> {
+        Self::open_with(path, |_| None)
+    }
+
+    /// Resolve imports from a caller-owned symbol scope. The resolver is
+    /// called before any executable pages in the new object are published.
+    pub fn open_with(path: &[u8], resolve: impl FnMut(&[u8]) -> Option<u32>) -> Result<Self, Error> {
+        let source = {
+            let file = File(open(path, O_RDONLY | O_CLOEXEC).map_err(Error::System)?);
+            let info = fstat(file.0).map_err(Error::System)?;
+            if info.st_mode & S_IFMT != S_IFREG || info.st_size <= 0 {
+                return Err(Error::InvalidImage);
+            }
+            let length = usize::try_from(info.st_size).map_err(|_| Error::InvalidImage)?;
+            Mapping::new(file.0, length, PROT_READ)?
+        };
+        let elf = Image::parse(source.bytes())?;
+        let span = elf.end - elf.start;
+        let length = span.checked_add(elf.alignment - PAGE_SIZE).ok_or(Error::InvalidImage)? as usize;
+        let image = Mapping::new(-1, length, PROT_READ | PROT_WRITE)?;
+        let address = image.pointer as u32;
+        // The entire span and the slack stay reserved while protections are set.
+        let padding = (elf.start.wrapping_sub(address) & (elf.alignment - 1)) as usize;
+        let bias = address.wrapping_add(padding as u32).wrapping_sub(elf.start);
+        {
+            let staging = unsafe { slice::from_raw_parts_mut(image.pointer.add(padding), span as usize) };
+            for segment in elf.segments() {
+                let start = (segment.address - elf.start) as usize;
+                let data = segment.file(&elf);
+                staging[start..start + data.len()].copy_from_slice(data);
+            }
+            elf.relocate(staging, bias, resolve)?;
+        }
+        let mut previous = 0;
+        for segment in elf.segments() {
+            let first = padding + ((segment.address & !(PAGE_SIZE - 1)) - elf.start) as usize;
+            let end = (padding + (segment.address - elf.start) as usize + segment.size as usize)
+                .next_multiple_of(PAGE_SIZE as usize);
+            image.protect(previous, first - previous, PROT_NONE)?;
+            let mode = PROT_READ
+                | if segment.flags & 1 != 0 { PROT_EXEC } else { 0 }
+                | if segment.flags & 2 != 0 { PROT_WRITE } else { 0 };
+            image.protect(first, end - first, mode)?;
+            previous = end;
+        }
+        image.protect(previous, length - previous, PROT_NONE)?;
+        Ok(Self { _image: image, source, bias })
+    }
+
+    /// Look up a dynamic export. Invoking a function or dereferencing its
+    /// address requires the caller to know the symbol's type and lifetime.
+    pub fn symbol(&self, name: &[u8]) -> Result<Option<*mut u8>, Error> {
+        Image::parse(self.source.bytes())?.lookup(name, self.bias).map(|result| result.map(|address| address as *mut u8))
+    }
+}

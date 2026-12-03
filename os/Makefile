@@ -133,7 +133,15 @@ shell-check: shell-image emulator
 	python3 tests/iconv.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/pathchk.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)"
 
-check: run $(OUT)/programs.bin shell-check
+.PHONY: dynamic-loader-check
+dynamic-loader-check: image emulator
+	cargo build --manifest-path ../Cargo.toml --locked --target-dir "$(OUT)" --release -p dcpu32-rust --bin dcpu32-ld
+	LD_PRELOAD="$(ROOT)/target/llvm-dcpu32/libDCPU32.so" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared.s" -o "$(OUT)/dynamic-loader.o"
+	"$(OUT)/release/dcpu32-ld" -shared -soname libfixture.so --gc-sections -o "$(OUT)/libfixture.so" "$(OUT)/dynamic-loader.o"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/dynamic-loader-probe" "$(BINS)/posix-server-9p" "$(OUT)/dynamic-loader.bin" --archive "$(BINS)/archive-server"
+	python3 tests/dynamic-loader.py "$(EMU)" "$(OUT)/dynamic-loader.bin" "$(OUT)/libfixture.so"
+
+check: run $(OUT)/programs.bin shell-check dynamic-loader-check
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace
 	python3 tests/boot-arguments.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)" "$(OUT)/shell.ustar"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
