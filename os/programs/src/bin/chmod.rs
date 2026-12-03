@@ -18,12 +18,12 @@ fn run(start: &Startup<'_>) -> i32 {
     let expression = loop {
         match args.next() {
             Some(b"--") => break args.next(),
-            Some(arg) if arg.starts_with(b"-") && arg.len() > 1 => {
-                if !arg[1..].iter().all(|&byte| byte == b'R') {
-                    diagnostic(b"chmod", arg, b"invalid option");
-                    return 2;
-                }
+            Some([b'-', flags @ ..]) if !flags.is_empty() && flags.iter().all(|&byte| byte == b'R') => {
                 recursive = true;
+            }
+            Some(arg) if arg.starts_with(b"-") && symbolic_mode(arg, 0, 0, false).is_none() => {
+                diagnostic(b"chmod", arg, b"invalid option");
+                return 2;
             }
             arg => break arg,
         }

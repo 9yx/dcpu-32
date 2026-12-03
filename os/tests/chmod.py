@@ -16,6 +16,14 @@ chmod 0640 /tmp/tree/external
 probe --file-mode /tmp/outside
 chmod -R 0600 /tmp/tree/external
 probe --file-mode /tmp/outside
+chmod 0777 /tmp/outside
+(umask 0010; chmod -x /tmp/outside)
+probe --file-mode /tmp/outside
+chmod -- -x /tmp/outside
+probe --file-mode /tmp/outside
+chmod -Z /tmp/outside
+printf 'invalid-option=%s\n' "$?"
+probe --file-mode /tmp/outside
 probe --unprivileged-chmod
 printf 'post-order=%s\n' "$?"
 probe --file-mode /tmp/tree/nested
@@ -29,12 +37,19 @@ probe --deep-ownership create
 printf 'limited-descriptors=%s\n' "$?"
 probe --deep-ownership check-mode
 printf 'deep-modes=%s\n' "$?"
+chmod -R -x /tmp/tree
+probe --file-mode /tmp/tree
 """
 expected = b"""$ . /checks
 640
 600
 640
 600
+676
+666
+chmod: -Z: invalid option
+invalid-option=2
+666
 post-order=0
 000
 000
@@ -44,6 +59,7 @@ unreadable=1
 000
 limited-descriptors=0
 deep-modes=0
+640
 $ exit 0
 console: stopped
 """
@@ -74,4 +90,4 @@ with TemporaryDirectory() as temporary:
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
 
-print("chmod preserves post-order permissions and walks deep trees with six descriptors in both profiles")
+print("chmod passed symbolic permissions and recursive traversal in both guest profiles")
