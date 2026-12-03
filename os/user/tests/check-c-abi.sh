@@ -43,6 +43,8 @@ _Static_assert(_Generic(&j0, double (*)(double): 1, default: 0) &&
 _Static_assert(_Generic(&posix_devctl, int (*)(int, int, void *, size_t, int *): 1, default: 0), "posix_devctl ABI");
 #include <tgmath.h>
 #include <syslog.h>
+#include <nl_types.h>
+_Static_assert(_Generic(&catopen, nl_catd (*)(const char *, int): 1, default: 0), "catopen ABI");
 _Static_assert(_Generic(&syslog, void (*)(int, const char *, ...): 1, default: 0), "syslog ABI");
 _Static_assert(sizeof(float complex) == 8 && sizeof(double complex) == 16 &&
                sizeof(long double complex) == 2 * sizeof(long double), "guest complex representations");
@@ -992,8 +994,29 @@ python3 -c 'print("192.0.2.23 dual.example dual"); print("#" + "x" * 800); print
 python3 -c 'import sys; sys.stdout.write("bad-address invalid-record\n2001:db8::fe enumeration.example alias " + "x" * 700 + " # aliases")' >> "$tmp/protocol-root/etc/hosts"
 cp "$root/os/rootfs/etc/networks" "$tmp/protocol-root/etc/networks"
 python3 -c 'import sys; sys.stdout.write("broken 256\nprivate 172.16 corp\nsample 192.0.2 sample-net " + "x" * 650 + "\nlast 255.255.255.255")' >> "$tmp/protocol-root/etc/networks"
-tar --format=ustar --owner=0 --group=0 -C "$tmp/protocol-root" -cf "$tmp/protocols.ustar" etc
-for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+python3 - "$tmp/protocol-root/etc" <<'PY_CATALOG'
+from pathlib import Path
+import struct
+import sys
+
+root = Path(sys.argv[1])
+(root / "catalog-invalid.cat").write_bytes(b"malformed")
+for locale, first in [("ru_RU.UTF-8", b"First message"), ("C", b"C locale message")]:
+    folder = root / locale
+    folder.mkdir()
+    messages = [first, b"Other set"]
+    # One column with two collision rows. GNU tables store set ID plus one.
+    row_words = (2, 1, 0, 3, 7, len(first) + 1)
+    catalog = (struct.pack("<3I", 0x960408de, 1, 2)
+               + struct.pack("<6I", *row_words) + struct.pack(">6I", *row_words)
+               + b"\0".join(messages) + b"\0")
+    (folder / "catalog.cat").write_bytes(catalog)
+default = root.parent / "usr/share/locale/C/LC_MESSAGES"
+default.mkdir(parents=True)
+(default / "catalog.cat").write_bytes(catalog)
+PY_CATALOG
+tar --format=ustar --owner=0 --group=0 -C "$tmp/protocol-root" -cf "$tmp/protocols.ustar" etc usr
+for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
@@ -1012,7 +1035,7 @@ for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/syslog.c" "$ro
         if [ "$server" = posix-server-9p ]; then set -- --archive "$bins/archive-server"; fi
         "$out/release/os-image" "$bins/microkernel" "$tmp/c-probe" "$bins/$server" "$tmp/image.bin" "$@"
         set --
-        if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
+        if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         if [ "$name" = pthread-cpu-clock ] || [ "$name" = pthread-scheduling ]; then set -- --console; fi
         "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"
         if [ "$name" = fmtmsg ]; then

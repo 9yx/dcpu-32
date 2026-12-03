@@ -21,6 +21,8 @@ pub mod allocator;
 mod atfork;
 pub mod block;
 pub mod calendar;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod message_catalog;
 pub mod config;
 mod credentials;
 mod descriptors;

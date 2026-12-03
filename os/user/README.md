@@ -193,6 +193,12 @@ XSI-вызовы `mknod(path, S_IFIFO | mode, 0)` и `mknodat(dirfd, path, S_IFI
 
 В Rust функции экспортирует `dcpu32_user`. В C работа с идентификаторами и `access` объявлены в [unistd.h](include/unistd.h), `setgroups` в [grp.h](include/grp.h), режимы файлов и `umask` в [sys/stat.h](include/sys/stat.h), а `O_SEARCH` и `AT_EACCESS` в [fcntl.h](include/fcntl.h). `fchmodat(dirfd, path, mode, AT_SYMLINK_NOFOLLOW)` меняет режим и `ctime` самой символьной ссылки на tmpfs и записываемом exFAT. Права проверяются по владельцу ссылки, метаданные цели сохраняются. Режим ссылки виден через `lstat()` и не влияет на переход к цели. [Правила доступа](src/credentials.rs) · [Гостевые проверки](src/bin/tmpfs-probe.rs)
 
+### Каталоги сообщений
+
+Соберите каталог командой `gencat app.cat app.msg` из GNU libc и подключите `<nl_types.h>`. Откройте каталог через `catopen("app.cat", NL_CAT_LOCALE)`, получите строку через `catgets(catalog, NL_SETD, id, "default")` и закройте через `catclose`. Каталог читается через обычную файловую службу. Строки остаются доступны до закрытия каталога.
+
+Имя с `/` открывается как путь. Для простого имени поиск учитывает `NLSPATH` и затем проверяет `/usr/share/locale/<locale>/LC_MESSAGES` с запасным вариантом `C`. Флаг `NL_CAT_LOCALE` выбирает текущую категорию `LC_MESSAGES`, флаг `0` — `LANG`. [Заголовок](include/nl_types.h) · [Гостевая проверка](tests/catgets.c)
+
 ### Системный журнал
 
 В C подключите `<syslog.h>` и вызовите `syslog(LOG_NOTICE, "задача %d завершилась", number)`. Системный журнал использует консоль через POSIX-службу и экспорт устройств 9P. Запись содержит приоритет, время UTC, метку и, при `LOG_PID`, номер процесса. `%m` подставляет сообщение для `errno` на момент вызова. `setlogmask` фильтрует сообщения всего процесса. Для отправки используется подключение POSIX-службы, поэтому `openlog` и `closelog` работают с настройками и не выделяют дескриптор приложения.

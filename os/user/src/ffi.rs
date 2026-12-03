@@ -5,6 +5,8 @@ mod allocation;
 mod array;
 mod atomic;
 mod calendar;
+mod catgets;
+pub(crate) use catgets::reset_lock_in_child as reset_catalog_lock_in_child;
 mod command;
 mod ctype;
 mod devctl;
