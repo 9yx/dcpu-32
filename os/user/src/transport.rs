@@ -262,7 +262,7 @@ fn receive_event_identity(
 /// Extract an I/O cancellation mode, preserving the operation and its arguments.
 pub fn decode_io_defer(request: &mut Message) -> u32 {
     use crate::protocol::{
-        CANCELLABLE_IO, IO_WITH_PROGRESS, PIPE_WRITE_CHUNK, READ, READ_BUFFER, READ_VECTOR,
+        CANCELLABLE_IO, IO_WITH_PROGRESS, PIPE_WRITE_CHUNK, POLL, READ, READ_BUFFER, READ_VECTOR,
         WRITE, WRITE_FILE_BUFFER, WRITE_VECTOR,
     };
     let flags = request[0] & (CANCELLABLE_IO | IO_WITH_PROGRESS);
@@ -270,6 +270,7 @@ pub fn decode_io_defer(request: &mut Message) -> u32 {
     let writing = matches!(operation, WRITE | WRITE_FILE_BUFFER | PIPE_WRITE_CHUNK | WRITE_VECTOR);
     let mode = match flags {
         CANCELLABLE_IO if writing || matches!(operation, READ | READ_BUFFER | READ_VECTOR) => DEFER_CANCELLABLE,
+        CANCELLABLE_IO if operation == POLL => DEFER_CANCELLABLE | DEFER_INTERRUPTIBLE,
         IO_WITH_PROGRESS if writing => DEFER_CANCEL_RETURN,
         _ => return 0,
     };

@@ -1198,6 +1198,7 @@ impl Kernel {
         // the pending I/O, so the client can run a handler or submit a new call.
         self.deferred_interrupts &= !(1 << slot);
         if let Some(error) = self.acknowledge_deferred_cancellation(slot) {
+            self.restore_exchange_mask(slot);
             self.tasks[slot].error(error);
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
             return;
@@ -2827,6 +2828,32 @@ mod tests {
             assert_eq!(k.tasks[CLIENT].frame.payload()[0], process_abi::CANCEL_PENDING);
             assert_eq!(k.deferred_interrupts, 0);
         }
+    }
+
+    #[test]
+    fn cancelled_masked_exchange_preserves_the_original_mask_and_pending_signal() {
+        use dcpu32_os_abi::signal::{signal_bit, SIGPENDING, SIGUSR1, SIG_BLOCK};
+
+        let mut k = boot_four();
+        k.tasks[3].process_id = k.tasks[CLIENT].process_id;
+        let bit = signal_bit(SIGUSR1).unwrap();
+        run(&mut k, CLIENT, SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        run(&mut k, CLIENT, MASKED_EXCHANGE_BUFFER, 0, [0, 8, 0x60000, 8]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, DEFER_REPLY, 1, [DEFER_CANCELLABLE | DEFER_INTERRUPTIBLE, 0, 0, 0]);
+        run(&mut k, 3, process_abi::THREAD_CANCEL, 1, [process_abi::CANCEL_REQUEST, 0, 0, 0]);
+        k.queue_signal(CLIENT, SIGUSR1).unwrap();
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [1, EVENT_INTERRUPT, 0, 0]);
+        run(&mut k, SERVER, CANCEL_DEFERRED, 1, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], process_abi::CANCEL_PENDING);
+        k.current = CLIENT;
+        assert!(!k.selected(no_user_write).is_null());
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], process_abi::CANCEL_PENDING);
+        run(&mut k, CLIENT, SIGPENDING, 0, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], bit);
+        run(&mut k, CLIENT, SIGMASK, SIG_BLOCK, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload()[0], bit);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! POSIX I/O readiness and the client side of the readiness request.
 use crate::descriptors::OPEN_MAX;
 #[cfg(target_arch = "dcpu32")]
-use crate::{protocol::POLL, signal::SigSet, time::{self, Timespec}, transport, EINVAL, EOVERFLOW};
+use crate::{protocol::{CANCELLABLE_IO, POLL}, signal::SigSet, time::{self, Timespec}, transport, EINVAL, EOVERFLOW};
 #[cfg(target_arch = "dcpu32")]
 use dcpu32_os_abi::signal::RESTART_DEFERRED;
 
@@ -40,6 +40,7 @@ impl PollFd {
 /// Wait up to timeout_ms milliseconds. Zero checks immediately; negative waits indefinitely.
 #[cfg(target_arch = "dcpu32")]
 pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     let duration = (timeout_ms >= 0).then(|| timeout_ms as u64 * 1000);
     wait(fds, duration, None, 0)
 }
@@ -56,6 +57,7 @@ pub fn ppoll(
 pub(crate) fn timespec_wait(
     fds: &mut [PollFd], timeout: Option<Timespec>, mask: Option<SigSet>, flags: u32,
 ) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     let duration = match timeout.map(|value| time::to_micros(value, true)).transpose() {
         Err(EOVERFLOW) => Some(u64::MAX),
         result => result?,
@@ -82,7 +84,7 @@ fn wait(
         entry[..4].copy_from_slice(&item.fd.to_le_bytes());
         entry[4..6].copy_from_slice(&item.events.to_le_bytes());
     }
-    let operation = POLL | flags;
+    let operation = POLL | flags | CANCELLABLE_IO;
     let count = loop {
         let request = &mut wire[..length];
         let result = match mask {

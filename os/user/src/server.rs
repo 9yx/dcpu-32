@@ -87,7 +87,6 @@ struct ProcessFiles {
     file_size: Rlimit,
     cwd: WorkingDirectory,
     credentials: Credentials,
-    poll: PollRequest,
     socket_wait: Option<SocketWait>,
     socket_deadline: Option<u64>,
     lock_wait: Option<crate::record_locks::Record>,
@@ -101,7 +100,6 @@ impl ProcessFiles {
             file_size: Rlimit::UNLIMITED,
             cwd: WorkingDirectory::ROOT,
             credentials: Credentials::BOOT,
-            poll: PollRequest::new(),
             socket_wait: None,
             socket_deadline: None,
             lock_wait: None,
@@ -183,6 +181,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     terminal_writers: u32,
     terminal_drainers: u32,
     terminal_reads: [TerminalRead; MAX_TASKS],
+    polls: [PollRequest; MAX_TASKS],
     poll_waiters: u32,
     terminal_pollers: u32,
     poll_clock: fn() -> Result<u64, u32>,
@@ -246,6 +245,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal_writers: 0,
             terminal_drainers: 0,
             terminal_reads: [TerminalRead::EMPTY; MAX_TASKS],
+            polls: [const { PollRequest::new() }; MAX_TASKS],
             poll_waiters: 0,
             terminal_pollers: 0,
             poll_clock: || Err(ENOSYS),
@@ -510,7 +510,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | GETENTROPY_BUFFER | SYSLOG_WRITE | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKFIFOAT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
-            | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
+            | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
             | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP)
         {
@@ -626,7 +626,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         if operation == POLL {
             let select = request[0] & POLL_SELECT != 0;
-            return self.begin_poll(slot, request[1] as usize, select, put, || get(false));
+            return self.begin_poll(endpoint_slot, slot, caller, request[1] as usize, select, put, || get(false));
         }
         let copy_input = self.copy_input;
         let copy_output = self.copy_caller;
@@ -884,6 +884,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             THREAD_EXIT if header != THREAD_EXIT || second != 0 || third != 0 => Some(Err(EINVAL)),
             THREAD_EXIT => Some(exit(caller, first).map(|()| {
                 if let Some(slot) = task_slot(caller) {
+                    if self.has_pending_poll(caller) {
+                        self.clear_poll(slot);
+                    }
                     let transfer = &mut self.transfers[slot];
                     if transfer.endpoint == caller {
                         transfer.reset(&mut self.fs, &mut self.files);
@@ -898,6 +901,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     fn reset_process_transfers(&mut self, pid: u32) {
+        self.clear_process_polls(pid);
         for (endpoint_slot, transfer) in self.transfers.iter_mut().enumerate() {
             if transfer.process == pid {
                 transfer.reset(&mut self.fs, &mut self.files);
@@ -949,6 +953,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let Some(slot) = task_slot(pid) else {
             return false;
         };
+        if self.has_pending_poll(pid) {
+            return self.clear_poll(slot);
+        }
         let transfer = &mut self.transfers[slot];
         if transfer.endpoint == pid {
             if let Some(wait) = transfer.fifo_wait.take() {
@@ -977,7 +984,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.named_queues.as_mut().is_some_and(|queues| queues.cancel(slot))
             || self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid))
             || self.message_queues.as_mut().is_some_and(|queues| queues.cancel(slot))
-            || terminal || self.clear_poll(slot)
+            || terminal
             // POSIX connect keeps its attempt after the calling process receives EINTR.
             || self.processes[slot].socket_wait.take().is_some()
             || self.processes[slot].lock_wait.take().is_some()

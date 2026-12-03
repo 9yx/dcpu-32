@@ -1118,6 +1118,13 @@ impl Kernel {
         }
     }
 
+    pub(super) fn restore_exchange_mask(&mut self, slot: usize) {
+        let signals = &mut self.tasks[slot].signals;
+        if let Some(mask) = signals.exchange_mask.take() {
+            signals.replace_mask(mask);
+        }
+    }
+
     pub(super) fn mask_exchange(&mut self, slot: usize, mask: u32) {
         let signals = &mut self.tasks[slot].signals;
         signals.exchange_mask = Some(signals.mask);

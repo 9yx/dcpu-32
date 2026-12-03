@@ -1,5 +1,6 @@
 //! Descriptor readiness and deferred polling. Time and device input are ports.
 use super::Server;
+use dcpu32_os_abi::task_slot;
 use crate::{
     archive::BlockDevice,
     descriptors::{OpenFile, OPEN_MAX},
@@ -10,6 +11,8 @@ use crate::{
 };
 
 pub(super) struct PollRequest {
+    caller: u32,
+    process: u32,
     deadline: u64,
     count: usize,
     select: bool,
@@ -18,7 +21,7 @@ pub(super) struct PollRequest {
 
 impl PollRequest {
     pub(super) const fn new() -> Self {
-        Self { deadline: 0, count: 0, select: false, fds: [PollFd::new(-1, 0); OPEN_MAX] }
+        Self { caller: 0, process: 0, deadline: 0, count: 0, select: false, fds: [PollFd::new(-1, 0); OPEN_MAX] }
     }
 
     fn entries(&self) -> &[PollFd] {
@@ -28,23 +31,22 @@ impl PollRequest {
 
 impl<D: BlockDevice> Server<'_, D> {
     pub(super) fn begin_poll(
-        &mut self, slot: usize, len: usize, select: bool, mut put: impl FnMut(u8),
+        &mut self, slot: usize, process_slot: usize, caller: u32, len: usize, select: bool, mut put: impl FnMut(u8),
         mut get: impl FnMut() -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
         if !(HEADER..=WIRE_MAX).contains(&len) || (len - HEADER) % ENTRY != 0 {
             return Some([EINVAL, 0, 0, 0]);
         }
-        let process = &mut self.processes[slot];
+        let process = &self.processes[process_slot];
         let count = (len - HEADER) / ENTRY;
         if !select && count > process.descriptors.open_limit().rlim_cur as usize {
             return Some([EINVAL, 0, 0, 0]);
         }
-        let caller = process.pid;
         let mut wire = [0; WIRE_MAX];
         if let Err(errno) = (self.copy_input)(caller, &mut wire[..len]) {
             return Some([errno, 0, 0, 0]);
         }
-        let poll = &mut process.poll;
+        let poll = &mut self.polls[slot];
         poll.deadline = u64::from_le_bytes(wire[..HEADER].try_into().unwrap());
         poll.count = count;
         poll.select = select;
@@ -63,6 +65,8 @@ impl<D: BlockDevice> Server<'_, D> {
                         .is_some_and(|(readable, _)| readable);
             }
         }
+        poll.caller = caller;
+        poll.process = process.pid;
         let bit = 1 << slot;
         if terminal {
             self.terminal_pollers |= bit;
@@ -83,12 +87,25 @@ impl<D: BlockDevice> Server<'_, D> {
         let waiting = self.poll_waiters & bit != 0;
         self.poll_waiters &= !bit;
         self.terminal_pollers &= !bit;
+        self.polls[slot].caller = 0;
+        self.polls[slot].process = 0;
         waiting
     }
 
+    pub(super) fn clear_process_polls(&mut self, process: u32) {
+        let mut waiters = self.poll_waiters;
+        while waiters != 0 {
+            let slot = waiters.trailing_zeros() as usize;
+            waiters &= waiters - 1;
+            if self.polls[slot].process == process {
+                self.clear_poll(slot);
+            }
+        }
+    }
+
     pub fn has_pending_poll(&self, caller: u32) -> bool {
-        dcpu32_os_abi::task_slot(caller).is_some_and(|slot| {
-            self.processes[slot].pid == caller && self.poll_waiters & (1 << slot) != 0
+        task_slot(caller).is_some_and(|slot| {
+            self.polls[slot].caller == caller && self.poll_waiters & (1 << slot) != 0
         })
     }
 
@@ -98,7 +115,7 @@ impl<D: BlockDevice> Server<'_, D> {
         while waiters != 0 {
             let slot = waiters.trailing_zeros() as usize;
             waiters &= waiters - 1;
-            deadline = deadline.min(self.processes[slot].poll.deadline);
+            deadline = deadline.min(self.polls[slot].deadline);
         }
         (deadline != INFINITE).then_some(deadline)
     }
@@ -109,8 +126,9 @@ impl<D: BlockDevice> Server<'_, D> {
         while waiters != 0 {
             let slot = waiters.trailing_zeros() as usize;
             waiters &= waiters - 1;
+            let caller = self.polls[slot].caller;
             if let Some(reply) = self.complete_poll(slot, &mut put, &mut now) {
-                return Some((self.processes[slot].pid, reply));
+                return Some((caller, reply));
             }
         }
         None
@@ -132,14 +150,20 @@ impl<D: BlockDevice> Server<'_, D> {
         } else {
             0
         };
-        let process = &self.processes[slot];
-        let deadline = process.poll.deadline;
-        let select = process.poll.select;
+        let poll = &self.polls[slot];
+        let Some(process) = task_slot(poll.process).map(|slot| &self.processes[slot])
+            .filter(|process| process.pid == poll.process)
+        else {
+            self.clear_poll(slot);
+            return Some([EBADF, 0, 0, 0]);
+        };
+        let deadline = poll.deadline;
+        let select = poll.select;
         let terminal_write = if self.terminal.output_stopped() { 0 } else { POLLOUT };
         let extras = if select { 0 } else { ALWAYS_EVENTS };
         let mut output = [0; OPEN_MAX * 2];
         let mut ready = 0;
-        for (item, bytes) in process.poll.entries().iter().zip(output.chunks_exact_mut(2)) {
+        for (item, bytes) in poll.entries().iter().zip(output.chunks_exact_mut(2)) {
             let events = (if item.fd < 0 {
                 0
             } else {
@@ -231,8 +255,8 @@ impl<D: BlockDevice> Server<'_, D> {
                 Ok(_) => (),
             }
         }
-        let len = (process.poll.count * 2).max(1);
-        let result = (self.copy_caller)(process.pid, &output[..len]);
+        let len = (poll.count * 2).max(1);
+        let result = (self.copy_caller)(poll.caller, &output[..len]);
         if result == Err(EAGAIN) && self.poll_waiters & bit != 0 {
             // The kernel has queued a cancellation; leave it attached for that event.
             return None;
