@@ -317,7 +317,7 @@ impl ArchiveFile {
         if fstat(fd.0)?.st_mode & S_IFMT != S_IFREG {
             return Err(EINVAL);
         }
-        let mut reader = Reader::new(fd.0)?;
+        let mut reader = Reader::new(fd.0, &[])?;
         while let Some(member) = reader.header()? {
             reader.payload(member.size, None)?;
             if let Ok(name) = clean(&member.name, false) {
@@ -349,7 +349,7 @@ impl ArchiveFile {
         dcpu32_user::lseek(fd.0, 0, dcpu32_user::SEEK_SET)?;
         if normalize {
             // Limit each global attribute to the original members it governs.
-            let mut reader = tar::Reader::new(fd.0, None);
+            let mut reader = tar::Reader::new(fd.0, None, &[]);
             while let Some(member) = reader.header()? {
                 reader.copy_member(writer, member.size)?;
             }

@@ -33,17 +33,17 @@ pub(super) enum Format {
     Cpio,
 }
 
-pub(super) enum Reader {
-    Tar(tar::Reader),
+pub(super) enum Reader<'a> {
+    Tar(tar::Reader<'a>),
     Cpio(cpio::Reader),
 }
 
-impl Reader {
-    pub fn new(fd: i32) -> Result<Self, u32> {
+impl<'a> Reader<'a> {
+    pub fn new(fd: i32, delete: &'a [Vec<u8>]) -> Result<Self, u32> {
         let mut first = [0; cpio::HEADER_SIZE];
         let count = stream::read_some(fd, &mut first)?;
         if count == 0 {
-            return Ok(Self::Tar(tar::Reader::new(fd, None)));
+            return Ok(Self::Tar(tar::Reader::new(fd, None, delete)));
         }
         stream::exact(fd, &mut first[count..])?;
         Ok(
@@ -52,7 +52,7 @@ impl Reader {
             {
                 Self::Cpio(cpio::Reader::new(fd, first))
             } else {
-                Self::Tar(tar::Reader::new(fd, Some(first)))
+                Self::Tar(tar::Reader::new(fd, Some(first), delete))
             },
         )
     }
@@ -75,7 +75,7 @@ impl Reader {
         matches!(self, Self::Tar(_)) && (member.size != 0 || self.extended(b"size").is_some())
     }
 
-    pub fn keyword<'a>(&'a self, member: &'a Member, key: &[u8]) -> Option<&'a [u8]> {
+    pub fn keyword<'m>(&'m self, member: &'m Member, key: &[u8]) -> Option<&'m [u8]> {
         match self {
             Self::Tar(reader) => reader.keyword(key),
             Self::Cpio(_) if key == b"c_name" => Some(&member.name),

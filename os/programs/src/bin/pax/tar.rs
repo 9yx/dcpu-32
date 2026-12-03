@@ -4,13 +4,13 @@ use super::{
     stream::{self, Writer},
 };
 use alloc::{collections::BTreeMap, format, vec::Vec};
-use dcpu32_user::{EINVAL, EIO, EOVERFLOW, stat::Timespec};
+use dcpu32_user::{EINVAL, EIO, EOVERFLOW, pattern::fnmatch, stat::Timespec};
 
 pub(super) const BLOCK: usize = 512;
 pub(super) const ZERO: [u8; BLOCK] = [0; BLOCK];
 const EXTENDED_LIMIT: usize = 64 * 1024;
 
-pub(super) struct Reader {
+pub(super) struct Reader<'a> {
     fd: i32,
     first: Option<[u8; super::cpio::HEADER_SIZE]>,
     pub offset: u64,
@@ -19,10 +19,16 @@ pub(super) struct Reader {
     global: BTreeMap<Vec<u8>, Vec<u8>>,
     local: Vec<(Vec<u8>, Vec<u8>)>,
     last_header: [u8; BLOCK],
+    payload_size: u64,
+    delete: &'a [Vec<u8>],
 }
 
-impl Reader {
-    pub fn new(fd: i32, first: Option<[u8; super::cpio::HEADER_SIZE]>) -> Self {
+impl<'a> Reader<'a> {
+    pub fn new(
+        fd: i32,
+        first: Option<[u8; super::cpio::HEADER_SIZE]>,
+        delete: &'a [Vec<u8>],
+    ) -> Self {
         Self {
             fd,
             first,
@@ -32,6 +38,8 @@ impl Reader {
             global: BTreeMap::new(),
             local: Vec::new(),
             last_header: ZERO,
+            payload_size: 0,
+            delete,
         }
     }
 
@@ -133,6 +141,14 @@ impl Reader {
                 atime: self.value(b"atime").map(time).transpose()?,
             };
             self.last_header = block;
+            self.payload_size = if deleted(self.delete, b"size") {
+                self.raw_value(b"size")
+                    .map(decimal)
+                    .transpose()?
+                    .unwrap_or(member.size)
+            } else {
+                member.size
+            };
             if member.name.is_empty() {
                 return Err(EINVAL);
             }
@@ -171,6 +187,13 @@ impl Reader {
     }
 
     pub fn value(&self, key: &[u8]) -> Option<&[u8]> {
+        if deleted(self.delete, key) {
+            return None;
+        }
+        self.raw_value(key)
+    }
+
+    fn raw_value(&self, key: &[u8]) -> Option<&[u8]> {
         self.local
             .iter()
             .rev()
@@ -216,8 +239,18 @@ impl Reader {
     }
 
     pub fn payload(&mut self, size: u64, output: Option<i32>) -> Result<(), u32> {
-        stream::copy(self.fd, output, size)?;
-        self.finish_data(size)
+        if let Some(output) = output {
+            if size > self.payload_size {
+                return Err(EINVAL);
+            }
+            stream::copy(self.fd, Some(output), size)?;
+            if size < self.payload_size {
+                stream::copy(self.fd, None, self.payload_size - size)?;
+            }
+        } else {
+            stream::copy(self.fd, None, self.payload_size)?;
+        }
+        self.finish_data(self.payload_size)
     }
 
     fn finish_data(&mut self, size: u64) -> Result<(), u32> {
@@ -232,29 +265,57 @@ impl Reader {
     }
 }
 
+pub(super) struct PaxHeader<'a> {
+    pub pid: u32,
+    pub link_data: bool,
+    pub delete: &'a [Vec<u8>],
+}
+
+pub(super) fn deleted(patterns: &[Vec<u8>], key: &[u8]) -> bool {
+    patterns.iter().any(|pattern| fnmatch(pattern, key, 0))
+}
+
+pub(super) fn ustar_seconds(time: Timespec) -> Result<u64, u32> {
+    let seconds = u64::try_from(time.tv_sec).map_err(|_| EOVERFLOW)?;
+    if seconds >= 1 << 33 {
+        Err(EOVERFLOW)
+    } else {
+        Ok(seconds)
+    }
+}
+
 pub(super) fn write(
     writer: &mut Writer,
     member: &Member,
     source: Option<i32>,
-    pax_pid: Option<u32>,
-    link_data: bool,
+    pax: Option<&PaxHeader<'_>>,
 ) -> Result<(), u32> {
     let mut block = ZERO;
     let mut extended = Vec::new();
-    if let Some(pid) = pax_pid {
+    if let Some(pax) = pax {
+        let omit = |key: &[u8]| deleted(pax.delete, key);
         let path_needs_extension =
             !member.name.is_ascii() || put_name(&mut block, &member.name).is_err();
         let link_needs_extension = !member.target.is_ascii() || member.target.len() > 100;
         if core::str::from_utf8(&member.name).is_err()
             || core::str::from_utf8(&member.target).is_err()
         {
+            if omit(b"hdrcharset") {
+                return Err(EINVAL);
+            }
             record(&mut extended, b"hdrcharset", b"BINARY");
         }
         if path_needs_extension {
+            if omit(b"path") {
+                return Err(EOVERFLOW);
+            }
             record(&mut extended, b"path", &member.name);
             put_name(&mut block, b"PaxFile")?;
         }
         if link_needs_extension {
+            if omit(b"linkpath") {
+                return Err(EOVERFLOW);
+            }
             record(&mut extended, b"linkpath", &member.target);
         } else {
             put(&mut block[157..257], &member.target)?;
@@ -264,14 +325,16 @@ pub(super) fn write(
             &mut extended,
             b"uid",
             u64::from(member.uid),
+            omit(b"uid"),
         )?;
         extended_number(
             &mut block[116..124],
             &mut extended,
             b"gid",
             u64::from(member.gid),
+            omit(b"gid"),
         )?;
-        if member.kind == Kind::Hardlink && link_data {
+        if member.kind == Kind::Hardlink && pax.link_data && !omit(b"size") {
             // The explicit size distinguishes a zero-byte copy from a plain link.
             if put_octal(&mut block[124..136], member.size).is_err() {
                 put_octal(&mut block[124..136], 0)?;
@@ -282,28 +345,38 @@ pub(super) fn write(
                 format!("{}", member.size).as_bytes(),
             );
         } else {
-            extended_number(&mut block[124..136], &mut extended, b"size", member.size)?;
+            extended_number(
+                &mut block[124..136],
+                &mut extended,
+                b"size",
+                member.size,
+                omit(b"size"),
+            )?;
         }
-        record_time(&mut extended, b"mtime", member.mtime);
-        if let Some(time) = member.atime {
-            record_time(&mut extended, b"atime", time);
+        let seconds = if omit(b"mtime") {
+            ustar_seconds(member.mtime)?
+        } else {
+            record_time(&mut extended, b"mtime", member.mtime);
+            ustar_seconds(member.mtime).unwrap_or(0)
+        };
+        if !omit(b"atime") {
+            if let Some(time) = member.atime {
+                record_time(&mut extended, b"atime", time);
+            }
         }
-        let seconds = u64::try_from(member.mtime.tv_sec).unwrap_or(0);
-        put_octal(
-            &mut block[136..148],
-            if seconds < 1 << 33 { seconds } else { 0 },
-        )?;
-
-        let (directory, base) = member
-            .name
-            .iter()
-            .rposition(|&byte| byte == b'/')
-            .map_or((b".".as_slice(), member.name.as_slice()), |split| {
-                (&member.name[..split], &member.name[split + 1..])
-            });
-        let pax_dir = format!("PaxHeaders.{pid}");
-        let path = [directory, b"/", pax_dir.as_bytes(), b"/", base].concat();
-        write_extension(writer, &path, pax_dir.as_bytes(), &extended)?;
+        put_octal(&mut block[136..148], seconds)?;
+        if !extended.is_empty() {
+            let (directory, base) = member
+                .name
+                .iter()
+                .rposition(|&byte| byte == b'/')
+                .map_or((b".".as_slice(), member.name.as_slice()), |split| {
+                    (&member.name[..split], &member.name[split + 1..])
+                });
+            let pax_dir = format!("PaxHeaders.{}", pax.pid);
+            let path = [directory, b"/", pax_dir.as_bytes(), b"/", base].concat();
+            write_extension(writer, &path, pax_dir.as_bytes(), &extended)?;
+        }
     } else {
         put_name(&mut block, &member.name)?;
         put_octal(&mut block[108..116], u64::from(member.uid))?;
@@ -389,8 +462,12 @@ fn extended_number(
     extended: &mut Vec<u8>,
     key: &[u8],
     number: u64,
+    suppressed: bool,
 ) -> Result<(), u32> {
     if put_octal(field, number).is_err() {
+        if suppressed {
+            return Err(EOVERFLOW);
+        }
         record(extended, key, format!("{number}").as_bytes());
         put_octal(field, 0)?;
     }

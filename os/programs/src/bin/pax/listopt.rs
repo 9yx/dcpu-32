@@ -68,7 +68,12 @@ impl ListFormat {
         Ok(Self(items))
     }
 
-    pub fn write(&self, reader: &Reader, member: &Member, timezone: &[u8]) -> Result<bool, u32> {
+    pub fn write(
+        &self,
+        reader: &Reader<'_>,
+        member: &Member,
+        timezone: &[u8],
+    ) -> Result<bool, u32> {
         let mut valid = true;
         for item in &self.0 {
             let (spec, key, kind) = match item {
@@ -116,7 +121,7 @@ impl ListFormat {
 }
 
 fn argument<'a>(
-    reader: &'a Reader,
+    reader: &'a Reader<'_>,
     member: &'a Member,
     key: &[u8],
     kind: u8,
@@ -179,7 +184,12 @@ fn keyword<'a>(input: &mut &'a [u8]) -> Result<Option<&'a [u8]>, ()> {
     Ok(Some(&rest[..close]))
 }
 
-fn pathname<'a>(reader: &'a Reader, member: &'a Member, keys: &[u8], kind: u8) -> Cow<'a, [u8]> {
+fn pathname<'a>(
+    reader: &'a Reader<'_>,
+    member: &'a Member,
+    keys: &[u8],
+    kind: u8,
+) -> Cow<'a, [u8]> {
     let path = if keys.is_empty() {
         Cow::Borrowed(member.name.as_slice())
     } else {
@@ -196,7 +206,7 @@ fn pathname<'a>(reader: &'a Reader, member: &'a Member, keys: &[u8], kind: u8) -
     path
 }
 
-fn mode(reader: &Reader, member: &Member, key: &[u8]) -> Result<u32, u32> {
+fn mode(reader: &Reader<'_>, member: &Member, key: &[u8]) -> Result<u32, u32> {
     let stored = if key.is_empty() {
         member.mode
     } else {
@@ -224,7 +234,7 @@ fn mode(reader: &Reader, member: &Member, key: &[u8]) -> Result<u32, u32> {
     Ok(stored | kind)
 }
 
-fn device(reader: &Reader, member: &Member) -> Result<String, u32> {
+fn device(reader: &Reader<'_>, member: &Member) -> Result<String, u32> {
     if let Some(raw) = reader.keyword(member, b"c_rdev") {
         return Ok(format!("{}", tar::octal(raw)?));
     }
@@ -233,7 +243,7 @@ fn device(reader: &Reader, member: &Member) -> Result<String, u32> {
     Ok(format!("{major},{minor}"))
 }
 
-fn date(reader: &Reader, member: &Member, key: &[u8], timezone: &[u8]) -> Result<String, u32> {
+fn date(reader: &Reader<'_>, member: &Member, key: &[u8], timezone: &[u8]) -> Result<String, u32> {
     let (key, pattern) = match key.iter().position(|&byte| byte == b'=') {
         Some(split) => (&key[..split], &key[split + 1..]),
         None => (key, b"%b %e %H:%M %Y".as_slice()),

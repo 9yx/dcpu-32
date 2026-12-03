@@ -81,6 +81,36 @@ printf 'extended pax passed\n'
 """
 
 
+delete_script = rb"""set -e
+cd /tmp
+pax -f /filtered.tar -o 'delete=vendor\,marker,delete=meta.*' -o 'delete=path,delete=size,listopt=%F %(size)u %(meta.note)s %(vendor,marker)s' >filtered-list
+cmp filtered-list /delete-list
+cat /filtered.tar | pax -r -o 'delete=path,delete=size'
+cmp base /three
+cmp tail /local
+pax -r -f /extended.tar
+mkdir copies
+pax -rw -o delete=mtime extended copies
+pax -w -x pax -f copy.tar copies/extended/path
+pax -f copy.tar -o 'listopt=%(mtime)s' >copy-time
+cmp copy-time /delete-copy-time
+pax -w -x pax -o 'delete=mtim[e],delete=atime' -f filtered.tar extended
+pax -w -x pax -o delete=atime -f fractional.tar extended
+if pax -w -x pax -o delete=path -s '#^extended/path$#LONGNAME#' -f invalid.tar extended/path; then exit 116; fi
+if cat invalid.tar; then exit 117; fi
+printf 'DELETE_START
+'
+cat filtered.tar
+printf 'FRACTIONAL_START
+'
+cat fractional.tar
+printf 'DELETE_END
+'
+printf 'delete passed
+'
+""".replace(b"LONGNAME", b"x" * 101)
+
+
 linkdata_script = b"""set -e
 cd /tmp
 mkdir src chosen complete forward
@@ -333,6 +363,20 @@ def forward_link(archive):
     add(archive, "file", payload)
 
 
+def deletion_input():
+    info = tarfile.TarInfo("base")
+    info.size = 3
+    info.pax_headers = {
+        "path": "overridden", "size": str(len(payload)),
+        "meta.note": "extended field", "vendor,marker": "comma-delimited option",
+    }
+    return (
+        info.tobuf(tarfile.PAX_FORMAT)
+        + payload + b"\0" * (-len(payload) % 512)
+        + fixture(tarfile.USTAR_FORMAT, lambda tar: add(tar, "tail", b"local\n"))
+    )
+
+
 def tar_records(data):
     offset = 0
     size_override = None
@@ -456,6 +500,11 @@ with TemporaryDirectory() as directory:
             "rename-checks": rename_script,
             "link-checks": link_script,
             "interactive-checks": interactive_script,
+            "delete-checks": delete_script,
+            "filtered.tar": deletion_input(),
+            "delete-list": b"base 3  \ntail 6  \n",
+            "three": payload[:3],
+            "delete-copy-time": b"123.000000000\n",
             "linkdata-checks": linkdata_script,
             "forward-link.tar": fixture(tarfile.PAX_FORMAT, forward_link),
             "empty": b"",
@@ -531,6 +580,19 @@ with TemporaryDirectory() as directory:
             binary = tar.getmember(f"metadata/{binary_name}")
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
+
+        before, separator, data = run(image, "delete-checks").partition(b"DELETE_START\n")
+        assert separator and b"cannot write archive member" in before, (image, before[:2000])
+        filtered, separator, data = data.partition(b"FRACTIONAL_START\n")
+        assert separator, image
+        fractional, separator, after = data.partition(b"DELETE_END\n")
+        assert separator and after == b"delete passed\n$ exit\nconsole: stopped\n", (image, after[:2000])
+        with tarfile.open(fileobj=BytesIO(filtered)) as tar:
+            member = tar.getmember("extended/path")
+            assert member.mtime == 123 and not member.pax_headers
+        with tarfile.open(fileobj=BytesIO(fractional)) as tar:
+            member = tar.getmember("extended/path")
+            assert member.mtime == 123.25 and "atime" not in member.pax_headers
 
         before, separator, data = run(image, "linkdata-checks").partition(b"LINKDATA_START\n")
         assert separator and b"linkdata requires" in before, (image, before[:2000])

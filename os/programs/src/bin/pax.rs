@@ -65,6 +65,7 @@ struct Options {
     interactive: bool,
     link_copy: bool,
     link_data: bool,
+    delete: Vec<Vec<u8>>,
     update: bool,
     owner: bool,
     mode: bool,
@@ -131,18 +132,15 @@ impl Options {
                                             .extend_from_slice(format);
                                         break;
                                     }
-                                    let end = remaining
-                                        .iter()
-                                        .position(|&byte| byte == b',')
-                                        .unwrap_or(remaining.len());
-                                    if remaining[..end].trim_ascii_end() != b"linkdata" {
+                                    let keyword = take_archive_option(&mut remaining);
+                                    if let Some(pattern) = keyword.strip_prefix(b"delete=") {
+                                        options.delete.push(pattern.to_vec());
+                                    } else if keyword.trim_ascii_end() == b"linkdata" {
+                                        options.link_data = true;
+                                    } else {
                                         return Err(b"unsupported -o keyword");
                                     }
-                                    options.link_data = true;
-                                    remaining = remaining
-                                        .get(end + 1..)
-                                        .unwrap_or_default()
-                                        .trim_ascii_start();
+                                    remaining = remaining.trim_ascii_start();
                                 }
                             }
                             b's' => {
@@ -216,6 +214,23 @@ impl Options {
         }
         Ok((options, operands))
     }
+}
+
+fn take_archive_option(input: &mut &[u8]) -> Vec<u8> {
+    let mut option = Vec::new();
+    while let Some((&byte, rest)) = input.split_first() {
+        *input = rest;
+        if byte == b',' {
+            break;
+        }
+        if byte == b'\\' && input.starts_with(b",") {
+            *input = &input[1..];
+            option.push(b',');
+        } else {
+            option.push(byte);
+        }
+    }
+    option
 }
 
 fn block_size(value: &[u8]) -> Option<usize> {
@@ -333,7 +348,7 @@ fn read_archive(
         Some(path) if path != b"-" => Some(Fd(open(path, O_RDONLY | O_CLOEXEC)?)),
         _ => None,
     };
-    let mut reader = Reader::new(input.as_ref().map_or(0, |fd| fd.0))?;
+    let mut reader = Reader::new(input.as_ref().map_or(0, |fd| fd.0), &options.delete)?;
     let mut extractor = if options.read {
         Some(Extractor::new(b".", options)?)
     } else {
@@ -469,11 +484,11 @@ fn write_archive(
             (times, max_id) = file.append(&mut writer, &mut format)?;
         }
     }
-    if options.link_data && format != Some(Format::Pax) {
+    if (options.link_data || !options.delete.is_empty()) && format != Some(Format::Pax) {
         diagnostic(
             NAME,
             b"",
-            b"linkdata requires -x pax or an existing pax archive",
+            b"linkdata and delete require -x pax or an existing pax archive",
         );
         return Err(EINVAL);
     }
@@ -482,9 +497,15 @@ fn write_archive(
         |file| file.excludes,
     );
     let cpio = format == Some(Format::Cpio);
-    let pax_pid = (format == Some(Format::Pax))
-        .then(dcpu32_user::getpid)
-        .transpose()?;
+    let pax = if format == Some(Format::Pax) {
+        Some(tar::PaxHeader {
+            pid: dcpu32_user::getpid()?,
+            link_data: options.link_data,
+            delete: &options.delete,
+        })
+    } else {
+        None
+    };
     let mut cpio_encoder = cpio::Encoder::new(max_id);
     let mut walker = Walker::new(options, excluded, !cpio);
     paths(operands, |path| {
@@ -508,7 +529,7 @@ fn write_archive(
                     origin.info.st_nlink,
                 )
             } else {
-                tar::write(&mut writer, &member, source, pax_pid, options.link_data)
+                tar::write(&mut writer, &member, source, pax.as_ref())
             };
             written
                 .inspect_err(|_| diagnostic(NAME, &member.name, b"cannot write archive member"))?;
@@ -538,6 +559,8 @@ fn copy_tree(
     destination: &[u8],
     naming: &mut Naming<'_>,
 ) -> Result<(), u32> {
+    let delete_atime = tar::deleted(&options.delete, b"atime");
+    let delete_mtime = tar::deleted(&options.delete, b"mtime");
     let mut extractor = Extractor::new(destination, options)?;
     let mut walker = Walker::new(options, [Some(identity(&stat(destination)?)), None], true);
     paths(operands, |path| {
@@ -545,6 +568,17 @@ fn copy_tree(
             let Some(member) = naming.rewritten(member)? else {
                 return Ok(false);
             };
+            let mut member = member;
+            if delete_atime || delete_mtime {
+                let transformed = member.to_mut();
+                if delete_atime {
+                    transformed.atime = None;
+                }
+                if delete_mtime {
+                    tar::ustar_seconds(transformed.mtime)?;
+                    transformed.mtime.tv_nsec = 0;
+                }
+            }
             let installed =
                 extractor.receive(&member, Some(origin), |out| match (source, out) {
                     (Some(source), Some(out)) => stream::copy(source, Some(out), member.size),
