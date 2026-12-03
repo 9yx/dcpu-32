@@ -281,6 +281,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "sed"
+test = false
+bench = false
+
+[[bin]]
 name = "nice"
 test = false
 bench = false
