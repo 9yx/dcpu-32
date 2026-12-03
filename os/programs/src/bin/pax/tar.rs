@@ -15,6 +15,22 @@ pub(super) const BLOCK: usize = 512;
 pub(super) const ZERO: [u8; BLOCK] = [0; BLOCK];
 const EXTENDED_LIMIT: usize = 64 * 1024;
 
+#[derive(Default)]
+pub(super) struct HeaderFields {
+    pub delete: Vec<Vec<u8>>,
+    pub defaults: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub forced: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl HeaderFields {
+    pub fn assigned(&self, key: &[u8]) -> Option<&[u8]> {
+        self.forced
+            .get(key)
+            .or_else(|| self.defaults.get(key))
+            .map(Vec::as_slice)
+    }
+}
+
 pub(super) struct Reader<'a> {
     fd: i32,
     first: Option<[u8; super::cpio::HEADER_SIZE]>,
@@ -25,14 +41,14 @@ pub(super) struct Reader<'a> {
     local: Vec<(Vec<u8>, Vec<u8>)>,
     last_header: [u8; BLOCK],
     payload_size: u64,
-    delete: &'a [Vec<u8>],
+    fields: &'a HeaderFields,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(
         fd: i32,
         first: Option<[u8; super::cpio::HEADER_SIZE]>,
-        delete: &'a [Vec<u8>],
+        fields: &'a HeaderFields,
     ) -> Self {
         Self {
             fd,
@@ -44,7 +60,7 @@ impl<'a> Reader<'a> {
             local: Vec::new(),
             last_header: ZERO,
             payload_size: 0,
-            delete,
+            fields,
         }
     }
 
@@ -106,7 +122,7 @@ impl<'a> Reader<'a> {
 
             let prefix = field(&block[345..500]);
             let base = field(&block[..100]);
-            let member = Member {
+            let mut member = Member {
                 name: self.value(b"path").map_or_else(
                     || {
                         if prefix.is_empty() {
@@ -145,15 +161,19 @@ impl<'a> Reader<'a> {
                 )?,
                 atime: self.value(b"atime").map(time).transpose()?,
             };
+            if self.removed(b"uid") {
+                member.uid = u32::MAX;
+            }
+            if self.removed(b"gid") {
+                member.gid = u32::MAX;
+            }
+            if self.removed(b"mtime") {
+                member.mtime = omitted_time();
+            }
             self.last_header = block;
-            self.payload_size = if deleted(self.delete, b"size") {
-                self.raw_value(b"size")
-                    .map(decimal)
-                    .transpose()?
-                    .unwrap_or(member.size)
-            } else {
-                member.size
-            };
+            self.payload_size = self
+                .raw_value(b"size")
+                .map_or_else(|| octal(&block[124..136]), decimal)?;
             if member.name.is_empty() {
                 return Err(EINVAL);
             }
@@ -162,6 +182,9 @@ impl<'a> Reader<'a> {
     }
 
     pub fn keyword(&self, key: &[u8]) -> Option<&[u8]> {
+        if self.removed(key) {
+            return None;
+        }
         self.value(key).or_else(|| {
             let range = match key {
                 b"name" => 0..100,
@@ -191,19 +214,34 @@ impl<'a> Reader<'a> {
         })
     }
 
-    pub fn value(&self, key: &[u8]) -> Option<&[u8]> {
-        if deleted(self.delete, key) {
-            return None;
-        }
-        self.raw_value(key)
+    pub fn removed(&self, key: &[u8]) -> bool {
+        !deleted(&self.fields.delete, key) && self.fields.forced.get(key).is_some_and(Vec::is_empty)
     }
 
-    fn raw_value(&self, key: &[u8]) -> Option<&[u8]> {
+    pub fn value(&self, key: &[u8]) -> Option<&[u8]> {
+        if deleted(&self.fields.delete, key) {
+            return None;
+        }
+        self.fields
+            .forced
+            .get(key)
+            .or_else(|| self.local_value(key))
+            .or_else(|| self.fields.defaults.get(key))
+            .or_else(|| self.global.get(key))
+            .map(Vec::as_slice)
+            .filter(|value| !value.is_empty())
+    }
+
+    fn local_value(&self, key: &[u8]) -> Option<&Vec<u8>> {
         self.local
             .iter()
             .rev()
             .find(|(name, _)| name == key)
             .map(|(_, value)| value)
+    }
+
+    fn raw_value(&self, key: &[u8]) -> Option<&[u8]> {
+        self.local_value(key)
             .or_else(|| self.global.get(key))
             .map(Vec::as_slice)
             .filter(|value| !value.is_empty())
@@ -230,7 +268,7 @@ impl<'a> Reader<'a> {
             }
         }
         if !extended.is_empty() {
-            write_extension(writer, b"PaxHeaders.append", None, &extended)?;
+            write_extension(writer, b'x', b"PaxHeaders.append", None, &extended)?;
         }
         writer.bytes(&self.last_header)?;
         writer.payload(self.fd, size)?;
@@ -268,8 +306,10 @@ impl<'a> Reader<'a> {
 pub(super) struct PaxHeader<'a> {
     pub pid: u32,
     pub link_data: bool,
-    pub delete: &'a [Vec<u8>],
+    pub fields: &'a HeaderFields,
     pub extension_name: Option<&'a [u8]>,
+    pub global_name: Option<&'a [u8]>,
+    pub tmpdir: &'a [u8],
 }
 
 pub(super) fn deleted(patterns: &[Vec<u8>], key: &[u8]) -> bool {
@@ -285,6 +325,106 @@ pub(super) fn ustar_seconds(time: Timespec) -> Result<u64, u32> {
     }
 }
 
+pub(super) fn write_global(writer: &mut Writer, pax: &PaxHeader<'_>) -> Result<(), u32> {
+    let mut extended = Vec::new();
+    for (key, value) in &pax.fields.defaults {
+        if !deleted(&pax.fields.delete, key) {
+            record(&mut extended, key, value);
+        }
+    }
+    if extended.is_empty() {
+        return Ok(());
+    }
+    let pid = format!("{}", pax.pid);
+    let fallback = format!("GlobalHead.{}.1", pax.pid);
+    let name = match pax.global_name {
+        Some(template) => expand_name(template, |code| match code {
+            b'n' => Some(b"1"),
+            b'p' => Some(pid.as_bytes()),
+            _ => None,
+        })?,
+        None => [pax.tmpdir, b"/", fallback.as_bytes()].concat(),
+    };
+    write_extension(
+        writer,
+        b'g',
+        &name,
+        pax.global_name.is_none().then_some(fallback.as_bytes()),
+        &extended,
+    )
+}
+
+fn check_written_size(fields: &HeaderFields, size: u64) -> Result<(), u32> {
+    if !deleted(&fields.delete, b"size") {
+        if let Some(value) = fields.assigned(b"size").filter(|value| !value.is_empty()) {
+            if decimal::<u64>(value)? != size {
+                return Err(EINVAL);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn named_owner(member: &mut Member, owner: Option<&[u8]>, group: Option<&[u8]>) {
+    if let Some((uid, _)) = owner.and_then(dcpu32_user::accounts::user_ids) {
+        member.uid = uid;
+    }
+    if let Some(gid) = group.and_then(dcpu32_user::accounts::gid) {
+        member.gid = gid;
+    }
+}
+
+pub(super) fn copy_fields(member: &mut Member, fields: &HeaderFields) -> Result<(), u32> {
+    check_written_size(fields, member.size)?;
+    let value = |key: &[u8]| {
+        fields
+            .assigned(key)
+            .filter(|_| !deleted(&fields.delete, key))
+    };
+    if let Some(bytes) = value(b"path").filter(|bytes| !bytes.is_empty()) {
+        member.name = bytes.to_vec();
+    }
+    if matches!(member.kind, Kind::Symlink | Kind::Hardlink) {
+        if let Some(bytes) = value(b"linkpath").filter(|bytes| !bytes.is_empty()) {
+            member.target = bytes.to_vec();
+        }
+    }
+    if let Some(bytes) = value(b"uid") {
+        member.uid = if bytes.is_empty() {
+            u32::MAX
+        } else {
+            decimal(bytes)?
+        };
+    }
+    if let Some(bytes) = value(b"gid") {
+        member.gid = if bytes.is_empty() {
+            u32::MAX
+        } else {
+            decimal(bytes)?
+        };
+    }
+    if let Some(bytes) = value(b"atime") {
+        member.atime = if bytes.is_empty() {
+            None
+        } else {
+            Some(time(bytes)?)
+        };
+    }
+    if let Some(bytes) = value(b"mtime") {
+        member.mtime = if bytes.is_empty() {
+            omitted_time()
+        } else {
+            time(bytes)?
+        };
+    }
+    named_owner(member, value(b"uname"), value(b"gname"));
+    Ok(())
+}
+
+fn omitted_time() -> Timespec {
+    Timespec::new(0, dcpu32_user::stat::UTIME_OMIT)
+}
+
 pub(super) fn write(
     writer: &mut Writer,
     member: &Member,
@@ -294,7 +434,15 @@ pub(super) fn write(
     let mut block = ZERO;
     let mut extended = Vec::new();
     if let Some(pax) = pax {
-        let omit = |key: &[u8]| deleted(pax.delete, key);
+        check_written_size(pax.fields, member.size)?;
+        let omit = |key: &[u8]| deleted(&pax.fields.delete, key);
+        let supplied = |key: &[u8]| !omit(key) && pax.fields.assigned(key).is_some();
+        let automatic = |key: &[u8]| !omit(key) && !supplied(key);
+        for (key, value) in &pax.fields.forced {
+            if !omit(key) {
+                record(&mut extended, key, value);
+            }
+        }
         let path_needs_extension =
             !member.name.is_ascii() || put_name(&mut block, &member.name).is_err();
         let link_needs_extension = !member.target.is_ascii() || member.target.len() > 100;
@@ -304,20 +452,26 @@ pub(super) fn write(
             if omit(b"hdrcharset") {
                 return Err(EINVAL);
             }
-            record(&mut extended, b"hdrcharset", b"BINARY");
+            if automatic(b"hdrcharset") {
+                record(&mut extended, b"hdrcharset", b"BINARY");
+            }
         }
         if path_needs_extension {
             if omit(b"path") {
                 return Err(EOVERFLOW);
             }
-            record(&mut extended, b"path", &member.name);
+            if automatic(b"path") {
+                record(&mut extended, b"path", &member.name);
+            }
             put_name(&mut block, b"PaxFile")?;
         }
         if link_needs_extension {
             if omit(b"linkpath") {
                 return Err(EOVERFLOW);
             }
-            record(&mut extended, b"linkpath", &member.target);
+            if automatic(b"linkpath") {
+                record(&mut extended, b"linkpath", &member.target);
+            }
         } else {
             put(&mut block[157..257], &member.target)?;
         }
@@ -327,6 +481,7 @@ pub(super) fn write(
             b"uid",
             u64::from(member.uid),
             omit(b"uid"),
+            supplied(b"uid"),
         )?;
         extended_number(
             &mut block[116..124],
@@ -334,8 +489,9 @@ pub(super) fn write(
             b"gid",
             u64::from(member.gid),
             omit(b"gid"),
+            supplied(b"gid"),
         )?;
-        if member.kind == Kind::Hardlink && pax.link_data && !omit(b"size") {
+        if member.kind == Kind::Hardlink && pax.link_data && automatic(b"size") {
             // The explicit size distinguishes a zero-byte copy from a plain link.
             if put_octal(&mut block[124..136], member.size).is_err() {
                 put_octal(&mut block[124..136], 0)?;
@@ -352,15 +508,18 @@ pub(super) fn write(
                 b"size",
                 member.size,
                 omit(b"size"),
+                supplied(b"size"),
             )?;
         }
         let seconds = if omit(b"mtime") {
             ustar_seconds(member.mtime)?
         } else {
-            record_time(&mut extended, b"mtime", member.mtime);
+            if automatic(b"mtime") {
+                record_time(&mut extended, b"mtime", member.mtime);
+            }
             ustar_seconds(member.mtime).unwrap_or(0)
         };
-        if !omit(b"atime") {
+        if automatic(b"atime") {
             if let Some(time) = member.atime {
                 record_time(&mut extended, b"atime", time);
             }
@@ -373,14 +532,16 @@ pub(super) fn write(
                     if omit(b"path") {
                         return Err(EOVERFLOW);
                     }
-                    record(&mut extended, b"path", &member.name);
+                    if automatic(b"path") {
+                        record(&mut extended, b"path", &member.name);
+                    }
                 }
-                write_extension(writer, &name, None, &extended)?;
+                write_extension(writer, b'x', &name, None, &extended)?;
             } else {
                 let fallback = format!("PaxHeaders.{}", pax.pid);
                 let name = extension_name(b"%d/PaxHeaders.%p/%f", &member.name, pax.pid)
                     .unwrap_or_else(|_| fallback.as_bytes().to_vec());
-                write_extension(writer, &name, Some(fallback.as_bytes()), &extended)?;
+                write_extension(writer, b'x', &name, Some(fallback.as_bytes()), &extended)?;
             }
         }
     } else {
@@ -431,11 +592,23 @@ fn put_name(block: &mut [u8; BLOCK], name: &[u8]) -> Result<(), u32> {
     put(&mut block[..100], &name[split + 1..])
 }
 
-fn extension_name(mut template: &[u8], name: &[u8], pid: u32) -> Result<Vec<u8>, u32> {
+fn extension_name(template: &[u8], name: &[u8], pid: u32) -> Result<Vec<u8>, u32> {
     let directory =
         parent_component(name).unwrap_or(if name.starts_with(b"/") { b"/" } else { b"." });
     let base = last_component(name).unwrap_or(b"/");
     let pid = format!("{pid}");
+    expand_name(template, |code| match code {
+        b'd' => Some(directory),
+        b'f' => Some(base),
+        b'p' => Some(pid.as_bytes()),
+        _ => None,
+    })
+}
+
+fn expand_name<'a>(
+    mut template: &[u8],
+    value: impl Fn(u8) -> Option<&'a [u8]>,
+) -> Result<Vec<u8>, u32> {
     let mut expanded = Vec::new();
     loop {
         let literal = template
@@ -451,12 +624,10 @@ fn extension_name(mut template: &[u8], name: &[u8], pid: u32) -> Result<Vec<u8>,
             };
         }
         let (&code, tail) = template[literal + 1..].split_first().ok_or(EINVAL)?;
-        let value = match code {
-            b'd' => directory,
-            b'f' => base,
-            b'p' => pid.as_bytes(),
-            b'%' => b"%",
-            _ => return Err(EINVAL),
+        let value = if code == b'%' {
+            b"%"
+        } else {
+            value(code).ok_or(EINVAL)?
         };
         append_name(&mut expanded, value)?;
         template = tail;
@@ -477,6 +648,7 @@ fn append_name(name: &mut Vec<u8>, part: &[u8]) -> Result<(), u32> {
 
 fn write_extension(
     writer: &mut Writer,
+    flag: u8,
     name: &[u8],
     fallback: Option<&[u8]>,
     data: &[u8],
@@ -499,7 +671,7 @@ fn write_extension(
     put_octal(&mut header[116..124], 0)?;
     put_octal(&mut header[124..136], data.len() as u64)?;
     put_octal(&mut header[136..148], 0)?;
-    seal(writer, &mut header, b'x')?;
+    seal(writer, &mut header, flag)?;
     writer.bytes(data)?;
     writer.bytes(&ZERO[..padding(data.len() as u64)])
 }
@@ -519,12 +691,15 @@ fn extended_number(
     key: &[u8],
     number: u64,
     suppressed: bool,
+    supplied: bool,
 ) -> Result<(), u32> {
     if put_octal(field, number).is_err() {
         if suppressed {
             return Err(EOVERFLOW);
         }
-        record(extended, key, format!("{number}").as_bytes());
+        if !supplied {
+            record(extended, key, format!("{number}").as_bytes());
+        }
         put_octal(field, 0)?;
     }
     Ok(())

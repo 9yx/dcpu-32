@@ -39,11 +39,11 @@ pub(super) enum Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(fd: i32, delete: &'a [Vec<u8>]) -> Result<Self, u32> {
+    pub fn new(fd: i32, fields: &'a tar::HeaderFields) -> Result<Self, u32> {
         let mut first = [0; cpio::HEADER_SIZE];
         let count = stream::read_some(fd, &mut first)?;
         if count == 0 {
-            return Ok(Self::Tar(tar::Reader::new(fd, None, delete)));
+            return Ok(Self::Tar(tar::Reader::new(fd, None, fields)));
         }
         stream::exact(fd, &mut first[count..])?;
         Ok(
@@ -52,7 +52,7 @@ impl<'a> Reader<'a> {
             {
                 Self::Cpio(cpio::Reader::new(fd, first))
             } else {
-                Self::Tar(tar::Reader::new(fd, Some(first), delete))
+                Self::Tar(tar::Reader::new(fd, Some(first), fields))
             },
         )
     }
@@ -81,6 +81,10 @@ impl<'a> Reader<'a> {
             Self::Cpio(_) if key == b"c_name" => Some(&member.name),
             Self::Cpio(reader) => reader.keyword(key),
         }
+    }
+
+    pub fn removed(&self, key: &[u8]) -> bool {
+        matches!(self, Self::Tar(reader) if reader.removed(key))
     }
 
     pub fn extended(&self, key: &[u8]) -> Option<&[u8]> {

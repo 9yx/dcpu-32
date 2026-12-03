@@ -248,6 +248,10 @@ fn date(reader: &Reader<'_>, member: &Member, key: &[u8], timezone: &[u8]) -> Re
         Some(split) => (&key[..split], &key[split + 1..]),
         None => (key, b"%b %e %H:%M %Y".as_slice()),
     };
+    let checked_key = if key.is_empty() { b"mtime" } else { key };
+    if reader.removed(checked_key) {
+        return Ok(String::new());
+    }
     let epoch = match key {
         b"" | b"mtime" => Some(member.mtime.tv_sec),
         b"atime" => member.atime.map(|time| time.tv_sec),

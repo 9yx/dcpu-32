@@ -66,7 +66,8 @@ struct Options {
     link_copy: bool,
     link_data: bool,
     extension_name: Option<Vec<u8>>,
-    delete: Vec<Vec<u8>>,
+    fields: tar::HeaderFields,
+    global_name: Option<Vec<u8>>,
     update: bool,
     owner: bool,
     mode: bool,
@@ -135,15 +136,19 @@ impl Options {
                                     }
                                     let keyword = take_archive_option(&mut remaining);
                                     if let Some(pattern) = keyword.strip_prefix(b"delete=") {
-                                        options.delete.push(pattern.to_vec());
+                                        options.fields.delete.push(pattern.to_vec());
                                     } else if let Some(template) =
                                         keyword.strip_prefix(b"exthdr.name=")
                                     {
                                         options.extension_name = Some(template.to_vec());
+                                    } else if let Some(template) =
+                                        keyword.strip_prefix(b"globexthdr.name=")
+                                    {
+                                        options.global_name = Some(template.to_vec());
                                     } else if keyword.trim_ascii_end() == b"linkdata" {
                                         options.link_data = true;
                                     } else {
-                                        return Err(b"unsupported -o keyword");
+                                        assign_header(&mut options.fields, &keyword)?;
                                     }
                                     remaining = remaining.trim_ascii_start();
                                 }
@@ -207,6 +212,13 @@ impl Options {
         {
             return Err(b"exthdr.name requires pax archive write mode");
         }
+        if options.global_name.is_some()
+            && (options.read
+                || !options.write
+                || options.format.is_some_and(|format| format != Format::Pax))
+        {
+            return Err(b"globexthdr.name requires pax archive write mode");
+        }
         if options.link_data
             && (options.read
                 || !options.write
@@ -226,6 +238,37 @@ impl Options {
         }
         Ok((options, operands))
     }
+}
+
+fn assign_header(fields: &mut tar::HeaderFields, option: &[u8]) -> Result<(), &'static [u8]> {
+    let equals = option
+        .iter()
+        .position(|&byte| byte == b'=')
+        .ok_or(b"unsupported -o keyword".as_slice())?;
+    let (key, value) = (&option[..equals], &option[equals + 1..]);
+    let forced = key.ends_with(b":");
+    let key = key.strip_suffix(b":").unwrap_or(key);
+    if key.is_empty()
+        || !key
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        || key == b"invalid"
+    {
+        return Err(b"unsupported -o keyword");
+    }
+    let value = if key == b"hdrcharset" && value == b"binary" {
+        b"BINARY"
+    } else {
+        value
+    };
+    if forced {
+        fields.defaults.remove(key);
+        fields.forced.insert(key.to_vec(), value.to_vec());
+    } else {
+        fields.forced.remove(key);
+        fields.defaults.insert(key.to_vec(), value.to_vec());
+    }
+    Ok(())
 }
 
 fn take_archive_option(input: &mut &[u8]) -> Vec<u8> {
@@ -280,11 +323,15 @@ fn run(start: &Startup<'_>) -> i32 {
         .environment()
         .find_map(|entry| entry.strip_prefix(b"TZ="))
         .unwrap_or(b"UTC0");
+    let tmpdir = start
+        .environment()
+        .find_map(|entry| entry.strip_prefix(b"TMPDIR="))
+        .unwrap_or(b"/tmp");
     let result = Naming::new(&options.substitutions, options.interactive).and_then(|mut naming| {
         if let Some(destination) = destination {
             copy_tree(&options, &operands, destination, &mut naming)
         } else if options.write {
-            write_archive(&options, &operands, &mut naming)
+            write_archive(&options, &operands, &mut naming, tmpdir)
         } else {
             read_archive(&options, &operands, &mut naming, timezone)
         }
@@ -360,7 +407,7 @@ fn read_archive(
         Some(path) if path != b"-" => Some(Fd(open(path, O_RDONLY | O_CLOEXEC)?)),
         _ => None,
     };
-    let mut reader = Reader::new(input.as_ref().map_or(0, |fd| fd.0), &options.delete)?;
+    let mut reader = Reader::new(input.as_ref().map_or(0, |fd| fd.0), &options.fields)?;
     let mut extractor = if options.read {
         Some(Extractor::new(b".", options)?)
     } else {
@@ -396,6 +443,13 @@ fn read_archive(
         if !eligible || selected == options.invert || !naming.apply(&mut member)? {
             reader.payload(member.size, None)?;
         } else if let Some(extractor) = &mut extractor {
+            if options.owner {
+                tar::named_owner(
+                    &mut member,
+                    reader.extended(b"uname"),
+                    reader.extended(b"gname"),
+                );
+            }
             if options.verbose {
                 print_name(2, &member.name)?;
             }
@@ -480,6 +534,7 @@ fn write_archive(
     options: &Options,
     operands: &[&[u8]],
     naming: &mut Naming<'_>,
+    tmpdir: &[u8],
 ) -> Result<(), u32> {
     let output = options
         .archive
@@ -496,7 +551,12 @@ fn write_archive(
             (times, max_id) = file.append(&mut writer, &mut format)?;
         }
     }
-    if (options.link_data || !options.delete.is_empty() || options.extension_name.is_some())
+    if (options.link_data
+        || !options.fields.delete.is_empty()
+        || !options.fields.defaults.is_empty()
+        || !options.fields.forced.is_empty()
+        || options.extension_name.is_some()
+        || options.global_name.is_some())
         && format != Some(Format::Pax)
     {
         diagnostic(
@@ -504,10 +564,8 @@ fn write_archive(
             b"",
             if options.link_data {
                 b"linkdata requires -x pax or an existing pax archive"
-            } else if options.extension_name.is_some() {
-                b"exthdr.name requires -x pax or an existing pax archive"
             } else {
-                b"delete requires -x pax or an existing pax archive"
+                b"extended header options require -x pax or an existing pax archive"
             },
         );
         return Err(EINVAL);
@@ -521,12 +579,15 @@ fn write_archive(
         Some(tar::PaxHeader {
             pid: dcpu32_user::getpid()?,
             link_data: options.link_data,
-            delete: &options.delete,
+            fields: &options.fields,
             extension_name: options.extension_name.as_deref(),
+            global_name: options.global_name.as_deref(),
+            tmpdir,
         })
     } else {
         None
     };
+    let mut global_pending = pax.as_ref();
     let mut cpio_encoder = cpio::Encoder::new(max_id);
     let mut walker = Walker::new(options, excluded, !cpio);
     paths(operands, |path| {
@@ -541,6 +602,9 @@ fn write_archive(
             let Some(member) = naming.rewritten(member)? else {
                 return Ok(false);
             };
+            if let Some(header) = global_pending.take() {
+                tar::write_global(&mut writer, header)?;
+            }
             let written = if cpio {
                 cpio_encoder.write(
                     &mut writer,
@@ -580,8 +644,9 @@ fn copy_tree(
     destination: &[u8],
     naming: &mut Naming<'_>,
 ) -> Result<(), u32> {
-    let delete_atime = tar::deleted(&options.delete, b"atime");
-    let delete_mtime = tar::deleted(&options.delete, b"mtime");
+    let delete_atime = tar::deleted(&options.fields.delete, b"atime");
+    let delete_mtime = tar::deleted(&options.fields.delete, b"mtime");
+    let assign_fields = !options.fields.defaults.is_empty() || !options.fields.forced.is_empty();
     let mut extractor = Extractor::new(destination, options)?;
     let mut walker = Walker::new(options, [Some(identity(&stat(destination)?)), None], true);
     paths(operands, |path| {
@@ -599,6 +664,9 @@ fn copy_tree(
                     tar::ustar_seconds(transformed.mtime)?;
                     transformed.mtime.tv_nsec = 0;
                 }
+            }
+            if assign_fields {
+                tar::copy_fields(member.to_mut(), &options.fields)?;
             }
             let installed =
                 extractor.receive(&member, Some(origin), |out| match (source, out) {

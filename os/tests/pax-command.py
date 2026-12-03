@@ -81,6 +81,37 @@ printf 'extended pax passed\n'
 """
 
 
+global_options_script = rb"""set -e
+cd /tmp
+pax -f /global.tar -o 'uid=77,comment=cli,listopt=%F:%(uid)u:%(comment)s' old/a old/b >defaults
+cmp defaults /override-defaults
+pax -f /global.tar -o 'uid:=81,mtime:=,comment:=forced,delete=uid,listopt=%F:%(uid)u:%T:%(comment)s' old/b >forced
+cmp forced /override-forced
+pax -r -f /extended.tar -o 'path:=picked,mtime:=1.25' picked
+cmp picked /payload
+pax -r -po -f /extended.tar -o 'path:=owned,uid:=11,gid:=12,uname:=paxuser,gname:=paxgroup' owned
+pax -w -f ownership.tar owned
+pax -f ownership.tar -o 'listopt=%(uid)u:%(gid)u' >ownership
+cmp ownership /expected-ownership
+mkdir copies
+pax -rw -o 'path:=copied,mtime:=25.5' picked copies
+cmp copies/copied /payload
+pax -w -x pax -o 'globexthdr.name=meta/%p-%%-%n,comment=group,uid=321,mtime=17.25,vendor.note:=local' -f globals.tar picked /local
+cat globals.tar >initial.tar
+cat /local >additional
+TMPDIR=/var/pax pax -aw -o 'comment=append,uid:=9' -f globals.tar additional
+cat globals.tar >reference.tar
+if pax -aw -o size:=999 -f globals.tar additional; then exit 120; fi
+cmp globals.tar reference.tar
+printf 'GLOBAL_INITIAL_START\n'
+cat initial.tar
+printf 'GLOBAL_OPTIONS_START\n'
+cat globals.tar
+printf 'GLOBAL_OPTIONS_END\n'
+printf 'global options passed\n'
+"""
+
+
 header_name_script = r"""set -e
 cd /tmp
 pax -r -f /extended.tar
@@ -510,6 +541,9 @@ with TemporaryDirectory() as directory:
     cpio_inode = odc_members(cpio_data)[b"package/alias"][0][1]
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin", mode=0o755, kind=tarfile.DIRTYPE)
+        add(archive, "etc", mode=0o755, kind=tarfile.DIRTYPE)
+        add(archive, "etc/passwd", b"paxuser:x:123:456:Archive user:/:/bin/sh\n")
+        add(archive, "etc/group", b"paxgroup:x:456:\n")
         for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf", "rm", "ln"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in {
@@ -520,6 +554,10 @@ with TemporaryDirectory() as directory:
             "link-checks": link_script,
             "interactive-checks": interactive_script,
             "header-name-checks": header_name_script,
+            "global-options-checks": global_options_script,
+            "override-defaults": b"old/a:77:cli\nold/b:987:local\n",
+            "override-forced": b"old/b:12::forced\n",
+            "expected-ownership": b"123:456\n",
             "delete-checks": delete_script,
             "filtered.tar": deletion_input(),
             "delete-list": b"base 3  \ntail 6  \n",
@@ -600,6 +638,27 @@ with TemporaryDirectory() as directory:
             binary = tar.getmember(f"metadata/{binary_name}")
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
+
+        before, separator, data = run(image, "global-options-checks").partition(b"GLOBAL_INITIAL_START\n")
+        assert separator and b"cannot write archive member" in before, (image, before[:2000])
+        initial, separator, data = data.partition(b"GLOBAL_OPTIONS_START\n")
+        assert separator, image
+        first = next(tar_records(initial, include_extensions=True))[0]
+        assert first.type == tarfile.XGLTYPE and first.name.startswith("meta/") and first.name.endswith("-%-1")
+        assert first.name.removeprefix("meta/").removesuffix("-%-1").isdecimal()
+        configured, separator, after = data.partition(b"GLOBAL_OPTIONS_END\n")
+        assert separator and after == b"global options passed\n$ exit\nconsole: stopped\n", (image, after[:2000])
+        with tarfile.open(fileobj=BytesIO(configured)) as tar:
+            picked, local, extra = tar.getmembers()
+            assert (picked.name, picked.uid, picked.mtime, picked.pax_headers["comment"]) == ("picked", 321, 17.25, "group")
+            assert (local.name, local.uid, local.mtime, local.pax_headers["vendor.note"]) == ("local", 321, 17.25, "local")
+            assert (extra.name, extra.uid, extra.pax_headers["comment"]) == ("additional", 9, "append")
+            assert "vendor.note" not in extra.pax_headers
+            assert tar.extractfile(picked).read() == payload
+        global_headers = [header.name for header, _, _ in tar_records(configured, include_extensions=True)
+                          if header.type == tarfile.XGLTYPE]
+        assert len(global_headers) == 1
+        assert global_headers[0].startswith("/var/pax/GlobalHead.") and global_headers[0].endswith(".1")
 
         before, separator, data = run(image, "header-name-checks").partition(b"HEADER_NAME_START\n")
         assert separator and b"exthdr.name requires" in before, (image, before[:2000])
