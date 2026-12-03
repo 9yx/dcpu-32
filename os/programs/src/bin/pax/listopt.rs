@@ -8,16 +8,99 @@ use alloc::{borrow::Cow, format, string::String, vec::Vec};
 use dcpu32_programs::{
     calendar::LocalTime,
     calendar_format,
-    io::{diagnostic, write_all},
+    io::{diagnostic, number, write_all},
     listing::permissions,
     printf::{self, Spec},
 };
 use dcpu32_user::{
-    EINVAL, EIO,
+    EINVAL, EIO, accounts,
     stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG},
 };
 
 const FILE_DATA: &[u8] = b"c_filedata";
+
+pub(super) fn write_long(
+    reader: &Reader<'_>,
+    member: &Member,
+    now: i64,
+    timezone: &[u8],
+) -> Result<(), u32> {
+    let entry = Entry {
+        reader,
+        member,
+        payload: b"",
+    };
+    let mode = mode(&entry, b"")?;
+    let links = entry.keyword(b"c_nlink").map_or(Ok(1), tar::octal)?;
+    let mut line = permissions(mode).to_vec();
+    line.push(b' ');
+    line.extend_from_slice(number(links, &mut [0; 20]));
+    line.push(b' ');
+    append_id(&mut line, &entry, b"uname", member.uid, accounts::user_name);
+    line.push(b' ');
+    append_id(
+        &mut line,
+        &entry,
+        b"gname",
+        member.gid,
+        accounts::group_name,
+    );
+    line.push(b' ');
+    if matches!(mode & S_IFMT, S_IFBLK | S_IFCHR) {
+        line.extend_from_slice(device(&entry)?.as_bytes());
+    } else {
+        let size = if member.kind == Kind::Symlink {
+            member.target.len() as u64
+        } else {
+            member.size
+        };
+        line.extend_from_slice(number(size, &mut [0; 20]));
+    }
+    let mut stamp = String::new();
+    if !reader.removed(b"mtime") {
+        calendar_format::long_listing_date(&mut stamp, member.mtime.tv_sec, now, timezone)
+            .map_err(|_| EIO)?;
+    }
+    line.push(b' ');
+    line.extend_from_slice(if stamp.is_empty() {
+        b"? ? ?"
+    } else {
+        stamp.as_bytes()
+    });
+    line.push(b' ');
+    line.extend_from_slice(&member.name);
+    if matches!(member.kind, Kind::Symlink | Kind::Hardlink) {
+        line.extend_from_slice(if member.kind == Kind::Symlink {
+            b" -> "
+        } else {
+            b" == "
+        });
+        line.extend_from_slice(&member.target);
+    }
+    line.push(b'\n');
+    write_all(1, &line)
+}
+
+fn append_id(
+    line: &mut Vec<u8>,
+    entry: &Entry<'_, '_>,
+    key: &[u8],
+    id: u32,
+    lookup: impl FnOnce(u32, &mut [u8]) -> Option<usize>,
+) {
+    let mut name = [0; 128];
+    let mut digits = [0; 20];
+    let value = if let Some(name) = entry.keyword(key).filter(|name| !name.is_empty()) {
+        name
+    } else if id == u32::MAX {
+        b"?"
+    } else if let Some(count) = lookup(id, &mut name) {
+        &name[..count]
+    } else {
+        number(u64::from(id), &mut digits)
+    };
+    line.extend_from_slice(value);
+}
 
 pub(super) struct ListFormat {
     items: Vec<Item>,

@@ -205,6 +205,16 @@ impl<'a> Naming<'a> {
         Ok((!answer.is_empty()).then_some(answer))
     }
 
+    pub fn listed_hardlink(&self, member: &mut Member, target: &[u8]) -> Result<(), u32> {
+        member.kind = Kind::Hardlink;
+        member.target.extend_from_slice(target);
+        replace(self.rules, &mut member.target, false, false)?;
+        if member.target.is_empty() {
+            member.target.extend_from_slice(target);
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, member: &mut Member) -> Result<bool, u32> {
         if !self.interactive {
             return apply(self.rules, member);

@@ -155,6 +155,22 @@ printf 'header names passed\n'
 """.encode().replace(b"BAD_TEMPLATE", b"x" * 101)
 
 
+verbose_script = rb"""set -e
+cd /tmp
+TZ=EST5 pax -v -f /verbose.tar >verbose-tar
+cmp verbose-tar /verbose-tar-expected
+TZ=EST5 pax -v -f /devices.tar -o 'mtime:=946684800' >verbose-devices
+cmp verbose-devices /verbose-devices-expected
+TZ=EST5 pax -v -f /verbose.cpio >verbose-cpio
+cmp verbose-cpio /verbose-cpio-expected
+TZ=EST5 pax -v -f /verbose.cpio -s '#^#stage/#' alias >verbose-selected
+cmp verbose-selected /verbose-selected-expected
+TZ=EST5 pax -v -f /verbose.cpio -s '#^report$##' alias >verbose-suppressed
+cmp verbose-suppressed /verbose-suppressed-expected
+printf 'archive verbose listing passed\n'
+"""
+
+
 atime_script = rb"""set -e
 cd /tmp
 pax -r -f /atime-source.tar
@@ -681,9 +697,9 @@ def hostile(archive):
     add(archive, "intact", payload)
 
 
-def odc(name, mode, ino, data=b"", links=1):
+def odc(name, mode, ino, data=b"", links=1, mtime=0):
     path = name.encode() + b"\0"
-    header = f"070707{0:06o}{ino:06o}{mode:06o}{0:06o}{0:06o}{links:06o}{0:06o}{0:011o}{len(path):06o}{len(data):011o}"
+    header = f"070707{0:06o}{ino:06o}{mode:06o}{0:06o}{0:06o}{links:06o}{0:06o}{mtime:011o}{len(path):06o}{len(data):011o}"
     return header.encode() + path + data
 
 
@@ -757,6 +773,35 @@ with TemporaryDirectory() as directory:
             "override-defaults": b"old/a:77:cli\nold/b:987:local\n",
             "override-forced": b"old/b:12::forced\n",
             "expected-ownership": b"123:456\n",
+            "verbose-checks": verbose_script,
+            "verbose.tar": fixture(tarfile.PAX_FORMAT, lambda tar: (
+                add(tar, "report", b"data", mode=0o640,
+                    headers={"uname": "legacy", "gname": "staff", "mtime": "946684800"}),
+                add(tar, "alias", kind=tarfile.LNKTYPE, target="report",
+                    headers={"mtime": "946684800"}),
+                add(tar, "link", kind=tarfile.SYMTYPE, target="report", mode=0o777,
+                    headers={"mtime": "946684800"}),
+            )),
+            "verbose-tar-expected": (
+                b"-rw-r----- 1 legacy staff 4 Dec 31  1999 report\n"
+                b"-rw-r--r-- 1 0 0 0 Dec 31  1999 alias == report\n"
+                b"lrwxrwxrwx 1 0 0 6 Dec 31  1999 link -> report\n"
+            ),
+            "verbose-devices-expected": (
+                b"crw-r--r-- 1 0 0 12,34 Dec 31  1999 character\n"
+                b"brw-r--r-- 1 0 0 7,1 Dec 31  1999 block\n"
+            ),
+            "verbose.cpio": (
+                odc("report", 0o100640, 1, b"data", links=2, mtime=946684800)
+                + odc("alias", 0o100640, 1, b"data", links=2, mtime=946684800)
+                + odc("TRAILER!!!", 0, 0)
+            ),
+            "verbose-cpio-expected": (
+                b"-rw-r----- 2 0 0 4 Dec 31  1999 report\n"
+                b"-rw-r----- 2 0 0 4 Dec 31  1999 alias == report\n"
+            ),
+            "verbose-suppressed-expected": b"-rw-r----- 2 0 0 4 Dec 31  1999 alias == report\n",
+            "verbose-selected-expected": b"-rw-r----- 2 0 0 4 Dec 31  1999 stage/alias == stage/report\n",
             "atime-checks": atime_script,
             "atime-source.tar": fixture(tarfile.PAX_FORMAT, lambda tar: (
                 add(tar, "source", mode=0o755, kind=tarfile.DIRTYPE,
@@ -946,6 +991,9 @@ with TemporaryDirectory() as directory:
         if host_tar := which("tar"):
             result = subprocess.run([host_tar, "-tf", "-"], input=named, capture_output=True, check=True)
             assert result.stdout.splitlines() == [b"renamed/path", b"local", b"another"]
+
+        archive_verbose = run(image, "verbose-checks")
+        assert archive_verbose.endswith(b"archive verbose listing passed\n$ exit\nconsole: stopped\n"), (image, archive_verbose[:2000])
 
         archive_atime = run(image, "atime-checks")
         assert b"source/file: cannot write archive member" in archive_atime, (image, archive_atime[:2000])

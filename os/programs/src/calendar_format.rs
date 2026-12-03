@@ -11,6 +11,18 @@ pub fn format(out: &mut impl Write, pattern: &str, time: &LocalTime<'_>) -> fmt:
     }, pattern.as_bytes(), time).map_err(|_| fmt::Error)
 }
 
+pub fn long_listing_date(out: &mut impl Write, seconds: i64, now: i64, timezone: &[u8]) -> fmt::Result {
+    let pattern = if (0..180 * 86_400).contains(&now.saturating_sub(seconds)) {
+        "%b %e %H:%M"
+    } else {
+        "%b %e  %Y"
+    };
+    if let Some(time) = LocalTime::new(seconds, timezone).or_else(|| LocalTime::new(seconds, b"UTC0")) {
+        format(out, pattern, &time)?;
+    }
+    Ok(())
+}
+
 impl CalendarFields for LocalTime<'_> {
     fn get(&self, field: CalendarField) -> i64 {
         match field {

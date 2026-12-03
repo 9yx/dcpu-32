@@ -5,7 +5,7 @@ extern crate alloc;
 
 use alloc::{string::String, vec::Vec};
 use dcpu32_programs::{
-    accounts, calendar::LocalTime, calendar_format,
+    accounts, calendar_format,
     io::{diagnostic, number, write_all},
     listing::{block_units, permissions, Grid, Hidden, Layout, Mark, Sort, Timestamp},
     startup::Startup,
@@ -416,15 +416,9 @@ impl Listing<'_> {
             }
             self.push_number(info.st_size.max(0) as u64);
             let seconds = self.options.time.select(info).tv_sec;
-            let format = if (0..180 * 86_400).contains(&self.now.saturating_sub(seconds)) {
-                "%b %e %H:%M"
-            } else {
-                "%b %e  %Y"
-            };
             let mut date = String::new();
-            if let Some(time) = LocalTime::new(seconds, self.timezone).or_else(|| LocalTime::new(seconds, b"UTC0")) {
-                calendar_format::format(&mut date, format, &time).map_err(|_| EIO)?;
-            }
+            calendar_format::long_listing_date(&mut date, seconds, self.now, self.timezone)
+                .map_err(|_| EIO)?;
             self.line.extend_from_slice(date.as_bytes());
             self.line.push(b' ');
         }

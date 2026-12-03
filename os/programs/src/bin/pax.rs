@@ -26,11 +26,10 @@ mod stream;
 mod tar;
 
 use alloc::{collections::BTreeMap, format, vec, vec::Vec};
-use archive::{Format, Kind, Member, Reader};
+use archive::{Format, Kind, Reader};
 use create::{ArchiveFile, Walker, identity};
 use dcpu32_programs::{
     io::{diagnostic, write_all},
-    listing::permissions,
     startup::Startup,
 };
 use dcpu32_user::{EINVAL, EIO, O_CLOEXEC, O_RDONLY, fstat, open, pattern::fnmatch, stat};
@@ -369,39 +368,6 @@ fn print_name(fd: i32, name: &[u8]) -> Result<(), u32> {
     write_all(fd, b"\n")
 }
 
-fn list(member: &Member, verbose: bool) -> Result<(), u32> {
-    if verbose {
-        let kind = match member.kind {
-            Kind::Directory => dcpu32_user::stat::S_IFDIR,
-            Kind::Symlink => dcpu32_user::stat::S_IFLNK,
-            Kind::Fifo => dcpu32_user::stat::S_IFIFO,
-            _ => dcpu32_user::stat::S_IFREG,
-        };
-        write_all(1, &permissions(kind | member.mode))?;
-        write_all(
-            1,
-            format!(
-                " {} {} {} {} ",
-                member.uid, member.gid, member.size, member.mtime.tv_sec
-            )
-            .as_bytes(),
-        )?;
-        if matches!(member.kind, Kind::Symlink | Kind::Hardlink) {
-            write_all(1, &member.name)?;
-            write_all(
-                1,
-                if member.kind == Kind::Symlink {
-                    b" -> "
-                } else {
-                    b" == "
-                },
-            )?;
-            return print_name(1, &member.target);
-        }
-    }
-    print_name(1, &member.name)
-}
-
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum LinkKey {
     Tar(Vec<u8>),
@@ -438,8 +404,29 @@ fn read_archive(
     let mut matches = vec![PatternMatch::default(); patterns.len()];
     let mut directories = Vec::<Vec<u8>>::new();
     let mut links = BTreeMap::<LinkKey, (Vec<u8>, create::Identity)>::new();
+    let long_listing = !options.read && options.verbose && options.list_format.is_none();
+    let now = if long_listing {
+        dcpu32_user::time::clock_gettime(dcpu32_user::time::CLOCK_REALTIME)
+            .map_or(0, |time| time.tv_sec)
+    } else {
+        0
+    };
+    let mut listed_links = BTreeMap::<u64, Vec<u8>>::new();
     let mut failed = false;
     while let Some(mut member) = reader.header()? {
+        let listed_target = if let Some(group) = reader.group().filter(|_| long_listing) {
+            match listed_links.entry(group) {
+                alloc::collections::btree_map::Entry::Occupied(entry) => {
+                    Some(entry.into_mut().as_slice())
+                }
+                alloc::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(member.name.clone());
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let eligible = !options.update
             || (!options.first && options.substitutions.is_empty() && !options.interactive)
             || extractor
@@ -546,7 +533,14 @@ fn read_archive(
                 failed |=
                     !format.write(&mut reader, &member, timezone, original_link.as_deref())?;
             } else {
-                list(&member, options.verbose)?;
+                if long_listing {
+                    if let Some(target) = listed_target {
+                        naming.listed_hardlink(&mut member, target)?;
+                    }
+                    listopt::write_long(&reader, &member, now, timezone)?;
+                } else {
+                    print_name(1, &member.name)?;
+                }
                 reader.payload(member.size, None)?;
             }
         }
