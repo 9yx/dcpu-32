@@ -23,6 +23,7 @@ mod accounting;
 mod cancellation;
 mod clock;
 mod process;
+mod priority_ceiling;
 mod realtime;
 use realtime::{RealtimeQueue, Scheduling};
 mod signal;
@@ -335,6 +336,7 @@ pub struct Kernel {
     alarm_time: [u64; MAX_TASKS],
     timers: Timers,
     realtime_queue: RealtimeQueue,
+    priority_ceiling: priority_ceiling::PriorityCeilings,
     word_wait_order: word_wait::WaitOrder,
     // Zero is an untimed receive. Only active while the POSIX service waits for events.
     event_deadline: u64,
@@ -376,6 +378,7 @@ impl Kernel {
             alarm_time: [0; MAX_TASKS],
             timers: Timers::EMPTY,
             realtime_queue: RealtimeQueue::EMPTY,
+            priority_ceiling: priority_ceiling::PriorityCeilings::EMPTY,
             word_wait_order: word_wait::WaitOrder::EMPTY,
             event_deadline: 0,
             event_realtime_deadline: None,
@@ -612,6 +615,7 @@ impl Kernel {
         if id == process {
             // The PID still owns the address space, arguments, clocks and timers.
             self.wake_robust_waiters(id);
+            self.priority_ceiling.clear(slot);
             self.clear_delay(slot);
             self.deferred_interrupts &= !(1 << slot);
             self.close_calls(slot, id);
@@ -705,6 +709,7 @@ impl Kernel {
     }
 
     fn drop_task_execution(&mut self, slot: usize) {
+        self.priority_ceiling.clear(slot);
         self.wake_robust_waiters(self.tasks[slot].pid);
         self.delete_task_timers(slot);
         self.clear_delay(slot);
@@ -1106,6 +1111,7 @@ impl Kernel {
             }
             Some(Prepared::Exec(image)) if words[0] == 0 => {
                 self.retire_sibling_tasks(slot);
+                self.priority_ceiling.clear(slot);
                 self.delete_task_timers(slot);
                 self.retire_task(slot);
                 self.tasks[slot].frame = Context::launch(image.root, image.pc, image.sp, image.start_block);
@@ -1650,6 +1656,12 @@ impl Kernel {
             }
             (dcpu32_os_abi::sync::WAKE_WORD, caller) if !self.is_service(caller) => {
                 self.wake_word(caller, frame.regs[A], frame.regs[B], None, &mut transfer);
+            }
+            (dcpu32_os_abi::sync::ACQUIRE_CEILING, caller) if !self.is_service(caller) => {
+                self.acquire_ceiling(caller, frame.regs[A], frame.regs[B], frame.regs[C], &mut transfer);
+            }
+            (dcpu32_os_abi::sync::RELEASE_CEILING, caller) if !self.is_service(caller) => {
+                self.release_ceiling(caller, frame.regs[A], frame.payload(), &mut transfer);
             }
             (dcpu32_os_abi::sync::RELEASE_WORD, caller) if !self.is_service(caller) => {
                 self.wake_word(caller, frame.regs[A], u32::MAX, Some((frame.regs[B], frame.regs[C])), &mut transfer);

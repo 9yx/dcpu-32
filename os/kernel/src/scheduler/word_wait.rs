@@ -3,7 +3,7 @@
 use super::{BufferOperation, Kernel, State, EFAULT, EINVAL, MAX_TASKS};
 use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{
     CANCELABLE_CONDITION, CANCELABLE_ROBUST_RELEASE, MONOTONIC, MUTEX_WAITERS, NO_DEADLINE, REALTIME, ROBUST_CHECK,
-    ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD, SEM_CONTENDED, WAIT_INHERIT, WAIT_ROBUST, WAIT_ROBUST_INHERIT, WAIT_SEMAPHORE,
+    RELEASE_CEILING_SHIFT, ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD, SEM_CONTENDED, WAIT_INHERIT, WAIT_ROBUST, WAIT_ROBUST_INHERIT, WAIT_SEMAPHORE,
 }, task_slot};
 
 pub(super) const ETIMEDOUT: u32 = 110;
@@ -132,6 +132,8 @@ impl Kernel {
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let result = (|| {
+            let ceiling = flags >> RELEASE_CEILING_SHIFT;
+            let flags = flags & ((1 << RELEASE_CEILING_SHIFT) - 1);
             let kind = match flags {
                 0 => WaitKind::Ordinary,
                 CANCELABLE_CONDITION | CANCELABLE_ROBUST_RELEASE => WaitKind::Condition,
@@ -145,17 +147,24 @@ impl Kernel {
             let deadline = u64::from(lo) | (u64::from(hi) << 32);
             let delay = self.word_delay(clock, deadline)?;
             let keep_mutex = matches!(kind, WaitKind::Condition) && release == 0;
+            if ceiling != 0 && (!matches!(kind, WaitKind::Condition) || keep_mutex) {
+                return Err(EINVAL);
+            }
             let mut waiting_on = 0;
             transfer(BufferOperation::ResolveWord {
                 root, address, expected: keep_mutex.then_some(0), physical: &mut waiting_on,
             })?;
             if !keep_mutex {
-                let mut released = 0;
-                transfer(BufferOperation::ReleaseWord {
-                    root, address: release, expected,
-                    replacement: if flags == CANCELABLE_ROBUST_RELEASE { ROBUST_NOT_RECOVERABLE } else { 0 },
-                    physical: &mut released,
-                })?;
+                let replacement = if flags == CANCELABLE_ROBUST_RELEASE { ROBUST_NOT_RECOVERABLE } else { 0 };
+                let released = if ceiling != 0 {
+                    self.release_ceiling_word(slot, release, expected, replacement, ceiling, transfer)?
+                } else {
+                    let mut physical = 0;
+                    transfer(BufferOperation::ReleaseWord {
+                        root, address: release, expected, replacement, physical: &mut physical,
+                    })?;
+                    physical
+                };
                 // No other task can run between release and registration.
                 self.wake_word_waiters(slot, released, u32::MAX);
             }
@@ -255,7 +264,7 @@ impl Kernel {
         self.tasks[slot].frame.complete(0, 0, [count, 0, 0, 0]);
     }
 
-    fn wake_word_waiters(&mut self, slot: usize, physical: u32, limit: u32) -> u32 {
+    pub(super) fn wake_word_waiters(&mut self, slot: usize, physical: u32, limit: u32) -> u32 {
         let mut count = 0;
         if limit >= self.slot_end as u32 {
             for waiter in (slot + 1..self.slot_end).chain(0..slot) {
@@ -281,7 +290,7 @@ impl Kernel {
             .filter(|&waiter| self.tasks[waiter].state == State::WaitingWord(physical)
                 && self.word_wait_order.semaphore(waiter) == semaphore)
             .max_by_key(|&waiter| {
-                (self.tasks[waiter].scheduling.priority.max(inherited[waiter]), self.word_wait_order.age(waiter))
+                (self.mutex_priority_floor(waiter).max(inherited[waiter]), self.word_wait_order.age(waiter))
             })
     }
 
@@ -292,7 +301,7 @@ impl Kernel {
         while waiters != 0 {
             let donor = waiters.trailing_zeros() as usize;
             waiters &= waiters - 1;
-            let priority = self.tasks[donor].scheduling.priority;
+            let priority = self.mutex_priority_floor(donor);
             if priority == 0 { continue; }
             let mut slot = donor;
             // Each waiter has one outgoing edge. A complete walk can visit

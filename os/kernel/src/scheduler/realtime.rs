@@ -66,7 +66,7 @@ impl Kernel {
             candidates &= !bit;
             let task = &self.tasks[slot];
             if matches!(task.state, State::DeferredReply { .. }) {
-                let effective = task.scheduling.priority.max(inherited[slot]);
+                let effective = self.mutex_priority_floor(slot).max(inherited[slot]);
                 if effective > priority {
                     priority = effective;
                     selected = 0;
@@ -107,7 +107,7 @@ impl Kernel {
     }
 
     pub(super) fn realtime_tail(&mut self, slot: usize) {
-        if self.tasks[slot].scheduling.priority != 0 {
+        if self.mutex_priority_floor(slot) != 0 {
             self.realtime_queue.tail += 1;
             let scheduling = &mut self.tasks[slot].scheduling;
             scheduling.order = self.realtime_queue.tail;
@@ -127,11 +127,11 @@ impl Kernel {
 
     fn rank(&self, slot: usize, inherited: u8) -> Rank {
         let scheduling = self.tasks[slot].scheduling;
-        (scheduling.priority.max(inherited), core::cmp::Reverse(scheduling.order))
+        (self.mutex_priority_floor(slot).max(inherited), core::cmp::Reverse(scheduling.order))
     }
 
     pub(super) fn realtime_next(&mut self) -> Option<usize> {
-        let mut remaining = self.realtime_queue.tasks;
+        let mut remaining = self.realtime_queue.tasks | self.priority_ceiling.active();
         if remaining == 0 {
             return None;
         }
@@ -146,11 +146,11 @@ impl Kernel {
             if task.scheduling.priority == 0 || !task.thread_alive() {
                 self.realtime_queue.tasks &= !(1 << slot);
             }
-            if !task.thread_alive() || task.scheduling.priority.max(inherited[slot]) == 0 {
+            if !task.thread_alive() || self.mutex_priority_floor(slot).max(inherited[slot]) == 0 {
                 continue;
             }
             if task.runnable() {
-                if task.scheduling.order == 0 && task.scheduling.priority != 0 {
+                if task.scheduling.order == 0 && self.mutex_priority_floor(slot) != 0 {
                     self.realtime_tail(slot);
                 }
                 let rank = self.rank(slot, inherited[slot]);

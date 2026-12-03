@@ -43,6 +43,15 @@ pub const WAIT_INHERIT: u32 = 111;
 /// Like WAIT_INHERIT, with owner death detection and recovery.
 pub const WAIT_ROBUST_INHERIT: u32 = 112;
 pub const MUTEX_WAITERS: u32 = 1 << 31;
+/// A identifies the owner word. B is zero, or the word for a dead robust owner.
+/// C is the requested priority ceiling. Acquire the word and apply the ceiling together.
+pub const ACQUIRE_CEILING: u32 = 113;
+/// A identifies the owned word. B is its expected value, C its replacement
+/// (zero or ROBUST_NOT_RECOVERABLE), X the ceiling to drop on successful release.
+pub const RELEASE_CEILING: u32 = 114;
+/// For an atomic condition wait that releases a ceiling mutex, add the ceiling
+/// to the WAIT_WORD_RELEASE flags by shifting it left by this many bits.
+pub const RELEASE_CEILING_SHIFT: u32 = 8;
 pub const ROBUST_CHECK: u32 = u32::MAX;
 /// No allocated task ID can produce this word, including with the waiter bit set.
 pub const ROBUST_NOT_RECOVERABLE: u32 = u32::MAX;
