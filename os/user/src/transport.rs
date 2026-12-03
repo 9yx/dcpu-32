@@ -1,7 +1,7 @@
 use crate::{Message, EINVAL, EIO};
 use dcpu32_os_abi::signal::{CANCEL_DEFERRED, EVENT_INTERRUPT};
 use dcpu32_os_abi::{
-    ARCHIVE_PID, GRAPHICS_PID, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
+    ARCHIVE_PID, GRAPHICS_PID, NETWORK_ENDPOINT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
     COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_CANCEL_RETURN, DEFER_INTERRUPTIBLE, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
@@ -92,6 +92,11 @@ pub(crate) fn masked_exchange(
 /// The boot image grants this call to the POSIX service.
 pub fn exchange_archive(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
     exchange(ARCHIVE_PID, buffer, request, 0, dcpu32_os_abi::ARCHIVE_FRAME_MAX)
+}
+
+/// Exchange a network 9P frame under the identity of the active POSIX caller.
+pub fn exchange_network(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
+    exchange(NETWORK_ENDPOINT, buffer, request, 0, IO_BUFFER_MAX)
 }
 
 pub fn exchange_graphics(buffer: &mut [u8], request: usize) -> Result<usize, u32> {

@@ -1,5 +1,5 @@
 //! POSIX realtime run order and priority inheritance for synchronous IPC.
-use super::{Kernel, ARCHIVE_SLOT, GRAPHICS_SLOT, SERVER, State, A};
+use super::{backend_slots, Kernel, SERVER, State, A};
 use dcpu32_os_abi::process::{SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_RT_MAX};
 
 const RR_QUANTUM_US: u32 = 10_000;
@@ -181,7 +181,7 @@ impl Kernel {
         if service_rank > best.0 {
             // Complete the active transaction before entering the next receive.
             // A backend receives the same rank while serving the POSIX endpoint.
-            for slot in [ARCHIVE_SLOT, GRAPHICS_SLOT, SERVER] {
+            for slot in backend_slots(self.services).chain([SERVER]) {
                 let server = &self.tasks[SERVER];
                 let queued = server.state == State::Sending && server.frame.regs[A] == self.tasks[slot].pid;
                 if self.tasks[slot].runnable()
@@ -198,7 +198,7 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::CLIENT;
+    use crate::scheduler::{ARCHIVE_SLOT, CLIENT};
     use dcpu32_os_abi::BOOT_ARCHIVE;
 
     fn boot() -> Kernel {

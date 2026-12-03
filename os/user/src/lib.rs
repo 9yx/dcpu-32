@@ -300,6 +300,9 @@ pub use transport::{
     terminal_control, terminal_session, terminal_signal, waitid, waitpid, ServerEvent, WaitInfo, GRAPHICS_PROCESS_RESET,
 };
 
+#[cfg(target_arch = "dcpu32")]
+pub use transport::exchange_network;
+
 #[macro_export]
 macro_rules! entry {
     ($run:path) => {

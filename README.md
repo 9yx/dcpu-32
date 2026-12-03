@@ -110,6 +110,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [crates/application](crates/application/src) | Выполнение машины и загрузка процесса через порт `BootMemory` |
 | [crates/adapters](crates/adapters/src) | Плата и устройства, файловый диск, ELF и ассемблер |
 | [crates/adapters/src/ethernet.rs](crates/adapters/src/ethernet.rs) / [src/ethernet.rs](src/ethernet.rs) | Буферы Ethernet PIO и внешний UDP-транспорт |
+| [os/net/](os/net/src/bin/network-server.rs) | Гостевая служба TCP через 9P. Запуск и проверка описаны в [руководстве ОС](os/README.md#гостевой-tcp). |
 | [crates/hgc](crates/hgc/src) / [src/hgc_monitor.rs](src/hgc_monitor.rs) | Модель Hercules GB101 и янтарный монитор SDL3 |
 | [crates/vt510](crates/vt510/src) | Потоковый протокол DEC, страничная память и кодирование клавиш |
 | [crates/vt510-tty](crates/vt510-tty/src) / [crates/vt510-window](crates/vt510-window/src) | Представления терминала в TTY и окне SDL3 |

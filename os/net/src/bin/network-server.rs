@@ -1,0 +1,97 @@
+#![cfg_attr(target_arch = "dcpu32", no_std)]
+#![cfg_attr(target_arch = "dcpu32", no_main)]
+
+#[cfg(not(target_arch = "dcpu32"))]
+fn main() {}
+
+#[cfg(target_arch = "dcpu32")]
+mod guest {
+    use dcpu32_net::{ethernet::PioEthernet, ninep::{TcpExport, BUFFER_BYTES, SESSIONS}};
+    use dcpu32_user::{
+        copy_from_caller, copy_to_caller,
+        ninep::{Session, MIN_MSIZE}, receive_event_until, reply,
+        time::monotonic_micros, ServerEvent, EINVAL, EIO,
+    };
+    use smoltcp::{
+        iface::{Config, Interface, SocketStorage}, time::Instant,
+        wire::{EthernetAddress, IpCidr, Ipv4Address},
+    };
+
+    dcpu32_user::entry!(run);
+
+    const FRAME_BYTES: usize = 1536;
+    const POLL_INTERVAL_US: u64 = 1000;
+    const ENTROPY_DATA: *const u32 = 0xffff_6000 as *const u32;
+
+    static mut RX: [[u8; BUFFER_BYTES]; SESSIONS] = [[0; BUFFER_BYTES]; SESSIONS];
+    static mut TX: [[u8; BUFFER_BYTES]; SESSIONS] = [[0; BUFFER_BYTES]; SESSIONS];
+
+    fn seed() -> Option<u64> {
+        let mut bytes = [0; 8];
+        // os-image --network-service grants a read-only mapping of the entropy page.
+        for chunk in bytes.chunks_mut(3) {
+            let word = unsafe { ENTROPY_DATA.read_volatile() };
+            if word & (1 << 31) == 0 {
+                return None;
+            }
+            chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+        }
+        Some(u64::from_le_bytes(bytes))
+    }
+
+    fn instant(micros: u64) -> Instant {
+        Instant::from_micros(i64::try_from(micros).unwrap_or(i64::MAX))
+    }
+
+    fn run() -> i32 {
+        let (Some(seed), Ok(now)) = (seed(), monotonic_micros()) else {
+            return 1;
+        };
+        let mut config = Config::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into());
+        config.random_seed = seed;
+        let mut device = unsafe { PioEthernet::new() };
+        let mut interface = Interface::new(config, &mut device, instant(now));
+        interface.update_ip_addrs(|addresses| {
+            addresses.push(IpCidr::new(Ipv4Address::new(10, 77, 0, 2).into(), 24)).unwrap();
+        });
+
+        // This guest task owns the only Ethernet mapping and both TCP buffer arrays.
+        let rx = unsafe { &mut *core::ptr::addr_of_mut!(RX) };
+        let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX) };
+        let mut storage = [SocketStorage::EMPTY; SESSIONS];
+        let export = TcpExport::new(interface, device, &mut storage, rx, tx);
+        let mut session = Session::new(export, FRAME_BYTES as u32);
+        let mut input = [0; FRAME_BYTES];
+        let mut output = [0; FRAME_BYTES];
+        loop {
+            let Ok(now) = monotonic_micros() else { return 1; };
+            session.tree_mut().poll(instant(now));
+            let (caller, request, process, capacity) = match receive_event_until(
+                false, Some(now.saturating_add(POLL_INTERVAL_US)),
+            ) {
+                Some(ServerEvent::Call(caller, [request, process, _, capacity])) =>
+                    (caller, request as usize, process, capacity as usize),
+                Some(ServerEvent::Deadline) => continue,
+                Some(_) => return 1,
+                None => return 0,
+            };
+            let result = input.get_mut(..request)
+                .filter(|_| capacity >= MIN_MSIZE && request <= capacity)
+                .ok_or(EINVAL)
+                .and_then(|frame| {
+                    copy_from_caller(caller, frame)?;
+                    let length = session.handle_for_process(frame, &mut output, process).map_err(|_| EIO)?;
+                    let response = output.get(..length).filter(|_| length <= capacity).ok_or(EIO)?;
+                    copy_to_caller(caller, response)?;
+                    Ok(length as u32)
+                });
+            let words = match result {
+                Ok(length) => [0, length, 0, 0],
+                Err(error) => [error, 0, 0, 0],
+            };
+            if !reply(caller, words) {
+                return 1;
+            }
+        }
+    }
+}

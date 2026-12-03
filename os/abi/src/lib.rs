@@ -34,6 +34,17 @@ pub const BOOT_SERVICES: u32 = BOOT_FREE_RAM + 4;
 pub const BOOT_CLIENT_START: u32 = process::BOOT_NAMES + (MAX_BOOT_TASKS * process::NAME_BYTES) as u32;
 pub const BOOT_ARCHIVE: u32 = 1;
 pub const BOOT_GRAPHICS: u32 = 2;
+pub const BOOT_NETWORK: u32 = 4;
+/// Logical IPC address for the boot network service, outside the PID range.
+pub const NETWORK_ENDPOINT: u32 = 0x8000_0000;
+
+pub const fn network_slot(services: u32) -> Option<usize> {
+    if services & BOOT_NETWORK == 0 {
+        return None;
+    }
+    Some(ARCHIVE_SLOT + (services & BOOT_ARCHIVE != 0) as usize
+        + (services & BOOT_GRAPHICS != 0) as usize)
+}
 
 /// Private configuration page in the boot archive service's address space.
 pub const BOOT_ARCHIVE_CONFIG: u32 = 0x2000;

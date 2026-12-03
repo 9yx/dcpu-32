@@ -2,7 +2,7 @@
 use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPERM, EX, SERVER};
 use dcpu32_os_abi::{
     signal::{SIGALRM, SIGWAIT_INFO}, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
-    process::SNAPSHOT, FORK_CALLER, PROCESS_CPU_CLOCK, PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
+    network_slot, process::SNAPSHOT, FORK_CALLER, PROCESS_CPU_CLOCK, PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
     sync::{NO_DEADLINE, RELEASE_WORD, WAIT_WORD, WAIT_WORD_RELEASE, WAKE_WORD},
     RECEIVE_REALTIME_DEADLINE, TIMER_CREATE, TIMER_GETOVERRUN, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
@@ -55,13 +55,21 @@ impl Kernel {
     }
 
     pub fn has_deadlines(&self) -> bool {
-        self.sleeping() || self.alarming != 0 || self.event_wait().is_some()
+        self.sleeping() || self.alarming != 0 || self.event_wait().is_some() || self.network_wait().is_some()
     }
 
     fn event_wait(&self) -> Option<Receive> {
         match self.tasks[SERVER].state {
             State::Receiving(mode @ (Receive::Events | Receive::EventsAndUart))
                 if self.event_deadline != 0 || self.event_realtime_deadline.is_some() => Some(mode),
+            _ => None,
+        }
+    }
+
+    fn network_wait(&self) -> Option<(usize, u64)> {
+        let slot = network_slot(self.services)?;
+        match self.tasks[slot].state {
+            State::Receiving(Receive::Until(deadline)) => Some((slot, deadline)),
             _ => None,
         }
     }
@@ -121,6 +129,11 @@ impl Kernel {
                 self.receive(SERVER, mode);
             }
         }
+        if let Some((slot, deadline)) = self.network_wait() {
+            if deadline <= self.clock_elapsed {
+                self.receive(slot, Receive::Until(deadline));
+            }
+        }
     }
 
     fn fire_alarm(&mut self, slot: usize) {
@@ -152,6 +165,9 @@ impl Kernel {
         }
         if let Some(event_delay) = self.event_delay() {
             delay = delay.min(event_delay);
+        }
+        if let Some((_, deadline)) = self.network_wait() {
+            delay = delay.min(deadline.saturating_sub(self.clock_elapsed));
         }
         self.timers.delay(self.clock_elapsed, self.realtime, delay) as u32
     }

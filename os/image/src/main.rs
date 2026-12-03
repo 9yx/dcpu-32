@@ -11,7 +11,7 @@ use dcpu32_os_abi::vm;
 use dcpu32_os_abi::process::{command_name, BOOT_NAMES, NAME_BYTES};
 use dcpu32_os_abi::{
     BootTask, ARCHIVE_SLOT, ARG_MAX, BOOT_ARCHIVE, BOOT_CLIENT_START, BOOT_FREE_RAM, BOOT_GRAPHICS, BOOT_SERVICES,
-    BOOT_TASKS, BOOT_TASK_COUNT, GRAPHICS_SLOT, MAX_BOOT_TASKS, SERVER_SLOT,
+    BOOT_NETWORK, BOOT_TASKS, BOOT_TASK_COUNT, GRAPHICS_SLOT, MAX_BOOT_TASKS, SERVER_SLOT,
     BOOT_ARCHIVE_CONFIG, boot_mount_member, exec_argument_bytes,
 };
 use std::{env, fs, path::Path, process::ExitCode};
@@ -40,6 +40,11 @@ struct Launch<'a> {
     envp: &'a [&'a [u8]],
 }
 
+struct BootNetwork<'a> {
+    image: &'a [u8],
+    service: bool,
+}
+
 fn build_with_clients(
     kernel: &[u8],
     client: &[u8],
@@ -49,7 +54,7 @@ fn build_with_clients(
     extra_clients: &[Vec<u8>],
     mount_at: &[u8],
     launch: Option<Launch<'_>>,
-    network: Option<&[u8]>,
+    network: Option<BootNetwork<'_>>,
 ) -> Result<Vec<u8>, String> {
     if boot_mount_member(mount_at).is_none() || (mount_at != b"/" && archive.is_none()) {
         return Err("mount path must be absolute, canonical, outside /tmp, /dev and /proc, and backed by --archive".into());
@@ -105,7 +110,7 @@ fn build_with_clients(
         .into_iter()
         .chain(archive.map(layout))
         .chain(graphics.map(layout))
-        .chain(network.map(layout))
+        .chain(network.as_ref().map(|driver| layout(driver.image)))
         .chain(extra)
         .enumerate()
     {
@@ -115,7 +120,12 @@ fn build_with_clients(
             SERVER_SLOT => &[DevicePage::read_write(UART), DevicePage::read_write(DISK), DevicePage::read_only(ENTROPY)],
             ARCHIVE_SLOT if isolated_archive => &[DevicePage::read_write(DISK)],
             GRAPHICS_SLOT if isolated_graphics => &graphics_pages,
-            slot if network.is_some() && slot == network_slot => &[DevicePage::read_write(ETHERNET)],
+            slot if slot == network_slot => match network.as_ref() {
+                Some(BootNetwork { service: true, .. }) =>
+                    &[DevicePage::read_write(ETHERNET), DevicePage::read_only(ENTROPY)],
+                Some(_) => &[DevicePage::read_write(ETHERNET)],
+                None => &[],
+            },
             _ => &[],
         };
         let code = process.segments().iter().map(|s| Region {
@@ -163,7 +173,8 @@ fn build_with_clients(
         board.load_ram(BOOT_CLIENT_START, &start.block_va.to_le_bytes())?;
     }
     let services = u32::from(isolated_archive) * BOOT_ARCHIVE
-        | u32::from(isolated_graphics) * BOOT_GRAPHICS;
+        | u32::from(isolated_graphics) * BOOT_GRAPHICS
+        | u32::from(network.is_some_and(|driver| driver.service)) * BOOT_NETWORK;
     board.load_ram(BOOT_SERVICES, &services.to_le_bytes())?;
     let mut image = board.into_ram();
     image.truncate(free as usize);
@@ -173,7 +184,7 @@ fn build_with_clients(
 fn run() -> Result<(), String> {
     let paths: Vec<_> = env::args_os().skip(1).collect();
     let [kernel, client, server, output, additional @ ..] = paths.as_slice() else {
-        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin [--archive ARCHIVE.elf [--mount-at /DIRECTORY] [--graphics HGC.elf]] [--network DRIVER.elf] [--arg VALUE | --env NAME=VALUE]... [CLIENT.elf ...]".into());
+        return Err("usage: os-image KERNEL.elf CLIENT.elf SERVER.elf OUTPUT.bin [--archive ARCHIVE.elf [--mount-at /DIRECTORY] [--graphics HGC.elf]] [--network DRIVER.elf | --network-service SERVER.elf] [--arg VALUE | --env NAME=VALUE]... [CLIENT.elf ...]".into());
     };
     let mut commands = vec![client, server];
     let read = |path| fs::read(path).map_err(|e| format!("{path:?}: {e}"));
@@ -199,11 +210,12 @@ fn run() -> Result<(), String> {
         clients => (None, clients),
     };
     let (network, mut additional) = match additional {
-        [flag, driver, clients @ ..] if flag == "--network" => {
+        [flag, driver, clients @ ..] if flag == "--network" || flag == "--network-service" => {
             commands.push(driver);
-            (Some(read(driver)?), clients)
+            (Some((read(driver)?, flag == "--network-service")), clients)
         }
-        [flag] if flag == "--network" => return Err("--network requires an ELF path".into()),
+        [flag] if flag == "--network" || flag == "--network-service" =>
+            return Err(format!("{flag:?} requires an ELF path")),
         clients => (None, clients),
     };
     let client_name = Path::new(client).file_name().unwrap_or(client.as_os_str());
@@ -231,7 +243,9 @@ fn run() -> Result<(), String> {
     }
     commands.extend(additional);
     let additional = additional.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-    let mut image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, archive.as_deref(), graphics.as_deref(), &additional, mount_at, launch, network.as_deref())?;
+    let mut image = build_with_clients(&read(kernel)?, &read(client)?, &read(server)?, archive.as_deref(), graphics.as_deref(), &additional, mount_at, launch,
+        network.as_ref().map(|(image, service)| BootNetwork { image, service: *service }),
+    )?;
     for (slot, path) in commands.into_iter().enumerate() {
         let offset = BOOT_NAMES as usize + slot * NAME_BYTES;
         if let Some(name) = Path::new(path).file_name() {
@@ -431,7 +445,7 @@ mod tests {
         for (archive, graphics) in [(None, None), (Some(elf.as_slice()), Some(elf.as_slice()))] {
             let network_slot = 2 + usize::from(archive.is_some()) + usize::from(graphics.is_some());
             let image = build_with_clients(
-                &elf, &elf, &elf, archive, graphics, &[elf.clone()], b"/", None, Some(&elf),
+                &elf, &elf, &elf, archive, graphics, &[elf.clone()], b"/", None, Some(BootNetwork { image: &elf, service: false }),
             ).unwrap();
             assert_eq!(word(&image, BOOT_TASK_COUNT), (network_slot + 2) as u32);
             for slot in 0..network_slot + 2 {
@@ -439,6 +453,30 @@ mod tests {
                 let expected = if slot == network_slot { ETHERNET | 0x17 } else { 0 };
                 assert_eq!(pte(&image, root, ETHERNET), expected);
             }
+        }
+    }
+
+    #[test]
+    fn network_service_boot_flag_selects_the_same_slot_as_the_kernel() {
+        let elf = example(PROGRAM_BASE, b"test", PAGE);
+        for (archive, graphics) in [
+            (None, None),
+            (Some(elf.as_slice()), None),
+            (Some(elf.as_slice()), Some(elf.as_slice())),
+        ] {
+            let image = build_with_clients(
+                &elf, &elf, &elf, archive, graphics, &[elf.clone()], b"/", None,
+                Some(BootNetwork { image: &elf, service: true }),
+            ).unwrap();
+            let services = word(&image, BOOT_SERVICES);
+            let slot = dcpu32_os_abi::network_slot(services).unwrap();
+            assert_eq!(word(&image, BOOT_TASK_COUNT), (slot + 2) as u32);
+            let service = word(&image, BOOT_TASKS + 12 * slot as u32);
+            let next_client = word(&image, BOOT_TASKS + 12 * (slot + 1) as u32);
+            assert_eq!(pte(&image, service, ETHERNET), ETHERNET | 0x17);
+            assert_eq!(pte(&image, service, ENTROPY), ENTROPY | 0x13);
+            assert_eq!(pte(&image, next_client, ETHERNET), 0);
+            assert_eq!(pte(&image, next_client, ENTROPY), 0);
         }
     }
 

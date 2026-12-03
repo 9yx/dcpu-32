@@ -137,8 +137,10 @@ shell-check: shell-image emulator
 tcp-check: emulator
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bin microkernel --bin init --bin posix-server
 	$(GUEST) build $(FLAGS) -p dcpu32-net --example tcp-echo
+	$(GUEST) build $(FLAGS) -p dcpu32-net --bin network-server --example network-ipc-probe
 	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
 	python3 tests/tcp.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/posix-server" "$(BINS)/examples/tcp-echo"
+	python3 tests/network-ipc.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-ipc-probe" "$(BINS)/network-server"
 
 dynamic-loader-check: image emulator
 	cargo build --manifest-path ../Cargo.toml --locked --target-dir "$(OUT)" --release -p dcpu32-rust --bin dcpu32-ld

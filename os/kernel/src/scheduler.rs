@@ -10,7 +10,7 @@ use dcpu32_os_abi::signal::{
     AIO_SIGNAL, SIGALTSTACK, SIGPENDING, SIGQUEUE, THREAD_KILL, SIGRAISE, SIGRETURN, SIGSUSPEND, SIGWAIT, SIGWAIT_INFO,
 };
 use dcpu32_os_abi::{
-    task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_GRAPHICS,
+    network_slot, task_slot, BootTask, NETWORK_ENDPOINT, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_GRAPHICS,
     CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_CANCEL_RETURN, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
@@ -147,6 +147,7 @@ enum State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Receive {
     Plain,
+    Until(u64),
     Events,
     EventsAndUart,
 }
@@ -582,10 +583,8 @@ impl Kernel {
             self.tasks[SERVER].fail();
         }
         if dead == SERVER {
-            for backend in [ARCHIVE_SLOT, GRAPHICS_SLOT] {
-                if backend_enabled(self.services, backend)
-                    && self.tasks[backend].state == State::Receiving(Receive::Plain)
-                {
+            for backend in backend_slots(self.services) {
+                if matches!(self.tasks[backend].state, State::Receiving(_)) {
                     self.tasks[backend].fail();
                 }
             }
@@ -987,7 +986,8 @@ impl Kernel {
             self.tasks[server].fail();
             return;
         }
-        if mode != Receive::Plain {
+        let posix_events = server == SERVER && mode != Receive::Plain;
+        if posix_events {
             if self.released_mappings != 0 {
                 let leases = core::mem::take(&mut self.released_mappings);
                 self.tasks[server].frame.complete(
@@ -1021,11 +1021,12 @@ impl Kernel {
             }
         }
         let pid = self.tasks[server].pid;
-        let deadline_due = mode != Receive::Plain && self.event_deadline != 0
+        let posix_deadline_due = posix_events && self.event_deadline != 0
             && self.event_deadline <= self.clock_elapsed;
-        let realtime_due = mode != Receive::Plain
+        let backend_deadline_due = matches!(mode, Receive::Until(at) if at <= self.clock_elapsed);
+        let realtime_due = posix_events
             && self.event_realtime_deadline.is_some_and(|deadline| deadline <= self.realtime);
-        let caller = if realtime_due || (deadline_due && self.event_deadline_first) {
+        let caller = if realtime_due || (posix_deadline_due && self.event_deadline_first) {
             None
         } else {
             self.pending[..self.pending_count].iter().position(|&caller| self.tasks[caller].frame.regs[A] == pid)
@@ -1034,7 +1035,7 @@ impl Kernel {
             let caller = self.pending[index];
             self.remove_pending(index);
             self.deliver(server, caller);
-        } else if realtime_due || deadline_due {
+        } else if realtime_due || posix_deadline_due || backend_deadline_due {
             let event = if realtime_due { dcpu32_os_abi::EVENT_REALTIME_DEADLINE } else { EVENT_DEADLINE };
             self.tasks[server].frame.complete(0, 0, [0, event, 0, 0]);
             self.tasks[server].state = State::Ready;
@@ -1222,7 +1223,11 @@ impl Kernel {
     }
 
     fn call_buffer(&mut self, server: usize, caller: usize, start: u32, len: u32) {
-        let limit = if server == ARCHIVE_SLOT { dcpu32_os_abi::ARCHIVE_FRAME_MAX } else { IO_BUFFER_MAX };
+        let limit = if server == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 {
+            dcpu32_os_abi::ARCHIVE_FRAME_MAX
+        } else {
+            IO_BUFFER_MAX
+        };
         if len == 0 || len as usize > limit {
             self.tasks[caller].error(EINVAL);
         } else if start.checked_add(len - 1).is_none() {
@@ -1320,7 +1325,8 @@ impl Kernel {
                     Err(error) => task.error(error),
                 }
             }
-            (process_abi::SNAPSHOT, caller) if !self.is_service(caller) || caller == ARCHIVE_SLOT => {
+            (process_abi::SNAPSHOT, caller) if !self.is_service(caller)
+                || (caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0) => {
                 self.snapshot_processes(caller, frame.regs[A], frame.regs[B] as usize, frame.regs[C], &mut transfer);
             }
             (process_abi::READ_ARGUMENTS, caller) if !self.is_service(caller) => {
@@ -1387,7 +1393,7 @@ impl Kernel {
                     let [_, owner, ceiling, _] = frame.payload();
                     let source = match owner {
                         SERVER_PID => SERVER,
-                        ARCHIVE_PID if backend_enabled(self.services, ARCHIVE_SLOT)
+                        ARCHIVE_PID if self.services & BOOT_ARCHIVE != 0
                             && self.tasks[ARCHIVE_SLOT].alive() => ARCHIVE_SLOT,
                         _ => return self.tasks[SERVER].error(EPERM),
                     };
@@ -1531,11 +1537,28 @@ impl Kernel {
             (CALL_EXCHANGE_BUFFER, caller) => {
                 let [request, _, start, capacity] = frame.payload();
                 match (caller, frame.regs[A]) {
+                    (SERVER, NETWORK_ENDPOINT) => {
+                        let Some(backend) = network_slot(self.services) else {
+                            return self.tasks[caller].error(ENODEV);
+                        };
+                        if request == 0 || request > capacity {
+                            return self.tasks[caller].error(EINVAL);
+                        }
+                        // Store the actual destination so receive and exit can match queued IPC.
+                        self.tasks[caller].frame.regs[A] = self.tasks[backend].pid;
+                        let process = self.reply_owner[SERVER]
+                            .map_or(0, |owner| self.tasks[owner].process_id);
+                        self.tasks[caller].frame.regs[C] = process;
+                        self.call_buffer(backend, caller, start, capacity);
+                    }
                     (SERVER, ARCHIVE_PID | GRAPHICS_PID) => {
-                        let backend = if frame.regs[A] == ARCHIVE_PID { ARCHIVE_SLOT } else { GRAPHICS_SLOT };
-                        if !backend_enabled(self.services, backend) {
-                            let errno = if backend == GRAPHICS_SLOT { ENODEV } else { ESRCH };
-                            self.tasks[caller].error(errno);
+                        let (backend, flag, missing) = if frame.regs[A] == ARCHIVE_PID {
+                            (ARCHIVE_SLOT, BOOT_ARCHIVE, ESRCH)
+                        } else {
+                            (GRAPHICS_SLOT, BOOT_GRAPHICS, ENODEV)
+                        };
+                        if self.services & flag == 0 {
+                            self.tasks[caller].error(missing);
                         } else if request == 0 || request > capacity {
                             self.tasks[caller].error(EINVAL);
                         } else {
@@ -1546,6 +1569,13 @@ impl Kernel {
                 }
             }
             (2, receiver) if self.is_service(receiver) => self.receive(receiver, Receive::Plain),
+            (RECEIVE_EVENT, receiver) if network_slot(self.services) == Some(receiver) => {
+                let [interest, lo, hi, zero] = frame.payload();
+                if interest != RECEIVE_DEADLINE || frame.regs[A] != 0 || zero != 0 {
+                    return self.tasks[receiver].error(EINVAL);
+                }
+                self.receive(receiver, Receive::Until(u64::from(lo) | (u64::from(hi) << 32)));
+            }
             (RECEIVE_EVENT | process_abi::RECEIVE_PROCESS_EVENT, SERVER) => {
                 use dcpu32_os_abi::RECEIVE_REALTIME_DEADLINE;
                 let interest = frame.regs[B];
@@ -1768,12 +1798,18 @@ impl Kernel {
     }
 }
 
+fn backend_slots(services: u32) -> impl Iterator<Item = usize> {
+    [
+        (services & BOOT_ARCHIVE != 0).then_some(ARCHIVE_SLOT),
+        (services & BOOT_GRAPHICS != 0).then_some(GRAPHICS_SLOT),
+        network_slot(services),
+    ].into_iter().flatten()
+}
+
 fn backend_enabled(services: u32, slot: usize) -> bool {
-    match slot {
-        ARCHIVE_SLOT => services & BOOT_ARCHIVE != 0,
-        GRAPHICS_SLOT => services & BOOT_GRAPHICS != 0,
-        _ => false,
-    }
+    network_slot(services) == Some(slot)
+        || (slot == ARCHIVE_SLOT && services & BOOT_ARCHIVE != 0)
+        || (slot == GRAPHICS_SLOT && services & BOOT_GRAPHICS != 0)
 }
 
 #[cfg(test)]
@@ -2312,6 +2348,87 @@ mod tests {
         assert_eq!(kernel.reply_owner[GRAPHICS_SLOT], Some(SERVER));
         assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
         assert!(kernel.is_service(GRAPHICS_SLOT));
+    }
+
+    #[test]
+    fn network_endpoint_is_private_and_uses_the_active_process_identity() {
+        use dcpu32_os_abi::BOOT_NETWORK;
+
+        let mut kernel = boot_four();
+        let request = [24, 0x1234, 0x60000, 128];
+        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, request);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], ENODEV);
+
+        for services in [BOOT_NETWORK, BOOT_ARCHIVE | BOOT_NETWORK, BOOT_ARCHIVE | BOOT_GRAPHICS | BOOT_NETWORK] {
+            let mut kernel = Kernel::new();
+            kernel.start(&[
+                [0x2000, 0x400000, 0x7000],
+                [0x3000, 0x400000, 0x8000],
+                [0x4000, 0x400000, 0x9000],
+                [0x5000, 0x400000, 0xa000],
+                [0x6000, 0x400000, 0xb000],
+            ], services);
+            let backend = network_slot(services).unwrap();
+            assert!(kernel.is_service(backend));
+            if services & BOOT_ARCHIVE == 0 {
+                run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, request);
+                assert_eq!(kernel.tasks[SERVER].frame.payload()[0], ESRCH);
+                run(&mut kernel, backend, process_abi::SNAPSHOT, 0x70000, [0; 4]);
+                assert_eq!(kernel.tasks[backend].frame.regs[EX], u32::MAX);
+            }
+            if services & BOOT_GRAPHICS == 0 {
+                run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, GRAPHICS_PID, request);
+                assert_eq!(kernel.tasks[SERVER].frame.payload()[0], ENODEV);
+            }
+            let oversized = IO_BUFFER_MAX as u32 + 1;
+            run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, [7, 0, 0x60000, oversized]);
+            assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+            for endpoint in [NETWORK_ENDPOINT, kernel.tasks[backend].pid] {
+                run(&mut kernel, CLIENT, CALL_EXCHANGE_BUFFER, endpoint, request);
+                assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EPERM);
+            }
+            run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+            run(&mut kernel, SERVER, 2, 0, [0; 4]);
+            run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, request);
+            assert_eq!(kernel.tasks[SERVER].state, State::Sending);
+
+            // Deliver the queued call even if the receive deadline has already passed.
+            run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 0, 0, 0]);
+            assert_eq!(kernel.tasks[backend].frame.regs[A], SERVER_PID);
+            assert_eq!(kernel.tasks[backend].frame.payload(), [24, kernel.tasks[CLIENT].process_id, 0, 128]);
+            assert_eq!(kernel.reply_owner[backend], Some(SERVER));
+            assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
+            run(&mut kernel, backend, 3, SERVER_PID, [EINVAL, 0, 0, 0]);
+            assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+            assert_eq!(kernel.tasks[CLIENT].state, State::AwaitingReply);
+        }
+    }
+
+    #[test]
+    fn network_wait_uses_its_own_deadline_and_ends_when_posix_exits() {
+        let mut kernel = boot_four_with_services(dcpu32_os_abi::BOOT_NETWORK);
+        let backend = network_slot(dcpu32_os_abi::BOOT_NETWORK).unwrap();
+        kernel.sample_clock(10);
+        kernel.exited[CLIENT] = 17;
+        kernel.event_deadline = 12;
+        run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 30, 0, 0]);
+        assert_eq!(kernel.tasks[backend].state, State::Receiving(Receive::Until(30)));
+        assert_eq!(kernel.timer_delay(), 20);
+        assert!(kernel.has_deadlines());
+        kernel.sample_clock(29);
+        assert_eq!(kernel.tasks[backend].state, State::Receiving(Receive::Until(30)));
+        kernel.sample_clock(30);
+        assert_eq!(kernel.tasks[backend].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
+        assert_eq!(kernel.exited[CLIENT], 17);
+        run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 40, 0, 0]);
+        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, [7, 42, 0x60000, 128]);
+        assert_eq!(kernel.tasks[backend].frame.payload(), [7, 0, 0, 128]);
+        run(&mut kernel, backend, 3, SERVER_PID, [EINVAL, 0, 0, 0]);
+        run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 40, 0, 0]);
+        run(&mut kernel, SERVER, 0, 0, [0; 4]);
+        assert_eq!(kernel.tasks[backend].frame.regs[EX], u32::MAX);
+        assert!(kernel.tasks[backend].runnable());
+        assert!(!kernel.has_deadlines());
     }
 
     #[test]
