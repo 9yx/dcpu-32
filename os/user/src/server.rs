@@ -483,7 +483,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKFIFOAT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
-            | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC)
+            | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION)
         {
             if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
@@ -1194,6 +1194,14 @@ impl FileTarget {
     }
 }
 
+// The reference held by an outstanding request prevents this slot from being reused.
+fn io_description(file: OpenFile) -> u32 {
+    match file {
+        OpenFile::Filesystem(index) => index as u32 + 1,
+        _ => 0,
+    }
+}
+
 /// A request can modify only its caller's file table and shared devices.
 struct Request<'a, 'ram, D: BlockDevice> {
     files: &'a mut OpenFiles,
@@ -1318,7 +1326,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
-            IO_PIN if [header, lo, hi] == [IO_PIN, 0, 0] => self.pin_regular_file(fd),
+            IO_PIN if [header, lo, hi] == [IO_PIN, 0, 0] => {
+                return match self.pin_regular_file(fd) {
+                    Ok((key, description)) => [0, key, description, 0],
+                    Err(error) => [error, 0, 0, 0],
+                };
+            }
+            IO_DESCRIPTION if [header, lo, hi] == [IO_DESCRIPTION, 0, 0] => {
+                self.descriptors.get(fd).map(io_description)
+            }
             IO_UNPIN if [header, lo, hi] == [IO_UNPIN, 0, 0] => self.descriptors.unpin_io(fd, self.files),
             IO_PIN_READ if header == IO_PIN_READ => self.positioned_vector_offset(caller, true)
                 .and_then(|offset| self.read_buffer(caller, FileTarget::Pinned(fd), hi as usize, true, Some(offset))),
@@ -2339,7 +2355,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         u64::try_from((self.vector_offset)(caller, to_client)?).map_err(|_| EINVAL)
     }
 
-    fn pin_regular_file(&mut self, fd: u32) -> Result<u32, u32> {
+    fn pin_regular_file(&mut self, fd: u32) -> Result<(u32, u32), u32> {
         let file = self.descriptors.get(fd)?;
         let OpenFile::Filesystem(index) = file else { return Err(ESPIPE); };
         let description = *self.files.file_ref(index);
@@ -2348,7 +2364,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         {
             return Err(ESPIPE);
         }
-        self.descriptors.pin_io(file, self.files)
+        self.descriptors.pin_io(file, self.files).map(|key| (key, io_description(file)))
     }
 
     fn positioned_file(&self, file: OpenFile, writing: bool) -> Result<(usize, FileDescription), u32> {

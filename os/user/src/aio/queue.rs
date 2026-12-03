@@ -10,6 +10,12 @@ pub enum Cancellation {
     Done,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Target {
+    pub(super) fd: i32,
+    pub(super) description: u32,
+}
+
 enum State<Job> {
     Pending(Job),
     Running,
@@ -18,6 +24,7 @@ enum State<Job> {
 
 struct Entry<Job> {
     key: usize,
+    target: Target,
     order: u64,
     state: State<Job>,
 }
@@ -43,9 +50,9 @@ impl<Job> Queue<Job> {
         self.entries.iter().position(Option::is_none).ok_or(EAGAIN)
     }
 
-    pub(super) fn submit(&mut self, slot: usize, key: usize, job: Job) -> Result<(), u32> {
+    pub(super) fn submit(&mut self, slot: usize, key: usize, target: Target, job: Job) -> Result<(), u32> {
         let order = self.order.checked_add(1).ok_or(EAGAIN)?;
-        self.entries[slot] = Some(Entry { key, order, state: State::Pending(job) });
+        self.entries[slot] = Some(Entry { key, target, order, state: State::Pending(job) });
         self.order = order;
         Ok(())
     }
@@ -84,19 +91,26 @@ impl<Job> Queue<Job> {
         Ok(result)
     }
 
-    pub(super) fn cancel(&mut self, key: usize) -> Result<(Cancellation, Option<Job>), u32> {
-        let slot = self.index(key)?;
-        let entry = self.entries[slot].as_mut().unwrap();
-        Ok(match entry.state {
-            State::Running => (Cancellation::Running, None),
-            State::Done(_) => (Cancellation::Done, None),
-            State::Pending(_) => {
-                let State::Pending(job) =
-                    core::mem::replace(&mut entry.state, State::Done(Err(ECANCELED)))
-                else { unreachable!() };
-                (Cancellation::Canceled, Some(job))
+    pub(super) fn cancel_matching(
+        &mut self, matches: impl Fn(usize, Target) -> bool, mut release: impl FnMut(Job),
+    ) -> Cancellation {
+        let mut outcome = Cancellation::Done;
+        for entry in self.entries.iter_mut().flatten().filter(|entry| matches(entry.key, entry.target)) {
+            match entry.state {
+                State::Running => outcome = Cancellation::Running,
+                State::Done(_) => (),
+                State::Pending(_) => {
+                    let State::Pending(job) =
+                        core::mem::replace(&mut entry.state, State::Done(Err(ECANCELED)))
+                    else { unreachable!() };
+                    release(job);
+                    if outcome == Cancellation::Done {
+                        outcome = Cancellation::Canceled;
+                    }
+                }
             }
-        })
+        }
+        outcome
     }
 }
 
@@ -104,12 +118,14 @@ impl<Job> Queue<Job> {
 mod tests {
     use super::*;
 
+    const FILE: Target = Target { fd: 3, description: 1 };
+
     #[test]
     fn dispatches_in_submission_order_across_slot_reuse() {
         let mut queue = Queue::new();
         for key in 1..=CAPACITY {
             let slot = queue.check_submit(key).unwrap();
-            queue.submit(slot, key, key * 10).unwrap();
+            queue.submit(slot, key, FILE, key * 10).unwrap();
         }
         assert_eq!(queue.check_submit(1), Err(EBUSY));
         assert_eq!(queue.check_submit(CAPACITY + 1), Err(EAGAIN));
@@ -120,11 +136,11 @@ mod tests {
         assert_eq!(queue.take(1), Ok(Ok(10)));
         assert_eq!(queue.take(1), Err(EINVAL));
         let slot = queue.check_submit(1).unwrap();
-        queue.submit(slot, 1, 99).unwrap();
+        queue.submit(slot, 1, FILE, 99).unwrap();
         assert_eq!(queue.start(), Some((2, 20)));
-        assert_eq!(queue.cancel(2), Ok((Cancellation::Running, None)));
-        assert_eq!(queue.cancel(3), Ok((Cancellation::Canceled, Some(30))));
-        assert_eq!(queue.cancel(3), Ok((Cancellation::Done, None)));
+        assert_eq!(queue.cancel_matching(|key, _| key == 2, |_| panic!()), Cancellation::Running);
+        assert_eq!(queue.cancel_matching(|key, _| key == 3, |job| assert_eq!(job, 30)), Cancellation::Canceled);
+        assert_eq!(queue.cancel_matching(|key, _| key == 3, |_| panic!()), Cancellation::Done);
         assert_eq!(queue.status(3), Ok(ECANCELED));
         assert_eq!(queue.take(3), Ok(Err(ECANCELED)));
         for key in 4..=CAPACITY {
@@ -132,5 +148,25 @@ mod tests {
         }
         assert_eq!(queue.start(), Some((1, 99)));
         assert_eq!(queue.start(), None);
+    }
+
+    #[test]
+    fn cancels_pending_requests_on_the_selected_fd_and_description() {
+        let mut queue = Queue::new();
+        let reopened = Target { description: 2, ..FILE };
+        let duplicate = Target { fd: 4, ..FILE };
+        for (key, target) in [(1, FILE), (2, FILE), (3, reopened), (4, duplicate), (5, FILE)] {
+            let slot = queue.check_submit(key).unwrap();
+            queue.submit(slot, key, target, key).unwrap();
+        }
+        assert_eq!(queue.start(), Some((1, 1)));
+        let mut dropped = 0;
+        let result = queue.cancel_matching(|_, target| target == FILE, |job| dropped |= 1 << job);
+        assert_eq!(result, Cancellation::Running);
+        assert_eq!(dropped, (1 << 2) | (1 << 5));
+        assert_eq!(queue.take(2), Ok(Err(ECANCELED)));
+        assert_eq!(queue.take(5), Ok(Err(ECANCELED)));
+        assert_eq!(queue.start(), Some((3, 3)));
+        assert_eq!(queue.start(), Some((4, 4)));
     }
 }

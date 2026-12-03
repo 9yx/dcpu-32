@@ -19,6 +19,11 @@ struct aiocb {
     int aio_lio_opcode;
 };
 
+#define AIO_CANCELED 0
+#define AIO_NOTCANCELED 1
+#define AIO_ALLDONE 2
+
+int aio_cancel(int fd, struct aiocb *request);
 int aio_read(struct aiocb *request);
 int aio_write(struct aiocb *request);
 int aio_fsync(int op, struct aiocb *request);

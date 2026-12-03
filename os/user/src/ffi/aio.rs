@@ -2,7 +2,7 @@ use core::{ffi::{c_int, c_void}, ptr, slice};
 
 use super::{failure, read_timespec, status_result, EFAULT};
 use crate::{
-    aio::{self, Operation},
+    aio::{self, Cancellation, Operation},
     time::{SignalEvent, Timespec},
     EINVAL, EOPNOTSUPP, O_DSYNC, O_SYNC,
 };
@@ -17,6 +17,17 @@ pub struct Aiocb {
     aio_reqprio: c_int,
     aio_sigevent: SignalEvent,
     aio_lio_opcode: c_int,
+}
+
+#[no_mangle]
+pub extern "C" fn aio_cancel(fd: c_int, request: *mut Aiocb) -> c_int {
+    let key = (!request.is_null()).then_some(request.addr());
+    match aio::cancel_fd(fd, key) {
+        Ok(Cancellation::Canceled) => 0,
+        Ok(Cancellation::Running) => 1,
+        Ok(Cancellation::Done) => 2,
+        Err(error) => failure(error as c_int) as c_int,
+    }
 }
 
 unsafe fn submit(request: *mut Aiocb, operation: Operation) -> Result<(), u32> {

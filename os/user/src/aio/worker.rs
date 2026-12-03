@@ -9,7 +9,7 @@ use dcpu32_os_abi::{
     CALL_READ_VECTOR, CALL_WRITE_VECTOR,
 };
 
-use super::queue::{Cancellation, Queue};
+use super::queue::{Cancellation, Queue, Target};
 use crate::{
     file_io::FileIoPin,
     protocol::{IO_PIN_READ, IO_PIN_WRITE},
@@ -109,12 +109,13 @@ pub unsafe fn submit(key: usize, fd: i32, operation: Operation) -> Result<(), u3
     with_state(|state| {
         let slot = state.queue.check_submit(key)?;
         let file = FileIoPin::from_fd(fd)?;
+        let target = Target { fd, description: file.description };
         if !state.worker {
             // A library worker inherits the blocked signal mask.
             unsafe { pthread::create(run, core::ptr::null_mut(), true) }?;
             state.worker = true;
         }
-        state.queue.submit(slot, key, Job { file, operation })
+        state.queue.submit(slot, key, target, Job { file, operation })
     })?
 }
 
@@ -142,8 +143,11 @@ unsafe extern "C" fn run(_: *mut c_void) -> *mut c_void {
             },
             Operation::Sync { data_only } => job.file.sync(data_only).map(|()| 0),
         };
-        drop(job);
-        with_lock(|state| state.queue.finish(key, result)).expect("publish AIO result");
+        with_lock(|state| {
+            // Keep the description live as long as cancellation can see Running.
+            drop(job);
+            state.queue.finish(key, result);
+        }).expect("publish AIO result");
         completed();
     }
     core::ptr::null_mut()
@@ -161,12 +165,31 @@ pub fn take(key: usize) -> Result<Result<usize, u32>, u32> {
 
 /// Cancel a pending operation. An operation that has started keeps running.
 pub fn cancel(key: usize) -> Result<Cancellation, u32> {
-    let (result, job) = with_state(|state| state.queue.cancel(key))??;
-    if let Some(job) = job {
+    with_state(|state| {
+        state.queue.status(key)?;
+        Ok(cancel_matching(&mut state.queue, |candidate, _| candidate == key))
+    })?
+}
+
+pub(crate) fn cancel_fd(fd: i32, key: Option<usize>) -> Result<Cancellation, u32> {
+    with_state(|state| {
+        let target = Target { fd, description: FileIoPin::description_of(fd)? };
+        Ok(cancel_matching(&mut state.queue, |candidate, file| {
+            file == target && key.is_none_or(|key| key == candidate)
+        }))
+    })?
+}
+
+fn cancel_matching(queue: &mut Queue<Job>, matches: impl Fn(usize, Target) -> bool) -> Cancellation {
+    let mut canceled = false;
+    let outcome = queue.cancel_matching(matches, |job| {
         drop(job);
+        canceled = true;
+    });
+    if canceled {
         completed();
     }
-    Ok(result)
+    outcome
 }
 
 /// Wait for a listed request to complete. A zero key is ignored.
