@@ -10,7 +10,7 @@ FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
-SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od strings nl split csplit fold expand unexpand iconv echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time timeout nohup logger uuencode uudecode sleep kill env xargs nice renice id logname ps getconf pathchk uname tty stty chmod \
+SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file strings nl split csplit fold expand unexpand iconv echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time timeout nohup logger uuencode uudecode sleep kill env xargs nice renice id logname ps getconf pathchk uname tty stty chmod \
 	test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp
 
 .PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
@@ -104,6 +104,7 @@ shell-check: shell-image emulator
 	python3 tests/gencat.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/msgfmt.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/xgettext.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
+	python3 tests/file.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/libintl.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/errexit.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/nounset.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"

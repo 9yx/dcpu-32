@@ -86,6 +86,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "file"
+test = false
+bench = false
+
+[[bin]]
 name = "tr"
 test = false
 bench = false
