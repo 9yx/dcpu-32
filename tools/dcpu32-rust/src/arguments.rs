@@ -76,6 +76,8 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             "-u" | "--undefined" => opts.undefined.push(value()?),
             "-L" | "--library-path" => dirs.push(value()?.into()),
             "-l" | "--library" => files.push((value()?, true, whole)),
+            "-shared" | "--shared" => opts.shared = true,
+            "-soname" | "--soname" => opts.soname = Some(value()?),
             "--gc-sections" => opts.gc_sections = true,
             "--no-gc-sections" => opts.gc_sections = false,
             "--push-state" => saved_states.push(whole),
@@ -88,8 +90,8 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             }
             "-flavor" if value()? == "gnu" => {}
             "-z" => match value()?.as_str() {
-                // No dynamic loader, lazy bindings or executable stack in ELF1.
-                "noexecstack" | "norelro" | "now" | "text" => {}
+                "text" => opts.forbid_text_relocations = true,
+                "noexecstack" | "norelro" | "now" => {}
                 other => return Err(format!("unsupported -z {other}")),
             },
             // GNU search/driver hints have no side effects for a static-only, stripped image.
@@ -125,6 +127,9 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
     }
     if groups != 0 {
         return Err("unclosed --start-group".into());
+    }
+    if opts.soname.is_some() && !opts.shared {
+        return Err("soname requires -shared".into());
     }
     let mut inputs = Vec::new();
     for (name, library, whole) in files {

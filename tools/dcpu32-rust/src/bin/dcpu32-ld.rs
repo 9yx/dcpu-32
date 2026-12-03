@@ -4,10 +4,10 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [arg] if arg == "--version" || arg == "-v" => {
-            println!("DCPU32 static ELF linker {}", env!("CARGO_PKG_VERSION"));
+            println!("DCPU32 ELF linker {}", env!("CARGO_PKG_VERSION"));
         }
         [arg] if arg == "--help" => {
-            println!("dcpu32-ld [-o FILE] [-e SYMBOL] [-L DIR] [-l NAME] [--gc-sections] INPUT.o|LIB.a|LIB.rlib ...");
+            println!("dcpu32-ld [-o FILE] [-e SYMBOL] [-shared [-soname NAME]] [-L DIR] [-l NAME] [--gc-sections] INPUT.o|LIB.a|LIB.rlib ...");
         }
         _ => {
             if let Err(err) = dcpu32_rust::link_args(args) {

@@ -14,6 +14,7 @@
 use std::{fmt, ops::Range};
 
 pub const PROFILE_FLAGS: u32 = 0x4443_0101;
+pub const SHARED_PROFILE_FLAGS: u32 = 0x4443_0102;
 const PAGE: u64 = 4096;
 const END: u64 = 1 << 32;
 const PF_R: u32 = 4;
@@ -64,19 +65,41 @@ fn put32(bytes: &mut [u8], at: usize, value: u32) {
 
 /// Serialize a static DCPU32-ELF1 image from segments in virtual address order.
 pub fn executable(entry: u32, segments: &[Segment<'_>]) -> Result<Vec<u8>, String> {
-    let count = u16::try_from(segments.len()).map_err(|_| "too many segments")?;
-    let mut out = vec![0; 52 + segments.len() * 32];
+    encode_image(entry, segments, PAGE as u32, None)
+}
+
+/// Serialize a shared image whose last loadable segment contains PT_DYNAMIC.
+pub fn shared_object(
+    segments: &[Segment<'_>], alignment: u32, dynamic_offset: u32, dynamic_size: u32,
+) -> Result<Vec<u8>, String> {
+    let last = segments.last().ok_or("shared image has no metadata segment")?;
+    if !alignment.is_power_of_two() || alignment < PAGE as u32
+        || dynamic_size == 0
+        || dynamic_offset.checked_add(dynamic_size).is_none_or(|end| end as usize > last.file.len())
+    {
+        return Err("invalid dynamic segment".into());
+    }
+    encode_image(0, segments, alignment, Some((dynamic_offset, dynamic_size)))
+}
+
+fn encode_image(
+    entry: u32, segments: &[Segment<'_>], alignment: u32, dynamic: Option<(u32, u32)>,
+) -> Result<Vec<u8>, String> {
+    let nheaders = segments.len() + usize::from(dynamic.is_some());
+    let count = u16::try_from(nheaders).map_err(|_| "too many segments")?;
+    let mut out = vec![0; 52 + nheaders * 32];
     out[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
-    out[16..18].copy_from_slice(&2u16.to_le_bytes());
+    let (kind, flags) = if dynamic.is_some() { (3u16, SHARED_PROFILE_FLAGS) } else { (2, PROFILE_FLAGS) };
+    out[16..18].copy_from_slice(&kind.to_le_bytes());
     put32(&mut out, 20, 1);
     put32(&mut out, 24, entry);
     put32(&mut out, 28, 52);
-    put32(&mut out, 36, PROFILE_FLAGS);
+    put32(&mut out, 36, flags);
     out[40..42].copy_from_slice(&52u16.to_le_bytes());
     out[42..44].copy_from_slice(&32u16.to_le_bytes());
     out[44..46].copy_from_slice(&count.to_le_bytes());
     for (index, seg) in segments.iter().enumerate() {
-        let offset = out.len() + ((seg.va as usize).wrapping_sub(out.len()) & (PAGE as usize - 1));
+        let offset = out.len() + ((seg.va as usize).wrapping_sub(out.len()) & (alignment as usize - 1));
         out.resize(offset, 0);
         let fields = [
             1,
@@ -86,11 +109,19 @@ pub fn executable(entry: u32, segments: &[Segment<'_>]) -> Result<Vec<u8>, Strin
             u32::try_from(seg.file.len()).map_err(|_| "segment too large")?,
             seg.mem_len,
             seg.elf_flags,
-            PAGE as u32,
+            alignment,
         ];
         let start = 52 + 32 * index;
         for (i, field) in fields.into_iter().enumerate() {
             put32(&mut out, start + 4 * i, field);
+        }
+        if let Some((relative, size)) = dynamic.filter(|_| index + 1 == segments.len()) {
+            let file = fields[1].checked_add(relative).ok_or("dynamic file offset overflow")?;
+            let address = seg.va.checked_add(relative).ok_or("dynamic address overflow")?;
+            let start = 52 + 32 * segments.len();
+            for (i, field) in [2, file, address, 0, size, size, seg.elf_flags, 4].into_iter().enumerate() {
+                put32(&mut out, start + 4 * i, field);
+            }
         }
         out.extend_from_slice(seg.file);
     }

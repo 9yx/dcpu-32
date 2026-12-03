@@ -98,3 +98,24 @@ printf 'hello: RUST\n' > "$tmp/expected"
 cmp "$tmp/expected" "$tmp/stdout"
 grep -Eq 'Halted .*cause=0x1 ' "$tmp/status"
 echo "LLVM IR, Rust objects, soft-float conversions, remainder and native memory operations passed. The SDK application printed hello: RUST."
+LD_PRELOAD="$plugin" "$(dirname -- "$llc")/llvm-mc" -arch=dcpu32 -triple=dcpu32-unknown-none-elf \
+    -filetype=obj "$here/shared.s" -o "$tmp/shared.o"
+"$tools/dcpu32-ld" -shared -soname libfixture.so --gc-sections -o "$tmp/libfixture.so" "$tmp/shared.o"
+"$(dirname -- "$llc")/llvm-readelf" -h -l -d -r --dyn-syms "$tmp/libfixture.so" > "$tmp/shared.elfinfo"
+grep -Eq 'Type:.*DYN' "$tmp/shared.elfinfo"
+grep -Eq 'DYNAMIC ' "$tmp/shared.elfinfo"
+grep -Eq 'SONAME.*libfixture\.so' "$tmp/shared.elfinfo"
+grep -Eq 'TEXTREL' "$tmp/shared.elfinfo"
+grep -Eq 'FUNC.* address$' "$tmp/shared.elfinfo"
+grep -Eq 'OBJECT.* counter$' "$tmp/shared.elfinfo"
+grep -Eq 'UND library_hook$' "$tmp/shared.elfinfo"
+if grep -q 'private_function' "$tmp/shared.elfinfo"; then
+    echo "hidden function escaped into the dynamic symbol table" >&2
+    exit 1
+fi
+if "$tools/dcpu32-ld" -shared -z text -o "$tmp/rejected.so" "$tmp/shared.o" >"$tmp/stdout" 2>"$tmp/status"; then
+    echo "expected -z text to reject a relocation in an RX segment" >&2
+    exit 1
+fi
+grep -q 'read-only dynamic relocations are forbidden' "$tmp/status"
+echo "DCPU32 shared object exports, imports and RELA tables passed LLVM inspection."

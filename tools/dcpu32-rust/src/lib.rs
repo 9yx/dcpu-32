@@ -1,4 +1,4 @@
-//! DCPU32's static ELF linker shared by the Cargo driver and GNU-style frontend.
+//! DCPU32's ELF linker shared by the Cargo driver and GNU-style frontend.
 mod archive;
 mod arguments;
 mod native_link;

@@ -23,6 +23,7 @@ use std::{
 };
 
 use dcpu32::elf::{self, Image, LoadOptions, Segment};
+mod dynamic;
 
 use dcpu32::user::PROGRAM_BASE as BASE;
 const PAGE: u32 = 4096;
@@ -67,6 +68,9 @@ impl Input {
 pub struct LinkOptions {
     pub entry: String,
     pub gc_sections: bool,
+    pub shared: bool,
+    pub soname: Option<String>,
+    pub forbid_text_relocations: bool,
     pub undefined: Vec<String>,
     pub runtime: Option<PathBuf>,
 }
@@ -76,6 +80,9 @@ impl Default for LinkOptions {
         Self {
             entry: "_start".into(),
             gc_sections: false,
+            shared: false,
+            soname: None,
+            forbid_text_relocations: false,
             undefined: Vec::new(),
             runtime: None,
         }
@@ -175,7 +182,7 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
     }
     let definitions = resolve_globals(&objects)?;
     collect_sections(&mut objects, options, &definitions)?;
-    let bytes = finish(&mut objects, &options.entry, &definitions)?;
+    let bytes = finish(&mut objects, options, &definitions)?;
     fs::write(output, bytes).map_err(|e| format!("{}: {e}", output.display()))
 }
 
@@ -190,7 +197,10 @@ fn extract(members: Vec<Member>, options: &LinkOptions) -> Vec<Object> {
     }
     let mut loaded = vec![false; members.len()];
     let mut defined = HashSet::new();
-    let mut needed = VecDeque::from([options.entry.as_str()]);
+    let mut needed = VecDeque::new();
+    if !options.shared {
+        needed.push_back(options.entry.as_str());
+    }
     needed.extend(options.undefined.iter().map(String::as_str));
     fn activate<'a>(
         object: &'a Object,
@@ -324,6 +334,8 @@ struct Section {
 struct Symbol {
     name: String,
     bind: u8,
+    kind: u8,
+    visibility: u8,
     shndx: u16,
     value: u32,
     size: u32,
@@ -488,6 +500,8 @@ impl Object {
             let symbol = Symbol {
                 name,
                 bind,
+                kind: info & 0x0f,
+                visibility: s[13] & 3,
                 shndx: half(s, 14),
                 value: word(s, 4),
                 size: word(s, 8),
@@ -618,7 +632,15 @@ fn collect_sections(
         objects[i].section_map[s.shndx as usize].map(|section| (i, section))
     };
     let mut queue = VecDeque::new();
-    for name in std::iter::once(&options.entry).chain(&options.undefined) {
+    if options.shared {
+        for &(object, index) in defs.values() {
+            let symbol = &objects[object].symbols[index];
+            if dynamic::exported(symbol) {
+                queue.extend(section_of(object, symbol));
+            }
+        }
+    }
+    for name in (!options.shared).then_some(&options.entry).into_iter().chain(&options.undefined) {
         let &(i, sym) = defs
             .get(name.as_str())
             .ok_or_else(|| format!("undefined root symbol {name}"))?;
@@ -702,8 +724,8 @@ fn patch(field: &mut [u8], kind: u32, value: u32, place: u32) -> Result<(), Stri
     Ok(())
 }
 
-fn finish(objects: &mut [Object], entry: &str, defs: &Definitions) -> Result<Vec<u8>, String> {
-    let mut cursor = BASE;
+fn finish(objects: &mut [Object], options: &LinkOptions, defs: &Definitions) -> Result<Vec<u8>, String> {
+    let mut cursor = if options.shared { PAGE } else { BASE };
     let mut outputs = Vec::new();
     for flags in [PF_R | PF_X, PF_R, PF_R | PF_W] {
         let base = align_up(cursor, PAGE)?;
@@ -766,15 +788,43 @@ fn finish(objects: &mut [Object], entry: &str, defs: &Definitions) -> Result<Vec
             section.kind == Kind::Text && sym.value < section.size,
         ))
     };
-    let &(entry_object, entry_symbol) = defs
-        .get(entry)
-        .ok_or_else(|| format!("undefined entry symbol {entry}"))?;
-    let (start, executable) = address(
-        &objects[entry_object],
-        &objects[entry_object].symbols[entry_symbol],
-    )?;
-    if !executable {
-        return Err(format!("entry {entry} is outside executable code"));
+    let start = if options.shared {
+        0
+    } else {
+        let entry = &options.entry;
+        let &(entry_object, entry_symbol) = defs
+            .get(entry)
+            .ok_or_else(|| format!("undefined entry symbol {entry}"))?;
+        let (start, executable) = address(&objects[entry_object], &objects[entry_object].symbols[entry_symbol])?;
+        if !executable {
+            return Err(format!("entry {entry} is outside executable code"));
+        }
+        start
+    };
+    let mut dynamic = options.shared.then(dynamic::Tables::new);
+    if let Some(tables) = dynamic.as_mut() {
+        let mut exports: Vec<_> = defs.values().copied().collect();
+        exports.sort_by_key(|&(o, s)| &objects[o].symbols[s].name);
+        for (index, sym_index) in exports {
+            let object = &objects[index];
+            let symbol = &object.symbols[sym_index];
+            if !dynamic::exported(symbol) {
+                continue;
+            }
+            let section = if symbol.shndx == SHN_ABS {
+                SHN_ABS
+            } else {
+                let input_section = &object.sections[object.section_map[symbol.shndx as usize].unwrap()];
+                let index = outputs.iter().position(|o| o.flags == input_section.kind.flags())
+                    .ok_or_else(|| format!("export {} has no loadable segment", symbol.name))?;
+                if input_section.kind == Kind::Bss && outputs[index].size as usize > outputs[index].data.len() {
+                    (outputs.len() + 1) as u16
+                } else {
+                    (index + 1) as u16
+                }
+            };
+            tables.symbol(symbol, address(object, symbol)?.0, section)?;
+        }
     }
 
     for object in objects.iter() {
@@ -783,14 +833,15 @@ fn finish(objects: &mut [Object], entry: &str, defs: &Definitions) -> Result<Vec
                 continue;
             }
             let sym = &object.symbols[reloc.sym];
-            let addr = if sym.bind == STB_LOCAL {
-                address(object, sym)?.0
-            } else if let Some(&(o, s)) = defs.get(&sym.name) {
-                address(&objects[o], &objects[o].symbols[s])?.0
-            } else if sym.bind == STB_WEAK {
-                0
+            let definition = if sym.bind == STB_LOCAL {
+                Some((object, sym))
             } else {
-                return Err(format!("undefined symbol {}", sym.name));
+                defs.get(&sym.name).map(|&(o, s)| (&objects[o], &objects[o].symbols[s]))
+            };
+            let (addr, relative) = match definition {
+                Some((object, symbol)) => (address(object, symbol)?.0, symbol.shndx != SHN_ABS),
+                None if sym.bind == STB_WEAK || dynamic.is_some() => (0, false),
+                None => return Err(format!("undefined symbol {}", sym.name)),
             };
             let sec = &object.sections[reloc.target];
             if reloc
@@ -806,6 +857,12 @@ fn finish(objects: &mut [Object], entry: &str, defs: &Definitions) -> Result<Vec
                 .find(|s| s.flags == sec.kind.flags())
                 .unwrap();
             let offset = (place - output.base) as usize;
+            if let Some(tables) = dynamic.as_mut() {
+                let value = addr.wrapping_add(reloc.addend as u32);
+                if tables.relocation(sym, definition.is_some(), relative, place, reloc.kind, value, output.flags)? {
+                    continue;
+                }
+            }
             patch(
                 &mut output.data[offset..offset + 4],
                 reloc.kind,
@@ -823,6 +880,14 @@ fn finish(objects: &mut [Object], entry: &str, defs: &Definitions) -> Result<Vec
             elf_flags: s.flags,
         })
         .collect::<Vec<_>>();
+    if let Some(tables) = dynamic {
+        let alignment = objects.iter().flat_map(|o| &o.sections).filter(|s| s.live)
+            .map(|s| s.align).max().unwrap_or(PAGE).max(PAGE);
+        if options.forbid_text_relocations && tables.has_text_relocations() {
+            return Err("read-only dynamic relocations are forbidden by -z text".into());
+        }
+        return tables.finish(segments, align_up(cursor, PAGE)?, alignment, options.soname.as_deref());
+    }
     let file = elf::executable(start, &segments)?;
     Image::parse(&file)
         .and_then(|i| i.validate(&LoadOptions::new(0x8000_0000)))
@@ -840,6 +905,8 @@ mod tests {
             let symbol = |name: &str, bind, shndx| Symbol {
                 name: name.into(),
                 bind,
+                kind: 0,
+                visibility: 0,
                 shndx,
                 value: 0,
                 size: 0,
