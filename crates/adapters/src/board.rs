@@ -16,6 +16,7 @@ const TIMER: u32 = 0xffff_1000;
 pub const UART: u32 = 0xffff_2000;
 pub const DISK: u32 = 0xffff_3000;
 pub const HGC_REGS: u32 = 0xffff_4000;
+pub const ENTROPY: u32 = 0xffff_6000;
 pub const HGC_VRAM: u32 = 0xfffe_0000;
 const HGC_VRAM_END: u32 = HGC_VRAM + VRAM_SIZE as u32;
 const HGC_PRINTER_IRQ: u32 = 1 << 3;
@@ -221,6 +222,7 @@ pub struct Board {
     uart: Uart,
     disk: Disk,
     hgc: Option<Hgc>,
+    entropy: crate::entropy::Entropy,
 }
 
 impl BootMemory for Board {
@@ -257,6 +259,7 @@ impl Board {
             uart: Uart::default(),
             disk: Disk::default(),
             hgc: None,
+            entropy: crate::entropy::Entropy::default(),
         })
     }
 
@@ -426,6 +429,7 @@ impl Bus for Board {
             (TIMER, offset) => self.timer.read(offset),
             (UART, offset) => self.uart.read(offset),
             (DISK, offset) => self.disk.read(offset),
+            (ENTROPY, 0) => Ok(self.entropy.read()),
             (HGC_REGS, offset) => self
                 .hgc
                 .as_ref()

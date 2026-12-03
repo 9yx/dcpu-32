@@ -21,6 +21,29 @@ pub struct Region<'a> {
     pub rights: u32,
 }
 
+/// An identity-mapped, non-executable device page accessible to a driver.
+#[derive(Clone, Copy)]
+pub struct DevicePage {
+    address: u32,
+    writable: bool,
+}
+
+impl DevicePage {
+    pub const fn read_only(address: u32) -> Self {
+        Self {
+            address,
+            writable: false,
+        }
+    }
+
+    pub const fn read_write(address: u32) -> Self {
+        Self {
+            address,
+            writable: true,
+        }
+    }
+}
+
 pub struct Entry {
     pub pc: u32,
     pub sp: u32,
@@ -101,13 +124,13 @@ impl<B: BootMemory> Frames<'_, B> {
 /// Install a fresh private page directory and its process mappings. The caller
 /// supplies a page-aligned high-water mark in zeroed RAM. Return the root and
 /// the next free frame so subsequent processes cannot reuse these frames.
-/// Device pages are identity mapped user RW (never X), without MMIO access.
+/// Device pages are identity mapped with user read access and optional write access.
 /// Discard the incomplete boot image on error.
 pub fn populate<'a, B: BootMemory>(
     bus: &mut B,
     first_free: u32,
     regions: impl IntoIterator<Item = Region<'a>>,
-    devices: &[u32],
+    devices: &[DevicePage],
 ) -> Result<(u32, u32), String> {
     if first_free & !FRAME != 0 {
         return Err("unaligned frame allocator".into());
@@ -124,7 +147,7 @@ pub fn populate<'a, B: BootMemory>(
         }
         frames.region(region.address, region.size, region.data, region.rights)?;
     }
-    for &device in devices {
+    for &DevicePage { address: device, writable } in devices {
         if device & !FRAME != 0 || (device as usize) < frames.bus.ram_size() {
             return Err("expected aligned device address outside RAM".into());
         }
@@ -132,7 +155,8 @@ pub fn populate<'a, B: BootMemory>(
         if frames.bus.ram_word(addr) != Some(0) {
             return Err("device page overlaps process mapping".into());
         }
-        frames.word(addr, device | 0x17)?; // user, writable, readable, valid
+        let rights = if writable { 0x17 } else { 0x13 };
+        frames.word(addr, device | rights)?;
     }
     Ok((
         first_free,

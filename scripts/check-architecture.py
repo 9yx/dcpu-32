@@ -8,7 +8,7 @@ root = Path(__file__).resolve().parents[1]
 host_packages = {
     "dcpu32-domain": set(),
     "dcpu32-application": {"dcpu32-domain"},
-    "dcpu32-adapters": {"dcpu32-application", "dcpu32-domain", "dcpu32-hgc"},
+    "dcpu32-adapters": {"dcpu32-application", "dcpu32-domain", "dcpu32-hgc", "getrandom"},
     "dcpu32-hgc": set(),
     "dcpu32-vt510": set(),
     "dcpu32-vt510-window": {"dcpu32-vt510", "sdl3"},

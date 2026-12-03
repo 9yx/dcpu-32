@@ -10,3 +10,4 @@ description = "DCPU-32 virtual board, host disks and program formats"
 dcpu32-application.workspace = true
 dcpu32-domain.workspace = true
 dcpu32-hgc = { path = "../hgc" }
+getrandom = "0.3.4"

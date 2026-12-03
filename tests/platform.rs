@@ -1,4 +1,4 @@
-use dcpu32::board::{Board, FileDisk, MemoryDisk, Sector, SectorStore, DEFAULT_RAM};
+use dcpu32::board::{Board, FileDisk, MemoryDisk, Sector, SectorStore, DEFAULT_RAM, ENTROPY};
 use dcpu32::ports::{Bus, Mode, Width};
 use std::io;
 
@@ -259,4 +259,19 @@ fn file_disk_validates_persists_and_reopens() {
     assert_eq!(ro.read_sector(HIGH_LBA).unwrap(), [0x5a; 512]);
     assert!(ro.write_sector(HIGH_LBA, &[0; 512]).is_err());
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn entropy_is_an_atomic_read_only_word() {
+    let mut board = board();
+    assert!(board.read(ENTROPY, Width::Byte, Mode::User).is_err());
+    assert!(board.read(ENTROPY + 1, Width::Word, Mode::User).is_err());
+    assert!(board.read(ENTROPY + 4, Width::Word, Mode::Kernel).is_err());
+    assert!(board.write(ENTROPY, Width::Word, u32::MAX, Mode::Kernel).is_err());
+    assert!(board.write(ENTROPY, Width::Word, u32::MAX, Mode::User).is_err());
+    assert_eq!(board.ram_word(ENTROPY), None);
+    for mode in [Mode::Kernel, Mode::User] {
+        let word = board.read(ENTROPY, Width::Word, mode).unwrap();
+        assert_eq!(word & 0xff00_0000, 0x8000_0000);
+    }
 }

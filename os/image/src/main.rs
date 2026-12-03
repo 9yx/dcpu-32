@@ -1,12 +1,12 @@
 //! Build the cold RAM image consumed directly by the DCPU-32 emulator.
 use dcpu32_adapters::{
     assembler,
-    board::{Board, DISK, HGC_REGS, HGC_VRAM, UART},
+    board::{Board, DISK, ENTROPY, HGC_REGS, HGC_VRAM, UART},
     elf::{Image, Layout, LoadOptions},
     hgc::VRAM_SIZE,
     user::PROGRAM_BASE,
 };
-use dcpu32_application::boot::{populate, BootMemory, Region};
+use dcpu32_application::boot::{populate, BootMemory, DevicePage, Region};
 use dcpu32_os_abi::vm;
 use dcpu32_os_abi::process::{command_name, BOOT_NAMES, NAME_BYTES};
 use dcpu32_os_abi::{
@@ -74,8 +74,8 @@ fn build_with_clients(
     };
     let isolated_archive = archive.is_some();
     let isolated_graphics = graphics.is_some();
-    let mut graphics_pages = vec![HGC_REGS];
-    graphics_pages.extend((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize));
+    let mut graphics_pages = vec![DevicePage::read_write(HGC_REGS), DevicePage::read_only(ENTROPY)];
+    graphics_pages.extend((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize).map(DevicePage::read_write));
     let mut high_water = PROGRAM_BASE;
     for segment in kernel.segments() {
         // The reset trampoline, descriptors and kernel trap stack live below
@@ -108,9 +108,9 @@ fn build_with_clients(
     {
         let process = process.map_err(|error| format!("task {}: {error}", slot + 1))?;
         let devices: &[_] = match slot {
-            SERVER_SLOT if isolated_archive => &[UART],
-            SERVER_SLOT => &[UART, DISK],
-            ARCHIVE_SLOT if isolated_archive => &[DISK],
+            SERVER_SLOT if isolated_archive => &[DevicePage::read_write(UART), DevicePage::read_only(ENTROPY)],
+            SERVER_SLOT => &[DevicePage::read_write(UART), DevicePage::read_write(DISK), DevicePage::read_only(ENTROPY)],
+            ARCHIVE_SLOT if isolated_archive => &[DevicePage::read_write(DISK)],
             GRAPHICS_SLOT if isolated_graphics => &graphics_pages,
             _ => &[],
         };
@@ -310,6 +310,9 @@ mod tests {
         assert_eq!(pte(&image, client_root, UART), 0);
         assert_eq!(pte(&image, second_client, UART), 0);
         assert_eq!(pte(&image, server_root, UART), UART | 0x17);
+        assert_eq!(pte(&image, client_root, ENTROPY), 0);
+        assert_eq!(pte(&image, second_client, ENTROPY), 0);
+        assert_eq!(pte(&image, server_root, ENTROPY), ENTROPY | 0x13);
         assert_eq!(pte(&image, client_root, DISK), 0);
         assert_eq!(pte(&image, second_client, DISK), 0);
         assert_eq!(pte(&image, server_root, DISK), DISK | 0x17);
@@ -366,6 +369,7 @@ mod tests {
         for (slot, devices) in [(0, (0, 0)), (1, (UART | 0x17, 0)), (2, (0, DISK | 0x17)), (3, (0, 0))] {
             let root = word(&image, BOOT_TASKS + 12 * slot);
             assert_eq!((pte(&image, root, UART), pte(&image, root, DISK)), devices);
+            assert_eq!(pte(&image, root, ENTROPY), if slot as usize == SERVER_SLOT { ENTROPY | 0x13 } else { 0 });
         }
     }
 
@@ -397,6 +401,8 @@ mod tests {
         assert_eq!(word(&image, BOOT_TASK_COUNT), 5);
         for slot in 0..5 {
             let root = word(&image, BOOT_TASKS + 12 * slot as u32);
+            let entropy = if matches!(slot, SERVER_SLOT | GRAPHICS_SLOT) { ENTROPY | 0x13 } else { 0 };
+            assert_eq!(pte(&image, root, ENTROPY), entropy);
             for page in core::iter::once(HGC_REGS).chain((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize)) {
                 assert_eq!(pte(&image, root, page), if slot == GRAPHICS_SLOT { page | 0x17 } else { 0 });
             }

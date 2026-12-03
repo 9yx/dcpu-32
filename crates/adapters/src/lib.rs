@@ -3,6 +3,7 @@
 pub mod assembler;
 pub mod board;
 mod disk;
+mod entropy;
 pub mod elf;
 pub mod user;
 pub use dcpu32_hgc as hgc;
