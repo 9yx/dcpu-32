@@ -43,6 +43,10 @@ impl Permissions {
         caller.effective_uid == 0 || self.user_matches(caller)
     }
 
+    pub(crate) fn can_report(self, caller: Caller) -> bool {
+        self.can_administer(caller) || self.require(caller, READ).is_ok()
+    }
+
     fn user_matches(self, caller: Caller) -> bool {
         caller.effective_uid == self.owner || caller.effective_uid == self.creator
     }

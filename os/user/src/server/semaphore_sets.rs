@@ -2,6 +2,7 @@
 
 use crate::{
     credentials::Credentials, protocol::*,
+    ipc_status::Entry,
     semaphore_set::{Caller, OperationResult, SemaphoreOperation, SemaphoreSets, SetStatus, OPERATIONS_MAX, SEMAPHORES_MAX},
     stat::Timespec, EAGAIN, EINVAL, ERANGE,
 };
@@ -30,6 +31,10 @@ impl SemaphoreSetService {
 
     pub(super) fn handles(op: u32) -> bool {
         (SYSV_SEM_GET..=SYSV_SEM_CTL).contains(&op)
+    }
+
+    pub(super) fn report(&self, pid: u32, credentials: Credentials, emit: impl FnMut(Entry)) -> bool {
+        self.sets.report(self.caller(pid, credentials), emit)
     }
 
     pub(super) fn has_wait(&self, slot: usize) -> bool {

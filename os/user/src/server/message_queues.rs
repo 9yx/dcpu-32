@@ -1,6 +1,7 @@
 //! Transport adapter for System V message queues in the POSIX service.
 use crate::{
     credentials::Credentials,
+    ipc_status::{Entry, WAIT_RECEIVE, WAIT_SEND},
     message_queue::{Caller, MessageQueues, EIDRM, ENOMSG, MESSAGE_BYTES_MAX, STATUS_BYTES},
     protocol::*,
     stat::Timespec,
@@ -36,6 +37,19 @@ impl MessageQueueService {
 
     pub(super) fn handles(op: u32) -> bool {
         (SYSV_MSG_GET..=SYSV_MSG_RECEIVE).contains(&op)
+    }
+
+    pub(super) fn report(&self, pid: u32, credentials: Credentials, mut emit: impl FnMut(Entry)) -> bool {
+        self.queues.report(self.caller(pid, credentials), |mut entry| {
+            for operation in self.pending.iter().flatten() {
+                match *operation {
+                    Operation::Send { id, .. } if id == entry.id => entry.flags |= WAIT_SEND,
+                    Operation::Receive { id, .. } if id == entry.id => entry.flags |= WAIT_RECEIVE,
+                    _ => {}
+                }
+            }
+            emit(entry);
+        })
     }
 
     pub(super) fn has_wait(&self, slot: usize) -> bool {

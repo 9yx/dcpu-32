@@ -32,6 +32,7 @@ use dcpu32_os_abi::signal::RESTART_DEFERRED;
 use dcpu32_os_abi::signal::{SIGPIPE, SIGTTIN, SIGTTOU, SIGWINCH, SIGXFSZ};
 pub use crate::filesystem::{ArchivePort, LookupMetadata, RemoteHandle};
 
+mod ipc_snapshot;
 mod locks;
 mod message_queues;
 pub use message_queues::MessageQueueService;
@@ -526,6 +527,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 }
                 Ok(_) => (),
             }
+        }
+        if request[0] == SYSV_IPC_SNAPSHOT {
+            return Some(ipc_snapshot::reply(
+                caller, process.credentials, request[1], request[3] as usize, self.copy_caller,
+                self.message_queues.as_deref(), self.shared_memory.as_deref(), self.semaphore_sets.as_deref(),
+            ));
         }
         if NamedQueueService::handles(operation) {
             let Some(queues) = &mut self.named_queues else {

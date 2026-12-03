@@ -4,6 +4,7 @@
 //! selection or exhausted queue capacity can be retried by the service.
 
 use crate::{sysv_ipc::{ALTER as WRITE, READ}, E2BIG, EAGAIN, EEXIST, EINVAL, ENOENT, ENOSPC, EPERM};
+use crate::ipc_status::{Entry, Facility, FIRST_EVENT, SECOND_EVENT};
 pub use crate::sysv_ipc::{Caller, Permissions as QueuePermissions, EIDRM, IPC_CREAT, IPC_EXCL, IPC_PRIVATE};
 
 pub const ENOMSG: u32 = 42;
@@ -135,6 +136,22 @@ impl MessageQueues {
         let queue = self.queues[self.queue_index(id)?].as_ref().unwrap();
         queue.status.permissions.require(caller, READ)?;
         Ok(queue.status)
+    }
+
+    pub(crate) fn report(&self, caller: Caller, mut emit: impl FnMut(Entry)) -> bool {
+        for queue in self.queues.iter().flatten() {
+            let status = queue.status;
+            if !status.permissions.can_report(caller) { continue; }
+            emit(Entry {
+                facility: Facility::Queue, id: queue.id, key: queue.key, permissions: status.permissions,
+                flags: (if status.last_sender != 0 { FIRST_EVENT } else { 0 })
+                    | (if status.last_receiver != 0 { SECOND_EVENT } else { 0 }),
+                outstanding_bytes: queue.bytes, count: status.message_count, limit: status.byte_limit,
+                pids: [status.last_sender, status.last_receiver], times: [status.send_time, status.receive_time],
+                change_time: status.change_time,
+            });
+        }
+        self.last_id != 0
     }
 
     pub fn set(

@@ -116,6 +116,16 @@ test = false
 bench = false
 
 [[bin]]
+name = "ipcs"
+test = false
+bench = false
+
+[[bin]]
+name = "ipcs-probe"
+test = false
+bench = false
+
+[[bin]]
 name = "tr"
 test = false
 bench = false

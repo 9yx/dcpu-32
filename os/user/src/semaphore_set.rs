@@ -6,6 +6,7 @@
 
 pub use crate::sysv_ipc::{Caller, Permissions, EIDRM, IPC_CREAT, IPC_EXCL, IPC_PRIVATE};
 use crate::{
+    ipc_status::{Entry, Facility, FIRST_EVENT},
     sysv_ipc::{ALTER, READ},
     E2BIG, EAGAIN, EEXIST, EFBIG, EINVAL, ENOENT, ENOSPC, EPERM, ERANGE,
 };
@@ -76,6 +77,7 @@ struct Set {
     id: i32,
     key: i32,
     status: SetStatus,
+    operated: bool,
     values: [u16; SEMAPHORES_MAX],
     operators: [i32; SEMAPHORES_MAX],
     undo: [Undo; MAX_TASKS],
@@ -122,6 +124,7 @@ impl SemaphoreSets {
                 operation_time: 0,
                 change_time: caller.now,
             },
+            operated: false,
             values: [0; SEMAPHORES_MAX],
             operators: [0; SEMAPHORES_MAX],
             undo: [Undo::EMPTY; MAX_TASKS],
@@ -134,6 +137,21 @@ impl SemaphoreSets {
         let set = self.set(id)?;
         set.status.permissions.require(caller, READ)?;
         Ok(set.status)
+    }
+
+    pub(crate) fn report(&self, caller: Caller, mut emit: impl FnMut(Entry)) -> bool {
+        for set in self.sets.iter().flatten() {
+            let status = set.status;
+            if !status.permissions.can_report(caller) { continue; }
+            emit(Entry {
+                facility: Facility::Semaphore, id: set.id, key: set.key, permissions: status.permissions,
+                flags: if set.operated { FIRST_EVENT } else { 0 },
+                outstanding_bytes: 0, count: status.count, limit: 0,
+                pids: [0; 2], times: [status.operation_time, 0],
+                change_time: status.change_time,
+            });
+        }
+        self.last_id != 0
     }
 
     pub fn semaphore_status(&self, id: i32, index: usize, caller: Caller) -> Result<SemaphoreStatus, u32> {
@@ -252,6 +270,7 @@ impl SemaphoreSets {
         for operation in operations {
             set.operators[operation.index as usize] = caller.pid;
         }
+        set.operated = true;
         set.status.operation_time = caller.now;
         Ok(OperationResult::Complete)
     }

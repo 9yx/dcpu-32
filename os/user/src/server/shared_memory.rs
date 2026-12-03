@@ -2,6 +2,7 @@
 
 use crate::{
     credentials::Credentials, protocol::*,
+    ipc_status::Entry,
     shared_memory::{AttachMapping, Caller, SegmentStatus, SharedMemory},
     stat::Timespec, EINVAL,
 };
@@ -26,6 +27,10 @@ impl SharedMemoryService {
 
     pub(super) fn handles(op: u32) -> bool {
         (SYSV_SHM_GET..=SYSV_SHM_REMOVE).contains(&op)
+    }
+
+    pub(super) fn report(&self, pid: u32, credentials: Credentials, emit: impl FnMut(Entry)) -> bool {
+        self.memory.report(self.caller(pid, credentials), emit)
     }
 
     fn caller(&self, pid: u32, credentials: Credentials) -> Caller {

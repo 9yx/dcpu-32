@@ -62,6 +62,7 @@ pub mod sysv_shared_memory;
 #[cfg(target_arch = "dcpu32")]
 pub mod sysv_semaphore;
 mod sysv_ipc;
+pub mod ipc_status;
 #[cfg(target_arch = "dcpu32")]
 pub mod sysv_message;
 mod clipboard;

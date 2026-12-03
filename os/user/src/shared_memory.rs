@@ -6,6 +6,7 @@
 
 pub use crate::sysv_ipc::{Caller, Permissions, IPC_CREAT, IPC_EXCL, IPC_PRIVATE};
 use crate::{
+    ipc_status::{Entry, Facility, FIRST_EVENT, SECOND_EVENT},
     sysv_ipc::{ALTER, READ},
     EEXIST, EINVAL, EMFILE, ENOENT, ENOSPC, EPERM,
 };
@@ -58,6 +59,7 @@ struct Segment {
     id: i32,
     key: i32,
     removed: bool,
+    report_flags: u32,
     storage: u32,
     status: SegmentStatus,
 }
@@ -100,7 +102,7 @@ impl SharedMemory {
         let id = self.last_id.checked_add(1).ok_or(ENOSPC)?;
         let storage = allocate(rounded(size))?;
         *slot = Some(Segment {
-            id, key, storage, removed: false,
+            id, key, storage, removed: false, report_flags: 0,
             status: SegmentStatus {
                 permissions: Permissions::new(caller, flags), size,
                 last_pid: 0, creator_pid: caller.pid, attachments: 0,
@@ -115,6 +117,26 @@ impl SharedMemory {
         let segment = self.segments[self.segment(id)?].as_ref().unwrap();
         segment.status.permissions.require(caller, READ)?;
         Ok(segment.status)
+    }
+
+    pub(crate) fn report(&self, caller: Caller, mut emit: impl FnMut(Entry)) -> bool {
+        for (index, segment) in self.segments.iter().enumerate() {
+            let Some(segment) = segment else { continue; };
+            let status = segment.status;
+            if !status.permissions.can_report(caller) { continue; }
+            let count = self.processes.iter().filter(|process| {
+                process.attachments.iter().flatten().any(|attachment| attachment.segment == index)
+            }).count() as u32;
+            emit(Entry {
+                facility: Facility::Memory, id: segment.id,
+                key: if segment.removed { IPC_PRIVATE } else { segment.key },
+                permissions: status.permissions, flags: segment.report_flags,
+                outstanding_bytes: 0, count, limit: status.size,
+                pids: [status.creator_pid, status.last_pid], times: [status.attach_time, status.detach_time],
+                change_time: status.change_time,
+            });
+        }
+        self.last_id != 0
     }
 
     pub fn set_permissions(&mut self, id: i32, owner: u32, group: u32, mode: u32, caller: Caller) -> Result<(), u32> {
@@ -174,10 +196,11 @@ impl SharedMemory {
         let process = &mut self.processes[process_slot];
         process.pid = caller.pid;
         process.attachments[entry] = Some(Attachment { segment: slot, address });
-        let status = &mut self.segments[slot].as_mut().unwrap().status;
-        status.attachments += 1;
-        status.attach_time = caller.now;
-        status.last_pid = caller.pid;
+        let segment = self.segments[slot].as_mut().unwrap();
+        segment.report_flags |= FIRST_EVENT;
+        segment.status.attachments += 1;
+        segment.status.attach_time = caller.now;
+        segment.status.last_pid = caller.pid;
         Ok(address)
     }
 
@@ -264,6 +287,7 @@ fn process_slot(pid: i32) -> Result<usize, u32> {
 }
 
 fn mark_detached(segment: &mut Segment, caller: Caller) {
+    segment.report_flags |= SECOND_EVENT;
     segment.status.attachments -= 1;
     segment.status.detach_time = caller.now;
     segment.status.last_pid = caller.pid;
