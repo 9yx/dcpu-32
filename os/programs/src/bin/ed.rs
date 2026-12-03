@@ -19,7 +19,7 @@ use dcpu32_programs::{
 use dcpu32_user::{
     EINTR, EIO, ENOENT, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, close, isatty, lstat, open,
     open_mode, read, tcflush, write,
-    signal::{SIGHUP, SigAction, sigaction},
+    signal::{SIGHUP, SIGINT, SIGQUIT, SigAction, sigaction},
     termios::TCIFLUSH,
 };
 use editor::{Editor, Io, Result, ShellIo};
@@ -30,13 +30,32 @@ dcpu32_programs::entry!(run);
 static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
 static HUNG_UP: AtomicBool = AtomicBool::new(false);
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn note_hangup(_: i32) {
-    HUNG_UP.store(true, Ordering::Relaxed);
+extern "C" fn note_signal(signal: i32) {
+    match signal {
+        SIGHUP => HUNG_UP.store(true, Ordering::Relaxed),
+        SIGINT => INTERRUPTED.store(true, Ordering::Relaxed),
+        _ => {}
+    }
 }
 
 fn hung_up() -> bool {
     HUNG_UP.load(Ordering::Relaxed)
+}
+
+fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
+fn check_signal() -> Result<()> {
+    if hung_up() {
+        Err("terminal disconnected")
+    } else if interrupted() {
+        Err("interrupted")
+    } else {
+        Ok(())
+    }
 }
 
 struct GuestIo<'a> {
@@ -47,9 +66,7 @@ impl Io for GuestIo<'_> {
     fn line(&mut self) -> Result<Option<Vec<u8>>> {
         let mut line = Vec::new();
         loop {
-            if hung_up() {
-                return Err("terminal disconnected");
-            }
+            check_signal()?;
             match read_byte(0) {
                 Ok(Some(b'\n')) => return Ok(Some(line)),
                 Ok(Some(byte)) => line.push(byte),
@@ -99,6 +116,14 @@ impl Io for GuestIo<'_> {
         hung_up()
     }
 
+    fn interrupted(&self) -> bool {
+        interrupted()
+    }
+
+    fn take_interrupt(&mut self) -> bool {
+        INTERRUPTED.swap(false, Ordering::Relaxed)
+    }
+
     fn save_recovery(&mut self, filename: &[u8], bytes: &[u8]) -> Result<()> {
         sigaction(SIGHUP, Some(SigAction::IGNORE)).map_err(|_| "cannot prepare recovery")?;
         let original = if filename.is_empty() { None } else { lstat(filename).ok() };
@@ -135,9 +160,7 @@ fn read_contents(fd: i32) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     let mut buffer = [0; 4096];
     loop {
-        if hung_up() {
-            return Err("terminal disconnected");
-        }
+        check_signal()?;
         match read(fd, &mut buffer) {
             Ok(0) => return Ok(data),
             Ok(count) => {
@@ -152,7 +175,7 @@ fn read_contents(fd: i32) -> Result<Vec<u8>> {
 
 fn write_interruptible(fd: i32, mut bytes: &[u8]) -> core::result::Result<(), u32> {
     while !bytes.is_empty() {
-        if hung_up() {
+        if hung_up() || interrupted() {
             return Err(EINTR);
         }
         match write(fd, bytes) {
@@ -193,19 +216,22 @@ fn run(start: &Startup<'_>) -> i32 {
     if args.next().is_some() {
         return usage();
     }
-    let install_handler = || {
-        let current = sigaction(SIGHUP, None)?;
-        if !current.is_ignored() {
-            sigaction(SIGHUP, Some(SigAction::handler(note_hangup, 0, 0)))?;
-        }
-        Ok::<(), u32>(())
-    };
-    if install_handler().is_err() {
-        diagnostic(b"ed", b"", b"cannot install hangup handler");
+    if install_signals().is_err() {
+        diagnostic(b"ed", b"", b"cannot configure signals");
         return 1;
     }
     let mut io = GuestIo { environment: start.environment().collect() };
     Editor::new(silent, prompt).run(&mut io, file)
+}
+
+fn install_signals() -> core::result::Result<(), u32> {
+    let handler = SigAction::handler(note_signal, 0, 0);
+    if !sigaction(SIGHUP, None)?.is_ignored() {
+        sigaction(SIGHUP, Some(handler))?;
+    }
+    sigaction(SIGINT, Some(handler))?;
+    sigaction(SIGQUIT, Some(SigAction::IGNORE))?;
+    Ok(())
 }
 
 fn usage() -> i32 {

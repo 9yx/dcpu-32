@@ -11,6 +11,17 @@ pub(super) trait Io {
     fn save(&mut self, path: &[u8], bytes: &[u8]) -> Result<()>;
     fn recover_input(&mut self) -> bool;
     fn hung_up(&self) -> bool;
+    fn interrupted(&self) -> bool;
+    fn take_interrupt(&mut self) -> bool;
+    fn check_signal(&self) -> Result<()> {
+        if self.hung_up() {
+            Err("terminal disconnected")
+        } else if self.interrupted() {
+            Err("interrupted")
+        } else {
+            Ok(())
+        }
+    }
     fn save_recovery(&mut self, filename: &[u8], bytes: &[u8]) -> Result<()>;
     fn recovery_error(&mut self, error: &str);
     fn shell(&mut self, command: &[u8], mode: ShellIo<'_>) -> Result<Vec<u8>>;
@@ -79,50 +90,58 @@ impl<'a> Editor<'a> {
     }
 
     pub(super) fn run(mut self, io: &mut impl Io, file: Option<&[u8]>) -> i32 {
+        let status = self.command_loop(io, file);
+        if io.hung_up() { self.finish_hangup(io) } else { status }
+    }
+
+    fn command_loop(&mut self, io: &mut impl Io, file: Option<&[u8]>) -> i32 {
         if let Some(file) = file {
             self.filename = file.to_vec();
             if let Err(message) = self.edit(io, file, true) {
                 if io.hung_up() {
-                    return self.finish_hangup(io);
+                    return 1;
                 }
-                if self.report(io, message).is_err() || !io.recover_input() {
+                if !io.interrupted() && (self.report(io, message).is_err() || !io.recover_input()) {
                     return 1;
                 }
             }
         }
-        loop {
-            if io.hung_up() {
-                return self.finish_hangup(io);
-            }
-            if self.prompting && io.output(self.prompt).is_err() {
-                return if io.hung_up() { self.finish_hangup(io) } else { 1 };
-            }
-            let input = io.line();
-            if io.hung_up() {
-                return self.finish_hangup(io);
-            }
-            let input = match input {
-                Ok(input) => input,
-                Err(message) => {
-                    let _ = self.report(io, message);
+        while !io.hung_up() {
+            if io.take_interrupt() {
+                io.recover_input();
+                if self.report(io, "interrupted").is_err() && io.check_signal().is_ok() {
                     return 1;
                 }
-            };
-            let command = input.as_deref().unwrap_or(b"q");
-            let result = self.command(io, command, None);
-            if io.hung_up() {
-                return self.finish_hangup(io);
+                continue;
+            }
+
+            let mut can_recover = false;
+            let result = (|| {
+                if self.prompting {
+                    io.output(self.prompt)?;
+                }
+                let input = io.line()?;
+                can_recover = input.is_some();
+                self.command(io, input.as_deref().unwrap_or(b"q"), None)
+            })();
+            if io.check_signal().is_err() {
+                continue;
             }
             match result {
                 Ok(true) => return i32::from(self.error.is_some()),
                 Ok(false) => {}
                 Err(message) => {
-                    if self.report(io, message).is_err() || input.is_none() || !io.recover_input() {
+                    let reported = self.report(io, message);
+                    if io.check_signal().is_err() {
+                        continue;
+                    }
+                    if reported.is_err() || !can_recover || !io.recover_input() {
                         return 1;
                     }
                 }
             }
         }
+        1
     }
 
     fn finish_hangup(&self, io: &mut impl Io) -> i32 {
@@ -165,9 +184,7 @@ impl<'a> Editor<'a> {
         mut input: &[u8],
         mut list: Option<&mut core::slice::Iter<'_, Vec<u8>>>,
     ) -> Result<bool> {
-        if io.hung_up() {
-            return Err("terminal disconnected");
-        }
+        io.check_signal()?;
         let original_current = self.buffer.current;
         let (first, last, count) = self.addresses(&mut input)?;
         let explicit = count > 0;
@@ -231,6 +248,7 @@ impl<'a> Editor<'a> {
                         Some(line) => lines.push(self.new_line(line)),
                     }
                 }
+                io.check_signal()?;
                 let after = replaced.start + lines.len();
                 if !lines.is_empty() || !replaced.is_empty() {
                     self.changed();
@@ -377,6 +395,7 @@ impl<'a> Editor<'a> {
                             None => io.load(&file)?.ok_or("file does not exist")?,
                         };
                         let lines = self.file_lines(&data);
+                        io.check_signal()?;
                         if !lines.is_empty() {
                             self.changed();
                             self.buffer.current = end + lines.len();
@@ -396,9 +415,7 @@ impl<'a> Editor<'a> {
                             self.run_shell(io, source, ShellIo::Feed(&data))?;
                         } else {
                             io.save(&file, &data)?;
-                            if io.hung_up() {
-                                return Err("terminal disconnected");
-                            }
+                            io.check_signal()?;
                             if start == usize::from(len != 0) && end == len {
                                 self.saved_revision = self.buffer.revision;
                                 self.warned = false;
@@ -610,6 +627,7 @@ impl<'a> Editor<'a> {
             let mut nonempty_end = None;
             let mut output = None::<Vec<u8>>;
             while search <= bytes.len() {
+                io.check_signal()?;
                 let options = MatchOptions { not_beginning_of_line: search != 0, ..Default::default() };
                 if !matcher.find_captures_longest(&bytes[search..], options, &mut captures[..=highest])
                     .map_err(|_| "regular expression failed")?
@@ -646,6 +664,7 @@ impl<'a> Editor<'a> {
                 edits.push((index, output));
             }
         }
+        io.check_signal()?;
         if edits.is_empty() {
             return if self.global { Ok(()) } else { Err("no match") };
         }
@@ -711,6 +730,7 @@ impl<'a> Editor<'a> {
         self.set_pattern(&pattern)?;
         let mut matcher = self.pattern.as_ref().unwrap().matcher().map_err(|_| "cannot prepare regular expression")?;
         let selected = self.buffer.lines[range.clone()].iter().map(|line| {
+            io.check_signal()?;
             matcher.find_captures_longest(&line.bytes, MatchOptions::default(), &mut [])
                 .map(|matched| matched == positive)
                 .map_err(|_| "regular expression failed")
@@ -853,18 +873,15 @@ impl<'a> Editor<'a> {
             self.filename = file.to_vec();
             return Err("file does not exist");
         };
-        if io.hung_up() {
-            return Err("terminal disconnected");
-        }
+        io.check_signal()?;
         self.filename = file.to_vec();
         self.replace_buffer(io, &data)
     }
 
     fn replace_buffer(&mut self, io: &mut impl Io, data: &[u8]) -> Result<()> {
-        if io.hung_up() {
-            return Err("terminal disconnected");
-        }
+        io.check_signal()?;
         let lines = self.file_lines(data);
+        io.check_signal()?;
         self.revision += 1;
         self.buffer = Buffer {
             current: lines.len(),

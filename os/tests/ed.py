@@ -38,6 +38,7 @@ printf 'substitute-incomplete:%s\n' "$?"
 ed -s /lines < /split-in-global
 printf 'substitute-global-split:%s\n' "$?"
 sh /hangup
+sh /interrupt
 ed -s /lines < /edit
 printf 'edit:%s\n' "$?"
 cat /tmp/edited
@@ -114,6 +115,49 @@ hangup /tmp/clean '=' clean-hup
 test ! -e /tmp/clean/ed.hup; printf 'clean-hup-skipped:%s\n' "$?"
 rm /tmp/hup-commands /tmp/hup-ready /tmp/hup-original /tmp/here/ed.hup /tmp/home/ed.hup /tmp/same/ed.hup
 """,
+    "interrupt": br"""mkfifo /tmp/int-commands /tmp/int-ready
+ed -s /lines </tmp/int-commands >/tmp/int-ready &
+editor=$!
+exec 3>/tmp/int-commands 4</tmp/int-ready
+printf '=\n' >&3
+read -r signal_output <&4
+printf 'int-ready:%s\n' "$signal_output"
+
+kill -QUIT "$editor"
+printf '=\n' >&3
+read -r signal_output <&4
+printf 'quit-ignored:%s\n' "$signal_output"
+
+cat /interrupt-input >&3
+kill -INT "$editor"
+read -r signal_output <&4
+printf 'interrupt-input:%s\n' "$signal_output"
+printf '=\n' >&3
+read -r signal_output <&4
+printf 'interrupt-buffer:%s\n' "$signal_output"
+
+printf 'G/^beta/\n' >&3
+read -r signal_output <&4
+printf 'interrupt-global-ready:%s\n' "$signal_output"
+kill -INT "$editor"
+read -r signal_output <&4
+printf 'interrupt-global:%s\n' "$signal_output"
+
+printf '!echo shell-ready; read held\n' >&3
+read -r signal_output <&4
+printf 'interrupt-shell-ready:%s\n' "$signal_output"
+kill -INT "$editor"
+read -r signal_output <&4
+printf 'interrupt-shell:%s\n' "$signal_output"
+printf 'w /tmp/int-saved\nq\n' >&3
+wait "$editor"
+printf 'interrupt-exit:%s\n' "$?"
+exec 3>&- 4<&-
+cmp /lines /tmp/int-saved; printf 'interrupt-saved:%s\n' "$?"
+rm /tmp/int-commands /tmp/int-ready /tmp/int-saved
+""",
+    # More than a pipe buffer guarantees ed has entered text input mode.
+    "interrupt-input": b"a\ndiscard me\n" + b" " * 4096,
     "hup-result": b"alpha\nbeta\ngamma\nbeta\nrecover me\n",
     "hup-second-result": b"alpha\nbeta\ngamma\nbeta\nrecover again\n",
     "split": br"""2ka
@@ -266,6 +310,16 @@ same-hup-saved:0
 clean-hup-ready:4
 clean-hup-exit:1
 clean-hup-skipped:0
+int-ready:4
+quit-ignored:4
+interrupt-input:?
+interrupt-buffer:4
+interrupt-global-ready:beta
+interrupt-global:?
+interrupt-shell-ready:shell-ready
+interrupt-shell:?
+interrupt-exit:1
+interrupt-saved:0
 2\talpha
 gamma
 alpha
@@ -361,10 +415,10 @@ with TemporaryDirectory() as directory:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "650000000", "--ram-mib", "16",
+            [emulator, "run", image, "750000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
         assert result.stdout == expected, (image, result.stdout, expected)
 
-print("POSIX ed passed diff round-trip, global commands, shell I/O, line splitting, hangup recovery, addressed editing and saves in both profiles")
+print("POSIX ed passed diff round-trip, global commands, shell I/O, line splitting, signal handling, addressed editing and saves in both profiles")

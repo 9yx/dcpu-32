@@ -3,12 +3,12 @@ use alloc::vec::Vec;
 use dcpu32_programs::io::{diagnostic, read_byte};
 use dcpu32_user::{
     EINTR, O_CLOEXEC, close, dup2, execve, exit, fork, pipe, pipe2, waitpid, write,
-    signal::{SIGCHLD, SIGHUP, SIGPIPE, SigAction, kill, sigaction},
+    signal::{SIGCHLD, SIGHUP, SIGINT, SIGPIPE, SigAction, kill, sigaction},
 };
 
 use super::{
     editor::{Result, ShellIo},
-    hung_up, read_contents, write_interruptible,
+    check_signal, hung_up, interrupted, read_contents, write_interruptible,
 };
 
 pub(super) fn run(command: &[u8], mode: ShellIo<'_>, environment: &[&[u8]]) -> Result<Vec<u8>> {
@@ -79,8 +79,8 @@ fn run_child(
     let _ = close(status_write);
     // Successful exec closes the status pipe before the shell starts I/O.
     let started = loop {
-        if hung_up() {
-            break Err("terminal disconnected");
+        if let Err(error) = check_signal() {
+            break Err(error);
         }
         match read_byte(status_read) {
             Ok(None) => break Ok(()),
@@ -103,11 +103,16 @@ fn run_child(
         started.map(|()| Vec::new())
     };
     // A shell's nonzero exit status is not itself an editor error.
+    let mut sent_interrupt = false;
     let waited = loop {
         if hung_up() {
             // The editor must exit even if the command handles SIGHUP.
             let _ = kill(child, SIGHUP);
             break Err("terminal disconnected");
+        }
+        if interrupted() && !sent_interrupt {
+            let _ = kill(child, SIGINT);
+            sent_interrupt = true;
         }
         match waitpid(child, 0) {
             Ok(_) => break Ok(()),
