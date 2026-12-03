@@ -81,6 +81,23 @@ printf 'extended pax passed\n'
 """
 
 
+header_name_script = r"""set -e
+cd /tmp
+pax -r -f /extended.tar
+if pax -w -x ustar -o exthdr.name=myhead -f invalid.tar extended/path; then exit 118; fi
+pax -w -x pax -o exthdr.name=ignored -o 'exthdr.name=%d/meta\,%%-%p-%f' -s '#^extended#renamed#' -f named.tar extended/path /local
+cat /local >another
+pax -aw -o 'exthdr.name=служба/%f' -f named.tar another
+cat named.tar >reference.tar
+if pax -aw -o 'exthdr.name=BAD_TEMPLATE' -f named.tar another; then exit 119; fi
+cmp named.tar reference.tar
+printf 'HEADER_NAME_START\n'
+cat named.tar
+printf 'HEADER_NAME_END\n'
+printf 'header names passed\n'
+""".encode().replace(b"BAD_TEMPLATE", b"x" * 101)
+
+
 delete_script = rb"""set -e
 cd /tmp
 pax -f /filtered.tar -o 'delete=vendor\,marker,delete=meta.*' -o 'delete=path,delete=size,listopt=%F %(size)u %(meta.note)s %(vendor,marker)s' >filtered-list
@@ -377,7 +394,7 @@ def deletion_input():
     )
 
 
-def tar_records(data):
+def tar_records(data, include_extensions=False):
     offset = 0
     size_override = None
     while data[offset:offset + 512] != b"\0" * 512:
@@ -387,6 +404,8 @@ def tar_records(data):
         body = data[start:start + size]
         offset = start + size + (-size % 512)
         if header.type == tarfile.XHDTYPE:
+            if include_extensions:
+                yield header, body, None
             while body:
                 length = int(body.split(b" ", 1)[0])
                 field = body[:length].split(b" ", 1)[1]
@@ -500,6 +519,7 @@ with TemporaryDirectory() as directory:
             "rename-checks": rename_script,
             "link-checks": link_script,
             "interactive-checks": interactive_script,
+            "header-name-checks": header_name_script,
             "delete-checks": delete_script,
             "filtered.tar": deletion_input(),
             "delete-list": b"base 3  \ntail 6  \n",
@@ -580,6 +600,25 @@ with TemporaryDirectory() as directory:
             binary = tar.getmember(f"metadata/{binary_name}")
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
+
+        before, separator, data = run(image, "header-name-checks").partition(b"HEADER_NAME_START\n")
+        assert separator and b"exthdr.name requires" in before, (image, before[:2000])
+        named, separator, after = data.partition(b"HEADER_NAME_END\n")
+        assert separator and after == b"header names passed\n$ exit\nconsole: stopped\n", (image, after[:2000])
+        headers = [(header.name, body) for header, body, _ in tar_records(named, include_extensions=True)
+                   if header.type == tarfile.XHDTYPE]
+        first, second, third = headers
+        pid = first[0].removeprefix("renamed/meta,%-").removesuffix("-path")
+        assert pid.isdecimal() and int(pid) > 0
+        assert second[0] == f"./meta,%-{pid}-local"
+        assert third[0] == "служба/another" and b" path=another\n" in third[1]
+        with tarfile.open(fileobj=BytesIO(named)) as tar:
+            assert tar.getnames() == ["renamed/path", "local", "another"]
+            assert tar.extractfile("renamed/path").read() == payload
+            assert tar.extractfile("another").read() == b"local\n"
+        if host_tar := which("tar"):
+            result = subprocess.run([host_tar, "-tf", "-"], input=named, capture_output=True, check=True)
+            assert result.stdout.splitlines() == [b"renamed/path", b"local", b"another"]
 
         before, separator, data = run(image, "delete-checks").partition(b"DELETE_START\n")
         assert separator and b"cannot write archive member" in before, (image, before[:2000])

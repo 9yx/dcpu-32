@@ -65,6 +65,7 @@ struct Options {
     interactive: bool,
     link_copy: bool,
     link_data: bool,
+    extension_name: Option<Vec<u8>>,
     delete: Vec<Vec<u8>>,
     update: bool,
     owner: bool,
@@ -135,6 +136,10 @@ impl Options {
                                     let keyword = take_archive_option(&mut remaining);
                                     if let Some(pattern) = keyword.strip_prefix(b"delete=") {
                                         options.delete.push(pattern.to_vec());
+                                    } else if let Some(template) =
+                                        keyword.strip_prefix(b"exthdr.name=")
+                                    {
+                                        options.extension_name = Some(template.to_vec());
                                     } else if keyword.trim_ascii_end() == b"linkdata" {
                                         options.link_data = true;
                                     } else {
@@ -194,6 +199,13 @@ impl Options {
         }
         if options.interactive && !(options.read || options.write) {
             return Err(b"-i requires read, write or copy mode");
+        }
+        if options.extension_name.is_some()
+            && (options.read
+                || !options.write
+                || options.format.is_some_and(|format| format != Format::Pax))
+        {
+            return Err(b"exthdr.name requires pax archive write mode");
         }
         if options.link_data
             && (options.read
@@ -484,11 +496,19 @@ fn write_archive(
             (times, max_id) = file.append(&mut writer, &mut format)?;
         }
     }
-    if (options.link_data || !options.delete.is_empty()) && format != Some(Format::Pax) {
+    if (options.link_data || !options.delete.is_empty() || options.extension_name.is_some())
+        && format != Some(Format::Pax)
+    {
         diagnostic(
             NAME,
             b"",
-            b"linkdata and delete require -x pax or an existing pax archive",
+            if options.link_data {
+                b"linkdata requires -x pax or an existing pax archive"
+            } else if options.extension_name.is_some() {
+                b"exthdr.name requires -x pax or an existing pax archive"
+            } else {
+                b"delete requires -x pax or an existing pax archive"
+            },
         );
         return Err(EINVAL);
     }
@@ -502,6 +522,7 @@ fn write_archive(
             pid: dcpu32_user::getpid()?,
             link_data: options.link_data,
             delete: &options.delete,
+            extension_name: options.extension_name.as_deref(),
         })
     } else {
         None

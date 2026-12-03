@@ -4,7 +4,12 @@ use super::{
     stream::{self, Writer},
 };
 use alloc::{collections::BTreeMap, format, vec::Vec};
-use dcpu32_user::{EINVAL, EIO, EOVERFLOW, pattern::fnmatch, stat::Timespec};
+use dcpu32_user::{
+    EINVAL, EIO, EOVERFLOW,
+    path_component::{last_component, parent_component},
+    pattern::fnmatch,
+    stat::Timespec,
+};
 
 pub(super) const BLOCK: usize = 512;
 pub(super) const ZERO: [u8; BLOCK] = [0; BLOCK];
@@ -225,12 +230,7 @@ impl<'a> Reader<'a> {
             }
         }
         if !extended.is_empty() {
-            write_extension(
-                writer,
-                b"PaxHeaders.append",
-                b"PaxHeaders.append",
-                &extended,
-            )?;
+            write_extension(writer, b"PaxHeaders.append", None, &extended)?;
         }
         writer.bytes(&self.last_header)?;
         writer.payload(self.fd, size)?;
@@ -269,6 +269,7 @@ pub(super) struct PaxHeader<'a> {
     pub pid: u32,
     pub link_data: bool,
     pub delete: &'a [Vec<u8>],
+    pub extension_name: Option<&'a [u8]>,
 }
 
 pub(super) fn deleted(patterns: &[Vec<u8>], key: &[u8]) -> bool {
@@ -366,16 +367,21 @@ pub(super) fn write(
         }
         put_octal(&mut block[136..148], seconds)?;
         if !extended.is_empty() {
-            let (directory, base) = member
-                .name
-                .iter()
-                .rposition(|&byte| byte == b'/')
-                .map_or((b".".as_slice(), member.name.as_slice()), |split| {
-                    (&member.name[..split], &member.name[split + 1..])
-                });
-            let pax_dir = format!("PaxHeaders.{}", pax.pid);
-            let path = [directory, b"/", pax_dir.as_bytes(), b"/", base].concat();
-            write_extension(writer, &path, pax_dir.as_bytes(), &extended)?;
+            if let Some(template) = pax.extension_name {
+                let name = extension_name(template, &member.name, pax.pid)?;
+                if !name.is_ascii() && !path_needs_extension {
+                    if omit(b"path") {
+                        return Err(EOVERFLOW);
+                    }
+                    record(&mut extended, b"path", &member.name);
+                }
+                write_extension(writer, &name, None, &extended)?;
+            } else {
+                let fallback = format!("PaxHeaders.{}", pax.pid);
+                let name = extension_name(b"%d/PaxHeaders.%p/%f", &member.name, pax.pid)
+                    .unwrap_or_else(|_| fallback.as_bytes().to_vec());
+                write_extension(writer, &name, Some(fallback.as_bytes()), &extended)?;
+            }
         }
     } else {
         put_name(&mut block, &member.name)?;
@@ -425,18 +431,68 @@ fn put_name(block: &mut [u8; BLOCK], name: &[u8]) -> Result<(), u32> {
     put(&mut block[..100], &name[split + 1..])
 }
 
+fn extension_name(mut template: &[u8], name: &[u8], pid: u32) -> Result<Vec<u8>, u32> {
+    let directory =
+        parent_component(name).unwrap_or(if name.starts_with(b"/") { b"/" } else { b"." });
+    let base = last_component(name).unwrap_or(b"/");
+    let pid = format!("{pid}");
+    let mut expanded = Vec::new();
+    loop {
+        let literal = template
+            .iter()
+            .position(|&byte| byte == b'%')
+            .unwrap_or(template.len());
+        append_name(&mut expanded, &template[..literal])?;
+        if literal == template.len() {
+            return if expanded.is_empty() {
+                Err(EINVAL)
+            } else {
+                Ok(expanded)
+            };
+        }
+        let (&code, tail) = template[literal + 1..].split_first().ok_or(EINVAL)?;
+        let value = match code {
+            b'd' => directory,
+            b'f' => base,
+            b'p' => pid.as_bytes(),
+            b'%' => b"%",
+            _ => return Err(EINVAL),
+        };
+        append_name(&mut expanded, value)?;
+        template = tail;
+    }
+}
+
+fn append_name(name: &mut Vec<u8>, part: &[u8]) -> Result<(), u32> {
+    if part.contains(&0) {
+        return Err(EINVAL);
+    }
+    // A USTAR pathname fits in the 155-byte prefix, slash and 100-byte name.
+    if part.len() > 256 - name.len() {
+        return Err(EOVERFLOW);
+    }
+    name.extend_from_slice(part);
+    Ok(())
+}
+
 fn write_extension(
     writer: &mut Writer,
     name: &[u8],
-    fallback: &[u8],
+    fallback: Option<&[u8]>,
     data: &[u8],
 ) -> Result<(), u32> {
     if data.len() > EXTENDED_LIMIT {
         return Err(EOVERFLOW);
     }
     let mut header = ZERO;
-    if !name.is_ascii() || put_name(&mut header, name).is_err() {
-        put_name(&mut header, fallback)?;
+    match fallback {
+        Some(fallback) if !name.is_ascii() => put_name(&mut header, fallback)?,
+        Some(fallback) => {
+            if put_name(&mut header, name).is_err() {
+                put_name(&mut header, fallback)?;
+            }
+        }
+        None => put_name(&mut header, name)?,
     }
     put_octal(&mut header[100..108], 0o644)?;
     put_octal(&mut header[108..116], 0)?;
