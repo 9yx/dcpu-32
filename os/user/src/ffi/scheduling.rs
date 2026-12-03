@@ -1,10 +1,10 @@
-//! POSIX scheduling over the microkernel's system-scope SCHED_OTHER policy.
+//! POSIX scheduling over the microkernel.
 use super::{pid_result, PthreadAttr};
 use crate::{stat::Timespec, EINVAL, ENOSYS, EOPNOTSUPP, ESRCH};
 use core::ffi::c_int;
 use dcpu32_os_abi::process::{
-    SCHEDULING_INFO, SCHED_FIFO, SCHED_OTHER, SCHED_PROCESS_GET, SCHED_PROCESS_SET, SCHED_RR,
-    SCHED_THREAD_GET, SCHED_THREAD_SET,
+    SCHEDULING_INFO, SCHED_FIFO, SCHED_OTHER, SCHED_PROCESS_GET, SCHED_PROCESS_PRIORITY, SCHED_PROCESS_SET, SCHED_RR, SCHED_RT_MAX,
+    SCHED_THREAD_GET, SCHED_THREAD_PRIORITY, SCHED_THREAD_SET, START_SCHEDULING_SHIFT,
 };
 
 const EXPLICIT_SCHED: u32 = 1 << 1;
@@ -14,20 +14,44 @@ pub struct SchedParam {
     sched_priority: c_int,
 }
 
-fn policy_result(policy: c_int) -> Result<(), u32> {
-    match policy {
-        SCHED_OTHER => Ok(()),
-        SCHED_FIFO | SCHED_RR => Err(EOPNOTSUPP),
-        _ => Err(EINVAL),
-    }
-}
+const POLICY_SHIFT: u32 = 2;
+const POLICY_MASK: u32 = 3 << POLICY_SHIFT;
+const PRIORITY_SHIFT: u32 = 4;
+const PRIORITY_MASK: u32 = 0x3f << PRIORITY_SHIFT;
 
 fn saved_attributes(attr: &PthreadAttr) -> Result<(), u32> {
     if attr.flags == u32::MAX { Err(EINVAL) } else { Ok(()) }
 }
 
-fn param_for_priority(priority: c_int) -> Result<(), u32> {
-    if priority == 0 { Ok(()) } else { Err(EINVAL) }
+fn policy(attr: &PthreadAttr) -> c_int {
+    ((attr.flags & POLICY_MASK) >> POLICY_SHIFT) as c_int
+}
+
+fn priority(attr: &PthreadAttr) -> c_int {
+    ((attr.flags & PRIORITY_MASK) >> PRIORITY_SHIFT) as c_int
+}
+
+fn check_priority(policy: c_int, priority: c_int) -> Result<(), u32> {
+    match (policy, priority) {
+        (SCHED_OTHER, 0) | (SCHED_FIFO | SCHED_RR, 1..=SCHED_RT_MAX) => Ok(()),
+        _ => Err(EINVAL),
+    }
+}
+
+pub(super) fn start_flags(attr: &PthreadAttr) -> Result<u32, u32> {
+    let code = if attr.flags & EXPLICIT_SCHED == 0 {
+        0
+    } else {
+        let policy = policy(attr);
+        let priority = priority(attr);
+        check_priority(policy, priority)?;
+        match policy {
+            SCHED_OTHER => 1,
+            SCHED_FIFO => 1 + priority as u32,
+            _ => 1 + SCHED_RT_MAX as u32 + priority as u32,
+        }
+    };
+    Ok((code << START_SCHEDULING_SHIFT) | (attr.flags & 1))
 }
 
 fn scheduling_info(id: u32, op: u32, policy: c_int, priority: c_int) -> Result<[u32; 4], u32> {
@@ -46,12 +70,12 @@ fn process_info(pid: c_int) -> Result<[u32; 4], u32> {
 
 #[no_mangle]
 pub extern "C" fn sched_get_priority_min(policy: c_int) -> c_int {
-    pid_result(policy_result(policy).map(|()| 0).map_err(|_| EINVAL))
+    pid_result(match policy { SCHED_OTHER => Ok(0), SCHED_FIFO | SCHED_RR => Ok(1), _ => Err(EINVAL) })
 }
 
 #[no_mangle]
 pub extern "C" fn sched_get_priority_max(policy: c_int) -> c_int {
-    sched_get_priority_min(policy)
+    pid_result(match policy { SCHED_OTHER => Ok(0), SCHED_FIFO | SCHED_RR => Ok(SCHED_RT_MAX), _ => Err(EINVAL) })
 }
 
 #[no_mangle]
@@ -87,7 +111,10 @@ pub unsafe extern "C" fn sched_setscheduler(pid: c_int, policy: c_int, param: *c
 
 #[no_mangle]
 pub unsafe extern "C" fn sched_setparam(pid: c_int, param: *const SchedParam) -> c_int {
-    unsafe { sched_setscheduler(pid, SCHED_OTHER, param) }
+    if param.is_null() { return pid_result(Err(EINVAL)); }
+    if pid < 0 { return pid_result(Err(ESRCH)); }
+    let priority = unsafe { (*param).sched_priority };
+    pid_result(scheduling_info(pid as u32, SCHED_PROCESS_PRIORITY, 0, priority).map(|_| 0))
 }
 
 #[no_mangle]
@@ -108,15 +135,13 @@ pub unsafe extern "C" fn pthread_getschedparam(thread: u32, policy: *mut c_int, 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_setschedparam(thread: u32, policy: c_int, param: *const SchedParam) -> c_int {
     if param.is_null() { return EINVAL as c_int; }
-    let result = policy_result(policy).and_then(|()| {
-        scheduling_info(thread, SCHED_THREAD_SET, policy, unsafe { (*param).sched_priority })
-    });
+    let result = scheduling_info(thread, SCHED_THREAD_SET, policy, unsafe { (*param).sched_priority });
     result.err().unwrap_or(0) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn pthread_setschedprio(thread: u32, priority: c_int) -> c_int {
-    scheduling_info(thread, SCHED_THREAD_SET, SCHED_OTHER, priority).err().unwrap_or(0) as c_int
+    scheduling_info(thread, SCHED_THREAD_PRIORITY, 0, priority).err().unwrap_or(0) as c_int
 }
 
 #[no_mangle]
@@ -138,28 +163,36 @@ pub unsafe extern "C" fn pthread_attr_setinheritsched(attr: *mut PthreadAttr, in
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_getschedparam(attr: *const PthreadAttr, param: *mut SchedParam) -> c_int {
-    saved_attributes(unsafe { &*attr }).map(|()| {
-        unsafe { param.write(SchedParam { sched_priority: 0 }) };
+    let attr = unsafe { &*attr };
+    saved_attributes(attr).map(|()| {
+        unsafe { param.write(SchedParam { sched_priority: priority(attr) }) };
     }).err().unwrap_or(0) as c_int
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setschedparam(attr: *mut PthreadAttr, param: *const SchedParam) -> c_int {
-    saved_attributes(unsafe { &*attr }).and_then(|()| {
-        param_for_priority(unsafe { (*param).sched_priority })
+    let attr = unsafe { &mut *attr };
+    let priority = unsafe { (*param).sched_priority };
+    saved_attributes(attr).and_then(|()| check_priority(policy(attr), priority)).map(|()| {
+        attr.flags = (attr.flags & !PRIORITY_MASK) | ((priority as u32) << PRIORITY_SHIFT);
     }).err().unwrap_or(0) as c_int
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pthread_attr_getschedpolicy(attr: *const PthreadAttr, policy: *mut c_int) -> c_int {
-    saved_attributes(unsafe { &*attr }).map(|()| {
-        unsafe { policy.write(SCHED_OTHER) };
+pub unsafe extern "C" fn pthread_attr_getschedpolicy(attr: *const PthreadAttr, result: *mut c_int) -> c_int {
+    let attr = unsafe { &*attr };
+    saved_attributes(attr).map(|()| {
+        unsafe { result.write(policy(attr)) };
     }).err().unwrap_or(0) as c_int
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setschedpolicy(attr: *mut PthreadAttr, policy: c_int) -> c_int {
-    saved_attributes(unsafe { &*attr }).and_then(|()| policy_result(policy)).err().unwrap_or(0) as c_int
+    let attr = unsafe { &mut *attr };
+    if !matches!(policy, SCHED_OTHER | SCHED_FIFO | SCHED_RR) { return EINVAL as c_int; }
+    saved_attributes(attr).map(|()| {
+        attr.flags = (attr.flags & !POLICY_MASK) | ((policy as u32) << POLICY_SHIFT);
+    }).err().unwrap_or(0) as c_int
 }
 
 #[no_mangle]

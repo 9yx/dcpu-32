@@ -132,7 +132,8 @@ impl Kernel {
     }
 
     pub fn dispatch_quantum(&self) -> u32 {
-        quantum_us(self.tasks[self.current].nice)
+        let task = &self.tasks[self.current];
+        task.scheduling.dispatch_limit(task.nice)
     }
 
     pub fn timer_delay(&self) -> u32 {

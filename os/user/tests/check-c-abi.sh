@@ -992,7 +992,7 @@ for source in "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/proto
         "$out/release/os-image" "$bins/microkernel" "$tmp/c-probe" "$bins/$server" "$tmp/image.bin" "$@"
         set --
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
-        if [ "$name" = pthread-cpu-clock ]; then set -- --console; fi
+        if [ "$name" = pthread-cpu-clock ] || [ "$name" = pthread-scheduling ]; then set -- --console; fi
         "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"
         printf '%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         grep -q 'Halted ' "$tmp/status"

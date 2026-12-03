@@ -22,6 +22,8 @@ use dcpu32_os_abi::{
 mod accounting;
 mod clock;
 mod process;
+mod realtime;
+use realtime::{RealtimeQueue, Scheduling};
 mod signal;
 mod timers;
 mod vectors;
@@ -176,6 +178,7 @@ struct Task {
     thread_cpu_us: u64,
     address_limit: [u32; 2],
     nice: i8,
+    scheduling: Scheduling,
     command: CommandName,
     started_us: u64,
     started_realtime_us: u64,
@@ -204,6 +207,7 @@ impl Task {
         thread_cpu_us: 0,
         address_limit: [dcpu32_os_abi::RLIM_INFINITY; 2],
         nice: 0,
+        scheduling: Scheduling::NORMAL,
         command: [0; NAME_BYTES],
         started_us: 0,
         started_realtime_us: 0,
@@ -326,6 +330,7 @@ pub struct Kernel {
     alarming: u32,
     alarm_time: [u64; MAX_TASKS],
     timers: Timers,
+    realtime_queue: RealtimeQueue,
     // Zero is an untimed receive. Only active while the POSIX service waits for events.
     event_deadline: u64,
     event_realtime_deadline: Option<u64>,
@@ -364,6 +369,7 @@ impl Kernel {
             alarming: 0,
             alarm_time: [0; MAX_TASKS],
             timers: Timers::EMPTY,
+            realtime_queue: RealtimeQueue::EMPTY,
             event_deadline: 0,
             event_realtime_deadline: None,
             event_deadline_first: false,
@@ -450,6 +456,10 @@ impl Kernel {
     }
 
     fn rotate(&mut self) {
+        if let Some(slot) = self.realtime_next() {
+            self.current = slot;
+            return;
+        }
         let after = self.current + 1..self.slot_end;
         if let Some(slot) = after.chain(0..=self.current).find(|&slot| self.tasks[slot].runnable()) {
             self.current = slot;
@@ -784,8 +794,19 @@ impl Kernel {
         let Some(caller) = self.transaction_owner() else { return; };
         let [entry, top, argument, flags] = self.tasks[SERVER].frame.payload();
         const START_BYTES: u32 = ENTRY_ARGUMENT_HOME_BYTES + THREAD_CONTROL_BYTES;
-        if entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0 || flags & !(process_abi::START_DETACHED | process_abi::START_STACK_PAGES_MASK) != 0 {
+        if entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0 || flags & !(process_abi::START_DETACHED | process_abi::START_SCHEDULING_MASK | process_abi::START_STACK_PAGES_MASK) != 0 {
             return self.tasks[SERVER].error(EINVAL);
+        }
+        let code = (flags & process_abi::START_SCHEDULING_MASK) >> process_abi::START_SCHEDULING_SHIFT;
+        let scheduling = match code {
+            0 => self.tasks[caller].scheduling.inherited(),
+            1 => Scheduling::NORMAL,
+            2..=33 => Scheduling::new(process_abi::SCHED_FIFO, code as i32 - 1).unwrap(),
+            34..=65 => Scheduling::new(process_abi::SCHED_RR, code as i32 - 33).unwrap(),
+            _ => return self.tasks[SERVER].error(EINVAL),
+        };
+        if code != 0 && scheduling.priority != 0 && self.tasks[caller].user_ids.effective != 0 {
+            return self.tasks[SERVER].error(EPERM);
         }
         let length = (flags >> process_abi::START_STACK_PAGES_SHIFT) * vm::PAGE_SIZE;
         let stack_mapping = if length == 0 { None } else {
@@ -811,9 +832,11 @@ impl Kernel {
             membership: source.membership, signals: source.signals.new_thread(),
             user_ids: source.user_ids, group_ids: source.group_ids,
             command: source.command, nice: source.nice, executed: source.executed,
+            scheduling,
             started_us: self.clock_elapsed, started_realtime_us: self.realtime,
             ..Task::EMPTY
         };
+        self.track_inherited_scheduling(slot);
         self.arguments[slot] = self.arguments[caller];
         self.slot_end = self.slot_end.max(slot + 1);
         self.reply(owner, [0, pid, 0, 0], None);
@@ -864,6 +887,7 @@ impl Kernel {
             thread_cpu_us: 0,
             address_limit: self.address_limit(parent),
             nice: self.tasks[parent].nice,
+            scheduling: self.tasks[parent].scheduling.inherited(),
             command: self.tasks[parent].command,
             started_us: self.clock_elapsed,
             started_realtime_us: self.realtime,
@@ -1058,6 +1082,7 @@ impl Kernel {
             Some(Prepared::Fork(child)) => {
                 if words[0] == 0 && words[1] == self.tasks[child].pid {
                     self.tasks[child].state = State::Ready;
+                    self.track_inherited_scheduling(child);
                 } else {
                     self.retire_task(child);
                     self.tasks[child].release();
@@ -1545,6 +1570,10 @@ impl Kernel {
             (dcpu32_os_abi::CLOCK_MONOTONIC_US, caller) => self.clock_reply(caller, self.clock_elapsed),
             (dcpu32_os_abi::PROCESS_TIMES, caller) => self.times_reply(caller),
             (dcpu32_os_abi::PROCESS_USAGE, caller) => self.usage_reply(caller, frame.regs[A] as i32),
+            (process_abi::SCHED_YIELD, caller) if !self.is_service(caller) => {
+                self.realtime_tail(caller);
+                self.tasks[caller].frame.complete(0, 0, [0; 4]);
+            }
             (process_abi::SCHEDULING_INFO, caller) if !self.is_service(caller) => {
                 self.scheduling_call(caller, frame.regs[A], frame.payload());
             }
@@ -1734,7 +1763,7 @@ mod tests {
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
         run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [0x402000, 0x9001, 0, 0]);
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
-        run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [start[0], start[1], start[2], 2]);
+        run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [start[0], start[1], start[2], 66 << process_abi::START_SCHEDULING_SHIFT]);
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
         for top in [0x9000, vm::START + 16, vm::END + vm::PAGE_SIZE, 0xfffffff0] {
             run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [start[0], top, 0, 1 << process_abi::START_STACK_PAGES_SHIFT]);

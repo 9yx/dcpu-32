@@ -59,7 +59,9 @@ impl Kernel {
         let client = self.reply_owner[running].map(|owner| self.reply_owner[owner].unwrap_or(owner));
         let thread = client.unwrap_or(running);
         let bill = self.tasks[thread].leader_slot();
-        let elapsed = u64::from(now.wrapping_sub(self.dispatched_at));
+        let elapsed = now.wrapping_sub(self.dispatched_at);
+        self.charge_round_robin(running, elapsed);
+        let elapsed = u64::from(elapsed);
         self.tasks[thread].thread_cpu_us = self.tasks[thread].thread_cpu_us.saturating_add(elapsed);
         let times = &mut self.tasks[bill].cpu_times;
         let charged = if client.is_some() { &mut times.system } else { &mut times.user };

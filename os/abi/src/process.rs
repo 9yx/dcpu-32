@@ -13,6 +13,10 @@ pub const RECEIVE_PROCESS_EVENT: u32 = 95;
 pub const START_CALLER_THREAD: u32 = 97;
 /// Start with no joinable result. The scheduler releases the task slot at exit.
 pub const START_DETACHED: u32 = 1;
+/// Bits 1..7 encode inherited scheduling (zero), explicit OTHER (one),
+/// FIFO 1..32 (2..33), or RR 1..32 (34..65).
+pub const START_SCHEDULING_SHIFT: u32 = 1;
+pub const START_SCHEDULING_MASK: u32 = 0x7f << START_SCHEDULING_SHIFT;
 /// Bits 8..15 count pages owned by the worker, ending at the page boundary
 /// at or above C. Zero leaves stack ownership with the application.
 pub const START_STACK_PAGES_SHIFT: u32 = 8;
@@ -32,9 +36,13 @@ pub const SCHED_PROCESS_GET: u32 = 0;
 pub const SCHED_PROCESS_SET: u32 = 1;
 pub const SCHED_THREAD_GET: u32 = 2;
 pub const SCHED_THREAD_SET: u32 = 3;
+pub const SCHED_PROCESS_PRIORITY: u32 = 4;
+pub const SCHED_THREAD_PRIORITY: u32 = 5;
+pub const SCHED_YIELD: u32 = 102;
 pub const SCHED_OTHER: i32 = 0;
 pub const SCHED_FIFO: i32 = 1;
 pub const SCHED_RR: i32 = 2;
+pub const SCHED_RT_MAX: i32 = 32;
 pub const ARGUMENT_BYTES: usize = 256;
 pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;

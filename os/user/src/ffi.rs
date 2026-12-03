@@ -505,11 +505,14 @@ pub unsafe extern "C" fn pthread_create(
 ) -> c_int {
     let attr = if attr.is_null() { PthreadAttr::default() } else { unsafe { attr.read() } };
     if attr.flags == u32::MAX { return EINVAL as c_int; }
-    let detached = attr.flags & 1 != 0;
+    let flags = match scheduling::start_flags(&attr) {
+        Ok(flags) => flags,
+        Err(error) => return error as c_int,
+    };
     let result = if attr.stack.is_null() {
-        unsafe { crate::pthread::create_with_size(start, argument, detached, attr.stack_size, attr.guard_size) }
+        unsafe { crate::pthread::create_with_size(start, argument, flags, attr.stack_size, attr.guard_size) }
     } else {
-        unsafe { crate::pthread::create_on_stack(attr.stack, attr.stack_size, start, argument, detached) }
+        unsafe { crate::pthread::create_on_stack_with_flags(attr.stack, attr.stack_size, start, argument, flags) }
     };
     match result {
         Ok(id) => { unsafe { thread.write(id) }; 0 }

@@ -35,8 +35,12 @@ pub fn snapshot(output: &mut [ProcessStatus]) -> Result<usize, u32> {
 /// Give the next runnable task a turn without arming a timer.
 #[cfg(target_arch = "dcpu32")]
 pub fn sched_yield() -> Result<(), u32> {
-    // The kernel rotates on syscall return even for a zero-duration sleep.
-    crate::time::nanosleep(crate::stat::Timespec::default(), None)
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::SCHED_YIELD, 0, [0; 4]);
+    match (reply.status, reply.words[0]) {
+        (0, _) => Ok(()),
+        (_, 0) => crate::time::nanosleep(crate::stat::Timespec::default(), None),
+        (_, error) => Err(error),
+    }
 }
 
 /// Include the mapped virtual address space size in each returned record.

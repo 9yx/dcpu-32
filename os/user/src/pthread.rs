@@ -91,7 +91,15 @@ pub unsafe fn create_on_stack(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
     argument: *mut core::ffi::c_void, detached: bool,
 ) -> Result<u32, u32> {
-    unsafe { launch_routine(stack, length, StartRoutine { function: StartFunction::Posix(function), argument }, u32::from(detached)) }
+    unsafe { create_on_stack_with_flags(stack, length, function, argument, u32::from(detached)) }
+}
+
+pub(crate) unsafe fn create_on_stack_with_flags(
+    stack: *mut u8, length: usize,
+    function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
+    argument: *mut core::ffi::c_void, flags: u32,
+) -> Result<u32, u32> {
+    unsafe { launch_routine(stack, length, StartRoutine { function: StartFunction::Posix(function), argument }, flags) }
 }
 
 unsafe fn launch_routine(stack: *mut u8, length: usize, routine: StartRoutine, flags: u32) -> Result<u32, u32> {
@@ -139,15 +147,15 @@ pub unsafe fn create(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
     argument: *mut core::ffi::c_void, detached: bool,
 ) -> Result<u32, u32> {
-    unsafe { create_with_size(function, argument, detached, DEFAULT_STACK_SIZE, DEFAULT_GUARD_SIZE) }
+    unsafe { create_with_size(function, argument, u32::from(detached), DEFAULT_STACK_SIZE, DEFAULT_GUARD_SIZE) }
 }
 
 pub(crate) unsafe fn create_with_size(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
-    argument: *mut core::ffi::c_void, detached: bool, stack_size: usize, guard_size: usize,
+    argument: *mut core::ffi::c_void, flags: u32, stack_size: usize, guard_size: usize,
 ) -> Result<u32, u32> {
     let routine = StartRoutine { function: StartFunction::Posix(function), argument };
-    unsafe { create_routine(routine, detached, stack_size, guard_size) }
+    unsafe { create_routine(routine, flags, stack_size, guard_size) }
 }
 
 pub(crate) unsafe fn create_c11(
@@ -155,10 +163,10 @@ pub(crate) unsafe fn create_c11(
     argument: *mut core::ffi::c_void,
 ) -> Result<u32, u32> {
     let routine = StartRoutine { function: StartFunction::C11(function), argument };
-    unsafe { create_routine(routine, false, DEFAULT_STACK_SIZE, DEFAULT_GUARD_SIZE) }
+    unsafe { create_routine(routine, 0, DEFAULT_STACK_SIZE, DEFAULT_GUARD_SIZE) }
 }
 
-unsafe fn create_routine(routine: StartRoutine, detached: bool, stack_size: usize, guard_size: usize) -> Result<u32, u32> {
+unsafe fn create_routine(routine: StartRoutine, flags: u32, stack_size: usize, guard_size: usize) -> Result<u32, u32> {
     use crate::vm::{self, MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
     if !valid_stack_size(stack_size) { return Err(EINVAL); }
     let guard_pages = guard_size.div_ceil(PAGE);
@@ -176,7 +184,7 @@ unsafe fn create_routine(routine: StartRoutine, detached: bool, stack_size: usiz
         unsafe { vm::mprotect(mapping, guard_length, PROT_NONE) }
     };
     let result = protection.and_then(|()| {
-        let flags = ((pages as u32) << dcpu32_os_abi::process::START_STACK_PAGES_SHIFT) | u32::from(detached);
+        let flags = ((pages as u32) << dcpu32_os_abi::process::START_STACK_PAGES_SHIFT) | flags;
         unsafe { launch_routine(mapping.add(guard_length), length - guard_length, routine, flags) }
     });
     if result.is_err() { unsafe { vm::munmap(mapping, length) }?; }
