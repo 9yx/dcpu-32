@@ -1,10 +1,11 @@
 //! Login identity associated with the caller's controlling terminal.
 
 use crate::{
+    client::open_internal as open,
     config::LOGIN_NAME_MAX,
     stat::{S_IFMT, S_IFREG},
     utmpx::database::Database,
-    close, ctermid, fstat, getsid, open, read, tcgetsid, ttyname, ENODEV, ENOENT, ENOTTY, ENXIO,
+    close, ctermid, fstat, getsid, read, tcgetsid, ttyname, ENODEV, ENOENT, ENOTTY, ENXIO,
     ERANGE, O_CLOEXEC, O_CLOFORK, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, TTY_NAME_MAX,
 };
 

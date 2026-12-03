@@ -48,7 +48,7 @@ fn with_catalogs<T>(operation: impl FnOnce(*mut *mut Catalog) -> Result<T, u32>)
 }
 
 fn load(path: &[u8]) -> Result<Storage, u32> {
-    let fd = crate::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)?;
+    let fd = crate::client::open_internal(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)?;
     let result = (|| {
         let stat = crate::fstat(fd)?;
         if stat.st_mode & S_IFMT != S_IFREG {

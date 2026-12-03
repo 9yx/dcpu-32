@@ -35,13 +35,13 @@ impl Database {
             return Err(EPERM);
         }
         let directory_flags = O_RDONLY | O_DIRECTORY | SAFE_OPEN;
-        let directory = Descriptor(match crate::open(DIRECTORY, directory_flags) {
+        let directory = Descriptor(match crate::client::open_internal(DIRECTORY, directory_flags) {
             Err(ENOENT) if writing => {
                 match crate::mkdir(DIRECTORY, 0o755) {
                     Ok(()) | Err(EEXIST) => {}
                     Err(errno) => return Err(errno),
                 }
-                crate::open(DIRECTORY, directory_flags)?
+                crate::client::open_internal(DIRECTORY, directory_flags)?
             }
             result => result?,
         });
@@ -50,7 +50,7 @@ impl Database {
             return Err(EACCES);
         }
         let access = if writing { O_RDWR | O_CREAT } else { O_RDONLY };
-        let fd = Descriptor(crate::openat(directory.0, FILE, access | SAFE_OPEN, 0o644)?);
+        let fd = Descriptor(crate::client::openat_internal(directory.0, FILE, access | SAFE_OPEN, 0o644)?);
         let mut lock = Flock {
             l_type: if writing { F_WRLCK } else { F_RDLCK },
             l_whence: SEEK_SET as i16,

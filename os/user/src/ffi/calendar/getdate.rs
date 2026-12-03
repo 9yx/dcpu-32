@@ -47,7 +47,7 @@ unsafe fn read_date(input: *const c_char) -> Result<*mut Tm, c_int> {
     }
 
     let path = unsafe { CStr::from_ptr(path) }.to_bytes();
-    let fd = crate::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC).map_err(|_| OPEN_ERROR)?;
+    let fd = crate::client::open_internal(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC).map_err(|_| OPEN_ERROR)?;
     let stream = match crate::fstat(fd) {
         Ok(stat) if stat.st_mode & S_IFMT == S_IFREG => {
             let stream = unsafe { fdopen(fd, c"r".as_ptr()) };

@@ -1701,8 +1701,9 @@ pub unsafe extern "C" fn creat(path: *const c_char, mode: u32) -> c_int {
 }
 
 unsafe fn open_path(path: *const c_char, flags: u32, mode: u32) -> c_int {
+    crate::pthread::cancellation::pthread_testcancel();
     let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
-        .and_then(|bytes| crate::open_mode(bytes, flags, mode));
+        .and_then(|bytes| crate::client::open_mode_request(bytes, flags, mode, crate::protocol::CANCELLABLE_IO));
     result.unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }
 
@@ -1710,10 +1711,11 @@ unsafe fn open_path(path: *const c_char, flags: u32, mode: u32) -> c_int {
 /// The pathname points to a readable C string. O_CREAT requires a mode argument.
 #[no_mangle]
 pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+    crate::pthread::cancellation::pthread_testcancel();
     let flags = flags as u32;
     let mode = if flags & crate::O_CREAT != 0 { unsafe { args.next_arg::<u32>() } } else { 0 };
     let result = unsafe { bounded_string(path, crate::PATH_MAX, crate::ENAMETOOLONG) }
-        .and_then(|path| crate::openat(dirfd, path, flags, mode));
+        .and_then(|path| crate::client::openat_request(dirfd, path, flags, mode, crate::protocol::CANCELLABLE_IO));
     result.unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }
 

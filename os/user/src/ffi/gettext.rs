@@ -171,7 +171,7 @@ impl State {
                 current = (*current).next;
             }
         }
-        let fd = crate::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)?;
+        let fd = crate::client::open_internal(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)?;
         let result = read_catalog(fd, path);
         let closed = crate::close(fd);
         let allocation = result.and_then(|catalog| closed.map(|()| catalog))?;

@@ -68,7 +68,7 @@ pub fn mkostemp(template: &mut [u8], flags: u32) -> Result<i32, u32> {
         return Err(EINVAL);
     }
     create_name(template, seed()?, |path| {
-        crate::open_mode(path, flags | O_RDWR | O_CREAT | O_EXCL, 0o600)
+        crate::client::open_mode_internal(path, flags | O_RDWR | O_CREAT | O_EXCL, 0o600)
     })
 }
 

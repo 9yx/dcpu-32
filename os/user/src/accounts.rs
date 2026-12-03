@@ -175,7 +175,7 @@ fn search_database<T>(file: &[u8], visit: impl FnOnce(i32) -> Result<Option<T>, 
 
 #[cfg(target_arch = "dcpu32")]
 fn with_database<T>(file: &[u8], visit: impl FnOnce(i32) -> Result<T, u32>) -> Result<T, u32> {
-    let fd = crate::open(file, crate::O_RDONLY | crate::O_CLOEXEC)?;
+    let fd = crate::client::open_internal(file, crate::O_RDONLY | crate::O_CLOEXEC)?;
     let result = visit(fd);
     let closed = crate::close(fd);
     result.and_then(|value| closed.map(|()| value))

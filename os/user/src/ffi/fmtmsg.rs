@@ -17,7 +17,7 @@ unsafe fn component<'a>(address: *const c_char) -> Option<&'a [u8]> {
 
 fn console_message(mut parts: [&[u8]; 11]) -> bool {
     let path = crate::protocol::terminal_path(crate::terminal::TerminalDevice::SystemConsole);
-    let Ok(fd) = crate::open(path.to_bytes(), O_WRONLY | O_CLOEXEC | O_NOCTTY) else { return false; };
+    let Ok(fd) = crate::client::open_internal(path.to_bytes(), O_WRONLY | O_CLOEXEC | O_NOCTTY) else { return false; };
     let mut first = 0;
     let complete = loop {
         if parts[first..].iter().all(|part| part.is_empty()) {

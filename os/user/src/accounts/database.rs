@@ -1,6 +1,6 @@
 //! Cursor state for user-space enumeration of guest account databases.
 
-use crate::{close, open, pread, EOVERFLOW, O_CLOEXEC, O_RDONLY};
+use crate::{client::open_internal as open, close, pread, EOVERFLOW, O_CLOEXEC, O_RDONLY};
 
 pub(crate) struct Cursor {
     path: &'static [u8],

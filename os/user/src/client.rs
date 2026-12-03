@@ -685,15 +685,44 @@ pub fn open(path: &[u8], flags: u32) -> Result<i32, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn open_mode(path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
+    open_mode_request(path, flags, mode, CANCELLABLE_IO)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn open_internal(path: &[u8], flags: u32) -> Result<i32, u32> {
+    open_mode_internal(path, flags, 0o666)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn open_mode_internal(path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
+    open_mode_request(path, flags, mode, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn open_mode_request(path: &[u8], flags: u32, mode: u32, cancel_flag: u32) -> Result<i32, u32> {
     restart_deferred(|| {
         begin_path(OPEN_BEGIN, path, flags, mode)?;
-        chunks(OPEN_CHUNK, path).map(|fd| fd as i32)
+        chunks(OPEN_CHUNK | cancel_flag, path).map(|fd| fd as i32)
     })
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub fn openat(dirfd: i32, path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
-    restart_deferred(|| path_at(OPENAT, dirfd, path, flags, mode).map(|fd| fd as i32))
+    crate::pthread::cancellation::pthread_testcancel();
+    openat_request(dirfd, path, flags, mode, CANCELLABLE_IO)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn openat_internal(dirfd: i32, path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
+    openat_request(dirfd, path, flags, mode, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn openat_request(
+    dirfd: i32, path: &[u8], flags: u32, mode: u32, cancel_flag: u32,
+) -> Result<i32, u32> {
+    restart_deferred(|| path_at(OPENAT | cancel_flag, dirfd, path, flags, mode).map(|fd| fd as i32))
 }
 
 #[cfg(target_arch = "dcpu32")]

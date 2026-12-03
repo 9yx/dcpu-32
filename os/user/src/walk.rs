@@ -3,8 +3,8 @@ use core::ffi::CStr;
 
 use crate::{
     allocator::Buffer,
-    chdir, client::directory_position, close, dirent::DirEntry, fstat, fstatat, getcwd, open,
-    openat, read_dir,
+    client::{directory_position, open_internal as open, openat_internal as openat},
+    chdir, close, dirent::DirEntry, fstat, fstatat, getcwd, read_dir,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT}, EACCES, EAGAIN, EINVAL, EIO, EMFILE, ENAMETOOLONG,
     ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY, PATH_MAX,

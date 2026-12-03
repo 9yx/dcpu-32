@@ -65,7 +65,7 @@ impl Directory {
 
     unsafe fn open(path: *const c_char) -> Result<*mut Self, u32> {
         let path = unsafe { bounded_string(path, crate::PATH_MAX, ENAMETOOLONG) }?;
-        let fd = crate::open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)?;
+        let fd = crate::client::open_internal(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)?;
         Self::new(fd).inspect_err(|_| {
             let _ = crate::close(fd);
         })

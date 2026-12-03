@@ -382,7 +382,7 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
         let path = unsafe { c_string(path) }?;
         let mode = open_mode(unsafe { c_string(mode) }?)?;
         let reservation = free_slot()?;
-        let fd = crate::open_mode(path, mode.flags, 0o666)?;
+        let fd = crate::client::open_mode_internal(path, mode.flags, 0o666)?;
         Ok(reservation.install(File::new(fd, mode.access, Buffering::Terminal)))
     })(), ptr::null_mut())
 }
@@ -477,7 +477,7 @@ pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, strea
         let _ = finish(file, index);
         let path = unsafe { c_string(path) }?;
         let mode = open_mode(unsafe { c_string(mode) }?)?;
-        let fd = crate::open_mode(path, mode.flags, 0o666)?;
+        let fd = crate::client::open_mode_internal(path, mode.flags, 0o666)?;
         let buffering = if index == 2 { Buffering::None } else { Buffering::Terminal };
         *file = File::new(fd, mode.access, buffering);
         Ok(stream)

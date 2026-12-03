@@ -1,6 +1,6 @@
 //! Guest network database ABI and shared record storage.
 use core::{ffi::{c_char, c_int}, mem::{size_of, MaybeUninit}, ptr, slice};
-use crate::{accounts::Cursor, close, open, pread, protocols, ENOMEM, ENOENT, EOVERFLOW, ERANGE, O_CLOEXEC, O_CLOFORK, O_RDONLY};
+use crate::{accounts::Cursor, client::open_internal as open, close, pread, protocols, ENOMEM, ENOENT, EOVERFLOW, ERANGE, O_CLOEXEC, O_CLOFORK, O_RDONLY};
 
 pub(super) const EAI_BADFLAGS: c_int = -1;
 pub(super) const EAI_NONAME: c_int = -2;

@@ -143,7 +143,7 @@ where
 
     fn scan(&mut self, len: usize, suffix: usize, matcher: Pattern<'_>) -> Result<(), Error> {
         let path = if len == 0 { b"." } else { &self.path[..len] };
-        let directory = match crate::open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC) {
+        let directory = match crate::client::open_internal(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC) {
             Ok(fd) => Directory(fd),
             Err(ENOTDIR) => return Ok(()),
             Err(error) => return self.error(len, error),

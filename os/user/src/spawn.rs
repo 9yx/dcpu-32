@@ -149,7 +149,7 @@ impl FileActions {
                 DUP2 => { crate::dup2(fd, entry.target)?; }
                 OPEN => {
                     close_if_open(fd)?;
-                    let opened = crate::open_mode(path, entry.flags, entry.mode)?;
+                    let opened = crate::client::open_mode_internal(path, entry.flags, entry.mode)?;
                     if opened != fd {
                         let flags = crate::fcntl(opened, F_GETFD, 0)? as u32;
                         crate::dup2(opened, fd)?;

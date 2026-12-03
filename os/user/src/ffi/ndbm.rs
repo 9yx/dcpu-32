@@ -279,7 +279,7 @@ fn open(path: &[u8], flags: u32, mode: u32) -> Result<*mut Db, u32> {
     name[..path.len()].copy_from_slice(path);
     name[path.len()..path.len() + 3].copy_from_slice(b".db");
     let file_access = if access == O_WRONLY { O_RDWR } else { access };
-    let fd = crate::open_mode(&name[..path.len() + 3], (flags & !O_ACCMODE) | file_access | O_NONBLOCK, mode)?;
+    let fd = crate::client::open_mode_internal(&name[..path.len() + 3], (flags & !O_ACCMODE) | file_access | O_NONBLOCK, mode)?;
     let db = Db::load(fd, access)?;
     let handle = allocate(size_of::<Db>(), align_of::<Db>()).cast::<Db>();
     if handle.is_null() {

@@ -23,7 +23,7 @@ pub fn gethostid() -> u32 {
 fn configured_hostid() -> Option<u32> {
     use crate::{stat::{S_IFMT, S_IFREG}, O_CLOEXEC, O_CLOFORK, O_NOFOLLOW, O_NONBLOCK, O_RDONLY};
 
-    let fd = crate::open(b"/etc/hostid", O_RDONLY | O_CLOEXEC | O_CLOFORK | O_NOFOLLOW | O_NONBLOCK).ok()?;
+    let fd = crate::client::open_internal(b"/etc/hostid", O_RDONLY | O_CLOEXEC | O_CLOFORK | O_NOFOLLOW | O_NONBLOCK).ok()?;
     let result = (|| {
         let stat = crate::fstat(fd).ok()?;
         if stat.st_uid != 0 || stat.st_mode & S_IFMT != S_IFREG || stat.st_mode & 0o022 != 0 || stat.st_size != 4 {

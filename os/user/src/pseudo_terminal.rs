@@ -12,7 +12,7 @@ pub fn posix_openpt(flags: u32) -> Result<i32, u32> {
     if flags & O_ACCMODE != O_RDWR || flags & !(O_RDWR | O_CLOEXEC | O_CLOFORK | O_NOCTTY) != 0 {
         return Err(EINVAL);
     }
-    crate::open(b"/dev/ptmx", flags).map_err(|error| if error == ENOSPC { EAGAIN } else { error })
+    crate::client::open_internal(b"/dev/ptmx", flags).map_err(|error| if error == ENOSPC { EAGAIN } else { error })
 }
 
 pub fn grantpt(fd: i32) -> Result<(), u32> {
