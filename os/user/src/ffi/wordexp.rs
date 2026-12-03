@@ -62,7 +62,7 @@ unsafe fn expand(words: *const c_char, flags: c_int) -> Result<Capture, c_int> {
     let mut capture = Capture { bytes: Buffer::new(), truncated: false };
     let mut block = [0; 512];
     let read_ok = loop {
-        match crate::read(reader.0, &mut block) {
+        match crate::client::read_uncancellable(reader.0, &mut block) {
             Ok(0) => break true,
             Ok(count) => {
                 if !capture.truncated {

@@ -98,7 +98,13 @@ fn write_once(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
-    unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len()) }
+    crate::pthread::cancellation::pthread_testcancel();
+    unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len(), CANCELLABLE_READ) }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn read_uncancellable(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
+    unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len(), 0) }
 }
 
 /// Read at an absolute offset without changing the open description's cursor.
@@ -186,13 +192,16 @@ pub(crate) unsafe fn getdents_into(fd: i32, buffer: *mut u8, len: usize, flags: 
 /// Safety: the buffer must be writable for len bytes for the duration of the
 /// call. The destination may contain uninitialized storage.
 #[cfg(target_arch = "dcpu32")]
-pub(crate) unsafe fn read_into(fd: i32, buffer: *mut u8, len: usize) -> Result<usize, u32> {
+pub(crate) unsafe fn read_into(
+    fd: i32, buffer: *mut u8, len: usize, cancel_flag: u32,
+) -> Result<usize, u32> {
     if len > INLINE {
         let mut done = 0;
         loop {
             let size = (len - done).min(dcpu32_os_abi::IO_BUFFER_MAX);
+            let operation = if done == 0 { READ_BUFFER | cancel_flag } else { READ_BUFFER };
             let result = restart_deferred(|| unsafe {
-                crate::transport::call_buffer(READ_BUFFER, fd, buffer.wrapping_add(done), size)
+                crate::transport::call_buffer(operation, fd, buffer.wrapping_add(done), size)
             });
             let count = match result {
                 Ok(result) if result & READ_PIPE as usize != 0 => {
@@ -212,19 +221,20 @@ pub(crate) unsafe fn read_into(fd: i32, buffer: *mut u8, len: usize) -> Result<u
         }
     }
     restart_deferred(|| {
-        read_inline(fd, len, |start, part| {
+        read_inline(fd, len, cancel_flag, |start, part| {
             unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), buffer.add(start), part.len()) };
         })
     })
 }
 
 #[cfg(target_arch = "dcpu32")]
-fn read_inline(fd: i32, len: usize, mut copy: impl FnMut(usize, &[u8])) -> Result<usize, u32> {
+fn read_inline(fd: i32, len: usize, cancel_flag: u32, mut copy: impl FnMut(usize, &[u8])) -> Result<usize, u32> {
     let mut done = 0;
     let mut operation = READ;
     loop {
         let size = INLINE.min(len - done);
-        let [_, result, lo, hi] = match call_words([operation | ((size as u32) << 16), fd as u32, 0, 0]) {
+        let flag = if done == 0 { cancel_flag } else { 0 };
+        let [_, result, lo, hi] = match call_words([operation | flag | ((size as u32) << 16), fd as u32, 0, 0]) {
             Ok(reply) => reply,
             Err(_) if done != 0 => return Ok(done),
             Err(errno) => return Err(errno),

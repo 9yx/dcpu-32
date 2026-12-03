@@ -184,7 +184,7 @@ fn with_database<T>(file: &[u8], visit: impl FnOnce(i32) -> Result<T, u32>) -> R
 #[cfg(target_arch = "dcpu32")]
 fn read_block(fd: i32, buffer: &mut [u8]) -> Result<usize, u32> {
     loop {
-        match crate::read(fd, buffer) {
+        match crate::client::read_uncancellable(fd, buffer) {
             Err(crate::EINTR) => continue,
             result => return result,
         }

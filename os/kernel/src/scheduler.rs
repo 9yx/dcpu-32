@@ -12,7 +12,7 @@ use dcpu32_os_abi::signal::{
 use dcpu32_os_abi::{
     task_slot, BootTask, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_GRAPHICS,
     CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
-    CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
+    CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
     GETPGID, GETPPID, GETSID, GRAPHICS_PID, GRAPHICS_SLOT, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER,
     MAX_TASKS, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
@@ -1173,13 +1173,15 @@ impl Kernel {
     }
 
     fn defer_reply(&mut self, flags: u32) {
-        if flags & !DEFER_INTERRUPTIBLE != 0 {
+        if flags & !(DEFER_INTERRUPTIBLE | DEFER_CANCELLABLE) != 0 {
             return self.tasks[SERVER].error(EINVAL);
         }
         if let Some(slot) = self.transaction_owner() {
             self.reply_owner[SERVER] = None;
-            self.tasks[slot].state = State::DeferredReply { restart: flags == 0 };
+            self.tasks[slot].state = State::DeferredReply { restart: flags & DEFER_INTERRUPTIBLE == 0 };
+            self.tasks[slot].cancellation.deferred_point = flags & DEFER_CANCELLABLE != 0;
             self.interrupt_for_signal(slot);
+            self.notify_deferred_cancellation(slot);
             self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
         }
     }
@@ -1195,6 +1197,11 @@ impl Kernel {
         // Only the server can acknowledge cancellation. It has already dropped
         // the pending I/O, so the client can run a handler or submit a new call.
         self.deferred_interrupts &= !(1 << slot);
+        if self.tasks[slot].cancellation.deferred_point && self.take_cancellation(slot) {
+            self.tasks[slot].error(process_abi::CANCEL_PENDING);
+            self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+            return;
+        }
         let task = &mut self.tasks[slot];
         let State::DeferredReply { restart } = task.state else { unreachable!() };
         // A SIGCONT may already have removed the signal that requested
@@ -2790,6 +2797,35 @@ mod tests {
             let frame = k.tasks[CLIENT].frame;
             assert_eq!(frame.regs[EX], u32::MAX);
             assert_eq!(frame.regs[B], if flags == 0 { 4 } else { RESTART_DEFERRED });
+        }
+    }
+
+    #[test]
+    fn deferred_thread_cancellation_waits_for_server_acknowledgment() {
+        for request_early in [false, true] {
+            let mut k = boot_four();
+            k.tasks[3].process_id = k.tasks[CLIENT].process_id;
+            let cancellation = process_abi::THREAD_CANCEL;
+            let request = [process_abi::CANCEL_REQUEST, 0, 0, 0];
+            run(&mut k, CLIENT, 1, SERVER_PID, [0; 4]);
+            run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+            if request_early {
+                run(&mut k, 3, cancellation, 1, request);
+                assert_eq!(k.tasks[CLIENT].state, State::AwaitingReply);
+            }
+            run(&mut k, SERVER, DEFER_REPLY, 1, [DEFER_CANCELLABLE, 0, 0, 0]);
+            run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+            if !request_early {
+                run(&mut k, 3, cancellation, 1, request);
+            }
+            assert_eq!(k.tasks[SERVER].frame.payload(), [1, EVENT_INTERRUPT, 0, 0]);
+            assert_eq!(k.tasks[CLIENT].state, State::DeferredReply { restart: true });
+            run(&mut k, 3, CANCEL_DEFERRED, 1, [0; 4]);
+            assert_eq!(k.tasks[3].frame.regs[EX], u32::MAX);
+            run(&mut k, SERVER, CANCEL_DEFERRED, 1, [0; 4]);
+            assert_eq!(k.tasks[CLIENT].state, State::Ready);
+            assert_eq!(k.tasks[CLIENT].frame.payload()[0], process_abi::CANCEL_PENDING);
+            assert_eq!(k.deferred_interrupts, 0);
         }
     }
 

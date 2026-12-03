@@ -8,13 +8,14 @@ pub(super) struct Cancellation {
     enabled: bool,
     pending: bool,
     delivering: bool,
+    pub(super) deferred_point: bool,
 }
 
 impl Cancellation {
-    pub const DEFAULT: Self = Self { enabled: true, pending: false, delivering: false };
+    pub const DEFAULT: Self = Self { enabled: true, pending: false, delivering: false, deferred_point: false };
 
     pub fn forked(self) -> Self {
-        Self { pending: false, delivering: false, ..self }
+        Self { enabled: self.enabled, ..Self::DEFAULT }
     }
 
     fn set_state(&mut self, state: u32) -> Result<u32, u32> {
@@ -27,10 +28,14 @@ impl Cancellation {
         Ok(previous)
     }
 
+    fn requested(self) -> bool {
+        self.enabled && self.pending && !self.delivering
+    }
+
     pub(super) fn take(&mut self) -> bool {
-        if self.enabled && self.pending && !self.delivering {
+        if self.requested() {
             // Cleanup and thread exit must run to completion even if canceled again.
-            *self = Self { enabled: false, pending: false, delivering: true };
+            *self = Self { enabled: false, delivering: true, ..Self::DEFAULT };
             true
         } else {
             false
@@ -60,6 +65,11 @@ impl Kernel {
             return Ok(());
         }
         self.tasks[slot].cancellation.pending = true;
+        if matches!(self.tasks[slot].state, State::DeferredReply { .. }) {
+            self.notify_deferred_cancellation(slot);
+            self.wake_posix_receiver();
+            return Ok(());
+        }
         let blocked_at_point = match self.tasks[slot].state {
             State::WaitingJoin(_) | State::WaitingChild(..) | State::WaitingSignal(_) | State::Sleeping => true,
             State::WaitingWord(_) => self.word_wait_order.cancelable(slot),
@@ -71,6 +81,13 @@ impl Kernel {
             self.tasks[slot].error(CANCEL_PENDING);
         }
         Ok(())
+    }
+
+    pub(super) fn notify_deferred_cancellation(&mut self, slot: usize) {
+        let state = self.tasks[slot].cancellation;
+        if state.deferred_point && state.requested() {
+            self.deferred_interrupts |= 1 << slot;
+        }
     }
 
     pub(super) fn take_cancellation(&mut self, slot: usize) -> bool {

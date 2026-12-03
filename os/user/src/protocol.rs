@@ -4,6 +4,8 @@
 //! A successful read also returns its bytes in X/Y.
 
 pub type Message = [u32; 4];
+/// Opt in to thread cancellation while waiting for the initial read.
+pub(crate) const CANCELLABLE_READ: u32 = 1 << 14;
 pub(crate) const WRITE: u32 = 1;
 pub(crate) const GETPID: u32 = 2;
 pub(crate) const CLOSE: u32 = 3;

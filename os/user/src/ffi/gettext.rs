@@ -127,7 +127,7 @@ fn read_catalog(fd: i32, path: &[u8]) -> Result<Allocation, u32> {
     };
     let mut remaining = &mut bytes[..];
     while !remaining.is_empty() {
-        let count = match crate::read(fd, remaining) {
+        let count = match crate::client::read_uncancellable(fd, remaining) {
             Ok(0) => return Err(ENOENT),
             Ok(count) => count,
             Err(EINTR) => continue,

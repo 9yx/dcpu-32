@@ -257,7 +257,7 @@ impl Descriptor for Io<'_> {
                 if self.flush_lines {
                     let _ = flush_streams(true, Some(self.index));
                 }
-                unsafe { crate::client::read_into(*fd, bytes.as_mut_ptr().cast(), bytes.len()) }
+                unsafe { crate::client::read_into(*fd, bytes.as_mut_ptr().cast(), bytes.len(), 0) }
             }
             Backing::Memory(buffer) => buffer.read(bytes),
             Backing::Memstream(_) | Backing::WideMemstream(_) | Backing::Closed => Err(EBADF),

@@ -72,7 +72,7 @@ fn load(path: &[u8]) -> Result<Storage, u32> {
         };
         let mut done = 0;
         while done < bytes.len() {
-            let count = crate::read(fd, &mut bytes[done..])?;
+            let count = crate::client::read_uncancellable(fd, &mut bytes[done..])?;
             if count == 0 {
                 return Err(ENOENT);
             }

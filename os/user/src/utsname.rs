@@ -32,7 +32,7 @@ fn configured_hostid() -> Option<u32> {
         let mut bytes = [0; 4];
         let mut used = 0;
         while used < bytes.len() {
-            match crate::read(fd, &mut bytes[used..]) {
+            match crate::client::read_uncancellable(fd, &mut bytes[used..]) {
                 Ok(0) => return None,
                 Ok(count) => used += count,
                 Err(crate::EINTR) => continue,
@@ -42,7 +42,7 @@ fn configured_hostid() -> Option<u32> {
         // Confirm EOF in case the file grew after fstat.
         let mut end = [0];
         loop {
-            match crate::read(fd, &mut end) {
+            match crate::client::read_uncancellable(fd, &mut end) {
                 Ok(0) => return Some(u32::from_le_bytes(bytes)),
                 Err(crate::EINTR) => continue,
                 _ => return None,

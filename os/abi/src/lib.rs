@@ -73,6 +73,8 @@ pub const RECEIVE_DEADLINE_FIRST: u32 = 4;
 pub const RECEIVE_REALTIME_DEADLINE: u32 = 16;
 /// DEFER_REPLY suppresses SA_RESTART for this request.
 pub const DEFER_INTERRUPTIBLE: u32 = 1;
+/// The receiver can discard this pending request to acknowledge thread cancellation.
+pub const DEFER_CANCELLABLE: u32 = 2;
 /// Kernel event at endpoint zero, with this selector in C.
 pub const EVENT_UART: u32 = 2;
 /// A resumed or regrouped process may have a pending console read.

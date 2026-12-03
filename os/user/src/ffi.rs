@@ -335,6 +335,7 @@ pub unsafe extern "C" fn pwritev(fd: c_int, vectors: *const crate::uio::IoVec, c
 /// A nonzero length requires writable storage for the requested bytes.
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize {
+    crate::pthread::cancellation::pthread_testcancel();
     if len > isize::MAX as usize {
         return failure(EINVAL as c_int);
     }
@@ -342,7 +343,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize 
         return failure(EFAULT);
     }
     // C permits an uninitialized destination.
-    let result = unsafe { crate::client::read_into(fd, buf.cast(), len) };
+    let result = unsafe { crate::client::read_into(fd, buf.cast(), len, crate::protocol::CANCELLABLE_READ) };
     match result {
         Ok(done) => done as isize,
         Err(errno) => failure(errno as c_int),
