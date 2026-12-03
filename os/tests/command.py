@@ -155,6 +155,7 @@ restored=<>:<a'b>
 shadow=<temporary>
 set -o noclobber
 set +o noglob
+set +o noexec
 set -o pipefail
 set +o errexit
 set +o nounset

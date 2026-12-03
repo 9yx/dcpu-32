@@ -68,6 +68,7 @@ enum Flow {
     Empty,
     Continue,
     NextLine,
+    Validate,
     Exit,
     Return,
     Break(u8),
@@ -124,13 +125,14 @@ struct ShortOptions {
     noclobber: bool,
     errexit: bool,
     noglob: bool,
+    noexec: bool,
     nounset: bool,
     verbose: bool,
     xtrace: bool,
 }
 
 impl ShortOptions {
-    const FLAGS: &'static [u8] = b"aCefuvx";
+    const FLAGS: &'static [u8] = b"aCefnuvx";
 
     fn apply(&mut self, word: &[u8]) -> bool {
         let [sign @ (b'-' | b'+'), flags @ ..] = word else { return false };
@@ -149,6 +151,7 @@ impl ShortOptions {
             b'C' => &mut self.noclobber,
             b'e' => &mut self.errexit,
             b'f' => &mut self.noglob,
+            b'n' => &mut self.noexec,
             b'u' => &mut self.nounset,
             b'v' => &mut self.verbose,
             b'x' => &mut self.xtrace,
@@ -163,6 +166,7 @@ impl ShortOptions {
             b"noclobber" => b'C',
             b"errexit" => b'e',
             b"noglob" => b'f',
+            b"noexec" => b'n',
             b"nounset" => b'u',
             b"verbose" => b'v',
             b"xtrace" => b'x',
@@ -198,7 +202,6 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let initial_name = start.name().unwrap_or(NAME);
     let mut short = ShortOptions::default();
     let mut pipefail = false;
-    let mut pass = InputPass::Execute;
     let mut command_mode = false;
     while let Some(flag) = args.peek().copied() {
         if short.apply(flag) {
@@ -216,17 +219,11 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
             command_mode = true;
             break;
         }
-        if matches!(flag, b"-n" | b"+n") {
-            args.next();
-            pass = if flag == b"-n" { InputPass::Validate } else { InputPass::Execute };
-            continue;
-        }
         if !matches!(flag, b"-o" | b"+o") {
             break;
         }
         args.next();
         match args.next() {
-            Some(b"noexec") => pass = if flag == b"-o" { InputPass::Validate } else { InputPass::Execute },
             Some(b"pipefail") => pipefail = flag == b"-o",
             Some(name) if short.set_named(name, flag == b"-o") => (),
             _ => return usage(),
@@ -280,10 +277,12 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     }
     variables.allexport = short.allexport;
     let mut jobs = STORAGE.jobs.borrow_mut();
+    let interactive = matches!(invocation, Invocation::Stdin(true));
     let mut shell = Shell {
         variables, status: 0,
         noclobber: short.noclobber,
         noglob: short.noglob,
+        noexec: short.noexec && !interactive,
         pipefail,
         errexit: short.errexit,
         nounset: short.nounset,
@@ -298,7 +297,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         loop_depth: 0,
         name,
         pid: getpid().unwrap_or(0) as u32,
-        interactive: matches!(invocation, Invocation::Stdin(true)),
+        interactive,
         parameters: Positionals::new(&initial[..count]),
         command_depth: 0,
         source_depth: 0,
@@ -313,9 +312,9 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         return 1;
     }
     let status = match invocation {
-        Invocation::Script(script) => shell.script(script, pass, true),
-        Invocation::File(file) => shell.file(file, pass),
-        Invocation::Stdin(prompt) => shell.stream(0, prompt, pass),
+        Invocation::Script(script) => shell.script(script, true),
+        Invocation::File(file) => shell.file(file),
+        Invocation::Stdin(prompt) => shell.stream(0, prompt),
     };
     shell.status = status;
     shell.run_exit_trap();
@@ -330,7 +329,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-aCefuvx] [-n] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
+    diagnostic(NAME, b"", b"usage: sh [-aCefnuvx] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
@@ -339,6 +338,7 @@ struct Shell<'a> {
     status: u8,
     noclobber: bool,
     noglob: bool,
+    noexec: bool,
     pipefail: bool,
     errexit: bool,
     nounset: bool,
@@ -395,9 +395,9 @@ impl Shell<'_> {
         }
     }
 
-    fn file(&mut self, path: &[u8], pass: InputPass) -> u8 {
+    fn file(&mut self, path: &[u8]) -> u8 {
         match source::open_script(path) {
-            Ok(input) => self.read_input(CommandInput::File(input), false, false, pass),
+            Ok(input) => self.read_commands(CommandInput::File(input), false, false),
             Err(_) => {
                 diagnostic(NAME, path, b"cannot open script");
                 self.status = 127;
@@ -407,12 +407,12 @@ impl Shell<'_> {
         self.status
     }
 
-    fn script(&mut self, script: &[u8], pass: InputPass, echo_input: bool) -> u8 {
-        self.read_input(CommandInput::Bytes { bytes: script.iter(), echo_input }, false, false, pass);
+    fn script(&mut self, script: &[u8], echo_input: bool) -> u8 {
+        self.read_commands(CommandInput::Bytes { bytes: script.iter(), echo_input }, false, false);
         self.status
     }
 
-    fn stream(&mut self, fd: i32, prompt: bool, pass: InputPass) -> u8 {
+    fn stream(&mut self, fd: i32, prompt: bool) -> u8 {
         if prompt {
             if sigaction(SIGINT, Some(SigAction::handler(interrupt_prompt, 0, 0))).is_err() {
                 return 1;
@@ -426,8 +426,7 @@ impl Shell<'_> {
                 return 1;
             }
         }
-        let pass = if prompt { InputPass::Execute } else { pass };
-        self.read_input(CommandInput::Descriptor(fd), prompt, prompt, pass);
+        self.read_commands(CommandInput::Descriptor(fd), prompt, prompt);
         self.status
     }
 
@@ -464,7 +463,7 @@ impl Shell<'_> {
         let mut command_line = [0; MAX_LINE];
         let mut executed = false;
         'command: loop {
-            if pass == InputPass::Execute {
+            if pass == InputPass::Execute && !self.noexec {
                 let flow = self.run_pending_traps(interactive);
                 if flow != Flow::Continue {
                     return flow;
@@ -522,16 +521,17 @@ impl Shell<'_> {
                     }
                     continue 'command;
                 }
+                let validate = pass == InputPass::Validate || self.noexec;
                 let result = if overflow {
                     Err(Error::Limit)
-                } else if pass == InputPass::Validate {
+                } else if validate {
                     syntax::validate_input(&command_line[..used]).map(|()| Flow::Continue)
                 } else {
                     self.line(&command_line[..used], interactive)
                 };
                 match result {
                     Ok(Flow::Empty) => (),
-                    Ok(Flow::Continue) => executed = true,
+                    Ok(Flow::Continue | Flow::Validate) => executed = true,
                     Ok(Flow::NextLine) if prompt => (),
                     Ok(flow) => return flow,
                     Err(Error::EscapedNewline) if !eof => {
@@ -551,7 +551,7 @@ impl Shell<'_> {
                     }
                     Err(error) => {
                         let error = if error == Error::Incomplete && !eof { Error::Limit } else { error };
-                        if self.parse_error(error, interactive) || pass == InputPass::Validate {
+                        if self.parse_error(error, interactive) || validate {
                             return Flow::Exit;
                         }
                         if !prompt {
@@ -893,6 +893,10 @@ impl Shell<'_> {
     }
 
     fn finish_pipeline(&mut self, flow: Flow, inherited_test: bool) -> Flow {
+        // Unwind compound commands to their input reader before validating more text.
+        if self.noexec && flow == Flow::Continue {
+            return Flow::Validate;
+        }
         self.status_tested = self.status != 0 && (self.testing_status || inherited_test);
         if matches!(flow, Flow::Continue | Flow::NextLine)
             && self.errexit && self.status != 0 && !self.status_tested
@@ -1224,7 +1228,7 @@ impl Shell<'_> {
         let mut short = ShortOptions {
             allexport: self.variables.allexport, noclobber: self.noclobber,
             errexit: self.errexit, noglob: self.noglob, nounset: self.nounset,
-            verbose: self.verbose, xtrace: self.xtrace,
+            verbose: self.verbose, xtrace: self.xtrace, noexec: self.noexec,
         };
         let mut pipefail = self.pipefail;
         let mut applied_option = false;
@@ -1264,6 +1268,7 @@ impl Shell<'_> {
         self.variables.allexport = short.allexport;
         self.noclobber = short.noclobber;
         self.noglob = short.noglob;
+        self.noexec = short.noexec && !self.interactive;
         self.pipefail = pipefail;
         self.errexit = short.errexit;
         self.nounset = short.nounset;
@@ -1272,7 +1277,7 @@ impl Shell<'_> {
         if list_options {
             for (name, enabled) in [
                 (b"noclobber\n".as_slice(), short.noclobber), (b"noglob\n", short.noglob),
-                (b"pipefail\n", pipefail), (b"errexit\n", short.errexit), (b"nounset\n", short.nounset),
+                (b"noexec\n", self.noexec), (b"pipefail\n", pipefail), (b"errexit\n", short.errexit), (b"nounset\n", short.nounset),
                 (b"allexport\n", short.allexport), (b"verbose\n", short.verbose), (b"xtrace\n", short.xtrace),
             ] {
                 let prefix = if enabled { b"set -o " } else { b"set +o " };

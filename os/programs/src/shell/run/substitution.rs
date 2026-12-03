@@ -71,6 +71,7 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         status: context.status,
         noclobber: context.noclobber,
         noglob: context.noglob,
+        noexec: false,
         pipefail: context.pipefail,
         errexit: context.errexit,
         nounset: context.nounset,
@@ -95,7 +96,7 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         signal_prompt: false,
         running_trap: false,
     };
-    shell.script(source, super::InputPass::Execute, false);
+    shell.script(source, false);
     shell.run_exit_trap();
     exit(i32::from(shell.status))
 }

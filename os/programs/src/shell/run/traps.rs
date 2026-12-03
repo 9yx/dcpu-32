@@ -261,7 +261,7 @@ impl Shell<'_> {
     }
 
     pub(super) fn run_pending_traps(&mut self, interactive: bool) -> Flow {
-        if self.running_trap {
+        if self.running_trap || self.noexec {
             return Flow::Continue;
         }
         while let Some(signal) = pending(u32::MAX) {
@@ -275,7 +275,9 @@ impl Shell<'_> {
     }
 
     pub(super) fn run_exit_trap(&mut self) {
-        self.run_trap(0, self.interactive);
+        if !self.noexec {
+            self.run_trap(0, self.interactive);
+        }
     }
 
     #[inline(never)]
