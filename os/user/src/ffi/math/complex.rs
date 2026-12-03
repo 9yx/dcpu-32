@@ -133,6 +133,30 @@ complex_trig!(f64, Complex64;
     catanhl => inverse_hyperbolic_tangent,
 );
 
+macro_rules! complex_power {
+    ($real:ty, $complex:ident, $name:ident) => {
+        #[no_mangle]
+        pub extern "C" fn $name(
+            re: $real,
+            im: $real,
+            exponent_re: $real,
+            exponent_im: $real,
+        ) -> $complex {
+            let Complex64(re, im) = power(
+                f64::from(re),
+                f64::from(im),
+                f64::from(exponent_re),
+                f64::from(exponent_im),
+            );
+            $complex(re as $real, im as $real)
+        }
+    };
+}
+
+complex_power!(f32, Complex32, cpowf);
+complex_power!(f64, Complex64, cpow);
+complex_power!(f64, Complex64, cpowl);
+
 fn principal_root(re: f64, im: f64) -> Complex64 {
     if im.is_infinite() {
         return Complex64(f64::INFINITY, im);
@@ -226,6 +250,10 @@ fn exponential(re: f64, im: f64) -> Complex64 {
     }
 
     let (sin, cos) = libm::sincos(im);
+    exponential_components(re, cos, sin)
+}
+
+fn exponential_components(re: f64, cos: f64, sin: f64) -> Complex64 {
     if re < -750.0 {
         return Complex64(0.0_f64.copysign(cos), 0.0_f64.copysign(sin));
     }
@@ -462,4 +490,151 @@ fn inverse_hyperbolic_tangent(re: f64, im: f64) -> Complex64 {
     };
     let angle = 0.5 * libm::atan2(2.0 * y, signed_distance * (1.0 + x) - y * y);
     Complex64(real.copysign(re), angle.copysign(im))
+}
+
+fn power(re: f64, im: f64, exponent_re: f64, exponent_im: f64) -> Complex64 {
+    if exponent_im == 0.0 {
+        if exponent_re == 0.0 {
+            return Complex64(1.0, 0.0);
+        }
+        if exponent_re == 1.0 {
+            return Complex64(re, im);
+        }
+        if exponent_re == 0.5 {
+            return principal_root(re, im);
+        }
+        if im == 0.0 && !re.is_nan() {
+            if !re.is_sign_negative() {
+                let zero = if exponent_re.is_sign_negative() {
+                    -im
+                } else {
+                    im
+                };
+                return Complex64(libm::pow(re, exponent_re), zero);
+            }
+            if exponent_re.is_finite() {
+                // On either side of the negative real ray, the phase is ±π
+                // times the exponent. Reduce before multiplying by π.
+                let turns = if im.is_sign_negative() {
+                    -exponent_re
+                } else {
+                    exponent_re
+                };
+                let (sin, cos) = sincos_pi(turns);
+                let magnitude = libm::pow(-re, exponent_re);
+                if magnitude.is_infinite() && re.is_finite() && re != 0.0 {
+                    return exponential_components(libm::log(-re) * exponent_re, cos, sin);
+                }
+                let component = |value| {
+                    if value == 0.0 {
+                        value
+                    } else {
+                        magnitude * value
+                    }
+                };
+                return Complex64(component(cos), component(sin));
+            }
+        }
+    }
+    if re == 1.0 && im == 0.0 {
+        return Complex64(1.0, 0.0);
+    }
+    if re == 0.0 && im == 0.0 && exponent_re > 0.0 && exponent_im.is_finite() {
+        return Complex64(0.0, 0.0);
+    }
+
+    let radius_log = log_magnitude(re, im);
+    let angle = libm::atan2(im, re);
+    if !radius_log.is_finite()
+        || !angle.is_finite()
+        || !exponent_re.is_finite()
+        || !exponent_im.is_finite()
+    {
+        if exponent_im == 0.0 {
+            return exponential(exponent_re * radius_log, exponent_re * angle);
+        }
+        return exponential(
+            exponent_re * radius_log - exponent_im * angle,
+            exponent_re * angle + exponent_im * radius_log,
+        );
+    }
+
+    // log(|z|) is bounded by the binary64 exponent range. Scaling an
+    // extreme exponent by 2^-10 keeps both products and their sums finite.
+    let large = exponent_re.abs().max(exponent_im.abs()) >= f64::from_bits(2036_u64 << 52);
+    let shift = if large { 10 } else { 0 };
+    let a = libm::scalbn(exponent_re, -shift);
+    let b = libm::scalbn(exponent_im, -shift);
+    let (hi, lo) = sum_products(a, radius_log, -b, angle);
+    let real = libm::scalbn(hi + lo, shift);
+    // Phases on the two nonzero-angle axes are exact multiples of π/2.
+    // Reduce a real exponent there before doing any floating-point products.
+    let axis_turns = if im == 0.0 && re < 0.0 {
+        Some(exponent_re)
+    } else if re == 0.0 && im != 0.0 {
+        Some(0.5 * libm::fmod(exponent_re, 4.0))
+    } else {
+        None
+    };
+    let phase_a = if axis_turns.is_some() { 0.0 } else { a };
+    let (hi, lo) = sum_products(phase_a, angle, b, radius_log);
+
+    // Reduce both parts of the phase separately to retain the low word
+    // even when one ulp of the high word is larger than a turn.
+    let upper = libm::scalbn(hi, shift);
+    let (phase, correction, doublings) = if upper.is_finite() {
+        (upper, libm::scalbn(lo, shift), 0)
+    } else {
+        (hi, lo, shift)
+    };
+    let (mut sin, mut cos) = libm::sincos(phase);
+    if correction != 0.0 {
+        (sin, cos) = rotate_phase((sin, cos), libm::sincos(correction));
+    }
+    for _ in 0..doublings {
+        (sin, cos) = (2.0 * sin * cos, (cos - sin) * (cos + sin));
+    }
+    if let Some(turns) = axis_turns {
+        let turns = if im.is_sign_negative() { -turns } else { turns };
+        (sin, cos) = rotate_phase((sin, cos), sincos_pi(turns));
+    }
+    exponential_components(real, cos, sin)
+}
+
+fn rotate_phase((sin, cos): (f64, f64), (s, c): (f64, f64)) -> (f64, f64) {
+    (sin * c + cos * s, cos * c - sin * s)
+}
+
+fn sum_products(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    let first = a * b;
+    let second = c * d;
+    let sum = first + second;
+    let tail = sum - first;
+    let roundoff = (first - (sum - tail)) + (second - tail);
+    (
+        sum,
+        (libm::fma(a, b, -first) + libm::fma(c, d, -second)) + roundoff,
+    )
+}
+
+fn sincos_pi(value: f64) -> (f64, f64) {
+    let reduced = libm::fmod(value, 2.0);
+    let quadrant = libm::round(2.0 * reduced) as i32;
+    let residual = reduced - 0.5 * f64::from(quadrant);
+    let (sin, cos) = libm::sincos(residual * core::f64::consts::PI);
+    let (sin, cos) = match quadrant.rem_euclid(4) {
+        0 => (sin, cos),
+        1 => (cos, -sin),
+        2 => (-sin, -cos),
+        _ => (-cos, sin),
+    };
+    // A point approaching the negative ray has |arg(z)| approaching π
+    // from below. Preserve that side when a component vanishes exactly.
+    if sin == 0.0 {
+        (0.0_f64.copysign(-value * cos), cos)
+    } else if cos == 0.0 {
+        (sin, 0.0_f64.copysign(value * sin))
+    } else {
+        (sin, cos)
+    }
 }

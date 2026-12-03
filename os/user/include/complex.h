@@ -97,6 +97,10 @@ float complex catanhf(float complex z);
 double complex catanh(double complex z);
 long double complex catanhl(long double complex z);
 
+float complex cpowf(float complex x, float complex y);
+double complex cpow(double complex x, double complex y);
+long double complex cpowl(long double complex x, long double complex y);
+
 #ifdef __cplusplus
 }
 #endif

@@ -110,6 +110,19 @@ _Static_assert(sizeof(long double complex) == 16, "guest long double is binary64
     CHECK(fabs((double)cimag##suffix(z) + 0.7232206661240675) <= 5 * epsilon); \
 } while (0)
 
+#define CHECK_POWER(type, suffix, construct, epsilon) do { \
+    type complex z = cpow##suffix(construct(1.25, -0.75), construct(-0.375, 0.5)); \
+    CHECK(fabs((double)creal##suffix(z) - 1.051654565758) <= 8 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) - 0.4336409978609222) <= 8 * epsilon); \
+    z = cpow##suffix(construct(-4, 0.0), construct(0.5, 0.0)); \
+    CHECK(creal##suffix(z) == 0 && cimag##suffix(z) == 2); \
+    z = cpow##suffix(construct(-4, -0.0), construct(0.5, 0.0)); \
+    CHECK(creal##suffix(z) == 0 && cimag##suffix(z) == -2); \
+    z = cpow##suffix(construct(-16, -0.0), construct(0.25, 0.0)); \
+    CHECK(fabs((double)creal##suffix(z) - 1.4142135623730950) <= 4 * epsilon); \
+    CHECK(fabs((double)cimag##suffix(z) + 1.4142135623730950) <= 4 * epsilon); \
+} while (0)
+
 void _start(void) {
     errno = EBUSY;
     CHECK(crealf(I) == 0 && cimagf(I) == 1);
@@ -218,6 +231,26 @@ void _start(void) {
     CHECK(creal(z) == INFINITY && fabs(cimag(z) + 3 * M_PI / 4) <= 4 * DBL_EPSILON);
     z = catanh(CMPLX(-INFINITY, NAN));
     CHECK(creal(z) == 0 && signbit(creal(z)) && isnan(cimag(z)));
+    CHECK_POWER(float, f, CMPLXF, FLT_EPSILON);
+    CHECK_POWER(double, , CMPLX, DBL_EPSILON);
+    CHECK_POWER(long double, l, CMPLXL, LDBL_EPSILON);
+
+    z = cpow(CMPLX(-1, 0.0), CMPLX(0x1.fffffffffffffp+52, 0.0));
+    CHECK(creal(z) == -1 && cimag(z) == 0 && !signbit(cimag(z)));
+    z = cpow(CMPLX(-1, -0.0), CMPLX(0x1.fffffffffffffp+52, 0.0));
+    CHECK(creal(z) == -1 && cimag(z) == 0 && signbit(cimag(z)));
+    z = cpow(CMPLX(0, 1), CMPLX(0x1p1023, 0.25));
+    CHECK(fabs(creal(z) - 0.6752319066557772) <= 4 * DBL_EPSILON && cimag(z) == 0);
+    z = cpow(CMPLX(-2, 0.0), CMPLX(1025.125, 0.0));
+    CHECK(creal(z) == -INFINITY && isfinite(cimag(z)));
+    CHECK(fabs(cimag(z) / -0x1.ab55bc443936ep+1023 - 1) <= 1024 * DBL_EPSILON);
+    z = cpow(CMPLX(1 + 0x1p-52, 0.0), CMPLX(0, 0x1p52));
+    CHECK(fabs(creal(z) - 0.5403023058681398) <= 4 * DBL_EPSILON);
+    CHECK(fabs(cimag(z) - 0.8414709848078965) <= 4 * DBL_EPSILON);
+    z = cpow(CMPLX(0, -0.0), CMPLX(3, 0.0));
+    CHECK(creal(z) == 0 && cimag(z) == 0 && signbit(cimag(z)));
+    z = cpow(CMPLX(0, 0), CMPLX(0, 0));
+    CHECK(creal(z) == 1 && cimag(z) == 0);
     CHECK(errno == EBUSY);
     CHECK(write(1, "math-complex ok\n", 16) == 16);
     _Exit(0);
