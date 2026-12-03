@@ -37,6 +37,9 @@ pub const SEM_CONTENDED: u32 = 1 << 31;
 /// Like WAIT_WORD. The low 31 bits of B identify the mutex owner.
 /// C = ROBUST_CHECK checks the owner without sleeping. A dead owner returns EOWNERDEAD.
 pub const WAIT_ROBUST: u32 = 110;
+/// Compare and wait on a mutex word with a thread ID in the low 31 bits.
+/// While blocked, donate priority to the identified thread in this process.
+pub const WAIT_INHERIT: u32 = 111;
 pub const ROBUST_CHECK: u32 = u32::MAX;
 /// No allocated task ID can produce this word, including with the waiter bit set.
 pub const ROBUST_NOT_RECOVERABLE: u32 = u32::MAX;

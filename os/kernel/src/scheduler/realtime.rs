@@ -56,6 +56,7 @@ type Rank = (u8, core::cmp::Reverse<i64>);
 
 impl Kernel {
     pub(super) fn highest_deferred_priority(&self, candidates: u32) -> u32 {
+        let (_, inherited) = self.inherited_mutex_priorities();
         let mut candidates = candidates & !self.deferred_interrupts;
         let mut selected = 0;
         let mut priority = 0;
@@ -65,11 +66,12 @@ impl Kernel {
             candidates &= !bit;
             let task = &self.tasks[slot];
             if matches!(task.state, State::DeferredReply { .. }) {
-                if task.scheduling.priority > priority {
-                    priority = task.scheduling.priority;
+                let effective = task.scheduling.priority.max(inherited[slot]);
+                if effective > priority {
+                    priority = effective;
                     selected = 0;
                 }
-                if task.scheduling.priority == priority {
+                if effective == priority {
                     selected |= bit;
                 }
             }
@@ -123,9 +125,9 @@ impl Kernel {
         }
     }
 
-    fn rank(&self, slot: usize) -> Rank {
+    fn rank(&self, slot: usize, inherited: u8) -> Rank {
         let scheduling = self.tasks[slot].scheduling;
-        (scheduling.priority, core::cmp::Reverse(scheduling.order))
+        (scheduling.priority.max(inherited), core::cmp::Reverse(scheduling.order))
     }
 
     pub(super) fn realtime_next(&mut self) -> Option<usize> {
@@ -133,6 +135,8 @@ impl Kernel {
         if remaining == 0 {
             return None;
         }
+        let (boosted, inherited) = self.inherited_mutex_priorities();
+        remaining |= boosted;
         let mut best = ((0, core::cmp::Reverse(0)), None);
         let mut service_rank = (0, core::cmp::Reverse(0));
         while remaining != 0 {
@@ -141,11 +145,15 @@ impl Kernel {
             let task = &self.tasks[slot];
             if task.scheduling.priority == 0 || !task.thread_alive() {
                 self.realtime_queue.tasks &= !(1 << slot);
-            } else if task.runnable() {
-                if task.scheduling.order == 0 {
+            }
+            if !task.thread_alive() || task.scheduling.priority.max(inherited[slot]) == 0 {
+                continue;
+            }
+            if task.runnable() {
+                if task.scheduling.order == 0 && task.scheduling.priority != 0 {
                     self.realtime_tail(slot);
                 }
-                let rank = self.rank(slot);
+                let rank = self.rank(slot, inherited[slot]);
                 if rank > best.0 {
                     best = (rank, Some(slot));
                 }
@@ -156,7 +164,7 @@ impl Kernel {
                         || matches!(task.state, State::DeferredReply { .. })
                         || (task.state == State::Sending && self.pending[..self.pending_count].contains(&slot)))
                 {
-                    service_rank = service_rank.max(self.rank(slot));
+                    service_rank = service_rank.max(self.rank(slot, inherited[slot]));
                 }
                 self.tasks[slot].scheduling.order = 0;
             }

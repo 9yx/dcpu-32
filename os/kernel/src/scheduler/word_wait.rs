@@ -3,7 +3,7 @@
 use super::{BufferOperation, Kernel, State, EFAULT, EINVAL, MAX_TASKS};
 use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{
     CANCELABLE_CONDITION, CANCELABLE_ROBUST_RELEASE, MONOTONIC, NO_DEADLINE, REALTIME, ROBUST_CHECK,
-    ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD, SEM_CONTENDED, WAIT_ROBUST, WAIT_SEMAPHORE,
+    ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD, SEM_CONTENDED, WAIT_INHERIT, WAIT_ROBUST, WAIT_SEMAPHORE,
 }, task_slot};
 
 pub(super) const ETIMEDOUT: u32 = 110;
@@ -14,6 +14,8 @@ pub(super) struct WaitOrder {
     arrived: [u64; MAX_TASKS],
     semaphore_addresses: [Option<u32>; MAX_TASKS],
     robust_owners: [u32; MAX_TASKS],
+    inheritance_owners: [u32; MAX_TASKS],
+    inheritance_waiters: u32,
     cancelable: u32,
 }
 
@@ -22,6 +24,7 @@ enum WaitKind {
     Condition,
     Semaphore(u32),
     Robust(u32),
+    Inherit(u32),
 }
 
 impl WaitKind {
@@ -33,7 +36,8 @@ impl WaitKind {
 impl WaitOrder {
     pub const EMPTY: Self = Self {
         sequence: 0, arrived: [0; MAX_TASKS], semaphore_addresses: [None; MAX_TASKS],
-        robust_owners: [0; MAX_TASKS], cancelable: 0,
+        robust_owners: [0; MAX_TASKS], inheritance_owners: [0; MAX_TASKS],
+        inheritance_waiters: 0, cancelable: 0,
     };
 
     fn enqueue(&mut self, slot: usize, kind: WaitKind) {
@@ -43,6 +47,11 @@ impl WaitOrder {
             WaitKind::Robust(owner) => owner,
             _ => 0,
         };
+        self.inheritance_waiters &= !(1 << slot);
+        if let WaitKind::Inherit(owner) = kind {
+            self.inheritance_owners[slot] = owner;
+            self.inheritance_waiters |= 1 << slot;
+        }
         self.cancelable = (self.cancelable & !(1 << slot)) | (u32::from(kind.cancelable()) << slot);
         self.semaphore_addresses[slot] = match kind {
             WaitKind::Semaphore(address) => Some(address),
@@ -96,6 +105,18 @@ impl Kernel {
                 return;
             }
             WaitKind::Robust(owner)
+        } else if operation == WAIT_INHERIT {
+            let owner = expected & i32::MAX as u32;
+            // Word contents are supplied by the process. Do not let them
+            // redirect a donation to another process or to a kernel service.
+            if !task_slot(owner).is_some_and(|index| {
+                self.tasks[index].pid == owner && self.tasks[index].thread_alive()
+                    && self.tasks[index].process_id == self.tasks[slot].process_id
+                    && !self.is_service(index)
+            }) {
+                return self.tasks[slot].error(EINVAL);
+            }
+            WaitKind::Inherit(owner)
         } else if semaphore {
             WaitKind::Semaphore(address)
         } else {
@@ -253,10 +274,42 @@ impl Kernel {
     }
 
     fn next_word_waiter(&self, physical: u32, semaphore: bool) -> Option<usize> {
+        let (_, inherited) = self.inherited_mutex_priorities();
         (0..self.slot_end)
             .filter(|&waiter| self.tasks[waiter].state == State::WaitingWord(physical)
                 && self.word_wait_order.semaphore(waiter) == semaphore)
-            .max_by_key(|&waiter| (self.tasks[waiter].scheduling.priority, self.word_wait_order.age(waiter)))
+            .max_by_key(|&waiter| {
+                (self.tasks[waiter].scheduling.priority.max(inherited[waiter]), self.word_wait_order.age(waiter))
+            })
+    }
+
+    pub(super) fn inherited_mutex_priorities(&self) -> (u32, [u8; MAX_TASKS]) {
+        let mut boosted = 0;
+        let mut priorities = [0; MAX_TASKS];
+        let mut waiters = self.word_wait_order.inheritance_waiters;
+        while waiters != 0 {
+            let donor = waiters.trailing_zeros() as usize;
+            waiters &= waiters - 1;
+            let priority = self.tasks[donor].scheduling.priority;
+            if priority == 0 { continue; }
+            let mut slot = donor;
+            // Each waiter has one outgoing edge. A complete walk can visit
+            // at most MAX_TASKS slots, including in the case of a cycle.
+            while self.word_wait_order.inheritance_waiters & (1 << slot) != 0
+                && matches!(self.tasks[slot].state, State::WaitingWord(_))
+            {
+                let owner = self.word_wait_order.inheritance_owners[slot];
+                let Some(next) = task_slot(owner) else { break };
+                let task = &self.tasks[next];
+                if task.pid != owner || !task.thread_alive() || priorities[next] >= priority {
+                    break;
+                }
+                boosted |= 1 << next;
+                priorities[next] = priority;
+                slot = next;
+            }
+        }
+        (boosted, priorities)
     }
 
     pub(super) fn wake_robust_waiters(&mut self, owner: u32) {
@@ -270,6 +323,7 @@ impl Kernel {
     }
 
     pub(super) fn finish_word_wait(&mut self, slot: usize, errno: u32) {
+        self.word_wait_order.inheritance_waiters &= !(1 << slot);
         self.clear_delay(slot);
         let task = &mut self.tasks[slot];
         if errno == 0 {
@@ -307,6 +361,39 @@ mod tests {
             kernel.cancellation_call(slot, CANCEL_TEST, 0);
             assert_eq!(kernel.tasks[slot].frame.payload()[0], 0);
         }
+    }
+
+    #[test]
+    fn mutex_priority_propagates_through_a_chain_and_expires_with_a_wait() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 6], 0);
+        let (owner, middle, high, competing) = (2, 3, 4, 5);
+        for slot in [middle, high] {
+            kernel.tasks[slot].process_id = kernel.tasks[owner].process_id;
+        }
+        kernel.set_scheduling(high, Scheduling::new(SCHED_FIFO, 20).unwrap(), false);
+        kernel.set_scheduling(competing, Scheduling::new(SCHED_FIFO, 10).unwrap(), false);
+        let mut resolve = |operation: BufferOperation<'_>| match operation {
+            BufferOperation::ResolveWord { address, physical, .. } => {
+                *physical = address;
+                Ok(())
+            }
+            _ => panic!("unexpected memory operation"),
+        };
+        for (waiter, target, address) in [(middle, owner, 0x1000), (high, middle, 0x2000)] {
+            let expected = kernel.tasks[target].pid | (1 << 31);
+            kernel.wait_word(waiter, address, [expected, MONOTONIC, if waiter == high { 100 } else { 200 }, 0], WAIT_INHERIT, &mut resolve);
+            assert_eq!(kernel.tasks[waiter].state, State::WaitingWord(address));
+        }
+        assert_eq!(kernel.realtime_next(), Some(owner));
+        kernel.sample_clock(100);
+        assert_eq!(kernel.tasks[high].frame.payload()[0], ETIMEDOUT);
+        kernel.tasks[high].state = State::Sleeping;
+        assert_eq!(kernel.realtime_next(), Some(competing));
+        let unrelated = kernel.tasks[owner].pid;
+        kernel.wait_word(competing, 0x1000, [unrelated, NO_DEADLINE, 0, 0], WAIT_INHERIT, &mut resolve);
+        assert_eq!(kernel.tasks[competing].frame.payload()[0], EINVAL);
+        assert_eq!(kernel.realtime_next(), Some(competing));
     }
 
     #[test]
