@@ -53,6 +53,27 @@ impl PtyTransfer {
 }
 
 impl PipeIo {
+    pub(super) fn check_pty_access<D: BlockDevice>(
+        self, files: &OpenFiles, fs: &mut FileSystem<'_, D>, caller: u32, deferred: bool,
+        control: fn(u32, Message) -> Result<Message, u32>,
+    ) -> Result<(), u32> {
+        use dcpu32_os_abi::terminal::{ACCESS, CHANGE, READ as READ_ACCESS, WRITE as WRITE_ACCESS};
+        let Self::Pty { index, transfer, .. } = self else { return Ok(()); };
+        let node = files.file_ref(index).node;
+        let Some(slave) = node.pty_slave() else { return Ok(()); };
+        let kind = match transfer {
+            PtyTransfer::Write => WRITE_ACCESS,
+            PtyTransfer::Flow(_) => CHANGE,
+            _ => READ_ACCESS,
+        };
+        let access = |kind| control(caller, [ACCESS, slave.number(), kind, u32::from(deferred)]);
+        let [check_stop, _, _, _] = access(kind)?;
+        if check_stop != 0 && fs.pty_attrs(node, None)?.c_lflag & crate::termios::TOSTOP != 0 {
+            access(CHANGE)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn completed_fifo_io(self, reply: Option<Message>) -> Option<(usize, End)> {
         let [errno, transferred, _, _] = reply?;
         if errno != 0 {
@@ -194,6 +215,21 @@ impl PipeState {
 
     pub(super) fn pty_deadline(&self) -> Option<u64> {
         self.pending.and(self.pty_timer.deadline)
+    }
+
+    pub(super) fn suspend_pty_timer(&mut self) {
+        self.pty_timer = ReadTimer::IDLE;
+    }
+
+    pub(super) fn stage_pty_write(
+        &mut self, io: PipeIo, operation: u32, copy_input: impl FnOnce(&mut [u8]) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        if let PipeIo::Pty { transfer: PtyTransfer::Write, count, .. } = io {
+            if operation != WRITE {
+                copy_input(&mut self.write.bytes[..count])?;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -343,7 +379,6 @@ impl PipeState {
 
     fn prepare_pty(
         &mut self, index: usize, file: FileDescription, nonblocking: bool, request: Message,
-        copy_input: impl FnOnce(&mut [u8]) -> Result<(), u32>,
     ) -> PipeRequest {
         let [header, _, lo, hi] = request;
         let op = header & 0xffff;
@@ -378,10 +413,6 @@ impl PipeState {
         if op == WRITE {
             self.write.bytes[..4].copy_from_slice(&lo.to_le_bytes());
             self.write.bytes[4..INLINE].copy_from_slice(&hi.to_le_bytes());
-        } else if matches!(transfer, PtyTransfer::Write) {
-            if let Err(errno) = copy_input(&mut self.write.bytes[..count]) {
-                return PipeRequest::Reply([errno, 0, 0, 0]);
-            }
         }
         PipeRequest::Io(PipeIo::Pty { index, transfer, count, nonblocking })
     }
@@ -413,7 +444,7 @@ impl PipeState {
                         });
                     }
                     let nonblocking = files.is_nonblocking(description);
-                    return self.prepare_pty(index, file, nonblocking, request, copy_input);
+                    return self.prepare_pty(index, file, nonblocking, request);
                 }
             }
         }

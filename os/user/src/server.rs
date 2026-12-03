@@ -723,6 +723,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         };
         match prepared {
             PipeRequest::Io(io) => {
+                if let Err(errno) = io.check_pty_access(&self.files, &mut self.fs, caller, false, self.terminal_control) {
+                    return Some([errno, 0, 0, 0]);
+                }
+                // A restart must retain the kernel's one-use input grant.
+                if let Err(errno) = transfer.pipe.stage_pty_write(io, operation, |bytes| copy_input(caller, bytes)) {
+                    return Some([errno, 0, 0, 0]);
+                }
                 let reply = transfer.pipe.submit(&mut process.descriptors, &mut self.files, &mut self.fs, io, self.scratch, self.poll_clock, |bytes| {
                     copy_output(caller, bytes)
                 });
@@ -1120,9 +1127,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 result
             };
             let reply = if let Some(io) = pending_stream {
-                let reply = transfer.pipe.resume(&mut process.descriptors, &mut self.files, &mut self.fs, self.scratch, self.poll_clock, |bytes| {
-                    copy(caller, bytes)
-                });
+                let reply = match io.check_pty_access(&self.files, &mut self.fs, caller, true, self.terminal_control) {
+                    Ok(()) => transfer.pipe.resume(&mut process.descriptors, &mut self.files, &mut self.fs,
+                        self.scratch, self.poll_clock, |bytes| copy(caller, bytes)),
+                    Err(crate::EAGAIN) => {
+                        transfer.pipe.suspend_pty_timer();
+                        continue;
+                    }
+                    Err(errno) => Some([errno, 0, 0, 0]),
+                };
                 if let Some((index, end)) = io.completed_fifo_io(reply) {
                     self.fs.record_fifo_io(self.files.file(index).node, end);
                 }
@@ -2786,6 +2799,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn set_window_size(&mut self, caller: u32, fd: u32, size: WinSize) -> Result<(), u32> {
         if let Some(node) = self.pty_description(fd)? {
+            self.check_pty_change(caller, node)?;
             return self.fs.pty_control(node, PtyControl::SetWindowSize(size)).map(|_| ());
         }
         self.check_terminal(fd)?;
@@ -2858,6 +2872,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(self.terminal.attrs)
     }
 
+    fn check_pty_change(&self, caller: u32, node: Node) -> Result<(), u32> {
+        use dcpu32_os_abi::terminal::{ACCESS, CHANGE};
+        if let Some(slave) = node.pty_slave() {
+            (self.terminal_control)(caller, [ACCESS, slave.number(), CHANGE, 0])?;
+        }
+        Ok(())
+    }
+
     fn set_attrs(
         &mut self,
         caller: u32,
@@ -2874,6 +2896,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         if let Some(node) = pty {
+            self.check_pty_change(caller, node)?;
             let previous = self.fs.pty_attrs(node, None)?;
             self.fs.pty_attrs(node, Some((action, attrs(previous)?)))?;
             return Ok(0);
@@ -2894,6 +2917,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn drain_terminal(&mut self, caller: u32, fd: u32) -> Result<u32, u32> {
         if let Some(node) = self.pty_description(fd)? {
+            self.check_pty_change(caller, node)?;
             return self.fs.pty_control(node, PtyControl::Drain);
         }
         self.check_terminal(fd)?;
@@ -2904,6 +2928,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn send_terminal_break(&mut self, caller: u32, fd: u32) -> Result<u32, u32> {
         if let Some(node) = self.pty_description(fd)? {
+            self.check_pty_change(caller, node)?;
             return self.fs.pty_control(node, PtyControl::SendBreak);
         }
         self.check_terminal(fd)?;
@@ -2920,6 +2945,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<u32, u32> {
         if let Some(node) = self.pty_description(fd)? {
+            self.check_pty_change(caller, node)?;
             return self.fs.pty_control(node, PtyControl::Flush { queue });
         }
         self.check_terminal(fd)?;

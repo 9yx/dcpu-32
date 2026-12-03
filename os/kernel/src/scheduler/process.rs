@@ -526,10 +526,13 @@ impl Kernel {
 
     pub(super) fn terminal_control(&mut self, [operation, terminal, group, reserved]: [u32; 4]) {
         use dcpu32_os_abi::terminal::{
-            ATTACH, DELIVER_EVENTS, EVENT_MASK, GET, HANGUP, INTERRUPT, QUIT, SET_FOREGROUND, SUSPEND,
+            ACCESS, ATTACH, DELIVER_EVENTS, EVENT_MASK, GET, HANGUP, INTERRUPT, QUIT, SET_FOREGROUND, SUSPEND,
             WINDOW_CHANGE,
         };
 
+        if operation == ACCESS {
+            return self.terminal_io_access(terminal, group, reserved);
+        }
         if reserved != 0 || (!matches!(operation, SET_FOREGROUND | DELIVER_EVENTS) && group != 0) {
             return self.tasks[SERVER].error(EINVAL);
         }
@@ -610,6 +613,46 @@ impl Kernel {
             terminal, session, foreground: task.membership.group,
         });
         Ok(())
+    }
+
+    fn terminal_io_access(&mut self, terminal: u32, kind: u32, deferred: u32) {
+        use dcpu32_os_abi::terminal::{CHANGE, READ, WRITE};
+        use super::EAGAIN;
+
+        if terminal == 0 || !matches!(kind, READ | WRITE | CHANGE) || deferred > 1 {
+            return self.tasks[SERVER].error(EINVAL);
+        }
+        let caller = if deferred == 0 {
+            let Some(slot) = self.transaction_owner() else { return; };
+            slot
+        } else {
+            let pid = self.tasks[SERVER].frame.regs[super::A];
+            let Some(slot) = task_slot(pid).filter(|&slot| {
+                let task = &self.tasks[slot];
+                task.pid == pid && matches!(task.state, State::DeferredReply { .. })
+                    && !task.stopped && self.deferred_interrupts & (1 << slot) == 0
+            }) else {
+                return self.tasks[SERVER].error(EAGAIN);
+            };
+            slot
+        };
+        let member = self.tasks[caller].membership;
+        let background = task_slot(member.session).and_then(|slot| self.terminal_sessions[slot])
+            .is_some_and(|entry| entry.session == member.session && entry.terminal == terminal
+                && entry.foreground != member.group);
+        let result = if !background {
+            Ok(0)
+        } else if kind == WRITE {
+            Ok(1)
+        } else {
+            let signal = if kind == READ { SIGTTIN } else { SIGTTOU };
+            self.background_terminal_access(caller, signal).map(|()| 0)
+        };
+        match result {
+            Ok(value) => self.tasks[SERVER].frame.complete(0, 0, [value, 0, 0, 0]),
+            Err(RESTART_DEFERRED) if deferred != 0 => self.tasks[SERVER].error(EAGAIN),
+            Err(error) => self.tasks[SERVER].error(error),
+        }
     }
 
     pub(super) fn end_terminal_session(&mut self, slot: usize, resume_foreground: bool) {

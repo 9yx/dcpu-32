@@ -43,6 +43,67 @@ static void *check_slave_name(void *payload) {
         ? payload : NULL;
 }
 
+static void check_background_pty(int slave, int alias) {
+    struct termios original, attrs;
+    CHECK(tcgetattr(slave, &original) == 0);
+    attrs = original;
+    attrs.c_lflag &= ~TOSTOP;
+    CHECK(tcsetattr(slave, TCSANOW, &attrs) == 0);
+    int ready[2], go[2];
+    CHECK(pipe(ready) == 0 && pipe(go) == 0);
+    pid_t job = fork();
+    CHECK(job >= 0);
+    if (job == 0) {
+        CHECK(close(ready[0]) == 0 && close(go[1]) == 0);
+        CHECK(setpgid(0, 0) == 0);
+        CHECK(signal(SIGTTIN, SIG_IGN) != SIG_ERR);
+        char byte;
+        CHECK(read(slave, &byte, 1) == -1 && errno == EIO);
+        CHECK(signal(SIGTTIN, SIG_DFL) != SIG_ERR);
+
+        CHECK(write(alias, "w", 1) == 1);
+        CHECK(tcdrain(slave) == 0);
+        CHECK(write(ready[1], "s", 1) == 1 && read(go[0], &byte, 1) == 1);
+
+        sigset_t blocked;
+        CHECK(sigemptyset(&blocked) == 0 && sigaddset(&blocked, SIGTTOU) == 0);
+        CHECK(sigprocmask(SIG_BLOCK, &blocked, NULL) == 0);
+        CHECK(write(alias, "i", 1) == 1);
+        CHECK(sigprocmask(SIG_UNBLOCK, &blocked, NULL) == 0);
+        char output = 'b';
+        const struct iovec write_vec = { .iov_base = &output, .iov_len = 1 };
+        CHECK(writev(alias, &write_vec, 1) == 1);
+
+        CHECK(write(ready[1], "r", 1) == 1);
+        struct iovec vec = { .iov_base = &byte, .iov_len = 1 };
+        CHECK(readv(slave, &vec, 1) == 1 && byte == 'f');
+        _Exit(0);
+    }
+
+    CHECK(close(ready[1]) == 0 && close(go[0]) == 0);
+    int status;
+    CHECK(waitpid(job, &status, WUNTRACED) == job && WIFSTOPPED(status) && WSTOPSIG(status) == SIGTTOU);
+    attrs.c_lflag |= TOSTOP;
+    CHECK(tcsetattr(slave, TCSANOW, &attrs) == 0);
+    CHECK(signal(SIGTTOU, SIG_IGN) != SIG_ERR);
+    CHECK(tcsetpgrp(slave, job) == 0 && kill(job, SIGCONT) == 0);
+    char ready_byte;
+    CHECK(read(ready[0], &ready_byte, 1) == 1 && ready_byte == 's');
+    CHECK(tcsetpgrp(slave, getpgrp()) == 0 && write(go[1], "g", 1) == 1 && close(go[1]) == 0);
+    CHECK(waitpid(job, &status, WUNTRACED) == job && WIFSTOPPED(status) && WSTOPSIG(status) == SIGTTOU);
+    CHECK(tcsetpgrp(slave, job) == 0 && kill(job, SIGCONT) == 0);
+    CHECK(read(ready[0], &ready_byte, 1) == 1 && ready_byte == 'r' && close(ready[0]) == 0);
+    const struct timespec delay = {0, 20000000};
+    CHECK(nanosleep(&delay, NULL) == 0);
+    CHECK(tcsetpgrp(slave, getpgrp()) == 0);
+    CHECK(waitpid(job, &status, WUNTRACED) == job && WIFSTOPPED(status) && WSTOPSIG(status) == SIGTTIN);
+    CHECK(tcsetpgrp(slave, job) == 0 && kill(job, SIGCONT) == 0);
+    CHECK(write(alias, "d", 1) == 1);
+    CHECK(waitpid(job, &status, 0) == job && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(tcsetpgrp(slave, getpgrp()) == 0);
+    CHECK(tcsetattr(slave, TCSANOW, &original) == 0);
+}
+
 static void check_controlling_pty(void) {
     int master = posix_openpt(O_RDWR | O_NOCTTY);
     CHECK(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
@@ -69,6 +130,7 @@ static void check_controlling_pty(void) {
         CHECK(tcgetsid(alias) == getsid(0));
         CHECK(tcsetpgrp(alias, getppid()) == -1 && errno == EPERM);
         CHECK(tcsetpgrp(alias, 0) == -1 && errno == EINVAL);
+        check_background_pty(slave, alias);
         struct termios attrs;
         CHECK(tcgetattr(slave, &attrs) == 0);
         attrs.c_lflag |= ISIG | ICANON | NOFLSH;
@@ -124,6 +186,10 @@ static void check_controlling_pty(void) {
 
     CHECK(close(resume[0]) == 0);
     char byte;
+    const char progress[] = "wibd";
+    for (unsigned index = 0; index < sizeof progress - 1; index++)
+        CHECK(read(master, &byte, 1) == 1 && byte == progress[index]);
+    CHECK(write(master, "f", 1) == 1);
     CHECK(read(master, &byte, 1) == 1 && byte == 't');
     const struct winsize window = { .ws_row = 57, .ws_col = 96 };
     CHECK(tcsetwinsize(master, &window) == 0);

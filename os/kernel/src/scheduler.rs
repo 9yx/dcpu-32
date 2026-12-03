@@ -3494,6 +3494,43 @@ mod tests {
     }
 
     #[test]
+    fn pty_access_rechecks_a_deferred_reader_when_the_foreground_changes() {
+        use dcpu32_os_abi::signal::{SIGCONT, SIGTTOU, SIG_IGN};
+        use dcpu32_os_abi::terminal::{ACCESS, ATTACH, CONTROL, READ, SET_FOREGROUND};
+        let mut kernel = boot();
+        let (shell, session) = fork(&mut kernel, CLIENT);
+        run(&mut kernel, shell, SETSID, 0, [0; 4]);
+        let (worker, job) = fork(&mut kernel, shell);
+        run(&mut kernel, shell, SETPGID, job, [job, 0, 0, 0]);
+        run(&mut kernel, shell, SIGACTION, SIGTTOU as u32, [SIG_IGN, 0, 0, 0]);
+        run(&mut kernel, shell, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, CONTROL, session, [ATTACH, 9, 0, 0]);
+        run(&mut kernel, SERVER, CONTROL, session, [SET_FOREGROUND, 9, job, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut kernel, SERVER, 3, session, [0; 4]);
+
+        run(&mut kernel, worker, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, CONTROL, job, [ACCESS, 9, READ, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut kernel, SERVER, DEFER_REPLY, job, [0; 4]);
+
+        run(&mut kernel, shell, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, CONTROL, session, [SET_FOREGROUND, 9, session, 0]);
+        run(&mut kernel, SERVER, CONTROL, job, [ACCESS, 9, READ, 1]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EAGAIN);
+        assert!(kernel.tasks[worker].stopped);
+        assert!(matches!(kernel.tasks[worker].state, State::DeferredReply { .. }));
+        run(&mut kernel, SERVER, CONTROL, session, [SET_FOREGROUND, 9, job, 0]);
+        run(&mut kernel, SERVER, 3, session, [0; 4]);
+        run(&mut kernel, shell, KILL, job, [SIGCONT as u32, 0, 0, 0]);
+        run(&mut kernel, SERVER, CONTROL, job, [ACCESS, 9, READ, 1]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+    }
+
+    #[test]
     fn terminal_control_authenticates_the_session_and_releases_it_on_exit() {
         use dcpu32_os_abi::terminal::{ATTACH, CONTROL, GET};
         let mut kernel = boot();
