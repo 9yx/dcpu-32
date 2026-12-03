@@ -132,6 +132,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "pax"
+test = false
+bench = false
+
+[[bin]]
 name = "ipcrm"
 test = false
 bench = false

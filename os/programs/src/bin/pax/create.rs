@@ -1,0 +1,327 @@
+//! Walk source trees and write archives without publishing incomplete output.
+use super::{
+    NAME, Options,
+    extract::clean,
+    stream::{Fd, Writer},
+    tar::{self, Kind, Member, Reader},
+};
+use alloc::{collections::BTreeMap, vec::Vec};
+use dcpu32_programs::io::diagnostic;
+use dcpu32_user::{
+    EINVAL, ELOOP, ENOENT, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, PATH_MAX,
+    current_umask,
+    dirent::DirEntry,
+    fchmod, fstat, fsync, futimens, lstat, open, read_dir, readlink, realpath, rename, stat,
+    stat::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Stat, Timespec},
+    temporary::mkstemp,
+    unlink,
+};
+
+pub(super) type Identity = (u32, u64);
+
+pub(super) fn identity(stat: &Stat) -> Identity {
+    (stat.st_dev, stat.st_ino)
+}
+
+enum Task {
+    Visit(Vec<u8>, Vec<u8>),
+    Leave,
+}
+
+pub(super) struct Walker<'a> {
+    options: &'a Options,
+    seen: BTreeMap<Identity, Vec<u8>>,
+    excluded: [Option<Identity>; 2],
+    pub failed: bool,
+}
+
+impl<'a> Walker<'a> {
+    pub fn new(options: &'a Options, excluded: [Option<Identity>; 2]) -> Self {
+        Self {
+            options,
+            seen: BTreeMap::new(),
+            excluded,
+            failed: false,
+        }
+    }
+
+    pub fn walk(
+        &mut self,
+        root: &[u8],
+        emit: &mut impl FnMut(&Member, Option<i32>, Identity) -> Result<bool, u32>,
+    ) -> Result<(), u32> {
+        let name = match clean(root, true) {
+            Ok(name) => name,
+            Err(_) => {
+                self.error(root, b"cannot use pathname as an archive member");
+                return Ok(());
+            }
+        };
+        let mut tasks = alloc::vec![Task::Visit(root.to_vec(), name)];
+        let mut parents = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Visit(path, name) => {
+                    self.entry(&path, &name, &mut tasks, &mut parents, emit)?
+                }
+                Task::Leave => {
+                    parents.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn entry(
+        &mut self,
+        path: &[u8],
+        name: &[u8],
+        tasks: &mut Vec<Task>,
+        parents: &mut Vec<Identity>,
+        emit: &mut impl FnMut(&Member, Option<i32>, Identity) -> Result<bool, u32>,
+    ) -> Result<(), u32> {
+        let root_dev = parents.first().map(|id| id.0);
+        let follow = self.options.follow_all || self.options.follow_operand && root_dev.is_none();
+        let info = match if follow { stat(path) } else { lstat(path) } {
+            Ok(info) => info,
+            Err(_) => {
+                self.error(path, b"cannot stat source member");
+                return Ok(());
+            }
+        };
+        if self.excluded.contains(&Some(identity(&info)))
+            || self.options.one_device && root_dev.is_some_and(|dev| dev != info.st_dev)
+        {
+            return Ok(());
+        }
+        let kind = match info.st_mode & S_IFMT {
+            S_IFREG => Kind::File,
+            S_IFDIR => Kind::Directory,
+            S_IFLNK => Kind::Symlink,
+            S_IFIFO => Kind::Fifo,
+            _ => {
+                self.error(path, b"unsupported source file type");
+                return Ok(());
+            }
+        };
+        let mut member = Member {
+            name: name.to_vec(),
+            kind,
+            target: Vec::new(),
+            size: 0,
+            mode: info.st_mode & 0o7777,
+            uid: info.st_uid,
+            gid: info.st_gid,
+            mtime: info.st_mtim,
+            atime: Some(info.st_atim),
+        };
+        let mut source = None;
+        if kind == Kind::File {
+            if let Some(target) = self.seen.get(&identity(&info)) {
+                member.kind = Kind::Hardlink;
+                member.target.clone_from(target);
+            } else {
+                let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | if follow { 0 } else { O_NOFOLLOW };
+                let Ok(fd) = open(path, flags).map(Fd) else {
+                    self.error(path, b"cannot open source member");
+                    return Ok(());
+                };
+                if !fstat(fd.0).is_ok_and(|opened| identity(&opened) == identity(&info)) {
+                    self.error(path, b"source member changed during traversal");
+                    return Ok(());
+                }
+                member.size = u64::try_from(info.st_size).map_err(|_| EINVAL)?;
+                source = Some(fd);
+            }
+        } else if kind == Kind::Symlink {
+            let mut buffer = [0; PATH_MAX];
+            let Ok(length) = readlink(path, &mut buffer) else {
+                self.error(path, b"cannot read symbolic link");
+                return Ok(());
+            };
+            member.target.extend_from_slice(&buffer[..length]);
+        } else if kind == Kind::Directory && parents.contains(&identity(&info)) {
+            diagnostic(NAME, path, b"directory cycle");
+            return Err(ELOOP);
+        }
+        if emit(&member, source.as_ref().map(|fd| fd.0), identity(&info))?
+            && member.kind == Kind::File
+            && info.st_nlink > 1
+        {
+            self.seen.insert(identity(&info), member.name);
+        }
+        if let Some(fd) = source {
+            if self.options.reset_atime
+                && futimens(
+                    fd.0,
+                    Some([
+                        info.st_atim,
+                        Timespec::new(0, dcpu32_user::stat::UTIME_OMIT),
+                    ]),
+                )
+                .is_err()
+            {
+                self.error(path, b"cannot restore source access time");
+            }
+        }
+
+        if kind == Kind::Directory && !self.options.directory_only {
+            let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | if follow { 0 } else { O_NOFOLLOW };
+            let Ok(dir) = open(path, flags).map(Fd) else {
+                self.error(path, b"cannot open source directory");
+                return Ok(());
+            };
+            if !fstat(dir.0).is_ok_and(|opened| identity(&opened) == identity(&info)) {
+                self.error(path, b"source directory changed during traversal");
+                return Ok(());
+            }
+            parents.push(identity(&info));
+            tasks.push(Task::Leave);
+            let start = tasks.len();
+            let mut entries = [DirEntry::EMPTY; 8];
+            loop {
+                let count = read_dir(dir.0, &mut entries, 0)?;
+                if count == 0 {
+                    break;
+                }
+                for entry in &entries[..count] {
+                    let child = entry.name();
+                    if matches!(child, b"." | b"..") {
+                        continue;
+                    }
+                    let source = join(path, child);
+                    let destination = if name == b"." {
+                        child.to_vec()
+                    } else {
+                        join(name, child)
+                    };
+                    tasks.push(Task::Visit(source, destination));
+                }
+            }
+            tasks[start..].reverse();
+            if self.options.reset_atime
+                && futimens(
+                    dir.0,
+                    Some([
+                        info.st_atim,
+                        Timespec::new(0, dcpu32_user::stat::UTIME_OMIT),
+                    ]),
+                )
+                .is_err()
+            {
+                self.error(path, b"cannot restore source access time");
+            }
+        }
+        Ok(())
+    }
+
+    fn error(&mut self, path: &[u8], message: &[u8]) {
+        diagnostic(NAME, path, message);
+        self.failed = true;
+    }
+}
+
+fn join(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    if parent.ends_with(b"/") {
+        [parent, name].concat()
+    } else {
+        [parent, b"/", name].concat()
+    }
+}
+
+pub(super) struct ArchiveFile {
+    pub fd: Fd,
+    destination: Vec<u8>,
+    temporary: Vec<u8>,
+    pub excludes: [Option<Identity>; 2],
+    mode: u32,
+}
+
+impl ArchiveFile {
+    pub fn new(path: &[u8]) -> Result<Self, u32> {
+        let (parent, name) = match path.iter().rposition(|&byte| byte == b'/') {
+            Some(0) => (b"/".as_slice(), &path[1..]),
+            Some(split) => (&path[..split], &path[split + 1..]),
+            None => (b".".as_slice(), path),
+        };
+        if matches!(name, b"" | b"." | b"..") {
+            return Err(EINVAL);
+        }
+        let mut root = [0; PATH_MAX];
+        let root = realpath(parent, &mut root)?;
+        let destination = join(root, name);
+        let old = match lstat(&destination) {
+            Ok(info) => Some(info),
+            Err(ENOENT) => None,
+            Err(error) => return Err(error),
+        };
+        let mode = old
+            .filter(|info| info.st_mode & S_IFMT == S_IFREG)
+            .map_or(0o666 & !current_umask()?, |info| info.st_mode & 0o777);
+        let mut temporary = join(root, b".pax.XXXXXX");
+        let fd = Fd(mkstemp(&mut temporary)?);
+        let new = match fstat(fd.0) {
+            Ok(info) => info,
+            Err(error) => {
+                let _ = unlink(&temporary);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            fd,
+            destination,
+            temporary,
+            excludes: [Some(identity(&new)), old.map(|info| identity(&info))],
+            mode,
+        })
+    }
+
+    pub fn append(&self, writer: &mut Writer) -> Result<BTreeMap<Vec<u8>, Timespec>, u32> {
+        let mut times = BTreeMap::new();
+        let fd = match open(&self.destination, O_RDONLY | O_CLOEXEC | O_NONBLOCK) {
+            Ok(fd) => Fd(fd),
+            Err(ENOENT) => return Ok(times),
+            Err(error) => return Err(error),
+        };
+        if fstat(fd.0)?.st_mode & S_IFMT != S_IFREG {
+            return Err(EINVAL);
+        }
+        let mut reader = Reader::new(fd.0);
+        while let Some(member) = reader.header()? {
+            reader.payload(member.size, None)?;
+            if let Ok(name) = clean(&member.name, false) {
+                times.insert(name, member.mtime);
+            }
+        }
+        if reader.has_global {
+            return Err(EINVAL);
+        }
+        // Keep only the original records, excluding the end marker and padding.
+        dcpu32_user::lseek(fd.0, 0, dcpu32_user::SEEK_SET)?;
+        writer.payload(fd.0, reader.offset)?;
+        Ok(times)
+    }
+
+    pub fn publish(mut self) -> Result<(), u32> {
+        fchmod(self.fd.0, self.mode)?;
+        fsync(self.fd.0)?;
+        core::mem::replace(&mut self.fd, Fd(-1)).close()?;
+        rename(&self.temporary, &self.destination)?;
+        self.temporary.clear();
+        Ok(())
+    }
+}
+
+impl Drop for ArchiveFile {
+    fn drop(&mut self) {
+        if !self.temporary.is_empty() {
+            let _ = unlink(&self.temporary);
+        }
+    }
+}
+
+pub(super) fn finish(mut writer: Writer) -> Result<(), u32> {
+    writer.bytes(&tar::ZERO)?;
+    writer.bytes(&tar::ZERO)?;
+    writer.finish()
+}

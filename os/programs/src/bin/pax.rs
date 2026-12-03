@@ -1,0 +1,370 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+#[path = "pax/create.rs"]
+mod create;
+#[path = "pax/extract.rs"]
+mod extract;
+#[path = "common/lines.rs"]
+#[allow(dead_code)]
+mod lines;
+#[path = "pax/stream.rs"]
+mod stream;
+#[path = "pax/tar.rs"]
+mod tar;
+
+use alloc::{collections::BTreeMap, format, vec, vec::Vec};
+use create::{ArchiveFile, Walker, identity};
+use dcpu32_programs::{
+    io::{diagnostic, write_all},
+    listing::permissions,
+    startup::Startup,
+};
+use dcpu32_user::{EINVAL, EIO, O_CLOEXEC, O_RDONLY, fstat, open, pattern::fnmatch, stat};
+use extract::Extractor;
+use stream::{Fd, Writer};
+use tar::{Kind, Member, Reader};
+
+dcpu32_programs::entry!(run);
+
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
+const NAME: &[u8] = b"pax";
+
+#[derive(Default)]
+struct Options {
+    read: bool,
+    write: bool,
+    append: bool,
+    archive: Option<Vec<u8>>,
+    block: usize,
+    invert: bool,
+    first: bool,
+    verbose: bool,
+    follow_operand: bool,
+    follow_all: bool,
+    one_device: bool,
+    directory_only: bool,
+    reset_atime: bool,
+    keep: bool,
+    update: bool,
+    owner: bool,
+    mode: bool,
+    atime: bool,
+    mtime: bool,
+}
+
+impl Options {
+    fn parse<'a>(
+        mut args: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<(Self, Vec<&'a [u8]>), &'static [u8]> {
+        let mut options = Self {
+            block: 10_240,
+            atime: true,
+            mtime: true,
+            ..Self::default()
+        };
+        let mut operands = Vec::new();
+        while let Some(arg) = args.next() {
+            if arg == b"--" {
+                operands.extend(args);
+                break;
+            }
+            if arg.len() < 2 || arg[0] != b'-' {
+                operands.push(arg);
+                continue;
+            }
+            for (index, &flag) in arg[1..].iter().enumerate() {
+                match flag {
+                    b'r' => options.read = true,
+                    b'w' => options.write = true,
+                    b'a' => options.append = true,
+                    b'c' => options.invert = true,
+                    b'd' => options.directory_only = true,
+                    b'k' => options.keep = true,
+                    b'n' => options.first = true,
+                    b't' => options.reset_atime = true,
+                    b'u' => options.update = true,
+                    b'v' => options.verbose = true,
+                    b'H' => {
+                        options.follow_operand = true;
+                        options.follow_all = false;
+                    }
+                    b'L' => options.follow_all = true,
+                    b'X' => options.one_device = true,
+                    b'f' | b'b' | b'x' | b'p' => {
+                        let rest = &arg[index + 2..];
+                        let value = if rest.is_empty() {
+                            args.next().ok_or(b"missing option argument".as_slice())?
+                        } else {
+                            rest
+                        };
+                        match flag {
+                            b'f' => options.archive = Some(value.to_vec()),
+                            b'b' => {
+                                options.block = block_size(value)
+                                    .ok_or(b"invalid USTAR block size".as_slice())?
+                            }
+                            b'x' if value != b"ustar" => {
+                                return Err(b"only USTAR output is supported");
+                            }
+                            b'p' => {
+                                for &attribute in value {
+                                    match attribute {
+                                        b'a' => options.atime = false,
+                                        b'm' => options.mtime = false,
+                                        b'o' => options.owner = true,
+                                        b'p' => options.mode = true,
+                                        b'e' => {
+                                            options.atime = true;
+                                            options.mtime = true;
+                                            options.owner = true;
+                                            options.mode = true;
+                                        }
+                                        _ => return Err(b"invalid preservation option"),
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
+                    _ => return Err(b"unsupported option"),
+                }
+            }
+        }
+        let named = options.archive.as_deref().is_some_and(|path| path != b"-");
+        if options.append && (!named || !options.write || options.read) {
+            return Err(b"append requires -w and a named archive");
+        }
+        if options.read && options.write && options.archive.is_some() {
+            return Err(b"copy mode takes a destination directory instead of -f");
+        }
+        Ok((options, operands))
+    }
+}
+
+fn block_size(value: &[u8]) -> Option<usize> {
+    let (digits, scale) = match value.last()? {
+        b'b' => (&value[..value.len() - 1], 512),
+        b'k' => (&value[..value.len() - 1], 1024),
+        _ => (value, 1),
+    };
+    let number = core::str::from_utf8(digits)
+        .ok()?
+        .parse::<usize>()
+        .ok()?
+        .checked_mul(scale)?;
+    (number != 0 && number <= 32_256 && number % tar::BLOCK == 0).then_some(number)
+}
+
+fn run(start: &Startup<'_>) -> i32 {
+    let (options, mut operands) = match Options::parse(start.operands()) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            diagnostic(NAME, b"", message);
+            return 1;
+        }
+    };
+    let result = match (options.read, options.write) {
+        (true, true) => match operands.pop() {
+            Some(destination) => copy_tree(&options, &operands, destination),
+            None => {
+                diagnostic(NAME, b"", b"missing destination directory");
+                return 1;
+            }
+        },
+        (_, true) => write_archive(&options, &operands),
+        (_, false) => read_archive(&options, &operands),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            diagnostic(
+                NAME,
+                options.archive.as_deref().unwrap_or(b""),
+                format!("operation failed (errno {error})").as_bytes(),
+            );
+            1
+        }
+    }
+}
+
+fn print_name(fd: i32, name: &[u8]) -> Result<(), u32> {
+    write_all(fd, name)?;
+    write_all(fd, b"\n")
+}
+
+fn list(member: &Member, verbose: bool) -> Result<(), u32> {
+    if verbose {
+        let kind = match member.kind {
+            Kind::Directory => dcpu32_user::stat::S_IFDIR,
+            Kind::Symlink => dcpu32_user::stat::S_IFLNK,
+            Kind::Fifo => dcpu32_user::stat::S_IFIFO,
+            _ => dcpu32_user::stat::S_IFREG,
+        };
+        write_all(1, &permissions(kind | member.mode))?;
+        write_all(
+            1,
+            format!(
+                " {} {} {} {} ",
+                member.uid, member.gid, member.size, member.mtime.tv_sec
+            )
+            .as_bytes(),
+        )?;
+        if matches!(member.kind, Kind::Symlink | Kind::Hardlink) {
+            write_all(1, &member.name)?;
+            write_all(
+                1,
+                if member.kind == Kind::Symlink {
+                    b" -> "
+                } else {
+                    b" == "
+                },
+            )?;
+            return print_name(1, &member.target);
+        }
+    }
+    print_name(1, &member.name)
+}
+
+fn read_archive(options: &Options, patterns: &[&[u8]]) -> Result<(), u32> {
+    let input = match options.archive.as_deref() {
+        Some(path) if path != b"-" => Some(Fd(open(path, O_RDONLY | O_CLOEXEC)?)),
+        _ => None,
+    };
+    let mut reader = Reader::new(input.as_ref().map_or(0, |fd| fd.0));
+    let mut extractor = if options.read {
+        Some(Extractor::new(b".", options)?)
+    } else {
+        None
+    };
+    let mut matched = vec![false; patterns.len()];
+    let mut directories = Vec::<Vec<u8>>::new();
+    while let Some(member) = reader.header()? {
+        let name = member.name.strip_suffix(b"/").unwrap_or(&member.name);
+        let mut selected = patterns.is_empty();
+        for (index, pattern) in patterns.iter().enumerate() {
+            if (!options.first || !matched[index])
+                && (fnmatch(pattern, name, 0)
+                    || name
+                        .strip_prefix(b"./")
+                        .is_some_and(|plain| fnmatch(pattern, plain, 0)))
+            {
+                selected = true;
+                matched[index] = true;
+                if !options.directory_only && member.kind == Kind::Directory {
+                    directories.push([name, b"/"].concat());
+                }
+            }
+        }
+        selected |= directories.iter().any(|dir| name.starts_with(dir));
+        if selected == options.invert {
+            reader.payload(member.size, None)?;
+        } else if let Some(extractor) = &mut extractor {
+            if options.verbose {
+                print_name(2, &member.name)?;
+            }
+            extractor.receive(&member, None, |fd| reader.payload(member.size, fd))?;
+        } else {
+            list(&member, options.verbose)?;
+            reader.payload(member.size, None)?;
+        }
+    }
+    let mut failed = false;
+    for (pattern, found) in patterns.iter().zip(matched) {
+        if !found {
+            diagnostic(NAME, pattern, b"pattern did not match");
+            failed = true;
+        }
+    }
+    if let Some(mut extractor) = extractor {
+        extractor.finish();
+        failed |= extractor.failed;
+    }
+    if failed { Err(EIO) } else { Ok(()) }
+}
+
+fn paths(operands: &[&[u8]], mut visit: impl FnMut(&[u8]) -> Result<(), u32>) -> Result<(), u32> {
+    if operands.is_empty() {
+        return lines::for_each_line(0, visit);
+    }
+    for path in operands {
+        visit(path)?;
+    }
+    Ok(())
+}
+
+fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
+    let output = options
+        .archive
+        .as_deref()
+        .filter(|&path| path != b"-")
+        .map(ArchiveFile::new)
+        .transpose()?;
+    let mut writer = Writer::new(output.as_ref().map_or(1, |file| file.fd.0), options.block);
+    let mut times = BTreeMap::new();
+    if let Some(file) = &output {
+        if options.append {
+            times = file.append(&mut writer)?;
+        }
+    }
+    let excluded = output.as_ref().map_or_else(
+        || [fstat(1).ok().map(|info| identity(&info)), None],
+        |file| file.excludes,
+    );
+    let mut walker = Walker::new(options, excluded);
+    paths(operands, |path| {
+        walker.walk(path, &mut |member, source, _| {
+            if options.update
+                && times.get(&member.name).is_some_and(|old| {
+                    (member.mtime.tv_sec, member.mtime.tv_nsec) <= (old.tv_sec, old.tv_nsec)
+                })
+            {
+                return Ok(false);
+            }
+            tar::write(&mut writer, member, source).inspect_err(|_| {
+                diagnostic(NAME, &member.name, b"cannot write USTAR member");
+            })?;
+            if options.verbose {
+                print_name(2, &member.name)?;
+            }
+            Ok(true)
+        })
+    })?;
+    create::finish(writer)?;
+    if walker.failed {
+        return Err(EIO);
+    }
+    if let Some(file) = output {
+        file.publish()?;
+    }
+    Ok(())
+}
+
+fn copy_tree(options: &Options, operands: &[&[u8]], destination: &[u8]) -> Result<(), u32> {
+    let mut extractor = Extractor::new(destination, options)?;
+    let mut walker = Walker::new(options, [Some(identity(&stat(destination)?)), None]);
+    paths(operands, |path| {
+        walker.walk(path, &mut |member, source, id| {
+            extractor.receive(member, Some(id), |out| match (source, out) {
+                (Some(source), Some(out)) => stream::copy(source, Some(out), member.size),
+                (_, Some(_)) => Err(EINVAL),
+                (_, None) => Ok(()),
+            })?;
+            if options.verbose {
+                print_name(2, &member.name)?;
+            }
+            Ok(true)
+        })
+    })?;
+    extractor.finish();
+    if extractor.failed || walker.failed {
+        Err(EIO)
+    } else {
+        Ok(())
+    }
+}
