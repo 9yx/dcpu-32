@@ -113,26 +113,53 @@ enum Invocation<'a> {
     Stdin(bool),
 }
 
-fn apply_short_options(
-    word: &[u8], noclobber: &mut bool, noglob: &mut bool, errexit: &mut bool, nounset: &mut bool,
-) -> bool {
-    let [sign @ (b'-' | b'+'), flags @ ..] = word else { return false };
-    if flags.is_empty() || !flags.iter().all(|flag| matches!(flag, b'C' | b'e' | b'f' | b'u')) {
-        return false;
+#[derive(Default)]
+struct ShortOptions {
+    allexport: bool,
+    noclobber: bool,
+    errexit: bool,
+    noglob: bool,
+    nounset: bool,
+}
+
+impl ShortOptions {
+    const FLAGS: &'static [u8] = b"aCefu";
+
+    fn apply(&mut self, word: &[u8]) -> bool {
+        let [sign @ (b'-' | b'+'), flags @ ..] = word else { return false };
+        if flags.is_empty() || !flags.iter().all(|flag| Self::FLAGS.contains(flag)) {
+            return false;
+        }
+        for &flag in flags {
+            self.set(flag, *sign == b'-');
+        }
+        true
     }
-    if flags.contains(&b'C') {
-        *noclobber = *sign == b'-';
+
+    fn set(&mut self, flag: u8, enabled: bool) {
+        let option = match flag {
+            b'a' => &mut self.allexport,
+            b'C' => &mut self.noclobber,
+            b'e' => &mut self.errexit,
+            b'f' => &mut self.noglob,
+            b'u' => &mut self.nounset,
+            _ => unreachable!("validated short shell option"),
+        };
+        *option = enabled;
     }
-    if flags.contains(&b'e') {
-        *errexit = *sign == b'-';
+
+    fn set_named(&mut self, name: &[u8], enabled: bool) -> bool {
+        let flag = match name {
+            b"allexport" => b'a',
+            b"noclobber" => b'C',
+            b"errexit" => b'e',
+            b"noglob" => b'f',
+            b"nounset" => b'u',
+            _ => return false,
+        };
+        self.set(flag, enabled);
+        true
     }
-    if flags.contains(&b'f') {
-        *noglob = *sign == b'-';
-    }
-    if flags.contains(&b'u') {
-        *nounset = *sign == b'-';
-    }
-    true
 }
 
 fn prepare_stdin() -> Result<(), u32> {
@@ -158,24 +185,21 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         return wordexp::run(environment, args);
     }
     let initial_name = start.name().unwrap_or(NAME);
-    let mut noclobber = false;
-    let mut noglob = false;
+    let mut short = ShortOptions::default();
     let mut pipefail = false;
-    let mut errexit = false;
-    let mut nounset = false;
     let mut pass = InputPass::Execute;
     let mut command_mode = false;
     while let Some(flag) = args.peek().copied() {
-        if apply_short_options(flag, &mut noclobber, &mut noglob, &mut errexit, &mut nounset) {
+        if short.apply(flag) {
             args.next();
             continue;
         }
         if let Some(flags) = flag.strip_prefix(b"-").filter(|flags| {
             flags.iter().filter(|&&flag| flag == b'c').count() == 1
-                && flags.iter().all(|flag| matches!(flag, b'C' | b'e' | b'f' | b'u' | b'c'))
+                && flags.iter().all(|flag| *flag == b'c' || ShortOptions::FLAGS.contains(flag))
         }) {
             for &flag in flags.iter().filter(|&&flag| flag != b'c') {
-                apply_short_options(&[b'-', flag], &mut noclobber, &mut noglob, &mut errexit, &mut nounset);
+                short.set(flag, true);
             }
             args.next();
             command_mode = true;
@@ -191,12 +215,9 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         }
         args.next();
         match args.next() {
-            Some(b"noclobber") => noclobber = flag == b"-o",
             Some(b"noexec") => pass = if flag == b"-o" { InputPass::Validate } else { InputPass::Execute },
             Some(b"pipefail") => pipefail = flag == b"-o",
-            Some(b"errexit") => errexit = flag == b"-o",
-            Some(b"nounset") => nounset = flag == b"-o",
-            Some(b"noglob") => noglob = flag == b"-o",
+            Some(name) if short.set_named(name, flag == b"-o") => (),
             _ => return usage(),
         }
     }
@@ -246,14 +267,15 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
             let _ = variables.unset(b"PWD");
         }
     }
+    variables.allexport = short.allexport;
     let mut jobs = STORAGE.jobs.borrow_mut();
     let mut shell = Shell {
         variables, status: 0,
-        noclobber,
-        noglob,
+        noclobber: short.noclobber,
+        noglob: short.noglob,
         pipefail,
-        errexit,
-        nounset,
+        errexit: short.errexit,
+        nounset: short.nounset,
         testing_status: false,
         status_tested: false,
         terminal: None,
@@ -295,7 +317,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-Cefu] [-n] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
+    diagnostic(NAME, b"", b"usage: sh [-aCefu] [-n] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
@@ -330,6 +352,7 @@ struct Shell<'a> {
 
 impl Shell<'_> {
     fn expansion<'s>(&'s mut self, evaluate: bool, edits: Option<&'s mut Edits>, here: Option<Here<'s>>) -> Expansion<'s> {
+        let allexport = self.variables.allexport;
         let variables = if evaluate {
             self.variables.writable(edits)
         } else {
@@ -340,7 +363,7 @@ impl Shell<'_> {
             name: self.name, pid: self.pid, values: self.parameters.view(),
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
             pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
-            checking: false, wordexp: None,
+            allexport, checking: false, wordexp: None,
             variables,
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
             user_home: Some(if evaluate {
@@ -1149,11 +1172,11 @@ impl Shell<'_> {
             let view = temporary.map_or(view, |edits| view.with(edits));
             return list_variables(view);
         }
-        let mut noclobber = self.noclobber;
-        let mut noglob = self.noglob;
+        let mut short = ShortOptions {
+            allexport: self.variables.allexport, noclobber: self.noclobber,
+            errexit: self.errexit, noglob: self.noglob, nounset: self.nounset,
+        };
         let mut pipefail = self.pipefail;
-        let mut errexit = self.errexit;
-        let mut nounset = self.nounset;
         let mut applied_option = false;
         let mut list_options = false;
         let replace = loop {
@@ -1162,17 +1185,14 @@ impl Shell<'_> {
                     args.next();
                     break true;
                 }
-                Some(flag) if apply_short_options(flag, &mut noclobber, &mut noglob, &mut errexit, &mut nounset) => {
+                Some(flag) if short.apply(flag) => {
                     args.next();
                 }
                 Some(flag @ (b"-o" | b"+o")) => {
                     args.next();
                     match args.next() {
-                        Some(b"noclobber") => noclobber = flag == b"-o",
-                        Some(b"noglob") => noglob = flag == b"-o",
                         Some(b"pipefail") => pipefail = flag == b"-o",
-                        Some(b"errexit") => errexit = flag == b"-o",
-                        Some(b"nounset") => nounset = flag == b"-o",
+                        Some(name) if short.set_named(name, flag == b"-o") => (),
                         None => {
                             list_options = true;
                             break false;
@@ -1191,14 +1211,18 @@ impl Shell<'_> {
             diagnostic(NAME, b"set", b"too many positional parameter bytes or values");
             return 2;
         }
-        self.noclobber = noclobber;
-        self.noglob = noglob;
+        self.variables.allexport = short.allexport;
+        self.noclobber = short.noclobber;
+        self.noglob = short.noglob;
         self.pipefail = pipefail;
-        self.errexit = errexit;
-        self.nounset = nounset;
+        self.errexit = short.errexit;
+        self.nounset = short.nounset;
         if list_options {
-            for (name, enabled) in [(b"noclobber\n".as_slice(), noclobber), (b"noglob\n", noglob),
-                                    (b"pipefail\n", pipefail), (b"errexit\n", errexit), (b"nounset\n", nounset)] {
+            for (name, enabled) in [
+                (b"noclobber\n".as_slice(), short.noclobber), (b"noglob\n", short.noglob),
+                (b"pipefail\n", pipefail), (b"errexit\n", short.errexit), (b"nounset\n", short.nounset),
+                (b"allexport\n", short.allexport),
+            ] {
                 let prefix = if enabled { b"set -o " } else { b"set +o " };
                 if write_all(1, prefix).and_then(|_| write_all(1, name)).is_err() {
                     diagnostic(b"set", b"", b"cannot write options");

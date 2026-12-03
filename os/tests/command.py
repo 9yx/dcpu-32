@@ -158,6 +158,7 @@ set +o noglob
 set -o pipefail
 set +o errexit
 set +o nounset
+set +o allexport
 argument=kept
 set: cannot write options
 closed=1

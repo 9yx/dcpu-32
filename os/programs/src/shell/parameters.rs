@@ -108,6 +108,7 @@ pub(super) struct Expansion<'a> {
     pub errexit: bool,
     pub nounset: bool,
     pub testing_status: bool,
+    pub allexport: bool,
     pub checking: bool,
     pub wordexp: Option<WordExpansion>,
     pub parameter_error: Option<fn(&[u8], &[u8])>,
@@ -128,7 +129,7 @@ impl<'a> Expansion<'a> {
         Self {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, errexit: false,
-            nounset: false, testing_status: false,
+            nounset: false, testing_status: false, allexport: false,
             checking: false,
             variables: Bindings::Read(View::EMPTY), wordexp: None, parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
@@ -204,7 +205,10 @@ impl<'a> Expansion<'a> {
             b"#" => self.values.len() as u32,
             b"-" => {
                 let mut used = 0;
-                for (enabled, flag) in [(self.noclobber, b'C'), (self.errexit, b'e'), (self.noglob, b'f'), (self.interactive, b'i'), (self.nounset, b'u')] {
+                for (enabled, flag) in [
+                    (self.allexport, b'a'), (self.noclobber, b'C'), (self.errexit, b'e'),
+                    (self.noglob, b'f'), (self.interactive, b'i'), (self.nounset, b'u'),
+                ] {
                     if enabled {
                         buffer[used] = flag;
                         used += 1;

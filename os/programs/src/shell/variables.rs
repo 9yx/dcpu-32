@@ -252,7 +252,7 @@ impl<'a> View<'a> {
 
 pub(super) enum Bindings<'a> {
     Read(View<'a>),
-    Write { base: View<'a>, edits: &'a mut Edits },
+    Write { base: View<'a>, edits: &'a mut Edits, allexport: bool },
 }
 
 impl Bindings<'_> {
@@ -260,7 +260,7 @@ impl Bindings<'_> {
     // merging lower bindings only when a temporary assignment overlays them.
     #[cfg(any(target_arch = "dcpu32", test))]
     pub(super) fn child(&mut self) -> Option<Variables<'_>> {
-        let Self::Write { base, edits } = self else { return None; };
+        let Self::Write { base, edits, allexport } = self else { return None; };
         let cursor = base.with(edits).option_cursor();
         for variable in base.edited.into_iter().flat_map(Edits::entries) {
             if edits.get(variable.name()).is_none()
@@ -270,13 +270,13 @@ impl Bindings<'_> {
             }
         }
         edits.option_cursor = cursor;
-        Some(Variables { inherited: base.inherited, edited: &mut **edits })
+        Some(Variables { inherited: base.inherited, edited: &mut **edits, allexport: *allexport })
     }
 
     pub(super) fn view(&self) -> View<'_> {
         match self {
             Self::Read(view) => *view,
-            Self::Write { base, edits } => base.with(edits),
+            Self::Write { base, edits, .. } => base.with(edits),
         }
     }
 
@@ -290,7 +290,10 @@ impl Bindings<'_> {
             return Err(WriteError::Readonly);
         }
         match self {
-            Self::Write { edits, .. } => edits.store(name, Some(value), previous | attributes),
+            Self::Write { edits, allexport, .. } => {
+                let exported = if *allexport { EXPORTED } else { 0 };
+                edits.store(name, Some(value), previous | attributes | exported)
+            }
             Self::Read(_) => Err(WriteError::Limit),
         }
     }
@@ -299,11 +302,12 @@ impl Bindings<'_> {
 pub(super) struct Variables<'a> {
     inherited: &'a [&'a [u8]],
     edited: &'a mut Edits,
+    pub(super) allexport: bool,
 }
 
 impl<'a> Variables<'a> {
     pub(super) fn new(inherited: &'a [&'a [u8]], edited: &'a mut Edits) -> Self {
-        let mut vars = Self { inherited, edited };
+        let mut vars = Self { inherited, edited, allexport: false };
         let _ = vars.assign(b"IFS", DEFAULT_IFS, false);
         let _ = vars.assign(b"OPTIND", b"1", false);
         vars
@@ -315,10 +319,10 @@ impl<'a> Variables<'a> {
 
     pub(super) fn writable<'b>(&'b mut self, temporary: Option<&'b mut Edits>) -> Bindings<'b> {
         if let Some(edits) = temporary {
-            Bindings::Write { base: self.view(), edits }
+            Bindings::Write { base: self.view(), edits, allexport: self.allexport }
         } else {
             let base = View { inherited: self.inherited, ..View::EMPTY };
-            Bindings::Write { base, edits: &mut *self.edited }
+            Bindings::Write { base, edits: &mut *self.edited, allexport: self.allexport }
         }
     }
 
@@ -396,7 +400,7 @@ impl<'a> Variables<'a> {
             if view.is_readonly(name) {
                 return Err((name, WriteError::Readonly));
             }
-            if value.is_some() && view.get(name).is_some_and(Variable::exported) {
+            if value.is_some() && (self.allexport || view.get(name).is_some_and(Variable::exported)) {
                 flags[i] = EXPORTED;
             }
             sizes[i] = (name, name.len() + value.map_or(0, |value| 1 + value.len()));
