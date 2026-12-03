@@ -9,13 +9,13 @@ use super::{
 use alloc::{collections::BTreeMap, vec::Vec};
 use dcpu32_programs::io::diagnostic;
 use dcpu32_user::{
-    EINVAL, ELOOP, ENOENT, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, PATH_MAX,
-    current_umask,
+    AT_FDCWD, AT_SYMLINK_NOFOLLOW, EINVAL, ELOOP, ENOENT, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW,
+    O_NONBLOCK, O_RDONLY, PATH_MAX, current_umask,
     dirent::DirEntry,
     fchmod, fstat, fsync, futimens, lstat, open, read_dir, readlink, realpath, rename, stat,
     stat::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Stat, Timespec},
     temporary::mkstemp,
-    unlink,
+    unlink, utimensat,
 };
 
 pub(super) type Identity = (u32, u64);
@@ -41,13 +41,30 @@ impl Source<'_> {
     }
 
     pub fn restore_atime(&self, fd: i32) -> Result<(), u32> {
-        futimens(
-            fd,
-            Some([
-                self.info.st_atim,
-                Timespec::new(0, dcpu32_user::stat::UTIME_OMIT),
-            ]),
-        )
+        futimens(fd, Some(self.atime_update()))
+    }
+
+    fn restore_link_atime(&self) -> Result<(), u32> {
+        let current = lstat(self.path)?;
+        if identity(&current) != identity(self.info) {
+            return Err(EINVAL);
+        }
+        if current.st_atim != self.info.st_atim {
+            utimensat(
+                AT_FDCWD,
+                self.path,
+                Some(self.atime_update()),
+                AT_SYMLINK_NOFOLLOW,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn atime_update(&self) -> [Timespec; 2] {
+        [
+            self.info.st_atim,
+            Timespec::new(0, dcpu32_user::stat::UTIME_OMIT),
+        ]
     }
 }
 
@@ -173,21 +190,21 @@ impl<'a> Walker<'a> {
                 return Ok(());
             };
             member.target.extend_from_slice(&buffer[..length]);
+            if self.options.reset_atime && origin.restore_link_atime().is_err() {
+                self.error(path, b"cannot restore source access time");
+            }
         } else if kind == Kind::Directory && parents.contains(&identity(&info)) {
             diagnostic(NAME, path, b"directory cycle");
             return Err(ELOOP);
         }
-        if emit(&member, source.as_ref().map(|fd| fd.0), &origin)?
-            && self.encode_links
-            && member.kind == Kind::File
-            && info.st_nlink > 1
-        {
-            self.seen.insert(identity(&info), member.name);
-        }
+        let emitted = emit(&member, source.as_ref().map(|fd| fd.0), &origin);
         if let Some(fd) = source {
             if self.options.reset_atime && origin.restore_atime(fd.0).is_err() {
                 self.error(path, b"cannot restore source access time");
             }
+        }
+        if emitted? && self.encode_links && member.kind == Kind::File && info.st_nlink > 1 {
+            self.seen.insert(identity(&info), member.name);
         }
 
         let may_descend = !self.options.one_device || root_dev.is_none_or(|dev| dev == info.st_dev);
@@ -205,11 +222,12 @@ impl<'a> Walker<'a> {
             tasks.push(Task::Leave);
             let start = tasks.len();
             let mut entries = [DirEntry::EMPTY; 8];
-            loop {
-                let count = read_dir(dir.0, &mut entries, 0)?;
-                if count == 0 {
-                    break;
-                }
+            let read = loop {
+                let count = match read_dir(dir.0, &mut entries, 0) {
+                    Ok(0) => break Ok(()),
+                    Ok(count) => count,
+                    Err(error) => break Err(error),
+                };
                 for entry in &entries[..count] {
                     let child = entry.name();
                     if matches!(child, b"." | b"..") {
@@ -223,20 +241,12 @@ impl<'a> Walker<'a> {
                     };
                     tasks.push(Task::Visit(source, destination));
                 }
-            }
-            tasks[start..].reverse();
-            if self.options.reset_atime
-                && futimens(
-                    dir.0,
-                    Some([
-                        info.st_atim,
-                        Timespec::new(0, dcpu32_user::stat::UTIME_OMIT),
-                    ]),
-                )
-                .is_err()
-            {
+            };
+            if self.options.reset_atime && origin.restore_atime(dir.0).is_err() {
                 self.error(path, b"cannot restore source access time");
             }
+            read?;
+            tasks[start..].reverse();
         }
         Ok(())
     }

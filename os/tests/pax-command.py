@@ -155,6 +155,22 @@ printf 'header names passed\n'
 """.encode().replace(b"BAD_TEMPLATE", b"x" * 101)
 
 
+atime_script = rb"""set -e
+cd /tmp
+pax -r -f /atime-source.tar
+pax -wt -x pax -f first.tar source
+pax -wt -x pax -f second.tar source
+pax -f second.tar -o 'listopt=%F %(atime)s %(mtime)s' >time-list
+cmp time-list /atime-expected
+if (ulimit -f 2; trap '' XFSZ; pax -wt -b 512 -f partial.tar source/file); then exit 113; fi
+if cat partial.tar; then exit 114; fi
+pax -wt -x pax -f after-failure.tar source
+pax -f after-failure.tar -o 'listopt=%F %(atime)s %(mtime)s' >time-list
+cmp time-list /atime-expected
+printf 'archive access times passed\n'
+"""
+
+
 update_archive_script = rb"""set -e
 cd /tmp
 mkdir restored
@@ -741,6 +757,19 @@ with TemporaryDirectory() as directory:
             "override-defaults": b"old/a:77:cli\nold/b:987:local\n",
             "override-forced": b"old/b:12::forced\n",
             "expected-ownership": b"123:456\n",
+            "atime-checks": atime_script,
+            "atime-source.tar": fixture(tarfile.PAX_FORMAT, lambda tar: (
+                add(tar, "source", mode=0o755, kind=tarfile.DIRTYPE,
+                    headers={"atime": "61.1", "mtime": "50"}),
+                add(tar, "source/file", payload, headers={"atime": "62.2", "mtime": "51"}),
+                add(tar, "source/link", kind=tarfile.SYMTYPE, target="file",
+                    headers={"atime": "63.3", "mtime": "52"}),
+            )),
+            "atime-expected": (
+                b"source 61.100000000 50.000000000\n"
+                b"source/file 62.200000000 51.000000000\n"
+                b"source/link 63.300000000 52.000000000\n"
+            ),
             "update-write-checks": update_archive_script,
             "updated-expected": (
                 b"batch/input 10.000000000\nbatch/skip 10.000000000\n"
@@ -917,6 +946,10 @@ with TemporaryDirectory() as directory:
         if host_tar := which("tar"):
             result = subprocess.run([host_tar, "-tf", "-"], input=named, capture_output=True, check=True)
             assert result.stdout.splitlines() == [b"renamed/path", b"local", b"another"]
+
+        archive_atime = run(image, "atime-checks")
+        assert b"source/file: cannot write archive member" in archive_atime, (image, archive_atime[:2000])
+        assert archive_atime.endswith(b"archive access times passed\n$ exit\nconsole: stopped\n"), (image, archive_atime[:2000])
 
         archive_update = run(image, "update-write-checks")
         assert b"missing: cannot stat source member" in archive_update, (image, archive_update[:2000])
