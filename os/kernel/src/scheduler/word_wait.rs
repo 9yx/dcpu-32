@@ -1,9 +1,27 @@
 //! Scheduler policy for blocking on a validated user word.
 
-use super::{BufferOperation, Kernel, State, EINVAL};
+use super::{BufferOperation, Kernel, State, EINVAL, MAX_TASKS};
 use dcpu32_os_abi::sync::{MONOTONIC, NO_DEADLINE, REALTIME};
 
 pub(super) const ETIMEDOUT: u32 = 110;
+
+pub(super) struct WaitOrder {
+    sequence: u64,
+    arrived: [u64; MAX_TASKS],
+}
+
+impl WaitOrder {
+    pub const EMPTY: Self = Self { sequence: 0, arrived: [0; MAX_TASKS] };
+
+    fn enqueue(&mut self, slot: usize) {
+        self.arrived[slot] = self.sequence;
+        self.sequence = self.sequence.wrapping_add(1);
+    }
+
+    fn age(&self, slot: usize) -> u64 {
+        self.sequence.wrapping_sub(self.arrived[slot])
+    }
+}
 
 impl Kernel {
     pub(super) fn wait_word(
@@ -77,6 +95,7 @@ impl Kernel {
         }
         // The trap serializes compare and enqueue. The blocked task owns
         // its mapping until it wakes or terminates, keeping the frame alive.
+        self.word_wait_order.enqueue(slot);
         self.tasks[slot].state = State::WaitingWord(physical);
         self.interrupt_for_signal(slot);
     }
@@ -100,14 +119,25 @@ impl Kernel {
 
     fn wake_word_waiters(&mut self, slot: usize, physical: u32, limit: u32) -> u32 {
         let mut count = 0;
-        for waiter in (slot + 1..self.slot_end).chain(0..slot) {
-            if count == limit {
-                break;
+        if limit >= self.slot_end as u32 {
+            for waiter in (slot + 1..self.slot_end).chain(0..slot) {
+                if self.tasks[waiter].state == State::WaitingWord(physical) {
+                    self.finish_word_wait(waiter, 0);
+                    count += 1;
+                }
             }
-            if self.tasks[waiter].state == State::WaitingWord(physical) {
-                self.finish_word_wait(waiter, 0);
-                count += 1;
-            }
+            return count;
+        }
+        while count < limit {
+            let waiter = (0..self.slot_end)
+                .filter(|&waiter| self.tasks[waiter].state == State::WaitingWord(physical))
+                .max_by_key(|&waiter| {
+                    (self.tasks[waiter].scheduling.priority, self.word_wait_order.age(waiter))
+                });
+            let Some(waiter) = waiter else { break };
+            self.finish_word_wait(waiter, 0);
+            self.realtime_tail(waiter);
+            count += 1;
         }
         count
     }
@@ -121,5 +151,33 @@ impl Kernel {
         } else {
             task.error(errno);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::realtime::Scheduling;
+    use dcpu32_os_abi::{process::{SCHED_FIFO, SCHED_RR}, BOOT_ARCHIVE};
+
+    #[test]
+    fn limited_wake_uses_current_priority_then_wait_order() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
+        let physical = 0x1000;
+        for (slot, policy, priority) in [(2, SCHED_FIFO, 5), (4, SCHED_RR, 1), (3, SCHED_FIFO, 10)] {
+            kernel.set_scheduling(slot, Scheduling::new(policy, priority).unwrap(), false);
+            kernel.park_on_word(slot, physical, NO_DEADLINE, 0, None);
+        }
+        kernel.set_scheduling(4, Scheduling::new(SCHED_RR, 10).unwrap(), true);
+        assert_eq!(kernel.wake_word_waiters(1, physical, 1), 1);
+        assert_eq!(kernel.tasks[4].state, State::Ready);
+        assert_eq!(kernel.tasks[3].state, State::WaitingWord(physical));
+        assert_eq!(kernel.tasks[2].state, State::WaitingWord(physical));
+        assert_eq!(kernel.wake_word_waiters(1, physical, 1), 1);
+        assert_eq!(kernel.tasks[3].state, State::Ready);
+        assert_eq!(kernel.tasks[2].state, State::WaitingWord(physical));
+        assert_eq!(kernel.wake_word_waiters(1, physical, u32::MAX), 1);
+        assert_eq!(kernel.tasks[2].state, State::Ready);
     }
 }

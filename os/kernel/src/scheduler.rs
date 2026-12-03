@@ -332,6 +332,7 @@ pub struct Kernel {
     alarm_time: [u64; MAX_TASKS],
     timers: Timers,
     realtime_queue: RealtimeQueue,
+    word_wait_order: word_wait::WaitOrder,
     // Zero is an untimed receive. Only active while the POSIX service waits for events.
     event_deadline: u64,
     event_realtime_deadline: Option<u64>,
@@ -372,6 +373,7 @@ impl Kernel {
             alarm_time: [0; MAX_TASKS],
             timers: Timers::EMPTY,
             realtime_queue: RealtimeQueue::EMPTY,
+            word_wait_order: word_wait::WaitOrder::EMPTY,
             event_deadline: 0,
             event_realtime_deadline: None,
             event_deadline_first: false,

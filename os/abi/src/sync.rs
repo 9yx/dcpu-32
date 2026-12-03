@@ -4,6 +4,7 @@
 /// X and Y carry the absolute deadline in microseconds, low word first.
 pub const WAIT_WORD: u32 = 81;
 /// A is the word address and B the maximum number of tasks to wake.
+/// A limited wake gives precedence to higher scheduling priorities and then older waits.
 /// B returns the number of tasks made ready.
 pub const WAKE_WORD: u32 = 82;
 /// B returns the generation-sensitive identity of the calling task.

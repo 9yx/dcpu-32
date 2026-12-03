@@ -5,7 +5,8 @@ use core::{mem::MaybeUninit, ptr};
 use dcpu32_os_abi::sync::{NO_DEADLINE, RELEASE_WORD, WAIT_WORD, WAKE_WORD};
 use dcpu32_user::{
     close, exit, ffi, fork, ftruncate, shm_open, shm_unlink, waitpid, write,
-    process::{snapshot_long, ProcessStatus, WaitChannel, MAX_TASKS},
+    process::{set_scheduling, snapshot_long, ProcessStatus, SchedParam, WaitChannel, MAX_TASKS,
+              SCHED_FIFO, SCHED_OTHER, SCHED_RR},
     semaphore::{Semaphore, SEM_VALUE_MAX},
     signal::{kill, sigaction, SigAction, SIGUSR1},
     time::{clock_gettime, monotonic_micros, nanosleep, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME},
@@ -127,15 +128,16 @@ fn shared_waits() {
     let [monotonic, interrupted, realtime] = children;
     kill(interrupted, SIGUSR1).unwrap();
     assert_eq!(waitpid(interrupted, 0), Ok((interrupted, 0)));
+    assert_eq!(set_scheduling(monotonic, Some(SCHED_RR), SchedParam { sched_priority: 5 }), Ok(SCHED_OTHER));
+    assert_eq!(set_scheduling(realtime, Some(SCHED_FIFO), SchedParam { sched_priority: 10 }), Ok(SCHED_OTHER));
     sem.post().unwrap();
     let (first, status) = waitpid(-1, 0).unwrap();
     assert_eq!(status, 0);
-    assert!(first == monotonic || first == realtime);
-    let remaining = if first == monotonic { realtime } else { monotonic };
-    until_blocked(remaining);
-    assert_eq!(waitpid(remaining, WNOHANG), Ok((0, 0)));
+    assert_eq!(first, realtime);
+    until_blocked(monotonic);
+    assert_eq!(waitpid(monotonic, WNOHANG), Ok((0, 0)));
     sem.post().unwrap();
-    assert_eq!(waitpid(remaining, 0), Ok((remaining, 0)));
+    assert_eq!(waitpid(monotonic, 0), Ok((monotonic, 0)));
     assert_eq!(sem.value(), 0);
     unsafe { munmap(original, PAGE) }.unwrap();
 }
