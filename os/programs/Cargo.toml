@@ -71,6 +71,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "csplit"
+test = false
+bench = false
+
+[[bin]]
 name = "nl"
 test = false
 bench = false

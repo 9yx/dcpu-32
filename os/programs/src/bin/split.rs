@@ -1,6 +1,9 @@
 #![no_std]
 #![no_main]
 
+#[path = "common/split_output.rs"]
+mod split_output;
+
 use dcpu32_programs::{
     io::{diagnostic, input, write_all},
     split::{Pieces, Size, decimal, next_suffix},
@@ -8,8 +11,8 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{
     AT_FDCWD, EEXIST, EINTR, EINVAL, ENAMETOOLONG, EOVERFLOW, O_CLOEXEC, O_CREAT, O_EXCL,
-    O_NONBLOCK, O_SEARCH, O_WRONLY, PATH_MAX, close, fstat, ftruncate, openat, read,
-    config::{PC_NAME_MAX, fpathconf}, stat::{S_IFMT, S_IFREG, Stat},
+    O_NONBLOCK, O_SEARCH, O_WRONLY, PATH_MAX, close, fstat, openat, read,
+    config::{PC_NAME_MAX, fpathconf}, stat::Stat,
 };
 
 dcpu32_programs::entry!(run);
@@ -128,16 +131,7 @@ impl Output<'_> {
         let fd = match openat(self.dir, self.name, flags | O_EXCL, 0o666) {
             Err(EEXIST) => {
                 let fd = openat(self.dir, self.name, flags, 0o666)?;
-                let checked = (|| {
-                    let info = fstat(fd)?;
-                    if info.st_mode & S_IFMT != S_IFREG
-                        || (info.st_dev, info.st_ino) == (self.source.st_dev, self.source.st_ino)
-                    {
-                        return Err(EINVAL);
-                    }
-                    ftruncate(fd, 0)
-                })();
-                if let Err(error) = checked {
+                if let Err(error) = split_output::truncate_output(fd, self.source) {
                     let _ = close(fd);
                     return Err(error);
                 }
