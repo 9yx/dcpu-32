@@ -4,6 +4,8 @@ mod elf;
 #[cfg(target_arch = "dcpu32")]
 mod mapping;
 #[cfg(target_arch = "dcpu32")]
+pub(crate) mod registry;
+#[cfg(target_arch = "dcpu32")]
 pub use mapping::Library;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

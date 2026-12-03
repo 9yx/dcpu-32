@@ -2,8 +2,8 @@
 #![no_std]
 #![no_main]
 
-use core::ptr;
-use dcpu32_user::{dynamic::{Error, Library}, exit, fork, signal::SIGSEGV, vm, waitpid, write};
+use core::{ffi::{c_void, CStr}, mem::MaybeUninit, ptr};
+use dcpu32_user::{dynamic::{Error, Library}, exit, ffi, fork, signal::SIGSEGV, vm, waitpid, write};
 
 dcpu32_user::entry!(run);
 
@@ -14,6 +14,66 @@ fn free_region() -> *mut u8 {
     let address = unsafe { vm::mmap(ptr::null_mut(), length, vm::PROT_READ, vm::MAP_PRIVATE | vm::MAP_ANONYMOUS, -1, 0) }.unwrap();
     unsafe { vm::munmap(address, length) }.unwrap();
     address
+}
+
+const NOW: i32 = 2;
+const LAZY: i32 = 1;
+const GLOBAL: i32 = 4;
+const LOCAL: i32 = 8;
+
+extern "C" fn check_thread_error(handle: *mut c_void) -> *mut c_void {
+    assert!(ffi::dlerror().is_null());
+    assert!(unsafe { ffi::dlsym(handle, c"missing-in-thread".as_ptr()) }.is_null());
+    assert!(!ffi::dlerror().is_null());
+    assert!(ffi::dlerror().is_null());
+    ptr::null_mut()
+}
+
+fn check_dlfcn() {
+    unsafe {
+        let process = ffi::dlopen(ptr::null(), NOW);
+        assert!(!process.is_null());
+        let provider = ffi::dlopen(c"/libprovider.so".as_ptr(), LAZY | LOCAL);
+        assert!(!provider.is_null());
+        assert!(ffi::dlopen(c"/libfixture.so".as_ptr(), NOW).is_null());
+        assert!(!ffi::dlerror().is_null());
+        assert!(ffi::dlerror().is_null());
+        assert!(ffi::dlsym(process, c"library_hook".as_ptr()).is_null());
+
+        let mut thread = 0;
+        assert_eq!(ffi::pthread_create(&mut thread, ptr::null(), check_thread_error, process), 0);
+        assert_eq!(ffi::pthread_join(thread, ptr::null_mut()), 0);
+        assert!(!ffi::dlerror().is_null());
+        assert!(ffi::dlerror().is_null());
+
+        let alias = ffi::dlopen(c"/libalias.so".as_ptr(), NOW | GLOBAL);
+        assert_eq!(alias, provider);
+        let hook = ffi::dlsym(process, c"library_hook".as_ptr());
+        assert!(!hook.is_null());
+        let object = ffi::dlopen(c"/libfixture.so".as_ptr(), NOW);
+        assert!(!object.is_null());
+        assert_eq!(ffi::dlclose(provider), 0);
+        assert_eq!(ffi::dlclose(alias), 0);
+        assert_eq!(ffi::dlsym(object, c"library_hook".as_ptr()), hook);
+        let table = ffi::dlsym(object, c"function_table".as_ptr()).cast::<u32>();
+        assert!(!table.is_null());
+        assert_eq!(table.add(1).read(), hook as u32);
+        let call = core::mem::transmute::<u32, extern "C" fn() -> u32>(table.add(1).read());
+        assert_eq!(call(), 93);
+
+        let mut info = MaybeUninit::uninit();
+        assert_eq!(ffi::dladdr(hook.cast(), info.as_mut_ptr()), 1);
+        let info = info.assume_init();
+        assert_eq!(CStr::from_ptr(info.dli_fname), c"/libprovider.so");
+        assert_eq!(CStr::from_ptr(info.dli_sname), c"library_hook");
+        assert_eq!(info.dli_saddr, hook);
+        assert_eq!(info.dli_fbase, hook);
+
+        assert_eq!(ffi::dlclose(object), 0);
+        assert!(ffi::dlsym(process, c"library_hook".as_ptr()).is_null());
+        assert!(!ffi::dlerror().is_null());
+        assert_eq!(ffi::dlclose(process), 0);
+    }
 }
 
 fn run() -> i32 {
@@ -43,6 +103,8 @@ fn run() -> i32 {
     let (_, status) = waitpid(child, 0).unwrap();
     assert_eq!(status & 0x7f, SIGSEGV as i32);
     drop(library);
+    assert_eq!(free_region(), baseline);
+    check_dlfcn();
     assert_eq!(free_region(), baseline);
     write(1, b"9P shared object loaded and executed\n").unwrap();
     0

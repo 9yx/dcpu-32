@@ -18,6 +18,8 @@ mod environment;
 mod exec;
 mod fenv;
 mod glob;
+mod dlfcn;
+pub use dlfcn::*;
 mod gettext;
 pub use gettext::*;
 pub(crate) use gettext::reset_lock_in_child as reset_gettext_lock_in_child;

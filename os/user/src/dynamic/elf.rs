@@ -65,6 +65,12 @@ impl Segment {
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
+pub(super) struct Address<'a> {
+    pub base: u32,
+    pub symbol: Option<(&'a [u8], u32)>,
+}
+
 pub(super) struct Image<'a> {
     file: &'a [u8],
     headers: &'a [u8],
@@ -142,7 +148,7 @@ impl<'a> Image<'a> {
         region(self.file, offset, length)
     }
 
-    fn value(&self, symbol: Symbol, bias: u32) -> Result<u32, Error> {
+    fn value(&self, symbol: &Symbol, bias: u32) -> Result<u32, Error> {
         if symbol.section == SHN_ABS {
             return Ok(symbol.value);
         }
@@ -175,11 +181,31 @@ impl<'a> Image<'a> {
             if symbol.section != 0 && matches!(symbol.bind, 1 | 2)
                 && matches!(symbol.visibility, 0 | 3) && string(self.tables.strings, symbol.name)? == name
             {
-                return self.value(symbol, bias).map(Some);
+                return self.value(&symbol, bias).map(Some);
             }
             index = word(self.tables.hash, 8 + ((self.tables.buckets + index) as usize * 4));
         }
         Err(InvalidImage)
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub fn describe(&self, address: u32, bias: u32) -> Result<Option<Address<'a>>, Error> {
+        if !self.segments().any(|segment| segment.covers(address.wrapping_sub(bias), 1, false)) {
+            return Ok(None);
+        }
+        let mut nearest = None;
+        for index in 1..self.tables.symbol_count {
+            let symbol = self.tables.symbol(index)?;
+            if symbol.section == 0 || symbol.section == SHN_ABS || symbol.name == 0 {
+                continue;
+            }
+            let value = self.value(&symbol, bias)?;
+            if value <= address && nearest.is_none_or(|(_, previous)| value > previous) {
+                let name = string(self.tables.strings, symbol.name)?;
+                nearest = Some((name, value));
+            }
+        }
+        Ok(Some(Address { base: bias.wrapping_add(self.start), symbol: nearest }))
     }
 
     pub fn relocate(
@@ -204,7 +230,7 @@ impl<'a> Image<'a> {
                 1..=5 if index != 0 => {
                     let symbol = self.tables.symbol(index)?;
                     if symbol.section != 0 {
-                        self.value(symbol, bias)?
+                        self.value(&symbol, bias)?
                     } else {
                         if !matches!(symbol.bind, 1 | 2) || symbol.visibility != 0 {
                             return Err(InvalidImage);

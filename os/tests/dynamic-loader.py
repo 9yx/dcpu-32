@@ -5,11 +5,16 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, image, library = sys.argv[1:]
+emulator, image, library, provider = sys.argv[1:]
 with TemporaryDirectory() as work:
     disk = Path(work) / "shared.ustar"
     with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as archive:
         archive.add(library, arcname="libfixture.so")
+        archive.add(provider, arcname="libprovider.so")
+        alias = tarfile.TarInfo("libalias.so")
+        alias.type = tarfile.SYMTYPE
+        alias.linkname = "libprovider.so"
+        archive.addfile(alias)
     result = subprocess.run(
         [emulator, "run", image, "50000000", "--ram-mib", "16", "--disk-ro", str(disk)],
         stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
@@ -17,4 +22,4 @@ with TemporaryDirectory() as work:
     assert result.returncode == 0, result
     assert result.stdout == b"9P shared object loaded and executed\nconsole: stopped\n", result
     assert b"Halted " in result.stderr, result
-print("9P shared object mapping, relocation, call and rollback passed")
+print("9P shared object mapping, relocation, call, C handles and rollback passed")

@@ -3,12 +3,23 @@ use core::{ptr, slice};
 use super::{elf::Image, Error};
 use crate::{
     close, fstat, open,
-    stat::{S_IFMT, S_IFREG},
+    stat::{Stat, S_IFMT, S_IFREG},
     vm::{self, MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE},
-    O_CLOEXEC, O_RDONLY,
+    O_CLOEXEC, O_NONBLOCK, O_RDONLY,
 };
 
-struct File(i32);
+pub(super) struct File(i32);
+
+impl File {
+    pub fn open(path: &[u8]) -> Result<(Self, Stat), Error> {
+        let file = Self(open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK).map_err(Error::System)?);
+        let info = fstat(file.0).map_err(Error::System)?;
+        if info.st_mode & S_IFMT != S_IFREG || info.st_size <= 0 {
+            return Err(Error::InvalidImage);
+        }
+        Ok((file, info))
+    }
+}
 impl Drop for File {
     fn drop(&mut self) { let _ = close(self.0); }
 }
@@ -62,15 +73,14 @@ impl Library {
     /// Resolve imports from a caller-owned symbol scope. The resolver is
     /// called before any executable pages in the new object are published.
     pub fn open_with(path: &[u8], resolve: impl FnMut(&[u8]) -> Option<u32>) -> Result<Self, Error> {
-        let source = {
-            let file = File(open(path, O_RDONLY | O_CLOEXEC).map_err(Error::System)?);
-            let info = fstat(file.0).map_err(Error::System)?;
-            if info.st_mode & S_IFMT != S_IFREG || info.st_size <= 0 {
-                return Err(Error::InvalidImage);
-            }
-            let length = usize::try_from(info.st_size).map_err(|_| Error::InvalidImage)?;
-            Mapping::new(file.0, length, PROT_READ)?
-        };
+        let (file, info) = File::open(path)?;
+        Self::from_file(file, info, resolve)
+    }
+
+    pub(super) fn from_file(file: File, info: Stat, resolve: impl FnMut(&[u8]) -> Option<u32>) -> Result<Self, Error> {
+        let length = usize::try_from(info.st_size).map_err(|_| Error::InvalidImage)?;
+        let source = Mapping::new(file.0, length, PROT_READ)?;
+        drop(file);
         let elf = Image::parse(source.bytes())?;
         let span = elf.end - elf.start;
         let length = span.checked_add(elf.alignment - PAGE_SIZE).ok_or(Error::InvalidImage)? as usize;
@@ -102,6 +112,10 @@ impl Library {
         }
         image.protect(previous, length - previous, PROT_NONE)?;
         Ok(Self { _image: image, source, bias })
+    }
+
+    pub(super) fn describe(&self, address: u32) -> Result<Option<super::elf::Address<'_>>, Error> {
+        Image::parse(self.source.bytes())?.describe(address, self.bias)
     }
 
     /// Look up a dynamic export. Invoking a function or dereferencing its
