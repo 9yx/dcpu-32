@@ -130,7 +130,15 @@ fn shared_waits() {
     assert_eq!(waitpid(interrupted, 0), Ok((interrupted, 0)));
     assert_eq!(set_scheduling(monotonic, Some(SCHED_RR), SchedParam { sched_priority: 5 }), Ok(SCHED_OTHER));
     assert_eq!(set_scheduling(realtime, Some(SCHED_FIFO), SchedParam { sched_priority: 10 }), Ok(SCHED_OTHER));
+    assert_eq!(set_scheduling(0, Some(SCHED_FIFO), SchedParam { sched_priority: 15 }), Ok(SCHED_OTHER));
     sem.post().unwrap();
+    let stolen = sem.try_wait();
+    set_scheduling(0, Some(SCHED_OTHER), SchedParam { sched_priority: 0 }).unwrap();
+    if stolen.is_ok() {
+        // Let both children exit so a regression reports failure without leaving a blocked child.
+        let _ = write(2, b"sem_trywait took a posted waiter token\n");
+        sem.post().unwrap();
+    }
     let (first, status) = waitpid(-1, 0).unwrap();
     assert_eq!(status, 0);
     assert_eq!(first, realtime);
@@ -138,7 +146,10 @@ fn shared_waits() {
     assert_eq!(waitpid(monotonic, WNOHANG), Ok((0, 0)));
     sem.post().unwrap();
     assert_eq!(waitpid(monotonic, 0), Ok((monotonic, 0)));
+    assert_eq!(stolen, Err(EAGAIN));
     assert_eq!(sem.value(), 0);
+    sem.post().unwrap();
+    assert_eq!(sem.try_wait(), Ok(()));
     unsafe { munmap(original, PAGE) }.unwrap();
 }
 

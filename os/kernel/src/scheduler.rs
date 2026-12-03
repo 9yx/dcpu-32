@@ -1615,8 +1615,14 @@ impl Kernel {
             (dcpu32_os_abi::CLOCK_SLEEP_US, caller) if !self.is_service(caller) => {
                 self.sleep(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
             }
-            (dcpu32_os_abi::sync::WAIT_WORD, caller) if !self.is_service(caller) => {
-                self.wait_word(caller, frame.regs[A], frame.payload(), &mut transfer);
+            (op @ (dcpu32_os_abi::sync::WAIT_WORD | dcpu32_os_abi::sync::WAIT_SEMAPHORE), caller)
+                if !self.is_service(caller) =>
+            {
+                self.wait_word(caller, frame.regs[A], frame.payload(),
+                               op == dcpu32_os_abi::sync::WAIT_SEMAPHORE, &mut transfer);
+            }
+            (dcpu32_os_abi::sync::POST_SEMAPHORE, caller) if !self.is_service(caller) => {
+                self.post_semaphore(caller, frame.regs[A], frame.regs[B], &mut transfer);
             }
             (dcpu32_os_abi::sync::WAKE_WORD, caller) if !self.is_service(caller) => {
                 self.wake_word(caller, frame.regs[A], frame.regs[B], None, &mut transfer);

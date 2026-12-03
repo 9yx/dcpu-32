@@ -1,7 +1,7 @@
 //! POSIX semaphores in private or shared user memory.
 
-use core::sync::atomic::{AtomicU32, Ordering};
-use dcpu32_os_abi::sync::{MONOTONIC, NO_DEADLINE, REALTIME, WAIT_WORD, WAKE_WORD};
+use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
+use dcpu32_os_abi::sync::{MONOTONIC, NO_DEADLINE, POST_SEMAPHORE, REALTIME, SEM_CONTENDED, WAIT_SEMAPHORE};
 
 use crate::{time::{self, Timespec, CLOCK_MONOTONIC, CLOCK_REALTIME}, transport::word_call, EAGAIN, EINVAL, EOVERFLOW};
 
@@ -9,7 +9,6 @@ mod named;
 pub use crate::config::SEM_VALUE_MAX;
 pub use named::NamedSemaphore;
 pub(crate) use named::{close_named, open_named, unlink_named};
-const CONTENDED: u32 = 1 << 31;
 
 /// Store this object in a writable shared mapping for interprocess use.
 #[repr(transparent)]
@@ -48,17 +47,19 @@ impl Semaphore {
             if state & SEM_VALUE_MAX == SEM_VALUE_MAX {
                 return Err(EOVERFLOW);
             }
-            match self.state.compare_exchange_weak(state, state + 1, Ordering::Release, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(current) => state = current,
+            if state & SEM_CONTENDED != 0 {
+                compiler_fence(Ordering::Release);
+                match word_call(&self.state, POST_SEMAPHORE, [state, 0, 0, 0]) {
+                    Err(EAGAIN) => state = self.state.load(Ordering::Relaxed),
+                    result => return result,
+                }
+            } else {
+                match self.state.compare_exchange_weak(state, state + 1, Ordering::Release, Ordering::Relaxed) {
+                    Ok(_) => return Ok(()),
+                    Err(current) => state = current,
+                }
             }
         }
-        // The bit stays set after contention so that a timed-out or killed
-        // waiter cannot remove a new waiter's registration.
-        if state & CONTENDED != 0 {
-            word_call(&self.state, WAKE_WORD, [1, 0, 0, 0])?;
-        }
-        Ok(())
     }
 
     pub fn wait(&self) -> Result<(), u32> {
@@ -86,13 +87,18 @@ impl Semaphore {
             if self.try_wait().is_ok() {
                 return Ok(());
             }
-            if let Err(state) = self.state.compare_exchange(0, CONTENDED, Ordering::Relaxed, Ordering::Relaxed) {
-                if state != CONTENDED {
+            // Once marked, posts consult the kernel even if a waiter has timed out.
+            if let Err(state) = self.state.compare_exchange(0, SEM_CONTENDED, Ordering::Relaxed, Ordering::Relaxed) {
+                if state != SEM_CONTENDED {
                     continue;
                 }
             }
-            match word_call(&self.state, WAIT_WORD, [CONTENDED, clock, deadline as u32, (deadline >> 32) as u32]) {
-                Ok(()) | Err(EAGAIN) => (),
+            match word_call(&self.state, WAIT_SEMAPHORE, [0, clock, deadline as u32, (deadline >> 32) as u32]) {
+                Ok(()) => {
+                    compiler_fence(Ordering::Acquire);
+                    return Ok(());
+                }
+                Err(EAGAIN) => (),
                 Err(errno) => return Err(errno),
             }
         }

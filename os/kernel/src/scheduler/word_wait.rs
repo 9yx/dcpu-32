@@ -1,31 +1,39 @@
 //! Scheduler policy for blocking on a validated user word.
 
-use super::{BufferOperation, Kernel, State, EINVAL, MAX_TASKS};
-use dcpu32_os_abi::sync::{MONOTONIC, NO_DEADLINE, REALTIME};
+use super::{BufferOperation, Kernel, State, EFAULT, EINVAL, MAX_TASKS};
+use dcpu32_os_abi::sync::{MONOTONIC, NO_DEADLINE, REALTIME, SEM_CONTENDED};
 
 pub(super) const ETIMEDOUT: u32 = 110;
+const EOVERFLOW: u32 = 75;
 
 pub(super) struct WaitOrder {
     sequence: u64,
     arrived: [u64; MAX_TASKS],
+    semaphore_addresses: [Option<u32>; MAX_TASKS],
 }
 
 impl WaitOrder {
-    pub const EMPTY: Self = Self { sequence: 0, arrived: [0; MAX_TASKS] };
+    pub const EMPTY: Self = Self { sequence: 0, arrived: [0; MAX_TASKS], semaphore_addresses: [None; MAX_TASKS] };
 
-    fn enqueue(&mut self, slot: usize) {
+    fn enqueue(&mut self, slot: usize, semaphore: Option<u32>) {
         self.arrived[slot] = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
+        self.semaphore_addresses[slot] = semaphore;
     }
 
     fn age(&self, slot: usize) -> u64 {
         self.sequence.wrapping_sub(self.arrived[slot])
+    }
+
+    fn semaphore(&self, slot: usize) -> bool {
+        self.semaphore_addresses[slot].is_some()
     }
 }
 
 impl Kernel {
     pub(super) fn wait_word(
         &mut self, slot: usize, address: u32, [expected, clock, lo, hi]: [u32; 4],
+        semaphore: bool,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let deadline = u64::from(lo) | (u64::from(hi) << 32);
@@ -33,13 +41,14 @@ impl Kernel {
             Ok(delay) => delay,
             Err(errno) => return self.tasks[slot].error(errno),
         };
+        let expected = if semaphore { SEM_CONTENDED } else { expected };
         let mut physical = 0;
         if let Err(errno) = transfer(BufferOperation::ResolveWord {
             root: self.tasks[slot].frame.root, address, expected: Some(expected), physical: &mut physical,
         }) {
             return self.tasks[slot].error(errno);
         }
-        self.park_on_word(slot, physical, clock, deadline, delay);
+        self.park_on_word(slot, physical, clock, deadline, delay, semaphore.then_some(address));
     }
 
     pub(super) fn wait_word_releasing(
@@ -64,7 +73,7 @@ impl Kernel {
             })?;
             // No other task can run between release and registration.
             self.wake_word_waiters(slot, released, u32::MAX);
-            self.park_on_word(slot, waiting_on, clock, deadline, delay);
+            self.park_on_word(slot, waiting_on, clock, deadline, delay, None);
             Ok(())
         })();
         if let Err(errno) = result {
@@ -81,7 +90,9 @@ impl Kernel {
         }
     }
 
-    fn park_on_word(&mut self, slot: usize, physical: u32, clock: u32, deadline: u64, delay: Option<u64>) {
+    fn park_on_word(
+        &mut self, slot: usize, physical: u32, clock: u32, deadline: u64, delay: Option<u64>, semaphore: Option<u32>,
+    ) {
         if let Some(delay) = delay {
             if delay == 0 {
                 return self.tasks[slot].error(ETIMEDOUT);
@@ -95,9 +106,45 @@ impl Kernel {
         }
         // The trap serializes compare and enqueue. The blocked task owns
         // its mapping until it wakes or terminates, keeping the frame alive.
-        self.word_wait_order.enqueue(slot);
+        self.word_wait_order.enqueue(slot, semaphore);
         self.tasks[slot].state = State::WaitingWord(physical);
         self.interrupt_for_signal(slot);
+    }
+
+    pub(super) fn post_semaphore(
+        &mut self, slot: usize, address: u32, expected: u32,
+        transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+    ) {
+        if expected & SEM_CONTENDED == 0 {
+            return self.tasks[slot].error(EINVAL);
+        }
+        let result = (|| {
+            let root = self.tasks[slot].frame.root;
+            let mut physical = 0;
+            transfer(BufferOperation::ResolveWord { root, address, expected: Some(expected), physical: &mut physical })?;
+            let next = expected.checked_add(1).ok_or(EOVERFLOW)?;
+            while let Some(waiter) = self.next_word_waiter(physical, true) {
+                // A sibling can change the blocked task's address space.
+                let mut mapped = 0;
+                let mapping = transfer(BufferOperation::ResolveWord {
+                    root: self.tasks[waiter].frame.root,
+                    address: self.word_wait_order.semaphore_addresses[waiter].unwrap(),
+                    expected: None,
+                    physical: &mut mapped,
+                });
+                if mapping.is_ok() && mapped == physical {
+                    self.finish_word_wait(waiter, 0);
+                    self.realtime_tail(waiter);
+                    return Ok(());
+                }
+                self.finish_word_wait(waiter, EFAULT);
+            }
+            transfer(BufferOperation::WriteUser { root, address, bytes: &next.to_le_bytes() })
+        })();
+        match result {
+            Ok(()) => self.tasks[slot].frame.complete(0, 0, [0; 4]),
+            Err(error) => self.tasks[slot].error(error),
+        }
     }
 
     pub(super) fn wake_word(
@@ -121,7 +168,7 @@ impl Kernel {
         let mut count = 0;
         if limit >= self.slot_end as u32 {
             for waiter in (slot + 1..self.slot_end).chain(0..slot) {
-                if self.tasks[waiter].state == State::WaitingWord(physical) {
+                if self.tasks[waiter].state == State::WaitingWord(physical) && !self.word_wait_order.semaphore(waiter) {
                     self.finish_word_wait(waiter, 0);
                     count += 1;
                 }
@@ -129,17 +176,19 @@ impl Kernel {
             return count;
         }
         while count < limit {
-            let waiter = (0..self.slot_end)
-                .filter(|&waiter| self.tasks[waiter].state == State::WaitingWord(physical))
-                .max_by_key(|&waiter| {
-                    (self.tasks[waiter].scheduling.priority, self.word_wait_order.age(waiter))
-                });
-            let Some(waiter) = waiter else { break };
+            let Some(waiter) = self.next_word_waiter(physical, false) else { break };
             self.finish_word_wait(waiter, 0);
             self.realtime_tail(waiter);
             count += 1;
         }
         count
+    }
+
+    fn next_word_waiter(&self, physical: u32, semaphore: bool) -> Option<usize> {
+        (0..self.slot_end)
+            .filter(|&waiter| self.tasks[waiter].state == State::WaitingWord(physical)
+                && self.word_wait_order.semaphore(waiter) == semaphore)
+            .max_by_key(|&waiter| (self.tasks[waiter].scheduling.priority, self.word_wait_order.age(waiter)))
     }
 
     pub(super) fn finish_word_wait(&mut self, slot: usize, errno: u32) {
@@ -157,6 +206,7 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
     use crate::scheduler::realtime::Scheduling;
     use dcpu32_os_abi::{process::{SCHED_FIFO, SCHED_RR}, BOOT_ARCHIVE};
 
@@ -167,7 +217,7 @@ mod tests {
         let physical = 0x1000;
         for (slot, policy, priority) in [(2, SCHED_FIFO, 5), (4, SCHED_RR, 1), (3, SCHED_FIFO, 10)] {
             kernel.set_scheduling(slot, Scheduling::new(policy, priority).unwrap(), false);
-            kernel.park_on_word(slot, physical, NO_DEADLINE, 0, None);
+            kernel.park_on_word(slot, physical, NO_DEADLINE, 0, None, None);
         }
         kernel.set_scheduling(4, Scheduling::new(SCHED_RR, 10).unwrap(), true);
         assert_eq!(kernel.wake_word_waiters(1, physical, 1), 1);
@@ -179,5 +229,39 @@ mod tests {
         assert_eq!(kernel.tasks[2].state, State::WaitingWord(physical));
         assert_eq!(kernel.wake_word_waiters(1, physical, u32::MAX), 1);
         assert_eq!(kernel.tasks[2].state, State::Ready);
+    }
+
+    #[test]
+    fn semaphore_posts_skip_stale_waiter_mappings_and_leave_generic_waiters_alone() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
+        let physical = 0x1000;
+        kernel.park_on_word(2, physical, NO_DEADLINE, 0, None, Some(0x2000));
+        kernel.park_on_word(3, physical, NO_DEADLINE, 0, None, Some(0x3000));
+        kernel.park_on_word(4, physical, NO_DEADLINE, 0, None, None);
+
+        let count = Cell::new(SEM_CONTENDED);
+        let mut transfer = |operation: BufferOperation<'_>| match operation {
+            BufferOperation::ResolveWord { address: 0x2000, physical, .. } => {
+                *physical = 0x9000;
+                Ok(())
+            }
+            BufferOperation::ResolveWord { physical, .. } => {
+                *physical = 0x1000;
+                Ok(())
+            }
+            BufferOperation::WriteUser { address: 0x4000, bytes, .. } => {
+                count.set(u32::from_le_bytes(bytes.try_into().unwrap()));
+                Ok(())
+            }
+            _ => panic!("unexpected memory operation"),
+        };
+        kernel.post_semaphore(1, 0x4000, SEM_CONTENDED, &mut transfer);
+        assert_eq!(kernel.tasks[2].frame.payload()[0], EFAULT);
+        assert_eq!(kernel.tasks[3].state, State::Ready);
+        assert_eq!(kernel.tasks[4].state, State::WaitingWord(physical));
+        assert_eq!(count.get(), SEM_CONTENDED);
+        kernel.post_semaphore(1, 0x4000, SEM_CONTENDED, &mut transfer);
+        assert_eq!(count.get(), SEM_CONTENDED + 1);
     }
 }

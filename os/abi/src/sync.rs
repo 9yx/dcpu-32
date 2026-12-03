@@ -19,6 +19,14 @@ pub const RELEASE_WORD: u32 = 92;
 /// that the release completed. EAGAIN leaves both words unchanged.
 pub const WAIT_WORD_RELEASE: u32 = 93;
 
+/// A is the semaphore word address. C, X and Y carry the clock and deadline.
+/// A successful return delivers one token directly from POST_SEMAPHORE.
+pub const WAIT_SEMAPHORE: u32 = 107;
+/// A is the semaphore word address and B its expected contended value.
+/// Deliver one token to a waiting task or increment the available count.
+pub const POST_SEMAPHORE: u32 = 108;
+pub const SEM_CONTENDED: u32 = 1 << 31;
+
 pub const NO_DEADLINE: u32 = 0;
 pub const MONOTONIC: u32 = 1;
 pub const REALTIME: u32 = 2;
