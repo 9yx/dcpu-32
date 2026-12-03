@@ -33,6 +33,7 @@ def check(workspace, expected):
 check(root, host_packages)
 check(root / "os", {
     "dcpu32-os-abi": set(),
+    "dcpu32-net": {"dcpu32-user", "smoltcp"},
     "dcpu32-microkernel": {"dcpu32-os-abi"},
     "dcpu32-ne-resources": set(),
     "dcpu32-gdi": {"dcpu32-ne-resources"},

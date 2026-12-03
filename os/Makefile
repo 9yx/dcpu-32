@@ -133,7 +133,13 @@ shell-check: shell-image emulator
 	python3 tests/iconv.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/pathchk.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)"
 
-.PHONY: dynamic-loader-check
+.PHONY: tcp-check dynamic-loader-check
+tcp-check: emulator
+	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bin microkernel --bin init --bin posix-server
+	$(GUEST) build $(FLAGS) -p dcpu32-net --example tcp-echo
+	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
+	python3 tests/tcp.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/posix-server" "$(BINS)/examples/tcp-echo"
+
 dynamic-loader-check: image emulator
 	cargo build --manifest-path ../Cargo.toml --locked --target-dir "$(OUT)" --release -p dcpu32-rust --bin dcpu32-ld
 	LD_PRELOAD="$(ROOT)/target/llvm-dcpu32/libDCPU32.so" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared.s" -o "$(OUT)/dynamic-loader.o"
@@ -150,7 +156,7 @@ dynamic-loader-check: image emulator
 	"$(OUT)/release/dcpu32-ld" -shared -Bsymbolic --gc-sections -o "$(OUT)/libprogram-symbolic.so" "$(OUT)/dynamic-program.o"
 	python3 tests/dynamic-loader.py "$(EMU)" "$(OUT)/dynamic-loader.bin" "$(OUT)/libfixture.so" "$(OUT)/libprovider.so" "$(OUT)/libneeded.so" "$(OUT)/libcycle_link.so" "$(OUT)/libbroken.so" "$(OUT)/libprogram.so" "$(OUT)/libprogram-symbolic.so"
 
-check: run $(OUT)/programs.bin shell-check dynamic-loader-check
+check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-8388608}" cargo test --locked --target-dir "$(OUT)" --workspace
 	python3 tests/boot-arguments.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)" "$(OUT)/shell.ustar"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"

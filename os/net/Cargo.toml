@@ -1,0 +1,16 @@
+[package]
+name = "dcpu32-net"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+smoltcp = { version = "0.14.0", default-features = false, features = [
+    "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-tcp-reno",
+] }
+
+[dev-dependencies]
+dcpu32-user = { path = "../user" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("dcpu32"))'] }
