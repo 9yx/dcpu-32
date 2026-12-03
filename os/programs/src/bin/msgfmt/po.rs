@@ -204,35 +204,7 @@ fn quoted(mut input: &[u8], output: &mut Vec<u8>) -> core::result::Result<(), &'
         let byte = match byte {
             b'"' if input.is_empty() => return Ok(()),
             b'"' => return Err(b"unexpected data after quoted string"),
-            b'\\' => {
-                let (&escaped, rest) = input.split_first().ok_or(b"unfinished escape".as_slice())?;
-                input = rest;
-                match escaped {
-                    b'a' => 7, b'b' => 8, b't' => 9, b'n' => 10, b'v' => 11, b'f' => 12, b'r' => 13,
-                    b'?' | b'\'' | b'"' | b'\\' => escaped,
-                    b'0'..=b'7' => {
-                        let mut value = u16::from(escaped - b'0');
-                        for _ in 0..2 {
-                            let Some((&digit @ b'0'..=b'7', rest)) = input.split_first() else { break; };
-                            input = rest;
-                            value = value * 8 + u16::from(digit - b'0');
-                        }
-                        u8::try_from(value).map_err(|_| b"escape outside the byte range".as_slice())?
-                    }
-                    b'x' => {
-                        let mut value = None::<u8>;
-                        while let Some((&next, rest)) = input.split_first() {
-                            let Some(digit) = (next as char).to_digit(16) else { break };
-                            value = Some(value.unwrap_or(0).checked_mul(16)
-                                .and_then(|value| value.checked_add(digit as u8))
-                                .ok_or(b"escape outside the byte range".as_slice())?);
-                            input = rest;
-                        }
-                        value.ok_or(b"empty hexadecimal escape".as_slice())?
-                    }
-                    _ => return Err(b"unknown escape"),
-                }
-            }
+            b'\\' => super::c_escape::byte(&mut input)?,
             _ => byte,
         };
         if byte == 0 {

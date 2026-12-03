@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "common/atomic_file.rs"]
 mod atomic_file;
+#[path = "common/c_escape.rs"]
+mod c_escape;
 #[path = "msgfmt/format.rs"]
 mod format;
 #[path = "msgfmt/mo.rs"]
