@@ -111,6 +111,9 @@ pub const fn service<'a, D: BlockDevice>(
         .with_mapped_write_range(dcpu32_user::vm::mapped_write_range)
         .with_terminal_foreground(terminal_foreground)
         .with_terminal_control(terminal_control)
+        .with_pty_events(|terminal, events| {
+            let _ = terminal_control(0, [dcpu32_os_abi::terminal::DELIVER_EVENTS, terminal, events, 0]);
+        })
         .with_terminal_session(terminal_session)
         .with_terminal_signal(terminal_signal)
         .with_terminal_access(terminal_access, terminal_readiness)

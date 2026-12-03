@@ -525,19 +525,34 @@ impl Kernel {
     }
 
     pub(super) fn terminal_control(&mut self, [operation, terminal, group, reserved]: [u32; 4]) {
-        use dcpu32_os_abi::terminal::{ATTACH, GET, HANGUP, SET_FOREGROUND};
+        use dcpu32_os_abi::terminal::{
+            ATTACH, DELIVER_EVENTS, EVENT_MASK, GET, HANGUP, INTERRUPT, QUIT, SET_FOREGROUND, SUSPEND,
+            WINDOW_CHANGE,
+        };
 
-        if reserved != 0 || (operation != SET_FOREGROUND && group != 0) {
+        if reserved != 0 || (!matches!(operation, SET_FOREGROUND | DELIVER_EVENTS) && group != 0) {
             return self.tasks[SERVER].error(EINVAL);
         }
-        if operation == HANGUP {
+        if matches!(operation, HANGUP | DELIVER_EVENTS) {
             if terminal == 0 || self.tasks[SERVER].frame.regs[super::A] != 0 {
+                return self.tasks[SERVER].error(EINVAL);
+            }
+            if operation == DELIVER_EVENTS && (group == 0 || group & !EVENT_MASK != 0) {
                 return self.tasks[SERVER].error(EINVAL);
             }
             if let Some(slot) = self.terminal_sessions.iter()
                 .position(|entry| entry.is_some_and(|entry| entry.terminal == terminal))
             {
-                self.end_terminal_session(slot, true);
+                if operation == HANGUP {
+                    self.end_terminal_session(slot, true);
+                } else if let Some(attached) = self.terminal_sessions[slot] {
+                    let foreground = Membership { session: attached.session, group: attached.foreground };
+                    for (event, signal) in [(INTERRUPT, SIGINT), (QUIT, SIGQUIT), (SUSPEND, SIGTSTP), (WINDOW_CHANGE, SIGWINCH)] {
+                        if group & event != 0 {
+                            self.signal_group(foreground, signal);
+                        }
+                    }
+                }
             }
             return self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
         }

@@ -315,6 +315,9 @@ mod tests {
         let window = crate::termios::WinSize { ws_row: 42, ws_col: 120 };
         assert_eq!(client.pty_control(master, PtyControl::SetWindowSize(window)), Ok(0));
         assert_eq!(client.pty_control(slave, PtyControl::WindowSize), Ok(window.encode()));
+        let events = client.pty_control(slave, PtyControl::TakeEvents).unwrap();
+        assert_eq!(PtyId::decode_events(events), Some((id, dcpu32_os_abi::terminal::WINDOW_CHANGE)));
+        assert_eq!(client.pty_control(master, PtyControl::TakeEvents), Ok(0));
         assert_eq!(client.pty_control(directory, PtyControl::Flush { queue: crate::termios::TCIOFLUSH }), Err(crate::ENOTTY));
         assert_eq!(client.pty_control(unopened, PtyControl::Flow { action: crate::termios::TCOON }), Err(crate::EBADF));
         let (_, stat) = client.getattr(slave_fid, DEV_MOUNT_ID).unwrap();
@@ -341,6 +344,19 @@ mod tests {
             assert_eq!(client.read(slave, 0, &mut read_block), Ok(read_block.len()));
             assert_eq!(read_block, block);
         }
+
+        use crate::termios::{ISIG, TCSANOW, VINTR};
+        let mut attrs = client.pty_attrs(slave, None).unwrap();
+        attrs.c_lflag = ISIG;
+        client.pty_attrs(slave, Some((TCSANOW, attrs))).unwrap();
+        for _ in 0..blocks {
+            assert_eq!(client.write_pty_input(master, &block), Ok((Ok(block.len()), 0)));
+        }
+        assert_eq!(client.write_pty_input(master, b"full"), Ok((Err(EAGAIN), 0)));
+        let (written, events) = client.write_pty_input(master, &[attrs.c_cc[VINTR]]).unwrap();
+        assert_eq!(written, Ok(1));
+        assert_eq!(PtyId::decode_events(events), Some((id, dcpu32_os_abi::terminal::INTERRUPT)));
+        assert_eq!(client.read(slave, 0, &mut bytes), Err(EAGAIN));
 
         for _ in 1..8 {
             let other = walked(&mut client, root, &[b"ptmx"]);

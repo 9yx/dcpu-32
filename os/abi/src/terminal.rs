@@ -10,3 +10,11 @@ pub const GET: u32 = 1;
 pub const SET_FOREGROUND: u32 = 2;
 /// A is zero. Release the association and signal the foreground group.
 pub const HANGUP: u32 = 3;
+/// A is zero. X holds a nonempty mask of terminal events.
+pub const DELIVER_EVENTS: u32 = 4;
+
+pub const INTERRUPT: u32 = 1;
+pub const QUIT: u32 = 2;
+pub const SUSPEND: u32 = 4;
+pub const WINDOW_CHANGE: u32 = 8;
+pub const EVENT_MASK: u32 = INTERRUPT | QUIT | SUSPEND | WINDOW_CHANGE;

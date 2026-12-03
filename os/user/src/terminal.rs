@@ -210,19 +210,23 @@ impl Terminal {
         self.signal.take()
     }
 
-    fn process_signal(&mut self, byte: u8) -> bool {
+    fn input_signal(&self, byte: u8) -> Option<i32> {
         if byte == 0 || self.attrs.c_lflag & ISIG == 0 {
-            return false;
+            return None;
         }
-        let signal = if byte == self.attrs.c_cc[VINTR] {
-            SIGINT
+        if byte == self.attrs.c_cc[VINTR] {
+            Some(SIGINT)
         } else if byte == self.attrs.c_cc[VQUIT] {
-            SIGQUIT
+            Some(SIGQUIT)
         } else if byte == self.attrs.c_cc[VSUSP] {
-            SIGTSTP
+            Some(SIGTSTP)
         } else {
-            return false;
-        };
+            None
+        }
+    }
+
+    fn process_signal(&mut self, byte: u8) -> bool {
+        let Some(signal) = self.input_signal(byte) else { return false; };
         if self.attrs.c_lflag & NOFLSH == 0 {
             self.flush_input();
             self.discard_output();
@@ -323,11 +327,15 @@ impl Terminal {
         self.count < INPUT_BYTES
     }
 
-    /// Accept flow control even if the input queue cannot hold another byte.
+    pub(crate) fn is_pty_control_byte(&self, byte: u8) -> bool {
+        let byte = self.strip_input(byte);
+        !self.literal_next && (self.is_pty_flow_byte(byte) || self.input_signal(byte).is_some())
+    }
+
+    /// Accept flow and signal controls even when the input queue is full.
     pub(crate) fn pty_receive(&mut self, byte: u8) -> bool {
-        if !self.pty_input_room() {
-            let byte = self.strip_input(byte);
-            return self.is_pty_flow_byte(byte) && self.process_flow(byte);
+        if !self.pty_input_room() && !self.is_pty_control_byte(byte) {
+            return false;
         }
         let mut input = Some(byte);
         self.poll_input(|| Ok(input.take())).expect("in-memory PTY input");

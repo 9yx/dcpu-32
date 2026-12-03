@@ -532,6 +532,7 @@ impl<T: Tree> Session<T> {
                     Some(8) => PtyControl::Flow { action: body.u32().ok_or(EINVAL)? },
                     Some(9) => PtyControl::Drain,
                     Some(10) => PtyControl::SendBreak,
+                    Some(11) => PtyControl::TakeEvents,
                     _ => return Err(EINVAL),
                 };
                 if !body.done() || payload.len() < 4 { return Err(EINVAL); }
@@ -672,7 +673,7 @@ impl<T: Tree> Session<T> {
                 payload[..4].copy_from_slice(&(read as u32).to_le_bytes());
                 4 + read
             }
-            wire::TWRITE => {
+            wire::TWRITE | wire::TPTYWRITE => {
                 let fid = body.u32().ok_or(EINVAL)?;
                 let offset = body.u64().ok_or(EINVAL)?;
                 let count = body.u32().ok_or(EINVAL)? as usize;
@@ -684,6 +685,22 @@ impl<T: Tree> Session<T> {
                 let (flags, io_node) = entry.opened.ok_or(EBADF)?;
                 if flags & wire::ACCESS_MODE == wire::OPEN_READ_ONLY {
                     return Err(EBADF);
+                }
+                if kind == wire::TPTYWRITE {
+                    if offset != 0 || payload.len() < 12 {
+                        return Err(EINVAL);
+                    }
+                    self.tree.pty_read_state(io_node)?;
+                    let (error, written) = match self.tree.write(io_node, 0, data) {
+                        Ok(written) if written <= count => (0, written as u32),
+                        Ok(_) => return Err(EIO),
+                        Err(error) => (error, 0),
+                    };
+                    let events = self.tree.pty_control(io_node, crate::pty::PtyControl::TakeEvents)?;
+                    payload[..4].copy_from_slice(&error.to_le_bytes());
+                    payload[4..8].copy_from_slice(&written.to_le_bytes());
+                    payload[8..12].copy_from_slice(&events.to_le_bytes());
+                    return Ok(wire::header(out, kind + 1, tag, 12));
                 }
                 let offset = (flags & O_APPEND == 0).then_some(offset);
                 let written = io(&mut self.tree, io_node, FileIo::Write(offset, data))?;

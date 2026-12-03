@@ -55,6 +55,7 @@ pub(super) const TPTYCONTROL: u8 = 224;
 pub(super) const TPTYPEEK: u8 = 226;
 pub(super) const TPTYATTR: u8 = 228;
 pub(super) const TPTYREADSTATE: u8 = 230;
+pub(super) const TPTYWRITE: u8 = 232;
 pub(super) const RLERROR: u8 = 7;
 /// Minimum negotiated frame size, including the full Rlopen/Rlcreate reply.
 pub const MIN_MSIZE: usize = 24;

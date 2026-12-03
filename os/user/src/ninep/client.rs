@@ -360,6 +360,7 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
                 }
                 PtyControl::Drain => out.u32(9),
                 PtyControl::SendBreak => out.u32(10),
+                PtyControl::TakeEvents => out.u32(11),
             }
         })?;
         let value = reply.u32().ok_or(EPROTO)?;
@@ -619,6 +620,23 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     pub fn write(&mut self, file: Opened, offset: u64, input: &[u8]) -> Result<usize, u32> {
         let limit = self.write_limit(file)?;
         self.write_packet(file, offset, &input[..input.len().min(limit)])
+    }
+
+    pub(super) fn write_pty_input(&mut self, file: Opened, input: &[u8]) -> Result<(Result<usize, u32>, u32), u32> {
+        let count = input.len().min(self.write_limit(file)?);
+        let mut reply = self.request(wire::TPTYWRITE, |out| {
+            out.u32(file.fid.0)?;
+            out.u64(0)?;
+            out.u32(count as u32)?;
+            out.bytes(&input[..count])
+        })?;
+        let error = reply.u32().ok_or(EPROTO)?;
+        let written = reply.u32().ok_or(EPROTO)? as usize;
+        let events = reply.u32().ok_or(EPROTO)?;
+        if written > count || (error != 0 && written != 0) || !reply.done() {
+            return Err(EPROTO);
+        }
+        Ok((if error == 0 { Ok(written) } else { Err(error) }, events))
     }
 
     /// Split a regular-file write at transport boundaries. A short Rwrite

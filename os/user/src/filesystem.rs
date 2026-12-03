@@ -288,6 +288,10 @@ pub trait ArchivePort {
     fn pty_control(&mut self, _handle: RemoteHandle, _control: crate::pty::PtyControl) -> Result<u32, u32> {
         Err(EINVAL)
     }
+    fn write_pty_input(&mut self, handle: RemoteHandle, input: &[u8]) -> Result<(Result<usize, u32>, u32), u32> {
+        let result = self.write(handle, 0, input);
+        Ok((result, self.pty_control(handle, crate::pty::PtyControl::TakeEvents).unwrap_or(0)))
+    }
     fn read(&mut self, handle: RemoteHandle, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
     fn write(&mut self, _handle: RemoteHandle, _offset: u64, _input: &[u8]) -> Result<usize, u32> {
         Err(EROFS)
@@ -554,6 +558,7 @@ pub(crate) struct FileSystem<'a, D: BlockDevice> {
     archive: Archive<D>,
     remote: Option<&'a mut dyn ArchivePort>,
     devices: Option<&'a mut dyn ArchivePort>,
+    pty_events: Option<fn(u32, u32)>,
     tmp: TmpFs<'a>,
 }
 
@@ -643,7 +648,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) const fn new(device: D) -> Self {
-        Self { archive: Archive::new(device), remote: None, devices: None, tmp: TmpFs::new(&mut []) }
+        Self { archive: Archive::new(device), remote: None, devices: None, pty_events: None, tmp: TmpFs::new(&mut []) }
+    }
+
+    pub(crate) const fn set_pty_events(&mut self, deliver: fn(u32, u32)) {
+        self.pty_events = Some(deliver);
     }
 
     pub(crate) const fn set_tmpfs(&mut self, ram: &'a mut [u8]) {
@@ -1588,11 +1597,20 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, node: Node, change: Option<(u32, crate::termios::Termios)>,
     ) -> Result<crate::termios::Termios, u32> {
         let Node::Remote(_, Some(handle)) = node else { return Err(crate::ENOTTY) };
-        self.mount(true)?.pty_attrs(handle, change)
+        let result = self.mount(true)?.pty_attrs(handle, change);
+        if change.is_some() {
+            self.take_pty_events(handle);
+        }
+        result
     }
 
     pub(crate) fn write_pty(&mut self, node: Node, input: &[u8]) -> Result<usize, u32> {
         let Node::Remote(_, Some(handle)) = node else { return Err(EINVAL) };
+        if node.pty_slave().is_none() {
+            let (result, events) = self.mount(true)?.write_pty_input(handle, input)?;
+            self.deliver_pty_events(events);
+            return result;
+        }
         self.mount(true)?.write(handle, 0, input)
     }
 
@@ -1601,7 +1619,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         mut deliver: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Result<usize, u32> {
         let Node::Remote(_, Some(handle)) = node else { return Err(EINVAL) };
-        self.mount(true)?.read_pty(handle, count, &mut deliver)
+        let result = self.mount(true)?.read_pty(handle, count, &mut deliver);
+        if result.is_ok() {
+            self.take_pty_events(handle);
+        }
+        result
     }
 
     pub(crate) fn pty_control(&mut self, node: Node, control: crate::pty::PtyControl) -> Result<u32, u32> {
@@ -1609,13 +1631,38 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if !node.is_device_mount() || node.terminal_device().is_some() {
             return Err(EINVAL);
         }
-        self.mount(true)?.pty_control(handle, control)
+        let result = self.mount(true)?.pty_control(handle, control);
+        use crate::pty::PtyControl::{Flow, Flush, SetWindowSize};
+        if matches!(control, Flow { .. } | Flush { .. } | SetWindowSize(_)) {
+            self.take_pty_events(handle);
+        }
+        result
+    }
+
+    fn take_pty_events(&mut self, handle: RemoteHandle) {
+        if self.pty_events.is_some() {
+            if let Ok(events) = self.mount(true).and_then(|port| port.pty_control(handle, crate::pty::PtyControl::TakeEvents)) {
+                self.deliver_pty_events(events);
+            }
+        }
+    }
+
+    fn deliver_pty_events(&self, events: u32) {
+        if let (Some(deliver), Some((id, mask))) = (self.pty_events, crate::pty::PtyId::decode_events(events)) {
+            deliver(id.number(), mask);
+        }
     }
 
     pub(crate) fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
             Node::Archive(file) => self.archive.read(file, offset, output),
-            Node::Remote(_, Some(handle)) => self.mount(node.is_device_mount())?.read(handle, offset, output),
+            Node::Remote(_, Some(handle)) => {
+                let result = self.mount(node.is_device_mount())?.read(handle, offset, output);
+                if node.is_pty() && result.is_ok() {
+                    self.take_pty_events(handle);
+                }
+                result
+            }
             Node::Remote(_, None) => Err(EBADF),
             Node::Tmp(node) if node.is_directory() => Err(EISDIR),
             Node::Tmp(node) => self.temp().read(node, offset, output),

@@ -1,5 +1,6 @@
 //! Pseudo-terminal pair lifetime and byte transport.
 use core::ffi::CStr;
+use dcpu32_os_abi::{signal::{SIGINT, SIGQUIT, SIGTSTP}, terminal::{INTERRUPT, QUIT, SUSPEND, WINDOW_CHANGE}};
 use crate::{
     pipe::{Pipe, CAPACITY},
     terminal::Terminal,
@@ -12,6 +13,7 @@ use crate::{
 
 const PAIRS: usize = 8;
 const ID_MASK: u32 = 0x0fff_ffff;
+const EVENT_SHIFT: u32 = 28;
 pub(crate) const SLAVE_PREFIX: &[u8] = b"/dev/pts/";
 pub(crate) const NAME_CAPACITY: usize = SLAVE_PREFIX.len() + ID_MASK.ilog10() as usize + 2;
 pub(crate) const MASTER_DEVICE: u32 = 0x2000_0000;
@@ -45,6 +47,14 @@ impl PtyId {
     }
 
     pub fn number(self) -> u32 { self.0 }
+
+    pub(crate) fn decode_events(value: u32) -> Option<(Self, u32)> {
+        let events = value >> EVENT_SHIFT;
+        if events == 0 {
+            return None;
+        }
+        Self::from_number(value & ID_MASK).map(|id| (id, events))
+    }
 
     pub(crate) fn name(self, digits: &mut [u8; 10]) -> &[u8] {
         let mut value = self.0;
@@ -90,6 +100,7 @@ pub enum PtyControl {
     Flow { action: u32 },
     Drain,
     SendBreak,
+    TakeEvents,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +124,7 @@ pub(crate) struct Pair {
     slaves: usize,
     opened_slave: bool,
     master_output_stopped: bool,
+    events: u32,
     to_master: Pipe,
     to_slave: Pipe,
     terminal: Terminal,
@@ -126,7 +138,7 @@ impl Pair {
         Self {
             id, owner: None, master: true, unlocked: false, slaves: 0, opened_slave: false,
             master_output_stopped: false,
-            to_master: Pipe::device_stream(), to_slave: Pipe::device_stream(), terminal, received: 0,
+            events: 0, to_master: Pipe::device_stream(), to_slave: Pipe::device_stream(), terminal, received: 0,
         }
     }
 
@@ -172,12 +184,21 @@ impl Pair {
     pub(crate) fn terminal_control(&mut self, end: End, control: PtyControl) -> Result<u32, u32> {
         match control {
             PtyControl::WindowSize => return Ok(self.terminal.window_size.encode()),
-            PtyControl::SetWindowSize(size) => self.terminal.window_size = size,
+            PtyControl::SetWindowSize(size) => {
+                if self.terminal.window_size != size {
+                    self.terminal.window_size = size;
+                    self.events |= WINDOW_CHANGE;
+                }
+            }
             PtyControl::Flush { queue } => self.flush(end, queue)?,
             PtyControl::Flow { action } => self.flow(end, action)?,
             // Successful PTY writes are already available to the peer. A byte
             // stream also has no serial line on which to transmit a break.
             PtyControl::Drain | PtyControl::SendBreak => (),
+            PtyControl::TakeEvents => {
+                let events = core::mem::take(&mut self.events);
+                return Ok(if events == 0 { 0 } else { (events << EVENT_SHIFT) | self.id.number() });
+            }
             _ => return Err(crate::ENOTTY),
         }
         Ok(0)
@@ -253,14 +274,18 @@ impl Pair {
         self.terminal.pty_resume_echo(CAPACITY - output.queued_bytes(), &mut |byte| Self::echo_to(output, byte));
     }
 
-    fn receive_canonical(&mut self, byte: u8) -> bool {
-        if !self.terminal.pty_receive(byte) {
-            return false;
-        }
-        if self.terminal.take_signal().is_some() && self.terminal.attrs.c_lflag & NOFLSH == 0 {
+    fn capture_signal(&mut self) {
+        let event = match self.terminal.take_signal() {
+            Some(SIGINT) => INTERRUPT,
+            Some(SIGQUIT) => QUIT,
+            Some(SIGTSTP) => SUSPEND,
+            _ => return,
+        };
+        self.events |= event;
+        if self.terminal.attrs.c_lflag & NOFLSH == 0 {
             self.to_master.consume(self.to_master.queued_bytes());
+            self.to_slave.consume(self.to_slave.queued_bytes());
         }
-        true
     }
 
     fn service_input(&mut self) {
@@ -285,24 +310,25 @@ impl Pair {
                 break;
             }
             self.to_slave.peek(&mut input, false, true).expect("PTY input queue").expect("queued byte");
-            if !self.receive_canonical(input[0]) {
+            if !self.terminal.pty_receive(input[0]) {
                 break;
             }
             self.to_slave.consume(1);
+            self.capture_signal();
             self.resume_echo();
         }
     }
 
     fn write_canonical(&mut self, input: &[u8]) -> Result<usize, u32> {
         self.service_input();
-        if self.to_slave.queued_bytes() != 0 {
-            return Err(EAGAIN);
-        }
         let mut count = 0;
         for &byte in input {
-            if !self.receive_canonical(byte) {
+            if (self.to_slave.queued_bytes() != 0 && !self.terminal.is_pty_control_byte(byte))
+                || !self.terminal.pty_receive(byte)
+            {
                 break;
             }
+            self.capture_signal();
             self.service_input();
             count += 1;
         }
@@ -490,8 +516,9 @@ impl Pair {
         }
         let mut count = 0;
         for &byte in input {
-            if self.to_slave.queued_bytes() == CAPACITY
-                || CAPACITY - self.to_master.queued_bytes() < self.terminal.pty_echo_space(byte)
+            if (self.to_slave.queued_bytes() == CAPACITY
+                || CAPACITY - self.to_master.queued_bytes() < self.terminal.pty_echo_space(byte))
+                && !self.terminal.is_pty_control_byte(byte)
             {
                 break;
             }
@@ -500,10 +527,7 @@ impl Pair {
                 Self::echo_to(&mut self.to_slave, byte);
                 self.received = self.received.wrapping_add(1);
             }
-            if self.terminal.take_signal().is_some() && attrs.c_lflag & NOFLSH == 0 {
-                self.to_slave.consume(self.to_slave.queued_bytes());
-                output.consume(output.queued_bytes());
-            }
+            self.capture_signal();
             count += 1;
         }
         self.resume_echo();

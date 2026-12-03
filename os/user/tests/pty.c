@@ -21,6 +21,16 @@
 static volatile sig_atomic_t caught;
 static void interrupt_read(int signal) { caught = signal; }
 
+static volatile sig_atomic_t pty_interrupt, pty_quit, pty_suspend, pty_resize;
+static void record_pty_signal(int number) {
+    switch (number) {
+    case SIGINT: pty_interrupt = 1; break;
+    case SIGQUIT: pty_quit = 1; break;
+    case SIGTSTP: pty_suspend = 1; break;
+    case SIGWINCH: pty_resize = 1; break;
+    }
+}
+
 static void *check_canonical(void *payload) {
     struct termios attrs;
     return tcgetattr(*(int *)payload, &attrs) == 0 && (attrs.c_lflag & ICANON) ? payload : NULL;
@@ -59,6 +69,11 @@ static void check_controlling_pty(void) {
         CHECK(tcgetsid(alias) == getsid(0));
         CHECK(tcsetpgrp(alias, getppid()) == -1 && errno == EPERM);
         CHECK(tcsetpgrp(alias, 0) == -1 && errno == EINVAL);
+        struct termios attrs;
+        CHECK(tcgetattr(slave, &attrs) == 0);
+        attrs.c_lflag |= ISIG | ICANON | NOFLSH;
+        CHECK(tcsetattr(slave, TCSANOW, &attrs) == 0);
+        CHECK(signal(SIGWINCH, record_pty_signal) != SIG_ERR);
 
         int end_job[2];
         CHECK(pipe(end_job) == 0);
@@ -68,16 +83,27 @@ static void check_controlling_pty(void) {
             char byte;
             CHECK(close(end_job[1]) == 0);
             CHECK(tcgetsid(alias) == getsid(0));
+            CHECK(signal(SIGINT, record_pty_signal) != SIG_ERR);
+            CHECK(signal(SIGQUIT, record_pty_signal) != SIG_ERR);
+            CHECK(signal(SIGTSTP, record_pty_signal) != SIG_ERR);
             CHECK(read(end_job[0], &byte, 1) == 1);
+            CHECK(write(alias, "t", 1) == 1);
+            char line[8];
+            ssize_t n;
+            do {
+                n = read(slave, line, sizeof line);
+            } while (n == -1 && errno == EINTR);
+            CHECK(n == 3 && memcmp(line, "xy\n", 3) == 0);
+            CHECK(pty_interrupt && pty_quit && pty_suspend && pty_resize);
             _Exit(0);
         }
         CHECK(close(end_job[0]) == 0 && setpgid(job, job) == 0);
         CHECK(tcsetpgrp(alias, job) == 0 && tcgetpgrp(slave) == job);
         CHECK(signal(SIGTTOU, SIG_IGN) != SIG_ERR);
-        CHECK(tcsetpgrp(slave, getpgrp()) == 0);
         CHECK(write(end_job[1], "x", 1) == 1 && close(end_job[1]) == 0);
         int status;
         CHECK(waitpid(job, &status, 0) == job && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(!pty_resize && tcsetpgrp(slave, getpgrp()) == 0);
 
         caught = 0;
         CHECK(signal(SIGHUP, interrupt_read) != SIG_ERR);
@@ -98,6 +124,11 @@ static void check_controlling_pty(void) {
 
     CHECK(close(resume[0]) == 0);
     char byte;
+    CHECK(read(master, &byte, 1) == 1 && byte == 't');
+    const struct winsize window = { .ws_row = 57, .ws_col = 96 };
+    CHECK(tcsetwinsize(master, &window) == 0);
+    const char input[] = {'x', 3, 28, 26, 'y', '\n'};
+    CHECK(write(master, input, sizeof input) == sizeof input);
     CHECK(read(master, &byte, 1) == 1 && byte == 'r');
     CHECK(tcgetpgrp(master) == -1 && errno == ENOTTY);
     int duplicate = dup(master);

@@ -276,6 +276,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
+    pub const fn with_pty_events(mut self, deliver: fn(u32, u32)) -> Self {
+        self.fs.set_pty_events(deliver);
+        self
+    }
+
     pub const fn with_terminal_session(mut self, session: fn(u32) -> Result<u32, u32>) -> Self {
         self.terminal_session = session;
         self

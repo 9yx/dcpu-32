@@ -428,6 +428,10 @@ impl ArchivePort for ArchiveMount<'_> {
             if error == crate::ENOTTY { EINVAL } else { error }
         })
     }
+
+    fn write_pty_input(&mut self, handle: RemoteHandle, input: &[u8]) -> Result<(Result<usize, u32>, u32), u32> {
+        self.client.write_pty_input(self.file(handle)?.file, input)
+    }
     fn boot_mount(&mut self, output: &mut [u8]) -> Result<(usize, bool), u32> {
         let root = self.root()?;
         self.client.boot_mount(root, output)
