@@ -15,10 +15,10 @@ const SHN_XINDEX: u16 = 0xffff;
 pub(super) struct Elf<'a> {
     data: &'a [u8],
     kind: u16,
-    base: u32,
-    stride: u32,
-    count: u32,
-    section_names: u32,
+    pub base: u32,
+    pub stride: u32,
+    pub count: u32,
+    pub section_names: u32,
 }
 
 pub(super) struct Symbol<'a> {
@@ -148,7 +148,7 @@ impl<'a> Elf<'a> {
         Ok(())
     }
 
-    fn section(&self, index: u32) -> Option<&'a [u8]> {
+    pub fn section(&self, index: u32) -> Option<&'a [u8]> {
         if index >= self.count { return None; }
         region(self.data, self.base.checked_add(index.checked_mul(self.stride)?)?, 40)
     }
@@ -171,6 +171,10 @@ impl<'a> Elf<'a> {
 
     pub fn redundant_name(&self, symbol: &Symbol<'a>) -> Option<&'a [u8]> {
         let SectionIndex::Real(index) = symbol.section else { return None; };
+        self.section_name(index)
+    }
+
+    pub fn section_name(&self, index: u32) -> Option<&'a [u8]> {
         let names = self.string_table(self.section_names)?;
         string(names, word(self.section(index)?, 0)?)
     }
@@ -201,7 +205,7 @@ fn string(table: &[u8], offset: u32) -> Option<&[u8]> {
     Some(&tail[..end])
 }
 
-fn contents<'a>(data: &'a [u8], section: &[u8]) -> Option<&'a [u8]> {
+pub(super) fn contents<'a>(data: &'a [u8], section: &[u8]) -> Option<&'a [u8]> {
     region(data, word(section, 16)?, word(section, 20)?)
 }
 
@@ -210,10 +214,10 @@ fn region(data: &[u8], offset: u32, length: u32) -> Option<&[u8]> {
     data.get(offset as usize..usize::try_from(end).ok()?)
 }
 
-fn word(bytes: &[u8], index: usize) -> Option<u32> {
+pub(super) fn word(bytes: &[u8], index: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(index..index.checked_add(4)?)?.try_into().ok()?))
 }
 
-fn half(bytes: &[u8], index: usize) -> Option<u16> {
+pub(super) fn half(bytes: &[u8], index: usize) -> Option<u16> {
     Some(u16::from_le_bytes(bytes.get(index..index.checked_add(2)?)?.try_into().ok()?))
 }

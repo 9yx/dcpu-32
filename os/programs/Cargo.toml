@@ -101,6 +101,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "strip"
+test = false
+bench = false
+
+[[bin]]
 name = "tr"
 test = false
 bench = false

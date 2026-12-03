@@ -5,8 +5,8 @@ extern crate alloc;
 
 #[path = "common/ar_archive.rs"]
 mod ar_archive;
-#[path = "ar/archive.rs"]
-mod archive;
+#[path = "common/ar_encode.rs"]
+mod ar_encode;
 #[path = "common/atomic_file.rs"]
 mod atomic_file;
 #[path = "common/object_file.rs"]
@@ -75,7 +75,7 @@ fn run(start: &Startup<'_>) -> i32 {
         if status != 0 { return status; }
     }
     if modifies || request.rebuild {
-        let data = match archive::encode(&members) {
+        let data = match ar_encode::encode(&members) {
             Ok(data) => data,
             Err(error) => return fail(archive_name, error),
         };
