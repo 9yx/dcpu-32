@@ -195,13 +195,25 @@ impl NamedMessageQueues {
         } else {
             None
         };
+        self.release_description(index);
+        Ok(removed)
+    }
+
+    pub(crate) fn release_io(&mut self, id: DescriptionId) -> Result<(), u32> {
+        let index = self.description_index(id)?;
+        self.release_description(index);
+        Ok(())
+    }
+
+    fn release_description(&mut self, index: usize) {
+        let description = self.descriptions[index].as_mut().unwrap();
         description.references -= 1;
         if description.references == 0 {
+            let queue_index = description.queue;
             self.descriptions[index] = None;
-            queue.descriptions -= 1;
+            self.queues[queue_index].as_mut().unwrap().descriptions -= 1;
             self.reap(queue_index);
         }
-        Ok(removed)
     }
 
     pub fn attributes(&self, id: DescriptionId) -> Result<Attributes, u32> {

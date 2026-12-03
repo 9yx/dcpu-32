@@ -79,13 +79,14 @@ pub fn mq_timedsend(fd: i32, data: &[u8], priority: u32, deadline: Timespec) -> 
 }
 
 pub(crate) fn send(fd: i32, data: &[u8], priority: u32, deadline: Option<Timespec>) -> Result<(), u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     if data.len() > MESSAGE_BYTES_MAX { return Err(EMSGSIZE); }
     let mut buffer = [0; IO_BUFFER_MAX];
     let start = encode_transfer(&mut buffer, fd, priority, deadline)?;
     let length = start + data.len();
     buffer[start..length].copy_from_slice(data);
     let op = if deadline.is_some() { MQ_TIMEDSEND } else { MQ_SEND };
-    restart_deferred(|| call_exchange_buffer(op, &mut buffer[..length], length)).map(|_| ())
+    restart_deferred(|| call_exchange_buffer(op | CANCELLABLE_IO, &mut buffer[..length], length)).map(|_| ())
 }
 
 pub fn mq_receive(fd: i32, output: &mut [u8]) -> Result<(u32, usize), u32> {
@@ -99,12 +100,13 @@ pub fn mq_timedreceive(fd: i32, output: &mut [u8], deadline: Timespec) -> Result
 pub(crate) fn receive(
     fd: i32, capacity: usize, deadline: Option<Timespec>, deliver: impl FnOnce(u32, &[u8]),
 ) -> Result<(u32, usize), u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     let capacity = capacity.min(MESSAGE_BYTES_MAX);
     let mut buffer = [0; IO_BUFFER_MAX];
     let header = encode_transfer(&mut buffer, fd, capacity as u32, deadline)?;
     let length = (4 + capacity).max(header);
     let op = if deadline.is_some() { MQ_TIMEDRECEIVE } else { MQ_RECEIVE };
-    let count = restart_deferred(|| call_exchange_buffer(op, &mut buffer[..length], header))?;
+    let count = restart_deferred(|| call_exchange_buffer(op | CANCELLABLE_IO, &mut buffer[..length], header))?;
     if count > capacity { return Err(EIO); }
     let priority = u32::from_le_bytes(buffer[..4].try_into().unwrap());
     deliver(priority, &buffer[4..4 + count]);
