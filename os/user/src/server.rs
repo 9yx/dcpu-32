@@ -491,7 +491,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
-            | PTY_CONTROL)
+            | PTY_CONTROL | TTYNAME)
         {
             if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
@@ -2702,9 +2702,29 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn terminal_name(&mut self, fd: u32) -> Result<u32, u32> {
         match self.descriptors.get(fd)? {
             OpenFile::Console(..) => Ok(crate::terminal::TTY_RDEV),
-            OpenFile::Filesystem(index) => self.files.file(index).node.terminal_device()
-                .map(|device| device as u32)
-                .ok_or(ENOTTY),
+            OpenFile::Filesystem(index) => {
+                let node = self.files.file_ref(index).node;
+                if !node.is_pty() {
+                    return node.terminal_device().map(|device| device as u32).ok_or(ENOTTY);
+                }
+                let open = self.fs.stat(node)?;
+                if let Some(slave) = crate::pty::PtyId::from_slave_device(open.st_rdev) {
+                    let mut buffer = [0; crate::TTY_NAME_MAX];
+                    let path = slave.slave_path(&mut buffer)?;
+                    let published = pathname::lookup(
+                        self.fs, &WorkingDirectory::ROOT.relative(), self.credentials.effective(),
+                        path.to_bytes(), FinalLink::Follow,
+                    ).and_then(|found| found.existing())
+                        .map_err(|error| if error == ENOENT { crate::ENODEV } else { error })?;
+                    let published = self.fs.stat(published)?;
+                    if (open.st_dev, open.st_ino, open.st_rdev)
+                        != (published.st_dev, published.st_ino, published.st_rdev)
+                    {
+                        return Err(crate::ENODEV);
+                    }
+                }
+                Ok(open.st_rdev)
+            }
             _ => Err(ENOTTY),
         }
     }

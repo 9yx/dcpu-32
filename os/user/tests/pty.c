@@ -25,6 +25,13 @@ static void *check_canonical(void *payload) {
     return tcgetattr(*(int *)payload, &attrs) == 0 && (attrs.c_lflag & ICANON) ? payload : NULL;
 }
 
+static void *check_slave_name(void *payload) {
+    int fd = *(int *)payload;
+    char name[TTY_NAME_MAX];
+    return ttyname_r(fd, name, sizeof name) == 0 && strncmp(name, "/dev/pts/", 9) == 0
+        ? payload : NULL;
+}
+
 static long elapsed_ms(struct timespec start, struct timespec end) {
     return (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
 }
@@ -207,6 +214,13 @@ void _start(void) {
     CHECK(strncmp(path, "/dev/pts/", 9) == 0 && strlen(path) > 9);
     char *shared_name = ptsname(master);
     CHECK(shared_name && strcmp(shared_name, path) == 0);
+    char name[TTY_NAME_MAX];
+    errno = EBUSY;
+    CHECK(ttyname_r(master, name, sizeof "/dev/ptmx" - 1) == ERANGE && errno == EBUSY);
+    CHECK(ttyname_r(master, name, sizeof "/dev/ptmx") == 0 && strcmp(name, "/dev/ptmx") == 0);
+    char *terminal_name = ttyname(master);
+    CHECK(terminal_name && strcmp(terminal_name, "/dev/ptmx") == 0);
+    CHECK(ttyname_r(-1, name, sizeof name) == EBADF);
 
     DIR *dir = opendir("/dev/pts");
     CHECK(dir != NULL);
@@ -221,6 +235,7 @@ void _start(void) {
     int other = open("/dev/null", O_RDWR);
     CHECK(other >= 0);
     CHECK(grantpt(other) == -1 && errno == EINVAL);
+    CHECK(ttyname_r(other, name, sizeof name) == ENOTTY);
     CHECK(close(other) == 0);
 
     CHECK(open(path, O_RDWR | O_NOCTTY) == -1 && errno == EACCES);
@@ -239,6 +254,13 @@ void _start(void) {
     CHECK(seteuid(getuid()) == 0);
     int slave = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
     CHECK(slave >= 0);
+    CHECK(ttyname_r(slave, name, sizeof name) == 0 && strcmp(name, path) == 0);
+    terminal_name = ttyname(slave);
+    CHECK(terminal_name && strcmp(terminal_name, path) == 0);
+    pthread_t name_thread;
+    void *name_result;
+    CHECK(pthread_create(&name_thread, NULL, check_slave_name, &slave) == 0);
+    CHECK(pthread_join(name_thread, &name_result) == 0 && name_result == &slave);
     CHECK(unlockpt(slave) == -1 && errno == EINVAL);
 
     struct pollfd ends[] = {{duplicate, POLLIN | POLLOUT, 0}, {slave, POLLIN | POLLOUT, 0}};
@@ -434,6 +456,8 @@ void _start(void) {
     CHECK(read_only >= 0);
     CHECK(write(duplicate, "end", 3) == 3 && close(duplicate) == 0);
     CHECK(open(path, O_RDWR | O_NOCTTY) == -1 && errno == ENOENT);
+    CHECK(ttyname_r(slave, name, sizeof name) == ENODEV);
+    CHECK(ttyname(slave) == NULL && errno == ENODEV);
     CHECK(poll(&ends[1], 1, 0) == 1 && ends[1].revents == (POLLIN | POLLHUP | POLLERR));
     CHECK(read(slave, bytes, sizeof bytes) == 3 && memcmp(bytes, "end", 3) == 0);
     CHECK(poll(&ends[1], 1, 0) == 1 && ends[1].revents == (POLLIN | POLLHUP | POLLERR));

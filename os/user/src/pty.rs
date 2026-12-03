@@ -1,4 +1,5 @@
 //! Pseudo-terminal pair lifetime and byte transport.
+use core::ffi::CStr;
 use crate::{
     pipe::{Pipe, CAPACITY},
     terminal::Terminal,
@@ -6,7 +7,7 @@ use crate::{
         Termios, WinSize, ECHO, ICANON, ISIG, NOFLSH, ONLCR, OPOST, TCIFLUSH, TCIOFF, TCIOFLUSH,
         TCION, TCOFLUSH, TCOOFF, TCOON, TCSAFLUSH, VSTART, VSTOP,
     },
-    EACCES, EAGAIN, EINVAL, EIO, ENOENT, ENOSPC,
+    EACCES, EAGAIN, EINVAL, EIO, ENOENT, ENOSPC, ERANGE,
 };
 
 const PAIRS: usize = 8;
@@ -23,6 +24,24 @@ impl PtyId {
     pub fn from_master_device(device: u32) -> Option<Self> {
         let id = device & ID_MASK;
         (id != 0 && device & !ID_MASK == MASTER_DEVICE).then_some(Self(id))
+    }
+
+    pub(crate) fn from_slave_device(device: u32) -> Option<Self> {
+        if !Self::is_slave_device(device) {
+            return None;
+        }
+        Self::from_number(device & ID_MASK)
+    }
+
+    pub(crate) fn slave_path(self, output: &mut [u8]) -> Result<&CStr, u32> {
+        let mut digits = [0; 10];
+        let name = self.name(&mut digits);
+        let len = SLAVE_PREFIX.len() + name.len() + 1;
+        let output = output.get_mut(..len).ok_or(ERANGE)?;
+        output[..SLAVE_PREFIX.len()].copy_from_slice(SLAVE_PREFIX);
+        output[SLAVE_PREFIX.len()..len - 1].copy_from_slice(name);
+        output[len - 1] = 0;
+        CStr::from_bytes_with_nul(output).map_err(|_| EIO)
     }
 
     pub fn number(self) -> u32 { self.0 }

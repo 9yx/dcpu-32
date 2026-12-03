@@ -24,13 +24,14 @@ fn spin() -> ! {
 }
 
 fn run() -> i32 {
+    let mut name = [0; dcpu32_user::TTY_NAME_MAX];
     let shell = getpgrp().unwrap();
     assert_eq!(tcgetpgrp(0), Ok(shell));
     assert_eq!(tcgetpgrp(-1), Err(EBADF));
     assert_eq!(tcgetsid(1), getsid(0));
     assert_eq!(tcgetsid(-1), Err(EBADF));
     assert_eq!(isatty(-1), Err(EBADF));
-    assert_eq!(ttyname(-1), Err(EBADF));
+    assert_eq!(ttyname(-1, &mut name), Err(EBADF));
     assert_eq!(ctermid(), Ok(c"/dev/tty"));
     let tty = open(b"/dev/tty", O_RDWR | O_NOCTTY).unwrap();
     assert_eq!(tcgetsid(tty), getsid(0));
@@ -41,7 +42,7 @@ fn run() -> i32 {
     close(directory).unwrap();
     let alias = dup(0).unwrap();
     assert_eq!(isatty(alias), Ok(true));
-    assert_eq!(ttyname(alias), Ok(c"/dev/tty"));
+    assert_eq!(ttyname(alias, &mut name), Ok(c"/dev/tty"));
     assert_eq!(tcgetsid(alias), getsid(0));
     close(alias).unwrap();
     assert_eq!(tcsetpgrp(0, 0), Err(22));
@@ -53,7 +54,7 @@ fn run() -> i32 {
     assert_eq!(tcgetpgrp(input), Err(ENOTTY));
     assert_eq!(tcgetsid(input), Err(ENOTTY));
     assert_eq!(isatty(input), Ok(false));
-    assert_eq!(ttyname(input), Err(ENOTTY));
+    assert_eq!(ttyname(input, &mut name), Err(ENOTTY));
     assert_eq!(tcgetwinsize(input), Err(ENOTTY));
     assert_eq!(tcsendbreak(input, 0), Err(ENOTTY));
     assert_eq!(tcgetwinsize(-1), Err(EBADF));
@@ -74,11 +75,12 @@ fn run() -> i32 {
         assert!(console >= 0);
         assert_eq!(ctermid(), Err(ENOTTY));
         assert_eq!(tcgetsid(console), Err(ENOTTY));
-        assert_eq!(ttyname(console), Ok(c"/dev/console"));
+        let mut name = [0; dcpu32_user::TTY_NAME_MAX];
+        assert_eq!(ttyname(console, &mut name), Ok(c"/dev/console"));
         close(console).unwrap();
         assert_eq!(tcgetsid(tty), Err(ENOTTY));
         assert_eq!(isatty(tty), Ok(true));
-        assert_eq!(ttyname(tty), Ok(c"/dev/tty"));
+        assert_eq!(ttyname(tty, &mut name), Ok(c"/dev/tty"));
         close(tty).unwrap();
         assert_eq!(tcgetpgrp(0), Err(ENOTTY));
         assert_eq!(tcgetsid(0), Err(ENOTTY));

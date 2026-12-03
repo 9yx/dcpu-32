@@ -2092,22 +2092,26 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
     0
 }
 
+/// # Safety
+/// Calls and access to the returned library-owned buffer must be serialized.
 #[no_mangle]
-pub extern "C" fn ttyname(fd: c_int) -> *mut c_char {
-    match crate::ttyname(fd) {
-        Ok(path) => path.as_ptr().cast_mut(),
-        Err(errno) => {
-            failure(errno as c_int);
-            ptr::null_mut()
-        }
+pub unsafe extern "C" fn ttyname(fd: c_int) -> *mut c_char {
+    static mut NAME: [u8; crate::TTY_NAME_MAX] = [0; crate::TTY_NAME_MAX];
+    let name = ptr::addr_of_mut!(NAME).cast();
+    let error = unsafe { ttyname_r(fd, name, crate::TTY_NAME_MAX) };
+    if error != 0 {
+        failure(error);
+        return ptr::null_mut();
     }
+    name
 }
 
 /// # Safety
 /// A non-null `name` must point to at least `namesize` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn ttyname_r(fd: c_int, name: *mut c_char, namesize: usize) -> c_int {
-    let path = match crate::ttyname(fd) {
+    let mut buffer = [0; crate::TTY_NAME_MAX];
+    let path = match crate::ttyname(fd, &mut buffer) {
         Ok(path) => path,
         Err(errno) => return errno as c_int,
     };

@@ -265,10 +265,24 @@ pub fn ctermid() -> Result<&'static CStr, u32> {
     call([CTERMID, 0, 0, 0]).and_then(decode_terminal_path)
 }
 
-/// Name of the terminal device associated with an open descriptor.
+/// Write the NUL-terminated name of the terminal associated with an open descriptor.
 #[cfg(target_arch = "dcpu32")]
-pub fn ttyname(fd: i32) -> Result<&'static CStr, u32> {
-    call([TTYNAME, fd as u32, 0, 0]).and_then(decode_terminal_path)
+pub fn ttyname(fd: i32, output: &mut [u8]) -> Result<&CStr, u32> {
+    let device = call([TTYNAME, fd as u32, 0, 0])?;
+    if let Some(slave) = crate::pty::PtyId::from_slave_device(device) {
+        return slave.slave_path(output);
+    }
+    let path = if device == crate::pty::MASTER_DEVICE
+        || crate::pty::PtyId::from_master_device(device).is_some()
+    {
+        c"/dev/ptmx"
+    } else {
+        decode_terminal_path(device)?
+    };
+    let bytes = path.to_bytes_with_nul();
+    let output = output.get_mut(..bytes.len()).ok_or(crate::ERANGE)?;
+    output.copy_from_slice(bytes);
+    CStr::from_bytes_with_nul(output).map_err(|_| EIO)
 }
 
 #[cfg(target_arch = "dcpu32")]

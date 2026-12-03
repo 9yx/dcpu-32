@@ -18,12 +18,11 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 
     let mut line = [0; TTY_NAME_MAX];
-    let (output, status) = match ttyname(0) {
+    let (output, status) = match ttyname(0, &mut line) {
         Ok(path) => {
-            let name = path.to_bytes();
-            line[..name.len()].copy_from_slice(name);
-            line[name.len()] = b'\n';
-            (&line[..=name.len()], 0)
+            let len = path.to_bytes().len();
+            line[len] = b'\n';
+            (&line[..=len], 0)
         }
         Err(ENOTTY) => (b"not a tty\n".as_slice(), 1),
         Err(_) => {

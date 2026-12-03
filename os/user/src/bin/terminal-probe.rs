@@ -65,7 +65,7 @@ fn system_console() -> i32 {
     seteuid(0).unwrap();
     let fd = open(path, O_WRONLY).unwrap();
     assert_eq!(isatty(fd), Ok(true));
-    assert_eq!(ttyname(fd), Ok(c"/dev/console"));
+    assert_eq!(ttyname(fd, &mut [0; dcpu32_user::TTY_NAME_MAX]), Ok(c"/dev/console"));
     assert_eq!(read(fd, &mut [0]), Err(EBADF));
     fd
 }
@@ -83,7 +83,7 @@ fn controlling_terminal() -> i32 {
     let tty = dup(terminal).unwrap();
     close(terminal).unwrap();
     assert_eq!(isatty(tty), Ok(true));
-    assert_eq!(ttyname(tty), Ok(c"/dev/tty"));
+    assert_eq!(ttyname(tty, &mut [0; dcpu32_user::TTY_NAME_MAX]), Ok(c"/dev/tty"));
     assert_eq!(tcgetsid(tty), tcgetsid(1));
     assert_eq!(tcgetattr(tty), tcgetattr(1));
     assert_eq!(tcgetwinsize(tty), tcgetwinsize(1));
