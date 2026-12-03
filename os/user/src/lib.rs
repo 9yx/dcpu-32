@@ -81,6 +81,8 @@ mod printf;
 mod monetary;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod ndbm;
+#[cfg(any(target_arch = "dcpu32", test))]
+pub mod utmpx;
 mod protocol;
 pub mod select;
 pub mod socket;

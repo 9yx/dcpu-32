@@ -71,6 +71,8 @@ mod termination;
 mod syslog;
 pub(crate) use syslog::reset_lock_in_child as reset_syslog_lock_in_child;
 mod termios_speeds;
+mod utmpx;
+pub(crate) use utmpx::reset_lock_in_child as reset_utmpx_lock_in_child;
 mod tree_search;
 mod vm;
 mod walk;
