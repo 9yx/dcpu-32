@@ -86,6 +86,9 @@ pub trait Tree {
         Err(ENOSYS)
     }
     fn close(&mut self, _node: Self::Node) {}
+    fn pty_peek(&mut self, _io_node: Self::Node, _output: &mut [u8]) -> Result<usize, u32> {
+        Err(crate::ENOTTY)
+    }
     fn pty_control(&mut self, _io_node: Self::Node, _control: crate::pty::PtyControl) -> Result<u32, u32> {
         Err(crate::ENOTTY)
     }
@@ -479,10 +482,14 @@ impl<T: Tree> Session<T> {
                     },
                     Some(2) => PtyControl::Unlock,
                     Some(3) => PtyControl::Events,
+                    Some(4) => PtyControl::Consume { count: body.u32().ok_or(EINVAL)? },
                     _ => return Err(EINVAL),
                 };
                 if !body.done() || payload.len() < 4 { return Err(EINVAL); }
-                let (_, node) = self.entry(fid)?.opened.ok_or(EBADF)?;
+                let (flags, node) = self.entry(fid)?.opened.ok_or(EBADF)?;
+                if matches!(control, PtyControl::Consume { .. }) && flags & wire::ACCESS_MODE == wire::OPEN_WRITE_ONLY {
+                    return Err(EBADF);
+                }
                 payload[..4].copy_from_slice(&self.tree.pty_control(node, control)?.to_le_bytes());
                 4
             }
@@ -577,7 +584,7 @@ impl<T: Tree> Session<T> {
                 payload[..2].copy_from_slice(&(size as u16).to_le_bytes());
                 2 + size
             }
-            wire::TREAD | wire::TREADDIR => {
+            wire::TREAD | wire::TREADDIR | wire::TPTYPEEK => {
                 let fid = body.u32().ok_or(EINVAL)?;
                 let offset = body.u64().ok_or(EINVAL)?;
                 let count = body.u32().ok_or(EINVAL)? as usize;
@@ -602,6 +609,11 @@ impl<T: Tree> Session<T> {
                         return Err(EOVERFLOW);
                     }
                     writer.len()
+                } else if kind == wire::TPTYPEEK {
+                    if offset != 0 {
+                        return Err(EINVAL);
+                    }
+                    self.tree.pty_peek(io_node, data)?
                 } else {
                     io(&mut self.tree, io_node, FileIo::Read(offset, data))?
                 };

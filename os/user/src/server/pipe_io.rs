@@ -1,7 +1,9 @@
 //! Assemble pipe and socket I/O and retain requests while a stream is blocked.
 use super::read_reply;
 use crate::{
-    descriptors::{Descriptors, OpenFile, OpenFiles, RightSet},
+    archive::BlockDevice,
+    descriptors::{Descriptors, FileDescription, OpenFile, OpenFiles, RightSet},
+    filesystem::FileSystem,
     pipe::{End, PIPE_BUF},
     protocol::*,
     socket::{socket_type, MSG_CTRUNC, MSG_NOSIGNAL, MSG_PEEK, SCM_MAX_FD},
@@ -24,8 +26,17 @@ pub(super) enum PipeIo {
         index: usize, count: usize, large: bool, stream: bool, no_signal: bool,
         remaining: usize, nonblocking: bool, fifo: Option<usize>,
     },
+    Pty { index: usize, transfer: PtyTransfer, count: usize, nonblocking: bool },
     PacketRead(PacketRead),
     PacketWrite(PacketWrite),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PtyTransfer {
+    ReadInline,
+    ReadBuffer,
+    ReadVector,
+    Write,
 }
 
 impl PipeIo {
@@ -46,7 +57,8 @@ impl PipeIo {
 
     pub(super) fn end(self) -> End {
         match self {
-            Self::Write { .. } | Self::PacketWrite(_) => End::Write,
+            Self::Write { .. } | Self::PacketWrite(_)
+            | Self::Pty { transfer: PtyTransfer::Write, .. } => End::Write,
             _ => End::Read,
         }
     }
@@ -144,13 +156,14 @@ impl PipeState {
         }
     }
 
-    pub(super) fn submit(
-        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, io: PipeIo, scratch: &mut [u8],
+    pub(super) fn submit<D: BlockDevice>(
+        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>,
+        io: PipeIo, scratch: &mut [u8],
         copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         // The kernel keeps this process asleep until the server sends a reply.
         // Its pending write therefore retains exclusive use of this buffer.
-        let reply = self.try_pipe(descriptors, files, io, scratch, copy);
+        let reply = self.try_pipe(descriptors, files, fs, io, scratch, copy);
         if reply.is_none() {
             self.pending = Some(io);
         }
@@ -166,20 +179,44 @@ impl PipeState {
         self.pending.take().is_some()
     }
 
-    pub(super) fn resume(
-        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, scratch: &mut [u8],
+    pub(super) fn resume<D: BlockDevice>(
+        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>, scratch: &mut [u8],
         copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
-        let reply = self.try_pipe(descriptors, files, self.pending?, scratch, copy)?;
+        let reply = self.try_pipe(descriptors, files, fs, self.pending?, scratch, copy)?;
         self.pending = None;
         Some(reply)
     }
 
-    fn try_pipe(
-        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, io: PipeIo, scratch: &mut [u8],
+    fn try_pipe<D: BlockDevice>(
+        &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>,
+        io: PipeIo, scratch: &mut [u8],
         mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         match io {
+            PipeIo::Pty { index, transfer, count, nonblocking } => {
+                let node = files.file_ref(index).node;
+                let mut interrupted = false;
+                let mut inline = [0; INLINE];
+                let result = match transfer {
+                    PtyTransfer::ReadInline => fs.read(node, 0, &mut inline[..count]),
+                    PtyTransfer::ReadBuffer | PtyTransfer::ReadVector => fs.read_pty(node, count, |bytes| {
+                        let result = copy(bytes);
+                        interrupted = result == Err(EAGAIN);
+                        result
+                    }),
+                    PtyTransfer::Write => fs.write_pty(node, &self.write.bytes[..count]),
+                };
+                match result {
+                    Ok(n) => Some(match transfer {
+                        PtyTransfer::ReadInline => read_reply(n as u32, inline),
+                        PtyTransfer::ReadBuffer => [0, READ_PIPE | n as u32, 0, 0],
+                        _ => [0, n as u32, 0, 0],
+                    }),
+                    Err(EAGAIN) if !nonblocking || interrupted => None,
+                    Err(errno) => Some([errno, 0, 0, 0]),
+                }
+            }
             PipeIo::PacketRead(read) => read.try_receive(descriptors, files, scratch, copy),
             PipeIo::PacketWrite(write) => write.try_send(files, &self.write.bytes, self.rights.as_ref()),
             PipeIo::Read { index, count, wait, nonblocking, .. } => {
@@ -269,6 +306,51 @@ impl PipeState {
         }
     }
 
+    fn prepare_pty(
+        &mut self, index: usize, file: FileDescription, nonblocking: bool, request: Message,
+        copy_input: impl FnOnce(&mut [u8]) -> Result<(), u32>,
+    ) -> PipeRequest {
+        let [header, _, lo, hi] = request;
+        let op = header & 0xffff;
+        let inline = (header >> 16) as usize;
+        let length = hi as usize;
+        let (transfer, count, mode) = match op {
+            READ => (PtyTransfer::ReadInline, inline, file.can_read()),
+            WRITE => (PtyTransfer::Write, inline, file.can_write()),
+            READ_BUFFER if header == op => (PtyTransfer::ReadBuffer, length, file.can_read()),
+            READ_VECTOR if header == op => (PtyTransfer::ReadVector, length, file.can_read()),
+            WRITE_VECTOR if header == op => (PtyTransfer::Write, length, file.can_write()),
+            WRITE_FILE_BUFFER if header == op || header == op | ((SOCKET_SEND_CAPPED as u32) << 16) => {
+                (PtyTransfer::Write, length, file.can_write())
+            }
+            _ => return PipeRequest::Other,
+        };
+        let maximum = match op {
+            READ | WRITE => INLINE,
+            READ_VECTOR | WRITE_VECTOR => i32::MAX as usize,
+            _ => IO_BUFFER_MAX,
+        };
+        if !mode {
+            return PipeRequest::Reply([EBADF, 0, 0, 0]);
+        }
+        if count > maximum || (matches!(op, READ_BUFFER | WRITE_FILE_BUFFER) && count == 0) {
+            return PipeRequest::Reply([EINVAL, 0, 0, 0]);
+        }
+        let count = count.min(IO_BUFFER_MAX);
+        if count == 0 {
+            return PipeRequest::Reply([0; 4]);
+        }
+        if op == WRITE {
+            self.write.bytes[..4].copy_from_slice(&lo.to_le_bytes());
+            self.write.bytes[4..INLINE].copy_from_slice(&hi.to_le_bytes());
+        } else if matches!(transfer, PtyTransfer::Write) {
+            if let Err(errno) = copy_input(&mut self.write.bytes[..count]) {
+                return PipeRequest::Reply([errno, 0, 0, 0]);
+            }
+        }
+        PipeRequest::Io(PipeIo::Pty { index, transfer, count, nonblocking })
+    }
+
     pub(super) fn prepare(
         &mut self,
         request: Message,
@@ -285,6 +367,15 @@ impl PipeState {
             self.reset(files);
         }
         let file = descriptors.get(fd);
+        if matches!(op, READ | WRITE | READ_BUFFER | WRITE_FILE_BUFFER | READ_VECTOR | WRITE_VECTOR) {
+            if let Ok(description @ OpenFile::Filesystem(index)) = file {
+                let file = *files.file_ref(index);
+                if file.node.is_pty() {
+                    let nonblocking = files.is_nonblocking(description);
+                    return self.prepare_pty(index, file, nonblocking, request, copy_input);
+                }
+            }
+        }
         if matches!(op, READ | WRITE | READ_BUFFER | WRITE_FILE_BUFFER | READ_VECTOR | WRITE_VECTOR
             | SOCKET_SEND | SOCKET_RECV | SOCKET_RECVFROM) {
             if let Ok(OpenFile::Socket(index)) = file {
@@ -502,19 +593,20 @@ mod tests {
         let mut files = OpenFiles::new();
         let index = files.pipes.create(false).unwrap();
         let mut state = PipeState::new();
+        let mut fs = crate::filesystem::FileSystem::new(crate::archive::NoDisk);
         let mut scratch = [0; 32];
         let message = b"socket queue";
         let io = PipeIo::ReadBuffer { index, count: scratch.len(), peek: false, vector: false, nonblocking: false, control: None, fifo: None };
 
-        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| unreachable!()), None);
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| unreachable!()), None);
         assert_eq!(files.pipes.get(index).write(message, false, true, false), Some(Ok(message.len())));
-        assert_eq!(state.resume(&mut descriptors, &mut files, &mut scratch, |_| Err(EAGAIN)), None);
-        assert_eq!(state.resume(&mut descriptors, &mut files, &mut scratch, |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
-        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |data| {
+        assert_eq!(state.resume(&mut descriptors, &mut files, &mut fs, &mut scratch, |_| Err(EAGAIN)), None);
+        assert_eq!(state.resume(&mut descriptors, &mut files, &mut fs, &mut scratch, |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |data| {
             assert_eq!(data, message);
             Ok(())
         }), Some([0, READ_PIPE | message.len() as u32, 0, 0]));
-        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| unreachable!()), None);
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| unreachable!()), None);
     }
 
     #[test]
@@ -523,6 +615,7 @@ mod tests {
         let mut files = OpenFiles::new();
         let (sender, receiver) = descriptors.socket_pair(crate::socket::SocketKind::Stream, 0, &mut files).unwrap();
         let mut state = PipeState::new();
+        let mut fs = crate::filesystem::FileSystem::new(crate::archive::NoDisk);
         let mut scratch = [0; IO_BUFFER_MAX];
         let request = [SOCKET_SEND | SOCKET_VECTOR, sender, 0, (IO_BUFFER_MAX + 1) as u32];
         let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |data| {
@@ -530,14 +623,14 @@ mod tests {
             data.fill(b'x');
             Ok(())
         }) else { panic!("expected vector write") };
-        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| unreachable!()),
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| unreachable!()),
             Some([0, IO_BUFFER_MAX as u32, 0, 0]));
 
         for peek in [0, MSG_PEEK, 0] {
             let request = [SOCKET_RECV | SOCKET_VECTOR | ((peek as u32) << 16), receiver, 0, 2];
             let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
                 else { panic!("expected vector read") };
-            assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |data| {
+            assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |data| {
                 assert_eq!(data, b"xx");
                 Ok(())
             }), Some([0, 2, 0, 0]));
@@ -545,7 +638,7 @@ mod tests {
         let request = [SOCKET_RECV | SOCKET_VECTOR, receiver, 0, IO_BUFFER_MAX as u32];
         let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
             else { panic!("expected remaining vector data") };
-        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |data| {
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |data| {
             assert_eq!(data.len(), IO_BUFFER_MAX - 4);
             Ok(())
         }), Some([0, (IO_BUFFER_MAX - 4) as u32, 0, 0]));
@@ -559,6 +652,7 @@ mod tests {
         let (sender, receiver) = descriptors.socket_pair(crate::socket::SocketKind::Stream, 0, &mut files).unwrap();
         let (reader, writer) = descriptors.pipe(0, &mut files).unwrap();
         let mut state = PipeState::new();
+        let mut fs = crate::filesystem::FileSystem::new(crate::archive::NoDisk);
         let mut scratch = [0; 32];
         let flags = SOCKET_VECTOR | (1 << (16 + SOCKET_RIGHTS_SHIFT));
         let PipeRequest::Io(io) = state.prepare([SOCKET_SEND | flags, sender, 0, 5], &mut descriptors, &mut files, |data| {
@@ -566,15 +660,15 @@ mod tests {
             data[4] = b'x';
             Ok(())
         }) else { panic!("expected a sendmsg operation") };
-        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| unreachable!()), Some([0, 1, 0, 0]));
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| unreachable!()), Some([0, 1, 0, 0]));
         descriptors.close(writer, &mut files).unwrap();
 
         let request = [SOCKET_RECV | flags, receiver, 0, 8];
         let PipeRequest::Io(io) = state.prepare(request, &mut descriptors, &mut files, |_| unreachable!())
             else { panic!("expected a recvmsg operation") };
-        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
         assert!(matches!(descriptors.get(writer), Err(EBADF)));
-        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |data| {
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |data| {
             assert_eq!(data[..4], writer.to_le_bytes());
             assert_eq!(&data[4..], b"x");
             Ok(())

@@ -262,6 +262,7 @@ mod tests {
         let sender_index = descriptors.socket_index(sender).unwrap();
         files.socket(sender_index).binding = Some((1, name));
         let mut state = PipeState::new();
+        let mut fs = crate::filesystem::FileSystem::new(crate::archive::NoDisk);
         let mut scratch = [0; DATAGRAM_METADATA_MAX + DATAGRAM_MAX];
         let flags = SOCKET_VECTOR | (SCM_MAX_FD as u32) << (16 + SOCKET_RIGHTS_SHIFT);
         let send = [SOCKET_SEND | flags, sender, 0, IO_BUFFER_MAX as u32];
@@ -273,7 +274,7 @@ mod tests {
             data.fill(b'd');
             Ok(())
         }) else { panic!("expected a datagram send") };
-        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |_| unreachable!()),
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |_| unreachable!()),
             Some([0, DATAGRAM_MAX as u32, 0, 0]));
         descriptors.close(writer, &mut files).unwrap();
 
@@ -282,7 +283,7 @@ mod tests {
             else { panic!("expected a datagram receive") };
         for errno in [EFAULT, EAGAIN] {
             let mut copies = 0;
-            let reply = state.submit(&mut descriptors, &mut files, io, &mut scratch, |bytes| {
+            let reply = state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |bytes| {
                 copies += 1;
                 if copies == 1 {
                     assert_eq!(bytes.len(), DATAGRAM_METADATA_MAX);
@@ -300,7 +301,7 @@ mod tests {
         }
 
         let mut copies = 0;
-        assert_eq!(state.submit(&mut descriptors, &mut files, io, &mut scratch, |bytes| {
+        assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, |bytes| {
             copies += 1;
             if copies == 2 {
                 assert!(bytes.iter().all(|&byte| byte == b'd'));

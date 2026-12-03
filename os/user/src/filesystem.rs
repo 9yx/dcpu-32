@@ -269,6 +269,13 @@ pub trait ArchivePort {
     fn sync_storage(&mut self) -> Result<(), u32> {
         Ok(())
     }
+    fn read_pty(
+        &mut self, _handle: RemoteHandle, _count: usize,
+        _deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
+    ) -> Result<usize, u32> {
+        Err(EINVAL)
+    }
+
     fn pty_control(&mut self, _handle: RemoteHandle, _control: crate::pty::PtyControl) -> Result<u32, u32> {
         Err(EINVAL)
     }
@@ -504,6 +511,12 @@ impl Node {
         }
     }
 
+    pub(crate) fn is_pty(self) -> bool {
+        matches!(self, Self::Remote(stat, _)
+            if stat.st_dev == DEV_MOUNT_ID && stat.st_mode & S_IFMT == crate::stat::S_IFCHR
+            && crate::pty::PtyId::is_pty_device(stat.st_rdev))
+    }
+
     pub(crate) fn is_device_mount(self) -> bool {
         matches!(self, Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID)
     }
@@ -685,11 +698,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn pty_poll(&mut self, node: Node) -> Option<i16> {
-        use crate::{poll::POLLERR, pty::{PtyControl, PtyId}};
-        let Node::Remote(stat, Some(_)) = node else { return None };
-        if !node.is_device_mount() || stat.st_mode & S_IFMT != crate::stat::S_IFCHR
-            || !PtyId::is_pty_device(stat.st_rdev)
-        {
+        use crate::{poll::POLLERR, pty::PtyControl};
+        if !node.is_pty() {
             return None;
         }
         Some(self.pty_control(node, PtyControl::Events).ok()
@@ -1525,6 +1535,19 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 mount.close_lookup(handle);
             }
         }
+    }
+
+    pub(crate) fn write_pty(&mut self, node: Node, input: &[u8]) -> Result<usize, u32> {
+        let Node::Remote(_, Some(handle)) = node else { return Err(EINVAL) };
+        self.mount(true)?.write(handle, 0, input)
+    }
+
+    pub(crate) fn read_pty(
+        &mut self, node: Node, count: usize,
+        mut deliver: impl FnMut(&[u8]) -> Result<(), u32>,
+    ) -> Result<usize, u32> {
+        let Node::Remote(_, Some(handle)) = node else { return Err(EINVAL) };
+        self.mount(true)?.read_pty(handle, count, &mut deliver)
     }
 
     pub(crate) fn pty_control(&mut self, node: Node, control: crate::pty::PtyControl) -> Result<u32, u32> {

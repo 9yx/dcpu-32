@@ -52,6 +52,7 @@ pub enum PtyControl {
     Grant { uid: u32, gid: u32 },
     Unlock,
     Events,
+    Consume { count: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -120,13 +121,19 @@ impl Pair {
     }
 
     pub(crate) fn read(&mut self, end: End, output: &mut [u8]) -> Result<usize, u32> {
+        let count = self.peek(end, output)?;
+        self.consume(end, count)?;
+        Ok(count)
+    }
+
+    pub(crate) fn peek(&self, end: End, output: &mut [u8]) -> Result<usize, u32> {
         if output.is_empty() {
             return Ok(0);
         }
         let hung_up = self.peer_hung_up(end);
         let queue = match end {
-            End::Master => &mut self.to_master,
-            End::Slave => &mut self.to_slave,
+            End::Master => &self.to_master,
+            End::Slave => &self.to_slave,
         };
         if queue.queued_bytes() == 0 {
             return match (hung_up, end) {
@@ -135,7 +142,19 @@ impl Pair {
                 (false, _) => Err(EAGAIN),
             };
         }
-        queue.read(output, true, true).expect("nonblocking PTY queue")
+        queue.peek(output, true, true).expect("nonblocking PTY queue")
+    }
+
+    pub(crate) fn consume(&mut self, end: End, count: usize) -> Result<(), u32> {
+        let queue = match end {
+            End::Master => &mut self.to_master,
+            End::Slave => &mut self.to_slave,
+        };
+        if count > queue.queued_bytes() {
+            return Err(crate::EINVAL);
+        }
+        queue.consume(count);
+        Ok(())
     }
 
     pub(crate) fn write(&mut self, end: End, input: &[u8]) -> Result<usize, u32> {

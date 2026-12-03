@@ -696,7 +696,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         };
         match prepared {
             PipeRequest::Io(io) => {
-                let reply = transfer.pipe.submit(&mut process.descriptors, &mut self.files, io, self.scratch, |bytes| {
+                let reply = transfer.pipe.submit(&mut process.descriptors, &mut self.files, &mut self.fs, io, self.scratch, |bytes| {
                     copy_output(caller, bytes)
                 });
                 if let Some((index, end)) = io.completed_fifo_io(reply) {
@@ -1079,7 +1079,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 result
             };
             let reply = if let Some(io) = pending_stream {
-                let reply = transfer.pipe.resume(&mut process.descriptors, &mut self.files, self.scratch, |bytes| {
+                let reply = transfer.pipe.resume(&mut process.descriptors, &mut self.files, &mut self.fs, self.scratch, |bytes| {
                     copy(caller, bytes)
                 });
                 if let Some((index, end)) = io.completed_fifo_io(reply) {

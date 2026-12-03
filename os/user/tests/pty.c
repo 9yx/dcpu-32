@@ -3,15 +3,20 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define CHECK(condition) do { if (!(condition)) _Exit(__LINE__); } while (0)
+
+static volatile sig_atomic_t caught;
+static void interrupt_read(int signal) { caught = signal; }
 
 void _start(void) {
     CHECK(posix_openpt(O_RDONLY) == -1 && errno == EINVAL);
@@ -96,6 +101,12 @@ void _start(void) {
     CHECK(write(slave, "out", 3) == 3);
     CHECK(read(duplicate, bytes, sizeof bytes) == 3 && memcmp(bytes, "out", 3) == 0);
 
+    char left[] = "ve", right[] = "ctor";
+    struct iovec out_vec[] = {{left, 2}, {right, 4}};
+    struct iovec in_vec[] = {{bytes, 3}, {bytes + 3, 5}};
+    CHECK(writev(duplicate, out_vec, 2) == 6);
+    CHECK(readv(slave, in_vec, 2) == 6 && memcmp(bytes, "vector", 6) == 0);
+
     char block[256] = {0};
     for (unsigned index = 0; index < 4096 / sizeof block; index++)
         CHECK(write(duplicate, block, sizeof block) == sizeof block);
@@ -104,6 +115,66 @@ void _start(void) {
     CHECK(poll(ends, 2, 0) == 2 && ends[0].revents == POLLOUT);
     for (unsigned index = 1; index < 4096 / sizeof block; index++)
         CHECK(read(slave, block, sizeof block) == sizeof block);
+
+    // A buffered read sleeps until the peer produces bytes. A short transfer
+    // must return immediately even when the caller supplied a larger buffer.
+    CHECK(fcntl(slave, F_SETFL, 0) == 0);
+    CHECK(pipe(sync) == 0);
+    reader = fork();
+    CHECK(reader >= 0);
+    if (reader == 0) {
+        char incoming[32];
+        CHECK(close(sync[0]) == 0 && write(sync[1], "r", 1) == 1 && close(sync[1]) == 0);
+        CHECK(read(slave, incoming, sizeof incoming) == 5 && memcmp(incoming, "block", 5) == 0);
+        _Exit(0);
+    }
+    CHECK(close(sync[1]) == 0 && read(sync[0], &byte, 1) == 1 && close(sync[0]) == 0);
+    CHECK(nanosleep(&delay, NULL) == 0);
+    CHECK(waitpid(reader, &status_code, WNOHANG) == 0);
+    CHECK(write(duplicate, "block", 5) == 5);
+    CHECK(waitpid(reader, &status_code, 0) == reader && WIFEXITED(status_code) && WEXITSTATUS(status_code) == 0);
+    CHECK(pipe(sync) == 0);
+    reader = fork();
+    CHECK(reader >= 0);
+    if (reader == 0) {
+        struct sigaction action = {0};
+        action.sa_handler = interrupt_read;
+        CHECK(sigemptyset(&action.sa_mask) == 0 && sigaction(SIGUSR1, &action, NULL) == 0);
+        CHECK(close(sync[0]) == 0 && write(sync[1], "s", 1) == 1 && close(sync[1]) == 0);
+        char incoming[32];
+        CHECK(read(slave, incoming, sizeof incoming) == -1 && errno == EINTR && caught == SIGUSR1);
+        CHECK(read(slave, incoming, sizeof incoming) == 5 && memcmp(incoming, "after", 5) == 0);
+        _Exit(0);
+    }
+    CHECK(close(sync[1]) == 0 && read(sync[0], &byte, 1) == 1 && close(sync[0]) == 0);
+    CHECK(nanosleep(&delay, NULL) == 0);
+    CHECK(kill(reader, SIGUSR1) == 0 && write(duplicate, "after", 5) == 5);
+    CHECK(waitpid(reader, &status_code, 0) == reader && WIFEXITED(status_code) && WEXITSTATUS(status_code) == 0);
+    CHECK(fcntl(slave, F_SETFL, O_NONBLOCK) == 0);
+
+    // Check deferred buffered writes after the peer frees space.
+    for (unsigned index = 0; index < 4096 / sizeof block; index++)
+        CHECK(write(duplicate, block, sizeof block) == sizeof block);
+    CHECK(fcntl(duplicate, F_SETFL, O_NONBLOCK) == 0);
+    CHECK(write(duplicate, "too full", 8) == -1 && errno == EAGAIN);
+    CHECK(fcntl(duplicate, F_SETFL, 0) == 0);
+    CHECK(pipe(sync) == 0);
+    pid_t writer = fork();
+    CHECK(writer >= 0);
+    if (writer == 0) {
+        CHECK(close(sync[0]) == 0 && write(sync[1], "w", 1) == 1 && close(sync[1]) == 0);
+        CHECK(write(duplicate, "buffered!", 9) == 9);
+        _Exit(0);
+    }
+    CHECK(close(sync[1]) == 0 && read(sync[0], &byte, 1) == 1 && close(sync[0]) == 0);
+    CHECK(nanosleep(&delay, NULL) == 0);
+    CHECK(waitpid(writer, &status_code, WNOHANG) == 0);
+    CHECK(read(slave, block, sizeof block) == sizeof block);
+    CHECK(waitpid(writer, &status_code, 0) == writer && WIFEXITED(status_code) && WEXITSTATUS(status_code) == 0);
+    for (unsigned index = 1; index < 4096 / sizeof block; index++)
+        CHECK(read(slave, block, sizeof block) == sizeof block);
+    CHECK(read(slave, bytes, sizeof bytes) == sizeof bytes && memcmp(bytes, "buffered", 8) == 0);
+    CHECK(read(slave, &byte, 1) == 1 && byte == '!');
 
     int others[7];
     for (unsigned i = 0; i < sizeof others / sizeof others[0]; i++) {

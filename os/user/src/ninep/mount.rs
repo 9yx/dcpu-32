@@ -391,6 +391,21 @@ impl<'a> ArchiveMount<'a> {
 }
 
 impl ArchivePort for ArchiveMount<'_> {
+    fn read_pty(
+        &mut self, handle: RemoteHandle, count: usize,
+        deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
+    ) -> Result<usize, u32> {
+        let file = self.file(handle)?.file;
+        let bytes = self.client.read_packet(super::wire::TPTYPEEK, file, 0, count)?;
+        let count = bytes.len();
+        if count != 0 {
+            // The broker serializes device requests, including this copy and consume.
+            deliver(bytes)?;
+            self.client.pty_control(file, crate::pty::PtyControl::Consume { count: count as u32 })?;
+        }
+        Ok(count)
+    }
+
     fn pty_control(&mut self, handle: RemoteHandle, control: crate::pty::PtyControl) -> Result<u32, u32> {
         let file = self.file(handle)?.file;
         self.client.pty_control(file, control).map_err(|error| {
@@ -997,5 +1012,60 @@ mod entropy_tests {
         FAIL.with(|fail| fail.set(false));
         assert_eq!(mount.read_entropy(&mut bytes), Ok(()));
         assert_eq!(bytes, [0x5a; crate::protocol::ENTROPY_MAX]);
+    }
+}
+
+#[cfg(test)]
+mod pty_tests {
+    extern crate std;
+
+    use super::*;
+    use crate::{ninep::{PtyExport, Session}, pty::PtyControl, EAGAIN, O_RDWR};
+    use std::cell::RefCell;
+
+    std::thread_local! {
+        static SERVER: RefCell<Session<PtyExport>> = const {
+            RefCell::new(Session::new(PtyExport::new(), 512))
+        };
+    }
+
+    fn exchange(frame: &mut [u8], request: usize) -> Result<usize, u32> {
+        let mut reply = [0; 512];
+        let size = SERVER.with(|server| server.borrow_mut().handle(&frame[..request], &mut reply))
+            .map_err(|_| EPROTO)?;
+        frame[..size].copy_from_slice(&reply[..size]);
+        Ok(size)
+    }
+
+    #[test]
+    fn pty_buffer_copy_consumes_bytes_only_after_delivery() {
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::devices(&mut frame, exchange);
+        const EFAULT: u32 = 14;
+        let master_name = b"dev/ptmx";
+        let master = mount.lookup_stat(master_name, LookupMetadata::Full)
+            .and_then(|stat| mount.open_flags(master_name, stat, O_RDWR)).unwrap();
+        assert_eq!(mount.pty_control(master, PtyControl::Name), Ok(1));
+        mount.pty_control(master, PtyControl::Grant { uid: 0, gid: 0 }).unwrap();
+        mount.pty_control(master, PtyControl::Unlock).unwrap();
+        let slave_name = b"dev/pts/1";
+        let stat = mount.lookup_stat(slave_name, LookupMetadata::Full).unwrap();
+        let slave = mount.open_flags(slave_name, stat, O_RDWR).unwrap();
+        let writer = mount.open_flags(slave_name, stat, O_WRONLY).unwrap();
+        assert_eq!(ArchivePort::write(&mut mount, master, 0, b"preserve"), Ok(8));
+        assert_eq!(mount.read_pty(writer, 8, &mut |_| unreachable!()), Err(EBADF));
+        assert_eq!(mount.pty_control(writer, PtyControl::Consume { count: 8 }), Err(EBADF));
+        assert_eq!(mount.read_pty(slave, 8, &mut |_| Err(EAGAIN)), Err(EAGAIN));
+        assert_eq!(mount.read_pty(slave, 8, &mut |_| Err(EFAULT)), Err(EFAULT));
+        assert_eq!(mount.pty_control(slave, PtyControl::Consume { count: 9 }), Err(EINVAL));
+        assert_eq!(mount.read_pty(slave, 3, &mut |bytes| {
+            assert_eq!(bytes, b"pre");
+            Ok(())
+        }), Ok(3));
+        assert_eq!(mount.read_pty(slave, 32, &mut |bytes| {
+            assert_eq!(bytes, b"serve");
+            Ok(())
+        }), Ok(5));
+        assert_eq!(mount.read_pty(slave, 8, &mut |_| unreachable!()), Err(EAGAIN));
     }
 }

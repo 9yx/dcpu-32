@@ -214,6 +214,11 @@ impl Tree for StandardDevices {
         }
     }
 
+    fn pty_peek(&mut self, node: DeviceNode, output: &mut [u8]) -> Result<usize, u32> {
+        let DeviceNode::Pty(node) = node else { return Err(crate::ENOTTY) };
+        self.ptys.as_mut().unwrap().pty_peek(node, output)
+    }
+
     fn pty_control(&mut self, node: DeviceNode, control: PtyControl) -> Result<u32, u32> {
         let DeviceNode::Pty(node) = node else { return Err(crate::ENOTTY) };
         self.ptys.as_mut().unwrap().pty_control(node, control)

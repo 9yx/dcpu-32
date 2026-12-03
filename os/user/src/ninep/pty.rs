@@ -181,10 +181,16 @@ impl Tree for PtyExport {
         }
     }
 
+    fn pty_peek(&mut self, node: PtyNode, output: &mut [u8]) -> Result<usize, u32> {
+        let (id, end) = stream(node).map_err(|_| crate::ENOTTY)?;
+        self.0.get(id)?.peek(end, output)
+    }
+
     fn pty_control(&mut self, node: PtyNode, control: PtyControl) -> Result<u32, u32> {
         let (id, end) = stream(node).map_err(|_| crate::ENOTTY)?;
         match (control, end) {
             (PtyControl::Events, _) => self.0.get(id).map(|pair| pair.poll_events(end) as u32),
+            (PtyControl::Consume { count }, _) => self.0.get_mut(id)?.consume(end, count as usize).map(|()| 0),
             (PtyControl::Name, End::Master) => self.0.master_mut(id).map(|_| id.number()),
             (PtyControl::Grant { uid, gid }, End::Master) => self.grant(id, uid, gid).map(|()| 0),
             (PtyControl::Unlock, End::Master) => self.unlock(id).map(|()| 0),
