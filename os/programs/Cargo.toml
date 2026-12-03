@@ -286,6 +286,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "strings"
+test = false
+bench = false
+
+[[bin]]
 name = "uname"
 test = false
 bench = false
