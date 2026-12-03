@@ -240,13 +240,16 @@ fn check_async_io() {
     let old = sigaction(SIGUSR1, Some(SigAction::handler(interrupt_wait, 0, 0))).unwrap();
     let timer = timer_create(CLOCK_MONOTONIC, Some(TimerNotification::Signal { number: SIGUSR1, value: 0 }))
         .unwrap();
+    // The first signal can be delivered before the wait starts.
+    let interval = Timespec::new(0, 50_000_000);
     timer_settime(timer, 0, Itimerspec {
-        it_interval: Timespec::default(),
-        it_value: Timespec::new(0, 1_000_000),
+        it_interval: interval,
+        it_value: interval,
     }).unwrap();
-    require(aio::wait(&[0], deadline) == Err(EINTR));
+    let result = aio::wait(&[0], deadline);
     timer_delete(timer).unwrap();
     sigaction(SIGUSR1, Some(old)).unwrap();
+    require(result == Err(EINTR));
 }
 
 fn check_file_advice(fd: i32) {
