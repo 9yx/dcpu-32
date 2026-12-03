@@ -58,6 +58,7 @@ struct Options {
     reset_atime: bool,
     substitutions: Vec<rename::Rule>,
     keep: bool,
+    link_copy: bool,
     update: bool,
     owner: bool,
     mode: bool,
@@ -93,6 +94,7 @@ impl Options {
                     b'c' => options.invert = true,
                     b'd' => options.directory_only = true,
                     b'k' => options.keep = true,
+                    b'l' => options.link_copy = true,
                     b'n' => options.first = true,
                     b't' => options.reset_atime = true,
                     b'u' => options.update = true,
@@ -151,6 +153,9 @@ impl Options {
                     _ => return Err(b"unsupported option"),
                 }
             }
+        }
+        if options.link_copy && !(options.read && options.write) {
+            return Err(b"-l requires copy mode (-rw)");
         }
         let named = options.archive.as_deref().is_some_and(|path| path != b"-");
         if options.append && (!named || !options.write || options.read) {
@@ -364,7 +369,7 @@ fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
     let mut cpio_encoder = cpio::Encoder::new(max_id);
     let mut walker = Walker::new(options, excluded, !cpio);
     paths(operands, |path| {
-        walker.walk(path, &mut |member, source, info| {
+        walker.walk(path, &mut |member, source, origin| {
             if options.update
                 && times.get(&member.name).is_some_and(|old| {
                     (member.mtime.tv_sec, member.mtime.tv_nsec) <= (old.tv_sec, old.tv_nsec)
@@ -376,7 +381,13 @@ fn write_archive(options: &Options, operands: &[&[u8]]) -> Result<(), u32> {
                 return Ok(false);
             };
             let written = if cpio {
-                cpio_encoder.write(&mut writer, &member, source, identity(info), info.st_nlink)
+                cpio_encoder.write(
+                    &mut writer,
+                    &member,
+                    source,
+                    identity(origin.info),
+                    origin.info.st_nlink,
+                )
             } else {
                 tar::write(&mut writer, &member, source, pax_pid)
             };
@@ -406,19 +417,28 @@ fn copy_tree(options: &Options, operands: &[&[u8]], destination: &[u8]) -> Resul
     let mut extractor = Extractor::new(destination, options)?;
     let mut walker = Walker::new(options, [Some(identity(&stat(destination)?)), None], true);
     paths(operands, |path| {
-        walker.walk(path, &mut |member, source, info| {
+        walker.walk(path, &mut |member, source, origin| {
             let Some(member) = rename::rewritten(&options.substitutions, member)? else {
                 return Ok(false);
             };
-            extractor.receive(&member, Some(identity(info)), |out| match (source, out) {
-                (Some(source), Some(out)) => stream::copy(source, Some(out), member.size),
-                (_, Some(_)) => Err(EINVAL),
-                (_, None) => Ok(()),
-            })?;
+            let installed =
+                extractor.receive(&member, Some(origin), |out| match (source, out) {
+                    (Some(source), Some(out)) => stream::copy(source, Some(out), member.size),
+                    (None, Some(out)) if options.link_copy => {
+                        let source = origin.open()?;
+                        let result = stream::copy(source.0, Some(out), member.size);
+                        if options.reset_atime {
+                            origin.restore_atime(source.0)?;
+                        }
+                        result
+                    }
+                    (_, Some(_)) => Err(EINVAL),
+                    (_, None) => Ok(()),
+                })?;
             if options.verbose {
                 print_name(2, &member.name)?;
             }
-            Ok(true)
+            Ok(installed)
         })
     })?;
     extractor.finish();

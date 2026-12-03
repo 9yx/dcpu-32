@@ -81,6 +81,41 @@ printf 'extended pax passed\n'
 """
 
 
+link_script = b"""set -e
+cd /tmp
+mkdir source linked referred followed fallback kept
+cat /payload >source/file
+ln -s file source/sym
+if pax -wl -f invalid.tar source; then exit 107; fi
+pax -rwl source linked
+cmp linked/source/file /payload
+cmp linked/source/sym /payload
+printf 'local\n' >linked/source/file
+cmp source/file /local
+pax -rwlH source/sym referred
+cmp referred/source/sym /local
+cat /payload >referred/source/sym
+cmp source/file /payload
+pax -rwlL source followed
+cmp followed/source/sym /payload
+printf 'local\n' >followed/source/sym
+cmp source/file /local
+if ln /payload fallback/payload; then exit 108; fi
+pax -rwl /payload fallback
+cmp fallback/payload /payload
+mkdir kept/source
+cat /payload >kept/source/file
+pax -rwlk source kept
+cmp kept/source/file /payload
+cmp source/file /local
+pax -w -f links.tar -d linked/source/sym referred/source/sym followed/source/sym
+printf 'LINK_START\n'
+cat links.tar
+printf 'LINK_END\n'
+printf 'linked pax passed\n'
+"""
+
+
 rename_script = r"""set -e
 cd /tmp
 pax -f /input.tar -s '#^\(tree\)/#stage/\1/#p' tree/sub/file >substitution
@@ -294,13 +329,14 @@ with TemporaryDirectory() as directory:
     cpio = which("cpio")
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin", mode=0o755, kind=tarfile.DIRTYPE)
-        for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf", "rm"):
+        for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf", "rm", "ln"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in {
             "checks": script,
             "extended-checks": extended_script,
             "cpio-checks": cpio_script,
             "rename-checks": rename_script,
+            "link-checks": link_script,
             "expected-substitution": b"stage/tree/sub/file\n",
             "expected-global-substitution": b"tre_e_/sub/file_\n",
             "expected-utf8-delimiter": b"other/sub/file\n",
@@ -363,6 +399,16 @@ with TemporaryDirectory() as directory:
             binary = tar.getmember(f"metadata/{binary_name}")
             assert binary.pax_headers["hdrcharset"] == "BINARY"
             assert tar.extractfile(binary).read() == b"binary name"
+
+        before, separator, data = run(image, "link-checks").partition(b"LINK_START\n")
+        assert separator and b"-l requires copy mode" in before, (image, before[:2000])
+        linked, separator, after = data.partition(b"LINK_END\n")
+        assert separator and after == b"linked pax passed\n$ exit\nconsole: stopped\n", (image, after[:2000])
+        with tarfile.open(fileobj=BytesIO(linked)) as tar:
+            assert tar.getmember("linked/source/sym").linkname == "file"
+            assert tar.getmember("linked/source/sym").issym()
+            assert tar.extractfile("referred/source/sym").read() == b"local\n"
+            assert tar.extractfile("followed/source/sym").read() == b"local\n"
 
         before, separator, data = run(image, "rename-checks").partition(b"RENAME_START\n")
         assert separator and b"tree/sub/file >> stage/tree/sub/file" in before, (image, before[:2000])

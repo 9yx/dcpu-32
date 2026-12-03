@@ -2,15 +2,15 @@
 use super::{
     NAME, Options,
     archive::{Kind, Member},
-    create::{Identity, identity},
+    create::{Identity, Source, identity},
     stream::Fd,
 };
 use alloc::{format, vec::Vec};
 use dcpu32_programs::io::diagnostic;
 use dcpu32_user::{
-    AT_FDCWD, AT_SYMLINK_NOFOLLOW, EEXIST, EINVAL, ENOENT, ENOSPC, O_CLOEXEC, O_CREAT, O_DIRECTORY,
-    O_EXCL, O_NOFOLLOW, O_SEARCH, O_WRONLY, current_umask, fchmodat, fchownat, fstatat, getpid,
-    linkat, mkdirat, mkfifoat, openat, renameat,
+    AT_FDCWD, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EEXIST, EINVAL, ENOENT, ENOSPC, O_CLOEXEC,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_SEARCH, O_WRONLY, current_umask, fchmodat,
+    fchownat, fstatat, getpid, linkat, mkdirat, mkfifoat, openat, renameat,
     stat::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Timespec, UTIME_OMIT},
     symlinkat, unlinkat, utimensat,
 };
@@ -88,7 +88,7 @@ impl<'a> Extractor<'a> {
     pub fn receive(
         &mut self,
         member: &Member,
-        source: Option<Identity>,
+        source: Option<&Source<'_>>,
         data: impl FnOnce(Option<i32>) -> Result<(), u32>,
     ) -> Result<bool, u32> {
         let name = match clean(&member.name, false) {
@@ -117,7 +117,7 @@ impl<'a> Extractor<'a> {
             }
         };
         if let Some(info) = existing {
-            if source == Some(identity(&info)) {
+            if source.is_some_and(|source| identity(source.info) == identity(&info)) {
                 self.error(&member.name, b"source and destination are the same file");
                 return data(None).map(|()| false);
             }
@@ -138,6 +138,24 @@ impl<'a> Extractor<'a> {
             self.directories.retain(|entry| entry.name != member.name);
             self.directories.push(member);
             return Ok(false);
+        }
+        if let Some(source) = source.filter(|_| {
+            self.options.link_copy
+                && matches!(member.kind, Kind::File | Kind::Hardlink | Kind::Fifo)
+        }) {
+            if let Ok(temporary) = self.stage_source_link(source, parent.0) {
+                if let Err(error) = data(None) {
+                    let _ = unlinkat(parent.0, &temporary, 0);
+                    return Err(error);
+                }
+                return match self.publish(parent.0, &temporary, base) {
+                    Ok(published) => Ok(published && member.kind == Kind::File),
+                    Err(_) => {
+                        self.error(&member.name, b"cannot publish destination link");
+                        Ok(false)
+                    }
+                };
+            }
         }
         if member.kind == Kind::Hardlink {
             data(None)?;
@@ -280,6 +298,19 @@ impl<'a> Extractor<'a> {
         let (temporary, ()) =
             self.stage(|temporary| linkat(source.0, base, parent_fd, temporary, 0))?;
         self.publish(parent_fd, &temporary, name).map(|_| ())
+    }
+
+    fn stage_source_link(&mut self, source: &Source<'_>, dir: i32) -> Result<Vec<u8>, u32> {
+        let flags = if source.follow { AT_SYMLINK_FOLLOW } else { 0 };
+        let (temporary, ()) = self.stage(|name| linkat(AT_FDCWD, source.path, dir, name, flags))?;
+        // Check the inode after linking in case the source name was replaced.
+        if !fstatat(dir, &temporary, AT_SYMLINK_NOFOLLOW)
+            .is_ok_and(|info| identity(&info) == identity(source.info))
+        {
+            unlinkat(dir, &temporary, 0)?;
+            return Err(EINVAL);
+        }
+        Ok(temporary)
     }
 
     fn stage<T>(

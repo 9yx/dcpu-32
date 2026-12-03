@@ -24,6 +24,33 @@ pub(super) fn identity(stat: &Stat) -> Identity {
     (stat.st_dev, stat.st_ino)
 }
 
+pub(super) struct Source<'a> {
+    pub path: &'a [u8],
+    pub info: &'a Stat,
+    pub follow: bool,
+}
+
+impl Source<'_> {
+    pub fn open(&self) -> Result<Fd, u32> {
+        let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | if self.follow { 0 } else { O_NOFOLLOW };
+        let fd = Fd(open(self.path, flags)?);
+        if identity(&fstat(fd.0)?) != identity(self.info) {
+            return Err(EINVAL);
+        }
+        Ok(fd)
+    }
+
+    pub fn restore_atime(&self, fd: i32) -> Result<(), u32> {
+        futimens(
+            fd,
+            Some([
+                self.info.st_atim,
+                Timespec::new(0, dcpu32_user::stat::UTIME_OMIT),
+            ]),
+        )
+    }
+}
+
 enum Task {
     Visit(Vec<u8>, Vec<u8>),
     Leave,
@@ -51,7 +78,7 @@ impl<'a> Walker<'a> {
     pub fn walk(
         &mut self,
         root: &[u8],
-        emit: &mut impl FnMut(&Member, Option<i32>, &Stat) -> Result<bool, u32>,
+        emit: &mut impl FnMut(&Member, Option<i32>, &Source<'_>) -> Result<bool, u32>,
     ) -> Result<(), u32> {
         let name = match clean(root, true) {
             Ok(name) => name,
@@ -81,7 +108,7 @@ impl<'a> Walker<'a> {
         name: &[u8],
         tasks: &mut Vec<Task>,
         parents: &mut Vec<Identity>,
-        emit: &mut impl FnMut(&Member, Option<i32>, &Stat) -> Result<bool, u32>,
+        emit: &mut impl FnMut(&Member, Option<i32>, &Source<'_>) -> Result<bool, u32>,
     ) -> Result<(), u32> {
         let root_dev = parents.first().map(|id| id.0);
         let follow = self.options.follow_all || self.options.follow_operand && root_dev.is_none();
@@ -118,23 +145,27 @@ impl<'a> Walker<'a> {
             mtime: info.st_mtim,
             atime: Some(info.st_atim),
         };
+        let origin = Source {
+            path,
+            info: &info,
+            follow,
+        };
         let mut source = None;
         if kind == Kind::File {
             if let Some(target) = self.seen.get(&identity(&info)) {
                 member.kind = Kind::Hardlink;
                 member.target.clone_from(target);
             } else {
-                let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | if follow { 0 } else { O_NOFOLLOW };
-                let Ok(fd) = open(path, flags).map(Fd) else {
-                    self.error(path, b"cannot open source member");
-                    return Ok(());
-                };
-                if !fstat(fd.0).is_ok_and(|opened| identity(&opened) == identity(&info)) {
-                    self.error(path, b"source member changed during traversal");
-                    return Ok(());
-                }
                 member.size = u64::try_from(info.st_size).map_err(|_| EINVAL)?;
-                source = Some(fd);
+                if !self.options.link_copy {
+                    match origin.open() {
+                        Ok(fd) => source = Some(fd),
+                        Err(_) => {
+                            self.error(path, b"cannot open unchanged source member");
+                            return Ok(());
+                        }
+                    }
+                }
             }
         } else if kind == Kind::Symlink {
             let mut buffer = [0; PATH_MAX];
@@ -147,7 +178,7 @@ impl<'a> Walker<'a> {
             diagnostic(NAME, path, b"directory cycle");
             return Err(ELOOP);
         }
-        if emit(&member, source.as_ref().map(|fd| fd.0), &info)?
+        if emit(&member, source.as_ref().map(|fd| fd.0), &origin)?
             && self.encode_links
             && member.kind == Kind::File
             && info.st_nlink > 1
@@ -155,16 +186,7 @@ impl<'a> Walker<'a> {
             self.seen.insert(identity(&info), member.name);
         }
         if let Some(fd) = source {
-            if self.options.reset_atime
-                && futimens(
-                    fd.0,
-                    Some([
-                        info.st_atim,
-                        Timespec::new(0, dcpu32_user::stat::UTIME_OMIT),
-                    ]),
-                )
-                .is_err()
-            {
+            if self.options.reset_atime && origin.restore_atime(fd.0).is_err() {
                 self.error(path, b"cannot restore source access time");
             }
         }
