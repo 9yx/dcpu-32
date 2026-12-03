@@ -25,8 +25,8 @@ def checksum(data):
     return (~total) & 0xFFFF
 
 
-def tcp_frame(sequence, acknowledged, flags, payload=b""):
-    tcp = struct.pack("!HHIIBBHHH", SOURCE_PORT, DESTINATION_PORT, sequence,
+def tcp_frame(port, sequence, acknowledged, flags, payload=b""):
+    tcp = struct.pack("!HHIIBBHHH", port, DESTINATION_PORT, sequence,
                       acknowledged, 0x50, flags, 8192, 0, 0) + payload
     pseudo = HOST_IP + GUEST_IP + struct.pack("!BBH", 0, 6, len(tcp))
     tcp = tcp[:16] + struct.pack("!H", checksum(pseudo + tcp)) + tcp[18:]
@@ -36,7 +36,7 @@ def tcp_frame(sequence, acknowledged, flags, payload=b""):
     return GUEST_MAC + HOST_MAC + b"\x08\x00" + ip + tcp
 
 
-def receive_tcp(frame):
+def receive_tcp(frame, port):
     if frame[:14] != HOST_MAC + GUEST_MAC + b"\x08\x00":
         return None
     ip = frame[14:]
@@ -48,7 +48,8 @@ def receive_tcp(frame):
     pseudo = GUEST_IP + HOST_IP + struct.pack("!BBH", 0, 6, len(tcp))
     assert checksum(pseudo + tcp) == 0
     source, destination, sequence, acknowledged, offset, flags = struct.unpack_from("!HHIIBB", tcp)
-    assert (source, destination) == (DESTINATION_PORT, SOURCE_PORT)
+    if (source, destination) != (DESTINATION_PORT, port):
+        return None
     return sequence, acknowledged, flags, tcp[(offset >> 4) * 4:]
 
 
@@ -67,7 +68,7 @@ def wait_for(peer, guest, packet, decode):
     raise AssertionError("timed out waiting for guest Ethernet response")
 
 
-def handshake(peer, guest):
+def handshake(peer, guest, port):
     arp = (
         b"\xff" * 6 + HOST_MAC + b"\x08\x06"
         + struct.pack("!HHBBH", 1, 0x800, 6, 4, 1)
@@ -82,26 +83,33 @@ def handshake(peer, guest):
     sequence = 1000
 
     def read_syn(frame):
-        packet = receive_tcp(frame)
+        packet = receive_tcp(frame, port)
         # ARP may respond while the guest is still opening its 9P listener.
         if packet is not None and (packet[1], packet[2] & (SYN | ACK)) == (sequence + 1, SYN | ACK):
             return packet
         return None
 
-    remote, _, _, _ = wait_for(peer, guest, tcp_frame(sequence, 0, SYN), read_syn)
-    return sequence + 1, (remote + 1) & 0xFFFFFFFF
+    remote, _, _, _ = wait_for(peer, guest, tcp_frame(port, sequence, 0, SYN), read_syn)
+    local, remote = sequence + 1, (remote + 1) & 0xFFFFFFFF
+    # Confirm that the guest consumed the final ACK before trying the next connection.
+    # An ACK-only segment has no reply, so piggyback one byte and require its ACK.
+    def read_complete_ack(frame):
+        packet = receive_tcp(frame, port)
+        return packet if packet is not None and packet[1] == local + 1 and packet[2] & ACK else None
+
+    wait_for(peer, guest, tcp_frame(port, local, remote, ACK | PSH, b"\0"), read_complete_ack)
+    return local + 1, remote
 
 
-def exchange(peer, guest):
-    local, remote = handshake(peer, guest)
-    payload = b"TCP echo across DCPU-32 Ethernet PIO"
+def exchange(peer, guest, port, local, remote):
+    payload = f"TCP echo across DCPU-32 Ethernet PIO from {port}".encode()
 
     def read_payload(frame):
-        state = receive_tcp(frame)
+        state = receive_tcp(frame, port)
         return state if state is not None and state[3] else None
 
     echoed, acknowledged, flags, data = wait_for(
-        peer, guest, tcp_frame(local, remote, ACK | PSH, payload), read_payload
+        peer, guest, tcp_frame(port, local, remote, ACK | PSH, payload), read_payload
     )
     assert (echoed, acknowledged, data) == (remote, local + len(payload), payload)
     assert flags & ACK
@@ -109,12 +117,12 @@ def exchange(peer, guest):
     remote = (remote + len(payload)) & 0xFFFFFFFF
 
     def read_fin(frame):
-        state = receive_tcp(frame)
+        state = receive_tcp(frame, port)
         return state if state is not None and state[2] & FIN else None
 
-    fin, acknowledged, _, _ = wait_for(peer, guest, tcp_frame(local, remote, ACK | FIN), read_fin)
+    fin, acknowledged, _, _ = wait_for(peer, guest, tcp_frame(port, local, remote, ACK | FIN), read_fin)
     assert (fin, acknowledged) == (remote, local + 1)
-    peer.sendto(tcp_frame(local + 1, (fin + 1) & 0xFFFFFFFF, ACK), guest)
+    peer.sendto(tcp_frame(port, local + 1, (fin + 1) & 0xFFFFFFFF, ACK), guest)
 
 
 emulator, image_builder, kernel, init, server, driver = sys.argv[1:]
@@ -133,10 +141,13 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ) as process:
         try:
-            exchange(peer, guest)
+            ports = [SOURCE_PORT, SOURCE_PORT + 1]
+            connections = [handshake(peer, guest, port) for port in ports]
+            for port, (local, remote) in zip(ports, connections):
+                exchange(peer, guest, port, local, remote)
             out, errors = process.communicate(timeout=5)
         finally:
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"guest TCP echo through 9P complete\n" in out, (out, errors)
-print("9P TCP session ownership, ARP, TCP handshake, payload echo and FIN passed")
+print("9P TCP ownership and FIFO accept, ARP, and two TCP exchanges passed")

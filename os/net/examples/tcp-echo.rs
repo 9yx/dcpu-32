@@ -76,47 +76,78 @@ mod guest {
         let mut number = [0; 11];
         let length = client.read(control, 0, &mut number).unwrap();
         let id = number[..length].strip_suffix(b"\n").unwrap();
-        let command = b"announce 8080";
+        let command = b"listen 8080 2";
         assert_eq!(client.write(control, 0, command).unwrap(), command.len());
-        let data = walked(client.walk(root, &[b"tcp", id, b"data"]));
+        let accept = walked(client.walk(root, &[b"tcp", id, b"accept"]));
         owner.set(2);
-        assert_eq!(client.open(data, O_RDWR), Err(EPERM));
+        assert_eq!(client.open(accept, O_RDWR), Err(EPERM));
         owner.set(1);
-        let data = client.open(data, O_RDWR).unwrap();
-        client.clunk(control.fid).unwrap();
+        client.clunk(accept).unwrap();
 
-        let mut buffer = [0; 1024];
-        loop {
-            match client.read(data, 0, &mut buffer) {
-                Err(EAGAIN) => wait(),
-                Ok(0) => break,
-                Ok(count) => {
-                    let mut remaining = &buffer[..count];
-                    while !remaining.is_empty() {
-                        match client.write(data, 0, remaining) {
-                            Err(EAGAIN) => wait(),
-                            Ok(written) if written != 0 => remaining = &remaining[written..],
-                            _ => return 2,
+        // Keep both accepted connections live before servicing either stream.
+        let mut connections = [None; 2];
+        for connection in &mut connections {
+            let accept = walked(client.walk(root, &[b"tcp", id, b"accept"]));
+            let stream = loop {
+                match client.open(accept, O_RDWR) {
+                    Err(EAGAIN) => wait(),
+                    result => break result.unwrap(),
+                }
+            };
+            let mut number = [0; 11];
+            let length = client.read(stream, 0, &mut number).unwrap();
+            *connection = Some((stream, number, length));
+        }
+
+        client.clunk(control.fid).unwrap();
+        assert!(matches!(client.walk(root, &[b"tcp", id]), Ok(Walk::Partial { count: 1 })));
+
+        for (stream, number, length) in connections.map(Option::unwrap) {
+            let accepted = number[..length].strip_suffix(b"\n").unwrap();
+            assert_ne!(id, accepted);
+            let data = walked(client.walk(root, &[b"tcp", accepted, b"data"]));
+            owner.set(2);
+            assert_eq!(client.open(data, O_RDWR), Err(EPERM));
+            owner.set(1);
+            let data = client.open(data, O_RDWR).unwrap();
+            let status = walked(client.walk(root, &[b"tcp", accepted, b"status"]));
+            let status = client.open(status, O_RDONLY).unwrap();
+
+            let mut buffer = [0; 1024];
+            let mut handshake_byte = true;
+            loop {
+                match client.read(data, 0, &mut buffer) {
+                    Err(EAGAIN) => wait(),
+                    Ok(0) => break,
+                    Ok(count) => {
+                        let mut remaining = &buffer[..count];
+                        if handshake_byte {
+                            assert_eq!(remaining[0], 0);
+                            remaining = &remaining[1..];
+                            handshake_byte = false;
+                        }
+                        while !remaining.is_empty() {
+                            match client.write(data, 0, remaining) {
+                                Err(EAGAIN) => wait(),
+                                Ok(written) if written != 0 => remaining = &remaining[written..],
+                                _ => return 2,
+                            }
                         }
                     }
+                    Err(_) => return 2,
                 }
-                Err(_) => return 2,
             }
+            client.write(stream, 0, b"hangup").unwrap();
+            loop {
+                let length = client.read(status, 0, &mut buffer).unwrap();
+                if &buffer[..length] == b"closed\n" { break; }
+                wait();
+            }
+            for file in [stream, data, status] {
+                client.clunk(file.fid).unwrap();
+            }
+            assert!(matches!(client.walk(root, &[b"tcp", accepted]), Ok(Walk::Partial { count: 1 })));
         }
-        let ctl = walked(client.walk(root, &[b"tcp", id, b"ctl"]));
-        let ctl = client.open(ctl, O_RDWR).unwrap();
-        client.write(ctl, 0, b"hangup").unwrap();
-        let status = walked(client.walk(root, &[b"tcp", id, b"status"]));
-        let status = client.open(status, O_RDONLY).unwrap();
-        loop {
-            let length = client.read(status, 0, &mut buffer).unwrap();
-            if &buffer[..length] == b"closed\n" { break; }
-            wait();
-        }
-        for file in [ctl, data, status] {
-            client.clunk(file.fid).unwrap();
-        }
-        assert!(matches!(client.walk(root, &[b"tcp", id]), Ok(Walk::Partial { count: 1 })));
         write(1, b"guest TCP echo through 9P complete\n").unwrap();
         0
     }

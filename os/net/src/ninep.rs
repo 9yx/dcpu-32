@@ -23,6 +23,7 @@ pub enum Node {
     Control(u32),
     Data(u32),
     Status(u32),
+    Accept(u32),
 }
 
 impl Node {
@@ -36,7 +37,7 @@ impl Node {
 
     fn id(self) -> Option<u32> {
         match self {
-            Self::Control(id) | Self::Data(id) | Self::Status(id) | Self::Connection(id) => Some(id),
+            Self::Control(id) | Self::Data(id) | Self::Status(id) | Self::Accept(id) | Self::Connection(id) => Some(id),
             _ => None,
         }
     }
@@ -60,19 +61,23 @@ impl<'a, D: Device> TcpExport<'a, D> {
 
     pub fn poll(&mut self, now: Instant) {
         self.interface.poll(now, &mut self.device, &mut self.sessions.sockets);
+        self.sessions.maintain_listeners();
     }
 
     fn control(&mut self, id: u32, input: &[u8]) -> Result<(), u32> {
         let mut words = str::from_utf8(input).map_err(|_| EINVAL)?.split_ascii_whitespace();
-        match (words.next(), words.next(), words.next()) {
-            (Some("announce"), Some(port), None) => self.sessions.listen(id, port.parse().map_err(|_| EINVAL)?),
-            (Some("connect"), Some(endpoint), None) => {
+        match (words.next(), words.next(), words.next(), words.next()) {
+            (Some("listen"), Some(port), Some(backlog), None) => self.sessions.listen_queue(
+                id, port.parse().map_err(|_| EINVAL)?, backlog.parse().map_err(|_| EINVAL)?,
+            ),
+            (Some("announce"), Some(port), None, None) => self.sessions.listen(id, port.parse().map_err(|_| EINVAL)?),
+            (Some("connect"), Some(endpoint), None, None) => {
                 let (ip, port) = endpoint.split_once('!').ok_or(EINVAL)?;
                 let ip: Ipv4Addr = ip.parse().map_err(|_| EINVAL)?;
                 let port = port.parse().map_err(|_| EINVAL)?;
                 self.sessions.connect(id, IpEndpoint::new(ip.into(), port), self.interface.context())
             }
-            (Some("hangup"), None, None) => self.sessions.hangup(id),
+            (Some("hangup"), None, None, None) => self.sessions.hangup(id),
             _ => Err(EINVAL),
         }
     }
@@ -108,6 +113,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 b"ctl" => Ok(Node::Control(id)),
                 b"data" => Ok(Node::Data(id)),
                 b"status" => Ok(Node::Status(id)),
+                b"accept" => Ok(Node::Accept(id)),
                 _ => Err(ENOENT),
             },
             (Node::Root | Node::Connection(_), _) => Err(ENOENT),
@@ -124,6 +130,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::Control(id) => u64::from(id) * 4 + 1,
             Node::Data(id) => u64::from(id) * 4 + 2,
             Node::Status(id) => u64::from(id) * 4 + 3,
+            Node::Accept(id) => (1 << 34) | u64::from(id),
         };
         Qid::from_dirent(node.kind(), (u64::from(DEVICE) << 32) | path)
     }
@@ -157,7 +164,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         if flags & O_DIRECTORY != 0 {
             return Err(ENOTDIR);
         }
-        if (node == Node::Clone && access != O_RDWR)
+        if (matches!(node, Node::Clone | Node::Accept(_)) && access != O_RDWR)
             || (matches!(node, Node::Status(_)) && access != O_RDONLY)
         {
             return Err(EINVAL);
@@ -172,6 +179,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         }
         match node {
             Node::Clone => Ok(Node::Control(self.sessions.allocate(process)?)),
+            Node::Accept(id) => Ok(Node::Control(self.sessions.accept(id, process)?)),
             Node::Control(id) | Node::Data(id) | Node::Status(id) => {
                 self.sessions.open(id, process)?;
                 Ok(node)
@@ -202,7 +210,8 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 let start = decimal(id, &mut digits[..10]);
                 &digits[start..]
             }
-            Node::Status(id) => state_name(self.sessions.state(id)?),
+            Node::Status(id) => self.sessions.listener_status(id)
+                .unwrap_or(state_name(self.sessions.state(id)?)),
             _ => return Err(EISDIR),
         };
         let start = usize::try_from(offset).unwrap_or(usize::MAX).min(content.len());
@@ -250,6 +259,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                     (Node::Control(id), b"ctl".as_slice()),
                     (Node::Data(id), b"data"),
                     (Node::Status(id), b"status"),
+                    (Node::Accept(id), b"accept"),
                 ].into_iter().enumerate() {
                     let next = index as u64 + 1;
                     if next > offset && !entry(file, next, name) { break; }
