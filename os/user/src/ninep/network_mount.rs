@@ -27,11 +27,12 @@ pub struct NetworkMount<'a> {
     client: Client<'a, Exchange>,
     root: Option<Fid>,
     connections: [Option<Connection>; 4],
+    pending: [Option<(Connection, SocketAddrV4)>; 4],
 }
 
 impl<'a> NetworkMount<'a> {
     pub const fn new(frame: &'a mut [u8], exchange: Exchange) -> Self {
-        Self { client: Client::new(frame, exchange), root: None, connections: [None; 4] }
+        Self { client: Client::new(frame, exchange), root: None, connections: [None; 4], pending: [None; 4] }
     }
 
     fn open_file(&mut self, path: &[&[u8]], flags: u32) -> Result<Opened, u32> {
@@ -60,6 +61,25 @@ impl<'a> NetworkMount<'a> {
         self.connections.get(handle as usize).copied().flatten().ok_or(EBADF)
     }
 
+    fn claim(&mut self, path: &[&[u8]]) -> Result<Connection, u32> {
+        let control = self.open_file(path, O_RDWR)?;
+        let mut name = [0; 11];
+        let result = self.client.read(control, 0, &mut name).and_then(|length| {
+            let id = name.get(..length).and_then(|bytes| bytes.strip_suffix(b"\n")).ok_or(EIO)?;
+            if id.is_empty() || id[0] == b'0' || !id.iter().all(u8::is_ascii_digit) {
+                return Err(EIO);
+            }
+            Ok(id.len())
+        });
+        match result {
+            Ok(name_length) => Ok(Connection { control, name, name_length }),
+            Err(error) => {
+                let _ = self.client.clunk(control.fid);
+                Err(error)
+            }
+        }
+    }
+
     fn control(&mut self, handle: u8, command: fmt::Arguments<'_>) -> Result<(), u32> {
         let file = self.connection(handle)?.control;
         let mut line = Command { buffer: [0; 48], length: 0 };
@@ -72,31 +92,45 @@ impl<'a> NetworkMount<'a> {
 impl NetworkPort for NetworkMount<'_> {
     fn open(&mut self) -> Result<u8, u32> {
         let slot = self.connections.iter().position(Option::is_none).ok_or(ENFILE)?;
-        let control = self.open_file(&[b"tcp", b"clone"], O_RDWR)?;
-        let mut name = [0; 11];
-        let result = self.client.read(control, 0, &mut name).and_then(|length| {
-            let id = name.get(..length).and_then(|bytes| bytes.strip_suffix(b"\n")).ok_or(EIO)?;
-            if id.is_empty() || id[0] == b'0' || !id.iter().all(u8::is_ascii_digit) {
-                return Err(EIO);
-            }
-            Ok(id.len())
-        });
-        match result {
-            Ok(name_length) => {
-                self.connections[slot] = Some(Connection { control, name, name_length });
-                Ok(slot as u8)
-            }
-            Err(error) => {
-                let _ = self.client.clunk(control.fid);
-                Err(error)
-            }
-        }
+        self.connections[slot] = Some(self.claim(&[b"tcp", b"clone"])?);
+        Ok(slot as u8)
     }
 
     fn close(&mut self, handle: u8) {
+        if let Some((pending, _)) = self.pending[handle as usize].take() {
+            let _ = self.client.clunk(pending.control.fid);
+        }
         if let Some(connection) = self.connections[handle as usize].take() {
             let _ = self.client.clunk(connection.control.fid);
         }
+    }
+
+    fn accept(
+        &mut self, listener: u8, deliver_peer: &mut dyn FnMut(SocketAddrV4) -> Result<(), u32>,
+    ) -> Result<u8, u32> {
+        let slot = self.connections.iter().position(Option::is_none).ok_or(ENFILE)?;
+        let parent = self.connection(listener)?;
+        let listener = listener as usize;
+        let (connection, peer) = match self.pending[listener] {
+            Some(pending) => pending,
+            None => {
+                let connection = self.claim(&[b"tcp", parent.name(), b"accept"])?;
+                let peer = match self.read_endpoint(connection, true) {
+                    Ok(peer) => peer,
+                    Err(error) => {
+                        let _ = self.client.clunk(connection.control.fid);
+                        return Err(if error == crate::ENOTCONN { crate::ECONNABORTED } else { error });
+                    }
+                };
+                self.pending[listener] = Some((connection, peer));
+                (connection, peer)
+            }
+        };
+        // Keep the accepted fid with the listener if the caller's buffer rejects the address.
+        deliver_peer(peer)?;
+        self.pending[listener] = None;
+        self.connections[slot] = Some(connection);
+        Ok(slot as u8)
     }
 
     fn bind(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32> {
@@ -113,7 +147,12 @@ impl NetworkPort for NetworkMount<'_> {
     }
 
     fn endpoint(&mut self, handle: u8, peer: bool) -> Result<SocketAddrV4, u32> {
-        let connection = self.connection(handle)?;
+        self.read_endpoint(self.connection(handle)?, peer)
+    }
+}
+
+impl NetworkMount<'_> {
+    fn read_endpoint(&mut self, connection: Connection, peer: bool) -> Result<SocketAddrV4, u32> {
         let name = if peer { b"remote".as_slice() } else { b"local" };
         let file = self.open_file(&[b"tcp", connection.name(), name], O_RDONLY)?;
         let mut bytes = [0; 6];

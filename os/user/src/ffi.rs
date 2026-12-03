@@ -921,10 +921,17 @@ pub unsafe extern "C" fn accept4(
     if !address.is_null() && length.is_null() {
         return failure(EFAULT) as c_int;
     }
-    match crate::socket::accept4(fd, flags) {
-        Ok((accepted, peer)) => {
+    let mut discarded = 0u8;
+    let capacity = if address.is_null() { 0 } else { (unsafe { length.read() }) as usize };
+    let (buffer, capacity) = if capacity == 0 {
+        (&mut discarded as *mut u8, 1)
+    } else {
+        (address.cast::<u8>(), capacity)
+    };
+    match unsafe { crate::socket::accept_raw(fd, flags, buffer, capacity) } {
+        Ok((accepted, count)) => {
             if !address.is_null() {
-                unsafe { output_address(address, length, &peer) };
+                unsafe { length.write(count as c_uint) };
             }
             accepted
         }

@@ -97,7 +97,8 @@ impl<D: BlockDevice> Server<'_, D> {
     pub fn has_interruptible_wait(&self, caller: u32) -> bool {
         self.has_pending_poll(caller) || task_slot(caller).is_some_and(|slot| {
             let transfer = &self.transfers[slot];
-            (transfer.endpoint == caller && (transfer.stream_deadline.is_some() || transfer.lock_wait.is_some()))
+            (transfer.endpoint == caller && (transfer.stream_deadline.is_some() || transfer.lock_wait.is_some()
+                || transfer.internet_accept.is_some_and(|wait| wait.expires.is_some())))
                 || self.message_queues.as_ref().and_then(|queues| queues.waiting(slot))
                     .is_some_and(|(endpoint, _)| endpoint == caller)
                 || self.processes[slot].pid == caller

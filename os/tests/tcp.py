@@ -125,29 +125,30 @@ def exchange(peer, guest, port, local, remote):
     peer.sendto(tcp_frame(port, local + 1, (fin + 1) & 0xFFFFFFFF, ACK), guest)
 
 
-emulator, image_builder, kernel, init, server, driver = sys.argv[1:]
-with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
-    image = str(Path(work) / "network.bin")
-    subprocess.run([image_builder, kernel, init, server, image, "--network", driver], check=True)
-    peer.bind(("127.0.0.1", 0))
-    peer.settimeout(0.1)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        guest = reservation.getsockname()
-    local = f"{guest[0]}:{guest[1]}"
-    host = f"127.0.0.1:{peer.getsockname()[1]}"
-    with subprocess.Popen(
-        [emulator, "run", image, "50000000", "--ram-mib", "16", "--ethernet", local, host],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    ) as process:
-        try:
-            ports = [SOURCE_PORT, SOURCE_PORT + 1]
-            connections = [handshake(peer, guest, port) for port in ports]
-            for port, (local, remote) in zip(ports, connections):
-                exchange(peer, guest, port, local, remote)
-            out, errors = process.communicate(timeout=5)
-        finally:
-            if process.poll() is None:
-                process.kill()
-        assert process.returncode == 0 and b"guest TCP echo through 9P complete\n" in out, (out, errors)
-print("9P TCP ownership and FIFO accept, ARP, and two TCP exchanges passed")
+if __name__ == "__main__":
+    emulator, image_builder, kernel, init, server, driver = sys.argv[1:]
+    with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+        image = str(Path(work) / "network.bin")
+        subprocess.run([image_builder, kernel, init, server, image, "--network", driver], check=True)
+        peer.bind(("127.0.0.1", 0))
+        peer.settimeout(0.1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            guest = reservation.getsockname()
+        local = f"{guest[0]}:{guest[1]}"
+        host = f"127.0.0.1:{peer.getsockname()[1]}"
+        with subprocess.Popen(
+            [emulator, "run", image, "50000000", "--ram-mib", "16", "--ethernet", local, host],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                ports = [SOURCE_PORT, SOURCE_PORT + 1]
+                connections = [handshake(peer, guest, port) for port in ports]
+                for port, (local, remote) in zip(ports, connections):
+                    exchange(peer, guest, port, local, remote)
+                out, errors = process.communicate(timeout=5)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+            assert process.returncode == 0 and b"guest TCP echo through 9P complete\n" in out, (out, errors)
+    print("9P TCP ownership and FIFO accept, ARP, and two TCP exchanges passed")

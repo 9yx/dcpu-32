@@ -351,22 +351,44 @@ pub fn accept(fd: i32) -> Result<(i32, UnixAddress), u32> {
 /// Accept a stream and set its socket flags before publishing the descriptor.
 #[cfg(target_arch = "dcpu32")]
 pub fn accept4(fd: i32, flags: i32) -> Result<(i32, UnixAddress), u32> {
+    accept_address(fd, flags, UnixAddress::decode)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn accept4_ipv4(fd: i32, flags: i32) -> Result<(i32, core::net::SocketAddrV4), u32> {
+    accept_address(fd, flags, decode_ipv4)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn accept_address<A>(fd: i32, flags: i32, decode: fn(&[u8]) -> Result<A, u32>) -> Result<(i32, A), u32> {
+    let mut bytes = [0; ADDRESS_BYTES];
+    let (accepted, count) = unsafe { accept_raw(fd, flags, bytes.as_mut_ptr(), bytes.len()) }?;
+    match decode(&bytes[..count]) {
+        Ok(address) => Ok((accepted, address)),
+        Err(errno) => {
+            let _ = crate::close(accepted);
+            Err(errno)
+        }
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) unsafe fn accept_raw(
+    fd: i32, flags: i32, address: *mut u8, capacity: usize,
+) -> Result<(i32, usize), u32> {
     let flags = flags as u32;
     if flags & !SOCKET_FLAGS != 0 {
         return Err(EINVAL);
     }
     let operation = SOCKET_ACCEPT | (flags << SOCKET_ACCEPT_FLAGS_SHIFT);
-    let mut bytes = [0; ADDRESS_BYTES];
     let [_, accepted, count, _] = restart_deferred(|| unsafe {
-        call_buffer_words(operation, fd, bytes.as_mut_ptr(), bytes.len())
+        call_buffer_words(operation, fd, address, capacity.min(ADDRESS_BYTES))
     })?;
-    match bytes.get(..count as usize).ok_or(EIO).and_then(UnixAddress::decode) {
-        Ok(address) => Ok((accepted as i32, address)),
-        Err(errno) => {
-            let _ = crate::close(accepted as i32);
-            Err(errno)
-        }
+    if count as usize > ADDRESS_BYTES {
+        let _ = crate::close(accepted as i32);
+        return Err(EIO);
     }
+    Ok((accepted as i32, count as usize))
 }
 
 #[cfg(target_arch = "dcpu32")]

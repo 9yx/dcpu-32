@@ -70,6 +70,7 @@ fn message(code: c_int) -> Option<&'static CStr> {
         EAFNOSUPPORT => c"Address family not supported",
         EADDRINUSE => c"Address already in use",
         EADDRNOTAVAIL => c"Cannot assign requested address",
+        crate::ECONNABORTED => c"Software caused connection abort",
         ECONNRESET => c"Connection reset by peer",
         ENOBUFS => c"No buffer space available",
         EISCONN => c"Socket is already connected",

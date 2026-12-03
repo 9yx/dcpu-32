@@ -107,6 +107,17 @@ impl ProcessFiles {
     }
 }
 
+#[derive(Clone, Copy)]
+struct InternetAccept {
+    listener: OpenFile,
+    handle: u8,
+    args: AcceptRequest,
+    retry_at: u64,
+    expires: Option<u64>,
+}
+
+const INTERNET_ACCEPT_POLL_US: u64 = 1000;
+
 struct TaskTransfer {
     endpoint: u32,
     process: u32,
@@ -116,13 +127,14 @@ struct TaskTransfer {
     lock_wait: Option<locks::LockWait>,
     pipe: PipeState,
     stream_deadline: Option<u64>,
+    internet_accept: Option<InternetAccept>,
 }
 
 impl TaskTransfer {
     const fn new() -> Self {
         Self {
             endpoint: 0, process: 0, pathname: Pathname::new(), exec: ExecTransfer::new(),
-            fifo_wait: None, lock_wait: None, pipe: PipeState::new(), stream_deadline: None,
+            fifo_wait: None, lock_wait: None, pipe: PipeState::new(), stream_deadline: None, internet_accept: None,
         }
     }
 
@@ -133,10 +145,17 @@ impl TaskTransfer {
         self.exec.reset(fs);
         self.pipe.reset(files);
         self.stream_deadline = None;
+        self.clear_internet_accept(files);
         if let Some(wait) = self.fifo_wait.take() {
             wait.cancel(files);
         }
         self.clear_lock_wait(files);
+    }
+
+    fn clear_internet_accept(&mut self, files: &mut OpenFiles) -> bool {
+        let Some(wait) = self.internet_accept.take() else { return false; };
+        files.release_io(wait.listener);
+        true
     }
 
     fn clear_lock_wait(&mut self, files: &mut OpenFiles) -> bool {
@@ -515,13 +534,20 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         // These handlers use process resources and endpoint-local transfers.
         let sibling = caller != process_id;
+        let internet_listener = if operation == SOCKET_ACCEPT {
+            process.descriptors.socket_index(fd).ok().and_then(|index| {
+                self.files.socket(index).internet.map(|handle| (OpenFile::Socket(index), handle))
+            })
+        } else {
+            None
+        };
         // Console controls use process-local waits.
         let sibling_terminal_request = sibling && matches!(operation,
             TCGETATTR | TCGETATTR_BUFFER | TCSETATTR | TCSETATTR_TIMED | TCSETATTR_BUFFER
             | TCFLUSH | TCDRAIN | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
         ) && process.descriptors.get(if operation == TCSETATTR_TIMED { fd & 0xffff } else { fd })
             .ok().is_none_or(|file| self.files.terminal_access(file).is_none());
-        if sibling && !sibling_terminal_request
+        if sibling && !sibling_terminal_request && internet_listener.is_none()
             && !NamedQueueService::handles(operation) && !MessageQueueService::handles(operation) && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
@@ -665,6 +691,37 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 return Some([EINVAL, 0, 0, 0]);
             }
             let args = AcceptRequest { fd: request[1], size: request[3] as usize, flags };
+            if let Some((listener, handle)) = internet_listener {
+                let OpenFile::Socket(index) = listener else { unreachable!() };
+                if !self.files.socket(index).is_listening() {
+                    return Some([EINVAL, 0, 0, 0]);
+                }
+                let result = Self::accept_internet(
+                    &mut process.descriptors, &mut self.files, &mut self.network, handle,
+                    args, |bytes| copy_output(caller, bytes),
+                );
+                if result[0] != crate::EAGAIN || self.files.is_nonblocking(listener) {
+                    return Some(result);
+                }
+                let now = match (self.poll_clock)() {
+                    Ok(now) => now,
+                    Err(errno) => return Some([errno, 0, 0, 0]),
+                };
+                let timeout = self.files.socket_timeout(listener, End::Read);
+                let transfer = &mut self.transfers[endpoint_slot];
+                if transfer.endpoint != caller || transfer.process != process_id {
+                    transfer.reset(&mut self.fs, &mut self.files);
+                    transfer.endpoint = caller;
+                    transfer.process = process_id;
+                }
+                self.files.retain(listener);
+                transfer.internet_accept = Some(InternetAccept {
+                    listener, handle, args, retry_at: now.saturating_add(INTERNET_ACCEPT_POLL_US),
+                    expires: (timeout != 0).then(|| now.saturating_add(timeout)),
+                });
+                self.pending_io |= 1 << endpoint_slot;
+                return None;
+            }
             let reply = Self::accept_socket(process, &mut self.files, args, copy_output);
             if reply.is_none() {
                 let timeout = process.descriptors.get(args.fd).ok()
@@ -989,6 +1046,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let transfer = &mut self.transfers[slot];
         if transfer.endpoint == pid {
+            if transfer.clear_internet_accept(&mut self.files) {
+                self.pending_io &= !(1 << slot);
+                self.finish_file_releases();
+                return true;
+            }
             if let Some(wait) = transfer.fifo_wait.take() {
                 self.pending_fifo &= !(1 << slot);
                 wait.cancel(&mut self.files);
@@ -1073,11 +1135,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         process: &mut ProcessFiles, files: &mut OpenFiles, args: AcceptRequest,
         copy: impl FnOnce(u32, &[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
-        if let Ok(index) = process.descriptors.socket_index(args.fd) {
-            if files.socket(index).internet.is_some() {
-                return Some([crate::EOPNOTSUPP, 0, 0, 0]);
-            }
-        }
         let result = process.descriptors.accept(args.fd, args.flags, files, |address| {
             let count = args.size.min(address.len());
             if count == 0 { Ok(()) } else { copy(process.pid, &address[..count]) }
@@ -1086,6 +1143,24 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             Ok((fd, len)) => Some([0, fd, len, 0]),
             Err(crate::EAGAIN) if process.socket_wait.is_some() => None,
             Err(errno) => Some([errno, 0, 0, 0]),
+        }
+    }
+
+    fn accept_internet(
+        descriptors: &mut Descriptors, files: &mut OpenFiles, network: &mut Option<&mut dyn NetworkPort>,
+        handle: u8, args: AcceptRequest, mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
+    ) -> Message {
+        let Some(network) = network else { return [crate::ENODEV, 0, 0, 0]; };
+        let result = descriptors.internet_socket(args.flags, files, || {
+            network.accept(handle, &mut |peer| {
+                let bytes = crate::socket::encode_ipv4(peer);
+                let count = args.size.min(bytes.len());
+                if count == 0 { Ok(()) } else { copy(&bytes[..count]) }
+            })
+        });
+        match result {
+            Ok(fd) => [0, fd, crate::socket::IPV4_ADDRESS_BYTES as u32, 0],
+            Err(errno) => [errno, 0, 0, 0],
         }
     }
 
@@ -1118,7 +1193,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         while pending != 0 {
             let slot = pending.trailing_zeros() as usize;
             pending &= pending - 1;
-            if let Some(deadline) = self.transfers[slot].stream_deadline.or(self.processes[slot].socket_deadline) {
+            let transfer = &self.transfers[slot];
+            let accept = transfer.internet_accept.map(|wait| {
+                wait.expires.map_or(wait.retry_at, |expires| expires.min(wait.retry_at))
+            });
+            for deadline in [transfer.stream_deadline, self.processes[slot].socket_deadline, accept].into_iter().flatten() {
                 earliest = Some(earliest.map_or(deadline, |other: u64| other.min(deadline)));
             }
         }
@@ -1205,6 +1284,38 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     }
                     continue;
                 }
+            }
+            if let Some(wait) = transfer.internet_accept.as_mut() {
+                let caller = transfer.endpoint;
+                let reply = match *now.get_or_insert_with(self.poll_clock) {
+                    Ok(now) => {
+                        let expired = wait.expires.is_some_and(|expires| now >= expires);
+                        if !expired && now < wait.retry_at {
+                            continue;
+                        }
+                        let process = &mut self.processes[task_slot(transfer.process).unwrap()];
+                        let mut interrupted = false;
+                        let reply = Self::accept_internet(
+                            &mut process.descriptors, &mut self.files, &mut self.network,
+                            wait.handle, wait.args, |bytes| {
+                                let result = copy_output(caller, bytes);
+                                interrupted = result == Err(crate::EAGAIN);
+                                result
+                            },
+                        );
+                        if interrupted || (!expired && reply[0] == crate::EAGAIN) {
+                            wait.retry_at = now.saturating_add(INTERNET_ACCEPT_POLL_US);
+                            continue;
+                        }
+                        reply
+                    }
+                    Err(errno) => [errno, 0, 0, 0],
+                };
+                transfer.clear_internet_accept(&mut self.files);
+                self.pending_io &= !(1 << slot);
+                self.next_pending = (slot + 1) % MAX_TASKS;
+                self.finish_file_releases();
+                return Some((caller, reply));
             }
             let pending_stream = transfer.pipe.pending();
             let process_slot = pending_stream.map_or(slot, |_| task_slot(transfer.process).unwrap());
