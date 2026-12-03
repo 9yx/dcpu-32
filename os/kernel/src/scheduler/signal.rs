@@ -1060,6 +1060,9 @@ impl Kernel {
     }
 
     pub(super) fn suspend_for_signal(&mut self, slot: usize, replace: u32, mask: u32) {
+        if self.take_cancellation(slot) {
+            return self.tasks[slot].error(dcpu32_os_abi::process::CANCEL_PENDING);
+        }
         let task = &mut self.tasks[slot];
         let old_mask = task.signals.mask;
         match replace {
@@ -1075,6 +1078,9 @@ impl Kernel {
     pub(super) fn wait_for_pending_signal(
         &mut self, slot: usize, set: u32, info: bool, timeout: Result<Option<u64>, u32>,
     ) {
+        if self.take_cancellation(slot) {
+            return self.tasks[slot].error(dcpu32_os_abi::process::CANCEL_PENDING);
+        }
         let task = &mut self.tasks[slot];
         if set & !task.signals.mask != 0 {
             return task.error(EINVAL);
@@ -1102,6 +1108,13 @@ impl Kernel {
         } else {
             let errno = if task.signals.deliverable() != 0 { EINTR } else { empty_error };
             task.error(errno);
+        }
+    }
+
+    pub(super) fn restore_suspended_mask(&mut self, slot: usize) {
+        let task = &mut self.tasks[slot];
+        if let State::WaitingSignal(SignalWait::Suspend(mask)) = task.state {
+            task.signals.replace_mask(mask);
         }
     }
 

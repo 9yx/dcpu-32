@@ -200,12 +200,12 @@ pub fn sigpending() -> Result<SigSet, u32> {
 
 /// Replace the mask while waiting. A caught signal returns EINTR after its handler.
 pub fn sigsuspend(set: SigSet) -> Result<(), u32> {
-    trap(SIGSUSPEND, 1, [set, 0, 0, 0]).map(|_| ())
+    crate::pthread::cancellation::checkpoint(trap(SIGSUSPEND, 1, [set, 0, 0, 0])).map(|_| ())
 }
 
 /// Wait for a signal using the current mask.
 pub fn pause() -> Result<(), u32> {
-    trap(SIGSUSPEND, 0, [0; 4]).map(|_| ())
+    crate::pthread::cancellation::checkpoint(trap(SIGSUSPEND, 0, [0; 4])).map(|_| ())
 }
 
 /// Wait for and accept a blocked signal from the set without running its handler.
@@ -213,7 +213,7 @@ pub fn sigwait(set: SigSet) -> Result<i32, u32> {
     loop {
         match trap(SIGWAIT, set, [0; 4]) {
             Err(EINTR) => continue,
-            result => return result.map(|words| words[0] as i32),
+            result => return crate::pthread::cancellation::checkpoint(result).map(|words| words[0] as i32),
         }
     }
 }
@@ -238,7 +238,7 @@ fn wait_info(set: SigSet, duration: u64, mode: u32) -> Result<SigInfo, u32> {
         [duration as u32, (duration >> 32) as u32, mode, 0]);
     let [number, code, pid, uid] = reply.words;
     if reply.status != 0 {
-        return Err(number);
+        return crate::pthread::cancellation::checkpoint(Err(number));
     }
     let code = code as i32;
     let detail = reply.endpoint as i32;

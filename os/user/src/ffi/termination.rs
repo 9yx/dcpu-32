@@ -108,6 +108,11 @@ pub unsafe extern "C" fn __dcpu_assert_fail(
     use super::stdio::{fflush, fprintf, stderr};
 
     // A closed diagnostic pipe must still lead to SIGABRT.
+    unsafe {
+        crate::pthread::cancellation::pthread_setcancelstate(
+            dcpu32_os_abi::process::CANCEL_DISABLE as c_int, core::ptr::null_mut(),
+        );
+    }
     let pipe = signal_bit(SIGPIPE).unwrap();
     let restore_pipe = sigprocmask(SIG_BLOCK, Some(pipe)).is_ok_and(|mask| mask & pipe == 0);
     unsafe {

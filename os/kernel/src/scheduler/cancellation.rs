@@ -61,11 +61,12 @@ impl Kernel {
         }
         self.tasks[slot].cancellation.pending = true;
         let blocked_at_point = match self.tasks[slot].state {
-            State::WaitingJoin(_) | State::WaitingChild(..) | State::Sleeping => true,
+            State::WaitingJoin(_) | State::WaitingChild(..) | State::WaitingSignal(_) | State::Sleeping => true,
             State::WaitingWord(_) => self.word_wait_order.cancelable(slot),
             _ => false,
         };
         if blocked_at_point && self.take_cancellation(slot) {
+            self.restore_suspended_mask(slot);
             self.clear_delay(slot);
             self.tasks[slot].error(CANCEL_PENDING);
         }
@@ -173,5 +174,45 @@ mod tests {
         assert_eq!(kernel.tasks[sleeper].frame.payload()[0], CANCEL_PENDING);
         assert_eq!(kernel.sleeping & mask, 0);
         assert_eq!(kernel.realtime_sleeping & mask, 0);
+    }
+
+    #[test]
+    fn cancel_signal_wait_preserves_pending_signal_and_clears_timeout() {
+        use dcpu32_os_abi::signal::{signal_bit, SIGMASK, SIGPENDING, SIGUSR1, SIG_BLOCK};
+
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
+        let slot = 3;
+        let bit = signal_bit(SIGUSR1).unwrap();
+        kernel.tasks[slot].process_id = kernel.tasks[CLIENT].process_id;
+        kernel.current = slot;
+        kernel.signal_call(SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        kernel.wait_for_pending_signal(slot, bit, true, Ok(Some(100)));
+        kernel.queue_signal(slot, SIGUSR1).unwrap();
+        assert!(matches!(kernel.tasks[slot].state, State::WaitingSignal(_)));
+        kernel.cancellation_call(CLIENT, CANCEL_REQUEST, kernel.tasks[slot].pid);
+        assert_eq!(kernel.tasks[slot].frame.payload()[0], CANCEL_PENDING);
+        assert_eq!(kernel.sleeping & (1 << slot), 0);
+        kernel.signal_call(SIGPENDING, 0, [0; 4]);
+        assert_eq!(kernel.tasks[slot].frame.payload()[0], bit);
+    }
+
+    #[test]
+    fn cancel_signal_suspend_restores_original_mask_before_return() {
+        use dcpu32_os_abi::signal::{signal_bit, SIGMASK, SIGUSR1, SIGUSR2, SIG_BLOCK};
+
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
+        let slot = 3;
+        kernel.tasks[slot].process_id = kernel.tasks[CLIENT].process_id;
+        let original = signal_bit(SIGUSR1).unwrap();
+        kernel.current = slot;
+        kernel.signal_call(SIGMASK, SIG_BLOCK, [original, 1, 0, 0]);
+        kernel.suspend_for_signal(slot, 1, signal_bit(SIGUSR2).unwrap());
+        kernel.cancellation_call(CLIENT, CANCEL_REQUEST, kernel.tasks[slot].pid);
+        assert_eq!(kernel.tasks[slot].frame.payload()[0], CANCEL_PENDING);
+        assert_eq!(kernel.tasks[slot].state, State::Ready);
+        kernel.signal_call(SIGMASK, SIG_BLOCK, [0; 4]);
+        assert_eq!(kernel.tasks[slot].frame.payload()[0], original);
     }
 }
