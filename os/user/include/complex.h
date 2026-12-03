@@ -41,6 +41,14 @@ float complex csqrtf(float complex z);
 double complex csqrt(double complex z);
 long double complex csqrtl(long double complex z);
 
+float complex cexpf(float complex z);
+double complex cexp(double complex z);
+long double complex cexpl(long double complex z);
+
+float complex clogf(float complex z);
+double complex clog(double complex z);
+long double complex clogl(long double complex z);
+
 #ifdef __cplusplus
 }
 #endif
