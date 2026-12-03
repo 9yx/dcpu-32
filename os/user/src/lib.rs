@@ -7,6 +7,8 @@
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod accounts;
 #[cfg(any(target_arch = "dcpu32", test))]
+pub mod aio;
+#[cfg(any(target_arch = "dcpu32", test))]
 mod protocols;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod networks;
@@ -165,6 +167,7 @@ pub const ECONNRESET: u32 = 104;
 pub const ECONNREFUSED: u32 = 111;
 pub const EALREADY: u32 = 114;
 pub const EINPROGRESS: u32 = 115;
+pub const ECANCELED: u32 = 125;
 
 #[cfg(any(target_arch = "dcpu32", test))]
 mod client;

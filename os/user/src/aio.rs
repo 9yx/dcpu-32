@@ -1,0 +1,10 @@
+//! Asynchronous regular-file requests in the application process.
+mod queue;
+#[cfg(target_arch = "dcpu32")]
+mod worker;
+
+pub use queue::Cancellation;
+#[cfg(target_arch = "dcpu32")]
+pub use worker::{cancel, status, submit, take, wait, Operation};
+#[cfg(target_arch = "dcpu32")]
+pub(crate) use worker::reset_in_child;

@@ -49,10 +49,10 @@ with tempfile.TemporaryDirectory() as tmp:
     broken.write_bytes(contents)
     for flags in ([], ["--no-cache"]):
         for disk, expected in ((None, b"no volume"), (volume, b"file I/O ok"), (broken, b"volume error")):
-            command = [emulator, "run", image, steps, "--ram-mib", "16", *flags]
+            command = [emulator, "run", image, steps, "--ram-mib", "16", "--console", *flags]
             if disk is not None:
                 command.extend(("--disk-ro", str(disk)))
-            result = subprocess.run(command, capture_output=True)
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
             assert result.returncode == 0, result
             assert result.stdout == expected + b"\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result

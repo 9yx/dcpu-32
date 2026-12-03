@@ -186,6 +186,69 @@ fn check_pinned_io() {
     require(unlink(next) == Ok(()));
 }
 
+fn check_async_io() {
+    use dcpu32_user::{
+        aio::{self, Operation},
+        open_mode,
+        signal::{sigaction, sigprocmask, SigAction, SIGUSR1, SIG_SETMASK},
+        time::{timer_create, timer_delete, timer_settime, Itimerspec, TimerNotification, Timespec,
+            CLOCK_MONOTONIC},
+        unlink, EAGAIN, EINTR, EINVAL, O_CREAT, O_EXCL, O_RDWR,
+    };
+
+    extern "C" fn interrupt_wait(_: i32) {}
+
+    let path = b"/tmp/async-io";
+    let fd = open_mode(path, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap();
+    let data = [42; 5000];
+    let deadline = Some(Timespec::new(1, 0));
+    require(aio::wait(&[0], Some(Timespec::new(0, 1000))) == Err(EAGAIN));
+    let mask = sigprocmask(SIG_SETMASK, None).unwrap();
+    unsafe {
+        aio::submit(1, fd, Operation::Write { buffer: data.as_ptr(), len: data.len(), offset: 7 })
+            .unwrap();
+        aio::submit(2, fd, Operation::Sync { data_only: true }).unwrap();
+    }
+    require(sigprocmask(SIG_SETMASK, None) == Ok(mask));
+    require(close(fd) == Ok(()));
+    aio::wait(&[0, 2], deadline).unwrap();
+    require(aio::status(1) == Ok(0));
+    require(aio::status(2) == Ok(0));
+    let child = dcpu32_user::fork().unwrap();
+    if child == 0 {
+        require(aio::status(1) == Err(EINVAL));
+        dcpu32_user::exit(0);
+    }
+    require(dcpu32_user::waitpid(child, 0) == Ok((child, 0)));
+    require(aio::take(1) == Ok(Ok(data.len())));
+    require(aio::take(1) == Err(EINVAL));
+    require(aio::take(2) == Ok(Ok(0)));
+
+    let fd = open(path, O_RDONLY).unwrap();
+    let mut output = [0; 5007];
+    unsafe {
+        aio::submit(1, fd, Operation::Read {
+            buffer: output.as_mut_ptr(), len: output.len(), offset: 0,
+        }).unwrap();
+    }
+    aio::wait(&[1], deadline).unwrap();
+    require(aio::take(1) == Ok(Ok(output.len())));
+    require(output[..7] == [0; 7] && output[7..] == data);
+    require(close(fd) == Ok(()));
+    require(unlink(path) == Ok(()));
+
+    let old = sigaction(SIGUSR1, Some(SigAction::handler(interrupt_wait, 0, 0))).unwrap();
+    let timer = timer_create(CLOCK_MONOTONIC, Some(TimerNotification::Signal { number: SIGUSR1, value: 0 }))
+        .unwrap();
+    timer_settime(timer, 0, Itimerspec {
+        it_interval: Timespec::default(),
+        it_value: Timespec::new(0, 1_000_000),
+    }).unwrap();
+    require(aio::wait(&[0], deadline) == Err(EINTR));
+    timer_delete(timer).unwrap();
+    sigaction(SIGUSR1, Some(old)).unwrap();
+}
+
 fn check_file_advice(fd: i32) {
     use dcpu32_user::{
         ffi, fstat, mkfifo, open_mode, pipe, posix_fadvise, unlink, EINVAL, ENOENT, ESPIPE, O_CREAT,
@@ -623,6 +686,7 @@ fn run() -> i32 {
     check_seek_regions(first);
     check_file_advice(first);
     check_pinned_io();
+    check_async_io();
     check_pathconf();
     check_confstr();
     check_hostname();

@@ -70,5 +70,6 @@ int *__dcpu_errno_location(void);
 #define ECONNREFUSED 111
 #define EALREADY 114
 #define EINPROGRESS 115
+#define ECANCELED 125
 
 #endif
