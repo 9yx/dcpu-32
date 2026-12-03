@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 
-#[path = "common/split_output.rs"]
-mod split_output;
+#[path = "common/regular_output.rs"]
+mod regular_output;
 
 use dcpu32_programs::{
     io::{diagnostic, input, write_all},
@@ -131,7 +131,7 @@ impl Output<'_> {
         let fd = match openat(self.dir, self.name, flags | O_EXCL, 0o666) {
             Err(EEXIST) => {
                 let fd = openat(self.dir, self.name, flags, 0o666)?;
-                if let Err(error) = split_output::truncate_output(fd, self.source) {
+                if let Err(error) = regular_output::truncate_output(fd, self.source) {
                     let _ = close(fd);
                     return Err(error);
                 }

@@ -271,6 +271,16 @@ test = false
 bench = false
 
 [[bin]]
+name = "uuencode"
+test = false
+bench = false
+
+[[bin]]
+name = "uudecode"
+test = false
+bench = false
+
+[[bin]]
 name = "nice"
 test = false
 bench = false

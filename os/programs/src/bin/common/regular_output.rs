@@ -1,4 +1,4 @@
-//! Shared validation before overwriting a split output.
+//! Shared validation before overwriting a regular output file.
 use dcpu32_user::{EINVAL, fstat, ftruncate, stat::{S_IFMT, S_IFREG, Stat}};
 
 pub(super) fn same_file(a: Stat, b: Stat) -> bool {

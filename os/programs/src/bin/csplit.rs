@@ -5,8 +5,8 @@ extern crate alloc;
 
 #[path = "csplit/sections.rs"]
 mod sections;
-#[path = "common/split_output.rs"]
-mod split_output;
+#[path = "common/regular_output.rs"]
+mod regular_output;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
@@ -17,7 +17,7 @@ use dcpu32_user::{
     O_CLOEXEC, O_CREAT, O_EXCL, O_NONBLOCK, O_SEARCH, O_WRONLY, PATH_MAX,
 };
 use sections::{Sections, decimal};
-use split_output::{same_file, truncate_output};
+use regular_output::{same_file, truncate_output};
 
 dcpu32_programs::entry!(run);
 
