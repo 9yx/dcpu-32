@@ -1,8 +1,8 @@
 //! POSIX mutex state and its wait-word transport.
 use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
 use dcpu32_os_abi::sync::{
-    CURRENT_TASK_ID, MONOTONIC, NO_DEADLINE, REALTIME, RELEASE_WORD, ROBUST_CHECK,
-    ROBUST_NOT_RECOVERABLE, WAIT_ROBUST, WAIT_WORD,
+    CURRENT_TASK_ID, MONOTONIC, MUTEX_WAITERS as WAITERS, NO_DEADLINE, REALTIME, RELEASE_WORD, ROBUST_CHECK,
+    ROBUST_NOT_RECOVERABLE, WAIT_INHERIT, WAIT_ROBUST, WAIT_ROBUST_INHERIT, WAIT_WORD,
 };
 
 use crate::{
@@ -17,7 +17,9 @@ pub const MUTEX_RECURSIVE: u32 = 2;
 pub const MUTEX_STALLED: u32 = 0;
 pub const MUTEX_ROBUST: u32 = 1;
 const ATTR_ROBUST: u32 = 2;
+const ATTR_INHERIT: u32 = 4;
 const ROBUST_KIND: u32 = 4;
+const INHERIT_KIND: u32 = 8;
 const INCONSISTENT: u32 = 1 << 31;
 pub const PROCESS_PRIVATE: u32 = 0;
 pub const PROCESS_SHARED: u32 = 1;
@@ -25,7 +27,6 @@ pub const PRIO_NONE: u32 = 0;
 pub const PRIO_INHERIT: u32 = 1;
 pub const PRIO_PROTECT: u32 = 2;
 
-const WAITERS: u32 = 1 << 31;
 // WAITERS without a live owner cannot occur on an initialized mutex.
 const DESTROYED: u32 = WAITERS;
 const NORMAL_OWNER: u32 = 1;
@@ -256,7 +257,7 @@ impl MutexAttr {
     pub const DEFAULT: Self = Self { kind: MUTEX_NORMAL, shared: PROCESS_PRIVATE };
 
     fn validate(&self) -> Result<(), u32> {
-        if self.kind <= MUTEX_RECURSIVE && self.shared <= (PROCESS_SHARED | ATTR_ROBUST) { Ok(()) } else { Err(EINVAL) }
+        if self.kind <= MUTEX_RECURSIVE && self.shared <= (PROCESS_SHARED | ATTR_ROBUST | ATTR_INHERIT) { Ok(()) } else { Err(EINVAL) }
     }
 
     pub fn kind(&self) -> Result<u32, u32> {
@@ -277,7 +278,7 @@ impl MutexAttr {
     pub fn set_process_shared(&mut self, shared: u32) -> Result<(), u32> {
         self.validate()?;
         if shared > PROCESS_SHARED { return Err(EINVAL); }
-        self.shared = (self.shared & ATTR_ROBUST) | shared;
+        self.shared = (self.shared & !PROCESS_SHARED) | shared;
         Ok(())
     }
 
@@ -288,19 +289,22 @@ impl MutexAttr {
     pub fn set_robust(&mut self, robust: u32) -> Result<(), u32> {
         self.validate()?;
         if robust > MUTEX_ROBUST { return Err(EINVAL); }
-        self.shared = (self.shared & PROCESS_SHARED) | robust * ATTR_ROBUST;
+        self.shared = (self.shared & !ATTR_ROBUST) | robust * ATTR_ROBUST;
         Ok(())
     }
 
     pub fn protocol(&self) -> Result<u32, u32> {
-        self.validate().map(|()| PRIO_NONE)
+        self.validate().map(|()| u32::from(self.shared & ATTR_INHERIT != 0))
     }
 
     pub fn set_protocol(&mut self, protocol: u32) -> Result<(), u32> {
         self.validate()?;
         match protocol {
-            PRIO_NONE => Ok(()),
-            PRIO_INHERIT | PRIO_PROTECT => Err(ENOTSUP),
+            PRIO_NONE | PRIO_INHERIT => {
+                self.shared = (self.shared & !ATTR_INHERIT) | protocol * ATTR_INHERIT;
+                Ok(())
+            }
+            PRIO_PROTECT => Err(ENOTSUP),
             _ => Err(EINVAL),
         }
     }
@@ -340,7 +344,7 @@ impl Mutex {
     }
 
     pub fn with_attr(attr: MutexAttr) -> Result<Self, u32> {
-        let kind = attr.kind()? | attr.robust()? * ROBUST_KIND;
+        let kind = attr.kind()? | attr.robust()? * ROBUST_KIND | attr.protocol()? * INHERIT_KIND;
         Ok(Self { kind, ..Self::new() })
     }
 
@@ -369,7 +373,7 @@ impl Mutex {
     }
 
     fn kind(&self) -> u32 {
-        self.kind & !ROBUST_KIND
+        self.kind & !(ROBUST_KIND | INHERIT_KIND)
     }
 
     fn robust(&self) -> bool {
@@ -483,7 +487,12 @@ impl Mutex {
             if self.owner.compare_exchange(state, marked, Ordering::Relaxed, Ordering::Relaxed).is_err() {
                 continue;
             }
-            let operation = if self.robust() { WAIT_ROBUST } else { WAIT_WORD };
+            let operation = match (self.kind & INHERIT_KIND != 0, self.robust()) {
+                (true, true) => WAIT_ROBUST_INHERIT,
+                (true, false) => WAIT_INHERIT,
+                (false, true) => WAIT_ROBUST,
+                (false, false) => WAIT_WORD,
+            };
             match word_call(&self.owner, operation, [marked, clock, deadline as u32, (deadline >> 32) as u32]) {
                 Ok(()) | Err(EAGAIN | EINTR) => (),
                 Err(EOWNERDEAD) if self.robust() => match self.recover(marked, owner) {

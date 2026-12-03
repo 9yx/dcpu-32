@@ -2,8 +2,8 @@
 
 use super::{BufferOperation, Kernel, State, EFAULT, EINVAL, MAX_TASKS};
 use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{
-    CANCELABLE_CONDITION, CANCELABLE_ROBUST_RELEASE, MONOTONIC, NO_DEADLINE, REALTIME, ROBUST_CHECK,
-    ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD, SEM_CONTENDED, WAIT_INHERIT, WAIT_ROBUST, WAIT_SEMAPHORE,
+    CANCELABLE_CONDITION, CANCELABLE_ROBUST_RELEASE, MONOTONIC, MUTEX_WAITERS, NO_DEADLINE, REALTIME, ROBUST_CHECK,
+    ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD, SEM_CONTENDED, WAIT_INHERIT, WAIT_ROBUST, WAIT_ROBUST_INHERIT, WAIT_SEMAPHORE,
 }, task_slot};
 
 pub(super) const ETIMEDOUT: u32 = 110;
@@ -23,8 +23,7 @@ enum WaitKind {
     Ordinary,
     Condition,
     Semaphore(u32),
-    Robust(u32),
-    Inherit(u32),
+    Mutex { owner: u32, robust: bool, inherit: bool },
 }
 
 impl WaitKind {
@@ -44,11 +43,11 @@ impl WaitOrder {
         self.arrived[slot] = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
         self.robust_owners[slot] = match kind {
-            WaitKind::Robust(owner) => owner,
+            WaitKind::Mutex { owner, robust: true, .. } => owner,
             _ => 0,
         };
         self.inheritance_waiters &= !(1 << slot);
-        if let WaitKind::Inherit(owner) = kind {
+        if let WaitKind::Mutex { owner, inherit: true, .. } = kind {
             self.inheritance_owners[slot] = owner;
             self.inheritance_waiters |= 1 << slot;
         }
@@ -78,7 +77,11 @@ impl Kernel {
         operation: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
-        let robust = operation == WAIT_ROBUST;
+        let robust = matches!(operation, WAIT_ROBUST | WAIT_ROBUST_INHERIT);
+        let inherit = matches!(operation, WAIT_INHERIT | WAIT_ROBUST_INHERIT);
+        if inherit && expected & MUTEX_WAITERS == 0 {
+            return self.tasks[slot].error(EINVAL);
+        }
         let check_only = robust && clock == ROBUST_CHECK;
         let semaphore = operation == WAIT_SEMAPHORE;
         let deadline = u64::from(lo) | (u64::from(hi) << 32);
@@ -93,30 +96,29 @@ impl Kernel {
         }) {
             return self.tasks[slot].error(errno);
         }
-        let kind = if robust {
-            let owner = expected & i32::MAX as u32;
-            if !task_slot(owner).is_some_and(|index| {
+        let kind = if robust || inherit {
+            let owner = expected & !MUTEX_WAITERS;
+            let target = task_slot(owner).filter(|&index| {
                 self.tasks[index].pid == owner && self.tasks[index].thread_alive()
-            }) {
+            });
+            if robust && target.is_none() {
                 return self.tasks[slot].error(ROBUST_OWNER_DEAD);
             }
             if check_only {
                 self.tasks[slot].frame.complete(0, 0, [0; 4]);
                 return;
             }
-            WaitKind::Robust(owner)
-        } else if operation == WAIT_INHERIT {
-            let owner = expected & i32::MAX as u32;
-            // Word contents are supplied by the process. Do not let them
-            // redirect a donation to another process or to a kernel service.
-            if !task_slot(owner).is_some_and(|index| {
-                self.tasks[index].pid == owner && self.tasks[index].thread_alive()
-                    && self.tasks[index].process_id == self.tasks[slot].process_id
-                    && !self.is_service(index)
-            }) {
-                return self.tasks[slot].error(EINVAL);
+            if let Some(target) = target.filter(|_| inherit) {
+                // A PID from user RAM is insufficient to donate across address spaces.
+                let root = self.tasks[target].frame.root;
+                if self.is_service(target) || (root != self.tasks[slot].frame.root
+                    && transfer(BufferOperation::CheckWordAlias { root, address_hint: address, physical }).is_err())
+                {
+                    return self.tasks[slot].error(EINVAL);
+                }
             }
-            WaitKind::Inherit(owner)
+            // Stalled mutexes keep waiting after an owner dies.
+            WaitKind::Mutex { owner, robust, inherit: inherit && target.is_some() }
         } else if semaphore {
             WaitKind::Semaphore(address)
         } else {
@@ -378,6 +380,7 @@ mod tests {
                 *physical = address;
                 Ok(())
             }
+            BufferOperation::CheckWordAlias { .. } => Err(EFAULT),
             _ => panic!("unexpected memory operation"),
         };
         for (waiter, target, address) in [(middle, owner, 0x1000), (high, middle, 0x2000)] {
@@ -390,7 +393,8 @@ mod tests {
         assert_eq!(kernel.tasks[high].frame.payload()[0], ETIMEDOUT);
         kernel.tasks[high].state = State::Sleeping;
         assert_eq!(kernel.realtime_next(), Some(competing));
-        let unrelated = kernel.tasks[owner].pid;
+        let unrelated = kernel.tasks[owner].pid | MUTEX_WAITERS;
+        kernel.tasks[competing].frame.root = 0x9000;
         kernel.wait_word(competing, 0x1000, [unrelated, NO_DEADLINE, 0, 0], WAIT_INHERIT, &mut resolve);
         assert_eq!(kernel.tasks[competing].frame.payload()[0], EINVAL);
         assert_eq!(kernel.realtime_next(), Some(competing));

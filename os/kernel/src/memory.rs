@@ -170,6 +170,8 @@ impl ForkMemory {
                 *physical = ram.resolve_word(root, address, expected, &self.frames)?;
                 Ok(())
             }
+            BufferOperation::CheckWordAlias { root, address_hint, physical } =>
+                ram.check_word_alias(root, address_hint, physical, &self.frames),
             BufferOperation::ReleaseWord { root, address, expected, replacement, physical } => {
                 // This entire compare, store and scheduler wake runs in the same trap.
                 *physical = ram.resolve_word(root, address, Some(expected), &self.frames)?;
@@ -628,6 +630,31 @@ impl Ram {
         Ok(physical)
     }
 
+    fn check_word_alias(&self, root: u32, address_hint: u32, physical: u32, frames: &FramePool) -> Result<(), u32> {
+        if self.resolve_word(root, address_hint, None, frames) == Ok(physical) {
+            return Ok(());
+        }
+        let root = self.frame(root)?;
+        let frame = self.frame(physical & FRAME)?;
+        for directory in 0..ENTRIES {
+            let pde = unsafe { self.word(root + directory * 4).read() };
+            if pde & !FRAME != 1 {
+                continue;
+            }
+            let table = self.frame(pde & FRAME)?;
+            for index in 0..ENTRIES {
+                let pte = unsafe { self.word(table + index * 4).read() };
+                if pte & FRAME == frame {
+                    let address = (directory << 22) | (index * PAGE) | (physical & !FRAME);
+                    if self.resolve_word(root, address, None, frames) == Ok(physical) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(EFAULT)
+    }
+
     fn window(&self, root: u32, va: u32, len: u32, write: Option<&FramePool>) -> Result<Window, u32> {
         let offset = va & !FRAME;
         if len == 0 || len as usize > ARCHIVE_FRAME_MAX || offset + len > 2 * PAGE {
@@ -775,6 +802,27 @@ impl exec::AddressSpace for Destination<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_alias_must_be_writable_user_ram() {
+        let mut words = vec![0u32; 8 * ENTRIES as usize];
+        let ram = Ram { base: words.as_mut_ptr() as usize, limit: 8 * PAGE };
+        let mut memory = ForkMemory::new();
+        memory.configure(PAGE, ram.limit);
+        let root = PAGE;
+        let table = 2 * PAGE;
+        let frame = 3 * PAGE;
+        let physical = frame + 8;
+        let hint = 8;
+        let alias = (table / 4 + 2) as usize;
+        words[(root / 4) as usize] = table | 1;
+        words[alias] = frame | 0x13;
+        assert_eq!(ram.check_word_alias(root, hint, physical, &memory.frames), Err(EFAULT));
+        words[alias] = frame | 0x17;
+        assert_eq!(ram.check_word_alias(root, hint, physical, &memory.frames), Ok(()));
+        assert_eq!(ram.check_word_alias(root, 2 * PAGE + 8, physical, &memory.frames), Ok(()));
+        assert_eq!(ram.check_word_alias(root, hint, 4 * PAGE + 8, &memory.frames), Err(EFAULT));
+    }
 
     #[test]
     fn copy_checks_both_page_windows_before_writing_the_first_byte() {

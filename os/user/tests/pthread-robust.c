@@ -117,6 +117,8 @@ void _start(void) {
     check(pthread_mutex_trylock(&local) == ENOTRECOVERABLE);
     check(pthread_mutex_destroy(&local) == 0);
     shared_owner_dies(&attr);
+    check(pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT) == 0);
+    shared_owner_dies(&attr);
     check(pthread_mutexattr_destroy(&attr) == 0);
     static const char ok[] = "robust ok\n";
     check(write(1, ok, sizeof(ok) - 1) == sizeof(ok) - 1);

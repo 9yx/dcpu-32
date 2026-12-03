@@ -26,6 +26,7 @@ pub enum BufferOperation<'a> {
     Copy(BufferCopy),
     ReadUser { root: u32, address: u32, output: &'a mut [u8] },
     ResolveWord { root: u32, address: u32, expected: Option<u32>, physical: &'a mut u32 },
+    CheckWordAlias { root: u32, address_hint: u32, physical: u32 },
     ReleaseWord { root: u32, address: u32, expected: u32, replacement: u32, physical: &'a mut u32 },
     WriteUser { root: u32, address: u32, bytes: &'a [u8] },
     CountUserPages { root: u32, output: &'a mut u32 },

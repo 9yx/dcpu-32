@@ -1639,7 +1639,8 @@ impl Kernel {
                 self.sleep(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
             }
             (op @ (dcpu32_os_abi::sync::WAIT_WORD | dcpu32_os_abi::sync::WAIT_SEMAPHORE
-                | dcpu32_os_abi::sync::WAIT_ROBUST | dcpu32_os_abi::sync::WAIT_INHERIT), caller)
+                | dcpu32_os_abi::sync::WAIT_ROBUST | dcpu32_os_abi::sync::WAIT_INHERIT
+                | dcpu32_os_abi::sync::WAIT_ROBUST_INHERIT), caller)
                 if !self.is_service(caller) =>
             {
                 self.wait_word(caller, frame.regs[A], frame.payload(), op, &mut transfer);
