@@ -24,6 +24,27 @@ type if export echo pwd printf type
 PATH=/missing type printf pwd
 printf 'type-miss=%s\n' "$?"
 command -v type
+saved_path=$PATH
+PATH=/tmp:/tools:/bin
+hash report pwd
+hash
+printf '/bin/printf "first\\n"\n' >/tmp/report
+chmod +x /tmp/report
+command -v report
+report
+PATH=/tmp:/bin report
+printf 'capture=<%s>\n' "$(report)"
+(hash -r; report)
+report
+PATH="$PATH"
+hash
+report
+hash report
+chmod 644 /tmp/report
+report
+hash -r
+hash
+PATH=$saved_path
 PATH=/missing command -v printf
 printf 'query-miss=%s\n' "$?"
 PATH=/missing command -pv printf
@@ -144,6 +165,15 @@ type: printf: not found
 pwd is a shell builtin
 type-miss=1
 type
+/tools/report
+/tools/report
+environment=/tmp:/tools:/bin:
+first
+capture=<environment=/tmp:/tools:/bin:>
+first
+environment=/tmp:/tools:/bin:
+first
+environment=/tmp:/tools:/bin:
 query-miss=1
 /bin/printf
 standard
@@ -229,7 +259,7 @@ with TemporaryDirectory() as temporary:
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             archive.addfile(entry)
-        for name in ("sh", "echo", "printf", "cat", "ln", "mkfifo", "job-probe"):
+        for name in ("sh", "echo", "printf", "cat", "ln", "mkfifo", "chmod", "job-probe"):
             path = bins / name
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
@@ -273,9 +303,9 @@ exit
             archive.addfile(entry, BytesIO(contents))
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
     for image in images:
-        result = run([emulator, "run", image, "320000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "400000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
 
-print("command resolves shell and PATH commands and preserves regular utility errors in both profiles")
+print("command, type, and hash passed across shell and PATH lookups in both guest profiles")

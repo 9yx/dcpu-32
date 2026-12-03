@@ -84,7 +84,8 @@ impl Shell<'_> {
         let mut args = args.peekable();
         let mut failed = args.peek().is_none();
         for name in args {
-            failed |= describe(utility, name, path, query).is_err();
+            let remembered = (!standard_path).then(|| self.remembered_command(name, temporary)).flatten();
+            failed |= describe(utility, name, path, remembered.as_deref(), query).is_err();
         }
         u8::from(failed)
     }
@@ -126,7 +127,7 @@ pub(super) fn keeps_redirects<'a>(arguments: impl Iterator<Item = &'a [u8]>) -> 
     }
 }
 
-fn describe(utility: &[u8], name: &[u8], path: &[u8], query: Query) -> Result<(), ()> {
+fn describe(utility: &[u8], name: &[u8], path: &[u8], remembered: Option<&[u8]>, query: Query) -> Result<(), ()> {
     let kind: &[u8] = if reserved(name) {
         b" is a reserved word"
     } else if is_special_builtin(name) {
@@ -137,7 +138,9 @@ fn describe(utility: &[u8], name: &[u8], path: &[u8], query: Query) -> Result<()
         b" is a shell builtin"
     } else {
         let mut buffer = [0; PATH_MAX];
-        let Some(length) = executable(name, path, &mut buffer) else {
+        let length = remembered.and_then(|candidate| executable(candidate, path, &mut buffer, true))
+            .or_else(|| executable(name, path, &mut buffer, true));
+        let Some(length) = length else {
             if query == Query::Verbose {
                 diagnostic(utility, name, b"not found");
             }
@@ -153,12 +156,12 @@ fn describe(utility: &[u8], name: &[u8], path: &[u8], query: Query) -> Result<()
         .and_then(|()| write_all(1, b"\n")).map_err(|_| ())
 }
 
-fn reserved(name: &[u8]) -> bool {
+pub(super) fn reserved(name: &[u8]) -> bool {
     matches!(name, b"if" | b"then" | b"else" | b"elif" | b"fi" | b"do" | b"done" |
         b"case" | b"esac" | b"while" | b"until" | b"for" | b"in" | b"{" | b"}" | b"!")
 }
 
-fn executable(name: &[u8], path: &[u8], output: &mut [u8; PATH_MAX]) -> Option<usize> {
+pub(super) fn executable(name: &[u8], path: &[u8], output: &mut [u8; PATH_MAX], absolute_output: bool) -> Option<usize> {
     if name.is_empty() {
         return None;
     }
@@ -166,8 +169,9 @@ fn executable(name: &[u8], path: &[u8], output: &mut [u8; PATH_MAX]) -> Option<u
     let candidates = if has_slash { b"".as_slice() } else { path };
     let mut cwd = [0; PATH_MAX];
     for directory in candidates.split(|&byte| byte == b':') {
+        let directory = if !absolute_output && !has_slash && directory.is_empty() { b"." } else { directory };
         let absolute = name.starts_with(b"/") || directory.starts_with(b"/");
-        let cwd = if absolute {
+        let cwd = if absolute || !absolute_output {
             b"".as_slice()
         } else {
             let Ok(path) = getcwd(&mut cwd) else { continue };

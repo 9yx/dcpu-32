@@ -71,6 +71,7 @@ pub(super) struct Edits {
     count: usize,
     used: usize,
     option_cursor: OptionCursor,
+    path_revision: u32,
 }
 
 impl Edits {
@@ -81,6 +82,7 @@ impl Edits {
             count: 0,
             used: 0,
             option_cursor: OptionCursor::Next,
+            path_revision: 0,
         }
     }
 
@@ -122,6 +124,9 @@ impl Edits {
     #[inline(never)]
     fn remove(&mut self, index: usize) {
         let old = self.entries[index];
+        if self.record(old).name() == b"PATH" {
+            self.path_revision = self.path_revision.wrapping_add(1);
+        }
         let bytes = old.end - old.start;
         self.text.copy_within(usize::from(old.end)..self.used, usize::from(old.start));
         self.used -= usize::from(bytes);
@@ -161,7 +166,15 @@ impl Edits {
         if name == b"OPTIND" {
             self.option_cursor = OptionCursor::Next;
         }
+        if name == b"PATH" {
+            self.path_revision = self.path_revision.wrapping_add(1);
+        }
         Ok(())
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn overrides_path(&self) -> bool {
+        self.get(b"PATH").is_some()
     }
 }
 
@@ -262,6 +275,9 @@ impl Bindings<'_> {
     pub(super) fn child(&mut self) -> Option<Variables<'_>> {
         let Self::Write { base, edits, allexport } = self else { return None; };
         let cursor = base.with(edits).option_cursor();
+        let overlay_path_revision = base.edited.map(|lower| {
+            lower.path_revision.wrapping_add(u32::from(edits.get(b"PATH").is_some()))
+        });
         for variable in base.edited.into_iter().flat_map(Edits::entries) {
             if edits.get(variable.name()).is_none()
                 && edits.store(variable.name(), variable.value(), variable.flags).is_err()
@@ -270,6 +286,9 @@ impl Bindings<'_> {
             }
         }
         edits.option_cursor = cursor;
+        if let Some(revision) = overlay_path_revision {
+            edits.path_revision = revision;
+        }
         Some(Variables { inherited: base.inherited, edited: &mut **edits, allexport: *allexport })
     }
 
@@ -315,6 +334,11 @@ impl<'a> Variables<'a> {
 
     pub(super) fn view(&self) -> View<'_> {
         View { inherited: self.inherited, edited: Some(&*self.edited), temporary: None }
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn path_revision(&self) -> u32 {
+        self.edited.path_revision
     }
 
     pub(super) fn writable<'b>(&'b mut self, temporary: Option<&'b mut Edits>) -> Bindings<'b> {

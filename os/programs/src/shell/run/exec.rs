@@ -28,6 +28,12 @@ impl Shell<'_> {
         let view = self.variables.view();
         let view = if let Some(edits) = temporary { view.with(edits) } else { view };
         let path = command_path(view.value(b"PATH"), standard_path);
+        if !standard_path {
+            if let Some(remembered) = self.remembered_command(utility, temporary) {
+                // A failed remembered location must fall back to a fresh PATH search.
+                let _ = execvp_iter(&remembered, Some(path), argv[..len].iter().copied(), view.environment());
+            }
+        }
         match execvp_iter(utility, Some(path), argv[..len].iter().copied(), view.environment()) {
             Err(ENOENT | ENOTDIR) => 127,
             Err(_) => 126,

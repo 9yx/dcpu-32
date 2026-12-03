@@ -5,6 +5,7 @@ mod functions;
 mod exec;
 mod evaluate;
 mod command;
+mod hash;
 mod read;
 pub(super) mod traps;
 mod wordexp;
@@ -33,6 +34,7 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 struct ShellStorage {
     jobs: RefCell<Jobs>,
+    command_hash: RefCell<hash::CommandHash>,
     functions: RefCell<functions::Functions>,
     function_frames: [RefCell<functions::FunctionFrame>; functions::MAX_FUNCTION_DEPTH],
     for_items: [RefCell<ForItems>; MAX_COMPOUND_DEPTH as usize],
@@ -45,6 +47,7 @@ unsafe impl Sync for ShellStorage {}
 
 static STORAGE: ShellStorage = ShellStorage {
     jobs: RefCell::new(Jobs::new()),
+    command_hash: RefCell::new(hash::CommandHash::new()),
     functions: RefCell::new(functions::Functions::new()),
     function_frames: [const { RefCell::new(functions::FunctionFrame::new()) }; functions::MAX_FUNCTION_DEPTH],
     for_items: [const { RefCell::new(ForItems::new()) }; MAX_COMPOUND_DEPTH as usize],
@@ -1046,6 +1049,7 @@ impl Shell<'_> {
             b"exec" => return self.exec_builtin(args, interactive, !interactive, temporary),
             b"command" => return self.command_builtin(args, terminal, temporary, interactive, false),
             b"type" => self.type_builtin(args, temporary),
+            b"hash" => self.hash_builtin(args, temporary),
             b"return" => return self.return_from_call(args, interactive),
             b"read" => {
                 let status = read::run(args, self, temporary);
@@ -1663,7 +1667,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[" | b"command" | b"type")
+    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[" | b"command" | b"type" | b"hash")
         || is_special_builtin(name)
 }
 
