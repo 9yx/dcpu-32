@@ -91,6 +91,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "ar"
+test = false
+bench = false
+
+[[bin]]
 name = "tr"
 test = false
 bench = false
