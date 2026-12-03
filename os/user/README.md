@@ -219,7 +219,7 @@ XSI-вызовы `mknod(path, S_IFIFO | mode, 0)` и `mknodat(dirfd, path, S_IFI
 
 ### Каталоги сообщений
 
-Соберите каталог командой `gencat app.cat app.msg` из GNU libc и подключите `<nl_types.h>`. Откройте каталог через `catopen("app.cat", NL_CAT_LOCALE)`, получите строку через `catgets(catalog, NL_SETD, id, "default")` и закройте через `catclose`. Каталог читается через обычную файловую службу. Строки остаются доступны до закрытия каталога.
+Соберите каталог в госте командой `gencat /tmp/app.cat /app.msg` и подключите `<nl_types.h>`. Поддерживаются также каталоги GNU gencat. Откройте файл через `catopen("/tmp/app.cat", NL_CAT_LOCALE)`, получите строку через `catgets(catalog, NL_SETD, id, "default")` и закройте через `catclose`. Каталог читается через обычную файловую службу. Строки остаются доступны до закрытия каталога. [Команда и формат исходника](../programs/README.md) · [Гостевая проверка от генерации до чтения](../tests/gencat.py)
 
 Имя с `/` открывается как путь. Для простого имени поиск учитывает `NLSPATH` и затем проверяет `/usr/share/locale/<locale>/LC_MESSAGES` с запасным вариантом `C`. Флаг `NL_CAT_LOCALE` выбирает текущую категорию `LC_MESSAGES`, флаг `0` — `LANG`. [Заголовок](include/nl_types.h) · [Гостевая проверка](tests/catgets.c)
 

@@ -143,6 +143,9 @@ fn timeout_target<'a>(mut args: impl Iterator<Item = &'a [u8]>) {
 
 fn run(start: &Startup<'_>) -> i32 {
     let option = start.operands().next();
+    if option == Some(b"--catalog-get") {
+        return catalog_get(start.operands().skip(1));
+    }
     if option == Some(b"--ps-snapshot") {
         check_process_snapshot();
         return 0;
@@ -421,6 +424,33 @@ fn run(start: &Startup<'_>) -> i32 {
     write_all(2, number((status >> 8) as u64, &mut [0; 20])).unwrap();
     write_all(2, b"\n").unwrap();
     (status >> 8) as i32
+}
+
+fn catalog_get<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
+    use core::{ffi::CStr, ptr};
+    use dcpu32_user::{ffi::{catclose, catgets, catopen}, PATH_MAX};
+
+    let Some(path) = args.next().filter(|path| path.len() < PATH_MAX && !path.contains(&0)) else {
+        return 1;
+    };
+    let mut name = [0; PATH_MAX];
+    name[..path.len()].copy_from_slice(path);
+    let set = core::str::from_utf8(args.next().unwrap()).unwrap().parse().unwrap();
+    let message = core::str::from_utf8(args.next().unwrap()).unwrap().parse().unwrap();
+    let catalog = unsafe { catopen(name.as_ptr().cast(), 0) };
+    if catalog == core::ptr::without_provenance_mut(usize::MAX) {
+        return 1;
+    }
+    let text = catgets(catalog, set, message, ptr::null());
+    if text.is_null() {
+        assert_eq!(catclose(catalog), 0);
+        return 2;
+    }
+    let text = unsafe { CStr::from_ptr(text) }.to_bytes();
+    write_all(1, text).unwrap();
+    write_all(1, b"\n").unwrap();
+    assert_eq!(catclose(catalog), 0);
+    0
 }
 
 fn check_deep_metadata(operation: &[u8]) {

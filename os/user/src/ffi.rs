@@ -7,6 +7,7 @@ mod array;
 mod atomic;
 mod calendar;
 mod catgets;
+pub use catgets::{catclose, catgets, catopen};
 pub(crate) use catgets::reset_lock_in_child as reset_catalog_lock_in_child;
 mod command;
 mod ctype;

@@ -296,6 +296,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "gencat"
+test = false
+bench = false
+
+[[bin]]
 name = "uname"
 test = false
 bench = false

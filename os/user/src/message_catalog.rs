@@ -1,22 +1,27 @@
 //! GNU gencat catalogs: native-endian header, two index planes, then strings.
 
-const MAGIC: u32 = 0x9604_08de;
-const HEADER: usize = 12;
-const ENTRY: usize = 12;
+pub const DEFAULT_SET: u32 = 1;
+pub const SET_MAX: u32 = i32::MAX as u32;
+pub const MESSAGE_MAX: u32 = i32::MAX as u32;
+pub const TEXT_MAX: usize = 65_535;
+
+pub const MAGIC: u32 = 0x9604_08de;
+pub const HEADER: usize = 12;
+pub const ENTRY: usize = 12;
 
 #[derive(Clone, Copy)]
-pub(crate) struct Layout {
+pub struct Layout {
     columns: usize,
     depth: usize,
     text: usize,
 }
 
-fn word(bytes: &[u8]) -> u32 {
+pub fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes[..4].try_into().unwrap())
 }
 
 impl Layout {
-    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
         let header = bytes.get(..HEADER)?;
         let decode: fn(&[u8]) -> u32 = match word(header) {
             MAGIC => word,
@@ -47,6 +52,10 @@ impl Layout {
             text,
         })
     }
+
+    pub fn columns(self) -> usize { self.columns }
+
+    pub fn text_offset(self) -> usize { self.text }
 
     /// The catalog bytes must be the same immutable buffer validated by parse.
     pub(crate) fn find(self, bytes: &[u8], set: i32, message: i32) -> Option<usize> {
