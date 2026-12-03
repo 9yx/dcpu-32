@@ -10,7 +10,7 @@ use dcpu32_os_abi::{
 };
 
 use super::{
-    notification::{ReservedSignal, SignalNotification},
+    notification::{self, Notification, ReservedNotification},
     queue::{Cancellation, Queue, Target, CAPACITY},
 };
 use crate::{
@@ -34,13 +34,13 @@ pub enum Operation {
 pub(crate) struct BatchRequest {
     pub key: usize,
     pub operation: Result<(i32, Operation), u32>,
-    pub signal: Option<SignalNotification>,
+    pub notification: Option<Notification>,
 }
 
 struct Job {
     file: FileIoPin,
     operation: Operation,
-    signal: Option<ReservedSignal>,
+    notification: Option<ReservedNotification>,
     group: Option<usize>,
 }
 
@@ -48,7 +48,7 @@ struct Group {
     remaining: usize,
     failed: bool,
     wait: bool,
-    signal: Option<ReservedSignal>,
+    notification: Option<ReservedNotification>,
 }
 
 struct State {
@@ -111,6 +111,7 @@ pub(crate) fn reset_in_child() {
     // After fork this is the child's exclusive copy. Its POSIX service inherited
     // no pinned descriptions, so the copied jobs must be discarded without Drop.
     unsafe { RUNTIME.state.get().write(State::new()) };
+    notification::reset_in_child();
     RUNTIME.completion.store(0, Ordering::Relaxed);
     RUNTIME.lock.reset_in_child();
 }
@@ -126,28 +127,28 @@ pub unsafe fn submit(key: usize, fd: i32, operation: Operation) -> Result<(), u3
 }
 
 pub(crate) unsafe fn submit_notified(
-    key: usize, fd: i32, operation: Operation, signal: Option<SignalNotification>,
+    key: usize, fd: i32, operation: Operation, notification: Option<Notification>,
 ) -> Result<(), u32> {
     validate_operation(operation)?;
     with_state(|state| {
         let slot = state.queue.check_submit(key)?;
-        submit_locked(state, slot, key, fd, operation, signal, None)
+        submit_locked(state, slot, key, fd, operation, notification, None)
     })?
 }
 
 fn submit_locked(
     state: &mut State, slot: usize, key: usize, fd: i32, operation: Operation,
-    signal: Option<SignalNotification>, group: Option<usize>,
+    notification: Option<Notification>, group: Option<usize>,
 ) -> Result<(), u32> {
     let file = FileIoPin::from_fd(fd)?;
     let target = Target { fd, description: file.description };
-    let signal = signal.map(SignalNotification::reserve).transpose()?;
     if !state.worker {
         // A library worker inherits the blocked signal mask.
         unsafe { pthread::create(run, core::ptr::null_mut(), true) }?;
         state.worker = true;
     }
-    state.queue.submit(slot, key, target, Job { file, operation, signal, group })
+    let notification = notification.map(Notification::reserve).transpose()?;
+    state.queue.submit(slot, key, target, Job { file, operation, notification, group })
 }
 
 pub(crate) struct Batch {
@@ -157,24 +158,24 @@ pub(crate) struct Batch {
 
 /// Submit operations with the same buffer lifetime requirements as `submit`.
 pub(crate) unsafe fn submit_batch(
-    requests: &[BatchRequest], signal: Option<SignalNotification>, wait: bool,
+    requests: &[BatchRequest], notification: Option<Notification>, wait: bool,
 ) -> Result<Batch, u32> {
     with_state(|state| {
         state.queue.check_batch(requests.iter().map(|request| request.key))?;
-        let group = if signal.is_some() || wait {
+        let group = if notification.is_some() || wait {
             let index = state.groups.iter().position(Option::is_none).ok_or(EAGAIN)?;
-            let signal = signal.map(SignalNotification::reserve).transpose()?;
-            state.groups[index] = Some(Group { remaining: requests.len(), failed: false, wait, signal });
+            let notification = notification.map(Notification::reserve).transpose()?;
+            state.groups[index] = Some(Group { remaining: requests.len(), failed: false, wait, notification });
             Some(index)
         } else {
             None
         };
         let mut outcome = Ok(());
-        for &BatchRequest { key, operation, signal } in requests {
+        for &BatchRequest { key, operation, notification } in requests {
             let slot = state.queue.check_submit(key).expect("reserved AIO slot");
             let result = operation.and_then(|(fd, operation)| {
                 validate_operation(operation)?;
-                submit_locked(state, slot, key, fd, operation, signal, group)
+                submit_locked(state, slot, key, fd, operation, notification, group)
             });
             if let Err(error) = result {
                 state.queue.fail_submission(slot, key, error);
@@ -203,8 +204,8 @@ fn notify_group(groups: &mut [Option<Group>], index: Option<usize>) {
     let Some(slot) = index.map(|index| &mut groups[index]) else { return; };
     let group = slot.as_mut().expect("registered AIO group");
     if group.remaining == 0 {
-        if let Some(signal) = group.signal.take() {
-            signal.send();
+        if let Some(notification) = group.notification.take() {
+            notification.send();
         }
         if !group.wait {
             *slot = None;
@@ -243,11 +244,11 @@ unsafe extern "C" fn run(_: *mut c_void) -> *mut c_void {
         };
         with_lock(|state| {
             // Keep the description live as long as cancellation can see Running.
-            let Job { file, signal, group, .. } = job;
+            let Job { file, notification, group, .. } = job;
             drop(file);
             state.queue.finish(key, result);
-            if let Some(signal) = signal {
-                signal.send();
+            if let Some(notification) = notification {
+                notification.send();
             }
             finish_group(&mut state.groups, group, result.is_err());
         }).expect("publish AIO result");
@@ -286,10 +287,10 @@ pub(crate) fn cancel_fd(fd: i32, key: Option<usize>) -> Result<Cancellation, u32
 fn cancel_matching(state: &mut State, matches: impl Fn(usize, Target) -> bool) -> Cancellation {
     let mut canceled = false;
     let outcome = state.queue.cancel_matching(matches, |job| {
-        let Job { file, signal, group, .. } = job;
+        let Job { file, notification, group, .. } = job;
         drop(file);
-        if let Some(signal) = signal {
-            signal.send();
+        if let Some(notification) = notification {
+            notification.send();
         }
         finish_group(&mut state.groups, group, true);
         canceled = true;

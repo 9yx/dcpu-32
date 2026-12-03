@@ -61,6 +61,7 @@ fn decimal_signal(bytes: &[u8]) -> Option<i32> {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub union SigValue {
     pub sival_int: i32,
     pub sival_ptr: *mut core::ffi::c_void,

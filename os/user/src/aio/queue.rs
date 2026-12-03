@@ -47,6 +47,7 @@ impl<Job> Queue<Job> {
     pub(super) fn check_submit(&self, key: usize) -> Result<usize, u32> {
         if key == 0 { return Err(EINVAL); }
         if self.index(key).is_ok() { return Err(EBUSY); }
+        if self.order == u64::MAX { return Err(EAGAIN); }
         self.entries.iter().position(Option::is_none).ok_or(EAGAIN)
     }
 

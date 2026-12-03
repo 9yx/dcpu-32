@@ -1,10 +1,10 @@
 use core::{ffi::{c_int, c_void}, ptr, slice};
 
-use super::{failure, read_timespec, status_result, EFAULT};
+use super::{failure, read_timespec, status_result, PthreadAttr, EFAULT};
 use crate::{
-    aio::{self, BatchRequest, Cancellation, Operation, SignalNotification},
+    aio::{self, BatchRequest, Cancellation, Notification, Operation},
     time::{SignalEvent, Timespec},
-    EINVAL, EIO, EOPNOTSUPP, O_DSYNC, O_SYNC,
+    EINVAL, EIO, O_DSYNC, O_SYNC,
 };
 use dcpu32_os_abi::{SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD};
 
@@ -36,7 +36,7 @@ pub extern "C" fn aio_cancel(fd: c_int, request: *mut Aiocb) -> c_int {
     }
 }
 
-unsafe fn notification(event: *const SignalEvent) -> Result<Option<SignalNotification>, u32> {
+unsafe fn notification(event: *const SignalEvent) -> Result<Option<Notification>, u32> {
     if event.is_null() { return Ok(None); }
     let notify = unsafe { ptr::addr_of!((*event).sigev_notify).read() } as u32;
     match notify {
@@ -44,9 +44,15 @@ unsafe fn notification(event: *const SignalEvent) -> Result<Option<SignalNotific
         SIGEV_SIGNAL => unsafe {
             let number = ptr::addr_of!((*event).sigev_signo).read();
             let value = ptr::addr_of!((*event).sigev_value.sival_int).read() as u32;
-            SignalNotification::new(number, value).map(Some)
+            Notification::signal(number, value).map(Some)
         },
-        SIGEV_THREAD => Err(EOPNOTSUPP),
+        SIGEV_THREAD => unsafe {
+            let function = ptr::addr_of!((*event).sigev_notify_function).read().ok_or(EINVAL)?;
+            let value = ptr::addr_of!((*event).sigev_value).read();
+            let attr = ptr::addr_of!((*event).sigev_notify_attributes).read().cast::<PthreadAttr>();
+            let attr = if attr.is_null() { PthreadAttr::default() } else { attr.read() };
+            Ok(Some(Notification::Thread { function, value, attr }))
+        },
         _ => Err(EINVAL),
     }
 }
@@ -140,7 +146,7 @@ unsafe fn submit_list(
         if list.is_null() { return Err(EFAULT as u32); }
         unsafe { slice::from_raw_parts(list, count as usize) }
     };
-    let mut requests = [BatchRequest { key: 0, operation: Err(EINVAL), signal: None }; aio::LIST_MAX];
+    let mut requests = [BatchRequest { key: 0, operation: Err(EINVAL), notification: None }; aio::LIST_MAX];
     let mut len = 0;
     for &request in list.iter().filter(|request| !request.is_null()) {
         let writing = match unsafe { ptr::addr_of!((*request).aio_lio_opcode).read() } {
@@ -149,15 +155,15 @@ unsafe fn submit_list(
             LIO_WRITE => true,
             _ => return Err(EINVAL),
         };
-        let (operation, signal) = match unsafe { notification(ptr::addr_of!((*request).aio_sigevent)) } {
-            Ok(signal) => {
+        let (operation, notification) = match unsafe { notification(ptr::addr_of!((*request).aio_sigevent)) } {
+            Ok(notification) => {
                 let operation = unsafe { transfer_operation(request, writing)
                     .map(|operation| (ptr::addr_of!((*request).aio_fildes).read(), operation)) };
-                (operation, signal)
+                (operation, notification)
             }
             Err(error) => (Err(error), None),
         };
-        requests[len] = BatchRequest { key: request.addr(), operation, signal };
+        requests[len] = BatchRequest { key: request.addr(), operation, notification };
         len += 1;
     }
     let batch = unsafe { aio::submit_batch(&requests[..len], group_signal, mode == LIO_WAIT) }?;

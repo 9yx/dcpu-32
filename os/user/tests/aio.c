@@ -1,7 +1,10 @@
 #include <aio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stddef.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,6 +99,85 @@ static void check_signals(int fd)
         nanosleep(&delay, NULL);
     CHECK(signal_result == 1 && memcmp(bytes[0], "async!", 6) == 0);
     CHECK(sigaction(SIGUSR2, &previous, NULL) == 0);
+}
+
+static _Alignas(16) unsigned char callback_stack[32768];
+static atomic_int callback_done;
+static pthread_t submitter;
+static struct aiocb *callback_reads;
+
+static void check_callback_thread(void)
+{
+    sigset_t mask;
+    CHECK(pthread_self() != submitter);
+    CHECK(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+    CHECK(sigismember(&mask, SIGUSR1) == 1);
+}
+
+static void reap_on_user_stack(union sigval argument)
+{
+    volatile unsigned char local = 0;
+    const uintptr_t address = (uintptr_t)&local;
+    CHECK(address >= (uintptr_t)callback_stack &&
+          address < (uintptr_t)(callback_stack + sizeof(callback_stack)));
+    check_callback_thread();
+    CHECK(argument.sival_ptr == callback_reads);
+    CHECK(aio_error(callback_reads) == 0 && aio_return(callback_reads) == 6);
+    atomic_store(&callback_done, 1);
+}
+
+static void reap_thread_batch(union sigval argument)
+{
+    check_callback_thread();
+    CHECK(argument.sival_int == 73);
+    for (size_t i = 0; i < 2; ++i)
+        CHECK(aio_error(&callback_reads[i]) == 0 && aio_return(&callback_reads[i]) == 6);
+    atomic_store(&callback_done, 2);
+}
+
+static void wait_callback(int expected)
+{
+    struct timespec delay = { .tv_nsec = 1000000 };
+    for (int i = 0; i < 1000 && atomic_load(&callback_done) != expected; ++i)
+        nanosleep(&delay, NULL);
+    CHECK(atomic_load(&callback_done) == expected);
+}
+
+static void check_thread_notifications(int fd)
+{
+    char bytes[2][6];
+    struct aiocb reads[2] = {
+        { .aio_fildes = fd, .aio_offset = 4, .aio_buf = bytes[0], .aio_nbytes = 6,
+          .aio_lio_opcode = LIO_READ, .aio_sigevent.sigev_notify = SIGEV_THREAD },
+        { .aio_fildes = fd, .aio_offset = 4, .aio_buf = bytes[1], .aio_nbytes = 6,
+          .aio_lio_opcode = LIO_READ },
+    };
+    submitter = pthread_self();
+    callback_reads = reads;
+    errno = 0;
+    CHECK(aio_read(&reads[0]) == -1 && errno == EINVAL);
+
+    pthread_attr_t attr;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0);
+    CHECK(pthread_attr_setstack(&attr, callback_stack, sizeof(callback_stack)) == 0);
+    reads[0].aio_sigevent.sigev_notify_attributes = &attr;
+    reads[0].aio_sigevent.sigev_notify_function = reap_on_user_stack;
+    reads[0].aio_sigevent.sigev_value.sival_ptr = reads;
+    CHECK(aio_read(&reads[0]) == 0);
+    CHECK(pthread_attr_destroy(&attr) == 0);
+    wait_callback(1);
+    CHECK(memcmp(bytes[0], "async!", 6) == 0);
+
+    reads[0].aio_sigevent.sigev_notify = SIGEV_NONE;
+    struct aiocb *list[] = { &reads[0], &reads[1] };
+    struct sigevent group = {
+        .sigev_notify = SIGEV_THREAD, .sigev_notify_function = reap_thread_batch,
+        .sigev_value.sival_int = 73,
+    };
+    CHECK(lio_listio(LIO_NOWAIT, list, 2, &group) == 0);
+    wait_callback(2);
+    CHECK(memcmp(bytes[1], "async!", 6) == 0);
 }
 
 static void check_list(int fd)
@@ -237,6 +319,7 @@ void _start(void)
     CHECK(aio_cancel(fd, NULL) == AIO_ALLDONE);
     check_list(fd);
     check_signals(fd);
+    check_thread_notifications(fd);
     CHECK(close(fd) == 0 && unlink(path) == 0);
     CHECK(write(1, "aio ok\n", 7) == 7);
     _Exit(0);

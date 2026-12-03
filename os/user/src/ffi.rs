@@ -425,6 +425,31 @@ impl Default for PthreadAttr {
     }
 }
 
+impl PthreadAttr {
+    pub(crate) fn for_notification(mut self) -> Result<Self, u32> {
+        if self.flags == u32::MAX {
+            return Err(EINVAL);
+        }
+        self.flags |= dcpu32_os_abi::process::START_DETACHED;
+        Ok(self)
+    }
+
+    // The start routine, argument and any user stack must outlive the thread.
+    pub(crate) unsafe fn spawn(
+        self, start: unsafe extern "C" fn(*mut c_void) -> *mut c_void, argument: *mut c_void,
+    ) -> Result<u32, u32> {
+        if self.flags == u32::MAX {
+            return Err(EINVAL);
+        }
+        let flags = scheduling::start_flags(&self)?;
+        if self.stack.is_null() {
+            unsafe { crate::pthread::create_with_size(start, argument, flags, self.stack_size, self.guard_size) }
+        } else {
+            unsafe { crate::pthread::create_on_stack_with_flags(self.stack, self.stack_size, start, argument, flags) }
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_init(attr: *mut PthreadAttr) -> c_int {
     unsafe { attr.write(PthreadAttr::default()) };
@@ -524,17 +549,7 @@ pub unsafe extern "C" fn pthread_create(
     argument: *mut c_void,
 ) -> c_int {
     let attr = if attr.is_null() { PthreadAttr::default() } else { unsafe { attr.read() } };
-    if attr.flags == u32::MAX { return EINVAL as c_int; }
-    let flags = match scheduling::start_flags(&attr) {
-        Ok(flags) => flags,
-        Err(error) => return error as c_int,
-    };
-    let result = if attr.stack.is_null() {
-        unsafe { crate::pthread::create_with_size(start, argument, flags, attr.stack_size, attr.guard_size) }
-    } else {
-        unsafe { crate::pthread::create_on_stack_with_flags(attr.stack, attr.stack_size, start, argument, flags) }
-    };
-    match result {
+    match unsafe { attr.spawn(start, argument) } {
         Ok(id) => { unsafe { thread.write(id) }; 0 }
         Err(errno) => errno as c_int,
     }
