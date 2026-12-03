@@ -29,7 +29,7 @@ pub enum BufferOperation<'a> {
     ReleaseWord { root: u32, address: u32, expected: u32, physical: &'a mut u32 },
     WriteUser { root: u32, address: u32, bytes: &'a [u8] },
     CountUserPages { root: u32, output: &'a mut u32 },
-    SharedMappingLeases { root: u32, address: u32, length: u32, output: &'a mut u64 },
+    SharedMappingLeases { root: u32, address: u32, length: u32, invalidate: bool, output: &'a mut u64 },
     BeginMappedWriteSync { leases: u64, roots: &'a [u32], output: &'a mut u64 },
     BeginReleasedWriteSync { leases: u64, output: &'a mut u64 },
     BeginActiveWriteSync { roots: &'a [u32], output: &'a mut u64 },

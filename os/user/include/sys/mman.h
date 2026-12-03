@@ -15,6 +15,9 @@
 #define MAP_ANON MAP_ANONYMOUS
 #define MAP_FAILED ((void *)-1)
 
+#define MCL_CURRENT 1
+#define MCL_FUTURE 2
+
 #define MS_ASYNC 1
 #define MS_INVALIDATE 2
 #define MS_SYNC 4
@@ -29,6 +32,10 @@
 extern "C" {
 #endif
 void *mmap(void *address, size_t length, int protection, int flags, int fd, off_t offset);
+int mlock(const void *addr, size_t len);
+int munlock(const void *addr, size_t len);
+int mlockall(int flags);
+int munlockall(void);
 int munmap(void *address, size_t length);
 int mprotect(void *address, size_t length, int protection);
 int msync(void *address, size_t length, int flags);

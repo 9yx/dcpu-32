@@ -9,16 +9,18 @@ use dcpu32_os_abi::vm::*;
 use dcpu32_os_abi::RLIM_INFINITY;
 
 const EACCES: u32 = 13;
+const EBUSY: u32 = 16;
 const ENOTSUP: u32 = 95;
 const TABLE_SIZE: u32 = ENTRIES * PAGE;
 const WRITE_PTE: u32 = PROT_WRITE << 1;
 
 mod alias;
 mod borrow;
+mod locks;
 mod shared;
 
 impl ForkMemory {
-    pub(super) fn shared_leases_in(&self, ram: Ram, root: u32, address: u32, length: u32) -> Result<u64, u32> {
+    pub(super) fn shared_leases_in(&self, ram: Ram, root: u32, address: u32, length: u32, invalidate: bool) -> Result<u64, u32> {
         if address % PAGE != 0 {
             return Err(EINVAL);
         }
@@ -27,7 +29,7 @@ impl ForkMemory {
         }
         let target = range(address, rounded_length(length)?).map_err(|_| ENOMEM)?;
         let root = ram.frame(root)?;
-        Tables { ram, root }.shared_leases(target, &self.frames)
+        Tables { ram, root }.shared_leases(target, &self.frames, invalidate)
     }
 
     pub fn retry_mapped_write(&mut self, root: u32, address: u32) -> bool {
@@ -70,7 +72,7 @@ impl ForkMemory {
         // Architectural traps run in supervisor mode with no preemption
         // while this address space is being examined or modified.
         let result = unsafe { self.virtual_memory_in(0, request)? };
-        if request.operation == ADVISE {
+        if matches!(request.operation, ADVISE | MEMORY_LOCK) {
             return Ok(result);
         }
         if let Some(backing) = request.backing.filter(|backing| {
@@ -102,6 +104,7 @@ impl ForkMemory {
                 tables.unmap(target, &mut self.frames)
             }
             ADVISE => advise(&tables.ram, request),
+            MEMORY_LOCK => tables.memory_lock(request, &mut self.frames),
             PROTECT => {
                 let flags = protection(request.protection)?;
                 tables.protect(range(request.address, rounded_length(request.length)?)?, flags, &self.frames)
@@ -180,8 +183,9 @@ impl Tables {
         self.entry(address).map_or(0, |entry| unsafe { entry.read() })
     }
 
-    fn shared_leases(&self, target: Range<u32>, frames: &FramePool) -> Result<u64, u32> {
+    fn shared_leases(&self, target: Range<u32>, frames: &FramePool, invalidate: bool) -> Result<u64, u32> {
         let mut leases = 0;
+        let mut locked = false;
         for index in Self::directories(&target) {
             let table = self.table(index).ok_or(ENOMEM)?;
             let tags = frames.grant_table(table);
@@ -196,13 +200,16 @@ impl Tables {
                 if file_end(pte) {
                     continue;
                 }
+                if invalidate {
+                    locked |= self.mapping_locked(table, entry, frames);
+                }
                 let lease = self.ram.grant(tags, entry).lease();
                 if lease != 0 {
                     leases |= 1 << (lease - 1);
                 }
             }
         }
-        Ok(leases)
+        if locked { Err(EBUSY) } else { Ok(leases) }
     }
 
     fn rearm_writes(&self, leases: u64, frames: &FramePool) -> bool {
@@ -258,6 +265,7 @@ impl Tables {
 
     fn replace_mapping(&self, address: u32, pte: u32, grant: PageGrant, frames: &mut FramePool) {
         let entry = self.entry(address).expect("preallocated table");
+        self.reset_mapping_lock(address, frames);
         let previous_grant = self.replace_grant(address, grant, frames);
         frames.release_entry(unsafe { entry.replace(pte) }, previous_grant);
     }
@@ -270,8 +278,12 @@ impl Tables {
         (range.start / TABLE_SIZE)..range.end.div_ceil(TABLE_SIZE)
     }
 
-    fn missing_tables(&self, range: &Range<u32>) -> u32 {
-        Self::directories(range).filter(|&index| self.table(index).is_none()).count() as u32
+    fn missing_tables(&self, range: &Range<u32>, frames: &FramePool) -> u32 {
+        let future = frames.future_locks(self.root);
+        Self::directories(range).map(|index| match self.table(index) {
+            None => 1 + u32::from(future),
+            Some(table) => u32::from(future && frames.lock_table(table).is_none()),
+        }).sum()
     }
 
     fn allocate_tables(&self, range: &Range<u32>, frames: &mut FramePool) {
@@ -281,6 +293,12 @@ impl Tables {
                 unsafe {
                     ptr::write_bytes(self.ram.word(page), 0, ENTRIES as usize);
                     self.directory(index).write(page | 1);
+                }
+            }
+            if frames.future_locks(self.root) {
+                let table = self.table(index).expect("preallocated table");
+                if frames.lock_table(table).is_none() {
+                    self.allocate_lock_table(table, frames);
                 }
             }
         }
@@ -351,7 +369,7 @@ impl Tables {
         {
             return Err(ENOMEM);
         }
-        let tables = self.missing_tables(&target);
+        let tables = self.missing_tables(&target, frames);
         if tables + added + replacements > frames.available() {
             return Err(ENOMEM);
         }
@@ -363,6 +381,7 @@ impl Tables {
             let entry = self.entry(page).expect("preallocated table");
             let old = unsafe { entry.read() };
             let previous_frame = old & FRAME;
+            self.reset_mapping_lock(page, frames);
             let grant = self.replace_grant(page, PageGrant::default(), frames);
             let frame = if old == 0 || file_end(old) || frames.shared_refs(previous_frame) > 1 {
                 let frame = frames.take().expect("validated mapping capacity");
@@ -415,7 +434,7 @@ impl Tables {
                 return Err(EFAULT);
             }
         }
-        if self.missing_tables(&destination) > frames.available() {
+        if self.missing_tables(&destination, frames) > frames.available() {
             return Err(ENOMEM);
         }
         self.allocate_tables(&destination, frames);
@@ -426,6 +445,7 @@ impl Tables {
         for index in 0..length / PAGE {
             let offset = if backwards { length - (index + 1) * PAGE } else { index * PAGE };
             let old = self.entry(source.start + offset).expect("validated source");
+            self.reset_mapping_lock(source.start + offset, frames);
             let frame = unsafe { old.replace(0) } & FRAME;
             let initialized = copied.saturating_sub(offset).min(PAGE);
             let entry = if initialized == 0 {
@@ -468,6 +488,7 @@ impl Tables {
                     let grant = grants.map_or(PageGrant::default(), |grants| {
                         self.ram.replace_grant(grants, index, PageGrant::default())
                     });
+                    self.reset_mapping_lock(start + index * PAGE, frames);
                     frames.release_entry(unsafe { entry.replace(0) }, grant);
                 }
                 if grants.is_some_and(|grants| self.ram.grant_table_empty(grants)) {

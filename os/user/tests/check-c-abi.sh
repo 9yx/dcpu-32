@@ -51,6 +51,11 @@ _Static_assert(_Generic(&posix_devctl, int (*)(int, int, void *, size_t, int *):
 #include <ndbm.h>
 #include <utmpx.h>
 #include <wordexp.h>
+#include <sys/mman.h>
+_Static_assert(_Generic(&mlock, int (*)(const void *, size_t): 1, default: 0) &&
+               _Generic(&munlock, int (*)(const void *, size_t): 1, default: 0) &&
+               _Generic(&mlockall, int (*)(int): 1, default: 0) &&
+               _Generic(&munlockall, int (*)(void): 1, default: 0), "memory-lock ABI");
 _Static_assert(sizeof(wordexp_t) == 12 &&
                _Generic(&wordexp, int (*)(const char *, wordexp_t *, int): 1, default: 0), "wordexp ABI");
 _Static_assert(sizeof(struct utmpx) == 96 && __builtin_offsetof(struct utmpx, ut_tv) == 80 &&
@@ -1042,7 +1047,7 @@ mkdir -p "$tmp/wordexp-root/bin" "$tmp/wordexp-root/wordexp"
 install -m 755 "$bins/sh" "$tmp/wordexp-root/bin/sh"
 touch "$tmp/wordexp-root/wordexp/a.dat" "$tmp/wordexp-root/wordexp/b.dat"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/wordexp-root" -cf "$tmp/wordexp.ustar" bin wordexp
-for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+for source in "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/memory-lock.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.

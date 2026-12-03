@@ -25,6 +25,7 @@ pub const BORROW_SHARED_CALLER: u32 = 74;
 /// Read the service-owned shared file leases intersecting the current POSIX
 /// caller's mapped range. A is the caller PID, B the address, C the length.
 /// X is one to start a new write epoch, or zero to only inspect the range.
+/// Y is one to reject locked mappings before MS_INVALIDATE, or zero.
 /// The reply returns the lease bitmap in B/C and pending write times in X/Y.
 pub const SHARED_LEASES_CALLER: u32 = 75;
 /// Acknowledge completed writes from the POSIX service.
@@ -53,6 +54,15 @@ pub const ALIAS_ANONYMOUS_CALLER: u32 = 86;
 /// A is the caller PID, B is the alias start, C is its page-multiple length.
 /// X and Y must be zero.
 pub const DETACH_ANONYMOUS_CALLER: u32 = 87;
+
+/// A is the range address, B the byte length, C the MCL_* flags, and X the operation.
+pub const MEMORY_LOCK: u32 = 103;
+pub const LOCK_RANGE: u32 = 0;
+pub const UNLOCK_RANGE: u32 = 1;
+pub const LOCK_PROCESS: u32 = 2;
+pub const UNLOCK_PROCESS: u32 = 3;
+pub const MCL_CURRENT: u32 = 1;
+pub const MCL_FUTURE: u32 = 2;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
 

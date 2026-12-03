@@ -52,3 +52,27 @@ pub extern "C" fn posix_madvise(address: *mut c_void, length: usize, advice: c_i
     crate::vm::posix_madvise(address.cast(), length, advice as u32)
         .map_or_else(|error| error as c_int, |()| 0)
 }
+
+#[no_mangle]
+pub extern "C" fn mlock(address: *const c_void, length: usize) -> c_int {
+    crate::vm::mlock(address.cast(), length)
+        .map_or_else(|error| super::failure(error as c_int) as c_int, |()| 0)
+}
+
+#[no_mangle]
+pub extern "C" fn munlock(address: *const c_void, length: usize) -> c_int {
+    crate::vm::munlock(address.cast(), length)
+        .map_or_else(|error| super::failure(error as c_int) as c_int, |()| 0)
+}
+
+#[no_mangle]
+pub extern "C" fn mlockall(flags: c_int) -> c_int {
+    crate::vm::mlockall(flags as u32)
+        .map_or_else(|error| super::failure(error as c_int) as c_int, |()| 0)
+}
+
+#[no_mangle]
+pub extern "C" fn munlockall() -> c_int {
+    crate::vm::munlockall()
+        .map_or_else(|error| super::failure(error as c_int) as c_int, |()| 0)
+}

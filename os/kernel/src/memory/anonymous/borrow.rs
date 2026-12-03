@@ -76,7 +76,7 @@ impl Tables {
         let missing_grants = Self::directories(&target)
             .filter(|&index| self.table(index).and_then(|table| frames.grant_table(table)).is_none())
             .count() as u32;
-        if self.missing_tables(&target) + missing_grants > frames.available()
+        if self.missing_tables(&target, frames) + missing_grants > frames.available()
             || (added != 0 && request.address_limit != RLIM_INFINITY
                 && self.ram.user_pages(self.root)? + added > request.address_limit / PAGE)
         {
@@ -170,7 +170,7 @@ mod tests {
         assert_eq!(tables(client).mapping(START), tables(client).mapping(writable.address));
         assert_eq!(tables(client).mapping(START) & FRAME, physical);
         let query = |memory: &ForkMemory, address, length| {
-            memory.shared_leases_in(Ram { base, limit }, client, address, length)
+            memory.shared_leases_in(Ram { base, limit }, client, address, length, false)
         };
         assert_eq!(query(&memory, START, 6 * PAGE), Ok(1));
         assert_eq!(query(&memory, START + 2 * PAGE, PAGE), Ok(0));

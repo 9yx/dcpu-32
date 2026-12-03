@@ -43,7 +43,7 @@ impl Tables {
         let missing_tags = Self::directories(&target)
             .filter(|&index| self.table(index).and_then(|table| frames.grant_table(table)).is_none())
             .count() as u32;
-        if self.missing_tables(&target) + missing_tags > frames.available()
+        if self.missing_tables(&target, frames) + missing_tags > frames.available()
             || (request.address_limit != RLIM_INFINITY
                 && self.ram.user_pages(self.root)? + length / PAGE > request.address_limit / PAGE)
         {

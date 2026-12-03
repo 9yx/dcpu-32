@@ -17,7 +17,7 @@ pub(super) type MapShared = fn(
     u32, SharedMapping, &mut dyn FnMut(&mut [u8]) -> Result<(), u32>,
 ) -> Result<u32, u32>;
 pub(super) type BorrowShared = fn(u32, u32, SharedMapping, bool) -> Result<u32, u32>;
-pub(super) type SharedLeases = fn(u32, u32, u32) -> Result<(u64, u64), u32>;
+pub(super) type SharedLeases = fn(u32, u32, u32, bool) -> Result<(u64, u64), u32>;
 
 const MAPPING_RELEASE_RETRY_US: u64 = 10_000;
 const MAPPING_WRITE_BATCH_US: u64 = 100_000;
@@ -145,7 +145,7 @@ impl<D: BlockDevice> Server<'_, D> {
         if flags & !(MS_ASYNC | MS_SYNC | MS_INVALIDATE) != 0 || !matches!(mode, MS_ASYNC | MS_SYNC) {
             return Err(EINVAL);
         }
-        let (mapped, pending_times) = (self.shared_leases)(caller, address, length)?;
+        let (mapped, pending_times) = (self.shared_leases)(caller, address, length, flags & MS_INVALIDATE != 0)?;
         let mut leases = if mode == MS_SYNC { mapped } else { pending_times };
         while leases != 0 {
             let bit = leases & leases.wrapping_neg();
@@ -485,7 +485,7 @@ mod tests {
         let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
             .with_archive(&mut backing)
             .with_poll_clock(|| Ok(NOW.get()))
-            .with_shared_leases(|_, _, _| Ok((1, DIRTY.get())))
+            .with_shared_leases(|_, _, _, _| Ok((1, DIRTY.get())))
             .with_active_write_times(|leases| {
                 assert_eq!(leases, 1);
                 Ok(DIRTY.get())

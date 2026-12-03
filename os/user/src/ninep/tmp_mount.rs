@@ -966,7 +966,7 @@ mod tests {
                 assert!(writable);
                 Ok(START)
             })
-            .with_shared_leases(|caller, address, length| {
+            .with_shared_leases(|caller, address, length, _| {
                 assert_eq!((caller, address), (1, START));
                 if length == PAGE_SIZE { Ok((1, PENDING_TIMES.get())) } else { Err(ENOMEM) }
             })

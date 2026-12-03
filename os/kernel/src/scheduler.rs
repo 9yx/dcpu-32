@@ -1299,7 +1299,7 @@ impl Kernel {
             (process_abi::READ_ARGUMENTS, caller) if !self.is_service(caller) => {
                 self.read_process_arguments(caller, frame.regs[A], frame.regs[B], frame.regs[C] as usize, &mut transfer);
             }
-            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE | vm::ADVISE), slot) => {
+            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE | vm::ADVISE | vm::MEMORY_LOCK), slot) => {
                 let [length, protection, flags, destination] = frame.payload();
                 if operation == vm::PUBLISH_PRIVATE && destination % vm::PAGE_SIZE != 0 {
                     return self.tasks[slot].error(EINVAL);
@@ -1402,13 +1402,13 @@ impl Kernel {
             }
             (vm::SHARED_LEASES_CALLER, SERVER) => {
                 let Some(caller) = self.transaction_owner() else { return; };
-                let [address, length, begin, reserved] = frame.payload();
-                if begin > 1 || reserved != 0 {
+                let [address, length, begin, invalidate] = frame.payload();
+                if begin > 1 || invalidate > 1 {
                     return self.tasks[SERVER].error(EINVAL);
                 }
                 let mut leases = 0;
                 let request = BufferOperation::SharedMappingLeases {
-                    root: self.tasks[caller].frame.root, address, length, output: &mut leases,
+                    root: self.tasks[caller].frame.root, address, length, invalidate: invalidate != 0, output: &mut leases,
                 };
                 if let Err(error) = transfer(request) {
                     return self.tasks[SERVER].error(error);
@@ -2132,7 +2132,7 @@ mod tests {
         context.complete(vm::SHARED_LEASES_CALLER, 1, query);
         kernel.syscall_trap(context, |_, _| unreachable!(), |_| unreachable!(),
             |operation| {
-                let BufferOperation::SharedMappingLeases { root, address, length, output } = operation else {
+                let BufferOperation::SharedMappingLeases { root, address, length, invalidate: false, output } = operation else {
                     unreachable!()
                 };
                 assert_eq!((root, address, length), (0x2000, vm::START, vm::PAGE_SIZE));

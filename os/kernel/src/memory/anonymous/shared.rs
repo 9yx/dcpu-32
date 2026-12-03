@@ -76,7 +76,7 @@ impl Tables {
                 }
             }
         }
-        if self.missing_tables(&target) > frames.available()
+        if self.missing_tables(&target, frames) > frames.available()
             || (added != 0 && request.address_limit != RLIM_INFINITY
                 && self.ram.user_pages(self.root)? + added > request.address_limit / PAGE)
         {
@@ -105,8 +105,9 @@ impl Tables {
             } else if let Some(frame) = frames.cached(lease, key) {
                 frame | rights
             } else {
-                let from = source.as_ref().expect("validated staging")
-                    .entry(backing.staging + offset).expect("validated staging PTE");
+                let staging = source.as_ref().expect("validated staging");
+                let from = staging.entry(backing.staging + offset).expect("validated staging PTE");
+                staging.reset_mapping_lock(backing.staging + offset, frames);
                 let frame = unsafe { from.replace(0) } & FRAME;
                 if initialized < PAGE {
                     unsafe {

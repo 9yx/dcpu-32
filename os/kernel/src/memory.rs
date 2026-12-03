@@ -22,6 +22,10 @@ fn file_end(pte: u32) -> bool {
     pte & (!FRAME & !0x0e) == FILE_END
 }
 
+fn resident_pte(pte: u32) -> bool {
+    matches!(pte & !FRAME, 0x11 | 0x13 | 0x17 | 0x19 | 0x1b)
+}
+
 pub enum UserPage {
     Unmapped,
     Present,
@@ -152,6 +156,7 @@ impl ForkMemory {
                 self.frames.release_table(table);
             }
         }
+        self.frames.set_future_locks(root, false);
         self.frames.release(root);
     }
 
@@ -175,8 +180,8 @@ impl ForkMemory {
                 *output = ram.user_pages(root)?;
                 Ok(())
             }
-            BufferOperation::SharedMappingLeases { root, address, length, output } => {
-                *output = self.shared_leases_in(ram, root, address, length)?;
+            BufferOperation::SharedMappingLeases { root, address, length, invalidate, output } => {
+                *output = self.shared_leases_in(ram, root, address, length, invalidate)?;
                 Ok(())
             }
             BufferOperation::BeginMappedWriteSync { leases, roots, output } => {
@@ -582,7 +587,7 @@ impl Ram {
         let pte = self.frame(root).and_then(|root| self.user_pte(root, va)).unwrap_or(0);
         if file_end(pte) {
             UserPage::FileEnd((pte & 0x0e) >> 1)
-        } else if matches!(pte & !FRAME, 0x11 | 0x13 | 0x17 | 0x19 | 0x1b) {
+        } else if resident_pte(pte) {
             UserPage::Present
         } else {
             UserPage::Unmapped

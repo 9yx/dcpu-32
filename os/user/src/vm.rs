@@ -1,12 +1,12 @@
 //! Guest virtual memory. File data is read through the POSIX client.
 pub use dcpu32_os_abi::vm::{
-    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MS_ASYNC, MS_INVALIDATE, MS_SYNC,
+    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MCL_CURRENT, MCL_FUTURE, MS_ASYNC, MS_INVALIDATE, MS_SYNC,
     PAGE_SIZE, POSIX_MADV_DONTNEED, POSIX_MADV_NORMAL, POSIX_MADV_RANDOM, POSIX_MADV_SEQUENTIAL,
     POSIX_MADV_WILLNEED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 use dcpu32_os_abi::vm::{
     PreparedMapping, SharedMapRequest, SharedMapping, ACK_MAPPED_WRITE_TIMES, ACTIVE_WRITE_TIMES,
-    ADVISE, BORROW_SHARED_CALLER, FILE_MAPPING_SLOTS,
+    ADVISE, BORROW_SHARED_CALLER, FILE_MAPPING_SLOTS, LOCK_PROCESS, LOCK_RANGE, MEMORY_LOCK, UNLOCK_PROCESS, UNLOCK_RANGE,
     MAP, MAPPED_WRITE_RANGE, MAP_SHARED_CALLER, PROTECT, PUBLISH_FILE_CALLER, RELEASED_WRITE_TIMES,
     SHARED_LEASES_CALLER, UNMAP,
 };
@@ -174,8 +174,8 @@ pub fn detach_anonymous_caller(caller: u32, address: u32, length: u32) -> Result
 }
 
 /// Inspect the caller's mappings and collect pending file timestamp updates.
-pub fn shared_leases_caller(caller: u32, address: u32, length: u32) -> Result<(u64, u64), u32> {
-    let reply = crate::transport::invoke(SHARED_LEASES_CALLER, caller, [address, length, 1, 0]);
+pub fn shared_leases_caller(caller: u32, address: u32, length: u32, invalidate: bool) -> Result<(u64, u64), u32> {
+    let reply = crate::transport::invoke(SHARED_LEASES_CALLER, caller, [address, length, 1, u32::from(invalidate)]);
     if reply.status == 0 {
         let [lo, hi, times_lo, times_hi] = reply.words;
         Ok((u64::from(lo) | (u64::from(hi) << 32), u64::from(times_lo) | (u64::from(times_hi) << 32)))
@@ -216,6 +216,26 @@ pub fn mapped_write_range(lease: u32) -> Result<core::ops::Range<u32>, u32> {
 pub fn msync(address: *mut u8, length: usize, flags: u32) -> Result<(), u32> {
     crate::transport::call_words([crate::protocol::MSYNC, address as u32, length as u32, flags])
         .map(|_| ())
+}
+
+/// Lock the mapped pages intersecting a byte range in the calling process.
+pub fn mlock(address: *const u8, length: usize) -> Result<(), u32> {
+    invoke(MEMORY_LOCK, address.cast_mut(), [length as u32, 0, LOCK_RANGE, 0]).map(|_| ())
+}
+
+/// Unlock the mapped pages intersecting a byte range in the calling process.
+pub fn munlock(address: *const u8, length: usize) -> Result<(), u32> {
+    invoke(MEMORY_LOCK, address.cast_mut(), [length as u32, 0, UNLOCK_RANGE, 0]).map(|_| ())
+}
+
+/// Lock current and/or future mappings of the calling process.
+pub fn mlockall(flags: u32) -> Result<(), u32> {
+    invoke(MEMORY_LOCK, core::ptr::null_mut(), [0, flags, LOCK_PROCESS, 0]).map(|_| ())
+}
+
+/// Release all locks and disable locking of future mappings.
+pub fn munlockall() -> Result<(), u32> {
+    invoke(MEMORY_LOCK, core::ptr::null_mut(), [0, 0, UNLOCK_PROCESS, 0]).map(|_| ())
 }
 
 /// Validate an advisory hint for mapped pages in the calling process.

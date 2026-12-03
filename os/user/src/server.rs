@@ -207,7 +207,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             publish_mapping: |_, _, _| Err(ENOSYS),
             map_shared: |_, _, _| Err(ENOSYS),
             borrow_shared: |_, _, _, _| Err(ENOSYS),
-            shared_leases: |_, _, _| Err(ENOSYS),
+            shared_leases: |_, _, _, _| Err(ENOSYS),
             acknowledge_write_times: |_| Err(ENOSYS),
             released_write_times: |_| Err(ENOSYS),
             active_write_times: |_| Err(ENOSYS),

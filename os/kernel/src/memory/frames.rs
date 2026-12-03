@@ -25,6 +25,9 @@ pub(super) struct FramePool {
     mapped_write_notice: bool,
     // A user page-table frame may have one lazily allocated grant table.
     grant_tables: [u16; PAGES],
+    // A table's lock bitmap tracks deviations from its root's future mode.
+    lock_tables: [u16; PAGES],
+    future_locks: [u32; WORDS],
     // Weak index: the last PTE reference removes its frame from the index.
     // Frame zero is reserved. The file page number is stored plus one.
     cache_buckets: [u16; CACHE_BUCKETS],
@@ -42,6 +45,7 @@ impl FramePool {
             used: [0; WORDS], shared: [0; PAGES], mappings: [0; PAGES],
             leases: [0; FILE_MAPPING_SLOTS], read_only_leases: 0, borrowed_leases: 0,
             released_leases: 0, grant_tables: [0; PAGES],
+            lock_tables: [0; PAGES], future_locks: [0; WORDS],
             written_leases: 0, pending_write_times: 0,
             written_ranges: [[0; 2]; FILE_MAPPING_SLOTS],
             pending_ranges: [[0; 2]; FILE_MAPPING_SLOTS],
@@ -65,6 +69,8 @@ impl FramePool {
         self.pending_write_times = 0;
         self.mapped_write_notice = false;
         self.grant_tables[..self.end as usize].fill(0);
+        self.lock_tables[..self.end as usize].fill(0);
+        self.future_locks.fill(0);
         self.cache_buckets.fill(0);
         self.cache_key[..self.end as usize].fill(0);
         self.next = self.first;
@@ -309,7 +315,37 @@ impl FramePool {
         self.release(u32::from(grant) * PAGE);
     }
 
+    pub fn future_locks(&self, root: u32) -> bool {
+        let page = root / PAGE;
+        self.future_locks[(page / 32) as usize] & (1 << (page % 32)) != 0
+    }
+
+    pub fn set_future_locks(&mut self, root: u32, enabled: bool) {
+        let page = root / PAGE;
+        let mask = 1 << (page % 32);
+        let bits = &mut self.future_locks[(page / 32) as usize];
+        *bits = (*bits & !mask) | if enabled { mask } else { 0 };
+    }
+
+    pub fn lock_table(&self, table: u32) -> Option<u32> {
+        let frame = u32::from(self.lock_tables[(table / PAGE) as usize]) * PAGE;
+        (frame != 0).then_some(frame)
+    }
+
+    pub fn allocate_lock_table(&mut self, table: u32) -> u32 {
+        debug_assert!(self.lock_table(table).is_none());
+        let frame = self.take().expect("validated page-lock capacity");
+        self.lock_tables[(table / PAGE) as usize] = (frame / PAGE) as u16;
+        frame
+    }
+
+    pub fn release_lock_table(&mut self, table: u32) {
+        let frame = core::mem::take(&mut self.lock_tables[(table / PAGE) as usize]);
+        self.release(u32::from(frame) * PAGE);
+    }
+
     pub fn release_table(&mut self, table: u32) {
+        self.release_lock_table(table);
         self.release_grant_table(table);
         self.release(table);
     }
