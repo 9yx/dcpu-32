@@ -45,6 +45,8 @@ pub mod glob;
 mod integer;
 pub mod lock;
 #[cfg(target_arch = "dcpu32")]
+pub mod logging;
+#[cfg(target_arch = "dcpu32")]
 pub mod login;
 mod record_locks;
 pub mod ninep;

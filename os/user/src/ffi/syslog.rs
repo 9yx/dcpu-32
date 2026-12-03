@@ -2,21 +2,17 @@
 
 use core::{
     ffi::{c_char, c_int, CStr, VaList},
-    fmt::{self, Write},
     sync::atomic::{AtomicI32, Ordering::Relaxed},
 };
 
 use crate::{
-    calendar::CivilTime,
-    format::Output,
-    protocol::{LOG_RECORD_MAX, SYSLOG_WRITE},
+    logging::{Record, TAG_MAX},
     pthread::Mutex,
 };
 
 const LOG_PID: c_int = 1;
 const PRIORITY_BITS: c_int = 7;
 const FACILITY_BITS: c_int = 0x03f8;
-const TAG_MAX: usize = 63;
 
 #[derive(Clone, Copy)]
 struct Settings {
@@ -84,65 +80,6 @@ pub extern "C" fn setlogmask(mask: c_int) -> c_int {
     }
 }
 
-struct Record {
-    bytes: [u8; LOG_RECORD_MAX],
-    length: usize,
-    truncated: bool,
-}
-
-impl Record {
-    fn append(&mut self, data: &[u8]) {
-        if self.truncated {
-            return;
-        }
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for &byte in data {
-            let escape = [
-                b'\\',
-                b'x',
-                HEX[(byte >> 4) as usize],
-                HEX[(byte & 15) as usize],
-            ];
-            let data = if (b' '..=b'~').contains(&byte) {
-                core::slice::from_ref(&byte)
-            } else {
-                &escape
-            };
-            if self.length + data.len() >= self.bytes.len() {
-                // Leave room for the line ending and never split an escape.
-                self.truncated = true;
-                break;
-            }
-            self.bytes[self.length..self.length + data.len()].copy_from_slice(data);
-            self.length += data.len();
-        }
-    }
-}
-
-impl fmt::Write for Record {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.append(text.as_bytes());
-        Ok(())
-    }
-}
-
-impl Output for Record {
-    type Error = u32;
-
-    fn bytes(&mut self, data: &[u8]) -> Result<(), u32> {
-        self.append(data);
-        Ok(())
-    }
-
-    fn repeat(&mut self, byte: u8, count: usize) -> Result<(), u32> {
-        let count = count.min(LOG_RECORD_MAX - 1 - self.length);
-        for _ in 0..count {
-            self.append(core::slice::from_ref(&byte));
-        }
-        Ok(())
-    }
-}
-
 unsafe fn emit(priority: c_int, format: *const c_char, args: &mut VaList<'_>, error: c_int) {
     if priority & !(FACILITY_BITS | PRIORITY_BITS) != 0
         || MASK.load(Relaxed) & (1 << (priority & PRIORITY_BITS)) == 0
@@ -157,41 +94,12 @@ unsafe fn emit(priority: c_int, format: *const c_char, args: &mut VaList<'_>, er
     } else {
         priority & FACILITY_BITS
     };
-    let mut record = Record {
-        bytes: [0; LOG_RECORD_MAX],
-        length: 0,
-        truncated: false,
-    };
-    let time =
-        CivilTime::from_epoch((crate::time::realtime_micros().unwrap_or(0) / 1_000_000) as i64);
-    let _ = write!(
-        &mut record,
-        "<{}>{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z ",
-        facility | (priority & PRIORITY_BITS),
-        time.year,
-        time.month,
-        time.day,
-        time.hour,
-        time.minute,
-        time.second,
-    );
-    let name = if state.length == 0 {
-        b"guest".as_slice()
-    } else {
-        &state.tag[..state.length]
-    };
-    record.append(name);
-    if state.options & LOG_PID != 0 {
-        if let Ok(pid) = crate::getpid() {
-            let _ = write!(&mut record, "[{pid}]");
-        }
-    }
-    record.append(b": ");
+    let name = if state.length == 0 { b"guest" } else { &state.tag[..state.length] };
+    let pid = (state.options & LOG_PID != 0).then(crate::getpid).and_then(Result::ok);
+    let mut record = Record::new((facility | (priority & PRIORITY_BITS)) as u16, name, pid);
     let error = unsafe { CStr::from_ptr(super::strerror(error)) }.to_bytes();
     if unsafe { super::stdio::render_syslog(format, args, error, &mut record) }.is_ok() {
-        record.bytes[record.length] = b'\n';
-        let _ =
-            crate::transport::call_read_buffer(SYSLOG_WRITE, 0, &record.bytes[..=record.length]);
+        let _ = record.send();
     }
 }
 

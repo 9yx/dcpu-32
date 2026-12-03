@@ -266,6 +266,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "logger"
+test = false
+bench = false
+
+[[bin]]
 name = "nice"
 test = false
 bench = false
