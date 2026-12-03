@@ -18,6 +18,10 @@ cmp /tmp/linked /tmp/alias; printf 'hard-link:%s\n' "$?"
 ed -s /lines < /edit
 printf 'edit:%s\n' "$?"
 cat /tmp/edited
+ed -s /lines < /global
+printf 'global:%s\n' "$?"
+printf 'g/beta/p\\\n' | ed -s /lines
+printf 'incomplete-global:%s\n' "$?"
 printf '1d\nq\nw\n' | ed -s /tmp/target
 printf 'unsaved:%s\n' "$?"
 cmp /new /tmp/target; printf 'preserved:%s\n' "$?"
@@ -32,6 +36,39 @@ fixtures = {
     "old": b"remove\nsame\nwrong\nend\n",
     "new": b"same\n.\nright\nend\n.\n",
     "lines": b"alpha\nbeta\ngamma\nbeta\n",
+    "global": br"""g/^beta/a\
+added\
+.\
+-n
+,p
+u
+,p
+G/^beta/
+s/beta/BETA/
+&
+,p
+u
+V/^beta/
+
+s/gamma/GAMMA/
+,p
+u
+g/^beta/1,$s/beta/seen/\
+=
+,p
+u
+g/^beta/t$\
+=
+,p
+u
+2s/beta/beta1/
+$s/beta/beta2/
+g/^beta/m$\
+.p
+,p
+v/^beta/p
+Q
+""",
     "edit": br"""1ka
 3m0
 'an
@@ -67,6 +104,54 @@ xxxxx
 alalpha
 beta
 beta
+2\tbeta
+5\tbeta
+alpha
+beta
+added
+gamma
+beta
+added
+alpha
+beta
+gamma
+beta
+beta
+beta
+alpha
+BETA
+gamma
+BETA
+alpha
+gamma
+alpha
+beta
+GAMMA
+beta
+4
+alpha
+seen
+gamma
+seen
+5
+6
+alpha
+beta
+gamma
+beta
+beta
+beta
+beta1
+beta2
+alpha
+gamma
+beta1
+beta2
+alpha
+gamma
+global:0
+?
+incomplete-global:1
 ?
 unsaved:1
 preserved:0
@@ -104,4 +189,4 @@ with TemporaryDirectory() as directory:
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
         assert result.stdout == expected, (image, result.stdout, expected)
 
-print("POSIX ed passed diff round-trip, addressed editing and save checks in both profiles")
+print("POSIX ed passed diff round-trip, global commands, addressed editing and save checks in both profiles")

@@ -16,6 +16,7 @@ pub(super) trait Io {
 struct Line {
     id: u64,
     bytes: Rc<[u8]>,
+    selected: bool,
 }
 
 #[derive(Clone, Default)]
@@ -86,7 +87,7 @@ impl<'a> Editor<'a> {
                 }
             };
             let command = input.as_deref().unwrap_or(b"q");
-            match self.command(io, command) {
+            match self.command(io, command, None) {
                 Ok(true) => return i32::from(self.error.is_some()),
                 Ok(false) => {}
                 Err(message) => {
@@ -107,7 +108,13 @@ impl<'a> Editor<'a> {
         Ok(())
     }
 
-    fn command(&mut self, io: &mut impl Io, mut input: &[u8]) -> Result<bool> {
+    fn command(
+        &mut self,
+        io: &mut impl Io,
+        mut input: &[u8],
+        mut list: Option<&mut core::slice::Iter<'_, Vec<u8>>>,
+    ) -> Result<bool> {
+        let original_current = self.buffer.current;
         let (first, last, count) = self.addresses(&mut input)?;
         let explicit = count > 0;
         let (command, args) = input.split_first().map_or((b'\n', &[][..]), |(&cmd, args)| (cmd, args));
@@ -116,13 +123,13 @@ impl<'a> Editor<'a> {
         if explicit && matches!(command, b'e' | b'E' | b'f' | b'h' | b'H' | b'P' | b'q' | b'Q' | b'u') {
             return Err("unexpected address");
         }
-        if self.global && matches!(command, b'a' | b'c' | b'i' | b'e' | b'E' | b'q' | b'Q' | b'u' | b'g' | b'v') {
+        let global = matches!(command, b'g' | b'G' | b'v' | b'V');
+        if self.global && (global || (list.is_none() && matches!(command, b'a' | b'c' | b'i'))) {
             return Err("command is unavailable inside global");
         }
-        let whole = matches!(command, b'g' | b'v' | b'w');
+        let whole = global || command == b'w';
         let default = match command {
             b'r' | b'=' => len,
-            b'\n' if self.global => current,
             b'\n' => current + 1,
             _ if whole => len,
             _ => current,
@@ -153,11 +160,19 @@ impl<'a> Editor<'a> {
                     return Err("invalid line address");
                 }
                 let mut lines = Vec::new();
-                while let Some(line) = io.line()? {
-                    if line == b"." {
-                        break;
+                loop {
+                    let from_io;
+                    let line = match &mut list {
+                        Some(lines) => lines.next().map(Vec::as_slice),
+                        None => {
+                            from_io = io.line()?;
+                            from_io.as_deref()
+                        }
+                    };
+                    match line {
+                        None | Some(b".") => break,
+                        Some(line) => lines.push(self.new_line(line)),
                     }
-                    lines.push(self.new_line(line.as_slice()));
                 }
                 let after = replaced.start + lines.len();
                 if !lines.is_empty() || !replaced.is_empty() {
@@ -193,7 +208,9 @@ impl<'a> Editor<'a> {
                         joined.extend_from_slice(&line.bytes);
                     }
                     self.changed();
-                    self.buffer.lines[start - 1].bytes = Rc::from(joined);
+                    let first = &mut self.buffer.lines[start - 1];
+                    first.bytes = Rc::from(joined);
+                    first.selected = false;
                     self.buffer.lines.drain(start..end);
                 }
                 self.buffer.current = start;
@@ -209,6 +226,9 @@ impl<'a> Editor<'a> {
                 }
                 if command == b'm' {
                     self.changed();
+                    for line in &mut self.buffer.lines[range.clone()] {
+                        line.selected = false;
+                    }
                     if destination < start {
                         self.buffer.lines[destination..end].rotate_right(range.len());
                         self.buffer.current = destination + range.len();
@@ -221,6 +241,7 @@ impl<'a> Editor<'a> {
                     let copies = sources.into_iter().map(|mut line| {
                         self.next_id += 1;
                         line.id = self.next_id;
+                        line.selected = false;
                         line
                     }).collect::<Vec<_>>();
                     let current = destination + copies.len();
@@ -255,9 +276,11 @@ impl<'a> Editor<'a> {
                 valid()?;
                 self.substitute(io, range, args)?;
             }
-            b'g' | b'v' => {
-                valid()?;
-                self.global(io, range, args, command == b'g')?;
+            b'g' | b'G' | b'v' | b'V' => {
+                if len != 0 || explicit {
+                    valid()?;
+                }
+                return self.global(io, range, args, command, original_current);
             }
             b'e' | b'E' | b'f' | b'r' | b'w' => {
                 let args = trim_start(args);
@@ -315,6 +338,9 @@ impl<'a> Editor<'a> {
             b'u' => {
                 let display = suffix(args)?;
                 let undo = self.undo.as_mut().ok_or("nothing to undo")?;
+                if self.global {
+                    clear_selection(&mut self.buffer);
+                }
                 core::mem::swap(&mut self.buffer, undo);
                 self.warned = false;
                 self.print_suffix(io, display)?;
@@ -521,53 +547,111 @@ impl<'a> Editor<'a> {
         }
         self.changed();
         for (index, bytes) in edits {
-            self.buffer.lines[index].bytes = bytes;
+            let line = &mut self.buffer.lines[index];
+            line.bytes = bytes;
+            line.selected = false;
             self.buffer.current = index + 1;
         }
         self.print_suffix(io, display)
     }
 
-    fn global(&mut self, io: &mut impl Io, range: Range<usize>, mut input: &[u8], positive: bool) -> Result<()> {
+    fn global(
+        &mut self,
+        io: &mut impl Io,
+        range: Range<usize>,
+        mut input: &[u8],
+        command: u8,
+        original_current: usize,
+    ) -> Result<bool> {
+        let interactive = matches!(command, b'G' | b'V');
+        let positive = matches!(command, b'g' | b'G');
         let (&delimiter, rest) = input.split_first().ok_or("missing regular expression")?;
-        if !valid_delimiter(delimiter) {
+        if matches!(delimiter, b'\\' | b' ' | b'\n') {
             return Err("invalid global delimiter");
         }
         input = rest;
         let (pattern, _) = delimited(&mut input, delimiter, true);
+        let list = if interactive {
+            if !input.trim_ascii().is_empty() {
+                return Err("unexpected global command list");
+            }
+            Vec::new()
+        } else {
+            command_list(io, input)?
+        };
         self.set_pattern(&pattern)?;
         let mut matcher = self.pattern.as_ref().unwrap().matcher().map_err(|_| "cannot prepare regular expression")?;
-        let mut selected = Vec::new();
-        for line in &self.buffer.lines[range] {
-            let matched = matcher.find_captures_longest(&line.bytes, MatchOptions::default(), &mut [])
-                .map_err(|_| "regular expression failed")?;
-            if matched == positive {
-                selected.push(line.id);
-            }
+        let selected = self.buffer.lines[range.clone()].iter().map(|line| {
+            matcher.find_captures_longest(&line.bytes, MatchOptions::default(), &mut [])
+                .map(|matched| matched == positive)
+                .map_err(|_| "regular expression failed")
+        }).collect::<Result<Vec<_>>>()?;
+        let mut before = self.buffer.clone();
+        before.current = original_current;
+        self.undo = Some(before);
+        for (line, selected) in self.buffer.lines[range].iter_mut().zip(selected) {
+            line.selected = selected;
         }
-        let before = self.buffer.clone();
-        let old_warned = self.warned;
         self.global = true;
-        let result = (|| {
-            for id in selected {
-                if let Some(index) = self.buffer.lines.iter().position(|line| line.id == id) {
-                    self.buffer.current = index + 1;
-                    self.command(io, input)?;
-                }
-            }
-            Ok(())
-        })();
+        let result = self.run_global(io, interactive, &list);
         self.global = false;
-        if before.revision != self.buffer.revision {
-            self.undo = Some(before);
-        } else {
-            self.warned = old_warned;
+        clear_selection(&mut self.buffer);
+        if let Some(undo) = &mut self.undo {
+            if undo.revision == self.buffer.revision {
+                undo.current = self.buffer.current;
+            }
         }
         result
     }
 
+    fn run_global(&mut self, io: &mut impl Io, interactive: bool, list: &[Vec<u8>]) -> Result<bool> {
+        let mut scan = 0;
+        let mut previous = None::<Vec<u8>>;
+        while let Some(offset) = self.buffer.lines[scan..].iter().position(|line| line.selected) {
+            let index = scan + offset;
+            self.buffer.lines[index].selected = false;
+            self.buffer.current = index + 1;
+            let id = self.buffer.lines[index].id;
+            if interactive {
+                self.print(io, index..index + 1, b'p')?;
+                let input = io.line()?.ok_or("incomplete interactive global command")?;
+                match input.trim_ascii() {
+                    b"" => {}
+                    b"&" => {
+                        let command = previous.as_deref().ok_or("no previous global command")?;
+                        if self.command(io, command, None)? {
+                            return Ok(true);
+                        }
+                    }
+                    _ => {
+                        if self.command(io, &input, None)? {
+                            return Ok(true);
+                        }
+                        previous = Some(input);
+                    }
+                }
+            } else {
+                let mut lines = list.iter();
+                while let Some(command) = lines.next() {
+                    if self.command(io, command, Some(&mut lines))? {
+                        return Ok(true);
+                    }
+                }
+            }
+            // Moved lines are unmarked, so no selection can cross a line
+            // that stays at the same index.
+            scan = if self.buffer.lines.get(index).is_some_and(|line| line.id == id) {
+                index + 1
+            } else {
+                0
+            };
+        }
+        Ok(false)
+    }
+
     fn new_line(&mut self, bytes: &[u8]) -> Line {
         self.next_id += 1;
-        Line { id: self.next_id, bytes: Rc::from(bytes) }
+        Line { id: self.next_id, bytes: Rc::from(bytes), selected: false }
     }
 
     fn file_lines(&mut self, data: &[u8]) -> Vec<Line> {
@@ -602,8 +686,16 @@ impl<'a> Editor<'a> {
             return Err("file does not exist");
         };
         let lines = self.file_lines(&data);
-        self.buffer = Buffer { current: lines.len(), lines, ..Default::default() };
-        self.undo = None;
+        self.revision += 1;
+        self.buffer = Buffer {
+            current: lines.len(),
+            lines,
+            revision: self.revision,
+            ..Default::default()
+        };
+        if !self.global {
+            self.undo = None;
+        }
         self.saved_revision = self.buffer.revision;
         self.warned = false;
         self.filename = file.to_vec();
@@ -645,6 +737,26 @@ impl<'a> Editor<'a> {
 enum Replacement {
     Byte(u8),
     Capture(usize),
+}
+
+fn clear_selection(buffer: &mut Buffer) {
+    for line in &mut buffer.lines {
+        line.selected = false;
+    }
+}
+
+fn command_list(io: &mut impl Io, input: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut list = Vec::new();
+    let mut line = if input.is_empty() { b"p".to_vec() } else { input.to_vec() };
+    loop {
+        if line.last() != Some(&b'\\') {
+            list.push(line);
+            return Ok(list);
+        }
+        line.pop();
+        list.push(line);
+        line = io.line()?.ok_or("incomplete global command list")?;
+    }
 }
 
 fn replacement_parts(mut input: &[u8]) -> Vec<Replacement> {
