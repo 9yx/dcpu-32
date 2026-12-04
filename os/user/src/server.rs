@@ -760,13 +760,18 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         } else {
             None
         };
-        // Console controls use process-local waits.
-        let sibling_terminal_request = sibling && matches!(operation,
-            TCGETATTR | TCGETATTR_BUFFER | TCSETATTR | TCSETATTR_TIMED | TCSETATTR_BUFFER
-            | TCFLUSH | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
-        ) && process.descriptors.get(if operation == TCSETATTR_TIMED { fd & 0xffff } else { fd })
-            .ok().is_none_or(|file| self.files.terminal_access(file).is_none());
-        if sibling && route.is_none() && !sibling_terminal_request && internet_operation.is_none()
+        // A console attribute change that waits for output still retries the original descriptor.
+        let sibling_set_attrs = sibling && matches!(operation, TCSETATTR | TCSETATTR_TIMED | TCSETATTR_BUFFER) && {
+            let header = if operation == TCSETATTR_BUFFER {
+                request[0] & !(TERMIOS_ECHOCTL | TERMIOS_SPEED)
+            } else {
+                request[0]
+            };
+            let fd = if operation == TCSETATTR_TIMED { fd & 0xffff } else { fd };
+            header >> 16 == TCSANOW || process.descriptors.get(fd)
+                .ok().is_none_or(|file| self.files.terminal_access(file).is_none())
+        };
+        if sibling && route.is_none() && !sibling_set_attrs && internet_operation.is_none()
             && !NamedQueueService::handles(operation) && !MessageQueueService::handles(operation) && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
@@ -780,6 +785,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | FILE_TRANSFER | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
             | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP | TCDRAIN
+            | TCGETATTR | TCGETATTR_BUFFER | TCFLUSH | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
             | SOCKET | SOCKETPAIR | SOCKET_BIND | SOCKET_LISTEN | SOCKET_NAME | SOCKET_PEER | SHUTDOWN
             | SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT | SOCKET_DISCONNECT
             | SOCKET_GETOPT | SOCKET_SETOPT | SOCKET_SET_TIMEOUT | SOCKET_RECV_DEADLINE

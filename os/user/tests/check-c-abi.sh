@@ -1117,6 +1117,8 @@ for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/aio.c" "$root/os/
             printf 'A\n%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         elif [ "$name" = pthread-cancel-console-write ]; then
             printf 'worker output\n%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
+        elif [ "$name" = pthread-terminal-controls ]; then
+            printf 'held\n%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         else
             printf '%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         fi
