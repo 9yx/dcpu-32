@@ -3265,7 +3265,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if !node.is_pty() {
                     return node.terminal_device().map(|device| device as u32).ok_or(ENOTTY);
                 }
-                let open = self.fs.stat(node)?;
+                let open = self.fs.pty_stat(node)?;
                 if let Some(slave) = crate::pty::PtyId::from_slave_device(open.st_rdev) {
                     let mut buffer = [0; crate::TTY_NAME_MAX];
                     let path = slave.slave_path(&mut buffer)?;

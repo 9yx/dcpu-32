@@ -9,7 +9,7 @@ use crate::{
     pathname::{EntryName, ResolvedEntry, WorkingDirectory},
     pipe::{End, FifoId},
     stat::{Stat, TimeUpdate, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
-    terminal::TerminalDevice,
+    terminal::{TTY_RDEV, TerminalDevice},
     tmpfs::{SharedExtent, TmpFs, TmpNode},
     EACCES, EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT,
     ENOTDIR, ENXIO, EOVERFLOW, EPERM, EROFS, EXDEV,
@@ -22,9 +22,15 @@ pub(crate) enum Node {
     Archive(File),
     Remote(Stat, Option<RemoteHandle>),
     Tmp(TmpNode),
-    TmpDevice(TmpNode, RemoteHandle),
-    /// The first handle pins the filesystem inode. The second serves device I/O.
-    RemoteDevice(Stat, RemoteHandle, RemoteHandle),
+    TmpDevice(TmpNode, DeviceConnection),
+    /// The first handle pins the filesystem inode.
+    RemoteDevice(Stat, RemoteHandle, DeviceConnection),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeviceConnection {
+    handle: RemoteHandle,
+    rdev: u32,
 }
 
 /// Which metadata the pathname consumer needs from a remote mount.
@@ -545,20 +551,25 @@ impl Node {
     pub(crate) fn remote_handle(self) -> Option<RemoteHandle> {
         match self {
             Self::Remote(_, handle) => handle,
-            Self::TmpDevice(_, handle) | Self::RemoteDevice(_, _, handle) => Some(handle),
+            Self::TmpDevice(_, device) | Self::RemoteDevice(_, _, device) => Some(device.handle),
             _ => None,
         }
     }
 
     pub(crate) fn is_pty(self) -> bool {
-        matches!(self, Self::Remote(stat, _)
-            if stat.st_dev == DEV_MOUNT_ID && stat.st_mode & S_IFMT == crate::stat::S_IFCHR
-            && crate::pty::PtyId::is_pty_device(stat.st_rdev))
+        self.connected_device().is_some_and(crate::pty::PtyId::is_pty_device)
     }
 
     pub(crate) fn pty_slave(self) -> Option<crate::pty::PtyId> {
+        self.connected_device().and_then(crate::pty::PtyId::from_slave_device)
+    }
+
+    fn connected_device(self) -> Option<u32> {
         match self {
-            Self::Remote(stat, _) if self.is_pty() => crate::pty::PtyId::from_slave_device(stat.st_rdev),
+            Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID && stat.st_mode & S_IFMT == S_IFCHR => {
+                Some(stat.st_rdev)
+            }
+            Self::TmpDevice(_, device) | Self::RemoteDevice(_, _, device) => Some(device.rdev),
             _ => None,
         }
     }
@@ -577,11 +588,7 @@ impl Node {
     }
 
     pub(crate) fn terminal_device(self) -> Option<TerminalDevice> {
-        let Self::Remote(stat, _) = self else { return None; };
-        if stat.st_dev != DEV_MOUNT_ID || stat.st_mode & S_IFMT != crate::stat::S_IFCHR {
-            return None;
-        }
-        TerminalDevice::from_rdev(stat.st_rdev)
+        self.connected_device().and_then(TerminalDevice::from_rdev)
     }
 }
 
@@ -970,7 +977,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         match metadata.mode & S_IFMT {
             S_IFSOCK => return Err(ENXIO),
             S_IFCHR if !node.is_device_mount() => {
-                return self.open_character_device(node, parent, name, access);
+                return self.open_character_device(node, parent, name, access, open_terminal);
             }
             S_IFBLK if !node.is_device_mount() => return Err(ENXIO),
             S_IFIFO => {
@@ -1002,15 +1009,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 };
                 if node.terminal_device() == Some(TerminalDevice::Controlling) {
                     if let Some(slave) = open_terminal()? {
-                        let mut buffer = [0; crate::TTY_NAME_MAX];
-                        let path = &slave.slave_path(&mut buffer)?.to_bytes()[1..];
-                        let port = self.mount(true)?;
-                        let stat = port.stat(path).map_err(|error| if error == ENOENT { ENXIO } else { error })?;
-                        if Node::Remote(stat, None).pty_slave() != Some(slave) {
-                            return Err(ENXIO);
-                        }
-                        let handle = port.open_flags(path, stat, flags)?;
-                        return Ok(OpenTarget::File(Node::Remote(stat, Some(handle.devices()))));
+                        let (stat, handle) = self.open_controlling_pty(slave, flags)?;
+                        return Ok(OpenTarget::File(Node::Remote(stat, Some(handle))));
                     }
                 }
                 let handle = self.mount(true)?.open_flags(path, stat, flags)?;
@@ -1033,6 +1033,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     fn open_character_device(
         &mut self, node: Node, parent: Node, name: EntryName<'_>, access: u32,
+        open_terminal: impl FnOnce() -> Result<Option<crate::pty::PtyId>, u32>,
     ) -> Result<OpenTarget, u32> {
         if !matches!(access, O_RDONLY | O_WRONLY | O_RDWR) {
             return Err(EACCES);
@@ -1040,12 +1041,12 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let node = match node {
             Node::Tmp(inode) => {
                 let stat = self.temp().stat(inode)?;
-                Node::TmpDevice(inode, self.open_device_driver(stat.st_rdev, access)?)
+                Node::TmpDevice(inode, self.open_device_driver(stat.st_rdev, access, open_terminal)?)
             }
             Node::Remote(stat, _) => {
-                let driver = self.open_device_driver(stat.st_rdev, access)?;
+                let driver = self.open_device_driver(stat.st_rdev, access, open_terminal)?;
                 let inode = self.open_remote_handle(stat, parent, name, O_RDONLY)
-                    .inspect_err(|_| self.release_remote(driver))?;
+                    .inspect_err(|_| self.release_remote(driver.handle))?;
                 Node::RemoteDevice(stat, inode, driver)
             }
             _ => return Err(ENXIO),
@@ -1053,10 +1054,32 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(OpenTarget::File(node))
     }
 
-    fn open_device_driver(&mut self, number: u32, access: u32) -> Result<RemoteHandle, u32> {
+    fn open_controlling_pty(&mut self, slave: crate::pty::PtyId, access: u32) -> Result<(Stat, RemoteHandle), u32> {
+        let mut buffer = [0; crate::TTY_NAME_MAX];
+        let path = &slave.slave_path(&mut buffer)?.to_bytes()[1..];
+        let port = self.mount(true)?;
+        let stat = port.stat(path).map_err(|error| if error == ENOENT { ENXIO } else { error })?;
+        if Node::Remote(stat, None).pty_slave() != Some(slave) {
+            return Err(ENXIO);
+        }
+        let handle = port.open_flags(path, stat, access)?.devices();
+        Ok((stat, handle))
+    }
+
+    fn open_device_driver(
+        &mut self, number: u32, access: u32,
+        open_terminal: impl FnOnce() -> Result<Option<crate::pty::PtyId>, u32>,
+    ) -> Result<DeviceConnection, u32> {
         let path: &[u8] = match number {
             NULL_RDEV => b"dev/null",
             ENTROPY_RDEV => b"dev/urandom",
+            TTY_RDEV => {
+                if let Some(slave) = open_terminal()? {
+                    let (stat, handle) = self.open_controlling_pty(slave, access)?;
+                    return Ok(DeviceConnection { handle, rdev: stat.st_rdev });
+                }
+                b"dev/tty"
+            }
             _ => return Err(ENXIO),
         };
         let port = self.devices.as_deref_mut().ok_or(ENXIO)?;
@@ -1064,7 +1087,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if stat.st_mode & S_IFMT != S_IFCHR || stat.st_rdev != number {
             return Err(ENXIO);
         }
-        port.open_flags(path, stat, access).map(RemoteHandle::devices)
+        let handle = port.open_flags(path, stat, access)?.devices();
+        Ok(DeviceConnection { handle, rdev: number })
     }
 
     fn open_remote_handle(
@@ -1708,9 +1732,17 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
+    pub(crate) fn pty_stat(&mut self, node: Node) -> Result<Stat, u32> {
+        if node.is_device_mount() {
+            return self.stat(node);
+        }
+        let handle = node.remote_handle().ok_or(crate::ENOTTY)?;
+        self.mount(true)?.stat_open(handle)?.ok_or(crate::ENODEV)
+    }
+
     pub(crate) fn pty_read_state(&mut self, node: Node) -> Result<Option<crate::pty::PtyReadState>, u32> {
-        let Node::Remote(stat, Some(handle)) = node else { return Err(crate::ENOTTY) };
-        if !crate::pty::PtyId::is_slave_device(stat.st_rdev) {
+        let handle = node.remote_handle().ok_or(crate::ENOTTY)?;
+        if node.pty_slave().is_none() {
             return Ok(None);
         }
         self.mount(true)?.pty_read_state(handle)
@@ -1719,7 +1751,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn pty_attrs(
         &mut self, node: Node, change: Option<(u32, crate::termios::Termios)>,
     ) -> Result<crate::termios::Termios, u32> {
-        let Node::Remote(_, Some(handle)) = node else { return Err(crate::ENOTTY) };
+        let handle = node.remote_handle().ok_or(crate::ENOTTY)?;
         let result = self.mount(true)?.pty_attrs(handle, change);
         if change.is_some() {
             self.take_pty_events(handle);
@@ -1728,7 +1760,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn write_pty(&mut self, node: Node, input: &[u8]) -> Result<usize, u32> {
-        let Node::Remote(_, Some(handle)) = node else { return Err(EINVAL) };
+        let handle = node.remote_handle().ok_or(EINVAL)?;
         if node.pty_slave().is_none() {
             let (result, events) = self.mount(true)?.write_pty_input(handle, input)?;
             self.deliver_pty_events(events);
@@ -1741,7 +1773,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, node: Node, count: usize,
         mut deliver: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Result<usize, u32> {
-        let Node::Remote(_, Some(handle)) = node else { return Err(EINVAL) };
+        let handle = node.remote_handle().ok_or(EINVAL)?;
         let result = self.mount(true)?.read_pty(handle, count, &mut deliver);
         if result.is_ok() {
             self.take_pty_events(handle);
@@ -1750,8 +1782,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn pty_control(&mut self, node: Node, control: crate::pty::PtyControl) -> Result<u32, u32> {
-        let Node::Remote(_, Some(handle)) = node else { return Err(EINVAL) };
-        if !node.is_device_mount() || node.terminal_device().is_some() {
+        let handle = node.remote_handle().ok_or(EINVAL)?;
+        if !node.is_pty() {
             return Err(EINVAL);
         }
         let result = self.mount(true)?.pty_control(handle, control);
@@ -1779,7 +1811,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
             Node::Archive(file) => self.archive.read(file, offset, output),
-            Node::Remote(_, Some(handle)) | Node::TmpDevice(_, handle) | Node::RemoteDevice(_, _, handle) => {
+            Node::Remote(_, Some(_)) | Node::TmpDevice(..) | Node::RemoteDevice(..) => {
+                let handle = node.remote_handle().ok_or(EBADF)?;
                 let result = self.mount(handle.mount() != 0)?.read(handle, offset, output);
                 if node.is_pty() && result.is_ok() {
                     self.take_pty_events(handle);

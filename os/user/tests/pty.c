@@ -155,6 +155,13 @@ static void check_background_pty(int slave, int alias) {
 }
 
 static void check_controlling_pty(void) {
+    const char *alias_path = getenv("TTY_TEST_NODE");
+    if (alias_path == NULL)
+        alias_path = "/tmp/tty-alias";
+    struct stat device, created;
+    CHECK(stat("/dev/tty", &device) == 0);
+    CHECK(mknod(alias_path, S_IFCHR | 0600, device.st_rdev) == 0);
+    CHECK(stat(alias_path, &created) == 0);
     int master = posix_openpt(O_RDWR | O_NOCTTY);
     CHECK(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
     char path[TTY_NAME_MAX];
@@ -169,6 +176,7 @@ static void check_controlling_pty(void) {
         int unassociated = open(path, O_RDWR | O_NOCTTY);
         CHECK(unassociated >= 0 && tcgetsid(unassociated) == -1 && errno == ENOTTY);
         CHECK(open("/dev/tty", O_RDWR) == -1 && errno == ENXIO);
+        CHECK(open(alias_path, O_RDWR) == -1 && errno == ENXIO);
         int slave = openat(AT_FDCWD, path, O_RDWR);
         CHECK(slave >= 0 && tcgetsid(slave) == getsid(0));
         CHECK(close(unassociated) == 0);
@@ -177,13 +185,20 @@ static void check_controlling_pty(void) {
         CHECK(strcmp(ctermid(name), "/dev/tty") == 0);
         int alias = open("/dev/tty", O_RDWR | O_NOCTTY);
         CHECK(alias >= 0 && ttyname_r(alias, name, sizeof name) == 0 && strcmp(name, path) == 0);
-        CHECK(tcgetsid(alias) == getsid(0));
+        CHECK(tcgetsid(alias) == getsid(0) && close(alias) == 0);
+        alias = open(alias_path, O_RDWR | O_NOCTTY);
+        CHECK(alias >= 0 && isatty(alias) && tcgetsid(alias) == getsid(0));
+        CHECK(ttyname_r(alias, name, sizeof name) == 0 && strcmp(name, path) == 0);
+        struct stat opened;
+        CHECK(fstat(alias, &opened) == 0 && S_ISCHR(opened.st_mode));
+        CHECK(opened.st_dev == created.st_dev && opened.st_ino == created.st_ino &&
+              opened.st_rdev == device.st_rdev);
         CHECK(tcsetpgrp(alias, getppid()) == -1 && errno == EPERM);
         CHECK(tcsetpgrp(alias, 0) == -1 && errno == EINVAL);
         check_pty_login(path);
         check_background_pty(slave, alias);
         struct termios attrs;
-        CHECK(tcgetattr(slave, &attrs) == 0);
+        CHECK(tcgetattr(alias, &attrs) == 0);
         attrs.c_lflag |= ISIG | ICANON | NOFLSH;
         CHECK(tcsetattr(slave, TCSANOW, &attrs) == 0);
         CHECK(signal(SIGWINCH, record_pty_signal) != SIG_ERR);
@@ -204,7 +219,7 @@ static void check_controlling_pty(void) {
             char line[8];
             ssize_t n;
             do {
-                n = read(slave, line, sizeof line);
+                n = read(alias, line, sizeof line);
             } while (n == -1 && errno == EINTR);
             CHECK(n == 3 && memcmp(line, "xy\n", 3) == 0);
             CHECK(pty_interrupt && pty_quit && pty_suspend && pty_resize);
@@ -232,6 +247,7 @@ static void check_controlling_pty(void) {
         CHECK(count == 1 && caught == SIGHUP);
         CHECK(tcgetpgrp(slave) == -1 && errno == ENOTTY);
         CHECK(open("/dev/tty", O_RDWR) == -1 && errno == ENXIO);
+        CHECK(open(alias_path, O_RDWR) == -1 && errno == ENXIO);
         _Exit(0);
     }
 
@@ -256,6 +272,7 @@ static void check_controlling_pty(void) {
     CHECK(write(resume[1], "x", 1) == 1 && close(resume[1]) == 0);
     int status;
     CHECK(waitpid(session, &status, 0) == session && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(unlink(alias_path) == 0);
 }
 
 static long elapsed_ms(struct timespec start, struct timespec end) {
