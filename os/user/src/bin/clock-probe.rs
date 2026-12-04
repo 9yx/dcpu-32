@@ -818,7 +818,8 @@ fn check_strptime() {
 
 fn check_calendar_text() {
     use core::{ffi::CStr, ptr, slice};
-    use dcpu32_user::ffi::{asctime, ctime, gmtime, setenv, unsetenv};
+    use dcpu32_user::ffi::{__dcpu_errno_location, asctime, asctime_r, ctime, ctime_r, gmtime, setenv, unsetenv};
+    use dcpu32_user::EOVERFLOW;
 
     unsafe {
         let tm = gmtime(&1_710_054_000);
@@ -826,6 +827,19 @@ fn check_calendar_text() {
         assert!(!text.is_null());
         assert_eq!(slice::from_raw_parts(text.cast::<u8>(), 26), b"Sun Mar 10 07:00:00 2024\n\0");
         assert_eq!(setenv(c"TZ".as_ptr(), c"EST5EDT,M3.2.0,M11.1.0".as_ptr(), 1), 0);
+        let mut utc = [b'!'; 27];
+        let mut zoned = [b'!'; 27];
+        let utc_ptr = utc.as_mut_ptr().cast();
+        let zoned_ptr = zoned.as_mut_ptr().cast();
+        assert_eq!(asctime_r(tm, utc_ptr), utc_ptr);
+        assert_eq!(ctime_r(&1_710_054_000, zoned_ptr), zoned_ptr);
+        assert_eq!(&utc, b"Sun Mar 10 07:00:00 2024\n\0!");
+        assert_eq!(&zoned, b"Sun Mar 10 03:00:00 2024\n\0!");
+        assert_eq!((*tm).tm_hour, 7);
+        assert_eq!(CStr::from_ptr(text).to_bytes(), b"Sun Mar 10 07:00:00 2024\n");
+        assert!(ctime_r(&i64::MAX, zoned_ptr).is_null());
+        assert_eq!(*__dcpu_errno_location(), EOVERFLOW as i32);
+        assert_eq!(&zoned, b"Sun Mar 10 03:00:00 2024\n\0!");
         let local = ctime(&1_710_054_000);
         assert_eq!(local, text);
         assert_eq!(CStr::from_ptr(local).to_bytes(), b"Sun Mar 10 03:00:00 2024\n");
@@ -833,6 +847,9 @@ fn check_calendar_text() {
 
         (*tm).tm_year = 8100;
         assert!(asctime(tm).is_null());
+        assert!(asctime_r(tm, utc_ptr).is_null());
+        assert_eq!(*__dcpu_errno_location(), EOVERFLOW as i32);
+        assert_eq!(&utc, b"Sun Mar 10 07:00:00 2024\n\0!");
         assert_eq!(CStr::from_ptr(local).to_bytes(), b"Sun Mar 10 03:00:00 2024\n");
         assert!(asctime(ptr::null()).is_null());
         assert_eq!(unsetenv(c"TZ".as_ptr()), 0);

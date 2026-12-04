@@ -45,7 +45,9 @@ extern "C" {
 #endif
 
 char *asctime(const struct tm *timeptr);
+char *asctime_r(const struct tm *timeptr, char *buf);
 char *ctime(const time_t *timer);
+char *ctime_r(const time_t *timer, char *buf);
 struct tm *gmtime(const time_t *timer);
 struct tm *gmtime_r(const time_t *timer, struct tm *result);
 struct tm *localtime(const time_t *timer);

@@ -253,7 +253,9 @@ _Static_assert(_Generic(&time, time_t (*)(time_t *): 1, default: 0) &&
                _Generic(&difftime, double (*)(time_t, time_t): 1, default: 0),
                "calendar timestamp ABI");
 _Static_assert(_Generic(&asctime, char *(*)(const struct tm *): 1, default: 0) &&
+               _Generic(&asctime_r, char *(*)(const struct tm *, char *): 1, default: 0) &&
                _Generic(&ctime, char *(*)(const time_t *): 1, default: 0) &&
+               _Generic(&ctime_r, char *(*)(const time_t *, char *): 1, default: 0) &&
                _Generic(&timespec_get, int (*)(struct timespec *, int): 1, default: 0) &&
                TIME_UTC > 0, "C calendar compatibility ABI");
 _Static_assert(sizeof(locale_t) == 4 && sizeof(struct lconv) == 56 &&

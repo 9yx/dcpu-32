@@ -95,7 +95,7 @@ pub use wordexp::expand_single_word;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
 pub use array::{bsearch, lfind, lsearch, qsort, qsort_r};
 pub use calendar::{
-    asctime, ctime, getdate, gmtime, gmtime_r, localtime, localtime_r, mktime, strftime,
+    asctime, asctime_r, ctime, ctime_r, getdate, gmtime, gmtime_r, localtime, localtime_r, mktime, strftime,
     strftime_l, strptime, tzset, wcsftime, Tm, GETDATE_ERR, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
 };
 pub use command::system;

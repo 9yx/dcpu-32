@@ -365,14 +365,8 @@ pub unsafe extern "C" fn strptime(
     }
 }
 
-/// # Safety
-/// A non-null time must be aligned with the calendar fields initialized.
-#[no_mangle]
-pub unsafe extern "C" fn asctime(time: *const Tm) -> *mut c_char {
-    if time.is_null() {
-        return ptr::null_mut();
-    }
-
+// The caller supplies an aligned Tm with the calendar fields initialized.
+unsafe fn calendar_text(time: *const Tm) -> Option<[u8; 26]> {
     use CalendarField::*;
     let input = CalendarInput { tm: time, zone: &TimeZone::UTC };
     for (field, min, max) in [
@@ -380,7 +374,7 @@ pub unsafe extern "C" fn asctime(time: *const Tm) -> *mut c_char {
         (Hour, 0, 23), (Minute, 0, 59), (Second, 0, 60),
     ] {
         if !(min..=max).contains(&input.get(field)) {
-            return ptr::null_mut();
+            return None;
         }
     }
 
@@ -393,12 +387,42 @@ pub unsafe extern "C" fn asctime(time: *const Tm) -> *mut c_char {
         Ok(())
     };
     if format::format(&mut output, b"%a %b %e %T %Y\n", &input).is_err() || used != 25 {
-        return ptr::null_mut();
+        return None;
     }
 
-    let text = ptr::addr_of_mut!(CALENDAR_TEXT).cast::<u8>();
-    unsafe { text.copy_from_nonoverlapping(buffer.as_ptr(), buffer.len()) };
-    text.cast()
+    Some(buffer)
+}
+
+/// # Safety
+/// A non-null time must be aligned with the calendar fields initialized.
+#[no_mangle]
+pub unsafe extern "C" fn asctime(time: *const Tm) -> *mut c_char {
+    if time.is_null() {
+        return ptr::null_mut();
+    }
+    let Some(buffer) = (unsafe { calendar_text(time) }) else {
+        return ptr::null_mut();
+    };
+    let output = ptr::addr_of_mut!(CALENDAR_TEXT).cast::<c_char>();
+    unsafe { output.cast::<u8>().copy_from_nonoverlapping(buffer.as_ptr(), buffer.len()) };
+    output
+}
+
+/// # Safety
+/// Non-null time must be aligned with the calendar fields initialized.
+/// Non-null output must be writable for at least 26 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn asctime_r(time: *const Tm, output: *mut c_char) -> *mut c_char {
+    if time.is_null() || output.is_null() {
+        super::failure(super::EFAULT);
+        return ptr::null_mut();
+    }
+    let Some(buffer) = (unsafe { calendar_text(time) }) else {
+        super::failure(EOVERFLOW as c_int);
+        return ptr::null_mut();
+    };
+    unsafe { output.cast::<u8>().copy_from_nonoverlapping(buffer.as_ptr(), buffer.len()) };
+    output
 }
 
 /// # Safety
@@ -408,12 +432,30 @@ pub unsafe extern "C" fn ctime(timer: *const i64) -> *mut c_char {
     unsafe { asctime(localtime(timer)) }
 }
 
+/// # Safety
+/// Non-null timer must point to a readable, aligned i64.
+/// Non-null output must be writable for at least 26 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ctime_r(timer: *const i64, output: *mut c_char) -> *mut c_char {
+    if timer.is_null() || output.is_null() {
+        super::failure(super::EFAULT);
+        return ptr::null_mut();
+    }
+    let mut time = MaybeUninit::uninit();
+    let local = unsafe { store_local_tm(timer.read(), &caller_zone(), time.as_mut_ptr()) };
+    if local.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe { asctime_r(local, output) }
+}
+
 unsafe fn store_local_tm(utc: i64, zone: &TimeZone<'_>, result: *mut Tm) -> *mut Tm {
     let (west, _, dst) = zone.at(utc);
     let Some(local) = utc.checked_sub(west) else {
         return tz_error(EOVERFLOW as c_int);
     };
-    unsafe { store_tm(local, west, dst, TZ_NAMES[usize::from(dst)], result) }
+    let name = if dst { ptr::addr_of!(DAYLIGHT_NAME) } else { ptr::addr_of!(STANDARD_NAME) };
+    unsafe { store_tm(local, west, dst, name.cast(), result) }
 }
 
 /// # Safety
