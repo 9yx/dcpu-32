@@ -99,7 +99,7 @@ impl Screen {
                 }
                 if matches!(command, b'd' | 4) { forward(self.half) } else { back(self.half) }
             }
-            b'r' | 12 | b'R' => self.top,
+            b'r' | 12 => self.top,
             _ => return None,
         })
     }

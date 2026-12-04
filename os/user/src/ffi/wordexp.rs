@@ -1,6 +1,6 @@
 //! C wordexp ownership and the child process used to expand a list of words.
 
-use core::{ffi::{c_char, c_int}, mem::size_of, ptr, slice};
+use core::{ffi::{CStr, c_char, c_int}, mem::size_of, ptr, slice};
 
 use crate::{
     allocator::Buffer,
@@ -36,7 +36,9 @@ struct Capture {
     truncated: bool,
 }
 
-unsafe fn expand(words: *const c_char, flags: c_int) -> Result<Capture, c_int> {
+unsafe fn expand(
+    words: *const c_char, flags: c_int, environment: Option<&[&[u8]]>,
+) -> Result<Capture, c_int> {
     let (reader, writer) = crate::pipe2(O_CLOEXEC).map_err(|_| NOSPACE)?;
     let (reader, writer) = (Descriptor(reader), Descriptor(writer));
     let mut actions = FileActions::new();
@@ -52,6 +54,11 @@ unsafe fn expand(words: *const c_char, flags: c_int) -> Result<Capture, c_int> {
         | u8::from(flags & UNDEF != 0) * protocol::REQUIRE_DEFINED;
     let mode = [b'0' + bits, 0];
     let child = spawn_with(Some(&actions), None, || {
+        if let Some(environment) = environment {
+            let argv = [b"sh".as_slice(), protocol::HELPER_OPTION, &mode[..1], unsafe { CStr::from_ptr(words) }.to_bytes()];
+            let _ = crate::execve(b"/bin/sh", &argv, environment);
+            return;
+        }
         let argv = [
             c"sh".as_ptr(), c"--wordexp".as_ptr(), mode.as_ptr().cast(), words, ptr::null(),
         ];
@@ -87,6 +94,20 @@ unsafe fn expand(words: *const c_char, flags: c_int) -> Result<Capture, c_int> {
         code @ (protocol::BADCHAR | BADVAL | protocol::CMDSUB | NOSPACE) => Err(code),
         _ => Err(SYNTAX),
     }
+}
+
+/// Expand a shell argument that must resolve to one nonempty word.
+pub fn expand_single_word(words: &CStr, environment: &[&[u8]], output: &mut [u8]) -> Result<usize, c_int> {
+    let capture = unsafe { expand(words.as_ptr(), 0, Some(environment)) }?;
+    if capture.truncated {
+        return Err(NOSPACE);
+    }
+    let word = capture.bytes.strip_suffix(&[0]).ok_or(BADVAL)?;
+    if word.is_empty() || word.contains(&0) {
+        return Err(BADVAL);
+    }
+    output.get_mut(..word.len()).ok_or(NOSPACE)?.copy_from_slice(word);
+    Ok(word.len())
 }
 
 // The vector owns a one-word prefix storing the offset count. we_offs
@@ -187,7 +208,7 @@ pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordResult, 
     {
         return SYNTAX;
     }
-    let capture = unsafe { expand(words, flags) };
+    let capture = unsafe { expand(words, flags, None) };
     if flags & REUSE != 0 {
         unsafe { wordfree(result) };
     }

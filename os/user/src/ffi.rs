@@ -91,6 +91,7 @@ mod walk;
 mod wctype;
 mod wide_strings;
 mod wordexp;
+pub use wordexp::expand_single_word;
 pub use allocation::{aligned_alloc, calloc, free, malloc, posix_memalign, realloc, reallocarray};
 pub use array::{bsearch, lfind, lsearch, qsort, qsort_r};
 pub use calendar::{

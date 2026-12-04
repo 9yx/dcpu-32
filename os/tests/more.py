@@ -65,10 +65,41 @@ def verify(image, volume):
         assert b"gamma\r\ndelta\r\n" in positioned and b"alpha\r\n" not in positioned, positioned
         send(master, b"q", b"$ ")
 
+        send(master, b"DEST='/spaced name' more -n3 /pages\n", b"/pages: ")
+        examined = send(master, b':e "$DEST"\n', b"/spaced name (END): ")
+        assert b"with spaces\r\n" in examined, examined
+        previous = send(master, b":e #\n", b"/pages: ")
+        assert b"alpha\r\nbeta\r\n" in previous, previous
+        missing = send(master, b":e /absent\n", b"cannot examine or reload file\r\n/pages: ")
+        assert b"cannot examine or reload file" in missing, missing
+        advanced = send(master, b" ", b"/pages: ")
+        assert b"gamma\r\ndelta\r\n" in advanced, advanced
+        current = send(master, b":e\n", b"/pages: ")
+        assert b"alpha\r\nbeta\r\n" in current, current
+        send(master, b"q", b"$ ")
+
+        send(master, b"cat /pages >/tmp/reload\n", b"$ ")
+        send(master, b"more -n3 /tmp/reload\n", b"/tmp/reload: ")
+        update = (
+            b":e $(mv /tmp/reload /tmp/renamed; "
+            b"printf 'changed-one\\nchanged-two\\nchanged-three\\n' >/tmp/renamed; printf /absent)\n"
+        )
+        current = send(master, update, b"cannot examine or reload file\r\n/tmp/reload: ")
+        assert b"cannot examine or reload file" in current, current
+        cached = send(master, b"r", b"/tmp/reload: ")
+        assert b"alpha\r\nbeta\r\n" in cached, cached
+        reloaded = send(master, b"R", b"/tmp/reload: ")
+        assert b"changed-one\r\nchanged-two\r\n" in reloaded, reloaded
+        send(master, b"q", b"$ ")
+
         # The producer holds its pipe open while waiting for a writer on another FIFO.
         send(master, b"mkfifo /tmp/more-release\n", b"$ ")
         streamed = send(master, b"(printf 'pipe-one\\npipe-two\\n'; read x </tmp/more-release) | more -n3\n", b"-: ")
         assert b"pipe-one\r\npipe-two\r\n" in streamed, streamed
+        streamed = send(master, b"R", b"-: ")
+        assert b"pipe-one\r\npipe-two\r\n" in streamed, streamed
+        fifo = send(master, b":e /tmp/more-release\n", b"cannot examine or reload file\r\n-: ")
+        assert b"cannot examine or reload file" in fifo, fifo
         send(master, b"\x03", b"$ ")
         os.write(master, b"exit 0\n")
         _, errors = guest.communicate(timeout=10)
@@ -87,7 +118,7 @@ with TemporaryDirectory() as temporary:
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
         files = [(f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
-                 for name in ("sh", "more", "cat", "cmp", "printf", "mkfifo")]
+                 for name in ("sh", "more", "cat", "cmp", "printf", "mkfifo", "mv")]
         files += [
             ("filter", br"""set -e
 more /plain - </suffix >/tmp/unchanged
@@ -102,6 +133,7 @@ printf 'more filter passed\n'
             ("expected", b"first\n\nmiddle\r\n\nlast", 0o644),
             ("pages", b"alpha\nbeta\ngamma\ndelta\nlast\nomega\n", 0o644),
             ("other", b"other\n", 0o644),
+            ("spaced name", b"with spaces\n", 0o644),
         ]
         for name, data, mode in files:
             entry = tarfile.TarInfo(name)
@@ -109,4 +141,4 @@ printf 'more filter passed\n'
             archive.addfile(entry, BytesIO(data))
     for image in direct, ninep:
         verify(image, volume)
-print("Guest more passed for files, non-terminal stdout, and a live pipe in both filesystem profiles")
+print("Guest more passed for file switching, reload, non-terminal stdout, and a live pipe in both filesystem profiles")

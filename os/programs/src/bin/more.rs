@@ -9,10 +9,11 @@ mod lines;
 #[path = "more/page.rs"]
 mod page;
 
-use alloc::{format, vec, vec::Vec};
+use alloc::{ffi::CString, format, vec, vec::Vec};
 use dcpu32_programs::{io::{diagnostic, input, read_byte, write_all}, startup::Startup};
 use dcpu32_user::{
-    EBADF, EINTR, EINVAL, EIO, ENOMEM, O_RDWR, close, fstat, isatty, open, read,
+    EBADF, EINTR, EINVAL, EIO, ENOMEM, O_NONBLOCK, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_SET,
+    close, fstat, isatty, lseek, open, read,
     regex::{MatchOptions, Regex, Syntax}, stat::{S_IFMT, S_IFREG},
     tcgetattr, tcgetwinsize, tcsetattr, termios::{ECHO, ICANON, TCSANOW, Termios, VMIN, VTIME},
 };
@@ -106,7 +107,8 @@ fn run(start: &Startup<'_>) -> i32 {
     let columns = env(b"COLUMNS=").and_then(positive)
         .or_else(|| size.map(|size| usize::from(size.ws_col)).filter(|&n| n != 0)).unwrap_or(80);
     let styling = env(b"TERM=") != Some(b"dumb".as_slice());
-    match interactive(&files, &opts, rows.saturating_sub(1).max(1), columns, styling) {
+    let environment: Vec<_> = start.environment().collect();
+    match interactive(&files, &opts, rows.saturating_sub(1).max(1), columns, styling, &environment) {
         Ok(status) => status,
         Err(_) => {
             diagnostic(NAME, b"", b"cannot use terminal");
@@ -196,23 +198,32 @@ impl Commands {
                 continue;
             }
             match byte {
-                b':' | b'm' | b'\'' | b'Z' => command.push(self.byte()?.ok_or(EIO)?),
-                b'/' | b'?' => {
-                    while let Some(byte) = self.byte()? {
-                        if matches!(byte, b'\r' | b'\n') {
-                            break;
-                        }
-                        if command.len() == 4096 {
-                            return Err(EINVAL);
-                        }
-                        command.push(byte);
+                b':' | b'm' | b'\'' | b'Z' => {
+                    let suffix = self.byte()?.ok_or(EIO)?;
+                    command.push(suffix);
+                    if byte == b':' && suffix == b'e' {
+                        self.line(&mut command)?;
                     }
                 }
+                b'/' | b'?' => self.line(&mut command)?,
                 _ => (),
             }
             break;
         }
         Ok(command)
+    }
+
+    fn line(&self, command: &mut Vec<u8>) -> Result<(), u32> {
+        while let Some(byte) = self.byte()? {
+            if matches!(byte, b'\r' | b'\n') {
+                break;
+            }
+            if command.len() == 4096 {
+                return Err(EINVAL);
+            }
+            command.push(byte);
+        }
+        Ok(())
     }
 }
 
@@ -232,6 +243,7 @@ struct Row {
 
 struct File<'a> {
     fd: i32,
+    owned: bool,
     reader: LineReader,
     lines: Vec<Vec<u8>>,
     rows: Vec<Row>,
@@ -239,11 +251,38 @@ struct File<'a> {
     columns: usize,
     styling: bool,
     eof: bool,
-    seekable: bool,
+    origin: Option<i64>,
     empty: bool,
 }
 
-impl File<'_> {
+impl<'a> File<'a> {
+    fn new(fd: i32, owned: bool, opts: &'a Options<'a>, columns: usize, styling: bool) -> Self {
+        let origin = if fstat(fd).is_ok_and(|stat| stat.st_mode & S_IFMT == S_IFREG) {
+            lseek(fd, 0, SEEK_CUR).ok()
+        } else {
+            None
+        };
+        Self { fd, owned, reader: LineReader::new(), lines: vec![], rows: vec![],
+            opts, columns, styling, eof: false, origin, empty: false }
+    }
+
+    fn reload(&mut self, screen: &mut Screen) -> Result<(), u32> {
+        let Some(origin) = self.origin else { return Ok(()) };
+        let offset = lseek(self.fd, 0, SEEK_CUR)?;
+        lseek(self.fd, origin, SEEK_SET)?;
+        let mut fresh = Self::new(self.fd, false, self.opts, self.columns, self.styling);
+        if let Err(error) = fresh.fill(screen.top.saturating_add(screen.height).saturating_add(1)) {
+            lseek(self.fd, offset, SEEK_SET)?;
+            return Err(error);
+        }
+        fresh.owned = core::mem::take(&mut self.owned);
+        if fresh.eof {
+            screen.top = screen.top.min(fresh.rows.len().saturating_sub(screen.height));
+        }
+        *self = fresh;
+        Ok(())
+    }
+
     fn fill(&mut self, target: usize) -> Result<(), u32> {
         while self.rows.len() < target && !self.eof {
             let Some(line) = self.reader.next(self.fd)? else {
@@ -268,7 +307,7 @@ impl File<'_> {
 
     fn show(&mut self, screen: &mut Screen) -> Result<(), u32> {
         let end = screen.top.saturating_add(screen.height);
-        self.fill(end.saturating_add(usize::from(self.seekable)))?;
+        self.fill(end.saturating_add(usize::from(self.origin.is_some())))?;
         screen.end = end.min(self.rows.len());
         let mut output = BufferedOutput::new(1);
         for row in &self.rows[screen.top.min(screen.end)..screen.end] {
@@ -304,6 +343,72 @@ impl File<'_> {
     }
 }
 
+impl Drop for File<'_> {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = close(self.fd);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Source {
+    name: Vec<u8>,
+    stdin: bool,
+}
+
+impl Source {
+    fn operand(path: &[u8]) -> Self {
+        Self { name: path.to_vec(), stdin: path == b"-" }
+    }
+
+    fn examined(&self, previous: Option<&Self>, argument: &[u8], environment: &[&[u8]]) -> Result<Self, u32> {
+        match argument {
+            b"" => Ok(self.clone()),
+            b"#" => previous.cloned().ok_or(EINVAL),
+            words => {
+                let words = CString::new(words).map_err(|_| EINVAL)?;
+                let mut path = [0; dcpu32_user::wordexp::MAX_BYTES];
+                let count = dcpu32_user::ffi::expand_single_word(&words, environment, &mut path).map_err(|_| EINVAL)?;
+                Ok(Self { name: path[..count].to_vec(), stdin: false })
+            }
+        }
+    }
+
+    fn open<'a>(&self, opts: &'a Options<'a>, columns: usize, styling: bool, examine: bool) -> Result<File<'a>, u32> {
+        let flags = O_RDONLY | if examine { O_NONBLOCK } else { 0 };
+        let fd = if self.stdin { 0 } else { open(&self.name, flags)? };
+        let file = File::new(fd, !self.stdin, opts, columns, styling);
+        if examine && file.origin.is_none() {
+            return Err(EINVAL);
+        }
+        Ok(file)
+    }
+}
+
+fn examine(
+    argument: &[u8], source: &mut Source, previous: &mut Option<Source>,
+    file: &mut File<'_>, screen: &mut Screen, environment: &[&[u8]],
+) -> Result<(), u32> {
+    let target = source.examined(previous.as_ref(), argument, environment)?;
+    let mut next_screen = Screen::new(screen.height);
+    if source.stdin && target.stdin {
+        if file.origin.is_none() {
+            return Err(EINVAL);
+        }
+        file.reload(&mut next_screen)?;
+    } else {
+        let mut next = target.open(file.opts, file.columns, file.styling, true)?;
+        next.fill(screen.height.saturating_add(1))?;
+        *file = next;
+    }
+    *screen = next_screen;
+    if target.name != source.name || target.stdin != source.stdin {
+        *previous = Some(core::mem::replace(source, target));
+    }
+    Ok(())
+}
+
 struct Search {
     pattern: Regex,
     inverted: bool,
@@ -313,6 +418,8 @@ struct Search {
 enum Action {
     Move(usize),
     File(usize),
+    Examine(Vec<u8>),
+    Reload,
     Quit,
     Again,
 }
@@ -332,12 +439,14 @@ fn select(
             if next < files.len() { Ok(Action::File(next)) } else { Err(EINVAL) }
         }
         b":p" => Ok(Action::File(index.checked_sub(default).ok_or(EINVAL)?)),
+        [b':', b'e', tail @ ..] => Ok(Action::Examine(tail.trim_ascii().to_vec())),
+        [b'R'] => Ok(Action::Reload),
         [b'=', ..] | [7, ..] => {
             write_all(2, format!("{} ({}/{})\n", alloc::string::String::from_utf8_lossy(files[index]), index + 1, files.len()).as_bytes())?;
             Ok(Action::Again)
         }
         [b'h'] => {
-            write_all(2, b"f/Space next page   b previous page   j/k line   d/u half page\ng/G first/last   /? search   n/N repeat   m mark   ' jump\n:n/:p next/previous file   r redraw   q quit\n")?;
+            write_all(2, b"f/Space next page   b previous page   j/k line   d/u half page\ng/G first/last   /? search   n/N repeat   m mark   ' jump\n:n/:p next/previous file   :e examine   r/R redraw/reload   q quit\n")?;
             Ok(Action::Again)
         }
         [b'm', key] => {
@@ -375,93 +484,127 @@ fn select(
     }
 }
 
-fn interactive(files: &[&[u8]], opts: &Options<'_>, height: usize, columns: usize, styling: bool) -> Result<i32, u32> {
+fn interactive(
+    files: &[&[u8]], opts: &Options<'_>, height: usize, columns: usize, styling: bool,
+    environment: &[&[u8]],
+) -> Result<i32, u32> {
     let mut commands = None;
     let mut index = 0;
     let mut status = 0;
     let mut search = None;
+    let mut previous = None;
     while let Some(&path) = files.get(index) {
-        let result = input(path, |fd| {
-            let seekable = fstat(fd).is_ok_and(|stat| stat.st_mode & S_IFMT == S_IFREG);
-            let mut file = File { fd, reader: LineReader::new(), lines: vec![], rows: vec![], opts, columns, styling, eof: false, seekable, empty: false };
+        let mut source = Source::operand(path);
+        let result = (|| {
+            let mut file = source.open(opts, columns, styling, false)?;
             let mut screen = Screen::new(height);
-            for command in &opts.commands {
-                match select(command, &mut file, &mut screen, &mut search, index, files) {
-                    Ok(Action::Move(row)) => screen.move_to(row),
-                    Ok(Action::Again) => (),
-                    Ok(action) => return Ok(action),
-                    Err(EINVAL) => {
-                        diagnostic(NAME, path, b"cannot execute initial command");
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            let mut initial = opts.commands.iter().copied();
             let mut redraw = true;
             loop {
-                if redraw {
-                    if opts.clear && styling {
-                        write_all(1, b"\x1b[H\x1b[2J")?;
-                    }
-                    file.show(&mut screen)?;
-                }
-                let eof = file.eof && screen.end == file.rows.len();
-                let next = files.get(index + 1);
-                if eof && opts.exit && next.is_none() {
-                    return Ok(Action::Quit);
-                }
-                write_all(2, path)?;
-                if eof {
-                    write_all(2, b" (END)")?;
-                    if let Some(next) = next {
-                        write_all(2, b" (next: ")?;
-                        write_all(2, next)?;
-                        write_all(2, b")")?;
-                    }
-                }
-                write_all(2, b": ")?;
-                if commands.is_none() {
-                    commands = Some(Commands::open().map_err(|_| EBADF)?);
-                }
-                let command = commands.as_ref().unwrap().command()?;
-                if styling {
-                    write_all(2, b"\r\x1b[K")?;
+                let startup = initial.next();
+                let command;
+                let command = if let Some(startup) = startup {
+                    startup
                 } else {
-                    write_all(2, b"\n")?;
-                }
-                redraw = false;
-                match select(&command, &mut file, &mut screen, &mut search, index, files) {
+                    if redraw {
+                        if opts.clear && styling {
+                            write_all(1, b"\x1b[H\x1b[2J")?;
+                        }
+                        file.show(&mut screen)?;
+                    }
+                    let eof = file.eof && screen.end == file.rows.len();
+                    let next = files.get(index + 1);
+                    if eof && opts.exit && next.is_none() {
+                        return Ok(Action::Quit);
+                    }
+                    write_all(2, &source.name)?;
+                    if eof {
+                        write_all(2, b" (END)")?;
+                        if let Some(next) = next {
+                            write_all(2, b" (next: ")?;
+                            write_all(2, next)?;
+                            write_all(2, b")")?;
+                        }
+                    }
+                    write_all(2, b": ")?;
+                    if commands.is_none() {
+                        commands = Some(Commands::open().map_err(|_| EBADF)?);
+                    }
+                    command = commands.as_ref().unwrap().command()?;
+                    if styling {
+                        write_all(2, b"\r\x1b[K")?;
+                    } else {
+                        write_all(2, b"\n")?;
+                    }
+                    redraw = false;
+                    &command
+                };
+                let eof = file.eof && screen.end == file.rows.len();
+                let result = select(command, &mut file, &mut screen, &mut search, index, files);
+                let file_command = matches!(result, Ok(Action::Examine(_) | Action::Reload));
+                let error = match result {
                     Ok(Action::Move(row)) => {
                         let needed = row.saturating_add(1);
                         file.fill(needed)?;
                         if row >= file.rows.len() {
-                            if !eof && file.eof && screen.end == file.rows.len() {
-                                if opts.exit && next.is_none() {
+                            if startup.is_none() && !eof && file.eof && screen.end == file.rows.len() {
+                                if opts.exit && index + 1 == files.len() {
                                     return Ok(Action::Quit);
                                 }
+                                continue;
                             } else {
-                                write_all(2, b"\x07")?;
+                                EINVAL
                             }
                         } else {
                             let row = if file.eof { row.min(file.rows.len().saturating_sub(height)) } else { row };
                             screen.move_to(row);
                             redraw = true;
+                            continue;
                         }
                     }
-                    Ok(Action::Again) => (),
+                    Ok(Action::Examine(argument)) => {
+                        match examine(&argument, &mut source, &mut previous, &mut file, &mut screen, environment) {
+                            Ok(()) => {
+                                redraw = true;
+                                continue;
+                            }
+                            Err(error) => error,
+                        }
+                    }
+                    Ok(Action::Reload) => {
+                        match file.reload(&mut screen) {
+                            Ok(()) => {
+                                redraw = true;
+                                continue;
+                            }
+                            Err(error) => error,
+                        }
+                    }
+                    Ok(Action::Again) => continue,
                     Ok(action) => return Ok(action),
-                    Err(EINVAL) => write_all(2, b"\x07")?,
+                    Err(EINVAL) => EINVAL,
                     Err(error) => return Err(error),
+                };
+                if startup.is_some() {
+                    diagnostic(NAME, &source.name, b"cannot execute initial command");
+                    initial = [].iter().copied();
+                } else if file_command || error != EINVAL {
+                    diagnostic(NAME, &source.name, b"cannot examine or reload file");
+                } else {
+                    write_all(2, b"\x07")?;
                 }
             }
-        });
+        })();
         match result {
-            Ok(Action::File(next)) => index = next,
+            Ok(Action::File(next)) => {
+                previous = Some(source);
+                index = next;
+            }
             Ok(Action::Quit) => break,
             Ok(_) => unreachable!(),
             Err(EBADF) => return Err(EBADF),
             Err(_) => {
-                diagnostic(NAME, path, b"cannot read or display input");
+                diagnostic(NAME, &source.name, b"cannot read or display input");
                 status = 1;
                 index += 1;
             }
