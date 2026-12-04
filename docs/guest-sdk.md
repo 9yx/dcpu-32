@@ -9,7 +9,8 @@
 ```sh
 export RUSTC="$PWD/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"
 cargo build --release -p dcpu32 -p dcpu32-rust
-target/release/dcpu32-rust build --manifest-path guest/hello/Cargo.toml \
+DCPU32_GUEST_CARGO="$PWD/tools/rustc-dcpu32/guest-build.py" \
+    target/release/dcpu32-rust build --manifest-path guest/hello/Cargo.toml \
     --bin hello --output target/hello.elf --target-dir target/guest-build
 target/release/dcpu32 asm examples/handler.s target/hello-handler.bin
 target/release/dcpu32 run target/hello-handler.bin 3000000 \

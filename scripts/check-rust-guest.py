@@ -12,12 +12,14 @@ ROOT = Path(__file__).resolve().parents[1]
 def check(tool_dir, tmp):
     compiler, machine = tool_dir / "dcpu32-rust", tool_dir / "dcpu32"
     image, kernel = tmp / "hello.elf", tmp / "handler.bin"
+    env = os.environ.copy()
+    cargo = env.setdefault("DCPU32_GUEST_CARGO", str(ROOT / "tools/rustc-dcpu32/guest-build.py"))
     subprocess.run([compiler, "build", "--manifest-path", ROOT / "guest/hello/Cargo.toml",
-                    "--bin", "hello", "--output", image, "--target-dir", tmp / "build"], check=True)
+                    "--bin", "hello", "--output", image, "--target-dir", tmp / "build"],
+                   env=env, check=True)
     cargo_artifact = tmp / "build/dcpu32-unknown-none-elf/release/hello"
     if cargo_artifact.read_bytes() != image.read_bytes():
         raise SystemExit("expected Cargo to directly link the runnable guest ELF")
-    cargo = os.environ.get("DCPU32_GUEST_CARGO", os.environ.get("CARGO", "cargo"))
     subprocess.run([cargo, "build", "--locked", "--target", "dcpu32-unknown-none-elf",
                     "--manifest-path", ROOT / "guest/hello/Cargo.toml", "--bin", "hello",
                     "--target-dir", tmp / "build"], check=True)

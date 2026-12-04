@@ -24,8 +24,10 @@ export RUSTC="$PWD/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc
 
 ## Запуск
 
+`guest-build.py` и цели `make -C os` проверяют актуальность модуля LLVM по исходникам проекта, в том числе если `DCPU32_LLVM_PLUGIN` указывает на `target/llvm-dcpu32/libDCPU32.so`. На время сборки rustc загружает копию модуля по пути с SHA-256. Cargo повторно использует артефакты, пока содержимое модуля совпадает. Другой абсолютный путь в `DCPU32_LLVM_PLUGIN` выбирает заранее собранный модуль. Ошибка сборки или чтения модуля прерывает запуск. Прямой вызов rustc без этой переменной использует модуль, установленный в sysroot.
+
 ```sh
-cargo build --release --manifest-path guest/hello/Cargo.toml --bin hello \
+tools/rustc-dcpu32/guest-build.py build --release --manifest-path guest/hello/Cargo.toml --bin hello \
     --target dcpu32-unknown-none-elf --target-dir target/guest
 target/release/dcpu32 asm examples/handler.s target/handler.bin
 target/release/dcpu32 run target/handler.bin 100000 \

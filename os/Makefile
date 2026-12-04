@@ -7,7 +7,7 @@ LLVM_CONFIG ?= llvm-config
 EMU := $(ROOT)/target/release/dcpu32
 SDL_OUT ?= $(ROOT)/target/sdl3
 SDL_EMU := $(SDL_OUT)/release/dcpu32
-GUEST = RUSTC="$(GUEST_RUSTC)" LLVM_CONFIG="$(LLVM_CONFIG)" cargo
+GUEST = RUSTC="$(GUEST_RUSTC)" LLVM_CONFIG="$(LLVM_CONFIG)" "$(ROOT)/tools/rustc-dcpu32/guest-build.py"
 FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
 GRAPHICS_CLIENTS := -p dcpu32-user -p dcpu32-programs --features dcpu32-programs/graphics
@@ -136,7 +136,7 @@ vello-check: boot-9p-binaries image-tool
 .PHONY: gpi gpi-check gpi-image
 # The graphics profile only needs the guest client and its three servers.
 gpi-image: boot-9p-binaries image-tool
-	DCPU32_LLVM_PLUGIN="$${DCPU32_LLVM_PLUGIN:-$(ROOT)/target/llvm-dcpu32/libDCPU32.so}" $(GUEST) build $(FLAGS) $(GRAPHICS_CLIENTS) --bin gpi-demo --bin hgc-server
+	$(GUEST) build $(FLAGS) $(GRAPHICS_CLIENTS) --bin gpi-demo --bin hgc-server
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/gpi-demo" "$(BINS)/posix-server-9p" "$(OUT)/gpi.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
 
 .PHONY: gpi-root
@@ -144,9 +144,9 @@ GPI_SPOOLER_OUT := $(OUT)/gpi-spooler
 gpi-root:
 	mkdir -p "$(OUT)/gpi-modules/native"
 	# Keep the executable within the guest's exec image limit.
-	DCPU32_LLVM_PLUGIN="$${DCPU32_LLVM_PLUGIN:-$(ROOT)/target/llvm-dcpu32/libDCPU32.so}" CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 $(GUEST) build --locked --target-dir "$(GPI_SPOOLER_OUT)" --release --target $(TARGET) -p dcpu32-programs --features graphics --bin gpi-spooler
-	DCPU32_LLVM_PLUGIN="$${DCPU32_LLVM_PLUGIN:-$(ROOT)/target/llvm-dcpu32/libDCPU32.so}" $(GUEST) rustc $(FLAGS) -p dcpu32-gpi --example pmgpi -- -C codegen-units=1
-	DCPU32_LLVM_PLUGIN="$${DCPU32_LLVM_PLUGIN:-$(ROOT)/target/llvm-dcpu32/libDCPU32.so}" $(GUEST) rustc $(FLAGS) -p dcpu32-gpi --example pmgre -- -C codegen-units=1
+	CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 $(GUEST) build --locked --target-dir "$(GPI_SPOOLER_OUT)" --release --target $(TARGET) -p dcpu32-programs --features graphics --bin gpi-spooler
+	$(GUEST) rustc $(FLAGS) -p dcpu32-gpi --example pmgpi -- -C codegen-units=1
+	$(GUEST) rustc $(FLAGS) -p dcpu32-gpi --example pmgre -- -C codegen-units=1
 	@set -e; for pair in pmgpi:PMGPI pmgre:PMGRE; do \
 	    archive="$(BINS)/examples/lib$${pair%:*}.rlib"; \
 	    set -- $$(ar t "$$archive" | sed -n '/\.o$$/p'); test "$$#" -eq 1; \
@@ -291,16 +291,16 @@ tcp-check: emulator
 dynamic-loader-check: boot-9p-binaries image-tool emulator
 	$(GUEST) build $(FLAGS) -p dcpu32-user --bin dynamic-loader-probe
 	cargo build --manifest-path ../Cargo.toml --locked --target-dir "$(OUT)" --release -p dcpu32-rust --bin dcpu32-ld
-	LD_PRELOAD="$(ROOT)/target/llvm-dcpu32/libDCPU32.so" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared.s" -o "$(OUT)/dynamic-loader.o"
+	plugin=$$($(GUEST) --backend) && LD_PRELOAD="$$plugin" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared.s" -o "$(OUT)/dynamic-loader.o"
 	"$(OUT)/release/dcpu32-ld" -shared -soname libfixture.so --gc-sections -o "$(OUT)/libfixture.so" "$(OUT)/dynamic-loader.o"
-	LD_PRELOAD="$(ROOT)/target/llvm-dcpu32/libDCPU32.so" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared-provider.s" -o "$(OUT)/dynamic-provider.o"
+	plugin=$$($(GUEST) --backend) && LD_PRELOAD="$$plugin" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared-provider.s" -o "$(OUT)/dynamic-provider.o"
 	"$(OUT)/release/dcpu32-ld" -shared -soname libprovider.so --gc-sections -o "$(OUT)/libprovider.so" "$(OUT)/dynamic-provider.o"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/dynamic-loader-probe" "$(BINS)/posix-server-9p" "$(OUT)/dynamic-loader.bin" --archive "$(BINS)/archive-server"
-	LD_PRELOAD="$(ROOT)/target/llvm-dcpu32/libDCPU32.so" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared-cycle.s" -o "$(OUT)/dynamic-cycle.o"
+	plugin=$$($(GUEST) --backend) && LD_PRELOAD="$$plugin" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared-cycle.s" -o "$(OUT)/dynamic-cycle.o"
 	"$(OUT)/release/dcpu32-ld" -shared -soname libcycle.so --needed /libneeded.so --gc-sections -o "$(OUT)/libcycle_link.so" "$(OUT)/dynamic-cycle.o"
 	"$(OUT)/release/dcpu32-ld" -shared -soname libneeded.so --gc-sections -o "$(OUT)/libneeded.so" "$(OUT)/dynamic-loader.o" -L "$(OUT)" -lcycle_link
 	"$(OUT)/release/dcpu32-ld" -shared --gc-sections -o "$(OUT)/libbroken.so" "$(OUT)/dynamic-loader.o" "$(OUT)/libcycle_link.so" --needed missing.so
-	LD_PRELOAD="$(ROOT)/target/llvm-dcpu32/libDCPU32.so" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared-program.s" -o "$(OUT)/dynamic-program.o"
+	plugin=$$($(GUEST) --backend) && LD_PRELOAD="$$plugin" "$$("$(LLVM_CONFIG)" --bindir)/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj "$(ROOT)/tools/llvm-dcpu32/tests/shared-program.s" -o "$(OUT)/dynamic-program.o"
 	"$(OUT)/release/dcpu32-ld" -shared --gc-sections -o "$(OUT)/libprogram.so" "$(OUT)/dynamic-program.o"
 	"$(OUT)/release/dcpu32-ld" -shared -Bsymbolic --gc-sections -o "$(OUT)/libprogram-symbolic.so" "$(OUT)/dynamic-program.o"
 	python3 tests/dynamic-loader.py "$(EMU)" "$(OUT)/dynamic-loader.bin" "$(OUT)/libfixture.so" "$(OUT)/libprovider.so" "$(OUT)/libneeded.so" "$(OUT)/libcycle_link.so" "$(OUT)/libbroken.so" "$(OUT)/libprogram.so" "$(OUT)/libprogram-symbolic.so"
@@ -344,7 +344,7 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/strings-probe" "$(BINS)/posix-server" "$(OUT)/strings.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/strings-probe" "$(BINS)/posix-server-9p" "$(OUT)/strings-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/strings.py "$(EMU)" "$(OUT)/strings.bin" "$(OUT)/strings-9p.bin"
-	LLVM_CONFIG="$(LLVM_CONFIG)" GUEST_RUSTC="$(GUEST_RUSTC)" OUT="$(OUT)" EMU="$(EMU)" user/tests/check-c-abi.sh
+	plugin=$$($(GUEST) --backend) && PLUGIN="$$plugin" LLVM_CONFIG="$(LLVM_CONFIG)" GUEST_RUSTC="$(GUEST_RUSTC)" OUT="$(OUT)" EMU="$(EMU)" user/tests/check-c-abi.sh
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/vm-probe" "$(BINS)/posix-server" "$(OUT)/vm.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/vm-probe" "$(BINS)/posix-server-9p" "$(OUT)/vm-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/vm.py "$(EMU)" "$(BINS)/vm-probe" "$(OUT)/vm.bin" "$(OUT)/vm-9p.bin"
@@ -434,7 +434,6 @@ c-runtime:
 	$(GUEST) build $(FLAGS) -p dcpu32-user --example dcpu32crt --example dcpu32c
 
 .PHONY: virtio-gpu-image virtio-gpu-check virtio-gpu
-virtio-gpu-image: export DCPU32_LLVM_PLUGIN ?= $(ROOT)/target/llvm-dcpu32/libDCPU32.so
 virtio-gpu-image: boot-9p-binaries image-tool
 	$(GUEST) build $(FLAGS) -p dcpu32-user --features graphics --bin hgc-server --bin virtio-gpu-demo
 	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/virtio-gpu.ustar" etc

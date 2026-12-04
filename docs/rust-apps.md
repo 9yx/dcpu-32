@@ -4,11 +4,11 @@
 
 ```sh
 export RUSTC="$PWD/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"
-cargo build --release --target dcpu32-unknown-none-elf \
+tools/rustc-dcpu32/guest-build.py build --release --target dcpu32-unknown-none-elf \
     --manifest-path guest/hello/Cargo.toml --bin hello --target-dir target/guest
 ```
 
-Исполняемый файл находится в `target/guest/dcpu32-unknown-none-elf/release/hello`. Чтобы получить копию по указанному пути, используйте `dcpu32-rust build --manifest-path APP/Cargo.toml --bin NAME --output APP.elf`. Rustc генерирует нативный код через LLVM 23.1.6, а `dcpu32-ld` разрешает ссылки между приложением, библиотеками и runtime. Статический ELF загружается в пользовательском режиме. [Соглашения ABI](abi.md) · [Пример с выводом и аргументами](guest-sdk.md)
+Исполняемый файл находится в `target/guest/dcpu32-unknown-none-elf/release/hello`. Чтобы получить копию по указанному пути, используйте `dcpu32-rust build --manifest-path APP/Cargo.toml --bin NAME --output APP.elf` с переменной `DCPU32_GUEST_CARGO="$PWD/tools/rustc-dcpu32/guest-build.py"`. Rustc генерирует нативный код через LLVM 23.1.6, а `dcpu32-ld` разрешает ссылки между приложением, библиотеками и runtime. Статический ELF загружается в пользовательском режиме. [Соглашения ABI](abi.md) · [Пример с выводом и аргументами](guest-sdk.md)
 
 Хостовые build-скрипты и proc-macro Cargo исполняются на машине разработчика. Для прикладных файлов, процессов и сети нужны службы гостевой ОС. Базовый гостевой SDK предоставляет стартовый блок и системные вызовы демонстрационного ядра.
 

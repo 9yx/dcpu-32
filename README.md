@@ -80,7 +80,8 @@ target/release/dcpu32 run /tmp/handler.dcpu 100 --user /tmp/argv.elf --arg Q
 ```sh
 export RUSTC="$PWD/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"
 cargo build --release --workspace --locked
-target/release/dcpu32-rust build --manifest-path guest/hello/Cargo.toml --bin hello --output /tmp/hello.elf
+DCPU32_GUEST_CARGO="$PWD/tools/rustc-dcpu32/guest-build.py" \
+    target/release/dcpu32-rust build --manifest-path guest/hello/Cargo.toml --bin hello --output /tmp/hello.elf
 target/release/dcpu32 asm examples/handler.s /tmp/handler.dcpu
 target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg --upper --arg rust
 ```

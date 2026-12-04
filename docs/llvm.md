@@ -7,7 +7,7 @@
 Сборка Rust-приложений использует встроенную цель `dcpu32-unknown-none-elf` проектного rustc 1.100.0 и нативный модуль LLVM **23.1.6**. Сначала соберите компилятор по инструкции и экспортируйте `RUSTC`. [Сборка sysroot](../tools/rustc-dcpu32/README.md)
 
 ```sh
-cargo build --release --manifest-path guest/hello/Cargo.toml --bin hello \
+tools/rustc-dcpu32/guest-build.py build --release --manifest-path guest/hello/Cargo.toml --bin hello \
     --target dcpu32-unknown-none-elf --target-dir target/guest
 target/release/dcpu32 asm examples/handler.s /tmp/handler.bin
 target/release/dcpu32 run /tmp/handler.bin 100000 \

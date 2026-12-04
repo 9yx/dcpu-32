@@ -28,5 +28,6 @@ path = {quote(source)}
 dcpu32-guest = {{path = {quote(sdk)}}}
 ''')
 PY
-"${DCPU32_RUST:-$root/target/release/dcpu32-rust}" build --manifest-path "$tmp/Cargo.toml" \
+DCPU32_GUEST_CARGO="${DCPU32_GUEST_CARGO:-$root/tools/rustc-dcpu32/guest-build.py}" \
+    "${DCPU32_RUST:-$root/target/release/dcpu32-rust}" build --manifest-path "$tmp/Cargo.toml" \
     --bin app --output "$2" --target-dir "$tmp/target"
