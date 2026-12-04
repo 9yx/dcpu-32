@@ -1,5 +1,6 @@
 """Serve DNS answers on the emulated Ethernet and check getaddrinfo in the guest."""
 import io
+from functools import partial
 from pathlib import Path
 import socket
 import struct
@@ -18,7 +19,7 @@ DNS_PORT = 53
 CLIENT_PORT = 49152
 
 
-def receive_udp_query(peer, guest, ipv6):
+def receive_udp_query(peer, guest, ipv6, **ipv6_addresses):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
@@ -28,7 +29,7 @@ def receive_udp_query(peer, guest, ipv6):
         if sender != guest:
             continue
         if ipv6:
-            segment = guest_ipv6_payload(frame, 17)
+            segment = guest_ipv6_payload(frame, 17, **ipv6_addresses)
         elif frame[:14] == HOST_MAC + GUEST_MAC + b"\x08\x00":
             ip = frame[14:]
             segment = ip[(ip[0] & 15) * 4:] if ip[9] == 17 and ip[12:20] == GUEST_IP + HOST_IP else None
@@ -56,15 +57,15 @@ def record(owner, kind, value):
     return owner + struct.pack("!HHIH", kind, 1, 60, len(value)) + value
 
 
-def tcp_answer(peer, guest, question, ipv6):
+def tcp_answer(peer, guest, question, ipv6, **ipv6_addresses):
     def receive(frame):
         if ipv6:
-            return read_segment(frame, CLIENT_PORT, DNS_PORT)
+            return read_segment(frame, CLIENT_PORT, DNS_PORT, **ipv6_addresses)
         return receive_tcp(frame, DNS_PORT, source_port=CLIENT_PORT)
 
     def response(sequence, acknowledged, flags, payload=b""):
         if ipv6:
-            return tcp6_frame(DNS_PORT, CLIENT_PORT, sequence, acknowledged, flags, payload)
+            return tcp6_frame(DNS_PORT, CLIENT_PORT, sequence, acknowledged, flags, payload, **ipv6_addresses)
         return tcp_frame(DNS_PORT, sequence, acknowledged, flags, payload, destination_port=CLIENT_PORT)
 
     deadline = time.monotonic() + 5
@@ -107,11 +108,21 @@ def tcp_answer(peer, guest, question, ipv6):
 
 
 arguments = sys.argv[1:]
-ipv6_first = arguments[0] == "--ipv6"
+link_local = arguments[0] == "--link-local"
+ipv6_first = link_local or arguments[0] == "--ipv6"
 if ipv6_first:
     arguments.pop(0)
 emulator, image_builder, kernel, probe, posix, network, *archive = arguments
 nameservers = [b"nameserver 10.77.0.1\n", b"nameserver fd77::1\n"]
+ipv6_addresses = {}
+udp_ipv6 = udp6_frame
+if link_local:
+    nameservers[1] = b"nameserver fe80::1%eth0\n"
+    ipv6_addresses = {
+        "guest_ip": socket.inet_pton(socket.AF_INET6, "fe80::2"),
+        "host_ip": socket.inet_pton(socket.AF_INET6, "fe80::1"),
+    }
+    udp_ipv6 = partial(udp6_frame, guest_ip=ipv6_addresses["guest_ip"], source_ip=ipv6_addresses["host_ip"])
 if ipv6_first:
     nameservers.reverse()
 profile = ["--archive", archive[0]] if archive else []
@@ -145,18 +156,20 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
     ) as process:
         try:
             wait_for_output(process, b"POSIX DNS ready\n")
-            primer, secondary_primer = (prime_ipv6, prime_arp) if ipv6_first else (prime_arp, prime_ipv6)
+            prime_v6 = partial(prime_ipv6, **ipv6_addresses)
+            primer, secondary_primer = (prime_v6, prime_arp) if ipv6_first else (prime_arp, prime_v6)
             primer(peer, guest)
+            receive_query = partial(receive_udp_query, peer, guest, **ipv6_addresses)
 
             def send_udp(packet, port, ipv6=ipv6_first):
-                encode = udp6_frame if ipv6 else udp_frame
+                encode = udp_ipv6 if ipv6 else udp_frame
                 peer.sendto(encode(packet, source_port=DNS_PORT, destination_port=port), guest)
 
-            port, query = receive_udp_query(peer, guest, ipv6_first)
+            port, query = receive_query(ipv6_first)
             assert query[12:] == dns_question(b"alias.test", 1)
             secondary_primer(peer, guest)
             send_udp(reply(query, 0x8182), port)
-            port, query = receive_udp_query(peer, guest, not ipv6_first)
+            port, query = receive_query(not ipv6_first)
             assert query[12:] == dns_question(b"alias.test", 1)
             alias = b"\x04node\xc0\x12"
             # Different ID and different question must not terminate the active request.
@@ -168,20 +181,20 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 record(alias, 1, bytes([192, 0, 2, 5])),
             ]), port, not ipv6_first)
 
-            port, query = receive_udp_query(peer, guest, ipv6_first)
+            port, query = receive_query(ipv6_first)
             assert query[12:] == dns_question(b"v6.test", 28), query[12:]
             send_udp(reply(query, 0x8180, [
                 record(b"\xc0\x0c", 28, socket.inet_pton(socket.AF_INET6, "2001:db8::9")),
             ]), port)
 
-            port, query = receive_udp_query(peer, guest, ipv6_first)
+            port, query = receive_query(ipv6_first)
             assert query[12:] == dns_question(b"missing.test", 1), query[12:]
             send_udp(reply(query, 0x8183), port)
 
-            port, query = receive_udp_query(peer, guest, ipv6_first)
+            port, query = receive_query(ipv6_first)
             assert query[12:] == dns_question(b"large.test", 1), query[12:]
             send_udp(reply(query, 0x8380), port)
-            tcp_answer(peer, guest, query[12:], ipv6_first)
+            tcp_answer(peer, guest, query[12:], ipv6_first, **ipv6_addresses)
 
             for name, kind, value in [
                 (b"short.first.test", 28, None),
@@ -193,7 +206,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 (b"bare.second.test", 1, None),
                 (b"bare", 1, 14),
             ]:
-                port, query = receive_udp_query(peer, guest, ipv6_first)
+                port, query = receive_query(ipv6_first)
                 assert query[12:] == dns_question(name, kind), (name, kind, query[12:])
                 answers = [] if value is None else [record(b"\xc0\x0c", kind, bytes([192, 0, 2, value]))]
                 send_udp(reply(query, 0x8180, answers), port)
@@ -205,7 +218,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 (b"6.2.0.192.in-addr.arpa", b"\x06mapped\x04test\x00"),
                 (ipv6_owner, b"\x02v6\x04test\x00"),
             ]:
-                port, query = receive_udp_query(peer, guest, ipv6_first)
+                port, query = receive_query(ipv6_first)
                 assert query[12:] == dns_question(owner, 12)
                 if owner.startswith(b"5."):
                     # Ignore a malformed PTR with trailing RDATA, and then accept a compressed owner.
@@ -215,7 +228,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             negative = [(8, 3, ipv6_first), (8, 0, ipv6_first)]
             negative += [(10, 2, ipv6_first), (10, 2, not ipv6_first)] * 2
             for address, rcode, ipv6 in negative:
-                port, query = receive_udp_query(peer, guest, ipv6)
+                port, query = receive_query(ipv6)
                 assert query[12:] == dns_question(f"{address}.2.0.192.in-addr.arpa".encode(), 12)
                 send_udp(reply(query, 0x8180 | rcode), port, ipv6)
             out, errors = process.communicate(timeout=6)
@@ -223,4 +236,5 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX DNS over 9P complete\n" in out, (out, errors)
-print(f"Guest DNS passed IPv{6 if ipv6_first else 4} UDP/TCP, cross-family failover, hosts precedence, CNAME, AAAA, search and PTR")
+primary = "IPv6 link-local" if link_local else "IPv6" if ipv6_first else "IPv4"
+print(f"Guest DNS passed {primary} UDP/TCP, cross-family failover, hosts precedence, CNAME, AAAA, search and PTR")

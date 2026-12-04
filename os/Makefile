@@ -152,6 +152,8 @@ tcp-check: emulator
 	python3 tests/network-dns.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-dns-probe" "$(BINS)/posix-server-9p" "$(BINS)/network-server" "$(BINS)/archive-server"
 	python3 tests/network-dns.py --ipv6 "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-dns-probe" "$(BINS)/posix-server" "$(BINS)/network-server"
 	python3 tests/network-dns.py --ipv6 "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-dns-probe" "$(BINS)/posix-server-9p" "$(BINS)/network-server" "$(BINS)/archive-server"
+	python3 tests/network-dns.py --link-local "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-dns-probe" "$(BINS)/posix-server" "$(BINS)/network-server"
+	python3 tests/network-dns.py --link-local "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-dns-probe" "$(BINS)/posix-server-9p" "$(BINS)/network-server" "$(BINS)/archive-server"
 	python3 tests/network-tcp6.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-tcp6-probe" "$(BINS)/posix-server" "$(BINS)/network-server"
 	python3 tests/network-tcp6.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-tcp6-probe" "$(BINS)/posix-server-9p" "$(BINS)/network-server" "$(BINS)/archive-server"
 

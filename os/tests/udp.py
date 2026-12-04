@@ -99,11 +99,11 @@ def prime_ipv6(peer, guest, *, guest_ip=GUEST_IPV6, host_ip=HOST_IPV6):
     wait_for(peer, guest, request, advertisement)
 
 
-def udp6_frame(payload, *, source_port, destination_port, source_ip=HOST_IPV6):
+def udp6_frame(payload, *, source_port, destination_port, source_ip=HOST_IPV6, guest_ip=GUEST_IPV6):
     udp = struct.pack("!HHHH", source_port, destination_port, len(payload) + 8, 0) + payload
-    check = ipv6_checksum(source_ip, GUEST_IPV6, 17, udp) or 0xffff
+    check = ipv6_checksum(source_ip, guest_ip, 17, udp) or 0xffff
     udp = udp[:6] + struct.pack("!H", check) + payload
-    return ipv6_frame(GUEST_MAC, GUEST_IPV6, 17, 64, udp, source_ip=source_ip)
+    return ipv6_frame(GUEST_MAC, guest_ip, 17, 64, udp, source_ip=source_ip)
 
 
 def exchange_udp6(peer, guest, payload, source_port=32000, *, source_ip=HOST_IPV6):
