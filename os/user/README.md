@@ -502,6 +502,8 @@ POSIX-служба записывает `join группа интерфейс` �
 
 `fsync(fd)` запрашивает сохранение данных файла вместе с метаданными. `fdatasync(fd)` запрашивает данные и метаданные, необходимые для их чтения. Для 9P эти варианты передаются как `Tfsync` на открытом `fid`. Экспорт в RAM подтверждает завершение в памяти.
 
+`fsync`, `fdatasync` и `msync` проверяют ожидающую отмену потока до запроса к POSIX-службе. При отключённой отмене синхронизация выполняется, а запрос отмены сохраняется до следующей точки отмены после восстановления состояния. [Гостевая проверка](tests/pthread-cancel-sync.c)
+
 `sysconf(_SC_FSYNC)`, макрос `_POSIX_FSYNC` в `<unistd.h>` и команда `getconf _POSIX_FSYNC` сообщают значение `202405` для опции синхронизации файлов. [POSIX sysconf](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/unistd.h.html)
 
 Приложения могут проверять в `#if` также `_POSIX_MONOTONIC_CLOCK`, `_POSIX_SHARED_MEMORY_OBJECTS`, `_POSIX_JOB_CONTROL` и `_POSIX_SAVED_IDS`. Соответствующие запросы `sysconf()` и `getconf` дают те же значения. [Проверка из гостевого C-приложения](tests/sysconf-options.c)

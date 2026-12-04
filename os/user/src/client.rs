@@ -983,12 +983,18 @@ pub fn truncate(path: &[u8], length: i64) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn fsync(fd: i32) -> Result<(), u32> {
-    call([FSYNC, fd as u32, 0, 0]).map(|_| ())
+    sync_file(fd, false)
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub fn fdatasync(fd: i32) -> Result<(), u32> {
-    call([FSYNC, fd as u32, 1, 0]).map(|_| ())
+    sync_file(fd, true)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn sync_file(fd: i32, data_only: bool) -> Result<(), u32> {
+    crate::pthread::cancellation::pthread_testcancel();
+    call([FSYNC, fd as u32, u32::from(data_only), 0]).map(|_| ())
 }
 
 /// Write pending guest filesystem changes and request a storage flush.

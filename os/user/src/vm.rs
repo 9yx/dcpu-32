@@ -219,6 +219,7 @@ pub fn mapped_write_range(lease: u32) -> Result<core::ops::Range<u32>, u32> {
 
 /// Synchronize whole mapped pages intersecting this range.
 pub fn msync(address: *mut u8, length: usize, flags: u32) -> Result<(), u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     crate::transport::call_words([crate::protocol::MSYNC, address as u32, length as u32, flags])
         .map(|_| ())
 }
